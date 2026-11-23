@@ -1,0 +1,334 @@
+"""Searching the support gems of the main skill.
+
+Supports that hold the build back are taken out, free links are filled with the support that gains
+the most, and then every support is tried against every other one for its place. As with the other
+searches, a change is re-read from the real build and undone when PoB warns about something new or the
+prediction did not hold.
+
+Supports that change how a skill is used are a different matter. PoB puts a number on a spell linked
+to Cast when Stunned, but whether the character is ever stunned is not in that number. Such supports
+decide what kind of build this is; the search neither links them nor touches the ones that are linked.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from pob_ai.engine import Engine
+
+from .errors import SearchError
+from .goal import Goal
+from .warnings import introduced
+
+_MIN_RELATIVE_GAIN = 1e-9
+# How many supports are tried for one place before it is left as it is.
+_ATTEMPTS = 3
+#: Gem tags of supports that turn a skill into something used differently: triggered, cast by a
+#: totem, trap, mine or brand, or reserved as an aura.
+DELIVERY_TAGS = frozenset(
+    {"trigger", "totem", "trap", "mine", "brand", "aura", "blessing"}
+)
+
+
+@dataclass(frozen=True)
+class SupportSearchOptions:
+    """Which supports ``search_supports`` may link.
+
+    ``links`` is the size of the main socket group, the skill gems in it included. New supports are
+    linked at their highest level with ``quality``. ``exceptional`` admits awakened supports and the
+    Enlighten kind, which are far rarer than ordinary gems. ``passes`` bounds how often every place
+    is tried against every support. Supports with one of the ``excluded_tags`` are neither linked nor,
+    where the build already has them, replaced. ``kept`` names further supports the search leaves
+    alone in the same way. ``excluded`` names supports the links must not have: they are never
+    linked, and taken out where the build has them, whatever their tags. What a number does not
+    show about a support (what it does to clearing speed, say) is for the caller to judge.
+    """
+
+    links: int = 6
+    quality: int = 20
+    exceptional: bool = False
+    passes: int = 3
+    excluded_tags: frozenset[str] = DELIVERY_TAGS
+    kept: frozenset[str] = frozenset()
+    excluded: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class SupportMove:
+    """A change of the main socket group: ``gem`` linked at ``index`` (``None``: taken out)."""
+
+    index: int
+    gem: str | None
+    replaced: str | None
+    fitness: float
+
+
+@dataclass(frozen=True)
+class RejectedSupport:
+    """A support that looked best but was unlinked again, and why."""
+
+    gem: str
+    reason: str
+
+
+@dataclass
+class SupportSearchResult:
+    """What ``search_supports`` did to the build the engine holds."""
+
+    fitness_before: float
+    fitness: float = 0.0
+    moves: list[SupportMove] = field(default_factory=list)
+    shortfalls: dict[str, float] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    rejected: list[RejectedSupport] = field(default_factory=list)
+    #: Supports the build had that the caller ruled out, and that were taken out for that reason.
+    ruled_out: list[str] = field(default_factory=list)
+
+
+def search_supports(
+    engine: Engine, goal: Goal, options: SupportSearchOptions | None = None
+) -> SupportSearchResult:
+    """Choose the support gems of the build's main skill for ``goal``; the skill gems stay."""
+    return _SupportSearch(engine, goal, options or SupportSearchOptions()).run()
+
+
+class _SupportSearch:
+    def __init__(
+        self, engine: Engine, goal: Goal, options: SupportSearchOptions
+    ) -> None:
+        self.engine = engine
+        self.goal = goal
+        self.options = options
+        both = sorted(options.kept & options.excluded)
+        if both:
+            raise SearchError(f"supports cannot be both kept and excluded: {both}")
+        skills = engine.get_skills()
+        # Groups PoB derives from items and passives are not part of what can be set.
+        self.groups: list[dict[str, Any]] = [
+            group for group in skills["groups"] if "source" not in group
+        ]
+        self.main: int = skills["mainSocketGroup"]
+        if (
+            not 1 <= self.main <= len(self.groups)
+            or "source" in skills["groups"][self.main - 1]
+        ):
+            raise SearchError(
+                "the build's main skill is not in a socket group of its own, so it has no links to choose"
+            )
+        evaluation = engine.evaluate(goal.stats)
+        self.fitness = goal.fitness(evaluation["stats"])
+        self.warnings: list[str] = evaluation["warnings"]
+        self.result = SupportSearchResult(fitness_before=self.fitness)
+        self.rejected: set[str] = set()
+        level = engine.summary()["level"]
+        supports = engine.gems(support=True)
+        #: Supports the search leaves where they are and does not link itself.
+        self.kept = {
+            gem["name"] for gem in supports if options.excluded_tags & set(gem["tags"])
+        } | set(options.kept)
+        self.candidates = [
+            gem["name"]
+            for gem in supports
+            if not gem["legacy"]
+            and not gem["unsupported"]
+            and gem["levelReq"] <= level
+            and gem["name"] not in self.kept
+            and gem["name"] not in options.excluded
+            and (options.exceptional or not gem["exceptional"])
+        ]
+
+    def run(self) -> SupportSearchResult:
+        self._unlink_excluded()
+        self._drop_harmful()
+        self._fill()
+        for _ in range(self.options.passes):
+            if not self._swap():
+                break
+        return self._finish()
+
+    # ------------------------------------------------------------------------------------------
+
+    @property
+    def _gems(self) -> list[dict[str, Any]]:
+        return self.groups[self.main - 1]["gems"]
+
+    def _improves(self, fitness: float) -> bool:
+        return fitness > self.fitness + abs(self.fitness) * _MIN_RELATIVE_GAIN
+
+    def _replaceable(self, gem: dict[str, Any]) -> bool:
+        return gem["support"] and gem["name"] not in self.kept
+
+    def _linkable(self) -> list[str]:
+        linked = {gem["name"] for gem in self._gems}
+        return [
+            name
+            for name in self.candidates
+            if name not in linked and name not in self.rejected
+        ]
+
+    def _predict(self, changes: list[dict[str, Any]]) -> list[float]:
+        if not changes:
+            return []
+        answer = self.engine.what_if(
+            [{"gem": {"group": self.main, **change}} for change in changes],
+            stats=self.goal.stats,
+        )
+        return [self.goal.fitness(outcome["stats"]) for outcome in answer["results"]]
+
+    def _unlink_excluded(self) -> None:
+        """Take out the supports the caller ruled out, whatever the number says about them."""
+        gems = self._gems
+        ruled_out = [
+            (index, gem["name"])
+            for index, gem in enumerate(gems, start=1)
+            if gem["support"] and gem["name"] in self.options.excluded
+        ]
+        if not ruled_out:
+            return
+        for index, _ in reversed(ruled_out):
+            del gems[index - 1]
+        self._apply()
+        evaluation = self.engine.evaluate(self.goal.stats)
+        self.fitness = self.goal.fitness(evaluation["stats"])
+        self.warnings = evaluation["warnings"]
+        # Taken out from the last place down, which is the order that replays on the links.
+        for index, name in reversed(ruled_out):
+            self.result.moves.append(SupportMove(index, None, name, self.fitness))
+        self.result.ruled_out = [name for _, name in ruled_out]
+
+    def _drop_harmful(self) -> None:
+        """Take out supports the build is better off without."""
+        while True:
+            places = [
+                index
+                for index, gem in enumerate(self._gems, start=1)
+                if self._replaceable(gem)
+            ]
+            fitnesses = self._predict(
+                [{"index": index, "name": None} for index in places]
+            )
+            best = max(zip(fitnesses, places), default=None)
+            if best is None or not self._improves(best[0]):
+                return
+            if not self._commit(best[1], None, best[0]):
+                return
+
+    def _fill(self) -> None:
+        """Link the best support into every free place."""
+        while len(self._gems) < self.options.links:
+            if not self._link_best(len(self._gems) + 1):
+                return
+
+    def _swap(self) -> bool:
+        """Try every support against the others for its place; True if anything changed."""
+        changed = False
+        for index, gem in enumerate(list(self._gems), start=1):
+            if self._replaceable(gem):
+                changed |= self._link_best(index)
+        return changed
+
+    def _link_best(self, index: int) -> bool:
+        """Put the support that gains the most at ``index``, if any gains at all.
+
+        A support that has to be unlinked again makes way for the next best, a few times over: the
+        reason may be the support (an attribute it needs) or the place (no socket left for it), and
+        in the second case trying every support there is would be a waste.
+        """
+        for _ in range(_ATTEMPTS):
+            names = self._linkable()
+            fitnesses = self._predict(
+                [
+                    {"index": index, "name": name, "quality": self.options.quality}
+                    for name in names
+                ]
+            )
+            # Ties go to the name that sorts first so that a search is repeatable.
+            best = min(
+                zip(fitnesses, names),
+                key=lambda pair: (-pair[0], pair[1]),
+                default=None,
+            )
+            if best is None or not self._improves(best[0]):
+                return False
+            if self._commit(index, best[1], best[0]):
+                return True
+            # The best one was unlinked again; the next best gets its turn.
+        return False
+
+    def _commit(self, index: int, name: str | None, predicted: float) -> bool:
+        before = [dict(group, gems=list(group["gems"])) for group in self.groups]
+        gems = self._gems
+        replaced = gems[index - 1]["name"] if index <= len(gems) else None
+        if name is None:
+            del gems[index - 1]
+        else:
+            gem = {"name": name, "quality": self.options.quality, "support": True}
+            gems[index - 1 : index] = [gem]
+        self._apply()
+        evaluation = self.engine.evaluate(self.goal.stats)
+        real = self.goal.fitness(evaluation["stats"])
+
+        reason = None
+        new_warnings = introduced(self.warnings, evaluation["warnings"])
+        if new_warnings:
+            reason = "Path of Building warns: " + "; ".join(new_warnings)
+        elif abs(real - predicted) > abs(
+            predicted
+        ) * _MIN_RELATIVE_GAIN and not self._improves(real):
+            reason = f"predicted fitness {predicted:.6g}, really {real:.6g}"
+        if reason:
+            self.groups = before
+            self._apply()
+            if name is not None:
+                self.rejected.add(name)
+                self.result.rejected.append(RejectedSupport(name, reason))
+            return False
+
+        self.fitness = real
+        self.warnings = evaluation["warnings"]
+        self.result.moves.append(SupportMove(index, name, replaced, real))
+        return True
+
+    def _apply(self) -> None:
+        self.engine.set_skills(
+            [
+                {
+                    key: value
+                    for key, value in {
+                        **group,
+                        "gems": [
+                            {
+                                key: gem[key]
+                                for key in (
+                                    "name",
+                                    "level",
+                                    "quality",
+                                    "enabled",
+                                    "count",
+                                )
+                                if key in gem
+                            }
+                            for gem in group["gems"]
+                        ],
+                    }.items()
+                    if key in _GROUP_FIELDS
+                }
+                for group in self.groups
+            ],
+            main_socket_group=self.main,
+        )
+
+    def _finish(self) -> SupportSearchResult:
+        evaluation = self.engine.evaluate(self.goal.stats)
+        result = self.result
+        result.fitness = self.goal.fitness(evaluation["stats"])
+        result.shortfalls = self.goal.shortfalls(evaluation["stats"])
+        result.warnings = evaluation["warnings"]
+        return result
+
+
+# The parts of a socket group as Engine.get_skills describes it that Engine.set_skills takes back.
+_GROUP_FIELDS = frozenset(
+    {"label", "slot", "enabled", "includeInFullDPS", "mainActiveSkill", "gems"}
+)

@@ -1,0 +1,96 @@
+# pob_ai
+
+AI build generation on top of Path of Building (PoE1). The Path of Building sources are used
+unmodified; everything this project adds lives in this directory, plus `.mcp.json` in the repository
+root.
+
+## Layers
+
+| Package | Owns | Rules and details |
+|---|---|---|
+| `engine/` | A Python API over PoB's calculation engine: one `Engine`, one worker process, one build. | `engine/AGENTS.md` |
+| `search/` | Searching passives, equipment and support gems for a goal, with the engine as the judge. | `search/AGENTS.md` |
+| `validate/` | Judging a finished build: can it be played as calculated, what do its numbers rest on, how does it stand next to real characters. | `validate/AGENTS.md` |
+| `ladder/` | Real characters as the yardstick: taken from poe.ninja one at a time and kept on disk. | `ladder/AGENTS.md` |
+| `discover/` | Finding build ideas: what fits a skill unusually well and is not what the characters using it do, measured on real characters, and why it fits; then a whole build made around an idea, next to the same search without it. | `discover/AGENTS.md` |
+| `agent/` | Tools for a language model to design builds with, served over MCP. The model decides what kind of build it is and whether the result could be played. | `agent/AGENTS.md` |
+| `tests/` | The pytest suite, one folder per package, with shared fixtures and helpers. | below |
+| `out/` | Builds exported through the agent's tools. Ignored by git. | |
+| `corpus/` | The real characters that were downloaded. Ignored by git. | |
+
+Dependency direction, exported names only:
+
+```
+agent ─┬→ discover ─┬→ search ─────────────→ engine ─→ worker ─→ PoB src/
+       │            └→ ladder ─→ validate ─↗
+       ├→ search
+       └→ ladder
+```
+
+A layer imports what the layers below it export, nothing deeper. `search` and `validate` do not
+know each other. `discover` uses `search`, `ladder`, `validate` and `engine`; of the packages, only
+`agent` uses it.
+
+## Rules for the whole project
+
+- Do not edit `src/`, `runtime/`, `spec/` or other upstream files. Upstream PoB is merged in for
+  every league; whatever this project needs from PoB it reaches through `engine/`.
+- Fail loudly. A command, a search or a tool does what was asked or raises; nothing returns a
+  default, a partial result or an approximation in place of the real thing.
+- What PoB cannot model is reported, never counted as if it had been evaluated.
+- PoB's number is not playability. A change to a search, a goal or a tool is checked by reading a
+  build it produces (see `search/AGENTS.md`, "After changing a search or a goal").
+- Real characters are the yardstick. A rule about what a build has to have is tried on what people
+  play before it is believed (`python -m pob_ai.ladder judge`), and a build made here is set next
+  to real characters using its skill before it is called good.
+- From poe.ninja the project takes one character at a time by the route the site offers to Path of
+  Building, and nothing else (`ladder/AGENTS.md`). Its search answers browsers only and is not to
+  be worked around.
+- Every behaviour gets a test on the latest tree, and a test that guards a fix has to fail without it.
+  Nothing is mocked: the tests drive the real engine, and the MCP server through a real client.
+- Lua files use tabs (repo `.editorconfig`); Python is formatted with `ruff format` defaults.
+
+## Tests
+
+- `tests/conftest.py`: the fixtures. `engine` is the shared engine holding a fresh empty build,
+  `witch` a level 90 Elementalist casting Arc, `veteran` a finished character loaded from XML.
+  `tests/agent/conftest.py` adds `toolbox`, the agent's tools with engines of their own.
+- `tests/helpers.py`, `tests/complete_build.py`: shared lookups and comparisons; the finished
+  character itself, assembled through the bridge with everything a real build has.
+- `tests/real_characters.py`, `tests/fixtures/characters/`: eight characters of the Covens league
+  (3.30) as downloaded from poe.ninja, build codes only. `described` holds their descriptions.
+  They are test subjects for the engine (it has to reproduce the numbers their exports state), for
+  the rules and for the comparison.
+- `tests/ladder_site.py`: a stand-in for poe.ninja on this machine, a real HTTP server that knows
+  those eight (`ladder_site`). No test talks to the internet.
+- Every test builds its characters on the latest tree (`engine.info["latestTreeVersion"]`, 3_30 at the
+  time of writing). The only data from another version are the five builds PoB ships in
+  `spec/TestBuilds/3.13`: they load on tree 3_13 and serve as save/load fixtures written by PoB
+  itself. PoB ships no finished build for a later version.
+
+## Commands
+
+Run from the repository root (Windows only; the engine DLL is a Windows build). The engine and the
+search need only the standard library; the agent layer and the tools below are in
+`pob_ai/requirements.txt`.
+
+```
+python -m pytest pob_ai/tests -q
+python -m ruff check pob_ai
+python -m ruff format --check pob_ai
+python -m mypy pob_ai --ignore-missing-imports
+python -m pob_ai.search --class Witch --ascendancy Elementalist --skill Arc --level 90
+python -m pob_ai.ladder compare pob_ai/out/<build>.txt
+python -m pob_ai.discover uniques --skill "Lightning Arrow" --unworn
+python -m pob_ai.discover try --class Ranger --ascendancy Deadeye --skill "Lightning Arrow" --unique Amulet "Natural Hierarchy"
+python -m pob_ai.agent
+```
+
+The suite takes about eight minutes (378 tests, November 2026) and starts several engine workers
+(about 2 s each).
+`pob_ai.search` runs a whole build search from the command line and prints a share code for PoB's
+"Import from code". `pob_ai.ladder` keeps real characters and judges and compares builds
+(`ladder/AGENTS.md`). `pob_ai.discover` lists the uniques that fit a skill unusually well among
+the kept characters and what their lines are worth, and `try` makes a whole build around an idea
+next to the same search without it (`discover/AGENTS.md`). `pob_ai.agent` is the MCP server;
+Claude Code starts it itself through `.mcp.json`.

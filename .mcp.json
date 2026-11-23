@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "pob-ai": {
+      "command": "python",
+      "args": ["-m", "pob_ai.agent"],
+      "env": {
+        "PYTHONPATH": "${CLAUDE_PROJECT_DIR:-.}"
+      }
+    }
+  }
+}

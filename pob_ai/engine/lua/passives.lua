@@ -1,0 +1,306 @@
+-- pob_ai engine bridge: passive tree node lookup and description.
+local support = require("pob_ai.support")
+
+local M = { }
+
+local START_TYPES = { ClassStart = true, AscendClassStart = true }
+local CLUSTER_JEWEL_SIZES = { [0] = "Small", [1] = "Medium", [2] = "Large" }
+-- Passives added by a cluster jewel are numbered from here on (PassiveSpec:BuildSubgraph).
+local FIRST_CLUSTER_PASSIVE_ID = 0x10000
+
+--- Class and ascendancy start nodes follow from the selected class; they are never allocated directly.
+function M.isStart(node)
+	return START_TYPES[node.type] == true
+end
+
+--- Whether an id the spec does not hold right now can come from a cluster jewel: one of the passives
+--- it adds, or a jewel socket nested inside it. Those nodes only exist while the jewel's socket is
+--- allocated.
+function M.isClusterJewelNodeId(spec, nodeId)
+	if nodeId >= FIRST_CLUSTER_PASSIVE_ID then
+		return true
+	end
+	local treeNode = spec.tree.nodes[nodeId]
+	return treeNode ~= nil and treeNode.expansionJewel ~= nil and treeNode.expansionJewel.parent ~= nil
+end
+
+--- The nodes PoB allocates when asked for this unallocated node (PassiveSpec:AllocNode): the node alone
+--- when a jewel such as Intuitive Leap lets it be taken without a connection, otherwise the shortest
+--- path, the node itself first. nil when the node cannot be allocated from the current tree.
+function M.allocationPath(node)
+	if node.alloc or not node.path then
+		return nil
+	end
+	if #node.intuitiveLeapLikesAffecting > 0 then
+		return { node }
+	end
+	return node.path
+end
+
+--- Passive points it takes to allocate the node: 0 when it is allocated, nil when it cannot be reached.
+function M.pathDist(node)
+	if node.alloc then
+		return 0
+	end
+	local path = M.allocationPath(node)
+	if not path then
+		return nil
+	end
+	return path == node.path and node.pathDist or #path
+end
+
+--- The passive a node is an option of (the Ascendant's class picks), as PassiveSpec:AllocNode finds it.
+function M.multipleChoiceParent(node)
+	return node.isMultipleChoiceOption and node.linked[1] or nil
+end
+
+--- Allocated options of the same multiple choice passive. PoB drops them when this node is allocated.
+function M.allocatedSiblingOptions(node)
+	local siblings = { }
+	local parent = M.multipleChoiceParent(node)
+	if parent then
+		for _, option in ipairs(parent.linked) do
+			if option.isMultipleChoiceOption and option.alloc and option ~= node then
+				siblings[#siblings + 1] = option
+			end
+		end
+	end
+	return siblings
+end
+
+-- PoB keeps the passive point budget local to buildMode:EstimatePlayerProgress (Modules/Build.lua):
+-- the quest rewards by act and the limits below. They are repeated here because nothing exports them;
+-- the test suite checks them against the level PoB derives in automatic level mode.
+local QUEST_POINTS_BY_ACT = {
+	{ level = 1, questPoints = 0 }, { level = 12, questPoints = 2 }, { level = 22, questPoints = 4 },
+	{ level = 32, questPoints = 6 }, { level = 40, questPoints = 7 }, { level = 44, questPoints = 9 },
+	{ level = 50, questPoints = 12 }, { level = 54, questPoints = 15 }, { level = 60, questPoints = 18 },
+	{ level = 64, questPoints = 20 }, { level = 67, questPoints = 23 },
+}
+local MAX_LEVEL = 100
+local ASCENDANCY_POINTS = 8
+local SECONDARY_ASCENDANCY_POINTS = 8
+
+--- The level PoB estimates a character needs for a number of allocated passives (PoB's own loop).
+local function levelForPoints(pointsUsed, extra)
+	local acts = QUEST_POINTS_BY_ACT
+	local act, level = 0, 1
+	repeat
+		act = act + 1
+		local actExtra = act > 2 and extra or 0
+		level = math.min(math.max(pointsUsed + 1 - acts[act].questPoints - actExtra, acts[act].level), MAX_LEVEL)
+	until act == #acts or level <= acts[act + 1].level
+	return level
+end
+
+--- Passive points a character of a level has to spend: the most that PoB's estimate fits into it.
+function M.pointsAtLevel(level, extra)
+	local limit = MAX_LEVEL - 1 + QUEST_POINTS_BY_ACT[#QUEST_POINTS_BY_ACT].questPoints + extra
+	local points = 0
+	while points < limit and levelForPoints(points + 1, extra) <= level do
+		points = points + 1
+	end
+	return points
+end
+
+--- The budgets an allocated node is paid from, as PassiveSpec:CountAllocNodes counts it. A bloodline
+--- passive counts as an ascendancy passive too; options of a multiple choice passive are free.
+function M.pointPools(spec, node)
+	if M.isStart(node) then
+		return { }
+	end
+	if not node.ascendancyName then
+		return { "passive" }
+	end
+	if node.isMultipleChoiceOption then
+		return { }
+	end
+	local secondary = spec.tree.secondaryAscendNameMap and spec.tree.secondaryAscendNameMap[node.ascendancyName]
+	return secondary and { "ascendancy", "secondaryAscendancy" } or { "ascendancy" }
+end
+
+--- Points that allocating the node takes from each budget, path included; nil when it cannot be reached.
+function M.cost(spec, node)
+	if node.alloc then
+		return support.object()
+	end
+	local path = M.allocationPath(node)
+	if not path then
+		return nil
+	end
+	local cost = support.object()
+	for _, pathNode in ipairs(path) do
+		if not pathNode.alloc then
+			for _, pool in ipairs(M.pointPools(spec, pathNode)) do
+				cost[pool] = (cost[pool] or 0) + 1
+			end
+		end
+	end
+	return cost
+end
+
+--- Point usage of the spec as PoB counts it, and what a character of the build's level may spend.
+function M.points(spec)
+	local used, ascendancyUsed, secondaryAscendancyUsed, jewelSockets = spec:CountAllocNodes()
+	-- Passive points granted by the build itself (e.g. the bandit reward), from the last calculation.
+	local extra = build.calcsTab.mainOutput.ExtraPoints or 0
+	return support.object({
+		used = used,
+		ascendancyUsed = ascendancyUsed,
+		secondaryAscendancyUsed = secondaryAscendancyUsed,
+		jewelSockets = jewelSockets,
+		extra = extra,
+		available = M.pointsAtLevel(build.characterLevel, extra),
+		ascendancyAvailable = ASCENDANCY_POINTS,
+		secondaryAscendancyAvailable = SECONDARY_ASCENDANCY_POINTS,
+	})
+end
+
+--- Look up a node of the spec by id, failing when the tree has no such node.
+function M.node(spec, nodeId)
+	local id = support.integer(nodeId, "node id")
+	local node = spec.nodes[id]
+	if not node then
+		support.fail("invalid_argument", "tree " .. spec.treeVersion .. " has no passive node " .. id)
+	end
+	return node
+end
+
+--- Resolve a mastery effect and check that the given mastery node offers it.
+function M.masteryEffect(spec, node, effectId)
+	local id = support.integer(effectId, "mastery effect id")
+	for _, option in ipairs(node.masteryEffects or { }) do
+		if option.effect == id then
+			return spec.tree.masteryEffects[id]
+		end
+	end
+	support.fail("invalid_argument", "mastery node " .. node.id .. " (" .. tostring(node.dn) .. ") does not offer effect " .. id)
+end
+
+--- Fail when another mastery node already uses the effect; PoB allows each effect once per tree.
+function M.requireMasteryEffectFree(spec, node, effectId)
+	for otherId, otherEffect in pairs(spec.masterySelections) do
+		if otherEffect == effectId and otherId ~= node.id then
+			support.fail("invalid_argument", "mastery effect " .. effectId .. " is already selected on node " .. otherId)
+		end
+	end
+end
+
+--- A stand-in for a mastery node that carries exactly one effect, for what-if calculations.
+--- Mirrors what CalcsTab's node power builder does.
+function M.masteryEffectNode(spec, node, effect)
+	local effectNode = { id = node.id, type = node.type, name = node.name, sd = { } }
+	for index, line in ipairs(effect.sd or { }) do
+		effectNode.sd[index] = line
+	end
+	spec.tree:ProcessStats(effectNode)
+	return effectNode
+end
+
+--- Whether a line of a node's text says anything. PoB puts a line of one space between a passive's
+--- own stats and the ones a timeless jewel adds (PassiveSpec:BuildAllDependsAndPaths, " \n" .. stat).
+local function isStatLine(line)
+	return line:match("%S") ~= nil
+end
+
+local function copyLines(lines)
+	local copy = support.array()
+	for _, line in ipairs(lines or { }) do
+		if isStatLine(line) then
+			copy[#copy + 1] = line
+		end
+	end
+	return copy
+end
+
+--- Stat lines of the node that PoB could not (fully) turn into modifiers. This reads the node's current
+--- modifiers; PoB's own `unknown`/`extra` flags are set once and go stale when a mastery effect is
+--- selected or a timeless jewel replaces the node.
+function M.unsupportedLines(node)
+	local lines = support.array()
+	for index, line in ipairs(node.sd or { }) do
+		local parsed = node.mods and node.mods[index]
+		if isStatLine(line) and parsed and not parsed.combined and (not parsed.list or parsed.extra) then
+			lines[#lines + 1] = line
+		end
+	end
+	return lines
+end
+
+local effectSupportCache = { }
+
+local function effectIsUnsupported(spec, effectId)
+	local key = spec.treeVersion .. ":" .. effectId
+	local cached = effectSupportCache[key]
+	if cached == nil then
+		local probe = { id = 0, type = "Mastery", name = "", sd = copyLines(spec.tree.masteryEffects[effectId].sd) }
+		spec.tree:ProcessStats(probe)
+		cached = (probe.unknown or probe.extra) and true or false
+		effectSupportCache[key] = cached
+	end
+	return cached
+end
+
+--- JSON description of a node in its current state. `withPath` adds the nodes that allocating it takes.
+function M.describe(spec, node, withPath)
+	local info = {
+		id = node.id,
+		name = node.dn,
+		type = node.type,
+		ascendancy = node.ascendancyName,
+		allocated = node.alloc == true,
+		jewelSocket = node.isJewelSocket and true or nil,
+		-- The largest cluster jewel the socket takes; absent on sockets that take none.
+		clusterJewelSize = node.expansionJewel and CLUSTER_JEWEL_SIZES[node.expansionJewel.size] or nil,
+		multipleChoiceOption = node.isMultipleChoiceOption and true or nil,
+		-- The passive this node is one option of; only one option per passive can be allocated.
+		optionOf = node.isMultipleChoiceOption and M.multipleChoiceParent(node).id or nil,
+		-- Nodes that allocating this one takes from the current tree; absent when unreachable.
+		pathDist = M.pathDist(node),
+		-- What those nodes cost, per budget ("passive", "ascendancy", "secondaryAscendancy").
+		cost = M.cost(spec, node),
+	}
+	local path = withPath and M.allocationPath(node)
+	if path then
+		-- The nodes PoB takes when asked for this one, in the order they connect; the node itself last.
+		info.path = support.array()
+		for index = #path, 1, -1 do
+			info.path[#info.path + 1] = path[index].id
+		end
+	end
+	if node.alloc and not M.isStart(node) then
+		-- The allocated nodes that are only connected to the tree through this one and go when it goes.
+		info.dependents = support.array()
+		for _, dependent in ipairs(node.depends) do
+			if dependent ~= node then
+				info.dependents[#info.dependents + 1] = dependent.id
+			end
+		end
+	end
+	if node.type == "Mastery" then
+		local selected = spec.masterySelections[node.id]
+		info.selectedEffect = selected
+		info.effects = support.array()
+		for _, option in ipairs(node.masteryEffects or { }) do
+			info.effects[#info.effects + 1] = {
+				id = option.effect,
+				stats = copyLines(spec.tree.masteryEffects[option.effect].sd),
+				unsupported = effectIsUnsupported(spec, option.effect),
+			}
+		end
+		-- An unselected mastery lists every option in node.sd; that is not what the node grants.
+		info.stats = selected and copyLines(node.sd) or support.array()
+		local unsupportedLines = selected ~= nil and M.unsupportedLines(node) or { }
+		info.unsupported = #unsupportedLines > 0
+		info.unsupportedLines = info.unsupported and unsupportedLines or nil
+	else
+		info.stats = copyLines(node.sd)
+		local unsupportedLines = M.unsupportedLines(node)
+		info.unsupported = #unsupportedLines > 0
+		-- Which of the lines PoB cannot (fully) turn into modifiers; absent when it models them all.
+		info.unsupportedLines = info.unsupported and unsupportedLines or nil
+	end
+	return info
+end
+
+return M

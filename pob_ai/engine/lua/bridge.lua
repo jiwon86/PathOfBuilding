@@ -1,0 +1,68 @@
+-- pob_ai engine bridge: request dispatcher.
+--
+-- The worker hands every request line to __pob_ai_dispatch and writes the returned line back.
+--   request : {"id": any, "command": "group.name", "params": {...}}
+--   response: {"id": any, "ok": true, "result": {...}}
+--             {"id": any, "ok": false, "error": {"code": string, "message": string, "details"?, "traceback"?}}
+local json = require("dkjson")
+local support = require("pob_ai.support")
+
+local handlers = { }
+for _, group in ipairs({ "engine", "build", "config", "skills", "tree", "items", "craft", "calc" }) do
+	for name, handler in pairs(require("pob_ai.commands." .. group)) do
+		assert(not handlers[name], "duplicate bridge command " .. name)
+		handlers[name] = handler
+	end
+end
+
+local function describeError(err)
+	if type(err) == "table" and err.pobAiError then
+		return err
+	end
+	return { pobAiError = true, code = "internal", message = tostring(err), traceback = debug.traceback("", 2) }
+end
+
+local function failure(id, err)
+	return { id = id, ok = false, error = { code = err.code, message = err.message, details = err.details, traceback = err.traceback } }
+end
+
+local function run(request)
+	local handler = handlers[request.command]
+	if not handler then
+		return failure(request.id, { code = "unknown_command", message = "unknown command '" .. tostring(request.command) .. "'" })
+	end
+	local params = request.params
+	if params == nil or params == json.null then
+		params = { }
+	elseif type(params) ~= "table" then
+		return failure(request.id, { code = "bad_request", message = "'params' must be a JSON object" })
+	end
+	local ok, result = xpcall(function()
+		local value = handler(params)
+		support.checkEngineError()
+		return value
+	end, describeError)
+	if not ok then
+		-- A prompt left behind by the failed command must not be blamed on the next one.
+		launch.promptMsg = nil
+		return failure(request.id, result)
+	end
+	return { id = request.id, ok = true, result = result == nil and support.object() or result }
+end
+
+---@param requestText string one JSON document
+---@return string responseText one JSON document without line breaks
+function __pob_ai_dispatch(requestText)
+	local request, _, decodeError = json.decode(requestText, 1, json.null)
+	local response
+	if type(request) ~= "table" then
+		response = failure(nil, { code = "bad_request", message = "request is not a JSON object: " .. tostring(decodeError) })
+	else
+		response = run(request)
+	end
+	local encoded, text = pcall(json.encode, response)
+	if not encoded then
+		text = json.encode(failure(response.id, { code = "internal", message = "result could not be serialised: " .. tostring(text) }))
+	end
+	return text
+end

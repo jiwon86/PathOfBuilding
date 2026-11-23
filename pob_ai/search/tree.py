@@ -1,0 +1,590 @@
+"""Searching the passive tree: which passives to take with the points a character has.
+
+The search grows the tree by the addition that gains the most fitness per point, judged by the engine
+with the path to it included, and then tries to do better by giving up its weakest branch and spending
+those points again. Every committed change is re-read from the real build; a prediction that does not
+hold is recorded and the change is undone unless it still is an improvement.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from pob_ai.engine import Engine
+
+from .errors import SearchError
+from .goal import Goal
+
+_POOLS = ("passive", "ascendancy", "secondaryAscendancy")
+_START_TYPES = ("ClassStart", "AscendClassStart")
+# A candidate has to improve fitness by more than this share of it to count as an improvement.
+_MIN_RELATIVE_GAIN = 1e-9
+# A move that costs no points (an option of a multiple choice passive) ranks as if it cost this much.
+_FREE_MOVE_PRICE = 0.5
+# How many additions pass between two progress reports.
+_REPORT_EVERY = 10
+
+
+@dataclass(frozen=True)
+class TreeSearchOptions:
+    """How far and how hard ``search_tree`` looks.
+
+    ``horizon`` is the number of points a notable or keystone may be away to be considered together
+    with the path to it. ``refinements`` is how often the search may give up its weakest branch and
+    spend the points again, and ``branch_limit`` the most passives such a branch may have: without
+    it the weakest branch per point is often the one the whole tree hangs on, and giving that up
+    means growing the tree all over. ``locked`` passives are never given up. ``excluded`` passives
+    are never taken, neither for themselves nor on the way to another, and given back where the
+    build has them, with what hangs on them. Passives with lines PoB cannot model are left out
+    unless ``allow_unsupported`` is set, because their measured value is not theirs.
+    ``socket_jewel`` is a jewel as ``Engine.equip`` takes it (``search_jewels`` composes one): an
+    empty jewel socket is then worth its path plus that jewel, and taking the socket puts the
+    jewel in. Without it an empty socket is worth nothing. ``locked_sockets`` are sockets (item
+    slot names) whose contents are the caller's: one that holds a jewel is never given up once
+    allocated, and an empty one gets no jewel from the search.
+    """
+
+    horizon: int = 6
+    refinements: int = 8
+    branch_limit: int = 8
+    allow_unsupported: bool = False
+    locked: frozenset[int] = frozenset()
+    excluded: frozenset[int] = frozenset()
+    socket_jewel: Mapping[str, Any] | None = None
+    locked_sockets: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class TreeMove:
+    """One change the search made: ``nodes`` were allocated or removed, leaving ``fitness``."""
+
+    kind: str
+    node: int
+    name: str
+    nodes: tuple[int, ...]
+    fitness: float
+    mastery_effect: int | None = None
+
+
+@dataclass(frozen=True)
+class Misprediction:
+    """A change whose real fitness was not what the engine predicted for it."""
+
+    node: int
+    name: str
+    predicted: float
+    real: float
+    kept: bool
+
+
+@dataclass
+class TreeSearchResult:
+    """What ``search_tree`` did to the build the engine holds."""
+
+    fitness_before: float
+    fitness: float = 0.0
+    moves: list[TreeMove] = field(default_factory=list)
+    points: dict[str, int] = field(default_factory=dict)
+    #: Requirements of the goal the final build misses, by stat.
+    shortfalls: dict[str, float] = field(default_factory=dict)
+    #: PoB's own warnings for the final build.
+    warnings: list[str] = field(default_factory=list)
+    #: Passives left out because PoB cannot model all of their lines: ``(id, name)``.
+    skipped_unsupported: list[tuple[int, str]] = field(default_factory=list)
+    mispredictions: list[Misprediction] = field(default_factory=list)
+    #: Passives the build had that the caller ruled out, and that were given back: ``(id, name)``.
+    ruled_out: list[tuple[int, str]] = field(default_factory=list)
+    #: Sockets the search took, with the jewel it judged them by put in: item slot names.
+    socketed: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Addition:
+    node: int
+    name: str
+    price: float
+    case: dict[str, Any]
+    mastery_effect: int | None = None
+    #: The socket's item slot, when taking the node means putting the stand-in jewel in it.
+    jewel_slot: str | None = None
+
+    @property
+    def key(self) -> tuple[int, int]:
+        return (self.node, self.mastery_effect or 0)
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    nodes: tuple[int, ...]
+    mastery_effects: dict[int, int]
+
+
+def search_tree(
+    engine: Engine,
+    goal: Goal,
+    options: TreeSearchOptions | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> TreeSearchResult:
+    """Spend the passive and ascendancy points of the engine's build for ``goal``.
+
+    The build keeps the passives it has; the search adds to them and may replace all but the
+    ``locked`` ones. Class, level, skills and items are taken as they are. ``progress`` is told
+    now and then how many points are spent.
+    """
+    return _TreeSearch(engine, goal, options or TreeSearchOptions(), progress).run()
+
+
+class _TreeSearch:
+    def __init__(
+        self,
+        engine: Engine,
+        goal: Goal,
+        options: TreeSearchOptions,
+        progress: Callable[[str], None] | None = None,
+    ) -> None:
+        self.engine = engine
+        self.goal = goal
+        self.options = options
+        self.progress = progress
+        self.fitness = self._real_fitness()
+        self.result = TreeSearchResult(fitness_before=self.fitness)
+        self.rejected: set[tuple[int, int]] = set()
+        self.skipped: dict[int, str] = {}
+        self.locked = set(options.locked) | self._sockets_that_shape_the_tree()
+        sockets = [slot for slot in engine.item_slots() if slot["kind"] == "jewel"]
+        # The tree's sockets by node and by item slot, and what the slots hold.
+        self.socket_slots = {slot["nodeId"]: slot["name"] for slot in sockets}
+        self.socket_nodes = {slot["name"]: slot["nodeId"] for slot in sockets}
+        self.held: dict[str, dict[str, Any]] = {
+            slot["name"]: slot["item"] for slot in sockets if "item" in slot
+        }
+        # Slots this search put the stand-in jewel into; jewels the build had are never taken out.
+        self.inserted: set[str] = set()
+        # A jewel the caller keeps keeps its socket.
+        self.locked |= {
+            slot["nodeId"]
+            for slot in sockets
+            if slot["name"] in options.locked_sockets
+            and slot["active"]
+            and "item" in slot
+        }
+
+    def run(self) -> TreeSearchResult:
+        if self.goal.objective(self._real_stats()) <= 0:
+            raise SearchError(
+                "the goal's objective is zero for this build, so no passive can be seen to improve it; "
+                "give the build a usable main skill first"
+            )
+        over = {pool: -left for pool, left in self._points_left().items() if left < 0}
+        if over:
+            raise SearchError(
+                f"the build has more passives allocated than its level allows: {over}"
+            )
+        self._give_back_excluded()
+        # Passives that do nothing for the goal are handed back first, so their points can be spent.
+        self._trim()
+        self._grow()
+        self._refine()
+        while self._trim():
+            self._grow()
+        return self._finish()
+
+    # ------------------------------------------------------------------------------------------
+    # Reading the build
+    # ------------------------------------------------------------------------------------------
+
+    def _real_stats(self) -> dict[str, float]:
+        return self.engine.evaluate(self.goal.stats)["stats"]
+
+    def _real_fitness(self) -> float:
+        return self.goal.fitness(self._real_stats())
+
+    def _points_left(self) -> dict[str, int]:
+        points = self.engine.summary()["points"]
+        return {
+            "passive": points["available"] - points["used"],
+            "ascendancy": points["ascendancyAvailable"] - points["ascendancyUsed"],
+            "secondaryAscendancy": points["secondaryAscendancyAvailable"]
+            - points["secondaryAscendancyUsed"],
+        }
+
+    def _sockets_that_shape_the_tree(self) -> set[int]:
+        """Sockets whose jewel alters the tree: giving them up cannot be judged without doing it."""
+        return {
+            slot["nodeId"]
+            for slot in self.engine.item_slots()
+            if slot["kind"] == "jewel"
+            and slot["active"]
+            and slot.get("item", {}).get("changesPassiveTree")
+        }
+
+    def _snapshot(self) -> _Snapshot:
+        allocated = [
+            node
+            for node in self.engine.nodes(allocated=True)
+            if node["type"] not in _START_TYPES
+        ]
+        return _Snapshot(
+            nodes=tuple(node["id"] for node in allocated),
+            mastery_effects={
+                node["id"]: node["selectedEffect"]
+                for node in allocated
+                if node["type"] == "Mastery"
+            },
+        )
+
+    def _restore(self, snapshot: _Snapshot) -> None:
+        self.engine.set_tree(snapshot.nodes, mastery_effects=snapshot.mastery_effects)
+        self._take_out_unused_jewels()
+
+    def _take_out_unused_jewels(self) -> None:
+        """Take the jewels this search put in out of sockets the build no longer allocates."""
+        if not self.inserted:
+            return
+        allocated = {node["id"] for node in self.engine.nodes(allocated=True)}
+        for slot in sorted(self.inserted):
+            if self.socket_nodes[slot] not in allocated:
+                self.engine.unequip(slot)
+                self.inserted.discard(slot)
+                self.held.pop(slot, None)
+
+    def _improves(self, fitness: float, over: float) -> bool:
+        return fitness > over + abs(over) * _MIN_RELATIVE_GAIN
+
+    def _give_back_excluded(self) -> None:
+        """Deallocate the passives the caller ruled out, with everything that hangs on them."""
+        excluded = self.options.excluded
+        held = [
+            node for node in self.engine.nodes(allocated=True) if node["id"] in excluded
+        ]
+        for node in held:
+            if node["type"] in _START_TYPES:
+                raise SearchError(
+                    f"passive {node['id']} ({node['name']}) is where the class starts and cannot be excluded"
+                )
+            locked = sorted(self.locked & {node["id"], *node["dependents"]})
+            if locked:
+                raise SearchError(
+                    f"passive {node['id']} ({node['name']}) is excluded, but locked passives are it "
+                    f"or hang on it: {locked}"
+                )
+        gone: set[int] = set()
+        for node in held:
+            self.result.ruled_out.append((node["id"], node["name"]))
+            if node["id"] in gone:
+                # Went along with another excluded passive it hung on.
+                continue
+            removed = self.engine.deallocate(node["id"])["deallocated"]
+            gone.update(removed)
+            self.fitness = self._real_fitness()
+            self.result.moves.append(
+                TreeMove(
+                    "remove", node["id"], node["name"], tuple(removed), self.fitness
+                )
+            )
+
+    # ------------------------------------------------------------------------------------------
+    # Growing
+    # ------------------------------------------------------------------------------------------
+
+    def _grow(self, forbidden: frozenset[int] = frozenset()) -> None:
+        """Take the best addition per point until nothing affordable improves the build."""
+        while True:
+            choice = self._best_addition(forbidden)
+            if choice is None:
+                return
+            self._commit(*choice)
+
+    def _best_addition(
+        self, forbidden: frozenset[int]
+    ) -> tuple[_Addition, float] | None:
+        left = self._points_left()
+        furthest = max(1, max(left.values()))
+        reach = min(self.options.horizon, furthest)
+        while True:
+            choice = self._best_within(reach, left, forbidden)
+            if choice is not None or reach >= furthest:
+                return choice
+            # Nothing nearby helps, but points are left: what does may lie further out.
+            reach = min(reach * 2, furthest)
+
+    def _best_within(
+        self, reach: int, left: dict[str, int], forbidden: frozenset[int]
+    ) -> tuple[_Addition, float] | None:
+        allocated = self.engine.nodes(allocated=True)
+        taken_effects = {
+            node["selectedEffect"] for node in allocated if node["type"] == "Mastery"
+        }
+        chosen_options = {
+            node["optionOf"]: node["id"] for node in allocated if "optionOf" in node
+        }
+        excluded = self.options.excluded
+        additions = [
+            addition
+            # The paths are only asked for when there is something they must not lead through.
+            for node in self.engine.nodes(
+                allocated=False, max_path_dist=reach, paths=bool(excluded)
+            )
+            if node["id"] not in forbidden
+            and not excluded.intersection(node.get("path", ()))
+            for addition in self._additions_for(
+                node, left, taken_effects, chosen_options
+            )
+            if addition.key not in self.rejected
+        ]
+        if not additions:
+            return None
+
+        answer = self.engine.what_if(
+            [addition.case for addition in additions], stats=self.goal.stats
+        )
+        base = self.goal.fitness(answer["base"]["stats"])
+        best: tuple[float, _Addition, float] | None = None
+        for addition, outcome in zip(additions, answer["results"]):
+            fitness = self.goal.fitness(outcome["stats"])
+            if not self._improves(fitness, base):
+                continue
+            rate = (fitness - base) / addition.price
+            # Ties go to the lower node id so that a search is repeatable.
+            if (
+                best is None
+                or rate > best[0]
+                or (rate == best[0] and addition.key < best[1].key)
+            ):
+                best = (rate, addition, fitness)
+        return (best[1], best[2]) if best else None
+
+    def _additions_for(
+        self,
+        node: dict[str, Any],
+        left: dict[str, int],
+        taken_effects: set[int],
+        chosen_options: dict[int, int],
+    ) -> list[_Addition]:
+        cost = node.get("cost")
+        if cost is None:
+            # Unreachable.
+            return []
+        if any(points > left[pool] for pool, points in cost.items()):
+            return []
+        distant = node["pathDist"] > 1
+        destination = (
+            node["type"] in ("Notable", "Keystone", "Socket") or "optionOf" in node
+        )
+        if distant and not destination:
+            # Small passives and masteries are judged where they are next to the tree; further out
+            # they come along as the path to something.
+            return []
+        price = float(max(cost.values(), default=0)) or _FREE_MOVE_PRICE
+        case: dict[str, Any] = {"addNodes": [node["id"]], "includePath": True}
+        swapped = chosen_options.get(node.get("optionOf", -1))
+        if swapped is not None:
+            case["removeNodes"] = [swapped]
+
+        if node["type"] == "Socket":
+            return self._socket_additions(node, price, case)
+        if node["type"] != "Mastery":
+            if node["unsupported"] and not self.options.allow_unsupported:
+                self.skipped[node["id"]] = node["name"]
+                return []
+            return [_Addition(node["id"], node["name"], price, case)]
+
+        additions = []
+        for effect in node["effects"]:
+            if effect["id"] in taken_effects:
+                continue
+            if effect["unsupported"] and not self.options.allow_unsupported:
+                continue
+            additions.append(
+                _Addition(
+                    node["id"],
+                    node["name"],
+                    price,
+                    {**case, "masteryEffects": {str(node["id"]): effect["id"]}},
+                    mastery_effect=effect["id"],
+                )
+            )
+        return additions
+
+    def _socket_additions(
+        self, node: dict[str, Any], price: float, case: dict[str, Any]
+    ) -> list[_Addition]:
+        """A socket is worth what it holds: the jewel in it already, or for an empty one the jewel
+        ``socket_jewel`` names, which taking the socket puts in."""
+        slot = self.socket_slots.get(node["id"])
+        if slot is None:
+            return []
+        held = self.held.get(slot)
+        if held is not None:
+            if held.get("changesPassiveTree"):
+                # Allocating it would rewrite the tree, which a what-if cannot show.
+                return []
+            return [_Addition(node["id"], node["name"], price, case)]
+        jewel = self.options.socket_jewel
+        if jewel is None or slot in self.options.locked_sockets:
+            # No stand-in, or a socket the caller keeps empty.
+            return []
+        return [
+            _Addition(
+                node["id"],
+                node["name"],
+                price,
+                {**case, "item": {"slot": slot, **jewel}},
+                jewel_slot=slot,
+            )
+        ]
+
+    def _commit(self, addition: _Addition, predicted: float) -> None:
+        before = self._snapshot()
+        allocated = self.engine.allocate(
+            addition.node, mastery_effect=addition.mastery_effect
+        )["allocated"]
+        if addition.jewel_slot is not None:
+            # The socket is taken together with the jewel it was judged with; undoing the one
+            # undoes the other (``_restore``).
+            assert self.options.socket_jewel is not None
+            self.engine.equip(addition.jewel_slot, **self.options.socket_jewel)
+            self.inserted.add(addition.jewel_slot)
+            self.held[addition.jewel_slot] = {}
+        real = self._real_fitness()
+        if abs(real - predicted) > abs(predicted) * _MIN_RELATIVE_GAIN:
+            kept = self._improves(real, self.fitness)
+            self.result.mispredictions.append(
+                Misprediction(addition.node, addition.name, predicted, real, kept)
+            )
+            if not kept:
+                self._restore(before)
+                self.rejected.add(addition.key)
+                return
+        self.fitness = real
+        self.result.moves.append(
+            TreeMove(
+                "allocate",
+                addition.node,
+                addition.name,
+                tuple(allocated),
+                real,
+                addition.mastery_effect,
+            )
+        )
+        if self.progress and len(self.result.moves) % _REPORT_EVERY == 0:
+            points = self.engine.summary()["points"]
+            self.progress(
+                f"{points['used']}/{points['available']} passives, fitness {real:.4g}"
+            )
+
+    # ------------------------------------------------------------------------------------------
+    # Refining
+    # ------------------------------------------------------------------------------------------
+
+    def _refine(self) -> None:
+        """Give up the weakest branch, spend its points on something else, and keep what is better."""
+        tried: set[int] = set()
+        for _ in range(self.options.refinements):
+            branch = self._weakest_branch(tried)
+            if branch is None:
+                return
+            tried.add(branch["id"])
+            before, fitness_before = self._snapshot(), self.fitness
+            mark = len(self.result.moves)
+
+            removed = self.engine.deallocate(branch["id"])["deallocated"]
+            self.fitness = self._real_fitness()
+            self.result.moves.append(
+                TreeMove(
+                    "remove", branch["id"], branch["name"], tuple(removed), self.fitness
+                )
+            )
+            if self.progress:
+                self.progress(
+                    f"trying without {branch['name']} ({len(removed)} passives)"
+                )
+            # Taking the same passive straight back would only repeat what is there.
+            self._grow(forbidden=frozenset({branch["id"]}))
+
+            if self._improves(self.fitness, fitness_before):
+                tried.clear()
+            else:
+                self._restore(before)
+                self.fitness = fitness_before
+                del self.result.moves[mark:]
+
+    def _weakest_branch(self, tried: set[int]) -> dict[str, Any] | None:
+        """The allocated passive that, with what depends on it, loses the least fitness per point."""
+        losses = [
+            (loss / (1 + len(branch["dependents"])), branch["id"], branch)
+            for branch, loss in self._branch_losses()
+            if branch["id"] not in tried
+            and 1 + len(branch["dependents"]) <= self.options.branch_limit
+        ]
+        return min(losses)[2] if losses else None
+
+    def _branch_losses(self) -> list[tuple[dict[str, Any], float]]:
+        """Every passive that may be given up, with the fitness lost by removing it and its dependents."""
+        branches = [
+            node
+            for node in self.engine.nodes(allocated=True)
+            if node["type"] not in _START_TYPES
+            and not self.locked & {node["id"], *node["dependents"]}
+        ]
+        if not branches:
+            return []
+        answer = self.engine.what_if(
+            [
+                {"removeNodes": [node["id"]], "includeDependents": True}
+                for node in branches
+            ],
+            stats=self.goal.stats,
+        )
+        base = self.goal.fitness(answer["base"]["stats"])
+        return [
+            (branch, base - self.goal.fitness(outcome["stats"]))
+            for branch, outcome in zip(branches, answer["results"])
+        ]
+
+    def _trim(self) -> bool:
+        """Hand back the points of passives that do nothing for the goal; True if any were."""
+        trimmed = False
+        while True:
+            idle = [
+                (-len(branch["dependents"]), branch["id"], branch)
+                for branch, loss in self._branch_losses()
+                if loss <= 0
+            ]
+            if not idle:
+                return trimmed
+            # The largest idle branch first; what remains is looked at again.
+            branch = min(idle)[2]
+            before = self._snapshot()
+            removed = self.engine.deallocate(branch["id"])["deallocated"]
+            real = self._real_fitness()
+            if real < self.fitness:
+                self.result.mispredictions.append(
+                    Misprediction(
+                        branch["id"], branch["name"], self.fitness, real, False
+                    )
+                )
+                self._restore(before)
+                self.locked.add(branch["id"])
+                continue
+            trimmed = True
+            self.fitness = real
+            self.result.moves.append(
+                TreeMove("remove", branch["id"], branch["name"], tuple(removed), real)
+            )
+
+    # ------------------------------------------------------------------------------------------
+
+    def _finish(self) -> TreeSearchResult:
+        self._take_out_unused_jewels()
+        evaluation = self.engine.evaluate(self.goal.stats)
+        result = self.result
+        result.socketed = sorted(self.inserted)
+        result.fitness = self.goal.fitness(evaluation["stats"])
+        result.shortfalls = self.goal.shortfalls(evaluation["stats"])
+        result.warnings = evaluation["warnings"]
+        result.points = self.engine.summary()["points"]
+        result.skipped_unsupported = sorted(self.skipped.items())
+        return result

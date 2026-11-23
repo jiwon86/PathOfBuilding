@@ -1,0 +1,253 @@
+-- pob_ai engine bridge commands: items.*
+-- Equipment, flasks and jewels of the active item set, and PoB's unique item database.
+local support = require("pob_ai.support")
+local itemspec = require("pob_ai.itemspec")
+local allocation = require("pob_ai.allocation")
+
+local commands = { }
+
+local requireSlot = itemspec.slot
+
+local function slotKind(slot)
+	if slot.nodeId then
+		return "jewel"
+	elseif slot.slotName:match("Abyssal Socket") then
+		return "abyssal"
+	elseif slot.slotName:match("^Flask") then
+		return "flask"
+	end
+	return "equipment"
+end
+
+--- Whether anything still points at the item: a slot of any item set or a jewel socket of any spec.
+local function isReferenced(itemId)
+	local itemsTab = build.itemsTab
+	for _, slot in pairs(itemsTab.slots) do
+		if slot.selItemId == itemId then
+			return true
+		end
+	end
+	for _, itemSet in pairs(itemsTab.itemSets) do
+		for _, entry in pairs(itemSet) do
+			if type(entry) == "table" and entry.selItemId == itemId then
+				return true
+			end
+		end
+	end
+	for _, spec in pairs(build.treeTab.specList) do
+		for _, socketedId in pairs(spec.jewels) do
+			if socketedId == itemId then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+--- Remove an item from the build's item list once nothing uses it, so long sessions do not pile up items.
+local function discardIfUnused(itemId)
+	local item = itemId and itemId ~= 0 and build.itemsTab.items[itemId]
+	if item and not isReferenced(itemId) then
+		build.itemsTab:DeleteItem(item, true)
+	end
+end
+
+local function describeSlot(slot)
+	local item = slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] or nil
+	local entry = {
+		name = slot.slotName,
+		kind = slotKind(slot),
+		item = item and itemspec.describe(item) or nil,
+	}
+	if slot.nodeId then
+		entry.nodeId = slot.nodeId
+		-- A jewel only counts while its socket is allocated.
+		entry.active = build.spec.allocNodes[slot.nodeId] ~= nil
+	elseif slot.parentSlot then
+		entry.parent = slot.parentSlot.slotName
+		entry.active = not slot.inactive
+	else
+		entry.active = slot:IsShown() and true or false
+	end
+	if slot.controls.activate then
+		-- `flaskApplied` reports what PoB selects for the calculation: checked flasks and
+		-- tinctures, as well as flasks selected by equipment such as Mageblood. The calculator
+		-- can still suppress or redirect those effects (Toad's Price, Umbilicus Immortalis).
+		entry.flaskActive = slot.active == true
+		local env = build.calcsTab.mainEnv
+		local flasks = env and env.flasks or { }
+		local tinctures = env and env.tinctures or { }
+		entry.flaskApplied = item ~= nil and (flasks[item] == true or tinctures[item] == true)
+	end
+	return entry
+end
+
+--- All item slots with what they hold.
+commands["items.slots"] = function()
+	local itemsTab = support.requireBuild().itemsTab
+	local slots = support.array()
+	for _, slot in ipairs(itemsTab.orderedSlots) do
+		slots[#slots + 1] = describeSlot(slot)
+	end
+	return support.object({ slots = slots })
+end
+
+--- The item in a slot, with its full text.
+commands["items.get"] = function(params)
+	support.requireBuild()
+	local slot = requireSlot(support.required(params, "slot", "string"))
+	local entry = describeSlot(slot)
+	if entry.item then
+		local item = build.itemsTab.items[slot.selItemId]
+		entry.item.raw = item:BuildRaw()
+		entry.item.implicits, entry.item.explicits = itemspec.modLines(item)
+	end
+	return support.object(entry)
+end
+
+--- What every slot holds, to tell afterwards what a change did to the other slots.
+local function selections()
+	local selected = { }
+	for name, slot in pairs(build.itemsTab.slots) do
+		selected[name] = slot.selItemId
+	end
+	return selected
+end
+
+--- The slot after a change, with what PoB changed along with it. `deallocated`: swapping or removing
+--- a jewel takes the passives of a cluster jewel with it, and the unconnected ones Intuitive Leap held
+--- up. `displaced`: other slots PoB emptied, as the off hand when a two-handed weapon is equipped.
+local function changedSlot(slot, allocatedBefore, selectedBefore)
+	local entry = describeSlot(slot)
+	local _, deallocated = allocation.changesSince(build.spec, allocatedBefore)
+	entry.deallocated = deallocated
+	entry.displaced = support.array()
+	for name, other in pairs(build.itemsTab.slots) do
+		if other ~= slot and other.selItemId ~= selectedBefore[name] then
+			entry.displaced[#entry.displaced + 1] = name
+		end
+	end
+	table.sort(entry.displaced)
+	return support.object(entry)
+end
+
+--- Put an item into a slot, replacing what was there. The item is `raw` text, a `unique` title or a
+--- `craft` spec.
+commands["items.equip"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local slotName = support.required(params, "slot", "string")
+	local slot = requireSlot(slotName)
+	local item = itemspec.create(params)
+	if not itemsTab:IsItemValidForSlot(item, slotName) then
+		support.fail("invalid_slot", "a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
+	end
+
+	local allocatedBefore, selectedBefore = allocation.allocatedSet(build.spec), selections()
+	local previousId = slot.selItemId
+	itemsTab:AddItem(item, true)
+	slot:SetSelItemId(item.id)
+	itemsTab:PopulateSlots()
+	if slot.selItemId ~= item.id then
+		itemsTab:DeleteItem(item, true)
+		slot:SetSelItemId(previousId)
+		itemsTab:PopulateSlots()
+		support.fail("invalid_slot", "Path of Building refused " .. item.name .. " in the " .. slotName .. " slot")
+	end
+	discardIfUnused(previousId)
+	build.modFlag = true
+	support.rebuild()
+	return changedSlot(slot, allocatedBefore, selectedBefore)
+end
+
+--- Empty a slot.
+commands["items.unequip"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local slot = requireSlot(support.required(params, "slot", "string"))
+	local allocatedBefore, selectedBefore = allocation.allocatedSet(build.spec), selections()
+	local previousId = slot.selItemId
+	slot:SetSelItemId(0)
+	itemsTab:PopulateSlots()
+	discardIfUnused(previousId)
+	build.modFlag = true
+	support.rebuild()
+	return changedSlot(slot, allocatedBefore, selectedBefore)
+end
+
+--- Mark the flask in a slot as in use or not, like the checkbox next to PoB's flask slots.
+commands["items.set_flask_active"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local slotName = support.required(params, "slot", "string")
+	local slot = requireSlot(slotName)
+	local active = support.required(params, "active", "boolean")
+	if not slot.controls.activate then
+		support.fail("invalid_argument", "'" .. slotName .. "' is not a flask slot")
+	end
+	if active and slot.selItemId == 0 then
+		support.fail("invalid_argument", "the " .. slotName .. " slot is empty")
+	end
+	slot.active = active
+	itemsTab.activeItemSet[slotName].active = active
+	slot.controls.activate.state = active
+	build.modFlag = true
+	support.rebuild()
+	return support.object(describeSlot(slot))
+end
+
+--- PoB's unique item database. Optional filters: `type` (base type such as "Amulet" or "Body Armour")
+--- and `slot` (only uniques that may go into that slot of the active build). `text` adds every
+--- unique's modifier lines (`implicits`, `explicits`) and which of them PoB cannot model.
+commands["items.uniques"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local itemType = support.optional(params, "type", "string")
+	local slotName = support.optional(params, "slot", "string")
+	if slotName then
+		requireSlot(slotName)
+	end
+	local withText = support.optional(params, "text", "boolean", false)
+	local uniques = support.array()
+	for _, item in pairs(launch.main.uniqueDB.list) do
+		if (not itemType or item.type == itemType) and (not slotName or itemsTab:IsItemValidForSlot(item, slotName)) then
+			local implicits, explicits
+			if withText then
+				implicits, explicits = itemspec.modLines(item)
+			end
+			uniques[#uniques + 1] = {
+				implicits = implicits,
+				explicits = explicits,
+				unsupported = withText and itemspec.unsupportedLines(item) or nil,
+				title = item.title,
+				baseName = item.baseName,
+				type = item.type,
+				league = item.league,
+				levelReq = item.requirements and item.requirements.level or 0,
+				unsupportedLines = #itemspec.unsupportedLines(item),
+				-- Jewels that rewrite the tree around their socket; calc.what_if cannot stand in for them.
+				changesPassiveTree = itemspec.changesPassiveTree(item) or nil,
+			}
+		end
+	end
+	table.sort(uniques, function(a, b)
+		if a.title ~= b.title then
+			return a.title < b.title
+		end
+		return a.baseName < b.baseName
+	end)
+	return support.object({ uniques = uniques })
+end
+
+--- One unique from the database with its full text and the lines PoB does not support.
+commands["items.unique"] = function(params)
+	local item = itemspec.unique(support.required(params, "title", "string"))
+	local info = itemspec.describe(item)
+	info.raw = item:BuildRaw()
+	info.league = item.league
+	return info
+end
+
+--- Parsed modifiers by line for a unique, raw, or crafted item spec.
+commands["items.modifiers"] = function(params)
+	local item = itemspec.create(params)
+	return support.object({ item = itemspec.describe(item), lines = itemspec.modifiers(item) })
+end
+
+return commands

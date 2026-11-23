@@ -1,0 +1,477 @@
+"""What a finished build is, in the facts a judgement needs.
+
+``describe`` reads a build from the engine once: what it is, what it wears and has allocated, its
+numbers as it stands, and the same numbers under other circumstances. Judging and comparing work on
+that description alone, so a character described months ago can be judged without an engine.
+
+A build is described as it is set up: with its flasks in use and its configuration. A build can be
+made around a flask being up or a condition holding, so those are not taken away; what the numbers
+owe to them is recorded next to the numbers.
+
+One of the other circumstances is the basis builds are compared on (``nothingAssumed``): nothing
+assumed about the fight, no modifiers added by hand, and everything counted the same way for
+every build.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from pob_ai.engine import Engine
+
+#: What a description holds changes now and then; descriptions of different versions are not
+#: compared. 2: the like-for-like basis for every build, and minion damage. 3: whether the main
+#: skill's minions stay, and custom modifiers, which the basis leaves out. 4: which flasks the
+#: calculation applies, apart from which are ticked. 5: what the build does to itself. 6: how much
+#: damage is taken from mana before life, and tinctures told from flasks (the numbers with the
+#: flasks not in use keep them).
+DESCRIPTION_VERSION = 6
+# Path of Building's item type for the tinctures that go into flask slots.
+_TINCTURE = "Tincture"
+#: How much of the damage the character takes is taken from mana before life (Mind over Matter):
+#: of every kind, and of one kind on top, as Path of Building names the figures.
+MIND_OVER_MATTER = (
+    "sharedMindOverMatter",
+    "PhysicalMindOverMatter",
+    "LightningMindOverMatter",
+    "ColdMindOverMatter",
+    "FireMindOverMatter",
+    "ChaosMindOverMatter",
+)
+#: The figures a build's damage can be read from: the sum over the skills chosen for it, the main
+#: skill's own, and that of the minion the main skill has.
+DAMAGE_STATS = ("FullDPS", "CombinedDPS", "Minion.CombinedDPS")
+#: The numbers a description carries, as Path of Building names them.
+STATS = (
+    # What it deals.
+    "CombinedDPS",
+    "TotalDPS",
+    "FullDPS",
+    "TotalDotDPS",
+    "Speed",
+    "HitChance",
+    "CritChance",
+    "Minion.CombinedDPS",
+    "Minion.Life",
+    # What it survives.
+    "TotalEHP",
+    "Life",
+    "LifeUnreserved",
+    "EnergyShield",
+    "Mana",
+    "ManaUnreserved",
+    "Ward",
+    "Armour",
+    "Evasion",
+    "FireResist",
+    "ColdResist",
+    "LightningResist",
+    "ChaosResist",
+    "EffectiveBlockChance",
+    "EffectiveSpellBlockChance",
+    "EffectiveSpellSuppressionChance",
+    "PhysicalMaximumHitTaken",
+    "FireMaximumHitTaken",
+    "ColdMaximumHitTaken",
+    "LightningMaximumHitTaken",
+    "ChaosMaximumHitTaken",
+    # What the skill costs and what comes back.
+    "ManaCost",
+    "ManaPerSecondCost",
+    "ManaRegenRecovery",
+    "ManaLeechGainRate",
+    "LifeCost",
+    "LifePerSecondCost",
+    "LifeRegenRecovery",
+    "LifeLeechGainRate",
+    "ESCost",
+    "ESPerSecondCost",
+    "EnergyShieldRegenRecovery",
+    "EnergyShieldLeechGainRate",
+    # What the build does to itself (Righteous Fire, say), and each pool's regeneration after it.
+    # PoB works these out only for a build that damages itself.
+    "TotalBuildDegen",
+    "NetLifeRegen",
+    "NetManaRegen",
+    "NetEnergyShieldRegen",
+    *MIND_OVER_MATTER,
+    # What it has against what its gear and gems ask for.
+    "Str",
+    "Dex",
+    "Int",
+    "ReqStr",
+    "ReqDex",
+    "ReqInt",
+    # With Crystallised Omniscience every requirement is one requirement of omniscience.
+    "Omni",
+    "ReqOmni",
+)
+#: The numbers that are worked out again under other circumstances.
+CIRCUMSTANCE_STATS = (
+    "CombinedDPS",
+    "TotalDPS",
+    "FullDPS",
+    "Minion.CombinedDPS",
+    "TotalEHP",
+    "Life",
+    "EnergyShield",
+    "Mana",
+    "FireResist",
+    "ColdResist",
+    "LightningResist",
+    "ChaosResist",
+    "PhysicalMaximumHitTaken",
+)
+# Configuration that says what the character is: it assumes nothing about a fight and stays as it
+# is on every basis.
+_CHARACTER_OPTIONS = frozenset(
+    {
+        "bandit",
+        "pantheonMajorGod",
+        "pantheonMinorGod",
+        "resistancePenalty",
+        "overrideEmptyRedSockets",
+        "overrideEmptyGreenSockets",
+        "overrideEmptyBlueSockets",
+        "overrideEmptyWhiteSockets",
+    }
+)
+# Configuration that says how Path of Building is to count, with the options named "...Mode": no
+# assumption about a fight either, but a choice that is made alike for every build compared.
+_COUNTING_OPTIONS = frozenset({"EHPUnluckyWorstOf", "DisableEHPGainOnBlock"})
+# How everything is counted on the basis builds are compared on: every way of counting at Path of
+# Building's default, except that nothing gained when hit (on block, on suppression, from Defiance
+# of Destiny) counts into the hit pool. poe.ninja exports every character so, and counted in, the
+# gains make the pool of a character behind full block boundless.
+_COUNTED_ALIKE = {"DisableEHPGainOnBlock": True}
+#: That basis in words.
+LIKE_FOR_LIKE = (
+    "nothing assumed in the configuration, no custom modifiers, Path of Building's own ways of "
+    "counting, nothing gained when hit counted into the hit pool"
+)
+# Weapons that leave no hand for anything else (data.weaponTypeInfo; a bow leaves room for a quiver).
+_BOTH_HANDS = frozenset(
+    {"Staff", "Fishing Rod", "Two Handed Axe", "Two Handed Mace", "Two Handed Sword"}
+)
+_AFTER_BEING_HIT = {
+    "conditionBeenHitRecently": True,
+    "conditionBeenHitByAttackRecently": True,
+}
+# The numbers an assumption is weighed by, and how small a share of them is not worth keeping.
+_DEPENDENT = (*DAMAGE_STATS, "TotalEHP")
+_WORTH_KEEPING = 0.02
+_MOST_ASSUMPTIONS = 8
+# Lines of a flask that say when it is used without the player pressing a key.
+_USE_LINE_STARTS = ("Used when", "Used at", "Reused at")
+
+
+def describe(engine: Engine) -> dict[str, Any]:
+    """Describe the build ``engine`` holds. The build is left as it is."""
+    summary = engine.summary()
+    evaluation = engine.evaluate(STATS)
+    skills = engine.get_skills()
+    slots = engine.item_slots()
+    configuration = engine.get_config()
+    # What was set, not the defaults a new build starts with.
+    config = configuration["changed"]
+    # Modifiers added by hand in the configuration: nothing in the game gives them.
+    custom_mods = [
+        line.strip()
+        for line in configuration["customMods"].splitlines()
+        if line.strip()
+    ]
+    diagnostics = engine.diagnostics()
+
+    profile: dict[str, Any] = {
+        "descriptionVersion": DESCRIPTION_VERSION,
+        "pobVersion": engine.info["pobVersion"],
+        "treeVersion": summary["treeVersion"],
+        "class": summary["className"],
+        "ascendancy": summary["ascendClassName"],
+        "level": summary["level"],
+        "points": {
+            key: summary["points"][key]
+            for key in (
+                "used",
+                "available",
+                "ascendancyUsed",
+                "ascendancyAvailable",
+                "secondaryAscendancyUsed",
+                "secondaryAscendancyAvailable",
+            )
+        },
+        "mainSkill": _main_skill(skills, evaluation["mainSkill"]),
+        "otherSkills": _other_skills(skills),
+        "stats": dict(evaluation["stats"]),
+        "warnings": list(evaluation["warnings"]),
+        "items": _items(slots),
+        "emptySlots": _empty_slots(slots),
+        "flasks": _flasks(engine, slots),
+        "keystones": sorted(
+            node["name"] for node in engine.nodes(allocated=True, types=["Keystone"])
+        ),
+        "config": dict(config),
+        "customMods": custom_mods,
+        "assumptions": _assumptions(engine, config, evaluation["stats"]),
+        "unmodelled": _unmodelled(diagnostics["unsupported"]),
+        "circumstances": _circumstances(
+            engine, slots, config, bool(custom_mods), evaluation["stats"]
+        ),
+    }
+    if summary["secondaryAscendClassName"] != "None":
+        profile["bloodline"] = summary["secondaryAscendClassName"]
+    return profile
+
+
+def damage_stat(stats: dict[str, Any]) -> str:
+    """Which of ``DAMAGE_STATS`` tells the damage of a build with these numbers: the one that
+    covers the most of it. A minion skill deals its damage through the minion."""
+    return max(DAMAGE_STATS, key=lambda stat: stats.get(stat, 0))
+
+
+def damage(profile: dict[str, Any], circumstance: str | None = None) -> float:
+    """What the build deals per second, as it is set up or under one of its circumstances.
+
+    Every basis reads the figure that tells the build's damage as it is set up, so the numbers
+    of one build stay comparable.
+    """
+    stats = profile["stats"]
+    numbers = stats if circumstance is None else profile["circumstances"][circumstance]
+    return numbers.get(damage_stat(stats), 0)
+
+
+def _main_skill(skills: dict[str, Any], calculated: dict[str, Any]) -> dict[str, Any]:
+    groups, main = skills["groups"], skills["mainSocketGroup"]
+    group = groups[main - 1] if 1 <= main <= len(groups) else {"gems": []}
+    described: dict[str, Any] = {
+        "name": calculated.get("name"),
+        "links": [gem["name"] for gem in group["gems"] if gem["enabled"]],
+    }
+    if calculated.get("disabled"):
+        described["disabled"] = calculated.get("disableReason") or True
+    if calculated.get("minion"):
+        # Minions that do not stay have to be summoned again and again.
+        described["minions"] = (
+            "permanent" if calculated.get("permanentMinion") else "temporary"
+        )
+    return described
+
+
+def _other_skills(skills: dict[str, Any]) -> list[list[str]]:
+    others = []
+    for index, group in enumerate(skills["groups"], start=1):
+        gems = [gem["name"] for gem in group["gems"] if gem["enabled"]]
+        if index != skills["mainSocketGroup"] and group["enabled"] and gems:
+            others.append(gems)
+    return others
+
+
+def _worn(slot: dict[str, Any]) -> bool:
+    """Whether what the slot holds counts: a weapon swap and an unallocated socket do not."""
+    return "item" in slot and bool(slot["active"])
+
+
+def _items(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items = []
+    for slot in slots:
+        if not _worn(slot) or slot["kind"] == "flask":
+            continue
+        item = slot["item"]
+        described = {
+            "slot": slot["name"],
+            "name": item["name"],
+            "rarity": item["rarity"],
+            "kind": slot["kind"],
+        }
+        if item["unsupportedLines"]:
+            described["unmodelled"] = item["unsupportedLines"]
+        items.append(described)
+    return items
+
+
+def _empty_slots(slots: list[dict[str, Any]]) -> list[str]:
+    empty = [
+        slot["name"]
+        for slot in slots
+        if slot["kind"] == "equipment" and slot["active"] and "item" not in slot
+    ]
+    main_hand = next(slot for slot in slots if slot["name"] == "Weapon 1")
+    if main_hand.get("item", {}).get("type") in _BOTH_HANDS:
+        empty = [name for name in empty if name != "Weapon 2"]
+    return empty
+
+
+def _flasks(engine: Engine, slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    flasks = []
+    for slot in slots:
+        if slot["kind"] != "flask" or "item" not in slot:
+            continue
+        detail = engine.get_item(slot["name"])["item"]
+        lines = [
+            *detail["implicits"],
+            *detail["explicits"],
+            *detail["unsupportedLines"],
+        ]
+        flasks.append(
+            {
+                "slot": slot["name"],
+                "name": detail["name"],
+                # A tincture goes into a flask slot too; it is no flask, and the numbers with the
+                # flasks not in use keep it as it is.
+                "tincture": slot["item"]["type"] == _TINCTURE,
+                # The box ticked, and whether the calculation counts the flask: Mageblood applies
+                # magic utility flasks whatever their boxes say.
+                "inUse": slot["flaskActive"],
+                "applied": slot["flaskApplied"],
+                # What the flask itself says about being used without a key press.
+                "useLines": sorted(
+                    {line for line in lines if line.startswith(_USE_LINE_STARTS)}
+                ),
+            }
+        )
+    return flasks
+
+
+def _unmodelled(unsupported: dict[str, Any]) -> dict[str, list[str]]:
+    return {
+        "items": [
+            f"{entry['slot']}: {line}"
+            for entry in unsupported["items"]
+            for line in entry["lines"]
+        ],
+        "passives": sorted(
+            {
+                f"{entry['name']}: {line}"
+                for entry in unsupported["passives"]
+                for line in entry["lines"]
+            }
+        ),
+        "gems": [
+            f"{entry['gem']}: {entry['message']}" for entry in unsupported["gems"]
+        ],
+    }
+
+
+def _assumed_options(config: dict[str, Any]) -> list[str]:
+    """The options of a configuration that assume something about the fight.
+
+    Switching a limit of the game off is among them: it is no way of counting.
+    """
+    return sorted(
+        option
+        for option in config
+        if option not in _CHARACTER_OPTIONS and not _counting(option)
+    )
+
+
+def _counting(option: str) -> bool:
+    """Whether an option says how Path of Building is to count."""
+    return option in _COUNTING_OPTIONS or option.endswith("Mode")
+
+
+def _like_for_like(config: dict[str, Any]) -> dict[str, Any]:
+    """The changes that leave nothing assumed and count as every build is counted."""
+    reset = {option: None for option in config if option not in _CHARACTER_OPTIONS}
+    return {**reset, **_COUNTED_ALIKE}
+
+
+def nothing_assumed(config: dict[str, Any]) -> dict[str, Any]:
+    """The what-if case (``Engine.what_if``) that puts a build on the basis builds are compared on
+    (``LIKE_FOR_LIKE``). ``config`` is what the build's configuration changed, as a description
+    keeps it (``profile["config"]``)."""
+    return {"config": _like_for_like(config), "customMods": False}
+
+
+def _assumptions(
+    engine: Engine, config: dict[str, Any], stats: dict[str, float]
+) -> list[dict[str, Any]]:
+    """The assumptions the numbers owe the most to: what each one alone is worth.
+
+    Every option is put back to its default by itself. ``damage`` and ``hitPool`` are the shares
+    of the build's damage and effective hit pool that go with it.
+    """
+    assumed = _assumed_options(config)
+    if not assumed:
+        return []
+    answer = engine.what_if(
+        [{"config": {option: None}} for option in assumed],
+        stats=_DEPENDENT,
+        full_dps=_counts_several_skills(stats),
+    )
+    worth = []
+    for option, outcome in zip(assumed, answer["results"]):
+        without = outcome["stats"]
+        entry = {"option": option, "value": config[option]}
+        for name, stat in (("damage", damage_stat(stats)), ("hitPool", "TotalEHP")):
+            share = share_lost(stats, without, stat)
+            if share is not None:
+                entry[name] = round(share, 4)
+        if (
+            max(abs(entry.get("damage", 0)), abs(entry.get("hitPool", 0)))
+            >= _WORTH_KEEPING
+        ):
+            worth.append(entry)
+    worth.sort(
+        key=lambda entry: (
+            -max(abs(entry.get("damage", 0)), abs(entry.get("hitPool", 0)))
+        )
+    )
+    return worth[:_MOST_ASSUMPTIONS]
+
+
+def _counts_several_skills(stats: dict[str, float]) -> bool:
+    """Whether the build has the sum Path of Building calls Full DPS."""
+    return stats.get("FullDPS", 0) > 0
+
+
+def share_lost(stats: dict[str, Any], other: dict[str, Any], stat: str) -> float | None:
+    """The share of a number that is gone in ``other``; None where no share can be given.
+
+    That is where the build has none of it to begin with, and where Path of Building counts
+    either side as boundless (a hit pool behind full block, say).
+    """
+    base, changed = stats.get(stat, 0), other.get(stat, 0)
+    if not all(isinstance(value, (int, float)) for value in (base, changed)):
+        return None
+    if base <= 0 or not math.isfinite(base) or not math.isfinite(changed):
+        return None
+    return 1 - changed / base
+
+
+def _circumstances(
+    engine: Engine,
+    slots: list[dict[str, Any]],
+    config: dict[str, Any],
+    has_custom_mods: bool,
+    stats: dict[str, float],
+) -> dict[str, dict[str, float]]:
+    """The build's numbers when its flasks, its configuration, its custom modifiers or its luck
+    are taken away.
+
+    ``nothingAssumed`` is the basis builds are compared on, so every build has it, one that
+    assumes nothing included: it is counted as every other build is, and without the modifiers
+    added by hand.
+    Full DPS is among them only for a build that has one: it costs a calculation per skill.
+    """
+    # Tinctures go into flask slots too, but they are no flasks: they stay as they are.
+    in_use = [
+        slot["name"]
+        for slot in slots
+        if slot["kind"] == "flask"
+        and slot.get("flaskActive")
+        and "item" in slot
+        and slot["item"]["type"] != _TINCTURE
+    ]
+    cases: dict[str, dict[str, Any]] = {"afterBeingHit": {"config": _AFTER_BEING_HIT}}
+    if in_use:
+        cases["flasksNotInUse"] = {"flasks": {slot: False for slot in in_use}}
+    if has_custom_mods:
+        cases["withoutCustomMods"] = {"customMods": False}
+    cases["nothingAssumed"] = nothing_assumed(config)
+    answer = engine.what_if(
+        list(cases.values()),
+        stats=CIRCUMSTANCE_STATS,
+        full_dps=_counts_several_skills(stats),
+    )
+    return {name: outcome["stats"] for name, outcome in zip(cases, answer["results"])}

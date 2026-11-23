@@ -1,0 +1,64 @@
+# pob_ai.ladder
+
+Real characters as the yardstick for the builds this project makes: taken from poe.ninja one at a
+time, kept on disk with a description of what they are.
+
+## Layout and ownership
+
+| Path | Owns |
+|---|---|
+| `__init__.py` | Public API. Other packages import from here only. |
+| `poeninja.py` | What is asked of poe.ninja: the address of a character page, and the build code behind the link that page offers to Path of Building. |
+| `corpus.py` | `Corpus`: characters kept in a folder, one build code each and an index with their descriptions. |
+| `collect.py` | Bringing a character in: download, read with the engine, describe (`pob_ai.validate`), keep; handing kept characters out only if the current description made them. |
+| `__main__.py` | `python -m pob_ai.ladder`: add, list, describe again, judge, compare. |
+
+Depends on `pob_ai.validate` and `pob_ai.engine`. Kept characters go to `pob_ai/corpus/` (ignored by
+git), or to the folder `POB_AI_CORPUS` names.
+
+## Rules
+
+- **Only one thing is asked of poe.ninja: the build code of one character, by the route its own page
+  links for Path of Building** (`pob://poeninja/overview/code?...`, which Path of Building turns
+  into `poe.ninja/poe1/pob/raw/overview/code?...`; `src/Modules/BuildSiteTools.lua`). The site's
+  build search and its character data sit behind `/api/protected/` and answer browsers only. That
+  is bot protection: do not work around it with browser headers, cookies, or scripts run in a page.
+- Which characters to take is chosen by a person, or by a model with a browser, on poe.ninja's
+  pages. A list page takes its filters in the address
+  (`poe.ninja/poe1/builds/<league>?class=Deadeye&skills=Lightning+Arrow&max-level=93`, `items=`,
+  `keystones=`) and links twenty characters.
+- A handful of characters at a time, two seconds apart (`REQUEST_INTERVAL`), each kept so it is
+  never asked for twice. The client says what it is in its User-Agent; it does not pass for a
+  browser or for Path of Building.
+- A build code holds no account or character name. The index of a corpus does, in the page address
+  it keeps as the source; keep those out of anything that is committed (the test fixtures are codes
+  only).
+- What is kept is what was downloaded. Descriptions are made by `pob_ai.validate.describe` and made
+  again with `python -m pob_ai.ladder describe` when Path of Building or the description changes.
+  Kept characters are handed out through `described_characters`, which refuses a corpus that
+  another version of the description made (`validate.DESCRIPTION_VERSION`): judging or comparing
+  such characters would mix two kinds of numbers. `list` and `describe` read them as they are.
+
+## Commands
+
+```
+python -m pob_ai.ladder add <page address>... [--from FILE]
+python -m pob_ai.ladder list
+python -m pob_ai.ladder describe
+python -m pob_ai.ladder judge [--show]
+python -m pob_ai.ladder compare <share code or XML file>
+```
+
+`judge` is how the weight of a rule is settled (see `validate/AGENTS.md`). `compare` judges a build
+file and sets it next to the kept characters using its main skill. `add` is the only command that
+uses the network, and the test suite does not run it: the tests fetch from a stand-in on this
+machine (`tests/ladder_site.py`).
+
+## Known limits
+
+- Experience ladders only (`type=exp`); the character has to be in the current snapshot of its
+  league.
+- A corpus is as good as the choice of characters in it. The top of a ladder is level 100 with the
+  best gear there is; take characters of the level a build is made for (`max-level=`).
+- An export shows a character as the site saw it: every aura gem counts as switched on, minions are
+  not chosen, and the configuration is the site's.

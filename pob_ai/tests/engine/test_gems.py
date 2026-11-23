@@ -1,0 +1,140 @@
+"""skills.gems and gem what-ifs: PoB's gem database and predicting a change of links."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from pob_ai.engine import Engine, EngineCommandError
+
+from ..conftest import ARC_LINKS
+
+# Damage, cost and requirements: what a different support can move.
+WATCHED = ["CombinedDPS", "ManaCost", "ReqStr", "ReqDex", "ReqInt", "Life", "Mana"]
+
+
+def linked(engine: Engine) -> list[str]:
+    return [gem["name"] for gem in engine.get_skills()["groups"][0]["gems"]]
+
+
+def test_gem_database_tells_supports_from_skills(engine: Engine) -> None:
+    gems = engine.gems()
+    assert len(gems) == engine.info["counts"]["gems"] or len(gems) > 500
+    supports, skills = engine.gems(support=True), engine.gems(support=False)
+    assert len(supports) + len(skills) == len(gems)
+    assert len(supports) > 150 and all(gem["support"] for gem in supports)
+
+    by_name = {gem["name"]: gem for gem in gems}
+    penetration = by_name["Lightning Penetration"]
+    assert penetration["support"] and "lightning" in penetration["tags"]
+    assert penetration["maxLevel"] == 20 and penetration["levelReq"] > 1
+    assert not by_name["Arc"]["support"]
+    assert any(gem["exceptional"] for gem in supports)
+    # Every listed name is one set_skills takes.
+    engine.set_skills([{"gems": [{"name": "Arc"}, {"name": penetration["name"]}]}])
+    assert linked(engine) == ["Arc", "Lightning Penetration"]
+
+
+def test_gem_what_if_matches_really_changing_the_links(witch: Engine) -> None:
+    changes: list[tuple[dict[str, Any], list[dict[str, Any]]]] = [
+        # one more support
+        (
+            {"group": 1, "index": 5, "name": "Lightning Penetration"},
+            [*ARC_LINKS, {"name": "Lightning Penetration"}],
+        ),
+        # another support in place of Spell Echo
+        (
+            {"group": 1, "index": 2, "name": "Faster Casting"},
+            [ARC_LINKS[0], {"name": "Faster Casting"}, *ARC_LINKS[2:]],
+        ),
+        # Spell Echo taken out
+        ({"group": 1, "index": 2, "name": None}, [ARC_LINKS[0], *ARC_LINKS[2:]]),
+        # a support of another attribute that does nothing for the skill but has to be worn
+        (
+            {"group": 1, "index": 5, "name": "Melee Physical Damage"},
+            [*ARC_LINKS, {"name": "Melee Physical Damage"}],
+        ),
+        # level and quality
+        (
+            {"group": 1, "index": 1, "name": "Arc", "level": 21, "quality": 20},
+            [{"name": "Arc", "level": 21, "quality": 20}, *ARC_LINKS[1:]],
+        ),
+    ]
+    before = witch.evaluate(WATCHED)["stats"]
+    answer = witch.what_if([{"gem": change} for change, _ in changes], stats=WATCHED)
+    assert answer["base"]["stats"] == before
+    # Asking changed nothing.
+    assert linked(witch) == [gem["name"] for gem in ARC_LINKS]
+    assert witch.evaluate(WATCHED)["stats"] == before
+
+    for (change, links), outcome in zip(changes, answer["results"]):
+        witch.set_skills([{"slot": "Body Armour", "gems": links}])
+        assert witch.evaluate(WATCHED)["stats"] == outcome["stats"], change
+        assert outcome["stats"] != before, change
+
+
+def test_gem_what_if_combines_with_nodes_and_items(witch: Engine) -> None:
+    case = {
+        "gem": {"group": 1, "index": 5, "name": "Lightning Penetration"},
+        "item": {"slot": "Body Armour", "unique": "Tabula Rasa"},
+    }
+    predicted = witch.what_if([case], stats=WATCHED)["results"][0]["stats"]
+    witch.equip("Body Armour", unique="Tabula Rasa")
+    witch.set_skills(
+        [
+            {
+                "slot": "Body Armour",
+                "gems": [*ARC_LINKS, {"name": "Lightning Penetration"}],
+            }
+        ]
+    )
+    assert witch.evaluate(WATCHED)["stats"] == predicted
+
+
+def test_invalid_gem_changes_are_refused_and_leave_the_links_alone(
+    witch: Engine,
+) -> None:
+    invalid: list[tuple[dict[str, Any], str]] = [
+        ({"group": 9, "index": 1, "name": "Arc"}, "invalid_argument"),
+        ({"group": 1, "index": 7, "name": "Arc"}, "invalid_argument"),
+        ({"group": 1, "index": 0, "name": "Arc"}, "invalid_argument"),
+        ({"group": 1, "index": 5, "name": None}, "invalid_argument"),
+        ({"group": 1, "index": 5, "name": "No Such Gem"}, "unknown_gem"),
+        ({"group": 1, "index": 5, "name": "Arc", "level": 0}, "invalid_argument"),
+        ({"index": 1, "name": "Arc"}, "invalid_argument"),
+    ]
+    before = witch.evaluate(WATCHED)["stats"]
+    for change, code in invalid:
+        with pytest.raises(EngineCommandError) as raised:
+            # A valid case first: the failing one must not leave that half applied either.
+            witch.what_if(
+                [
+                    {"gem": {"group": 1, "index": 5, "name": "Faster Casting"}},
+                    {"gem": change},
+                ]
+            )
+        assert raised.value.code == code, change
+    assert linked(witch) == [gem["name"] for gem in ARC_LINKS]
+    assert witch.evaluate(WATCHED)["stats"] == before
+
+
+def test_skills_granted_by_passives_cannot_be_relinked(engine: Engine) -> None:
+    engine.set_class("Witch", "Elementalist")
+    bastion = next(
+        node
+        for node in engine.nodes(allocated=False)
+        if any("Primal Aegis" in line for line in node["stats"])
+    )
+    engine.allocate(bastion["id"])
+    assert engine.get_skills()["groups"][0]["source"]
+    with pytest.raises(EngineCommandError) as raised:
+        engine.what_if([{"gem": {"group": 1, "index": 2, "name": "Faster Casting"}}])
+    assert raised.value.code == "invalid_argument"
+    assert "granted by" in raised.value.message
+
+
+def test_gems_carry_the_games_description(engine: Engine) -> None:
+    by_name = {gem["name"]: gem for gem in engine.gems()}
+    assert "chains to other enemies" in by_name["Arc"]["description"]
+    assert by_name["Lightning Penetration"]["description"].startswith("Supports")

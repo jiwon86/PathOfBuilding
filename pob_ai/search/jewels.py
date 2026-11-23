@@ -1,0 +1,195 @@
+"""Searching the jewels: what to socket, and what an empty socket would be worth.
+
+The sockets the build has allocated, and the abyssal sockets of the items it wears, are searched like
+any item slot (``search_gear``): every unique that fits and that a what-if can judge, against rare
+jewels. The rares are composed once per search, on every base, and tried in every socket: a rare
+jewel does the same wherever it sits, and composing it anew for each socket cost two minutes a round
+on a character with four. Every base, because the plain jewels are equal without affixes and differ
+in which affixes they can take.
+
+A socket the build has not allocated is for the tree search to take, as the path to it plus a jewel
+in it. The rares are composed for the nearest such socket, with the path to it in every what-if, and
+the best of them is the jewel the tree search judges an empty socket by (``socket_jewel``). The
+jewel that ends up in a socket the tree took is searched again by the next round.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from pob_ai.engine import Engine
+
+from .gear import GearSearchOptions, GearSearchResult, search_gear
+from .goal import Goal
+from .rares import RareQuality, best_bases, compose_rare
+
+#: The kinds of item slot a jewel goes into: a socket of the tree, an abyssal socket of an item.
+JEWEL_KINDS = ("jewel", "abyssal")
+# Jewels that are not composed: cluster jewels and blightcores add passives of their own, timeless
+# jewels rewrite the passives around them, and charms do not go into sockets of the tree.
+_NOT_COMPOSED = frozenset({"Cluster", "Blightcore", "Timeless", "Charm"})
+_MIN_RELATIVE_GAIN = 1e-9
+
+
+@dataclass(frozen=True)
+class JewelSearchOptions:
+    """How ``search_jewels`` chooses jewels.
+
+    ``rares``, ``uniques``, ``allow_unsupported``, ``rounds`` and ``excluded_uniques`` mean what
+    they mean for ``GearSearchOptions``. ``bases`` is how many bases a rare is composed on
+    (``None``: all of them). Sockets named in ``locked`` are left as they are. ``stand_in`` asks for
+    the jewel an empty socket is judged by (``JewelSearchResult.socket_jewel``).
+    """
+
+    rares: RareQuality | None = RareQuality()
+    uniques: bool = True
+    allow_unsupported: bool = False
+    bases: int | None = None
+    rounds: int = 2
+    excluded_uniques: frozenset[str] = frozenset()
+    locked: frozenset[str] = frozenset()
+    stand_in: bool = True
+
+
+@dataclass
+class JewelSearchResult(GearSearchResult):
+    """What ``search_jewels`` did, and the jewel the tree search may judge an empty socket by."""
+
+    #: An item spec as ``Engine.equip`` takes it, or None when the build has no empty socket it
+    #: could take or no jewel adds anything there.
+    socket_jewel: dict[str, Any] | None = None
+    #: The bases rares were composed on, best first.
+    composed: list[str] = field(default_factory=list)
+    #: Sockets whose jewel rewrites the tree (a cluster or timeless jewel, say): a what-if can judge
+    #: neither it nor anything in its place, so they stay as they are.
+    left_alone: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Composed:
+    """The rares composed for one socket, best first, and whether that socket is empty."""
+
+    crafts: list[dict[str, Any]] = field(default_factory=list)
+    bases: list[str] = field(default_factory=list)
+    #: The best of them when they were composed for an empty socket and add something to it.
+    stand_in: dict[str, Any] | None = None
+
+
+def search_jewels(
+    engine: Engine,
+    goal: Goal,
+    options: JewelSearchOptions | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> JewelSearchResult:
+    """Choose the jewels of the sockets the engine's build allocates, and compose the jewel an
+    empty socket would be worth having.
+
+    The tree, the equipment and the sockets in ``options.locked`` stay as they are, and so do
+    sockets holding a jewel that rewrites the tree unless the caller ruled that jewel out.
+    ``progress`` is told about every jewel that is put in.
+    """
+    options = options or JewelSearchOptions()
+    searched_slots, left_alone = [], []
+    for slot in engine.item_slots():
+        if (
+            slot["kind"] not in JEWEL_KINDS
+            or not slot["active"]
+            or slot["name"] in options.locked
+        ):
+            continue
+        item = slot.get("item") or {}
+        if item.get("changesPassiveTree"):
+            if item.get("title") not in options.excluded_uniques:
+                left_alone.append(slot["name"])
+                continue
+            # Ruled out: the item search takes it out first, and the socket is searched empty.
+        searched_slots.append(slot)
+    sockets = tuple(slot["name"] for slot in searched_slots)
+    # A socket a rare can be judged in as it stands, for when the build has no empty one.
+    plain = tuple(
+        slot["name"]
+        for slot in searched_slots
+        if not (slot.get("item") or {}).get("changesPassiveTree")
+    )
+    composed = (
+        _compose(engine, goal, options.rares, options.bases, plain)
+        if options.rares is not None
+        else _Composed()
+    )
+    if sockets:
+        searched = search_gear(
+            engine,
+            goal,
+            GearSearchOptions(
+                slots=sockets,
+                rares=None,
+                uniques=options.uniques,
+                allow_unsupported=options.allow_unsupported,
+                rounds=options.rounds,
+                excluded_uniques=options.excluded_uniques,
+                candidates=tuple({"craft": craft} for craft in composed.crafts),
+            ),
+            progress,
+        )
+        result = JewelSearchResult(**vars(searched))
+    else:
+        evaluation = engine.evaluate(goal.stats)
+        fitness = goal.fitness(evaluation["stats"])
+        result = JewelSearchResult(
+            fitness_before=fitness,
+            fitness=fitness,
+            shortfalls=goal.shortfalls(evaluation["stats"]),
+            warnings=evaluation["warnings"],
+        )
+    if options.stand_in:
+        result.socket_jewel = composed.stand_in
+    result.composed = list(composed.bases)
+    result.left_alone = left_alone
+    return result
+
+
+def _compose(
+    engine: Engine,
+    goal: Goal,
+    quality: RareQuality,
+    bases: int | None,
+    sockets: tuple[str, ...],
+) -> _Composed:
+    """Rares composed on every base for the nearest empty socket the build could take, with the
+    path to it; for the first of ``sockets`` when there is no such socket."""
+    empty = {
+        slot["nodeId"]: slot["name"]
+        for slot in engine.item_slots()
+        if slot["kind"] == "jewel" and "item" not in slot
+    }
+    reachable = sorted(
+        (node["pathDist"], node["id"])
+        for node in engine.nodes(allocated=False, types=["Socket"])
+        if node.get("cost") is not None and node["id"] in empty
+    )
+    if reachable:
+        _, node = reachable[0]
+        slot, around = empty[node], {"addNodes": [node], "includePath": True}
+    elif sockets:
+        slot, around = sockets[0], {}
+    else:
+        return _Composed()
+    level = engine.summary()["level"]
+    rares = [
+        compose_rare(engine, goal, slot, base, level, quality, around)
+        for base in best_bases(engine, goal, slot, level, bases, _NOT_COMPOSED, around)
+    ]
+    # Best first; the bases came best first with ties by name, and a stable sort keeps that.
+    rares.sort(key=lambda rare: -rare.fitness)
+    crafts = [rare.craft for rare in rares]
+    names = [craft["base"] for craft in crafts]
+    if not reachable or not rares:
+        return _Composed(crafts, names)
+    without = goal.fitness(
+        engine.what_if([around], stats=goal.stats)["results"][0]["stats"]
+    )
+    best = rares[0]
+    if not best.fitness > without + abs(without) * _MIN_RELATIVE_GAIN:
+        return _Composed(crafts, names)
+    return _Composed(crafts, names, {"craft": best.craft})

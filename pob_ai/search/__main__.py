@@ -1,0 +1,142 @@
+"""Run a build search from the command line and print a share code for Path of Building.
+
+    python -m pob_ai.search --class Witch --ascendancy Elementalist --skill Arc --level 90
+
+The skill is linked alone; the search chooses its supports, the equipment, the flasks, the jewels
+and the passives for a balanced goal (damage and effective hit pool, with capped resistances).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from pob_ai.engine import Engine
+
+from .build import BuildSearchOptions, BuildSeed, search_build
+from .gear import FLASK_SLOTS, GearSearchOptions
+from .goal import balanced_goal
+from .jewels import JewelSearchOptions
+from .rares import RareQuality
+from .supports import SupportSearchOptions
+from .tree import TreeSearchOptions
+
+_SHOWN = (
+    "CombinedDPS",
+    "TotalEHP",
+    "Life",
+    "EnergyShield",
+    "Mana",
+    "FireResist",
+    "ColdResist",
+    "LightningResist",
+    "ChaosResist",
+)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m pob_ai.search", description=__doc__.split("\n\n")[0]
+    )
+    parser.add_argument("--class", dest="class_name", required=True)
+    parser.add_argument("--ascendancy", required=True)
+    parser.add_argument("--skill", required=True, help="the main skill gem")
+    parser.add_argument(
+        "--aura",
+        action="append",
+        default=[],
+        help="a skill gem to run next to it (repeatable)",
+    )
+    parser.add_argument("--level", type=int, default=90)
+    parser.add_argument(
+        "--links", type=int, default=6, help="gems in the main skill's socket group"
+    )
+    parser.add_argument(
+        "--rare-tier",
+        type=int,
+        default=2,
+        help="tier of the affixes on rares, 1 being the best",
+    )
+    parser.add_argument(
+        "--defence-weight",
+        type=float,
+        default=0.5,
+        help="exponent of the effective hit pool",
+    )
+    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument(
+        "--out", type=Path, help="file to write the share code to (default: print it)"
+    )
+    args = parser.parse_args(argv)
+
+    skills = [{"slot": "Body Armour", "gems": [{"name": args.skill}]}]
+    if args.aura:
+        skills.append({"gems": [{"name": name} for name in args.aura]})
+    seed = BuildSeed(args.class_name, args.ascendancy, args.level, skills)
+    goal = balanced_goal(defence_weight=args.defence_weight)
+    rares = RareQuality(tier=args.rare_tier)
+    options = BuildSearchOptions(
+        tree=TreeSearchOptions(),
+        gear=GearSearchOptions(rares=rares),
+        flasks=GearSearchOptions(slots=FLASK_SLOTS, rares=rares, bases=4),
+        jewels=JewelSearchOptions(rares=rares),
+        supports=SupportSearchOptions(links=args.links),
+        rounds=args.rounds,
+    )
+
+    started = time.perf_counter()
+    with Engine() as engine:
+        seed.start(engine)
+        result = search_build(engine, goal, options, progress=print)
+        stats = engine.evaluate(_SHOWN)["stats"]
+        summary = engine.summary()
+        links = [
+            gem["name"]
+            for gem in engine.get_skills()["groups"][summary["mainSocketGroup"] - 1][
+                "gems"
+            ]
+        ]
+        # What counts: equipment, flasks in use, jewels in allocated sockets.
+        items = [
+            f"{slot['name']}: {slot['item']['name']}"
+            for slot in engine.item_slots()
+            if "item" in slot
+            and slot["active"]
+            and (slot["kind"] != "flask" or slot["flaskApplied"])
+        ]
+
+    print(f"\nfinished in {time.perf_counter() - started:.0f} s")
+    print(
+        f"{summary['ascendClassName']} level {summary['level']}, "
+        f"{summary['points']['used']}/{summary['points']['available']} passives"
+    )
+    print("links: " + " - ".join(links))
+    for item in items:
+        print("  " + item)
+    for name in _SHOWN:
+        if name in stats:
+            print(f"  {name:16s} {stats[name]:>14,.0f}")
+    if result.shortfalls:
+        print("requirements missed: " + str(result.shortfalls))
+    if result.shortfalls_without_flasks:
+        print(
+            "requirements missed with no flask in use: "
+            + str(result.shortfalls_without_flasks)
+        )
+    for warning in result.warnings:
+        print("PoB warns: " + warning)
+    unmodelled = sum(len(entries) for entries in result.unsupported.values())
+    if unmodelled:
+        print(f"{unmodelled} item(s), passive(s) or gem(s) have lines PoB cannot model")
+    if args.out:
+        args.out.write_text(result.code, encoding="utf-8")
+        print(f"share code written to {args.out}")
+    else:
+        print("\n" + result.code)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

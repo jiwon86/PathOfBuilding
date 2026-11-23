@@ -1,0 +1,11 @@
+# pob_ai.engine and pob_ai.search need only the standard library.
+
+# pob_ai.agent. The server is written and tested against the low-level server of the 1.x SDK
+# (Server.list_tools, Server.call_tool); a new major version is not assumed to keep it.
+mcp>=1.27,<2
+jsonschema>=4
+
+# Development
+pytest>=9
+ruff>=0.15
+mypy>=2

@@ -1,0 +1,99 @@
+-- pob_ai engine bridge: host prelude.
+--
+-- Runs once in a fresh LuaJIT state whose working directory is the Path of Building `src/` folder.
+-- It prepares what a headless worker needs, boots the unmodified engine through HeadlessWrapper.lua
+-- and then installs the JSON dispatcher (see bridge.lua).
+--
+-- Set by the Python host before this chunk runs:
+--   __pob_ai_sources : table<string, string>   Lua source of every bridge module, keyed by module name
+
+-- Bridge modules are handed over as source text so that they load the same way wherever the package
+-- lives (the engine itself only ever uses paths relative to src/).
+for moduleName, source in pairs(__pob_ai_sources) do
+	package.preload[moduleName] = function()
+		local chunk, loadError = loadstring(source, "@" .. moduleName:gsub("%.", "/") .. ".lua")
+		if not chunk then
+			error(loadError, 0)
+		end
+		return chunk(moduleName)
+	end
+end
+__pob_ai_sources = nil
+
+-- The engine reports progress through print(). The worker's stdout carries the protocol, so console
+-- output goes to stderr, where the client keeps the most recent lines for diagnostics.
+local stderr = io.stderr
+function print(...)
+	local parts = { }
+	for index = 1, select("#", ...) do
+		parts[index] = tostring((select(index, ...)))
+	end
+	stderr:write(table.concat(parts, "\t"), "\n")
+end
+io.stdout = stderr
+io.output(stderr)
+
+-- The standalone interpreters define `arg`; Modules/Main.lua reads arg[1] during start-up.
+arg = { }
+
+-- Same module search paths the repository's own test runner uses (.busted).
+package.path = "../runtime/lua/?.lua;../runtime/lua/?/init.lua;" .. package.path
+package.cpath = "../runtime/?.dll;" .. package.cpath
+
+-- With a working Inflate the timeless jewel loader would also write an uncompressed `.bin` copy of each
+-- table into src/Data/TimelessJewelData. Several workers doing that at once could leave a torn file for
+-- the desktop app to pick up, so workers always take the loader's own "do not cache" path.
+package.preload["Modules.DataJewelFileLoader"] = function()
+	local loadJewelFile = assert(loadfile("Modules/DataJewelFileLoader.lua"))()
+	return function(jewelTypeName)
+		return loadJewelFile(jewelTypeName, false)
+	end
+end
+
+-- HeadlessWrapper waits for Enter when start-up fails. A worker has nobody to press it, so the wait is
+-- skipped and the failure is raised below instead.
+local readFromStdin = io.read
+io.read = function()
+	return nil
+end
+dofile("HeadlessWrapper.lua")
+io.read = readFromStdin
+
+local function startupError()
+	if type(launch) ~= "table" or type(launch.main) ~= "table" then
+		return "Path of Building did not create its main object"
+	end
+	if launch.promptMsg then
+		return StripEscapes(launch.promptMsg)
+	end
+	if type(build) ~= "table" then
+		return "Path of Building did not expose its build module"
+	end
+end
+local failure = startupError()
+if failure then
+	error("Path of Building failed to start: " .. failure, 0)
+end
+
+-- In a repository checkout the engine runs in dev mode and saves the outgoing build to
+-- `<buildPath>/~~temp~~.xml` on every build switch. This is PoB's own setting for turning that off.
+launch.main.disableDevAutoSave = true
+
+-- The stock headless stubs for Inflate/Deflate return an empty string, which would silently break
+-- build codes and timeless jewels. Replace them with real zlib.
+require("pob_ai.zlib").install()
+
+-- The unique and rare item databases load in a coroutine driven by frames.
+local frames = 0
+while launch.main.onFrameFuncs["LoadItems"] do
+	runCallback("OnFrame")
+	frames = frames + 1
+	if frames > 100000 then
+		error("Path of Building item databases did not finish loading", 0)
+	end
+end
+if launch.promptMsg then
+	error("Path of Building failed while loading item databases: " .. StripEscapes(launch.promptMsg), 0)
+end
+
+require("pob_ai.bridge")

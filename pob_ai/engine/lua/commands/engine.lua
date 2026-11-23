@@ -1,0 +1,31 @@
+-- pob_ai engine bridge commands: engine.*
+local support = require("pob_ai.support")
+
+local function count(tbl)
+	local n = 0
+	for _ in pairs(tbl) do
+		n = n + 1
+	end
+	return n
+end
+
+local commands = { }
+
+--- Versions and data volumes of the running engine.
+commands["engine.info"] = function()
+	local main = launch.main
+	return support.object({
+		pobVersion = launch.versionNumber,
+		devMode = launch.devMode == true,
+		latestTreeVersion = latestTreeVersion,
+		liveTargetVersion = liveTargetVersion,
+		counts = support.object({
+			uniques = count(main.uniqueDB.list),
+			gems = count(data.gems),
+			itemBases = count(data.itemBases),
+			passiveNodes = count(main.tree[latestTreeVersion].nodes),
+		}),
+	})
+end
+
+return commands
