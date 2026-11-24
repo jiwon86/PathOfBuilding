@@ -8,8 +8,10 @@ while the engines that hold builds are busy searching.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Callable, Iterable
 
+from pob_ai.discover import InteractionIndex
 from pob_ai.engine import Engine
 from pob_ai.search import DELIVERY_TAGS
 
@@ -52,6 +54,17 @@ class GameData:
     def __init__(self, engine_factory: Callable[[], Engine] = Engine) -> None:
         self._engine_factory = engine_factory
         self._loaded: _Loaded | None = None
+        self._interactions: InteractionIndex | None = None
+        self._interaction_lock = Lock()
+
+    @property
+    def interactions(self) -> InteractionIndex:
+        with self._interaction_lock:
+            if self._interactions is None:
+                with self._engine_factory() as engine:
+                    engine.new_build()
+                    self._interactions = InteractionIndex(engine)
+        return self._interactions
 
     @property
     def _data(self) -> _Loaded:
@@ -229,6 +242,7 @@ class GameData:
         described: dict[str, Any] = {
             "name": gem["name"],
             "kind": "support" if gem["support"] else "skill",
+            **({"parts": gem["parts"]} if gem.get("parts") else {}),
             "tags": sorted(set(gem["tags"]) - _ATTRIBUTE_TAGS),
             "levelReq": gem["levelReq"],
         }
@@ -288,6 +302,13 @@ class GameData:
         if unique["unsupported"]:
             # Path of Building leaves these lines out of its calculation.
             described["unmodelled"] = unique["unsupported"]
+        if unique.get("altVariantSlots"):
+            described.update(
+                {
+                    key: unique[key]
+                    for key in ("variants", "altVariantSlots", "altVariants")
+                }
+            )
         return described
 
     # ------------------------------------------------------------------------------------------

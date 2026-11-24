@@ -22,9 +22,12 @@ from typing import Any
 
 from pob_ai.engine import Engine, EngineCommandError
 
+from .anoints import search_anoint
+from ._sockets import socket_space
+from ._uniques import unique_choices
 from .errors import SearchError
-from .goal import Goal
-from .rares import RareQuality, best_bases, compose_rare
+from .goal import Goal, Stats
+from .rares import RareQuality, best_bases, compose_rares
 from .warnings import introduced
 
 # Armour and jewellery first: they are where resistances and attributes come from. A weapon chosen
@@ -42,6 +45,7 @@ EQUIPMENT_SLOTS = (
     "Weapon 2",
 )
 FLASK_SLOTS = ("Flask 1", "Flask 2", "Flask 3", "Flask 4", "Flask 5")
+WICKERMAN_SLOTS = ("Head", "Body", "Arm", "Leg")
 # Kinds of slot an item only counts in while the build allocates the socket or has the item that
 # carries it.
 _SOCKET_KINDS = ("jewel", "abyssal")
@@ -77,11 +81,18 @@ class GearSearchOptions:
     #: Items to try in every slot besides the uniques and the composed ones, as ``Engine.equip``
     #: takes them: the jewel search composes its rares once and tries them in every socket.
     candidates: tuple[Mapping[str, Any], ...] = ()
+    anoint: bool = False
+    weapon_pairs: bool = False
+    excluded_passives: frozenset[int] = frozenset()
+    kept_supports: frozenset[str] = frozenset()
+    scaling_bases: bool = False
+    all_variants: bool = False
+    physical_jewels_separately: bool = False
 
 
 @dataclass(frozen=True)
 class GearMove:
-    """An item the search equipped: ``item`` is the spec ``Engine.equip`` took for it."""
+    """The equipped item spec, or ``{"remove": True}`` for a slot the search emptied."""
 
     slot: str
     name: str
@@ -119,6 +130,17 @@ class _Candidate:
     name: str
     item: dict[str, Any]
     fitness: float
+    form: str | None = None
+
+
+def _leaders(candidates: list[_Candidate], limit: int = 2) -> list[_Candidate]:
+    forms: dict[str, list[_Candidate]] = {}
+    for candidate in candidates:
+        if candidate.form:
+            chosen = forms.setdefault(candidate.form, [])
+            if len(chosen) < limit and all(c.item != candidate.item for c in chosen):
+                chosen.append(candidate)
+    return [c for chosen in forms.values() for c in chosen]
 
 
 def craft_name(craft: Mapping[str, Any]) -> str:
@@ -135,13 +157,18 @@ def search_gear(
     goal: Goal,
     options: GearSearchOptions | None = None,
     progress: Callable[[str], None] | None = None,
+    *,
+    score: Callable[[Stats], float] | None = None,
 ) -> GearSearchResult:
     """Choose the items of the slots ``options`` names for ``goal``; the tree, the skills and the
     other slots stay as they are. Every flask the search puts in is in use.
 
-    ``progress`` is told about every item that is equipped.
+    `progress` is told about every item that is equipped. An optional `score` measures bases,
+    affixes, complete candidates and committed changes on one basis.
     """
-    return _GearSearch(engine, goal, options or GearSearchOptions(), progress).run()
+    return _GearSearch(
+        engine, goal, options or GearSearchOptions(), progress, score or goal.fitness
+    ).run()
 
 
 class _GearSearch:
@@ -150,22 +177,32 @@ class _GearSearch:
         engine: Engine,
         goal: Goal,
         options: GearSearchOptions,
-        progress: Callable[[str], None] | None = None,
+        progress: Callable[[str], None] | None,
+        score: Callable[[Stats], float],
     ) -> None:
         self.engine = engine
         self.goal = goal
+        self.score = score
         self.options = options
         self.progress = progress
         summary = engine.summary()
         self.level: int = summary["level"]
+        self.class_name: str = summary["className"]
         self.name: str = summary["name"]
         evaluation = engine.evaluate(goal.stats)
-        self.fitness = goal.fitness(evaluation["stats"])
+        self.fitness = self.score(evaluation["stats"])
         self.warnings: list[str] = evaluation["warnings"]
+        self.main_skill = evaluation["mainSkill"].get("name")
         self.result = GearSearchResult(fitness_before=self.fitness)
         self.rejected: set[tuple[str, str]] = set()
         self.skipped: set[str] = set()
+        self.viscera: dict[str, tuple[Mapping[str, Any], ...]] = {}
         self.kinds = {slot["name"]: slot["kind"] for slot in engine.item_slots()}
+        skills = engine.get_skills(applied_supports=bool(options.kept_supports))
+        self.groups = skills["groups"]
+        self.kept_supports = options.kept_supports.intersection(
+            skills.get("appliedSupports", ())
+        )
 
     def run(self) -> GearSearchResult:
         slots = {slot["name"]: slot for slot in self.engine.item_slots()}
@@ -185,17 +222,50 @@ class _GearSearch:
         before = self.engine.save_xml()
         try:
             self._take_off_excluded()
+            paired = self.options.weapon_pairs and {"Weapon 1", "Weapon 2"}.issubset(
+                self.options.slots
+            )
+            starting_weapons = self._worn_weapons() if paired else ()
+            stable: dict[str, int] = {}
             for _ in range(self.options.rounds):
                 changed = False
                 for slot in self.options.slots:
+                    revision = self.engine.revision
+                    if self.engine.accelerated and stable.get(slot) == revision:
+                        continue
                     for candidate in self._ranked_for(slot):
                         if not self._improves(candidate.fitness):
                             break
                         if self._commit(slot, candidate):
                             changed = True
                             break
+                    if self.engine.revision == revision:
+                        stable[slot] = revision
                 if not changed:
                     break
+            if paired:
+                self._weapon_pairs(starting_weapons)
+            if self.options.anoint and "Amulet" in self.options.slots:
+                anoint = search_anoint(
+                    self.engine,
+                    self.goal,
+                    excluded=self.options.excluded_passives,
+                    allow_unsupported=self.options.allow_unsupported,
+                    score=self.score,
+                )
+                if anoint:
+                    self.result.moves.append(
+                        GearMove(
+                            "Amulet",
+                            anoint.name,
+                            {"raw": anoint.raw, "anoint": anoint.name},
+                            anoint.fitness,
+                        )
+                    )
+                    if self.progress:
+                        self.progress(
+                            f"Amulet: allocated {anoint.name}, fitness {anoint.fitness:.4g}"
+                        )
             return self._finish()
         except (EngineCommandError, SearchError):
             self.engine.load_xml(before, self.name)
@@ -203,6 +273,12 @@ class _GearSearch:
 
     def _improves(self, fitness: float) -> bool:
         return fitness > self.fitness + abs(self.fitness) * _MIN_RELATIVE_GAIN
+
+    def _missing_supports(self) -> list[str]:
+        if not self.kept_supports:
+            return []
+        applied = self.engine.get_skills(applied_supports=True)["appliedSupports"]
+        return sorted(self.kept_supports.difference(applied))
 
     def _take_off_excluded(self) -> None:
         """Empty the searched slots that hold a unique the caller ruled out."""
@@ -217,17 +293,47 @@ class _GearSearch:
                 self.engine.unequip(slot)
                 self.result.ruled_out.append((slot, item["title"]))
         if self.result.ruled_out:
+            if missing := self._missing_supports():
+                raise SearchError(
+                    f"removing excluded equipment disables kept supports: {missing}"
+                )
             evaluation = self.engine.evaluate(self.goal.stats)
-            self.fitness = self.goal.fitness(evaluation["stats"])
+            self.fitness = self.score(evaluation["stats"])
             self.warnings = evaluation["warnings"]
 
     # ------------------------------------------------------------------------------------------
     # Candidates
     # ------------------------------------------------------------------------------------------
 
-    def _ranked_for(self, slot: str) -> list[_Candidate]:
+    def _ranked_for(
+        self,
+        slot: str,
+        *,
+        pair: bool = False,
+        extra: tuple[Mapping[str, Any], ...] = (),
+    ) -> list[_Candidate]:
         try:
-            candidates = [*self._uniques(slot), *self._rares(slot), *self._given(slot)]
+            if slot in WICKERMAN_SLOTS:
+                if slot not in self.viscera:
+                    self.viscera[slot] = tuple(
+                        {"raw": raw} for raw in self.engine.viscera(slot)
+                    )
+                candidates = self._given(slot, (*self.viscera[slot], *extra))
+            else:
+                candidates = [
+                    *self._uniques(slot),
+                    *self._rares(slot, pair),
+                    *self._given(slot, extra),
+                ]
+            if self.kinds[slot] == "flask" and self.engine.get_item(slot).get("item"):
+                empty = self.engine.what_if(
+                    [{"item": {"slot": slot, "remove": True}, "flasks": {slot: False}}],
+                    stats=self.goal.stats,
+                    full_dps="FullDPS" in self.goal.stats,
+                )["results"][0]["stats"]
+                candidates.append(
+                    _Candidate("Empty slot", {"remove": True}, self.score(empty))
+                )
         except EngineCommandError as error:
             if error.code != "unsupported_what_if":
                 raise
@@ -235,7 +341,8 @@ class _GearSearch:
             raise SearchError(
                 f"the {slot} slot cannot be searched: {error.message}"
             ) from error
-        candidates = [c for c in candidates if (slot, c.name) not in self.rejected]
+        if not pair:
+            candidates = [c for c in candidates if (slot, c.name) not in self.rejected]
         # Ties go to the name that sorts first so that a search is repeatable.
         return sorted(candidates, key=lambda c: (-c.fitness, c.name))
 
@@ -246,9 +353,42 @@ class _GearSearch:
     def _uniques(self, slot: str) -> list[_Candidate]:
         if not self.options.uniques:
             return []
-        titles = []
+        if self.options.all_variants or self.options.physical_jewels_separately:
+            choices = list(
+                unique_choices(
+                    self.engine,
+                    slot,
+                    self.level,
+                    self.class_name,
+                    self.options.excluded_uniques,
+                    self.options.allow_unsupported,
+                    self.skipped,
+                    physical=False,
+                    variants=self.options.all_variants,
+                )
+            )
+            ranked: list[_Candidate] = []
+            for start in range(0, len(choices), 100):
+                batch = choices[start : start + 100]
+                outcomes = self.engine.what_if(
+                    [
+                        {**self._around(slot), "item": {"slot": slot, **c.spec}}
+                        for c in batch
+                    ],
+                    stats=self.goal.stats,
+                    full_dps="FullDPS" in self.goal.stats,
+                )["results"]
+                ranked.extend(
+                    _Candidate(c.name, c.spec, self.score(o["stats"]), c.form)
+                    for c, o in zip(batch, outcomes)
+                )
+            return ranked
+        forms = {}
         for unique in self.engine.uniques(slot=slot):
-            if unique["levelReq"] > self.level:
+            if (
+                unique["levelReq"] > self.level
+                or unique.get("classRestriction", self.class_name) != self.class_name
+            ):
                 continue
             if unique["title"] in self.options.excluded_uniques:
                 continue
@@ -262,22 +402,25 @@ class _GearSearch:
             if unique["unsupportedLines"] and not self.options.allow_unsupported:
                 self.skipped.add(unique["title"])
                 continue
-            titles.append(unique["title"])
+            forms[unique["title"]] = unique.get("weaponForm")
         # A title can stand for several base items; the engine equips the one it lists under it.
-        titles = sorted(set(titles))
+        titles = sorted(forms)
         if not titles:
             return []
         around = self._around(slot)
         answer = self.engine.what_if(
             [{**around, "item": {"slot": slot, "unique": title}} for title in titles],
             stats=self.goal.stats,
+            full_dps="FullDPS" in self.goal.stats,
         )
         return [
-            _Candidate(title, {"unique": title}, self.goal.fitness(outcome["stats"]))
+            _Candidate(
+                title, {"unique": title}, self.score(outcome["stats"]), forms[title]
+            )
             for title, outcome in zip(titles, answer["results"])
         ]
 
-    def _rares(self, slot: str) -> list[_Candidate]:
+    def _rares(self, slot: str, pair: bool = False) -> list[_Candidate]:
         quality = self.options.rares
         if quality is None:
             return []
@@ -291,41 +434,72 @@ class _GearSearch:
             self.options.bases,
             self.options.excluded_base_subtypes,
             around,
+            score=self.score,
+            per_weapon_form=pair,
+            scaling_bases=self.options.scaling_bases,
         )
-        for base in bases:
-            rare = compose_rare(
-                self.engine, self.goal, slot, base, self.level, quality, around
-            )
+        forms = (
+            {b["name"]: b.get("weaponForm") for b in self.engine.item_bases(slot)}
+            if pair
+            else {}
+        )
+        for rare in compose_rares(
+            self.engine,
+            self.goal,
+            slot,
+            bases,
+            self.level,
+            quality,
+            around,
+            score=self.score,
+        ):
             candidates.append(
-                _Candidate(craft_name(rare.craft), {"craft": rare.craft}, rare.fitness)
+                _Candidate(
+                    craft_name(rare.craft),
+                    {"craft": rare.craft},
+                    rare.fitness,
+                    forms.get(rare.craft["base"]),
+                )
             )
         return candidates
 
-    def _given(self, slot: str) -> list[_Candidate]:
+    def _given(
+        self, slot: str, extra: tuple[Mapping[str, Any], ...]
+    ) -> list[_Candidate]:
         """The items the caller asks to try in every slot, judged in this one where they fit:
         an abyssal socket takes abyss jewels only."""
-        if not self.options.candidates:
+        pool = (*self.options.candidates, *extra)
+        if not pool:
             return []
-        fitting = {base["name"] for base in self.engine.item_bases(slot)}
-        items = [
-            item
-            for item in self.options.candidates
-            if "craft" not in item or item["craft"]["base"] in fitting
+        fits = [
+            (item, row)
+            for item, row in zip(pool, self.engine.item_candidates(slot, pool))
+            if row["fits"]
+            and row.get("classRestriction", self.class_name) == self.class_name
+            and row["levelReq"] <= self.level
+            and (not row["unsupported"] or self.options.allow_unsupported)
+            and not (
+                row.get("title") in self.options.excluded_uniques
+                and row["rarity"] in _UNIQUE_RARITIES
+            )
         ]
+        items = [item for item, _ in fits]
         if not items:
             return []
         around = self._around(slot)
         answer = self.engine.what_if(
             [{**around, "item": {"slot": slot, **item}} for item in items],
             stats=self.goal.stats,
+            full_dps="FullDPS" in self.goal.stats,
         )
         return [
             _Candidate(
-                craft_name(item["craft"]) if "craft" in item else str(item),
+                craft_name(item["craft"]) if "craft" in item else row["name"],
                 dict(item),
-                self.goal.fitness(outcome["stats"]),
+                self.score(outcome["stats"]),
+                row.get("weaponForm"),
             )
-            for item, outcome in zip(items, answer["results"])
+            for (item, row), outcome in zip(fits, answer["results"])
         ]
 
     # ------------------------------------------------------------------------------------------
@@ -334,23 +508,43 @@ class _GearSearch:
 
     def _commit(self, slot: str, candidate: _Candidate) -> bool:
         before = self.engine.save_xml()
-        equipped = self.engine.equip(slot, **candidate.item)
-        if self.kinds[slot] == "flask":
-            # It was judged as in use.
-            self.engine.set_flask_active(slot, True)
+        check_sockets = self.kinds[slot] == "equipment"
+        missing = (
+            socket_space(self.engine.item_slots(), self.groups)[1]
+            if check_sockets
+            else 0
+        )
+        if candidate.item.get("remove"):
+            equipped = self.engine.unequip(slot)
+            if equipped["flaskActive"]:
+                self.engine.set_flask_active(slot, False)
+        else:
+            equipped = self.engine.equip(slot, **candidate.item)
+            if self.kinds[slot] == "flask":
+                self.engine.set_flask_active(slot, True)
         evaluation = self.engine.evaluate(self.goal.stats)
-        real = self.goal.fitness(evaluation["stats"])
+        real = self.score(evaluation["stats"])
 
         reason = None
         new_warnings = introduced(self.warnings, evaluation["warnings"])
         displaced = sorted(set(equipped["displaced"]).difference(self.options.slots))
         if displaced:
             reason = f"would empty slots outside the search ({', '.join(displaced)})"
+        elif (
+            check_sockets
+            and socket_space(self.engine.item_slots(), self.groups)[1] > missing
+        ):
+            reason = "would remove sockets needed by an existing skill group"
+        elif slot.startswith("Weapon ") and (
+            evaluation["mainSkill"]["disabled"]
+            or evaluation["mainSkill"]["name"] != self.main_skill
+        ):
+            reason = "would change or disable the selected main skill"
+        elif disabled := self._missing_supports():
+            reason = f"would disable kept main-skill supports: {disabled}"
         elif new_warnings:
             reason = "Path of Building warns: " + "; ".join(new_warnings)
-        elif abs(real - candidate.fitness) > abs(
-            candidate.fitness
-        ) * _MIN_RELATIVE_GAIN and not self._improves(real):
+        elif not self._improves(real):
             reason = f"predicted fitness {candidate.fitness:.6g}, really {real:.6g}"
         if reason:
             self.engine.load_xml(before, self.name)
@@ -370,8 +564,99 @@ class _GearSearch:
     def _finish(self) -> GearSearchResult:
         evaluation = self.engine.evaluate(self.goal.stats)
         result = self.result
-        result.fitness = self.goal.fitness(evaluation["stats"])
+        result.fitness = self.score(evaluation["stats"])
         result.shortfalls = self.goal.shortfalls(evaluation["stats"])
         result.warnings = evaluation["warnings"]
         result.skipped_unsupported = sorted(self.skipped)
         return result
+
+    def _worn_weapons(self) -> tuple[Mapping[str, Any], ...]:
+        return tuple(
+            {"raw": item["raw"]}
+            for slot in ("Weapon 1", "Weapon 2")
+            if (item := self.engine.get_item(slot).get("item"))
+        )
+
+    def _weapon_pairs(self, starting: tuple[Mapping[str, Any], ...]) -> None:
+        engine = self.engine
+        original = engine.save_xml()
+        best_xml = original
+        best_score = self.fitness
+        best_pair: tuple[_Candidate, _Candidate | None] | None = None
+        extra = starting + self._worn_weapons()
+        missing = socket_space(engine.item_slots(), self.groups)[1]
+        protected = {
+            s["name"]: s["item"]["id"]
+            for s in engine.item_slots()
+            if s["kind"] == "abyssal" and s["active"] and s.get("item")
+        }
+        try:
+            # 보조 무기를 비워야 현재 방패나 화살통 없이도 각 형태의 주 무기를 비교할 수 있다.
+            if engine.get_item("Weapon 2").get("item"):
+                engine.unequip("Weapon 2")
+            neutral = engine.save_xml()
+            mains = _leaders(self._ranked_for("Weapon 1", pair=True, extra=extra))
+            for main in mains:
+                engine.load_xml(neutral, self.name)
+                equipped = engine.equip("Weapon 1", **main.item)
+                if set(equipped["displaced"]) - {"Weapon 1", "Weapon 2"}:
+                    continue
+                offs: list[_Candidate | None] = (
+                    [None]
+                    if main.form == "two-hand"
+                    else list(
+                        _leaders(self._ranked_for("Weapon 2", pair=True, extra=extra))
+                    )
+                )
+                staged = engine.save_xml()
+                for off in offs:
+                    if off:
+                        engine.load_xml(staged, self.name)
+                        equipped = engine.equip("Weapon 2", **off.item)
+                        if set(equipped["displaced"]) - {"Weapon 1", "Weapon 2"}:
+                            continue
+                    actual = engine.evaluate(self.goal.stats)
+                    skill = actual["mainSkill"]
+                    score = self.score(actual["stats"])
+                    if (
+                        score > best_score * (1 + _MIN_RELATIVE_GAIN)
+                        and not skill["disabled"]
+                        and skill.get("name") == self.main_skill
+                        and not introduced(self.warnings, actual["warnings"])
+                        and not self._missing_supports()
+                    ):
+                        if socket_space(engine.item_slots(), self.groups)[1] > missing:
+                            continue
+                        if protected and any(
+                            not s["active"]
+                            or s.get("item", {}).get("id") != protected[s["name"]]
+                            for s in engine.item_slots()
+                            if s["name"] in protected
+                        ):
+                            continue
+                        best_xml, best_pair, best_score = (
+                            engine.save_xml(),
+                            (main, off),
+                            score,
+                        )
+        except BaseException:
+            if not engine.closed:
+                engine.load_xml(original, self.name)
+            raise
+        engine.load_xml(best_xml, self.name)
+        if best_pair:
+            self.fitness = best_score
+            self.warnings = engine.evaluate(self.goal.stats)["warnings"]
+            for slot, item in zip(("Weapon 1", "Weapon 2"), best_pair):
+                self.result.moves.append(
+                    GearMove(
+                        slot,
+                        item.name if item else "(empty)",
+                        item.item if item else {},
+                        best_score,
+                    )
+                )
+            if self.progress:
+                self.progress(
+                    f"Weapon pair: {best_pair[0].name} / {best_pair[1].name if best_pair[1] else '(empty)'}, fitness {best_score:.4g}"
+                )

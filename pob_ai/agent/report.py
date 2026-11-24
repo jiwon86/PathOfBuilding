@@ -176,10 +176,7 @@ def build_report(session: BuildSession) -> dict[str, Any]:
         report["goal"] = {
             **describe_goal(session.goal),
             "fitness": session.goal.fitness(goal_stats),
-            "shortfalls": {
-                label: rounded(shortfall)
-                for label, shortfall in session.goal.shortfalls(goal_stats).items()
-            },
+            "shortfalls": session.goal.shortfalls(goal_stats),
         }
     return report
 
@@ -222,10 +219,15 @@ def _items(session: BuildSession) -> list[dict[str, Any]]:
         }
         if detail["unsupportedLines"]:
             described["unmodelled"] = detail["unsupportedLines"]
+        if detail["altVariantSlots"]:
+            described.update({key: detail[key] for key in ("variant", "altVariants")})
         if slot["name"] in session.pinned_slots:
             described["pinned"] = True
         if "flaskActive" in slot:
             described["inUse"] = slot["flaskActive"]
+            described.update(
+                {key: slot[key] for key in ("minUptime", "avgUptime", "flaskSustained")}
+            )
             if slot["flaskApplied"] and not slot["flaskActive"]:
                 # Applied whatever its box says: Mageblood keeps it up.
                 described["keptUp"] = True

@@ -13,21 +13,72 @@ skills and how they are used, and the situation the build is judged in.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Mapping, Sequence
+from copy import deepcopy
+from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from pob_ai.engine import Engine, blocking_warnings
 
+from ._basis import (
+    combat_configuration,
+    combat_fitness,
+    flask_scorer,
+    flasks_off_stats,
+    without_temporary_flasks,
+)
 from .errors import SearchError
-from .gear import FLASK_SLOTS, GearSearchOptions, GearSearchResult, search_gear
+from .clusters import ClusterSearchOptions, ClusterSearchResult, search_clusters
+from ._sockets import main_link_limit
+from ._mageblood import search_mageblood
+from .gear import (
+    EQUIPMENT_SLOTS,
+    FLASK_SLOTS,
+    WICKERMAN_SLOTS,
+    GearSearchOptions,
+    GearSearchResult,
+    search_gear,
+)
 from .goal import Goal
+from .rares import RareQuality
 from .jewels import JewelSearchOptions, JewelSearchResult, search_jewels
+from .skills import (
+    SkillPackageOptions,
+    SkillPackageResult,
+    package_is_sustainable,
+    search_skills,
+)
 from .supports import SupportSearchOptions, SupportSearchResult, search_supports
 from .tree import TreeSearchOptions, TreeSearchResult, search_tree
 
 # A round has to improve fitness by more than this share for another round to follow.
 _WORTHWHILE_GAIN = 1e-3
-# Path of Building's item type for the tinctures that go into flask slots.
-_TINCTURE = "Tincture"
+_Result = TypeVar("_Result")
+
+
+class _FixedPoints:
+    """한 번의 전체 탐색에서 빌드를 전혀 쓰지 않고 끝난 단계만 재사용한다."""
+
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.stable: dict[str, tuple[int, object, Any]] = {}
+
+    def run(
+        self,
+        part: str,
+        search: Callable[..., _Result],
+        *args: Any,
+        basis: object = None,
+        **kwargs: Any,
+    ) -> _Result:
+        revision = self.engine.revision
+        previous = self.stable.get(part)
+        if self.engine.accelerated and previous and previous[:2] == (revision, basis):
+            return deepcopy(previous[2])
+        result = search(*args, **kwargs)
+        if self.engine.accelerated and revision == self.engine.revision:
+            self.stable[part] = (revision, basis, result)
+        return result
+
+
 #: The parts of a build a round searches, in the order it searches them. The jewels come before
 #: the tree: they say what an empty socket is worth to it.
 PARTS = ("supports", "gear", "flasks", "jewels", "tree")
@@ -66,7 +117,10 @@ class BuildSearchOptions:
     """The options of the searches, which of them run, and how many rounds they get at most.
 
     ``flasks`` are the options of ``search_gear`` for the flask slots. The tree search is given
-    the jewel the jewel search of the same round composed for empty sockets.
+    the jewel the jewel search of the same round composed for empty sockets. `honest` scores
+    post-hit combat with requirements assessed without temporary flasks. `pinned_flasks` retain
+    their item and activation state. An optional skill package fills spare sockets after the
+    passive phase. Later rounds must preserve the resources needed to sustain those skills.
     """
 
     tree: TreeSearchOptions = TreeSearchOptions()
@@ -76,6 +130,89 @@ class BuildSearchOptions:
     supports: SupportSearchOptions = SupportSearchOptions()
     rounds: int = 2
     parts: tuple[str, ...] = PARTS
+    honest: bool = False
+    pinned_flasks: frozenset[str] = frozenset()
+    skip_unmeasurable_flasks: bool = False
+    skill_package: SkillPackageOptions | None = None
+    clusters: ClusterSearchOptions | None = None
+    endgame: bool = False
+
+    def with_power_search(
+        self,
+        level: int,
+        *,
+        anoint: bool = True,
+        weapon_pairs: bool = True,
+        bench: bool = True,
+        eldritch: bool = True,
+        skill_package: bool = True,
+        clusters: bool = True,
+        endgame: bool = False,
+    ) -> BuildSearchOptions:
+        """Enable character-level equipment crafting and standalone skill selection."""
+
+        def crafting(quality: RareQuality | None) -> RareQuality | None:
+            if endgame and quality:
+                return replace(
+                    quality,
+                    tier=1,
+                    roll=1.0,
+                    item_level=86,
+                    bench=bench,
+                    eldritch=eldritch,
+                )
+            return quality
+
+        quality = crafting(self.gear.rares)
+        gear = replace(
+            self.gear,
+            slots=(
+                *EQUIPMENT_SLOTS,
+                *(s for s in WICKERMAN_SLOTS if s not in self.tree.locked_sockets),
+            )
+            if self.gear.slots == EQUIPMENT_SLOTS
+            else self.gear.slots,
+            anoint=anoint,
+            weapon_pairs=weapon_pairs,
+            scaling_bases=self.gear.scaling_bases or endgame,
+            all_variants=self.gear.all_variants or endgame,
+            rares=replace(
+                quality, bench=bench, eldritch=eldritch and (endgame or level >= 75)
+            )
+            if quality
+            else None,
+        )
+        return replace(
+            self,
+            gear=gear,
+            endgame=endgame,
+            supports=replace(self.supports, exceptional=True)
+            if endgame
+            else self.supports,
+            jewels=replace(
+                self.jewels,
+                all_variants=True,
+                tree_jewels=True,
+                rares=crafting(self.jewels.rares),
+            )
+            if endgame
+            else self.jewels,
+            flasks=replace(
+                self.flasks,
+                rares=crafting(self.flasks.rares),
+            )
+            if endgame
+            else self.flasks,
+            clusters=ClusterSearchOptions(
+                item_level=quality.item_level if quality else (86 if endgame else 84),
+                node_counts=(8, 12) if endgame else (8,),
+            )
+            if clusters
+            else None,
+            skill_package=SkillPackageOptions(self.supports.excluded)
+            if skill_package
+            else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -87,6 +224,8 @@ class SearchRound:
     tree: TreeSearchResult | None
     flasks: GearSearchResult | None = None
     jewels: JewelSearchResult | None = None
+    skill_package: SkillPackageResult | None = None
+    clusters: ClusterSearchResult | None = None
 
 
 @dataclass
@@ -109,6 +248,7 @@ class BuildSearchResult:
     #: time, as Path of Building counts them; this is what rests on that. Tinctures, which go into
     #: flask slots too, stay as they are.
     shortfalls_without_flasks: dict[str, float] = field(default_factory=dict)
+    honest: bool = False
 
 
 def search_build(
@@ -127,82 +267,246 @@ def search_build(
     if unknown or not options.parts:
         raise SearchError(f"a build search runs some of {PARTS}; got {options.parts}")
     report = progress or (lambda line: None)
-    fitness_before = fitness = goal.fitness(engine.evaluate(goal.stats)["stats"])
     rounds: list[SearchRound] = []
-    for number in range(1, options.rounds + 1):
-        before = fitness
-        supports = gear = flasks = jewels = tree = None
-        if "supports" in options.parts:
-            supports = search_supports(engine, goal, options.supports)
-            report(_line(number, "supports", supports.fitness_before, supports.fitness))
-            fitness = supports.fitness
-        if "gear" in options.parts:
-            gear = search_gear(
-                engine, goal, options.gear, _detail(report, number, "gear")
-            )
-            report(_line(number, "gear", gear.fitness_before, gear.fitness))
-            fitness = gear.fitness
-        if "flasks" in options.parts:
-            flasks = search_gear(
-                engine, goal, options.flasks, _detail(report, number, "flasks")
-            )
-            report(_line(number, "flasks", flasks.fitness_before, flasks.fitness))
-            fitness = flasks.fitness
-        tree_options = options.tree
-        if "jewels" in options.parts:
-            jewels = search_jewels(
-                engine, goal, options.jewels, _detail(report, number, "jewels")
-            )
-            report(_line(number, "jewels", jewels.fitness_before, jewels.fitness))
-            fitness = jewels.fitness
-            tree_options = replace(tree_options, socket_jewel=jewels.socket_jewel)
-        if "tree" in options.parts:
-            tree = search_tree(
-                engine, goal, tree_options, _detail(report, number, "tree")
-            )
-            report(_line(number, "tree", tree.fitness_before, tree.fitness))
-            fitness = tree.fitness
-        rounds.append(SearchRound(supports, gear, tree, flasks, jewels))
-        # A round that took out what the caller ruled out may end below where it began and still
-        # not be the last: the other parts have not seen what took the place of it.
-        forced = any(
-            part is not None and part.ruled_out
-            for part in (supports, gear, flasks, jewels, tree)
+    fixed_points = _FixedPoints(engine)
+    retain_skills = False
+    before_low_life = None
+    with combat_configuration(engine, options.honest):
+        fitness_before = fitness = (
+            combat_fitness(engine, goal, options.pinned_flasks)
+            if options.honest
+            else goal.fitness(engine.evaluate(goal.stats)["stats"])
         )
-        if not forced and not fitness > before + abs(before) * _WORTHWHILE_GAIN:
-            break
+        for number in range(1, options.rounds + 1):
+            before = fitness
+            checkpoint = (
+                (engine.save_xml(), engine.summary()["name"]) if retain_skills else None
+            )
+            step = _search_round(engine, goal, options, number, report, fixed_points)
+            if checkpoint:
+                with without_temporary_flasks(
+                    engine, options.pinned_flasks, options.honest
+                ):
+                    sustainable = package_is_sustainable(engine, goal, before_low_life)
+                if not sustainable:
+                    engine.load_xml(*checkpoint)
+                    report(
+                        f"round {number}: retained the previous round to sustain its auxiliary skills"
+                    )
+                    break
+            rounds.append(step)
+            retain_skills = retain_skills or bool(
+                step.skill_package and step.skill_package.moves
+            )
+            if before_low_life is None and step.skill_package:
+                before_low_life = step.skill_package.before_low_life
+            parts = [
+                part
+                for part in (
+                    step.supports,
+                    step.gear,
+                    step.flasks,
+                    step.jewels,
+                    step.tree,
+                )
+                if part is not None
+            ]
+            fitness = (
+                combat_fitness(engine, goal, options.pinned_flasks)
+                if options.honest
+                else step.skill_package.fitness
+                if step.skill_package is not None
+                else step.clusters.fitness
+                if step.clusters is not None
+                else parts[-1].fitness
+            )
+            # 제외 항목을 제거했으면 다른 파츠가 바뀐 장비와 젬을 볼 기회를 한 번 더 준다.
+            if (
+                not any(part.ruled_out for part in parts)
+                and not fitness > before + abs(before) * _WORTHWHILE_GAIN
+            ):
+                break
 
     evaluation = engine.evaluate(goal.stats)
     return BuildSearchResult(
         fitness_before=fitness_before,
-        fitness=goal.fitness(evaluation["stats"]),
+        fitness=fitness if options.honest else goal.fitness(evaluation["stats"]),
         rounds=rounds,
         code=engine.export_code(),
         shortfalls=goal.shortfalls(evaluation["stats"]),
         warnings=blocking_warnings(evaluation["warnings"]),
         unsupported=engine.diagnostics()["unsupported"],
         shortfalls_without_flasks=_resting_on_flasks(engine, goal, evaluation["stats"]),
+        honest=options.honest,
     )
+
+
+def _search_round(
+    engine: Engine,
+    goal: Goal,
+    options: BuildSearchOptions,
+    number: int,
+    report: Callable[[str], None],
+    fixed_points: _FixedPoints,
+) -> SearchRound:
+    supports = gear = flasks = jewels = tree = None
+    skills = None
+    clusters = None
+    parts = set(options.parts)
+    fix_penalty = options.honest and "flasks" in parts and bool(goal.requirements)
+    scorer = None
+    with without_temporary_flasks(
+        engine,
+        options.pinned_flasks,
+        fix_penalty or (options.honest and bool(parts & {"supports", "gear"})),
+    ):
+        if "supports" in parts:
+            links = options.supports
+            if options.skill_package is not None:
+                links = replace(links, links=main_link_limit(engine, links.links))
+            supports = fixed_points.run(
+                "supports", search_supports, engine, goal, links, basis=links
+            )
+            report(_line(number, "supports", supports.fitness_before, supports.fitness))
+        if "gear" in parts:
+            gear = fixed_points.run(
+                "gear",
+                search_gear,
+                engine,
+                goal,
+                replace(
+                    options.gear,
+                    kept_supports=options.gear.kept_supports | options.supports.kept,
+                    excluded_passives=options.gear.excluded_passives
+                    | options.tree.excluded,
+                ),
+                _detail(report, number, "gear"),
+            )
+            report(_line(number, "gear", gear.fitness_before, gear.fitness))
+        if fix_penalty:
+            scorer = flask_scorer(goal, engine.evaluate(goal.stats)["stats"])
+
+    if "flasks" in parts:
+        available = tuple(
+            slot for slot in options.flasks.slots if slot not in options.pinned_flasks
+        )
+        if available and (options.skip_unmeasurable_flasks or options.endgame):
+            supported = {
+                s["name"]
+                for s in engine.item_slots()
+                if s.get("flaskReplacementSupported")
+            }
+            available = tuple(slot for slot in available if slot in supported)
+        flasks = fixed_points.run(
+            "flasks",
+            search_gear,
+            engine,
+            goal,
+            replace(options.flasks, slots=available),
+            _detail(report, number, "flasks"),
+            score=scorer,
+            basis=scorer,
+        )
+        report(_line(number, "flasks", flasks.fitness_before, flasks.fitness))
+        if options.endgame:
+            package = search_mageblood(
+                engine,
+                goal,
+                replace(
+                    options.gear,
+                    slots=options.gear.slots if gear else (),
+                    kept_supports=options.gear.kept_supports | options.supports.kept,
+                ),
+                options.flasks,
+                options.pinned_flasks,
+            )
+            if package:
+                if gear and package.belt:
+                    gear.moves.append(package.belt)
+                    gear.fitness = package.fitness
+                flasks.moves.extend(package.flasks)
+                flasks.fitness = package.fitness
+                report(_line(number, "Mageblood", package.before, package.fitness))
+    with without_temporary_flasks(
+        engine,
+        options.pinned_flasks,
+        options.honest
+        and (bool(parts & {"jewels", "tree"}) or options.skill_package is not None),
+    ):
+        tree_options = options.tree
+        if "jewels" in parts:
+            jewels = fixed_points.run(
+                "jewels",
+                search_jewels,
+                engine,
+                goal,
+                replace(
+                    options.jewels,
+                    locked=options.jewels.locked | tree_options.locked_sockets,
+                )
+                if options.jewels.tree_jewels
+                else options.jewels,
+                _detail(report, number, "jewels"),
+            )
+            report(_line(number, "jewels", jewels.fitness_before, jewels.fitness))
+            tree_options = replace(tree_options, socket_jewel=jewels.socket_jewel)
+        if "tree" in parts:
+            tree = fixed_points.run(
+                "tree",
+                search_tree,
+                engine,
+                goal,
+                tree_options,
+                _detail(report, number, "tree"),
+                basis=tree_options,
+            )
+            report(_line(number, "tree", tree.fitness_before, tree.fitness))
+            if options.clusters is not None:
+                cluster_options = options.clusters
+                if options.jewels.slots is not None:
+                    allowed = (
+                        options.jewels.slots
+                        if cluster_options.slots is None
+                        else options.jewels.slots & cluster_options.slots
+                    )
+                    cluster_options = replace(cluster_options, slots=allowed)
+                clusters = fixed_points.run(
+                    "clusters",
+                    search_clusters,
+                    engine,
+                    goal,
+                    cluster_options,
+                    basis=tree_options,
+                    honest=False,
+                    tree=replace(
+                        tree_options,
+                        locked_sockets=tree_options.locked_sockets
+                        | options.jewels.locked,
+                    ),
+                )
+                for jewel in clusters.moves:
+                    allocation = ", ".join(jewel.notables) or (
+                        f"{jewel.small_passives} small passives allocated on a {jewel.craft['cluster']['nodes']}-passive jewel"
+                    )
+                    report(
+                        f"round {number}: cluster {jewel.slot}, {allocation}, fitness {jewel.fitness:.4g}"
+                    )
+        if options.skill_package is not None:
+            skills = fixed_points.run(
+                "skills", search_skills, engine, goal, options.skill_package
+            )
+            for skill in skills.moves:
+                report(
+                    f"round {number}: skills   {skill.name} ({skill.slot}), fitness {skill.fitness:.4g}"
+                )
+    return SearchRound(supports, gear, tree, flasks, jewels, skills, clusters)
 
 
 def _resting_on_flasks(
     engine: Engine, goal: Goal, stats: Mapping[str, Any]
 ) -> dict[str, float]:
     """The requirements met, or missed by less, only while the flasks are in use."""
-    # Tinctures go into flask slots too, but they are no flasks: they stay as they are.
-    ticked = [
-        slot["name"]
-        for slot in engine.item_slots()
-        if slot["kind"] == "flask"
-        and slot.get("flaskActive")
-        and "item" in slot
-        and slot["item"]["type"] != _TINCTURE
-    ]
-    if not ticked:
-        return {}
-    unticked = engine.what_if(
-        [{"flasks": {slot: False for slot in ticked}}], stats=goal.stats
-    )["results"][0]["stats"]
+    unticked = flasks_off_stats(engine, goal, stats)
     with_flasks = goal.shortfalls(stats)
     return {
         label: missed

@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from pob_ai.engine import Engine, default_repo_root
 from pob_ai.ladder import Corpus, PoeNinja
 
 from ..builds import BuildSessions
 from ..gamedata import GameData
-from ..toolbox import Toolbox
+from ..toolbox import Tool, Toolbox
 from . import inspection, lookup, searching, setup, validation
 from .common import Context
 
@@ -45,13 +46,22 @@ def create_toolbox(
         corpus=corpus or Corpus(),
         ninja=ninja or PoeNinja(),
     )
+
+    def guard(tool: Tool) -> Tool:
+        if "build" not in tool.input_schema["properties"]:
+            return tool
+
+        def call(arguments: dict[str, Any]) -> dict[str, Any]:
+            with sessions.foreground(arguments.get("build", "main")):
+                return tool.handler(arguments)
+
+        return replace(tool, handler=call)
+
     return Toolbox(
         [
-            *lookup.tools(context),
-            *setup.tools(context),
-            *searching.tools(context),
-            *inspection.tools(context),
-            *validation.tools(context),
+            guard(tool)
+            for module in (lookup, setup, searching, inspection, validation)
+            for tool in module.tools(context)
         ],
         close=sessions.close,
     )

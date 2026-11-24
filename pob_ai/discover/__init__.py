@@ -18,16 +18,50 @@ makes a whole build around one, next to the same search without it:
 
 from .errors import DiscoverError
 from .ideas import Idea, IdeaTrial, TrialBuild, try_idea
+from .interactions import FAMILIES, PARSE_STATES, SOURCE_KINDS, InteractionIndex
+from .matrix import MatrixEntry, MatrixOptions, MatrixResult, sweep_ascendancies
+from .portfolio import (
+    Archetype,
+    PortfolioOptions,
+    PortfolioResult,
+    PortfolioStage,
+    run_portfolio,
+)
 from .reasons import Explanation, LineWorth, explain, line_worth, reacts_to
+from .synergy import (
+    SynergyBundle,
+    SynergyOptions,
+    SynergyPiece,
+    SynergySurvey,
+    synthesize_synergies,
+)
 from .uniques import BREAKS, SLOTS, UniqueFit, UniqueSurvey, survey_uniques
 
 __all__ = [
+    "MatrixEntry",
+    "MatrixOptions",
+    "MatrixResult",
+    "sweep_ascendancies",
+    "SynergyBundle",
+    "SynergyOptions",
+    "SynergyPiece",
+    "SynergySurvey",
+    "synthesize_synergies",
+    "Archetype",
+    "PortfolioOptions",
+    "PortfolioResult",
+    "PortfolioStage",
+    "run_portfolio",
     "BREAKS",
+    "FAMILIES",
+    "PARSE_STATES",
+    "SOURCE_KINDS",
     "SLOTS",
     "DiscoverError",
     "Explanation",
     "Idea",
     "IdeaTrial",
+    "InteractionIndex",
     "LineWorth",
     "TrialBuild",
     "UniqueFit",

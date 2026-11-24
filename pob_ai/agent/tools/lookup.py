@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from pob_ai.discover import FAMILIES, PARSE_STATES, SOURCE_KINDS
+
 from ..toolbox import Tool
 from .common import Context, schema
 
@@ -25,6 +27,58 @@ def _limit(default: int) -> dict[str, Any]:
 def tools(context: Context) -> list[Tool]:
     data = context.data
     return [
+        Tool(
+            name="find_interactions",
+            description=(
+                "Explore build directions before choosing a class or skill. With no arguments, see "
+                "the mechanic families and cross-family interactions from this PoB version. Give a "
+                "family to browse its topics, then pass a topic key, game text or an entity name as "
+                "query for source lines, item variants and named inputs to effects. Related topics "
+                "share evidence. Actual build compatibility, DPS and uptime need a separate trial."
+            ),
+            input_schema=schema(
+                {
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Topic key, English game text or name, or a common Korean mechanic term.",
+                    },
+                    "family": {
+                        "type": "string",
+                        "enum": list(FAMILIES),
+                        "description": "Browse this family or restrict query matches to it.",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": list(SOURCE_KINDS),
+                        "description": "Restrict query evidence to this kind of source.",
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": ["input", "output"],
+                        "description": "For an exact topic key, find modifiers that depend on it (input) or change it (output).",
+                    },
+                    "parse": {
+                        "type": "string",
+                        "enum": list(PARSE_STATES),
+                        "description": "Browse lines by PoB's handling. Use unmodelled alone for its blind spots.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 25,
+                        "description": "Results per page, default 12. The overview previews up to three topics per family.",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Use nextOffset from the previous family or query page.",
+                    },
+                }
+            ),
+            handler=lambda arguments: data.interactions.explore(**arguments),
+            read_only=True,
+        ),
         Tool(
             name="list_classes",
             description=(
@@ -88,7 +142,8 @@ def tools(context: Context) -> list[Tool]:
         Tool(
             name="find_uniques",
             description=(
-                "Search unique items by title and modifier text. Lines listed under unmodelled are "
+                "Search unique items by title and default modifier text. find_interactions includes "
+                "alternative variants. Lines listed under unmodelled are "
                 "ones Path of Building leaves out of its calculation; the search skips such uniques "
                 "unless told otherwise, but you can equip and pin one with equip_item."
             ),

@@ -8,9 +8,11 @@ root.
 
 | Package | Owns | Rules and details |
 |---|---|---|
-| `engine/` | A Python API over PoB's calculation engine: one `Engine`, one worker process, one build. | `engine/AGENTS.md` |
+| `engine/` | A Python API over PoB's calculation engine. Each engine owns one build and can distribute read-only comparisons. | `engine/AGENTS.md` |
 | `search/` | Searching passives, equipment and support gems for a goal, with the engine as the judge. | `search/AGENTS.md` |
 | `validate/` | Judging a finished build: can it be played as calculated, what do its numbers rest on, how does it stand next to real characters. | `validate/AGENTS.md` |
+| `diagnose/` | Measuring how a loaded character scales, which mechanics hold it together, and what each slot or passive branch contributes. | `diagnose/AGENTS.md` |
+| `improve/` | Upgrading an imported character within slot and refund budgets, preserving its core and reporting the actual changes. | `improve/AGENTS.md` |
 | `ladder/` | Real characters as the yardstick: taken from poe.ninja one at a time and kept on disk. | `ladder/AGENTS.md` |
 | `discover/` | Finding build ideas: what fits a skill unusually well and is not what the characters using it do, measured on real characters, and why it fits; then a whole build made around an idea, next to the same search without it. | `discover/AGENTS.md` |
 | `agent/` | Tools for a language model to design builds with, served over MCP. The model decides what kind of build it is and whether the result could be played. | `agent/AGENTS.md` |
@@ -18,18 +20,37 @@ root.
 | `out/` | Builds exported through the agent's tools. Ignored by git. | |
 | `corpus/` | The real characters that were downloaded. Ignored by git. | |
 
-Dependency direction, exported names only:
+Each package uses the public APIs of its dependencies.
+
+`discover.run_portfolio` scouts two to five hypotheses from a common character and fully searches
+the best one or two. Whole-build searches can craft eight-passive large cluster jewels and pay for
+their paths and notables on the live tree.
+
+`discover.sweep_ascendancies` compares the native ascendancies from their own class starts,
+preserving the named equipment, the main skill and its explicitly kept supports. The matrix CLI
+and the agent's `run_ascendancy_matrix` export the finalists and their four measured combat conditions.
+
+The high-level build, trial and upgrade searches share equipment options for anoints, both weapon
+slots, bench crafts and Eldritch implicits, plus an auxiliary skill package constrained by the
+character's sockets and unreserved resources. The engine owns item and skill legality.
 
 ```
-agent ─┬→ discover ─┬→ search ─────────────→ engine ─→ worker ─→ PoB src/
-       │            └→ ladder ─→ validate ─↗
-       ├→ search
-       └→ ladder
+agent    → improve, diagnose, discover, search, ladder, validate, engine
+improve  → diagnose, search, validate, engine
+diagnose → validate, engine
+discover → search, ladder, validate, engine
+ladder   → validate, engine
+search   → validate, engine
+validate → engine
+engine   → worker → PoB src/
 ```
 
-A layer imports what the layers below it export, nothing deeper. `search` and `validate` do not
-know each other. `discover` uses `search`, `ladder`, `validate` and `engine`; of the packages, only
-`agent` uses it.
+`load_build` brings an existing character into a named agent session from PoB XML or a share code.
+`diagnose_build` reads that character through `diagnose` and reports measurements under its current configuration.
+`improve_build` searches its weakest eligible slots and passive branches, retains a strict gain
+on the chosen combat basis, and publishes before and after PoB codes together.
+Agent and CLI searches use validation's post-hit settings and check permanent choices without
+temporary unpinned flasks. The exported build keeps the caller's combat configuration.
 
 ## Rules for the whole project
 
@@ -80,6 +101,7 @@ python -m ruff check pob_ai
 python -m ruff format --check pob_ai
 python -m mypy pob_ai --ignore-missing-imports
 python -m pob_ai.search --class Witch --ascendancy Elementalist --skill Arc --level 90
+python -m pob_ai.improve pob_ai/out/my-build.txt --scope surgical
 python -m pob_ai.ladder compare pob_ai/out/<build>.txt
 python -m pob_ai.discover uniques --skill "Lightning Arrow" --unworn
 python -m pob_ai.discover try --class Ranger --ascendancy Deadeye --skill "Lightning Arrow" --unique Amulet "Natural Hierarchy"

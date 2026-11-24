@@ -1,4 +1,4 @@
-"""Client side of the engine bridge: one ``Engine`` object drives one Path of Building worker process."""
+"""Client side of the engine bridge for one build and its read-only calculation workers."""
 
 from __future__ import annotations
 
@@ -9,8 +9,12 @@ import queue
 import subprocess
 import sys
 import threading
+from time import perf_counter
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
+
+from ._batch import MUTATIONS, WhatIfBatches
 
 from .errors import (
     EngineClosedError,
@@ -53,8 +57,9 @@ def _restore_non_finite(value: Any) -> Any:
 class Engine:
     """A running Path of Building calculation engine holding at most one build.
 
-    Each engine owns a worker process. Commands are synchronous; ``call`` is safe to use from several
-    threads but runs one command at a time. Close the engine (or use it as a context manager) when done.
+    The primary worker owns the build. Commands are synchronous and serialized across callers.
+    Large what-if batches may use replicas. Set ``workers`` to cap total workers from 1 to 12,
+    or use ``accelerated=False`` for serial reference calculations. Close the engine to release all workers.
 
     A command that Path of Building rejects raises ``EngineCommandError`` and leaves the build as it
     was. A worker that dies or stops answering raises ``EngineCrashedError`` or ``EngineTimeoutError``;
@@ -67,7 +72,18 @@ class Engine:
         *,
         startup_timeout: float = 120.0,
         request_timeout: float = 300.0,
+        accelerated: bool = True,
+        workers: int | None = None,
     ) -> None:
+        if workers is not None and (type(workers) is not int or not 1 <= workers <= 12):
+            raise ValueError("workers must be between 1 and 12")
+        self._accelerated = accelerated
+        self._startup_timeout = startup_timeout
+        self._revision = 0
+        self._state_lock = threading.RLock()
+        self._batches = WhatIfBatches(
+            workers or min(8, max(1, (os.cpu_count() or 1) // 4)), workers is None
+        )
         self._repo_root = (
             Path(repo_root).resolve() if repo_root is not None else default_repo_root()
         )
@@ -80,6 +96,7 @@ class Engine:
         )
         self._next_id = 0
         self._closed = False
+        startup_started = perf_counter()
         self._process = subprocess.Popen(
             [
                 sys.executable,
@@ -112,6 +129,7 @@ class Engine:
                 )
             #: Versions and data volumes reported by the engine (see ``engine.info``).
             self.info: dict[str, Any] = self.call("engine.info")
+            self._batches.startup_seconds = perf_counter() - startup_started
         except EngineStartupError:
             self._terminate()
             raise
@@ -198,6 +216,48 @@ class Engine:
 
         ``params`` are sent as given; the convenience methods below are thin wrappers around this.
         """
+        with self._state_lock:
+            if self._closed:
+                raise EngineClosedError("the engine has been closed")
+            if (
+                command == "calc.what_if"
+                and self._accelerated
+                and isinstance(params.get("cases"), list)
+            ):
+                cases = params.pop("cases")
+                return self._batches.evaluate(
+                    self, cases, {**params, "accelerate": True}
+                )
+            start = perf_counter()
+            result = self._request(command, **params)
+            if command in MUTATIONS:
+                self._revision += 1
+                if self._accelerated:
+                    self._batches.changed(
+                        command, params, perf_counter() - start, self.request_timeout
+                    )
+            return result
+
+    @property
+    def accelerated(self) -> bool:
+        """동일한 빌드 상태에서 계산한 탐색 결과를 재사용할 수 있는가."""
+        return self._accelerated
+
+    @property
+    def revision(self) -> int:
+        """이 엔진에서 성공적으로 적용한 빌드 변경 명령의 일련번호."""
+        return self._revision
+
+    def _replica(self) -> Engine:
+        return Engine(
+            self._repo_root,
+            startup_timeout=self._startup_timeout,
+            request_timeout=self.request_timeout,
+            accelerated=False,
+            workers=1,
+        )
+
+    def _request(self, command: str, /, **params: Any) -> Any:
         with self._lock:
             if self._closed:
                 raise EngineClosedError("the engine has been closed")
@@ -245,6 +305,11 @@ class Engine:
 
     def close(self) -> None:
         """Stop the worker. Closing twice is fine."""
+        with self._state_lock:
+            self._batches.close()
+            self._close_primary()
+
+    def _close_primary(self) -> None:
         with self._lock:
             if self._closed:
                 return
@@ -297,6 +362,16 @@ class Engine:
         """The active build as Path of Building XML."""
         return self.call("build.save_xml")["xml"]
 
+    def core_template(
+        self, kept_supports: Iterable[str] = (), pinned_slots: Iterable[str] = ()
+    ) -> str:
+        """같은 트리 버전에서 주 스킬과 지정한 보조 젬을 보존하는 빈 빌드 XML."""
+        return self.call(
+            "build.core_template",
+            supports=list(kept_supports),
+            slots=list(pinned_slots),
+        )["xml"]
+
     def import_code(self, code: str, name: str | None = None) -> dict[str, Any]:
         """Load a build from a Path of Building share code and return its summary."""
         return self.call("build.import_code", **_without_none(code=code, name=name))
@@ -304,6 +379,21 @@ class Engine:
     def export_code(self) -> str:
         """The active build as a share code that Path of Building's "Import from code" accepts."""
         return self.call("build.export_code")["code"]
+
+    @contextmanager
+    def isolated_copy(self) -> Iterator[Engine]:
+        """A separate worker on the same PoB installation holding this build's saved state."""
+        with self._state_lock:
+            name, xml = self.summary()["name"], self.save_xml()
+        with Engine(
+            self._repo_root,
+            startup_timeout=self._startup_timeout,
+            request_timeout=self.request_timeout,
+            accelerated=self.accelerated,
+            workers=None if self._batches.automatic else self._batches.workers,
+        ) as other:
+            other.load_xml(xml, name)
+            yield other
 
     def summary(self) -> dict[str, Any]:
         """Name, class, level and passive point usage of the active build."""
@@ -345,9 +435,11 @@ class Engine:
     # Configuration
     # ------------------------------------------------------------------------------------------
 
-    def config_options(self) -> list[dict[str, Any]]:
-        """Every option of Path of Building's Configuration tab."""
-        return self.call("config.options")["options"]
+    def config_options(self, *, visibility: bool = False) -> list[dict[str, Any]]:
+        """Every Configuration option, optionally with the game references that control its visibility."""
+        return self.call(
+            "config.options", **_without_none(visibility=visibility or None)
+        )["options"]
 
     def get_config(self) -> dict[str, Any]:
         """Current values, placeholders and custom modifier text of the active config set.
@@ -372,13 +464,28 @@ class Engine:
     # Skills
     # ------------------------------------------------------------------------------------------
 
-    def get_skills(self) -> dict[str, Any]:
+    def get_skills(self, *, applied_supports: bool = False) -> dict[str, Any]:
         """Socket groups of the active skill set, including the ones PoB derives from items."""
-        return self.call("skills.get")
+        return self.call(
+            "skills.get", **_without_none(appliedSupports=applied_supports or None)
+        )
 
-    def gems(self, support: bool | None = None) -> list[dict[str, Any]]:
-        """The gems of Path of Building's database; ``support`` narrows to support or to skill gems."""
-        return self.call("skills.gems", **_without_none(support=support))["gems"]
+    def gems(
+        self,
+        support: bool | None = None,
+        *,
+        types: bool = False,
+        requirements: bool = False,
+    ) -> list[dict[str, Any]]:
+        """The gem catalogue, optionally with native skill types and ordered support type expressions."""
+        return self.call(
+            "skills.gems",
+            **_without_none(
+                support=support,
+                types=(types or requirements) or None,
+                requirements=requirements or None,
+            ),
+        )["gems"]
 
     def set_skills(
         self, groups: Sequence[Mapping[str, Any]], main_socket_group: int = 1
@@ -388,9 +495,47 @@ class Engine:
             "skills.set", groups=list(groups), mainSocketGroup=main_socket_group
         )
 
+    def add_skill_groups(self, groups: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Append linked gem groups, retaining imported settings and the selected skill.
+
+        Preview each group's full spec with ``what_if([{"addGroup": group}])``.
+        """
+        return self.call("skills.add_groups", groups=list(groups))
+
+    def change_gem(
+        self,
+        group: int,
+        index: int,
+        name: str | None,
+        *,
+        quality: int = 0,
+        level: int | None = None,
+        slot: str | None = None,
+        skill_part: int | None = None,
+    ) -> dict[str, Any]:
+        """Replace, append or remove a gem in place. Index 1 in the next group creates a
+        standalone group at the optional equipment slot. Existing groups retain their settings.
+        """
+        return self.call(
+            "skills.change_gem",
+            group=group,
+            index=index,
+            name=name,
+            quality=quality,
+            **_without_none(level=level, slot=slot, skillPart=skill_part),
+        )
+
     # ------------------------------------------------------------------------------------------
-    # Passive tree
+    # 패시브 트리
     # ------------------------------------------------------------------------------------------
+
+    def anoints(self) -> list[dict[str, Any]]:
+        """Oil-recipe notables in the active tree, including Blight-only notables."""
+        return self.call("tree.anoints")["nodes"]
+
+    def cluster_nodes(self, socket: int) -> list[dict[str, Any]]:
+        """Passives and nested sockets generated by the jewel in one outer socket."""
+        return self.call("tree.cluster_nodes", socket=socket)["nodes"]
 
     def nodes(
         self,
@@ -486,8 +631,17 @@ class Engine:
         variant: str | None = None,
         craft: Mapping[str, Any] | None = None,
         without: Sequence[int] | None = None,
+        anoint: str | None = None,
+        *,
+        alt_variants: Sequence[str] | None = None,
+        variant_groups: Mapping[str, int] | None = None,
+        foulborn: Sequence[str] | None = None,
+        unique_roll: float | None = None,
     ) -> dict[str, Any]:
         """Put an item into a slot: ``raw`` item text, the title of a ``unique``, or a ``craft`` spec.
+
+        ``alt_variants`` names successive alternate selections after ``variant``. Unspecified
+        alternate slots keep the selection in the provided item.
 
         A craft spec makes a rare: ``{"base": name, "prefixes": [{"mod": id, "range": 0..1}],
         "suffixes": [...]}`` (see ``item_bases`` and ``affixes``). For raw and unique items,
@@ -504,8 +658,13 @@ class Engine:
                 raw=raw,
                 unique=unique,
                 variant=variant,
+                alt_variants=alt_variants,
+                variant_groups=variant_groups,
+                foulborn=foulborn,
+                unique_roll=unique_roll,
                 craft=dict(craft) if craft is not None else None,
                 without=list(without) if without is not None else None,
+                anoint=anoint,
             ),
         )
 
@@ -513,14 +672,57 @@ class Engine:
         """The item bases a rare for the slot can be made from, with implicits and requirements."""
         return self.call("craft.bases", slot=slot)["bases"]
 
-    def affixes(self, craft: Mapping[str, Any]) -> dict[str, Any]:
+    def viscera(self, slot: str) -> list[str]:
+        """해당 위커맨 부위에 장착할 수 있는 PoB 원본 아이템 텍스트."""
+        return self.call("items.viscera", slot=slot)["items"]
+
+    def cluster_options(self, base: str = "Large Cluster Jewel") -> dict[str, Any]:
+        """Cluster enchants, legal notable affixes and their active-tree passive effects."""
+        return self.call("craft.cluster_options", base=base)
+
+    def item_candidates(
+        self, slot: str, items: Sequence[Mapping[str, Any]], *, selection: bool = False
+    ) -> list[dict[str, Any]]:
+        """Resolve item specs and check them against the current equipment set."""
+        return self.call(
+            "items.candidates",
+            slot=slot,
+            items=list(items),
+            **({"selection": True} if selection else {}),
+        )["entries"]
+
+    def affixes(
+        self,
+        craft: Mapping[str, Any],
+        *,
+        bench: bool = False,
+        eldritch_tier: int | None = None,
+    ) -> dict[str, Any]:
         """The affixes a crafted rare can still take.
 
         ``affixes`` lists them (tiers of one modifier share a ``family``; a higher ``level`` is a
         higher tier), ``prefixes`` and ``suffixes`` say how many slots the item has and uses, and
         ``item`` describes the item as it stands.
         """
-        return self.call("craft.affixes", craft=dict(craft))
+        return self.call(
+            "craft.affixes",
+            craft=dict(craft),
+            **_without_none(bench=bench or None, eldritchTier=eldritch_tier),
+        )
+
+    def affix_pools(
+        self,
+        crafts: Sequence[Mapping[str, Any]],
+        *,
+        bench: bool = False,
+        eldritch_tier: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """각 제작 아이템의 동일 단계 접사 목록을 입력 순서대로 읽는다."""
+        return self.call(
+            "craft.affix_pools",
+            crafts=list(crafts),
+            **_without_none(bench=bench or None, eldritchTier=eldritch_tier),
+        )
 
     def unequip(self, slot: str) -> dict[str, Any]:
         """Empty a slot; passives that only the removed jewel provided are listed as ``deallocated``."""
@@ -535,6 +737,8 @@ class Engine:
         item_type: str | None = None,
         slot: str | None = None,
         text: bool = False,
+        *,
+        choices: bool = False,
     ) -> list[dict[str, Any]]:
         """Path of Building's unique item database, optionally filtered by base type or by slot.
 
@@ -543,12 +747,20 @@ class Engine:
         """
         return self.call(
             "items.uniques",
-            **_without_none(type=item_type, slot=slot, text=text or None),
+            **_without_none(
+                type=item_type, slot=slot, text=text or None, choices=choices or None
+            ),
         )["uniques"]
 
     def unique(self, title: str) -> dict[str, Any]:
         """One unique with its full text and the lines Path of Building does not support."""
         return self.call("items.unique", title=title)
+
+    def modifier_catalogue(self) -> dict[str, Any]:
+        """Static unique and latest-tree modifier lines, their variant selectors and named
+        stat/condition/counter relationships. Independent of the character's equipment and tree.
+        """
+        return self.call("engine.modifier_catalogue")
 
     # ------------------------------------------------------------------------------------------
     # Calculation
@@ -557,10 +769,17 @@ class Engine:
     def evaluate(self, stats: Sequence[str] | str | None = None) -> dict[str, Any]:
         """Stats of the active build: PoB's sidebar stats by default, ``"all"``, or the named outputs.
 
+        ``Flask1MinUptime`` and ``Flask1AvgUptime`` (through slot 5) are percentages based on
+        guaranteed periodic boss-fight charges and average charge consumption.
+
         ``mainSkill`` names the main skill, whether it is disabled, whether it summons minions and
         whether PoB counts those as staying (``permanentMinion``: golems, spectres, zombies).
         """
         return self.call("calc.evaluate", **_without_none(stats=stats))
+
+    def modifier_inputs(self, keys: Sequence[str]) -> dict[str, Any]:
+        """Resolved conditions, counters, stats and applicability flags of the active skill."""
+        return self.call("calc.modifier_inputs", keys=list(keys))
 
     def what_if(
         self,
@@ -570,12 +789,18 @@ class Engine:
     ) -> dict[str, Any]:
         """Evaluate hypothetical changes without applying them (see ``calc.what_if``).
 
+        Request the flask uptime stats to measure periodic charge generation in each case.
+        An item with ``slot`` and ``remove=True`` measures emptying the slot.
+        ``addGroup`` accepts a new socket group with a linked list of gems and an optional
+        equipment slot, exactly as one entry to ``add_skill_groups``.
+
         A case may add or remove passives, stand in an item, change a gem, and name the
         circumstances it is judged in. The ``item`` uses the same spec as ``equip``, including
-        its ``slot`` and optional ``without`` explicit line indices. Use ``{"config": {option: value}}``
+        its ``slot``, optional amulet ``anoint`` and ``without`` explicit line indices. Use ``{"config": {option: value}}``
         for other configuration (``None`` puts an option at its default),
         ``{"flasks": {slot: bool}}`` for which flasks count as in use, and ``{"customMods": False}``
-        to omit the custom modifiers of its configuration. Jewels that change the tree itself
+        to omit the custom modifiers of its configuration. ``extraMods`` adds fully parsed modifier
+        lines just for that case, including when the original custom modifiers are off. Jewels that change the tree itself
         (cluster, timeless, Intuitive Leap-like) cannot be stood in for and raise
         ``unsupported_what_if``; equip those and call ``evaluate``.
         """

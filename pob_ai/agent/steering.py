@@ -19,34 +19,22 @@ STEERING_PROPERTIES: dict[str, Any] = {
     "keep_gems": {
         "type": "array",
         "items": {"type": "string"},
-        "description": (
-            "Supports you linked to the main skill that the search must not replace, by exact "
-            "name. Supports that change how the skill is used are kept anyway."
-        ),
+        "description": "Keep these linked supports by exact name.",
     },
     "avoid_gems": {
         "type": "array",
         "items": {"type": "string"},
-        "description": (
-            "Supports the main skill must not be linked to, by exact name: ones whose number "
-            "hides what they cost the build in play. Linked ones are taken out."
-        ),
+        "description": "Remove and exclude these named supports.",
     },
     "avoid_uniques": {
         "type": "array",
         "items": {"type": "string"},
-        "description": (
-            "Uniques no searched slot may hold, by exact title. Worn ones are taken off."
-        ),
+        "description": "Remove and exclude these unique titles.",
     },
     "avoid_passives": {
         "type": "array",
-        "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
-        "description": (
-            "Passives the tree must not have, by id or by the exact name of a keystone or "
-            "notable. They are not taken, not passed through on the way to others, and given "
-            "back where allocated."
-        ),
+        "items": {"type": ["integer", "string"]},
+        "description": "Refund and avoid these IDs or exact notable/keystone names.",
     },
 }
 

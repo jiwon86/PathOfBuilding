@@ -9,10 +9,15 @@ builds on novel ideas that work, not the most damage.
 | Path | Owns |
 |---|---|
 | `__init__.py` | Public API. Other packages import from here only. |
+| `interactions.py` | `InteractionIndex.explore` browses mechanics before choosing a character. The overview groups native PoB topics and shows named modifier inputs leading to outputs. Evidence preserves the source line, variant, skill-type rules, configuration visibility and parser status. |
 | `uniques.py` | `survey_uniques`: every modelled unique for the armour and jewellery slots put on every kept character, ranked for one skill against the others (`UniqueFit`, `UniqueSurvey`). |
 | `reasons.py` | `explain`: what each line of a unique is worth on the characters using the skill (the build without the line), and what the line reacts to (`reacts_to`, from Path of Building's parse: conditions, multipliers, stats, skill types). `line_worth`: the same on one build. |
 | `ideas.py` | `try_idea`: a whole build searched with an idea (`Idea`: items pinned, skills added) and the same search without it, from the same start, both judged (`IdeaTrial`, `TrialBuild`). |
 | `errors.py` | `DiscoverError`. |
+| `portfolio.py` | `run_portfolio` scouts named archetypes on identical starting XML, develops the finalists and leaves the winner loaded. |
+| `matrix.py` | `sweep_ascendancies` extracts a common item and skill core, scouts each ascendancy from zero points, then ranks and exports the finalists. |
+| `_synergy_graph.py` | Matches parsed modifier inputs with equipment, current item variants and reachable passive effects. |
+| `synergy.py` | `synthesize_synergies` builds and measures joint hypotheses on an isolated copy of the loaded character. |
 | `__main__.py` | `python -m pob_ai.discover uniques --skill <name> [--unworn] [--why N]`, and `try --class … --skill … --unique SLOT TITLE [--with-skills "GEM,GEM"]`. |
 
 Depends on `pob_ai.engine`, `pob_ai.search` (the searches a trial runs), `pob_ai.ladder` (the kept
@@ -59,9 +64,64 @@ tells a build's damage, the rules a finished build is judged by).
 - Putting the idea in may not empty a slot no search fills again (a pinned off hand under a
   two-handed weapon) or take passives away; that is refused, since the idea has to say what
   becomes of them.
+- The `try` CLI defaults to the search package's honest combat basis for both runs. An idea's
+  flask is pinned when assessing its other gear and skills. `--as-configured` uses the saved setup.
 - A finished build is read as a player would, not by the goal's number alone: the trial shows the
   hit pool after being hit, the numbers with the flasks not in use, and what the search met only
   while the flasks are up.
+
+## Ascendancy comparisons
+
+`sweep_ascendancies(engine, goal, MatrixOptions(...))` starts every candidate on its
+own class start at the original character level and tree version. The selected gem keeps
+its native level, quality, variant and skill settings. Specify the linked supports, original
+equipment slots or replacement item specs that belong to the core. The native template
+discards previous allocations, item sets, other skills and combat settings.
+Pass `combat_config` (CLI `--combat-config FILE`) to give all candidates the same native
+combat assumptions during search, scoring and export. The summary records these values.
+For an item-granted main skill, pin the granting equipment. Chosen supports physically
+socketed in that equipment keep their native levels and qualities. Both search stages
+check the active golem count and the linked sockets available to the resulting groups.
+
+Each selected primary ascendancy scouts each applicable named archetype using the same
+search budget. The default field comes from the native tree. A fixed bloodline and point
+cap apply to every stage. A variant can require its own physical uptime or reservation.
+Up to five entries advance. A required ascendancy advances its best scout; an exact
+`Ascendancy / Variant` label advances that entry. Remaining places go to the highest
+ranked distinct ascendancies, then other variants when places remain. Errors identify
+the failed stage. A required finalist must finish.
+
+The original build remains available until a winner can be loaded. Each worker has a
+separate PoB process. `MatrixResult.export(directory)` publishes one summary and the
+ranked finalist codes together in a new directory. The summary includes all scouts,
+their starting point usage, four combat conditions and the actual validation findings.
+Use `python -m pob_ai.discover matrix --help` for a new seed or a PoB export.
+
+## Synthesized hypotheses
+
+- Start with a loaded character and call `synthesize_synergies(engine, goal)`. An optional
+  `SynergyOptions(query=..., topic=..., max_probes=..., limit=...)` narrows the evidence or the
+  measurement budget. The default covers up to 36 joint proposals across reservation, shrine
+  and other named modifier inputs. Each source supplies its PoB modifier text and selectors.
+- All counterfactuals start on the same saved character, with manual combat assumptions cleared
+  and the post-hit combat settings applied. The original worker retains its name, configuration
+  and equipment. A flask contributes to the boss objective only with guaranteed full uptime.
+  Temporary unpinned flasks are also switched off when measuring requirement floors.
+- The survey measures each functional piece by itself. A physical arrangement such as a timeless
+  jewel, its converted keystone and the empty slots it needs forms one independently replayable
+  piece. The ranking subtracts the sum of positive individual gains from the joint gain.
+  Results expose the required slots and passives, gem levels, causal inputs, both fitness values
+  and the guaranteed uptime. The best measured variant of each composition is returned.
+- Native main-skill flags guide the order of payoff candidates. Each proposed payoff passive
+  must also lose measurable fitness when only that node is switched off, with its travel nodes
+  still allocated. A path's attributes cannot establish a spell-only multiplier on an attack.
+- `run_portfolio(engine, [Archetype("Seed"), b.archetype], b.with_requirements(goal))` replays a
+  measured bundle. Item specs accept `{"remove": true}` to keep a slot empty during search.
+  A supplied jewel activates and pins its reachable socket before transformed passives are resolved.
+- Capability flags for a possible random shrine do not establish which shrine affects the player.
+  The measured shrine route needs an active buff that changes the amplifier's input. Unavailable
+  links, attribute or resource shortfalls, and hypotheses with no excess gain are reported among
+  rejected probes. A survey can return zero bundles.
 
 ## The first survey
 
@@ -124,12 +184,16 @@ judged honestly the idea trades damage for defence.
 
 ## Known limits
 
-- Only Helmet, Body Armour, Gloves, Boots, Amulet, a ring and Belt. Weapons decide which skills
+The trial CLI uses the same character-level options on both sides for anoints, weapon pairs,
+rare crafting and auxiliary skills. Use `--no-skill-package` to isolate an idea's supplied groups.
+
+- The measured unique survey covers Helmet, Body Armour, Gloves, Boots, Amulet, a ring and Belt. Weapons decide which skills
   can be used at all, and jewels and flasks are not measured yet.
 - The survey puts one unique at a time in place of what is there, with the rest of the build as
   it is; an idea that needs the build changed around it is judged without those changes. That is
-  what `try_idea` is for, one idea at a time: which ideas to try is still a person's or a model's
-  choice.
+  what `try_idea` measures. Use `run_portfolio` to compare two to five proposed directions. Each
+  finalist continues from its scout under the full search options. Playability and combat fitness
+  use the seed's shared conditions. Each export keeps its own specified configuration.
 - A trial's two builds are only as good as the search and its goal: the goal counts a hit pool
   that holds until the first hit and a cost a flask pays as if they lasted, and the search uses
   that (Lavianga's Spirit above).

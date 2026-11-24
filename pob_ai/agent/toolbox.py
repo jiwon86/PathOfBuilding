@@ -12,7 +12,10 @@ from typing import Any, Callable, Mapping, Sequence
 
 import jsonschema
 
+from pob_ai.diagnose import DiagnoseError
+from pob_ai.discover import DiscoverError
 from pob_ai.engine import EngineCommandError, EngineError
+from pob_ai.improve import ImproveError
 from pob_ai.search import SearchError
 
 
@@ -70,9 +73,13 @@ class Toolbox:
             # Path of Building refused the request; its message says why and the build is unchanged.
             detail = f" {error.details}" if error.details else ""
             raise ToolError(f"{name}: {error.code}: {error.message}{detail}") from error
-        except SearchError as error:
+        except (DiagnoseError, DiscoverError, ImproveError, SearchError) as error:
             raise ToolError(f"{name}: {error}") from error
         except EngineError as error:
+            if name == "load_build":
+                raise ToolError(
+                    f"{name}: the import engine failed ({error})"
+                ) from error
             # The engine process died or stopped answering; the build it held is gone.
             raise ToolError(
                 f"{name}: the engine failed and its build is lost ({error}); start the build again"

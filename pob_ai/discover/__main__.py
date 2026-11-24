@@ -16,10 +16,12 @@ for a level 90 character.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from contextlib import ExitStack
 from pathlib import Path
+from uuid import uuid4
 from typing import Any
 
 from pob_ai.engine import Engine, EngineCommandError
@@ -31,6 +33,8 @@ from pob_ai.search import (
     GearSearchOptions,
     JewelSearchOptions,
     RareQuality,
+    PARTS,
+    Requirement,
     SearchError,
     SupportSearchOptions,
     TreeSearchOptions,
@@ -40,6 +44,8 @@ from pob_ai.validate import CAUTION, ERROR, LIKE_FOR_LIKE, damage
 
 from .errors import DiscoverError
 from .ideas import Idea, IdeaTrial, TrialBuild, try_idea
+from .matrix import MatrixOptions, sweep_ascendancies
+from .portfolio import Archetype
 from .reasons import Explanation, explain
 from .uniques import BREAKS, SLOTS, UniqueFit, UniqueSurvey, survey_uniques
 
@@ -66,6 +72,53 @@ def main(argv: list[str] | None = None) -> int:
         help="folder of the kept characters (default: pob_ai/corpus)",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    matrix = commands.add_parser(
+        "matrix", help="rebuild ascendancies from a shared core on empty trees"
+    )
+    matrix.add_argument(
+        "build", nargs="?", type=Path, help="PoB XML or share-code file"
+    )
+    matrix.add_argument("--skill", help="main gem for a new seed")
+    matrix.add_argument("--level", type=int, default=90, help="level for a new seed")
+    matrix.add_argument(
+        "--ascendancy",
+        action="append",
+        dest="ascendancies",
+        help="repeat to restrict the field",
+    )
+    matrix.add_argument(
+        "--pin", action="append", default=[], help="original equipment slot to retain"
+    )
+    matrix.add_argument("--keep-support", action="append", default=[])
+    matrix.add_argument(
+        "--combat-config",
+        type=Path,
+        help="JSON of native combat settings for every candidate",
+    )
+    matrix.add_argument(
+        "--core-items",
+        type=Path,
+        help="JSON mapping slots to equip/remove specifications",
+    )
+    matrix.add_argument("--variants", type=Path, help="JSON array of named archetypes")
+    matrix.add_argument(
+        "--variant-requirements",
+        type=Path,
+        help="JSON mapping variant names to lists of stat/min/tolerance requirements",
+    )
+    matrix.add_argument("--bloodline")
+    matrix.add_argument("--bloodline-points", type=int)
+    matrix.add_argument("--finalists", type=int, default=3)
+    matrix.add_argument("--include-in-finals", action="append", default=[])
+    matrix.add_argument("--workers", type=int, default=1)
+    matrix.add_argument("--parts", choices=PARTS, nargs="+", default=PARTS)
+    matrix.add_argument("--rounds", type=int, default=2)
+    matrix.add_argument("--links", type=int, default=6)
+    matrix.add_argument(
+        "--out",
+        type=Path,
+        help="new directory for summary.json and finalist share codes",
+    )
     uniques = commands.add_parser(
         "uniques", help="uniques that fit a skill unusually well"
     )
@@ -108,7 +161,17 @@ def main(argv: list[str] | None = None) -> int:
     tried.add_argument("--level", type=int, default=90)
     tried.add_argument("--links", type=int, default=6)
     tried.add_argument("--rare-tier", type=int, default=2)
+    tried.add_argument(
+        "--no-skill-package",
+        action="store_true",
+        help="Keep the seeded auxiliary skills",
+    )
     tried.add_argument("--rounds", type=int, default=2)
+    tried.add_argument(
+        "--as-configured",
+        action="store_true",
+        help="score both searches with the saved configuration and flask states",
+    )
     tried.add_argument(
         "--unique",
         nargs=2,
@@ -135,6 +198,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.command == "matrix":
+        if bool(args.build) == bool(args.skill):
+            parser.error("matrix needs one build file or --skill for a new seed")
+        return _matrix(args)
     if args.command == "try":
         return _try(args)
 
@@ -236,13 +303,14 @@ def _try(args: argparse.Namespace) -> int:
     seed = BuildSeed(args.class_name, args.ascendancy, args.level, skills)
     rares = RareQuality(tier=args.rare_tier)
     options = BuildSearchOptions(
+        honest=not args.as_configured,
         tree=TreeSearchOptions(),
         gear=GearSearchOptions(rares=rares),
         flasks=GearSearchOptions(slots=FLASK_SLOTS, rares=rares, bases=4),
         jewels=JewelSearchOptions(rares=rares),
         supports=SupportSearchOptions(links=args.links),
         rounds=args.rounds,
-    )
+    ).with_power_search(args.level, skill_package=not args.no_skill_package)
     items = {slot: {"unique": title} for slot, title in args.unique}
     groups = tuple(
         {"gems": [{"name": name.strip()} for name in group.split(",") if name.strip()]}
@@ -271,10 +339,99 @@ def _try(args: argparse.Namespace) -> int:
     written = {}
     for label, built in (("without", trial.without), ("with", trial.with_idea)):
         path = args.out / f"{stem.strip('-')}-{label}.txt"
-        path.write_text(built.code + "\n", encoding="ascii")
+        path.write_text(built.code, encoding="ascii")
         written[label] = path
     _print_trial(trial, written)
     return 0
+
+
+def _matrix(args: argparse.Namespace) -> int:
+    try:
+        variants = (
+            json.loads(args.variants.read_text(encoding="utf-8"))
+            if args.variants
+            else []
+        )
+        items = (
+            json.loads(args.core_items.read_text(encoding="utf-8"))
+            if args.core_items
+            else {}
+        )
+        checks = (
+            json.loads(args.variant_requirements.read_text(encoding="utf-8"))
+            if args.variant_requirements
+            else {}
+        )
+        with Engine() as engine:
+            if args.build:
+                text = args.build.read_text(encoding="utf-8-sig").strip()
+                if text.startswith("<"):
+                    engine.load_xml(text, args.build.stem)
+                else:
+                    engine.import_code(text, args.build.stem)
+            else:
+                BuildSeed(
+                    "Scion", "None", args.level, [{"gems": [{"name": args.skill}]}]
+                ).start(engine)
+            search = BuildSearchOptions(
+                parts=tuple(args.parts),
+                rounds=args.rounds,
+                supports=SupportSearchOptions(links=args.links),
+            ).with_power_search(
+                engine.summary()["level"],
+                clusters={"tree", "jewels"}.issubset(args.parts),
+                skill_package={"gear", "supports"}.issubset(args.parts),
+            )
+            opts = MatrixOptions(
+                ascendancies=tuple(args.ascendancies) if args.ascendancies else None,
+                bloodline=args.bloodline,
+                bloodline_points=args.bloodline_points,
+                pinned_slots=tuple(args.pin),
+                kept_supports=tuple(args.keep_support),
+                core_items=items,
+                combat_config=json.loads(
+                    args.combat_config.read_text(encoding="utf-8-sig")
+                )
+                if args.combat_config
+                else {},
+                variants=tuple(Archetype.from_spec(v) for v in variants),
+                variant_requirements={
+                    name: tuple(Requirement.from_spec(r) for r in rows)
+                    for name, rows in checks.items()
+                },
+                finalists=args.finalists,
+                include_in_finals=tuple(args.include_in_finals),
+                search=search,
+                workers=args.workers,
+            )
+            result = sweep_ascendancies(
+                engine,
+                balanced_goal(),
+                opts,
+                lambda line: print(line, file=sys.stderr, flush=True),
+            )
+            output = result.export(args.out or _OUT / f"matrix-{uuid4().hex}")
+        print(
+            json.dumps(
+                {
+                    k: output[k]
+                    for k in ("winner", "finalists", "summaryFile", "codeFiles")
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        DiscoverError,
+        EngineCommandError,
+        SearchError,
+    ) as error:
+        print(str(error), file=sys.stderr)
+        return 1
 
 
 def _print_trial(trial: IdeaTrial, written: dict[str, Path]) -> None:

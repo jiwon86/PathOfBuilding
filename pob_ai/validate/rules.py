@@ -213,6 +213,37 @@ def _pob_warnings(profile: dict[str, Any]) -> Iterator[Finding]:
 # --------------------------------------------------------------------------------------------------
 
 
+def _chaos_flask_gap(profile: dict[str, Any]) -> Iterator[Finding]:
+    off = profile["circumstances"].get("withoutUnsustainedChaosFlasks")
+    if not off:
+        return
+    stats = profile["stats"]
+    life = stats["LifeUnreserved"]
+    low = life <= stats["Life"] * stats["LowLifePercentage"] / 100
+    if life >= 250 and not (low and stats["EnergyShield"] > life):
+        return
+    protected_hit = float(stats["ChaosMaximumHitTaken"])
+    exposed_hit = float(off["ChaosMaximumHitTaken"])
+    if (
+        off["ChaosEnergyShieldBypass"] <= stats["ChaosEnergyShieldBypass"]
+        or exposed_hit >= protected_hit
+    ):
+        return
+    for flask in profile["flasks"]:
+        if (
+            flask.get("preventsChaosBypass")
+            and flask["applied"]
+            and flask["minUptime"] < 100
+        ):
+            yield Finding(
+                "chaos-flask-uptime",
+                CAUTION,
+                f"{flask['name']} has {flask['minUptime']:.1f}% minimum and {flask['avgUptime']:.1f}% average boss uptime. "
+                f"With {life:.0f} unreserved life, losing flask protection lowers the chaos maximum hit "
+                f"from {protected_hit:.0f} to {exposed_hit:.0f}.",
+            )
+
+
 def _returned(stats: dict[str, Any], gross: str, net: str, leech: str) -> float:
     """What a pool gets back per second: its net regeneration where Path of Building works one
     out, else its regeneration, and its leech. The search's default goal counts the same way."""
@@ -302,12 +333,22 @@ def _degeneration(profile: dict[str, Any]) -> Iterator[Finding]:
         )
 
 
+def _resistance_exposure(stats: dict[str, Any], element: str) -> str | None:
+    # Older descriptions have no conversion data. Keep their original judgement.
+    if stats.get(element + "ResistMitigatesHits", 1):
+        return ""
+    if stats.get(element + "ResistMitigatesDots", 1):
+        return " against damage over time"
+    return None
+
+
 def _resistances(profile: dict[str, Any]) -> Iterator[Finding]:
     stats = profile["stats"]
     low = [
-        f"{name} {stats.get(f'{stat}Resist', 0):.0f}%"
+        f"{name} {stats.get(f'{stat}Resist', 0):.0f}%{exposure}"
         for stat, name in _ELEMENTS
         if stats.get(f"{stat}Resist", 0) < ELEMENTAL_RESISTANCE
+        and (exposure := _resistance_exposure(stats, stat)) is not None
     ]
     if low:
         yield Finding(
@@ -325,11 +366,12 @@ def _resistances_without_flasks(profile: dict[str, Any]) -> Iterator[Finding]:
         return
     stats = profile["stats"]
     lost = [
-        f"{name} {unticked.get(f'{stat}Resist', 0):.0f}%"
+        f"{name} {unticked.get(f'{stat}Resist', 0):.0f}%{exposure}"
         for stat, name in _ELEMENTS
         if stats.get(f"{stat}Resist", 0)
         >= ELEMENTAL_RESISTANCE
         > unticked.get(f"{stat}Resist", 0)
+        and (exposure := _resistance_exposure(unticked, stat)) is not None
     ]
     if lost:
         yield Finding(
@@ -337,6 +379,23 @@ def _resistances_without_flasks(profile: dict[str, Any]) -> Iterator[Finding]:
             CAUTION,
             f"at {ELEMENTAL_RESISTANCE}% or more only while the flasks are up; with their "
             f"in-use boxes unticked: {', '.join(lost)}",
+        )
+    exposed = [
+        name
+        for stat, name in _ELEMENTS
+        if stats.get(f"{stat}Resist", 0) < ELEMENTAL_RESISTANCE
+        and unticked.get(f"{stat}Resist", 0) < ELEMENTAL_RESISTANCE
+        and any(
+            stats.get(stat + field) == 0 and unticked.get(stat + field) == 1
+            for field in ("ResistMitigatesHits", "ResistMitigatesDots")
+        )
+    ]
+    if exposed:
+        yield Finding(
+            "resistances-without-flasks",
+            CAUTION,
+            "With temporary flasks off, damage reaches these low resistances: "
+            + ", ".join(exposed),
         )
 
 
@@ -531,6 +590,7 @@ _RULES: tuple[Callable[[dict[str, Any]], Iterator[Finding]], ...] = (
     _attributes,
     _pob_warnings,
     _degeneration,
+    _chaos_flask_gap,
     _upkeep,
     _resistances,
     _resistances_without_flasks,

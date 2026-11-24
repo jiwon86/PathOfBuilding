@@ -7,6 +7,11 @@ local crafting = require("pob_ai.crafting")
 
 local commands = { }
 
+commands["craft.cluster_options"] = function(params)
+	support.requireBuild()
+	return crafting.clusterOptions(support.required(params, "base", "string"))
+end
+
 --- The item bases a rare for `slot` can be made from, with their implicits and requirements.
 commands["craft.bases"] = function(params)
 	support.requireBuild()
@@ -18,9 +23,22 @@ end
 commands["craft.affixes"] = function(params)
 	support.requireBuild()
 	local item = crafting.create(params.craft)
-	local available = crafting.available(item)
+	local tier = support.optional(params, "eldritchTier", "number")
+	if tier and (tier < 1 or tier > 6 or tier % 1 ~= 0) then
+		support.fail("invalid_argument", "eldritchTier must be a whole number from 1 to 6")
+	end
+	local available = crafting.available(item, params.craft, support.optional(params, "bench", "boolean", false), tier)
 	available.item = itemspec.describe(item)
 	return available
+end
+
+-- 같은 접사 단계에서 여러 베이스를 한 번의 왕복으로 읽는다.
+commands["craft.affix_pools"] = function(params)
+	local pools = support.array()
+	for i, craft in ipairs(support.list(params, "crafts")) do
+		pools[i] = commands["craft.affixes"]({ craft = craft, bench = params.bench, eldritchTier = params.eldritchTier })
+	end
+	return pools
 end
 
 return commands

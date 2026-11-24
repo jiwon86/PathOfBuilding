@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from typing import Any
+from dataclasses import asdict, replace
 
-from pob_ai.discover import Idea
+from pob_ai.discover import Idea, SynergyOptions, synthesize_synergies
+from pob_ai.improve import default_improve_goal
 from pob_ai.search import (
     EQUIPMENT_SLOTS,
+    WICKERMAN_SLOTS,
     FLASK_SLOTS,
     PARTS,
     BuildSearchOptions,
@@ -16,6 +19,7 @@ from pob_ai.search import (
     RareQuality,
     SupportSearchOptions,
     TreeSearchOptions,
+    balanced_goal,
     search_build,
 )
 
@@ -32,6 +36,10 @@ from ..steering import (
 from ..toolbox import Tool
 from .common import BUILD_PROPERTY, Context, schema
 from .ideas import IDEA_SCHEMA, run_trial
+from .improve import UPGRADE_PROPERTIES, run_upgrade, upgrade_budget
+from .matrix import MATRIX_PROPERTIES, run_matrix
+from .portfolio import PORTFOLIO_PROPERTIES, run_tournament
+from .search_schema import compound_search_schema
 
 # How many examples of a kind a search summary lists before it only counts.
 _EXAMPLES = 8
@@ -39,24 +47,54 @@ _EXAMPLES = 8
 _UNIQUE_RARITIES = ("UNIQUE", "RELIC")
 
 _SEARCH_PROPERTIES: dict[str, Any] = {
+    "endgame": {
+        "type": "boolean",
+        "description": "Use endgame crafts, variants, jewels, clusters and sustained flasks.",
+    },
     "build": BUILD_PROPERTY,
+    "clusters": {
+        "type": "boolean",
+        "description": "Search large clusters with tree and jewels.",
+    },
+    "anoint": {
+        "type": "boolean",
+        "default": True,
+    },
+    "weapon_pairs": {
+        "type": "boolean",
+        "default": True,
+    },
+    "bench": {
+        "type": "boolean",
+        "default": True,
+    },
+    "eldritch": {
+        "type": "boolean",
+        "default": True,
+    },
+    "skill_package": {
+        "type": "boolean",
+        "description": "Fit auxiliary skills to sockets and resources when searching gear and supports.",
+    },
+    "honest": {
+        "type": "boolean",
+        "description": "Use post-hit defences and check requirements without temporary unpinned flasks.",
+        "default": True,
+    },
     "goal": GOAL_SCHEMA,
     "parts": {
         "type": "array",
-        "items": {"type": "string", "enum": list(PARTS)},
+        "items": {"enum": list(PARTS)},
         "minItems": 1,
         "uniqueItems": True,
-        "description": "What to search. Default all of them.",
+        "description": "Defaults to all parts.",
     },
     "rare_tier": {
         "type": "integer",
         "minimum": 1,
         "maximum": 8,
-        "description": (
-            "How good the rare items are that the search may assume: 1 is the best "
-            "tier of every modifier, 2 the one below (default), and so on. This is "
-            "the budget: there are no prices."
-        ),
+        "description": "Affix tier. Tier 1 is best.",
+        "default": 2,
     },
     "links": {
         "type": "integer",
@@ -71,16 +109,12 @@ _SEARCH_PROPERTIES: dict[str, Any] = {
     },
     "include_unmodelled": {
         "type": "boolean",
-        "description": (
-            "Also consider uniques and passives with lines Path of Building cannot "
-            "model. Their value is then only that of the lines it can. Default no."
-        ),
+        "description": "Include partially modelled uniques and passives.",
     },
     "rounds": {"type": "integer", "minimum": 1, "maximum": 3},
     "effort": {
-        "type": "string",
         "enum": ["quick", "normal"],
-        "description": "quick looks less far and is for trying an idea out.",
+        "description": "Quick reduces search depth.",
     },
 }
 
@@ -90,13 +124,14 @@ def _steering(
 ) -> Steering:
     """What this search has to keep and must not use, checked against the build as it stands."""
     steering = steering_from(arguments, session.steering, context.data)
-    skills = session.engine.get_skills()
+    skills = session.engine.get_skills(applied_supports=bool(steering.kept_gems))
     groups, main = skills["groups"], skills["mainSocketGroup"]
     linked = (
         {gem["name"] for gem in groups[main - 1]["gems"]}
         if 1 <= main <= len(groups)
         else set()
     )
+    linked.update(skills.get("appliedSupports", ()))
     slots = session.engine.item_slots()
     held = {slot["name"]: slot.get("item") for slot in slots}
     # Only a unique has a title, and only a unique can be avoided by name.
@@ -131,6 +166,8 @@ def _options(
     pinned = session.pinned_slots
     kept = _kept_slots(pinned, session.engine.item_slots())
     return BuildSearchOptions(
+        honest=arguments.get("honest", True),
+        pinned_flasks=frozenset(session.pinned_slots),
         tree=TreeSearchOptions(
             horizon=4 if quick else 6,
             refinements=2 if quick else 8,
@@ -141,7 +178,11 @@ def _options(
             locked_sockets=frozenset(pinned),
         ),
         gear=GearSearchOptions(
-            slots=tuple(slot for slot in EQUIPMENT_SLOTS if slot not in kept),
+            slots=tuple(
+                slot
+                for slot in (*EQUIPMENT_SLOTS, *WICKERMAN_SLOTS)
+                if slot not in kept
+            ),
             rares=rares,
             allow_unsupported=include_unmodelled,
             bases=1 if quick else 2,
@@ -169,18 +210,37 @@ def _options(
         ),
         rounds=arguments.get("rounds", 2),
         parts=tuple(arguments.get("parts", PARTS)),
+    ).with_power_search(
+        session.engine.summary()["level"],
+        endgame=arguments.get("endgame", False),
+        anoint=arguments.get("anoint", True),
+        weapon_pairs=arguments.get("weapon_pairs", True),
+        bench=arguments.get("bench", True),
+        eldritch=arguments.get("eldritch", True),
+        skill_package=arguments.get(
+            "skill_package",
+            {"gear", "supports"}.issubset(arguments.get("parts", PARTS)),
+        ),
+        clusters=arguments.get(
+            "clusters", {"tree", "jewels"}.issubset(arguments.get("parts", PARTS))
+        ),
     )
 
 
 def summarise(result: BuildSearchResult) -> dict[str, Any]:
     """What a search did, short enough to read at once."""
     rounds = []
+    skills_added: list[dict[str, Any]] = []
     taken_off: list[str] = []
     mispredicted = 0
     left_out: dict[str, set[str]] = {"uniques": set(), "passives": set()}
     removed: dict[str, list[str]] = {"gems": [], "uniques": [], "passives": []}
-    for search_round in result.rounds:
+    for number, search_round in enumerate(result.rounds, 1):
         described: dict[str, Any] = {}
+        if search_round.skill_package is not None:
+            skills_added.extend(
+                {"round": number, **asdict(m)} for m in search_round.skill_package.moves
+            )
         if search_round.supports is not None:
             described["supports"] = {
                 "fitness": search_round.supports.fitness,
@@ -222,11 +282,19 @@ def summarise(result: BuildSearchResult) -> dict[str, Any]:
         rounds.append(described)
 
     summary: dict[str, Any] = {
+        "honest": result.honest,
         "fitness": {"before": result.fitness_before, "after": result.fitness},
         "rounds": rounds,
         "requirementsMissed": result.shortfalls,
         "blockingWarnings": result.warnings,
     }
+    if skills_added:
+        summary["auxiliarySkillsAdded"] = skills_added
+    clusters = [
+        asdict(m) for r in result.rounds if r.clusters for m in r.clusters.moves
+    ]
+    if clusters:
+        summary["clusterJewels"] = clusters
     if result.shortfalls_without_flasks:
         # Met only because the flasks count as up all the time: by how much each is missed
         # with their in-use boxes unticked.
@@ -252,21 +320,136 @@ def summarise(result: BuildSearchResult) -> dict[str, Any]:
 
 
 def tools(context: Context) -> list[Tool]:
-    def start_search(arguments: dict[str, Any]) -> dict[str, Any]:
+    def synthesize(arguments: dict[str, Any]) -> dict[str, Any]:
+        session = context.session(arguments)
+        goal = (
+            goal_from_spec(arguments["goal"])
+            if "goal" in arguments
+            else session.goal or balanced_goal()
+        )
+        check_stats(goal, session.engine.evaluate("all")["stats"])
+        survey = synthesize_synergies(
+            session.engine,
+            goal,
+            SynergyOptions(
+                arguments.get("query"),
+                arguments.get("topic"),
+                arguments.get("limit", 8),
+                arguments.get("max_probes", 36),
+                _options(session, {}, session.steering),
+            ),
+            index=context.data.interactions,
+        )
+        bundles = []
+        for bundle in survey.bundles:
+            arch = bundle.archetype
+            spec = {k: v for k, v in asdict(arch).items() if v}
+            for k in ("skills", "passives", "supports"):
+                if k in spec:
+                    spec[k] = list(spec[k])
+            combined = bundle.with_requirements(goal)
+            require = [
+                {
+                    "stat": r.stat if isinstance(r.stat, str) else list(r.stat),
+                    "min": r.minimum,
+                    "tolerance": r.tolerance,
+                }
+                for r in combined.requirements
+            ]
+            missing = sorted(
+                {r.label for r in balanced_goal().requirements}
+                - {r.label for r in combined.requirements}
+            )
+            bundles.append(
+                {
+                    "archetype": spec,
+                    "goal": {
+                        "maximize": dict(goal.maximize),
+                        "without": missing,
+                        "require": require,
+                    },
+                    "requirements": [
+                        {"stat": r.stat, "min": r.minimum, "tolerance": r.tolerance}
+                        for r in bundle.requirements
+                    ],
+                    "roles": [
+                        {
+                            "name": p.name,
+                            "role": p.role,
+                            "inputs": list(p.inputs),
+                            "outputs": list(p.outputs),
+                            "evidence": p.evidence,
+                        }
+                        for p in bundle.roles
+                    ],
+                    "causalChain": list(bundle.causal_chain),
+                    "baselineFitness": bundle.baseline_fitness,
+                    "bundleFitness": bundle.bundle_fitness,
+                    "pieceGains": bundle.piece_gains,
+                    "synergyExcess": bundle.synergy_excess,
+                    "sustainedFlasks": bundle.sustained_flasks,
+                }
+            )
+        return {
+            "bundles": bundles,
+            "probes": survey.probes,
+            "rejected": survey.rejected,
+        }
+
+    def start_search(
+        arguments: dict[str, Any], *, upgrade: bool = False, matrix: bool = False
+    ) -> dict[str, Any]:
         session = context.sessions.get(arguments.get("build", "main"))
         with session.start_lock:
             session.require_idle()
-            return start_on(session, arguments)
+            return start_on(session, arguments, upgrade, matrix)
 
-    def start_on(session: BuildSession, arguments: dict[str, Any]) -> dict[str, Any]:
-        if "goal" in arguments:
-            goal = goal_from_spec(arguments["goal"])
-        else:
-            goal = session.goal or goal_from_spec(None)
+    def start_on(
+        session: BuildSession, arguments: dict[str, Any], upgrade: bool, matrix: bool
+    ) -> dict[str, Any]:
         engine = session.engine
-        check_stats(goal, engine.evaluate("all")["stats"])
-        steering = _steering(context, session, arguments)
-        options = _options(session, arguments, steering)
+        goal = session.goal
+        if "goal" in arguments or goal is None:
+            spec = arguments.get("goal", {})
+            goal = goal_from_spec(
+                spec, default=default_improve_goal(engine) if upgrade else None
+            )
+        known = engine.evaluate("all")["stats"]
+        if upgrade:
+            known.update(engine.evaluate(goal.required_stats)["stats"])
+        check_stats(goal, known)
+        planning = session
+        if matrix:
+            # 가져온 전직의 고정 슬롯과 패시브가 새 클래스의 검색 공간을 제한하지 않게 한다.
+            planning = replace(
+                session,
+                pinned_slots=set(),
+                pinned_passives=set(),
+                steering=replace(session.steering, kept_gems=frozenset()),
+            )
+        steering = _steering(context, planning, arguments)
+        options = _options(planning, arguments, steering)
+        if matrix:
+            session.job = SearchJob(
+                lambda progress: {
+                    "matrix": run_matrix(
+                        session,
+                        arguments,
+                        goal,
+                        options,
+                        steering,
+                        context.out_dir,
+                        progress,
+                    )
+                }
+            )
+            return {
+                "state": "running",
+                "build": session.name,
+                "honest": True,
+                "goal": describe_goal(goal),
+                "next": "Poll search_status for all scouts and exported finalists.",
+            }
         left_alone: dict[str, Any] = {
             "pinnedSlots": sorted(session.pinned_slots),
             "pinnedPassives": sorted(session.pinned_passives),
@@ -275,6 +458,7 @@ def tools(context: Context) -> list[Tool]:
             left_alone["keptGems"] = sorted(steering.kept_gems)
         started: dict[str, Any] = {
             "build": session.name,
+            "honest": options.honest,
             "state": "running",
             "searching": list(options.parts),
             "goal": describe_goal(goal),
@@ -284,7 +468,39 @@ def tools(context: Context) -> list[Tool]:
         if ruled_out:
             started["ruledOut"] = ruled_out
         started["next"] = "Call search_status until the state is finished."
-        if "idea" in arguments:
+        if upgrade:
+            budget = upgrade_budget(arguments)
+            started["scope"] = arguments.get("scope", "moderate")
+            session.job = SearchJob(
+                lambda progress: run_upgrade(
+                    session,
+                    budget,
+                    goal,
+                    options,
+                    steering,
+                    arguments.get("links"),
+                    context.out_dir,
+                    progress,
+                )
+            )
+        elif "archetypes" in arguments:
+            started["honest"] = True
+            started["archetypes"] = [a["name"] for a in arguments["archetypes"]]
+            session.job = SearchJob(
+                lambda progress: {
+                    "portfolio": run_tournament(
+                        session,
+                        arguments["archetypes"],
+                        arguments.get("finalists", 1),
+                        goal,
+                        options,
+                        steering,
+                        context.out_dir,
+                        progress,
+                    )
+                }
+            )
+        elif "idea" in arguments:
             spec = arguments["idea"]
             idea = Idea(
                 spec["name"], spec.get("items", {}), tuple(spec.get("skills", ()))
@@ -295,9 +511,17 @@ def tools(context: Context) -> list[Tool]:
                 left_alone["pinnedSlots"] = sorted(session.pinned_slots - replaced)
                 started["pinsToReplaceWithIdea"] = sorted(replaced)
             session.job = SearchJob(
-                lambda progress: run_trial(
-                    session, idea, goal, options, steering, context.out_dir, progress
-                )
+                lambda progress: {
+                    "trial": run_trial(
+                        session,
+                        idea,
+                        goal,
+                        options,
+                        steering,
+                        context.out_dir,
+                        progress,
+                    )
+                }
             )
         else:
             session.goal = goal
@@ -329,7 +553,7 @@ def tools(context: Context) -> list[Tool]:
         if job.error is not None or job.result is None:
             return {"state": "failed", "error": job.error, **status}
         if isinstance(job.result, dict):
-            return {"state": "finished", **status, "trial": job.result}
+            return {"state": "finished", **status, **job.result}
         return {
             "state": "finished",
             **status,
@@ -339,17 +563,32 @@ def tools(context: Context) -> list[Tool]:
 
     return [
         Tool(
+            name="synthesize_synergies",
+            description=(
+                "Find combinations on a loaded build from PoB modifier dependencies. Measures each piece and "
+                "the full combination on the same boss-combat seed, checks socket and resource feasibility, "
+                "and ranks the gain beyond the sum of positive individual gains. Use the returned archetype "
+                "and goal with run_portfolio, alongside a named seed or another hypothesis."
+            ),
+            input_schema=schema(
+                {
+                    "build": BUILD_PROPERTY,
+                    "goal": GOAL_SCHEMA,
+                    "query": {"type": "string", "minLength": 1},
+                    "topic": {"type": "string", "minLength": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+                    "max_probes": {"type": "integer", "minimum": 1, "maximum": 200},
+                }
+            ),
+            handler=synthesize,
+            read_only=True,
+        ),
+        Tool(
             name="search_build",
             description=(
-                "Let the searches fill in what you have not decided: the support gems of the main "
-                "skill, an item for every unpinned equipment and flask slot, jewels for the "
-                "sockets, and the passive tree, which takes a socket when the jewel for it is "
-                "worth the points. Flasks are put in use and counted as up all the time, as Path of "
-                "Building counts them; what rests on that is reported. It runs in the background, "
-                "a few minutes for a level 90 character, and the build cannot be changed "
-                "meanwhile. The goal and the keep and avoid lists belong to the build: leave one "
-                "out and the search goes by what you gave last (at first the balanced goal and "
-                "empty lists); give [] to clear a list."
+                "Search unpinned supports, equipment, flasks, jewels and passives. Poll search_status "
+                "while the build is busy. Omitted goal and steering lists retain their session values. "
+                "Use [] to clear a list."
             ),
             input_schema=schema(_SEARCH_PROPERTIES),
             handler=start_search,
@@ -360,22 +599,67 @@ def tools(context: Context) -> list[Tool]:
                 "Search the current build twice from the same starting point and with the same goal. "
                 "The first search uses the current skills and pins and may already have or choose an "
                 "item from the idea. The second equips the idea's "
-                "items and adds its socket groups before searching around them. An item explicitly "
+                "items and socket groups. An item explicitly "
                 "supplied for a pinned slot replaces it on the second build. On success that build "
                 "stays in the session with the idea's items pinned. The next trial starts there. "
                 "On failure the original is restored. "
                 "Poll search_status for both sets of stats, validation findings, the fraction lost "
                 "without each item line under neutral assumptions, and the paths of both PoB share codes."
             ),
-            input_schema=schema({**_SEARCH_PROPERTIES, "idea": IDEA_SCHEMA}, ["idea"]),
+            input_schema=compound_search_schema(
+                schema({**_SEARCH_PROPERTIES, "idea": IDEA_SCHEMA}, ["idea"])
+            ),
             handler=start_search,
+        ),
+        Tool(
+            name="run_ascendancy_matrix",
+            description="Compare ascendancies from empty trees.",
+            input_schema=compound_search_schema(
+                schema(
+                    {
+                        **{
+                            k: v for k, v in _SEARCH_PROPERTIES.items() if k != "honest"
+                        },
+                        **MATRIX_PROPERTIES,
+                    }
+                )
+            ),
+            handler=lambda arguments: start_search(arguments, matrix=True),
+        ),
+        Tool(
+            name="run_portfolio",
+            description=(
+                "Scout 2–5 named hypotheses. Fully develop the top one or two under common combat "
+                "settings. Poll search_status for both stages and finalist codes. Keep the winning build and pins."
+            ),
+            input_schema=compound_search_schema(
+                schema(
+                    {
+                        **{
+                            k: v for k, v in _SEARCH_PROPERTIES.items() if k != "honest"
+                        },
+                        **PORTFOLIO_PROPERTIES,
+                    },
+                    ["archetypes"],
+                )
+            ),
+            handler=start_search,
+        ),
+        Tool(
+            name="improve_build",
+            description=(
+                "Upgrade within slot and refund budgets. Poll search_status for measured changes and both codes."
+            ),
+            input_schema=schema({**_SEARCH_PROPERTIES, **UPGRADE_PROPERTIES}),
+            handler=lambda arguments: start_search(arguments, upgrade=True),
         ),
         Tool(
             name="search_status",
             description=(
                 "How the search on a build is doing. It waits up to `wait_seconds` for the search "
                 "to finish. A build search returns its changes and build report. An idea trial "
-                "returns the two builds' measurements and share code paths."
+                "or an upgrade returns the two builds' measurements and share code paths. A portfolio "
+                "returns its winner, each hypothesis's measurements and the finalists' share code paths."
             ),
             input_schema=schema(
                 {

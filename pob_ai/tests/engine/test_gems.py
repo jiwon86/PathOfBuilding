@@ -14,6 +14,36 @@ from ..conftest import ARC_LINKS
 WATCHED = ["CombinedDPS", "ManaCost", "ReqStr", "ReqDex", "ReqInt", "Life", "Mana"]
 
 
+def test_new_stage_gems_use_native_sustainable_part_and_import_keeps_selection(
+    engine: Engine,
+) -> None:
+    engine.set_class("Ranger")
+    engine.set_level(90)
+    engine.equip("Weapon 1", craft={"base": "Short Bow"})
+    engine.set_skills([{"gems": [{"name": "Explosive Arrow", "level": 20}]}])
+    stats = ["MaxExplosiveArrowFuseCalculated", "CombinedDPS"]
+    sustainable = engine.evaluate(stats)["stats"]
+    assert sustainable["MaxExplosiveArrowFuseCalculated"] > 0
+    part = engine.get_skills()["groups"][0]["gems"][0]["skillPart"]
+    gem = next(g for g in engine.gems(support=False) if g["name"] == "Explosive Arrow")
+    assert "Maximum Sustainable" in gem["parts"][part - 1]
+
+    engine.change_gem(1, 1, gem["name"], level=20, skill_part=1)
+    manual = engine.evaluate(stats)["stats"]
+    assert manual["CombinedDPS"] > sustainable["CombinedDPS"]
+    engine.import_code(engine.export_code())
+    assert engine.get_skills()["groups"][0]["gems"][0]["skillPart"] == 1
+    assert engine.evaluate(stats)["stats"] == pytest.approx(manual)
+
+    preview = engine.what_if(
+        [{"gem": {"group": 1, "index": 1, "name": gem["name"], "level": 20}}],
+        stats=stats,
+    )
+    assert preview["results"][0]["stats"] == pytest.approx(sustainable)
+    with pytest.raises(EngineCommandError, match="skillPart"):
+        engine.change_gem(1, 1, gem["name"], skill_part=99)
+
+
 def linked(engine: Engine) -> list[str]:
     return [gem["name"] for gem in engine.get_skills()["groups"][0]["gems"]]
 

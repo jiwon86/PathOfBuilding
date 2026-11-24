@@ -10,11 +10,12 @@ and what a model is told about them, and serves them over the Model Context Prot
 |---|---|
 | `__init__.py` | Public API: `create_toolbox`, `Toolbox`, `Tool`, `ToolError`, `INSTRUCTIONS`. |
 | `toolbox.py` | A tool (name, description, JSON schema, handler) and the toolbox: argument checks, and failures turned into messages a model can act on. Knows nothing about MCP or any model API. |
-| `tools/lookup.py` | Looking the game up: classes, ascendancies, gems, uniques, passives, configuration options. |
-| `tools/setup.py` | What the model decides: the character, its skills, pinned items and passives. |
-| `tools/searching.py` | Starting a build search in the background and following it. |
+| `tools/lookup.py` | Game lookups and the build-independent mechanic overview, topics and evidence from `pob_ai.discover`. |
+| `tools/setup.py` | Character setup, importing existing PoB builds, skills, and pins. |
+| `tools/searching.py` | Starting and following build searches, and measuring causal combinations on a copy of the loaded build through `synthesize_synergies`. |
+| `tools/improve.py` | Translating the upgrade budget and publishing both codes before updating the session. |
 | `tools/ideas.py` | The agent's idea input, comparison of both finished builds and paired share code export. |
-| `tools/inspection.py` | The build report, stats, comparing a change without making it, exporting. |
+| `tools/inspection.py` | Build reports, compact diagnosis, stats, comparisons, and exports. |
 | `tools/validation.py` | Judging a build (`pob_ai.validate`), and real characters to set it next to (`pob_ai.ladder`). |
 | `tools/common.py` | The context the tools share and schema helpers. |
 | `gamedata.py` | The static game data behind the lookups, read from an engine once. |
@@ -25,13 +26,33 @@ and what a model is told about them, and serves them over the Model Context Prot
 | `instructions.py` | What a model is told before it starts, and the `design_build` prompt. |
 | `mcp_server.py`, `__main__.py` | The MCP server over stdio: `python -m pob_ai.agent`. |
 
-Depends on `pob_ai.discover`, `pob_ai.search`, `pob_ai.validate`, `pob_ai.ladder` and `pob_ai.engine` through what
+Depends on `pob_ai.diagnose`, `pob_ai.discover`, `pob_ai.search`, `pob_ai.validate`, `pob_ai.ladder` and `pob_ai.engine` through what
 they export, and on the `mcp` and `jsonschema` packages (`pob_ai/requirements.txt`).
 The server uses the low-level `Server.list_tools` and `Server.call_tool` APIs from the 1.x MCP SDK,
 so the dependency range is `mcp>=1.27,<2`.
 
 ## Rules
 
+- `load_build` takes exactly one PoB share `code` or `xml` string and defaults to build `main`.
+  A separate engine loads the character, its changed config, and its overview before publishing
+  the session. A failed import preserves the existing build, pins and steering. By default, core
+  slots and passives are pinned and delivery supports are kept. `lock_core: false` imports with
+  empty pins and steering. A running search must finish before the session can be replaced.
+- `diagnose_build` is read-only. Its `limit` caps each list (default 5, maximum 12). The result
+  includes validation findings, ranked probes, core locks, and slot and branch audits. Partial
+  measurements and refusals are visible alongside the ranked candidates.
+- `improve_build` uses diagnosis to budget changes to an imported character. Its default goal
+  follows the character's damage metric and elemental damage conversion. A partial goal spec
+  inherits these requirements. The session's goal and steering carry over unless replaced.
+  Existing session pins still apply with `preserve_core=false`. Import with `lock_core=false`
+  to start with only the pins the caller adds later.
+  Poll `search_status` for `improvement`, including both code paths, the plan, per-phase fitness,
+  and retained changes. A failed export restores the starting character and session settings.
+- `improve_build`, `search_build` and `try_idea` default to `honest=true`. Missing combat settings use the post-hit
+  basis. Permanent choices face requirements without temporary unpinned flasks. Pinned flasks
+  (including a flask proposed by an idea) keep their state. `honest=false` scores the saved setup.
+  The result identifies the basis. Goal shortfalls in the final report and the search result
+  use the restored build and retain the same numeric precision.
 - The division of labour is the design. A search maximises a number; the model decides what a number
   cannot: what kind of build this is and whether the result could be played. Do not move such
   decisions into the tools as defaults or rules of thumb, and do not make the model do by hand what
@@ -49,7 +70,15 @@ so the dependency range is `mcp>=1.27,<2`.
   not say "mana is fine".
 - What Path of Building cannot model is named wherever it shows up (`unmodelled`), with the lines.
 - No tool call may take minutes: a client moves calls over two minutes to the background. Long work
-  is a job started by `search_build` or `try_idea` and polled through `search_status`.
+  is a job started by `search_build`, `improve_build`, `try_idea` or `run_portfolio` and polled through `search_status`.
+- `run_portfolio` accepts two to five named hypotheses. Each starts from the same saved character.
+  Compare the four measurement conditions and validation findings in the `portfolio` result.
+  The winning pins, equipment, configuration and supports become the session's starting point
+  for subsequent work. Finalists' import codes publish together under `portfolio-<uuid>/`.
+- `run_ascendancy_matrix` keeps only the named core and linked supports. Poll `search_status`
+  for all scouts, the JSON summary and each finalist's share code. The winning core pins and
+  any variant-specific requirements become the session state when the export succeeds.
+  Its optional `combat_config` applies the same native conditions throughout the comparison.
 - An idea trial searches the same starting XML twice on the session engine. The second run equips
   the proposed items, adds the proposed skill groups and keeps its build in the session. Its
   item slots stay pinned. A failure restores the starting XML and the previous pins, goal and
@@ -99,7 +128,8 @@ the candidates.
 - No program here calls a model. The model is whoever connects: Claude Code or another MCP client.
   A loop over a model API would be a second adapter next to `mcp_server.py`; this machine has no API
   credentials, so none was written.
-- At most three builds at a time, each with an engine of about 0.5 GB.
+- A session keeps at most three named builds, each with an engine of about 0.5 GB.
+  Concurrent imports share one additional temporary worker slot while validating a replacement.
 - A build lives as long as the server process. `export_build` is how it is kept.
 - A search cannot be paused or cancelled, only ended by `discard_build`.
 - Supports, uniques and passives can be ruled out; item bases and modifiers of rares cannot.
@@ -117,14 +147,19 @@ the candidates.
   set up, are a caution in `validate_build`, and are left out when it compares with real
   characters.
 - `equip_item` takes a unique or item text. An idea trial can also specify a rare by its base and affixes.
-- What the searches leave out is the model's to add by hand or absent from the build: cluster and
-  timeless jewels, auras and curses, anoints, enchants. See `search/AGENTS.md`. Flasks and jewels
+- Use `variant` and ordered `alt_variants` together in `equip_item`, `compare`, idea trials and
+  portfolio entries. For boss flask sustain, query `Flask1MinUptime` and `Flask1AvgUptime`
+  for the relevant slot. `list_slots` and `build_report` expose the slot's sustained status.
+- The model supplies timeless jewels, medium and small clusters and other enchants. The full search compares
+  crafted eight-passive large clusters with actual refunds and inner sockets, alongside
+  anoints, weapons as a pair, bench and Eldritch crafts, and auxiliary skills. `skill_package`
+  controls the last option. See `search/AGENTS.md`. Flasks and jewels
   are searched; a flask or jewel put in with `equip_item` is pinned like any item, and
   `unequip_item` with `pin` keeps a slot empty for good.
 - On Mageblood the flasks cannot be searched; `search_build` fails with that message until the
   flasks are pinned or `parts` leaves them out.
-- A search reports the requirements met only while the flasks are up
-  (`requirementsMissedWithoutFlasks`); nothing keeps a search from meeting them that way.
+- `requirementsMissedWithoutFlasks` shows which requirements depend on an active flask in the
+  exported build, including dependencies the caller chose by pinning a flask.
 - A goal is checked against the stats the build reports (`Goal.required_stats`); the net
   regeneration the default goal reads is reported only for a build that damages itself and is not
   asked for.

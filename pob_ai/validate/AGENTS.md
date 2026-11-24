@@ -15,6 +15,25 @@ characters that use the same skill?
 Depends on `pob_ai.engine` only. Where the real characters come from is `pob_ai.ladder`'s business;
 this package takes their descriptions as plain data.
 
+`AFTER_BEING_HIT` sets the two recent-hit conditions. `COUNTED_ALIKE` excludes recovery on hit
+from the EHP calculation. `HONEST_COMBAT_CONFIG` combines these settings for whole-build search.
+`temporary_flask_slots(slots, pinned_slots=())` selects ticked flasks that rely on their checkbox.
+Tinctures, explicitly pinned slots and flasks kept up by equipment retain their state. The
+equipment rule applies even when the player also ticked the flask.
+
+Version 8 profiles record whether each elemental resistance mitigates incoming hits and damage
+over time. The engine reads all source types in both native conversion tables and PoB's
+self-ignore flag. The resistance and temporary-flask rules use the relevant state's values.
+
+Each equipped flask's profile also records `minUptime`, `avgUptime` and `flaskSustained` from
+the current PoB setup. A manually activated flask can sustain its effect while relying on
+periodic charges. The checkbox-off comparison still measures what happens when it is turned off.
+For an active flask whose parsed modifiers protect energy shield from chaos, the profile checks
+the maximum chaos hit with unreliable protection switched off. `chaos-flask-uptime` is a caution
+when a low-life character loses that protection. Its evidence includes both uptime figures,
+unreserved life and both maximum hits. Version 7 records the charge and chaos evidence.
+Rebuild earlier corpus descriptions from their saved codes with `python -m pob_ai.ladder describe`.
+
 ## Rules
 
 - Only `describe` touches the engine, and it leaves the build as it is. Rules and comparison are

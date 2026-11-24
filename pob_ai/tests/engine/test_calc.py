@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from xml.etree import ElementTree
 
 import pytest
 
@@ -11,6 +12,66 @@ from pob_ai.engine import Engine, EngineCommandError
 from .. import real_characters
 from ..helpers import COMPARED_STATS as COMPARED
 from ..helpers import LIFE_RING, nearest, neighbour, sockets
+
+
+def test_extra_mods_match_real_config_and_preserve_each_case(witch: Engine) -> None:
+    existing = "+100 to maximum Life"
+    extra = ["+250 to maximum Life", "20% more Damage"]
+    stats = ["Life", "CombinedDPS"]
+    witch.set_config(custom_mods=existing)
+    root = ElementTree.fromstring(witch.save_xml())
+    group = root.find(".//ConfigSet")
+    assert group is not None
+    ElementTree.SubElement(
+        group, "CustomModifierBlock", title="Unused", enabled="false"
+    ).text = "+400 to maximum Life"
+    witch.load_xml(ElementTree.tostring(root, encoding="unicode"))
+
+    def saved_groups() -> list[tuple[str | None, str | None, str]]:
+        return [
+            (g.get("title"), g.get("enabled"), (g.text or "").strip())
+            for g in ElementTree.fromstring(witch.save_xml()).findall(
+                ".//CustomModifierBlock"
+            )
+        ]
+
+    groups = saved_groups()
+    assert ("Unused", "false", "+400 to maximum Life") in groups
+    config = witch.get_config()
+    before = witch.evaluate(stats)["stats"]
+    predicted = witch.what_if(
+        [{"extraMods": extra}, {"extraMods": extra, "customMods": False}, {}],
+        stats=stats,
+    )
+    assert witch.get_config() == config
+    assert saved_groups() == groups
+    assert witch.evaluate(stats)["stats"] == predicted["base"]["stats"] == before
+    assert predicted["results"][2]["stats"] == before
+    for result, lines in zip(predicted["results"], ([existing, *extra], extra)):
+        witch.set_config(custom_mods="\n".join(lines))
+        assert result["stats"] == witch.evaluate(stats)["stats"]
+        assert result["stats"]["CombinedDPS"] > before["CombinedDPS"]
+
+
+@pytest.mark.parametrize(
+    ("bad", "code"),
+    [
+        (["  "], "unsupported_modifier"),
+        (["no such PoB modifier"], "unsupported_modifier"),
+        (["20% more Damage\n+100 to maximum Life"], "unsupported_modifier"),
+        (None, "invalid_argument"),
+        ([2], "invalid_argument"),
+        ({}, "invalid_argument"),
+        ("20% more Damage", "invalid_argument"),
+    ],
+)
+def test_invalid_extra_mods_leave_the_build_intact(
+    witch: Engine, bad: Any, code: str
+) -> None:
+    before = witch.get_config()
+    with pytest.raises(EngineCommandError) as caught:
+        witch.what_if([{"extraMods": ["20% more Damage"]}, {"extraMods": bad}])
+    assert caught.value.code == code and witch.get_config() == before
 
 
 def test_default_stats_are_pobs_sidebar(witch: Engine) -> None:

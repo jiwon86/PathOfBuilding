@@ -191,3 +191,26 @@ def _without_item_id(slot: dict[str, Any]) -> dict[str, Any]:
         **slot,
         "item": {key: value for key, value in slot["item"].items() if key != "id"},
     }
+
+
+def spell_synergy_seed(engine: Engine) -> None:
+    engine.new_build("Arc survey seed")
+    engine.set_class("Witch")
+    engine.set_level(90)
+    for slot, item in {
+        "Weapon 1": "Storm Wand\nImbued Wand\nSockets: B-B-B\n60% increased Spell Damage",
+        "Body Armour": "Storm Shell\nVaal Regalia\nSockets: R-B-B-B\n+130 to maximum Energy Shield\n170% increased Energy Shield",
+        "Helmet": "Storm Crown\nHubris Circlet\nSockets: R-B-B\n+100 to maximum Energy Shield\n140% increased Energy Shield",
+        "Gloves": "Storm Hand\nSilk Gloves\n+40 to Intelligence",
+        "Ring 2": "Storm Band\nSapphire Ring\n+40 to Intelligence",
+    }.items():
+        engine.equip(slot, raw="Rarity: RARE\n" + item)
+    engine.equip("Amulet", unique="Astramentis")
+    engine.equip("Ring 1", unique="Praxis")
+    engine.set_skills(
+        [
+            {"slot": "Helmet", "gems": [{"name": "Clarity", "level": 12}]},
+            {"slot": "Weapon 1", "gems": [{"name": "Arc", "level": 15}]},
+        ],
+        main_socket_group=2,
+    )

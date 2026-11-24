@@ -1,0 +1,205 @@
+-- Read-only catalogue of individual modifier lines. Read PoB's existing parses, including
+-- unselected unique variants and unallocated masteries, without equipping or allocating them.
+local support = require("pob_ai.support")
+local classes = require("pob_ai.classes")
+local itemspec = require("pob_ai.itemspec")
+local passives = require("pob_ai.passives")
+local gems = require("pob_ai.gems")
+
+local M = { }
+
+-- Index the named inputs of a modifier. The game line remains authoritative for its full wording.
+local inputTypes = {
+	Condition = { "condition:", "var" }, ActorCondition = { "condition:", "var" },
+	Multiplier = { "count:", "var" }, MultiplierThreshold = { "count:", "var" },
+	PerStat = { "stat:", "stat" }, StatThreshold = { "stat:", "stat" },
+	PercentStat = { "stat:", "stat" },
+	SkillType = { "skillType:", "skillType" }, SkillName = { "skill:", "skillName" },
+}
+
+local function effectKey(name)
+	local condition = name:match("^Condition:(.+)")
+	local count = name:match("^Multiplier:(.+)")
+	return condition and "condition:" .. condition or count and "count:" .. count or "stat:" .. name
+end
+
+local function describeMod(mod, effects, parents, inherited)
+	local inputs = support.array({ unpack(inherited) })
+	for _, tag in ipairs(mod) do
+		local fields = inputTypes[tag.type]
+		if fields then
+			local field = fields[2]
+			local names = tag[field .. "List"] or { tag[field] }
+			if tag.type == "SkillType" then
+				local translated = { }
+				for _, id in ipairs(names) do
+					translated[#translated + 1] = gems.typeName(id)
+				end
+				names = translated
+			end
+			for _, name in ipairs(names) do
+				inputs[#inputs + 1] = {
+					key = fields[1] .. name, via = tag.type, actor = tag.actor,
+					negated = tag.neg, div = tag.div, threshold = tag.threshold,
+					upper = tag.upper, list = tag[field .. "List"] and names or nil,
+				}
+			end
+		end
+	end
+	local value = mod.value
+	local nested = type(value) == "table" and (value.mod or value.value)
+	local children = type(nested) == "table" and (nested.name and { nested } or nested) or { }
+	local hasChildren = false
+	for _, child in ipairs(children) do
+		if type(child) == "table" and type(child.name) == "string" and child.type then
+			local path = { unpack(parents) }
+			path[#path + 1] = mod.name
+			describeMod(child, effects, path, inputs)
+			hasChildren = true
+		end
+	end
+	if not hasChildren then
+		local scopes = support.array()
+		for _, flag in ipairs({ "Attack", "Spell", "Melee", "Projectile", "Area" }) do
+			if bit.band(mod.flags or 0, ModFlag[flag]) ~= 0 then scopes[#scopes + 1] = flag end
+		end
+		effects[#effects + 1] = {
+			stat = effectKey(mod.name), type = mod.type, inputs = inputs,
+			skillFlags = #scopes > 0 and scopes or nil,
+			value = type(value) == "number" and value or nil,
+			reservesLife = mod.name == "ExtraSupport" and type(value) == "table"
+				and data.skills[value.skillId] and gems.reservesLife(data.skills[value.skillId]) or nil,
+			within = #parents > 0 and parents or nil,
+		}
+	end
+end
+
+local function evidence(line, parsed, mods)
+	local effects = support.array()
+	if parsed == "parsed" then
+		for _, mod in ipairs(mods) do
+			describeMod(mod, effects, { }, { })
+		end
+	end
+	return { line = line, parse = parsed, effects = effects }
+end
+
+local function selectionNames(allowed, labels)
+	if allowed then
+		local found = support.array()
+		local unknown
+		for id in pairsSortByKey(allowed) do
+			if not labels or labels[id] then
+				found[#found + 1] = labels and labels[id] or id
+			else
+				-- A database line can mention a selector that PoB never defined.
+				unknown = unknown or support.array()
+				unknown[#unknown + 1] = id
+			end
+		end
+		return found, unknown
+	end
+end
+
+local function uniqueLines(item, keystones)
+	local lines = support.array()
+	local function collect(modLines, kind)
+		for _, mod in ipairs(modLines or { }) do
+			local status = mod.disabled and "disabled" or (mod.extra or not mod.modList) and "unmodelled" or "parsed"
+			local line = evidence(mod.line, status, mod.modList)
+			line.modifierKind = kind
+			line.selected = item:CheckModLineVariant(mod) and true or false
+			line.variants, line.unknownVariantIds = selectionNames(mod.variantList, item.variantList or { })
+			line.versions, line.unknownVersionIds = selectionNames(mod.versionList, item.versionList or { })
+			line.variantGroups = selectionNames(mod.variantGroupList)
+			lines[#lines + 1] = line
+			-- 주얼 옵션이 실제로 변환하는 키스톤의 파싱 결과를 같은 선택 조건으로 연결한다.
+			for _, parsed in ipairs(mod.modList or { }) do
+				local val = parsed.name == "JewelData" and parsed.value
+				local owner = val and val.key == "conqueredBy" and val.value.conqueror
+				local node = owner and keystones[owner.type .. "_keystone_" .. owner.id]
+				if node then
+					for i, text in ipairs(node.sd) do
+						local mods = node.mods[i]
+						if mods and mods.list and not mods.extra then
+							local grant = evidence(text, "parsed", mods.list)
+							grant.grantedKeystone, grant.selected, grant.variants = node.dn, line.selected, line.variants
+							lines[#lines + 1] = grant
+						end
+					end
+				end
+			end
+		end
+	end
+	collect(item.implicitModLines, "implicit")
+	collect(item.explicitModLines, "explicit")
+	return lines
+end
+
+local function passiveLines(node)
+	local lines = support.array()
+	for index, text in ipairs(node.sd or { }) do
+		local parsed = node.mods and node.mods[index]
+		if parsed and parsed.combined then
+			lines[#lines].line = lines[#lines].line .. " " .. text
+		elseif text:match("%S") then
+			local supported = parsed and parsed.list and not parsed.extra
+			lines[#lines + 1] = evidence(text, supported and "parsed" or "unmodelled", supported and parsed.list)
+		end
+	end
+	return lines
+end
+
+function M.read()
+	local tree = launch.main.tree[latestTreeVersion]
+	local sources = support.array()
+	local keystones = { }
+	for _, node in pairs(tree.legion.nodes) do
+		if node.type == "Keystone" then keystones[node.id] = node end
+	end
+	for _, item in pairsSortByKey(launch.main.uniqueDB.list) do
+		local altSlots, altVariants = itemspec.altVariants(item)
+		sources[#sources + 1] = {
+			kind = "unique", name = item.title, itemType = item.type,
+			altVariantSlots = altSlots > 0 and altSlots or nil, altVariants = altSlots > 0 and altVariants or nil,
+			catalogueBase = item.baseName, lines = uniqueLines(item, keystones),
+		}
+	end
+	local labels = { }
+	local names = classes.list({ tree = tree })
+	for _, class in ipairs(names.classes) do
+		for _, asc in ipairs(class.ascendancies) do
+			labels[asc.internalName] = asc.name
+		end
+	end
+	for _, asc in ipairs(names.secondaryAscendancies) do
+		labels[asc.internalName] = asc.name
+	end
+	local masteries = { }
+	for id, node in pairsSortByKey(tree.nodes) do
+		if node.type == "Mastery" then
+			for _, option in ipairs(node.masteryEffects or { }) do
+				local key = node.dn .. ":" .. option.effect
+				if not masteries[key] then
+					masteries[key] = {
+						kind = "mastery", name = node.dn, effectId = option.effect,
+						nodeIds = support.array(), lines = passiveLines(tree.masteryEffects[option.effect]),
+					}
+					sources[#sources + 1] = masteries[key]
+				end
+				table.insert(masteries[key].nodeIds, id)
+			end
+		elseif not passives.isStart(node) and node.sd and #node.sd > 0 then
+			local lines = passiveLines(node)
+			if #lines > 0 then
+				sources[#sources + 1] = {
+					kind = node.ascendancyName and "ascendancy" or "passive", name = node.dn,
+					ascendancy = labels[node.ascendancyName], nodeId = id, nodeType = node.type, lines = lines,
+				}
+			end
+		end
+	end
+	return { sources = sources, treeVersion = latestTreeVersion, pobVersion = launch.versionNumber }
+end
+
+return M

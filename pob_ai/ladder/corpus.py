@@ -64,7 +64,9 @@ class Corpus:
         key = hashlib.sha1(source.encode("utf-8")).hexdigest()[:12]
         entries = self._read()
         self.directory.mkdir(parents=True, exist_ok=True)
-        (self.directory / f"{key}.txt").write_text(code + "\n", encoding="ascii")
+        (self.directory / f"{key}.txt").write_text(
+            code.rstrip("\r\n"), encoding="ascii"
+        )
         entries[key] = {"source": source, "profile": dict(profile)}
         self._write(entries)
         return Character(key, source, dict(profile))

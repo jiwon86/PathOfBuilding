@@ -19,9 +19,17 @@ BUILD_PROPERTY: dict[str, Any] = {
 }
 
 
+ALT_VARIANTS_PROPERTY = {
+    "type": "array",
+    "items": {"type": "string", "minLength": 1},
+    "maxItems": 5,
+    "description": "Alternate variant names in PoB slot order, after the primary variant.",
+}
+
+
 PASSIVE_PROPERTY: dict[str, Any] = {
     "description": "A passive's id, or the exact name of a keystone or notable.",
-    "anyOf": [{"type": "integer"}, {"type": "string"}],
+    "type": ["integer", "string"],
 }
 
 
@@ -33,8 +41,34 @@ def schema(
         "type": "object",
         "additionalProperties": False,
         "properties": dict(properties),
-        "required": list(required),
+        **({"required": list(required)} if required else {}),
     }
+
+
+_GEM_NAME = {"type": "string", "minLength": 1}
+_GEM_LEVEL = {"type": "integer", "minimum": 1}
+_GEM = schema(
+    {
+        "name": _GEM_NAME,
+        "level": _GEM_LEVEL,
+        "quality": {"type": "integer", "minimum": 0},
+        "enabled": {"type": "boolean"},
+        "count": _GEM_LEVEL,
+        "skillPart": _GEM_LEVEL,
+    },
+    ["name"],
+)
+SOCKET_GROUP_PROPERTY = schema(
+    {
+        "gems": {"type": "array", "items": _GEM, "minItems": 1},
+        "label": {"type": "string"},
+        "slot": _GEM_NAME,
+        "enabled": {"type": "boolean"},
+        "includeInFullDPS": {"type": "boolean"},
+        "mainActiveSkill": _GEM_LEVEL,
+    },
+    ["gems"],
+)
 
 
 @dataclass(frozen=True)

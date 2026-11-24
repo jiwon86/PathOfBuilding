@@ -36,6 +36,40 @@ def fitness(engine: Engine, goal: Goal) -> float:
     return goal.fitness(engine.evaluate(goal.stats)["stats"])
 
 
+def test_trimming_preserves_mana_for_reserved_build(engine: Engine) -> None:
+    engine.set_class("Templar")
+    engine.set_level(40)
+    engine.equip("Amulet", unique="Astramentis")
+    engine.set_skills(
+        [
+            {"gems": [{"name": name, "level": 1}]}
+            for name in ("Arc", "Determination", "Purity of Elements")
+        ]
+    )
+    stats = ["ManaCost", "ManaUnreserved"]
+    assert (
+        "You do not have enough Mana to use: Arc" in engine.evaluate(stats)["warnings"]
+    )
+    sovereignty = next(
+        n
+        for n in engine.nodes(types=["Notable"])
+        if n["name"] == "Sovereignty" and "pathDist" in n
+    )
+    engine.allocate(sovereignty["id"])
+    baseline = engine.evaluate(stats)
+    assert baseline["stats"]["ManaUnreserved"] >= baseline["stats"]["ManaCost"]
+
+    # 목표에 직접 기여하지 않는 예약 노드도 실제 스킬에 필요할 수 있다.
+    search_tree(
+        engine,
+        Goal(maximize={"ReqStr": 1}),
+        TreeSearchOptions(horizon=2, refinements=1),
+    )
+    final = engine.evaluate(stats)
+    assert final["stats"]["ManaUnreserved"] >= final["stats"]["ManaCost"]
+    assert set(final["warnings"]) <= set(baseline["warnings"])
+
+
 @dataclass(frozen=True)
 class Searched:
     result: TreeSearchResult

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 Stats = Mapping[str, float]
 
@@ -37,6 +38,17 @@ class Requirement:
             raise ValueError(f"requirement on {self.label}: tolerance must be positive")
         if not self.stats:
             raise ValueError("a requirement needs a stat")
+
+    @classmethod
+    def from_spec(cls, spec: Mapping[str, Any]) -> Requirement:
+        """CLI와 에이전트가 공유하는 능력치 하한 및 허용 오차를 읽는다."""
+        stat, minimum = spec["stat"], spec["min"]
+        tolerance = 10.0 if isinstance(minimum, str) else max(abs(minimum) * 0.1, 1.0)
+        return cls(
+            stat if isinstance(stat, str) else tuple(stat),
+            minimum,
+            spec.get("tolerance", tolerance),
+        )
 
     @property
     def stats(self) -> tuple[str, ...]:
@@ -72,6 +84,16 @@ class _SustainRequirement(Requirement):
         # values are meaningful and still take the place of the ordinary recovery.
         recovery = self.net_recovery if self.net_recovery in stats else recovery
         return _value(stats, recovery) + _value(stats, leech)
+
+
+@dataclass(frozen=True)
+class _MaximumHitRequirement(Requirement):
+    """PoB reports infinity when a character is immune to this incoming damage."""
+
+    def shortfall(self, stats: Stats) -> float:
+        if stats.get(self.label) == math.inf:
+            return 0.0
+        return super().shortfall(stats)
 
 
 @dataclass(frozen=True)
@@ -122,12 +144,15 @@ class Goal:
                 missed[requirement.label] = shortfall
         return missed
 
+    def requirement_penalty(self, stats: Stats) -> float:
+        """The fraction of the objective retained after all unmet requirements."""
+        return math.prod(
+            0.5 ** (r.shortfall(stats) / r.tolerance) for r in self.requirements
+        )
+
     def fitness(self, stats: Stats) -> float:
-        """The objective, reduced for every requirement that is not met. This is what a search climbs."""
-        fitness = self.objective(stats)
-        for requirement in self.requirements:
-            fitness *= 0.5 ** (requirement.shortfall(stats) / requirement.tolerance)
-        return fitness
+        """The objective reduced by requirements measured on the same stats."""
+        return self.objective(stats) * self.requirement_penalty(stats)
 
 
 def balanced_goal(
@@ -135,6 +160,8 @@ def balanced_goal(
     defence: str = "TotalEHP",
     defence_weight: float = 0.5,
     elemental_resistance: float = 75,
+    *,
+    maximum_hit_floors: Mapping[str, float] | None = None,
 ) -> Goal:
     """Damage times a root of the effective hit pool, for a character that can be played.
 
@@ -145,10 +172,20 @@ def balanced_goal(
     shield recharge and one-off flask recovery. Regeneration from an active flask counts for as
     long as PoB applies it, as with a life flask under Master Surgeon.
     """
-    resistances = tuple(
-        Requirement(f"{element}Resist", elemental_resistance, tolerance=15)
-        for element in ("Fire", "Cold", "Lightning")
-    )
+    floors = maximum_hit_floors or {}
+    resistances: list[Requirement] = []
+    for element in ("Fire", "Cold", "Lightning"):
+        if element in floors:
+            floor = floors[element]
+            # A finite scale makes losing immunity an infinite shortfall with zero fitness.
+            tolerance = max(1.0, floor * 0.1) if math.isfinite(floor) else 1.0
+            resistances.append(
+                _MaximumHitRequirement(f"{element}MaximumHitTaken", floor, tolerance)
+            )
+        else:
+            resistances.append(
+                Requirement(f"{element}Resist", elemental_resistance, tolerance=15)
+            )
     attributes = tuple(
         Requirement(attribute, f"Req{attribute}", tolerance=10)
         for attribute in ("Str", "Dex", "Int")

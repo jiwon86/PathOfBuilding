@@ -16,6 +16,7 @@ every build.
 from __future__ import annotations
 
 import math
+from collections.abc import Collection, Iterable
 from typing import Any
 
 from pob_ai.engine import Engine
@@ -26,7 +27,8 @@ from pob_ai.engine import Engine
 #: calculation applies, apart from which are ticked. 5: what the build does to itself. 6: how much
 #: damage is taken from mana before life, and tinctures told from flasks (the numbers with the
 #: flasks not in use keep them).
-DESCRIPTION_VERSION = 6
+# 버전 7은 보스전 충전 유지율과 카오스 보호 플라스크가 끊겼을 때의 방어를 기록한다.
+DESCRIPTION_VERSION = 8
 # Path of Building's item type for the tinctures that go into flask slots.
 _TINCTURE = "Tincture"
 #: How much of the damage the character takes is taken from mana before life (Mind over Matter):
@@ -42,6 +44,16 @@ MIND_OVER_MATTER = (
 #: The figures a build's damage can be read from: the sum over the skills chosen for it, the main
 #: skill's own, and that of the minion the main skill has.
 DAMAGE_STATS = ("FullDPS", "CombinedDPS", "Minion.CombinedDPS")
+ELEMENTS = ("Fire", "Cold", "Lightning")
+RESISTANCE_MECHANICS = tuple(
+    element + field
+    for element in ELEMENTS
+    for field in (
+        "ResistMitigatesHits",
+        "ResistMitigatesDots",
+        "EnemyResistEqualToYours",
+    )
+)
 #: The numbers a description carries, as Path of Building names them.
 STATS = (
     # What it deals.
@@ -58,6 +70,7 @@ STATS = (
     "TotalEHP",
     "Life",
     "LifeUnreserved",
+    "LowLifePercentage",
     "EnergyShield",
     "Mana",
     "ManaUnreserved",
@@ -68,6 +81,7 @@ STATS = (
     "ColdResist",
     "LightningResist",
     "ChaosResist",
+    *RESISTANCE_MECHANICS,
     "EffectiveBlockChance",
     "EffectiveSpellBlockChance",
     "EffectiveSpellSuppressionChance",
@@ -76,6 +90,7 @@ STATS = (
     "ColdMaximumHitTaken",
     "LightningMaximumHitTaken",
     "ChaosMaximumHitTaken",
+    "ChaosEnergyShieldBypass",
     # What the skill costs and what comes back.
     "ManaCost",
     "ManaPerSecondCost",
@@ -122,6 +137,8 @@ CIRCUMSTANCE_STATS = (
     "LightningResist",
     "ChaosResist",
     "PhysicalMaximumHitTaken",
+    *(element + "MaximumHitTaken" for element in ELEMENTS),
+    *RESISTANCE_MECHANICS,
 )
 # Configuration that says what the character is: it assumes nothing about a fight and stays as it
 # is on every basis.
@@ -144,7 +161,7 @@ _COUNTING_OPTIONS = frozenset({"EHPUnluckyWorstOf", "DisableEHPGainOnBlock"})
 # Building's default, except that nothing gained when hit (on block, on suppression, from Defiance
 # of Destiny) counts into the hit pool. poe.ninja exports every character so, and counted in, the
 # gains make the pool of a character behind full block boundless.
-_COUNTED_ALIKE = {"DisableEHPGainOnBlock": True}
+COUNTED_ALIKE = {"DisableEHPGainOnBlock": True}
 #: That basis in words.
 LIKE_FOR_LIKE = (
     "nothing assumed in the configuration, no custom modifiers, Path of Building's own ways of "
@@ -154,10 +171,11 @@ LIKE_FOR_LIKE = (
 _BOTH_HANDS = frozenset(
     {"Staff", "Fishing Rod", "Two Handed Axe", "Two Handed Mace", "Two Handed Sword"}
 )
-_AFTER_BEING_HIT = {
+AFTER_BEING_HIT = {
     "conditionBeenHitRecently": True,
     "conditionBeenHitByAttackRecently": True,
 }
+HONEST_COMBAT_CONFIG = {**COUNTED_ALIKE, **AFTER_BEING_HIT}
 # The numbers an assumption is weighed by, and how small a share of them is not worth keeping.
 _DEPENDENT = (*DAMAGE_STATS, "TotalEHP")
 _WORTH_KEEPING = 0.02
@@ -206,7 +224,7 @@ def describe(engine: Engine) -> dict[str, Any]:
         "stats": dict(evaluation["stats"]),
         "warnings": list(evaluation["warnings"]),
         "items": _items(slots),
-        "emptySlots": _empty_slots(slots),
+        "emptySlots": empty_equipment_slots(slots),
         "flasks": _flasks(engine, slots),
         "keystones": sorted(
             node["name"] for node in engine.nodes(allocated=True, types=["Keystone"])
@@ -290,15 +308,21 @@ def _items(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
-def _empty_slots(slots: list[dict[str, Any]]) -> list[str]:
+def empty_equipment_slots(slots: list[dict[str, Any]]) -> list[str]:
+    """Active equipment slots still available, respecting the active two-handed weapon."""
     empty = [
         slot["name"]
         for slot in slots
         if slot["kind"] == "equipment" and slot["active"] and "item" not in slot
     ]
-    main_hand = next(slot for slot in slots if slot["name"] == "Weapon 1")
-    if main_hand.get("item", {}).get("type") in _BOTH_HANDS:
-        empty = [name for name in empty if name != "Weapon 2"]
+    for slot in slots:
+        if (
+            slot["active"]
+            and slot["name"] in ("Weapon 1", "Weapon 1 Swap")
+            and slot.get("item", {}).get("type") in _BOTH_HANDS
+        ):
+            offhand = slot["name"].replace("Weapon 1", "Weapon 2")
+            empty = [name for name in empty if name != offhand]
     return empty
 
 
@@ -324,6 +348,10 @@ def _flasks(engine: Engine, slots: list[dict[str, Any]]) -> list[dict[str, Any]]
                 # magic utility flasks whatever their boxes say.
                 "inUse": slot["flaskActive"],
                 "applied": slot["flaskApplied"],
+                "minUptime": slot["minUptime"],
+                "avgUptime": slot["avgUptime"],
+                "flaskSustained": slot["flaskSustained"],
+                "preventsChaosBypass": bool(detail.get("preventsChaosBypass")),
                 # What the flask itself says about being used without a key press.
                 "useLines": sorted(
                     {line for line in lines if line.startswith(_USE_LINE_STARTS)}
@@ -331,6 +359,31 @@ def _flasks(engine: Engine, slots: list[dict[str, Any]]) -> list[dict[str, Any]]
             }
         )
     return flasks
+
+
+def chaos_guard_flasks(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Applied flask slots whose parsed modifiers keep chaos damage on energy shield."""
+    return [
+        slot
+        for slot in slots
+        if slot.get("flaskApplied") and slot.get("item", {}).get("preventsChaosBypass")
+    ]
+
+
+def temporary_flask_slots(
+    slots: Iterable[dict[str, Any]], pinned_slots: Collection[str] = ()
+) -> list[str]:
+    """Ticked, equipped flasks whose effect requires the checkbox, apart from the caller's pins."""
+    return [
+        s["name"]
+        for s in slots
+        if s["kind"] == "flask"
+        and s.get("flaskActive")
+        and "item" in s
+        and s["item"]["type"] != _TINCTURE
+        and not s.get("flaskPermanent")
+        and s["name"] not in pinned_slots
+    ]
 
 
 def _unmodelled(unsupported: dict[str, Any]) -> dict[str, list[str]]:
@@ -373,7 +426,7 @@ def _counting(option: str) -> bool:
 def _like_for_like(config: dict[str, Any]) -> dict[str, Any]:
     """The changes that leave nothing assumed and count as every build is counted."""
     reset = {option: None for option in config if option not in _CHARACTER_OPTIONS}
-    return {**reset, **_COUNTED_ALIKE}
+    return {**reset, **COUNTED_ALIKE}
 
 
 def nothing_assumed(config: dict[str, Any]) -> dict[str, Any]:
@@ -454,17 +507,11 @@ def _circumstances(
     added by hand.
     Full DPS is among them only for a build that has one: it costs a calculation per skill.
     """
-    # Tinctures go into flask slots too, but they are no flasks: they stay as they are.
-    in_use = [
-        slot["name"]
-        for slot in slots
-        if slot["kind"] == "flask"
-        and slot.get("flaskActive")
-        and "item" in slot
-        and slot["item"]["type"] != _TINCTURE
-    ]
-    cases: dict[str, dict[str, Any]] = {"afterBeingHit": {"config": _AFTER_BEING_HIT}}
-    if in_use:
+    in_use = temporary_flask_slots(slots)
+    cases: dict[str, dict[str, Any]] = {"afterBeingHit": {"config": AFTER_BEING_HIT}}
+    if in_use or any(
+        slot.get("flaskActive") and slot.get("flaskPermanent") for slot in slots
+    ):
         cases["flasksNotInUse"] = {"flasks": {slot: False for slot in in_use}}
     if has_custom_mods:
         cases["withoutCustomMods"] = {"customMods": False}
@@ -474,4 +521,15 @@ def _circumstances(
         stats=CIRCUMSTANCE_STATS,
         full_dps=_counts_several_skills(stats),
     )
-    return {name: outcome["stats"] for name, outcome in zip(cases, answer["results"])}
+    results = {
+        name: outcome["stats"] for name, outcome in zip(cases, answer["results"])
+    }
+    guards = {
+        s["name"]: False for s in chaos_guard_flasks(slots) if s["minUptime"] < 100
+    }
+    if guards:
+        results["withoutUnsustainedChaosFlasks"] = engine.what_if(
+            [{"flasks": guards}],
+            stats=["ChaosEnergyShieldBypass", "ChaosMaximumHitTaken"],
+        )["results"][0]["stats"]
+    return results

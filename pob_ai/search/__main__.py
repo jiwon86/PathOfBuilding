@@ -51,6 +51,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--level", type=int, default=90)
     parser.add_argument(
+        "--endgame",
+        action="store_true",
+        help="Search endgame equipment, jewels, flasks and clusters",
+    )
+    parser.add_argument(
         "--links", type=int, default=6, help="gems in the main skill's socket group"
     )
     parser.add_argument(
@@ -67,6 +72,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument(
+        "--workers",
+        type=int,
+        choices=range(1, 13),
+        help="maximum number of PoB workers (default: automatic)",
+    )
+    parser.add_argument(
+        "--no-skill-package",
+        action="store_true",
+        help="Keep the existing auxiliary skills",
+    )
+    parser.add_argument(
+        "--as-configured",
+        action="store_true",
+        help="score every choice with the saved combat assumptions and flask checkboxes",
+    )
+    parser.add_argument(
         "--out", type=Path, help="file to write the share code to (default: print it)"
     )
     args = parser.parse_args(argv)
@@ -78,16 +99,19 @@ def main(argv: list[str] | None = None) -> int:
     goal = balanced_goal(defence_weight=args.defence_weight)
     rares = RareQuality(tier=args.rare_tier)
     options = BuildSearchOptions(
+        honest=not args.as_configured,
         tree=TreeSearchOptions(),
         gear=GearSearchOptions(rares=rares),
         flasks=GearSearchOptions(slots=FLASK_SLOTS, rares=rares, bases=4),
         jewels=JewelSearchOptions(rares=rares),
         supports=SupportSearchOptions(links=args.links),
         rounds=args.rounds,
+    ).with_power_search(
+        args.level, skill_package=not args.no_skill_package, endgame=args.endgame
     )
 
     started = time.perf_counter()
-    with Engine() as engine:
+    with Engine(workers=args.workers) as engine:
         seed.start(engine)
         result = search_build(engine, goal, options, progress=print)
         stats = engine.evaluate(_SHOWN)["stats"]

@@ -7,8 +7,19 @@
 --     "prefixes": [ { "mod": "<mod id>", "range": 0..1 }? ... ], "suffixes": [ ... ] }
 -- A flask is made magic, as the dialog makes it: one prefix, one suffix, and no name of its own.
 local support = require("pob_ai.support")
+local configspec = require("pob_ai.configspec")
+local passives = require("pob_ai.passives")
 
 local M = { }
+
+function M.weaponForm(base)
+	if base.type == "Shield" then return "shield" end
+	if base.type == "Quiver" then return "quiver" end
+	if not base.weapon then return nil end
+	if base.type == "Bow" then return "bow" end
+	if base.type == "Wand" then return "wand" end
+	return data.weaponTypeInfo[base.type].oneHand and "one-hand" or "two-hand"
+end
 
 -- Affix type to the item field that holds the chosen affixes of that type, prefixes first.
 local AFFIX_LISTS = { { type = "Prefix", field = "prefixes" }, { type = "Suffix", field = "suffixes" } }
@@ -25,6 +36,9 @@ local function rarityOf(base)
 	return base.flask and "MAGIC" or "RARE"
 end
 
+-- The craft dialog emits the same starting item for every unnamed craft of a base.
+-- Retain the text only. Parse a fresh native Item for every candidate.
+local blankText = { }
 --- An empty rare (or magic flask) of the base, carrying the base's implicits.
 local function blank(baseName, title)
 	local base = data.itemBases[baseName]
@@ -36,6 +50,10 @@ local function blank(baseName, title)
 		support.fail("invalid_argument", baseName .. " is made magic, and a magic item has no name of its own")
 	end
 	local item = new("Item"):Item()
+	if not title and blankText[baseName] then
+		item:ParseRaw(blankText[baseName])
+		return item
+	end
 	item.name = baseName
 	item.base = base
 	item.baseName = baseName
@@ -59,10 +77,12 @@ local function blank(baseName, title)
 		end
 	end
 	item:NormaliseQuality()
-	item:BuildAndParseRaw()
+	local raw = item:BuildRaw()
+	item:ParseRaw(raw)
 	if not item.crafted or not item.affixes then
 		support.fail("invalid_item", "Path of Building has no affixes for " .. baseName)
 	end
+	if not title then blankText[baseName] = raw end
 	return item
 end
 
@@ -103,7 +123,151 @@ local function context(entries, skip)
 end
 
 local function canRoll(item, mod, extraTags)
+	if item.clusterJewel and item.clusterJewelSkill then
+		extraTags[item.clusterJewel.skills[item.clusterJewelSkill].tag] = true
+	end
 	return not item:CheckIfModIsDelve(mod) and item:CanHaveMod(mod, extraTags)
+end
+
+local unavailable = { affliction_strength = true, affliction_dexterity = true, affliction_intelligence = true }
+
+local function setCluster(item, spec)
+	if type(spec) ~= "table" or not item.clusterJewel then
+		support.fail("invalid_item", "cluster requires a cluster jewel base and enchant")
+	end
+	local base = item.clusterJewel
+	local id = support.required(spec, "skill", "string")
+	local nodes = support.integer(support.optional(spec, "nodes", "number", base.minNodes), "cluster node count")
+	local skill = base.skills[id]
+	if not skill or unavailable[id] or nodes < base.minNodes or nodes > base.maxNodes then
+		support.fail("invalid_item", "invalid enchant or passive count for " .. item.baseName)
+	end
+	item.clusterJewelSkill, item.clusterJewelNodeCount = id, nodes
+	item.enchantModLines = { { crafted = true, line = "Adds " .. nodes .. " Passive Skills" } }
+	local sockets = base.size == "Large" and "2 Added Passive Skills are Jewel Sockets" or base.size == "Medium" and "1 Added Passive Skill is a Jewel Socket"
+	if sockets then table.insert(item.enchantModLines, { crafted = true, line = sockets }) end
+	for _, line in ipairs(skill.enchant) do
+		table.insert(item.enchantModLines, { crafted = true, line = line })
+	end
+	item:BuildAndParseRaw()
+end
+
+local function previewable(lines)
+	for _, line in ipairs(lines) do
+		local _, parsed = configspec.customLine(line)
+		if not parsed then return false end
+	end
+	return #lines > 0
+end
+
+function M.clusterOptions(baseName)
+	local item = blank(baseName)
+	local base = item.clusterJewel
+	if not base then support.fail("invalid_item", baseName .. " is not a cluster jewel") end
+	local skills = support.array()
+	local tree = build.spec.tree
+	for id, skill in pairs(base.skills) do
+		if not unavailable[id] then
+			local notables = support.array()
+			local small = support.array()
+			local tags = { [skill.tag] = true }
+			for modId, mod in pairs(item.affixes) do
+				local name = mod[1] and mod[1]:match("^1 Added Passive Skill is (.+)$")
+				local node = name and tree.clusterNodeMap[name]
+				if node and item:CanHaveMod(mod, tags) and not item:CheckIfModIsDelve(mod) then
+					notables[#notables + 1] = { id = modId, name = name, type = mod.type, group = mod.group,
+						level = mod.level, stats = support.array({ unpack(node.sd) }),
+						unsupported = #passives.unsupportedLines(node) > 0, previewable = previewable(node.sd) }
+				elseif not name and mod[1] and mod[1]:match("^Added Small Passive Skills")
+					and item:CanHaveMod(mod, tags) and not item:CheckIfModIsDelve(mod) then
+					local stats, effect = support.array(), nil
+					for _, line in ipairs(mod) do
+						local rolled = itemLib.applyRange(line, 1)
+						local stat = rolled:match("^Added Small Passive Skills also grant: (.+)$")
+						if stat then stats[#stats + 1] = stat end
+						effect = effect or tonumber(rolled:match("^Added Small Passive Skills have (%d+)%% increased Effect$"))
+					end
+					if effect or #stats == #mod then
+						small[#small + 1] = { id = modId, type = mod.type, group = mod.group, level = mod.level,
+							stats = stats, effect = effect, previewable = effect ~= nil or previewable(stats) }
+					end
+				end
+			end
+			table.sort(notables, function(a, b) return a.id < b.id end)
+			table.sort(small, function(a, b) return a.id < b.id end)
+			skills[#skills + 1] = { id = id, name = skill.name, stats = support.array({ unpack(skill.stats) }),
+				previewable = previewable(skill.stats), notables = notables, smallAffixes = small }
+		end
+	end
+	table.sort(skills, function(a, b) return a.id < b.id end)
+	return { base = baseName, size = base.size, minNodes = base.minNodes, maxNodes = base.maxNodes, skills = skills }
+end
+
+local eldritchBases = { Helmet = true, ["Body Armour"] = true, Gloves = true, Boots = true }
+local eldritchKinds = { exarch = "cleansing", eater = "tangle" }
+local modelled = { }
+
+local function supported(mod)
+	if modelled[mod] == nil then
+		modelled[mod] = true
+		for _, line in ipairs(mod) do
+			local parsed, extra = modLib.parseMod(itemLib.applyRange(line, 0.5))
+			if not parsed or extra then modelled[mod] = false; break end
+		end
+	end
+	return modelled[mod]
+end
+
+local function addLines(lines, mod, entry, flag)
+	local roll = support.optional(entry, "range", "number", 0.5)
+	if roll < 0 or roll > 1 then support.fail("invalid_argument", "mod range must be between 0 and 1") end
+	for _, line in ipairs(mod) do
+		lines[#lines + 1] = { line = itemLib.applyRange(line, roll), modTags = mod.modTags, [flag] = true }
+	end
+end
+
+local function benchFits(item, mod, spec, exclude)
+	if not mod or item.rarity ~= "RARE" or not mod.types[item.type] or exclude[mod.group] then return false end
+	local field = mod.type == "Prefix" and "prefixes" or "suffixes"
+	return #(spec[field] or { }) < limit(item, field) and supported(mod)
+end
+
+local function eldritchFits(item, mod, kind)
+	return mod and mod.type:lower() == kind and item.rarity == "RARE" and eldritchBases[item.type]
+		and not (item.corrupted or item.mirrored) and item:GetModSpawnWeight(mod) > 0 and supported(mod)
+end
+
+local function enhancements(item, spec, entries)
+	local itemLevel = support.optional(spec, "itemLevel", "number", 100)
+	local changed = false
+	if spec.bench then
+		local id = support.required(spec.bench, "mod", "string")
+		local mod = data.masterMods[tonumber(id)]
+		if not benchFits(item, mod, spec, context(entries)) or mod.level > itemLevel then
+			support.fail("invalid_item", "unavailable bench craft " .. id .. " on " .. item.baseName)
+		end
+		addLines(item.explicitModLines, mod, spec.bench, "crafted")
+		item.requirements.level = math.max(item.requirements.level or 0, math.floor(mod.level * 0.8))
+		changed = true
+	end
+	if spec.exarch or spec.eater then
+		-- 첫 엘드리치 암묵은 베이스 암묵을 대체한다. 두 영향력은 서로 유지한다.
+		wipeTable(item.implicitModLines)
+		for _, kind in ipairs({ "exarch", "eater" }) do
+			local entry = spec[kind]
+			if entry then
+				local id = support.required(entry, "mod", "string")
+				local mod = data.itemMods.Eldritch[id]
+				if not eldritchFits(item, mod, kind) or mod.level > itemLevel then
+					support.fail("invalid_item", "unavailable " .. kind .. " implicit " .. id .. " on " .. item.baseName)
+				end
+				addLines(item.implicitModLines, mod, entry, kind)
+				item[eldritchKinds[kind]] = true
+			end
+		end
+		changed = true
+	end
+	if changed then item:BuildAndParseRaw() end
 end
 
 --- Build the Item for a craft spec. Affixes the base cannot roll together are refused.
@@ -112,6 +276,19 @@ function M.create(spec)
 		support.fail("invalid_argument", "'craft' must be an object with a 'base'")
 	end
 	local item = blank(support.required(spec, "base", "string"), support.optional(spec, "name", "string"))
+	if spec.cluster then setCluster(item, spec.cluster) end
+	local itemLevel = support.optional(spec, "itemLevel", "number")
+	if itemLevel then
+		if itemLevel % 1 ~= 0 or itemLevel < 1 or itemLevel > 100 then
+			support.fail("invalid_argument", "itemLevel must be a whole number from 1 to 100")
+		end
+		item.itemLevel = itemLevel
+	end
+	for _, key in ipairs({ "bench", "exarch", "eater" }) do
+		if spec[key] ~= nil and type(spec[key]) ~= "table" then
+			support.fail("invalid_argument", key .. " must be a modifier object")
+		end
+	end
 	for _, kind in ipairs(AFFIX_LISTS) do
 		local requested = support.list(spec, kind.field, true) or { }
 		if #requested > limit(item, kind.field) then
@@ -125,6 +302,9 @@ function M.create(spec)
 			local mod = item.affixes[modId]
 			if not mod or mod.type ~= kind.type then
 				support.fail("invalid_item", "'" .. modId .. "' is not a " .. kind.type:lower() .. " of " .. item.baseName)
+			end
+			if itemLevel and mod.level > itemLevel then
+				support.fail("invalid_item", modId .. " exceeds itemLevel")
 			end
 			local range = support.optional(entry, "range", "number", 0.5)
 			if range < 0 or range > 1 then
@@ -145,17 +325,42 @@ function M.create(spec)
 		end
 	end
 	item:Craft()
+	enhancements(item, spec, entries)
 	return item
+end
+
+-- The base's native modifier database fixes order and descriptions. Eligibility still
+-- depends on the actual item, open affixes and tags at each crafting step.
+local catalogues = { }
+local function affixCatalogue(database)
+	if catalogues[database] then return catalogues[database] end
+	local list = { }
+	for id, mod in pairs(database) do
+		if mod.type == "Prefix" or mod.type == "Suffix" then
+			list[#list + 1] = { id = id, type = mod.type, group = mod.group, level = mod.level,
+				family = table.concat(mod.statOrder, ","), lines = support.array({ unpack(mod) }) }
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.type ~= b.type then return a.type < b.type end
+		if a.family ~= b.family then return a.family < b.family end
+		if a.level ~= b.level then return a.level < b.level end
+		return a.id < b.id
+	end)
+	catalogues[database] = list
+	return list
 end
 
 --- The affixes that can still be added to a crafted item, and how many slots of each type are open.
 --- Tiers of one modifier share a `family`; a higher `level` is a higher tier.
-function M.available(item)
+function M.available(item, spec, bench, eldritchTier)
 	local entries = chosen(item)
 	local excludeGroups, extraTags = context(entries)
+	local benchMod = spec.bench and data.masterMods[tonumber(spec.bench.mod)]
+	if benchMod then excludeGroups[benchMod.group] = true end
 	local open, counts = { }, support.object()
 	for _, kind in ipairs(AFFIX_LISTS) do
-		local used = 0
+		local used = benchMod and benchMod.type == kind.type and 1 or 0
 		for _, entry in ipairs(entries) do
 			if entry.field == kind.field then
 				used = used + 1
@@ -166,33 +371,36 @@ function M.available(item)
 	end
 
 	local affixes = support.array()
-	for modId, mod in pairs(item.affixes) do
+	for _, entry in ipairs(affixCatalogue(item.affixes)) do
+		local mod = item.affixes[entry.id]
 		if (open[mod.type] or 0) > 0 and not (mod.group and excludeGroups[mod.group]) and canRoll(item, mod, extraTags) then
-			local lines = support.array()
-			for index, line in ipairs(mod) do
-				lines[index] = line
-			end
-			affixes[#affixes + 1] = {
-				id = modId,
-				type = mod.type,
-				group = mod.group,
-				level = mod.level,
-				family = table.concat(mod.statOrder, ","),
-				lines = lines,
-			}
+			affixes[#affixes + 1] = entry
 		end
 	end
-	table.sort(affixes, function(a, b)
-		if a.type ~= b.type then
-			return a.type < b.type
-		elseif a.family ~= b.family then
-			return a.family < b.family
-		elseif a.level ~= b.level then
-			return a.level < b.level
-		end
-		return a.id < b.id
-	end)
 	counts.affixes = affixes
+	if bench or eldritchTier then
+		local extra = support.array()
+		local function add(id, mod, kind)
+			extra[#extra + 1] = { id = id, kind = kind, type = mod.type, level = mod.level,
+				family = table.concat(mod.statOrder, ","), group = mod.group, lines = support.array({ unpack(mod) }) }
+		end
+		if bench and not spec.bench and item.rarity == "RARE" then
+			for index, mod in ipairs(data.masterMods) do
+				if benchFits(item, mod, spec, excludeGroups) then add(tostring(index), mod, "bench") end
+			end
+		end
+		if eldritchTier and eldritchBases[item.type] then
+			local tierTag = "no_tier_" .. eldritchTier .. "_eldritch_implicit"
+			for id, mod in pairs(data.itemMods.Eldritch) do
+				local kind = mod.type:lower()
+				if not spec[kind] and mod.weightKey[1] == tierTag and eldritchFits(item, mod, kind) then
+					add(id, mod, kind)
+				end
+			end
+		end
+		table.sort(extra, function(a, b) return a.id < b.id end)
+		counts.enhancements = extra
+	end
 	return counts
 end
 
@@ -204,15 +412,22 @@ function M.bases(slotName)
 		local probe = { type = base.type, base = base, clusterJewel = data.clusterJewels and data.clusterJewels.jewels[name] }
 		if isCraftable(base) and build.itemsTab:IsItemValidForSlot(probe, slotName) then
 			local implicit = support.array()
+			local scalesAffixes
 			for line in (base.implicit or ""):gmatch("[^\n]+") do
 				implicit[#implicit + 1] = line
+				local lower = line:lower()
+				if lower:match("prefix modifiers? allowed") or lower:match("suffix modifiers? allowed")
+					or lower:match("modifier magnitudes") then scalesAffixes = true end
 			end
 			bases[#bases + 1] = {
 				name = name,
 				type = base.type,
+				weaponForm = M.weaponForm(base),
 				subType = base.subType,
 				rarity = rarityOf(base),
 				implicit = implicit,
+				scalesAffixes = scalesAffixes,
+				utilityFlask = base.tags and base.tags.utility_flask or nil,
 				requirements = support.object({ level = base.req.level, str = base.req.str, dex = base.req.dex, int = base.req.int }),
 			}
 		end

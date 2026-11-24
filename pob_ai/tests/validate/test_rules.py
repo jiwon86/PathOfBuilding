@@ -28,6 +28,22 @@ from ..helpers import melee_with_a_tincture, nearest
 ARCHER = real_characters.LIGHTNING_ARROW[0]
 
 
+def test_only_the_flask_dependent_fixture_loses_chaos_protection(
+    described: dict[str, dict[str, Any]],
+) -> None:
+    reports = {
+        name: found(judge(profile), "chaos-flask-uptime")
+        for name, profile in described.items()
+    }
+    assert {name for name, rows in reports.items() if rows} == {
+        real_characters.FLASK_BUILD
+    }
+    (warning,) = reports[real_characters.FLASK_BUILD]
+    assert warning.weight == CAUTION
+    assert "80.0% minimum" in warning.message and "100.0% average" in warning.message
+    assert "16 unreserved life" in warning.message
+
+
 def found(findings: list[Finding], rule: str) -> list[Finding]:
     return [finding for finding in findings if finding.rule == rule]
 

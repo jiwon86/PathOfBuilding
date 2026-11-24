@@ -11,6 +11,8 @@ end
 
 local commands = { }
 
+commands["engine.modifier_catalogue"] = require("pob_ai.catalogue").read
+
 --- Versions and data volumes of the running engine.
 commands["engine.info"] = function()
 	local main = launch.main

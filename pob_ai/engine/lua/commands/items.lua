@@ -2,11 +2,48 @@
 -- Equipment, flasks and jewels of the active item set, and PoB's unique item database.
 local support = require("pob_ai.support")
 local itemspec = require("pob_ai.itemspec")
+local crafting = require("pob_ai.crafting")
 local allocation = require("pob_ai.allocation")
+local flasks = require("pob_ai.flasks")
 
 local commands = { }
 
+commands["items.candidates"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local slot = itemspec.slot(support.required(params, "slot", "string"))
+	local entries = support.array()
+	local selection = support.optional(params, "selection", "boolean", false)
+	for index, spec in ipairs(support.list(params, "items")) do
+		local item = itemspec.create(spec)
+		entries[index] = { fits = not not itemsTab:IsItemValidForSlot(item, slot.slotName),
+			name = item.name, weaponForm = crafting.weaponForm(item.base), title = item.title, classRestriction = item.classRestriction,
+			rarity = item.rarity, levelReq = item.requirements.level or 0,
+			unsupported = #itemspec.unsupportedLines(item) > 0 }
+		if selection then
+			entries[index].physical = itemspec.physicalJewel(item) or false
+			entries[index].treeChanging = itemspec.changesPassiveTree(item) or false
+			entries[index].lines = itemspec.unsupportedLines(item)
+			entries[index].mutations = item.mutatedLines and itemspec.mutations(item) or nil
+			entries[index].pathAllocation = (item.jewelData or {}).intuitiveLeapLike or nil
+		end
+	end
+	return { entries = entries }
+end
+
 local requireSlot = itemspec.slot
+
+-- 위커맨 부위는 일반 희귀 장비처럼 제작하지 않고 PoB가 제공하는 완제품 풀에서 고른다.
+commands["items.viscera"] = function(params)
+	local tab = support.requireBuild().itemsTab
+	local slot = requireSlot(support.required(params, "slot", "string"))
+	local rows = support.array()
+	if not slot:IsShown() then return { items = rows } end
+	for _, item in pairs(launch.main.visceraDB.list) do
+		if tab:IsItemValidForSlot(item, slot.slotName) then rows[#rows + 1] = item:BuildRaw() end
+	end
+	table.sort(rows)
+	return { items = rows }
+end
 
 local function slotKind(slot)
 	if slot.nodeId then
@@ -52,7 +89,7 @@ local function discardIfUnused(itemId)
 	end
 end
 
-local function describeSlot(slot)
+local function describeSlot(slot, flaskStates)
 	local item = slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] or nil
 	local entry = {
 		name = slot.slotName,
@@ -75,9 +112,11 @@ local function describeSlot(slot)
 		-- can still suppress or redirect those effects (Toad's Price, Umbilicus Immortalis).
 		entry.flaskActive = slot.active == true
 		local env = build.calcsTab.mainEnv
-		local flasks = env and env.flasks or { }
+		local appliedFlasks = env and env.flasks or { }
 		local tinctures = env and env.tinctures or { }
-		entry.flaskApplied = item ~= nil and (flasks[item] == true or tinctures[item] == true)
+		entry.flaskApplied = item ~= nil and (appliedFlasks[item] == true or tinctures[item] == true)
+		local states = flaskStates or flasks.slots(env)
+		for key, value in pairs(states[tonumber(slot.slotName:match("^Flask (%d+)$"))]) do entry[key] = value end
 	end
 	return entry
 end
@@ -86,8 +125,9 @@ end
 commands["items.slots"] = function()
 	local itemsTab = support.requireBuild().itemsTab
 	local slots = support.array()
+	local flaskStates = flasks.slots(build.calcsTab.mainEnv)
 	for _, slot in ipairs(itemsTab.orderedSlots) do
-		slots[#slots + 1] = describeSlot(slot)
+		slots[#slots + 1] = describeSlot(slot, flaskStates)
 	end
 	return support.object({ slots = slots })
 end
@@ -204,18 +244,27 @@ commands["items.uniques"] = function(params)
 		requireSlot(slotName)
 	end
 	local withText = support.optional(params, "text", "boolean", false)
+	local choices = support.optional(params, "choices", "boolean", false)
 	local uniques = support.array()
 	for _, item in pairs(launch.main.uniqueDB.list) do
-		if (not itemType or item.type == itemType) and (not slotName or itemsTab:IsItemValidForSlot(item, slotName)) then
-			local implicits, explicits
+		if (not choices or launch.main.uniqueDB.byTitle[item.title:lower()] == item)
+			and (not itemType or item.type == itemType) and (not slotName or itemsTab:IsItemValidForSlot(item, slotName)) then
+			local implicits, explicits, altSlots, altVariants
 			if withText then
 				implicits, explicits = itemspec.modLines(item)
+				altSlots, altVariants = itemspec.altVariants(item)
 			end
 			uniques[#uniques + 1] = {
+				altVariantSlots = altSlots and altSlots > 0 and altSlots or nil,
+				altVariants = altSlots and altSlots > 0 and altVariants or nil,
+				variants = altSlots and altSlots > 0 and support.array({ unpack(item.variantList) }) or nil,
+				weaponForm = crafting.weaponForm(item.base),
+				classRestriction = item.classRestriction,
 				implicits = implicits,
 				explicits = explicits,
 				unsupported = withText and itemspec.unsupportedLines(item) or nil,
 				title = item.title,
+				choices = choices and itemspec.choices(item) or nil,
 				baseName = item.baseName,
 				type = item.type,
 				league = item.league,

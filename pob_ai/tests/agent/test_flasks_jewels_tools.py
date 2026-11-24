@@ -39,6 +39,9 @@ def test_flask_search_preserves_the_pinned_item_and_its_activation(
         "item": flask["item"],
         "pinned": True,
         "inUse": False,
+        "minUptime": 0,
+        "avgUptime": 0,
+        "flaskSustained": False,
     }
     assert any(
         entry["item"] and entry["inUse"]

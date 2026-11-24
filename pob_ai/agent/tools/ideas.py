@@ -14,7 +14,7 @@ from pob_ai.validate import CAUTION, ERROR, LIKE_FOR_LIKE, damage, damage_stat
 from ..builds import BuildSession
 from ..steering import Steering
 from ..toolbox import ToolError
-from .common import schema
+from .common import ALT_VARIANTS_PROPERTY, SOCKET_GROUP_PROPERTY, schema
 
 _NAME = {"type": "string", "minLength": 1}
 _POSITIVE = {"type": "integer", "minimum": 1}
@@ -27,14 +27,19 @@ _AFFIXES = {
 }
 _LINE_OPTIONS = {
     "variant": _NAME,
+    "alt_variants": ALT_VARIANTS_PROPERTY,
     "without": {"type": "array", "items": _POSITIVE, "uniqueItems": True},
 }
 _ITEM = {
+    "type": "object",
+    "unevaluatedProperties": False,
     "oneOf": [
-        schema({"unique": _NAME, **_LINE_OPTIONS}, ["unique"]),
-        schema({"raw": _NAME, **_LINE_OPTIONS}, ["raw"]),
-        schema(
-            {
+        {
+            "properties": {"unique": _NAME, "raw": _NAME, **_LINE_OPTIONS},
+            "oneOf": [{"required": ["unique"]}, {"required": ["raw"]}],
+        },
+        {
+            "properties": {
                 "craft": schema(
                     {
                         "base": _NAME,
@@ -45,31 +50,11 @@ _ITEM = {
                     ["base"],
                 )
             },
-            ["craft"],
-        ),
-    ]
+            "required": ["craft"],
+        },
+        {"properties": {"remove": {"const": True}}, "required": ["remove"]},
+    ],
 }
-_GEM = schema(
-    {
-        "name": _NAME,
-        "level": _POSITIVE,
-        "quality": {"type": "integer", "minimum": 0},
-        "enabled": {"type": "boolean"},
-        "count": _POSITIVE,
-    },
-    ["name"],
-)
-_GROUP = schema(
-    {
-        "gems": {"type": "array", "items": _GEM, "minItems": 1},
-        "label": {"type": "string"},
-        "slot": _NAME,
-        "enabled": {"type": "boolean"},
-        "includeInFullDPS": {"type": "boolean"},
-        "mainActiveSkill": _POSITIVE,
-    },
-    ["gems"],
-)
 IDEA_SCHEMA = schema(
     {
         "name": _NAME,
@@ -77,11 +62,11 @@ IDEA_SCHEMA = schema(
             "type": "object",
             "propertyNames": _NAME,
             "additionalProperties": _ITEM,
-            "description": "Items to equip by exact slot name, such as Amulet or Flask 1.",
+            "description": 'Equipment by exact slot name. Use {"remove": true} to keep a slot empty.',
         },
         "skills": {
             "type": "array",
-            "items": _GROUP,
+            "items": SOCKET_GROUP_PROPERTY,
             "description": "Extra socket groups, for example a mark that enables an item's modifier.",
         },
     },
@@ -98,6 +83,7 @@ def _build_result(build: TrialBuild) -> dict[str, Any]:
     stats = profile["stats"]
     result: dict[str, Any] = {
         "fitness": build.fitness,
+        "honest": build.search.honest,
         "damageStat": damage_stat(stats),
         "asConfigured": {"damage": damage(profile), "TotalEHP": stats.get("TotalEHP")},
         "passes": build.passes,

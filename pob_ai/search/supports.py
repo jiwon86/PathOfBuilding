@@ -17,6 +17,7 @@ from typing import Any
 
 from pob_ai.engine import Engine
 
+from ._sockets import main_link_limit, main_support_target
 from .errors import SearchError
 from .goal import Goal
 from .warnings import introduced
@@ -104,18 +105,13 @@ class _SupportSearch:
         if both:
             raise SearchError(f"supports cannot be both kept and excluded: {both}")
         skills = engine.get_skills()
-        # Groups PoB derives from items and passives are not part of what can be set.
-        self.groups: list[dict[str, Any]] = [
-            group for group in skills["groups"] if "source" not in group
-        ]
-        self.main: int = skills["mainSocketGroup"]
-        if (
-            not 1 <= self.main <= len(self.groups)
-            or "source" in skills["groups"][self.main - 1]
-        ):
-            raise SearchError(
-                "the build's main skill is not in a socket group of its own, so it has no links to choose"
-            )
+        self.name = engine.summary()["name"]
+        self._select_group(skills)
+        self.link_limit = (
+            main_link_limit(engine, options.links)
+            if skills["groups"][skills["mainSocketGroup"] - 1].get("source")
+            else options.links
+        )
         evaluation = engine.evaluate(goal.stats)
         self.fitness = goal.fitness(evaluation["stats"])
         self.warnings: list[str] = evaluation["warnings"]
@@ -142,16 +138,13 @@ class _SupportSearch:
         self._unlink_excluded()
         self._drop_harmful()
         self._fill()
+        stable: dict[int, int] = {}
         for _ in range(self.options.passes):
-            if not self._swap():
+            if not self._swap(stable):
                 break
         return self._finish()
 
     # ------------------------------------------------------------------------------------------
-
-    @property
-    def _gems(self) -> list[dict[str, Any]]:
-        return self.groups[self.main - 1]["gems"]
 
     def _improves(self, fitness: float) -> bool:
         return fitness > self.fitness + abs(self.fitness) * _MIN_RELATIVE_GAIN
@@ -168,11 +161,23 @@ class _SupportSearch:
         ]
 
     def _predict(self, changes: list[dict[str, Any]]) -> list[float]:
+        # PoB groups incompatible supports with equivalent socket effects and requirements.
+        # Keep the logical candidate list intact for tie breaking and rejection records.
         if not changes:
             return []
         answer = self.engine.what_if(
-            [{"gem": {"group": self.main, **change}} for change in changes],
+            [
+                {
+                    "gem": {
+                        "group": self.main,
+                        **({"slot": self.new_slot} if self.new_slot else {}),
+                        **change,
+                    }
+                }
+                for change in changes
+            ],
             stats=self.goal.stats,
+            full_dps="FullDPS" in self.goal.stats,
         )
         return [self.goal.fitness(outcome["stats"]) for outcome in answer["results"]]
 
@@ -187,8 +192,7 @@ class _SupportSearch:
         if not ruled_out:
             return
         for index, _ in reversed(ruled_out):
-            del gems[index - 1]
-        self._apply()
+            self._change(index, None)
         evaluation = self.engine.evaluate(self.goal.stats)
         self.fitness = self.goal.fitness(evaluation["stats"])
         self.warnings = evaluation["warnings"]
@@ -216,16 +220,21 @@ class _SupportSearch:
 
     def _fill(self) -> None:
         """Link the best support into every free place."""
-        while len(self._gems) < self.options.links:
+        while len(self._gems) < self.link_limit:
             if not self._link_best(len(self._gems) + 1):
                 return
 
-    def _swap(self) -> bool:
+    def _swap(self, stable: dict[int, int]) -> bool:
         """Try every support against the others for its place; True if anything changed."""
         changed = False
         for index, gem in enumerate(list(self._gems), start=1):
             if self._replaceable(gem):
+                revision = self.engine.revision
+                if self.engine.accelerated and stable.get(index) == revision:
+                    continue
                 changed |= self._link_best(index)
+                if self.engine.revision == revision:
+                    stable[index] = revision
         return changed
 
     def _link_best(self, index: int) -> bool:
@@ -257,15 +266,10 @@ class _SupportSearch:
         return False
 
     def _commit(self, index: int, name: str | None, predicted: float) -> bool:
-        before = [dict(group, gems=list(group["gems"])) for group in self.groups]
+        before = self.engine.save_xml()
         gems = self._gems
         replaced = gems[index - 1]["name"] if index <= len(gems) else None
-        if name is None:
-            del gems[index - 1]
-        else:
-            gem = {"name": name, "quality": self.options.quality, "support": True}
-            gems[index - 1 : index] = [gem]
-        self._apply()
+        self._change(index, name)
         evaluation = self.engine.evaluate(self.goal.stats)
         real = self.goal.fitness(evaluation["stats"])
 
@@ -278,8 +282,8 @@ class _SupportSearch:
         ) * _MIN_RELATIVE_GAIN and not self._improves(real):
             reason = f"predicted fitness {predicted:.6g}, really {real:.6g}"
         if reason:
-            self.groups = before
-            self._apply()
+            self.engine.load_xml(before, self.name)
+            self._select_group(self.engine.get_skills())
             if name is not None:
                 self.rejected.add(name)
                 self.result.rejected.append(RejectedSupport(name, reason))
@@ -290,33 +294,16 @@ class _SupportSearch:
         self.result.moves.append(SupportMove(index, name, replaced, real))
         return True
 
-    def _apply(self) -> None:
-        self.engine.set_skills(
-            [
-                {
-                    key: value
-                    for key, value in {
-                        **group,
-                        "gems": [
-                            {
-                                key: gem[key]
-                                for key in (
-                                    "name",
-                                    "level",
-                                    "quality",
-                                    "enabled",
-                                    "count",
-                                )
-                                if key in gem
-                            }
-                            for gem in group["gems"]
-                        ],
-                    }.items()
-                    if key in _GROUP_FIELDS
-                }
-                for group in self.groups
-            ],
-            main_socket_group=self.main,
+    def _change(self, index: int, name: str | None) -> None:
+        skills = self.engine.change_gem(
+            self.main, index, name, quality=self.options.quality, slot=self.new_slot
+        )
+        self._select_group(skills)
+
+    def _select_group(self, skills: dict[str, Any]) -> None:
+        self.main, self.new_slot = main_support_target(skills)
+        self._gems: list[dict[str, Any]] = (
+            [] if self.new_slot else skills["groups"][self.main - 1]["gems"]
         )
 
     def _finish(self) -> SupportSearchResult:
@@ -326,9 +313,3 @@ class _SupportSearch:
         result.shortfalls = self.goal.shortfalls(evaluation["stats"])
         result.warnings = evaluation["warnings"]
         return result
-
-
-# The parts of a socket group as Engine.get_skills describes it that Engine.set_skills takes back.
-_GROUP_FIELDS = frozenset(
-    {"label", "slot", "enabled", "includeInFullDPS", "mainActiveSkill", "gems"}
-)

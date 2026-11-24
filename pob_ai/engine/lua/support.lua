@@ -153,21 +153,80 @@ function support.requireBuild()
 	return build
 end
 
+-- PoB가 장비 내장 보조를 처리할 때 공유 스킬 정의에 fromItem을 쓴다.
+-- 다음 계산은 원래 정의로 시작해야 이전 장비가 장착 젬의 적용 여부를 바꾸지 않는다.
+local socketedSupports
+function support.resetItemSupportFlags()
+	if not socketedSupports then
+		socketedSupports = { }
+		for _, effect in pairs(data.skills) do
+			if effect.support and not effect.fromItem then
+				socketedSupports[#socketedSupports + 1] = effect
+			end
+		end
+	end
+	for _, effect in ipairs(socketedSupports) do
+		effect.fromItem = nil
+	end
+end
+
 --- Advance the engine by one frame and surface any error it caught while doing so.
 function support.runFrame()
+	support.resetItemSupportFlags()
 	runCallback("OnFrame")
 	support.checkEngineError()
 end
 
---- Recalculate the active build after a change, as the UI does on its next frame.
-function support.rebuild()
+--- 부여 스킬 그룹의 추가·제거로 순번이 바뀌어도 실제로 선택했던 그룹과 스킬을 추적한다.
+local function reselect(group, previousEffect)
+	if not group then
+		return false
+	end
+	for index, current in ipairs(build.skillsTab.socketGroupList) do
+		if group == current then
+			local changed = build.mainSocketGroup ~= index
+			build.mainSocketGroup = index
+			for skillIndex, skill in ipairs(group.displaySkillList or { }) do
+				local effect = skill.activeEffect
+				if previousEffect and effect.srcInstance == previousEffect.srcInstance and effect.grantedEffect == previousEffect.grantedEffect then
+					if (group.mainActiveSkill or 1) ~= skillIndex then
+						group.mainActiveSkill = skillIndex
+						changed = true
+					end
+					break
+				end
+			end
+			return changed
+		end
+	end
+	-- 같은 슬롯의 장비를 교체하면 같은 부여 스킬도 새 그룹과 젬 인스턴스를 받는다.
+	if group.sourceItem and previousEffect then
+		for index, current in ipairs(build.skillsTab.socketGroupList) do
+			if current.sourceItem and current.slot == group.slot then
+				for skillIndex, skill in ipairs(current.displaySkillList or { }) do
+					if skill.activeEffect.grantedEffect == previousEffect.grantedEffect then
+						build.mainSocketGroup, current.mainActiveSkill = index, skillIndex
+						current.includeInFullDPS = group.includeInFullDPS
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+--- 편집 전후의 소켓 그룹과 자동 레벨을 맞춘 뒤 계산을 마친다.
+function support.rebuild(previousGroup, previousEffect)
+	previousGroup = previousGroup or build.skillsTab.socketGroupList[build.mainSocketGroup]
+	previousEffect = previousEffect or build.calcsTab.mainEnv.player.mainSkill.activeEffect
 	local level = build.characterLevel
 	build.buildFlag = true
 	support.runFrame()
 	-- With automatic level PoB derives the level from the allocated points while it refreshes its
 	-- sidebar, i.e. after the calculation it has just finished, and only picks the new level up on a
 	-- later recalculation. Do that recalculation now so the numbers always belong to the level shown.
-	if build.characterLevel ~= level then
+	if reselect(previousGroup, previousEffect) or build.characterLevel ~= level then
 		build.buildFlag = true
 		support.runFrame()
 	end

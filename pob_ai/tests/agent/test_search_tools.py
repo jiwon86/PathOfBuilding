@@ -8,6 +8,9 @@ import pytest
 
 from pob_ai.agent import Toolbox, ToolError
 from pob_ai.agent.report import REPORT_STATS
+from pob_ai.engine import Engine
+from pob_ai.search import balanced_goal
+from pob_ai.validate import HONEST_COMBAT_CONFIG
 
 from .conftest import ARC
 
@@ -32,6 +35,33 @@ def finish(toolbox: Toolbox, build: str = "main") -> dict[str, Any]:
         if status["state"] != "running":
             return status
     raise AssertionError("the search did not finish in ten minutes")
+
+
+def test_search_uses_the_post_hit_basis_by_default_and_accepts_as_configured(
+    toolbox: Toolbox, witch: Engine
+) -> None:
+    witch.equip("Body Armour", unique="Kintsugi")
+    witch.set_skills([{"slot": "Body Armour", "gems": [{"name": "Arc"}]}])
+    xml = witch.save_xml()
+    goal = balanced_goal()
+    outcomes = witch.what_if([{"config": HONEST_COMBAT_CONFIG}], stats=goal.stats)
+    configured = goal.fitness(outcomes["base"]["stats"])
+    post_hit = goal.fitness(outcomes["results"][0]["stats"])
+    assert 0 < post_hit < configured
+    for overrides, expected in (({}, post_hit), ({"honest": False}, configured)):
+        toolbox.call("load_build", {"xml": xml})
+        started = toolbox.call(
+            "search_build",
+            {"parts": ["supports"], "links": 1, "rounds": 1, **overrides},
+        )
+        assert started["honest"] is overrides.get("honest", True)
+        status = finish(toolbox)
+        assert status["state"] == "finished"
+        assert status["search"]["fitness"]["before"] == pytest.approx(expected)
+        assert (
+            status["report"]["goal"]["shortfalls"]
+            == status["search"]["requirementsMissed"]
+        )
 
 
 def test_search_runs_in_the_background_and_ends_with_a_report(arc: Toolbox) -> None:

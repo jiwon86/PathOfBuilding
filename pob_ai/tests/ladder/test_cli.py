@@ -43,9 +43,9 @@ def test_judge_counts_what_the_rules_find(
     lines = [" ".join(line.split()) for line in out.splitlines()]
     assert lines[0] == "8 characters, 1 with an error"
     assert "error pob-warning 1 of 8" in lines
-    # The archer that is short of two resistances, and a spectre build that keeps its lightning
-    # resistance far below zero on purpose.
-    assert "caution resistances 2 of 8" in lines
+    # The archer still takes fire and cold damage. The spectre build applies its -190%
+    # lightning resistance to enemies and its own incoming lightning ignores that resistance.
+    assert "caution resistances 1 of 8" in lines
     assert "caution upkeep 2 of 8" in lines
     assert "caution skill 1 of 8" in lines
     assert "note flasks 8 of 8" in lines
@@ -53,6 +53,7 @@ def test_judge_counts_what_the_rules_find(
     assert main(["--corpus", str(kept), "judge", "--show"]) == 0
     shown = capsys.readouterr().out
     assert "caution  resistances: below 75% resistance: fire 64%, cold 59%" in shown
+    assert "lightning -190%" not in shown
     assert "Coruscating Elixir, Ruby Flask" in shown
 
     # Nothing kept is an answer of its own, not an empty table.

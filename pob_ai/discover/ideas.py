@@ -22,8 +22,6 @@ from pob_ai.validate import Finding, describe, judge, passes
 from .errors import DiscoverError
 from .reasons import LineWorth, line_worth
 
-# The gem fields a socket group keeps when it is set again.
-_GEM_FIELDS = ("name", "level", "quality", "enabled", "count")
 # The rarities Path of Building gives uniques (relics are uniques in another frame).
 _UNIQUE_RARITIES = ("UNIQUE", "RELIC")
 
@@ -167,6 +165,7 @@ def _around(options: BuildSearchOptions, idea: Idea) -> BuildSearchOptions:
     pinned = frozenset(idea.items)
     return replace(
         options,
+        pinned_flasks=options.pinned_flasks | pinned,
         gear=replace(
             options.gear,
             slots=tuple(slot for slot in options.gear.slots if slot not in pinned),
@@ -197,10 +196,14 @@ def _put_in(
         if slot not in kinds:
             raise DiscoverError(f"the build has no item slot named '{slot}'")
         pending.discard(slot)
-        equipped = engine.equip(slot, **item)
-        held = equipped["item"]
+        removing = "remove" in item
+        if removing and (item.get("remove") is not True or len(item) != 1):
+            raise DiscoverError("an empty slot takes only remove: true")
+        equipped = engine.unequip(slot) if removing else engine.equip(slot, **item)
+        held = equipped.get("item")
         if (
-            held["rarity"] in _UNIQUE_RARITIES
+            held
+            and held["rarity"] in _UNIQUE_RARITIES
             and str(held["title"]).casefold() in avoided
         ):
             raise DiscoverError(
@@ -215,48 +218,9 @@ def _put_in(
             )
         if kinds[slot] == "flask":
             # A flask is judged in use, as the searches judge flasks.
-            engine.set_flask_active(slot, True)
+            engine.set_flask_active(slot, not removing)
     if idea.skills:
-        _add_skills(engine, idea.skills)
-
-
-def _add_skills(engine: Engine, added: tuple[Mapping[str, Any], ...]) -> None:
-    skills = engine.get_skills()
-    main_group = skills["groups"][skills["mainSocketGroup"] - 1]
-    if main_group.get("source"):
-        raise DiscoverError(
-            "the main skill comes from an item or a passive; groups cannot be added around it"
-        )
-    # Groups Path of Building makes itself from items and passives come back on their own.
-    own = [group for group in skills["groups"] if not group.get("source")]
-    main = own.index(main_group) + 1
-    engine.set_skills([*(_group_spec(group) for group in own), *added], main)
-    after = engine.get_skills()
-    still = after["groups"][after["mainSocketGroup"] - 1]
-    if [gem["name"] for gem in still["gems"]] != [
-        gem["name"] for gem in main_group["gems"]
-    ]:
-        raise DiscoverError(
-            "adding the idea's skills changed the main skill: "
-            f"{[gem['name'] for gem in still['gems']]}"
-        )
-
-
-def _group_spec(group: Mapping[str, Any]) -> dict[str, Any]:
-    """A socket group as ``Engine.get_skills`` describes it, as ``Engine.set_skills`` takes it."""
-    spec: dict[str, Any] = {
-        "gems": [
-            {name: gem[name] for name in _GEM_FIELDS if gem.get(name) is not None}
-            for gem in group["gems"]
-        ],
-        "enabled": group["enabled"],
-        "includeInFullDPS": group["includeInFullDPS"],
-        "mainActiveSkill": group["mainActiveSkill"],
-    }
-    for name in ("slot", "label"):
-        if group.get(name):
-            spec[name] = group[name]
-    return spec
+        engine.add_skill_groups(idea.skills)
 
 
 def _built(
@@ -278,6 +242,8 @@ def _lines(
     lines: dict[str, list[LineWorth]] = {}
     unexplained: dict[str, str] = {}
     for slot, item in idea.items.items():
+        if item.get("remove"):
+            continue
         if "craft" in item:
             unexplained[slot] = "a composed item has no lines to take out"
             continue

@@ -41,19 +41,17 @@ end
 local function unparsedLines(text)
 	local lines = support.array()
 	for line in text:gmatch("[^\r\n]+") do
-		local stripped = StripEscapes(line):match("^%s*(.-)%s*$")
-		if #stripped > 0 then
-			local mods, extra = modLib.parseMod(stripped)
-			if not mods or extra then
-				lines[#lines + 1] = stripped
-			end
+		local stripped, parsed = configspec.customLine(line)
+		if #stripped > 0 and not parsed then
+			lines[#lines + 1] = stripped
 		end
 	end
 	return lines
 end
 
 --- Every option of PoB's Configuration tab.
-commands["config.options"] = function()
+commands["config.options"] = function(params)
+	local withVisibility = support.optional(params, "visibility", "boolean", false)
 	local options = support.array()
 	for _, option in ipairs(configspec.options()) do
 		local varData = option.varData
@@ -64,6 +62,14 @@ commands["config.options"] = function()
 			label = type(varData.label) == "string" and StripEscapes(varData.label) or nil,
 			default = support.scalar(configspec.default(varData)),
 		}
+		if withVisibility then
+			entry.visibility = support.object()
+			for key, value in pairs(varData) do
+				if type(key) == "string" and (key:match("^if[A-Z]") or key == "includeTransfigured") then
+					entry.visibility[key] = value
+				end
+			end
+		end
 		if varData.type == "list" then
 			entry.choices = support.array()
 			for _, choice in ipairs(varData.list) do

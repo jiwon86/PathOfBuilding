@@ -4,13 +4,22 @@ from __future__ import annotations
 
 from typing import Any
 
+from pob_ai.diagnose import detect_core_locks
 from pob_ai.engine import blocking_warnings
 from pob_ai.search import BuildSeed
+from pob_ai.validate import DAMAGE_STATS, damage_stat
 
 from ..builds import BuildSession
-from ..report import key_stats
+from ..report import key_stats, rounded
+from ..steering import Steering
 from ..toolbox import Tool, ToolError
-from .common import BUILD_PROPERTY, PASSIVE_PROPERTY, Context, schema
+from .common import (
+    ALT_VARIANTS_PROPERTY,
+    BUILD_PROPERTY,
+    PASSIVE_PROPERTY,
+    Context,
+    schema,
+)
 
 _GEMS = {
     "type": "array",
@@ -31,6 +40,7 @@ _GEMS = {
                     "name": {"type": "string"},
                     "level": {"type": "integer", "minimum": 1},
                     "quality": {"type": "integer", "minimum": 0},
+                    "skillPart": {"type": "integer", "minimum": 1},
                 },
             },
         ]
@@ -92,23 +102,29 @@ def _groups(arguments: dict[str, Any]) -> list[dict[str, Any]]:
 def _overview(session: BuildSession) -> dict[str, Any]:
     """Where a build stands after a change: its skill, the key numbers, what PoB says."""
     engine = session.engine
-    evaluation = engine.evaluate(["CombinedDPS"])
+    evaluation = engine.evaluate(DAMAGE_STATS)
     summary = engine.summary()
     skills = engine.get_skills()
     main_skill = evaluation["mainSkill"]
+    main_index = skills["mainSocketGroup"]
+    group = (
+        skills["groups"][main_index - 1]
+        if 1 <= main_index <= len(skills["groups"])
+        else {"gems": []}
+    )
+    metric = damage_stat(evaluation["stats"])
     overview: dict[str, Any] = {
         "build": session.name,
         "character": f"{summary['ascendClassName']} ({summary['className']}) level {summary['level']}",
         "passivePoints": summary["points"]["available"],
         "mainSkill": main_skill.get("name"),
-        "links": [
-            gem["name"]
-            for gem in skills["groups"][skills["mainSocketGroup"] - 1]["gems"]
-        ],
+        "links": [gem["name"] for gem in group["gems"]],
         "stats": key_stats(session),
         "warnings": blocking_warnings(evaluation["warnings"]),
     }
-    if main_skill.get("disabled") or not evaluation["stats"].get("CombinedDPS"):
+    if metric in evaluation["stats"]:
+        overview["stats"][metric] = rounded(evaluation["stats"][metric])
+    if main_skill.get("disabled") or not evaluation["stats"].get(metric):
         reason = main_skill.get("disableReason")
         overview["note"] = (
             "The main skill deals no damage as the build stands"
@@ -120,6 +136,28 @@ def _overview(session: BuildSession) -> dict[str, Any]:
 
 
 def tools(context: Context) -> list[Tool]:
+    def load_build(arguments: dict[str, Any]) -> dict[str, Any]:
+        name = arguments.get("build", "main")
+        with context.sessions.importing(name) as session:
+            if "code" in arguments:
+                session.engine.import_code(arguments["code"], name)
+            else:
+                session.engine.load_xml(arguments["xml"], name)
+            session.config = dict(session.engine.get_config()["changed"])
+            if arguments.get("lock_core", True):
+                core = detect_core_locks(session.engine)
+                session.pinned_slots.update(s["slot"] for s in core["slots"])
+                session.pinned_passives.update(p["id"] for p in core["passives"])
+                session.steering = Steering(
+                    kept_gems=frozenset(g["name"] for g in core["gems"])
+                )
+            return {
+                **_overview(session),
+                "pinnedSlots": sorted(session.pinned_slots),
+                "pinnedPassives": sorted(session.pinned_passives),
+                "keptGems": sorted(session.steering.kept_gems),
+            }
+
     def start_build(arguments: dict[str, Any]) -> dict[str, Any]:
         name = arguments.get("build", "main")
         session = context.sessions.open(name)
@@ -181,6 +219,8 @@ def tools(context: Context) -> list[Tool]:
             raw=arguments.get("raw"),
             unique=arguments.get("unique"),
             variant=arguments.get("variant"),
+            alt_variants=arguments.get("alt_variants"),
+            anoint=arguments.get("anoint"),
         )
         if "flask_in_use" in arguments:
             equipped = {
@@ -203,8 +243,23 @@ def tools(context: Context) -> list[Tool]:
         }
         if detail["unsupportedLines"]:
             result["unmodelled"] = detail["unsupportedLines"]
+        if detail.get("anoints"):
+            result["anoints"] = detail["anoints"]
+        if detail["altVariantSlots"]:
+            result.update(
+                {
+                    key: detail[key]
+                    for key in ("variant", "altVariantSlots", "altVariants")
+                }
+            )
         if "flaskActive" in equipped:
             result["inUse"] = equipped["flaskActive"]
+            result.update(
+                {
+                    key: equipped[key]
+                    for key in ("minUptime", "avgUptime", "flaskSustained")
+                }
+            )
         if equipped.get("active") is False:
             result["note"] = (
                 "The slot is not active: a jewel only counts once its socket is allocated."
@@ -306,6 +361,12 @@ def tools(context: Context) -> list[Tool]:
                     entry["pinned"] = True
                 if "flaskActive" in slot:
                     entry["inUse"] = slot["flaskActive"]
+                    entry.update(
+                        {
+                            key: slot[key]
+                            for key in ("minUptime", "avgUptime", "flaskSustained")
+                        }
+                    )
                     if slot["flaskApplied"] and not slot["flaskActive"]:
                         # Applied whatever its box says: Mageblood keeps it up.
                         entry["keptUp"] = True
@@ -317,6 +378,22 @@ def tools(context: Context) -> list[Tool]:
         }
 
     return [
+        Tool(
+            name="load_build",
+            description="Load an existing Path of Building share code or XML into a named build. By default, preserve core equipment, tree-changing jewel sockets, keystones and main-skill delivery supports for searches. A failed import preserves the previous build.",
+            input_schema={
+                **schema(
+                    {
+                        "build": BUILD_PROPERTY,
+                        "code": {"type": "string", "minLength": 1},
+                        "xml": {"type": "string", "minLength": 1},
+                        "lock_core": {"type": "boolean", "default": True},
+                    }
+                ),
+                "oneOf": [{"required": ["code"]}, {"required": ["xml"]}],
+            },
+            handler=load_build,
+        ),
         Tool(
             name="start_build",
             description=(
@@ -396,6 +473,11 @@ def tools(context: Context) -> list[Tool]:
                         ),
                     },
                     "unique": {"type": "string", "description": "Title of a unique."},
+                    "anoint": {
+                        "type": "string",
+                        "description": "Oil-recipe notable to allocate on this amulet.",
+                    },
+                    "alt_variants": ALT_VARIANTS_PROPERTY,
                     "variant": {
                         "type": "string",
                         "description": "Variant of that unique, if it has several.",

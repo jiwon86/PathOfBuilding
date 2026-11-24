@@ -7,6 +7,40 @@ local allocation = require("pob_ai.allocation")
 
 local commands = { }
 
+commands["tree.cluster_nodes"] = function(params)
+	local spec = support.requireBuild().spec
+	local socket = passives.node(spec, support.required(params, "socket", "number"))
+	if not socket.expansionJewel then support.fail("invalid_argument", "expected a cluster socket node") end
+	local nodes = support.array()
+	for _, graph in pairs(spec.subGraphs) do
+		if graph.parentSocket.id == socket.id then
+			for _, node in ipairs(graph.nodes) do
+				if node.type == "Socket" or node.type == "Notable" or node.type == "Normal" or node.type == "Keystone" then
+					nodes[#nodes + 1] = passives.describe(spec, node, true)
+				end
+			end
+			break
+		end
+	end
+	table.sort(nodes, function(a, b) return a.id < b.id end)
+	return { nodes = nodes }
+end
+
+commands["tree.anoints"] = function()
+	local spec = support.requireBuild().spec
+	local nodes = support.array()
+	for _, node in pairs(spec.tree.nodes) do
+		if node.recipe and #node.recipe >= 1 then
+			local lines = passives.unsupportedLines(node)
+			nodes[#nodes + 1] = { id = node.id, name = node.dn, allocated = spec.allocNodes[node.id] ~= nil,
+				unsupported = #lines > 0 or not (spec.tree.notableMap[node.dn:lower()] or spec.tree.ascendancyMap[node.dn:lower()]),
+				hidden = node.isBlighted == true }
+		end
+	end
+	table.sort(nodes, function(a, b) return a.id < b.id end)
+	return { nodes = nodes }
+end
+
 local function result(spec, extra)
 	local value = extra or { }
 	value.points = passives.points(spec)

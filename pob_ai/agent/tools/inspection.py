@@ -4,12 +4,20 @@ from __future__ import annotations
 
 from typing import Any
 
+from pob_ai.diagnose import diagnose
 from pob_ai.engine import EngineCommandError
 
 from ..builds import BuildSession
 from ..report import build_report, rounded
 from ..toolbox import Tool, ToolError
-from .common import BUILD_PROPERTY, PASSIVE_PROPERTY, Context, schema
+from .common import (
+    ALT_VARIANTS_PROPERTY,
+    BUILD_PROPERTY,
+    PASSIVE_PROPERTY,
+    SOCKET_GROUP_PROPERTY,
+    Context,
+    schema,
+)
 
 # What a comparison shows when the caller does not say.
 _COMPARED = (
@@ -44,17 +52,78 @@ def _case(
         case["includeDependents"] = True
     if "item" in change:
         case["item"] = change["item"]
+    if "add_group" in change:
+        case["addGroup"] = change["add_group"]
     if "gem" in change:
         main_group = session.engine.get_skills()["mainSocketGroup"]
         case["gem"] = {"group": main_group, **change["gem"]}
     if not case:
         raise ToolError(
-            "compare: a change has to add or remove passives, or name an item or a gem"
+            "compare: specify passives, an item, a gem or a new linked group"
         )
     return case
 
 
 def tools(context: Context) -> list[Tool]:
+    def diagnose_build(arguments: dict[str, Any]) -> dict[str, Any]:
+        session = context.session(arguments)
+        limit = arguments.get("limit", 5)
+        result = diagnose(session.engine, top_n=limit)
+        sensitivity = result["sensitivity"]
+        probes = {p["line"]: p for p in sensitivity["probes"]}
+        directions = {
+            "offence": "damage_gain",
+            "defence": "ehp_gain",
+            "physical_hit": "phys_max_hit_gain",
+            "sustain": "mana_margin_delta",
+        }
+        result["sensitivity"] = {
+            "damage_stat": sensitivity["damage_stat"],
+            "baseline": sensitivity["baseline"],
+            "mana_margin": sensitivity["mana_margin"],
+            "tested": len(probes),
+            **{
+                name: [
+                    {"line": line, field: probes[line][field]}
+                    for line in sensitivity[name][:limit]
+                ]
+                for name, field in directions.items()
+            },
+        }
+        slots = result["slot_audit"]
+        unmeasured = [r for r in slots if r["status"] == "unsupported"]
+        partial = [r for r in slots if r["status"] == "partial"]
+        weakest = [
+            r
+            for r in slots
+            if not r["core"]
+            and (
+                r["status"] == "empty"
+                or (r["status"] == "measured" and r["contribution"] is not None)
+            )
+        ]
+        result["slot_audit"] = {
+            "total": len(slots),
+            "candidates": len(weakest),
+            "weakest": weakest[:limit],
+            "partial_count": len(partial),
+            "partial": partial[:limit],
+            "unsupported_count": len(unmeasured),
+            "unsupported": unmeasured[:limit],
+        }
+        core = result["core_locks"]
+        result["core_locks"] = {
+            k: {"total": len(rows), "entries": rows[:limit]}
+            for k, rows in core.items()
+            if k != "unmeasured"
+        }
+        findings = result["summary"]["findings"]
+        result["summary"]["finding_count"] = len(findings)
+        result["summary"]["findings"] = sorted(
+            findings, key=lambda f: f["weight"] != "error"
+        )[:limit]
+        return {"build": session.name, **result}
+
     def report(arguments: dict[str, Any]) -> dict[str, Any]:
         return build_report(context.session(arguments))
 
@@ -102,7 +171,9 @@ def tools(context: Context) -> list[Tool]:
             try:
                 # One at a time, so that a change PoB refuses does not take the others with it.
                 case = _case(context, session, change)
-                answer = session.engine.what_if([case], stats=asked)
+                answer = session.engine.what_if(
+                    [case], stats=asked, full_dps="FullDPS" in asked
+                )
                 entry.update(outcome(answer["results"][0]["stats"]))
             except (EngineCommandError, ToolError) as error:
                 entry["refused"] = str(error)
@@ -131,20 +202,25 @@ def tools(context: Context) -> list[Tool]:
     def list_builds(arguments: dict[str, Any]) -> dict[str, Any]:
         builds = []
         for name in context.sessions.names():
-            session = context.sessions.get(name)
-            entry: dict[str, Any] = {"build": name}
-            if session.job is not None and session.job.running:
-                entry["state"] = "searching"
-            else:
-                summary = session.engine.summary()
-                stats = session.engine.evaluate(["CombinedDPS", "TotalEHP"])["stats"]
-                entry.update(
-                    state="idle",
-                    character=f"{summary['ascendClassName']} level {summary['level']}",
-                    CombinedDPS=rounded(stats.get("CombinedDPS", 0.0)),
-                    TotalEHP=rounded(stats.get("TotalEHP", 0.0)),
-                )
-            builds.append(entry)
+            with context.sessions.foreground(name):
+                if name not in context.sessions.names():
+                    continue
+                session = context.sessions.get(name)
+                entry: dict[str, Any] = {"build": name}
+                if session.job is not None and session.job.running:
+                    entry["state"] = "searching"
+                else:
+                    summary = session.engine.summary()
+                    stats = session.engine.evaluate(["CombinedDPS", "TotalEHP"])[
+                        "stats"
+                    ]
+                    entry.update(
+                        state="idle",
+                        character=f"{summary['ascendClassName']} level {summary['level']}",
+                        CombinedDPS=rounded(stats.get("CombinedDPS", 0.0)),
+                        TotalEHP=rounded(stats.get("TotalEHP", 0.0)),
+                    )
+                builds.append(entry)
         return {"builds": builds}
 
     def discard_build(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -153,6 +229,7 @@ def tools(context: Context) -> list[Tool]:
 
     change_schema = schema(
         {
+            "add_group": SOCKET_GROUP_PROPERTY,
             "label": {
                 "type": "string",
                 "description": "A name for the change in the answer.",
@@ -177,6 +254,11 @@ def tools(context: Context) -> list[Tool]:
                     "slot": {"type": "string"},
                     "unique": {"type": "string"},
                     "variant": {"type": "string"},
+                    "alt_variants": ALT_VARIANTS_PROPERTY,
+                    "remove": {
+                        "const": True,
+                        "description": "Measure emptying this slot.",
+                    },
                     "raw": {"type": "string"},
                 },
                 required=["slot"],
@@ -201,6 +283,23 @@ def tools(context: Context) -> list[Tool]:
     )
 
     return [
+        Tool(
+            name="diagnose_build",
+            description="Diagnose the loaded build under its current configuration. Reports validation findings, gains from standard modifier probes, core locks, weakest replaceable slots, and low-contribution passive branches. Gains and losses are fractions. Mana margin changes are mana per second.",
+            input_schema=schema(
+                {
+                    "build": BUILD_PROPERTY,
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 12,
+                        "description": "Maximum entries per section, default 5.",
+                    },
+                }
+            ),
+            handler=diagnose_build,
+            read_only=True,
+        ),
         Tool(
             name="build_report",
             description=(
@@ -238,7 +337,8 @@ def tools(context: Context) -> list[Tool]:
             name="compare",
             description=(
                 "What the build would be like with a change, without making it: passives added or "
-                "given up, an item in a slot, a gem in the main skill's links. Each change is "
+                "given up, an item in a slot, a gem in the main skill's links or a new linked "
+                "socket group (add_group). Each change is "
                 "judged on its own against the build as it is. Jewels that change the tree "
                 "(cluster, timeless, Intuitive Leap) cannot be judged this way; equip those."
             ),

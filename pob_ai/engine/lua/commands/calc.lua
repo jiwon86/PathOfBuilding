@@ -6,10 +6,30 @@ local itemspec = require("pob_ai.itemspec")
 local gems = require("pob_ai.gems")
 local circumstances = require("pob_ai.circumstances")
 local stats = require("pob_ai.stats")
+local flasks = require("pob_ai.flasks")
+local calculator = require("pob_ai.calculator")
 
 local commands = { }
 
 local REQUIREMENTS = { "Str", "Dex", "Int", "Omni" }
+
+commands["calc.modifier_inputs"] = function(params)
+	support.requireBuild()
+	local actor = build.calcsTab.mainEnv.player
+	local cfg = actor.mainSkill.skillCfg
+	local db = actor.mainSkill.skillModList or actor.modDB
+	local values = support.object()
+	for _, key in ipairs(support.list(params, "keys")) do
+		if type(key) ~= "string" then support.fail("invalid_argument", "expected a named modifier input") end
+		local kind, name = key:match("^(%w+):(.+)$")
+		if kind == "condition" then values[key] = db:GetCondition(name, cfg) and true or false
+		elseif kind == "count" then values[key] = db:GetMultiplier(name, cfg)
+		elseif kind == "stat" then values[key] = db:GetStat(name, cfg)
+		elseif kind == "flag" and ModFlag[name] then values[key] = bit.band(cfg.flags or 0, ModFlag[name]) ~= 0
+		else support.fail("invalid_argument", "expected a condition, counter, stat or skill flag: " .. key) end
+	end
+	return values
+end
 
 local function warnings()
 	local lines = support.array()
@@ -39,8 +59,13 @@ commands["calc.evaluate"] = function(params)
 	support.requireBuild()
 	local selectPlayer, selectMinion = stats.selectors(params.stats)
 	local output = build.calcsTab.mainOutput
+	local curses = support.array()
+	for _, curse in ipairs(build.calcsTab.mainEnv.curseSlots or { }) do
+		curses[#curses + 1] = { name = curse.name, mark = curse.isMark == true }
+	end
 	local evaluation = {
-		stats = selectPlayer(output),
+		stats = selectPlayer(output, build.calcsTab.mainEnv),
+		curses = curses,
 		mainSkill = mainSkill(),
 		warnings = warnings(),
 	}
@@ -134,17 +159,9 @@ local function nodeSet(spec, case, caseIndex)
 	return addNodes, removeNodes
 end
 
---- Whether something the build wears applies magic utility flasks by itself, as Mageblood does.
---- PoB then takes those flasks from the item slots as they are (CalcPerform, "Special handling of
---- Mageblood"), not from a calculation's stand-in.
-local function appliesFlasksItself()
-	local modDB = build.calcsTab.mainEnv.modDB
-	return modDB:Sum("BASE", nil, "LeftActiveMagicUtilityFlasks") > 0 or modDB:Sum("BASE", nil, "RightActiveMagicUtilityFlasks") > 0
-end
-
 --- Turn a case into what the calculator takes: an override for nodes and items, and a gem change
 --- that has to be put in place around the calculation.
-local function prepare(spec, case, caseIndex)
+local function prepare(spec, case, caseIndex, needsUptime)
 	if type(case) ~= "table" then
 		support.fail("invalid_argument", "case " .. caseIndex .. " must be an object")
 	end
@@ -152,6 +169,11 @@ local function prepare(spec, case, caseIndex)
 	local gemChange
 	if case.gem ~= nil and case.gem ~= support.null then
 		gemChange = gems.change(case.gem, "case " .. caseIndex)
+	end
+	if case.addGroup ~= nil and case.addGroup ~= support.null then
+		if gemChange then support.fail("invalid_argument", "case " .. caseIndex .. ": give either 'addGroup' or 'gem'") end
+		local group = gems.group(case.addGroup, #build.skillsTab.socketGroupList + 1)
+		gemChange = { append = true, socketGroup = group, where = "case " .. caseIndex }
 	end
 	local conditions = circumstances.prepare(case, "case " .. caseIndex)
 	override.addNodes, override.removeNodes = nodeSet(spec, case, caseIndex)
@@ -165,8 +187,21 @@ local function prepare(spec, case, caseIndex)
 		if not slot then
 			support.fail("invalid_argument", "case " .. caseIndex .. ": there is no item slot named '" .. slotName .. "'")
 		end
-		local item = itemspec.create(itemCase)
-		if not build.itemsTab:IsItemValidForSlot(item, slotName) then
+		local remove = support.optional(itemCase, "remove", "boolean", false)
+		local item
+		if remove then
+			if type(case.flasks) == "table" and case.flasks[slotName] == true then
+				support.fail("invalid_argument", "case " .. caseIndex .. ": cannot activate the " .. slotName .. " slot while removing its flask")
+			end
+			for field in pairs(itemCase) do
+				if field ~= "remove" and field ~= "slot" then
+					support.fail("invalid_argument", "case " .. caseIndex .. ": removing an item cannot specify " .. field)
+				end
+			end
+		else
+			item = itemspec.create(itemCase)
+		end
+		if item and not build.itemsTab:IsItemValidForSlot(item, slotName) then
 			support.fail("invalid_slot", "case " .. caseIndex .. ": a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
 		end
 		-- A stand-in item only contributes its own modifiers. Jewels that rewrite the tree around their
@@ -177,8 +212,11 @@ local function prepare(spec, case, caseIndex)
 			support.fail("unsupported_what_if", "case " .. caseIndex .. ": " .. treeChanger.name .. " changes the passive tree around its socket, which a what-if cannot stand in for; equip the item and evaluate instead")
 		end
 		-- A stand-in flask would be judged next to the flask it replaces.
-		if slot.controls.activate and appliesFlasksItself() then
-			support.fail("unsupported_what_if", "case " .. caseIndex .. ": the build applies magic utility flasks by an item it wears (Mageblood), and Path of Building takes those from the flasks really equipped, so a what-if cannot stand a flask in; equip the flask and evaluate instead")
+		if slot.controls.activate and not needsUptime then
+			local left, right = flasks.automaticCounts(build.calcsTab.mainEnv)
+			if left > 0 or right > 0 then
+				support.fail("unsupported_what_if", "case " .. caseIndex .. ": the build applies magic utility flasks by an item it wears (Mageblood), and Path of Building takes those from the flasks really equipped, so a what-if cannot stand a flask in; equip the flask and evaluate instead")
+			end
 		end
 		override.repSlotName = slotName
 		override.repItem = item
@@ -189,11 +227,12 @@ end
 --- Evaluate hypothetical changes without applying them. Each case may combine:
 ---   addNodes: [ids], includePath?: bool, masteryEffects?: {nodeId: effectId}
 ---   removeNodes: [ids], includeDependents?: bool
----   item: {slot, raw | unique | craft, variant?}   (stands in for whatever the slot holds)
+---   item: {slot, raw | unique | craft, variant?, alt_variants?} 또는 {slot, remove: true}
 ---   gem: {group, index, name | null, level?, quality?}   (replaces, adds or takes out one gem)
 ---   config: {option: value | null}   (the build as it is, judged under other configuration)
 ---   flasks: {slot: boolean}   (which flasks count as in use)
 ---   customMods: boolean   (false: the custom modifiers of the configuration count for nothing)
+---   extraMods: [모디파이어 문자열]   (이 케이스에서만 활성화)
 --- Returns `base` (the unchanged build) and one entry per case, all from the same calculation mode so
 --- they can be compared directly. `fullDps` also recomputes the build's Full DPS for every case.
 --- Refused with `unsupported_what_if`: putting in or taking out a jewel that changes the tree itself
@@ -202,13 +241,15 @@ commands["calc.what_if"] = function(params)
 	local spec = support.requireBuild().spec
 	local cases = support.list(params, "cases")
 	local fullDps = support.optional(params, "fullDps", "boolean", false)
-	local selectPlayer = stats.selectors(params.stats)
+	local accelerated = support.optional(params, "accelerate", "boolean", false)
+	local selectPlayer, _, needsUptime, needsResistance = stats.selectors(params.stats)
 
 	local prepared = { }
 	for index, case in ipairs(cases) do
-		prepared[index] = prepare(spec, case, index)
+		prepared[index] = prepare(spec, case, index, needsUptime)
 	end
 
+	support.resetItemSupportFlags()
 	local calcFunc, baseOutput = build.calcsTab:GetMiscCalculator()
 	local results = support.array()
 	-- PoB recomputes Full DPS on every what-if while its tree view is selected, whatever the caller
@@ -217,22 +258,67 @@ commands["calc.what_if"] = function(params)
 	if not fullDps then
 		build.viewMode = "CALCS"
 	end
-	local ok, err = pcall(function()
+	local function run()
+		local known = { }
+		local nodeKey
 		for index, case in ipairs(prepared) do
 			local function calculate()
-				return selectPlayer(calcFunc(case.override, fullDps))
+				support.resetItemSupportFlags()
+				local calcs = build.calcsTab.calcs
+				local env, output
+				if accelerated then
+					env, output = calculator.evaluate(calcs, case.override, fullDps, baseOutput)
+				elseif needsUptime or needsResistance then
+					-- GetMiscCalculator는 출력만 반환한다. 같은 케이스의 modDB에서 업타임을 읽는다.
+					env = calcs.initEnv(build, "CALCULATOR", case.override)
+					env.triggerSourceCache = { }
+					calcs.perform(env)
+				end
+				output = output or (env and not fullDps and env.player.output or calcFunc(case.override, fullDps))
+				if fullDps and case.gemChange and case.gemChange.append and not baseOutput.FullDPS then
+					-- 원본에 집계 대상이 없으면 네이티브 비교기는 새 그룹도 건너뛴다.
+					local full = calcs.calcFullDPS(build, "CALCULATOR", case.override)
+					output.FullDPS, output.FullDotDPS = full.combinedDPS, full.TotalDotDPS
+				end
+				return selectPlayer(output, env)
+			end
+			local function withSlot()
+				if needsUptime and case.override.repSlotName and case.override.repSlotName:match("^Flask %d$") then
+					return flasks.withReplacement(case.override, calculate)
+				end
+				return calculate()
 			end
 			local function withGems()
-				return case.gemChange and gems.with(case.gemChange, calculate) or calculate()
+				return case.gemChange and gems.withChange(case.gemChange, withSlot) or withSlot()
 			end
-			results[index] = { stats = case.circumstances and circumstances.with(case.circumstances, withGems) or withGems() }
+			if accelerated and not nodeKey and (case.override.addNodes or case.override.removeNodes) then
+				nodeKey = calculator.nodeKeys()
+			end
+			local key = nodeKey and nodeKey(case)
+			if accelerated and case.gemChange and not case.circumstances and not (case.override.repSlotName
+				or case.override.addNodes or case.override.removeNodes) then
+				support.resetItemSupportFlags()
+				key = gems.inactiveSupportKey(case.gemChange)
+			end
+			local outcome = key and known[key]
+			if not outcome then
+				outcome = { stats = case.circumstances and circumstances.with(case.circumstances, withGems) or withGems() }
+				if key then known[key] = outcome end
+			end
+			results[index] = outcome
 		end
-	end)
+	end
+	local ok, err
+	if accelerated and #prepared > 1 then
+		ok, err = pcall(calculator.withBaseMods, build.calcsTab.calcs, run)
+	else
+		ok, err = pcall(run)
+	end
 	build.viewMode = viewMode
 	if not ok then
 		error(err, 0)
 	end
-	return support.object({ base = { stats = selectPlayer(baseOutput) }, results = results })
+	return support.object({ base = { stats = selectPlayer(baseOutput, build.calcsTab.mainEnv) }, results = results })
 end
 
 local function unsupportedItems()

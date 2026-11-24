@@ -12,18 +12,27 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
 | `tree.py` | `search_tree`: passive and ascendancy points, and the jewel sockets worth taking. |
 | `gear.py` | `search_gear`: one item per slot (equipment, flasks, jewel sockets), uniques against composed items. How an item counts depends on the kind of slot. |
 | `jewels.py` | `search_jewels`: the jewels of the sockets that count, and the jewel an empty socket is judged by in the tree search. |
+| `clusters.py` | `search_clusters` screens large jewel enchants and legal notable affixes in one batch, then equips finalists and measures their real paths, refunds and socketed jewel. |
 | `rares.py` | Composing a rare, or a magic flask, for a slot from PoB's affix pool; `RareQuality`. |
 | `supports.py` | `search_supports`: the support gems of the main skill. |
+| `anoints.py` | Compare every eligible oil recipe on the worn amulet in one batch. |
+| `skills.py` | Append measured buffs and curses within the existing socket, reservation and sustain budgets. |
 | `build.py` | `BuildSeed` and `search_build`: the five searches in rounds. |
+| `_basis.py` | Temporarily applying combat settings and flask states and measuring goal fitness across the two states. |
 | `warnings.py` | Which of PoB's warnings rule a change out. |
 | `__main__.py` | `python -m pob_ai.search`: a build search from the command line. |
 
 ## Rules
 
-- Use only what `pob_ai.engine` exports. When the engine cannot answer something, add a bridge command
-  there; do not work around it here.
-- The engine is the only judge and `Goal.fitness` the only measure. No lists of good passives, items
-  or gems, and no rule of thumb about what a build "should" have: that belongs in the goal.
+- Gear, support and whole-build searches reuse a completed comparison only at the same engine
+  revision and with the same inputs. A write, including a rejected trial followed by a restore,
+  invalidates the comparison. Rare bases share a batch at each affix step and retain their own
+  candidate order, fitness and stopping decision. The CLI accepts `--workers 1` through `--workers 12`.
+
+- Use the public APIs of `pob_ai.engine` and `pob_ai.validate`. New PoB measurements belong
+  in the engine bridge. Validation owns the post-hit settings and temporary-flask selection.
+- The goal supplies the objective and the requirement penalty. Every candidate, including
+  crafted bases and affixes, uses the same score as the verification after actually equipping it.
 - Every committed change is read back from the real build. If the prediction did not hold or PoB
   warns about something new, the change is undone, and it is recorded (`mispredictions`, `rejected`).
   A change is never kept on the strength of a prediction alone.
@@ -48,14 +57,29 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
 - An item is judged where and how it counts. A flask is judged and put in as in use; a jewel only
   goes into a socket the build allocates or an item it wears has; an empty socket is the tree
   search's to take, as its path plus a jewel. Ties never fill a slot: an empty flask slot can be
-  what a build needs (The Traitor gains charges for every one).
-- A flask in use counts as up all the time, as Path of Building counts it and as the ladder
-  exports have it. No uptime is assumed or discounted. `BuildSearchResult.shortfalls_without_flasks`
-  reports the shortfalls that increase with the flask in-use boxes unticked. Tinctures also occupy
-  flask slots and keep their activation state in that calculation.
+  what a build needs (The Traitor gains charges for every one). Occupied, unpinned flask slots
+  also compete with removal. The engine must confirm a strict fitness gain before it is kept.
+- The MCP tools and search CLIs enable `honest` by default. `BuildSearchOptions()` retains
+  as-configured scoring for Python callers. `--as-configured` or MCP `honest=false` selects it.
+- Honest search sets unspecified post-hit and EHP counting options for the search. Explicit
+  true and false settings take precedence. Each permanent phase turns off temporary unpinned
+  flasks and restores their checkboxes on exit. Tinctures and equipment-maintained flasks retain
+  their effects. Pinned slots keep their item and its activation state.
+- Flask candidates use the active objective and the smaller of the active requirement multiplier
+  and the multiplier measured once with temporary flasks off. This counts deficits caused by a
+  flask's own cast speed. The same two states determine initial, end-of-round and final fitness.
+  Each candidate supplies its own minimum and average uptime for either multiplier. The other
+  requirement inputs on the checkbox-off basis stay fixed throughout the flask phase.
+  A part's score is specific to that phase. The saved build recovers
+  its configuration before export and before measuring final shortfalls. `shortfalls_without_flasks`
+  reports dependencies on all temporary flasks, including those the caller pinned.
 - Where something the build wears applies flasks by itself (Mageblood), PoB reads the flasks from
   the slots as they really are, so no flask can be judged by a what-if. The engine refuses, and
   the flask search raises (`SearchError`) instead of judging flasks it cannot.
+  An upgrade opts into `skip_unmeasurable_flasks` to preserve such slots throughout its rounds.
+- Every prediction recomputes Full DPS when the goal reads that stat. Support changes edit the
+  individual gem in its original group, preserving imported stage and minion choices. A jewel
+  slot allowlist and `stand_in=False` restrict a budgeted search to the chosen sockets.
 
 ## How the searches work
 
@@ -82,6 +106,15 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
   only the jewels it put in, from sockets it gave up; a jewel the build had stays where it is.
 - `search_supports` takes out supports that hurt, fills free links, then tries every support against
   every other for its place.
+- `best_life_reservation` lets discovery compare buffs on physical links with the same
+  resource and chaos checks as the auxiliary search. A socketed life-reserving item can host
+  two reservation gems when their combined reservation is needed to reach low life.
+- Auxiliary buff searches try both a single gem and a legal Arrogance link at the highest
+  usable support level. A group must fit one physical link. If life reservation yields low
+  life, score the resulting build and check chaos protection during gaps in flask coverage.
+  A direct chaos hit must meet the configured maximum-hit floor or preserve the previous
+  maximum hit, with at least 250 unreserved life. Full mana diversion must leave enough mana
+  after skill cost to cover the life newly reserved. Later rounds recheck that protection.
 - `search_build` runs supports, gear, flasks, jewels, tree (or the `parts` asked for) in rounds
   until a round gains less than 0.1%. The jewels come before the tree, which takes sockets by
   what they say. A round that took out what the caller ruled out may end below where it began and
@@ -91,20 +124,31 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
 
 ## Known limits
 
-- Not searched: cluster jewels, timeless jewels and jewels like Intuitive Leap, auras and curses,
-  anoints, enchants (flask enchants included), bench crafts, influenced and eldritch modifiers, gem
+- The high-level search tries eight-passive large clusters after spending the ordinary passive
+  budget. Set `clusters=False` in the MCP tool to disable it. Low-level `BuildSearchOptions`
+  leaves it opt-in. The endgame preset compares 8- and 12-passive designs within the same
+  point budget and measures small-passive affixes on the allocated native subgraph.
+  It also compares radius and distance jewels by equipping them in unlocked sockets.
+  Existing cluster and timeless jewels keep their sockets and allocations.
+- The endgame preset adds affix-scaling bases, current unique variants, Foulborn replacements
+  and exceptional supports. Aura jewels use the auras PoB actually applies. For large support
+  pools, search measures each eligible support paired with a legal complementary selection.
+  Mageblood and four distinct magic utility flasks compete as a single permanent equipment change.
+- When a kept support applies to the main skill, equipment candidates must preserve its
+  native support effect. This also applies to both weapons when compared as a pair.
+- The caller supplies other cluster jewels, timeless jewels and jewels like Intuitive Leap, enchants
+  other than anoints, conventional influenced modifiers, gem
   levels above 20, bandits, pantheon, configuration, and the four limb slots of the 3.30 league
   (Head, Body, Arm, Leg). They stay as the seed has them.
 - Flasks and jewels were added after a searched build stood next to eleven Lightning Arrow
   characters with no flask where each of them had five in use, and no jewel. With them a Lightning
   Arrow Deadeye of level 90 went from 451,884 damage and 29,003 hit pool to 1,083,652 and 47,586,
   with four flasks and four jewels.
-- Flask uptime is not modelled, so a flask search prefers more effect over more duration (the
-  "Dabbler's" prefix) and counts every flask as up. A build can then cap resistances through
-  resistance flasks: a quick test build had all three capped only that way. It is reported, not
-  prevented; a goal that asks for the requirements without flasks would have to be judged so by
-  every part alike, which doubles every evaluation.
-- A build on Mageblood cannot have its flasks searched (see Rules).
+- PoB evaluates an active flask at full effect. Its objective can reward increased damage,
+  maximum resistance or hit pool. Flask uptime and duration still need a separate judgement.
+- Endgame measures the Mageblood package after a boss hit with temporary flasks off. It restores
+  the saved enemy and hit conditions after the comparison. Ordinary flask search uses the
+  replacement restrictions described in Rules.
 - A tincture goes into a flask slot too, but the flask search leaves tinctures out: the mana they
   burn is in the numbers only as far as the configuration says it has burned, and their cooldown
   not at all. A Cyclone build took one before that (Sap of the Seasons), and with five stacks of
@@ -130,10 +174,14 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
   would be the hit ranges per element (each element has to be the highest now and then), which PoB
   only works out in its Calcs tab pass (`CalcOffence`, `env.mode == "CALCS"`); neither
   `evaluate` nor `what_if` has them.
-- Each search is a hill climb and ends in a local optimum. Slots are judged one at a time, so a
-  two-handed weapon is not compared with a one-handed weapon and shield as a pair. Where it ends
-  depends on the order things were settled in: a Lightning Arrow build kept the bow it had taken
-  early, and with that bow ruled out the same search found one with twice the damage.
+- Each search is a hill climb. With both hands open the search measures shortlisted two-handers,
+  bows and quivers, dual wield and one hand plus shield on the actual build. Joint item and gem
+  choices can still have a better combination outside those shortlists.
+- High-level searches enable these equipment options and standalone skills. A bench craft consumes
+  one open affix and its mod group. Rare tier 1 uses Exceptional Eldritch currency, tier 2 Grand,
+  tier 3 Greater and lower budgets Lesser. Eldritch crafting starts at character level 75.
+  Standalone skill groups use spare sockets and preserve existing groups. The socket budget assumes
+  the spare sockets can be recoloured. The five `PARTS` names are stable.
 - An excluded passive also keeps out the passives whose shortest way leads through it, until the
   tree has grown another way to them: paths are PoB's shortest paths.
 - The tree search values an empty jewel socket only by the stand-in jewel, and judges a cluster of
@@ -146,15 +194,22 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
   (movement, flask uptime, ailment immunity) are not in it, and neither is whether the kind of
   damage it found suits the skill: asked for `CombinedDPS`, it once made Lightning Arrow a poison
   skill.
-- PoB's configuration is taken as given. A build that assumes a shocked enemy while its links prevent
-  shocking is not caught. Neither is a bonus that holds only until the first hit: PoB counts "if
-  you have not been hit recently" unless the configuration says the character has been, and for
-  one build that was almost a third of its effective hit pool.
+- Other configured combat conditions still need checking. For example, a build can assume shock
+  even though its links prevent it from shocking.
 - No prices. `RareQuality.tier` stands in for a budget.
 - One engine, no parallelism: a whole build search for a level 90 character takes about two and a
   half minutes (two rounds; gear 60 s, flasks 20 s, jewels 25 s, tree 35 s, supports 10 s). A
   what-if costs 1.5 to 3.5 ms depending on the build, more with an item stood in.
 - The command line is run by hand, not by the test suite.
+
+## Class-specific budgets and equipment
+
+An ascendancy matrix can cap bloodline points across candidates. Its auxiliary skill search
+also evaluates golems using the proposed build's native golem limit and physical links.
+Auxiliary gem levels respect character level and PoB's attribute-requirement exemption.
+Whole-equipment power searches include the active Wickerman slots. Each part is measured
+from PoB's Viscera catalogue. Explicitly restricted gear searches retain their slot list.
+Item-granted skills use the support gems physically socketed in their source equipment.
 
 ## After changing a search or a goal
 

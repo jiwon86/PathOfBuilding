@@ -86,6 +86,104 @@ commands["build.save_xml"] = function()
 	return support.object({ xml = composeXml() })
 end
 
+-- 선택한 주 스킬의 젬 단계·소환수·변형을 PoB의 저장 형식 그대로 빈 트리에 옮긴다.
+commands["build.core_template"] = function(params)
+	support.requireBuild()
+	local tabs = build.skillsTab
+	local group = tabs.socketGroupList[build.mainSocketGroup]
+	local active = build.calcsTab.mainEnv.player.mainSkill.activeEffect
+	if not group or not active.srcInstance then
+		support.fail("invalid_argument", "the matrix needs a selected skill from a gem or a pinned item")
+	end
+	local slots, wanted, held = { }, { }, { }
+	for _, slot in ipairs(support.list(params, "slots")) do slots[slot] = true end
+	for _, name in ipairs(support.list(params, "supports")) do wanted[name] = true end
+	local skills = { elem = "Skills" }
+	tabs:Save(skills)
+	local activeSet
+	for _, set in ipairs(skills) do
+		if tonumber(set.attrib.id) == tabs.activeSkillSetId then activeSet = set; break end
+	end
+	local selected = activeSet[build.mainSocketGroup]
+	local node = { elem = "Skill", attrib = copyTable(selected.attrib) }
+	for i, gem in ipairs(group.gemList) do
+		local data = gem.gemData
+		if gem == active.srcInstance or (gem.enabled ~= false and data and data.grantedEffect.support and wanted[data.name]) then
+			node[#node + 1] = selected[i]
+			held[gem] = true
+			if data then wanted[data.name] = nil end
+		end
+	end
+	if node.attrib.imbuedSupport and wanted[node.attrib.imbuedSupport] then
+		wanted[node.attrib.imbuedSupport] = nil
+	else
+		node.attrib.imbuedSupport = nil
+	end
+	if not held[active.srcInstance] then support.fail("invalid_argument", "could not resolve the selected main gem") end
+	node.attrib.groupCount, node.attrib.includeInFullDPS = nil, "true"
+	local index = 0
+	for _, skill in ipairs(group.displaySkillList or { }) do
+		if held[skill.activeEffect.srcInstance] then
+			index = index + 1
+			if skill.activeEffect.srcInstance == active.srcInstance and skill.activeEffect.grantedEffect == active.grantedEffect then break end
+		end
+	end
+	node.attrib.mainActiveSkill = tostring(math.max(1, index))
+	node.attrib.mainActiveSkillCalcs = node.attrib.mainActiveSkill
+	local keptSet = { elem = "SkillSet", attrib = { id = "1" }, node }
+	-- 장비가 부여하는 스킬은 별도 그룹에 장착한 보조 젬을 사용할 수 있다.
+	if next(wanted) then
+		local linked = { }
+		for _, gem in ipairs(group.displayGemList or { }) do
+			linked[gem] = true
+		end
+		for groupIndex, other in ipairs(tabs.socketGroupList) do
+			if other ~= group and not other.source then
+				local stored = activeSet[groupIndex]
+				local kept = { elem = "Skill", attrib = copyTable(stored.attrib) }
+				for gemIndex, gem in ipairs(other.gemList) do
+					local data = gem.gemData
+					local name = data and data.name
+					local sameItem = group.sourceItem and other.slot == group.slot
+					if other.enabled ~= false and gem.enabled ~= false and data and data.grantedEffect.support and wanted[name] and (sameItem or linked[gem]) then
+						kept[#kept + 1] = stored[gemIndex]
+						wanted[name] = nil
+					end
+				end
+				if #kept > 0 then
+					kept.attrib.imbuedSupport = nil
+					keptSet[#keptSet + 1] = kept
+				end
+			end
+		end
+	end
+	if next(wanted) then support.fail("invalid_argument", "support is not linked to the main skill: " .. next(wanted)) end
+	local xml = { elem = "PathOfBuilding", attrib = { },
+		{ elem = "Build", attrib = { level = tostring(build.characterLevel), characterLevelAutoMode = "false", targetVersion = build.targetVersion, mainSocketGroup = "1" } },
+		{ elem = "Tree", attrib = { activeSpec = "1" }, { elem = "Spec", attrib = { classId = "0", ascendClassId = "0", treeVersion = build.spec.treeVersion, nodes = "" } } },
+		{ elem = "Skills", attrib = { activeSkillSet = "1" }, keptSet },
+	}
+	-- 장비가 부여하는 주 스킬은 그 장비가 실제로 고정된 경우에만 새 빌드에서 살아남는다.
+	if group.source then
+		if not group.sourceItem or not slots[group.slot] then
+			support.fail("invalid_argument", "the source of the granted main skill must be a pinned equipment slot")
+		end
+		local items = { elem = "Items" }
+		build.itemsTab:Save(items)
+		local kept = { elem = "Items", attrib = { activeItemSet = "1" } }
+		local set = { elem = "ItemSet", attrib = { id = "1" } }
+		local id = build.itemsTab.slots[group.slot].selItemId
+		for _, child in ipairs(items) do
+			if child.elem == "Item" and tonumber(child.attrib.id) == id then kept[#kept + 1] = child end
+		end
+		set[1] = { elem = "Slot", attrib = { name = group.slot, itemId = tostring(id) } }
+		kept[#kept + 1], xml[#xml + 1] = set, kept
+	end
+	local text, err = common.xml.ComposeXML(xml)
+	if not text then support.fail("internal", tostring(err)) end
+	return support.object({ xml = text })
+end
+
 --- The active build as a share code, as produced by PoB's "Generate" button on the Import/Export tab.
 commands["build.export_code"] = function()
 	support.requireBuild()
@@ -123,29 +221,6 @@ commands["build.classes"] = function()
 	return classes.list(support.requireBuild().spec)
 end
 
--- CalcSetup removes socket groups granted by lost passives or items before looking up the numeric
--- mainSocketGroup. Follow the selected group and active gem if their positions changed.
-local function restoreMainSkill(previousGroup, previousEffect)
-	for index, group in ipairs(build.skillsTab.socketGroupList) do
-		if group == previousGroup then
-			local changed = build.mainSocketGroup ~= index
-			build.mainSocketGroup = index
-			for skillIndex, skill in ipairs(group.displaySkillList or { }) do
-				local effect = skill.activeEffect
-				if effect.srcInstance == previousEffect.srcInstance and effect.grantedEffect == previousEffect.grantedEffect then
-					changed = changed or group.mainActiveSkill ~= skillIndex
-					group.mainActiveSkill = skillIndex
-					break
-				end
-			end
-			if changed then
-				support.rebuild()
-			end
-			return
-		end
-	end
-end
-
 --- Set class and ascendancy by name. With connect, take PoB's path to the new class start first.
 commands["build.set_class"] = function(params)
 	local spec = support.requireBuild().spec
@@ -171,10 +246,7 @@ commands["build.set_class"] = function(params)
 	if secondaryId then
 		spec:SelectSecondaryAscendClass(secondaryId)
 	end
-	support.rebuild()
-	if mainGroup then
-		restoreMainSkill(mainGroup, mainEffect)
-	end
+	support.rebuild(mainGroup, mainEffect)
 	local result = summary()
 	if connect then
 		local removed, added = allocation.difference(spec, previousNodes)

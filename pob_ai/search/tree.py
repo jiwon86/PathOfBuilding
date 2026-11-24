@@ -16,6 +16,7 @@ from pob_ai.engine import Engine
 
 from .errors import SearchError
 from .goal import Goal
+from .warnings import introduced
 
 _POOLS = ("passive", "ascendancy", "secondaryAscendancy")
 _START_TYPES = ("ClassStart", "AscendClassStart")
@@ -54,6 +55,7 @@ class TreeSearchOptions:
     excluded: frozenset[int] = frozenset()
     socket_jewel: Mapping[str, Any] | None = None
     locked_sockets: frozenset[str] = frozenset()
+    bloodline_points: int | None = None
 
 
 @dataclass(frozen=True)
@@ -148,7 +150,9 @@ class _TreeSearch:
         self.goal = goal
         self.options = options
         self.progress = progress
-        self.fitness = self._real_fitness()
+        baseline = self.engine.evaluate(self.goal.stats)
+        self.warnings = baseline["warnings"]
+        self.fitness = self.goal.fitness(baseline["stats"])
         self.result = TreeSearchResult(fitness_before=self.fitness)
         self.rejected: set[tuple[int, int]] = set()
         self.skipped: dict[int, str] = {}
@@ -203,11 +207,13 @@ class _TreeSearch:
 
     def _points_left(self) -> dict[str, int]:
         points = self.engine.summary()["points"]
+        secondary = points["secondaryAscendancyAvailable"]
+        if self.options.bloodline_points is not None:
+            secondary = min(secondary, self.options.bloodline_points)
         return {
             "passive": points["available"] - points["used"],
             "ascendancy": points["ascendancyAvailable"] - points["ascendancyUsed"],
-            "secondaryAscendancy": points["secondaryAscendancyAvailable"]
-            - points["secondaryAscendancyUsed"],
+            "secondaryAscendancy": secondary - points["secondaryAscendancyUsed"],
         }
 
     def _sockets_that_shape_the_tree(self) -> set[int]:
@@ -338,7 +344,9 @@ class _TreeSearch:
             return None
 
         answer = self.engine.what_if(
-            [addition.case for addition in additions], stats=self.goal.stats
+            [addition.case for addition in additions],
+            stats=self.goal.stats,
+            full_dps="FullDPS" in self.goal.stats,
         )
         base = self.goal.fitness(answer["base"]["stats"])
         best: tuple[float, _Addition, float] | None = None
@@ -448,7 +456,12 @@ class _TreeSearch:
             self.engine.equip(addition.jewel_slot, **self.options.socket_jewel)
             self.inserted.add(addition.jewel_slot)
             self.held[addition.jewel_slot] = {}
-        real = self._real_fitness()
+        measured = self.engine.evaluate(self.goal.stats)
+        real = self.goal.fitness(measured["stats"])
+        if introduced(self.warnings, measured["warnings"]):
+            self._restore(before)
+            self.rejected.add(addition.key)
+            return
         if abs(real - predicted) > abs(predicted) * _MIN_RELATIVE_GAIN:
             kept = self._improves(real, self.fitness)
             self.result.mispredictions.append(
@@ -504,7 +517,9 @@ class _TreeSearch:
             # Taking the same passive straight back would only repeat what is there.
             self._grow(forbidden=frozenset({branch["id"]}))
 
-            if self._improves(self.fitness, fitness_before):
+            if self._improves(self.fitness, fitness_before) and not introduced(
+                self.warnings, self.engine.evaluate(self.goal.stats)["warnings"]
+            ):
                 tried.clear()
             else:
                 self._restore(before)
@@ -529,20 +544,7 @@ class _TreeSearch:
             if node["type"] not in _START_TYPES
             and not self.locked & {node["id"], *node["dependents"]}
         ]
-        if not branches:
-            return []
-        answer = self.engine.what_if(
-            [
-                {"removeNodes": [node["id"]], "includeDependents": True}
-                for node in branches
-            ],
-            stats=self.goal.stats,
-        )
-        base = self.goal.fitness(answer["base"]["stats"])
-        return [
-            (branch, base - self.goal.fitness(outcome["stats"]))
-            for branch, outcome in zip(branches, answer["results"])
-        ]
+        return branch_losses(self.engine, self.goal, branches)
 
     def _trim(self) -> bool:
         """Hand back the points of passives that do nothing for the goal; True if any were."""
@@ -559,13 +561,16 @@ class _TreeSearch:
             branch = min(idle)[2]
             before = self._snapshot()
             removed = self.engine.deallocate(branch["id"])["deallocated"]
-            real = self._real_fitness()
-            if real < self.fitness:
-                self.result.mispredictions.append(
-                    Misprediction(
-                        branch["id"], branch["name"], self.fitness, real, False
+            measured = self.engine.evaluate(self.goal.stats)
+            real = self.goal.fitness(measured["stats"])
+            invalid = introduced(self.warnings, measured["warnings"])
+            if invalid or real < self.fitness:
+                if real < self.fitness:
+                    self.result.mispredictions.append(
+                        Misprediction(
+                            branch["id"], branch["name"], self.fitness, real, False
+                        )
                     )
-                )
                 self._restore(before)
                 self.locked.add(branch["id"])
                 continue
@@ -588,3 +593,60 @@ class _TreeSearch:
         result.points = self.engine.summary()["points"]
         result.skipped_unsupported = sorted(self.skipped.items())
         return result
+
+
+def branch_losses(
+    engine: Engine, goal: Goal, branches: list[dict[str, Any]]
+) -> list[tuple[dict[str, Any], float]]:
+    """Measure the loss of each branch together with every passive that depends on it."""
+    if not branches:
+        return []
+    answer = engine.what_if(
+        [{"removeNodes": [n["id"]], "includeDependents": True} for n in branches],
+        stats=goal.stats,
+        full_dps="FullDPS" in goal.stats,
+    )
+    base = goal.fitness(answer["base"]["stats"])
+    return [
+        (n, base - goal.fitness(out["stats"]))
+        for n, out in zip(branches, answer["results"])
+    ]
+
+
+def refund_to_budget(
+    engine: Engine,
+    goal: Goal,
+    locked: set[int],
+    refunded: set[int],
+    limit: int,
+    available: int,
+) -> bool:
+    """Refund the least costly removable branches until the real passive allocation fits."""
+    while True:
+        points = engine.summary()["points"]
+        deficit = points["used"] - min(points["available"], available)
+        if deficit <= 0:
+            return True
+        room = limit - len(refunded)
+        if room < 1:
+            return False
+        branches = [
+            n
+            for n in engine.nodes(allocated=True)
+            if "dependents" in n
+            and not n.get("ascendancy")
+            and not n.get("multipleChoiceOption")
+            and not locked.intersection((n["id"], *n["dependents"]))
+            and len(n["dependents"]) + 1 <= min(room, deficit)
+        ]
+        losses = branch_losses(engine, goal, branches)
+        if not losses:
+            return False
+        node, _ = min(
+            losses,
+            key=lambda pair: (
+                pair[1] / min(deficit, 1 + len(pair[0]["dependents"])),
+                pair[0]["id"],
+            ),
+        )
+        refunded.update(engine.deallocate(node["id"])["deallocated"])

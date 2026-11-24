@@ -45,17 +45,39 @@ local function customModsOff(customMods, where)
 	return not customMods
 end
 
---- Check the `config` ({ option = value | null }), `flasks` ({ slot = boolean }) and `customMods`
---- (boolean) of a what-if case. Returns nil when the case changes none of them.
+local function extraModsText(case, where)
+	if case.extraMods == nil then
+		return nil
+	end
+	local lines = support.list(case, "extraMods")
+	if (getmetatable(lines) or { }).__jsontype ~= "array" then
+		support.fail("invalid_argument", where .. ": 'extraMods' must be an array of modifier lines")
+	end
+	local checked = { }
+	for i, line in ipairs(lines) do
+		if type(line) ~= "string" then
+			support.fail("invalid_argument", where .. ": extraMods entry " .. i .. " must be a string")
+		end
+		local text, parsed = configspec.customLine(line)
+		if not parsed then
+			support.fail("unsupported_modifier", where .. ": PoB cannot parse extraMods entry " .. i, { line = line })
+		end
+		checked[i] = text
+	end
+	return #checked > 0 and table.concat(checked, "\n") or nil
+end
+
+-- 모든 케이스를 먼저 검증한 뒤 계산을 시작한다.
 function M.prepare(case, where)
 	local config = configspec.changes(case.config, "config")
 	local standIn = type(case.item) == "table" and case.item.slot or nil
 	local flasks = flaskChanges(case.flasks, where, standIn)
 	local modsOff = customModsOff(case.customMods, where)
-	if #config == 0 and #flasks == 0 and not modsOff then
+	local extra = extraModsText(case, where)
+	if #config == 0 and #flasks == 0 and not modsOff and not extra then
 		return nil
 	end
-	return { config = config, flasks = flasks, customModsOff = modsOff }
+	return { config = config, flasks = flasks, customModsOff = modsOff, extraMods = extra }
 end
 
 --- Run `fn` while the circumstances are in place, then put configuration, flasks and custom
@@ -63,7 +85,7 @@ end
 --- so nothing else has to be rebuilt than the configuration's modifier lists.
 function M.with(prepared, fn)
 	local configSet = configspec.activeSet()
-	local configBefore, flasksBefore, groupsBefore = { }, { }, { }
+	local configBefore, flasksBefore = { }, { }
 	for index, change in ipairs(prepared.config) do
 		configBefore[index] = { var = change.var, value = configSet.input[change.var] }
 		configSet.input[change.var] = change.value
@@ -72,22 +94,35 @@ function M.with(prepared, fn)
 		flasksBefore[index] = { slot = change.slot, active = change.slot.active }
 		change.slot.active = change.active
 	end
-	-- ConfigTab:BuildModList applies the enabled groups, and the text of a build saved before
-	-- groups existed when no group has any.
+	local originalGroups = configSet.customModsList
 	local legacyText = configSet.input.customMods
-	if prepared.customModsOff then
-		for index, group in ipairs(configSet.customModsList or { }) do
-			groupsBefore[index] = { group = group, enabled = group.enabled }
-			group.enabled = false
+	local replaceGroups = prepared.customModsOff or prepared.extraMods ~= nil
+	if replaceGroups then
+		local temporary = { }
+		if not prepared.customModsOff then
+			local hasBlockText = false
+			for _, group in ipairs(originalGroups or { }) do
+				temporary[#temporary + 1] = group
+				hasBlockText = hasBlockText or (group.enabled ~= false and group.text and #group.text > 0)
+			end
+			-- 처음 활성 블록을 추가하면 PoB가 구형 설정의 텍스트를 읽지 않으므로 함께 보존한다.
+			if not hasBlockText and legacyText and #legacyText > 0 then
+				temporary[#temporary + 1] = { title = "Default", enabled = true, text = legacyText }
+			end
 		end
+		if prepared.extraMods then
+			temporary[#temporary + 1] = { title = "What-if", enabled = true, text = prepared.extraMods }
+		end
+		configSet.customModsList = temporary
 		configSet.input.customMods = nil
 	end
-	local rebuildConfig = #prepared.config > 0 or prepared.customModsOff
-	if rebuildConfig then
-		build.configTab:BuildModList()
-	end
-
-	local ok, result = pcall(fn)
+	local rebuildConfig = #prepared.config > 0 or replaceGroups
+	local ok, result = pcall(function()
+		if rebuildConfig then
+			build.configTab:BuildModList()
+		end
+		return fn()
+	end)
 
 	for _, entry in ipairs(configBefore) do
 		configSet.input[entry.var] = entry.value
@@ -95,10 +130,8 @@ function M.with(prepared, fn)
 	for _, entry in ipairs(flasksBefore) do
 		entry.slot.active = entry.active
 	end
-	for _, entry in ipairs(groupsBefore) do
-		entry.group.enabled = entry.enabled
-	end
-	if prepared.customModsOff then
+	if replaceGroups then
+		configSet.customModsList = originalGroups
 		configSet.input.customMods = legacyText
 	end
 	if rebuildConfig then

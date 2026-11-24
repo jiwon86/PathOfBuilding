@@ -139,6 +139,9 @@ def test_equipped_items_are_pinned_and_described(arc: Toolbox) -> None:
         "item": None,
         "pinned": True,
         "inUse": False,
+        "minUptime": 0,
+        "avgUptime": 0,
+        "flaskSustained": False,
     }
 
     for arguments in (
@@ -223,3 +226,11 @@ def test_jewel_sockets_show_up_once_allocated_or_filled(arc: Toolbox) -> None:
     assert jewel["pinned"] is True and jewel["after"]["Life"] > jewel["before"]["Life"]
     (listed,) = arc.call("list_slots")["jewelSockets"]
     assert listed["item"] == "Test Shard, Cobalt Jewel"
+
+
+def test_equip_tool_anoints_and_pins_the_amulet(arc: Toolbox) -> None:
+    result = arc.call(
+        "equip_item",
+        {"slot": "Amulet", "unique": "Karui Ward", "anoint": "Whispers of Doom"},
+    )
+    assert result["pinned"] and result["anoints"] == ["Whispers of Doom"]

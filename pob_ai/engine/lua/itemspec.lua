@@ -8,6 +8,7 @@
 -- Raw and unique specs can omit selected explicit lines with "without": [index, ...].
 local support = require("pob_ai.support")
 local crafting = require("pob_ai.crafting")
+local gems = require("pob_ai.gems")
 
 local M = { }
 
@@ -67,8 +68,30 @@ local function omitExplicitLines(item, without)
 	end
 end
 
---- Create a fresh Item for the spec. The result is not part of any build yet.
-function M.create(spec)
+local altSuffixes = { "", "2", "3", "4", "5" }
+
+function M.altVariants(item)
+	local selected = support.array()
+	local slots = 0
+	for index, suffix in ipairs(altSuffixes) do
+		if not item.usesVariantGroups and item["hasAltVariant" .. suffix] then
+			slots = index
+			selected[index] = item.variantList[item["variantAlt" .. suffix]]
+		end
+	end
+	return slots, selected
+end
+
+local function variantIndex(item, name)
+	local variants = item.variantList or { }
+	for index = #variants, 1, -1 do
+		if variants[index] == name then return index end
+	end
+	support.fail("invalid_argument", "item '" .. item.name .. "' has no variant '" .. tostring(name) .. "'",
+		{ variants = support.array({ unpack(variants) }) })
+end
+
+local function makeItem(spec)
 	if type(spec) ~= "table" then
 		support.fail("invalid_argument", "an item must be given as an object with 'raw', 'unique' or 'craft'")
 	end
@@ -79,10 +102,15 @@ function M.create(spec)
 		support.fail("invalid_argument", "give exactly one of 'raw', 'unique' or 'craft' for an item")
 	end
 	local without = support.list(spec, "without", true)
+	local alts = support.list(spec, "alt_variants", true)
+	if alts and (getmetatable(alts) or { }).__jsontype ~= "array" then
+		support.fail("invalid_argument", "parameter 'alt_variants' must be an array")
+	end
 	if without and (getmetatable(without) or { }).__jsontype ~= "array" then
 		support.fail("invalid_argument", "parameter 'without' must be an array")
 	end
 	if craft then
+		if alts and #alts > 0 then support.fail("invalid_argument", "crafted items have no alternate variant slots") end
 		if without then
 			support.fail("invalid_argument", "'without' is available for raw and unique items")
 		end
@@ -96,21 +124,95 @@ function M.create(spec)
 		support.fail("invalid_item", "Path of Building does not recognise the base type of this item")
 	end
 	local variantName = support.optional(spec, "variant", "string")
+	local groups = support.optional(spec, "variant_groups", "table")
+	if groups then
+		if not item.usesVariantGroups then support.fail("invalid_argument", "item has no variant groups") end
+		for group, id in pairs(groups) do
+			group = tonumber(group)
+			if not group or not item:IsVariantGroupOptionEligible(group, id) then
+				support.fail("invalid_argument", "unavailable variant group selection")
+			end
+			item.variantGroupSelections[group] = id
+		end
+	end
 	if variantName then
-		local variantIndex
-		for index, name in ipairs(item.variantList or { }) do
-			if name == variantName then
-				variantIndex = index
+		item.variant = variantIndex(item, variantName)
+	end
+	for index, name in ipairs(alts or { }) do
+		local suffix = altSuffixes[index]
+		if not suffix or item.usesVariantGroups or not item["hasAltVariant" .. suffix] then
+			support.fail("invalid_argument", "item '" .. item.name .. "' has no alternate variant slot " .. index)
+		end
+		if type(name) ~= "string" then support.fail("invalid_argument", "alternate variant names must be strings") end
+		item["variantAlt" .. suffix] = variantIndex(item, name)
+	end
+	if groups or variantName or (alts and #alts > 0) then
+		item:BuildAndParseRaw()
+	end
+	for group, id in pairs(groups or { }) do
+		if item.variantGroupSelections[tonumber(group)] ~= id then
+			support.fail("invalid_argument", "conflicting variant group selections")
+		end
+	end
+	for _, id in ipairs(support.list(spec, "foulborn", true) or { }) do
+		local replacement
+		for _, line in ipairs(item.explicitModLines) do
+			if line.modId == id and not line.mutated and item:CheckModLineVariant(line) then
+				replacement = line.newModId
+				break
 			end
 		end
-		if not variantIndex then
-			support.fail("invalid_argument", "item '" .. item.name .. "' has no variant '" .. variantName .. "'", { variants = item.variantList and support.array({ unpack(item.variantList) }) or support.array() })
+		if not replacement then support.fail("invalid_argument", "unavailable Foulborn modifier: " .. tostring(id)) end
+		item:MutateMod(id, replacement, true)
+	end
+	local roll = support.optional(spec, "unique_roll", "number")
+	if roll then
+		if not uniqueTitle or roll < 0 or roll > 1 then support.fail("invalid_argument", "unique roll must be between 0 and 1") end
+		for _, line in ipairs(item.explicitModLines) do
+			if item:CheckModLineVariant(line) and line.range then line.range = roll end
 		end
-		item.variant = variantIndex
 		item:BuildAndParseRaw()
 	end
 	if without then
 		omitExplicitLines(item, without)
+	end
+	return item
+end
+
+local function anointState(item)
+	local names, indices = support.array(), { }
+	for i, line in ipairs(item.enchantModLines or { }) do
+		local name = line.line:match("^Allocates (.+)$")
+		if name and item:CheckModLineVariant(line) then
+			names[#names + 1] = name
+			indices[#indices + 1] = i
+		end
+	end
+	local limit = item.canHaveFourEnchants and 4 or item.canHaveThreeEnchants and 3 or item.canHaveTwoEnchants and 2 or 1
+	local editable = item.base.type == "Amulet" and not (item.base.cannotBeAnointed or item.corrupted or item.mirrored)
+	return names, indices, editable and (#names < limit or limit == 1)
+end
+
+function M.create(spec)
+	local item = makeItem(spec)
+	local name = support.optional(spec, "anoint", "string")
+	if name then
+		local tree = build.spec.tree
+		local node = tree.notableMap[name:lower()] or tree.ascendancyMap[name:lower()] or tree.keystoneMap[name:lower()]
+		if not node or not node.recipe or #node.recipe == 0 then
+			support.fail("invalid_argument", "no anointable notable named '" .. name .. "'")
+		end
+		local names, indices, editable = anointState(item)
+		if not editable then
+			support.fail("invalid_item", "cannot anoint this item without losing a protected enchantment")
+		end
+		for _, existing in ipairs(names) do
+			if existing == node.dn then return item end
+		end
+		-- 다중 성유 목걸이는 빈 자리만 쓰고, 다른 종류의 인챈트는 보존한다.
+		local index = not (item.canHaveFourEnchants or item.canHaveThreeEnchants or item.canHaveTwoEnchants) and indices[1]
+		item.enchantModLines[index or #item.enchantModLines + 1] = { crafted = true, line = "Allocates " .. node.dn }
+		item:BuildAndParseRaw()
 	end
 	return item
 end
@@ -127,6 +229,44 @@ function M.changesPassiveTree(item)
 		return true
 	end
 	return item.jewelRadiusIndex ~= nil and (jewelData.intuitiveLeapLike or jewelData.impossibleEscapeKeystone) and true or false
+end
+
+function M.physicalJewel(item)
+	if item.type ~= "Jewel" or item.clusterJewel or item.base.subType == "Timeless"
+		or item.base.subType == "Abyss" or item.base.subType == "Blightcore" then return end
+	local jewel = item.jewelData or { }
+	if jewel.conqueredBy or jewel.blightcoreNotables then return end
+	if item.jewelRadiusIndex or jewel.jewelIncEffectFromClassStart then return true end
+	-- 한정 장착 속성 주얼은 실제 슬롯에 넣어 중복 장착 제한까지 검사한다.
+	if item.limit then
+		for _, mod in ipairs(item.modList or { }) do
+			if mod.type == "INC" and (mod.name == "Str" or mod.name == "Dex" or mod.name == "Int") then return true end
+		end
+	end
+end
+
+function M.mutations(item)
+	local mutations, seen = support.array(), { }
+	for _, line in ipairs(item.explicitModLines) do
+		if line.newModId and not line.mutated and not seen[line.modId] and item:CheckModLineVariant(line) then
+			seen[line.modId] = true
+			mutations[#mutations + 1] = line.modId
+		end
+	end
+	table.sort(mutations)
+	return mutations
+end
+
+function M.choices(item)
+	local slots, alts = M.altVariants(item)
+	local groups = support.object()
+	for id in pairs(item.variantGroups or { }) do
+		groups[tostring(id)] = support.array(item:GetVariantGroupOptions(id, false))
+	end
+	return { variants = support.array({ unpack(item.variantList or { }) }), altSlots = slots,
+		variant = item.variantList and item.variantList[item.variant] or nil, altVariants = alts,
+		groups = groups, physical = M.physicalJewel(item) or false,
+		legacy = item.source == "No longer obtainable" or nil }
 end
 
 --- The modifier lines of the item's selected variant as the game words them, ranges included.
@@ -171,15 +311,6 @@ local function flagNames(mask, enum)
 	return names
 end
 
-local function skillTypeName(value)
-	for name, id in pairs(SkillType) do
-		if id == value then
-			return name
-		end
-	end
-	support.fail("unsupported_modifier", "modifier has an unknown SkillType: " .. tostring(value))
-end
-
 local function primitive(value, path)
 	local scalar = support.scalar(value)
 	if scalar == nil then
@@ -216,9 +347,9 @@ local function describeFields(tbl, path, convert)
 		end
 		local field = path .. "." .. key
 		if key == "skillType" then
-			result[key] = skillTypeName(value)
+			result[key] = gems.typeName(value)
 		elseif key == "skillTypeList" then
-			result[key] = describeArray(value, field, skillTypeName)
+			result[key] = describeArray(value, field, gems.typeName)
 		else
 			result[key] = convert(value, field)
 		end
@@ -300,10 +431,64 @@ function M.modifiers(item)
 	return lines
 end
 
---- JSON description of an item.
+-- CalcPerform에서 플라스크의 적용 대상이나 상시 적용 여부를 결정하는 모드다.
+local flaskApplicationMods = {
+	LeftActiveMagicUtilityFlasks = true, RightActiveMagicUtilityFlasks = true,
+	FlasksDoNotApplyToPlayer = true, UtilityFlasksDoNotApplyToPlayer = true,
+	FlasksApplyToMinion = true, QuickSilverAppliesToAllies = true,
+	ParentNonUniqueFlasksAppliedToYou = true,
+}
+
+local function flaskApplicationLines(item)
+	local lines = support.array()
+	for _, group in ipairs({ item.enchantModLines, item.scourgeModLines, item.implicitModLines, item.explicitModLines, item.crucibleModLines }) do
+		for _, line in ipairs(group) do
+			if not line.extra and not line.disabled and item:CheckModLineVariant(line) then
+				for _, mod in ipairs(line.modList) do
+					local effect = mod.name == "ExtraLinkEffect" and mod.value.mod or mod
+					if flaskApplicationMods[effect.name] and effect.value ~= 0 then
+						lines[#lines + 1] = line.line
+						break
+					end
+				end
+			end
+		end
+	end
+	return #lines > 0 and lines or nil
+end
+
+local function preventsChaosBypass(item)
+	if item.type ~= "Flask" then return end
+	for _, list in ipairs({ item.modList, item.buffModList }) do
+		for _, mod in ipairs(list) do
+			if mod.name == "ChaosNotBypassEnergyShield" and mod.value then return true end
+		end
+	end
+end
+
+--- 아이템의 현재 변형에서 실제로 적용되는 정보를 반환한다.
 function M.describe(item)
+	local altSlots, altVariants = M.altVariants(item)
 	local requirements = item.requirements or { }
+	local anoints, _, editable = anointState(item)
+	local granted = support.array()
+	for _, skill in ipairs(item.grantedSkills or { }) do
+		local effect = data.skills[skill.skillId]
+		if effect and not effect.support then
+			granted[#granted + 1] = effect.name
+		end
+	end
 	local variants
+	local sockets, links, groups = 0, 0, { }
+	for _, socket in ipairs(item.sockets or { }) do
+		if socket.color == "R" or socket.color == "G" or socket.color == "B" or socket.color == "W" then
+			sockets = sockets + 1
+			groups[socket.group] = (groups[socket.group] or 0) + 1
+			links = math.max(links, groups[socket.group])
+		end
+	end
+	local socketLinks = support.array()
+	for _, size in pairsSortByKey(groups) do table.insert(socketLinks, size) end
 	if item.variantList then
 		variants = support.array()
 		for index, name in ipairs(item.variantList) do
@@ -316,12 +501,25 @@ function M.describe(item)
 		title = item.title,
 		baseName = item.baseName,
 		type = item.type,
+		weaponForm = crafting.weaponForm(item.base),
+		classRestriction = item.classRestriction,
+		anoints = item.type == "Amulet" and anoints or nil,
+		anointable = item.type == "Amulet" and editable or nil,
+		gemSockets = sockets,
+		largestLink = links,
+		socketLinks = socketLinks,
+		preventsChaosBypass = preventsChaosBypass(item),
 		rarity = item.rarity,
+		grantedSkills = #granted > 0 and granted or nil,
+		flaskApplicationRules = flaskApplicationLines(item),
 		variant = item.variantList and item.variantList[item.variant] or nil,
 		variants = variants,
+		altVariantSlots = altSlots,
+		altVariants = altVariants,
 		unsupportedLines = M.unsupportedLines(item),
 		-- Set for jewels that alter the tree around their socket; calc.what_if cannot stand in for those.
 		changesPassiveTree = M.changesPassiveTree(item) or nil,
+		physicalJewel = M.physicalJewel(item),
 		requirements = support.object({
 			level = requirements.level,
 			str = requirements.strMod or requirements.str,

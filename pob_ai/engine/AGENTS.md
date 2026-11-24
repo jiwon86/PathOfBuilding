@@ -1,7 +1,7 @@
 # pob_ai.engine
 
-A Python API over Path of Building's calculation engine. One `Engine` object drives one worker process
-that hosts PoB's LuaJIT and holds one build.
+A Python API over Path of Building's calculation engine. The primary LuaJIT worker owns the build.
+Large read-only comparisons can use additional workers.
 
 ## Layout and ownership
 
@@ -9,7 +9,9 @@ that hosts PoB's LuaJIT and holds one build.
 |---|---|
 | `__init__.py` | Public API: `Engine`, the `Engine*Error` types, `blocking_warnings`. Other packages import from here only. |
 | `warnings.py` | Which of PoB's warnings are more than advice. |
-| `client.py` | `Engine`: starts one worker process, sends commands, raises typed errors. |
+| `client.py` | `Engine` owns the authoritative build, serializes calls and raises typed errors. |
+| `_batch.py` | Bounded what-if result cache, lazy replica synchronization and ordered batch assembly. |
+| `lua/calculator.lua` | Batch-local native base modifiers, equivalent node sets and shared main / Full DPS calculation. |
 | `worker.py` | Worker entry point (`python -m pob_ai.engine.worker`): JSON lines on stdin/stdout. |
 | `host.py`, `lua_runtime.py` | Booting LuaJIT (`runtime/lua51.dll`, via ctypes) inside the worker. |
 | `lua/boot.lua` | Host prelude that boots `src/HeadlessWrapper.lua` (see "Differences" below). |
@@ -17,11 +19,18 @@ that hosts PoB's LuaJIT and holds one build.
 | `lua/commands/*.lua` | One file per command group: `engine`, `build`, `config`, `skills`, `tree`, `items`, `craft`, `calc`. |
 | `lua/{support,classes,passives,itemspec,gems,stats,zlib}.lua` | Helpers shared by command modules. |
 | `lua/configspec.lua` | The options of PoB's Configuration tab: their values, their defaults, what counts as changed. |
+| `lua/catalogue.lua` | Read-only unique and passive modifier lines from the latest game data, including alternate selectors, mastery effects and named inputs from PoB's parse. |
 | `lua/circumstances.lua` | What-ifs under other configuration or with other flasks in use: put in place around a calculation, then taken back. |
 | `lua/allocation.lua` | Replacing a whole passive allocation exactly: request checks, apply, compare, restore. |
 | `lua/crafting.lua` | Rares made from a base and affixes, as PoB's item editor makes them; flasks made magic, as its craft dialog makes them. |
 
 Nothing outside this package may know that the engine is Lua, a process, or JSON.
+
+`Engine.change_gem` modifies one socket position using the same gem edit as a prediction.
+Other gem instances retain their imported options. Recalculation follows the selected socket
+group when PoB adds or removes a generated skill ahead of it. Item descriptions expose the
+ordinary gem socket count and largest link. Flask slots identify whether PoB can compare a
+replacement with the equipped flask, including when an automatically applied slot is empty.
 
 ## Rules
 
@@ -44,6 +53,15 @@ Nothing outside this package may know that the engine is Lua, a process, or JSON
 - The engine always runs in its own process: booting it changes the working directory to `src/`
   and a calculation cannot be interrupted from inside. Do not host it in the caller's process.
 
+## Shared build cores and native equipment
+
+`Engine.core_template` copies the selected main skill through PoB's skill-set serializer
+into an empty tree of the same version. It keeps only the named support gems. A skill
+granted by equipment requires its original source slot to be in the supplied core.
+`skills.get` also reports the count of active golems from PoB's calculated skill list
+and whether the character ignores attribute requirements.
+`Engine.viscera(slot)` reads the native Wickerman database for that active slot.
+
 ## Differences from stock headless PoB
 
 All in `lua/boot.lua`, each with its reason next to it:
@@ -62,6 +80,15 @@ All in `lua/boot.lua`, each with its reason next to it:
 mode, because PoB applies that level one calculation late.
 
 ## PoB behaviour the commands account for
+
+- `tree.anoints` lists oil recipes from the active tree. Item specs accept `anoint` on editable
+  amulets. A multi-anoint item keeps its current allocations and uses a spare enchant slot.
+- Craft specs accept one `bench` entry from `affixes(bench=True)` and one entry per Eldritch side
+  from `affixes(eldritch_tier=...)`. `bench.mod` is a string index into the active PoB version's
+  bench catalogue. Look up IDs on that version. Exported items store the actual modifier lines.
+  The bridge checks the base, tier, item level and conflicting groups.
+- A `gem` case at the next group index and gem index 1 adds a standalone group. `change_gem`
+  commits the same operation. The what-if restores the original group list.
 
 Found by testing on the latest tree; each has a test that fails without the handling.
 
@@ -88,6 +115,9 @@ Found by testing on the latest tree; each has a test that fails without the hand
   loaded. `skills.get` reports the values PoB uses either way.
 - PoB's own gem comparison swaps a gem's data in place and keeps the old gem's attribute requirements.
   A gem what-if here replaces the gem and runs `SkillsTab:ProcessSocketGroup`, as `skills.set` does.
+- PoB marks shared support definitions when equipment grants those supports. The bridge clears
+  the transient marks before each frame and each what-if case so earlier equipment cannot
+  remove socketed supports from an item-granted skill in a later build.
 - The passive point budget (quest rewards by act, 8 ascendancy points) is local to
   `buildMode:EstimatePlayerProgress`. `passives.lua` repeats the numbers; a test checks them against
   the level PoB derives in automatic level mode.
@@ -98,7 +128,7 @@ Found by testing on the latest tree; each has a test that fails without the hand
   and a count of zero are not changes (`ConfigTab:BuildModList` skips them).
 - The calculator reads the configuration's modifier lists and which flasks are in use from the build
   every time it runs (`calcs.initEnv`), so a what-if under other circumstances changes those, runs
-  and puts them back; nothing is cached in between. Checked on real characters with triggered
+  and puts them back. Result reuse includes the complete request and ends at the next build write. Checked on real characters with triggered
   skills: the outcome equals really changing them. A flask that a case stands in for an empty slot
   can be counted as in use in the same case. Two flasks of one kind do not add up, so a second
   granite flask shows nothing.
@@ -106,19 +136,49 @@ Found by testing on the latest tree; each has a test that fails without the hand
   (`ItemsTab:CraftItem`). A craft spec for a flask base makes it so, and a name for one is refused.
 - Mageblood applies the magic utility flasks of the build whatever their in-use boxes say, and PoB
   reads those flasks from the item slots as they really are (`CalcPerform`, "Special handling of
-  Mageblood"), not from a calculation's stand-in. A what-if that stands a flask in while the
-  build applies flasks that way is refused (`unsupported_what_if`). `items.slots` says for every
+  Mageblood"). When a what-if requests flask uptime, the bridge temporarily places the proposed
+  flask in its physical slot and restores it after the calculation. Other flask replacement
+  requests on Mageblood retain the existing `unsupported_what_if` response. `items.slots` says for every
   flask slot whether the box is ticked (`flaskActive`) and whether PoB selected the flask or
-  tincture for the calculation (`flaskApplied`), Mageblood's included. Later rules of the
+  tincture for the calculation (`flaskApplied`), Mageblood's included. `flaskPermanent` identifies
+  flasks that equipment applies independently of the checkbox, using PoB's left/right order for
+  magic utility flasks. Later rules of the
   calculation can still suppress or redirect the effect (Toad's Price, Umbilicus Immortalis).
   Mageblood's "Magic Utility Flasks cannot be Used" is a line PoB does not model: a third flask
   ticked by hand counts in PoB, not in the game.
 - A what-if refuses every jewel that adds or rewrites passives, in the case or in the slot:
   cluster jewels, timeless jewels, Intuitive Leap and Impossible Escape, and Blightcore jewels
   (Putrid Seed), which add a subgraph once anointed (`itemspec.changesPassiveTree`).
-- Custom modifiers live in groups of the configuration set (`customModsList`), and
-  `ConfigTab:BuildModList` applies the enabled ones. A what-if case can switch all of them off
-  (`customMods: false`); the groups are switched back on afterwards, as they were.
+- `Engine.isolated_copy()` opens a separate worker using the same PoB installation and loaded
+  build. Discover uses it for reversible multi-step probes. `modifier_inputs(keys)` reads named
+  player conditions, counters and stats from the main skill's native modifier database.
+- The modifier catalogue attaches native numeric coefficients, life-reserving supports and
+  the parsed granted keystone to the corresponding item variant. A jewel's converted keystone
+  still requires an allocated socket and a reachable node in the actual radius.
+- Raw and unique item specs accept `alt_variants` in PoB's alternate slot order. Unknown names
+  and excess selections raise `invalid_argument`. `unique` and equipped item details expose
+  `altVariantSlots`, `altVariants` and the shared list of available `variants`.
+  `uniques(choices=True)` exposes native variant groups and physical jewel properties.
+  Unique specs support `variant_groups` by group and option ID, `foulborn` by original modifier
+  ID, and `unique_roll` from zero to one. Mutations replace the matching selected modifiers.
+- `Flask1MinUptime` and `Flask1AvgUptime` through slot 5 measure sustained boss-fight charges
+  in percent. The minimum counts complete three-second and five-second charge cycles.
+  Flask slots expose both numbers and `flaskSustained` for active or permanently applied flasks.
+  A what-if using these stats reads each case's own calculator environment and physical flask slots.
+  Use `item={"slot":"Flask 3","remove":True}` to measure a newly empty slot.
+- `calc.what_if` accepts `extraMods`, an array of individual PoB modifier lines. Each entry must
+  contain one nonblank line that `modLib.parseMod` consumes completely. An unsupported entry raises
+  `unsupported_modifier` and a wrong JSON type raises `invalid_argument` before the batch runs.
+  The bridge appends an enabled block to the active config set for that case. `customMods: false`
+  omits the existing blocks and still applies `extraMods`. After the calculation, including errors,
+  the bridge restores the original block list and legacy `input.customMods` and rebuilds the config.
+- `items.slots` describes the active skills a worn item grants (`grantedSkills`) and the lines
+  that apply flasks permanently or change their recipient (`flaskApplicationRules`). Both come
+  from PoB's parsed item and selected variant.
+- `socketLinks` lists the usable gem socket count of each physical link group. `calc.what_if`
+  accepts `addGroup` with the same linked gem list, slot and group settings as `skills.add_groups`.
+  A preview restores existing groups and the selected main skill. Gem catalogue level requirements
+  cover both active and support gems, using their respective native attribute formulas.
 - Whether the main skill's minions stay is in PoB's skill data (`permanentMinion`, or the stat
   `infinite_minion_duration`: golems, spectres, zombies), not in a duration. `evaluate` passes the
   flags on (`mainSkill.minion`, `mainSkill.permanentMinion`). PoB counts Raise Zombie of Falling
@@ -130,13 +190,28 @@ Found by testing on the latest tree; each has a test that fails without the hand
 ## Known limits
 
 - Windows only (the engine DLL is a Windows build).
-- One build per engine. Parallel work means several `Engine` objects (roughly 0.5 GB each).
+- One build per engine. The automatic pool waits for a sustained workload before starting replicas.
+  It estimates candidate cost, worker startup and pending synchronization from native request timings.
+  Auto scales up to eight processes according to the host CPU count and measured workload.
+  An explicit cap can be 1–12. Warm replicas can share batches of 48 cases and mirror successful
+  mutations while the owner prepares its next comparison. `Engine(accelerated=False)` uses the serial calculator.
+  Replicas replay successful mutations in order and close with the owner. Only the primary exports the build.
+  Base modifiers retain their flat native precedence. For example, config and Loreweave can specify
+  competing maximum resistances. Moving config into a parent DB changes which override wins.
+  Passive comparisons check their actual modifier order, radius effects and allocation counts.
+  Incompatible supports can share a calculation when socket colours and requirements also match.
 - Cost on the finished test character: a what-if case 1 to 2.5 ms, a command that changes the build
   about 40 ms (PoB runs a whole frame, of which the calculation is a quarter), `tree.set` about 80 ms.
 - Final hit ranges per damage type exist only in the pass PoB runs for its Calcs tab; `evaluate`
   (the main pass) and `what_if` (the calculator pass) do not have them.
-- Not covered: composing cluster jewels (which notables and enchants exist), what-ifs for jewels that
-  change the tree, bench crafts, influences and eldritch implicits on crafted rares, item sets and
+- `cluster_options` returns native enchant counts, notables, small-passive affixes, groups,
+  levels and parse status. Flask slots expose `minUptimeFraction` alongside percentage uptime.
+  Pass `cluster={"skill": enchant_id, "nodes": count}` with the craft's base and affixes.
+  `cluster_nodes` reads the actual subgraph attached to one outer socket after equipping the jewel.
+  `add_skill_groups` preserves imported socket settings. `get_skills(applied_supports=True)` identifies
+  the equipped support gems that PoB applies to the selected main skill.
+- Not covered: what-ifs for jewels that
+  change the tree, conventional influenced crafts, item sets and
   skill sets other than the active one, calculation breakdowns, importing a character from the game.
 - Real characters: the suite loads eight of the Covens league (3.30) as poe.ninja exports them and
   compares every number the export states (about 95 each) with the engine's. Of 38 such characters

@@ -11,11 +11,14 @@ from __future__ import annotations
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+from weakref import WeakValueDictionary
 
 from pob_ai.discover import DiscoverError
 from pob_ai.engine import Engine, EngineError
+from pob_ai.improve import ImproveError
 from pob_ai.search import BuildSearchResult, Goal, SearchError
 
 from .steering import Steering
@@ -42,7 +45,13 @@ class SearchJob:
     def _work(self, run: _RunSearch) -> None:
         try:
             self.result = run(self.progress.append)
-        except (SearchError, EngineError, DiscoverError, ToolError) as error:
+        except (
+            SearchError,
+            EngineError,
+            DiscoverError,
+            ImproveError,
+            ToolError,
+        ) as error:
             self.error = str(error)
         except Exception:
             # A defect in the search. It must reach whoever asks for the status, not die with the thread.
@@ -91,7 +100,7 @@ class BuildSession:
 
 
 class BuildSessions:
-    """The builds by name. ``limit`` bounds how many engines run at once (about 0.5 GB each)."""
+    """Keep up to ``limit`` named engines and one temporary worker during an import."""
 
     def __init__(
         self, engine_factory: Callable[[], Engine] = Engine, limit: int = 3
@@ -99,42 +108,86 @@ class BuildSessions:
         self._engine_factory = engine_factory
         self._limit = limit
         self._sessions: dict[str, BuildSession] = {}
+        self._registry_lock = threading.RLock()
+        self._import_lock = threading.Lock()
+        self._foreground: WeakValueDictionary[str, threading.RLock] = (
+            WeakValueDictionary()
+        )
 
     def names(self) -> list[str]:
-        return sorted(self._sessions)
+        with self._registry_lock:
+            return sorted(self._sessions)
+
+    @contextmanager
+    def foreground(self, name: str) -> Iterator[None]:
+        """Protect a named build for the full duration of a foreground tool call."""
+        with self._registry_lock:
+            lock = self._foreground.get(name)
+            if lock is None:
+                lock = threading.RLock()
+                self._foreground[name] = lock
+        with lock:
+            yield
+
+    def _check_capacity(self, name: str) -> None:
+        if name not in self._sessions and len(self._sessions) >= self._limit:
+            raise ToolError(
+                f"at most {self._limit} builds are kept at a time ({self.names()}); "
+                "discard one with discard_build or reuse its name"
+            )
+
+    @contextmanager
+    def importing(self, name: str) -> Iterator[BuildSession]:
+        """Publish a replacement only after PoB loading, core detection and the overview succeed."""
+        with self._import_lock:
+            with self._registry_lock:
+                self._check_capacity(name)
+                previous = self._sessions.get(name)
+                if previous is not None:
+                    previous.require_idle()
+            candidate = BuildSession(name, self._engine_factory())
+            try:
+                yield candidate
+                with self._registry_lock:
+                    self._check_capacity(name)
+                    self._sessions[name] = candidate
+            except BaseException:
+                candidate.engine.close()
+                raise
+            if previous is not None:
+                previous.engine.close()
 
     def get(self, name: str) -> BuildSession:
-        session = self._sessions.get(name)
-        if session is None:
-            existing = self.names() or "none yet"
-            raise ToolError(
-                f"there is no build named '{name}' (builds: {existing}); create it with start_build"
-            )
-        if session.engine.closed:
-            del self._sessions[name]
-            raise ToolError(
-                f"the engine of build '{name}' has stopped and the build is lost; start it again"
-            )
-        return session
+        with self._registry_lock:
+            session = self._sessions.get(name)
+            if session is None:
+                existing = self.names() or "none yet"
+                raise ToolError(
+                    f"there is no build named '{name}' (builds: {existing}); create it with start_build or load_build"
+                )
+            if session.engine.closed:
+                del self._sessions[name]
+                raise ToolError(
+                    f"the engine of build '{name}' has stopped and the build is lost; start it again"
+                )
+            return session
 
     def open(self, name: str) -> BuildSession:
         """A session for a build that is about to be started from scratch."""
-        existing = self._sessions.get(name)
-        if existing is not None and not existing.engine.closed:
-            existing.require_idle()
-            fresh = BuildSession(name, existing.engine)
-        else:
-            if len(self._sessions) >= self._limit and name not in self._sessions:
-                raise ToolError(
-                    f"at most {self._limit} builds are kept at a time ({self.names()}); "
-                    "discard one with discard_build or reuse its name"
-                )
-            fresh = BuildSession(name, self._engine_factory())
-        self._sessions[name] = fresh
-        return fresh
+        with self._registry_lock:
+            self._check_capacity(name)
+            existing = self._sessions.get(name)
+            if existing is not None and not existing.engine.closed:
+                existing.require_idle()
+                fresh = BuildSession(name, existing.engine)
+            else:
+                fresh = BuildSession(name, self._engine_factory())
+            self._sessions[name] = fresh
+            return fresh
 
     def discard(self, name: str) -> None:
-        session = self._sessions.pop(name, None)
+        with self._registry_lock:
+            session = self._sessions.pop(name, None)
         if session is None:
             raise ToolError(
                 f"there is no build named '{name}' (builds: {self.names()})"

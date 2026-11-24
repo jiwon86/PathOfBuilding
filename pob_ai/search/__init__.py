@@ -4,6 +4,15 @@ A search takes an :class:`~pob_ai.engine.Engine` holding a build and a :class:`G
 build in the engine. It only uses the engine's public API.
 """
 
+from .anoints import search_anoint
+from .clusters import (
+    ClusterSearchOptions,
+    ClusterSearchResult,
+    eligible_cluster_sockets,
+    search_clusters,
+)
+from ._sockets import main_link_limit, main_support_target, socket_space
+from .tree import refund_to_budget
 from .build import (
     PARTS,
     BuildSearchOptions,
@@ -15,6 +24,7 @@ from .build import (
 from .errors import SearchError
 from .gear import (
     EQUIPMENT_SLOTS,
+    WICKERMAN_SLOTS,
     FLASK_SLOTS,
     GearMove,
     GearSearchOptions,
@@ -30,6 +40,13 @@ from .jewels import (
     search_jewels,
 )
 from .rares import RareQuality
+from .skills import (
+    SkillPackageOptions,
+    SkillPackageResult,
+    best_life_reservation,
+    package_is_sustainable,
+    search_skills,
+)
 from .supports import (
     DELIVERY_TAGS,
     RejectedSupport,
@@ -47,11 +64,22 @@ from .tree import (
 )
 
 __all__ = [
+    "main_link_limit",
+    "main_support_target",
+    "socket_space",
+    "best_life_reservation",
+    "package_is_sustainable",
+    "refund_to_budget",
     "BuildSearchOptions",
     "BuildSearchResult",
     "BuildSeed",
+    "ClusterSearchOptions",
+    "ClusterSearchResult",
+    "eligible_cluster_sockets",
+    "search_clusters",
     "DELIVERY_TAGS",
     "EQUIPMENT_SLOTS",
+    "WICKERMAN_SLOTS",
     "FLASK_SLOTS",
     "GearMove",
     "GearSearchOptions",
@@ -68,6 +96,8 @@ __all__ = [
     "Requirement",
     "SearchError",
     "SearchRound",
+    "SkillPackageOptions",
+    "SkillPackageResult",
     "SupportMove",
     "SupportSearchOptions",
     "SupportSearchResult",
@@ -75,9 +105,11 @@ __all__ = [
     "TreeSearchOptions",
     "TreeSearchResult",
     "balanced_goal",
+    "search_anoint",
     "search_build",
     "search_gear",
     "search_jewels",
+    "search_skills",
     "search_supports",
     "search_tree",
 ]

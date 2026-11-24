@@ -1,7 +1,41 @@
 -- pob_ai engine bridge: picking values out of a PoB calculation output table.
 local support = require("pob_ai.support")
+local flasks = require("pob_ai.flasks")
 
 local M = { }
+local resistanceStats = { }
+for _, element in ipairs({ "Fire", "Cold", "Lightning" }) do
+	for suffix, field in pairs({ ResistMitigatesHits = "damageShiftTable", ResistMitigatesDots = "damageOverTimeShiftTable", EnemyResistEqualToYours = "enemy" }) do
+		resistanceStats[element .. suffix] = { element = element, field = field }
+	end
+end
+
+local function resistanceValue(actor, stat)
+	if stat.field == "enemy" then
+		return actor.modDB:Flag(nil, "Enemy"..stat.element.."ResistEqualToYours") and 1 or 0
+	end
+	if actor.modDB:Flag(nil, "SelfIgnore"..stat.element.."Resistance") then return 0 end
+	-- 전환 후 다른 원소나 물리 피해가 이 저항으로 들어오는 경우도 포함한다.
+	for _, destinations in pairs(actor[stat.field]) do
+		if destinations[stat.element] > 0 then return 1 end
+	end
+	return 0
+end
+local uptimeStats = { }
+for index = 1, 5 do
+	for stat, field in pairs({ MinUptime = "minUptime", AvgUptime = "avgUptime" }) do
+		uptimeStats["Flask" .. index .. stat] = { slot = index, field = field }
+	end
+end
+
+local function withUptime(selectStats, requested)
+	return function(output, env)
+		local chosen = selectStats(output, env)
+		local states = flasks.slots(env)
+		for name, stat in pairs(requested) do chosen[name] = states[stat.slot][stat.field] end
+		return chosen
+	end
+end
 
 local function resolve(output, name)
 	local value = output[name]
@@ -80,22 +114,29 @@ function M.selectors(param)
 		end
 	end
 	if param == "all" then
-		return all, all
+		return withUptime(all, uptimeStats), all, true
 	end
 	if type(param) ~= "table" then
 		support.fail("invalid_argument", "'stats' must be omitted, \"all\" or an array of output names")
 	end
+	local requested, resistance = { }, { }
 	for _, name in ipairs(param) do
 		if type(name) ~= "string" then
 			support.fail("invalid_argument", "'stats' entries must be strings")
 		end
+		requested[name] = uptimeStats[name]
+		resistance[name] = resistanceStats[name]
 	end
-	return function(output)
-		return pick(output, param)
-	end, function()
+	local function selectNamed(output, env)
+		local chosen = pick(output, param)
+		for name, stat in pairs(resistance) do chosen[name] = resistanceValue(env.player, stat) end
+		return chosen
+	end
+	local needsUptime = next(requested) ~= nil
+	return needsUptime and withUptime(selectNamed, requested) or selectNamed, function()
 		-- Explicit names address minion values through "Minion.<name>".
 		return nil
-	end
+	end, needsUptime, next(resistance) ~= nil
 end
 
 return M

@@ -15,14 +15,15 @@ jewel that ends up in a socket the tree took is searched again by the next round
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from pob_ai.engine import Engine
 
-from .gear import GearSearchOptions, GearSearchResult, search_gear
+from .gear import GearMove, GearSearchOptions, GearSearchResult, search_gear
+from ._uniques import unique_choices
 from .goal import Goal
-from .rares import RareQuality, best_bases, compose_rare
+from .rares import RareQuality, best_bases, compose_rares
 
 #: The kinds of item slot a jewel goes into: a socket of the tree, an abyssal socket of an item.
 JEWEL_KINDS = ("jewel", "abyssal")
@@ -50,6 +51,9 @@ class JewelSearchOptions:
     excluded_uniques: frozenset[str] = frozenset()
     locked: frozenset[str] = frozenset()
     stand_in: bool = True
+    slots: frozenset[str] | None = None
+    all_variants: bool = False
+    tree_jewels: bool = False
 
 
 @dataclass
@@ -96,10 +100,16 @@ def search_jewels(
             slot["kind"] not in JEWEL_KINDS
             or not slot["active"]
             or slot["name"] in options.locked
+            or (options.slots is not None and slot["name"] not in options.slots)
         ):
             continue
         item = slot.get("item") or {}
-        if item.get("changesPassiveTree"):
+        if item.get("changesPassiveTree") and not (
+            options.tree_jewels and item.get("physicalJewel")
+        ):
+            if options.tree_jewels:
+                left_alone.append(slot["name"])
+                continue
             if item.get("title") not in options.excluded_uniques:
                 left_alone.append(slot["name"])
                 continue
@@ -114,10 +124,14 @@ def search_jewels(
     )
     composed = (
         _compose(engine, goal, options.rares, options.bases, plain)
-        if options.rares is not None
+        if options.rares is not None and (sockets or options.stand_in)
         else _Composed()
     )
-    if sockets:
+    if options.tree_jewels and sockets:
+        result = _physical_search(
+            engine, goal, options, searched_slots, composed, progress
+        )
+    elif sockets:
         searched = search_gear(
             engine,
             goal,
@@ -128,6 +142,7 @@ def search_jewels(
                 allow_unsupported=options.allow_unsupported,
                 rounds=options.rounds,
                 excluded_uniques=options.excluded_uniques,
+                all_variants=options.all_variants,
                 candidates=tuple({"craft": craft} for craft in composed.crafts),
             ),
             progress,
@@ -146,6 +161,114 @@ def search_jewels(
         result.socket_jewel = composed.stand_in
     result.composed = list(composed.bases)
     result.left_alone = left_alone
+    return result
+
+
+def _physical_search(
+    engine: Engine,
+    goal: Goal,
+    options: JewelSearchOptions,
+    sockets: list[dict[str, Any]],
+    composed: _Composed,
+    progress: Callable[[str], None] | None,
+) -> JewelSearchResult:
+    summary = engine.summary()
+    initial = engine.evaluate(goal.stats)
+    result = JewelSearchResult(fitness_before=goal.fitness(initial["stats"]))
+    skipped: set[str] = set()
+    regular = GearSearchOptions(
+        rares=None,
+        uniques=options.uniques,
+        allow_unsupported=options.allow_unsupported,
+        excluded_uniques=options.excluded_uniques,
+        candidates=tuple({"craft": c} for c in composed.crafts),
+        all_variants=options.all_variants,
+        physical_jewels_separately=True,
+        rounds=1,
+    )
+    original = engine.save_xml()
+    try:
+        for _ in range(options.rounds):
+            moves_before = len(result.moves)
+            for socket in sockets:
+                slot = socket["name"]
+                start = engine.save_xml()
+                baseline = engine.evaluate(goal.stats)
+                best = goal.fitness(baseline["stats"])
+                winner = start
+                move = None
+                worn = engine.get_item(slot).get("item", {})
+                ruled_out = worn.get("title") in options.excluded_uniques
+                if ruled_out:
+                    removal = engine.unequip(slot)
+                    if removal["deallocated"] or removal["displaced"]:
+                        engine.load_xml(start, summary["name"])
+                        continue
+                    result.ruled_out.append((slot, worn["title"]))
+                    start = winner = engine.save_xml()
+                    baseline = engine.evaluate(goal.stats)
+                    best = goal.fitness(baseline["stats"])
+                can_trial = True
+                if worn.get("physicalJewel") and not ruled_out:
+                    removed = engine.unequip(slot)
+                    can_trial = not removed["deallocated"] and not removed["displaced"]
+                if can_trial:
+                    ordinary = search_gear(
+                        engine, goal, replace(regular, slots=(slot,))
+                    )
+                    skipped.update(ordinary.skipped_unsupported)
+                    after = engine.evaluate(goal.stats)
+                    if (
+                        ordinary.moves
+                        and ordinary.fitness > best + abs(best) * _MIN_RELATIVE_GAIN
+                        and not set(after["warnings"]).difference(baseline["warnings"])
+                        and baseline["mainSkill"] == after["mainSkill"]
+                    ):
+                        move = ordinary.moves[-1]
+                        best, winner = ordinary.fitness, engine.save_xml()
+                engine.load_xml(start, summary["name"])
+                if options.uniques and socket["kind"] == "jewel":
+                    for c in unique_choices(
+                        engine,
+                        slot,
+                        summary["level"],
+                        summary["className"],
+                        options.excluded_uniques,
+                        options.allow_unsupported,
+                        skipped,
+                        physical=True,
+                        variants=options.all_variants,
+                    ):
+                        changed = engine.equip(slot, **c.spec)
+                        if not changed["displaced"] and not changed["deallocated"]:
+                            evaluation = engine.evaluate(goal.stats)
+                            value = goal.fitness(evaluation["stats"])
+                            if (
+                                value > best + abs(best) * _MIN_RELATIVE_GAIN
+                                and evaluation["mainSkill"] == baseline["mainSkill"]
+                                and not set(evaluation["warnings"]).difference(
+                                    baseline["warnings"]
+                                )
+                            ):
+                                best, winner = value, engine.save_xml()
+                                move = GearMove(slot, c.name, c.spec, value)
+                        engine.load_xml(start, summary["name"])
+                if move:
+                    engine.load_xml(winner, summary["name"])
+                    result.moves.append(move)
+                    if progress:
+                        progress(f"{slot}: {move.name}, fitness {best:.4g}")
+            if len(result.moves) == moves_before:
+                break
+    except BaseException:
+        if not engine.closed:
+            engine.load_xml(original, summary["name"])
+        raise
+    final = engine.evaluate(goal.stats)
+    result.fitness = goal.fitness(final["stats"])
+    result.shortfalls = goal.shortfalls(final["stats"])
+    result.warnings = final["warnings"]
+    result.skipped_unsupported = sorted(skipped)
     return result
 
 
@@ -176,10 +299,8 @@ def _compose(
     else:
         return _Composed()
     level = engine.summary()["level"]
-    rares = [
-        compose_rare(engine, goal, slot, base, level, quality, around)
-        for base in best_bases(engine, goal, slot, level, bases, _NOT_COMPOSED, around)
-    ]
+    leaders = best_bases(engine, goal, slot, level, bases, _NOT_COMPOSED, around)
+    rares = compose_rares(engine, goal, slot, leaders, level, quality, around)
     # Best first; the bases came best first with ties by name, and a stable sort keeps that.
     rares.sort(key=lambda rare: -rare.fitness)
     crafts = [rare.craft for rare in rares]
@@ -187,7 +308,9 @@ def _compose(
     if not reachable or not rares:
         return _Composed(crafts, names)
     without = goal.fitness(
-        engine.what_if([around], stats=goal.stats)["results"][0]["stats"]
+        engine.what_if([around], stats=goal.stats, full_dps="FullDPS" in goal.stats)[
+            "results"
+        ][0]["stats"]
     )
     best = rares[0]
     if not best.fitness > without + abs(without) * _MIN_RELATIVE_GAIN:

@@ -18,26 +18,23 @@ from .toolbox import ToolError
 GOAL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
-        "What the search maximises and what the build has to meet. Omitted fields keep the balanced "
-        "default: CombinedDPS x TotalEHP^0.5 with capped elemental resistances, attributes for gems "
-        "and items, mana and energy shield for one use of the skill, and regeneration and leech "
-        "that cover the skill's cost per second in mana, life and energy shield, after what the "
-        "build does to itself (Righteous Fire, say)."
+        "Default: CombinedDPS × TotalEHP^0.5, capped elemental resists, usable gear/gems and "
+        "sustainable skills. Imported builds preserve maximum hits for converted elements."
     ),
     "additionalProperties": False,
     "properties": {
         "defence_weight": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "Exponent of the defence stat; 0.5 by default, higher for a sturdier build.",
+            "description": "Defence exponent. Default 0.5.",
         },
         "offence": {
             "type": "string",
-            "description": "Stat that measures damage. Default CombinedDPS.",
+            "default": "CombinedDPS",
         },
         "defence": {
             "type": "string",
-            "description": "Stat that measures survival. Default TotalEHP.",
+            "default": "TotalEHP",
         },
         "maximize": {
             "type": "object",
@@ -47,29 +44,21 @@ GOAL_SCHEMA: dict[str, Any] = {
         },
         "require": {
             "type": "array",
-            "description": (
-                "Further requirements, or new values for the default ones (same stat). A shortfall "
-                "halves fitness for every `tolerance` the stat is short."
-            ),
+            "description": "Add or replace a requirement. Each tolerance below minimum halves fitness.",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["stat", "min"],
                 "properties": {
                     "stat": {
-                        "description": "A stat, or several that count together.",
-                        "anyOf": [
-                            {"type": "string"},
-                            {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "minItems": 1,
-                            },
-                        ],
+                        "description": "Stat or sum of stats.",
+                        "type": ["string", "array"],
+                        "items": {"type": "string"},
+                        "minItems": 1,
                     },
                     "min": {
-                        "description": "A number, or the name of a stat to reach.",
-                        "anyOf": [{"type": "number"}, {"type": "string"}],
+                        "description": "Number or stat name.",
+                        "type": ["number", "string"],
                     },
                     "tolerance": {"type": "number", "exclusiveMinimum": 0},
                 },
@@ -77,53 +66,55 @@ GOAL_SCHEMA: dict[str, Any] = {
         },
         "without": {
             "type": "array",
-            "description": (
-                "Default requirements that do not apply to this build, by their label "
-                "(as search_status and build_report list them)."
-            ),
+            "description": "Drop default requirements by their search_status labels.",
             "items": {"type": "string"},
         },
     },
 }
 
 
-def goal_from_spec(spec: Mapping[str, Any] | None) -> Goal:
+def goal_from_spec(
+    spec: Mapping[str, Any] | None, *, default: Goal | None = None
+) -> Goal:
     """The goal a spec describes. Raises ``ToolError`` for a spec that cannot be meant."""
     spec = spec or {}
     base = balanced_goal(
-        offence=spec.get("offence", "CombinedDPS"),
+        offence=spec.get(
+            "offence", next(iter(default.maximize)) if default else "CombinedDPS"
+        ),
         defence=spec.get("defence", "TotalEHP"),
         defence_weight=spec.get("defence_weight", 0.5),
     )
-    requirements = {requirement.label: requirement for requirement in base.requirements}
+    requirements = {r.label: r for r in (default or base).requirements}
 
     dropped = list(spec.get("without", ()))
+    if default is not None:
+        # Old saved goal specs may omit the conventional cap by its original label.
+        for element in ("Fire", "Cold", "Lightning"):
+            original, current = element + "Resist", element + "MaximumHitTaken"
+            if (
+                original not in requirements
+                and original in dropped
+                and current in requirements
+            ):
+                dropped = [current if label == original else label for label in dropped]
     unknown = [label for label in dropped if label not in requirements]
     if unknown:
         raise ToolError(
             f"goal.without names requirements the default goal does not have: {unknown}; "
             f"it has {sorted(requirements)}"
         )
-    for label in dropped:
+    for label in dict.fromkeys(dropped):
         del requirements[label]
 
     for entry in spec.get("require", ()):
-        stat = entry["stat"]
-        minimum = entry["min"]
-        default_tolerance = (
-            10.0 if isinstance(minimum, str) else max(abs(minimum) * 0.1, 1.0)
-        )
-        requirement = Requirement(
-            stat if isinstance(stat, str) else tuple(stat),
-            minimum,
-            entry.get("tolerance", default_tolerance),
-        )
-        default = requirements.get(requirement.label)
-        if default is not None:
+        requirement = Requirement.from_spec(entry)
+        existing = requirements.get(requirement.label)
+        if existing is not None:
             # A new value for a default requirement keeps how that requirement is judged (the
             # one on life sustain also counts what the build does to itself).
             requirement = replace(
-                default,
+                existing,
                 minimum=requirement.minimum,
                 tolerance=requirement.tolerance,
             )

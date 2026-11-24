@@ -3,6 +3,16 @@ local support = require("pob_ai.support")
 
 local M = { }
 
+-- 영구 설정과 가상 케이스 모두 PoB가 한 줄 전체를 해석할 수 있는지 확인한다.
+function M.customLine(line)
+	local text = StripEscapes(line):match("^%s*(.-)%s*$")
+	if text == "" or line:find("[\r\n]") then
+		return text, false
+	end
+	local mods, extra = modLib.parseMod(text)
+	return text, mods and not extra
+end
+
 local NUMERIC = { count = true, integer = true, countAllowZero = true, float = true }
 local WHOLE = { count = true, integer = true, countAllowZero = true }
 
