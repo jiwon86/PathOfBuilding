@@ -5,6 +5,7 @@ build in the engine. It only uses the engine's public API.
 """
 
 from .anoints import search_anoint
+from ._basis import combat_fitness
 from .clusters import (
     ClusterSearchOptions,
     ClusterSearchResult,
@@ -22,6 +23,7 @@ from .build import (
     search_build,
 )
 from .errors import SearchError
+from .budget import PriceSource, Purchase, check_prices
 from .gear import (
     EQUIPMENT_SLOTS,
     WICKERMAN_SLOTS,
@@ -32,7 +34,7 @@ from .gear import (
     RejectedItem,
     search_gear,
 )
-from .goal import Goal, Requirement, balanced_goal
+from .goal import STACKING_STATS, Goal, Requirement, balanced_goal
 from .jewels import (
     JEWEL_KINDS,
     JewelSearchOptions,
@@ -46,6 +48,7 @@ from .skills import (
     best_life_reservation,
     package_is_sustainable,
     search_skills,
+    sustained_full_dps,
 )
 from .supports import (
     DELIVERY_TAGS,
@@ -64,6 +67,11 @@ from .tree import (
 )
 
 __all__ = [
+    "PriceSource",
+    "Purchase",
+    "check_prices",
+    "STACKING_STATS",
+    "combat_fitness",
     "main_link_limit",
     "main_support_target",
     "socket_space",
@@ -110,6 +118,7 @@ __all__ = [
     "search_gear",
     "search_jewels",
     "search_skills",
+    "sustained_full_dps",
     "search_supports",
     "search_tree",
 ]

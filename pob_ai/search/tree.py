@@ -15,6 +15,7 @@ from typing import Any
 from pob_ai.engine import Engine
 
 from .errors import SearchError
+from .budget import AcquisitionBudget
 from .goal import Goal
 from .warnings import introduced
 
@@ -56,6 +57,8 @@ class TreeSearchOptions:
     socket_jewel: Mapping[str, Any] | None = None
     locked_sockets: frozenset[str] = frozenset()
     bloodline_points: int | None = None
+    search_bloodline: bool = False
+    market: AcquisitionBudget | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -189,6 +192,8 @@ class _TreeSearch:
         self._give_back_excluded()
         # Passives that do nothing for the goal are handed back first, so their points can be spent.
         self._trim()
+        if self.options.search_bloodline:
+            self._compare_bloodlines()
         self._grow()
         self._refine()
         while self._trim():
@@ -215,6 +220,51 @@ class _TreeSearch:
             "ascendancy": points["ascendancyAvailable"] - points["ascendancyUsed"],
             "secondaryAscendancy": secondary - points["secondaryAscendancyUsed"],
         }
+
+    def _compare_bloodlines(self) -> None:
+        summary = self.engine.summary()
+        current = summary["secondaryAscendClassName"]
+        left = self._points_left()
+        if self.options.bloodline_points == 0 or (
+            min(left["ascendancy"], left["secondaryAscendancy"]) <= 0
+            and not summary["points"]["secondaryAscendancyUsed"]
+        ):
+            return
+        # PoB가 현재 트리에서 레거시 전직을 제외한다. 같은 전직 예산으로 주 전직만 쓴 경우도 비교한다.
+        classes = self.engine.classes()["secondaryAscendancies"]
+        candidates = [current, *(c["name"] for c in classes if c["name"] != current)]
+        if len(candidates) == 1:
+            return
+        original = self.engine.save_xml()
+        best_xml, best_score, best_moves = original, self.fitness, []
+        taken = {n["id"] for n in self.engine.nodes(allocated=True)}
+        protected = self.locked & taken
+        try:
+            for index, name in enumerate(candidates):
+                if index:
+                    self.engine.load_xml(original, summary["name"])
+                    self.engine.set_class(
+                        summary["className"], summary["ascendClassName"], name
+                    )
+                    if not protected.issubset(
+                        n["id"] for n in self.engine.nodes(allocated=True)
+                    ):
+                        continue
+                trial = _TreeSearch(self.engine, self.goal, self.options)
+                trial._grow(ascendancies_only=True)
+                actual = self.engine.evaluate(self.goal.stats)
+                value = self.goal.fitness(actual["stats"])
+                if self._improves(value, best_score) and set(
+                    actual["warnings"]
+                ).issubset(self.warnings):
+                    best_xml, best_score = self.engine.save_xml(), value
+                    best_moves = trial.result.moves
+        except BaseException:
+            self.engine.load_xml(original, summary["name"])
+            raise
+        self.engine.load_xml(best_xml, summary["name"])
+        self.fitness = best_score
+        self.result.moves.extend(best_moves)
 
     def _sockets_that_shape_the_tree(self) -> set[int]:
         """Sockets whose jewel alters the tree: giving them up cannot be judged without doing it."""
@@ -295,29 +345,40 @@ class _TreeSearch:
     # Growing
     # ------------------------------------------------------------------------------------------
 
-    def _grow(self, forbidden: frozenset[int] = frozenset()) -> None:
+    def _grow(
+        self,
+        forbidden: frozenset[int] = frozenset(),
+        *,
+        ascendancies_only: bool = False,
+    ) -> None:
         """Take the best addition per point until nothing affordable improves the build."""
         while True:
-            choice = self._best_addition(forbidden)
+            choice = self._best_addition(forbidden, ascendancies_only)
             if choice is None:
                 return
             self._commit(*choice)
 
     def _best_addition(
-        self, forbidden: frozenset[int]
+        self, forbidden: frozenset[int], ascendancies_only: bool = False
     ) -> tuple[_Addition, float] | None:
         left = self._points_left()
+        if ascendancies_only:
+            left["passive"] = 0
         furthest = max(1, max(left.values()))
         reach = min(self.options.horizon, furthest)
         while True:
-            choice = self._best_within(reach, left, forbidden)
+            choice = self._best_within(reach, left, forbidden, ascendancies_only)
             if choice is not None or reach >= furthest:
                 return choice
             # Nothing nearby helps, but points are left: what does may lie further out.
             reach = min(reach * 2, furthest)
 
     def _best_within(
-        self, reach: int, left: dict[str, int], forbidden: frozenset[int]
+        self,
+        reach: int,
+        left: dict[str, int],
+        forbidden: frozenset[int],
+        ascendancies_only: bool = False,
     ) -> tuple[_Addition, float] | None:
         allocated = self.engine.nodes(allocated=True)
         taken_effects = {
@@ -333,7 +394,8 @@ class _TreeSearch:
             for node in self.engine.nodes(
                 allocated=False, max_path_dist=reach, paths=bool(excluded)
             )
-            if node["id"] not in forbidden
+            if (not ascendancies_only or node.get("ascendancy"))
+            and node["id"] not in forbidden
             and not excluded.intersection(node.get("path", ()))
             for addition in self._additions_for(
                 node, left, taken_effects, chosen_options
@@ -431,7 +493,12 @@ class _TreeSearch:
                 return []
             return [_Addition(node["id"], node["name"], price, case)]
         jewel = self.options.socket_jewel
-        if jewel is None or slot in self.options.locked_sockets:
+        if (
+            jewel is None
+            or slot in self.options.locked_sockets
+            or self.options.market
+            and not self.options.market.item(slot, jewel)
+        ):
             # No stand-in, or a socket the caller keeps empty.
             return []
         return [

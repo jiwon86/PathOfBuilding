@@ -407,7 +407,7 @@ def sweep_ascendancies(
                         "variant exceeds the shared bloodline point budget"
                     )
                 entry.scout = measure(worker, entry, individual, _quick(full), "scout")
-                return full
+                return replace(full, stack_stats={})
             except fail as error:
                 entry.error = f"scout: {error}"
                 return None

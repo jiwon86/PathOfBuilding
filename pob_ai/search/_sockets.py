@@ -76,6 +76,23 @@ def socket_space(
     return free, shortfall
 
 
+def reserve_link(
+    slots: list[dict[str, Any]], groups: list[dict[str, Any]], slot: str, size: int
+) -> tuple[dict[str, int], int]:
+    """독립 피해 그룹의 물리 링크 하나를 전용으로 두고 나머지 그룹을 배치한다."""
+    remaining = []
+    for row in slots:
+        if row["name"] == slot:
+            item = row.get("item") or {}
+            sizes = list(item.get("socketLinks", ()))
+            if not row["active"] or size not in sizes:
+                return {}, size
+            sizes.remove(size)
+            row = {**row, "item": {**item, "socketLinks": sizes}}
+        remaining.append(row)
+    return socket_space(remaining, groups)
+
+
 def main_support_target(skills: dict[str, Any]) -> tuple[int, str | None]:
     """주 스킬을 보조할 편집 가능 그룹 번호와 새 그룹에 필요한 장비 슬롯."""
     groups, index = skills["groups"], skills["mainSocketGroup"]

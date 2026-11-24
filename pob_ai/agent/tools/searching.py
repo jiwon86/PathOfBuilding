@@ -7,6 +7,7 @@ from dataclasses import asdict, replace
 
 from pob_ai.discover import Idea, SynergyOptions, synthesize_synergies
 from pob_ai.improve import default_improve_goal
+from pob_ai.ladder import PriceTable
 from pob_ai.search import (
     EQUIPMENT_SLOTS,
     WICKERMAN_SLOTS,
@@ -46,10 +47,20 @@ _EXAMPLES = 8
 # The rarities PoB gives uniques (relics are uniques in another frame).
 _UNIQUE_RARITIES = ("UNIQUE", "RELIC")
 
+_PRICE_PROPERTIES = {
+    "prices": {
+        "type": "string",
+        "minLength": 1,
+        "description": "League price snapshot path.",
+    },
+    "max_divines": {"type": "number", "minimum": 0},
+    "max_item_divines": {"type": "number", "minimum": 0},
+}
+
 _SEARCH_PROPERTIES: dict[str, Any] = {
     "endgame": {
         "type": "boolean",
-        "description": "Use endgame crafts, variants, jewels, clusters and sustained flasks.",
+        "description": "Top crafts, bloodlines, Mageblood flasks and FullDPS totems.",
     },
     "build": BUILD_PROPERTY,
     "clusters": {
@@ -166,6 +177,9 @@ def _options(
     pinned = session.pinned_slots
     kept = _kept_slots(pinned, session.engine.item_slots())
     return BuildSearchOptions(
+        prices=PriceTable.load(arguments["prices"]) if "prices" in arguments else None,
+        max_divines=arguments.get("max_divines"),
+        max_item_divines=arguments.get("max_item_divines"),
         honest=arguments.get("honest", True),
         pinned_flasks=frozenset(session.pinned_slots),
         tree=TreeSearchOptions(
@@ -238,8 +252,16 @@ def summarise(result: BuildSearchResult) -> dict[str, Any]:
     for number, search_round in enumerate(result.rounds, 1):
         described: dict[str, Any] = {}
         if search_round.skill_package is not None:
+            if search_round.skill_package.sustained_full_dps is not None:
+                described["sustainedFullDPS"] = (
+                    search_round.skill_package.sustained_full_dps
+                )
             skills_added.extend(
-                {"round": number, **asdict(m)} for m in search_round.skill_package.moves
+                {
+                    "round": number,
+                    **{k: v for k, v in asdict(m).items() if v is not None},
+                }
+                for m in search_round.skill_package.moves
             )
         if search_round.supports is not None:
             described["supports"] = {
@@ -282,6 +304,14 @@ def summarise(result: BuildSearchResult) -> dict[str, Any]:
         rounds.append(described)
 
     summary: dict[str, Any] = {
+        **(
+            {
+                "spent_divines": result.spent_divines,
+                "purchases": [asdict(p) for p in result.purchases],
+            }
+            if result.spent_divines is not None
+            else {}
+        ),
         "honest": result.honest,
         "fitness": {"before": result.fitness_before, "after": result.fitness},
         "rounds": rounds,
@@ -365,6 +395,7 @@ def tools(context: Context) -> list[Tool]:
                     "archetype": spec,
                     "goal": {
                         "maximize": dict(goal.maximize),
+                        "max_hit_weight": goal.max_hit_weight,
                         "without": missing,
                         "require": require,
                     },
@@ -565,10 +596,9 @@ def tools(context: Context) -> list[Tool]:
         Tool(
             name="synthesize_synergies",
             description=(
-                "Find combinations on a loaded build from PoB modifier dependencies. Measures each piece and "
-                "the full combination on the same boss-combat seed, checks socket and resource feasibility, "
-                "and ranks the gain beyond the sum of positive individual gains. Use the returned archetype "
-                "and goal with run_portfolio, alongside a named seed or another hypothesis."
+                "Find combinations from PoB modifier dependencies. Stacking probes develop a common passive "
+                "tree for the bundle and its individual pieces. Ranks feasible super-additive combinations "
+                "by the requested combat goal. Replay the archetype and goal with run_portfolio."
             ),
             input_schema=schema(
                 {
@@ -590,21 +620,17 @@ def tools(context: Context) -> list[Tool]:
                 "while the build is busy. Omitted goal and steering lists retain their session values. "
                 "Use [] to clear a list."
             ),
-            input_schema=schema(_SEARCH_PROPERTIES),
+            input_schema=schema({**_SEARCH_PROPERTIES, **_PRICE_PROPERTIES}),
             handler=start_search,
         ),
         Tool(
             name="try_idea",
             description=(
-                "Search the current build twice from the same starting point and with the same goal. "
-                "The first search uses the current skills and pins and may already have or choose an "
-                "item from the idea. The second equips the idea's "
-                "items and socket groups. An item explicitly "
-                "supplied for a pinned slot replaces it on the second build. On success that build "
-                "stays in the session with the idea's items pinned. The next trial starts there. "
-                "On failure the original is restored. "
-                "Poll search_status for both sets of stats, validation findings, the fraction lost "
-                "without each item line under neutral assumptions, and the paths of both PoB share codes."
+                "Compare two searches from the same build and goal. The baseline keeps current skills "
+                "and pins and may select the idea's items. The trial applies its groups and items, "
+                "replacing even explicit pins. Success keeps the trial with its items pinned; failure "
+                "restores the original. Poll search_status for both codes, stats, validation and "
+                "neutral item-line ablations."
             ),
             input_schema=compound_search_schema(
                 schema({**_SEARCH_PROPERTIES, "idea": IDEA_SCHEMA}, ["idea"])
@@ -650,7 +676,11 @@ def tools(context: Context) -> list[Tool]:
             description=(
                 "Upgrade within slot and refund budgets. Poll search_status for measured changes and both codes."
             ),
-            input_schema=schema({**_SEARCH_PROPERTIES, **UPGRADE_PROPERTIES}),
+            input_schema=compound_search_schema(
+                schema(
+                    {**_SEARCH_PROPERTIES, **UPGRADE_PROPERTIES, **_PRICE_PROPERTIES}
+                )
+            ),
             handler=lambda arguments: start_search(arguments, upgrade=True),
         ),
         Tool(

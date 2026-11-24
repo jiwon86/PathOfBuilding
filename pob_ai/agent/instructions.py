@@ -8,20 +8,19 @@ holds the text to that.
 from __future__ import annotations
 
 INSTRUCTIONS = """\
-Path of Building (Path of Exile 1) as tools. You design a character, the engine calculates it with \
-PoB's own code. load_build imports an existing share code or XML and pins core mechanics. \
-diagnose_build measures bottlenecks, equipment and passive branches. improve_build upgrades a loaded \
-character within a surgical, moderate or full budget. Poll search_status for actual changes and both codes.
+Design Path of Exile 1 characters using PoB calculations. load_build imports a code or XML and pins \
+core mechanics. diagnose_build measures bottlenecks. improve_build budgets slots and refunds. \
+Poll search_status for changes and both codes.
 
 Choose the class, ascendancy, main skill and delivery (self-cast, totem, trap, mine or trigger). \
 find_gems marks delivery supports with changesHowSkillIsUsed. Choose movement, guard and utility skills. \
 Pin core items with equip_item and keystones with allocate_passive. Set combat assumptions with set_config.
 
-search_build compares main-skill links, equipment, flasks, jewels and passive paths. It measures amulet \
-anoints, weapon pairs and rare bench crafts, plus Eldritch implicits from level 75. skill_package adds \
-reservation buffs, linked Arrogance and curses within socket and resource limits. Use compare to \
-preview a linked group. Set skill_package false to keep imported auxiliary groups. rare_tier sets crafting \
-quality. endgame searches amplified bases, variant jewels, clusters and Mageblood. Check prices separately.
+search_build compares links, equipment, flasks, jewels, passives, anoints, weapon pairs, bench crafts \
+and Eldritch implicits from level 75. skill_package fits buffs and curses to sockets and resources. \
+rare_tier sets craft quality. endgame adds amplified bases, variants, clusters, Mageblood enchants, \
+bloodlines and FullDPS totems. search_build and improve_build accept a league prices file, max_divines \
+and max_item_divines. Prices cover quoted uniques, gems and bases. Rare crafting costs are extra.
 
 How to work:
 - Before a class or skill is chosen, find_interactions with no arguments shows build directions \
@@ -34,11 +33,9 @@ It keeps the build made around the idea and exports both. Poll search_status for
 and the largest hit survived with life, energy shield and resistances. Check how the build shocks, \
 curses or sustains other bonuses. Check unmodelled lines and warnings. Single-target damage omits \
 clear speed from area, chaining and projectile spread.
-- When something is off, change what you decide (skills, pins, configuration, goal) and search \
-again, or test one change with compare. Requirements in the goal are how the search learns what \
-matters besides damage: a minimum life, chaos resistance, spell suppression. What a search picked \
-for a number that misleads, rule out by name (avoid_gems, avoid_uniques, avoid_passives); a \
-support you linked yourself stays with keep_gems. The build remembers these lists like its goal.
+- Use compare to test one change. Set goal floors for life, chaos resistance or spell suppression. \
+Exclude misleading choices with avoid_gems, avoid_uniques or avoid_passives. Preserve supports \
+with keep_gems. Goals and steering persist across searches.
 - Search defaults to post-hit defences. Permanent choices face requirements without temporary unpinned \
 flasks. Flask scoring also penalises deficits while active. Explicit settings and flask pins are respected. \
 honest=false uses the saved setup. Before finishing, validate_build and read its errors and cautions. \

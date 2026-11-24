@@ -19,6 +19,7 @@ from pob_ai.engine import Engine
 
 from ._sockets import main_link_limit, main_support_target
 from .errors import SearchError
+from .budget import AcquisitionBudget
 from .goal import Goal
 from .warnings import introduced
 
@@ -53,6 +54,7 @@ class SupportSearchOptions:
     excluded_tags: frozenset[str] = DELIVERY_TAGS
     kept: frozenset[str] = frozenset()
     excluded: frozenset[str] = frozenset()
+    market: AcquisitionBudget | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -246,6 +248,16 @@ class _SupportSearch:
         """
         for _ in range(_ATTEMPTS):
             names = self._linkable()
+            if market := self.options.market:
+                names = [
+                    n
+                    for n in names
+                    if market.gems(
+                        [{"name": n, "quality": self.options.quality}],
+                        None if self.new_slot else self.main,
+                        index,
+                    )
+                ]
             fitnesses = self._predict(
                 [
                     {"index": index, "name": name, "quality": self.options.quality}

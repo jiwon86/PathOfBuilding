@@ -17,6 +17,7 @@ from .collect import (
 )
 from .corpus import CORPUS_VARIABLE, Character, Corpus, default_corpus_dir
 from .errors import LadderError
+from .economy import PriceTable
 from .poeninja import CharacterRef, PoeNinja, parse_character_url
 
 __all__ = [
@@ -26,6 +27,7 @@ __all__ = [
     "Corpus",
     "LadderError",
     "PoeNinja",
+    "PriceTable",
     "add_character",
     "default_corpus_dir",
     "describe_again",

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from pob_ai.engine import Engine
+from pob_ai.ladder import PriceTable
 
 from .build import BuildSearchOptions, BuildSeed, search_build
 from .gear import FLASK_SLOTS, GearSearchOptions
@@ -50,6 +51,9 @@ def main(argv: list[str] | None = None) -> int:
         help="a skill gem to run next to it (repeatable)",
     )
     parser.add_argument("--level", type=int, default=90)
+    parser.add_argument("--prices", type=Path, help="poe.ninja league price snapshot")
+    parser.add_argument("--max-divines", type=float)
+    parser.add_argument("--max-item-divines", type=float)
     parser.add_argument(
         "--endgame",
         action="store_true",
@@ -99,6 +103,9 @@ def main(argv: list[str] | None = None) -> int:
     goal = balanced_goal(defence_weight=args.defence_weight)
     rares = RareQuality(tier=args.rare_tier)
     options = BuildSearchOptions(
+        prices=PriceTable.load(args.prices) if args.prices else None,
+        max_divines=args.max_divines,
+        max_item_divines=args.max_item_divines,
         honest=not args.as_configured,
         tree=TreeSearchOptions(),
         gear=GearSearchOptions(rares=rares),
@@ -137,6 +144,10 @@ def main(argv: list[str] | None = None) -> int:
         f"{summary['points']['used']}/{summary['points']['available']} passives"
     )
     print("links: " + " - ".join(links))
+    if result.spent_divines is not None:
+        print(f"Acquisitions: {result.spent_divines:g} divines")
+        for purchase in result.purchases:
+            print(f"  {purchase.slot}: {purchase.name} ({purchase.divines:g} divines)")
     for item in items:
         print("  " + item)
     for name in _SHOWN:

@@ -243,6 +243,14 @@ def _search(
     ][: options.max_sockets]
     if not sockets:
         return result
+    if tree.market:
+        sockets = [
+            s
+            for s in sockets
+            if tree.market.item(s["slot"], {"craft": {"base": "Large Cluster Jewel"}})
+        ]
+        if not sockets:
+            return result
     choices = _shortlist(engine, goal, options, summary["level"])
     result.candidates = len(choices)
     if not choices:
@@ -380,7 +388,9 @@ def _search(
             if (names or options.node_counts != (8,)) and jewel and targets:
                 target = min(targets, key=lambda n: (n["pathDist"], n["id"]))
                 inner = f"Jewel {target['id']}"
-                if not engine.get_item(inner).get("item"):
+                if not engine.get_item(inner).get("item") and (
+                    not tree.market or tree.market.item(inner, jewel)
+                ):
                     if not target["allocated"]:
                         engine.allocate(target["id"])
                     engine.equip(inner, **dict(jewel))

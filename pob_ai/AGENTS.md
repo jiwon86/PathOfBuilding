@@ -64,9 +64,8 @@ temporary unpinned flasks. The exported build keeps the caller's combat configur
 - Real characters are the yardstick. A rule about what a build has to have is tried on what people
   play before it is believed (`python -m pob_ai.ladder judge`), and a build made here is set next
   to real characters using its skill before it is called good.
-- From poe.ninja the project takes one character at a time by the route the site offers to Path of
-  Building, and nothing else (`ladder/AGENTS.md`). Its search answers browsers only and is not to
-  be worked around.
+- Character imports use the site's single-character Path of Building link. Market snapshots use
+  its public economy item overview. Preserve the site's browser-only character search boundary.
 - Every behaviour gets a test on the latest tree, and a test that guards a fix has to fail without it.
   Nothing is mocked: the tests drive the real engine, and the MCP server through a real client.
 - Lua files use tabs (repo `.editorconfig`); Python is formatted with `ruff format` defaults.

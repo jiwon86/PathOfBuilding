@@ -23,6 +23,7 @@ from pob_ai.engine import Engine
 from .gear import GearMove, GearSearchOptions, GearSearchResult, search_gear
 from ._uniques import unique_choices
 from .goal import Goal
+from .budget import AcquisitionBudget
 from .rares import RareQuality, best_bases, compose_rares
 
 #: The kinds of item slot a jewel goes into: a socket of the tree, an abyssal socket of an item.
@@ -54,6 +55,7 @@ class JewelSearchOptions:
     slots: frozenset[str] | None = None
     all_variants: bool = False
     tree_jewels: bool = False
+    market: AcquisitionBudget | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -123,7 +125,7 @@ def search_jewels(
         if not (slot.get("item") or {}).get("changesPassiveTree")
     )
     composed = (
-        _compose(engine, goal, options.rares, options.bases, plain)
+        _compose(engine, goal, options.rares, options.bases, plain, options.market)
         if options.rares is not None and (sockets or options.stand_in)
         else _Composed()
     )
@@ -144,6 +146,7 @@ def search_jewels(
                 excluded_uniques=options.excluded_uniques,
                 all_variants=options.all_variants,
                 candidates=tuple({"craft": craft} for craft in composed.crafts),
+                market=options.market,
             ),
             progress,
         )
@@ -184,6 +187,7 @@ def _physical_search(
         candidates=tuple({"craft": c} for c in composed.crafts),
         all_variants=options.all_variants,
         physical_jewels_separately=True,
+        market=options.market,
         rounds=1,
     )
     original = engine.save_xml()
@@ -239,6 +243,10 @@ def _physical_search(
                         physical=True,
                         variants=options.all_variants,
                     ):
+                        if options.market and not options.market.item(
+                            slot, c.spec, c.info
+                        ):
+                            continue
                         changed = engine.equip(slot, **c.spec)
                         if not changed["displaced"] and not changed["deallocated"]:
                             evaluation = engine.evaluate(goal.stats)
@@ -278,6 +286,7 @@ def _compose(
     quality: RareQuality,
     bases: int | None,
     sockets: tuple[str, ...],
+    market: AcquisitionBudget | None,
 ) -> _Composed:
     """Rares composed on every base for the nearest empty socket the build could take, with the
     path to it; for the first of ``sockets`` when there is no such socket."""
@@ -299,7 +308,9 @@ def _compose(
     else:
         return _Composed()
     level = engine.summary()["level"]
-    leaders = best_bases(engine, goal, slot, level, bases, _NOT_COMPOSED, around)
+    leaders = best_bases(
+        engine, goal, slot, level, bases, _NOT_COMPOSED, around, market=market
+    )
     rares = compose_rares(engine, goal, slot, leaders, level, quality, around)
     # Best first; the bases came best first with ties by name, and a stable sort keeps that.
     rares.sort(key=lambda rare: -rare.fitness)

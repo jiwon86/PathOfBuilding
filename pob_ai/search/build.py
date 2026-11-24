@@ -26,6 +26,7 @@ from ._basis import (
     without_temporary_flasks,
 )
 from .errors import SearchError
+from .budget import AcquisitionBudget, PriceSource, Purchase, check_prices
 from .clusters import ClusterSearchOptions, ClusterSearchResult, search_clusters
 from ._sockets import main_link_limit
 from ._mageblood import search_mageblood
@@ -44,7 +45,9 @@ from .skills import (
     SkillPackageOptions,
     SkillPackageResult,
     package_is_sustainable,
+    prepare_full_dps,
     search_skills,
+    sustained_full_dps,
 )
 from .supports import SupportSearchOptions, SupportSearchResult, search_supports
 from .tree import TreeSearchOptions, TreeSearchResult, search_tree
@@ -136,6 +139,13 @@ class BuildSearchOptions:
     skill_package: SkillPackageOptions | None = None
     clusters: ClusterSearchOptions | None = None
     endgame: bool = False
+    stack_stats: Mapping[str, float] = field(default_factory=dict)
+    prices: PriceSource | None = None
+    max_divines: float | None = None
+    max_item_divines: float | None = None
+
+    def __post_init__(self) -> None:
+        check_prices(self.prices, self.max_divines, self.max_item_divines)
 
     def with_power_search(
         self,
@@ -186,6 +196,7 @@ class BuildSearchOptions:
             self,
             gear=gear,
             endgame=endgame,
+            tree=replace(self.tree, search_bloodline=True) if endgame else self.tree,
             supports=replace(self.supports, exceptional=True)
             if endgame
             else self.supports,
@@ -209,7 +220,9 @@ class BuildSearchOptions:
             )
             if clusters
             else None,
-            skill_package=SkillPackageOptions(self.supports.excluded)
+            skill_package=SkillPackageOptions(
+                self.supports.excluded, secondary_damage=endgame
+            )
             if skill_package
             else None,
         )
@@ -249,6 +262,8 @@ class BuildSearchResult:
     #: flask slots too, stay as they are.
     shortfalls_without_flasks: dict[str, float] = field(default_factory=dict)
     honest: bool = False
+    spent_divines: float | None = None
+    purchases: list[Purchase] = field(default_factory=list)
 
 
 def search_build(
@@ -256,6 +271,8 @@ def search_build(
     goal: Goal,
     options: BuildSearchOptions | None = None,
     progress: Callable[[str], None] | None = None,
+    *,
+    existing_items_owned: bool = False,
 ) -> BuildSearchResult:
     """Choose supports, equipment, flasks, jewels and passives of the engine's build for ``goal``.
 
@@ -263,31 +280,87 @@ def search_build(
     what every search of every round achieved (those lines carry ``->``).
     """
     options = options or BuildSearchOptions()
+    if options.prices is not None:
+        market = AcquisitionBudget(
+            engine,
+            options.prices,
+            options.max_divines,
+            options.max_item_divines,
+            owned=existing_items_owned,
+        )
+        options = replace(
+            options,
+            gear=replace(options.gear, market=market),
+            flasks=replace(options.flasks, market=market),
+            jewels=replace(options.jewels, market=market),
+            supports=replace(options.supports, market=market),
+            tree=replace(options.tree, market=market),
+            skill_package=replace(options.skill_package, market=market)
+            if options.skill_package
+            else None,
+        )
+        original, name = engine.save_xml(), engine.summary()["name"]
+        try:
+            result = _run_search(engine, goal, options, progress)
+            result.spent_divines, result.purchases = market.receipt()
+            return result
+        except BaseException:
+            if not engine.closed:
+                engine.load_xml(original, name)
+            raise
+    return _run_search(engine, goal, options, progress)
+
+
+def _run_search(
+    engine: Engine,
+    goal: Goal,
+    options: BuildSearchOptions,
+    progress: Callable[[str], None] | None,
+) -> BuildSearchResult:
     unknown = [part for part in options.parts if part not in PARTS]
     if unknown or not options.parts:
         raise SearchError(f"a build search runs some of {PARTS}; got {options.parts}")
     report = progress or (lambda line: None)
     rounds: list[SearchRound] = []
     fixed_points = _FixedPoints(engine)
-    retain_skills = False
+    secondary = bool(
+        options.skill_package
+        and options.skill_package.secondary_damage
+        and "FullDPS" in goal.maximize
+    )
+    if secondary:
+        prepare_full_dps(engine)
+    retain_skills = secondary and bool(sustained_full_dps(engine))
     before_low_life = None
     with combat_configuration(engine, options.honest):
-        fitness_before = fitness = (
-            combat_fitness(engine, goal, options.pinned_flasks)
-            if options.honest
-            else goal.fitness(engine.evaluate(goal.stats)["stats"])
+        fitness_before = fitness = combat_fitness(
+            engine,
+            goal,
+            options.pinned_flasks,
+            honest=options.honest,
+            secondary_damage=secondary,
         )
         for number in range(1, options.rounds + 1):
             before = fitness
             checkpoint = (
                 (engine.save_xml(), engine.summary()["name"]) if retain_skills else None
             )
-            step = _search_round(engine, goal, options, number, report, fixed_points)
+            guide = goal.guided_by(options.stack_stats) if number == 1 else goal
+            step = _search_round(
+                engine,
+                guide,
+                options,
+                number,
+                report,
+                fixed_points if guide is goal else _FixedPoints(engine),
+            )
             if checkpoint:
                 with without_temporary_flasks(
                     engine, options.pinned_flasks, options.honest
                 ):
-                    sustainable = package_is_sustainable(engine, goal, before_low_life)
+                    sustainable = package_is_sustainable(
+                        engine, goal, before_low_life, secondary_damage=secondary
+                    )
                 if not sustainable:
                     engine.load_xml(*checkpoint)
                     report(
@@ -312,8 +385,14 @@ def search_build(
                 if part is not None
             ]
             fitness = (
-                combat_fitness(engine, goal, options.pinned_flasks)
-                if options.honest
+                combat_fitness(
+                    engine,
+                    goal,
+                    options.pinned_flasks,
+                    honest=options.honest,
+                    secondary_damage=secondary,
+                )
+                if options.honest or secondary or guide is not goal
                 else step.skill_package.fitness
                 if step.skill_package is not None
                 else step.clusters.fitness
@@ -322,7 +401,8 @@ def search_build(
             )
             # 제외 항목을 제거했으면 다른 파츠가 바뀐 장비와 젬을 볼 기회를 한 번 더 준다.
             if (
-                not any(part.ruled_out for part in parts)
+                guide is goal
+                and not any(part.ruled_out for part in parts)
                 and not fitness > before + abs(before) * _WORTHWHILE_GAIN
             ):
                 break
@@ -330,7 +410,9 @@ def search_build(
     evaluation = engine.evaluate(goal.stats)
     return BuildSearchResult(
         fitness_before=fitness_before,
-        fitness=fitness if options.honest else goal.fitness(evaluation["stats"]),
+        fitness=fitness
+        if options.honest or secondary
+        else goal.fitness(evaluation["stats"]),
         rounds=rounds,
         code=engine.export_code(),
         shortfalls=goal.shortfalls(evaluation["stats"]),

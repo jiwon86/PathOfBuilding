@@ -457,6 +457,17 @@ local function flaskApplicationLines(item)
 	return #lines > 0 and lines or nil
 end
 
+function M.leftFlaskCount(item)
+	if item.type ~= "Belt" then return end
+	for _, line in ipairs(item.explicitModLines) do
+		if item:CheckModLineVariant(line) and not line.disabled then
+			for _, mod in ipairs(line.modList or {}) do
+				if mod.name == "LeftActiveMagicUtilityFlasks" then return mod.value end
+			end
+		end
+	end
+end
+
 local function preventsChaosBypass(item)
 	if item.type ~= "Flask" then return end
 	for _, list in ipairs({ item.modList, item.buffModList }) do
@@ -507,11 +518,13 @@ function M.describe(item)
 		anointable = item.type == "Amulet" and editable or nil,
 		gemSockets = sockets,
 		largestLink = links,
+		utilityFlask = item.base.utility_flask or nil,
 		socketLinks = socketLinks,
 		preventsChaosBypass = preventsChaosBypass(item),
 		rarity = item.rarity,
 		grantedSkills = #granted > 0 and granted or nil,
 		flaskApplicationRules = flaskApplicationLines(item),
+		leftFlaskCount = M.leftFlaskCount(item),
 		variant = item.variantList and item.variantList[item.variant] or nil,
 		variants = variants,
 		altVariantSlots = altSlots,

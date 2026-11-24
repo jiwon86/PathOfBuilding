@@ -1,7 +1,7 @@
 """PoB의 현행 유니크 선택지를 장비와 주얼 탐색에 제공한다."""
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations, islice, product
 import re
 from typing import Any
@@ -14,6 +14,7 @@ class UniqueChoice:
     name: str
     spec: dict[str, Any]
     form: str | None
+    info: dict[str, Any] | None = None
 
 
 def _current(name: str) -> bool:
@@ -211,4 +212,4 @@ def unique_choices(
         if unmodelled and not allow_unsupported:
             skipped.add(choice.name)
             continue
-        yield choice
+        yield replace(choice, info=info)

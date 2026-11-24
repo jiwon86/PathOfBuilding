@@ -10,6 +10,7 @@ from pob_ai.validate import temporary_flask_slots
 from ._basis import combat_configuration
 from .gear import GearMove, GearSearchOptions, craft_name
 from .goal import Goal
+from .rares import permanent_flask_crafts
 
 
 @dataclass(frozen=True)
@@ -64,10 +65,9 @@ def search_mageblood(
             item.get("type") == "Tincture" and row.get("flaskActive")
         ):
             targets.append(name)
-        elif item.get("rarity") == "MAGIC" and item.get("type") == "Flask":
-            lines = engine.get_item(name)["item"]["raw"].casefold().splitlines()
-            if any(line.endswith("25% increased effect") for line in lines):
-                fixed[name] = item["baseName"]
+        elif item.get("rarity") == "MAGIC" and item.get("utilityFlask"):
+            # 핀으로 보존한 플라스크도 접두와 무관하게 실제 좌측 적용 한도를 쓴다.
+            fixed[name] = item["baseName"]
     if len(targets) + len(set(fixed.values())) < 4:
         return None
     with combat_configuration(engine, True, boss=True):
@@ -86,41 +86,31 @@ def search_mageblood(
                 if gear.kept_supports
                 else frozenset()
             )
-            left = "stat:LeftActiveMagicUtilityFlasks"
+            left = "base:LeftActiveMagicUtilityFlasks"
             change_belt = not wearing or engine.modifier_inputs([left])[left] < 4
             if change_belt:
                 if not editable:
+                    return None
+                if gear.market and not gear.market.item(
+                    "Belt", {"unique": "Mageblood", "unique_roll": 1.0}
+                ):
                     return None
                 changed = engine.equip("Belt", unique="Mageblood", unique_roll=1.0)
                 if changed["displaced"] or changed["deallocated"]:
                     return None
             ilvl = flasks.rares.item_level
-            bases = [
-                {"base": b["name"], "itemLevel": ilvl}
-                for b in engine.item_bases("Flask 1")
-                if b.get("utilityFlask") and b["requirements"].get("level", 0) <= level
-            ]
-            crafts = []
-            for base, pool in zip(bases, engine.affix_pools(bases)):
-                prefixes = [
-                    a
-                    for a in pool["affixes"]
-                    if a["type"] == "Prefix"
-                    and a["level"] <= ilvl
-                    and a["level"] * 4 // 5 <= level
-                    and "25% increased effect" in [s.casefold() for s in a["lines"]]
-                ]
-                if prefixes:
-                    mod = max(prefixes, key=lambda a: (a["level"], a["id"]))
-                    crafts.append(
-                        {**base, "prefixes": [{"mod": mod["id"], "range": 1.0}]}
-                    )
+            crafts = permanent_flask_crafts(engine, level, ilvl)
             used = set(fixed.values())
             selected: dict[str, dict[str, Any]] = {}
             for slot in targets:
                 if len(used) >= 4:
                     break
-                unused = [c for c in crafts if c["base"] not in used]
+                unused = [
+                    c
+                    for c in crafts
+                    if c["base"] not in used
+                    and (not flasks.market or flasks.market.item(slot, {"craft": c}))
+                ]
                 if not unused:
                     return None
                 craft = _best(engine, goal, slot, unused)

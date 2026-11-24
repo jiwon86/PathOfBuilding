@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from pob_ai.engine import Engine
+from .budget import AcquisitionBudget
 
 from .goal import Goal, Stats
 
@@ -56,6 +57,45 @@ class ComposedRare:
     fitness: float
 
 
+def permanent_flask_crafts(
+    engine: Engine, level: int, item_level: int
+) -> list[dict[str, Any]]:
+    """마법사의 피에 쓸 플라스크의 실제 접두 및 효과 증폭 인챈트를 함께 고른다."""
+    bases = [
+        {"base": b["name"], "itemLevel": item_level}
+        for b in engine.item_bases("Flask 1")
+        if b.get("utilityFlask") and b["requirements"].get("level", 0) <= level
+    ]
+    crafts = []
+    for base, pool in zip(bases, engine.affix_pools(bases), strict=True):
+        effect = next(
+            (
+                line
+                for line in pool.get("enchants", {}).get("ENKINDLING", ())
+                if line.partition("/")[0].casefold().endswith("% increased effect")
+            ),
+            None,
+        )
+        prefixes = [
+            a
+            for a in pool["affixes"]
+            if a["type"] == "Prefix"
+            and a["level"] <= item_level
+            and a["level"] * 4 // 5 <= level
+            and any(line.casefold() == "25% increased effect" for line in a["lines"])
+        ]
+        if effect and prefixes:
+            mod = max(prefixes, key=lambda a: (a["level"], a["id"]))
+            crafts.append(
+                {
+                    **base,
+                    "prefixes": [{"mod": mod["id"], "range": 1.0}],
+                    "enchant": {"orb": "ENKINDLING", "mod": effect, "range": 1.0},
+                }
+            )
+    return crafts
+
+
 def best_bases(
     engine: Engine,
     goal: Goal,
@@ -68,6 +108,7 @@ def best_bases(
     score: Callable[[Stats], float] | None = None,
     per_weapon_form: bool = False,
     scaling_bases: bool = False,
+    market: AcquisitionBudget | None = None,
 ) -> list[str]:
     """The ``count`` bases that, without any affix, serve the goal best in the slot; all of them
     for ``None``, best first. With ``scaling_bases``, include eligible bases whose implicit
@@ -77,6 +118,7 @@ def best_bases(
         for base in engine.item_bases(slot)
         if (base["requirements"].get("level") or 0) <= level
         and base.get("subType") not in excluded_subtypes
+        and (not market or market.item(slot, {"craft": {"base": base["name"]}}))
     }
     bases = list(entries)
     if not bases or count == 0:

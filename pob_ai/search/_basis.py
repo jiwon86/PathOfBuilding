@@ -7,6 +7,7 @@ from pob_ai.engine import Engine
 from pob_ai.validate import HONEST_COMBAT_CONFIG, temporary_flask_slots
 
 from .goal import Goal, Stats
+from .skills import sustained_full_dps
 
 
 @contextmanager
@@ -78,9 +79,31 @@ def flask_scorer(goal: Goal, off: Stats) -> Callable[[Stats], float]:
     return score
 
 
-def combat_fitness(engine: Engine, goal: Goal, pinned: Collection[str]) -> float:
+def combat_fitness(
+    engine: Engine,
+    goal: Goal,
+    pinned: Collection[str],
+    *,
+    honest: bool = True,
+    secondary_damage: bool = False,
+) -> float:
+    """현재 전투 설정에서 채점하고, 상시 회복과 토템 갱신에 필요한 조건을 반영한다."""
     active = engine.evaluate(goal.stats)["stats"]
-    if not goal.requirements:
-        return goal.objective(active)
-    off = flasks_off_stats(engine, goal, active, pinned)
+    total = (
+        sustained_full_dps(engine)
+        if secondary_damage and "FullDPS" in goal.maximize
+        else None
+    )
+    if total is not None:
+        active["FullDPS"] = total
+    if not honest or not goal.requirements:
+        return goal.fitness(active)
+    if total is not None and temporary_flask_slots(engine.item_slots(), pinned):
+        with without_temporary_flasks(engine, pinned, True):
+            off = engine.evaluate(goal.stats)["stats"]
+            measured = sustained_full_dps(engine)
+            if measured is not None:
+                off["FullDPS"] = measured
+    else:
+        off = flasks_off_stats(engine, goal, active, pinned)
     return flask_scorer(goal, off)(active)

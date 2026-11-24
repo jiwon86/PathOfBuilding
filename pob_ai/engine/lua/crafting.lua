@@ -237,9 +237,32 @@ local function eldritchFits(item, mod, kind)
 		and not (item.corrupted or item.mirrored) and item:GetModSpawnWeight(mod) > 0 and supported(mod)
 end
 
+local function flaskEnchants(item)
+	if item.rarity == "MAGIC" and item.type == "Flask" and item.base.tags.utility_flask then
+		return item.enchantments
+	end
+end
+
 local function enhancements(item, spec, entries)
 	local itemLevel = support.optional(spec, "itemLevel", "number", 100)
 	local changed = false
+	if spec.enchant then
+		local orb = support.required(spec.enchant, "orb", "string")
+		local mod = support.required(spec.enchant, "mod", "string")
+		local enchants = flaskEnchants(item)
+		local lines
+		for _, candidate in ipairs(enchants and enchants[orb] or { }) do
+			if candidate == mod then
+				-- PoB의 '/'는 한 인챈트에 속한 효과와 대가를 나눈다.
+				lines = { }
+				for line in candidate:gmatch("[^/]+") do table.insert(lines, line) end
+				break
+			end
+		end
+		if not lines then support.fail("invalid_item", "unavailable flask enchant " .. mod .. " on " .. item.baseName) end
+		addLines(item.enchantModLines, lines, spec.enchant, "crafted")
+		changed = true
+	end
 	if spec.bench then
 		local id = support.required(spec.bench, "mod", "string")
 		local mod = data.masterMods[tonumber(id)]
@@ -284,7 +307,7 @@ function M.create(spec)
 		end
 		item.itemLevel = itemLevel
 	end
-	for _, key in ipairs({ "bench", "exarch", "eater" }) do
+	for _, key in ipairs({ "bench", "exarch", "eater", "enchant" }) do
 		if spec[key] ~= nil and type(spec[key]) ~= "table" then
 			support.fail("invalid_argument", key .. " must be a modifier object")
 		end
@@ -378,6 +401,7 @@ function M.available(item, spec, bench, eldritchTier)
 		end
 	end
 	counts.affixes = affixes
+	if not spec.enchant then counts.enchants = flaskEnchants(item) end
 	if bench or eldritchTier then
 		local extra = support.array()
 		local function add(id, mod, kind)

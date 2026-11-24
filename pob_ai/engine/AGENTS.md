@@ -87,6 +87,9 @@ mode, because PoB applies that level one calculation late.
   from `affixes(eldritch_tier=...)`. `bench.mod` is a string index into the active PoB version's
   bench catalogue. Look up IDs on that version. Exported items store the actual modifier lines.
   The bridge checks the base, tier, item level and conflicting groups.
+- 마법 유틸리티 플라스크의 `affixes({"base": "Granite Flask"})["enchants"]`는 오브별 PoB 원문 목록이다.
+  크래프트의 `enchant`에 `orb` (`ENKINDLING` 또는 `INSTILLING`), 목록의 `mod`, 선택적 `range`(0~1)를 넣는다.
+  한 인챈트의 효과와 충전 제한은 함께 파싱되고 공유 코드에 저장된다.
 - A `gem` case at the next group index and gem index 1 adds a standalone group. `change_gem`
   commits the same operation. The what-if restores the original group list.
 

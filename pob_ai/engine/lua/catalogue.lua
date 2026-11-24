@@ -5,6 +5,7 @@ local classes = require("pob_ai.classes")
 local itemspec = require("pob_ai.itemspec")
 local passives = require("pob_ai.passives")
 local gems = require("pob_ai.gems")
+local crafting = require("pob_ai.crafting")
 
 local M = { }
 
@@ -40,7 +41,7 @@ local function describeMod(mod, effects, parents, inherited)
 			for _, name in ipairs(names) do
 				inputs[#inputs + 1] = {
 					key = fields[1] .. name, via = tag.type, actor = tag.actor,
-					negated = tag.neg, div = tag.div, threshold = tag.threshold,
+					negated = tag.neg, div = tag.div, percent = tag.percent, threshold = tag.threshold,
 					upper = tag.upper, list = tag[field .. "List"] and names or nil,
 				}
 			end
@@ -61,7 +62,9 @@ local function describeMod(mod, effects, parents, inherited)
 	if not hasChildren then
 		local scopes = support.array()
 		for _, flag in ipairs({ "Attack", "Spell", "Melee", "Projectile", "Area" }) do
-			if bit.band(mod.flags or 0, ModFlag[flag]) ~= 0 then scopes[#scopes + 1] = flag end
+			if bit.band(mod.flags or 0, ModFlag[flag]) ~= 0
+				or ((flag == "Attack" or flag == "Spell") and bit.band(mod.keywordFlags or 0, KeywordFlag[flag]) ~= 0)
+				or (flag == "Attack" and bit.band(mod.flags or 0, ModFlag.Weapon) ~= 0) then scopes[#scopes + 1] = flag end
 		end
 		effects[#effects + 1] = {
 			stat = effectKey(mod.name), type = mod.type, inputs = inputs,
@@ -104,17 +107,32 @@ end
 local function uniqueLines(item, keystones)
 	local lines = support.array()
 	local function collect(modLines, kind)
+		local selectedIndex = 0
 		for _, mod in ipairs(modLines or { }) do
 			local status = mod.disabled and "disabled" or (mod.extra or not mod.modList) and "unmodelled" or "parsed"
 			local line = evidence(mod.line, status, mod.modList)
 			line.modifierKind = kind
 			line.selected = item:CheckModLineVariant(mod) and true or false
+			if line.selected and kind == "explicit" then
+				selectedIndex = selectedIndex + 1
+				line.explicitIndex = selectedIndex
+			end
 			line.variants, line.unknownVariantIds = selectionNames(mod.variantList, item.variantList or { })
 			line.versions, line.unknownVersionIds = selectionNames(mod.versionList, item.versionList or { })
 			line.variantGroups = selectionNames(mod.variantGroupList)
 			lines[#lines + 1] = line
 			-- 주얼 옵션이 실제로 변환하는 키스톤의 파싱 결과를 같은 선택 조건으로 연결한다.
 			for _, parsed in ipairs(mod.modList or { }) do
+				-- PoB의 반경 변환은 수치 모드 대신 JewelFunc 콜백이다. 파싱된 변환 줄의
+				-- 방향만 기록한다. 실제 전환량은 해당 소켓에 장착한 계산에서 확인한다.
+				if status == "parsed" and parsed.name == "JewelFunc" and item.jewelRadiusIndex then
+					local from, to = mod.line:match("^(%a+) from Passives in Radius is Transformed to (%a+)$")
+					local attrs = { Strength = "Str", Intelligence = "Int", Dexterity = "Dex" }
+					if attrs[from] and attrs[to] then
+						line.effects[#line.effects + 1] = { stat = "stat:" .. attrs[to], type = "BASE",
+							inputs = support.array({ { key = "stat:" .. attrs[from], via = "RadiusConversion" } }) }
+					end
+				end
 				local val = parsed.name == "JewelData" and parsed.value
 				local owner = val and val.key == "conqueredBy" and val.value.conqueror
 				local node = owner and keystones[owner.type .. "_keystone_" .. owner.id]
@@ -160,7 +178,7 @@ function M.read()
 	for _, item in pairsSortByKey(launch.main.uniqueDB.list) do
 		local altSlots, altVariants = itemspec.altVariants(item)
 		sources[#sources + 1] = {
-			kind = "unique", name = item.title, itemType = item.type,
+			kind = "unique", name = item.title, itemType = item.type, weaponForm = crafting.weaponForm(item.base),
 			altVariantSlots = altSlots > 0 and altSlots or nil, altVariants = altSlots > 0 and altVariants or nil,
 			catalogueBase = item.baseName, lines = uniqueLines(item, keystones),
 		}
@@ -199,7 +217,25 @@ function M.read()
 			end
 		end
 	end
-	return { sources = sources, treeVersion = latestTreeVersion, pobVersion = launch.versionNumber }
+	-- 보조 젬도 PoB가 실제 레벨에서 만든 모드의 소비·공급 관계로 조사한다.
+	local supportScaling = { }
+	for _, gem in pairs(data.gems) do
+		local effect = gem.grantedEffect
+		if effect.support and not effect.hideFromGemList and not effect.unsupported then
+			local mods, scaled = new("ModList"):ModList(), support.array()
+			build.calcsTab.calcs.mergeSkillInstanceMods(nil, mods, { grantedEffect = effect, level = gem.naturalMaxLevel, quality = 0 })
+			for _, mod in ipairs(mods) do
+				for _, tag in ipairs(mod) do
+					if tag.type == "PerStat" or tag.type == "PercentStat" then
+						describeMod(mod, scaled, { }, { })
+						break
+					end
+				end
+			end
+			if #scaled > 0 then supportScaling[gem.name] = scaled end
+		end
+	end
+	return { sources = sources, supportScaling = support.object(supportScaling), treeVersion = latestTreeVersion, pobVersion = launch.versionNumber }
 end
 
 return M

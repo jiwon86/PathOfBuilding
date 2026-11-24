@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from pob_ai.engine import Engine, EngineError
+from pob_ai.ladder import LadderError, PriceTable
 from pob_ai.search import BuildSearchOptions, RareQuality, SearchError
 
 from . import ImproveError, UpgradeBudget, export_upgrade, improve_build
@@ -33,6 +34,9 @@ def main() -> None:
     for flag in ("max-gear-slots", "max-flask-slots", "max-respec-points"):
         parser.add_argument("--" + flag, type=_limit, default=argparse.SUPPRESS)
     parser.add_argument("--rounds", type=int, default=argparse.SUPPRESS)
+    parser.add_argument("--prices", type=Path, help="poe.ninja league price snapshot")
+    parser.add_argument("--max-divines", type=float)
+    parser.add_argument("--max-item-divines", type=float)
     parser.add_argument(
         "--no-preserve-core", action="store_false", dest="preserve_core"
     )
@@ -58,6 +62,8 @@ def main() -> None:
         if key.startswith("max_") or key in ("rounds", "preserve_core")
     }
     try:
+        if args.prices:
+            limits["prices"] = PriceTable.load(args.prices)
         budget = UpgradeBudget.for_scope(args.scope, **limits)
         text = args.build.read_text(encoding="utf-8-sig").strip()
         with Engine() as engine:
@@ -81,11 +87,22 @@ def main() -> None:
                 engine, budget, options=opts, links=args.links, progress=print
             )
             report = export_upgrade(result, args.out_dir)
-    except (OSError, UnicodeError, ImproveError, SearchError, EngineError) as exc:
+    except (
+        OSError,
+        UnicodeError,
+        ImproveError,
+        SearchError,
+        EngineError,
+        LadderError,
+    ) as exc:
         parser.exit(1, f"Upgrade failed: {exc}\n")
     print(
         f"Fitness {result.fitness_before:.8g} -> {result.fitness:.8g} (improved={result.improved}, honest={result.honest})"
     )
+    if result.spent_divines is not None:
+        print(f"Acquisitions: {result.spent_divines:g} divines")
+        for purchase in result.purchases:
+            print(f"  {purchase.slot}: {purchase.name} ({purchase.divines:g} divines)")
     if result.reason:
         print(result.reason)
     for name in ("asConfigured", "nothingAssumed", "afterBeingHit", "flasksNotInUse"):

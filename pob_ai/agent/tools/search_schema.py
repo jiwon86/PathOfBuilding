@@ -33,7 +33,7 @@ def compound_search_schema(schema: dict[str, Any]) -> dict[str, Any]:
     if "variants" in properties:
         # 긴 매트릭스에서는 같은 형식의 선택 옵션 이름을 한 번씩만 발행한다.
         patterns = {}
-        for example in ("endgame", "keep_gems"):
+        for example in ("endgame", "keep_gems", "workers"):
             shape = properties[example]
             names = [name for name, field in properties.items() if field == shape]
             patterns[r"^(?:" + "|".join(names) + r")(?![\s\S])"] = shape
@@ -43,13 +43,13 @@ def compound_search_schema(schema: dict[str, Any]) -> dict[str, Any]:
 
     # 재사용되는 정의는 처음 쓰인 위치에 두므로 각 도구를 단독으로 검증할 수 있다.
     shared = {
-        "gear": "core_items",
-        "limits": "require",
-        "names": "pinned_slots",
-        "config": "combat_config",
-        "affixes": "prefixes",
-        "strings": "without",
-        "weight": "defence_weight",
+        "g": "core_items",
+        "r": "require",
+        "n": "pinned_slots",
+        "c": "combat_config",
+        "a": "prefixes",
+        "s": "without",
+        "w": "defence_weight",
     }
     for anchor, field in shared.items():
         shape = next(
@@ -62,8 +62,37 @@ def compound_search_schema(schema: dict[str, Any]) -> dict[str, Any]:
         )
         if shape is not None:
             _share(root, anchor, shape)
-    _share(root, "name", {"type": "string", "minLength": 1})
-    _share(root, "positive", {"type": "integer", "minimum": 1})
+    # 목표는 한 축 이상이 필요하다. 선택적 첫 라운드의 가중치는 빈 맵도 허용한다.
+    axes = next(
+        (
+            node["properties"]["stack_stats"]
+            for node in _objects(root)
+            if "stack_stats" in node.get("properties", {})
+        ),
+        None,
+    )
+    if axes is not None:
+        maximize = root["properties"]["goal"]["properties"]["maximize"]
+        if maximize == {**axes, "minProperties": 1}:
+            axes["$anchor"] = "x"
+            maximize.clear()
+            maximize.update({"$ref": "#x", "minProperties": 1})
+    if "variants" in properties:
+        names = properties["pinned_slots"]
+        ascendancies = properties["ascendancies"]
+        if ascendancies == {
+            **{k: v for k, v in names.items() if k != "$anchor"},
+            "minItems": 1,
+        }:
+            properties["ascendancies"] = {"$ref": "#n", "minItems": 1}
+    _share(root, "v", {"type": "string", "minLength": 1})
+    _share(root, "p", {"type": "integer", "minimum": 1})
+    for node in _objects(root):
+        if set(node) == {"type", "minimum", "maximum"} and node["type"] == "integer":
+            lo, hi = node["minimum"], node["maximum"]
+            if hi - lo < 10:
+                node.clear()
+                node["enum"] = list(range(lo, hi + 1))
     return root
 
 

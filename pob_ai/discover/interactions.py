@@ -219,6 +219,19 @@ class InteractionIndex:
                 },
                 keys,
             )
+            scaling = catalogue["supportScaling"].get(gem["name"])
+            if scaling:
+                self._add(
+                    {
+                        "kind": kind,
+                        "name": gem["name"],
+                        "parse": "parsed",
+                        "line": gem["description"],
+                        "effects": scaling,
+                        **rules,
+                    },
+                    keys.copy(),
+                )
         for option in engine.config_options(visibility=True):
             self.sources["config"] += 1
             self._add(
@@ -395,6 +408,7 @@ class InteractionIndex:
                 "unique",
                 "passive",
                 "ascendancy",
+                "support",
             ):
                 continue
             if (

@@ -17,6 +17,7 @@ from pob_ai.discover import DiscoverError
 from pob_ai.engine import EngineCommandError, EngineError
 from pob_ai.improve import ImproveError
 from pob_ai.search import SearchError
+from pob_ai.ladder import LadderError
 
 
 class ToolError(Exception):
@@ -73,7 +74,13 @@ class Toolbox:
             # Path of Building refused the request; its message says why and the build is unchanged.
             detail = f" {error.details}" if error.details else ""
             raise ToolError(f"{name}: {error.code}: {error.message}{detail}") from error
-        except (DiagnoseError, DiscoverError, ImproveError, SearchError) as error:
+        except (
+            DiagnoseError,
+            DiscoverError,
+            ImproveError,
+            SearchError,
+            LadderError,
+        ) as error:
             raise ToolError(f"{name}: {error}") from error
         except EngineError as error:
             if name == "load_build":

@@ -3,11 +3,29 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 Stats = Mapping[str, float]
+_ELEMENTS = ("Fire", "Cold", "Lightning")
+_HIT_STATS = tuple(f"{kind}MaximumHitTaken" for kind in ("Physical", *_ELEMENTS))
+STACKING_STATS = frozenset(
+    (
+        "Str",
+        "Int",
+        "Dex",
+        "EnergyShield",
+        "Mana",
+        "ManaUnreserved",
+        "Life",
+        "Armour",
+        "Evasion",
+        "Ward",
+        "Accuracy",
+    )
+)
 
 
 def _value(stats: Stats, name: str) -> float:
@@ -102,12 +120,15 @@ class Goal:
 
     maximize: Mapping[str, float]
     requirements: tuple[Requirement, ...] = ()
+    max_hit_weight: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.maximize:
             raise ValueError("a goal needs at least one stat to maximise")
         if any(weight <= 0 for weight in self.maximize.values()):
             raise ValueError("the weights of the stats to maximise must be positive")
+        if not math.isfinite(self.max_hit_weight) or self.max_hit_weight < 0:
+            raise ValueError("max_hit_weight must be finite and nonnegative")
 
     @property
     def stats(self) -> list[str]:
@@ -122,6 +143,8 @@ class Goal:
     def required_stats(self) -> list[str]:
         """The stat names to validate for this goal, excluding conditional net recovery outputs."""
         names = set(self.maximize)
+        if self.max_hit_weight:
+            names.update(_HIT_STATS)
         for requirement in self.requirements:
             names.update(requirement.stats)
             if isinstance(requirement.minimum, str):
@@ -130,10 +153,31 @@ class Goal:
 
     def objective(self, stats: Stats) -> float:
         """The weighted product of the stats to maximise; requirements play no part."""
-        product = 1.0
+        if not self.max_hit_weight and "EffectiveMovementSpeedMod" not in self.maximize:
+            return math.prod(
+                max(_value(stats, k), 0.0) ** w for k, w in self.maximize.items()
+            )
+        log_score = 0.0
         for name, weight in self.maximize.items():
-            product *= max(_value(stats, name), 0.0) ** weight
-        return product
+            value = _value(stats, name)
+            if value <= 0:
+                return 0.0
+            log_score += weight * math.log(value)
+        if self.max_hit_weight:
+            # 면역은 유한한 모든 피격량 이상의 값이어야 한다. 로그 공간에서 곱해 0×∞를 피한다.
+            physical, *elements = (
+                sys.float_info.max
+                if stats.get(k) == math.inf
+                else max(0.0, _value(stats, k))
+                for k in _HIT_STATS
+            )
+            weakest = min(elements)
+            if min(physical, weakest) == 0:
+                return 0.0
+            log_score += self.max_hit_weight * (
+                (math.log(physical) + math.log(weakest)) / 2
+            )
+        return math.exp(min(log_score, math.log(sys.float_info.max)))
 
     def shortfalls(self, stats: Stats) -> dict[str, float]:
         """By how much each unmet requirement is missed, keyed by its label."""
@@ -154,6 +198,35 @@ class Goal:
         """The objective reduced by requirements measured on the same stats."""
         return self.objective(stats) * self.requirement_penalty(stats)
 
+    def guided_by(self, axes: Mapping[str, float]) -> Goal:
+        """첫 라운드에서만 부족한 스태킹 능력치를 개발한다. 원래 목표는 보존한다."""
+        if not axes:
+            return self
+        if unknown := axes.keys() - STACKING_STATS:
+            raise ValueError(f"unknown stacking stats: {sorted(unknown)}")
+        if any(not math.isfinite(w) or w <= 0 for w in axes.values()):
+            raise ValueError("stacking weights must be finite and positive")
+        return _StackGoal(self.maximize, self.requirements, self.max_hit_weight, axes)
+
+
+@dataclass(frozen=True)
+class _StackGoal(Goal):
+    axes: Mapping[str, float] = field(default_factory=dict)
+
+    @property
+    def required_stats(self) -> list[str]:
+        return sorted(set(super().required_stats).union(self.axes))
+
+    def objective(self, stats: Stats) -> float:
+        # 에너지 보호막이 0인 시드도 첫 보호막 장비의 한계 이득을 비교할 수 있다.
+        score = super().objective(stats)
+        if score <= 0:
+            return 0.0
+        gain = sum(
+            w * math.log1p(max(0, _value(stats, k))) for k, w in self.axes.items()
+        )
+        return math.exp(min(math.log(score) + gain, math.log(sys.float_info.max)))
+
 
 def balanced_goal(
     offence: str = "CombinedDPS",
@@ -162,6 +235,11 @@ def balanced_goal(
     elemental_resistance: float = 75,
     *,
     maximum_hit_floors: Mapping[str, float] | None = None,
+    max_hit_weight: float = 0.0,
+    min_phys_max_hit: float = 0.0,
+    min_ele_max_hit: float = 0.0,
+    min_chaos_max_hit: float = 0.0,
+    movement_weight: float = 0.0,
 ) -> Goal:
     """Damage times a root of the effective hit pool, for a character that can be played.
 
@@ -172,19 +250,28 @@ def balanced_goal(
     shield recharge and one-off flask recovery. Regeneration from an active flask counts for as
     long as PoB applies it, as with a life flask under Master Surgeon.
     """
-    floors = maximum_hit_floors or {}
+    floors = dict(maximum_hit_floors or {})
+    limits = (min_phys_max_hit, min_ele_max_hit, min_chaos_max_hit, movement_weight)
+    if any(not math.isfinite(x) or x < 0 for x in limits):
+        raise ValueError(
+            "maximum hit minimums and movement_weight must be finite and nonnegative"
+        )
     resistances: list[Requirement] = []
-    for element in ("Fire", "Cold", "Lightning"):
-        if element in floors:
-            floor = floors[element]
-            # A finite scale makes losing immunity an infinite shortfall with zero fitness.
+    minimums = {
+        **dict.fromkeys(_ELEMENTS, min_ele_max_hit),
+        "Physical": min_phys_max_hit,
+        "Chaos": min_chaos_max_hit,
+    }
+    for kind, minimum in minimums.items():
+        if kind in _ELEMENTS and kind not in floors:
+            resistances.append(
+                Requirement(f"{kind}Resist", elemental_resistance, tolerance=15)
+            )
+        if minimum > 0 or kind in floors:
+            floor = max(minimum, floors.get(kind, 0))
             tolerance = max(1.0, floor * 0.1) if math.isfinite(floor) else 1.0
             resistances.append(
-                _MaximumHitRequirement(f"{element}MaximumHitTaken", floor, tolerance)
-            )
-        else:
-            resistances.append(
-                Requirement(f"{element}Resist", elemental_resistance, tolerance=15)
+                _MaximumHitRequirement(f"{kind}MaximumHitTaken", floor, tolerance)
             )
     attributes = tuple(
         Requirement(attribute, f"Req{attribute}", tolerance=10)
@@ -200,8 +287,12 @@ def balanced_goal(
         )
         for pool, cost in (("Mana", "Mana"), ("Life", "Life"), ("EnergyShield", "ES"))
     )
+    maximize = {offence: 1.0, defence: defence_weight}
+    if movement_weight:
+        maximize["EffectiveMovementSpeedMod"] = movement_weight
     return Goal(
-        maximize={offence: 1.0, defence: defence_weight},
+        maximize=maximize,
+        max_hit_weight=max_hit_weight,
         requirements=(
             *resistances,
             *attributes,

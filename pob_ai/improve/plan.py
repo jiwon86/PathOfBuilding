@@ -8,6 +8,7 @@ from typing import Any
 from pob_ai.diagnose import audit_build
 from pob_ai.engine import Engine
 from pob_ai.search import JEWEL_KINDS, BuildSearchOptions, eligible_cluster_sockets
+from pob_ai.search import PriceSource, check_prices
 
 from .errors import ImproveError
 
@@ -22,8 +23,12 @@ class UpgradeBudget:
     rounds: int = 2
     preserve_core: bool = True
     scope: str = "moderate"
+    prices: PriceSource | None = None
+    max_divines: float | None = None
+    max_item_divines: float | None = None
 
     def __post_init__(self) -> None:
+        check_prices(self.prices, self.max_divines, self.max_item_divines)
         for name in ("max_gear_slots", "max_flask_slots", "max_respec_points"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 0):
@@ -294,6 +299,11 @@ def plan_search(
         ),
         tree=replace(
             options.tree,
+            search_bloodline=options.tree.search_bloodline
+            and not (
+                budget.preserve_core
+                and engine.summary()["secondaryAscendClassName"] != "None"
+            ),
             locked=frozenset(locked),
             locked_sockets=socket_locks,
             socket_jewel=None if restricted else options.tree.socket_jewel,

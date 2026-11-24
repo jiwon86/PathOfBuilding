@@ -40,8 +40,11 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
   lines. Their calculated value is not theirs.
 - A search does not decide what kind of build this is. Class, skill, and supports that change how a
   skill is used (`DELIVERY_TAGS`: triggers, totems, traps, mines, brands) come from the seed.
-- A search does not decide what the character can afford. How good rares are (`RareQuality`) and
-  whether rare gems are allowed are options.
+- A price snapshot and optional total and per-item divine limits constrain the final loadout.
+  The search screens candidates before comparison and prices the actual equipped slots and gems.
+  Each copy costs its own unit price. Unquoted acquisitions are ineligible. Crafted items use
+  base prices; crafting materials and linking are outside the snapshot. The CLI loads the
+  snapshot through `pob_ai.ladder.PriceTable`. The search consumes its quote interface.
 - What a number does not show about a support, a unique or a passive is the caller's to judge. What
   the caller rules out (`SupportSearchOptions.excluded`, `GearSearchOptions.excluded_uniques`,
   `TreeSearchOptions.excluded`) is not used, and it is taken out where the build already has it:
@@ -207,6 +210,14 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
 An ascendancy matrix can cap bloodline points across candidates. Its auxiliary skill search
 also evaluates golems using the proposed build's native golem limit and physical links.
 Auxiliary gem levels respect character level and PoB's attribute-requirement exemption.
+엔드게임의 `search_bloodline`은 현재 트리가 제공하는 혈통과 주 전직 단독 투자를 같은 전직 예산으로 비교한다.
+코어를 보존하는 반입 빌드와 혈통을 지정한 가설은 선택된 혈통을 유지한다.
+`secondary_damage`와 `FullDPS` 목표를 함께 쓰면 독립 4~6링크에 주문 토템이나 쇠뇌를 비교한다.
+아무 그룹도 합산에 지정되지 않은 시드는 주 그룹만 합산한 값에서 시작한다. 토템 수는 PoB의 실제
+한도를 사용하며, 최소 지속 피해는 토템이 수명을 채우는 정지 전투에서 재설치 시간을 차감한 값이다.
+주 스킬과 토템의 마나·생명력·에너지 보호막 비용, 신규 경고와 실제 링크를 함께 검사한다.
+`balanced_goal`의 선택적 `max_hit_weight`는 물리와 가장 약한 원소 최대 피격량의 기하평균에 적용된다.
+`min_phys_max_hit`, `min_ele_max_hit`, `min_chaos_max_hit`은 피격 하한이고 `movement_weight`는 실효 이동 속도의 지수다.
 Whole-equipment power searches include the active Wickerman slots. Each part is measured
 from PoB's Viscera catalogue. Explicitly restricted gear searches retain their slot list.
 Item-granted skills use the support gems physically socketed in their source equipment.

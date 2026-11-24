@@ -29,6 +29,11 @@ _ARCHETYPE = schema(
         **IDEA_SCHEMA["properties"],
         "ascendancy": _NAME,
         "bloodline": _NAME,
+        "stack_stats": {
+            "type": "object",
+            "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
+            "description": "First-round stat weights.",
+        },
         "passives": {
             "type": "array",
             "items": {"type": ["string", "integer"], "minLength": 1},

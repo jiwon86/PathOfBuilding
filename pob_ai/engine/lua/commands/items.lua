@@ -16,7 +16,8 @@ commands["items.candidates"] = function(params)
 	for index, spec in ipairs(support.list(params, "items")) do
 		local item = itemspec.create(spec)
 		entries[index] = { fits = not not itemsTab:IsItemValidForSlot(item, slot.slotName),
-			name = item.name, weaponForm = crafting.weaponForm(item.base), title = item.title, classRestriction = item.classRestriction,
+			name = item.name, baseName = item.baseName, weaponForm = crafting.weaponForm(item.base), title = item.title, classRestriction = item.classRestriction,
+			variant = item.variantList and item.variantList[item.variant], leftFlaskCount = itemspec.leftFlaskCount(item),
 			rarity = item.rarity, levelReq = item.requirements.level or 0,
 			unsupported = #itemspec.unsupportedLines(item) > 0 }
 		if selection then

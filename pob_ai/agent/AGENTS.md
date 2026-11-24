@@ -53,6 +53,10 @@ so the dependency range is `mcp>=1.27,<2`.
   (including a flask proposed by an idea) keep their state. `honest=false` scores the saved setup.
   The result identifies the basis. Goal shortfalls in the final report and the search result
   use the restored build and retain the same numeric precision.
+- `search_build` and `improve_build` accept `prices` (a saved league snapshot),
+  `max_divines` and `max_item_divines`. Their finished results list `spent_divines` and
+  individual `purchases`. Search prices the loadout. Upgrades charge for additions to
+  the imported inventory. Granted skills are part of their source item or passive.
 - The division of labour is the design. A search maximises a number; the model decides what a number
   cannot: what kind of build this is and whether the result could be played. Do not move such
   decisions into the tools as defaults or rules of thumb, and do not make the model do by hand what
@@ -156,8 +160,9 @@ the candidates.
   controls the last option. See `search/AGENTS.md`. Flasks and jewels
   are searched; a flask or jewel put in with `equip_item` is pinned like any item, and
   `unequip_item` with `pin` keeps a slot empty for good.
-- On Mageblood the flasks cannot be searched; `search_build` fails with that message until the
-  flasks are pinned or `parts` leaves them out.
+- 엔드게임 모드는 마법사의 피와 상시 플라스크를 묶어 왼쪽 네 칸의 실제 적용을 검증한다. 각 교체 가능한
+  마법 유틸리티 플라스크에 효과 25% 접두와 Enkindling Orb의 효과 70% 인챈트를 적용한다.
+  기본 모드에서 마법사의 피를 사용할 때는 플라스크를 고정하거나 `parts`에서 제외한다.
 - `requirementsMissedWithoutFlasks` shows which requirements depend on an active flask in the
   exported build, including dependencies the caller chose by pinning a flask.
 - A goal is checked against the stats the build reports (`Goal.required_stats`); the net

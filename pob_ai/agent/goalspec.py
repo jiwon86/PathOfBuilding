@@ -18,15 +18,21 @@ from .toolbox import ToolError
 GOAL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
-        "Default: CombinedDPS × TotalEHP^0.5, capped elemental resists, usable gear/gems and "
-        "sustainable skills. Imported builds preserve maximum hits for converted elements."
+        "Defaults to CombinedDPS × TotalEHP^0.5 with resistance, attribute and sustain floors. "
+        "Max-hit weight uses physical and weakest elemental hit; movement uses effective speed."
     ),
     "additionalProperties": False,
+    "patternProperties": {
+        "^(?:max_hit_weight|movement_weight|min_phys_max_hit|min_ele_max_hit|min_chaos_max_hit)(?![\\s\\S])": {
+            "type": "number",
+            "minimum": 0,
+        }
+    },
     "properties": {
         "defence_weight": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "Defence exponent. Default 0.5.",
+            "description": "Default 0.5.",
         },
         "offence": {
             "type": "string",
@@ -38,13 +44,13 @@ GOAL_SCHEMA: dict[str, Any] = {
         },
         "maximize": {
             "type": "object",
-            "description": "Replaces offence/defence entirely: stat name to exponent.",
+            "description": "Replace all objective weights.",
             "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
             "minProperties": 1,
         },
         "require": {
             "type": "array",
-            "description": "Add or replace a requirement. Each tolerance below minimum halves fitness.",
+            "description": "Each tolerance below minimum halves fitness.",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -78,14 +84,34 @@ def goal_from_spec(
 ) -> Goal:
     """The goal a spec describes. Raises ``ToolError`` for a spec that cannot be meant."""
     spec = spec or {}
+    if default is not None and not spec:
+        return default
     base = balanced_goal(
         offence=spec.get(
             "offence", next(iter(default.maximize)) if default else "CombinedDPS"
         ),
         defence=spec.get("defence", "TotalEHP"),
         defence_weight=spec.get("defence_weight", 0.5),
+        max_hit_weight=spec.get(
+            "max_hit_weight",
+            default.max_hit_weight if default and not spec.get("maximize") else 0.0,
+        ),
+        min_phys_max_hit=spec.get("min_phys_max_hit", 0.0),
+        min_ele_max_hit=spec.get("min_ele_max_hit", 0.0),
+        min_chaos_max_hit=spec.get("min_chaos_max_hit", 0.0),
+        movement_weight=spec.get("movement_weight", 0.0),
     )
     requirements = {r.label: r for r in (default or base).requirements}
+    if default:
+        for requirement in base.requirements:
+            if requirement.label.endswith("MaximumHitTaken"):
+                old = requirements.get(requirement.label)
+                if (
+                    old is None
+                    or isinstance(old.minimum, (int, float))
+                    and old.minimum < float(requirement.minimum)
+                ):
+                    requirements[requirement.label] = requirement
 
     dropped = list(spec.get("without", ()))
     if default is not None:
@@ -120,9 +146,13 @@ def goal_from_spec(
             )
         requirements[requirement.label] = requirement
 
+    maximize = dict(spec.get("maximize") or base.maximize)
+    if spec.get("movement_weight"):
+        maximize["EffectiveMovementSpeedMod"] = spec["movement_weight"]
     return Goal(
-        maximize=dict(spec.get("maximize") or base.maximize),
+        maximize=maximize,
         requirements=tuple(requirements.values()),
+        max_hit_weight=base.max_hit_weight,
     )
 
 
@@ -130,6 +160,7 @@ def describe_goal(goal: Goal) -> dict[str, Any]:
     """A goal in the words of the spec, for showing a model what is in effect."""
     return {
         "maximize": dict(goal.maximize),
+        **({"max_hit_weight": goal.max_hit_weight} if goal.max_hit_weight else {}),
         "require": [
             {
                 "label": requirement.label,

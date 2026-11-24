@@ -9,6 +9,7 @@ time, kept on disk with a description of what they are.
 |---|---|
 | `__init__.py` | Public API. Other packages import from here only. |
 | `poeninja.py` | What is asked of poe.ninja: the address of a character page, and the build code behind the link that page offers to Path of Building. |
+| `economy.py` | `PriceTable` fetches and saves a league snapshot and looks up unique, gem and plain base prices in divines. |
 | `corpus.py` | `Corpus`: characters kept in a folder, one build code each and an index with their descriptions. |
 | `collect.py` | Bringing a character in: download, read with the engine, describe (`pob_ai.validate`), keep; handing kept characters out only if the current description made them. |
 | `__main__.py` | `python -m pob_ai.ladder`: add, list, describe again, judge, compare. |
@@ -18,8 +19,15 @@ git), or to the folder `POB_AI_CORPUS` names.
 
 ## Rules
 
-- **Only one thing is asked of poe.ninja: the build code of one character, by the route its own page
-  links for Path of Building** (`pob://poeninja/overview/code?...`, which Path of Building turns
+- Market snapshots use the public `/poe1/api/economy/stash/current/item/overview` endpoint.
+  Run `python -m pob_ai.ladder prices Covens --out prices.json`. Load it once with
+  `PriceTable.load("prices.json")`. For example, `unique("Mageblood", "4 Flasks")`,
+  `gem("Awakened Empower", 5, 0, 3)` and `base("Simplex Amulet")` return decimal quotes.
+  Names beginning with Foulborn have their own quotes. Unpriced rows remain in the saved
+  snapshot and do not qualify a purchase. Lower-level uncorrupted gems can gain experience
+  up to their natural maximum at the same quality.
+- Character imports fetch the build code by the route its own page links for Path of Building
+  (`pob://poeninja/overview/code?...`, which Path of Building turns
   into `poe.ninja/poe1/pob/raw/overview/code?...`; `src/Modules/BuildSiteTools.lua`). The site's
   build search and its character data sit behind `/api/protected/` and answer browsers only. That
   is bot protection: do not work around it with browser headers, cookies, or scripts run in a page.

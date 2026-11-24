@@ -11,6 +11,7 @@ from pob_ai.search import (
     BuildSearchOptions,
     Goal,
     SearchError,
+    combat_fitness,
     main_link_limit,
     main_support_target,
     refund_to_budget,
@@ -47,6 +48,7 @@ class Archetype:
     passives: tuple[str | int, ...] = ()
     config: Mapping[str, Any] = field(default_factory=dict)
     supports: tuple[str, ...] = ()
+    stack_stats: Mapping[str, float] = field(default_factory=dict)
 
     @classmethod
     def from_spec(cls, spec: Mapping[str, Any]) -> Archetype:
@@ -60,6 +62,7 @@ class Archetype:
             tuple(spec.get("passives", ())),
             spec.get("config", {}),
             tuple(spec.get("supports", ())),
+            dict(spec.get("stack_stats", {})),
         )
 
 
@@ -348,7 +351,12 @@ def _apply(
     entry.pinned_passives = frozenset(pins)
     return replace(
         around,
-        tree=replace(around.tree, locked=around.tree.locked | pins),
+        stack_stats=arch.stack_stats,
+        tree=replace(
+            around.tree,
+            locked=around.tree.locked | pins,
+            search_bloodline=around.tree.search_bloodline and arch.bloodline is None,
+        ),
         supports=replace(
             around.supports, kept=around.supports.kept.union(arch.supports)
         ),
@@ -370,18 +378,32 @@ def _stage(
     config = original.copy()
     for key, value in HONEST_COMBAT_CONFIG.items():
         config[key] = seed_values.get(key, value)
-    off = dict.fromkeys(
-        temporary_flask_slots(engine.item_slots(), options.pinned_flasks), False
-    )
-    cases = engine.what_if(
-        [{"config": config}, {"config": config, "flasks": off}],
-        stats=goal.stats,
-        full_dps="FullDPS" in goal.stats,
-    )["results"]
-    active, inactive = (case["stats"] for case in cases)
-    fitness = goal.objective(active) * min(
-        goal.requirement_penalty(active), goal.requirement_penalty(inactive)
-    )
+    if any(
+        r.skill_package and r.skill_package.sustained_full_dps is not None
+        for r in build.search.rounds
+    ):
+        # 주 스킬과 토템의 설치 동작을 같은 전투 설정에서 재측정해 결선 순위에 반영한다.
+        saved = engine.get_config()["values"]
+        try:
+            engine.set_config(config)
+            fitness = combat_fitness(
+                engine, goal, options.pinned_flasks, secondary_damage=True
+            )
+        finally:
+            engine.set_config({k: saved.get(k) for k in config})
+    else:
+        off = dict.fromkeys(
+            temporary_flask_slots(engine.item_slots(), options.pinned_flasks), False
+        )
+        cases = engine.what_if(
+            [{"config": config}, {"config": config, "flasks": off}],
+            stats=goal.stats,
+            full_dps="FullDPS" in goal.stats,
+        )["results"]
+        active, inactive = (case["stats"] for case in cases)
+        fitness = goal.objective(active) * min(
+            goal.requirement_penalty(active), goal.requirement_penalty(inactive)
+        )
     findings = build.findings
     if any(value != original[key] for key, value in entry.archetype.config.items()):
         try:
@@ -446,7 +468,7 @@ def run_portfolio(
                     engine,
                     entry,
                     goal,
-                    full,
+                    replace(full, stack_stats={}),
                     seed_values,
                     _labelled(progress, f"final {entry.archetype.name}"),
                 )

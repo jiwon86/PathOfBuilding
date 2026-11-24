@@ -39,6 +39,25 @@ local function uptime(item, env, empty)
 	if not base.life and not base.mana then regular = regular + db:Sum("BASE", nil, "UtilityFlaskChargesGenerated") end
 	regular = regular * gain
 	local emptyRate = empty * db:Sum("BASE", nil, "FlaskChargesGeneratedPerEmptyFlask") * gain
+	for _, mod in ipairs(item.enchantModLines) do
+		if mod.line:lower() == "gains no charges during effect" then
+			-- 효과가 끝난 뒤에만 다음 사용분을 모은다. 3초·5초 두 주기가 함께 있으면 보장 충전량을 합친다.
+			if regular + emptyRate <= 0 then return 0, 0 end
+			local lo = 0
+			local hi = math.min(regular > 0 and 3 * math.ceil(used / (3 * regular)) or math.huge,
+				emptyRate > 0 and 5 * math.ceil(used / (5 * emptyRate)) or math.huge)
+			while lo < hi do
+				local mid = math.floor((lo + hi) / 2)
+				if (mid - mid % 3) * regular + (mid - mid % 5) * emptyRate >= used then
+					hi = mid
+				else
+					lo = mid + 1
+				end
+			end
+			local averageWait = used * (1 - chance / 100) / (regular + emptyRate)
+			return 100 * seconds / (seconds + hi), 100 * seconds / (seconds + averageWait)
+		end
+	end
 	-- 네이티브 모드는 초당 충전량이다. 보장분에는 지속시간에 완전히 들어오는 3초·5초 주기만 센다.
 	local minimum = ((seconds - seconds % 3) * regular + (seconds - seconds % 5) * emptyRate) / used * 100
 	if minimum >= 100 then return 100, 100 end

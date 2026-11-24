@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import zip_longest
 from dataclasses import dataclass
 from typing import Any
 
-from pob_ai.search import Goal
+from pob_ai.search import STACKING_STATS, Goal
 
 from .interactions import InteractionIndex
 
@@ -18,6 +18,11 @@ SHRINE_EFFECT = "stat:ShrineBuffEffect"
 PER_EMPTY = "stat:FlaskChargesGeneratedPerEmptyFlask"
 GENERATION = "stat:FlaskChargesGenerated"
 UTILITY = "stat:UtilityFlaskChargesGenerated"
+_HIT_DAMAGE = {
+    element + bound
+    for element in ("Physical", "Fire", "Cold", "Lightning", "Chaos")
+    for bound in ("Min", "Max")
+}
 
 
 @dataclass
@@ -80,13 +85,51 @@ class Modifier:
             abs(self.effect.get("value") or 0),
         )
 
+    def fits_with(self, other: Modifier) -> bool:
+        if self.name == other.name:
+            return False
+        if {self.slot, other.slot} == {"Weapon 1", "Weapon 2"}:
+            main, off = (self, other) if self.slot == "Weapon 1" else (other, self)
+            form = main.row.get("weaponForm")
+            return (
+                form == "bow"
+                if off.row.get("weaponForm") == "quiver"
+                else form in ("one-hand", "wand")
+            )
+        if self.slot != other.slot or self.slot in (None, "Ring 1"):
+            return True
+        form = self.row.get("weaponForm")
+        return (
+            self.slot == "Weapon 1"
+            and form in ("one-hand", "wand")
+            and form == other.row.get("weaponForm")
+        )
+
+
+def _stack_strength(
+    pair: tuple[Modifier, dict[str, Any]],
+) -> tuple[bool, bool, bool, float]:
+    payoff, dep = pair
+    return (
+        payoff.row["kind"] == "support" or bool(payoff.effect.get("skillFlags")),
+        not any(
+            k.startswith("condition:") and "{Hand}" not in k for k in payoff.inputs
+        ),
+        payoff.output.removeprefix("stat:") in _HIT_DAMAGE,
+        (payoff.effect.get("value") or 0)
+        * (dep.get("percent") or 1)
+        / (dep.get("div") or 1),
+    )
+
 
 def _relevant(output: str, goal: Goal) -> bool:
     stat = output.removeprefix("stat:")
     if stat in goal.maximize:
         return True
     if any("DPS" in k or "Damage" in k for k in goal.maximize):
-        if any(k in stat for k in ("Damage", "Crit", "Speed", "Penetration")):
+        if stat in _HIT_DAMAGE or any(
+            k in stat for k in ("Damage", "Crit", "Speed", "Penetration")
+        ):
             return True
     return "TotalEHP" in goal.maximize and any(
         k in stat
@@ -105,6 +148,9 @@ class Graph:
     ):
         self.outputs: dict[str, list[Modifier]] = defaultdict(list)
         self.payoffs: dict[str, list[Modifier]] = defaultdict(list)
+        self.scaling: dict[str, list[tuple[Modifier, dict[str, Any]]]] = defaultdict(
+            list
+        )
         self.converters: list[Modifier] = []
         self.no_flasks: set[str] = set()
         self.matches = [
@@ -113,7 +159,7 @@ class Graph:
             if text
         ]
         for row in index.modifier_rows():
-            if row["kind"] != "unique" and row.get("nodeType") not in (
+            if row["kind"] not in ("unique", "support") and row.get("nodeType") not in (
                 "Keystone",
                 "Notable",
             ):
@@ -128,6 +174,27 @@ class Graph:
                 mod = Modifier(
                     row, effect, skill_flags.issuperset(effect.get("skillFlags", ()))
                 )
+                if (
+                    row.get("selected", True)
+                    and mod.matches_skill
+                    and _relevant(mod.output, goal)
+                ):
+                    for dep in effect["inputs"]:
+                        if (
+                            dep["via"] in ("PerStat", "PercentStat")
+                            and dep["key"].removeprefix("stat:") in STACKING_STATS
+                            and dep.get("actor") in (None, "player", "parent")
+                            and not dep.get("list")
+                            and not dep.get("negated")
+                            and all(
+                                d["key"].split(":")[1] in skill_flags
+                                for d in effect["inputs"]
+                                if d["key"] in ("skillType:Attack", "skillType:Spell")
+                            )
+                        ):
+                            self.scaling[dep["key"]].append((mod, dep))
+                if row["kind"] == "support":
+                    continue
                 self.outputs[mod.output].append(mod)
                 if effect.get("reservesLife") and row.get("selected", True):
                     self.converters.append(mod)
@@ -172,6 +239,114 @@ class Graph:
                     by_source[payoff.name, grant.name].append((payoff, grant))
         for variants in zip_longest(*by_source.values()):
             yield from (pair for pair in variants if pair is not None)
+
+    def stacks(
+        self, usable: Callable[[Modifier], bool]
+    ) -> Iterator[tuple[Modifier, dict[str, Any], list[Modifier]]]:
+        """스케일링 종류와 보상 소스를 순회해 한 아이템이 조사 예산을 독점하지 않게 한다."""
+        lanes = []
+        primary = (
+            "stat:Str",
+            "stat:Dex",
+            "stat:Int",
+            "stat:ManaUnreserved",
+            "stat:EnergyShield",
+            "stat:Mana",
+        )
+        for key in sorted(
+            self.scaling,
+            key=lambda k: primary.index(k) if k in primary else len(primary),
+        ):
+            effects = self.scaling[key]
+            providers = [
+                m
+                for m in self.outputs[key.removesuffix("Unreserved")]
+                if m.row.get("selected", True)
+                and (m.slot or m.row.get("itemType") == "Jewel")
+                and m.slot != "Flask 1"
+                and not m.inputs
+                and (m.effect.get("value") or 0) > 0
+                and m.effect["type"] in ("BASE", "INC", "MORE")
+            ]
+            flat = [
+                m
+                for m in self.distinct(
+                    [m for m in providers if m.effect["type"] == "BASE"]
+                )
+                if usable(m)
+            ]
+            percent = [
+                m
+                for m in self.distinct(
+                    [m for m in providers if m.effect["type"] != "BASE"]
+                )
+                if usable(m)
+            ]
+            converters = [
+                m
+                for m in self.distinct(
+                    [
+                        m
+                        for m in self.outputs[key.removesuffix("Unreserved")]
+                        if m.row.get("selected", True)
+                        and m.row["kind"] == "unique"
+                        and any(
+                            d["via"] == "RadiusConversion"
+                            or (
+                                d["via"] == "PerStat"
+                                and d["key"].removeprefix("stat:") in STACKING_STATS
+                            )
+                            for d in m.effect["inputs"]
+                        )
+                    ]
+                )
+                if usable(m)
+            ]
+            by_payoff = []
+            seen = set()
+            for p, dep in sorted(effects, key=_stack_strength, reverse=True):
+                if p.name in seen or p.row.get("itemType") == "Jewel" or not usable(p):
+                    continue
+                seen.add(p.name)
+                candidates = []
+                for supplier in (m for m in flat if p.fits_with(m)):
+                    amp = next(
+                        (
+                            m
+                            for m in percent
+                            if m.name not in (p.name, supplier.name)
+                            and m.slot not in (p.slot, supplier.slot)
+                        ),
+                        None,
+                    )
+                    for group in ([supplier], [supplier, amp] if amp else []):
+                        if group and self.wanted(
+                            p, *group, extra=(key, key.removeprefix("stat:"))
+                        ):
+                            candidates.append((p, dep, group))
+                    if len(candidates) >= 6:
+                        break
+                for supplier in (*converters, *percent):
+                    if p.fits_with(supplier) and self.wanted(p, supplier, extra=(key,)):
+                        candidates.append((p, dep, [supplier]))
+                if p.row.get("weaponForm") in ("one-hand", "wand"):
+                    offhand = next((m for m in providers if m.name == p.name), None)
+                    if offhand:
+                        for supplier in flat:
+                            if supplier.slot not in (
+                                "Weapon 1",
+                                "Weapon 2",
+                            ) and self.wanted(p, supplier, extra=(key,)):
+                                candidates.append((p, dep, [supplier, offhand]))
+                                break
+                if candidates:
+                    by_payoff.append(candidates)
+            if by_payoff:
+                lanes.append(
+                    [entry for row in zip_longest(*by_payoff) for entry in row if entry]
+                )
+        for row in zip_longest(*lanes):
+            yield from (entry for entry in row if entry)
 
     def direct_pairs(self) -> Iterator[tuple[Modifier, Modifier, str]]:
         groups = []

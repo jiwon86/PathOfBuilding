@@ -36,6 +36,7 @@ from pob_ai.validate import (
 from .collect import add_character, describe_again, described_characters
 from .corpus import Corpus
 from .errors import LadderError
+from .economy import PriceTable
 from .poeninja import PoeNinja
 
 
@@ -49,6 +50,11 @@ def main(argv: list[str] | None = None) -> int:
         help="folder of the kept characters (default: pob_ai/corpus)",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    prices = commands.add_parser(
+        "prices", help="download a league's public item prices"
+    )
+    prices.add_argument("league")
+    prices.add_argument("--out", type=Path, required=True)
     add = commands.add_parser("add", help="download characters and keep them")
     add.add_argument("addresses", nargs="*", help="addresses of character pages")
     add.add_argument(
@@ -72,6 +78,10 @@ def main(argv: list[str] | None = None) -> int:
 
     corpus = Corpus(args.corpus)
     try:
+        if args.command == "prices":
+            PriceTable.fetch(args.league).save(args.out)
+            print(f"{args.league} economy snapshot written to {args.out}")
+            return 0
         if args.command == "add":
             return _add(corpus, _addresses(args))
         if args.command == "list":

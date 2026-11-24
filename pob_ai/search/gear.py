@@ -26,6 +26,7 @@ from .anoints import search_anoint
 from ._sockets import socket_space
 from ._uniques import unique_choices
 from .errors import SearchError
+from .budget import AcquisitionBudget
 from .goal import Goal, Stats
 from .rares import RareQuality, best_bases, compose_rares
 from .warnings import introduced
@@ -88,6 +89,7 @@ class GearSearchOptions:
     scaling_bases: bool = False
     all_variants: bool = False
     physical_jewels_separately: bool = False
+    market: AcquisitionBudget | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -367,6 +369,8 @@ class _GearSearch:
                     variants=self.options.all_variants,
                 )
             )
+            if market := self.options.market:
+                choices = [c for c in choices if market.item(slot, c.spec, c.info)]
             ranked: list[_Candidate] = []
             for start in range(0, len(choices), 100):
                 batch = choices[start : start + 100]
@@ -405,6 +409,13 @@ class _GearSearch:
             forms[unique["title"]] = unique.get("weaponForm")
         # A title can stand for several base items; the engine equips the one it lists under it.
         titles = sorted(forms)
+        if titles and (market := self.options.market):
+            specs = [{"unique": title} for title in titles]
+            titles = [
+                s["unique"]
+                for s, row in zip(specs, self.engine.item_candidates(slot, specs))
+                if market.item(slot, s, row)
+            ]
         if not titles:
             return []
         around = self._around(slot)
@@ -437,6 +448,7 @@ class _GearSearch:
             score=self.score,
             per_weapon_form=pair,
             scaling_bases=self.options.scaling_bases,
+            market=self.options.market,
         )
         forms = (
             {b["name"]: b.get("weaponForm") for b in self.engine.item_bases(slot)}
@@ -475,6 +487,7 @@ class _GearSearch:
             (item, row)
             for item, row in zip(pool, self.engine.item_candidates(slot, pool))
             if row["fits"]
+            and (not self.options.market or self.options.market.item(slot, item, row))
             and row.get("classRestriction", self.class_name) == self.class_name
             and row["levelReq"] <= self.level
             and (not row["unsupported"] or self.options.allow_unsupported)

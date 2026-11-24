@@ -1,5 +1,8 @@
 # pob_ai.improve
 
+With a league price snapshot, the original items and gems are owned inventory. Additional
+copies and replacements count against the divine limits. A rejected upgrade reports zero spend.
+
 An upgrade starts with the build already loaded into the caller's engine. Use the public
 APIs of `diagnose`, `search`, `validate` and `engine`. The agent owns session pins and steering.
 

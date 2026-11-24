@@ -108,6 +108,7 @@ class SynergySurvey:
 def _join(pieces: Iterable[SynergyPiece]) -> Archetype:
     names: list[str] = []
     skills: list[Mapping[str, Any]] = []
+    supports: list[str] = []
     passives: list[str | int] = []
     items: dict[str, Mapping[str, Any]] = {}
     ascendancy = bloodline = None
@@ -128,6 +129,7 @@ def _join(pieces: Iterable[SynergyPiece]) -> Archetype:
         names.append(piece.name)
         items.update(arch.items)
         skills.extend(arch.skills)
+        supports.extend(arch.supports)
         passives.extend(arch.passives)
     return Archetype(
         " + ".join(names),
@@ -136,6 +138,7 @@ def _join(pieces: Iterable[SynergyPiece]) -> Archetype:
         items,
         tuple(skills),
         tuple(dict.fromkeys(passives)),
+        supports=tuple(dict.fromkeys(supports)),
     )
 
 
@@ -147,6 +150,8 @@ class _Plan:
     flask: str | None = None
     activation: str | None = None
     dependency: Mapping[str, Any] | None = None
+    stack: str | None = None
+    payoff_line: int | None = None
 
 
 def _stat(slot: str) -> str:
@@ -199,11 +204,106 @@ class _Probes:
         self.flask_slot = next(
             (s for s in FLASK_SLOTS if s not in self.options.tree.locked_sockets), None
         )
-        self.singles: dict[str, float] = {}
+        self.singles: dict[tuple[str | None, str], float] = {}
+        self.backgrounds: dict[str | None, tuple[str, float, dict[str, Any]]] = {
+            None: (self.seed, self.baseline, self.before)
+        }
         self.charge_routes: dict[tuple[str, str], list[SynergyPiece]] = {}
+        self.socket_demand: dict[str, int] = {}
+        for group in engine.get_skills()["groups"]:
+            if group.get("slot") and not group.get("source"):
+                self.socket_demand[group["slot"]] = max(
+                    self.socket_demand.get(group["slot"], 0), len(group["gems"])
+                )
+        keys = {
+            "support:" + m.name
+            for effects in graph.scaling.values()
+            for m, _ in effects
+            if m.row["kind"] == "support"
+        }
+        self.applies = engine.modifier_inputs(sorted(keys))
+        self.stack_items: dict[str, dict[str, Any]] = {}
+        available = {
+            s["nodeId"]: s["name"]
+            for s in engine.item_slots()
+            if s["kind"] == "jewel"
+            and not s.get("item")
+            and s["name"] not in self.options.tree.locked_sockets
+        }
+        sockets = sorted(
+            (
+                n
+                for n in engine.nodes(types=["Socket"], paths=True)
+                if n["id"] in available
+                and (
+                    n["allocated"] or ("tree" in self.options.parts and "pathDist" in n)
+                )
+                and not self.options.tree.excluded.intersection(n.get("path", ()))
+            ),
+            key=lambda n: (0 if n["allocated"] else n["pathDist"], n["id"]),
+        )
+        self.stack_sockets = [available[n["id"]] for n in sockets[:2]]
 
     def reset(self) -> None:
         self.engine.load_xml(self.seed, self.name)
+
+    def focus(self, axis: str | None) -> None:
+        """능력치별 공통 초기 트리를 저장해 단품·결합품의 패시브 비용을 같게 한다."""
+        if axis not in self.backgrounds:
+            assert axis is not None
+            self.engine.load_xml(self.backgrounds[None][0], self.name)
+            self.use_sustained_flasks()
+            tree = self.options.tree
+            if "tree" in self.options.parts:
+                goal = self.goal.guided_by({axis: 1})
+                # 프로브는 짧은 경로 세 개만 선투자하고 정식 라운드에 전체 예산을 남긴다.
+                for _ in range(3):
+                    points = self.engine.summary()["points"]
+                    nodes = [
+                        n
+                        for n in self.engine.nodes(
+                            allocated=False,
+                            types=["Normal", "Notable"],
+                            max_path_dist=min(
+                                tree.horizon,
+                                max(0, points["available"] - points["used"]),
+                            ),
+                            paths=True,
+                        )
+                        if n.get("path")
+                        and not n.get("ascendancy")
+                        and not tree.excluded.intersection(n["path"])
+                        and not n.get("unsupported")
+                    ]
+                    if not nodes:
+                        break
+                    values = self.engine.what_if(
+                        [{"addNodes": n["path"]} for n in nodes],
+                        stats=goal.stats,
+                        full_dps="FullDPS" in goal.stats,
+                    )
+                    base = values["base"]["stats"]
+                    scored = [
+                        (
+                            (goal.fitness(r["stats"]) - goal.fitness(base))
+                            / len(n["path"]),
+                            n["id"],
+                        )
+                        for n, r in zip(nodes, values["results"])
+                        if r["stats"].get(axis, 0) > base.get(axis, 0)
+                    ]
+                    if not scored or max(scored)[0] <= 0:
+                        break
+                    self.engine.allocate(max(scored)[1])
+            self.use_sustained_flasks()
+            self.backgrounds[axis] = (
+                self.engine.save_xml(),
+                self.fitness(),
+                self.engine.evaluate(["LifeUnreserved", "ChaosMaximumHitTaken"])[
+                    "stats"
+                ],
+            )
+        self.seed, self.baseline, self.before = self.backgrounds[axis]
 
     def use_sustained_flasks(self) -> None:
         for slot in _gaps(self.engine.item_slots()):
@@ -239,22 +339,29 @@ class _Probes:
         )
 
     def piece(
-        self, m: Modifier, role: str, *, consumes: tuple[str, ...] | None = None
+        self,
+        m: Modifier,
+        role: str,
+        *,
+        consumes: tuple[str, ...] | None = None,
+        socket: str | None = None,
     ) -> SynergyPiece:
         row = m.row
         items: dict[str, Mapping[str, Any]] = {}
         ascendancy = bloodline = None
         passives: tuple[str | int, ...] = ()
         if row["kind"] == "unique":
-            if not m.slot:
+            if not m.slot and not socket:
                 raise DiscoverError("jewel needs a physical socket")
             slot = (
                 self.flask_slot if m.slot == "Flask 1" and self.flask_slot else m.slot
             )
+            slot = socket or slot
+            assert slot is not None
             items[slot] = m.item
             if role == "safeguard" and m.slot == "Flask 1":
                 consumes = (_stat(slot),)
-        else:
+        elif row["kind"] != "support":
             owner = row.get("ascendancy")
             if owner in self.secondary:
                 bloodline = owner
@@ -267,7 +374,16 @@ class _Probes:
             [m.item["variant"]] if "variant" in m.item else []
         )
         name = f"{m.name} [{', '.join(selectors)}]" if selectors else m.name
-        arch = Archetype(name, ascendancy, bloodline, items, passives=passives)
+        if socket:
+            name = f"{name} ({socket})"
+        arch = Archetype(
+            name,
+            ascendancy,
+            bloodline,
+            items,
+            passives=passives,
+            supports=(name,) if row["kind"] == "support" else (),
+        )
         return SynergyPiece(
             name,
             role,
@@ -503,6 +619,64 @@ class _Probes:
                         ):
                             yield _Plan(pieces, dep, self.piece(converter, "enabler"))
 
+    def stack_plans(self) -> Iterator[_Plan]:
+        def usable(mod: Modifier) -> bool:
+            if mod.row["kind"] == "support":
+                return (
+                    bool(self.applies["support:" + mod.name])
+                    and mod.name not in self.options.supports.excluded
+                )
+            if mod.row.get("itemType") == "Jewel":
+                return bool(self.stack_sockets)
+            if mod.slot and mod.slot in self.socket_demand:
+                if mod.name not in self.stack_items:
+                    self.stack_items[mod.name] = self.engine.unique(mod.name)
+                return (
+                    self.stack_items[mod.name]["largestLink"]
+                    >= self.socket_demand[mod.slot]
+                )
+            return True
+
+        for p, dep, providers in self.graph.stacks(usable):
+            key = dep["key"]
+            choices: Iterable[str | None] = (
+                self.stack_sockets
+                if any(m.row.get("itemType") == "Jewel" for m in providers)
+                else (None,)
+            )
+            for socket in choices:
+                pieces = [
+                    self.piece(
+                        p, "payoff", consumes=tuple(dict.fromkeys((key, *p.inputs)))
+                    )
+                ]
+                for m in providers:
+                    supplier = self.piece(
+                        m,
+                        "enabler",
+                        socket=socket if m.row.get("itemType") == "Jewel" else None,
+                    )
+                    if p.slot and m.slot == p.slot:
+                        other = "Ring 2" if p.slot == "Ring 1" else "Weapon 2"
+                        label = (
+                            f"{m.name} ({other})" if m.name == p.name else supplier.name
+                        )
+                        supplier = replace(
+                            supplier,
+                            name=label,
+                            archetype=replace(
+                                supplier.archetype, name=label, items={other: m.item}
+                            ),
+                        )
+                    pieces.append(supplier)
+                yield _Plan(
+                    tuple(pieces),
+                    activation=key,
+                    dependency=dep,
+                    stack=key.removeprefix("stat:"),
+                    payoff_line=p.row.get("explicitIndex"),
+                )
+
     def pair_plans(self, shrine: bool) -> Iterator[_Plan]:
         graph = self.graph
         pairs = (
@@ -580,6 +754,10 @@ class _Probes:
         if plan.reservation:
             pieces = (*pieces, self.reserve(plan))
         arch = _join(pieces)
+        if plan.stack:
+            arch = replace(
+                arch, name=f"{arch.name} [{plan.stack}]", stack_stats={plan.stack: 1.0}
+            )
         if plan.reservation:
             self.apply(arch)
         self.use_sustained_flasks()
@@ -641,6 +819,35 @@ class _Probes:
                     "shrine availability does not establish an active shrine buff"
                 )
             combined_input = engine.modifier_inputs([key])[key]
+            if plan.stack:
+                conditions = [
+                    k
+                    for k in pieces[0].inputs
+                    if k.startswith("condition:") and "{" not in k
+                ]
+                if conditions and not all(engine.modifier_inputs(conditions).values()):
+                    raise DiscoverError("stacking payoff condition is inactive")
+                if plan.payoff_line:
+                    slot, spec = next(
+                        (s, i)
+                        for s, i in pieces[0].archetype.items.items()
+                        if "unique" in i
+                    )
+                    engine.equip(slot, **spec, without=[plan.payoff_line])
+                    try:
+                        if self.fitness() >= score * (1 - 1e-9):
+                            raise DiscoverError(
+                                "removing the scaling modifier preserved the goal"
+                            )
+                    finally:
+                        engine.equip(slot, **spec)
+                for slot in arch.items:
+                    if slot.startswith("Jewel "):
+                        engine.unequip(slot)
+                        if engine.modifier_inputs([key])[key] >= combined_input:
+                            raise DiscoverError(
+                                "jewel did not supply the stacking stat on its allocated path"
+                            )
             self.apply(pieces[0].archetype)
             self.use_sustained_flasks()
             alone_input = engine.modifier_inputs([key])[key]
@@ -662,11 +869,11 @@ class _Probes:
                 raise DiscoverError("supplier did not increase the payoff input")
         gains = {}
         for piece in pieces:
-            key = repr(piece.archetype)
-            if key not in self.singles:
+            single = (plan.stack, repr(piece.archetype))
+            if single not in self.singles:
                 self.apply(piece.archetype)
-                self.singles[key] = self.fitness() - self.baseline
-            gains[piece.name] = self.singles[key]
+                self.singles[single] = self.fitness() - self.baseline
+            gains[piece.name] = self.singles[single]
         excess = score - self.baseline - sum(max(0, g) for g in gains.values())
         if excess <= max(abs(score), abs(self.baseline)) * 1e-9:
             raise DiscoverError("no super-additive gain")
@@ -718,6 +925,7 @@ def synthesize_synergies(
             probe.reservation_plans(),
             probe.pair_plans(True),
             probe.pair_plans(False),
+            probe.stack_plans(),
         )
         for plans in zip_longest(*lanes):
             for plan in plans:
@@ -725,6 +933,7 @@ def synthesize_synergies(
                     continue
                 tried += 1
                 try:
+                    probe.focus(plan.stack)
                     result = probe.measure(plan)
                 except DiscoverError as error:
                     rejected[str(error)] += 1
@@ -734,11 +943,15 @@ def synthesize_synergies(
                         raise
                     rejected[error.code] += 1
                     continue
+                finally:
+                    probe.focus(None)
                 key = repr(result.archetype)
                 found[key] = result
             if tried >= options.max_probes:
                 break
-    ranked = sorted(found.values(), key=lambda b: b.synergy_excess, reverse=True)
+    ranked = sorted(
+        found.values(), key=lambda b: (b.bundle_fitness, b.synergy_excess), reverse=True
+    )
     distinct: dict[tuple[Any, ...], SynergyBundle] = {}
     for b in ranked:
         arch = b.archetype
@@ -746,6 +959,8 @@ def synthesize_synergies(
             arch.ascendancy,
             arch.bloodline,
             arch.passives,
+            arch.supports,
+            tuple(sorted(arch.stack_stats.items())),
             tuple(
                 sorted(
                     (s, i.get("unique")) for s, i in arch.items.items() if "unique" in i

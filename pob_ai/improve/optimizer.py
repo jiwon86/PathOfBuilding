@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Collection
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any
 
 from pob_ai.engine import Engine, blocking_warnings
@@ -14,6 +14,7 @@ from pob_ai.search import (
     BuildSearchOptions,
     BuildSearchResult,
     Goal,
+    Purchase,
     Requirement,
     balanced_goal,
     search_build,
@@ -358,6 +359,8 @@ class UpgradeResult:
     before_code: str
     after_code: str
     reason: str | None
+    spent_divines: float | None = None
+    purchases: list[Purchase] = field(default_factory=list)
 
     def report(self) -> dict[str, Any]:
         return {
@@ -369,6 +372,14 @@ class UpgradeResult:
             "after": self.after,
             "changes": self.changes,
             "plan": self.plan,
+            **(
+                {
+                    "spent_divines": self.spent_divines,
+                    "purchases": [asdict(p) for p in self.purchases],
+                }
+                if self.spent_divines is not None
+                else {}
+            ),
             "rounds": self.rounds,
         }
 
@@ -422,7 +433,24 @@ def improve_build(
     opts, plan = plan_search(
         engine, budget, options, set(before.nodes), frozenset(pinned_slots), links
     )
-    plan["budget"] = asdict(budget)
+    if budget.prices is not None:
+        opts = replace(
+            opts,
+            prices=budget.prices,
+            max_divines=budget.max_divines,
+            max_item_divines=budget.max_item_divines,
+        )
+    plan["budget"] = {
+        f.name: getattr(budget, f.name)
+        for f in fields(budget)
+        if f.name not in {"prices", "max_divines", "max_item_divines"}
+    }
+    if opts.prices is not None:
+        plan["budget"].update(
+            league=opts.prices.league,
+            max_divines=opts.max_divines,
+            max_item_divines=opts.max_item_divines,
+        )
     if options.endgame:
         plan["preserve_full_elemental_avoidance"] = preserve_avoidance
     start, name, code = (
@@ -431,7 +459,7 @@ def improve_build(
         engine.export_code(),
     )
     try:
-        search = search_build(engine, goal, opts, progress)
+        search = search_build(engine, goal, opts, progress, existing_items_owned=True)
         reason = None
         if search.fitness > search.fitness_before:
             after = _Snapshot.read(engine)
@@ -484,6 +512,12 @@ def improve_build(
             before_code=code,
             after_code=search.code if reason is None else code,
             reason=reason,
+            spent_divines=(
+                0.0
+                if reason and search.spent_divines is not None
+                else search.spent_divines
+            ),
+            purchases=[] if reason else search.purchases,
         )
     except BaseException:
         if not engine.closed:

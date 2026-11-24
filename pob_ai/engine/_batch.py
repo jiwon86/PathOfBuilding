@@ -21,6 +21,7 @@ MUTATIONS = REPLACE_BUILD | {
     "config.set",
     "skills.set",
     "skills.add_groups",
+    "skills.select_group",
     "skills.change_gem",
     "tree.set",
     "tree.allocate",

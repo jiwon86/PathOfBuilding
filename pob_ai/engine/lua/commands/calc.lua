@@ -8,6 +8,7 @@ local circumstances = require("pob_ai.circumstances")
 local stats = require("pob_ai.stats")
 local flasks = require("pob_ai.flasks")
 local calculator = require("pob_ai.calculator")
+local itemKeys = require("pob_ai.itemkeys")
 
 local commands = { }
 
@@ -25,8 +26,10 @@ commands["calc.modifier_inputs"] = function(params)
 		if kind == "condition" then values[key] = db:GetCondition(name, cfg) and true or false
 		elseif kind == "count" then values[key] = db:GetMultiplier(name, cfg)
 		elseif kind == "stat" then values[key] = db:GetStat(name, cfg)
+		elseif kind == "base" then values[key] = build.calcsTab.mainEnv.modDB:Sum("BASE", nil, name)
 		elseif kind == "flag" and ModFlag[name] then values[key] = bit.band(cfg.flags or 0, ModFlag[name]) ~= 0
-		else support.fail("invalid_argument", "expected a condition, counter, stat or skill flag: " .. key) end
+		elseif kind == "support" then values[key] = calcLib.canGrantedEffectSupportActiveSkill(gems.find(name).grantedEffect, actor.mainSkill) and true or false
+		else support.fail("invalid_argument", "expected a condition, counter, stat, global base modifier or skill flag: " .. key) end
 	end
 	return values
 end
@@ -261,6 +264,8 @@ commands["calc.what_if"] = function(params)
 	local function run()
 		local known = { }
 		local nodeKey
+		local itemKey, lookup, remember
+		if accelerated then itemKey, lookup, remember = itemKeys.forSelection(params.stats, fullDps) end
 		for index, case in ipairs(prepared) do
 			local function calculate()
 				support.resetItemSupportFlags()
@@ -300,10 +305,12 @@ commands["calc.what_if"] = function(params)
 				support.resetItemSupportFlags()
 				key = gems.inactiveSupportKey(case.gemChange)
 			end
-			local outcome = key and known[key]
+			local inventoryKey = itemKey and itemKey(case)
+			local outcome = inventoryKey and lookup(inventoryKey) or key and known[key]
 			if not outcome then
 				outcome = { stats = case.circumstances and circumstances.with(case.circumstances, withGems) or withGems() }
 				if key then known[key] = outcome end
+				if inventoryKey then remember(inventoryKey, outcome) end
 			end
 			results[index] = outcome
 		end

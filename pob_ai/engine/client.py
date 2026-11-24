@@ -502,6 +502,16 @@ class Engine:
         """
         return self.call("skills.add_groups", groups=list(groups))
 
+    def select_skill_group(
+        self, group: int, *, include_in_full_dps: bool | None = None
+    ) -> dict[str, Any]:
+        """기존 젬 설정을 보존하며 해당 그룹의 스킬 비용과 피해를 계산한다."""
+        return self.call(
+            "skills.select_group",
+            group=group,
+            **_without_none(includeInFullDPS=include_in_full_dps),
+        )
+
     def change_gem(
         self,
         group: int,
@@ -512,6 +522,7 @@ class Engine:
         level: int | None = None,
         slot: str | None = None,
         skill_part: int | None = None,
+        count: int | None = None,
     ) -> dict[str, Any]:
         """Replace, append or remove a gem in place. Index 1 in the next group creates a
         standalone group at the optional equipment slot. Existing groups retain their settings.
@@ -522,7 +533,7 @@ class Engine:
             index=index,
             name=name,
             quality=quality,
-            **_without_none(level=level, slot=slot, skillPart=skill_part),
+            **_without_none(level=level, slot=slot, skillPart=skill_part, count=count),
         )
 
     # ------------------------------------------------------------------------------------------
@@ -778,7 +789,7 @@ class Engine:
         return self.call("calc.evaluate", **_without_none(stats=stats))
 
     def modifier_inputs(self, keys: Sequence[str]) -> dict[str, Any]:
-        """Resolved conditions, counters, stats and applicability flags of the active skill."""
+        """스킬의 조건·카운터·출력·플래그, 또는 `base:이름`으로 전역 BASE 합을 읽는다."""
         return self.call("calc.modifier_inputs", keys=list(keys))
 
     def what_if(

@@ -91,6 +91,24 @@ commands["skills.get"] = function(params)
 	support.requireBuild()
 	local result = describeGroups()
 	if support.optional(params, "appliedSupports", "boolean", false) then
+		local player = build.calcsTab.mainEnv.player
+		local main = player.mainSkill
+		local flags = main.skillFlags
+		if flags.selfCast and not (flags.disable or flags.triggered or main.triggeredBy or flags.brand or flags.minion or main.skillTypes[SkillType.Vaal]) then
+			if flags.spell then result.mainDelivery = "spell"
+			elseif flags.attack and player.weaponData1.type == "Bow" then result.mainDelivery = "bow" end
+		end
+		-- 아이템이 부여했거나 다른 그룹에 배치한 토템도 같은 소환 한도를 쓴다.
+		local activeGroups = { }
+		for _, skill in ipairs(player.activeSkillList) do
+			if skill.socketGroup and skill.skillFlags.totem and not skill.skillFlags.disable then
+				activeGroups[skill.socketGroup] = true
+			end
+		end
+		result.activeTotemGroups = support.array()
+		for index, group in ipairs(build.skillsTab.socketGroupList) do
+			if activeGroups[group] then table.insert(result.activeTotemGroups, index) end
+		end
 		-- 실제 주 스킬에 적용된 보조 효과를 장착한 젬 이름으로 돌려준다.
 		result.appliedSupports = support.array()
 		for _, effect in ipairs(build.calcsTab.mainEnv.player.mainSkill.effectList or { }) do
@@ -100,6 +118,20 @@ commands["skills.get"] = function(params)
 		end
 	end
 	return result
+end
+
+-- 그룹의 반입 설정과 젬을 보존하면서 계산할 주 스킬과 Full DPS 체크를 바꾼다.
+commands["skills.select_group"] = function(params)
+	support.requireBuild()
+	local index = support.integer(support.required(params, "group", "number"), "group")
+	local group = build.skillsTab.socketGroupList[index]
+	if not group then support.fail("invalid_argument", "unknown socket group " .. index) end
+	local include = support.optional(params, "includeInFullDPS", "boolean")
+	if include ~= nil then group.includeInFullDPS = include end
+	build.mainSocketGroup = index
+	build.modFlag = true
+	support.rebuild(group)
+	return describeGroups()
 end
 
 --- Replace all socket groups. Each group: {label?, slot?, enabled?, includeInFullDPS?, mainActiveSkill?,
