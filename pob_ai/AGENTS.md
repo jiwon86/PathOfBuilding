@@ -15,6 +15,7 @@ root.
 | `improve/` | Upgrading an imported character within slot and refund budgets, preserving its core and reporting the actual changes. | `improve/AGENTS.md` |
 | `ladder/` | Real characters as the yardstick: taken from poe.ninja one at a time and kept on disk. | `ladder/AGENTS.md` |
 | `discover/` | Finding build ideas: what fits a skill unusually well and is not what the characters using it do, measured on real characters, and why it fits; then a whole build made around an idea, next to the same search without it. | `discover/AGENTS.md` |
+| `companion/` | Joint leader and mercenary search from native PartyTab buffs, allocated Luminary passives and the two characters' resources. | `python -m pob_ai.companion --help` |
 | `agent/` | Tools for a language model to design builds with, served over MCP. The model decides what kind of build it is and whether the result could be played. | `agent/AGENTS.md` |
 | `tests/` | The pytest suite, one folder per package, with shared fixtures and helpers. | below |
 | `out/` | Builds exported through the agent's tools. Ignored by git. | |

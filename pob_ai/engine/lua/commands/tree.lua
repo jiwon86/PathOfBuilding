@@ -93,6 +93,7 @@ commands["tree.nodes"] = function(params)
 	local allocated = support.optional(params, "allocated", "boolean")
 	local maxPathDist = support.optional(params, "maxPathDist", "number")
 	local paths = support.optional(params, "paths", "boolean", false)
+	local ascendancy = support.optional(params, "ascendancy", "string")
 	local typeSet
 	local types = support.list(params, "types", true)
 	if types then
@@ -105,6 +106,7 @@ commands["tree.nodes"] = function(params)
 	local nodes = support.array()
 	for _, node in pairs(spec.nodes) do
 		local include = (allocated == nil or (node.alloc == true) == allocated) and (not typeSet or typeSet[node.type])
+			and (not ascendancy or node.ascendancyName == ascendancy)
 		if include and maxPathDist then
 			include = (passives.pathDist(node) or math.huge) <= maxPathDist
 		end

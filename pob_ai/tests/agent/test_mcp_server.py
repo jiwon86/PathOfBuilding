@@ -127,6 +127,36 @@ def test_server_introduces_itself_with_instructions_tools_and_a_prompt(
     converse(repo_root, tmp_path, conversation)
 
 
+def test_companion_job_publishes_both_desktop_codes(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    async def conversation(session: ClientSession, _: types.InitializeResult) -> None:
+        started = answer(
+            await session.call_tool(
+                "optimize_companion", {"build": "duo", "max_trials": 1}
+            )
+        )
+        assert started == {"state": "running", "build": "duo"}
+        status = answer(
+            await session.call_tool(
+                "search_status", {"build": "duo", "wait_seconds": 50}
+            )
+        )
+        assert status["state"] == "finished", status
+        pair = status["companion"]
+        assert pair["permanentLessDamage"] is None and pair["sustainable"]
+        for actor in ("leader", "mercenary"):
+            assert (
+                Path(pair[actor + "File"]).read_text("ascii") == pair[actor + "_code"]
+            )
+        assert (
+            json.loads(Path(pair["reportFile"]).read_text("utf-8"))["score"]
+            == pair["score"]
+        )
+
+    converse(repo_root, tmp_path, conversation)
+
+
 def test_alternate_variants_and_flask_upkeep_over_stdio(
     repo_root: Path, tmp_path: Path
 ) -> None:

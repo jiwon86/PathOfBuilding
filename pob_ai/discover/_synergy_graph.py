@@ -11,6 +11,7 @@ from typing import Any
 from pob_ai.search import STACKING_STATS, Goal
 
 from .interactions import InteractionIndex
+from ._synergy_puzzles import PuzzleIndex
 
 RESERVED = ("condition:LowLife", "stat:LifeReserved", "stat:LifeReservedPercent")
 GUARDS = ("stat:ChaosNotBypassEnergyShield", "stat:ChaosDamageTakenFromManaBeforeLife")
@@ -65,6 +66,11 @@ class Modifier:
     @property
     def item(self) -> dict[str, Any]:
         spec: dict[str, Any] = {"unique": self.name}
+        selections = self.row.get("variantSelections")
+        if selections:
+            selected = next((s for s in selections if s["selected"]), selections[0])
+            spec["variant_groups"] = {str(selected["group"]): selected["id"]}
+            return spec
         variants = self.row.get("variants", ())
         if variants and (
             self.row.get("grantedKeystone") or not self.row.get("selected", True)
@@ -108,7 +114,8 @@ class Modifier:
 
 def _stack_strength(
     pair: tuple[Modifier, dict[str, Any]],
-) -> tuple[bool, bool, bool, float]:
+    hit_outputs: set[str],
+) -> tuple[bool, bool, bool, bool, float]:
     payoff, dep = pair
     return (
         payoff.row["kind"] == "support" or bool(payoff.effect.get("skillFlags")),
@@ -116,6 +123,7 @@ def _stack_strength(
             k.startswith("condition:") and "{Hand}" not in k for k in payoff.inputs
         ),
         payoff.output.removeprefix("stat:") in _HIT_DAMAGE,
+        payoff.output in hit_outputs,
         (payoff.effect.get("value") or 0)
         * (dep.get("percent") or 1)
         / (dep.get("div") or 1),
@@ -145,13 +153,16 @@ class Graph:
         query: str | None,
         topic: str | None,
         skill_flags: set[str],
+        hit_outputs: set[str],
     ):
+        self.hit_outputs = hit_outputs
         self.outputs: dict[str, list[Modifier]] = defaultdict(list)
         self.payoffs: dict[str, list[Modifier]] = defaultdict(list)
         self.scaling: dict[str, list[tuple[Modifier, dict[str, Any]]]] = defaultdict(
             list
         )
         self.converters: list[Modifier] = []
+        self.puzzles = PuzzleIndex()
         self.no_flasks: set[str] = set()
         self.matches = [
             (text.casefold(), {r["name"] for r in index.modifier_rows(text)})
@@ -168,12 +179,25 @@ class Graph:
                 not v.startswith(("Pre ", "Legacy")) for v in row.get("variants", ())
             ):
                 continue
+            if (
+                row.get("variantGroups")
+                and not row.get("selected")
+                and not row.get("variantSelections")
+            ):
+                continue
             for effect in row["effects"]:
-                if effect.get("within") or (effect.get("value") or 0) < 0:
+                if effect.get("within"):
                     continue
                 mod = Modifier(
                     row, effect, skill_flags.issuperset(effect.get("skillFlags", ()))
                 )
+                versions = row.get("versions", ())
+                if (not versions or "Current" in versions) and not any(
+                    "(Pre " in selector for selector in mod.item.get("alt_variants", ())
+                ):
+                    self.puzzles.add(mod, _relevant(mod.output, goal))
+                if row.get("itemKeystone") or (effect.get("value") or 0) < 0:
+                    continue
                 if (
                     row.get("selected", True)
                     and mod.matches_skill
@@ -304,7 +328,11 @@ class Graph:
             ]
             by_payoff = []
             seen = set()
-            for p, dep in sorted(effects, key=_stack_strength, reverse=True):
+            for p, dep in sorted(
+                effects,
+                key=lambda p: _stack_strength(p, self.hit_outputs),
+                reverse=True,
+            ):
                 if p.name in seen or p.row.get("itemType") == "Jewel" or not usable(p):
                     continue
                 seen.add(p.name)

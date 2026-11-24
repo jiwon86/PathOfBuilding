@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator
 from weakref import WeakValueDictionary
 
 from pob_ai.discover import DiscoverError
+from pob_ai.companion import CompanionError
 from pob_ai.engine import Engine, EngineError
 from pob_ai.improve import ImproveError
 from pob_ai.search import BuildSearchResult, Goal, SearchError
@@ -46,6 +47,7 @@ class SearchJob:
         try:
             self.result = run(self.progress.append)
         except (
+            CompanionError,
             SearchError,
             EngineError,
             DiscoverError,

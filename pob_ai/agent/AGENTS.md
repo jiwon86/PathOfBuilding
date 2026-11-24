@@ -17,6 +17,7 @@ and what a model is told about them, and serves them over the Model Context Prot
 | `tools/ideas.py` | The agent's idea input, comparison of both finished builds and paired share code export. |
 | `tools/inspection.py` | Build reports, compact diagnosis, stats, comparisons, and exports. |
 | `tools/validation.py` | Judging a build (`pob_ai.validate`), and real characters to set it next to (`pob_ai.ladder`). |
+| `tools/companion.py` | Starting a two-character Luminary job and publishing the resulting PoB codes with their shared report. |
 | `tools/common.py` | The context the tools share and schema helpers. |
 | `gamedata.py` | The static game data behind the lookups, read from an engine once. |
 | `builds.py` | The builds being worked on: one engine each, pins, goal, steering, the running search. |

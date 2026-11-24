@@ -59,6 +59,7 @@ local function startBuild(name, xmlText)
 end
 
 local function composeXml()
+	require("pob_ai.party").linkExport()
 	local xmlText = build:SaveDB("pob_ai")
 	if not xmlText then
 		support.checkEngineError()

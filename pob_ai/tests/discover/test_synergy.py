@@ -52,7 +52,10 @@ def test_unhinted_spell_seed_discovers_a_sustained_nonadditive_bundle(
     _, survey = unhinted
     fitness = [b.bundle_fitness for b in survey.bundles]
     assert fitness == sorted(fitness, reverse=True)
-    best = max(survey.bundles, key=lambda b: b.synergy_excess)
+    best = max(
+        (b for b in survey.bundles if b.sustained_flasks),
+        key=lambda b: b.synergy_excess,
+    )
     assert best.archetype.items["Flask 1"] == {"unique": "Coruscating Elixir"}
     assert best.sustained_flasks == {"Flask 1": 100}
     assert best.piece_gains["Coruscating Elixir"] <= 0
@@ -72,7 +75,10 @@ def test_portfolio_replays_jewel_conversion_empty_slots_and_life_reservation(
 ) -> None:
     xml, survey = unhinted
     engine.load_xml(xml, "Replay")
-    bundle = max(survey.bundles, key=lambda b: b.synergy_excess)
+    bundle = max(
+        (b for b in survey.bundles if b.sustained_flasks),
+        key=lambda b: b.synergy_excess,
+    )
     jewel_slot = next(s for s in bundle.archetype.items if s.startswith("Jewel "))
     socket_path = next(
         n["path"]

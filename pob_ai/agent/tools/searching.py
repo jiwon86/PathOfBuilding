@@ -365,7 +365,7 @@ def tools(context: Context) -> list[Tool]:
                 arguments.get("query"),
                 arguments.get("topic"),
                 arguments.get("limit", 8),
-                arguments.get("max_probes", 36),
+                arguments.get("max_probes", SynergyOptions.max_probes),
                 _options(session, {}, session.steering),
             ),
             index=context.data.interactions,
@@ -419,6 +419,14 @@ def tools(context: Context) -> list[Tool]:
                     "pieceGains": bundle.piece_gains,
                     "synergyExcess": bundle.synergy_excess,
                     "sustainedFlasks": bundle.sustained_flasks,
+                    **(
+                        {
+                            "measuredStats": bundle.measured_stats,
+                            "withoutPiece": bundle.without_piece,
+                        }
+                        if bundle.measured_stats
+                        else {}
+                    ),
                 }
             )
         return {
@@ -596,9 +604,9 @@ def tools(context: Context) -> list[Tool]:
         Tool(
             name="synthesize_synergies",
             description=(
-                "Find combinations from PoB modifier dependencies. Stacking probes develop a common passive "
-                "tree for the bundle and its individual pieces. Ranks feasible super-additive combinations "
-                "by the requested combat goal. Replay the archetype and goal with run_portfolio."
+                "Find super-additive PoB combinations, including full incoming damage conversion and "
+                "charge chains. Shows joint stats and removal trials for these puzzles. Replay the "
+                "returned archetype and goal with run_portfolio."
             ),
             input_schema=schema(
                 {

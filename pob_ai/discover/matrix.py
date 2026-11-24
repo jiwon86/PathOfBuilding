@@ -370,8 +370,11 @@ def sweep_ascendancies(
             )
         return stage
 
+    outer, inner = engine.parallel_copy_limits(options.workers)
+    copy_limit = inner if options.workers > 1 else None
+
     def scout(entry: MatrixEntry) -> BuildSearchOptions | None:
-        with engine.isolated_copy() as worker:
+        with engine.isolated_copy(workers=copy_limit) as worker:
             try:
                 worker.load_xml(template, entry.archetype.name)
                 selected = worker.set_class(
@@ -414,7 +417,7 @@ def sweep_ascendancies(
 
     def finish(entry: MatrixEntry, full: BuildSearchOptions) -> None:
         assert entry.scout is not None
-        with engine.isolated_copy() as worker:
+        with engine.isolated_copy(workers=copy_limit) as worker:
             try:
                 worker.import_code(entry.scout.build.code, entry.archetype.name)
                 individual = candidate_goal(entry)
@@ -464,7 +467,7 @@ def sweep_ascendancies(
             except fail as error:
                 entry.error = f"final: {error}"
 
-    with ThreadPoolExecutor(max_workers=options.workers) as pool:
+    with ThreadPoolExecutor(max_workers=outer) as pool:
         budgets = {
             e.archetype.name: b
             for e, b in zip(entries, pool.map(scout, entries), strict=True)

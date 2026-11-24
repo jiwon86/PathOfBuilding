@@ -9,6 +9,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from .errors import EngineCommandError, EngineError
+from ._workers import available_memory, memory_slots, under_pressure
 
 if TYPE_CHECKING:
     from .client import Engine
@@ -19,6 +20,7 @@ MUTATIONS = REPLACE_BUILD | {
     "build.set_class",
     "build.set_level",
     "config.set",
+    "party.set",
     "skills.set",
     "skills.add_groups",
     "skills.select_group",
@@ -82,7 +84,15 @@ class WhatIfBatches:
             if replica is not None:
                 replica.close()
         self.replicas = [None] * (self.workers - 1)
+        self.synced = [0] * (self.workers - 1)
+        self.pending = [None] * (self.workers - 1)
         self.pool = None
+
+    def trim_under_pressure(
+        self, available: int | None, *, replacing: bool = False
+    ) -> None:
+        if under_pressure(available) or (replacing and not memory_slots(available)):
+            self.close()
 
     @staticmethod
     def _replay(
@@ -98,8 +108,7 @@ class WhatIfBatches:
         self, owner: Engine, index: int, cases: list[Any], options: dict[str, Any]
     ) -> dict[str, Any]:
         replica = self.replicas[index]
-        if replica is None:
-            replica = self.replicas[index] = owner._replica()
+        assert replica is not None
         pending = self.pending[index]
         if pending is not None:
             pending.result()
@@ -117,6 +126,8 @@ class WhatIfBatches:
     ) -> dict[str, Any]:
         if self.workers == 1:
             return owner._request("calc.what_if", cases=cases, **options)
+        if any(self.replicas):
+            self.trim_under_pressure(available_memory())
         first = cases[0] if cases and isinstance(cases[0], dict) else {}
         kind = next(
             (
@@ -166,7 +177,15 @@ class WhatIfBatches:
                         change[2] for change in self.changes[min(self.synced[:warm]) :]
                     )
                 parallel = saving > debt + 0.008
-        if not parallel:
+        if parallel:
+            # 실제로 확보한 워커 수를 먼저 정한 뒤 전체 후보를 순서대로 분할한다.
+            for index in range(warm, width - 1):
+                replica = owner._replica()
+                if replica is None:
+                    width = index + 1
+                    break
+                self.replicas[index] = replica
+        if not parallel or width == 1:
             start = perf_counter()
             answer = owner._request("calc.what_if", cases=cases, **options)
             if self.automatic and len(cases) >= 8:

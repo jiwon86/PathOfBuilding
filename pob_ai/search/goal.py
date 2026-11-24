@@ -79,12 +79,16 @@ class Requirement:
         return "+".join(self.stats)
 
     def shortfall(self, stats: Stats) -> float:
+        return max(0.0, -self.margin(stats))
+
+    def margin(self, stats: Stats) -> float:
+        """같은 요구 조건에서 사용 가능한 수치와 필요한 수치의 차이."""
         needed = (
             _value(stats, self.minimum)
             if isinstance(self.minimum, str)
             else float(self.minimum)
         )
-        return max(0.0, needed - self._available(stats))
+        return self._available(stats) - needed
 
     def _available(self, stats: Stats) -> float:
         return sum(_value(stats, name) for name in self.stats)

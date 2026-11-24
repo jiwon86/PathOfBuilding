@@ -104,13 +104,38 @@ local function selectionNames(allowed, labels)
 	end
 end
 
-local function uniqueLines(item, keystones)
+local function rollEndpoints(line, mod)
+	for _, effect in ipairs(line.effects) do
+		if effect.type == "BASE" and not effect.within and (effect.stat:match("Resist$") or effect.stat:match("DamageTakenAs%a+$")) and mod.line:find("%(") then
+			-- 아이템 편집기의 범위 적용과 같은 파서를 써서 부호가 바뀌는 옵션도 그대로 전달한다.
+			for roll = 0, 1 do
+				local ranged = itemLib.applyRange(mod.line, roll, mod.valueScalar, mod.corruptedRange)
+				local parsed, extra = modLib.parseMod(ranged)
+				if not extra then
+					for _, value in ipairs(parsed or { }) do
+						if effectKey(value.name) == effect.stat and value.type == "BASE" and type(value.value) == "number" then
+							effect["roll" .. roll] = value.value
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+local function uniqueLines(item, keystones, tree)
 	local lines = support.array()
 	local function collect(modLines, kind)
 		local selectedIndex = 0
 		for _, mod in ipairs(modLines or { }) do
 			local status = mod.disabled and "disabled" or (mod.extra or not mod.modList) and "unmodelled" or "parsed"
 			local line = evidence(mod.line, status, mod.modList)
+			-- CalcSetup이 반대편 반지의 장비를 복제하는 효과는 ModParser의 수치 줄이 아니다.
+			if not mod.disabled and item.type == "Ring" and mod.line:lower() == "reflects opposite ring" then
+				line.parse = "parsed"
+				line.effects = support.array({ { stat = "stat:ReflectOppositeRing", type = "FLAG", inputs = support.array() } })
+			end
+			if kind == "explicit" and status == "parsed" then rollEndpoints(line, mod) end
 			line.modifierKind = kind
 			line.selected = item:CheckModLineVariant(mod) and true or false
 			if line.selected and kind == "explicit" then
@@ -120,6 +145,17 @@ local function uniqueLines(item, keystones)
 			line.variants, line.unknownVariantIds = selectionNames(mod.variantList, item.variantList or { })
 			line.versions, line.unknownVersionIds = selectionNames(mod.versionList, item.versionList or { })
 			line.variantGroups = selectionNames(mod.variantGroupList)
+			if mod.variantGroupList and mod.variantList then
+				line.variantSelections = support.array()
+				for group in pairsSortByKey(mod.variantGroupList) do
+					for id in pairsSortByKey(mod.variantList) do
+						if item:IsVariantGroupOptionEligible(group, id) then
+							table.insert(line.variantSelections, { group = group, id = id, name = item.variantList[id],
+								selected = item.variantGroupSelections[group] == id })
+						end
+					end
+				end
+			end
 			lines[#lines + 1] = line
 			-- 주얼 옵션이 실제로 변환하는 키스톤의 파싱 결과를 같은 선택 조건으로 연결한다.
 			for _, parsed in ipairs(mod.modList or { }) do
@@ -136,12 +172,18 @@ local function uniqueLines(item, keystones)
 				local val = parsed.name == "JewelData" and parsed.value
 				local owner = val and val.key == "conqueredBy" and val.value.conqueror
 				local node = owner and keystones[owner.type .. "_keystone_" .. owner.id]
+				-- 장착만으로 발동하는 키스톤은 PoB의 mergeKeystones와 같은 사전에서 찾는다.
+				local itemNode = status == "parsed" and parsed.name == "Keystone" and #parsed == 0
+					and type(parsed.value) == "string" and tree.keystoneMap[parsed.value]
+				node = node or itemNode
 				if node then
 					for i, text in ipairs(node.sd) do
 						local mods = node.mods[i]
 						if mods and mods.list and not mods.extra then
 							local grant = evidence(text, "parsed", mods.list)
-							grant.grantedKeystone, grant.selected, grant.variants = node.dn, line.selected, line.variants
+							if itemNode then grant.itemKeystone = node.dn else grant.grantedKeystone = node.dn end
+							grant.selected, grant.variants, grant.versions = line.selected, line.variants, line.versions
+							grant.variantGroups, grant.variantSelections = line.variantGroups, line.variantSelections
 							lines[#lines + 1] = grant
 						end
 					end
@@ -180,7 +222,7 @@ function M.read()
 		sources[#sources + 1] = {
 			kind = "unique", name = item.title, itemType = item.type, weaponForm = crafting.weaponForm(item.base),
 			altVariantSlots = altSlots > 0 and altSlots or nil, altVariants = altSlots > 0 and altVariants or nil,
-			catalogueBase = item.baseName, lines = uniqueLines(item, keystones),
+			catalogueBase = item.baseName, lines = uniqueLines(item, keystones, tree),
 		}
 	end
 	local labels = { }

@@ -16,6 +16,7 @@ Choose the class, ascendancy, main skill and delivery (self-cast, totem, trap, m
 find_gems marks delivery supports with changesHowSkillIsUsed. Choose movement, guard and utility skills. \
 Pin core items with equip_item and keystones with allocate_passive. Set combat assumptions with set_config.
 
+optimize_companion jointly searches a Luminary and permanent mercenary. Poll search_status for both PoB codes and link upkeep.
 search_build compares links, equipment, flasks, jewels, passives, anoints, weapon pairs, bench crafts \
 and Eldritch implicits from level 75. skill_package fits buffs and curses to sockets and resources. \
 rare_tier sets craft quality. endgame adds amplified bases, variants, clusters, Mageblood enchants, \

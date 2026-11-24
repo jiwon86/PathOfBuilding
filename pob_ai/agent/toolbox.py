@@ -14,7 +14,8 @@ import jsonschema
 
 from pob_ai.diagnose import DiagnoseError
 from pob_ai.discover import DiscoverError
-from pob_ai.engine import EngineCommandError, EngineError
+from pob_ai.engine import EngineCommandError, EngineError, EngineStartupError
+from pob_ai.companion import CompanionError
 from pob_ai.improve import ImproveError
 from pob_ai.search import SearchError
 from pob_ai.ladder import LadderError
@@ -75,6 +76,7 @@ class Toolbox:
             detail = f" {error.details}" if error.details else ""
             raise ToolError(f"{name}: {error.code}: {error.message}{detail}") from error
         except (
+            CompanionError,
             DiagnoseError,
             DiscoverError,
             ImproveError,
@@ -86,6 +88,10 @@ class Toolbox:
             if name == "load_build":
                 raise ToolError(
                     f"{name}: the import engine failed ({error})"
+                ) from error
+            if isinstance(error, EngineStartupError):
+                raise ToolError(
+                    f"{name}: could not start a PoB worker ({error})"
                 ) from error
             # The engine process died or stopped answering; the build it held is gone.
             raise ToolError(

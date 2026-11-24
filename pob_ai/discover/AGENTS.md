@@ -17,6 +17,7 @@ builds on novel ideas that work, not the most damage.
 | `portfolio.py` | `run_portfolio` scouts named archetypes on identical starting XML, develops the finalists and leaves the winner loaded. |
 | `matrix.py` | `sweep_ascendancies` extracts a common item and skill core, scouts each ascendancy from zero points, then ranks and exports the finalists. |
 | `_synergy_graph.py` | Matches parsed modifier inputs with equipment, current item variants and reachable passive effects. |
+| `_synergy_puzzles.py` | Finds minimal incoming-damage conversion subsets and directed paths from maximum charge suppliers through equality and activation to per-charge rewards. |
 | `synergy.py` | `synthesize_synergies` builds and measures joint hypotheses on an isolated copy of the loaded character. |
 | `__main__.py` | `python -m pob_ai.discover uniques --skill <name> [--unworn] [--why N]`, and `try --class … --skill … --unique SLOT TITLE [--with-skills "GEM,GEM"]`. |
 
@@ -101,8 +102,13 @@ Use `python -m pob_ai.discover matrix --help` for a new seed or a PoB export.
 
 - Start with a loaded character and call `synthesize_synergies(engine, goal)`. An optional
   `SynergyOptions(query=..., topic=..., max_probes=..., limit=...)` narrows the evidence or the
-  measurement budget. The default covers up to 36 joint proposals across reservation, shrine
-  and other named modifier inputs. Each source supplies its PoB modifier text and selectors.
+  measurement budget. Six interleaved lanes share a default of 54 joint proposals. Every
+  source supplies its PoB modifier text and selectors.
+- Topics `damage taken as` and `charge chain` search for five to eight jointly equipped pieces.
+  The worker measures hits and damage over time separately, checks the applicable native charge
+  count, then replays the seed with each component removed. The returned measurements, removal
+  trials and requirements can be replayed in a portfolio. An explicit resistance floor on the
+  caller's goal still applies to a build that uses negative resistance offensively.
 - All counterfactuals start on the same saved character, with manual combat assumptions cleared
   and the post-hit combat settings applied. The original worker retains its name, configuration
   and equipment. A flask contributes to the boss objective only with guaranteed full uptime.

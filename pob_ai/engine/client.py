@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from ._batch import MUTATIONS, WhatIfBatches
+from ._workers import BUDGET, WorkerLease, available_memory, memory_slots, worker_limit
 
 from .errors import (
     EngineClosedError,
@@ -74,6 +75,7 @@ class Engine:
         request_timeout: float = 300.0,
         accelerated: bool = True,
         workers: int | None = None,
+        _lease: WorkerLease | None = None,
     ) -> None:
         if workers is not None and (type(workers) is not int or not 1 <= workers <= 12):
             raise ValueError("workers must be between 1 and 12")
@@ -81,9 +83,8 @@ class Engine:
         self._startup_timeout = startup_timeout
         self._revision = 0
         self._state_lock = threading.RLock()
-        self._batches = WhatIfBatches(
-            workers or min(8, max(1, (os.cpu_count() or 1) // 4)), workers is None
-        )
+        budget = worker_limit()
+        self._batches = WhatIfBatches(min(workers or budget, budget), workers is None)
         self._repo_root = (
             Path(repo_root).resolve() if repo_root is not None else default_repo_root()
         )
@@ -97,20 +98,25 @@ class Engine:
         self._next_id = 0
         self._closed = False
         startup_started = perf_counter()
-        self._process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "pob_ai.engine.worker",
-                "--repo-root",
-                str(self._repo_root),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=_PACKAGE_PARENT,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
+        self._lease = _lease or BUDGET.primary(startup_timeout)
+        try:
+            self._process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "pob_ai.engine.worker",
+                    "--repo-root",
+                    str(self._repo_root),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=_PACKAGE_PARENT,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except BaseException:
+            self._lease.release()
+            raise
         self._threads = [
             threading.Thread(
                 target=self._pump_messages, name="pob-ai-engine-stdout", daemon=True
@@ -119,9 +125,9 @@ class Engine:
                 target=self._pump_diagnostics, name="pob-ai-engine-stderr", daemon=True
             ),
         ]
-        for thread in self._threads:
-            thread.start()
         try:
+            for thread in self._threads:
+                thread.start()
             message = self._next_message(startup_timeout)
             if message.get("event") != "ready":
                 raise EngineStartupError(
@@ -130,12 +136,15 @@ class Engine:
             #: Versions and data volumes reported by the engine (see ``engine.info``).
             self.info: dict[str, Any] = self.call("engine.info")
             self._batches.startup_seconds = perf_counter() - startup_started
-        except EngineStartupError:
-            self._terminate()
-            raise
+            self._lease.ready()
+            if _lease is None:
+                BUDGET.register(self)
         except (EngineCrashedError, EngineTimeoutError) as error:
             self._terminate()
             raise EngineStartupError(str(error)) from error
+        except BaseException:
+            self._terminate()
+            raise
 
     # ------------------------------------------------------------------------------------------
     # Process plumbing
@@ -161,6 +170,7 @@ class Engine:
         if self._process.poll() is None:
             self._process.kill()
         self._process.wait()
+        self._lease.release()
         for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
             if stream is not None:
                 try:
@@ -219,6 +229,10 @@ class Engine:
         with self._state_lock:
             if self._closed:
                 raise EngineClosedError("the engine has been closed")
+            if command in ("build.new", "build.import_code", "build.load_xml") and any(
+                self._batches.replicas
+            ):
+                self._batches.trim_under_pressure(available_memory(), replacing=True)
             if (
                 command == "calc.what_if"
                 and self._accelerated
@@ -248,14 +262,33 @@ class Engine:
         """이 엔진에서 성공적으로 적용한 빌드 변경 명령의 일련번호."""
         return self._revision
 
-    def _replica(self) -> Engine:
-        return Engine(
-            self._repo_root,
-            startup_timeout=self._startup_timeout,
-            request_timeout=self.request_timeout,
-            accelerated=False,
-            workers=1,
-        )
+    def _replica(self) -> Engine | None:
+        lease = BUDGET.replica()
+        if lease is None:
+            return None
+        try:
+            return Engine(
+                self._repo_root,
+                startup_timeout=self._startup_timeout,
+                request_timeout=self.request_timeout,
+                accelerated=False,
+                workers=1,
+                _lease=lease,
+            )
+        except BaseException:
+            lease.release()
+            raise
+
+    def _trim_idle_replicas(self) -> bool:
+        if not self._state_lock.acquire(blocking=False):
+            return False
+        try:
+            if any(self._batches.replicas):
+                self._batches.close()
+                return True
+            return False
+        finally:
+            self._state_lock.release()
 
     def _request(self, command: str, /, **params: Any) -> Any:
         with self._lock:
@@ -324,6 +357,7 @@ class Engine:
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait()
+            self._lease.release()
             for thread in self._threads:
                 thread.join(timeout=5)
             for stream in (self._process.stdout, self._process.stderr):
@@ -380,20 +414,65 @@ class Engine:
         """The active build as a share code that Path of Building's "Import from code" accepts."""
         return self.call("build.export_code")["code"]
 
+    def party_export(self) -> dict[str, Any]:
+        """현재 빌드의 정식 파티 채널과 링크별 버프 효과 백분율."""
+        return self.call("party.export")
+
+    def set_party(
+        self,
+        buffs: Mapping[str, str],
+        *,
+        modifiers: Sequence[str] = (),
+        guard_life: int = 0,
+        guard_rate: int = 0,
+        export: bool = True,
+    ) -> None:
+        """파티 탭과 동반자 전용 설정 그룹을 바꾸고 다른 사용자 설정은 보존한다."""
+        self.call(
+            "party.set",
+            buffs=dict(buffs),
+            modifiers=list(modifiers),
+            guardLife=guard_life,
+            guardRate=guard_rate,
+            export=export,
+        )
+
     @contextmanager
-    def isolated_copy(self) -> Iterator[Engine]:
+    def isolated_copy(self, *, workers: int | None = None) -> Iterator[Engine]:
         """A separate worker on the same PoB installation holding this build's saved state."""
         with self._state_lock:
+            self._batches.close()
             name, xml = self.summary()["name"], self.save_xml()
         with Engine(
             self._repo_root,
             startup_timeout=self._startup_timeout,
             request_timeout=self.request_timeout,
             accelerated=self.accelerated,
-            workers=None if self._batches.automatic else self._batches.workers,
+            workers=(None if self._batches.automatic else self._batches.workers)
+            if workers is None
+            else workers,
         ) as other:
             other.load_xml(xml, name)
             yield other
+
+    def parallel_copy_limits(self, requested: int) -> tuple[int, int]:
+        """원본을 보관하며 병렬로 실행할 독립 빌드 수와 빌드별 계산 워커 상한."""
+        if requested < 1:
+            raise ValueError("at least one parallel copy is required")
+        with self._state_lock:
+            self._batches.close()
+            budget = worker_limit()
+            with BUDGET.condition:
+                outer = max(
+                    1,
+                    min(
+                        requested,
+                        budget - 1,
+                        max(2, budget) - BUDGET.active,
+                        memory_slots(available_memory()) - BUDGET.starting,
+                    ),
+                )
+        return outer, min(self._batches.workers, max(1, budget // requested))
 
     def summary(self) -> dict[str, Any]:
         """Name, class, level and passive point usage of the active build."""
@@ -554,6 +633,7 @@ class Engine:
         types: Iterable[str] | None = None,
         max_path_dist: int | None = None,
         paths: bool = False,
+        ascendancy: str | None = None,
     ) -> list[dict[str, Any]]:
         """Passive nodes with their current state, optionally filtered.
 
@@ -570,6 +650,7 @@ class Engine:
                 types=list(types) if types is not None else None,
                 maxPathDist=max_path_dist,
                 paths=paths or None,
+                ascendancy=ascendancy,
             ),
         )["nodes"]
 

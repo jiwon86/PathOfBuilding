@@ -27,7 +27,7 @@ def kept_characters(tmp_path_factory: pytest.TempPathFactory) -> Corpus:
     return Corpus(tmp_path_factory.mktemp("characters"))
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="package")
 def toolbox(
     tmp_path_factory: pytest.TempPathFactory,
     kept_characters: Corpus,

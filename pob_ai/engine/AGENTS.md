@@ -11,6 +11,7 @@ Large read-only comparisons can use additional workers.
 | `warnings.py` | Which of PoB's warnings are more than advice. |
 | `client.py` | `Engine` owns the authoritative build, serializes calls and raises typed errors. |
 | `_batch.py` | Bounded what-if result cache, lazy replica synchronization and ordered batch assembly. |
+| `_workers.py` | Process-wide PoB worker admission and Windows physical-memory headroom. |
 | `lua/calculator.lua` | Batch-local native base modifiers, equivalent node sets and shared main / Full DPS calculation. |
 | `worker.py` | Worker entry point (`python -m pob_ai.engine.worker`): JSON lines on stdin/stdout. |
 | `host.py`, `lua_runtime.py` | Booting LuaJIT (`runtime/lua51.dll`, via ctypes) inside the worker. |
@@ -20,11 +21,22 @@ Large read-only comparisons can use additional workers.
 | `lua/{support,classes,passives,itemspec,gems,stats,zlib}.lua` | Helpers shared by command modules. |
 | `lua/configspec.lua` | The options of PoB's Configuration tab: their values, their defaults, what counts as changed. |
 | `lua/catalogue.lua` | Read-only unique and passive modifier lines from the latest game data, including alternate selectors, mastery effects and named inputs from PoB's parse. |
+| `lua/party.lua` | Native PartyTab imports, exports and the named configuration group for a linked mercenary. |
 | `lua/circumstances.lua` | What-ifs under other configuration or with other flasks in use: put in place around a calculation, then taken back. |
 | `lua/allocation.lua` | Replacing a whole passive allocation exactly: request checks, apply, compare, restore. |
 | `lua/crafting.lua` | Rares made from a base and affixes, as PoB's item editor makes them; flasks made magic, as its craft dialog makes them. |
 
 Nothing outside this package may know that the engine is Lua, a process, or JSON.
+
+`set_party` replaces the seven native party channels. `party_export` returns their text and the
+donor's link effects. Golden Glory adds its share of net light radius before the native link
+multiplier. Native import/export settings retain `exportParty` in desktop codes. Loyal Bodyguard
+uses PoB's finite Sentinel of Radiance ally-life pool with the measured companion life.
+
+Elemental `DamageFromHitsTakenAsOther` and `DamageOverTimeTakenAsOther` stats report the
+percentage of incoming damage shifted away from its original type in each native calculation.
+The modifier catalogue includes current group selections, numeric endpoints for resistance
+and incoming conversion rolls, and effects granted directly by an equipped keystone item.
 
 `Engine.change_gem` modifies one socket position using the same gem edit as a prediction.
 Other gem instances retain their imported options. Recalculation follows the selected socket
@@ -195,8 +207,13 @@ Found by testing on the latest tree; each has a test that fails without the hand
 - Windows only (the engine DLL is a Windows build).
 - One build per engine. The automatic pool waits for a sustained workload before starting replicas.
   It estimates candidate cost, worker startup and pending synchronization from native request timings.
-  Auto scales up to eight processes according to the host CPU count and measured workload.
-  An explicit cap can be 1–12. Warm replicas can share batches of 48 cases and mirror successful
+  Automatic capacity is one worker per four logical CPUs, up to four for the Python process.
+  `POB_AI_MAX_WORKERS` sets the process limit (1–12). A build and its required independent
+  copy can both run at limit one. Each optional worker needs 1 GiB above a 4 GiB free physical
+  memory reserve. The existing workers finish all candidates when capacity is exhausted.
+  Isolated copies retire their parent's warm replicas. Parallel matrix searches share the same
+  budget across scouts and native calculations. Build replacement trims idle replicas below
+  5 GiB free. Warm replicas can share batches of 48 cases and mirror successful
   mutations while the owner prepares its next comparison. `Engine(accelerated=False)` uses the serial calculator.
   Replicas replay successful mutations in order and close with the owner. Only the primary exports the build.
   Base modifiers retain their flat native precedence. For example, config and Loreweave can specify

@@ -84,6 +84,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _send_event(protocol, "fatal", str(error))
             return 2
         _send_line(protocol, response)
+        # 긴 카탈로그 응답이나 빌드 XML을 다음 요청이 도착할 때까지 보관하지 않는다.
+        del line, response
     host.close()
     return 0
 

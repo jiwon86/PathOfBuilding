@@ -8,7 +8,7 @@ import pytest
 
 from pob_ai.agent import INSTRUCTIONS, Tool, Toolbox, ToolError
 from pob_ai.agent.goalspec import check_stats, describe_goal, goal_from_spec
-from pob_ai.engine import EngineCommandError, EngineCrashedError
+from pob_ai.engine import EngineCommandError, EngineCrashedError, EngineStartupError
 from pob_ai.search import SearchError, balanced_goal
 
 # Claude Code cuts server instructions and tool descriptions off at this length.
@@ -63,6 +63,7 @@ def test_failures_a_caller_can_put_right_become_tool_errors() -> None:
     for error, text in (
         (refused, "echo: invalid_slot: a Ring cannot go there {'slot': 'Helmet'}"),
         (SearchError("the objective is zero"), "echo: the objective is zero"),
+        (EngineStartupError("worker slots in use"), "could not start a PoB worker"),
         (
             EngineCrashedError("worker exited"),
             "the engine failed and its build is lost",

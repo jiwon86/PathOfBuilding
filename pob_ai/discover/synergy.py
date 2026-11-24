@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import zip_longest
 from typing import Any
 
@@ -31,8 +31,10 @@ from ._synergy_graph import (
     Modifier,
 )
 from .errors import DiscoverError
+from ._synergy_puzzles import Puzzle, placements
 from .interactions import InteractionIndex
 from .portfolio import Archetype, PortfolioEntry, _apply
+from .reasons import explicit_lines
 
 _UNAVAILABLE = {
     "invalid_slot",
@@ -64,6 +66,8 @@ class SynergyBundle:
     piece_gains: Mapping[str, float]
     synergy_excess: float
     sustained_flasks: Mapping[str, float]
+    measured_stats: Mapping[str, float] = field(default_factory=dict)
+    without_piece: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
 
     def with_requirements(self, goal: Goal) -> Goal:
         requirements = list(goal.requirements)
@@ -85,7 +89,7 @@ class SynergyOptions:
     query: str | None = None
     topic: str | None = None
     limit: int = 8
-    max_probes: int = 36
+    max_probes: int = 54
     search: BuildSearchOptions | None = None
 
     def __post_init__(self) -> None:
@@ -152,6 +156,7 @@ class _Plan:
     dependency: Mapping[str, Any] | None = None
     stack: str | None = None
     payoff_line: int | None = None
+    puzzle: Puzzle | None = None
 
 
 def _stat(slot: str) -> str:
@@ -243,6 +248,127 @@ class _Probes:
             key=lambda n: (0 if n["allocated"] else n["pathDist"], n["id"]),
         )
         self.stack_sockets = [available[n["id"]] for n in sockets[:2]]
+        self.puzzle_sockets = [available[n["id"]] for n in sockets]
+        self.keystone_sites: dict[tuple[str, str], tuple[str, int] | None] = {}
+
+    def keystone_site(self, mod: Modifier) -> tuple[str, int]:
+        target = mod.row["grantedKeystone"]
+        key = (repr(mod.item), target)
+        if key not in self.keystone_sites:
+            self.keystone_sites[key] = None
+            for slot in self.puzzle_sockets:
+                try:
+                    self.apply(Archetype(mod.name, items={slot: mod.item}))
+                except DiscoverError:
+                    continue
+                matches = [
+                    n
+                    for n in self.engine.nodes(types=["Keystone"], paths=True)
+                    if n["name"] == target
+                    and "pathDist" in n
+                    and not self.options.tree.excluded.intersection(
+                        (n["id"], *n.get("path", ()))
+                    )
+                ]
+                if matches:
+                    near = min(matches, key=lambda n: (n["pathDist"], n["id"]))
+                    self.keystone_sites[key] = slot, near["id"]
+                    break
+        site = self.keystone_sites[key]
+        if site is None:
+            raise DiscoverError(f"no reachable transformed keystone for {target}")
+        return site
+
+    def puzzle_pieces(self, puzzle: Puzzle) -> tuple[SynergyPiece, ...]:
+        mods = [p.mod for p in puzzle.parts]
+        slots = placements(mods, self.options.tree.locked_sockets)
+        if slots is None:
+            raise DiscoverError("puzzle equipment conflicts with pinned slots")
+        sites = {
+            i: self.keystone_site(m)
+            for i, m in enumerate(mods)
+            if m.row.get("grantedKeystone")
+        }
+        occupied = {slot for slot, _ in sites.values()}
+        sockets = iter(s for s in self.puzzle_sockets if s not in occupied)
+        pieces = []
+        for i, part in enumerate(puzzle.parts):
+            mod, slot = part.mod, slots[i]
+            if mod.row.get("itemType") == "Jewel":
+                slot = sites[i][0] if i in sites else next(sockets, None)
+                if not slot:
+                    raise DiscoverError("not enough reachable jewel sockets")
+            piece = self.piece(
+                mod,
+                part.role,
+                consumes=part.inputs,
+                socket=slot if slot != mod.slot else None,
+            )
+            arch = piece.archetype
+            if part.roll is not None and slot:
+                arch = replace(
+                    arch,
+                    items={
+                        **arch.items,
+                        slot: {**arch.items[slot], "unique_roll": part.roll},
+                    },
+                )
+            if i in sites:
+                arch = replace(arch, passives=(sites[i][1],))
+            pieces.append(replace(piece, archetype=arch, outputs=part.outputs))
+        if puzzle.auras:
+            self.apply(_join(pieces))
+            for condition in puzzle.auras:
+                if self.engine.modifier_inputs([condition])[condition]:
+                    continue
+                aura = condition.removeprefix("condition:AffectedBy").casefold()
+                gem = next(
+                    (
+                        g
+                        for g in self.gems
+                        if "Aura" in g.get("skillTypes", ())
+                        and g["name"].replace(" ", "").casefold() == aura
+                        and not g["legacy"]
+                    ),
+                    None,
+                )
+                if not gem:
+                    raise DiscoverError(f"no aura gem for {condition}")
+                free, _ = socket_space(
+                    self.engine.item_slots(), self.engine.get_skills()["groups"]
+                )
+                slot = max(free, key=lambda s: free[s], default="")
+                if not slot or free[slot] < 1:
+                    raise DiscoverError("no socket for the required aura")
+                stats = self.engine.evaluate(["Str", "Dex", "Int"])["stats"]
+                level = self.engine.summary()["level"]
+                levels = [
+                    r["level"]
+                    for r in gem["requirements"]
+                    if r["character"] <= level and all(stats[a] >= r[a] for a in stats)
+                ]
+                if not levels:
+                    raise DiscoverError(
+                        "required aura exceeds available attributes or level"
+                    )
+                group = {
+                    "slot": slot,
+                    "gems": [{"name": gem["name"], "level": max(levels)}],
+                }
+                self.engine.add_skill_groups([group])
+                pieces.append(
+                    SynergyPiece(
+                        gem["name"],
+                        "aura",
+                        (),
+                        (condition,),
+                        Archetype(gem["name"], skills=(group,)),
+                        gem["description"],
+                    )
+                )
+        if not 5 <= len(pieces) <= (8 if puzzle.element else 7):
+            raise DiscoverError("fewer than five independent puzzle pieces")
+        return tuple(pieces)
 
     def reset(self) -> None:
         self.engine.load_xml(self.seed, self.name)
@@ -373,6 +499,12 @@ class _Probes:
         selectors = m.item.get("alt_variants") or (
             [m.item["variant"]] if "variant" in m.item else []
         )
+        if m.item.get("variant_groups"):
+            selectors = [
+                s["name"]
+                for s in row["variantSelections"]
+                if m.item["variant_groups"].get(str(s["group"])) == s["id"]
+            ]
         name = f"{m.name} [{', '.join(selectors)}]" if selectors else m.name
         if socket:
             name = f"{name} ({socket})"
@@ -749,6 +881,8 @@ class _Probes:
 
     def measure(self, plan: _Plan) -> SynergyBundle:
         engine = self.engine
+        if plan.puzzle:
+            plan = replace(plan, pieces=self.puzzle_pieces(plan.puzzle))
         self.apply(_join(plan.pieces))
         pieces = plan.pieces
         if plan.reservation:
@@ -792,9 +926,13 @@ class _Probes:
         score = self.fitness()
         if score <= self.baseline:
             raise DiscoverError("no combined gain")
-        if pieces[0].archetype.passives:
+        measured: dict[str, float] = {}
+        partials: dict[str, dict[str, float]] = {}
+        for payoff in pieces:
+            if payoff.role != "payoff" or not payoff.archetype.passives:
+                continue
             # 경로의 능력치는 보존하고 보상 노드 자체가 주 스킬과 목표에 기여하는지 확인한다.
-            targets = pieces[0].archetype.passives
+            targets = payoff.archetype.passives
             ids = [
                 n["id"]
                 for n in engine.nodes(allocated=True, types=["Notable", "Keystone"])
@@ -867,6 +1005,10 @@ class _Probes:
                 enabled = combined_input > alone_input
             if not enabled:
                 raise DiscoverError("supplier did not increase the payoff input")
+        if plan.puzzle:
+            measured, partials, requirements = self.puzzle_evidence(
+                plan.puzzle, pieces, score
+            )
         gains = {}
         for piece in pieces:
             single = (plan.stack, repr(piece.archetype))
@@ -877,7 +1019,7 @@ class _Probes:
         excess = score - self.baseline - sum(max(0, g) for g in gains.values())
         if excess <= max(abs(score), abs(self.baseline)) * 1e-9:
             raise DiscoverError("no super-additive gain")
-        if len(pieces) > 2:
+        if len(pieces) > 2 and not plan.puzzle:
             self.apply(_join(pieces[1:]))
             if score <= self.fitness() * (1 + 1e-9):
                 raise DiscoverError("removing the payoff preserved the combined gain")
@@ -894,7 +1036,106 @@ class _Probes:
             gains,
             excess,
             uptime,
+            measured,
+            partials,
         )
+
+    def puzzle_evidence(
+        self, puzzle: Puzzle, pieces: tuple[SynergyPiece, ...], score: float
+    ) -> tuple[dict[str, float], dict[str, dict[str, float]], tuple[Requirement, ...]]:
+        element, charge = puzzle.element, puzzle.charge
+        hits, dots = (
+            element + "DamageFromHitsTakenAsOther",
+            element + "DamageOverTimeTakenAsOther",
+        )
+        res, weaponized = element + "Resist", element + "EnemyResistEqualToYours"
+        count, maximum = charge + "Charges", charge + "ChargesMax"
+        names = ["CombinedDPS", "TotalEHP", "PhysicalMaximumHitTaken"]
+        names += (
+            [hits, dots, res, weaponized, element + "MaximumHitTaken"]
+            if element
+            else [count, maximum]
+        )
+        actual = self.engine.evaluate(names)["stats"]
+        requirements: tuple[Requirement, ...]
+        if element:
+            if (
+                min(actual[hits], actual[dots]) < 100
+                or actual[res] >= 0
+                or not actual[weaponized]
+            ):
+                raise DiscoverError(
+                    "negative resistance or full incoming damage conversion is inactive"
+                )
+            if not all(self.engine.modifier_inputs(puzzle.auras).values()):
+                raise DiscoverError("a required conversion aura is inactive")
+            requirements = (Requirement(hits, 100, 1), Requirement(dots, 100, 1))
+        else:
+            if actual[count] <= 0 or actual[count] != actual[maximum]:
+                raise DiscoverError("charge counter did not reach its native maximum")
+            requirements = (Requirement(count, actual[count], 1),)
+            for source, payoff in zip(puzzle.parts, pieces, strict=True):
+                if (
+                    payoff.role != "payoff"
+                    or payoff.archetype.passives
+                    or not payoff.archetype.items
+                ):
+                    continue
+                slot, spec = next(iter(payoff.archetype.items.items()))
+                line = next(
+                    (
+                        line
+                        for line in explicit_lines(self.engine, spec)
+                        if line["line"]
+                        == (source.mod.row.get("itemKeystone") or payoff.evidence)
+                    ),
+                    None,
+                )
+                if not line:
+                    raise DiscoverError(
+                        "charge payoff modifier is absent on the equipped variant"
+                    )
+                self.engine.equip(slot, **spec, without=[line["index"]])
+                if self.fitness() >= score * (1 - 1e-9):
+                    raise DiscoverError(
+                        "removing the per-charge modifier preserved the goal"
+                    )
+                self.engine.equip(slot, **spec)
+        partials = {}
+        for i, piece in enumerate(pieces):
+            self.apply(_join((*pieces[:i], *pieces[i + 1 :])))
+            self.use_sustained_flasks()
+            partial = self.engine.evaluate(names)["stats"]
+            partial["fitness"] = self.fitness()
+            if piece.role == "payoff" and partial["fitness"] >= score * (1 - 1e-9):
+                raise DiscoverError("removing the payoff preserved the combined gain")
+            if (
+                piece.role in ("conversion", "aura")
+                and min(partial[hits], partial[dots]) >= 100
+            ):
+                raise DiscoverError(
+                    "removing a conversion piece preserved full conversion"
+                )
+            if piece.role == "amplifier" and (
+                partial[res] <= actual[res]
+                or partial["CombinedDPS"] >= actual["CombinedDPS"]
+            ):
+                raise DiscoverError("amplifier did not weaponize a lower resistance")
+            if (
+                piece.role in ("bridge", "supplier", "activator")
+                and partial[count] >= actual[count]
+            ):
+                raise DiscoverError(
+                    "removing a charge link preserved the payoff counter"
+                )
+            partials[piece.name] = partial
+        if not any(
+            partials[p.name]["fitness"] < score * (1 - 1e-9)
+            for p in pieces
+            if p.role in ("conversion", "bridge")
+        ):
+            raise DiscoverError("breaking the mechanic preserved the combined gain")
+        return actual, partials, requirements
 
 
 def synthesize_synergies(
@@ -909,12 +1150,24 @@ def synthesize_synergies(
     flags = engine.modifier_inputs(
         ["flag:" + name for name in ("Attack", "Spell", "Melee", "Projectile", "Area")]
     )
+    # 한정된 조사 예산에서 주 스킬이 이미 가하는 피해 종류의 스태킹부터 시험한다.
+    elements = ("Physical", "Fire", "Cold", "Lightning", "Chaos")
+    hands = ("MainHand.", "OffHand.") if flags["flag:Attack"] else ("",)
+    hit = engine.evaluate([h + e + "HitAverage" for h in hands for e in elements])[
+        "stats"
+    ]
     graph = Graph(
         index or InteractionIndex(engine),
         goal,
         options.query,
         options.topic,
         {key.removeprefix("flag:") for key, value in flags.items() if value},
+        {
+            "stat:" + e + bound
+            for e in elements
+            if any(hit.get(h + e + "HitAverage", 0) > 0 for h in hands)
+            for bound in ("Min", "Max")
+        },
     )
     found: dict[str, SynergyBundle] = {}
     rejected: Counter[str] = Counter()
@@ -926,6 +1179,8 @@ def synthesize_synergies(
             probe.pair_plans(True),
             probe.pair_plans(False),
             probe.stack_plans(),
+            (_Plan((), puzzle=p) for p in graph.puzzles.conversions(graph.wanted)),
+            (_Plan((), puzzle=p) for p in graph.puzzles.charges(graph.wanted)),
         )
         for plans in zip_longest(*lanes):
             for plan in plans:

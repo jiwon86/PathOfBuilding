@@ -8,9 +8,14 @@ for _, element in ipairs({ "Fire", "Cold", "Lightning" }) do
 	for suffix, field in pairs({ ResistMitigatesHits = "damageShiftTable", ResistMitigatesDots = "damageOverTimeShiftTable", EnemyResistEqualToYours = "enemy" }) do
 		resistanceStats[element .. suffix] = { element = element, field = field }
 	end
+	for suffix, field in pairs({ DamageFromHitsTakenAsOther = "damageShiftTable", DamageOverTimeTakenAsOther = "damageOverTimeShiftTable" }) do
+		resistanceStats[element .. suffix] = { element = element, field = field, shifted = true }
+	end
 end
 
 local function resistanceValue(actor, stat)
+	-- CalcDefence가 피해 종류별로 계산한 잔여 비율을 읽어 피격과 지속 피해를 각각 검증한다.
+	if stat.shifted then return 100 - actor[stat.field][stat.element][stat.element] end
 	if stat.field == "enemy" then
 		return actor.modDB:Flag(nil, "Enemy"..stat.element.."ResistEqualToYours") and 1 or 0
 	end
@@ -114,7 +119,13 @@ function M.selectors(param)
 		end
 	end
 	if param == "all" then
-		return withUptime(all, uptimeStats), all, true
+		return withUptime(function(output, env)
+			local chosen = all(output)
+			for name, stat in pairs(resistanceStats) do
+				if stat.shifted then chosen[name] = resistanceValue(env.player, stat) end
+			end
+			return chosen
+		end, uptimeStats), all, true, true
 	end
 	if type(param) ~= "table" then
 		support.fail("invalid_argument", "'stats' must be omitted, \"all\" or an array of output names")
