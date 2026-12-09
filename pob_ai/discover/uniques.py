@@ -113,6 +113,8 @@ def survey_uniques(
     holding the last character measured. A fit is told against characters using other skills, so
     ``DiscoverError`` is raised unless there are characters of both kinds.
     """
+    if any(c.profile.get("game", "poe1") != engine.game for c in characters):
+        raise DiscoverError(f"the character descriptions must be for {engine.game}")
     skills = sorted({_skill(character) for character in characters})
     using = [character for character in characters if _skill(character) == skill]
     if not using:

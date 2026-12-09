@@ -51,10 +51,13 @@ def similar(
 ) -> list[dict[str, Any]]:
     """The described characters that use the same main skill as ``profile``."""
     skill = profile["mainSkill"]["name"]
+    game = profile.get("game", "poe1")
     return [
         candidate
         for candidate in candidates
-        if skill is not None and candidate["mainSkill"]["name"] == skill
+        if skill is not None
+        and candidate.get("game", "poe1") == game
+        and candidate["mainSkill"]["name"] == skill
     ]
 
 

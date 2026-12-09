@@ -19,6 +19,8 @@ REPLACE_BUILD = {"build.new", "build.import_code", "build.load_xml"}
 MUTATIONS = REPLACE_BUILD | {
     "build.set_class",
     "build.set_level",
+    "build.set_name",
+    "build.set_weapon_set",
     "config.set",
     "party.set",
     "skills.set",
@@ -105,7 +107,11 @@ class WhatIfBatches:
             replica.call(command, **params)
 
     def _shard(
-        self, owner: Engine, index: int, cases: list[Any], options: dict[str, Any]
+        self,
+        owner: Engine,
+        index: int,
+        command: str,
+        params: dict[str, Any],
     ) -> dict[str, Any]:
         replica = self.replicas[index]
         assert replica is not None
@@ -116,16 +122,21 @@ class WhatIfBatches:
         replica.request_timeout = owner.request_timeout
         # XML 재반입 시 PoB가 새로 만드는 그룹이 있다. 원본과 같은 변경 명령을 같은 순서로 적용한다.
         while self.synced[index] < len(self.changes):
-            command, params, _ = self.changes[self.synced[index]]
-            replica.call(command, **params)
+            mutation, mutation_params, _ = self.changes[self.synced[index]]
+            replica.call(mutation, **mutation_params)
             self.synced[index] += 1
-        return replica._request("calc.what_if", cases=cases, **options)
+        return replica._request(command, **params)
 
     def _measure(
-        self, owner: Engine, cases: list[Any], options: dict[str, Any]
+        self,
+        owner: Engine,
+        cases: list[Any],
+        options: dict[str, Any],
+        operation: tuple[str, str, str] = ("calc.what_if", "cases", "results"),
     ) -> dict[str, Any]:
-        if self.workers == 1:
-            return owner._request("calc.what_if", cases=cases, **options)
+        command, input_key, output_key = operation
+        if self.workers == 1 or not owner._can_split_item_lookup(command, cases):
+            return owner._request(command, **{input_key: cases}, **options)
         if any(self.replicas):
             self.trim_under_pressure(available_memory())
         first = cases[0] if cases and isinstance(cases[0], dict) else {}
@@ -137,7 +148,11 @@ class WhatIfBatches:
             ),
             "circumstances",
         )
-        shape = (kind, bool(options.get("fullDps")))
+        shape = (
+            (kind, bool(options.get("fullDps")))
+            if command == "calc.what_if"
+            else (command, bool(options.get("selection")))
+        )
         warm = sum(replica is not None for replica in self.replicas)
         parallel = len(cases) >= (48 if warm else 96)
         size_per_worker = 24 if warm else 48
@@ -149,9 +164,9 @@ class WhatIfBatches:
                 self.pool is not None or len(cases) >= 256
             ):
                 # 처음 만난 대형 요청의 표본도 최종 결과에 그대로 사용한다.
-                sample = self._measure(owner, cases[:12], options)
-                tail = self._measure(owner, cases[12:], options)
-                sample["results"].extend(tail["results"])
+                sample = self._measure(owner, cases[:12], options, operation)
+                tail = self._measure(owner, cases[12:], options, operation)
+                sample[output_key].extend(tail[output_key])
                 return sample
             # 지금까지 실측한 계산 시간과 보조 워커의 동기화 비용으로 실행 장소만 고른다.
             if warm:
@@ -187,7 +202,7 @@ class WhatIfBatches:
                 self.replicas[index] = replica
         if not parallel or width == 1:
             start = perf_counter()
-            answer = owner._request("calc.what_if", cases=cases, **options)
+            answer = owner._request(command, **{input_key: cases}, **options)
             if self.automatic and len(cases) >= 8:
                 elapsed = perf_counter() - start
                 if len(cases) >= 96:
@@ -202,20 +217,39 @@ class WhatIfBatches:
         size = (len(cases) + width - 1) // width
         jobs = [
             self.pool.submit(
-                self._shard, owner, index, cases[start : start + size], options
+                self._shard,
+                owner,
+                index,
+                command,
+                {**options, input_key: cases[start : start + size]},
             )
             for index, start in enumerate(range(size, len(cases), size))
         ]
         try:
-            main = owner._request("calc.what_if", cases=cases[:size], **options)
+            main = owner._request(command, **{input_key: cases[:size]}, **options)
             for job in jobs:
-                main["results"].extend(job.result()["results"])
+                main[output_key].extend(job.result()[output_key])
             return main
         finally:
             # 다음 변경을 복제하기 전에 직전 배치의 모든 워커가 계산을 끝내야 한다.
             for job in jobs:
                 if not job.cancel():
                     job.exception()
+
+    def inspect_items(
+        self, owner: Engine, items: list[Any], options: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Inspect each candidate on a replica of the live equipment set."""
+        try:
+            return self._measure(
+                owner, items, options, ("items.candidates", "items", "entries")
+            )
+        except EngineCommandError as error:
+            # Use the original worker to verify the ordered error on the unpartitioned input.
+            owner._request("items.candidates", items=items, **options)
+            raise EngineError(
+                "an item inspection worker rejected a candidate accepted by the original"
+            ) from error
 
     def evaluate(
         self, owner: Engine, cases: list[Any], options: dict[str, Any]

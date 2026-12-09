@@ -1,1 +1,4 @@
 __pycache__/
+web/ui/node_modules/
+web/ui/dist/
+

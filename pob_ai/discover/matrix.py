@@ -291,7 +291,9 @@ def sweep_ascendancies(
     start, original = engine.summary(), engine.save_xml()
     main = engine.evaluate([])["mainSkill"]["name"]
     items, inactive = _core_items(engine, options)
-    search = options.search or BuildSearchOptions().with_power_search(start["level"])
+    search = options.search or BuildSearchOptions().with_power_search(
+        start["level"], profile=engine.profile
+    )
     kept = tuple(dict.fromkeys((*options.kept_supports, *sorted(search.supports.kept))))
     template = engine.core_template(kept, items)
     if options.combat_config:

@@ -2,6 +2,18 @@
 local support = require("pob_ai.support")
 
 local M = { }
+local isPoE2 = tostring(liveTargetVersion or ""):match("^0_") ~= nil
+local socketColors = { "str", "dex", "int", "white" }
+
+-- Both SkillsTab:ProcessSocketGroup implementations use the native granted effect color.
+function M.socketColor(grantedEffect)
+	return socketColors[grantedEffect and grantedEffect.color] or "white"
+end
+
+--- PoB2 may attach catalogue data to a skill granted by a weapon or a passive.
+function M.isSocketed(instance)
+	return instance.gemData ~= nil and not (instance.fromItem or instance.fromTree or instance.fromNode)
+end
 
 local typeNames = { }
 for name, id in pairs(SkillType) do
@@ -10,6 +22,11 @@ end
 
 function M.typeName(id)
 	return typeNames[id] or support.fail("unsupported_modifier", "modifier has an unknown SkillType: " .. tostring(id))
+end
+
+function M.mainEnvFlags(skill)
+	-- PoB2 keeps flags on the stat set calculated for this skill.
+	return skill.skillFlags or skill.activeEffect.statSet.skillFlags
 end
 
 local function typeExpression(ids)
@@ -21,10 +38,20 @@ local function typeExpression(ids)
 end
 
 --- Find a gem by its exact name (case-insensitive). Supports are accepted with or without " Support".
-function M.find(name)
+function M.find(name, preferSupport)
 	local key = name:lower()
-	local gemId = data.gemForBaseName[key] or data.gemForBaseName[key .. " support"]
+	local supportId = data.gemForBaseName[key .. " support"]
+	local gemId = (preferSupport and supportId) or data.gemForBaseName[key] or supportId
 	local gemData = gemId and data.gems[gemId]
+	-- PoB2 renames its generic Spectre and Companion entries after building the native name index.
+	if not gemData then
+		for _, candidate in pairs(data.gems) do
+			if candidate.name:lower() == key then
+				gemData = candidate
+				break
+			end
+		end
+	end
 	if not gemData then
 		support.fail("unknown_gem", "Path of Building has no gem named '" .. name .. "'")
 	end
@@ -33,12 +60,29 @@ end
 
 --- A gem instance for a socket group from {name, level?, quality?, enabled?, count?}. `where` names
 --- the place in error messages. SkillsTab:ProcessSocketGroup has to run on the group afterwards.
-function M.instance(spec, where)
+function M.instance(spec, where, preferSupport)
 	if type(spec) ~= "table" then
 		support.fail("invalid_argument", where .. ": every gem must be an object with a 'name'")
 	end
-	local gemData = M.find(support.required(spec, "name", "string"))
-	local level = support.optional(spec, "level", "number", gemData.naturalMaxLevel)
+	local gemData = M.find(support.required(spec, "name", "string"), preferSupport)
+	local level = support.optional(spec, "level", "number")
+	if not level and isPoE2 and not gemData.grantedEffect.support then
+		local tier = gemData.Tier or 0
+		if tier == 0 or gemData.grantedEffect.fromItem or gemData.grantedEffect.fromTree then
+			support.fail("invalid_argument", where .. ": " .. gemData.name .. " is not an engravable skill gem")
+		end
+		for candidate = gemData.naturalMaxLevel, tier, -1 do
+			local levelData = gemData.grantedEffect.levels[candidate]
+			if levelData and levelData.levelRequirement and levelData.levelRequirement <= build.characterLevel then
+				level = candidate
+				break
+			end
+		end
+		if not level then
+			support.fail("invalid_argument", where .. ": " .. gemData.name .. " requires a higher character level")
+		end
+	end
+	level = level or gemData.naturalMaxLevel
 	local quality = support.optional(spec, "quality", "number", 0)
 	local count = support.optional(spec, "count", "number", 1)
 	local parts = gemData.grantedEffect.parts
@@ -75,8 +119,9 @@ end
 
 --- Fail unless PoB resolved every gem of a processed socket group.
 function M.requireResolved(socketGroup, where)
-	for _, gemInstance in ipairs(socketGroup.gemList) do
-		if gemInstance.errMsg or not gemInstance.gemData then
+	for index, gemInstance in ipairs(socketGroup.gemList) do
+		local granted = isPoE2 and socketGroup.source and index == 1 and gemInstance.grantedEffect
+		if gemInstance.errMsg or not (gemInstance.gemData or granted) then
 			support.fail("unknown_gem", where .. ": " .. StripEscapes(gemInstance.errMsg or ("gem '" .. tostring(gemInstance.nameSpec) .. "' could not be resolved")))
 		end
 	end
@@ -103,8 +148,8 @@ function M.group(spec, groupIndex)
 		gemList = { },
 	}
 	local where = "group " .. groupIndex
-	for _, gemSpec in ipairs(support.list(spec, "gems")) do
-		socketGroup.gemList[#socketGroup.gemList + 1] = M.instance(gemSpec, where)
+	for index, gemSpec in ipairs(support.list(spec, "gems")) do
+		socketGroup.gemList[index] = M.instance(gemSpec, where, isPoE2 and index > 1)
 	end
 	if #socketGroup.gemList == 0 then
 		support.fail("invalid_argument", where .. " has no gems")
@@ -114,10 +159,46 @@ function M.group(spec, groupIndex)
 	return socketGroup
 end
 
---- Check a what-if gem change {group, index, name | null, level?, quality?} against the active skill
---- set and return it in a form M.with can apply. A name replaces the gem at `index` or, one past the
---- end, adds a gem; null takes the gem at `index` out.
-function M.change(spec, where)
+local function socketedEffect(instance)
+	return instance and (instance.grantedEffect or (instance.gemData and instance.gemData.grantedEffect))
+end
+
+local function requireLevel(effect, level, where)
+	if level and (not effect.levels or not effect.levels[level]) then
+		support.fail("invalid_argument", where .. ": " .. effect.name .. " has no data for level " .. level)
+	end
+end
+
+local function gemEdits(spec, old, where)
+	local effect = socketedEffect(old)
+	if not M.isSocketed(old) or not effect then
+		support.fail("invalid_argument", where .. ": the socket has no editable gem")
+	end
+	local edits = {
+		level = support.optional(spec, "level", "number"),
+		quality = support.optional(spec, "quality", "number"),
+		count = support.optional(spec, "count", "number"),
+		enabled = support.optional(spec, "enabled", "boolean"),
+	}
+	for _, key in ipairs({ "level", "quality", "count" }) do
+		local value = edits[key]
+		local minimum = key == "quality" and 0 or 1
+		if value and (value < minimum or value == math.huge or value ~= math.floor(value)) then
+			support.fail("invalid_argument", where .. ": gem " .. key .. " must be a whole number >= " .. minimum)
+		end
+	end
+	requireLevel(effect, edits.level, where)
+	local part = support.optional(spec, "skillPart", "number")
+	if part and not (effect.parts and effect.parts[part]) then
+		support.fail("invalid_argument", where .. ": unknown skillPart for " .. effect.name)
+	end
+	edits.skillPart, edits.skillPartCalcs = part, part
+	return edits
+end
+
+--- Check a gem change against the active skill set. A new name replaces or appends a gem; null
+--- removes it. Patch requests can omit the name or keep the same gem to edit only supplied fields.
+function M.change(spec, where, patch)
 	if type(spec) ~= "table" then
 		support.fail("invalid_argument", where .. ": 'gem' must be an object with 'group' and 'index'")
 	end
@@ -138,20 +219,51 @@ function M.change(spec, where)
 	if not socketGroup then
 		support.fail("invalid_argument", where .. ": there is no socket group " .. groupIndex)
 	end
-	if socketGroup.source then
+	if socketGroup.source and not isPoE2 then
 		support.fail("invalid_argument", where .. ": socket group " .. groupIndex .. " is granted by " .. socketGroup.source .. " and cannot be changed")
 	end
 	local index = support.integer(support.required(spec, "index", "number"), "gem index")
 	local count = #socketGroup.gemList
-	local removes = spec.name == nil or spec.name == support.null
-	if index < 1 or index > count + 1 or (removes and index > count) then
+	local name = spec.name
+	local removes = name == support.null or (not patch and name == nil)
+	if index < 1 or index > count + 1 or ((removes or name == nil) and index > count) then
 		support.fail("invalid_argument", where .. ": socket group " .. groupIndex .. " has " .. count .. " gems; index " .. index .. " is out of range")
+	end
+	local old = socketGroup.gemList[index]
+	local oldEffect = socketedEffect(old)
+	local function requireEditableSupport(effect)
+		if not effect or not effect.support then
+			support.fail("invalid_argument", where .. ": only supports can change on the granted skill " .. socketGroup.source)
+		end
+	end
+	if socketGroup.source and (socketGroup.noSupports or index == 1 or old) then
+		requireEditableSupport(not socketGroup.noSupports and index > 1 and oldEffect)
+	end
+	local instance, edits
+	if not removes then
+		local preferSupport = isPoE2 and index > 1
+		if name ~= nil then
+			name = support.required(spec, "name", "string")
+		end
+		local gemData = old and old.gemData
+		-- PoB2's active and support variants can have the same displayed name (Unleash).
+		local sameGem = patch and old and (name == nil or (gemData and (
+			gemData.name:lower() == name:lower() or gemData == M.find(name, preferSupport))))
+		if sameGem then
+			edits = gemEdits(spec, old, where)
+		else
+			instance = M.instance(spec, where, preferSupport)
+			local effect = data.gems[instance.gemId].grantedEffect
+			if socketGroup.source then requireEditableSupport(effect) end
+			if patch then requireLevel(effect, instance.level, where) end
+		end
 	end
 	return {
 		socketGroup = socketGroup,
 		append = append,
 		index = index,
-		instance = not removes and M.instance(spec, where) or nil,
+		instance = instance,
+		edits = edits,
 		where = where,
 	}
 end
@@ -225,12 +337,19 @@ function M.withChange(change, fn, commit)
 	for index, gemInstance in ipairs(gemList) do
 		original[index] = gemInstance
 	end
+	-- Preserve the gem's identity so PoB can reselect the same active effect after recalculation.
+	local edited = change.edits and gemList[change.index]
+	local priorFields = edited and copyTable(edited, true)
 	local function restore()
 		if change.append then
 			for index, group in ipairs(groups) do
 				if group == socketGroup then table.remove(groups, index); break end
 			end
 			return
+		end
+		if edited then
+			wipeTable(edited)
+			for key, value in pairs(priorFields) do edited[key] = value end
 		end
 		wipeTable(gemList)
 		for index, gemInstance in ipairs(original) do
@@ -242,7 +361,9 @@ function M.withChange(change, fn, commit)
 	if change.append then
 		groups[#groups + 1] = socketGroup
 	end
-	if change.instance then
+	if edited then
+		for key, value in pairs(change.edits) do edited[key] = value end
+	elseif change.instance then
 		gemList[change.index] = change.instance
 	elseif change.index then
 		table.remove(gemList, change.index)
@@ -287,6 +408,7 @@ function M.describe(gemData, withTypes, withLevels)
 	table.sort(tags)
 	local entry = {
 		name = gemData.name,
+		color = M.socketColor(grantedEffect),
 		support = grantedEffect.support and true or false,
 		tags = tags,
 		-- The game's own description of what the gem does.
@@ -306,11 +428,23 @@ function M.describe(gemData, withTypes, withLevels)
 		end
 	end
 	if withTypes then
+		if isPoE2 then
+			entry.tier = gemData.Tier
+			entry.fromItem = grantedEffect.fromItem or nil
+			entry.fromTree = grantedEffect.fromTree or nil
+		end
 		entry.reservesLife = M.reservesLife(grantedEffect) or nil
 		if grantedEffect.support then
 			entry.requiresTypes = typeExpression(grantedEffect.requireSkillTypes)
 			entry.excludesTypes = typeExpression(grantedEffect.excludeSkillTypes)
 			entry.addsTypes = typeExpression(grantedEffect.addSkillTypes)
+			-- PoE2 0.5 보조 젬 계통(동일 그룹 배타) 및 Lineage(전역 MaxLineageCount 제한) 메타데이터 노출
+			if grantedEffect.gemFamily then
+				entry.gemFamily = support.array({ unpack(grantedEffect.gemFamily) })
+			end
+			if grantedEffect.isLineage then
+				entry.isLineage = true
+			end
 		else
 			entry.skillTypes = support.array()
 			for id, enabled in pairs(grantedEffect.skillTypes or { }) do
@@ -322,6 +456,12 @@ function M.describe(gemData, withTypes, withLevels)
 		end
 	end
 	if withLevels then
+		local function statReq(req, isSupport, multi)
+			if isPoE2 then
+				return calcLib.getGemStatRequirement(req, multi, isSupport)
+			end
+			return calcLib.getGemStatRequirement(req, isSupport, multi)
+		end
 		entry.requirements = support.array()
 		for level = 1, gemData.naturalMaxLevel do
 			local effect = grantedEffect.levels[level]
@@ -330,9 +470,10 @@ function M.describe(gemData, withTypes, withLevels)
 				local isSupport = grantedEffect.support
 				entry.requirements[#entry.requirements + 1] = { level = level, character = req,
 					flatReservation = effect.manaReservationFlat or effect.lifeReservationFlat,
-					Str = calcLib.getGemStatRequirement(req, isSupport, gemData.reqStr or 0),
-					Dex = calcLib.getGemStatRequirement(req, isSupport, gemData.reqDex or 0),
-					Int = calcLib.getGemStatRequirement(req, isSupport, gemData.reqInt or 0) }
+					spiritReservationFlat = effect.spiritReservationFlat,
+					Str = statReq(req, isSupport, gemData.reqStr or 0),
+					Dex = statReq(req, isSupport, gemData.reqDex or 0),
+					Int = statReq(req, isSupport, gemData.reqInt or 0) }
 			end
 		end
 	end

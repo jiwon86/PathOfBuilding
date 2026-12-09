@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from pob_ai.engine import Engine
+from pob_ai.games import get_profile
 from pob_ai.ladder import PriceTable
 
 from .build import BuildSearchOptions, BuildSeed, search_build
@@ -41,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m pob_ai.search", description=__doc__.split("\n\n")[0]
     )
+    parser.add_argument("--game", choices=("poe1", "poe2"), default="poe1")
     parser.add_argument("--class", dest="class_name", required=True)
     parser.add_argument("--ascendancy", required=True)
     parser.add_argument("--skill", required=True, help="the main skill gem")
@@ -96,10 +98,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    skills = [{"slot": "Body Armour", "gems": [{"name": args.skill}]}]
-    if args.aura:
-        skills.append({"gems": [{"name": name} for name in args.aura]})
-    seed = BuildSeed(args.class_name, args.ascendancy, args.level, skills)
+    profile = get_profile(args.game)
+    seed = BuildSeed.from_gems(
+        args.class_name, args.ascendancy, args.level, args.skill, args.aura, profile
+    )
     goal = balanced_goal(defence_weight=args.defence_weight)
     rares = RareQuality(tier=args.rare_tier)
     options = BuildSearchOptions(
@@ -114,11 +116,14 @@ def main(argv: list[str] | None = None) -> int:
         supports=SupportSearchOptions(links=args.links),
         rounds=args.rounds,
     ).with_power_search(
-        args.level, skill_package=not args.no_skill_package, endgame=args.endgame
+        args.level,
+        skill_package=not args.no_skill_package,
+        endgame=args.endgame,
+        profile=profile,
     )
 
     started = time.perf_counter()
-    with Engine(workers=args.workers) as engine:
+    with Engine(workers=args.workers, game=args.game) as engine:
         seed.start(engine)
         result = search_build(engine, goal, options, progress=print)
         stats = engine.evaluate(_SHOWN)["stats"]
@@ -143,6 +148,12 @@ def main(argv: list[str] | None = None) -> int:
         f"{summary['ascendClassName']} level {summary['level']}, "
         f"{summary['points']['used']}/{summary['points']['available']} passives"
     )
+    if profile.game == "poe2":
+        points = summary["points"]
+        print(
+            f"Ascendancy points planned: {points['ascendancyUsed']}/{points['ascendancyAvailable']} "
+            "(completed trials unspecified)"
+        )
     print("links: " + " - ".join(links))
     if result.spent_divines is not None:
         print(f"Acquisitions: {result.spent_divines:g} divines")

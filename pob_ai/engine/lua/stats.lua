@@ -37,7 +37,10 @@ local function withUptime(selectStats, requested)
 	return function(output, env)
 		local chosen = selectStats(output, env)
 		local states = flasks.slots(env)
-		for name, stat in pairs(requested) do chosen[name] = states[stat.slot][stat.field] end
+		for name, stat in pairs(requested) do
+			local state = states[stat.slot]
+			if state then chosen[name] = state[stat.field] end
+		end
 		return chosen
 	end
 end
@@ -82,6 +85,13 @@ local function all(output)
 	return stats
 end
 
+-- PoE2's CalcPerform uses this floor even when a legacy item reduces the raw sum below one.
+function M.surroundedMinimum(actor)
+	if actor.output.SurroundedRadius then
+		return math.max(1, actor.modDB:Sum("BASE", nil, "SurroundedMinimum"))
+	end
+end
+
 local function namesOf(displayStats, extraNames)
 	local names, seen = { }, { }
 	local function add(name)
@@ -121,6 +131,7 @@ function M.selectors(param)
 	if param == "all" then
 		return withUptime(function(output, env)
 			local chosen = all(output)
+			chosen.SurroundedMinimum = M.surroundedMinimum(env.player)
 			for name, stat in pairs(resistanceStats) do
 				if stat.shifted then chosen[name] = resistanceValue(env.player, stat) end
 			end
@@ -131,15 +142,18 @@ function M.selectors(param)
 		support.fail("invalid_argument", "'stats' must be omitted, \"all\" or an array of output names")
 	end
 	local requested, resistance = { }, { }
+	local needsSurroundedMinimum = false
 	for _, name in ipairs(param) do
 		if type(name) ~= "string" then
 			support.fail("invalid_argument", "'stats' entries must be strings")
 		end
 		requested[name] = uptimeStats[name]
 		resistance[name] = resistanceStats[name]
+		if name == "SurroundedMinimum" then needsSurroundedMinimum = true end
 	end
 	local function selectNamed(output, env)
 		local chosen = pick(output, param)
+		if needsSurroundedMinimum then chosen.SurroundedMinimum = M.surroundedMinimum(env.player) end
 		for name, stat in pairs(resistance) do chosen[name] = resistanceValue(env.player, stat) end
 		return chosen
 	end
@@ -147,7 +161,7 @@ function M.selectors(param)
 	return needsUptime and withUptime(selectNamed, requested) or selectNamed, function()
 		-- Explicit names address minion values through "Minion.<name>".
 		return nil
-	end, needsUptime, next(resistance) ~= nil
+	end, needsUptime, needsSurroundedMinimum or next(resistance) ~= nil
 end
 
 return M

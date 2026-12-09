@@ -1,0 +1,757 @@
+// 웹 PoB 프론트엔드 공용 타입 정의 (백엔드 Starlette API & Codex Track A 계약 정합)
+
+export type GameId = "poe1" | "poe2";
+export type GameSelection = "auto" | GameId;
+
+export interface Finding {
+  rule: string;
+  weight: "error" | "caution" | "note";
+  message: string;
+}
+
+export type GemSocketColor = "str" | "dex" | "int" | "white";
+
+export interface GemTooltipStatLine {
+  text: string;
+  unsupported?: boolean;
+  altQuality?: boolean;
+}
+
+export interface GemTooltipStatSet {
+  label?: string;
+  critChance?: number | null;
+  attackDamagePct?: number | null;
+  stats: GemTooltipStatLine[];
+}
+
+export interface GemTooltipProperties {
+  cost?: string | null;
+  reservation?: string | null;
+  costMultiplier?: number | null;
+  reservationMultiplier?: number | null;
+  additionalReservation?: number | null;
+  cooldown?: number | null;
+  storedUses?: number | null;
+  vaalStoredUses?: number | null;
+  vaalSouls?: number | null;
+  soulPreventionDuration?: number | null;
+  castTime?: number | null;
+  instant?: boolean;
+  attackSpeedPct?: number | null;
+  attackTime?: number | null;
+  attackDamagePct?: number | null;
+  critChance?: number | null;
+  damageEffectiveness?: number | null;
+  weaponRequirements?: string | null;
+}
+
+export interface GemTooltipData {
+  name: string;
+  gemType?: string;
+  support?: boolean;
+  color?: GemSocketColor;
+  isLineage?: boolean;
+  exceptional?: boolean;
+  vaal?: boolean;
+  legacy?: boolean;
+  corrupted?: boolean;
+  tier?: number | null;
+  tagString?: string | null;
+  gemFamily?: string[];
+  level?: number;
+  effectiveLevel?: number;
+  maxLevel?: number | null;
+  levelSources?: Array<{ delta: number; source: string }>;
+  quality?: number;
+  effectiveQuality?: number;
+  qualitySources?: Array<{ delta: number; source: string }>;
+  properties?: GemTooltipProperties;
+  requirements?: ItemRequirements;
+  description?: string | null;
+  statSets?: GemTooltipStatSet[];
+  qualityStats?: GemTooltipStatLine[];
+  secondary?: GemTooltipData | null;
+  flavourText?: string[];
+}
+
+export interface GemEntry {
+  name: string;
+  level: number;
+  quality: number;
+  skillPart?: number;
+  parts?: string[];
+  enabled: boolean;
+  count?: number;
+  support: boolean;
+  supported?: boolean;
+  isGem?: boolean;
+  color?: GemSocketColor;
+  iconUrl?: string | null;
+  tooltip?: GemTooltipData | null;
+  exceptional?: boolean;
+  gemFamily?: string[];
+  isLineage?: boolean;
+  sourcePassive?: number;
+  sourceSlot?: string;
+  error?: string;
+}
+
+export interface CompatibleSupportEntry {
+  name: string;
+  color?: GemSocketColor;
+  iconUrl?: string | null;
+  compatible: boolean;
+  reason?: "incompatible" | "already_socketed" | "same_family" | "lineage_limit" | string | null;
+  isLineage?: boolean;
+  gemFamily?: string[];
+  tier?: number | null;
+  tags?: string[];
+  description?: string | null;
+}
+
+export interface CompatibleSupportsResponse {
+  groupIndex: number;
+  activeSkillName?: string | null;
+  reason?: string | null;
+  supports: CompatibleSupportEntry[];
+}
+
+export interface SkillGroup {
+  index: number;
+  label: string;
+  slot?: string;
+  enabled: boolean;
+  includeInFullDPS: boolean;
+  mainActiveSkill: number;
+  source?: string;
+  noSupports?: boolean;
+  gems: GemEntry[];
+}
+
+export interface ItemProperties {
+  armour?: number;
+  evasion?: number;
+  energyShield?: number;
+  ward?: number;
+  blockChance?: number;
+  physicalMin?: number;
+  physicalMax?: number;
+  fireMin?: number;
+  fireMax?: number;
+  coldMin?: number;
+  coldMax?: number;
+  lightningMin?: number;
+  lightningMax?: number;
+  chaosMin?: number;
+  chaosMax?: number;
+  critChance?: number;
+  attackRate?: number;
+  weaponRange?: number;
+  reloadTime?: number;
+  lifeTotal?: number;
+  manaTotal?: number;
+  duration?: number;
+  chargesUsed?: number;
+  chargesMax?: number;
+}
+
+export interface ItemSocketEntry {
+  color: "R" | "G" | "B" | "W" | "A" | string;
+  group: number;
+}
+
+export interface ItemRequirements {
+  level?: number;
+  str?: number;
+  dex?: number;
+  int?: number;
+}
+
+export interface GrantedPassiveInfo {
+  id: number;
+  name: string;
+  type: string;
+  stats: string[];
+}
+
+export interface JewelRadiusInfo {
+  nodeId: number;
+  inner: number;
+  outer: number;
+  label: string;
+  active: boolean;
+  allocatableNodeIds?: number[];
+}
+
+export interface ItemSummary {
+  id?: number;
+  name: string;
+  title?: string;
+  baseName?: string;
+  type?: string;
+  rarity: string;
+  iconUrl?: string | null;
+  quality?: number;
+  itemLevel?: number;
+  corrupted?: boolean;
+  mirrored?: boolean;
+  synthesised?: boolean;
+  influences?: string[];
+  sockets?: ItemSocketEntry[];
+  properties?: ItemProperties;
+  requirements?: ItemRequirements;
+  runeSockets?: number;
+  runes?: string[];
+  unsupportedLines?: string[];
+  enchantModifiers?: string[];
+  implicits?: string[];
+  explicits?: string[];
+  variant?: string | null;
+  variants?: string[];
+  altVariantSlots?: number;
+  altVariants?: string[];
+  variantGroups?: Record<string, number>;
+  choices?: {
+    groups?: Record<string, number[]>;
+  };
+  grantedNodeIds?: number[];
+  grantedPassives?: GrantedPassiveInfo[];
+  jewelRadius?: JewelRadiusInfo | null;
+  jewelRadii?: JewelRadiusInfo[];
+  raw?: string;
+}
+
+export interface SlotEntry {
+  name: string;
+  kind: "equipment" | "flask" | "charm" | "jewel" | "abyssal";
+  active: boolean;
+  allocated?: boolean;
+  nodeId?: number;
+  flaskActive?: boolean;
+  flaskApplied?: boolean;
+  minUptime?: number;
+  avgUptime?: number;
+  item?: ItemSummary;
+}
+
+export interface BuildState {
+  sessionId: string;
+  game: GameId;
+  profile: {
+    equipmentSlots: string[];
+    flaskSlots: string[];
+    charmSlots: string[];
+    hasClusters: boolean;
+    hasSpirit: boolean;
+    hasRunes: boolean;
+    hasBloodline: boolean;
+    equipmentLinksSkills: boolean;
+    maxSupports: number;
+  };
+  summary: {
+    name: string;
+    className: string;
+    ascendClassName: string;
+    secondaryAscendClassName?: string;
+    level: number;
+    treeVersion: string;
+    points: Record<string, number>;
+    activeWeaponSet?: 1 | 2;
+  };
+  mainSkill: {
+    name?: string;
+    disabled?: boolean;
+    disableReason?: string;
+    minion?: boolean;
+  };
+  stats: Record<string, number | string>;
+  warnings: {
+    blocking: string[];
+    advice: string[];
+  };
+  validation: {
+    canBePlayedAsCalculated: boolean;
+    findings: Finding[];
+    assumptions: Array<Record<string, unknown>>;
+    unmodelled: Record<string, string[]>;
+    emptySlots: string[];
+    charms: Array<Record<string, unknown>>;
+  };
+  skills: {
+    mainSocketGroup: number;
+    groups: SkillGroup[];
+    maxLineageCount?: number;
+    usedLineageCount?: number;
+    skillSlots?: number;
+    usedSkillSlots?: number;
+  };
+  slots: SlotEntry[];
+  tree: {
+    treeVersion: string;
+    allocatedIds: number[];
+    masterySelections: Record<string, number>;
+    weaponSets?: Record<string, 1 | 2>;
+    attributeChoices?: Record<string, { name: string; icon?: string | null; stats?: string[] }>;
+    activeWeaponSet?: 1 | 2;
+    hasDynamicNodes: boolean;
+    points: Record<string, number>;
+  };
+  config: {
+    activeSetId?: string;
+    activeSetTitle?: string;
+    values?: Record<string, unknown>;
+    changed: Record<string, unknown>;
+    customMods: string;
+    customModsBlocks?: CustomModBlock[];
+    placeholders?: Record<string, unknown>;
+    visibleOptionIds?: string[];
+    disabledOptionIds?: string[];
+    conditionChecks?: ConfigConditionCheck[];
+  };
+}
+
+export interface ConfigConditionCheck {
+  var: string;
+  label: string;
+  conditions: string[];
+  surrounded?: {
+    minimum_enemies?: number;
+    radius_metres?: number;
+    enemy_distance_metres?: number;
+    sources?: string[];
+  };
+}
+
+export interface CustomModBlock {
+  index?: number;
+  title: string;
+  enabled: boolean;
+  text: string;
+}
+
+export interface CustomModLineError {
+  blockIndex?: number;
+  lineNumber: number;
+  text: string;
+}
+
+export interface ConfigOptionChoice {
+  value: string | number | boolean;
+  label: string;
+}
+
+export interface ConfigOptionEntry {
+  optionId?: string;
+  var: string;
+  label: string;
+  type: string;
+  section?: string;
+  subSection?: string | null;
+  tooltip?: string | null;
+  hasDynamicTooltip?: boolean;
+  sharedVar?: boolean;
+  default?: unknown;
+  choices?: ConfigOptionChoice[];
+  list?: Array<{ val: string | number | boolean; label: string }>;
+}
+
+export interface ConfigLocalizationEntry {
+  label?: string;
+  labelSource?: "curated" | "template" | "official" | "mt" | "en" | string;
+  tooltip?: string;
+  tooltipSource?: "curated" | "template" | "official" | "mt" | "en" | string;
+  choices?: Record<string, string>;
+}
+
+export interface ConfigLocalizationPack {
+  fingerprint?: string;
+  sections?: Record<string, string>;
+  subSections?: Record<string, string>;
+  options?: Record<string, ConfigLocalizationEntry>;
+}
+
+export interface TreeAttributeOption {
+  index: number;
+  name: string;
+  icon?: string | null;
+  stats: string[];
+}
+
+export interface TreeLayoutNode {
+  id: number;
+  x: number;
+  y: number;
+  type: string;
+  name: string;
+  stats: string[];
+  ascendancy: string | null;
+  linked: number[];
+  group: number | null;
+  orbit: number | null;
+  icon?: string | null;
+  iconKey?: string | null;
+  activeIcon?: string | null;
+  inactiveIcon?: string | null;
+  activeEffectImage?: string | null;
+  isAscendancyStart?: boolean;
+  isAttribute?: boolean;
+  attributeOptions?: TreeAttributeOption[];
+  containsJewelSocket?: boolean;
+  frameKey?: string | null;
+  frame?: string | null;
+}
+
+export interface TreeAscendancyBackdrop {
+  name: string;
+  asset: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isSecondary?: boolean;
+  replace?: string | null;
+  replaceBy?: string | null;
+  className?: string | null;
+  kind?: "ascendancy" | "bloodline" | "classCenter" | string;
+}
+
+export interface TreeCenterPortrait {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  defaultAsset?: string | null;
+  ascendancyAssets?: Record<string, string>;
+  bgAsset?: string | null;
+  bgWidth?: number | null;
+  bgHeight?: number | null;
+  activeAsset?: string | null;
+  activeWidth?: number | null;
+  activeHeight?: number | null;
+  startAngle?: number | null;
+}
+
+export interface TreeGroupBackdrop {
+  x: number;
+  y: number;
+  asset: string;
+  isHalf?: boolean;
+}
+
+export interface TreeClassBackdrop {
+  asset: string;
+  x: number;
+  y: number;
+}
+
+export interface TreeLayout {
+  game: GameId;
+  treeVersion: string;
+  nodes: TreeLayoutNode[];
+  ascendancies?: TreeAscendancyBackdrop[];
+  centerPortraits?: Record<string, TreeCenterPortrait>;
+  groups?: TreeGroupBackdrop[];
+  classBackdrops?: Record<string, TreeClassBackdrop>;
+}
+
+export interface TreeSpriteRect {
+  sheet: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface TreeAssetManifest {
+  game: GameId;
+  treeVersion: string;
+  sheets: Record<string, string>;
+  sheetVersions?: Record<string, string>;
+  icons: Record<
+    string,
+    {
+      active?: TreeSpriteRect | null;
+      inactive?: TreeSpriteRect | null;
+      connected?: TreeSpriteRect | null;
+      selected?: TreeSpriteRect | null;
+    }
+  >;
+  frames: Record<
+    string,
+    {
+      alloc?: TreeSpriteRect | null;
+      unalloc?: TreeSpriteRect | null;
+      canAlloc?: TreeSpriteRect | null;
+    }
+  >;
+  ascendancies?: Record<string, TreeSpriteRect>;
+  backgrounds?: Record<string, TreeSpriteRect>;
+  ascendancyFrames?: Record<
+    string,
+    {
+      small?: { alloc?: TreeSpriteRect | null; unalloc?: TreeSpriteRect | null; canAlloc?: TreeSpriteRect | null };
+      large?: { alloc?: TreeSpriteRect | null; unalloc?: TreeSpriteRect | null; canAlloc?: TreeSpriteRect | null };
+    }
+  >;
+}
+
+export interface EquipmentChangeItem {
+  slot: string;
+  kind?: string;
+  before?: { name?: string; title?: string; baseName?: string; runes?: string[] } | null;
+  after?: { name?: string; title?: string; baseName?: string; runes?: string[] } | null;
+}
+
+export interface VariantResult {
+  id: "safe" | "balanced" | "endgame" | string;
+  scope: string;
+  improved: boolean;
+  reason?: string | null;
+  stats: Record<string, number | string | null>;
+  delta: Record<string, number | string | null>;
+  nonfinite?: Record<string, string>;
+  changes: {
+    tree?: { allocated?: number[]; refunded?: number[]; refunded_points?: number };
+    equipment?: EquipmentChangeItem[];
+    supports?: { before?: string[]; after?: string[]; added?: string[]; removed?: string[] };
+    auxiliary_skills?: { added?: Array<Record<string, unknown>>; removed?: Array<Record<string, unknown>> };
+    gems?: {
+      added?: Array<{ label?: string | null; slot?: string | null; gems?: Array<{ name: string }> }>;
+      removed?: Array<{ label?: string | null; slot?: string | null; gems?: Array<{ name: string }> }>;
+    };
+    runes?: Array<{ slot: string; before?: string[]; after?: string[] }>;
+  };
+  warnings: string[];
+  findings?: Finding[];
+  spent_divines: number | null;
+  purchases?: Array<Record<string, unknown>>;
+  code: string;
+}
+
+export type RecommendDirectionId = "balanced" | "damage" | "defence" | "sustain" | "efficiency";
+export type RecommendMode = "single" | "variants";
+
+export interface RecommendDirectionEvidence {
+  label: string;
+  value: number;
+  unit: string;
+  kind: "baseline" | "probe";
+}
+
+export interface RecommendDirection {
+  id: "damage" | "defence" | "sustain" | "efficiency" | string;
+  title: string;
+  basis: string;
+  targets: string[];
+  evidence: RecommendDirectionEvidence[];
+}
+
+export interface RecommendRequestOptions {
+  direction?: RecommendDirectionId;
+  mode?: RecommendMode;
+  maxDivines?: number;
+  maxItemDivines?: number;
+  pricesPath?: string;
+  pricesData?: Record<string, unknown>;
+}
+
+export interface RecommendResponse {
+  game: GameId;
+  mode?: RecommendMode;
+  direction?: RecommendDirectionId;
+  original: {
+    code: string;
+    damageStat?: string;
+    stats: Record<string, number | string | null>;
+    nonfinite?: Record<string, string>;
+    warnings: string[];
+    findings?: Finding[];
+  };
+  variants: VariantResult[];
+  directions?: RecommendDirection[];
+}
+
+export interface RecommendJobSnapshot {
+  jobId: string;
+  sessionId: string;
+  game: GameId;
+  status: "queued" | "running" | "finished" | "failed";
+  progress: Array<{
+    seq: number;
+    event: string;
+    data: Record<string, unknown>;
+    timestamp: number;
+  }>;
+  result: RecommendResponse | null;
+  error: string | null;
+}
+
+export interface GameLocalizationPack {
+  game: GameId;
+  lang: "ko";
+  updatedAt: number;
+  sources: string[];
+  unavailableSources?: string[];
+  nodesById?: Record<string, { name?: string; en?: string; stats?: string[] }>;
+  nodeNames?: Record<string, string>;
+  classes?: Record<string, string>;
+  gems?: Record<string, string>;
+  items?: Record<string, string>;
+  statTemplates?: Array<{ en: string; ko: string }>;
+  exactStats?: Record<string, string>;
+  config?: ConfigLocalizationPack;
+}
+
+export interface TempTranslateResponse {
+  translations: Record<string, string>;
+  source: string;
+}
+
+export interface GameCatalogue {
+  game: GameId;
+  info: Record<string, unknown>;
+  classes: {
+    classes: Array<{ name: string; ascendancies: Array<{ name: string; internalName: string }> }>;
+    secondaryAscendancies?: Array<{ name: string; internalName: string }>;
+  };
+  gems: Array<{
+    name: string;
+    support: boolean;
+    color?: GemSocketColor;
+    iconUrl?: string | null;
+    tags: string[];
+    description?: string;
+    gemFamily?: string[];
+    isLineage?: boolean;
+    fromItem?: boolean;
+    fromTree?: boolean;
+    tier?: number;
+  }>;
+  uniques: Array<{
+    title: string;
+    baseName: string;
+    type: string;
+  }>;
+  configOptions: ConfigOptionEntry[];
+  configPresets?: Array<{
+    id: string;
+    labelKo: string;
+    labelEn: string;
+    descriptionKo?: string;
+    descriptionEn?: string;
+  }>;
+}
+
+// SD 씬(Sin) 대화형 어드바이저 요청·응답 타입
+export type SinMood = "idle" | "thinking" | "recommend" | "warning";
+
+export type SinApplyPayload =
+  | { type: "allocate_node"; nodeId: number }
+  | { type: "deallocate_node"; nodeId: number }
+  | { type: "patch_gem"; group: number; index: number; name?: string | null }
+  | { type: "equip_anoint"; slot: string; anoint: string }
+  | {
+      type: "patch_character";
+      className?: string;
+      ascendancy?: string;
+      bloodline?: string;
+      level?: number;
+      activeWeaponSet?: 1 | 2;
+    }
+  | { type: "open_tab"; tab: "tree" | "skills" | "items" | "config" | "calcs" };
+
+export interface SinRecommendation {
+  kind: "node" | "support" | "anoint" | "character" | "insight" | "mechanic";
+  title: string;
+  titleEn?: string | null;
+  keywordId?: string | null;
+  definitionLang?: "en" | "ko" | null;
+  subtitle?: string | null;
+  buildContext?: string | null;
+  relatedKeywords?: Array<{ id: string; label: string }>;
+  removeGem?: string | null;
+  nodeId?: number | null;
+  pathIds?: number[];
+  points?: number | null;
+  iconUrl?: string | null;
+  severity?: "error" | "caution" | "info" | null;
+  dpsDeltaPct?: number | null;
+  ehpDeltaPct?: number | null;
+  canApply?: boolean;
+  autoApply?: boolean;
+  applyPayload?: SinApplyPayload | null;
+}
+
+export interface NodeStatDelta {
+  key: string;
+  label: string;
+  before: number;
+  after: number;
+  delta: number;
+  pct: number | null;
+  unit?: "flat" | "pct" | "rate" | "sec" | "metres" | "mult" | string;
+}
+
+export interface NodeDeltaResponse {
+  nodeId: number;
+  action: "allocate" | "deallocate";
+  reachable: boolean;
+  points: number;
+  pathIds: number[];
+  reason?: string | null;
+  unmodelledLines?: string[];
+  inactiveLines?: string[];
+  deltas: NodeStatDelta[];
+}
+
+export interface SinTreeOverlay {
+  addIds: number[];
+  refundIds: number[];
+  rankedTargetIds?: number[];
+  visible: boolean;
+}
+
+export interface KeywordEntry {
+  id: string;
+  termEn: string;
+  termKo?: string | null;
+  definitionEn: string;
+  definitionKo?: string | null;
+  aliasesEn?: string[];
+  aliasesKo?: string[];
+  autoMatch?: boolean;
+}
+
+export interface GameKeywordsPack {
+  game: GameId;
+  updatedAt: number;
+  sources: string[];
+  unavailableSources?: string[];
+  ambiguousAliasesKo?: Record<string, string[]>;
+  keywords: Record<string, KeywordEntry>;
+}
+
+export interface SinAskResponse {
+  intent:
+    | "nodes"
+    | "supports"
+    | "anoint"
+    | "character"
+    | "diagnose"
+    | "overview"
+    | "mechanic"
+    | "help"
+    | string;
+  goal: "dps" | "ehp" | "balanced" | "sustain" | string;
+  mood: SinMood;
+  reply: string;
+  summary?: {
+    damageLabel?: string;
+    damage?: number;
+    ehp?: number;
+    errorCount?: number;
+    cautionCount?: number;
+  };
+  recommendations: SinRecommendation[];
+  followups: string[];
+}

@@ -12,6 +12,7 @@ decide what kind of build this is; the search neither links them nor touches the
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,6 +104,7 @@ class _SupportSearch:
         self.engine = engine
         self.goal = goal
         self.options = options
+        self.quality = options.quality if engine.game == "poe1" else 0
         both = sorted(options.kept & options.excluded)
         if both:
             raise SearchError(f"supports cannot be both kept and excluded: {both}")
@@ -111,8 +113,14 @@ class _SupportSearch:
         self._select_group(skills)
         self.link_limit = (
             main_link_limit(engine, options.links)
-            if skills["groups"][skills["mainSocketGroup"] - 1].get("source")
+            if not engine.profile.equipment_links_skills
+            or skills["groups"][skills["mainSocketGroup"] - 1].get("source")
             else options.links
+        )
+        self.no_supports = (
+            bool(skills["groups"][self.main - 1].get("noSupports"))
+            if self.new_slot is None
+            else False
         )
         evaluation = engine.evaluate(goal.stats)
         self.fitness = goal.fitness(evaluation["stats"])
@@ -120,7 +128,29 @@ class _SupportSearch:
         self.result = SupportSearchResult(fitness_before=self.fitness)
         self.rejected: set[str] = set()
         level = engine.summary()["level"]
-        supports = engine.gems(support=True)
+        supports = engine.gems(
+            support=True, types=engine.profile.unique_support_family_per_group
+        )
+        self.families = {
+            gem["name"]: set(gem["gemFamily"])
+            for gem in supports
+            if gem.get("gemFamily")
+        }
+        self.unavailable_lineages: set[str] = set()
+        if engine.profile.lineage_global_limit:
+            used = Counter(
+                gem["name"]
+                for group in skills["groups"]
+                if group["enabled"] and group["index"] != self.main
+                for gem in group["gems"]
+                if gem["support"] and gem["enabled"]
+            )
+            self.unavailable_lineages = {
+                gem["name"]
+                for gem in supports
+                if gem.get("isLineage")
+                and used[gem["name"]] >= skills.get("maxLineageCount", 0)
+            }
         #: Supports the search leaves where they are and does not link itself.
         self.kept = {
             gem["name"] for gem in supports if options.excluded_tags & set(gem["tags"])
@@ -129,6 +159,8 @@ class _SupportSearch:
             gem["name"]
             for gem in supports
             if not gem["legacy"]
+            and not gem.get("fromItem")
+            and not gem.get("fromTree")
             and not gem["unsupported"]
             and gem["levelReq"] <= level
             and gem["name"] not in self.kept
@@ -137,6 +169,8 @@ class _SupportSearch:
         ]
 
     def run(self) -> SupportSearchResult:
+        if self.no_supports:
+            return self._finish()
         self._unlink_excluded()
         self._drop_harmful()
         self._fill()
@@ -154,12 +188,21 @@ class _SupportSearch:
     def _replaceable(self, gem: dict[str, Any]) -> bool:
         return gem["support"] and gem["name"] not in self.kept
 
-    def _linkable(self) -> list[str]:
+    def _linkable(self, index: int) -> list[str]:
         linked = {gem["name"] for gem in self._gems}
+        families = {
+            family
+            for position, gem in enumerate(self._gems, 1)
+            if position != index
+            for family in self.families.get(gem["name"], ())
+        }
         return [
             name
             for name in self.candidates
-            if name not in linked and name not in self.rejected
+            if name not in linked
+            and name not in self.rejected
+            and name not in self.unavailable_lineages
+            and not families.intersection(self.families.get(name, ()))
         ]
 
     def _predict(self, changes: list[dict[str, Any]]) -> list[float]:
@@ -247,20 +290,20 @@ class _SupportSearch:
         in the second case trying every support there is would be a waste.
         """
         for _ in range(_ATTEMPTS):
-            names = self._linkable()
+            names = self._linkable(index)
             if market := self.options.market:
                 names = [
                     n
                     for n in names
                     if market.gems(
-                        [{"name": n, "quality": self.options.quality}],
+                        [{"name": n, "quality": self.quality}],
                         None if self.new_slot else self.main,
                         index,
                     )
                 ]
             fitnesses = self._predict(
                 [
-                    {"index": index, "name": name, "quality": self.options.quality}
+                    {"index": index, "name": name, "quality": self.quality}
                     for name in names
                 ]
             )
@@ -308,12 +351,14 @@ class _SupportSearch:
 
     def _change(self, index: int, name: str | None) -> None:
         skills = self.engine.change_gem(
-            self.main, index, name, quality=self.options.quality, slot=self.new_slot
+            self.main, index, name, quality=self.quality, slot=self.new_slot
         )
         self._select_group(skills)
 
     def _select_group(self, skills: dict[str, Any]) -> None:
-        self.main, self.new_slot = main_support_target(skills)
+        self.main, self.new_slot = main_support_target(
+            skills, equipment_links_skills=self.engine.profile.equipment_links_skills
+        )
         self._gems: list[dict[str, Any]] = (
             [] if self.new_slot else skills["groups"][self.main - 1]["gems"]
         )

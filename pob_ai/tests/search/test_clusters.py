@@ -3,7 +3,13 @@ from typing import Any
 import pytest
 
 from pob_ai.engine import Engine
-from pob_ai.search import ClusterSearchOptions, Goal, TreeSearchOptions, search_clusters
+from pob_ai.search import (
+    ClusterSearchOptions,
+    Goal,
+    TreeSearchOptions,
+    search_clusters,
+    search_tree,
+)
 
 
 def test_cluster_refunds_real_points_and_preserves_pins(witch: Engine) -> None:
@@ -44,6 +50,22 @@ def test_cluster_refunds_real_points_and_preserves_pins(witch: Engine) -> None:
     )
     untouched = search_clusters(witch, goal, opts)
     assert not untouched.trials and not untouched.moves
+
+    cluster_ids = {
+        node["id"] for node in witch.cluster_nodes(7960) if node["allocated"]
+    }
+    assert cluster_ids and cluster_ids <= {
+        node["id"]
+        for node in witch.nodes(allocated=True, refund_metadata=True)
+        if node.get("clusterSocket") == 7960
+    }
+    excluded = frozenset(node["id"] for node in witch.nodes(allocated=False))
+    search_tree(
+        witch,
+        Goal({"ManaCost": 1}),
+        TreeSearchOptions(refinements=0, excluded=excluded),
+    )
+    assert cluster_ids <= {node["id"] for node in witch.nodes(allocated=True)}
 
 
 def test_relocates_a_plain_jewel_into_the_socket_on_the_notable_path(

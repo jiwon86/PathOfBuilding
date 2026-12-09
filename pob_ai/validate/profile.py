@@ -20,6 +20,7 @@ from collections.abc import Collection, Iterable
 from typing import Any
 
 from pob_ai.engine import Engine
+from pob_ai.games import GameId, get_profile
 
 #: What a description holds changes now and then; descriptions of different versions are not
 #: compared. 2: the like-for-like basis for every build, and minion damage. 3: whether the main
@@ -28,7 +29,11 @@ from pob_ai.engine import Engine
 #: damage is taken from mana before life, and tinctures told from flasks (the numbers with the
 #: flasks not in use keep them).
 # 버전 7은 보스전 충전 유지율과 카오스 보호 플라스크가 끊겼을 때의 방어를 기록한다.
-DESCRIPTION_VERSION = 8
+# Version 9 records Defy II's unmodelled conditional mana permission on the applied main skill.
+DESCRIPTION_VERSION = 9
+_DEFY_MANA_EXCEPTION = (
+    "Insufficient Mana doesn't prevent the use of Supported Skills while Surrounded"
+)
 # Path of Building's item type for the tinctures that go into flask slots.
 _TINCTURE = "Tincture"
 #: How much of the damage the character takes is taken from mana before life (Mind over Matter):
@@ -74,6 +79,10 @@ STATS = (
     "EnergyShield",
     "Mana",
     "ManaUnreserved",
+    "Spirit",
+    "SpiritUnreserved",
+    "CharmLimit",
+    "EmptyCharms",
     "Ward",
     "Armour",
     "Evasion",
@@ -169,13 +178,31 @@ LIKE_FOR_LIKE = (
 )
 # Weapons that leave no hand for anything else (data.weaponTypeInfo; a bow leaves room for a quiver).
 _BOTH_HANDS = frozenset(
-    {"Staff", "Fishing Rod", "Two Handed Axe", "Two Handed Mace", "Two Handed Sword"}
+    {
+        "Staff",
+        "Warstaff",
+        "Quarterstaff",
+        "Crossbow",
+        "Talisman",
+        "Fishing Rod",
+        "Two Handed Axe",
+        "Two Handed Mace",
+        "Two Handed Sword",
+        "Two Hand Axe",
+        "Two Hand Mace",
+        "Two Hand Sword",
+    }
 )
 AFTER_BEING_HIT = {
     "conditionBeenHitRecently": True,
     "conditionBeenHitByAttackRecently": True,
 }
 HONEST_COMBAT_CONFIG = {**COUNTED_ALIKE, **AFTER_BEING_HIT}
+
+
+def honest_combat_config(game: GameId = "poe1") -> dict[str, Any]:
+    """게임별 정직한 전투 비교 기본 설정을 반환한다."""
+    return dict(get_profile(game).honest_combat_config)
 # The numbers an assumption is weighed by, and how small a share of them is not worth keeping.
 _DEPENDENT = (*DAMAGE_STATS, "TotalEHP")
 _WORTH_KEEPING = 0.02
@@ -188,7 +215,7 @@ def describe(engine: Engine) -> dict[str, Any]:
     """Describe the build ``engine`` holds. The build is left as it is."""
     summary = engine.summary()
     evaluation = engine.evaluate(STATS)
-    skills = engine.get_skills()
+    skills = engine.get_skills(applied_supports=engine.game == "poe2")
     slots = engine.item_slots()
     configuration = engine.get_config()
     # What was set, not the defaults a new build starts with.
@@ -201,8 +228,13 @@ def describe(engine: Engine) -> dict[str, Any]:
     ]
     diagnostics = engine.diagnostics()
 
+    main_skill = _main_skill(skills, evaluation["mainSkill"])
+    if _has_defy_mana_exception(engine, skills, main_skill):
+        main_skill["defyManaException"] = True
+
     profile: dict[str, Any] = {
         "descriptionVersion": DESCRIPTION_VERSION,
+        "game": engine.game,
         "pobVersion": engine.info["pobVersion"],
         "treeVersion": summary["treeVersion"],
         "class": summary["className"],
@@ -219,12 +251,12 @@ def describe(engine: Engine) -> dict[str, Any]:
                 "secondaryAscendancyAvailable",
             )
         },
-        "mainSkill": _main_skill(skills, evaluation["mainSkill"]),
+        "mainSkill": main_skill,
         "otherSkills": _other_skills(skills),
         "stats": dict(evaluation["stats"]),
         "warnings": list(evaluation["warnings"]),
         "items": _items(slots),
-        "emptySlots": empty_equipment_slots(slots),
+        "emptySlots": empty_equipment_slots(slots, game=engine.game),
         "flasks": _flasks(engine, slots),
         "keystones": sorted(
             node["name"] for node in engine.nodes(allocated=True, types=["Keystone"])
@@ -239,6 +271,24 @@ def describe(engine: Engine) -> dict[str, Any]:
     }
     if summary["secondaryAscendClassName"] != "None":
         profile["bloodline"] = summary["secondaryAscendClassName"]
+    if engine.profile.charm_slots:
+        profile["charms"] = _charms(slots)
+    if engine.profile.unique_support_family_per_group:
+        family_conflicts = _support_family_conflicts(skills)
+        if family_conflicts:
+            profile["supportFamilyConflicts"] = family_conflicts
+    if engine.profile.lineage_global_limit:
+        lineage_limits = _lineage_limits(skills)
+        if lineage_limits["exceeded"]:
+            profile["lineageLimits"] = lineage_limits
+    if engine.game == "poe2":
+        manual_granted, level_violations = _poe2_gem_audit(
+            engine, skills, summary["level"]
+        )
+        if manual_granted:
+            profile["manualGrantedSkills"] = manual_granted
+        if level_violations:
+            profile["gemLevelViolations"] = level_violations
     return profile
 
 
@@ -276,6 +326,25 @@ def _main_skill(skills: dict[str, Any], calculated: dict[str, Any]) -> dict[str,
     return described
 
 
+def _has_defy_mana_exception(
+    engine: Engine, skills: dict[str, Any], main_skill: dict[str, Any]
+) -> bool:
+    if (
+        engine.game != "poe2"
+        or not main_skill["name"]
+        or main_skill.get("disabled")
+        or "Defy II" not in skills.get("appliedSupports", ())
+        or not engine.modifier_inputs(["condition:Surrounded"])["condition:Surrounded"]
+    ):
+        return False
+    tooltip = engine.gem_tooltip("Defy II", support=True)
+    return any(
+        row.get("unsupported") and row["text"] == _DEFY_MANA_EXCEPTION
+        for stat_set in tooltip["statSets"]
+        for row in stat_set["stats"]
+    )
+
+
 def _other_skills(skills: dict[str, Any]) -> list[list[str]]:
     others = []
     for index, group in enumerate(skills["groups"], start=1):
@@ -293,7 +362,7 @@ def _worn(slot: dict[str, Any]) -> bool:
 def _items(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
     items = []
     for slot in slots:
-        if not _worn(slot) or slot["kind"] == "flask":
+        if not _worn(slot) or slot["kind"] in ("flask", "charm"):
             continue
         item = slot["item"]
         described = {
@@ -308,12 +377,142 @@ def _items(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return items
 
 
-def empty_equipment_slots(slots: list[dict[str, Any]]) -> list[str]:
+def _charms(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """PoE2 참(Charm 1..3) 슬롯의 장착·활성 상태를 기록한다."""
+    charms = []
+    for slot in slots:
+        if slot["kind"] != "charm" or "item" not in slot:
+            continue
+        item = slot["item"]
+        charms.append(
+            {
+                "slot": slot["name"],
+                "name": item["name"],
+                "inUse": bool(slot.get("flaskActive")),
+                "applied": bool(slot.get("flaskApplied")),
+            }
+        )
+    return charms
+
+
+def _support_family_conflicts(skills: dict[str, Any]) -> list[dict[str, Any]]:
+    """PoE2 동일 스킬 그룹 내에서 gemFamily가 겹쳐 덮어쓰이는 보조 젬 충돌을 수집한다."""
+    conflicts: list[dict[str, Any]] = []
+    for group in skills.get("groups", ()):
+        if not group.get("enabled", True):
+            continue
+        by_family: dict[str, list[str]] = {}
+        for gem in group.get("gems", ()):
+            if not gem.get("enabled", True) or not gem.get("support"):
+                continue
+            for family in gem.get("gemFamily") or ():
+                by_family.setdefault(family, []).append(gem["name"])
+        for family, names in sorted(by_family.items()):
+            if len(names) > 1:
+                conflicts.append(
+                    {
+                        "group": group["index"],
+                        "family": family,
+                        "gems": names,
+                    }
+                )
+    return conflicts
+
+
+def _lineage_limits(skills: dict[str, Any]) -> dict[str, Any]:
+    """PoE2 Lineage 보조 젬의 캐릭터 전체 MaxLineageCount 초과 여부를 집계한다."""
+    limit = int(skills.get("maxLineageCount") or 1)
+    counts: dict[str, list[int]] = {}
+    for group in skills.get("groups", ()):
+        if not group.get("enabled", True):
+            continue
+        for gem in group.get("gems", ()):
+            if gem.get("enabled", True) and gem.get("support") and gem.get("isLineage"):
+                counts.setdefault(gem["name"], []).append(group["index"])
+    exceeded = [
+        {"name": name, "count": len(groups), "limit": limit, "groups": groups}
+        for name, groups in sorted(counts.items())
+        if len(groups) > limit
+    ]
+    return {"limit": limit, "exceeded": exceeded}
+
+
+def _poe2_gem_audit(
+    engine: Engine, skills: dict[str, Any], character_level: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """PoE2 수동 스킬 그룹에 불법 추가된 아이템·트리 부여 스킬 및 캐릭터 레벨 초과 젬을 감사한다."""
+    manual_granted: list[dict[str, Any]] = []
+    level_violations: list[dict[str, Any]] = []
+    groups = [
+        group
+        for group in skills.get("groups", ())
+        if group.get("enabled", True) and not group.get("source")
+    ]
+    if not groups:
+        return manual_granted, level_violations
+    catalogue = {
+        (gem["name"], bool(gem.get("support"))): gem
+        for gem in engine.gems(types=True, requirements=True)
+    }
+    for group in groups:
+        for gem in group.get("gems", ()):
+            if (
+                not gem.get("enabled", True)
+                or gem.get("sourceSlot")
+                or gem.get("sourcePassive")
+            ):
+                continue
+            meta = catalogue.get((gem["name"], bool(gem.get("support"))))
+            if meta is None:
+                continue
+            if meta.get("fromItem") or meta.get("fromTree"):
+                origin = "item" if meta.get("fromItem") else "tree"
+                manual_granted.append(
+                    {
+                        "group": group["index"],
+                        "name": gem["name"],
+                        "origin": origin,
+                    }
+                )
+            reqs = {
+                int(entry["level"]): int(entry["character"])
+                for entry in meta.get("requirements", ())
+                if "level" in entry and "character" in entry
+            }
+            gem_level = int(gem.get("level") or 1)
+            required_level = reqs.get(gem_level)
+            if required_level is not None and required_level > character_level:
+                level_violations.append(
+                    {
+                        "group": group["index"],
+                        "name": gem["name"],
+                        "level": gem_level,
+                        "requiredLevel": required_level,
+                    }
+                )
+    return manual_granted, level_violations
+
+
+def empty_equipment_slots(
+    slots: list[dict[str, Any]], *, game: GameId | None = None
+) -> list[str]:
     """Active equipment slots still available, respecting the active two-handed weapon."""
+    allowed: set[str] | None = None
+    if game == "poe2":
+        profile = get_profile("poe2")
+        # PoE2 기본 착용 슬롯과 활성 무기 스왑만 일반 빈 슬롯으로 검사한다(인커전 Arm 1/2, Leg 1/2 제외).
+        allowed = {
+            *profile.equipment_slots,
+            "Weapon 1 Swap",
+            "Weapon 2 Swap",
+        }
     empty = [
         slot["name"]
         for slot in slots
-        if slot["kind"] == "equipment" and slot["active"] and "item" not in slot
+        if slot["kind"] == "equipment"
+        and slot["active"]
+        and "item" not in slot
+        and (allowed is None or slot["name"] in allowed)
     ]
     for slot in slots:
         if (

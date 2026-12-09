@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable
 
 from pob_ai.discover import InteractionIndex
 from pob_ai.engine import Engine
+from pob_ai.games import detect_game_from_info
 from pob_ai.search import DELIVERY_TAGS
 
 from .toolbox import ToolError
@@ -86,6 +87,7 @@ class GameData:
     def classes(self) -> dict[str, Any]:
         data = self._data
         return {
+            "game": detect_game_from_info(data.info),
             "pobVersion": data.info["pobVersion"],
             "treeVersion": data.info["latestTreeVersion"],
             "classes": [

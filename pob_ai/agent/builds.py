@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 from pob_ai.discover import DiscoverError
 from pob_ai.companion import CompanionError
 from pob_ai.engine import Engine, EngineError
+from pob_ai.games import GameId, GameSelection
 from pob_ai.improve import ImproveError
 from pob_ai.search import BuildSearchResult, Goal, SearchError
 
@@ -105,9 +106,14 @@ class BuildSessions:
     """Keep up to ``limit`` named engines and one temporary worker during an import."""
 
     def __init__(
-        self, engine_factory: Callable[[], Engine] = Engine, limit: int = 3
+        self,
+        engine_factory: Callable[[], Engine] = Engine,
+        limit: int = 3,
+        *,
+        engine_factory_for_game: Callable[[GameId], Engine] | None = None,
     ) -> None:
         self._engine_factory = engine_factory
+        self._engine_factory_for_game = engine_factory_for_game
         self._limit = limit
         self._sessions: dict[str, BuildSession] = {}
         self._registry_lock = threading.RLock()
@@ -115,6 +121,15 @@ class BuildSessions:
         self._foreground: WeakValueDictionary[str, threading.RLock] = (
             WeakValueDictionary()
         )
+
+    def _new_engine(self, game: GameSelection = "auto") -> Engine:
+        """게임 선택에 맞는 엔진 인스턴스를 생성한다."""
+        if game in ("poe1", "poe2"):
+            if self._engine_factory_for_game is not None:
+                return self._engine_factory_for_game(game)
+            if self._engine_factory is Engine:
+                return Engine(game=game)
+        return self._engine_factory()
 
     def names(self) -> list[str]:
         with self._registry_lock:
@@ -139,7 +154,9 @@ class BuildSessions:
             )
 
     @contextmanager
-    def importing(self, name: str) -> Iterator[BuildSession]:
+    def importing(
+        self, name: str, *, game: GameSelection = "auto"
+    ) -> Iterator[BuildSession]:
         """Publish a replacement only after PoB loading, core detection and the overview succeed."""
         with self._import_lock:
             with self._registry_lock:
@@ -147,7 +164,7 @@ class BuildSessions:
                 previous = self._sessions.get(name)
                 if previous is not None:
                     previous.require_idle()
-            candidate = BuildSession(name, self._engine_factory())
+            candidate = BuildSession(name, self._new_engine(game))
             try:
                 yield candidate
                 with self._registry_lock:
@@ -174,18 +191,30 @@ class BuildSessions:
                 )
             return session
 
-    def open(self, name: str) -> BuildSession:
+    def open(self, name: str, *, game: GameSelection = "auto") -> BuildSession:
         """A session for a build that is about to be started from scratch."""
+        replaced_engine: Engine | None = None
         with self._registry_lock:
             self._check_capacity(name)
             existing = self._sessions.get(name)
-            if existing is not None and not existing.engine.closed:
+            same_game = (
+                existing is not None
+                and not existing.engine.closed
+                and (game == "auto" or getattr(existing.engine, "game", "poe1") == game)
+            )
+            if same_game:
+                assert existing is not None
                 existing.require_idle()
                 fresh = BuildSession(name, existing.engine)
             else:
-                fresh = BuildSession(name, self._engine_factory())
+                if existing is not None and not existing.engine.closed:
+                    existing.require_idle()
+                    replaced_engine = existing.engine
+                fresh = BuildSession(name, self._new_engine(game))
             self._sessions[name] = fresh
-            return fresh
+        if replaced_engine is not None:
+            replaced_engine.close()
+        return fresh
 
     def discard(self, name: str) -> None:
         with self._registry_lock:

@@ -18,6 +18,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
+from pob_ai.games import GameId
+
 from .errors import LadderError
 
 #: Seconds between two requests, so that a handful of characters is no burden on the site.
@@ -25,7 +27,7 @@ REQUEST_INTERVAL = 2.0
 SITE = "https://poe.ninja"
 _HOSTS = ("poe.ninja", "www.poe.ninja")
 _PAGE = re.compile(
-    r"^/poe1/builds/(?P<league>[^/]+)/character/(?P<account>[^/]+)/(?P<name>[^/]+)/?$"
+    r"^/(?P<game>poe[12])/builds/(?P<league>[^/]+)/character/(?P<account>[^/]+)/(?P<name>[^/]+)/?$"
 )
 _USER_AGENT = "pob-ai (Path of Building fork; imports single characters)"
 # A build code is URL-safe base64.
@@ -43,12 +45,13 @@ class CharacterRef:
     league: str
     account: str
     name: str
+    game: GameId = "poe1"
 
     @property
     def url(self) -> str:
         """The address of the character's page."""
         return (
-            f"{SITE}/poe1/builds/{_quoted(self.league)}/character/"
+            f"{SITE}/{self.game}/builds/{_quoted(self.league)}/character/"
             f"{_quoted(self.account)}/{_quoted(self.name)}"
         )
 
@@ -63,7 +66,10 @@ def parse_character_url(url: str) -> CharacterRef:
             f"{SITE}/poe1/builds/<league>/character/<account>/<name>"
         )
     return CharacterRef(
-        *(urllib.parse.unquote(match[group]) for group in ("league", "account", "name"))
+        urllib.parse.unquote(match["league"]),
+        urllib.parse.unquote(match["account"]),
+        urllib.parse.unquote(match["name"]),
+        "poe2" if match["game"] == "poe2" else "poe1",
     )
 
 
@@ -83,6 +89,11 @@ class PoeNinja:
 
     def build_code(self, character: CharacterRef) -> str:
         """The character's build code, as the link for Path of Building on its page gives it."""
+        if character.game == "poe2":
+            raise LadderError(
+                "poe.ninja's PoE2 character API is private. Import an exported build "
+                "with 'python -m pob_ai.ladder --game poe2 import <page-url> <code-file>'."
+            )
         query = urllib.parse.urlencode(
             {
                 "account": character.account,

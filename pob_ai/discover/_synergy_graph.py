@@ -60,6 +60,8 @@ class Modifier:
             "Tincture": "Flask 1",
             "Ring": "Ring 1",
             "Shield": "Weapon 2",
+            "Focus": "Weapon 2",
+            "Charm": "Charm 1",
             "Quiver": "Weapon 2",
         }.get(kind, "Weapon 1")
 

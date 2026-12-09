@@ -86,6 +86,29 @@ def test_isolated_reference_preserves_execution_mode(
         assert clone.evaluate("all") == reference.evaluate("all")
 
 
+def test_item_inspection_shards_replay_the_same_equipment(
+    pair: tuple[Engine, Engine],
+) -> None:
+    reference, fast = pair
+    specs = [
+        {"unique": title}
+        for title in ("Drillneck", "Lioneye's Remorse", "The Wasp Nest")
+    ] * 36
+    for engine in pair:
+        seed(engine, 85)
+        engine.equip("Weapon 1", unique="Quill Rain")
+
+    before = reference.item_candidates("Weapon 2", specs, selection=True)
+    assert fast.item_candidates("Weapon 2", specs, selection=True) == before
+    assert [item["fits"] for item in before[:3]] == [True, False, False]
+
+    for engine in pair:
+        engine.equip("Weapon 1", unique="The Wasp Nest")
+    after = reference.item_candidates("Weapon 2", specs, selection=True)
+    assert fast.item_candidates("Weapon 2", specs, selection=True) == after
+    assert [item["fits"] for item in after[:3]] == [False, True, True]
+
+
 @pytest.mark.parametrize("phase", ["gear", "supports", "tree", "build"])
 def test_search_keeps_every_move_and_export(
     pair: tuple[CandidateTrace, CandidateTrace], phase: str

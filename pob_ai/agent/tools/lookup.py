@@ -7,7 +7,7 @@ from typing import Any
 from pob_ai.discover import FAMILIES, PARSE_STATES, SOURCE_KINDS
 
 from ..toolbox import Tool
-from .common import Context, schema
+from .common import GAME_PROPERTY, Context, schema
 
 _QUERY = {
     "type": "string",
@@ -25,7 +25,9 @@ def _limit(default: int) -> dict[str, Any]:
 
 
 def tools(context: Context) -> list[Tool]:
-    data = context.data
+    def data_for(arguments: dict[str, Any]):
+        return context.data_for(arguments.get("game"))
+
     return [
         Tool(
             name="find_interactions",
@@ -38,6 +40,7 @@ def tools(context: Context) -> list[Tool]:
             ),
             input_schema=schema(
                 {
+                    "game": GAME_PROPERTY,
                     "query": {
                         "type": "string",
                         "minLength": 1,
@@ -76,7 +79,9 @@ def tools(context: Context) -> list[Tool]:
                     },
                 }
             ),
-            handler=lambda arguments: data.interactions.explore(**arguments),
+            handler=lambda arguments: data_for(arguments).interactions.explore(
+                **{k: v for k, v in arguments.items() if k != "game"}
+            ),
             read_only=True,
         ),
         Tool(
@@ -85,8 +90,8 @@ def tools(context: Context) -> list[Tool]:
                 "The classes with their ascendancies, the bloodlines (secondary ascendancies), and "
                 "the Path of Building and passive tree versions the tools run on."
             ),
-            input_schema=schema({}),
-            handler=lambda arguments: data.classes(),
+            input_schema=schema({"game": GAME_PROPERTY}),
+            handler=lambda arguments: data_for(arguments).classes(),
             read_only=True,
         ),
         Tool(
@@ -97,14 +102,17 @@ def tools(context: Context) -> list[Tool]:
             ),
             input_schema=schema(
                 {
+                    "game": GAME_PROPERTY,
                     "ascendancy": {
                         "type": "string",
                         "description": "Its name, e.g. Elementalist.",
-                    }
+                    },
                 },
                 required=["ascendancy"],
             ),
-            handler=lambda arguments: data.ascendancy(arguments["ascendancy"]),
+            handler=lambda arguments: data_for(arguments).ascendancy(
+                arguments["ascendancy"]
+            ),
             read_only=True,
         ),
         Tool(
@@ -117,6 +125,7 @@ def tools(context: Context) -> list[Tool]:
             ),
             input_schema=schema(
                 {
+                    "game": GAME_PROPERTY,
                     "query": _QUERY,
                     "tags": {
                         "type": "array",
@@ -131,7 +140,7 @@ def tools(context: Context) -> list[Tool]:
                     "limit": _limit(15),
                 }
             ),
-            handler=lambda arguments: data.gems(
+            handler=lambda arguments: data_for(arguments).gems(
                 arguments.get("query"),
                 arguments.get("tags"),
                 arguments.get("kind"),
@@ -149,6 +158,7 @@ def tools(context: Context) -> list[Tool]:
             ),
             input_schema=schema(
                 {
+                    "game": GAME_PROPERTY,
                     "query": _QUERY,
                     "item_type": {
                         "type": "string",
@@ -161,7 +171,7 @@ def tools(context: Context) -> list[Tool]:
                     "limit": _limit(10),
                 }
             ),
-            handler=lambda arguments: data.uniques(
+            handler=lambda arguments: data_for(arguments).uniques(
                 arguments.get("query"),
                 arguments.get("item_type"),
                 arguments.get("limit", 10),
@@ -176,6 +186,7 @@ def tools(context: Context) -> list[Tool]:
             ),
             input_schema=schema(
                 {
+                    "game": GAME_PROPERTY,
                     "query": _QUERY,
                     "types": {
                         "type": "array",
@@ -194,7 +205,7 @@ def tools(context: Context) -> list[Tool]:
                     "limit": _limit(15),
                 }
             ),
-            handler=lambda arguments: data.passives(
+            handler=lambda arguments: data_for(arguments).passives(
                 arguments.get("query"),
                 arguments.get("types"),
                 arguments.get("limit", 15),
@@ -208,8 +219,10 @@ def tools(context: Context) -> list[Tool]:
                 "and about the character in combat (charges, buffs, conditions). The `var` of an "
                 "option is what set_config and start_build take."
             ),
-            input_schema=schema({"query": _QUERY, "limit": _limit(15)}),
-            handler=lambda arguments: data.config_options(
+            input_schema=schema(
+                {"game": GAME_PROPERTY, "query": _QUERY, "limit": _limit(15)}
+            ),
+            handler=lambda arguments: data_for(arguments).config_options(
                 arguments.get("query"), arguments.get("limit", 15)
             ),
             read_only=True,

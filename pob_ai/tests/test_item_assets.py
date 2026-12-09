@@ -1,0 +1,400 @@
+"""Item artwork catalogue and WebP cache contracts."""
+
+from __future__ import annotations
+
+import json
+from base64 import b64decode
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from pob_ai.games import GameId
+from pob_ai.web.item_assets import (
+    InvalidItemAssetPath,
+    ItemAssets,
+    ItemAssetUnavailable,
+)
+
+_ORIGIN = "https://repoe-fork.github.io/"
+_BASE = "Art/2DItems/Belts/Leather.dds"
+_UNIQUE = "Art/2DItems/Belts/Researcher's Belt.dds"
+_WEBP = b64decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQmSIXqv+BiOh/AAA=")
+
+
+def _row(name: str, art: str, **extra: str | bool) -> dict[str, object]:
+    return {"name": name, "visual_identity": {"dds_file": art}, **extra}
+
+
+class _Source:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.unavailable: set[str] = set()
+        self.bases = {
+            "base": _row("Leather Belt", _BASE),
+            "bad-path": _row("Untrusted Belt", "Art/2DItems/../invalid.dds"),
+            "old-base": _row(
+                "Crown", "Art/2DItems/Helmets/Old.dds", release_state="unique_only"
+            ),
+            "live-base": _row(
+                "Crown", "Art/2DItems/Helmets/New.dds", release_state="released"
+            ),
+        }
+        self.uniques = {
+            "alt": _row(
+                "Invented Unique",
+                "Art/2DItems/Belts/Alternate.dds",
+                is_alternate_art=True,
+            ),
+            "normal": _row("Invented Unique", _UNIQUE, is_alternate_art=False),
+            "ambiguous1": _row(
+                "Ambiguous Unique",
+                "Art/2DItems/Belts/Version1.dds",
+                is_alternate_art=False,
+            ),
+            "ambiguous2": _row(
+                "Ambiguous Unique",
+                "Art/2DItems/Belts/Version2.dds",
+                is_alternate_art=False,
+            ),
+        }
+        self.image = _WEBP
+
+    def fetch(self, url: str, limit: int) -> bytes:
+        assert url.startswith(_ORIGIN)
+        rel = url.removeprefix(_ORIGIN)
+        self.calls.append(rel)
+        if rel in self.unavailable:
+            raise ItemAssetUnavailable("Fixture source unavailable")
+        kind = rel.rsplit("/", 1)[-1]
+        data = (
+            json.dumps(self.bases).encode()
+            if kind == "base_items.min.json"
+            else json.dumps(self.uniques).encode()
+            if kind == "uniques.min.json"
+            else self.image
+        )
+        assert len(data) <= limit
+        return data
+
+
+def test_resolves_game_base_and_unique_art_without_guessing_ambiguous_names(
+    tmp_path: Path,
+) -> None:
+    source = _Source()
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    base = "/api/item-assets/poe1/image/Art/2DItems/Belts/Leather.webp"
+    unique = "/api/item-assets/poe1/image/Art/2DItems/Belts/Researcher%27s%20Belt.webp"
+    assert assets.icon_url("poe1", {"name": "LEATHER BELT"}) == base
+    assert (
+        assets.icon_url(
+            "poe1", {"title": "Invented Unique", "baseName": "Leather Belt"}
+        )
+        == unique
+    )
+    assert (
+        assets.icon_url("poe1", {"rarity": "RELIC", "name": "Invented Unique"})
+        == unique
+    )
+    for rarity, title in (("UNIQUE", "Ambiguous Unique"), ("RARE", "Invented Unique")):
+        assert (
+            assets.icon_url(
+                "poe1", {"rarity": rarity, "title": title, "baseName": "Leather Belt"}
+            )
+            == base
+        )
+    assert assets.icon_url("poe1", {"name": "Untrusted Belt"}) is None
+    assert (
+        assets.icon_url("poe1", {"name": "Crown"})
+        == "/api/item-assets/poe1/image/Art/2DItems/Helmets/New.webp"
+    )
+    assert assets.icon_url("poe2", {"name": "Leather Belt"}) == base.replace(
+        "poe1", "poe2"
+    )
+    assert source.calls == [
+        "base_items.min.json",
+        "uniques.min.json",
+        "poe2/base_items.min.json",
+        "poe2/uniques.min.json",
+    ]
+
+
+def test_persistent_catalogue_keeps_stale_source_during_partial_refresh(
+    tmp_path: Path,
+) -> None:
+    source = _Source()
+    item = {"title": "Invented Unique", "baseName": "Leather Belt"}
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    expected = assets.icon_url("poe1", item)
+    assert expected
+
+    reader = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    assert reader.icon_url("poe1", item) == expected
+    assert len(source.calls) == 2
+    cache = tmp_path / "poe1_icons.json"
+    stale = json.loads(cache.read_bytes())
+    for book in stale.values():
+        book["updatedAt"] = 1
+    cache.write_text(json.dumps(stale), encoding="utf-8")
+
+    source.bases["base"] = _row("Leather Belt", "Art/2DItems/Belts/Replacement.dds")
+    source.unavailable.add("uniques.min.json")
+    refresher = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    assert refresher.icon_url("poe1", item) == expected
+    refreshed_base = refresher.icon_url("poe1", {"name": "Leather Belt"})
+    assert refreshed_base and refreshed_base.endswith("/Replacement.webp")
+    assert len(source.calls) == 4
+    refreshed = json.loads(cache.read_bytes())
+    assert refreshed["bases"]["updatedAt"] > 1
+    assert refreshed["uniques"] == stale["uniques"]
+
+
+@pytest.mark.parametrize(
+    ("game", "item", "art"),
+    [
+        (
+            "poe1",
+            {"title": "Combat Focus", "baseName": "Crimson Jewel"},
+            "ElementalHitCold",
+        ),
+        (
+            "poe1",
+            {"title": "Combat Focus", "baseName": "Viridian Jewel"},
+            "ElementalHitLightening",
+        ),
+        (
+            "poe1",
+            {"title": "Combat Focus", "baseName": "Cobalt Jewel"},
+            "ElementalHitFire",
+        ),
+        (
+            "poe1",
+            {"title": "Grand Spectrum", "baseName": "Cobalt Jewel"},
+            "GrandSpectrum3_Blue",
+        ),
+        (
+            "poe1",
+            {
+                "rarity": "UNIQUE",
+                "title": "Grand Spectrum",
+                "baseName": "Crimson Jewel",
+                "variant": "Current - Maximum Life",
+            },
+            "GrandSpectrum2_red",
+        ),
+        (
+            "poe1",
+            {
+                "title": "Grand Spectrum",
+                "baseName": "Viridian Jewel",
+                "choices": {"variant": "Pre 3.0.0"},
+            },
+            "GreenGrandSpectrum",
+        ),
+        (
+            "poe1",
+            {
+                "rarity": "RELIC",
+                "name": "Grand Spectrum",
+                "baseName": "Cobalt Jewel",
+                "explicits": [
+                    "Minions have +10% to Critical Strike Multiplier per Grand Spectrum"
+                ],
+            },
+            "GrandSpectrum2_blue",
+        ),
+        (
+            "poe1",
+            {
+                "rarity": "UNIQUE",
+                "title": "Lord of Steel",
+                "baseName": "Viridian Jewel",
+                "explicits": [
+                    "Impale Damage dealt to Enemies Impaled by you Overwhelms 10% Physical Damage Reduction"
+                ],
+            },
+            "CallofSteelDmg",
+        ),
+        (
+            "poe2",
+            {"title": "Grand Spectrum", "baseName": "Ruby"},
+            "Uniques/GrandSpectrum_Ruby",
+        ),
+        (
+            "poe2",
+            {"title": "Grand Spectrum", "baseName": "Emerald"},
+            "Uniques/GrandSpectrum_Emerald",
+        ),
+        (
+            "poe2",
+            {"title": "Grand Spectrum", "baseName": "Sapphire"},
+            "Uniques/GrandSpectrum_Sapphire",
+        ),
+    ],
+)
+def test_unique_jewels_resolve_their_base_and_selected_appearance(
+    tmp_path: Path, game: GameId, item: dict[str, object], art: str
+) -> None:
+    assets = ItemAssets(tmp_path, fetch_bytes=_Source().fetch)
+    assert (
+        assets.icon_url(game, item)
+        == f"/api/item-assets/{game}/image/Art/2DItems/Jewels/{art}.webp"
+    )
+
+
+def test_jewel_art_uses_the_base_for_rares_and_unidentified_unique_variants(
+    tmp_path: Path,
+) -> None:
+    source = _Source()
+    source.bases["base-jewel"] = _row(
+        "Viridian Jewel", "Art/2DItems/Jewels/basicdex.dds"
+    )
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    item = {"baseName": "Viridian Jewel", "title": "Grand Spectrum"}
+    base_icon = "/api/item-assets/poe1/image/Art/2DItems/Jewels/basicdex.webp"
+    assert assets.icon_url("poe1", {**item, "rarity": "RARE"}) == base_icon
+    assert (
+        assets.icon_url("poe1", {**item, "rarity": "UNIQUE", "variant": "Unknown"})
+        == base_icon
+    )
+    assert (
+        assets.icon_url("poe1", {**item, "rarity": "UNIQUE", "explicits": ["Unknown"]})
+        == base_icon
+    )
+
+
+def test_gem_icons_prefer_exact_art_then_verified_naming_aliases(
+    tmp_path: Path,
+) -> None:
+    source = _Source()
+    source.bases.update(
+        {
+            "arc": _row("Arc", "Art/2DItems/Gems/Arc.dds"),
+            "vaal": _row("Vaal Arc", "Art/2DItems/Gems/VaalGems/VaalArc.dds"),
+            "rain": _row("Rain of Arrows", "Art/2DItems/Gems/Rain.dds"),
+            "added": _row(
+                "Added Lightning Damage Support",
+                "Art/2DItems/Gems/Support/AddedLightningDamage.dds",
+            ),
+            "surge": _row("Arcane Surge", "Art/2DItems/Gems/New/Arcane Surge.dds"),
+            "sparks": _row("Empowered Sparks", "Art/2DItems/Gems/New/Sparks.dds"),
+            "sparks-tier": _row(
+                "Empowered Sparks II", "Art/2DItems/Gems/New/SparksTwo.dds"
+            ),
+        }
+    )
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    poe1 = "/api/item-assets/poe1/image/Art/2DItems/Gems/"
+    poe2 = "/api/item-assets/poe2/image/Art/2DItems/Gems/"
+
+    assert assets.gem_icon_url("poe1", {"name": "  ARC  "}) == poe1 + "Arc.webp"
+    assert (
+        assets.gem_icon_url("poe1", {"name": "Vaal Arc"})
+        == poe1 + "VaalGems/VaalArc.webp"
+    )
+    assert assets.gem_icon_url("poe1", {"name": "Arc of Surging"}) == poe1 + "Arc.webp"
+    assert (
+        assets.gem_icon_url("poe1", {"name": "Vaal Rain of Arrows of Artillery"})
+        == poe1 + "Rain.webp"
+    )
+    assert (
+        assets.gem_icon_url("poe1", {"name": "Added Lightning Damage", "support": True})
+        == poe1 + "Support/AddedLightningDamage.webp"
+    )
+    assert (
+        assets.gem_icon_url("poe2", {"name": "Arcane Surge Support", "support": True})
+        == poe2 + "New/Arcane%20Surge.webp"
+    )
+    assert (
+        assets.gem_icon_url("poe2", {"name": "Empowered Sparks II", "support": True})
+        == poe2 + "New/SparksTwo.webp"
+    )
+    assert (
+        assets.gem_icon_url(
+            "poe2", {"name": "Empowered Sparks III Support", "support": True}
+        )
+        == poe2 + "New/Sparks.webp"
+    )
+    assert assets.gem_icon_url("poe2", {"name": "Arc of Surging"}) is None
+
+
+def test_gem_icons_exclude_granted_effects_and_non_gem_art(tmp_path: Path) -> None:
+    source = _Source()
+    source.bases["arc"] = _row("Arc", "Art/2DItems/Gems/Arc.dds")
+    source.bases["chain"] = _row("Chain Support", "Art/2DItems/Gems/Support/Chain.dds")
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+
+    assert assets.gem_icon_url("poe1", {"name": "Arc", "isGem": False}) is None
+    assert assets.gem_icon_url("poe2", {"name": "Arc", "fromItem": True}) is None
+    assert assets.gem_icon_url("poe2", {"name": "Arc", "fromTree": True}) is None
+    assert source.calls == []
+    assert assets.gem_icon_url("poe1", {"name": "Leather Belt"}) is None
+    assert assets.gem_icon_url("poe1", {"name": "Chain", "support": False}) is None
+    assert assets.gem_icon_url("poe1", {"name": "No Such Gem"}) is None
+    assert (
+        assets.gem_icon_url(
+            "poe1",
+            {"name": "Chain", "support": True, "isGem": True, "sourceSlot": "Weapon 1"},
+        )
+        == "/api/item-assets/poe1/image/Art/2DItems/Gems/Support/Chain.webp"
+    )
+
+
+def test_cold_unavailable_catalogues_retry_on_a_bounded_schedule(
+    tmp_path: Path,
+) -> None:
+    source = _Source()
+    source.unavailable.update({"base_items.min.json", "uniques.min.json"})
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    for _ in range(3):
+        assert assets.icon_url("poe1", {"name": "Leather Belt"}) is None
+    assert len(source.calls) == 2
+    assert not (tmp_path / "poe1_icons.json").exists()
+
+
+@pytest.mark.parametrize(
+    "path",
+    (
+        "https://repoe-fork.github.io/Art/2DItems/Belts/item.webp",
+        "/Art/2DItems/Belts/item.webp",
+        "Art/2DItems/../Belts/item.webp",
+        "Art/2DItems/Belts/..%2Fitem.webp",
+        "Art/2DItems/Belts//item.webp",
+        "Art/2DItems/Belts\\Inner/item.webp",
+        "Art/2DItems/Belts/item.webp?or=svg",
+        "Art/2DItems/Belts/item.svg",
+        "Art/Other/Belts/item.webp",
+    ),
+)
+def test_image_rejects_untrusted_paths_before_fetch(tmp_path: Path, path: str) -> None:
+    source = _Source()
+    with pytest.raises(InvalidItemAssetPath):
+        ItemAssets(tmp_path, fetch_bytes=source.fetch).get_image("poe1", path)
+    assert not source.calls
+
+
+def test_caches_valid_webp_once_across_concurrent_requests(tmp_path: Path) -> None:
+    source = _Source()
+    relative = _UNIQUE.removesuffix(".dds") + ".webp"
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        paths = list(
+            workers.map(lambda _: assets.get_image("poe2", relative), range(4))
+        )
+    assert paths == [paths[0]] * 4
+    assert paths[0].is_relative_to(tmp_path / "poe2" / "cache")
+    assert paths[0].read_bytes() == _WEBP
+    assert (
+        ItemAssets(tmp_path, fetch_bytes=source.fetch).get_image("poe2", relative)
+        == paths[0]
+    )
+    assert source.calls == ["poe2/Art/2DItems/Belts/Researcher%27s%20Belt.webp"]
+
+
+def test_rejects_non_webp_and_does_not_publish_it(tmp_path: Path) -> None:
+    source = _Source()
+    source.image = b"<html>Not an image</html>"
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    with pytest.raises(ItemAssetUnavailable, match="valid WebP"):
+        assets.get_image("poe1", "Art/2DItems/Belts/Leather.webp")
+    assert not tuple(tmp_path.glob("**/*.webp"))

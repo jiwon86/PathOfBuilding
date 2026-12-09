@@ -68,9 +68,8 @@ function M.allocatedSiblingOptions(node)
 	return siblings
 end
 
--- PoB keeps the passive point budget local to buildMode:EstimatePlayerProgress (Modules/Build.lua):
--- the quest rewards by act and the limits below. They are repeated here because nothing exports them;
--- the test suite checks them against the level PoB derives in automatic level mode.
+-- PoB1's quest schedule is local to buildMode:EstimatePlayerProgress. PoB2 publishes its own
+-- schedule on the build after reading the checkout's quest rewards.
 local QUEST_POINTS_BY_ACT = {
 	{ level = 1, questPoints = 0 }, { level = 12, questPoints = 2 }, { level = 22, questPoints = 4 },
 	{ level = 32, questPoints = 6 }, { level = 40, questPoints = 7 }, { level = 44, questPoints = 9 },
@@ -82,12 +81,11 @@ local ASCENDANCY_POINTS = 8
 local SECONDARY_ASCENDANCY_POINTS = 8
 
 --- The level PoB estimates a character needs for a number of allocated passives (PoB's own loop).
-local function levelForPoints(pointsUsed, extra)
-	local acts = QUEST_POINTS_BY_ACT
+local function levelForPoints(pointsUsed, extra, acts)
 	local act, level = 0, 1
 	repeat
 		act = act + 1
-		local actExtra = act > 2 and extra or 0
+		local actExtra = (build.acts or act > 2) and extra or 0
 		level = math.min(math.max(pointsUsed + 1 - acts[act].questPoints - actExtra, acts[act].level), MAX_LEVEL)
 	until act == #acts or level <= acts[act + 1].level
 	return level
@@ -95,9 +93,10 @@ end
 
 --- Passive points a character of a level has to spend: the most that PoB's estimate fits into it.
 function M.pointsAtLevel(level, extra)
-	local limit = MAX_LEVEL - 1 + QUEST_POINTS_BY_ACT[#QUEST_POINTS_BY_ACT].questPoints + extra
+	local acts = build.acts or QUEST_POINTS_BY_ACT
+	local limit = MAX_LEVEL - 1 + acts[#acts].questPoints + extra
 	local points = 0
-	while points < limit and levelForPoints(points + 1, extra) <= level do
+	while points < limit and levelForPoints(points + 1, extra, acts) <= level do
 		points = points + 1
 	end
 	return points
@@ -106,7 +105,7 @@ end
 --- The budgets an allocated node is paid from, as PassiveSpec:CountAllocNodes counts it. A bloodline
 --- passive counts as an ascendancy passive too; options of a multiple choice passive are free.
 function M.pointPools(spec, node)
-	if M.isStart(node) then
+	if M.isStart(node) or node.isFreeAllocate then
 		return { }
 	end
 	if not node.ascendancyName then
@@ -141,11 +140,20 @@ end
 
 --- Point usage of the spec as PoB counts it, and what a character of the build's level may spend.
 function M.points(spec)
-	local used, ascendancyUsed, secondaryAscendancyUsed, jewelSockets = spec:CountAllocNodes()
+	local used, ascendancyUsed, secondaryAscendancyUsed, jewelSockets, weaponSet1, weaponSet2 = spec:CountAllocNodes()
+	local maxWeaponSets, normalUsed
+	if weaponSet1 then
+		-- PoB2는 무기 세트 1·2 쌍에 패시브 포인트 1개만 소모하며, 공용 일반 패시브와 무기 세트 소모량을 분리 집계한다.
+		normalUsed = math.max(0, used - weaponSet1 - weaponSet2)
+		used = used - math.min(weaponSet1, weaponSet2)
+		local extraWs = build.calcsTab and build.calcsTab.mainOutput and build.calcsTab.mainOutput.PassivePointsToWeaponSetPoints or 0
+		maxWeaponSets = (build.maxWeaponSets or 24) + extraWs
+	end
 	-- Passive points granted by the build itself (e.g. the bandit reward), from the last calculation.
 	local extra = build.calcsTab.mainOutput.ExtraPoints or 0
 	return support.object({
 		used = used,
+		normalUsed = normalUsed,
 		ascendancyUsed = ascendancyUsed,
 		secondaryAscendancyUsed = secondaryAscendancyUsed,
 		jewelSockets = jewelSockets,
@@ -153,6 +161,9 @@ function M.points(spec)
 		available = M.pointsAtLevel(build.characterLevel, extra),
 		ascendancyAvailable = ASCENDANCY_POINTS,
 		secondaryAscendancyAvailable = SECONDARY_ASCENDANCY_POINTS,
+		weaponSet1Used = weaponSet1,
+		weaponSet2Used = weaponSet2,
+		weaponSetAvailable = maxWeaponSets,
 	})
 end
 
@@ -249,6 +260,9 @@ function M.describe(spec, node, withPath)
 		type = node.type,
 		ascendancy = node.ascendancyName,
 		allocated = node.alloc == true,
+		allocMode = (node.alloc and node.allocMode and node.allocMode ~= 0) and node.allocMode or nil,
+		isAttribute = node.isAttribute and true or nil,
+		icon = node.isAttribute and node.icon or nil,
 		jewelSocket = node.isJewelSocket and true or nil,
 		-- The largest cluster jewel the socket takes; absent on sockets that take none.
 		clusterJewelSize = node.expansionJewel and CLUSTER_JEWEL_SIZES[node.expansionJewel.size] or nil,

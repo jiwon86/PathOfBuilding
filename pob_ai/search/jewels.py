@@ -15,15 +15,18 @@ jewel that ends up in a socket the tree took is searched again by the next round
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable
+from typing import Any
 
 from pob_ai.engine import Engine
 
-from .gear import GearMove, GearSearchOptions, GearSearchResult, search_gear
-from ._uniques import unique_choices
-from .goal import Goal
+from ._uniques import UniqueChoice, unique_choices
 from .budget import AcquisitionBudget
+from .errors import SearchError
+from .gear import GearMove, GearSearchOptions, GearSearchResult, search_gear
+from .goal import Goal
 from .rares import RareQuality, best_bases, compose_rares
 
 #: The kinds of item slot a jewel goes into: a socket of the tree, an abyssal socket of an item.
@@ -32,6 +35,8 @@ JEWEL_KINDS = ("jewel", "abyssal")
 # jewels rewrite the passives around them, and charms do not go into sockets of the tree.
 _NOT_COMPOSED = frozenset({"Cluster", "Blightcore", "Timeless", "Charm"})
 _MIN_RELATIVE_GAIN = 1e-9
+_MIN_PARALLEL_TRIALS = 40
+_MAX_ADDITIONAL_TRIAL_WORKERS = 3
 
 
 @dataclass(frozen=True)
@@ -167,6 +172,80 @@ def search_jewels(
     return result
 
 
+def _physical_value(
+    engine: Engine,
+    slot: str,
+    choice: UniqueChoice,
+    goal: Goal,
+    baseline: dict[str, Any],
+) -> float | None:
+    changed = engine.equip(slot, **choice.spec)
+    if changed["displaced"] or changed["deallocated"]:
+        return None
+    evaluation = engine.evaluate(goal.stats)
+    value = goal.fitness(evaluation["stats"])
+    if evaluation["mainSkill"] != baseline["mainSkill"] or set(
+        evaluation["warnings"]
+    ).difference(baseline["warnings"]):
+        return None
+    return value
+
+
+def _physical_trials(
+    engine: Engine,
+    candidates: list[UniqueChoice],
+    slot: str,
+    goal: Goal,
+    baseline: dict[str, Any],
+    start: str,
+    name: str,
+) -> Iterator[float | None]:
+    for choice in candidates:
+        # The serial caller can save a winning build before restoring the checkpoint.
+        yield _physical_value(engine, slot, choice, goal, baseline)
+        engine.load_xml(start, name)
+
+
+def _parallel_physical_trials(
+    engine: Engine,
+    candidates: list[UniqueChoice],
+    slot: str,
+    goal: Goal,
+    baseline: dict[str, Any],
+    start: str,
+    name: str,
+) -> list[float | None] | None:
+    if len(candidates) < _MIN_PARALLEL_TRIALS:
+        return None
+    with engine.trial_workers(
+        _MAX_ADDITIONAL_TRIAL_WORKERS, items=[choice.spec for choice in candidates]
+    ) as workers:
+        if not workers:
+            return None
+        width = len(workers) + 1
+
+        def measure(worker: Engine, shard: int) -> list[float | None]:
+            if shard:
+                worker.load_xml(start, name)
+            first = len(candidates) * shard // width
+            last = len(candidates) * (shard + 1) // width
+            return list(
+                _physical_trials(
+                    worker, candidates[first:last], slot, goal, baseline, start, name
+                )
+            )
+
+        with ThreadPoolExecutor(max_workers=len(workers)) as executor:
+            pending = [
+                executor.submit(measure, worker, i)
+                for i, worker in enumerate(workers, 1)
+            ]
+            values = measure(engine, 0)
+            for job in pending:
+                values.extend(job.result())
+            return values
+
+
 def _physical_search(
     engine: Engine,
     goal: Goal,
@@ -232,35 +311,63 @@ def _physical_search(
                         best, winner = ordinary.fitness, engine.save_xml()
                 engine.load_xml(start, summary["name"])
                 if options.uniques and socket["kind"] == "jewel":
-                    for c in unique_choices(
-                        engine,
-                        slot,
-                        summary["level"],
-                        summary["className"],
-                        options.excluded_uniques,
-                        options.allow_unsupported,
-                        skipped,
-                        physical=True,
-                        variants=options.all_variants,
-                    ):
-                        if options.market and not options.market.item(
-                            slot, c.spec, c.info
+                    candidates = [
+                        c
+                        for c in unique_choices(
+                            engine,
+                            slot,
+                            summary["level"],
+                            summary["className"],
+                            options.excluded_uniques,
+                            options.allow_unsupported,
+                            skipped,
+                            physical=True,
+                            variants=options.all_variants,
+                            market=options.market,
+                        )
+                        if options.market is None
+                        or options.market.item(slot, c.spec, c.info)
+                    ]
+                    parallel_values = _parallel_physical_trials(
+                        engine, candidates, slot, goal, baseline, start, summary["name"]
+                    )
+                    values: Iterable[float | None] = (
+                        parallel_values
+                        if parallel_values is not None
+                        else _physical_trials(
+                            engine,
+                            candidates,
+                            slot,
+                            goal,
+                            baseline,
+                            start,
+                            summary["name"],
+                        )
+                    )
+                    physical_winner = None
+                    # The threshold is relative to the best value encountered so far.
+                    for c, value in zip(candidates, values, strict=True):
+                        if (
+                            value is None
+                            or not value > best + abs(best) * _MIN_RELATIVE_GAIN
                         ):
                             continue
-                        changed = engine.equip(slot, **c.spec)
-                        if not changed["displaced"] and not changed["deallocated"]:
-                            evaluation = engine.evaluate(goal.stats)
-                            value = goal.fitness(evaluation["stats"])
-                            if (
-                                value > best + abs(best) * _MIN_RELATIVE_GAIN
-                                and evaluation["mainSkill"] == baseline["mainSkill"]
-                                and not set(evaluation["warnings"]).difference(
-                                    baseline["warnings"]
-                                )
-                            ):
-                                best, winner = value, engine.save_xml()
-                                move = GearMove(slot, c.name, c.spec, value)
-                        engine.load_xml(start, summary["name"])
+                        best = value
+                        move = GearMove(slot, c.name, c.spec, value)
+                        if parallel_values is not None:
+                            physical_winner = c
+                        else:
+                            winner = engine.save_xml()
+                    if physical_winner is not None:
+                        replay = _physical_value(
+                            engine, slot, physical_winner, goal, baseline
+                        )
+                        if replay != best:
+                            raise SearchError(
+                                f"{slot}: physical jewel {physical_winner.name} "
+                                f"scored {best:.10g} in trials and {replay} on verification"
+                            )
+                        winner = engine.save_xml()
                 if move:
                     engine.load_xml(winner, summary["name"])
                     result.moves.append(move)

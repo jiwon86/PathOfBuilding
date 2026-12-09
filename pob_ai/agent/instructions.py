@@ -8,7 +8,7 @@ holds the text to that.
 from __future__ import annotations
 
 INSTRUCTIONS = """\
-Design Path of Exile 1 characters using PoB calculations. load_build imports a code or XML and pins \
+Design Path of Exile 1 and 2 characters using PoB calculations (pass game="poe2" on lookup/start_build/load_build for PoE2). load_build imports a code or XML and pins \
 core mechanics. diagnose_build measures bottlenecks. improve_build budgets slots and refunds. \
 Poll search_status for changes and both codes.
 

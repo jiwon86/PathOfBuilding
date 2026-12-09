@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from pob_ai.engine import Engine
+from .budget import AcquisitionBudget
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,7 @@ def unique_choices(
     *,
     physical: bool,
     variants: bool,
+    market: AcquisitionBudget | None = None,
 ) -> Iterator[UniqueChoice]:
     rows = engine.uniques(slot=slot, choices=True)
     auras = (
@@ -145,6 +147,14 @@ def unique_choices(
     def proposed() -> Iterator[UniqueChoice]:
         for r in rows:
             title, data = r["title"], r["choices"]
+            if market is not None and not market.admits_unique_title(title):
+                # A mutation has a separate title in both PoB and the trade snapshot.
+                if not (
+                    variants
+                    and engine.game == "poe1"
+                    and market.admits_unique_title(f"Foulborn {title}")
+                ):
+                    continue
             if (
                 title in excluded
                 or data.get("legacy")

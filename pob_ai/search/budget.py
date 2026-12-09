@@ -69,6 +69,8 @@ class AcquisitionBudget:
         *,
         owned: bool,
     ):
+        if getattr(prices, "game", "poe1") != engine.game:
+            raise SearchError(f"the price snapshot must be for {engine.game}")
         self.engine, self.prices = engine, prices
         self.total = Decimal(str(total)) if total is not None else None
         self.per_item = Decimal(str(per_item)) if per_item is not None else None
@@ -77,6 +79,7 @@ class AcquisitionBudget:
         self._holdings: dict[str, _Asset] = {}
         self._quotes: dict[_Asset, Decimal | None] = {}
         self._owned = Counter(self.holdings().values()) if owned else Counter()
+        self._owned_titles = {a.name for a in self._owned if a.kind == "unique"}
         self.receipt()
 
     def _item(self, row: Mapping[str, Any]) -> _Asset:
@@ -98,14 +101,21 @@ class AcquisitionBudget:
 
     def holdings(self) -> dict[str, _Asset]:
         if self._revision != self.engine.revision:
+            slots = self.engine.item_slots()
             holdings = {
-                s["name"]: self._item(s["item"])
-                for s in self.engine.item_slots()
-                if s.get("item")
+                s["name"]: self._item(s["item"]) for s in slots if s.get("item")
             }
+            if self.engine.profile.has_runes:
+                for s in slots:
+                    self._set_runes(
+                        holdings, s["name"], s.get("item", {}).get("runes", ())
+                    )
             for group in self.engine.get_skills()["groups"]:
-                if not group.get("source"):
-                    for index, gem in enumerate(group["gems"], 1):
+                for index, gem in enumerate(group["gems"], 1):
+                    if not group.get("source") or (
+                        not self.engine.profile.equipment_links_skills
+                        and gem["support"]
+                    ):
                         holdings[f"Gem {group['index']}.{index}"] = self._gem(gem)
             self._holdings, self._revision = holdings, self.engine.revision
         return self._holdings
@@ -121,6 +131,9 @@ class AcquisitionBudget:
                 price = self.prices.gem(
                     asset.name, asset.level, asset.quality, self._levels.get(asset.name)
                 )
+            elif asset.kind == "rune":
+                quote = getattr(self.prices, "rune", None)
+                price = quote(asset.name) if quote else None
             else:
                 price = self.prices.base(asset.name)
             self._quotes[asset] = price
@@ -162,9 +175,22 @@ class AcquisitionBudget:
             )
         return float(bill[0]), bill[1]
 
+    def admits_unique_title(self, title: str) -> bool:
+        """Rule out every form before expansion only when the market provides a price floor."""
+        floor = getattr(self.prices, "lowest_unique_price", None)
+        if title in self._owned_titles or floor is None:
+            return True
+        price = floor(title)
+        return (
+            price is not None
+            and (self.total is None or price <= self.total)
+            and (self.per_item is None or price <= self.per_item)
+        )
+
     def item(
         self, slot: str, spec: Mapping[str, Any], info: Mapping[str, Any] | None = None
     ) -> bool:
+        row = info
         if "craft" in spec:
             asset = _Asset("base", spec["craft"]["base"])
         elif info is not None:
@@ -172,7 +198,24 @@ class AcquisitionBudget:
         else:
             row = self.engine.item_candidates(slot, [spec])[0]
             asset = self._item(row)
-        return self._bill({**self.holdings(), slot: asset}) is not None
+        holdings = {**self.holdings(), slot: asset}
+        if self.engine.profile.has_runes:
+            self._set_runes(
+                holdings, slot, spec.get("runes", (row or {}).get("runes", ()))
+            )
+        return self._bill(holdings) is not None
+
+    @staticmethod
+    def _set_runes(
+        holdings: dict[str, _Asset], slot: str, names: Sequence[str]
+    ) -> None:
+        prefix = slot + " rune "
+        for key in tuple(holdings):
+            if key.startswith(prefix):
+                del holdings[key]
+        for i, name in enumerate(names, 1):
+            if name and name != "None":
+                holdings[f"{prefix}{i}"] = _Asset("rune", name)
 
     def gems(
         self,

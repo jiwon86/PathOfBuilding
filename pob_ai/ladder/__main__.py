@@ -33,11 +33,11 @@ from pob_ai.validate import (
     similar,
 )
 
-from .collect import add_character, describe_again, described_characters
+from .collect import add_character, describe_again, described_characters, keep_character
 from .corpus import Corpus
 from .errors import LadderError
 from .economy import PriceTable
-from .poeninja import PoeNinja
+from .poeninja import PoeNinja, parse_character_url
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -45,11 +45,22 @@ def main(argv: list[str] | None = None) -> int:
         prog="python -m pob_ai.ladder", description=__doc__.split("\n\n")[0]
     )
     parser.add_argument(
+        "--game",
+        choices=("poe1", "poe2"),
+        default="poe1",
+        help="game for the corpus and prices",
+    )
+    parser.add_argument(
         "--corpus",
         type=Path,
         help="folder of the kept characters (default: pob_ai/corpus)",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    imported = commands.add_parser(
+        "import", help="keep a user-exported PoB code with its character page"
+    )
+    imported.add_argument("address")
+    imported.add_argument("file", type=Path)
     prices = commands.add_parser(
         "prices", help="download a league's public item prices"
     )
@@ -76,18 +87,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    corpus = Corpus(args.corpus)
+    corpus = Corpus(args.corpus, game=args.game)
     try:
         if args.command == "prices":
-            PriceTable.fetch(args.league).save(args.out)
+            PriceTable.fetch(args.league, game=args.game).save(args.out)
             print(f"{args.league} economy snapshot written to {args.out}")
             return 0
         if args.command == "add":
             return _add(corpus, _addresses(args))
+        if args.command == "import":
+            character = parse_character_url(args.address)
+            with Engine(game=corpus.game) as engine:
+                kept = keep_character(
+                    character,
+                    args.file.read_text(encoding="utf-8-sig").strip(),
+                    corpus,
+                    engine,
+                )
+            print(f"kept {kept.key}  {_line(kept.profile)}")
+            return 0
         if args.command == "list":
             return _list(corpus)
         if args.command == "describe":
-            with Engine() as engine:
+            with Engine(game=corpus.game) as engine:
                 print(f"read {describe_again(corpus, engine)} characters again")
             return 0
         if args.command == "judge":
@@ -118,7 +140,7 @@ def _line(profile: dict[str, Any]) -> str:
 
 def _add(corpus: Corpus, addresses: list[str]) -> int:
     ninja, failed = PoeNinja(), 0
-    with Engine() as engine:
+    with Engine(game=corpus.game) as engine:
         for address in addresses:
             try:
                 kept = add_character(address, corpus, engine, ninja)
@@ -159,7 +181,7 @@ def _judge(corpus: Corpus, show: bool) -> int:
 
 def _compare(corpus: Corpus, file: Path) -> int:
     text = file.read_text(encoding="utf-8").strip()
-    with Engine() as engine:
+    with Engine(game=corpus.game) as engine:
         if text.startswith("<"):
             engine.load_xml(text)
         else:

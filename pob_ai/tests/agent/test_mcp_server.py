@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
 
 import mcp.types as types
+import pytest
 from jsonschema import Draft202012Validator
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from pob_ai.agent import INSTRUCTIONS
-from pob_ai.engine import Engine
+from pob_ai.engine import Engine, default_poe2_repo_root
 from pob_ai.search import balanced_goal
 
 from .. import real_characters
@@ -262,6 +263,98 @@ def test_alternate_variants_and_flask_upkeep_over_stdio(
         )
         assert removed["changes"][0]["stats"] == dict.fromkeys(names, 0)
         assert removed["asItIs"]["stats"] == stats
+
+        refused = await session.call_tool(
+            "equip_item",
+            {"slot": "Flask 1", "unique": "Headhunter", "flask_in_use": False},
+        )
+        assert refused.isError and "invalid_slot" in answer(refused)
+        slots = answer(await session.call_tool("list_slots", {}))["equipment"]
+        assert next(row for row in slots if row["slot"] == "Flask 1") == equipped_slot
+
+    converse(repo_root, tmp_path, conversation)
+
+
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="PoE2 checkout required",
+)
+def test_poe2_jewel_equip_reports_native_effects_over_stdio(
+    repo_root: Path, tmp_path: Path
+) -> None:
+    async def conversation(
+        session: ClientSession, initialized: types.InitializeResult
+    ) -> None:
+        async def call(name: str, arguments: dict[str, Any]) -> Any:
+            result = await session.call_tool(name, arguments)
+            assert not result.isError, answer(result)
+            return answer(result)
+
+        await call(
+            "start_build",
+            {
+                "game": "poe2",
+                "class_name": "Sorceress",
+                "ascendancy": "Stormweaver",
+                "level": 90,
+                "main_skill": {"gems": ["Spark"]},
+            },
+        )
+        sockets = await call("find_passives", {"game": "poe2", "types": ["Socket"]})
+        node = next(row for row in sockets["passives"] if row["name"] == "Jewel Socket")
+        slot = f"Jewel {node['id']}"
+        await call("allocate_passive", {"passive": node["id"]})
+        mega = await call(
+            "equip_item",
+            {
+                "slot": slot,
+                "unique": "Megalomaniac",
+                "variant": "Ruin",
+                "alt_variants": ["Abasement", "Adaptable Assault"],
+            },
+        )
+        granted = {row["name"] for row in mega["grantedPassives"]}
+        assert granted == {"Ruin", "Abasement", "Adaptable Assault"}
+        assert set(mega["mods"]) == {f"Allocates {name}" for name in granted}
+        assert "jewelRadius" not in mega
+
+        voices = await call(
+            "equip_item",
+            {"slot": slot, "unique": "Voices", "variant": "2 Sinister Sockets"},
+        )
+        allocated = {row["id"] for row in voices["grantedPassives"]}
+        assert len(allocated) == 2
+        assert allocated <= set(voices["allocated"])
+        removed = await call("unequip_item", {"slot": slot})
+        assert allocated <= set(removed["deallocated"])
+
+        radius_item = await call(
+            "equip_item",
+            {"slot": slot, "unique": "From Nothing", "variant": "Blood Magic"},
+        )
+        radius = radius_item["jewelRadius"]
+        assert radius["nodeId"] != node["id"] and radius["active"]
+        assert 0 <= radius["inner"] < radius["outer"] and radius["allocatableCount"] > 0
+        assert "grantedPassives" not in radius_item
+
+        emerald = await call(
+            "equip_item",
+            {"slot": slot, "unique": "Grand Spectrum", "unique_base": "Emerald"},
+        )
+        assert emerald["item"] == "Grand Spectrum, Emerald"
+        assert any("increased Spirit" in mod for mod in emerald["mods"])
+
+        groups = {"1": 3, "2": 6}
+        armour = await call(
+            "equip_item",
+            {
+                "slot": "Body Armour",
+                "unique": "Atziri's Splendour",
+                "variant_groups": groups,
+            },
+        )
+        assert armour["variantGroups"] == groups
+        assert any(mod.endswith("also Boots") for mod in armour["mods"])
 
     converse(repo_root, tmp_path, conversation)
 

@@ -105,6 +105,8 @@ def key_stats(session: BuildSession) -> dict[str, Any]:
         "Mana",
         "ManaUnreserved",
     ]
+    if getattr(session.engine, "game", "poe1") == "poe2":
+        names.extend(("Spirit", "SpiritUnreserved"))
     stats = session.engine.evaluate(names)["stats"]
     return {name: rounded(stats[name]) for name in names if name in stats}
 
@@ -118,6 +120,7 @@ def build_report(session: BuildSession) -> dict[str, Any]:
     report: dict[str, Any] = {
         "build": {
             "name": session.name,
+            "game": getattr(engine, "game", "poe1"),
             "class": summary["className"],
             "ascendancy": summary["ascendClassName"],
             "level": summary["level"],
@@ -138,6 +141,10 @@ def build_report(session: BuildSession) -> dict[str, Any]:
             {name: rounded(stats[name]) for name in nonzero if stats.get(name)}
         )
         report[section] = shown
+    if getattr(engine, "game", "poe1") == "poe2":
+        for stat_name in ("Spirit", "SpiritUnreserved"):
+            if stat_name in stats:
+                report["upkeep"][stat_name] = rounded(stats[stat_name])
 
     report["items"] = _items(session)
     report["tree"] = _tree(engine.nodes(allocated=True))

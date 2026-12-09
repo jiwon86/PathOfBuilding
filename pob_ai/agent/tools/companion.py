@@ -21,6 +21,10 @@ def tools(context: Context) -> list[Tool]:
         existing = name in context.sessions.names()
         if existing:
             session = context.sessions.get(name)
+            if getattr(session.engine, "game", "poe1") == "poe2":
+                raise ToolError(
+                    "optimize_companion: Luminary companion co-optimization is only available for Path of Exile 1 builds"
+                )
         else:
             with context.sessions.importing(name) as session:
                 if "leader_code" in args:

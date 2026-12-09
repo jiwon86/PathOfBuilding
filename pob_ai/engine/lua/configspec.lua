@@ -48,6 +48,11 @@ function M.default(varData)
 	if varData.defaultIndex then
 		return varData.list[varData.defaultIndex].val
 	end
+	-- CalcDefence uses Average when the option is unset, and clearing a native boss
+	-- skill writes that same value when its damage type control becomes editable.
+	if varData.var == "enemyDamageType" and varData.defaultState == nil then
+		return "Average"
+	end
 	return varData.defaultState
 end
 

@@ -5,10 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
-from pob_ai.diagnose import audit_build
 from pob_ai.engine import Engine
 from pob_ai.search import JEWEL_KINDS, BuildSearchOptions, eligible_cluster_sockets
-from pob_ai.search import PriceSource, check_prices
+from pob_ai.search import PriceSource, check_prices, main_link_limit
 
 from .errors import ImproveError
 
@@ -108,12 +107,11 @@ def plan_search(
     initial: set[int],
     pins: frozenset[str],
     links: int | None,
+    *,
+    audit: dict[str, Any],
 ) -> tuple[BuildSearchOptions, dict[str, Any]]:
     group, groups = main_group(engine)
     slots = {s["name"]: s for s in engine.item_slots()}
-    audit = audit_build(
-        engine, top_n=max(1, len(initial)), include_core=budget.preserve_core
-    )
     core = audit.get("core_locks", {"slots": [], "passives": [], "gems": []})
     protected = (
         set(pins)
@@ -136,7 +134,7 @@ def plan_search(
         s["parent"] for s in slots.values() if s["name"] in protected and "parent" in s
     )
     pinned_flasks = frozenset(
-        s for s in protected if slots.get(s, {}).get("kind") == "flask"
+        s for s in protected if slots.get(s, {}).get("kind") in ("flask", "charm")
     )
     locked = set(options.tree.locked) | {p["id"] for p in core["passives"]}
     locked.update(
@@ -171,7 +169,7 @@ def plan_search(
     for row in audit["slot_audit"]:
         name, kind = row["slot"], row["kind"]
         if (
-            kind == "flask"
+            kind in ("flask", "charm")
             and "flasks" in options.parts
             and name in options.flasks.slots
         ):
@@ -262,11 +260,21 @@ def plan_search(
         if row["kind"] in JEWEL_KINDS and row["active"] and s not in jewels
     }
     socket_locks = frozenset(protected | unselected)
-    selected_links = _links(group, groups, slots) if links is None else links
     if links is not None and not 1 <= links <= 6:
         raise ImproveError("links must be between 1 and 6")
+    if engine.profile.equipment_links_skills:
+        selected_links = _links(group, groups, slots) if links is None else links
+    else:
+        selected_links = main_link_limit(
+            engine, links or 1 + engine.profile.max_supports
+        )
     parts = tuple(
-        p for p in options.parts if p != "supports" or not group.get("source")
+        p
+        for p in options.parts
+        if p != "supports"
+        or not group.get("source")
+        or not engine.profile.equipment_links_skills
+        and selected_links > 1
     )
     if not parts:
         raise ImproveError(
@@ -299,6 +307,9 @@ def plan_search(
         ),
         tree=replace(
             options.tree,
+            preserve_passive_utility=(
+                budget.preserve_core and options.tree.preserve_passive_utility
+            ),
             search_bloodline=options.tree.search_bloodline
             and not (
                 budget.preserve_core

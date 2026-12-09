@@ -70,33 +70,40 @@ function M.slots(env)
 	local itemsTab = env.build.itemsTab
 	local left, right = M.automaticCounts(env)
 	local items, magicPositions, empty, magicCount = { }, { }, 0, 0
+	-- PoE1은 Flask 1..5, PoE2는 Flask 1..2만 존재하므로 실제 슬롯이 있는 칸만 순회한다.
+	local slotCount = 0
 	for index = 1, 5 do
 		local slot = itemsTab.slots["Flask " .. index]
-		local item = itemsTab.items[slot.selItemId]
-		items[index] = item
-		if not item then
-			empty = empty + 1
-		elseif item.type == "Flask" and item.rarity == "MAGIC" and not (item.baseName:match("Life Flask")
-			or item.baseName:match("Mana Flask") or item.baseName:match("Hybrid Flask")) then
-			magicCount = magicCount + 1
-			magicPositions[index] = magicCount
+		if slot then
+			slotCount = index
+			local item = itemsTab.items[slot.selItemId]
+			items[index] = item
+			if not item then
+				empty = empty + 1
+			elseif item.type == "Flask" and item.rarity == "MAGIC" and not (item.baseName:match("Life Flask")
+				or item.baseName:match("Mana Flask") or item.baseName:match("Hybrid Flask")) then
+				magicCount = magicCount + 1
+				magicPositions[index] = magicCount
+			end
 		end
 	end
 	local result = { }
-	for index = 1, 5 do
-		local item, position = items[index], magicPositions[index]
-		local permanent = position ~= nil and (position <= left or position > magicCount - right)
-		local minimum, average = 0, 0
-		if permanent then
-			minimum, average = 100, 100
-		elseif item and item.type == "Flask" then
-			minimum, average = uptime(item, env, empty)
+	for index = 1, slotCount do
+		if itemsTab.slots["Flask " .. index] then
+			local item, position = items[index], magicPositions[index]
+			local permanent = position ~= nil and (position <= left or position > magicCount - right)
+			local minimum, average = 0, 0
+			if permanent then
+				minimum, average = 100, 100
+			elseif item and item.type == "Flask" then
+				minimum, average = uptime(item, env, empty)
+			end
+			result[index] = {
+				minUptime = minimum, minUptimeFraction = minimum / 100, avgUptime = average, flaskPermanent = permanent,
+				flaskSustained = permanent or (minimum >= 100 and env.flasks[item] == true),
+				flaskReplacementSupported = left == 0 and right == 0,
+			}
 		end
-		result[index] = {
-			minUptime = minimum, minUptimeFraction = minimum / 100, avgUptime = average, flaskPermanent = permanent,
-			flaskSustained = permanent or (minimum >= 100 and env.flasks[item] == true),
-			flaskReplacementSupported = left == 0 and right == 0,
-		}
 	end
 	return result
 end

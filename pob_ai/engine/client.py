@@ -10,12 +10,21 @@ import subprocess
 import sys
 import threading
 from time import perf_counter
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import EllipsisType
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from ._batch import MUTATIONS, WhatIfBatches
 from ._workers import BUDGET, WorkerLease, available_memory, memory_slots, worker_limit
+from pob_ai.games import (
+    GameId,
+    GameProfile,
+    GameSelection,
+    detect_game_from_info,
+    get_profile,
+)
 
 from .errors import (
     EngineClosedError,
@@ -33,6 +42,27 @@ _STDERR_LINES_KEPT = 200
 def default_repo_root() -> Path:
     """The Path of Building checkout this package lives in."""
     return _PACKAGE_PARENT
+
+
+def default_poe2_repo_root() -> Path:
+    """기본 PathOfBuilding-PoE2 체크아웃 경로 (POB2_REPO_ROOT 환경변수 우선)."""
+    env_path = os.environ.get("POB2_REPO_ROOT")
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+    return (_PACKAGE_PARENT / "pob_ai" / "out" / "PathOfBuilding-PoE2").resolve()
+
+
+def resolve_repo_root(
+    repo_root: str | os.PathLike[str] | None = None,
+    *,
+    game: GameSelection = "auto",
+) -> Path:
+    """game 선택과 repo_root 인자에서 실제 PoB 체크아웃 경로를 결정한다."""
+    if repo_root is not None:
+        return Path(repo_root).expanduser().resolve()
+    if game == "poe2":
+        return default_poe2_repo_root()
+    return default_repo_root()
 
 
 def _without_none(**params: Any) -> dict[str, Any]:
@@ -71,6 +101,7 @@ class Engine:
         self,
         repo_root: str | os.PathLike[str] | None = None,
         *,
+        game: GameSelection = "auto",
         startup_timeout: float = 120.0,
         request_timeout: float = 300.0,
         accelerated: bool = True,
@@ -79,15 +110,17 @@ class Engine:
     ) -> None:
         if workers is not None and (type(workers) is not int or not 1 <= workers <= 12):
             raise ValueError("workers must be between 1 and 12")
+        if game not in ("auto", "poe1", "poe2"):
+            raise ValueError(f"game must be 'auto', 'poe1', or 'poe2' (got {game!r})")
         self._accelerated = accelerated
+        self._ambiguous_uniques: frozenset[str] | None = None
         self._startup_timeout = startup_timeout
         self._revision = 0
         self._state_lock = threading.RLock()
         budget = worker_limit()
         self._batches = WhatIfBatches(min(workers or budget, budget), workers is None)
-        self._repo_root = (
-            Path(repo_root).resolve() if repo_root is not None else default_repo_root()
-        )
+        self._repo_root = resolve_repo_root(repo_root, game=game)
+        self._requested_game: GameSelection = game
         #: Seconds a command may take before the worker is stopped. May be changed between commands.
         self.request_timeout = request_timeout
         self._lock = threading.Lock()
@@ -135,6 +168,16 @@ class Engine:
                 )
             #: Versions and data volumes reported by the engine (see ``engine.info``).
             self.info: dict[str, Any] = self.call("engine.info")
+            detected_game: GameId = detect_game_from_info(self.info)
+            if self._requested_game != "auto" and detected_game != self._requested_game:
+                raise EngineStartupError(
+                    f"requested game={self._requested_game!r}, but checkout at "
+                    f"{self._repo_root} booted {detected_game!r}"
+                )
+            #: 이 워커가 구동 중인 게임 식별자 ("poe1" 또는 "poe2").
+            self.game: GameId = detected_game
+            #: 현재 게임에 해당하는 불변 GameProfile.
+            self.profile: GameProfile = get_profile(detected_game)
             self._batches.startup_seconds = perf_counter() - startup_started
             self._lease.ready()
             if _lease is None:
@@ -242,6 +285,15 @@ class Engine:
                 return self._batches.evaluate(
                     self, cases, {**params, "accelerate": True}
                 )
+            if (
+                command == "items.candidates"
+                and self._accelerated
+                and isinstance(params.get("items"), list)
+                and len(params["items"]) >= 48
+                and self._batches.workers > 1
+            ):
+                items = params.pop("items")
+                return self._batches.inspect_items(self, items, params)
             start = perf_counter()
             result = self._request(command, **params)
             if command in MUTATIONS:
@@ -262,8 +314,8 @@ class Engine:
         """이 엔진에서 성공적으로 적용한 빌드 변경 명령의 일련번호."""
         return self._revision
 
-    def _replica(self) -> Engine | None:
-        lease = BUDGET.replica()
+    def _replica(self, *, reserve: int = 0) -> Engine | None:
+        lease = BUDGET.replica(reserve=reserve)
         if lease is None:
             return None
         try:
@@ -278,6 +330,26 @@ class Engine:
         except BaseException:
             lease.release()
             raise
+
+    def _can_split_item_lookup(self, command: str, cases: list[Any]) -> bool:
+        specs = (
+            (case.get("item") for case in cases if isinstance(case, dict))
+            if command == "calc.what_if"
+            else cases
+        )
+        titles = {
+            title.lower()
+            for spec in specs
+            if isinstance(spec, dict) and isinstance(title := spec.get("unique"), str)
+        }
+        if not titles:
+            return True
+        if self._ambiguous_uniques is None:
+            self._ambiguous_uniques = frozenset(
+                self._request("items.ambiguous_uniques")["titles"]
+            )
+        # Multiple native bases can share a title. Leave that lookup on the original worker.
+        return self._ambiguous_uniques.isdisjoint(titles)
 
     def _trim_idle_replicas(self) -> bool:
         if not self._state_lock.acquire(blocking=False):
@@ -474,9 +546,39 @@ class Engine:
                 )
         return outer, min(self._batches.workers, max(1, budget // requested))
 
+    @contextmanager
+    def trial_workers(
+        self,
+        max_additional: int,
+        *,
+        items: list[dict[str, Any]],
+    ) -> Iterator[tuple[Engine, ...]]:
+        """Open optional workers for trials that load and mutate their own build checkpoints.
+
+        Honor this engine's concurrency setting and keep a process-wide slot available for
+        interactive builds while the caller holds the workers.
+        """
+        workers: list[Engine] = []
+        with ExitStack() as cleanup:
+            count = min(max_additional, self._batches.workers - 1)
+            if self.accelerated and count > 0:
+                with self._state_lock:
+                    if self._can_split_item_lookup("items.candidates", items):
+                        self._batches.close()
+                        for _ in range(count):
+                            worker = self._replica(reserve=1)
+                            if worker is None:
+                                break
+                            workers.append(cleanup.enter_context(worker))
+            yield tuple(workers)
+
     def summary(self) -> dict[str, Any]:
         """Name, class, level and passive point usage of the active build."""
         return self.call("build.summary")
+
+    def set_name(self, name: str) -> dict[str, Any]:
+        """Update the active build's display name without saving or reloading it."""
+        return self.call("build.set_name", name=name)
 
     def classes(self) -> dict[str, Any]:
         """Classes, ascendancies and secondary ascendancies of the active build's passive tree."""
@@ -520,22 +622,61 @@ class Engine:
             "config.options", **_without_none(visibility=visibility or None)
         )["options"]
 
-    def get_config(self) -> dict[str, Any]:
+    def get_config(self, *, include_view: bool = False) -> dict[str, Any]:
         """Current values, placeholders and custom modifier text of the active config set.
 
         ``values`` holds every option that has a value, the defaults a new build starts with
         included; ``changed`` only those that differ from their option's default.
+        With ``include_view``, also return live control visibility, active set,
+        custom modifier groups and the build's unchecked combat conditions.
         """
-        return self.call("config.get")
+        return self.call(
+            "config.get", **_without_none(includeView=include_view or None)
+        )
+
+    def config_tooltip(self, option_id: str) -> dict[str, Any]:
+        """Read the native tooltip for one configuration row in the current build."""
+        return self.call("config.tooltip", optionId=option_id)
+
+    def validate_custom_mods(
+        self,
+        *,
+        custom_mods: str | None = None,
+        custom_mods_blocks: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Validate active modifier lines without changing the build."""
+        return self.call(
+            "config.validate_custom_mods",
+            **_without_none(
+                customMods=custom_mods, customModsBlocks=custom_mods_blocks
+            ),
+        )
+
+    def config_condition_checks(self) -> list[dict[str, Any]]:
+        """Unchecked native Recently/Infusion options that the player calculation uses."""
+        return self.call("config.condition_checks")["checks"]
 
     def set_config(
-        self, values: Mapping[str, Any] | None = None, custom_mods: str | None = None
+        self,
+        values: Mapping[str, Any] | None = None,
+        custom_mods: str | None = None,
+        *,
+        custom_mods_blocks: Sequence[Mapping[str, Any]] | None = None,
+        line_numbers: bool = False,
     ) -> dict[str, Any]:
-        """Change config values (``None`` restores an option's default) and/or the custom modifier text."""
+        """Change values and custom modifiers in the active set. None restores a value's default.
+
+        A block list retains names, enabled flags and order. Replacing flat text across
+        several enabled blocks archives the originals and creates one active block.
+        ``line_numbers`` includes the positions of invalid lines in flat-text errors.
+        """
         return self.call(
             "config.set",
             **_without_none(
-                values=dict(values) if values else None, customMods=custom_mods
+                values=dict(values) if values else None,
+                customMods=custom_mods,
+                customModsBlocks=custom_mods_blocks,
+                lineNumbers=line_numbers or None,
             ),
         )
 
@@ -543,10 +684,45 @@ class Engine:
     # Skills
     # ------------------------------------------------------------------------------------------
 
-    def get_skills(self, *, applied_supports: bool = False) -> dict[str, Any]:
-        """Socket groups of the active skill set, including the ones PoB derives from items."""
+    def get_skills(
+        self,
+        *,
+        applied_supports: bool = False,
+        include_tooltips: bool = False,
+        include_support_state: bool = False,
+    ) -> dict[str, Any]:
+        """Socket groups with optional equipped gem tooltips and native support state."""
         return self.call(
-            "skills.get", **_without_none(appliedSupports=applied_supports or None)
+            "skills.get",
+            **_without_none(
+                appliedSupports=applied_supports or None,
+                includeTooltips=include_tooltips or None,
+                includeSupportState=include_support_state or None,
+            ),
+        )
+
+    def compatible_supports(
+        self, group: int, *, replace_index: int | None = None
+    ) -> dict[str, Any]:
+        """Check the live skills of a socket group against the native support catalogue."""
+        return self.call(
+            "skills.compatible_supports",
+            group=group,
+            **_without_none(replaceIndex=replace_index),
+        )
+
+    def gem_tooltip(
+        self,
+        name: str,
+        *,
+        level: int | None = None,
+        quality: int | None = None,
+        support: bool | None = None,
+    ) -> dict[str, Any]:
+        """Read one catalogue gem's tooltip without socketing it."""
+        return self.call(
+            "skills.gem_tooltip",
+            **_without_none(name=name, level=level, quality=quality, support=support),
         )
 
     def gems(
@@ -615,6 +791,32 @@ class Engine:
             **_without_none(level=level, slot=slot, skillPart=skill_part, count=count),
         )
 
+    def patch_gem(
+        self,
+        group: int,
+        index: int,
+        name: str | None | EllipsisType = ...,
+        *,
+        level: int | None = None,
+        quality: int | None = None,
+        enabled: bool | None = None,
+        count: int | None = None,
+        skill_part: int | None = None,
+    ) -> dict[str, Any]:
+        """Edit one socket. Omit the name to keep its gem or pass None to remove it."""
+        changes = _without_none(
+            level=level,
+            quality=quality,
+            enabled=enabled,
+            count=count,
+            skillPart=skill_part,
+        )
+        if name is not ...:
+            changes["name"] = name
+        return self.call(
+            "skills.change_gem", group=group, index=index, patch=True, **changes
+        )
+
     # ------------------------------------------------------------------------------------------
     # 패시브 트리
     # ------------------------------------------------------------------------------------------
@@ -627,6 +829,10 @@ class Engine:
         """Passives and nested sockets generated by the jewel in one outer socket."""
         return self.call("tree.cluster_nodes", socket=socket)["nodes"]
 
+    def tree_layout(self, *, include_dynamic: bool = False) -> dict[str, Any]:
+        """Node geometry, adjacency and ascendancy artwork placement for the active tree."""
+        return self.call("tree.layout", includeDynamic=include_dynamic)
+
     def nodes(
         self,
         allocated: bool | None = None,
@@ -634,6 +840,8 @@ class Engine:
         max_path_dist: int | None = None,
         paths: bool = False,
         ascendancy: str | None = None,
+        *,
+        refund_metadata: bool = False,
     ) -> list[dict[str, Any]]:
         """Passive nodes with their current state, optionally filtered.
 
@@ -641,7 +849,9 @@ class Engine:
         reached); jewel sockets carry ``clusterJewelSize`` when they take cluster jewels. Passives that
         a cluster jewel adds are listed while that jewel sits in an allocated socket. ``paths`` adds
         to every node that can be allocated the ``path`` of nodes ``allocate`` would take for it,
-        the node itself last.
+        the node itself last. ``refund_metadata`` adds native parsed ``modifiers`` for allocated
+        nodes, conditional effects dormant in the current main skill calculation,
+        and the owning socket of a node created by a cluster jewel.
         """
         return self.call(
             "tree.nodes",
@@ -651,6 +861,7 @@ class Engine:
                 maxPathDist=max_path_dist,
                 paths=paths or None,
                 ascendancy=ascendancy,
+                refundMetadata=refund_metadata or None,
             ),
         )["nodes"]
 
@@ -681,23 +892,115 @@ class Engine:
             ),
         )
 
+    def set_weapon_set(self, weapon_set: int) -> dict[str, Any]:
+        """Switch the active weapon set (1 or 2) for PoE2 passive/weapon calculations."""
+        return self.call("build.set_weapon_set", weaponSet=weapon_set)
+
     def allocate(
-        self, node_id: int, mastery_effect: int | None = None
+        self,
+        node_id: int,
+        mastery_effect: int | None = None,
+        *,
+        attribute: str | None = None,
+        attribute_index: int | None = None,
+        weapon_set: int | None = None,
     ) -> dict[str, Any]:
         """Allocate a node the way a click in Path of Building does.
 
         That is the node with the shortest path to it, or the node alone when a jewel such as Intuitive
         Leap covers it. The result lists what was ``allocated`` (the node last) and what was
         ``deallocated`` in turn (the other option of a multiple choice passive).
+        For PoE2, ``attribute``/``attribute_index`` picks Strength/Dexterity/Intelligence on
+        attribute travel nodes and ``weapon_set`` (0/1/2) allocates to Normal or Weapon Set I/II.
         """
         return self.call(
             "tree.allocate",
-            **_without_none(nodeId=node_id, masteryEffect=mastery_effect),
+            **_without_none(
+                nodeId=node_id,
+                masteryEffect=mastery_effect,
+                attribute=attribute,
+                attributeIndex=attribute_index,
+                weaponSet=weapon_set,
+            ),
         )
 
     def deallocate(self, node_id: int) -> dict[str, Any]:
         """Deallocate a node and everything that depends on it."""
         return self.call("tree.deallocate", nodeId=node_id)
+
+    def prepare_node_delta(
+        self,
+        node_id: int,
+        stats: Sequence[str],
+        *,
+        attribute: str | None = None,
+        weapon_set: int | None = None,
+        mastery_effect: int | None = None,
+    ) -> dict[str, Any] | Callable[[], dict[str, Any]]:
+        """Preview a tree click. If a full rebuild is necessary, freeze this revision
+        and return its comparison to run after releasing the interactive worker.
+        """
+        selected = tuple(stats)
+        options = _without_none(
+            attribute=attribute, weaponSet=weapon_set, masteryEffect=mastery_effect
+        )
+        with self._state_lock:
+            preview = self.call(
+                "calc.node_delta", nodeId=node_id, stats=selected, **options
+            )
+            if not preview.pop("fullBuild", False):
+                return preview
+            # A fresh worker loads a PoB snapshot, which does not save the last
+            # attribute brush used for PoE2 travel nodes.
+            path_attribute = preview.pop("pathAttributeIndex", None)
+            xml, name = self.save_xml(), self.summary()["name"]
+            before = self.evaluate(selected)["stats"]
+            checkout = self._repo_root
+
+        def measure() -> dict[str, Any]:
+            # Node overrides cannot rebuild occupied jewel sockets, select a new
+            # main skill or recalculate the character level in automatic level mode.
+            with Engine(checkout, workers=1) as other:
+                other.load_xml(xml, name)
+                if preview["action"] == "allocate":
+                    change = other.call(
+                        "tree.allocate",
+                        nodeId=node_id,
+                        **_without_none(pathAttributeIndex=path_attribute, **options),
+                    )
+                    ids = change["allocated"]
+                else:
+                    ids = other.deallocate(node_id)["deallocated"]
+                after = other.evaluate(selected)["stats"]
+            return {
+                **preview,
+                "pathIds": ids,
+                "comparison": {
+                    "base": {"stats": before},
+                    "results": [{"stats": after}],
+                },
+            }
+
+        return measure
+
+    def node_delta(
+        self,
+        node_id: int,
+        stats: Sequence[str],
+        *,
+        attribute: str | None = None,
+        weapon_set: int | None = None,
+        mastery_effect: int | None = None,
+    ) -> dict[str, Any]:
+        """Measure the complete native tree click from a single build revision."""
+        preview = self.prepare_node_delta(
+            node_id,
+            stats,
+            attribute=attribute,
+            weapon_set=weapon_set,
+            mastery_effect=mastery_effect,
+        )
+        return preview() if callable(preview) else preview
 
     # ------------------------------------------------------------------------------------------
     # Items
@@ -729,6 +1032,9 @@ class Engine:
         variant_groups: Mapping[str, int] | None = None,
         foulborn: Sequence[str] | None = None,
         unique_roll: float | None = None,
+        runes: Sequence[str] | None = None,
+        unique_base: str | None = None,
+        flask_active: bool | None = None,
     ) -> dict[str, Any]:
         """Put an item into a slot: ``raw`` item text, the title of a ``unique``, or a ``craft`` spec.
 
@@ -738,10 +1044,8 @@ class Engine:
         A craft spec makes a rare: ``{"base": name, "prefixes": [{"mod": id, "range": 0..1}],
         "suffixes": [...]}`` (see ``item_bases`` and ``affixes``). For raw and unique items,
         ``without`` omits explicit lines by their one-based indices from ``item_modifiers``.
-        What Path of Building changes along with the slot is reported: ``deallocated``
-        passives (those of a replaced cluster jewel, or unconnected
-        ones that Intuitive Leap held up) and ``displaced`` slots (the off hand under a two-handed
-        weapon).
+        The result includes newly allocated passive IDs in ``allocatedNodeIds``, refunded
+        passive IDs in ``deallocated``, and other slots that lost their item in ``displaced``.
         """
         return self.call(
             "items.equip",
@@ -749,6 +1053,8 @@ class Engine:
                 slot=slot,
                 raw=raw,
                 unique=unique,
+                unique_base=unique_base,
+                flaskActive=flask_active,
                 variant=variant,
                 alt_variants=alt_variants,
                 variant_groups=variant_groups,
@@ -757,6 +1063,28 @@ class Engine:
                 craft=dict(craft) if craft is not None else None,
                 without=list(without) if without is not None else None,
                 anoint=anoint,
+                runes=list(runes) if runes is not None else None,
+            ),
+        )
+
+    def runes(
+        self,
+        *,
+        slot: str | None = None,
+        base: str | None = None,
+        raw: str | None = None,
+        unique: str | None = None,
+        craft: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """PoE2 아이템에 장착 가능한 룬/소울코어 목록과 소켓 상한을 조회한다."""
+        return self.call(
+            "craft.runes",
+            **_without_none(
+                slot=slot,
+                base=base,
+                raw=raw,
+                unique=unique,
+                craft=dict(craft) if craft is not None else None,
             ),
         )
 
@@ -844,9 +1172,9 @@ class Engine:
             ),
         )["uniques"]
 
-    def unique(self, title: str) -> dict[str, Any]:
-        """One unique with its full text and the lines Path of Building does not support."""
-        return self.call("items.unique", title=title)
+    def unique(self, title: str, *, base_name: str | None = None) -> dict[str, Any]:
+        """Get native modifiers and variant choices. A base distinguishes same-title uniques."""
+        return self.call("items.unique", title=title, **_without_none(unique_base=base_name))
 
     def modifier_catalogue(self) -> dict[str, Any]:
         """Static unique and latest-tree modifier lines, their variant selectors and named
@@ -870,7 +1198,13 @@ class Engine:
         return self.call("calc.evaluate", **_without_none(stats=stats))
 
     def modifier_inputs(self, keys: Sequence[str]) -> dict[str, Any]:
-        """스킬의 조건·카운터·출력·플래그, 또는 `base:이름`으로 전역 BASE 합을 읽는다."""
+        """Read named inputs from the current main skill and player calculation.
+
+        ``effect:`` reads a native modifier flag, ``uses:`` identifies a condition
+        referenced by a player modifier, and ``base:`` reads a global BASE sum.
+        ``flag:`` reads a skill's ModFlag bit, ``type:`` reads a native skill type,
+        and ``condition:`` reports whether a condition is currently met.
+        """
         return self.call("calc.modifier_inputs", keys=list(keys))
 
     def what_if(

@@ -49,6 +49,24 @@ def test_cluster_jewels_only_fit_sockets_of_their_size(engine: Engine) -> None:
     assert slot["item"]["baseName"] == "Medium Cluster Jewel"
 
 
+def test_static_layout_is_reusable_and_dynamic_layout_connects_the_cluster(
+    engine: Engine,
+) -> None:
+    engine.set_class("Witch")
+    original = engine.tree_layout()
+    socket = socket_large_cluster(engine)
+    assert engine.tree_layout() == original
+    expanded = engine.tree_layout(include_dynamic=True)
+    nodes = {n["id"]: n for n in expanded["nodes"]}
+    added = {n["id"] for n in cluster_passives(engine)}
+    assert original["game"] == "poe1"
+    assert not added.intersection(n["id"] for n in original["nodes"])
+    assert added <= nodes.keys()
+    assert added.intersection(nodes[socket]["linked"])
+    assert all(isinstance(nodes[i]["x"], (int, float)) for i in added)
+    assert all(nodes[i]["linked"] for i in added if nodes[i]["type"] != "Mastery")
+
+
 def test_cluster_passives_exist_while_the_jewel_sits_in_an_allocated_socket(
     engine: Engine,
 ) -> None:
@@ -133,6 +151,47 @@ def test_set_tree_takes_and_drops_cluster_passives_exactly(witch: Engine) -> Non
     }
     assert allocated_ids(witch) == full
     assert witch.evaluate(COMPARED_STATS)["stats"] == stats
+
+
+def test_set_tree_preserves_each_explosion_skill_source(witch: Engine) -> None:
+    socket = sockets(witch, "Large")[0]["id"]
+    witch.equip(
+        f"Jewel {socket}",
+        raw=(
+            "Rarity: RARE\nGrim Stone\nLarge Cluster Jewel\n"
+            "Cluster Jewel Skill: affliction_chaos_damage\nCluster Jewel Node Count: 8\nImplicits: 3\n"
+            "Adds 8 Passive Skills\n2 Added Passive Skills are Jewel Sockets\n"
+            "Added Small Passive Skills grant: 12% increased Chaos Damage\n"
+            "1 Added Passive Skill is Unspeakable Gifts"
+        ),
+    )
+    witch.allocate(socket)
+    passive = cluster_notable(witch, "Unspeakable Gifts")["id"]
+    witch.allocate(passive)
+    witch.equip("Flask 3", unique="Oriath's End")
+    witch.set_flask_active("Flask 3", True)
+    tree = allocated_ids(witch)
+
+    def sources() -> set[tuple[int | None, str | None]]:
+        (explosion,) = [
+            row
+            for row in witch.get_skills()["groups"]
+            if row.get("source") == "Explode"
+        ]
+        assert len(explosion["gems"]) == 2
+        return {
+            (gem.get("sourcePassive"), gem.get("sourceSlot"))
+            for gem in explosion["gems"]
+            if gem["name"] == "On Kill Monster Explosion" and gem["enabled"]
+        }
+
+    expected = {(passive, None), (None, "Flask 3")}
+    assert sources() == expected
+    witch.set_tree(tree)
+    assert allocated_ids(witch) == tree
+    assert sources() == expected
+    witch.import_code(witch.export_code())
+    assert sources() == expected
 
 
 def test_deallocated_cluster_passives_do_not_come_back(witch: Engine) -> None:

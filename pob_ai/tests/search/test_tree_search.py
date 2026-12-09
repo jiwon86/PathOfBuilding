@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -15,6 +15,7 @@ from pob_ai.search import (
     TreeSearchResult,
     search_tree,
 )
+from pob_ai.validate import REFUND_UTILITY_STATS, passive_utility_losses
 
 from ..conftest import ARC_LINKS
 from ..helpers import START_TYPES, allocated_ids, nearest
@@ -158,43 +159,39 @@ def test_requirements_steer_the_search(engine: Engine, searched: Searched) -> No
     assert allocated_ids(engine) != searched.nodes
 
 
-def test_idle_passives_are_handed_back_unless_they_are_locked(
-    engine: Engine, searched: Searched
+def test_goal_idle_passives_keep_measured_utility_unless_rebuilding(
+    engine: Engine,
 ) -> None:
-    # A notable that does nothing for the goal, with the path to it, taken before the search starts.
     arc_witch(engine)
-    notables = [
+    node = next(
         node
         for node in engine.nodes(allocated=False, types=["Notable"])
-        if "ascendancy" not in node and 3 <= node.get("pathDist", 0) <= 7
-    ]
+        if node["name"] == "Deep Wisdom"
+    )
+    allocated = engine.allocate(node["id"])["allocated"]
     answer = engine.what_if(
-        [{"addNodes": [node["id"]], "includePath": True} for node in notables],
-        stats=DAMAGE.stats,
+        [{"removeNodes": [allocated[0]], "includeDependents": True}],
+        stats=(*DAMAGE.stats, *REFUND_UTILITY_STATS),
     )
-    base = DAMAGE.fitness(answer["base"]["stats"])
-    idle = next(
-        node
-        for node, outcome in zip(notables, answer["results"])
-        if DAMAGE.fitness(outcome["stats"]) == base
-    )
-    engine.allocate(idle["id"])
-    wasted = allocated_ids(engine)
+    before, after = answer["base"]["stats"], answer["results"][0]["stats"]
+    assert DAMAGE.fitness(before) == DAMAGE.fitness(after)
+    assert "ManaRegenRecovery" in passive_utility_losses(before, after)
+    original = engine.save_xml()
 
-    # Its points are spent again: the outcome is the one of a search that never had it.
     result = search_tree(engine, DAMAGE, QUICK)
-    assert result.moves[0].kind == "remove" and set(result.moves[0].nodes) == set(
-        wasted
-    )
-    assert allocated_ids(engine) == searched.nodes
-    assert result.fitness == searched.result.fitness
+    assert set(allocated) <= set(allocated_ids(engine))
+    assert result.fitness > result.fitness_before
 
-    arc_witch(engine)
-    engine.allocate(idle["id"])
-    locked = TreeSearchOptions(horizon=4, refinements=2, locked=frozenset(wasted))
-    result = search_tree(engine, DAMAGE, locked)
-    assert set(wasted) <= set(allocated_ids(engine))
-    assert result.fitness <= searched.result.fitness
+    engine.load_xml(original)
+    free = replace(QUICK, preserve_passive_utility=False)
+    result = search_tree(engine, DAMAGE, free)
+    assert result.moves[0].kind == "remove" and set(result.moves[0].nodes) == set(
+        allocated
+    )
+
+    engine.load_xml(original)
+    search_tree(engine, DAMAGE, replace(free, locked=frozenset(allocated)))
+    assert set(allocated) <= set(allocated_ids(engine))
 
 
 def test_refining_never_makes_the_tree_worse(
@@ -297,6 +294,33 @@ def test_ascendant_gets_one_option_per_choice(engine: Engine) -> None:
     assert options
     assert len({node["optionOf"] for node in options}) == len(options)
     assert result.points["ascendancyUsed"] <= result.points["ascendancyAvailable"]
+
+
+def test_reliquarian_cannot_swap_a_locked_ascendancy_option(engine: Engine) -> None:
+    engine.set_class("Scion", "Reliquarian")
+    engine.set_level(12)
+    engine.set_skills([{"gems": [{"name": "Fireball", "level": 1}]}])
+    engine.set_config(custom_mods="+150% to all Elemental Resistances")
+    nodes = {node["name"]: node for node in engine.nodes() if "optionOf" in node}
+    brass_dome = nodes["The Brass Dome"]["id"]
+    crown = nodes["Crown of the Inward Eye"]["id"]
+    path = frozenset(engine.allocate(brass_dome)["allocated"])
+    xml = engine.save_xml()
+    goal = Goal(maximize={"FireResist": 1, "Life": 1})
+
+    search_tree(engine, goal, TreeSearchOptions(locked=path, refinements=0))
+    assert brass_dome in allocated_ids(engine)
+    assert crown not in allocated_ids(engine)
+
+    engine.load_xml(xml)
+    result = search_tree(
+        engine, goal, TreeSearchOptions(locked=path - {brass_dome}, refinements=0)
+    )
+    assert crown in allocated_ids(engine)
+    assert brass_dome not in allocated_ids(engine)
+    assert not any(
+        move.kind == "remove" and brass_dome in move.nodes for move in result.moves
+    )
 
 
 def test_search_needs_a_build_whose_objective_can_move(engine: Engine) -> None:

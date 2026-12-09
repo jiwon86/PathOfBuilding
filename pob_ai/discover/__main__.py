@@ -25,6 +25,7 @@ from uuid import uuid4
 from typing import Any
 
 from pob_ai.engine import Engine, EngineCommandError
+from pob_ai.games import get_profile
 from pob_ai.ladder import Corpus, LadderError, described_characters
 from pob_ai.search import (
     FLASK_SLOTS,
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m pob_ai.discover", description=__doc__.split("\n\n")[0]
     )
+    parser.add_argument("--game", choices=("poe1", "poe2"), default="poe1")
     parser.add_argument(
         "--corpus",
         type=Path,
@@ -205,14 +207,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "try":
         return _try(args)
 
-    corpus = Corpus(args.corpus)
+    corpus = Corpus(args.corpus, game=args.game)
 
     def progress(line: str) -> None:
         print(line, file=sys.stderr, flush=True)
 
     try:
         characters = described_characters(corpus)
-        with Engine() as engine:
+        with Engine(game=args.game) as engine:
             survey = survey_uniques(
                 engine, characters, corpus.code, args.skill, args.slots, progress
             )
@@ -297,10 +299,14 @@ def _print_why(explanations: list[Explanation]) -> None:
 
 
 def _try(args: argparse.Namespace) -> int:
-    skills = [{"slot": "Body Armour", "gems": [{"name": args.skill}]}]
-    if args.aura:
-        skills.append({"gems": [{"name": name} for name in args.aura]})
-    seed = BuildSeed(args.class_name, args.ascendancy, args.level, skills)
+    seed = BuildSeed.from_gems(
+        args.class_name,
+        args.ascendancy,
+        args.level,
+        args.skill,
+        args.aura,
+        get_profile(args.game),
+    )
     rares = RareQuality(tier=args.rare_tier)
     options = BuildSearchOptions(
         honest=not args.as_configured,
@@ -324,8 +330,10 @@ def _try(args: argparse.Namespace) -> int:
 
     try:
         with ExitStack() as stack:
-            engine = stack.enter_context(Engine())
-            alongside = None if args.one_engine else stack.enter_context(Engine())
+            engine = stack.enter_context(Engine(game=args.game))
+            alongside = (
+                None if args.one_engine else stack.enter_context(Engine(game=args.game))
+            )
             seed.start(engine)
             start = engine.save_xml()
             trial = try_idea(
@@ -362,7 +370,7 @@ def _matrix(args: argparse.Namespace) -> int:
             if args.variant_requirements
             else {}
         )
-        with Engine() as engine:
+        with Engine(game=args.game) as engine:
             if args.build:
                 text = args.build.read_text(encoding="utf-8-sig").strip()
                 if text.startswith("<"):
@@ -371,7 +379,10 @@ def _matrix(args: argparse.Namespace) -> int:
                     engine.import_code(text, args.build.stem)
             else:
                 BuildSeed(
-                    "Scion", "None", args.level, [{"gems": [{"name": args.skill}]}]
+                    "Scion" if engine.game == "poe1" else "Sorceress",
+                    "None",
+                    args.level,
+                    [{"gems": [{"name": args.skill}]}],
                 ).start(engine)
             search = BuildSearchOptions(
                 parts=tuple(args.parts),
@@ -379,6 +390,7 @@ def _matrix(args: argparse.Namespace) -> int:
                 supports=SupportSearchOptions(links=args.links),
             ).with_power_search(
                 engine.summary()["level"],
+                profile=engine.profile,
                 clusters={"tree", "jewels"}.issubset(args.parts),
                 skill_package={"gear", "supports"}.issubset(args.parts),
             )

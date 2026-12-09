@@ -103,9 +103,9 @@ class WorkerBudget:
         with self.condition:
             self.owners.add(owner)
 
-    def replica(self) -> WorkerLease | None:
+    def replica(self, *, reserve: int = 0) -> WorkerLease | None:
         with self.condition:
-            if self.waiting or self.active >= worker_limit():
+            if self.waiting or self.active >= worker_limit() - reserve:
                 return None
             if memory_slots(available_memory()) <= self.starting:
                 return None

@@ -55,6 +55,7 @@ def _take_socket(engine: Engine) -> tuple[_TreeSearch, _Snapshot, str, int]:
     options = TreeSearchOptions(socket_jewel={"raw": RARE_JEWEL})
     search = _TreeSearch(engine, goal, options)
     before = search._snapshot()
+    assert isinstance(before, _Snapshot)
     socket = sockets(engine, "none")[0]
     node = socket["id"]
     slot = f"Jewel {node}"

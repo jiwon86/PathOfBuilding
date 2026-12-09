@@ -134,7 +134,8 @@ def _steering(
     context: Context, session: BuildSession, arguments: dict[str, Any]
 ) -> Steering:
     """What this search has to keep and must not use, checked against the build as it stands."""
-    steering = steering_from(arguments, session.steering, context.data)
+    data = context.data_for(getattr(session.engine, "game", "poe1"))
+    steering = steering_from(arguments, session.steering, data)
     skills = session.engine.get_skills(applied_supports=bool(steering.kept_gems))
     groups, main = skills["groups"], skills["mainSocketGroup"]
     linked = (
@@ -368,7 +369,7 @@ def tools(context: Context) -> list[Tool]:
                 arguments.get("max_probes", SynergyOptions.max_probes),
                 _options(session, {}, session.steering),
             ),
-            index=context.data.interactions,
+            index=context.data_for(getattr(session.engine, "game", "poe1")).interactions,
         )
         bundles = []
         for bundle in survey.bundles:
@@ -503,7 +504,9 @@ def tools(context: Context) -> list[Tool]:
             "goal": describe_goal(goal),
             "leftAlone": left_alone,
         }
-        ruled_out = describe_ruled_out(steering, context.data)
+        ruled_out = describe_ruled_out(
+            steering, context.data_for(getattr(session.engine, "game", "poe1"))
+        )
         if ruled_out:
             started["ruledOut"] = ruled_out
         started["next"] = "Call search_status until the state is finished."

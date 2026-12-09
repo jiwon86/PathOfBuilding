@@ -4,7 +4,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import ExitStack, contextmanager
 
 from pob_ai.engine import Engine
-from pob_ai.validate import HONEST_COMBAT_CONFIG, temporary_flask_slots
+from pob_ai.validate import honest_combat_config, temporary_flask_slots
 
 from .goal import Goal, Stats
 from .skills import sustained_full_dps
@@ -21,7 +21,7 @@ def combat_configuration(
     # changed는 명시적으로 끈 체크박스도 생략하므로 실제 저장값을 함께 확인한다.
     additions: dict[str, bool | str] = {
         k: v
-        for k, v in HONEST_COMBAT_CONFIG.items()
+        for k, v in honest_combat_config(engine.game).items()
         if (k not in config["changed"] and k not in config["values"])
         or (boss and config["values"].get(k) != v)
     }

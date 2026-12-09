@@ -10,7 +10,38 @@ local support = require("pob_ai.support")
 local crafting = require("pob_ai.crafting")
 local gems = require("pob_ai.gems")
 
+local jewelChoices = require("pob_ai.jewel_choices")
+
 local M = { }
+
+local function hasVariantGroups(item)
+	if item.HasVariantGroups then return item:HasVariantGroups() end
+	return item.usesVariantGroups
+end
+
+local function hasLegacyAltSlots(item)
+	if item.UsesVersionedOrGroupedVariants then return not item:UsesVersionedOrGroupedVariants() end
+	return not item.usesVariantGroups
+end
+
+--- PoB serialises its alternative base-name map with pairs(). Keep the same text in a
+--- deterministic order so a reload cannot turn an unchanged unique into an equipment change.
+function M.raw(item)
+	local raw = item:BuildRaw()
+	local firstBase = item.baseLines and next(item.baseLines)
+	if not firstBase or not next(item.baseLines, firstBase) then return raw end
+	local lines, positions, alternatives = { }, { }, { }
+	for line in (raw .. "\n"):gmatch("(.-)\n") do
+		lines[#lines + 1] = line
+		if line:sub(1, 1) == "{" and item.baseLines[line:match("([^}]+)$") or ""] then
+			positions[#positions + 1] = #lines
+			alternatives[#alternatives + 1] = line
+		end
+	end
+	table.sort(alternatives)
+	for i, pos in ipairs(positions) do lines[pos] = alternatives[i] end
+	return table.concat(lines, "\n")
+end
 
 --- The item slot of the active build with that name.
 function M.slot(slotName)
@@ -21,13 +52,41 @@ function M.slot(slotName)
 	return slot
 end
 
---- The database entry for a unique, by title (case-insensitive).
-function M.unique(title)
-	local item = launch.main.uniqueDB.byTitle[tostring(title):lower()]
+-- PoB2 uniqueDB에는 byTitle 인덱스가 없을 수 있어 최초 조회 시 list에서 지연 인덱스를 구축한다.
+local uniqueTitleIndex = nil
+function M.uniqueIndex()
+	local db = launch.main.uniqueDB
+	if db.byTitle then
+		return db.byTitle
+	end
+	if not uniqueTitleIndex then
+		uniqueTitleIndex = { }
+		for _, item in pairs(db.list) do
+			if item.title then
+				local key = item.title:lower()
+				if not uniqueTitleIndex[key] then
+					uniqueTitleIndex[key] = item
+				end
+			end
+		end
+	end
+	return uniqueTitleIndex
+end
+
+--- A title can identify several distinct jewel bases, e.g. Grand Spectrum.
+function M.unique(title, baseName)
+	local key = tostring(title):lower()
+	local item = M.uniqueIndex()[key]
 	if not item then
 		support.fail("invalid_argument", "Path of Building has no unique item named '" .. tostring(title) .. "'")
 	end
-	return item
+	if not baseName or item.baseName == baseName then return item end
+	for _, candidate in pairs(launch.main.uniqueDB.list) do
+		if candidate.title and candidate.title:lower() == key and candidate.baseName == baseName then
+			return candidate
+		end
+	end
+	support.fail("invalid_argument", "Path of Building has no '" .. title .. "' on base '" .. baseName .. "'")
 end
 
 local function selectedLines(item, modLines)
@@ -59,7 +118,7 @@ local function omitExplicitLines(item, without)
 			table.remove(item.explicitModLines, index)
 		end
 	end
-	local groupSelections = item.usesVariantGroups and copyTable(item.variantGroupSelections)
+	local groupSelections = hasVariantGroups(item) and copyTable(item.variantGroupSelections)
 	item:BuildAndParseRaw()
 	for group, selection in pairs(groupSelections or { }) do
 		if item.variantGroupSelections[group] ~= selection then
@@ -74,12 +133,21 @@ function M.altVariants(item)
 	local selected = support.array()
 	local slots = 0
 	for index, suffix in ipairs(altSuffixes) do
-		if not item.usesVariantGroups and item["hasAltVariant" .. suffix] then
+		if hasLegacyAltSlots(item) and item["hasAltVariant" .. suffix] then
 			slots = index
 			selected[index] = item.variantList[item["variantAlt" .. suffix]]
 		end
 	end
 	return slots, selected
+end
+
+local function importedJewelChoices(item)
+	if item.type ~= "Jewel" or not item.title or (item.variantList and #item.variantList > 0) then return end
+	if item.rarity ~= "UNIQUE" and item.rarity ~= "RELIC" then return end
+	local catalogue = launch.main.uniqueDB.list[item.name]
+	if catalogue and catalogue.variantList and not hasVariantGroups(catalogue) then
+		return jewelChoices.read(item, catalogue, M.altVariants(catalogue))
+	end
 end
 
 local function variantIndex(item, name)
@@ -97,12 +165,19 @@ local function makeItem(spec)
 	end
 	local rawText = support.optional(spec, "raw", "string")
 	local uniqueTitle = support.optional(spec, "unique", "string")
+	local uniqueBase = support.optional(spec, "unique_base", "string")
+	if uniqueBase and not uniqueTitle then support.fail("invalid_argument", "unique_base requires a unique title") end
 	local craft = spec.craft ~= support.null and spec.craft or nil
 	if (rawText and 1 or 0) + (uniqueTitle and 1 or 0) + (craft and 1 or 0) ~= 1 then
 		support.fail("invalid_argument", "give exactly one of 'raw', 'unique' or 'craft' for an item")
 	end
 	local without = support.list(spec, "without", true)
 	local alts = support.list(spec, "alt_variants", true)
+	local variantName = support.optional(spec, "variant", "string")
+	local groups = support.optional(spec, "variant_groups", "table")
+	if groups and (getmetatable(groups) or { }).__jsontype ~= "object" then
+		support.fail("invalid_argument", "parameter 'variant_groups' must be an object of group IDs to option IDs")
+	end
 	if alts and (getmetatable(alts) or { }).__jsontype ~= "array" then
 		support.fail("invalid_argument", "parameter 'alt_variants' must be an array")
 	end
@@ -110,6 +185,7 @@ local function makeItem(spec)
 		support.fail("invalid_argument", "parameter 'without' must be an array")
 	end
 	if craft then
+		if variantName or (groups and next(groups)) then support.fail("invalid_argument", "crafted items have no variant selections") end
 		if alts and #alts > 0 then support.fail("invalid_argument", "crafted items have no alternate variant slots") end
 		if without then
 			support.fail("invalid_argument", "'without' is available for raw and unique items")
@@ -117,36 +193,38 @@ local function makeItem(spec)
 		return crafting.create(craft)
 	end
 	if uniqueTitle then
-		rawText = M.unique(uniqueTitle):BuildRaw()
+		rawText = M.unique(uniqueTitle, uniqueBase):BuildRaw()
 	end
 	local item = new("Item"):Item(rawText)
 	if not item.base then
 		support.fail("invalid_item", "Path of Building does not recognise the base type of this item")
 	end
-	local variantName = support.optional(spec, "variant", "string")
-	local groups = support.optional(spec, "variant_groups", "table")
-	if groups then
-		if not item.usesVariantGroups then support.fail("invalid_argument", "item has no variant groups") end
+	if groups and next(groups) then
+		if not hasVariantGroups(item) then support.fail("invalid_argument", "item has no variant groups") end
 		for group, id in pairs(groups) do
-			group = tonumber(group)
-			if not group or not item:IsVariantGroupOptionEligible(group, id) then
+			if not group:match("^[1-9]%d*$") or type(id) ~= "number" or not item:IsVariantGroupOptionEligible(tonumber(group), id) then
 				support.fail("invalid_argument", "unavailable variant group selection")
 			end
-			item.variantGroupSelections[group] = id
+			item.variantGroupSelections[tonumber(group)] = id
 		end
 	end
-	if variantName then
-		item.variant = variantIndex(item, variantName)
-	end
-	for index, name in ipairs(alts or { }) do
-		local suffix = altSuffixes[index]
-		if not suffix or item.usesVariantGroups or not item["hasAltVariant" .. suffix] then
-			support.fail("invalid_argument", "item '" .. item.name .. "' has no alternate variant slot " .. index)
+	if variantName or (alts and #alts > 0) then
+		local imported = importedJewelChoices(item)
+		if imported then
+			jewelChoices.apply(imported, variantName, alts)
+		else
+			if variantName then item.variant = variantIndex(item, variantName) end
+			for index, name in ipairs(alts or { }) do
+				local suffix = altSuffixes[index]
+				if not suffix or not hasLegacyAltSlots(item) or not item["hasAltVariant" .. suffix] then
+					support.fail("invalid_argument", "item '" .. item.name .. "' has no alternate variant slot " .. index)
+				end
+				if type(name) ~= "string" then support.fail("invalid_argument", "alternate variant names must be strings") end
+				item["variantAlt" .. suffix] = variantIndex(item, name)
+			end
 		end
-		if type(name) ~= "string" then support.fail("invalid_argument", "alternate variant names must be strings") end
-		item["variantAlt" .. suffix] = variantIndex(item, name)
 	end
-	if groups or variantName or (alts and #alts > 0) then
+	if (groups and next(groups)) or variantName or (alts and #alts > 0) then
 		item:BuildAndParseRaw()
 	end
 	for group, id in pairs(groups or { }) do
@@ -179,8 +257,19 @@ local function makeItem(spec)
 	return item
 end
 
+local function anointNode(name)
+	local tree = build.spec.tree
+	local key = name:lower()
+	local node = tree.notableMap[key] or tree.ascendancyMap[key] or tree.keystoneMap[key]
+	if node and node.recipe and #node.recipe > 0 then return node end
+end
+
+local function usesInstilledEnchants()
+	return tostring(liveTargetVersion or ""):match("^0_") ~= nil
+end
+
 local function anointState(item)
-	local names, indices = support.array(), { }
+	local names, indices, legacy = support.array(), { }, { }
 	for i, line in ipairs(item.enchantModLines or { }) do
 		local name = line.line:match("^Allocates (.+)$")
 		if name and item:CheckModLineVariant(line) then
@@ -188,21 +277,112 @@ local function anointState(item)
 			indices[#indices + 1] = i
 		end
 	end
+	if item.type == "Amulet" and usesInstilledEnchants() then
+		-- Earlier bridge exports used PoE1's crafted tag. PoE2 parsed those instills as implicits.
+		for i, line in ipairs(item.implicitModLines or { }) do
+			local name = line.crafted and line.line:match("^Allocates (.+)$")
+			if name and anointNode(name) and item:CheckModLineVariant(line) then
+				names[#names + 1] = name
+				legacy[#legacy + 1] = i
+			end
+		end
+	end
 	local limit = item.canHaveFourEnchants and 4 or item.canHaveThreeEnchants and 3 or item.canHaveTwoEnchants and 2 or 1
 	local editable = item.base.type == "Amulet" and not (item.base.cannotBeAnointed or item.corrupted or item.mirrored)
-	return names, indices, editable and (#names < limit or limit == 1)
+	return names, indices, editable and (#names < limit or limit == 1), legacy, limit
+end
+
+-- PoE2 아이템의 PoB 편집기 룬 소켓 상한(이미 뚫린 소켓 수와 base.socketLimit 편집기 상한 중 큰 값)을 반환한다.
+-- 주의: 일반 Artificer's Orb 기본 소켓 수(예: 갑옷 2칸)보다 base.socketLimit(예: 4칸)이 클 수 있다.
+function M.maxRuneSockets(item)
+	if not (data.itemMods and data.itemMods.Runes) then
+		return 0
+	end
+	local current = item.itemSocketCount or 0
+	local baseLimit = item.base and item.base.socketLimit or 0
+	return math.max(current, baseLimit)
+end
+
+-- PoB2 네이티브 ItemsTab:GetValidRunesForItem을 그대로 사용해 합법 룬/소울코어 목록을 반환한다.
+function M.validRunes(item)
+	local sockets = M.maxRuneSockets(item)
+	local rows = support.array()
+	if not (data.itemMods and data.itemMods.Runes and build.itemsTab and build.itemsTab.GetValidRunesForItem) then
+		return { sockets = 0, runes = rows }
+	end
+	if sockets == 0 then
+		return { sockets = 0, runes = rows }
+	end
+	for _, rune in ipairs(build.itemsTab:GetValidRunesForItem(item)) do
+		if rune.name and rune.name ~= "None" then
+			local lines = support.array()
+			for _, line in ipairs(rune.lines or { }) do
+				lines[#lines + 1] = line
+			end
+			rows[#rows + 1] = {
+				name = rune.name,
+				type = rune.type,
+				levelReq = rune.req or 1,
+				lines = lines,
+				limit = rune.limit,
+				isSocketBound = rune.isSocketBound and true or false,
+				canSocketInUniqueItems = rune.canSocketInUniqueItems and true or false,
+				canSocketInJewellery = rune.canSocketInJewellery and true or false,
+			}
+		end
+	end
+	table.sort(rows, function(a, b) return a.name < b.name end)
+	return { sockets = sockets, runes = rows }
+end
+
+local function applyRunes(item, runeNames)
+	if not (data.itemMods and data.itemMods.Runes and build.itemsTab and build.itemsTab.GetValidRunesForItem) then
+		support.fail("invalid_argument", "runes are only supported in Path of Exile 2")
+	end
+	local maxSockets = M.maxRuneSockets(item)
+	if #runeNames > maxSockets then
+		support.fail("invalid_argument", "item '" .. item.name .. "' supports at most " .. maxSockets .. " rune sockets, got " .. #runeNames)
+	end
+	local valid = { }
+	for _, rune in ipairs(build.itemsTab:GetValidRunesForItem(item)) do
+		if rune.name and rune.name ~= "None" then
+			valid[rune.name:lower()] = rune
+		end
+	end
+	local chosen = { }
+	for index, rawName in ipairs(runeNames) do
+		if type(rawName) ~= "string" then
+			support.fail("invalid_argument", "rune entry " .. index .. " must be a string")
+		end
+		if rawName == "" or rawName:lower() == "none" then
+			chosen[index] = "None"
+		else
+			local entry = valid[rawName:lower()]
+			if not entry then
+				support.fail("invalid_argument", "rune '" .. rawName .. "' cannot be socketed into " .. item.name)
+			end
+			chosen[index] = entry.name
+		end
+	end
+	item.itemSocketCount = math.max(item.itemSocketCount or 0, #chosen)
+	item.sockets = { }
+	for i = 1, item.itemSocketCount do
+		item.sockets[i] = { group = i }
+	end
+	item.runes = chosen
+	item:UpdateRunes()
+	item:BuildAndParseRaw()
 end
 
 function M.create(spec)
 	local item = makeItem(spec)
 	local name = support.optional(spec, "anoint", "string")
 	if name then
-		local tree = build.spec.tree
-		local node = tree.notableMap[name:lower()] or tree.ascendancyMap[name:lower()] or tree.keystoneMap[name:lower()]
-		if not node or not node.recipe or #node.recipe == 0 then
+		local node = anointNode(name)
+		if not node then
 			support.fail("invalid_argument", "no anointable notable named '" .. name .. "'")
 		end
-		local names, indices, editable = anointState(item)
+		local names, indices, editable, legacy, limit = anointState(item)
 		if not editable then
 			support.fail("invalid_item", "cannot anoint this item without losing a protected enchantment")
 		end
@@ -210,9 +390,33 @@ function M.create(spec)
 			if existing == node.dn then return item end
 		end
 		-- 다중 성유 목걸이는 빈 자리만 쓰고, 다른 종류의 인챈트는 보존한다.
-		local index = not (item.canHaveFourEnchants or item.canHaveThreeEnchants or item.canHaveTwoEnchants) and indices[1]
-		item.enchantModLines[index or #item.enchantModLines + 1] = { crafted = true, line = "Allocates " .. node.dn }
+		local legacyStart = #item.enchantModLines + 1
+		for i = #legacy, 1, -1 do
+			local line = table.remove(item.implicitModLines, legacy[i])
+			if limit > 1 then
+				line.crafted, line.enchant = nil, true
+				table.insert(item.enchantModLines, legacyStart, line)
+			end
+		end
+		local index = limit == 1 and indices[1] or #item.enchantModLines + 1
+		local tag = usesInstilledEnchants() and "enchant" or "crafted"
+		item.enchantModLines[index] = { [tag] = true, line = "Allocates " .. node.dn }
 		item:BuildAndParseRaw()
+	end
+	local runes = support.list(spec, "runes", true)
+	if runes then
+		applyRunes(item, runes)
+	end
+	return item
+end
+
+--- Both a proposed equip and an actual equip require an explicit choice for a diagnostic default.
+function M.createForEquip(spec)
+	local item = M.create(spec)
+	local selected = item.variantList and item.variantList[item.variant]
+	if type(spec.unique) == "string" and not support.optional(spec, "variant", "string")
+		and selected and selected:match("%(QoL Test Variant%)$") then
+		support.fail("invalid_argument", "Choose an explicit variant for " .. item.title .. "; its catalogue default is a test variant", { requiresVariant = true })
 	end
 	return item
 end
@@ -257,37 +461,64 @@ function M.mutations(item)
 	return mutations
 end
 
-function M.choices(item)
-	local slots, alts = M.altVariants(item)
+local function groupOptions(item)
 	local groups = support.object()
 	for id in pairs(item.variantGroups or { }) do
 		groups[tostring(id)] = support.array(item:GetVariantGroupOptions(id, false))
 	end
+	return groups
+end
+
+function M.choices(item)
+	local slots, alts = M.altVariants(item)
 	return { variants = support.array({ unpack(item.variantList or { }) }), altSlots = slots,
 		variant = item.variantList and item.variantList[item.variant] or nil, altVariants = alts,
-		groups = groups, physical = M.physicalJewel(item) or false,
+		groups = groupOptions(item), physical = M.physicalJewel(item) or false,
 		legacy = item.source == "No longer obtainable" or nil }
+end
+
+--- Picker data belongs to one requested item. Group option IDs index its native variants, starting at one.
+function M.addEditDetails(item, description)
+	description.raw = M.raw(item)
+	if item.rarity ~= "UNIQUE" and item.rarity ~= "RELIC" then return end
+	description.choices = { groups = groupOptions(item) }
+	description.variantGroups = support.object()
+	for id in pairs(item.variantGroups or { }) do
+		description.variantGroups[tostring(id)] = item.variantGroupSelections[id]
+	end
+	description.variants = description.variants or support.array()
+	description.enchantModifiers = description.enchantModifiers or support.array()
+	local imported = importedJewelChoices(item)
+	if imported then
+		description.variants, description.variant = imported.names, imported.rows[1].name
+		description.altVariantSlots = #imported.rows - 1
+		for i = 2, #imported.rows do description.altVariants[i - 1] = imported.rows[i].name end
+	end
+end
+
+local function modifierTexts(item, modLines)
+	local lines = support.array()
+	for index, modLine in ipairs(selectedLines(item, modLines)) do
+		lines[index] = modLine.line
+	end
+	return lines
 end
 
 --- The modifier lines of the item's selected variant as the game words them, ranges included.
 ---@return table implicits
 ---@return table explicits
 function M.modLines(item)
-	local function collect(modLines)
-		local lines = support.array()
-		for index, modLine in ipairs(selectedLines(item, modLines)) do
-			lines[index] = modLine.line
-		end
-		return lines
-	end
-	return collect(item.implicitModLines), collect(item.explicitModLines)
+	return modifierTexts(item, item.implicitModLines), modifierTexts(item, item.explicitModLines)
 end
+
+-- PoB2에서는 scourge/crucibleModLines가 nil이고 runeModLines가 존재하므로 필드명 목록으로 안전 순회한다.
+local MOD_LINE_FIELDS = { "runeModLines", "enchantModLines", "scourgeModLines", "implicitModLines", "explicitModLines", "crucibleModLines" }
 
 --- Lines of the item that contribute nothing because PoB could not (fully) parse them.
 function M.unsupportedLines(item)
 	local lines = support.array()
-	for _, modLines in ipairs({ item.enchantModLines, item.scourgeModLines, item.implicitModLines, item.explicitModLines, item.crucibleModLines }) do
-		for _, modLine in ipairs(modLines or { }) do
+	for _, field in ipairs(MOD_LINE_FIELDS) do
+		for _, modLine in ipairs(item[field] or { }) do
 			if modLine.extra and item:CheckModLineVariant(modLine) then
 				lines[#lines + 1] = modLine.line
 			end
@@ -441,10 +672,10 @@ local flaskApplicationMods = {
 
 local function flaskApplicationLines(item)
 	local lines = support.array()
-	for _, group in ipairs({ item.enchantModLines, item.scourgeModLines, item.implicitModLines, item.explicitModLines, item.crucibleModLines }) do
-		for _, line in ipairs(group) do
+	for _, field in ipairs(MOD_LINE_FIELDS) do
+		for _, line in ipairs(item[field] or { }) do
 			if not line.extra and not line.disabled and item:CheckModLineVariant(line) then
-				for _, mod in ipairs(line.modList) do
+				for _, mod in ipairs(line.modList or { }) do
 					local effect = mod.name == "ExtraLinkEffect" and mod.value.mod or mod
 					if flaskApplicationMods[effect.name] and effect.value ~= 0 then
 						lines[#lines + 1] = line.line
@@ -477,8 +708,72 @@ local function preventsChaosBypass(item)
 	end
 end
 
+local function armourValue(item, stat)
+	local value
+	if item.GetArmourDataValue then
+		value = item:GetArmourDataValue(stat, build.characterLevel)
+	else
+		value = item.armourData[stat]
+	end
+	return value and value > 0 and value or nil
+end
+
+local function tooltipProperties(item, slotNum)
+	-- ItemsTab:AddItemTooltip uses the calculated values for the current slot and character level.
+	local base = item.base
+	local properties
+	if base.weapon then
+		local weapon = item.weaponData[slotNum]
+		properties = {
+			physicalMin = weapon.PhysicalMin, physicalMax = weapon.PhysicalMax,
+			fireMin = weapon.FireMin, fireMax = weapon.FireMax,
+			coldMin = weapon.ColdMin, coldMax = weapon.ColdMax,
+			lightningMin = weapon.LightningMin, lightningMax = weapon.LightningMax,
+			chaosMin = weapon.ChaosMin, chaosMax = weapon.ChaosMax,
+			critChance = weapon.CritChance, attackRate = weapon.AttackRate,
+			-- The native tooltip displays melee range in metres and hides ranged weapons' sentinel.
+			weaponRange = weapon.range and weapon.range < 120 and weapon.range / 10 or nil,
+			reloadTime = weapon.ReloadTime,
+		}
+	elseif base.armour then
+		properties = {
+			armour = armourValue(item, "Armour"),
+			evasion = armourValue(item, "Evasion"),
+			energyShield = armourValue(item, "EnergyShield"),
+			ward = armourValue(item, "Ward"),
+			blockChance = item.armourData.BlockChance,
+		}
+	elseif base.flask or base.charm then
+		local consumable = base.flask and item.flaskData or item.charmData
+		properties = {
+			lifeTotal = consumable.lifeTotal, manaTotal = consumable.manaTotal,
+			duration = consumable.duration,
+			chargesUsed = consumable.chargesUsed, chargesMax = consumable.chargesMax,
+		}
+	end
+	if not properties then return end
+	for key, value in pairs(properties) do
+		if value ~= value or math.abs(value) == math.huge then
+			properties[key] = nil
+		end
+	end
+	return next(properties) and support.object(properties) or nil
+end
+
+local function tooltipInfluences(item)
+	local influences = support.array()
+	if itemLib.influenceInfo then
+		for _, influence in ipairs(itemLib.influenceInfo.all) do
+			if item[influence.key] then
+				influences[#influences + 1] = influence.display
+			end
+		end
+	end
+	return #influences > 0 and influences or nil
+end
+
 --- 아이템의 현재 변형에서 실제로 적용되는 정보를 반환한다.
-function M.describe(item)
+function M.describe(item, slotNum)
 	local altSlots, altVariants = M.altVariants(item)
 	local requirements = item.requirements or { }
 	local anoints, _, editable = anointState(item)
@@ -491,7 +786,11 @@ function M.describe(item)
 	end
 	local variants
 	local sockets, links, groups = 0, 0, { }
+	local tooltipSockets = slotNum and support.array()
 	for _, socket in ipairs(item.sockets or { }) do
+		if tooltipSockets and socket.color and socket.color:match("^[RGBWA]$") then
+			tooltipSockets[#tooltipSockets + 1] = { color = socket.color, group = socket.group }
+		end
 		if socket.color == "R" or socket.color == "G" or socket.color == "B" or socket.color == "W" then
 			sockets = sockets + 1
 			groups[socket.group] = (groups[socket.group] or 0) + 1
@@ -506,7 +805,7 @@ function M.describe(item)
 			variants[index] = name
 		end
 	end
-	return support.object({
+	local description = support.object({
 		id = item.id,
 		name = item.name,
 		title = item.title,
@@ -518,6 +817,8 @@ function M.describe(item)
 		anointable = item.type == "Amulet" and editable or nil,
 		gemSockets = sockets,
 		largestLink = links,
+		runeSockets = item.itemSocketCount and item.itemSocketCount > 0 and item.itemSocketCount or nil,
+		runes = (item.runes and #item.runes > 0) and support.array({ unpack(item.runes) }) or nil,
 		utilityFlask = item.base.utility_flask or nil,
 		socketLinks = socketLinks,
 		preventsChaosBypass = preventsChaosBypass(item),
@@ -540,6 +841,24 @@ function M.describe(item)
 			int = requirements.intMod or requirements.int,
 		}),
 	})
+	if slotNum then
+		description.implicits, description.explicits = M.modLines(item)
+		if item.runeModLines and #item.runeModLines > 0 then
+			description.runeModifiers = modifierTexts(item, item.runeModLines)
+		end
+		if item.enchantModLines and #item.enchantModLines > 0 then
+			description.enchantModifiers = modifierTexts(item, item.enchantModLines)
+		end
+		description.quality = item.quality
+		description.itemLevel = item.itemLevel
+		description.corrupted = item.corrupted
+		description.mirrored = item.mirrored
+		description.synthesised = item.synthesised
+		description.influences = tooltipInfluences(item)
+		description.sockets = #tooltipSockets > 0 and tooltipSockets or nil
+		description.properties = tooltipProperties(item, slotNum)
+	end
+	return description
 end
 
 return M

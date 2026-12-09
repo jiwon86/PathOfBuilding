@@ -1,0 +1,2215 @@
+// 인게임 Path of Exile 1 & 2 원본 규격을 따르는 패시브/아이템 툴팁 컴포넌트 (KOR 공식 번역 · 임시 번역 · 원문 보기 지원)
+
+import React, { useEffect, useMemo, useState } from "react";
+import { Languages, Loader2 } from "lucide-react";
+import { useGameI18n } from "../gameI18n";
+import { useI18n } from "../i18n";
+import type {
+  GameId,
+  GemSocketColor,
+  GemTooltipData,
+  GemTooltipProperties,
+  ItemSocketEntry,
+  ItemSummary,
+  NodeDeltaResponse,
+  NodeStatDelta,
+  TreeLayoutNode,
+} from "../types";
+import { PoeKeywordText } from "./PoeKeywords";
+import { slotPlaceholderUrl } from "./SlotSilhouette";
+
+export const PoeDivider: React.FC<{ tone?: string }> = ({ tone = "gold" }) => (
+  <div className={`poe-tt-divider tone-${tone}`} aria-hidden="true">
+    <span className="poe-tt-divider-pip" />
+  </div>
+);
+
+function passiveThemeClass(node: TreeLayoutNode): string {
+  if (node.ascendancy) return "ascendancy";
+  if (node.type === "Keystone") return "keystone";
+  if (node.type === "Notable") return "notable";
+  if (node.type === "Mastery") return "mastery";
+  if (node.type === "Socket" || node.containsJewelSocket) return "socket";
+  return "normal";
+}
+
+function passiveTypeLabel(
+  node: TreeLayoutNode,
+  isKo: boolean,
+  showOriginal: boolean,
+  translatedAsc?: string,
+): string {
+  const ko = isKo && !showOriginal;
+  if (node.ascendancy) {
+    const ascLabel = ko && translatedAsc ? translatedAsc : node.ascendancy;
+    if (!ko) return `${ascLabel} · ${node.type}`;
+    const typeKo =
+      node.type === "Keystone"
+        ? "핵심"
+        : node.type === "Notable"
+          ? "주요"
+          : node.type === "AscendClassStart"
+            ? "전직 시작"
+            : "소형";
+    return `${ascLabel} · ${typeKo}`;
+  }
+  if (node.type === "Keystone") return ko ? "핵심 패시브" : "Keystone Passive";
+  if (node.type === "Notable") return ko ? "주요 패시브" : "Notable Passive";
+  if (node.type === "Mastery") return ko ? "숙련" : "Mastery";
+  if (node.type === "Socket" || node.containsJewelSocket) return ko ? "주얼 소켓" : "Jewel Socket";
+  return ko ? "패시브 스킬" : "Passive Skill";
+}
+
+// PoE 원본 스탯 문자열의 내부 줄바꿈을 분리하고 괄호 안내문(리마인더)을 구분
+function parseRawStatLines(stats: string[]): Array<{ text: string; isReminder: boolean }> {
+  const out: Array<{ text: string; isReminder: boolean }> = [];
+  for (const raw of stats) {
+    for (const part of raw.split(/\r?\n/)) {
+      const text = part.trim();
+      if (!text) continue;
+      const isReminder = text.startsWith("(") && text.endsWith(")") && text.length > 10;
+      out.push({ text, isReminder });
+    }
+  }
+  return out;
+}
+
+// 패시브 노드 호버 변화량(Node Power / Stat Diff) 한국어 라벨 및 포맷 유틸
+const NODE_DELTA_LABELS_KO: Record<string, string> = {
+  FullDPS: "전체 DPS",
+  CombinedDPS: "주력 스킬 DPS",
+  "Minion.CombinedDPS": "소환수 DPS",
+  TotalEHP: "EHP (유효체력)",
+  Life: "생명력",
+  EnergyShield: "에너지 보호막",
+  Mana: "마나",
+  Spirit: "정신력",
+  FireResist: "화염 저항",
+  ColdResist: "냉기 저항",
+  LightningResist: "번개 저항",
+  ChaosResist: "카오스 저항",
+  PhysicalMaximumHitTaken: "물리 Max Hit",
+  ElementalMaximumHitTaken: "원소 Max Hit",
+  ChaosMaximumHitTaken: "카오스 Max Hit",
+  Armour: "방어도",
+  Evasion: "회피",
+  BlockChance: "막기 확률",
+  SpellBlockChance: "주문 막기",
+  CritChance: "치명타 확률",
+  Speed: "공격·시전 속도",
+  ManaRegenRecovery: "마나 회복/초",
+  LifeRegenRecovery: "생명력 재생/초",
+  EnergyShieldRegenRecovery: "ES 재생/초",
+  LifeLeechGainRate: "생명력 흡수/초",
+  ManaLeechGainRate: "마나 흡수/초",
+  EnergyShieldLeechGainRate: "ES 흡수/초",
+  StunThreshold: "기절 한계치",
+  AilmentThreshold: "상태 이상 한계치",
+  DeflectionRating: "튕겨내기 평점",
+  EffectiveMovementSpeedMod: "이동 속도",
+  HitChance: "명중률",
+  "MainHand.Accuracy": "주 무기 명중",
+  "OffHand.Accuracy": "보조 무기 명중",
+  Accuracy: "명중",
+  SurroundedRadiusMetres: "포위 반경",
+  SurroundedRadius: "포위 반경",
+  PresenceRadiusMetres: "존재감 반경",
+  PresenceRadius: "존재감 반경",
+  EnergyShieldRecharge: "ES 재충전/초",
+  EnergyShieldRechargeDelay: "ES 재충전 지연",
+  LifeRecoup: "생명력 회복 전환",
+  ManaRecoup: "마나 회복 전환",
+  EnergyShieldRecoup: "ES 회복 전환",
+  Str: "힘",
+  Dex: "민첩",
+  Int: "지능",
+};
+
+// 수치가 낮아질수록 이득인 스탯 (예: ES 재충전 시작 지연 시간)
+const LOWER_IS_BETTER_DELTA_KEYS = new Set<string>(["EnergyShieldRechargeDelay"]);
+
+function formatDeltaValue(row: NodeStatDelta): string {
+  const sign = row.delta > 0 ? "+" : "";
+  const abs = Math.abs(row.delta);
+  const unit = row.unit ?? "flat";
+  let numStr: string;
+  if (unit === "pct") {
+    numStr = `${sign}${Number.isInteger(row.delta) ? row.delta : row.delta.toFixed(1)}%`;
+  } else if (unit === "mult" || (row.key === "EffectiveMovementSpeedMod" && unit !== "pct")) {
+    const pctPts = row.delta * 100;
+    const rounded = Math.abs(pctPts - Math.round(pctPts)) < 0.05 ? Math.round(pctPts) : Number(pctPts.toFixed(1));
+    numStr = `${sign}${rounded}%`;
+  } else if (unit === "metres" || row.key === "SurroundedRadiusMetres" || row.key === "PresenceRadiusMetres") {
+    numStr = `${sign}${row.delta.toFixed(1)}m`;
+  } else if (unit === "rate") {
+    numStr = `${sign}${abs >= 10 ? row.delta.toFixed(1) : row.delta.toFixed(2)}/s`;
+  } else if (unit === "sec" || row.key === "EnergyShieldRechargeDelay") {
+    numStr = `${sign}${abs >= 10 ? row.delta.toFixed(1) : row.delta.toFixed(2)}s`;
+  } else if (abs >= 1_000_000) {
+    numStr = `${sign}${(row.delta / 1_000_000).toFixed(2)}M`;
+  } else if (abs >= 100) {
+    numStr = `${sign}${Math.round(row.delta).toLocaleString()}`;
+  } else if (Number.isInteger(row.delta)) {
+    numStr = `${sign}${row.delta}`;
+  } else {
+    numStr = `${sign}${row.delta.toFixed(1)}`;
+  }
+  if (
+    row.pct !== null &&
+    row.pct !== undefined &&
+    Number.isFinite(row.pct) &&
+    Math.abs(row.pct) >= 0.05
+  ) {
+    const pSign = row.pct > 0 ? "+" : "";
+    return `${numStr} (${pSign}${row.pct.toFixed(1)}%)`;
+  }
+  return numStr;
+}
+
+interface PassiveTooltipProps {
+  game: GameId;
+  node: TreeLayoutNode;
+  statusText: string;
+  statusKind: "added" | "refunded" | "allocated" | "unallocated";
+  nodeDelta?: NodeDeltaResponse | null;
+  deltaLoading?: boolean;
+  style?: React.CSSProperties;
+  onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
+  onMouseLeave?: React.MouseEventHandler<HTMLDivElement>;
+}
+
+export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltipProps>(
+  (
+    { game, node, statusText, statusKind, nodeDelta, deltaLoading, style, onMouseEnter, onMouseLeave },
+    ref,
+  ) => {
+    const { isKo } = useI18n();
+    const { translateNode, requestTempTranslate } = useGameI18n();
+    const [showOriginal, setShowOriginal] = useState(false);
+    const [mtBusy, setMtBusy] = useState(false);
+    const [mtErr, setMtErr] = useState<string | null>(null);
+
+    // 노드가 바뀌면 원문 토글·오류 상태 초기화
+    useEffect(() => {
+      setShowOriginal(false);
+      setMtErr(null);
+      setMtBusy(false);
+    }, [node.id, game]);
+
+    const theme = passiveThemeClass(node);
+    const tr = translateNode(game, node);
+    const rawLines = parseRawStatLines(node.stats);
+    const displayName = !isKo || showOriginal ? node.name || `Node #${node.id}` : tr.name.text;
+    const displayStats = !isKo || showOriginal
+      ? rawLines.map((l) => ({ ...l, original: l.text, origin: "en" as const }))
+      : tr.stats;
+
+    const handleTempTranslate = async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (mtBusy || tr.untranslatedTexts.length === 0) return;
+      setMtBusy(true);
+      setMtErr(null);
+      const res = await requestTempTranslate(game, tr.untranslatedTexts);
+      setMtBusy(false);
+      if (!res.ok) {
+        setMtErr(res.error || "임시 번역 실패");
+      }
+    };
+
+    return (
+      <div
+        ref={ref}
+        className={`poe-tooltip poe-tt-${theme}`}
+        style={style}
+        role="tooltip"
+        onMouseEnter={onMouseEnter}
+        onMouseLeave={onMouseLeave}
+      >
+        <div className="poe-tt-header">
+          <span className="poe-tt-cap poe-tt-cap-l" aria-hidden="true" />
+          <div className="poe-tt-title-block">
+            <div className="poe-tt-title">
+              {displayName}
+              {isKo && !showOriginal && tr.name.origin === "mt" && (
+                <span className="poe-tt-mt-tag" title="임시 기계 번역">
+                  임시
+                </span>
+              )}
+            </div>
+            <div className="poe-tt-subtitle">
+              {passiveTypeLabel(node, isKo, showOriginal, tr.ascendancy?.text)}
+            </div>
+          </div>
+          <span className="poe-tt-cap poe-tt-cap-r" aria-hidden="true" />
+        </div>
+
+        <div className="poe-tt-body">
+          {displayStats.length > 0 ? (
+            <div className="poe-tt-mods">
+              {displayStats.map((line, i) => (
+                <div key={i} className={line.isReminder ? "poe-tt-reminder" : "poe-tt-mod"}>
+                  <PoeKeywordText
+                    game={game}
+                    text={line.text}
+                    useKo={isKo && !showOriginal}
+                    sourceEn={line.original}
+                  />
+                  {isKo && !showOriginal && line.origin === "mt" && (
+                    <span className="poe-tt-mt-tag" title="임시 기계 번역">
+                      임시
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="poe-tt-reminder">
+              {isKo && !showOriginal ? "직접 스탯 없음" : "No direct stat modifiers"}
+            </div>
+          )}
+
+          {/* PoB 실시간 할당·해제 시 + / - 스탯 변화량 (데스크톱 PoB Node Power 스타일) */}
+          {(deltaLoading || nodeDelta) && (
+            <>
+              <PoeDivider tone={theme} />
+              <div className="poe-tt-delta-section">
+                {deltaLoading && !nodeDelta ? (
+                  <div className="poe-tt-delta-loading">
+                    <Loader2 size={11} className="spin" />
+                    <span>{isKo ? "할당·해제 변화량 계산 중..." : "Calculating stat impact..."}</span>
+                  </div>
+                ) : nodeDelta && !nodeDelta.reachable ? (
+                  <div className="poe-tt-delta-empty">
+                    {nodeDelta.reason ||
+                      (nodeDelta.action === "deallocate"
+                        ? isKo
+                          ? "해제할 수 없는 노드입니다."
+                          : "Cannot deallocate this node."
+                        : isKo
+                          ? "현재 트리에서 도달할 수 없는 노드입니다."
+                          : "Not reachable from current tree.")}
+                  </div>
+                ) : nodeDelta ? (
+                  <>
+                    <div className="poe-tt-delta-head">
+                      <span
+                        className={`poe-tt-delta-action ${nodeDelta.action === "deallocate" ? "is-dealloc" : "is-alloc"}`}
+                      >
+                        {nodeDelta.action === "deallocate"
+                          ? isKo
+                            ? "해제 시 변화"
+                            : "Removing this node"
+                          : isKo
+                            ? "할당 시 변화"
+                            : "Allocating this node"}
+                      </span>
+                      <span className="poe-tt-delta-pts">
+                        {nodeDelta.action === "deallocate"
+                          ? nodeDelta.points > 1
+                            ? isKo
+                              ? `연쇄 ${nodeDelta.points} pt 회수`
+                              : `Refunds ${nodeDelta.points} pts`
+                            : isKo
+                              ? "1 pt 회수"
+                              : "Refunds 1 pt"
+                          : nodeDelta.points > 1
+                            ? isKo
+                              ? `경로 포함 ${nodeDelta.points} pt`
+                              : `${nodeDelta.points} pts (incl. path)`
+                            : isKo
+                              ? "1 pt"
+                              : "1 pt"}
+                      </span>
+                    </div>
+
+                    {nodeDelta.deltas.length > 0 ? (
+                      <div className="poe-tt-delta-list">
+                        {nodeDelta.deltas.slice(0, 12).map((row) => {
+                          const invert = LOWER_IS_BETTER_DELTA_KEYS.has(row.key);
+                          const isGood = invert ? row.delta < 0 : row.delta > 0;
+                          const isBad = invert ? row.delta > 0 : row.delta < 0;
+                          const label = isKo
+                            ? NODE_DELTA_LABELS_KO[row.key] ?? row.label
+                            : row.label;
+                          return (
+                            <div key={row.key} className="poe-tt-delta-row">
+                              <span className="poe-tt-delta-label">{label}</span>
+                              <span
+                                className={`poe-tt-delta-val ${isGood ? "is-pos" : isBad ? "is-neg" : ""}`}
+                              >
+                                {formatDeltaValue(row)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="poe-tt-delta-empty">
+                        {isKo
+                          ? "현재 전투 설정 기준 직접 수치 변화 없음"
+                          : "No direct stat change under current config"}
+                      </div>
+                    )}
+
+                    {nodeDelta.inactiveLines && nodeDelta.inactiveLines.length > 0 && (
+                      <div
+                        className="poe-tt-delta-inactive"
+                        title={nodeDelta.inactiveLines.join("\n")}
+                      >
+                        {isKo
+                          ? `ⓘ 현재 전투 조건에서 비활성 효과 ${nodeDelta.inactiveLines.length}줄`
+                          : `ⓘ ${nodeDelta.inactiveLines.length} line(s) inactive under current combat config`}
+                      </div>
+                    )}
+
+                    {nodeDelta.unmodelledLines && nodeDelta.unmodelledLines.length > 0 && (
+                      <div
+                        className="poe-tt-delta-warn"
+                        title={nodeDelta.unmodelledLines.join("\n")}
+                      >
+                        {isKo
+                          ? `⚠ PoB 미계산 효과 ${nodeDelta.unmodelledLines.length}줄 포함`
+                          : `⚠ Includes ${nodeDelta.unmodelledLines.length} unmodelled line(s)`}
+                      </div>
+                    )}
+                  </>
+                ) : null}
+              </div>
+            </>
+          )}
+
+          <PoeDivider tone={theme} />
+
+          <div className={`poe-tt-status status-${statusKind}`}>{statusText}</div>
+
+          {/* KOR 모드 툴팁 액션 바: 원문 보기 / 미번역 시 임시 번역 */}
+          {isKo && (
+            <div className="poe-tt-actions">
+              <button
+                type="button"
+                className={`poe-tt-btn ${showOriginal ? "is-active" : ""}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowOriginal((v) => !v);
+                }}
+              >
+                {showOriginal ? "번역 보기" : "원문 보기"}
+              </button>
+              {!showOriginal && tr.hasUntranslated && (
+                <button
+                  type="button"
+                  className="poe-tt-btn poe-tt-btn-mt"
+                  disabled={mtBusy}
+                  onClick={(e) => void handleTempTranslate(e)}
+                >
+                  {mtBusy ? (
+                    <>
+                      <Loader2 size={10} className="spin" /> 번역 중...
+                    </>
+                  ) : (
+                    <>
+                      <Languages size={10} /> 임시 번역
+                    </>
+                  )}
+                </button>
+              )}
+              {!showOriginal && !tr.hasUntranslated && tr.hasMt && (
+                <span className="poe-tt-origin-note">일부 임시 번역</span>
+              )}
+            </div>
+          )}
+          {mtErr && <div className="poe-tt-mt-err">{mtErr}</div>}
+        </div>
+      </div>
+    );
+  },
+);
+PoePassiveTooltip.displayName = "PoePassiveTooltip";
+
+function classifyItemMod(line: string): string {
+  const lower = line.toLowerCase();
+  if (lower.includes("(crafted)") || lower.includes("{crafted}")) return "mod-crafted";
+  if (lower.includes("(fractured)") || lower.includes("{fractured}")) return "mod-fractured";
+  if (lower.includes("(enchant)") || lower.includes("{enchant}")) return "mod-enchant";
+  if (lower.includes("(desecrated)") || lower.includes("(scourge)")) return "mod-corrupt";
+  return "";
+}
+
+function cleanPoBModTags(line: string): string {
+  return line.replace(/\{[^}]+\}/g, "").trim();
+}
+
+const ITEM_TYPE_KO: Record<string, string> = {
+  "Body Armour": "갑옷",
+  Helmet: "투구",
+  Gloves: "장갑",
+  Boots: "장화",
+  Shield: "방패",
+  Quiver: "화살통",
+  Focus: "집중구",
+  Buckler: "버클러",
+  Amulet: "목걸이",
+  Ring: "반지",
+  Belt: "허리띠",
+  Flask: "플라스크",
+  Charm: "참",
+  Jewel: "주얼",
+  Wand: "마법봉",
+  Staff: "지팡이",
+  Quarterstaff: "육척봉",
+  Bow: "활",
+  Crossbow: "석궁",
+  Claw: "클로",
+  Dagger: "단검",
+  Sceptre: "셉터",
+  "One Handed Sword": "한손 검",
+  "Two Handed Sword": "양손 검",
+  "One Handed Axe": "한손 도끼",
+  "Two Handed Axe": "양손 도끼",
+  "One Handed Mace": "한손 철퇴",
+  "Two Handed Mace": "양손 철퇴",
+  Spear: "창",
+  Flail: "도리깨",
+};
+
+const INFLUENCE_KO: Record<string, string> = {
+  Shaper: "쉐이퍼 아이템",
+  Elder: "엘더 아이템",
+  Crusader: "십자군 아이템",
+  Redeemer: "대속자 아이템",
+  Hunter: "사냥꾼 아이템",
+  Warlord: "전쟁군주 아이템",
+  "Searing Exarch": "작열의 총주교 아이템",
+  "Eater of Worlds": "세계 포식자 아이템",
+};
+
+function socketColorClass(color: string): string {
+  const c = color.toUpperCase();
+  if (c === "R") return "color-str";
+  if (c === "G") return "color-dex";
+  if (c === "B") return "color-int";
+  if (c === "A") return "color-abyss";
+  return "color-white";
+}
+
+function isEnchantLine(line: string): boolean {
+  const lower = line.toLowerCase();
+  return lower.includes("(enchant)") || lower.includes("{enchant}");
+}
+
+// PoE 인게임 2열 지그재그 소켓·링크 오버레이 (아이템 아트워크 위 직접 표기)
+const ArtSocketOverlay: React.FC<{ sockets: ItemSocketEntry[] }> = ({ sockets }) => {
+  const list = sockets.slice(0, 6);
+  if (list.length === 0) return null;
+
+  // 1~3소켓 단일열 vs 4~6소켓 2열 지그재그 (인게임 PoE 순번: 0-1 / 3-2 / 4-5)
+  const useTwoCol = list.length >= 4;
+  if (!useTwoCol) {
+    return (
+      <div className="poe-tt-art-sockets is-single-col" aria-hidden="true">
+        {list.map((sock, i) => {
+          const linkedPrev = i > 0 && list[i - 1].group === sock.group;
+          return (
+            <React.Fragment key={i}>
+              {i > 0 && (
+                <span
+                  className={linkedPrev ? "poe-art-link-v" : "poe-art-gap-v"}
+                />
+              )}
+              <span className={`poe-art-sock ${socketColorClass(sock.color)}`} />
+            </React.Fragment>
+          );
+        })}
+      </div>
+    );
+  }
+
+  // 2열 지그재그 셀 배치: 행 0=[0,1], 행 1=[3,2], 행 2=[4,5]
+  const coords: Array<{ row: number; col: number }> = [
+    { row: 0, col: 0 },
+    { row: 0, col: 1 },
+    { row: 1, col: 1 },
+    { row: 1, col: 0 },
+    { row: 2, col: 0 },
+    { row: 2, col: 1 },
+  ];
+  const rows = Math.ceil(list.length / 2);
+  const stepX = 24;
+  const stepY = 24;
+  const pad = 11;
+  const svgW = pad * 2 + stepX;
+  const svgH = pad * 2 + (rows - 1) * stepY;
+
+  return (
+    <div
+      className="poe-tt-art-sockets is-two-col"
+      style={{ width: svgW, height: svgH }}
+      aria-hidden="true"
+    >
+      <svg className="poe-art-links-svg" width={svgW} height={svgH} viewBox={`0 0 ${svgW} ${svgH}`}>
+        {list.map((sock, i) => {
+          if (i === 0 || list[i - 1].group !== sock.group) return null;
+          const a = coords[i - 1];
+          const b = coords[i];
+          return (
+            <line
+              key={`l-${i}`}
+              x1={pad + a.col * stepX}
+              y1={pad + a.row * stepY}
+              x2={pad + b.col * stepX}
+              y2={pad + b.row * stepY}
+              stroke="#d4b375"
+              strokeWidth="3.2"
+              strokeLinecap="round"
+            />
+          );
+        })}
+      </svg>
+      {list.map((sock, i) => {
+        const c = coords[i];
+        return (
+          <span
+            key={i}
+            className={`poe-art-sock is-abs ${socketColorClass(sock.color)}`}
+            style={{ left: pad + c.col * stepX, top: pad + c.row * stepY }}
+          />
+        );
+      })}
+    </div>
+  );
+};
+
+export interface PlayerRequirementContext {
+  level?: number;
+  str?: number;
+  dex?: number;
+  int?: number;
+}
+
+interface ItemTooltipProps {
+  game: GameId;
+  item?: ItemSummary;
+  slotName?: string;
+  name?: string;
+  baseName?: string;
+  rarity?: string;
+  runes?: string[];
+  implicits?: string[];
+  explicits?: string[];
+  enchantModifiers?: string[];
+  runeLabel?: string;
+  playerContext?: PlayerRequirementContext;
+  slotInactive?: boolean;
+  footerSlot?: React.ReactNode;
+  floating?: boolean;
+  hideArt?: boolean;
+  style?: React.CSSProperties;
+  onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
+  onMouseLeave?: React.MouseEventHandler<HTMLDivElement>;
+}
+
+export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>(
+  (
+    {
+      game,
+      item,
+      slotName,
+      name: propName,
+      baseName: propBaseName,
+      rarity: propRarity,
+      runes: propRunes,
+      implicits: propImplicits,
+      explicits: propExplicits,
+      enchantModifiers: propEnchantModifiers,
+      runeLabel = "Socketed Runes",
+      playerContext,
+      slotInactive = false,
+      footerSlot,
+      floating = false,
+      hideArt = false,
+      style,
+      onMouseEnter,
+      onMouseLeave,
+    },
+    ref,
+  ) => {
+    const { isKo } = useI18n();
+    const {
+      translateItemName,
+      translateNodeName,
+      translateStatLine,
+      requestTempTranslate,
+    } = useGameI18n();
+    const [showOriginal, setShowOriginal] = useState(false);
+    const [mtBusy, setMtBusy] = useState(false);
+    const [mtErr, setMtErr] = useState<string | null>(null);
+    const [artFailed, setArtFailed] = useState(false);
+    const [fallbackFailed, setFallbackFailed] = useState(false);
+
+    const name = propName ?? item?.title ?? item?.name ?? item?.baseName ?? "";
+    const baseName = propBaseName ?? item?.baseName;
+    const rarity = propRarity ?? item?.rarity ?? "NORMAL";
+    const runes = (propRunes ?? item?.runes ?? []).filter((r) => r && r !== "None");
+    const runeSockets = item?.runeSockets ?? 0;
+    const implicits = propImplicits ?? item?.implicits ?? [];
+    const explicits = propExplicits ?? item?.explicits ?? [];
+    const explicitEnchants = propEnchantModifiers ?? item?.enchantModifiers ?? [];
+    const unsupportedSet = useMemo(
+      () =>
+        new Set(
+          (item?.unsupportedLines ?? []).map((u) => cleanPoBModTags(u).trim().toLowerCase()),
+        ),
+      [item?.unsupportedLines],
+    );
+    const grantedPassives = item?.grantedPassives ?? [];
+    const props = item?.properties;
+    const reqs = item?.requirements;
+    const sockets: ItemSocketEntry[] = item?.sockets ?? [];
+    const influences = item?.influences ?? [];
+
+    const primaryArtUrl = item?.iconUrl || null;
+    const fallbackArtUrl = slotName ? slotPlaceholderUrl(game, slotName) : null;
+    const activeArtUrl = !hideArt
+      ? !artFailed && primaryArtUrl
+        ? primaryArtUrl
+        : !fallbackFailed && fallbackArtUrl
+          ? fallbackArtUrl
+          : null
+      : null;
+    const isFallbackArt = Boolean(activeArtUrl && activeArtUrl !== primaryArtUrl);
+
+    useEffect(() => {
+      setShowOriginal(false);
+      setMtErr(null);
+      setMtBusy(false);
+      setArtFailed(false);
+      setFallbackFailed(false);
+    }, [name, baseName, game, primaryArtUrl, fallbackArtUrl]);
+
+    const rar = rarity.toUpperCase();
+    const theme =
+      rar === "UNIQUE"
+        ? "unique"
+        : rar === "RELIC"
+          ? "relic"
+          : rar === "RARE"
+            ? "rare"
+            : rar === "MAGIC"
+              ? "magic"
+              : "item-normal";
+    const showBase = Boolean(baseName && baseName !== name && !name.includes(baseName));
+    const useKo = isKo && !showOriginal;
+
+    const trName = translateItemName(game, name);
+    const trBase = baseName ? translateItemName(game, baseName) : null;
+    const trRunes = runes.map((r) => translateItemName(game, r));
+
+    // 인챈트(과대망상 Allocates · 성유 · 축복)와 일반 고정 속성(임플리싯)을 PoE 인게임 규격대로 통합 구분
+    const seenEnchants = new Set<string>();
+    const rawEnchantStrings: string[] = [];
+    for (const line of [...explicitEnchants, ...implicits.filter(isEnchantLine)]) {
+      const norm = cleanPoBModTags(line).trim().toLowerCase();
+      if (!norm || seenEnchants.has(norm)) continue;
+      seenEnchants.add(norm);
+      rawEnchantStrings.push(line);
+    }
+    const isLineUnsupported = (raw: string) =>
+      unsupportedSet.has(cleanPoBModTags(raw).trim().toLowerCase());
+
+    const enchantLines = rawEnchantStrings.map((line) => ({
+      raw: line,
+      cls: "mod-enchant",
+      unsupported: isLineUnsupported(line),
+      tr: translateStatLine(game, line),
+    }));
+    const implicitLines = implicits
+      .filter((l) => !isEnchantLine(l))
+      .map((line) => ({
+        raw: line,
+        cls: classifyItemMod(line),
+        unsupported: isLineUnsupported(line),
+        tr: translateStatLine(game, line),
+      }));
+    const explicitLines = explicits.map((line) => ({
+      raw: line,
+      cls: classifyItemMod(line),
+      unsupported: isLineUnsupported(line),
+      tr: translateStatLine(game, line),
+    }));
+
+    const untranslated: string[] = [];
+    if (isKo) {
+      if (rar !== "RARE" && trName.origin === "en" && /[a-zA-Z]/.test(trName.original)) {
+        untranslated.push(trName.original);
+      }
+      if (trBase && trBase.origin === "en" && /[a-zA-Z]/.test(trBase.original)) {
+        untranslated.push(trBase.original);
+      }
+      for (const r of trRunes) {
+        if (r.origin === "en" && /[a-zA-Z]/.test(r.original)) untranslated.push(r.original);
+      }
+      for (const m of [...enchantLines, ...implicitLines, ...explicitLines]) {
+        if (m.tr.origin === "en" && /[a-zA-Z]/.test(m.tr.original)) {
+          untranslated.push(m.tr.original);
+        }
+      }
+    }
+    const uniqueUntranslated = Array.from(new Set(untranslated));
+    const hasMt =
+      trName.origin === "mt" ||
+      trBase?.origin === "mt" ||
+      trRunes.some((r) => r.origin === "mt") ||
+      enchantLines.some((m) => m.tr.origin === "mt") ||
+      implicitLines.some((m) => m.tr.origin === "mt") ||
+      explicitLines.some((m) => m.tr.origin === "mt");
+
+    const handleTempTranslate = async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (mtBusy || uniqueUntranslated.length === 0) return;
+      setMtBusy(true);
+      setMtErr(null);
+      const res = await requestTempTranslate(game, uniqueUntranslated);
+      setMtBusy(false);
+      if (!res.ok) setMtErr(res.error || "임시 번역 실패");
+    };
+
+    // PoE 인게임 속성 섹션 조립 (아이템 종류, 퀄리티, 방어력/무기피해/플라스크 수치)
+    const propLines: React.ReactNode[] = [];
+    if (item?.type) {
+      propLines.push(
+        <div key="type" className="poe-tt-prop-type">
+          {useKo ? ITEM_TYPE_KO[item.type] ?? item.type : item.type}
+        </div>,
+      );
+    }
+    if (item?.quality && item.quality > 0) {
+      propLines.push(
+        <div key="quality" className="poe-tt-prop-row">
+          <span className="k">{useKo ? "퀄리티:" : "Quality:"}</span>{" "}
+          <span className="v aug">+{item.quality}%</span>
+        </div>,
+      );
+    }
+    if (props) {
+      if (props.blockChance && props.blockChance > 0) {
+        propLines.push(
+          <div key="block" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "막기 확률:" : "Chance to Block:"}</span>{" "}
+            <span className="v">{Math.round(props.blockChance)}%</span>
+          </div>,
+        );
+      }
+      if (props.armour && props.armour > 0) {
+        propLines.push(
+          <div key="armour" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "방어도:" : "Armour:"}</span>{" "}
+            <span className="v aug">{Math.round(props.armour).toLocaleString()}</span>
+          </div>,
+        );
+      }
+      if (props.evasion && props.evasion > 0) {
+        propLines.push(
+          <div key="evasion" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "회피:" : "Evasion Rating:"}</span>{" "}
+            <span className="v aug">{Math.round(props.evasion).toLocaleString()}</span>
+          </div>,
+        );
+      }
+      if (props.energyShield && props.energyShield > 0) {
+        propLines.push(
+          <div key="es" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "에너지 보호막:" : "Energy Shield:"}</span>{" "}
+            <span className="v aug">{Math.round(props.energyShield).toLocaleString()}</span>
+          </div>,
+        );
+      }
+      if (props.ward && props.ward > 0) {
+        propLines.push(
+          <div key="ward" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "수호:" : "Ward:"}</span>{" "}
+            <span className="v aug">{Math.round(props.ward).toLocaleString()}</span>
+          </div>,
+        );
+      }
+      if ((props.physicalMax ?? 0) > 0) {
+        propLines.push(
+          <div key="phys" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "물리 피해:" : "Physical Damage:"}</span>{" "}
+            <span className="v aug">
+              {Math.round(props.physicalMin ?? 0)}–{Math.round(props.physicalMax ?? 0)}
+            </span>
+          </div>,
+        );
+      }
+      const eleRanges: React.ReactNode[] = [];
+      if ((props.fireMax ?? 0) > 0) {
+        eleRanges.push(
+          <span key="fire" className="v-fire">
+            {Math.round(props.fireMin ?? 0)}–{Math.round(props.fireMax ?? 0)}
+          </span>,
+        );
+      }
+      if ((props.coldMax ?? 0) > 0) {
+        eleRanges.push(
+          <span key="cold" className="v-cold">
+            {Math.round(props.coldMin ?? 0)}–{Math.round(props.coldMax ?? 0)}
+          </span>,
+        );
+      }
+      if ((props.lightningMax ?? 0) > 0) {
+        eleRanges.push(
+          <span key="light" className="v-light">
+            {Math.round(props.lightningMin ?? 0)}–{Math.round(props.lightningMax ?? 0)}
+          </span>,
+        );
+      }
+      if (eleRanges.length > 0) {
+        propLines.push(
+          <div key="ele" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "원소 피해:" : "Elemental Damage:"}</span>{" "}
+            {eleRanges.map((el, i) => (
+              <React.Fragment key={i}>
+                {i > 0 && <span className="k">, </span>}
+                {el}
+              </React.Fragment>
+            ))}
+          </div>,
+        );
+      }
+      if ((props.chaosMax ?? 0) > 0) {
+        propLines.push(
+          <div key="chaos" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "카오스 피해:" : "Chaos Damage:"}</span>{" "}
+            <span className="v-chaos">
+              {Math.round(props.chaosMin ?? 0)}–{Math.round(props.chaosMax ?? 0)}
+            </span>
+          </div>,
+        );
+      }
+      if (props.critChance && props.critChance > 0) {
+        propLines.push(
+          <div key="crit" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "치명타 확률:" : "Critical Strike Chance:"}</span>{" "}
+            <span className="v">{props.critChance.toFixed(2)}%</span>
+          </div>,
+        );
+      }
+      if (props.attackRate && props.attackRate > 0) {
+        propLines.push(
+          <div key="aps" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "초당 공격 횟수:" : "Attacks per Second:"}</span>{" "}
+            <span className="v">{props.attackRate.toFixed(2)}</span>
+          </div>,
+        );
+      }
+      if (props.weaponRange && props.weaponRange > 0) {
+        propLines.push(
+          <div key="wrange" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "무기 사거리:" : "Weapon Range:"}</span>{" "}
+            <span className="v">
+              {Number(props.weaponRange.toFixed(1))} {useKo ? "미터" : "metres"}
+            </span>
+          </div>,
+        );
+      }
+      if (props.reloadTime && props.reloadTime > 0) {
+        propLines.push(
+          <div key="reload" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "재장전 시간:" : "Reload Time:"}</span>{" "}
+            <span className="v">{props.reloadTime.toFixed(2)}s</span>
+          </div>,
+        );
+      }
+      if ((props.lifeTotal ?? 0) > 0) {
+        propLines.push(
+          <div key="flife" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "생명력 회복:" : "Recovers Life:"}</span>{" "}
+            <span className="v">{Math.round(props.lifeTotal ?? 0).toLocaleString()}</span>
+            {props.duration ? (
+              <span className="k">
+                {" "}
+                ({props.duration.toFixed(2)}
+                {useKo ? "초" : "s"})
+              </span>
+            ) : null}
+          </div>,
+        );
+      }
+      if ((props.manaTotal ?? 0) > 0) {
+        propLines.push(
+          <div key="fmana" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "마나 회복:" : "Recovers Mana:"}</span>{" "}
+            <span className="v">{Math.round(props.manaTotal ?? 0).toLocaleString()}</span>
+            {props.duration && !(props.lifeTotal ?? 0) ? (
+              <span className="k">
+                {" "}
+                ({props.duration.toFixed(2)}
+                {useKo ? "초" : "s"})
+              </span>
+            ) : null}
+          </div>,
+        );
+      }
+      if (props.duration && !(props.lifeTotal ?? 0) && !(props.manaTotal ?? 0)) {
+        propLines.push(
+          <div key="fdur" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "지속시간:" : "Lasts:"}</span>{" "}
+            <span className="v">
+              {props.duration.toFixed(2)} {useKo ? "초" : "Seconds"}
+            </span>
+          </div>,
+        );
+      }
+      if (props.chargesUsed && props.chargesMax) {
+        propLines.push(
+          <div key="fchg" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "충전 소모:" : "Charges:"}</span>{" "}
+            <span className="v">
+              {props.chargesUsed} / {props.chargesMax}
+            </span>
+          </div>,
+        );
+      }
+    }
+
+    // 요구 사항(레벨·힘·민첩·지능) — 캐릭터 미충족 시 PoE 원본 빨강 강조
+    const reqParts: React.ReactNode[] = [];
+    if (reqs?.level && reqs.level > 0) {
+      const short = playerContext?.level !== undefined && playerContext.level < reqs.level;
+      reqParts.push(
+        <span key="lvl">
+          {useKo ? "레벨" : "Level"}{" "}
+          <span className={short ? "v-req-short" : "v"}>{reqs.level}</span>
+        </span>,
+      );
+    }
+    if (reqs?.str && reqs.str > 0) {
+      const short = playerContext?.str !== undefined && playerContext.str < reqs.str;
+      reqParts.push(
+        <span key="str">
+          <span className={short ? "v-req-short" : "v"}>{reqs.str}</span>{" "}
+          {useKo ? "힘" : "Str"}
+        </span>,
+      );
+    }
+    if (reqs?.dex && reqs.dex > 0) {
+      const short = playerContext?.dex !== undefined && playerContext.dex < reqs.dex;
+      reqParts.push(
+        <span key="dex">
+          <span className={short ? "v-req-short" : "v"}>{reqs.dex}</span>{" "}
+          {useKo ? "민첩" : "Dex"}
+        </span>,
+      );
+    }
+    if (reqs?.int && reqs.int > 0) {
+      const short = playerContext?.int !== undefined && playerContext.int < reqs.int;
+      reqParts.push(
+        <span key="int">
+          <span className={short ? "v-req-short" : "v"}>{reqs.int}</span>{" "}
+          {useKo ? "지능" : "Int"}
+        </span>,
+      );
+    }
+
+    const hasPropsBlock = propLines.length > 0;
+    const hasMetaBlock = reqParts.length > 0 || Boolean(item?.itemLevel && item.itemLevel > 0);
+    // 아트워크 패널이 있을 때는 PoE1 소켓을 아트워크 위에 직접 표기하므로 본문에는 룬 목록만 표시
+    const showBodySockets = !activeArtUrl && sockets.length > 0;
+    const hasSocketsOrRunes = showBodySockets || runes.length > 0;
+    const hasStatusFlags = Boolean(
+      item?.corrupted || item?.mirrored || item?.synthesised || influences.length > 0,
+    );
+
+    const sections: React.ReactNode[] = [];
+    if (hasPropsBlock) {
+      sections.push(
+        <div key="props" className="poe-tt-props">
+          {propLines}
+        </div>,
+      );
+    }
+    if (hasMetaBlock) {
+      sections.push(
+        <div key="reqs" className="poe-tt-props">
+          {item?.itemLevel && item.itemLevel > 0 && (
+            <div className="poe-tt-prop-row">
+              <span className="k">{useKo ? "아이템 레벨:" : "Item Level:"}</span>{" "}
+              <span className="v">{item.itemLevel}</span>
+            </div>
+          )}
+          {reqParts.length > 0 && (
+            <div className="poe-tt-prop-row">
+              <span className="k">{useKo ? "요구 사항:" : "Requires"}</span>{" "}
+              {reqParts.map((part, idx) => (
+                <React.Fragment key={idx}>
+                  {idx > 0 && <span className="k">, </span>}
+                  {part}
+                </React.Fragment>
+              ))}
+            </div>
+          )}
+        </div>,
+      );
+    }
+    if (hasSocketsOrRunes) {
+      sections.push(
+        <div key="sockets" className="poe-tt-mods">
+          {showBodySockets && (
+            <div className="poe-tt-socket-strip" title={useKo ? "장착 소켓 및 링크" : "Sockets & Links"}>
+              {sockets.map((sock, i) => {
+                const linkedToPrev = i > 0 && sockets[i - 1].group === sock.group;
+                return (
+                  <React.Fragment key={i}>
+                    {i > 0 && (
+                      <span className={linkedToPrev ? "socket-link-bar" : "poe-tt-socket-gap"} />
+                    )}
+                    <span className={`socket-orb ${socketColorClass(sock.color)}`} />
+                  </React.Fragment>
+                );
+              })}
+            </div>
+          )}
+          {runes.length > 0 && (
+            <>
+              <div className="poe-tt-section-label">{runeLabel}</div>
+              {trRunes.map((r, idx) => (
+                <div key={idx} className="poe-tt-mod mod-rune">
+                  <PoeKeywordText
+                    game={game}
+                    text={useKo ? r.text : r.original}
+                    useKo={useKo}
+                    sourceEn={r.original}
+                  />
+                  {useKo && r.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+                </div>
+              ))}
+            </>
+          )}
+        </div>,
+      );
+    }
+    if (enchantLines.length > 0) {
+      sections.push(
+        <div key="enchants" className="poe-tt-mods">
+          {enchantLines.map((m, idx) => (
+            <div
+              key={idx}
+              className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : "mod-enchant"}`}
+            >
+              <PoeKeywordText
+                game={game}
+                text={useKo ? m.tr.text : cleanPoBModTags(m.raw)}
+                useKo={useKo}
+                sourceEn={cleanPoBModTags(m.raw)}
+              />
+              {m.unsupported && (
+                <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
+              )}
+              {useKo && m.tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+            </div>
+          ))}
+        </div>,
+      );
+    }
+    if (grantedPassives.length > 0 && !slotInactive) {
+      sections.push(
+        <div key="granted-passives" className="poe-tt-granted-box">
+          <div className="poe-tt-granted-head">
+            {useKo ? "직접 부여 패시브 효과 (실측 반영)" : "Granted Passive Effects (Active)"}
+          </div>
+          {grantedPassives.map((gp) => {
+            const koNode = translateNodeName(game, gp.name);
+            return (
+              <div key={gp.id} className="poe-tt-granted-item">
+                <div className="poe-tt-granted-name">
+                  {useKo ? koNode.text : gp.name}
+                  {useKo && koNode.text !== gp.name && (
+                    <span className="poe-tt-granted-en"> ({gp.name})</span>
+                  )}
+                </div>
+                {gp.stats.map((st, sIdx) => {
+                  const trSt = translateStatLine(game, st);
+                  return (
+                    <div key={sIdx} className="poe-tt-granted-stat">
+                      •{" "}
+                      <PoeKeywordText
+                        game={game}
+                        text={useKo ? trSt.text : cleanPoBModTags(st)}
+                        useKo={useKo}
+                        sourceEn={cleanPoBModTags(st)}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </div>,
+      );
+    }
+    if (implicitLines.length > 0) {
+      sections.push(
+        <div key="implicits" className="poe-tt-mods">
+          {implicitLines.map((m, idx) => (
+            <div
+              key={idx}
+              className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : m.cls}`}
+            >
+              <PoeKeywordText
+                game={game}
+                text={useKo ? m.tr.text : cleanPoBModTags(m.raw)}
+                useKo={useKo}
+                sourceEn={cleanPoBModTags(m.raw)}
+              />
+              {m.unsupported && (
+                <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
+              )}
+              {useKo && m.tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+            </div>
+          ))}
+        </div>,
+      );
+    }
+    if (explicitLines.length > 0) {
+      sections.push(
+        <div key="explicits" className="poe-tt-mods">
+          {explicitLines.map((m, idx) => (
+            <div
+              key={idx}
+              className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : m.cls}`}
+            >
+              <PoeKeywordText
+                game={game}
+                text={useKo ? m.tr.text : cleanPoBModTags(m.raw)}
+                useKo={useKo}
+                sourceEn={cleanPoBModTags(m.raw)}
+              />
+              {m.unsupported && (
+                <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
+              )}
+              {useKo && m.tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+            </div>
+          ))}
+        </div>,
+      );
+    } else if (!hasPropsBlock && !hasSocketsOrRunes && enchantLines.length === 0 && implicitLines.length === 0) {
+      sections.push(
+        <div key="empty-base" className="poe-tt-reminder">
+          {useKo ? "일반 베이스 아이템" : "Normal Base Item"}
+        </div>,
+      );
+    }
+    if (slotInactive) {
+      sections.push(
+        <div key="inactive-warn" className="poe-tt-inactive-warn">
+          {useKo
+            ? "패시브 트리에 주얼 소켓이 미할당 상태여서 능력치가 적용되지 않습니다."
+            : "Jewel socket is not allocated on the passive tree — modifiers are inactive."}
+        </div>,
+      );
+    }
+    if (hasStatusFlags) {
+      sections.push(
+        <div key="flags" className="poe-tt-flags">
+          {item?.corrupted && (
+            <div className="poe-tt-flag-corrupted">{useKo ? "타락" : "Corrupted"}</div>
+          )}
+          {item?.mirrored && (
+            <div className="poe-tt-flag-mirrored">{useKo ? "복제됨" : "Mirrored"}</div>
+          )}
+          {item?.synthesised && (
+            <div className="poe-tt-flag-synth">{useKo ? "결합됨" : "Synthesised"}</div>
+          )}
+          {influences.length > 0 && (
+            <div className="poe-tt-flag-influence">
+              {influences.map((inf) => (useKo ? INFLUENCE_KO[inf] ?? inf : `${inf} Item`)).join(" · ")}
+            </div>
+          )}
+        </div>,
+      );
+    }
+
+    return (
+      <div
+        ref={ref}
+        className={`poe-tooltip poe-tt-item poe-tt-${theme} ${activeArtUrl ? "has-item-art" : ""} ${item?.corrupted ? "is-corrupted" : ""} ${floating ? "is-floating" : ""}`}
+        style={style}
+        role={floating ? "tooltip" : undefined}
+        onMouseEnter={onMouseEnter}
+        onMouseLeave={onMouseLeave}
+      >
+        {/* 좌측 통합 아이템 아트워크 쇼케이스 (PoE 트레이드/인게임 소켓·룬 오버레이 결합) */}
+        {activeArtUrl && (
+          <div className={`poe-tt-art-pane poe-tt-art-${theme}`}>
+            <div className="poe-tt-art-frame">
+              <img
+                src={activeArtUrl}
+                alt={useKo ? trName.text : name}
+                className={`poe-tt-art-img ${isFallbackArt ? "is-fallback" : ""}`}
+                decoding="async"
+                draggable={false}
+                onError={() => {
+                  if (!isFallbackArt) setArtFailed(true);
+                  else setFallbackFailed(true);
+                }}
+              />
+              {sockets.length > 0 && <ArtSocketOverlay sockets={sockets} />}
+            </div>
+            {(runeSockets > 0 || runes.length > 0) && (
+              <div
+                className="poe-tt-art-runes"
+                title={
+                  useKo
+                    ? `룬 소켓 ${runes.length}/${Math.max(runeSockets, runes.length)}`
+                    : `Rune Sockets ${runes.length}/${Math.max(runeSockets, runes.length)}`
+                }
+              >
+                {Array.from({ length: Math.min(4, Math.max(runeSockets, runes.length)) }).map(
+                  (_, idx) => (
+                    <span
+                      key={idx}
+                      className={`poe-tt-art-rune-pip ${idx < runes.length ? "filled" : ""}`}
+                    />
+                  ),
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 우측 정통 PoE 아이템 헤더·능력치·모드 본문 */}
+        <div className="poe-tt-main-col">
+          <div className="poe-tt-header">
+            <span className="poe-tt-cap poe-tt-cap-l" aria-hidden="true" />
+            <div className="poe-tt-title-block">
+              <div className="poe-tt-title">
+                {useKo ? trName.text : name}
+                {useKo && trName.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+              </div>
+              {showBase && baseName && (
+                <div className="poe-tt-subtitle">
+                  {useKo && trBase ? trBase.text : baseName}
+                  {useKo && trBase?.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+                </div>
+              )}
+            </div>
+            <span className="poe-tt-cap poe-tt-cap-r" aria-hidden="true" />
+          </div>
+
+          <div className="poe-tt-body">
+            {sections.map((sec, idx) => (
+              <React.Fragment key={idx}>
+                {idx > 0 && <PoeDivider tone={theme} />}
+                {sec}
+              </React.Fragment>
+            ))}
+
+            {footerSlot && (
+              <>
+                <PoeDivider tone={theme} />
+                <div className="poe-tt-footer-slot">{footerSlot}</div>
+              </>
+            )}
+
+            {isKo && (
+              <>
+                <PoeDivider tone={theme} />
+                <div className="poe-tt-actions">
+                  <button
+                    type="button"
+                    className={`poe-tt-btn ${showOriginal ? "is-active" : ""}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowOriginal((v) => !v);
+                    }}
+                  >
+                    {showOriginal ? "번역 보기" : "원문 보기"}
+                  </button>
+                  {!showOriginal && uniqueUntranslated.length > 0 && (
+                    <button
+                      type="button"
+                      className="poe-tt-btn poe-tt-btn-mt"
+                      disabled={mtBusy}
+                      onClick={(e) => void handleTempTranslate(e)}
+                    >
+                      {mtBusy ? (
+                        <>
+                          <Loader2 size={10} className="spin" /> 번역 중...
+                        </>
+                      ) : (
+                        <>
+                          <Languages size={10} /> 임시 번역
+                        </>
+                      )}
+                    </button>
+                  )}
+                  {!showOriginal && uniqueUntranslated.length === 0 && hasMt && (
+                    <span className="poe-tt-origin-note">일부 임시 번역</span>
+                  )}
+                </div>
+                {mtErr && <div className="poe-tt-mt-err">{mtErr}</div>}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  },
+);
+PoeItemTooltip.displayName = "PoeItemTooltip";
+
+// =====================================================================
+// PoE 정통 스킬 젬 & 보조 젬 통합 아트워크 + 툴팁 (PoE1 / PoE2 공용)
+// =====================================================================
+
+const GEM_TAG_KO: Record<string, string> = {
+  Spell: "주문",
+  Attack: "공격",
+  Projectile: "투사체",
+  Fire: "화염",
+  Cold: "냉기",
+  Lightning: "번개",
+  Chaos: "카오스",
+  Physical: "물리",
+  Elemental: "원소",
+  AoE: "효과 범위",
+  "Area of Effect": "효과 범위",
+  Melee: "근접",
+  Strike: "타격",
+  Slam: "강타",
+  Bow: "활",
+  Crossbow: "석궁",
+  Spear: "창",
+  Quarterstaff: "육척봉",
+  Minion: "소환수",
+  Totem: "토템",
+  Trap: "덫",
+  Mine: "지뢰",
+  Brand: "낙인",
+  Curse: "저주",
+  Hex: "주술",
+  Mark: "징표",
+  Aura: "오라",
+  Herald: "전령",
+  Warcry: "함성",
+  Guard: "방어",
+  Travel: "이동",
+  Movement: "이동",
+  Blink: "점멸",
+  Channelling: "집중 유지",
+  Duration: "지속시간",
+  Trigger: "발동",
+  Meta: "메타",
+  Persistent: "지속",
+  Buff: "버프",
+  Support: "보조",
+  Vaal: "바알",
+  Golem: "골렘",
+  Nova: "폭발",
+  Orb: "보주",
+  Chaining: "연쇄",
+  Hazard: "위험 지대",
+  Payoff: "대가",
+  Shapeshift: "변신",
+  Bear: "곰",
+  Wolf: "늑대",
+  Primal: "원시",
+  Companion: "동료",
+  Lineage: "혈통",
+  Exceptional: "특출",
+  Critical: "치명타",
+  Link: "연결",
+  Banner: "깃발",
+  Stance: "태세",
+  Retaliation: "보복",
+  Awakened: "각성",
+  Arcane: "비전",
+  Blessing: "축복",
+  Ammunition: "탄약",
+  Grenade: "수류탄",
+  Fissure: "균열",
+  Command: "지휘",
+  Plant: "식물",
+  ColdDamage: "냉기",
+};
+
+const GEM_SOURCE_KO: Record<string, string> = {
+  Item: "아이템",
+  "Global Modifiers": "전역 속성",
+  Supports: "보조 젬",
+  Corruption: "타락",
+  "Socket Colour": "소켓 색상",
+};
+
+function translateTagStringKo(tagString: string): string {
+  return tagString
+    .split(",")
+    .map((part) => {
+      const trimmed = part.trim();
+      return GEM_TAG_KO[trimmed] ?? trimmed;
+    })
+    .join(", ");
+}
+
+function translateCostStringKo(raw: string): string {
+  return raw
+    .replace(/\bMana\b/g, "마나")
+    .replace(/\bLife\b/g, "생명력")
+    .replace(/\bSpirit\b/g, "정신력")
+    .replace(/\bRage\b/g, "격노")
+    .replace(/\bEnergy Shield\b/g, "에너지 보호막")
+    .replace(/\bSoul(s)?\b/g, "영혼");
+}
+
+function translateGemTypeKo(gemType: string | undefined, isSupport: boolean, isLineage: boolean): string {
+  if (isLineage) return "혈통 보조 젬";
+  if (isSupport) return "보조 젬";
+  if (!gemType) return "스킬 젬";
+  const lower = gemType.toLowerCase();
+  if (lower.includes("spirit")) return "정신력 젬";
+  if (lower.includes("meta")) return "메타 젬";
+  if (lower.includes("support")) return "보조 젬";
+  if (lower.includes("skill")) return "스킬 젬";
+  return gemType;
+}
+
+// 아트워크 미보유 부여 스킬용 보석 컷팅 SVG 폴백
+const GemCrystalFallback: React.FC<{ color: GemSocketColor; support?: boolean }> = ({
+  color,
+  support,
+}) => {
+  const palette: Record<GemSocketColor, [string, string, string]> = {
+    str: ["#ff9696", "#c82d2d", "#5a0e0e"],
+    dex: ["#9df5ab", "#26943f", "#0d3d19"],
+    int: ["#9ecbff", "#2c66c8", "#0e2452"],
+    white: ["#ffffff", "#c2bcb0", "#4b4740"],
+  };
+  const [hi, mid, lo] = palette[color] ?? palette.white;
+  return (
+    <svg className="poe-tt-gem-fallback-svg" viewBox="0 0 64 64" aria-hidden="true">
+      <defs>
+        <radialGradient id={`gem-g-${color}-${support ? "s" : "a"}`} cx="36%" cy="30%" r="68%">
+          <stop offset="0%" stopColor={hi} />
+          <stop offset="55%" stopColor={mid} />
+          <stop offset="100%" stopColor={lo} />
+        </radialGradient>
+      </defs>
+      {support ? (
+        <circle
+          cx="32"
+          cy="32"
+          r="22"
+          fill={`url(#gem-g-${color}-s)`}
+          stroke={hi}
+          strokeOpacity="0.65"
+          strokeWidth="2"
+        />
+      ) : (
+        <polygon
+          points="32,6 54,22 46,54 18,54 10,22"
+          fill={`url(#gem-g-${color}-a)`}
+          stroke={hi}
+          strokeOpacity="0.65"
+          strokeWidth="2"
+        />
+      )}
+      <polygon
+        points="32,14 43,25 38,44 26,44 21,25"
+        fill="#ffffff"
+        fillOpacity="0.16"
+      />
+    </svg>
+  );
+};
+
+interface GemTooltipProps {
+  game: GameId;
+  tooltip: GemTooltipData;
+  iconUrl?: string | null;
+  playerContext?: PlayerRequirementContext;
+  floating?: boolean;
+  loading?: boolean;
+  style?: React.CSSProperties;
+  onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
+  onMouseLeave?: React.MouseEventHandler<HTMLDivElement>;
+}
+
+export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
+  (
+    {
+      game,
+      tooltip,
+      iconUrl,
+      playerContext,
+      floating = false,
+      loading = false,
+      style,
+      onMouseEnter,
+      onMouseLeave,
+    },
+    ref,
+  ) => {
+    const { isKo } = useI18n();
+    const { translateGem, translateStatLine, requestTempTranslate } = useGameI18n();
+    const [showOriginal, setShowOriginal] = useState(false);
+    const [mtBusy, setMtBusy] = useState(false);
+    const [mtErr, setMtErr] = useState<string | null>(null);
+    const [imgFailed, setImgFailed] = useState(false);
+
+    useEffect(() => {
+      setShowOriginal(false);
+      setMtErr(null);
+      setMtBusy(false);
+      setImgFailed(false);
+    }, [tooltip.name, tooltip.level, tooltip.quality, iconUrl, game]);
+
+    const useKo = isKo && !showOriginal;
+    const color: GemSocketColor = tooltip.color ?? "white";
+    const isLineage = Boolean(tooltip.isLineage);
+    const isSupport = Boolean(tooltip.support);
+    const theme = isLineage ? "unique" : "gem";
+
+    const trName = translateGem(game, tooltip.name);
+    const gemTypeText = useKo
+      ? translateGemTypeKo(tooltip.gemType, isSupport, isLineage)
+      : tooltip.gemType || (isLineage ? "Lineage Support Gem" : isSupport ? "Support Gem" : "Skill Gem");
+
+    // 미번역 텍스트 수집 (원문 보기 / 임시 번역 버튼용)
+    const collectUntranslated = (): { untranslated: string[]; hasMt: boolean } => {
+      const missing: string[] = [];
+      let anyMt = false;
+      const track = (tr: { origin: string; original: string }) => {
+        if (tr.origin === "mt") anyMt = true;
+        if (tr.origin === "en" && /[a-zA-Z]/.test(tr.original)) missing.push(tr.original);
+      };
+      if (isKo) {
+        track(trName);
+        const inspectData = (data: GemTooltipData) => {
+          if (data.description) track(translateStatLine(game, data.description));
+          for (const set of data.statSets ?? []) {
+            if (set.label && set.label !== data.name) {
+              track(translateStatLine(game, set.label));
+            }
+            for (const s of set.stats ?? []) {
+              track(translateStatLine(game, s.text));
+            }
+          }
+          for (const q of data.qualityStats ?? []) {
+            track(translateStatLine(game, q.text));
+          }
+          if (data.secondary) inspectData(data.secondary);
+        };
+        inspectData(tooltip);
+      }
+      return { untranslated: Array.from(new Set(missing)), hasMt: anyMt };
+    };
+
+    const { untranslated: uniqueUntranslated, hasMt } = collectUntranslated();
+
+    const handleTempTranslate = async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (mtBusy || uniqueUntranslated.length === 0) return;
+      setMtBusy(true);
+      setMtErr(null);
+      const res = await requestTempTranslate(game, uniqueUntranslated);
+      setMtBusy(false);
+      if (!res.ok) setMtErr(res.error || "임시 번역 실패");
+    };
+
+    const renderPropertyRows = (
+      data: GemTooltipData,
+      propsObj: GemTooltipProperties | undefined,
+      includeLevelQuality: boolean,
+    ): React.ReactNode[] => {
+      const rows: React.ReactNode[] = [];
+      if (data.legacy) {
+        rows.push(
+          <div key="legacy" className="poe-tt-flag-corrupted">
+            {useKo ? "레거시 젬 (스탠다드 전용)" : "Legacy Gem"}
+          </div>,
+        );
+      }
+      if (data.tagString) {
+        rows.push(
+          <div key="tags" className="poe-tt-prop-type">
+            {useKo ? translateTagStringKo(data.tagString) : data.tagString}
+          </div>,
+        );
+      }
+      if (data.gemFamily && data.gemFamily.length > 0) {
+        rows.push(
+          <div key="fam" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "계통:" : "Category:"}</span>{" "}
+            <span className="v">{data.gemFamily.join(", ")}</span>
+          </div>,
+        );
+      }
+      if (data.tier && data.tier > 0 && !data.isLineage) {
+        rows.push(
+          <div key="tier" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "티어:" : "Tier:"}</span>{" "}
+            <span className="v">{data.tier}</span>
+          </div>,
+        );
+      }
+      if (includeLevelQuality && data.level !== undefined && !(game === "poe2" && data.support)) {
+        const effLvl = data.effectiveLevel ?? data.level;
+        const isBoosted = effLvl !== data.level;
+        const isMax = Boolean(data.maxLevel && data.level >= data.maxLevel);
+        rows.push(
+          <div key="lvl" className="poe-tt-prop-row">
+            <span className="k">{useKo ? "레벨:" : "Level:"}</span>{" "}
+            <span className={`v ${isBoosted ? "aug" : ""}`}>
+              {effLvl}
+              {!isBoosted && isMax ? (useKo ? " (최대)" : " (Max)") : ""}
+            </span>
+          </div>,
+        );
+        if (isBoosted && data.levelSources && data.levelSources.length > 0) {
+          rows.push(
+            <div key="lvl-src" className="poe-tt-prop-sub">
+              {useKo ? `젬 기본 ${data.level}` : `${data.level} from Gem`}
+              {data.levelSources.map((s, idx) => (
+                <span key={idx} className={s.delta > 0 ? "aug" : "neg"}>
+                  {" "}
+                  ({s.delta > 0 ? `+${s.delta}` : s.delta}{" "}
+                  {useKo ? GEM_SOURCE_KO[s.source] ?? s.source : s.source})
+                </span>
+              ))}
+            </div>,
+          );
+        }
+      }
+      if (propsObj) {
+        if (data.support) {
+          if (
+            propsObj.costMultiplier &&
+            propsObj.reservationMultiplier &&
+            propsObj.costMultiplier === propsObj.reservationMultiplier
+          ) {
+            rows.push(
+              <div key="cmul" className="poe-tt-prop-row">
+                <span className="k">
+                  {useKo ? "비용 및 점유 배율:" : "Cost & Reservation Multiplier:"}
+                </span>{" "}
+                <span className="v">{Math.round(propsObj.costMultiplier)}%</span>
+              </div>,
+            );
+          } else {
+            if (propsObj.costMultiplier) {
+              rows.push(
+                <div key="costm" className="poe-tt-prop-row">
+                  <span className="k">{useKo ? "비용 배율:" : "Cost Multiplier:"}</span>{" "}
+                  <span className="v">{Math.round(propsObj.costMultiplier)}%</span>
+                </div>,
+              );
+            }
+            if (propsObj.reservationMultiplier) {
+              rows.push(
+                <div key="resm" className="poe-tt-prop-row">
+                  <span className="k">{useKo ? "점유 배율:" : "Reservation Multiplier:"}</span>{" "}
+                  <span className="v">{Math.round(propsObj.reservationMultiplier)}%</span>
+                </div>,
+              );
+            }
+          }
+          if (propsObj.additionalReservation) {
+            rows.push(
+              <div key="addres" className="poe-tt-prop-row">
+                <span className="k">{useKo ? "추가 점유:" : "Additional Reservation:"}</span>{" "}
+                <span className="v">
+                  {Math.round(propsObj.additionalReservation)} {useKo ? "정신력" : "Spirit"}
+                </span>
+              </div>,
+            );
+          }
+        }
+        if (propsObj.reservation) {
+          rows.push(
+            <div key="res" className="poe-tt-prop-row">
+              <span className="k">
+                {data.support
+                  ? useKo
+                    ? "점유 덮어쓰기:"
+                    : "Reservation Override:"
+                  : useKo
+                    ? "점유:"
+                    : "Reservation:"}
+              </span>{" "}
+              <span className="v">
+                {useKo ? translateCostStringKo(propsObj.reservation) : propsObj.reservation}
+              </span>
+            </div>,
+          );
+        }
+        if (propsObj.cost) {
+          rows.push(
+            <div key="cost" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "비용:" : "Cost:"}</span>{" "}
+              <span className="v">
+                {useKo ? translateCostStringKo(propsObj.cost) : propsObj.cost}
+              </span>
+            </div>,
+          );
+        }
+        if (propsObj.cooldown && propsObj.cooldown > 0) {
+          rows.push(
+            <div key="cd" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "재사용 대기시간:" : "Cooldown Time:"}</span>{" "}
+              <span className="v">
+                {propsObj.cooldown.toFixed(2)} {useKo ? "초" : "sec"}
+                {propsObj.storedUses && propsObj.storedUses > 1
+                  ? useKo
+                    ? ` (${propsObj.storedUses}회 사용)`
+                    : ` (${propsObj.storedUses} uses)`
+                  : ""}
+              </span>
+            </div>,
+          );
+        }
+        if (propsObj.vaalStoredUses && propsObj.vaalSouls) {
+          rows.push(
+            <div key="vaal" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "바알 저장:" : "Can Store:"}</span>{" "}
+              <span className="v">
+                {useKo
+                  ? `${propsObj.vaalStoredUses}회 (${propsObj.vaalSouls} 영혼)`
+                  : `${propsObj.vaalStoredUses} Use (${propsObj.vaalSouls} Souls)`}
+              </span>
+            </div>,
+          );
+        }
+        if (propsObj.soulPreventionDuration) {
+          rows.push(
+            <div key="sprev" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "영혼 획득 방지:" : "Soul Gain Prevention:"}</span>{" "}
+              <span className="v">
+                {propsObj.soulPreventionDuration} {useKo ? "초" : "sec"}
+              </span>
+            </div>,
+          );
+        }
+        if (propsObj.attackSpeedPct) {
+          rows.push(
+            <div key="aspd" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "공격 속도:" : "Attack Speed:"}</span>{" "}
+              <span className="v">
+                {useKo
+                  ? `기본의 ${Math.round(propsObj.attackSpeedPct)}%`
+                  : `${Math.round(propsObj.attackSpeedPct)}% of base`}
+              </span>
+            </div>,
+          );
+        }
+        if (propsObj.attackTime) {
+          rows.push(
+            <div key="atime" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "공격 시간:" : "Attack Time:"}</span>{" "}
+              <span className="v">
+                {propsObj.attackTime.toFixed(2)} {useKo ? "초" : "sec"}
+              </span>
+            </div>,
+          );
+        }
+        if (propsObj.attackDamagePct) {
+          rows.push(
+            <div key="admg" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "공격 피해:" : "Attack Damage:"}</span>{" "}
+              <span className="v">
+                {useKo
+                  ? `기본의 ${Number(propsObj.attackDamagePct.toFixed(1))}%`
+                  : `${Number(propsObj.attackDamagePct.toFixed(1))}% of base`}
+              </span>
+            </div>,
+          );
+        } else if (propsObj.instant) {
+          rows.push(
+            <div key="cast" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "시전 시간:" : "Cast Time:"}</span>{" "}
+              <span className="v">{useKo ? "즉시" : "Instant"}</span>
+            </div>,
+          );
+        } else if (propsObj.castTime && propsObj.castTime > 0) {
+          rows.push(
+            <div key="cast" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "시전 시간:" : "Cast Time:"}</span>{" "}
+              <span className="v">
+                {propsObj.castTime.toFixed(2)} {useKo ? "초" : "sec"}
+              </span>
+            </div>,
+          );
+        }
+        if (propsObj.critChance && propsObj.critChance > 0) {
+          rows.push(
+            <div key="crit" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "치명타 확률:" : "Critical Strike Chance:"}</span>{" "}
+              <span className="v">{propsObj.critChance.toFixed(2)}%</span>
+            </div>,
+          );
+        }
+        if (propsObj.damageEffectiveness && propsObj.damageEffectiveness > 0) {
+          rows.push(
+            <div key="deff" className="poe-tt-prop-row">
+              <span className="k">
+                {useKo ? "추가 피해 효용:" : "Effectiveness of Added Damage:"}
+              </span>{" "}
+              <span className="v">{Math.round(propsObj.damageEffectiveness)}%</span>
+            </div>,
+          );
+        }
+        if (propsObj.weaponRequirements) {
+          rows.push(
+            <div key="wreq" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "필요 무기:" : "Requires:"}</span>{" "}
+              <span className="v">{propsObj.weaponRequirements}</span>
+            </div>,
+          );
+        }
+      }
+      if (includeLevelQuality) {
+        const effQual = data.effectiveQuality ?? data.quality ?? 0;
+        if (effQual > 0 && !(game === "poe2" && data.support)) {
+          rows.push(
+            <div key="qual" className="poe-tt-prop-row">
+              <span className="k">{useKo ? "퀄리티:" : "Quality:"}</span>{" "}
+              <span className="v aug">+{Math.round(effQual)}%</span>
+            </div>,
+          );
+        }
+      }
+      return rows;
+    };
+
+    const renderRequirements = (data: GemTooltipData): React.ReactNode | null => {
+      const reqs = data.requirements;
+      if (!reqs) return null;
+      const parts: React.ReactNode[] = [];
+      if (reqs.level && reqs.level > 0) {
+        const short = playerContext?.level !== undefined && playerContext.level < reqs.level;
+        parts.push(
+          <span key="lvl">
+            {useKo ? "레벨" : "Level"}{" "}
+            <span className={short ? "v-req-short" : "v"}>{reqs.level}</span>
+          </span>,
+        );
+      }
+      if (reqs.str && reqs.str > 0) {
+        const short = playerContext?.str !== undefined && playerContext.str < reqs.str;
+        parts.push(
+          <span key="str">
+            <span className={short ? "v-req-short" : "v"}>{reqs.str}</span>{" "}
+            {useKo ? "힘" : "Str"}
+          </span>,
+        );
+      }
+      if (reqs.dex && reqs.dex > 0) {
+        const short = playerContext?.dex !== undefined && playerContext.dex < reqs.dex;
+        parts.push(
+          <span key="dex">
+            <span className={short ? "v-req-short" : "v"}>{reqs.dex}</span>{" "}
+            {useKo ? "민첩" : "Dex"}
+          </span>,
+        );
+      }
+      if (reqs.int && reqs.int > 0) {
+        const short = playerContext?.int !== undefined && playerContext.int < reqs.int;
+        parts.push(
+          <span key="int">
+            <span className={short ? "v-req-short" : "v"}>{reqs.int}</span>{" "}
+            {useKo ? "지능" : "Int"}
+          </span>,
+        );
+      }
+      if (parts.length === 0) return null;
+      return (
+        <div className="poe-tt-props">
+          <div className="poe-tt-prop-row">
+            <span className="k">{useKo ? "요구 사항:" : "Requires"}</span>{" "}
+            {parts.map((part, idx) => (
+              <React.Fragment key={idx}>
+                {idx > 0 && <span className="k">, </span>}
+                {part}
+              </React.Fragment>
+            ))}
+          </div>
+        </div>
+      );
+    };
+
+    const buildGemSections = (data: GemTooltipData, isPrimary: boolean): React.ReactNode[] => {
+      const out: React.ReactNode[] = [];
+      const propRows = renderPropertyRows(data, data.properties, isPrimary);
+      if (propRows.length > 0) {
+        out.push(
+          <div key="props" className="poe-tt-props">
+            {propRows}
+          </div>,
+        );
+      }
+      if (isPrimary) {
+        const reqBlock = renderRequirements(data);
+        if (reqBlock) out.push(<React.Fragment key="reqs">{reqBlock}</React.Fragment>);
+      }
+      if (data.description) {
+        const descTr = translateStatLine(game, data.description);
+        out.push(
+          <div key="desc" className="poe-tt-gem-desc">
+            <PoeKeywordText
+              game={game}
+              text={useKo ? descTr.text : data.description}
+              useKo={useKo}
+              sourceEn={data.description}
+            />
+            {useKo && descTr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+          </div>,
+        );
+      }
+      for (const [sIdx, set] of (data.statSets ?? []).entries()) {
+        const showSetHeader = Boolean(
+          set.label &&
+            set.label !== data.name &&
+            (sIdx > 0 || (data.statSets?.length ?? 0) > 1),
+        );
+        const setLabelTr = set.label ? translateStatLine(game, set.label) : null;
+        const hasSetMeta = Boolean(set.critChance || set.attackDamagePct);
+        if (!showSetHeader && !hasSetMeta && (!set.stats || set.stats.length === 0)) continue;
+        out.push(
+          <div key={`set-${sIdx}`} className="poe-tt-mods poe-tt-gem-statset">
+            {showSetHeader && setLabelTr && (
+              <div className="poe-tt-gem-set-label">
+                {useKo ? setLabelTr.text : set.label}
+              </div>
+            )}
+            {hasSetMeta && (
+              <div className="poe-tt-props" style={{ marginBottom: 4 }}>
+                {set.critChance && (
+                  <div className="poe-tt-prop-row">
+                    <span className="k">{useKo ? "치명타 확률:" : "Critical Hit Chance:"}</span>{" "}
+                    <span className="v">{set.critChance.toFixed(2)}%</span>
+                  </div>
+                )}
+                {set.attackDamagePct && (
+                  <div className="poe-tt-prop-row">
+                    <span className="k">{useKo ? "공격 피해:" : "Attack Damage:"}</span>{" "}
+                    <span className="v">{Math.round(set.attackDamagePct)}%</span>
+                  </div>
+                )}
+              </div>
+            )}
+            {(set.stats ?? []).map((st, idx) => {
+              const tr = translateStatLine(game, st.text);
+              const cls = st.unsupported
+                ? "mod-unsupported"
+                : st.altQuality
+                  ? "mod-enchant"
+                  : "";
+              return (
+                <div
+                  key={idx}
+                  className={`poe-tt-mod poe-tt-gem-stat ${cls} ${idx % 2 === 1 ? "is-striped" : ""}`}
+                >
+                  <PoeKeywordText
+                    game={game}
+                    text={useKo ? tr.text : st.text}
+                    useKo={useKo}
+                    sourceEn={st.text}
+                  />
+                  {useKo && tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+                </div>
+              );
+            })}
+          </div>,
+        );
+      }
+      if (data.qualityStats && data.qualityStats.length > 0) {
+        out.push(
+          <div key="qstats" className="poe-tt-mods">
+            <div className="poe-tt-section-label">
+              {useKo ? "퀄리티 추가 효과 (20% 기준)" : "Additional Effects From Quality (20%)"}
+            </div>
+            {data.qualityStats.map((qs, idx) => {
+              const tr = translateStatLine(game, qs.text);
+              return (
+                <div
+                  key={idx}
+                  className={`poe-tt-mod ${qs.unsupported ? "mod-unsupported" : ""}`}
+                >
+                  <PoeKeywordText
+                    game={game}
+                    text={useKo ? tr.text : qs.text}
+                    useKo={useKo}
+                    sourceEn={qs.text}
+                  />
+                  {useKo && tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+                </div>
+              );
+            })}
+          </div>,
+        );
+      }
+      return out;
+    };
+
+    const primarySections = buildGemSections(tooltip, true);
+    const secondarySections = tooltip.secondary ? buildGemSections(tooltip.secondary, false) : [];
+
+    return (
+      <div
+        ref={ref}
+        className={`poe-tooltip poe-tt-item poe-tt-${theme} has-item-art ${tooltip.corrupted ? "is-corrupted" : ""} ${floating ? "is-floating" : ""}`}
+        style={style}
+        role={floating ? "tooltip" : undefined}
+        onMouseEnter={onMouseEnter}
+        onMouseLeave={onMouseLeave}
+      >
+        {/* 좌측 통합 젬 아트워크 쇼케이스 (속성색 방사형 광원 + 공식 젬 WebP) */}
+        <div
+          className={`poe-tt-art-pane poe-tt-art-gem gem-tone-${isLineage ? "lineage" : color}`}
+        >
+          <div className="poe-tt-art-frame poe-tt-gem-frame">
+            {iconUrl && !imgFailed ? (
+              <img
+                src={iconUrl}
+                alt={useKo ? trName.text : tooltip.name}
+                className="poe-tt-gem-art-img"
+                decoding="async"
+                draggable={false}
+                onError={() => setImgFailed(true)}
+              />
+            ) : (
+              <GemCrystalFallback color={color} support={isSupport} />
+            )}
+          </div>
+          <span className={`poe-tt-gem-badge color-${isLineage ? "lineage" : color}`}>
+            {isLineage
+              ? useKo
+                ? "혈통 보조"
+                : "Lineage"
+              : tooltip.vaal
+                ? useKo
+                  ? "바알 젬"
+                  : "Vaal"
+                : isSupport
+                  ? useKo
+                    ? "보조 젬"
+                    : "Support"
+                  : useKo
+                    ? "스킬 젬"
+                    : "Skill"}
+          </span>
+        </div>
+
+        {/* 우측 정통 PoE 젬 헤더·속성·설명·레벨별 효과 본문 */}
+        <div className="poe-tt-main-col">
+          <div className="poe-tt-header">
+            <span className="poe-tt-cap poe-tt-cap-l" aria-hidden="true" />
+            <div className="poe-tt-title-block">
+              <div className="poe-tt-title">
+                {useKo ? trName.text : tooltip.name}
+                {useKo && trName.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+              </div>
+              <div className="poe-tt-subtitle">{gemTypeText}</div>
+            </div>
+            <span className="poe-tt-cap poe-tt-cap-r" aria-hidden="true" />
+          </div>
+
+          <div className="poe-tt-body">
+            {loading && primarySections.length === 0 ? (
+              <div className="poe-tt-reminder" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}>
+                <Loader2 size={12} className="spin" />
+                {useKo ? "스킬 상세 정보 불러오는 중..." : "Loading gem details..."}
+              </div>
+            ) : (
+              <>
+                {primarySections.map((sec, idx) => (
+                  <React.Fragment key={idx}>
+                    {idx > 0 && <PoeDivider tone={theme} />}
+                    {sec}
+                  </React.Fragment>
+                ))}
+
+                {tooltip.secondary && secondarySections.length > 0 && (
+                  <>
+                    <PoeDivider tone={theme} />
+                    <div className="poe-tt-gem-secondary-title">
+                      {useKo
+                        ? translateGem(game, tooltip.secondary.name).text
+                        : tooltip.secondary.name}
+                    </div>
+                    {secondarySections.map((sec, idx) => (
+                      <React.Fragment key={`sec-${idx}`}>
+                        {idx > 0 && <PoeDivider tone={theme} />}
+                        {sec}
+                      </React.Fragment>
+                    ))}
+                  </>
+                )}
+
+                {tooltip.corrupted && (
+                  <>
+                    <PoeDivider tone={theme} />
+                    <div className="poe-tt-flags">
+                      <div className="poe-tt-flag-corrupted">{useKo ? "타락" : "Corrupted"}</div>
+                    </div>
+                  </>
+                )}
+
+                {tooltip.flavourText && tooltip.flavourText.length > 0 && (
+                  <>
+                    <PoeDivider tone={theme} />
+                    <div className="poe-tt-flavour">
+                      {tooltip.flavourText.map((line, idx) => (
+                        <div key={idx}>{line}</div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+
+            {isKo && (
+              <>
+                <PoeDivider tone={theme} />
+                <div className="poe-tt-actions">
+                  <button
+                    type="button"
+                    className={`poe-tt-btn ${showOriginal ? "is-active" : ""}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowOriginal((v) => !v);
+                    }}
+                  >
+                    {showOriginal ? "번역 보기" : "원문 보기"}
+                  </button>
+                  {!showOriginal && uniqueUntranslated.length > 0 && (
+                    <button
+                      type="button"
+                      className="poe-tt-btn poe-tt-btn-mt"
+                      disabled={mtBusy}
+                      onClick={(e) => void handleTempTranslate(e)}
+                    >
+                      {mtBusy ? (
+                        <>
+                          <Loader2 size={10} className="spin" /> 번역 중...
+                        </>
+                      ) : (
+                        <>
+                          <Languages size={10} /> 임시 번역
+                        </>
+                      )}
+                    </button>
+                  )}
+                  {!showOriginal && uniqueUntranslated.length === 0 && hasMt && (
+                    <span className="poe-tt-origin-note">일부 임시 번역</span>
+                  )}
+                </div>
+                {mtErr && <div className="poe-tt-mt-err">{mtErr}</div>}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  },
+);
+PoeGemTooltip.displayName = "PoeGemTooltip";

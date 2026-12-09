@@ -41,4 +41,24 @@ commands["craft.affix_pools"] = function(params)
 	return pools
 end
 
+-- PoE2 아이템(슬롯·베이스·유니크·raw·craft)에 합법적으로 장착 가능한 룬/소울코어와 소켓 상한을 조회한다.
+commands["craft.runes"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local slotName = support.optional(params, "slot", "string")
+	local baseName = support.optional(params, "base", "string")
+	local item
+	if slotName then
+		local slot = itemspec.slot(slotName)
+		item = slot.selItemId ~= 0 and itemsTab.items[slot.selItemId] or nil
+		if not item then
+			return support.object({ sockets = 0, runes = support.array() })
+		end
+	elseif baseName then
+		item = crafting.create({ base = baseName })
+	else
+		item = itemspec.create(params)
+	end
+	return support.object(itemspec.validRunes(item))
+end
+
 return commands

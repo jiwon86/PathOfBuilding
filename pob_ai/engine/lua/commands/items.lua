@@ -5,8 +5,24 @@ local itemspec = require("pob_ai.itemspec")
 local crafting = require("pob_ai.crafting")
 local allocation = require("pob_ai.allocation")
 local flasks = require("pob_ai.flasks")
+local itemPassives = require("pob_ai.item_passives")
 
 local commands = { }
+
+commands["items.ambiguous_uniques"] = function()
+	local seen, repeated = { }, { }
+	for _, item in pairs(launch.main.uniqueDB.list) do
+		if item.title then
+			local key = item.title:lower()
+			if seen[key] then repeated[key] = true end
+			seen[key] = true
+		end
+	end
+	local titles = support.array()
+	for title in pairs(repeated) do titles[#titles + 1] = title end
+	table.sort(titles)
+	return { titles = titles }
+end
 
 commands["items.candidates"] = function(params)
 	local itemsTab = support.requireBuild().itemsTab
@@ -38,7 +54,7 @@ commands["items.viscera"] = function(params)
 	local tab = support.requireBuild().itemsTab
 	local slot = requireSlot(support.required(params, "slot", "string"))
 	local rows = support.array()
-	if not slot:IsShown() then return { items = rows } end
+	if not slot:IsShown() or not launch.main.visceraDB then return { items = rows } end
 	for _, item in pairs(launch.main.visceraDB.list) do
 		if tab:IsItemValidForSlot(item, slot.slotName) then rows[#rows + 1] = item:BuildRaw() end
 	end
@@ -53,6 +69,8 @@ local function slotKind(slot)
 		return "abyssal"
 	elseif slot.slotName:match("^Flask") then
 		return "flask"
+	elseif slot.slotName:match("^Charm") then
+		return "charm"
 	end
 	return "equipment"
 end
@@ -90,34 +108,42 @@ local function discardIfUnused(itemId)
 	end
 end
 
-local function describeSlot(slot, flaskStates)
+local function describeSlot(slot, flaskStates, grants)
 	local item = slot.selItemId ~= 0 and build.itemsTab.items[slot.selItemId] or nil
+	local env = build.calcsTab.mainEnv
 	local entry = {
 		name = slot.slotName,
 		kind = slotKind(slot),
-		item = item and itemspec.describe(item) or nil,
+		item = item and itemspec.describe(item, slot.slotNum or 1) or nil,
 	}
 	if slot.nodeId then
 		entry.nodeId = slot.nodeId
 		-- A jewel only counts while its socket is allocated.
-		entry.active = build.spec.allocNodes[slot.nodeId] ~= nil
+		entry.allocated = build.spec.allocNodes[slot.nodeId] ~= nil
+		entry.active = entry.allocated
 	elseif slot.parentSlot then
 		entry.parent = slot.parentSlot.slotName
 		entry.active = not slot.inactive
 	else
 		entry.active = slot:IsShown() and true or false
 	end
+	if item then itemPassives.describe(entry.item, item, slot, env, grants) end
 	if slot.controls.activate then
 		-- `flaskApplied` reports what PoB selects for the calculation: checked flasks and
 		-- tinctures, as well as flasks selected by equipment such as Mageblood. The calculator
 		-- can still suppress or redirect those effects (Toad's Price, Umbilicus Immortalis).
 		entry.flaskActive = slot.active == true
-		local env = build.calcsTab.mainEnv
 		local appliedFlasks = env and env.flasks or { }
 		local tinctures = env and env.tinctures or { }
-		entry.flaskApplied = item ~= nil and (appliedFlasks[item] == true or tinctures[item] == true)
-		local states = flaskStates or flasks.slots(env)
-		for key, value in pairs(states[tonumber(slot.slotName:match("^Flask (%d+)$"))]) do entry[key] = value end
+		local appliedCharms = env and env.charms or { }
+		entry.flaskApplied = item ~= nil and (appliedFlasks[item] == true or tinctures[item] == true or appliedCharms[item] == true)
+		local flaskIndex = tonumber(slot.slotName:match("^Flask (%d+)$"))
+		if flaskIndex then
+			local states = flaskStates or flasks.slots(env)
+			if states[flaskIndex] then
+				for key, value in pairs(states[flaskIndex]) do entry[key] = value end
+			end
+		end
 	end
 	return entry
 end
@@ -126,9 +152,11 @@ end
 commands["items.slots"] = function()
 	local itemsTab = support.requireBuild().itemsTab
 	local slots = support.array()
-	local flaskStates = flasks.slots(build.calcsTab.mainEnv)
+	local env = build.calcsTab.mainEnv
+	local flaskStates = flasks.slots(env)
+	local grants = itemPassives.grants(env)
 	for _, slot in ipairs(itemsTab.orderedSlots) do
-		slots[#slots + 1] = describeSlot(slot, flaskStates)
+		slots[#slots + 1] = describeSlot(slot, flaskStates, grants)
 	end
 	return support.object({ slots = slots })
 end
@@ -140,8 +168,7 @@ commands["items.get"] = function(params)
 	local entry = describeSlot(slot)
 	if entry.item then
 		local item = build.itemsTab.items[slot.selItemId]
-		entry.item.raw = item:BuildRaw()
-		entry.item.implicits, entry.item.explicits = itemspec.modLines(item)
+		itemspec.addEditDetails(item, entry.item)
 	end
 	return support.object(entry)
 end
@@ -155,21 +182,25 @@ local function selections()
 	return selected
 end
 
---- The slot after a change, with what PoB changed along with it. `deallocated`: swapping or removing
---- a jewel takes the passives of a cluster jewel with it, and the unconnected ones Intuitive Leap held
---- up. `displaced`: other slots PoB emptied, as the off hand when a two-handed weapon is equipped.
+--- Include passives granted or refunded by the change and other slots that lost their old item.
 local function changedSlot(slot, allocatedBefore, selectedBefore)
 	local entry = describeSlot(slot)
-	local _, deallocated = allocation.changesSince(build.spec, allocatedBefore)
-	entry.deallocated = deallocated
+	entry.allocatedNodeIds, entry.deallocated = allocation.changesSince(build.spec, allocatedBefore)
 	entry.displaced = support.array()
-	for name, other in pairs(build.itemsTab.slots) do
-		if other ~= slot and other.selItemId ~= selectedBefore[name] then
+	for name, previousId in pairs(selectedBefore) do
+		local other = build.itemsTab.slots[name]
+		if name ~= slot.slotName and previousId ~= 0 and (not other or other.selItemId ~= previousId) then
 			entry.displaced[#entry.displaced + 1] = name
 		end
 	end
 	table.sort(entry.displaced)
 	return support.object(entry)
+end
+
+local function applyFlaskActivation(slot, active)
+	slot.active = active
+	build.itemsTab.activeItemSet[slot.slotName].active = active
+	slot.controls.activate.state = active
 end
 
 --- Put an item into a slot, replacing what was there. The item is `raw` text, a `unique` title or a
@@ -178,7 +209,11 @@ commands["items.equip"] = function(params)
 	local itemsTab = support.requireBuild().itemsTab
 	local slotName = support.required(params, "slot", "string")
 	local slot = requireSlot(slotName)
-	local item = itemspec.create(params)
+	local flaskActive = support.optional(params, "flaskActive", "boolean")
+	if flaskActive ~= nil and not slot.controls.activate then
+		support.fail("invalid_argument", "'" .. slotName .. "' does not support flask activation")
+	end
+	local item = itemspec.createForEquip(params)
 	if not itemsTab:IsItemValidForSlot(item, slotName) then
 		support.fail("invalid_slot", "a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
 	end
@@ -195,6 +230,7 @@ commands["items.equip"] = function(params)
 		support.fail("invalid_slot", "Path of Building refused " .. item.name .. " in the " .. slotName .. " slot")
 	end
 	discardIfUnused(previousId)
+	if flaskActive ~= nil then applyFlaskActivation(slot, flaskActive) end
 	build.modFlag = true
 	support.rebuild()
 	return changedSlot(slot, allocatedBefore, selectedBefore)
@@ -226,9 +262,7 @@ commands["items.set_flask_active"] = function(params)
 	if active and slot.selItemId == 0 then
 		support.fail("invalid_argument", "the " .. slotName .. " slot is empty")
 	end
-	slot.active = active
-	itemsTab.activeItemSet[slotName].active = active
-	slot.controls.activate.state = active
+	applyFlaskActivation(slot, active)
 	build.modFlag = true
 	support.rebuild()
 	return support.object(describeSlot(slot))
@@ -247,8 +281,9 @@ commands["items.uniques"] = function(params)
 	local withText = support.optional(params, "text", "boolean", false)
 	local choices = support.optional(params, "choices", "boolean", false)
 	local uniques = support.array()
+	local byTitle = itemspec.uniqueIndex()
 	for _, item in pairs(launch.main.uniqueDB.list) do
-		if (not choices or launch.main.uniqueDB.byTitle[item.title:lower()] == item)
+		if (not choices or byTitle[item.title:lower()] == item)
 			and (not itemType or item.type == itemType) and (not slotName or itemsTab:IsItemValidForSlot(item, slotName)) then
 			local implicits, explicits, altSlots, altVariants
 			if withText then
@@ -287,9 +322,9 @@ end
 
 --- One unique from the database with its full text and the lines PoB does not support.
 commands["items.unique"] = function(params)
-	local item = itemspec.unique(support.required(params, "title", "string"))
-	local info = itemspec.describe(item)
-	info.raw = item:BuildRaw()
+	local item = itemspec.unique(support.required(params, "title", "string"), support.optional(params, "unique_base", "string"))
+	local info = itemspec.describe(item, 1)
+	itemspec.addEditDetails(item, info)
 	info.league = item.league
 	return info
 end

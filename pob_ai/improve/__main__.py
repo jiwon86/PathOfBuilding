@@ -4,7 +4,7 @@ import argparse
 from dataclasses import replace
 from pathlib import Path
 
-from pob_ai.engine import Engine, EngineError
+from pob_ai.engine import Engine, EngineError, decode_build
 from pob_ai.ladder import LadderError, PriceTable
 from pob_ai.search import BuildSearchOptions, RareQuality, SearchError
 
@@ -65,12 +65,9 @@ def main() -> None:
         if args.prices:
             limits["prices"] = PriceTable.load(args.prices)
         budget = UpgradeBudget.for_scope(args.scope, **limits)
-        text = args.build.read_text(encoding="utf-8-sig").strip()
-        with Engine() as engine:
-            if text.startswith("<"):
-                engine.load_xml(text, args.build.stem)
-            else:
-                engine.import_code(text, args.build.stem)
+        game, xml = decode_build(args.build.read_text(encoding="utf-8-sig"))
+        with Engine(game=game) as engine:
+            engine.load_xml(xml, args.build.stem)
             opts = BuildSearchOptions(honest=not args.as_configured)
             quality = RareQuality(tier=args.rare_tier)
             opts = replace(
@@ -82,6 +79,7 @@ def main() -> None:
                 engine.summary()["level"],
                 skill_package=not args.no_skill_package,
                 endgame=args.endgame,
+                profile=engine.profile,
             )
             result = improve_build(
                 engine, budget, options=opts, links=args.links, progress=print
@@ -89,7 +87,7 @@ def main() -> None:
             report = export_upgrade(result, args.out_dir)
     except (
         OSError,
-        UnicodeError,
+        ValueError,
         ImproveError,
         SearchError,
         EngineError,

@@ -4,8 +4,291 @@ local support = require("pob_ai.support")
 local classes = require("pob_ai.classes")
 local passives = require("pob_ai.passives")
 local allocation = require("pob_ai.allocation")
+local click = require("pob_ai.passive_click")
+local catalogue = require("pob_ai.catalogue")
 
 local commands = { }
+
+-- Native overlay names follow PassiveTreeView's node type, special socket and bloodline rules.
+local function frameKey(tree, node, poe2)
+	if poe2 then
+		if node.type == "AscendClassStart" then
+			return tree.secondaryAscendNameMap and tree.secondaryAscendNameMap[node.ascendancyName]
+				and "AzmeriAscendClassStart" or node.type
+		end
+		if node.nodeOverlay then return node.nodeOverlay.alloc end
+		return node.containJewelSocket and "Socket" or node.type
+	end
+
+	local bloodline = tree.bloodlineSpritePrefixes and tree.bloodlineSpritePrefixes[node.ascendancyName]
+	if node.type == "ClassStart" then
+		return node.startArt and "ClassStart:" .. node.startArt or node.type
+	elseif node.type == "AscendClassStart" then
+		return bloodline and "AscendClassStart:" .. bloodline or node.type
+	elseif node.type == "Socket" then
+		local key = node.expansionJewel and "SocketAlt" or "Socket"
+		return node.name == "Charm Socket" and "Azmeri" .. key or key
+	end
+	if node.type == "Notable" or node.type == "Keystone" then
+		local conqueror = node.conqueredBy and node.conqueredBy.conqueror
+		if conqueror and conqueror.type and conqueror.type:match("^abyss_") then
+			return "Abyss" .. (node.ascendancyName and "Ascendancy" or node.type)
+		elseif node.isBlightcore and node.type == "Notable" then
+			return "BlightNotable"
+		elseif node.isBlighted and node.type == "Notable" then
+			return "BlightedNotable"
+		end
+	end
+	if node.type == "Normal" or node.type == "Notable" then
+		if bloodline then return "Ascend" .. node.type .. ":" .. bloodline end
+		if node.ascendancyName then return "Ascend" .. node.type end
+	end
+	return node.type
+end
+
+-- Legacy portraits are standalone PNGs. The headless ImageSize stub reports 1x1.
+local function portraitSize(tree, name)
+	local sprites = tree.spriteMap[name] or { }
+	local sprite = sprites.ascendancy or sprites.ascendancyBackground or sprites.azmeriBackground
+	if not sprite then
+		for category, rect in pairs(sprites) do
+			if category:match("Bloodline$") then sprite = rect; break end
+		end
+	end
+	if sprite then return sprite.width, sprite.height end
+
+	local filename = name .. ".png"
+	local image = io.open("TreeData/" .. filename, "rb")
+		or io.open("TreeData/" .. tree.treeVersion .. "/" .. filename, "rb")
+	if not image then return nil end
+	local header = image:read(24)
+	image:close()
+	if not header or #header ~= 24 or header:sub(1, 8) ~= "\137PNG\r\n\26\n"
+		or header:sub(13, 16) ~= "IHDR" then return nil end
+	local function uint32(offset)
+		local a, b, c, d = header:byte(offset, offset + 3)
+		return ((a * 256 + b) * 256 + c) * 256 + d
+	end
+	return uint32(17), uint32(21)
+end
+
+local function ascendancyBackdropLayout(tree, poe2)
+	local backdrops = support.array()
+	local function label(id)
+		local entry = tree.ascendNameMap[id]
+		return entry and entry.ascendClass.name or id
+	end
+	if poe2 then
+		-- PassiveTreeView uses the background's center and half-size directly.
+		for _, entry in pairs(tree.ascendNameMap) do
+			local ascendancy = entry.ascendClass
+			local bg = ascendancy.background
+			if bg then
+				backdrops[#backdrops + 1] = {
+					name = ascendancy.name, asset = bg.image,
+					x = bg.x * tree.scaleImage, y = bg.y * tree.scaleImage,
+					width = bg.width * 2, height = bg.height * 2,
+					replace = ascendancy.replace and label(ascendancy.replace),
+					replaceBy = ascendancy.replaceBy and label(ascendancy.replaceBy),
+				}
+			end
+		end
+	else
+		-- PoE1 draws the chosen image at the group center and scales by 1.33 in DrawAsset.
+		for _, group in pairs(tree.groups) do
+			if group.isAscendancyStart and group.ascendancyName and not group.isProxy then
+				local id = group.ascendancyName
+				local asset = "Classes" .. id
+				local width, height = portraitSize(tree, asset)
+				if width and height then
+					backdrops[#backdrops + 1] = {
+						name = label(id), asset = asset, x = group.x, y = group.y,
+						width = width * 2 * 1.33, height = height * 2 * 1.33,
+						isSecondary = tree.secondaryAscendNameMap and tree.secondaryAscendNameMap[id] and true or nil,
+					}
+				end
+			end
+		end
+	end
+	table.sort(backdrops, function(a, b) return a.name < b.name end)
+	return backdrops
+end
+
+-- PassiveTreeView draws a class or ascendancy portrait at the same class background
+-- center and uses DrawAsset's doubled dimensions regardless of the selected asset.
+local function centerPortraitLayout(tree)
+	local portraits = support.object()
+	for _, class in pairs(tree.classes) do
+		local bg = class.background
+		if bg then
+			local ascendancies = support.object()
+			for _, ascendancy in pairs(class.classes) do
+				if ascendancy.background then
+					ascendancies[ascendancy.name] = ascendancy.background.image
+				end
+			end
+			local cx = bg.x * tree.scaleImage
+			local cy = bg.y * tree.scaleImage
+			local startNode = class.startNodeId and tree.nodes[class.startNodeId] or nil
+			local startAngle = startNode and (math.pi / 2 + math.atan2(startNode.y - cy, startNode.x - cx)) or nil
+			portraits[class.name] = {
+				x = cx, y = cy,
+				width = bg.width * 2, height = bg.height * 2,
+				defaultAsset = bg.image, ascendancyAssets = ascendancies,
+				bgAsset = bg.bg and "BGTree" or nil,
+				bgWidth = bg.bg and bg.bg.width * 2 or nil,
+				bgHeight = bg.bg and bg.bg.height * 2 or nil,
+				activeAsset = bg.active and "BGTreeActive" or nil,
+				activeWidth = bg.active and bg.active.width * 2 or nil,
+				activeHeight = bg.active and bg.active.height * 2 or nil,
+				startAngle = startAngle,
+			}
+		end
+	end
+	return portraits
+end
+
+-- PoE1 직업별 원형 섹터 배경 문양 (PassiveTreeView.lua:560-578 원본 좌표와 동일)
+local POE1_CLASS_BACKDROPS = {
+	[1] = { asset = "BackgroundStr", x = -2750, y = 1600 },
+	[2] = { asset = "BackgroundDex", x = 2550, y = 1600 },
+	[3] = { asset = "BackgroundInt", x = -250, y = -2200 },
+	[4] = { asset = "BackgroundStrDex", x = -150, y = 2350 },
+	[5] = { asset = "BackgroundStrInt", x = -2100, y = -1500 },
+	[6] = { asset = "BackgroundDexInt", x = 2350, y = -1950 },
+}
+
+local function classBackdropLayout(tree)
+	local backdrops = support.object()
+	for classId, class in pairs(tree.classes) do
+		local spec = POE1_CLASS_BACKDROPS[classId]
+		if spec and class.name then
+			backdrops[class.name] = { asset = spec.asset, x = spec.x, y = spec.y }
+		end
+	end
+	return backdrops
+end
+
+-- 패시브 클러스터 원형 그룹 배경 문양 (PoE1 PSGroupBackground1~3 / 클러스터 주얼 Alt / PoE2 group.background)
+local function groupBackdropLayout(spec, poe2, dynamic)
+	local groups = support.array()
+	local tree = spec.tree
+	if poe2 then
+		for _, group in pairs(tree.groups) do
+			if not group.isProxy and group.background and group.background.image then
+				local bg = group.background
+				local gx = bg.offsetX and (group.x + bg.offsetX) or (group.x * tree.scaleImage)
+				local gy = bg.offsetY and (group.y + bg.offsetY) or (group.y * tree.scaleImage)
+				groups[#groups + 1] = {
+					x = gx, y = gy, asset = bg.image,
+					isHalf = bg.isHalfImage ~= nil or nil,
+				}
+			end
+		end
+	else
+		local function appendGroup(group, isExpansion)
+			if not group or group.isProxy or group.ascendancyName or not group.oo then return end
+			if group.oo[3] then
+				groups[#groups + 1] = {
+					x = group.x, y = group.y,
+					asset = isExpansion and "GroupBackgroundLargeHalfAlt" or "PSGroupBackground3",
+					isHalf = true,
+				}
+			elseif group.oo[2] then
+				groups[#groups + 1] = {
+					x = group.x, y = group.y,
+					asset = isExpansion and "GroupBackgroundMediumAlt" or "PSGroupBackground2",
+				}
+			elseif group.oo[1] then
+				groups[#groups + 1] = {
+					x = group.x, y = group.y,
+					asset = isExpansion and "GroupBackgroundSmallAlt" or "PSGroupBackground1",
+				}
+			end
+		end
+		for _, group in pairs(tree.groups) do
+			appendGroup(group, false)
+		end
+		if dynamic and spec.subGraphs then
+			for _, subGraph in pairs(spec.subGraphs) do
+				appendGroup(subGraph.group, true)
+			end
+		end
+	end
+	table.sort(groups, function(a, b)
+		if a.x ~= b.x then return a.x < b.x end
+		if a.y ~= b.y then return a.y < b.y end
+		return a.asset < b.asset
+	end)
+	return groups
+end
+
+--- Fixed tree coordinates belong to the tree version. Spec nodes also include equipped clusters
+--- and the display text of transformed nodes, so the dynamic layout belongs to this build.
+commands["tree.layout"] = function(params)
+	local spec = support.requireBuild().spec
+	local poe2 = tostring(liveTargetVersion):match("^0_") ~= nil
+	local dynamic = support.optional(params, "includeDynamic", "boolean", false)
+	local source = dynamic and spec.nodes or spec.tree.nodes
+	local nodes, byId = support.array(), { }
+	for _, node in pairs(source) do
+		if node.x and node.y and not node.isProxy and not (node.group and node.group.isProxy) then
+			local override = dynamic and node.type == "Mastery" and spec.hashOverrides and spec.hashOverrides[node.id]
+			local art = override or node
+			local entry = {
+				id = node.id, x = node.x, y = node.y, type = node.type, name = node.dn,
+				stats = support.array({ unpack(node.sd or { }) }), linked = support.array(),
+				group = tonumber(node.g) or support.null, orbit = node.o or support.null,
+				ascendancy = node.ascendancyName or support.null,
+				icon = art.icon and art.icon ~= "" and art.icon or nil,
+				activeIcon = override and art.icon or art.activeIcon,
+				inactiveIcon = override and art.icon or art.inactiveIcon,
+				activeEffectImage = art.activeEffectImage,
+				isAscendancyStart = node.type == "AscendClassStart",
+				isAttribute = node.isAttribute and true or nil,
+				containsJewelSocket = node.containJewelSocket or nil,
+				frameKey = frameKey(spec.tree, node, poe2),
+			}
+			if node.isAttribute and node.options then
+				local opts = support.array()
+				for optIdx, opt in ipairs(node.options) do
+					opts[#opts + 1] = {
+						index = optIdx,
+						name = opt.dn or opt.name,
+						icon = opt.icon,
+						stats = support.array({ unpack(opt.sd or opt.stats or { }) }),
+					}
+				end
+				entry.attributeOptions = opts
+			end
+			if not poe2 and entry.icon and (node.type == "Normal" or node.type == "Notable" or node.type == "Keystone") then
+				entry.iconKey = node.type:lower() .. ":" .. entry.icon
+			end
+			byId[node.id] = entry
+			nodes[#nodes + 1] = entry
+		end
+	end
+	for _, node in pairs(source) do
+		local entry = byId[node.id]
+		if entry then
+			local links = dynamic and node.linked or node.linkedId
+			for _, other in ipairs(links or { }) do
+				local id = type(other) == "table" and other.id or other
+				if byId[id] then entry.linked[#entry.linked + 1] = id end
+			end
+			table.sort(entry.linked)
+		end
+	end
+	table.sort(nodes, function(a, b) return a.id < b.id end)
+	local game = poe2 and "poe2" or "poe1"
+	return support.object({
+		game = game, treeVersion = spec.treeVersion, nodes = nodes,
+		ascendancies = ascendancyBackdropLayout(spec.tree, poe2),
+		centerPortraits = poe2 and centerPortraitLayout(spec.tree) or nil,
+		groups = groupBackdropLayout(spec, poe2, dynamic),
+		classBackdrops = (not poe2) and classBackdropLayout(spec.tree) or nil,
+	})
+end
 
 commands["tree.cluster_nodes"] = function(params)
 	local spec = support.requireBuild().spec
@@ -94,6 +377,19 @@ commands["tree.nodes"] = function(params)
 	local maxPathDist = support.optional(params, "maxPathDist", "number")
 	local paths = support.optional(params, "paths", "boolean", false)
 	local ascendancy = support.optional(params, "ascendancy", "string")
+	local refundMetadata = support.optional(params, "refundMetadata", "boolean", false)
+	local calc, clusterSockets
+	if refundMetadata then
+		local actor = build.calcsTab.mainEnv.player
+		local skill = actor.mainSkill
+		calc = { db = skill and skill.skillModList or actor.modDB, cfg = skill and skill.skillCfg }
+		clusterSockets = { }
+		for _, graph in pairs(spec.subGraphs or { }) do
+			for _, node in ipairs(graph.nodes) do
+				clusterSockets[node.id] = graph.parentSocket.id
+			end
+		end
+	end
 	local typeSet
 	local types = support.list(params, "types", true)
 	if types then
@@ -111,7 +407,12 @@ commands["tree.nodes"] = function(params)
 			include = (passives.pathDist(node) or math.huge) <= maxPathDist
 		end
 		if include then
-			nodes[#nodes + 1] = passives.describe(spec, node, paths)
+			local info = passives.describe(spec, node, paths)
+			if refundMetadata and info.allocated then
+				info.modifiers = catalogue.passiveLines(node, calc)
+				info.clusterSocket = clusterSockets[node.id]
+			end
+			nodes[#nodes + 1] = info
 		end
 	end
 	table.sort(nodes, function(a, b)
@@ -175,6 +476,7 @@ commands["tree.set"] = function(params)
 		ascendClassId = ascendClassId,
 		secondaryAscendClassId = previous.secondaryAscendClassId,
 		nodeIds = requested,
+		weaponSets = previous.weaponSets,
 		masterySelections = selections,
 	})
 	local missing, unrequested = allocation.difference(spec, requested)
@@ -195,32 +497,55 @@ end
 
 --- Allocate one node the way a click in PoB's tree does: together with the shortest path to it, or
 --- alone when a jewel such as Intuitive Leap covers it. A mastery needs `masteryEffect`; calling this for
---- an allocated mastery changes its effect. Returns what was `allocated` (the node last) and what PoB
---- `deallocated` in turn (the other option of a multiple choice passive).
+--- an allocated mastery changes its effect. PoE2 attribute nodes accept `attribute`/`attributeIndex` and
+--- PoE2 weapon-set allocation accepts `weaponSet` (0=Normal, 1=Weapon Set I, 2=Weapon Set II).
 commands["tree.allocate"] = function(params)
 	local spec = support.requireBuild().spec
 	local node = passives.node(spec, support.required(params, "nodeId", "number"))
 	local effectId = support.optional(params, "masteryEffect", "number")
+	local rawAttrIndex = support.optional(params, "attributeIndex", "number")
+	local rawAttrName = support.optional(params, "attribute", "string")
+	local rawWeaponSet = support.optional(params, "weaponSet", "number")
 	if passives.isStart(node) then
 		support.fail("invalid_argument", "node " .. node.id .. " is a start node; use build.set_class")
 	end
 
+	local attrIdx = click.attributeIndex(node, rawAttrIndex, rawAttrName)
+	local pathAttr = support.optional(params, "pathAttributeIndex", "number")
+	if pathAttr ~= nil and (not spec.SwitchAttributeNode or pathAttr < 1 or pathAttr > 3 or pathAttr ~= math.floor(pathAttr)) then
+		support.fail("invalid_argument", "pathAttributeIndex must be a PoE2 attribute index (1, 2 or 3)")
+	end
+	local weaponSet = click.weaponSet(spec, node, rawWeaponSet)
+	local path = not node.alloc and click.path(spec, node, weaponSet)
+
+	local prevAllocMode = spec.allocMode
+	if weaponSet ~= nil and spec.allocMode ~= nil then
+		spec.allocMode = weaponSet
+	end
+
+	local function finishAllocMode()
+		if prevAllocMode ~= nil then
+			spec.allocMode = prevAllocMode
+		end
+	end
+
 	local pathIds = { }
+	local modifyingExisting = false
 	if not node.alloc then
-		local path = passives.allocationPath(node)
-		if not path then
-			support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") cannot be reached from the allocated tree")
-		end
-		for index = #path, 1, -1 do
-			pathIds[#pathIds + 1] = path[index].id
-		end
-	elseif node.type ~= "Mastery" then
+		for index = #path, 1, -1 do pathIds[#pathIds + 1] = path[index].id end
+	elseif node.type == "Mastery" then
+		modifyingExisting = true
+	elseif attrIdx ~= nil or (weaponSet ~= nil and (node.allocMode or 0) ~= weaponSet) then
+		modifyingExisting = true
+	else
+		finishAllocMode()
 		support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") is already allocated")
 	end
 
 	local before = allocation.allocatedSet(spec)
 	if node.type == "Mastery" then
 		if not effectId then
+			finishAllocMode()
 			support.fail("invalid_argument", "node " .. node.id .. " is a mastery; give 'masteryEffect'")
 		end
 		local effect = passives.masteryEffect(spec, node, effectId)
@@ -236,14 +561,72 @@ commands["tree.allocate"] = function(params)
 		end
 	else
 		if effectId then
+			finishAllocMode()
 			support.fail("invalid_argument", "node " .. node.id .. " is not a mastery and takes no 'masteryEffect'")
 		end
-		spec:AllocNode(node)
+		if not modifyingExisting then
+			if attrIdx ~= nil or pathAttr ~= nil then
+				spec.attributeIndex = attrIdx or pathAttr
+			end
+			spec:AllocNode(node)
+			if attrIdx ~= nil and node.isAttribute then
+				spec:SwitchAttributeNode(node.id, attrIdx)
+				spec:BuildAllDependsAndPaths()
+			end
+		else
+			-- 이미 할당된 노드의 무기 세트(0/1/2) 전환 및 스탯(힘/민/지) 변경
+			if weaponSet ~= nil and spec.allocMode ~= nil and (node.allocMode or 0) ~= weaponSet then
+				local previous = allocation.capture(spec)
+				local updated = allocation.capture(spec)
+				if weaponSet == 0 then
+					-- 무기 세트 노드를 공용 일반 노드로 승격 시 루트까지 연결된 무기 세트 선행 경로도 함께 승격
+					local rootPath = spec.GetAllocationPath and spec:GetAllocationPath(node, node.allocMode or 0, true, node)
+					if rootPath then
+						for _, pNode in ipairs(rootPath) do
+							updated.weaponSets[pNode.id] = nil
+						end
+					end
+					updated.weaponSets[node.id] = nil
+				else
+					-- 이미 할당된 공용/타세트 분기를 무기 세트 I·II로 전환할 때는 해당 노드에 의존하는 하위 분기 전체를 일괄 전환
+					local deps = (node.depends and #node.depends > 0) and node.depends or { node }
+					for _, dep in ipairs(deps) do
+						if click.weaponSetForbidden(dep) then
+							finishAllocMode()
+							support.fail("invalid_argument", "node " .. dep.id .. " (" .. tostring(dep.dn) .. ") cannot be allocated to a weapon set")
+						end
+						if dep.allocMode and dep.allocMode ~= 0 and dep.allocMode ~= weaponSet then
+							finishAllocMode()
+							support.fail("invalid_tree", "cannot switch node " .. node.id .. " (" .. tostring(node.dn) .. ") to weapon set " .. weaponSet .. " because dependent node " .. dep.id .. " (" .. tostring(dep.dn) .. ") belongs to weapon set " .. dep.allocMode)
+						end
+						updated.weaponSets[dep.id] = weaponSet
+					end
+					updated.weaponSets[node.id] = weaponSet
+				end
+				allocation.apply(spec, updated)
+				local missing, unrequested = allocation.difference(spec, previous.nodeIds)
+				if #missing > 0 or #unrequested > 0 then
+					restore(spec, previous)
+					finishAllocMode()
+					support.fail("invalid_tree", "cannot switch node " .. node.id .. " (" .. tostring(node.dn) .. ") to weapon set " .. weaponSet .. " without disconnecting dependent passives")
+				end
+				node = spec.nodes[node.id] or node
+			end
+			if attrIdx ~= nil and node.isAttribute then
+				spec:SwitchAttributeNode(node.id, attrIdx)
+				spec.attributeIndex = attrIdx
+				spec:BuildAllDependsAndPaths()
+			elseif weaponSet == nil then
+				spec:BuildAllDependsAndPaths()
+			end
+		end
 	end
-	local allocated, deallocated = allocation.changesSince(spec, before, pathIds)
+	finishAllocMode()
 
 	build.modFlag = true
 	support.rebuild()
+	-- PoE2 resolves item-granted passives when it recalculates after the click.
+	local allocated, deallocated = allocation.changesSince(spec, before, pathIds)
 	return result(spec, { allocated = allocated, deallocated = deallocated })
 end
 
@@ -259,9 +642,9 @@ commands["tree.deallocate"] = function(params)
 	end
 	local before = allocation.allocatedSet(spec)
 	spec:DeallocNode(node)
-	local _, deallocated = allocation.changesSince(spec, before)
 	build.modFlag = true
 	support.rebuild()
+	local _, deallocated = allocation.changesSince(spec, before)
 	return result(spec, { deallocated = deallocated })
 end
 

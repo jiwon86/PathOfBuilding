@@ -1,0 +1,176 @@
+"""Korean game dictionaries and their on-disk refresh state."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from pob_ai.games import GameId
+
+from .localization_io import (
+    DEFAULT_I18N_CACHE,
+    fetch_json as _fetch_json,
+    is_fresh,
+    publish_snapshot,
+    read_snapshot,
+)
+from .localization_local import LocalDictionaryError, discover_local_inputs
+from .localization_sources import LocalizationSourceError, build_online_dictionary
+
+_FORMAT_VERSION = 3
+_MAP_FIELDS = ("nodesById", "nodeNames", "classes", "gems", "items", "exactStats")
+
+
+class LocalizationUnavailableError(RuntimeError):
+    """A Korean dictionary could not be refreshed or published."""
+
+
+def _dictionary(
+    game: GameId, local: dict[str, Any] | None, online: dict[str, Any] | None
+) -> dict[str, Any]:
+    local = local or {}
+    online = online or {}
+    templates = {
+        row["en"]: row
+        for source in (local, online)
+        for row in source.get("statTemplates", ())
+    }
+    return {
+        "game": game,
+        "lang": "ko",
+        "updatedAt": int(time.time()),
+        "sources": list(
+            dict.fromkeys([*online.get("sources", ()), *local.get("sources", ())])
+        ),
+        "unavailableSources": online.get("unavailableSources", [])
+        if online
+        else ["online"],
+        **{
+            field: {**local.get(field, {}), **online.get(field, {})}
+            for field in _MAP_FIELDS
+        },
+        "statTemplates": list(templates.values()),
+    }
+
+
+def _published(
+    path: Path, game: GameId, fingerprint: list[list[int | str]]
+) -> dict[str, Any] | None:
+    cached = read_snapshot(path, _FORMAT_VERSION)
+    if cached is None or cached["localFingerprint"] != fingerprint:
+        return None
+    data = cached.get("data")
+    if (
+        not isinstance(data, dict)
+        or data.get("game") != game
+        or data.get("lang") != "ko"
+        or type(data.get("updatedAt")) is not int
+        or not data.get("sources")
+        or not isinstance(data.get("statTemplates"), list)
+        or any(not isinstance(data.get(field), dict) for field in _MAP_FIELDS)
+    ):
+        return None
+    return data
+
+
+def _fresh(
+    path: Path, game: GameId, fingerprint: list[list[int | str]]
+) -> dict[str, Any] | None:
+    data = _published(path, game, fingerprint)
+    return data if data is not None and is_fresh(data) else None
+
+
+class LocalizationCatalog:
+    """Refresh one Korean dictionary per game at a time, backed by a persistent cache."""
+
+    def __init__(
+        self,
+        cache_dir: Path = DEFAULT_I18N_CACHE,
+        *,
+        fetch_json: Callable[[str], Any] = _fetch_json,
+    ) -> None:
+        self.cache_dir = cache_dir
+        self._fetch_json = fetch_json
+        self._locks = {game: threading.Lock() for game in ("poe1", "poe2")}
+        self._class_names: dict[
+            GameId, tuple[list[list[int | str]], tuple[int, int] | None, dict[str, str]]
+        ] = {}
+
+    def get(self, game: GameId, *, refresh: bool = False) -> dict[str, Any]:
+        path = self.cache_dir / f"{game}_ko.json"
+        with self._locks[game]:
+            try:
+                local_inputs = discover_local_inputs(game)
+                fingerprint = local_inputs.fingerprint()
+                if (
+                    not refresh
+                    and (data := _fresh(path, game, fingerprint)) is not None
+                ):
+                    return data
+                local = local_inputs.dictionary()
+            except (LocalDictionaryError, OSError) as exc:
+                raise LocalizationUnavailableError(
+                    "로컬 한국어 사전을 읽을 수 없습니다"
+                ) from exc
+
+            try:
+                online = build_online_dictionary(game, self._fetch_json)
+            except LocalizationSourceError as exc:
+                if local is None:
+                    raise LocalizationUnavailableError(
+                        "온라인 한국어 사전을 갱신할 수 없습니다"
+                    ) from exc
+                online = None
+
+            data = _dictionary(game, local, online)
+            try:
+                publish_snapshot(path, _FORMAT_VERSION, fingerprint, data)
+            except OSError as exc:
+                raise LocalizationUnavailableError(
+                    "한국어 사전 캐시를 저장할 수 없습니다"
+                ) from exc
+            return data
+
+    def cached_class_names(self, game: GameId) -> dict[str, str]:
+        """Read published character labels or a local export without refreshing sources."""
+        path = self.cache_dir / f"{game}_ko.json"
+        inputs = discover_local_inputs(game)
+        fingerprint = inputs.fingerprint()
+        try:
+            stat = path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            stamp = None
+        if (cached := self._class_names.get(game)) is not None and cached[:2] == (
+            fingerprint,
+            stamp,
+        ):
+            return dict(cached[2])
+
+        data = _published(path, game, fingerprint) if stamp is not None else None
+        if data is None:
+            try:
+                data = inputs.dictionary()
+            except (LocalDictionaryError, OSError, RecursionError) as exc:
+                raise LocalizationUnavailableError(
+                    "로컬 한국어 캐릭터 이름을 읽을 수 없습니다"
+                ) from exc
+        names = {
+            name: value
+            for name, value in (data or {}).get("nodeNames", {}).items()
+            if name.endswith(" Bloodline") and isinstance(value, str) and value.strip()
+        }
+        names.update(
+            (name, value)
+            for name, value in (data or {}).get("classes", {}).items()
+            if isinstance(value, str) and value.strip()
+        )
+        self._class_names[game] = (fingerprint, stamp, names)
+        return dict(names)
+
+    @property
+    def translation_cache(self) -> Path:
+        return self.cache_dir / "mt_cache_ko.json"

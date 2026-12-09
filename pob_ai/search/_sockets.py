@@ -93,13 +93,15 @@ def reserve_link(
     return socket_space(remaining, groups)
 
 
-def main_support_target(skills: dict[str, Any]) -> tuple[int, str | None]:
+def main_support_target(
+    skills: dict[str, Any], *, equipment_links_skills: bool = True
+) -> tuple[int, str | None]:
     """주 스킬을 보조할 편집 가능 그룹 번호와 새 그룹에 필요한 장비 슬롯."""
     groups, index = skills["groups"], skills["mainSocketGroup"]
     if not 1 <= index <= len(groups):
         raise SearchError("the build has no main socket group")
     main = groups[index - 1]
-    if not main.get("source"):
+    if not equipment_links_skills or not main.get("source"):
         return index, None
     slot = main.get("slot")
     if not slot or not any(g.get("sourceSlot") == slot for g in main["gems"]):
@@ -118,6 +120,10 @@ def main_support_target(skills: dict[str, Any]) -> tuple[int, str | None]:
 def main_link_limit(engine: Engine, limit: int) -> int:
     skills = engine.get_skills()
     groups = skills["groups"]
+    if not engine.profile.equipment_links_skills:
+        if groups and groups[skills["mainSocketGroup"] - 1].get("noSupports"):
+            return 0
+        return min(limit, 1 + engine.profile.max_supports)
     if not groups:
         return limit
     main = groups[skills["mainSocketGroup"] - 1]

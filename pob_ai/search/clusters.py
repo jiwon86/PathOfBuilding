@@ -360,6 +360,8 @@ def _search(
                     refunded,
                     options.max_refunds,
                     points["available"],
+                    preserve_passive_utility=tree.preserve_passive_utility,
+                    allow_unsupported=tree.allow_unsupported,
                 ):
                     break
                 names = [

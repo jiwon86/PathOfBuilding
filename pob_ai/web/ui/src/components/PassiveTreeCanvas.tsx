@@ -1,0 +1,2837 @@
+// PoE1 / PoE2 패시브 트리 60fps HTML5 Canvas 인터랙티브 렌더러 (공식 노드 아이콘·프레임 + 3안 Diff 오버레이)
+
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Compass, HelpCircle, Maximize2, Minus, Plus, Search, Target, X } from "lucide-react";
+import { api } from "../api";
+import { useGameI18n } from "../gameI18n";
+import { useI18n } from "../i18n";
+import { usePoeKeywords } from "./PoeKeywords";
+import { PoeItemTooltip, PoePassiveTooltip } from "./PoeTooltip";
+import type {
+  GameCatalogue,
+  GameId,
+  NodeDeltaResponse,
+  SinTreeOverlay,
+  SlotEntry,
+  TreeAssetManifest,
+  TreeLayout,
+  TreeLayoutNode,
+  TreeSpriteRect,
+  VariantResult,
+} from "../types";
+
+interface Props {
+  sessionId?: string;
+  deltaSignature?: string;
+  layout: TreeLayout | null;
+  catalogue?: GameCatalogue | null;
+  allocatedIds: number[];
+  slots?: SlotEntry[];
+  weaponSets?: Record<string, 1 | 2>;
+  attributeChoices?: Record<string, { name: string; icon?: string | null; stats?: string[] }>;
+  activeWeaponSet?: 1 | 2;
+  allocMode?: 0 | 1 | 2;
+  onChangeAllocMode?: (mode: 0 | 1 | 2) => void;
+  treePoints?: Record<string, number>;
+  selectedClass?: string | null;
+  selectedAscendancy?: string | null;
+  secondaryAscendancy?: string | null;
+  hasBloodline?: boolean;
+  level?: number;
+  diffVariant?: VariantResult | null;
+  focusDiffSignal?: number;
+  sinOverlay?: SinTreeOverlay | null;
+  sinHighlight?: { ids: number[]; seq: number } | null;
+  onClearSinHighlight?: () => void;
+  onToggleNode: (
+    node: TreeLayoutNode,
+    currentlyAllocated: boolean,
+    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: 0 | 1 | 2 },
+  ) => void;
+  onOpenItemSlot?: (slotName: string) => void;
+  onChangeCharacter?: (
+    patch: {
+      className?: string;
+      ascendancy?: string;
+      bloodline?: string;
+      level?: number;
+      activeWeaponSet?: 1 | 2;
+    },
+    thenAllocateNodeId?: number,
+  ) => void;
+  busy?: boolean;
+}
+
+interface LoadedAtlas {
+  game: GameId;
+  treeVersion: string;
+  manifest: TreeAssetManifest;
+  images: Record<string, HTMLImageElement>;
+  byUrl: Map<string, HTMLImageElement>;
+  retriedStale?: boolean;
+}
+
+// 게임·트리 버전별 스프라이트 매니페스트 및 이미지 캐시 (핫픽스 버전 변경 시 자동 재검증)
+const atlasCache = new Map<string, LoadedAtlas>();
+const atlasPending = new Map<string, Promise<LoadedAtlas | null>>();
+// 패시브 트리 주얼 소켓에 장착된 주얼 WebP 아트워크 이미지 캐시
+const jewelImageCache = new Map<string, HTMLImageElement>();
+
+function ensureJewelImage(url: string, onReady: () => void): HTMLImageElement | null {
+  if (!url) return null;
+  let img = jewelImageCache.get(url);
+  if (!img) {
+    img = new Image();
+    img.decoding = "async";
+    img.addEventListener("load", onReady, { once: true });
+    img.src = url;
+    jewelImageCache.set(url, img);
+    return null;
+  }
+  if (!img.complete) {
+    img.addEventListener("load", onReady, { once: true });
+    return null;
+  }
+  return img.naturalWidth > 0 ? img : null;
+}
+
+function jewelRarityStroke(rarity?: string): string {
+  const r = (rarity || "").toUpperCase();
+  if (r === "UNIQUE" || r === "RELIC") return "#d97736";
+  if (r === "RARE") return "#f5df78";
+  if (r === "MAGIC") return "#8888ff";
+  return "#cbd5e1";
+}
+
+function ensureSheetImage(
+  atlas: LoadedAtlas,
+  sheetKey: string,
+  onImageReady: () => void,
+  onStaleError?: () => void,
+): HTMLImageElement | null {
+  const existing = atlas.images[sheetKey];
+  if (existing) {
+    if (!existing.complete) {
+      existing.addEventListener("load", onImageReady, { once: true });
+    }
+    return existing;
+  }
+  const sheetVal = atlas.manifest.sheets[sheetKey];
+  if (!sheetVal) return null;
+  const versionToken =
+    atlas.manifest.sheetVersions?.[sheetKey] ?? atlas.manifest.sheetVersions?.[sheetVal];
+  const url = api.treeAssetSheetUrl(atlas.game, atlas.treeVersion, sheetVal, versionToken);
+  let img = atlas.byUrl.get(url);
+  if (!img) {
+    img = new Image();
+    img.decoding = "async";
+    img.addEventListener("load", onImageReady, { once: true });
+    if (onStaleError) {
+      img.addEventListener("error", onStaleError, { once: true });
+    }
+    img.src = url;
+    atlas.byUrl.set(url, img);
+  } else if (!img.complete) {
+    img.addEventListener("load", onImageReady, { once: true });
+  }
+  atlas.images[sheetKey] = img;
+  return img;
+}
+
+function getOrLoadAtlas(
+  game: GameId,
+  treeVersion: string,
+  onImageReady: () => void,
+  forceRefresh = false,
+  onRefreshed?: (atlas: LoadedAtlas) => void,
+): Promise<LoadedAtlas | null> {
+  const key = `${game}:${treeVersion}`;
+  if (!forceRefresh) {
+    const existing = atlasPending.get(key);
+    if (existing) {
+      return existing.then((res) => {
+        if (res) {
+          for (const img of Object.values(res.images)) {
+            if (!img.complete) {
+              img.addEventListener("load", onImageReady, { once: true });
+            }
+          }
+        }
+        return res;
+      });
+    }
+  }
+
+  const prev = atlasCache.get(key);
+  const req = api
+    .treeAssetsManifest(game, treeVersion)
+    .then((manifest) => {
+      // 동일 버전 토큰의 이미지 인스턴스는 그대로 재사용하고, 핫픽스로 바뀐 시트만 새 URL로 로드
+      const reuseByUrl = new Map(
+        [...(prev?.byUrl ?? [])].filter(([, img]) => !img.complete || img.naturalWidth > 0),
+      );
+      const loaded: LoadedAtlas = {
+        game,
+        treeVersion,
+        manifest,
+        images: {},
+        byUrl: reuseByUrl,
+        retriedStale: forceRefresh,
+      };
+      const handleStale = () => {
+        if (loaded.retriedStale) return;
+        loaded.retriedStale = true;
+        atlasCache.delete(key);
+        void getOrLoadAtlas(game, treeVersion, onImageReady, true).then((fresh) => {
+          if (fresh) onRefreshed?.(fresh);
+          onImageReady();
+        });
+      };
+      // 노드 아이콘·프레임 및 공용 그룹 배경 시트는 즉시 프리로드하고, 대용량 어센던시/중앙 초상화 시트는 뷰포트 진입 시 온디맨드 로드
+      const eagerSheets = new Set<string>();
+      for (const states of Object.values(manifest.icons)) {
+        for (const rect of Object.values(states)) {
+          if (rect?.sheet) eagerSheets.add(rect.sheet);
+        }
+      }
+      for (const states of Object.values(manifest.frames)) {
+        for (const rect of Object.values(states)) {
+          if (rect?.sheet) eagerSheets.add(rect.sheet);
+        }
+      }
+      for (const [bgName, rect] of Object.entries(manifest.backgrounds ?? {})) {
+        if (
+          rect?.sheet &&
+          (bgName.startsWith("PSGroupBackground") ||
+            bgName.startsWith("GroupBackground") ||
+            bgName === "Background2" ||
+            bgName === "Background1")
+        ) {
+          eagerSheets.add(rect.sheet);
+        }
+      }
+      for (const sheetKey of eagerSheets) {
+        ensureSheetImage(loaded, sheetKey, onImageReady, handleStale);
+      }
+      atlasCache.set(key, loaded);
+      atlasPending.delete(key);
+      return loaded;
+    })
+    .catch(() => {
+      atlasPending.delete(key);
+      return prev ?? null;
+    });
+
+  atlasPending.set(key, req);
+  return req;
+}
+
+function resolveNodeIcon(
+  node: TreeLayoutNode,
+  manifest: TreeAssetManifest | null,
+  active: boolean,
+  canAlloc: boolean,
+): TreeSpriteRect | null {
+  if (!manifest) return null;
+  const icons = manifest.icons;
+
+  // PoE2 OnlyImage는 클러스터 뒤 배경 워터마크(activeEffectImage) 전용 — 일반 노드 아이콘 폴백 금지
+  if (node.type === "OnlyImage") {
+    const imgKey = node.activeEffectImage;
+    if (!imgKey) return null;
+    const entry = icons[imgKey];
+    return entry ? entry.active || entry.inactive || null : null;
+  }
+
+  // 마스터리 노드는 activeIcon / inactiveIcon을 우선 참조
+  if (node.type === "Mastery") {
+    const activeEntry = node.activeIcon ? icons[node.activeIcon] : undefined;
+    const inactiveEntry = node.inactiveIcon ? icons[node.inactiveIcon] : undefined;
+    const genericEntry = node.icon ? icons[node.icon] : undefined;
+    if (active) {
+      return (
+        activeEntry?.selected ||
+        activeEntry?.active ||
+        genericEntry?.selected ||
+        genericEntry?.active ||
+        inactiveEntry?.active ||
+        genericEntry?.inactive ||
+        null
+      );
+    }
+    if (canAlloc) {
+      return (
+        inactiveEntry?.connected ||
+        genericEntry?.connected ||
+        inactiveEntry?.inactive ||
+        genericEntry?.inactive ||
+        activeEntry?.active ||
+        null
+      );
+    }
+    return (
+      inactiveEntry?.inactive ||
+      genericEntry?.inactive ||
+      activeEntry?.inactive ||
+      genericEntry?.active ||
+      null
+    );
+  }
+
+  const key = active
+    ? node.iconKey || node.activeIcon || node.icon || node.inactiveIcon
+    : node.iconKey || node.inactiveIcon || node.icon || node.activeIcon;
+  if (!key) return null;
+  const entry = icons[key] || (node.icon ? icons[node.icon] : undefined);
+  if (!entry) return null;
+  return active ? entry.active || entry.inactive || null : entry.inactive || entry.active || null;
+}
+
+function resolveNodeFrame(
+  node: TreeLayoutNode,
+  manifest: TreeAssetManifest | null,
+  active: boolean,
+  canAlloc: boolean,
+): TreeSpriteRect | null {
+  if (!manifest || node.type === "OnlyImage") return null;
+  const pick = (group?: {
+    alloc?: TreeSpriteRect | null;
+    unalloc?: TreeSpriteRect | null;
+    canAlloc?: TreeSpriteRect | null;
+  }): TreeSpriteRect | null => {
+    if (!group) return null;
+    if (active) return group.alloc || group.canAlloc || group.unalloc || null;
+    if (canAlloc) return group.canAlloc || group.unalloc || group.alloc || null;
+    return group.unalloc || group.canAlloc || group.alloc || null;
+  };
+
+  // Track A의 개별 노드 frameKey가 있으면 최우선 적용 (PoE2 전직·Oracle·특수 소켓 등)
+  const explicitKey = node.frameKey || node.frame;
+  if (explicitKey && manifest.frames[explicitKey]) {
+    const custom = pick(manifest.frames[explicitKey]);
+    if (custom) return custom;
+  }
+
+  if (node.ascendancy) {
+    const asc = manifest.ascendancyFrames?.[node.ascendancy];
+    const isLarge = node.type === "Notable" || node.type === "Keystone" || node.isAscendancyStart;
+    const fromAsc = pick(isLarge ? asc?.large : asc?.small);
+    if (fromAsc) return fromAsc;
+    const fromGenericAsc = pick(manifest.frames[isLarge ? "AscendNotable" : "AscendNormal"]);
+    if (fromGenericAsc) return fromGenericAsc;
+  }
+
+  return pick(manifest.frames[node.type]);
+}
+
+function drawSpriteCentered(
+  ctx: CanvasRenderingContext2D,
+  images: Record<string, HTMLImageElement>,
+  rect: TreeSpriteRect | null,
+  cx: number,
+  cy: number,
+  diameter: number,
+): boolean {
+  if (!rect || rect.w <= 0 || rect.h <= 0) return false;
+  const img = images[rect.sheet];
+  if (!img || !img.complete || img.naturalWidth === 0) return false;
+  const scale = diameter / Math.max(rect.w, rect.h);
+  const dw = rect.w * scale;
+  const dh = rect.h * scale;
+  ctx.drawImage(img, rect.x, rect.y, rect.w, rect.h, cx - dw / 2, cy - dh / 2, dw, dh);
+  return true;
+}
+
+// PoB1 / PoB2 원본 PassiveTree.lua GetNodeTargetSize 및 DrawAsset 비율 준수
+function getNodeRadiusMetrics(
+  n: TreeLayoutNode,
+  game: GameId = "poe2",
+): { baseR: number; frameMult: number } {
+  if (game === "poe2") {
+    // PoB2 PassiveTree.lua:821-879 (DrawAsset은 width를 반지름으로 그려 지름 = width * 2)
+    if (n.isAscendancyStart || n.type === "AscendClassStart") {
+      return { baseR: 50, frameMult: 1.0 };
+    }
+    if (n.containsJewelSocket) {
+      return { baseR: 80, frameMult: 1.0 };
+    }
+    if (n.type === "Socket") {
+      return { baseR: 76, frameMult: 1.0 };
+    }
+    if (n.type === "Keystone") {
+      return { baseR: 82, frameMult: 120 / 82 };
+    }
+    if (n.ascendancy) {
+      if (n.type === "Normal") {
+        // PoB2 어센던시 소형 노드: 아이콘 반지름 37, 전용 프레임 반지름 80 (Ø160)
+        return { baseR: 37, frameMult: 80 / 37 };
+      }
+      // PoB2 어센던시 주요 노드: 아이콘 반지름 54, 전용 프레임 반지름 100 (Ø200)
+      return { baseR: 54, frameMult: 100 / 54 };
+    }
+    if (n.type === "Notable") {
+      return { baseR: 54, frameMult: 80 / 54 };
+    }
+    if (n.type === "ClassStart") {
+      return { baseR: 37, frameMult: 1.0 };
+    }
+    // PoB2 일반 소형 노드: 아이콘 반지름 37, 프레임 반지름 54 (Ø108)
+    return { baseR: 37, frameMult: 54 / 37 };
+  }
+
+  // PoE1 PassiveTreeView.lua:1306 (DrawAsset = sprite.w * 1.33 반지름 기준)
+  if (n.isAscendancyStart || n.type === "AscendClassStart") {
+    return { baseR: 42, frameMult: 1.0 };
+  }
+  if (n.type === "Keystone") {
+    return { baseR: 72, frameMult: 110 / 72 };
+  }
+  if (n.type === "Socket" || n.containsJewelSocket) {
+    return { baseR: 62, frameMult: 78 / 62 };
+  }
+  if (n.type === "Mastery") {
+    return { baseR: 56, frameMult: 70 / 56 };
+  }
+  if (n.type === "Notable") {
+    // PoE1 어센던시·블러드라인 주요 노드는 일반 주요(77)보다 큰 전용 프레임(82)
+    return n.ascendancy
+      ? { baseR: 54, frameMult: 82 / 54 }
+      : { baseR: 50, frameMult: 77 / 50 };
+  }
+  if (n.type === "ClassStart") {
+    return { baseR: 50, frameMult: 1.4 };
+  }
+  return n.ascendancy
+    ? { baseR: 38, frameMult: 56 / 38 }
+    : { baseR: 36, frameMult: 52 / 36 };
+}
+
+export const PassiveTreeCanvas: React.FC<Props> = ({
+  sessionId,
+  deltaSignature = "",
+  layout,
+  catalogue = null,
+  allocatedIds,
+  slots,
+  weaponSets,
+  attributeChoices,
+  activeWeaponSet = 1,
+  allocMode: controlledAllocMode,
+  onChangeAllocMode,
+  treePoints,
+  selectedClass,
+  selectedAscendancy,
+  secondaryAscendancy,
+  hasBloodline = false,
+  level = 90,
+  diffVariant,
+  focusDiffSignal = 0,
+  sinOverlay = null,
+  sinHighlight = null,
+  onClearSinHighlight,
+  onToggleNode,
+  onOpenItemSlot,
+  onChangeCharacter,
+  busy = false,
+}) => {
+  const { isKo, t } = useI18n();
+  const { translateClass, translateItemName, translateNode } = useGameI18n();
+  const { hasOpenPopups, hasOpenPopupsRef } = usePoeKeywords();
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const tooltipHoverRef = useRef(false);
+  const hideTimerRef = useRef<number | null>(null);
+  const [tooltipPos, setTooltipPos] = useState<{ left: number; top: number; visible: boolean }>({
+    left: 0,
+    top: 0,
+    visible: false,
+  });
+  // 노드 호버 시 실시간 PoB 할당·해제 + / - 스탯 변화량 상태 및 세션별 LRU 캐시
+  const [hoveredDelta, setHoveredDelta] = useState<NodeDeltaResponse | null>(null);
+  const [deltaLoading, setDeltaLoading] = useState(false);
+  const deltaCacheRef = useRef<Map<string, NodeDeltaResponse>>(new Map());
+  const lastDeltaSigRef = useRef(deltaSignature);
+  if (lastDeltaSigRef.current !== deltaSignature) {
+    lastDeltaSigRef.current = deltaSignature;
+    deltaCacheRef.current.clear();
+  }
+  // PoE2 무기 세트 할당 모드 (0=공용 일반, 1=무기 세트 I, 2=무기 세트 II) 및 능력치 3택 팝오버
+  const [localAllocMode, setLocalAllocMode] = useState<0 | 1 | 2>(0);
+  const allocMode: 0 | 1 | 2 = controlledAllocMode ?? localAllocMode;
+  const setAllocMode = (mode: 0 | 1 | 2) => {
+    if (onChangeAllocMode) {
+      onChangeAllocMode(mode);
+    } else {
+      setLocalAllocMode(mode);
+    }
+  };
+  const [attrPicker, setAttrPicker] = useState<{
+    node: TreeLayoutNode;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [modeNotice, setModeNotice] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [atlas, setAtlas] = useState<LoadedAtlas | null>(null);
+  const [hovered, setHovered] = useState<{
+    node: TreeLayoutNode;
+    sx: number;
+    sy: number;
+    isCenterCopy?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (layout?.game !== "poe2") {
+      setLocalAllocMode(0);
+      setAttrPicker(null);
+    }
+  }, [layout?.game]);
+
+  useEffect(() => {
+    if (!attrPicker) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setAttrPicker(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [attrPicker]);
+
+  const showModeNotice = (msg: string) => {
+    setModeNotice(msg);
+    window.setTimeout(() => {
+      setModeNotice((prev) => (prev === msg ? null : prev));
+    }, 2600);
+  };
+
+  // PoE2 스탯 선택 노드(힘/민/지)가 이미 할당된 경우 선택된 능력치의 이름·아이콘·스탯을 반영
+  const resolveEffectiveNode = (node: TreeLayoutNode): TreeLayoutNode => {
+    const chosen = attributeChoices?.[String(node.id)];
+    if (!chosen) return node;
+    return {
+      ...node,
+      name: chosen.name || node.name,
+      icon: chosen.icon || node.icon,
+      stats: chosen.stats && chosen.stats.length > 0 ? chosen.stats : node.stats,
+    };
+  };
+
+  const getNodeWeaponSet = (nodeId: number): 0 | 1 | 2 => {
+    const ws = weaponSets?.[String(nodeId)];
+    return ws === 1 || ws === 2 ? ws : 0;
+  };
+
+  // PoE2 규칙: 키스톤·주얼 소켓·전직 노드는 공용(0) 전용으로 무기 세트 포인트 사용 불가
+  const isWeaponSetForbidden = (node: TreeLayoutNode): boolean =>
+    Boolean(
+      node.ascendancy ||
+        node.type === "Keystone" ||
+        node.type === "Socket" ||
+        node.containsJewelSocket,
+    );
+
+  // 현재 선택된 주/보조 전직의 포인트 상한(8/8) 초과 여부 계산 (최단 경로 비용 포함)
+  const checkAscendancyCap = (
+    node: TreeLayoutNode,
+  ): { exceeded: boolean; cost: number; used: number; avail: number } | null => {
+    if (!node.ascendancy || node.isAscendancyStart || node.type === "AscendClassStart") {
+      return null;
+    }
+    if (allocSet.has(node.id)) return null;
+    const isSecondary =
+      Boolean(secondaryAscendancy) && node.ascendancy === secondaryAscendancy;
+    const ascBg = layout?.ascendancies?.find((a) => a.name === selectedAscendancy);
+    const isPrimary =
+      node.ascendancy === selectedAscendancy ||
+      (Boolean(ascBg?.replace) && node.ascendancy === ascBg?.replace);
+    if (!isPrimary && !isSecondary) return null;
+
+    const ascUsed = treePoints?.ascendancyUsed ?? 0;
+    const ascAvail = treePoints?.ascendancyAvailable ?? 8;
+    const secUsed = treePoints?.secondaryAscendancyUsed ?? 0;
+    const secAvail = treePoints?.secondaryAscendancyAvailable ?? 8;
+
+    // 동일 전직 서브그래프 내 최단 미할당 경로 길이(BFS)로 필요 전직 포인트 계산
+    let cost = 1;
+    if (layout) {
+      const dist = new Map<number, number>();
+      const queue: number[] = [];
+      for (const n of layout.nodes) {
+        if (n.ascendancy === node.ascendancy && allocSet.has(n.id)) {
+          dist.set(n.id, 0);
+          queue.push(n.id);
+        }
+      }
+      let head = 0;
+      while (head < queue.length) {
+        const curId = queue[head++];
+        const curDist = dist.get(curId) ?? 0;
+        if (curId === node.id) {
+          cost = Math.max(1, curDist);
+          break;
+        }
+        const curNode = nodeMap.get(curId);
+        if (!curNode) continue;
+        for (const nbId of curNode.linked) {
+          if (dist.has(nbId)) continue;
+          const nb = nodeMap.get(nbId);
+          if (!nb || nb.ascendancy !== node.ascendancy) continue;
+          dist.set(nbId, curDist + (allocSet.has(nbId) ? 0 : 1));
+          queue.push(nbId);
+        }
+      }
+    }
+
+    if (isSecondary && secUsed + cost > secAvail) {
+      return { exceeded: true, cost, used: secUsed, avail: secAvail };
+    }
+    if (ascUsed + cost > ascAvail) {
+      return { exceeded: true, cost, used: ascUsed, avail: ascAvail };
+    }
+    return { exceeded: false, cost, used: ascUsed, avail: ascAvail };
+  };
+
+  // 카메라 변환 상태 (월드 좌표 -> 스크린 좌표)
+  const camRef = useRef({ x: 0, y: 0, zoom: 0.055 });
+  const dragRef = useRef<{ active: boolean; moved: boolean; lx: number; ly: number }>({
+    active: false,
+    moved: false,
+    lx: 0,
+    ly: 0,
+  });
+  const [renderTick, setRenderTick] = useState(0);
+
+  const allocSet = useMemo(() => new Set(allocatedIds), [allocatedIds]);
+
+  // 주얼 소켓 nodeId -> SlotEntry 매핑 + 활성 주얼/성유로 직접 부여된 패시브 노드 ID 매핑
+  const jewelSlotByNodeId = useMemo(() => {
+    const m = new Map<number, SlotEntry>();
+    for (const s of slots ?? []) {
+      if (s.kind === "jewel" && typeof s.nodeId === "number") {
+        m.set(s.nodeId, s);
+      }
+    }
+    return m;
+  }, [slots]);
+
+  const grantedNodeSources = useMemo(() => {
+    const m = new Map<number, string[]>();
+    for (const s of slots ?? []) {
+      if (!s.active || !s.item?.grantedNodeIds?.length) continue;
+      const srcName = s.item.title || s.item.name;
+      for (const nid of s.item.grantedNodeIds) {
+        const list = m.get(nid) ?? [];
+        if (!list.includes(srcName)) list.push(srcName);
+        m.set(nid, list);
+      }
+    }
+    return m;
+  }, [slots]);
+
+  // 현재 호버 중인 주얼의 반경 및 비연결 할당 가능 후보(allocatableNodeIds)
+  const hoveredJewelSlot = useMemo(() => {
+    if (!hovered) return null;
+    const s = jewelSlotByNodeId.get(hovered.node.id);
+    return s?.item ? s : null;
+  }, [hovered, jewelSlotByNodeId]);
+
+  const hoveredAllocatableSet = useMemo(() => {
+    const s = new Set<number>();
+    if (!hoveredJewelSlot?.active || !hoveredJewelSlot.item) return s;
+    const radii =
+      hoveredJewelSlot.item.jewelRadii ??
+      (hoveredJewelSlot.item.jewelRadius ? [hoveredJewelSlot.item.jewelRadius] : []);
+    for (const jr of radii) {
+      if (jr.active && jr.allocatableNodeIds) {
+        for (const id of jr.allocatableNodeIds) s.add(id);
+      }
+    }
+    return s;
+  }, [hoveredJewelSlot]);
+  // 현재 할당된 노드는 유지하고, 미할당 추천 추가 노드만 고유 시안 색상으로 겹쳐 표시
+  const addedSet = useMemo(() => {
+    const s = new Set<number>();
+    for (const id of diffVariant?.changes?.tree?.allocated ?? []) {
+      if (!allocSet.has(id)) s.add(id);
+    }
+    if (sinOverlay?.visible) {
+      for (const id of sinOverlay.addIds) {
+        if (!allocSet.has(id)) s.add(id);
+      }
+    }
+    return s;
+  }, [allocSet, diffVariant, sinOverlay]);
+
+  const refundedSet = useMemo(() => {
+    const s = new Set<number>();
+    for (const id of diffVariant?.changes?.tree?.refunded ?? []) {
+      if (allocSet.has(id)) s.add(id);
+    }
+    if (sinOverlay?.visible) {
+      for (const id of sinOverlay.refundIds) {
+        if (allocSet.has(id)) s.add(id);
+      }
+    }
+    return s;
+  }, [allocSet, diffVariant, sinOverlay]);
+
+  // 씬(Sin) 추천 목표 노드의 순위 배지(#1, #2, #3) 매핑
+  const sinRankMap = useMemo(() => {
+    const m = new Map<number, number>();
+    if (sinOverlay?.visible && sinOverlay.rankedTargetIds) {
+      sinOverlay.rankedTargetIds.forEach((id, idx) => {
+        if (!m.has(id)) m.set(id, idx + 1);
+      });
+    }
+    return m;
+  }, [sinOverlay]);
+
+  const sinHighlightSet = useMemo(
+    () => new Set<number>(sinHighlight?.ids ?? []),
+    [sinHighlight],
+  );
+  // 호버 중인 노드의 경로(할당 시) 또는 연쇄 해제(해제 시) 미리보기 노드 집합
+  const hoverPreviewSet = useMemo(() => {
+    if (!hoveredDelta || !hoveredDelta.reachable || hoveredDelta.pathIds.length <= 1) {
+      return new Set<number>();
+    }
+    return new Set<number>(hoveredDelta.pathIds);
+  }, [hoveredDelta]);
+
+  // 노드 호버 시 85ms 디바운스 후 실제 PoB 할당/해제 변화량 조회 (캐시 히트 시 즉시 표시)
+  useEffect(() => {
+    const node = hovered?.node;
+    if (
+      !node ||
+      !sessionId ||
+      !layout ||
+      node.type === "ClassStart" ||
+      node.type === "AscendClassStart" ||
+      node.type === "OnlyImage" ||
+      (node.type === "Mastery" && !allocSet.has(node.id))
+    ) {
+      setHoveredDelta(null);
+      setDeltaLoading(false);
+      return;
+    }
+    // 비활성 타 전직 노드는 클릭 시 전직 전환이므로 할당 변화량 조회 생략
+    if (
+      node.ascendancy &&
+      node.ascendancy !== selectedAscendancy &&
+      node.ascendancy !== secondaryAscendancy
+    ) {
+      setHoveredDelta(null);
+      setDeltaLoading(false);
+      return;
+    }
+
+    // PoE2 무기 세트 브러시 모드에서 공용/타 세트 할당 노드는 클릭 시 해제가 아닌 전환·차단이므로 회수 미리보기 생략
+    if (
+      layout.game === "poe2" &&
+      allocMode > 0 &&
+      allocSet.has(node.id) &&
+      getNodeWeaponSet(node.id) !== allocMode
+    ) {
+      setHoveredDelta(null);
+      setDeltaLoading(false);
+      return;
+    }
+
+    const wsParam: 0 | 1 | 2 | undefined =
+      layout.game === "poe2" && allocMode > 0 && !allocSet.has(node.id) ? allocMode : undefined;
+    const cacheKey = `${deltaSignature}:${node.id}:${wsParam ?? 0}`;
+    const cached = deltaCacheRef.current.get(cacheKey);
+    if (cached) {
+      // LRU 접근 순서 갱신
+      deltaCacheRef.current.delete(cacheKey);
+      deltaCacheRef.current.set(cacheKey, cached);
+      setHoveredDelta(cached);
+      setDeltaLoading(false);
+      return;
+    }
+
+    setHoveredDelta(null);
+    setDeltaLoading(true);
+    const ac = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api
+        .treeNodeDelta(sessionId, node.id, { weaponSet: wsParam, signal: ac.signal })
+        .then((res) => {
+          if (ac.signal.aborted) return;
+          if (deltaCacheRef.current.size >= 200) {
+            const firstKey = deltaCacheRef.current.keys().next().value;
+            if (firstKey !== undefined) deltaCacheRef.current.delete(firstKey);
+          }
+          deltaCacheRef.current.set(cacheKey, res);
+          setHoveredDelta(res);
+          setDeltaLoading(false);
+        })
+        .catch(() => {
+          if (!ac.signal.aborted) {
+            setHoveredDelta(null);
+            setDeltaLoading(false);
+          }
+        });
+    }, 85);
+
+    return () => {
+      window.clearTimeout(timer);
+      ac.abort();
+    };
+  }, [
+    hovered?.node.id,
+    sessionId,
+    deltaSignature,
+    layout?.game,
+    allocMode,
+    allocSet,
+    selectedAscendancy,
+    secondaryAscendancy,
+  ]);
+
+  const nodeMap = useMemo(() => {
+    const m = new Map<number, TreeLayoutNode>();
+    if (layout) {
+      for (const n of layout.nodes) m.set(n.id, n);
+    }
+    return m;
+  }, [layout]);
+
+  // PoE2 인게임처럼 선택된 전직(어센던시) 노드 트리를 중앙 초상화(0, 0) 위에 동일 비율로 투영
+  const centerAscProjection = useMemo(() => {
+    if (
+      !layout ||
+      layout.game !== "poe2" ||
+      !selectedClass ||
+      !selectedAscendancy ||
+      selectedAscendancy === "None"
+    ) {
+      return null;
+    }
+    const cp = layout.centerPortraits?.[selectedClass];
+    if (!cp) return null;
+    const ascBg = layout.ascendancies?.find((a) => a.name === selectedAscendancy);
+    if (!ascBg) return null;
+    // 대체 전직(예: Abyssal Lich -> Lich)은 원본 전직 노드를 공유
+    let srcNodes = layout.nodes.filter((n) => n.ascendancy === selectedAscendancy);
+    if (srcNodes.length === 0 && ascBg.replace) {
+      srcNodes = layout.nodes.filter((n) => n.ascendancy === ascBg.replace);
+    }
+    if (srcNodes.length === 0) return null;
+    const dx = cp.x - ascBg.x;
+    const dy = cp.y - ascBg.y;
+    const projectedNodes = srcNodes.map((n) => ({
+      ...n,
+      x: n.x + dx,
+      y: n.y + dy,
+    }));
+    const byId = new Map<number, TreeLayoutNode>();
+    for (const pn of projectedNodes) byId.set(pn.id, pn);
+    return { dx, dy, nodes: projectedNodes, byId };
+  }, [layout, selectedClass, selectedAscendancy]);
+
+  // 현재 할당 모드에서 바로 연결·할당 가능한 인접 미할당 노드 계산 (PoE2 타 무기 세트 경로·전직 포인트 상한 제외)
+  const canAllocSet = useMemo(() => {
+    const s = new Set<number>();
+    if (!layout) return s;
+    const isPoe2Ws = layout.game === "poe2" && allocMode > 0;
+    const ascUsed = treePoints?.ascendancyUsed ?? 0;
+    const ascAvail = treePoints?.ascendancyAvailable ?? 8;
+    const secUsed = treePoints?.secondaryAscendancyUsed ?? 0;
+    const secAvail = treePoints?.secondaryAscendancyAvailable ?? 8;
+    for (const n of layout.nodes) {
+      if (!allocSet.has(n.id)) continue;
+      if (isPoe2Ws) {
+        const ws = weaponSets?.[String(n.id)];
+        if (ws && ws !== allocMode) continue;
+      }
+      for (const nb of n.linked) {
+        if (allocSet.has(nb)) continue;
+        const nbNode = nodeMap.get(nb);
+        if (isPoe2Ws && nbNode && isWeaponSetForbidden(nbNode)) continue;
+        if (nbNode?.ascendancy) {
+          if (ascUsed >= ascAvail) continue;
+          if (secondaryAscendancy && nbNode.ascendancy === secondaryAscendancy && secUsed >= secAvail) {
+            continue;
+          }
+        }
+        s.add(nb);
+      }
+    }
+    return s;
+  }, [layout, allocSet, allocMode, weaponSets, nodeMap, treePoints, secondaryAscendancy]);
+
+  const matchedSet = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q || !layout) return new Set<number>();
+    const hits = new Set<number>();
+    for (const n of layout.nodes) {
+      // 네이티브 PoB(PassiveTreeView.lua)와 동일하게 장식용 OnlyImage 및 ClassStart는 검색 제외
+      if (n.type === "OnlyImage" || n.type === "ClassStart") continue;
+      if (layout.game === "poe2" && n.type === "Mastery") continue;
+      if (
+        n.name.toLowerCase().includes(q) ||
+        n.stats.some((s) => s.toLowerCase().includes(q))
+      ) {
+        hits.add(n.id);
+        continue;
+      }
+      // KOR 모드에서는 공식 한국어 노드명·스탯으로도 동시 검색 지원
+      if (isKo) {
+        const tr = translateNode(layout.game, n);
+        if (
+          tr.name.text.toLowerCase().includes(q) ||
+          tr.stats.some((s) => s.text.toLowerCase().includes(q))
+        ) {
+          hits.add(n.id);
+        }
+      }
+    }
+    return hits;
+  }, [layout, search, isKo, translateNode]);
+
+  // 트리 버전 변경 시 스프라이트 매니페스트 및 시트 이미지 비동기 프리로드
+  useEffect(() => {
+    const game = layout?.game;
+    const treeVersion = layout?.treeVersion;
+    if (!game || !treeVersion) {
+      setAtlas(null);
+      return;
+    }
+    let alive = true;
+    const bump = () => {
+      if (alive) setRenderTick((tick) => tick + 1);
+    };
+    const showAtlas = (loaded: LoadedAtlas | null) => {
+      if (!alive) return;
+      setAtlas(loaded);
+      bump();
+    };
+    const refresh = () => {
+      void getOrLoadAtlas(game, treeVersion, bump, false, showAtlas).then(showAtlas);
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      alive = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [layout?.game, layout?.treeVersion]);
+
+  const fitNodes = (subset: TreeLayoutNode[]) => {
+    const wrap = wrapRef.current;
+    if (!wrap || subset.length === 0) return;
+    let minX = Infinity,
+      maxX = -Infinity,
+      minY = Infinity,
+      maxY = -Infinity;
+    for (const n of subset) {
+      if (n.x < minX) minX = n.x;
+      if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.y > maxY) maxY = n.y;
+    }
+    const w = Math.max(1, maxX - minX);
+    const h = Math.max(1, maxY - minY);
+    const rect = wrap.getBoundingClientRect();
+    const zoom = Math.min((rect.width * 0.82) / w, (rect.height * 0.82) / h, 0.28);
+    camRef.current = {
+      x: (minX + maxX) / 2,
+      y: (minY + maxY) / 2,
+      zoom: Math.max(0.025, zoom),
+    };
+    setRenderTick((t) => t + 1);
+  };
+
+  // 레이아웃 최초 로드 시 할당된 노드(또는 시작점/중앙 주변)로 자동 맞춤
+  useEffect(() => {
+    if (!layout || layout.nodes.length === 0) return;
+    const allocatedNodes = layout.nodes
+      .filter((n) => allocSet.has(n.id))
+      .map((n) => centerAscProjection?.byId.get(n.id) ?? n);
+    if (allocatedNodes.length >= 3) {
+      fitNodes(allocatedNodes);
+      return;
+    }
+    // 빈 새 빌드인 경우 중앙(0, 0) 주변 노드 기준으로 카메라를 맞춰 PoE2 중앙 어센던시 초상화와 시작 영역이 바로 보이게 함
+    const nearCenter = layout.nodes.filter(
+      (n) => Math.abs(n.x) <= 3200 && Math.abs(n.y) <= 3200,
+    );
+    fitNodes(nearCenter.length >= 10 ? nearCenter : layout.nodes.slice(0, 600));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layout?.game, layout?.treeVersion]);
+
+  // 추천안 변경 노드 포커스 요청 시 (+추가 / -회수 노드 영역으로 부드럽게 맞춤)
+  useEffect(() => {
+    if (!focusDiffSignal || !layout || !diffVariant) return;
+    const diffIds = new Set<number>([
+      ...(diffVariant.changes?.tree?.allocated ?? []),
+      ...(diffVariant.changes?.tree?.refunded ?? []),
+    ]);
+    const diffNodes = layout.nodes
+      .filter((n) => diffIds.has(n.id))
+      .map((n) => centerAscProjection?.byId.get(n.id) ?? n);
+    if (diffNodes.length > 0) {
+      fitNodes(diffNodes);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusDiffSignal]);
+
+  // 씬(Sin) 조언 카드에서 [트리에서 보기] 클릭 시 해당 노드 위치로 카메라 포커스
+  useEffect(() => {
+    if (!sinHighlight || !sinHighlight.seq || sinHighlight.ids.length === 0 || !layout) return;
+    const idSet = new Set<number>(sinHighlight.ids);
+    const targets = layout.nodes
+      .filter((n) => idSet.has(n.id))
+      .map((n) => centerAscProjection?.byId.get(n.id) ?? n);
+    if (targets.length === 0) return;
+    if (targets.length === 1) {
+      // 단일 추천 노드는 주변 연결 경로가 함께 보이도록 적정 줌(0.18)으로 중앙 정렬
+      camRef.current = { x: targets[0].x, y: targets[0].y, zoom: 0.18 };
+      setRenderTick((t) => t + 1);
+    } else {
+      fitNodes(targets);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sinHighlight?.seq, layout?.game, layout?.treeVersion]);
+
+  // 캔버스 리사이즈 감지
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap) return;
+    const obs = new ResizeObserver(() => setRenderTick((t) => t + 1));
+    obs.observe(wrap);
+    return () => obs.disconnect();
+  }, []);
+
+  // React 18 passive wheel 경고 방지를 위해 네이티브 non-passive wheel 리스너 등록
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.15 : 0.87;
+      camRef.current.zoom = Math.min(0.45, Math.max(0.018, camRef.current.zoom * factor));
+      setRenderTick((t) => t + 1);
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [layout]);
+
+  // 메인 캔버스 드로우 루프
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const wrap = wrapRef.current;
+    if (!canvas || !wrap || !layout) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const rect = wrap.getBoundingClientRect();
+    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    canvas.style.width = `${rect.width}px`;
+    canvas.style.height = `${rect.height}px`;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+
+    const cam = camRef.current;
+    const cx = rect.width / 2;
+    const cy = rect.height / 2;
+    const toScreenX = (wx: number) => cx + (wx - cam.x) * cam.zoom;
+    const toScreenY = (wy: number) => cy + (wy - cam.y) * cam.zoom;
+    const manifest = atlas?.manifest ?? null;
+    const images = atlas?.images ?? {};
+    const triggerRedraw = () => setRenderTick((tick) => tick + 1);
+    const triggerStaleReload = () => {
+      if (!atlas || atlas.retriedStale) return;
+      atlas.retriedStale = true;
+      atlasCache.delete(`${atlas.game}:${atlas.treeVersion}`);
+      void getOrLoadAtlas(atlas.game, atlas.treeVersion, triggerRedraw, true).then((fresh) => {
+        if (fresh) {
+          setAtlas(fresh);
+          setRenderTick((tick) => tick + 1);
+        }
+      });
+    };
+
+    // 0.0) 네이티브 트리 바탕 배경 (PoE1: Background2/1 타일 텍스처, PoE2: 원본 #080c11 옵시디언)
+    if (layout.game === "poe2") {
+      ctx.fillStyle = "#080c11";
+      ctx.fillRect(0, 0, rect.width, rect.height);
+    } else if (atlas && manifest?.backgrounds) {
+      const tileRect = manifest.backgrounds.Background2 ?? manifest.backgrounds.Background1;
+      if (tileRect && tileRect.w > 0 && tileRect.h > 0) {
+        const tileImg = ensureSheetImage(atlas, tileRect.sheet, triggerRedraw, triggerStaleReload);
+        if (tileImg && tileImg.complete && tileImg.naturalWidth > 0) {
+          // PoB1 PassiveTreeView.lua:554 원본 타일 비율 (w * 1.33 * 2.5)
+          const rawTilePx = tileRect.w * 3.325 * cam.zoom;
+          const tilePx = Math.max(24, rawTilePx);
+          const tilePy = Math.max(24, (tileRect.h / tileRect.w) * tilePx);
+          const tileWorldW = tilePx / cam.zoom;
+          const tileWorldH = tilePy / cam.zoom;
+          const wx0 = cam.x - cx / cam.zoom;
+          const wy0 = cam.y - cy / cam.zoom;
+          const wx1 = cam.x + cx / cam.zoom;
+          const wy1 = cam.y + cy / cam.zoom;
+          const ix0 = Math.floor(wx0 / tileWorldW);
+          const ix1 = Math.ceil(wx1 / tileWorldW);
+          const iy0 = Math.floor(wy0 / tileWorldH);
+          const iy1 = Math.ceil(wy1 / tileWorldH);
+          for (let iy = iy0; iy <= iy1; iy++) {
+            const sy = toScreenY(iy * tileWorldH);
+            for (let ix = ix0; ix <= ix1; ix++) {
+              const sx = toScreenX(ix * tileWorldW);
+              ctx.drawImage(
+                tileImg,
+                tileRect.x,
+                tileRect.y,
+                tileRect.w,
+                tileRect.h,
+                Math.floor(sx),
+                Math.floor(sy),
+                Math.ceil(tilePx) + 1,
+                Math.ceil(tilePy) + 1,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 0.1) PoE1 직업별 섹터 배경 문양 (BackgroundStr / Dex / Int / StrDex / StrInt / DexInt)
+    if (layout.game === "poe1" && atlas && manifest?.backgrounds && selectedClass) {
+      const classBg = layout.classBackdrops?.[selectedClass];
+      const spr = classBg ? manifest.backgrounds[classBg.asset] : undefined;
+      if (classBg && spr && spr.w > 0 && spr.h > 0) {
+        const dw = spr.w * 2.66 * cam.zoom;
+        const dh = spr.h * 2.66 * cam.zoom;
+        const sx = toScreenX(classBg.x);
+        const sy = toScreenY(classBg.y);
+        if (
+          sx + dw / 2 >= -120 &&
+          sx - dw / 2 <= rect.width + 120 &&
+          sy + dh / 2 >= -120 &&
+          sy - dh / 2 <= rect.height + 120
+        ) {
+          const img = ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
+          if (img && img.complete && img.naturalWidth > 0) {
+            ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, sx - dw / 2, sy - dh / 2, dw, dh);
+          }
+        }
+      }
+    }
+
+    // 0.2) PoE2 중앙 초상화 + 회전 활성 방향 링(BGTreeActive) + 중앙 황금 나침반 프레임(BGTree)
+    if (layout.game === "poe2" && atlas && manifest) {
+      const cp = selectedClass ? layout.centerPortraits?.[selectedClass] : undefined;
+      if (cp) {
+        const sx = toScreenX(cp.x);
+        const sy = toScreenY(cp.y);
+        const maxDim = Math.max(cp.width, cp.height, cp.bgWidth ?? 0, cp.activeWidth ?? 0) * cam.zoom;
+        if (
+          sx + maxDim / 2 >= -120 &&
+          sx - maxDim / 2 <= rect.width + 120 &&
+          sy + maxDim / 2 >= -120 &&
+          sy - maxDim / 2 <= rect.height + 120
+        ) {
+          // 1) 중앙 직업/어센던시 초상화
+          const centerAssetKey =
+            (selectedAscendancy && cp.ascendancyAssets?.[selectedAscendancy]) || cp.defaultAsset;
+          const centerSpr = centerAssetKey ? manifest.ascendancies?.[centerAssetKey] : undefined;
+          if (centerSpr && centerSpr.w > 0 && centerSpr.h > 0) {
+            const img = ensureSheetImage(atlas, centerSpr.sheet, triggerRedraw, triggerStaleReload);
+            if (img && img.complete && img.naturalWidth > 0) {
+              const dw = cp.width * cam.zoom;
+              const dh = cp.height * cam.zoom;
+              ctx.drawImage(
+                img,
+                centerSpr.x,
+                centerSpr.y,
+                centerSpr.w,
+                centerSpr.h,
+                sx - dw / 2,
+                sy - dh / 2,
+                dw,
+                dh,
+              );
+            }
+          }
+
+          // 2) 선택 직업 시작 노드를 가리키는 회전 포인터 링(BGTreeActive)
+          const activeSpr = cp.activeAsset ? manifest.backgrounds?.[cp.activeAsset] : undefined;
+          if (activeSpr && activeSpr.w > 0 && activeSpr.h > 0 && cp.activeWidth && cp.activeHeight) {
+            const img = ensureSheetImage(atlas, activeSpr.sheet, triggerRedraw, triggerStaleReload);
+            if (img && img.complete && img.naturalWidth > 0) {
+              const dw = cp.activeWidth * cam.zoom;
+              const dh = cp.activeHeight * cam.zoom;
+              ctx.save();
+              ctx.translate(sx, sy);
+              if (typeof cp.startAngle === "number" && Number.isFinite(cp.startAngle)) {
+                ctx.rotate(cp.startAngle);
+              }
+              ctx.drawImage(
+                img,
+                activeSpr.x,
+                activeSpr.y,
+                activeSpr.w,
+                activeSpr.h,
+                -dw / 2,
+                -dh / 2,
+                dw,
+                dh,
+              );
+              ctx.restore();
+            }
+          }
+
+          // 3) 중앙 황금 나침반 외곽 프레임(BGTree)
+          const frameSpr = cp.bgAsset ? manifest.backgrounds?.[cp.bgAsset] : undefined;
+          if (frameSpr && frameSpr.w > 0 && frameSpr.h > 0 && cp.bgWidth && cp.bgHeight) {
+            const img = ensureSheetImage(atlas, frameSpr.sheet, triggerRedraw, triggerStaleReload);
+            if (img && img.complete && img.naturalWidth > 0) {
+              const dw = cp.bgWidth * cam.zoom;
+              const dh = cp.bgHeight * cam.zoom;
+              ctx.drawImage(
+                img,
+                frameSpr.x,
+                frameSpr.y,
+                frameSpr.w,
+                frameSpr.h,
+                sx - dw / 2,
+                sy - dh / 2,
+                dw,
+                dh,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 0.3) 어센던시(전직 · 블러드라인) 배경 초상화 렌더링
+    if (atlas && manifest?.ascendancies && layout.ascendancies?.length) {
+      for (const bg of layout.ascendancies) {
+        // PoE2 대체 전직(예: Abyssal Lich ↔ Lich) 표시 규칙 준수
+        if (bg.replaceBy && bg.replaceBy === selectedAscendancy) continue;
+        if (bg.replace && bg.name !== selectedAscendancy) continue;
+        if (
+          bg.kind === "classCenter" &&
+          selectedClass &&
+          bg.className &&
+          bg.className !== selectedClass
+        ) {
+          continue;
+        }
+
+        const dw = bg.width * cam.zoom;
+        const dh = bg.height * cam.zoom;
+        const sx = toScreenX(bg.x);
+        const sy = toScreenY(bg.y);
+        if (
+          sx + dw / 2 < -120 ||
+          sx - dw / 2 > rect.width + 120 ||
+          sy + dh / 2 < -120 ||
+          sy - dh / 2 > rect.height + 120
+        ) {
+          continue;
+        }
+
+        const spr = manifest.ascendancies[bg.asset];
+        if (!spr || spr.w <= 0 || spr.h <= 0) continue;
+        const img = ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
+        if (!img || !img.complete || img.naturalWidth === 0) continue;
+
+        const isSelected =
+          bg.kind === "classCenter" ||
+          (Boolean(selectedAscendancy) && bg.name === selectedAscendancy) ||
+          (Boolean(secondaryAscendancy) && bg.name === secondaryAscendancy);
+
+        ctx.save();
+        if (layout.game === "poe2") {
+          ctx.globalAlpha = 1;
+          ctx.filter = isSelected ? "none" : "brightness(0.5)";
+        } else {
+          ctx.globalAlpha = isSelected ? 1 : 0.5;
+        }
+        ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, sx - dw / 2, sy - dh / 2, dw, dh);
+        ctx.restore();
+      }
+    }
+
+    // 0.4) 패시브 클러스터 원형 그룹 배경 문양 (PoE1 PSGroupBackground1~3 / 클러스터 Alt / PoE2 group.background)
+    if (atlas && manifest?.backgrounds && layout.groups?.length) {
+      const worldScale = layout.game === "poe1" ? 2.66 : 2.0;
+      for (const grp of layout.groups) {
+        const spr = manifest.backgrounds[grp.asset];
+        if (!spr || spr.w <= 0 || spr.h <= 0) continue;
+        const dw = spr.w * worldScale * cam.zoom;
+        const dh = spr.h * worldScale * cam.zoom;
+        if (dw < 6 && dh < 6) continue;
+        const sx = toScreenX(grp.x);
+        const sy = toScreenY(grp.y);
+        const halfH = grp.isHalf ? dh : dh / 2;
+        if (
+          sx + dw / 2 < -60 ||
+          sx - dw / 2 > rect.width + 60 ||
+          sy + halfH < -60 ||
+          sy - halfH > rect.height + 60
+        ) {
+          continue;
+        }
+        const img = ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
+        if (!img || !img.complete || img.naturalWidth === 0) continue;
+
+        if (grp.isHalf) {
+          // 대형 원형 문양(PSGroupBackground3 등): 상반구 원본 + 하반구 수직 대칭 미러링
+          ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, sx - dw / 2, sy - dh, dw, dh);
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.scale(1, -1);
+          ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, -dw / 2, -dh, dw, dh);
+          ctx.restore();
+        } else {
+          ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, sx - dw / 2, sy - dh / 2, dw, dh);
+        }
+      }
+    }
+
+    // 0.5) 클러스터·주요 노드·숙련 배경 문양(activeEffectImage) — 네이티브 Layer 15(연결선·노드 뒤)
+    if (manifest) {
+      if (layout.game === "poe2") {
+        // PoE2: OnlyImage(항상 alpha 0.15) + 주요/핵심 노드 activeEffectImage(미할당 0.15 / 할당 시 1.0 점등)
+        const effectDiameter = 760 * cam.zoom;
+        if (effectDiameter >= 14) {
+          const half = effectDiameter / 2;
+          for (const n of layout.nodes) {
+            if (!n.activeEffectImage) continue;
+            const sx = toScreenX(n.x);
+            const sy = toScreenY(n.y);
+            if (
+              sx + half < -40 ||
+              sx - half > rect.width + 40 ||
+              sy + half < -40 ||
+              sy - half > rect.height + 40
+            ) {
+              continue;
+            }
+            const entry = manifest.icons[n.activeEffectImage];
+            const bgRect = entry ? entry.active || entry.inactive || null : null;
+            if (!bgRect) continue;
+            const isAllocEff =
+              n.type !== "OnlyImage" && (allocSet.has(n.id) || addedSet.has(n.id));
+            ctx.save();
+            ctx.globalAlpha = isAllocEff ? 0.95 : 0.15;
+            drawSpriteCentered(ctx, images, bgRect, sx, sy, effectDiameter);
+            ctx.restore();
+          }
+        }
+      } else {
+        // PoE1: 할당된 숙련(Mastery) 노드의 masteryActiveEffect 문양 점등
+        for (const n of layout.nodes) {
+          if (n.type !== "Mastery" || !n.activeEffectImage) continue;
+          const isAllocEff = allocSet.has(n.id) || addedSet.has(n.id);
+          if (!isAllocEff) continue;
+          const entry = manifest.icons[n.activeEffectImage];
+          const bgRect = entry ? entry.active || entry.inactive || null : null;
+          if (!bgRect || bgRect.w <= 0) continue;
+          const diameter = bgRect.w * 2.66 * cam.zoom;
+          if (diameter < 12) continue;
+          const sx = toScreenX(n.x);
+          const sy = toScreenY(n.y);
+          const half = diameter / 2;
+          if (
+            sx + half < -40 ||
+            sx - half > rect.width + 40 ||
+            sy + half < -40 ||
+            sy - half > rect.height + 40
+          ) {
+            continue;
+          }
+          ctx.save();
+          ctx.globalAlpha = 0.85;
+          drawSpriteCentered(ctx, images, bgRect, sx, sy, diameter);
+          ctx.restore();
+        }
+      }
+    }
+
+    // 1) 간선(연결선) 그리기 — 메인/외곽 트리 + PoE2 중앙 투영 어센던시 트리 공용 패스
+    const drawConnectorPass = (
+      nodesList: TreeLayoutNode[],
+      lookup: Map<number, TreeLayoutNode>,
+    ) => {
+      for (const n of nodesList) {
+        if (n.type === "ClassStart" || n.type === "Mastery" || n.type === "OnlyImage") {
+          continue;
+        }
+        const sx1 = toScreenX(n.x);
+        const sy1 = toScreenY(n.y);
+        if (sx1 < -200 || sx1 > rect.width + 200 || sy1 < -200 || sy1 > rect.height + 200) {
+          continue;
+        }
+        for (const targetId of n.linked) {
+          if (targetId <= n.id) continue;
+          const other = lookup.get(targetId);
+          if (!other) continue;
+          if (
+            other.type === "ClassStart" ||
+            other.type === "Mastery" ||
+            other.type === "OnlyImage"
+          ) {
+            continue;
+          }
+          // 일반 트리 ↔ 어센던시, 또는 서로 다른 어센던시 간의 내부 그래프 연결선은 표시하지 않음
+          if ((n.ascendancy ?? null) !== (other.ascendancy ?? null)) {
+            continue;
+          }
+          const sx2 = toScreenX(other.x);
+          const sy2 = toScreenY(other.y);
+
+          const nAlloc = allocSet.has(n.id);
+          const oAlloc = allocSet.has(other.id);
+          const nAdded = addedSet.has(n.id);
+          const oAdded = addedSet.has(other.id);
+          const isCurrentEdge = nAlloc && oAlloc;
+          // 추천 추가 노드와 기존/추천 노드 간 연결선 (현재 트리는 유지하고 시안색으로 겹쳐 표시)
+          const isOverlayAddEdge =
+            (nAdded && (oAlloc || oAdded)) || (oAdded && (nAlloc || nAdded));
+          // 현재 할당 간선 중 회수 제안 노드에 연결된 간선 (금색 유지 위 장미색 점선 오버레이)
+          const isOverlayRefundEdge =
+            isCurrentEdge && (refundedSet.has(n.id) || refundedSet.has(other.id));
+          const isInactiveAsc =
+            Boolean(n.ascendancy) &&
+            n.ascendancy !== selectedAscendancy &&
+            n.ascendancy !== secondaryAscendancy;
+
+          if (isCurrentEdge) {
+            // 1) 현재 할당된 연결선은 항상 원래 색상(금색 또는 PoE2 무기 세트 I/II) 그대로 유지
+            const m1 = getNodeWeaponSet(n.id);
+            const m2 = getNodeWeaponSet(other.id);
+            if (m1 !== 0 && m2 !== 0 && m1 !== m2) {
+              ctx.strokeStyle = "rgba(110, 128, 165, 0.28)";
+              ctx.lineWidth = Math.max(0.9, cam.zoom * 12);
+            } else {
+              const edgeMode = m1 || m2;
+              ctx.strokeStyle =
+                edgeMode === 1 ? "#ef4444" : edgeMode === 2 ? "#22c55e" : "#e5b869";
+              ctx.lineWidth = Math.max(1.8, cam.zoom * 26);
+            }
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.stroke();
+
+            // 2) 회수 제안 간선은 현재 금색 선을 지우지 않고 위에 장미색 점선을 겹쳐 표시
+            if (isOverlayRefundEdge) {
+              ctx.save();
+              ctx.strokeStyle = "#fb7185";
+              ctx.lineWidth = Math.max(1.8, cam.zoom * 20);
+              ctx.setLineDash([6, 5]);
+              ctx.beginPath();
+              ctx.moveTo(sx1, sy1);
+              ctx.lineTo(sx2, sy2);
+              ctx.stroke();
+              ctx.restore();
+            }
+            // 3) 호버 시 연쇄 해제되는 의존 간선 주황 점선 미리보기
+            if (
+              hoveredDelta?.action === "deallocate" &&
+              hoverPreviewSet.size > 1 &&
+              (hoverPreviewSet.has(n.id) || hoverPreviewSet.has(other.id))
+            ) {
+              ctx.save();
+              ctx.strokeStyle = "#fb923c";
+              ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
+              ctx.setLineDash([5, 4]);
+              ctx.beginPath();
+              ctx.moveTo(sx1, sy1);
+              ctx.lineTo(sx2, sy2);
+              ctx.stroke();
+              ctx.restore();
+            }
+          } else if (
+            hoveredDelta?.action === "allocate" &&
+            hoverPreviewSet.size > 1 &&
+            ((hoverPreviewSet.has(n.id) && (oAlloc || hoverPreviewSet.has(other.id))) ||
+              (hoverPreviewSet.has(other.id) && (nAlloc || hoverPreviewSet.has(n.id))))
+          ) {
+            // 호버 시 최단 할당 경로 미리보기 연결선(따뜻한 연금색 점선)
+            ctx.save();
+            ctx.strokeStyle = "#fde68a";
+            ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
+            ctx.setLineDash([6, 4]);
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.stroke();
+            ctx.restore();
+          } else if (isOverlayAddEdge) {
+            // 추천 추가 연결선: 기존 금색·무기세트(빨강/초록)와 확실히 구분되는 선명한 시안(#22d3ee) 오버레이
+            ctx.save();
+            ctx.strokeStyle = "rgba(34, 211, 238, 0.34)";
+            ctx.lineWidth = Math.max(4.2, cam.zoom * 42);
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.stroke();
+
+            ctx.strokeStyle = "#22d3ee";
+            ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
+            if (cam.zoom >= 0.08) {
+              ctx.setLineDash([8, 4]);
+            }
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.stroke();
+            ctx.restore();
+          } else {
+            if (isInactiveAsc) {
+              ctx.strokeStyle = "rgba(110, 128, 165, 0.16)";
+              ctx.lineWidth = Math.max(0.8, cam.zoom * 11);
+            } else {
+              ctx.strokeStyle = n.ascendancy
+                ? "rgba(175, 162, 134, 0.42)"
+                : "rgba(110, 128, 165, 0.28)";
+              ctx.lineWidth = Math.max(0.9, cam.zoom * (n.ascendancy ? 14 : 12));
+            }
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.stroke();
+          }
+        }
+      }
+    };
+
+    drawConnectorPass(layout.nodes, nodeMap);
+    if (centerAscProjection) {
+      drawConnectorPass(centerAscProjection.nodes, centerAscProjection.byId);
+    }
+
+    // 1.5) 활성 주얼 반경 링 렌더링 (다중 중심 jewelRadii 지원 · 호버 중인 주얼은 진하게 표시)
+    for (const slot of jewelSlotByNodeId.values()) {
+      if (!slot.active || !slot.item) continue;
+      const radii =
+        slot.item.jewelRadii ?? (slot.item.jewelRadius ? [slot.item.jewelRadius] : []);
+      const isHoveredRadius = hoveredJewelSlot?.name === slot.name;
+      for (const jr of radii) {
+        if (!jr || !jr.active || !(jr.outer > 0)) continue;
+        const center = nodeMap.get(jr.nodeId);
+        if (!center) continue;
+        const cx = toScreenX(center.x);
+        const cy = toScreenY(center.y);
+        const outerPx = jr.outer * cam.zoom;
+        const innerPx = jr.inner > 0 ? jr.inner * cam.zoom : 0;
+        if (outerPx < 4) continue;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, outerPx, 0, Math.PI * 2);
+        if (innerPx > 0) {
+          ctx.arc(cx, cy, innerPx, 0, Math.PI * 2, true);
+        }
+        ctx.fillStyle = isHoveredRadius
+          ? "rgba(56, 189, 248, 0.14)"
+          : "rgba(56, 189, 248, 0.045)";
+        ctx.fill(innerPx > 0 ? "evenodd" : "nonzero");
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, outerPx, 0, Math.PI * 2);
+        ctx.strokeStyle = isHoveredRadius
+          ? "rgba(125, 211, 252, 0.85)"
+          : "rgba(56, 189, 248, 0.34)";
+        ctx.lineWidth = isHoveredRadius ? 2.2 : 1.2;
+        if (!isHoveredRadius) ctx.setLineDash([6, 4]);
+        ctx.stroke();
+
+        if (innerPx > 0) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, innerPx, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    // 2) 노드 아이콘 + 프레임 그리기 — 메인/외곽 트리 + PoE2 중앙 투영 어센던시 트리 공용 패스
+    const drawNodePass = (nodesList: TreeLayoutNode[], isCenterPass: boolean) => {
+      for (const n of nodesList) {
+        // PoE2 OnlyImage는 배경 워터마크 전용이므로 노드 원형·테두리·하이라이트를 절대 그리지 않음
+        if (n.type === "OnlyImage") continue;
+        if (layout.game === "poe2" && n.type === "Mastery") continue;
+
+        const sx = toScreenX(n.x);
+        const sy = toScreenY(n.y);
+        if (sx < -96 || sx > rect.width + 96 || sy < -96 || sy > rect.height + 96) continue;
+
+        const isAlloc = allocSet.has(n.id);
+        const isGranted = grantedNodeSources.has(n.id);
+        const isAllocatableByJewel = !isAlloc && hoveredAllocatableSet.has(n.id);
+        const socketSlot =
+          n.type === "Socket" || n.containsJewelSocket ? jewelSlotByNodeId.get(n.id) : undefined;
+        const equippedJewel = socketSlot?.item ?? null;
+        const isAdded = addedSet.has(n.id);
+        const isRefunded = refundedSet.has(n.id);
+        // 현재 할당·직접 부여 노드는 활성 외형을 유지하고, 추천 추가 노드를 겹쳐 점등
+        const isActive = isAlloc || isGranted || isAdded;
+        const isCanAlloc = !isAlloc && canAllocSet.has(n.id);
+        const isHit = matchedSet.has(n.id);
+        const isSinTarget = sinHighlightSet.has(n.id);
+        const sinRank = sinRankMap.get(n.id);
+        const isHov =
+          hovered?.node.id === n.id && Boolean(hovered.isCenterCopy) === isCenterPass;
+
+        // 노드 유형·어센던시별 원본 PoB1/PoB2 월드 반지름 및 프레임 배율
+        const { baseR, frameMult } = getNodeRadiusMetrics(n, layout.game);
+        const r = Math.max(2.6, baseR * cam.zoom);
+
+        // 씬(Sin) [트리에서 보기] 단일 포커스 스포트라이트 링
+        if (isSinTarget) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * frameMult + 14, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(56, 232, 255, 0.2)";
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * frameMult + 8, 0, Math.PI * 2);
+          ctx.strokeStyle = "#a5f3fc";
+          ctx.lineWidth = 3;
+          ctx.shadowColor = "rgba(34, 211, 238, 0.92)";
+          ctx.shadowBlur = 16;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 검색 매치 외곽 링
+        if (isHit) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * frameMult + 4, 0, Math.PI * 2);
+          ctx.strokeStyle = "#facc15";
+          ctx.lineWidth = 2.4;
+          ctx.stroke();
+        }
+
+        // 추천 노드 겹쳐보기 외곽 오라 & 링 (추천 추가=시안 #22d3ee, 현재 유지+회수 제안=장미색 점선 #fb7185)
+        if (isAdded) {
+          ctx.save();
+          const outerR = r * (r >= 4 ? frameMult : 1.45) + 3;
+          ctx.beginPath();
+          ctx.arc(sx, sy, outerR + 4, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(34, 211, 238, 0.22)";
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
+          ctx.strokeStyle = "#22d3ee";
+          ctx.lineWidth = Math.max(2.4, r * 0.24);
+          ctx.shadowColor = "rgba(34, 211, 238, 0.78)";
+          ctx.shadowBlur = 10;
+          ctx.stroke();
+          ctx.restore();
+        } else if (isRefunded) {
+          ctx.save();
+          const outerR = r * (r >= 4 ? frameMult : 1.4) + 3;
+          ctx.beginPath();
+          ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
+          ctx.strokeStyle = "#fb7185";
+          ctx.lineWidth = Math.max(2.3, r * 0.22);
+          ctx.setLineDash([5, 3]);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 과대망상·성유 등 활성 아이템으로 직접 부여된 패시브 노드 보라·금빛 오라 링
+        if (isGranted && !isAdded && !isRefunded) {
+          ctx.save();
+          const grantR = r * (r >= 4 ? frameMult : 1.45) + 3;
+          ctx.beginPath();
+          ctx.arc(sx, sy, grantR + 3, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(192, 132, 252, 0.2)";
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(sx, sy, grantR, 0, Math.PI * 2);
+          ctx.strokeStyle = "#c084fc";
+          ctx.lineWidth = Math.max(2.2, r * 0.22);
+          ctx.shadowColor = "rgba(192, 132, 252, 0.8)";
+          ctx.shadowBlur = 10;
+          ctx.stroke();
+          ctx.restore();
+        } else if (isAllocatableByJewel) {
+          // 무로부터 / 통제된 변태 등 반경 내 비연결 할당 가능 후보 점선 시안 링
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * (r >= 4 ? frameMult : 1.35) + 2.5, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(103, 232, 249, 0.82)";
+          ctx.lineWidth = Math.max(1.8, r * 0.18);
+          ctx.setLineDash([4, 3]);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 충분히 확대된 경우 공식 GGG 아이콘 + 프레임 스프라이트 렌더링
+        const effNode = isAlloc && n.isAttribute ? resolveEffectiveNode(n) : n;
+        const nodeWs = isAlloc ? getNodeWeaponSet(n.id) : 0;
+        let drewIcon = false;
+        let drewFrame = false;
+
+        if (manifest && r >= 2.8) {
+          const iconRect = resolveNodeIcon(effNode, manifest, isActive, isCanAlloc);
+          const frameRect = resolveNodeFrame(effNode, manifest, isActive, isCanAlloc);
+
+          if (iconRect) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r, 0, Math.PI * 2);
+            ctx.clip();
+            ctx.fillStyle = "#0b0e16";
+            ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+            drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 2.08);
+            // PoE2 0.4/0.5는 active/disabled 시트가 동일하므로 미할당 아이콘을 네이티브 halfGray로 감광
+            if (layout.game === "poe2" && !isActive && drewIcon) {
+              ctx.fillStyle = "rgba(8, 10, 16, 0.52)";
+              ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+            }
+            if (isRefunded && drewIcon) {
+              // 현재 할당 아이콘을 유지하면서 아주 은은한 장미색 테두리 워시만 겹침
+              ctx.fillStyle = "rgba(244, 63, 94, 0.18)";
+              ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+            } else if (isAdded && drewIcon) {
+              // 추천 추가 노드 전용 시안 틴트 워시
+              ctx.fillStyle = "rgba(6, 182, 212, 0.30)";
+              ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+            }
+            ctx.restore();
+          }
+
+          if (frameRect) {
+            drewFrame = drawSpriteCentered(
+              ctx,
+              images,
+              frameRect,
+              sx,
+              sy,
+              r * 2 * frameMult,
+            );
+          }
+        }
+
+        // 장착된 주얼이 있는 주얼 소켓 노드는 공식 주얼 WebP 아트워크 + 희귀도 링 오버레이 렌더링
+        if (equippedJewel) {
+          const jImg = equippedJewel.iconUrl
+            ? ensureJewelImage(equippedJewel.iconUrl, () => setRenderTick((t) => t + 1))
+            : null;
+          const jR = Math.max(r * 0.92, 3.6);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sx, sy, jR, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(10, 9, 14, 0.92)";
+          ctx.fill();
+          if (jImg && jR >= 4.5) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, jR * 0.92, 0, Math.PI * 2);
+            ctx.clip();
+            const drawSz = jR * 1.92;
+            ctx.drawImage(jImg, sx - drawSz / 2, sy - drawSz / 2, drawSz, drawSz);
+            if (!socketSlot?.active) {
+              ctx.fillStyle = "rgba(8, 10, 16, 0.56)";
+              ctx.fillRect(sx - jR, sy - jR, jR * 2, jR * 2);
+            }
+            ctx.restore();
+          } else {
+            // 축소 뷰에서도 주얼 장착 여부를 한눈에 알아볼 수 있는 희귀도 마름모 보석 마커
+            ctx.beginPath();
+            ctx.moveTo(sx, sy - jR * 0.72);
+            ctx.lineTo(sx + jR * 0.72, sy);
+            ctx.lineTo(sx, sy + jR * 0.72);
+            ctx.lineTo(sx - jR * 0.72, sy);
+            ctx.closePath();
+            ctx.fillStyle = jewelRarityStroke(equippedJewel.rarity);
+            ctx.fill();
+          }
+          ctx.beginPath();
+          ctx.arc(sx, sy, jR, 0, Math.PI * 2);
+          ctx.strokeStyle = socketSlot?.active
+            ? jewelRarityStroke(equippedJewel.rarity)
+            : "rgba(148, 163, 184, 0.55)";
+          ctx.lineWidth = Math.max(1.8, r * 0.16);
+          ctx.stroke();
+          ctx.restore();
+          drewIcon = true;
+        }
+
+        // 스프라이트 미로드/원거리 축소/소켓 등 폴백 원형 표시
+        if (!drewIcon && !drewFrame) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          if (isAdded) {
+            ctx.fillStyle = "#0891b2";
+            ctx.strokeStyle = "#67e8f9";
+          } else if (isAlloc) {
+            ctx.fillStyle =
+              n.type === "Keystone"
+                ? "#f59e0b"
+                : n.type === "Socket"
+                  ? "#06b6d4"
+                  : "#d49b42";
+            ctx.strokeStyle = isRefunded ? "#fb7185" : "#fff3d1";
+          } else {
+            ctx.fillStyle =
+              n.type === "Keystone"
+                ? "#362a1d"
+                : n.type === "Notable"
+                  ? "#252b3b"
+                  : n.type === "Socket"
+                    ? "#183340"
+                    : n.type === "Mastery"
+                      ? "#2c2142"
+                      : "#171c28";
+            ctx.strokeStyle = n.ascendancy ? "rgba(229, 184, 105, 0.55)" : "#435170";
+          }
+          ctx.fill();
+          ctx.lineWidth = isHov ? 2.5 : Math.max(1, r * 0.22);
+          ctx.stroke();
+        } else if (drewIcon && !drewFrame) {
+          // 아이콘은 그려졌지만 전용 프레임이 없는 경우 얇은 메탈릭 테두리 보강
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.strokeStyle = isAdded
+            ? "#67e8f9"
+            : isRefunded
+              ? "#fb7185"
+              : isAlloc
+                ? "#f5d487"
+                : isCanAlloc
+                  ? "#a88f5a"
+                  : "#475569";
+          ctx.lineWidth = Math.max(1.2, r * 0.14);
+          ctx.stroke();
+        }
+
+        // 확대 상태에서 추천 노드 위 소형 배지(#1/#2/#3 또는 +추천 / -회수) 표시
+        if ((isAdded || isRefunded) && r >= 7.5) {
+          const badgeText =
+            sinRank !== undefined
+              ? `#${sinRank}`
+              : isAdded && (n.type === "Notable" || n.type === "Keystone" || n.type === "Socket" || n.ascendancy)
+                ? "+추천"
+                : isRefunded && (n.type === "Notable" || n.type === "Keystone" || n.ascendancy)
+                  ? "-회수"
+                  : null;
+          if (badgeText) {
+            ctx.save();
+            ctx.font = "700 10px Pretendard, system-ui, sans-serif";
+            const tw = ctx.measureText(badgeText).width;
+            const bw = tw + 10;
+            const bh = 15;
+            const bx = sx - bw / 2;
+            const by = sy - r * frameMult - bh - 4;
+            ctx.fillStyle = isAdded ? "rgba(8, 47, 73, 0.94)" : "rgba(76, 15, 29, 0.92)";
+            ctx.strokeStyle = isAdded ? "#22d3ee" : "#fb7185";
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.roundRect(bx, by, bw, bh, 7);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = isAdded ? "#cffafe" : "#ffe4e6";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(badgeText, sx, by + bh / 2 + 0.5);
+            ctx.restore();
+          }
+        }
+
+        // PoE2 무기 세트 I(빨강) / II(초록) 소속 노드 외곽 링 강조
+        if (nodeWs !== 0 && !isAdded && !isRefunded) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * (drewFrame ? frameMult * 0.88 : 1.12), 0, Math.PI * 2);
+          ctx.strokeStyle = nodeWs === 1 ? "#ef4444" : "#22c55e";
+          ctx.lineWidth = Math.max(2, r * 0.18);
+          ctx.stroke();
+        }
+
+        // 호버 경로/연쇄 해제 미리보기 링 (대상 노드 외 경유·종속 노드 표시)
+        if (!isHov && hoverPreviewSet.has(n.id)) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * (r >= 4 ? frameMult : 1.35) + 3, 0, Math.PI * 2);
+          ctx.strokeStyle = hoveredDelta?.action === "deallocate" ? "#fb923c" : "#fde68a";
+          ctx.lineWidth = Math.max(2, r * 0.2);
+          ctx.setLineDash([4, 3]);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // 호버 하이라이트
+        if (isHov) {
+          ctx.beginPath();
+          ctx.arc(
+            sx,
+            sy,
+            r * (drewFrame ? (n.ascendancy ? frameMult * 0.8 : frameMult * 0.94) : 1.1),
+            0,
+            Math.PI * 2,
+          );
+          ctx.strokeStyle = "#fff8dc";
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+        }
+      }
+    };
+
+    drawNodePass(layout.nodes, false);
+    if (centerAscProjection) {
+      drawNodePass(centerAscProjection.nodes, true);
+    }
+  }, [
+    layout,
+    nodeMap,
+    centerAscProjection,
+    allocSet,
+    jewelSlotByNodeId,
+    grantedNodeSources,
+    hoveredJewelSlot,
+    hoveredAllocatableSet,
+    weaponSets,
+    attributeChoices,
+    addedSet,
+    refundedSet,
+    canAllocSet,
+    matchedSet,
+    sinHighlightSet,
+    sinRankMap,
+    hoverPreviewSet,
+    hoveredDelta,
+    hovered,
+    atlas,
+    selectedClass,
+    selectedAscendancy,
+    secondaryAscendancy,
+    renderTick,
+  ]);
+
+  const findNearestNode = (
+    clientX: number,
+    clientY: number,
+  ): { node: TreeLayoutNode; sx: number; sy: number; isCenterCopy?: boolean } | null => {
+    const wrap = wrapRef.current;
+    if (!wrap || !layout) return null;
+    const rect = wrap.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const cam = camRef.current;
+    const wx = cam.x + (sx - rect.width / 2) / cam.zoom;
+    const wy = cam.y + (sy - rect.height / 2) / cam.zoom;
+    const maxDist = Math.max(95, 22 / cam.zoom);
+    let best: TreeLayoutNode | null = null;
+    let bestIsCenter = false;
+    let bestD2 = maxDist * maxDist;
+
+    const scan = (list: TreeLayoutNode[], isCenterCopy: boolean) => {
+      for (const n of list) {
+        // 장식용 OnlyImage, 시작점 ClassStart 및 PoE2 비존재 Mastery는 호버·클릭 대상에서 제외
+        if (n.type === "OnlyImage" || n.type === "ClassStart") continue;
+        if (layout.game === "poe2" && n.type === "Mastery") continue;
+        const dx = n.x - wx;
+        const dy = n.y - wy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          best = n;
+          bestIsCenter = isCenterCopy;
+        }
+      }
+    };
+
+    if (centerAscProjection) {
+      scan(centerAscProjection.nodes, true);
+    }
+    scan(layout.nodes, false);
+    return best ? { node: best, sx, sy, isCenterCopy: bestIsCenter } : null;
+  };
+
+  const clearHideTimer = () => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  };
+
+  // 언마운트 시 툴팁 지연 닫기 타이머 정리
+  useEffect(() => {
+    return () => clearHideTimer();
+  }, []);
+
+  const scheduleHideTooltip = () => {
+    clearHideTimer();
+    hideTimerRef.current = window.setTimeout(() => {
+      if (!tooltipHoverRef.current && !hasOpenPopupsRef.current) {
+        setHovered(null);
+      }
+    }, 200);
+  };
+
+  // PoE2 매커니즘 팝업이 닫혔을 때 커서가 툴팁 밖에 있으면 고정돼 있던 부모 툴팁을 자연스럽게 닫음
+  useEffect(() => {
+    if (!hasOpenPopups && !tooltipHoverRef.current) {
+      scheduleHideTooltip();
+    }
+  }, [hasOpenPopups]);
+
+  const handleMouseDown: React.MouseEventHandler<HTMLCanvasElement> = (e) => {
+    dragRef.current = { active: true, moved: false, lx: e.clientX, ly: e.clientY };
+  };
+
+  const handleMouseMove: React.MouseEventHandler<HTMLCanvasElement> = (e) => {
+    if (dragRef.current.active) {
+      const dx = e.clientX - dragRef.current.lx;
+      const dy = e.clientY - dragRef.current.ly;
+      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+        dragRef.current.moved = true;
+        if (attrPicker) setAttrPicker(null);
+      }
+      camRef.current.x -= dx / camRef.current.zoom;
+      camRef.current.y -= dy / camRef.current.zoom;
+      dragRef.current.lx = e.clientX;
+      dragRef.current.ly = e.clientY;
+      setRenderTick((t) => t + 1);
+      return;
+    }
+    if (hasOpenPopupsRef.current) return;
+    const hit = findNearestNode(e.clientX, e.clientY);
+    if (hit) {
+      clearHideTimer();
+      setHovered(hit);
+    } else if (!tooltipHoverRef.current) {
+      // 노드를 벗어났을 때 툴팁 버튼(원문 보기/임시 번역)으로 커서를 옮길 수 있도록 200ms 유예
+      scheduleHideTooltip();
+    }
+  };
+
+  const classList = catalogue?.classes?.classes ?? [];
+  const secondaryAscList = catalogue?.classes?.secondaryAscendancies ?? [];
+  const currentClassObj = classList.find((c) => c.name === selectedClass) ?? classList[0];
+  const currentAscOptions = currentClassObj?.ascendancies ?? [];
+
+  // 노드 어센던시 이름으로부터 소속 직업 또는 블러드라인을 역조회 (트리 직접 클릭 전환용)
+  const resolveAscendancyPatch = (
+    ascName: string,
+  ): { className?: string; ascendancy?: string; bloodline?: string } | null => {
+    const sec = secondaryAscList.find(
+      (s) => s.name === ascName || s.internalName === ascName,
+    );
+    if (sec) {
+      return { bloodline: sec.name };
+    }
+    for (const cls of classList) {
+      const match = cls.ascendancies.find(
+        (a) => a.name === ascName || a.internalName === ascName,
+      );
+      if (match) {
+        return { className: cls.name, ascendancy: match.name };
+      }
+    }
+    return null;
+  };
+
+  const handleMouseUp: React.MouseEventHandler<HTMLCanvasElement> = (e) => {
+    const wasMoved = dragRef.current.moved;
+    dragRef.current.active = false;
+    if (!wasMoved && !busy) {
+      const hit = findNearestNode(e.clientX, e.clientY);
+      if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
+        setAttrPicker(null);
+        return;
+      }
+      const nodeAsc = hit.node.ascendancy;
+      const isOtherAscendancy =
+        Boolean(nodeAsc) &&
+        nodeAsc !== selectedAscendancy &&
+        nodeAsc !== secondaryAscendancy;
+      if (isOtherAscendancy && nodeAsc && onChangeCharacter) {
+        const patch = resolveAscendancyPatch(nodeAsc);
+        if (patch) {
+          setAttrPicker(null);
+          onChangeCharacter(
+            patch,
+            hit.node.type !== "AscendClassStart" ? hit.node.id : undefined,
+          );
+          return;
+        }
+      }
+      if (hit.node.type === "AscendClassStart") return;
+
+      // PoE2 스탯 선택 노드(힘/민/지): 클릭 시 인라인 3택 팝오버 표시
+      if (layout?.game === "poe2" && hit.node.isAttribute) {
+        const wrap = wrapRef.current;
+        const wrapW = wrap?.clientWidth ?? 640;
+        const wrapH = wrap?.clientHeight ?? 480;
+        const popW = 218;
+        const popH = allocSet.has(hit.node.id) ? 185 : 145;
+        const cam = camRef.current;
+        const nodeSx = wrapW / 2 + (hit.node.x - cam.x) * cam.zoom;
+        const nodeSy = wrapH / 2 + (hit.node.y - cam.y) * cam.zoom;
+        const left = Math.round(
+          Math.max(10, Math.min(nodeSx + 18, wrapW - popW - 10)),
+        );
+        const top = Math.round(
+          Math.max(10, Math.min(nodeSy - popH / 2, wrapH - popH - 10)),
+        );
+        setAttrPicker({ node: hit.node, left, top });
+        return;
+      }
+
+      setAttrPicker(null);
+      const isAllocated = allocSet.has(hit.node.id);
+      if (!isAllocated) {
+        const ascCap = checkAscendancyCap(hit.node);
+        if (ascCap?.exceeded) {
+          showModeNotice(
+            ascCap.used >= ascCap.avail
+              ? t(
+                  `전직 포인트 상한(${ascCap.used}/${ascCap.avail})에 도달했습니다. 기존 전직 노드를 해제한 뒤 할당하세요.`,
+                  `Ascendancy point limit reached (${ascCap.used}/${ascCap.avail}). Refund an ascendancy passive first.`,
+                )
+              : t(
+                  `전직 포인트가 부족합니다 (${ascCap.used}/${ascCap.avail}, 경로에 ${ascCap.cost}pt 필요).`,
+                  `Not enough Ascendancy points (${ascCap.used}/${ascCap.avail}, path requires ${ascCap.cost}pt).`,
+                ),
+          );
+          return;
+        }
+      }
+      if (layout?.game === "poe2") {
+        const nodeWs = getNodeWeaponSet(hit.node.id);
+        if (isAllocated) {
+          if (allocMode === 0 || nodeWs === allocMode) {
+            // 공용 모드에서는 모든 노드 해제, 무기 세트 모드에서는 동일 세트 노드 해제
+            onToggleNode(hit.node, true);
+          } else if (nodeWs === 0) {
+            // 무기 세트 I/II 모드에서 공용(일반) 노드 클릭 시 해당 노드·하위 분기를 무기 세트로 전환
+            if (isWeaponSetForbidden(hit.node)) {
+              showModeNotice(
+                t(
+                  "키스톤·주얼 소켓·전직 노드는 무기 세트로 전환할 수 없습니다.",
+                  "Keystones, jewel sockets, and ascendancy passives cannot be assigned to a weapon set.",
+                ),
+              );
+              return;
+            }
+            onToggleNode(hit.node, false, { weaponSet: allocMode });
+          } else {
+            // 다른 무기 세트(예: 세트 II 모드에서 세트 I 노드)의 실수 해제 방지
+            showModeNotice(
+              nodeWs === 1
+                ? t(
+                    "무기 세트 I(빨강) 전용 노드입니다. 해제하려면 [무기 I] 또는 [공용 일반] 모드로 전환하세요.",
+                    "Weapon Set I (red) passive. Switch to Set I or Main mode to refund it.",
+                  )
+                : t(
+                    "무기 세트 II(초록) 전용 노드입니다. 해제하려면 [무기 II] 또는 [공용 일반] 모드로 전환하세요.",
+                    "Weapon Set II (green) passive. Switch to Set II or Main mode to refund it.",
+                  ),
+            );
+          }
+        } else {
+          if (allocMode > 0 && isWeaponSetForbidden(hit.node)) {
+            showModeNotice(
+              t(
+                "키스톤·주얼 소켓·전직 노드는 무기 세트 포인트를 사용할 수 없습니다. [공용 일반] 모드에서 할당하세요.",
+                "Keystones, jewel sockets, and ascendancy passives cannot use weapon set points. Switch to Main mode.",
+              ),
+            );
+            return;
+          }
+          onToggleNode(hit.node, false, { weaponSet: allocMode });
+        }
+      } else {
+        onToggleNode(hit.node, isAllocated);
+      }
+    }
+  };
+
+  // 실제 툴팁 크기를 페인트 전에 측정하여 노드 옆(오른쪽 우선 -> 왼쪽 반전 -> 상하)에 겹침 없이 정렬
+  useLayoutEffect(() => {
+    if (!hovered) {
+      setTooltipPos((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const el = tooltipRef.current;
+    const wrap = wrapRef.current;
+    if (!el || !wrap) return;
+
+    const wrapW = wrap.clientWidth;
+    const wrapH = wrap.clientHeight;
+    const ttW = el.offsetWidth;
+    const ttH = el.offsetHeight;
+    const cam = camRef.current;
+    const nodeSx = wrapW / 2 + (hovered.node.x - cam.x) * cam.zoom;
+    const nodeSy = wrapH / 2 + (hovered.node.y - cam.y) * cam.zoom;
+    const { baseR, frameMult } = getNodeRadiusMetrics(hovered.node, layout?.game);
+    const visualR = Math.max(2.6, baseR * cam.zoom) * frameMult;
+    const gap = Math.max(12, Math.round(visualR + 8));
+    const margin = 10;
+
+    let left: number;
+    let top: number;
+
+    if (nodeSx + gap + ttW + margin <= wrapW) {
+      left = nodeSx + gap;
+      top = nodeSy - ttH / 2;
+    } else if (nodeSx - gap - ttW >= margin) {
+      left = nodeSx - gap - ttW;
+      top = nodeSy - ttH / 2;
+    } else {
+      left = nodeSx - ttW / 2;
+      top = nodeSy - gap - ttH >= margin ? nodeSy - gap - ttH : nodeSy + gap;
+    }
+
+    const clampedLeft = Math.round(
+      Math.max(margin, Math.min(left, Math.max(margin, wrapW - ttW - margin))),
+    );
+    const clampedTop = Math.round(
+      Math.max(margin, Math.min(top, Math.max(margin, wrapH - ttH - margin))),
+    );
+
+    setTooltipPos((prev) =>
+      prev.visible && prev.left === clampedLeft && prev.top === clampedTop
+        ? prev
+        : { left: clampedLeft, top: clampedTop, visible: true },
+    );
+  }, [
+    hovered,
+    hoveredDelta,
+    deltaLoading,
+    renderTick,
+    allocSet,
+    addedSet,
+    refundedSet,
+    selectedAscendancy,
+    secondaryAscendancy,
+  ]);
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, position: "relative" }}>
+      <div
+        className={`tree-canvas-wrap ${layout?.game === "poe2" && allocMode > 0 ? `ws-brush-${allocMode}` : ""}`}
+        ref={wrapRef}
+      >
+        {/* 좌측 상단 플로팅 HUD: 직업 · 전직 · 레벨 · PoE2 무기 세트 할당 컨트롤 */}
+        <div className="tree-hud-top-left" onMouseDown={(e) => e.stopPropagation()}>
+          <div className="tree-hud-bar">
+            {classList.length > 0 && onChangeCharacter && (
+              <div className="tree-char-controls">
+                <select
+                  className="select-field tree-char-select"
+                  aria-label={t("직업 선택", "Select Class")}
+                  value={selectedClass ?? ""}
+                  disabled={busy}
+                  onChange={(e) =>
+                    onChangeCharacter({ className: e.target.value, ascendancy: "None" })
+                  }
+                >
+                  {classList.map((c) => (
+                    <option key={c.name} value={c.name}>
+                      {layout ? translateClass(layout.game, c.name).text : c.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  className="select-field tree-char-select"
+                  aria-label={t("전직(어센던시) 선택", "Select Ascendancy")}
+                  value={selectedAscendancy || "None"}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const nextAsc = e.target.value;
+                    onChangeCharacter({
+                      className: selectedClass || currentClassObj?.name,
+                      ascendancy: nextAsc,
+                    });
+                  }}
+                >
+                  <option value="None">{t("전직 없음", "No Ascendancy")}</option>
+                  {currentAscOptions.map((a) => (
+                    <option key={a.name} value={a.name}>
+                      {layout ? translateClass(layout.game, a.name).text : a.name}
+                    </option>
+                  ))}
+                </select>
+
+                {hasBloodline && secondaryAscList.length > 0 && (
+                  <select
+                    className="select-field tree-char-select"
+                    aria-label={t("블러드라인 선택", "Select Bloodline")}
+                    value={secondaryAscendancy || "None"}
+                    disabled={busy}
+                    onChange={(e) => onChangeCharacter({ bloodline: e.target.value })}
+                  >
+                    <option value="None">{t("블러드라인 없음", "No Bloodline")}</option>
+                    {secondaryAscList.map((s) => (
+                      <option key={s.name} value={s.name}>
+                        {layout ? translateClass(layout.game, s.name).text : s.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                <label className="tree-level-wrap" title={t("캐릭터 레벨", "Character Level")}>
+                  <span>Lv.</span>
+                  <input
+                    type="number"
+                    className="input-field tree-level-input"
+                    min={1}
+                    max={100}
+                    defaultValue={level}
+                    key={level}
+                    disabled={busy}
+                    onBlur={(e) => {
+                      const v = Math.min(100, Math.max(1, Number(e.target.value) || level));
+                      if (v !== level) onChangeCharacter({ level: v });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.currentTarget.blur();
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+
+            {/* PoE2 무기 세트 I / II 패시브 할당 모드 & 계산 적용 세트 토글 */}
+            {layout?.game === "poe2" &&
+              (() => {
+                const ws1 = treePoints?.weaponSet1Used ?? 0;
+                const ws2 = treePoints?.weaponSet2Used ?? 0;
+                const wsMax = treePoints?.weaponSetAvailable ?? 24;
+                const normalUsed =
+                  treePoints?.normalUsed ??
+                  Math.max(0, (treePoints?.used ?? 0) - Math.max(ws1, ws2));
+                return (
+                  <div className="tree-ws-controls">
+                    <div
+                      className="tree-ws-seg"
+                      role="group"
+                      aria-label={t("무기 세트 패시브 할당 모드", "Weapon Set Allocation Mode")}
+                    >
+                      <button
+                        type="button"
+                        className={`ws-btn ws-0 ${allocMode === 0 ? "active" : ""}`}
+                        onClick={() => setAllocMode(0)}
+                        title={t(
+                          "공용 일반 패시브 할당·해제 (두 무기 세트 모두 적용)",
+                          "Allocate / refund main passives shared by both weapon sets",
+                        )}
+                      >
+                        {t("공용", "Main")} ({normalUsed})
+                      </button>
+                      <button
+                        type="button"
+                        className={`ws-btn ws-1 ${allocMode === 1 ? "active" : ""} ${ws1 > wsMax ? "is-over" : ""}`}
+                        onClick={() => setAllocMode(1)}
+                        title={t(
+                          "무기 세트 I(빨강) 패시브 할당 및 세트 I 스탯 즉시 적용",
+                          "Allocate Weapon Set I (red) passives & activate Set I stats",
+                        )}
+                      >
+                        <span className="ws-dot ws-1" />
+                        {t("무기 I", "Set I")} ({ws1}/{wsMax})
+                      </button>
+                      <button
+                        type="button"
+                        className={`ws-btn ws-2 ${allocMode === 2 ? "active" : ""} ${ws2 > wsMax ? "is-over" : ""}`}
+                        onClick={() => setAllocMode(2)}
+                        title={t(
+                          "무기 세트 II(초록) 패시브 할당 및 세트 II 스탯 즉시 적용",
+                          "Allocate Weapon Set II (green) passives & activate Set II stats",
+                        )}
+                      >
+                        <span className="ws-dot ws-2" />
+                        {t("무기 II", "Set II")} ({ws2}/{wsMax})
+                      </button>
+                    </div>
+
+                    {onChangeCharacter && (
+                      <div
+                        className="tree-ws-seg"
+                        role="group"
+                        aria-label={t("스탯 계산 기준 무기 세트", "Active Weapon Set for Calculations")}
+                        title={t(
+                          "좌측 DPS/생존 계산에 적용할 활성 무기 세트 미리보기 (I / II)",
+                          "Preview active weapon set in DPS & defence stats (I / II)",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className={`ws-btn ws-calc ${activeWeaponSet === 1 ? "active" : ""}`}
+                          onClick={() =>
+                            activeWeaponSet !== 1 && onChangeCharacter({ activeWeaponSet: 1 })
+                          }
+                        >
+                          {t("적용 I", "I")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className={`ws-btn ws-calc ${activeWeaponSet === 2 ? "active" : ""}`}
+                          onClick={() =>
+                            activeWeaponSet !== 2 && onChangeCharacter({ activeWeaponSet: 2 })
+                          }
+                        >
+                          {t("적용 II", "II")}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+          </div>
+
+          {layout?.game === "poe2" && allocMode > 0 && (
+            <div className={`tree-ws-banner-inline ws-${allocMode}`}>
+              <span className={`ws-dot ws-${allocMode}`} />
+              <span>
+                {allocMode === 1
+                  ? t(
+                      "무기 세트 I 할당 중 · 미할당 클릭: 무기 I 배분 / 공용 분기 클릭: 전환",
+                      "Weapon Set I Mode · Click to spend Set I or convert Main branch",
+                    )
+                  : t(
+                      "무기 세트 II 할당 중 · 미할당 클릭: 무기 II 배분 / 공용 분기 클릭: 전환",
+                      "Weapon Set II Mode · Click to spend Set II or convert Main branch",
+                    )}
+              </span>
+              <button
+                type="button"
+                className="tree-ws-banner-exit"
+                onClick={() => setAllocMode(0)}
+              >
+                {t("공용 복귀", "Main")}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* 하단 중앙 플로팅 독: 검색 · 카메라 맞춤 · 줌 컨트롤 */}
+        <div className="tree-hud-bottom" onMouseDown={(e) => e.stopPropagation()}>
+          <div className="tree-dock-search">
+            <Search size={13} color="var(--text-muted)" />
+            <input
+              className="tree-dock-input"
+              placeholder={t("패시브 / 스탯 검색...", "Search passives / stats...")}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {search && (
+              <>
+                <span className="tree-dock-match">{matchedSet.size}</span>
+                <button
+                  type="button"
+                  className="tree-dock-clear"
+                  onClick={() => setSearch("")}
+                  title={t("검색 지우기", "Clear search")}
+                >
+                  <X size={12} />
+                </button>
+              </>
+            )}
+          </div>
+
+          <span className="tree-dock-sep" />
+
+          <div className="tree-dock-btns">
+            <button
+              type="button"
+              className="hud-chip"
+              title={t("할당된 패시브 영역에 카메라 맞춤", "Fit camera to allocated passives")}
+              onClick={() =>
+                layout &&
+                fitNodes(
+                  layout.nodes
+                    .filter((n) => allocSet.has(n.id))
+                    .map((n) => centerAscProjection?.byId.get(n.id) ?? n),
+                )
+              }
+            >
+              <Target size={12} /> {t("할당 맞춤", "Allocated")}
+            </button>
+            {selectedAscendancy && selectedAscendancy !== "None" && (
+              <button
+                type="button"
+                className="hud-chip"
+                title={t("선택된 전직 영역으로 이동", "Focus selected ascendancy")}
+                onClick={() => {
+                  if (!layout) return;
+                  if (centerAscProjection && centerAscProjection.nodes.length > 0) {
+                    fitNodes(centerAscProjection.nodes);
+                    return;
+                  }
+                  const ascNodes = layout.nodes.filter((n) => n.ascendancy === selectedAscendancy);
+                  if (ascNodes.length > 0) {
+                    fitNodes(ascNodes);
+                    return;
+                  }
+                  const bg = layout.ascendancies?.find((a) => a.name === selectedAscendancy);
+                  if (bg) {
+                    const wrap = wrapRef.current;
+                    const rect = wrap?.getBoundingClientRect();
+                    const zoom = rect
+                      ? Math.min(
+                          (rect.width * 0.65) / bg.width,
+                          (rect.height * 0.65) / bg.height,
+                          0.28,
+                        )
+                      : 0.14;
+                    camRef.current = { x: bg.x, y: bg.y, zoom: Math.max(0.03, zoom) };
+                    setRenderTick((tick) => tick + 1);
+                  }
+                }}
+              >
+                <Compass size={12} /> {t("전직", "Asc.")}
+              </button>
+            )}
+            <button
+              type="button"
+              className="hud-chip"
+              title={t("전체 패시브 트리 보기", "Fit entire passive tree")}
+              onClick={() => layout && fitNodes(layout.nodes)}
+            >
+              <Maximize2 size={12} /> {t("전체", "All")}
+            </button>
+            {sinHighlightSet.size > 0 && onClearSinHighlight && (
+              <button
+                type="button"
+                className="hud-chip sin-clear-chip"
+                title={t("씬 추천 노드 표시 해제", "Clear Sin node highlight")}
+                onClick={onClearSinHighlight}
+              >
+                <X size={12} /> {t("씬 표시", "Sin Pin")}
+              </button>
+            )}
+          </div>
+
+          <span className="tree-dock-sep" />
+
+          <div className="tree-dock-zoom">
+            <button
+              type="button"
+              className="hud-icon-btn"
+              title={t("축소", "Zoom out")}
+              onClick={() => {
+                camRef.current.zoom = Math.max(0.018, camRef.current.zoom * 0.8);
+                setRenderTick((tick) => tick + 1);
+              }}
+            >
+              <Minus size={12} />
+            </button>
+            <button
+              type="button"
+              className="hud-icon-btn"
+              title={t("확대", "Zoom in")}
+              onClick={() => {
+                camRef.current.zoom = Math.min(0.45, camRef.current.zoom * 1.25);
+                setRenderTick((tick) => tick + 1);
+              }}
+            >
+              <Plus size={12} />
+            </button>
+            <span
+              className="hud-help-dot"
+              title={t(
+                "클릭: 노드 할당·해제 · 드래그: 트리 이동 · 휠: 확대/축소",
+                "Click: Toggle passive · Drag: Pan · Wheel: Zoom",
+              )}
+            >
+              <HelpCircle size={12} />
+            </span>
+          </div>
+        </div>
+
+        {!layout ? (
+          <div style={{ padding: 32, color: "var(--text-muted)" }}>
+            {t("패시브 트리 좌표를 불러오는 중...", "Loading passive tree coordinates...")}
+          </div>
+        ) : (
+          <canvas
+            ref={canvasRef}
+            onMouseDown={handleMouseDown}
+            onMouseMove={handleMouseMove}
+            onMouseUp={handleMouseUp}
+            onMouseLeave={() => {
+              dragRef.current.active = false;
+              scheduleHideTooltip();
+            }}
+          />
+        )}
+        {hovered && layout && !attrPicker && (() => {
+          // 장착된 주얼이 있는 주얼 소켓 호버 시 정통 PoE 아이템 툴팁 + [장비 탭에서 주얼 편집] 버튼 표시
+          const hovJewelSlot = jewelSlotByNodeId.get(hovered.node.id);
+          if (hovJewelSlot?.item) {
+            return (
+              <PoeItemTooltip
+                ref={tooltipRef}
+                game={layout.game}
+                item={hovJewelSlot.item}
+                slotName={hovJewelSlot.name}
+                slotInactive={!hovJewelSlot.active}
+                floating
+                onMouseEnter={() => {
+                  tooltipHoverRef.current = true;
+                  clearHideTimer();
+                }}
+                onMouseLeave={() => {
+                  tooltipHoverRef.current = false;
+                  scheduleHideTooltip();
+                }}
+                footerSlot={
+                  onOpenItemSlot ? (
+                    <div className="tree-jewel-tt-foot">
+                      <span>
+                        {hovJewelSlot.active
+                          ? t("활성 주얼 소켓", "Active Jewel Socket")
+                          : t("미할당 주얼 소켓", "Unallocated Jewel Socket")}
+                      </span>
+                      <button
+                        type="button"
+                        className="poe-tt-btn poe-tt-btn-mt"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenItemSlot(hovJewelSlot.name);
+                        }}
+                      >
+                        {t("장비 탭에서 주얼 편집", "Edit Jewel in Items")}
+                      </button>
+                    </div>
+                  ) : undefined
+                }
+                style={{
+                  position: "absolute",
+                  pointerEvents: "auto",
+                  zIndex: 25,
+                  left: tooltipPos.left,
+                  top: tooltipPos.top,
+                  visibility: tooltipPos.visible ? "visible" : "hidden",
+                }}
+              />
+            );
+          }
+
+          const hovEff = allocSet.has(hovered.node.id)
+            ? resolveEffectiveNode(hovered.node)
+            : hovered.node;
+          const grantedSources = grantedNodeSources.get(hovered.node.id);
+          const hovWs = allocSet.has(hovered.node.id) ? getNodeWeaponSet(hovered.node.id) : 0;
+          const wsPrefix =
+            hovWs === 1
+              ? t("[무기 세트 I] ", "[Weapon Set I] ")
+              : hovWs === 2
+                ? t("[무기 세트 II] ", "[Weapon Set II] ")
+                : "";
+          return (
+            <PoePassiveTooltip
+              ref={tooltipRef}
+              game={layout.game}
+              node={hovEff}
+              nodeDelta={hoveredDelta}
+              deltaLoading={deltaLoading}
+              onMouseEnter={() => {
+                tooltipHoverRef.current = true;
+                clearHideTimer();
+              }}
+              onMouseLeave={() => {
+                tooltipHoverRef.current = false;
+                scheduleHideTooltip();
+              }}
+              statusKind={
+                addedSet.has(hovered.node.id)
+                  ? "added"
+                  : refundedSet.has(hovered.node.id)
+                    ? "refunded"
+                    : allocSet.has(hovered.node.id) || Boolean(grantedSources)
+                      ? "allocated"
+                      : "unallocated"
+              }
+              statusText={
+                grantedSources && !allocSet.has(hovered.node.id)
+                  ? t(
+                      `직접 부여됨 (${grantedSources.map((s) => translateItemName(layout.game, s).text).join(", ")})`,
+                      `Granted by ${grantedSources.join(", ")}`,
+                    )
+                  : addedSet.has(hovered.node.id)
+                  ? t(
+                      "추천 추가 노드 (현재 노드 유지 · 겹쳐보기)",
+                      "Recommended addition (overlaid on current tree)",
+                    )
+                  : refundedSet.has(hovered.node.id)
+                    ? t(
+                        "현재 할당 유지 중 · 회수 제안 노드",
+                        "Currently allocated · suggested refund",
+                      )
+                    : hovered.node.ascendancy &&
+                        hovered.node.ascendancy !== selectedAscendancy &&
+                        hovered.node.ascendancy !== secondaryAscendancy
+                      ? t(
+                          `클릭하여 ${translateClass(layout.game, hovered.node.ascendancy).text} 전직으로 변경`,
+                          `Click to switch ascendancy to ${hovered.node.ascendancy}`,
+                        )
+                      : layout.game === "poe2" && hovered.node.isAttribute
+                        ? allocSet.has(hovered.node.id)
+                          ? `${wsPrefix}${t("할당됨 (클릭하여 힘·민·지 변경 / 무기 세트 전환 / 해제)", "Allocated (click to change Str/Dex/Int, switch set, or refund)")}`
+                          : t(
+                              `미할당 (클릭하여 ${allocMode === 1 ? "무기 세트 I" : allocMode === 2 ? "무기 세트 II" : "공용"} 힘·민·지 3중 선택 할당)`,
+                              `Unallocated (click to pick Str/Dex/Int${allocMode === 1 ? " for Weapon Set I" : allocMode === 2 ? " for Weapon Set II" : ""})`,
+                            )
+                        : layout.game === "poe2" && allocMode > 0 && isWeaponSetForbidden(hovered.node)
+                          ? t(
+                              "무기 세트 할당 불가 (키스톤·주얼 소켓·전직은 공용 일반 모드 전용)",
+                              "Global passive only (switch to Main mode)",
+                            )
+                          : allocSet.has(hovered.node.id)
+                            ? layout.game === "poe2" && allocMode > 0 && hovWs === 0
+                              ? t(
+                                  `공용 할당됨 (클릭하여 무기 세트 ${allocMode === 1 ? "I" : "II"} 분기로 전환)`,
+                                  `Main-tree allocated (click to convert branch to Weapon Set ${allocMode === 1 ? "I" : "II"})`,
+                                )
+                              : layout.game === "poe2" && allocMode > 0 && hovWs !== 0 && hovWs !== allocMode
+                                ? `${wsPrefix}${t("할당됨 (해당 세트 또는 공용 모드에서 해제 가능)", "Allocated (switch to its set or Main mode to refund)")}`
+                                : `${wsPrefix}${t("할당됨 (클릭하여 해제)", "Allocated (click to refund)")}`
+                            : (() => {
+                                const ascCap = checkAscendancyCap(hovered.node);
+                                if (ascCap?.exceeded) {
+                                  return ascCap.used >= ascCap.avail
+                                    ? t(
+                                        `전직 포인트 상한 도달 (${ascCap.used}/${ascCap.avail})`,
+                                        `Ascendancy point limit reached (${ascCap.used}/${ascCap.avail})`,
+                                      )
+                                    : t(
+                                        `전직 포인트 부족 (${ascCap.used}/${ascCap.avail}, 경로 ${ascCap.cost}pt 필요)`,
+                                        `Exceeds Ascendancy limit (${ascCap.used}/${ascCap.avail}, needs ${ascCap.cost}pt)`,
+                                      );
+                                }
+                                return t(
+                                  `미할당 (클릭하여 ${allocMode === 1 ? "무기 세트 I" : allocMode === 2 ? "무기 세트 II" : "최단 경로"} 할당)`,
+                                  `Unallocated (click to allocate${allocMode === 1 ? " to Weapon Set I" : allocMode === 2 ? " to Weapon Set II" : " shortest path"})`,
+                                );
+                              })()
+              }
+              style={{
+                position: "absolute",
+                pointerEvents: "auto",
+                zIndex: 25,
+                left: tooltipPos.left,
+                top: tooltipPos.top,
+                visibility: tooltipPos.visible ? "visible" : "hidden",
+              }}
+            />
+          );
+        })()}
+
+        {/* PoE2 스탯 능력치 3중 선택 팝오버 (힘 / 민첩 / 지능 + 해제) */}
+        {attrPicker && layout?.game === "poe2" && (() => {
+          const isAlloc = allocSet.has(attrPicker.node.id);
+          const curChoice = attributeChoices?.[String(attrPicker.node.id)]?.name;
+          const curWs = isAlloc ? getNodeWeaponSet(attrPicker.node.id) : allocMode;
+          const opts = attrPicker.node.attributeOptions ?? [
+            { index: 1, name: "Strength", stats: ["+5 to Strength"] },
+            { index: 2, name: "Dexterity", stats: ["+5 to Dexterity"] },
+            { index: 3, name: "Intelligence", stats: ["+5 to Intelligence"] },
+          ];
+          const labelFor = (name: string) => {
+            if (!isKo) return name;
+            if (name === "Strength") return "힘 (+5)";
+            if (name === "Dexterity") return "민첩 (+5)";
+            if (name === "Intelligence") return "지능 (+5)";
+            return name;
+          };
+          const toneFor = (name: string) =>
+            name === "Strength" ? "str" : name === "Dexterity" ? "dex" : "int";
+          return (
+            <div
+              className="poe-attr-picker"
+              style={{ left: attrPicker.left, top: attrPicker.top }}
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <div className="poe-attr-picker-head">
+                <span>{t("능력치 선택", "Choose Attribute")}</span>
+                <span className={`poe-attr-ws-tag ws-${curWs}`}>
+                  {curWs === 1
+                    ? t("무기 1", "Set I")
+                    : curWs === 2
+                      ? t("무기 2", "Set II")
+                      : t("일반", "Main")}
+                </span>
+              </div>
+              <div className="poe-attr-btn-list">
+                {opts.map((opt) => {
+                  const isCurrent = isAlloc && curChoice === opt.name;
+                  return (
+                    <button
+                      key={opt.index}
+                      type="button"
+                      disabled={busy}
+                      className={`poe-attr-btn tone-${toneFor(opt.name)} ${isCurrent ? "is-current" : ""}`}
+                      onClick={() => {
+                        setAttrPicker(null);
+                        onToggleNode(attrPicker.node, false, {
+                          attributeIndex: opt.index,
+                          attribute: opt.name,
+                          weaponSet: isAlloc ? curWs : allocMode,
+                        });
+                      }}
+                    >
+                      <span>{labelFor(opt.name)}</span>
+                      <span className="poe-attr-stat">
+                        {isKo ? opt.name : opt.stats[0] ?? "+5"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {isAlloc && curWs !== allocMode && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="poe-attr-sub-btn"
+                  onClick={() => {
+                    setAttrPicker(null);
+                    onToggleNode(attrPicker.node, false, {
+                      weaponSet: allocMode,
+                    });
+                  }}
+                >
+                  {allocMode === 1
+                    ? t("무기 세트 I로 전환", "Move to Weapon Set I")
+                    : allocMode === 2
+                      ? t("무기 세트 II로 전환", "Move to Weapon Set II")
+                      : t("일반 패시브로 전환", "Promote to Main Tree")}
+                </button>
+              )}
+              {isAlloc && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="poe-attr-sub-btn danger"
+                  onClick={() => {
+                    setAttrPicker(null);
+                    onToggleNode(attrPicker.node, true);
+                  }}
+                >
+                  {t("노드 할당 해제", "Refund Node")}
+                </button>
+              )}
+            </div>
+          );
+        })()}
+
+        {modeNotice && <div className="tree-mode-notice">{modeNotice}</div>}
+      </div>
+    </div>
+  );
+};

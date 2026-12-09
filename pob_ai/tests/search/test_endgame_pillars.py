@@ -6,6 +6,7 @@ import pytest
 
 from pob_ai.engine import Engine
 from pob_ai.improve import UpgradeBudget, improve_build
+from pob_ai.ladder import PriceTable
 from pob_ai.search import (
     BuildSearchOptions,
     ClusterSearchOptions,
@@ -18,6 +19,7 @@ from pob_ai.search import (
     search_jewels,
 )
 from pob_ai.search._uniques import unique_choices
+from pob_ai.search.budget import AcquisitionBudget
 from pob_ai.search._mageblood import search_mageblood
 from pob_ai.search.rares import best_bases, compose_rare
 
@@ -86,6 +88,11 @@ def test_current_variants_foulborn_and_applied_aura_choices(witch: Engine) -> No
     other = frozenset(
         r["title"] for r in witch.uniques(slot="Amulet") if r["title"] != "Astramentis"
     )
+    prices = PriceTable(
+        "Test",
+        {"UniqueAccessory": [{"name": "Foulborn Astramentis", "divineValue": 1}]},
+    )
+    market = AcquisitionBudget(witch, prices, 1, None, owned=True)
     choices = list(
         unique_choices(
             witch,
@@ -97,9 +104,11 @@ def test_current_variants_foulborn_and_applied_aura_choices(witch: Engine) -> No
             set(),
             physical=False,
             variants=True,
+            market=market,
         )
     )
     mutation = next(c for c in choices if c.spec.get("foulborn"))
+    assert market.item("Amulet", mutation.spec, mutation.info)
     assert (
         witch.equip("Amulet", **mutation.spec)["item"]["title"]
         == "Foulborn Astramentis"

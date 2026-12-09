@@ -9,6 +9,8 @@ local commands = { }
 
 local function summary()
 	local spec = build.spec
+	local activeSet = build.itemsTab and build.itemsTab.activeItemSet
+	local activeWeaponSet = activeSet and (activeSet.useSecondWeaponSet and 2 or 1) or nil
 	return support.object({
 		name = build.buildName,
 		level = build.characterLevel,
@@ -18,6 +20,7 @@ local function summary()
 		secondaryAscendClassName = spec.curSecondaryAscendClassName or "None",
 		treeVersion = spec.treeVersion,
 		points = passives.points(spec),
+		activeWeaponSet = activeWeaponSet,
 		mainSocketGroup = build.mainSocketGroup,
 		socketGroupCount = #build.skillsTab.socketGroupList,
 	})
@@ -27,6 +30,9 @@ end
 local function startBuild(name, xmlText)
 	support.setBuildActive(false)
 	local main = launch.main
+	-- Build:Init resets its output revision to 1. PoB2 can otherwise reuse a
+	-- previous build's Time-Lost jewel modifiers in its first sidebar calculation.
+	wipeGlobalCache()
 	main:SetMode("BUILD", false, name, xmlText)
 	local ok, err = pcall(support.runFrame)
 	local ready = ok and main.mode == "BUILD" and not main.newMode and build.targetVersion ~= nil
@@ -217,6 +223,18 @@ commands["build.summary"] = function()
 	return summary()
 end
 
+--- Assign the active build's display name without reloading or writing its XML.
+commands["build.set_name"] = function(params)
+	local current = support.requireBuild()
+	local name = support.required(params, "name", "string")
+	if not name:find("%S") or name:find("%c") then
+		support.fail("invalid_argument", "build name must be nonempty and contain no control characters")
+	end
+	-- Like the native Save As dialog, the display name is separate from the file path.
+	current.buildName = name
+	return summary()
+end
+
 --- Classes and ascendancies available on the active build's passive tree.
 commands["build.classes"] = function()
 	return classes.list(support.requireBuild().spec)
@@ -273,6 +291,23 @@ commands["build.set_level"] = function(params)
 	build.controls.characterLevel:SetText(level)
 	build.controls.levelScalingButton.label = "Manual"
 	build.configTab:BuildModList()
+	support.rebuild()
+	return summary()
+end
+
+--- Set active weapon set (1 or 2) used for PoE2 calculations and weapon-set passive evaluation.
+commands["build.set_weapon_set"] = function(params)
+	support.requireBuild()
+	local ws = support.integer(support.required(params, "weaponSet", "number"), "weaponSet")
+	if ws ~= 1 and ws ~= 2 then
+		support.fail("invalid_argument", "weaponSet must be 1 or 2")
+	end
+	local activeSet = build.itemsTab and build.itemsTab.activeItemSet
+	if not activeSet then
+		support.fail("invalid_argument", "active item set is unavailable")
+	end
+	activeSet.useSecondWeaponSet = (ws == 2)
+	build.modFlag = true
 	support.rebuild()
 	return summary()
 end

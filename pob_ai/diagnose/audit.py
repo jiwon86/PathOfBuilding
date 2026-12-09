@@ -10,16 +10,19 @@ from pob_ai.validate import (
     CAUTION,
     DAMAGE_STATS,
     ERROR,
+    REFUND_UTILITY_STATS,
     damage_stat,
     describe,
     judge,
+    passive_refund_reasons,
+    passive_utility_losses,
     share_lost,
 )
 
 from ._slots import slot_audit
 from .errors import DiagnoseError
 from .locks import core_locks
-from .sensitivity import probe_sensitivity
+from .sensitivity import combat_configuration_hints, probe_sensitivity
 
 
 def _branches(
@@ -30,6 +33,8 @@ def _branches(
     full_dps: bool,
     branch_limit: int,
     top_n: int,
+    *,
+    preserve_passive_utility: bool,
 ) -> dict[str, Any]:
     if branch_limit < 1 or top_n < 1:
         raise DiagnoseError("branch_limit and top_n must be positive")
@@ -73,22 +78,29 @@ def _branches(
         "unranked": 0,
         "partial_count": 0,
         "partial": [],
+        "protected_count": 0,
+        "protected": [],
     }
     if not candidates:
         return report
+    stats: tuple[str, ...] = (metric, "TotalEHP")
+    if preserve_passive_utility:
+        stats += REFUND_UTILITY_STATS
     batch = engine.what_if(
         [{"removeNodes": [b["root"]], "includeDependents": True} for b in candidates],
-        stats=(metric, "TotalEHP"),
+        stats=stats,
         full_dps=full_dps,
     )
     scored = []
     partial = []
+    guarded = []
+    baseline = batch["base"]["stats"]
     for branch, result in zip(candidates, batch["results"], strict=True):
         for field, stat in (
             ("damage_loss_per_point", metric),
             ("ehp_loss_per_point", "TotalEHP"),
         ):
-            loss = share_lost(batch["base"]["stats"], result["stats"], stat)
+            loss = share_lost(baseline, result["stats"], stat)
             branch[field] = loss / branch["points"] if loss is not None else None
         values = [
             branch[k]
@@ -99,7 +111,20 @@ def _branches(
         if missing:
             branch["unmodelled"] = missing
             partial.append(branch)
-        elif values:
+            continue
+        if preserve_passive_utility:
+            reasons = {
+                str(i): node_reasons
+                for i in branch["nodes"]
+                if (node_reasons := passive_refund_reasons(allocated[i]))
+            }
+            utility_losses = passive_utility_losses(baseline, result["stats"])
+            if reasons or utility_losses:
+                branch["refund_protection"] = reasons
+                branch["utility_losses"] = utility_losses
+                guarded.append(branch)
+                continue
+        if values:
             branch["loss_per_point"] = max(values)
             scored.append(branch)
     scored.sort(key=lambda b: (b["loss_per_point"], b["root"]))
@@ -108,6 +133,8 @@ def _branches(
         unranked=len(candidates) - len(scored),
         partial_count=len(partial),
         partial=partial[:top_n],
+        protected_count=len(guarded),
+        protected=guarded[:top_n],
     )
     return report
 
@@ -119,6 +146,8 @@ def _audit(
     nodes: list[dict[str, Any]],
     branch_limit: int,
     top_n: int,
+    *,
+    preserve_passive_utility: bool,
 ) -> dict[str, Any]:
     metric = damage_stat(stats)
     full = metric == "FullDPS" and stats.get(metric, 0) > 0
@@ -126,16 +155,31 @@ def _audit(
         "damage_stat": metric,
         "slot_audit": slot_audit(engine, slots, metric, full),
         "branch_audit": _branches(
-            engine, nodes, slots, metric, full, branch_limit, top_n
+            engine,
+            nodes,
+            slots,
+            metric,
+            full,
+            branch_limit,
+            top_n,
+            preserve_passive_utility=preserve_passive_utility,
         ),
     }
 
 
 def audit_build(
-    engine: Engine, *, branch_limit: int = 8, top_n: int = 8, include_core: bool = False
+    engine: Engine,
+    *,
+    branch_limit: int = 8,
+    top_n: int = 8,
+    include_core: bool = False,
+    preserve_passive_utility: bool = True,
 ) -> dict[str, Any]:
     """Rank active slots and small branches by the larger measured share of damage and EHP lost."""
-    slots, nodes = engine.item_slots(), engine.nodes(allocated=True)
+    slots = engine.item_slots()
+    nodes = engine.nodes(
+        allocated=True, refund_metadata=include_core or preserve_passive_utility
+    )
     result = _audit(
         engine,
         engine.evaluate(DAMAGE_STATS)["stats"],
@@ -143,6 +187,7 @@ def audit_build(
         nodes,
         branch_limit,
         top_n,
+        preserve_passive_utility=preserve_passive_utility,
     )
     if include_core:
         result["core_locks"] = core_locks(engine, slots, nodes, result["slot_audit"])
@@ -154,8 +199,19 @@ def diagnose(
 ) -> dict[str, Any]:
     """Summarise validation, marginal returns, core locks and audits without changing the build."""
     profile = describe(engine)
-    slots, nodes = engine.item_slots(), engine.nodes(allocated=True)
-    result = _audit(engine, profile["stats"], slots, nodes, branch_limit, top_n)
+    slots, nodes = (
+        engine.item_slots(),
+        engine.nodes(allocated=True, refund_metadata=True),
+    )
+    result = _audit(
+        engine,
+        profile["stats"],
+        slots,
+        nodes,
+        branch_limit,
+        top_n,
+        preserve_passive_utility=True,
+    )
     locks = core_locks(engine, slots, nodes, result["slot_audit"])
     locked = {s["slot"] for s in locks["slots"]}
     for row in result["slot_audit"]:
@@ -164,6 +220,7 @@ def diagnose(
     summary = {
         k: profile[k]
         for k in (
+            "game",
             "pobVersion",
             "treeVersion",
             "class",
@@ -184,6 +241,7 @@ def diagnose(
         **result,
         "summary": summary,
         "sensitivity": probe_sensitivity(engine),
+        "configuration_hints": combat_configuration_hints(engine),
         "core_locks": locks,
         "basis": "As configured. Equipment shares compare the worn item to its same base without affixes. "
         "Branch scores use the greater measured damage or EHP loss per point. Overlapping losses cannot be added.",

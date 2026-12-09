@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
+from pob_ai.games import GameId
 from pob_ai.ladder import Corpus, PoeNinja
 
 from ..builds import BuildSession, BuildSessions
@@ -16,6 +17,12 @@ BUILD_PROPERTY: dict[str, Any] = {
     "description": (
         "Name of the build to act on. Default 'main'; other names keep several builds side by side."
     ),
+}
+
+GAME_PROPERTY: dict[str, Any] = {
+    "type": "string",
+    "enum": ["poe1", "poe2"],
+    "description": "Target game edition: 'poe1' (default) or 'poe2'.",
 }
 
 
@@ -82,6 +89,22 @@ class Context:
     #: The real characters builds are set next to, and where further ones are downloaded from.
     corpus: Corpus
     ninja: PoeNinja
+    #: 게임별(poe1/poe2) 정적 게임 데이터 지연 생성 팩토리.
+    game_data_factory: Callable[[GameId], GameData] | None = None
+    _game_data_cache: dict[GameId, GameData] = field(default_factory=dict, repr=False)
+
+    def data_for(self, game: GameId | None = None) -> GameData:
+        """요청한 게임(기본 poe1)에 맞는 GameData 인스턴스를 반환한다."""
+        if game is None or game == "poe1":
+            return self.data
+        cached = self._game_data_cache.get(game)
+        if cached is not None:
+            return cached
+        if self.game_data_factory is None:
+            return self.data
+        loaded = self.game_data_factory(game)
+        self._game_data_cache[game] = loaded
+        return loaded
 
     def session(self, arguments: Mapping[str, Any]) -> BuildSession:
         """The build a call is about; it must not be in the middle of a search."""

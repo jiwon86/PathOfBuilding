@@ -31,6 +31,8 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
 
 - Use the public APIs of `pob_ai.engine` and `pob_ai.validate`. New PoB measurements belong
   in the engine bridge. Validation owns the post-hit settings and temporary-flask selection.
+- PoE2 search reads the game profile and native skill-slot, Lineage and Spirit limits. Ordinary supports can recur across skills. A single skill can use five supports and each support family once. Gear search compares augments in the item's actual open sockets. PoB's editor socket cap also includes exceptional items.
+- PoE2 auxiliary gem candidates must be engravable at the character's level. Item and passive grants come from their native source groups, which can have their own paid support gems.
 - The goal supplies the objective and the requirement penalty. Every candidate, including
   crafted bases and affixes, uses the same score as the verification after actually equipping it.
 - Every committed change is read back from the real build. If the prediction did not hold or PoB
@@ -220,7 +222,7 @@ Auxiliary gem levels respect character level and PoB's attribute-requirement exe
 `min_phys_max_hit`, `min_ele_max_hit`, `min_chaos_max_hit`은 피격 하한이고 `movement_weight`는 실효 이동 속도의 지수다.
 Whole-equipment power searches include the active Wickerman slots. Each part is measured
 from PoB's Viscera catalogue. Explicitly restricted gear searches retain their slot list.
-Item-granted skills use the support gems physically socketed in their source equipment.
+PoE1 item-granted skills use the support gems physically socketed in their source equipment.
 
 ## After changing a search or a goal
 

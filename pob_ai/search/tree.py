@@ -13,9 +13,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pob_ai.engine import Engine
+from pob_ai.validate import (
+    REFUND_UTILITY_STATS,
+    passive_refund_reasons,
+    passive_utility_losses,
+)
 
-from .errors import SearchError
 from .budget import AcquisitionBudget
+from .errors import SearchError
 from .goal import Goal
 from .warnings import introduced
 
@@ -46,6 +51,9 @@ class TreeSearchOptions:
     jewel in. Without it an empty socket is worth nothing. ``locked_sockets`` are sockets (item
     slot names) whose contents are the caller's: one that holds a jewel is never given up once
     allocated, and an empty one gets no jewel from the search.
+    ``preserve_passive_utility`` keeps passives with protected native mechanics or
+    measured utility lost on refund. This applies to automatic edits. An explicit
+    exclusion still applies unless it conflicts with a lock.
     """
 
     horizon: int = 6
@@ -59,6 +67,7 @@ class TreeSearchOptions:
     bloodline_points: int | None = None
     search_bloodline: bool = False
     market: AcquisitionBudget | None = field(default=None, repr=False)
+    preserve_passive_utility: bool = True
 
 
 @dataclass(frozen=True)
@@ -126,6 +135,13 @@ class _Snapshot:
     mastery_effects: dict[int, int]
 
 
+@dataclass(frozen=True)
+class _WeaponSetSnapshot:
+    xml: str
+    held: dict[str, dict[str, Any]]
+    inserted: set[str]
+
+
 def search_tree(
     engine: Engine,
     goal: Goal,
@@ -160,6 +176,12 @@ class _TreeSearch:
         self.rejected: set[tuple[int, int]] = set()
         self.skipped: dict[int, str] = {}
         self.locked = set(options.locked) | self._sockets_that_shape_the_tree()
+        self._intrinsic_refund_locks: set[int] = set()
+        if options.preserve_passive_utility:
+            self._intrinsic_refund_locks = _intrinsic_refund_ids(
+                engine.nodes(allocated=True, refund_metadata=True),
+                allow_unsupported=options.allow_unsupported,
+            )
         sockets = [slot for slot in engine.item_slots() if slot["kind"] == "jewel"]
         # The tree's sockets by node and by item slot, and what the slots hold.
         self.socket_slots = {slot["nodeId"]: slot["name"] for slot in sockets}
@@ -192,7 +214,7 @@ class _TreeSearch:
         self._give_back_excluded()
         # Passives that do nothing for the goal are handed back first, so their points can be spent.
         self._trim()
-        if self.options.search_bloodline:
+        if self.options.search_bloodline and self.engine.profile.has_bloodline:
             self._compare_bloodlines()
         self._grow()
         self._refine()
@@ -238,7 +260,9 @@ class _TreeSearch:
         original = self.engine.save_xml()
         best_xml, best_score, best_moves = original, self.fitness, []
         taken = {n["id"] for n in self.engine.nodes(allocated=True)}
-        protected = self.locked & taken
+        protected = (self.locked | self._intrinsic_refund_locks) & taken
+        stats = self._refund_stats()
+        baseline = self.engine.evaluate(stats)["stats"]
         try:
             for index, name in enumerate(candidates):
                 if index:
@@ -252,11 +276,13 @@ class _TreeSearch:
                         continue
                 trial = _TreeSearch(self.engine, self.goal, self.options)
                 trial._grow(ascendancies_only=True)
-                actual = self.engine.evaluate(self.goal.stats)
+                actual = self.engine.evaluate(stats)
                 value = self.goal.fitness(actual["stats"])
-                if self._improves(value, best_score) and set(
-                    actual["warnings"]
-                ).issubset(self.warnings):
+                if (
+                    self._improves(value, best_score)
+                    and not self._loses_utility(baseline, actual["stats"])
+                    and set(actual["warnings"]).issubset(self.warnings)
+                ):
                     best_xml, best_score = self.engine.save_xml(), value
                     best_moves = trial.result.moves
         except BaseException:
@@ -276,7 +302,12 @@ class _TreeSearch:
             and slot.get("item", {}).get("changesPassiveTree")
         }
 
-    def _snapshot(self) -> _Snapshot:
+    def _snapshot(self) -> _Snapshot | _WeaponSetSnapshot:
+        if self.engine.profile.has_weapon_set_passives:
+            # A node ID alone loses weapon-set allocation and attribute choices on rollback.
+            return _WeaponSetSnapshot(
+                self.engine.save_xml(), self.held.copy(), self.inserted.copy()
+            )
         allocated = [
             node
             for node in self.engine.nodes(allocated=True)
@@ -291,7 +322,11 @@ class _TreeSearch:
             },
         )
 
-    def _restore(self, snapshot: _Snapshot) -> None:
+    def _restore(self, snapshot: _Snapshot | _WeaponSetSnapshot) -> None:
+        if isinstance(snapshot, _WeaponSetSnapshot):
+            self.engine.load_xml(snapshot.xml, self.engine.summary()["name"])
+            self.held, self.inserted = snapshot.held, snapshot.inserted
+            return
         self.engine.set_tree(snapshot.nodes, mastery_effects=snapshot.mastery_effects)
         self._take_out_unused_jewels()
 
@@ -405,14 +440,19 @@ class _TreeSearch:
         if not additions:
             return None
 
+        swaps = any("removeNodes" in addition.case for addition in additions)
         answer = self.engine.what_if(
             [addition.case for addition in additions],
-            stats=self.goal.stats,
+            stats=self._refund_stats() if swaps else self.goal.stats,
             full_dps="FullDPS" in self.goal.stats,
         )
         base = self.goal.fitness(answer["base"]["stats"])
         best: tuple[float, _Addition, float] | None = None
         for addition, outcome in zip(additions, answer["results"]):
+            if "removeNodes" in addition.case and self._loses_utility(
+                answer["base"]["stats"], outcome["stats"]
+            ):
+                continue
             fitness = self.goal.fitness(outcome["stats"])
             if not self._improves(fitness, base):
                 continue
@@ -451,6 +491,8 @@ class _TreeSearch:
         case: dict[str, Any] = {"addNodes": [node["id"]], "includePath": True}
         swapped = chosen_options.get(node.get("optionOf", -1))
         if swapped is not None:
+            if swapped in self.locked or swapped in self._intrinsic_refund_locks:
+                return []
             case["removeNodes"] = [swapped]
 
         if node["type"] == "Socket":
@@ -513,9 +555,20 @@ class _TreeSearch:
 
     def _commit(self, addition: _Addition, predicted: float) -> None:
         before = self._snapshot()
-        allocated = self.engine.allocate(
+        checking_refund = (
+            self.options.preserve_passive_utility and "removeNodes" in addition.case
+        )
+        stats = self._refund_stats() if checking_refund else self.goal.stats
+        baseline = self.engine.evaluate(stats)["stats"] if checking_refund else {}
+        change = self.engine.allocate(
             addition.node, mastery_effect=addition.mastery_effect
-        )["allocated"]
+        )
+        if (self.locked | self._intrinsic_refund_locks).intersection(
+            change["deallocated"]
+        ):
+            self._restore(before)
+            self.rejected.add(addition.key)
+            return
         if addition.jewel_slot is not None:
             # The socket is taken together with the jewel it was judged with; undoing the one
             # undoes the other (``_restore``).
@@ -523,9 +576,11 @@ class _TreeSearch:
             self.engine.equip(addition.jewel_slot, **self.options.socket_jewel)
             self.inserted.add(addition.jewel_slot)
             self.held[addition.jewel_slot] = {}
-        measured = self.engine.evaluate(self.goal.stats)
+        measured = self.engine.evaluate(stats)
         real = self.goal.fitness(measured["stats"])
-        if introduced(self.warnings, measured["warnings"]):
+        if introduced(self.warnings, measured["warnings"]) or self._loses_utility(
+            baseline, measured["stats"]
+        ):
             self._restore(before)
             self.rejected.add(addition.key)
             return
@@ -544,7 +599,7 @@ class _TreeSearch:
                 "allocate",
                 addition.node,
                 addition.name,
-                tuple(allocated),
+                tuple(change["allocated"]),
                 real,
                 addition.mastery_effect,
             )
@@ -562,12 +617,18 @@ class _TreeSearch:
     def _refine(self) -> None:
         """Give up the weakest branch, spend its points on something else, and keep what is better."""
         tried: set[int] = set()
+        stats = self._refund_stats()
         for _ in range(self.options.refinements):
             branch = self._weakest_branch(tried)
             if branch is None:
                 return
             tried.add(branch["id"])
             before, fitness_before = self._snapshot(), self.fitness
+            baseline = (
+                self.engine.evaluate(stats)["stats"]
+                if self.options.preserve_passive_utility
+                else {}
+            )
             mark = len(self.result.moves)
 
             removed = self.engine.deallocate(branch["id"])["deallocated"]
@@ -584,8 +645,11 @@ class _TreeSearch:
             # Taking the same passive straight back would only repeat what is there.
             self._grow(forbidden=frozenset({branch["id"]}))
 
-            if self._improves(self.fitness, fitness_before) and not introduced(
-                self.warnings, self.engine.evaluate(self.goal.stats)["warnings"]
+            measured = self.engine.evaluate(stats)
+            if (
+                self._improves(self.fitness, fitness_before)
+                and not introduced(self.warnings, measured["warnings"])
+                and not self._loses_utility(baseline, measured["stats"])
             ):
                 tried.clear()
             else:
@@ -605,17 +669,41 @@ class _TreeSearch:
 
     def _branch_losses(self) -> list[tuple[dict[str, Any], float]]:
         """Every passive that may be given up, with the fitness lost by removing it and its dependents."""
+        nodes = self.engine.nodes(
+            allocated=True, refund_metadata=self.options.preserve_passive_utility
+        )
+        if self.options.preserve_passive_utility:
+            self._intrinsic_refund_locks |= _intrinsic_refund_ids(
+                nodes, allow_unsupported=self.options.allow_unsupported
+            )
+        locked = self.locked | self._intrinsic_refund_locks
         branches = [
             node
-            for node in self.engine.nodes(allocated=True)
+            for node in nodes
             if node["type"] not in _START_TYPES
-            and not self.locked & {node["id"], *node["dependents"]}
+            and locked.isdisjoint((node["id"], *node["dependents"]))
         ]
-        return branch_losses(self.engine, self.goal, branches)
+        return branch_losses(
+            self.engine,
+            self.goal,
+            branches,
+            preserve_passive_utility=self.options.preserve_passive_utility,
+        )
+
+    def _refund_stats(self) -> list[str]:
+        return _refund_stats(self.goal, self.options.preserve_passive_utility)
+
+    def _loses_utility(
+        self, before: Mapping[str, Any], after: Mapping[str, Any]
+    ) -> bool:
+        return self.options.preserve_passive_utility and bool(
+            passive_utility_losses(before, after)
+        )
 
     def _trim(self) -> bool:
         """Hand back the points of passives that do nothing for the goal; True if any were."""
         trimmed = False
+        stats = self._refund_stats()
         while True:
             idle = [
                 (-len(branch["dependents"]), branch["id"], branch)
@@ -627,11 +715,19 @@ class _TreeSearch:
             # The largest idle branch first; what remains is looked at again.
             branch = min(idle)[2]
             before = self._snapshot()
+            baseline = (
+                self.engine.evaluate(stats)["stats"]
+                if self.options.preserve_passive_utility
+                else {}
+            )
             removed = self.engine.deallocate(branch["id"])["deallocated"]
-            measured = self.engine.evaluate(self.goal.stats)
+            measured = self.engine.evaluate(stats)
             real = self.goal.fitness(measured["stats"])
-            invalid = introduced(self.warnings, measured["warnings"])
-            if invalid or real < self.fitness:
+            if (
+                introduced(self.warnings, measured["warnings"])
+                or self._loses_utility(baseline, measured["stats"])
+                or real < self.fitness
+            ):
                 if real < self.fitness:
                     self.result.mispredictions.append(
                         Misprediction(
@@ -662,21 +758,44 @@ class _TreeSearch:
         return result
 
 
+def _intrinsic_refund_ids(
+    nodes: list[dict[str, Any]], *, allow_unsupported: bool
+) -> set[int]:
+    return {
+        node["id"]
+        for node in nodes
+        if passive_refund_reasons(node, allow_unsupported=allow_unsupported)
+    }
+
+
+def _refund_stats(goal: Goal, preserve_passive_utility: bool) -> list[str]:
+    if not preserve_passive_utility:
+        return goal.stats
+    return sorted(set(goal.stats).union(REFUND_UTILITY_STATS))
+
+
 def branch_losses(
-    engine: Engine, goal: Goal, branches: list[dict[str, Any]]
+    engine: Engine,
+    goal: Goal,
+    branches: list[dict[str, Any]],
+    *,
+    preserve_passive_utility: bool,
 ) -> list[tuple[dict[str, Any], float]]:
     """Measure the loss of each branch together with every passive that depends on it."""
     if not branches:
         return []
     answer = engine.what_if(
         [{"removeNodes": [n["id"]], "includeDependents": True} for n in branches],
-        stats=goal.stats,
+        stats=_refund_stats(goal, preserve_passive_utility),
         full_dps="FullDPS" in goal.stats,
     )
-    base = goal.fitness(answer["base"]["stats"])
+    baseline = answer["base"]["stats"]
+    base = goal.fitness(baseline)
     return [
         (n, base - goal.fitness(out["stats"]))
         for n, out in zip(branches, answer["results"])
+        if not preserve_passive_utility
+        or not passive_utility_losses(baseline, out["stats"])
     ]
 
 
@@ -687,6 +806,9 @@ def refund_to_budget(
     refunded: set[int],
     limit: int,
     available: int,
+    *,
+    preserve_passive_utility: bool = True,
+    allow_unsupported: bool = False,
 ) -> bool:
     """Refund the least costly removable branches until the real passive allocation fits."""
     while True:
@@ -697,16 +819,24 @@ def refund_to_budget(
         room = limit - len(refunded)
         if room < 1:
             return False
+        nodes = engine.nodes(allocated=True, refund_metadata=preserve_passive_utility)
+        protected = locked
+        if preserve_passive_utility:
+            protected = locked | _intrinsic_refund_ids(
+                nodes, allow_unsupported=allow_unsupported
+            )
         branches = [
             n
-            for n in engine.nodes(allocated=True)
+            for n in nodes
             if "dependents" in n
             and not n.get("ascendancy")
             and not n.get("multipleChoiceOption")
-            and not locked.intersection((n["id"], *n["dependents"]))
+            and protected.isdisjoint((n["id"], *n["dependents"]))
             and len(n["dependents"]) + 1 <= min(room, deficit)
         ]
-        losses = branch_losses(engine, goal, branches)
+        losses = branch_losses(
+            engine, goal, branches, preserve_passive_utility=preserve_passive_utility
+        )
         if not losses:
             return False
         node, _ = min(

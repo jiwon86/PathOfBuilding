@@ -29,6 +29,7 @@ _WORTH_SAYING = 0.05
 # How much of the effective hit pool may be gone after the first hit before it is a caution.
 _FIRST_HIT_SHARE = 0.15
 _COST_WARNING = "You do not have enough "
+_MANA_COST_WARNING = f"{_COST_WARNING}Mana to use: "
 # The belt whose magic utility flasks apply for good.
 _KEEPS_FLASKS_UP = "Mageblood,"
 # Path of Building's warnings (Modules/Build.lua, Modules/BuildDisplayStats.lua) about something
@@ -146,7 +147,10 @@ def _skill(profile: dict[str, Any]) -> Iterator[Finding]:
 
 def _points(profile: dict[str, Any]) -> Iterator[Finding]:
     points = profile["points"]
+    is_poe2 = profile.get("game") == "poe2"
     for pool, used, available, _ in _POOLS:
+        if is_poe2 and pool == "bloodline":
+            continue
         if points[used] > points[available]:
             yield Finding(
                 "points",
@@ -154,6 +158,56 @@ def _points(profile: dict[str, Any]) -> Iterator[Finding]:
                 f"{points[used]} {pool} points are spent and a level {profile['level']} "
                 f"character has {points[available]}",
             )
+
+
+def _spirit(profile: dict[str, Any]) -> Iterator[Finding]:
+    """PoE2 스피릿 점유 초과를 오류로 판정한다."""
+    if profile.get("game") != "poe2":
+        return
+    stats = profile["stats"]
+    unreserved = stats.get("SpiritUnreserved", 0)
+    if unreserved < 0:
+        total = stats.get("Spirit", 0)
+        yield Finding(
+            "spirit",
+            ERROR,
+            f"unreserved spirit is {unreserved:.0f} out of {total:.0f} total spirit",
+        )
+
+
+def _lineage_supports(profile: dict[str, Any]) -> Iterator[Finding]:
+    """PoE2 Lineage 보조 젬의 캐릭터 전체 MaxLineageCount 초과를 오류로 판정한다."""
+    exceeded = (profile.get("lineageLimits") or {}).get("exceeded") or ()
+    for entry in exceeded:
+        yield Finding(
+            "lineage-limit",
+            ERROR,
+            f"{entry['name']} lineage support is used {entry['count']} times "
+            f"(max allowed is {entry['limit']})",
+        )
+
+
+def _manual_granted_skills(profile: dict[str, Any]) -> Iterator[Finding]:
+    """PoE2에서 아이템/패시브가 부여하지 않았는데 수동 장착된 부여 전용 스킬을 오류로 판정한다."""
+    for entry in profile.get("manualGrantedSkills") or ():
+        yield Finding(
+            "granted-skill",
+            ERROR,
+            f"{entry['name']} in skill group {entry['group']} is granted only by an "
+            f"{entry['origin']} and cannot be socketed manually",
+        )
+
+
+def _gem_levels(profile: dict[str, Any]) -> Iterator[Finding]:
+    """PoE2 수동 젬 레벨이 캐릭터 레벨 요구치를 초과하면 오류로 판정한다."""
+    char_level = profile.get("level", 1)
+    for entry in profile.get("gemLevelViolations") or ():
+        yield Finding(
+            "gem-level",
+            ERROR,
+            f"{entry['name']} level {entry['level']} in skill group {entry['group']} "
+            f"requires character level {entry['requiredLevel']} (character is level {char_level})",
+        )
 
 
 def _attributes(profile: dict[str, Any]) -> Iterator[Finding]:
@@ -181,11 +235,19 @@ def _said_with_numbers(profile: dict[str, Any], warning: str) -> bool:
     for _, used, available, called in _POOLS:
         if warning == f"You have too many {called} points allocated":
             return points[used] > points[available]
+    if profile.get("game") == "poe2":
+        if warning == "Your unreserved Spirit is negative":
+            return stats.get("SpiritUnreserved", 0) < 0
+        if " lineage support gems allocated." in warning:
+            exceeded = (profile.get("lineageLimits") or {}).get("exceeded") or ()
+            return any(f"You have too many {entry['name']} lineage support gems" in warning for entry in exceeded)
     return False
 
 
 def _pob_warnings(profile: dict[str, Any]) -> Iterator[Finding]:
-    main = profile["mainSkill"]["name"]
+    main_skill = profile["mainSkill"]
+    main = main_skill["name"]
+    stats = profile["stats"]
     for warning in blocking_warnings(profile["warnings"]):
         if _said_with_numbers(profile, warning):
             continue
@@ -195,9 +257,27 @@ def _pob_warnings(profile: dict[str, Any]) -> Iterator[Finding]:
             # its minions do not stay (raging spirits, skeletons). A summon whose minions stay,
             # or an aura, may be used once and paid for by other means than what is left.
             skills = [name.strip() for name in warning.split(":", 1)[1].split(",")]
+            if (
+                warning.startswith(_MANA_COST_WARNING)
+                and main_skill.get("defyManaException")
+                and skills.count(main) == 1
+                and 0 <= stats.get("ManaUnreserved", -1) < stats.get("ManaCost", 0)
+            ):
+                available, cost = stats["ManaUnreserved"], stats["ManaCost"]
+                yield Finding(
+                    "conditional-mana-use",
+                    CAUTION,
+                    f"{main} normally costs {cost:g} mana per use with {available:g} unreserved. "
+                    "Defy II allows this skill to be used with insufficient Mana while Surrounded, "
+                    "an effect PoB does not model.",
+                )
+                skills.remove(main)
+                if not skills:
+                    continue
+                warning = _MANA_COST_WARNING + ", ".join(skills)
             again = (
-                profile["stats"].get("CombinedDPS", 0) > 0
-                or profile["mainSkill"].get("minions") == "temporary"
+                stats.get("CombinedDPS", 0) > 0
+                or main_skill.get("minions") == "temporary"
             )
             weight = ERROR if main in skills and again else CAUTION
         else:
@@ -214,6 +294,8 @@ def _pob_warnings(profile: dict[str, Any]) -> Iterator[Finding]:
 
 
 def _chaos_flask_gap(profile: dict[str, Any]) -> Iterator[Finding]:
+    if profile.get("game") == "poe2":
+        return
     off = profile["circumstances"].get("withoutUnsustainedChaosFlasks")
     if not off:
         return
@@ -257,6 +339,15 @@ def _upkeep(profile: dict[str, Any]) -> Iterator[Finding]:
         recovered = _returned(stats, gross, net, leech)
         if spent > 0 and spent > recovered:
             after = " after what the build does to itself" if net in stats else ""
+            if pool == "mana" and profile["mainSkill"].get("defyManaException"):
+                yield Finding(
+                    "upkeep",
+                    CAUTION,
+                    f"PoB estimates a nominal cost of {spent:.0f} mana per second and "
+                    f"{recovered:.0f} mana per second from regeneration and leech{after}. "
+                    "Defy II's conditional permission to use the skill is outside that estimate.",
+                )
+                continue
             yield Finding(
                 "upkeep",
                 CAUTION,
@@ -453,6 +544,39 @@ def _custom_mods(profile: dict[str, Any]) -> Iterator[Finding]:
     )
 
 
+def _support_families(profile: dict[str, Any]) -> Iterator[Finding]:
+    """PoE2 동일 스킬 그룹에 같은 gemFamily 보조 젬이 중복 장착된 경우 주의로 알린다."""
+    for conflict in profile.get("supportFamilyConflicts") or ():
+        yield Finding(
+            "support-family",
+            CAUTION,
+            f"skill group {conflict['group']} has multiple supports from family "
+            f"'{conflict['family']}' ({', '.join(conflict['gems'])}); PoB2 supersedes duplicates",
+        )
+
+
+def _charms(profile: dict[str, Any]) -> Iterator[Finding]:
+    """PoE2 참(Charm 1..3) 활성 수와 CharmLimit 상한을 점검한다."""
+    if profile.get("game") != "poe2":
+        return
+    charms = profile.get("charms") or []
+    limit = int(profile["stats"].get("CharmLimit", 0))
+    active = [charm for charm in charms if charm.get("inUse")]
+    applied = [charm for charm in charms if charm.get("applied")]
+    if limit > 0 and len(active) > limit:
+        yield Finding(
+            "charms",
+            CAUTION,
+            f"{len(active)} charms are ticked in use, but this character's charm limit is {limit}",
+        )
+    elif applied:
+        yield Finding(
+            "charms",
+            NOTE,
+            "active charms counted: " + ", ".join(charm["name"] for charm in applied),
+        )
+
+
 def _empty_slots(profile: dict[str, Any]) -> Iterator[Finding]:
     if profile["emptySlots"]:
         yield Finding(
@@ -484,6 +608,10 @@ def _flasks(profile: dict[str, Any]) -> Iterator[Finding]:
         else ""
     )
     if not applied:
+        if profile.get("game") == "poe2":
+            if not flasks:
+                yield Finding("flasks", NOTE, "no life or mana flask is equipped")
+            return
         yield Finding(
             "flasks",
             NOTE,
@@ -587,11 +715,17 @@ def _lost_shares(profile: dict[str, Any], circumstance: str) -> str:
 _RULES: tuple[Callable[[dict[str, Any]], Iterator[Finding]], ...] = (
     _skill,
     _points,
+    _spirit,
+    _lineage_supports,
+    _manual_granted_skills,
+    _gem_levels,
     _attributes,
     _pob_warnings,
     _degeneration,
     _chaos_flask_gap,
     _upkeep,
+    _support_families,
+    _charms,
     _resistances,
     _resistances_without_flasks,
     _first_hit,

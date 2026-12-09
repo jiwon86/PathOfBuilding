@@ -12,6 +12,11 @@ description made them (``DESCRIPTION_VERSION``).
 """
 
 from .compare import COMPARED, compare, comparison_findings, peers_in_words, similar
+from .passive_refunds import (
+    REFUND_UTILITY_STATS,
+    passive_refund_reasons,
+    passive_utility_losses,
+)
 from .profile import (
     AFTER_BEING_HIT,
     CIRCUMSTANCE_STATS,
@@ -28,6 +33,7 @@ from .profile import (
     damage_stat,
     describe,
     empty_equipment_slots,
+    honest_combat_config,
     nothing_assumed,
     share_lost,
     temporary_flask_slots,
@@ -50,6 +56,7 @@ __all__ = [
     "LIKE_FOR_LIKE",
     "NOTE",
     "RESISTANCE_MECHANICS",
+    "REFUND_UTILITY_STATS",
     "STATS",
     "chaos_guard_flasks",
     "compare",
@@ -58,8 +65,11 @@ __all__ = [
     "damage_stat",
     "describe",
     "empty_equipment_slots",
+    "honest_combat_config",
     "judge",
     "nothing_assumed",
+    "passive_refund_reasons",
+    "passive_utility_losses",
     "passes",
     "peers_in_words",
     "share_lost",

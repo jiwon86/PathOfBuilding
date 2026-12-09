@@ -16,7 +16,8 @@ local REQUIREMENTS = { "Str", "Dex", "Int", "Omni" }
 
 commands["calc.modifier_inputs"] = function(params)
 	support.requireBuild()
-	local actor = build.calcsTab.mainEnv.player
+	local env = build.calcsTab.mainEnv
+	local actor = env.player
 	local cfg = actor.mainSkill.skillCfg
 	local db = actor.mainSkill.skillModList or actor.modDB
 	local values = support.object()
@@ -24,12 +25,17 @@ commands["calc.modifier_inputs"] = function(params)
 		if type(key) ~= "string" then support.fail("invalid_argument", "expected a named modifier input") end
 		local kind, name = key:match("^(%w+):(.+)$")
 		if kind == "condition" then values[key] = db:GetCondition(name, cfg) and true or false
+		-- ConfigTab's ifFlag reads native flags, not the ModFlag bits of a skill.
+		elseif kind == "effect" then values[key] = db:Flag(nil, name) and true or false
+		-- ConfigTab's ifCond also sees modifiers whose condition is currently false.
+		elseif kind == "uses" then values[key] = env.conditionsUsed[name] ~= nil
 		elseif kind == "count" then values[key] = db:GetMultiplier(name, cfg)
 		elseif kind == "stat" then values[key] = db:GetStat(name, cfg)
 		elseif kind == "base" then values[key] = build.calcsTab.mainEnv.modDB:Sum("BASE", nil, name)
 		elseif kind == "flag" and ModFlag[name] then values[key] = bit.band(cfg.flags or 0, ModFlag[name]) ~= 0
-		elseif kind == "support" then values[key] = calcLib.canGrantedEffectSupportActiveSkill(gems.find(name).grantedEffect, actor.mainSkill) and true or false
-		else support.fail("invalid_argument", "expected a condition, counter, stat, global base modifier or skill flag: " .. key) end
+		elseif kind == "type" and SkillType[name] then values[key] = actor.mainSkill.skillTypes[SkillType[name]] and true or false
+		elseif kind == "support" then values[key] = calcLib.canGrantedEffectSupportActiveSkill(gems.find(name, true).grantedEffect, actor.mainSkill) and true or false
+		else support.fail("invalid_argument", "unknown named modifier input: " .. key) end
 	end
 	return values
 end
@@ -45,7 +51,7 @@ end
 
 local function mainSkill()
 	local skill = build.calcsTab.mainEnv.player.mainSkill
-	local flags = skill.skillFlags or { }
+	local flags = gems.mainEnvFlags(skill)
 	return support.object({
 		name = skill.activeEffect and skill.activeEffect.grantedEffect and skill.activeEffect.grantedEffect.name or nil,
 		disabled = flags.disable and true or false,
@@ -162,6 +168,69 @@ local function nodeSet(spec, case, caseIndex)
 	return addNodes, removeNodes
 end
 
+local function losesKeystoneRadiusPath(spec, socket, replacement, removed)
+	local jewel = replacement and replacement.jewelData
+	for _, node in ipairs(socket.depends) do
+		if spec.allocNodes[node.id] and not node.connectedToStart and not removed[node]
+			and isValueInArray(node.intuitiveLeapLikesAffecting, socket) then
+			if not (jewel and jewel.fromNothingKeystones and replacement.jewelRadiusIndex
+				and spec:NodeInKeystoneRadius(jewel.fromNothingKeystones, node.id, replacement.jewelRadiusIndex)) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function losesAlternateClassPath(spec, socket, className, replacement, removed)
+	local function startNode(jewel)
+		local name = jewel and jewel.jewelData and jewel.jewelData.alternateClassStart
+		return spec.nodes[spec.tree.classStartNodeNameMap[name]]
+	end
+	local oldStart = spec.nodes[spec.tree.classStartNodeNameMap[className]]
+	if not oldStart or oldStart.alloc then return false end
+
+	local alternateStarts = { }
+	for nodeId, itemId in pairs(spec.jewels) do
+		local node = spec.allocNodes[nodeId]
+		if node and node ~= socket and not removed[node] then
+			local start = startNode(spec:GetJewel(itemId))
+			if start then alternateStarts[start.id] = start end
+		end
+	end
+	local newStart = startNode(replacement)
+	if newStart then alternateStarts[newStart.id] = newStart end
+	if alternateStarts[oldStart.id] then return false end
+
+	for _, neighbor in ipairs(oldStart.linked) do
+		if neighbor.alloc then
+			local visited = { }
+			local connected = spec:FindStartFromNode(neighbor, visited, nil, neighbor.allocMode, alternateStarts)
+			for _, node in ipairs(visited) do node.visited = false end
+			if not connected then
+				for _, node in ipairs(visited) do
+					if not removed[node] and not node.isFreeAllocate and #node.intuitiveLeapLikesAffecting == 0 then
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+--- The native calculator re-evaluates jewel modifiers, but cannot refund regular
+--- passives whose disconnected allocation depended on the original jewel.
+local function losesJewelPath(spec, nodeId, current, replacement, removed)
+	local socket = nodeId and spec.allocNodes[nodeId]
+	local jewel = current and current.jewelData
+	if not socket or not jewel or not (jewel.fromNothingKeystone or jewel.alternateClassStart) then return false end
+	removed = removed or { }
+	if removed[socket] then replacement = nil end
+	return (jewel.fromNothingKeystone and losesKeystoneRadiusPath(spec, socket, replacement, removed))
+		or (jewel.alternateClassStart and losesAlternateClassPath(spec, socket, jewel.alternateClassStart, replacement, removed))
+end
+
 --- Turn a case into what the calculator takes: an override for nodes and items, and a gem change
 --- that has to be put in place around the calculation.
 local function prepare(spec, case, caseIndex, needsUptime)
@@ -202,7 +271,7 @@ local function prepare(spec, case, caseIndex, needsUptime)
 				end
 			end
 		else
-			item = itemspec.create(itemCase)
+			item = itemspec.createForEquip(itemCase)
 		end
 		if item and not build.itemsTab:IsItemValidForSlot(item, slotName) then
 			support.fail("invalid_slot", "case " .. caseIndex .. ": a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
@@ -213,6 +282,9 @@ local function prepare(spec, case, caseIndex, needsUptime)
 		local treeChanger = (itemspec.changesPassiveTree(item) and item) or (itemspec.changesPassiveTree(current) and current)
 		if treeChanger then
 			support.fail("unsupported_what_if", "case " .. caseIndex .. ": " .. treeChanger.name .. " changes the passive tree around its socket, which a what-if cannot stand in for; equip the item and evaluate instead")
+		end
+		if losesJewelPath(spec, slot.nodeId, current, item, override.removeNodes) then
+			support.fail("unsupported_what_if", "case " .. caseIndex .. ": changing " .. current.name .. " would refund passives it connects. Apply the change and evaluate to include those refunds.")
 		end
 		-- A stand-in flask would be judged next to the flask it replaces.
 		if slot.controls.activate and not needsUptime then
@@ -239,17 +311,19 @@ end
 --- Returns `base` (the unchanged build) and one entry per case, all from the same calculation mode so
 --- they can be compared directly. `fullDps` also recomputes the build's Full DPS for every case.
 --- Refused with `unsupported_what_if`: putting in or taking out a jewel that changes the tree itself
---- (cluster jewels, timeless jewels, Intuitive Leap-like jewels).
-commands["calc.what_if"] = function(params)
+--- (cluster jewels, timeless jewels, Intuitive Leap-like jewels), or removing a grant that an
+--- allocated passive relies on when the case leaves that passive allocated.
+local function whatIf(params, prepared)
 	local spec = support.requireBuild().spec
-	local cases = support.list(params, "cases")
 	local fullDps = support.optional(params, "fullDps", "boolean", false)
 	local accelerated = support.optional(params, "accelerate", "boolean", false)
-	local selectPlayer, _, needsUptime, needsResistance = stats.selectors(params.stats)
+	local selectPlayer, _, needsUptime, needsEnvironment = stats.selectors(params.stats)
 
-	local prepared = { }
-	for index, case in ipairs(cases) do
-		prepared[index] = prepare(spec, case, index, needsUptime)
+	if not prepared then
+		prepared = { }
+		for index, case in ipairs(support.list(params, "cases")) do
+			prepared[index] = prepare(spec, case, index, needsUptime)
+		end
 	end
 
 	support.resetItemSupportFlags()
@@ -273,8 +347,8 @@ commands["calc.what_if"] = function(params)
 				local env, output
 				if accelerated then
 					env, output = calculator.evaluate(calcs, case.override, fullDps, baseOutput)
-				elseif needsUptime or needsResistance then
-					-- GetMiscCalculator는 출력만 반환한다. 같은 케이스의 modDB에서 업타임을 읽는다.
+				elseif needsUptime or needsEnvironment then
+					-- GetMiscCalculator returns only output. Some stats read this case's actor or modifier DB.
 					env = calcs.initEnv(build, "CALCULATOR", case.override)
 					env.triggerSourceCache = { }
 					calcs.perform(env)
@@ -326,6 +400,18 @@ commands["calc.what_if"] = function(params)
 		error(err, 0)
 	end
 	return support.object({ base = { stats = selectPlayer(baseOutput, build.calcsTab.mainEnv) }, results = results })
+end
+
+commands["calc.what_if"] = whatIf
+
+commands["calc.node_delta"] = function(params)
+	local spec = support.requireBuild().spec
+	local node = passives.node(spec, support.required(params, "nodeId", "number"))
+	local info, override = require("pob_ai.passive_click").preview(spec, node, params)
+	if override and not info.fullBuild then
+		info.comparison = whatIf({ stats = params.stats, fullDps = true }, { { override = override } })
+	end
+	return info
 end
 
 local function unsupportedItems()

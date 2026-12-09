@@ -14,6 +14,10 @@ time, kept on disk with a description of what they are.
 | `collect.py` | Bringing a character in: download, read with the engine, describe (`pob_ai.validate`), keep; handing kept characters out only if the current description made them. |
 | `__main__.py` | `python -m pob_ai.ladder`: add, list, describe again, judge, compare. |
 
+Use the global option `--game poe2` for the PoE2 corpus and economy. PoE2 character imports take a user-exported build code and its source page with `import <page-url> <code-file>`. The default PoE2 corpus is the `poe2` subdirectory of the corpus root. Legacy indices and price snapshots belong to PoE1.
+
+PoE2 prices join exchange lines to item names for runes, soul cores, idols and Lineage gems. Unique item categories come from the stash overview. Missing listings remain unquoted, including cut active skill gems and rare bases. The allowed endpoints and currency units are documented in the [poe.ninja API reference](https://poe.ninja/docs/api).
+
 Depends on `pob_ai.validate` and `pob_ai.engine`. Kept characters go to `pob_ai/corpus/` (ignored by
 git), or to the folder `POB_AI_CORPUS` names.
 

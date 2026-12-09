@@ -1,10 +1,58 @@
 import pytest
 
 from pob_ai.diagnose import audit_build, detect_core_locks, diagnose, probe_sensitivity
-from pob_ai.engine import Engine
+from pob_ai.engine import Engine, default_poe2_repo_root
 from pob_ai.validate import damage_stat
 
 from .. import real_characters as ladder
+
+
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="requires a PoB2 checkout",
+)
+def test_surrounded_threshold_locks_its_equipped_source_only_when_used() -> None:
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        engine.set_class("Warrior", "Titan")
+        engine.set_level(90)
+        engine.equip(
+            "Helmet",
+            raw="Rarity: Rare\nTest Hood\nViper Cap\n--------\n"
+            "Require 3 fewer enemies to be Surrounded",
+        )
+        assert "Helmet" not in {s["slot"] for s in detect_core_locks(engine)["slots"]}
+        engine.allocate(17825)  # Tactical Retreat uses Surrounded for movement speed.
+        for forced in (False, True):
+            engine.set_config({"conditionSurrounded": forced})
+            xml = engine.save_xml()
+            slots = {s["slot"]: s for s in detect_core_locks(engine)["slots"]}
+            assert "2 to 5" in " ".join(slots["Helmet"]["reasons"])
+            assert engine.save_xml() == xml
+
+
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="requires a PoB2 checkout",
+)
+def test_core_lock_applies_only_to_the_allocated_ascendancy_notable() -> None:
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        engine.set_class("Sorceress", "Stormweaver")
+        engine.set_level(94)
+        notable = next(
+            node
+            for node in engine.nodes(ascendancy="Stormweaver", types=["Notable"])
+            if node["name"] == "Strike Twice"
+        )
+        assert notable["id"] not in {
+            lock["id"] for lock in detect_core_locks(engine)["passives"]
+        }
+
+        path = engine.allocate(notable["id"])["allocated"]
+        locks = {lock["id"]: lock for lock in detect_core_locks(engine)["passives"]}
+        assert locks[notable["id"]]["reason"] == "Allocated ascendancy notable."
+        assert not any(node in locks for node in path if node != notable["id"])
 
 
 def test_sensitivity_matches_a_real_modifier_on_the_archer(engine: Engine) -> None:
@@ -101,6 +149,15 @@ def test_tree_jewels_and_disabled_delivery_links_are_handled_at_their_source(
     }
     locks = detect_core_locks(engine)
     assert sockets and sockets <= {p["id"] for p in locks["passives"]}
+    mastery = next(
+        node
+        for node in engine.nodes(allocated=True, types=["Mastery"])
+        if node["name"] == "Leech Mastery"
+    )
+    assert any(
+        row["id"] == mastery["id"] and "selected effect" in row["reason"]
+        for row in locks["passives"]
+    )
     audit = audit_build(engine, branch_limit=2)
     indexed = {row["slot"]: row for row in audit["slot_audit"]}
     assert indexed["Ring 1"]["status"] == "partial" and indexed["Ring 1"]["unmodelled"]

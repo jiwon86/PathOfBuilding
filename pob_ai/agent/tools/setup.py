@@ -16,6 +16,7 @@ from ..toolbox import Tool, ToolError
 from .common import (
     ALT_VARIANTS_PROPERTY,
     BUILD_PROPERTY,
+    GAME_PROPERTY,
     PASSIVE_PROPERTY,
     Context,
     schema,
@@ -82,14 +83,16 @@ def _gem(entry: Any) -> dict[str, Any]:
     return {"name": entry} if isinstance(entry, str) else dict(entry)
 
 
-def _groups(arguments: dict[str, Any]) -> list[dict[str, Any]]:
+def _groups(
+    arguments: dict[str, Any], *, equipment_links_skills: bool = True
+) -> list[dict[str, Any]]:
     main = arguments["main_skill"]
-    groups = [
-        {
-            "slot": main.get("slot", "Body Armour"),
-            "gems": [_gem(entry) for entry in main["gems"]],
-        }
-    ]
+    main_group: dict[str, Any] = {"gems": [_gem(entry) for entry in main["gems"]]}
+    if "slot" in main:
+        main_group["slot"] = main["slot"]
+    elif equipment_links_skills:
+        main_group["slot"] = "Body Armour"
+    groups = [main_group]
     for other in arguments.get("other_skills", ()):
         group: dict[str, Any] = {"gems": [_gem(entry) for entry in other["gems"]]}
         for key in ("label", "slot"):
@@ -115,6 +118,7 @@ def _overview(session: BuildSession) -> dict[str, Any]:
     metric = damage_stat(evaluation["stats"])
     overview: dict[str, Any] = {
         "build": session.name,
+        "game": getattr(engine, "game", "poe1"),
         "character": f"{summary['ascendClassName']} ({summary['className']}) level {summary['level']}",
         "passivePoints": summary["points"]["available"],
         "mainSkill": main_skill.get("name"),
@@ -135,10 +139,32 @@ def _overview(session: BuildSession) -> dict[str, Any]:
     return overview
 
 
+def _item_tree_changes(outcome: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: outcome[native_key]
+        for key, native_key in (
+            ("allocated", "allocatedNodeIds"),
+            ("deallocated", "deallocated"),
+            ("displaced", "displaced"),
+        )
+        if outcome.get(native_key)
+    }
+
+
+def _jewel_radius(radius: dict[str, Any]) -> dict[str, Any]:
+    summary = {
+        key: radius[key] for key in ("nodeId", "inner", "outer", "label", "active")
+    }
+    if "allocatableNodeIds" in radius:
+        summary["allocatableCount"] = len(radius["allocatableNodeIds"])
+    return summary
+
+
 def tools(context: Context) -> list[Tool]:
     def load_build(arguments: dict[str, Any]) -> dict[str, Any]:
         name = arguments.get("build", "main")
-        with context.sessions.importing(name) as session:
+        game = arguments.get("game", "auto")
+        with context.sessions.importing(name, game=game) as session:
             if "code" in arguments:
                 session.engine.import_code(arguments["code"], name)
             else:
@@ -160,13 +186,18 @@ def tools(context: Context) -> list[Tool]:
 
     def start_build(arguments: dict[str, Any]) -> dict[str, Any]:
         name = arguments.get("build", "main")
-        session = context.sessions.open(name)
+        game = arguments.get("game", "auto")
+        session = context.sessions.open(name, game=game)
         config = dict(arguments.get("config", {}))
+        links_in_gear = getattr(session.engine, "profile", None)
+        eq_links = (
+            links_in_gear.equipment_links_skills if links_in_gear is not None else True
+        )
         seed = BuildSeed(
             class_name=arguments["class_name"],
             ascendancy=arguments["ascendancy"],
             level=arguments["level"],
-            skills=_groups(arguments),
+            skills=_groups(arguments, equipment_links_skills=eq_links),
             config=config,
             custom_mods=arguments.get("custom_mods"),
             name=name,
@@ -178,7 +209,11 @@ def tools(context: Context) -> list[Tool]:
 
     def set_skills(arguments: dict[str, Any]) -> dict[str, Any]:
         session = context.session(arguments)
-        session.engine.set_skills(_groups(arguments))
+        links_in_gear = getattr(session.engine, "profile", None)
+        eq_links = (
+            links_in_gear.equipment_links_skills if links_in_gear is not None else True
+        )
+        session.engine.set_skills(_groups(arguments, equipment_links_skills=eq_links))
         return _overview(session)
 
     def set_config(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -204,29 +239,19 @@ def tools(context: Context) -> list[Tool]:
         slot = arguments["slot"]
         if ("unique" in arguments) == ("raw" in arguments):
             raise ToolError("equip_item: give exactly one of `unique` and `raw`")
-        if "flask_in_use" in arguments:
-            # Checked before anything is equipped: a refused call changes nothing.
-            kinds = {
-                entry["name"]: entry["kind"] for entry in session.engine.item_slots()
-            }
-            if kinds.get(slot) != "flask":
-                raise ToolError(
-                    f"equip_item: `flask_in_use` is for the flask slots, and {slot} is not one"
-                )
         before = key_stats(session)
         equipped = session.engine.equip(
             slot,
             raw=arguments.get("raw"),
             unique=arguments.get("unique"),
+            unique_base=arguments.get("unique_base"),
             variant=arguments.get("variant"),
             alt_variants=arguments.get("alt_variants"),
+            variant_groups=arguments.get("variant_groups"),
             anoint=arguments.get("anoint"),
+            runes=arguments.get("runes"),
+            flask_active=arguments.get("flask_in_use"),
         )
-        if "flask_in_use" in arguments:
-            equipped = {
-                **equipped,
-                **session.engine.set_flask_active(slot, arguments["flask_in_use"]),
-            }
         pinned = bool(arguments.get("pin", True))
         if pinned:
             session.pinned_slots.add(slot)
@@ -236,37 +261,52 @@ def tools(context: Context) -> list[Tool]:
         result: dict[str, Any] = {
             "slot": slot,
             "item": detail["name"],
-            "mods": [*detail["implicits"], *detail["explicits"]],
+            "mods": [
+                *detail.get("enchantModifiers", []),
+                *detail["implicits"],
+                *detail["explicits"],
+            ],
             "pinned": pinned,
             "before": before,
             "after": key_stats(session),
+            **_item_tree_changes(equipped),
         }
         if detail["unsupportedLines"]:
             result["unmodelled"] = detail["unsupportedLines"]
-        if detail.get("anoints"):
-            result["anoints"] = detail["anoints"]
+        for key in (
+            "anoints",
+            "runes",
+            "variant",
+            "variantGroups",
+            "changesPassiveTree",
+        ):
+            if detail.get(key):
+                result[key] = detail[key]
         if detail["altVariantSlots"]:
             result.update(
-                {
-                    key: detail[key]
-                    for key in ("variant", "altVariantSlots", "altVariants")
-                }
+                {key: detail[key] for key in ("altVariantSlots", "altVariants")}
             )
+        if grants := detail.get("grantedPassives"):
+            result["grantedPassives"] = [
+                {key: node[key] for key in ("id", "name", "type")} for node in grants
+            ]
+        if radius := detail.get("jewelRadius"):
+            result["jewelRadius"] = _jewel_radius(radius)
+        if radii := detail.get("jewelRadii"):
+            result["jewelRadii"] = [_jewel_radius(radius) for radius in radii]
         if "flaskActive" in equipped:
             result["inUse"] = equipped["flaskActive"]
             result.update(
                 {
                     key: equipped[key]
                     for key in ("minUptime", "avgUptime", "flaskSustained")
+                    if key in equipped
                 }
             )
         if equipped.get("active") is False:
             result["note"] = (
                 "The slot is not active: a jewel only counts once its socket is allocated."
             )
-        for effect in ("displaced", "deallocated"):
-            if equipped.get(effect):
-                result[effect] = equipped[effect]
         return result
 
     def unequip_item(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -281,19 +321,19 @@ def tools(context: Context) -> list[Tool]:
             session.pinned_slots.add(slot)
         else:
             session.pinned_slots.discard(slot)
-        result: dict[str, Any] = {
+        return {
             "slot": slot,
             "pinned": pinned,
             "before": before,
             "after": key_stats(session),
+            **_item_tree_changes(emptied),
         }
-        if emptied.get("deallocated"):
-            result["deallocated"] = emptied["deallocated"]
-        return result
 
     def allocate_passive(arguments: dict[str, Any]) -> dict[str, Any]:
         session = context.session(arguments)
-        node_id = context.data.passive_id(arguments["passive"])
+        node_id = context.data_for(getattr(session.engine, "game", "poe1")).passive_id(
+            arguments["passive"]
+        )
         pin = arguments.get("pin", True)
         held = {node["id"] for node in session.engine.nodes(allocated=True)}
         if node_id in held and "mastery_effect" not in arguments:
@@ -319,7 +359,9 @@ def tools(context: Context) -> list[Tool]:
 
     def deallocate_passive(arguments: dict[str, Any]) -> dict[str, Any]:
         session = context.session(arguments)
-        node_id = context.data.passive_id(arguments["passive"])
+        node_id = context.data_for(getattr(session.engine, "game", "poe1")).passive_id(
+            arguments["passive"]
+        )
         before = key_stats(session)
         outcome = session.engine.deallocate(node_id)
         session.pinned_passives.difference_update(outcome["deallocated"])
@@ -365,6 +407,7 @@ def tools(context: Context) -> list[Tool]:
                         {
                             key: slot[key]
                             for key in ("minUptime", "avgUptime", "flaskSustained")
+                            if key in slot
                         }
                     )
                     if slot["flaskApplied"] and not slot["flaskActive"]:
@@ -385,6 +428,7 @@ def tools(context: Context) -> list[Tool]:
                 **schema(
                     {
                         "build": BUILD_PROPERTY,
+                        "game": GAME_PROPERTY,
                         "code": {"type": "string", "minLength": 1},
                         "xml": {"type": "string", "minLength": 1},
                         "lock_core": {"type": "boolean", "default": True},
@@ -404,6 +448,7 @@ def tools(context: Context) -> list[Tool]:
             input_schema=schema(
                 {
                     "build": BUILD_PROPERTY,
+                    "game": GAME_PROPERTY,
                     "class_name": {"type": "string"},
                     "ascendancy": {"type": "string"},
                     "bloodline": {
@@ -459,7 +504,8 @@ def tools(context: Context) -> list[Tool]:
             description=(
                 "Put a specific item into a slot: a unique by title, or any item as text in the "
                 "format the game copies (Rarity, name, base, modifier lines). The slot is pinned, "
-                "so the searches leave it alone: equipment, flasks and jewels alike."
+                "so the searches leave it alone: equipment, flasks and jewels alike. The result "
+                "includes the item's measured passive grants and any changes to tree allocation."
             ),
             input_schema=schema(
                 {
@@ -473,11 +519,27 @@ def tools(context: Context) -> list[Tool]:
                         ),
                     },
                     "unique": {"type": "string", "description": "Title of a unique."},
+                    "unique_base": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Exact base name when several items share a unique title.",
+                    },
                     "anoint": {
                         "type": "string",
                         "description": "Oil-recipe notable to allocate on this amulet.",
                     },
+                    "runes": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "PoE2 runes or soul cores to socket into this item.",
+                    },
                     "alt_variants": ALT_VARIANTS_PROPERTY,
+                    "variant_groups": {
+                        "type": "object",
+                        "propertyNames": {"pattern": "^[1-9][0-9]*$"},
+                        "additionalProperties": {"type": "integer", "minimum": 1},
+                        "description": "Native variant group IDs mapped to selected option IDs.",
+                    },
                     "variant": {
                         "type": "string",
                         "description": "Variant of that unique, if it has several.",
@@ -491,7 +553,9 @@ def tools(context: Context) -> list[Tool]:
                     },
                     "flask_in_use": {
                         "type": "boolean",
-                        "description": "For flasks: whether PoB counts it as active. Default no.",
+                        "description": (
+                            "Set the flask or charm's active checkbox as part of equipping it."
+                        ),
                     },
                     "pin": {"type": "boolean", "description": "Default true."},
                 },

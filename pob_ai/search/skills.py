@@ -67,6 +67,8 @@ _sustain = tuple(
 
 
 def _sustainable(stats: Stats) -> bool:
+    if "SpiritUnreserved" in stats and stats["SpiritUnreserved"] < 0:
+        return False
     if stats.get("TotalBuildDegen", 0) > 0 and stats.get("NetLifeRegen", 0) < 0:
         return False
     return stats.get("LifeUnreserved", 0) >= max(
@@ -444,6 +446,8 @@ def package_is_sustainable(
 ) -> bool:
     """Recheck the active skill costs and the protection used to reserve life."""
     names = set(_resources.stats) | {"LifeUnreserved", "LifeCost", "TotalBuildDegen"}
+    if engine.profile.has_spirit:
+        names.add("SpiritUnreserved")
     guards = _guard_stats(engine.item_slots()) if before_low_life else {}
     if before_low_life:
         names.update(
@@ -465,6 +469,7 @@ def _usable_levels(
         r
         for r in gem["requirements"]
         if r["character"] <= level
+        and (gem["support"] or r["level"] >= gem.get("tier", 1))
         and (
             ignore_attributes
             or all(r[a] <= stats.get(a, 0) for a in ("Str", "Dex", "Int"))
@@ -490,6 +495,9 @@ def _candidates(
         if (
             name in used
             or name in names
+            or gem.get("fromItem")
+            or gem.get("fromTree")
+            or gem.get("tier") == 0
             or gem["legacy"]
             or gem["unsupported"]
             or gem["vaal"]
@@ -509,6 +517,8 @@ def _candidates(
         usable = _usable_levels(gem, stats, level, ignore_attributes)
         if usable:
             levels = usable if usable[-1].get("flatReservation") else usable[-1:]
+            if len({r.get("spiritReservationFlat") for r in usable}) > 1:
+                levels = usable
             found.extend((name, r["level"]) for r in reversed(levels))
     return found
 
@@ -645,6 +655,8 @@ def best_life_reservation(
         return None
     guards = _guard_stats(engine.item_slots())
     stats = _package_stats(goal, guards)
+    if engine.profile.has_spirit:
+        stats.append("SpiritUnreserved")
     batch = engine.what_if(
         [{"addGroup": g} for g in groups], stats=stats, full_dps="FullDPS" in stats
     )
@@ -721,7 +733,11 @@ def _search_groups(
     evaluation = engine.evaluate(stats)
     fitness = goal.fitness(evaluation["stats"])
     result = SkillPackageResult(fitness, fitness)
-    if options.secondary_damage and "FullDPS" in goal.maximize:
+    if (
+        engine.profile.equipment_links_skills
+        and options.secondary_damage
+        and "FullDPS" in goal.maximize
+    ):
         move = _secondary_damage(engine, goal, options, equipment, stats, evaluation)
         if move:
             result.moves.append(move)
@@ -737,19 +753,27 @@ def _search_groups(
         linked = engine.get_skills()
         groups = linked["groups"]
         totems = _existing_totems(groups) if options.secondary_damage else None
-        if totems:
+        free: dict[str, int]
+        if not engine.profile.equipment_links_skills:
+            if not groups or linked["usedSkillSlots"] >= linked["skillSlots"]:
+                return result
+            free, missing = {}, 0
+            slots = [""]
+        elif totems:
             free, missing = _space_after_totems(equipment, groups, totems)
+            slots = sorted(s for s, n in free.items() if n > 0)
         else:
             free, missing = socket_space(equipment, groups)
-        slots = sorted(s for s, n in free.items() if n > 0)
+            slots = sorted(s for s, n in free.items() if n > 0)
         if missing or not slots:
             return result
         if catalogue is None:
             gems = engine.gems(types=True, requirements=True)
             catalogue = [g for g in gems if not g["support"]]
-            arrogance = next(
-                g for g in gems if g["support"] and g["name"] == "Arrogance"
-            )
+            if engine.profile.equipment_links_skills:
+                arrogance = next(
+                    g for g in gems if g["support"] and g["name"] == "Arrogance"
+                )
             reserving = {
                 g["name"] for g in catalogue if "HasReservation" in g["skillTypes"]
             }
@@ -789,7 +813,9 @@ def _search_groups(
         for name, level in candidates:
             gem = {"name": name, "level": level}
             for slot in slots:
-                cases.append({"addGroup": {"slot": slot, "gems": [gem]}})
+                cases.append(
+                    {"addGroup": {**({"slot": slot} if slot else {}), "gems": [gem]}}
+                )
                 if support and free[slot] >= 2 and name in reserving:
                     cases.append({"addGroup": {"slot": slot, "gems": [gem, support]}})
         if options.market:
@@ -860,7 +886,7 @@ def _search_groups(
                         SkillMove(
                             gem["name"],
                             gem["level"],
-                            change["slot"],
+                            change.get("slot", "Skill gem"),
                             gain,
                             tuple(change["gems"][1:]),
                         )

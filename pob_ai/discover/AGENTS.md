@@ -6,6 +6,8 @@ builds on novel ideas that work, not the most damage.
 
 ## Layout and ownership
 
+The interaction catalogue carries its game and tree version. PoE2 Spirit puzzles match native Spirit suppliers to per-Spirit payoff modifiers. A reported interaction must increase a scaling tier and lose fitness when the payoff modifier is removed. Reports include both single-item measurements.
+
 | Path | Owns |
 |---|---|
 | `__init__.py` | Public API. Other packages import from here only. |

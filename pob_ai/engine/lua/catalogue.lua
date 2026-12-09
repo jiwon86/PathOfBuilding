@@ -24,9 +24,16 @@ local function effectKey(name)
 	return condition and "condition:" .. condition or count and "count:" .. count or "stat:" .. name
 end
 
-local function describeMod(mod, effects, parents, inherited)
+local combatInput = {
+	Condition = true, ActorCondition = true, Multiplier = true,
+	MultiplierThreshold = true, StatThreshold = true,
+}
+
+local function describeMod(mod, effects, parents, inherited, calc, dormantParent)
 	local inputs = support.array({ unpack(inherited) })
+	local conditional = false
 	for _, tag in ipairs(mod) do
+		conditional = conditional or combatInput[tag.type]
 		local fields = inputTypes[tag.type]
 		if fields then
 			local field = fields[2]
@@ -47,6 +54,11 @@ local function describeMod(mod, effects, parents, inherited)
 			end
 		end
 	end
+	local dormant = dormantParent
+	if calc and conditional and not dormant then
+		local value = calc.db:EvalMod(mod, calc.cfg)
+		dormant = not value or value == 0
+	end
 	local value = mod.value
 	local nested = type(value) == "table" and (value.mod or value.value)
 	local children = type(nested) == "table" and (nested.name and { nested } or nested) or { }
@@ -55,7 +67,7 @@ local function describeMod(mod, effects, parents, inherited)
 		if type(child) == "table" and type(child.name) == "string" and child.type then
 			local path = { unpack(parents) }
 			path[#path + 1] = mod.name
-			describeMod(child, effects, path, inputs)
+			describeMod(child, effects, path, inputs, calc, dormant)
 			hasChildren = true
 		end
 	end
@@ -73,15 +85,16 @@ local function describeMod(mod, effects, parents, inherited)
 			reservesLife = mod.name == "ExtraSupport" and type(value) == "table"
 				and data.skills[value.skillId] and gems.reservesLife(data.skills[value.skillId]) or nil,
 			within = #parents > 0 and parents or nil,
+			dormant = dormant or nil,
 		}
 	end
 end
 
-local function evidence(line, parsed, mods)
+local function evidence(line, parsed, mods, calc)
 	local effects = support.array()
 	if parsed == "parsed" then
 		for _, mod in ipairs(mods) do
-			describeMod(mod, effects, { }, { })
+			describeMod(mod, effects, { }, { }, calc)
 		end
 	end
 	return { line = line, parse = parsed, effects = effects }
@@ -196,15 +209,15 @@ local function uniqueLines(item, keystones, tree)
 	return lines
 end
 
-local function passiveLines(node)
+function M.passiveLines(node, calc)
 	local lines = support.array()
 	for index, text in ipairs(node.sd or { }) do
 		local parsed = node.mods and node.mods[index]
 		if parsed and parsed.combined then
-			lines[#lines].line = lines[#lines].line .. " " .. text
+			if #lines > 0 then lines[#lines].line = lines[#lines].line .. " " .. text end
 		elseif text:match("%S") then
 			local supported = parsed and parsed.list and not parsed.extra
-			lines[#lines + 1] = evidence(text, supported and "parsed" or "unmodelled", supported and parsed.list)
+			lines[#lines + 1] = evidence(text, supported and "parsed" or "unmodelled", supported and parsed.list, calc)
 		end
 	end
 	return lines
@@ -243,14 +256,14 @@ function M.read()
 				if not masteries[key] then
 					masteries[key] = {
 						kind = "mastery", name = node.dn, effectId = option.effect,
-						nodeIds = support.array(), lines = passiveLines(tree.masteryEffects[option.effect]),
+							nodeIds = support.array(), lines = M.passiveLines(tree.masteryEffects[option.effect]),
 					}
 					sources[#sources + 1] = masteries[key]
 				end
 				table.insert(masteries[key].nodeIds, id)
 			end
 		elseif not passives.isStart(node) and node.sd and #node.sd > 0 then
-			local lines = passiveLines(node)
+			local lines = M.passiveLines(node)
 			if #lines > 0 then
 				sources[#sources + 1] = {
 					kind = node.ascendancyName and "ascendancy" or "passive", name = node.dn,
@@ -265,7 +278,8 @@ function M.read()
 		local effect = gem.grantedEffect
 		if effect.support and not effect.hideFromGemList and not effect.unsupported then
 			local mods, scaled = new("ModList"):ModList(), support.array()
-			build.calcsTab.calcs.mergeSkillInstanceMods(nil, mods, { grantedEffect = effect, level = gem.naturalMaxLevel, quality = 0 })
+			-- PoB2 mergeStatSet는 env.useAltGemQualityStats를 참조하므로 nil 대신 빈 테이블을 넘긴다.
+			build.calcsTab.calcs.mergeSkillInstanceMods({ }, mods, { grantedEffect = effect, level = gem.naturalMaxLevel, quality = 0 })
 			for _, mod in ipairs(mods) do
 				for _, tag in ipairs(mod) do
 					if tag.type == "PerStat" or tag.type == "PercentStat" then

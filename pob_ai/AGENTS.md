@@ -57,6 +57,10 @@ temporary unpinned flasks. The exported build keeps the caller's combat configur
 
 - Do not edit `src/`, `runtime/`, `spec/` or other upstream files. Upstream PoB is merged in for
   every league; whatever this project needs from PoB it reaches through `engine/`.
+- Agent-ready architecture invariants (reproducible state unit, same-path preview & atomic commit,
+  tree-changing jewel isolation, 6-state item lifecycle, canonical EN keys vs KO UI, fail-loud
+  uncertainty propagation, read-only vs mutation boundaries, contract-first tests) are codified in
+  `docs/AGENT_READY_ARCHITECTURE.md`.
 - Fail loudly. A command, a search or a tool does what was asked or raises; nothing returns a
   default, a partial result or an approximation in place of the real thing.
 - What PoB cannot model is reported, never counted as if it had been evaluated.

@@ -10,7 +10,6 @@ from typing import Any
 
 from pob_ai.engine import Engine, EngineCommandError
 from pob_ai.search import (
-    FLASK_SLOTS,
     BuildSearchOptions,
     Goal,
     Requirement,
@@ -19,7 +18,7 @@ from pob_ai.search import (
     package_is_sustainable,
     socket_space,
 )
-from pob_ai.validate import HONEST_COMBAT_CONFIG, nothing_assumed, temporary_flask_slots
+from pob_ai.validate import honest_combat_config, nothing_assumed, temporary_flask_slots
 
 from ._synergy_graph import (
     GENERATION,
@@ -189,7 +188,9 @@ class _Probes:
         if summary["levelAutoMode"]:
             engine.set_level(summary["level"])
         config = nothing_assumed(engine.get_config()["changed"])["config"]
-        engine.set_config({**config, **HONEST_COMBAT_CONFIG}, custom_mods="")
+        engine.set_config(
+            {**config, **honest_combat_config(engine.game)}, custom_mods=""
+        )
         self.seed = engine.save_xml()
         self.use_sustained_flasks()
         main_skill = engine.evaluate([])["mainSkill"]
@@ -205,9 +206,18 @@ class _Probes:
             for g in engine.gems(types=True, requirements=True)
             if g["name"] not in self.options.supports.excluded
         ]
-        self.secondary = {a["name"] for a in engine.classes()["secondaryAscendancies"]}
+        self.secondary = (
+            {a["name"] for a in engine.classes()["secondaryAscendancies"]}
+            if engine.profile.has_bloodline
+            else set()
+        )
         self.flask_slot = next(
-            (s for s in FLASK_SLOTS if s not in self.options.tree.locked_sockets), None
+            (
+                s
+                for s in engine.profile.flask_slots
+                if s not in self.options.tree.locked_sockets
+            ),
+            None,
         )
         self.singles: dict[tuple[str | None, str], float] = {}
         self.backgrounds: dict[str | None, tuple[str, float, dict[str, Any]]] = {
@@ -366,7 +376,9 @@ class _Probes:
                         gem["description"],
                     )
                 )
-        if not 5 <= len(pieces) <= (8 if puzzle.element else 7):
+        if not puzzle.spirit_step and not 5 <= len(pieces) <= (
+            8 if puzzle.element else 7
+        ):
             raise DiscoverError("fewer than five independent puzzle pieces")
         return tuple(pieces)
 
@@ -495,7 +507,7 @@ class _Probes:
                 ascendancy = owner
             passives = (m.name if row["nodeType"] == "Keystone" else row["nodeId"],)
         if m.name in self.graph.no_flasks:
-            items.update({s: {"remove": True} for s in FLASK_SLOTS})
+            items.update({s: {"remove": True} for s in self.engine.profile.flask_slots})
         selectors = m.item.get("alt_variants") or (
             [m.item["variant"]] if "variant" in m.item else []
         )
@@ -899,7 +911,10 @@ class _Probes:
         main = engine.evaluate([])["mainSkill"]
         if main.get("name") != self.main or main["disabled"]:
             raise DiscoverError("main skill changed")
-        if socket_space(slots, engine.get_skills()["groups"])[1]:
+        if (
+            engine.profile.equipment_links_skills
+            and socket_space(slots, engine.get_skills()["groups"])[1]
+        ):
             raise DiscoverError("insufficient physical links")
         level = engine.summary()["level"]
         if any(
@@ -1043,6 +1058,8 @@ class _Probes:
     def puzzle_evidence(
         self, puzzle: Puzzle, pieces: tuple[SynergyPiece, ...], score: float
     ) -> tuple[dict[str, float], dict[str, dict[str, float]], tuple[Requirement, ...]]:
+        if puzzle.spirit_step:
+            return self.spirit_evidence(puzzle, pieces, score)
         element, charge = puzzle.element, puzzle.charge
         hits, dots = (
             element + "DamageFromHitsTakenAsOther",
@@ -1137,6 +1154,49 @@ class _Probes:
             raise DiscoverError("breaking the mechanic preserved the combined gain")
         return actual, partials, requirements
 
+    def spirit_evidence(
+        self, puzzle: Puzzle, pieces: tuple[SynergyPiece, ...], score: float
+    ) -> tuple[dict[str, float], dict[str, dict[str, float]], tuple[Requirement, ...]]:
+        payoff, supplier = pieces
+        names = ["Spirit", "SpiritUnreserved", "CombinedDPS"]
+        combined = self.engine.evaluate(names)["stats"]
+        slot, spec = next(iter(payoff.archetype.items.items()))
+        line = next(
+            (
+                r
+                for r in explicit_lines(self.engine, spec)
+                if r["line"] == payoff.evidence
+            ),
+            None,
+        )
+        if line is None:
+            raise DiscoverError("the equipped item lacks the Spirit scaling modifier")
+        self.engine.equip(slot, **spec, without=[line["index"]])
+        if self.fitness() >= score * (1 - 1e-9):
+            raise DiscoverError("removing Spirit scaling preserved the goal")
+        partials = {}
+        for removed, kept in ((supplier, payoff), (payoff, supplier)):
+            self.apply(kept.archetype)
+            partial = self.engine.evaluate(names)["stats"]
+            partial["fitness"] = self.fitness()
+            partials[removed.name] = partial
+        if (
+            combined["Spirit"] // puzzle.spirit_step
+            <= partials[supplier.name]["Spirit"] // puzzle.spirit_step
+        ):
+            raise DiscoverError("the supplier did not increase a Spirit scaling tier")
+        return (
+            combined,
+            partials,
+            (
+                Requirement(
+                    "Spirit",
+                    combined["Spirit"] // puzzle.spirit_step * puzzle.spirit_step,
+                    puzzle.spirit_step,
+                ),
+            ),
+        )
+
 
 def synthesize_synergies(
     engine: Engine,
@@ -1147,6 +1207,8 @@ def synthesize_synergies(
 ) -> SynergySurvey:
     """Return measured super-additive combinations ready to replay on the supplied seed."""
     goal, options = goal or balanced_goal(), options or SynergyOptions()
+    if index is not None and index.version["game"] != engine.game:
+        raise DiscoverError(f"the interaction catalogue must be for {engine.game}")
     flags = engine.modifier_inputs(
         ["flag:" + name for name in ("Attack", "Spell", "Melee", "Projectile", "Area")]
     )
@@ -1175,12 +1237,20 @@ def synthesize_synergies(
     with engine.isolated_copy() as worker:
         probe = _Probes(worker, graph, goal, options.search)
         lanes = (
-            probe.reservation_plans(),
-            probe.pair_plans(True),
-            probe.pair_plans(False),
-            probe.stack_plans(),
-            (_Plan((), puzzle=p) for p in graph.puzzles.conversions(graph.wanted)),
-            (_Plan((), puzzle=p) for p in graph.puzzles.charges(graph.wanted)),
+            (
+                (_Plan((), puzzle=p) for p in graph.puzzles.spirit(graph.wanted)),
+                probe.pair_plans(False),
+                probe.stack_plans(),
+            )
+            if engine.profile.has_spirit
+            else (
+                probe.reservation_plans(),
+                probe.pair_plans(True),
+                probe.pair_plans(False),
+                probe.stack_plans(),
+                (_Plan((), puzzle=p) for p in graph.puzzles.conversions(graph.wanted)),
+                (_Plan((), puzzle=p) for p in graph.puzzles.charges(graph.wanted)),
+            )
         )
         for plans in zip_longest(*lanes):
             for plan in plans:
@@ -1201,7 +1271,12 @@ def synthesize_synergies(
                 finally:
                     probe.focus(None)
                 key = repr(result.archetype)
-                found[key] = result
+                if (
+                    key not in found
+                    or result.measured_stats
+                    or not found[key].measured_stats
+                ):
+                    found[key] = result
             if tried >= options.max_probes:
                 break
     ranked = sorted(

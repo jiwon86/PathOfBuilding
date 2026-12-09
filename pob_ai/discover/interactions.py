@@ -45,6 +45,9 @@ _KOREAN = {
     "저항": "resist",
     "생명력": "life",
     "마나": "mana",
+    "정신력": "spirit",
+    "혈통 보조": "lineage",
+    "룬": "rune",
     "에너지 보호막": "energy shield",
     "재생": "regen",
     "흡수": "leech",
@@ -171,6 +174,7 @@ class InteractionIndex:
     def __init__(self, engine: Engine) -> None:
         catalogue = engine.modifier_catalogue()
         self.version = {
+            "game": engine.game,
             "pobVersion": catalogue["pobVersion"],
             "treeVersion": catalogue["treeVersion"],
         }
@@ -213,9 +217,20 @@ class InteractionIndex:
                     "name": gem["name"],
                     "tags": gem["tags"],
                     "parse": "unmodelled" if gem["unsupported"] else "gemDescription",
-                    "line": gem["description"],
+                    "line": gem.get("description", ""),
                     "effects": [],
                     **rules,
+                    **{
+                        k: gem[k]
+                        for k in (
+                            "gemFamily",
+                            "isLineage",
+                            "tier",
+                            "fromItem",
+                            "fromTree",
+                        )
+                        if k in gem
+                    },
                 },
                 keys,
             )
@@ -226,7 +241,7 @@ class InteractionIndex:
                         "kind": kind,
                         "name": gem["name"],
                         "parse": "parsed",
-                        "line": gem["description"],
+                        "line": gem.get("description", ""),
                         "effects": scaling,
                         **rules,
                     },

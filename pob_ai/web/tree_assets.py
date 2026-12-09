@@ -1,0 +1,560 @@
+"""Resolve locally installed passive-tree artwork to browser sprite sheets."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass
+from hashlib import file_digest, sha256
+import json
+from pathlib import Path
+import re
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+from threading import Lock
+from typing import Any
+
+from lupa import LuaError
+from zstandard import ZstdError
+
+from pob_ai.engine import default_repo_root, resolve_repo_root
+from pob_ai.games import GameId
+
+from ._dds_sprite import slice_origin, write_sprite_sheet, write_sprite_slice
+from ._tree_assets_poe1 import read_poe1
+
+
+class TreeAssetError(Exception):
+    """An installed atlas or its metadata could not be read."""
+
+
+class TreeAssetVersionChanged(TreeAssetError):
+    """Reload the manifest before loading a sheet that has changed on disk."""
+
+
+_Rect = dict[str, Any]
+_States = dict[str, _Rect]
+_SpriteMap = dict[str, _States]
+_IMAGE_SUFFIXES = {".png", ".jpg", ".webp"}
+_VERSION = re.compile(r"[0-9]+_[0-9]+(?:_[a-z]+)*")
+_DDS_SIZE = re.compile(r"_(\d+)_(\d+)_BC[17]\.dds\.zst$")
+_FRAME_STATES = {"alloc": "alloc", "unalloc": "unalloc", "path": "canAlloc"}
+_FRAMES = {
+    "Normal": ("PSSkillFrameActive", "PSSkillFrame", "PSSkillFrameHighlighted"),
+    "Notable": (
+        "NotableFrameAllocated",
+        "NotableFrameUnallocated",
+        "NotableFrameCanAllocate",
+    ),
+    "Keystone": (
+        "KeystoneFrameAllocated",
+        "KeystoneFrameUnallocated",
+        "KeystoneFrameCanAllocate",
+    ),
+    "Socket": ("JewelFrameAllocated", "JewelFrameUnallocated", "JewelFrameCanAllocate"),
+}
+_CONVERSION_LOCK = Lock()
+_MANIFEST_LOCK = Lock()
+_MAX_MANIFESTS = 16
+_CONVERSION_VERSION = 1
+
+
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+@dataclass(frozen=True)
+class _SheetSource:
+    path: Path
+    slice_index: int | None = None
+
+
+@dataclass(frozen=True)
+class _TreeSprites:
+    manifest: dict[str, Any]
+    sources: dict[str, _SheetSource]
+    stamps: dict[Path, str]
+
+
+_MANIFESTS: OrderedDict[tuple[GameId, str, Path], _TreeSprites] = OrderedDict()
+
+
+def _frame(assets: dict[str, _Rect], names: tuple[str, ...]) -> _States:
+    return {
+        state: assets[name]
+        for state, name in zip(("alloc", "unalloc", "canAlloc"), names)
+        if name in assets
+    }
+
+
+_POE1_BACKGROUNDS = (
+    "Background2",
+    "Background1",
+    "BackgroundStr",
+    "BackgroundDex",
+    "BackgroundInt",
+    "BackgroundStrDex",
+    "BackgroundStrInt",
+    "BackgroundDexInt",
+)
+_POE1_GROUP_BACKGROUNDS = (
+    "PSGroupBackground1",
+    "PSGroupBackground2",
+    "PSGroupBackground3",
+    "GroupBackgroundSmallAlt",
+    "GroupBackgroundMediumAlt",
+    "GroupBackgroundLargeHalfAlt",
+)
+_POE2_CENTER_BACKGROUNDS = ("BGTree", "BGTreeActive")
+
+
+def _poe1(
+    directory: Path, version: str
+) -> tuple[
+    _SpriteMap, _SpriteMap, dict[str, _Rect], dict[str, _Rect], dict[str, _SheetSource]
+]:
+    categories, sources = read_poe1(directory.parent, version)
+    icons: _SpriteMap = {}
+    for kind in ("normal", "notable", "keystone"):
+        for category, state in (
+            (kind + "Active", "active"),
+            (kind + "Inactive", "inactive"),
+        ):
+            for name, rect in categories.get(category, {}).items():
+                icons.setdefault(f"{kind}:{name}", {})[state] = rect
+                icons.setdefault(name, {}).setdefault(state, rect)
+    for category, states in (
+        ("mastery", ("active", "inactive")),
+        ("masteryActiveSelected", ("active", "selected")),
+        ("masteryInactive", ("inactive",)),
+        ("masteryConnected", ("connected",)),
+        ("masteryActiveEffect", ("active",)),
+        ("tattooActiveEffect", ("active",)),
+    ):
+        for name, rect in categories.get(category, {}).items():
+            icons.setdefault(name, {}).update(dict.fromkeys(states, rect))
+
+    assets = {
+        **categories.get("assets", {}),
+        **categories.get("treeAssets", {}),
+        **categories.get("groupBackground", {}),
+        **categories.get("frame", {}),
+        **categories.get("startNode", {}),
+        **categories.get("ascendancy", {}),
+    }
+    frames = {key: _frame(assets, names) for key, names in _FRAMES.items()}
+    for key, stem in (
+        ("BlightNotable", "BlightNotableFrame"),
+        ("BlightedNotable", "BlightedNotableFrame"),
+        ("AbyssNotable", "AbyssNotableFrame"),
+        ("AbyssKeystone", "AbyssKeystoneFrame"),
+        ("AbyssAscendancy", "AbyssAscendancyFrame"),
+        ("AzmeriSocket", "AzmeriJewelFrame"),
+    ):
+        frames[key] = _frame(
+            assets,
+            tuple(
+                stem + state for state in ("Allocated", "Unallocated", "CanAllocate")
+            ),
+        )
+    for prefix in ("", "Azmeri"):
+        frames[prefix + "SocketAlt"] = _frame(
+            assets,
+            tuple(
+                prefix + "JewelSocketAlt" + state
+                for state in ("Active", "Normal", "CanAllocate")
+            ),
+        )
+    for key, size in (("AscendNormal", "Small"), ("AscendNotable", "Large")):
+        names = tuple(
+            f"AscendancyFrame{size}{state}"
+            for state in ("Allocated", "Normal", "CanAllocate")
+        )
+        frames[key] = _frame(assets, names) or _frame(
+            assets, tuple("PassiveSkillScreen" + name for name in names)
+        )
+        for category, coords in categories.items():
+            if category.endswith("Bloodline"):
+                label = category.removesuffix("Bloodline")
+                if frame := _frame(coords, names):
+                    frames[f"{key}:{label[0].upper() + label[1:]}"] = frame
+    for category, coords in categories.items():
+        if category.endswith("Bloodline") and (
+            middle := coords.get("AscendancyMiddle")
+        ):
+            label = category.removesuffix("Bloodline")
+            frames[f"AscendClassStart:{label[0].upper() + label[1:]}"] = {
+                "alloc": middle,
+                "unalloc": middle,
+            }
+    if middle := assets.get("AscendancyMiddle") or assets.get(
+        "PassiveSkillScreenAscendancyMiddle"
+    ):
+        frames["AscendClassStart"] = {"alloc": middle, "unalloc": middle}
+    if inactive := assets.get("PSStartNodeBackgroundInactive"):
+        frames["ClassStart"] = {"unalloc": inactive}
+        for name, rect in assets.items():
+            if name.startswith("center"):
+                frames[f"ClassStart:{name}"] = {"alloc": rect, "unalloc": inactive}
+    portrait_categories = (
+        "ascendancy",
+        "ascendancyBackground",
+        "azmeriBackground",
+        *(key for key in categories if key.endswith("Bloodline")),
+        "assets",
+    )
+    portraits: dict[str, _Rect] = {}
+    for category in portrait_categories:
+        for name, rect in categories.get(category, {}).items():
+            if name.startswith("Classes"):
+                portraits.setdefault(name, rect)
+
+    # 패시브 트리 배경 타일 · 직업 섹터 문양 · 그룹 원형 메달리온 아트워크
+    backgrounds: dict[str, _Rect] = {}
+    standalone_assets = categories.get("assets", {})
+    bg_atlas = categories.get("background", {})
+    group_atlas = categories.get("groupBackground", {})
+    for name in _POE1_BACKGROUNDS:
+        # 독립 PNG(256x256 등 고해상도)를 우선 사용하고 없으면 스프라이트 아틀라스에서 조회
+        if bg_rect := standalone_assets.get(name) or bg_atlas.get(name):
+            backgrounds[name] = bg_rect
+    for name in _POE1_GROUP_BACKGROUNDS:
+        if bg_rect := group_atlas.get(name) or standalone_assets.get(name):
+            backgrounds[name] = bg_rect
+
+    return (
+        icons,
+        frames,
+        portraits,
+        backgrounds,
+        {name: _SheetSource(path) for name, path in sources.items()},
+    )
+
+
+def _poe2(
+    directory: Path,
+) -> tuple[
+    _SpriteMap, _SpriteMap, dict[str, _Rect], dict[str, _Rect], dict[str, _SheetSource]
+]:
+    data = json.loads((directory / "tree.json").read_text(encoding="utf-8-sig"))
+    overlays = data.get("nodeOverlay") or {
+        key: dict(zip(("alloc", "unalloc", "path"), names))
+        for key, names in _FRAMES.items()
+    }
+    overlays = dict(overlays)
+    for node in data["nodes"].values():
+        if patch := node.get("nodeOverlay"):
+            overlays[patch["alloc"]] = patch
+    overlays.update(
+        ClassStart={"unalloc": "PSStartNodeBackgroundInactive"},
+        AscendClassStart=dict.fromkeys(("alloc", "unalloc"), "AscendancyMiddle"),
+        AzmeriAscendClassStart=dict.fromkeys(
+            ("alloc", "unalloc"), "AzmeriAscendancyMiddle"
+        ),
+    )
+    overlay_names = {name for states in overlays.values() for name in states.values()}
+    portrait_names = {
+        bg["image"]
+        for character in data["classes"]
+        for entry in (character, *character["ascendancies"])
+        if (bg := entry.get("background")) is not None
+    }
+    # PoE2 중앙 나침반 링(BGTree/BGTreeActive) 및 향후 그룹 배경 아트워크를 자동 수집
+    slice_background_names = set(_POE2_CENTER_BACKGROUNDS)
+    group_background_names: set[str] = {
+        "PSGroupBackground1",
+        "PSGroupBackground2",
+        "PSGroupBackground3",
+    }
+    raw_groups = data.get("groups") or []
+    group_iter = raw_groups.values() if isinstance(raw_groups, dict) else raw_groups
+    for grp in group_iter:
+        if isinstance(grp, dict) and isinstance(grp.get("background"), dict):
+            img_name = grp["background"].get("image")
+            if isinstance(img_name, str) and img_name:
+                group_background_names.add(img_name)
+
+    icons: _SpriteMap = {}
+    assets: dict[str, _Rect] = {}
+    portraits: dict[str, _Rect] = {}
+    backgrounds: dict[str, _Rect] = {}
+    sources: dict[str, _SheetSource] = {}
+    sheets = data["ddsCoords"]
+    for filename, coords in sheets.items():
+        sheet_portraits = portrait_names.intersection(coords)
+        sheet_slice_bgs = slice_background_names.intersection(coords)
+        sheet_group_bgs = group_background_names.intersection(coords)
+        mode = (
+            "inactive"
+            if filename.startswith("skills-disabled_")
+            else "active"
+            if filename.startswith("skills_")
+            else "both"
+            if (
+                filename.startswith("mastery-active-effect_")
+                or (
+                    filename.startswith("legion_") and filename.endswith("_BC1.dds.zst")
+                )
+            )
+            else None
+        )
+        match = _DDS_SIZE.search(filename)
+        if not match or (
+            mode is None
+            and not sheet_portraits
+            and not sheet_slice_bgs
+            and not sheet_group_bgs
+            and not overlay_names.intersection(coords)
+        ):
+            continue
+        width, height = map(int, match.groups())
+        source = directory / filename
+        if not source.is_file():
+            raise TreeAssetError(
+                f"missing native asset sheet {filename} for {directory.name}"
+            )
+
+        if sheet_portraits or sheet_slice_bgs:
+            stem = filename.removesuffix(".dds.zst")
+            for asset in sorted(sheet_portraits | sheet_slice_bgs):
+                position = coords[asset]
+                x, y, w, h, index = (
+                    (0, 0, width, height, position)
+                    if isinstance(position, int)
+                    else position
+                )
+                name = f"{stem}-{index}.webp"
+                sources[name] = _SheetSource(source, slice_index=index)
+                rect = {"sheet": name, "x": x, "y": y, "w": w, "h": h}
+                if asset in sheet_portraits:
+                    portraits[asset] = rect
+                if asset in sheet_slice_bgs:
+                    backgrounds[asset] = rect
+            if (
+                mode is None
+                and not sheet_group_bgs
+                and not overlay_names.intersection(coords)
+            ):
+                continue
+
+        if mode == "inactive":
+            active_name = filename.replace("skills-disabled_", "skills_", 1)
+            active = directory / active_name
+            if (
+                sheets.get(active_name) == coords
+                and source.read_bytes() == active.read_bytes()
+            ):
+                filename = active_name
+                source = active
+        name = filename.removesuffix(".dds.zst") + ".png"
+        sources[name] = _SheetSource(source)
+        for asset, position in coords.items():
+            if (
+                mode is None
+                and asset not in overlay_names
+                and asset not in sheet_group_bgs
+            ):
+                continue
+            x, y, w, h, index = (
+                (0, 0, width, height, position)
+                if isinstance(position, int)
+                else position
+            )
+            left, top = slice_origin(width, height, index)
+            rect = {"sheet": name, "x": left + x, "y": top + y, "w": w, "h": h}
+            if asset in overlay_names:
+                assets[asset] = rect
+            if asset in sheet_group_bgs:
+                backgrounds[asset] = rect
+            if mode == "both":
+                for state in ("active", "inactive"):
+                    icons.setdefault(asset, {}).setdefault(state, rect)
+            elif mode:
+                icons.setdefault(asset, {})[mode] = rect
+    frames = {
+        key: {
+            browser_state: assets[native_name]
+            for native_state, browser_state in _FRAME_STATES.items()
+            if (native_name := overlay.get(native_state)) in assets
+        }
+        for key, overlay in overlays.items()
+    }
+    return icons, frames, portraits, backgrounds, sources
+
+
+def _tree_directory(game: GameId, tree_version: str) -> Path:
+    if game not in ("poe1", "poe2") or not _VERSION.fullmatch(tree_version):
+        raise FileNotFoundError("unknown passive tree version")
+    directory = resolve_repo_root(game=game) / "src" / "TreeData" / tree_version
+    if not directory.is_dir():
+        raise FileNotFoundError(f"no installed {game} passive tree {tree_version}")
+    return directory
+
+
+def _input_stamps(game: GameId, directory: Path) -> dict[Path, str]:
+    if game == "poe2":
+        # Include both source sheets when active and inactive images share a file.
+        paths = [directory / "tree.json", *directory.glob("*.dds.zst")]
+    else:
+        data_dir = directory.parent
+        paths = [
+            path
+            for folder in (directory, data_dir, data_dir / "legion")
+            if folder.is_dir()
+            for path in folder.iterdir()
+            if path.suffix.lower() in _IMAGE_SUFFIXES
+            or path.name in ("sprites.lua", "tree.lua", "tree-legion.lua")
+        ]
+        if (defaults := data_dir / "3_19" / "Assets.lua").is_file():
+            paths.append(defaults)
+    # Upstream archives can preserve time and length when replacing assets.
+    return {path: _file_digest(path) for path in paths if path.is_file()}
+
+
+def _sheet_token(source: _SheetSource, stamp: str) -> str:
+    identity = (_CONVERSION_VERSION, source.path.name, source.slice_index, stamp)
+    return sha256(repr(identity).encode()).hexdigest()
+
+
+def _build_tree_sprites(
+    game: GameId, tree_version: str, directory: Path, stamps: dict[Path, str]
+) -> _TreeSprites:
+    icons, frames, portraits, backgrounds, sources = (
+        _poe2(directory) if game == "poe2" else _poe1(directory, tree_version)
+    )
+    frames = {key: states for key, states in frames.items() if states}
+    sheets = sorted(
+        {rect["sheet"] for rect in portraits.values()}
+        | {rect["sheet"] for rect in backgrounds.values()}
+        | {
+            rect["sheet"]
+            for states in (*icons.values(), *frames.values())
+            for rect in states.values()
+        }
+    )
+    if not sheets:
+        raise FileNotFoundError(f"no installed sprites for {game} {tree_version}")
+    return _TreeSprites(
+        {
+            "game": game,
+            "treeVersion": tree_version,
+            "sheets": {name: name for name in sheets},
+            "sheetVersions": {
+                name: _sheet_token(sources[name], stamps[sources[name].path])
+                for name in sheets
+            },
+            "icons": icons,
+            "frames": frames,
+            "ascendancies": portraits,
+            "backgrounds": backgrounds,
+        },
+        {name: sources[name] for name in sheets},
+        stamps,
+    )
+
+
+def _tree_sprites(game: GameId, tree_version: str, directory: Path) -> _TreeSprites:
+    key = (game, tree_version, directory)
+    try:
+        with _MANIFEST_LOCK:
+            stamps = _input_stamps(game, directory)
+            current = _MANIFESTS.get(key)
+            if current is None or current.stamps != stamps:
+                current = _build_tree_sprites(game, tree_version, directory, stamps)
+                if _input_stamps(game, directory) != stamps:
+                    raise TreeAssetVersionChanged(
+                        "passive tree artwork changed while reading its manifest"
+                    )
+                _MANIFESTS[key] = current
+                if len(_MANIFESTS) > _MAX_MANIFESTS:
+                    _MANIFESTS.popitem(last=False)
+            _MANIFESTS.move_to_end(key)
+            return current
+    except (KeyError, ValueError, TypeError, OSError, LuaError) as exc:
+        raise TreeAssetError(
+            f"cannot read assets for {game} {tree_version}: {exc}"
+        ) from exc
+
+
+def get_tree_asset_manifest(game: GameId, tree_version: str) -> dict[str, Any]:
+    """Look up native artwork rectangles in browser image pixel coordinates."""
+    return _tree_sprites(
+        game, tree_version, _tree_directory(game, tree_version)
+    ).manifest
+
+
+def _copy_snapshot(source: Path, target: Path, stamp: str) -> None:
+    copyfile(source, target)
+    if _file_digest(target) != stamp:
+        raise TreeAssetVersionChanged(f"sprite source {source.name!r} was updated")
+
+
+def _dds_snapshot(source: Path, stamp: str, cache: Path) -> Path:
+    # Portrait slices reference a common compressed array. Keep one verified
+    # snapshot of that array so all conversions use exactly the manifest input.
+    snapshot = cache / "sources" / stamp / source.name
+    if not snapshot.is_file():
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=snapshot.parent) as work:
+            candidate = Path(work) / source.name
+            _copy_snapshot(source, candidate, stamp)
+            try:
+                candidate.replace(snapshot)
+            except PermissionError:
+                # Another server may have published and opened this same digest.
+                if not snapshot.is_file():
+                    raise
+    return snapshot
+
+
+def get_tree_asset_sheet(
+    game: GameId, tree_version: str, name: str, *, version_token: str | None = None
+) -> Path:
+    """Serve only manifest members, keeping versioned responses immutable."""
+    directory = _tree_directory(game, tree_version)
+    current = None
+    if version_token is not None:
+        # An eager load validates only its own source. The manifest request has
+        # already checked the whole tree and all the sources named by it.
+        with _MANIFEST_LOCK:
+            current = _MANIFESTS.get((game, tree_version, directory))
+    if current is None:
+        current = _tree_sprites(game, tree_version, directory)
+    source = current.sources.get(name)
+    if source is None:
+        raise FileNotFoundError(f"unknown sprite sheet {name!r}")
+    token = current.manifest["sheetVersions"][name]
+    if version_token is not None and version_token != token:
+        raise TreeAssetVersionChanged(f"sprite sheet {name!r} was updated")
+    stamp = current.stamps[source.path]
+    dds = source.path.name.endswith(".dds.zst")
+    if not dds and version_token is None:
+        return source.path
+
+    cache = default_repo_root() / "pob_ai" / "out" / "web-sprites" / game / tree_version
+    target = cache / token / name
+
+    try:
+        with _CONVERSION_LOCK:
+            if not target.is_file():
+                if dds:
+                    snapshot = _dds_snapshot(source.path, stamp, cache)
+                    if source.slice_index is None:
+                        write_sprite_sheet(snapshot, target)
+                    else:
+                        write_sprite_slice(snapshot, target, source.slice_index)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with TemporaryDirectory(dir=target.parent) as work:
+                        candidate = Path(work) / name
+                        _copy_snapshot(source.path, candidate, stamp)
+                        candidate.replace(target)
+    except FileNotFoundError as exc:
+        raise TreeAssetVersionChanged(f"sprite sheet {name!r} was removed") from exc
+    except PermissionError as exc:
+        # A concurrent cache writer can win while the completed response is already in use.
+        if not target.is_file():
+            raise TreeAssetError(f"cannot serve {source.path.name}: {exc}") from exc
+    except (OSError, ValueError, ZstdError) as exc:
+        raise TreeAssetError(f"cannot serve {source.path.name}: {exc}") from exc
+    return target

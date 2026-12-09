@@ -12,7 +12,7 @@ flask being in use or the path to a socket the build has not allocated.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from pob_ai.engine import Engine
@@ -183,6 +183,8 @@ def compose_rares(
     """각 베이스의 독립적인 그리디 탐색에서 같은 단계의 후보를 함께 계산한다."""
     if not bases:
         return []
+    if engine.game == "poe2" and (quality.bench or quality.eldritch):
+        quality = replace(quality, bench=False, eldritch=False)
     if not engine.accelerated and len(bases) > 1:
         return [
             compose_rare(engine, goal, slot, base, level, quality, around, score=score)

@@ -1,0 +1,377 @@
+// PoB 공유코드 · pobb.in URL · XML 파일 첨부 및 새 빌드 시작 모달/패널
+
+import React, { useRef, useState } from "react";
+import { FileUp, Link2, Sparkles, Upload } from "lucide-react";
+import { api } from "../api";
+import { useI18n } from "../i18n";
+import type { BuildState, GameId, GameSelection } from "../types";
+
+interface Props {
+  gamesAvailable: { poe1: boolean; poe2: boolean };
+  onLoaded: (state: BuildState, autoRecommend?: boolean) => void;
+  onClose?: () => void;
+  inline?: boolean;
+  initialMode?: "code" | "url" | "file" | "new";
+}
+
+export const ImportPanel: React.FC<Props> = ({
+  gamesAvailable,
+  onLoaded,
+  onClose,
+  inline = false,
+  initialMode = "code",
+}) => {
+  const { isKo, t } = useI18n();
+  const [mode, setMode] = useState<"code" | "url" | "file" | "new">(initialMode);
+  const [game, setGame] = useState<GameSelection>("auto");
+  const [codeText, setCodeText] = useState("");
+  const [urlText, setUrlText] = useState("");
+  const [buildName, setBuildName] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const [autoRecommend, setAutoRecommend] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
+  // 새 빌드 퀵 시작 상태
+  const [newGame, setNewGame] = useState<GameId>(gamesAvailable.poe2 ? "poe2" : "poe1");
+  const [newClass, setNewClass] = useState(gamesAvailable.poe2 ? "Sorceress" : "Witch");
+  const [newAsc, setNewAsc] = useState(gamesAvailable.poe2 ? "Stormweaver" : "Elementalist");
+  const [newLevel, setNewLevel] = useState(90);
+  const [newSkill, setNewSkill] = useState("Spark");
+
+  const handleFile = async (file: File) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const state = await api.importFile(file, game, buildName.trim() || undefined);
+      onLoaded(state, autoRecommend);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError(null);
+    try {
+      if (mode === "code") {
+        const trimmed = codeText.trim();
+        if (!trimmed) {
+          throw new Error(
+            t("PoB 공유코드 또는 XML을 붙여넣으세요.", "Paste a PoB share code or XML."),
+          );
+        }
+        const isXml = trimmed.startsWith("<");
+        const state = await api.importBuild({
+          ...(isXml ? { xml: trimmed } : { code: trimmed }),
+          game,
+          name: buildName.trim() || undefined,
+        });
+        onLoaded(state, autoRecommend);
+      } else if (mode === "url") {
+        if (!urlText.trim()) {
+          throw new Error(t("pobb.in URL을 입력하세요.", "Enter a pobb.in URL."));
+        }
+        const state = await api.importBuild({
+          url: urlText.trim(),
+          game,
+          name: buildName.trim() || undefined,
+        });
+        onLoaded(state, autoRecommend);
+      } else if (mode === "new") {
+        const state = await api.newBuild({
+          game: newGame,
+          className: newClass,
+          ascendancy: newAsc,
+          level: newLevel,
+          mainSkill: {
+            gems: [{ name: newSkill, level: 20, quality: 0 }],
+            ...(newGame === "poe1" ? { slot: "Body Armour" } : {}),
+          },
+          name: buildName.trim() || `${newAsc} ${newSkill}`,
+        });
+        onLoaded(state, false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const content = (
+    <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ fontWeight: 700, fontSize: 16, color: "var(--gold)" }}>
+          {t(
+            "PoB 빌드 첨부 / 가져오기 (PoE 1 & PoE 2 자동 판별)",
+            "Import PoB Build (Auto PoE 1 & PoE 2)",
+          )}
+        </div>
+        {onClose && (
+          <button type="button" className="btn btn-sm" onClick={onClose}>
+            {t("닫기", "Close")}
+          </button>
+        )}
+      </div>
+
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className={`btn btn-sm ${mode === "code" ? "btn-gold" : ""}`}
+          onClick={() => setMode("code")}
+        >
+          <Upload size={14} /> {t("공유코드 / XML", "Share Code / XML")}
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${mode === "url" ? "btn-gold" : ""}`}
+          onClick={() => setMode("url")}
+        >
+          <Link2 size={14} /> pobb.in URL
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${mode === "file" ? "btn-gold" : ""}`}
+          onClick={() => setMode("file")}
+        >
+          <FileUp size={14} /> {t(".xml / .txt 파일 첨부", "Attach .xml / .txt")}
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${mode === "new" ? "btn-gold" : ""}`}
+          onClick={() => setMode("new")}
+        >
+          <Sparkles size={14} /> {t("새 빌드 시작", "New Build")}
+        </button>
+      </div>
+
+      {mode !== "new" && (
+        <div className="grid-2">
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              {t("게임 판별", "Game Detection")}
+            </span>
+            <select
+              className="select-field"
+              value={game}
+              onChange={(e) => setGame(e.target.value as GameSelection)}
+            >
+              <option value="auto">
+                {t("자동 판별 (XML 루트 태그 기준)", "Auto-detect (by XML root tag)")}
+              </option>
+              <option value="poe1">Path of Exile 1</option>
+              {gamesAvailable.poe2 && <option value="poe2">Path of Exile 2</option>}
+            </select>
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              {t("빌드 이름 (선택)", "Build Name (Optional)")}
+            </span>
+            <input
+              className="input-field"
+              placeholder={t("예: 내 스파크 스톰위버", "e.g. My Spark Stormweaver")}
+              value={buildName}
+              onChange={(e) => setBuildName(e.target.value)}
+            />
+          </label>
+        </div>
+      )}
+
+      {mode === "code" && (
+        <textarea
+          className="textarea-field"
+          placeholder={t(
+            "PoB 공유코드(eNr...) 또는 XML 텍스트를 여기에 붙여넣으세요...",
+            "Paste PoB share code (eNr...) or raw XML here...",
+          )}
+          value={codeText}
+          onChange={(e) => setCodeText(e.target.value)}
+        />
+      )}
+
+      {mode === "url" && (
+        <input
+          className="input-field"
+          placeholder="https://pobb.in/..."
+          value={urlText}
+          onChange={(e) => setUrlText(e.target.value)}
+        />
+      )}
+
+      {mode === "file" && (
+        <div
+          className={`dropzone ${dragging ? "dragging" : ""}`}
+          onClick={() => fileRef.current?.click()}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragging(false);
+            const f = e.dataTransfer.files?.[0];
+            if (f) void handleFile(f);
+          }}
+        >
+          <FileUp size={28} style={{ color: "var(--gold)", marginBottom: 6 }} />
+          <div style={{ fontWeight: 600 }}>
+            {isKo ? (
+              <>
+                여기에 PoB <code>.xml</code> 또는 공유코드 <code>.txt</code> 파일을 드래그하거나 클릭해 선택하세요
+              </>
+            ) : (
+              <>
+                Drag &amp; drop or click to choose a PoB <code>.xml</code> or share-code <code>.txt</code> file
+              </>
+            )}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
+            {t(
+              "PoE 1 (<PathOfBuilding>)과 PoE 2 (<PathOfBuilding2>)를 자동으로 판별합니다.",
+              "Automatically detects PoE 1 (<PathOfBuilding>) and PoE 2 (<PathOfBuilding2>).",
+            )}
+          </div>
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".xml,.txt"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleFile(f);
+            }}
+          />
+        </div>
+      )}
+
+      {mode === "new" && (
+        <div className="grid-2">
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("게임", "Game")}</span>
+            <select
+              className="select-field"
+              value={newGame}
+              onChange={(e) => {
+                const g = e.target.value as GameId;
+                setNewGame(g);
+                if (g === "poe2") {
+                  setNewClass("Sorceress");
+                  setNewAsc("Stormweaver");
+                  setNewSkill("Spark");
+                } else {
+                  setNewClass("Witch");
+                  setNewAsc("Elementalist");
+                  setNewSkill("Arc");
+                }
+              }}
+            >
+              <option value="poe1">Path of Exile 1</option>
+              {gamesAvailable.poe2 && <option value="poe2">Path of Exile 2</option>}
+            </select>
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("레벨", "Level")}</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              className="input-field"
+              value={newLevel}
+              onChange={(e) => setNewLevel(Number(e.target.value))}
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("직업", "Class")}</span>
+            <input
+              className="input-field"
+              value={newClass}
+              onChange={(e) => setNewClass(e.target.value)}
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("전직", "Ascendancy")}</span>
+            <input
+              className="input-field"
+              value={newAsc}
+              onChange={(e) => setNewAsc(e.target.value)}
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              {t("주력 스킬 젬", "Main Skill Gem")}
+            </span>
+            <input
+              className="input-field"
+              value={newSkill}
+              onChange={(e) => setNewSkill(e.target.value)}
+            />
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+              {t("빌드 이름", "Build Name")}
+            </span>
+            <input
+              className="input-field"
+              placeholder={t("선택 입력", "Optional")}
+              value={buildName}
+              onChange={(e) => setBuildName(e.target.value)}
+            />
+          </label>
+        </div>
+      )}
+
+      {mode !== "new" && (
+        <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={autoRecommend}
+            onChange={(e) => setAutoRecommend(e.target.checked)}
+          />
+          <span style={{ fontSize: 12.5 }}>
+            {isKo ? (
+              <>
+                가져오기 직후 <strong>PoB 실측 핵심 1안 추천 · 방향성 분석</strong> 자동 실행
+              </>
+            ) : (
+              <>
+                Automatically run <strong>fast PoB-measured 1-variant upgrade &amp; directions</strong> after import
+              </>
+            )}
+          </span>
+        </label>
+      )}
+
+      {error && <div className="error-banner">{error}</div>}
+
+      {mode !== "file" && (
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <button type="submit" className="btn btn-gold" disabled={loading}>
+            {loading
+              ? t("불러오는 중...", "Loading...")
+              : mode === "new"
+                ? t("새 빌드 생성", "Create Build")
+                : t("PoB 불러오기", "Import PoB")}
+          </button>
+        </div>
+      )}
+    </form>
+  );
+
+  if (inline) {
+    return <div className="stat-card" style={{ padding: 20 }}>{content}</div>;
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        {content}
+      </div>
+    </div>
+  );
+};

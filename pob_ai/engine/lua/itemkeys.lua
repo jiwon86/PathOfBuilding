@@ -65,9 +65,9 @@ local function itemKey(item, slot, nameObserved)
 		or item.synthesised or item.foulborn or item.abyssalSocketCount ~= 0 or next(item.grantedSkills)
 		or item.type == "Tincture" or item.type == "Graft" or item.type == "Viscera" then return end
 	if item.isUnique and item.type ~= "Ring" and item.type ~= "Jewel" then return end
-	for _, lines in ipairs({ item.enchantModLines, item.implicitModLines, item.explicitModLines,
-		item.crucibleModLines, item.scourgeModLines, item.classRequirementModLines }) do
-		for _, line in ipairs(lines) do
+	for _, field in ipairs({ "runeModLines", "enchantModLines", "implicitModLines", "explicitModLines",
+		"crucibleModLines", "scourgeModLines", "classRequirementModLines" }) do
+		for _, line in ipairs(item[field] or { }) do
 			-- 일부 반사/복제 효과는 파싱된 모드 대신 CalcSetup에서 직접 적용된다.
 			if item:CheckModLineVariant(line) and (line.extra or not line.modList or #line.modList == 0) then return end
 		end

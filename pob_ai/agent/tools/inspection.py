@@ -35,10 +35,11 @@ _MOST_STATS = 60
 def _case(
     context: Context, session: BuildSession, change: dict[str, Any]
 ) -> dict[str, Any]:
+    data = context.data_for(getattr(session.engine, "game", "poe1"))
     case: dict[str, Any] = {}
     if change.get("add_passives"):
         case["addNodes"] = [
-            context.data.passive_id(passive) for passive in change["add_passives"]
+            data.passive_id(passive) for passive in change["add_passives"]
         ]
         case["includePath"] = True
         if change.get("mastery_effects"):
@@ -47,7 +48,7 @@ def _case(
             }
     if change.get("remove_passives"):
         case["removeNodes"] = [
-            context.data.passive_id(passive) for passive in change["remove_passives"]
+            data.passive_id(passive) for passive in change["remove_passives"]
         ]
         case["includeDependents"] = True
     if "item" in change:

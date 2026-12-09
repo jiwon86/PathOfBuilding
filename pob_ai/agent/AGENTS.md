@@ -152,6 +152,9 @@ the candidates.
   set up, are a caution in `validate_build`, and are left out when it compares with real
   characters.
 - `equip_item` takes a unique or item text. An idea trial can also specify a rare by its base and affixes.
+  Use `unique_base` to distinguish same-title uniques and `variant_groups` for native grouped choices.
+  `flask_in_use` is applied atomically with equipping. The result includes applied passive grants and
+  jewel radius summaries when present. Both item edits report allocation and slot changes made by PoB.
 - Use `variant` and ordered `alt_variants` together in `equip_item`, `compare`, idea trials and
   portfolio entries. For boss flask sustain, query `Flask1MinUptime` and `Flask1AvgUptime`
   for the relevant slot. `list_slots` and `build_report` expose the slot's sustained status.

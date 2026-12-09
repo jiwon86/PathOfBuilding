@@ -28,6 +28,7 @@ class Puzzle:
     element: str = ""
     charge: str = ""
     auras: tuple[str, ...] = ()
+    spirit_step: float = 0
 
 
 def _round_robin(groups: Iterable[Iterator[Puzzle]]) -> Iterator[Puzzle]:
@@ -92,12 +93,30 @@ class PuzzleIndex:
         self.edges: dict[str, list[tuple[str, Modifier]]] = defaultdict(list)
         self.activators: dict[str, list[Modifier]] = defaultdict(list)
         self.rewards: dict[str, list[Modifier]] = defaultdict(list)
+        self.spirit_sources: list[Modifier] = []
+        self.spirit_payoffs: list[tuple[Modifier, float]] = []
 
     def add(self, mod: Modifier, goal_output: bool) -> None:
         name = mod.output.removeprefix("stat:")
         effect = mod.effect
         if mod.row["kind"] == "support" or mod.slot == "Flask 1":
             return
+        if mod.row["kind"] == "unique" and mod.slot and mod.row.get("selected", True):
+            if (
+                name == "Spirit"
+                and effect["type"] == "BASE"
+                and not effect["inputs"]
+                and effect.get("value", 0) > 0
+            ):
+                self.spirit_sources.append(mod)
+            if goal_output and mod.matches_skill:
+                for dep in effect["inputs"]:
+                    if (
+                        dep["key"] == "stat:Spirit"
+                        and dep["via"] == "PerStat"
+                        and dep.get("div", 0) > 0
+                    ):
+                        self.spirit_payoffs.append((mod, dep["div"]))
         if found := re.fullmatch(r"Enemy(\w+)ResistEqualToYours", name):
             self.resist_payoffs[found[1]].append(mod)
         elif found := re.fullmatch(r"(\w+)DamageTakenAs(\w+)", name):
@@ -145,6 +164,23 @@ class PuzzleIndex:
                     and not dep.get("negated")
                 ):
                     self.rewards[found[1]].append(mod)
+
+    def spirit(self, wanted: Callable[..., bool]) -> Iterator[Puzzle]:
+        providers = _distinct(
+            sorted(self.spirit_sources, key=lambda m: -m.effect["value"])
+        )
+        for payoff, step in self.spirit_payoffs:
+            for source in providers:
+                if source.name == payoff.name or placements((payoff, source)) is None:
+                    continue
+                if wanted(payoff, source, extra=("Spirit", "정신력", "stat:Spirit")):
+                    yield Puzzle(
+                        (
+                            Part(payoff, "payoff", payoff.inputs, (payoff.output,)),
+                            Part(source, "supplier", (), ("stat:Spirit",)),
+                        ),
+                        spirit_step=step,
+                    )
 
     def conversions(self, wanted: Callable[..., bool]) -> Iterator[Puzzle]:
         for element, payoffs in self.resist_payoffs.items():

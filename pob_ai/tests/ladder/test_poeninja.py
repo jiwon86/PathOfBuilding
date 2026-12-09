@@ -38,7 +38,7 @@ def test_page_addresses_are_read_and_written() -> None:
         "https://poe.ninja/poe1/builds/covens",
         "https://poe.ninja/poe1/builds/covens?class=Deadeye",
         "https://poe.ninja/poe1/builds/covens/character/OnlyAnAccount",
-        "https://poe.ninja/poe2/builds/dawn/character/Some-1234/Name",
+        "https://poe.ninja/poe3/builds/dawn/character/Some-1234/Name",
         "https://example.com/poe1/builds/covens/character/Some-1234/Name",
         "Some-1234/Name",
         "",

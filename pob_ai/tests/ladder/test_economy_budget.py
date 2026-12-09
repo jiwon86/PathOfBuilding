@@ -25,6 +25,21 @@ def quote(name: str, value: float | None, **attributes: Any) -> dict[str, Any]:
     return {"name": name, "divineValue": value, **attributes}
 
 
+def test_cheapest_market_variant_can_be_cheaper_than_the_preferred_base_quote() -> None:
+    book = PriceTable(
+        "Test",
+        {
+            "UniqueJewel": [
+                quote("Example", 5, variant="First"),
+                quote("Example", 1, variant="Second", corrupted=True),
+            ]
+        },
+    )
+    assert book.unique("Example") == 5
+    assert book.lowest_unique_price("Example") == 1
+    assert book.lowest_unique_price("Absent") is None
+
+
 def market() -> PriceTable:
     return PriceTable(
         "Test",

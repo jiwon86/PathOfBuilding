@@ -8,9 +8,14 @@ function M.withBaseMods(calcs, fn)
 	local buildNode = calcs.buildModListForNode
 	local plain = { }
 	local transforms = { PassiveSkillHasNoEffect = true, AllocatedPassiveSkillHasNoEffect = true,
-		PassiveSkillEffect = true, PassiveSkillHasOtherEffect = true, ExtraSkill = true, CanExplode = true }
-	calcs.buildModListForNode = function(env, node, scratch)
-		if scratch and #env.radiusJewelList == 0 and node.type ~= "Keystone" then
+		PassiveSkillEffect = true, PassiveSkillHasOtherEffect = true, ExtraSkill = true, CanExplode = true,
+		JewelSmallPassiveSkillEffect = true, JewelNotablePassiveSkillEffect = true, SmallPassiveSkillEffect = true }
+	-- PoB2의 buildModListForNode(env, node, scratch, incSmallPassiveSkill, includeKeystoneMods) 4·5번째 인수를 보존한다.
+	-- Hulking Form(incSmallPassiveSkill ~= 0)이나 반경 주얼/키스톤/특수 변환 노드는 반드시 원본 네이티브 경로를 탄다.
+	calcs.buildModListForNode = function(env, node, scratch, incSmallPassiveSkill, includeKeystoneMods, ...)
+		if scratch and #env.radiusJewelList == 0 and node.type ~= "Keystone"
+			and (incSmallPassiveSkill == nil or incSmallPassiveSkill == 0)
+			and not includeKeystoneMods then
 			if plain[node] == nil then
 				plain[node] = true
 				for _, mod in ipairs(node.modList) do
@@ -22,7 +27,7 @@ function M.withBaseMods(calcs, fn)
 				return node.modList
 			end
 		end
-		return buildNode(env, node, scratch)
+		return buildNode(env, node, scratch, incSmallPassiveSkill, includeKeystoneMods, ...)
 	end
 	local templates = { }
 	calcs.initModDB = function(env, db)

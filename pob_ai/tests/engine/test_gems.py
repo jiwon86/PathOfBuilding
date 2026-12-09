@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from pob_ai.engine import Engine, EngineCommandError
+from pob_ai.engine import Engine, EngineCommandError, default_poe2_repo_root
 
 from ..conftest import ARC_LINKS
 
@@ -61,9 +61,59 @@ def test_gem_database_tells_supports_from_skills(engine: Engine) -> None:
     assert penetration["maxLevel"] == 20 and penetration["levelReq"] > 1
     assert not by_name["Arc"]["support"]
     assert any(gem["exceptional"] for gem in supports)
+    assert {
+        name: by_name[name]["color"]
+        for name in ("Melee Physical Damage", "Mirror Arrow", "Arc", "Portal")
+    } == {
+        "Melee Physical Damage": "str",
+        "Mirror Arrow": "dex",
+        "Arc": "int",
+        "Portal": "white",
+    }
     # Every listed name is one set_skills takes.
     engine.set_skills([{"gems": [{"name": "Arc"}, {"name": penetration["name"]}]}])
     assert linked(engine) == ["Arc", "Lightning Penetration"]
+    assert [gem["color"] for gem in engine.get_skills()["groups"][0]["gems"]] == [
+        "int",
+        "int",
+    ]
+
+
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="requires a PoB2 checkout",
+)
+def test_poe2_gem_colors_include_granted_skills() -> None:
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        engine.set_class("Sorceress")
+        engine.set_level(90)
+        colors = {
+            "Hammer of the Gods": "str",
+            "Lightning Arrow": "dex",
+            "Spark": "int",
+            "Considered Casting": "int",
+        }
+        assert {
+            gem["name"]: gem["color"] for gem in engine.gems() if gem["name"] in colors
+        } == colors
+
+        engine.set_skills(
+            [{"gems": [{"name": "Spark"}, {"name": "Considered Casting"}]}]
+        )
+        engine.equip("Weapon 1", unique="Taryn's Shiver")
+        groups = engine.get_skills()["groups"]
+        linked_gems = next(group["gems"] for group in groups if not group.get("source"))
+        assert {gem["name"]: gem["color"] for gem in linked_gems} == {
+            "Spark": "int",
+            "Considered Casting": "int",
+        }
+        granted = next(group["gems"][0] for group in groups if group.get("source"))
+        assert (granted["name"], granted["sourceSlot"], granted["color"]) == (
+            "Freezing Shards",
+            "Weapon 1",
+            "int",
+        )
 
 
 def test_gem_what_if_matches_really_changing_the_links(witch: Engine) -> None:
@@ -157,7 +207,12 @@ def test_skills_granted_by_passives_cannot_be_relinked(engine: Engine) -> None:
         if any("Primal Aegis" in line for line in node["stats"])
     )
     engine.allocate(bastion["id"])
-    assert engine.get_skills()["groups"][0]["source"]
+    granted = engine.get_skills()["groups"][0]
+    assert granted["source"]
+    assert (granted["gems"][0]["name"], granted["gems"][0]["color"]) == (
+        "Primal Aegis",
+        "white",
+    )
     with pytest.raises(EngineCommandError) as raised:
         engine.what_if([{"gem": {"group": 1, "index": 2, "name": "Faster Casting"}}])
     assert raised.value.code == "invalid_argument"

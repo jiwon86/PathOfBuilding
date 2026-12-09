@@ -31,9 +31,9 @@ local function isCraftable(base)
 	return not base.hidden and not base.tincture and not (base.type == "Jewel" and base.subType == "Charm")
 end
 
---- The rarity the dialog gives an item of the base: flasks cannot be rare.
+--- The rarity the dialog gives an item of the base: flasks and PoE2 charms cannot be rare.
 local function rarityOf(base)
-	return base.flask and "MAGIC" or "RARE"
+	return (base.flask or base.charm or base.type == "Charm") and "MAGIC" or "RARE"
 end
 
 -- The craft dialog emits the same starting item for every unnamed craft of a base.
@@ -58,6 +58,7 @@ local function blank(baseName, title)
 	item.base = base
 	item.baseName = baseName
 	item.buffModLines = { }
+	item.runeModLines = { }
 	item.enchantModLines = { }
 	item.classRequirementModLines = { }
 	item.scourgeModLines = { }
@@ -122,11 +123,22 @@ local function context(entries, skip)
 	return excludeGroups, extraTags
 end
 
+local function isDelveMod(item, mod)
+	return item.CheckIfModIsDelve ~= nil and item:CheckIfModIsDelve(mod)
+end
+
+local function modAllowed(item, mod, extraTags)
+	if item.CanHaveMod then
+		return item:CanHaveMod(mod, extraTags)
+	end
+	return item:GetModSpawnWeight(mod, extraTags) > 0
+end
+
 local function canRoll(item, mod, extraTags)
 	if item.clusterJewel and item.clusterJewelSkill then
 		extraTags[item.clusterJewel.skills[item.clusterJewelSkill].tag] = true
 	end
-	return not item:CheckIfModIsDelve(mod) and item:CanHaveMod(mod, extraTags)
+	return not isDelveMod(item, mod) and modAllowed(item, mod, extraTags)
 end
 
 local unavailable = { affliction_strength = true, affliction_dexterity = true, affliction_intelligence = true }
@@ -174,12 +186,12 @@ function M.clusterOptions(baseName)
 			for modId, mod in pairs(item.affixes) do
 				local name = mod[1] and mod[1]:match("^1 Added Passive Skill is (.+)$")
 				local node = name and tree.clusterNodeMap[name]
-				if node and item:CanHaveMod(mod, tags) and not item:CheckIfModIsDelve(mod) then
+				if node and modAllowed(item, mod, tags) and not isDelveMod(item, mod) then
 					notables[#notables + 1] = { id = modId, name = name, type = mod.type, group = mod.group,
 						level = mod.level, stats = support.array({ unpack(node.sd) }),
 						unsupported = #passives.unsupportedLines(node) > 0, previewable = previewable(node.sd) }
 				elseif not name and mod[1] and mod[1]:match("^Added Small Passive Skills")
-					and item:CanHaveMod(mod, tags) and not item:CheckIfModIsDelve(mod) then
+					and modAllowed(item, mod, tags) and not isDelveMod(item, mod) then
 					local stats, effect = support.array(), nil
 					for _, line in ipairs(mod) do
 						local rolled = itemLib.applyRange(line, 1)
@@ -408,12 +420,12 @@ function M.available(item, spec, bench, eldritchTier)
 			extra[#extra + 1] = { id = id, kind = kind, type = mod.type, level = mod.level,
 				family = table.concat(mod.statOrder, ","), group = mod.group, lines = support.array({ unpack(mod) }) }
 		end
-		if bench and not spec.bench and item.rarity == "RARE" then
+		if bench and not spec.bench and item.rarity == "RARE" and data.masterMods then
 			for index, mod in ipairs(data.masterMods) do
 				if benchFits(item, mod, spec, excludeGroups) then add(tostring(index), mod, "bench") end
 			end
 		end
-		if eldritchTier and eldritchBases[item.type] then
+		if eldritchTier and eldritchBases[item.type] and data.itemMods.Eldritch then
 			local tierTag = "no_tier_" .. eldritchTier .. "_eldritch_implicit"
 			for id, mod in pairs(data.itemMods.Eldritch) do
 				local kind = mod.type:lower()
@@ -432,8 +444,8 @@ end
 function M.bases(slotName)
 	local bases = support.array()
 	for name, base in pairs(data.itemBases) do
-		-- IsItemValidForSlot reads no more of an item than this.
-		local probe = { type = base.type, base = base, clusterJewel = data.clusterJewels and data.clusterJewels.jewels[name] }
+		-- IsItemValidForSlot reads no more of an item than this (PoB2 flask slot checks baseName).
+		local probe = { type = base.type, base = base, baseName = name, clusterJewel = data.clusterJewels and data.clusterJewels.jewels[name] }
 		if isCraftable(base) and build.itemsTab:IsItemValidForSlot(probe, slotName) then
 			local implicit = support.array()
 			local scalesAffixes

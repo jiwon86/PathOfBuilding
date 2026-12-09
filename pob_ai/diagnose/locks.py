@@ -6,7 +6,7 @@ from collections import defaultdict
 from typing import Any
 
 from pob_ai.engine import Engine
-from pob_ai.validate import DAMAGE_STATS, damage_stat
+from pob_ai.validate import DAMAGE_STATS, damage_stat, passive_refund_reasons
 
 from ._slots import UNIQUE_RARITIES, slot_audit
 
@@ -52,12 +52,8 @@ def core_locks(
     passive_reasons: dict[int, list[str]] = defaultdict(list)
     allocated = {n["id"]: n for n in nodes}
     for node in nodes:
-        if node["type"] == "Keystone":
-            passive_reasons[node["id"]].append("Allocated keystone.")
-        if node.get("unsupported"):
-            passive_reasons[node["id"]].append(
-                "PoB cannot model all modifiers of this allocated passive."
-            )
+        if refund_reasons := passive_refund_reasons(node):
+            passive_reasons[node["id"]].extend(refund_reasons)
     granted_slots: dict[str, set[str]] = defaultdict(set)
     for group in skills["groups"]:
         if not group["enabled"] or not group.get("source"):
@@ -91,6 +87,13 @@ def core_locks(
             reasons.extend(item.get("flaskApplicationRules", []))
         if slot.get("flaskActive") and item["type"] == "Tincture":
             reasons.append("Active tincture in the imported setup.")
+        threshold = assessments.get(slot["name"], {}).get("surrounded_minimum")
+        if threshold:
+            reasons.append(
+                "This build uses Surrounded. Replacing this item with its plain base "
+                f"raises the required enemy count from {threshold['equipped']} "
+                f"to {threshold['plain_base']}."
+            )
         if item["rarity"] in UNIQUE_RARITIES or item["rarity"] == "RARE":
             row = assessments[slot["name"]]
             if row["status"] in {"unsupported", "partial"}:
@@ -150,6 +153,8 @@ def detect_core_locks(engine: Engine) -> dict[str, Any]:
         slots,
         metric,
         metric == "FullDPS" and stats.get(metric, 0) > 0,
-        rarities=UNIQUE_RARITIES | {"RARE"},
+        core_candidates_only=True,
     )
-    return core_locks(engine, slots, engine.nodes(allocated=True), audited)
+    return core_locks(
+        engine, slots, engine.nodes(allocated=True, refund_metadata=True), audited
+    )

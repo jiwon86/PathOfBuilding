@@ -17,6 +17,7 @@ from copy import deepcopy
 from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from pob_ai.engine import Engine, blocking_warnings
+from pob_ai.games import POE1_PROFILE, GameProfile
 
 from ._basis import (
     combat_configuration,
@@ -105,6 +106,26 @@ class BuildSeed:
     name: str = "pob_ai build"
     bloodline: str | None = None
 
+    @classmethod
+    def from_gems(
+        cls,
+        class_name: str,
+        ascendancy: str,
+        level: int,
+        main: str,
+        auxiliary: Sequence[str],
+        profile: GameProfile,
+    ) -> BuildSeed:
+        """Group the main skill and auxiliary gems according to the game's socket rules."""
+        groups: list[dict[str, Any]] = [{"gems": [{"name": main}]}]
+        if profile.equipment_links_skills:
+            groups[0]["slot"] = "Body Armour"
+            if auxiliary:
+                groups.append({"gems": [{"name": name} for name in auxiliary]})
+        else:
+            groups.extend({"gems": [{"name": name}]} for name in auxiliary)
+        return cls(class_name, ascendancy, level, groups)
+
     def start(self, engine: Engine) -> None:
         """Replace the engine's build with an empty character set up as the seed says."""
         engine.new_build(self.name)
@@ -147,6 +168,35 @@ class BuildSearchOptions:
     def __post_init__(self) -> None:
         check_prices(self.prices, self.max_divines, self.max_item_divines)
 
+    def for_profile(self, profile: GameProfile) -> BuildSearchOptions:
+        """Resolve legacy preset slots against the game before a search pins or prices them."""
+        if profile.game == "poe1":
+            return self
+        gear_slots = self.gear.slots
+        pinned = self.pinned_flasks | self.tree.locked_sockets
+        if set(EQUIPMENT_SLOTS).difference(pinned).issubset(gear_slots):
+            gear_slots = tuple(s for s in gear_slots if s not in WICKERMAN_SLOTS)
+        flask_slots = self.flasks.slots
+        if (
+            flask_slots == tuple(s for s in FLASK_SLOTS if s not in self.pinned_flasks)
+            or flask_slots == FLASK_SLOTS
+        ):
+            flask_slots = tuple(
+                s
+                for s in (*profile.flask_slots, *profile.charm_slots)
+                if s not in self.pinned_flasks
+            )
+        return replace(
+            self,
+            gear=replace(self.gear, slots=gear_slots),
+            flasks=replace(self.flasks, slots=flask_slots),
+            tree=replace(
+                self.tree,
+                search_bloodline=self.tree.search_bloodline and profile.has_bloodline,
+            ),
+            clusters=self.clusters if profile.has_clusters else None,
+        )
+
     def with_power_search(
         self,
         level: int,
@@ -158,6 +208,7 @@ class BuildSearchOptions:
         skill_package: bool = True,
         clusters: bool = True,
         endgame: bool = False,
+        profile: GameProfile = POE1_PROFILE,
     ) -> BuildSearchOptions:
         """Enable character-level equipment crafting and standalone skill selection."""
 
@@ -178,7 +229,11 @@ class BuildSearchOptions:
             self.gear,
             slots=(
                 *EQUIPMENT_SLOTS,
-                *(s for s in WICKERMAN_SLOTS if s not in self.tree.locked_sockets),
+                *(
+                    s
+                    for s in profile.extra_equipment_slots
+                    if s not in self.tree.locked_sockets
+                ),
             )
             if self.gear.slots == EQUIPMENT_SLOTS
             else self.gear.slots,
@@ -225,7 +280,7 @@ class BuildSearchOptions:
             )
             if skill_package
             else None,
-        )
+        ).for_profile(profile)
 
 
 @dataclass(frozen=True)
@@ -279,7 +334,7 @@ def search_build(
     ``progress`` is told, a line at a time, how the item and tree searches are getting on and
     what every search of every round achieved (those lines carry ``->``).
     """
-    options = options or BuildSearchOptions()
+    options = (options or BuildSearchOptions()).for_profile(engine.profile)
     if options.prices is not None:
         market = AcquisitionBudget(
             engine,
@@ -477,6 +532,7 @@ def _search_round(
                 s["name"]
                 for s in engine.item_slots()
                 if s.get("flaskReplacementSupported")
+                or (s["kind"] == "charm" and s["active"])
             }
             available = tuple(slot for slot in available if slot in supported)
         flasks = fixed_points.run(
@@ -490,7 +546,7 @@ def _search_round(
             basis=scorer,
         )
         report(_line(number, "flasks", flasks.fitness_before, flasks.fitness))
-        if options.endgame:
+        if options.endgame and engine.profile.has_mageblood:
             package = search_mageblood(
                 engine,
                 goal,

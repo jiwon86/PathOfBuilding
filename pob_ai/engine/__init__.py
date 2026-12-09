@@ -11,7 +11,8 @@ This is the only package that knows the engine is Lua running in a worker proces
         print(engine.evaluate(["Life", "CombinedDPS"])["stats"])
 """
 
-from .client import Engine, default_repo_root
+from .build_input import decode_build
+from .client import Engine, default_poe2_repo_root, default_repo_root, resolve_repo_root
 from .errors import (
     EngineClosedError,
     EngineCommandError,
@@ -31,5 +32,8 @@ __all__ = [
     "EngineStartupError",
     "EngineTimeoutError",
     "blocking_warnings",
+    "decode_build",
+    "default_poe2_repo_root",
     "default_repo_root",
+    "resolve_repo_root",
 ]

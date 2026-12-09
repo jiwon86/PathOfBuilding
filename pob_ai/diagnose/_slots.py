@@ -34,6 +34,8 @@ def _requirements(stats: dict[str, Any]) -> dict[str, tuple[float, float]]:
             stats["ManaUnreserved"],
             max(0, stats.get("ManaCost", 0)),
         )
+    if "SpiritUnreserved" in stats:
+        pairs["SpiritUnreserved"] = (stats["SpiritUnreserved"], 0)
     return pairs
 
 
@@ -43,19 +45,34 @@ def slot_audit(
     metric: str,
     full_dps: bool,
     *,
-    rarities: set[str] | None = None,
+    core_candidates_only: bool = False,
 ) -> list[dict[str, Any]]:
     """A refused stand-in remains visible. Only comparable slots receive a contribution score."""
     rows: list[dict[str, Any]] = []
-    empty = set(empty_equipment_slots(slots))
+    empty = set(empty_equipment_slots(slots, game=engine.game))
+    uses_surrounded = (
+        engine.game == "poe2"
+        and engine.modifier_inputs(["uses:Surrounded"])["uses:Surrounded"]
+    )
+    threshold_stats = ("SurroundedMinimum",) if uses_surrounded else ()
+    requirements = (
+        (*_REQUIREMENTS, "SpiritUnreserved")
+        if engine.profile.has_spirit
+        else _REQUIREMENTS
+    )
     for slot in slots:
         if not slot["active"]:
             continue
         name, item = slot["name"], slot.get("item")
-        if rarities is not None and (not item or item["rarity"] not in rarities):
+        if core_candidates_only and (
+            not item
+            or (
+                not uses_surrounded and item["rarity"] not in UNIQUE_RARITIES | {"RARE"}
+            )
+        ):
             continue
         if not item:
-            if name in empty or slot["kind"] in {"flask", "jewel", "abyssal"}:
+            if name in empty or slot["kind"] in {"flask", "charm", "jewel", "abyssal"}:
                 rows.append({"slot": name, "kind": slot["kind"], "status": "empty"})
             continue
         row = {
@@ -77,7 +94,7 @@ def slot_audit(
         try:
             result = engine.what_if(
                 [{"item": {"slot": name, "craft": {"base": item["baseName"]}}}],
-                stats=(metric, "TotalEHP", *_REQUIREMENTS),
+                stats=(metric, "TotalEHP", *requirements, *threshold_stats),
                 full_dps=full_dps,
             )
         except EngineCommandError as error:
@@ -90,6 +107,11 @@ def slot_audit(
             row.update(status="unsupported", reason=error.message)
             continue
         base, changed = result["base"]["stats"], result["results"][0]["stats"]
+        if uses_surrounded and changed["SurroundedMinimum"] > base["SurroundedMinimum"]:
+            row["surrounded_minimum"] = {
+                "equipped": base["SurroundedMinimum"],
+                "plain_base": changed["SurroundedMinimum"],
+            }
         old = _requirements(base)
         broken = []
         for stat, (value, required) in _requirements(changed).items():

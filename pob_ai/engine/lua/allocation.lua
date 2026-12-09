@@ -40,10 +40,13 @@ end
 
 --- Everything that defines the spec's allocation, as plain values that M.apply can put back.
 function M.capture(spec)
-	local nodeIds = { }
+	local nodeIds, weaponSets = { }, { }
 	for nodeId, node in pairs(spec.allocNodes) do
 		if not passives.isStart(node) then
 			nodeIds[#nodeIds + 1] = nodeId
+			if node.allocMode and node.allocMode ~= 0 then
+				weaponSets[nodeId] = node.allocMode
+			end
 		end
 	end
 	local masterySelections = { }
@@ -55,6 +58,7 @@ function M.capture(spec)
 		ascendClassId = spec.curAscendClassId,
 		secondaryAscendClassId = spec.curSecondaryAscendClassId or 0,
 		nodeIds = nodeIds,
+		weaponSets = weaponSets,
 		masterySelections = masterySelections,
 	}
 end
@@ -70,7 +74,11 @@ function M.apply(spec, allocation)
 	-- PoB keeps the cluster jewel passives it restored after rebuilding a cluster and allocates them
 	-- again on every import, including the ones deallocated since. Here the list is the whole tree.
 	wipeTable(spec.allocExtendedNodes)
-	spec:ImportFromNodeList(nil, allocation.classId, allocation.ascendClassId, allocation.secondaryAscendClassId, allocation.nodeIds, overrides, allocation.masterySelections)
+	if spec.allocMode ~= nil then
+		spec:ImportFromNodeList(nil, allocation.classId, allocation.ascendClassId, allocation.secondaryAscendClassId, allocation.nodeIds, allocation.weaponSets, overrides, allocation.masterySelections)
+	else
+		spec:ImportFromNodeList(nil, allocation.classId, allocation.ascendClassId, allocation.secondaryAscendClassId, allocation.nodeIds, overrides, allocation.masterySelections)
+	end
 	-- Cluster jewel passives exist only while their socket is allocated.
 	spec:BuildClusterJewelGraphs()
 end

@@ -51,4 +51,10 @@ uses the selected gear budget for weapon pairs and amulet anoints. Added auxilia
 under `changes.auxiliary_skills.added` with their slot and level. `--no-skill-package` retains
 the original auxiliary skills. The CLI
 accepts XML or a share code, for example `python -m pob_ai.improve build.txt --scope surgical`.
+The CLI detects the game from the exported build. PoE2 improvements share one consumable-slot
+budget across flasks and charms and keep supports on the selected skill's own group.
+`recommend_variants` restores the same XML before each survival, balanced and damage search
+and restores the caller's build when it finishes or fails. Each result carries the actual
+retained code, configured-stat deltas, gem groups, augments, passive IDs, validation and cost.
+The optional progress callback receives the variant ID and message.
 Test with `python -m pytest pob_ai/tests/improve pob_ai/tests/search pob_ai/tests/agent -q`.

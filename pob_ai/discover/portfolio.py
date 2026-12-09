@@ -17,7 +17,7 @@ from pob_ai.search import (
     refund_to_budget,
 )
 from pob_ai.validate import (
-    HONEST_COMBAT_CONFIG,
+    honest_combat_config,
     Finding,
     describe,
     judge,
@@ -189,7 +189,9 @@ def _link(
         linked = engine.get_skills(applied_supports=True)
         if name in linked["appliedSupports"]:
             continue
-        index, slot = main_support_target(linked)
+        index, slot = main_support_target(
+            linked, equipment_links_skills=engine.profile.equipment_links_skills
+        )
         gems = [] if slot else linked["groups"][index - 1]["gems"]
         if any(g["name"] == name and g["enabled"] for g in gems):
             continue
@@ -250,6 +252,7 @@ def _pin_node(
 def _apply(
     engine: Engine, entry: PortfolioEntry, options: BuildSearchOptions, goal: Goal
 ) -> BuildSearchOptions:
+    options = options.for_profile(engine.profile)
     arch = entry.archetype
     idea = Idea(arch.name, arch.items, arch.skills)
     avoided = _avoided(options)
@@ -340,7 +343,14 @@ def _apply(
             }
         )
         if "tree" not in around.parts or not refund_to_budget(
-            engine, goal, protected, set(), points["used"], points["available"]
+            engine,
+            goal,
+            protected,
+            set(),
+            points["used"],
+            points["available"],
+            preserve_passive_utility=around.tree.preserve_passive_utility,
+            allow_unsupported=around.tree.allow_unsupported,
         ):
             raise DiscoverError("hypothesis exceeds the available passive points")
     if (
@@ -376,7 +386,7 @@ def _stage(
     # 가설별 체크박스가 점수를 부풀리지 않도록 같은 시드의 전투 설정으로 비교한다.
     original = {key: seed_values.get(key) for key in entry.archetype.config}
     config = original.copy()
-    for key, value in HONEST_COMBAT_CONFIG.items():
+    for key, value in honest_combat_config(engine.game).items():
         config[key] = seed_values.get(key, value)
     if any(
         r.skill_package and r.skill_package.sustained_full_dps is not None
@@ -432,7 +442,9 @@ def run_portfolio(
     search = (
         replace(options.search, honest=True)
         if options.search
-        else BuildSearchOptions(honest=True).with_power_search(seed["level"])
+        else BuildSearchOptions(honest=True).with_power_search(
+            seed["level"], profile=engine.profile
+        )
     )
     original = engine.save_xml()
     seed_values = engine.get_config()["values"]

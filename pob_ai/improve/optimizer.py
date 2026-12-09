@@ -7,6 +7,7 @@ from collections.abc import Callable, Collection
 from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any
 
+from pob_ai.diagnose import audit_build
 from pob_ai.engine import Engine, blocking_warnings
 from pob_ai.search import (
     JEWEL_KINDS,
@@ -90,23 +91,25 @@ def default_improve_goal(engine: Engine) -> Goal:
     return balanced_goal(offence=metric, maximum_hit_floors=floors)
 
 
-_ELEMENTAL_AVOIDANCE = tuple(
-    ailment + "AvoidChance"
-    for ailment in ("Ignite", "Chill", "Freeze", "Shock", "Scorch", "Brittle", "Sap")
-)
+def _elemental_avoidance(engine: Engine) -> tuple[str, ...]:
+    ailments: tuple[str, ...] = ("Ignite", "Chill", "Freeze", "Shock")
+    if engine.game == "poe1":
+        ailments += ("Scorch", "Brittle", "Sap")
+    return tuple(ailment + "AvoidChance" for ailment in ailments)
 
 
 def _full_elemental_avoidance(engine: Engine) -> bool:
     # 원소 상태이상 전체를 상시 회피하는지는 장비 이름과 무관하게 실제 효과로 판별한다.
     unticked = dict.fromkeys(temporary_flask_slots(engine.item_slots()), False)
+    avoidance = _elemental_avoidance(engine)
     checks = engine.what_if(
         [{"flasks": unticked}, {"flasks": unticked, "config": AFTER_BEING_HIT}],
-        stats=_ELEMENTAL_AVOIDANCE,
+        stats=avoidance,
     )
     return all(
         row["stats"][stat] >= 100
         for row in [checks["base"], *checks["results"]]
-        for stat in _ELEMENTAL_AVOIDANCE
+        for stat in avoidance
     )
 
 
@@ -212,7 +215,9 @@ class _Snapshot:
             if "item" in slot:
                 detail = engine.get_item(slot["name"])["item"]
                 items[slot["name"]] = {
-                    k: detail[k] for k in ("name", "raw", "variant") if k in detail
+                    k: detail[k]
+                    for k in ("name", "raw", "variant", "runes")
+                    if k in detail
                 }
         group, groups = main_group(engine)
         grants = []
@@ -384,6 +389,27 @@ class UpgradeResult:
         }
 
 
+@dataclass(frozen=True)
+class _StartingBuild:
+    goal: Goal
+    snapshot: _Snapshot
+    profile: dict[str, Any]
+    audit: dict[str, Any]
+
+    @classmethod
+    def read(cls, engine: Engine, *, preserve_core: bool) -> _StartingBuild:
+        goal = default_improve_goal(engine)
+        snapshot = _Snapshot.read(engine)
+        profile = _profile(engine)
+        audit = audit_build(
+            engine,
+            top_n=max(1, len(snapshot.nodes)),
+            include_core=preserve_core,
+            preserve_passive_utility=preserve_core,
+        )
+        return cls(goal, snapshot, profile, audit)
+
+
 def improve_build(
     engine: Engine,
     budget: UpgradeBudget | None = None,
@@ -400,12 +426,37 @@ def improve_build(
     exclusions or configured scoring; the budget controls rounds. Set links to override the
     imported main group's capacity.
     """
-    inferred = default_improve_goal(engine)
-    goal = goal or inferred
     budget = budget or UpgradeBudget()
-    options = options or BuildSearchOptions(honest=True).with_power_search(
-        engine.summary()["level"]
+    return _improve_loaded_build(
+        engine,
+        budget,
+        _StartingBuild.read(engine, preserve_core=budget.preserve_core),
+        goal,
+        options=options,
+        pinned_slots=pinned_slots,
+        links=links,
+        progress=progress,
     )
+
+
+def _improve_loaded_build(
+    engine: Engine,
+    budget: UpgradeBudget,
+    original: _StartingBuild,
+    goal: Goal | None = None,
+    *,
+    options: BuildSearchOptions | None = None,
+    pinned_slots: Collection[str] = (),
+    links: int | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> UpgradeResult:
+    goal = goal or original.goal
+    options = (
+        options
+        or BuildSearchOptions(honest=True).with_power_search(
+            engine.summary()["level"], profile=engine.profile
+        )
+    ).for_profile(engine.profile)
     preserve_avoidance = (
         options.endgame and budget.preserve_core and _full_elemental_avoidance(engine)
     )
@@ -421,17 +472,23 @@ def improve_build(
                 *goal.requirements,
                 *(
                     Requirement.from_spec({"stat": stat, "min": 100})
-                    for stat in _ELEMENTAL_AVOIDANCE
+                    for stat in _elemental_avoidance(engine)
                     if stat not in existing
                 ),
             ),
         )
     if links is None and options.supports.links != 6:
         links = options.supports.links
-    before = _Snapshot.read(engine)
-    profile = _profile(engine)
+    before = original.snapshot
+    profile = original.profile
     opts, plan = plan_search(
-        engine, budget, options, set(before.nodes), frozenset(pinned_slots), links
+        engine,
+        budget,
+        options,
+        set(before.nodes),
+        frozenset(pinned_slots),
+        links,
+        audit=original.audit,
     )
     if budget.prices is not None:
         opts = replace(

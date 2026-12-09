@@ -1,0 +1,9 @@
+starlette
+uvicorn
+httpx
+python-multipart
+
+# Read the installed Path of Building sprite tables and decode PoE2 texture arrays.
+lupa>=2
+Pillow>=11.2.1
+zstandard>=0.22

@@ -39,6 +39,18 @@ The modifier catalogue includes current group selections, numeric endpoints for 
 and incoming conversion rolls, and effects granted directly by an equipped keystone item.
 
 `Engine.change_gem` modifies one socket position using the same gem edit as a prediction.
+Use `decode_build(text)` to select an engine for an uploaded native XML file or compressed share code.
+`Engine.tree_layout()` reads native coordinates and links of the base tree. Cache it by game
+and tree version. With `include_dynamic=True` it reads the current spec with jewel subgraphs.
+`Engine.node_delta` previews a passive click with its actual path, dependent refunds,
+weapon-set and attribute choices. Ordinary nodes use the native what-if calculation.
+Changes to equipped jewel sockets, granted skills or an automatically scaled character
+use a separate build snapshot. The web server uses `prepare_node_delta` to release the
+session lock before acquiring that worker. Loading a build clears native calculation
+caches, including modifiers a previous PoE2 Time-Lost jewel applied in its radius.
+PoB2 keeps a granted skill in the first position of its native group. Its editable
+support sockets follow that position. For a new PoE2 active gem with no explicit level,
+the engine picks the highest engravable level allowed by the character's level.
 Other gem instances retain their imported options. Recalculation follows the selected socket
 group when PoB adds or removes a generated skill ahead of it. Item descriptions expose the
 ordinary gem socket count and largest link. Flask slots identify whether PoB can compare a
@@ -133,9 +145,9 @@ Found by testing on the latest tree; each has a test that fails without the hand
 - PoB marks shared support definitions when equipment grants those supports. The bridge clears
   the transient marks before each frame and each what-if case so earlier equipment cannot
   remove socketed supports from an item-granted skill in a later build.
-- The passive point budget (quest rewards by act, 8 ascendancy points) is local to
-  `buildMode:EstimatePlayerProgress`. `passives.lua` repeats the numbers; a test checks them against
-  the level PoB derives in automatic level mode.
+- The PoE1 passive point budget uses the quest schedule local to `buildMode:EstimatePlayerProgress`.
+  PoE2 exposes the schedule in `build.acts` and counts paired weapon-set allocations as one point.
+  Both planners use PoB's eight-point ascendancy limit. Campaign trial completion requires player input.
 - The cost warnings ("not enough Mana to use ...") are only computed for the real build, not in the
   what-if calculator. A what-if carries `ManaCost` and `ManaUnreserved` instead.
 - A new build already holds values for some thirty configuration options: their defaults.
@@ -161,12 +173,20 @@ Found by testing on the latest tree; each has a test that fails without the hand
   calculation can still suppress or redirect the effect (Toad's Price, Umbilicus Immortalis).
   Mageblood's "Magic Utility Flasks cannot be Used" is a line PoB does not model: a third flask
   ticked by hand counts in PoB, not in the game.
-- A what-if refuses every jewel that adds or rewrites passives, in the case or in the slot:
-  cluster jewels, timeless jewels, Intuitive Leap and Impossible Escape, and Blightcore jewels
-  (Putrid Seed), which add a subgraph once anointed (`itemspec.changesPassiveTree`).
+- A what-if refuses cluster, timeless, Blightcore and other jewels classified by
+  `itemspec.changesPassiveTree`. It also refuses a PoE2 From Nothing or Split Personality
+  removal that would leave a dependent passive incorrectly allocated in the comparison.
+  For those cases, measure the actual edit in `Engine.isolated_copy()`.
+- Jewel slots expose their socket `nodeId` and `allocated` flag. Read `grantedPassives` on
+  the equipped item for direct grants in the current calculation. `jewelRadius` (or
+  `jewelRadii` for multiple centres) gives native tree coordinates and whether the effect
+  is active. `allocatableNodeIds` in a radius are eligible for spending points.
+  Equip and unequip report new passive IDs in `allocatedNodeIds` and refunds in `deallocated`.
 - `Engine.isolated_copy()` opens a separate worker using the same PoB installation and loaded
   build. Discover uses it for reversible multi-step probes. `modifier_inputs(keys)` reads named
   player conditions, counters and stats from the main skill's native modifier database.
+  PoE2 `evaluate` and `what_if` expose `SurroundedMinimum` as the enemy count used by
+  CalcPerform, including its minimum of one. A comparison reads each case's modifier database.
 - The modifier catalogue attaches native numeric coefficients, life-reserving supports and
   the parsed granted keystone to the corresponding item variant. A jewel's converted keystone
   still requires an allocated socket and a reachable node in the actual radius.
@@ -176,6 +196,12 @@ Found by testing on the latest tree; each has a test that fails without the hand
   `uniques(choices=True)` exposes native variant groups and physical jewel properties.
   Unique specs support `variant_groups` by group and option ID, `foulborn` by original modifier
   ID, and `unique_roll` from zero to one. Mutations replace the matching selected modifiers.
+- Supply `unique_base` when a catalogue title has multiple bases. An equip or preview whose
+  catalogue default is a QoL test variant needs an explicit selection. To edit an imported
+  jewel, pass its equipped `raw` text and the selectors from `get_item`. Their count follows
+  the actual rolled lines when each option maps to one identifiable native modifier. Other
+  lines and corruption are preserved. A changed numeric option uses the old roll's relative
+  position in its native interval, or PoB's default when the old option had no numeric roll.
 - `Flask1MinUptime` and `Flask1AvgUptime` through slot 5 measure sustained boss-fight charges
   in percent. The minimum counts complete three-second and five-second charge cycles.
   Flask slots expose both numbers and `flaskSustained` for active or permanently applied flasks.

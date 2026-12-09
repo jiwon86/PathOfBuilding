@@ -1,0 +1,239 @@
+"""PoE2 검증기(validate.describe / judge / honest_combat_config) 통합 테스트."""
+
+from __future__ import annotations
+
+import pytest
+
+from pob_ai.engine import Engine, default_poe2_repo_root
+from pob_ai.validate import (
+    CAUTION,
+    ERROR,
+    describe,
+    honest_combat_config,
+    judge,
+)
+
+POB2_ROOT = default_poe2_repo_root()
+HAS_POB2 = (POB2_ROOT / "src" / "HeadlessWrapper.lua").is_file()
+
+
+def test_honest_combat_config_per_game() -> None:
+    """PoE1과 PoE2 정직 전투 설정 헬퍼가 독립된 dict를 반환한다."""
+    cfg1 = honest_combat_config("poe1")
+    cfg2 = honest_combat_config("poe2")
+    assert cfg1["DisableEHPGainOnBlock"] is True
+    assert cfg2["DisableEHPGainOnBlock"] is True
+    assert cfg2["conditionBeenHitRecently"] is True
+
+
+@pytest.mark.skipif(not HAS_POB2, reason="PoB2 checkout required")
+def test_defy_mana_exception_is_separate_from_nominal_upkeep() -> None:
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        engine.set_class("Ranger", "Deadeye")
+        engine.set_level(90)
+        engine.equip("Weapon 1", raw="Rarity: NORMAL\nDualstring Bow")
+        engine.set_skills(
+            [
+                {
+                    "gems": [
+                        {"name": "Lightning Arrow", "level": 20},
+                        {"name": "Defy II"},
+                    ]
+                },
+                {"gems": [{"name": "Freezing Salvo", "level": 20}]},
+            ]
+        )
+        engine.set_config(
+            {"conditionSurrounded": True}, custom_mods="98% reduced maximum Mana"
+        )
+        original = engine.save_xml()
+        profile = describe(engine)
+        findings = judge(profile)
+        assert engine.save_xml() == original
+
+        native_warning = (
+            "You do not have enough Mana to use: Lightning Arrow, Freezing Salvo"
+        )
+        assert native_warning in profile["warnings"]
+        assert profile["stats"]["ManaCost"] > profile["stats"]["ManaUnreserved"]
+        (conditional,) = [f for f in findings if f.rule == "conditional-mana-use"]
+        assert conditional.weight == CAUTION
+        assert "Defy II" in conditional.message
+        assert (
+            "Lightning Arrow" in conditional.message
+            and "Surrounded" in conditional.message
+        )
+        assert not any(
+            f.weight == ERROR and native_warning in f.message for f in findings
+        )
+        assert any(
+            f.rule == "pob-warning"
+            and "enough Mana to use: Freezing Salvo" in f.message
+            for f in findings
+        )
+        assert any(
+            "dexterity" in f.message.lower() and f.weight == ERROR for f in findings
+        )
+        (upkeep,) = [f for f in findings if f.rule == "upkeep" and "mana" in f.message]
+        assert "per second" in upkeep.message and "PoB" in upkeep.message
+
+        engine.set_config({"conditionSurrounded": False})
+        off = describe(engine)
+        assert profile["stats"]["CombinedDPS"] > off["stats"]["CombinedDPS"]
+        assert any(
+            f.weight == ERROR and native_warning in f.message for f in judge(off)
+        )
+        assert not any(f.rule == "conditional-mana-use" for f in judge(off))
+
+        engine.set_config({"conditionSurrounded": True}, custom_mods="")
+        affordable = judge(describe(engine))
+        assert not any(f.rule == "conditional-mana-use" for f in affordable)
+        assert any(
+            f.rule == "upkeep" and "mana" in f.message and "per second" in f.message
+            for f in affordable
+        )
+
+
+@pytest.mark.skipif(not HAS_POB2, reason="PoB2 checkout required")
+def test_defy_mana_exception_requires_applied_defy_ii() -> None:
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        engine.set_class("Ranger", "Deadeye")
+        engine.set_level(90)
+        engine.equip("Weapon 1", raw="Rarity: NORMAL\nDualstring Bow")
+        engine.set_config(
+            {"conditionSurrounded": True}, custom_mods="98% reduced maximum Mana"
+        )
+        for active, gem, enabled in (
+            ("Lightning Arrow", "Defy I", True),
+            ("Lightning Arrow", "Defy II", False),
+            ("Spark", "Defy II", True),
+        ):
+            engine.set_skills(
+                [
+                    {
+                        "gems": [
+                            {"name": active, "level": 20},
+                            {"name": gem, "enabled": enabled},
+                        ]
+                    }
+                ]
+            )
+            findings = judge(describe(engine))
+            assert not any(f.rule == "conditional-mana-use" for f in findings)
+            assert any(
+                f.weight == ERROR and f"enough Mana to use: {active}" in f.message
+                for f in findings
+            )
+
+
+@pytest.mark.skipif(not HAS_POB2, reason="PathOfBuilding-PoE2 체크아웃이 없습니다")
+def test_poe2_validate_rules_end_to_end() -> None:
+    """PoE2 스피릿 점유·Lineage 상한·gemFamily 충돌·양손무기 빈 슬롯·참 규칙을 실측 검증한다."""
+    with Engine(game="poe2", workers=1, startup_timeout=90.0) as e:
+        e.new_build("PoE2 Validate Test")
+        e.set_level(90)
+        e.set_class("Sorceress", "Stormweaver")
+        e.set_config(honest_combat_config("poe2"))
+
+        # 1. skills.get이 PoE2 native maxLineageCount / skillSlots 노출 확인
+        e.set_skills([{"gems": [{"name": "Spark", "level": 20, "quality": 20}]}])
+        sk = e.get_skills()
+        assert sk.get("maxLineageCount", 0) >= 1
+        assert sk.get("skillSlots", 0) >= 1
+
+        # 2. 같은 gemFamily 보조 젬 2개 장착 -> support-family CAUTION
+        all_gems = e.gems(types=True)
+        by_family: dict[str, list[str]] = {}
+        for g in all_gems:
+            if g.get("support") and g.get("gemFamily"):
+                for fam in g["gemFamily"]:
+                    by_family.setdefault(fam, []).append(g["name"])
+        dup_pair = next(names[:2] for names in by_family.values() if len(names) >= 2)
+        lineage_gem = next(g["name"] for g in all_gems if g.get("support") and g.get("isLineage"))
+
+        # 같은 스킬 그룹에 동일 계통 2개 + 두 스킬 그룹에 동일 Lineage 2회 장착
+        e.set_skills([
+            {
+                "gems": [
+                    {"name": "Spark", "level": 20, "quality": 20},
+                    {"name": dup_pair[0], "level": 1, "quality": 0},
+                    {"name": dup_pair[1], "level": 1, "quality": 0},
+                    {"name": lineage_gem, "level": 1, "quality": 0},
+                ]
+            },
+            {
+                "gems": [
+                    {"name": "Arc", "level": 20, "quality": 20},
+                    {"name": lineage_gem, "level": 1, "quality": 0},
+                ]
+            },
+        ])
+
+        # 양손 무기(Crossbow 또는 Staff) 착용 시 Weapon 2가 빈 슬롯으로 오탐되지 않는지 확인
+        w1_bases = e.item_bases("Weapon 1")
+        two_hand = next(
+            b["name"] for b in w1_bases if b["type"] in ("Staff", "Warstaff", "Crossbow")
+        )
+        e.equip("Weapon 1", craft={"base": two_hand, "itemLevel": 80})
+
+        charm_base = e.item_bases("Charm 1")[0]["name"]
+        e.equip("Charm 1", craft={"base": charm_base, "itemLevel": 80})
+
+        prof = describe(e)
+        assert prof["game"] == "poe2"
+        assert "Weapon 2" not in prof["emptySlots"]
+        # PoE2 Incursion Transcendent Limb 보조 슬롯(Arm 1/2, Leg 1/2)은 일반 누락 슬롯으로 오탐되면 안 됨
+        assert not ({"Arm 1", "Arm 2", "Leg 1", "Leg 2"} & set(prof["emptySlots"]))
+        assert prof.get("charms") and prof["charms"][0]["slot"] == "Charm 1"
+        assert prof.get("supportFamilyConflicts"), "동일 그룹 gemFamily 충돌이 기록되어야 합니다"
+        assert (prof.get("lineageLimits") or {}).get("exceeded"), "Lineage 상한 초과가 기록되어야 합니다"
+
+        findings = judge(prof)
+        rules_weights = {(f.rule, f.weight) for f in findings}
+        assert ("support-family", CAUTION) in rules_weights
+        assert ("lineage-limit", ERROR) in rules_weights
+        # PoB 원본 lineage 경고는 lineage-limit와 중복 제거되어야 함
+        assert not any(
+            f.rule == "pob-warning" and "lineage support gems" in f.message for f in findings
+        )
+
+        # 3. 불법 수동 장착 부여 스킬(fromItem/fromTree) 및 캐릭터 레벨 초과 젬 레벨 진단 검증
+        granted_only = next(
+            g["name"]
+            for g in all_gems
+            if not g.get("support") and (g.get("fromItem") or g.get("fromTree"))
+        )
+        e.set_level(35)
+        e.set_skills([
+            {"gems": [{"name": "Spark", "level": 20, "quality": 0}]},
+            {"gems": [{"name": granted_only, "level": 1, "quality": 0}]},
+        ])
+        prof_audit = describe(e)
+        f_audit = judge(prof_audit)
+        audit_rules = {(f.rule, f.weight) for f in f_audit}
+        assert ("granted-skill", ERROR) in audit_rules
+        assert ("gem-level", ERROR) in audit_rules
+
+        # 4. 스피릿 점유 초과 테스트 (정신력 점유 버프 여러 개 활성화 -> spirit ERROR)
+        e.set_level(90)
+        spirit_gems = [
+            g["name"]
+            for g in e.gems(types=True, requirements=True)
+            if not g.get("support")
+            and any((r.get("spiritReservationFlat") or 0) >= 30 for r in g.get("requirements", ()))
+        ]
+        if len(spirit_gems) >= 4:
+            e.set_skills(
+                [{"gems": [{"name": "Spark", "level": 20, "quality": 20}]}]
+                + [{"gems": [{"name": name, "level": 1, "quality": 0}]} for name in spirit_gems[:5]]
+            )
+            prof_sp = describe(e)
+            if prof_sp["stats"].get("SpiritUnreserved", 0) < 0:
+                f_sp = judge(prof_sp)
+                assert any(f.rule == "spirit" and f.weight == ERROR for f in f_sp)
+                assert not any(
+                    f.rule == "pob-warning" and "unreserved Spirit is negative" in f.message
+                    for f in f_sp
+                )

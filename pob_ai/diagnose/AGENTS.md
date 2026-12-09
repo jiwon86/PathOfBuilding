@@ -15,6 +15,8 @@ metric is used for both sides of every comparison. Gains and losses are fraction
 or an unbounded measurement has no percentage. Report physical maximum hit separately from total
 EHP. Mana sustain measures the change in mana per second left after regeneration, applicable
 leech and on-hit gain, and the selected skill's spend.
+PoE2 probes use the native critical hit and critical damage modifiers, Deflection and Spirit.
+The slot audit tracks native charm slots and whether a replacement leaves enough Spirit reserved.
 
 `_slots.py` compares each equipped item with its own base crafted without affixes. That base keeps
 its inherent properties. Report newly missed resistance caps, attribute requirements and the mana
@@ -26,6 +28,8 @@ including each source of on-kill explosions. Allocated passives with unmodelled 
 lock with those lines as evidence. It also protects uniques granting active skills or changing which flasks apply to whom, and those whose
 replacement costs at least 25% of modelled damage or EHP. The same comparison protects rares
 at a 35% loss. Active tinctures are recorded with their flask slot.
+If a PoE2 build references Surrounded, the same comparison also protects a slot whose replacement
+raises the required enemy count, including when the configuration forces Surrounded.
 
 `audit.py` tests each eligible branch with its dependents in a single batch, excluding starts and
 branches that touch a tree-changing socket or its dependents. Divide damage and EHP loss by the

@@ -94,6 +94,7 @@ def try_idea(
     """
     if not idea.items and not idea.skills:
         raise DiscoverError(f"the idea '{idea.name}' puts in no item and adds no skill")
+    options = options.for_profile(engine.profile)
     avoided = _avoided(options)
     _check_against(avoided, idea)
     around = _around(options, idea)

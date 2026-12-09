@@ -10,6 +10,15 @@ from .errors import LadderError
 from .poeninja import CharacterRef, PoeNinja, parse_character_url
 
 
+def _check_character_game(
+    character: CharacterRef, corpus: Corpus, engine: Engine
+) -> None:
+    if character.game != corpus.game or character.game != engine.game:
+        raise LadderError(
+            f"{character.game} character requires a matching corpus and engine"
+        )
+
+
 def keep_character(
     character: CharacterRef, code: str, corpus: Corpus, engine: Engine
 ) -> Character:
@@ -17,6 +26,7 @@ def keep_character(
 
     The engine is left holding the character.
     """
+    _check_character_game(character, corpus, engine)
     try:
         engine.import_code(code)
     except EngineCommandError as error:
@@ -34,6 +44,7 @@ def add_character(
     The engine is left holding the character.
     """
     character = parse_character_url(url)
+    _check_character_game(character, corpus, engine)
     code = (ninja or PoeNinja()).build_code(character)
     return keep_character(character, code, corpus, engine)
 
@@ -50,9 +61,10 @@ def described_characters(corpus: Corpus) -> list[Character]:
         for character in kept
     )
     if other:
+        game_option = f" --game {corpus.game}" if corpus.game != "poe1" else ""
         raise LadderError(
             f"{other} of the {len(kept)} characters in {corpus.directory} were described by "
-            "another version of pob_ai.validate; `python -m pob_ai.ladder --corpus "
+            f"another version of pob_ai.validate; `python -m pob_ai.ladder{game_option} --corpus "
             f'"{corpus.directory}" describe` describes them again'
         )
     return kept
@@ -63,6 +75,8 @@ def describe_again(corpus: Corpus, engine: Engine) -> int:
 
     Returns how many were read. The engine is left holding the last of them.
     """
+    if corpus.game != engine.game:
+        raise LadderError(f"{corpus.game} corpus requires a matching engine")
     kept = corpus.characters()
     for character in kept:
         engine.import_code(corpus.code(character.key))

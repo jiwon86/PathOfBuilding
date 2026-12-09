@@ -247,7 +247,15 @@ class _GearSearch:
                     break
             if paired:
                 self._weapon_pairs(starting_weapons)
-            if self.options.anoint and "Amulet" in self.options.slots:
+            if self.engine.profile.has_runes:
+                for slot in self.options.slots:
+                    if self.kinds[slot] == "equipment":
+                        self._runes(slot)
+            if (
+                self.engine.game == "poe1"
+                and self.options.anoint
+                and "Amulet" in self.options.slots
+            ):
                 anoint = search_anoint(
                     self.engine,
                     self.goal,
@@ -275,6 +283,52 @@ class _GearSearch:
 
     def _improves(self, fitness: float) -> bool:
         return fitness > self.fitness + abs(self.fitness) * _MIN_RELATIVE_GAIN
+
+    def _runes(self, slot: str) -> None:
+        """Compare legal augments on the actual worn item, preserving its mods and other sockets."""
+        item = self.engine.get_item(slot).get("item")
+        if not item or not item.get("runeSockets"):
+            return
+        pool = self.engine.runes(slot=slot)
+        current = list(item.get("runes", ()))
+        for index in range(item["runeSockets"]):
+            choices = []
+            for rune in pool["runes"]:
+                if rune["levelReq"] > self.level:
+                    continue
+                names = current.copy()
+                if index < len(names):
+                    if names[index] == rune["name"]:
+                        continue
+                    names[index] = rune["name"]
+                else:
+                    names.append(rune["name"])
+                if rune.get("limit") and names.count(rune["name"]) > rune["limit"]:
+                    continue
+                spec = {"raw": item["raw"], "runes": names}
+                if not self.options.market or self.options.market.item(
+                    slot, spec, item
+                ):
+                    choices.append((rune["name"], spec))
+            if not choices:
+                continue
+            outcomes = self.engine.what_if(
+                [{"item": {"slot": slot, **spec}} for _, spec in choices],
+                stats=self.goal.stats,
+                full_dps="FullDPS" in self.goal.stats,
+            )["results"]
+            candidates = [
+                _Candidate(name, spec, self.score(out["stats"]))
+                for (name, spec), out in zip(choices, outcomes, strict=True)
+            ]
+            for candidate in sorted(candidates, key=lambda c: (-c.fitness, c.name)):
+                if not self._improves(candidate.fitness):
+                    break
+                if self._commit(slot, candidate):
+                    current = candidate.item["runes"]
+                    break
+            if index >= len(current):
+                break
 
     def _missing_supports(self) -> list[str]:
         if not self.kept_supports:
@@ -350,7 +404,11 @@ class _GearSearch:
 
     def _around(self, slot: str) -> dict[str, Any]:
         """What every what-if for the slot also says: a flask only counts while it is in use."""
-        return {"flasks": {slot: True}} if self.kinds[slot] == "flask" else {}
+        return (
+            {"flasks": {slot: True}}
+            if self.kinds[slot] == "flask" and self.engine.game == "poe1"
+            else {}
+        )
 
     def _uniques(self, slot: str) -> list[_Candidate]:
         if not self.options.uniques:
@@ -367,6 +425,7 @@ class _GearSearch:
                     self.skipped,
                     physical=False,
                     variants=self.options.all_variants,
+                    market=self.options.market,
                 )
             )
             if market := self.options.market:
@@ -521,7 +580,10 @@ class _GearSearch:
 
     def _commit(self, slot: str, candidate: _Candidate) -> bool:
         before = self.engine.save_xml()
-        check_sockets = self.kinds[slot] == "equipment"
+        check_sockets = (
+            self.engine.profile.equipment_links_skills
+            and self.kinds[slot] == "equipment"
+        )
         missing = (
             socket_space(self.engine.item_slots(), self.groups)[1]
             if check_sockets
@@ -533,7 +595,7 @@ class _GearSearch:
                 self.engine.set_flask_active(slot, False)
         else:
             equipped = self.engine.equip(slot, **candidate.item)
-            if self.kinds[slot] == "flask":
+            if self.kinds[slot] == "flask" and self.engine.game == "poe1":
                 self.engine.set_flask_active(slot, True)
         evaluation = self.engine.evaluate(self.goal.stats)
         real = self.score(evaluation["stats"])
@@ -597,7 +659,11 @@ class _GearSearch:
         best_score = self.fitness
         best_pair: tuple[_Candidate, _Candidate | None] | None = None
         extra = starting + self._worn_weapons()
-        missing = socket_space(engine.item_slots(), self.groups)[1]
+        missing = (
+            socket_space(engine.item_slots(), self.groups)[1]
+            if engine.profile.equipment_links_skills
+            else 0
+        )
         protected = {
             s["name"]: s["item"]["id"]
             for s in engine.item_slots()
@@ -638,7 +704,11 @@ class _GearSearch:
                         and not introduced(self.warnings, actual["warnings"])
                         and not self._missing_supports()
                     ):
-                        if socket_space(engine.item_slots(), self.groups)[1] > missing:
+                        if (
+                            engine.profile.equipment_links_skills
+                            and socket_space(engine.item_slots(), self.groups)[1]
+                            > missing
+                        ):
                             continue
                         if protected and any(
                             not s["active"]
