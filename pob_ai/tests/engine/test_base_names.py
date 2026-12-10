@@ -5,7 +5,6 @@ PoB2 keys its bases by GGG's base type id and lets bases a user can pick share a
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -21,17 +20,8 @@ SHARED = "Two-Stone Ring"
 RESISTANCES = ["FireResist", "ColdResist", "LightningResist"]
 
 
-@pytest.fixture(scope="module")
-def poe2_engine() -> Iterator[Engine]:
-    if not HAS_POB2:
-        pytest.skip("the PathOfBuilding-PoE2 checkout is missing")
-    with Engine(game="poe2", workers=1) as engine:
-        yield engine
-
-
 @pytest.fixture
 def poe2(poe2_engine: Engine) -> Engine:
-    poe2_engine.new_build()
     return poe2_engine
 
 

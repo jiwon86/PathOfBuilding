@@ -113,7 +113,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () =>
-    requestJson<{ ok: boolean; games: { poe1: boolean; poe2: boolean } }>("/api/health"),
+    requestJson<{
+      ok: boolean;
+      games: { poe1: boolean; poe2: boolean };
+      versions?: { poe1?: string | null; poe2?: string | null };
+    }>("/api/health"),
 
   listSessions: () =>
     requestJson<{

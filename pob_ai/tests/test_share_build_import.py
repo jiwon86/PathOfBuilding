@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -21,24 +21,27 @@ _XML = "<PathOfBuilding><Build/><Notes>빌드 공유 예시</Notes></PathOfBuild
 
 
 @pytest.mark.parametrize("game", ["poe1", "poe2"])
-def test_native_code_and_web_import_round_trip(game: GameId) -> None:
+def test_native_code_and_web_import_round_trip(
+    game: GameId,
+    engine_for_game: Callable[[GameId], Engine],
+) -> None:
     if game == "poe2" and not server.has_poe2_checkout():
         pytest.skip("PoE2 checkout is unavailable")
     class_name = "Witch" if game == "poe1" else "Sorceress"
-    with Engine(game=game, workers=1) as engine:
-        engine.new_build("빌드 공유")
-        engine.set_class(class_name)
-        engine.set_level(58)
-        xml = engine.save_xml()
-        native = engine.export_code()
-        code = encode_build(xml)
-        for encoded in (native, code):
-            assert re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", encoded)
-            assert len(encoded) % 4 == 0
-            assert decode_build(encoded) == (game, xml)
-        engine.import_code(code)
-        assert engine.summary()["className"] == class_name
-        assert engine.summary()["level"] == 58
+    engine = engine_for_game(game)
+    engine.new_build("빌드 공유")
+    engine.set_class(class_name)
+    engine.set_level(58)
+    xml = engine.save_xml()
+    native = engine.export_code()
+    code = encode_build(xml)
+    for encoded in (native, code):
+        assert re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", encoded)
+        assert len(encoded) % 4 == 0
+        assert decode_build(encoded) == (game, xml)
+    engine.import_code(code)
+    assert engine.summary()["className"] == class_name
+    assert engine.summary()["level"] == 58
 
     with TestClient(create_app()) as client:
         for incoming in (

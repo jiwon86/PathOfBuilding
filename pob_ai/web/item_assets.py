@@ -21,6 +21,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from pob_ai.games import GameId
 
+from ._source_names import ascii_aliases
+
 DEFAULT_ITEM_ASSET_CACHE = Path(__file__).resolve().parents[1] / "out" / "item_assets"
 _REPOE = "https://repoe-fork.github.io/"
 _SOURCES = {"bases": "base_items.min.json", "uniques": "uniques.min.json"}
@@ -410,6 +412,8 @@ class ItemAssets:
                     _LOG.warning(
                         "Could not write the %s item artwork catalogue cache", game
                     )
+            if game == "poe2" and (bases := sources.get("bases")) is not None:
+                bases.icons.update(ascii_aliases(bases.icons))
             self._catalogues[game] = sources
             self._next_check[game] = time.monotonic() + min(ages)
             return sources
@@ -441,9 +445,6 @@ class ItemAssets:
         if bases is None:
             return None
         path = bases.icons.get(key)
-        if path is None and key == "legacy of mjolner":
-            # PoB spells the rune without the umlaut used by the artwork catalogue.
-            path = bases.icons.get("legacy of mjölner")
         if path is None or not path.startswith("Art/2DItems/Currency/"):
             return None
         return f"/api/item-assets/{game}/image/{_validate_path(path)}"

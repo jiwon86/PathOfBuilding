@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from pob_ai.engine import Engine, EngineCommandError, default_poe2_repo_root
+from pob_ai.engine import Engine, EngineCommandError
 
 
 def test_oil_recipes_and_real_allocations(witch: Engine) -> None:
@@ -31,55 +31,54 @@ def test_oil_recipes_and_real_allocations(witch: Engine) -> None:
     ]
 
 
-def test_poe2_instills_replace_an_enchant_without_removing_other_mods() -> None:
-    if not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file():
-        pytest.skip("requires a PoB2 checkout")
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        current, replacement = [
-            n["name"] for n in engine.anoints() if not n["unsupported"]
-        ][:2]
-        base = "Rarity: RARE\nTest Amulet\nAmber Amulet"
-        implicit, explicit = "+12 to Strength", "+50 to Intelligence"
-        raw = f"{base}\nImplicits: 1\n{implicit}\n{explicit}"
-        engine.equip("Amulet", raw=raw, anoint=current)
-        generated = engine.get_item("Amulet")["item"]
-        assert generated["anoints"] == [current]
-        assert f"{{enchant}}Allocates {current}" in generated["raw"]
+def test_poe2_instills_replace_an_enchant_without_removing_other_mods(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    current, replacement = [
+        n["name"] for n in engine.anoints() if not n["unsupported"]
+    ][:2]
+    base = "Rarity: RARE\nTest Amulet\nAmber Amulet"
+    implicit, explicit = "+12 to Strength", "+50 to Intelligence"
+    raw = f"{base}\nImplicits: 1\n{implicit}\n{explicit}"
+    engine.equip("Amulet", raw=raw, anoint=current)
+    generated = engine.get_item("Amulet")["item"]
+    assert generated["anoints"] == [current]
+    assert f"{{enchant}}Allocates {current}" in generated["raw"]
 
-        for old_line in (
-            f"Allocates {current} (enchant)",
-            f"{{crafted}}Allocates {current}",
-        ):
-            engine.equip(
-                "Amulet",
-                raw=f"{base}\nImplicits: 2\n{old_line}\n{implicit}\n{explicit}",
-            )
-            imported = engine.get_item("Amulet")["item"]
-            assert imported["anoints"] == [current]
-            for name in (replacement, current):
-                engine.equip("Amulet", raw=imported["raw"], anoint=name)
-                imported = engine.get_item("Amulet")["item"]
-                assert imported["anoints"] == [name]
-                assert imported["raw"].count("Allocates ") == 1
-                assert imported["implicits"] == [implicit]
-                assert imported["explicits"] == [explicit]
-
+    for old_line in (
+        f"Allocates {current} (enchant)",
+        f"{{crafted}}Allocates {current}",
+    ):
         engine.equip(
             "Amulet",
-            raw=(
-                f"{base}\nImplicits: 2\n{{crafted}}Allocates {current}\n{implicit}\n"
-                "Can have 1 additional Instilled Modifier"
-            ),
+            raw=f"{base}\nImplicits: 2\n{old_line}\n{implicit}\n{explicit}",
         )
-        legacy = engine.get_item("Amulet")["item"]
-        engine.equip("Amulet", raw=legacy["raw"], anoint=replacement)
-        engine.load_xml(engine.save_xml())
-        multi = engine.get_item("Amulet")["item"]
-        assert multi["anoints"] == [current, replacement]
-        assert multi["implicits"] == [implicit]
-        assert multi["raw"].count("{enchant}") == 2
-        assert not multi.get("anointable")
+        imported = engine.get_item("Amulet")["item"]
+        assert imported["anoints"] == [current]
+        for name in (replacement, current):
+            engine.equip("Amulet", raw=imported["raw"], anoint=name)
+            imported = engine.get_item("Amulet")["item"]
+            assert imported["anoints"] == [name]
+            assert imported["raw"].count("Allocates ") == 1
+            assert imported["implicits"] == [implicit]
+            assert imported["explicits"] == [explicit]
+
+    engine.equip(
+        "Amulet",
+        raw=(
+            f"{base}\nImplicits: 2\n{{crafted}}Allocates {current}\n{implicit}\n"
+            "Can have 1 additional Instilled Modifier"
+        ),
+    )
+    legacy = engine.get_item("Amulet")["item"]
+    engine.equip("Amulet", raw=legacy["raw"], anoint=replacement)
+    engine.load_xml(engine.save_xml())
+    multi = engine.get_item("Amulet")["item"]
+    assert multi["anoints"] == [current, replacement]
+    assert multi["implicits"] == [implicit]
+    assert multi["raw"].count("{enchant}") == 2
+    assert not multi.get("anointable")
 
 
 def test_bench_and_eldritch_preserve_native_lines_and_limits(witch: Engine) -> None:

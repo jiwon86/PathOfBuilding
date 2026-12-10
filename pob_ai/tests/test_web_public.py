@@ -129,11 +129,13 @@ def test_public_cache_and_dist_responses(tmp_path: Path, engine: Engine) -> None
     assets.mkdir(parents=True)
     index = "<!doctype html><title>PoB beta</title>"
     robots = "User-agent: *\nDisallow: /api/\n"
+    sitemap = '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>\n'
     image = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aQioAAAAASUVORK5CYII="
     )
     (dist / "index.html").write_text(index, encoding="utf-8")
     (dist / "robots.txt").write_bytes(robots.encode())
+    (dist / "sitemap.xml").write_bytes(sitemap.encode())
     (dist / "og-card.png").write_bytes(image)
     script = "window.ready = true;"
     (assets / "index-A1b2C3d4.js").write_text(script, encoding="utf-8")
@@ -147,6 +149,9 @@ def test_public_cache_and_dist_responses(tmp_path: Path, engine: Engine) -> None
             assert response.headers["Cache-Control"] == "no-store"
         response = client.get("/robots.txt")
         assert response.status_code == 200 and response.text == robots
+        response = client.get("/sitemap.xml")
+        assert response.status_code == 200 and response.text == sitemap
+        assert "xml" in response.headers["Content-Type"]
         response = client.get("/og-card.png")
         assert response.status_code == 200 and response.content == image
         assert response.headers["Content-Type"] == "image/png"

@@ -421,6 +421,28 @@ function getNodeRadiusMetrics(
     : { baseR: 36, frameMult: 52 / 36 };
 }
 
+// 실제 마우스(호버 가능 + 정밀 포인터) 환경인지 판별 — 모바일/태블릿/DevTools 모바일 에뮬레이션은 false
+function supportsFineMouseHover(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return true;
+  }
+  return window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+}
+
+// 하단 터치 인스펙트 카드 사용 여부 판별
+// PC 마우스(hover: hover & pointer: fine)에서는 창 너비가 좁아도 기존 데스크톱 클릭·플로팅 툴팁 동작 유지
+function shouldUseTouchInspectSheet(pointerType: string): boolean {
+  if (pointerType === "touch") return true;
+  if (pointerType === "mouse" || pointerType === "pen") {
+    return (
+      !supportsFineMouseHover() &&
+      typeof window !== "undefined" &&
+      window.innerWidth <= 860
+    );
+  }
+  return !supportsFineMouseHover();
+}
+
 export const PassiveTreeCanvas: React.FC<Props> = ({
   sessionId,
   deltaSignature = "",
@@ -511,8 +533,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         setHovered(null);
       }
     };
+    const onResize = () => {
+      // 데스크톱 마우스 환경에서 창을 넓히거나 전환하면 모바일 하단 고정 카드 자동 해제
+      if (supportsFineMouseHover() && window.innerWidth > 860) {
+        setMobilePinned(false);
+      }
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onResize);
+    };
   }, [mobilePinned]);
 
   useEffect(() => {
@@ -2194,12 +2226,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   };
 
   const handlePointerDown: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
-    if (e.pointerType === "mouse") {
-      if (e.button !== 0) return;
+    const isDesktopPointer =
+      e.pointerType === "mouse" || (e.pointerType === "pen" && supportsFineMouseHover());
+    if (isDesktopPointer) {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
       dragRef.current = { active: true, moved: false, lx: e.clientX, ly: e.clientY };
       return;
     }
-    // 터치/펜: 포인터 캡처로 부드러운 팬 · 2손가락 핀치 줌 지원
+    // 터치: 포인터 캡처로 부드러운 팬 · 2손가락 핀치 줌 지원
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -2216,7 +2250,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   };
 
   const handlePointerMove: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
-    if (e.pointerType === "mouse") {
+    const isDesktopPointer =
+      e.pointerType === "mouse" || (e.pointerType === "pen" && supportsFineMouseHover());
+    if (isDesktopPointer) {
       if (dragRef.current.active) {
         const dx = e.clientX - dragRef.current.lx;
         const dy = e.clientY - dragRef.current.ly;
@@ -2231,7 +2267,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         setRenderTick((t) => t + 1);
         return;
       }
-      if (hasOpenPopupsRef.current || mobilePinnedRef.current) return;
+      // 터치 후 다시 PC 마우스를 움직이면 하단 고정 인스펙트 모드를 풀고 기존 플로팅 호버로 복귀
+      if (mobilePinnedRef.current && supportsFineMouseHover()) {
+        setMobilePinned(false);
+      } else if (mobilePinnedRef.current) {
+        return;
+      }
+      if (hasOpenPopupsRef.current) return;
       const hit = findNearestNode(e.clientX, e.clientY, false);
       if (hit) {
         clearHideTimer();
@@ -2285,12 +2327,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   };
 
   const handlePointerUp: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
-    if (e.pointerType === "mouse") {
+    const isDesktopPointer =
+      e.pointerType === "mouse" || (e.pointerType === "pen" && supportsFineMouseHover());
+    if (isDesktopPointer) {
       const wasMoved = dragRef.current.moved;
       dragRef.current.active = false;
       if (!wasMoved && !busy) {
-        const isNarrow = typeof window !== "undefined" && window.innerWidth <= 860;
-        const hit = findNearestNode(e.clientX, e.clientY, isNarrow);
+        const useTouchSheet = shouldUseTouchInspectSheet(e.pointerType);
+        const hit = findNearestNode(e.clientX, e.clientY, useTouchSheet);
         if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
           setAttrPicker(null);
           if (mobilePinnedRef.current) {
@@ -2299,8 +2343,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           }
           return;
         }
-        // 좁은 모바일 뷰포트(에뮬레이션 포함)에서는 탭 인스펙트 카드 우선 표시
-        if (isNarrow) {
+        // 호버 불가 모바일 에뮬레이션 뷰포트에서만 탭 인스펙트 카드 사용; PC 마우스는 즉시 할당/해제 실행
+        if (useTouchSheet) {
           clearHideTimer();
           setAttrPicker(null);
           setMobilePinned(true);
@@ -2364,9 +2408,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
   };
 
+  const hasAttrPicker = Boolean(attrPicker);
   // 실제 툴팁 크기를 페인트 전에 측정하여 노드 옆(오른쪽 우선 -> 왼쪽 반전 -> 상하)에 겹침 없이 정렬
   useLayoutEffect(() => {
-    if (!hovered) {
+    if (!hovered || mobilePinned || hasAttrPicker) {
       setTooltipPos((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       return;
     }
@@ -2414,6 +2459,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     );
   }, [
     hovered,
+    mobilePinned,
+    hasAttrPicker,
     hoveredDelta,
     deltaLoading,
     renderTick,

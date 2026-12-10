@@ -54,6 +54,9 @@ class TreeSearchOptions:
     ``preserve_passive_utility`` keeps passives with protected native mechanics or
     measured utility lost on refund. This applies to automatic edits. An explicit
     exclusion still applies unless it conflicts with a lock.
+    No change of passives empties an item slot (PoB2 takes an off-hand weapon out once the passives
+    stop letting the build hold it there): the search leaves such changes alone, and an excluded
+    passive whose loss would empty one is an error.
     """
 
     horizon: int = 6
@@ -330,6 +333,24 @@ class _TreeSearch:
         self.engine.set_tree(snapshot.nodes, mastery_effects=snapshot.mastery_effects)
         self._take_out_unused_jewels()
 
+    def _undo_if_displaced(
+        self,
+        change: Mapping[str, Any],
+        before: _Snapshot | _WeaponSetSnapshot,
+    ) -> list[str]:
+        """Undo a change of passives that emptied item slots, and name them; nothing for one that
+        did not. What the build holds is not the tree search's to trade for passives."""
+        emptied = list(change["displaced"])
+        if emptied:
+            if not isinstance(before, _WeaponSetSnapshot):
+                # Only a saved build brings an item back; Path of Exile 1 passives empty no slot.
+                raise SearchError(
+                    f"a change of passives emptied {', '.join(emptied)}, which restoring the "
+                    "passive tree cannot undo"
+                )
+            self._restore(before)
+        return emptied
+
     def _take_out_unused_jewels(self) -> None:
         """Take the jewels this search put in out of sockets the build no longer allocates."""
         if not self.inserted:
@@ -361,13 +382,23 @@ class _TreeSearch:
                     f"passive {node['id']} ({node['name']}) is excluded, but locked passives are it "
                     f"or hang on it: {locked}"
                 )
+        if not held:
+            return
+        before = self._snapshot()
         gone: set[int] = set()
         for node in held:
             self.result.ruled_out.append((node["id"], node["name"]))
             if node["id"] in gone:
                 # Went along with another excluded passive it hung on.
                 continue
-            removed = self.engine.deallocate(node["id"])["deallocated"]
+            change = self.engine.deallocate(node["id"])
+            if emptied := self._undo_if_displaced(change, before):
+                raise SearchError(
+                    f"passive {node['id']} ({node['name']}) is excluded, but giving it back "
+                    f"empties {', '.join(emptied)}: take out what it lets the build hold there, "
+                    "or allow the passive"
+                )
+            removed = change["deallocated"]
             gone.update(removed)
             self.fitness = self._real_fitness()
             self.result.moves.append(
@@ -563,6 +594,9 @@ class _TreeSearch:
         change = self.engine.allocate(
             addition.node, mastery_effect=addition.mastery_effect
         )
+        if self._undo_if_displaced(change, before):
+            self.rejected.add(addition.key)
+            return
         if (self.locked | self._intrinsic_refund_locks).intersection(
             change["deallocated"]
         ):
@@ -631,7 +665,10 @@ class _TreeSearch:
             )
             mark = len(self.result.moves)
 
-            removed = self.engine.deallocate(branch["id"])["deallocated"]
+            change = self.engine.deallocate(branch["id"])
+            if self._undo_if_displaced(change, before):
+                continue
+            removed = change["deallocated"]
             self.fitness = self._real_fitness()
             self.result.moves.append(
                 TreeMove(
@@ -720,7 +757,11 @@ class _TreeSearch:
                 if self.options.preserve_passive_utility
                 else {}
             )
-            removed = self.engine.deallocate(branch["id"])["deallocated"]
+            change = self.engine.deallocate(branch["id"])
+            if self._undo_if_displaced(change, before):
+                self.locked.add(branch["id"])
+                continue
+            removed = change["deallocated"]
             measured = self.engine.evaluate(stats)
             real = self.goal.fitness(measured["stats"])
             if (
@@ -810,7 +851,10 @@ def refund_to_budget(
     preserve_passive_utility: bool = True,
     allow_unsupported: bool = False,
 ) -> bool:
-    """Refund the least costly removable branches until the real passive allocation fits."""
+    """Refund the least costly removable branches until the real passive allocation fits. A branch
+    whose refund would empty an item slot (PoB2's off hand without the passive that lets it hold
+    its weapon) is kept."""
+    kept: set[int] = set()
     while True:
         points = engine.summary()["points"]
         deficit = points["used"] - min(points["available"], available)
@@ -820,9 +864,9 @@ def refund_to_budget(
         if room < 1:
             return False
         nodes = engine.nodes(allocated=True, refund_metadata=preserve_passive_utility)
-        protected = locked
+        protected = locked | kept
         if preserve_passive_utility:
-            protected = locked | _intrinsic_refund_ids(
+            protected |= _intrinsic_refund_ids(
                 nodes, allow_unsupported=allow_unsupported
             )
         branches = [
@@ -846,4 +890,10 @@ def refund_to_budget(
                 pair[0]["id"],
             ),
         )
-        refunded.update(engine.deallocate(node["id"])["deallocated"])
+        saved = engine.save_xml()
+        change = engine.deallocate(node["id"])
+        if change["displaced"]:
+            engine.load_xml(saved, engine.summary()["name"])
+            kept.add(node["id"])
+            continue
+        refunded.update(change["deallocated"])

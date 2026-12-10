@@ -1,4 +1,4 @@
-"""Engine worker process: ``python -m pob_ai.engine.worker --repo-root <path>``.
+"""Engine worker process: ``python -m pob_ai.engine.worker --repo-root <path> --game <poe1|poe2>``.
 
 Protocol (UTF-8, one JSON document per line):
 
@@ -56,6 +56,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--repo-root", required=True, type=Path, help="Path of Building checkout to run"
     )
+    parser.add_argument(
+        "--game",
+        required=True,
+        choices=("poe1", "poe2"),
+        help="the game of the checkout, as pob_ai.games.detect_game_from_checkout tells it",
+    )
     arguments = parser.parse_args(argv)
 
     # LuaJIT raises every Lua error as a Windows structured exception and catches it itself. Python's
@@ -63,7 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if sys.platform == "win32":
         faulthandler.disable()
     protocol = _claim_protocol_stream()
-    host = EngineHost(arguments.repo_root)
+    host = EngineHost(arguments.repo_root, arguments.game)
     try:
         host.boot()
     except Exception as error:  # every start-up failure is reported to the client, then the worker exits

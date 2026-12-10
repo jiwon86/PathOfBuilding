@@ -5619,14 +5619,20 @@ table.cmp-table th {
    공식 장비 아트워크 · PoE 실루엣 · 인게임 호버 아이템 툴팁 규격
    ============================================================ */
 
-/* 페이퍼돌 슬롯 크기 확장 (아트워크 비율 확보) */
+/* 페이퍼돌 슬롯 크기 확장 (장갑·장화·투구·목걸이·반지 등 모든 부위 아트워크 비율 균형 확보) */
 .paperdoll-grid {
-  grid-template-rows: 92px 72px 86px 86px;
+  grid-template-columns: 1.12fr 0.78fr 1.24fr 0.78fr 1.12fr;
+  grid-template-rows: 118px 88px 88px 118px;
 }
 
 .doll-slot {
-  padding: 5px 6px;
-  gap: 2px;
+  padding: 4px 6px 5px;
+  gap: 1px;
+}
+
+.doll-slot .doll-slot-label {
+  font-size: 9px;
+  line-height: 1.15;
 }
 
 .doll-slot.is-corrupted {
@@ -5642,29 +5648,29 @@ table.cmp-table th {
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  padding: 2px 0;
+  padding: 1px 0;
 }
 
 .doll-art-img {
-  max-width: 92%;
+  width: 100%;
+  height: 100%;
+  max-width: 96%;
   max-height: 100%;
-  width: auto;
-  height: auto;
   object-fit: contain;
   filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.85));
   transition: transform 0.14s ease;
 }
 
 .doll-slot:hover .doll-art-img {
-  transform: scale(1.05);
+  transform: scale(1.04);
 }
 
 /* 실제 PoE1/PoE2 공식 장비 WebP를 어두운 브론즈 음각 워터마크로 표기하는 미착용 플레이스홀더 */
 .doll-silhouette {
-  max-width: 82%;
-  max-height: 92%;
-  width: auto;
-  height: auto;
+  width: 100%;
+  height: 100%;
+  max-width: 88%;
+  max-height: 94%;
   object-fit: contain;
   opacity: 0.42;
   filter: grayscale(1) sepia(0.32) brightness(0.46) contrast(1.18)
@@ -5692,7 +5698,7 @@ table.cmp-table th {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding-top: 2px;
+  padding-top: 1px;
 }
 
 .doll-slot.has-art .doll-slot-item {
@@ -5736,24 +5742,26 @@ table.cmp-table th {
 
 /* 플라스크 / 참 트레이 아트워크 */
 .tray-art-wrap {
-  height: 44px;
+  height: 60px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
 .tray-art-img {
-  max-height: 42px;
-  max-width: 90%;
+  width: 100%;
+  height: 100%;
+  max-height: 58px;
+  max-width: 94%;
   object-fit: contain;
   filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.85));
 }
 
 .tray-silhouette {
-  max-height: 38px;
-  max-width: 84%;
-  width: auto;
-  height: auto;
+  width: 100%;
+  height: 100%;
+  max-height: 52px;
+  max-width: 86%;
   object-fit: contain;
   opacity: 0.42;
   filter: grayscale(1) sepia(0.32) brightness(0.48) contrast(1.16);
@@ -5865,7 +5873,7 @@ table.cmp-table th {
 
 .poe-tt-art-pane {
   position: relative;
-  width: 116px;
+  width: 124px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -5930,13 +5938,14 @@ table.cmp-table th {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 96px;
-  min-height: 74px;
+  width: 102px;
+  min-height: 84px;
 }
 
 .poe-tt-art-img {
-  max-width: 94px;
-  max-height: 184px;
+  max-width: 100px;
+  max-height: 192px;
+  min-width: 56px;
   width: auto;
   height: auto;
   object-fit: contain;
@@ -8650,12 +8659,14 @@ table.cmp-table th {
 }
 
 .jewel-art-wrap {
-  height: 44px;
+  height: 52px;
 }
 
 .jewel-art-img {
-  max-height: 40px;
-  max-width: 40px;
+  width: 48px;
+  height: 48px;
+  max-height: 48px;
+  max-width: 48px;
   object-fit: contain;
   filter: drop-shadow(0 3px 8px rgba(0, 0, 0, 0.75));
 }
@@ -9651,16 +9662,32 @@ table.cmp-table th {
     inset 0 2px 5px rgba(0, 0, 0, 0.92),
     0 2px 8px rgba(0, 0, 0, 0.88);
   overflow: hidden;
+  transition: transform 0.12s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.poe2-rune-socket.is-hoverable {
+  pointer-events: auto;
+  cursor: help;
+}
+
+.poe2-rune-socket.is-hoverable:hover {
+  transform: scale(1.16);
+  border-color: #ffe39b;
+  box-shadow:
+    0 0 0 1.5px rgba(4, 3, 7, 0.96),
+    0 0 12px rgba(244, 206, 114, 0.82),
+    inset 0 0 8px rgba(250, 220, 140, 0.36);
+  z-index: 6;
 }
 
 .poe2-rune-overlay.is-tooltip .poe2-rune-socket {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
 }
 
 .poe2-rune-overlay.is-doll .poe2-rune-socket {
-  width: 21px;
-  height: 21px;
+  width: 23px;
+  height: 23px;
 }
 
 .poe2-rune-socket.is-filled {
@@ -9697,12 +9724,37 @@ table.cmp-table th {
   box-shadow: 0 0 6px rgba(232, 194, 102, 0.8);
 }
 
-/* 아이템 툴팁 본문 룬 아이콘 행 */
+/* 아이템 툴팁 본문 룬 아이콘 행 (호버 시 룬 상세 툴팁 연계) */
 .poe-tt-rune-row {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  transition: background 0.12s ease;
+}
+
+.poe-tt-rune-row.is-hoverable {
+  cursor: help;
+}
+
+.poe-tt-rune-row.is-hoverable:hover {
+  background: rgba(212, 174, 96, 0.16);
+}
+
+.poe-tt-rune-effects {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(182, 152, 92, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.poe-tt-rune-effect-line {
+  color: #a9ceff;
+  font-size: 12px;
 }
 
 .poe-tt-rune-mini-icon {
@@ -9720,6 +9772,167 @@ table.cmp-table th {
   font-size: 11px;
   color: #8f877b;
   margin-top: 2px;
+}
+
+/* =====================================================================
+   PoE 2 마우스 호버 플로팅 룬 / 소울코어 상세 툴팁 카드
+   ===================================================================== */
+.poe-rune-tooltip {
+  position: fixed;
+  z-index: 96;
+  width: max-content;
+  min-width: 236px;
+  max-width: min(332px, calc(100vw - 20px));
+  background: rgba(6, 6, 10, 0.98);
+  border: 1px solid rgba(204, 168, 96, 0.82);
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.92),
+    0 0 18px rgba(204, 168, 96, 0.16),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.9),
+    inset 0 0 0 2px rgba(214, 178, 108, 0.1);
+  color: #d6d0c4;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.45;
+  pointer-events: auto;
+  overflow: hidden;
+}
+
+.poe-rune-tt-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  text-align: left;
+  background: linear-gradient(180deg, rgba(64, 48, 24, 0.94) 0%, rgba(28, 21, 12, 0.96) 100%);
+  border-bottom: 1px solid rgba(176, 142, 78, 0.56);
+}
+
+.poe-rune-tt-head.is-empty {
+  background: linear-gradient(180deg, rgba(36, 34, 42, 0.94) 0%, rgba(18, 17, 22, 0.96) 100%);
+  border-bottom-color: rgba(118, 110, 96, 0.42);
+}
+
+.poe-rune-tt-orb {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 42% 35%, rgba(196, 152, 62, 0.34), #09080d 74%);
+  border: 1.5px solid rgba(235, 198, 114, 0.92);
+  box-shadow: 0 0 10px rgba(226, 184, 92, 0.42);
+}
+
+.poe-rune-tt-head.is-empty .poe-rune-tt-orb {
+  background: radial-gradient(circle at 42% 35%, #1d1a22, #07060a 78%);
+  border-color: rgba(140, 124, 92, 0.65);
+  box-shadow: none;
+}
+
+.poe-rune-tt-orb img {
+  width: 30px;
+  height: 30px;
+  object-fit: contain;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.95));
+}
+
+.poe-rune-tt-titles {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.poe-rune-tt-name {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f6dca0;
+  line-height: 1.25;
+}
+
+.poe-rune-tt-head.is-empty .poe-rune-tt-name {
+  color: #d6cfc2;
+}
+
+.poe-rune-tt-sub {
+  font-size: 10.5px;
+  color: #b7a687;
+  line-height: 1.25;
+}
+
+.poe-rune-tt-type {
+  display: inline-block;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 0 5px;
+  border-radius: 2px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #e4c684;
+  background: rgba(196, 152, 62, 0.18);
+  border: 1px solid rgba(196, 152, 62, 0.42);
+}
+
+.poe-rune-tt-body {
+  padding: 9px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.poe-rune-tt-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 10px;
+  font-size: 11px;
+  color: #9e9588;
+}
+
+.poe-rune-tt-meta strong {
+  color: #e2dac9;
+  font-weight: 600;
+}
+
+.poe-rune-tt-meta .is-short {
+  color: #f87171;
+}
+
+.poe-rune-tt-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0;
+}
+
+.poe-rune-tt-mod {
+  color: #9dc5ff;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.poe-rune-tt-limit {
+  font-size: 11px;
+  color: #e4ba70;
+}
+
+.poe-rune-tt-note {
+  font-size: 11px;
+  color: #948c7f;
+}
+
+.poe-rune-tt-loading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #a89f90;
 }
 
 /* =====================================================================
@@ -10136,4 +10349,50 @@ table.cmp-table th {
   color: var(--text-muted);
   line-height: 1.45;
   padding: 4px 2px;
+}
+
+/* =====================================================================
+   좌측 하단 원본 PoB 버전 표기 (은은한 회색 작은 글씨)
+   ===================================================================== */
+.index-pob-version {
+  position: fixed;
+  left: 16px;
+  bottom: 12px;
+  z-index: 3;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.2px;
+  color: #7c7770;
+  opacity: 0.82;
+  pointer-events: none;
+  user-select: none;
+}
+
+.sidebar-pob-version {
+  margin-top: auto;
+  padding: 10px 4px 2px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.2px;
+  color: #746f68;
+  opacity: 0.85;
+}
+
+.sidebar-rail-version {
+  margin-top: auto;
+  padding-bottom: 6px;
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  color: #746f68;
+  opacity: 0.82;
+  text-align: center;
+}
+
+@media (max-width: 860px) {
+  .index-pob-version {
+    position: static;
+    align-self: flex-start;
+    padding: 0 14px 4px;
+    font-size: 10.5px;
+  }
 }

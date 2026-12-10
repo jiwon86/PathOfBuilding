@@ -77,51 +77,52 @@ def test_passive_tooltip_can_describe_a_skill_without_a_gem(engine: Engine) -> N
     not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
     reason="requires a PoB2 checkout",
 )
-def test_poe2_tooltip_preserves_stat_sets_and_granted_skills() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Sorceress")
-        engine.set_level(90)
-        engine.set_skills(
-            [
-                {
-                    "gems": [
-                        {"name": "Spark", "level": 18, "quality": 20},
-                        {"name": "Considered Casting", "level": 1},
-                    ],
-                },
-            ]
-        )
-        engine.equip("Weapon 1", unique="Taryn's Shiver")
-        baseline = engine.save_xml()
-        groups = engine.get_skills(include_tooltips=True)["groups"]
-        active, linked = next(
-            group["gems"] for group in groups if not group.get("source")
-        )
-        assert active["isGem"] and linked["isGem"]
-        spark = active["tooltip"]
-        assert spark["name"] == "Spark" and spark["tier"] == 1
-        assert spark["effectiveLevel"] >= 18 and spark["effectiveQuality"] == 20
-        assert [row["label"] for row in spark["statSets"]] == ["Base", "Cold-Infused"]
-        assert any(
-            line["unsupported"] for row in spark["statSets"] for line in row["stats"]
-        )
-        assert spark["qualityStats"] and spark["properties"]["cost"].endswith(" Mana")
-        assert linked["tooltip"]["support"] and linked["tooltip"]["gemFamily"]
-        granted = next(group["gems"][0] for group in groups if group.get("source"))
-        assert granted["sourceSlot"] == "Weapon 1" and not granted["isGem"]
-        assert granted["tooltip"]["name"] == "Freezing Shards"
-        assert granted["tooltip"]["statSets"]
-
-        aura = engine.gem_tooltip("Arctic Armour")
-        assert aura["properties"]["reservation"].endswith(" Spirit")
-        totem = engine.gem_tooltip("Shockwave Totem")
-        assert totem["properties"]["weaponRequirements"]
-        assert totem["secondary"]["name"] == "Shockwave Slam"
-        assert [stat_set["label"] for stat_set in totem["secondary"]["statSets"]] == [
-            "Slam",
-            "Jagged Ground Eruption",
+def test_poe2_tooltip_preserves_stat_sets_and_granted_skills(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Sorceress")
+    engine.set_level(90)
+    engine.set_skills(
+        [
+            {
+                "gems": [
+                    {"name": "Spark", "level": 18, "quality": 20},
+                    {"name": "Considered Casting", "level": 1},
+                ],
+            },
         ]
-        assert engine.gem_tooltip("Summon Spectre")["name"] == "Summon Spectre"
-        assert engine.gem_tooltip("Pinnacle of Power")["level"] == 20
-        assert engine.save_xml() == baseline
+    )
+    engine.equip("Weapon 1", unique="Taryn's Shiver")
+    baseline = engine.save_xml()
+    groups = engine.get_skills(include_tooltips=True)["groups"]
+    active, linked = next(
+        group["gems"] for group in groups if not group.get("source")
+    )
+    assert active["isGem"] and linked["isGem"]
+    spark = active["tooltip"]
+    assert spark["name"] == "Spark" and spark["tier"] == 1
+    assert spark["effectiveLevel"] >= 18 and spark["effectiveQuality"] == 20
+    assert [row["label"] for row in spark["statSets"]] == ["Base", "Cold-Infused"]
+    assert any(
+        line["unsupported"] for row in spark["statSets"] for line in row["stats"]
+    )
+    assert spark["qualityStats"] and spark["properties"]["cost"].endswith(" Mana")
+    assert linked["tooltip"]["support"] and linked["tooltip"]["gemFamily"]
+    granted = next(group["gems"][0] for group in groups if group.get("source"))
+    assert granted["sourceSlot"] == "Weapon 1" and not granted["isGem"]
+    assert granted["tooltip"]["name"] == "Freezing Shards"
+    assert granted["tooltip"]["statSets"]
+
+    aura = engine.gem_tooltip("Arctic Armour")
+    assert aura["properties"]["reservation"].endswith(" Spirit")
+    totem = engine.gem_tooltip("Shockwave Totem")
+    assert totem["properties"]["weaponRequirements"]
+    assert totem["secondary"]["name"] == "Shockwave Slam"
+    assert [stat_set["label"] for stat_set in totem["secondary"]["statSets"]] == [
+        "Slam",
+        "Jagged Ground Eruption",
+    ]
+    assert engine.gem_tooltip("Summon Spectre")["name"] == "Summon Spectre"
+    assert engine.gem_tooltip("Pinnacle of Power")["level"] == 20
+    assert engine.save_xml() == baseline

@@ -12,9 +12,10 @@ import xml.etree.ElementTree as ET
 import pytest
 from starlette.testclient import TestClient
 
-from pob_ai.engine import Engine, default_poe2_repo_root
+from pob_ai.engine import Engine, default_poe2_repo_root, default_repo_root
 from pob_ai.validate import honest_combat_config
 from pob_ai.web import create_app
+from pob_ai.web import sessions as web_sessions
 from pob_ai.web.item_assets import ItemAssets
 from pob_ai.web.keywords import KeywordCatalog
 from pob_ai.web.localization import LocalizationCatalog
@@ -38,6 +39,28 @@ _ART_WEBP = bytes.fromhex(
 )
 _ART_PATH = "Art/2DItems/Test/"
 _GEM_ART_PATH = "Art/2DItems/Gems/Test/"
+
+
+@pytest.mark.skipif(not HAS_POE2, reason="requires the native PoE2 checkout")
+def test_catalogue_reloads_character_choices_after_an_installed_tree_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, item_artwork: ItemAssets
+) -> None:
+    versions = tmp_path / "src" / "GameVersions.lua"
+    versions.parent.mkdir()
+    native_versions = (default_poe2_repo_root() / "src" / versions.name).read_bytes()
+    versions.write_bytes(native_versions)
+    monkeypatch.setattr(web_sessions, "resolve_repo_root", lambda **_: tmp_path)
+    sessions = web_sessions.WebSessionManager(item_assets=item_artwork)
+    try:
+        initial = sessions.get_catalogue("poe2")["classes"]
+        assert sessions.cached_character_classes("poe2") == initial
+        versions.write_bytes(native_versions + b"\n-- staged upstream change\n")
+        assert sessions.cached_character_classes("poe2") is None
+        refreshed = sessions.get_catalogue("poe2")["classes"]
+        assert refreshed["classes"]
+        assert sessions.cached_character_classes("poe2") == refreshed
+    finally:
+        sessions.close_all()
 
 
 def test_game_keyword_dictionary_http_contract(tmp_path: Path) -> None:
@@ -283,6 +306,35 @@ def test_health_and_invalid_import() -> None:
         assert "error" in bad.json()
 
 
+def test_health_reports_installed_manifest_versions_without_starting_an_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POB2_REPO_ROOT", str(tmp_path))
+    version = ET.parse(default_repo_root() / "manifest.xml").find("Version")
+    assert version is not None
+
+    def no_engine(_game: str) -> Engine:
+        pytest.fail("Health must read manifests without starting a worker")
+
+    with TestClient(create_app(engine_factory=no_engine)) as client:
+
+        def versions() -> dict[str, str | None]:
+            response = client.get("/api/health")
+            response.raise_for_status()
+            return response.json()["versions"]
+
+        assert versions() == {"poe1": version.get("number"), "poe2": None}
+        manifest = tmp_path / "manifest.xml"
+        for number in ("0.24.0", "1.0.0"):
+            manifest.write_text(
+                f'<PoBVersion><Version number="{number}"/></PoBVersion>',
+                encoding="utf-8",
+            )
+            assert versions()["poe2"] == number
+        manifest.write_bytes(b'<PoBVersion><Version number="incomplete"/>')
+        assert versions()["poe2"] is None
+
+
 def test_node_delta_route_matches_allocate_and_cascading_refund(
     witch: Engine, item_artwork: ItemAssets
 ) -> None:
@@ -356,66 +408,64 @@ def test_node_delta_route_matches_allocate_and_cascading_refund(
 @pytest.mark.skipif(not HAS_POE2, reason="requires a PoB2 checkout")
 def test_surrounded_tooltip_reports_native_radius_movement_defences_and_accuracy(
     item_artwork: ItemAssets,
+    poe2_engine: Engine,
 ) -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Warrior", "Titan")
-        engine.set_level(90)
-        engine.set_config(
-            {"conditionSurrounded": True},
-            custom_mods="+200 to Evasion Rating\nGain Deflection Rating equal to 50% of Evasion Rating",
+    poe2_engine.set_class("Warrior", "Titan")
+    poe2_engine.set_level(90)
+    poe2_engine.set_config(
+        {"conditionSurrounded": True},
+        custom_mods="+200 to Evasion Rating\nGain Deflection Rating equal to 50% of Evasion Rating",
+    )
+    nodes = {n["name"]: n["id"] for n in poe2_engine.nodes(types=["Notable"])}
+    for name in ("Tactical Retreat", "Favourable Odds", "Frantic Fighter"):
+        poe2_engine.allocate(nodes[name])
+    presence = min(
+        (
+            n
+            for n in poe2_engine.nodes(allocated=False, paths=True)
+            if n.get("path") and n["stats"] == ["20% increased Presence Area of Effect"]
+        ),
+        key=lambda n: n["pathDist"],
+    )
+    cases = (
+        (nodes["Tactical Retreat"], {"EffectiveMovementSpeedMod": "pct"}),
+        (
+            nodes["Favourable Odds"],
+            {"DeflectionRating": "flat", "AilmentThreshold": "flat"},
+        ),
+        (
+            nodes["Frantic Fighter"],
+            {"HitChance": "pct", "MainHand.Accuracy": "flat"},
+        ),
+        (nodes["Paranoia"], {"SurroundedRadiusMetres": "metres"}),
+        (presence["id"], {"PresenceRadiusMetres": "metres"}),
+    )
+    xml = poe2_engine.save_xml()
+    with TestClient(create_app(item_assets=item_artwork)) as client:
+        response = client.post(
+            "/api/sessions/import", json={"game": "poe2", "xml": xml}
         )
-        nodes = {n["name"]: n["id"] for n in engine.nodes(types=["Notable"])}
-        for name in ("Tactical Retreat", "Favourable Odds", "Frantic Fighter"):
-            engine.allocate(nodes[name])
-        presence = min(
-            (
-                n
-                for n in engine.nodes(allocated=False, paths=True)
-                if n.get("path")
-                and n["stats"] == ["20% increased Presence Area of Effect"]
-            ),
-            key=lambda n: n["pathDist"],
-        )
-        cases = (
-            (nodes["Tactical Retreat"], {"EffectiveMovementSpeedMod": "pct"}),
-            (
-                nodes["Favourable Odds"],
-                {"DeflectionRating": "flat", "AilmentThreshold": "flat"},
-            ),
-            (
-                nodes["Frantic Fighter"],
-                {"HitChance": "pct", "MainHand.Accuracy": "flat"},
-            ),
-            (nodes["Paranoia"], {"SurroundedRadiusMetres": "metres"}),
-            (presence["id"], {"PresenceRadiusMetres": "metres"}),
-        )
-        xml = engine.save_xml()
-        with TestClient(create_app(item_assets=item_artwork)) as client:
-            response = client.post(
-                "/api/sessions/import", json={"game": "poe2", "xml": xml}
-            )
-            assert response.status_code == 201
-            route = f"/api/sessions/{response.json()['sessionId']}"
-            initial = client.get(route + "/export").json()["xml"]
-            for node_id, units in cases:
-                preview = client.get(
-                    route + "/tree/node-delta", params={"nodeId": node_id}
-                ).json()
-                rows = {r["key"]: r for r in preview["deltas"]}
-                before = engine.evaluate(list(units))["stats"]
-                if preview["action"] == "allocate":
-                    engine.allocate(node_id)
-                else:
-                    engine.deallocate(node_id)
-                after = engine.evaluate(list(units))["stats"]
-                for key, unit in units.items():
-                    scale = 100 if key == "EffectiveMovementSpeedMod" else 1
-                    assert rows[key]["unit"] == unit
-                    assert rows[key]["before"] == pytest.approx(before[key] * scale)
-                    assert rows[key]["after"] == pytest.approx(after[key] * scale)
-                engine.load_xml(xml)
-            assert client.get(route + "/export").json()["xml"] == initial
+        assert response.status_code == 201
+        route = f"/api/sessions/{response.json()['sessionId']}"
+        initial = client.get(route + "/export").json()["xml"]
+        for node_id, units in cases:
+            preview = client.get(
+                route + "/tree/node-delta", params={"nodeId": node_id}
+            ).json()
+            rows = {r["key"]: r for r in preview["deltas"]}
+            before = poe2_engine.evaluate(list(units))["stats"]
+            if preview["action"] == "allocate":
+                poe2_engine.allocate(node_id)
+            else:
+                poe2_engine.deallocate(node_id)
+            after = poe2_engine.evaluate(list(units))["stats"]
+            for key, unit in units.items():
+                scale = 100 if key == "EffectiveMovementSpeedMod" else 1
+                assert rows[key]["unit"] == unit
+                assert rows[key]["before"] == pytest.approx(before[key] * scale)
+                assert rows[key]["after"] == pytest.approx(after[key] * scale)
+            poe2_engine.load_xml(xml)
+        assert client.get(route + "/export").json()["xml"] == initial
 
 
 @pytest.mark.parametrize(
@@ -553,10 +603,9 @@ def test_workspace_catalogue_and_native_combat_presets(
 
 def test_config_editor_preserves_groups_and_reports_physical_line_numbers(
     item_artwork: ItemAssets,
+    engine: Engine,
 ) -> None:
-    with Engine(game="poe1", workers=1) as engine:
-        engine.new_build()
-        document = ET.fromstring(engine.save_xml())
+    document = ET.fromstring(engine.save_xml())
     config = document.find("Config")
     assert config is not None
     config.set("activeConfigSet", "2")
@@ -872,17 +921,16 @@ def test_unique_picker_uses_the_exact_native_base_and_preserves_failed_edits(
 @pytest.mark.skipif(not HAS_POE2, reason="PoE2 checkout required")
 def test_fixed_roll_jewel_and_native_grouped_item_edit_through_web(
     item_artwork: ItemAssets,
+    poe2_engine: Engine,
 ) -> None:
-    with Engine(game="poe2", workers=1) as e:
-        e.new_build()
-        socket = sockets(e, "none")[0]["id"]
-        slot = f"Jewel {socket}"
-        e.allocate(socket)
-        e.equip(
-            slot,
-            raw="Rarity: UNIQUE\nMegalomaniac\nDiamond\nItem Level: 81\nImplicits: 2\n{enchant}Allocates Ruin\n{enchant}Allocates Adaptable Assault\n+17 to maximum Life\nCorrupted",
-        )
-        xml = e.save_xml()
+    socket = sockets(poe2_engine, "none")[0]["id"]
+    slot = f"Jewel {socket}"
+    poe2_engine.allocate(socket)
+    poe2_engine.equip(
+        slot,
+        raw="Rarity: UNIQUE\nMegalomaniac\nDiamond\nItem Level: 81\nImplicits: 2\n{enchant}Allocates Ruin\n{enchant}Allocates Adaptable Assault\n+17 to maximum Life\nCorrupted",
+    )
+    xml = poe2_engine.save_xml()
     with TestClient(create_app(item_assets=item_artwork)) as client:
         initial = client.post("/api/sessions/import", json={"xml": xml}).json()
         route = f"/api/sessions/{initial['sessionId']}"
@@ -953,12 +1001,11 @@ def test_fixed_roll_jewel_and_native_grouped_item_edit_through_web(
 @pytest.mark.skipif(not HAS_POE2, reason="PoE2 checkout required")
 def test_web_equipment_changes_report_all_voices_socket_allocations(
     item_artwork: ItemAssets,
+    poe2_engine: Engine,
 ) -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        socket = sockets(engine, "none")[0]["id"]
-        engine.allocate(socket)
-        xml = engine.save_xml()
+    socket = sockets(poe2_engine, "none")[0]["id"]
+    poe2_engine.allocate(socket)
+    xml = poe2_engine.save_xml()
 
     with TestClient(create_app(item_assets=item_artwork)) as client:
         state = client.post("/api/sessions/import", json={"xml": xml}).json()

@@ -3,7 +3,8 @@
 An item is built for one slot of the build the engine holds: the affix that gains the most fitness
 is added until nothing more helps or the item is full. How good an item may be is not for the search
 to decide; :class:`RareQuality` states it. A flask takes one prefix and one suffix, as the engine's
-crafting makes it magic.
+crafting makes it magic. In Path of Exile 2 the item then takes runes the same way, one socket at a
+time, in as many rune sockets as Artificer's Orbs give its base in the game.
 
 Every what-if carries ``around``: what has to hold for an item in the slot to count at all, as a
 flask being in use or the path to a socket the build has not allocated.
@@ -11,11 +12,12 @@ flask being in use or the path to a socket the build has not allocated.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from pob_ai.engine import Engine
+from ._runes import rune_fillings
 from .budget import AcquisitionBudget
 
 from .goal import Goal, Stats
@@ -51,10 +53,17 @@ class RareQuality:
 
 @dataclass(frozen=True)
 class ComposedRare:
-    """A rare for a slot: the craft spec to equip it and the fitness the build would have with it."""
+    """A rare for a slot: the craft spec, the runes in its sockets (Path of Exile 2) and the
+    fitness the build would have with it."""
 
     craft: dict[str, Any]
     fitness: float
+    runes: tuple[str, ...] = ()
+
+    @property
+    def item(self) -> dict[str, Any]:
+        """The item spec that equips it."""
+        return _rare_item(self.craft, self.runes)
 
 
 def permanent_flask_crafts(
@@ -94,6 +103,14 @@ def permanent_flask_crafts(
                 }
             )
     return crafts
+
+
+def weapon_kind(row: Mapping[str, Any]) -> str | None:
+    """What an item is in the weapon slots, so that weapon pairs compare the leading few of each
+    kind: its weapon form ("one-hand", "two-hand", "bow", "wand", "shield", "quiver"), or else its
+    item type. PoE2's caster staves, wands and sceptres and its foci have no weapon form, as they
+    are not weapons, but a pair can hold them all the same."""
+    return row.get("weaponForm") or row.get("type")
 
 
 def best_bases(
@@ -137,10 +154,10 @@ def best_bases(
         seen: set[str] = set()
         leaders = []
         for base, _ in ranked:
-            form = entries[base].get("weaponForm")
-            if form and form not in seen:
+            kind = weapon_kind(entries[base])
+            if kind and kind not in seen:
                 leaders.append(base)
-                seen.add(form)
+                seen.add(kind)
     else:
         leaders = [base for base, _ in ranked[:count]]
     if scaling_bases:
@@ -162,10 +179,11 @@ def compose_rare(
     around: Mapping[str, Any] | None = None,
     *,
     score: Callable[[Stats], float] | None = None,
+    market: AcquisitionBudget | None = None,
 ) -> ComposedRare:
     """The item of that base which serves the goal best in the slot, built affix by affix."""
     return compose_rares(
-        engine, goal, slot, [base], level, quality, around, score=score
+        engine, goal, slot, [base], level, quality, around, score=score, market=market
     )[0]
 
 
@@ -179,29 +197,45 @@ def compose_rares(
     around: Mapping[str, Any] | None = None,
     *,
     score: Callable[[Stats], float] | None = None,
+    market: AcquisitionBudget | None = None,
 ) -> list[ComposedRare]:
-    """각 베이스의 독립적인 그리디 탐색에서 같은 단계의 후보를 함께 계산한다."""
+    """각 베이스의 독립적인 그리디 탐색에서 같은 단계의 후보를 함께 계산한다.
+
+    In Path of Exile 2 each rare then takes runes; ``market`` keeps those to the runes the budget
+    admits.
+    """
     if not bases:
         return []
     if engine.game == "poe2" and (quality.bench or quality.eldritch):
         quality = replace(quality, bench=False, eldritch=False)
     if not engine.accelerated and len(bases) > 1:
         return [
-            compose_rare(engine, goal, slot, base, level, quality, around, score=score)
+            compose_rare(
+                engine,
+                goal,
+                slot,
+                base,
+                level,
+                quality,
+                around,
+                score=score,
+                market=market,
+            )
             for base in bases
         ]
 
     evaluate_score = score or goal.fitness
 
-    def fitnesses(crafts: list[dict[str, Any]]) -> list[float]:
-        if not crafts:
+    def measure(cases: list[dict[str, Any]]) -> list[float]:
+        if not cases:
             return []
         answer = engine.what_if(
-            [_case(slot, c, around) for c in crafts],
-            stats=goal.stats,
-            full_dps="FullDPS" in goal.stats,
+            cases, stats=goal.stats, full_dps="FullDPS" in goal.stats
         )
         return [evaluate_score(r["stats"]) for r in answer["results"]]
+
+    def fitnesses(crafts: list[dict[str, Any]]) -> list[float]:
+        return measure([_case(slot, c, around) for c in crafts])
 
     crafts: list[dict[str, Any]] = [
         {"base": b, "prefixes": [], "suffixes": []} for b in bases
@@ -241,14 +275,74 @@ def compose_rares(
             crafts[i], scores[i] = group[best], gained
             next_active.append(i)
         active = next_active
-    return [ComposedRare(c, s) for c, s in zip(crafts, scores, strict=True)]
+    runes = _fill_rune_sockets(
+        engine, slot, crafts, scores, level, around, measure, market
+    )
+    return [
+        ComposedRare(c, s, tuple(r))
+        for c, s, r in zip(crafts, scores, runes, strict=True)
+    ]
+
+
+def _fill_rune_sockets(
+    engine: Engine,
+    slot: str,
+    crafts: list[dict[str, Any]],
+    scores: list[float],
+    level: int,
+    around: Mapping[str, Any] | None,
+    measure: Callable[[list[dict[str, Any]]], list[float]],
+    market: AcquisitionBudget | None,
+) -> list[list[str]]:
+    """The runes for each craft, put in one socket at a time while a rune still gains fitness; the
+    craft gets a socket for each. A base takes as many as Artificer's Orbs give it in the game
+    (``runeSockets``), not the further ones only corruption adds. ``scores`` becomes the fitness
+    with the runes."""
+    runes: list[list[str]] = [[] for _ in crafts]
+    if not engine.profile.has_runes:
+        return runes
+    sockets = {b["name"]: b.get("runeSockets") or 0 for b in engine.item_bases(slot)}
+    active = [i for i, craft in enumerate(crafts) if sockets[craft["base"]]]
+    pools = {i: engine.runes(craft=crafts[i]) for i in active}
+    while active:
+        cases, fillings = [], []
+        for i in active:
+            for _, names in rune_fillings(pools[i], runes[i], len(runes[i]), level):
+                if market and not market.item(slot, _rare_item(crafts[i], names)):
+                    continue
+                cases.append(_case(slot, crafts[i], around, names))
+                fillings.append((i, names))
+        best: dict[int, tuple[float, list[str]]] = {}
+        for (i, names), value in zip(fillings, measure(cases), strict=True):
+            if i not in best or value > best[i][0]:
+                best[i] = (value, names)
+        next_active = []
+        for i in active:
+            if i not in best:
+                continue
+            gained, names = best[i]
+            if gained <= scores[i] + abs(scores[i]) * _MIN_RELATIVE_GAIN:
+                continue
+            scores[i], runes[i] = gained, names
+            if len(names) < sockets[crafts[i]["base"]]:
+                next_active.append(i)
+        active = next_active
+    return runes
+
+
+def _rare_item(craft: dict[str, Any], runes: Sequence[str]) -> dict[str, Any]:
+    """The item spec of a craft with runes: each rune brings its own socket."""
+    return {"craft": craft, "runes": list(runes)} if runes else {"craft": craft}
 
 
 def _case(
-    slot: str, craft: dict[str, Any], around: Mapping[str, Any] | None
+    slot: str,
+    craft: dict[str, Any],
+    around: Mapping[str, Any] | None,
+    runes: Sequence[str] = (),
 ) -> dict[str, Any]:
     """A what-if case with the item in the slot and what has to hold for it to count."""
-    return {**(around or {}), "item": {"slot": slot, "craft": craft}}
+    return {**(around or {}), "item": {"slot": slot, **_rare_item(craft, runes)}}
 
 
 def _additions(

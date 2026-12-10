@@ -3,7 +3,7 @@ local support = require("pob_ai.support")
 local gems = require("pob_ai.gems")
 
 local M = { }
-local isPoE2 = tostring(liveTargetVersion or ""):match("^0_") ~= nil
+local isPoE2 = support.isPoE2
 local catalogue
 
 local function socketedEffect(instance)
@@ -62,7 +62,7 @@ local function supportCatalogue()
 		catalogue = { }
 		for _, gemData in pairs(data.gems) do
 			local effect = gemData.grantedEffect
-			if effect.support and not effect.hideFromGemList then
+			if effect.support and gems.offered(gemData) then
 				local metadata = gems.describe(gemData, false, false)
 				catalogue[#catalogue + 1] = { effect = effect, metadata = {
 					name = metadata.name,

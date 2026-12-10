@@ -16,7 +16,7 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
+import { TabDetailSurface, useCompactTooltipSheet } from "./TabDetailSurface";
 import type { GameId, GameKeywordsPack, KeywordEntry } from "../types";
 
 interface AnchorRect {
@@ -324,7 +324,7 @@ const KeywordPopupCard: React.FC<{
   onCloseFrom: (depth: number) => void;
 }> = ({ item, depth, entry, index, activeChildId, onOpenChild, onCloseFrom }) => {
   const { isKo } = useI18n();
-  const compact = useCompactWorkspace();
+  const compact = useCompactTooltipSheet();
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{
     left: number;
@@ -520,7 +520,7 @@ const KeywordPopupCard: React.FC<{
 };
 
 export const PoeKeywordProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const compact = useCompactWorkspace();
+  const compact = useCompactTooltipSheet();
   const [pack, setPack] = useState<GameKeywordsPack | null>(null);
   const [stack, setStack] = useState<PopupStackItem[]>([]);
   const fetchedRef = useRef<Set<GameId>>(new Set());

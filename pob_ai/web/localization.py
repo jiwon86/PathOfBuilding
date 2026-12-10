@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from typing import Any
 
 from pob_ai.games import GameId
 
+from ._source_names import ascii_aliases
 from .localization_io import (
     DEFAULT_I18N_CACHE,
     fetch_json as _fetch_json,
@@ -26,6 +28,39 @@ _MAP_FIELDS = ("nodesById", "nodeNames", "classes", "gems", "items", "exactStats
 
 class LocalizationUnavailableError(RuntimeError):
     """A Korean dictionary could not be refreshed or published."""
+
+
+def character_names(data: dict[str, Any]) -> dict[str, str]:
+    """Combine character labels with bloodlines published as passive nodes."""
+    names = {
+        name: value
+        for name, value in data.get("nodeNames", {}).items()
+        if name.endswith(" Bloodline") and isinstance(value, str) and value.strip()
+    }
+    names.update(
+        (name, value)
+        for name, value in data.get("classes", {}).items()
+        if isinstance(value, str) and value.strip()
+    )
+    return names
+
+
+def _add_native_names(data: dict[str, Any]) -> None:
+    """Index published PoE2 labels under the spellings used by the engine."""
+    if data["game"] != "poe2":
+        return
+    for field in ("gems", "items"):
+        data[field].update(ascii_aliases(data[field]))
+
+    # Some skill names only appear in paired grant lines. Both prefixes
+    # must identify a single named skill in the two source languages.
+    for en, ko in data["exactStats"].items():
+        if not en.startswith("Grants Skill: ") or not isinstance(ko, str):
+            continue
+        name = re.fullmatch(r"Grants Skill: ([^#{}\r\n]+)", en)
+        label = re.fullmatch(r"스킬 부여: ([^#{}\r\n]+)", ko)
+        if name and label and re.search("[가-힣]", label[1]):
+            data["gems"].setdefault(name[1], label[1])
 
 
 def _dictionary(
@@ -71,6 +106,7 @@ def _read_localization_snapshot(path: Path, game: GameId) -> dict[str, Any] | No
         or any(not isinstance(data.get(field), dict) for field in _MAP_FIELDS)
     ):
         return None
+    _add_native_names(data)
     return cached
 
 
@@ -139,6 +175,7 @@ class LocalizationCatalog:
                 raise LocalizationUnavailableError(
                     "한국어 사전 캐시를 저장할 수 없습니다"
                 ) from exc
+            _add_native_names(data)
             return data
 
     def read_cached_snapshot(self, game: GameId) -> dict[str, Any]:
@@ -175,16 +212,7 @@ class LocalizationCatalog:
                 raise LocalizationUnavailableError(
                     "로컬 한국어 캐릭터 이름을 읽을 수 없습니다"
                 ) from exc
-        names = {
-            name: value
-            for name, value in (data or {}).get("nodeNames", {}).items()
-            if name.endswith(" Bloodline") and isinstance(value, str) and value.strip()
-        }
-        names.update(
-            (name, value)
-            for name, value in (data or {}).get("classes", {}).items()
-            if isinstance(value, str) and value.strip()
-        )
+        names = character_names(data or {})
         self._class_names[game] = (fingerprint, stamp, names)
         return dict(names)
 

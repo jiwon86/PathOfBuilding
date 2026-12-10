@@ -143,27 +143,27 @@ def get_profile(game: GameId) -> GameProfile:
 
 
 def detect_game_from_info(info: Mapping[str, Any]) -> GameId:
-    """엔진의 `engine.info` 응답에서 PoE1/PoE2를 판별한다."""
-    explicit = info.get("game")
-    if explicit in ("poe1", "poe2"):
-        return explicit
-    live = str(info.get("liveTargetVersion") or "")
-    if live.startswith("0_"):
-        return "poe2"
-    return "poe1"
+    """엔진의 `engine.info` 응답이 보고하는 게임. 게임을 보고하지 않는 응답은 거절한다."""
+    game = info.get("game")
+    if game not in ("poe1", "poe2"):
+        raise ValueError(
+            f"engine.info does not report the game (poe1 or poe2): {game!r}"
+        )
+    return game
 
 
 def detect_game_from_checkout(repo_root: Path) -> GameId:
-    """체크아웃 디렉터리의 manifest.xml 또는 GameVersions.lua에서 게임을 판별한다."""
-    root = Path(repo_root)
-    manifest = root / "manifest.xml"
-    if manifest.is_file():
-        head = manifest.read_text(encoding="utf-8", errors="ignore")[:1024]
-        if "PathOfBuilding-PoE2" in head:
-            return "poe2"
-    versions = root / "src" / "GameVersions.lua"
-    if versions.is_file():
-        text = versions.read_text(encoding="utf-8", errors="ignore")
-        if 'liveTargetVersion = "0_' in text:
-            return "poe2"
-    return "poe1"
+    """PoB 체크아웃의 게임. 빌드 모듈이 빌드를 ``PathOfBuilding2``로 저장하면 PoE2다.
+
+    PoB2의 ``src/Modules/Build.lua``는 빌드 문서의 루트 요소를 그 이름으로 쓰고 PoB1은 그 이름을 쓰지
+    않는다. 버전 문자열로는 판별하지 않는다: PoE2 1.0부터 PoE2의 버전은 0.x가 아니다. manifest.xml도
+    쓰지 않는다: 배포본에 없을 수 있다. 빌드 모듈이 없으면 PoB 체크아웃이 아니므로 거절한다.
+    """
+    build_module = Path(repo_root) / "src" / "Modules" / "Build.lua"
+    try:
+        source = build_module.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"{repo_root} is not a Path of Building checkout (missing src/Modules/Build.lua)"
+        ) from exc
+    return "poe2" if '"PathOfBuilding2"' in source else "poe1"

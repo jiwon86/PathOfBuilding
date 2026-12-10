@@ -227,7 +227,7 @@ end
 --- and the display text of transformed nodes, so the dynamic layout belongs to this build.
 commands["tree.layout"] = function(params)
 	local spec = support.requireBuild().spec
-	local poe2 = tostring(liveTargetVersion):match("^0_") ~= nil
+	local poe2 = support.isPoE2
 	local dynamic = support.optional(params, "includeDynamic", "boolean", false)
 	local source = dynamic and spec.nodes or spec.tree.nodes
 	local nodes, byId = support.array(), { }

@@ -31,7 +31,7 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
 
 - Use the public APIs of `pob_ai.engine` and `pob_ai.validate`. New PoB measurements belong
   in the engine bridge. Validation owns the post-hit settings and temporary-flask selection.
-- PoE2 search reads the game profile and native skill-slot, Lineage and Spirit limits. Ordinary supports can recur across skills. A single skill can use five supports and each support family once. Gear search compares augments in the item's actual open sockets. PoB's editor socket cap also includes exceptional items.
+- PoE2 search reads the game profile and native skill-slot, Lineage and Spirit limits. Ordinary supports can recur across skills. A single skill can use five supports and each support family once. Gear search compares augments in the item's actual open sockets. PoB's editor socket cap also includes exceptional items. A composed rare takes runes one socket at a time while one still gains, and is scored and compared with them, in at most the sockets Artificer's Orbs give its base in the game (`Engine.item_bases` `runeSockets`: two on body armour and two-handed items, one on the others), never the further ones only corruption adds; under a budget only runes it admits.
 - PoE2 auxiliary gem candidates must be engravable at the character's level. Item and passive grants come from their native source groups, which can have their own paid support gems.
 - The goal supplies the objective and the requirement penalty. Every candidate, including
   crafted bases and affixes, uses the same score as the verification after actually equipping it.
@@ -180,8 +180,18 @@ holding a build and a `Goal`, changes the build in the engine, and returns what 
   only works out in its Calcs tab pass (`CalcOffence`, `env.mode == "CALCS"`); neither
   `evaluate` nor `what_if` has them.
 - Each search is a hill climb. With both hands open the search measures shortlisted two-handers,
-  bows and quivers, dual wield and one hand plus shield on the actual build. Joint item and gem
-  choices can still have a better combination outside those shortlists.
+  bows and quivers, dual wield and one hand plus shield on the actual build. Next to each main hand
+  the off hand gets what PoB accepts there (`slotMeta.allowedItemTypes`): a second two-handed weapon
+  with Giant's Blood, a focus next to a staff with Instruments of Power. The shortlist keeps the
+  leaders of each weapon form, or of each item type for PoE2's staves, wands, sceptres and foci,
+  which are not weapons and have no form. Joint item and gem choices can still have a better
+  combination outside those shortlists.
+- No passive change the tree search or `refund_to_budget` makes empties an item slot. PoB2 takes an
+  off-hand weapon out once no passive lets the build hold it there (Giant's Blood, Instruments of
+  Power, Lord of the Wilds) and reports the slot in `displaced`; such a change is undone and its
+  passives kept. Giving back an excluded passive that would empty one is a `SearchError`, with the
+  build as it was. Path of Exile 1 passives empty no slot: a jewel stays in a socket the tree no
+  longer reaches.
 - High-level searches enable these equipment options and standalone skills. A bench craft consumes
   one open affix and its mod group. Rare tier 1 uses Exceptional Eldritch currency, tier 2 Grand,
   tier 3 Greater and lower budgets Lesser. Eldritch crafting starts at character level 75.

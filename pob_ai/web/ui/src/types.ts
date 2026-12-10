@@ -205,6 +205,7 @@ export interface ItemSummary {
   maxRuneSockets?: number;
   runes?: string[];
   runeIcons?: Array<string | null>;
+  runeModifiers?: string[];
   unsupportedLines?: string[];
   enchantModifiers?: string[];
   implicits?: string[];

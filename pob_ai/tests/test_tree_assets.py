@@ -1,5 +1,6 @@
 """Verify passive nodes resolve to artwork in the installed game atlases."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image
@@ -24,13 +25,15 @@ from pob_ai.web import tree_assets
     ],
 )
 def test_native_layout_icon_and_frame_sheets(
-    game: GameId, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    game: GameId,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine_for_game: Callable[[GameId], Engine],
 ) -> None:
     # PoE2's browser PNGs are generated outside the installed tree data.
     monkeypatch.setattr(tree_assets, "default_repo_root", lambda: tmp_path)
-    with Engine(game=game, workers=1) as engine:
-        engine.new_build("Artwork test")
-        layout = engine.tree_layout()
+    engine = engine_for_game(game)
+    layout = engine.tree_layout()
     version = layout["treeVersion"]
     manifest = tree_assets.get_tree_asset_manifest(game, version)
     assert manifest["game"] == game and manifest["treeVersion"] == version

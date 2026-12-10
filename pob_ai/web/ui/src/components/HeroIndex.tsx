@@ -56,6 +56,7 @@ class AstrolabeErrorBoundary extends React.Component<
 
 interface Props {
   gamesAvailable: { poe1: boolean; poe2: boolean };
+  pobVersions?: { poe1?: string | null; poe2?: string | null };
   recentBuilds: RecentBuildEntry[];
   onLoaded: (state: BuildState, autoRecommend?: boolean) => void;
   onResumeRecent: (entry: RecentBuildEntry) => Promise<void>;
@@ -77,6 +78,7 @@ function detectInputKind(raw: string): DetectedKind {
 
 export const HeroIndex: React.FC<Props> = ({
   gamesAvailable,
+  pobVersions,
   recentBuilds,
   onLoaded,
   onResumeRecent,
@@ -525,6 +527,21 @@ export const HeroIndex: React.FC<Props> = ({
           )}
         </form>
       </main>
+
+      {/* 좌측 하단 원본 PoB 1 & 2 버전 표기 (은은한 회색) */}
+      {(pobVersions?.poe1 || pobVersions?.poe2) && (
+        <div
+          className="index-pob-version"
+          aria-label={t("원본 PoB 엔진 버전", "Path of Building Engine Versions")}
+        >
+          {[
+            pobVersions?.poe1 ? `PoB 1 v${pobVersions.poe1}` : null,
+            pobVersions?.poe2 ? `PoB 2 v${pobVersions.poe2}` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </div>
+      )}
 
       <footer className="index-footer">
         <span>

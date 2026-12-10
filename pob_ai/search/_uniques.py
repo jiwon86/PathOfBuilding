@@ -8,6 +8,7 @@ from typing import Any
 
 from pob_ai.engine import Engine
 from .budget import AcquisitionBudget
+from .rares import weapon_kind
 
 
 @dataclass(frozen=True)
@@ -167,7 +168,7 @@ def unique_choices(
                 yield UniqueChoice(
                     f"{title} ({name})" if name else title,
                     {"unique": title, **selection},
-                    r.get("weaponForm"),
+                    weapon_kind(r),
                 )
 
     def inspected(

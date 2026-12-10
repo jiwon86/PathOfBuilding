@@ -87,72 +87,72 @@ def test_patch_changes_the_selected_skill_part_without_relinking(
     not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
     reason="requires a PoB2 checkout",
 )
-def test_patch_edits_supports_on_a_poe2_granted_skill() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Sorceress")
-        engine.set_level(90)
-        engine.equip("Weapon 1", unique="Taryn's Shiver")
-        group = next(g for g in engine.get_skills()["groups"] if g.get("source"))
-        index = group["index"]
-        engine.select_skill_group(index)
-        engine.patch_gem(index, 2, "Rapid Casting II", quality=6)
-        assert (
-            "Rapid Casting II"
-            in engine.get_skills(applied_supports=True)["appliedSupports"]
-        )
+def test_patch_edits_supports_on_a_poe2_granted_skill(poe2_engine: Engine) -> None:
+    engine = poe2_engine
+    engine.set_class("Sorceress")
+    engine.set_level(90)
+    engine.equip("Weapon 1", unique="Taryn's Shiver")
+    group = next(g for g in engine.get_skills()["groups"] if g.get("source"))
+    index = group["index"]
+    engine.select_skill_group(index)
+    engine.patch_gem(index, 2, "Rapid Casting II", quality=6)
+    assert (
+        "Rapid Casting II"
+        in engine.get_skills(applied_supports=True)["appliedSupports"]
+    )
 
-        engine.patch_gem(index, 2, enabled=False)
-        skills = engine.get_skills(applied_supports=True)
-        support = skills["groups"][index - 1]["gems"][1]
-        assert (support["name"], support["quality"], support["enabled"]) == (
-            "Rapid Casting II",
-            6,
-            False,
-        )
-        assert "Rapid Casting II" not in skills["appliedSupports"]
+    engine.patch_gem(index, 2, enabled=False)
+    skills = engine.get_skills(applied_supports=True)
+    support = skills["groups"][index - 1]["gems"][1]
+    assert (support["name"], support["quality"], support["enabled"]) == (
+        "Rapid Casting II",
+        6,
+        False,
+    )
+    assert "Rapid Casting II" not in skills["appliedSupports"]
 
-        engine.patch_gem(index, 2, quality=12, enabled=True)
-        engine.import_code(engine.export_code())
-        skills = engine.get_skills(applied_supports=True)
-        assert skills["groups"][index - 1]["gems"][1]["quality"] == 12
-        assert "Rapid Casting II" in skills["appliedSupports"]
+    engine.patch_gem(index, 2, quality=12, enabled=True)
+    engine.import_code(engine.export_code())
+    skills = engine.get_skills(applied_supports=True)
+    assert skills["groups"][index - 1]["gems"][1]["quality"] == 12
+    assert "Rapid Casting II" in skills["appliedSupports"]
 
-        before = engine.save_xml()
-        with pytest.raises(EngineCommandError, match="only supports"):
-            engine.patch_gem(index, 1, None)
-        with pytest.raises(EngineCommandError, match="only supports"):
-            engine.patch_gem(index, 2, "Spark")
-        assert engine.save_xml() == before
+    before = engine.save_xml()
+    with pytest.raises(EngineCommandError, match="only supports"):
+        engine.patch_gem(index, 1, None)
+    with pytest.raises(EngineCommandError, match="only supports"):
+        engine.patch_gem(index, 2, "Spark")
+    assert engine.save_xml() == before
 
-        engine.patch_gem(index, 2, "Considered Casting")
-        assert [
-            gem["name"] for gem in engine.get_skills()["groups"][index - 1]["gems"]
-        ] == ["Freezing Shards", "Considered Casting"]
-        result = engine.patch_gem(index, 2, None)
-        assert [gem["name"] for gem in result["groups"][index - 1]["gems"]] == [
-            "Freezing Shards"
-        ]
+    engine.patch_gem(index, 2, "Considered Casting")
+    assert [
+        gem["name"] for gem in engine.get_skills()["groups"][index - 1]["gems"]
+    ] == ["Freezing Shards", "Considered Casting"]
+    result = engine.patch_gem(index, 2, None)
+    assert [gem["name"] for gem in result["groups"][index - 1]["gems"]] == [
+        "Freezing Shards"
+    ]
 
 
 @pytest.mark.skipif(
     not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
     reason="requires a PoB2 checkout",
 )
-def test_patch_preserves_an_imported_gem_with_an_ambiguous_name() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Sorceress")
-        engine.set_level(90)
-        engine.set_skills(
-            [{"gems": [{"name": "Unleash Support", "quality": 13}, {"name": "Spark"}]}]
-        )
-        engine.import_code(engine.export_code())
-        result = engine.patch_gem(1, 1, "unleash", enabled=False)
-        gem = result["groups"][0]["gems"][0]
-        assert (gem["name"], gem["support"], gem["quality"], gem["enabled"]) == (
-            "Unleash",
-            True,
-            13,
-            False,
-        )
+def test_patch_preserves_an_imported_gem_with_an_ambiguous_name(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Sorceress")
+    engine.set_level(90)
+    engine.set_skills(
+        [{"gems": [{"name": "Unleash Support", "quality": 13}, {"name": "Spark"}]}]
+    )
+    engine.import_code(engine.export_code())
+    result = engine.patch_gem(1, 1, "unleash", enabled=False)
+    gem = result["groups"][0]["gems"][0]
+    assert (gem["name"], gem["support"], gem["quality"], gem["enabled"]) == (
+        "Unleash",
+        True,
+        13,
+        False,
+    )

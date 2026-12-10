@@ -80,13 +80,17 @@ def decode_build(text: str) -> tuple[GameId, str]:
     build = root.find("Build")
     if build is None:
         raise ValueError("PoB document is missing its Build element")
+    # The root names the game. PoE1's versions have only ever been 2.6 and 3.x, so a version below 2
+    # is PoE2's in a PoE1 document; PoE2's own versions are not judged here, as they go past 0.x
+    # with 1.0 (Path of Building says whether it knows one when it loads the build).
     versions = [
         build.get("targetVersion"),
         *(s.get("treeVersion") for s in root.findall("Tree/Spec")),
     ]
-    for version in versions:
-        if version and (major := re.match(r"^(\d+)[._]\d+", version)):
-            if (major[1] == "0") != (game == "poe2"):
+    if game == "poe1":
+        for version in versions:
+            major = re.match(r"^(\d+)[._]\d+", version or "")
+            if major and int(major[1]) < 2:
                 raise ValueError(
                     f"version {version} conflicts with the {root.tag} document"
                 )

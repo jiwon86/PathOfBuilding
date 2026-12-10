@@ -24,11 +24,12 @@ from pob_ai.engine import Engine, EngineCommandError
 
 from .anoints import search_anoint
 from ._sockets import socket_space
+from ._runes import rune_fillings
 from ._uniques import unique_choices
 from .errors import SearchError
 from .budget import AcquisitionBudget
 from .goal import Goal, Stats
-from .rares import RareQuality, best_bases, compose_rares
+from .rares import RareQuality, best_bases, compose_rares, weapon_kind
 from .warnings import introduced
 
 # Armour and jewellery first: they are where resistances and attributes come from. A weapon chosen
@@ -293,23 +294,12 @@ class _GearSearch:
         current = list(item.get("runes", ()))
         for index in range(item["runeSockets"]):
             choices = []
-            for rune in pool["runes"]:
-                if rune["levelReq"] > self.level:
-                    continue
-                names = current.copy()
-                if index < len(names):
-                    if names[index] == rune["name"]:
-                        continue
-                    names[index] = rune["name"]
-                else:
-                    names.append(rune["name"])
-                if rune.get("limit") and names.count(rune["name"]) > rune["limit"]:
-                    continue
+            for name, names in rune_fillings(pool, current, index, self.level):
                 spec = {"raw": item["raw"], "runes": names}
                 if not self.options.market or self.options.market.item(
                     slot, spec, item
                 ):
-                    choices.append((rune["name"], spec))
+                    choices.append((name, spec))
             if not choices:
                 continue
             outcomes = self.engine.what_if(
@@ -465,7 +455,7 @@ class _GearSearch:
             if unique["unsupportedLines"] and not self.options.allow_unsupported:
                 self.skipped.add(unique["title"])
                 continue
-            forms[unique["title"]] = unique.get("weaponForm")
+            forms[unique["title"]] = weapon_kind(unique)
         # A title can stand for several base items; the engine equips the one it lists under it.
         titles = sorted(forms)
         if titles and (market := self.options.market):
@@ -510,7 +500,7 @@ class _GearSearch:
             market=self.options.market,
         )
         forms = (
-            {b["name"]: b.get("weaponForm") for b in self.engine.item_bases(slot)}
+            {b["name"]: weapon_kind(b) for b in self.engine.item_bases(slot)}
             if pair
             else {}
         )
@@ -523,11 +513,12 @@ class _GearSearch:
             quality,
             around,
             score=self.score,
+            market=self.options.market,
         ):
             candidates.append(
                 _Candidate(
                     craft_name(rare.craft),
-                    {"craft": rare.craft},
+                    rare.item,
                     rare.fitness,
                     forms.get(rare.craft["base"]),
                 )
@@ -569,7 +560,7 @@ class _GearSearch:
                 craft_name(item["craft"]) if "craft" in item else row["name"],
                 dict(item),
                 self.score(outcome["stats"]),
-                row.get("weaponForm"),
+                weapon_kind(row),
             )
             for (item, row), outcome in zip(fits, answer["results"])
         ]
@@ -652,6 +643,11 @@ class _GearSearch:
             if (item := self.engine.get_item(slot).get("item"))
         )
 
+    def _off_hand_takes_items(self) -> bool:
+        """Whether PoB accepts any item in the off hand next to the main hand held now."""
+        off_hand = next(s for s in self.engine.item_slots() if s["name"] == "Weapon 2")
+        return bool(off_hand["slotMeta"]["allowedItemTypes"])
+
     def _weapon_pairs(self, starting: tuple[Mapping[str, Any], ...]) -> None:
         engine = self.engine
         original = engine.save_xml()
@@ -680,19 +676,22 @@ class _GearSearch:
                 equipped = engine.equip("Weapon 1", **main.item)
                 if set(equipped["displaced"]) - {"Weapon 1", "Weapon 2"}:
                     continue
-                offs: list[_Candidate | None] = (
-                    [None]
-                    if main.form == "two-hand"
-                    else list(
-                        _leaders(self._ranked_for("Weapon 2", pair=True, extra=extra))
+                # PoB says what the off hand takes next to this main hand: nothing next to most
+                # two-handed weapons, a weapon next to one with Giant's Blood, a focus next to a
+                # staff with Instruments of Power. The main hand alone comes last, so that on a tie
+                # the off hand keeps an item.
+                offs: list[_Candidate | None] = [None]
+                if self._off_hand_takes_items():
+                    offs[:0] = _leaders(
+                        self._ranked_for("Weapon 2", pair=True, extra=extra)
                     )
-                )
                 staged = engine.save_xml()
-                for off in offs:
-                    if off:
+                for index, off in enumerate(offs):
+                    if index:
                         engine.load_xml(staged, self.name)
+                    if off:
                         equipped = engine.equip("Weapon 2", **off.item)
-                        if set(equipped["displaced"]) - {"Weapon 1", "Weapon 2"}:
+                        if set(equipped["displaced"]) - {"Weapon 2"}:
                             continue
                     actual = engine.evaluate(self.goal.stats)
                     skill = actual["mainSkill"]

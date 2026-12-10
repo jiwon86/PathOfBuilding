@@ -54,7 +54,7 @@
   .paperdoll-header .ws-btn { height: auto; min-height: 44px; padding: 8px 12px; }
   .paperdoll-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    grid-template-rows: repeat(4, minmax(90px, auto));
+    grid-template-rows: 118px 132px 96px 118px;
     grid-template-areas:
       "w1 helm w2"
       "w1 body w2"
@@ -63,9 +63,10 @@
     gap: 6px;
     padding: 6px;
   }
-  .paperdoll-grid .doll-art-stage { min-height: 38px; }
-  .paperdoll-grid .doll-art-img { height: 56px; }
-  .paperdoll-grid :is(.area-w1, .area-w2) .doll-art-img { height: 112px; }
+  .paperdoll-grid .doll-art-stage { min-height: 0; }
+  .paperdoll-grid .doll-art-img { width: 100%; height: 100%; max-width: 94%; max-height: 100%; }
+  .paperdoll-grid .doll-silhouette { width: 100%; height: 100%; max-width: 82%; max-height: 92%; }
+  .paperdoll-grid :is(.area-w1, .area-w2) .doll-art-img { height: 100%; }
   .tray-grid, .jewel-tray-grid { grid-template-columns: repeat(auto-fit, minmax(70px, 1fr)); }
   .item-inspector-panel { min-width: 0; padding: 10px; }
   .item-inspector-head { flex-wrap: wrap; gap: 6px; padding: 4px 0; }
@@ -80,7 +81,7 @@
   .item-inspector-panel :is(.btn, .equip-sub-tab, .unique-result-row, .offhand-cat-btn, .rune-count-btn, .base-rarity-btn, .rune-picker-row),
   .compare-equip, .gem-preview-sheet > .btn { min-height: 44px; }
   .equip-switcher-tabs.is-three-col .equip-sub-tab { font-size: 11px; padding: 6px 4px; }
-  .poe2-rune-overlay.is-doll .poe2-rune-socket { width: 18px; height: 18px; }
+  .poe2-rune-overlay.is-doll .poe2-rune-socket { width: 21px; height: 21px; }
 
   .skills-board-list { width: 100%; }
   .skills-board-stage .skill-bar-card, .skills-board-stage.has-drawer .skill-bar-card {

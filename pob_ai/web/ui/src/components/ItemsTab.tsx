@@ -1,6 +1,7 @@
 // PoE 인게임 캐릭터 페이퍼돌 장비창 · 공식 아이템 아트워크 · 마우스 호버 정통 PoE 툴팁 · 룬 소켓 편집 탭
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ClipboardPaste, Crosshair, Hammer, Loader2, Search, Shield, Swords, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { useGameI18n } from "../gameI18n";
@@ -18,11 +19,13 @@ import { usePoeKeywords } from "./PoeKeywords";
 import {
   Poe2RuneSocketOverlay,
   PoeItemTooltip,
+  PoeRuneTooltip,
   type PlayerRequirementContext,
+  type Poe2RuneHoverTarget,
   type Poe2RuneSocketSlot,
 } from "./PoeTooltip";
 import { SlotSilhouette } from "./SlotSilhouette";
-import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
+import { TabDetailSurface, useCompactTooltipSheet, useCompactWorkspace } from "./TabDetailSurface";
 import {
   UniqueVariantPicker,
   hasConfigurableVariants,
@@ -146,6 +149,43 @@ function translateDualWieldReasonKo(meta?: SlotMeta | null): string {
   return reason;
 }
 
+function itemRuneCacheKey(
+  sessionId: string,
+  slotName: string,
+  item?: ItemSummary | null,
+): string {
+  return `${sessionId}:${slotName}:${item?.id ?? ""}:${item?.name ?? ""}:${item?.baseName ?? ""}`;
+}
+
+// 비선택 슬롯의 룬 메타데이터가 캐시되기 전에도 즉시 효과를 보여주기 위해 item.runeModifiers에서 안전하게 추론
+function inferFallbackRuneLines(
+  item: ItemSummary | null | undefined,
+  runeName: string | null,
+  socketIndex?: number,
+): string[] {
+  if (!runeName || !item?.runeModifiers?.length) return [];
+  const mods = item.runeModifiers;
+  const filled: Array<{ idx: number; name: string }> = [];
+  (item.runes ?? []).forEach((r, idx) => {
+    if (r && r !== "None") filled.push({ idx, name: r });
+  });
+  if (filled.length <= 1) return mods;
+  if (filled.every((f) => f.name === runeName)) {
+    if (mods.length % filled.length === 0) {
+      return mods.slice(0, mods.length / filled.length);
+    }
+    return Array.from(new Set(mods));
+  }
+  if (mods.length === filled.length) {
+    const ord =
+      typeof socketIndex === "number"
+        ? filled.findIndex((f) => f.idx === socketIndex)
+        : filled.findIndex((f) => f.name === runeName);
+    if (ord >= 0) return [mods[ord]];
+  }
+  return [];
+}
+
 function buildRuneSocketSlots(item?: ItemSummary | null): Poe2RuneSocketSlot[] {
   if (!item) return [];
   const rawRunes = item.runes ?? [];
@@ -193,6 +233,7 @@ export const ItemsTab: React.FC<Props> = ({
   const { isKo, t } = useI18n();
   const { translateItemName, translateStatLine } = useGameI18n();
   const compact = useCompactWorkspace();
+  const compactTooltip = useCompactTooltipSheet();
   const [inspectorOpen, setInspectorOpen] = useState(Boolean(initialSlot));
   const inspectSlot = !compact || inspectorOpen;
   const candidateRequest = useRef(0);
@@ -256,6 +297,30 @@ export const ItemsTab: React.FC<Props> = ({
   const hideTimerRef = useRef<number | null>(null);
   const { hasOpenPopups, hasOpenPopupsRef } = usePoeKeywords();
 
+  // PoE 2 룬 마우스 호버 플로팅 상세 툴팁 상태 및 슬롯별 룬 메타데이터 캐시
+  const slotRuneMetaCacheRef = useRef<Map<string, Map<string, SlotRuneEntry>>>(new Map());
+  const slotRuneFetchPendingRef = useRef<Set<string>>(new Set());
+  const [runeHover, setRuneHover] = useState<{
+    source: "doll" | "tooltip" | "workbench";
+    slotName: string;
+    cacheKey: string;
+    socketIndex?: number;
+    name: string | null;
+    iconUrl?: string | null;
+    meta?: SlotRuneEntry | null;
+    fallbackLines: string[];
+    loading: boolean;
+    rect: DOMRect;
+  } | null>(null);
+  const [runeHoverPos, setRuneHoverPos] = useState<{
+    left: number;
+    top: number;
+    visible: boolean;
+  }>({ left: 0, top: 0, visible: false });
+  const runeTooltipRef = useRef<HTMLDivElement | null>(null);
+  const runeTooltipHoveredRef = useRef(false);
+  const runeHideTimerRef = useRef<number | null>(null);
+
   const clearHoverTimer = () => {
     if (hideTimerRef.current !== null) {
       window.clearTimeout(hideTimerRef.current);
@@ -263,22 +328,58 @@ export const ItemsTab: React.FC<Props> = ({
     }
   };
 
+  const clearRuneHoverTimer = () => {
+    if (runeHideTimerRef.current !== null) {
+      window.clearTimeout(runeHideTimerRef.current);
+      runeHideTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
-    return () => clearHoverTimer();
+    return () => {
+      clearHoverTimer();
+      clearRuneHoverTimer();
+    };
   }, []);
+
+  useEffect(() => {
+    if (compact) {
+      setHoverInfo(null);
+    }
+  }, [compact]);
+
+  useEffect(() => {
+    if (compactTooltip) {
+      setRuneHover(null);
+    }
+  }, [compactTooltip]);
 
   const scheduleHideHover = () => {
     clearHoverTimer();
     hideTimerRef.current = window.setTimeout(() => {
-      if (!tooltipHoveredRef.current && !hasOpenPopupsRef.current) {
+      if (
+        !tooltipHoveredRef.current &&
+        !runeTooltipHoveredRef.current &&
+        !hasOpenPopupsRef.current
+      ) {
         setHoverInfo(null);
       }
     }, 180);
   };
 
+  const scheduleHideRuneHover = () => {
+    clearRuneHoverTimer();
+    runeHideTimerRef.current = window.setTimeout(() => {
+      if (!runeTooltipHoveredRef.current && !hasOpenPopupsRef.current) {
+        setRuneHover(null);
+      }
+    }, 110);
+  };
+
   useEffect(() => {
-    if (!hasOpenPopups && !tooltipHoveredRef.current) {
+    if (!hasOpenPopups && !tooltipHoveredRef.current && !runeTooltipHoveredRef.current) {
       scheduleHideHover();
+      scheduleHideRuneHover();
     }
   }, [hasOpenPopups]);
 
@@ -296,9 +397,11 @@ export const ItemsTab: React.FC<Props> = ({
     });
   };
 
+  const showFloatingItemTooltip = !compact && Boolean(hoverInfo) && runeHover?.source !== "doll";
+
   // 플로팅 툴팁 실제 크기를 페인트 전에 측정해 뷰포트 밖으로 잘리지 않게 우측 우선 -> 좌측 반전 배치
   useLayoutEffect(() => {
-    if (!hoverInfo) {
+    if (!showFloatingItemTooltip || !hoverInfo) {
       setHoverPos((p) => (p.visible ? { ...p, visible: false } : p));
       return;
     }
@@ -331,7 +434,44 @@ export const ItemsTab: React.FC<Props> = ({
         ? prev
         : { left: Math.round(left), top, visible: true },
     );
-  }, [hoverInfo]);
+  }, [hoverInfo, showFloatingItemTooltip]);
+
+  // 룬 호버 플로팅 툴팁 크기를 페인트 전에 측정해 뷰포트 안에서 겹침 없이 배치
+  useLayoutEffect(() => {
+    if (!runeHover) {
+      setRuneHoverPos((p) => (p.visible ? { ...p, visible: false } : p));
+      return;
+    }
+    const el = runeTooltipRef.current;
+    if (!el) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const ttW = el.offsetWidth;
+    const ttH = el.offsetHeight;
+    const gap = 10;
+    const margin = 10;
+    const r = runeHover.rect;
+
+    let left: number;
+    if (r.right + gap + ttW + margin <= vw) {
+      left = r.right + gap;
+    } else if (r.left - gap - ttW >= margin) {
+      left = r.left - gap - ttW;
+    } else {
+      left = Math.max(margin, Math.min(r.left, vw - ttW - margin));
+    }
+
+    const centeredTop = r.top + r.height / 2 - ttH / 2;
+    const top = Math.round(
+      Math.max(margin, Math.min(centeredTop, Math.max(margin, vh - ttH - margin))),
+    );
+
+    setRuneHoverPos((prev) =>
+      prev.visible && prev.left === Math.round(left) && prev.top === top
+        ? prev
+        : { left: Math.round(left), top, visible: true },
+    );
+  }, [runeHover]);
 
   useEffect(() => {
     setViewingWs(activeWs);
@@ -389,6 +529,17 @@ export const ItemsTab: React.FC<Props> = ({
         if (!alive) return;
         setDetail(res.slot);
         setAvailableRunes(res.availableRunes);
+        const curItemObj = (res.slot.item ?? null) as ItemSummary | null;
+        if (res.availableRunes.runes.length > 0 && curItemObj) {
+          const rMap = new Map<string, SlotRuneEntry>();
+          for (const entry of res.availableRunes.runes) {
+            rMap.set(entry.name, entry);
+          }
+          slotRuneMetaCacheRef.current.set(
+            itemRuneCacheKey(state.sessionId, selectedSlot, curItemObj),
+            rMap,
+          );
+        }
         const detailMeta =
           res.slotMeta ?? ((res.slot as { slotMeta?: SlotMeta | null }).slotMeta ?? null);
         if (detailMeta) setSlotMetaState(detailMeta);
@@ -448,6 +599,87 @@ export const ItemsTab: React.FC<Props> = ({
     }
     return map;
   }, [availableRunes.runes]);
+
+  // 페이퍼돌·아이템 툴팁·룬 작업대 어디서든 룬에 마우스를 올리면 상세 PoE 2 룬 툴팁 표시
+  const triggerRuneHover = (opts: {
+    source: "doll" | "tooltip" | "workbench";
+    slotName: string;
+    item?: ItemSummary | null;
+    target: Poe2RuneHoverTarget;
+    directMeta?: SlotRuneEntry | null;
+  }) => {
+    if (compactTooltip || hasOpenPopupsRef.current) return;
+    clearRuneHoverTimer();
+    const { source, slotName, item, target, directMeta } = opts;
+    const cacheKey = itemRuneCacheKey(state.sessionId, slotName, item);
+    const runeName = target.name && target.name !== "None" ? target.name : null;
+
+    let meta: SlotRuneEntry | null = directMeta ?? null;
+    if (!meta && runeName) {
+      if (slotName === selectedSlot) {
+        meta = runeByName.get(runeName) ?? null;
+      }
+      if (!meta) {
+        meta = slotRuneMetaCacheRef.current.get(cacheKey)?.get(runeName) ?? null;
+      }
+    }
+
+    const fallbackLines = !meta && runeName
+      ? inferFallbackRuneLines(item, runeName, target.socketIndex)
+      : [];
+    const needsFetch = Boolean(
+      state.profile.hasRunes &&
+        runeName &&
+        !meta &&
+        item &&
+        slotName !== selectedSlot &&
+        !slotRuneMetaCacheRef.current.has(cacheKey),
+    );
+
+    setRuneHover({
+      source,
+      slotName,
+      cacheKey,
+      socketIndex: target.socketIndex,
+      name: runeName,
+      iconUrl: target.iconUrl ?? meta?.iconUrl ?? null,
+      meta,
+      fallbackLines,
+      loading: needsFetch,
+      rect: target.anchorEl.getBoundingClientRect(),
+    });
+
+    if (needsFetch && !slotRuneFetchPendingRef.current.has(cacheKey)) {
+      slotRuneFetchPendingRef.current.add(cacheKey);
+      void api
+        .slotDetail(state.sessionId, slotName)
+        .then((res) => {
+          const map = new Map<string, SlotRuneEntry>();
+          for (const entry of res.availableRunes.runes) {
+            map.set(entry.name, entry);
+          }
+          slotRuneMetaCacheRef.current.set(cacheKey, map);
+          setRuneHover((prev) => {
+            if (!prev || prev.cacheKey !== cacheKey || !prev.name) return prev;
+            const resolved = map.get(prev.name) ?? null;
+            return {
+              ...prev,
+              meta: resolved,
+              iconUrl: prev.iconUrl ?? resolved?.iconUrl ?? null,
+              loading: false,
+            };
+          });
+        })
+        .catch(() => {
+          setRuneHover((prev) =>
+            prev && prev.cacheKey === cacheKey ? { ...prev, loading: false } : prev,
+          );
+        })
+        .finally(() => {
+          slotRuneFetchPendingRef.current.delete(cacheKey);
+        });
+    }
+  };
 
   const filteredRunes = useMemo(() => {
     const q = runeQuery.trim().toLowerCase();
@@ -656,6 +888,7 @@ export const ItemsTab: React.FC<Props> = ({
     ++candidateRequest.current;
     setLoadingUniqueKey(null);
     setPendingUnique(null);
+    setRuneHover(null);
     setSelectedSlot(slot);
     setInspectorOpen(true);
   };
@@ -737,7 +970,20 @@ export const ItemsTab: React.FC<Props> = ({
             <MiniSocketOverlay sockets={item.sockets} />
           )}
           {runeSlots.length > 0 && (
-            <Poe2RuneSocketOverlay slots={runeSlots} size="doll" game={state.game} />
+            <Poe2RuneSocketOverlay
+              slots={runeSlots}
+              size="doll"
+              game={state.game}
+              onSocketHover={(target) =>
+                triggerRuneHover({
+                  source: "doll",
+                  slotName,
+                  item,
+                  target,
+                })
+              }
+              onSocketLeave={scheduleHideRuneHover}
+            />
           )}
         </div>
 
@@ -1160,6 +1406,18 @@ export const ItemsTab: React.FC<Props> = ({
             playerContext={playerContext}
             slotInactive={currentSlotEntry?.kind === "jewel" && !currentSlotEntry.active}
             runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
+            onRuneHover={
+              state.profile.hasRunes
+                ? (target) =>
+                    triggerRuneHover({
+                      source: "tooltip",
+                      slotName: selectedSlot,
+                      item: mergedSelectedItem,
+                      target,
+                    })
+                : undefined
+            }
+            onRuneLeave={state.profile.hasRunes ? scheduleHideRuneHover : undefined}
           />
         ) : (
           <div className="empty-slot-placeholder">
@@ -1241,6 +1499,21 @@ export const ItemsTab: React.FC<Props> = ({
                         role="button"
                         tabIndex={0}
                         onClick={() => setActiveRuneSlotIdx(idx)}
+                        onMouseEnter={(e) =>
+                          triggerRuneHover({
+                            source: "workbench",
+                            slotName: selectedSlot,
+                            item: mergedSelectedItem,
+                            target: {
+                              socketIndex: idx,
+                              name: filled ? rName : null,
+                              iconUrl: safeIcon,
+                              anchorEl: e.currentTarget,
+                            },
+                            directMeta: rMeta ?? null,
+                          })
+                        }
+                        onMouseLeave={scheduleHideRuneHover}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === " ") {
                             e.preventDefault();
@@ -1338,6 +1611,21 @@ export const ItemsTab: React.FC<Props> = ({
                           type="button"
                           className={`rune-picker-row ${isCur ? "is-active" : ""}`}
                           onClick={() => handlePickRuneForActiveSocket(r.name)}
+                          onMouseEnter={(e) =>
+                            triggerRuneHover({
+                              source: "workbench",
+                              slotName: selectedSlot,
+                              item: mergedSelectedItem,
+                              target: {
+                                socketIndex: activeRuneSlotIdx,
+                                name: r.name,
+                                iconUrl: rIcon,
+                                anchorEl: e.currentTarget,
+                              },
+                              directMeta: r,
+                            })
+                          }
+                          onMouseLeave={scheduleHideRuneHover}
                         >
                           <span className="rune-picker-thumb">
                             {rIcon ? (
@@ -1682,8 +1970,8 @@ export const ItemsTab: React.FC<Props> = ({
 
       </TabDetailSurface>
 
-      {/* 마우스 호버 시 띄우는 정통 PoE 통합 아트워크 + 플로팅 아이템 툴팁 */}
-      {!compact && hoverInfo && (
+      {/* 마우스 호버 시 띄우는 정통 PoE 통합 아트워크 + 플로팅 아이템 툴팁 (페이퍼돌 룬 직접 호버 중엔 룬 툴팁 우선 표시) */}
+      {showFloatingItemTooltip && hoverInfo && (
         <PoeItemTooltip
           ref={hoverTooltipRef}
           game={state.game}
@@ -1696,6 +1984,18 @@ export const ItemsTab: React.FC<Props> = ({
           }
           runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
           floating
+          onRuneHover={
+            state.profile.hasRunes
+              ? (target) =>
+                  triggerRuneHover({
+                    source: "tooltip",
+                    slotName: hoverInfo.slotName,
+                    item: hoverInfo.item,
+                    target,
+                  })
+              : undefined
+          }
+          onRuneLeave={state.profile.hasRunes ? scheduleHideRuneHover : undefined}
           onMouseEnter={() => {
             tooltipHoveredRef.current = true;
             clearHoverTimer();
@@ -1714,6 +2014,44 @@ export const ItemsTab: React.FC<Props> = ({
           }}
         />
       )}
+
+      {/* PoE 2 마우스 호버 플로팅 룬 / 영혼 핵 상세 툴팁 (Portal로 overflow 클리핑 차단) */}
+      {!compactTooltip &&
+        runeHover &&
+        createPortal(
+          <PoeRuneTooltip
+            ref={runeTooltipRef}
+            game={state.game}
+            name={runeHover.name}
+            iconUrl={runeHover.iconUrl}
+            meta={runeHover.meta}
+            fallbackLines={runeHover.fallbackLines}
+            slotLabel={slotLabel(runeHover.slotName)}
+            socketIndex={runeHover.socketIndex}
+            playerLevel={playerContext.level}
+            loading={runeHover.loading}
+            onMouseEnter={() => {
+              runeTooltipHoveredRef.current = true;
+              clearRuneHoverTimer();
+              if (runeHover.source === "tooltip") {
+                clearHoverTimer();
+              }
+            }}
+            onMouseLeave={() => {
+              runeTooltipHoveredRef.current = false;
+              scheduleHideRuneHover();
+              if (runeHover.source === "tooltip" && !tooltipHoveredRef.current) {
+                scheduleHideHover();
+              }
+            }}
+            style={{
+              left: runeHoverPos.left,
+              top: runeHoverPos.top,
+              visibility: runeHoverPos.visible ? "visible" : "hidden",
+            }}
+          />,
+          document.body,
+        )}
     </div>
   );
 };

@@ -46,8 +46,11 @@ def bridge_sources() -> dict[str, str]:
 class EngineHost:
     """Owns the Lua state that runs Path of Building."""
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(self, repo_root: Path, game: str) -> None:
+        if game not in ("poe1", "poe2"):
+            raise EngineHostError(f"the game must be 'poe1' or 'poe2' (got {game!r})")
         self._repo_root = Path(repo_root).resolve()
+        self._game = game
         self._runtime: LuaRuntime | None = None
         self._zlib: ctypes.CDLL | None = None
 
@@ -86,6 +89,7 @@ class EngineHost:
         runtime = LuaRuntime(library)
         try:
             runtime.set_string_table("__pob_ai_sources", bridge_sources())
+            runtime.set_string_table("__pob_ai_checkout", {"game": self._game})
             runtime.execute(
                 (_LUA_SOURCE_DIR / "boot.lua").read_text(encoding="utf-8"),
                 "@pob_ai/boot.lua",

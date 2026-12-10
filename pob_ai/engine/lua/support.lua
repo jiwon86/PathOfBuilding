@@ -6,6 +6,14 @@ local support = { }
 --- Marker dkjson uses for JSON null. Requests are decoded with it so that an explicit null survives.
 support.null = json.null
 
+--- The game of the checkout, "poe1" or "poe2", as the host hands it over (see boot.lua). Modules ask
+--- this, never PoB's version strings: PoE2's versions leave 0.x behind with 1.0.
+support.game = __pob_ai_checkout and __pob_ai_checkout.game
+if support.game ~= "poe1" and support.game ~= "poe2" then
+	error("the host did not name the game of the checkout (poe1 or poe2)", 0)
+end
+support.isPoE2 = support.game == "poe2"
+
 ---------------------------------------------------------------------------------------------------
 -- Errors
 ---------------------------------------------------------------------------------------------------

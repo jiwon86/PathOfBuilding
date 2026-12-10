@@ -100,6 +100,10 @@ for the required Linux libraries. The engine and the search use the Python stand
 The agent layer and the tools below are in `pob_ai/requirements.txt`.
 
 ```
+python pob_ai/scripts/run_tests.py fast
+python pob_ai/scripts/run_tests.py full
+python pob_ai/scripts/run_tests.py unit
+python -m pytest pob_ai/tests -n 6 --dist loadscope -q
 python -m pytest pob_ai/tests -q
 python -m ruff check pob_ai
 python -m ruff format --check pob_ai

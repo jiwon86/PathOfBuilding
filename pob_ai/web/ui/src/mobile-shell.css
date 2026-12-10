@@ -10,8 +10,7 @@
 .mobile-bottom-nav,
 .mobile-sheet-backdrop,
 .sin-mobile-fab,
-.sin-mobile-backdrop,
-.tree-mobile-inspect-sheet {
+.sin-mobile-backdrop {
   display: none;
 }
 
@@ -22,14 +21,18 @@
   flex-wrap: wrap;
 }
 
-/* 패시브 트리 모바일 인스펙트 카드 (좁은 뷰포트·터치 공용 표시) */
+/* 패시브 트리 터치 전용 노드 인스펙트 카드
+   - PC 마우스 클릭에서는 렌더링하지 않음
+   - 태블릿·대형 터치 화면에서도 하단 전폭으로 퍼지지 않도록 PoE 툴팁 최대 너비로 중앙 정렬 */
 .tree-mobile-inspect-sheet {
   display: flex;
   flex-direction: column;
   position: absolute;
   left: 8px;
   right: 8px;
-  bottom: 54px;
+  bottom: 62px;
+  width: min(calc(100% - 16px), 400px);
+  margin-inline: auto;
   max-height: min(52vh, 400px);
   z-index: 58;
   background: rgba(11, 10, 15, 0.97);
@@ -889,6 +892,10 @@
     transform: none;
     max-width: calc(100% - 20px);
     text-align: center;
+  }
+
+  .tree-mobile-inspect-sheet {
+    bottom: 54px;
   }
 
   /* ── 8. 씬(Sin) 모바일 원형 FAB & 풀폭 채팅 바텀 시트 ───────────────────── */

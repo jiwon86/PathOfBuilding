@@ -205,7 +205,7 @@ class WebSessionManager:
         self._base_layout_cache: dict[
             GameId, tuple[str, _TreeStamp, dict[str, Any]]
         ] = {}
-        self._catalogue_cache: dict[GameId, dict[str, Any]] = {}
+        self._catalogue_cache: dict[GameId, tuple[_TreeStamp, dict[str, Any]]] = {}
         self._catalogue_locks = {"poe1": threading.Lock(), "poe2": threading.Lock()}
 
     def _effective_live_cap(self, *, reserve: int = 0) -> int:
@@ -728,15 +728,26 @@ class WebSessionManager:
             session.saved_engine_revision = engine.revision
             return state
 
+    def _cached_catalogue(self, game: GameId) -> dict[str, Any] | None:
+        with self._lock:
+            cached = self._catalogue_cache.get(game)
+        if cached is not None:
+            stamp, data = cached
+            if stamp == _tree_data_stamp(game, data["info"]["latestTreeVersion"]):
+                return data
+        return None
+
     def _native_catalogue(self, game: GameId) -> dict[str, Any]:
         """Share one native catalogue between the editor and its translations."""
         with self._catalogue_locks[game]:
-            with self._lock:
-                cached = self._catalogue_cache.get(game)
+            cached = self._cached_catalogue(game)
             if cached is not None:
                 return cached
             self.release_worker_slot(reserve=1)
+            versions_stamp = _game_versions_stamp(game)
             with self._engine_factory(game) as engine:
+                version = str(engine.info["latestTreeVersion"])
+                stamp = _initial_tree_stamp(game, version, versions_stamp)
                 engine.new_build("catalogue")
                 data = {
                     "game": engine.game,
@@ -747,8 +758,10 @@ class WebSessionManager:
                     "configOptions": engine.config_options(),
                     "configPresets": list(CONFIG_PRESETS),
                 }
+            if _tree_data_stamp(game, version) != stamp:
+                raise EngineError(_TREE_CHANGED)
             with self._lock:
-                self._catalogue_cache[game] = data
+                self._catalogue_cache[game] = (stamp, data)
             return data
 
     def get_config_options(self, game: GameId) -> list[dict[str, Any]]:
@@ -766,9 +779,8 @@ class WebSessionManager:
 
     def cached_character_classes(self, game: GameId) -> dict[str, Any] | None:
         """Read native class metadata already loaded by the game's catalogue."""
-        with self._lock:
-            cached = self._catalogue_cache.get(game)
-            return cached["classes"] if cached is not None else None
+        cached = self._cached_catalogue(game)
+        return cached["classes"] if cached is not None else None
 
     def get_base_tree_layout(self, game: GameId) -> dict[str, Any]:
         """게임의 최신 기본 패시브 트리 레이아웃을 세션 구버전과 분리해 캐시한다."""

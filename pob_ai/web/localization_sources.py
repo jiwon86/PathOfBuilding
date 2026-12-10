@@ -11,6 +11,7 @@ from typing import Any
 
 from pob_ai.games import GameId
 
+from ._source_names import unique_pairs as _unique_pairs
 from .localization_templates import INDEXED_SLOT, valid_stat_template
 
 _TRADE_EN = "https://www.pathofexile.com"
@@ -47,16 +48,6 @@ def _translated(before: Any, after: Any) -> tuple[str, str] | None:
     if en and en != ko and _HANGUL.search(ko):
         return en, ko
     return None
-
-
-def _unique_pairs(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:
-    result: dict[str, str] = {}
-    ambiguous: set[str] = set()
-    for en, ko in pairs:
-        if en in result and result[en] != ko:
-            ambiguous.add(en)
-        result[en] = ko
-    return {en: ko for en, ko in result.items() if en not in ambiguous}
 
 
 def _same_ids(

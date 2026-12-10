@@ -1,6 +1,7 @@
 """Search contracts exercised on the actual PoB2 checkout."""
 
 from collections.abc import Iterator
+from dataclasses import replace
 
 import pytest
 
@@ -15,12 +16,15 @@ from pob_ai.search import (
     SkillPackageOptions,
     SupportSearchOptions,
     TreeSearchOptions,
+    refund_to_budget,
     search_build,
+    search_gear,
     search_skills,
     search_supports,
     search_tree,
 )
 from pob_ai.search.budget import AcquisitionBudget
+from pob_ai.search.rares import RareQuality, compose_rare
 from pob_ai.validate import passive_refund_reasons, passive_utility_losses
 
 
@@ -367,3 +371,181 @@ def test_whole_build_prices_real_rune_sockets_and_preserves_them_on_export(
             BuildSearchOptions(prices=PriceTable("Other", {})),
             existing_items_owned=True,
         )
+
+
+def _life_item(name: str, base: str, life: int) -> dict[str, str]:
+    return {"raw": f"Rarity: RARE\n{name}\n{base}\n+{life} to maximum Life"}
+
+
+def _weapon_options(*candidates: dict[str, str]) -> GearSearchOptions:
+    return GearSearchOptions(
+        slots=("Weapon 1", "Weapon 2"),
+        uniques=False,
+        rares=None,
+        candidates=candidates,
+    )
+
+
+def test_weapon_pairs_hold_caster_items_that_are_not_weapons(caster: Engine) -> None:
+    # PoE2's staves, wands and foci have no weapon form. Neither the wand nor the focus beats the
+    # staff by itself (the focus does not even fit next to it); together they do.
+    caster.equip("Weapon 1", **_life_item("Oak", "Ashen Staff", 100))
+    options = _weapon_options(
+        _life_item("Twig", "Withered Wand", 60), _life_item("Leaf", "Twig Focus", 70)
+    )
+    goal = Goal({"Life": 1})
+    single = search_gear(caster, goal, options)
+    assert not single.moves
+    pair = search_gear(caster, goal, replace(options, weapon_pairs=True))
+    assert caster.get_item("Weapon 1")["item"]["title"] == "Twig"
+    assert caster.get_item("Weapon 2")["item"]["title"] == "Leaf"
+    assert pair.fitness > single.fitness
+
+
+def test_weapon_pairs_hold_two_two_handers_with_giants_blood(caster: Engine) -> None:
+    # Next to a bow the off hand takes only a quiver, and one mace is worse than the bow. With
+    # Giant's Blood a two-handed mace leaves the off hand free for another.
+    caster.set_class("Warrior")
+    keystone = next(
+        node["id"]
+        for node in caster.nodes(types=["Keystone"])
+        if node["name"] == "Giant's Blood"
+    )
+    caster.allocate(keystone)
+    caster.equip("Weapon 1", **_life_item("Yew", "Crude Bow", 100))
+    options = _weapon_options(
+        _life_item("Club", "Felled Greatclub", 90),
+        _life_item("Maul", "Felled Greatclub", 90),
+    )
+    goal = Goal({"Life": 1})
+    single = search_gear(caster, goal, options)
+    assert not single.moves
+    pair = search_gear(caster, goal, replace(options, weapon_pairs=True))
+    for slot in ("Weapon 1", "Weapon 2"):
+        assert caster.get_item(slot)["item"]["baseName"] == "Felled Greatclub"
+    assert pair.fitness > single.fitness
+
+
+def test_crafted_rares_carry_runes_in_the_sockets_artificers_orbs_give(
+    caster: Engine,
+) -> None:
+    # The search scores a rare with its runes: in the two sockets a body armour takes and the one a
+    # helmet takes, not the four and three PoB2's editor allows corrupted items. Energy shield
+    # bases, as the sorceress lacks the strength and dexterity of others.
+    others = frozenset(
+        {
+            "Armour",
+            "Evasion",
+            "Armour/Evasion",
+            "Armour/Energy Shield",
+            "Evasion/Energy Shield",
+            "Armour/Evasion/Energy Shield",
+        }
+    )
+    result = search_gear(
+        caster,
+        Goal({"Life": 1}),
+        GearSearchOptions(
+            slots=("Body Armour", "Helmet"),
+            uniques=False,
+            rounds=1,
+            excluded_base_subtypes=others,
+        ),
+    )
+    assert not [r for r in result.rejected if "predicted" in r.reason]
+    for slot, sockets in (("Body Armour", 2), ("Helmet", 1)):
+        crafted = next(m for m in result.moves if m.slot == slot)
+        assert "craft" in crafted.item and len(crafted.item["runes"]) == sockets
+        item = caster.get_item(slot)["item"]
+        assert item["rarity"] == "RARE"
+        assert item["runeSockets"] == sockets < item["maxRuneSockets"]
+        assert "None" not in item["runes"]
+
+
+def test_a_crafted_rare_takes_only_runes_the_budget_admits(caster: Engine) -> None:
+    # The character owns the base it wears; of the runes only Greater Body Runes have a price.
+    base = caster.item_bases("Body Armour")[0]["name"]
+    caster.equip("Body Armour", craft={"base": base, "prefixes": [], "suffixes": []})
+    book = PriceTable(
+        "Example",
+        {"Runes": [{"name": "Greater Body Rune", "divineValue": "0.1"}]},
+        game="poe2",
+    )
+    market = AcquisitionBudget(caster, book, None, None, owned=True)
+    bare, goal = RareQuality(prefixes=0, suffixes=0), Goal({"Life": 1})
+    free = compose_rare(caster, goal, "Body Armour", base, 90, bare)
+    held = compose_rare(caster, goal, "Body Armour", base, 90, bare, market=market)
+    assert free.runes == ("Perfect Body Rune", "Perfect Body Rune")
+    assert held.runes == ("Greater Body Rune", "Greater Body Rune")
+    assert held.fitness < free.fitness
+
+
+def _dual_wielding_warrior(engine: Engine) -> int:
+    """Make the build a warrior holding a two-handed mace in each hand with Giant's Blood, and
+    return the keystone's ID."""
+    engine.set_class("Warrior")
+    keystone = next(
+        node["id"]
+        for node in engine.nodes(types=["Keystone"])
+        if node["name"] == "Giant's Blood"
+    )
+    engine.allocate(keystone)
+    for slot in ("Weapon 1", "Weapon 2"):
+        engine.equip(
+            slot, craft={"base": "Zealot Greathammer", "prefixes": [], "suffixes": []}
+        )
+    return keystone
+
+
+def _holds_both_maces(engine: Engine, keystone: int) -> bool:
+    off_hand = engine.get_item("Weapon 2").get("item") or {}
+    allocated = {node["id"] for node in engine.nodes(allocated=True)}
+    return off_hand.get("baseName") == "Zealot Greathammer" and keystone in allocated
+
+
+def test_tree_search_keeps_the_passives_the_off_hand_weapon_needs(
+    caster: Engine,
+) -> None:
+    # Giant's Blood and the path to it do nothing for life, but giving them back would empty the
+    # off hand: PoB2 takes the second two-handed weapon out once no passive lets the build hold it.
+    keystone = _dual_wielding_warrior(caster)
+    search_tree(
+        caster,
+        Goal({"Life": 1}),
+        TreeSearchOptions(preserve_passive_utility=False, refinements=2),
+    )
+    assert _holds_both_maces(caster, keystone)
+
+
+def test_excluding_the_passive_the_off_hand_weapon_needs_is_refused(
+    caster: Engine,
+) -> None:
+    keystone = _dual_wielding_warrior(caster)
+    tree = {node["id"] for node in caster.nodes(allocated=True)}
+    with pytest.raises(SearchError, match="Giant's Blood.*empties Weapon 2"):
+        search_tree(
+            caster, Goal({"Life": 1}), TreeSearchOptions(excluded=frozenset({keystone}))
+        )
+    assert {node["id"] for node in caster.nodes(allocated=True)} == tree
+    assert _holds_both_maces(caster, keystone)
+
+
+def test_a_point_refund_keeps_the_passives_the_off_hand_weapon_needs(
+    caster: Engine,
+) -> None:
+    keystone = _dual_wielding_warrior(caster)
+    points = caster.summary()["points"]
+    level = 90
+    while caster.summary()["points"]["available"] >= points["used"]:
+        level -= 1
+        caster.set_level(level)
+    assert not refund_to_budget(
+        caster,
+        Goal({"Life": 1}),
+        set(),
+        set(),
+        8,
+        caster.summary()["points"]["available"],
+        preserve_passive_utility=False,
+    )
+    assert _holds_both_maces(caster, keystone)

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 from typing import Any, AsyncGenerator, AsyncIterator, Callable, Literal
+import xml.etree.ElementTree as ET
 
 from starlette.applications import Starlette
 from starlette.datastructures import UploadFile
@@ -22,7 +23,16 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from pob_ai.diagnose import diagnose
-from pob_ai.engine import MAX_BUILD_INPUT_BYTES, Engine, EngineCommandError, EngineError, encode_build, worker_limit
+from pob_ai.engine import (
+    MAX_BUILD_INPUT_BYTES,
+    Engine,
+    EngineCommandError,
+    EngineError,
+    default_poe2_repo_root,
+    default_repo_root,
+    encode_build,
+    worker_limit,
+)
 from pob_ai.games import GameId, GameSelection
 from pob_ai.improve import RECOMMEND_DIRECTIONS
 from pob_ai.ladder.economy import PriceTable
@@ -121,6 +131,17 @@ def _engine_error_response(exc: EngineCommandError, status_code: int = 400) -> J
     if exc.details is not None:
         body["details"] = exc.details
     return JSONResponse(body, status_code=status_code)
+
+
+def _installed_pob_version(root: Path) -> str | None:
+    try:
+        manifest = ET.parse(root / "manifest.xml").getroot()
+    except (OSError, ET.ParseError, LookupError):
+        return None
+    version = manifest.find("Version")
+    if manifest.tag != "PoBVersion" or version is None:
+        return None
+    return version.get("number", "").strip() or None
 
 
 def _parse_game(raw: Any, *, allow_auto: bool = False) -> GameSelection:
@@ -222,11 +243,15 @@ def create_app(
             finally:
                 await asyncio.to_thread(sessions.close_all)
 
-    async def health(_request: Request) -> JSONResponse:
+    def health(_request: Request) -> JSONResponse:
         return JSONResponse(
             {
                 "ok": True,
                 "games": {"poe1": True, "poe2": has_poe2_checkout()},
+                "versions": {
+                    "poe1": _installed_pob_version(default_repo_root()),
+                    "poe2": _installed_pob_version(default_poe2_repo_root()),
+                },
             }
         )
 
@@ -1226,7 +1251,11 @@ def create_app(
                     names: dict[GameId, dict[str, str]] = {}
                     for game in (session.game, other_game):
                         try:
-                            names[game] = localization.cached_class_names(game)
+                            names[game] = (
+                                bundle.class_names(game)
+                                if bundle is not None
+                                else localization.cached_class_names(game)
+                            )
                         except LocalizationUnavailableError:
                             _LOG.warning("Cached Korean character names unavailable for %s", game)
                     return CharacterLexicon(classes, names)
@@ -1237,7 +1266,11 @@ def create_app(
                     lang,
                     focus,
                     character_lexicon=character_lexicon,
-                    load_keywords=lambda: keywords.get("poe2"),
+                    load_keywords=lambda: (
+                        json.loads(bundle.body("poe2", "keywords"))
+                        if bundle is not None
+                        else keywords.get("poe2")
+                    ),
                 )
             for card in result["recommendations"]:
                 if card["kind"] == "support":
@@ -1530,8 +1563,10 @@ def create_app(
 
         async def spa_index(request: Request) -> Response:
             path = request.path_params.get("path", "")
-            if path in {"robots.txt", "og-card.png"}:
+            if path in {"robots.txt", "sitemap.xml", "og-card.png"}:
                 if (asset := dist / path).is_file():
+                    if path == "sitemap.xml":
+                        return FileResponse(asset, media_type="application/xml; charset=utf-8")
                     return FileResponse(asset)
                 return Response(status_code=404)
             if public_mode and (path == "api" or path.startswith(("api/", "assets/"))):

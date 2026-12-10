@@ -79,6 +79,49 @@ def test_gem_database_tells_supports_from_skills(engine: Engine) -> None:
     ]
 
 
+#: The 3.30 supports a skill gem can only be imbued with (PoB marks them imbuedOnly).
+IMBUED_ONLY = {
+    "Constriction",
+    "Destitution",
+    "Diminishment",
+    "Disempower",
+    "Encumbrance",
+    "Impotence",
+    "Lethargy",
+    "Mediocrity",
+    "Nullification",
+    "Penance",
+    "Poverty",
+    "Taxation",
+}
+
+
+def test_supports_the_game_only_has_as_imbued_ones_are_never_offered_for_a_socket(
+    witch: Engine,
+) -> None:
+    # PoB's gem dropdown leaves them out. Linked anyway, Constriction switches the other supports
+    # off: a totem's Arc reads as self-cast, a character no one can make.
+    supports = {gem["name"] for gem in witch.gems(support=True)}
+    assert "Lightning Penetration" in supports
+    assert not supports & IMBUED_ONLY
+    compatible = {gem["name"] for gem in witch.compatible_supports(1)["supports"]}
+    assert "Lightning Penetration" in compatible
+    assert not compatible & IMBUED_ONLY
+
+    before = witch.save_xml()
+    with pytest.raises(EngineCommandError) as raised:
+        witch.set_skills(
+            [{"slot": "Body Armour", "gems": [ARC_LINKS[0], {"name": "Constriction"}]}]
+        )
+    assert raised.value.code == "invalid_argument"
+    assert "imbued support" in raised.value.message
+    with pytest.raises(EngineCommandError) as raised:
+        witch.what_if([{"gem": {"group": 1, "index": 2, "name": "Constriction"}}])
+    assert raised.value.code == "invalid_argument"
+    assert witch.save_xml() == before
+    assert linked(witch) == [gem["name"] for gem in ARC_LINKS]
+
+
 @pytest.mark.skipif(
     not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
     reason="requires a PoB2 checkout",

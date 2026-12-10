@@ -1,4 +1,7 @@
 User-agent: *
 Allow: /
+Disallow: /admin
 Disallow: /api/
 Disallow: /b/
+
+Sitemap: https://pobagent.com/sitemap.xml

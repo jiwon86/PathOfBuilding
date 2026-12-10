@@ -278,5 +278,6 @@ def test_pre_3_0_build_is_refused_with_the_reason(engine: Engine) -> None:
     with pytest.raises(EngineCommandError) as raised:
         engine.load_xml(legacy)
     assert raised.value.code == "build_load_failed"
-    assert "pre-3.0" in raised.value.message
+    assert "game version 2_6" in raised.value.message
+    assert "converting it in the Path of Building app" in raised.value.message
     assert engine.new_build()["className"] == "Scion"

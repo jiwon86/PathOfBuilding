@@ -265,7 +265,7 @@ local function anointNode(name)
 end
 
 local function usesInstilledEnchants()
-	return tostring(liveTargetVersion or ""):match("^0_") ~= nil
+	return support.isPoE2
 end
 
 local function anointState(item)

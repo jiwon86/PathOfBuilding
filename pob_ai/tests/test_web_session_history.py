@@ -79,23 +79,22 @@ def _slot(state: dict[str, Any], name: str) -> dict[str, Any]:
 
 def test_poe1_history_restores_mastery_selection_and_cluster_dependents(
     tmp_path: Path,
+    engine: Engine,
 ) -> None:
-    with Engine(game="poe1", workers=1) as native:
-        native.new_build()
-        native.set_class("Witch")
-        native.set_level(90)
-        mastery = nearest(native, "Mastery")
-        first, second = [effect["id"] for effect in mastery["effects"][:2]]
-        native.allocate(mastery["id"], mastery_effect=first)
-        socket = sockets(native, "Large")[0]["id"]
-        native.allocate(socket)
-        native.equip(f"Jewel {socket}", raw=LARGE_CLUSTER)
-        notable = next(
-            node["id"]
-            for node in cluster_passives(native)
-            if node["name"] == "Scintillating Idea"
-        )
-        xml = native.save_xml()
+    engine.set_class("Witch")
+    engine.set_level(90)
+    mastery = nearest(engine, "Mastery")
+    first, second = [effect["id"] for effect in mastery["effects"][:2]]
+    engine.allocate(mastery["id"], mastery_effect=first)
+    socket = sockets(engine, "Large")[0]["id"]
+    engine.allocate(socket)
+    engine.equip(f"Jewel {socket}", raw=LARGE_CLUSTER)
+    notable = next(
+        node["id"]
+        for node in cluster_passives(engine)
+        if node["name"] == "Scintillating Idea"
+    )
+    xml = engine.save_xml()
 
     with _client(tmp_path) as client:
         initial = _request(
@@ -155,23 +154,22 @@ def test_poe1_history_restores_mastery_selection_and_cluster_dependents(
 @pytest.mark.skipif(not _HAS_POE2, reason="PoE2 checkout required")
 def test_poe2_history_restores_weapon_set_attribute_and_granted_sockets(
     tmp_path: Path,
+    poe2_engine: Engine,
 ) -> None:
-    with Engine(game="poe2", workers=1) as native:
-        native.new_build()
-        native.set_class("Sorceress")
-        native.set_level(90)
-        native.set_skills([{"gems": [{"name": "Spark", "level": 6}]}])
-        socket = sockets(native, "none")[0]["id"]
-        native.allocate(socket)
-        attr = min(
-            (
-                node
-                for node in native.nodes(allocated=False, max_path_dist=6)
-                if node.get("isAttribute")
-            ),
-            key=lambda node: (node["pathDist"], node["id"]),
-        )["id"]
-        xml = native.save_xml()
+    poe2_engine.set_class("Sorceress")
+    poe2_engine.set_level(90)
+    poe2_engine.set_skills([{"gems": [{"name": "Spark", "level": 6}]}])
+    socket = sockets(poe2_engine, "none")[0]["id"]
+    poe2_engine.allocate(socket)
+    attr = min(
+        (
+            node
+            for node in poe2_engine.nodes(allocated=False, max_path_dist=6)
+            if node.get("isAttribute")
+        ),
+        key=lambda node: (node["pathDist"], node["id"]),
+    )["id"]
+    xml = poe2_engine.save_xml()
 
     with _client(tmp_path) as client:
         initial = _request(
@@ -475,13 +473,14 @@ def _copy_installed_tree(destination: Path, version: str) -> None:
 
 
 def test_persistent_history_survives_identical_tree_file_replacement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: Engine,
 ) -> None:
     from pob_ai.web import sessions
 
     monkeypatch.setenv("POB_AI_MAX_WORKERS", "1")
-    with Engine(game="poe1", workers=1) as native:
-        version = str(native.info["latestTreeVersion"])
+    version = str(engine.info["latestTreeVersion"])
     original, relocated = tmp_path / "original", tmp_path / "relocated"
     _copy_installed_tree(original, version)
     _copy_installed_tree(relocated, version)
@@ -522,12 +521,13 @@ def test_persistent_history_survives_identical_tree_file_replacement(
 
 
 def test_legacy_tree_stamps_migrate_on_history_save_from_original_install(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: Engine,
 ) -> None:
     from pob_ai.web import sessions
 
-    with Engine(game="poe1", workers=1) as native:
-        version = str(native.info["latestTreeVersion"])
+    version = str(engine.info["latestTreeVersion"])
     original, relocated = tmp_path / "original", tmp_path / "relocated"
     _copy_installed_tree(original, version)
     _copy_installed_tree(relocated, version)
@@ -612,18 +612,19 @@ def test_history_keeps_the_latest_forty_edits(tmp_path: Path) -> None:
         )
 
 
-def test_switch_to_another_ascendancy_and_allocate_is_one_edit(tmp_path: Path) -> None:
-    with Engine(game="poe1", workers=1) as native:
-        native.new_build()
-        native.set_class("Witch", "Elementalist")
-        target = min(
-            (
-                node
-                for node in native.nodes(ascendancy="Elementalist", types=["Notable"])
-                if node.get("pathDist")
-            ),
-            key=lambda node: (node["pathDist"], node["id"]),
-        )["id"]
+def test_switch_to_another_ascendancy_and_allocate_is_one_edit(
+    tmp_path: Path,
+    engine: Engine,
+) -> None:
+    engine.set_class("Witch", "Elementalist")
+    target = min(
+        (
+            node
+            for node in engine.nodes(ascendancy="Elementalist", types=["Notable"])
+            if node.get("pathDist")
+        ),
+        key=lambda node: (node["pathDist"], node["id"]),
+    )["id"]
 
     with _client(tmp_path) as client:
         initial = _request(

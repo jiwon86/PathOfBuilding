@@ -115,8 +115,22 @@ module search path or add its containing directory with `LUA_CPATH='/path/to/mod
 Both platforms use the upstream checkout's `src/` and `runtime/lua/` files. `POB2_REPO_ROOT`
 selects the PoE2 checkout if it lives outside `pob_ai/out/PathOfBuilding-PoE2`.
 
+The checkout names its game: PoB2's `src/Modules/Build.lua` saves builds under the root element
+`PathOfBuilding2`, which PoB1 never writes (`pob_ai.games.detect_game_from_checkout`). `Engine`
+reads it before starting a worker, refuses a checkout of the other game, and starts the worker
+with `--game`; the host hands it to Lua, where every module asks `support.game` or
+`support.isPoE2`. Nothing tells the game from PoB's version strings: PoE2's leave 0.x behind with
+1.0. A source scan in `tests/engine/test_game_detection.py` keeps it so.
+
 ## PoB behaviour the commands account for
 
+- PoB refuses a build of a game version it does not support with a dialog: a tree version it does
+  not know (`TreeTab:Load`, "Unknown Passive Tree Version") or a game version other than its own
+  (`Build:Init` opens the conversion dialog). The load fails with PoB's own words, or with both
+  versions. A tree refused that way leaves PoB a tree tab without a spec, and PoB2's import tab
+  reads the outgoing build's sets as the next build starts (`ImportTab:RefreshBuildPlannerSets`)
+  and fails on the empty list, on every later build. `build.new` and the loads drop such a tab
+  first; `Build:Init` replaces it.
 - `tree.anoints` lists oil recipes from the active tree. Item specs accept `anoint` on editable
   amulets. A multi-anoint item keeps its current allocations and uses a spare enchant slot.
 - Craft specs accept one `bench` entry from `affixes(bench=True)` and one entry per Eldritch side
@@ -199,6 +213,19 @@ Found by testing on the latest tree; each has a test that fails without the hand
   so it survives a save, and item descriptions give `craftBase`, the listed name of their own
   base. PoB1 keys its bases by the listed name, as "Two-Stone Ring (Fire/Lightning)", so there
   `name`, `baseName` and `craftBase` agree.
+- PoB2's item editor lets an item have up to `base.socketLimit` rune sockets: four on body armour
+  and two-handed bases, three on the others that take them. That is the corrupted maximum; in the
+  game Artificer's Orbs give two and one, and only corruption adds the rest. `craft.bases` gives
+  the game's number as `runeSockets` (`crafting.runeSockets`), and an item description gives the
+  editor's as `maxRuneSockets`. A craft spec with `runes` and no `runeSockets` gets a socket for
+  each rune. PoE2's staves, wands, sceptres and foci are no weapons to PoB (`base.weapon` is
+  absent), so they have no `weaponForm`; `items.candidates` gives every entry's item `type`.
+- PoB 3.30 has supports a skill gem can only be imbued with, never socketed (`imbuedOnly`:
+  Constriction, Destitution and ten more). PoB's gem dropdown leaves them out
+  (`GemSelectControl:PopulateGemList`), but PoB calculates one placed in a socket group anyway:
+  linked, Constriction switches the other supports off, so a totem's skill reads as self-cast.
+  `gems.offered` is the dropdown's rule for every gem list of the bridge (`skills.gems`,
+  `skills.compatible_supports`, the interaction catalogue), and a gem spec naming one is refused.
 - Mageblood applies the magic utility flasks of the build whatever their in-use boxes say, and PoB
   reads those flasks from the item slots as they really are (`CalcPerform`, "Special handling of
   Mageblood"). When a what-if requests flask uptime, the bridge temporarily places the proposed

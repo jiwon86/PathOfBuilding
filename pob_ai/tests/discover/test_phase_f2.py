@@ -21,6 +21,7 @@ from pob_ai.discover import (
 )
 from pob_ai.engine import Engine, default_repo_root
 from pob_ai.engine.host import EngineHost
+from pob_ai.games import detect_game_from_checkout
 from pob_ai.validate import HONEST_COMBAT_CONFIG
 from pob_ai.search import (
     BuildSearchOptions,
@@ -265,7 +266,8 @@ def _measure_native(
     traces: list[tuple[int, list[tuple[str, dict[str, Any]]]]] | None = None,
 ) -> None:
     # 같은 네이티브 프로세스에서 실제 calcs.perform을 감싼다. 시간에는 파싱과 슬롯 검사도 포함된다.
-    host = EngineHost(default_repo_root())
+    root = default_repo_root()
+    host = EngineHost(root, detect_game_from_checkout(root))
     host.boot()
     try:
         runtime = host._runtime

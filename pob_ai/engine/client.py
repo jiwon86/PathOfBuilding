@@ -22,7 +22,7 @@ from pob_ai.games import (
     GameId,
     GameProfile,
     GameSelection,
-    detect_game_from_info,
+    detect_game_from_checkout,
     get_profile,
 )
 
@@ -120,7 +120,16 @@ class Engine:
         budget = worker_limit()
         self._batches = WhatIfBatches(min(workers or budget, budget), workers is None)
         self._repo_root = resolve_repo_root(repo_root, game=game)
-        self._requested_game: GameSelection = game
+        # The checkout names its game; the worker is told it and never infers it from versions.
+        try:
+            checkout_game = detect_game_from_checkout(self._repo_root)
+        except ValueError as error:
+            raise EngineStartupError(str(error)) from error
+        if game != "auto" and checkout_game != game:
+            raise EngineStartupError(
+                f"requested game={game!r}, but the checkout at {self._repo_root} is "
+                f"Path of Building for {checkout_game!r}"
+            )
         #: Seconds a command may take before the worker is stopped. May be changed between commands.
         self.request_timeout = request_timeout
         self._lock = threading.Lock()
@@ -140,6 +149,8 @@ class Engine:
                     "pob_ai.engine.worker",
                     "--repo-root",
                     str(self._repo_root),
+                    "--game",
+                    checkout_game,
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -168,16 +179,10 @@ class Engine:
                 )
             #: Versions and data volumes reported by the engine (see ``engine.info``).
             self.info: dict[str, Any] = self.call("engine.info")
-            detected_game: GameId = detect_game_from_info(self.info)
-            if self._requested_game != "auto" and detected_game != self._requested_game:
-                raise EngineStartupError(
-                    f"requested game={self._requested_game!r}, but checkout at "
-                    f"{self._repo_root} booted {detected_game!r}"
-                )
-            #: 이 워커가 구동 중인 게임 식별자 ("poe1" 또는 "poe2").
-            self.game: GameId = detected_game
+            #: 이 워커가 구동 중인 게임 식별자 ("poe1" 또는 "poe2"): 체크아웃이 정하고 워커가 보고한다.
+            self.game: GameId = checkout_game
             #: 현재 게임에 해당하는 불변 GameProfile.
-            self.profile: GameProfile = get_profile(detected_game)
+            self.profile: GameProfile = get_profile(checkout_game)
             self._batches.startup_seconds = perf_counter() - startup_started
             self._lease.ready()
             if _lease is None:
@@ -1129,6 +1134,10 @@ class Engine:
         base under. PoE2 lists a base name that several bases share with what sets each apart,
         as ``"Two-Stone Ring (+(12-16)% to Fire and Cold Resistances)"``, and refuses the shared
         name alone. ``baseName`` is the base name the item made of it carries.
+
+        Path of Exile 2: ``runeSockets`` is how many rune sockets Artificer's Orbs give an item of
+        the base in the game (two on body armour and two-handed items, one on the others that take
+        them); only corruption adds the further sockets the ``maxRuneSockets`` of an item allows.
         """
         return self.call("craft.bases", slot=slot)["bases"]
 
@@ -1214,7 +1223,9 @@ class Engine:
 
     def unique(self, title: str, *, base_name: str | None = None) -> dict[str, Any]:
         """Get native modifiers and variant choices. A base distinguishes same-title uniques."""
-        return self.call("items.unique", title=title, **_without_none(unique_base=base_name))
+        return self.call(
+            "items.unique", title=title, **_without_none(unique_base=base_name)
+        )
 
     def modifier_catalogue(self) -> dict[str, Any]:
         """Static unique and latest-tree modifier lines, their variant selectors and named

@@ -21,6 +21,15 @@ function M.weaponForm(base)
 	return data.weaponTypeInfo[base.type].oneHand and "one-hand" or "two-hand"
 end
 
+--- How many rune sockets Artificer's Orbs give a Path of Exile 2 item of the base in the game:
+--- two on body armour and two-handed items, one on any other item that takes rune sockets, nil on
+--- the rest and in Path of Exile 1. PoB2's editor allows two more (`socketLimit`), which only
+--- corruption adds.
+function M.runeSockets(base)
+	if not (support.isPoE2 and base.socketLimit and base.socketLimit > 0) then return nil end
+	return (base.type == "Body Armour" or base.tags.twohand) and 2 or 1
+end
+
 -- Affix type to the item field that holds the chosen affixes of that type, prefixes first.
 local AFFIX_LISTS = { { type = "Prefix", field = "prefixes" }, { type = "Suffix", field = "suffixes" } }
 -- These have no quality (makeItem).
@@ -516,6 +525,7 @@ function M.bases(slotName)
 				baseName = baseName,
 				type = base.type,
 				weaponForm = M.weaponForm(base),
+				runeSockets = M.runeSockets(base),
 				subType = base.subType,
 				rarity = rarityOf(base),
 				implicit = implicit,

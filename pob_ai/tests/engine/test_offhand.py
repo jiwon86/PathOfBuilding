@@ -4,7 +4,7 @@ the change, in both games."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -208,20 +208,13 @@ def test_slot_meta_puts_dual_wielding_on_the_weapon_set_pob_calculates(
     ]
 
 
-@pytest.fixture(scope="module")
-def poe2() -> Iterator[Engine]:
-    with Engine(game="poe2", workers=1) as engine:
-        yield engine
-
-
 @pytest.fixture
-def warrior(poe2: Engine) -> Engine:
+def warrior(poe2_engine: Engine) -> Engine:
     """A level 90 Warrior using Boneshatter."""
-    poe2.new_build()
-    poe2.set_class("Warrior")
-    poe2.set_level(90)
-    poe2.set_skills([{"gems": [{"name": "Boneshatter"}]}])
-    return poe2
+    poe2_engine.set_class("Warrior")
+    poe2_engine.set_level(90)
+    poe2_engine.set_skills([{"gems": [{"name": "Boneshatter"}]}])
+    return poe2_engine
 
 
 @needs_pob2

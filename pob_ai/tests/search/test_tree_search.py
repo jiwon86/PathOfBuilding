@@ -79,10 +79,11 @@ class Searched:
 
 
 @pytest.fixture(scope="module")
-def searched(shared_engine: Engine) -> Searched:
+def searched(engine_pool) -> Searched:
     """One search for damage on a level 30 Arc witch, shared by the tests that only look at it."""
-    result = search_tree(arc_witch(shared_engine), DAMAGE, QUICK)
-    return Searched(result, allocated_ids(shared_engine), shared_engine.save_xml())
+    eng = engine_pool.acquire("poe1")
+    result = search_tree(arc_witch(eng), DAMAGE, QUICK)
+    return Searched(result, allocated_ids(eng), eng.save_xml())
 
 
 def test_search_spends_the_points_better_than_taking_the_nearest_notables(

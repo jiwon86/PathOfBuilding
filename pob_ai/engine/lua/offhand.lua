@@ -16,7 +16,7 @@ local crafting = require("pob_ai.crafting")
 
 local M = { }
 
-local isPoE2 = tostring(liveTargetVersion or ""):match("^0_") ~= nil
+local isPoE2 = support.isPoE2
 
 local OFF_HAND = { ["Weapon 1"] = "Weapon 2", ["Weapon 1 Swap"] = "Weapon 2 Swap" }
 local MAIN_HAND = { ["Weapon 2"] = "Weapon 1", ["Weapon 2 Swap"] = "Weapon 1 Swap" }

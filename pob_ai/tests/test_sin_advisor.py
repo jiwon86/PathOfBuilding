@@ -173,29 +173,28 @@ def _assert_applied_delta(
 @pytest.mark.skipif(not HAS_POE2, reason="PoB2 checkout required")
 def test_mechanic_cards_explain_the_game_and_track_only_the_current_build(
     advisor_client: TestClient,
+    poe2_engine: Engine,
 ) -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Ranger", "Deadeye")
-        engine.set_level(90)
-        engine.equip("Weapon 1", raw="Rarity: NORMAL\nDualstring Bow")
-        engine.equip(
-            "Helmet",
-            raw="Rarity: Rare\nTest Hood\nViper Cap\n--------\nRequire 3 fewer enemies to be Surrounded",
-        )
-        engine.equip(
-            "Body Armour",
-            craft={"base": "Iron Cuirass", "itemLevel": 80},
-            runes=["Legacy of Bramblejack"],
-        )
-        engine.set_skills(
-            [{"gems": [{"name": "Lightning Arrow"}, {"name": "Defy II"}]}]
-        )
-        node = next(
-            n for n in engine.nodes(types=["Notable"]) if n["name"] == "Paranoia"
-        )
-        engine.allocate(node["id"])
-        code = engine.export_code()
+    poe2_engine.set_class("Ranger", "Deadeye")
+    poe2_engine.set_level(90)
+    poe2_engine.equip("Weapon 1", raw="Rarity: NORMAL\nDualstring Bow")
+    poe2_engine.equip(
+        "Helmet",
+        raw="Rarity: Rare\nTest Hood\nViper Cap\n--------\nRequire 3 fewer enemies to be Surrounded",
+    )
+    poe2_engine.equip(
+        "Body Armour",
+        craft={"base": "Iron Cuirass", "itemLevel": 80},
+        runes=["Legacy of Bramblejack"],
+    )
+    poe2_engine.set_skills(
+        [{"gems": [{"name": "Lightning Arrow"}, {"name": "Defy II"}]}]
+    )
+    node = next(
+        n for n in poe2_engine.nodes(types=["Notable"]) if n["name"] == "Paranoia"
+    )
+    poe2_engine.allocate(node["id"])
+    code = poe2_engine.export_code()
 
     client = advisor_client
     imported = client.post("/api/sessions/import", json={"game": "poe2", "code": code})
@@ -385,130 +384,128 @@ def test_advisor_keeps_a_keystone_even_if_refunding_it_raises_dps(
 
 
 @pytest.mark.skipif(not HAS_POE2, reason="PoB2 checkout required")
-def test_advisor_protects_allocated_ascendancy_notables_and_keeps_legal_edits() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Sorceress", "Stormweaver")
-        engine.set_level(90)
-        engine.set_skills([{"gems": [{"name": "Spark"}]}])
-        engine.set_config({"conditionEnemyShocked": True, "ShockStacks": 1})
-        ascendancy = {
-            node["name"]: node["id"] for node in engine.nodes(ascendancy="Stormweaver")
-        }
-        strike_twice = ascendancy["Strike Twice"]
-        apocalypse = next(
-            node["id"]
-            for node in engine.nodes(types=["Notable"])
-            if node["name"] == "Apocalypse"
-        )
-        engine.allocate(strike_twice)
-        engine.allocate(apocalypse)
-        original = engine.save_xml()
+def test_advisor_protects_allocated_ascendancy_notables_and_keeps_legal_edits(
+    poe2_engine: Engine,
+) -> None:
+    poe2_engine.set_class("Sorceress", "Stormweaver")
+    poe2_engine.set_level(90)
+    poe2_engine.set_skills([{"gems": [{"name": "Spark"}]}])
+    poe2_engine.set_config({"conditionEnemyShocked": True, "ShockStacks": 1})
+    ascendancy = {
+        node["name"]: node["id"] for node in poe2_engine.nodes(ascendancy="Stormweaver")
+    }
+    strike_twice = ascendancy["Strike Twice"]
+    apocalypse = next(
+        node["id"]
+        for node in poe2_engine.nodes(types=["Notable"])
+        if node["name"] == "Apocalypse"
+    )
+    poe2_engine.allocate(strike_twice)
+    poe2_engine.allocate(apocalypse)
+    original = poe2_engine.save_xml()
 
-        comparison = engine.what_if(
-            [{"removeNodes": [strike_twice]}], stats=["CombinedDPS"]
-        )
-        assert (
-            comparison["results"][0]["stats"]["CombinedDPS"]
-            > comparison["base"]["stats"]["CombinedDPS"]
-        )
+    comparison = poe2_engine.what_if(
+        [{"removeNodes": [strike_twice]}], stats=["CombinedDPS"]
+    )
+    assert (
+        comparison["results"][0]["stats"]["CombinedDPS"]
+        > comparison["base"]["stats"]["CombinedDPS"]
+    )
 
-        cards = node_recommendations(engine, "dps", "en", limit=100)
-        moves = {(card["applyPayload"]["type"], card["nodeId"]) for card in cards}
-        assert ("deallocate_node", strike_twice) not in moves
-        assert ("deallocate_node", apocalypse) in moves
-        assert ("allocate_node", ascendancy["Constant Gale"]) in moves
-        assert engine.save_xml() == original
-
-
-@pytest.mark.skipif(not HAS_POE2, reason="PoB2 checkout required")
-def test_advisor_does_not_trade_mana_recoup_for_more_life_regen() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Sorceress", "Stormweaver")
-        engine.set_level(94)
-        engine.set_skills([{"gems": [{"name": "Spark"}]}])
-        engine.set_config({}, custom_mods="Regenerate 100 Life per second")
-        adverse_growth = next(
-            node["id"]
-            for node in engine.nodes(types=["Notable"])
-            if node["name"] == "Adverse Growth"
-        )
-        engine.allocate(adverse_growth)
-
-        comparison = engine.what_if(
-            [{"removeNodes": [adverse_growth]}],
-            stats=["LifeRegenRecovery", "ManaRecoup"],
-        )
-        before = comparison["base"]["stats"]
-        after = comparison["results"][0]["stats"]
-        assert after["LifeRegenRecovery"] > before["LifeRegenRecovery"]
-        assert after["ManaRecoup"] < before["ManaRecoup"]
-
-        cards = node_recommendations(engine, "sustain", "en", limit=100)
-        assert not any(
-            card["applyPayload"]
-            == {"type": "deallocate_node", "nodeId": adverse_growth}
-            for card in cards
-        )
+    cards = node_recommendations(poe2_engine, "dps", "en", limit=100)
+    moves = {(card["applyPayload"]["type"], card["nodeId"]) for card in cards}
+    assert ("deallocate_node", strike_twice) not in moves
+    assert ("deallocate_node", apocalypse) in moves
+    assert ("allocate_node", ascendancy["Constant Gale"]) in moves
+    assert poe2_engine.save_xml() == original
 
 
 @pytest.mark.skipif(not HAS_POE2, reason="PoB2 checkout required")
-def test_advisor_does_not_refund_a_passive_with_a_dormant_combat_condition() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Sorceress", "Stormweaver")
-        engine.set_level(94)
-        engine.set_skills([{"gems": [{"name": "Spark"}]}])
-        engine.set_config({"conditionFullLife": True})
-        barrage = next(
-            node["id"]
-            for node in engine.nodes(types=["Notable"])
-            if node["name"] == "Final Barrage"
-        )
-        engine.allocate(barrage)
+def test_advisor_does_not_trade_mana_recoup_for_more_life_regen(
+    poe2_engine: Engine,
+) -> None:
+    poe2_engine.set_class("Sorceress", "Stormweaver")
+    poe2_engine.set_level(94)
+    poe2_engine.set_skills([{"gems": [{"name": "Spark"}]}])
+    poe2_engine.set_config({}, custom_mods="Regenerate 100 Life per second")
+    adverse_growth = next(
+        node["id"]
+        for node in poe2_engine.nodes(types=["Notable"])
+        if node["name"] == "Adverse Growth"
+    )
+    poe2_engine.allocate(adverse_growth)
 
-        low_life = {"conditionFullLife": False, "conditionLowLife": True}
-        comparison = engine.what_if(
-            [
-                {"removeNodes": [barrage]},
-                {"config": low_life},
-                {"config": low_life, "removeNodes": [barrage]},
-            ],
-            stats=["CombinedDPS"],
-        )
-        refunded, low, low_refunded = (
-            result["stats"]["CombinedDPS"] for result in comparison["results"]
-        )
-        assert refunded > comparison["base"]["stats"]["CombinedDPS"]
-        assert low_refunded < low
+    comparison = poe2_engine.what_if(
+        [{"removeNodes": [adverse_growth]}],
+        stats=["LifeRegenRecovery", "ManaRecoup"],
+    )
+    before = comparison["base"]["stats"]
+    after = comparison["results"][0]["stats"]
+    assert after["LifeRegenRecovery"] > before["LifeRegenRecovery"]
+    assert after["ManaRecoup"] < before["ManaRecoup"]
 
-        cards = node_recommendations(engine, "dps", "en", limit=100)
-        assert not any(
-            card["applyPayload"] == {"type": "deallocate_node", "nodeId": barrage}
-            for card in cards
-        )
+    cards = node_recommendations(poe2_engine, "sustain", "en", limit=100)
+    assert not any(
+        card["applyPayload"] == {"type": "deallocate_node", "nodeId": adverse_growth}
+        for card in cards
+    )
+
+
+@pytest.mark.skipif(not HAS_POE2, reason="PoB2 checkout required")
+def test_advisor_does_not_refund_a_passive_with_a_dormant_combat_condition(
+    poe2_engine: Engine,
+) -> None:
+    poe2_engine.set_class("Sorceress", "Stormweaver")
+    poe2_engine.set_level(94)
+    poe2_engine.set_skills([{"gems": [{"name": "Spark"}]}])
+    poe2_engine.set_config({"conditionFullLife": True})
+    barrage = next(
+        node["id"]
+        for node in poe2_engine.nodes(types=["Notable"])
+        if node["name"] == "Final Barrage"
+    )
+    poe2_engine.allocate(barrage)
+
+    low_life = {"conditionFullLife": False, "conditionLowLife": True}
+    comparison = poe2_engine.what_if(
+        [
+            {"removeNodes": [barrage]},
+            {"config": low_life},
+            {"config": low_life, "removeNodes": [barrage]},
+        ],
+        stats=["CombinedDPS"],
+    )
+    refunded, low, low_refunded = (
+        result["stats"]["CombinedDPS"] for result in comparison["results"]
+    )
+    assert refunded > comparison["base"]["stats"]["CombinedDPS"]
+    assert low_refunded < low
+
+    cards = node_recommendations(poe2_engine, "dps", "en", limit=100)
+    assert not any(
+        card["applyPayload"] == {"type": "deallocate_node", "nodeId": barrage}
+        for card in cards
+    )
 
 
 @pytest.mark.skipif(not HAS_POE2, reason="PoB2 checkout required")
 def test_advisor_explains_inactive_native_shock_stacks(
     advisor_client: TestClient,
+    poe2_engine: Engine,
 ) -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Sorceress", "Stormweaver")
-        engine.set_level(90)
-        engine.set_skills([{"gems": [{"name": "Spark", "level": 1}]}])
-        assert combat_configuration_hints(engine) == []
-        strike_twice = next(
-            node["id"]
-            for node in engine.nodes(ascendancy="Stormweaver", types=["Notable"])
-            if node["name"] == "Strike Twice"
-        )
-        engine.allocate(strike_twice)
-        # The native count can say two even though no shock is applied to the target.
-        engine.set_config({"ShockStacks": 2})
-        code = engine.export_code()
+    poe2_engine.set_class("Sorceress", "Stormweaver")
+    poe2_engine.set_level(90)
+    poe2_engine.set_skills([{"gems": [{"name": "Spark", "level": 1}]}])
+    assert combat_configuration_hints(poe2_engine) == []
+    strike_twice = next(
+        node["id"]
+        for node in poe2_engine.nodes(ascendancy="Stormweaver", types=["Notable"])
+        if node["name"] == "Strike Twice"
+    )
+    poe2_engine.allocate(strike_twice)
+    # The native count can say two even though no shock is applied to the target.
+    poe2_engine.set_config({"ShockStacks": 2})
+    code = poe2_engine.export_code()
 
     client = advisor_client
     imported = client.post("/api/sessions/import", json={"game": "poe2", "code": code})

@@ -76,51 +76,52 @@ def test_poe1_equipped_tooltips_include_modifiers_and_visible_socket_groups(
     not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
     reason="requires a PoB2 checkout",
 )
-def test_poe2_equipped_tooltips_include_reload_runes_and_charm_properties() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.equip(
-            "Weapon 1",
-            raw=(
-                "Rarity: RARE\nTest Crossbow\nMakeshift Crossbow\n"
-                "Quality: 20\nItem Level: 84\nImplicits: 0\n"
-                "Adds 2 to 5 Fire Damage\nTwice Corrupted"
-            ),
-        )
-        base = engine.item_bases("Body Armour")[0]["name"]
-        rune = engine.runes(base=base)["runes"][0]["name"]
-        engine.equip("Body Armour", craft={"base": base, "itemLevel": 80}, runes=[rune])
-        engine.equip("Flask 1", raw="Rarity: NORMAL\nColossal Life Flask")
-        engine.equip("Charm 1", craft={"base": "Amethyst Charm", "itemLevel": 80})
+def test_poe2_equipped_tooltips_include_reload_runes_and_charm_properties(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.equip(
+        "Weapon 1",
+        raw=(
+            "Rarity: RARE\nTest Crossbow\nMakeshift Crossbow\n"
+            "Quality: 20\nItem Level: 84\nImplicits: 0\n"
+            "Adds 2 to 5 Fire Damage\nTwice Corrupted"
+        ),
+    )
+    base = engine.item_bases("Body Armour")[0]["name"]
+    rune = engine.runes(base=base)["runes"][0]["name"]
+    engine.equip("Body Armour", craft={"base": base, "itemLevel": 80}, runes=[rune])
+    engine.equip("Flask 1", raw="Rarity: NORMAL\nColossal Life Flask")
+    engine.equip("Charm 1", craft={"base": "Amethyst Charm", "itemLevel": 80})
 
-        items = _equipped(engine)
-        weapon = items["Weapon 1"]
-        assert weapon["corrupted"] is True and weapon["quality"] == 20
-        assert weapon["itemLevel"] == 84
-        assert weapon["implicits"] == []
-        assert weapon["explicits"] == ["Adds 2 to 5 Fire Damage"]
-        assert weapon["properties"]["reloadTime"] == pytest.approx(0.8)
-        assert weapon["properties"]["fireMin"] == 2
-        assert weapon["properties"]["fireMax"] == 5
-        assert "weaponRange" not in weapon["properties"]
-        detail = engine.get_item("Weapon 1")["item"]
-        assert "Test Crossbow" in detail.pop("raw")
-        assert detail == weapon
+    items = _equipped(engine)
+    weapon = items["Weapon 1"]
+    assert weapon["corrupted"] is True and weapon["quality"] == 20
+    assert weapon["itemLevel"] == 84
+    assert weapon["implicits"] == []
+    assert weapon["explicits"] == ["Adds 2 to 5 Fire Damage"]
+    assert weapon["properties"]["reloadTime"] == pytest.approx(0.8)
+    assert weapon["properties"]["fireMin"] == 2
+    assert weapon["properties"]["fireMax"] == 5
+    assert "weaponRange" not in weapon["properties"]
+    detail = engine.get_item("Weapon 1")["item"]
+    assert "Test Crossbow" in detail.pop("raw")
+    assert detail == weapon
 
-        armour = items["Body Armour"]
-        assert armour["runes"] == [rune] and armour["runeSockets"] >= 1
-        assert "sockets" not in armour
-        assert any(
-            armour["properties"].get(stat, 0) > 0
-            for stat in ("armour", "evasion", "energyShield", "ward")
-        )
-        flask = items["Flask 1"]["properties"]
-        assert flask["lifeTotal"] > 0 and flask["duration"] > 0
-        assert 0 < flask["chargesUsed"] <= flask["chargesMax"]
-        charm = items["Charm 1"]
-        assert charm["implicits"]
-        assert charm["properties"]["duration"] > 0
-        assert (
-            0 < charm["properties"]["chargesUsed"] <= charm["properties"]["chargesMax"]
-        )
-        assert "lifeTotal" not in charm["properties"]
+    armour = items["Body Armour"]
+    assert armour["runes"] == [rune] and armour["runeSockets"] >= 1
+    assert "sockets" not in armour
+    assert any(
+        armour["properties"].get(stat, 0) > 0
+        for stat in ("armour", "evasion", "energyShield", "ward")
+    )
+    flask = items["Flask 1"]["properties"]
+    assert flask["lifeTotal"] > 0 and flask["duration"] > 0
+    assert 0 < flask["chargesUsed"] <= flask["chargesMax"]
+    charm = items["Charm 1"]
+    assert charm["implicits"]
+    assert charm["properties"]["duration"] > 0
+    assert (
+        0 < charm["properties"]["chargesUsed"] <= charm["properties"]["chargesMax"]
+    )
+    assert "lifeTotal" not in charm["properties"]

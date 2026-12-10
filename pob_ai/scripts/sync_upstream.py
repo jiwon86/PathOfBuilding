@@ -466,21 +466,33 @@ def refresh_i18n_bundles(
     return manifest
 
 
+def resolve_compat_gate_files(
+    repo_root: Path = REPO_ROOT,
+    required_files: tuple[str, ...] = DEFAULT_COMPAT_TESTS,
+) -> list[str]:
+    """필수 호환성 게이트 테스트 파일이 하나라도 누락되면 즉시 Fail-Loud 실패한다."""
+    missing = [rel for rel in required_files if not (repo_root / rel).is_file()]
+    if missing:
+        raise SyncError(
+            "필수 업스트림 호환성 게이트 테스트 파일이 누락되었습니다: "
+            + ", ".join(missing)
+        )
+    return list(required_files)
+
+
 def run_compat_gate(repo_root: Path = REPO_ROOT) -> list[str]:
     """업스트림 호환성 핵심 회귀 테스트 게이트를 실행한다."""
-    existing = [rel for rel in DEFAULT_COMPAT_TESTS if (repo_root / rel).is_file()]
-    if not existing:
-        raise SyncError("실행할 업스트림 호환성 테스트 파일을 찾지 못했습니다.")
+    required = resolve_compat_gate_files(repo_root)
     env = os.environ.copy()
     env["PYTHONPATH"] = str(repo_root)
-    print(f"[게이트] 호환성 pytest {len(existing)}개 파일 실행 중...")
+    print(f"[게이트] 호환성 pytest {len(required)}개 파일 실행 중...")
     _run(
-        [sys.executable, "-m", "pytest", "-q", *existing],
+        [sys.executable, "-m", "pytest", "-q", *required],
         cwd=repo_root,
         env=env,
         capture=False,
     )
-    return existing
+    return required
 
 
 def _print_check_human(report: dict[str, Any]) -> None:

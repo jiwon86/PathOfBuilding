@@ -41,7 +41,6 @@ def test_poe2_engine_end_to_end() -> None:
         assert e.game == "poe2"
         assert e.profile is POE2_PROFILE
         assert e.info["game"] == "poe2"
-        assert str(e.info["liveTargetVersion"]).startswith("0_")
 
         e.new_build("PoE2 Phase1 Test")
         e.set_level(90)

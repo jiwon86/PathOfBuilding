@@ -33,6 +33,13 @@ local function startBuild(name, xmlText)
 	-- Build:Init resets its output revision to 1. PoB2 can otherwise reuse a
 	-- previous build's Time-Lost jewel modifiers in its first sidebar calculation.
 	wipeGlobalCache()
+	-- PoB2's import tab reads the outgoing build's tree, skill and item sets as the next build starts
+	-- (ImportTab:RefreshBuildPlannerSets) and fails on an empty list, then on every later build. A
+	-- build PoB refused at a tree version it does not know leaves a tree tab without a spec; it is
+	-- dropped, as Build:Init replaces it, so the next build starts as PoB's first one does.
+	if build.treeTab and not build.treeTab.specList[1] then
+		build.treeTab = nil
+	end
 	main:SetMode("BUILD", false, name, xmlText)
 	local ok, err = pcall(support.runFrame)
 	local ready = ok and main.mode == "BUILD" and not main.newMode and build.targetVersion ~= nil
@@ -50,9 +57,23 @@ local function startBuild(name, xmlText)
 	if not ok then
 		reason = type(err) == "table" and err.message or tostring(err)
 	elseif main.mode == "BUILD" and build.targetVersion == nil then
-		reason = "the build targets a pre-3.0 game version and has to be converted in the Path of Building app first"
+		-- PoB opens its conversion dialog for a build whose game version is not its own (Build:Init).
+		local made = xmlText and xmlText:match('<Build%s[^>]-targetVersion="([^"]+)"') or legacyTargetVersion
+		reason = "the build targets game version " .. made .. ", not this Path of Building's " .. liveTargetVersion
+			.. ": an older build loads only after converting it in the Path of Building app, a newer one needs a newer Path of Building"
 	else
 		reason = "Path of Building rejected the build"
+		-- PoB says why in a message, as for a passive tree version it does not know (TreeTab:Load).
+		local popup = main.popups[1]
+		local lines = { }
+		for _, control in ipairs(popup and popup.controls or { }) do
+			if type(control.label) == "string" and control.label ~= "" then
+				lines[#lines + 1] = StripEscapes(control.label)
+			end
+		end
+		if #lines > 0 then
+			reason = reason .. (popup.title and " (" .. popup.title .. ")" or "") .. ": " .. table.concat(lines, " ")
+		end
 	end
 	-- Leave the engine settled: drop the dialog it may have opened and let a queued switch to its
 	-- build list run, so the next build.new or build.load_xml starts from a clean state.

@@ -22,41 +22,42 @@ def _measured(preview: dict[str, Any], key: str) -> dict[str, float]:
 
 
 @pytest.mark.skipif(not _POE2, reason="requires a PoB2 checkout")
-def test_weapon_set_and_attribute_preview_follows_the_chosen_path() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Sorceress", "Stormweaver")
-        engine.set_level(90)
-        engine.set_skills([{"gems": [{"name": "Spark"}]}])
-        target = next(
-            n
-            for n in engine.nodes(allocated=False, max_path_dist=4, paths=True)
-            if n.get("isAttribute") and n["pathDist"] >= 2
+def test_weapon_set_and_attribute_preview_follows_the_chosen_path(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Sorceress", "Stormweaver")
+    engine.set_level(90)
+    engine.set_skills([{"gems": [{"name": "Spark"}]}])
+    target = next(
+        n
+        for n in engine.nodes(allocated=False, max_path_dist=4, paths=True)
+        if n.get("isAttribute") and n["pathDist"] >= 2
+    )
+    xml = engine.save_xml()
+    for attr, mode in [("Int", 1), ("Dex", 2), ("Str", 0)]:
+        preview = engine.node_delta(
+            target["id"], _STATS, attribute=attr, weapon_set=mode
         )
+        assert preview["pathIds"] == target["path"]
+        assert _measured(preview, "before") == engine.evaluate(_STATS)["stats"]
+        assert engine.save_xml() == xml
+        actual = engine.allocate(target["id"], attribute=attr, weapon_set=mode)
+        assert actual["allocated"] == preview["pathIds"]
+        assert _measured(preview, "after") == pytest.approx(
+            engine.evaluate(_STATS)["stats"]
+        )
+        if mode == 2:
+            before_switch = engine.what_if([{}], stats=["Dex"])["base"]["stats"][
+                "Dex"
+            ]
+            engine.set_weapon_set(2)
+            assert (
+                engine.what_if([{}], stats=["Dex"])["base"]["stats"]["Dex"]
+                > before_switch
+            )
+        engine.load_xml(xml)
         xml = engine.save_xml()
-        for attr, mode in [("Int", 1), ("Dex", 2), ("Str", 0)]:
-            preview = engine.node_delta(
-                target["id"], _STATS, attribute=attr, weapon_set=mode
-            )
-            assert preview["pathIds"] == target["path"]
-            assert _measured(preview, "before") == engine.evaluate(_STATS)["stats"]
-            assert engine.save_xml() == xml
-            actual = engine.allocate(target["id"], attribute=attr, weapon_set=mode)
-            assert actual["allocated"] == preview["pathIds"]
-            assert _measured(preview, "after") == pytest.approx(
-                engine.evaluate(_STATS)["stats"]
-            )
-            if mode == 2:
-                before_switch = engine.what_if([{}], stats=["Dex"])["base"]["stats"][
-                    "Dex"
-                ]
-                engine.set_weapon_set(2)
-                assert (
-                    engine.what_if([{}], stats=["Dex"])["base"]["stats"]["Dex"]
-                    > before_switch
-                )
-            engine.load_xml(xml)
-            xml = engine.save_xml()
 
 
 def test_filled_cluster_socket_preview_includes_removed_subgraph(witch: Engine) -> None:
@@ -123,27 +124,28 @@ def test_unmodelled_intermediate_node_lines_survive_the_hover(witch: Engine) -> 
 
 
 @pytest.mark.skipif(not _POE2, reason="requires a PoB2 checkout")
-def test_import_discards_previous_time_lost_jewel_modifiers() -> None:
+def test_import_discards_previous_time_lost_jewel_modifiers(
+    poe2_engine: Engine,
+) -> None:
     def ruby(strength: int) -> str:
         return (
             "Rarity: RARE\nTest Ruby\nTime-Lost Ruby\nItem Level: 79\nRadius: Small\nImplicits: 0\n"
             f"Small Passive Skills in Radius also grant +{strength} to Strength"
         )
 
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.set_class("Warrior")
-        engine.set_level(90)
-        # A Warrior socket and its nearby shield, stun and rage passives on tree 0_5.
-        for node_id in (26725, 49198, 21885, 52126, 14176, 58838):
-            if node_id not in {n["id"] for n in engine.nodes(allocated=True)}:
-                engine.allocate(node_id)
-        engine.equip("Jewel 26725", raw=ruby(4))
-        saved = engine.save_xml()
-        original = engine.evaluate(["Str"])["stats"]
-        engine.equip("Jewel 26725", raw=ruby(1))
-        assert engine.evaluate(["Str"])["stats"]["Str"] < original["Str"]
-        engine.load_xml(saved)
-        assert engine.evaluate(["Str"])["stats"] == original
-        preview = engine.node_delta(49198, ["Str"])
-        assert _measured(preview, "before") == original
+    engine = poe2_engine
+    engine.set_class("Warrior")
+    engine.set_level(90)
+    # A Warrior socket and its nearby shield, stun and rage passives on tree 0_5.
+    for node_id in (26725, 49198, 21885, 52126, 14176, 58838):
+        if node_id not in {n["id"] for n in engine.nodes(allocated=True)}:
+            engine.allocate(node_id)
+    engine.equip("Jewel 26725", raw=ruby(4))
+    saved = engine.save_xml()
+    original = engine.evaluate(["Str"])["stats"]
+    engine.equip("Jewel 26725", raw=ruby(1))
+    assert engine.evaluate(["Str"])["stats"]["Str"] < original["Str"]
+    engine.load_xml(saved)
+    assert engine.evaluate(["Str"])["stats"] == original
+    preview = engine.node_delta(49198, ["Str"])
+    assert _measured(preview, "before") == original

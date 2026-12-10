@@ -34,6 +34,8 @@ _KNOWN_CLASSES: dict[GameId, dict[str, tuple[str, ...]]] = {
         "Mercenary": ("Tactician", "Witchhunter", "Gemling Legionnaire"),
         "Monk": ("Martial Artist", "Invoker", "Acolyte of Chayula"),
         "Druid": ("Oracle", "Shaman"),
+        "Duelist": (),
+        "Shadow": (),
     },
 }
 _KNOWN_BLOODLINES = (

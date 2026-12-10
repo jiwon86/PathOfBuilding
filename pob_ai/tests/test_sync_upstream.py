@@ -123,8 +123,19 @@ def test_update_pinned_poe2_revisions_fails_loud_if_stage_missing(
         su.update_pinned_poe2_revisions(new_sha, tmp_path)
 
 
+def test_resolve_compat_gate_files_fails_loud_when_any_required_missing(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.py").write_text("", encoding="utf-8")
+    with pytest.raises(su.SyncError, match="missing_gate.py"):
+        su.resolve_compat_gate_files(
+            tmp_path, required_files=("a.py", "missing_gate.py")
+        )
+
+
 def test_live_repo_pins_are_consistent_without_network() -> None:
     report = su.check_status(fetch=False)
     assert report["pins"]["matchesLocalPoe2"] is True
     assert report["poe2"]["tree"]["latest_version"] is not None
     assert len(report["poe2"]["tree"]["classes"]) >= 8
+    assert su.resolve_compat_gate_files() == list(su.DEFAULT_COMPAT_TESTS)

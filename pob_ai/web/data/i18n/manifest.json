@@ -39,11 +39,11 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 6920345,
+          "bytes": 6931689,
           "coverage": {
             "classes": 28,
             "exactStats": 26346,
-            "gems": 917,
+            "gems": 1177,
             "items": 6415,
             "nativeTreeNamesMatched": 2870,
             "nativeTreeNodeIdsInSource": 2863,
@@ -53,9 +53,10 @@
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 7,
             "nodesById": 3057,
-            "statTemplates": 20441
+            "statTemplates": 20441,
+            "supportNamesAddedFromSource": 260
           },
-          "sha256": "17231550899c03e4a2cea36e09e34e1c97ced359b52359c497649deb3ba843ed",
+          "sha256": "b20f23ef60561259ce79ca1d15123d7d9df5ea9e2eac1b07475734aad9b2dee1",
           "sourceCacheFingerprintSha256": "7f4996eaa9099a75d7d8018a5673617019786df4a6873945da4ba3c31e1d2ac3",
           "sourceCacheFormat": 3,
           "sources": [
@@ -115,12 +116,12 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 6289906,
+          "bytes": 6290301,
           "coverage": {
             "classes": 31,
             "exactStats": 21138,
-            "gems": 1377,
-            "items": 3852,
+            "gems": 1386,
+            "items": 3854,
             "nativeTreeNamesMatched": 4910,
             "nativeTreeNodeIdsInSource": 1936,
             "nativeTreeNodeIdsNameMatched": 1932,
@@ -129,9 +130,10 @@
             "nodeNamesAddedFromClasses": 6,
             "nodeNamesAddedFromForbiddenJewels": 0,
             "nodesById": 3007,
-            "statTemplates": 22712
+            "statTemplates": 22712,
+            "supportNamesAddedFromSource": 0
           },
-          "sha256": "8e6ad084bb63eb55bc798d66e62a4f6887441eb50cb6cace9bb9a536bdddb02c",
+          "sha256": "a327c36212658dbb2b35e3a9d566bd0f80096c74ab2eb56d72fa8d847203f586",
           "sourceCacheFingerprintSha256": "6bd7c33113ebcf885e0636701dedf63da8d0b1e88ce06e9eef882c255d075c56",
           "sourceCacheFormat": 3,
           "sources": [

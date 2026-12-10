@@ -5,7 +5,9 @@
 -- and then installs the JSON dispatcher (see bridge.lua).
 --
 -- Set by the Python host before this chunk runs:
---   __pob_ai_sources : table<string, string>   Lua source of every bridge module, keyed by module name
+--   __pob_ai_sources  : table<string, string>   Lua source of every bridge module, keyed by module name
+--   __pob_ai_checkout : { game = "poe1"|"poe2" } the game of the checkout, which the host reads from the
+--                       root element the checkout saves builds under (support.game hands it to modules)
 
 -- Bridge modules are handed over as source text so that they load the same way wherever the package
 -- lives (the engine itself only ever uses paths relative to src/).

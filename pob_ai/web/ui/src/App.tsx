@@ -154,6 +154,7 @@ const MainApp: React.FC = () => {
   } = useGameI18n();
   const { ensureKeywords, closeAll: closeKeywordPopups } = usePoeKeywords();
   const [gamesAvailable, setGamesAvailable] = useState({ poe1: true, poe2: false });
+  const [pobVersions, setPobVersions] = useState<{ poe1?: string | null; poe2?: string | null }>({});
   const [state, setState] = useState<BuildState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("tree");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -255,7 +256,10 @@ const MainApp: React.FC = () => {
   useEffect(() => {
     void api
       .health()
-      .then((h) => setGamesAvailable(h.games))
+      .then((h) => {
+        setGamesAvailable(h.games);
+        if (h.versions) setPobVersions(h.versions);
+      })
       .catch(() => {});
     return () => {
       sseRef.current?.close();
@@ -1416,6 +1420,7 @@ const MainApp: React.FC = () => {
         ) : (
           <HeroIndex
             gamesAvailable={gamesAvailable}
+            pobVersions={pobVersions}
             recentBuilds={recentBuilds}
             onLoaded={handleLoaded}
             onResumeRecent={handleResumeRecent}
@@ -1465,6 +1470,14 @@ const MainApp: React.FC = () => {
                 >
                   {errorCount > 0 ? <ShieldAlert size={14} /> : <ShieldCheck size={14} />}
                 </button>
+                {pobVersions[state.game] && (
+                  <div
+                    className="sidebar-rail-version"
+                    title={`${state.game === "poe2" ? "PoB 2" : "PoB 1"} v${pobVersions[state.game]}`}
+                  >
+                    v{pobVersions[state.game]}
+                  </div>
+                )}
               </div>
             ) : (
               <>
@@ -1811,6 +1824,16 @@ const MainApp: React.FC = () => {
                           : w}
                       </div>
                     ))}
+                  </div>
+                )}
+
+                {/* 좌측 하단 원본 PoB 버전 표기 (은은한 회색) */}
+                {pobVersions[state.game] && (
+                  <div className="sidebar-pob-version">
+                    {state.game === "poe2" ? "PoB 2" : "PoB 1"} v{pobVersions[state.game]}
+                    {state.summary.treeVersion
+                      ? ` · ${state.summary.treeVersion.replace(/_/g, ".")}`
+                      : ""}
                   </div>
                 )}
               </>

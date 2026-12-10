@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -17,18 +16,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module")
-def poe2() -> Iterator[Engine]:
-    with Engine(game="poe2", workers=1) as engine:
-        yield engine
-
-
 @pytest.fixture
-def warrior(poe2: Engine) -> Engine:
-    poe2.new_build()
-    poe2.set_class("Warrior")
-    poe2.set_level(70)
-    return poe2
+def warrior(poe2_engine: Engine) -> Engine:
+    poe2_engine.set_class("Warrior")
+    poe2_engine.set_level(70)
+    return poe2_engine
 
 
 def _plain_body(engine: Engine) -> tuple[dict[str, Any], int, str]:
@@ -112,6 +104,36 @@ def test_a_prediction_with_rune_sockets_equals_equipping_them(warrior: Engine) -
     predicted = warrior.what_if([{"item": {"slot": BODY, **spec}}], stats=stats)
     warrior.equip(BODY, craft=craft, rune_sockets=3, runes=[rune, rune])
     assert predicted["results"][0]["stats"] == warrior.evaluate(stats)["stats"]
+
+
+def test_bases_say_how_many_rune_sockets_artificers_orbs_give(
+    warrior: Engine, engine: Engine
+) -> None:
+    # Two on body armour and two-handed items and one on the others that take them. PoB2's editor
+    # allows two more, which only corruption adds.
+    expected = {
+        2: {BODY, "Bow", "Crossbow", "Staff", "Talisman", "Two Hand Mace"},
+        1: {"Helmet", "Gloves", "Boots", "Shield", "Focus", "Spear", "Wand", "Sceptre"},
+        None: {"Amulet", "Ring", "Belt"},
+    }
+    counts: dict[str, set[Any]] = {}
+    socketed: dict[tuple[str, Any], dict[str, Any]] = {}
+    for slot in (BODY, "Helmet", "Gloves", "Boots", "Weapon 1", "Weapon 2"):
+        for base in warrior.item_bases(slot):
+            counts.setdefault(base["type"], set()).add(base.get("runeSockets"))
+            socketed.setdefault((base["type"], base.get("subType")), base)
+    for slot in ("Amulet", "Ring 1", "Belt"):
+        for base in warrior.item_bases(slot):
+            counts.setdefault(base["type"], set()).add(base.get("runeSockets"))
+    for count, kinds in expected.items():
+        for kind in kinds:
+            assert counts[kind] == {count}, kind
+    for base in socketed.values():
+        editor = warrior.runes(base=base["name"])["sockets"]
+        assert editor == base["runeSockets"] + 2, base["name"]
+
+    # Path of Exile 1 has no rune sockets.
+    assert not any("runeSockets" in base for base in engine.item_bases(BODY))
 
 
 def test_only_items_that_take_augments_report_rune_sockets(

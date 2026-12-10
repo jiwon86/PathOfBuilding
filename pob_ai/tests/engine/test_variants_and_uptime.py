@@ -68,19 +68,20 @@ def test_native_alternate_slots_and_partial_raw_selection(engine: Engine) -> Non
     not (default_poe2_repo_root() / "src/HeadlessWrapper.lua").is_file(),
     reason="requires a PoB2 checkout",
 )
-def test_poe2_grouped_unique_keeps_selected_mods_and_raw_after_import() -> None:
-    with Engine(game="poe2", workers=1) as engine:
-        engine.new_build()
-        engine.equip(
-            "Body Armour", unique="Atziri's Splendour", variant_groups={"1": 3, "2": 6}
-        )
-        item = engine.get_item("Body Armour")["item"]
-        assert any(line.endswith("also Boots") for line in item["explicits"])
-        assert "(200-300)% increased Armour" in item["explicits"]
-        engine.import_code(engine.export_code())
-        reloaded = engine.get_item("Body Armour")["item"]
-        assert reloaded["raw"] == item["raw"]
-        assert reloaded["explicits"] == item["explicits"]
+def test_poe2_grouped_unique_keeps_selected_mods_and_raw_after_import(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.equip(
+        "Body Armour", unique="Atziri's Splendour", variant_groups={"1": 3, "2": 6}
+    )
+    item = engine.get_item("Body Armour")["item"]
+    assert any(line.endswith("also Boots") for line in item["explicits"])
+    assert "(200-300)% increased Armour" in item["explicits"]
+    engine.import_code(engine.export_code())
+    reloaded = engine.get_item("Body Armour")["item"]
+    assert reloaded["raw"] == item["raw"]
+    assert reloaded["explicits"] == item["explicits"]
 
 
 def _flask(engine: Engine) -> None:

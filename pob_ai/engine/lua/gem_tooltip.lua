@@ -3,7 +3,7 @@ local support = require("pob_ai.support")
 local gems = require("pob_ai.gems")
 
 local M = { }
-local isPoE2 = tostring(liveTargetVersion or ""):match("^0_") ~= nil
+local isPoE2 = support.isPoE2
 local reservations = {
 	{ "manaReservationFlat", "Mana" }, { "manaReservationPercent", "% Mana" },
 	{ "lifeReservationFlat", "Life" }, { "lifeReservationPercent", "% Life" },

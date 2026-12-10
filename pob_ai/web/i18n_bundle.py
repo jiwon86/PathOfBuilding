@@ -18,7 +18,11 @@ from pob_ai.games import GameId
 
 from .config_i18n import config_translations
 from .keywords import KeywordCatalog, KeywordsUnavailableError
-from .localization import LocalizationCatalog, LocalizationUnavailableError
+from .localization import (
+    LocalizationCatalog,
+    LocalizationUnavailableError,
+    character_names,
+)
 from .localization_io import DEFAULT_I18N_CACHE
 
 BundleKind = Literal["ko", "keywords", "config-i18n"]
@@ -50,11 +54,10 @@ def _bundle_filename(game: GameId, kind: BundleKind) -> str:
     return f"{game}-{kind}.json.gz"
 
 
-def _tree_for_game(game: GameId, tree: Any) -> bool:
+def _valid_tree_version(tree: Any) -> bool:
     return (
         isinstance(tree, str)
-        and re.fullmatch(r"\d+_\d+", tree) is not None
-        and tree.startswith("0_") == (game == "poe2")
+        and re.fullmatch(r"[0-9]+_[0-9]+(?:_[a-z]+)*", tree) is not None
     )
 
 
@@ -68,10 +71,11 @@ class I18nBundle:
                 raise I18nBundleError("Unsupported i18n bundle manifest")
             self._payloads: dict[tuple[GameId, BundleKind], bytes] = {}
             self._fingerprints: dict[tuple[GameId, BundleKind], str] = {}
+            self._class_names: dict[GameId, dict[str, str]] = {}
             for game in _GAMES:
                 record = manifest["games"][game]
                 tree = record["treeVersion"]
-                if not _tree_for_game(game, tree):
+                if not _valid_tree_version(tree):
                     raise I18nBundleError(f"Invalid tree version for {game}")
                 for kind in _KINDS:
                     filename = _bundle_filename(game, kind)
@@ -107,12 +111,20 @@ class I18nBundle:
                             )
                         fingerprint = config_fingerprint
                     elif kind == "ko":
-                        if data.get("lang") != "ko" or not isinstance(
-                            data.get("nodesById"), dict
+                        classes = data.get("classes")
+                        if (
+                            data.get("lang") != "ko"
+                            or not isinstance(data.get("nodesById"), dict)
+                            or not isinstance(data.get("nodeNames", {}), dict)
+                            or not isinstance(classes, dict)
+                            or not all(
+                                isinstance(label, str) for label in classes.values()
+                            )
                         ):
                             raise I18nBundleError(
                                 f"Invalid Korean dictionary: {filename}"
                             )
+                        self._class_names[game] = character_names(data)
                     elif not isinstance(data.get("keywords"), dict):
                         raise I18nBundleError(f"Invalid keyword dictionary: {filename}")
                     if any(
@@ -143,6 +155,10 @@ class I18nBundle:
 
     def fingerprint(self, game: GameId, kind: BundleKind) -> str:
         return self._fingerprints[game, kind]
+
+    def class_names(self, game: GameId) -> dict[str, str]:
+        """Official labels used by the editor and character advisor."""
+        return self._class_names[game].copy()
 
 
 def _config_coverage(
@@ -181,8 +197,29 @@ def _config_coverage(
     }
 
 
-def _node_key(text: str) -> str:
+def _name_key(text: str) -> str:
     return " ".join(text.lower().split())
+
+
+def _gem_names(
+    names: dict[str, Any], native_gems: list[dict[str, Any]]
+) -> dict[str, str]:
+    """Index native support names by the translations of their full gem names."""
+    gems = dict(names["gems"])
+    direct = {_name_key(name) for name in gems}
+    active = {_name_key(row["name"]) for row in native_gems if not row["support"]}
+    official = {
+        _name_key(name): label
+        for section in (names["items"], gems)
+        for name, label in section.items()
+        if _name_key(name).endswith(" support")
+    }
+    for row in native_gems:
+        key = _name_key(row["name"])
+        if row["support"] and key not in direct and key not in active:
+            if label := official.get(f"{key} support"):
+                gems[row["name"]] = label
+    return gems
 
 
 def _node_names(
@@ -191,8 +228,8 @@ def _node_names(
     """Recover names already present under another exact key in the same game."""
     by_id = names["nodesById"]
     node_names = dict(names["nodeNames"])
-    known = {_node_key(name) for name in node_names}
-    classes = {_node_key(en): ko for en, ko in names["classes"].items()}
+    known = {_name_key(name) for name in node_names}
+    classes = {_name_key(en): ko for en, ko in names["classes"].items()}
     additions: dict[str, str] = {}
     coverage = {
         "nativeTreeNodes": len(native_nodes),
@@ -206,11 +243,11 @@ def _node_names(
         name = row.get("name")
         if not name:
             continue
-        key = _node_key(name)
+        key = _name_key(name)
         direct = by_id.get(str(row["id"]))
         if direct is not None:
             coverage["nativeTreeNodeIdsInSource"] += 1
-            if (not direct.get("en") or _node_key(direct["en"]) == key) and direct.get(
+            if (not direct.get("en") or _name_key(direct["en"]) == key) and direct.get(
                 "name"
             ):
                 coverage["nativeTreeNodeIdsNameMatched"] += 1
@@ -272,11 +309,18 @@ def export_bundle(cache_dir: Path, output_dir: Path) -> dict[str, Any]:
             engine.new_build("Korean dictionary export")
             layout = engine.tree_layout()
             tree = str(engine.info["latestTreeVersion"])
-            if not _tree_for_game(game, tree) or layout["treeVersion"] != tree:
+            if (
+                not _valid_tree_version(tree)
+                or engine.info["game"] != game
+                or (layout["game"], layout["treeVersion"]) != (game, tree)
+            ):
                 raise I18nBundleError(f"Native tree version mismatch for {game}")
+            gems = _gem_names(names, engine.gems())
             native = engine.config_options()
             target = str(engine.info["liveTargetVersion"])
 
+        added_support_names = len(gems) - len(names["gems"])
+        names = {**names, "gems": gems}
         config = {
             **config_translations(game, native, names, mechanics),
             "sources": list(
@@ -313,6 +357,7 @@ def export_bundle(cache_dir: Path, output_dir: Path) -> dict[str, Any]:
                         )
                     },
                     **node_coverage,
+                    "supportNamesAddedFromSource": added_support_names,
                 },
             ),
             "keywords": (

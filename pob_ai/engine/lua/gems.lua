@@ -2,7 +2,7 @@
 local support = require("pob_ai.support")
 
 local M = { }
-local isPoE2 = tostring(liveTargetVersion or ""):match("^0_") ~= nil
+local isPoE2 = support.isPoE2
 local socketColors = { "str", "dex", "int", "white" }
 
 -- Both SkillsTab:ProcessSocketGroup implementations use the native granted effect color.
@@ -18,6 +18,14 @@ end
 local typeNames = { }
 for name, id in pairs(SkillType) do
 	typeNames[id] = name
+end
+
+--- Whether PoB's gem dropdown offers the gem for a socket (GemSelectControl:PopulateGemList). The
+--- 3.30 imbued-only supports (Constriction, Destitution and the like) are never socketed: the game
+--- only ever has them as a skill's imbued support.
+function M.offered(gemData)
+	local effect = gemData.grantedEffect
+	return not effect.hideFromGemList and not effect.imbuedOnly
 end
 
 function M.typeName(id)
@@ -65,6 +73,9 @@ function M.instance(spec, where, preferSupport)
 		support.fail("invalid_argument", where .. ": every gem must be an object with a 'name'")
 	end
 	local gemData = M.find(support.required(spec, "name", "string"), preferSupport)
+	if gemData.grantedEffect.imbuedOnly then
+		support.fail("invalid_argument", where .. ": " .. gemData.name .. " is only ever a skill's imbued support and cannot be socketed")
+	end
 	local level = support.optional(spec, "level", "number")
 	if not level and isPoE2 and not gemData.grantedEffect.support then
 		local tier = gemData.Tier or 0
@@ -484,7 +495,7 @@ end
 function M.list(withTypes, withLevels)
 	local gems = support.array()
 	for _, gemData in pairs(data.gems) do
-		if not gemData.grantedEffect.hideFromGemList then
+		if M.offered(gemData) then
 			gems[#gems + 1] = M.describe(gemData, withTypes, withLevels)
 		end
 	end

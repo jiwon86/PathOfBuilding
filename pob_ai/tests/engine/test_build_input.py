@@ -12,6 +12,8 @@ from pob_ai.engine import decode_build
     [
         ("PathOfBuilding", "3_0", "3_30", "poe1"),
         ("PathOfBuilding2", "0_1", "0_5", "poe2"),
+        # PoE2's versions go past 0.x with 1.0; the root still names the game.
+        ("PathOfBuilding2", "1_0", "1_0", "poe2"),
     ],
 )
 def test_detect_game_and_preserve_unicode_xml(
@@ -24,9 +26,11 @@ def test_detect_game_and_preserve_unicode_xml(
 
 
 def test_bad_or_inconsistent_build_is_rejected_before_starting_an_engine() -> None:
-    xml = '<PathOfBuilding2><Build/><Tree><Spec treeVersion="3_30"/></Tree></PathOfBuilding2>'
-    with pytest.raises(ValueError, match="conflicts"):
-        decode_build(xml)
+    # PoE1's versions have been 2.6 and 3.x: below 2, a version in a PoE1 document is PoE2's.
+    for version in ("0_5", "1_0"):
+        xml = f'<PathOfBuilding><Build targetVersion="3_0"/><Tree><Spec treeVersion="{version}"/></Tree></PathOfBuilding>'
+        with pytest.raises(ValueError, match="conflicts"):
+            decode_build(xml)
     with pytest.raises(ValueError, match="missing its Build"):
         decode_build("<PathOfBuilding/>")
     with pytest.raises(ValueError, match="document type"):

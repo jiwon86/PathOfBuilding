@@ -276,7 +276,7 @@ function M.read()
 	local supportScaling = { }
 	for _, gem in pairs(data.gems) do
 		local effect = gem.grantedEffect
-		if effect.support and not effect.hideFromGemList and not effect.unsupported then
+		if effect.support and gems.offered(gem) and not effect.unsupported then
 			local mods, scaled = new("ModList"):ModList(), support.array()
 			-- PoB2 mergeStatSet는 env.useAltGemQualityStats를 참조하므로 nil 대신 빈 테이블을 넘긴다.
 			build.calcsTab.calcs.mergeSkillInstanceMods({ }, mods, { grantedEffect = effect, level = gem.naturalMaxLevel, quality = 0 })
