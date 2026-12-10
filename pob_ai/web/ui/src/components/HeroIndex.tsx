@@ -282,15 +282,15 @@ export const HeroIndex: React.FC<Props> = ({
         <p className="index-subtitle">
           {isKo ? (
             <>
-              PoB 공유코드, <code>pobb.in</code> 링크, <code>.xml</code> 파일을 넣으면 PoE 1 · PoE
-              2를 자동 판별해 실제 PoB 엔진으로 <strong>핵심 1안 업그레이드</strong>와{" "}
-              <strong>다각도 빌드 방향성</strong>을 패시브 트리와 함께 바로 제시합니다.
+              PoB 공유코드나 <code>pobb.in</code> 링크만 넣으세요. 설치 없이 웹에서 패시브 트리·장비를
+              한글로 확인하고, <strong>실제 PoB 1 · 2 엔진 계산</strong>으로 딜·생존 개선안을 바로
+              찾아줍니다.
             </>
           ) : (
             <>
-              Paste a PoB share code, <code>pobb.in</code> URL, or <code>.xml</code> file — PoE 1
-              and PoE 2 are detected automatically for a fast <strong>primary upgrade</strong> plus{" "}
-              <strong>tailored build directions</strong> right on your passive tree.
+              Just paste a PoB share code or <code>pobb.in</code> link. View and edit your passive
+              tree and gear right in the browser — and find DPS &amp; survivability upgrades powered
+              by the <strong>real PoB 1 &amp; 2 engine</strong>.
             </>
           )}
         </p>
