@@ -1973,15 +1973,21 @@ const MainApp: React.FC = () => {
                   </div>
                 )}
 
-                {/* 좌측 하단 원본 PoB 버전 표기 (은은한 회색) */}
-                {pobVersions[state.game] && (
-                  <div className="sidebar-pob-version">
-                    {state.game === "poe2" ? "PoB 2" : "PoB 1"} v{pobVersions[state.game]}
-                    {state.summary.treeVersion
-                      ? ` · ${state.summary.treeVersion.replace(/_/g, ".")}`
-                      : ""}
+                {/* 좌측 하단 원본 PoB 버전 및 GGG 공식 면책 문구 표기 */}
+                <div className="sidebar-footer-meta">
+                  {pobVersions[state.game] && (
+                    <div className="sidebar-pob-version">
+                      {state.game === "poe2" ? "PoB 2" : "PoB 1"} v{pobVersions[state.game]}
+                      {state.summary.treeVersion
+                        ? ` · ${state.summary.treeVersion.replace(/_/g, ".")}`
+                        : ""}
+                    </div>
+                  )}
+                  <div className="sidebar-ggg-disclaimer">
+                    This product isn&apos;t affiliated with or endorsed by Grinding Gear Games in
+                    any way.
                   </div>
-                )}
+                </div>
               </>
             )}
           </aside>

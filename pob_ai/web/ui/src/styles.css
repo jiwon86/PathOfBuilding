@@ -10536,14 +10536,37 @@ table.cmp-table th {
   user-select: none;
 }
 
-.sidebar-pob-version {
+.sidebar-footer-meta {
   margin-top: auto;
   padding: 10px 4px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sidebar-pob-version {
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.2px;
   color: #746f68;
   opacity: 0.85;
+}
+
+/* 최하단 GGG 공식 제3자 앱 면책 문구 (은은한 소형 표기) */
+.index-ggg-disclaimer {
+  flex: 1 0 100%;
+  margin-top: 2px;
+  font-size: 10px;
+  line-height: 1.35;
+  color: #5b554c;
+  opacity: 0.82;
+}
+
+.sidebar-ggg-disclaimer {
+  font-size: 9.5px;
+  line-height: 1.35;
+  color: #5f5a53;
+  opacity: 0.78;
 }
 
 .sidebar-rail-version {
