@@ -146,8 +146,9 @@ with `--game`; the host hands it to Lua, where every module asks `support.game` 
 Found by testing on the latest tree; each has a test that fails without the handling.
 
 - A build can hold several tree specs, skill sets, item sets and config sets. PoB's loadouts are
-  the tree specs whose title the other three sets share, or that a `{id}` link ties to them
-  (`Build:SyncLoadouts`); a build with one set of each is the loadout "Default".
+  the tree specs whose title a set of each other kind shares (a kind with a single set always
+  matches), or that a link such as `{1}` in the titles ties to sets (`Build:SyncLoadouts`). A new
+  build is the one loadout "Default".
   `Engine.presets` lists them as PoB's dropdown does, with the sets each one selects
   (`Build:GetLoadoutByName`). The active loadout is the one whose four sets are all active.
   `Engine.select_preset` switches to a loadout, to single sets by id, or to both, through the

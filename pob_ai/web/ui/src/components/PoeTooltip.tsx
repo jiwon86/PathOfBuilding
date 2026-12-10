@@ -1902,6 +1902,15 @@ const GemCrystalFallback: React.FC<{ color: GemSocketColor; support?: boolean }>
   );
 };
 
+// PoB에 설명 문구가 없는 스탯(엔진의 `undescribed`): 원시 스탯 ID를 흐리게, 그렇다는 라벨과 함께 보인다.
+// 원시 ID는 번역 사전에도 임시 번역에도 넘기지 않는다.
+const UndescribedStat: React.FC<{ statId: string; useKo: boolean }> = ({ statId, useKo }) => (
+  <>
+    <code className="poe-tt-undescribed-id">{statId}</code>
+    <span className="poe-tt-undescribed-tag">{useKo ? "PoB 설명 없음" : "No PoB description"}</span>
+  </>
+);
+
 interface GemTooltipProps {
   game: GameId;
   tooltip: GemTooltipData;
@@ -1971,11 +1980,11 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
               track(translateStatLine(game, set.label));
             }
             for (const s of set.stats ?? []) {
-              track(translateStatLine(game, s.text));
+              if (!s.undescribed) track(translateStatLine(game, s.text));
             }
           }
           for (const q of data.qualityStats ?? []) {
-            track(translateStatLine(game, q.text));
+            if (!q.undescribed) track(translateStatLine(game, q.text));
           }
           if (data.secondary) inspectData(data.secondary);
         };
@@ -2377,6 +2386,17 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
               </div>
             )}
             {(set.stats ?? []).map((st, idx) => {
+              const striped = idx % 2 === 1 ? "is-striped" : "";
+              if (st.undescribed) {
+                return (
+                  <div
+                    key={idx}
+                    className={`poe-tt-mod poe-tt-gem-stat is-undescribed ${st.unsupported ? "mod-unsupported" : ""} ${striped}`}
+                  >
+                    <UndescribedStat statId={st.text} useKo={useKo} />
+                  </div>
+                );
+              }
               const tr = translateStatLine(game, st.text);
               const cls = st.unsupported
                 ? "mod-unsupported"
@@ -2386,7 +2406,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
               return (
                 <div
                   key={idx}
-                  className={`poe-tt-mod poe-tt-gem-stat ${cls} ${idx % 2 === 1 ? "is-striped" : ""}`}
+                  className={`poe-tt-mod poe-tt-gem-stat ${cls} ${striped}`}
                 >
                   <PoeKeywordText
                     game={game}
@@ -2408,6 +2428,16 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
               {useKo ? "퀄리티 추가 효과 (20% 기준)" : "Additional Effects From Quality (20%)"}
             </div>
             {data.qualityStats.map((qs, idx) => {
+              if (qs.undescribed) {
+                return (
+                  <div
+                    key={idx}
+                    className={`poe-tt-mod is-undescribed ${qs.unsupported ? "mod-unsupported" : ""}`}
+                  >
+                    <UndescribedStat statId={qs.text} useKo={useKo} />
+                  </div>
+                );
+              }
               const tr = translateStatLine(game, qs.text);
               return (
                 <div

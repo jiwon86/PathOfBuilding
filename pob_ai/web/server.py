@@ -70,7 +70,12 @@ from .localization_mt import (
     translate_texts,
 )
 from .pobbin import WebInputError, WebInputTooLarge, decode_pob_input, fetch_pobbin_code
-from .sessions import WebSessionManager, _clean_json, has_poe2_checkout
+from .sessions import (
+    DEFAULT_SESSION_IDLE_TTL,
+    WebSessionManager,
+    _clean_json,
+    has_poe2_checkout,
+)
 from .session_history import HistoryConflict, HistoryDirection
 from .session_store import (
     DEFAULT_SESSION_DIR,
@@ -251,7 +256,12 @@ def create_app(
             super().release_worker_slot(reserve=reserve, exclude_sid=exclude_sid)
 
     sessions = AppSessions(
-        max_sessions=effective_max_sessions, engine_factory=engine_factory, item_assets=artwork,
+        max_sessions=effective_max_sessions,
+        engine_factory=engine_factory,
+        item_assets=artwork,
+        idle_ttl=float(
+            os.environ.get("POB_SESSION_IDLE_TTL", DEFAULT_SESSION_IDLE_TTL)
+        ),
         session_store=(
             SessionStore(session_store_dir, limit=session_store_limit)
             if session_store_dir is not None
@@ -282,7 +292,7 @@ def create_app(
             try:
                 await asyncio.to_thread(jobs.close)
             finally:
-                await asyncio.to_thread(sessions.close_all)
+                await asyncio.to_thread(sessions.close)
 
     def health(_request: Request) -> JSONResponse:
         rec_cap = jobs.capacity()

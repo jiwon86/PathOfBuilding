@@ -77,7 +77,9 @@ def test_reuse_reloads_each_build_and_only_reserves_a_slot_on_boot(
         assert second.result == {"name": "Second", "level": 61}
         assert len(created) == len(boots) == 1
         assert not created[0].closed
+        assert jobs.idle_engine_count() == 1
         jobs.evict_idle()
+        assert jobs.idle_engine_count() == 0
         assert created[0].closed
         assert _run_job(jobs, engine.save_xml(), "Third").status == "finished"
         assert len(created) == len(boots) == 2
@@ -143,6 +145,7 @@ def test_idle_expiry_releases_worker_without_another_request(engine: Engine) -> 
         while not created[0].closed and time.monotonic() < deadline:
             time.sleep(0.02)
         assert created[0].closed
+        assert jobs.idle_engine_count() == 0
     finally:
         jobs.close()
 
@@ -167,6 +170,7 @@ def test_simultaneous_jobs_own_distinct_workers_and_keep_at_most_two_idle(
             for name in ("A", "B", "C")
         ]
         workers = {running.get(timeout=15) for _ in pending}
+        assert jobs.runtime_counts()["idleRecommendEngines"] == 0
         jobs.evict_idle()
         assert len(workers) == 3 and not any(worker.closed for worker in workers)
         release.set()
@@ -174,6 +178,7 @@ def test_simultaneous_jobs_own_distinct_workers_and_keep_at_most_two_idle(
             asyncio.run(_terminal(job))
             assert job.result and job.result["name"] == job.session_id
         assert sum(not worker.closed for worker in workers) == 2
+        assert jobs.runtime_counts()["idleRecommendEngines"] == 2
     finally:
         release.set()
         jobs.close()

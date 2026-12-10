@@ -6367,6 +6367,37 @@ table.cmp-table th {
   color: #c96868;
 }
 
+/* PoB에 설명 문구가 없는 스탯: 원시 스탯 ID를 흐리게, 보조 라벨과 함께 */
+.poe-tt-mod.is-undescribed {
+  color: #8c8c9c;
+}
+
+.poe-tt-mod.is-undescribed.mod-unsupported {
+  color: #a27c7c;
+}
+
+.poe-tt-undescribed-id {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.poe-tt-undescribed-tag {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 4px;
+  font-family: "Pretendard", "Segoe UI", system-ui, sans-serif;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  vertical-align: 1px;
+  white-space: nowrap;
+  color: #a4a4b4;
+  background: rgba(140, 140, 156, 0.14);
+  border: 1px solid rgba(140, 140, 156, 0.35);
+  border-radius: 2px;
+}
+
 .poe-tt-gem-secondary-title {
   font-size: 13px;
   font-weight: 700;

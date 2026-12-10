@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from hashlib import file_digest
+import logging
 import math
 import os
 from pathlib import Path
@@ -41,6 +42,9 @@ from .session_history import (
     stored_stamp,
 )
 from .session_store import SessionStore
+
+DEFAULT_SESSION_IDLE_TTL = 900.0
+_LOG = logging.getLogger(__name__)
 
 
 def _clean_json(value: Any) -> Any:
@@ -161,6 +165,7 @@ class WebSession:
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    engine_use_depth: int = field(default=0, init=False, repr=False)
     history: SessionHistory = field(default_factory=SessionHistory)
     verify_saved_stamp: bool = False
     has_uncommitted_snapshot: bool = False
@@ -188,7 +193,10 @@ class WebSessionManager:
         engine_factory: Callable[[GameId], Engine] | None = None,
         item_assets: ItemAssets | None = None,
         session_store: SessionStore | None = None,
+        idle_ttl: float = DEFAULT_SESSION_IDLE_TTL,
     ) -> None:
+        if not math.isfinite(idle_ttl) or idle_ttl < 0:
+            raise ValueError("idle_ttl must be finite and nonnegative")
         self._max_sessions = max(1, max_sessions)
         self._engine_factory = engine_factory or (
             lambda game: Engine(game=game, workers=1)
@@ -200,6 +208,9 @@ class WebSessionManager:
         self._sessions: WeakValueDictionary[str, WebSession] = WeakValueDictionary()
         self._resident_sessions: OrderedDict[str, WebSession] = OrderedDict()
         self._lock = threading.RLock()
+        self._idle_ttl = idle_ttl
+        self._stop_reaper = threading.Event()
+        self._reaper: threading.Thread | None = None
         self._layout_cache: dict[
             tuple[GameId, str], tuple[_TreeStamp, dict[str, Any]]
         ] = {}
@@ -214,14 +225,62 @@ class WebSessionManager:
         budget_cap = max(0, worker_limit() - reserve)
         return min(self._max_sessions, budget_cap)
 
-    def runtime_counts(self) -> dict[str, int]:
+    def runtime_counts(self) -> dict[str, int | float]:
         with self._lock:
-            live = sum(s.engine is not None for s in self._resident_sessions.values())
+            live = [s for s in self._resident_sessions.values() if s.engine is not None]
+            busy = sum(s.engine_use_depth > 0 for s in live)
+        workers = worker_status()
         return {
-            "liveEngines": live,
+            "liveEngines": len(live),
             "maxLiveEngines": self._effective_live_cap(),
+            "busyEngines": busy,
+            "sessionIdleTtlSec": self._idle_ttl,
+            "workersActive": workers["active"],
+            "workersLimit": workers["primaryLimit"],
+            "workersWaiting": workers["waiting"],
             "persistedSessions": self._store.count() if self._store is not None else 0,
         }
+
+    def _start_reaper_locked(self) -> None:
+        if self._idle_ttl and self._reaper is None:
+            self._reaper = threading.Thread(
+                target=self._reap_idle, name="pob-web-session-idle", daemon=True
+            )
+            self._reaper.start()
+
+    def _reap_idle(self) -> None:
+        interval = max(0.05, min(30.0, self._idle_ttl / 2))
+        while not self._stop_reaper.wait(interval):
+            self._passivate_idle()
+
+    def _passivate_idle(self) -> None:
+        cutoff = time.time() - self._idle_ttl
+        with self._lock:
+            candidates = [
+                s
+                for s in self._resident_sessions.values()
+                if s.engine is not None
+                and not s.engine_use_depth
+                and s.updated_at <= cutoff
+            ]
+        # A request can refresh a candidate between the registry scan and its lock.
+        for session in candidates:
+            if self._stop_reaper.is_set():
+                return
+            if not session.lock.acquire(blocking=False):
+                continue
+            try:
+                if not session.closed and session.updated_at <= cutoff:
+                    self._passivate_locked(session)
+            except (EngineError, OSError) as exc:
+                # A failed snapshot must leave the live build available for a retry.
+                _LOG.warning(
+                    "Idle %s session passivation failed (%s)",
+                    session.game,
+                    type(exc).__name__,
+                )
+            finally:
+                session.lock.release()
 
     def _passivate_one_lru(self, *, exclude_sid: str | None = None) -> bool:
         """가장 오래된 유휴 활성 세션 1건의 XML을 보존하고 엔진 워커를 반납한다."""
@@ -328,7 +387,15 @@ class WebSessionManager:
             with self._lock:
                 self._resident_sessions[session.session_id] = session
                 self._resident_sessions.move_to_end(session.session_id)
-            yield session.engine
+                self._start_reaper_locked()
+                session.engine_use_depth += 1
+                session.updated_at = time.time()
+            try:
+                yield session.engine
+            finally:
+                with self._lock:
+                    session.engine_use_depth -= 1
+                    session.updated_at = time.time()
 
     def create_from_xml(
         self, xml_text: str, *, game: GameId, name: str = "Imported Build"
@@ -452,6 +519,7 @@ class WebSessionManager:
         with self._lock:
             self._sessions[session.session_id] = session
             self._resident_sessions[session.session_id] = session
+            self._start_reaper_locked()
             cached = [
                 old for sid in evicted if (old := self._sessions.get(sid)) is not None
             ]
@@ -580,12 +648,25 @@ class WebSessionManager:
                 self._discard(session)
                 return deleted
 
-    def close_all(self) -> None:
+    def close(self) -> None:
+        """Stop idle reclamation before releasing the remaining sessions."""
+        self._stop_reaper.set()
+        with self._lock:
+            reaper = self._reaper
+        if reaper is not None:
+            reaper.join()
         with self._lock:
             sessions = list(self._sessions.values())
         for s in sessions:
             with s.lock:
                 self._discard(s)
+
+    def close_all(self) -> None:
+        self.close()
+        # Legacy callers can clear the registry and create more sessions later.
+        with self._lock:
+            self._reaper = None
+            self._stop_reaper.clear()
 
     @contextmanager
     def _edit_engine(

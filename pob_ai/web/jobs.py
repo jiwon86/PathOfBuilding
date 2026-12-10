@@ -472,10 +472,19 @@ class RecommendJobManager:
 
     def runtime_counts(self) -> dict[str, int]:
         with self._lock:
+            now = time.monotonic()
             return {
                 "recommendRunning": self._running,
                 "recommendQueued": len(self._pending),
+                "idleRecommendEngines": sum(
+                    expires > now and not engine.closed
+                    for expires, engine in self._idle
+                ),
             }
+
+    def idle_engine_count(self) -> int:
+        """Return the number of warm engines available for reuse right now."""
+        return self.runtime_counts()["idleRecommendEngines"]
 
     def capacity(self) -> dict[str, int | bool]:
         """공개 헬스체크·대기열 안내용 추천 슬롯 사용 현황을 반환한다."""

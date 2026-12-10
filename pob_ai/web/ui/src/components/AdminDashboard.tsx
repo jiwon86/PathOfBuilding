@@ -66,6 +66,43 @@ function fmtUptime(sec: number): string {
   return `${m}분`;
 }
 
+function fmtIdleTtl(sec: number): string {
+  if (sec < 60) return `${Math.round(sec)}초`;
+  if (sec < 3600) return `${Math.round(sec / 60)}분`;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return m > 0 ? `${h}시간 ${m}분` : `${h}시간`;
+}
+
+type AdminRealtime = AdminOverview["realtime"];
+
+// 상주 워커의 세부 구성. 서버가 보낸 항목만 표시하고, 없는 항목을 0으로 지어내지 않는다.
+function workerBreakdown(rt: AdminRealtime): string {
+  const parts: Array<[string, number | undefined]> = [
+    ["실행", rt.busyEngines],
+    ["웜풀", rt.idleRecommendEngines],
+    ["대기", rt.workersWaiting],
+  ];
+  return parts
+    .filter((part): part is [string, number] => typeof part[1] === "number")
+    .map(([label, count]) => `${label} ${fmtNum(count)}`)
+    .join(" · ");
+}
+
+function workerHint(rt: AdminRealtime | undefined): string {
+  const ttl = rt?.sessionIdleTtlSec;
+  const lines = [
+    typeof ttl === "number" && Number.isFinite(ttl) && ttl > 0
+      ? `유휴 세션은 빠른 응답을 위해 캐시되며 ${fmtIdleTtl(ttl)} 동안 쓰이지 않으면 자동 반납됩니다.`
+      : "유휴 세션은 빠른 응답을 위해 캐시되며 일정 시간 미사용 시 자동 반납됩니다.",
+    "실행: 요청을 처리 중인 세션 · 웜풀: 추천용으로 대기 중인 유휴 엔진 · 대기: 워커 슬롯을 기다리는 요청",
+  ];
+  if (typeof rt?.workersActive === "number" && typeof rt?.workersLimit === "number") {
+    lines.push(`PoB 워커 전체: ${fmtNum(rt.workersActive)} / ${fmtNum(rt.workersLimit)} 사용 중`);
+  }
+  return lines.join("\n");
+}
+
 // 외부 라이브러리 없이 깔끔하게 그리는 반응형 SVG 트래픽 막대 차트
 const TrafficSvgChart: React.FC<{
   points: AdminTrafficPoint[];
@@ -449,6 +486,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
   // ── 인증 완료: 실시간 운영 대시보드 ───────────────────────────────────
   const rt = overview?.realtime;
+  const workerParts = rt ? workerBreakdown(rt) : "";
   const sm = overview?.summary;
   const fc = overview?.feedbackCounts;
   const mobilePct = Math.max(0, Math.min(100, Math.round(sm?.mobileRatioPct ?? 0)));
@@ -598,11 +636,12 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               PoE2 {rt?.games.poe2 ? "ON" : "OFF"}
             </strong>
           </div>
-          <div className="admin-health-item">
-            <span>활성 워커</span>
+          <div className="admin-health-item" title={workerHint(rt)} style={{ cursor: "help" }}>
+            <span>상주 워커(캐시)</span>
             <strong>
               {fmtNum(rt?.liveEngines)} / {fmtNum(rt?.maxLiveEngines)}
             </strong>
+            {workerParts && <span className="tone-muted">{workerParts}</span>}
           </div>
           <div className="admin-health-item">
             <span>영속 세션</span>

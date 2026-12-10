@@ -8,7 +8,7 @@ from threading import Event
 import pytest
 from starlette.testclient import TestClient
 
-from pob_ai.engine import Engine, encode_build
+from pob_ai.engine import Engine, encode_build, worker_status
 from pob_ai.web import create_app
 from pob_ai.web import http_policy
 
@@ -146,7 +146,7 @@ def test_admin_cookie_and_feedback_lifecycle(
             "bugsOpen": 0,
             "suggestionsOpen": 0,
         }
-        first_cookie = client.cookies.get("pob_admin_session")
+        first_cookie = client.cookies["pob_admin_session"]
 
     with TestClient(app(), base_url=ORIGIN) as restarted:
         restarted.cookies.set("pob_admin_session", first_cookie)
@@ -159,7 +159,7 @@ def test_admin_cookie_and_feedback_lifecycle(
         assert restarted.get(detail).status_code == 401
         restarted.cookies.clear()
         restarted.post(ADMIN + "/login", json={"token": token}).raise_for_status()
-        before_rotation = restarted.cookies.get("pob_admin_session")
+        before_rotation = restarted.cookies["pob_admin_session"]
     monkeypatch.setenv("POB_ADMIN_TOKEN", secrets.token_urlsafe(32))
     with TestClient(app(), base_url=ORIGIN) as rotated:
         rotated.cookies.set("pob_admin_session", before_rotation)
@@ -191,10 +191,12 @@ def test_pageviews_session_operations_and_bounded_edits(
 ) -> None:
     monkeypatch.setenv("POE2_REVISION", "a" * 40)
     monkeypatch.setenv("POB_AI_MAX_WORKERS", "3")
+    monkeypatch.setenv("POB_SESSION_IDLE_TTL", "120.5")
     (tmp_path / "index.html").write_text("PoB", encoding="utf-8")
-    release = Event()
+    running, release = Event(), Event()
 
     def recommend(engine: Engine, **_options: object) -> dict:
+        running.set()
         assert release.wait(timeout=30)
         return engine.summary()
 
@@ -253,10 +255,9 @@ def test_pageviews_session_operations_and_bounded_edits(
         assert client.patch(bounded, content=b"{", headers=headers).status_code == 400
         assert client.get(session).json()["summary"]["level"] == 62
         for build in imported:
-            assert (
-                client.post(f"/api/sessions/{build}/recommend", json={}).status_code
-                == 202
-            )
+            submitted = client.post(f"/api/sessions/{build}/recommend", json={})
+            assert submitted.status_code == 202
+        assert running.wait(timeout=15)
         (tmp_path / "index.html").unlink()
         assert client.get("/").status_code == 500
         response = client.get(ADMIN + "/overview")
@@ -274,6 +275,12 @@ def test_pageviews_session_operations_and_bounded_edits(
         assert summary["poe1Events"] == 7 and summary["errors5xx_24h"] == 1
         assert live["activeVisitors5m"] == 1 and live["persistedSessions"] == 3
         assert 0 < live["liveEngines"] <= live["maxLiveEngines"] == 3
+        assert live["sessionIdleTtlSec"] == 120.5
+        assert live["busyEngines"] == live["idleRecommendEngines"] == 0
+        workers = worker_status()
+        assert live["workersActive"] == workers["active"]
+        assert live["workersLimit"] == workers["primaryLimit"]
+        assert live["workersWaiting"] == workers["waiting"]
         assert live["poe2Revision"] == "a" * 40 and live["games"]["poe1"]
         assert live["recommendQueued"] == live["recommendRunning"] == 1
         assert live["memoryRssMb"] > 0
@@ -286,6 +293,20 @@ def test_pageviews_session_operations_and_bounded_edits(
             "feedback": 0,
             "recommend": 2,
         }
+        release.set()
+        client.get(f"/api/jobs/{submitted.json()['jobId']}/stream").raise_for_status()
+        after = client.get(ADMIN + "/overview").json()["realtime"]
+        assert after["recommendRunning"] == 0
+        assert after["idleRecommendEngines"] == 1
+
+
+@pytest.mark.parametrize("ttl", ["-1", "nan"])
+def test_app_rejects_invalid_session_idle_ttl(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ttl: str
+) -> None:
+    monkeypatch.setenv("POB_SESSION_IDLE_TTL", ttl)
+    with pytest.raises(ValueError, match="idle_ttl"):
+        create_app(session_store_dir=tmp_path)
 
 
 def test_app_rejects_recommendations_that_exhaust_primary_workers(

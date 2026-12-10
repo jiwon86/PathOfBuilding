@@ -7,6 +7,8 @@ services:
         POE2_REVISION: "${POE2_REVISION:-0ed218c5477844352ee8b1465ae895a64245a6e1}"
     environment:
       POB_SESSION_STORE_LIMIT: "${POB_SESSION_STORE_LIMIT:-500}"
+      # 유휴 세션 엔진을 자동 패시베이션(XML 보존 후 워커 반납)하기까지의 시간(초, 0이면 비활성)
+      POB_SESSION_IDLE_TTL: "${POB_SESSION_IDLE_TTL:-900}"
       POB_RECOMMEND_MAX_CONCURRENT: "${POB_RECOMMEND_MAX_CONCURRENT:-1}"
       POB_RECOMMEND_MAX_QUEUED: "${POB_RECOMMEND_MAX_QUEUED:-8}"
       # PoB worker processes the web process may run: visitors' engines, recommendation engines

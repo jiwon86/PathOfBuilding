@@ -15,6 +15,8 @@ export interface GemTooltipStatLine {
   text: string;
   unsupported?: boolean;
   altQuality?: boolean;
+  /** PoB에 설명 문구가 없는 스탯(예: PoE1 "On Kill Monster Explosion"). 이때 `text`는 원시 스탯 ID다. */
+  undescribed?: boolean;
 }
 
 export interface GemTooltipStatSet {
@@ -930,6 +932,16 @@ export interface AdminOverview {
     liveEngines: number;
     persistedSessions: number;
     maxLiveEngines: number;
+    /** 지금 요청을 실행 중인 세션 엔진 수 */
+    busyEngines?: number;
+    /** 추천 웜 풀에서 유휴 상태로 기다리는 엔진 수 */
+    idleRecommendEngines?: number;
+    /** 프로세스 전체 PoB 워커: 사용 중, 상한, 슬롯을 기다리는 요청 */
+    workersActive?: number;
+    workersLimit?: number;
+    workersWaiting?: number;
+    /** 유휴 세션 엔진을 반납하기까지의 시간(초) */
+    sessionIdleTtlSec?: number;
     recommendRunning: number;
     recommendQueued: number;
     uptimeSec: number;
