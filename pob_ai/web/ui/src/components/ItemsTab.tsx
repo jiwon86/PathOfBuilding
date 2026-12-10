@@ -1,14 +1,28 @@
 // PoE 인게임 캐릭터 페이퍼돌 장비창 · 공식 아이템 아트워크 · 마우스 호버 정통 PoE 툴팁 · 룬 소켓 편집 탭
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ClipboardPaste, Crosshair, Loader2, Search, Trash2 } from "lucide-react";
+import { ClipboardPaste, Crosshair, Hammer, Loader2, Search, Shield, Swords, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
-import type { BuildState, ItemSocketEntry, ItemSummary, SlotEntry } from "../types";
+import type {
+  BuildState,
+  ItemSocketEntry,
+  ItemSummary,
+  SlotBaseEntry,
+  SlotEntry,
+  SlotMeta,
+  SlotRuneEntry,
+} from "../types";
 import { usePoeKeywords } from "./PoeKeywords";
-import { PoeItemTooltip, type PlayerRequirementContext } from "./PoeTooltip";
+import {
+  Poe2RuneSocketOverlay,
+  PoeItemTooltip,
+  type PlayerRequirementContext,
+  type Poe2RuneSocketSlot,
+} from "./PoeTooltip";
 import { SlotSilhouette } from "./SlotSilhouette";
+import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
 import {
   UniqueVariantPicker,
   hasConfigurableVariants,
@@ -60,6 +74,94 @@ function miniSocketColor(color: string): string {
   return "color-white";
 }
 
+const OFFHAND_GEAR_TYPES = new Set([
+  "Shield",
+  "Buckler",
+  "Focus",
+  "Quiver",
+  "Sceptre",
+]);
+
+function isOffhandGearType(itemType?: string | null): boolean {
+  if (!itemType) return false;
+  if (OFFHAND_GEAR_TYPES.has(itemType)) return true;
+  const lower = itemType.toLowerCase();
+  return (
+    lower.includes("shield") ||
+    lower.includes("buckler") ||
+    lower.includes("focus") ||
+    lower.includes("quiver") ||
+    lower.includes("sceptre")
+  );
+}
+
+const ITEM_TYPE_SHORT_KO: Record<string, string> = {
+  "One Handed Axe": "한손 도끼",
+  "Two Handed Axe": "양손 도끼",
+  "One Handed Mace": "한손 철퇴",
+  "Two Handed Mace": "양손 철퇴",
+  "One Handed Sword": "한손 검",
+  "Two Handed Sword": "양손 검",
+  "Thrusting One Handed Sword": "자검",
+  Claw: "클로",
+  Dagger: "단검",
+  Wand: "마법봉",
+  Sceptre: "셉터",
+  Spear: "창",
+  Flail: "도리깨",
+  Bow: "활",
+  Crossbow: "석궁",
+  Staff: "지팡이",
+  Quarterstaff: "육척봉",
+  Shield: "방패",
+  Buckler: "버클러",
+  Focus: "집중구",
+  Quiver: "화살통",
+};
+
+function translateDualWieldReasonKo(meta?: SlotMeta | null): string {
+  if (!meta) return "";
+  switch (meta.reasonCode) {
+    case "giants_blood_required":
+      return "양손 근접 무기를 쌍수 장착하려면 거인의 피(Giant's Blood) 핵심 노드가 필요합니다.";
+    case "two_handed_main_hand":
+      return "주무기에 양손 무기가 장착되어 보조무기 쌍수 장착이 불가합니다.";
+    case "off_hand_gear_only":
+      return "현재 주무기는 방패·집중구·셉터·화살통 등 보조장비만 함께 장착할 수 있습니다.";
+    default:
+      break;
+  }
+  const reason = meta.reason;
+  if (!reason) return "";
+  const lower = reason.toLowerCase();
+  if (lower.includes("giant")) {
+    return "양손 근접 무기를 쌍수 장착하려면 거인의 피(Giant's Blood) 핵심 노드가 필요합니다.";
+  }
+  if (lower.includes("two") || lower.includes("2h") || lower.includes("bow") || lower.includes("staff")) {
+    return "주무기에 양손 무기가 장착되어 보조무기 쌍수 장착이 불가합니다.";
+  }
+  if (lower.includes("unarmed") || lower.includes("empty")) {
+    return "주무기가 비어 있어 보조무기 단독 쌍수 상태는 활성화되지 않습니다.";
+  }
+  return reason;
+}
+
+function buildRuneSocketSlots(item?: ItemSummary | null): Poe2RuneSocketSlot[] {
+  if (!item) return [];
+  const rawRunes = item.runes ?? [];
+  const rawIcons = item.runeIcons ?? [];
+  const count = Math.max(item.runeSockets ?? 0, rawRunes.length);
+  if (count <= 0) return [];
+  return Array.from({ length: count }, (_, idx) => {
+    const rName = rawRunes[idx];
+    const filled = Boolean(rName && rName !== "None");
+    return {
+      name: filled ? rName : null,
+      iconUrl: filled ? rawIcons[idx] ?? null : null,
+    };
+  });
+}
+
 // PoE1 장비 슬롯 위 미니어처 소켓·링크 오버레이
 const MiniSocketOverlay: React.FC<{ sockets: ItemSocketEntry[] }> = ({ sockets }) => {
   if (!sockets.length) return null;
@@ -90,24 +192,42 @@ export const ItemsTab: React.FC<Props> = ({
 }) => {
   const { isKo, t } = useI18n();
   const { translateItemName, translateStatLine } = useGameI18n();
+  const compact = useCompactWorkspace();
+  const [inspectorOpen, setInspectorOpen] = useState(Boolean(initialSlot));
+  const inspectSlot = !compact || inspectorOpen;
+  const candidateRequest = useRef(0);
 
   const activeWs: 1 | 2 = state.tree.activeWeaponSet === 2 ? 2 : 1;
   const [viewingWs, setViewingWs] = useState<1 | 2>(activeWs);
   const [selectedSlot, setSelectedSlot] = useState<string>(() => initialSlot || "Body Armour");
-  const [equipTab, setEquipTab] = useState<"unique" | "paste">("unique");
+  const [equipTab, setEquipTab] = useState<"unique" | "base" | "paste">("unique");
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
+  const [slotMetaState, setSlotMetaState] = useState<SlotMeta | null>(null);
   const [availableRunes, setAvailableRunes] = useState<{
     sockets: number;
-    runes: Array<{ name: string; type: string; lines: string[]; levelReq: number }>;
+    runes: SlotRuneEntry[];
   }>({ sockets: 0, runes: [] });
   const [slotUniques, setSlotUniques] = useState<
-    Array<{ title: string; baseName: string; iconUrl?: string | null }>
+    Array<{
+      title: string;
+      baseName: string;
+      type?: string;
+      weaponForm?: string | null;
+      iconUrl?: string | null;
+    }>
   >([]);
+  const [slotBases, setSlotBases] = useState<SlotBaseEntry[]>([]);
   const [uniqueQuery, setUniqueQuery] = useState("");
+  const [baseQuery, setBaseQuery] = useState("");
+  const [baseRarity, setBaseRarity] = useState<"NORMAL" | "MAGIC" | "RARE">("RARE");
+  const [offhandFilter, setOffhandFilter] = useState<"all" | "weapon" | "offhand">("all");
   const [pendingUnique, setPendingUnique] = useState<ItemSummary | null>(null);
   const [loadingUniqueKey, setLoadingUniqueKey] = useState<string | null>(null);
   const [rawPaste, setRawPaste] = useState("");
+  const [targetRuneSockets, setTargetRuneSockets] = useState(0);
   const [runeSelection, setRuneSelection] = useState<string[]>([]);
+  const [activeRuneSlotIdx, setActiveRuneSlotIdx] = useState(0);
+  const [runeQuery, setRuneQuery] = useState("");
   // 로드 실패한 이미지 URL 기록 (깨진 엑스박스 대신 브론즈 실루엣 폴백)
   const [brokenIcons, setBrokenIcons] = useState<Set<string>>(() => new Set());
 
@@ -115,6 +235,7 @@ export const ItemsTab: React.FC<Props> = ({
   useEffect(() => {
     if (!initialSlot) return;
     setSelectedSlot(initialSlot);
+    setInspectorOpen(true);
     setPendingUnique(null);
     onConsumeInitialSlot?.();
   }, [initialSlot, onConsumeInitialSlot]);
@@ -162,7 +283,7 @@ export const ItemsTab: React.FC<Props> = ({
   }, [hasOpenPopups]);
 
   const triggerSlotHover = (slotName: string, item: ItemSummary | undefined, el: HTMLElement) => {
-    if (hasOpenPopupsRef.current) return;
+    if (compact || hasOpenPopupsRef.current) return;
     if (!item) {
       scheduleHideHover();
       return;
@@ -248,20 +369,42 @@ export const ItemsTab: React.FC<Props> = ({
     [state.slots],
   );
 
+  // 슬롯 또는 세션이 바뀔 때만 검색/필터 상태 초기화 (장비·룬 장착 후 필터 유지)
+  useEffect(() => {
+    setOffhandFilter("all");
+    setRuneQuery("");
+    setActiveRuneSlotIdx(0);
+    setPendingUnique(null);
+    setLoadingUniqueKey(null);
+  }, [state.sessionId, selectedSlot]);
+
   useEffect(() => {
     let alive = true;
     setDetail(null);
-    setSlotUniques([]);
-    setPendingUnique(null);
+    setSlotMetaState(null);
+    if (!inspectSlot) return;
     void api
       .slotDetail(state.sessionId, selectedSlot)
       .then((res) => {
         if (!alive) return;
         setDetail(res.slot);
         setAvailableRunes(res.availableRunes);
-        const curItem = (res.slot.item ?? null) as { runes?: string[]; runeSockets?: number } | null;
+        const detailMeta =
+          res.slotMeta ?? ((res.slot as { slotMeta?: SlotMeta | null }).slotMeta ?? null);
+        if (detailMeta) setSlotMetaState(detailMeta);
+        const curItem = (res.slot.item ?? null) as {
+          runes?: string[];
+          runeSockets?: number;
+          maxRuneSockets?: number;
+        } | null;
         const curRunes = curItem?.runes ?? [];
-        const sockCount = Math.min(curItem?.runeSockets ?? 0, res.availableRunes.sockets);
+        const maxSock = Math.max(
+          res.availableRunes.sockets ?? 0,
+          curItem?.maxRuneSockets ?? 0,
+          curItem?.runeSockets ?? 0,
+        );
+        const sockCount = Math.min(Math.max(curItem?.runeSockets ?? 0, curRunes.length), maxSock);
+        setTargetRuneSockets(sockCount);
         setRuneSelection(
           sockCount > 0
             ? Array.from({ length: sockCount }, (_, i) => curRunes[i] ?? "None")
@@ -272,37 +415,134 @@ export const ItemsTab: React.FC<Props> = ({
     void api
       .slotBases(state.sessionId, selectedSlot)
       .then((res) => {
-        if (alive) setSlotUniques(res.uniques);
+        if (!alive) return;
+        setSlotUniques(res.uniques);
+        setSlotBases(res.bases ?? []);
+        if (res.slotMeta) setSlotMetaState(res.slotMeta);
       })
       .catch(() => {});
     return () => {
       alive = false;
+      ++candidateRequest.current;
     };
-  }, [state.sessionId, selectedSlot, state.slots]);
+  }, [state.sessionId, selectedSlot, state.slots, inspectSlot]);
 
   const currentSlotEntry: SlotEntry | undefined = slotMap.get(selectedSlot);
   const detailItem = (detail?.item ?? null) as ItemSummary | null;
   const mergedSelectedItem: ItemSummary | null = currentSlotEntry?.item
     ? { ...currentSlotEntry.item, ...(detailItem ?? {}) }
     : detailItem;
+  const activeSlotMeta: SlotMeta | null = slotMetaState ?? currentSlotEntry?.slotMeta ?? null;
+  const isOffhandWeaponSlot = selectedSlot === "Weapon 2" || selectedSlot === "Weapon 2 Swap";
 
-  const filteredUniques = uniqueQuery.trim()
-    ? slotUniques
-        .filter((u) => {
-          const q = uniqueQuery.trim().toLowerCase();
-          if (u.title.toLowerCase().includes(q) || u.baseName.toLowerCase().includes(q)) {
-            return true;
-          }
-          if (isKo) {
-            return (
-              translateItemName(state.game, u.title).text.toLowerCase().includes(q) ||
-              translateItemName(state.game, u.baseName).text.toLowerCase().includes(q)
-            );
-          }
-          return false;
-        })
-        .slice(0, 14)
-    : slotUniques.slice(0, 12);
+  const maxRuneSockets = Math.max(
+    availableRunes.sockets ?? 0,
+    mergedSelectedItem?.maxRuneSockets ?? 0,
+    mergedSelectedItem?.runeSockets ?? 0,
+  );
+
+  const runeByName = useMemo(() => {
+    const map = new Map<string, SlotRuneEntry>();
+    for (const r of availableRunes.runes) {
+      map.set(r.name, r);
+    }
+    return map;
+  }, [availableRunes.runes]);
+
+  const filteredRunes = useMemo(() => {
+    const q = runeQuery.trim().toLowerCase();
+    if (!q) return availableRunes.runes;
+    return availableRunes.runes.filter((r) => {
+      if (r.name.toLowerCase().includes(q) || r.type.toLowerCase().includes(q)) return true;
+      if (r.lines.some((l) => l.toLowerCase().includes(q))) return true;
+      if (isKo) {
+        if (translateItemName(state.game, r.name).text.toLowerCase().includes(q)) return true;
+        if (r.lines.some((l) => translateStatLine(state.game, l).text.toLowerCase().includes(q))) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }, [availableRunes.runes, runeQuery, isKo, state.game, translateItemName, translateStatLine]);
+
+  const handleSetTargetRuneSockets = (count: number) => {
+    const clamped = Math.max(0, Math.min(maxRuneSockets, count));
+    setTargetRuneSockets(clamped);
+    setRuneSelection((prev) => Array.from({ length: clamped }, (_, i) => prev[i] ?? "None"));
+    setActiveRuneSlotIdx((prev) => (clamped === 0 ? 0 : Math.min(prev, clamped - 1)));
+  };
+
+  const handlePickRuneForActiveSocket = (runeName: string) => {
+    if (targetRuneSockets <= 0) {
+      if (maxRuneSockets <= 0) return;
+      setTargetRuneSockets(1);
+      setRuneSelection([runeName]);
+      setActiveRuneSlotIdx(0);
+      return;
+    }
+    const idx = Math.max(0, Math.min(activeRuneSlotIdx, targetRuneSockets - 1));
+    const next = Array.from({ length: targetRuneSockets }, (_, i) =>
+      i === idx ? runeName : runeSelection[i] ?? "None",
+    );
+    setRuneSelection(next);
+    // 다음 빈 소켓이 있으면 자동으로 선택 이동해 연속 장착 편의성 향상
+    if (runeName !== "None") {
+      const nextEmpty = next.findIndex((r, i) => i > idx && (!r || r === "None"));
+      if (nextEmpty >= 0) {
+        setActiveRuneSlotIdx(nextEmpty);
+      } else {
+        const anyEmpty = next.findIndex((r) => !r || r === "None");
+        if (anyEmpty >= 0) setActiveRuneSlotIdx(anyEmpty);
+      }
+    }
+  };
+
+  const matchesOffhandFilter = (itemType?: string | null) => {
+    if (!isOffhandWeaponSlot || offhandFilter === "all") return true;
+    const offGear = isOffhandGearType(itemType);
+    return offhandFilter === "offhand" ? offGear : !offGear;
+  };
+
+  const filteredUniques = useMemo(() => {
+    const q = uniqueQuery.trim().toLowerCase();
+    const pool = slotUniques.filter((u) => matchesOffhandFilter(u.type));
+    if (!q) return pool.slice(0, 30);
+    return pool
+      .filter((u) => {
+        if (
+          u.title.toLowerCase().includes(q) ||
+          u.baseName.toLowerCase().includes(q) ||
+          (u.type && u.type.toLowerCase().includes(q))
+        ) {
+          return true;
+        }
+        if (isKo) {
+          return (
+            translateItemName(state.game, u.title).text.toLowerCase().includes(q) ||
+            translateItemName(state.game, u.baseName).text.toLowerCase().includes(q)
+          );
+        }
+        return false;
+      })
+      .slice(0, 40);
+  }, [slotUniques, uniqueQuery, isOffhandWeaponSlot, offhandFilter, isKo, state.game, translateItemName]);
+
+  const filteredBases = useMemo(() => {
+    const q = baseQuery.trim().toLowerCase();
+    const pool = slotBases.filter((b) => matchesOffhandFilter(b.type));
+    if (!q) return pool.slice(0, 40);
+    return pool
+      .filter((b) => {
+        if (b.name.toLowerCase().includes(q) || b.type.toLowerCase().includes(q)) return true;
+        if (isKo) {
+          const koName = translateItemName(state.game, b.name).text.toLowerCase();
+          const koType = (ITEM_TYPE_SHORT_KO[b.type] ?? "").toLowerCase();
+          if (koName.includes(q) || koType.includes(q)) return true;
+        }
+        return false;
+      })
+      .slice(0, 50);
+  }, [slotBases, baseQuery, isOffhandWeaponSlot, offhandFilter, isKo, state.game, translateItemName]);
 
   const runAction = async (fn: () => Promise<BuildState>) => {
     try {
@@ -331,18 +571,20 @@ export const ItemsTab: React.FC<Props> = ({
   const handleSelectUniqueCandidate = async (title: string, baseName: string) => {
     const key = `${title}:${baseName}`;
     if (busy || loadingUniqueKey) return;
+    const request = ++candidateRequest.current;
     setLoadingUniqueKey(key);
     let uniqueItem: ItemSummary;
     try {
       const res = await api.uniqueDetail(state.sessionId, title, baseName);
+      if (request !== candidateRequest.current) return;
       uniqueItem = res.item;
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      if (request === candidateRequest.current) onError(err instanceof Error ? err.message : String(err));
       return;
     } finally {
-      setLoadingUniqueKey(null);
+      if (request === candidateRequest.current) setLoadingUniqueKey(null);
     }
-    if (hasConfigurableVariants(uniqueItem)) {
+    if (compact || hasConfigurableVariants(uniqueItem)) {
       setPendingUnique(uniqueItem);
       return;
     }
@@ -403,33 +645,70 @@ export const ItemsTab: React.FC<Props> = ({
   const ring3Slot = slotMap.get("Ring 3");
   const showRing3 = Boolean(ring3Slot && (ring3Slot.active || ring3Slot.item));
 
+  const selectSlot = (slot: string) => {
+    ++candidateRequest.current;
+    setLoadingUniqueKey(null);
+    setPendingUnique(null);
+    setSelectedSlot(slot);
+    setInspectorOpen(true);
+  };
+  const closeInspector = () => {
+    ++candidateRequest.current;
+    setLoadingUniqueKey(null);
+    setPendingUnique(null);
+    setInspectorOpen(false);
+  };
+  const trayKeyDown = (event: React.KeyboardEvent, slot: string) => {
+    if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      selectSlot(slot);
+    }
+  };
+
   const renderDollSlot = (slotName: string, areaClass: string, badge?: "ws1" | "ws2") => {
     const entry = slotMap.get(slotName);
     const item = entry?.item;
+    const slotMeta = entry?.slotMeta ?? null;
     const isSel = selectedSlot === slotName;
-    const runeCount = item?.runes?.filter((r) => r && r !== "None").length ?? 0;
-    const runeSockets = item?.runeSockets ?? 0;
+    const runeSlots = state.profile.hasRunes ? buildRuneSocketSlots(item) : [];
     const iconUrl = item?.iconUrl && !brokenIcons.has(item.iconUrl) ? item.iconUrl : null;
+    const isOffhandBlockedBy2H =
+      !item &&
+      (slotName === "Weapon 2" || slotName === "Weapon 2 Swap") &&
+      slotMeta &&
+      !slotMeta.canDualWield &&
+      (slotMeta.allowedItemTypes?.length ?? 0) === 0;
 
     return (
       <button
         type="button"
         key={slotName}
-        className={`doll-slot ${areaClass} ${rarityClass(item?.rarity)} ${isSel ? "is-selected" : ""} ${item?.corrupted ? "is-corrupted" : ""} ${iconUrl ? "has-art" : ""}`}
-        onClick={() => setSelectedSlot(slotName)}
+        className={`doll-slot ${areaClass} ${rarityClass(item?.rarity)} ${isSel ? "is-selected" : ""} ${item?.corrupted ? "is-corrupted" : ""} ${iconUrl ? "has-art" : ""} ${slotMeta?.dualWieldActive ? "is-dual-wield" : ""}`}
+        onClick={() => selectSlot(slotName)}
+        aria-haspopup={compact ? "dialog" : undefined}
         onMouseEnter={(e) => triggerSlotHover(slotName, item, e.currentTarget)}
         onMouseLeave={scheduleHideHover}
       >
         <div className="doll-slot-top">
           <span className="doll-slot-label">{slotLabel(slotName)}</span>
-          {badge && (
-            <span className={`slot-ws-badge ${badge === "ws1" ? "ws-1" : "ws-2"}`}>
-              {badge === "ws1" ? "I" : "II"}
-            </span>
-          )}
+          <span className="doll-slot-badges">
+            {slotMeta?.dualWieldActive && (
+              <span
+                className="slot-dw-badge"
+                title={t("쌍수 전투 활성화 중", "Dual Wield Active")}
+              >
+                {t("쌍수", "DW")}
+              </span>
+            )}
+            {badge && (
+              <span className={`slot-ws-badge ${badge === "ws1" ? "ws-1" : "ws-2"}`}>
+                {badge === "ws1" ? "I" : "II"}
+              </span>
+            )}
+          </span>
         </div>
 
-        {/* 공식 PoE 장비 아트워크 또는 빈 슬롯 브론즈 실루엣 */}
+        {/* 공식 PoE 장비 아트워크 또는 빈 슬롯 브론즈 실루엣 (+ PoE1 젬 소켓 / PoE2 실제 룬 소켓 오버레이) */}
         <div className="doll-art-stage">
           {iconUrl ? (
             <img
@@ -450,23 +729,20 @@ export const ItemsTab: React.FC<Props> = ({
           {item?.sockets && item.sockets.length > 0 && (
             <MiniSocketOverlay sockets={item.sockets} />
           )}
+          {runeSlots.length > 0 && (
+            <Poe2RuneSocketOverlay slots={runeSlots} size="doll" game={state.game} />
+          )}
         </div>
 
-        {/* 하단 아이템명 캡션 & PoE2 룬 소켓 도트 */}
+        {/* 하단 아이템명 캡션 */}
         <div className="doll-slot-footer">
           <div className={`doll-slot-item ${item ? `rarity-${item.rarity}` : "is-empty"}`}>
-            {item ? translateItemName(state.game, item.name).text : t("비어 있음", "Empty")}
+            {item
+              ? translateItemName(state.game, item.name).text
+              : isOffhandBlockedBy2H
+                ? t("양손 무기 사용 중", "2H Equipped")
+                : t("비어 있음", "Empty")}
           </div>
-          {state.profile.hasRunes && runeSockets > 0 && (
-            <div
-              className="doll-rune-pips"
-              title={t(`룬 소켓 ${runeCount}/${runeSockets}`, `Runes ${runeCount}/${runeSockets}`)}
-            >
-              {Array.from({ length: Math.min(3, runeSockets) }).map((_, i) => (
-                <span key={i} className={`doll-rune-pip ${i < runeCount ? "filled" : ""}`} />
-              ))}
-            </div>
-          )}
         </div>
       </button>
     );
@@ -480,7 +756,7 @@ export const ItemsTab: React.FC<Props> = ({
           <div>
             <h4 className="panel-heading">{t("캐릭터 장비창", "Character Equipment")}</h4>
             <span className="paperdoll-sub">
-              {t(
+              {compact ? t("슬롯을 탭해 장비를 확인하거나 비교하세요.", "Tap a slot to inspect or compare equipment.") : t(
                 "마우스를 올리면 PoE 툴팁을 바로 확인하고, 클릭하면 룬·장비를 교체합니다",
                 "Hover any slot for an in-game PoE tooltip; click to edit runes or swap gear",
               )}
@@ -542,7 +818,7 @@ export const ItemsTab: React.FC<Props> = ({
             </div>
             <div
               className="tray-grid"
-              style={{ gridTemplateColumns: `repeat(${flaskSlots.length}, minmax(0, 1fr))` }}
+              style={compact ? undefined : { gridTemplateColumns: `repeat(${flaskSlots.length}, minmax(0, 1fr))` }}
             >
               {flaskSlots.map((slot, idx) => {
                 const iconUrl =
@@ -553,7 +829,11 @@ export const ItemsTab: React.FC<Props> = ({
                   <div
                     key={slot.name}
                     className={`tray-slot ${rarityClass(slot.item?.rarity)} ${selectedSlot === slot.name ? "is-selected" : ""}`}
-                    onClick={() => setSelectedSlot(slot.name)}
+                    role="button"
+                    tabIndex={0}
+                    aria-haspopup={compact ? "dialog" : undefined}
+                    onKeyDown={(e) => trayKeyDown(e, slot.name)}
+                    onClick={() => selectSlot(slot.name)}
                     onMouseEnter={(e) => triggerSlotHover(slot.name, slot.item, e.currentTarget)}
                     onMouseLeave={scheduleHideHover}
                   >
@@ -613,7 +893,7 @@ export const ItemsTab: React.FC<Props> = ({
             </div>
             <div
               className="tray-grid"
-              style={{ gridTemplateColumns: `repeat(${charmSlots.length}, minmax(0, 1fr))` }}
+              style={compact ? undefined : { gridTemplateColumns: `repeat(${charmSlots.length}, minmax(0, 1fr))` }}
             >
               {charmSlots.map((slot, idx) => {
                 const iconUrl =
@@ -624,7 +904,11 @@ export const ItemsTab: React.FC<Props> = ({
                   <div
                     key={slot.name}
                     className={`tray-slot ${rarityClass(slot.item?.rarity)} ${selectedSlot === slot.name ? "is-selected" : ""}`}
-                    onClick={() => setSelectedSlot(slot.name)}
+                    role="button"
+                    tabIndex={0}
+                    aria-haspopup={compact ? "dialog" : undefined}
+                    onKeyDown={(e) => trayKeyDown(e, slot.name)}
+                    onClick={() => selectSlot(slot.name)}
                     onMouseEnter={(e) => triggerSlotHover(slot.name, slot.item, e.currentTarget)}
                     onMouseLeave={scheduleHideHover}
                   >
@@ -699,13 +983,9 @@ export const ItemsTab: React.FC<Props> = ({
                     role="button"
                     tabIndex={0}
                     className={`tray-slot jewel-card ${rarityClass(slot.item?.rarity)} ${selectedSlot === slot.name ? "is-selected" : ""} ${!slot.active ? "is-inactive-socket" : ""}`}
-                    onClick={() => setSelectedSlot(slot.name)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setSelectedSlot(slot.name);
-                      }
-                    }}
+                    aria-haspopup={compact ? "dialog" : undefined}
+                    onClick={() => selectSlot(slot.name)}
+                    onKeyDown={(e) => trayKeyDown(e, slot.name)}
                     onMouseEnter={(e) => triggerSlotHover(slot.name, slot.item, e.currentTarget)}
                     onMouseLeave={scheduleHideHover}
                   >
@@ -766,6 +1046,7 @@ export const ItemsTab: React.FC<Props> = ({
       </div>
 
       {/* 우측: 선택 슬롯 통합 아트워크·PoE 툴팁 · 변형 편집 · 룬 소켓 · 장비 교체 작업대 */}
+      <TabDetailSurface compact={compact} open={inspectorOpen} label={slotLabel(selectedSlot)} onClose={closeInspector}>
       <div className="item-inspector-panel">
         <div className="item-inspector-head">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -786,6 +1067,11 @@ export const ItemsTab: React.FC<Props> = ({
             </div>
           </div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            {compact && (
+              <button type="button" className="drawer-close-btn item-sheet-close" aria-label={t("닫기", "Close")} onClick={closeInspector}>
+                <X size={18} />
+              </button>
+            )}
             {currentSlotEntry?.nodeId !== undefined && onFocusTreeNode && (
               <button
                 type="button"
@@ -810,6 +1096,53 @@ export const ItemsTab: React.FC<Props> = ({
             )}
           </div>
         </div>
+
+        {/* 보조무기 쌍수(Dual Wield) 상태 배너 */}
+        {isOffhandWeaponSlot && activeSlotMeta && (
+          <div
+            className={`dw-status-banner ${
+              activeSlotMeta.dualWieldActive
+                ? "is-active"
+                : activeSlotMeta.canDualWield
+                  ? "is-ready"
+                  : "is-locked"
+            }`}
+          >
+            <div className="dw-status-main">
+              {activeSlotMeta.dualWieldActive || activeSlotMeta.canDualWield ? (
+                <Swords size={13} />
+              ) : (
+                <Shield size={13} />
+              )}
+              <strong>
+                {activeSlotMeta.dualWieldActive
+                  ? t("쌍수 전투 활성화", "Dual Wield Active")
+                  : activeSlotMeta.canDualWield
+                    ? t("쌍수 장착 가능", "Dual Wield Ready")
+                    : t("쌍수 불가 (보조장비 전용)", "Off-Hand Gear Only")}
+              </strong>
+              {activeSlotMeta.giantsBlood && (
+                <span className="dw-giants-pill">
+                  {t("거인의 피 적용", "Giant's Blood")}
+                </span>
+              )}
+            </div>
+            {(activeSlotMeta.reasonCode ||
+              activeSlotMeta.reason ||
+              (activeSlotMeta.canDualWield && !activeSlotMeta.dualWieldActive)) && (
+              <div className="dw-status-desc">
+                {activeSlotMeta.reasonCode || activeSlotMeta.reason
+                  ? isKo
+                    ? translateDualWieldReasonKo(activeSlotMeta)
+                    : activeSlotMeta.reason || activeSlotMeta.reasonCode
+                  : t(
+                      "아래에서 호환 무기를 검색하거나 베이스 무기를 바로 장착해 쌍수 전투를 활성화하세요.",
+                      "Equip a compatible weapon below (unique or base weapon) to activate dual wielding.",
+                    )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 장착 아이템 정통 PoE 통합 아트워크 + 툴팁 */}
         {mergedSelectedItem ? (
@@ -851,38 +1184,190 @@ export const ItemsTab: React.FC<Props> = ({
             />
           )}
 
-        {/* PoE2 네이티브 룬 소켓 편집 */}
-        {state.profile.hasRunes && mergedSelectedItem?.raw && availableRunes.sockets > 0 && (
+        {/* PoE2 인게임 원형 룬 소켓 뚫기 & 비주얼 룬/소울코어 장착 작업대 */}
+        {state.profile.hasRunes && mergedSelectedItem?.raw && maxRuneSockets > 0 && (
           <div className="rune-workbench-box">
-            <div className="rune-workbench-title">
-              {t(
-                `PoE2 룬 / 소울코어 소켓 (최대 ${availableRunes.sockets}칸)`,
-                `PoE2 Rune / Soul Core Sockets (max ${availableRunes.sockets})`,
-              )}
+            <div className="rune-workbench-head">
+              <div className="rune-workbench-title">
+                {t(
+                  `PoE2 룬 / 소울코어 소켓 (${targetRuneSockets}/${maxRuneSockets}칸)`,
+                  `PoE2 Rune / Soul Core Sockets (${targetRuneSockets}/${maxRuneSockets})`,
+                )}
+              </div>
+              <div
+                className="rune-count-pills"
+                role="group"
+                aria-label={t("룬 소켓 개수 선택", "Select rune socket count")}
+              >
+                <span className="rune-count-label">{t("소켓 수", "Sockets")}</span>
+                {Array.from({ length: maxRuneSockets + 1 }, (_, n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    disabled={busy}
+                    className={`rune-count-btn ${targetRuneSockets === n ? "is-active" : ""}`}
+                    onClick={() => handleSetTargetRuneSockets(n)}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {Array.from({ length: Math.min(2, availableRunes.sockets) }).map((_, idx) => (
-                <select
-                  key={idx}
-                  className="select-field"
-                  style={{ flex: 1, minWidth: 160, padding: "5px 8px", fontSize: 12 }}
-                  value={runeSelection[idx] ?? "None"}
-                  onChange={(e) => {
-                    const next = [...runeSelection];
-                    next[idx] = e.target.value;
-                    setRuneSelection(next);
-                  }}
-                >
-                  <option value="None">{t("(룬 없음)", "(No Rune)")}</option>
-                  {availableRunes.runes.map((r) => (
-                    <option key={r.name} value={r.name}>
-                      {translateItemName(state.game, r.name).text} —{" "}
-                      {r.lines[0] ? translateStatLine(state.game, r.lines[0]).text : ""}
-                    </option>
-                  ))}
-                </select>
-              ))}
-            </div>
+
+            {targetRuneSockets > 0 ? (
+              <>
+                {/* 장비에 뚫린 각 룬 소켓 슬롯 (클릭하여 편집 대상 소켓 선택 + 실제 룬 이미지 표기) */}
+                <div className="rune-wb-socket-strip">
+                  {Array.from({ length: targetRuneSockets }, (_, idx) => {
+                    const rName = runeSelection[idx] ?? "None";
+                    const filled = rName !== "None" && Boolean(rName);
+                    const rMeta = filled ? runeByName.get(rName) : undefined;
+                    const rIcon =
+                      rMeta?.iconUrl ??
+                      (filled ? mergedSelectedItem.runeIcons?.[idx] ?? null : null);
+                    const safeIcon = rIcon && !brokenIcons.has(rIcon) ? rIcon : null;
+                    const isSelectedSocket = activeRuneSlotIdx === idx;
+                    return (
+                      <div
+                        key={idx}
+                        className={`rune-wb-slot-card ${isSelectedSocket ? "is-selected" : ""} ${filled ? "is-filled" : "is-empty"}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setActiveRuneSlotIdx(idx)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setActiveRuneSlotIdx(idx);
+                          }
+                        }}
+                      >
+                        <div className={`rune-wb-orb ${filled ? "is-filled" : "is-empty"}`}>
+                          {safeIcon ? (
+                            <img
+                              src={safeIcon}
+                              alt={rName}
+                              className="rune-wb-orb-img"
+                              loading="lazy"
+                              onError={() => markBrokenIcon(safeIcon)}
+                            />
+                          ) : filled ? (
+                            <span className="poe2-rune-socket-glyph" aria-hidden="true" />
+                          ) : (
+                            <span className="poe2-rune-socket-pit" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="rune-wb-slot-meta">
+                          <span className="rune-wb-slot-idx">#{idx + 1}</span>
+                          <span className="rune-wb-slot-name">
+                            {filled
+                              ? translateItemName(state.game, rName).text
+                              : t("빈 소켓", "Empty")}
+                          </span>
+                        </div>
+                        {filled && (
+                          <button
+                            type="button"
+                            className="rune-wb-clear-btn"
+                            title={t("이 소켓 비우기", "Clear socket")}
+                            aria-label={t(`소켓 ${idx + 1} 비우기`, `Clear socket ${idx + 1}`)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const next = [...runeSelection];
+                              next[idx] = "None";
+                              setRuneSelection(next);
+                              setActiveRuneSlotIdx(idx);
+                            }}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* 실제 룬/소울코어 아이콘과 번역 효과가 보이는 비주얼 피커 */}
+                <div className="rune-picker-box">
+                  <div className="rune-picker-bar">
+                    <span className="rune-picker-target">
+                      {t(
+                        `소켓 #${Math.min(activeRuneSlotIdx + 1, targetRuneSockets)} 장착 룬 선택`,
+                        `Pick Rune for Socket #${Math.min(activeRuneSlotIdx + 1, targetRuneSockets)}`,
+                      )}
+                    </span>
+                    <input
+                      className="input-field rune-picker-search"
+                      placeholder={t("룬 / 소울코어·효과 검색...", "Search rune or stat...")}
+                      value={runeQuery}
+                      onChange={(e) => setRuneQuery(e.target.value)}
+                    />
+                  </div>
+                  <div className="rune-picker-list">
+                    <button
+                      type="button"
+                      className={`rune-picker-row is-clear-opt ${(runeSelection[activeRuneSlotIdx] ?? "None") === "None" ? "is-active" : ""}`}
+                      onClick={() => handlePickRuneForActiveSocket("None")}
+                    >
+                      <span className="rune-picker-thumb is-empty">
+                        <span className="poe2-rune-socket-pit" aria-hidden="true" />
+                      </span>
+                      <span className="rune-picker-info">
+                        <span className="rune-picker-name">{t("(소켓 비우기)", "(Empty Socket)")}</span>
+                        <span className="rune-picker-stat">
+                          {t("뚫린 빈 소켓 상태 유지", "Keep socket open without a rune")}
+                        </span>
+                      </span>
+                    </button>
+                    {filteredRunes.map((r) => {
+                      const rIcon = r.iconUrl && !brokenIcons.has(r.iconUrl) ? r.iconUrl : null;
+                      const isCur = runeSelection[activeRuneSlotIdx] === r.name;
+                      const koName = translateItemName(state.game, r.name).text;
+                      const statLine = r.lines[0]
+                        ? translateStatLine(state.game, r.lines[0]).text
+                        : "";
+                      return (
+                        <button
+                          key={r.name}
+                          type="button"
+                          className={`rune-picker-row ${isCur ? "is-active" : ""}`}
+                          onClick={() => handlePickRuneForActiveSocket(r.name)}
+                        >
+                          <span className="rune-picker-thumb">
+                            {rIcon ? (
+                              <img
+                                src={rIcon}
+                                alt=""
+                                loading="lazy"
+                                onError={() => markBrokenIcon(rIcon)}
+                              />
+                            ) : (
+                              <span className="poe2-rune-socket-glyph" aria-hidden="true" />
+                            )}
+                          </span>
+                          <span className="rune-picker-info">
+                            <span className="rune-picker-name">
+                              {koName}
+                              {isKo && koName !== r.name && (
+                                <span className="rune-picker-en"> ({r.name})</span>
+                              )}
+                            </span>
+                            {statLine && <span className="rune-picker-stat">{statLine}</span>}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="rune-wb-zero-hint">
+                {t(
+                  "위 소켓 수 버튼(1~)을 눌러 장비에 룬 소켓을 뚫고 원하는 룬·소울코어를 장착하세요.",
+                  "Choose a socket count (1+) above to punch rune sockets into this item.",
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               className="btn btn-sm btn-gold"
@@ -892,37 +1377,77 @@ export const ItemsTab: React.FC<Props> = ({
                   api.equipItem(state.sessionId, {
                     slot: selectedSlot,
                     raw: mergedSelectedItem.raw,
+                    runeSockets: targetRuneSockets,
                     runes: Array.from(
-                      { length: Math.min(2, availableRunes.sockets) },
+                      { length: targetRuneSockets },
                       (_, idx) => runeSelection[idx] || "None",
                     ),
                   }),
                 )
               }
             >
-              {t("룬 소켓 적용", "Apply Runes")}
+              {t("룬 소켓 적용", "Apply Rune Sockets")}
             </button>
           </div>
         )}
 
-        {/* 장비 교체 서브탭 (유니크 검색 | Ctrl+C 텍스트 붙여넣기) */}
+        {/* 장비 교체 서브탭 (유니크 검색 | 베이스 무기/장비 | Ctrl+C 텍스트 붙여넣기) */}
         <div className="equip-switcher">
-          <div className="equip-switcher-tabs">
+          <div className="equip-switcher-tabs is-three-col">
             <button
               type="button"
               className={`equip-sub-tab ${equipTab === "unique" ? "active" : ""}`}
               onClick={() => setEquipTab("unique")}
             >
-              <Search size={12} /> {t("유니크 검색 장착", "Search Uniques")}
+              <Search size={12} /> {t("유니크 검색", "Uniques")}
+            </button>
+            <button
+              type="button"
+              className={`equip-sub-tab ${equipTab === "base" ? "active" : ""}`}
+              onClick={() => setEquipTab("base")}
+            >
+              <Hammer size={12} /> {t("베이스 무기/장비", "Base Gear")}
             </button>
             <button
               type="button"
               className={`equip-sub-tab ${equipTab === "paste" ? "active" : ""}`}
               onClick={() => setEquipTab("paste")}
             >
-              <ClipboardPaste size={12} /> {t("게임 Ctrl+C 붙여넣기", "Paste Ctrl+C Item")}
+              <ClipboardPaste size={12} /> {t("Ctrl+C 붙여넣기", "Paste Ctrl+C")}
             </button>
           </div>
+
+          {/* 보조무기 슬롯 전용 카테고리 필터 (전체 / 쌍수 무기 / 방패·집중구·셉터·화살통) */}
+          {isOffhandWeaponSlot && equipTab !== "paste" && (
+            <div
+              className="offhand-cat-filter"
+              role="group"
+              aria-label={t("보조무기 유형 필터", "Off-hand category filter")}
+            >
+              <button
+                type="button"
+                className={`offhand-cat-btn ${offhandFilter === "all" ? "is-active" : ""}`}
+                onClick={() => setOffhandFilter("all")}
+              >
+                {t("전체", "All")}
+              </button>
+              <button
+                type="button"
+                className={`offhand-cat-btn ${offhandFilter === "weapon" ? "is-active" : ""}`}
+                disabled={activeSlotMeta ? !activeSlotMeta.canDualWield : false}
+                onClick={() => setOffhandFilter("weapon")}
+              >
+                <Swords size={11} /> {t("쌍수 무기", "Dual Wield Weapons")}
+              </button>
+              <button
+                type="button"
+                className={`offhand-cat-btn ${offhandFilter === "offhand" ? "is-active" : ""}`}
+                onClick={() => setOffhandFilter("offhand")}
+              >
+                <Shield size={11} /> {t("방패 · 집중구 · 셉터 · 화살통", "Shields / Focus / Quivers")}
+              </button>
+            </div>
+          )}
 
           {equipTab === "unique" ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -986,16 +1511,124 @@ export const ItemsTab: React.FC<Props> = ({
 
               {/* 변형이 있는 고유 주얼·유니크 선택 시 인라인 변형 피커 노출 */}
               {pendingUnique && (
-                <UniqueVariantPicker
-                  key={`new:${selectedSlot}:${pendingUnique.title}:${pendingUnique.baseName ?? ""}`}
-                  game={state.game}
-                  item={pendingUnique}
-                  mode="new"
-                  busy={busy}
-                  onApply={handleEquipPendingUnique}
-                  onCancel={() => setPendingUnique(null)}
-                />
+                <TabDetailSurface compact={compact} label={t("장비 비교", "Compare equipment")} onClose={() => setPendingUnique(null)}>
+                  {compact && (
+                    <div className="equipment-comparison">
+                      <div className="drawer-head">
+                        <strong className="drawer-title">{t("장비 비교", "Compare equipment")} · {slotLabel(selectedSlot)}</strong>
+                        <button type="button" className="drawer-close-btn" aria-label={t("비교 닫기", "Close comparison")} onClick={() => setPendingUnique(null)}>
+                          <X size={18} />
+                        </button>
+                      </div>
+                      {mergedSelectedItem ? (
+                        <details>
+                          <summary>{t("현재 장비", "Equipped")} · {translateItemName(state.game, mergedSelectedItem.name).text}</summary>
+                          <PoeItemTooltip game={state.game} item={mergedSelectedItem} slotName={selectedSlot} playerContext={playerContext} />
+                        </details>
+                      ) : <p>{t("현재 비어 있는 슬롯", "Currently empty slot")}</p>}
+                      <h4>{t("교체 후보", "Candidate")}</h4>
+                      <PoeItemTooltip game={state.game} item={pendingUnique} slotName={selectedSlot} playerContext={playerContext} />
+                    </div>
+                  )}
+                  {hasConfigurableVariants(pendingUnique) ? (
+                    <UniqueVariantPicker
+                      key={`new:${selectedSlot}:${pendingUnique.title}:${pendingUnique.baseName ?? ""}`}
+                      game={state.game}
+                      item={pendingUnique}
+                      mode="new"
+                      busy={busy}
+                      onApply={handleEquipPendingUnique}
+                      onCancel={() => setPendingUnique(null)}
+                    />
+                  ) : (
+                    <button type="button" className="btn btn-gold compare-equip" disabled={busy} onClick={() => handleEquipPendingUnique({})}>
+                      {t("이 슬롯에 장착", "Equip to Slot")}
+                    </button>
+                  )}
+                </TabDetailSurface>
               )}
+            </div>
+          ) : equipTab === "base" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="base-equip-controls">
+                <input
+                  className="input-field"
+                  style={{ flex: 1 }}
+                  placeholder={t("베이스 무기·장비 이름 또는 종류 검색...", "Search base weapon or gear...")}
+                  value={baseQuery}
+                  onChange={(e) => setBaseQuery(e.target.value)}
+                />
+                <div className="base-rarity-seg" role="group" aria-label={t("장착 희귀도", "Equip rarity")}>
+                  {(["NORMAL", "MAGIC", "RARE"] as const).map((rar) => (
+                    <button
+                      key={rar}
+                      type="button"
+                      className={`base-rarity-btn rarity-${rar} ${baseRarity === rar ? "is-active" : ""}`}
+                      onClick={() => setBaseRarity(rar)}
+                    >
+                      {rar === "NORMAL"
+                        ? t("일반", "Norm")
+                        : rar === "MAGIC"
+                          ? t("마법", "Magic")
+                          : t("희귀", "Rare")}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="unique-result-list">
+                {filteredBases.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "8px 4px" }}>
+                    {t("이 슬롯에 장착 가능한 베이스 아이템이 없습니다.", "No compatible base items for this slot.")}
+                  </div>
+                ) : (
+                  filteredBases.map((b) => {
+                    const bIcon = b.iconUrl && !brokenIcons.has(b.iconUrl) ? b.iconUrl : null;
+                    const koType = isKo ? ITEM_TYPE_SHORT_KO[b.type] ?? b.type : b.type;
+                    return (
+                      <button
+                        type="button"
+                        key={`${b.type}:${b.name}`}
+                        className="unique-result-row"
+                        disabled={busy}
+                        onClick={() =>
+                          void runAction(() =>
+                            api.equipItem(state.sessionId, {
+                              slot: selectedSlot,
+                              craft: { base: b.name, rarity: baseRarity },
+                            }),
+                          )
+                        }
+                      >
+                        <span className="unique-row-left">
+                          <span className="unique-thumb-box">
+                            {bIcon ? (
+                              <img
+                                src={bIcon}
+                                alt=""
+                                loading="lazy"
+                                onError={() => markBrokenIcon(bIcon)}
+                              />
+                            ) : (
+                              <SlotSilhouette
+                                game={state.game}
+                                slotName={selectedSlot}
+                                className="unique-thumb-sil"
+                              />
+                            )}
+                          </span>
+                          <span className={`rarity-${baseRarity}`} style={{ fontWeight: 700 }}>
+                            {translateItemName(state.game, b.name).text}
+                          </span>
+                        </span>
+                        <span className="base-row-type">
+                          {koType}
+                          {b.levelReq ? ` · Lv.${b.levelReq}` : ""}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1032,8 +1665,10 @@ export const ItemsTab: React.FC<Props> = ({
         </div>
       </div>
 
+      </TabDetailSurface>
+
       {/* 마우스 호버 시 띄우는 정통 PoE 통합 아트워크 + 플로팅 아이템 툴팁 */}
-      {hoverInfo && (
+      {!compact && hoverInfo && (
         <PoeItemTooltip
           ref={hoverTooltipRef}
           game={state.game}

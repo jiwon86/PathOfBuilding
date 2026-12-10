@@ -335,38 +335,79 @@ function M.validRunes(item)
 	return { sockets = sockets, runes = rows }
 end
 
-local function applyRunes(item, runeNames)
+--- The rune sockets of a Path of Exile 2 item that can have them, as PoB2's item editor shows them
+--- (`canHaveAugmentSockets` in ItemsTab): how many it has, what each holds ("None" when empty)
+--- and how many the editor allows. Nil for every other item.
+local function runeState(item)
+	if not (data.itemMods and data.itemMods.Runes) then return nil end
+	local count = item.itemSocketCount or 0
+	local baseLimit = item.base and item.base.socketLimit or 0
+	if count == 0 and baseLimit == 0 and item.socketedAugmentTypeOverride == nil then
+		return nil
+	end
+	local runes = support.array()
+	for index = 1, count do
+		runes[index] = item.runes and item.runes[index] or "None"
+	end
+	return { sockets = count, runes = runes, max = M.maxRuneSockets(item) }
+end
+
+--- Socket the named runes, the way PoB2's item editor sets them (socket count, then a rune per
+--- socket, `UpdateRunes`). With `socketCount` the item has exactly that many sockets: the runes
+--- given fill the first ones and the rest stay empty, and without runes the item keeps those it
+--- has in the sockets that remain. Without a count it keeps at least its sockets and gains one per
+--- rune beyond them.
+local function applyRunes(item, runeNames, socketCount)
 	if not (data.itemMods and data.itemMods.Runes and build.itemsTab and build.itemsTab.GetValidRunesForItem) then
 		support.fail("invalid_argument", "runes are only supported in Path of Exile 2")
 	end
 	local maxSockets = M.maxRuneSockets(item)
-	if #runeNames > maxSockets then
+	if socketCount ~= nil then
+		socketCount = support.integer(socketCount, "runeSockets")
+		if socketCount < 0 or socketCount > maxSockets then
+			support.fail("invalid_argument", "item '" .. item.name .. "' takes 0 to " .. maxSockets .. " rune sockets, got " .. socketCount)
+		end
+		if runeNames and #runeNames > socketCount then
+			support.fail("invalid_argument", "item '" .. item.name .. "' is given " .. #runeNames .. " runes for " .. socketCount .. " rune sockets")
+		end
+	elseif #runeNames > maxSockets then
 		support.fail("invalid_argument", "item '" .. item.name .. "' supports at most " .. maxSockets .. " rune sockets, got " .. #runeNames)
 	end
-	local valid = { }
-	for _, rune in ipairs(build.itemsTab:GetValidRunesForItem(item)) do
-		if rune.name and rune.name ~= "None" then
-			valid[rune.name:lower()] = rune
-		end
-	end
 	local chosen = { }
-	for index, rawName in ipairs(runeNames) do
-		if type(rawName) ~= "string" then
-			support.fail("invalid_argument", "rune entry " .. index .. " must be a string")
-		end
-		if rawName == "" or rawName:lower() == "none" then
-			chosen[index] = "None"
-		else
-			local entry = valid[rawName:lower()]
-			if not entry then
-				support.fail("invalid_argument", "rune '" .. rawName .. "' cannot be socketed into " .. item.name)
+	if runeNames then
+		local valid = { }
+		for _, rune in ipairs(build.itemsTab:GetValidRunesForItem(item)) do
+			if rune.name and rune.name ~= "None" then
+				valid[rune.name:lower()] = rune
 			end
-			chosen[index] = entry.name
+		end
+		for index, rawName in ipairs(runeNames) do
+			if type(rawName) ~= "string" then
+				support.fail("invalid_argument", "rune entry " .. index .. " must be a string")
+			end
+			if rawName == "" or rawName:lower() == "none" then
+				chosen[index] = "None"
+			else
+				local entry = valid[rawName:lower()]
+				if not entry then
+					support.fail("invalid_argument", "rune '" .. rawName .. "' cannot be socketed into " .. item.name)
+				end
+				chosen[index] = entry.name
+			end
+		end
+	else
+		-- The item's own runes were legal where it came from; they are kept, not judged again.
+		for index = 1, math.min(socketCount, item.itemSocketCount or 0) do
+			chosen[index] = item.runes and item.runes[index] or "None"
 		end
 	end
-	item.itemSocketCount = math.max(item.itemSocketCount or 0, #chosen)
+	local count = socketCount or math.max(item.itemSocketCount or 0, #chosen)
+	for index = #chosen + 1, count do
+		chosen[index] = "None"
+	end
+	item.itemSocketCount = count
 	item.sockets = { }
-	for i = 1, item.itemSocketCount do
+	for i = 1, count do
 		item.sockets[i] = { group = i }
 	end
 	item.runes = chosen
@@ -404,8 +445,9 @@ function M.create(spec)
 		item:BuildAndParseRaw()
 	end
 	local runes = support.list(spec, "runes", true)
-	if runes then
-		applyRunes(item, runes)
+	local runeSockets = support.optional(spec, "runeSockets", "number")
+	if runes or runeSockets ~= nil then
+		applyRunes(item, runes, runeSockets)
 	end
 	return item
 end
@@ -799,6 +841,7 @@ function M.describe(item, slotNum)
 	end
 	local socketLinks = support.array()
 	for _, size in pairsSortByKey(groups) do table.insert(socketLinks, size) end
+	local augments = runeState(item)
 	if item.variantList then
 		variants = support.array()
 		for index, name in ipairs(item.variantList) do
@@ -817,8 +860,9 @@ function M.describe(item, slotNum)
 		anointable = item.type == "Amulet" and editable or nil,
 		gemSockets = sockets,
 		largestLink = links,
-		runeSockets = item.itemSocketCount and item.itemSocketCount > 0 and item.itemSocketCount or nil,
-		runes = (item.runes and #item.runes > 0) and support.array({ unpack(item.runes) }) or nil,
+		runeSockets = augments and augments.sockets or nil,
+		runes = augments and augments.runes or nil,
+		maxRuneSockets = augments and augments.max or nil,
 		utilityFlask = item.base.utility_flask or nil,
 		socketLinks = socketLinks,
 		preventsChaosBypass = preventsChaosBypass(item),

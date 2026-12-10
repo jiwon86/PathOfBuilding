@@ -6,6 +6,7 @@ local crafting = require("pob_ai.crafting")
 local allocation = require("pob_ai.allocation")
 local flasks = require("pob_ai.flasks")
 local itemPassives = require("pob_ai.item_passives")
+local offhand = require("pob_ai.offhand")
 
 local commands = { }
 
@@ -128,6 +129,10 @@ local function describeSlot(slot, flaskStates, grants)
 		entry.active = slot:IsShown() and true or false
 	end
 	if item then itemPassives.describe(entry.item, item, slot, env, grants) end
+	if offhand.isOffHand(slot.slotName) then
+		-- What PoB lets the off hand hold next to its main hand, and whether the character dual wields.
+		entry.slotMeta = offhand.meta(slot.slotName)
+	end
 	if slot.controls.activate then
 		-- `flaskApplied` reports what PoB selects for the calculation: checked flasks and
 		-- tinctures, as well as flasks selected by equipment such as Mageblood. The calculator
@@ -173,27 +178,11 @@ commands["items.get"] = function(params)
 	return support.object(entry)
 end
 
---- What every slot holds, to tell afterwards what a change did to the other slots.
-local function selections()
-	local selected = { }
-	for name, slot in pairs(build.itemsTab.slots) do
-		selected[name] = slot.selItemId
-	end
-	return selected
-end
-
 --- Include passives granted or refunded by the change and other slots that lost their old item.
 local function changedSlot(slot, allocatedBefore, selectedBefore)
 	local entry = describeSlot(slot)
 	entry.allocatedNodeIds, entry.deallocated = allocation.changesSince(build.spec, allocatedBefore)
-	entry.displaced = support.array()
-	for name, previousId in pairs(selectedBefore) do
-		local other = build.itemsTab.slots[name]
-		if name ~= slot.slotName and previousId ~= 0 and (not other or other.selItemId ~= previousId) then
-			entry.displaced[#entry.displaced + 1] = name
-		end
-	end
-	table.sort(entry.displaced)
+	entry.displaced = support.displacedSlots(selectedBefore, slot.slotName)
 	return support.object(entry)
 end
 
@@ -218,7 +207,7 @@ commands["items.equip"] = function(params)
 		support.fail("invalid_slot", "a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
 	end
 
-	local allocatedBefore, selectedBefore = allocation.allocatedSet(build.spec), selections()
+	local allocatedBefore, selectedBefore = allocation.allocatedSet(build.spec), support.itemSelections()
 	local previousId = slot.selItemId
 	itemsTab:AddItem(item, true)
 	slot:SetSelItemId(item.id)
@@ -240,7 +229,7 @@ end
 commands["items.unequip"] = function(params)
 	local itemsTab = support.requireBuild().itemsTab
 	local slot = requireSlot(support.required(params, "slot", "string"))
-	local allocatedBefore, selectedBefore = allocation.allocatedSet(build.spec), selections()
+	local allocatedBefore, selectedBefore = allocation.allocatedSet(build.spec), support.itemSelections()
 	local previousId = slot.selItemId
 	slot:SetSelItemId(0)
 	itemsTab:PopulateSlots()

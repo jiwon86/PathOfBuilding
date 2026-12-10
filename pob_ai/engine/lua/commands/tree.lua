@@ -462,6 +462,7 @@ commands["tree.set"] = function(params)
 	local selections = masterySelections(spec, params.masteryEffects, requested)
 
 	local previous = allocation.capture(spec)
+	local selectedBefore = support.itemSelections()
 	local classId, ascendClassId = previous.classId, previous.ascendClassId
 	local className = support.optional(params, "className", "string")
 	local ascendClassName = support.optional(params, "ascendClassName", "string")
@@ -492,7 +493,7 @@ commands["tree.set"] = function(params)
 
 	build.modFlag = true
 	support.rebuild()
-	return result(spec)
+	return result(spec, { displaced = support.displacedSlots(selectedBefore) })
 end
 
 --- Allocate one node the way a click in PoB's tree does: together with the shortest path to it, or
@@ -542,7 +543,7 @@ commands["tree.allocate"] = function(params)
 		support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") is already allocated")
 	end
 
-	local before = allocation.allocatedSet(spec)
+	local before, selectedBefore = allocation.allocatedSet(spec), support.itemSelections()
 	if node.type == "Mastery" then
 		if not effectId then
 			finishAllocMode()
@@ -627,7 +628,7 @@ commands["tree.allocate"] = function(params)
 	support.rebuild()
 	-- PoE2 resolves item-granted passives when it recalculates after the click.
 	local allocated, deallocated = allocation.changesSince(spec, before, pathIds)
-	return result(spec, { allocated = allocated, deallocated = deallocated })
+	return result(spec, { allocated = allocated, deallocated = deallocated, displaced = support.displacedSlots(selectedBefore) })
 end
 
 --- Deallocate a node and everything that is only connected to the tree through it.
@@ -640,12 +641,12 @@ commands["tree.deallocate"] = function(params)
 	if not node.alloc then
 		support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") is not allocated")
 	end
-	local before = allocation.allocatedSet(spec)
+	local before, selectedBefore = allocation.allocatedSet(spec), support.itemSelections()
 	spec:DeallocNode(node)
 	build.modFlag = true
 	support.rebuild()
 	local _, deallocated = allocation.changesSince(spec, before)
-	return result(spec, { deallocated = deallocated })
+	return result(spec, { deallocated = deallocated, displaced = support.displacedSlots(selectedBefore) })
 end
 
 return commands

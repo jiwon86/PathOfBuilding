@@ -97,6 +97,15 @@ class KeywordCatalog:
         self._lock = threading.Lock()
         self._retry: tuple[list[list[int | str]], float, dict[str, Any]] | None = None
 
+    def read_cached_snapshot(self) -> dict[str, Any]:
+        """Read the last published PoE2 keyword snapshot for an offline export."""
+        snapshot = read_snapshot(self._path, _FORMAT_VERSION)
+        if snapshot is None or not _valid_data(snapshot["data"]):
+            raise KeywordsUnavailableError(
+                f"Missing or incompatible PoE2 keyword cache: {self._path}"
+            )
+        return snapshot
+
     def _localized(
         self, rows: dict[str, KeywordDefinition]
     ) -> dict[str, KeywordDefinition]:

@@ -432,6 +432,22 @@ class ItemAssets:
             path = bases.icons.get(base or name)
         return f"/api/item-assets/{game}/image/{_validate_path(path)}" if path else None
 
+    def rune_icon_url(self, game: GameId, name: str | None) -> str | None:
+        """Look up a native PoE2 socketable in the published base-item artwork."""
+        key = _canonical_name(name)
+        if game != "poe2" or not key or key == "none":
+            return None
+        bases = self._catalogue(game).get("bases")
+        if bases is None:
+            return None
+        path = bases.icons.get(key)
+        if path is None and key == "legacy of mjolner":
+            # PoB spells the rune without the umlaut used by the artwork catalogue.
+            path = bases.icons.get("legacy of mjölner")
+        if path is None or not path.startswith("Art/2DItems/Currency/"):
+            return None
+        return f"/api/item-assets/{game}/image/{_validate_path(path)}"
+
     def gem_icon_url(self, game: GameId, gem: Mapping[str, Any]) -> str | None:
         """Find published gem artwork, allowing native naming differences between catalogues."""
         name = _canonical_name(gem.get("name"))

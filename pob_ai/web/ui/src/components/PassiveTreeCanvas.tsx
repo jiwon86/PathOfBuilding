@@ -1,16 +1,28 @@
 // PoE1 / PoE2 패시브 트리 60fps HTML5 Canvas 인터랙티브 렌더러 (공식 노드 아이콘·프레임 + 3안 Diff 오버레이)
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Compass, HelpCircle, Maximize2, Minus, Plus, Search, Target, X } from "lucide-react";
+import {
+  Compass,
+  HelpCircle,
+  Maximize2,
+  Minus,
+  Plus,
+  Search,
+  Target,
+  X,
+} from "lucide-react";
 import { api } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
+import { formatHistoryAction } from "../sessionStorage";
+import { PoeRedoRuneIcon, PoeUndoRuneIcon } from "./PoeIcons";
 import { usePoeKeywords } from "./PoeKeywords";
 import { PoeItemTooltip, PoePassiveTooltip } from "./PoeTooltip";
 import type {
   GameCatalogue,
   GameId,
   NodeDeltaResponse,
+  SessionHistoryInfo,
   SinTreeOverlay,
   SlotEntry,
   TreeAssetManifest,
@@ -59,6 +71,9 @@ interface Props {
     },
     thenAllocateNodeId?: number,
   ) => void;
+  history?: SessionHistoryInfo;
+  onUndo?: () => void;
+  onRedo?: () => void;
   busy?: boolean;
 }
 
@@ -432,6 +447,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   onToggleNode,
   onOpenItemSlot,
   onChangeCharacter,
+  history,
+  onUndo,
+  onRedo,
   busy = false,
 }) => {
   const { isKo, t } = useI18n();
@@ -480,6 +498,22 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     sy: number;
     isCenterCopy?: boolean;
   } | null>(null);
+  // 모바일/터치에서 노드 탭 시 플로팅 호버 대신 하단 인스펙트 시트로 고정 표시
+  const [mobilePinned, setMobilePinned] = useState(false);
+  const mobilePinnedRef = useRef(false);
+  mobilePinnedRef.current = mobilePinned;
+
+  useEffect(() => {
+    if (!mobilePinned) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setMobilePinned(false);
+        setHovered(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mobilePinned]);
 
   useEffect(() => {
     if (layout?.game !== "poe2") {
@@ -599,6 +633,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     lx: 0,
     ly: 0,
   });
+  // 터치 멀티포인터(1손가락 팬 · 2손가락 핀치 줌) 추적 상태
+  const touchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = useRef<{
+    dist: number;
+    worldMidX: number;
+    worldMidY: number;
+    startZoom: number;
+  } | null>(null);
+  const wasPinchRef = useRef(false);
   const [renderTick, setRenderTick] = useState(0);
 
   const allocSet = useMemo(() => new Set(allocatedIds), [allocatedIds]);
@@ -1918,6 +1961,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const findNearestNode = (
     clientX: number,
     clientY: number,
+    touchBoost = false,
   ): { node: TreeLayoutNode; sx: number; sy: number; isCenterCopy?: boolean } | null => {
     const wrap = wrapRef.current;
     if (!wrap || !layout) return null;
@@ -1927,7 +1971,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const cam = camRef.current;
     const wx = cam.x + (sx - rect.width / 2) / cam.zoom;
     const wy = cam.y + (sy - rect.height / 2) / cam.zoom;
-    const maxDist = Math.max(95, 22 / cam.zoom);
+    const maxDist = touchBoost
+      ? Math.max(120, 32 / cam.zoom)
+      : Math.max(95, 22 / cam.zoom);
     let best: TreeLayoutNode | null = null;
     let bestIsCenter = false;
     let bestD2 = maxDist * maxDist;
@@ -1968,9 +2014,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   }, []);
 
   const scheduleHideTooltip = () => {
+    if (mobilePinnedRef.current) return;
     clearHideTimer();
     hideTimerRef.current = window.setTimeout(() => {
-      if (!tooltipHoverRef.current && !hasOpenPopupsRef.current) {
+      if (!tooltipHoverRef.current && !hasOpenPopupsRef.current && !mobilePinnedRef.current) {
         setHovered(null);
       }
     }, 200);
@@ -1978,40 +2025,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
   // PoE2 매커니즘 팝업이 닫혔을 때 커서가 툴팁 밖에 있으면 고정돼 있던 부모 툴팁을 자연스럽게 닫음
   useEffect(() => {
-    if (!hasOpenPopups && !tooltipHoverRef.current) {
+    if (!hasOpenPopups && !tooltipHoverRef.current && !mobilePinnedRef.current) {
       scheduleHideTooltip();
     }
   }, [hasOpenPopups]);
-
-  const handleMouseDown: React.MouseEventHandler<HTMLCanvasElement> = (e) => {
-    dragRef.current = { active: true, moved: false, lx: e.clientX, ly: e.clientY };
-  };
-
-  const handleMouseMove: React.MouseEventHandler<HTMLCanvasElement> = (e) => {
-    if (dragRef.current.active) {
-      const dx = e.clientX - dragRef.current.lx;
-      const dy = e.clientY - dragRef.current.ly;
-      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-        dragRef.current.moved = true;
-        if (attrPicker) setAttrPicker(null);
-      }
-      camRef.current.x -= dx / camRef.current.zoom;
-      camRef.current.y -= dy / camRef.current.zoom;
-      dragRef.current.lx = e.clientX;
-      dragRef.current.ly = e.clientY;
-      setRenderTick((t) => t + 1);
-      return;
-    }
-    if (hasOpenPopupsRef.current) return;
-    const hit = findNearestNode(e.clientX, e.clientY);
-    if (hit) {
-      clearHideTimer();
-      setHovered(hit);
-    } else if (!tooltipHoverRef.current) {
-      // 노드를 벗어났을 때 툴팁 버튼(원문 보기/임시 번역)으로 커서를 옮길 수 있도록 200ms 유예
-      scheduleHideTooltip();
-    }
-  };
 
   const classList = catalogue?.classes?.classes ?? [];
   const secondaryAscList = catalogue?.classes?.secondaryAscendancies ?? [];
@@ -2039,119 +2056,311 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return null;
   };
 
-  const handleMouseUp: React.MouseEventHandler<HTMLCanvasElement> = (e) => {
-    const wasMoved = dragRef.current.moved;
-    dragRef.current.active = false;
-    if (!wasMoved && !busy) {
-      const hit = findNearestNode(e.clientX, e.clientY);
-      if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
-        setAttrPicker(null);
-        return;
-      }
-      const nodeAsc = hit.node.ascendancy;
-      const isOtherAscendancy =
-        Boolean(nodeAsc) &&
-        nodeAsc !== selectedAscendancy &&
-        nodeAsc !== secondaryAscendancy;
-      if (isOtherAscendancy && nodeAsc && onChangeCharacter) {
-        const patch = resolveAscendancyPatch(nodeAsc);
-        if (patch) {
-          setAttrPicker(null);
-          onChangeCharacter(
-            patch,
-            hit.node.type !== "AscendClassStart" ? hit.node.id : undefined,
-          );
-          return;
-        }
-      }
-      if (hit.node.type === "AscendClassStart") return;
-
-      // PoE2 스탯 선택 노드(힘/민/지): 클릭 시 인라인 3택 팝오버 표시
-      if (layout?.game === "poe2" && hit.node.isAttribute) {
-        const wrap = wrapRef.current;
-        const wrapW = wrap?.clientWidth ?? 640;
-        const wrapH = wrap?.clientHeight ?? 480;
-        const popW = 218;
-        const popH = allocSet.has(hit.node.id) ? 185 : 145;
-        const cam = camRef.current;
-        const nodeSx = wrapW / 2 + (hit.node.x - cam.x) * cam.zoom;
-        const nodeSy = wrapH / 2 + (hit.node.y - cam.y) * cam.zoom;
-        const left = Math.round(
-          Math.max(10, Math.min(nodeSx + 18, wrapW - popW - 10)),
-        );
-        const top = Math.round(
-          Math.max(10, Math.min(nodeSy - popH / 2, wrapH - popH - 10)),
-        );
-        setAttrPicker({ node: hit.node, left, top });
-        return;
-      }
-
+  // 데스크톱 클릭 및 모바일 노드 인스펙트 카드의 [할당/해제] 공통 실행기
+  const executeNodeAction = (node: TreeLayoutNode, fromTouchSheet = false) => {
+    if (busy) return;
+    if (node.type === "ClassStart" || node.type === "OnlyImage") {
       setAttrPicker(null);
-      const isAllocated = allocSet.has(hit.node.id);
-      if (!isAllocated) {
-        const ascCap = checkAscendancyCap(hit.node);
-        if (ascCap?.exceeded) {
-          showModeNotice(
-            ascCap.used >= ascCap.avail
-              ? t(
-                  `전직 포인트 상한(${ascCap.used}/${ascCap.avail})에 도달했습니다. 기존 전직 노드를 해제한 뒤 할당하세요.`,
-                  `Ascendancy point limit reached (${ascCap.used}/${ascCap.avail}). Refund an ascendancy passive first.`,
-                )
-              : t(
-                  `전직 포인트가 부족합니다 (${ascCap.used}/${ascCap.avail}, 경로에 ${ascCap.cost}pt 필요).`,
-                  `Not enough Ascendancy points (${ascCap.used}/${ascCap.avail}, path requires ${ascCap.cost}pt).`,
-                ),
-          );
-          return;
+      return;
+    }
+    const nodeAsc = node.ascendancy;
+    const isOtherAscendancy =
+      Boolean(nodeAsc) &&
+      nodeAsc !== selectedAscendancy &&
+      nodeAsc !== secondaryAscendancy;
+    if (isOtherAscendancy && nodeAsc && onChangeCharacter) {
+      const patch = resolveAscendancyPatch(nodeAsc);
+      if (patch) {
+        setAttrPicker(null);
+        if (fromTouchSheet) {
+          setMobilePinned(false);
+          setHovered(null);
         }
+        onChangeCharacter(
+          patch,
+          node.type !== "AscendClassStart" ? node.id : undefined,
+        );
+        return;
       }
-      if (layout?.game === "poe2") {
-        const nodeWs = getNodeWeaponSet(hit.node.id);
-        if (isAllocated) {
-          if (allocMode === 0 || nodeWs === allocMode) {
-            // 공용 모드에서는 모든 노드 해제, 무기 세트 모드에서는 동일 세트 노드 해제
-            onToggleNode(hit.node, true);
-          } else if (nodeWs === 0) {
-            // 무기 세트 I/II 모드에서 공용(일반) 노드 클릭 시 해당 노드·하위 분기를 무기 세트로 전환
-            if (isWeaponSetForbidden(hit.node)) {
-              showModeNotice(
-                t(
-                  "키스톤·주얼 소켓·전직 노드는 무기 세트로 전환할 수 없습니다.",
-                  "Keystones, jewel sockets, and ascendancy passives cannot be assigned to a weapon set.",
-                ),
-              );
-              return;
-            }
-            onToggleNode(hit.node, false, { weaponSet: allocMode });
-          } else {
-            // 다른 무기 세트(예: 세트 II 모드에서 세트 I 노드)의 실수 해제 방지
-            showModeNotice(
-              nodeWs === 1
-                ? t(
-                    "무기 세트 I(빨강) 전용 노드입니다. 해제하려면 [무기 I] 또는 [공용 일반] 모드로 전환하세요.",
-                    "Weapon Set I (red) passive. Switch to Set I or Main mode to refund it.",
-                  )
-                : t(
-                    "무기 세트 II(초록) 전용 노드입니다. 해제하려면 [무기 II] 또는 [공용 일반] 모드로 전환하세요.",
-                    "Weapon Set II (green) passive. Switch to Set II or Main mode to refund it.",
-                  ),
-            );
-          }
-        } else {
-          if (allocMode > 0 && isWeaponSetForbidden(hit.node)) {
+    }
+    if (node.type === "AscendClassStart") return;
+
+    // 데스크톱에서 PoE2 스탯 선택 노드 클릭 시 인라인 3택 팝오버 표시 (모바일 시트는 하단 버튼에서 직접 선택)
+    if (!fromTouchSheet && layout?.game === "poe2" && node.isAttribute) {
+      const wrap = wrapRef.current;
+      const wrapW = wrap?.clientWidth ?? 640;
+      const wrapH = wrap?.clientHeight ?? 480;
+      const popW = 218;
+      const popH = allocSet.has(node.id) ? 185 : 145;
+      const cam = camRef.current;
+      const nodeSx = wrapW / 2 + (node.x - cam.x) * cam.zoom;
+      const nodeSy = wrapH / 2 + (node.y - cam.y) * cam.zoom;
+      const left = Math.round(
+        Math.max(10, Math.min(nodeSx + 18, wrapW - popW - 10)),
+      );
+      const top = Math.round(
+        Math.max(10, Math.min(nodeSy - popH / 2, wrapH - popH - 10)),
+      );
+      setAttrPicker({ node, left, top });
+      return;
+    }
+
+    setAttrPicker(null);
+    const isAllocated = allocSet.has(node.id);
+    if (!isAllocated) {
+      const ascCap = checkAscendancyCap(node);
+      if (ascCap?.exceeded) {
+        showModeNotice(
+          ascCap.used >= ascCap.avail
+            ? t(
+                `전직 포인트 상한(${ascCap.used}/${ascCap.avail})에 도달했습니다. 기존 전직 노드를 해제한 뒤 할당하세요.`,
+                `Ascendancy point limit reached (${ascCap.used}/${ascCap.avail}). Refund an ascendancy passive first.`,
+              )
+            : t(
+                `전직 포인트가 부족합니다 (${ascCap.used}/${ascCap.avail}, 경로에 ${ascCap.cost}pt 필요).`,
+                `Not enough Ascendancy points (${ascCap.used}/${ascCap.avail}, path requires ${ascCap.cost}pt).`,
+              ),
+        );
+        return;
+      }
+    }
+    if (layout?.game === "poe2") {
+      const nodeWs = getNodeWeaponSet(node.id);
+      if (isAllocated) {
+        if (allocMode === 0 || nodeWs === allocMode) {
+          onToggleNode(node, true);
+        } else if (nodeWs === 0) {
+          if (isWeaponSetForbidden(node)) {
             showModeNotice(
               t(
-                "키스톤·주얼 소켓·전직 노드는 무기 세트 포인트를 사용할 수 없습니다. [공용 일반] 모드에서 할당하세요.",
-                "Keystones, jewel sockets, and ascendancy passives cannot use weapon set points. Switch to Main mode.",
+                "키스톤·주얼 소켓·전직 노드는 무기 세트로 전환할 수 없습니다.",
+                "Keystones, jewel sockets, and ascendancy passives cannot be assigned to a weapon set.",
               ),
             );
             return;
           }
-          onToggleNode(hit.node, false, { weaponSet: allocMode });
+          onToggleNode(node, false, { weaponSet: allocMode });
+        } else {
+          showModeNotice(
+            nodeWs === 1
+              ? t(
+                  "무기 세트 I(빨강) 전용 노드입니다. 해제하려면 [무기 I] 또는 [공용 일반] 모드로 전환하세요.",
+                  "Weapon Set I (red) passive. Switch to Set I or Main mode to refund it.",
+                )
+              : t(
+                  "무기 세트 II(초록) 전용 노드입니다. 해제하려면 [무기 II] 또는 [공용 일반] 모드로 전환하세요.",
+                  "Weapon Set II (green) passive. Switch to Set II or Main mode to refund it.",
+                ),
+          );
         }
       } else {
-        onToggleNode(hit.node, isAllocated);
+        if (allocMode > 0 && isWeaponSetForbidden(node)) {
+          showModeNotice(
+            t(
+              "키스톤·주얼 소켓·전직 노드는 무기 세트 포인트를 사용할 수 없습니다. [공용 일반] 모드에서 할당하세요.",
+              "Keystones, jewel sockets, and ascendancy passives cannot use weapon set points. Switch to Main mode.",
+            ),
+          );
+          return;
+        }
+        onToggleNode(node, false, { weaponSet: allocMode });
       }
+    } else {
+      onToggleNode(node, isAllocated);
+    }
+  };
+
+  // 2손가락 핀치 줌 초기화 헬퍼 (중점의 월드 좌표를 손가락 아래에 고정)
+  const beginPinchGesture = () => {
+    const wrap = wrapRef.current;
+    if (!wrap || touchPointersRef.current.size < 2) return;
+    const pts = Array.from(touchPointersRef.current.values());
+    const p1 = pts[0];
+    const p2 = pts[1];
+    const rect = wrap.getBoundingClientRect();
+    const midX = (p1.x + p2.x) / 2 - rect.left;
+    const midY = (p1.y + p2.y) / 2 - rect.top;
+    const dist = Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+    const cam = camRef.current;
+    pinchRef.current = {
+      dist,
+      worldMidX: cam.x + (midX - rect.width / 2) / cam.zoom,
+      worldMidY: cam.y + (midY - rect.height / 2) / cam.zoom,
+      startZoom: cam.zoom,
+    };
+    wasPinchRef.current = true;
+    dragRef.current.moved = true;
+    if (attrPicker) setAttrPicker(null);
+  };
+
+  const handlePointerDown: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
+    if (e.pointerType === "mouse") {
+      if (e.button !== 0) return;
+      dragRef.current = { active: true, moved: false, lx: e.clientX, ly: e.clientY };
+      return;
+    }
+    // 터치/펜: 포인터 캡처로 부드러운 팬 · 2손가락 핀치 줌 지원
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // 합성 이벤트 무시
+    }
+    touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (touchPointersRef.current.size === 1) {
+      wasPinchRef.current = false;
+      pinchRef.current = null;
+      dragRef.current = { active: true, moved: false, lx: e.clientX, ly: e.clientY };
+    } else if (touchPointersRef.current.size === 2) {
+      beginPinchGesture();
+    }
+  };
+
+  const handlePointerMove: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
+    if (e.pointerType === "mouse") {
+      if (dragRef.current.active) {
+        const dx = e.clientX - dragRef.current.lx;
+        const dy = e.clientY - dragRef.current.ly;
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+          dragRef.current.moved = true;
+          if (attrPicker) setAttrPicker(null);
+        }
+        camRef.current.x -= dx / camRef.current.zoom;
+        camRef.current.y -= dy / camRef.current.zoom;
+        dragRef.current.lx = e.clientX;
+        dragRef.current.ly = e.clientY;
+        setRenderTick((t) => t + 1);
+        return;
+      }
+      if (hasOpenPopupsRef.current || mobilePinnedRef.current) return;
+      const hit = findNearestNode(e.clientX, e.clientY, false);
+      if (hit) {
+        clearHideTimer();
+        setHovered(hit);
+      } else if (!tooltipHoverRef.current) {
+        scheduleHideTooltip();
+      }
+      return;
+    }
+
+    // 터치/펜 이동 처리
+    if (!touchPointersRef.current.has(e.pointerId)) return;
+    touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (touchPointersRef.current.size >= 2 && pinchRef.current) {
+      const wrap = wrapRef.current;
+      if (!wrap) return;
+      const pts = Array.from(touchPointersRef.current.values());
+      const p1 = pts[0];
+      const p2 = pts[1];
+      const rect = wrap.getBoundingClientRect();
+      const midX = (p1.x + p2.x) / 2 - rect.left;
+      const midY = (p1.y + p2.y) / 2 - rect.top;
+      const dist = Math.max(12, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      const nextZoom = Math.min(
+        0.45,
+        Math.max(0.018, pinchRef.current.startZoom * (dist / pinchRef.current.dist)),
+      );
+      camRef.current.zoom = nextZoom;
+      camRef.current.x = pinchRef.current.worldMidX - (midX - rect.width / 2) / nextZoom;
+      camRef.current.y = pinchRef.current.worldMidY - (midY - rect.height / 2) / nextZoom;
+      setRenderTick((t) => t + 1);
+      return;
+    }
+
+    if (dragRef.current.active && touchPointersRef.current.size === 1) {
+      const dx = e.clientX - dragRef.current.lx;
+      const dy = e.clientY - dragRef.current.ly;
+      if (!dragRef.current.moved && Math.hypot(dx, dy) > 6) {
+        dragRef.current.moved = true;
+        if (attrPicker) setAttrPicker(null);
+      }
+      if (dragRef.current.moved) {
+        camRef.current.x -= dx / camRef.current.zoom;
+        camRef.current.y -= dy / camRef.current.zoom;
+        dragRef.current.lx = e.clientX;
+        dragRef.current.ly = e.clientY;
+        setRenderTick((t) => t + 1);
+      }
+    }
+  };
+
+  const handlePointerUp: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
+    if (e.pointerType === "mouse") {
+      const wasMoved = dragRef.current.moved;
+      dragRef.current.active = false;
+      if (!wasMoved && !busy) {
+        const isNarrow = typeof window !== "undefined" && window.innerWidth <= 860;
+        const hit = findNearestNode(e.clientX, e.clientY, isNarrow);
+        if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
+          setAttrPicker(null);
+          if (mobilePinnedRef.current) {
+            setMobilePinned(false);
+            setHovered(null);
+          }
+          return;
+        }
+        // 좁은 모바일 뷰포트(에뮬레이션 포함)에서는 탭 인스펙트 카드 우선 표시
+        if (isNarrow) {
+          clearHideTimer();
+          setAttrPicker(null);
+          setMobilePinned(true);
+          setHovered(hit);
+          return;
+        }
+        setMobilePinned(false);
+        executeNodeAction(hit.node, false);
+      }
+      return;
+    }
+
+    // 터치/펜 종료 처리
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // 무시
+    }
+    touchPointersRef.current.delete(e.pointerId);
+
+    if (touchPointersRef.current.size === 1) {
+      // 2손가락 핀치에서 1손가락만 남으면 남은 손가락 기준으로 이어서 팬 (실수 탭 방지)
+      pinchRef.current = null;
+      const remaining = Array.from(touchPointersRef.current.values())[0];
+      dragRef.current = { active: true, moved: true, lx: remaining.x, ly: remaining.y };
+      return;
+    }
+
+    if (touchPointersRef.current.size === 0) {
+      const wasMoved = dragRef.current.moved || wasPinchRef.current;
+      dragRef.current.active = false;
+      pinchRef.current = null;
+      wasPinchRef.current = false;
+
+      if (!wasMoved) {
+        const hit = findNearestNode(e.clientX, e.clientY, true);
+        if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
+          setAttrPicker(null);
+          setMobilePinned(false);
+          setHovered(null);
+          return;
+        }
+        clearHideTimer();
+        setAttrPicker(null);
+        setMobilePinned(true);
+        setHovered(hit);
+      }
+    }
+  };
+
+  const handlePointerCancel: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
+    touchPointersRef.current.delete(e.pointerId);
+    if (touchPointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (touchPointersRef.current.size === 0) {
+      dragRef.current.active = false;
+      wasPinchRef.current = false;
     }
   };
 
@@ -2517,6 +2726,48 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             )}
           </div>
 
+          {onUndo && onRedo && (() => {
+            const canUndo = Boolean(history?.canUndo) && !busy;
+            const canRedo = Boolean(history?.canRedo) && !busy;
+            const undoLabel = formatHistoryAction(history?.undoAction, isKo);
+            const redoLabel = formatHistoryAction(history?.redoAction, isKo);
+            return (
+              <>
+                <span className="tree-dock-sep" />
+                <div className="tree-dock-history">
+                  <button
+                    type="button"
+                    className="hud-icon-btn"
+                    disabled={!canUndo}
+                    onClick={onUndo}
+                    aria-label={t("실행 취소", "Undo")}
+                    title={
+                      undoLabel
+                        ? t(`실행 취소: ${undoLabel} (Ctrl+Z)`, `Undo: ${undoLabel} (Ctrl+Z)`)
+                        : t("실행 취소 (Ctrl+Z)", "Undo (Ctrl+Z)")
+                    }
+                  >
+                    <PoeUndoRuneIcon size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="hud-icon-btn"
+                    disabled={!canRedo}
+                    onClick={onRedo}
+                    aria-label={t("다시 실행", "Redo")}
+                    title={
+                      redoLabel
+                        ? t(`다시 실행: ${redoLabel} (Ctrl+Y)`, `Redo: ${redoLabel} (Ctrl+Y)`)
+                        : t("다시 실행 (Ctrl+Y)", "Redo (Ctrl+Y)")
+                    }
+                  >
+                    <PoeRedoRuneIcon size={13} />
+                  </button>
+                </div>
+              </>
+            );
+          })()}
+
           <span className="tree-dock-sep" />
 
           <div className="tree-dock-zoom">
@@ -2545,8 +2796,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             <span
               className="hud-help-dot"
               title={t(
-                "클릭: 노드 할당·해제 · 드래그: 트리 이동 · 휠: 확대/축소",
-                "Click: Toggle passive · Drag: Pan · Wheel: Zoom",
+                "클릭: 노드 할당·해제 · 드래그: 트리 이동 · 휠: 확대/축소 · Ctrl+Z/Y: 실행 취소/다시 실행",
+                "Click: Toggle passive · Drag: Pan · Wheel: Zoom · Ctrl+Z/Y: Undo/Redo",
               )}
             >
               <HelpCircle size={12} />
@@ -2561,16 +2812,21 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         ) : (
           <canvas
             ref={canvasRef}
-            onMouseDown={handleMouseDown}
-            onMouseMove={handleMouseMove}
-            onMouseUp={handleMouseUp}
-            onMouseLeave={() => {
-              dragRef.current.active = false;
-              scheduleHideTooltip();
+            style={{ touchAction: "none" }}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerCancel}
+            onPointerLeave={(e) => {
+              if (e.pointerType === "mouse") {
+                dragRef.current.active = false;
+                scheduleHideTooltip();
+              }
             }}
           />
         )}
-        {hovered && layout && !attrPicker && (() => {
+        {/* 데스크톱 플로팅 노드 툴팁 (모바일 고정 인스펙트 모드에서는 아래 전용 바텀 카드 사용) */}
+        {hovered && layout && !attrPicker && !mobilePinned && (() => {
           // 장착된 주얼이 있는 주얼 소켓 호버 시 정통 PoE 아이템 툴팁 + [장비 탭에서 주얼 편집] 버튼 표시
           const hovJewelSlot = jewelSlotByNodeId.get(hovered.node.id);
           if (hovJewelSlot?.item) {
@@ -2826,6 +3082,193 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   {t("노드 할당 해제", "Refund Node")}
                 </button>
               )}
+            </div>
+          );
+        })()}
+
+        {/* 모바일/터치 전용 노드 인스펙트 바텀 카드 (탭 시 스탯·실시간 델타 확인 후 명시적 할당/해제) */}
+        {hovered && layout && mobilePinned && (() => {
+          const pinNode = hovered.node;
+          const isAlloc = allocSet.has(pinNode.id);
+          const pinJewelSlot = jewelSlotByNodeId.get(pinNode.id);
+          const pinEff = isAlloc ? resolveEffectiveNode(pinNode) : pinNode;
+          const grantedSources = grantedNodeSources.get(pinNode.id);
+          const pinWs = isAlloc ? getNodeWeaponSet(pinNode.id) : 0;
+          const nodeAsc = pinNode.ascendancy;
+          const isOtherAsc =
+            Boolean(nodeAsc) &&
+            nodeAsc !== selectedAscendancy &&
+            nodeAsc !== secondaryAscendancy;
+          const ascCap = !isAlloc ? checkAscendancyCap(pinNode) : null;
+          const isAttrNode = layout.game === "poe2" && Boolean(pinNode.isAttribute);
+          const attrOpts = pinNode.attributeOptions ?? [
+            { index: 1, name: "Strength", stats: ["+5 to Strength"] },
+            { index: 2, name: "Dexterity", stats: ["+5 to Dexterity"] },
+            { index: 3, name: "Intelligence", stats: ["+5 to Intelligence"] },
+          ];
+          const curAttrChoice = attributeChoices?.[String(pinNode.id)]?.name;
+          const closeInspect = () => {
+            setMobilePinned(false);
+            setHovered(null);
+          };
+
+          let primaryBtnLabel = isAlloc
+            ? t("노드 해제하기", "Refund Node")
+            : t("노드 할당하기", "Allocate Node");
+          let primaryBtnTone: "gold" | "danger" = isAlloc ? "danger" : "gold";
+          let primaryDisabled = busy || pinNode.type === "AscendClassStart";
+
+          if (isOtherAsc && nodeAsc) {
+            primaryBtnLabel = t(
+              `전직 변경: ${translateClass(layout.game, nodeAsc).text}`,
+              `Switch Ascendancy: ${nodeAsc}`,
+            );
+            primaryBtnTone = "gold";
+            primaryDisabled = busy || !onChangeCharacter;
+          } else if (ascCap?.exceeded) {
+            primaryBtnLabel = t(
+              `전직 포인트 부족 (${ascCap.used}/${ascCap.avail})`,
+              `Ascendancy Limit (${ascCap.used}/${ascCap.avail})`,
+            );
+            primaryDisabled = true;
+          } else if (layout.game === "poe2" && isAlloc && allocMode > 0 && pinWs === 0) {
+            primaryBtnLabel = t(
+              `무기 세트 ${allocMode === 1 ? "I" : "II"}로 전환`,
+              `Convert to Set ${allocMode === 1 ? "I" : "II"}`,
+            );
+            primaryBtnTone = "gold";
+          }
+
+          return (
+            <div
+              className="tree-mobile-inspect-sheet"
+              role="dialog"
+              aria-label={t("노드 상세 및 할당", "Passive Node Inspector")}
+              onPointerDown={(ev) => ev.stopPropagation()}
+              onMouseDown={(ev) => ev.stopPropagation()}
+            >
+              <div className="tree-mobile-inspect-head">
+                <span className="tree-mobile-inspect-eyebrow">
+                  {pinJewelSlot?.item
+                    ? t("장착된 주얼 소켓", "Socketed Jewel")
+                    : isAlloc
+                      ? t("할당된 패시브", "Allocated Passive")
+                      : t("미할당 패시브", "Unallocated Passive")}
+                </span>
+                <button
+                  type="button"
+                  className="tree-mobile-inspect-close"
+                  aria-label={t("닫기", "Close")}
+                  onClick={closeInspect}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className="tree-mobile-inspect-body">
+                {pinJewelSlot?.item ? (
+                  <PoeItemTooltip
+                    game={layout.game}
+                    item={pinJewelSlot.item}
+                    slotName={pinJewelSlot.name}
+                    slotInactive={!pinJewelSlot.active}
+                  />
+                ) : (
+                  <PoePassiveTooltip
+                    game={layout.game}
+                    node={pinEff}
+                    nodeDelta={hoveredDelta}
+                    deltaLoading={deltaLoading}
+                    statusKind={
+                      addedSet.has(pinNode.id)
+                        ? "added"
+                        : refundedSet.has(pinNode.id)
+                          ? "refunded"
+                          : isAlloc || Boolean(grantedSources)
+                            ? "allocated"
+                            : "unallocated"
+                    }
+                    statusText={
+                      isAlloc
+                        ? t("현재 할당됨", "Allocated")
+                        : t("미할당 · 아래 버튼으로 할당", "Unallocated · Tap below to allocate")
+                    }
+                  />
+                )}
+              </div>
+
+              <div className="tree-mobile-inspect-actions">
+                {isAttrNode ? (
+                  <div className="tree-mobile-attr-row">
+                    {attrOpts.map((opt) => {
+                      const isCur = isAlloc && curAttrChoice === opt.name;
+                      const shortKo =
+                        opt.name === "Strength"
+                          ? "힘 +5"
+                          : opt.name === "Dexterity"
+                            ? "민첩 +5"
+                            : "지능 +5";
+                      const tone =
+                        opt.name === "Strength"
+                          ? "str"
+                          : opt.name === "Dexterity"
+                            ? "dex"
+                            : "int";
+                      return (
+                        <button
+                          key={opt.index}
+                          type="button"
+                          disabled={busy}
+                          className={`poe-attr-btn tone-${tone} ${isCur ? "is-current" : ""}`}
+                          onClick={() =>
+                            onToggleNode(pinNode, false, {
+                              attributeIndex: opt.index,
+                              attribute: opt.name,
+                              weaponSet: isAlloc ? pinWs : allocMode,
+                            })
+                          }
+                        >
+                          <span>{isKo ? shortKo : opt.name}</span>
+                        </button>
+                      );
+                    })}
+                    {isAlloc && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        className="btn btn-sm tree-mobile-refund-btn"
+                        onClick={() => onToggleNode(pinNode, true)}
+                      >
+                        {t("해제", "Refund")}
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="tree-mobile-btn-row">
+                    {pinJewelSlot?.item && onOpenItemSlot && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          closeInspect();
+                          onOpenItemSlot(pinJewelSlot.name);
+                        }}
+                      >
+                        {t("주얼 편집", "Edit Jewel")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={primaryDisabled}
+                      className={`btn btn-sm ${primaryBtnTone === "gold" ? "btn-gold" : "tree-mobile-refund-btn"}`}
+                      style={{ flex: 1 }}
+                      onClick={() => executeNodeAction(pinNode, true)}
+                    >
+                      {primaryBtnLabel}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           );
         })()}

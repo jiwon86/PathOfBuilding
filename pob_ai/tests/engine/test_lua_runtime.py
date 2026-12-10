@@ -27,8 +27,15 @@ def no_fault_reports_for_lua_errors() -> Iterator[None]:
 
 
 @pytest.fixture
-def runtime(repo_root: Path) -> Iterator[LuaRuntime]:
-    lua = LuaRuntime(repo_root / "runtime" / "lua51.dll")
+def lua_library(repo_root: Path) -> str | Path:
+    if sys.platform == "win32":
+        return repo_root / "runtime" / "lua51.dll"
+    return "libluajit-5.1.so.2"
+
+
+@pytest.fixture
+def runtime(lua_library: str | Path) -> Iterator[LuaRuntime]:
+    lua = LuaRuntime(lua_library)
     yield lua
     lua.close()
 
@@ -81,8 +88,8 @@ def test_runtime_stays_usable_after_an_error(runtime: LuaRuntime) -> None:
     assert runtime.call("echo", b"still here") == b"still here"
 
 
-def test_closed_runtime_refuses_work(repo_root: Path) -> None:
-    lua = LuaRuntime(repo_root / "runtime" / "lua51.dll")
+def test_closed_runtime_refuses_work(lua_library: str | Path) -> None:
+    lua = LuaRuntime(lua_library)
     lua.close()
     lua.close()
     with pytest.raises(LuaError, match="closed"):

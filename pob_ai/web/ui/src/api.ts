@@ -1,11 +1,19 @@
 // 백엔드 Starlette REST + SSE API 클라이언트
 
 import type {
+  AdminAuthStatus,
+  AdminFeedbackDetail,
+  AdminFeedbackRow,
+  AdminFeedbackStatus,
+  AdminOverview,
   BuildState,
   CompatibleSupportsResponse,
   ConfigLocalizationPack,
   CustomModBlock,
   CustomModLineError,
+  DualWieldMeta,
+  FeedbackReceipt,
+  FeedbackSubmitRequest,
   GameCatalogue,
   GameId,
   GameKeywordsPack,
@@ -17,6 +25,8 @@ import type {
   RecommendJobSnapshot,
   RecommendRequestOptions,
   SinAskResponse,
+  SlotBaseEntry,
+  SlotRuneEntry,
   TempTranslateResponse,
   TreeAssetManifest,
   TreeLayout,
@@ -25,6 +35,7 @@ import type {
 export class ApiError extends Error {
   status: number;
   code?: string;
+  retryAfter?: number;
   details?: Record<string, unknown>;
 
   constructor(
@@ -32,19 +43,61 @@ export class ApiError extends Error {
     status: number,
     code?: string,
     details?: Record<string, unknown>,
+    retryAfter?: number,
   ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfter = retryAfter;
   }
+}
+
+// 429(요청 과다) / 413(용량 초과) 등 공개 베타 오류를 사용자 친화적으로 안내
+export function formatApiError(err: unknown, isKo: boolean): string {
+  if (err instanceof ApiError) {
+    if (err.status === 429) {
+      const waitSec =
+        typeof err.retryAfter === "number" && Number.isFinite(err.retryAfter) && err.retryAfter > 0
+          ? Math.ceil(err.retryAfter)
+          : null;
+      if (err.code === "recommend_queue_full") {
+        return isKo
+          ? waitSec
+            ? `현재 빌드 추천 대기열이 가득 찼습니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
+            : "현재 빌드 추천 대기열이 가득 찼습니다. 잠시 후 다시 시도해 주세요."
+          : waitSec
+            ? `Recommendation queue is full. Please try again in ~${waitSec}s.`
+            : "Recommendation queue is full. Please try again shortly.";
+      }
+      if (waitSec) {
+        return isKo
+          ? `${err.message} (${waitSec}초 후 재시도)`
+          : `${err.message} (retry in ${waitSec}s)`;
+      }
+    }
+    return err.message;
+  }
+  return err instanceof Error ? err.message : String(err);
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const headerRetry = Number(res.headers.get("Retry-After") ?? "");
+    const bodyRetry =
+      typeof data.retryAfter === "number"
+        ? data.retryAfter
+        : typeof data.retry_after === "number"
+          ? data.retry_after
+          : NaN;
+    const retryAfter = Number.isFinite(bodyRetry)
+      ? bodyRetry
+      : Number.isFinite(headerRetry) && headerRetry > 0
+        ? headerRetry
+        : undefined;
     throw new ApiError(
       data.error || `요청 실패 (HTTP ${res.status})`,
       res.status,
@@ -52,6 +105,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       data.details && typeof data.details === "object"
         ? (data.details as Record<string, unknown>)
         : undefined,
+      retryAfter,
     );
   }
   return data as T;
@@ -76,18 +130,24 @@ export const api = {
   catalogue: (game: GameId) =>
     requestJson<GameCatalogue>(`/api/games/${game}/catalogue`),
 
-  importBuild: (payload: {
-    code?: string;
-    xml?: string;
-    url?: string;
-    game?: GameSelection;
-    name?: string;
-  }) =>
-    requestJson<BuildState>("/api/sessions/import", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }),
+  importBuild: (
+    payload: {
+      code?: string;
+      xml?: string;
+      url?: string;
+      game?: GameSelection;
+      name?: string;
+    },
+    opts?: { source?: "share" },
+  ) =>
+    requestJson<BuildState>(
+      `/api/sessions/import${opts?.source ? `?source=${encodeURIComponent(opts.source)}` : ""}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
 
   importFile: (file: File, game: GameSelection = "auto", name?: string) => {
     const form = new FormData();
@@ -114,14 +174,41 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getSession: (sid: string) => requestJson<BuildState>(`/api/sessions/${sid}`),
+  getSession: (sid: string, opts?: { source?: "share" }) =>
+    requestJson<BuildState>(
+      `/api/sessions/${encodeURIComponent(sid)}${opts?.source ? `?source=${encodeURIComponent(opts.source)}` : ""}`,
+    ),
+
+  undoSession: (sid: string, expectedRevision?: number) =>
+    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/undo`, {
+      method: "POST",
+      ...(expectedRevision !== undefined
+        ? {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expectedRevision }),
+          }
+        : {}),
+    }),
+
+  redoSession: (sid: string, expectedRevision?: number) =>
+    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/redo`, {
+      method: "POST",
+      ...(expectedRevision !== undefined
+        ? {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ expectedRevision }),
+          }
+        : {}),
+    }),
 
   deleteSession: (sid: string) =>
-    requestJson<{ deleted: boolean }>(`/api/sessions/${sid}`, { method: "DELETE" }),
+    requestJson<{ deleted: boolean }>(`/api/sessions/${encodeURIComponent(sid)}`, {
+      method: "DELETE",
+    }),
 
   exportSession: (sid: string) =>
     requestJson<{ game: GameId; code: string; xml: string; filename: string }>(
-      `/api/sessions/${sid}/export`,
+      `/api/sessions/${encodeURIComponent(sid)}/export`,
     ),
 
   treeLayout: (sid: string, includeDynamic = false) =>
@@ -160,9 +247,10 @@ export const api = {
       bloodline?: string;
       level?: number;
       activeWeaponSet?: 1 | 2;
+      allocateNodeId?: number;
     },
   ) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/character`, {
+    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/character`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -263,14 +351,22 @@ export const api = {
       slot: Record<string, unknown>;
       availableRunes: {
         sockets: number;
-        runes: Array<{ name: string; type: string; lines: string[]; levelReq: number }>;
+        runes: SlotRuneEntry[];
       };
+      slotMeta?: DualWieldMeta | null;
     }>(`/api/sessions/${sid}/items/${encodeURIComponent(slot)}`),
 
   slotBases: (sid: string, slot: string) =>
     requestJson<{
-      bases: Array<{ name: string; type: string; rarity: string; iconUrl?: string | null }>;
-      uniques: Array<{ title: string; baseName: string; type: string; iconUrl?: string | null }>;
+      bases: SlotBaseEntry[];
+      uniques: Array<{
+        title: string;
+        baseName: string;
+        type: string;
+        weaponForm?: string | null;
+        iconUrl?: string | null;
+      }>;
+      slotMeta?: DualWieldMeta | null;
     }>(`/api/sessions/${sid}/items/${encodeURIComponent(slot)}/bases`),
 
   uniqueDetail: (sid: string, title: string, baseName?: string) => {
@@ -287,11 +383,13 @@ export const api = {
       unique?: string;
       baseName?: string;
       raw?: string;
+      craft?: { base: string; rarity?: string; prefixes?: unknown[]; suffixes?: unknown[] };
       variant?: string;
       altVariants?: string[];
       variantGroups?: Record<string, number>;
       anoint?: string;
       runes?: string[];
+      runeSockets?: number;
       flaskActive?: boolean;
     },
   ) =>
@@ -409,4 +507,71 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
+
+  submitFeedback: (body: FeedbackSubmitRequest) =>
+    requestJson<FeedbackReceipt>("/api/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  // 운영자 전용 관리자 API (HttpOnly 세션 쿠키 인증)
+  adminMe: () =>
+    requestJson<AdminAuthStatus>("/api/admin/me", {
+      credentials: "same-origin",
+      cache: "no-store",
+    }),
+
+  adminLogin: (token: string) =>
+    requestJson<AdminAuthStatus>("/api/admin/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    }),
+
+  adminLogout: () =>
+    requestJson<AdminAuthStatus>("/api/admin/logout", {
+      method: "POST",
+      credentials: "same-origin",
+    }),
+
+  adminOverview: () =>
+    requestJson<AdminOverview>("/api/admin/overview", {
+      credentials: "same-origin",
+      cache: "no-store",
+    }),
+
+  adminFeedbackList: (params?: {
+    status?: "all" | AdminFeedbackStatus;
+    kind?: "all" | "bug" | "suggestion";
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.kind && params.kind !== "all") qs.set("kind", params.kind);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return requestJson<{ items: AdminFeedbackRow[] }>(
+      `/api/admin/feedback${q ? `?${q}` : ""}`,
+      { credentials: "same-origin", cache: "no-store" },
+    );
+  },
+
+  adminFeedbackDetail: (id: string) =>
+    requestJson<AdminFeedbackDetail>(
+      `/api/admin/feedback/${encodeURIComponent(id)}`,
+      { credentials: "same-origin", cache: "no-store" },
+    ),
+
+  adminFeedbackUpdateStatus: (id: string, status: AdminFeedbackStatus) =>
+    requestJson<AdminFeedbackDetail>(
+      `/api/admin/feedback/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      },
+    ),
 };

@@ -2,7 +2,7 @@
 
 Only the worker process uses this module. Booting changes process-wide state: the working directory
 becomes PoB's ``src/`` folder (the engine resolves everything relative to it for as long as it runs)
-and ``runtime/`` is put on the DLL search path. That is why the engine always gets a process of its own.
+and Windows puts ``runtime/`` on the DLL search path. That is why the engine always gets a process of its own.
 """
 
 from __future__ import annotations
@@ -19,9 +19,11 @@ _MODULE_PREFIX = "pob_ai"
 _DISPATCH_FUNCTION = "__pob_ai_dispatch"
 _REQUIRED_FILES = (
     Path("src", "HeadlessWrapper.lua"),
+    Path("runtime", "lua", "dkjson.lua"),
+)
+_WINDOWS_RUNTIME = (
     Path("runtime", "lua51.dll"),
     Path("runtime", "zlib1.dll"),
-    Path("runtime", "lua", "dkjson.lua"),
 )
 
 
@@ -51,28 +53,37 @@ class EngineHost:
 
     def boot(self) -> None:
         """Start Path of Building headlessly and install the bridge. Raises on any start-up failure."""
-        if sys.platform != "win32":
+        if sys.platform not in ("win32", "linux"):
             raise EngineHostError(
-                "the engine bridge loads runtime/lua51.dll and therefore only runs on Windows for now"
+                f"the engine bridge supports Windows and Linux (running on {sys.platform})"
             )
+        required_files: tuple[Path, ...] = _REQUIRED_FILES
+        if sys.platform == "win32":
+            required_files += _WINDOWS_RUNTIME
         missing = [
             str(path)
-            for path in _REQUIRED_FILES
+            for path in required_files
             if not (self._repo_root / path).is_file()
         ]
         if missing:
             raise EngineHostError(
                 f"{self._repo_root} is not a Path of Building checkout (missing: {', '.join(missing)})"
             )
-        runtime_dir = self._repo_root / "runtime"
-        # Lua C modules in runtime/ (lua-utf8.dll, ...) import lua51.dll and their siblings by name.
-        os.environ["PATH"] = str(runtime_dir) + os.pathsep + os.environ.get("PATH", "")
-        os.add_dll_directory(str(runtime_dir))
-        # Loaded here by full path so that the bridge's FFI binding can refer to it by name alone.
-        self._zlib = ctypes.CDLL(str(runtime_dir / "zlib1.dll"))
+        library: str | Path
+        if sys.platform == "win32":
+            runtime_dir = self._repo_root / "runtime"
+            # Lua C modules in runtime/ import lua51.dll and their siblings by name.
+            os.environ["PATH"] = (
+                str(runtime_dir) + os.pathsep + os.environ.get("PATH", "")
+            )
+            os.add_dll_directory(str(runtime_dir))
+            self._zlib = ctypes.CDLL(str(runtime_dir / "zlib1.dll"))
+            library = runtime_dir / "lua51.dll"
+        else:
+            library = "libluajit-5.1.so.2"
         os.chdir(self._repo_root / "src")
 
-        runtime = LuaRuntime(runtime_dir / "lua51.dll")
+        runtime = LuaRuntime(library)
         try:
             runtime.set_string_table("__pob_ai_sources", bridge_sources())
             runtime.execute(

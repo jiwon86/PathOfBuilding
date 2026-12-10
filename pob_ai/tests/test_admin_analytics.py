@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+
+from pob_ai.web.admin_analytics import AnalyticsStore
+
+
+DAY = 86400
+MIDNIGHT = datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp()
+
+
+def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> None:
+    directory = tmp_path / "usage"
+    store = AnalyticsStore(directory)
+    now = MIDNIGHT + 120
+    store.record(peer="miss", mobile=False, status=404, now=now)
+    assert not directory.exists()
+    empty = store.overview(now)
+    assert empty["activeVisitors5m"] == 0
+    assert set(empty["summary"].values()) == {0}
+    assert len(empty["hourly"]) == 24 and len(empty["daily"]) == 14
+    assert empty["hourly"][0]["hour"] == "2026-12-09T01:00:00Z"
+    assert empty["daily"][0]["date"] == "2026-11-27"
+
+    for offset, peer in ((7 * DAY + 0.01, "old"), (7 * DAY, "week")):
+        store.record(
+            peer=peer, mobile=False, pageview=True, feature="feedback", now=now - offset
+        )
+    store.record(
+        peer="outside", mobile=False, pageview=True, feature="new", now=now - DAY - 0.01
+    )
+    store.record(
+        peer="boundary", mobile=False, feature="sin_ask", game="poe2", now=now - DAY
+    )
+    store.record(
+        peer="returning",
+        mobile=True,
+        pageview=True,
+        feature="import",
+        game="poe1",
+        now=MIDNIGHT - 0.0001,
+    )
+    store.record(peer="returning", mobile=False, pageview=True, now=MIDNIGHT)
+    store.record(
+        peer="returning",
+        mobile=True,
+        feature="recommend",
+        game="poe2",
+        now=MIDNIGHT + 30,
+    )
+    store.record(peer="returning", mobile=True, pageview=True, now=MIDNIGHT + 50)
+    store.record(peer="editor", mobile=False, game="poe1", now=now - 20)
+    store.record(
+        peer="", mobile=True, feature="share_restore", game="poe1", now=now - 10
+    )
+    for status in (302, 404, 429, 503):
+        store.record(
+            peer="failed",
+            mobile=True,
+            pageview=True,
+            feature="recommend",
+            game="poe1",
+            status=status,
+            now=now - 5,
+        )
+    store.record(peer="future", mobile=True, pageview=True, now=now + 1)
+
+    overview = AnalyticsStore(directory).overview(now)
+    assert overview["activeVisitors5m"] == 3
+    assert overview["summary"] == {
+        "todayUv": 2,
+        "todayPv": 2,
+        "uv24h": 4,
+        "pv24h": 3,
+        "uv7d": 6,
+        "pv7d": 5,
+        "mobileRatioPct": 50.0,
+        "poe1Events": 2,
+        "poe2Events": 2,
+        "rateLimit429_24h": 1,
+        "errors5xx_24h": 1,
+    }
+    assert overview["hourly"][-2:] == [
+        {
+            "hour": "2026-12-09T23:00:00Z",
+            "uv": 1,
+            "pv": 1,
+            "recommends": 0,
+            "imports": 1,
+        },
+        {
+            "hour": "2026-12-10T00:00:00Z",
+            "uv": 2,
+            "pv": 2,
+            "recommends": 1,
+            "imports": 0,
+        },
+    ]
+    assert overview["daily"][-2:] == [
+        {"date": "2026-12-09", "uv": 3, "pv": 2, "recommends": 0, "imports": 1},
+        {"date": "2026-12-10", "uv": 2, "pv": 2, "recommends": 1, "imports": 0},
+    ]
+    assert overview["features"] == [
+        {"name": "import", "count24h": 1, "count7d": 1},
+        {"name": "new", "count24h": 0, "count7d": 1},
+        {"name": "recommend", "count24h": 1, "count7d": 1},
+        {"name": "sin_ask", "count24h": 1, "count7d": 1},
+        {"name": "feedback", "count24h": 0, "count7d": 1},
+        {"name": "share_restore", "count24h": 1, "count7d": 1},
+    ]
+
+
+def test_visitor_rotation_retirement_and_private_storage(tmp_path: Path) -> None:
+    directory = tmp_path / "private"
+    store = AnalyticsStore(directory)
+    path = directory / "analytics.sqlite3"
+    peer = "198.51.100.190"
+    private_url = "/private/test-session?token=private-test-token"
+    store.record(peer=peer, mobile=True, pageview=True, now=MIDNIGHT - 1)
+    store.record(peer=peer, mobile=False, feature="new", now=MIDNIGHT + 1)
+    # The last pre-midnight response may arrive after the first response on the new day.
+    AnalyticsStore(directory).record(peer=peer, mobile=False, now=MIDNIGHT - 0.5)
+    store.record(
+        peer=private_url,
+        mobile=True,
+        feature=private_url,
+        game=private_url,
+        status=502,
+        now=MIDNIGHT + 2,
+    )
+    with pytest.raises(ValueError, match="Unknown analytics feature"):
+        store.record(peer=peer, mobile=True, feature=private_url, now=MIDNIGHT + 2)
+    with pytest.raises(ValueError, match="Unknown analytics game"):
+        store.record(peer=peer, mobile=True, game=private_url, now=MIDNIGHT + 2)
+
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        secrets = [key for (key,) in db.execute("SELECT secret FROM daily_keys")]
+        assert len(set(secrets)) == 2 and all(len(key) == 32 for key in secrets)
+        ids = [
+            r[0] for r in db.execute("SELECT visitor FROM events ORDER BY occurred_at")
+        ]
+        assert ids[0] == ids[1] and ids[1] != ids[2]
+        assert len(ids[0]) == 32 and len(ids[2]) == 32 and ids[3] is None
+        for file in directory.glob("analytics.sqlite3*"):
+            contents = file.read_bytes()
+            assert (
+                peer.encode() not in contents and private_url.encode() not in contents
+            )
+            if os.name == "posix":
+                assert file.stat().st_mode & 0o077 == 0
+    if os.name == "posix":
+        assert directory.stat().st_mode & 0o077 == 0
+
+    historical = store.overview(MIDNIGHT + 2 * DAY)
+    assert historical["summary"]["uv7d"] == 2
+    assert historical["activeVisitors5m"] == 0
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM daily_keys WHERE secret IS NOT NULL"
+        ).fetchone() == (0,)
+    with pytest.raises(ValueError, match="retained daily visitor keys"):
+        store.record(peer=peer, mobile=True, now=MIDNIGHT + 10)
+    store.record(peer=peer, mobile=True, status=429, now=MIDNIGHT + 10)
+    historical = store.overview(MIDNIGHT + 10)
+    assert historical["summary"]["rateLimit429_24h"] == 1
+    assert historical["summary"]["uv24h"] == 2
+
+
+def test_idle_dashboard_prunes_old_observations_and_keeps_fourteen_days(
+    tmp_path: Path,
+) -> None:
+    store = AnalyticsStore(tmp_path)
+    store.record(peer="old", mobile=True, pageview=True, now=MIDNIGHT - 0.01)
+    store.record(peer="retained", mobile=False, feature="sin_ask", now=MIDNIGHT)
+    store.record(peer="old", mobile=False, status=500, now=MIDNIGHT + 2)
+    oldest_displayed = store.overview(MIDNIGHT + 13 * DAY)["daily"][0]
+    assert oldest_displayed == {
+        "date": "2026-12-10",
+        "uv": 1,
+        "pv": 0,
+        "recommends": 0,
+        "imports": 0,
+    }
+    store.overview(MIDNIGHT + 14 * DAY + 1)
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        assert db.execute(
+            "SELECT occurred_at FROM events ORDER BY occurred_at"
+        ).fetchall() == [(MIDNIGHT,), (MIDNIGHT + 2,)]
+    later = AnalyticsStore(tmp_path).overview(MIDNIGHT + 15 * DAY)
+    assert set(later["summary"].values()) == {0}
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (0,)
+    with pytest.raises(ValueError, match="retention window"):
+        store.record(peer="", mobile=False, status=500, now=MIDNIGHT)
+
+
+def test_concurrent_stores_share_one_daily_key_and_do_not_lose_events(
+    tmp_path: Path,
+) -> None:
+    workers = 8
+    ready = Barrier(workers)
+    stores = [AnalyticsStore(tmp_path) for _ in range(workers)]
+
+    def record(index: int) -> None:
+        ready.wait(timeout=10)
+        stores[index].record(
+            peer="shared", mobile=bool(index % 2), feature="import", now=MIDNIGHT
+        )
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(record, range(workers)))
+    store = AnalyticsStore(tmp_path)
+    store.record(peer="shared", mobile=False, feature="import", now=MIDNIGHT + 1)
+    latest = store.overview(MIDNIGHT + 301)
+    assert latest["activeVisitors5m"] == latest["summary"]["uv24h"] == 1
+    assert latest["summary"]["mobileRatioPct"] == 100.0
+    assert latest["features"][0]["count24h"] == workers + 1
+    assert store.overview(MIDNIGHT + 301.01)["activeVisitors5m"] == 0

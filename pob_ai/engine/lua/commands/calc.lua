@@ -9,6 +9,7 @@ local stats = require("pob_ai.stats")
 local flasks = require("pob_ai.flasks")
 local calculator = require("pob_ai.calculator")
 local itemKeys = require("pob_ai.itemkeys")
+local offhand = require("pob_ai.offhand")
 
 local commands = { }
 
@@ -310,6 +311,8 @@ end
 ---   extraMods: [모디파이어 문자열]   (이 케이스에서만 활성화)
 --- Returns `base` (the unchanged build) and one entry per case, all from the same calculation mode so
 --- they can be compared directly. `fullDps` also recomputes the build's Full DPS for every case.
+--- A case that changes a main-hand weapon or the passives granting a PoB2 weapon keystone is
+--- calculated with the off hands as really making the change leaves them (offhand.lua).
 --- Refused with `unsupported_what_if`: putting in or taking out a jewel that changes the tree itself
 --- (cluster jewels, timeless jewels, Intuitive Leap-like jewels), or removing a grant that an
 --- allocated passive relies on when the case leaves that passive allocated.
@@ -341,25 +344,29 @@ local function whatIf(params, prepared)
 		local itemKey, lookup, remember
 		if accelerated then itemKey, lookup, remember = itemKeys.forSelection(params.stats, fullDps) end
 		for index, case in ipairs(prepared) do
+			-- The off hands as really making the change leaves them (offhand.lua).
+			local slots = offhand.plan(case.override)
 			local function calculate()
 				support.resetItemSupportFlags()
-				local calcs = build.calcsTab.calcs
-				local env, output
-				if accelerated then
-					env, output = calculator.evaluate(calcs, case.override, fullDps, baseOutput)
-				elseif needsUptime or needsEnvironment then
-					-- GetMiscCalculator returns only output. Some stats read this case's actor or modifier DB.
-					env = calcs.initEnv(build, "CALCULATOR", case.override)
-					env.triggerSourceCache = { }
-					calcs.perform(env)
-				end
-				output = output or (env and not fullDps and env.player.output or calcFunc(case.override, fullDps))
-				if fullDps and case.gemChange and case.gemChange.append and not baseOutput.FullDPS then
-					-- 원본에 집계 대상이 없으면 네이티브 비교기는 새 그룹도 건너뛴다.
-					local full = calcs.calcFullDPS(build, "CALCULATOR", case.override)
-					output.FullDPS, output.FullDotDPS = full.combinedDPS, full.TotalDotDPS
-				end
-				return selectPlayer(output, env)
+				return offhand.around(slots, case.override, function(override)
+					local calcs = build.calcsTab.calcs
+					local env, output
+					if accelerated then
+						env, output = calculator.evaluate(calcs, override, fullDps, baseOutput)
+					elseif needsUptime or needsEnvironment then
+						-- GetMiscCalculator returns only output. Some stats read this case's actor or modifier DB.
+						env = calcs.initEnv(build, "CALCULATOR", override)
+						env.triggerSourceCache = { }
+						calcs.perform(env)
+					end
+					output = output or (env and not fullDps and env.player.output or calcFunc(override, fullDps))
+					if fullDps and case.gemChange and case.gemChange.append and not baseOutput.FullDPS then
+						-- 원본에 집계 대상이 없으면 네이티브 비교기는 새 그룹도 건너뛴다.
+						local full = calcs.calcFullDPS(build, "CALCULATOR", override)
+						output.FullDPS, output.FullDotDPS = full.combinedDPS, full.TotalDotDPS
+					end
+					return selectPlayer(output, env)
+				end)
 			end
 			local function withSlot()
 				if needsUptime and case.override.repSlotName and case.override.repSlotName:match("^Flask %d$") then

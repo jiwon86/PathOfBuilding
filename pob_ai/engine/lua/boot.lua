@@ -38,7 +38,12 @@ arg = { }
 
 -- Same module search paths the repository's own test runner uses (.busted).
 package.path = "../runtime/lua/?.lua;../runtime/lua/?/init.lua;" .. package.path
-package.cpath = "../runtime/?.dll;" .. package.cpath
+if jit.os == "Windows" then
+	package.cpath = "../runtime/?.dll;" .. package.cpath
+elseif not loadstring("local value = 0; value += 1") then
+	-- Linux distributions can ship older LuaJIT 2.1 builds with the same library SONAME.
+	error("Path of Building requires LuaJIT 2.1 with the LuaJIT 3 syntax backports (for example 2.1.1784580905)", 0)
+end
 
 -- With a working Inflate the timeless jewel loader would also write an uncompressed `.bin` copy of each
 -- table into src/Data/TimelessJewelData. Several workers doing that at once could leave a torn file for

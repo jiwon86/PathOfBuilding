@@ -1,0 +1,258 @@
+"""Client attribution, admission and response caching for the web API."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict, deque
+from ipaddress import (
+    IPv4Address,
+    IPv4Network,
+    IPv6Address,
+    IPv6Network,
+    ip_address,
+    ip_network,
+)
+from math import ceil
+import json
+import logging
+import re
+import sqlite3
+from threading import Lock
+from time import monotonic
+from typing import TYPE_CHECKING, Any
+
+from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+
+if TYPE_CHECKING:
+    from .admin_analytics import AnalyticsStore
+
+_LOG = logging.getLogger(__name__)
+_PER_MINUTE = {"admin_login": 5, "feedback": 5, "import": 10, "new": 10, "recommend": 6}
+_HASHED_ASSET = re.compile(r"/assets/[^/]+-[A-Za-z0-9_-]{8,}\.[\w.]+$")
+_Address = IPv4Address | IPv6Address
+_Network = IPv4Network | IPv6Network
+
+
+def _address(raw: str) -> _Address | None:
+    if "%" in raw:
+        return None
+    try:
+        address = ip_address(raw.strip())
+    except ValueError:
+        return None
+    if isinstance(address, IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def _proxy_networks(values: tuple[str, ...]) -> tuple[_Network, ...]:
+    networks = tuple(ip_network(value.strip()) for value in values)
+    if any(net.prefixlen == 0 for net in networks):
+        raise ValueError(
+            "신뢰 프록시에는 직접 연결할 프록시의 IP 또는 제한된 CIDR을 지정하세요"
+        )
+    return networks
+
+
+class _Window:
+    """Active peers ordered by last admission, with at most one minute of timestamps."""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = capacity
+        self.peers: OrderedDict[str, deque[float]] = OrderedDict()
+        self.lock = Lock()
+
+    def retry_after(self, peer: str) -> int:
+        with self.lock:
+            now = monotonic()
+            cutoff = now - 60
+            while self.peers and next(iter(self.peers.values()))[-1] <= cutoff:
+                self.peers.popitem(last=False)
+            window = self.peers.setdefault(peer, deque())
+            while window and window[0] <= cutoff:
+                window.popleft()
+            if len(window) >= self.capacity:
+                return ceil(window[0] - cutoff)
+            window.append(now)
+            self.peers.move_to_end(peer)
+            return 0
+
+
+class ClientLimits:
+    def __init__(self, *, public_mode: bool, trusted_proxies: tuple[str, ...]) -> None:
+        self.proxies = _proxy_networks(trusted_proxies)
+        self.enabled = public_mode or bool(self.proxies)
+        self.windows = {key: _Window(count) for key, count in _PER_MINUTE.items()}
+
+    def scheme(self, request: Request) -> str:
+        """Use the external scheme only when the configured transport proxy supplies it."""
+        transport = _address(request.client.host) if request.client else None
+        if transport is not None and any(transport in net for net in self.proxies):
+            if request.headers.getlist("x-forwarded-proto") == ["https"]:
+                return "https"
+        return request.url.scheme
+
+    def peer(self, request: Request) -> str:
+        transport = request.client.host if request.client else ""
+        if not self.proxies:
+            return transport
+        peer = _address(transport)
+        if peer is None or not any(peer in net for net in self.proxies):
+            return transport
+        # Right-to-left removes only hops we operate. A trusted proxy must
+        # append the address it observed or replace the client headers.
+        forwarded = request.headers.getlist("x-forwarded-for")
+        if forwarded:
+            candidate = peer
+            for hop in reversed(",".join(forwarded).split(",")):
+                if not any(candidate in net for net in self.proxies):
+                    break
+                address = _address(hop)
+                if address is None:
+                    return transport
+                candidate = address
+            return str(candidate)
+        cloudflare = request.headers.getlist("cf-connecting-ip")
+        if len(cloudflare) == 1 and (address := _address(cloudflare[0])) is not None:
+            return str(address)
+        return transport
+
+    def check(self, request: Request, action: str) -> JSONResponse | None:
+        if action not in ("admin_login", "feedback") and not self.enabled:
+            return None
+        seconds = self.windows[action].retry_after(self.peer(request))
+        if not seconds:
+            return None
+        return JSONResponse(
+            {
+                "code": f"{action}_rate_limited",
+                "error": "잠시 후 다시 시도해 주세요",
+                "retryAfter": seconds,
+            },
+            status_code=429,
+            headers={"Retry-After": str(seconds), "Cache-Control": "no-store"},
+        )
+
+
+class JsonBodyError(HTTPException):
+    """A malformed or oversized JSON HTTP request."""
+
+
+async def read_json_body(
+    request: Request, *, limit: int = 1024 * 1024, allow_empty: bool = False
+) -> Any:
+    message = f"JSON 요청 본문은 최대 {limit:,}바이트까지 보낼 수 있습니다"
+    length = request.headers.get("content-length")
+    if length is not None:
+        if not length.isascii() or not length.isdecimal():
+            raise JsonBodyError(400, "요청 본문 길이가 올바르지 않습니다")
+        digits = length.lstrip("0") or "0"
+        if len(digits) > len(str(limit)) or int(digits) > limit:
+            raise JsonBodyError(413, message)
+    content = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(content) + len(chunk) > limit:
+                raise JsonBodyError(413, message)
+            content.extend(chunk)
+        if allow_empty and not content:
+            return {}
+        return json.loads(content.decode("utf-8"))
+    except (ValueError, RecursionError, ClientDisconnect):
+        raise JsonBodyError(400, "올바른 UTF-8 JSON 본문이 필요합니다") from None
+
+
+class UsageMetrics:
+    """Observe completed requests without retaining headers, URLs or build identifiers."""
+
+    def __init__(self, app: ASGIApp, store: AnalyticsStore, limits: ClientLimits):
+        self.app, self.store, self.limits = app, store, limits
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        status = None
+
+        async def observe(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, observe)
+        except Exception:
+            if status is None:
+                status = 500
+            raise
+        finally:
+            if status is not None:
+                request = Request(scope)
+                success = 200 <= status < 300
+                feature, game = getattr(request.state, "usage_event", (None, None))
+                pageview = success and getattr(request.state, "pageview", False)
+                edited = (
+                    success
+                    and scope["method"] in {"PUT", "PATCH", "POST", "DELETE"}
+                    and scope["path"].startswith("/api/sessions/")
+                )
+                if (
+                    pageview
+                    or (success and feature)
+                    or edited
+                    or status == 429
+                    or status >= 500
+                ):
+                    agent = request.headers.get("user-agent", "")
+                    mobile = bool(
+                        re.search(
+                            r"mobile|android|iphone|ipad|ipod|iemobile", agent, re.I
+                        )
+                    )
+                    try:
+                        await asyncio.to_thread(
+                            self.store.record,
+                            peer=self.limits.peer(request),
+                            mobile=mobile,
+                            pageview=pageview,
+                            feature=feature if success else None,
+                            game=game if success else None,
+                            status=status,
+                        )
+                    except (sqlite3.Error, OSError):
+                        # Telemetry failure must not change an already committed build operation.
+                        _LOG.exception("Could not persist web usage metrics")
+
+
+class PublicCacheHeaders:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_response(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                policy = "no-store"
+                path = scope["path"]
+                if scope["method"] in ("GET", "HEAD") and message["status"] in (
+                    200,
+                    206,
+                    304,
+                ):
+                    if _HASHED_ASSET.fullmatch(path):
+                        policy = "public, max-age=31536000, immutable"
+                    elif path == "/og-card.png" or path.startswith("/api/tree-assets/"):
+                        policy = "public, max-age=86400"
+                MutableHeaders(scope=message)["Cache-Control"] = policy
+            await send(message)
+
+        await self.app(scope, receive, send_response)

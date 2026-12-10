@@ -11,7 +11,12 @@ This is the only package that knows the engine is Lua running in a worker proces
         print(engine.evaluate(["Life", "CombinedDPS"])["stats"])
 """
 
-from .build_input import decode_build
+from .build_input import (
+    MAX_BUILD_INPUT_BYTES,
+    BuildInputTooLarge,
+    decode_build,
+    encode_build,
+)
 from .client import Engine, default_poe2_repo_root, default_repo_root, resolve_repo_root
 from .errors import (
     EngineClosedError,
@@ -22,8 +27,11 @@ from .errors import (
     EngineTimeoutError,
 )
 from .warnings import blocking_warnings
+from ._workers import WorkerStatus, worker_limit, worker_status
 
 __all__ = [
+    "MAX_BUILD_INPUT_BYTES",
+    "BuildInputTooLarge",
     "Engine",
     "EngineClosedError",
     "EngineCommandError",
@@ -33,7 +41,11 @@ __all__ = [
     "EngineTimeoutError",
     "blocking_warnings",
     "decode_build",
+    "encode_build",
     "default_poe2_repo_root",
     "default_repo_root",
     "resolve_repo_root",
+    "worker_limit",
+    "worker_status",
+    "WorkerStatus",
 ]

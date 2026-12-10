@@ -1,5 +1,43 @@
 services:
+  web:
+    build:
+      context: .
+      dockerfile: pob_ai/web/Dockerfile
+      args:
+        POE2_REVISION: "${POE2_REVISION:-85a2b8dbe5b4cfe7b9cd13f5b0e7bf61b64f3326}"
+    environment:
+      POB_SESSION_STORE_LIMIT: "${POB_SESSION_STORE_LIMIT:-500}"
+      POB_RECOMMEND_MAX_CONCURRENT: "${POB_RECOMMEND_MAX_CONCURRENT:-1}"
+      POB_RECOMMEND_MAX_QUEUED: "${POB_RECOMMEND_MAX_QUEUED:-8}"
+      # PoB worker processes the web process may run: visitors' engines, recommendation engines
+      # and their calculation replicas. Keep it above POB_RECOMMEND_MAX_CONCURRENT (+2 advised),
+      # or running recommendations leave visitors without an engine.
+      POB_AI_MAX_WORKERS: "${POB_AI_MAX_WORKERS:-4}"
+      # Bearer token of the admin page. Left empty, the admin API stays closed.
+      POB_ADMIN_TOKEN: "${POB_ADMIN_TOKEN:-}"
+      POB_TRUST_PROXY: "${POB_TRUST_PROXY:-}"
+      POB_FEEDBACK_WEBHOOK_URL: "${POB_FEEDBACK_WEBHOOK_URL:-}"
+    ports:
+      - "127.0.0.1:8765:8765"
+    init: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 2m
+    # A busy engine holds about 1 GB: four workers and the app stay near 5.5 GB. Equal limits
+    # keep the container out of swap. Leave the host about 2 GB (POB_MEM_LIMIT=6g on 8 GB).
+    mem_limit: "${POB_MEM_LIMIT:-8g}"
+    memswap_limit: "${POB_MEM_LIMIT:-8g}"
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - web-state:/var/lib/pob
+      - web-cache:/app/pob_ai/out
+
   busted-tests:
+    profiles: [test]
     #build: .
     image: ghcr.io/pathofbuildingcommunity/pathofbuilding-tests:latest
     environment:
@@ -13,3 +51,7 @@ services:
     working_dir: /workdir
     volumes:
       - ./:/workdir:ro
+
+volumes:
+  web-state:
+  web-cache:

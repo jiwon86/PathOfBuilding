@@ -28,6 +28,7 @@ import sinWarningUrl from "../assets/sprites/sin/warning.webp";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { PoeKeywordText, usePoeKeywords } from "./PoeKeywords";
+import type { WorkspaceTabId } from "../sessionStorage";
 import type {
   BuildState,
   SinApplyPayload,
@@ -57,6 +58,7 @@ interface ChatMessage {
 interface Props {
   state: BuildState;
   treeLayout: TreeLayout | null;
+  activeTab?: WorkspaceTabId;
   advisorOpen: boolean;
   busy: boolean;
   onApplyRecommendation: (payload: SinApplyPayload) => Promise<void>;
@@ -133,6 +135,7 @@ function recKey(msgId: string, idx: number, rec: SinRecommendation): string {
 export const SinAdvisorWidget: React.FC<Props> = ({
   state,
   treeLayout,
+  activeTab = "tree",
   advisorOpen,
   busy,
   onApplyRecommendation,
@@ -851,6 +854,18 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     setBubbleDismissed(true);
   };
 
+  const isMobile = viewport.w <= 860;
+
+  // 모바일 열린 시트에서 Esc 키로 닫기
+  useEffect(() => {
+    if (!isMobile || !open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isMobile, open]);
+
   const anchorStyle = {
     left: `${activeAnchor.cx}px`,
     top: `${activeAnchor.bottomY}px`,
@@ -858,63 +873,100 @@ export const SinAdvisorWidget: React.FC<Props> = ({
 
   return (
     <>
-      {/* 씬 본체(사각형 프레임 없음 · 클릭 시 대화 토글 · 드래그 시 화면 어디든 자유 이동) */}
-      <div
-        className={`sin-companion-anchor ${open ? "is-open" : ""} ${isDragging ? "is-dragging" : ""}`}
-        style={anchorStyle}
-      >
-        <button
-          type="button"
-          className={`sin-figure-btn ${open ? "is-expanded" : ""} ${isDragging ? "is-dragging" : ""} mood-${displayedMood}`}
-          onPointerDown={handleFigurePointerDown}
-          onPointerMove={handleFigurePointerMove}
-          onPointerUp={handleFigurePointerEnd}
-          onPointerCancel={handleFigurePointerEnd}
-          onClick={() => {
-            if (suppressClickRef.current) {
-              suppressClickRef.current = false;
-              return;
-            }
-            setOpen((v) => !v);
-          }}
-          title={
-            open
-              ? t("클릭: 말풍선 접기 · 드래그: 씬 이동", "Click: close dialogue · Drag: move Sin")
-              : t("클릭: 씬과 대화 · 드래그: 씬 이동", "Click: speak with Sin · Drag: move Sin")
-          }
-        >
-          <span className="sin-figure-aura" aria-hidden="true" />
-          <img
-            src={SIN_SPRITE_BY_MOOD[displayedMood]}
-            alt="Sin"
-            className={`sin-figure-sprite mood-${displayedMood}`}
-            draggable={false}
-          />
-          {!open && (
-            <span className="sin-figure-caption">
-              <Sparkles size={10} />
-              <span>{t("씬 (Sin)", "Sin")}</span>
-            </span>
-          )}
-          {errorCount > 0 && !open && (
-            <span
-              className="sin-error-badge"
-              title={t(`오류 ${errorCount}건`, `${errorCount} errors`)}
-            >
-              {errorCount}
-            </span>
-          )}
-        </button>
-      </div>
-
-      {/* 유기적 말풍선 대화 컬럼 — 뷰포트 경계 내부에 엄격 고정되어 잘림 없이 좌/우·위/아래 자동 배치 */}
-      {(open || !bubbleDismissed) && (
+      {/* 모바일(<=860px): 화면 가장자리를 가리지 않는 콤팩트 원형 씬 FAB */}
+      {isMobile ? (
+        !open && !advisorOpen ? (
+          <button
+            type="button"
+            className={`sin-mobile-fab mood-${displayedMood} ${activeTab === "tree" ? "above-tree-dock" : ""}`}
+            onClick={() => setOpen(true)}
+            aria-label={t("씬 (Sin) 조언 열기", "Open Sin Advisor")}
+            title={t("씬 (Sin)과 대화하기", "Speak with Sin")}
+          >
+            <img
+              src={SIN_SPRITE_BY_MOOD.idle}
+              alt="Sin"
+              className="sin-mobile-fab-img"
+              draggable={false}
+            />
+            {errorCount > 0 && (
+              <span
+                className="sin-error-badge"
+                title={t(`오류 ${errorCount}건`, `${errorCount} errors`)}
+              >
+                {errorCount}
+              </span>
+            )}
+          </button>
+        ) : null
+      ) : (
+        /* 데스크톱(>860px): 기존 사각형 프레임 없는 드래그 가능한 씬 본체 */
         <div
-          className={`sin-speech-viewport side-${speechBox.side} vert-${speechBox.vert} ${isDragging ? "is-dragging" : ""}`}
-          style={speechBox.style}
+          className={`sin-companion-anchor ${open ? "is-open" : ""} ${isDragging ? "is-dragging" : ""}`}
+          style={anchorStyle}
         >
-          {/* 축소 상태: 열기 버튼과 닫기 버튼을 완전 분리한 깔끔한 인사 말풍선 */}
-          {!open && !bubbleDismissed && (
+          <button
+            type="button"
+            className={`sin-figure-btn ${open ? "is-expanded" : ""} ${isDragging ? "is-dragging" : ""} mood-${displayedMood}`}
+            onPointerDown={handleFigurePointerDown}
+            onPointerMove={handleFigurePointerMove}
+            onPointerUp={handleFigurePointerEnd}
+            onPointerCancel={handleFigurePointerEnd}
+            onClick={() => {
+              if (suppressClickRef.current) {
+                suppressClickRef.current = false;
+                return;
+              }
+              setOpen((v) => !v);
+            }}
+            title={
+              open
+                ? t("클릭: 말풍선 접기 · 드래그: 씬 이동", "Click: close dialogue · Drag: move Sin")
+                : t("클릭: 씬과 대화 · 드래그: 씬 이동", "Click: speak with Sin · Drag: move Sin")
+            }
+          >
+            <span className="sin-figure-aura" aria-hidden="true" />
+            <img
+              src={SIN_SPRITE_BY_MOOD[displayedMood]}
+              alt="Sin"
+              className={`sin-figure-sprite mood-${displayedMood}`}
+              draggable={false}
+            />
+            {!open && (
+              <span className="sin-figure-caption">
+                <Sparkles size={10} />
+                <span>{t("씬 (Sin)", "Sin")}</span>
+              </span>
+            )}
+            {errorCount > 0 && !open && (
+              <span
+                className="sin-error-badge"
+                title={t(`오류 ${errorCount}건`, `${errorCount} errors`)}
+              >
+                {errorCount}
+              </span>
+            )}
+          </button>
+        </div>
+      )}
+
+      {/* 모바일 대화창 열림 시 바깥 탭 닫기용 백드롭 */}
+      {isMobile && open && (
+        <div
+          className="sin-mobile-backdrop"
+          onClick={() => setOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* 유기적 말풍선 대화 컬럼 — 데스크톱은 뷰포트 클램프, 모바일은 풀폭 바텀 시트 */}
+      {(open || (!isMobile && !bubbleDismissed)) && (
+        <div
+          className={`sin-speech-viewport ${isMobile ? "is-mobile-sheet" : `side-${speechBox.side} vert-${speechBox.vert}`} ${isDragging ? "is-dragging" : ""}`}
+          style={isMobile ? undefined : speechBox.style}
+        >
+          {/* 데스크톱 축소 상태: 인사 말풍선 */}
+          {!isMobile && !open && !bubbleDismissed && (
             <div
               className={`sin-bubble sin-bubble-teaser side-${speechBox.side} mood-${displayedMood}`}
             >
@@ -944,56 +996,71 @@ export const SinAdvisorWidget: React.FC<Props> = ({
               role="region"
               aria-label={t("씬 말풍선 대화", "Sin Dialogue")}
             >
-              {/* 상단 미니 컨트롤 — flex-shrink: 0으로 뷰포트 내 항상 가시 유지 */}
+              {/* 상단 미니 컨트롤 — 모바일은 씬 초상화 헤더 통합 */}
               <div className="sin-floating-controls">
-                {messages.length > 2 && (
-                  <button
-                    type="button"
-                    className={`sin-float-pill ${showHistory ? "active" : ""}`}
-                    onClick={() => setShowHistory((v) => !v)}
-                  >
-                    <History size={11} />
-                    <span>
-                      {showHistory
-                        ? t("최근 대화만", "Latest only")
-                        : t(`이전 대화 +${hiddenCount}`, `History +${hiddenCount}`)}
-                    </span>
-                  </button>
+                {isMobile && (
+                  <div className="sin-mobile-sheet-brand">
+                    <img
+                      src={SIN_SPRITE_BY_MOOD[displayedMood]}
+                      alt="Sin"
+                      className="sin-mobile-sheet-avatar"
+                    />
+                    <div className="sin-mobile-sheet-title">
+                      <strong>{t("씬 (Sin)", "Sin")}</strong>
+                      <span>{t("PoB 실측 조언", "PoB Advisor")}</span>
+                    </div>
+                  </div>
                 )}
-                {customPos && (
+                <div className="sin-floating-controls-btns">
+                  {messages.length > 2 && (
+                    <button
+                      type="button"
+                      className={`sin-float-pill ${showHistory ? "active" : ""}`}
+                      onClick={() => setShowHistory((v) => !v)}
+                    >
+                      <History size={11} />
+                      <span>
+                        {showHistory
+                          ? t("최근만", "Latest")
+                          : t(`이전 +${hiddenCount}`, `History +${hiddenCount}`)}
+                      </span>
+                    </button>
+                  )}
+                  {!isMobile && customPos && (
+                    <button
+                      type="button"
+                      className="sin-float-pill"
+                      title={t("씬을 우측 하단 기본 위치로 되돌리기", "Reset Sin to default corner")}
+                      onClick={handleResetPosition}
+                    >
+                      <Move size={11} />
+                      <span>{t("위치 초기화", "Reset Pos")}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="sin-float-pill"
-                    title={t("씬을 우측 하단 기본 위치로 되돌리기", "Reset Sin to default corner")}
-                    onClick={handleResetPosition}
+                    title={t("대화 초기화", "Reset conversation")}
+                    onClick={() => {
+                      setMessages([buildWelcomeMessage()]);
+                      setMood(errorCount > 0 ? "warning" : "idle");
+                      setShowHistory(false);
+                      onUpdateSinOverlay?.(null);
+                    }}
                   >
-                    <Move size={11} />
-                    <span>{t("위치 초기화", "Reset Pos")}</span>
+                    <RotateCcw size={11} />
+                    <span>{t("초기화", "Reset")}</span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="sin-float-pill"
-                  title={t("대화 초기화", "Reset conversation")}
-                  onClick={() => {
-                    setMessages([buildWelcomeMessage()]);
-                    setMood(errorCount > 0 ? "warning" : "idle");
-                    setShowHistory(false);
-                    onUpdateSinOverlay?.(null);
-                  }}
-                >
-                  <RotateCcw size={11} />
-                  <span>{t("초기화", "Reset")}</span>
-                </button>
-                <button
-                  type="button"
-                  className="sin-float-pill"
-                  title={t("말풍선 접기", "Close dialogue")}
-                  onClick={() => setOpen(false)}
-                >
-                  <X size={11} />
-                  <span>{t("접기", "Close")}</span>
-                </button>
+                  <button
+                    type="button"
+                    className="sin-float-pill"
+                    title={t("말풍선 접기", "Close dialogue")}
+                    onClick={() => setOpen(false)}
+                  >
+                    <X size={11} />
+                    <span>{t("접기", "Close")}</span>
+                  </button>
+                </div>
               </div>
 
               {/* 말풍선 스레드 — 남은 높이에 맞춰 자동 스크롤 */}

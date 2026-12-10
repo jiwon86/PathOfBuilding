@@ -26,10 +26,8 @@ ARC_LINKS = [
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
-    if sys.platform != "win32":
-        skip = pytest.mark.skip(
-            reason="the engine bridge loads runtime/lua51.dll and only runs on Windows"
-        )
+    if sys.platform not in ("win32", "linux"):
+        skip = pytest.mark.skip(reason="the engine bridge supports Windows and Linux")
         for item in items:
             item.add_marker(skip)
 

@@ -183,7 +183,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
   }, [sensitivityRaw]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="calcs-page" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {/* 단발 최대 허용 피해 (Max Hit Taken) 시각 바 차트 */}
       <div className="stat-card">
         <h4>{t("속성별 단발 최대 허용 피해 (Max Hit Taken)", "Maximum Hit Taken by Damage Type")}</h4>
@@ -227,7 +227,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
 
       {/* 빌드 정직성 검증 카드 */}
       <div className="stat-card">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+        <div className="calcs-card-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
           <h4 style={{ margin: 0 }}>
             {t("빌드 정직성 검증 (Validation)", "Build Validation Findings")}
           </h4>
@@ -252,6 +252,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
             {state.validation.findings.map((f, i) => (
               <div
                 key={i}
+                className="validation-finding"
                 style={{ display: "flex", gap: 8, alignItems: "baseline", fontSize: 12.5 }}
                 title={isKo ? `[${f.weight.toUpperCase()} · ${f.rule}] ${f.message}` : undefined}
               >
@@ -279,7 +280,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
 
       {/* 실측 병목 & 한계효용 진단 대시보드 */}
       <div className="stat-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+        <div className="calcs-card-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
           <div>
             <h4 style={{ margin: 0 }}>
               {t("실측 병목 · 슬롯 기여도 · 저효율 패시브 진단", "Measured Bottleneck, Slot & Passive Audit")}

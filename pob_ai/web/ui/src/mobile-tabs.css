@@ -1,0 +1,162 @@
+@media (max-width: 860px) {
+  .tab-detail-sheet {
+    position: fixed;
+    inset: 0;
+    box-sizing: border-box;
+    width: min(100%, 42rem);
+    max-width: 100%;
+    max-height: 88vh;
+    max-height: 88dvh;
+    margin: auto auto 0;
+    padding: 0 0 env(safe-area-inset-bottom);
+    border: 1px solid var(--border);
+    border-radius: 12px 12px 0 0;
+    color: var(--text);
+    background: var(--panel-alt);
+    overflow: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+  }
+
+  .tab-detail-sheet::backdrop { background: rgb(5 6 10 / 72%); }
+
+  .tab-detail-sheet .drawer-close-btn,
+  .tab-detail-sheet .poe-kw-close,
+  .tab-detail-sheet .cfg-tooltip-close {
+    flex: none;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .tab-detail-sheet .drawer-head,
+  .tab-detail-sheet .item-inspector-head {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    align-items: center;
+    background: var(--panel-alt);
+  }
+
+  .tab-detail-sheet :is(.poe-kw-card, .cfg-tooltip-popover) {
+    position: static;
+    width: 100%;
+    max-width: none;
+    max-height: none;
+  }
+  .tab-detail-sheet .poe-kw-body { max-height: none; }
+  .tab-detail-sheet .poe-tooltip { min-width: 0; max-width: 100%; }
+  .tab-detail-sheet :is(.poe-tt-title, .poe-tt-mod, .poe-kw-title) { overflow-wrap: anywhere; }
+
+  .items-workbench { grid-template-columns: minmax(0, 1fr); }
+  .paperdoll-panel { min-width: 0; padding: 10px; }
+  .paperdoll-header { align-items: center; }
+  .paperdoll-header .tree-ws-seg { height: auto; }
+  .paperdoll-header .ws-btn { height: auto; min-height: 44px; padding: 8px 12px; }
+  .paperdoll-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-rows: repeat(4, minmax(90px, auto));
+    grid-template-areas:
+      "w1 helm w2"
+      "w1 body w2"
+      "r1 amulet r2"
+      "gloves belt boots";
+    gap: 6px;
+    padding: 6px;
+  }
+  .paperdoll-grid .doll-art-stage { min-height: 38px; }
+  .paperdoll-grid .doll-art-img { height: 56px; }
+  .paperdoll-grid :is(.area-w1, .area-w2) .doll-art-img { height: 112px; }
+  .tray-grid, .jewel-tray-grid { grid-template-columns: repeat(auto-fit, minmax(70px, 1fr)); }
+  .item-inspector-panel { min-width: 0; padding: 10px; }
+  .item-inspector-head { flex-wrap: wrap; gap: 6px; padding: 4px 0; }
+  .item-inspector-head > div { min-width: 0; flex-wrap: wrap; }
+  .item-sheet-close { order: 1; }
+  .equipment-comparison, .gem-preview-sheet { display: grid; gap: 10px; padding: 10px; }
+  .equipment-comparison summary { cursor: pointer; padding-block: 12px; }
+  .equipment-comparison :is(h4, p) { margin: 0; }
+  .compare-equip { margin: 0 10px 10px; }
+  .item-inspector-panel :is(.input-field, .textarea-field, .select-field),
+  .skills-context-drawer .input-field { font-size: 16px; max-width: 100%; }
+  .item-inspector-panel :is(.btn, .equip-sub-tab, .unique-result-row, .offhand-cat-btn, .rune-count-btn, .base-rarity-btn, .rune-picker-row),
+  .compare-equip, .gem-preview-sheet > .btn { min-height: 44px; }
+  .equip-switcher-tabs.is-three-col .equip-sub-tab { font-size: 11px; padding: 6px 4px; }
+  .poe2-rune-overlay.is-doll .poe2-rune-socket { width: 18px; height: 18px; }
+
+  .skills-board-list { width: 100%; }
+  .skills-board-stage .skill-bar-card, .skills-board-stage.has-drawer .skill-bar-card {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "skill ops" "sockets sockets";
+    gap: 8px;
+    padding: 8px;
+  }
+  .skill-bar-lead { grid-area: skill; gap: 6px; }
+  .skill-bar-ops { grid-area: ops; align-self: start; }
+  .skill-bar-sockets { grid-area: sockets; }
+  .skill-lead-title-row { flex-wrap: wrap; }
+  .skill-lead-name, .skill-lead-sub { white-space: normal; overflow-wrap: anywhere; }
+  .support-socket-row { display: flex; flex-wrap: wrap; gap: 3px; }
+  .support-link-conduit { display: none; }
+  .support-socket-cell { width: 64px; min-height: 44px; }
+  .skills-context-drawer { width: 100%; position: static; max-height: none; border: 0; overflow: visible; }
+  .drawer-list-scroll { max-height: 50dvh; min-height: 0; overscroll-behavior: contain; }
+  .drawer-inspect-scroll { max-height: none; overflow: visible; }
+  .drawer-edit-row { flex-wrap: wrap; }
+  .drawer-gem-row, .skills-board-topbar .btn { min-height: 44px; }
+
+  .cfg-studio-layout { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .cfg-nav-rail { z-index: 3; min-width: 0; padding: 6px; gap: 5px; }
+  .cfg-search-input { font-size: 16px; height: 36px; }
+  .cfg-nav-list {
+    flex-direction: row;
+    gap: 5px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+  }
+  .cfg-nav-item { flex: none; width: auto; min-height: 40px; border-radius: 18px; white-space: nowrap; }
+  .cfg-nav-divider { display: none; }
+  .cfg-tier-seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); height: auto; width: 100%; }
+  .cfg-tier-btn { min-height: 44px; justify-content: center; white-space: normal; }
+  .cfg-scenario-group:first-child { flex: 1 0 100%; }
+  .cfg-scenario-actions, .cfg-section-title-wrap, .cfg-checks-head, .cfg-custom-footer { flex-wrap: wrap; }
+  .cfg-enemy-quick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .cfg-quick-cell { min-width: 0; flex-wrap: wrap; }
+  .cfg-option-grid { grid-template-columns: minmax(0, 1fr); }
+  .cfg-option-row { flex-wrap: wrap; min-width: 0; }
+  .cfg-option-left { flex: 1 1 140px; }
+  .cfg-option-ctrl { min-width: 0; max-width: 100%; margin-inline-start: auto; }
+  .cfg-page :is(.cfg-select, .cfg-num-input, .cfg-text-input, .cfg-custom-textarea) { max-width: 100%; font-size: 16px; }
+  .cfg-section-title, .cfg-option-label { overflow-wrap: anywhere; }
+  .cfg-side-card { min-width: 0; }
+
+  .calcs-page :is(.variant-grid, .diag-grid) { grid-template-columns: minmax(0, 1fr); }
+  .calcs-page :is(.stat-card, .diag-subcard, .stat-row > *) { min-width: 0; overflow-wrap: anywhere; }
+  .calcs-card-head, .validation-finding, .diag-slot-head, .diag-slot-metrics { flex-wrap: wrap; }
+  .calcs-card-head .btn { min-height: 44px; padding-inline: 14px; flex: none; }
+  .validation-finding .pill { max-width: 100%; white-space: normal; }
+  .calcs-page .stat-row { gap: 8px; align-items: baseline; }
+  .calcs-page .stat-row .v { text-align: end; }
+  .maxhit-row { grid-template-columns: minmax(44px, auto) minmax(15px, 1fr) minmax(56px, auto); gap: 6px; }
+  .diag-bar-row { grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; }
+  .diag-bar-row .k { white-space: normal; }
+  .diag-bar-row .v { grid-column: 2; grid-row: 1; }
+  .diag-bar-track { grid-column: 1 / -1; }
+  .diag-table-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .diag-table-row .name { grid-column: 1 / -1; }
+  .diag-slot-grid { grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); }
+
+  .recommend-compare, .recommend-compare :is(.stat-card, .variant-card, .direction-card) { min-width: 0; overflow-wrap: anywhere; }
+  .recommend-compare :is(.variant-grid, .direction-grid) { grid-template-columns: minmax(0, 1fr); }
+  .recommend-compare .btn { min-height: 44px; white-space: normal; }
+  .recommend-job-state { flex: none; white-space: nowrap; }
+  .advisor-dir-pills { gap: 4px; }
+  .advisor-launch-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .advisor-launch-row > :first-child { grid-column: 1 / -1; }
+  .compare-variant-choice { display: grid; gap: 4px; margin-bottom: 10px; }
+  .compare-variant-choice select { min-width: 0; height: 44px; font: inherit; font-size: 16px; color: var(--text); background: var(--panel); }
+  .recommend-compare .cmp-table { table-layout: fixed; }
+  .recommend-compare .cmp-table :is(th,td) { padding: 6px 4px; white-space: normal; overflow-wrap: anywhere; }
+  .recommend-compare .cmp-table th:first-child { width: 38%; }
+  .direction-card-head, .direction-evidence-item { flex-wrap: wrap; }
+  .recommend-compare .progress-log { white-space: pre-wrap; overflow-wrap: anywhere; }
+}

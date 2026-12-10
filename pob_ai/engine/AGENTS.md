@@ -11,10 +11,10 @@ Large read-only comparisons can use additional workers.
 | `warnings.py` | Which of PoB's warnings are more than advice. |
 | `client.py` | `Engine` owns the authoritative build, serializes calls and raises typed errors. |
 | `_batch.py` | Bounded what-if result cache, lazy replica synchronization and ordered batch assembly. |
-| `_workers.py` | Process-wide PoB worker admission and Windows physical-memory headroom. |
+| `_workers.py` | Process-wide PoB worker admission and physical-memory headroom. |
 | `lua/calculator.lua` | Batch-local native base modifiers, equivalent node sets and shared main / Full DPS calculation. |
 | `worker.py` | Worker entry point (`python -m pob_ai.engine.worker`): JSON lines on stdin/stdout. |
-| `host.py`, `lua_runtime.py` | Booting LuaJIT (`runtime/lua51.dll`, via ctypes) inside the worker. |
+| `host.py`, `lua_runtime.py` | Booting LuaJIT 5.1 via ctypes inside the worker. |
 | `lua/boot.lua` | Host prelude that boots `src/HeadlessWrapper.lua` (see "Differences" below). |
 | `lua/bridge.lua` | Request dispatcher and error envelope. |
 | `lua/commands/*.lua` | One file per command group: `engine`, `build`, `config`, `skills`, `tree`, `items`, `craft`, `calc`. |
@@ -25,6 +25,7 @@ Large read-only comparisons can use additional workers.
 | `lua/circumstances.lua` | What-ifs under other configuration or with other flasks in use: put in place around a calculation, then taken back. |
 | `lua/allocation.lua` | Replacing a whole passive allocation exactly: request checks, apply, compare, restore. |
 | `lua/crafting.lua` | Rares made from a base and affixes, as PoB's item editor makes them; flasks made magic, as its craft dialog makes them. |
+| `lua/offhand.lua` | What an off hand may hold next to its main hand (`slotMeta`), and the off hands as a main-hand or weapon-keystone change really leaves them, for what-ifs. |
 
 Nothing outside this package may know that the engine is Lua, a process, or JSON.
 
@@ -95,13 +96,24 @@ All in `lua/boot.lua`, each with its reason next to it:
 - A failed start-up raises instead of waiting for Enter.
 - `launch.main.disableDevAutoSave = true`, PoB's own setting; otherwise every build switch tries to
   write `<buildPath>/~~temp~~.xml`.
-- `Inflate`/`Deflate` are real zlib (`runtime/zlib1.dll` through FFI) instead of stubs returning `""`.
+- `Inflate`/`Deflate` are real zlib (Windows `runtime/zlib1.dll` or Linux `libz.so.1`) through FFI.
   Build codes and timeless jewels depend on this.
 - The timeless jewel loader is called with its "do not cache" flag, so workers never write
   `src/Data/TimelessJewelData/*.bin`.
 
 `support.rebuild()` recalculates once more when PoB re-derives the character level in automatic level
 mode, because PoB applies that level one calculation late.
+
+## Native worker prerequisites
+
+On Windows the worker uses the checkout's bundled LuaJIT and native runtime modules. On Linux
+it needs `libluajit-5.1.so.2` with the LuaJIT 3 syntax backports, `libz.so.1`, and `lua-utf8.so`
+built for the Lua 5.1 ABI. The upstream test image pins LuaJIT `2.1.1784580905` (commit
+`2460b3ff93a1c955de3d62cfc825de7d68dc272e`) and `luautf8` 0.1.6-1.
+Install the module in LuaJIT's default 5.1 C
+module search path or add its containing directory with `LUA_CPATH='/path/to/modules/?.so;;'`.
+Both platforms use the upstream checkout's `src/` and `runtime/lua/` files. `POB2_REPO_ROOT`
+selects the PoE2 checkout if it lives outside `pob_ai/out/PathOfBuilding-PoE2`.
 
 ## PoB behaviour the commands account for
 
@@ -138,6 +150,23 @@ Found by testing on the latest tree; each has a test that fails without the hand
 - The calculator's item override does not rebuild the tree. PoB's own tooltips clone the tree for
   timeless and Intuitive Leap-like jewels in code that is local to `ItemsTab`; `calc.what_if` refuses
   those jewels and cluster jewels.
+- The calculator's item override keeps the off hand next to a main hand that leaves no room for it
+  (a bow next to a shield, a sword next to a wand, a fishing rod), and takes any main hand that
+  `weaponTypeInfo` does not call one-handed for two-handed and leaves out the off hands of both
+  weapon sets, although skills granted by the set not in use still count. Equipping really empties
+  only the off hand `ItemsTab:IsItemValidForSlot` no longer accepts. For such a case the what-if
+  empties that off hand and calculates the new weapon from its slot (`offhand.lua`).
+- PoB2 empties the active off hand in the main pass when the passives stop granting Giant's Blood,
+  Instruments of Power or Lord of the Wilds (`CalcSetup`, `ItemsTab:ValidateWeaponSlots`). Its flag
+  state comes from the passives only, so gloves granting Giant's Blood do not keep a two-handed off
+  hand then. `tree.set`, `tree.allocate`, `tree.deallocate`, `build.set_class` and
+  `build.set_weapon_set` report the emptied slots under `displaced`, and a what-if that removes such
+  a keystone empties the off hand the same way.
+- PoB2 calculates the weapon set of the main skill's socket group (`env.weaponSet`), which is not
+  always the active one: a skill granted by weapon set I keeps set I in the calculation after a
+  switch to set II. The off-hand slots' `slotMeta` (`mainHandSlot`, `allowedItemTypes`,
+  `canDualWield`, `dualWieldActive`, `giantsBlood`, `reasonCode`, `reason`) puts dual wielding on
+  the set PoB calculates. `allowedItemTypes` are the types of the bases the craft dialog offers there.
 - Socket groups PoB creates for skills granted by passives or items are only completed when a build is
   loaded. `skills.get` reports the values PoB uses either way.
 - PoB's own gem comparison swaps a gem's data in place and keeps the old gem's attribute requirements.
@@ -233,9 +262,12 @@ Found by testing on the latest tree; each has a test that fails without the hand
 - Windows only (the engine DLL is a Windows build).
 - One build per engine. The automatic pool waits for a sustained workload before starting replicas.
   It estimates candidate cost, worker startup and pending synchronization from native request timings.
-  Automatic capacity is one worker per four logical CPUs, up to four for the Python process.
-  `POB_AI_MAX_WORKERS` sets the process limit (1–12). A build and its required independent
-  copy can both run at limit one. Each optional worker needs 1 GiB above a 4 GiB free physical
+  Automatic capacity is half the logical CPUs, at least two and at most four for the Python
+  process: eight virtual CPUs give four. `POB_AI_MAX_WORKERS` sets the process limit (1–12);
+  any other value raises `ValueError`. A build and its required independent copy can both run
+  at limit one. `worker_limit()` gives the limit and `worker_status()` what the budget holds
+  now (`limit`, `primaryLimit`, `active`, `starting`, `waiting`, `availableMemory`); a server
+  sizes its own engines from these, not from a copy of the formula. Each optional worker needs 1 GiB above a 4 GiB free physical
   memory reserve. The existing workers finish all candidates when capacity is exhausted.
   Isolated copies retire their parent's warm replicas. Parallel matrix searches share the same
   budget across scouts and native calculations. Build replacement trims idle replicas below

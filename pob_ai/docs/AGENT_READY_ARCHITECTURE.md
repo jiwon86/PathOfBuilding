@@ -109,7 +109,7 @@
 
 - [x] **전투 설정 네이티브 가시성 · 100% KOR · 다중 커스텀 블록 보존 · `false`/`0`/`null` 저장 정확성**
 - [x] **주얼 장착칸 아트워크 · 고유 주얼(`Megalomaniac`, `From Nothing`, `Heart of the Well`, `Voices`, `Grand Spectrum` 등) 인챈트/변형/부여 노드/반경 표시 및 MCP 도구 정합성**
-- [ ] **새로고침(F5) 세션 복구 · 빌드 공유 URL · 패시브 트리 Undo/Redo**
+- [x] **새로고침(F5) 세션 복구 · 빌드 공유 URL · 패시브 트리 Undo/Redo** (SQLite 원자 세션·40단계 이력 영속화, `/b/{sid}` F5 복구 + 404 한정 `localStorage` 백업 폴백, 무상태 `#pob=` 공유 URL, `expectedRevision` 낙관적 동시성 보호 및 타 전직 노드 단일 트랜잭션 `allocateNodeId`)
 - [ ] **PoE 1 / PoE 2 편집 기능 균형(주얼·클러스터·장비 크래프팅·숙련) 검증**
-- [ ] **공개 배포 인프라(세션 격리 · 멀티 워커 추천 큐 · Rate Limit · 정적 사전 번들)**
+- [x] **공개 배포 인프라(Linux LuaJIT 포팅 · Docker · 세션 격리 · 추천 큐 · Rate Limit · 정적 한국어 사전 번들 · 운영 런북)** — 상세: [BETA_LAUNCH_RUNBOOK.md](./BETA_LAUNCH_RUNBOOK.md) (WSL Ubuntu 24.04 양 게임 실엔진 43테스트·Win/Linux 7대 지표 일치 + Ubuntu VM Docker Engine 29.10/Compose v2.40 실기동·PoE1/PoE2 추천 대기열·세션 500개 보존·Undo·`feedback_admin`·`429` IP 격리 최종 검증 완료)
 - [ ] **씬(Sin) 하이브리드 LLM 에이전트 연결 (보류 — 기반 완성 후 착수)**

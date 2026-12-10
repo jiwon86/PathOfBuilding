@@ -340,6 +340,25 @@ def test_gem_icons_exclude_granted_effects_and_non_gem_art(tmp_path: Path) -> No
     )
 
 
+def test_socketable_icons_use_published_names_and_leave_missing_art_empty(
+    tmp_path: Path,
+) -> None:
+    source = _Source()
+    art = "Art/2DItems/Currency/Expedition2/GameWarpRuneUniqueFragment"
+    source.bases["expedition-rune"] = _row("Legacy of Mjölner", art + ".dds")
+    assets = ItemAssets(tmp_path, fetch_bytes=source.fetch)
+    for name in (None, "", "None", " NONE "):
+        assert assets.rune_icon_url("poe2", name) is None
+    assert assets.rune_icon_url("poe1", "Legacy of Mjolner") is None
+    assert source.calls == []
+    assert (
+        assets.rune_icon_url("poe2", " Legacy of Mjolner ")
+        == f"/api/item-assets/poe2/image/{art}.webp"
+    )
+    assert assets.rune_icon_url("poe2", "Unpublished Rune") is None
+    assert assets.rune_icon_url("poe2", "Leather Belt") is None
+
+
 def test_cold_unavailable_catalogues_retry_on_a_bounded_schedule(
     tmp_path: Path,
 ) -> None:

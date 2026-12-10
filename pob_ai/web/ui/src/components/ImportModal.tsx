@@ -4,6 +4,7 @@ import React, { useRef, useState } from "react";
 import { FileUp, Link2, Sparkles, Upload } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
+import { extractShareCodeFromHash } from "../sessionStorage";
 import type { BuildState, GameId, GameSelection } from "../types";
 
 interface Props {
@@ -65,19 +66,24 @@ export const ImportPanel: React.FC<Props> = ({
             t("PoB 공유코드 또는 XML을 붙여넣으세요.", "Paste a PoB share code or XML."),
           );
         }
-        const isXml = trimmed.startsWith("<");
+        const hashCode = extractShareCodeFromHash(trimmed);
+        const isXml = !hashCode && trimmed.startsWith("<");
         const state = await api.importBuild({
-          ...(isXml ? { xml: trimmed } : { code: trimmed }),
+          ...(hashCode ? { code: hashCode } : isXml ? { xml: trimmed } : { code: trimmed }),
           game,
           name: buildName.trim() || undefined,
         });
         onLoaded(state, autoRecommend);
       } else if (mode === "url") {
-        if (!urlText.trim()) {
-          throw new Error(t("pobb.in URL을 입력하세요.", "Enter a pobb.in URL."));
+        const trimmedUrl = urlText.trim();
+        if (!trimmedUrl) {
+          throw new Error(
+            t("pobb.in URL 또는 웹 공유 링크를 입력하세요.", "Enter a pobb.in or share URL."),
+          );
         }
+        const hashCode = extractShareCodeFromHash(trimmedUrl);
         const state = await api.importBuild({
-          url: urlText.trim(),
+          ...(hashCode ? { code: hashCode } : { url: trimmedUrl }),
           game,
           name: buildName.trim() || undefined,
         });

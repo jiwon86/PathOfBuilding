@@ -16,6 +16,7 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
+import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
 import type { GameId, GameKeywordsPack, KeywordEntry } from "../types";
 
 interface AnchorRect {
@@ -323,6 +324,7 @@ const KeywordPopupCard: React.FC<{
   onCloseFrom: (depth: number) => void;
 }> = ({ item, depth, entry, index, activeChildId, onOpenChild, onCloseFrom }) => {
   const { isKo } = useI18n();
+  const compact = useCompactWorkspace();
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{
     left: number;
@@ -346,7 +348,7 @@ const KeywordPopupCard: React.FC<{
 
   useLayoutEffect(() => {
     const el = cardRef.current;
-    if (!el) return;
+    if (!el || compact) return;
     const w = el.offsetWidth || POPUP_WIDTH;
     const h = el.offsetHeight || 180;
     const vw = window.innerWidth;
@@ -389,7 +391,7 @@ const KeywordPopupCard: React.FC<{
     top = Math.max(VIEWPORT_PAD, top);
 
     setPos({ left, top, visible: true, side });
-  }, [item.anchorRect, item.id, item.preferredSide, depth, rawDef]);
+  }, [item.anchorRect, item.id, item.preferredSide, depth, rawDef, compact]);
 
   const paragraphs = useMemo(
     () =>
@@ -455,14 +457,15 @@ const KeywordPopupCard: React.FC<{
   };
 
   return (
+    <TabDetailSurface compact={compact} label={title} onClose={() => onCloseFrom(depth)}>
     <div
       ref={cardRef}
       className={`poe-kw-card ${depth > 0 ? "is-nested" : ""}`}
       data-kw-card-id={entry.id}
       data-kw-depth={depth}
-      role="dialog"
-      aria-label={title}
-      style={{
+      role={compact ? undefined : "dialog"}
+      aria-label={compact ? undefined : title}
+      style={compact ? undefined : {
         left: pos.left,
         top: pos.top,
         zIndex: 9500 + depth * 5,
@@ -504,7 +507,7 @@ const KeywordPopupCard: React.FC<{
         ))}
       </div>
 
-      {depth === 0 && (
+      {!compact && depth === 0 && (
         <div className="poe-kw-foot">
           {isKo
             ? "밑줄 용어를 클릭해 연속 조회 · Esc 또는 바깥 클릭으로 닫기"
@@ -512,10 +515,12 @@ const KeywordPopupCard: React.FC<{
         </div>
       )}
     </div>
+    </TabDetailSurface>
   );
 };
 
 export const PoeKeywordProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const compact = useCompactWorkspace();
   const [pack, setPack] = useState<GameKeywordsPack | null>(null);
   const [stack, setStack] = useState<PopupStackItem[]>([]);
   const fetchedRef = useRef<Set<GameId>>(new Set());
@@ -588,7 +593,7 @@ export const PoeKeywordProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   // Esc 키(캡처 단계로 상위 드로어보다 먼저 처리) 및 바깥 클릭 시 팝업 닫기
   useEffect(() => {
-    if (!hasOpenPopups) return;
+    if (!hasOpenPopups || compact) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -608,12 +613,12 @@ export const PoeKeywordProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     };
 
     window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
     };
-  }, [hasOpenPopups]);
+  }, [hasOpenPopups, compact]);
 
   const activeIds = useMemo(() => new Set(stack.map((item) => item.id)), [stack]);
 

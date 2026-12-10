@@ -60,7 +60,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # LuaJIT raises every Lua error as a Windows structured exception and catches it itself. Python's
     # fault handler (inherited through PYTHONFAULTHANDLER or -X dev) would report each one as fatal.
-    faulthandler.disable()
+    if sys.platform == "win32":
+        faulthandler.disable()
     protocol = _claim_protocol_stream()
     host = EngineHost(arguments.repo_root)
     try:

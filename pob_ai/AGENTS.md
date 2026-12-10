@@ -95,9 +95,9 @@ temporary unpinned flasks. The exported build keeps the caller's combat configur
 
 ## Commands
 
-Run from the repository root (Windows only; the engine DLL is a Windows build). The engine and the
-search need only the standard library; the agent layer and the tools below are in
-`pob_ai/requirements.txt`.
+Run from the repository root on Windows or Linux. See [Native worker prerequisites](engine/AGENTS.md#native-worker-prerequisites)
+for the required Linux libraries. The engine and the search use the Python standard library.
+The agent layer and the tools below are in `pob_ai/requirements.txt`.
 
 ```
 python -m pytest pob_ai/tests -q

@@ -2,7 +2,7 @@
 
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { BRAND_NAME, BRAND_STAGE } from "./brand";
-import { Globe } from "lucide-react";
+import { PoeAstrolabeLangIcon } from "./components/PoeIcons";
 
 export type Lang = "ko" | "en";
 
@@ -67,7 +67,7 @@ export const LangToggle: React.FC = () => {
   const { lang, setLang } = useI18n();
   return (
     <div className="lang-toggle" role="group" aria-label="Language switcher (ENG / KOR)">
-      <Globe size={12} className="lang-toggle-icon" aria-hidden="true" />
+      <PoeAstrolabeLangIcon size={13} className="lang-toggle-icon" />
       <button
         type="button"
         className={`lang-btn ${lang === "en" ? "active" : ""}`}

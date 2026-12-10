@@ -1,0 +1,897 @@
+// POB AGENT 운영자 전용 실시간 관리자 대시보드 (/admin)
+// 방문자 추이(UV/PV) · 동시접속 · 게임/모바일 비율 · 엔진/메모리 상태 · 버그 제보/건의 관리
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  Eye,
+  Loader2,
+  Lock,
+  LogOut,
+  MessageSquare,
+  RefreshCw,
+  Server,
+  Smartphone,
+  Users,
+} from "lucide-react";
+import { ApiError, api, formatApiError } from "../api";
+import { BRAND_NAME, BRAND_STAGE } from "../brand";
+import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
+import type {
+  AdminAuthStatus,
+  AdminFeedbackDetail,
+  AdminFeedbackRow,
+  AdminFeedbackStatus,
+  AdminOverview,
+  AdminTrafficPoint,
+} from "../types";
+import { PoeBrandEmblem } from "./PoeIcons";
+import "../admin.css";
+
+interface Props {
+  onExitAdmin: () => void;
+}
+
+const FEATURE_LABELS: Record<string, string> = {
+  import: "빌드 가져오기 (코드·URL·XML)",
+  new: "빈 빌드 시작",
+  recommend: "빌드 추천 실행",
+  sin_ask: "씬(Sin) 조언 질문",
+  share_restore: "공유 링크 복원 (#pob=)",
+  feedback: "버그 제보 · 건의 접수",
+};
+
+function fmtNum(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return "-";
+  return Math.round(v).toLocaleString();
+}
+
+function toEpochMs(ts: number): number {
+  return ts < 1_000_000_000_000 ? ts * 1000 : ts;
+}
+
+function fmtUptime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "-";
+  const d = Math.floor(sec / 86400);
+  const h = Math.floor((sec % 86400) / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}일 ${h}시간 ${m}분`;
+  if (h > 0) return `${h}시간 ${m}분`;
+  return `${m}분`;
+}
+
+// 외부 라이브러리 없이 깔끔하게 그리는 반응형 SVG 트래픽 막대 차트
+const TrafficSvgChart: React.FC<{
+  points: AdminTrafficPoint[];
+  mode: "hourly" | "daily";
+}> = ({ points, mode }) => {
+  const [activeIdx, setActiveIdx] = useState<number | null>(null);
+
+  if (!points.length) {
+    return (
+      <div className="admin-empty-box">
+        아직 수집된 트래픽 데이터가 없습니다.
+      </div>
+    );
+  }
+
+  const maxPv = Math.max(1, ...points.map((p) => Math.max(p.pv, p.uv)));
+  const W = 680;
+  const H = 190;
+  const padL = 36;
+  const padR = 12;
+  const padT = 16;
+  const padB = 30;
+  const innerW = W - padL - padR;
+  const innerH = H - padT - padB;
+  const step = innerW / points.length;
+  const barW = Math.max(4, Math.min(22, step * 0.64));
+
+  const labelFor = (p: AdminTrafficPoint) => {
+    const raw = mode === "hourly" ? p.hour ?? "" : p.date ?? "";
+    if (mode === "hourly") {
+      // YYYY-MM-DD HH -> HH시
+      const m = raw.match(/(\d{2})(?::00)?$/);
+      return m ? `${m[1]}h` : raw.slice(-5);
+    }
+    return raw.slice(5); // MM-DD
+  };
+
+  const selected = activeIdx !== null ? points[activeIdx] : points[points.length - 1];
+
+  return (
+    <div className="admin-chart-wrap">
+      {selected && (
+        <div className="admin-chart-readout">
+          <span className="admin-chart-ts">{selected.hour ?? selected.date}</span>
+          <span className="tone-gold">UV {fmtNum(selected.uv)}</span>
+          <span className="tone-info">PV {fmtNum(selected.pv)}</span>
+          <span className="tone-good">추천 {fmtNum(selected.recommends)}</span>
+          <span className="tone-muted">임포트 {fmtNum(selected.imports)}</span>
+        </div>
+      )}
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="admin-chart-svg"
+        role="img"
+        aria-label={mode === "hourly" ? "최근 24시간 방문자 차트" : "최근 14일 방문자 차트"}
+      >
+        {[0, 0.5, 1].map((ratio) => {
+          const y = padT + innerH * (1 - ratio);
+          const val = Math.round(maxPv * ratio);
+          return (
+            <g key={ratio}>
+              <line
+                x1={padL}
+                x2={W - padR}
+                y1={y}
+                y2={y}
+                stroke="rgba(200, 165, 103, 0.14)"
+                strokeDasharray={ratio === 0 ? undefined : "3 3"}
+              />
+              <text
+                x={padL - 6}
+                y={y + 4}
+                textAnchor="end"
+                fontSize="10"
+                fill="rgba(180, 174, 162, 0.72)"
+              >
+                {val}
+              </text>
+            </g>
+          );
+        })}
+
+        {points.map((pt, idx) => {
+          const cx = padL + idx * step + step / 2;
+          const pvH = Math.max(pt.pv > 0 ? 2 : 0, (pt.pv / maxPv) * innerH);
+          const uvH = Math.max(pt.uv > 0 ? 2 : 0, (pt.uv / maxPv) * innerH);
+          const isAct = activeIdx === idx;
+          const showTick =
+            points.length <= 14 || idx % 3 === 0 || idx === points.length - 1;
+          return (
+            <g
+              key={`${pt.hour ?? pt.date}-${idx}`}
+              className="admin-chart-col"
+              onMouseEnter={() => setActiveIdx(idx)}
+              onClick={() => setActiveIdx(idx)}
+            >
+              <rect
+                x={cx - step / 2}
+                y={padT}
+                width={step}
+                height={innerH}
+                fill={isAct ? "rgba(200, 165, 103, 0.08)" : "transparent"}
+              />
+              {/* PV 배경 막대 */}
+              <rect
+                x={cx - barW / 2}
+                y={padT + innerH - pvH}
+                width={barW}
+                height={pvH}
+                rx={2}
+                fill="rgba(96, 165, 250, 0.36)"
+              />
+              {/* UV 전경 막대 */}
+              <rect
+                x={cx - barW / 2}
+                y={padT + innerH - uvH}
+                width={barW}
+                height={uvH}
+                rx={2}
+                fill="#c8a567"
+              />
+              {showTick && (
+                <text
+                  x={cx}
+                  y={H - 9}
+                  textAnchor="middle"
+                  fontSize="9.5"
+                  fill="rgba(180, 174, 162, 0.78)"
+                >
+                  {labelFor(pt)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      <div className="admin-chart-legend">
+        <span>
+          <i className="swatch is-uv" /> 순 방문자 (UV)
+        </span>
+        <span>
+          <i className="swatch is-pv" /> 페이지뷰 (PV)
+        </span>
+      </div>
+    </div>
+  );
+};
+
+export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
+  const [auth, setAuth] = useState<AdminAuthStatus | null>(null);
+  const [tokenInput, setTokenInput] = useState("");
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginErr, setLoginErr] = useState<string | null>(null);
+
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [feedbackRows, setFeedbackRows] = useState<AdminFeedbackRow[]>([]);
+  const [statusFilter, setStatusFilter] = useState<"all" | AdminFeedbackStatus>("open");
+  const [kindFilter, setKindFilter] = useState<"all" | "bug" | "suggestion">("all");
+  const [selectedFeedback, setSelectedFeedback] = useState<AdminFeedbackDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const [chartMode, setChartMode] = useState<"hourly" | "daily">("hourly");
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [loadingData, setLoadingData] = useState(false);
+  const [dataErr, setDataErr] = useState<string | null>(null);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
+
+  const checkAuth = useCallback(async () => {
+    try {
+      const status = await api.adminMe();
+      setAuth(status);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        setAuth({ authenticated: false, configured: false });
+        return;
+      }
+      setAuth({ authenticated: false, configured: false });
+      setLoginErr(formatApiError(err, true));
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAuth();
+  }, [checkAuth]);
+
+  const loadDashboard = useCallback(
+    async (silent = false) => {
+      if (!auth?.authenticated) return;
+      if (!silent) setLoadingData(true);
+      setDataErr(null);
+      try {
+        const [ov, fb] = await Promise.all([
+          api.adminOverview(),
+          api.adminFeedbackList({
+            status: statusFilter,
+            kind: kindFilter,
+            limit: 60,
+          }),
+        ]);
+        setOverview(ov);
+        setFeedbackRows(fb.items);
+        setLastRefreshedAt(Date.now());
+      } catch (err) {
+        const msg = formatApiError(err, true);
+        setDataErr(msg);
+        if (msg.includes("401") || msg.includes("인증")) {
+          setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+        }
+      } finally {
+        if (!silent) setLoadingData(false);
+      }
+    },
+    [auth?.authenticated, statusFilter, kindFilter],
+  );
+
+  useEffect(() => {
+    if (auth?.authenticated) {
+      void loadDashboard(false);
+    }
+  }, [auth?.authenticated, loadDashboard]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || !autoRefresh) return;
+    const timer = window.setInterval(() => {
+      void loadDashboard(true);
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [auth?.authenticated, autoRefresh, loadDashboard]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = tokenInput.trim();
+    if (!trimmed) {
+      setLoginErr("관리자 토큰(POB_ADMIN_TOKEN)을 입력해 주세요.");
+      return;
+    }
+    setLoginBusy(true);
+    setLoginErr(null);
+    try {
+      const next = await api.adminLogin(trimmed);
+      setTokenInput("");
+      setAuth(next);
+    } catch (err) {
+      setLoginErr(formatApiError(err, true));
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.adminLogout();
+    } finally {
+      setOverview(null);
+      setFeedbackRows([]);
+      setSelectedFeedback(null);
+      setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    }
+  };
+
+  const handleOpenFeedback = async (id: string) => {
+    setLoadingDetail(true);
+    setCopiedCode(false);
+    try {
+      const detail = await api.adminFeedbackDetail(id);
+      setSelectedFeedback(detail);
+    } catch (err) {
+      setDataErr(formatApiError(err, true));
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
+
+  const handleToggleFeedbackStatus = async (row: AdminFeedbackRow) => {
+    const nextStatus: AdminFeedbackStatus = row.status === "open" ? "resolved" : "open";
+    setUpdatingStatusId(row.id);
+    try {
+      await api.adminFeedbackUpdateStatus(row.id, nextStatus);
+      setFeedbackRows((prev) =>
+        prev
+          .map((item) => (item.id === row.id ? { ...item, status: nextStatus } : item))
+          .filter((item) => statusFilter === "all" || item.status === statusFilter),
+      );
+      setSelectedFeedback((prev) =>
+        prev && prev.id === row.id ? { ...prev, status: nextStatus } : prev,
+      );
+      void loadDashboard(true);
+    } catch (err) {
+      setDataErr(formatApiError(err, true));
+    } finally {
+      setUpdatingStatusId(null);
+    }
+  };
+
+  const gameRatio = useMemo(() => {
+    const p1 = overview?.summary.poe1Events ?? 0;
+    const p2 = overview?.summary.poe2Events ?? 0;
+    const total = p1 + p2;
+    if (total <= 0) return { poe1Pct: 0, poe2Pct: 0, total: 0 };
+    const poe2Pct = Math.round((p2 / total) * 100);
+    return { poe1Pct: 100 - poe2Pct, poe2Pct, total };
+  }, [overview]);
+
+  const maxFeature24h = useMemo(
+    () => Math.max(1, ...(overview?.features ?? []).map((f) => f.count24h)),
+    [overview],
+  );
+
+  // ── 초기 인증 상태 확인 중 ─────────────────────────────────────────────
+  if (!auth) {
+    return (
+      <div className="admin-shell admin-center">
+        <div className="admin-auth-card">
+          <Loader2 size={24} className="spin" color="var(--gold)" />
+          <span>관리자 세션 확인 중...</span>
+        </div>
+      </div>
+    );
+  }
+
+  // ── 미인증 / 미구성 로그인 게이트 ──────────────────────────────────────
+  if (!auth.authenticated) {
+    return (
+      <div className="admin-shell admin-center">
+        <div className="admin-auth-card">
+          <div className="admin-auth-brand">
+            <PoeBrandEmblem size={22} />
+            <strong>{BRAND_NAME}</strong>
+            <span className="brand-beta-badge is-compact">{BRAND_STAGE}</span>
+            <span className="admin-badge">OPS ADMIN</span>
+          </div>
+
+          {!auth.configured ? (
+            <div className="admin-locked-box">
+              <Lock size={20} color="#f87171" />
+              <div>
+                <strong>관리자 페이지가 잠겨 있습니다</strong>
+                <p>
+                  서버 환경변수 <code>POB_ADMIN_TOKEN</code>이 설정되어 있지 않아 보안 정책상
+                  관리자 API가 비활성화되었습니다.
+                </p>
+              </div>
+            </div>
+          ) : (
+            <form className="admin-login-form" onSubmit={handleLogin}>
+              <label className="admin-field-label">
+                <span>운영자 토큰 (POB_ADMIN_TOKEN)</span>
+                <input
+                  type="password"
+                  className="input-field"
+                  value={tokenInput}
+                  autoComplete="current-password"
+                  placeholder="서버 .env에 설정된 운영자 토큰 입력"
+                  disabled={loginBusy}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                />
+              </label>
+              {loginErr && <div className="admin-err-inline">{loginErr}</div>}
+              <button
+                type="submit"
+                className="btn btn-gold"
+                disabled={loginBusy}
+                style={{ width: "100%", justifyContent: "center", minHeight: 42 }}
+              >
+                {loginBusy ? <Loader2 size={15} className="spin" /> : <Lock size={15} />}
+                <span>관리자 로그인</span>
+              </button>
+            </form>
+          )}
+
+          <button type="button" className="btn btn-sm" onClick={onExitAdmin}>
+            <ArrowLeft size={14} />
+            <span>POB AGENT 메인으로 돌아가기</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // ── 인증 완료: 실시간 운영 대시보드 ───────────────────────────────────
+  const rt = overview?.realtime;
+  const sm = overview?.summary;
+  const fc = overview?.feedbackCounts;
+  const mobilePct = Math.max(0, Math.min(100, Math.round(sm?.mobileRatioPct ?? 0)));
+
+  return (
+    <div className="admin-shell">
+      <header className="admin-header">
+        <div className="admin-header-left">
+          <PoeBrandEmblem size={18} />
+          <strong>{BRAND_NAME}</strong>
+          <span className="admin-badge">OPS ADMIN</span>
+          {lastRefreshedAt && (
+            <span className="admin-updated-at">
+              갱신: {new Date(lastRefreshedAt).toLocaleTimeString()}
+            </span>
+          )}
+        </div>
+        <div className="admin-header-actions">
+          <label className="admin-auto-toggle">
+            <input
+              type="checkbox"
+              checked={autoRefresh}
+              onChange={(e) => setAutoRefresh(e.target.checked)}
+            />
+            <span>30초 자동갱신</span>
+          </label>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={loadingData}
+            onClick={() => void loadDashboard(false)}
+          >
+            <RefreshCw size={13} className={loadingData ? "spin" : undefined} />
+            <span>새로고침</span>
+          </button>
+          <button type="button" className="btn btn-sm" onClick={onExitAdmin}>
+            <ArrowLeft size={13} />
+            <span>서비스</span>
+          </button>
+          <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleLogout()}>
+            <LogOut size={13} />
+            <span>로그아웃</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="admin-main">
+        {dataErr && (
+          <div className="admin-err-banner">
+            <AlertTriangle size={15} />
+            <span>{dataErr}</span>
+          </div>
+        )}
+
+        {/* 1. 핵심 실시간 KPI 6카드 */}
+        <section className="admin-kpi-grid">
+          <div className="admin-kpi-card is-accent">
+            <div className="admin-kpi-head">
+              <span>현재 활성 접속 (5분)</span>
+              <Activity size={15} />
+            </div>
+            <strong className="admin-kpi-val gold">{fmtNum(rt?.activeVisitors5m)}</strong>
+            <span className="admin-kpi-sub">일일 솔트 해시 UV 기준</span>
+          </div>
+
+          <div className="admin-kpi-card">
+            <div className="admin-kpi-head">
+              <span>오늘 방문자 (UV / PV)</span>
+              <Users size={15} />
+            </div>
+            <strong className="admin-kpi-val">
+              {fmtNum(sm?.todayUv)} <small>/ {fmtNum(sm?.todayPv)}</small>
+            </strong>
+            <span className="admin-kpi-sub">UTC 오늘 누적 기준</span>
+          </div>
+
+          <div className="admin-kpi-card">
+            <div className="admin-kpi-head">
+              <span>최근 24시간 · 7일 UV</span>
+              <Eye size={15} />
+            </div>
+            <strong className="admin-kpi-val">
+              {fmtNum(sm?.uv24h)} <small>· 7일 {fmtNum(sm?.uv7d)}</small>
+            </strong>
+            <span className="admin-kpi-sub">
+              24h PV {fmtNum(sm?.pv24h)} · 7일 PV {fmtNum(sm?.pv7d)}
+            </span>
+          </div>
+
+          <div className="admin-kpi-card">
+            <div className="admin-kpi-head">
+              <span>모바일 vs 데스크톱 (24h)</span>
+              <Smartphone size={15} />
+            </div>
+            <strong className="admin-kpi-val">
+              모바일 {mobilePct}% <small>· PC {100 - mobilePct}%</small>
+            </strong>
+            <div className="admin-ratio-bar">
+              <div className="bar-a" style={{ width: `${mobilePct}%` }} />
+            </div>
+          </div>
+
+          <div className="admin-kpi-card">
+            <div className="admin-kpi-head">
+              <span>PoE 2 vs PoE 1 비중 (24h)</span>
+              <Cpu size={15} />
+            </div>
+            <strong className="admin-kpi-val">
+              PoE2 {gameRatio.poe2Pct}% <small>· PoE1 {gameRatio.poe1Pct}%</small>
+            </strong>
+            <div className="admin-ratio-bar">
+              <div className="bar-poe2" style={{ width: `${gameRatio.poe2Pct}%` }} />
+            </div>
+          </div>
+
+          <div
+            className={`admin-kpi-card ${(sm?.errors5xx_24h ?? 0) > 0 || (sm?.rateLimit429_24h ?? 0) > 20 ? "is-warn" : ""}`}
+          >
+            <div className="admin-kpi-head">
+              <span>429 제한 · 5xx 오류 (24h)</span>
+              <AlertTriangle size={15} />
+            </div>
+            <strong className="admin-kpi-val">
+              <span className={(sm?.rateLimit429_24h ?? 0) > 0 ? "tone-warn" : ""}>
+                {fmtNum(sm?.rateLimit429_24h)}
+              </span>{" "}
+              <small>
+                /{" "}
+                <span className={(sm?.errors5xx_24h ?? 0) > 0 ? "tone-err" : ""}>
+                  {fmtNum(sm?.errors5xx_24h)} 5xx
+                </span>
+              </small>
+            </strong>
+            <span className="admin-kpi-sub">미처리 제보 {fmtNum(fc?.open)}건</span>
+          </div>
+        </section>
+
+        {/* 2. 서버 · 엔진 실시간 헬스 스트립 */}
+        <section className="admin-panel admin-health-bar">
+          <div className="admin-health-item">
+            <Server size={14} color="var(--gold)" />
+            <span>엔진</span>
+            <strong className={rt?.games.poe1 ? "tone-good" : "tone-err"}>
+              PoE1 {rt?.games.poe1 ? "ON" : "OFF"}
+            </strong>
+            <strong className={rt?.games.poe2 ? "tone-good" : "tone-err"}>
+              PoE2 {rt?.games.poe2 ? "ON" : "OFF"}
+            </strong>
+          </div>
+          <div className="admin-health-item">
+            <span>활성 워커</span>
+            <strong>
+              {fmtNum(rt?.liveEngines)} / {fmtNum(rt?.maxLiveEngines)}
+            </strong>
+          </div>
+          <div className="admin-health-item">
+            <span>영속 세션</span>
+            <strong>{fmtNum(rt?.persistedSessions)}</strong>
+          </div>
+          <div className="admin-health-item">
+            <span>추천 큐</span>
+            <strong>
+              실행 {fmtNum(rt?.recommendRunning)} · 대기 {fmtNum(rt?.recommendQueued)}
+            </strong>
+          </div>
+          <div className="admin-health-item">
+            <span>RSS 메모리</span>
+            <strong>{rt?.memoryRssMb != null ? `${Math.round(rt.memoryRssMb)} MB` : "-"}</strong>
+          </div>
+          <div className="admin-health-item">
+            <span>업타임</span>
+            <strong>{rt ? fmtUptime(rt.uptimeSec) : "-"}</strong>
+          </div>
+          {rt?.poe2Revision && (
+            <div className="admin-health-item">
+              <span>PoE2 SHA</span>
+              <code>{rt.poe2Revision.slice(0, 10)}</code>
+            </div>
+          )}
+        </section>
+
+        {/* 3. 트래픽 추이 차트 + 기능별 사용량 */}
+        <section className="admin-grid-2">
+          <div className="admin-panel">
+            <div className="admin-panel-head">
+              <h3>방문자 · 페이지뷰 추이</h3>
+              <div className="admin-seg">
+                <button
+                  type="button"
+                  className={chartMode === "hourly" ? "active" : ""}
+                  onClick={() => setChartMode("hourly")}
+                >
+                  24시간 (시간별)
+                </button>
+                <button
+                  type="button"
+                  className={chartMode === "daily" ? "active" : ""}
+                  onClick={() => setChartMode("daily")}
+                >
+                  14일 (일별)
+                </button>
+              </div>
+            </div>
+            <TrafficSvgChart
+              points={chartMode === "hourly" ? overview?.hourly ?? [] : overview?.daily ?? []}
+              mode={chartMode}
+            />
+          </div>
+
+          <div className="admin-panel">
+            <div className="admin-panel-head">
+              <h3>기능별 사용량 (24h / 7d)</h3>
+            </div>
+            <div className="admin-feature-list">
+              {(overview?.features ?? []).length === 0 ? (
+                <div className="admin-empty-box">아직 기록된 기능 이벤트가 없습니다.</div>
+              ) : (
+                (overview?.features ?? []).map((f) => {
+                  const pct = Math.round((f.count24h / maxFeature24h) * 100);
+                  return (
+                    <div key={f.name} className="admin-feature-row">
+                      <div className="admin-feature-meta">
+                        <span>{FEATURE_LABELS[f.name] ?? f.name}</span>
+                        <strong>
+                          {fmtNum(f.count24h)} <small>/ 7일 {fmtNum(f.count7d)}</small>
+                        </strong>
+                      </div>
+                      <div className="admin-feature-track">
+                        <div className="admin-feature-fill" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* 4. 버그 제보 & 기능 건의 통합 관리 */}
+        <section className="admin-panel">
+          <div className="admin-panel-head">
+            <div className="admin-fb-title">
+              <MessageSquare size={15} color="var(--gold)" />
+              <h3>버그 제보 · 기능 건의 ({fmtNum(fc?.total)}건)</h3>
+              <span className="admin-pill tone-err">미처리 버그 {fmtNum(fc?.bugsOpen)}</span>
+              <span className="admin-pill tone-gold">미처리 건의 {fmtNum(fc?.suggestionsOpen)}</span>
+            </div>
+            <div className="admin-fb-filters">
+              <div className="admin-seg">
+                {(["open", "resolved", "all"] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className={statusFilter === s ? "active" : ""}
+                    onClick={() => setStatusFilter(s)}
+                  >
+                    {s === "open" ? "미처리" : s === "resolved" ? "처리 완료" : "전체"}
+                  </button>
+                ))}
+              </div>
+              <div className="admin-seg">
+                {(["all", "bug", "suggestion"] as const).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={kindFilter === k ? "active" : ""}
+                    onClick={() => setKindFilter(k)}
+                  >
+                    {k === "all" ? "전체 유형" : k === "bug" ? "버그" : "건의"}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="admin-fb-split">
+            <div className="admin-fb-list">
+              {feedbackRows.length === 0 ? (
+                <div className="admin-empty-box">조건에 맞는 제보/건의가 없습니다.</div>
+              ) : (
+                feedbackRows.map((row) => {
+                  const isSel = selectedFeedback?.id === row.id;
+                  return (
+                    <div
+                      key={row.id}
+                      className={`admin-fb-row ${isSel ? "is-selected" : ""} is-${row.status}`}
+                      onClick={() => void handleOpenFeedback(row.id)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          void handleOpenFeedback(row.id);
+                        }
+                      }}
+                    >
+                      <div className="admin-fb-row-top">
+                        <span className={`admin-pill ${row.kind === "bug" ? "tone-err" : "tone-gold"}`}>
+                          {row.kind === "bug" ? "버그" : "건의"}
+                        </span>
+                        <span className={`admin-pill ${row.status === "resolved" ? "tone-good" : "tone-muted"}`}>
+                          {row.status === "resolved" ? "완료" : "미처리"}
+                        </span>
+                        {row.game && <span className="admin-pill">{row.game.toUpperCase()}</span>}
+                        <span className="admin-fb-time">
+                          {formatRelativeTime(toEpochMs(row.createdAt), true)}
+                        </span>
+                      </div>
+                      <strong className="admin-fb-row-title">{row.title}</strong>
+                      <div className="admin-fb-row-foot">
+                        <code>{row.id}</code>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={updatingStatusId === row.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleFeedbackStatus(row);
+                          }}
+                        >
+                          <CheckCircle2 size={12} />
+                          <span>{row.status === "open" ? "완료 처리" : "다시 열기"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="admin-fb-detail">
+              {loadingDetail ? (
+                <div className="admin-empty-box">
+                  <Loader2 size={18} className="spin" /> 불러오는 중...
+                </div>
+              ) : !selectedFeedback ? (
+                <div className="admin-empty-box">
+                  좌측 목록에서 제보 항목을 선택하면 상세 본문과 첨부된 PoB 공유코드를 확인할 수
+                  있습니다.
+                </div>
+              ) : (
+                <div className="admin-fb-detail-card">
+                  <div className="admin-fb-detail-head">
+                    <div>
+                      <div className="admin-fb-row-top">
+                        <span
+                          className={`admin-pill ${selectedFeedback.kind === "bug" ? "tone-err" : "tone-gold"}`}
+                        >
+                          {selectedFeedback.kind === "bug" ? "버그 제보" : "기능 건의"}
+                        </span>
+                        <code>{selectedFeedback.id}</code>
+                        <span className="admin-fb-time">
+                          {new Date(toEpochMs(selectedFeedback.createdAt)).toLocaleString()}
+                        </span>
+                      </div>
+                      <h4>{selectedFeedback.title}</h4>
+                    </div>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${selectedFeedback.status === "open" ? "btn-gold" : ""}`}
+                      disabled={updatingStatusId === selectedFeedback.id}
+                      onClick={() => void handleToggleFeedbackStatus(selectedFeedback)}
+                    >
+                      <CheckCircle2 size={13} />
+                      <span>
+                        {selectedFeedback.status === "open" ? "처리 완료로 변경" : "미처리로 되돌리기"}
+                      </span>
+                    </button>
+                  </div>
+
+                  <pre className="admin-fb-desc">{selectedFeedback.description}</pre>
+
+                  {selectedFeedback.contact && (
+                    <div className="admin-fb-meta-row">
+                      <span>연락처:</span>
+                      <strong>{selectedFeedback.contact}</strong>
+                    </div>
+                  )}
+
+                  {selectedFeedback.context && (
+                    <div className="admin-fb-context">
+                      <div className="admin-fb-context-grid">
+                        {selectedFeedback.context.game && (
+                          <span>게임: {selectedFeedback.context.game.toUpperCase()}</span>
+                        )}
+                        {selectedFeedback.context.className && (
+                          <span>
+                            직업: {selectedFeedback.context.className}
+                            {selectedFeedback.context.ascendancy
+                              ? ` / ${selectedFeedback.context.ascendancy}`
+                              : ""}
+                          </span>
+                        )}
+                        {selectedFeedback.context.activeTab && (
+                          <span>탭: {selectedFeedback.context.activeTab}</span>
+                        )}
+                        {selectedFeedback.context.viewport && (
+                          <span>화면: {selectedFeedback.context.viewport}</span>
+                        )}
+                        {selectedFeedback.context.urlPath && (
+                          <span>경로: {selectedFeedback.context.urlPath}</span>
+                        )}
+                      </div>
+
+                      {selectedFeedback.context.recentErrors &&
+                        selectedFeedback.context.recentErrors.length > 0 && (
+                          <div className="admin-fb-errors">
+                            <strong>최근 오류 로그</strong>
+                            {selectedFeedback.context.recentErrors.map((e, i) => (
+                              <code key={i}>{e}</code>
+                            ))}
+                          </div>
+                        )}
+
+                      {selectedFeedback.context.shareCode && (
+                        <div className="admin-fb-share">
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-gold"
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(
+                                selectedFeedback.context!.shareCode!,
+                              );
+                              if (ok) setCopiedCode(true);
+                            }}
+                          >
+                            {copiedCode ? <Check size={13} /> : <Copy size={13} />}
+                            <span>
+                              {copiedCode
+                                ? "첨부 PoB 공유코드 복사됨"
+                                : "첨부 PoB 공유코드 복사"}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+};

@@ -1,9 +1,10 @@
 // 풀블리드 패시브 트리 스튜디오 + 우측 슬라이드오버 빌드 어드바이저 드로어 & Diff HUD
 
 import React, { useRef, useState } from "react";
-import { Compass, Maximize2, Minimize2, X } from "lucide-react";
+import { Maximize2, Minimize2, X } from "lucide-react";
 import { BRAND_NAME } from "../brand";
 import { useI18n } from "../i18n";
+import { PoeAtlasOracleIcon } from "./PoeIcons";
 import type {
   BuildState,
   GameCatalogue,
@@ -52,6 +53,8 @@ interface Props {
     },
     thenAllocateNodeId?: number,
   ) => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 export const TreeCompareStudio: React.FC<Props> = ({
@@ -76,6 +79,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
   onToggleNode,
   onOpenItemSlot,
   onChangeCharacter,
+  onUndo,
+  onRedo,
 }) => {
   const { t } = useI18n();
   const [advisorWide, setAdvisorWide] = useState(false);
@@ -85,6 +90,10 @@ export const TreeCompareStudio: React.FC<Props> = ({
     onSelectDiffVariant(variant);
     if (advisorWide) {
       setAdvisorWide(false);
+    }
+    // 모바일에서는 풀스크린 추천 시트를 닫아 패시브 트리 겹쳐보기를 바로 확인
+    if (typeof window !== "undefined" && window.innerWidth <= 860) {
+      onChangeAdvisorOpen(false);
     }
     setFocusDiffSignal((s) => s + 1);
   };
@@ -138,6 +147,9 @@ export const TreeCompareStudio: React.FC<Props> = ({
           onToggleNode={onToggleNode}
           onOpenItemSlot={onOpenItemSlot}
           onChangeCharacter={onChangeCharacter}
+          history={state.history}
+          onUndo={onUndo}
+          onRedo={onRedo}
         />
 
         {/* 추천 결과 또는 씬 추천 오버레이가 있을 때 우측 상단 플로팅 겹쳐보기 컨트롤 + 색상 범례 */}
@@ -242,13 +254,13 @@ export const TreeCompareStudio: React.FC<Props> = ({
         <aside className={`advisor-drawer ${advisorWide ? "is-wide" : ""}`}>
           <div className="advisor-drawer-head">
             <div className="advisor-drawer-title">
-              <Compass size={14} color="var(--gold)" />
+              <PoeAtlasOracleIcon size={15} color="var(--gold)" />
               <span>{t(`${BRAND_NAME} · PoB 실측 추천`, `${BRAND_NAME} · PoB-Measured`)}</span>
             </div>
             <div className="advisor-drawer-actions topbar-icon-group">
               <button
                 type="button"
-                className="topbar-icon-btn"
+                className="topbar-icon-btn advisor-expand-desktop-only"
                 title={
                   advisorWide
                     ? t("트리와 함께 보기", "Side-by-side with tree")

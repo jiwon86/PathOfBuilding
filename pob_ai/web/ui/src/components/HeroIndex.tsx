@@ -1,8 +1,9 @@
 // PoE 다크 스톤 & 브론즈 미학의 메인 INDEX 검색 화면 ("Is Your Build Good?")
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
+  Clock,
   FileCode2,
   Link2,
   Loader2,
@@ -12,39 +13,96 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, formatApiError } from "../api";
 import { BRAND_NAME, BRAND_STAGE, BRAND_SUBTITLE } from "../brand";
+import { useGameI18n } from "../gameI18n";
 import { LangToggle, useI18n } from "../i18n";
-import type { BuildState, GameId } from "../types";
-import { PoeAstrolabeSvg } from "./PoeAstrolabeSvg";
+import {
+  extractShareCodeFromHash,
+  formatRelativeTime,
+  type RecentBuildEntry,
+} from "../sessionStorage";
+import type { BuildState, FeedbackKind, GameId } from "../types";
+import { PoeBrandEmblem, PoeFeedbackScrollIcon } from "./PoeIcons";
+
+// Three.js 3D 성운 패시브 트리 성좌 & 실시간 AI 탐색 광맥 배경
+// 로딩 중 또는 WebGL 비활성 환경에서도 구버전 와이어프레임 SVG 대신 일관된 다크 성운 배경을 유지한다.
+const PoeAstrolabeCanvas = lazy(() =>
+  import("./PoeAstrolabeCanvas").then((mod) => ({ default: mod.PoeAstrolabeCanvas })),
+);
+
+const AstrolabeNebulaBackdrop: React.FC = () => (
+  <div className="poe-astrolabe-backdrop" aria-hidden="true" />
+);
+
+// 네트워크 일시 단절 등으로 3D 청크 로드 실패 시 랜딩 페이지 전체 크래시 방지
+class AstrolabeErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return <AstrolabeNebulaBackdrop />;
+    }
+    return this.props.children;
+  }
+}
 
 interface Props {
   gamesAvailable: { poe1: boolean; poe2: boolean };
+  recentBuilds: RecentBuildEntry[];
   onLoaded: (state: BuildState, autoRecommend?: boolean) => void;
+  onResumeRecent: (entry: RecentBuildEntry) => Promise<void>;
+  onRemoveRecent: (sessionId: string) => void;
+  onOpenFeedback?: (kind?: FeedbackKind) => void;
 }
 
-type DetectedKind = "empty" | "url" | "xml" | "code";
-type LoadingMode = "recommend" | "open" | "blank-poe1" | "blank-poe2" | null;
+type DetectedKind = "empty" | "url" | "share-url" | "xml" | "code";
+type LoadingMode = "recommend" | "open" | "blank-poe1" | "blank-poe2" | "recent" | null;
 
 function detectInputKind(raw: string): DetectedKind {
   const trimmed = raw.trim();
   if (!trimmed) return "empty";
+  if (extractShareCodeFromHash(trimmed)) return "share-url";
   if (/^https?:\/\/(www\.)?pobb\.in\//i.test(trimmed)) return "url";
   if (trimmed.startsWith("<")) return "xml";
   return "code";
 }
 
-export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
+export const HeroIndex: React.FC<Props> = ({
+  gamesAvailable,
+  recentBuilds,
+  onLoaded,
+  onResumeRecent,
+  onRemoveRecent,
+  onOpenFeedback,
+}) => {
   const { isKo, t } = useI18n();
+  const { translateClass } = useGameI18n();
   const [query, setQuery] = useState("");
+  const [omniboxFocused, setOmniboxFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [loadingMode, setLoadingMode] = useState<LoadingMode>(null);
+  const [loadingRecentSid, setLoadingRecentSid] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const detected = useMemo(() => detectInputKind(query), [query]);
   const busy = loadingMode !== null;
+
+  // 데스크톱에서만 검색창 자동 포커스 (모바일 첫 진입 시 가상 키보드가 화면을 가리는 현상 방지)
+  useEffect(() => {
+    if (typeof window !== "undefined" && window.innerWidth > 860) {
+      inputRef.current?.focus();
+    }
+  }, []);
 
   const submitQuery = async (autoRecommend: boolean) => {
     const trimmed = query.trim();
@@ -62,18 +120,36 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
     setError(null);
     try {
       const kind = detectInputKind(trimmed);
+      const shareCode = kind === "share-url" ? extractShareCodeFromHash(trimmed) : null;
       const payload =
-        kind === "url"
-          ? { url: trimmed, game: "auto" as const }
-          : kind === "xml"
-            ? { xml: trimmed, game: "auto" as const }
-            : { code: trimmed, game: "auto" as const };
+        shareCode
+          ? { code: shareCode, game: "auto" as const }
+          : kind === "url"
+            ? { url: trimmed, game: "auto" as const }
+            : kind === "xml"
+              ? { xml: trimmed, game: "auto" as const }
+              : { code: trimmed, game: "auto" as const };
       const next = await api.importBuild(payload);
       onLoaded(next, autoRecommend);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, isKo));
     } finally {
       setLoadingMode(null);
+    }
+  };
+
+  const handleResumeRecentClick = async (entry: RecentBuildEntry) => {
+    if (busy) return;
+    setLoadingMode("recent");
+    setLoadingRecentSid(entry.sessionId);
+    setError(null);
+    try {
+      await onResumeRecent(entry);
+    } catch (err) {
+      setError(formatApiError(err, isKo));
+    } finally {
+      setLoadingMode(null);
+      setLoadingRecentSid(null);
     }
   };
 
@@ -84,7 +160,7 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
       const next = await api.importFile(file, "auto");
       onLoaded(next, autoRecommend);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, isKo));
     } finally {
       setLoadingMode(null);
     }
@@ -104,7 +180,7 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
       });
       onLoaded(next, false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, isKo));
     } finally {
       setLoadingMode(null);
     }
@@ -132,12 +208,22 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
         if (file) void submitFile(file, true);
       }}
     >
-      {/* PoE 아틀라스 지도 장치 · 패시브 별자리 회전 아스트롤라베 배경 */}
-      <PoeAstrolabeSvg />
+      {/* Three.js 3D 성운 패시브 성좌 · 실시간 AI 경로 탐색 광맥 배경 */}
+      <AstrolabeErrorBoundary>
+        <Suspense fallback={<AstrolabeNebulaBackdrop />}>
+          <PoeAstrolabeCanvas
+            detectedKind={detected}
+            isFocused={omniboxFocused}
+            isDragging={dragging}
+            isBusy={busy}
+          />
+        </Suspense>
+      </AstrolabeErrorBoundary>
 
       {/* 상단 미니멀 헤더 (우측 상단 ENG / KOR 토글 포함) */}
       <header className="index-nav">
         <div className="index-brand">
+          <PoeBrandEmblem size={18} className="index-brand-emblem" />
           <span className="index-brand-wordmark">{BRAND_NAME}</span>
           <span
             className="brand-beta-badge"
@@ -162,6 +248,19 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
             </span>
           </div>
           <span className="topbar-sep" aria-hidden="true" />
+          {onOpenFeedback && (
+            <div className="topbar-icon-group">
+              <button
+                type="button"
+                className="topbar-icon-btn"
+                onClick={() => onOpenFeedback("bug")}
+                aria-label={t("버그 제보 및 건의사항", "Bug Report & Suggestions")}
+                title={t("버그 제보 · 기능 건의", "Report a bug or suggest a feature")}
+              >
+                <PoeFeedbackScrollIcon size={15} />
+              </button>
+            </div>
+          )}
           <LangToggle />
         </div>
       </header>
@@ -196,7 +295,7 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
         <form className="omnibox-wrap" onSubmit={handleFormSubmit}>
           <div className={`omnibox ${busy ? "is-busy" : ""}`}>
             <div className="omnibox-icon" aria-hidden="true">
-              {detected === "url" ? (
+              {detected === "url" || detected === "share-url" ? (
                 <Link2 size={17} color="#8888ff" />
               ) : detected === "xml" ? (
                 <FileCode2 size={17} color="#c8a567" />
@@ -211,13 +310,14 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
               className="omnibox-input"
               value={query}
               disabled={busy}
-              autoFocus
               spellCheck={false}
               autoComplete="off"
               onChange={(e) => {
                 setQuery(e.target.value);
                 if (error) setError(null);
               }}
+              onFocus={() => setOmniboxFocused(true)}
+              onBlur={() => setOmniboxFocused(false)}
               placeholder={t(
                 "피오비 입력창 (PoB 공유코드 · pobb.in 링크 · XML — PoE1 OR PoE2 지원)",
                 "Paste PoB code, pobb.in URL, or XML (PoE1 OR PoE2 supported)",
@@ -229,12 +329,14 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
             />
 
             {detected !== "empty" && (
-              <span className={`omnibox-kind kind-${detected}`}>
-                {detected === "url"
-                  ? "pobb.in"
-                  : detected === "xml"
-                    ? "XML"
-                    : t("PoB 코드", "PoB Code")}
+              <span className={`omnibox-kind kind-${detected === "share-url" ? "url" : detected}`}>
+                {detected === "share-url"
+                  ? t("공유 링크", "Share URL")
+                  : detected === "url"
+                    ? "pobb.in"
+                    : detected === "xml"
+                      ? "XML"
+                      : t("PoB 코드", "PoB Code")}
               </span>
             )}
 
@@ -347,6 +449,80 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
           </div>
 
           {error && <div className="error-banner" style={{ marginTop: 12 }}>{error}</div>}
+
+          {/* 최근 작업한 빌드 1클릭 복원 스트립 */}
+          {recentBuilds.length > 0 && (
+            <section
+              className="index-recent-strip"
+              aria-label={t("최근 작업한 빌드", "Recent Builds")}
+            >
+              <div className="index-recent-head">
+                <span className="index-recent-title">
+                  <Clock size={12} />
+                  {t("최근 작업한 빌드", "Recent Builds")}
+                </span>
+                <span className="index-recent-hint">
+                  {t("클릭 시 이전 세션 또는 로컬 백업에서 바로 이어서 열립니다", "Click to resume session or restore from local backup")}
+                </span>
+              </div>
+              <div className="index-recent-grid">
+                {recentBuilds.map((entry) => {
+                  const isItemBusy = loadingRecentSid === entry.sessionId;
+                  const roleLabel =
+                    entry.ascendancy && entry.ascendancy !== "None"
+                      ? translateClass(entry.game, entry.ascendancy).text
+                      : entry.className
+                        ? translateClass(entry.game, entry.className).text
+                        : "";
+                  return (
+                    <div
+                      key={entry.sessionId}
+                      className={`index-recent-card ${isItemBusy ? "is-loading" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="index-recent-main"
+                        disabled={busy}
+                        onClick={() => void handleResumeRecentClick(entry)}
+                        title={t(
+                          `${entry.name} 이어서 열기`,
+                          `Resume ${entry.name}`,
+                        )}
+                      >
+                        <div className="index-recent-top">
+                          <span className={`game-badge ${entry.game}`}>
+                            {entry.game === "poe2" ? "PoE 2" : "PoE 1"}
+                          </span>
+                          <span className="index-recent-name">{entry.name}</span>
+                          {isItemBusy && <Loader2 size={12} className="spin" />}
+                        </div>
+                        <div className="index-recent-meta">
+                          <span>
+                            Lv.{entry.level}
+                            {roleLabel ? ` · ${roleLabel}` : ""}
+                          </span>
+                          <span>{formatRelativeTime(entry.updatedAt, isKo)}</span>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        className="index-recent-remove"
+                        disabled={busy}
+                        title={t("최근 목록에서 제거", "Remove from recent list")}
+                        aria-label={t("최근 목록에서 제거", "Remove from recent list")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onRemoveRecent(entry.sessionId);
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </form>
       </main>
 
@@ -357,6 +533,19 @@ export const HeroIndex: React.FC<Props> = ({ gamesAvailable, onLoaded }) => {
             "Powered by native Path of Building 1 & 2 calculation engines · Auto-detects Share Code / XML / pobb.in",
           )}
         </span>
+        {onOpenFeedback && (
+          <>
+            <span className="index-footer-dot" aria-hidden="true">·</span>
+            <button
+              type="button"
+              className="index-footer-feedback"
+              onClick={() => onOpenFeedback("bug")}
+            >
+              <PoeFeedbackScrollIcon size={13} />
+              <span>{t("버그 제보 · 건의", "Feedback & Bug Report")}</span>
+            </button>
+          </>
+        )}
       </footer>
 
       {dragging && (

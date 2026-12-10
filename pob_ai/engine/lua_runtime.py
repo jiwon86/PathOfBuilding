@@ -1,4 +1,4 @@
-"""Minimal in-process binding to the LuaJIT that ships with Path of Building.
+"""Minimal in-process binding to the worker's LuaJIT 5.1 library.
 
 Only the worker process uses this module. It covers exactly what the worker needs: run a chunk of Lua,
 hand Lua a table of strings, and call a global Lua function that maps one string to one string.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
+import sys
 from typing import Mapping
 
 _LUA_GLOBALSINDEX = -10002
@@ -21,8 +22,10 @@ class LuaError(RuntimeError):
 class LuaRuntime:
     """One Lua state inside the current process. Not thread-safe; use it from a single thread."""
 
-    def __init__(self, library_path: Path) -> None:
-        self._lib = ctypes.CDLL(str(library_path))
+    def __init__(self, library_path: str | Path) -> None:
+        # Linux Lua C modules resolve lua_* symbols from the embedding host.
+        mode = ctypes.RTLD_GLOBAL if sys.platform == "linux" else ctypes.DEFAULT_MODE
+        self._lib = ctypes.CDLL(str(library_path), mode=mode)
         self._declare_prototypes()
         self._state = self._lib.luaL_newstate()
         if not self._state:

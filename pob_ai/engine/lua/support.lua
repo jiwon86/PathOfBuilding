@@ -153,6 +153,30 @@ function support.requireBuild()
 	return build
 end
 
+--- What every item slot holds, to tell after a change which slots it emptied.
+function support.itemSelections()
+	local selected = { }
+	for name, slot in pairs(build.itemsTab.slots) do
+		selected[name] = slot.selItemId
+	end
+	return selected
+end
+
+--- The slots other than `except` that held an item before a change and no longer hold it: PoB takes
+--- out what no longer fits (ItemsTab:PopulateSlots, and PoB2's ValidateWeaponSlots when the passive
+--- tree stops granting a weapon keystone).
+function support.displacedSlots(before, except)
+	local displaced = support.array()
+	for name, previousId in pairs(before) do
+		local slot = build.itemsTab.slots[name]
+		if name ~= except and previousId ~= 0 and (not slot or slot.selItemId ~= previousId) then
+			displaced[#displaced + 1] = name
+		end
+	end
+	table.sort(displaced)
+	return displaced
+end
+
 -- PoB가 장비 내장 보조를 처리할 때 공유 스킬 정의에 fromItem을 쓴다.
 -- 다음 계산은 원래 정의로 시작해야 이전 장비가 장착 젬의 적용 여부를 바꾸지 않는다.
 local socketedSupports

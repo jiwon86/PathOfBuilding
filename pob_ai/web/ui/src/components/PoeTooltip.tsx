@@ -579,6 +579,77 @@ const ArtSocketOverlay: React.FC<{ sockets: ItemSocketEntry[] }> = ({ sockets })
   );
 };
 
+// PoE2 인게임 장비 아트워크 위 원형 룬 / 소울코어 소켓 오버레이 (실제 RePoE 룬 아트워크 + 빈 소켓 홈)
+export interface Poe2RuneSocketSlot {
+  name: string | null;
+  iconUrl?: string | null;
+}
+
+export const Poe2RuneSocketOverlay: React.FC<{
+  slots: Poe2RuneSocketSlot[];
+  size?: "doll" | "tooltip";
+  game?: GameId;
+}> = ({ slots, size = "tooltip", game = "poe2" }) => {
+  const { isKo } = useI18n();
+  const { translateItemName } = useGameI18n();
+  const [failedIcons, setFailedIcons] = useState<Set<string>>(() => new Set());
+
+  if (slots.length === 0) return null;
+  const visible = slots.slice(0, 6);
+  const layoutClass =
+    visible.length <= 2 ? "is-single-col" : visible.length === 3 ? "is-tri-col" : "is-two-col";
+
+  return (
+    <div
+      className={`poe2-rune-overlay is-${size} ${layoutClass}`}
+      aria-label={isKo ? `룬 소켓 ${visible.length}칸` : `${visible.length} Rune Socket(s)`}
+    >
+      {visible.map((slot, idx) => {
+        const filled = Boolean(slot.name && slot.name !== "None");
+        const iconUrl =
+          filled && slot.iconUrl && !failedIcons.has(slot.iconUrl) ? slot.iconUrl : null;
+        const displayTitle = filled
+          ? isKo
+            ? translateItemName(game, slot.name!).text
+            : slot.name!
+          : isKo
+            ? "빈 룬 소켓"
+            : "Empty Rune Socket";
+        return (
+          <span
+            key={idx}
+            className={`poe2-rune-socket ${filled ? "is-filled" : "is-empty"}`}
+            title={displayTitle}
+          >
+            {iconUrl ? (
+              <img
+                src={iconUrl}
+                alt={displayTitle}
+                className="poe2-rune-socket-img"
+                loading="lazy"
+                decoding="async"
+                draggable={false}
+                onError={() =>
+                  setFailedIcons((prev) => {
+                    if (prev.has(iconUrl)) return prev;
+                    const next = new Set(prev);
+                    next.add(iconUrl);
+                    return next;
+                  })
+                }
+              />
+            ) : filled ? (
+              <span className="poe2-rune-socket-glyph" aria-hidden="true" />
+            ) : (
+              <span className="poe2-rune-socket-pit" aria-hidden="true" />
+            )}
+          </span>
+        );
+      })}
+    </div>
+  );
+};
+
 export interface PlayerRequirementContext {
   level?: number;
   str?: number;
@@ -649,8 +720,27 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     const name = propName ?? item?.title ?? item?.name ?? item?.baseName ?? "";
     const baseName = propBaseName ?? item?.baseName;
     const rarity = propRarity ?? item?.rarity ?? "NORMAL";
-    const runes = (propRunes ?? item?.runes ?? []).filter((r) => r && r !== "None");
+    const rawRunes = propRunes ?? item?.runes ?? [];
+    const rawRuneIcons = item?.runeIcons ?? [];
     const runeSockets = item?.runeSockets ?? 0;
+    const totalRuneSlots = Math.max(runeSockets, rawRunes.length);
+    const runeSocketSlots: Poe2RuneSocketSlot[] = useMemo(
+      () =>
+        Array.from({ length: totalRuneSlots }, (_, idx) => {
+          const rName = rawRunes[idx];
+          const isFilled = Boolean(rName && rName !== "None");
+          return {
+            name: isFilled ? rName : null,
+            iconUrl: isFilled ? rawRuneIcons[idx] ?? null : null,
+          };
+        }),
+      [totalRuneSlots, rawRunes, rawRuneIcons],
+    );
+    const filledRuneEntries = runeSocketSlots.filter(
+      (s): s is { name: string; iconUrl: string | null } => Boolean(s.name),
+    );
+    const runes = filledRuneEntries.map((s) => s.name);
+    const emptyRuneSocketCount = Math.max(0, runeSocketSlots.length - filledRuneEntries.length);
     const implicits = propImplicits ?? item?.implicits ?? [];
     const explicits = propExplicits ?? item?.explicits ?? [];
     const explicitEnchants = propEnchantModifiers ?? item?.enchantModifiers ?? [];
@@ -1015,7 +1105,8 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     const hasMetaBlock = reqParts.length > 0 || Boolean(item?.itemLevel && item.itemLevel > 0);
     // 아트워크 패널이 있을 때는 PoE1 소켓을 아트워크 위에 직접 표기하므로 본문에는 룬 목록만 표시
     const showBodySockets = !activeArtUrl && sockets.length > 0;
-    const hasSocketsOrRunes = showBodySockets || runes.length > 0;
+    const hasRuneSection = runes.length > 0 || emptyRuneSocketCount > 0;
+    const hasSocketsOrRunes = showBodySockets || hasRuneSection;
     const hasStatusFlags = Boolean(
       item?.corrupted || item?.mirrored || item?.synthesised || influences.length > 0,
     );
@@ -1069,20 +1160,43 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
               })}
             </div>
           )}
-          {runes.length > 0 && (
+          {hasRuneSection && (
             <>
-              <div className="poe-tt-section-label">{runeLabel}</div>
-              {trRunes.map((r, idx) => (
-                <div key={idx} className="poe-tt-mod mod-rune">
-                  <PoeKeywordText
-                    game={game}
-                    text={useKo ? r.text : r.original}
-                    useKo={useKo}
-                    sourceEn={r.original}
-                  />
-                  {useKo && r.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+              <div className="poe-tt-section-label">
+                {runeLabel} ({runes.length}/{runeSocketSlots.length})
+              </div>
+              {trRunes.map((r, idx) => {
+                const runeIcon = filledRuneEntries[idx]?.iconUrl;
+                return (
+                  <div key={idx} className="poe-tt-mod mod-rune poe-tt-rune-row">
+                    {runeIcon && (
+                      <img
+                        src={runeIcon}
+                        alt=""
+                        className="poe-tt-rune-mini-icon"
+                        loading="lazy"
+                        decoding="async"
+                      />
+                    )}
+                    <span>
+                      <PoeKeywordText
+                        game={game}
+                        text={useKo ? r.text : r.original}
+                        useKo={useKo}
+                        sourceEn={r.original}
+                      />
+                      {useKo && r.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+                    </span>
+                  </div>
+                );
+              })}
+              {emptyRuneSocketCount > 0 && (
+                <div className="poe-tt-rune-empty-note">
+                  {useKo
+                    ? `빈 룬 소켓 ${emptyRuneSocketCount}칸`
+                    : `${emptyRuneSocketCount} empty rune socket${emptyRuneSocketCount > 1 ? "s" : ""}`}
                 </div>
-              ))}
+              )}
             </>
           )}
         </div>,
@@ -1234,7 +1348,8 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
         ref={ref}
         className={`poe-tooltip poe-tt-item poe-tt-${theme} ${activeArtUrl ? "has-item-art" : ""} ${item?.corrupted ? "is-corrupted" : ""} ${floating ? "is-floating" : ""}`}
         style={style}
-        role={floating ? "tooltip" : undefined}
+        role={floating ? "tooltip" : "group"}
+        aria-label={useKo ? trName.text : name}
         onMouseEnter={onMouseEnter}
         onMouseLeave={onMouseLeave}
       >
@@ -1254,26 +1369,10 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
                 }}
               />
               {sockets.length > 0 && <ArtSocketOverlay sockets={sockets} />}
+              {runeSocketSlots.length > 0 && (
+                <Poe2RuneSocketOverlay slots={runeSocketSlots} size="tooltip" game={game} />
+              )}
             </div>
-            {(runeSockets > 0 || runes.length > 0) && (
-              <div
-                className="poe-tt-art-runes"
-                title={
-                  useKo
-                    ? `룬 소켓 ${runes.length}/${Math.max(runeSockets, runes.length)}`
-                    : `Rune Sockets ${runes.length}/${Math.max(runeSockets, runes.length)}`
-                }
-              >
-                {Array.from({ length: Math.min(4, Math.max(runeSockets, runes.length)) }).map(
-                  (_, idx) => (
-                    <span
-                      key={idx}
-                      className={`poe-tt-art-rune-pip ${idx < runes.length ? "filled" : ""}`}
-                    />
-                  ),
-                )}
-              </div>
-            )}
           </div>
         )}
 
@@ -2058,7 +2157,9 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
         ref={ref}
         className={`poe-tooltip poe-tt-item poe-tt-${theme} has-item-art ${tooltip.corrupted ? "is-corrupted" : ""} ${floating ? "is-floating" : ""}`}
         style={style}
-        role={floating ? "tooltip" : undefined}
+        role={floating ? "tooltip" : "group"}
+        aria-label={useKo ? trName.text : tooltip.name}
+        aria-busy={loading || undefined}
         onMouseEnter={onMouseEnter}
         onMouseLeave={onMouseLeave}
       >

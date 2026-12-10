@@ -1,40 +1,67 @@
 // POB AGENT 메인 애플리케이션 — 통합 슬림 헤더 · PoE 캐릭터 스탯 시트 · 풀블리드 패시브 트리 스튜디오
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
-  Activity,
   Check,
-  Compass,
+  ChevronDown,
+  ChevronUp,
   Copy,
-  Download,
-  GitBranch,
-  Layers,
+  Home,
   Loader2,
-  Package,
+  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
-  RefreshCw,
-  Settings,
   ShieldAlert,
   ShieldCheck,
-  Upload,
+  X,
 } from "lucide-react";
-import { api } from "./api";
+import { ApiError, api, formatApiError } from "./api";
 import { BRAND_NAME, BRAND_STAGE } from "./brand";
 import { CalcsDiagnoseTab, ConfigTab, type ConfigUpdateRequest } from "./components/ConfigCalcsTab";
+import { FeedbackModal } from "./components/FeedbackModal";
 import { HeroIndex } from "./components/HeroIndex";
 import { ImportPanel } from "./components/ImportModal";
 import { ItemsTab } from "./components/ItemsTab";
+import {
+  PoeAtlasOracleIcon,
+  PoeCalcsScaleIcon,
+  PoeCombatSwordsIcon,
+  PoeFeedbackScrollIcon,
+  PoeGearShieldIcon,
+  PoePassiveTreeIcon,
+  PoeRedoRuneIcon,
+  PoeScrollExportIcon,
+  PoeScrollImportIcon,
+  PoeSkillGemIcon,
+  PoeSyncRuneIcon,
+  PoeUndoRuneIcon,
+  PoeWaystoneLinkIcon,
+} from "./components/PoeIcons";
 import { usePoeKeywords } from "./components/PoeKeywords";
 import { SinAdvisorWidget } from "./components/SinAdvisorWidget";
 import { SkillsTab } from "./components/SkillsTab";
 import { TreeCompareStudio } from "./components/TreeCompareStudio";
 import { useGameI18n } from "./gameI18n";
 import { LangToggle, useI18n } from "./i18n";
+import {
+  buildShareUrl,
+  copyTextToClipboard,
+  findRecentBuild,
+  formatHistoryAction,
+  loadRecentBuilds,
+  parseSessionIdFromLocation,
+  parseShareCodeFromLocation,
+  removeRecentBuild,
+  syncBrowserUrlForSession,
+  upsertRecentBuild,
+  type RecentBuildEntry,
+  type WorkspaceTabId,
+} from "./sessionStorage";
 import { translatePobWarning } from "./validationI18n";
 import type {
   BuildState,
+  FeedbackKind,
   GameCatalogue,
   GameId,
   RecommendJobSnapshot,
@@ -46,7 +73,26 @@ import type {
   VariantResult,
 } from "./types";
 
-type TabId = "tree" | "skills" | "items" | "config" | "calcs";
+// 운영자 대시보드는 /admin 진입 시에만 지연 로드(일반 사용자 번들 크기 0 증가)
+const AdminDashboard = lazy(() =>
+  import("./components/AdminDashboard").then((mod) => ({ default: mod.AdminDashboard })),
+);
+
+function isAdminLocation(): boolean {
+  if (typeof window === "undefined") return false;
+  const p = window.location.pathname;
+  return p === "/admin" || p.startsWith("/admin/");
+}
+
+type TabId = WorkspaceTabId;
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest("[contenteditable='true']"));
+}
 
 function fmtStat(val: unknown): string {
   if (val === undefined || val === null) return "-";
@@ -71,6 +117,31 @@ function pctBar(unreserved: unknown, total: unknown): number {
 }
 
 export const App: React.FC = () => {
+  const [adminRoute, setAdminRoute] = useState<boolean>(() => isAdminLocation());
+
+  useEffect(() => {
+    const onPop = () => setAdminRoute(isAdminLocation());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  if (adminRoute) {
+    return (
+      <Suspense fallback={null}>
+        <AdminDashboard
+          onExitAdmin={() => {
+            window.history.pushState(null, "", "/");
+            setAdminRoute(false);
+          }}
+        />
+      </Suspense>
+    );
+  }
+
+  return <MainApp />;
+};
+
+const MainApp: React.FC = () => {
   const { isKo, t } = useI18n();
   const {
     packs,
@@ -86,6 +157,8 @@ export const App: React.FC = () => {
   const [state, setState] = useState<BuildState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("tree");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileStatsOpen, setMobileStatsOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [advisorOpen, setAdvisorOpen] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
@@ -98,8 +171,19 @@ export const App: React.FC = () => {
     filename: string;
   } | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
+  const [copiedExportLink, setCopiedExportLink] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [recentErrors, setRecentErrors] = useState<string[]>([]);
+  const [feedbackModalKind, setFeedbackModalKind] = useState<FeedbackKind | null>(null);
+  const [appToast, setAppToast] = useState<{ text: string; tone?: "info" | "ok" } | null>(null);
+  const [recentBuilds, setRecentBuilds] = useState<RecentBuildEntry[]>(() => loadRecentBuilds());
+  const [restoringKind, setRestoringKind] = useState<"share" | "session" | null>(() => {
+    if (parseShareCodeFromLocation()) return "share";
+    if (parseSessionIdFromLocation()) return "session";
+    return null;
+  });
 
   // 게임별 정적 카탈로그 및 트리 레이아웃 캐시
   const [catalogues, setCatalogues] = useState<Partial<Record<GameId, GameCatalogue>>>({});
@@ -120,6 +204,53 @@ export const App: React.FC = () => {
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = state?.sessionId ?? null;
   const configReqSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
+  const shareCopyTimerRef = useRef<number | null>(null);
+  const lastBackedUpKeyRef = useRef<string>("");
+  const backupSeqRef = useRef(0);
+  const historyInFlightRef = useRef(false);
+
+  const showToast = (text: string, tone: "info" | "ok" = "info") => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setAppToast({ text, tone });
+    toastTimerRef.current = window.setTimeout(() => {
+      setAppToast(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  };
+
+  // 버그 제보 컨텍스트 첨부용 최근 클라이언트 오류 링 버퍼 (최대 5건)
+  const recordClientError = (msg: string) => {
+    const cleaned = msg.trim();
+    if (!cleaned) return;
+    setRecentErrors((prev) => {
+      if (prev[prev.length - 1] === cleaned) return prev;
+      return [...prev.filter((item) => item !== cleaned), cleaned].slice(-5);
+    });
+  };
+
+  useEffect(() => {
+    if (bannerError) recordClientError(bannerError);
+  }, [bannerError]);
+
+  useEffect(() => {
+    const onWinError = (ev: ErrorEvent) => {
+      if (ev.message) recordClientError(ev.message);
+    };
+    const onUnhandledRejection = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason;
+      const text = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
+      if (text) recordClientError(text);
+    };
+    window.addEventListener("error", onWinError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
+    return () => {
+      window.removeEventListener("error", onWinError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
+    };
+  }, []);
 
   useEffect(() => {
     void api
@@ -128,6 +259,8 @@ export const App: React.FC = () => {
       .catch(() => {});
     return () => {
       sseRef.current?.close();
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (shareCopyTimerRef.current !== null) window.clearTimeout(shareCopyTimerRef.current);
     };
   }, []);
 
@@ -176,15 +309,23 @@ export const App: React.FC = () => {
     };
   }, [activeTab, studioSession, dynamicTree, jewelSignature]);
 
-  const subscribeJob = (jobId: string) => {
+  const subscribeJob = (jobId: string, targetSid: string) => {
     sseRef.current?.close();
     const es = new EventSource(`/api/jobs/${jobId}/stream`);
     sseRef.current = es;
 
     const refresh = () => {
+      if (activeSessionIdRef.current !== targetSid) {
+        es.close();
+        return;
+      }
       void api
         .getJob(jobId)
         .then((snap) => {
+          if (activeSessionIdRef.current !== targetSid) {
+            es.close();
+            return;
+          }
           setRecJob(snap);
           if (snap.status === "finished" && snap.result?.variants?.length) {
             setDiffVariant((prev) => {
@@ -223,14 +364,23 @@ export const App: React.FC = () => {
     setDiffVariant(null);
     try {
       const snap = await api.startRecommend(s.sessionId, opts);
+      if (activeSessionIdRef.current !== s.sessionId) return;
       setRecJob(snap);
-      subscribeJob(snap.jobId);
+      subscribeJob(snap.jobId, s.sessionId);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      if (activeSessionIdRef.current === s.sessionId) {
+        setBannerError(formatApiError(err, isKo));
+      }
     }
   };
 
-  const handleLoaded = (next: BuildState, autoRecommend = false) => {
+  const handleLoaded = (
+    next: BuildState,
+    autoRecommend = false,
+    initialTab: TabId = "tree",
+    knownCode?: string,
+    replaceSessionId?: string,
+  ) => {
     configReqSeqRef.current += 1;
     setState(next);
     setImportModalMode(null);
@@ -241,10 +391,365 @@ export const App: React.FC = () => {
     setAllocMode(0);
     setEditingName(false);
     setBannerError(null);
-    setActiveTab("tree");
+    setActiveTab(initialTab);
     setAdvisorOpen(autoRecommend);
+    syncBrowserUrlForSession(next.sessionId);
+    setRecentBuilds(
+      upsertRecentBuild(
+        {
+          sessionId: next.sessionId,
+          game: next.game,
+          name: next.summary.name,
+          className: next.summary.className,
+          ascendancy: next.summary.ascendClassName,
+          level: next.summary.level,
+          code: knownCode,
+          tab: initialTab,
+          updatedAt: Date.now(),
+        },
+        replaceSessionId,
+      ),
+    );
     if (autoRecommend) {
       void handleStartRecommend({ mode: "single", direction: "balanced" }, next);
+    }
+  };
+
+  // 세션 ID로 복구 (서버 404일 때만 로컬 백업 코드로 재임포트, 409 충돌/5xx/네트워크 오류는 즉시 사용자에게 표시)
+  const restoreSessionById = async (
+    sid: string,
+    fallbackEntry: RecentBuildEntry | null,
+    announceRestore: boolean,
+    fromDirectUrl = false,
+  ): Promise<void> => {
+    try {
+      const restored = await api.getSession(
+        sid,
+        fromDirectUrl ? { source: "share" } : undefined,
+      );
+      handleLoaded(restored, false, fallbackEntry?.tab ?? "tree", fallbackEntry?.code);
+      if (announceRestore) {
+        showToast(t("이전 작업 세션을 복구했습니다", "Restored previous session"), "ok");
+      }
+      return;
+    } catch (err) {
+      const isNotFound = err instanceof ApiError && err.status === 404;
+      if (isNotFound && fallbackEntry?.code) {
+        const reimported = await api.importBuild({
+          code: fallbackEntry.code,
+          game: fallbackEntry.game,
+          name: fallbackEntry.name,
+        });
+        handleLoaded(
+          reimported,
+          false,
+          fallbackEntry.tab ?? "tree",
+          fallbackEntry.code,
+          sid,
+        );
+        showToast(
+          t("로컬 백업에서 빌드를 복구했습니다", "Restored build from local backup"),
+          "ok",
+        );
+        return;
+      }
+      throw err;
+    }
+  };
+
+  // 초기 진입(F5 새로고침 또는 #pob= 공유 링크) 및 런타임 해시 변경 시 빌드 자동 복구
+  const bootImportShareCode = async (code: string, isInitialMount: boolean) => {
+    if (isInitialMount) {
+      setRestoringKind("share");
+    } else {
+      setBusy(true);
+    }
+    setBannerError(null);
+    try {
+      const next = await api.importBuild({ code, game: "auto" }, { source: "share" });
+      handleLoaded(next, false, "tree", code);
+      showToast(t("공유 링크에서 빌드를 불러왔습니다", "Loaded build from share link"), "ok");
+    } catch (err) {
+      if (!activeSessionIdRef.current) {
+        syncBrowserUrlForSession(null);
+      }
+      setBannerError(
+        err instanceof Error
+          ? err.message
+          : t("공유 링크를 불러오지 못했습니다.", "Failed to load build from share link."),
+      );
+    } finally {
+      if (isInitialMount) {
+        setRestoringKind(null);
+      } else {
+        setBusy(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    const initialShareCode = parseShareCodeFromLocation();
+    const initialSid = parseSessionIdFromLocation();
+
+    if (initialShareCode) {
+      void bootImportShareCode(initialShareCode, true);
+    } else if (initialSid) {
+      const cached = findRecentBuild(initialSid);
+      setRestoringKind("session");
+      void restoreSessionById(initialSid, cached, true, true)
+        .catch((err) => {
+          if (cancelled) return;
+          // 404 등 복구 불가 시 홈 경로로 정리하되, 409/5xx 등 실제 오류 원인은 그대로 노출
+          if (err instanceof ApiError && err.status === 404) {
+            syncBrowserUrlForSession(null);
+          }
+          setBannerError(
+            err instanceof Error
+              ? err.message
+              : t("이전 세션을 복구하지 못했습니다.", "Failed to restore previous session."),
+          );
+        })
+        .finally(() => {
+          if (!cancelled) setRestoringKind(null);
+        });
+    }
+
+    const onHashChange = () => {
+      const nextCode = parseShareCodeFromLocation();
+      if (nextCode) {
+        void bootImportShareCode(nextCode, false);
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("hashchange", onHashChange);
+    };
+    // 최초 마운트 시 1회만 부트 복구 실행
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 세션·탭 변경 시 URL(`/b/{sid}`)과 최근 빌드 메타데이터 즉시 동기화
+  useEffect(() => {
+    if (!state) return;
+    syncBrowserUrlForSession(state.sessionId);
+    setRecentBuilds(
+      upsertRecentBuild({
+        sessionId: state.sessionId,
+        game: state.game,
+        name: state.summary.name,
+        className: state.summary.className,
+        ascendancy: state.summary.ascendClassName,
+        level: state.summary.level,
+        tab: activeTab,
+        updatedAt: Date.now(),
+      }),
+    );
+  }, [
+    state?.sessionId,
+    state?.game,
+    state?.summary.name,
+    state?.summary.className,
+    state?.summary.ascendClassName,
+    state?.summary.level,
+    activeTab,
+  ]);
+
+  // 빌드 변경 시 디바운스 백그라운드 export로 로컬 백업 공유코드를 최신화 (서버 404 복구 안전망)
+  // effect cleanup flag + 단조 증가 시퀀스로 이전 revision의 늦은 export 응답이 최신 백업을 덮어쓰지 못하게 차단
+  const backupSyncKey = state
+    ? `${state.sessionId}:${state.history?.revision ?? "na"}:${state.tree.allocatedIds.length}:${state.summary.name}:${state.summary.level}:${state.summary.ascendClassName}`
+    : "";
+  useEffect(() => {
+    if (!state || !backupSyncKey || lastBackedUpKeyRef.current === backupSyncKey) return;
+    let cancelled = false;
+    const backupSeq = ++backupSeqRef.current;
+    const targetSid = state.sessionId;
+    const snapshotMeta = {
+      game: state.game,
+      name: state.summary.name,
+      className: state.summary.className,
+      ascendancy: state.summary.ascendClassName,
+      level: state.summary.level,
+    };
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      void api
+        .exportSession(targetSid)
+        .then((exp) => {
+          if (
+            cancelled ||
+            backupSeqRef.current !== backupSeq ||
+            activeSessionIdRef.current !== targetSid
+          ) {
+            return;
+          }
+          lastBackedUpKeyRef.current = backupSyncKey;
+          setRecentBuilds(
+            upsertRecentBuild({
+              sessionId: targetSid,
+              ...snapshotMeta,
+              code: exp.code,
+              updatedAt: Date.now(),
+            }),
+          );
+        })
+        .catch(() => {});
+    }, 650);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [backupSyncKey]);
+
+  const handleResumeRecent = async (entry: RecentBuildEntry) => {
+    await restoreSessionById(entry.sessionId, entry, false);
+  };
+
+  const handleRemoveRecent = (sessionId: string) => {
+    setRecentBuilds(removeRecentBuild(sessionId));
+  };
+
+  const handleUndo = async () => {
+    if (!state || busy || historyInFlightRef.current || !state.history?.canUndo) return;
+    const targetSid = state.sessionId;
+    const expectedRev = state.history.revision;
+    const actionLabel = formatHistoryAction(state.history.undoAction, isKo);
+    historyInFlightRef.current = true;
+    configReqSeqRef.current += 1;
+    setBusy(true);
+    setBannerError(null);
+    try {
+      const next = await api.undoSession(targetSid, expectedRev);
+      if (activeSessionIdRef.current !== targetSid) return;
+      setState(next);
+      showToast(
+        actionLabel
+          ? t(`실행 취소: ${actionLabel}`, `Undone: ${actionLabel}`)
+          : t("실행 취소됨", "Undone"),
+      );
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        if (err instanceof ApiError && err.code === "history_empty") {
+          showToast(t("더 이상 되돌릴 변경 기록이 없습니다", "Nothing to undo"));
+        } else {
+          setBannerError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    } finally {
+      historyInFlightRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  const handleRedo = async () => {
+    if (!state || busy || historyInFlightRef.current || !state.history?.canRedo) return;
+    const targetSid = state.sessionId;
+    const expectedRev = state.history.revision;
+    const actionLabel = formatHistoryAction(state.history.redoAction, isKo);
+    historyInFlightRef.current = true;
+    configReqSeqRef.current += 1;
+    setBusy(true);
+    setBannerError(null);
+    try {
+      const next = await api.redoSession(targetSid, expectedRev);
+      if (activeSessionIdRef.current !== targetSid) return;
+      setState(next);
+      showToast(
+        actionLabel
+          ? t(`다시 실행: ${actionLabel}`, `Redone: ${actionLabel}`)
+          : t("다시 실행됨", "Redone"),
+      );
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        if (err instanceof ApiError && err.code === "history_empty") {
+          showToast(t("다시 실행할 변경 기록이 없습니다", "Nothing to redo"));
+        } else {
+          setBannerError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    } finally {
+      historyInFlightRef.current = false;
+      setBusy(false);
+    }
+  };
+
+  // 전역 Ctrl+Z / Ctrl+Y(및 Ctrl+Shift+Z) 단축키 (입력 필드 포커스·모달 열림 시 엄격히 비활성화, 한글 IME 포함)
+  const undoRef = useRef(handleUndo);
+  const redoRef = useRef(handleRedo);
+  undoRef.current = handleUndo;
+  redoRef.current = handleRedo;
+  useEffect(() => {
+    if (!state || importModalMode || exportModal || editingName || feedbackModalKind) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (isEditableEventTarget(e.target)) return;
+      const key = e.key.toLowerCase();
+      const isZ = key === "z" || e.code === "KeyZ";
+      const isY = key === "y" || e.code === "KeyY";
+      if (isZ && !e.shiftKey) {
+        if (!state.history?.canUndo) return;
+        e.preventDefault();
+        void undoRef.current();
+      } else if ((isY && !e.shiftKey) || (isZ && e.shiftKey)) {
+        if (!state.history?.canRedo) return;
+        e.preventDefault();
+        void redoRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [state, importModalMode, exportModal, editingName, feedbackModalKind]);
+
+  const handleCopyShareLink = async () => {
+    if (!state || busy) return;
+    const targetSid = state.sessionId;
+    const targetKey = backupSyncKey;
+    const shareSeq = ++backupSeqRef.current;
+    setBusy(true);
+    setBannerError(null);
+    try {
+      const exp = await api.exportSession(targetSid);
+      const shareUrl = buildShareUrl(exp.code);
+      if (backupSeqRef.current === shareSeq && activeSessionIdRef.current === targetSid) {
+        lastBackedUpKeyRef.current = targetKey;
+        setRecentBuilds(
+          upsertRecentBuild({
+            sessionId: targetSid,
+            game: state.game,
+            name: state.summary.name,
+            className: state.summary.className,
+            ascendancy: state.summary.ascendClassName,
+            level: state.summary.level,
+            code: exp.code,
+            tab: activeTab,
+            updatedAt: Date.now(),
+          }),
+        );
+      }
+      const copied = await copyTextToClipboard(shareUrl);
+      if (copied) {
+        setCopiedShareLink(true);
+        if (shareCopyTimerRef.current !== null) window.clearTimeout(shareCopyTimerRef.current);
+        shareCopyTimerRef.current = window.setTimeout(() => {
+          setCopiedShareLink(false);
+          shareCopyTimerRef.current = null;
+        }, 2000);
+        showToast(t("웹 공유 링크가 복사되었습니다", "Share link copied to clipboard"), "ok");
+      } else {
+        // 클립보드 권한 차단 시 내보내기 모달을 열어 직접 복사할 수 있게 안내
+        setExportModal(exp);
+        setCopiedExport(false);
+        setCopiedExportLink(false);
+        showToast(
+          t("클립보드 자동 복사가 차단되어 내보내기 창을 열었습니다", "Clipboard blocked — opened export dialog"),
+        );
+      }
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -254,6 +759,7 @@ export const App: React.FC = () => {
     try {
       setExportModal(await api.exportSession(state.sessionId));
       setCopiedExport(false);
+      setCopiedExportLink(false);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -294,21 +800,23 @@ export const App: React.FC = () => {
     thenAllocateNodeId?: number,
   ) => {
     if (!state) return;
+    const targetSid = state.sessionId;
     configReqSeqRef.current += 1;
     setBusy(true);
     setBannerError(null);
     try {
-      let next = await api.patchCharacter(state.sessionId, patch);
-      if (thenAllocateNodeId !== undefined) {
-        try {
-          next = await api.allocateNode(state.sessionId, thenAllocateNodeId);
-        } catch {
-          // 시작 노드 등 즉시 할당 대상이 아니면 전직 전환 상태만 유지
-        }
+      // 타 전직 노드 원클릭 전환+할당도 서버 단일 트랜잭션(allocateNodeId)으로 처리해 1회 Undo 원자성 보장
+      const next = await api.patchCharacter(targetSid, {
+        ...patch,
+        ...(thenAllocateNodeId !== undefined ? { allocateNodeId: thenAllocateNodeId } : {}),
+      });
+      if (activeSessionIdRef.current === targetSid) {
+        setState(next);
       }
-      setState(next);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      if (activeSessionIdRef.current === targetSid) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }
@@ -365,8 +873,49 @@ export const App: React.FC = () => {
     void handleChangeCharacter({ name: trimmed });
   };
 
+  // 모바일 오버레이 시트(스탯 요약 · 더보기 메뉴) 닫기 공통 처리
+  const closeMobileSheets = () => {
+    setMobileStatsOpen(false);
+    setMobileMenuOpen(false);
+  };
+
+  const selectWorkspaceTab = (tab: TabId) => {
+    setActiveTab(tab);
+    closeMobileSheets();
+  };
+
+  const handleGoHome = () => {
+    sseRef.current?.close();
+    configReqSeqRef.current += 1;
+    syncBrowserUrlForSession(null);
+    setState(null);
+    setRecJob(null);
+    setDiffVariant(null);
+    setSinHighlight(null);
+    setSinOverlay(null);
+    setAllocMode(0);
+    setAdvisorOpen(false);
+    setEditingName(false);
+    closeMobileSheets();
+    setBannerError(null);
+    setRecentBuilds(loadRecentBuilds());
+  };
+
+  // Esc 키로 모바일 스탯 시트 / 더보기 메뉴 닫기
+  useEffect(() => {
+    if (!mobileStatsOpen && !mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        closeMobileSheets();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileStatsOpen, mobileMenuOpen]);
+
   const handleAdvisorButtonClick = () => {
     if (!state) return;
+    closeMobileSheets();
     if (activeTab !== "tree") {
       setActiveTab("tree");
       setAdvisorOpen(true);
@@ -399,13 +948,7 @@ export const App: React.FC = () => {
         variant.id,
         `${state?.summary.name ?? "Build"} [${tag}]`,
       );
-      setState(next);
-      setDiffVariant(null);
-      setSinHighlight(null);
-      setSinOverlay(null);
-      setAllocMode(0);
-      setAdvisorOpen(false);
-      setActiveTab("tree");
+      handleLoaded(next, false, "tree");
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -522,18 +1065,7 @@ export const App: React.FC = () => {
               type="button"
               className="brand-title brand-home-btn"
               title={t("메인 검색 화면으로 돌아가기", "Back to home search")}
-              onClick={() => {
-                sseRef.current?.close();
-                setState(null);
-                setRecJob(null);
-                setDiffVariant(null);
-                setSinHighlight(null);
-                setSinOverlay(null);
-                setAllocMode(0);
-                setAdvisorOpen(false);
-                setEditingName(false);
-                setBannerError(null);
-              }}
+              onClick={handleGoHome}
             >
               {BRAND_NAME}
             </button>
@@ -582,7 +1114,7 @@ export const App: React.FC = () => {
               className={`nav-tab ${activeTab === "tree" ? "active" : ""}`}
               onClick={() => setActiveTab("tree")}
             >
-              <GitBranch size={13} />
+              <PoePassiveTreeIcon size={15} />
               <span>{t("패시브 트리", "Tree")}</span>
               {diffVariant && <span className="nav-dot dot-good" title={`Diff: ${diffVariant.id}`} />}
             </button>
@@ -591,7 +1123,7 @@ export const App: React.FC = () => {
               className={`nav-tab ${activeTab === "skills" ? "active" : ""}`}
               onClick={() => setActiveTab("skills")}
             >
-              <Layers size={13} />
+              <PoeSkillGemIcon size={15} />
               <span>{t("스킬 · 젬", "Skills")}</span>
             </button>
             <button
@@ -599,7 +1131,7 @@ export const App: React.FC = () => {
               className={`nav-tab ${activeTab === "items" ? "active" : ""}`}
               onClick={() => setActiveTab("items")}
             >
-              <Package size={13} />
+              <PoeGearShieldIcon size={15} />
               <span>{t("장비 · 룬", "Items")}</span>
             </button>
             <button
@@ -607,7 +1139,7 @@ export const App: React.FC = () => {
               className={`nav-tab ${activeTab === "config" ? "active" : ""}`}
               onClick={() => setActiveTab("config")}
             >
-              <Settings size={13} />
+              <PoeCombatSwordsIcon size={15} />
               <span>{t("전투 설정", "Config")}</span>
               {configOverrideCount > 0 && (
                 <span className="nav-count">{configOverrideCount}</span>
@@ -618,7 +1150,7 @@ export const App: React.FC = () => {
               className={`nav-tab ${activeTab === "calcs" ? "active" : ""}`}
               onClick={() => setActiveTab("calcs")}
             >
-              <Activity size={13} />
+              <PoeCalcsScaleIcon size={15} />
               <span>{t("계산 · 진단", "Calcs")}</span>
               {errorCount > 0 ? (
                 <span className="nav-dot dot-error" />
@@ -639,46 +1171,105 @@ export const App: React.FC = () => {
               )}
             >
               {recRunning ? (
-                <Loader2 size={13} className="spin" />
+                <Loader2 size={14} className="spin" />
               ) : (
-                <Compass size={13} />
+                <PoeAtlasOracleIcon size={15} />
               )}
               <span>
-                {recRunning
-                  ? t("분석 중...", "Analyzing...")
-                  : advisorOpen && activeTab === "tree"
-                    ? t("추천 닫기", "Hide Advisor")
-                    : recReady
-                      ? t("추천 보기", "View Advisor")
-                      : t("빌드 추천", "Advise Build")}
+                {recJob?.status === "queued" && recJob.queuePosition && recJob.queuePosition > 0
+                  ? t(`대기 #${recJob.queuePosition}...`, `Queue #${recJob.queuePosition}...`)
+                  : recRunning
+                    ? t("분석 중...", "Analyzing...")
+                    : advisorOpen && activeTab === "tree"
+                      ? t("추천 닫기", "Hide Advisor")
+                      : recReady
+                        ? t("추천 보기", "View Advisor")
+                        : t("빌드 추천", "Advise Build")}
               </span>
               {recReady && !advisorOpen && <span className="nav-dot dot-good" />}
             </button>
 
-            <span className="topbar-sep" aria-hidden="true" />
+            <span className="topbar-sep topbar-desktop-only" aria-hidden="true" />
 
-            <div className="topbar-icon-group">
+            {(() => {
+              const canUndo = Boolean(state.history?.canUndo) && !busy;
+              const canRedo = Boolean(state.history?.canRedo) && !busy;
+              const undoLabel = formatHistoryAction(state.history?.undoAction, isKo);
+              const redoLabel = formatHistoryAction(state.history?.redoAction, isKo);
+              return (
+                <div
+                  className="topbar-icon-group topbar-desktop-only"
+                  role="group"
+                  aria-label={t("편집 기록", "Edit History")}
+                >
+                  <button
+                    type="button"
+                    className="topbar-icon-btn"
+                    disabled={!canUndo}
+                    onClick={() => void handleUndo()}
+                    aria-label={t("실행 취소", "Undo")}
+                    title={
+                      undoLabel
+                        ? t(`실행 취소: ${undoLabel} (Ctrl+Z)`, `Undo: ${undoLabel} (Ctrl+Z)`)
+                        : t("실행 취소 (Ctrl+Z)", "Undo (Ctrl+Z)")
+                    }
+                  >
+                    <PoeUndoRuneIcon size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="topbar-icon-btn"
+                    disabled={!canRedo}
+                    onClick={() => void handleRedo()}
+                    aria-label={t("다시 실행", "Redo")}
+                    title={
+                      redoLabel
+                        ? t(`다시 실행: ${redoLabel} (Ctrl+Y)`, `Redo: ${redoLabel} (Ctrl+Y)`)
+                        : t("다시 실행 (Ctrl+Y)", "Redo (Ctrl+Y)")
+                    }
+                  >
+                    <PoeRedoRuneIcon size={15} />
+                  </button>
+                </div>
+              );
+            })()}
+
+            <div className="topbar-icon-group topbar-util-group">
               <button
                 type="button"
-                className="topbar-icon-btn"
-                onClick={() => setImportModalMode("code")}
-                title={t("PoB 공유코드 / XML 가져오기", "Import PoB Code / XML")}
+                className={`topbar-icon-btn topbar-mobile-keep ${copiedShareLink ? "is-copied" : ""}`}
+                onClick={() => void handleCopyShareLink()}
+                disabled={busy}
+                aria-label={t("웹 공유 링크 복사", "Copy Web Share Link")}
+                title={
+                  copiedShareLink
+                    ? t("공유 링크 복사 완료", "Share link copied")
+                    : t("웹 공유 링크 복사 (#pob=...)", "Copy web share link (#pob=...)")
+                }
               >
-                <Upload size={14} />
+                {copiedShareLink ? <Check size={14} /> : <PoeWaystoneLinkIcon size={15} />}
               </button>
               <button
                 type="button"
-                className="topbar-icon-btn"
+                className="topbar-icon-btn topbar-desktop-only"
+                onClick={() => setImportModalMode("code")}
+                title={t("PoB 공유코드 / XML 가져오기", "Import PoB Code / XML")}
+              >
+                <PoeScrollImportIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className="topbar-icon-btn topbar-desktop-only"
                 onClick={() => void handleExport()}
                 disabled={busy}
                 title={t("공유코드 / XML 내보내기", "Export Code / XML")}
               >
-                <Download size={14} />
+                <PoeScrollExportIcon size={15} />
               </button>
               {isKo && (
                 <button
                   type="button"
-                  className="topbar-icon-btn"
+                  className="topbar-icon-btn topbar-desktop-only"
                   disabled={Boolean(loadingGame[state.game])}
                   onClick={() => void ensurePack(state.game, true)}
                   title={
@@ -687,38 +1278,164 @@ export const App: React.FC = () => {
                       : "공식 한국어 사전 동기화"
                   }
                 >
-                  <RefreshCw
-                    size={13}
+                  <PoeSyncRuneIcon
+                    size={15}
                     className={loadingGame[state.game] ? "spin" : undefined}
                   />
                 </button>
               )}
+              <button
+                type="button"
+                className="topbar-icon-btn topbar-desktop-only"
+                onClick={() => setFeedbackModalKind("bug")}
+                aria-label={t("버그 제보 및 건의사항", "Bug Report & Suggestions")}
+                title={t("버그 제보 · 기능 건의", "Report a bug or suggest a feature")}
+              >
+                <PoeFeedbackScrollIcon size={15} />
+              </button>
             </div>
-            <LangToggle />
+            <div className="topbar-desktop-only">
+              <LangToggle />
+            </div>
+            <button
+              type="button"
+              className={`topbar-icon-btn topbar-mobile-more ${mobileMenuOpen ? "is-active" : ""}`}
+              aria-label={t("더보기 메뉴 열기", "Open more menu")}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => {
+                setMobileStatsOpen(false);
+                setNameDraft(state.summary.name);
+                setMobileMenuOpen((v) => !v);
+              }}
+            >
+              {mobileMenuOpen ? <X size={16} /> : <MoreHorizontal size={16} />}
+            </button>
           </div>
         </header>
+      )}
+
+      {/* 모바일 전용 실시간 캐릭터 요약 스트립 (탭 시 풀폭 스탯 시트 펼침) */}
+      {state && (
+        <button
+          type="button"
+          className={`mobile-stats-strip ${mobileStatsOpen ? "is-open" : ""}`}
+          aria-expanded={mobileStatsOpen}
+          onClick={() => {
+            setMobileMenuOpen(false);
+            setMobileStatsOpen((v) => !v);
+          }}
+        >
+          <span className="mobile-stats-ident">
+            <span className="sheet-level">Lv.{state.summary.level}</span>
+            <span className="mobile-stats-class">
+              {state.summary.ascendClassName && state.summary.ascendClassName !== "None"
+                ? translateClass(state.game, state.summary.ascendClassName).text
+                : translateClass(state.game, state.summary.className).text}
+            </span>
+          </span>
+          <span className="mobile-stats-metrics">
+            <span className="mobile-stat-chip">
+              <span className="k">DPS</span>
+              <strong className="v gold">{fmtStat(primaryDpsVal)}</strong>
+            </span>
+            <span className="mobile-stat-chip">
+              <span className="k">EHP</span>
+              <strong className="v good">{fmtStat(stats.TotalEHP)}</strong>
+            </span>
+            <span
+              className={`mobile-stat-health ${errorCount > 0 ? "is-err" : cautionCount > 0 ? "is-warn" : "is-ok"}`}
+            >
+              {errorCount > 0 ? (
+                <>
+                  <ShieldAlert size={11} />
+                  <span>{errorCount}</span>
+                </>
+              ) : cautionCount > 0 ? (
+                <>
+                  <ShieldAlert size={11} />
+                  <span>{cautionCount}</span>
+                </>
+              ) : (
+                <ShieldCheck size={11} />
+              )}
+            </span>
+          </span>
+          <span className="mobile-stats-chevron" aria-hidden="true">
+            {mobileStatsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          </span>
+        </button>
       )}
 
       {bannerError && (
         <div className="workspace-error-strip">
           <span>{bannerError}</span>
-          <button
-            type="button"
-            className="workspace-error-close"
-            onClick={() => setBannerError(null)}
-          >
-            ×
-          </button>
+          <div className="workspace-error-actions">
+            <button
+              type="button"
+              className="workspace-error-report"
+              onClick={() => setFeedbackModalKind("bug")}
+            >
+              {t("이 오류 제보", "Report issue")}
+            </button>
+            <button
+              type="button"
+              className="workspace-error-close"
+              onClick={() => setBannerError(null)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
+      {appToast && (
+        <div className={`app-toast tone-${appToast.tone ?? "info"}`} role="status" aria-live="polite">
+          {appToast.tone === "ok" && <Check size={13} />}
+          <span>{appToast.text}</span>
         </div>
       )}
 
       {!state ? (
-        <HeroIndex gamesAvailable={gamesAvailable} onLoaded={handleLoaded} />
+        restoringKind ? (
+          <div className="session-restoring-screen">
+            <div className="session-restoring-card">
+              <Loader2 size={24} className="spin" color="var(--gold)" />
+              <strong>
+                {restoringKind === "share"
+                  ? t("공유 링크에서 빌드를 불러오는 중...", "Loading build from share link...")
+                  : t("이전 작업 세션을 복구하는 중...", "Restoring previous session...")}
+              </strong>
+              <span>
+                {t(
+                  "실제 PoB 엔진으로 패시브 · 장비 · 전투 수치를 복원하고 있습니다.",
+                  "Rehydrating passives, gear, and combat stats in the native PoB engine.",
+                )}
+              </span>
+            </div>
+          </div>
+        ) : (
+          <HeroIndex
+            gamesAvailable={gamesAvailable}
+            recentBuilds={recentBuilds}
+            onLoaded={handleLoaded}
+            onResumeRecent={handleResumeRecent}
+            onRemoveRecent={handleRemoveRecent}
+            onOpenFeedback={(kind) => setFeedbackModalKind(kind ?? "bug")}
+          />
+        )
       ) : (
         <div className="workspace">
-          {/* 접기 가능한 PoE 캐릭터 스탯 시트 좌측 사이드바 */}
-          <aside className={`sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`}>
-            {sidebarCollapsed ? (
+          {mobileStatsOpen && (
+            <div
+              className="mobile-sheet-backdrop mobile-stats-backdrop"
+              onClick={() => setMobileStatsOpen(false)}
+            />
+          )}
+          {/* 접기 가능한 PoE 캐릭터 스탯 시트 좌측 사이드바 (모바일에서는 풀폭 오버레이 드로어) */}
+          <aside
+            className={`sidebar ${sidebarCollapsed && !mobileStatsOpen ? "is-collapsed" : ""} ${mobileStatsOpen ? "is-mobile-open" : ""}`}
+          >
+            {sidebarCollapsed && !mobileStatsOpen ? (
               <div className="sidebar-rail">
                 <button
                   type="button"
@@ -770,18 +1487,26 @@ export const App: React.FC = () => {
                     </div>
                     <button
                       type="button"
-                      className="sidebar-collapse-btn"
+                      className="sidebar-collapse-btn sidebar-desktop-collapse"
                       title={t("사이드바 접기", "Collapse sidebar")}
                       onClick={() => setSidebarCollapsed(true)}
                     >
                       <PanelLeftClose size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="sidebar-collapse-btn sidebar-mobile-close"
+                      aria-label={t("캐릭터 스탯 닫기", "Close character stats")}
+                      onClick={() => setMobileStatsOpen(false)}
+                    >
+                      <X size={15} />
                     </button>
                   </div>
 
                   <button
                     type="button"
                     className={`sheet-health-strip ${errorCount > 0 ? "is-err" : cautionCount > 0 ? "is-warn" : "is-ok"}`}
-                    onClick={() => setActiveTab("calcs")}
+                    onClick={() => selectWorkspaceTab("calcs")}
                     title={t("클릭하여 상세 진단 보기", "Click to view validation & diagnosis")}
                   >
                     {errorCount > 0 ? <ShieldAlert size={12} /> : <ShieldCheck size={12} />}
@@ -1026,7 +1751,7 @@ export const App: React.FC = () => {
                               className={`sidebar-ws-pill ws-1 ${activeWs === 1 ? "is-active" : ""} ${ws1 > wsMax ? "is-over" : ""}`}
                               onClick={() => {
                                 handleChangeAllocMode(1);
-                                setActiveTab("tree");
+                                selectWorkspaceTab("tree");
                               }}
                               title={t(
                                 "클릭 시 무기 세트 I 활성화 및 빨간색 패시브 할당 모드로 전환",
@@ -1044,7 +1769,7 @@ export const App: React.FC = () => {
                               className={`sidebar-ws-pill ws-2 ${activeWs === 2 ? "is-active" : ""} ${ws2 > wsMax ? "is-over" : ""}`}
                               onClick={() => {
                                 handleChangeAllocMode(2);
-                                setActiveTab("tree");
+                                selectWorkspaceTab("tree");
                               }}
                               title={t(
                                 "클릭 시 무기 세트 II 활성화 및 초록색 패시브 할당 모드로 전환",
@@ -1125,6 +1850,8 @@ export const App: React.FC = () => {
                   onChangeCharacter={(patch, allocId) =>
                     void handleChangeCharacter(patch, allocId)
                   }
+                  onUndo={() => void handleUndo()}
+                  onRedo={() => void handleRedo()}
                 />
               )}
 
@@ -1134,6 +1861,7 @@ export const App: React.FC = () => {
                   catalogue={activeCatalogue}
                   busy={busy}
                   onUpdateSkills={(groups, mainGroup) => {
+                    configReqSeqRef.current += 1;
                     setBusy(true);
                     setBannerError(null);
                     void api
@@ -1143,6 +1871,7 @@ export const App: React.FC = () => {
                       .finally(() => setBusy(false));
                   }}
                   onPatchGem={(body) => {
+                    configReqSeqRef.current += 1;
                     setBusy(true);
                     setBannerError(null);
                     void api
@@ -1164,7 +1893,10 @@ export const App: React.FC = () => {
                     setSinHighlight({ ids: [nodeId], seq: Date.now() });
                     setActiveTab("tree");
                   }}
-                  onRefreshState={setState}
+                  onRefreshState={(next) => {
+                    configReqSeqRef.current += 1;
+                    setState(next);
+                  }}
                   onChangeWeaponSet={(ws) => void handleChangeCharacter({ activeWeaponSet: ws })}
                   onError={setBannerError}
                 />
@@ -1185,10 +1917,251 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* 모바일 전용 하단 5탭 고정 내비게이션 바 (<=860px) */}
+      {state && (
+        <nav
+          className="mobile-bottom-nav"
+          aria-label={t("모바일 워크스페이스 탭", "Mobile Workspace Tabs")}
+        >
+          <button
+            type="button"
+            className={`mobile-tab-btn ${activeTab === "tree" ? "active" : ""}`}
+            onClick={() => selectWorkspaceTab("tree")}
+          >
+            <span className="mobile-tab-icon">
+              <PoePassiveTreeIcon size={18} />
+              {diffVariant && <span className="mobile-tab-dot dot-good" />}
+            </span>
+            <span>{t("트리", "Tree")}</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab-btn ${activeTab === "skills" ? "active" : ""}`}
+            onClick={() => selectWorkspaceTab("skills")}
+          >
+            <span className="mobile-tab-icon">
+              <PoeSkillGemIcon size={18} />
+            </span>
+            <span>{t("스킬", "Skills")}</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab-btn ${activeTab === "items" ? "active" : ""}`}
+            onClick={() => selectWorkspaceTab("items")}
+          >
+            <span className="mobile-tab-icon">
+              <PoeGearShieldIcon size={18} />
+            </span>
+            <span>{t("장비", "Items")}</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab-btn ${activeTab === "config" ? "active" : ""}`}
+            onClick={() => selectWorkspaceTab("config")}
+          >
+            <span className="mobile-tab-icon">
+              <PoeCombatSwordsIcon size={18} />
+              {configOverrideCount > 0 && (
+                <span className="mobile-tab-badge">{configOverrideCount}</span>
+              )}
+            </span>
+            <span>{t("설정", "Config")}</span>
+          </button>
+          <button
+            type="button"
+            className={`mobile-tab-btn ${activeTab === "calcs" ? "active" : ""}`}
+            onClick={() => selectWorkspaceTab("calcs")}
+          >
+            <span className="mobile-tab-icon">
+              <PoeCalcsScaleIcon size={18} />
+              {errorCount > 0 ? (
+                <span className="mobile-tab-dot dot-error" />
+              ) : cautionCount > 0 ? (
+                <span className="mobile-tab-dot dot-warn" />
+              ) : null}
+            </span>
+            <span>{t("진단", "Calcs")}</span>
+          </button>
+        </nav>
+      )}
+
+      {/* 모바일 탑바 더보기(⋯) 유틸리티 바텀 시트 */}
+      {state && mobileMenuOpen && (() => {
+        const canUndo = Boolean(state.history?.canUndo) && !busy;
+        const canRedo = Boolean(state.history?.canRedo) && !busy;
+        const undoLabel = formatHistoryAction(state.history?.undoAction, isKo);
+        const redoLabel = formatHistoryAction(state.history?.redoAction, isKo);
+        return (
+          <div
+            className="mobile-sheet-backdrop mobile-menu-backdrop"
+            onClick={() => setMobileMenuOpen(false)}
+          >
+            <div
+              className="mobile-menu-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label={t("빌드 도구 및 설정 메뉴", "Build Tools & Settings Menu")}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="mobile-menu-head">
+                <strong>{t("빌드 도구 · 설정", "Build Tools & Settings")}</strong>
+                <button
+                  type="button"
+                  className="topbar-icon-btn"
+                  aria-label={t("메뉴 닫기", "Close menu")}
+                  onClick={() => setMobileMenuOpen(false)}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              {/* 빌드 이름 변경 */}
+              <div className="mobile-menu-rename">
+                <input
+                  className="input-field"
+                  value={nameDraft}
+                  maxLength={64}
+                  aria-label={t("빌드 이름", "Build name")}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      handleCommitBuildName();
+                      setMobileMenuOpen(false);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm btn-gold"
+                  onClick={() => {
+                    handleCommitBuildName();
+                    setMobileMenuOpen(false);
+                  }}
+                >
+                  {t("이름 저장", "Rename")}
+                </button>
+              </div>
+
+              {/* 실행 취소 / 다시 실행 */}
+              <div className="mobile-menu-row-2">
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  disabled={!canUndo}
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void handleUndo();
+                  }}
+                >
+                  <PoeUndoRuneIcon size={16} />
+                  <span>
+                    {undoLabel ? t(`실행 취소 (${undoLabel})`, `Undo (${undoLabel})`) : t("실행 취소", "Undo")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  disabled={!canRedo}
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void handleRedo();
+                  }}
+                >
+                  <PoeRedoRuneIcon size={16} />
+                  <span>
+                    {redoLabel ? t(`다시 실행 (${redoLabel})`, `Redo (${redoLabel})`) : t("다시 실행", "Redo")}
+                  </span>
+                </button>
+              </div>
+
+              {/* 공유 · 가져오기 · 내보내기 · 사전 · 버그 제보 */}
+              <div className="mobile-menu-list">
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  disabled={busy}
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void handleCopyShareLink();
+                  }}
+                >
+                  <PoeWaystoneLinkIcon size={16} />
+                  <span>{t("웹 공유 링크 복사 (#pob=...)", "Copy Web Share Link (#pob=...)")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setImportModalMode("code");
+                  }}
+                >
+                  <PoeScrollImportIcon size={16} />
+                  <span>{t("PoB 공유코드 / XML 가져오기", "Import PoB Code / XML")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  disabled={busy}
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    void handleExport();
+                  }}
+                >
+                  <PoeScrollExportIcon size={16} />
+                  <span>{t("공유코드 / XML 내보내기", "Export Code / XML")}</span>
+                </button>
+                {isKo && (
+                  <button
+                    type="button"
+                    className="mobile-menu-action"
+                    disabled={Boolean(loadingGame[state.game])}
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      void ensurePack(state.game, true);
+                    }}
+                  >
+                    <PoeSyncRuneIcon
+                      size={16}
+                      className={loadingGame[state.game] ? "spin" : undefined}
+                    />
+                    <span>{t("공식 한국어 사전 재동기화", "Resync Korean Dictionary")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    setFeedbackModalKind("bug");
+                  }}
+                >
+                  <PoeFeedbackScrollIcon size={16} />
+                  <span>{t("버그 제보 · 기능 건의", "Bug Report & Suggestions")}</span>
+                </button>
+              </div>
+
+              <div className="mobile-menu-foot">
+                <LangToggle />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={handleGoHome}
+                >
+                  <Home size={14} />
+                  <span>{t("메인 화면", "Home")}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {state && (
         <SinAdvisorWidget
           state={state}
           treeLayout={treeLayout}
+          activeTab={activeTab}
           advisorOpen={advisorOpen && activeTab === "tree"}
           busy={busy}
           onApplyRecommendation={handleApplySinRecommendation}
@@ -1206,49 +2179,111 @@ export const App: React.FC = () => {
         />
       )}
 
-      {exportModal && (
-        <div className="modal-backdrop" onClick={() => setExportModal(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ color: "var(--gold)", fontSize: 15 }}>
-                {t("PoB 공유코드 / XML 내보내기", "Export PoB Code / XML")}
-              </strong>
-              <button className="btn btn-sm" onClick={() => setExportModal(null)}>
-                {t("닫기", "Close")}
-              </button>
-            </div>
-            <textarea className="textarea-field" readOnly value={exportModal.code} />
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
-              <button
-                className="btn btn-gold btn-sm"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(exportModal.code);
-                  setCopiedExport(true);
-                }}
-              >
-                {copiedExport ? <Check size={14} /> : <Copy size={14} />}
-                {copiedExport
-                  ? t("복사 완료", "Copied")
-                  : t("공유코드 복사", "Copy Share Code")}
-              </button>
-              <button
-                className="btn btn-sm"
-                onClick={() => {
-                  const blob = new Blob([exportModal.xml], { type: "application/xml" });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement("a");
-                  a.href = url;
-                  a.download = exportModal.filename;
-                  a.click();
-                  URL.revokeObjectURL(url);
-                }}
-              >
-                <Download size={14} /> {exportModal.filename} {t("다운로드", "Download")}
-              </button>
+      {feedbackModalKind && (
+        <FeedbackModal
+          state={state}
+          activeTab={activeTab}
+          recentErrors={recentErrors}
+          initialKind={feedbackModalKind}
+          onClose={() => setFeedbackModalKind(null)}
+          onSubmitted={(saved) =>
+            showToast(
+              saved.kind === "bug"
+                ? t(`버그 제보 접수 완료 (${saved.id})`, `Bug report received (${saved.id})`)
+                : t(`기능 건의 접수 완료 (${saved.id})`, `Suggestion received (${saved.id})`),
+              "ok",
+            )
+          }
+        />
+      )}
+
+      {exportModal && (() => {
+        const shareUrl = buildShareUrl(exportModal.code);
+        return (
+          <div className="modal-backdrop" onClick={() => setExportModal(null)}>
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <strong style={{ color: "var(--gold)", fontSize: 15 }}>
+                  {t("PoB 공유 링크 · 코드 · XML 내보내기", "Export Share Link / PoB Code / XML")}
+                </strong>
+                <button className="btn btn-sm" onClick={() => setExportModal(null)}>
+                  {t("닫기", "Close")}
+                </button>
+              </div>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  {t(
+                    `웹 공유 링크 (서버 저장 없이 즉시 열림 · ${shareUrl.length.toLocaleString()}자)`,
+                    `Stateless Web Share Link (opens anywhere · ${shareUrl.length.toLocaleString()} chars)`,
+                  )}
+                </span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="input-field"
+                    readOnly
+                    value={shareUrl}
+                    onFocus={(e) => e.currentTarget.select()}
+                    style={{ fontFamily: "ui-monospace, Consolas, monospace", fontSize: 11.5 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-gold btn-sm"
+                    style={{ flexShrink: 0 }}
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(shareUrl);
+                      if (ok) {
+                        setCopiedExportLink(true);
+                        showToast(t("웹 공유 링크가 복사되었습니다", "Share link copied to clipboard"), "ok");
+                      }
+                    }}
+                  >
+                    {copiedExportLink ? <Check size={14} /> : <PoeWaystoneLinkIcon size={15} />}
+                    {copiedExportLink
+                      ? t("링크 복사됨", "Link Copied")
+                      : t("웹 공유 링크 복사", "Copy Share Link")}
+                  </button>
+                </div>
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                  {t("PoB 원본 공유코드", "Native PoB Share Code")}
+                </span>
+                <textarea className="textarea-field" readOnly value={exportModal.code} />
+              </label>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(exportModal.code);
+                    if (ok) setCopiedExport(true);
+                  }}
+                >
+                  {copiedExport ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedExport
+                    ? t("복사 완료", "Copied")
+                    : t("공유코드 복사", "Copy Share Code")}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    const blob = new Blob([exportModal.xml], { type: "application/xml" });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement("a");
+                    a.href = url;
+                    a.download = exportModal.filename;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                >
+                  <PoeScrollExportIcon size={15} /> {exportModal.filename} {t("다운로드", "Download")}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

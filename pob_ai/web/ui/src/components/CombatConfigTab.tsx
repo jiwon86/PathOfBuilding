@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, api } from "../api";
+import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
 import {
   QUEST_REWARDS_SECTION,
   formatConfigValueDisplay,
@@ -320,6 +321,7 @@ const ConfigOptionTooltipPopover: React.FC<{
 }) => {
   const { t } = useI18n();
   const [showEn, setShowEn] = useState(false);
+  const compact = useCompactWorkspace();
   const [dynLoading, setDynLoading] = useState(false);
   const [dynTooltipEn, setDynTooltipEn] = useState<string | null>(null);
   const [dynTooltipKo, setDynTooltipKo] = useState<string | null>(null);
@@ -400,10 +402,11 @@ const ConfigOptionTooltipPopover: React.FC<{
   };
 
   return (
+    <TabDetailSurface compact={compact} label={label} onClose={onClose}>
     <div
       className="cfg-tooltip-popover"
-      role="dialog"
-      aria-label={label}
+      role={compact ? undefined : "dialog"}
+      aria-label={compact ? undefined : label}
       onClick={(e) => e.stopPropagation()}
     >
       <div className="cfg-tooltip-head">
@@ -491,6 +494,7 @@ const ConfigOptionTooltipPopover: React.FC<{
         </div>
       </div>
     </div>
+    </TabDetailSurface>
   );
 };
 
@@ -1275,6 +1279,7 @@ export const CombatConfigTab: React.FC<Props> = ({
                     type="button"
                     disabled={busy}
                     className={`cfg-tier-btn ${active ? "active" : ""}`}
+                    aria-pressed={active}
                     onClick={() => handleSelectTier(tier)}
                   >
                     {isKo ? tier.ko : tier.en}
@@ -1541,6 +1546,7 @@ export const CombatConfigTab: React.FC<Props> = ({
             <button
               type="button"
               className={`cfg-nav-item ${selectedSection === "__all__" ? "active" : ""}`}
+              aria-pressed={selectedSection === "__all__"}
               onClick={() => setSelectedSection("__all__")}
             >
               <span>{t("전체 보기", "All Sections")}</span>
@@ -1552,6 +1558,7 @@ export const CombatConfigTab: React.FC<Props> = ({
             <button
               type="button"
               className={`cfg-nav-item ${selectedSection === "__changed__" ? "active" : ""}`}
+              aria-pressed={selectedSection === "__changed__"}
               onClick={() => setSelectedSection("__changed__")}
             >
               <span>{t("변경됨", "Modified")}</span>
@@ -1572,6 +1579,7 @@ export const CombatConfigTab: React.FC<Props> = ({
                   key={sec.section}
                   type="button"
                   className={`cfg-nav-item ${selectedSection === sec.section ? "active" : ""}`}
+                  aria-pressed={selectedSection === sec.section}
                   onClick={() => setSelectedSection(sec.section)}
                 >
                   <span className="cfg-nav-label">
@@ -1595,6 +1603,7 @@ export const CombatConfigTab: React.FC<Props> = ({
                 <button
                   type="button"
                   className={`cfg-nav-item is-quest ${selectedSection === QUEST_REWARDS_SECTION ? "active" : ""}`}
+                  aria-pressed={selectedSection === QUEST_REWARDS_SECTION}
                   onClick={() => setSelectedSection(QUEST_REWARDS_SECTION)}
                 >
                   <span className="cfg-nav-label">

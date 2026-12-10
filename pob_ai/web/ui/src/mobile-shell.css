@@ -1,0 +1,1094 @@
+/* ============================================================================
+ * POB AGENT — 모바일 전용 셸 · 랜딩 · 패시브 트리 터치 · 씬 위젯 · 모달 레이아웃
+ * 데스크톱(>860px) 레이아웃은 그대로 보존하고 <=860px에서만 네이티브 앱형 반응형 UI 활성화
+ * ============================================================================ */
+
+/* 데스크톱 기본 숨김 요소 (모바일 전용 컴포넌트) */
+.topbar-mobile-more,
+.mobile-stats-strip,
+.sidebar-mobile-close,
+.mobile-bottom-nav,
+.mobile-sheet-backdrop,
+.sin-mobile-fab,
+.sin-mobile-backdrop,
+.tree-mobile-inspect-sheet {
+  display: none;
+}
+
+.sin-floating-controls-btns {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+/* 패시브 트리 모바일 인스펙트 카드 (좁은 뷰포트·터치 공용 표시) */
+.tree-mobile-inspect-sheet {
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 54px;
+  max-height: min(52vh, 400px);
+  z-index: 58;
+  background: rgba(11, 10, 15, 0.97);
+  border: 1px solid rgba(200, 165, 103, 0.48);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+  backdrop-filter: blur(10px);
+}
+
+.tree-mobile-inspect-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(200, 165, 103, 0.22);
+  background: rgba(20, 17, 25, 0.92);
+  flex-shrink: 0;
+}
+
+.tree-mobile-inspect-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--gold);
+  letter-spacing: 0.02em;
+}
+
+.tree-mobile-inspect-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid rgba(200, 165, 103, 0.25);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.tree-mobile-inspect-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 4px 6px;
+}
+
+.tree-mobile-inspect-body .poe-tooltip,
+.tree-mobile-inspect-body > * {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  position: static !important;
+  box-sizing: border-box;
+}
+
+.tree-mobile-inspect-actions {
+  flex-shrink: 0;
+  padding: 8px 10px;
+  border-top: 1px solid rgba(200, 165, 103, 0.22);
+  background: rgba(16, 14, 21, 0.96);
+}
+
+.tree-mobile-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tree-mobile-attr-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tree-mobile-attr-row .tree-mobile-refund-btn {
+  grid-column: 1 / -1;
+}
+
+.tree-mobile-refund-btn {
+  background: rgba(153, 27, 27, 0.34);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+
+/* ============================================================================
+ * 모바일 분기점 (<= 860px) — Codex 탭 CSS와 동일 브레이크포인트 정렬
+ * ============================================================================ */
+@media (max-width: 860px) {
+  html,
+  body,
+  #root {
+    max-width: 100vw;
+    overflow-x: clip;
+  }
+
+  .app-shell {
+    height: 100dvh;
+    min-height: 100dvh;
+    max-width: 100vw;
+    overflow-x: clip;
+  }
+
+  /* ── 1. 랜딩 페이지 (HeroIndex) ─────────────────────────────────────────── */
+  .index-portal {
+    min-height: 100dvh;
+    overflow-x: clip;
+  }
+
+  .index-nav {
+    width: 100%;
+    max-width: 100%;
+    padding: 10px 12px;
+    gap: 8px;
+    box-sizing: border-box;
+    flex-wrap: nowrap;
+  }
+
+  .index-brand {
+    min-width: 0;
+    gap: 6px;
+    flex-shrink: 1;
+  }
+
+  .index-brand-wordmark {
+    font-size: 13.5px;
+    white-space: nowrap;
+    letter-spacing: 0.06em;
+  }
+
+  .index-brand-sep,
+  .index-brand-tag,
+  .index-engine-group,
+  .index-nav .topbar-sep {
+    display: none;
+  }
+
+  .index-nav-right {
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .index-center {
+    width: 100%;
+    max-width: 100%;
+    padding: 18px 14px calc(24px + env(safe-area-inset-bottom));
+    box-sizing: border-box;
+  }
+
+  .index-title {
+    font-size: clamp(26px, 8.2vw, 38px);
+    line-height: 1.15;
+  }
+
+  .index-subtitle {
+    font-size: 13px;
+    line-height: 1.55;
+    padding: 0 2px;
+  }
+
+  .omnibox-wrap {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .omnibox {
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .omnibox-input {
+    min-width: 0;
+    flex: 1 1 180px;
+    font-size: 16px; /* iOS Safari 포커스 자동 줌 방지 */
+    padding: 6px 4px;
+  }
+
+  .omnibox-submit {
+    width: 100%;
+    justify-content: center;
+    min-height: 42px;
+    font-size: 13.5px;
+  }
+
+  .omnibox-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    width: 100%;
+  }
+
+  .omnibox-actions .ghost-action {
+    width: 100%;
+    justify-content: center;
+    min-height: 38px;
+    padding: 7px 8px;
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .recent-builds-wrap {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  /* ── 2. 워크스페이스 상단바 (단일 46px 슬림 행, 오버플로 0) ─────────────── */
+  .topbar-unified {
+    height: 46px;
+    min-height: 46px;
+    padding: 0 8px;
+    gap: 6px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .topbar-left {
+    min-width: 0;
+    gap: 5px;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .brand-home-btn {
+    font-size: 12.5px;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+    padding: 0;
+  }
+
+  .brand-beta-badge.is-compact {
+    font-size: 9px;
+    padding: 1px 4px;
+    flex-shrink: 0;
+  }
+
+  .topbar-left .topbar-sep,
+  .topbar-build-name,
+  .topbar-name-input,
+  .topbar-nav,
+  .topbar-desktop-only {
+    display: none !important;
+  }
+
+  .topbar-right {
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .topbar-advisor-btn {
+    height: 30px;
+    padding: 0 9px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  .topbar-util-group {
+    padding: 0;
+    border: none;
+    background: transparent;
+    gap: 4px;
+  }
+
+  .topbar-util-group .topbar-icon-btn.topbar-mobile-keep,
+  .topbar-mobile-more {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+  }
+
+  .topbar-mobile-more.is-active {
+    border-color: rgba(200, 165, 103, 0.65);
+    color: var(--gold);
+    background: rgba(200, 165, 103, 0.14);
+  }
+
+  /* ── 3. 모바일 실시간 스탯 요약 스트립 & 풀폭 스탯 드로어 ───────────────── */
+  .mobile-stats-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    height: 36px;
+    min-height: 36px;
+    padding: 0 10px;
+    background: linear-gradient(180deg, rgba(20, 18, 26, 0.98), rgba(13, 12, 18, 0.98));
+    border: none;
+    border-bottom: 1px solid rgba(200, 165, 103, 0.22);
+    color: var(--text);
+    cursor: pointer;
+    flex-shrink: 0;
+    box-sizing: border-box;
+    text-align: left;
+  }
+
+  .mobile-stats-strip.is-open {
+    border-bottom-color: rgba(200, 165, 103, 0.55);
+    background: rgba(28, 23, 34, 0.98);
+  }
+
+  .mobile-stats-ident {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex-shrink: 1;
+    overflow: hidden;
+  }
+
+  .mobile-stats-class {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-stats-metrics {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .mobile-stat-chip {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .mobile-stat-chip .k {
+    color: var(--text-muted);
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .mobile-stat-chip .v {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mobile-stat-chip .v.gold {
+    color: var(--gold);
+  }
+
+  .mobile-stat-chip .v.good {
+    color: var(--good);
+  }
+
+  .mobile-stat-health {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 5px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 700;
+  }
+
+  .mobile-stat-health.is-ok {
+    color: var(--good);
+    background: rgba(74, 222, 128, 0.12);
+  }
+
+  .mobile-stat-health.is-warn {
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.14);
+  }
+
+  .mobile-stat-health.is-err {
+    color: #f87171;
+    background: rgba(248, 113, 113, 0.16);
+  }
+
+  .mobile-stats-chevron {
+    display: inline-flex;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  /* 워크스페이스: 좌측 사이드바 기본 숨김 -> <main>에 100% 너비 확보! */
+  .workspace {
+    position: relative;
+    flex: 1 1 0;
+    min-height: 0;
+    width: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  .sidebar {
+    display: none !important;
+  }
+
+  .sidebar.is-mobile-open {
+    display: flex !important;
+    flex-direction: column;
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    top: 86px;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    z-index: 64;
+    border: 1px solid rgba(200, 165, 103, 0.45);
+    border-radius: 12px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.78);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .sidebar-desktop-collapse {
+    display: none !important;
+  }
+
+  .sidebar-mobile-close {
+    display: inline-flex !important;
+    width: 30px;
+    height: 30px;
+  }
+
+  .main-area {
+    width: 100% !important;
+    min-width: 0 !important;
+    flex: 1 1 auto;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .tab-body {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 10px 10px 76px;
+    box-sizing: border-box;
+  }
+
+  .tab-body.no-pad {
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .workspace-error-strip {
+    padding: 6px 10px;
+    font-size: 11.5px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .app-toast {
+    left: 12px;
+    right: 12px;
+    bottom: calc(68px + env(safe-area-inset-bottom));
+    transform: none;
+    justify-content: center;
+    text-align: center;
+    max-width: calc(100vw - 24px);
+  }
+
+  /* ── 4. 모바일 하단 5탭 고정 내비게이션 바 ──────────────────────────────── */
+  .mobile-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    width: 100%;
+    background: linear-gradient(180deg, rgba(16, 15, 22, 0.98), rgba(10, 9, 14, 0.99));
+    border-top: 1px solid rgba(200, 165, 103, 0.28);
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
+    flex-shrink: 0;
+    z-index: 52;
+    box-sizing: border-box;
+  }
+
+  .mobile-tab-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-height: 46px;
+    padding: 4px 2px;
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    position: relative;
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+
+  .mobile-tab-btn.active {
+    color: var(--gold);
+    background: rgba(200, 165, 103, 0.12);
+  }
+
+  .mobile-tab-icon {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mobile-tab-dot {
+    position: absolute;
+    top: -2px;
+    right: -5px;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+  }
+
+  .mobile-tab-dot.dot-good {
+    background: var(--good);
+  }
+
+  .mobile-tab-dot.dot-warn {
+    background: #fbbf24;
+  }
+
+  .mobile-tab-dot.dot-error {
+    background: #f87171;
+  }
+
+  .mobile-tab-badge {
+    position: absolute;
+    top: -5px;
+    right: -11px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    border-radius: 999px;
+    background: rgba(200, 165, 103, 0.25);
+    border: 1px solid rgba(200, 165, 103, 0.5);
+    color: var(--gold);
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 12px;
+    text-align: center;
+  }
+
+  /* ── 5. 모바일 오버레이 백드롭 & 더보기(⋯) 바텀 시트 ───────────────────── */
+  .mobile-sheet-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 8, 0.66);
+    backdrop-filter: blur(3px);
+    z-index: 60;
+  }
+
+  .mobile-menu-backdrop {
+    z-index: 78;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+  }
+
+  .mobile-menu-sheet {
+    width: 100%;
+    max-height: 82dvh;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    background: #121118;
+    border: 1px solid rgba(200, 165, 103, 0.42);
+    border-radius: 14px;
+    padding: 12px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.78);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-sizing: border-box;
+  }
+
+  .mobile-menu-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--gold);
+    font-size: 14px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(200, 165, 103, 0.18);
+  }
+
+  .mobile-menu-rename {
+    display: flex;
+    gap: 6px;
+  }
+
+  .mobile-menu-rename .input-field {
+    flex: 1;
+    min-width: 0;
+    font-size: 16px;
+  }
+
+  .mobile-menu-row-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .mobile-menu-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .mobile-menu-action {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(200, 165, 103, 0.2);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--text);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+    box-sizing: border-box;
+  }
+
+  .mobile-menu-action:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .mobile-menu-action span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mobile-menu-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-top: 8px;
+    border-top: 1px solid rgba(200, 165, 103, 0.18);
+  }
+
+  /* ── 6. 빌드 추천 어드바이저 드로어 -> 모바일 풀스크린 시트 ─────────────── */
+  .advisor-drawer {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: 100dvh !important;
+    z-index: 70 !important;
+    border-left: none !important;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .advisor-expand-desktop-only {
+    display: none !important;
+  }
+
+  .advisor-drawer-head {
+    padding: 10px 12px;
+  }
+
+  .advisor-drawer-body {
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+  }
+
+  /* ── 7. 패시브 트리 HUD · 하단 검색 독 · 겹쳐보기 범례 ─────────────────── */
+  .studio-shell,
+  .studio-tree-pane,
+  .tree-canvas-wrap {
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .tree-hud-top-left {
+    top: 8px !important;
+    left: 8px !important;
+    right: 8px !important;
+    max-width: calc(100% - 16px) !important;
+  }
+
+  .tree-hud-bar {
+    width: 100%;
+    max-width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 5px 6px;
+    box-sizing: border-box;
+  }
+
+  .tree-char-controls {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .tree-char-controls::-webkit-scrollbar,
+  .tree-ws-controls::-webkit-scrollbar,
+  .tree-diff-hud::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tree-char-select {
+    flex: 1 1 0;
+    min-width: 84px;
+    max-width: 140px;
+    font-size: 12px;
+    height: 30px;
+    padding: 2px 6px;
+  }
+
+  .tree-level-wrap {
+    flex-shrink: 0;
+    height: 30px;
+    padding: 0 5px;
+  }
+
+  .tree-level-input {
+    width: 38px !important;
+    font-size: 13px;
+  }
+
+  .tree-ws-controls {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .tree-ws-seg {
+    flex-shrink: 0;
+  }
+
+  .ws-btn {
+    white-space: nowrap !important;
+    font-size: 11px;
+    padding: 4px 7px;
+  }
+
+  .tree-ws-banner-inline {
+    font-size: 11px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tree-diff-hud-wrap {
+    top: auto !important;
+    bottom: 54px !important;
+    left: 8px !important;
+    right: 68px !important;
+    align-items: flex-start !important;
+    max-width: calc(100% - 76px);
+  }
+
+  .tree-diff-hud {
+    max-width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .tree-diff-hud .hud-chip {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .tree-hud-bottom {
+    left: 8px !important;
+    right: 8px !important;
+    bottom: 8px !important;
+    transform: none !important;
+    width: auto !important;
+    max-width: calc(100% - 16px) !important;
+    padding: 4px 6px !important;
+    gap: 5px !important;
+    box-sizing: border-box;
+    flex-wrap: nowrap;
+  }
+
+  .tree-dock-search {
+    flex: 1 1 0;
+    min-width: 0;
+    width: auto !important;
+  }
+
+  .tree-dock-input {
+    width: 100% !important;
+    min-width: 0 !important;
+    font-size: 16px !important; /* iOS 자동 줌 방지 */
+    height: 30px;
+  }
+
+  .tree-dock-sep,
+  .tree-dock-history,
+  .hud-help-dot {
+    display: none !important;
+  }
+
+  .tree-dock-btns {
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .tree-dock-btns .hud-chip {
+    padding: 5px 7px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .tree-dock-zoom {
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .tree-dock-zoom .hud-icon-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .tree-mode-notice {
+    left: 10px;
+    right: 10px;
+    bottom: 56px;
+    transform: none;
+    max-width: calc(100% - 20px);
+    text-align: center;
+  }
+
+  /* ── 8. 씬(Sin) 모바일 원형 FAB & 풀폭 채팅 바텀 시트 ───────────────────── */
+  .sin-mobile-fab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    position: fixed;
+    right: 12px;
+    bottom: calc(68px + env(safe-area-inset-bottom));
+    width: 50px;
+    height: 50px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1.5px solid rgba(200, 165, 103, 0.72);
+    background: radial-gradient(circle at 50% 35%, #231c2e 0%, #0d0b12 85%);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.7), 0 0 16px rgba(200, 165, 103, 0.22);
+    cursor: pointer;
+    z-index: 56;
+    overflow: visible;
+  }
+
+  .sin-mobile-fab.above-tree-dock {
+    bottom: calc(114px + env(safe-area-inset-bottom));
+  }
+
+  .sin-mobile-fab-img {
+    width: 46px;
+    height: 46px;
+    border-radius: 999px;
+    object-fit: cover;
+    object-position: 50% 18%;
+    pointer-events: none;
+  }
+
+  .sin-mobile-fab .sin-error-badge {
+    top: -4px;
+    right: -4px;
+  }
+
+  .sin-mobile-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(4, 4, 8, 0.65);
+    backdrop-filter: blur(3px);
+    z-index: 74;
+  }
+
+  .sin-speech-viewport.is-mobile-sheet {
+    position: fixed !important;
+    left: 8px !important;
+    right: 8px !important;
+    bottom: calc(8px + env(safe-area-inset-bottom)) !important;
+    top: auto !important;
+    width: auto !important;
+    max-width: calc(100vw - 16px) !important;
+    max-height: 80dvh !important;
+    z-index: 76 !important;
+  }
+
+  .sin-speech-viewport.is-mobile-sheet .sin-dialogue-stage {
+    width: 100%;
+    max-width: 100%;
+    max-height: 80dvh;
+    background: rgba(13, 12, 18, 0.98);
+    border: 1px solid rgba(200, 165, 103, 0.45);
+    border-radius: 14px;
+    padding: 10px;
+    box-shadow: 0 20px 52px rgba(0, 0, 0, 0.82);
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  .sin-speech-viewport.is-mobile-sheet .sin-floating-controls {
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 8px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid rgba(200, 165, 103, 0.2);
+  }
+
+  .sin-mobile-sheet-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .sin-mobile-sheet-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    object-fit: cover;
+    object-position: 50% 18%;
+    border: 1px solid rgba(200, 165, 103, 0.6);
+    flex-shrink: 0;
+  }
+
+  .sin-mobile-sheet-title {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.2;
+  }
+
+  .sin-mobile-sheet-title strong {
+    font-size: 13px;
+    color: var(--gold);
+  }
+
+  .sin-mobile-sheet-title span {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .sin-speech-viewport.is-mobile-sheet .sin-bubble-stream {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: hidden;
+    padding: 4px 2px;
+  }
+
+  .sin-speech-viewport.is-mobile-sheet .sin-bubble,
+  .sin-speech-viewport.is-mobile-sheet .sin-reply-bubble,
+  .sin-speech-viewport.is-mobile-sheet .sin-user-bubble {
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+  }
+
+  .sin-speech-viewport.is-mobile-sheet .sin-bubble-row.has-tail .sin-reply-bubble::after {
+    display: none;
+  }
+
+  .sin-speech-viewport.is-mobile-sheet .sin-followups {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .sin-speech-viewport.is-mobile-sheet .sin-chip,
+  .sin-speech-viewport.is-mobile-sheet .sin-followup-chip,
+  .sin-speech-viewport.is-mobile-sheet .sin-quick-btn {
+    max-width: 100% !important;
+    white-space: normal !important;
+    text-align: left;
+    line-height: 1.35;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    box-sizing: border-box;
+  }
+
+  .sin-speech-viewport.is-mobile-sheet .sin-capsule-input {
+    font-size: 16px; /* iOS 자동 줌 방지 */
+  }
+
+  /* ── 9. 모달 공통 (가져오기 · 내보내기 · 버그 제보) ─────────────────────── */
+  .modal-backdrop,
+  .feedback-modal-backdrop {
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
+    align-items: flex-end;
+  }
+
+  .modal-card,
+  .feedback-modal-card {
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: calc(100dvh - 20px);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    border-radius: 14px;
+    padding: 14px 12px calc(16px + env(safe-area-inset-bottom));
+    box-sizing: border-box;
+  }
+
+  .modal-card input,
+  .modal-card textarea,
+  .modal-card select,
+  .feedback-modal-card input,
+  .feedback-modal-card textarea,
+  .feedback-modal-card select {
+    font-size: 16px;
+  }
+}
+
+/* 초소형 모바일(<= 420px) 미세 여백 보정 */
+@media (max-width: 420px) {
+  .brand-home-btn {
+    font-size: 11.5px;
+  }
+
+  .topbar-advisor-btn {
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+  .tree-dock-btns .hud-chip {
+    padding: 5px 5px;
+    font-size: 10.5px;
+  }
+}

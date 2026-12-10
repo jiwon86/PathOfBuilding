@@ -1,4 +1,4 @@
-"""Decode a user-supplied PoB build before choosing which game's engine to start."""
+"""Encode native PoB exports and decode them before choosing a game engine."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from xml.etree import ElementTree
 
 from pob_ai.games import GameId
 
-_MAX_XML = 16 * 1024 * 1024
+MAX_BUILD_INPUT_BYTES = 16 * 1024 * 1024
+
+
+class BuildInputTooLarge(ValueError):
+    """The supplied input or decoded XML exceeds its byte limit."""
 
 
 class _BuildTree(ElementTree.TreeBuilder):
@@ -18,28 +22,41 @@ class _BuildTree(ElementTree.TreeBuilder):
         raise ValueError("PoB build XML cannot contain a document type declaration")
 
 
+def encode_build(xml: str) -> str:
+    """Encode saved PoB XML in the native padded, URL-safe share format."""
+    compressed = zlib.compress(xml.encode("utf-8"), zlib.Z_BEST_COMPRESSION)
+    return base64.urlsafe_b64encode(compressed).decode("ascii")
+
+
 def decode_build(text: str) -> tuple[GameId, str]:
     """Return the game and XML of a native build or base64/zlib share code."""
-    if len(text) > _MAX_XML:
-        raise ValueError("PoB build input exceeds 16 MiB")
+    size = len(text)
+    if size <= MAX_BUILD_INPUT_BYTES and not text.isascii():
+        try:
+            size = len(text.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise ValueError("PoB build input is not valid UTF-8 text") from exc
+    if size > MAX_BUILD_INPUT_BYTES:
+        raise BuildInputTooLarge(
+            f"PoB build input exceeds {MAX_BUILD_INPUT_BYTES:,} bytes"
+        )
     xml = text.strip().removeprefix("\ufeff").strip()
     if not xml:
         raise ValueError("expected PoB XML or a share code")
-    if xml.startswith("<"):
-        if len(xml.encode("utf-8")) > _MAX_XML:
-            raise ValueError("PoB build XML exceeds 16 MiB")
-    else:
+    if not xml.startswith("<"):
         try:
             encoded = "".join(xml.split()).encode("ascii")
             compressed = base64.b64decode(
                 encoded + b"=" * (-len(encoded) % 4), altchars=b"-_", validate=True
             )
             decoder = zlib.decompressobj()
-            document = decoder.decompress(compressed, _MAX_XML + 1)
+            document = decoder.decompress(compressed, MAX_BUILD_INPUT_BYTES + 1)
         except (binascii.Error, UnicodeEncodeError, zlib.error) as exc:
             raise ValueError("invalid PoB share code") from exc
-        if len(document) > _MAX_XML:
-            raise ValueError("PoB build XML exceeds 16 MiB")
+        if len(document) > MAX_BUILD_INPUT_BYTES:
+            raise BuildInputTooLarge(
+                f"PoB build XML exceeds {MAX_BUILD_INPUT_BYTES:,} bytes"
+            )
         if not decoder.eof or decoder.unused_data:
             raise ValueError("incomplete or trailing data in PoB share code")
         try:

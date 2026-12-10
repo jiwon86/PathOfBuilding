@@ -1,8 +1,8 @@
 -- pob_ai engine bridge: real zlib for the headless engine.
 --
 -- SimpleGraphic provides Inflate/Deflate to the desktop app. The headless definitions in
--- src/_SimpleGraphic.def.lua are stubs that return "", so this module binds the zlib that ships in
--- runtime/ (zlib1.dll, already loaded into the process by the Python host) through LuaJIT's FFI.
+-- src/_SimpleGraphic.def.lua are stubs that return "", so this module binds real zlib through LuaJIT's FFI.
+-- Windows uses the PoB runtime's zlib1.dll that the Python host loaded by path. Linux uses system zlib.
 local ffi = require("ffi")
 
 ffi.cdef [[
@@ -115,7 +115,7 @@ local M = { }
 
 --- Replace the headless Inflate/Deflate stubs with working implementations.
 function M.install()
-	zlib = ffi.load("zlib1")
+	zlib = ffi.load(ffi.os == "Windows" and "zlib1" or "libz.so.1")
 	Inflate = inflate
 	Deflate = deflate
 end

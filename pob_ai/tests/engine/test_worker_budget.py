@@ -5,13 +5,48 @@ from pathlib import Path
 import subprocess
 import sys
 
-from pob_ai.engine import Engine
+import pytest
+
+from pob_ai.engine import Engine, worker_limit, worker_status
 from pob_ai.engine._workers import (
     BUDGET,
+    _default_worker_limit,
     available_memory,
     memory_slots,
     under_pressure,
 )
+
+
+def test_default_limit_leaves_a_web_server_engines_for_its_visitors() -> None:
+    # Half the logical CPUs, at least two (a build and its independent copy), at most four. On
+    # eight virtual CPUs a server running two recommendation engines still has two for visitors.
+    cpus = (None, 1, 2, 4, 6, 8, 16, 32)
+    assert [_default_worker_limit(n) for n in cpus] == [2, 2, 2, 2, 3, 4, 4, 4]
+
+
+def test_a_configured_limit_is_taken_as_given_or_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", "12")
+    assert worker_limit() == 12
+    assert worker_status()["limit"] == 12 and worker_status()["primaryLimit"] == 12
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", "1")
+    assert worker_status()["limit"] == 1 and worker_status()["primaryLimit"] == 2
+    for wrong in ("0", "13", "four", "4.0", " 4", "٤"):
+        monkeypatch.setenv("POB_AI_MAX_WORKERS", wrong)
+        with pytest.raises(ValueError, match="POB_AI_MAX_WORKERS"):
+            worker_limit()
+
+
+def test_status_counts_the_worker_an_engine_holds() -> None:
+    with Engine(workers=1) as engine:
+        engine.new_build()
+        during = worker_status()
+        assert during["active"] >= 1 and during["starting"] == 0
+        assert during["waiting"] == 0
+        memory = during["availableMemory"]
+        assert memory is None or memory > 0
+    assert worker_status()["active"] == during["active"] - 1
 
 
 def test_physical_memory_admission() -> None:

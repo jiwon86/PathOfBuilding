@@ -3,6 +3,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ChevronRight,
   Loader2,
   Plus,
   RefreshCw,
@@ -26,6 +27,7 @@ import type {
 } from "../types";
 import { usePoeKeywords } from "./PoeKeywords";
 import { PoeGemTooltip, type PlayerRequirementContext } from "./PoeTooltip";
+import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
 
 interface Props {
   state: BuildState;
@@ -55,6 +57,7 @@ interface HoverGemState {
   iconUrl?: string | null;
   rect: DOMRect;
   loading?: boolean;
+  previewError?: string;
 }
 
 const SLOT_KO: Record<string, string> = {
@@ -284,6 +287,9 @@ export const SkillsTab: React.FC<Props> = ({
 }) => {
   const { isKo, t } = useI18n();
   const { translateGem } = useGameI18n();
+  const compact = useCompactWorkspace();
+  const [candidateName, setCandidateName] = useState<string | null>(null);
+  const CandidateIcon = compact ? ChevronRight : Plus;
 
   const [drawer, setDrawer] = useState<DrawerMode | null>(null);
   const [brokenIcons, setBrokenIcons] = useState<Set<string>>(() => new Set());
@@ -328,6 +334,7 @@ export const SkillsTab: React.FC<Props> = ({
 
   const scheduleHideHover = () => {
     clearHoverTimer();
+    if (compact) return;
     hideTimerRef.current = window.setTimeout(() => {
       if (!tooltipHoveredRef.current && !hasOpenPopupsRef.current) setHoverGem(null);
     }, 180);
@@ -340,6 +347,12 @@ export const SkillsTab: React.FC<Props> = ({
   }, [hasOpenPopups]);
 
   useEffect(() => () => clearHoverTimer(), []);
+
+  useEffect(() => {
+    clearHoverTimer();
+    setHoverGem(null);
+    setCandidateName(null);
+  }, [compact]);
 
   useEffect(() => {
     previewCacheRef.current.clear();
@@ -501,7 +514,7 @@ export const SkillsTab: React.FC<Props> = ({
   };
 
   const triggerEquippedHover = (gem: GemEntry, el: HTMLElement) => {
-    if (hasOpenPopupsRef.current) return;
+    if (compact || hasOpenPopupsRef.current) return;
     clearHoverTimer();
     setHoverGem({
       key: `eq:${gem.name}:${gem.level}:${gem.quality}`,
@@ -528,7 +541,7 @@ export const SkillsTab: React.FC<Props> = ({
   ) => {
     if (hasOpenPopupsRef.current) return;
     clearHoverTimer();
-    const cacheKey = `cand:${state.game}:${cand.name}:default:0:${cand.support ? 1 : 0}`;
+    const cacheKey = `cand:${state.sessionId}:${state.game}:${cand.name}:default:0:${cand.support ? 1 : 0}`;
     const rect = el.getBoundingClientRect();
     const cached = previewCacheRef.current.get(cacheKey);
     if (cached) {
@@ -571,9 +584,9 @@ export const SkillsTab: React.FC<Props> = ({
             : prev,
         );
       })
-      .catch(() => {
+      .catch((err: Error) => {
         setHoverGem((prev) =>
-          prev && prev.key === cacheKey ? { ...prev, loading: false } : prev,
+          prev && prev.key === cacheKey ? { ...prev, loading: false, previewError: err.message } : prev,
         );
       })
       .finally(() => {
@@ -798,6 +811,31 @@ export const SkillsTab: React.FC<Props> = ({
       ? groups.find((g) => g.index === drawer.groupIndex)
       : undefined;
 
+  const closeCandidate = () => {
+    setCandidateName(null);
+    setHoverGem(null);
+  };
+
+  const equipCandidate = (name: string) => {
+    closeCandidate();
+    if (drawer?.kind === "pick-support" && pickTargetGroup) {
+      const index = drawer.replaceIndex ?? pickTargetGroup.gems.length + 1;
+      onPatchGem({ group: pickTargetGroup.index, index, name, quality: 0, enabled: true });
+      if (drawer.replaceIndex !== undefined) {
+        setDrawer({ kind: "inspect", groupIndex: pickTargetGroup.index, gemIdx: index - 1 });
+      } else if (state.game === "poe2" && pickTargetGroup.gems.length >= (state.profile.maxSupports || 5)) {
+        setDrawer(null);
+      }
+    } else if (drawer?.kind === "add-skill") {
+      if (drawer.replaceGroupIndex) {
+        onPatchGem({ group: drawer.replaceGroupIndex, index: 1, name, quality: 0, enabled: true });
+        setDrawer({ kind: "inspect", groupIndex: drawer.replaceGroupIndex, gemIdx: 0 });
+      } else {
+        handleAddNewGroup(name);
+      }
+    }
+  };
+
   return (
     <div className="skills-board-shell">
       {/* 상단 PoE2 스킬 슬롯 · 정신력 점유 · 혈통 상한 · 스킬 추가 바 */}
@@ -848,7 +886,7 @@ export const SkillsTab: React.FC<Props> = ({
             </span>
           )}
           <span className="skills-board-tip">
-            {t(
+            {compact ? t("젬을 탭해 상세 정보와 장착 옵션을 확인하세요.", "Tap a gem for details and socket options.") : t(
               "소켓 클릭: 상세·교체 · 우클릭: 보조 활성 토글",
               "Click socket: inspect/swap · Right-click: toggle support",
             )}
@@ -929,6 +967,8 @@ export const SkillsTab: React.FC<Props> = ({
                       <button
                         type="button"
                         className={`skill-lead-socket color-${leadColor} ${drawer?.kind === "inspect" && drawer.groupIndex === grp.index && drawer.gemIdx === 0 ? "is-selected" : ""}`}
+                        aria-label={translateGem(state.game, leadGem.name).text}
+                        aria-haspopup={compact ? "dialog" : undefined}
                         onClick={() => openInspect(grp.index, 0)}
                         onMouseEnter={(e) => triggerEquippedHover(leadGem, e.currentTarget)}
                         onMouseLeave={scheduleHideHover}
@@ -1011,8 +1051,10 @@ export const SkillsTab: React.FC<Props> = ({
                                 type="button"
                                 className={`support-socket-cell color-${gem.isLineage ? "lineage" : col} ${!gem.enabled ? "is-off" : ""} ${isUnsupported ? "is-unsupported" : ""} ${isSelected ? "is-selected" : ""}`}
                                 onClick={() => openInspect(grp.index, gemIdx)}
+                                aria-haspopup={compact ? "dialog" : undefined}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
+                                  if (compact) return;
                                   if (busy || (!isPoe2 && grp.source)) return;
                                   onPatchGem({
                                     group: grp.index,
@@ -1124,6 +1166,7 @@ export const SkillsTab: React.FC<Props> = ({
 
         {/* 우측 컨텍스트 슬라이드 드로어 (보조 젬 선택 · 장착 젬 상세/편집 · 새 스킬 추가) */}
         {drawer && (
+          <TabDetailSurface compact={compact} label={t("스킬 젬", "Skill gems")} onClose={() => setDrawer(null)}>
           <aside className="skills-context-drawer">
             {/* 모드 1: 호환 보조 젬 선택 / 교체 */}
             {drawer.kind === "pick-support" && pickTargetGroup && (
@@ -1137,7 +1180,7 @@ export const SkillsTab: React.FC<Props> = ({
                       · {drawer.replaceIndex ? t("보조 교체", "Swap Support") : t("보조 추가", "Add Support")}
                     </div>
                     <div className="drawer-sub">
-                      {t(
+                      {compact ? t("후보를 탭해 상세 정보를 확인하세요.", "Tap a candidate to inspect its details.") : t(
                         "PoB 엔진 기준 실제 호환 보조 젬을 바로 장착합니다",
                         "Real PoB-verified compatible support gems",
                       )}
@@ -1158,7 +1201,7 @@ export const SkillsTab: React.FC<Props> = ({
                     <Search size={13} color="var(--text-muted)" />
                     <input
                       className="input-field"
-                      autoFocus
+                      autoFocus={!compact}
                       style={{ paddingLeft: 28 }}
                       placeholder={t("보조 젬 이름 검색 (한/영)...", "Search support gem...")}
                       value={searchQuery}
@@ -1231,46 +1274,16 @@ export const SkillsTab: React.FC<Props> = ({
                           type="button"
                           className={`drawer-gem-row ${!sup.compatible ? "is-incompat" : ""}`}
                           disabled={busy}
-                          onMouseEnter={(e) =>
-                            triggerCandidateHover(
-                              {
-                                name: sup.name,
-                                support: true,
-                                color: col,
-                                iconUrl: sup.iconUrl,
-                                isLineage: sup.isLineage,
-                                gemFamily: sup.gemFamily,
-                                tags: sup.tags,
-                                description: sup.description,
-                                tier: sup.tier,
-                              },
-                              e.currentTarget,
-                            )
-                          }
+                          onMouseEnter={(e) => {
+                            if (!compact) triggerCandidateHover({ ...sup, support: true, color: col }, e.currentTarget);
+                          }}
                           onMouseLeave={scheduleHideHover}
-                          onClick={() => {
-                            const targetIdx =
-                              drawer.replaceIndex ?? pickTargetGroup.gems.length + 1;
-                            setHoverGem(null);
-                            // level 생략 시 Empower/각성 보조 등 젬 고유 기본 최대 레벨로 안전 장착
-                            onPatchGem({
-                              group: pickTargetGroup.index,
-                              index: targetIdx,
-                              name: sup.name,
-                              quality: 0,
-                              enabled: true,
-                            });
-                            if (drawer.replaceIndex !== undefined) {
-                              setDrawer({
-                                kind: "inspect",
-                                groupIndex: pickTargetGroup.index,
-                                gemIdx: drawer.replaceIndex - 1,
-                              });
-                            } else if (
-                              state.game === "poe2" &&
-                              pickTargetGroup.gems.length >= (state.profile.maxSupports || 5)
-                            ) {
-                              setDrawer(null);
+                          onClick={(e) => {
+                            if (compact) {
+                              setCandidateName(sup.name);
+                              triggerCandidateHover({ ...sup, support: true, color: col }, e.currentTarget);
+                            } else {
+                              equipCandidate(sup.name);
                             }
                           }}
                         >
@@ -1310,7 +1323,7 @@ export const SkillsTab: React.FC<Props> = ({
                               )}
                             </div>
                           </div>
-                          <Plus size={13} className="drawer-gem-plus" />
+                          <CandidateIcon size={13} className="drawer-gem-plus" />
                         </button>
                       );
                     })
@@ -1603,7 +1616,7 @@ export const SkillsTab: React.FC<Props> = ({
                         : t("새 스킬 젬 추가", "Add Active Skill Gem")}
                     </div>
                     <div className="drawer-sub">
-                      {t(
+                      {compact ? t("젬을 탭해 효과를 살펴보고 장착하세요.", "Tap a gem to inspect its effects and socket it.") : t(
                         "마우스를 올리면 상세 PoE 툴팁을 미리 확인할 수 있습니다",
                         "Hover any skill gem to preview its full PoE tooltip",
                       )}
@@ -1624,7 +1637,7 @@ export const SkillsTab: React.FC<Props> = ({
                     <Search size={13} color="var(--text-muted)" />
                     <input
                       className="input-field"
-                      autoFocus
+                      autoFocus={!compact}
                       style={{ paddingLeft: 28 }}
                       placeholder={t("액티브 스킬 젬 검색 (한/영)...", "Search active skill gem...")}
                       value={searchQuery}
@@ -1688,38 +1701,16 @@ export const SkillsTab: React.FC<Props> = ({
                           type="button"
                           className="drawer-gem-row"
                           disabled={busy}
-                          onMouseEnter={(e) =>
-                            triggerCandidateHover(
-                              {
-                                name: g.name,
-                                support: false,
-                                color: col,
-                                iconUrl: g.iconUrl,
-                                tags: g.tags,
-                                description: g.description,
-                                tier: g.tier,
-                              },
-                              e.currentTarget,
-                            )
-                          }
+                          onMouseEnter={(e) => {
+                            if (!compact) triggerCandidateHover({ ...g, support: false, color: col }, e.currentTarget);
+                          }}
                           onMouseLeave={scheduleHideHover}
-                          onClick={() => {
-                            setHoverGem(null);
-                            if (drawer.replaceGroupIndex) {
-                              onPatchGem({
-                                group: drawer.replaceGroupIndex,
-                                index: 1,
-                                name: g.name,
-                                quality: 0,
-                                enabled: true,
-                              });
-                              setDrawer({
-                                kind: "inspect",
-                                groupIndex: drawer.replaceGroupIndex,
-                                gemIdx: 0,
-                              });
+                          onClick={(e) => {
+                            if (compact) {
+                              setCandidateName(g.name);
+                              triggerCandidateHover({ ...g, support: false, color: col }, e.currentTarget);
                             } else {
-                              handleAddNewGroup(g.name);
+                              equipCandidate(g.name);
                             }
                           }}
                         >
@@ -1748,7 +1739,7 @@ export const SkillsTab: React.FC<Props> = ({
                               ))}
                             </div>
                           </div>
-                          <Plus size={13} className="drawer-gem-plus" />
+                          <CandidateIcon size={13} className="drawer-gem-plus" />
                         </button>
                       );
                     })
@@ -1757,11 +1748,29 @@ export const SkillsTab: React.FC<Props> = ({
               </>
             )}
           </aside>
+          </TabDetailSurface>
         )}
       </div>
 
       {/* 마우스 호버 정통 PoE 통합 젬 아트워크 + 플로팅 툴팁 */}
-      {hoverGem && (
+      {compact && drawer && candidateName && hoverGem && (
+        <TabDetailSurface compact label={translateGem(state.game, candidateName).text} onClose={closeCandidate}>
+          <div className="gem-preview-sheet">
+            <div className="drawer-head">
+              <strong className="drawer-title">{translateGem(state.game, candidateName).text}</strong>
+              <button type="button" className="drawer-close-btn" aria-label={t("상세 닫기", "Close details")} onClick={closeCandidate}>
+                <X size={18} />
+              </button>
+            </div>
+            <PoeGemTooltip game={state.game} tooltip={hoverGem.tooltip} iconUrl={hoverGem.iconUrl} playerContext={playerContext} loading={hoverGem.loading} />
+            {hoverGem.previewError && <div className="error-banner" role="alert">{hoverGem.previewError}</div>}
+            <button type="button" className="btn btn-gold" disabled={busy} onClick={() => equipCandidate(candidateName)}>
+              {t("이 젬 장착", "Socket this gem")}
+            </button>
+          </div>
+        </TabDetailSurface>
+      )}
+      {!compact && hoverGem && (
         <PoeGemTooltip
           ref={hoverTooltipRef}
           game={state.game}

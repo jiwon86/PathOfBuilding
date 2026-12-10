@@ -251,6 +251,7 @@ commands["build.set_class"] = function(params)
 	local previousNodes = connect and allocation.capture(spec).nodeIds
 	local mainGroup = connect and build.skillsTab.socketGroupList[build.mainSocketGroup]
 	local mainEffect = mainGroup and build.calcsTab.mainEnv.player.mainSkill.activeEffect
+	local selectedBefore = support.itemSelections()
 	if classId ~= spec.curClassId then
 		-- Build.lua's class dropdown offers ConnectToClass only for a nonempty, disconnected tree.
 		-- It finds the path before allocating any nodes, so a failed search leaves the build intact.
@@ -267,6 +268,8 @@ commands["build.set_class"] = function(params)
 	end
 	support.rebuild(mainGroup, mainEffect)
 	local result = summary()
+	-- PoB2 empties the active off hand when the new tree no longer grants its weapon keystone.
+	result.displaced = support.displacedSlots(selectedBefore)
 	if connect then
 		local removed, added = allocation.difference(spec, previousNodes)
 		result.connected = support.array(added)
@@ -306,10 +309,13 @@ commands["build.set_weapon_set"] = function(params)
 	if not activeSet then
 		support.fail("invalid_argument", "active item set is unavailable")
 	end
+	local selectedBefore = support.itemSelections()
 	activeSet.useSecondWeaponSet = (ws == 2)
 	build.modFlag = true
 	support.rebuild()
-	return summary()
+	local result = summary()
+	result.displaced = support.displacedSlots(selectedBefore)
+	return result
 end
 
 return commands

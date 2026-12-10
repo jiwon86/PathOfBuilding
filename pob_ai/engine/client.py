@@ -597,6 +597,7 @@ class Engine:
         With ``connect=True``, use PoB's Connect Path and retain the selected skill if it survives.
         The summary includes sorted ``connected`` and ``deallocated`` passive IDs and, if the skill
         changes, its names under ``mainSkillChanged``. The path may exceed the passive point budget.
+        ``displaced`` lists the item slots the change emptied (see ``set_tree``).
         """
         return self.call(
             "build.set_class",
@@ -875,7 +876,9 @@ class Engine:
         """Replace the whole passive allocation; fails without changes if any node cannot be allocated.
 
         ``nodes`` is every passive to allocate, cluster jewel passives included. Start nodes follow
-        from the class and are not listed.
+        from the class and are not listed. ``displaced`` lists the item slots the change emptied:
+        PoE2 empties the active off hand when the tree stops granting the keystone it relies on
+        (Giant's Blood, Instruments of Power, Lord of the Wilds).
         """
         effects = (
             {str(node_id): effect for node_id, effect in mastery_effects.items()}
@@ -893,7 +896,10 @@ class Engine:
         )
 
     def set_weapon_set(self, weapon_set: int) -> dict[str, Any]:
-        """Switch the active weapon set (1 or 2) for PoE2 passive/weapon calculations."""
+        """Switch the active weapon set (1 or 2) for PoE2 passive/weapon calculations.
+
+        The summary's ``displaced`` lists any item slots PoB emptied in doing so.
+        """
         return self.call("build.set_weapon_set", weaponSet=weapon_set)
 
     def allocate(
@@ -909,7 +915,8 @@ class Engine:
 
         That is the node with the shortest path to it, or the node alone when a jewel such as Intuitive
         Leap covers it. The result lists what was ``allocated`` (the node last) and what was
-        ``deallocated`` in turn (the other option of a multiple choice passive).
+        ``deallocated`` in turn (the other option of a multiple choice passive), and ``displaced`` the
+        item slots PoB emptied (see ``set_tree``).
         For PoE2, ``attribute``/``attribute_index`` picks Strength/Dexterity/Intelligence on
         attribute travel nodes and ``weapon_set`` (0/1/2) allocates to Normal or Weapon Set I/II.
         """
@@ -925,7 +932,12 @@ class Engine:
         )
 
     def deallocate(self, node_id: int) -> dict[str, Any]:
-        """Deallocate a node and everything that depends on it."""
+        """Deallocate a node and everything that depends on it.
+
+        The result lists the passives ``deallocated`` and the item slots PoB emptied as a consequence
+        under ``displaced``: in PoE2, the active off hand once Giant's Blood no longer lets it hold a
+        two-handed weapon, for example.
+        """
         return self.call("tree.deallocate", nodeId=node_id)
 
     def prepare_node_delta(
@@ -1007,11 +1019,22 @@ class Engine:
     # ------------------------------------------------------------------------------------------
 
     def item_slots(self) -> list[dict[str, Any]]:
-        """All item slots (equipment, flasks, jewel sockets) with what they hold."""
+        """All item slots (equipment, flasks, jewel sockets) with what they hold.
+
+        The off-hand slots (``Weapon 2``, ``Weapon 2 Swap``) carry ``slotMeta``: ``mainHandSlot``,
+        ``allowedItemTypes`` (what PoB accepts there next to the main hand now), ``canDualWield``
+        (one of those is a weapon), ``dualWieldActive`` (PoB's calculation dual wields with this
+        weapon set), ``giantsBlood``, and, when no weapon fits, ``reasonCode``
+        (``giants_blood_required``, ``two_handed_main_hand`` or ``off_hand_gear_only``) and
+        ``reason`` in words; both are ``None`` otherwise.
+        """
         return self.call("items.slots")["slots"]
 
     def get_item(self, slot: str) -> dict[str, Any]:
-        """The slot's state; ``item`` (with its ``raw`` text) is present when something is equipped."""
+        """The slot's state; ``item`` (with its ``raw`` text) is present when something is equipped.
+
+        Off-hand slots carry ``slotMeta`` as described for ``item_slots``.
+        """
         return self.call("items.get", slot=slot)
 
     def item_modifiers(self, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -1035,6 +1058,7 @@ class Engine:
         runes: Sequence[str] | None = None,
         unique_base: str | None = None,
         flask_active: bool | None = None,
+        rune_sockets: int | None = None,
     ) -> dict[str, Any]:
         """Put an item into a slot: ``raw`` item text, the title of a ``unique``, or a ``craft`` spec.
 
@@ -1046,6 +1070,11 @@ class Engine:
         ``without`` omits explicit lines by their one-based indices from ``item_modifiers``.
         The result includes newly allocated passive IDs in ``allocatedNodeIds``, refunded
         passive IDs in ``deallocated``, and other slots that lost their item in ``displaced``.
+
+        Path of Exile 2 only: ``runes`` fills rune sockets in order ("None" leaves one empty).
+        ``rune_sockets`` gives the item exactly that many sockets, from 0 to the item's
+        ``maxRuneSockets``; the runes given fill the first ones, and without ``runes`` the item
+        keeps its own runes in the sockets that remain. More runes than sockets is refused.
         """
         return self.call(
             "items.equip",
@@ -1064,6 +1093,7 @@ class Engine:
                 without=list(without) if without is not None else None,
                 anoint=anoint,
                 runes=list(runes) if runes is not None else None,
+                runeSockets=rune_sockets,
             ),
         )
 
@@ -1229,6 +1259,10 @@ class Engine:
         lines just for that case, including when the original custom modifiers are off. Jewels that change the tree itself
         (cluster, timeless, Intuitive Leap-like) cannot be stood in for and raise
         ``unsupported_what_if``; equip those and call ``evaluate``.
+
+        A main-hand item, or a passive change that takes away a PoE2 weapon keystone, is judged
+        with the off hands as really making the change leaves them (what ``equip`` and
+        ``deallocate`` report under ``displaced``).
         """
         return self.call(
             "calc.what_if",

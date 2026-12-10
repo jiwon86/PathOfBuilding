@@ -56,11 +56,9 @@ def _dictionary(
     }
 
 
-def _published(
-    path: Path, game: GameId, fingerprint: list[list[int | str]]
-) -> dict[str, Any] | None:
+def _read_localization_snapshot(path: Path, game: GameId) -> dict[str, Any] | None:
     cached = read_snapshot(path, _FORMAT_VERSION)
-    if cached is None or cached["localFingerprint"] != fingerprint:
+    if cached is None:
         return None
     data = cached.get("data")
     if (
@@ -73,7 +71,16 @@ def _published(
         or any(not isinstance(data.get(field), dict) for field in _MAP_FIELDS)
     ):
         return None
-    return data
+    return cached
+
+
+def _published(
+    path: Path, game: GameId, fingerprint: list[list[int | str]]
+) -> dict[str, Any] | None:
+    cached = _read_localization_snapshot(path, game)
+    if cached is None or cached["localFingerprint"] != fingerprint:
+        return None
+    return cached["data"]
 
 
 def _fresh(
@@ -133,6 +140,16 @@ class LocalizationCatalog:
                     "한국어 사전 캐시를 저장할 수 없습니다"
                 ) from exc
             return data
+
+    def read_cached_snapshot(self, game: GameId) -> dict[str, Any]:
+        """Read the last published snapshot for an offline export."""
+        path = self.cache_dir / f"{game}_ko.json"
+        cached = _read_localization_snapshot(path, game)
+        if cached is None:
+            raise LocalizationUnavailableError(
+                f"Missing or incompatible Korean cache: {path}"
+            )
+        return cached
 
     def cached_class_names(self, game: GameId) -> dict[str, str]:
         """Read published character labels or a local export without refreshing sources."""

@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
+from hashlib import file_digest
 import math
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from pob_ai.engine import (
     Engine,
@@ -20,12 +23,24 @@ from pob_ai.engine import (
     blocking_warnings,
     default_poe2_repo_root,
     resolve_repo_root,
+    worker_limit,
+    worker_status,
 )
 from pob_ai.games import GameId
 from pob_ai.validate import describe, judge
 
 from .combat_presets import CONFIG_PRESETS
 from .item_assets import ItemAssets
+from .session_history import (
+    BuildSnapshot,
+    HistoryConflict,
+    HistoryDirection,
+    LegacyFileStamp,
+    SessionHistory,
+    TreeStamp,
+    stored_stamp,
+)
+from .session_store import SessionStore
 
 
 def _clean_json(value: Any) -> Any:
@@ -48,46 +63,76 @@ def has_poe2_checkout() -> bool:
     return (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file()
 
 
-def _configured_worker_limit() -> int:
-    """POB_AI_MAX_WORKERS 환경변수 기반 프로세스 워커 상한을 조회한다."""
-    raw = os.environ.get("POB_AI_MAX_WORKERS")
-    if raw is not None and raw.isascii() and raw.isdecimal():
-        return max(1, min(12, int(raw)))
-    return min(4, max(1, (os.cpu_count() or 1) // 4))
-
-
-_FileStamp = tuple[int, int, int, int] | None
-_TreeStamp = tuple[_FileStamp, ...]
+_TreeStamp = tuple[str | None, ...]
 _TREE_CHANGED = "패시브 트리 파일이 변경됐습니다. 다시 요청하세요."
 
 
-def _file_stamp(path: Path) -> _FileStamp:
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return None
+def _legacy_file_stamp(stat: os.stat_result) -> LegacyFileStamp:
     return stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
 
 
-def _tree_data_stamp(game: GameId, tree_version: str) -> _TreeStamp:
+@lru_cache(maxsize=64)
+def _tree_file_digest(path: Path, stamp: LegacyFileStamp, device: int) -> str:
+    try:
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            digest = file_digest(stream, "sha256").hexdigest()
+        current = path.stat()
+    except FileNotFoundError as exc:
+        raise EngineError(_TREE_CHANGED) from exc
+    if (
+        _legacy_file_stamp(current) != stamp
+        or current.st_dev != device
+        or not os.path.samestat(opened, current)
+    ):
+        raise EngineError(_TREE_CHANGED)
+    return digest
+
+
+def _observe_tree_file(path: Path) -> tuple[str | None, LegacyFileStamp | None]:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None, None
+    stamp = _legacy_file_stamp(stat)
+    return _tree_file_digest(path, stamp, stat.st_dev), stamp
+
+
+@dataclass(frozen=True)
+class _TreeObservation:
+    content: _TreeStamp
+    legacy: tuple[LegacyFileStamp | None, ...]
+
+    def matches(self, saved: TreeStamp) -> bool:
+        return saved == self.content or saved == self.legacy
+
+
+def _observe_tree(game: GameId, tree_version: str) -> _TreeObservation:
     """Identify the installed version table and files a native tree depends on."""
     src = resolve_repo_root(game=game) / "src"
     tree_dir = src / "TreeData" / tree_version
-    return (
-        _file_stamp(src / "GameVersions.lua"),
-        *(
-            _file_stamp(tree_dir / name)
-            for name in ("tree.lua", "tree.json", "sprites.lua")
-        ),
+    paths = (
+        src / "GameVersions.lua",
+        *(tree_dir / name for name in ("tree.lua", "tree.json", "sprites.lua")),
+    )
+    files = tuple(map(_observe_tree_file, paths))
+    return _TreeObservation(
+        tuple(digest for digest, _ in files), tuple(stamp for _, stamp in files)
     )
 
 
-def _game_versions_stamp(game: GameId) -> _FileStamp:
-    return _file_stamp(resolve_repo_root(game=game) / "src" / "GameVersions.lua")
+def _tree_data_stamp(game: GameId, tree_version: str) -> _TreeStamp:
+    return _observe_tree(game, tree_version).content
+
+
+def _game_versions_stamp(game: GameId) -> str | None:
+    return _observe_tree_file(
+        resolve_repo_root(game=game) / "src" / "GameVersions.lua"
+    )[0]
 
 
 def _initial_tree_stamp(
-    game: GameId, tree_version: str, versions_before_boot: _FileStamp
+    game: GameId, tree_version: str, versions_before_boot: str | None
 ) -> _TreeStamp:
     stamp = _tree_data_stamp(game, tree_version)
     if stamp[0] != versions_before_boot:
@@ -107,15 +152,29 @@ class WebSession:
     name: str
     game: GameId
     xml: str
+    saved_tree_stamp: TreeStamp
     engine: Engine | None = None
     summary_cache: dict[str, Any] = field(default_factory=dict)
     engine_tree_stamp: _TreeStamp | None = None
+    saved_engine_revision: int | None = None
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    history: SessionHistory = field(default_factory=SessionHistory)
+    verify_saved_stamp: bool = False
+    has_uncommitted_snapshot: bool = False
+    closed: bool = False
 
-    def touch(self) -> None:
-        self.updated_at = time.time()
+    def checkpoint(self) -> BuildSnapshot:
+        with self.lock:
+            if self.closed:
+                raise KeyError(f"세션을 찾을 수 없습니다: {self.session_id}")
+            return BuildSnapshot(
+                self.xml,
+                self.name,
+                self.summary_cache["treeVersion"],
+                self.saved_tree_stamp,
+            )
 
 
 class WebSessionManager:
@@ -127,13 +186,18 @@ class WebSessionManager:
         max_sessions: int = 3,
         engine_factory: Callable[[GameId], Engine] | None = None,
         item_assets: ItemAssets | None = None,
+        session_store: SessionStore | None = None,
     ) -> None:
         self._max_sessions = max(1, max_sessions)
         self._engine_factory = engine_factory or (
             lambda game: Engine(game=game, workers=1)
         )
         self._item_assets = item_assets if item_assets is not None else ItemAssets()
-        self._sessions: OrderedDict[str, WebSession] = OrderedDict()
+        self._store = session_store
+        # Preserve identity while a request holds a cold session. Only live workers
+        # and snapshots without a durable copy need to stay strongly referenced.
+        self._sessions: WeakValueDictionary[str, WebSession] = WeakValueDictionary()
+        self._resident_sessions: OrderedDict[str, WebSession] = OrderedDict()
         self._lock = threading.RLock()
         self._layout_cache: dict[
             tuple[GameId, str], tuple[_TreeStamp, dict[str, Any]]
@@ -146,16 +210,24 @@ class WebSessionManager:
 
     def _effective_live_cap(self, *, reserve: int = 0) -> int:
         """예약 워커 수를 제외한 동시 활성 세션 엔진 상한을 계산한다."""
-        worker_cap = max(1, _configured_worker_limit())
-        budget_cap = max(0, worker_cap - reserve)
+        budget_cap = max(0, worker_limit() - reserve)
         return min(self._max_sessions, budget_cap)
+
+    def runtime_counts(self) -> dict[str, int]:
+        with self._lock:
+            live = sum(s.engine is not None for s in self._resident_sessions.values())
+        return {
+            "liveEngines": live,
+            "maxLiveEngines": self._effective_live_cap(),
+            "persistedSessions": self._store.count() if self._store is not None else 0,
+        }
 
     def _passivate_one_lru(self, *, exclude_sid: str | None = None) -> bool:
         """가장 오래된 유휴 활성 세션 1건의 XML을 보존하고 엔진 워커를 반납한다."""
         with self._lock:
             candidates = [
                 s
-                for sid, s in self._sessions.items()
+                for sid, s in self._resident_sessions.items()
                 if sid != exclude_sid and s.engine is not None
             ]
         # 1차: 현재 요청이 실행 중이지 않은(락 즉시 획득 가능) 세션 우선 반납
@@ -176,26 +248,28 @@ class WebSessionManager:
                     return True
         return False
 
-    def _passivate_locked(
-        self, session: WebSession, *, require_snapshot: bool = False
-    ) -> None:
+    def _passivate_locked(self, session: WebSession) -> None:
         """`session.lock`을 보유한 상태에서 최신 XML을 저장하고 엔진을 닫는다."""
         eng = session.engine
         if eng is None:
             return
-        try:
-            session.xml = eng.save_xml()
-            session.summary_cache = dict(eng.summary())
-        except Exception:
-            if require_snapshot:
-                raise
+        if eng.revision != session.saved_engine_revision:
+            xml = eng.save_xml()
+            summary = dict(eng.summary())
+            session.xml, session.summary_cache = xml, summary
+            session.has_uncommitted_snapshot = True
+        self._release_engine(session)
+
+    def _release_engine(self, session: WebSession) -> None:
+        """Detach a worker and release any snapshot already in SQLite."""
+        engine = session.engine
         session.engine = None
         session.engine_tree_stamp = None
-        try:
-            eng.close()
-        except Exception:
-            if require_snapshot:
-                raise
+        if self._store is not None and not session.has_uncommitted_snapshot:
+            with self._lock:
+                self._resident_sessions.pop(session.session_id, None)
+        if engine is not None:
+            engine.close()
 
     def release_worker_slot(
         self, *, reserve: int = 1, exclude_sid: str | None = None
@@ -206,10 +280,12 @@ class WebSessionManager:
             with self._lock:
                 live_count = sum(
                     1
-                    for sid, s in self._sessions.items()
+                    for sid, s in self._resident_sessions.items()
                     if sid != exclude_sid and s.engine is not None
                 )
-            if live_count <= cap:
+            budget = worker_status()
+            free = budget["primaryLimit"] - budget["active"]
+            if live_count <= cap and free >= reserve:
                 return
             if not self._passivate_one_lru(exclude_sid=exclude_sid):
                 return
@@ -218,10 +294,19 @@ class WebSessionManager:
     def use_engine(self, session: WebSession) -> Iterator[Engine]:
         """세션 락을 보유한 채 활성 엔진을 보장하고 반환한다(패시베이션 시 자동 복원)."""
         with session.lock:
+            if session.closed:
+                raise KeyError(f"세션을 찾을 수 없습니다: {session.session_id}")
             if session.engine is None:
                 self.release_worker_slot(reserve=1, exclude_sid=session.session_id)
                 version = str(session.summary_cache["treeVersion"])
-                stamp = _tree_data_stamp(session.game, version)
+                observed = _observe_tree(session.game, version)
+                if (
+                    self._store is not None or session.verify_saved_stamp
+                ) and not observed.matches(session.saved_tree_stamp):
+                    raise HistoryConflict(
+                        "tree_data_changed",
+                        "저장된 빌드와 설치된 패시브 트리 데이터가 다릅니다",
+                    )
                 engine = self._engine_factory(session.game)
                 try:
                     summary = engine.load_xml(session.xml, session.name)
@@ -229,17 +314,18 @@ class WebSessionManager:
                         raise EngineError(
                             f"세션의 패시브 트리 버전 {version}을(를) 다시 열지 못했습니다"
                         )
-                    if _tree_data_stamp(session.game, version) != stamp:
+                    if _tree_data_stamp(session.game, version) != observed.content:
                         raise EngineError(_TREE_CHANGED)
                 except Exception:
                     engine.close()
                     raise
                 session.engine = engine
-                session.engine_tree_stamp = stamp
+                session.engine_tree_stamp = observed.content
+                session.saved_engine_revision = engine.revision
+                session.verify_saved_stamp = False
             with self._lock:
-                if session.session_id in self._sessions:
-                    self._sessions.move_to_end(session.session_id)
-            session.touch()
+                self._resident_sessions[session.session_id] = session
+                self._resident_sessions.move_to_end(session.session_id)
             yield session.engine
 
     def create_from_xml(
@@ -259,19 +345,18 @@ class WebSessionManager:
         except Exception:
             engine.close()
             raise
-        sid = uuid4().hex[:12]
+        sid = uuid4().hex
         session = WebSession(
             session_id=sid,
             name=name,
             game=game,
             xml=saved_xml,
+            saved_tree_stamp=stamp,
             engine=engine,
             summary_cache=summary,
             engine_tree_stamp=stamp,
         )
-        with self._lock:
-            self._sessions[sid] = session
-        return session
+        return self._register(session)
 
     def create_new(
         self,
@@ -293,7 +378,10 @@ class WebSessionManager:
             engine.new_build(name)
             engine.set_class(class_name, ascendancy, bloodline)
             engine.set_level(level)
-            groups = [*([] if main_skill is None else [main_skill]), *(other_skills or [])]
+            groups = [
+                *([] if main_skill is None else [main_skill]),
+                *(other_skills or []),
+            ]
             if groups:
                 engine.set_skills(groups)
             saved_xml = engine.save_xml()
@@ -304,38 +392,155 @@ class WebSessionManager:
         except Exception:
             engine.close()
             raise
-        sid = uuid4().hex[:12]
+        sid = uuid4().hex
         session = WebSession(
             session_id=sid,
             name=name,
             game=game,
             xml=saved_xml,
+            saved_tree_stamp=stamp,
             engine=engine,
             summary_cache=summary,
             engine_tree_stamp=stamp,
         )
+        return self._register(session)
+
+    def _persist(
+        self,
+        session: WebSession,
+        build: BuildSnapshot,
+        history: SessionHistory,
+        summary: dict[str, Any],
+        updated_at: float,
+        expected_revision: int | None,
+    ) -> tuple[str, ...]:
+        if self._store is None:
+            return ()
+        return self._store.save(
+            {
+                "sessionId": session.session_id,
+                "game": session.game,
+                "name": build.name,
+                "xml": build.xml,
+                "treeStamp": build.stamp,
+                "summary": summary,
+                "revision": history.revision,
+                "history": history.record(),
+                "createdAt": session.created_at,
+                "updatedAt": updated_at,
+            },
+            expected_revision=expected_revision,
+        )
+
+    def _register(self, session: WebSession) -> WebSession:
+        assert session.engine is not None
+        session.saved_engine_revision = session.engine.revision
+        try:
+            evicted = self._persist(
+                session,
+                session.checkpoint(),
+                session.history,
+                session.summary_cache,
+                session.updated_at,
+                None,
+            )
+        except Exception:
+            session.engine.close()
+            raise
         with self._lock:
-            self._sessions[sid] = session
+            self._sessions[session.session_id] = session
+            self._resident_sessions[session.session_id] = session
+            cached = [
+                old for sid in evicted if (old := self._sessions.get(sid)) is not None
+            ]
+        for old in cached:
+            with old.lock:
+                self._discard(old)
         return session
 
-    def get(self, session_id: str) -> WebSession:
+    def _discard(self, session: WebSession) -> None:
+        """Release a cached session under its lock, leaving durable storage to the caller."""
         with self._lock:
-            session = self._sessions.get(session_id)
-            if session is None:
-                raise KeyError(f"세션을 찾을 수 없습니다: {session_id}")
-            self._sessions.move_to_end(session_id)
-            session.touch()
-            return session
+            if self._sessions.get(session.session_id) is session:
+                del self._sessions[session.session_id]
+                self._resident_sessions.pop(session.session_id, None)
+        session.closed = True
+        if session.engine is not None:
+            session.engine.close()
+            session.engine = None
 
-    def rename(self, session: WebSession, name: str) -> None:
-        """Keep the live display name and the metadata used to reopen the XML in sync."""
-        with self.use_engine(session) as engine:
-            session.summary_cache = engine.set_name(name)
-            session.name = session.summary_cache["name"]
+    def get(self, session_id: str) -> WebSession:
+        store = self._store
+        while True:
+            with self._lock:
+                session = self._sessions.get(session_id)
+            if session is not None:
+                with session.lock:
+                    if session.closed:
+                        continue
+                    if (
+                        store is None
+                        or store.access(session_id) == session.history.revision
+                    ):
+                        with self._lock:
+                            if session_id in self._resident_sessions:
+                                self._resident_sessions.move_to_end(session_id)
+                        return session
+                    self._discard(session)
+                    continue
+
+            row = store.get(session_id) if store is not None else None
+            if store is None or row is None:
+                break
+            restored = WebSession(
+                session_id=session_id,
+                game=row["game"],
+                name=row["name"],
+                xml=row["xml"],
+                saved_tree_stamp=stored_stamp(row["treeStamp"]),
+                summary_cache=row["summary"],
+                created_at=row["createdAt"],
+                updated_at=row["updatedAt"],
+                verify_saved_stamp=True,
+                history=SessionHistory.from_record(row["revision"], row["history"]),
+            )
+            with self._lock:
+                if session_id in self._sessions:
+                    continue
+                # The snapshot was decompressed without holding the registry lock.
+                # A deletion or another process's edit may have raced this read.
+                revision = store.access(session_id)
+                if revision is None:
+                    break
+                if revision == restored.history.revision:
+                    self._sessions[session_id] = restored
+                    return restored
+        raise KeyError(f"세션을 찾을 수 없습니다: {session_id}")
 
     def list_sessions(self) -> list[dict[str, Any]]:
+        if self._store is not None:
+            metadata = self._store.list_metadata()
+            with self._lock:
+                active = {
+                    sid
+                    for sid, s in self._resident_sessions.items()
+                    if s.engine is not None
+                }
+            return [
+                {
+                    "sessionId": row["sessionId"],
+                    "game": row["game"],
+                    "name": row["name"],
+                    "className": row["summary"].get("className"),
+                    "ascendClassName": row["summary"].get("ascendClassName"),
+                    "level": row["summary"].get("level"),
+                    "active": row["sessionId"] in active,
+                    "updatedAt": row["updatedAt"],
+                }
+                for row in metadata
+            ]
         with self._lock:
-            items = list(self._sessions.values())
+            items = list(self._resident_sessions.values())
         rows: list[dict[str, Any]] = []
         for s in items:
             with s.lock:
@@ -359,31 +564,169 @@ class WebSessionManager:
         return rows
 
     def close_session(self, session_id: str) -> bool:
-        with self._lock:
-            session = self._sessions.pop(session_id, None)
-        if session is None:
-            return False
-        with session.lock:
-            if session.engine is not None:
-                try:
-                    session.engine.close()
-                finally:
-                    session.engine = None
-        return True
+        while True:
+            with self._lock:
+                session = self._sessions.get(session_id)
+                if session is None:
+                    return self._store is not None and self._store.delete(session_id)
+            with session.lock:
+                if session.closed:
+                    continue
+                deleted = (
+                    self._store.delete(session_id) if self._store is not None else True
+                )
+                self._discard(session)
+                return deleted
 
     def close_all(self) -> None:
         with self._lock:
             sessions = list(self._sessions.values())
-            self._sessions.clear()
         for s in sessions:
             with s.lock:
-                if s.engine is not None:
-                    try:
-                        s.engine.close()
-                    except Exception:
-                        pass
-                    finally:
-                        s.engine = None
+                self._discard(s)
+
+    @contextmanager
+    def _edit_engine(
+        self,
+        session: WebSession,
+        expected_revision: int | None,
+    ) -> Iterator[tuple[Engine, BuildSnapshot, str]]:
+        """Keep a composite change, its response and the durable write under one lock."""
+        with self.use_engine(session) as engine:
+            if expected_revision is not None:
+                if type(expected_revision) is not int or expected_revision < 0:
+                    raise ValueError("expectedRevision은 0 이상의 정수여야 합니다")
+                if expected_revision != session.history.revision:
+                    raise HistoryConflict(
+                        "stale_revision",
+                        "다른 편집이 먼저 적용됐습니다. 최신 빌드를 다시 불러오세요",
+                    )
+            previous = session.checkpoint()
+            previous_summary = session.summary_cache
+            native_xml = engine.save_xml()
+            try:
+                yield engine, previous, native_xml
+            except Exception:
+                session.summary_cache = previous_summary
+                # A rejected first command leaves the worker intact. If any part
+                # of a composite edit ran, reopen the last committed XML on demand.
+                try:
+                    intact = (
+                        engine.save_xml() == native_xml
+                        and engine.summary()["name"] == previous.name
+                    )
+                except EngineError:
+                    intact = False
+                if intact:
+                    session.saved_engine_revision = engine.revision
+                else:
+                    session.verify_saved_stamp = True
+                    self._release_engine(session)
+                raise
+
+    def _commit(
+        self,
+        session: WebSession,
+        build: BuildSnapshot,
+        history: SessionHistory,
+        state: dict[str, Any],
+        observed: _TreeObservation,
+    ) -> None:
+        updated_at = time.time()
+        history = history.replace_tree_stamp(
+            build.tree_version, observed.legacy, observed.content
+        )
+        self._persist(
+            session,
+            build,
+            history,
+            state["summary"],
+            updated_at,
+            session.history.revision,
+        )
+        session.xml, session.name = build.xml, build.name
+        session.saved_tree_stamp = build.stamp
+        session.summary_cache = state["summary"]
+        session.updated_at = updated_at
+        session.history = history
+        session.has_uncommitted_snapshot = False
+        state["history"] = history.view()
+
+    def edit(
+        self,
+        session: WebSession,
+        action: str,
+        apply: Callable[[Engine], dict[str, Any] | None],
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        with self._edit_engine(session, expected_revision) as (
+            engine,
+            previous,
+            native_before,
+        ):
+            extra = apply(engine)
+            state = self.snapshot_state(session)
+            if extra:
+                state.update(extra)
+            xml = engine.save_xml()
+            name = state["summary"]["name"]
+            if xml != native_before or name != previous.name:
+                version = state["summary"]["treeVersion"]
+                observed = _observe_tree(session.game, version)
+                if session.engine_tree_stamp != observed.content:
+                    raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
+                # A rename can change the build name independently of its XML.
+                build = BuildSnapshot(
+                    previous.xml if xml == native_before else xml,
+                    name,
+                    version,
+                    observed.content,
+                )
+                self._commit(
+                    session,
+                    build,
+                    session.history.record_edit(action, previous),
+                    state,
+                    observed,
+                )
+            session.saved_engine_revision = engine.revision
+            return state
+
+    def move_history(
+        self,
+        session: WebSession,
+        direction: HistoryDirection,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        with self._edit_engine(session, expected_revision) as (engine, current, _):
+            target, history = session.history.move(direction, current)
+            observed = _observe_tree(session.game, target.tree_version)
+            if not observed.matches(target.stamp):
+                raise HistoryConflict(
+                    "tree_data_changed",
+                    "기록을 저장할 때와 설치된 패시브 트리 데이터가 다릅니다",
+                )
+            summary = engine.load_xml(target.xml, target.name)
+            if summary[
+                "treeVersion"
+            ] != target.tree_version or observed.content != _tree_data_stamp(
+                session.game, target.tree_version
+            ):
+                raise HistoryConflict(
+                    "tree_data_changed",
+                    "기록에 저장된 패시브 트리 버전을 복원하지 못했습니다",
+                )
+            state = self.snapshot_state(session)
+            self._commit(
+                session,
+                replace(target, stamp=observed.content),
+                history,
+                state,
+                observed,
+            )
+            session.engine_tree_stamp = observed.content
+            session.saved_engine_revision = engine.revision
+            return state
 
     def _native_catalogue(self, game: GameId) -> dict[str, Any]:
         """Share one native catalogue between the editor and its translations."""
@@ -464,7 +807,7 @@ class WebSessionManager:
             key = (session.game, tree_ver)
             stamp = _tree_data_stamp(*key)
             if session.engine is not None and session.engine_tree_stamp != stamp:
-                self._passivate_locked(session, require_snapshot=True)
+                self._passivate_locked(session)
 
             with self.use_engine(session) as engine:
                 if not include_dynamic:
@@ -488,6 +831,44 @@ class WebSessionManager:
         """Attach local artwork URLs to native item and catalogue rows."""
         for item in items:
             item["iconUrl"] = self._item_assets.icon_url(game, item)
+            if game == "poe2" and "runes" in item:
+                item["runeIcons"] = [
+                    self._item_assets.rune_icon_url(game, name)
+                    for name in item["runes"]
+                ]
+
+    def slot_detail(self, session: WebSession, slot: str) -> dict[str, Any]:
+        """Read the equipped item and its socketable choices from one build state."""
+        with self.use_engine(session) as engine:
+            detail = engine.get_item(slot)
+            available: dict[str, Any] = (
+                engine.runes(slot=slot)
+                if engine.profile.has_runes
+                else {"sockets": 0, "runes": []}
+            )
+        if (item := detail.get("item")) is not None:
+            self.add_item_icons(session.game, (item,))
+        for rune in available["runes"]:
+            rune["iconUrl"] = self._item_assets.rune_icon_url(
+                session.game, rune["name"]
+            )
+        result = {"slot": detail, "availableRunes": available}
+        if "slotMeta" in detail:
+            result["slotMeta"] = detail["slotMeta"]
+        return _clean_json(result)
+
+    def slot_bases(self, session: WebSession, slot: str) -> dict[str, Any]:
+        """Project native legal crafting bases, unique items and offhand metadata."""
+        with self.use_engine(session) as engine:
+            bases = engine.item_bases(slot)
+            uniques = engine.uniques(slot=slot)
+            result: dict[str, Any] = {"bases": bases, "uniques": uniques}
+            if slot in ("Weapon 2", "Weapon 2 Swap"):
+                result["slotMeta"] = engine.get_item(slot)["slotMeta"]
+        for base in bases:
+            base.setdefault("weaponForm", None)
+        self.add_item_icons(session.game, (*bases, *uniques))
+        return _clean_json(result)
 
     def snapshot_state(self, session: WebSession) -> dict[str, Any]:
         """웹 PoB 5대 탭 렌더링에 필요한 전체 빌드 상태를 한 번에 직렬화한다."""
@@ -504,9 +885,9 @@ class WebSessionManager:
 
             allocated_ids = sorted(n["id"] for n in alloc_nodes)
             mastery_selections = {
-                str(n["id"]): n["masteryEffect"]
+                str(n["id"]): n["selectedEffect"]
                 for n in alloc_nodes
-                if n.get("masteryEffect") is not None
+                if n.get("selectedEffect") is not None
             }
             weapon_sets = {
                 str(n["id"]): int(n["allocMode"])
@@ -530,6 +911,7 @@ class WebSessionManager:
 
             state = {
                 "sessionId": session.session_id,
+                "history": session.history.view(),
                 "game": e.game,
                 "profile": {
                     "equipmentSlots": list(e.profile.equipment_slots),
@@ -570,9 +952,9 @@ class WebSessionManager:
                 },
                 "config": config,
             }
-            session.touch()
         self.add_item_icons(
-            session.game, (slot["item"] for slot in slots if "item" in slot)
+            session.game,
+            (slot["item"] for slot in slots if slot.get("item") is not None),
         )
         for group in skills["groups"]:
             for gem in group["gems"]:

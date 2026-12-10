@@ -19,6 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { useCompactWorkspace } from "./TabDetailSurface";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import type {
@@ -185,6 +186,8 @@ export const RecommendCompareView: React.FC<Props> = ({
   onShowTreeDiff,
 }) => {
   const { isKo, t } = useI18n();
+  const mobile = useCompactWorkspace();
+  const [comparisonId, setComparisonId] = useState<string>();
   const { translateGem, translateItemName } = useGameI18n();
   const [maxDivines, setMaxDivines] = useState("");
   const [maxItemDivines, setMaxItemDivines] = useState("");
@@ -202,6 +205,14 @@ export const RecommendCompareView: React.FC<Props> = ({
   const activeDirection: RecommendDirectionId =
     (result?.direction as RecommendDirectionId | undefined) ?? selectedDirection;
   const hasPrices = pricesData !== null;
+  const variants = result?.variants ?? [];
+  const currentComparison = variants.find((variant) => variant.id === comparisonId) ?? variants[0];
+  const comparisonVariants = mobile && currentComparison ? [currentComparison] : variants;
+  const variantLabel = (variant: VariantResult) => {
+    if (isSingleMode) return isKo ? DIRECTION_META[activeDirection].labelKo : DIRECTION_META[activeDirection].labelEn;
+    const meta = VARIANT_META[variant.id];
+    return meta ? (isKo ? meta.titleKo : meta.titleEn) : variant.id;
+  };
 
   const handlePriceFile = async (file: File | undefined) => {
     if (!file) return;
@@ -288,7 +299,7 @@ export const RecommendCompareView: React.FC<Props> = ({
   ];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div className="recommend-compare" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {/* 컴팩트 탐색 컨트롤 카드 (슬라이드오버 드로어 최적화) */}
       <div className="stat-card" style={{ padding: 12 }}>
         <div className="advisor-ctrl-head">
@@ -313,6 +324,7 @@ export const RecommendCompareView: React.FC<Props> = ({
                     key={dirId}
                     type="button"
                     disabled={running}
+                    aria-pressed={isSelected}
                     className={`btn btn-sm direction-pill ${isSelected ? "is-active" : ""}`}
                     onClick={() => setSelectedDirection(dirId)}
                     title={isKo ? meta.subtitleKo : meta.subtitleEn}
@@ -428,12 +440,32 @@ export const RecommendCompareView: React.FC<Props> = ({
           </div>
         )}
 
-        {/* 실시간 SSE 진행률 로그 */}
+        {/* 실시간 SSE 진행률 및 공개 서버 대기열 안내 */}
         {job && (
           <div style={{ marginTop: 12 }}>
+            {job.status === "queued" && (
+              <div className="recommend-queue-banner" role="status">
+                <strong>
+                  {job.queuePosition && job.queuePosition > 0
+                    ? job.queueLength && job.queueLength > 0
+                      ? t(
+                          `대기열 #${job.queuePosition} / ${job.queueLength}`,
+                          `Queue #${job.queuePosition} / ${job.queueLength}`,
+                        )
+                      : t(`대기열 #${job.queuePosition}`, `Queue #${job.queuePosition}`)
+                    : t("추천 워커 대기 중", "Waiting for worker")}
+                </strong>
+                <span>
+                  {t(
+                    "현재 다른 빌드를 실측 분석 중입니다. 순서가 되면 자동으로 시작됩니다.",
+                    "Another build is being analyzed. Your run will start automatically when ready.",
+                  )}
+                </span>
+              </div>
+            )}
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
               <span
-                className={`pill ${
+                className={`pill recommend-job-state ${
                   job.status === "finished"
                     ? "ok"
                     : job.status === "failed"
@@ -441,7 +473,15 @@ export const RecommendCompareView: React.FC<Props> = ({
                       : "caution"
                 }`}
               >
-                {t("상태:", "Status:")} {job.status}
+                {job.status === "queued"
+                  ? job.queuePosition && job.queuePosition > 0
+                    ? t(`대기 중 (#${job.queuePosition})`, `Queued (#${job.queuePosition})`)
+                    : t("대기 중", "Queued")
+                  : job.status === "running"
+                    ? t("분석 중", "Running")
+                    : job.status === "finished"
+                      ? t("완료", "Finished")
+                      : t("실패", "Failed")}
               </span>
               <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
                 Job #{job.jobId} · {t(`이벤트 ${job.progress.length}건`, `${job.progress.length} events`)}
@@ -480,28 +520,20 @@ export const RecommendCompareView: React.FC<Props> = ({
                     "Original vs. 3 Variants Stat Comparison",
                   )}
             </h4>
+            {mobile && variants.length > 1 && (
+              <label className="compare-variant-choice">
+                {t("비교할 추천안", "Variant to compare")}
+                <select value={currentComparison.id} onChange={(event) => setComparisonId(event.target.value)}>
+                  {variants.map((variant) => <option key={variant.id} value={variant.id}>{variantLabel(variant)}</option>)}
+                </select>
+              </label>
+            )}
             <table className="cmp-table">
               <thead>
                 <tr>
                   <th>{t("지표", "Metric")}</th>
                   <th>{t("원본 (Original)", "Original")}</th>
-                  {result.variants.map((v) => {
-                    const dirMeta = isSingleMode ? DIRECTION_META[activeDirection] : undefined;
-                    const meta = VARIANT_META[v.id];
-                    return (
-                      <th key={v.id}>
-                        {dirMeta
-                          ? isKo
-                            ? dirMeta.labelKo
-                            : dirMeta.labelEn
-                          : meta
-                            ? isKo
-                              ? meta.titleKo
-                              : meta.titleEn
-                            : v.id}
-                      </th>
-                    );
-                  })}
+                  {comparisonVariants.map((v) => <th scope="col" key={v.id}>{variantLabel(v)}</th>)}
                 </tr>
               </thead>
               <tbody>
@@ -512,7 +544,7 @@ export const RecommendCompareView: React.FC<Props> = ({
                     <tr key={row.key}>
                       <td style={{ color: "var(--text-muted)" }}>{row.label}</td>
                       <td style={{ fontWeight: 700 }}>{fmtNum(baseVal, baseNonfinite)}</td>
-                      {result.variants.map((v) => {
+                      {comparisonVariants.map((v) => {
                         const d = fmtDelta(baseVal, v.delta[row.key]);
                         return (
                           <td key={v.id}>
@@ -533,7 +565,7 @@ export const RecommendCompareView: React.FC<Props> = ({
                     {t("예상 지출 (Divine)", "Estimated Cost (Div)")}
                   </td>
                   <td>-</td>
-                  {result.variants.map((v) => (
+                  {comparisonVariants.map((v) => (
                     <td key={v.id}>
                       {v.spent_divines === null
                         ? t("미지정", "Unpriced")
@@ -551,7 +583,7 @@ export const RecommendCompareView: React.FC<Props> = ({
                       `${result.original.warnings.length}`,
                     )}
                   </td>
-                  {result.variants.map((v) => (
+                  {comparisonVariants.map((v) => (
                     <td key={v.id}>
                       <span className={`pill ${v.warnings.length === 0 ? "ok" : "error"}`}>
                         {t(`${v.warnings.length}건`, `${v.warnings.length}`)}

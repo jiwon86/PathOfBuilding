@@ -201,7 +201,9 @@ export interface ItemSummary {
   properties?: ItemProperties;
   requirements?: ItemRequirements;
   runeSockets?: number;
+  maxRuneSockets?: number;
   runes?: string[];
+  runeIcons?: Array<string | null>;
   unsupportedLines?: string[];
   enchantModifiers?: string[];
   implicits?: string[];
@@ -231,12 +233,24 @@ export interface SlotEntry {
   flaskApplied?: boolean;
   minUptime?: number;
   avgUptime?: number;
+  slotMeta?: SlotMeta | null;
   item?: ItemSummary;
+}
+
+export interface SessionHistoryInfo {
+  canUndo: boolean;
+  canRedo: boolean;
+  undoCount: number;
+  redoCount: number;
+  undoAction?: string | null;
+  redoAction?: string | null;
+  revision?: number;
 }
 
 export interface BuildState {
   sessionId: string;
   game: GameId;
+  history?: SessionHistoryInfo;
   profile: {
     equipmentSlots: string[];
     flaskSlots: string[];
@@ -576,6 +590,9 @@ export interface RecommendJobSnapshot {
   sessionId: string;
   game: GameId;
   status: "queued" | "running" | "finished" | "failed";
+  queuePosition?: number | null;
+  queueLength?: number | null;
+  runningCount?: number | null;
   progress: Array<{
     seq: number;
     event: string;
@@ -754,4 +771,154 @@ export interface SinAskResponse {
   };
   recommendations: SinRecommendation[];
   followups: string[];
+}
+
+// 버그 제보 및 기능 건의 요청·접수 영수증 타입
+export type FeedbackKind = "bug" | "suggestion";
+
+export interface FeedbackContextPayload {
+  game?: GameId;
+  sessionId?: string;
+  buildName?: string;
+  className?: string;
+  ascendancy?: string;
+  level?: number;
+  treeVersion?: string;
+  activeTab?: string;
+  lang?: "ko" | "en";
+  urlPath?: string;
+  viewport?: string;
+  userAgent?: string;
+  shareCode?: string;
+  recentErrors?: string[];
+}
+
+export interface FeedbackSubmitRequest {
+  kind: FeedbackKind;
+  title: string;
+  description: string;
+  contact?: string | null;
+  context?: FeedbackContextPayload | null;
+}
+
+export interface FeedbackReceipt {
+  id: string;
+  kind: FeedbackKind;
+  title: string;
+  createdAt: number;
+  hasShareCode: boolean;
+}
+
+// PoE 2 룬/소울코어 슬롯 후보 및 쌍수(Dual Wield) 슬롯 메타데이터
+export interface SlotRuneEntry {
+  name: string;
+  type: string;
+  lines: string[];
+  levelReq: number;
+  iconUrl?: string | null;
+  limit?: string | null;
+  isSocketBound?: boolean;
+  canSocketInUniqueItems?: boolean;
+  canSocketInJewellery?: boolean;
+}
+
+export interface SlotBaseEntry {
+  name: string;
+  type: string;
+  rarity?: string;
+  weaponForm?: string | null;
+  implicit?: string[];
+  levelReq?: number;
+  iconUrl?: string | null;
+}
+
+export interface SlotMeta {
+  mainHandSlot?: string | null;
+  canDualWield?: boolean;
+  dualWieldActive?: boolean;
+  allowedItemTypes?: string[];
+  giantsBlood?: boolean;
+  reasonCode?: "giants_blood_required" | "two_handed_main_hand" | "off_hand_gear_only" | string | null;
+  reason?: string | null;
+}
+
+export type DualWieldMeta = SlotMeta;
+
+// 운영자 전용 관리자 대시보드(/admin) API 계약
+export interface AdminAuthStatus {
+  authenticated: boolean;
+  configured: boolean;
+}
+
+export interface AdminTrafficPoint {
+  hour?: string;
+  date?: string;
+  uv: number;
+  pv: number;
+  recommends: number;
+  imports: number;
+}
+
+export interface AdminFeatureUsage {
+  name: string;
+  count24h: number;
+  count7d: number;
+}
+
+export interface AdminOverview {
+  realtime: {
+    activeVisitors5m: number;
+    liveEngines: number;
+    persistedSessions: number;
+    maxLiveEngines: number;
+    recommendRunning: number;
+    recommendQueued: number;
+    uptimeSec: number;
+    memoryRssMb: number | null;
+    games: { poe1: boolean; poe2: boolean };
+    poe2Revision?: string | null;
+  };
+  summary: {
+    todayUv: number;
+    todayPv: number;
+    uv24h: number;
+    pv24h: number;
+    uv7d: number;
+    pv7d: number;
+    mobileRatioPct: number;
+    poe1Events: number;
+    poe2Events: number;
+    rateLimit429_24h: number;
+    errors5xx_24h: number;
+  };
+  hourly: AdminTrafficPoint[];
+  daily: AdminTrafficPoint[];
+  features: AdminFeatureUsage[];
+  feedbackCounts: {
+    total: number;
+    open: number;
+    resolved: number;
+    bugsOpen: number;
+    suggestionsOpen: number;
+  };
+}
+
+export type AdminFeedbackStatus = "open" | "resolved";
+
+export interface AdminFeedbackRow {
+  id: string;
+  kind: FeedbackKind;
+  status: AdminFeedbackStatus;
+  title: string;
+  game?: GameId | null;
+  activeTab?: string | null;
+  hasShareCode: boolean;
+  hasContact?: boolean;
+  createdAt: number;
+}
+
+export interface AdminFeedbackDetail extends AdminFeedbackRow {
+  description: string;
+  contact?: string | null;
+  context?: FeedbackContextPayload | null;
 }

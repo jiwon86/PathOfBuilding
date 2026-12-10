@@ -1,0 +1,400 @@
+"""Export and serve immutable Korean dictionaries from published source snapshots."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import re
+import zlib
+from collections.abc import Sequence
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Literal
+
+from pob_ai.engine import Engine, EngineError
+from pob_ai.games import GameId
+
+from .config_i18n import config_translations
+from .keywords import KeywordCatalog, KeywordsUnavailableError
+from .localization import LocalizationCatalog, LocalizationUnavailableError
+from .localization_io import DEFAULT_I18N_CACHE
+
+BundleKind = Literal["ko", "keywords", "config-i18n"]
+DEFAULT_BUNDLE_DIR = Path(__file__).resolve().parent / "data" / "i18n"
+_FORMAT = 1
+_GAMES: tuple[GameId, ...] = ("poe1", "poe2")
+_KINDS: tuple[BundleKind, ...] = ("ko", "keywords", "config-i18n")
+_MAX_DICTIONARY = 32 * 1024 * 1024
+_NEUTRAL_CHOICE = re.compile(r"[+-]?\d+(?:\.\d+)?%")
+_FORBIDDEN_JEWELS = ("Forbidden Flame", "Forbidden Flesh")
+_FORBIDDEN_NAME_KO = re.compile(
+    r"금단의 (?:화염|살점)에 일치하는 속성이 있을 경우 (.+) 할당"
+)
+
+
+class I18nBundleError(ValueError):
+    """The bundled dictionaries are missing, incompatible, or corrupted."""
+
+
+def _json_bytes(data: Any) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _bundle_filename(game: GameId, kind: BundleKind) -> str:
+    return f"{game}-{kind}.json.gz"
+
+
+def _tree_for_game(game: GameId, tree: Any) -> bool:
+    return (
+        isinstance(tree, str)
+        and re.fullmatch(r"\d+_\d+", tree) is not None
+        and tree.startswith("0_") == (game == "poe2")
+    )
+
+
+class I18nBundle:
+    """One validated release snapshot, independent of game data and upstream sources."""
+
+    def __init__(self, directory: Path) -> None:
+        try:
+            manifest = json.loads((directory / "manifest.json").read_bytes())
+            if not isinstance(manifest, dict) or manifest.get("format") != _FORMAT:
+                raise I18nBundleError("Unsupported i18n bundle manifest")
+            self._payloads: dict[tuple[GameId, BundleKind], bytes] = {}
+            self._fingerprints: dict[tuple[GameId, BundleKind], str] = {}
+            for game in _GAMES:
+                record = manifest["games"][game]
+                tree = record["treeVersion"]
+                if not _tree_for_game(game, tree):
+                    raise I18nBundleError(f"Invalid tree version for {game}")
+                for kind in _KINDS:
+                    filename = _bundle_filename(game, kind)
+                    file = record["dictionaries"][kind]
+                    with gzip.open(directory / filename, "rb") as source:
+                        contents = source.read(_MAX_DICTIONARY + 1)
+                    fingerprint = _sha256(contents)
+                    if (
+                        len(contents) > _MAX_DICTIONARY
+                        or file["sha256"] != fingerprint
+                        or file["bytes"] != len(contents)
+                    ):
+                        raise I18nBundleError(
+                            f"Invalid dictionary contents: {filename}"
+                        )
+                    data = json.loads(contents)
+                    if not isinstance(data, dict) or (
+                        data.get("game"),
+                        data.get("treeVersion"),
+                    ) != (game, tree):
+                        raise I18nBundleError(
+                            f"Invalid dictionary game or tree: {filename}"
+                        )
+                    if kind == "config-i18n":
+                        config_fingerprint = data.get("fingerprint")
+                        if (
+                            not isinstance(config_fingerprint, str)
+                            or file["fingerprint"] != config_fingerprint
+                            or not isinstance(data.get("options"), dict)
+                        ):
+                            raise I18nBundleError(
+                                f"Invalid configuration dictionary: {filename}"
+                            )
+                        fingerprint = config_fingerprint
+                    elif kind == "ko":
+                        if data.get("lang") != "ko" or not isinstance(
+                            data.get("nodesById"), dict
+                        ):
+                            raise I18nBundleError(
+                                f"Invalid Korean dictionary: {filename}"
+                            )
+                    elif not isinstance(data.get("keywords"), dict):
+                        raise I18nBundleError(f"Invalid keyword dictionary: {filename}")
+                    if any(
+                        data.get(field) != file[field]
+                        for field in ("sources", "unavailableSources")
+                    ):
+                        raise I18nBundleError(f"Invalid source metadata: {filename}")
+                    self._payloads[game, kind] = contents
+                    self._fingerprints[game, kind] = fingerprint
+        except I18nBundleError:
+            raise
+        except (
+            OSError,
+            EOFError,
+            KeyError,
+            ValueError,
+            TypeError,
+            RecursionError,
+            zlib.error,
+        ) as exc:
+            raise I18nBundleError(
+                f"Unable to load i18n bundle at {directory}: {exc}"
+            ) from exc
+
+    def body(self, game: GameId, kind: BundleKind) -> bytes:
+        """Return pre-serialized JSON, avoiding large per-request encodes."""
+        return self._payloads[game, kind]
+
+    def fingerprint(self, game: GameId, kind: BundleKind) -> str:
+        return self._fingerprints[game, kind]
+
+
+def _config_coverage(
+    options: list[dict[str, Any]], pack: dict[str, Any]
+) -> dict[str, Any]:
+    translated = pack["options"]
+    headings = {row.get("subSection") for row in options} - {None, ""}
+    totals = {
+        "labels": 0,
+        "labelsKo": 0,
+        "staticTooltips": 0,
+        "staticTooltipsKo": 0,
+        "textChoices": 0,
+        "textChoicesKo": 0,
+        "neutralChoices": 0,
+    }
+    for row in options:
+        local = translated.get(row.get("optionId"), {})
+        totals["labels"] += bool(row.get("label"))
+        totals["labelsKo"] += bool(local.get("label"))
+        totals["staticTooltips"] += bool(row.get("tooltip"))
+        totals["staticTooltipsKo"] += bool(local.get("tooltip"))
+        for choice in row.get("choices", ()):
+            label = choice.get("label")
+            if isinstance(label, str) and _NEUTRAL_CHOICE.fullmatch(label):
+                totals["neutralChoices"] += 1
+            elif label:
+                value = choice.get("value")
+                key = str(value).lower() if isinstance(value, bool) else str(value)
+                totals["textChoices"] += 1
+                totals["textChoicesKo"] += key in local.get("choices", {})
+    return {
+        **totals,
+        "subSections": len(headings),
+        "subSectionsKo": len(headings & pack["subSections"].keys()),
+    }
+
+
+def _node_key(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _node_names(
+    names: dict[str, Any], native_nodes: list[dict[str, Any]]
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Recover names already present under another exact key in the same game."""
+    by_id = names["nodesById"]
+    node_names = dict(names["nodeNames"])
+    known = {_node_key(name) for name in node_names}
+    classes = {_node_key(en): ko for en, ko in names["classes"].items()}
+    additions: dict[str, str] = {}
+    coverage = {
+        "nativeTreeNodes": len(native_nodes),
+        "nativeTreeNodeIdsInSource": 0,
+        "nativeTreeNodeIdsNameMatched": 0,
+        "nativeTreeNamesMatched": 0,
+        "nodeNamesAddedFromClasses": 0,
+        "nodeNamesAddedFromForbiddenJewels": 0,
+    }
+    for row in native_nodes:
+        name = row.get("name")
+        if not name:
+            continue
+        key = _node_key(name)
+        direct = by_id.get(str(row["id"]))
+        if direct is not None:
+            coverage["nativeTreeNodeIdsInSource"] += 1
+            if (not direct.get("en") or _node_key(direct["en"]) == key) and direct.get(
+                "name"
+            ):
+                coverage["nativeTreeNodeIdsNameMatched"] += 1
+                coverage["nativeTreeNamesMatched"] += 1
+                continue
+        if key in known:
+            coverage["nativeTreeNamesMatched"] += 1
+            continue
+        if row["type"] in ("ClassStart", "AscendClassStart") and (
+            localized := classes.get(key)
+        ):
+            coverage["nodeNamesAddedFromClasses"] += 1
+        else:
+            # Both fixed-name jewel descriptions must identify the same Korean
+            # passive before adding the alias. Keep the original stat rows.
+            matches = [
+                _FORBIDDEN_NAME_KO.fullmatch(
+                    names["exactStats"].get(
+                        f"Allocates {name} if you have the matching modifier on {item}",
+                        "",
+                    )
+                )
+                for item in _FORBIDDEN_JEWELS
+            ]
+            first, second = matches
+            if not first or not second or first[1] != second[1]:
+                continue
+            localized = first[1]
+            coverage["nodeNamesAddedFromForbiddenJewels"] += 1
+        additions[name] = localized
+        known.add(key)
+        coverage["nativeTreeNamesMatched"] += 1
+    node_names.update(additions)
+    return {**names, "nodeNames": node_names}, coverage
+
+
+def export_bundle(cache_dir: Path, output_dir: Path) -> dict[str, Any]:
+    """Use published caches and the installed native option catalogue. Do not refresh sources."""
+    localized = LocalizationCatalog(cache_dir)
+    keyword_snapshot = KeywordCatalog(cache_dir).read_cached_snapshot()
+    games: dict[str, Any] = {}
+    artifacts: dict[str, bytes] = {}
+    for game in _GAMES:
+        source = localized.read_cached_snapshot(game)
+        names = source["data"]
+        # Keep the existing empty PoE1 keyword response.
+        mechanics = (
+            keyword_snapshot["data"]
+            if game == "poe2"
+            else {
+                "game": game,
+                "updatedAt": names["updatedAt"],
+                "sources": [],
+                "unavailableSources": [],
+                "keywords": {},
+            }
+        )
+        with Engine(game=game, workers=1) as engine:
+            engine.new_build("Korean dictionary export")
+            layout = engine.tree_layout()
+            tree = str(engine.info["latestTreeVersion"])
+            if not _tree_for_game(game, tree) or layout["treeVersion"] != tree:
+                raise I18nBundleError(f"Native tree version mismatch for {game}")
+            native = engine.config_options()
+            target = str(engine.info["liveTargetVersion"])
+
+        config = {
+            **config_translations(game, native, names, mechanics),
+            "sources": list(
+                dict.fromkeys(
+                    [
+                        "pob-native-options",
+                        "pob-ai-authored-config-ko",
+                        *names["sources"],
+                        *mechanics["sources"],
+                    ]
+                )
+            ),
+            "unavailableSources": list(
+                dict.fromkeys(
+                    [*names["unavailableSources"], *mechanics["unavailableSources"]]
+                )
+            ),
+        }
+        bundled_names, node_coverage = _node_names(names, layout["nodes"])
+        records: dict[BundleKind, tuple[dict[str, Any], dict[str, Any]]] = {
+            "ko": (
+                bundled_names,
+                {
+                    **{
+                        field: len(bundled_names[field])
+                        for field in (
+                            "nodesById",
+                            "nodeNames",
+                            "classes",
+                            "gems",
+                            "items",
+                            "exactStats",
+                            "statTemplates",
+                        )
+                    },
+                    **node_coverage,
+                },
+            ),
+            "keywords": (
+                mechanics,
+                {
+                    "keywords": len(mechanics["keywords"]),
+                    "termsKo": sum(
+                        bool(row["termKo"]) for row in mechanics["keywords"].values()
+                    ),
+                    "definitionsKo": sum(
+                        bool(row["definitionKo"])
+                        for row in mechanics["keywords"].values()
+                    ),
+                },
+            ),
+            "config-i18n": (config, _config_coverage(native, config)),
+        }
+        files = {}
+        for kind, (data, coverage) in records.items():
+            contents = _json_bytes({**data, "game": game, "treeVersion": tree})
+            if len(contents) > _MAX_DICTIONARY:
+                raise I18nBundleError(f"Dictionary is too large: {game} {kind}")
+            artifacts[_bundle_filename(game, kind)] = gzip.compress(contents, mtime=0)
+            files[kind] = {
+                "sha256": _sha256(contents),
+                "bytes": len(contents),
+                "sources": data["sources"],
+                "unavailableSources": data["unavailableSources"],
+                "coverage": coverage,
+            }
+            if kind == "config-i18n":
+                files[kind]["fingerprint"] = data["fingerprint"]
+            elif kind == "ko" or game == "poe2":
+                original = source if kind == "ko" else keyword_snapshot
+                files[kind]["sourceCacheFormat"] = original["format"]
+                files[kind]["sourceCacheFingerprintSha256"] = _sha256(
+                    _json_bytes(original["localFingerprint"])
+                )
+        games[game] = {
+            "treeVersion": tree,
+            "liveTargetVersion": target,
+            "dictionaries": files,
+        }
+
+    manifest = {"format": _FORMAT, "games": games}
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_dir) as staging:
+        staged = Path(staging)
+        for filename, contents in artifacts.items():
+            (staged / filename).write_bytes(contents)
+        (staged / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        I18nBundle(staged)
+        for filename in (*artifacts, "manifest.json"):
+            (staged / filename).replace(output_dir / filename)
+    return manifest
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    export = commands.add_parser(
+        "export", help="export existing caches and native options"
+    )
+    export.add_argument("--cache-dir", type=Path, default=DEFAULT_I18N_CACHE)
+    export.add_argument("--output-dir", type=Path, default=DEFAULT_BUNDLE_DIR)
+    args = parser.parse_args(argv)
+    try:
+        manifest = export_bundle(args.cache_dir, args.output_dir)
+    except (
+        I18nBundleError,
+        LocalizationUnavailableError,
+        KeywordsUnavailableError,
+        EngineError,
+        OSError,
+    ) as exc:
+        parser.exit(1, f"{exc}\n")
+    print(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

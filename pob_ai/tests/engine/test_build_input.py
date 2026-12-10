@@ -44,6 +44,16 @@ def test_size_limit_applies_to_xml_inside_the_share_code(
 ) -> None:
     xml = "<PathOfBuilding><Build/><Notes>" + ("x" * 256) + "</Notes></PathOfBuilding>"
     code = base64.urlsafe_b64encode(zlib.compress(xml.encode())).decode()
-    monkeypatch.setattr(build_input, "_MAX_XML", 200)
+    monkeypatch.setattr(build_input, "MAX_BUILD_INPUT_BYTES", 200)
     with pytest.raises(ValueError, match="exceeds"):
         decode_build(code)
+
+
+def test_raw_xml_limit_counts_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    xml = "<PathOfBuilding><Build/><Notes>번개</Notes></PathOfBuilding>"
+    size = len(xml.encode("utf-8"))
+    monkeypatch.setattr(build_input, "MAX_BUILD_INPUT_BYTES", size)
+    assert decode_build(xml) == ("poe1", xml)
+    monkeypatch.setattr(build_input, "MAX_BUILD_INPUT_BYTES", size - 1)
+    with pytest.raises(build_input.BuildInputTooLarge, match="exceeds"):
+        decode_build(xml)

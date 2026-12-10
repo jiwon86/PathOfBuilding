@@ -6,11 +6,14 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import logging
+import os
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+import sqlite3
+from typing import Any, AsyncGenerator, AsyncIterator, Callable, Literal
 
 from starlette.applications import Starlette
 from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import ClientDisconnect, Request
@@ -19,22 +22,33 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from pob_ai.diagnose import diagnose
-from pob_ai.engine import Engine, EngineCommandError, EngineError
+from pob_ai.engine import MAX_BUILD_INPUT_BYTES, Engine, EngineCommandError, EngineError, encode_build, worker_limit
 from pob_ai.games import GameId, GameSelection
 from pob_ai.improve import RECOMMEND_DIRECTIONS
 from pob_ai.ladder.economy import PriceTable
 from pob_ai.ladder.errors import LadderError
 
 from .combat_presets import combat_preset
+from .admin_analytics import AnalyticsStore
+from .admin_api import AdminApi
 from .config_i18n import config_translations
 from .config_korean_tooltip_templates import korean_config_tooltip
+from .feedback_api import feedback_route
+from .feedback import FeedbackStore
+from .http_policy import ClientLimits, JsonBodyError, PublicCacheHeaders, UsageMetrics, read_json_body
 from .item_assets import (
     InvalidItemAssetPath,
     ItemAssetNotFound,
     ItemAssets,
     ItemAssetUnavailable,
 )
-from .jobs import RecommendJobManager
+from .jobs import (
+    DEFAULT_RECOMMEND_MAX_CONCURRENT,
+    DEFAULT_RECOMMEND_MAX_QUEUED,
+    RecommendJobManager,
+    RecommendQueueClosed,
+    RecommendQueueFull,
+)
 from .keywords import KeywordCatalog, KeywordsUnavailableError
 from .localization import LocalizationCatalog, LocalizationUnavailableError
 from .localization_mt import (
@@ -43,8 +57,15 @@ from .localization_mt import (
     TranslationInputError,
     translate_texts,
 )
-from .pobbin import WebInputError, decode_pob_input, fetch_pobbin_code
-from .sessions import WebSession, WebSessionManager, _clean_json, has_poe2_checkout
+from .pobbin import WebInputError, WebInputTooLarge, decode_pob_input, fetch_pobbin_code
+from .sessions import WebSessionManager, _clean_json, has_poe2_checkout
+from .session_history import HistoryConflict, HistoryDirection
+from .session_store import (
+    DEFAULT_SESSION_DIR,
+    DEFAULT_SESSION_STORE_LIMIT,
+    SessionConflict,
+    SessionStore,
+)
 from .sin_advisor import advise, read_question
 from .sin_character_catalog import CharacterLexicon
 from .tree_delta import node_delta
@@ -53,6 +74,42 @@ DEFAULT_UI_DIST = Path(__file__).resolve().parent / "ui" / "dist"
 _LOG = logging.getLogger(__name__)
 _MAX_TRANSLATION_BODY_BYTES = 24 * 1024
 _MAX_ADVISOR_BODY_BYTES = 16 * 1024
+_MAX_IMPORT_BODY_BYTES = 20 * 1024 * 1024
+
+
+class _ImportBodyTooLarge(MultiPartException):
+    """Abort multipart parsing cleanly so any open upload files are closed."""
+
+
+async def _import_body_chunks(request: Request) -> AsyncGenerator[bytes, None]:
+    remaining = _MAX_IMPORT_BODY_BYTES
+    too_large = f"가져오기 요청 본문이 최대 크기({remaining:,}바이트)를 초과했습니다"
+    if header := request.headers.get("content-length"):
+        try:
+            length = int(header)
+            if length < 0:
+                raise ValueError
+        except ValueError as exc:
+            raise MultiPartException(
+                "올바르지 않은 가져오기 요청 본문 길이입니다"
+            ) from exc
+        if length > remaining:
+            raise _ImportBodyTooLarge(too_large)
+    try:
+        async for chunk in request.stream():
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise _ImportBodyTooLarge(too_large)
+            yield chunk
+    except ClientDisconnect as exc:
+        raise MultiPartException("가져오기 요청 본문이 도중에 끊겼습니다") from exc
+
+
+async def _edit_body(request: Request) -> dict[str, Any]:
+    body = await read_json_body(request)
+    if not isinstance(body, dict):
+        raise WebInputError("빌드 편집 요청 본문은 JSON 객체여야 합니다")
+    return body
 
 
 def _error_response(message: str, status_code: int = 400) -> JSONResponse:
@@ -75,11 +132,13 @@ def _parse_game(raw: Any, *, allow_auto: bool = False) -> GameSelection:
 
 
 def _parse_price_table(
-    body: dict[str, Any], *, game: GameId
+    body: dict[str, Any], *, game: GameId, allow_local_path: bool
 ) -> PriceTable | None:
     """요청 본문의 `pricesData` 또는 `pricesPath`를 PriceTable로 검증·로드한다."""
     prices_data = body.get("pricesData")
     prices_path = body.get("pricesPath")
+    if prices_path is not None and not allow_local_path:
+        raise WebInputError("공개 서버에는 pricesData로 시세 스냅샷을 보내세요")
     if prices_data is not None:
         if not isinstance(prices_data, dict):
             raise WebInputError("pricesData는 시세 스냅샷 JSON 객체여야 합니다")
@@ -107,24 +166,50 @@ def create_app(
     *,
     ui_dist_dir: Path | None = None,
     max_sessions: int = 3,
+    session_store_dir: Path | None = None,
+    session_store_limit: int = DEFAULT_SESSION_STORE_LIMIT,
     engine_factory: Callable[[GameId], Engine] | None = None,
     recommender: Callable[..., dict[str, Any]] | None = None,
+    recommend_max_concurrent: int = DEFAULT_RECOMMEND_MAX_CONCURRENT,
+    recommend_max_queued: int = DEFAULT_RECOMMEND_MAX_QUEUED,
     localization: LocalizationCatalog | None = None,
     item_assets: ItemAssets | None = None,
     keywords: KeywordCatalog | None = None,
+    i18n_bundle_dir: Path | None = None,
+    public_mode: bool = False,
+    trusted_proxies: tuple[str, ...] = (),
 ) -> Starlette:
     """웹 PoB ASGI 애플리케이션을 생성한다."""
+    if type(recommend_max_concurrent) is int and recommend_max_concurrent >= max(2, worker_limit()):
+        raise ValueError("추천 동시 실행 수는 PoB 주 워커 상한보다 작아야 합니다")
+    data_dir = session_store_dir if session_store_dir is not None else DEFAULT_SESSION_DIR
+    token = os.environ.get("POB_ADMIN_TOKEN", "")
+    analytics = AnalyticsStore(data_dir)
+    inbox = FeedbackStore(data_dir)
+    limits = ClientLimits(public_mode=public_mode, trusted_proxies=trusted_proxies)
     artwork = item_assets if item_assets is not None else ItemAssets()
     sessions = WebSessionManager(
-        max_sessions=max_sessions, engine_factory=engine_factory, item_assets=artwork
+        max_sessions=max_sessions, engine_factory=engine_factory, item_assets=artwork,
+        session_store=(
+            SessionStore(session_store_dir, limit=session_store_limit)
+            if session_store_dir is not None
+            else None
+        ),
     )
     jobs = RecommendJobManager(
         engine_factory=engine_factory,
         recommender=recommender,
-        before_spawn=lambda: sessions.release_worker_slot(reserve=1),
+        before_spawn=lambda: sessions.release_worker_slot(reserve=recommend_max_concurrent),
+        max_concurrent=recommend_max_concurrent,
+        max_queued=recommend_max_queued,
     )
     localization = localization if localization is not None else LocalizationCatalog()
     keywords = keywords if keywords is not None else KeywordCatalog()
+    bundle = None
+    if i18n_bundle_dir is not None:
+        from .i18n_bundle import I18nBundle
+
+        bundle = I18nBundle(i18n_bundle_dir)
     dist = ui_dist_dir or DEFAULT_UI_DIST
 
     @asynccontextmanager
@@ -132,7 +217,10 @@ def create_app(
         try:
             yield
         finally:
-            sessions.close_all()
+            try:
+                await asyncio.to_thread(jobs.close)
+            finally:
+                await asyncio.to_thread(sessions.close_all)
 
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse(
@@ -143,14 +231,25 @@ def create_app(
         )
 
     async def game_dictionary(
-        request: Request, catalog: KeywordCatalog | LocalizationCatalog
-    ) -> JSONResponse:
+        request: Request,
+        catalog: KeywordCatalog | LocalizationCatalog,
+        kind: Literal["ko", "keywords"],
+    ) -> Response:
         game = request.path_params["game"]
         if game not in ("poe1", "poe2"):
             return _error_response("game은 poe1 또는 poe2여야 합니다")
         refresh = request.query_params.get("refresh", "0")
         if refresh not in ("0", "1"):
             return _error_response("refresh는 0 또는 1이어야 합니다")
+        if bundle is not None:
+            return Response(
+                bundle.body(game, kind),
+                media_type="application/json",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "ETag": f'"{bundle.fingerprint(game, kind)}"',
+                },
+            )
         try:
             dictionary = await asyncio.to_thread(
                 catalog.get, game, refresh=refresh == "1"
@@ -159,19 +258,29 @@ def create_app(
             return _error_response(str(exc), 502)
         return JSONResponse(dictionary, headers={"Cache-Control": "no-store"})
 
-    async def korean_dictionary_ep(request: Request) -> JSONResponse:
-        return await game_dictionary(request, localization)
+    async def korean_dictionary_ep(request: Request) -> Response:
+        return await game_dictionary(request, localization, "ko")
 
-    async def keywords_ep(request: Request) -> JSONResponse:
-        return await game_dictionary(request, keywords)
+    async def keywords_ep(request: Request) -> Response:
+        return await game_dictionary(request, keywords, "keywords")
 
-    async def config_i18n_ep(request: Request) -> JSONResponse:
+    async def config_i18n_ep(request: Request) -> Response:
         game = request.path_params["game"]
         if game not in ("poe1", "poe2"):
             return _error_response("game은 poe1 또는 poe2여야 합니다")
         refresh = request.query_params.get("refresh", "0")
         if refresh not in ("0", "1"):
             return _error_response("refresh는 0 또는 1이어야 합니다")
+
+        if bundle is not None:
+            return Response(
+                bundle.body(game, "config-i18n"),
+                media_type="application/json",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "ETag": f'"{bundle.fingerprint(game, "config-i18n")}"',
+                },
+            )
 
         # Authored configuration text is available offline. The two dictionaries
         # enrich it with game terms; report any source that could not be loaded.
@@ -237,6 +346,8 @@ def create_app(
         )
 
     async def list_sessions_ep(_request: Request) -> JSONResponse:
+        if public_mode:
+            return _error_response("경로를 찾을 수 없습니다", 404)
         rows = await asyncio.to_thread(sessions.list_sessions)
         return JSONResponse({"sessions": rows})
 
@@ -325,33 +436,75 @@ def create_app(
             return _error_response(str(exc), 500)
 
     async def import_session_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "import"):
+            return limited
         try:
             content_type = request.headers.get("content-type", "")
             raw_text: str | None = None
             url: str | None = None
             game_hint: GameSelection = "auto"
             build_name = "Imported Build"
+            chunks = _import_body_chunks(request)
 
-            if "multipart/form-data" in content_type:
-                form = await request.form()
-                game_hint = _parse_game(form.get("game", "auto"), allow_auto=True)
-                name_field = form.get("name")
-                if isinstance(name_field, str) and name_field.strip():
-                    build_name = name_field.strip()
-                upload = form.get("file")
-                if isinstance(upload, UploadFile):
-                    blob = await upload.read()
-                    raw_text = blob.decode("utf-8", errors="replace")
-                    if build_name == "Imported Build" and upload.filename:
-                        build_name = Path(upload.filename).stem
-                elif isinstance(form.get("code"), str):
-                    raw_text = str(form.get("code"))
-                elif isinstance(form.get("xml"), str):
-                    raw_text = str(form.get("xml"))
-                elif isinstance(form.get("url"), str):
-                    url = str(form.get("url"))
+            if content_type.partition(";")[0].strip().lower() == "multipart/form-data":
+                form = await MultiPartParser(
+                    request.headers,
+                    chunks,
+                    max_files=1,
+                    max_fields=8,
+                    max_part_size=_MAX_IMPORT_BODY_BYTES,
+                ).parse()
+                try:
+                    game_hint = _parse_game(form.get("game", "auto"), allow_auto=True)
+                    name_field = form.get("name")
+                    if isinstance(name_field, str) and name_field.strip():
+                        build_name = name_field.strip()
+                    upload = form.get("file")
+                    if isinstance(upload, UploadFile):
+                        blob = await upload.read(MAX_BUILD_INPUT_BYTES + 1)
+                        if len(blob) > MAX_BUILD_INPUT_BYTES:
+                            raise WebInputTooLarge(
+                                f"빌드 파일이 최대 크기({MAX_BUILD_INPUT_BYTES:,}바이트)를 초과했습니다"
+                            )
+                        try:
+                            raw_text = blob.decode("utf-8-sig")
+                        except UnicodeDecodeError as exc:
+                            raise WebInputError(
+                                "빌드 파일을 UTF-8로 읽을 수 없습니다"
+                            ) from exc
+                        if build_name == "Imported Build" and upload.filename:
+                            build_name = Path(upload.filename).stem
+                    elif isinstance(code_field := form.get("code"), str):
+                        raw_text = code_field
+                    elif isinstance(xml_field := form.get("xml"), str):
+                        raw_text = xml_field
+                    elif isinstance(url_field := form.get("url"), str):
+                        url = url_field
+                finally:
+                    await form.close()
             else:
-                body = await request.json()
+                try:
+                    payload = bytearray()
+                    async for chunk in chunks:
+                        payload.extend(chunk)
+                    body = json.loads(payload)
+                except (
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                    RecursionError,
+                ) as exc:
+                    raise WebInputError(
+                        "가져오기 요청 본문을 JSON으로 읽을 수 없습니다"
+                    ) from exc
+                if not isinstance(body, dict):
+                    raise WebInputError("가져오기 요청 본문은 JSON 객체여야 합니다")
+                if any(
+                    value is not None and not isinstance(value, str)
+                    for value in (body.get("xml"), body.get("code"), body.get("url"))
+                ):
+                    raise WebInputError(
+                        "빌드 XML, 공유 코드, URL은 문자열이어야 합니다"
+                    )
                 game_hint = _parse_game(body.get("game", "auto"), allow_auto=True)
                 if body.get("name"):
                     build_name = str(body["name"]).strip() or build_name
@@ -361,20 +514,34 @@ def create_app(
             if url and not raw_text:
                 raw_text = await fetch_pobbin_code(url)
             if not raw_text:
-                raise WebInputError("PoB 공유코드, XML, 파일 또는 pobb.in URL 중 하나를 입력하세요")
+                raise WebInputError(
+                    "PoB 공유코드, XML, 파일 또는 pobb.in URL 중 하나를 입력하세요"
+                )
 
-            detected_game, xml_text = decode_pob_input(raw_text, game=game_hint)
+            detected_game, xml_text = await asyncio.to_thread(
+                decode_pob_input, raw_text, game=game_hint
+            )
             session = await asyncio.to_thread(
                 sessions.create_from_xml, xml_text, game=detected_game, name=build_name
             )
             state = await asyncio.to_thread(sessions.snapshot_state, session)
+            feature = "share_restore" if request.query_params.get("source") == "share" else "import"
+            request.state.usage_event = (feature, session.game)
             return JSONResponse(state, status_code=201)
+        except (_ImportBodyTooLarge, WebInputTooLarge) as exc:
+            return _error_response(str(exc), 413)
+        except MultiPartException as exc:
+            return _error_response(exc.message, 400)
         except (WebInputError, EngineError, KeyError, ValueError) as exc:
             return _error_response(str(exc), 400)
 
     async def new_session_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "new"):
+            return limited
         try:
-            body = await request.json() if (await request.body()) else {}
+            body = await read_json_body(request, allow_empty=True)
+            if not isinstance(body, dict):
+                raise WebInputError("새 빌드 요청 본문은 JSON 객체여야 합니다")
             game = _parse_game(body.get("game", "poe1"), allow_auto=False)
             default_class = "Sorceress" if game == "poe2" else "Scion"
             raw_main = body.get("mainSkill")
@@ -390,14 +557,17 @@ def create_app(
                 name=str(body.get("name") or f"New {game.upper()} Build"),
             )
             state = await asyncio.to_thread(sessions.snapshot_state, session)
+            request.state.usage_event = ("new", session.game)
             return JSONResponse(state, status_code=201)
         except (WebInputError, EngineError, KeyError, ValueError) as exc:
             return _error_response(str(exc), 400)
 
     async def get_session_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             state = await asyncio.to_thread(sessions.snapshot_state, session)
+            if request.query_params.get("source") == "share":
+                request.state.usage_event = ("share_restore", session.game)
             return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
@@ -412,28 +582,48 @@ def create_app(
             return _error_response("세션을 찾을 수 없습니다", 404)
         return JSONResponse({"deleted": True})
 
+    async def move_history_ep(
+        request: Request, direction: HistoryDirection
+    ) -> JSONResponse:
+        try:
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await read_json_body(request, allow_empty=True)
+            if not isinstance(body, dict):
+                raise WebInputError("편집 기록 요청 본문은 JSON 객체여야 합니다")
+            state = await asyncio.to_thread(
+                sessions.move_history, session, direction, body.get("expectedRevision")
+            )
+            return JSONResponse(state)
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except (EngineError, ValueError) as exc:
+            return _error_response(str(exc), 400)
+
+    async def undo_ep(request: Request) -> JSONResponse:
+        return await move_history_ep(request, "undo")
+
+    async def redo_ep(request: Request) -> JSONResponse:
+        return await move_history_ep(request, "redo")
+
     async def export_session_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
 
             def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    code = engine.export_code().strip()
-                    xml = engine.save_xml()
-                    summary = engine.summary()
-                    safe_name = (
-                        "".join(
-                            ch if ch.isalnum() or ch in ("-", "_") else "_"
-                            for ch in str(summary.get("name", session.name))
-                        ).strip("_")
-                        or "pob_build"
-                    )
-                    return {
-                        "game": session.game,
-                        "code": code,
-                        "xml": xml,
-                        "filename": f"{safe_name}.xml",
-                    }
+                build = session.checkpoint()
+                safe_name = (
+                    "".join(
+                        ch if ch.isalnum() or ch in ("-", "_") else "_"
+                        for ch in build.name
+                    ).strip("_")
+                    or "pob_build"
+                )
+                return {
+                    "game": session.game,
+                    "code": encode_build(build.xml),
+                    "xml": build.xml,
+                    "filename": f"{safe_name}.xml",
+                }
 
             return JSONResponse(await asyncio.to_thread(_do))
         except KeyError as exc:
@@ -443,7 +633,7 @@ def create_app(
 
     async def get_session_tree_layout_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             inc_dyn = request.query_params.get("include_dynamic", "false").lower() == "true"
             layout = await asyncio.to_thread(
                 sessions.get_session_tree_layout, session, include_dynamic=inc_dyn
@@ -456,47 +646,66 @@ def create_app(
 
     async def patch_character_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
-            if not isinstance(body, dict):
-                raise WebInputError("캐릭터 변경 요청 본문은 JSON 객체여야 합니다")
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
             name = None
+            allocate_node_id = body.get("allocateNodeId")
+            if "allocateNodeId" in body:
+                if type(allocate_node_id) is not int:
+                    raise WebInputError(
+                        "allocateNodeId는 패시브 노드의 정수 ID여야 합니다"
+                    )
+                if not {"className", "ascendancy", "bloodline"}.intersection(body):
+                    raise WebInputError(
+                        "전직 노드 선택에는 직업 또는 전직 변경이 필요합니다"
+                    )
             if "name" in body:
                 raw_name = body["name"]
-                if not isinstance(raw_name, str) or not raw_name.strip() or any(
-                    ord(char) < 32 or ord(char) == 127 for char in raw_name
+                if (
+                    not isinstance(raw_name, str)
+                    or not raw_name.strip()
+                    or any(ord(char) < 32 or ord(char) == 127 for char in raw_name)
                 ):
-                    raise WebInputError("빌드명은 비어 있지 않은 한 줄의 문자열이어야 합니다")
+                    raise WebInputError(
+                        "빌드명은 비어 있지 않은 한 줄의 문자열이어야 합니다"
+                    )
                 name = raw_name.strip()
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as e:
-                    if "className" in body or "ascendancy" in body or "bloodline" in body:
-                        cur = e.summary()
-                        next_class = str(body.get("className", cur["className"]))
-                        if "ascendancy" in body:
-                            next_asc = str(body["ascendancy"] or "None")
-                        elif next_class != cur["className"]:
-                            # 직업이 바뀌고 전직 미지정 시 이전 직업 전직이 남지 않도록 초기화
-                            next_asc = "None"
-                        else:
-                            next_asc = str(cur.get("ascendClassName") or "None")
-                        if "bloodline" in body:
-                            next_bloodline = body["bloodline"] or "None"
-                        elif e.profile.has_bloodline:
-                            next_bloodline = cur.get("secondaryAscendClassName")
-                        else:
-                            next_bloodline = None
-                        e.set_class(next_class, next_asc, next_bloodline)
-                    if "level" in body:
-                        e.set_level(int(body["level"]))
-                    if "activeWeaponSet" in body:
-                        e.set_weapon_set(int(body["activeWeaponSet"]))
-                    if name is not None:
-                        sessions.rename(session, name)
-                    return sessions.snapshot_state(session)
+            def apply(e: Engine) -> None:
+                if "className" in body or "ascendancy" in body or "bloodline" in body:
+                    cur = e.summary()
+                    next_class = str(body.get("className", cur["className"]))
+                    if "ascendancy" in body:
+                        next_asc = str(body["ascendancy"] or "None")
+                    elif next_class != cur["className"]:
+                        # 직업이 바뀌고 전직 미지정 시 이전 직업 전직이 남지 않도록 초기화
+                        next_asc = "None"
+                    else:
+                        next_asc = str(cur.get("ascendClassName") or "None")
+                    if "bloodline" in body:
+                        next_bloodline = body["bloodline"] or "None"
+                    elif e.profile.has_bloodline:
+                        next_bloodline = cur.get("secondaryAscendClassName")
+                    else:
+                        next_bloodline = None
+                    e.set_class(next_class, next_asc, next_bloodline)
+                if "level" in body:
+                    e.set_level(int(body["level"]))
+                if "activeWeaponSet" in body:
+                    e.set_weapon_set(int(body["activeWeaponSet"]))
+                if name is not None:
+                    e.set_name(name)
+                if allocate_node_id is not None:
+                    e.allocate(allocate_node_id)
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "character.patch",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
@@ -504,7 +713,7 @@ def create_app(
 
     async def node_delta_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
         except KeyError as exc:
             return _error_response(str(exc), 404)
         try:
@@ -542,29 +751,34 @@ def create_app(
 
     async def allocate_node_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    engine.allocate(
-                        int(body["nodeId"]),
-                        mastery_effect=body.get("masteryEffect"),
-                        attribute=body.get("attribute"),
-                        attribute_index=(
-                            int(body["attributeIndex"])
-                            if body.get("attributeIndex") is not None
-                            else None
-                        ),
-                        weapon_set=(
-                            int(body["weaponSet"])
-                            if body.get("weaponSet") is not None
-                            else None
-                        ),
-                    )
-                    return sessions.snapshot_state(session)
+            def apply(engine: Engine) -> None:
+                engine.allocate(
+                    int(body["nodeId"]),
+                    mastery_effect=body.get("masteryEffect"),
+                    attribute=body.get("attribute"),
+                    attribute_index=(
+                        int(body["attributeIndex"])
+                        if body.get("attributeIndex") is not None
+                        else None
+                    ),
+                    weapon_set=(
+                        int(body["weaponSet"])
+                        if body.get("weaponSet") is not None
+                        else None
+                    ),
+                )
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "tree.allocate",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
@@ -572,15 +786,20 @@ def create_app(
 
     async def deallocate_node_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    engine.deallocate(int(body["nodeId"]))
-                    return sessions.snapshot_state(session)
+            def apply(engine: Engine) -> None:
+                engine.deallocate(int(body["nodeId"]))
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "tree.deallocate",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
@@ -588,18 +807,23 @@ def create_app(
 
     async def update_skills_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    if "groups" in body:
-                        engine.set_skills(body["groups"])
-                    if "mainSocketGroup" in body:
-                        engine.select_skill_group(int(body["mainSocketGroup"]))
-                    return sessions.snapshot_state(session)
+            def apply(engine: Engine) -> None:
+                if "groups" in body:
+                    engine.set_skills(body["groups"])
+                if "mainSocketGroup" in body:
+                    engine.select_skill_group(int(body["mainSocketGroup"]))
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "skills.update",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
@@ -607,7 +831,7 @@ def create_app(
 
     async def gem_tooltip_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             query = request.query_params
             name = query.get("name", "").strip()
             if not name:
@@ -644,7 +868,7 @@ def create_app(
 
     async def compatible_supports_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             group = request.path_params["group"]
             replacement = request.query_params.get("replaceIndex")
             replace_index = int(replacement) if replacement is not None else None
@@ -666,25 +890,31 @@ def create_app(
 
     async def patch_gem_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
-            if not isinstance(body, dict) or not {"group", "index"} <= body.keys():
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
+            if not {"group", "index"} <= body.keys():
                 raise WebInputError("젬 편집 요청에는 group과 index가 필요합니다")
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    engine.patch_gem(
-                        body["group"], body["index"],
-                        body.get("name", ...),
-                        level=body.get("level"),
-                        quality=body.get("quality"),
-                        enabled=body.get("enabled"),
-                        count=body.get("count"),
-                        skill_part=body.get("skillPart"),
-                    )
-                    return sessions.snapshot_state(session)
+            def apply(engine: Engine) -> None:
+                engine.patch_gem(
+                    body["group"],
+                    body["index"],
+                    body.get("name", ...),
+                    level=body.get("level"),
+                    quality=body.get("quality"),
+                    enabled=body.get("enabled"),
+                    count=body.get("count"),
+                    skill_part=body.get("skillPart"),
+                )
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "skills.gem",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
@@ -692,22 +922,10 @@ def create_app(
 
     async def get_slot_detail_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             slot = request.path_params["slot"]
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    detail = engine.get_item(slot)
-                    rune_info = (
-                        engine.runes(slot=slot)
-                        if engine.profile.has_runes
-                        else {"sockets": 0, "runes": []}
-                    )
-                if "item" in detail:
-                    sessions.add_item_icons(session.game, (detail["item"],))
-                return _clean_json({"slot": detail, "availableRunes": rune_info})
-
-            return JSONResponse(await asyncio.to_thread(_do))
+            return JSONResponse(await asyncio.to_thread(sessions.slot_detail, session, slot))
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineError as exc:
@@ -715,17 +933,10 @@ def create_app(
 
     async def get_slot_bases_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             slot = request.path_params["slot"]
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    bases = engine.item_bases(slot)
-                    uniques = engine.uniques(slot=slot)
-                sessions.add_item_icons(session.game, (*bases, *uniques))
-                return _clean_json({"bases": bases, "uniques": uniques})
-
-            return JSONResponse(await asyncio.to_thread(_do))
+            return JSONResponse(await asyncio.to_thread(sessions.slot_bases, session, slot))
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineError as exc:
@@ -733,7 +944,7 @@ def create_app(
 
     async def get_unique_item_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
 
             def read() -> dict[str, Any]:
                 with sessions.use_engine(session) as engine:
@@ -777,61 +988,69 @@ def create_app(
             },
         )
 
-    def state_after_item_change(
-        session: WebSession, change: dict[str, Any]
-    ) -> dict[str, Any]:
-        state = sessions.snapshot_state(session)
-        state["itemChange"] = {
-            "slot": change["name"],
-            "allocated": change["allocatedNodeIds"],
-            "deallocated": change["deallocated"],
-            "displaced": change["displaced"],
+    def item_change(change: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "itemChange": {
+                "slot": change["name"],
+                "allocated": change["allocatedNodeIds"],
+                "deallocated": change["deallocated"],
+                "displaced": change["displaced"],
+            }
         }
-        return state
 
     async def equip_item_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
-            if not isinstance(body, dict) or not isinstance(body.get("slot"), str):
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
+            if not isinstance(body.get("slot"), str):
                 raise WebInputError("장착할 슬롯의 이름이 필요합니다")
             slot = body["slot"]
+            rune_sockets = body.get("runeSockets")
+            if rune_sockets is not None and (type(rune_sockets) is not int or rune_sockets < 0):
+                raise WebInputError("runeSockets는 0 이상의 정수여야 합니다")
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    raw = body.get("raw")
-                    anoint = body.get("anoint")
-                    if anoint is not None and all(
-                        body.get(key) is None for key in ("raw", "unique", "craft")
+            def apply(engine: Engine) -> dict[str, Any]:
+                raw = body.get("raw")
+                anoint = body.get("anoint")
+                if anoint is not None and all(
+                    body.get(key) is None for key in ("raw", "unique", "craft")
+                ):
+                    if (
+                        slot != "Amulet"
+                        or not isinstance(anoint, str)
+                        or not anoint.strip()
                     ):
-                        if (
-                            slot != "Amulet"
-                            or not isinstance(anoint, str)
-                            or not anoint.strip()
-                        ):
-                            raise WebInputError(
-                                "현재 목걸이에 적용할 성유 노드 이름이 필요합니다"
-                            )
-                        item = engine.get_item(slot).get("item")
-                        if not item or not item["anointable"]:
-                            raise WebInputError("성유를 적용할 수 있는 목걸이를 장착하세요")
-                        raw = item["raw"]
-                    change = engine.equip(
-                        slot,
-                        raw=raw,
-                        unique=body.get("unique"),
-                        unique_base=body.get("baseName"),
-                        variant=body.get("variant"),
-                        alt_variants=body.get("altVariants"),
-                        variant_groups=body.get("variantGroups"),
-                        craft=body.get("craft"),
-                        anoint=anoint,
-                        runes=body.get("runes"),
-                        flask_active=body.get("flaskActive"),
-                    )
-                    return state_after_item_change(session, change)
+                        raise WebInputError(
+                            "현재 목걸이에 적용할 성유 노드 이름이 필요합니다"
+                        )
+                    item = engine.get_item(slot).get("item")
+                    if not item or not item["anointable"]:
+                        raise WebInputError("성유를 적용할 수 있는 목걸이를 장착하세요")
+                    raw = item["raw"]
+                change = engine.equip(
+                    slot,
+                    raw=raw,
+                    unique=body.get("unique"),
+                    unique_base=body.get("baseName"),
+                    variant=body.get("variant"),
+                    alt_variants=body.get("altVariants"),
+                    variant_groups=body.get("variantGroups"),
+                    craft=body.get("craft"),
+                    anoint=anoint,
+                    runes=body.get("runes"),
+                    rune_sockets=rune_sockets,
+                    flask_active=body.get("flaskActive"),
+                )
+                return item_change(change)
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "items.equip",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineCommandError as exc:
@@ -841,15 +1060,21 @@ def create_app(
 
     async def unequip_item_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    change = engine.unequip(str(body["slot"]))
-                    return state_after_item_change(session, change)
+            def apply(engine: Engine) -> dict[str, Any]:
+                change = engine.unequip(str(body["slot"]))
+                return item_change(change)
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "items.unequip",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
@@ -857,17 +1082,23 @@ def create_app(
 
     async def set_flask_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
+            active = body.get("active")
+            if not isinstance(active, bool):
+                raise WebInputError("플라스크 활성 상태는 true 또는 false여야 합니다")
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    engine.set_flask_active(
-                        str(body["slot"]), bool(body["active"])
-                    )
-                    return sessions.snapshot_state(session)
+            def apply(engine: Engine) -> None:
+                engine.set_flask_active(str(body["slot"]), active)
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "items.flask",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
@@ -875,10 +1106,8 @@ def create_app(
 
     async def update_config_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
-            if not isinstance(body, dict):
-                raise WebInputError("전투 설정 요청 본문은 JSON 객체여야 합니다")
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
             values = body.get("values")
             if values is not None and not isinstance(values, dict):
                 raise WebInputError("values는 전투 설정 옵션의 JSON 객체여야 합니다")
@@ -886,18 +1115,23 @@ def create_app(
             if preset is not None and not isinstance(preset, str):
                 raise WebInputError("preset은 전투 설정 프리셋 이름이어야 합니다")
 
-            def _do() -> dict[str, Any]:
-                with sessions.use_engine(session) as engine:
-                    patch = combat_preset(engine, preset) if preset is not None else {}
-                    engine.set_config(
-                        {**patch, **(values or {})},
-                        custom_mods=body.get("customMods"),
-                        custom_mods_blocks=body.get("customModsBlocks"),
-                        line_numbers=True,
-                    )
-                    return sessions.snapshot_state(session)
+            def apply(engine: Engine) -> None:
+                patch = combat_preset(engine, preset) if preset is not None else {}
+                engine.set_config(
+                    {**patch, **(values or {})},
+                    custom_mods=body.get("customMods"),
+                    custom_mods_blocks=body.get("customModsBlocks"),
+                    line_numbers=True,
+                )
 
-            return JSONResponse(await asyncio.to_thread(_do))
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "config.update",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineCommandError as exc:
@@ -907,8 +1141,8 @@ def create_app(
 
     async def validate_custom_mods_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json()
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await read_json_body(request)
             if not isinstance(body, dict):
                 raise WebInputError("커스텀 모드 검증 본문은 JSON 객체여야 합니다")
 
@@ -930,7 +1164,7 @@ def create_app(
 
     async def config_tooltip_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
 
             def tooltip() -> dict[str, Any]:
                 with sessions.use_engine(session) as engine:
@@ -949,7 +1183,7 @@ def create_app(
 
     async def diagnose_ep(request: Request) -> JSONResponse:
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
 
             def _do() -> dict[str, Any]:
                 with sessions.use_engine(session) as engine:
@@ -976,7 +1210,7 @@ def create_app(
         except WebInputError as exc:
             return _error_response(str(exc))
         try:
-            session = sessions.get(request.path_params["sid"])
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
         except KeyError as exc:
             return _error_response(str(exc), 404)
 
@@ -1018,12 +1252,15 @@ def create_app(
             return _error_response(str(exc), 502)
         except EngineError as exc:
             return _error_response(str(exc), 400)
+        request.state.usage_event = ("sin_ask", session.game)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     async def start_recommend_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "recommend"):
+            return limited
         try:
-            session = sessions.get(request.path_params["sid"])
-            body = await request.json() if (await request.body()) else {}
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await read_json_body(request, limit=16 * 1024 * 1024, allow_empty=True)
             if not isinstance(body, dict):
                 raise WebInputError("추천 요청 본문은 JSON 객체여야 합니다")
             mode = body.get("mode", "single")
@@ -1036,22 +1273,16 @@ def create_app(
                 )
             max_divines = body.get("maxDivines")
             max_item_divines = body.get("maxItemDivines")
-            prices = _parse_price_table(body, game=session.game)
+            prices = _parse_price_table(
+                body, game=session.game, allow_local_path=not public_mode
+            )
             if (max_divines is not None or max_item_divines is not None) and prices is None:
                 raise WebInputError(
                     "디바인 예산 제한(maxDivines / maxItemDivines)은 시세 스냅샷 JSON을 함께 지정해야 합니다"
                 )
 
-            def _capture_xml() -> tuple[str, str]:
-                with session.lock:
-                    if session.engine is not None:
-                        xml = session.engine.save_xml()
-                        name = str(session.engine.summary().get("name", session.name))
-                        session.xml = xml
-                        return xml, name
-                    return session.xml, session.name
-
-            xml_text, build_name = await asyncio.to_thread(_capture_xml)
+            build = await asyncio.to_thread(session.checkpoint)
+            xml_text, build_name = build.xml, build.name
             job = jobs.start(
                 session_id=session.session_id,
                 game=session.game,
@@ -1063,7 +1294,16 @@ def create_app(
                 max_divines=max_divines,
                 max_item_divines=max_item_divines,
             )
+            request.state.usage_event = ("recommend", session.game)
             return JSONResponse(job.snapshot(), status_code=202)
+        except RecommendQueueFull as exc:
+            return JSONResponse(
+                {"error": str(exc), "code": "recommend_queue_full", "retryAfter": exc.retry_after},
+                status_code=429,
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+        except RecommendQueueClosed as exc:
+            return _error_response(str(exc), 503)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (WebInputError, LadderError, EngineError, ValueError) as exc:
@@ -1084,23 +1324,26 @@ def create_app(
 
         async def event_generator() -> AsyncIterator[str]:
             backlog, queue, done = job.subscribe()
-            for ev in backlog:
-                payload = json.dumps(_clean_json(ev.data), ensure_ascii=False)
-                yield f"id: {ev.seq}\nevent: {ev.event}\ndata: {payload}\n\n"
-            if done:
-                return
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    ev_next = await asyncio.wait_for(queue.get(), timeout=15.0)
-                except asyncio.TimeoutError:
-                    yield ": keep-alive\n\n"
-                    continue
-                if ev_next is None:
-                    break
-                payload = json.dumps(_clean_json(ev_next.data), ensure_ascii=False)
-                yield f"id: {ev_next.seq}\nevent: {ev_next.event}\ndata: {payload}\n\n"
+            try:
+                for ev in backlog:
+                    payload = json.dumps(_clean_json(ev.data), ensure_ascii=False)
+                    yield f"id: {ev.seq}\nevent: {ev.event}\ndata: {payload}\n\n"
+                if done:
+                    return
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev_next = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": keep-alive\n\n"
+                        continue
+                    if ev_next is None:
+                        break
+                    payload = json.dumps(_clean_json(ev_next.data), ensure_ascii=False)
+                    yield f"id: {ev_next.seq}\nevent: {ev_next.event}\ndata: {payload}\n\n"
+            finally:
+                job.unsubscribe(queue)
 
         return StreamingResponse(
             event_generator(),
@@ -1141,11 +1384,13 @@ def create_app(
             return _error_response(str(exc), 400)
 
     async def open_variant_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "import"):
+            return limited
         try:
             job = jobs.get(request.path_params["job_id"])
             if job.status != "finished" or not job.result:
                 return _error_response("완료된 추천 작업에서만 버전을 열 수 있습니다", 409)
-            body = await request.json()
+            body = await _edit_body(request)
             variant_id = str(body["variantId"])
             match = next(
                 (
@@ -1171,11 +1416,14 @@ def create_app(
 
     routes: list[Any] = [
         Route("/api/health", health, methods=["GET"]),
+        feedback_route(inbox, limits),
         Route("/api/sessions", list_sessions_ep, methods=["GET"]),
         Route("/api/sessions/import", import_session_ep, methods=["POST"]),
         Route("/api/sessions/new", new_session_ep, methods=["POST"]),
         Route("/api/sessions/{sid}", get_session_ep, methods=["GET"]),
         Route("/api/sessions/{sid}", delete_session_ep, methods=["DELETE"]),
+        Route("/api/sessions/{sid}/undo", undo_ep, methods=["POST"]),
+        Route("/api/sessions/{sid}/redo", redo_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/export", export_session_ep, methods=["GET"]),
         Route(
             "/api/sessions/{sid}/tree-layout",
@@ -1280,13 +1528,26 @@ def create_app(
                 Mount("/assets", app=StaticFiles(directory=str(assets_dir)), name="assets")
             )
 
-        async def spa_index(_request: Request) -> FileResponse:
+        async def spa_index(request: Request) -> Response:
+            path = request.path_params.get("path", "")
+            if path in {"robots.txt", "og-card.png"}:
+                if (asset := dist / path).is_file():
+                    return FileResponse(asset)
+                return Response(status_code=404)
+            if public_mode and (path == "api" or path.startswith(("api/", "assets/"))):
+                return _error_response("경로를 찾을 수 없습니다", 404)
+            if request.method == "GET" and (not path or (path.startswith("b/") and len(path.split("/")) == 2 and path[2:])):
+                request.state.pageview = True
             return FileResponse(dist / "index.html")
 
         routes.append(Route("/", spa_index, methods=["GET"]))
         routes.append(Route("/{path:path}", spa_index, methods=["GET"]))
 
     middleware = [
+        Middleware(
+            AdminApi, directory=data_dir, analytics=analytics, inbox=inbox,
+            sessions=sessions, jobs=jobs, limits=limits, token=token, public=public_mode,
+        ),
         Middleware(
             CORSMiddleware,
             allow_origins=[
@@ -1300,4 +1561,46 @@ def create_app(
         )
     ]
 
-    return Starlette(routes=routes, middleware=middleware, lifespan=lifespan)
+    if public_mode:
+        middleware.insert(0, Middleware(PublicCacheHeaders))
+    if public_mode or token.strip():
+        middleware.insert(0, Middleware(UsageMetrics, store=analytics, limits=limits))
+
+    async def public_server_error(_request: Request, _exc: Exception) -> JSONResponse:
+        # Starlette emits unexpected errors outside the user middleware stack.
+        return JSONResponse(
+            {"error": "서버에서 요청을 처리하지 못했습니다"},
+            status_code=500,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def session_error(_request: Request, exc: Exception) -> JSONResponse:
+        if isinstance(exc, sqlite3.Error):
+            _LOG.exception("Web session storage operation failed")
+            return JSONResponse(
+                {
+                    "code": "session_store_unavailable",
+                    "error": "빌드 저장소를 사용할 수 없습니다",
+                },
+                status_code=503,
+            )
+        code = exc.code if isinstance(exc, HistoryConflict) else "session_conflict"
+        return JSONResponse({"code": code, "error": str(exc)}, status_code=409)
+
+    async def invalid_body(_request: Request, exc: Exception) -> JSONResponse:
+        if isinstance(exc, JsonBodyError):
+            return _error_response(str(exc.detail), exc.status_code)
+        raise exc
+
+    return Starlette(
+        routes=routes,
+        middleware=middleware,
+        lifespan=lifespan,
+        exception_handlers={
+            JsonBodyError: invalid_body,
+            HistoryConflict: session_error,
+            SessionConflict: session_error,
+            sqlite3.Error: session_error,
+            **({500: public_server_error} if public_mode else {}),
+        },
+    )
