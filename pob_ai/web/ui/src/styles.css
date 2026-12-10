@@ -2224,6 +2224,7 @@ table.cmp-table th {
   gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .topbar-build-name {
@@ -2240,7 +2241,9 @@ table.cmp-table th {
   line-height: 1;
   color: var(--text);
   cursor: pointer;
-  max-width: 210px;
+  min-width: 44px;
+  flex: 0 1 150px;
+  max-width: 160px;
   overflow: hidden;
   transition: border-color 0.14s, background 0.14s;
 }
@@ -9618,6 +9621,101 @@ table.cmp-table th {
   align-items: center;
   gap: 8px;
   margin-top: 6px;
+}
+
+/* PoB 멀티 프리셋 (상단 통합 Loadout + 탭별 Tree/Skill/Item/Config 세트 전환 드롭다운) */
+.preset-select-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 3px;
+  border: 1px solid rgba(200, 165, 103, 0.42);
+  background: rgba(20, 18, 25, 0.92);
+  font-size: 11px;
+  color: var(--gold-bright);
+  max-width: 100%;
+  flex-shrink: 0;
+}
+
+.preset-select-chip.is-topbar {
+  height: 26px;
+  gap: 5px;
+  padding: 2px 4px 2px 7px;
+  border-color: rgba(214, 178, 106, 0.56);
+  background: linear-gradient(180deg, rgba(44, 34, 22, 0.92) 0%, rgba(20, 17, 24, 0.96) 100%);
+  max-width: 182px;
+}
+
+.preset-select-chip.is-topbar .preset-select-control {
+  width: 122px;
+  min-width: 92px;
+  max-width: 132px;
+}
+
+.preset-select-chip.is-tree {
+  height: 28px;
+  padding: 2px 6px 2px 8px;
+}
+
+.preset-select-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #e4c583;
+  white-space: nowrap;
+}
+
+.preset-select-control {
+  height: 22px;
+  min-width: 108px;
+  max-width: 185px;
+  padding: 0 22px 0 7px !important;
+  font-size: 11.5px !important;
+  font-weight: 600;
+  color: #f4eee1;
+  background-color: rgba(12, 11, 16, 0.85);
+  border: 1px solid rgba(200, 165, 103, 0.25);
+  border-radius: 2px;
+  text-overflow: ellipsis;
+}
+
+.paperdoll-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.mobile-preset-strip {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  .topbar-preset-desktop {
+    display: none;
+  }
+
+  .mobile-preset-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    background: linear-gradient(180deg, #16131c 0%, #100e15 100%);
+    border-bottom: 1px solid rgba(200, 165, 103, 0.28);
+    flex-shrink: 0;
+  }
+
+  .mobile-preset-strip .preset-select-chip {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .mobile-preset-strip .preset-select-control {
+    flex: 1;
+    max-width: none;
+  }
 }
 
 /* =====================================================================

@@ -50,6 +50,7 @@ import type {
   CustomModLineError,
   GameCatalogue,
   GameId,
+  SelectPresetRequest,
 } from "../types";
 
 export interface ConfigUpdateRequest {
@@ -65,6 +66,7 @@ interface Props {
   catalogue: GameCatalogue | null;
   busy: boolean;
   onUpdateConfig: (body: ConfigUpdateRequest) => Promise<BuildState | null>;
+  onSelectPreset?: (body: SelectPresetRequest) => void;
 }
 
 interface StatDeltaToast {
@@ -503,6 +505,7 @@ export const CombatConfigTab: React.FC<Props> = ({
   catalogue,
   busy,
   onUpdateConfig,
+  onSelectPreset,
 }) => {
   const { isKo, t } = useI18n();
   const { packs, translateGem } = useGameI18n();
@@ -1307,13 +1310,44 @@ export const CombatConfigTab: React.FC<Props> = ({
           </div>
 
           <div className="cfg-scenario-actions">
-            {state.config.activeSetTitle && (
-              <span
-                className="cfg-set-badge"
-                title={t("현재 활성 PoB 설정 세트", "Active PoB Configuration Set")}
+            {state.presets && state.presets.configSets.length > 1 && onSelectPreset ? (
+              <label
+                className="preset-select-chip"
+                title={t("PoB 전투 설정 세트 전환", "Switch PoB Configuration Set")}
               >
-                {t("세트", "Set")}: {state.config.activeSetTitle}
-              </span>
+                <span className="preset-select-label">{t("설정 세트", "Config Set")}</span>
+                <select
+                  className="select-field preset-select-control"
+                  value={state.presets.activeConfigSetId ?? state.presets.configSets[0]?.id ?? 1}
+                  disabled={busy}
+                  aria-label={t("전투 설정 세트 선택", "Select Configuration Set")}
+                  onChange={(e) => {
+                    const nextId = Number(e.target.value);
+                    if (
+                      Number.isFinite(nextId) &&
+                      nextId >= 1 &&
+                      nextId !== state.presets?.activeConfigSetId
+                    ) {
+                      onSelectPreset({ configSetId: nextId });
+                    }
+                  }}
+                >
+                  {state.presets.configSets.map((set) => (
+                    <option key={set.id} value={set.id}>
+                      {set.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              state.config.activeSetTitle && (
+                <span
+                  className="cfg-set-badge"
+                  title={t("현재 활성 PoB 설정 세트", "Active PoB Configuration Set")}
+                >
+                  {t("세트", "Set")}: {state.config.activeSetTitle}
+                </span>
+              )
             )}
             <button
               type="button"

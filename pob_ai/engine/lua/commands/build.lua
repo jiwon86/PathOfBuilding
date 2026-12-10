@@ -95,6 +95,186 @@ local function composeXml()
 	return xmlText
 end
 
+---------------------------------------------------------------------------------------------------
+-- Presets: PoB's loadouts and the tree specs, skill sets, item sets and config sets they combine
+---------------------------------------------------------------------------------------------------
+
+--- Build:SyncLoadouts refreshes the loadout dropdown and selects the entry of the active sets with
+--- DropDownControl:SetSel. That also runs the callback of a user's pick, which applies the loadout of
+--- the selected name (Build:GetLoadoutByName) and so replaces an active set whose title only contains
+--- the loadout's. The bridge applies sets itself; while it syncs, the dropdown only shows the entry.
+local function withoutLoadoutPick(fn)
+	local dropdown = build.controls.buildLoadouts
+	local pick = dropdown.selFunc
+	dropdown.selFunc = nil
+	local ok, err = pcall(fn)
+	dropdown.selFunc = pick
+	if not ok then
+		error(err, 0)
+	end
+end
+
+--- The loadouts Build:SyncLoadouts puts in the dropdown, between its "Loadouts:" heading and the
+--- separator before its own entries (those begin with "^7^7", which no title can match), each with
+--- the sets Build:GetLoadoutByName selects for it.
+local function loadouts()
+	local list = support.array()
+	local entries = build.controls.buildLoadouts.list
+	if entries[1] ~= "^7^7Loadouts:" then
+		return list
+	end
+	for index = 2, #entries do
+		local raw = entries[index]
+		if raw == "^7^7-----" then
+			break
+		end
+		local sets = build:GetLoadoutByName(raw)
+		if not (sets and sets.specId and sets.skillSetId and sets.itemSetId and sets.configSetId) then
+			support.fail("internal", "Path of Building lists the loadout '" .. StripEscapes(raw) .. "' but does not resolve all four of its sets")
+		end
+		list[#list + 1] = support.object({
+			name = StripEscapes(raw),
+			rawName = raw,
+			specId = sets.specId,
+			skillSetId = sets.skillSetId,
+			itemSetId = sets.itemSetId,
+			configSetId = sets.configSetId,
+		})
+	end
+	return list
+end
+
+local function activeSets()
+	return {
+		specId = build.treeTab.activeSpec,
+		skillSetId = build.skillsTab.activeSkillSetId,
+		itemSetId = build.itemsTab.activeItemSetId,
+		configSetId = build.configTab.activeConfigSetId,
+	}
+end
+
+local function setTitle(title)
+	return StripEscapes(title or "Default")
+end
+
+--- Skill, item and config sets are kept by id and listed in their tab's order.
+local function orderedSets(orderList, sets, activeId, describe)
+	local list = support.array()
+	for _, id in ipairs(orderList) do
+		local set = sets[id]
+		local entry = support.object({ id = id, title = setTitle(set.title), active = id == activeId })
+		if describe then
+			describe(entry, set)
+		end
+		list[#list + 1] = entry
+	end
+	return list
+end
+
+--- Every loadout, tree spec, skill set, item set and config set of the build. The active loadout is
+--- the one whose four sets are all active; PoB's dropdown also selects one whose titles only match.
+local function presets()
+	withoutLoadoutPick(function()
+		build:SyncLoadouts()
+	end)
+	local active = activeSets()
+	local list = loadouts()
+	local activeLoadout
+	for _, loadout in ipairs(list) do
+		if loadout.specId == active.specId and loadout.skillSetId == active.skillSetId
+			and loadout.itemSetId == active.itemSetId and loadout.configSetId == active.configSetId then
+			activeLoadout = loadout
+			break
+		end
+	end
+	local specs = support.array()
+	for id, spec in ipairs(build.treeTab.specList) do
+		local used, ascendancyUsed = spec:CountAllocNodes()
+		specs[#specs + 1] = support.object({
+			id = id,
+			title = setTitle(spec.title),
+			active = id == active.specId,
+			className = spec.curClassName,
+			ascendClassName = spec.curAscendClassName,
+			treeVersion = spec.treeVersion,
+			nodeCount = used,
+			ascendancyNodeCount = ascendancyUsed,
+		})
+	end
+	local skillsTab, itemsTab, configTab = build.skillsTab, build.itemsTab, build.configTab
+	return support.object({
+		activeLoadout = activeLoadout and activeLoadout.name or support.null,
+		activeLoadoutRaw = activeLoadout and activeLoadout.rawName or support.null,
+		loadouts = list,
+		treeSpecs = specs,
+		activeTreeSpecId = active.specId,
+		skillSets = orderedSets(skillsTab.skillSetOrderList, skillsTab.skillSets, active.skillSetId, function(entry, set)
+			entry.groupCount = #set.socketGroupList
+		end),
+		activeSkillSetId = active.skillSetId,
+		itemSets = orderedSets(itemsTab.itemSetOrderList, itemsTab.itemSets, active.itemSetId),
+		activeItemSetId = active.itemSetId,
+		configSets = orderedSets(configTab.configSetOrderList, configTab.configSets, active.configSetId),
+		activeConfigSetId = active.configSetId,
+	})
+end
+
+--- The loadout a request names, by its dropdown entry or by that entry without colour codes.
+local function namedLoadout(name)
+	local list = loadouts()
+	local matches = { }
+	for _, loadout in ipairs(list) do
+		if loadout.rawName == name then
+			return loadout
+		end
+		if loadout.name == name then
+			matches[#matches + 1] = loadout
+		end
+	end
+	for _, loadout in ipairs(matches) do
+		if loadout.rawName ~= matches[1].rawName then
+			support.fail("invalid_argument", "several loadouts show the name '" .. name .. "'; pass the rawName of one")
+		end
+	end
+	if matches[1] then
+		return matches[1]
+	end
+	local names = { }
+	for _, loadout in ipairs(list) do
+		names[#names + 1] = "'" .. loadout.name .. "'"
+	end
+	support.fail("invalid_argument", "the build has no loadout '" .. name .. "'; it has "
+		.. (names[1] and table.concat(names, ", ") or "none"))
+end
+
+--- A set id of the request, which has to name a set of the build.
+local function requestedSetId(params, name, kind, exists)
+	local value = support.optional(params, name, "number")
+	if value == nil then
+		return nil
+	end
+	local id = support.integer(value, name)
+	if not exists(id) then
+		support.fail("invalid_argument", name .. " " .. id .. " is not a " .. kind .. " of this build")
+	end
+	return id
+end
+
+--- What the sets hold in every item slot: the item set's selections and the tree spec's jewels.
+local function storedSelections(sets)
+	local selections = { }
+	local itemSet = build.itemsTab.itemSets[sets.itemSetId]
+	local spec = build.treeTab.specList[sets.specId]
+	for name, slot in pairs(build.itemsTab.slots) do
+		if slot.nodeId then
+			selections[name] = spec.jewels[slot.nodeId] or 0
+		else
+			selections[name] = itemSet[name] and itemSet[name].selItemId or 0
+		end
+	end
+	return selections
+end
+
 --- Start an empty build on the latest passive tree (Scion, level 1, no skills or items).
 commands["build.new"] = function(params)
 	startBuild(support.optional(params, "name", "string", "pob_ai build"))
@@ -336,6 +516,78 @@ commands["build.set_weapon_set"] = function(params)
 	support.rebuild()
 	local result = summary()
 	result.displaced = support.displacedSlots(selectedBefore)
+	return result
+end
+
+--- The build's loadouts and the tree specs, skill sets, item sets and config sets they combine.
+commands["build.presets"] = function()
+	support.requireBuild()
+	return presets()
+end
+
+--- Switch to a loadout, to single sets, or to a loadout with some of its sets replaced by id. The sets
+--- are applied as Build:SetActiveLoadout applies a loadout's (TreeTab:SetActiveSpec,
+--- ItemsTab:SetActiveItemSet, SkillsTab:SetActiveSkillSet, ConfigTab:SetActiveConfigSet). `displaced`
+--- lists the slots whose item the new sets hold but PoB took out (ItemSlot:Populate, PoB2's
+--- ValidateWeaponSlots).
+commands["build.select_preset"] = function(params)
+	support.requireBuild()
+	local treeTab, skillsTab, itemsTab, configTab = build.treeTab, build.skillsTab, build.itemsTab, build.configTab
+	local target = activeSets()
+	local requested = false
+	local loadoutName = support.optional(params, "loadout", "string")
+	if loadoutName then
+		local loadout = namedLoadout(loadoutName)
+		target = {
+			specId = loadout.specId,
+			skillSetId = loadout.skillSetId,
+			itemSetId = loadout.itemSetId,
+			configSetId = loadout.configSetId,
+		}
+		requested = true
+	end
+	local ids = {
+		specId = requestedSetId(params, "treeSpecId", "tree spec", function(id)
+			return treeTab.specList[id] ~= nil
+		end),
+		skillSetId = requestedSetId(params, "skillSetId", "skill set", function(id)
+			return skillsTab.skillSets[id] ~= nil
+		end),
+		itemSetId = requestedSetId(params, "itemSetId", "item set", function(id)
+			return itemsTab.itemSets[id] ~= nil
+		end),
+		configSetId = requestedSetId(params, "configSetId", "config set", function(id)
+			return configTab.configSets[id] ~= nil
+		end),
+	}
+	for key, id in pairs(ids) do
+		target[key] = id
+		requested = true
+	end
+	if not requested then
+		support.fail("invalid_argument", "name a loadout, or a treeSpecId, skillSetId, itemSetId or configSetId")
+	end
+
+	local stored = storedSelections(target)
+	withoutLoadoutPick(function()
+		if target.specId ~= treeTab.activeSpec then
+			treeTab:SetActiveSpec(target.specId, true)
+		end
+		if target.itemSetId ~= itemsTab.activeItemSetId then
+			itemsTab:SetActiveItemSet(target.itemSetId, true)
+		end
+		if target.skillSetId ~= skillsTab.activeSkillSetId then
+			skillsTab:SetActiveSkillSet(target.skillSetId, true)
+		end
+		if target.configSetId ~= configTab.activeConfigSetId then
+			configTab:SetActiveConfigSet(target.configSetId, false, true)
+		end
+		build:SyncLoadouts()
+	end)
+	-- An automatic character level follows the new tree's points (support.rebuild).
+	support.rebuild()
+	local result = support.object({ summary = summary(), presets = presets() })
+	result.displaced = support.displacedSlots(stored)
 	return result
 end
 

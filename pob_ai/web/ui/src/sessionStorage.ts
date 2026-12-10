@@ -31,6 +31,8 @@ const HISTORY_ACTION_LABELS: Record<string, { ko: string; en: string }> = {
   "skills.update": { ko: "스킬 구성 변경", en: "Update Skills" },
   "skills.gem": { ko: "스킬 젬 변경", en: "Edit Gem" },
   "config.update": { ko: "전투 설정 변경", en: "Update Config" },
+  preset: { ko: "프리셋 전환", en: "Switch Preset" },
+  "preset.select": { ko: "프리셋 전환", en: "Switch Preset" },
 };
 
 export function formatHistoryAction(

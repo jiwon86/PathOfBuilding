@@ -324,6 +324,62 @@ export interface BuildState {
     disabledOptionIds?: string[];
     conditionChecks?: ConfigConditionCheck[];
   };
+  presets?: BuildPresetsState;
+}
+
+// PoB 통합 로드아웃(Loadouts) 및 탭별 다중 스펙·세트 목록
+export interface BuildLoadoutEntry {
+  name: string;
+  rawName: string;
+  specId?: number | null;
+  skillSetId?: number | null;
+  itemSetId?: number | null;
+  configSetId?: number | null;
+}
+
+export interface BuildTreeSpecEntry {
+  id: number;
+  title: string;
+  active: boolean;
+  className?: string;
+  ascendClassName?: string;
+  treeVersion?: string;
+  nodeCount?: number;
+}
+
+export interface BuildSkillSetEntry {
+  id: number;
+  title: string;
+  active: boolean;
+  groupCount?: number;
+}
+
+export interface BuildNamedSetEntry {
+  id: number;
+  title: string;
+  active: boolean;
+}
+
+export interface BuildPresetsState {
+  activeLoadout: string | null;
+  activeLoadoutRaw?: string | null;
+  loadouts: BuildLoadoutEntry[];
+  treeSpecs: BuildTreeSpecEntry[];
+  activeTreeSpecId: number | null;
+  skillSets: BuildSkillSetEntry[];
+  activeSkillSetId: number | null;
+  itemSets: BuildNamedSetEntry[];
+  activeItemSetId: number | null;
+  configSets: BuildNamedSetEntry[];
+  activeConfigSetId: number | null;
+}
+
+export interface SelectPresetRequest {
+  loadout?: string;
+  treeSpecId?: number;
+  skillSetId?: number;
+  itemSetId?: number;
+  configSetId?: number;
 }
 
 export interface ConfigConditionCheck {

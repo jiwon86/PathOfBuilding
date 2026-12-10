@@ -10,6 +10,7 @@ import type {
   GameCatalogue,
   RecommendJobSnapshot,
   RecommendRequestOptions,
+  SelectPresetRequest,
   ServerCapacity,
   SinTreeOverlay,
   TreeLayout,
@@ -59,6 +60,7 @@ interface Props {
   ) => void;
   onUndo?: () => void;
   onRedo?: () => void;
+  onSelectPreset?: (body: SelectPresetRequest) => void;
 }
 
 export const TreeCompareStudio: React.FC<Props> = ({
@@ -88,6 +90,7 @@ export const TreeCompareStudio: React.FC<Props> = ({
   onChangeCharacter,
   onUndo,
   onRedo,
+  onSelectPreset,
 }) => {
   const { t } = useI18n();
   const [advisorWide, setAdvisorWide] = useState(false);
@@ -157,6 +160,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
           history={state.history}
           onUndo={onUndo}
           onRedo={onRedo}
+          presets={state.presets}
+          onSelectPreset={onSelectPreset}
         />
 
         {/* 추천 결과 또는 씬 추천 오버레이가 있을 때 우측 상단 플로팅 겹쳐보기 컨트롤 + 색상 범례 */}

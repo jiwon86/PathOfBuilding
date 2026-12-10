@@ -24,6 +24,7 @@ import type {
   NodeDeltaResponse,
   RecommendJobSnapshot,
   RecommendRequestOptions,
+  SelectPresetRequest,
   ServerCapacity,
   SinAskResponse,
   SlotBaseEntry,
@@ -309,6 +310,13 @@ export const api = {
     },
   ) =>
     requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/character`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  selectPreset: (sid: string, body: SelectPresetRequest) =>
+    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/preset`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),

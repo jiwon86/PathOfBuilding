@@ -19,9 +19,11 @@ import { PoeRedoRuneIcon, PoeUndoRuneIcon } from "./PoeIcons";
 import { usePoeKeywords } from "./PoeKeywords";
 import { PoeItemTooltip, PoePassiveTooltip } from "./PoeTooltip";
 import type {
+  BuildPresetsState,
   GameCatalogue,
   GameId,
   NodeDeltaResponse,
+  SelectPresetRequest,
   SessionHistoryInfo,
   SinTreeOverlay,
   SlotEntry,
@@ -74,6 +76,8 @@ interface Props {
   history?: SessionHistoryInfo;
   onUndo?: () => void;
   onRedo?: () => void;
+  presets?: BuildPresetsState;
+  onSelectPreset?: (body: SelectPresetRequest) => void;
   busy?: boolean;
 }
 
@@ -472,6 +476,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   history,
   onUndo,
   onRedo,
+  presets,
+  onSelectPreset,
   busy = false,
 }) => {
   const { isKo, t } = useI18n();
@@ -2563,6 +2569,35 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   />
                 </label>
               </div>
+            )}
+
+            {/* 다중 패시브 트리 스펙(액트별 레벨링 등) 전환 드롭다운 */}
+            {presets && presets.treeSpecs.length > 1 && onSelectPreset && (
+              <label
+                className="preset-select-chip is-tree"
+                title={t("패시브 트리 스펙(프리셋) 전환", "Switch Passive Tree Spec")}
+              >
+                <span className="preset-select-label">{t("트리", "Tree")}</span>
+                <select
+                  className="select-field preset-select-control"
+                  value={presets.activeTreeSpecId ?? presets.treeSpecs[0]?.id ?? 1}
+                  disabled={busy}
+                  aria-label={t("패시브 트리 스펙 선택", "Select Passive Tree Spec")}
+                  onChange={(e) => {
+                    const nextId = Number(e.target.value);
+                    if (Number.isFinite(nextId) && nextId >= 1 && nextId !== presets.activeTreeSpecId) {
+                      onSelectPreset({ treeSpecId: nextId });
+                    }
+                  }}
+                >
+                  {presets.treeSpecs.map((spec) => (
+                    <option key={spec.id} value={spec.id}>
+                      {spec.title}
+                      {typeof spec.nodeCount === "number" ? ` (${spec.nodeCount}pt)` : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
 
             {/* PoE2 무기 세트 I / II 패시브 할당 모드 & 계산 적용 세트 토글 */}

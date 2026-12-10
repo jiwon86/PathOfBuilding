@@ -23,6 +23,7 @@ import type {
   GemEntry,
   GemSocketColor,
   GemTooltipData,
+  SelectPresetRequest,
   SkillGroup,
 } from "../types";
 import { usePoeKeywords } from "./PoeKeywords";
@@ -44,6 +45,7 @@ interface Props {
     count?: number;
     skillPart?: number;
   }) => void;
+  onSelectPreset?: (body: SelectPresetRequest) => void;
 }
 
 type DrawerMode =
@@ -284,6 +286,7 @@ export const SkillsTab: React.FC<Props> = ({
   busy,
   onUpdateSkills,
   onPatchGem,
+  onSelectPreset,
 }) => {
   const { isKo, t } = useI18n();
   const { translateGem } = useGameI18n();
@@ -841,6 +844,36 @@ export const SkillsTab: React.FC<Props> = ({
       {/* 상단 PoE2 스킬 슬롯 · 정신력 점유 · 혈통 상한 · 스킬 추가 바 */}
       <div className="skills-board-topbar">
         <div className="skills-board-metrics">
+          {state.presets && state.presets.skillSets.length > 1 && onSelectPreset && (
+            <label
+              className="preset-select-chip"
+              title={t("PoB 스킬 세트 전환", "Switch PoB Skill Set")}
+            >
+              <span className="preset-select-label">{t("스킬 세트", "Skill Set")}</span>
+              <select
+                className="select-field preset-select-control"
+                value={state.presets.activeSkillSetId ?? state.presets.skillSets[0]?.id ?? 1}
+                disabled={busy}
+                aria-label={t("스킬 세트 선택", "Select Skill Set")}
+                onChange={(e) => {
+                  const nextId = Number(e.target.value);
+                  if (
+                    Number.isFinite(nextId) &&
+                    nextId >= 1 &&
+                    nextId !== state.presets?.activeSkillSetId
+                  ) {
+                    onSelectPreset({ skillSetId: nextId });
+                  }
+                }}
+              >
+                {state.presets.skillSets.map((set) => (
+                  <option key={set.id} value={set.id}>
+                    {set.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {state.game === "poe2" ? (
             <>
               <span className="pill">

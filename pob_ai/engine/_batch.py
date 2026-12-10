@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 REPLACE_BUILD = {"build.new", "build.import_code", "build.load_xml"}
 MUTATIONS = REPLACE_BUILD | {
+    "build.select_preset",
     "build.set_class",
     "build.set_level",
     "build.set_name",

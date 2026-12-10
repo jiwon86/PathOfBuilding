@@ -145,6 +145,22 @@ with `--game`; the host hands it to Lua, where every module asks `support.game` 
 
 Found by testing on the latest tree; each has a test that fails without the handling.
 
+- A build can hold several tree specs, skill sets, item sets and config sets. PoB's loadouts are
+  the tree specs whose title the other three sets share, or that a `{id}` link ties to them
+  (`Build:SyncLoadouts`); a build with one set of each is the loadout "Default".
+  `Engine.presets` lists them as PoB's dropdown does, with the sets each one selects
+  (`Build:GetLoadoutByName`). The active loadout is the one whose four sets are all active.
+  `Engine.select_preset` switches to a loadout, to single sets by id, or to both, through the
+  calls `Build:SetActiveLoadout` makes, and recalculates. An automatic level follows the new
+  tree. `SyncLoadouts` selects its dropdown entry with `SetSel`, and that runs the callback for a
+  user's pick. The callback applies that loadout's own sets. The dropdown also selects a loadout
+  whose name only appears inside the active sets' titles, so a requested set would give way to
+  one titled exactly like the loadout. The bridge syncs with that callback detached.
+  `displaced` lists the slots whose item the new sets hold but PoB took out (`ItemSlot:Populate`,
+  PoB2's `ValidateWeaponSlots`).
+- PoB adds skills of its own that have stats but no description file, such as the explosion of an
+  explode source (CalcSetup, `EnemyExplode`). `StatDescriber` cannot describe stats without that
+  file. Gem tooltips list such stats by id and mark them `undescribed`.
 - `build.set_class(connect=true)` follows the class dropdown's Connect Path through
   `PassiveSpec:ConnectToClass` before switching starts. It reports the final added and removed
   passive IDs (start nodes are implied) and the real point usage, including an over-budget path.
@@ -325,8 +341,9 @@ Found by testing on the latest tree; each has a test that fails without the hand
   `add_skill_groups` preserves imported socket settings. `get_skills(applied_supports=True)` identifies
   the equipped support gems that PoB applies to the selected main skill.
 - Not covered: what-ifs for jewels that
-  change the tree, conventional influenced crafts, item sets and
-  skill sets other than the active one, calculation breakdowns, importing a character from the game.
+  change the tree, conventional influenced crafts, calculations on sets other than the active ones
+  (switch to them with `select_preset` first), calculation breakdowns, importing a character from
+  the game.
 - Real characters: the suite loads eight of the Covens league (3.30) as poe.ninja exports them and
   compares every number the export states (about 95 each) with the engine's. Of 38 such characters
   looked at by hand, 36 came out the same in every number. The other two wear a limb item that

@@ -789,6 +789,40 @@ def create_app(
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
+    async def patch_preset_ep(request: Request) -> JSONResponse:
+        try:
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
+            loadout = body.get("loadout")
+            if loadout is not None and (
+                not isinstance(loadout, str) or not loadout.strip()
+            ):
+                raise WebInputError("loadout은 비어 있지 않은 문자열이어야 합니다")
+            fields = ("treeSpecId", "skillSetId", "itemSetId", "configSetId")
+            for field in fields:
+                value = body.get(field)
+                if value is not None and (type(value) is not int or value < 1):
+                    raise WebInputError(f"{field}는 1 이상의 정수여야 합니다")
+            if loadout is None and all(body.get(field) is None for field in fields):
+                raise WebInputError("전환할 프리셋 이름 또는 세트 ID를 지정하세요")
+            state = await asyncio.to_thread(
+                sessions.select_preset,
+                session,
+                loadout=loadout,
+                tree_spec_id=body.get("treeSpecId"),
+                skill_set_id=body.get("skillSetId"),
+                item_set_id=body.get("itemSetId"),
+                config_set_id=body.get("configSetId"),
+                expected_revision=body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except EngineCommandError as exc:
+            return _engine_error_response(exc)
+        except (EngineError, ValueError) as exc:
+            return _exception_error_response(exc, 400)
+
     async def node_delta_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
@@ -1525,6 +1559,7 @@ def create_app(
             methods=["GET"],
         ),
         Route("/api/sessions/{sid}/character", patch_character_ep, methods=["PATCH"]),
+        Route("/api/sessions/{sid}/preset", patch_preset_ep, methods=["PATCH"]),
         Route("/api/sessions/{sid}/tree/node-delta", node_delta_ep, methods=["GET"]),
         Route(
             "/api/sessions/{sid}/tree/allocate", allocate_node_ep, methods=["POST"]

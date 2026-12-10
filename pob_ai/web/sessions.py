@@ -156,6 +156,7 @@ class WebSession:
     engine: Engine | None = None
     summary_cache: dict[str, Any] = field(default_factory=dict)
     engine_tree_stamp: _TreeStamp | None = None
+    preset_tree_stamps: dict[str, _TreeStamp] = field(default_factory=dict)
     saved_engine_revision: int | None = None
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     created_at: float = field(default_factory=time.time)
@@ -265,6 +266,7 @@ class WebSessionManager:
         engine = session.engine
         session.engine = None
         session.engine_tree_stamp = None
+        session.preset_tree_stamps.clear()
         if self._store is not None and not session.has_uncommitted_snapshot:
             with self._lock:
                 self._resident_sessions.pop(session.session_id, None)
@@ -646,6 +648,7 @@ class WebSessionManager:
         )
         session.xml, session.name = build.xml, build.name
         session.saved_tree_stamp = build.stamp
+        session.engine_tree_stamp = observed.content
         session.summary_cache = state["summary"]
         session.updated_at = updated_at
         session.history = history
@@ -673,7 +676,14 @@ class WebSessionManager:
             if xml != native_before or name != previous.name:
                 version = state["summary"]["treeVersion"]
                 observed = _observe_tree(session.game, version)
-                if session.engine_tree_stamp != observed.content:
+                expected_stamp = session.engine_tree_stamp
+                if action == "preset" and version != previous.tree_version:
+                    if expected_stamp != _tree_data_stamp(
+                        session.game, previous.tree_version
+                    ):
+                        raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
+                    expected_stamp = session.preset_tree_stamps.get(version)
+                if expected_stamp != observed.content:
                     raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
                 # A rename can change the build name independently of its XML.
                 build = BuildSnapshot(
@@ -691,6 +701,42 @@ class WebSessionManager:
                 )
             session.saved_engine_revision = engine.revision
             return state
+
+    def _read_presets(self, session: WebSession, engine: Engine) -> dict[str, Any]:
+        presets = engine.presets()
+        # PoB loads inactive specs into the same worker. Pin their data until
+        # the worker is released, even if the installed files change meanwhile.
+        if not session.preset_tree_stamps:
+            versions = {spec["treeVersion"] for spec in presets["treeSpecs"]}
+            session.preset_tree_stamps = {
+                version: _tree_data_stamp(session.game, version) for version in versions
+            }
+        return presets
+
+    def select_preset(
+        self,
+        session: WebSession,
+        *,
+        loadout: str | None = None,
+        tree_spec_id: int | None = None,
+        skill_set_id: int | None = None,
+        item_set_id: int | None = None,
+        config_set_id: int | None = None,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        def apply(engine: Engine) -> None:
+            # A PATCH can be the first request after restoring a cold session.
+            if not session.preset_tree_stamps:
+                self._read_presets(session, engine)
+            engine.select_preset(
+                loadout=loadout,
+                tree_spec_id=tree_spec_id,
+                skill_set_id=skill_set_id,
+                item_set_id=item_set_id,
+                config_set_id=config_set_id,
+            )
+
+        return self.edit(session, "preset", apply, expected_revision)
 
     def move_history(
         self,
@@ -724,7 +770,6 @@ class WebSessionManager:
                 state,
                 observed,
             )
-            session.engine_tree_stamp = observed.content
             session.saved_engine_revision = engine.revision
             return state
 
@@ -924,6 +969,7 @@ class WebSessionManager:
             state = {
                 "sessionId": session.session_id,
                 "history": session.history.view(),
+                "presets": self._read_presets(session, e),
                 "game": e.game,
                 "profile": {
                     "equipmentSlots": list(e.profile.equipment_slots),

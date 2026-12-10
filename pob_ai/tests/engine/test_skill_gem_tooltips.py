@@ -73,6 +73,33 @@ def test_passive_tooltip_can_describe_a_skill_without_a_gem(engine: Engine) -> N
     assert tooltip["description"] and tooltip["statSets"]
 
 
+def test_a_skill_pob_makes_up_lists_the_stats_it_has_no_text_for(
+    engine: Engine,
+) -> None:
+    """An explode source makes PoB add an explosion skill whose stats have no description file."""
+    engine.set_class("Witch")
+    engine.set_skills([{"gems": [{"name": "Arc"}]}])
+    engine.equip(
+        "Body Armour",
+        raw="Rarity: Rare\nDoom Shell\nSimple Robe\nImplicits: 0\n"
+        "Enemies you Kill have a 25% chance to Explode, "
+        "dealing a quarter of their maximum Life as Chaos Damage",
+    )
+    groups = engine.get_skills(include_tooltips=True, include_support_state=True)[
+        "groups"
+    ]
+    explosion = next(group for group in groups if group.get("source") == "Explode")
+    (gem,) = explosion["gems"]
+    assert gem["name"] == "On Kill Monster Explosion" and not gem["isGem"]
+    (stat_set,) = gem["tooltip"]["statSets"]
+    stats = [line["text"] for line in stat_set["stats"]]
+    assert "damage_cannot_be_reflected" in stats and stats == sorted(stats)
+    assert all(line["undescribed"] for line in stat_set["stats"])
+    arc = next(group for group in groups if group.get("source") is None)
+    described = arc["gems"][0]["tooltip"]["statSets"][0]["stats"]
+    assert described and not any("undescribed" in line for line in described)
+
+
 @pytest.mark.skipif(
     not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
     reason="requires a PoB2 checkout",

@@ -66,6 +66,7 @@ import type {
   GameId,
   RecommendJobSnapshot,
   RecommendRequestOptions,
+  SelectPresetRequest,
   ServerCapacity,
   SinApplyPayload,
   SinTreeOverlay,
@@ -307,7 +308,9 @@ const MainApp: React.FC = () => {
 
   const studioSession = state?.sessionId;
   const dynamicTree = state?.tree.hasDynamicNodes;
-  // 트리 변형 주얼(클러스터·타임리스·Voices 등) 장착/교체 시 트리 레이아웃 자동 재동기화
+  const activeTreeVersion = state?.summary.treeVersion ?? "";
+  const activeTreeSpecId = state?.presets?.activeTreeSpecId ?? 0;
+  // 트리 변형 주얼(클러스터·타임리스·Voices 등) 장착/교체 또는 트리 스펙 전환 시 레이아웃 자동 재동기화
   const jewelSignature = (state?.slots ?? [])
     .filter((s) => s.kind === "jewel" && s.item)
     .map((s) => `${s.name}:${s.item?.id ?? s.item?.name}:${s.active ? 1 : 0}`)
@@ -329,7 +332,7 @@ const MainApp: React.FC = () => {
       alive = false;
       window.removeEventListener("focus", refreshLayout);
     };
-  }, [activeTab, studioSession, dynamicTree, jewelSignature]);
+  }, [activeTab, studioSession, dynamicTree, activeTreeVersion, activeTreeSpecId, jewelSignature]);
 
   const subscribeJob = (jobId: string, targetSid: string) => {
     sseRef.current?.close();
@@ -869,6 +872,45 @@ const MainApp: React.FC = () => {
     }
   };
 
+  // PoB 통합 로드아웃(Loadout) 및 탭별 스펙/세트 전환
+  const handleSelectPreset = async (body: SelectPresetRequest) => {
+    if (!state) return;
+    const targetSid = state.sessionId;
+    configReqSeqRef.current += 1;
+    setBusy(true);
+    setBannerError(null);
+    try {
+      const next = await api.selectPreset(targetSid, body);
+      if (activeSessionIdRef.current !== targetSid) return;
+      setDiffVariant(null);
+      setSinOverlay(null);
+      setSinHighlight(null);
+      setState(next);
+      const nextPresets = next.presets;
+      const switchedLabel =
+        body.loadout
+          ? nextPresets?.activeLoadout || body.loadout
+          : body.treeSpecId !== undefined
+            ? nextPresets?.treeSpecs.find((s) => s.id === nextPresets.activeTreeSpecId)?.title
+            : body.skillSetId !== undefined
+              ? nextPresets?.skillSets.find((s) => s.id === nextPresets.activeSkillSetId)?.title
+              : body.itemSetId !== undefined
+                ? nextPresets?.itemSets.find((s) => s.id === nextPresets.activeItemSetId)?.title
+                : body.configSetId !== undefined
+                  ? nextPresets?.configSets.find((s) => s.id === nextPresets.activeConfigSetId)?.title
+                  : null;
+      if (switchedLabel) {
+        showToast(t(`프리셋 전환: ${switchedLabel}`, `Preset: ${switchedLabel}`), "ok");
+      }
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setBannerError(formatApiError(err, isKo));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleChangeAllocMode = (mode: 0 | 1 | 2) => {
     setAllocMode(mode);
     // PoE2에서 무기 세트 I/II 브러시를 선택하면 계산 기준 무기 세트도 함께 동기화하여 스탯 변화를 즉시 표시
@@ -1154,6 +1196,37 @@ const MainApp: React.FC = () => {
                 <Pencil size={11} className="topbar-name-pencil" />
               </button>
             )}
+            {/* 통합 PoB 프리셋(Loadout) 전환 드롭다운 — 다중 로드아웃 빌드에만 표시 */}
+            {state.presets && state.presets.loadouts.length > 1 && (
+              <label
+                className="preset-select-chip is-topbar topbar-preset-desktop"
+                title={t(
+                  "PoB 통합 프리셋(Loadout) — 트리·스킬·장비·전투 설정을 한 번에 전환합니다",
+                  "PoB Loadout — switch Tree, Skills, Gear & Config together",
+                )}
+              >
+                <span className="preset-select-label">{t("프리셋", "Loadout")}</span>
+                <select
+                  className="select-field preset-select-control"
+                  value={state.presets.activeLoadoutRaw ?? state.presets.activeLoadout ?? ""}
+                  disabled={busy}
+                  aria-label={t("빌드 통합 프리셋 선택", "Select Build Loadout")}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    if (nextVal) void handleSelectPreset({ loadout: nextVal });
+                  }}
+                >
+                  {!state.presets.activeLoadout && (
+                    <option value="">{t("개별 조합", "Custom")}</option>
+                  )}
+                  {state.presets.loadouts.map((lo) => (
+                    <option key={lo.rawName} value={lo.rawName}>
+                      {lo.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </div>
 
           <nav className="topbar-nav" aria-label={t("워크스페이스 탭", "Workspace Tabs")}>
@@ -1412,6 +1485,34 @@ const MainApp: React.FC = () => {
             {mobileStatsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
           </span>
         </button>
+      )}
+
+      {/* 모바일 전용 통합 프리셋(Loadout) 전환 스트립 (<=860px, 다중 프리셋 빌드에만 표시) */}
+      {state && state.presets && state.presets.loadouts.length > 1 && (
+        <div className="mobile-preset-strip">
+          <label className="preset-select-chip">
+            <span className="preset-select-label">{t("프리셋", "Loadout")}</span>
+            <select
+              className="select-field preset-select-control"
+              value={state.presets.activeLoadoutRaw ?? state.presets.activeLoadout ?? ""}
+              disabled={busy}
+              aria-label={t("빌드 통합 프리셋 선택", "Select Build Loadout")}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                if (nextVal) void handleSelectPreset({ loadout: nextVal });
+              }}
+            >
+              {!state.presets.activeLoadout && (
+                <option value="">{t("사용자 조합 (개별 선택)", "Custom Mix")}</option>
+              )}
+              {state.presets.loadouts.map((lo) => (
+                <option key={lo.rawName} value={lo.rawName}>
+                  {lo.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       )}
 
       {bannerError && (
@@ -1923,6 +2024,7 @@ const MainApp: React.FC = () => {
                   }
                   onUndo={() => void handleUndo()}
                   onRedo={() => void handleRedo()}
+                  onSelectPreset={(body) => void handleSelectPreset(body)}
                 />
               )}
 
@@ -1931,6 +2033,7 @@ const MainApp: React.FC = () => {
                   state={state}
                   catalogue={activeCatalogue}
                   busy={busy}
+                  onSelectPreset={(body) => void handleSelectPreset(body)}
                   onUpdateSkills={(groups, mainGroup) => {
                     configReqSeqRef.current += 1;
                     setBusy(true);
@@ -1969,6 +2072,7 @@ const MainApp: React.FC = () => {
                     setState(next);
                   }}
                   onChangeWeaponSet={(ws) => void handleChangeCharacter({ activeWeaponSet: ws })}
+                  onSelectPreset={(body) => void handleSelectPreset(body)}
                   onError={setBannerError}
                 />
               )}
@@ -1979,6 +2083,7 @@ const MainApp: React.FC = () => {
                   catalogue={activeCatalogue}
                   busy={busy}
                   onUpdateConfig={handleUpdateConfig}
+                  onSelectPreset={(body) => void handleSelectPreset(body)}
                 />
               )}
 

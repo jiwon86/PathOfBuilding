@@ -10,6 +10,7 @@ import type {
   BuildState,
   ItemSocketEntry,
   ItemSummary,
+  SelectPresetRequest,
   SlotBaseEntry,
   SlotEntry,
   SlotMeta,
@@ -40,6 +41,7 @@ interface Props {
   onFocusTreeNode?: (nodeId: number) => void;
   onRefreshState: (next: BuildState) => void;
   onChangeWeaponSet?: (ws: 1 | 2) => void;
+  onSelectPreset?: (body: SelectPresetRequest) => void;
   onError: (msg: string) => void;
 }
 
@@ -228,6 +230,7 @@ export const ItemsTab: React.FC<Props> = ({
   onFocusTreeNode,
   onRefreshState,
   onChangeWeaponSet,
+  onSelectPreset,
   onError,
 }) => {
   const { isKo, t } = useI18n();
@@ -1015,25 +1018,57 @@ export const ItemsTab: React.FC<Props> = ({
               )}
             </span>
           </div>
-          <div className="tree-ws-seg" role="group" aria-label={t("무기 세트 전환", "Weapon Set Switch")}>
-            <button
-              type="button"
-              disabled={busy}
-              className={`ws-btn ws-1 ${viewingWs === 1 ? "active" : ""}`}
-              onClick={() => handleSelectWeaponSet(1)}
-            >
-              <span className="ws-dot ws-1" />
-              {t("무기 세트 I", "Set I")}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              className={`ws-btn ws-2 ${viewingWs === 2 ? "active" : ""}`}
-              onClick={() => handleSelectWeaponSet(2)}
-            >
-              <span className="ws-dot ws-2" />
-              {t("무기 세트 II", "Set II")}
-            </button>
+          <div className="paperdoll-header-controls">
+            {state.presets && state.presets.itemSets.length > 1 && onSelectPreset && (
+              <label
+                className="preset-select-chip"
+                title={t("PoB 장비 세트 전환", "Switch PoB Item Set")}
+              >
+                <span className="preset-select-label">{t("장비 세트", "Item Set")}</span>
+                <select
+                  className="select-field preset-select-control"
+                  value={state.presets.activeItemSetId ?? state.presets.itemSets[0]?.id ?? 1}
+                  disabled={busy}
+                  aria-label={t("장비 세트 선택", "Select Item Set")}
+                  onChange={(e) => {
+                    const nextId = Number(e.target.value);
+                    if (
+                      Number.isFinite(nextId) &&
+                      nextId >= 1 &&
+                      nextId !== state.presets?.activeItemSetId
+                    ) {
+                      onSelectPreset({ itemSetId: nextId });
+                    }
+                  }}
+                >
+                  {state.presets.itemSets.map((set) => (
+                    <option key={set.id} value={set.id}>
+                      {set.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <div className="tree-ws-seg" role="group" aria-label={t("무기 세트 전환", "Weapon Set Switch")}>
+              <button
+                type="button"
+                disabled={busy}
+                className={`ws-btn ws-1 ${viewingWs === 1 ? "active" : ""}`}
+                onClick={() => handleSelectWeaponSet(1)}
+              >
+                <span className="ws-dot ws-1" />
+                {t("무기 세트 I", "Set I")}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                className={`ws-btn ws-2 ${viewingWs === 2 ? "active" : ""}`}
+                onClick={() => handleSelectWeaponSet(2)}
+              >
+                <span className="ws-dot ws-2" />
+                {t("무기 세트 II", "Set II")}
+              </button>
+            </div>
           </div>
         </div>
 

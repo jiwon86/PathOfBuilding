@@ -618,6 +618,57 @@ class Engine:
         """Set the character level (1-100)."""
         return self.call("build.set_level", level=level)
 
+    def presets(self) -> dict[str, Any]:
+        """The build's loadouts and the tree specs, skill sets, item sets and config sets they combine.
+
+        ``loadouts`` are the entries of PoB's loadout dropdown, each with ``name`` (colour codes
+        removed), ``rawName`` and the ``specId``, ``skillSetId``, ``itemSetId`` and ``configSetId``
+        it selects. ``activeLoadout`` and ``activeLoadoutRaw`` name the loadout whose four sets are
+        all active, or are ``None``. ``treeSpecs`` (ids from 1 in PoB's order), ``skillSets``,
+        ``itemSets`` and ``configSets`` (PoB's set ids in its order) mark the active one and are
+        followed by its id (``activeTreeSpecId`` and so on). A tree spec gives its class,
+        ascendancy, tree version, ``nodeCount`` and ``ascendancyNodeCount``; a skill set its
+        ``groupCount``.
+        """
+        return self.call("build.presets")
+
+    def select_preset(
+        self,
+        *,
+        loadout: str | None = None,
+        tree_spec_id: int | None = None,
+        skill_set_id: int | None = None,
+        item_set_id: int | None = None,
+        config_set_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Switch to a loadout, to single sets by id, or to a loadout with some sets replaced.
+
+        ``loadout`` is a loadout's ``rawName`` or ``name`` from :meth:`presets`. The build is
+        recalculated; an automatic character level follows the new tree's points. Returns the
+        ``summary``, the ``presets`` and ``displaced``: the item slots whose item the new sets hold
+        but Path of Building took out. A call naming nothing raises :class:`ValueError`; a loadout
+        or id the build does not have raises :class:`EngineCommandError` (``invalid_argument``).
+        Either way the build is left as it was.
+        """
+        if (
+            loadout is None
+            and tree_spec_id is None
+            and skill_set_id is None
+            and item_set_id is None
+            and config_set_id is None
+        ):
+            raise ValueError("select_preset needs a loadout or at least one set id")
+        return self.call(
+            "build.select_preset",
+            **_without_none(
+                loadout=loadout,
+                treeSpecId=tree_spec_id,
+                skillSetId=skill_set_id,
+                itemSetId=item_set_id,
+                configSetId=config_set_id,
+            ),
+        )
+
     # ------------------------------------------------------------------------------------------
     # Configuration
     # ------------------------------------------------------------------------------------------

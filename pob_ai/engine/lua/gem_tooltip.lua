@@ -137,6 +137,23 @@ end
 local function statLines(stats, statSet, altStats, quality, statName)
 	local lines = support.array()
 	if not next(stats) then return lines end
+	if not statSet.statDescriptionScope then
+		-- Skills PoB makes up itself, such as the explosion an explode source adds (CalcSetup,
+		-- "EnemyExplode"), have stats but no description file, so PoB has no text for them. They are
+		-- listed by id and marked, not described (StatDescriber cannot load a scope without a name).
+		local ids = { }
+		for stat in pairs(stats) do ids[#ids + 1] = stat end
+		table.sort(ids)
+		for _, stat in ipairs(ids) do
+			lines[#lines + 1] = {
+				text = stat,
+				undescribed = true,
+				unsupported = not ((statSet.statMap and statSet.statMap[stat]) or build.data.skillStatMap[stat]),
+				altQuality = altStats[stat] == true,
+			}
+		end
+		return lines
+	end
 	local descriptions, lineMap = build.data.describeStats(stats, statSet.statDescriptionScope, quality)
 	for _, description in ipairs(descriptions) do
 		local stat = lineMap[description] or statName
