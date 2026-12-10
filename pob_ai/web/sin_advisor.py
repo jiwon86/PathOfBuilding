@@ -25,7 +25,7 @@ _GOALS = ("auto", "dps", "ehp", "balanced", "sustain")
 _HANGUL = re.compile(r"[ㄱ-ㅎㅏ-ㅣ가-힣]")
 
 _INTENTS = {
-    "diagnose": r"진단|약점|문제|오류|경고|병목|왜\s*죽|분석|\b(?:diagnos\w*|audit|warnings?|errors?|weak\w*|fix)\b",
+    "diagnose": r"진단|약점|문제|오류|경고|병목|왜\s*죽|분석|\b(?:diagnos\w*|audit|warnings?|errors?|weak\w*|fix|dying|die|one[\s-]?shot\w*|squishy)\b",
     "anoint": r"성유|인챈트|목걸이|어노인트|인스틸|\b(?:anoint\w*|amulets?|instil\w*)\b",
     "supports": r"보조|서포트|링크|(?<![가-힣])젬(?!링)|\b(?:supports?|gems?|links?)\b",
     "nodes": r"노드|패시브|트리|포인트|찍|\b(?:nodes?|passives?|tree|points?)\b",
@@ -36,7 +36,8 @@ _BUILD_OVERVIEW = re.compile(
     r"|(?:뭘|무엇을|어떻게|어디부터)\s*(?:먼저\s*)?(?:올|챙|개선|강화|바꾸)"
     r"|(?:딜|화력|생존|방어|저항|마나|\behp\b).{0,12}"
     r"(?:올리고\s*싶|챙기고\s*싶|높이고\s*싶|올려|챙겨|높여|어떻게)"
-    r"|\b(?:overview|summary|evaluate my build|review my build|how is my build)\b"
+    r"|\b(?:overview|summary|evaluate my build|review my build|how is my build|is my build (?:good|ok|okay|viable)|rate my build)\b"
+    r"|\b(?:more (?:damage|dps)|get more (?:damage|dps)|what should i (?:improve|upgrade|change|do)|help\s*(?:me\s*)?(?:with\s*)?(?:my\s*)?build)\b"
     r"|\b(?:improve|upgrade|raise|boost|increase)\b.{0,32}"
     r"\b(?:build|damage|dps|defen\w*|ehp|surviv\w*|sustain|first)\b",
     re.I,
@@ -46,7 +47,7 @@ _UNSUPPORTED_LEVEL = re.compile(
 )
 _OBJECTIVES = {
     "dps": r"딜|화력|공격|치명|피해|\b(?:dps|damage|crit\w*|offen\w*)\b",
-    "ehp": r"생존|체력|방어|저항|(?:안|왜)\s*죽|탱|\b(?:ehp|life|es|defen\w*|resist\w*|surviv\w*)\b",
+    "ehp": r"생존|체력|방어|저항|(?:안|왜)\s*죽|탱|\b(?:ehp|life|es|defen\w*|resist\w*|surviv\w*|dying|die|one[\s-]?shot\w*|squishy|tank\w*)\b",
     "sustain": r"마나|정신력|유지|회복|흡수|재생|\b(?:mana|spirit|sustain\w*|regen\w*|leech\w*)\b",
 }
 

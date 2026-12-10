@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from threading import Event
@@ -13,6 +15,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from pob_ai.engine import Engine, EngineStartupError
+from pob_ai.games import GameId
 from pob_ai.web import create_app
 from pob_ai.web.jobs import RecommendJob, RecommendJobManager, RecommendQueueClosed
 
@@ -25,6 +28,203 @@ async def _terminal(job: RecommendJob) -> None:
                 pass
     finally:
         job.unsubscribe(queue)
+
+
+def _run_job(
+    jobs: RecommendJobManager, xml: str, name: str, game: GameId = "poe1"
+) -> RecommendJob:
+    job = jobs.start(session_id=name, game=game, xml_text=xml, build_name=name)
+    asyncio.run(_terminal(job))
+    return job
+
+
+def _measure(engine: Engine, **_: Any) -> dict[str, Any]:
+    summary = engine.summary()
+    return {"name": summary["name"], "level": summary["level"]}
+
+
+def _record_boots(created: list[Engine]) -> Callable[[GameId], Engine]:
+    def create(game: GameId) -> Engine:
+        native = Engine(game=game, workers=1)
+        created.append(native)
+        return native
+
+    return create
+
+
+def test_reuse_reloads_each_build_and_only_reserves_a_slot_on_boot(
+    engine: Engine,
+) -> None:
+    created: list[Engine] = []
+    boots: list[None] = []
+
+    def recommend(native: Engine, **_: Any) -> dict[str, Any]:
+        result = _measure(native)
+        native.set_level(99)
+        return result
+
+    jobs = RecommendJobManager(
+        engine_factory=_record_boots(created),
+        recommender=recommend,
+        before_spawn=lambda: boots.append(None),
+    )
+    try:
+        engine.set_level(37)
+        first = _run_job(jobs, engine.save_xml(), "First")
+        engine.set_level(61)
+        second = _run_job(jobs, engine.save_xml(), "Second")
+        assert first.result == {"name": "First", "level": 37}
+        assert second.result == {"name": "Second", "level": 61}
+        assert len(created) == len(boots) == 1
+        assert not created[0].closed
+        jobs.evict_idle()
+        assert created[0].closed
+        assert _run_job(jobs, engine.save_xml(), "Third").status == "finished"
+        assert len(created) == len(boots) == 2
+        assert not created[1].closed
+    finally:
+        jobs.close()
+    assert created[1].closed
+
+
+def test_failed_engine_is_discarded_and_invalid_xml_is_not_retried(
+    engine: Engine,
+) -> None:
+    created: list[Engine] = []
+
+    def recommend(native: Engine, **_: Any) -> dict[str, Any]:
+        if native.summary()["name"] == "Fail":
+            native.call("build.set_level", level="invalid")
+        return _measure(native)
+
+    jobs = RecommendJobManager(
+        engine_factory=_record_boots(created), recommender=recommend
+    )
+    xml = engine.save_xml()
+    try:
+        failed = _run_job(jobs, xml, "Fail")
+        assert failed.status == "failed" and "invalid_argument" in (failed.error or "")
+        assert created[0].closed
+        assert _run_job(jobs, xml, "Next").status == "finished"
+        assert len(created) == 2 and not created[1].closed
+        invalid = _run_job(jobs, "<malformed", "Invalid")
+        assert invalid.status == "failed" and invalid.error
+        assert len(created) == 2 and created[1].closed
+    finally:
+        jobs.close()
+
+
+def test_timeout_loading_a_warm_engine_reboots_once(engine: Engine) -> None:
+    created: list[Engine] = []
+
+    jobs = RecommendJobManager(
+        engine_factory=_record_boots(created), recommender=_measure
+    )
+    xml = engine.save_xml()
+    try:
+        assert _run_job(jobs, xml, "First").status == "finished"
+        created[0].request_timeout = 0.0001
+        next_job = _run_job(jobs, xml, "Next")
+        assert next_job.result == {"name": "Next", "level": engine.summary()["level"]}
+        assert len(created) == 2 and created[0].closed and not created[1].closed
+    finally:
+        jobs.close()
+
+
+def test_idle_expiry_releases_worker_without_another_request(engine: Engine) -> None:
+    created: list[Engine] = []
+    jobs = RecommendJobManager(
+        engine_factory=_record_boots(created), recommender=_measure, idle_ttl=0.25
+    )
+    try:
+        assert _run_job(jobs, engine.save_xml(), "Expire").status == "finished"
+        assert not created[0].closed
+        deadline = time.monotonic() + 5
+        while not created[0].closed and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert created[0].closed
+    finally:
+        jobs.close()
+
+
+def test_simultaneous_jobs_own_distinct_workers_and_keep_at_most_two_idle(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", "4")
+    running: Queue[Engine] = Queue()
+    release = Event()
+
+    def recommend(native: Engine, **_: Any) -> dict[str, Any]:
+        running.put(native)
+        assert release.wait(timeout=20)
+        return _measure(native)
+
+    jobs = RecommendJobManager(recommender=recommend, max_concurrent=3)
+    try:
+        xml = engine.save_xml()
+        pending = [
+            jobs.start(session_id=name, game="poe1", xml_text=xml, build_name=name)
+            for name in ("A", "B", "C")
+        ]
+        workers = {running.get(timeout=15) for _ in pending}
+        jobs.evict_idle()
+        assert len(workers) == 3 and not any(worker.closed for worker in workers)
+        release.set()
+        for job in pending:
+            asyncio.run(_terminal(job))
+            assert job.result and job.result["name"] == job.session_id
+        assert sum(not worker.closed for worker in workers) == 2
+    finally:
+        release.set()
+        jobs.close()
+    assert all(worker.closed for worker in workers)
+
+
+def test_other_game_can_reclaim_the_only_remaining_slot(
+    poe2_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", "2")
+    with Engine(game="poe1", workers=1) as source:
+        source.new_build()
+        xml = source.save_xml()
+    created: list[Engine] = []
+    jobs = RecommendJobManager(
+        engine_factory=_record_boots(created), recommender=_measure
+    )
+    try:
+        assert _run_job(jobs, xml, "First").status == "finished"
+        assert not created[0].closed
+        second = _run_job(jobs, poe2_engine.save_xml(), "Second", "poe2")
+        assert second.status == "finished", second.error
+        assert [(e.game, e.closed) for e in created] == [
+            ("poe1", True),
+            ("poe2", False),
+        ]
+    finally:
+        jobs.close()
+
+
+def test_new_visitor_reclaims_idle_recommendation_before_live_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", "2")
+    created: list[Engine] = []
+
+    with TestClient(
+        create_app(engine_factory=_record_boots(created), recommender=_measure)
+    ) as client:
+        body = {"game": "poe1", "className": "Witch"}
+        first = client.post("/api/sessions/new", json=body)
+        assert first.status_code == 201, first.text
+        sid = first.json()["sessionId"]
+        job = client.post(f"/api/sessions/{sid}/recommend", json={}).json()
+        events = client.get(f"/api/jobs/{job['jobId']}/stream")
+        assert "event: finished" in events.text
+        assert len(created) == 2 and not any(e.closed for e in created)
+        second = client.post("/api/sessions/new", json=body)
+        assert second.status_code == 201, second.text
+        assert [e.closed for e in created] == [False, True, False]
+    assert all(e.closed for e in created)
 
 
 def test_recommend_api_queues_fifo_reuses_jobs_and_streams_new_positions() -> None:
@@ -83,9 +283,7 @@ def test_recommend_api_queues_fifo_reuses_jobs_and_streams_new_positions() -> No
             refused_body = refused.json()
             assert refused_body["code"] == "recommend_queue_full"
             assert refused_body["capacity"]["recommendFull"] is True
-            assert (
-                int(refused.headers["Retry-After"]) == refused_body["retryAfter"] > 0
-            )
+            assert int(refused.headers["Retry-After"]) == refused_body["retryAfter"] > 0
             full_health = client.get("/api/health").json()["capacity"]
             assert (
                 full_health["recommendFull"] is True

@@ -104,6 +104,29 @@ export function formatApiError(err: unknown, isKo: boolean): string {
         ? "서버 응답이 지연되고 있습니다. 접속자가 몰린 상태일 수 있으니 잠시 후 다시 시도해 주세요."
         : "The server took too long to respond. Please try again shortly.";
     }
+    if (!isKo) {
+      // ENG 모드에서 서버 기본 한국어 오류 문구가 그대로 노출되지 않도록 주요 안내를 영어로 변환
+      const msg = err.message;
+      if (msg.includes("pobb.in 뿐입니다")) {
+        return "Only pobb.in URLs are supported right now. Please paste a pobb.in link, PoB share code, or XML file.";
+      }
+      if (msg.includes("공유코드, XML, 파일 또는 pobb.in URL 중 하나를 입력")) {
+        return "Please enter a PoB share code, pobb.in URL, or XML file.";
+      }
+      if (msg.includes("세션을 찾을 수 없습니다")) {
+        return "Build session not found or expired.";
+      }
+      if (msg.includes("서버에서 요청을 처리하지 못했습니다")) {
+        return "Server error while processing your request. Please try again.";
+      }
+      if (msg.includes("빌드 저장소를 사용할 수 없습니다")) {
+        return "Build storage is temporarily unavailable. Please try again shortly.";
+      }
+      const httpMatch = /^요청 실패 \(HTTP (\d+)\)$/.exec(msg);
+      if (httpMatch) {
+        return `Request failed (HTTP ${httpMatch[1]}).`;
+      }
+    }
     return err.message;
   }
   return err instanceof Error ? err.message : String(err);

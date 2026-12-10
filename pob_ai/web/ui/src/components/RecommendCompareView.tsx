@@ -159,9 +159,10 @@ function fmtNum(val: unknown, nonfinite?: string): string {
 
 function itemDisplayName(
   item?: { name?: string; title?: string; baseName?: string } | null,
+  isKo = true,
 ): string {
-  if (!item) return "(비어 있음)";
-  return item.title || item.name || item.baseName || "(아이템)";
+  if (!item) return isKo ? "(비어 있음)" : "(Empty)";
+  return item.title || item.name || item.baseName || (isKo ? "(아이템)" : "(Item)");
 }
 
 function fmtDelta(base: unknown, delta: unknown): { text: string; cls: string } {
@@ -537,17 +538,40 @@ export const RecommendCompareView: React.FC<Props> = ({
               </span>
             </div>
             <div className="progress-log">
-              {job.progress.map((ev) => (
-                <div key={ev.seq}>
-                  [{ev.seq}]{" "}
-                  {ev.data.variantId ? `[${String(ev.data.variantId).toUpperCase()}] ` : ""}
-                  {String(ev.data.message || ev.data.error || ev.event)}
-                </div>
-              ))}
+              {job.progress.map((ev) => {
+                const rawMsg = String(ev.data.message || ev.data.error || ev.event);
+                const localizedMsg = isKo
+                  ? rawMsg
+                  : rawMsg
+                      .replace(
+                        /^(POE[12]) 전용 엔진에서 추천안 실측을 시작합니다\.\.\.$/,
+                        "Starting measured build recommendation in the dedicated $1 engine...",
+                      )
+                      .replace(
+                        /^(POE[12]) 전용 엔진에서 안정형·균형형·엔드게임형 추천안 실측을 시작합니다\.\.\.$/,
+                        "Starting Safe, Balanced, and Endgame evaluations in the dedicated $1 engine...",
+                      )
+                      .replace(/^최적화 워커 대기 중\.\.\.$/, "Waiting for an optimization worker...");
+                return (
+                  <div key={ev.seq}>
+                    [{ev.seq}]{" "}
+                    {ev.data.variantId ? `[${String(ev.data.variantId).toUpperCase()}] ` : ""}
+                    {localizedMsg}
+                  </div>
+                );
+              })}
             </div>
             {job.error && (
               <div className="error-banner" style={{ marginTop: 8 }}>
-                {job.error}
+                {isKo
+                  ? job.error
+                  : job.error.includes("계산 슬롯")
+                    ? "All PoB calculation slots are currently busy due to high traffic. Please try again shortly."
+                    : job.error.includes("서버 종료")
+                      ? "Queued recommendation stopped because the server is restarting. Please try again."
+                      : job.error === "추천 작업이 중단되었습니다"
+                        ? "The recommendation job was interrupted. Please try again."
+                        : job.error}
               </div>
             )}
           </div>
@@ -742,12 +766,12 @@ export const RecommendCompareView: React.FC<Props> = ({
                             <li key={idx}>
                               <strong>{c.slot}</strong>:{" "}
                               {c.before
-                                ? translateItemName(game, itemDisplayName(c.before)).text
+                                ? translateItemName(game, itemDisplayName(c.before, isKo)).text
                                 : t("(비어 있음)", "(Empty)")}{" "}
                               →{" "}
                               <strong>
                                 {c.after
-                                  ? translateItemName(game, itemDisplayName(c.after)).text
+                                  ? translateItemName(game, itemDisplayName(c.after, isKo)).text
                                   : t("(비어 있음)", "(Empty)")}
                               </strong>
                             </li>

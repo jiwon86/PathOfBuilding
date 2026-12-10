@@ -16,13 +16,38 @@ interface I18nContextValue {
 const STORAGE_KEY = "pob_ai_lang";
 
 function readInitialLang(): Lang {
+  // 1) URL 쿼리(?lang=en 또는 ?lang=ko) 우선 적용 및 로컬 저장
+  try {
+    const param = new URLSearchParams(window.location.search).get("lang")?.trim().toLowerCase();
+    if (param === "en" || param === "ko") {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, param);
+      } catch {
+        // 스토리지 쓰기 실패 무시
+      }
+      return param;
+    }
+  } catch {
+    // URL 파싱 실패 무시
+  }
+  // 2) 사용자가 직접 저장한 언어 설정
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved === "en" || saved === "ko") return saved;
   } catch {
-    // 스토리지 접근 불가 환경에서는 기본값 사용
+    // 스토리지 접근 불가 환경에서는 브라우저 언어 감지 사용
   }
-  return "ko";
+  // 3) 브라우저 기본 로케일 자동 감지 (한국어 환경이면 KOR, 그 외 해외 접속은 ENG)
+  try {
+    const locales =
+      Array.isArray(navigator.languages) && navigator.languages.length > 0
+        ? navigator.languages
+        : [navigator.language];
+    const primary = (locales[0] ?? "").trim().toLowerCase();
+    return primary.startsWith("ko") ? "ko" : "en";
+  } catch {
+    return "en";
+  }
 }
 
 const I18nContext = createContext<I18nContextValue>({

@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import logging
+import math
 import threading
 import time
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
-from pob_ai.engine import Engine, EngineStartupError
+from pob_ai.engine import (
+    Engine,
+    EngineClosedError,
+    EngineCrashedError,
+    EngineStartupError,
+    EngineTimeoutError,
+    worker_status,
+)
 from pob_ai.games import GameId
 from pob_ai.ladder.economy import PriceTable
 
@@ -22,6 +33,7 @@ DEFAULT_RECOMMEND_MAX_CONCURRENT = 1
 DEFAULT_RECOMMEND_MAX_QUEUED = 8
 _COMPLETED_JOB_LIMIT = 32
 _JobWork = Callable[[], dict[str, Any]]
+_LOG = logging.getLogger(__name__)
 
 
 class RecommendQueueFull(RuntimeError):
@@ -184,6 +196,7 @@ class RecommendJobManager:
         max_concurrent: int = DEFAULT_RECOMMEND_MAX_CONCURRENT,
         max_queued: int = DEFAULT_RECOMMEND_MAX_QUEUED,
         completed_limit: int = _COMPLETED_JOB_LIMIT,
+        idle_ttl: float = 120.0,
     ) -> None:
         if type(max_concurrent) is not int or max_concurrent < 1:
             raise ValueError("max_concurrent must be a positive integer")
@@ -191,6 +204,8 @@ class RecommendJobManager:
             raise ValueError("max_queued must be a nonnegative integer")
         if type(completed_limit) is not int or completed_limit < 1:
             raise ValueError("completed_limit must be a positive integer")
+        if not math.isfinite(idle_ttl) or idle_ttl < 0:
+            raise ValueError("idle_ttl must be finite and nonnegative")
         self._engine_factory = engine_factory or (lambda game: Engine(game=game))
         self._recommender = recommender
         self._before_spawn = before_spawn
@@ -207,6 +222,111 @@ class RecommendJobManager:
         self._running = 0
         self._closed = False
         self._lock = threading.Lock()
+        self._idle_limit = min(2, max_concurrent)
+        self._idle_ttl = idle_ttl
+        self._idle: list[tuple[float, Engine]] = []
+        self._idle_changed = threading.Condition(self._lock)
+        self._reaper: threading.Thread | None = None
+
+    def evict_idle(self, *, reserve: int | None = None) -> None:
+        """Release idle recommendations first, optionally just enough for a new request."""
+        with self._lock:
+            if not self._idle:
+                return
+            count = len(self._idle)
+            if reserve is not None:
+                budget = worker_status()
+                free = budget["primaryLimit"] - budget["active"]
+                count = max(0, reserve + budget["waiting"] - free)
+            victims = self._idle[:count]
+            del self._idle[:count]
+        # Engine shutdown can join replica workers. Never hold the queue lock here.
+        for _, engine in victims:
+            engine.close()
+
+    def _reap_idle(self) -> None:
+        while True:
+            with self._idle_changed:
+                if self._closed:
+                    return
+                if not self._idle:
+                    self._idle_changed.wait()
+                    continue
+                expires, engine = self._idle[0]
+                remaining = expires - time.monotonic()
+                # Concurrent boots can exhaust a slot after the pre-spawn check.
+                if remaining > 0 and not worker_status()["waiting"]:
+                    self._idle_changed.wait(min(remaining, 0.25))
+                    continue
+                self._idle.pop(0)
+            engine.close()
+
+    def _return_engine(self, engine: Engine) -> None:
+        with self._idle_changed:
+            if (
+                self._closed
+                or engine.closed
+                or not self._idle_ttl
+                or worker_status()["waiting"]
+            ):
+                victim = engine
+            else:
+                if self._reaper is None:
+                    self._reaper = threading.Thread(
+                        target=self._reap_idle,
+                        name="pob-web-recommend-idle",
+                        daemon=True,
+                    )
+                    self._reaper.start()
+                self._idle.append((time.monotonic() + self._idle_ttl, engine))
+                self._idle_changed.notify()
+                if len(self._idle) <= self._idle_limit:
+                    return
+                _, victim = self._idle.pop(0)
+        victim.close()
+
+    def _take_idle(self, game: GameId) -> Engine | None:
+        with self._lock:
+            now = time.monotonic()
+            for index, (expires, engine) in enumerate(self._idle):
+                if expires > now and engine.game == game and not engine.closed:
+                    self._idle.pop(index)
+                    return engine
+        return None
+
+    @contextmanager
+    def _job_engine(
+        self, game: GameId, xml_text: str, build_name: str
+    ) -> Iterator[Engine]:
+        engine = self._take_idle(game)
+        try:
+            if engine is not None:
+                try:
+                    # This round trip checks liveness and replaces the entire prior build.
+                    engine.load_xml(xml_text, build_name)
+                except (
+                    EngineClosedError,
+                    EngineCrashedError,
+                    EngineTimeoutError,
+                ) as exc:
+                    engine.close()
+                    engine = None
+                    _LOG.warning(
+                        "Replacing idle %s engine after %s", game, type(exc).__name__
+                    )
+            if engine is None:
+                self.evict_idle(reserve=1)
+                if self._before_spawn is not None:
+                    self._before_spawn()
+                engine = self._engine_factory(game)
+                engine.load_xml(xml_text, build_name)
+            yield engine
+        except BaseException:
+            if engine is not None:
+                engine.close()
+            raise
+        else:
+            self._return_engine(engine)
 
     def start(
         self,
@@ -252,10 +372,7 @@ class RecommendJobManager:
                     if prices is not None
                     else (PriceTable.load(prices_path) if prices_path else None)
                 )
-                if self._before_spawn is not None:
-                    self._before_spawn()
-                with self._engine_factory(game) as dedicated:
-                    dedicated.load_xml(xml_text, build_name)
+                with self._job_engine(game, xml_text, build_name) as dedicated:
 
                     def on_progress(variant_id: str, message: str) -> None:
                         job.push(
@@ -270,7 +387,7 @@ class RecommendJobManager:
                     }
                     if mode == "single":
                         options["direction"] = direction
-                    return fn(dedicated, **options)
+                    return _clean_json(fn(dedicated, **options))
 
             self._pending.append((job, compute))
             self._dispatch_locked()
@@ -300,7 +417,7 @@ class RecommendJobManager:
         result: dict[str, Any] | None = None
         error: str | None = "추천 작업이 중단되었습니다"
         try:
-            result = _clean_json(work())
+            result = work()
             error = None
         except EngineStartupError as exc:
             if "worker slots are in use" in str(exc):
@@ -332,12 +449,16 @@ class RecommendJobManager:
         """Fail waiting jobs and wait for running workers to release their engines."""
         with self._lock:
             self._closed = True
+            self._idle_changed.notify()
             while self._pending:
                 job, _ = self._pending.popleft()
                 self._complete_locked(
                     job, None, "서버 종료로 대기 중인 추천 작업이 중단되었습니다"
                 )
             self._dispatch_locked()
+        self.evict_idle()
+        if self._reaper is not None:
+            self._reaper.join()
         self._executor.shutdown(wait=True)
 
     def _resolve_recommender(
@@ -351,7 +472,10 @@ class RecommendJobManager:
 
     def runtime_counts(self) -> dict[str, int]:
         with self._lock:
-            return {"recommendRunning": self._running, "recommendQueued": len(self._pending)}
+            return {
+                "recommendRunning": self._running,
+                "recommendQueued": len(self._pending),
+            }
 
     def capacity(self) -> dict[str, int | bool]:
         """공개 헬스체크·대기열 안내용 추천 슬롯 사용 현황을 반환한다."""

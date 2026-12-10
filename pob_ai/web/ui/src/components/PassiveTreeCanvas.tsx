@@ -1894,9 +1894,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             sinRank !== undefined
               ? `#${sinRank}`
               : isAdded && (n.type === "Notable" || n.type === "Keystone" || n.type === "Socket" || n.ascendancy)
-                ? "+추천"
+                ? isKo
+                  ? "+추천"
+                  : "+Rec"
                 : isRefunded && (n.type === "Notable" || n.type === "Keystone" || n.ascendancy)
-                  ? "-회수"
+                  ? isKo
+                    ? "-회수"
+                    : "-Cut"
                   : null;
           if (badgeText) {
             ctx.save();
@@ -1987,6 +1991,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     selectedClass,
     selectedAscendancy,
     secondaryAscendancy,
+    isKo,
     renderTick,
   ]);
 

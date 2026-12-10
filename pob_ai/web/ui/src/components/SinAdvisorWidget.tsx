@@ -1136,7 +1136,10 @@ export const SinAdvisorWidget: React.FC<Props> = ({
                                 rec.points > 1 &&
                                 typeof rec.dpsDeltaPct === "number" &&
                                 rec.dpsDeltaPct > 0.1
-                                  ? `1pt당 +${(rec.dpsDeltaPct / rec.points).toFixed(1)}%`
+                                  ? t(
+                                      `1pt당 +${(rec.dpsDeltaPct / rec.points).toFixed(1)}%`,
+                                      `+${(rec.dpsDeltaPct / rec.points).toFixed(1)}%/pt`,
+                                    )
                                   : null;
 
                               return (
