@@ -990,6 +990,7 @@ interface PathScout {
   goalNodeId: number;
   awakenedTriggered: boolean;
   surgeTimer: number;
+  delay: number;
   cursor: number;
   speed: number;
   holdTimer: number;
@@ -1511,7 +1512,9 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
     let scoutCounter = 0;
     let simTime = 5.0;
 
-    const spawnScout = (initialProgress = 0): PathScout => {
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const spawnScout = (initialProgress = 0, initialDelay = 0): PathScout => {
       const idx = scoutCounter++;
       // 인접하지 않은 반대편 섹터들을 번갈아 선택해 화면 균형 유지
       const sectorOrder = [0, 3, 1, 4, 2, 5];
@@ -1533,6 +1536,7 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
         goalNodeId: goalId,
         awakenedTriggered: alreadyReached,
         surgeTimer: alreadyReached ? 0.65 : 0,
+        delay: alreadyReached ? 0 : initialDelay,
         cursor: initialProgress * Math.max(mainEdges.length, 1),
         speed: 1.32 + (idx % 2) * 0.24,
         holdTimer: 2.5,
@@ -1541,12 +1545,11 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
       };
     };
 
-    // 기본 상태에서는 단 3개(점등 중 1 + 이동 중 2)만 차분하게 흘러 과밀 방지
-    const scouts: PathScout[] = [
-      spawnScout(1.0),
-      spawnScout(0.55),
-      spawnScout(0.08),
-    ];
+    // 새로고침 직후 키스톤이 미리 켜져 있지 않고 중앙 허브에서 노드 광맥이 순차적으로 뻗어 나가며
+    // 키스톤에 도달할 때 자연스럽게 점등되도록 초기 스카우트를 0에서 시차 출발 (정적 모드에서만 완성 프레임 표시)
+    const scouts: PathScout[] = reducedMotion
+      ? [spawnScout(1.0, 0), spawnScout(0.55, 0), spawnScout(0.08, 0)]
+      : [spawnScout(0, 0.0), spawnScout(0, 0.75), spawnScout(0, 1.55)];
 
     const writeEdgeState = (
       edgeIdx: number,
@@ -1623,7 +1626,6 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
     };
     window.addEventListener("pointermove", handlePointerMove, { passive: true });
 
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let rafId = 0;
     let disposed = false;
     let prevMs = performance.now();
@@ -1729,6 +1731,11 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
           continue;
         }
 
+        if (sc.delay > 0) {
+          sc.delay = Math.max(0, sc.delay - dt);
+          continue;
+        }
+
         if (sc.phase === "walking") {
           sc.cursor += dt * sc.speed * speedMultSmooth;
           if (sc.cursor >= totalSteps) {
@@ -1767,7 +1774,8 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
 
         const firstEdge = graph.edges[sc.mainEdges[0].edgeIdx];
         const startNode = sc.mainEdges[0].forward ? firstEdge.u : firstEdge.v;
-        boostNode(startNode, 0.85 * alpha);
+        const startRamp = Math.min(1, sc.cursor / 0.35);
+        boostNode(startNode, 0.85 * alpha * startRamp);
 
         const limit = Math.min(activeStep, totalSteps - 1);
         for (let i = 0; i <= limit; i += 1) {
