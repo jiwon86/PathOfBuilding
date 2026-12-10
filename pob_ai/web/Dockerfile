@@ -14,7 +14,7 @@ RUN apt-get update \
 
 # Fetch the official checkout by full commit ID, then export only runtime inputs.
 FROM source-tools AS poe2-source
-ARG POE2_REVISION=85a2b8dbe5b4cfe7b9cd13f5b0e7bf61b64f3326
+ARG POE2_REVISION=0ed218c5477844352ee8b1465ae895a64245a6e1
 RUN set -eu; \
     case "$POE2_REVISION" in *[!0-9a-f]*|'') echo 'POE2_REVISION must be a full lowercase Git SHA' >&2; exit 1;; esac; \
     test "${#POE2_REVISION}" -eq 40; \
@@ -56,7 +56,7 @@ RUN set -eu; \
         /tmp/luajit/src/luajit -e 'local n = 0; n += 1; assert(n == 1); assert(require("lua-utf8").len("abc") == 3)'
 
 FROM python:3.12-slim-bookworm AS runtime
-ARG POE2_REVISION=85a2b8dbe5b4cfe7b9cd13f5b0e7bf61b64f3326
+ARG POE2_REVISION=0ed218c5477844352ee8b1465ae895a64245a6e1
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     POE2_REVISION=${POE2_REVISION} \

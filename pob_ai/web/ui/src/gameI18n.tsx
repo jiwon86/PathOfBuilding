@@ -372,7 +372,12 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (!isKo || !name) return EMPTY_TEXT(name);
       const c = compiled[game];
       const key = normalizeKey(name);
-      const hit = c?.gems.get(key) ?? c?.items.get(key);
+      const supportKey = key.endsWith(" support") ? null : `${key} support`;
+      const hit =
+        c?.gems.get(key) ??
+        (supportKey ? c?.gems.get(supportKey) : undefined) ??
+        c?.items.get(key) ??
+        (supportKey ? c?.items.get(supportKey) : undefined);
       if (hit) return { text: hit, original: name, origin: "official" };
       const mt = lookupMt(game, name);
       if (mt) return { text: mt, original: name, origin: "mt" };

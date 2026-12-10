@@ -1021,6 +1021,9 @@ class Engine:
     def item_slots(self) -> list[dict[str, Any]]:
         """All item slots (equipment, flasks, jewel sockets) with what they hold.
 
+        An item's ``baseName`` is the base name it carries; ``craftBase`` names its base as
+        ``item_bases`` lists it, for a craft spec, and is ``None`` when no rare is made of it.
+
         The off-hand slots (``Weapon 2``, ``Weapon 2 Swap``) carry ``slotMeta``: ``mainHandSlot``,
         ``allowedItemTypes`` (what PoB accepts there next to the main hand now), ``canDualWield``
         (one of those is a weapon), ``dualWieldActive`` (PoB's calculation dual wields with this
@@ -1033,7 +1036,8 @@ class Engine:
     def get_item(self, slot: str) -> dict[str, Any]:
         """The slot's state; ``item`` (with its ``raw`` text) is present when something is equipped.
 
-        Off-hand slots carry ``slotMeta`` as described for ``item_slots``.
+        The item's ``baseName``, ``craftBase`` and the off-hand slots' ``slotMeta`` are as
+        described for ``item_slots``.
         """
         return self.call("items.get", slot=slot)
 
@@ -1119,7 +1123,13 @@ class Engine:
         )
 
     def item_bases(self, slot: str) -> list[dict[str, Any]]:
-        """The item bases a rare for the slot can be made from, with implicits and requirements."""
+        """The item bases a rare for the slot can be made from, with implicits and requirements.
+
+        ``name`` is what a craft spec's ``base`` takes: the name PoB's craft dialog lists the
+        base under. PoE2 lists a base name that several bases share with what sets each apart,
+        as ``"Two-Stone Ring (+(12-16)% to Fire and Cold Resistances)"``, and refuses the shared
+        name alone. ``baseName`` is the base name the item made of it carries.
+        """
         return self.call("craft.bases", slot=slot)["bases"]
 
     def viscera(self, slot: str) -> list[str]:

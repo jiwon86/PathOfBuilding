@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: pob_ai/web/Dockerfile
       args:
-        POE2_REVISION: "${POE2_REVISION:-85a2b8dbe5b4cfe7b9cd13f5b0e7bf61b64f3326}"
+        POE2_REVISION: "${POE2_REVISION:-0ed218c5477844352ee8b1465ae895a64245a6e1}"
     environment:
       POB_SESSION_STORE_LIMIT: "${POB_SESSION_STORE_LIMIT:-500}"
       POB_RECOMMEND_MAX_CONCURRENT: "${POB_RECOMMEND_MAX_CONCURRENT:-1}"

@@ -12,6 +12,7 @@
 -- `plan` and `around` put the slots as really making the change leaves them for the duration of a
 -- calculation, so that a what-if equals the change.
 local support = require("pob_ai.support")
+local crafting = require("pob_ai.crafting")
 
 local M = { }
 
@@ -87,14 +88,15 @@ local probeCache = setmetatable({ }, { __mode = "k" })
 local function baseProbes()
 	local cached = probeCache[data.itemBases]
 	if cached then return cached end
-	local names = { }
-	for name, base in pairs(data.itemBases) do
-		if base.type and base.tags and not base.hidden then names[#names + 1] = name end
+	local offered, names = crafting.offered(), { }
+	for name, base in pairs(offered) do
+		if base.type and base.tags then names[#names + 1] = name end
 	end
 	table.sort(names)
 	local seen, probes = { }, { }
 	for _, name in ipairs(names) do
-		local base = data.itemBases[name]
+		local base = offered[name]
+		local baseName = crafting.itemBaseName(name, base)
 		local tags = { }
 		for tag, present in pairs(base.tags) do
 			if present then tags[#tags + 1] = tag end
@@ -103,7 +105,7 @@ local function baseProbes()
 		local signature = base.type .. "|" .. tostring(base.subType) .. "|" .. table.concat(tags, ",")
 		if not seen[signature] then
 			seen[signature] = true
-			probes[#probes + 1] = { type = base.type, base = base, baseName = name, name = name, rarity = "RARE" }
+			probes[#probes + 1] = { type = base.type, base = base, baseName = baseName, name = baseName, rarity = "RARE" }
 		end
 	end
 	probeCache[data.itemBases] = probes

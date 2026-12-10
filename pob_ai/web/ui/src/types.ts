@@ -188,6 +188,7 @@ export interface ItemSummary {
   name: string;
   title?: string;
   baseName?: string;
+  craftBase?: string | null;
   type?: string;
   rarity: string;
   iconUrl?: string | null;
@@ -824,6 +825,7 @@ export interface SlotRuneEntry {
 
 export interface SlotBaseEntry {
   name: string;
+  baseName?: string;
   type: string;
   rarity?: string;
   weaponForm?: string | null;

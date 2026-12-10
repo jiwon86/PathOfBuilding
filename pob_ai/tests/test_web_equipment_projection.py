@@ -20,13 +20,20 @@ _REQUIRES_POE2 = pytest.mark.skipif(
 _IRON = "Art/2DItems/Currency/Runes/EnhanceRune"
 _CORE = "Art/2DItems/Currency/SoulCores/NewSoulCoreEnergyShield"
 _CORE_NAME = "Atmohua's Soul Core of Retreat"
+_CUIRASS = "Art/2DItems/Armours/BodyArmours/Basetypes/BodyStr01"
+_RING = "Art/2DItems/Rings/Basetypes/IronRing"
 
 
 @pytest.fixture
 def client(tmp_path: Path) -> Iterator[TestClient]:
     def fetch(url: str, _limit: int) -> bytes:
         if url.endswith("/base_items.min.json"):
-            images = {"Iron Rune": _IRON, _CORE_NAME: _CORE}
+            images = {
+                "Iron Rune": _IRON,
+                _CORE_NAME: _CORE,
+                "Rusted Cuirass": _CUIRASS,
+                "Two-Stone Ring": _RING,
+            }
         elif url.endswith("/uniques.min.json"):
             images = {"Kalandra's Touch": "Art/2DItems/Rings/MirrorRing"}
         else:
@@ -51,12 +58,16 @@ def test_socketable_icons_match_socket_positions_in_state_and_detail(
     session = client.post("/api/sessions/new", json={"game": "poe2"})
     assert session.status_code == 201, session.text
     items = f"/api/sessions/{session.json()['sessionId']}/items"
+    bases = client.get(items + "/Body Armour/bases").json()["bases"]
+    assert all(not row["name"].startswith("Metadata/") for row in bases)
+    cuirass = next(row for row in bases if row["name"] == "Rusted Cuirass")
+    assert cuirass["iconUrl"] == "/api/item-assets/poe2/image/" + _CUIRASS + ".webp"
     names = ["Iron Rune", "None", "Glacial Rune", _CORE_NAME]
     response = client.post(
         items + "/equip",
         json={
             "slot": "Body Armour",
-            "craft": {"base": "Rusted Cuirass"},
+            "craft": {"base": cuirass["name"]},
             "runes": names,
         },
     )
@@ -115,6 +126,44 @@ def test_explicit_rune_socket_count_and_failed_edits(client: TestClient) -> None
         assert rejected.status_code == 400, rejected.text
         assert rejected.json()["code"] == "invalid_argument"
         assert client.get(detail_url).json()["slot"]["item"] == item
+    assert client.get(route).json()["history"] == history
+
+
+@_REQUIRES_POE2
+def test_shared_display_name_keeps_its_artwork_and_equips_the_selected_base(
+    client: TestClient,
+) -> None:
+    created = client.post("/api/sessions/new", json={"game": "poe2"})
+    created.raise_for_status()
+    route = f"/api/sessions/{created.json()['sessionId']}"
+    detail = route + "/items/Ring 1"
+    title = "Two-Stone Ring"
+    rows = [
+        row
+        for row in client.get(detail + "/bases").json()["bases"]
+        if row.get("baseName") == title
+    ]
+    choices = {row["name"] for row in rows}
+    assert len(choices) == len(rows) == 3
+    assert {row["iconUrl"] for row in rows} == {
+        f"/api/item-assets/poe2/image/{_RING}.webp"
+    }
+    for pair in ("Fire and Cold", "Fire and Lightning", "Cold and Lightning"):
+        choice = next(name for name in choices if pair in name)
+        equipped = client.post(
+            route + "/items/equip", json={"slot": "Ring 1", "craft": {"base": choice}}
+        )
+        assert equipped.status_code == 200, equipped.text
+        item = client.get(detail).json()["slot"]["item"]
+        assert item["craftBase"] == choice and item["baseName"] == title
+        assert pair + " Resistances" in item["raw"]
+    history = equipped.json()["history"]
+    rejected = client.post(
+        route + "/items/equip", json={"slot": "Ring 1", "craft": {"base": title}}
+    )
+    assert rejected.status_code == 400 and rejected.json()["code"] == "invalid_item"
+    assert all(choice in rejected.text for choice in choices)
+    assert client.get(detail).json()["slot"]["item"] == item
     assert client.get(route).json()["history"] == history
 
 

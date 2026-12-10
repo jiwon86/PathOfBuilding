@@ -55,6 +55,29 @@ def test_core_lock_applies_only_to_the_allocated_ascendancy_notable() -> None:
         assert not any(node in locks for node in path if node != notable["id"])
 
 
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="requires a PoB2 checkout",
+)
+def test_a_slot_is_compared_with_its_own_base_among_bases_sharing_its_name() -> None:
+    """PoB2 lets three Two-Stone Rings share their name; the audit makes the one worn, plain."""
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        engine.set_level(90)
+        worn = next(
+            base
+            for base in engine.item_bases("Ring 1")
+            if base["baseName"] == "Two-Stone Ring"
+            and "Cold and Lightning" in base["name"]
+        )
+        engine.equip("Ring 1", craft={"base": worn["name"]})
+        ring = next(
+            row for row in audit_build(engine)["slot_audit"] if row["slot"] == "Ring 1"
+        )
+        assert ring["status"] == "measured"
+        assert ring["ehp_loss"] == 0
+
+
 def test_sensitivity_matches_a_real_modifier_on_the_archer(engine: Engine) -> None:
     engine.import_code(ladder.code(ladder.LIGHTNING_ARROW[0]))
     before = engine.evaluate(["CombinedDPS", "TotalEHP", "PhysicalMaximumHitTaken"])[

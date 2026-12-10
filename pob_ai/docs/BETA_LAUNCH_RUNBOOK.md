@@ -51,7 +51,7 @@ cd /srv/pob-agent
 
 ```env
 # PoE 2 업스트림 커밋 SHA (40자 소문자 전체 SHA 고정)
-POE2_REVISION=85a2b8dbe5b4cfe7b9cd13f5b0e7bf61b64f3326
+POE2_REVISION=0ed218c5477844352ee8b1465ae895a64245a6e1
 
 # 프로세스 전역 PoB 워커 상한 및 컨테이너 메모리 상한 (8 vCPU / 16 GB RAM 기준 4 / 8g 권장)
 # 주의: POB_AI_MAX_WORKERS는 반드시 POB_RECOMMEND_MAX_CONCURRENT보다 커야 함 (일반 세션용 여유 슬롯 확보)

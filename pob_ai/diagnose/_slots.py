@@ -90,10 +90,16 @@ def slot_audit(
                 reason="Replacing this jewel changes the passive tree.",
             )
             continue
+        if item["craftBase"] is None:
+            row.update(
+                status="unsupported",
+                reason="Path of Building makes no rare of this item's base.",
+            )
+            continue
         # 슬롯별로 호출해야 PoB가 비교를 거절한 슬롯과 실제로 기여도가 0인 슬롯을 구분할 수 있다.
         try:
             result = engine.what_if(
-                [{"item": {"slot": name, "craft": {"base": item["baseName"]}}}],
+                [{"item": {"slot": name, "craft": {"base": item["craftBase"]}}}],
                 stats=(metric, "TotalEHP", *requirements, *threshold_stats),
                 full_dps=full_dps,
             )

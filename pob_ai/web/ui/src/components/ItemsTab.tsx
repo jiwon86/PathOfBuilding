@@ -533,9 +533,16 @@ export const ItemsTab: React.FC<Props> = ({
     if (!q) return pool.slice(0, 40);
     return pool
       .filter((b) => {
-        if (b.name.toLowerCase().includes(q) || b.type.toLowerCase().includes(q)) return true;
+        const displayBase = b.baseName || b.name;
+        if (
+          b.name.toLowerCase().includes(q) ||
+          displayBase.toLowerCase().includes(q) ||
+          b.type.toLowerCase().includes(q)
+        ) {
+          return true;
+        }
         if (isKo) {
-          const koName = translateItemName(state.game, b.name).text.toLowerCase();
+          const koName = translateItemName(state.game, displayBase).text.toLowerCase();
           const koType = (ITEM_TYPE_SHORT_KO[b.type] ?? "").toLowerCase();
           if (koName.includes(q) || koType.includes(q)) return true;
         }
@@ -1584,6 +1591,14 @@ export const ItemsTab: React.FC<Props> = ({
                   filteredBases.map((b) => {
                     const bIcon = b.iconUrl && !brokenIcons.has(b.iconUrl) ? b.iconUrl : null;
                     const koType = isKo ? ITEM_TYPE_SHORT_KO[b.type] ?? b.type : b.type;
+                    const displayBase = b.baseName || b.name;
+                    const suffix =
+                      b.baseName && b.name.length > b.baseName.length && b.name.startsWith(b.baseName)
+                        ? b.name.slice(b.baseName.length).trim()
+                        : "";
+                    const renderedName = isKo
+                      ? `${translateItemName(state.game, displayBase).text}${suffix ? ` ${suffix}` : ""}`
+                      : b.name;
                     return (
                       <button
                         type="button"
@@ -1617,7 +1632,7 @@ export const ItemsTab: React.FC<Props> = ({
                             )}
                           </span>
                           <span className={`rarity-${baseRarity}`} style={{ fontWeight: 700 }}>
-                            {translateItemName(state.game, b.name).text}
+                            {renderedName}
                           </span>
                         </span>
                         <span className="base-row-type">

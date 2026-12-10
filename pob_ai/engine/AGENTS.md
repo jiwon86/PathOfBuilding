@@ -190,6 +190,15 @@ Found by testing on the latest tree; each has a test that fails without the hand
   granite flask shows nothing.
 - PoB's craft dialog only makes flasks magic: one prefix, one suffix, no name of their own
   (`ItemsTab:CraftItem`). A craft spec for a flask base makes it so, and a name for one is refused.
+- PoB2 keys its item bases by GGG's base type id (from #2652, December 2026) and keeps the display
+  name on the base; some display names belong to several bases a user can pick (three Two-Stone
+  Rings, three Shrine Sceptres, two Ornate Bucklers). `craft.bases` lists every base under the
+  name PoB's craft dialog shows (`data.itemBaseLists`), with the dialog's distinction where a
+  name is shared, and gives the display name as `baseName`. A craft spec takes that name and
+  refuses a shared display name alone. An item of such a base records its id ("Base Type Id"),
+  so it survives a save, and item descriptions give `craftBase`, the listed name of their own
+  base. PoB1 keys its bases by the listed name, as "Two-Stone Ring (Fire/Lightning)", so there
+  `name`, `baseName` and `craftBase` agree.
 - Mageblood applies the magic utility flasks of the build whatever their in-use boxes say, and PoB
   reads those flasks from the item slots as they really are (`CalcPerform`, "Special handling of
   Mageblood"). When a what-if requests flask uptime, the bridge temporarily places the proposed

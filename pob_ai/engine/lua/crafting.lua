@@ -3,7 +3,7 @@
 -- This follows PoB's own "Craft item" dialog (makeItem in ItemsTab:CraftItem) and the affix dropdowns
 -- of its item editor (ItemsTab:UpdateAffixControl), so an item made here is one a user could have
 -- made by hand in the app. A craft spec is
---   { "base": "<base name>", "name": "<title>"?,
+--   { "base": "<base name as craft.bases lists it>", "name": "<title>"?,
 --     "prefixes": [ { "mod": "<mod id>", "range": 0..1 }? ... ], "suffixes": [ ... ] }
 -- A flask is made magic, as the dialog makes it: one prefix, one suffix, and no name of its own.
 local support = require("pob_ai.support")
@@ -36,22 +36,77 @@ local function rarityOf(base)
 	return (base.flask or base.charm or base.type == "Charm") and "MAGIC" or "RARE"
 end
 
+-- The bases the craft dialog offers (Data.lua itemBaseLists), by the name it lists each under, which a
+-- craft spec's base takes. PoB1 keys its bases by that name, as "Two-Stone Ring (Fire/Lightning)". PoB2
+-- keys them by GGG's base type id and keeps the display name on the base; where bases a user can pick
+-- share a display name, the dialog lists each with what sets it apart, as
+-- "Two-Stone Ring (+(12-16)% to Fire and Cold Resistances)", and an item made of one records its id
+-- ("Base Type Id", Item:BuildRaw), so the base survives a save.
+local catalogues = setmetatable({ }, { __mode = "k" })
+local function catalogue()
+	local listed = catalogues[data.itemBases]
+	if listed then return listed end
+	listed = { byName = { }, nameOf = { } }
+	for _, entries in pairs(data.itemBaseLists) do
+		for _, entry in ipairs(entries) do
+			local name = data.itemBasesByName and entry.label or entry.name
+			listed.byName[name] = entry.base
+			listed.nameOf[entry.base] = name
+		end
+	end
+	catalogues[data.itemBases] = listed
+	return listed
+end
+
+--- The base name an item made of the base carries: PoB2 keeps it on the base, PoB1 keys the base by it.
+local function itemBaseName(name, base)
+	return base.name or name
+end
+
+--- Every base the craft dialog offers, by the name it lists the base under (read only).
+function M.offered()
+	return catalogue().byName
+end
+M.itemBaseName = itemBaseName
+
+--- The name craft.bases lists the base under, or nil when no rare (or magic flask) is made of it here.
+function M.listedName(base)
+	local name = base and catalogue().nameOf[base]
+	return name and isCraftable(base) and name or nil
+end
+
+--- Refuses a name the craft dialog does not list. A display name that several PoB2 bases share is
+--- refused with the names the dialog lists them under, rather than made into one of them.
+local function refuseBase(name)
+	local listed = { }
+	for _, base in ipairs(data.itemBasesByName and data.itemBasesByName[name] or { }) do
+		local label = M.listedName(base)
+		if label then listed[#listed + 1] = label end
+	end
+	if #listed > 1 then
+		table.sort(listed)
+		support.fail("invalid_item", "'" .. name .. "' is the name of " .. #listed .. " bases; give the one to make as craft.bases lists it: " .. table.concat(listed, "; "))
+	end
+	support.fail("invalid_item", "Path of Building has no base named '" .. tostring(name) .. "' that a rare can be made from")
+end
+
 -- The craft dialog emits the same starting item for every unnamed craft of a base.
 -- Retain the text only. Parse a fresh native Item for every candidate.
 local blankText = { }
---- An empty rare (or magic flask) of the base, carrying the base's implicits.
-local function blank(baseName, title)
-	local base = data.itemBases[baseName]
+--- An empty rare (or magic flask) of the base listed as `name`, carrying the base's implicits.
+local function blank(name, title)
+	local base = catalogue().byName[name]
 	if not base or not isCraftable(base) then
-		support.fail("invalid_item", "Path of Building has no base named '" .. tostring(baseName) .. "' that a rare can be made from")
+		refuseBase(name)
 	end
+	local baseName = itemBaseName(name, base)
 	local rarity = rarityOf(base)
 	if rarity == "MAGIC" and title then
-		support.fail("invalid_argument", baseName .. " is made magic, and a magic item has no name of its own")
+		support.fail("invalid_argument", name .. " is made magic, and a magic item has no name of its own")
 	end
 	local item = new("Item"):Item()
-	if not title and blankText[baseName] then
-		item:ParseRaw(blankText[baseName])
+	if not title and blankText[name] then
+		item:ParseRaw(blankText[name])
 		return item
 	end
 	item.name = baseName
@@ -81,9 +136,9 @@ local function blank(baseName, title)
 	local raw = item:BuildRaw()
 	item:ParseRaw(raw)
 	if not item.crafted or not item.affixes then
-		support.fail("invalid_item", "Path of Building has no affixes for " .. baseName)
+		support.fail("invalid_item", "Path of Building has no affixes for " .. name)
 	end
-	if not title then blankText[baseName] = raw end
+	if not title then blankText[name] = raw end
 	return item
 end
 
@@ -443,9 +498,10 @@ end
 --- The bases an item for the slot can be made from: rares, and magic flasks for a flask slot.
 function M.bases(slotName)
 	local bases = support.array()
-	for name, base in pairs(data.itemBases) do
+	for name, base in pairs(catalogue().byName) do
+		local baseName = itemBaseName(name, base)
 		-- IsItemValidForSlot reads no more of an item than this (PoB2 flask slot checks baseName).
-		local probe = { type = base.type, base = base, baseName = name, clusterJewel = data.clusterJewels and data.clusterJewels.jewels[name] }
+		local probe = { type = base.type, base = base, baseName = baseName, clusterJewel = data.clusterJewels and data.clusterJewels.jewels[baseName] }
 		if isCraftable(base) and build.itemsTab:IsItemValidForSlot(probe, slotName) then
 			local implicit = support.array()
 			local scalesAffixes
@@ -457,6 +513,7 @@ function M.bases(slotName)
 			end
 			bases[#bases + 1] = {
 				name = name,
+				baseName = baseName,
 				type = base.type,
 				weaponForm = M.weaponForm(base),
 				subType = base.subType,

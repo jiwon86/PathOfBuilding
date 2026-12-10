@@ -853,6 +853,7 @@ function M.describe(item, slotNum)
 		name = item.name,
 		title = item.title,
 		baseName = item.baseName,
+		craftBase = crafting.listedName(item.base) or support.null,
 		type = item.type,
 		weaponForm = crafting.weaponForm(item.base),
 		classRestriction = item.classRestriction,

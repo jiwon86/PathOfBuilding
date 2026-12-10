@@ -543,7 +543,7 @@ class _Probes:
         engine = self.engine
         slot = next(iter(guard.archetype.items))
         self.apply(replace(funding, items={**funding.items, **guard.archetype.items}))
-        base = engine.get_item(slot)["item"]["baseName"]
+        base = engine.get_item(slot)["item"]["craftBase"]
         others = [
             s
             for s in engine.item_slots()
