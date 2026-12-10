@@ -28,6 +28,7 @@ import type {
   RecommendJobSnapshot,
   RecommendMode,
   RecommendRequestOptions,
+  ServerCapacity,
   VariantResult,
 } from "../types";
 
@@ -35,6 +36,9 @@ interface Props {
   sessionName: string;
   game: "poe1" | "poe2";
   job: RecommendJobSnapshot | null;
+  startError?: string | null;
+  serverCapacity?: ServerCapacity | null;
+  onDismissStartError?: () => void;
   compact?: boolean;
   selectedVariantId?: string | null;
   onSelectVariant?: (variant: VariantResult) => void;
@@ -178,6 +182,9 @@ export const RecommendCompareView: React.FC<Props> = ({
   sessionName,
   game,
   job,
+  startError = null,
+  serverCapacity = null,
+  onDismissStartError,
   compact = false,
   selectedVariantId = null,
   onSelectVariant,
@@ -437,6 +444,48 @@ export const RecommendCompareView: React.FC<Props> = ({
         {pricesErr && (
           <div className="error-banner" style={{ marginTop: 8 }}>
             {pricesErr}
+          </div>
+        )}
+
+        {/* 추천 서버 대기열 만석 / 요청 제한 안내 */}
+        {!running && serverCapacity?.recommendFull && !startError && (
+          <div className="capacity-notice-banner" role="status" style={{ marginTop: 10 }}>
+            <strong>
+              {t(
+                `현재 빌드 추천 대기열이 가득 찼습니다 (${serverCapacity.recommendRunning}/${serverCapacity.recommendMaxConcurrent} 실행 중 · 대기 ${serverCapacity.recommendQueued}/${serverCapacity.recommendMaxQueued})`,
+                `Recommendation queue is currently full (${serverCapacity.recommendRunning}/${serverCapacity.recommendMaxConcurrent} running · ${serverCapacity.recommendQueued}/${serverCapacity.recommendMaxQueued} queued)`,
+              )}
+            </strong>
+            <span>
+              {t(
+                "동시 이용자가 많아 지금 바로 추천을 시작할 수 없습니다. 잠시 후 다시 시도해 주세요. (패시브 트리·장비·스킬 편집은 계속 이용 가능합니다)",
+                "Too many builds are being analyzed right now. Please try again shortly. (Tree, gear, and skill editing remain available.)",
+              )}
+            </span>
+          </div>
+        )}
+
+        {startError && (
+          <div className="capacity-notice-banner is-error" role="alert" style={{ marginTop: 10 }}>
+            <strong>{t("현재 빌드 추천을 시작할 수 없습니다", "Unable to start recommendation right now")}</strong>
+            <span>{startError}</span>
+            <div className="capacity-notice-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  onDismissStartError?.();
+                  handleLaunch(selectedDirection, "single");
+                }}
+              >
+                {t("다시 시도", "Retry")}
+              </button>
+              {onDismissStartError && (
+                <button type="button" className="btn ghost" onClick={onDismissStartError}>
+                  {t("닫기", "Dismiss")}
+                </button>
+              )}
+            </div>
           </div>
         )}
 

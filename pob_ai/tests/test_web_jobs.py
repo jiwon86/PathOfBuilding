@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from pob_ai.engine import Engine
+from pob_ai.engine import Engine, EngineStartupError
 from pob_ai.web import create_app
 from pob_ai.web.jobs import RecommendJob, RecommendJobManager, RecommendQueueClosed
 
@@ -80,9 +80,18 @@ def test_recommend_api_queues_fifo_reuses_jobs_and_streams_new_positions() -> No
             assert submit("First")["jobId"] == first["jobId"]
             refused = client.post(paths["Overflow"], json={})
             assert refused.status_code == 429
-            assert refused.json()["code"] == "recommend_queue_full"
+            refused_body = refused.json()
+            assert refused_body["code"] == "recommend_queue_full"
+            assert refused_body["capacity"]["recommendFull"] is True
             assert (
-                int(refused.headers["Retry-After"]) == refused.json()["retryAfter"] > 0
+                int(refused.headers["Retry-After"]) == refused_body["retryAfter"] > 0
+            )
+            full_health = client.get("/api/health").json()["capacity"]
+            assert (
+                full_health["recommendFull"] is True
+                and full_health["recommendRunning"] == 1
+                and full_health["recommendQueued"] == 2
+                and full_health["recommendMaxQueued"] == 2
             )
 
             gates["First"].set()
@@ -121,6 +130,8 @@ def test_recommend_api_queues_fifo_reuses_jobs_and_streams_new_positions() -> No
                 done["queueLength"],
                 done["runningCount"],
             ) == ("finished", None, 0, 0)
+            drained_health = client.get("/api/health").json()["capacity"]
+            assert drained_health["recommendFull"] is False
         finally:
             for gate in gates.values():
                 gate.set()
@@ -190,3 +201,20 @@ def test_close_fails_waiting_jobs_and_joins_configured_workers() -> None:
         finally:
             release.set()
             jobs.close()
+
+
+def test_worker_slot_exhaustion_returns_503_server_busy() -> None:
+    def saturated(_game: str) -> Engine:
+        raise EngineStartupError("all 7 process-wide PoB worker slots are in use")
+
+    app = create_app(engine_factory=saturated)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/sessions/new",
+            json={"game": "poe1", "name": "Busy", "className": "Witch"},
+        )
+        assert response.status_code == 503
+        body = response.json()
+        assert body["code"] == "server_busy"
+        assert int(response.headers["Retry-After"]) == body["retryAfter"] > 0
+        assert "슬롯" in body["error"]

@@ -10,6 +10,7 @@ import type {
   GameCatalogue,
   RecommendJobSnapshot,
   RecommendRequestOptions,
+  ServerCapacity,
   SinTreeOverlay,
   TreeLayout,
   TreeLayoutNode,
@@ -23,6 +24,9 @@ interface Props {
   catalogue: GameCatalogue | null;
   treeLayout: TreeLayout | null;
   recJob: RecommendJobSnapshot | null;
+  recError?: string | null;
+  serverCapacity?: ServerCapacity | null;
+  onClearRecError?: () => void;
   diffVariant: VariantResult | null;
   sinOverlay?: SinTreeOverlay | null;
   sinHighlight?: { ids: number[]; seq: number } | null;
@@ -62,6 +66,9 @@ export const TreeCompareStudio: React.FC<Props> = ({
   catalogue,
   treeLayout,
   recJob,
+  recError,
+  serverCapacity,
+  onClearRecError,
   diffVariant,
   sinOverlay,
   sinHighlight,
@@ -286,6 +293,9 @@ export const TreeCompareStudio: React.FC<Props> = ({
               sessionName={state.summary.name}
               game={state.game}
               job={recJob}
+              startError={recError}
+              serverCapacity={serverCapacity}
+              onDismissStartError={onClearRecError}
               compact={!advisorWide}
               selectedVariantId={diffVariant?.id ?? null}
               onSelectVariant={handleFocusTreeDiff}

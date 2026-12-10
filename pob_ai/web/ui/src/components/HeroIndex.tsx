@@ -22,7 +22,7 @@ import {
   formatRelativeTime,
   type RecentBuildEntry,
 } from "../sessionStorage";
-import type { BuildState, FeedbackKind, GameId } from "../types";
+import type { BuildState, FeedbackKind, GameId, ServerCapacity } from "../types";
 import { PoeBrandEmblem, PoeFeedbackScrollIcon } from "./PoeIcons";
 
 // Three.js 3D 성운 패시브 트리 성좌 & 실시간 AI 탐색 광맥 배경
@@ -57,6 +57,7 @@ class AstrolabeErrorBoundary extends React.Component<
 interface Props {
   gamesAvailable: { poe1: boolean; poe2: boolean };
   pobVersions?: { poe1?: string | null; poe2?: string | null };
+  serverCapacity?: ServerCapacity | null;
   recentBuilds: RecentBuildEntry[];
   onLoaded: (state: BuildState, autoRecommend?: boolean) => void;
   onResumeRecent: (entry: RecentBuildEntry) => Promise<void>;
@@ -79,6 +80,7 @@ function detectInputKind(raw: string): DetectedKind {
 export const HeroIndex: React.FC<Props> = ({
   gamesAvailable,
   pobVersions,
+  serverCapacity,
   recentBuilds,
   onLoaded,
   onResumeRecent,
@@ -449,6 +451,33 @@ export const HeroIndex: React.FC<Props> = ({
               </button>
             )}
           </div>
+
+          {serverCapacity && (serverCapacity.workersFull || serverCapacity.recommendFull) && (
+            <div className="capacity-notice-banner" role="status" style={{ marginTop: 12 }}>
+              <strong>
+                {serverCapacity.workersFull
+                  ? t(
+                      `현재 동시 접속자가 최대치(${serverCapacity.workersActive}/${serverCapacity.workersLimit})에 도달했습니다`,
+                      `Server is currently at max capacity (${serverCapacity.workersActive}/${serverCapacity.workersLimit})`,
+                    )
+                  : t(
+                      `현재 자동 추천 대기열이 가득 찼습니다 (${serverCapacity.recommendRunning}건 분석 중 · 대기 ${serverCapacity.recommendQueued}/${serverCapacity.recommendMaxQueued})`,
+                      `Auto-recommend queue is currently full (${serverCapacity.recommendRunning} running · ${serverCapacity.recommendQueued}/${serverCapacity.recommendMaxQueued} queued)`,
+                    )}
+              </strong>
+              <span>
+                {serverCapacity.workersFull
+                  ? t(
+                      "접속자가 몰려 빌드 불러오기가 일시적으로 제한되거나 지연될 수 있습니다. 잠시 후 다시 시도해 주세요.",
+                      "High traffic may temporarily delay or refuse build loads. Please try again shortly.",
+                    )
+                  : t(
+                      "지금은 자동 빌드 추천을 바로 시작할 수 없습니다. '웹 PoB로만 열기'와 트리·장비 편집은 이용 가능하며, 추천은 잠시 후 다시 시도해 주세요.",
+                      "New auto-recommendations are temporarily unavailable. You can still use 'Open in Web PoB' to edit passives and gear, then retry recommendation shortly.",
+                    )}
+              </span>
+            </div>
+          )}
 
           {error && <div className="error-banner" style={{ marginTop: 12 }}>{error}</div>}
 

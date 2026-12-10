@@ -925,3 +925,16 @@ export interface AdminFeedbackDetail extends AdminFeedbackRow {
   contact?: string | null;
   context?: FeedbackContextPayload | null;
 }
+
+// 공개 헬스체크(/api/health)에서 반환하는 실시간 서버 수용량 현황
+export interface ServerCapacity {
+  recommendRunning: number;
+  recommendMaxConcurrent: number;
+  recommendQueued: number;
+  recommendMaxQueued: number;
+  recommendFull: boolean;
+  workersActive: number;
+  workersLimit: number;
+  workersWaiting: number;
+  workersFull: boolean;
+}

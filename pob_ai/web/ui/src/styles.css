@@ -9581,6 +9581,45 @@ table.cmp-table th {
   color: var(--text-muted);
 }
 
+/* 동시 접속자·추천 대기열 최대치 도달 안내 배너 (홈 + 추천 패널 공용) */
+.capacity-notice-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 13px;
+  border-radius: 4px;
+  border: 1px solid rgba(224, 174, 86, 0.62);
+  background: linear-gradient(180deg, rgba(140, 96, 30, 0.24) 0%, rgba(44, 30, 14, 0.34) 100%);
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.48;
+}
+
+.capacity-notice-banner strong {
+  color: #f3d28f;
+  font-size: 12.5px;
+}
+
+.capacity-notice-banner span {
+  color: #ddd4c3;
+}
+
+.capacity-notice-banner.is-error {
+  border-color: rgba(214, 102, 92, 0.68);
+  background: linear-gradient(180deg, rgba(112, 34, 34, 0.28) 0%, rgba(42, 16, 18, 0.36) 100%);
+}
+
+.capacity-notice-banner.is-error strong {
+  color: #ffc2bc;
+}
+
+.capacity-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
 /* =====================================================================
    Three.js 성운 로딩/WebGL 비활성 폴백 다크 성운 배경 (구버전 SVG 대체)
    ===================================================================== */

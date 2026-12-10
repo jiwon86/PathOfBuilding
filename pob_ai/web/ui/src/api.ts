@@ -24,6 +24,7 @@ import type {
   NodeDeltaResponse,
   RecommendJobSnapshot,
   RecommendRequestOptions,
+  ServerCapacity,
   SinAskResponse,
   SlotBaseEntry,
   SlotRuneEntry,
@@ -37,6 +38,7 @@ export class ApiError extends Error {
   code?: string;
   retryAfter?: number;
   details?: Record<string, unknown>;
+  capacity?: Partial<ServerCapacity>;
 
   constructor(
     message: string,
@@ -44,6 +46,7 @@ export class ApiError extends Error {
     code?: string,
     details?: Record<string, unknown>,
     retryAfter?: number,
+    capacity?: Partial<ServerCapacity>,
   ) {
     super(message);
     this.name = "ApiError";
@@ -51,31 +54,55 @@ export class ApiError extends Error {
     this.code = code;
     this.details = details;
     this.retryAfter = retryAfter;
+    this.capacity = capacity;
   }
 }
 
-// 429(요청 과다) / 413(용량 초과) 등 공개 베타 오류를 사용자 친화적으로 안내
+// 429(요청 과다·대기열 만석) / 503(동시 접속자 포화) / 502·504 지연 등을 사용자 친화적으로 안내
 export function formatApiError(err: unknown, isKo: boolean): string {
   if (err instanceof ApiError) {
+    const waitSec =
+      typeof err.retryAfter === "number" && Number.isFinite(err.retryAfter) && err.retryAfter > 0
+        ? Math.ceil(err.retryAfter)
+        : null;
+    if (err.code === "recommend_queue_full") {
+      const cap = err.capacity;
+      const capText =
+        cap && typeof cap.recommendQueued === "number" && typeof cap.recommendMaxQueued === "number"
+          ? isKo
+            ? ` (대기 ${cap.recommendQueued}/${cap.recommendMaxQueued})`
+            : ` (queue ${cap.recommendQueued}/${cap.recommendMaxQueued})`
+          : "";
+      return isKo
+        ? waitSec
+          ? `현재 동시 빌드 추천 요청이 최대치에 도달해 잠시 추천을 시작할 수 없습니다${capText}. 약 ${waitSec}초 후 다시 시도해 주세요. (패시브 트리·장비·스킬 편집은 계속 이용 가능합니다)`
+          : `현재 동시 빌드 추천 요청이 최대치에 도달해 잠시 추천을 시작할 수 없습니다${capText}. 잠시 후 다시 시도해 주세요. (패시브 트리·장비·스킬 편집은 계속 이용 가능합니다)`
+        : waitSec
+          ? `Build recommendation capacity is currently full${capText}. Please try again in ~${waitSec}s. (Tree, gear, and skill editing remain available.)`
+          : `Build recommendation capacity is currently full${capText}. Please try again shortly. (Tree, gear, and skill editing remain available.)`;
+    }
+    if (err.code === "server_busy" || err.status === 503) {
+      return isKo
+        ? waitSec
+          ? `현재 동시 접속자가 최대치에 도달해 잠시 이용할 수 없습니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
+          : "현재 동시 접속자가 최대치에 도달해 잠시 이용할 수 없습니다. 잠시 후 다시 시도해 주세요."
+        : waitSec
+          ? `The server is currently at max capacity due to high traffic. Please try again in ~${waitSec}s.`
+          : "The server is currently at max capacity due to high traffic. Please try again shortly.";
+    }
     if (err.status === 429) {
-      const waitSec =
-        typeof err.retryAfter === "number" && Number.isFinite(err.retryAfter) && err.retryAfter > 0
-          ? Math.ceil(err.retryAfter)
-          : null;
-      if (err.code === "recommend_queue_full") {
-        return isKo
-          ? waitSec
-            ? `현재 빌드 추천 대기열이 가득 찼습니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
-            : "현재 빌드 추천 대기열이 가득 찼습니다. 잠시 후 다시 시도해 주세요."
-          : waitSec
-            ? `Recommendation queue is full. Please try again in ~${waitSec}s.`
-            : "Recommendation queue is full. Please try again shortly.";
-      }
-      if (waitSec) {
-        return isKo
-          ? `${err.message} (${waitSec}초 후 재시도)`
-          : `${err.message} (retry in ${waitSec}s)`;
-      }
+      return isKo
+        ? waitSec
+          ? `짧은 시간에 요청이 많아 잠시 제한되었습니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
+          : "짧은 시간에 요청이 많아 잠시 제한되었습니다. 잠시 후 다시 시도해 주세요."
+        : waitSec
+          ? `Too many requests in a short time. Please try again in ~${waitSec}s.`
+          : "Too many requests in a short time. Please try again shortly.";
+    }
+    if (err.status === 502 || err.status === 504) {
+      return isKo
+        ? "서버 응답이 지연되고 있습니다. 접속자가 몰린 상태일 수 있으니 잠시 후 다시 시도해 주세요."
+        : "The server took too long to respond. Please try again shortly.";
     }
     return err.message;
   }
@@ -106,6 +133,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         ? (data.details as Record<string, unknown>)
         : undefined,
       retryAfter,
+      data.capacity && typeof data.capacity === "object"
+        ? (data.capacity as Partial<ServerCapacity>)
+        : undefined,
     );
   }
   return data as T;
@@ -117,6 +147,7 @@ export const api = {
       ok: boolean;
       games: { poe1: boolean; poe2: boolean };
       versions?: { poe1?: string | null; poe2?: string | null };
+      capacity?: ServerCapacity;
     }>("/api/health"),
 
   listSessions: () =>

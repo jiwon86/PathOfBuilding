@@ -11,7 +11,7 @@ import time
 from typing import Any, Callable, Literal
 from uuid import uuid4
 
-from pob_ai.engine import Engine
+from pob_ai.engine import Engine, EngineStartupError
 from pob_ai.games import GameId
 from pob_ai.ladder.economy import PriceTable
 
@@ -232,7 +232,9 @@ class RecommendJobManager:
                 self._running >= self._max_concurrent
                 and len(self._pending) >= self._max_queued
             ):
-                raise RecommendQueueFull("추천 대기열이 가득 찼습니다")
+                raise RecommendQueueFull(
+                    "현재 동시 빌드 추천 대기열이 가득 차 잠시 이용할 수 없습니다. 잠시 후 다시 시도해 주세요."
+                )
             job = RecommendJob(
                 job_id=uuid4().hex,
                 session_id=session_id,
@@ -300,6 +302,14 @@ class RecommendJobManager:
         try:
             result = _clean_json(work())
             error = None
+        except EngineStartupError as exc:
+            if "worker slots are in use" in str(exc):
+                error = (
+                    "현재 동시 접속자가 많아 PoB 계산 슬롯이 모두 사용 중입니다. "
+                    "잠시 후 다시 추천을 시도해 주세요."
+                )
+            else:
+                error = str(exc) or error
         except Exception as exc:
             error = str(exc) or error
         finally:
@@ -342,6 +352,21 @@ class RecommendJobManager:
     def runtime_counts(self) -> dict[str, int]:
         with self._lock:
             return {"recommendRunning": self._running, "recommendQueued": len(self._pending)}
+
+    def capacity(self) -> dict[str, int | bool]:
+        """공개 헬스체크·대기열 안내용 추천 슬롯 사용 현황을 반환한다."""
+        with self._lock:
+            running = self._running
+            queued = len(self._pending)
+        return {
+            "recommendRunning": running,
+            "recommendMaxConcurrent": self._max_concurrent,
+            "recommendQueued": queued,
+            "recommendMaxQueued": self._max_queued,
+            "recommendFull": (
+                running >= self._max_concurrent and queued >= self._max_queued
+            ),
+        }
 
     def get(self, job_id: str) -> RecommendJob:
         with self._lock:

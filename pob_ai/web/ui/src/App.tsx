@@ -66,6 +66,7 @@ import type {
   GameId,
   RecommendJobSnapshot,
   RecommendRequestOptions,
+  ServerCapacity,
   SinApplyPayload,
   SinTreeOverlay,
   TreeLayout,
@@ -155,6 +156,7 @@ const MainApp: React.FC = () => {
   const { ensureKeywords, closeAll: closeKeywordPopups } = usePoeKeywords();
   const [gamesAvailable, setGamesAvailable] = useState({ poe1: true, poe2: false });
   const [pobVersions, setPobVersions] = useState<{ poe1?: string | null; poe2?: string | null }>({});
+  const [serverCapacity, setServerCapacity] = useState<ServerCapacity | null>(null);
   const [state, setState] = useState<BuildState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("tree");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -192,6 +194,7 @@ const MainApp: React.FC = () => {
 
   // 빌드 추천 작업 & 트리 Diff 오버레이 상태
   const [recJob, setRecJob] = useState<RecommendJobSnapshot | null>(null);
+  const [recError, setRecError] = useState<string | null>(null);
   const [diffVariant, setDiffVariant] = useState<VariantResult | null>(null);
   // 씬(Sin) 조언 카드에서 요청한 패시브 트리 노드 강조(시안 비콘) 및 추천 노드 겹쳐보기 오버레이 상태
   const [sinHighlight, setSinHighlight] = useState<{ ids: number[]; seq: number } | null>(null);
@@ -253,20 +256,35 @@ const MainApp: React.FC = () => {
     };
   }, []);
 
-  useEffect(() => {
+  const refreshHealth = () => {
     void api
       .health()
       .then((h) => {
         setGamesAvailable(h.games);
         if (h.versions) setPobVersions(h.versions);
+        if (h.capacity) setServerCapacity(h.capacity);
       })
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshHealth();
     return () => {
       sseRef.current?.close();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (shareCopyTimerRef.current !== null) window.clearTimeout(shareCopyTimerRef.current);
     };
   }, []);
+
+  // 홈 화면이거나 추천 대기열/워커 포화 안내가 떠 있을 때만 20초 간격으로 수용량 상태를 갱신
+  const shouldPollCapacity =
+    !state ||
+    Boolean(serverCapacity?.recommendFull || serverCapacity?.workersFull || recError);
+  useEffect(() => {
+    if (!shouldPollCapacity) return;
+    const timer = window.setInterval(refreshHealth, 20_000);
+    return () => window.clearInterval(timer);
+  }, [shouldPollCapacity]);
 
   // 세션이 열리면 해당 게임 카탈로그 및 PoE2 매커니즘 용어 사전을 자동 로드
   useEffect(() => {
@@ -363,6 +381,7 @@ const MainApp: React.FC = () => {
     const s = targetSession ?? state;
     if (!s) return;
     setBannerError(null);
+    setRecError(null);
     setActiveTab("tree");
     setAdvisorOpen(true);
     setDiffVariant(null);
@@ -373,7 +392,26 @@ const MainApp: React.FC = () => {
       subscribeJob(snap.jobId, s.sessionId);
     } catch (err) {
       if (activeSessionIdRef.current === s.sessionId) {
-        setBannerError(formatApiError(err, isKo));
+        const msg = formatApiError(err, isKo);
+        setRecError(msg);
+        setBannerError(msg);
+        if (err instanceof ApiError && (err.status === 429 || err.status === 503)) {
+          if (err.capacity) {
+            setServerCapacity((prev) => ({
+              recommendRunning: err.capacity?.recommendRunning ?? prev?.recommendRunning ?? 0,
+              recommendMaxConcurrent:
+                err.capacity?.recommendMaxConcurrent ?? prev?.recommendMaxConcurrent ?? 1,
+              recommendQueued: err.capacity?.recommendQueued ?? prev?.recommendQueued ?? 0,
+              recommendMaxQueued: err.capacity?.recommendMaxQueued ?? prev?.recommendMaxQueued ?? 0,
+              recommendFull: err.capacity?.recommendFull ?? prev?.recommendFull ?? false,
+              workersActive: prev?.workersActive ?? 0,
+              workersLimit: prev?.workersLimit ?? 0,
+              workersWaiting: prev?.workersWaiting ?? 0,
+              workersFull: prev?.workersFull ?? false,
+            }));
+          }
+          refreshHealth();
+        }
       }
     }
   };
@@ -389,6 +427,7 @@ const MainApp: React.FC = () => {
     setState(next);
     setImportModalMode(null);
     setRecJob(null);
+    setRecError(null);
     setDiffVariant(null);
     setSinHighlight(null);
     setSinOverlay(null);
@@ -478,9 +517,11 @@ const MainApp: React.FC = () => {
         syncBrowserUrlForSession(null);
       }
       setBannerError(
-        err instanceof Error
-          ? err.message
-          : t("공유 링크를 불러오지 못했습니다.", "Failed to load build from share link."),
+        err instanceof ApiError
+          ? formatApiError(err, isKo)
+          : err instanceof Error
+            ? err.message
+            : t("공유 링크를 불러오지 못했습니다.", "Failed to load build from share link."),
       );
     } finally {
       if (isInitialMount) {
@@ -509,9 +550,11 @@ const MainApp: React.FC = () => {
             syncBrowserUrlForSession(null);
           }
           setBannerError(
-            err instanceof Error
-              ? err.message
-              : t("이전 세션을 복구하지 못했습니다.", "Failed to restore previous session."),
+            err instanceof ApiError
+              ? formatApiError(err, isKo)
+              : err instanceof Error
+                ? err.message
+                : t("이전 세션을 복구하지 못했습니다.", "Failed to restore previous session."),
           );
         })
         .finally(() => {
@@ -638,7 +681,7 @@ const MainApp: React.FC = () => {
         if (err instanceof ApiError && err.code === "history_empty") {
           showToast(t("더 이상 되돌릴 변경 기록이 없습니다", "Nothing to undo"));
         } else {
-          setBannerError(err instanceof Error ? err.message : String(err));
+          setBannerError(formatApiError(err, isKo));
         }
       }
     } finally {
@@ -670,7 +713,7 @@ const MainApp: React.FC = () => {
         if (err instanceof ApiError && err.code === "history_empty") {
           showToast(t("다시 실행할 변경 기록이 없습니다", "Nothing to redo"));
         } else {
-          setBannerError(err instanceof Error ? err.message : String(err));
+          setBannerError(formatApiError(err, isKo));
         }
       }
     } finally {
@@ -751,7 +794,7 @@ const MainApp: React.FC = () => {
         );
       }
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      setBannerError(formatApiError(err, isKo));
     } finally {
       setBusy(false);
     }
@@ -765,7 +808,7 @@ const MainApp: React.FC = () => {
       setCopiedExport(false);
       setCopiedExportLink(false);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      setBannerError(formatApiError(err, isKo));
     } finally {
       setBusy(false);
     }
@@ -786,7 +829,7 @@ const MainApp: React.FC = () => {
         : await api.allocateNode(state.sessionId, node.id, opts);
       setState(next);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      setBannerError(formatApiError(err, isKo));
     } finally {
       setBusy(false);
     }
@@ -819,7 +862,7 @@ const MainApp: React.FC = () => {
       }
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
-        setBannerError(err instanceof Error ? err.message : String(err));
+        setBannerError(formatApiError(err, isKo));
       }
     } finally {
       setBusy(false);
@@ -858,7 +901,7 @@ const MainApp: React.FC = () => {
     } catch (err) {
       if (activeSessionIdRef.current === targetSid && configReqSeqRef.current === reqSeq) {
         if (!silentError) {
-          setBannerError(err instanceof Error ? err.message : String(err));
+          setBannerError(formatApiError(err, isKo));
         }
       }
       if (silentError) throw err;
@@ -894,6 +937,7 @@ const MainApp: React.FC = () => {
     syncBrowserUrlForSession(null);
     setState(null);
     setRecJob(null);
+    setRecError(null);
     setDiffVariant(null);
     setSinHighlight(null);
     setSinOverlay(null);
@@ -954,7 +998,7 @@ const MainApp: React.FC = () => {
       );
       handleLoaded(next, false, "tree");
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      setBannerError(formatApiError(err, isKo));
     } finally {
       setBusy(false);
     }
@@ -1421,6 +1465,7 @@ const MainApp: React.FC = () => {
           <HeroIndex
             gamesAvailable={gamesAvailable}
             pobVersions={pobVersions}
+            serverCapacity={serverCapacity}
             recentBuilds={recentBuilds}
             onLoaded={handleLoaded}
             onResumeRecent={handleResumeRecent}
@@ -1849,6 +1894,9 @@ const MainApp: React.FC = () => {
                   catalogue={activeCatalogue}
                   treeLayout={treeLayout}
                   recJob={recJob}
+                  recError={recError}
+                  serverCapacity={serverCapacity}
+                  onClearRecError={() => setRecError(null)}
                   diffVariant={diffVariant}
                   sinOverlay={sinOverlay}
                   sinHighlight={sinHighlight}
@@ -1890,7 +1938,7 @@ const MainApp: React.FC = () => {
                     void api
                       .updateSkills(state.sessionId, { groups, mainSocketGroup: mainGroup })
                       .then(setState)
-                      .catch((e) => setBannerError(String(e)))
+                      .catch((e) => setBannerError(formatApiError(e, isKo)))
                       .finally(() => setBusy(false));
                   }}
                   onPatchGem={(body) => {
@@ -1900,7 +1948,7 @@ const MainApp: React.FC = () => {
                     void api
                       .patchSkillGem(state.sessionId, body)
                       .then(setState)
-                      .catch((e) => setBannerError(String(e)))
+                      .catch((e) => setBannerError(formatApiError(e, isKo)))
                       .finally(() => setBusy(false));
                   }}
                 />
