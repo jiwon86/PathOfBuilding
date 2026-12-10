@@ -110,7 +110,14 @@ python -m pob_ai.ladder compare pob_ai/out/<build>.txt
 python -m pob_ai.discover uniques --skill "Lightning Arrow" --unworn
 python -m pob_ai.discover try --class Ranger --ascendancy Deadeye --skill "Lightning Arrow" --unique Amulet "Natural Hierarchy"
 python -m pob_ai.agent
+python pob_ai/scripts/sync_upstream.py check
+python pob_ai/scripts/sync_upstream.py sync --commit
 ```
+
+### Upstream PoB 1 / PoB 2 Sync & Deploy (Single Source of Truth)
+- Never hand-edit `POE2_REVISION` across individual files or manually stitch together upstream merges, i18n exports, and deploys. Use `pob_ai/scripts/sync_upstream.py`:
+  - `python pob_ai/scripts/sync_upstream.py check [--json]` — read-only inspection of PoB 1 (`upstream/dev`), PoB 2 (`origin/dev`), PoE 2 `TreeData` versions/classes (including Duelist/Shadow arrival), and `POE2_REVISION` pin consistency.
+  - `python pob_ai/scripts/sync_upstream.py sync [--commit] [--deploy]` — fail-loud pipeline: clean-tree check → PoB 1 merge → PoB 2 fast-forward → atomic `POE2_REVISION` pin update (`docker-compose.yml` is the runtime SSoT; server `.env` must not keep stale overrides) → ephemeral server Korean i18n refresh & `i18n_bundle export` → upstream compatibility pytest gate → optional commit & Osaka deploy (`deploy_prod.ps1`).
 
 The suite takes about eight minutes (378 tests, November 2026) and starts several engine workers
 (about 2 s each).

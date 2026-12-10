@@ -38,6 +38,17 @@ echo "[2/4] Fast-forward 동기화..."
 git pull --ff-only "$REMOTE" "$BRANCH"
 echo "      배포 커밋: $(git log -1 --oneline)"
 
+# docker-compose.yml의 POE2_REVISION을 단일 기준(SSoT)으로 유지:
+# .env에 구버전 POE2_REVISION이 남아 있으면 조용히 옛날 PoB2로 빌드되는 사고를 차단한다.
+COMPOSE_POE2_SHA="$(sed -nE 's/.*POE2_REVISION:-([0-9a-f]{40}).*/\1/p' docker-compose.yml | head -n 1)"
+ENV_POE2_SHA="$(sed -nE 's/^POE2_REVISION=([0-9a-f]{40}).*/\1/p' .env | head -n 1)"
+if [[ -n "$ENV_POE2_SHA" && -n "$COMPOSE_POE2_SHA" && "$ENV_POE2_SHA" != "$COMPOSE_POE2_SHA" && "${POB_ALLOW_ENV_POE2_OVERRIDE:-0}" != "1" ]]; then
+  echo "[ERROR] .env의 POE2_REVISION($ENV_POE2_SHA)이 docker-compose.yml($COMPOSE_POE2_SHA)과 다릅니다!" >&2
+  echo "        .env에서 POE2_REVISION 줄을 제거해 docker-compose.yml을 단일 기준으로 쓰거나, 의도적 롤백이면 POB_ALLOW_ENV_POE2_OVERRIDE=1을 지정하세요." >&2
+  exit 1
+fi
+echo "      PoE 2 대상 SHA: ${ENV_POE2_SHA:-$COMPOSE_POE2_SHA}"
+
 echo "[3/4] Docker 웹 컨테이너 재빌드 및 재기동..."
 docker compose up -d --build web
 

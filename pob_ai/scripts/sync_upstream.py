@@ -1,0 +1,814 @@
+#!/usr/bin/env python3
+"""원본 PoB 1 · PoB 2 업스트림 조회·동기화·POE2_REVISION 고정·한국어 번들 갱신·호환성 게이트·운영 배포 통합 CLI.
+
+에이전트(Antigravity / Codex / Claude)와 운영자가 동일한 단일 명령으로
+업스트림 업데이트를 누락 없이 안전하게 수행하도록 설계되었습니다.
+
+사용 예시:
+  python pob_ai/scripts/sync_upstream.py check
+  python pob_ai/scripts/sync_upstream.py check --json
+  python pob_ai/scripts/sync_upstream.py sync
+  python pob_ai/scripts/sync_upstream.py sync --commit
+  python pob_ai/scripts/sync_upstream.py sync --deploy
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+POE2_DEFAULT_DIR = REPO_ROOT / "pob_ai" / "out" / "PathOfBuilding-PoE2"
+DOCKER_COMPOSE_PATH = REPO_ROOT / "docker-compose.yml"
+DOCKERFILE_PATH = REPO_ROOT / "pob_ai" / "web" / "Dockerfile"
+RUNBOOK_PATH = REPO_ROOT / "pob_ai" / "docs" / "BETA_LAUNCH_RUNBOOK.md"
+I18N_MANIFEST_PATH = REPO_ROOT / "pob_ai" / "web" / "data" / "i18n" / "manifest.json"
+DEPLOY_PS1_PATH = REPO_ROOT / "pob_ai" / "scripts" / "deploy_prod.ps1"
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+COMPOSE_POE2_RE = re.compile(
+    r'(POE2_REVISION:\s*"\$\{POE2_REVISION:-)([0-9a-f]{40})(\}")'
+)
+DOCKERFILE_POE2_RE = re.compile(r"(ARG\s+POE2_REVISION=)([0-9a-f]{40})")
+RUNBOOK_POE2_RE = re.compile(r"(^(?:#\s*)?POE2_REVISION=)([0-9a-f]{40})$", re.MULTILINE)
+
+# 업스트림 반영 직후 자동 실행할 핵심 호환성 게이트 테스트 목록
+# (존재하는 파일만 자동 수집하여 Codex/Claude가 추가한 스모크 테스트도 자동 포함)
+DEFAULT_COMPAT_TESTS: tuple[str, ...] = (
+    "pob_ai/tests/engine/test_base_names.py",
+    "pob_ai/tests/engine/test_offhand.py",
+    "pob_ai/tests/engine/test_rune_sockets.py",
+    "pob_ai/tests/engine/test_worker_budget.py",
+    "pob_ai/tests/test_web_equipment_projection.py",
+    "pob_ai/tests/test_web_upstream_compat.py",
+    "pob_ai/tests/test_i18n_bundle.py",
+    "pob_ai/tests/test_sync_upstream.py",
+)
+
+# PoE 2 1.0 신규 합류 주목 직업 (자동 하이라이트용)
+WATCHED_POE2_CLASSES: tuple[str, ...] = ("Duelist", "Shadow", "Marauder", "Templar")
+
+
+class SyncError(RuntimeError):
+    """업스트림 동기화 단계에서 fail-loud 중단을 알리는 예외."""
+
+
+@dataclass(frozen=True)
+class TreeSummary:
+    versions: list[str]
+    latest_version: str | None
+    classes: dict[str, list[str]]
+    watched_present: list[str]
+
+
+def _run(
+    args: list[str],
+    *,
+    cwd: Path = REPO_ROOT,
+    env: dict[str, str] | None = None,
+    capture: bool = True,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        args,
+        cwd=str(cwd),
+        env=env,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=capture,
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise SyncError(f"명령 실패 ({proc.returncode}): {' '.join(args)}\n{detail}")
+    return proc
+
+
+def _git(repo: Path, *args: str, check: bool = True) -> str:
+    proc = _run(["git", "-C", str(repo), *args], cwd=repo, check=check)
+    return proc.stdout.strip()
+
+
+def validate_sha40(sha: str, label: str = "POE2_REVISION") -> str:
+    cleaned = sha.strip()
+    if not SHA40_RE.fullmatch(cleaned):
+        raise SyncError(f"{label}은 40자 소문자 16진수 Git SHA여야 합니다: {sha!r}")
+    return cleaned
+
+
+def _version_sort_key(ver: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for token in ver.split("_"):
+        if token.isdigit():
+            parts.append(int(token))
+        else:
+            parts.append(-1)
+    return tuple(parts)
+
+
+def parse_tree_classes(tree_lua_text: str) -> dict[str, list[str]]:
+    """PoB2 tree.lua의 classes 블록에서 직업 및 전직 목록을 추출한다."""
+    match = re.search(r"\tclasses=\{(.+?)\n\t\},", tree_lua_text, re.DOTALL)
+    if not match:
+        return {}
+    block = match.group(1)
+    # 최상위 [1]={ ... } 블록 단위로 분리
+    entries = re.split(r"\n\t\t\[\d+\]=\{", block)
+    result: dict[str, list[str]] = {}
+    for entry in entries:
+        if not entry.strip():
+            continue
+        # 클래스 본체의 name="..."은 블록 말미에 들여쓰기 3탭(\t\t\tname="...")으로 위치
+        cls_match = re.search(r'\n\t\t\tname="([^"]+)"', entry)
+        if not cls_match:
+            continue
+        cls_name = cls_match.group(1)
+        asc_names = re.findall(r'\n\t\t\t\t\tname="([^"]+)"', entry)
+        result[cls_name] = asc_names
+    return result
+
+
+def inspect_poe2_tree(poe2_dir: Path) -> TreeSummary:
+    """PoB2 체크아웃의 TreeData 버전들과 최신 트리의 직업/전직을 조회한다."""
+    tree_root = poe2_dir / "src" / "TreeData"
+    if not tree_root.is_dir():
+        return TreeSummary(
+            versions=[], latest_version=None, classes={}, watched_present=[]
+        )
+    versions = sorted(
+        (
+            p.name
+            for p in tree_root.iterdir()
+            if p.is_dir() and re.fullmatch(r"\d+_\d+", p.name)
+        ),
+        key=_version_sort_key,
+    )
+    latest = versions[-1] if versions else None
+    classes: dict[str, list[str]] = {}
+    if latest:
+        tree_file = tree_root / latest / "tree.lua"
+        if tree_file.is_file():
+            classes = parse_tree_classes(
+                tree_file.read_text(encoding="utf-8", errors="replace")
+            )
+    watched = [c for c in WATCHED_POE2_CLASSES if c in classes]
+    return TreeSummary(
+        versions=versions,
+        latest_version=latest,
+        classes=classes,
+        watched_present=watched,
+    )
+
+
+def read_pinned_poe2_revisions(repo_root: Path = REPO_ROOT) -> dict[str, list[str]]:
+    """docker-compose.yml / Dockerfile / BETA_LAUNCH_RUNBOOK.md에 고정된 POE2_REVISION 값을 읽는다."""
+    compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    dockerfile = (repo_root / "pob_ai" / "web" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    runbook = (repo_root / "pob_ai" / "docs" / "BETA_LAUNCH_RUNBOOK.md").read_text(
+        encoding="utf-8"
+    )
+    return {
+        "docker-compose.yml": [m.group(2) for m in COMPOSE_POE2_RE.finditer(compose)],
+        "pob_ai/web/Dockerfile": [
+            m.group(2) for m in DOCKERFILE_POE2_RE.finditer(dockerfile)
+        ],
+        "pob_ai/docs/BETA_LAUNCH_RUNBOOK.md": [
+            m.group(2) for m in RUNBOOK_POE2_RE.finditer(runbook)
+        ],
+    }
+
+
+def update_pinned_poe2_revisions(
+    new_sha: str, repo_root: Path = REPO_ROOT
+) -> dict[str, int]:
+    """모든 배포/문서 파일의 POE2_REVISION 고정 SHA를 일괄 갱신하고 사후 검증한다."""
+    sha = validate_sha40(new_sha)
+    targets: tuple[tuple[Path, re.Pattern[str], str, int], ...] = (
+        (
+            repo_root / "docker-compose.yml",
+            COMPOSE_POE2_RE,
+            rf"\g<1>{sha}\g<3>",
+            1,
+        ),
+        (
+            repo_root / "pob_ai" / "web" / "Dockerfile",
+            DOCKERFILE_POE2_RE,
+            rf"\g<1>{sha}",
+            2,
+        ),
+        (
+            repo_root / "pob_ai" / "docs" / "BETA_LAUNCH_RUNBOOK.md",
+            RUNBOOK_POE2_RE,
+            rf"\g<1>{sha}",
+            1,
+        ),
+    )
+
+    counts: dict[str, int] = {}
+    for path, pattern, repl, min_expected in targets:
+        if not path.is_file():
+            raise SyncError(f"POE2_REVISION 대상 파일이 없습니다: {path}")
+        original = path.read_text(encoding="utf-8")
+        updated, n = pattern.subn(repl, original)
+        if n < min_expected:
+            raise SyncError(
+                f"{path.relative_to(repo_root)}에서 POE2_REVISION 치환 횟수 부족 "
+                f"(기대>={min_expected}, 실제={n})"
+            )
+        if updated != original:
+            path.write_text(updated, encoding="utf-8", newline="\n")
+        counts[str(path.relative_to(repo_root)).replace("\\", "/")] = n
+
+    # 사후 검증: 모든 고정 지점이 새 SHA 하나와 100% 일치하는지 확인
+    verify = read_pinned_poe2_revisions(repo_root)
+    mismatched = {
+        rel: vals
+        for rel, vals in verify.items()
+        if not vals or any(v != sha for v in vals)
+    }
+    if mismatched:
+        raise SyncError(f"POE2_REVISION 사후 검증 불일치: {mismatched}")
+    return counts
+
+
+def _latest_tag(repo: Path, ref: str = "HEAD") -> str | None:
+    proc = _run(
+        ["git", "-C", str(repo), "describe", "--tags", "--abbrev=0", ref],
+        cwd=repo,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def _commits_between(
+    repo: Path, base_ref: str, target_ref: str, limit: int = 20
+) -> tuple[int, list[str]]:
+    count_str = _git(repo, "rev-list", "--count", f"{base_ref}..{target_ref}")
+    count = int(count_str or "0")
+    if count == 0:
+        return 0, []
+    log_out = _git(repo, "log", "--oneline", f"{base_ref}..{target_ref}", f"-n{limit}")
+    lines = [ln for ln in log_out.splitlines() if ln.strip()]
+    return count, lines
+
+
+def _remote_tree_versions(poe2_dir: Path, ref: str) -> list[str]:
+    proc = _run(
+        ["git", "-C", str(poe2_dir), "ls-tree", "--name-only", ref, "src/TreeData/"],
+        cwd=poe2_dir,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    versions = [
+        Path(line.strip()).name
+        for line in proc.stdout.splitlines()
+        if re.fullmatch(r"\d+_\d+", Path(line.strip()).name)
+    ]
+    return sorted(versions, key=_version_sort_key)
+
+
+def check_status(
+    *,
+    repo_root: Path = REPO_ROOT,
+    poe2_dir: Path = POE2_DEFAULT_DIR,
+    poe1_ref: str = "upstream/dev",
+    poe2_ref: str = "origin/dev",
+    fetch: bool = True,
+) -> dict[str, Any]:
+    """PoB 1 · PoB 2 업스트림 상태와 POE2_REVISION 정합성을 읽기 전용으로 진단한다."""
+    if not poe2_dir.is_dir():
+        raise SyncError(f"PoB 2 체크아웃 경로를 찾을 수 없습니다: {poe2_dir}")
+
+    if fetch:
+        _git(repo_root, "fetch", "upstream", "--tags")
+        _git(poe2_dir, "fetch", "origin", "--tags")
+
+    poe1_branch = _git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    poe1_dirty = [
+        ln for ln in _git(repo_root, "status", "--porcelain").splitlines() if ln.strip()
+    ]
+    poe1_head = _git(repo_root, "rev-parse", "HEAD")
+    poe1_remote = _git(repo_root, "rev-parse", poe1_ref)
+    poe1_behind, poe1_commits = _commits_between(repo_root, "HEAD", poe1_ref)
+    poe1_remote_tag = _latest_tag(repo_root, poe1_ref)
+
+    poe2_branch = _git(poe2_dir, "rev-parse", "--abbrev-ref", "HEAD")
+    poe2_dirty = [
+        ln for ln in _git(poe2_dir, "status", "--porcelain").splitlines() if ln.strip()
+    ]
+    poe2_head = _git(poe2_dir, "rev-parse", "HEAD")
+    poe2_remote = _git(poe2_dir, "rev-parse", poe2_ref)
+    poe2_behind, poe2_commits = _commits_between(poe2_dir, "HEAD", poe2_ref)
+    poe2_remote_tag = _latest_tag(poe2_dir, poe2_ref)
+    poe2_tree = inspect_poe2_tree(poe2_dir)
+    poe2_remote_tree_versions = _remote_tree_versions(poe2_dir, poe2_ref)
+
+    pinned = read_pinned_poe2_revisions(repo_root)
+    all_pinned_vals = {v for vals in pinned.values() for v in vals}
+    pins_match_local_poe2 = all_pinned_vals == {poe2_head}
+    pins_match_remote_poe2 = all_pinned_vals == {poe2_remote}
+
+    return {
+        "poe1": {
+            "branch": poe1_branch,
+            "dirtyCount": len(poe1_dirty),
+            "head": poe1_head,
+            "remoteRef": poe1_ref,
+            "remoteHead": poe1_remote,
+            "remoteTag": poe1_remote_tag,
+            "behind": poe1_behind,
+            "pendingCommits": poe1_commits,
+        },
+        "poe2": {
+            "dir": str(poe2_dir),
+            "branch": poe2_branch,
+            "dirtyCount": len(poe2_dirty),
+            "head": poe2_head,
+            "remoteRef": poe2_ref,
+            "remoteHead": poe2_remote,
+            "remoteTag": poe2_remote_tag,
+            "behind": poe2_behind,
+            "pendingCommits": poe2_commits,
+            "tree": {
+                **asdict(poe2_tree),
+                "remote_versions": poe2_remote_tree_versions,
+            },
+        },
+        "pins": {
+            "files": pinned,
+            "matchesLocalPoe2": pins_match_local_poe2,
+            "matchesRemotePoe2": pins_match_remote_poe2,
+        },
+    }
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _http_get_json(url: str, timeout: float = 30.0) -> Any:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if resp.status != 200:
+            raise SyncError(f"HTTP {resp.status} 응답: {url}")
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def refresh_i18n_bundles(
+    *,
+    repo_root: Path = REPO_ROOT,
+    allow_partial: bool = False,
+) -> dict[str, Any]:
+    """임시 로컬 웹 서버로 PoE1/PoE2 한국어 캐시를 갱신하고 정적 압축 번들을 추출한다."""
+    port = _find_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+    env["POB_AI_MAX_WORKERS"] = env.get("POB_AI_MAX_WORKERS", "4")
+    # 번들 모드 해제 강제 (로컬 최신 PoB + 외부/클라이언트 소스에서 캐시 재생성)
+    env.pop("POB_I18N_BUNDLE_DIR", None)
+
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "pob_ai.web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        ready = False
+        deadline = time.monotonic() + 35.0
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                err = server.stderr.read() if server.stderr else ""
+                raise SyncError(
+                    f"임시 i18n 서버가 조기 종료됨 (exit={server.returncode}):\n{err}"
+                )
+            try:
+                health = _http_get_json(f"{base_url}/api/health", timeout=2.0)
+                if (
+                    health.get("ok")
+                    and health.get("games", {}).get("poe1")
+                    and health.get("games", {}).get("poe2")
+                ):
+                    ready = True
+                    break
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+                time.sleep(0.5)
+        if not ready:
+            raise SyncError(
+                f"35초 내에 임시 i18n 서버 헬스체크 실패 ({base_url}/api/health)"
+            )
+
+        for path in (
+            "/api/i18n/poe1/ko?refresh=1",
+            "/api/i18n/poe2/ko?refresh=1",
+            "/api/games/poe2/keywords?refresh=1",
+        ):
+            _http_get_json(f"{base_url}{path}", timeout=60.0)
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait(timeout=5)
+
+    _run(
+        [sys.executable, "-m", "pob_ai.web.i18n_bundle", "export"],
+        cwd=repo_root,
+        env=env,
+    )
+    manifest = json.loads(
+        (repo_root / "pob_ai" / "web" / "data" / "i18n" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    unavailable: dict[str, list[str]] = {}
+    for game, gdata in manifest.get("games", {}).items():
+        for dname, dinfo in gdata.get("dictionaries", {}).items():
+            missing = dinfo.get("unavailableSources") or []
+            if missing:
+                unavailable[f"{game}.{dname}"] = list(missing)
+    if unavailable and not allow_partial:
+        raise SyncError(
+            f"일부 한국어 사전 소스가 비가용 상태입니다(--allow-partial-i18n으로 우회 가능): {unavailable}"
+        )
+    return manifest
+
+
+def run_compat_gate(repo_root: Path = REPO_ROOT) -> list[str]:
+    """업스트림 호환성 핵심 회귀 테스트 게이트를 실행한다."""
+    existing = [rel for rel in DEFAULT_COMPAT_TESTS if (repo_root / rel).is_file()]
+    if not existing:
+        raise SyncError("실행할 업스트림 호환성 테스트 파일을 찾지 못했습니다.")
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+    print(f"[게이트] 호환성 pytest {len(existing)}개 파일 실행 중...")
+    _run(
+        [sys.executable, "-m", "pytest", "-q", *existing],
+        cwd=repo_root,
+        env=env,
+        capture=False,
+    )
+    return existing
+
+
+def _print_check_human(report: dict[str, Any]) -> None:
+    p1 = report["poe1"]
+    p2 = report["poe2"]
+    tree = p2["tree"]
+    pins = report["pins"]
+
+    print("=== PoB 1 (메인 저장소) ===")
+    print(f"  브랜치       : {p1['branch']} (dirty: {p1['dirtyCount']})")
+    print(f"  현재 HEAD    : {p1['head'][:10]}")
+    print(
+        f"  원격 최신    : {p1['remoteHead'][:10]} ({p1['remoteRef']}, 태그: {p1['remoteTag'] or '-'})"
+    )
+    print(f"  미반영 커밋  : {p1['behind']}건")
+    for line in p1["pendingCommits"][:8]:
+        print(f"    - {line}")
+
+    print("\n=== PoB 2 (PathOfBuilding-PoE2) ===")
+    print(f"  브랜치       : {p2['branch']} (dirty: {p2['dirtyCount']})")
+    print(f"  현재 HEAD    : {p2['head']}")
+    print(
+        f"  원격 최신    : {p2['remoteHead']} ({p2['remoteRef']}, 태그: {p2['remoteTag'] or '-'})"
+    )
+    print(f"  미반영 커밋  : {p2['behind']}건")
+    for line in p2["pendingCommits"][:8]:
+        print(f"    - {line}")
+    print(
+        f"  TreeData     : {', '.join(tree['versions']) or '-'} (최신: {tree['latest_version'] or '-'})"
+    )
+    remote_vers = tree.get("remote_versions") or []
+    new_remote_vers = [v for v in remote_vers if v not in tree["versions"]]
+    if new_remote_vers:
+        print(f"  ★ 원격 신규 TreeData 감지: {', '.join(new_remote_vers)}")
+    print(
+        f"  포함 직업({len(tree['classes'])}): {', '.join(tree['classes'].keys()) or '-'}"
+    )
+    if tree["watched_present"]:
+        print(f"  ★ 신규 1.0 직업 감지됨: {', '.join(tree['watched_present'])}")
+    else:
+        print(f"  신규 1.0 주목 직업({', '.join(WATCHED_POE2_CLASSES)}): 아직 미반영")
+
+    print("\n=== POE2_REVISION 고정 파일 정합성 ===")
+    for rel, vals in pins["files"].items():
+        short = ", ".join(v[:10] for v in vals) if vals else "(없음)"
+        print(f"  {rel:36s}: {short}")
+    print(
+        f"  로컬 PoB2 일치: {'OK' if pins['matchesLocalPoe2'] else 'MISMATCH'} | "
+        f"원격 최신 일치: {'OK' if pins['matchesRemotePoe2'] else 'UPDATE AVAILABLE'}"
+    )
+
+
+def run_sync(args: argparse.Namespace) -> None:
+    repo_root = REPO_ROOT
+    poe2_dir = Path(args.poe2_dir).resolve()
+
+    # 1) Pre-flight: 깨끗한 워킹 트리 및 dev 브랜치 검증 (Fail-Loud)
+    branch = _git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch != args.branch:
+        raise SyncError(
+            f"현재 브랜치({branch})가 대상 브랜치({args.branch})와 다릅니다."
+        )
+    if not args.allow_dirty:
+        dirty = _git(repo_root, "status", "--porcelain")
+        if dirty:
+            raise SyncError(
+                "메인 저장소에 커밋되지 않은 변경이 있어 업스트림 병합을 중단합니다.\n"
+                "먼저 현재 작업을 커밋한 뒤 다시 실행하세요:\n" + dirty
+            )
+        poe2_dirty = _git(poe2_dir, "status", "--porcelain")
+        if poe2_dirty:
+            raise SyncError(f"PoB 2 체크아웃이 dirty 상태입니다:\n{poe2_dirty}")
+
+    before = check_status(
+        repo_root=repo_root,
+        poe2_dir=poe2_dir,
+        poe1_ref=args.poe1_ref,
+        poe2_ref=args.poe2_ref,
+        fetch=True,
+    )
+    before_poe2_tree = before["poe2"]["tree"]
+    before_poe2_head = before["poe2"]["head"]
+
+    # 2) PoB 1 업스트림 병합
+    if not args.skip_poe1:
+        if before["poe1"]["behind"] > 0:
+            print(
+                f"[1/6] PoB 1 머지 중 ({args.poe1_ref}, +{before['poe1']['behind']}커밋)..."
+            )
+            _run(
+                ["git", "-C", str(repo_root), "merge", "--no-edit", args.poe1_ref],
+                capture=False,
+            )
+        else:
+            print("[1/6] PoB 1 이미 최신 상태입니다.")
+    else:
+        print("[1/6] --skip-poe1 지정으로 PoB 1 머지를 건너뜁니다.")
+
+    # 3) PoB 2 업스트림 fast-forward
+    if not args.skip_poe2:
+        if args.poe2_ref == "origin/dev":
+            if before["poe2"]["behind"] > 0:
+                print(
+                    f"[2/6] PoB 2 fast-forward 중 (+{before['poe2']['behind']}커밋)..."
+                )
+                _run(
+                    ["git", "-C", str(poe2_dir), "pull", "--ff-only", "origin", "dev"],
+                    cwd=poe2_dir,
+                    capture=False,
+                )
+            else:
+                print("[2/6] PoB 2 이미 최신 상태입니다.")
+        else:
+            print(f"[2/6] PoB 2 지정 ref 체크아웃 중 ({args.poe2_ref})...")
+            _run(
+                ["git", "-C", str(poe2_dir), "checkout", args.poe2_ref],
+                cwd=poe2_dir,
+                capture=False,
+            )
+    else:
+        print("[2/6] --skip-poe2 지정으로 PoB 2 업데이트를 건너뜁니다.")
+
+    after_poe2_head = validate_sha40(_git(poe2_dir, "rev-parse", "HEAD"))
+    after_poe2_tree = inspect_poe2_tree(poe2_dir)
+
+    # 4) POE2_REVISION 단일 기준 동기화
+    print(f"[3/6] POE2_REVISION 고정 파일 갱신 중 ({after_poe2_head[:10]})...")
+    update_pinned_poe2_revisions(after_poe2_head, repo_root)
+
+    # 신규 직업/트리 버전 및 Cloudflare 캐시 퍼지 필요 여부 점검
+    new_classes = sorted(
+        set(after_poe2_tree.classes) - set(before_poe2_tree["classes"])
+    )
+    if new_classes:
+        print(f"  ★ 신규 PoE 2 직업 감지: {', '.join(new_classes)}")
+    if after_poe2_tree.latest_version != before_poe2_tree["latest_version"]:
+        print(
+            f"  ★ PoE 2 트리 버전 상승: {before_poe2_tree['latest_version']} -> {after_poe2_tree.latest_version}"
+        )
+
+    need_cf_purge = False
+    if (
+        after_poe2_head != before_poe2_head
+        and after_poe2_tree.latest_version == before_poe2_tree["latest_version"]
+    ):
+        changed_tree = _git(
+            poe2_dir,
+            "diff",
+            "--name-only",
+            f"{before_poe2_head}..{after_poe2_head}",
+            "--",
+            "src/TreeData",
+        )
+        if changed_tree:
+            need_cf_purge = True
+
+    # 5) 한국어 정적 i18n 번들 갱신
+    if not args.skip_i18n:
+        print("[4/6] 한국어 정적 i18n 번들 갱신 및 검증 중...")
+        manifest = refresh_i18n_bundles(
+            repo_root=repo_root, allow_partial=args.allow_partial_i18n
+        )
+        for game in ("poe1", "poe2"):
+            g = manifest["games"][game]
+            cov = g["dictionaries"]["config-i18n"]["coverage"]
+            print(
+                f"  - {game}: tree={g['treeVersion']} | "
+                f"config labels={cov['labelsKo']}/{cov['labels']}"
+            )
+    else:
+        print("[4/6] --skip-i18n 지정으로 한국어 번들 갱신을 건너뜁니다.")
+
+    # 6) 호환성 게이트 테스트 + 선택적 프론트 빌드
+    if not args.skip_tests:
+        print("[5/6] 업스트림 호환성 게이트 테스트 실행 중...")
+        run_compat_gate(repo_root)
+    else:
+        print("[5/6] --skip-tests 지정으로 게이트 테스트를 건너뜁니다.")
+
+    if args.build_ui:
+        print("[5b/6] 프론트엔드 타입체크 & 프로덕션 빌드 확인 중...")
+        npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
+        _run(
+            [npm_cmd, "run", "build"],
+            cwd=repo_root / "pob_ai" / "web" / "ui",
+            capture=False,
+        )
+
+    # 7) 선택적 커밋 및 원클릭 운영 배포
+    if args.commit or args.deploy:
+        _run(["git", "-C", str(repo_root), "diff", "--check"])
+        pending_after = _git(repo_root, "status", "--porcelain")
+        if pending_after:
+            poe1_tag = _latest_tag(repo_root, "HEAD") or _git(
+                repo_root, "rev-parse", "--short", "HEAD"
+            )
+            msg = (
+                f"chore(upstream): sync PoB1 {poe1_tag}, PoB2 {after_poe2_head[:7]}, "
+                "and KO i18n bundles"
+            )
+            print(f"[6/6] 커밋 생성 중: {msg}")
+            _run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "add",
+                    "docker-compose.yml",
+                    "pob_ai/web/Dockerfile",
+                    "pob_ai/docs/BETA_LAUNCH_RUNBOOK.md",
+                    "pob_ai/web/data/i18n",
+                ]
+            )
+            _run(["git", "-C", str(repo_root), "commit", "-m", msg], capture=False)
+        else:
+            print("[6/6] 추가 커밋할 고정/번들 변경 사항이 없습니다.")
+
+        if args.deploy:
+            print("[배포] 원클릭 운영 배포 스크립트 실행 중...")
+            if os.name == "nt":
+                _run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(DEPLOY_PS1_PATH),
+                    ],
+                    cwd=repo_root,
+                    capture=False,
+                )
+            else:
+                _run(
+                    ["git", "-C", str(repo_root), "push", "ai-pob", args.branch],
+                    capture=False,
+                )
+                _run(
+                    [
+                        "ssh",
+                        "-o",
+                        "StrictHostKeyChecking=accept-new",
+                        "ubuntu@129.225.189.132",
+                        "bash /srv/pob-agent/pob_ai/scripts/deploy_osaka.sh",
+                    ],
+                    capture=False,
+                )
+    else:
+        print(
+            "[6/6] 완료 (--commit / --deploy 미지정: 변경 사항 확인 후 직접 커밋·배포하세요)."
+        )
+
+    if need_cf_purge:
+        print(
+            "\n[주의] 동일 treeVersion 안에서 TreeData가 변경되었습니다! "
+            "운영 배포 직후 Cloudflare에서 /api/tree-assets/* 캐시를 퍼지하세요."
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="PoB 1 & PoB 2 업스트림 일괄 조회 · 동기화 · i18n 갱신 · 호환 검증 · 배포 툴"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_check = sub.add_parser(
+        "check", help="PoB 1/2 업스트림 최신 커밋·직업·POE2_REVISION 정합성 조회"
+    )
+    p_check.add_argument("--poe2-dir", default=str(POE2_DEFAULT_DIR))
+    p_check.add_argument("--poe1-ref", default="upstream/dev")
+    p_check.add_argument("--poe2-ref", default="origin/dev")
+    p_check.add_argument(
+        "--no-fetch", action="store_true", help="원격 git fetch 생략 (로컬 상태만 점검)"
+    )
+    p_check.add_argument(
+        "--json", action="store_true", help="에이전트 파싱용 JSON 출력"
+    )
+
+    p_sync = sub.add_parser(
+        "sync", help="PoB 1/2 업스트림 반영 + POE2_REVISION 고정 + i18n + 호환성 게이트"
+    )
+    p_sync.add_argument("--branch", default="dev")
+    p_sync.add_argument("--poe2-dir", default=str(POE2_DEFAULT_DIR))
+    p_sync.add_argument("--poe1-ref", default="upstream/dev")
+    p_sync.add_argument("--poe2-ref", default="origin/dev")
+    p_sync.add_argument("--skip-poe1", action="store_true")
+    p_sync.add_argument("--skip-poe2", action="store_true")
+    p_sync.add_argument("--skip-i18n", action="store_true")
+    p_sync.add_argument("--allow-partial-i18n", action="store_true")
+    p_sync.add_argument("--skip-tests", action="store_true")
+    p_sync.add_argument("--build-ui", action="store_true")
+    p_sync.add_argument("--allow-dirty", action="store_true")
+    p_sync.add_argument(
+        "--commit", action="store_true", help="게이트 통과 후 자동 커밋"
+    )
+    p_sync.add_argument(
+        "--deploy",
+        action="store_true",
+        help="자동 커밋 + GitHub 푸시 + 오사카 원클릭 배포",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "check":
+            report = check_status(
+                repo_root=REPO_ROOT,
+                poe2_dir=Path(args.poe2_dir).resolve(),
+                poe1_ref=args.poe1_ref,
+                poe2_ref=args.poe2_ref,
+                fetch=not args.no_fetch,
+            )
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                _print_check_human(report)
+            return 0
+        if args.command == "sync":
+            run_sync(args)
+            return 0
+        parser.error(f"알 수 없는 명령: {args.command}")
+    except SyncError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

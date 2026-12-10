@@ -1,0 +1,130 @@
+"""pob_ai/scripts/sync_upstream.py 단위 · 정합성 테스트."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import pytest
+
+from pob_ai.scripts import sync_upstream as su
+
+
+def test_validate_sha40_accepts_lowercase_hex_and_rejects_invalid() -> None:
+    good = "0ed218c5477844352ee8b1465ae895a64245a6e1"
+    assert su.validate_sha40(good) == good
+    for bad in ("", "0ed218c", good.upper(), "z" * 40, good + "0"):
+        with pytest.raises(su.SyncError):
+            su.validate_sha40(bad)
+
+
+def test_parse_tree_classes_handles_existing_and_new_1_0_classes() -> None:
+    sample_lua = """return {
+\tclasses={
+\t\t[1]={
+\t\t\tascendancies={
+\t\t\t\t[1]={
+\t\t\t\t\tid="Gladiator",
+\t\t\t\t\tname="Gladiator"
+\t\t\t\t},
+\t\t\t\t[2]={
+\t\t\t\t\tid="Champion",
+\t\t\t\t\tname="Champion"
+\t\t\t\t}
+\t\t\t},
+\t\t\tintegerId=12,
+\t\t\tname="Duelist"
+\t\t},
+\t\t[2]={
+\t\t\tascendancies={
+\t\t\t\t[1]={
+\t\t\t\t\tid="Assassin",
+\t\t\t\t\tname="Assassin"
+\t\t\t\t}
+\t\t\t},
+\t\t\tintegerId=13,
+\t\t\tname="Shadow"
+\t\t}
+\t},
+\tconstants={}
+}
+"""
+    parsed = su.parse_tree_classes(sample_lua)
+    assert parsed == {
+        "Duelist": ["Gladiator", "Champion"],
+        "Shadow": ["Assassin"],
+    }
+
+
+def test_inspect_poe2_tree_sorts_versions_numerically(tmp_path: Path) -> None:
+    for ver in ("0_5", "0_10", "1_0", "0_2", "legion"):
+        d = tmp_path / "src" / "TreeData" / ver
+        d.mkdir(parents=True)
+    (tmp_path / "src" / "TreeData" / "1_0" / "tree.lua").write_text(
+        'return {\n\tclasses={\n\t\t[1]={\n\t\t\tascendancies={},\n\t\t\tname="Duelist"\n\t\t}\n\t},\n\tconstants={}\n}\n',
+        encoding="utf-8",
+    )
+    summary = su.inspect_poe2_tree(tmp_path)
+    assert summary.versions == ["0_2", "0_5", "0_10", "1_0"]
+    assert summary.latest_version == "1_0"
+    assert summary.watched_present == ["Duelist"]
+
+
+def test_update_pinned_poe2_revisions_updates_all_files_atomically(
+    tmp_path: Path,
+) -> None:
+    old_sha = "85a2b8dbe5b4cfe7b9cd13f5b0e7bf61b64f3326"
+    new_sha = "1111111111222222222233333333334444444444"
+
+    (tmp_path / "docker-compose.yml").write_text(
+        f'services:\n  web:\n    build:\n      args:\n        POE2_REVISION: "${{POE2_REVISION:-{old_sha}}}"\n',
+        encoding="utf-8",
+    )
+    df = tmp_path / "pob_ai" / "web" / "Dockerfile"
+    df.parent.mkdir(parents=True)
+    df.write_text(
+        f"ARG POE2_REVISION={old_sha}\nFROM python:3.12\nARG POE2_REVISION={old_sha}\n",
+        encoding="utf-8",
+    )
+    rb = tmp_path / "pob_ai" / "docs" / "BETA_LAUNCH_RUNBOOK.md"
+    rb.parent.mkdir(parents=True)
+    rb.write_text(f"# Runbook\nPOE2_REVISION={old_sha}\n", encoding="utf-8")
+
+    counts = su.update_pinned_poe2_revisions(new_sha, tmp_path)
+    assert counts == {
+        "docker-compose.yml": 1,
+        "pob_ai/web/Dockerfile": 2,
+        "pob_ai/docs/BETA_LAUNCH_RUNBOOK.md": 1,
+    }
+    pinned = su.read_pinned_poe2_revisions(tmp_path)
+    assert pinned == {
+        "docker-compose.yml": [new_sha],
+        "pob_ai/web/Dockerfile": [new_sha, new_sha],
+        "pob_ai/docs/BETA_LAUNCH_RUNBOOK.md": [new_sha],
+    }
+
+
+def test_update_pinned_poe2_revisions_fails_loud_if_stage_missing(
+    tmp_path: Path,
+) -> None:
+    old_sha = "85a2b8dbe5b4cfe7b9cd13f5b0e7bf61b64f3326"
+    new_sha = "1111111111222222222233333333334444444444"
+
+    (tmp_path / "docker-compose.yml").write_text(
+        f'POE2_REVISION: "${{POE2_REVISION:-{old_sha}}}"\n', encoding="utf-8"
+    )
+    df = tmp_path / "pob_ai" / "web" / "Dockerfile"
+    df.parent.mkdir(parents=True)
+    # 2개 스테이지 중 1개만 있는 깨진 Dockerfile → 즉시 실패해야 함
+    df.write_text(f"ARG POE2_REVISION={old_sha}\n", encoding="utf-8")
+    rb = tmp_path / "pob_ai" / "docs" / "BETA_LAUNCH_RUNBOOK.md"
+    rb.parent.mkdir(parents=True)
+    rb.write_text(f"POE2_REVISION={old_sha}\n", encoding="utf-8")
+
+    with pytest.raises(su.SyncError):
+        su.update_pinned_poe2_revisions(new_sha, tmp_path)
+
+
+def test_live_repo_pins_are_consistent_without_network() -> None:
+    report = su.check_status(fetch=False)
+    assert report["pins"]["matchesLocalPoe2"] is True
+    assert report["poe2"]["tree"]["latest_version"] is not None
+    assert len(report["poe2"]["tree"]["classes"]) >= 8

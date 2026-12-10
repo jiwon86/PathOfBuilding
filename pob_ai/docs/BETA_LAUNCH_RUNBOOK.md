@@ -50,8 +50,8 @@ cd /srv/pob-agent
 저장소 루트(`/srv/pob-agent/.env`)에 운영 값을 지정합니다.
 
 ```env
-# PoE 2 업스트림 커밋 SHA (40자 소문자 전체 SHA 고정)
-POE2_REVISION=0ed218c5477844352ee8b1465ae895a64245a6e1
+# (기본값은 docker-compose.yml에 Git 추적됨 — 서버 .env에는 긴급 롤백 시에만 임시 재정의)
+# POE2_REVISION=0ed218c5477844352ee8b1465ae895a64245a6e1
 
 # 프로세스 전역 PoB 워커 상한 및 컨테이너 메모리 상한 (8 vCPU / 16 GB RAM 기준 4 / 8g 권장)
 # 주의: POB_AI_MAX_WORKERS는 반드시 POB_RECOMMEND_MAX_CONCURRENT보다 커야 함 (일반 세션용 여유 슬롯 확보)
@@ -172,10 +172,23 @@ your-domain.com {
 
 ---
 
-## 4. 토요일 PoE 2 정출 패치 신속 업데이트 절차 (5분 목표)
+## 4. 토요일 PoE 2 정출 패치 원커맨드 통합 업데이트 (5분 목표)
 
-정출 당일 PoB2 패시브 트리·스킬 젬·공식 한국어 패치가 배포되면 아래 순서로 갱신합니다. *(실제 소요 시간은 서버 사양 및 Docker 레이어 캐시에 따라 달라질 수 있습니다.)*
+정출 당일 PoB 1·PoB 2 업스트림 패치(듀얼리스트·쉐도우·신규 패시브 트리·공식 한국어)가 배포되면 **수동 단계를 밟지 말고 통합 동기화 툴 1줄**로 일괄 반영합니다.
 
+```powershell
+# 1) 업스트림 최신 커밋 · 신규 트리/직업(Duelist, Shadow 등) · 고정 SHA 정합성 사전 조회
+python pob_ai/scripts/sync_upstream.py check
+
+# 2) PoB 1 머지 + PoB 2 fast-forward + POE2_REVISION 일괄 고정 +
+#    임시 서버 기동 후 한국어 정적 i18n 번들 자동 갱신 + 호환성 게이트 pytest 실행 + 커밋 + 오사카 원클릭 배포
+python pob_ai/scripts/sync_upstream.py sync --deploy
+```
+
+- 커밋·배포 전 변경 내역만 먼저 확인하려면 `--deploy` 대신 `python pob_ai/scripts/sync_upstream.py sync`만 실행한 뒤, 이상 없을 때 `.\pob_ai\scripts\deploy_prod.ps1`로 배포하면 됩니다.
+- `docker-compose.yml`의 `POE2_REVISION`이 단일 기준(SSoT)이며, 오사카 `/srv/pob-agent/.env`에 구버전 `POE2_REVISION`이 남아 있으면 `deploy_osaka.sh`가 조용한 구버전 빌드를 막기 위해 즉시 실패(Fail-Loud)합니다.
+
+### 수동 단계 참고 (개별 트러블슈팅용)
 ### 1단계: 로컬 Windows PC(PoE 2 클라이언트 설치 환경)에서 캐시 갱신 후 정적 번들 추출
 > `i18n_bundle export` CLI는 로컬에 이미 생성된 최신 캐시를 읽어 번들로 묶으므로, **반드시 `--i18n-bundle-dir` 없이 기동한 로컬 개발 서버에서 캐시를 먼저 갱신**한 뒤 내보내야 합니다.
 
