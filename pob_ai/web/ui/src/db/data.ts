@@ -26,7 +26,8 @@ export function useDbResource<T>(key: string | null, read: (signal: AbortSignal)
     retry: () => setAttempt(n => n + 1) };
 }
 
-export const indexPath = (game: GameId) => "/api/db/" + game + "/index";
+// 스키마 확장(v2: summaryLines·defenceType·historyMeta) 배포 시 CDN/브라우저 구 캐시를 즉시 우회한다.
+export const indexPath = (game: GameId) => "/api/db/" + game + "/index?v=2";
 export async function readIndex(game: GameId, signal: AbortSignal) {
   const index = await requestJson<DbIndex>(indexPath(game), { signal });
   if (index.schemaVersion !== 1 || index.game !== game) throw new Error("Unsupported PoB database index");
