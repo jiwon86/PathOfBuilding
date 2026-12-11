@@ -20,6 +20,7 @@ import sqlite3
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
@@ -32,8 +33,22 @@ if TYPE_CHECKING:
     from .admin_analytics import AnalyticsStore
 
 _LOG = logging.getLogger(__name__)
-_PER_MINUTE = {"admin_login": 5, "feedback": 5, "import": 10, "new": 10, "recommend": 6}
+_PER_MINUTE = {
+    "admin_login": 5,
+    "feedback": 5,
+    "db_view": 120,
+    "import": 10,
+    "new": 10,
+    "recommend": 6,
+}
 _HASHED_ASSET = re.compile(r"/assets/[^/]+-[A-Za-z0-9_-]{8,}\.[\w.]+$")
+_MOBILE_AGENT = re.compile(r"mobile|android|iphone|ipad|ipod|iemobile", re.I)
+_DB_FETCH_PATH = (
+    r"/api/db/(?P<game>poe1|poe2)/"
+    r"(?:(?P<collection>index|history|diff)"
+    r"|(?P<detail>items|gems|socketables)/[a-z0-9][a-z0-9._-]{0,120})"
+)
+_DB_FETCH = re.compile(_DB_FETCH_PATH)
 _Address = IPv4Address | IPv6Address
 _Network = IPv4Network | IPv6Network
 
@@ -123,7 +138,7 @@ class ClientLimits:
         return transport
 
     def check(self, request: Request, action: str) -> JSONResponse | None:
-        if action not in ("admin_login", "feedback") and not self.enabled:
+        if action not in ("admin_login", "feedback", "db_view") and not self.enabled:
             return None
         seconds = self.windows[action].retry_after(self.peer(request))
         if not seconds:
@@ -137,6 +152,27 @@ class ClientLimits:
             status_code=429,
             headers={"Retry-After": str(seconds), "Cache-Control": "no-store"},
         )
+
+
+def same_origin(request: Request, scheme: str) -> bool:
+    if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
+        return False
+    origin = request.headers.get("origin")
+    if origin is None:
+        return True
+    try:
+        parsed = urlsplit(origin)
+        return (
+            parsed.scheme == scheme
+            and parsed.netloc.lower() == request.url.netloc.lower()
+            and not (parsed.path or parsed.query or parsed.fragment or parsed.username)
+        )
+    except ValueError:
+        return False
+
+
+def is_mobile_request(request: Request) -> bool:
+    return bool(_MOBILE_AGENT.search(request.headers.get("user-agent", "")))
 
 
 class JsonBodyError(HTTPException):
@@ -177,6 +213,7 @@ class UsageMetrics:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        request = Request(scope)
         status = None
 
         async def observe(message: Message) -> None:
@@ -191,9 +228,25 @@ class UsageMetrics:
             if status is None:
                 status = 500
             raise
+        else:
+            if status in (200, 304) and scope["method"] == "GET":
+                match = _DB_FETCH.fullmatch(scope["path"])
+                if match is not None:
+                    try:
+                        await asyncio.to_thread(
+                            self.store.record_db_fetch,
+                            peer=self.limits.peer(request),
+                            game=match["game"],
+                            resource=match["collection"] or match["detail"],
+                            status=status,
+                        )
+                    except Exception:
+                        # 집계 실패가 이미 전송된 DB 응답에 영향을 주지 않게 한다.
+                        _LOG.exception("Could not persist DB fetch metrics")
         finally:
-            if status is not None:
-                request = Request(scope)
+            if status is not None and not getattr(
+                request.state, "skip_usage_metrics", False
+            ):
                 success = 200 <= status < 300
                 feature, game = getattr(request.state, "usage_event", (None, None))
                 pageview = success and getattr(request.state, "pageview", False)
@@ -209,17 +262,11 @@ class UsageMetrics:
                     or status == 429
                     or status >= 500
                 ):
-                    agent = request.headers.get("user-agent", "")
-                    mobile = bool(
-                        re.search(
-                            r"mobile|android|iphone|ipad|ipod|iemobile", agent, re.I
-                        )
-                    )
                     try:
                         await asyncio.to_thread(
                             self.store.record,
                             peer=self.limits.peer(request),
-                            mobile=mobile,
+                            mobile=is_mobile_request(request),
                             pageview=pageview,
                             feature=feature if success else None,
                             game=game if success else None,
@@ -237,13 +284,11 @@ class UsageMetrics:
                         _LOG.exception("Could not persist web usage metrics")
 
 
-# ETag 지문을 동반하는 공개 정적 게임 사전·카탈로그·트리 레이아웃·도감(DB) 경로만 브라우저/CDN 캐시를 허용한다.
+# ETag 지문이 있는 공개 정적 게임 사전·카탈로그·트리 레이아웃·DB만 브라우저/CDN 캐시를 허용한다.
 _PUBLIC_CACHEABLE_API = re.compile(
-    r"^/api/(?:"
-    r"i18n/(?:poe1|poe2)/ko"
-    r"|games/(?:poe1|poe2)/(?:config-i18n|keywords|catalogue|tree-layout)"
-    r"|db/(?:poe1|poe2)/(?:index|history|diff|(?:items|gems|socketables)/[a-z0-9][a-z0-9._-]{0,120})"
-    r")$"
+    r"/api/(?:i18n/(?:poe1|poe2)/ko"
+    r"|games/(?:poe1|poe2)/(?:config-i18n|keywords|catalogue|tree-layout))"
+    rf"|{_DB_FETCH_PATH}"
 )
 
 
@@ -268,7 +313,9 @@ class PublicCacheHeaders:
                 ):
                     if _HASHED_ASSET.fullmatch(path):
                         policy = "public, max-age=31536000, immutable"
-                    elif path.startswith("/api/tree-assets/") and path.endswith("/manifest"):
+                    elif path.startswith("/api/tree-assets/") and path.endswith(
+                        "/manifest"
+                    ):
                         # 트리 매니페스트 스키마 변경이 CDN 24시간 캐시에 묶이지 않도록 5분으로 제한한다.
                         policy = "public, max-age=300, stale-while-revalidate=86400"
                     elif path == "/og-card.png" or path.startswith("/api/tree-assets/"):

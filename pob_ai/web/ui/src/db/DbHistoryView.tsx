@@ -1,8 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ChevronsDownUp,
   ChevronsUpDown,
   Gem,
@@ -23,6 +25,8 @@ import { ChangeBadge, changeName, DiffFields, formatFieldLabel } from "./DbChang
 import { sectionTitles } from "./DbCatalogue";
 import { DbPatchHoverTooltip, usePatchHover } from "./DbHoverTooltip";
 import { ResourceError } from "./DbNotice";
+import { reportDbView } from "./metrics";
+import { splitInlineNumericDiff } from "./patchTooltipDiff";
 import { dbPath } from "./route";
 import { facetLabel } from "./rows";
 import type { ChangeDirection, DbCategory, DbDiffChange, DbDiffEntry, DbIndex, DbSnapshotMeta } from "./types";
@@ -221,6 +225,11 @@ function PatchPreviewLines({
         const afterVal = afterRes.text;
         const trim = (s: string) => (s.length > 52 ? s.slice(0, 51) + "…" : s);
         const isShortScalar = beforeVal.length <= 28 && afterVal.length <= 28;
+        const inlineNum =
+          !addedOnly && !removedOnly && ch.kind === "modified" && beforeVal && afterVal
+            ? splitInlineNumericDiff(beforeVal, afterVal)
+            : null;
+        const firstNumChange = inlineNum?.find((seg): seg is { type: "num"; before: string; after: string } => seg.type === "num");
         return (
           <span key={idx} className={`db-patch-preview-chip dir-${ch.direction}`}>
             <span className="db-patch-preview-label">{label}</span>
@@ -233,6 +242,12 @@ function PatchPreviewLines({
                 <del>{beforeVal}</del>
                 <span aria-hidden="true">→</span>
                 <b>{afterVal}</b>
+              </>
+            ) : firstNumChange ? (
+              <>
+                <del>{firstNumChange.before}</del>
+                <span aria-hidden="true">→</span>
+                <b>{firstNumChange.after}</b>
               </>
             ) : afterVal ? (
               <b>{trim(afterVal)}</b>
@@ -275,6 +290,12 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
   const diffReq = useDbResource(requestPath, (signal) => readPatchDiff(game, from!, to!, signal));
   const diff = ready ?? diffReq.data;
 
+  // 사용자가 직접 과거 버전 쌍을 선택해 비교 결과를 불러온 경우 1회 기록한다.
+  useEffect(() => {
+    if (!comparable || ready || !diffReq.data || diffReq.error != null || !from || !to) return;
+    reportDbView({ game, section: "history", event: "detail", id: `${from}..${to}` });
+  }, [game, comparable, ready, diffReq.data, diffReq.error, from, to]);
+
   // 패시브 항목 아이콘·호버 툴팁을 위해 정적 트리 레이아웃과 스프라이트 아틀라스를 워커 0으로 로드한다.
   const treeReq = useDbTree(game, index?.treeVersion ?? undefined, true);
   const atlasReq = useDbResource<TreeAssetManifest>(
@@ -304,6 +325,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
   const catFilter = params.get("cat") ?? "";
   const [query, setQuery] = useState("");
   const [expandAllDiff, setExpandAllDiff] = useState(false);
+  const [snapshotsOpen, setSnapshotsOpen] = useState(false);
   const needle = query.trim().toLowerCase();
 
   const catCounts = useMemo(() => {
@@ -548,27 +570,68 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
         <p role="status">{t("버전 기록 로딩 중…", "Loading version history…")}</p>
       ) : (
         <>
-          <section className="db-history-block">
-            <h2>
-              {snapshots.length === 1 ? t("기준 스냅샷", "Baseline snapshot") : t("저장된 스냅샷", "Recorded snapshots")}{" "}
-              <small>{snapshots.length}</small>
-            </h2>
+          <section className="db-history-block db-snapshots-block">
             {!snapshots.length ? (
-              <p>{t("아직 기록된 스냅샷이 없습니다.", "No snapshots have been recorded yet.")}</p>
+              <>
+                <h2>
+                  {t("저장된 스냅샷", "Recorded snapshots")} <small>0</small>
+                </h2>
+                <p>{t("아직 기록된 스냅샷이 없습니다.", "No snapshots have been recorded yet.")}</p>
+              </>
             ) : (
-              <div className="db-timeline">
-                {snapshots.map((s) => (
-                  <SnapshotCard key={s.snapshotId} s={s} />
-                ))}
-              </div>
-            )}
-            {snapshots.length === 1 && (
-              <p>
-                {t(
-                  "첫 버전이 기록되었습니다. 두 번째 스냅샷부터 실제 패치 변경 사항을 비교할 수 있습니다.",
-                  "The baseline is recorded. Patch comparisons become available with the second snapshot.",
+              <>
+                <button
+                  type="button"
+                  className={`db-snapshots-summary-bar${snapshotsOpen ? " is-open" : ""}`}
+                  aria-expanded={snapshotsOpen}
+                  onClick={() => setSnapshotsOpen((v) => !v)}
+                >
+                  <div className="db-snapshots-summary-main">
+                    <span className="db-snapshots-summary-title">
+                      {snapshots.length === 1 ? t("기준 스냅샷", "Baseline snapshot") : t("저장된 스냅샷", "Recorded snapshots")}
+                      <small>{snapshots.length}</small>
+                    </span>
+                    <strong className="db-snapshots-latest">
+                      {t("최신", "Latest")}: {snapshots[0].label}
+                    </strong>
+                    <span className="db-snapshots-date">{stamp(snapshots[0].capturedAt, isKo)}</span>
+                    <span className="db-snapshots-pills" aria-hidden="true">
+                      {snapshots.map((s) => (
+                        <span key={s.snapshotId} className="db-snapshots-pill">
+                          {s.treeVersion.replaceAll("_", ".")}
+                        </span>
+                      ))}
+                    </span>
+                  </div>
+                  <div className="db-snapshots-summary-right">
+                    <span className="db-snapshots-counts">
+                      {t("장비", "Items")} {snapshots[0].counts.items.toLocaleString()} · {t("젬", "Gems")}{" "}
+                      {snapshots[0].counts.gems.toLocaleString()} · {t("패시브", "Passives")}{" "}
+                      {snapshots[0].counts.passives.toLocaleString()} · {t("룬·주얼", "Socketables")}{" "}
+                      {snapshots[0].counts.socketables.toLocaleString()}
+                    </span>
+                    <span className="db-snapshots-toggle-label">
+                      {snapshotsOpen ? t("접기", "Collapse") : t("자세히", "Expand")}
+                      {snapshotsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                    </span>
+                  </div>
+                </button>
+                {snapshotsOpen && (
+                  <div className="db-timeline">
+                    {snapshots.map((s) => (
+                      <SnapshotCard key={s.snapshotId} s={s} />
+                    ))}
+                  </div>
                 )}
-              </p>
+                {snapshots.length === 1 && (
+                  <p>
+                    {t(
+                      "첫 버전이 기록되었습니다. 두 번째 스냅샷부터 실제 패치 변경 사항을 비교할 수 있습니다.",
+                      "The baseline is recorded. Patch comparisons become available with the second snapshot.",
+                    )}
+                  </p>
+                )}
+              </>
             )}
           </section>
 

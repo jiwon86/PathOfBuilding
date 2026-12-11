@@ -1154,6 +1154,49 @@
   font-weight: 500;
 }
 
+/* 상세 변경 이력에서 문구가 같고 수치만 바뀐 경우 바뀐 수치만 인라인 빗금(~~구~~→신) 표기 */
+.db-inline-num-line {
+  color: #ded7c9;
+  white-space: pre-line;
+  word-break: keep-all;
+}
+
+.db-inline-num-diff {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  margin: 0 2px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.055);
+  font-variant-numeric: tabular-nums;
+}
+
+.db-inline-num-diff del {
+  color: #f08d89;
+  text-decoration: line-through;
+  text-decoration-color: rgba(248, 113, 113, 0.92);
+  text-decoration-thickness: 1.5px;
+  opacity: 0.92;
+}
+
+.db-inline-num-diff ins {
+  font-weight: 700;
+  color: #f5d284;
+}
+
+.db-change-item.dir-buff .db-inline-num-diff ins {
+  color: #7ee8a8;
+}
+
+.db-change-item.dir-nerf .db-inline-num-diff ins {
+  color: #ff9c79;
+}
+
+.db-change-item.dir-adjusted .db-inline-num-diff ins {
+  color: #f5d284;
+}
+
 .db-change-delta {
   padding: 0 5px;
   border-radius: 3px;
@@ -1203,6 +1246,107 @@
 .db-history-block h2 small {
   color: var(--db-dim);
   font-weight: 500;
+}
+
+.db-snapshots-block {
+  margin-bottom: 16px;
+}
+
+.db-snapshots-summary-bar {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 10px 14px;
+  border-radius: 7px;
+  border: 1px solid rgba(168, 140, 92, 0.34);
+  background: linear-gradient(180deg, #1b1c23 0%, #131419 100%);
+  color: #e6dfd2;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.db-snapshots-summary-bar:hover,
+.db-snapshots-summary-bar.is-open {
+  border-color: rgba(208, 179, 126, 0.62);
+  background: linear-gradient(180deg, #21222b 0%, #15161c 100%);
+}
+
+.db-snapshots-summary-main,
+.db-snapshots-summary-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.db-snapshots-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #f2ead9;
+  white-space: nowrap;
+}
+
+.db-snapshots-summary-title small {
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: rgba(200, 165, 103, 0.16);
+  color: var(--db-gold-bright);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.db-snapshots-latest {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--db-gold-bright);
+  white-space: nowrap;
+}
+
+.db-snapshots-date {
+  font-size: 11.5px;
+  color: var(--db-dim);
+  white-space: nowrap;
+}
+
+.db-snapshots-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.db-snapshots-pill {
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(132, 112, 78, 0.28);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cdc5b7;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.db-snapshots-counts {
+  font-size: 11.5px;
+  color: var(--db-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.db-snapshots-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--db-gold);
+  white-space: nowrap;
 }
 
 .db-timeline,
@@ -1817,6 +1961,15 @@
 
   .db-history-page {
     padding: 14px 12px 28px;
+  }
+
+  .db-snapshots-summary-bar {
+    padding: 9px 11px;
+    gap: 6px;
+  }
+
+  .db-snapshots-counts {
+    display: none;
   }
 
   .db-timeline {

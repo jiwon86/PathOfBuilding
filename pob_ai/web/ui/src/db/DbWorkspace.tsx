@@ -12,6 +12,7 @@ import { indexPath, readIndex, useDbResource } from "./data";
 import { DbCatalogue, sectionTitles } from "./DbCatalogue";
 import { DbHistoryView } from "./DbHistoryView";
 import { ResourceError } from "./DbNotice";
+import { clearActiveDbDetail, reportDbView } from "./metrics";
 import { dbCategories, dbPath, parseDbRoute } from "./route";
 import "./db.css";
 
@@ -37,6 +38,14 @@ export default function DbWorkspace({ address, defaultGame, navigate, onExit, ha
     void ensurePack(game);
     if (game === "poe2") ensureKeywords(game);
   }, [game, route.invalid, ensurePack, ensureKeywords]);
+  // 유효한 DB 탭(게임·분류) 진입 시 1회 보고한다. 검색·필터·정렬·페이지·언어 변경은 재보고하지 않는다.
+  useEffect(() => {
+    if (route.invalid) return;
+    reportDbView({ game, section: category, event: "list" });
+  }, [game, category, route.invalid]);
+  useEffect(() => {
+    if (!id) clearActiveDbDetail();
+  }, [id]);
   useEffect(() => { closeAll(); }, [game, category, id, closeAll]);
 
   return <main className={"db-workspace" + (id && !route.invalid ? " has-selection" : "")} aria-label="POB AGENT DB">

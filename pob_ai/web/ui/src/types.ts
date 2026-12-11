@@ -1071,6 +1071,71 @@ export interface AdminFeatureUsage {
   count7d: number;
 }
 
+export interface AdminDbSectionUsage {
+  section: "items" | "gems" | "passives" | "socketables" | "history";
+  views24h: number;
+  list24h: number;
+  detail24h: number;
+  uv24h: number;
+  views7d: number;
+  poe1Views24h: number;
+  poe2Views24h: number;
+}
+
+export interface AdminDbTrafficPoint {
+  hour?: string;
+  date?: string;
+  views: number;
+  uv: number;
+  list: number;
+  detail: number;
+  fetches: number;
+}
+
+export interface AdminDbTopItem {
+  game: GameId;
+  section: "items" | "gems" | "passives" | "socketables";
+  id: string;
+  name: string;
+  nameKo?: string | null;
+  views24h: number;
+  views7d: number;
+}
+
+export interface AdminDbFetchSummary {
+  resource: "index" | "items" | "gems" | "socketables" | "history" | "diff";
+  count24h: number;
+  notModified24h: number;
+  count7d: number;
+  poe1Count24h: number;
+  poe2Count24h: number;
+}
+
+export interface AdminDbUsage {
+  firstObservedAt: string | null;
+  summary: {
+    todayViews: number;
+    todayUv: number;
+    views24h: number;
+    uv24h: number;
+    list24h: number;
+    detail24h: number;
+    views7d: number;
+    uv7d: number;
+    poe1Views24h: number;
+    poe2Views24h: number;
+    fetches24h: number;
+    fetches304_24h: number;
+    fetches7d: number;
+    beaconMissPct24h: number;
+  };
+  sections: AdminDbSectionUsage[];
+  hourly: AdminDbTrafficPoint[];
+  daily: AdminDbTrafficPoint[];
+  topItems: AdminDbTopItem[];
+  fetches: AdminDbFetchSummary[];
+}
+
 export interface AdminOverview {
   realtime: {
     activeVisitors5m: number;
@@ -1118,6 +1183,7 @@ export interface AdminOverview {
   hourly: AdminTrafficPoint[];
   daily: AdminTrafficPoint[];
   features: AdminFeatureUsage[];
+  dbUsage?: AdminDbUsage;
   feedbackCounts: {
     total: number;
     open: number;

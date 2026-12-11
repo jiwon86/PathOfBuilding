@@ -1,6 +1,7 @@
-import { Fragment } from "react";
+import { Fragment, useEffect } from "react";
 import { EntryHistory, formatVariantLabel } from "./DbChanges";
 import { ResourceError } from "./DbNotice";
+import { reportDbView } from "./metrics";
 import { useI18n } from "../i18n";
 import { PoeGemTooltip, PoeItemTooltip, PoePassiveTooltip, PoeRuneTooltip } from "../components/PoeTooltip";
 import { passivePrerequisites } from "../passiveNodeUnlock";
@@ -45,6 +46,17 @@ interface Props {
 export function DbInspector({ game, category, id, pinned, params, index, tree, assets, assetError, retryAssets, bridge, setOption }: Props) {
   const { t, isKo } = useI18n();
   const request = useDbDetail(game, category, id);
+  const passiveNode = category === "passives" && tree ? tree.nodes.find(n => tree.treeVersion + ":" + n.id === id) : undefined;
+  const loadedForReport =
+    pinned &&
+    (category === "passives"
+      ? Boolean(passiveNode)
+      : request.error == null && Boolean(request.data));
+  // 고정 상세 화면이 오류 없이 로드 완료된 경우에만 1회 보고한다(호버·미로딩·404 제외).
+  useEffect(() => {
+    if (!loadedForReport) return;
+    reportDbView({ game, section: category, event: "detail", id });
+  }, [loadedForReport, game, category, id]);
   const opts = pinned ? params : new URLSearchParams();
   const player = bridge.state?.game === game ? requirementContext(bridge.state) : undefined;
   const pick = (
@@ -63,7 +75,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     <p className="db-muted">{t("목록에서 선택하면 빌드와 연결할 수 있습니다.", "Select this entry to use it with a build.")}</p>;
   if (category === "passives") {
     if (!tree) return null;
-    const node = tree.nodes.find(n => tree.treeVersion + ":" + n.id === id);
+    const node = passiveNode;
     if (!node) return <p className="db-notice" role="alert">{t("이 트리 버전에서 노드를 찾을 수 없습니다.", "Node not found in this tree version.")}</p>;
     const allocated = bridge.state?.game === game && bridge.state.summary.treeVersion === tree.treeVersion ? new Set(bridge.state.tree.allocatedIds) : null;
     const prerequisites = passivePrerequisites(node);

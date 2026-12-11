@@ -354,3 +354,223 @@ def test_usage_metrics_passes_the_translation_queue_mark(tmp_path: Path) -> None
     summary = store.overview()["summary"]
     assert summary["busy503_24h"] == 2
     assert summary["translateBusy503_24h"] == 1
+
+
+def test_db_views_and_fetches_aggregation_top_items_and_beacon_miss(
+    tmp_path: Path,
+) -> None:
+    store = AnalyticsStore(tmp_path)
+    now = MIDNIGHT + 3600
+
+    # 빈 상태: firstObservedAt None, 모든 지표 0, 고정 섹션 5개·자원 6개
+    empty_db = store.overview(now)["dbUsage"]
+    assert empty_db["firstObservedAt"] is None
+    assert [s["section"] for s in empty_db["sections"]] == [
+        "items",
+        "gems",
+        "passives",
+        "socketables",
+        "history",
+    ]
+    assert [f["resource"] for f in empty_db["fetches"]] == [
+        "index",
+        "items",
+        "gems",
+        "socketables",
+        "history",
+        "diff",
+    ]
+    assert len(empty_db["hourly"]) == 24 and len(empty_db["daily"]) == 14
+    assert empty_db["topItems"] == []
+
+    # 7일 이내(24h 밖) + 24h 이내 + 자정 넘긴 동일 peer 방문자-일 UV 확인
+    store.record_db_view(
+        peer="alice",
+        mobile=False,
+        game="poe2",
+        section="gems",
+        event="detail",
+        item_id="arc",
+        now=now - 3 * DAY,
+    )
+    store.record_db_view(
+        peer="alice",
+        mobile=True,
+        game="poe2",
+        section="gems",
+        event="list",
+        now=MIDNIGHT - 60,
+    )
+    store.record_db_view(
+        peer="alice",
+        mobile=True,
+        game="poe2",
+        section="gems",
+        event="detail",
+        item_id="arc",
+        now=now - 30,
+    )
+    store.record_db_view(
+        peer="bob",
+        mobile=False,
+        game="poe1",
+        section="items",
+        event="detail",
+        item_id="mageblood",
+        now=now - 20,
+    )
+    # 패치 비교 detail은 topItems에서 제외되고 history detail로만 집계된다.
+    store.record_db_view(
+        peer="bob",
+        mobile=False,
+        game="poe2",
+        section="history",
+        event="detail",
+        item_id="poe2-0.15.0-0_4..poe2-0.24.0-0_5",
+        now=now - 10,
+    )
+
+    # 서버 관측: alice는 비컨 있음, carol은 비컨 없음 → beaconMissPct24h == 50.0%
+    store.record_db_fetch(
+        peer="alice", game="poe2", resource="index", status=200, now=now - 25
+    )
+    store.record_db_fetch(
+        peer="alice", game="poe2", resource="gems", status=304, now=now - 15
+    )
+    store.record_db_fetch(
+        peer="carol", game="poe2", resource="index", status=200, now=now - 5
+    )
+    # 404 등 200·304 외 상태는 무시한다.
+    store.record_db_fetch(
+        peer="carol", game="poe2", resource="gems", status=404, now=now - 1
+    )
+
+    labels = {
+        ("poe2", "gems", "arc"): ("Arc", "연쇄 번개"),
+        ("poe1", "items", "mageblood"): ("Mageblood", "마법사의 피"),
+    }
+    db_usage = AnalyticsStore(tmp_path).overview(
+        now,
+        db_label_resolver=lambda g, s, i: labels.get((g, s, i)),
+    )["dbUsage"]
+
+    assert db_usage["firstObservedAt"] is not None
+    assert db_usage["summary"] == {
+        "todayViews": 3,
+        "todayUv": 2,
+        "views24h": 4,
+        "uv24h": 3,  # alice(전날) + alice(오늘) + bob(오늘)
+        "list24h": 1,
+        "detail24h": 3,
+        "views7d": 5,
+        "uv7d": 4,
+        "poe1Views24h": 1,
+        "poe2Views24h": 3,
+        "fetches24h": 3,
+        "fetches304_24h": 1,
+        "fetches7d": 3,
+        "beaconMissPct24h": 50.0,
+    }
+    gems_sec = next(s for s in db_usage["sections"] if s["section"] == "gems")
+    assert gems_sec == {
+        "section": "gems",
+        "views24h": 2,
+        "list24h": 1,
+        "detail24h": 1,
+        "uv24h": 2,
+        "views7d": 3,
+        "poe1Views24h": 0,
+        "poe2Views24h": 2,
+    }
+    assert db_usage["topItems"] == [
+        {
+            "game": "poe2",
+            "section": "gems",
+            "id": "arc",
+            "name": "Arc",
+            "nameKo": "연쇄 번개",
+            "views24h": 1,
+            "views7d": 2,
+        },
+        {
+            "game": "poe1",
+            "section": "items",
+            "id": "mageblood",
+            "name": "Mageblood",
+            "nameKo": "마법사의 피",
+            "views24h": 1,
+            "views7d": 1,
+        },
+    ]
+    index_fetch = next(f for f in db_usage["fetches"] if f["resource"] == "index")
+    assert index_fetch["count24h"] == 2 and index_fetch["notModified24h"] == 0
+    gems_fetch = next(f for f in db_usage["fetches"] if f["resource"] == "gems")
+    assert gems_fetch["count24h"] == 1 and gems_fetch["notModified24h"] == 1
+
+
+def test_db_usage_validation_privacy_and_fourteen_day_pruning(tmp_path: Path) -> None:
+    store = AnalyticsStore(tmp_path)
+    peer = "198.51.100.77"
+    with pytest.raises(ValueError, match="game"):
+        store.record_db_view(
+            peer=peer,
+            mobile=False,
+            game="poe3",
+            section="items",
+            event="list",
+            now=MIDNIGHT,
+        )
+    with pytest.raises(ValueError, match="section"):
+        store.record_db_view(
+            peer=peer,
+            mobile=False,
+            game="poe2",
+            section="other",
+            event="list",
+            now=MIDNIGHT,
+        )
+    with pytest.raises(ValueError, match="item_id"):
+        store.record_db_view(
+            peer=peer,
+            mobile=False,
+            game="poe2",
+            section="gems",
+            event="list",
+            item_id="arc",
+            now=MIDNIGHT,
+        )
+    with pytest.raises(ValueError, match="item_id"):
+        store.record_db_view(
+            peer=peer,
+            mobile=False,
+            game="poe2",
+            section="gems",
+            event="detail",
+            item_id="arc\nsecret",
+            now=MIDNIGHT,
+        )
+    with pytest.raises(ValueError, match="resource"):
+        store.record_db_fetch(
+            peer=peer, game="poe2", resource="secret", status=200, now=MIDNIGHT
+        )
+
+    store.record_db_view(
+        peer=peer,
+        mobile=False,
+        game="poe2",
+        section="gems",
+        event="detail",
+        item_id="arc",
+        now=MIDNIGHT,
+    )
+    store.record_db_fetch(
+        peer=peer, game="poe2", resource="index", status=200, now=MIDNIGHT
+    )
+    for file in tmp_path.glob("analytics.sqlite3*"):
+        assert peer.encode() not in file.read_bytes()
+
+    # 14일 회전 후 db_views와 db_fetches 모두 삭제된다.
+    store.overview(MIDNIGHT + 15 * DAY)
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM db_views").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM db_fetches").fetchone() == (0,)

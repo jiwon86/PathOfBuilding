@@ -13,6 +13,7 @@ import re
 import sqlite3
 import threading
 from typing import Any, Literal
+import zlib
 
 from pob_ai.games import GameId
 
@@ -71,7 +72,7 @@ def read_verified_gzip(path: Path, meta: Any, *, what: str) -> tuple[bytes, byte
     try:
         compressed = path.read_bytes()
         raw = gzip.decompress(compressed)
-    except (OSError, EOFError, ValueError) as exc:
+    except (OSError, EOFError, ValueError, zlib.error) as exc:
         raise DbUnavailableError(f"{what} 파일을 읽지 못했습니다: {path.name}") from exc
     if len(raw) > _MAX_BUNDLE_BYTES:
         raise DbUnavailableError(f"{what} 파일 크기 제한을 초과했습니다: {path.name}")
@@ -115,6 +116,9 @@ class DbStore:
         self._lock = threading.RLock()
         self._manifests: dict[GameId, dict[str, Any]] = {}
         self._index_blobs: dict[GameId, EncodedDbBlob] = {}
+        self._index_row_cache: dict[
+            GameId, tuple[str, dict[tuple[str, str], dict[str, Any]]]
+        ] = {}
         # 상세 JSON을 ID별 UTF-8 직렬화 바이트 사전으로 보관해 Python 객체 메모리 점유를 최소화한다.
         # details.sqlite가 없는 구버전 번들에서만 쓴다.
         self._detail_tables: dict[tuple[GameId, DbCategory], dict[str, bytes]] = {}
@@ -122,6 +126,9 @@ class DbStore:
             tuple[GameId, DbCategory, str], EncodedDbBlob
         ] = OrderedDict()
         self._tree_layout_blobs: dict[GameId, tuple[str, EncodedDbBlob]] = {}
+        self._view_passive_nodes: dict[
+            GameId, tuple[str, str, dict[str, str | None]]
+        ] = {}
         # 같은 파일을 동시에 처음 읽는 요청이 각자 파싱하지 않도록 키마다 한 번만 읽는다.
         self._load_locks: dict[tuple[str, ...], threading.Lock] = {}
         self._details_dbs: dict[
@@ -440,16 +447,159 @@ class DbStore:
         return content
 
     def _index_rows(self, game: GameId) -> dict[tuple[str, str], dict[str, Any]]:
+        blob = self.get_index_blob(game)
+        with self._lock:
+            cached = self._index_row_cache.get(game)
+            if cached is not None and cached[0] == blob.etag:
+                return cached[1]
+        with self._key_lock("indexRows", game):
+            with self._lock:
+                cached = self._index_row_cache.get(game)
+                if cached is not None and cached[0] == blob.etag:
+                    return cached[1]
+            try:
+                index = json.loads(blob.raw)
+            except (ValueError, RecursionError) as exc:
+                raise DbUnavailableError(
+                    f"{game} DB 인덱스를 파싱하지 못했습니다"
+                ) from exc
+            if not isinstance(index, dict) or index.get("game") != game:
+                raise DbUnavailableError(f"{game} DB 인덱스 형식이 올바르지 않습니다")
+            rows = {}
+            for category in _VALID_CATEGORIES:
+                entries = index.get(category, [])
+                if not isinstance(entries, list):
+                    raise DbUnavailableError(
+                        f"{game} {category} DB 인덱스 형식이 올바르지 않습니다"
+                    )
+                for row in entries:
+                    if isinstance(row, dict) and isinstance(row.get("id"), str):
+                        rows[(category, row["id"])] = row
+            with self._lock:
+                self._index_row_cache[game] = (blob.etag, rows)
+            return rows
+
+    def _passive_view_nodes(
+        self, game: GameId
+    ) -> tuple[str, dict[str, str | None]] | None:
+        layout = self.get_tree_layout_blob(game)
+        if layout is None:
+            return None
+        tree_version, blob = layout
+        with self._lock:
+            cached = self._view_passive_nodes.get(game)
+            if cached is not None and cached[:2] == (tree_version, blob.etag):
+                return tree_version, cached[2]
+        with self._key_lock("viewPassiveNodes", game):
+            with self._lock:
+                cached = self._view_passive_nodes.get(game)
+                if cached is not None and cached[:2] == (tree_version, blob.etag):
+                    return tree_version, cached[2]
+            try:
+                data = json.loads(blob.raw)
+            except (ValueError, RecursionError):
+                return None
+            if (
+                not isinstance(data, dict)
+                or data.get("game") != game
+                or data.get("treeVersion") != tree_version
+                or not isinstance(data.get("nodes"), list)
+            ):
+                return None
+            # DB 상세 주소는 표시에 쓰이는 variantId 대신 트리 노드의 id를 쓴다.
+            nodes = {}
+            for node in data["nodes"]:
+                if not isinstance(node, dict) or type(node.get("id")) is not int:
+                    continue
+                name = node.get("name")
+                nodes[str(node["id"])] = (
+                    name if isinstance(name, str) and name else None
+                )
+            with self._lock:
+                self._view_passive_nodes[game] = (tree_version, blob.etag, nodes)
+            return tree_version, nodes
+
+    def _passive_view_target(
+        self, game: GameId, item_id: str
+    ) -> tuple[dict[str, str | None], str] | None:
+        version, separator, node_id = item_id.partition(":")
+        if not separator:
+            node_id = version
+        if not re.fullmatch(r"[0-9]+", node_id):
+            return None
+        layout = self._passive_view_nodes(game)
+        if layout is None:
+            return None
+        tree_version, nodes = layout
+        if separator and tree_version != version:
+            return None
+        return nodes, node_id
+
+    def validate_view_target(self, game: GameId, section: str, item_id: str) -> bool:
+        """현재 정적 DB 번들에 있는 공개 조회 대상만 인정한다."""
+        if game not in ("poe1", "poe2") or not isinstance(item_id, str):
+            return False
         try:
-            index = json.loads(self.get_index_blob(game).raw)
-        except (ValueError, RecursionError) as exc:
-            raise DbUnavailableError(f"{game} DB 인덱스를 파싱하지 못했습니다") from exc
-        return {
-            (category, row["id"]): row
-            for category in _VALID_CATEGORIES
-            for row in index.get(category) or []
-            if isinstance(row, dict) and isinstance(row.get("id"), str)
-        }
+            if section in _VALID_CATEGORIES:
+                return bool(VALID_DB_ID.fullmatch(item_id)) and (
+                    section,
+                    item_id,
+                ) in self._index_rows(game)
+            if section == "passives":
+                target = self._passive_view_target(game, item_id)
+                return target is not None and target[1] in target[0]
+            if section == "history":
+                pair = item_id.split("..")
+                if (
+                    len(pair) != 2
+                    or pair[0] == pair[1]
+                    or not all(VALID_DB_ID.fullmatch(part) for part in pair)
+                ):
+                    return False
+                snapshots = {
+                    snapshot_id
+                    for meta in self.snapshot_metas(game)
+                    if isinstance(snapshot_id := meta.get("snapshotId"), str)
+                }
+                return snapshots.issuperset(pair)
+        except DbUnavailableError:
+            return False
+        return False
+
+    def resolve_view_label(
+        self, game: GameId, section: str, item_id: str
+    ) -> tuple[str, str | None] | None:
+        """인기 조회에 표시할 이름은 현재 공개 DB 번들에서 읽는다."""
+        if game not in ("poe1", "poe2") or not isinstance(item_id, str):
+            return None
+        try:
+            if section in _VALID_CATEGORIES and VALID_DB_ID.fullmatch(item_id):
+                row = self._index_rows(game).get((section, item_id))
+                if (
+                    row is not None
+                    and isinstance(name := row.get("name"), str)
+                    and name
+                ):
+                    name_ko = row.get("nameKo")
+                    return name, name_ko if isinstance(
+                        name_ko, str
+                    ) and name_ko else None
+            if section == "passives":
+                target = self._passive_view_target(game, item_id)
+                if target is not None and (name := target[0].get(target[1])):
+                    try:
+                        name_ko = (
+                            self._diff_names_ko(game).get("passives", {}).get(name)
+                        )
+                    except DbUnavailableError:
+                        # 이전 번들에는 선택적 패시브 번역 표가 없을 수 있다.
+                        name_ko = None
+                    return name, name_ko if isinstance(
+                        name_ko, str
+                    ) and name_ko else None
+        except DbUnavailableError:
+            return None
+        return None
 
     def _diff_names_ko(self, game: GameId) -> dict[str, dict[str, str]]:
         """인덱스 행이 없는 비교 항목(패시브, 사라진 항목)의 한국어 이름표(diff-names-ko.json.gz).

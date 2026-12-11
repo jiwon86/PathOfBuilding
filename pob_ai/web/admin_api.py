@@ -16,7 +16,7 @@ import subprocess
 import sys
 from threading import Lock
 import time
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING
 
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
@@ -28,10 +28,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from pob_ai.engine import default_poe2_repo_root
 from .admin_analytics import AnalyticsStore
 from .feedback import FeedbackStore
-from .http_policy import ClientLimits, read_json_body
+from .http_policy import ClientLimits, read_json_body, same_origin
 from .jobs import RecommendJobManager
 from .sessions import WebSessionManager, has_poe2_checkout
 from .sqlite_wal import enable_wal
+
+if TYPE_CHECKING:
+    from .db_store import DbStore
 
 
 _COOKIE = "pob_admin_session"
@@ -141,23 +144,6 @@ def _poe2_revision() -> str | None:
     return None
 
 
-def _same_origin(request: Request, scheme: str) -> bool:
-    if request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}:
-        return False
-    origin = request.headers.get("origin")
-    if origin is None:
-        return True
-    try:
-        parsed = urlsplit(origin)
-        return (
-            parsed.scheme == scheme
-            and parsed.netloc.lower() == request.url.netloc.lower()
-            and not (parsed.path or parsed.query or parsed.fragment or parsed.username)
-        )
-    except ValueError:
-        return False
-
-
 class AdminApi:
     def __init__(
         self,
@@ -171,6 +157,7 @@ class AdminApi:
         limits: ClientLimits,
         token: str,
         public: bool,
+        db_store: DbStore | None = None,
     ):
         self.app = app
         self.token = token.encode() if token.strip() else b""
@@ -178,6 +165,7 @@ class AdminApi:
         self.analytics, self.inbox = analytics, inbox
         self.sessions, self.jobs = sessions, jobs
         self.limits, self.public = limits, public
+        self.db_store = db_store
         self.started = time.monotonic()
         self.revision = _poe2_revision() if self.token else None
         self.router = Router(
@@ -228,7 +216,7 @@ class AdminApi:
         if not self.token:
             return JSONResponse({"error": "Not found"}, status_code=404)
         scheme = "https" if self.public else self.limits.scheme(request)
-        if request.method not in {"GET", "HEAD"} and not _same_origin(request, scheme):
+        if request.method not in {"GET", "HEAD"} and not same_origin(request, scheme):
             return JSONResponse(
                 {"error": "요청 출처를 확인할 수 없습니다"}, status_code=403
             )
@@ -290,7 +278,11 @@ class AdminApi:
 
     async def overview(self, request: Request) -> Response:
         def read() -> dict:
-            metrics = self.analytics.overview()
+            metrics = self.analytics.overview(
+                db_label_resolver=self.db_store.resolve_view_label
+                if self.db_store is not None
+                else None,
+            )
             realtime = {
                 "activeVisitors5m": metrics.pop("activeVisitors5m"),
                 **self.sessions.runtime_counts(),

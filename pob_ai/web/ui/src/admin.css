@@ -598,6 +598,223 @@
   gap: 8px;
 }
 
+/* ── DB 조회 현황 전용 패널 스타일 ──────────────────────────────────────── */
+.admin-db-since {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.admin-db-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 10px;
+}
+
+.admin-db-kpi {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(200, 165, 103, 0.16);
+  background: rgba(11, 10, 16, 0.62);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.admin-db-kpi > span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.admin-db-kpi > strong {
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.admin-db-kpi > strong small {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.admin-db-kpi > small {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.admin-subpanel {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(200, 165, 103, 0.14);
+  background: rgba(11, 10, 16, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.admin-subpanel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.admin-subpanel-head h4 {
+  margin: 0;
+  font-size: 13px;
+  color: #f0e6d2;
+}
+
+.admin-subpanel-note {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.swatch.is-db-total {
+  background: rgba(56, 189, 248, 0.65);
+}
+
+.swatch.is-db-detail {
+  background: #4ade80;
+}
+
+.admin-feature-fill.is-db {
+  background: linear-gradient(90deg, #38bdf8, #4ade80);
+}
+
+.admin-db-sec-sub {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-db-top-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.admin-db-top-list li {
+  display: grid;
+  grid-template-columns: 22px auto auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(200, 165, 103, 0.1);
+  font-size: 12px;
+}
+
+.admin-db-top-list .rank {
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--gold);
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-db-top-list .pill {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.admin-db-top-list .pill.game-poe2 {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+.admin-db-top-list .pill.game-poe1 {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+}
+
+.admin-db-top-list .pill.sec {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-muted);
+}
+
+.admin-db-top-list .name {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.admin-db-top-list .name strong {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-db-top-list .name small {
+  color: var(--text-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-db-top-list .cnt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.admin-db-top-list .cnt b {
+  color: #7ee8a8;
+}
+
+.admin-db-top-list .cnt small {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.admin-db-fetch-table {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.admin-db-fetch-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) 54px 54px 54px 72px;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.admin-db-fetch-row.is-head {
+  background: transparent;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-bottom: 1px solid rgba(200, 165, 103, 0.14);
+  border-radius: 0;
+}
+
+.admin-db-fetch-row > :not(:first-child) {
+  text-align: right;
+}
+
 @media (max-width: 860px) {
   .admin-main {
     padding: 10px;
@@ -608,7 +825,12 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .admin-kpi-grid {
+  .admin-kpi-grid,
+  .admin-db-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .admin-db-top-list .name small {
+    display: none;
   }
 }

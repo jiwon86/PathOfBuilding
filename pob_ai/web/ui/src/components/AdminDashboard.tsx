@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Copy,
   Cpu,
+  Database,
   Eye,
   Loader2,
   Lock,
@@ -25,6 +26,7 @@ import { BRAND_NAME, BRAND_STAGE } from "../brand";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type {
   AdminAuthStatus,
+  AdminDbTrafficPoint,
   AdminFeedbackDetail,
   AdminFeedbackRow,
   AdminFeedbackStatus,
@@ -45,6 +47,23 @@ const FEATURE_LABELS: Record<string, string> = {
   sin_ask: "씬(Sin) 조언 질문",
   share_restore: "공유 링크 복원 (#pob=)",
   feedback: "버그 제보 · 건의 접수",
+};
+
+const DB_SECTION_LABELS: Record<string, string> = {
+  items: "장비",
+  gems: "스킬 젬",
+  passives: "패시브",
+  socketables: "룬·주얼",
+  history: "패치 이력",
+};
+
+const DB_FETCH_LABELS: Record<string, string> = {
+  index: "인덱스 (/index)",
+  items: "장비 상세 (/items)",
+  gems: "젬 상세 (/gems)",
+  socketables: "룬·주얼 상세 (/socketables)",
+  history: "패치 이력 (/history)",
+  diff: "버전 비교 (/diff)",
 };
 
 function fmtNum(v: number | null | undefined): string {
@@ -287,6 +306,146 @@ const TrafficSvgChart: React.FC<{
   );
 };
 
+// DB 조회 추이 전용 반응형 SVG 막대 차트 (전체 화면 조회 + 상세 열기 겹침 표시)
+const DbUsageSvgChart: React.FC<{
+  points: AdminDbTrafficPoint[];
+  mode: "hourly" | "daily";
+}> = ({ points, mode }) => {
+  const [activeIdx, setActiveIdx] = useState<number | null>(null);
+
+  if (!points.length) {
+    return <div className="admin-empty-box">아직 수집된 DB 조회 추이가 없습니다.</div>;
+  }
+
+  const maxVal = Math.max(1, ...points.map((p) => Math.max(p.views, p.detail)));
+  const W = 680;
+  const H = 184;
+  const padL = 36;
+  const padR = 12;
+  const padT = 16;
+  const padB = 30;
+  const innerW = W - padL - padR;
+  const innerH = H - padT - padB;
+  const step = innerW / points.length;
+  const barW = Math.max(4, Math.min(22, step * 0.64));
+
+  const labelFor = (p: AdminDbTrafficPoint) => {
+    const raw = mode === "hourly" ? p.hour ?? "" : p.date ?? "";
+    if (mode === "hourly") {
+      const m = raw.match(/(\d{2})(?::00(?::00)?Z?)?$/);
+      return m ? `${m[1]}h` : raw.slice(-5);
+    }
+    return raw.slice(5);
+  };
+
+  const selected = activeIdx !== null ? points[activeIdx] : points[points.length - 1];
+
+  return (
+    <div className="admin-chart-wrap">
+      {selected && (
+        <div className="admin-chart-readout">
+          <span className="admin-chart-ts">{selected.hour ?? selected.date}</span>
+          <span className="tone-info">조회 {fmtNum(selected.views)}</span>
+          <span className="tone-gold">UV {fmtNum(selected.uv)}</span>
+          <span className="tone-good">상세 {fmtNum(selected.detail)}</span>
+          <span className="tone-muted">목록 {fmtNum(selected.list)}</span>
+          <span className="tone-muted">서버 API {fmtNum(selected.fetches)}</span>
+        </div>
+      )}
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="admin-chart-svg"
+        role="img"
+        aria-label={mode === "hourly" ? "최근 24시간 DB 조회 차트" : "최근 14일 DB 조회 차트"}
+      >
+        {[0, 0.5, 1].map((ratio) => {
+          const y = padT + innerH * (1 - ratio);
+          const val = Math.round(maxVal * ratio);
+          return (
+            <g key={ratio}>
+              <line
+                x1={padL}
+                x2={W - padR}
+                y1={y}
+                y2={y}
+                stroke="rgba(200, 165, 103, 0.14)"
+                strokeDasharray={ratio === 0 ? undefined : "3 3"}
+              />
+              <text
+                x={padL - 6}
+                y={y + 4}
+                textAnchor="end"
+                fontSize="10"
+                fill="rgba(180, 174, 162, 0.72)"
+              >
+                {val}
+              </text>
+            </g>
+          );
+        })}
+        {points.map((pt, idx) => {
+          const cx = padL + idx * step + step / 2;
+          const totalH = Math.max(pt.views > 0 ? 2 : 0, (pt.views / maxVal) * innerH);
+          const detailH = Math.max(pt.detail > 0 ? 2 : 0, (pt.detail / maxVal) * innerH);
+          const isAct = activeIdx === idx;
+          const showTick = points.length <= 14 || idx % 3 === 0 || idx === points.length - 1;
+          return (
+            <g
+              key={`${pt.hour ?? pt.date}-${idx}`}
+              className="admin-chart-col"
+              onMouseEnter={() => setActiveIdx(idx)}
+              onClick={() => setActiveIdx(idx)}
+            >
+              <rect
+                x={cx - step / 2}
+                y={padT}
+                width={step}
+                height={innerH}
+                fill={isAct ? "rgba(200, 165, 103, 0.08)" : "transparent"}
+              />
+              <rect
+                x={cx - barW / 2}
+                y={padT + innerH - totalH}
+                width={barW}
+                height={totalH}
+                rx={2}
+                fill="rgba(56, 189, 248, 0.36)"
+              />
+              <rect
+                x={cx - barW / 2}
+                y={padT + innerH - detailH}
+                width={barW}
+                height={detailH}
+                rx={2}
+                fill="#4ade80"
+              />
+              {showTick && (
+                <text
+                  x={cx}
+                  y={H - 9}
+                  textAnchor="middle"
+                  fontSize="9.5"
+                  fill="rgba(180, 174, 162, 0.78)"
+                >
+                  {labelFor(pt)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+      <div className="admin-chart-legend">
+        <span>
+          <i className="swatch is-db-total" /> 전체 화면 조회 (목록+상세)
+        </span>
+        <span>
+          <i className="swatch is-db-detail" /> 상세 항목 열기
+        </span>
+      </div>
+    </div>
+  );
+};
+
 export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const [auth, setAuth] = useState<AdminAuthStatus | null>(null);
   const [tokenInput, setTokenInput] = useState("");
@@ -303,6 +462,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const [copiedCode, setCopiedCode] = useState(false);
 
   const [chartMode, setChartMode] = useState<"hourly" | "daily">("hourly");
+  const [dbChartMode, setDbChartMode] = useState<"hourly" | "daily">("hourly");
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loadingData, setLoadingData] = useState(false);
   const [dataErr, setDataErr] = useState<string | null>(null);
@@ -610,6 +770,23 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const has5xx = shown5xx != null && shown5xx > 0;
   const rateLimit429 = sm?.rateLimit429_24h;
   const busy503 = sm?.busy503_24h;
+  const db = overview?.dbUsage;
+  const dbGameTotal24h = (db?.summary.poe1Views24h ?? 0) + (db?.summary.poe2Views24h ?? 0);
+  const dbPoe2Pct = dbGameTotal24h ? Math.round(((db?.summary.poe2Views24h ?? 0) / dbGameTotal24h) * 100) : 0;
+  const dbPoe1Pct = dbGameTotal24h ? 100 - dbPoe2Pct : 0;
+  const db304Pct =
+    db && db.summary.fetches24h > 0
+      ? Math.round((db.summary.fetches304_24h / db.summary.fetches24h) * 100)
+      : 0;
+  const maxDbSection24h = Math.max(1, ...(db?.sections.map((s) => s.views24h) ?? [1]));
+  const dbFirstLabel = db?.firstObservedAt
+    ? new Date(db.firstObservedAt).toLocaleString("ko-KR", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : null;
 
   return (
     <div className="admin-shell">
@@ -852,7 +1029,196 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
           </div>
         </section>
 
-        {/* 4. 버그 제보 & 기능 건의 통합 관리 */}
+        {/* 4. DB 조회 현황 (브라우저 화면 조회 · 서버 API 관측 분리) */}
+        <section className="admin-panel admin-db-panel">
+          <div className="admin-panel-head">
+            <div className="admin-fb-title">
+              <Database size={15} color="var(--gold)" />
+              <h3>DB 조회 현황 (화면 조회 · 서버 API 분리)</h3>
+              <span className="admin-db-since">
+                {dbFirstLabel
+                  ? `수집 시작: ${dbFirstLabel} (이전 구간 미수집)`
+                  : "아직 수집된 DB 조회 내역이 없습니다"}
+              </span>
+            </div>
+            <div className="admin-seg">
+              <button
+                type="button"
+                className={dbChartMode === "hourly" ? "active" : ""}
+                onClick={() => setDbChartMode("hourly")}
+              >
+                24시간 (시간별)
+              </button>
+              <button
+                type="button"
+                className={dbChartMode === "daily" ? "active" : ""}
+                onClick={() => setDbChartMode("daily")}
+              >
+                14일 (일별)
+              </button>
+            </div>
+          </div>
+
+          <div className="admin-db-kpi-grid">
+            <div className="admin-db-kpi">
+              <span>오늘 DB 조회 (PV / UV)</span>
+              <strong>
+                {fmtNum(db?.summary.todayViews)} <small>/ {fmtNum(db?.summary.todayUv)}</small>
+              </strong>
+              <small>UTC 오늘 · 호버 제외 화면 진입</small>
+            </div>
+            <div className="admin-db-kpi">
+              <span>최근 24시간 화면 조회</span>
+              <strong>
+                {fmtNum(db?.summary.views24h)} <small>· UV {fmtNum(db?.summary.uv24h)}</small>
+              </strong>
+              <small>
+                목록 {fmtNum(db?.summary.list24h)} · 상세 {fmtNum(db?.summary.detail24h)} · 7일{" "}
+                {fmtNum(db?.summary.views7d)}
+              </small>
+            </div>
+            <div className="admin-db-kpi">
+              <span>DB 게임 비중 (24h)</span>
+              <strong>
+                PoE2 {dbPoe2Pct}% <small>· PoE1 {dbPoe1Pct}%</small>
+              </strong>
+              <div className="admin-ratio-bar">
+                <div className="bar-poe2" style={{ width: `${dbPoe2Pct}%` }} />
+              </div>
+            </div>
+            <div className="admin-db-kpi">
+              <span>서버 DB API 요청 (24h)</span>
+              <strong>
+                {fmtNum(db?.summary.fetches24h)} <small>· 304 캐시 {db304Pct}%</small>
+              </strong>
+              <small>
+                7일 {fmtNum(db?.summary.fetches7d)} · GET 방문자 중 비컨 미수신(참고){" "}
+                {db ? `${db.summary.beaconMissPct24h.toFixed(1)}%` : "-"}
+              </small>
+            </div>
+          </div>
+
+          <div className="admin-grid-2">
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>DB 조회 추이</h4>
+                <span className="admin-subpanel-note">
+                  브라우저 보고 기준 (패시브·캐시 이동 포함)
+                </span>
+              </div>
+              <DbUsageSvgChart
+                points={dbChartMode === "hourly" ? db?.hourly ?? [] : db?.daily ?? []}
+                mode={dbChartMode}
+              />
+            </div>
+
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>분류별 DB 조회 (24h / 7d)</h4>
+                <span className="admin-subpanel-note">목록 · 상세 · PoE2/PoE1</span>
+              </div>
+              <div className="admin-feature-list">
+                {(db?.sections ?? []).length === 0 ? (
+                  <div className="admin-empty-box">분류별 DB 집계 대기 중입니다.</div>
+                ) : (
+                  (db?.sections ?? []).map((sec) => {
+                    const pct = Math.round((sec.views24h / maxDbSection24h) * 100);
+                    return (
+                      <div key={sec.section} className="admin-feature-row">
+                        <div className="admin-feature-meta">
+                          <span>{DB_SECTION_LABELS[sec.section] ?? sec.section}</span>
+                          <strong>
+                            {fmtNum(sec.views24h)}{" "}
+                            <small>
+                              (목록 {fmtNum(sec.list24h)} · 상세 {fmtNum(sec.detail24h)}) / 7일{" "}
+                              {fmtNum(sec.views7d)}
+                            </small>
+                          </strong>
+                        </div>
+                        <div className="admin-feature-track">
+                          <div className="admin-feature-fill is-db" style={{ width: `${pct}%` }} />
+                        </div>
+                        <div className="admin-db-sec-sub">
+                          <span>UV {fmtNum(sec.uv24h)}</span>
+                          <span>
+                            PoE2 {fmtNum(sec.poe2Views24h)} · PoE1 {fmtNum(sec.poe1Views24h)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="admin-grid-2">
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>인기 DB 상세 항목 Top 10 (최근 7일)</h4>
+                <span className="admin-subpanel-note">정적 번들 검증 ID만 집계</span>
+              </div>
+              {(db?.topItems ?? []).length === 0 ? (
+                <div className="admin-empty-box">아직 집계된 인기 상세 항목이 없습니다.</div>
+              ) : (
+                <ol className="admin-db-top-list">
+                  {(db?.topItems ?? []).map((item, idx) => (
+                    <li key={`${item.game}:${item.section}:${item.id}`}>
+                      <span className="rank">{idx + 1}</span>
+                      <span className={`pill game-${item.game}`}>
+                        {item.game === "poe2" ? "PoE2" : "PoE1"}
+                      </span>
+                      <span className="pill sec">
+                        {DB_SECTION_LABELS[item.section] ?? item.section}
+                      </span>
+                      <span className="name">
+                        <strong>{item.nameKo || item.name}</strong>
+                        {item.nameKo && item.nameKo !== item.name && <small>{item.name}</small>}
+                      </span>
+                      <span className="cnt">
+                        <b>{fmtNum(item.views7d)}</b>
+                        <small>24h {fmtNum(item.views24h)}</small>
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>서버 DB API 관측 (GET 200·304)</h4>
+                <span className="admin-subpanel-note">브라우저 5분 캐시 히트 제외</span>
+              </div>
+              {(db?.fetches ?? []).length === 0 ? (
+                <div className="admin-empty-box">아직 서버 DB API 요청이 없습니다.</div>
+              ) : (
+                <div className="admin-db-fetch-table">
+                  <div className="admin-db-fetch-row is-head">
+                    <span>자원</span>
+                    <span>24h</span>
+                    <span>304</span>
+                    <span>7일</span>
+                    <span>PoE2/1</span>
+                  </div>
+                  {(db?.fetches ?? []).map((row) => (
+                    <div key={row.resource} className="admin-db-fetch-row">
+                      <span>{DB_FETCH_LABELS[row.resource] ?? row.resource}</span>
+                      <strong>{fmtNum(row.count24h)}</strong>
+                      <span className="tone-muted">{fmtNum(row.notModified24h)}</span>
+                      <span>{fmtNum(row.count7d)}</span>
+                      <span className="tone-muted">
+                        {fmtNum(row.poe2Count24h)}/{fmtNum(row.poe1Count24h)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* 5. 버그 제보 & 기능 건의 통합 관리 */}
         <section className="admin-panel">
           <div className="admin-panel-head">
             <div className="admin-fb-title">

@@ -1,8 +1,12 @@
 """The operator boundary, HTTP usage counters, and public build edits."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+import gzip
+from hashlib import sha256
+import json
 from pathlib import Path
 import secrets
+import sqlite3
 from threading import Event
 
 import pytest
@@ -15,6 +19,8 @@ from pob_ai.web import http_policy
 
 ADMIN = "/api/admin"
 ORIGIN = "https://testserver"
+DB_VIEWS = "/api/db/poe2/views"
+FETCH_ONLY_ITEM = "fetch-only-item-marker"
 
 
 @pytest.fixture
@@ -23,6 +29,291 @@ def token(monkeypatch: pytest.MonkeyPatch) -> str:
     monkeypatch.setenv("POB_ADMIN_TOKEN", value)
     monkeypatch.delenv("POB_FEEDBACK_WEBHOOK_URL", raising=False)
     return value
+
+
+@pytest.fixture
+def view_bundle(tmp_path: Path) -> Path:
+    bundle = tmp_path / "db"
+    game_dir = bundle / "poe2"
+    game_dir.mkdir(parents=True)
+    artifacts = {
+        "index": (
+            "index.json.gz",
+            {
+                "schemaVersion": 1,
+                "game": "poe2",
+                "items": [{"id": FETCH_ONLY_ITEM, "name": "Fetch Only"}],
+                "gems": [
+                    {"id": "spark", "name": "Spark", "nameKo": "전기불꽃"},
+                ],
+                "socketables": [],
+            },
+        ),
+        "items": ("items.json.gz", {FETCH_ONLY_ITEM: {"id": FETCH_ONLY_ITEM}}),
+        "treeLayout": (
+            "tree-layout.json.gz",
+            {
+                "game": "poe2",
+                "treeVersion": "1_0",
+                "nodes": [{"id": 45202, "name": "Ancestral Bond"}],
+            },
+        ),
+        "diffNamesKo": (
+            "diff-names-ko.json.gz",
+            {
+                "game": "poe2",
+                "categories": {"passives": {"Ancestral Bond": "선대의 유대"}},
+            },
+        ),
+    }
+    files = {}
+    for key, (filename, value) in artifacts.items():
+        raw = json.dumps(value, ensure_ascii=False).encode("utf-8")
+        (game_dir / filename).write_bytes(gzip.compress(raw, mtime=0))
+        files[key] = {
+            "file": filename,
+            "bytes": len(raw),
+            "sha256": sha256(raw).hexdigest(),
+        }
+    (game_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "game": "poe2",
+                "treeVersion": "1_0",
+                "files": files,
+                "history": {
+                    "snapshots": [
+                        {"snapshotId": "poe2-0_4"},
+                        {"snapshotId": "poe2-0_5"},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return bundle
+
+
+def test_db_views_validate_public_targets(
+    tmp_path: Path, token: str, view_bundle: Path
+) -> None:
+    proxy = "192.0.2.20"
+    app = create_app(
+        session_store_dir=tmp_path, db_bundle_dir=view_bundle, trusted_proxies=(proxy,)
+    )
+    headers = {"Origin": ORIGIN, "X-Forwarded-Proto": "https"}
+    with TestClient(app, base_url="http://testserver", client=(proxy, 50000)) as client:
+        for path, payload in (
+            ("/api/db/poe1/views", {"section": "items", "event": "list"}),
+            (DB_VIEWS, {"section": "gems", "event": "detail"}),
+            (DB_VIEWS, {"section": "gems", "event": "detail", "id": "spark"}),
+            (DB_VIEWS, {"section": "passives", "event": "detail", "id": "1_0:45202"}),
+            (DB_VIEWS, {"section": "passives", "event": "detail", "id": "45202"}),
+            (
+                DB_VIEWS,
+                {"section": "history", "event": "detail", "id": "poe2-0_4..poe2-0_5"},
+            ),
+        ):
+            view = client.post(path, json=payload, headers=headers)
+            assert view.status_code == 204
+            assert view.headers["cache-control"] == "no-store"
+            assert not view.content
+
+        for payload in (
+            {"section": "monsters", "event": "list"},
+            {"section": "items", "event": "hover"},
+            {"section": "items", "event": "list", "url": "ignored"},
+            {"section": "gems", "event": "list", "id": "spark"},
+            {"section": "gems", "event": "detail", "id": None},
+            {"section": "items", "event": "detail", "id": "spark"},
+            {"section": "passives", "event": "detail", "id": "0_5:45202"},
+            {"section": "history", "event": "detail", "id": "poe2-0_4..poe2-0_6"},
+        ):
+            response = client.post(DB_VIEWS, json=payload)
+            assert response.status_code == 400, payload
+        assert (
+            client.post(
+                "/api/db/poe3/views", json={"section": "items", "event": "list"}
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/db/poe1/views",
+                json={"section": "gems", "event": "detail", "id": "spark"},
+            ).status_code
+            == 400
+        )
+        client.post(ADMIN + "/login", json={"token": token}).raise_for_status()
+        summary = client.get(ADMIN + "/overview").json()["dbUsage"]["summary"]
+        assert summary["list24h"] == 1 and summary["detail24h"] == 5
+        assert summary["poe1Views24h"] == 1 and summary["poe2Views24h"] == 5
+
+
+def test_db_view_body_and_origin_boundary(tmp_path: Path, token: str) -> None:
+    app = create_app(session_store_dir=tmp_path, db_bundle_dir=tmp_path / "empty")
+    with TestClient(app, base_url=ORIGIN) as client:
+        payload = {"section": "history", "event": "list"}
+        for headers in (
+            {"Origin": "https://other.example"},
+            {"Origin": "http://testserver"},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Origin": ORIGIN, "Sec-Fetch-Site": "same-site"},
+        ):
+            assert (
+                client.post(DB_VIEWS, json=payload, headers=headers).status_code == 403
+            )
+        assert client.post(DB_VIEWS, content=b"{}").status_code == 415
+        json_headers = {"Content-Type": "application/json"}
+        assert (
+            client.post(DB_VIEWS, content=b"{", headers=json_headers).status_code == 400
+        )
+        oversized = b" " * 512 + b"{}"
+        for content in (oversized, iter((oversized[:300], oversized[300:]))):
+            response = client.post(DB_VIEWS, content=content, headers=json_headers)
+            assert response.status_code == 413
+
+
+def test_db_view_rejection_does_not_increment_operational_rate_limit(
+    tmp_path: Path, token: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(http_policy, "monotonic", lambda: 100.0)
+    app = create_app(session_store_dir=tmp_path, db_bundle_dir=tmp_path / "empty")
+    with TestClient(app, base_url=ORIGIN) as client:
+        payload = {"section": "history", "event": "list"}
+        for _ in range(120):
+            assert client.post(DB_VIEWS, json=payload).status_code == 204
+        limited = client.post(DB_VIEWS, json=payload)
+        assert limited.status_code == 429 and limited.headers["retry-after"] == "60"
+
+        client.post(ADMIN + "/login", json={"token": token}).raise_for_status()
+        overview = client.get(ADMIN + "/overview").json()
+        assert overview["summary"]["rateLimit429_24h"] == 0
+        assert overview["dbUsage"]["summary"]["list24h"] == 120
+
+
+def test_db_analytics_fetch_codes_labels_and_privacy(
+    tmp_path: Path, token: str, view_bundle: Path
+) -> None:
+    def forbidden_worker(game: str) -> Engine:
+        raise AssertionError(f"정적 DB 조회에 엔진을 호출했습니다: {game}")
+
+    app = create_app(
+        session_store_dir=tmp_path,
+        db_bundle_dir=view_bundle,
+        engine_factory=forbidden_worker,
+        public_mode=True,
+    )
+    index_url = "/api/db/poe2/index?probe=unique-db-query-marker"
+    peer = "198.51.100.238"
+    metadata = {
+        "User-Agent": "Mobile unique-db-user-agent-marker",
+        "Referer": ORIGIN + "/db/poe2/gems?ref=unique-db-referer-marker",
+        "Cookie": "probe=unique-db-cookie-marker",
+    }
+    with TestClient(app, base_url=ORIGIN, client=(peer, 50000)) as client:
+        assert client.get(ADMIN + "/overview").status_code == 401
+        client.post(ADMIN + "/login", json={"token": token}).raise_for_status()
+        empty_usage = (
+            client.get(ADMIN + "/overview").raise_for_status().json()["dbUsage"]
+        )
+        assert empty_usage["firstObservedAt"] is None
+
+        # 읽기 트랜잭션을 유지해 조회가 기록된 WAL도 함께 검사한다.
+        db_path = tmp_path / "analytics.sqlite3"
+        with closing(sqlite3.connect(db_path)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM events").fetchone()
+            for payload in (
+                {"section": "gems", "event": "list"},
+                {"section": "gems", "event": "detail", "id": "spark"},
+                {"section": "passives", "event": "detail", "id": "1_0:45202"},
+            ):
+                assert (
+                    client.post(DB_VIEWS, json=payload, headers=metadata).status_code
+                    == 204
+                )
+            index = client.get(index_url, headers=metadata)
+            assert index.status_code == 200
+            assert "max-age=300" in index.headers["cache-control"]
+            cached = client.get(
+                index_url, headers={**metadata, "If-None-Match": index.headers["etag"]}
+            )
+            assert cached.status_code == 304
+            assert client.head(index_url, headers=metadata).status_code == 200
+            assert (
+                client.get(
+                    f"/api/db/poe2/items/{FETCH_ONLY_ITEM}", headers=metadata
+                ).status_code
+                == 200
+            )
+            assert (
+                client.get("/api/db/poe2/items/missing", headers=metadata).status_code
+                == 404
+            )
+
+            overview = client.get(ADMIN + "/overview")
+            assert (
+                overview.status_code == 200
+                and overview.headers["cache-control"] == "no-store"
+            )
+            data = overview.json()
+            assert data["summary"]["poe2Events"] == 0
+            usage = data["dbUsage"]
+            assert isinstance(usage["firstObservedAt"], str)
+            assert len(usage["hourly"]) == 24 and len(usage["daily"]) == 14
+            summary = usage["summary"]
+            assert summary["views24h"] == summary["views7d"] == 3
+            assert summary["fetches24h"] == summary["fetches7d"] == 3
+            assert summary["fetches304_24h"] == 1
+            sections = {row["section"]: row for row in usage["sections"]}
+            assert sections["gems"]["list24h"] == sections["gems"]["detail24h"] == 1
+            assert sections["passives"]["detail24h"] == 1
+            fetches = {
+                row["resource"]: (row["count24h"], row["notModified24h"])
+                for row in usage["fetches"]
+                if row["count24h"]
+            }
+            assert fetches == {"index": (2, 1), "items": (1, 0)}
+            top_items = {
+                (
+                    row["game"],
+                    row["section"],
+                    row["id"],
+                    row["name"],
+                    row["nameKo"],
+                    row["views24h"],
+                    row["views7d"],
+                )
+                for row in usage["topItems"]
+            }
+            assert top_items == {
+                ("poe2", "gems", "spark", "Spark", "전기불꽃", 1, 1),
+                (
+                    "poe2",
+                    "passives",
+                    "1_0:45202",
+                    "Ancestral Bond",
+                    "선대의 유대",
+                    1,
+                    1,
+                ),
+            }
+
+            files = tuple(tmp_path.glob("analytics.sqlite3*"))
+            assert db_path.with_name("analytics.sqlite3-wal") in files
+            for path in files:
+                persisted = path.read_bytes()
+                for marker in (
+                    peer,
+                    "unique-db-query-marker",
+                    "unique-db-user-agent-marker",
+                    "unique-db-referer-marker",
+                    "unique-db-cookie-marker",
+                    FETCH_ONLY_ITEM,
+                ):
+                    assert marker.encode() not in persisted, path.name
 
 
 def test_disabled_admin_stays_closed_with_spa_and_cors(

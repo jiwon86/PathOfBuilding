@@ -15,6 +15,16 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from .admin_db_usage import (
+    DbLabelResolver,
+    initialize_db_usage_schema,
+    insert_db_fetch,
+    insert_db_view,
+    prune_db_usage,
+    query_db_usage_overview,
+    validate_db_fetch_args,
+    validate_db_view_args,
+)
 from .sqlite_wal import enable_wal
 
 
@@ -43,6 +53,7 @@ def _rotate(db: sqlite3.Connection, day: int) -> int:
     db.execute(
         "DELETE FROM events WHERE occurred_at < ?", (day - _HISTORY_DAYS * _DAY,)
     )
+    prune_db_usage(db, day - _HISTORY_DAYS * _DAY)
     return day
 
 
@@ -140,6 +151,7 @@ class AnalyticsStore:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS events_occurred ON events(occurred_at)"
             )
+            initialize_db_usage_schema(db)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -218,7 +230,85 @@ class AnalyticsStore:
                 ),
             )
 
-    def overview(self, now: float | None = None) -> dict[str, Any]:
+    def record_db_view(
+        self,
+        *,
+        peer: str,
+        mobile: bool,
+        game: str,
+        section: str,
+        event: str,
+        item_id: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        """브라우저 DB 탭 화면 조회(목록 진입·상세 열기)를 일별 HMAC 방문자 기준으로 기록한다."""
+        cleaned_id = validate_db_view_args(
+            game=game, section=section, event=event, item_id=item_id
+        )
+        stamp = time.time() if now is None else now
+        day = _bucket_start(stamp, _DAY)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            latest = _rotate(db, day)
+            if day < latest - _HISTORY_DAYS * _DAY:
+                raise ValueError(
+                    "Observation falls outside the analytics retention window"
+                )
+            if peer and day < latest - _DAY:
+                raise ValueError("Observation predates the retained daily visitor keys")
+            visitor = _visitor(db, day, peer) if peer else None
+            insert_db_view(
+                db,
+                stamp=stamp,
+                day=day,
+                visitor=visitor,
+                mobile=mobile,
+                game=game,
+                section=section,
+                event=event,
+                item_id=cleaned_id,
+            )
+
+    def record_db_fetch(
+        self,
+        *,
+        peer: str,
+        game: str,
+        resource: str,
+        status: int,
+        now: float | None = None,
+    ) -> None:
+        """서버에서 관측한 GET /api/db/* 200·304 응답을 자원별로 기록한다."""
+        if not validate_db_fetch_args(game=game, resource=resource, status=status):
+            return
+        stamp = time.time() if now is None else now
+        day = _bucket_start(stamp, _DAY)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            latest = _rotate(db, day)
+            if day < latest - _HISTORY_DAYS * _DAY:
+                raise ValueError(
+                    "Observation falls outside the analytics retention window"
+                )
+            if peer and day < latest - _DAY:
+                raise ValueError("Observation predates the retained daily visitor keys")
+            visitor = _visitor(db, day, peer) if peer else None
+            insert_db_fetch(
+                db,
+                stamp=stamp,
+                day=day,
+                visitor=visitor,
+                game=game,
+                resource=resource,
+                status=status,
+            )
+
+    def overview(
+        self,
+        now: float | None = None,
+        *,
+        db_label_resolver: DbLabelResolver | None = None,
+    ) -> dict[str, Any]:
         """Return one aggregate snapshot with inclusive rolling windows ending at now.
 
         Window UV is distinct visitor-days. Mobile percentage uses 24h visitor-days
@@ -292,6 +382,15 @@ class AnalyticsStore:
                     bounds,
                 )
             }
+            db_usage = query_db_usage_overview(
+                db,
+                stamp,
+                today=today,
+                hour_sec=_HOUR,
+                day_sec=_DAY,
+                history_days=_HISTORY_DAYS,
+                db_label_resolver=db_label_resolver,
+            )
         active = summary.pop("activeVisitors5m")
         mobile = summary.pop("mobileUv")
         summary["mobileRatioPct"] = (
@@ -306,4 +405,5 @@ class AnalyticsStore:
                 feature_counts.get(name, {"name": name, "count24h": 0, "count7d": 0})
                 for name in _FEATURES
             ],
+            "dbUsage": db_usage,
         }

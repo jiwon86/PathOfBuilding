@@ -3,6 +3,7 @@ import { translateCostStringKo, useGameI18n, type TranslatedText } from "../game
 import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import { facetLabel } from "./rows";
+import { splitInlineNumericDiff } from "./patchTooltipDiff";
 import type { ChangeDirection, DbDiffChange, DbHistoryEntry, DbHistoryMeta } from "./types";
 
 const names = {
@@ -479,6 +480,12 @@ export function DiffFields({ changes, game }: { changes: DbDiffChange[]; game?: 
     const english = isKo && (isEnglishText(before.text) || isEnglishText(after.text));
     const shownBefore = c.kind !== "added" && Boolean(before.text);
     const shownAfter = c.kind !== "removed" && Boolean(after.text);
+    // 문장 틀이 같고 수치만 바뀐 변경은 문장 전체 빗금 대신 바뀐 수치만 인라인 빗금(~~구~~→신)으로 표기한다.
+    const inlineSegments =
+      c.kind === "modified" && !sentenceDelta && !separated && shownBefore && shownAfter
+        ? splitInlineNumericDiff(before.text, after.text)
+        : null;
+    const useInlineNumeric = Boolean(inlineSegments && inlineSegments.some((seg) => seg.type === "text"));
     return (
       <li key={i} className={"db-change-item dir-" + c.direction}>
         <span className="db-change-field">
@@ -486,20 +493,43 @@ export function DiffFields({ changes, game }: { changes: DbDiffChange[]; game?: 
         </span>
         <span className="db-values">
           {sentenceDelta && <small>{sentenceDelta.added ? t("추가됨", "Added") : t("삭제됨", "Removed")}</small>}
-          {shownBefore && (
-            <del lang={isKo && isEnglishText(before.text) ? "en" : undefined}>
-              {separated && <small>{t("이전", "Before")} </small>}{before.text}
-            </del>
-          )}
-          {c.kind === "modified" && !sentenceDelta && !separated && shownBefore && shownAfter && (
-            <i className="db-change-arrow" aria-label={t("에서", "to")}>
-              →
-            </i>
-          )}
-          {shownAfter && (
-            <ins lang={isKo && isEnglishText(after.text) ? "en" : undefined}>
-              {separated && <small>{t("이후", "After")} </small>}{after.text}
-            </ins>
+          {useInlineNumeric && inlineSegments ? (
+            <span
+              className="db-inline-num-line"
+              lang={isKo && isEnglishText(after.text) ? "en" : undefined}
+            >
+              {inlineSegments.map((seg, si) =>
+                seg.type === "text" ? (
+                  <span key={si}>{seg.text}</span>
+                ) : (
+                  <span key={si} className="db-inline-num-diff">
+                    <del>{seg.before}</del>
+                    <i className="db-change-arrow" aria-label={t("에서", "to")}>
+                      →
+                    </i>
+                    <ins>{seg.after}</ins>
+                  </span>
+                ),
+              )}
+            </span>
+          ) : (
+            <>
+              {shownBefore && (
+                <del lang={isKo && isEnglishText(before.text) ? "en" : undefined}>
+                  {separated && <small>{t("이전", "Before")} </small>}{before.text}
+                </del>
+              )}
+              {c.kind === "modified" && !sentenceDelta && !separated && shownBefore && shownAfter && (
+                <i className="db-change-arrow" aria-label={t("에서", "to")}>
+                  →
+                </i>
+              )}
+              {shownAfter && (
+                <ins lang={isKo && isEnglishText(after.text) ? "en" : undefined}>
+                  {separated && <small>{t("이후", "After")} </small>}{after.text}
+                </ins>
+              )}
+            </>
           )}
           {english && <small>{originalPair ? "영문 원문 비교" : "영문 원문"}</small>}
           {(before.temporary || after.temporary) && <small>임시 번역</small>}

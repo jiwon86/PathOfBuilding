@@ -67,7 +67,9 @@ from .http_policy import (
     JsonBodyError,
     PublicCacheHeaders,
     UsageMetrics,
+    is_mobile_request,
     read_json_body,
+    same_origin,
 )
 from .item_assets import (
     InvalidItemAssetPath,
@@ -835,6 +837,58 @@ def create_app(
 
     async def get_db_socketable_ep(request: Request) -> Response:
         return await _db_detail_response(request, "socketables")
+
+    async def record_db_view_ep(request: Request) -> Response:
+        # 조회 비컨의 제한 응답과 저장 오류는 기존 운영 이벤트 집계에서 제외한다.
+        request.state.skip_usage_metrics = True
+        scheme = "https" if public_mode else limits.scheme(request)
+        if not same_origin(request, scheme):
+            return _error_response("다른 출처에서는 DB 조회를 기록할 수 없습니다", 403)
+        if limited := limits.check(request, "db_view"):
+            return limited
+        content_type = request.headers.get("content-type", "").partition(";")[0]
+        if content_type.strip().lower() != "application/json":
+            return _error_response("DB 조회 요청은 application/json이어야 합니다", 415)
+        game = request.path_params["game"]
+        if game not in ("poe1", "poe2"):
+            return _error_response("유효하지 않은 DB 게임입니다")
+        try:
+            body = await read_json_body(request, limit=512)
+        except JsonBodyError as exc:
+            return _error_response(str(exc.detail), exc.status_code)
+        if not isinstance(body, dict) or set(body) not in (
+            {"section", "event"},
+            {"section", "event", "id"},
+        ):
+            return _error_response("DB 조회 요청 형식이 올바르지 않습니다")
+        section, event = body["section"], body["event"]
+        if section not in ("items", "gems", "passives", "socketables", "history"):
+            return _error_response("유효하지 않은 DB 조회 분류입니다")
+        if event not in ("list", "detail"):
+            return _error_response("유효하지 않은 DB 조회 유형입니다")
+        item_id = body.get("id")
+        if "id" in body and (
+            event == "list"
+            or not isinstance(item_id, str)
+            or not await asyncio.to_thread(
+                static_db.validate_view_target, game, section, item_id
+            )
+        ):
+            return _error_response("유효하지 않은 DB 조회 항목입니다")
+        try:
+            await asyncio.to_thread(
+                analytics.record_db_view,
+                peer=limits.peer(request),
+                mobile=is_mobile_request(request),
+                game=game,
+                section=section,
+                event=event,
+                item_id=item_id,
+            )
+        except (OSError, sqlite3.Error):
+            _LOG.exception("Could not persist a DB view event")
+            return _error_response("DB 조회 통계를 저장할 수 없습니다", 503)
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     async def get_db_history_ep(request: Request) -> Response:
         try:
@@ -2350,6 +2404,7 @@ def create_app(
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
         Route("/api/db/{game}/history", get_db_history_ep, methods=["GET"]),
         Route("/api/db/{game}/diff", get_db_diff_ep, methods=["GET"]),
+        Route("/api/db/{game}/views", record_db_view_ep, methods=["POST"]),
         Route("/api/db/{game}/items/{item_id}", get_db_item_ep, methods=["GET"]),
         Route("/api/db/{game}/gems/{item_id}", get_db_gem_ep, methods=["GET"]),
         Route(
@@ -2433,6 +2488,7 @@ def create_app(
             AdminApi,
             directory=data_dir,
             analytics=analytics,
+            db_store=static_db,
             inbox=inbox,
             sessions=sessions,
             jobs=jobs,
