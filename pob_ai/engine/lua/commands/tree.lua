@@ -261,12 +261,14 @@ commands["tree.layout"] = function(params)
 	for _, node in pairs(source) do
 		if node.x and node.y and not node.isProxy and not (node.group and node.group.isProxy) then
 			local override = dynamic and node.type == "Mastery" and spec.hashOverrides and spec.hashOverrides[node.id]
+			local baseNode = dynamic and spec.tree.nodes[node.id] or node
 			local art = override or node
 			local entry = {
 				id = node.id, x = node.x, y = node.y, type = node.type, name = node.dn,
 				stats = support.array({ unpack(node.sd or { }) }), linked = support.array(),
 				group = tonumber(node.g) or support.null, orbit = node.o or support.null,
-				ascendancy = node.ascendancyName or support.null,
+				-- 동적 트리에서 대체 전직(Abyssal Lich 등)이 노드 일부의 ascendancyName만 바꿔도 원본 전직 그래프 연결이 끊어지지 않도록 기본 ascendancyName을 유지한다.
+				ascendancy = (baseNode and baseNode.ascendancyName) or node.ascendancyName or support.null,
 				icon = art.icon and art.icon ~= "" and art.icon or nil,
 				activeIcon = override and art.icon or art.activeIcon,
 				inactiveIcon = override and art.icon or art.inactiveIcon,
@@ -287,6 +289,31 @@ commands["tree.layout"] = function(params)
 					}
 				end
 				entry.attributeOptions = opts
+			end
+			-- PoE2 직업·전직별 분기 시작/어센던시 노드(isSwitchable) 메타데이터 노출 (PassiveSpec.lua:1547 기준)
+			if not dynamic and node.isSwitchable and type(node.options) == "table" then
+				local swOpts = support.object()
+				local hasSwOpt = false
+				for optKey, opt in pairs(node.options) do
+					if type(optKey) == "string" and type(opt) == "table" then
+						swOpts[optKey] = {
+							id = type(opt.id) == "number" and opt.id or nil,
+							name = opt.dn or opt.name or node.dn,
+							icon = opt.icon and opt.icon ~= "" and opt.icon or nil,
+							stats = support.array({ unpack(opt.sd or opt.stats or { }) }),
+						}
+						hasSwOpt = true
+					end
+				end
+				if hasSwOpt then
+					entry.switchableOptions = swOpts
+				end
+			elseif dynamic and baseNode and baseNode.isSwitchable and type(baseNode.options) == "table" and not node.conqueredBy then
+				local chosen = (spec.curClassName and baseNode.options[spec.curClassName])
+					or (spec.curAscendClassName and baseNode.options[spec.curAscendClassName])
+				if chosen and type(chosen.id) == "number" then
+					entry.variantId = chosen.id
+				end
 			end
 			if not poe2 and entry.icon and (node.type == "Normal" or node.type == "Notable" or node.type == "Keystone") then
 				entry.iconKey = node.type:lower() .. ":" .. entry.icon

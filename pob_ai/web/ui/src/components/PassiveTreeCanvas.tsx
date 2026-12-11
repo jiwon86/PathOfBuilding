@@ -3533,11 +3533,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             );
           }
 
-          const hovEff = allocSet.has(hovered.node.id)
-            ? resolveEffectiveNode(hovered.node)
-            : hovered.node;
-          const grantedSources = grantedNodeSources.get(hovered.node.id);
-          const hovWs = allocSet.has(hovered.node.id) ? getNodeWeaponSet(hovered.node.id) : 0;
+          const hovNode = nodeMap.get(hovered.node.id) ?? hovered.node;
+          const hovEff = allocSet.has(hovNode.id)
+            ? resolveEffectiveNode(hovNode)
+            : hovNode;
+          const grantedSources = grantedNodeSources.get(hovNode.id);
+          const hovWs = allocSet.has(hovNode.id) ? getNodeWeaponSet(hovNode.id) : 0;
           const wsPrefix =
             hovWs === 1
               ? t("[무기 세트 I] ", "[Weapon Set I] ")
@@ -3744,7 +3745,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
         {/* 모바일/터치 전용 노드 인스펙트 바텀 카드 (탭 시 스탯·실시간 델타 확인 후 명시적 할당/해제) */}
         {hovered && layout && mobilePinned && (() => {
-          const pinNode = hovered.node;
+          const pinNode = nodeMap.get(hovered.node.id) ?? hovered.node;
           const isAlloc = allocSet.has(pinNode.id);
           const pinJewelSlot = jewelSlotByNodeId.get(pinNode.id);
           const pinEff = isAlloc ? resolveEffectiveNode(pinNode) : pinNode;

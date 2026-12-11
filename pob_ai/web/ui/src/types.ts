@@ -507,6 +507,13 @@ export interface TreeAttributeOption {
   stats: string[];
 }
 
+export interface TreeSwitchableOption {
+  id?: number;
+  name: string;
+  icon?: string | null;
+  stats: string[];
+}
+
 export interface TreeLayoutNode {
   id: number;
   x: number;
@@ -527,6 +534,10 @@ export interface TreeLayoutNode {
   isAscendancyStart?: boolean;
   isAttribute?: boolean;
   attributeOptions?: TreeAttributeOption[];
+  /** PoE2 직업·전직별 분기 노드(isSwitchable)의 선택된 변형 노드 ID (한국어 사전 ID 매칭용) */
+  variantId?: number;
+  /** PoE2 직업·전직별 분기 시작/어센던시 노드 변형 테이블 (키: className 또는 ascendancyName) */
+  switchableOptions?: Record<string, TreeSwitchableOption>;
   containsJewelSocket?: boolean;
   frameKey?: string | null;
   frame?: string | null;

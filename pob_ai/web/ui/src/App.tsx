@@ -1,6 +1,6 @@
 // POB AGENT 메인 애플리케이션 — 통합 슬림 헤더 · PoE 캐릭터 스탯 시트 · 풀블리드 패시브 트리 스튜디오
 
-import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -320,11 +320,15 @@ const MainApp: React.FC = () => {
   const dynamicTree = state?.tree.hasDynamicNodes;
   const activeTreeVersion = state?.summary.treeVersion ?? "";
   const activeTreeSpecId = state?.presets?.activeTreeSpecId ?? 0;
+  const activeClassName = state?.summary.className ?? "";
+  const activeAscendancy = state?.summary.ascendClassName ?? "";
   // 트리 변형 주얼(클러스터·타임리스·Voices 등) 장착/교체 또는 트리 스펙 전환 시 레이아웃 자동 재동기화
   const jewelSignature = (state?.slots ?? [])
     .filter((s) => s.kind === "jewel" && s.item)
     .map((s) => `${s.name}:${s.item?.id ?? s.item?.name}:${s.active ? 1 : 0}`)
     .join("|");
+  // 동적 트리(타임리스/클러스터 주얼 장착)일 때만 직업·전직 전환 시 서버 레이아웃 재조회
+  const dynamicIdentityKey = dynamicTree ? `${activeClassName}:${activeAscendancy}` : "";
   useEffect(() => {
     if (!studioSession || activeTab !== "tree") return;
     let alive = true;
@@ -342,7 +346,43 @@ const MainApp: React.FC = () => {
       alive = false;
       window.removeEventListener("focus", refreshLayout);
     };
-  }, [activeTab, studioSession, dynamicTree, activeTreeVersion, activeTreeSpecId, jewelSignature]);
+  }, [
+    activeTab,
+    studioSession,
+    dynamicTree,
+    activeTreeVersion,
+    activeTreeSpecId,
+    jewelSignature,
+    dynamicIdentityKey,
+  ]);
+
+  // PoE2 직업·전직별 분기 시작/어센던시 노드(isSwitchable)를 현재 캐릭터 직업·전직 기준으로 즉시 치환 (PoB2 PassiveSpec.lua:1547 기준)
+  const effectiveTreeLayout = useMemo<TreeLayout | null>(() => {
+    if (!treeLayout) return null;
+    if (treeLayout.game !== "poe2") return treeLayout;
+    const cls = activeClassName;
+    const asc = activeAscendancy && activeAscendancy !== "None" ? activeAscendancy : "";
+    if (!cls && !asc) return treeLayout;
+    let changed = false;
+    const nextNodes = treeLayout.nodes.map((n) => {
+      const sw = n.switchableOptions;
+      if (!sw) return n;
+      const opt = (cls ? sw[cls] : undefined) ?? (asc ? sw[asc] : undefined);
+      if (!opt) return n;
+      changed = true;
+      const nextIcon = opt.icon ?? n.icon;
+      return {
+        ...n,
+        name: opt.name,
+        stats: opt.stats,
+        icon: nextIcon,
+        activeIcon: opt.icon ? nextIcon : n.activeIcon,
+        inactiveIcon: opt.icon ? nextIcon : n.inactiveIcon,
+        variantId: opt.id,
+      };
+    });
+    return changed ? { ...treeLayout, nodes: nextNodes } : treeLayout;
+  }, [treeLayout, activeClassName, activeAscendancy]);
 
   const subscribeJob = (jobId: string, targetSid: string) => {
     sseRef.current?.close();
@@ -423,7 +463,7 @@ const MainApp: React.FC = () => {
     resetTreeSync,
   } = useTreeEditSync({
     state,
-    layout: treeLayout,
+    layout: effectiveTreeLayout,
     isKo,
     onServerState: applyServerState,
     onError: setBannerError,
@@ -2071,7 +2111,7 @@ const MainApp: React.FC = () => {
               {activeTab === "tree" && (
                 <TreeCompareStudio
                   state={effectiveState ?? state}
-                  treeLayout={treeLayout}
+                  treeLayout={effectiveTreeLayout}
                   recJob={recJob}
                   recError={recError}
                   serverCapacity={serverCapacity}
@@ -2440,7 +2480,7 @@ const MainApp: React.FC = () => {
       {state && (
         <SinAdvisorWidget
           state={state}
-          treeLayout={treeLayout}
+          treeLayout={effectiveTreeLayout}
           activeTab={activeTab}
           advisorOpen={advisorOpen && activeTab === "tree"}
           busy={busy}

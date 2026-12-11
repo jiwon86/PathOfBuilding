@@ -547,7 +547,13 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const c = compiled[game];
-      const rawById = c?.nodesById[String(node.id)];
+      // PoE2 직업·전직별 분기 노드(isSwitchable)는 변형 고유 ID(variantId)를 우선 확인한 뒤 슬롯 ID로 폴백한다
+      const variantById =
+        typeof node.variantId === "number" ? c?.nodesById[String(node.variantId)] : undefined;
+      const rawById =
+        variantById && (!variantById.en || normalizeKey(variantById.en) === normalizeKey(origName))
+          ? variantById
+          : c?.nodesById[String(node.id)];
       // 패치 간 노드 해시 재사용 시 오번역 방지: 소스가 검증한 영문명(en)과 현재 노드명이 다르면 ID 매칭을 건너뜀
       const byId =
         rawById && (!rawById.en || normalizeKey(rawById.en) === normalizeKey(origName))
