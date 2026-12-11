@@ -98,8 +98,21 @@ export interface GemEntry {
   error?: string;
 }
 
+export interface SkillGemPatch {
+  group: number;
+  index: number;
+  name?: string | null;
+  support?: boolean;
+  level?: number;
+  quality?: number;
+  enabled?: boolean;
+  count?: number;
+  skillPart?: number;
+}
+
 export interface CompatibleSupportEntry {
   name: string;
+  support?: boolean;
   color?: GemSocketColor;
   iconUrl?: string | null;
   compatible: boolean;
@@ -116,6 +129,9 @@ export interface CompatibleSupportsResponse {
   activeSkillName?: string | null;
   reason?: string | null;
   supports: CompatibleSupportEntry[];
+  acceptsActiveGems?: boolean;
+  metaSupports?: string[];
+  compatibleActives?: CompatibleSupportEntry[];
 }
 
 export interface SkillGroup {
@@ -556,6 +572,7 @@ export interface TreeLayoutNode {
   frameKey?: string | null;
   frame?: string | null;
   /** PoE2 조건부 히든 노드: 이 노드들이 모두 할당돼야 보이고 할당할 수 있다 (PoB2 unlockConstraint.nodes) */
+  unlockConstraint?: { ascendancy?: string; nodes: number[] };
   unlockConstraintNodes?: number[];
   /** 해금 조건을 가진 전직 이름 (예: Oracle의 The Unseen Path) */
   unlockConstraintAscendancy?: string;
@@ -1057,7 +1074,11 @@ export interface AdminOverview {
     errors5xx_24h: number;
     /** 호버 미리보기(node-delta)가 계산 슬롯 포화로 거절된 503 server_busy 건수 */
     hoverBusy503_24h?: number;
-    /** 의도된 혼잡 거절(503 server_busy)을 뺀 예상 밖 5xx 건수 — 경보 기준 */
+    /** 계산 슬롯 혼잡 거절을 제외한 실제 장애 */
+    failed5xx_24h?: number;
+    busy503_24h?: number;
+    translateBusy503_24h?: number;
+    /** 구 서버에서 호버 혼잡 거절만 제외한 5xx 건수 */
     unexpectedErrors5xx_24h?: number;
   };
   hourly: AdminTrafficPoint[];

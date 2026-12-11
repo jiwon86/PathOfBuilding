@@ -950,6 +950,7 @@ class Engine:
         enabled: bool | None = None,
         count: int | None = None,
         skill_part: int | None = None,
+        support: bool | None = None,
     ) -> dict[str, Any]:
         """Edit one socket. Omit the name to keep its gem or pass None to remove it."""
         changes = _without_none(
@@ -958,6 +959,7 @@ class Engine:
             enabled=enabled,
             count=count,
             skillPart=skill_part,
+            support=support,
         )
         if name is not ...:
             changes["name"] = name

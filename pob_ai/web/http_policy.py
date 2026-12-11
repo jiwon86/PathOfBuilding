@@ -227,6 +227,10 @@ class UsageMetrics:
                             hover_busy=getattr(
                                 request.state, "analytics_hover_busy", False
                             ),
+                            # server.py의 번역 엔드포인트가 대기열 초과 503에 이 표시를 남긴다.
+                            translate_busy=getattr(
+                                request.state, "analytics_translate_busy", False
+                            ),
                         )
                     except (sqlite3.Error, OSError):
                         # Telemetry failure must not change an already committed build operation.

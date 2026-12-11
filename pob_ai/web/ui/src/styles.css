@@ -7024,6 +7024,28 @@ table.cmp-table th {
   text-align: center;
 }
 
+.skill-tag-pill.is-linked-active {
+  color: #9fd5c3;
+  border-color: #437364;
+}
+
+.link-count {
+  margin-inline-start: 0.4em;
+  font-variant-numeric: tabular-nums;
+}
+
+.link-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.link-more { margin: 8px; }
+
 .support-socket-caption.is-empty-cap {
   color: #696052;
   font-size: 10px;
@@ -7371,6 +7393,11 @@ table.cmp-table th {
   flex-wrap: wrap;
   padding-top: 6px;
   border-top: 1px solid var(--border);
+}
+
+/* 닫힌 상태의 씬과 안내 말풍선(65/66)이 열린 젬 편집 버튼을 가리지 않게 한다. */
+body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-stage > .skills-context-drawer {
+  z-index: 67;
 }
 
 /* 드로어가 열릴 때와 좁은 뷰포트 반응형 */

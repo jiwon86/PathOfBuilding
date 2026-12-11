@@ -123,15 +123,16 @@ class AnalyticsStore:
                        mobile INTEGER NOT NULL, pageview INTEGER NOT NULL,
                        feature TEXT, game TEXT, error INTEGER,
                        hover_busy INTEGER NOT NULL DEFAULT 0,
-                       busy INTEGER NOT NULL DEFAULT 0
+                       busy INTEGER NOT NULL DEFAULT 0,
+                       translate_busy INTEGER NOT NULL DEFAULT 0
                    )"""
             )
-            # Keep error=500 for every 5xx so older readers still report the total.
-            # `busy` marks a 503: the server refusing work it has no slot for (workers,
-            # hover previews, temporary translation), not a failure. Historical errors
-            # cannot be identified as hover or busy refusals after the fact.
+            # 기존 집계가 5xx 전체를 계속 셀 수 있도록 모든 5xx는 error=500으로 남긴다.
+            # busy는 503, 곧 실패가 아니라 빈 자리가 없어 거절한 요청이다(워커·호버 미리보기·임시 번역).
+            # hover_busy와 translate_busy는 그 503이 호버 미리보기 또는 임시 번역 대기열에서 나왔음을 표시한다.
+            # 이 열들이 생기기 전의 기록은 나중에 어느 쪽 거절인지 가려낼 수 없으므로 0으로 남는다.
             columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
-            for column in ("hover_busy", "busy"):
+            for column in ("hover_busy", "busy", "translate_busy"):
                 if column not in columns:
                     db.execute(
                         f"ALTER TABLE events ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
@@ -161,6 +162,7 @@ class AnalyticsStore:
         game: str | None = None,
         status: int = 200,
         hover_busy: bool = False,
+        translate_busy: bool = False,
         now: float | None = None,
     ) -> None:
         """Record a completed request selected by the HTTP layer.
@@ -198,8 +200,8 @@ class AnalyticsStore:
             db.execute(
                 """INSERT INTO events
                        (occurred_at, day, visitor, mobile, pageview, feature, game, error,
-                        hover_busy, busy)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        hover_busy, busy, translate_busy)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     stamp,
                     day,
@@ -211,6 +213,8 @@ class AnalyticsStore:
                     error,
                     int(status == 503 and hover_busy),
                     int(status == 503),
+                    # 임시 번역 대기열이 가득 차 거절한 503만 표시한다. 다른 상태 코드는 표시하지 않는다.
+                    int(status == 503 and translate_busy),
                 ),
             )
 
@@ -266,7 +270,9 @@ class AnalyticsStore:
                            COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND error = 500 AND busy = 1)
                                AS busy503_24h,
                            COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND error = 500 AND busy = 0)
-                               AS failed5xx_24h
+                               AS failed5xx_24h,
+                           COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND error = 500 AND translate_busy = 1)
+                               AS translateBusy503_24h
                     FROM events WHERE occurred_at BETWEEN :week_ago AND :now
                     """,
                     bounds,

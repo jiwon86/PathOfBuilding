@@ -15,6 +15,7 @@ import {
 import { api, isServerBusyError } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
+import { isPassiveUnlocked, passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
 import { indexPassiveNodes, matchPassiveNodes } from "./passiveTreeSearch";
 import { PresetControls } from "./PresetControls";
 import { formatHistoryAction } from "../sessionStorage";
@@ -44,8 +45,8 @@ import type {
 } from "../types";
 
 // 노드 위에 커서가 멈춘 뒤 툴팁을 띄우기까지의 시간: 트리를 훑고 지나갈 때 툴팁이 연달아 뜨며 깜빡이지 않게 한다
-const HOVER_DWELL_MS = 180;
-// 툴팁이 뜬 뒤 PoB 할당·해제 변화량을 서버에 묻기까지의 시간 (멈춘 뒤 합계 약 460ms, 캐시 적중 시 즉시)
+const HOVER_DWELL_MS = 140;
+// 툴팁이 뜬 뒤 PoB 할당·해제 변화량을 서버에 묻기까지의 시간 (멈춘 뒤 합계 약 420ms, 캐시 적중 시 즉시)
 const NODE_DELTA_DEBOUNCE_MS = 280;
 // 휠 확대·축소 직후와 드래그를 마친 직후 호버를 쉬는 시간
 const WHEEL_HOVER_COOLDOWN_MS = 320;
@@ -60,8 +61,8 @@ const DELTA_BUSY_BASE_SEC = 10;
 const DELTA_BUSY_MAX_SEC = 60;
 // 「호버 수치 계산」 토글 저장 키 (기본 OFF, 명시적 "on"일 때만 서버 계산 요청)
 const HOVER_DELTA_STORAGE_KEY = "pob_ai_tree_hover_delta_v1";
-// PoB2 PassiveTreeView.lua: 미할당 The Unseen Path(Oracle) 호버 시 녹색 미리보기 구분용 ID
-const UNSEEN_PATH_NODE_ID = 5571;
+// 미리보기 중인 노드와 배경 문양의 원본 알파를 유지하며 녹색으로 착색한다.
+const UNLOCK_PREVIEW_FILTER = "sepia(1) saturate(3) hue-rotate(78deg)";
 
 // 특수·히든 패시브 캔버스 라벨·링 공용 팔레트 (툴팁 배지 톤과 통일)
 const SPECIAL_CANVAS_COLORS: Record<
@@ -582,6 +583,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   visibleRef.current = visible;
   const browsingTreeRef = useRef(false);
   const [hovered, setHovered] = useState<HoverTarget | null>(null);
+  const [hoveredPrerequisite, setHoveredPrerequisite] = useState<number | null>(null);
   const hoveredRef = useRef<HoverTarget | null>(null);
   hoveredRef.current = hovered;
   // 머무름(dwell)을 기다리는 호버 대상·기준 좌표·타이머, 휠·드래그 직후 호버를 쉬는 시각(performance.now 기준)
@@ -693,7 +695,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       const deque: number[] = [];
       let head = 0;
       for (const n of layout.nodes) {
-        if (n.ascendancy === node.ascendancy && allocSet.has(n.id)) {
+        if (n.ascendancy === node.ascendancy && allocSet.has(n.id) && !lockedNodeIds.has(n.id)) {
           dist.set(n.id, 0);
           deque.push(n.id);
         }
@@ -709,7 +711,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         if (!curNode) continue;
         for (const nbId of curNode.linked) {
           const nb = nodeMap.get(nbId);
-          if (!nb || nb.ascendancy !== node.ascendancy) continue;
+          if (!nb || nb.ascendancy !== node.ascendancy || lockedNodeIds.has(nbId)) continue;
           const stepCost = allocSet.has(nbId) || nb.isFreeAllocate ? 0 : 1;
           const nextDist = curDist + stepCost;
           const prevDist = dist.get(nbId);
@@ -897,11 +899,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   }, [allocSet, diffVariant, sinOverlay]);
 
   // PoE2 조건부 히든 노드 역인덱스: 선행 노드 ID -> 해당 선행 노드에 의존하는 히든 노드 목록
-  const constrainedNodes = useMemo(() => layout?.nodes.filter((n) => n.unlockConstraintNodes?.length) ?? [], [layout]);
+  const constrainedNodes = useMemo(() => layout?.nodes.filter((n) => passivePrerequisites(n).length) ?? [], [layout]);
   const unlockDependentsByReq = useMemo(() => {
     const map = new Map<number, TreeLayoutNode[]>();
     for (const n of constrainedNodes) {
-      for (const reqId of n.unlockConstraintNodes!) {
+      for (const reqId of passivePrerequisites(n)) {
         let list = map.get(reqId);
         if (!list) {
           list = [];
@@ -913,47 +915,29 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return map;
   }, [constrainedNodes]);
 
-  // PoE2 조건부 히든 노드(PoB2 PassiveTreeView.lua checkUnlockConstraints): 요구 노드가 모두 할당돼야
-  // 보이고 고를 수 있다. 숨은 노드는 그리기·연결선·히트테스트·검색에서 모두 빠진다.
-  // 미할당 선행 노드(Oracle The Unseen Path, The Hollowkeeper 선행 등)에 마우스를 올리면 해금될 히든 노드를 미리 보여 준다.
-  // 추천 겹쳐보기가 요구 노드와 함께 추가하는 히든 노드는 그 추천 안에서 보인다.
-  const previewUnlockedIds = useMemo(() => {
+  // 검색·선택·할당은 실제 트리만 본다. 선행 노드에 올린 포인터는 그리기에만 영향을 준다.
+  const lockedNodeIds = useMemo(
+    () => new Set(constrainedNodes.filter((node) => !isPassiveUnlocked(node, allocSet)).map((node) => node.id)),
+    [constrainedNodes, allocSet],
+  );
+  const unlockPreviewIds = useMemo(() => {
     const out = new Set<number>();
-    if (!hovered || allocSet.has(hovered.node.id)) return out;
-    const deps = unlockDependentsByReq.get(hovered.node.id);
-    if (!deps?.length) return out;
-    for (const dep of deps) {
-      const reqs = dep.unlockConstraintNodes ?? [];
-      if (!reqs.every((id) => allocSet.has(id))) {
-        out.add(dep.id);
-      }
+    if (hoveredPrerequisite === null || lockedNodeIds.has(hoveredPrerequisite)) return out;
+    for (const dep of unlockDependentsByReq.get(hoveredPrerequisite) ?? []) {
+      if (lockedNodeIds.has(dep.id)) out.add(dep.id);
     }
     return out;
-  }, [hovered, allocSet, unlockDependentsByReq]);
-
-  const lockedKey = useMemo(() => {
-    const locked: number[] = [];
-    for (const n of constrainedNodes) {
-      const required = n.unlockConstraintNodes;
-      if (!required?.length) continue;
-      if (previewUnlockedIds.has(n.id)) continue;
-      if (required.every((id) => allocSet.has(id))) continue;
-      if (addedSet.has(n.id) && required.every((id) => allocSet.has(id) || addedSet.has(id))) {
-        continue;
-      }
-      locked.push(n.id);
-    }
-    return locked.join(",");
-  }, [constrainedNodes, allocSet, addedSet, previewUnlockedIds]);
-  const lockedNodeIds = useMemo(() => new Set(lockedKey ? lockedKey.split(",").map(Number) : []), [lockedKey]);
+  }, [hoveredPrerequisite, lockedNodeIds, unlockDependentsByReq]);
 
   // 보고 있던 노드가 요구 노드 해제·실행 취소로 다시 숨으면 툴팁도 닫는다
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const pending = pendingHoverRef.current;
+    if (pending && lockedNodeIds.has(pending.node.id)) cancelPendingHover();
     if (hovered && lockedNodeIds.has(hovered.node.id)) {
-      setMobilePinned(false);
-      setHovered(null);
+      dismissTreeHover();
     }
-  }, [hovered, lockedNodeIds]);
+    if (attrPicker && lockedNodeIds.has(attrPicker.node.id)) setAttrPicker(null);
+  }, [hovered, attrPicker, lockedNodeIds]);
 
   // 씬(Sin) 추천 목표 노드의 순위 배지(#1, #2, #3) 매핑
   const sinRankMap = useMemo(() => {
@@ -1165,13 +1149,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const secUsed = treePoints?.secondaryAscendancyUsed ?? 0;
     const secAvail = treePoints?.secondaryAscendancyAvailable ?? 8;
     for (const n of layout.nodes) {
-      if (!allocSet.has(n.id)) continue;
+      if (!allocSet.has(n.id) || lockedNodeIds.has(n.id)) continue;
       if (isPoe2Ws) {
         const ws = weaponSets?.[String(n.id)];
         if (ws && ws !== allocMode) continue;
       }
       for (const nb of n.linked) {
-        if (allocSet.has(nb)) continue;
+        if (allocSet.has(nb) || lockedNodeIds.has(nb)) continue;
         const nbNode = nodeMap.get(nb);
         if (isPoe2Ws && nbNode && isWeaponSetForbidden(nbNode)) continue;
         if (nbNode?.ascendancy && !nbNode.isFreeAllocate) {
@@ -1184,7 +1168,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       }
     }
     return s;
-  }, [layout, allocSet, allocMode, weaponSets, nodeMap, treePoints, secondaryAscendancy]);
+  }, [layout, allocSet, allocMode, weaponSets, nodeMap, treePoints, secondaryAscendancy, lockedNodeIds]);
 
   // 사전/직업별 노드 텍스트는 유휴 시 한 번만 만들고 검색어·할당 상태는 색인을 그대로 재사용한다.
   const getSearchIndex = useMemo(() => {
@@ -1205,18 +1189,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     ? matchPassiveNodes(getSearchIndex(), search, lockedNodeIds) : new Set<number>(),
     [getSearchIndex, search, lockedNodeIds]);
 
-  // 레이아웃·히든 노드 집합별 사전 인덱싱: 프레임마다 5,400+ 노드를 전수 순회·Map 조회하지 않는다
+  // 좌표와 스프라이트 목록은 트리별로 한 번 만든다. 같은 좌표를 그릴 때와 클릭할 때 각각 해금 상태를 확인한다.
   const effectNodes = useMemo(() => {
     if (!layout) return [] as TreeLayoutNode[];
-    const list: TreeLayoutNode[] = [];
-    for (const n of layout.nodes) {
-      if (!n.activeEffectImage) continue;
-      if (lockedNodeIds.has(n.id)) continue;
-      if (layout.game !== "poe2" && n.type !== "Mastery") continue;
-      list.push(n);
-    }
-    return list;
-  }, [layout, lockedNodeIds]);
+    const hasEffect = (n: TreeLayoutNode) => n.activeEffectImage && (layout.game === "poe2" || n.type === "Mastery");
+    return layout.nodes.filter(hasEffect).concat(centerAscProjection?.nodes.filter(hasEffect) ?? []);
+  }, [layout, centerAscProjection]);
 
   const buildPrecomputedEdges = (
     nodesList: TreeLayoutNode[],
@@ -1227,10 +1205,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const edges: PrecomputedEdge[] = [];
     for (const n of nodesList) {
       if (n.type === "ClassStart" || n.type === "Mastery" || n.type === "OnlyImage") continue;
-      if (lockedNodeIds.has(n.id)) continue;
       for (const targetId of n.linked) {
         if (targetId <= n.id) continue;
-        if (lockedNodeIds.has(targetId)) continue;
         const other = lookup.get(targetId);
         if (!other) continue;
         if (other.type === "ClassStart" || other.type === "Mastery" || other.type === "OnlyImage") {
@@ -1258,7 +1234,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const mainEdges = useMemo(
     () => (layout ? buildPrecomputedEdges(layout.nodes, nodeMap) : []),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [layout, nodeMap, lockedNodeIds],
+    [layout, nodeMap],
   );
 
   const centerAscEdges = useMemo(
@@ -1272,7 +1248,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           )
         : [],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [centerAscProjection, lockedNodeIds],
+    [centerAscProjection],
   );
 
   const classPortraitAssets = useMemo(() => {
@@ -1285,7 +1261,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     for (const n of nodesList) {
       if (n.type === "OnlyImage") continue;
       if (game === "poe2" && n.type === "Mastery") continue;
-      if (lockedNodeIds.has(n.id)) continue;
       if (game === "poe2" && n.type === "ClassStart" && !hasClassStartFrame) continue;
       const { baseR, frameMult } = getNodeRadiusMetrics(n, game);
       out.push({
@@ -1301,7 +1276,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const renderableMainNodes = useMemo(
     () => (layout ? buildRenderableNodes(layout.nodes, layout.game) : []),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [layout, lockedNodeIds, hasClassStartFrame],
+    [layout, hasClassStartFrame],
   );
 
   const renderableCenterNodes = useMemo(
@@ -1310,7 +1285,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         ? buildRenderableNodes(centerAscProjection.nodes, layout.game)
         : [],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [layout, centerAscProjection, lockedNodeIds, hasClassStartFrame],
+    [layout, centerAscProjection, hasClassStartFrame],
   );
 
   // 트리 버전 변경 시 스프라이트 매니페스트 및 시트 이미지 비동기 프리로드
@@ -1365,7 +1340,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       y: (minY + maxY) / 2,
       zoom: Math.max(0.025, zoom),
     };
-    if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+    dismissTreeHover();
     scheduleCanvasDraw(false);
   };
 
@@ -1419,7 +1394,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (targets.length === 1) {
       // 단일 추천 노드는 주변 연결 경로가 함께 보이도록 적정 줌(0.18)으로 중앙 정렬
       camRef.current = { x: targets[0].x, y: targets[0].y, zoom: 0.18 };
-      if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+      dismissTreeHover();
       scheduleCanvasDraw(false);
     } else {
       fitNodes(targets);
@@ -1452,17 +1427,24 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       // 확대·축소하는 동안 커서 아래를 지나가는 노드마다 툴팁이 뜨지 않게 호버를 닫고 잠시 쉰다
-      cancelPendingHover();
+      dismissTreeHover();
       suppressHoverUntilRef.current = performance.now() + WHEEL_HOVER_COOLDOWN_MS;
-      if (!mobilePinnedRef.current && !tooltipHoverRef.current && hoveredRef.current) {
-        setHovered(null);
-      }
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
       camRef.current.zoom = Math.min(0.45, Math.max(0.018, camRef.current.zoom * factor));
       scheduleCanvasDraw(true);
     };
+    const onScroll = (e: Event) => {
+      // 문서나 트리의 상위 스크롤 영역이 움직이면 이전 화면 좌표에서 예약한 호버가 무효가 된다.
+      if (e.target === window || e.target === document || (e.target instanceof Element && e.target.contains(canvas))) {
+        dismissTreeHover();
+      }
+    };
     canvas.addEventListener("wheel", onWheel, { passive: false });
-    return () => canvas.removeEventListener("wheel", onWheel);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      canvas.removeEventListener("wheel", onWheel);
+      window.removeEventListener("scroll", onScroll, true);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout, visible]);
 
@@ -1744,14 +1726,17 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       }
     }
 
+    const canDrawNode = (id: number) => !lockedNodeIds.has(id) || unlockPreviewIds.has(id);
+
     // 0.5) 클러스터·주요 노드·숙련 배경 문양(activeEffectImage) — 네이티브 Layer 15(연결선·노드 뒤)
     if (manifest && effectNodes.length > 0) {
       if (layout.game === "poe2") {
-        // PoE2: OnlyImage(항상 alpha 0.15) + 주요/핵심 노드 activeEffectImage(미할당 0.15 / 할당 시 0.95 점등)
+        // PoE2 배경 문양은 미할당일 때 흐리고, 선행 노드를 가리키면 원래 실루엣을 녹색으로 표시한다.
         const effectDiameter = 760 * cam.zoom;
         if (effectDiameter >= 14) {
           const half = effectDiameter / 2;
           for (const n of effectNodes) {
+            if (!canDrawNode(n.id)) continue;
             const sx = toScreenX(n.x);
             const sy = toScreenY(n.y);
             if (
@@ -1767,8 +1752,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             if (!bgRect) continue;
             const isAllocEff =
               n.type !== "OnlyImage" && (allocSet.has(n.id) || addedSet.has(n.id));
-            ctx.globalAlpha = isAllocEff ? 0.95 : 0.15;
+            const preview = unlockPreviewIds.has(n.id);
+            ctx.globalAlpha = preview ? 0.65 : isAllocEff ? 0.95 : 0.15;
+            if (preview) ctx.filter = UNLOCK_PREVIEW_FILTER;
             drawSpriteCentered(ctx, images, bgRect, sx, sy, effectDiameter);
+            if (preview) ctx.filter = "none";
           }
           ctx.globalAlpha = 1;
         }
@@ -1776,6 +1764,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         // PoE1: 할당된 숙련(Mastery) 노드의 masteryActiveEffect 문양 점등
         ctx.globalAlpha = 0.85;
         for (const n of effectNodes) {
+          if (!canDrawNode(n.id)) continue;
           const isAllocEff = allocSet.has(n.id) || addedSet.has(n.id);
           if (!isAllocEff) continue;
           const entry = manifest.icons[n.activeEffectImage!];
@@ -1842,7 +1831,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       const bucketInactiveAsc: PrecomputedEdge[] = [];
       const bucketNormal: PrecomputedEdge[] = [];
       const bucketAsc: PrecomputedEdge[] = [];
-      const bucketUnseen: PrecomputedEdge[] = [];
+      const bucketUnlockPreview: PrecomputedEdge[] = [];
       const bucketGoldAlloc: PrecomputedEdge[] = [];
       const specialEdges: PrecomputedEdge[] = [];
       const hasHoverPreview = hoverPreviewSet.size > 1;
@@ -1855,6 +1844,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         }
         const aId = e.a.id;
         const bId = e.b.id;
+        if (!canDrawNode(aId) || !canDrawNode(bId)) continue;
+        if (unlockPreviewIds.has(aId) || unlockPreviewIds.has(bId)) {
+          bucketUnlockPreview.push(e);
+          continue;
+        }
         const nAlloc = allocSet.has(aId);
         const oAlloc = allocSet.has(bId);
         const isCurrentEdge = nAlloc && oAlloc;
@@ -1895,9 +1889,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           continue;
         }
 
-        if (previewUnlockedIds.has(aId) || previewUnlockedIds.has(bId)) {
-          bucketUnseen.push(e);
-        } else if (
+        if (
           e.ascendancy &&
           e.ascendancy !== selectedAscendancy &&
           e.ascendancy !== secondaryAscendancy
@@ -1914,10 +1906,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       strokeEdgeBucket(bucketNormal, "rgba(110, 128, 165, 0.28)", Math.max(0.9, cam.zoom * 12));
       strokeEdgeBucket(bucketAsc, "rgba(175, 162, 134, 0.42)", Math.max(0.9, cam.zoom * 14));
       strokeEdgeBucket(
-        bucketUnseen,
-        hovered?.node.id === UNSEEN_PATH_NODE_ID
-          ? "rgba(134, 239, 172, 0.5)"
-          : "rgba(167, 139, 250, 0.58)",
+        bucketUnlockPreview,
+        "rgba(134, 239, 172, 0.75)",
         Math.max(1.1, cam.zoom * 14),
       );
       strokeEdgeBucket(bucketGoldAlloc, "#e5b869", Math.max(1.8, cam.zoom * 26));
@@ -2064,6 +2054,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const item = items[i];
         const n = item.node;
         if (n.x < nodeMinX || n.x > nodeMaxX || n.y < nodeMinY || n.y > nodeMaxY) continue;
+        if (!canDrawNode(n.id)) continue;
 
         const sx = toScreenX(n.x);
         const sy = toScreenY(n.y);
@@ -2075,13 +2066,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const isAllocatableByJewel = !isAlloc && hoveredAllocatableSet.has(n.id);
         const socketSlot = item.isSocket ? jewelSlotByNodeId.get(n.id) : undefined;
         const equippedJewel = socketSlot?.item ?? null;
-        const isAdded = addedSet.has(n.id);
-        const isRefunded = refundedSet.has(n.id);
+        const isPreview = unlockPreviewIds.has(n.id);
+        const isAdded = !isPreview && addedSet.has(n.id);
+        const isRefunded = !isPreview && refundedSet.has(n.id);
         // 현재 할당·직접 부여 노드는 활성 외형을 유지하고, 추천 추가 노드를 겹쳐 점등
         const isActive = isAlloc || isGranted || isAdded;
         const isCanAlloc = !isAlloc && canAllocSet.has(n.id);
         const isHit = matchedSet.has(n.id);
-        const isSinTarget = sinHighlightSet.has(n.id);
+        const isSinTarget = !isPreview && sinHighlightSet.has(n.id);
         const sinRank = sinRankMap.get(n.id);
         const isHov =
           hovered?.node.id === n.id && Boolean(hovered.isCenterCopy) === isCenterPass;
@@ -2112,15 +2104,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.stroke();
         }
 
-        // 선행 노드 호버 미리보기: 미할당 선행 노드를 올렸을 때 해금될 히든 노드를 강조
-        if (!isAlloc && previewUnlockedIds.has(n.id)) {
-          const isOracle = Boolean(n.unlockConstraintAscendancy);
+        // 선행 노드를 가리키면 아직 잠긴 종속 노드를 강조한다.
+        if (isPreview) {
           ctx.save();
           ctx.beginPath();
           ctx.arc(sx, sy, r * frameMult + 3, 0, Math.PI * 2);
-          ctx.fillStyle = isOracle ? "rgba(74, 222, 128, 0.16)" : "rgba(139, 92, 246, 0.2)";
+          ctx.fillStyle = "rgba(74, 222, 128, 0.16)";
           ctx.fill();
-          ctx.strokeStyle = isOracle ? "rgba(134, 239, 172, 0.75)" : "rgba(196, 181, 253, 0.85)";
+          ctx.strokeStyle = "rgba(134, 239, 172, 0.85)";
           ctx.lineWidth = Math.max(1.4, r * 0.14);
           ctx.stroke();
           ctx.restore();
@@ -2191,6 +2182,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         if (manifest && r >= 2.8) {
           const iconRect = resolveNodeIcon(effNode, manifest, isActive, isCanAlloc);
           const frameRect = resolveNodeFrame(effNode, manifest, isActive, isCanAlloc);
+          if (isPreview) ctx.filter = UNLOCK_PREVIEW_FILTER;
 
           if (iconRect) {
             if (r >= 5.5) {
@@ -2202,7 +2194,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ctx.fillStyle = "#0b0e16";
               ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
               // PoE2 active/disabled 공용 시트는 추가 fillRect 대신 globalAlpha 감광으로 동등 표현
-              if (isPoe2 && !isActive) ctx.globalAlpha = 0.48;
+              if (isPoe2 && !isActive && !isPreview) ctx.globalAlpha = 0.48;
               drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 2.08);
               if (isPoe2 && !isActive) ctx.globalAlpha = 1;
               if (isRefunded && drewIcon) {
@@ -2215,7 +2207,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ctx.restore();
             } else {
               // 축소 뷰(수천 노드 동시 가시): 노드당 stencil clip을 생략하고 프레임 내접 크기로 그려 60fps 유지
-              const dimPoe2 = isPoe2 && !isActive;
+              const dimPoe2 = isPoe2 && !isActive && !isPreview;
               if (dimPoe2) ctx.globalAlpha = 0.48;
               drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 1.56);
               if (dimPoe2) ctx.globalAlpha = 1;
@@ -2232,6 +2224,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               r * 2 * frameMult,
             );
           }
+          if (isPreview) ctx.filter = "none";
         }
 
         // 장착된 주얼이 있는 주얼 소켓 노드는 공식 주얼 WebP 아트워크 + 희귀도 링 오버레이 렌더링
@@ -2283,7 +2276,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         if (!drewIcon && !drewFrame) {
           ctx.beginPath();
           ctx.arc(sx, sy, r, 0, Math.PI * 2);
-          if (isAdded) {
+          if (isPreview) {
+            ctx.fillStyle = "#166534";
+            ctx.strokeStyle = "#86efac";
+          } else if (isAdded) {
             ctx.fillStyle = "#0891b2";
             ctx.strokeStyle = "#67e8f9";
           } else if (isAlloc) {
@@ -2406,9 +2402,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             ctx.stroke();
             ctx.restore();
           } else if (
-            n.unlockConstraintNodes?.length &&
-            !n.unlockConstraintAscendancy &&
-            !previewUnlockedIds.has(n.id) &&
+            passivePrerequisites(n).length &&
+            !passiveUnlockAscendancy(n) &&
+            !isPreview &&
             !isAlloc
           ) {
             ctx.save();
@@ -2428,7 +2424,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           );
           const showCanvasPill =
             specialBadges.length > 0 &&
-            (!n.unlockConstraintAscendancy || n.type !== "Normal" || previewUnlockedIds.has(n.id));
+            (!passiveUnlockAscendancy(n) || n.type !== "Normal" || isPreview);
           if (showCanvasPill) {
             const tone = specialBadges[0].tone;
             const pal = SPECIAL_CANVAS_COLORS[tone];
@@ -2522,7 +2518,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     hoveredDelta,
     hovered,
     lockedNodeIds,
-    previewUnlockedIds,
+    unlockPreviewIds,
     atlas,
     selectedClass,
     selectedAscendancy,
@@ -2572,7 +2568,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const dx = n.x - wx;
         if (dx > quickCap || dx < -quickCap) continue;
         const dy = n.y - wy;
-        if (dy > quickCap || dy < -quickCap) continue;
+        if (dy > quickCap || dy < -quickCap || lockedNodeIds.has(n.id)) continue;
         const hitR = Math.max(item.baseR * item.frameMult * 1.15, minWorldR);
         const d2 = dx * dx + dy * dy;
         if (d2 <= hitR * hitR && d2 < bestD2) {
@@ -2606,6 +2602,22 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     pendingHoverPosRef.current = null;
   };
 
+  // 트리를 움직이면 마우스·터치 모두 기존 대상과 열기·닫기 예약을 즉시 버린다.
+  const dismissTreeHover = () => {
+    cancelPendingHover();
+    clearHideTimer();
+    tooltipHoverRef.current = false;
+    setHoveredPrerequisite(null);
+    if (hoveredRef.current) {
+      hoveredRef.current = null;
+      setHovered(null);
+    }
+    if (mobilePinnedRef.current) {
+      mobilePinnedRef.current = false;
+      setMobilePinned(false);
+    }
+  };
+
   // 커서가 노드 위에서 HOVER_DWELL_MS 동안 멈춰야 툴팁을 띄운다 (훑고 지나가거나 스크롤 이동 중 팝업 차단)
   const schedulePendingHover = (hit: HoverTarget, clientX: number, clientY: number) => {
     cancelPendingHover();
@@ -2616,7 +2628,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       const next = pendingHoverRef.current;
       pendingHoverRef.current = null;
       pendingHoverPosRef.current = null;
-      if (!next || hasOpenPopupsRef.current || mobilePinnedRef.current) return;
+      if (!next || !visibleRef.current || dragRef.current.active || hasOpenPopupsRef.current || mobilePinnedRef.current) return;
       clearHideTimer();
       setHovered(next);
     }, HOVER_DWELL_MS);
@@ -2624,10 +2636,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
   useEffect(() => {
     if (visible) return;
-    clearHideTimer();
-    cancelPendingHover();
-    setHovered(null);
-    setMobilePinned(false);
+    dismissTreeHover();
     setAttrPicker(null);
   }, [visible]);
 
@@ -2651,20 +2660,21 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (mobilePinnedRef.current) return;
     clearHideTimer();
     hideTimerRef.current = window.setTimeout(() => {
+      hideTimerRef.current = null;
       if (!tooltipHoverRef.current && !hasOpenPopupsRef.current && !mobilePinnedRef.current) {
         setHovered(null);
       }
     }, 150);
   };
 
-  // 다른 노드로 옮겨 가는 중: 이미 닫기 예약이 있으면 그대로 두어 훑는 동안 이전 툴팁이 남지 않게 한다
+  // 노드와 조작 가능한 툴팁 사이의 짧은 간격을 건널 때만 닫기를 잠시 미룬다.
   const ensureHideScheduled = () => {
     if (hideTimerRef.current === null) scheduleHideTooltip();
   };
 
   // PoE2 매커니즘 팝업이 닫혔을 때 커서가 툴팁 밖에 있으면 고정돼 있던 부모 툴팁을 자연스럽게 닫음
   useEffect(() => {
-    if (!hasOpenPopups && !tooltipHoverRef.current && !mobilePinnedRef.current) {
+    if (!hasOpenPopups && hoveredRef.current && !tooltipHoverRef.current && !mobilePinnedRef.current) {
       scheduleHideTooltip();
     }
   }, [hasOpenPopups]);
@@ -2697,7 +2707,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
   // 데스크톱 클릭 및 모바일 노드 인스펙트 카드의 [할당/해제] 공통 실행기
   const executeNodeAction = (node: TreeLayoutNode, fromTouchSheet = false) => {
-    if (busy) return;
+    if (busy || lockedNodeIds.has(node.id)) return;
     if (node.type === "ClassStart" || node.type === "OnlyImage") {
       setAttrPicker(null);
       return;
@@ -2829,6 +2839,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     };
     wasPinchRef.current = true;
     dragRef.current.moved = true;
+    dismissTreeHover();
     if (attrPicker) setAttrPicker(null);
   };
 
@@ -2842,6 +2853,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       return;
     }
     // 터치: 포인터 캡처로 부드러운 팬 · 2손가락 핀치 줌 지원
+    cancelPendingHover();
+    setHoveredPrerequisite(null);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -2864,13 +2877,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       if (dragRef.current.active) {
         const dx = e.clientX - dragRef.current.lx;
         const dy = e.clientY - dragRef.current.ly;
-        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-          if (!dragRef.current.moved) {
-            // 드래그로 트리를 옮기기 시작하면 툴팁을 닫는다
-            cancelPendingHover();
-            clearHideTimer();
-            if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
-          }
+        if (!dragRef.current.moved) {
+          // 누른 지점에서 이동량을 누적해 느린 드래그가 노드 클릭으로 처리되지 않게 한다.
+          if (Math.hypot(dx, dy) <= 3) return;
+          dismissTreeHover();
           dragRef.current.moved = true;
           if (attrPicker) setAttrPicker(null);
         }
@@ -2883,7 +2893,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       }
       // 터치 후 다시 PC 마우스를 움직이면 하단 고정 인스펙트 모드를 풀고 기존 플로팅 호버로 복귀
       if (mobilePinnedRef.current && supportsFineMouseHover()) {
-        setMobilePinned(false);
+        dismissTreeHover();
       } else if (mobilePinnedRef.current) {
         return;
       }
@@ -2895,12 +2905,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ? { sx: e.nativeEvent.offsetX, sy: e.nativeEvent.offsetY }
           : undefined;
       const hit = findNearestNode(e.clientX, e.clientY, false, localPos);
+      const current = hoveredRef.current;
       if (!hit) {
+        setHoveredPrerequisite(null);
         cancelPendingHover();
-        if (!tooltipHoverRef.current && hoveredRef.current) scheduleHideTooltip();
+        if (current && !tooltipHoverRef.current) {
+          const box = tooltipRef.current?.getBoundingClientRect();
+          if (box && e.clientX >= box.left - 10 && e.clientX <= box.right + 10 &&
+            e.clientY >= box.top - 10 && e.clientY <= box.bottom + 10) {
+            ensureHideScheduled();
+          } else {
+            dismissTreeHover();
+          }
+        }
         return;
       }
-      const current = hoveredRef.current;
+      if (current && !isSameHoverTarget(current, hit)) dismissTreeHover();
+      setHoveredPrerequisite(unlockDependentsByReq.has(hit.node.id) ? hit.node.id : null);
       if (current && isSameHoverTarget(current, hit)) {
         // 같은 노드 위에서 움직이는 중: 새 객체로 다시 그리지 않는다
         cancelPendingHover();
@@ -2919,7 +2940,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         }
         return;
       }
-      if (current) ensureHideScheduled();
       schedulePendingHover(hit, e.clientX, e.clientY);
       return;
     }
@@ -2954,6 +2974,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       const dy = e.clientY - dragRef.current.ly;
       if (!dragRef.current.moved && Math.hypot(dx, dy) > 6) {
         dragRef.current.moved = true;
+        dismissTreeHover();
         if (attrPicker) setAttrPicker(null);
       }
       if (dragRef.current.moved) {
@@ -2970,13 +2991,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const isDesktopPointer =
       e.pointerType === "mouse" || (e.pointerType === "pen" && supportsFineMouseHover());
     if (isDesktopPointer) {
+      if (!dragRef.current.active) return;
       const wasMoved = dragRef.current.moved;
       dragRef.current.active = false;
       if (wasMoved) {
         // 드래그를 마친 직후 커서 아래 노드의 툴팁이 바로 뜨지 않게 잠시 쉰다
         suppressHoverUntilRef.current = performance.now() + DRAG_HOVER_COOLDOWN_MS;
       }
-      if (!wasMoved && !busy) {
+      if (!wasMoved) {
         const useTouchSheet = shouldUseTouchInspectSheet(e.pointerType);
         const hit = findNearestNode(e.clientX, e.clientY, useTouchSheet);
         if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
@@ -3042,6 +3064,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   };
 
   const handlePointerCancel: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
+    dismissTreeHover();
     touchPointersRef.current.delete(e.pointerId);
     if (touchPointersRef.current.size < 2) {
       pinchRef.current = null;
@@ -3423,7 +3446,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         )
                       : 0.14;
                     camRef.current = { x: bg.x, y: bg.y, zoom: Math.max(0.03, zoom) };
-                    if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+                    dismissTreeHover();
                     scheduleCanvasDraw(false);
                   }
                 }}
@@ -3525,7 +3548,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               title={t("축소", "Zoom out")}
               onClick={() => {
                 camRef.current.zoom = Math.max(0.018, camRef.current.zoom * 0.8);
-                if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+                dismissTreeHover();
                 scheduleCanvasDraw(false);
               }}
             >
@@ -3537,7 +3560,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               title={t("확대", "Zoom in")}
               onClick={() => {
                 camRef.current.zoom = Math.min(0.45, camRef.current.zoom * 1.25);
-                if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+                dismissTreeHover();
                 scheduleCanvasDraw(false);
               }}
             >
@@ -3568,10 +3591,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerCancel}
             onPointerLeave={(e) => {
-              if (e.pointerType === "mouse") {
+              if (e.pointerType === "mouse" || e.pointerType === "pen") {
                 dragRef.current.active = false;
                 cancelPendingHover();
-                scheduleHideTooltip();
+                setHoveredPrerequisite(null);
+                if (e.relatedTarget instanceof Node && tooltipRef.current?.contains(e.relatedTarget)) {
+                  clearHideTimer();
+                } else if (!mobilePinnedRef.current && !hasOpenPopupsRef.current) {
+                  dismissTreeHover();
+                }
               }
             }}
           />
@@ -3636,7 +3664,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             : hovNode;
           const grantedSources = grantedNodeSources.get(hovNode.id);
           const hovWs = allocSet.has(hovNode.id) ? getNodeWeaponSet(hovNode.id) : 0;
-          const hovPrereqs = (hovNode.unlockConstraintNodes ?? [])
+          const hovPrereqs = passivePrerequisites(hovNode)
             .map((id) => nodeMap.get(id))
             .filter((req): req is TreeLayoutNode => Boolean(req))
             .map((req) => ({ node: req, allocated: allocSet.has(req.id) }));
@@ -3855,7 +3883,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           const pinEff = isAlloc ? resolveEffectiveNode(pinNode) : pinNode;
           const grantedSources = grantedNodeSources.get(pinNode.id);
           const pinWs = isAlloc ? getNodeWeaponSet(pinNode.id) : 0;
-          const pinPrereqs = (pinNode.unlockConstraintNodes ?? [])
+          const pinPrereqs = passivePrerequisites(pinNode)
             .map((id) => nodeMap.get(id))
             .filter((req): req is TreeLayoutNode => Boolean(req))
             .map((req) => ({ node: req, allocated: allocSet.has(req.id) }));

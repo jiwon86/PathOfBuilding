@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 from typing import Any, AsyncGenerator, AsyncIterator, Callable, Literal
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
@@ -504,6 +505,28 @@ def create_app(
             thread_name_prefix="pob-web-io",
         )
         loop.set_default_executor(io_pool)
+        # 공개 운영(기본 엔진 팩토리) 또는 명시적 POB_PREWARM=1 환경에서 카탈로그·기본 트리·대기 풀을 비동기로 예열한다.
+        prewarm_env = os.environ.get("POB_PREWARM")
+        should_prewarm = (
+            prewarm_env == "1"
+            if prewarm_env is not None
+            else (
+                public_mode
+                and engine_factory is None
+                and sessions._standby_per_game > 0
+            )
+        )
+        if should_prewarm:
+            def _run_prewarm() -> None:
+                for game in ("poe2", "poe1"):
+                    try:
+                        sessions.prewarm_game(game)  # type: ignore[arg-type]
+                    except Exception:
+                        _LOG.warning("Background %s prewarm failed", game, exc_info=True)
+
+            threading.Thread(
+                target=_run_prewarm, name="pob-web-prewarm", daemon=True
+            ).start()
         try:
             yield
         finally:
@@ -642,6 +665,8 @@ def create_app(
         except TranslationInputError as exc:
             return _error_response(str(exc))
         except TranslationBusyError as exc:
+            # 일시적 번역 동시성 포화 503을 실제 서버 오류와 분리 계측하도록 표시한다.
+            request.state.analytics_translate_busy = True
             return _error_response(str(exc), 503)
         except TranslationError as exc:
             return _error_response(str(exc), 502)
@@ -1359,6 +1384,8 @@ def create_app(
                     result = engine.compatible_supports(group, replace_index=replace_index)
                 for row in result["supports"]:
                     row["iconUrl"] = artwork.gem_icon_url(session.game, row)
+                for row in result.get("compatibleActives") or ():
+                    row["iconUrl"] = artwork.gem_icon_url(session.game, row)
                 return _clean_json(result)
 
             return JSONResponse(
@@ -1377,6 +1404,9 @@ def create_app(
                 raise WebInputError("젬 편집 요청에는 group과 index가 필요합니다")
 
             def apply(engine: Engine) -> None:
+                support_flag = body.get("support")
+                if support_flag is not None and not isinstance(support_flag, bool):
+                    raise WebInputError("support는 불리언이어야 합니다")
                 engine.patch_gem(
                     body["group"],
                     body["index"],
@@ -1386,6 +1416,7 @@ def create_app(
                     enabled=body.get("enabled"),
                     count=body.get("count"),
                     skill_part=body.get("skillPart"),
+                    support=support_flag,
                 )
 
             state = await asyncio.to_thread(

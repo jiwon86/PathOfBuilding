@@ -178,6 +178,21 @@ def test_unique_database_can_be_filtered(engine: Engine) -> None:
     assert all(line in detail["raw"] for line in detail["unsupportedLines"])
 
 
+def test_flask_buff_lines_pob_cannot_model_are_reported(engine: Engine) -> None:
+    # 플라스크(PoE2에서는 참) 버프 줄은 아이템 문구가 아니라 베이스 데이터에서 온다. Corundum Flask의
+    # 두 번째 버프 줄은 PoB가 읽지 못해 계산에서 빠지므로, 다른 줄처럼 계산되지 않는 줄로 보고한다.
+    line = "Cannot be Stunned if you've been Stunned during Effect"
+    slot = engine.equip("Flask 1", raw="Rarity: NORMAL\nCorundum Flask")
+    assert slot["item"]["unsupportedLines"] == [line]
+    assert engine.diagnostics()["unsupported"]["items"] == [
+        {"slot": "Flask 1", "item": slot["item"]["name"], "lines": [line]}
+    ]
+    # 버프 줄을 모두 읽을 수 있는 베이스는 아무것도 보고하지 않는다.
+    ruby = engine.equip("Flask 1", raw="Rarity: NORMAL\nRuby Flask")
+    assert ruby["item"]["unsupportedLines"] == []
+    assert engine.diagnostics()["unsupported"]["items"] == []
+
+
 def test_timeless_jewel_needs_real_zlib_and_leaves_no_cache_behind(
     engine: Engine, repo_root: Path
 ) -> None:

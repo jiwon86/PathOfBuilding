@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from pob_ai.engine import Engine, default_poe2_repo_root
+from pob_ai.engine import Engine, blocking_warnings, default_poe2_repo_root
 from pob_ai.validate import profile
 from pob_ai.validate import (
     CAUTION,
@@ -12,6 +12,7 @@ from pob_ai.validate import (
     describe,
     honest_combat_config,
     judge,
+    temporary_flask_slots,
 )
 
 POB2_ROOT = default_poe2_repo_root()
@@ -279,3 +280,108 @@ def test_a_gem_an_item_also_grants_is_no_granted_skill(poe2_engine: Engine) -> N
     prof = describe(e)
     assert not prof.get("manualGrantedSkills")
     assert not any(f.rule == "granted-skill" for f in judge(prof))
+
+
+# 참 한 칸이 있는 벨트와, 화염 저항을 상한 아래(50%)까지만 채우는 반지 두 개.
+_CHARM_BELT = """Rarity: RARE
+Probe Clasp
+Heavy Belt
+Item Level: 80
+Implicits: 2
+25% increased Stun Threshold
+Has 1 Charm Slot
++60 to maximum Life
+"""
+_FIRE_RINGS = (
+    """Rarity: RARE
+Probe Loop
+Ruby Ring
+Item Level: 80
+Implicits: 1
++30% to Fire Resistance
++40% to Fire Resistance
+""",
+    """Rarity: RARE
+Probe Band
+Ruby Ring
+Item Level: 80
+Implicits: 1
++30% to Fire Resistance
++50 to Intelligence
+""",
+)
+
+
+@pytest.mark.skipif(not HAS_POB2, reason="PoB2 checkout required")
+def test_a_resistance_only_a_ticked_charm_caps_is_a_caution(
+    poe2_engine: Engine,
+) -> None:
+    """참은 조건을 만족한 몇 초 동안만 효과가 있다. 켜 둔 Ruby Charm이 채운 화염 저항 상한은 플라스크처럼
+    상자를 끈 수치로 다시 본다."""
+    e = poe2_engine
+    e.new_build("Charm capped resistance")
+    e.set_level(90)
+    e.set_class("Sorceress", "Stormweaver")
+    e.set_skills([{"gems": [{"name": "Spark", "level": 20, "quality": 0}]}])
+    e.equip("Belt", raw=_CHARM_BELT)
+    # PoB2 데이터에서 버프 문구가 빈 Cleansing Charm은 빈 줄을 계산되지 않는 줄로 보고하지 않는다.
+    cleansing = e.equip("Charm 1", raw="Rarity: NORMAL\nCleansing Charm\n")
+    assert cleansing["item"]["unsupportedLines"] == []
+    for slot, raw in zip(("Ring 1", "Ring 2"), _FIRE_RINGS):
+        e.equip(slot, raw=raw)
+    e.equip("Charm 1", raw="Rarity: NORMAL\nRuby Charm\n", flask_active=True)
+    assert temporary_flask_slots(e.item_slots()) == ["Charm 1"]
+    # 사용자가 고정한 참은 그대로 둔다.
+    assert temporary_flask_slots(e.item_slots(), {"Charm 1"}) == []
+
+    prof = describe(e)
+    unticked = prof["circumstances"]["flasksNotInUse"]
+    assert prof["stats"]["FireResist"] >= 75 > unticked["FireResist"]
+    findings = [f for f in judge(prof) if f.rule == "resistances-without-flasks"]
+    assert [(f.weight, f.message.rsplit(": ", 1)[1]) for f in findings] == [
+        (CAUTION, f"fire {unticked['FireResist']:.0f}%")
+    ]
+
+
+@pytest.mark.skipif(not HAS_POB2, reason="PoB2 checkout required")
+def test_weapon_set_passives_past_their_points_are_an_error(
+    poe2_engine: Engine,
+) -> None:
+    """무기 세트 포인트보다 많이 할당한 무기 세트 패시브는 오류다. 반면 한쪽 세트에 포인트가 남았다는
+    PoB2 안내는 결함이 아니므로 차단 경고로 세지 않는다."""
+    e = poe2_engine
+    e.new_build("Weapon set points")
+    e.set_level(90)
+    e.set_class("Sorceress", "Stormweaver")
+    e.set_skills([{"gems": [{"name": "Spark", "level": 20, "quality": 0}]}])
+    reachable = [
+        n
+        for n in e.nodes(paths=True, max_path_dist=40)
+        if not n["allocated"]
+        and n.get("path")
+        and n["type"] in ("Normal", "Notable")
+        and not n.get("ascendancy")
+    ]
+    near = min((n for n in reachable if len(n["path"]) == 3), key=lambda n: n["id"])
+    e.allocate(near["id"], weapon_set=1)
+    prof = describe(e)
+    # 무기 세트 포인트 수는 검증 프로필이 아니라 엔진 요약에 있다.
+    used = e.summary()["points"]["weaponSet1Used"]
+    spare = f"You have {used} Weapon set 2 passives available"
+    assert spare in prof["warnings"]
+    assert spare not in blocking_warnings(prof["warnings"])
+    assert not [f for f in judge(prof) if "Weapon set" in f.message]
+
+    far = min(
+        (n for n in reachable if 26 <= len(n["path"]) <= 32), key=lambda n: n["id"]
+    )
+    e.allocate(far["id"], weapon_set=1)
+    prof = describe(e)
+    points = e.summary()["points"]
+    over = points["weaponSet1Used"] - points["weaponSetAvailable"]
+    assert over > 0
+    (finding,) = [f for f in judge(prof) if "weapon set 1 passives" in f.message]
+    assert finding.weight == ERROR
+    assert finding.message == (
+        f"Path of Building warns: You have allocated {over} too many weapon set 1 passives"
+    )

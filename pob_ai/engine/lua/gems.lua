@@ -46,33 +46,69 @@ local function typeExpression(ids)
 end
 
 --- Find a gem by its exact name (case-insensitive). Supports are accepted with or without " Support".
-function M.find(name, preferSupport)
+function M.find(name, preferSupport, explicitSupport)
 	local key = name:lower()
-	local supportId = data.gemForBaseName[key .. " support"]
-	local gemId = (preferSupport and supportId) or data.gemForBaseName[key] or supportId
-	local gemData = gemId and data.gems[gemId]
+	local supportKey = key .. " support"
+	local exactId = data.gemForBaseName[key]
+	local supportId = data.gemForBaseName[supportKey]
+	local function matchesKind(cand)
+		if not cand or not cand.grantedEffect then
+			return false
+		end
+		if explicitSupport == nil then
+			return true
+		end
+		return (cand.grantedEffect.support == true) == explicitSupport
+	end
+	local firstId, secondId
+	if preferSupport then
+		firstId, secondId = supportId, exactId
+	else
+		firstId, secondId = exactId, supportId
+	end
+	local gemData
+	for _, id in ipairs({ firstId, secondId }) do
+		local cand = id and data.gems[id]
+		if matchesKind(cand) then
+			gemData = cand
+			break
+		end
+	end
 	-- PoB2 renames its generic Spectre and Companion entries after building the native name index.
 	if not gemData then
 		for _, candidate in pairs(data.gems) do
-			if candidate.name:lower() == key then
+			local cname = candidate.name and candidate.name:lower()
+			if (cname == key or (explicitSupport ~= false and cname == supportKey)) and matchesKind(candidate) then
 				gemData = candidate
 				break
 			end
 		end
 	end
 	if not gemData then
+		if explicitSupport ~= nil then
+			local kindLabel = explicitSupport and "support" or "skill"
+			support.fail("unknown_gem", "Path of Building has no " .. kindLabel .. " gem named '" .. name .. "'")
+		end
 		support.fail("unknown_gem", "Path of Building has no gem named '" .. name .. "'")
 	end
 	return gemData
 end
 
---- A gem instance for a socket group from {name, level?, quality?, enabled?, count?}. `where` names
+--- A gem instance for a socket group from {name, level?, quality?, enabled?, count?, support?}. `where` names
 --- the place in error messages. SkillsTab:ProcessSocketGroup has to run on the group afterwards.
 function M.instance(spec, where, preferSupport)
 	if type(spec) ~= "table" then
 		support.fail("invalid_argument", where .. ": every gem must be an object with a 'name'")
 	end
-	local gemData = M.find(support.required(spec, "name", "string"), preferSupport)
+	local explicitSupport = support.optional(spec, "support", "boolean")
+	if explicitSupport ~= nil then
+		preferSupport = explicitSupport
+	end
+	local gemData = M.find(support.required(spec, "name", "string"), preferSupport, explicitSupport)
+	if explicitSupport ~= nil and (gemData.grantedEffect.support == true) ~= explicitSupport then
+		local kindLabel = explicitSupport and "support" or "skill"
+		support.fail("invalid_argument", where .. ": " .. gemData.name .. " is not a " .. kindLabel .. " gem")
+	end
 	if gemData.grantedEffect.imbuedOnly then
 		support.fail("invalid_argument", where .. ": " .. gemData.name .. " is only ever a skill's imbued support and cannot be socketed")
 	end
@@ -252,14 +288,23 @@ function M.change(spec, where, patch)
 	end
 	local instance, edits
 	if not removes then
-		local preferSupport = isPoE2 and index > 1
+		local explicitSupport = support.optional(spec, "support", "boolean")
+		-- Lua의 `and/or` 삼항식은 false를 거짓으로 취급하므로 명시적 if/else로 분기한다.
+		local preferSupport
+		if explicitSupport ~= nil then
+			preferSupport = explicitSupport
+		else
+			preferSupport = isPoE2 and index > 1
+		end
 		if name ~= nil then
 			name = support.required(spec, "name", "string")
 		end
 		local gemData = old and old.gemData
 		-- PoB2's active and support variants can have the same displayed name (Unleash).
-		local sameGem = patch and old and (name == nil or (gemData and (
-			gemData.name:lower() == name:lower() or gemData == M.find(name, preferSupport))))
+		local oldSupport = (gemData and gemData.grantedEffect and gemData.grantedEffect.support) == true
+		local sameKind = explicitSupport == nil or oldSupport == explicitSupport
+		local sameGem = patch and old and sameKind and (name == nil or (gemData and (
+			gemData.name:lower() == name:lower() or gemData == M.find(name, preferSupport, explicitSupport))))
 		if sameGem then
 			edits = gemEdits(spec, old, where)
 		else

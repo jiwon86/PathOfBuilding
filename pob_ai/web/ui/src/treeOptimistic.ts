@@ -13,6 +13,7 @@
  * Every server response replaces the prediction.
  */
 import type { BuildState, SlotEntry, TreeBatchOp, TreeLayout, TreeLayoutNode } from "./types";
+import { isPassiveUnlocked } from "./passiveNodeUnlock";
 
 export type WeaponSetMode = 0 | 1 | 2;
 
@@ -84,7 +85,8 @@ const isGlobalNode = (node: TreeLayoutNode) =>
 
 export function buildTreeGraph(layout: TreeLayout): TreeGraph {
   const nodes = new Map<number, TreeLayoutNode>();
-  for (const node of layout.nodes) nodes.set(node.id, node);
+  // 배경 문양에는 클릭이나 경로가 없으므로 양방향 그래프에서 제외한다.
+  for (const node of layout.nodes) if (node.type !== "OnlyImage") nodes.set(node.id, node);
   const sets = new Map<number, Set<number>>();
   const linkSet = (id: number) => {
     let set = sets.get(id);
@@ -92,7 +94,7 @@ export function buildTreeGraph(layout: TreeLayout): TreeGraph {
     return set;
   };
   // PoB links both ways; keep that even if one side of a pair is missing in the layout.
-  for (const node of layout.nodes) {
+  for (const node of nodes.values()) {
     for (const other of node.linked) {
       if (other === node.id || !nodes.has(other)) continue;
       linkSet(node.id).add(other);
@@ -205,7 +207,7 @@ class Work {
   }
 
   unlockMet(node: TreeLayoutNode): boolean {
-    return (node.unlockConstraintNodes ?? []).every((id) => this.allocated.has(id));
+    return isPassiveUnlocked(node, this.allocated);
   }
 
   isUnallocatedGlobal(node: TreeLayoutNode): boolean {
@@ -277,13 +279,13 @@ function nodesReachingStart(work: Work, mode: WeaponSetMode, starts: readonly nu
   const consider = (fromId: number, toNode: TreeLayoutNode) => {
     if (good.has(fromId) || !work.isAllocated(fromId) || !work.canPathThrough(mode, fromId)) return;
     const from = work.node(fromId);
-    if (!from || isStart(from) || from.type === "Mastery" || !canStep(from, toNode)) return;
+    if (!from || !work.unlockMet(from) || isStart(from) || from.type === "Mastery" || !canStep(from, toNode)) return;
     good.add(fromId);
     queue.push(fromId);
   };
   for (const startId of starts) {
     const start = work.node(startId);
-    if (!start) continue;
+    if (!start || !work.unlockMet(start)) continue;
     for (const id of work.links(startId)) consider(id, start);
   }
   for (let i = 0; i < queue.length; i++) {
@@ -308,7 +310,7 @@ function connectedNodes(work: Work): Set<number> {
   const connected = new Set<number>();
   for (const id of work.allocated) {
     const node = work.node(id);
-    if (!node) continue;
+    if (!node || !work.unlockMet(node)) continue;
     if (isStart(node) || work.items.grantedNodeIds.has(id)) {
       connected.add(id);
       continue;
@@ -513,6 +515,8 @@ function allocationPath(
     (from.ascendancy === to.ascendancy || (fromIsRoot && !to.ascendancy));
   for (let i = 0; i < queue.length; i++) {
     const nodeId = queue[i];
+    const node = work.node(nodeId);
+    if (!node || !work.unlockMet(node)) continue;
     if (nodeId === target) {
       const path: number[] = [];
       let cur = target;
@@ -530,8 +534,6 @@ function allocationPath(
       };
       return pathResult(path, cur, shortestPathNodes(target, dist, parentsOf));
     }
-    const node = work.node(nodeId);
-    if (!node || !work.unlockMet(node)) continue;
     for (const otherId of work.links(nodeId)) {
       const other = work.node(otherId);
       if (!other || dist.has(otherId) || !canStep(node, other, !prev.has(nodeId))) continue;

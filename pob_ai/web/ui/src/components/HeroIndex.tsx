@@ -1,6 +1,8 @@
 // PoE 다크 스톤 & 브론즈 미학의 메인 INDEX 검색 화면 ("Is Your Build Good?")
 
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  Suspense, lazy, useEffect, useMemo, useRef, useState, useSyncExternalStore,
+} from "react";
 import {
   ArrowRight,
   Clock,
@@ -34,6 +36,13 @@ const PoeAstrolabeCanvas = lazy(() =>
 const AstrolabeNebulaBackdrop: React.FC = () => (
   <div className="poe-astrolabe-backdrop" aria-hidden="true" />
 );
+
+const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+function subscribeMotionPreference(listener: () => void) {
+  motionPreference.addEventListener("change", listener);
+  return () => motionPreference.removeEventListener("change", listener);
+}
 
 // 네트워크 일시 단절 등으로 3D 청크 로드 실패 시 랜딩 페이지 전체 크래시 방지
 class AstrolabeErrorBoundary extends React.Component<
@@ -93,6 +102,10 @@ export const HeroIndex: React.FC<Props> = ({
 }) => {
   const { isKo, t } = useI18n();
   const { translateClass, ensurePack } = useGameI18n();
+  const reducedMotion = useSyncExternalStore(
+    subscribeMotionPreference,
+    () => motionPreference.matches,
+  );
   const [showClasses, setShowClasses] = useState(false);
   const [poe2Class, setPoe2Class] = useState("Sorceress");
   const [poe2Ascendancy, setPoe2Ascendancy] = useState("None");
@@ -232,17 +245,21 @@ export const HeroIndex: React.FC<Props> = ({
         if (file) void submitFile(file, true);
       }}
     >
-      {/* Three.js 3D 성운 패시브 성좌 · 실시간 AI 경로 탐색 광맥 배경 */}
-      <AstrolabeErrorBoundary>
-        <Suspense fallback={<AstrolabeNebulaBackdrop />}>
-          <PoeAstrolabeCanvas
-            detectedKind={detected}
-            isFocused={omniboxFocused}
-            isDragging={dragging}
-            isBusy={busy}
-          />
-        </Suspense>
-      </AstrolabeErrorBoundary>
+      {/* 동작 줄이기가 켜져 있으면 첫 렌더부터 정적 배경을 사용해 Three.js 로딩을 피한다. */}
+      {reducedMotion ? (
+        <AstrolabeNebulaBackdrop />
+      ) : (
+        <AstrolabeErrorBoundary>
+          <Suspense fallback={<AstrolabeNebulaBackdrop />}>
+            <PoeAstrolabeCanvas
+              detectedKind={detected}
+              isFocused={omniboxFocused}
+              isDragging={dragging}
+              isBusy={busy}
+            />
+          </Suspense>
+        </AstrolabeErrorBoundary>
+      )}
 
       {/* 상단 미니멀 헤더 (우측 상단 ENG / KOR 토글 포함) */}
       <header className="index-nav">

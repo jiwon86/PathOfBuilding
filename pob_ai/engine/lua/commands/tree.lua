@@ -281,6 +281,22 @@ commands["tree.layout"] = function(params)
 				sinister = (node.sinister or (baseNode and baseNode.sinister)) and true or nil,
 				frameKey = frameKey(spec.tree, node, poe2),
 			}
+			-- PoE2 오라클("The Unseen Path") 등 선행 해금 제약(unlockConstraint) 메타데이터 노출
+			local unlock = node.unlockConstraint or (baseNode and baseNode.unlockConstraint)
+			if type(unlock) == "table" and type(unlock.nodes) == "table" and #unlock.nodes > 0 then
+				local reqNodes = support.array()
+				for _, reqId in ipairs(unlock.nodes) do
+					if type(reqId) == "number" then
+						reqNodes[#reqNodes + 1] = reqId
+					end
+				end
+				if #reqNodes > 0 then
+					entry.unlockConstraint = {
+						ascendancy = type(unlock.ascendancy) == "string" and unlock.ascendancy or nil,
+						nodes = reqNodes,
+					}
+				end
+			end
 			if node.isAttribute and node.options then
 				local opts = support.array()
 				for optIdx, opt in ipairs(node.options) do

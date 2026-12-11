@@ -24,6 +24,14 @@ _BUSY_SECONDS = 30
 #: and it is compressed again on every edit. Level 1 takes 12 ms there where the default level
 #: took 29 ms, for 23% more bytes; any level reads back the same way.
 _SNAPSHOT_COMPRESSION_LEVEL = 1
+#: 저장해 두는 상태 응답(gzip)의 최대 크기. 이보다 큰 상태는 캐시하지 않고 그때마다 다시 만든다.
+_MAX_STATE_GZIP_BYTES = 2 * 1024 * 1024
+#: 세션 행에 붙는 상태 응답 캐시 열. 편집으로 revision이 오르면 save()가 세 열을 함께 비운다.
+_STATE_CACHE_COLUMNS = (
+    ("state_cache_key", "TEXT"),
+    ("state_etag", "TEXT"),
+    ("state_gzip", "BLOB"),
+)
 
 
 class SessionConflict(RuntimeError):
@@ -76,10 +84,18 @@ class SessionStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     access_order INTEGER NOT NULL,
-                    snapshot BLOB NOT NULL
+                    snapshot BLOB NOT NULL,
+                    state_cache_key TEXT,
+                    state_etag TEXT,
+                    state_gzip BLOB
                 )
                 """
             )
+            # 상태 캐시 열이 생기기 전에 만든 DB에는 열을 덧붙인다. 기존 행은 NULL, 곧 캐시 없음이다.
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+            for column, kind in _STATE_CACHE_COLUMNS:
+                if column not in columns:
+                    db.execute(f"ALTER TABLE sessions ADD COLUMN {column} {kind}")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_access_order "
                 "ON sessions(access_order DESC)"
@@ -153,6 +169,7 @@ class SessionStore:
 
         with self._write() as db:
             if expected_revision is None:
+                # 새 행의 상태 캐시 열은 NULL(캐시 없음)로 시작한다.
                 written = db.execute(
                     f"""
                     INSERT INTO sessions ({_METADATA_COLUMNS}, access_order, snapshot)
@@ -163,11 +180,14 @@ class SessionStore:
                     values,
                 )
             else:
+                # 새 revision의 상태는 아직 만들어지지 않았으므로 이전 revision의 상태 캐시를 같은
+                # 트랜잭션에서 비운다. 그래야 편집 뒤에 예전 상태가 응답될 수 없다.
                 written = db.execute(
                     f"""
                     UPDATE sessions
                     SET revision = :revision, name = :name, game = :game, summary = :summary,
-                        updated_at = :updated, access_order = {_NEXT_ACCESS}, snapshot = :snapshot
+                        updated_at = :updated, access_order = {_NEXT_ACCESS}, snapshot = :snapshot,
+                        state_cache_key = NULL, state_etag = NULL, state_gzip = NULL
                     WHERE session_id = :sid AND revision = :expected
                     """,
                     values,
@@ -228,6 +248,58 @@ class SessionStore:
             return None
         snapshot = json.loads(zlib.decompress(row["snapshot"]))
         return {**_metadata(row), **snapshot}
+
+    def get_state_blob(
+        self, sid: str, *, revision: int, cache_key: str
+    ) -> tuple[str, bytes] | None:
+        """revision과 cache_key가 저장된 상태 캐시와 모두 같으면 (etag, gzip 바이트)를, 아니면 None을 돌려준다.
+
+        읽기 전용 연결에서 읽고 access_order(축출 순서)는 바꾸지 않는다.
+        """
+        if type(revision) is not int:
+            return None
+        with self._read() as db:
+            row = db.execute(
+                "SELECT state_etag, state_gzip FROM sessions "
+                "WHERE session_id = ? AND revision = ? AND state_cache_key = ?",
+                (sid, revision, cache_key),
+            ).fetchone()
+        if row is None or row["state_etag"] is None or row["state_gzip"] is None:
+            return None
+        return row["state_etag"], bytes(row["state_gzip"])
+
+    def put_state_blob(
+        self,
+        sid: str,
+        *,
+        revision: int,
+        cache_key: str,
+        etag: str,
+        gzipped: bytes,
+    ) -> bool:
+        """세션 행이 아직 이 revision일 때만 상태 응답 캐시를 저장하고, 저장했는지 돌려준다.
+
+        그사이 편집이 revision을 올렸거나 세션이 지워졌다면 저장하지 않는다. 늦게 끝난 요청이
+        예전 상태를 새 revision에 덮어쓰지 못하게 하기 위해서다. bytes가 아니거나 2 MiB를 넘는
+        gzip, 빈 cache_key·etag도 저장하지 않는다. access_order(축출 순서)는 바꾸지 않는다.
+        """
+        if (
+            not isinstance(gzipped, bytes)
+            or len(gzipped) > _MAX_STATE_GZIP_BYTES
+            or not isinstance(cache_key, str)
+            or not cache_key
+            or not isinstance(etag, str)
+            or not etag
+            or type(revision) is not int
+        ):
+            return False
+        with self._write() as db:
+            written = db.execute(
+                "UPDATE sessions SET state_cache_key = ?, state_etag = ?, state_gzip = ? "
+                "WHERE session_id = ? AND revision = ?",
+                (cache_key, etag, gzipped, sid, revision),
+            )
+            return written.rowcount == 1
 
     def delete(self, sid: str) -> bool:
         with self._write() as db:

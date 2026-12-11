@@ -13,7 +13,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, formatApiError } from "../api";
+import { useGemCompatibility } from "./useGemCompatibility";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { PresetControls } from "./PresetControls";
@@ -27,6 +28,7 @@ import type {
   PresetScope,
   SelectPresetRequest,
   SkillGroup,
+  SkillGemPatch,
 } from "../types";
 import { usePoeKeywords } from "./PoeKeywords";
 import { PoeGemTooltip, type PlayerRequirementContext } from "./PoeTooltip";
@@ -37,16 +39,7 @@ interface Props {
   catalogue: GameCatalogue | null;
   busy: boolean;
   onUpdateSkills: (groups: unknown[], mainSocketGroup?: number) => void;
-  onPatchGem: (body: {
-    group: number;
-    index: number;
-    name?: string | null;
-    level?: number;
-    quality?: number;
-    enabled?: boolean;
-    count?: number;
-    skillPart?: number;
-  }) => void;
+  onPatchGem: (body: SkillGemPatch) => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
 }
@@ -55,6 +48,9 @@ type DrawerMode =
   | { kind: "inspect"; groupIndex: number; gemIdx: number }
   | { kind: "pick-support"; groupIndex: number; replaceIndex?: number }
   | { kind: "add-skill"; replaceGroupIndex?: number };
+
+type LinkKind = "support" | "active";
+type LinkCandidate = Omit<CompatibleSupportEntry, "compatible"> & { compatible: boolean | null };
 
 interface HoverGemState {
   key: string;
@@ -309,10 +305,8 @@ export const SkillsTab: React.FC<Props> = ({
   >("all");
   const [compatibleOnly, setCompatibleOnly] = useState(true);
 
-  // 네이티브 호환 보조 젬 API 상태
-  const [compatList, setCompatList] = useState<CompatibleSupportEntry[] | null>(null);
-  const [compatReason, setCompatReason] = useState<string | null>(null);
-  const [compatLoading, setCompatLoading] = useState(false);
+  const [linkKind, setLinkKind] = useState<LinkKind | "auto">("auto");
+  const [rowLimit, setRowLimit] = useState(80);
 
   // 후보 젬 온디맨드 툴팁 클라이언트 캐시
   const previewCacheRef = useRef<
@@ -377,8 +371,20 @@ export const SkillsTab: React.FC<Props> = ({
   }, [state.sessionId, state.game]);
 
   useEffect(() => {
-    if (!drawer) { cancelPreview(); setHoverGem(null); setCandidateName(null); }
-  }, [drawer]);
+    if (compact) return;
+    const dismiss = () => {
+      clearHoverTimer();
+      cancelPreview();
+      tooltipHoveredRef.current = false;
+      setHoverGem(null);
+    };
+    window.addEventListener("wheel", dismiss, { capture: true, passive: true });
+    window.addEventListener("scroll", dismiss, { capture: true, passive: true });
+    return () => {
+      window.removeEventListener("wheel", dismiss, true);
+      window.removeEventListener("scroll", dismiss, true);
+    };
+  }, [compact]);
 
   // ESC 키로 우측 컨텍스트 드로어 닫기
   useEffect(() => {
@@ -429,46 +435,28 @@ export const SkillsTab: React.FC<Props> = ({
 
   const groups = state.skills.groups;
 
-  // 보조 젬 선택 드로어 열릴 때 PoB 네이티브 호환 보조 목록 즉시 조회
   const pickGroupIdx = drawer?.kind === "pick-support" ? drawer.groupIndex : null;
   const pickReplaceIdx = drawer?.kind === "pick-support" ? drawer.replaceIndex : undefined;
-  const activeGroupSig = useMemo(() => {
-    if (pickGroupIdx === null) return "";
-    const g = groups.find((x) => x.index === pickGroupIdx);
-    return g ? g.gems.map((m) => `${m.name}:${m.enabled ? 1 : 0}`).join("|") : "";
-  }, [groups, pickGroupIdx]);
+  const buildVersion = useMemo(() => String(state.history?.revision ?? JSON.stringify(
+    groups.map((g) => [g.index, g.enabled, g.gems.map((gem) => [gem.name, gem.enabled])]),
+  )), [state.history?.revision, groups]);
+  const compat = useGemCompatibility(state.sessionId, pickGroupIdx, pickReplaceIdx, buildVersion);
+  const compatData = compat.result?.status === "ready" ? compat.result.data : undefined;
+  const compatReason = compatData?.reason;
+  const compatLoading = pickGroupIdx !== null && !compat.result;
+  const defaultToActives = compatReason === "no_active_skill" && !compatData?.supports.length &&
+    Boolean(compatData?.compatibleActives?.some((gem) => gem.compatible));
+  const supportLane = compatData?.acceptsActiveGems !== true ||
+    (linkKind === "auto" ? !defaultToActives : linkKind === "support");
+  const manualCatalogue = !compatibleOnly && supportLane &&
+    (compat.result?.status === "failed" || compatReason === "no_active_skill");
 
   useEffect(() => {
-    if (pickGroupIdx === null) {
-      setCompatList(null);
-      setCompatReason(null);
-      setCompatLoading(false);
-      return;
-    }
-    let alive = true;
-    setCompatLoading(true);
-    setCompatReason(null);
-    void api
-      .compatibleSupports(state.sessionId, pickGroupIdx, pickReplaceIdx)
-      .then((res) => {
-        if (alive) {
-          setCompatList(res.supports ?? []);
-          setCompatReason(res.reason ?? null);
-        }
-      })
-      .catch(() => {
-        if (alive) {
-          setCompatList(null);
-          setCompatReason(null);
-        }
-      })
-      .finally(() => {
-        if (alive) setCompatLoading(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [state.sessionId, pickGroupIdx, pickReplaceIdx, activeGroupSig]);
+    clearHoverTimer();
+    cancelPreview();
+    setCandidateName(null);
+    setHoverGem(null);
+  }, [compat.key, linkKind, drawer]);
 
   const playerContext: PlayerRequirementContext = useMemo(
     () => ({
@@ -482,15 +470,13 @@ export const SkillsTab: React.FC<Props> = ({
 
   const gemCatalogueMap = useMemo(() => {
     const colorMap = new Map<string, GemSocketColor>();
-    const iconMap = new Map<string, string>();
     const entryMap = new Map<string, GameCatalogue["gems"][number]>();
     for (const g of catalogue?.gems ?? []) {
       const k = g.name.toLowerCase();
-      entryMap.set(k, g);
+      entryMap.set(`${g.support ? "support" : "active"}:${k}`, g);
       if (g.color) colorMap.set(k, g.color);
-      if (g.iconUrl) iconMap.set(k, g.iconUrl);
     }
-    return { colorMap, iconMap, entryMap };
+    return { colorMap, entryMap };
   }, [catalogue]);
 
   const markBrokenIcon = (url: string) => {
@@ -502,18 +488,16 @@ export const SkillsTab: React.FC<Props> = ({
     });
   };
 
-  const resolveGemIcon = (gem: {
-    name: string;
-    iconUrl?: string | null;
-    isGem?: boolean;
-  }): string | null => {
-    if (gem.isGem === false) return null;
-    return gem.iconUrl || gemCatalogueMap.iconMap.get(gem.name.toLowerCase()) || null;
-  };
+  const equippedCatalogueEntry = (gem: GemEntry) => gemCatalogueMap.entryMap.get(
+    `${gem.support ? "support" : "active"}:${gem.name.toLowerCase()}`,
+  );
+
+  const resolveGemIcon = (gem: GemEntry): string | null =>
+    gem.isGem === false ? null : gem.iconUrl || equippedCatalogueEntry(gem)?.iconUrl || null;
 
   const resolveEquippedTooltip = (gem: GemEntry): GemTooltipData => {
     if (gem.tooltip) return gem.tooltip;
-    const cat = gemCatalogueMap.entryMap.get(gem.name.toLowerCase());
+    const cat = equippedCatalogueEntry(gem);
     const col = inferGemColor(gem.color, gem.name, gemCatalogueMap.colorMap);
     return fallbackGemTooltip(
       {
@@ -537,13 +521,13 @@ export const SkillsTab: React.FC<Props> = ({
     if (compact || hasOpenPopupsRef.current) return;
     clearHoverTimer();
     cancelPreview();
-    setHoverGem({
-      key: `eq:${gem.name}:${gem.level}:${gem.quality}`,
-      tooltip: resolveEquippedTooltip(gem),
-      iconUrl: resolveGemIcon(gem),
-      rect: el.getBoundingClientRect(),
-      loading: false,
-    });
+    setHoverGem(null);
+    const key = `eq:${gem.name}:${gem.level}:${gem.quality}`;
+    previewRequest.current = { key, controller: new AbortController(), timer: window.setTimeout(() => {
+      previewRequest.current = null;
+      setHoverGem({ key, tooltip: resolveEquippedTooltip(gem), iconUrl: resolveGemIcon(gem),
+        rect: el.getBoundingClientRect() });
+    }, 160) };
   };
 
   const triggerCandidateHover = (
@@ -566,23 +550,17 @@ export const SkillsTab: React.FC<Props> = ({
     if (previewRequest.current?.key === cacheKey) return;
     cancelPreview();
     const rect = el.getBoundingClientRect();
-    const cached = previewCacheRef.current.get(cacheKey);
-    if (cached) {
-      setHoverGem({
-        key: cacheKey,
-        tooltip: cached.tooltip,
-        iconUrl: cached.iconUrl ?? cand.iconUrl ?? null,
-        rect,
-        loading: false,
-      });
-      return;
-    }
-
     const controller = new AbortController();
     const request = { key: cacheKey, controller, timer: null as number | null };
     previewRequest.current = request;
     const load = () => {
       request.timer = null;
+      const cached = previewCacheRef.current.get(cacheKey);
+      if (cached) {
+        previewRequest.current = null;
+        setHoverGem({ key: cacheKey, ...cached, rect, loading: false });
+        return;
+      }
       const col = inferGemColor(cand.color, cand.name, gemCatalogueMap.colorMap);
       setHoverGem({ key: cacheKey, tooltip: fallbackGemTooltip({ ...cand, quality: 0 }, col),
         iconUrl: cand.iconUrl ?? null, rect, loading: true });
@@ -598,9 +576,9 @@ export const SkillsTab: React.FC<Props> = ({
           ? { ...prev, loading: false, previewError: err instanceof Error ? err.message : String(err) } : prev);
       }).finally(() => { if (previewRequest.current === request) previewRequest.current = null; });
     };
-    // 터치 상세는 즉시 연다. 마우스로 목록을 훑을 때는 120ms 머문 후보만 서버에 요청한다.
+    // 터치 상세는 즉시 연다. 마우스로 목록을 훑을 때는 160ms 머문 후보만 서버에 요청한다.
     if (compact) load();
-    else { setHoverGem(null); request.timer = window.setTimeout(load, 120); }
+    else { setHoverGem(null); request.timer = window.setTimeout(load, 160); }
   };
 
   const toWritablePayload = (nextGroups: SkillGroup[]) =>
@@ -614,6 +592,7 @@ export const SkillsTab: React.FC<Props> = ({
         mainActiveSkill: g.mainActiveSkill,
         gems: g.gems.map((m) => ({
           name: m.name,
+          support: m.support,
           level: m.level,
           quality: m.quality,
           enabled: m.enabled,
@@ -639,7 +618,7 @@ export const SkillsTab: React.FC<Props> = ({
         includeInFullDPS: false,
         mainActiveSkill: 1,
         // level 생략 시 백엔드가 PoE2 캐릭터 레벨 및 젬 고유 최대 레벨에 맞춰 자동 설정
-        gems: [{ name: gemName, quality: 0, enabled: true, count: 1 }],
+        gems: [{ name: gemName, support: false, quality: 0, enabled: true, count: 1 }],
       },
     ];
     setHoverGem(null);
@@ -660,6 +639,10 @@ export const SkillsTab: React.FC<Props> = ({
     setSearchQuery("");
     setAttrFilter("all");
     setCompatibleOnly(true);
+    setRowLimit(80);
+    const target = replaceIndex !== undefined && replaceIndex > 1
+      ? groups.find((g) => g.index === groupIndex)?.gems[replaceIndex - 1] : undefined;
+    setLinkKind(target?.support === false ? "active" : replaceIndex !== undefined ? "support" : "auto");
     setDrawer({ kind: "pick-support", groupIndex, replaceIndex });
   };
 
@@ -690,56 +673,24 @@ export const SkillsTab: React.FC<Props> = ({
     );
   const maxLineage = state.skills.maxLineageCount ?? 1;
 
-  // 드로어: 보조 젬 후보 목록 필터링 (비활성 그룹 no_active_skill에서 '호환만 보기' 해제 시 전체 카탈로그 표시)
-  const filteredSupports = useMemo(() => {
-    const catalogueFallback: CompatibleSupportEntry[] = (catalogue?.gems ?? [])
-      .filter((g) => g.support && !g.fromItem && !g.fromTree)
-      .map((g) => ({
-        name: g.name,
-        color: g.color,
-        iconUrl: g.iconUrl,
-        compatible: true,
-        reason: null,
-        isLineage: g.isLineage,
-        gemFamily: g.gemFamily,
-        tier: g.tier,
-        tags: g.tags,
-        description: g.description,
-      }));
-    const source: CompatibleSupportEntry[] =
-      compatReason === "no_active_skill" && !compatibleOnly
-        ? catalogueFallback
-        : (compatList ?? catalogueFallback);
-
+  // 수동 선택에서만 전체 보조 젬을 사용한다. 미검증 후보는 호환 판정과 구별한다.
+  const filteredLinks = useMemo(() => {
+    const source: LinkCandidate[] = manualCatalogue
+      ? (catalogue?.gems ?? []).filter((g) => g.support && !g.fromItem && !g.fromTree)
+          .map((g) => ({ ...g, compatible: null }))
+      : (supportLane ? compatData?.supports : compatData?.compatibleActives) ?? [];
     const q = searchQuery.trim().toLowerCase();
-    return source
-      .filter((s) => {
-        if (compatibleOnly && !s.compatible) return false;
-        if (attrFilter === "lineage") {
-          if (!s.isLineage) return false;
-        } else if (attrFilter !== "all") {
-          const col = inferGemColor(s.color, s.name, gemCatalogueMap.colorMap);
-          if (col !== attrFilter) return false;
-        }
-        if (!q) return true;
-        if (s.name.toLowerCase().includes(q)) return true;
-        if (isKo && translateGem(state.game, s.name).text.toLowerCase().includes(q)) return true;
-        if ((s.tags ?? []).some((tag) => tag.toLowerCase().includes(q))) return true;
-        return false;
-      })
-      .slice(0, 80);
-  }, [
-    compatList,
-    compatReason,
-    catalogue,
-    compatibleOnly,
-    attrFilter,
-    searchQuery,
-    gemCatalogueMap.colorMap,
-    isKo,
-    state.game,
-    translateGem,
-  ]);
+    return source.filter((gem) => {
+      if (compatibleOnly && gem.compatible !== true) return false;
+      if (attrFilter === "lineage" && !gem.isLineage) return false;
+      if (attrFilter !== "all" && attrFilter !== "lineage" &&
+          inferGemColor(gem.color, gem.name, gemCatalogueMap.colorMap) !== attrFilter) return false;
+      return !q || gem.name.toLowerCase().includes(q) ||
+        (isKo && translateGem(state.game, gem.name).text.toLowerCase().includes(q)) ||
+        Boolean(gem.tags?.some((tag) => tag.toLowerCase().includes(q)));
+    });
+  }, [manualCatalogue, catalogue, supportLane, compatData, searchQuery, compatibleOnly,
+      attrFilter, gemCatalogueMap.colorMap, isKo, translateGem, state.game]);
 
   // 드로어: 액티브 스킬 후보 목록 필터링
   const filteredActiveSkills = useMemo(() => {
@@ -776,6 +727,14 @@ export const SkillsTab: React.FC<Props> = ({
   }, [catalogue, searchQuery, attrFilter, skillCategory, gemCatalogueMap.colorMap, isKo, state.game, translateGem]);
 
   // 스킬 바 1줄 요약 메타데이터 (태그 + 비용/점유 + 시전시간)
+  const activeBadge = (gem: GemEntry) => {
+    const tags = [gem.tooltip?.gemType ?? "", ...(gem.tooltip?.tagString ?? "").split(","),
+      ...(equippedCatalogueEntry(gem)?.tags ?? [])].map((tag) => tag.trim().toLowerCase());
+    if (tags.includes("mark")) return t("징표", "Mark");
+    if (tags.includes("curse") || tags.includes("hex")) return t("저주", "Curse");
+    return t("액티브", "Active");
+  };
+
   const formatLeadMeta = (lead: GemEntry | undefined): string => {
     if (!lead) return "";
     const parts: string[] = [];
@@ -815,6 +774,10 @@ export const SkillsTab: React.FC<Props> = ({
       ? inspectedGroup.gems[drawer.gemIdx]
       : undefined;
 
+  const canEditInspected = Boolean(inspectedGroup && (!inspectedGroup.source ||
+    (state.game === "poe2" && !inspectedGroup.noSupports && drawer?.kind === "inspect" &&
+      drawer.gemIdx > 0 && inspectedGem?.support)));
+
   const pickTargetGroup =
     drawer?.kind === "pick-support"
       ? groups.find((g) => g.index === drawer.groupIndex)
@@ -829,16 +792,19 @@ export const SkillsTab: React.FC<Props> = ({
   const equipCandidate = (name: string) => {
     closeCandidate();
     if (drawer?.kind === "pick-support" && pickTargetGroup) {
+      if (busy || !filteredLinks.some((gem) => gem.name === name)) return;
       const index = drawer.replaceIndex ?? pickTargetGroup.gems.length + 1;
-      onPatchGem({ group: pickTargetGroup.index, index, name, quality: 0, enabled: true });
+      const socketLimit = state.game === "poe2" ? (state.profile.maxSupports || 5) + 1 : 6;
+      if (drawer.replaceIndex === undefined && index > socketLimit) return;
+      onPatchGem({ group: pickTargetGroup.index, index, name, support: supportLane, quality: 0, enabled: true });
       if (drawer.replaceIndex !== undefined) {
         setDrawer({ kind: "inspect", groupIndex: pickTargetGroup.index, gemIdx: index - 1 });
-      } else if (state.game === "poe2" && pickTargetGroup.gems.length >= (state.profile.maxSupports || 5)) {
+      } else if (index >= socketLimit) {
         setDrawer(null);
       }
     } else if (drawer?.kind === "add-skill") {
       if (drawer.replaceGroupIndex) {
-        onPatchGem({ group: drawer.replaceGroupIndex, index: 1, name, quality: 0, enabled: true });
+        onPatchGem({ group: drawer.replaceGroupIndex, index: 1, name, support: false, quality: 0, enabled: true });
         setDrawer({ kind: "inspect", groupIndex: drawer.replaceGroupIndex, gemIdx: 0 });
       } else {
         handleAddNewGroup(name);
@@ -1067,7 +1033,7 @@ export const SkillsTab: React.FC<Props> = ({
                                 onContextMenu={(e) => {
                                   e.preventDefault();
                                   if (compact) return;
-                                  if (busy || (!isPoe2 && grp.source)) return;
+                                  if (busy || (grp.source && (!isPoe2 || grp.noSupports || !gem.support))) return;
                                   onPatchGem({
                                     group: grp.index,
                                     index: gemIdx + 1,
@@ -1105,6 +1071,7 @@ export const SkillsTab: React.FC<Props> = ({
                                 <span className="support-socket-caption">
                                   {translateGem(state.game, gem.name).text}
                                 </span>
+                                {!gem.support && <span className="skill-tag-pill is-linked-active">{activeBadge(gem)}</span>}
                               </button>
                             </React.Fragment>
                           );
@@ -1124,7 +1091,7 @@ export const SkillsTab: React.FC<Props> = ({
                                   type="button"
                                   className={`support-socket-cell is-empty ${isTargetAdd ? "is-selected" : ""}`}
                                   disabled={busy}
-                                  title={t("클릭하여 호환 보조 젬 추가", "Click to socket a compatible support gem")}
+                                  title={t("연결할 젬 추가", "Add a linked gem")}
                                   onClick={() => openPickSupport(grp.index)}
                                 >
                                   <div className="support-socket-ring is-empty-ring">
@@ -1189,12 +1156,12 @@ export const SkillsTab: React.FC<Props> = ({
                       {pickTargetGroup.gems[0]
                         ? translateGem(state.game, pickTargetGroup.gems[0].name).text
                         : `Group #${pickTargetGroup.index}`}{" "}
-                      · {drawer.replaceIndex ? t("보조 교체", "Swap Support") : t("보조 추가", "Add Support")}
+                      · {drawer.replaceIndex ? t("연결 젬 교체", "Replace linked gem") : t("연결 젬 추가", "Add linked gem")}
                     </div>
                     <div className="drawer-sub">
                       {compact ? t("후보를 탭해 상세 정보를 확인하세요.", "Tap a candidate to inspect its details.") : t(
-                        "PoB 엔진 기준 실제 호환 보조 젬을 바로 장착합니다",
-                        "Real PoB-verified compatible support gems",
+                        "젬을 선택하면 이 소켓에 장착합니다.",
+                        "Select a gem to equip it in this socket.",
                       )}
                     </div>
                   </div>
@@ -1209,13 +1176,30 @@ export const SkillsTab: React.FC<Props> = ({
                 </div>
 
                 <div className="drawer-filter-block">
+                  {compatData?.acceptsActiveGems === true && (
+                    <>
+                      <div className="drawer-chip-row link-kind" role="group" aria-label={t("연결 젬 종류", "Linked gem type")}>
+                        {(["support", "active"] as const).map((kind) => (
+                          <button key={kind} type="button" aria-pressed={supportLane === (kind === "support")}
+                            className={`drawer-filter-chip ${supportLane === (kind === "support") ? "is-active" : ""}`}
+                            onClick={() => { setLinkKind(kind); setCompatibleOnly(true); setAttrFilter("all"); setRowLimit(80); }}>
+                            {kind === "support" ? t("보조 젬", "Support gems") : t("연결 스킬 (징표·저주·액티브)", "Linked skills (marks, curses, actives)")}
+                            {kind === "active" && <span className="link-count">{compatData.compatibleActives?.filter((gem) => gem.compatible).length ?? 0}</span>}
+                          </button>
+                        ))}
+                      </div>
+                      {!supportLane && Boolean(compatData.metaSupports?.length) && (
+                        <span className="skill-tag-pill is-linked-active">{t("메타 연결 가능", "Linked by")} · {compatData.metaSupports?.map((name) => translateGem(state.game, name).text).join(", ")}</span>
+                      )}
+                    </>
+                  )}
                   <div className="gem-search-input-wrap">
                     <Search size={13} color="var(--text-muted)" />
                     <input
                       className="input-field"
                       autoFocus={!compact}
                       style={{ paddingLeft: 28 }}
-                      placeholder={t("보조 젬 이름 검색 (한/영)...", "Search support gem...")}
+                      placeholder={supportLane ? t("보조 젬 검색", "Search support gems") : t("연결 스킬 검색", "Search linked skills")}
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                     />
@@ -1228,7 +1212,7 @@ export const SkillsTab: React.FC<Props> = ({
                         { id: "str", label: t("힘", "Str") },
                         { id: "dex", label: t("민첩", "Dex") },
                         { id: "int", label: t("지능", "Int") },
-                        ...(state.game === "poe2"
+                        ...(state.game === "poe2" && supportLane
                           ? [{ id: "lineage" as const, label: t("혈통", "Lineage") }]
                           : []),
                       ] as const
@@ -1250,30 +1234,42 @@ export const SkillsTab: React.FC<Props> = ({
                       checked={compatibleOnly}
                       onChange={(e) => setCompatibleOnly(e.target.checked)}
                     />
-                    <span>{t("호환 가능한 보조 젬만 보기", "Compatible supports only")}</span>
+                    <span>{supportLane ? t("호환 가능한 보조 젬만 보기", "Compatible supports only")
+                      : t("호환 가능한 스킬만 보기", "Compatible skills only")}</span>
                     {compatLoading && <Loader2 size={12} className="spin" />}
                   </label>
                 </div>
 
                 <div className="drawer-list-scroll">
-                  {filteredSupports.length === 0 ? (
+                  {compat.result?.status === "failed" && (
+                    <div className="link-status" role="alert">
+                      <span>{t("젬 호환성을 확인하지 못했습니다.", "Could not check gem compatibility.")} {formatApiError(compat.result.error, isKo)}</span>
+                      <button type="button" className="btn btn-sm" onClick={compat.retry}><RefreshCw size={12} /> {t("다시 시도", "Retry")}</button>
+                    </div>
+                  )}
+                  {manualCatalogue && (
+                    <div className="link-status" role="status">{t("호환성 미확인 · 전체 보조 젬에서 수동으로 선택합니다.", "Compatibility unverified. Select manually from the support gem catalogue.")}</div>
+                  )}
+                  {filteredLinks.length === 0 ? (compat.result?.status === "failed" && !manualCatalogue ? null : (
                     <div className="drawer-empty">
                       {compatLoading
-                        ? t("호환 보조 젬 확인 중...", "Checking compatibility...")
+                        ? t("젬 호환성 확인 중…", "Checking gem compatibility…")
                         : compatReason === "no_support_sockets"
                           ? t(
                               "이 스킬 그룹은 보조 젬 소켓을 지원하지 않습니다.",
                               "This skill group cannot hold support gems.",
                             )
-                          : compatReason === "no_active_skill" && compatibleOnly
+                          : supportLane && compatReason === "no_active_skill" && compatibleOnly
                           ? t(
                               "그룹이 비활성 상태이거나 판정할 액티브 스킬이 없습니다. 그룹을 활성화하거나 '호환만 보기'를 해제하세요.",
                               "Group is disabled or has no active skill for compatibility checks. Enable the group or uncheck Compatible only.",
                             )
-                          : t("조건에 일치하는 보조 젬이 없습니다.", "No matching support gems.")}
+                          : manualCatalogue && !catalogue
+                           ? t("전체 젬 목록을 아직 불러오지 못했습니다.", "The full gem catalogue is not available yet.")
+                           : t("조건에 일치하는 젬이 없습니다.", "No matching gems.")}
                     </div>
-                  ) : (
-                    filteredSupports.map((sup) => {
+                  )) : (
+                    filteredLinks.slice(0, rowLimit).map((sup) => {
                       const col = inferGemColor(sup.color, sup.name, gemCatalogueMap.colorMap);
                       const reasonLabel = sup.reason
                         ? isKo
@@ -1284,16 +1280,16 @@ export const SkillsTab: React.FC<Props> = ({
                         <button
                           key={sup.name}
                           type="button"
-                          className={`drawer-gem-row ${!sup.compatible ? "is-incompat" : ""}`}
+                          className={`drawer-gem-row ${sup.compatible === false ? "is-incompat" : ""}`}
                           disabled={busy}
                           onMouseEnter={(e) => {
-                            if (!compact) triggerCandidateHover({ ...sup, support: true, color: col }, e.currentTarget);
+                            if (!compact) triggerCandidateHover({ ...sup, support: supportLane, color: col }, e.currentTarget);
                           }}
                           onMouseLeave={scheduleHideHover}
                           onClick={(e) => {
                             if (compact) {
                               setCandidateName(sup.name);
-                              triggerCandidateHover({ ...sup, support: true, color: col }, e.currentTarget);
+                              triggerCandidateHover({ ...sup, support: supportLane, color: col }, e.currentTarget);
                             } else {
                               equipCandidate(sup.name);
                             }
@@ -1302,7 +1298,7 @@ export const SkillsTab: React.FC<Props> = ({
                           <GemIconBadge
                             iconUrl={sup.iconUrl}
                             color={col}
-                            support
+                            support={supportLane}
                             isLineage={sup.isLineage}
                             size="md"
                             brokenSet={brokenIcons}
@@ -1323,7 +1319,7 @@ export const SkillsTab: React.FC<Props> = ({
                                   {t("혈통", "Lineage")}
                                 </span>
                               )}
-                              {visibleGemTags(sup.tags, true).map((tag) => (
+                              {visibleGemTags(sup.tags, supportLane).map((tag) => (
                                 <span key={tag} className="skill-tag-pill">
                                   {tag === "support"
                                     ? t("범용 보조", "General Support")
@@ -1339,6 +1335,11 @@ export const SkillsTab: React.FC<Props> = ({
                         </button>
                       );
                     })
+                  )}
+                  {filteredLinks.length > rowLimit && (
+                    <button type="button" className="btn btn-sm link-more" onClick={() => setRowLimit((limit) => limit + 80)}>
+                      {t("더 보기", "Show more")} ({Math.min(rowLimit, filteredLinks.length)} / {filteredLinks.length})
+                    </button>
                   )}
                 </div>
               </>
@@ -1357,8 +1358,8 @@ export const SkillsTab: React.FC<Props> = ({
                         ? inspectedGem.isLineage
                           ? t("혈통 보조 젬", "Lineage Support Gem")
                           : t("보조 젬", "Support Gem")
-                        : t("액티브 스킬 젬", "Active Skill Gem")}
-                      {inspectedGem.supported === false && (
+                        : drawer.gemIdx > 0 ? <>{t("연결 스킬", "Linked skill")} · {activeBadge(inspectedGem)}</> : t("액티브 스킬 젬", "Active Skill Gem")}
+                      {inspectedGem.support && inspectedGem.supported === false && (
                         <span className="drawer-warn-inline">
                           {" "}
                           · <AlertCircle size={11} /> {t("스킬에 미적용", "Not supporting")}
@@ -1392,9 +1393,7 @@ export const SkillsTab: React.FC<Props> = ({
                         <input
                           type="checkbox"
                           checked={inspectedGem.enabled}
-                          disabled={
-                            busy || (Boolean(inspectedGroup.source) && !inspectedGem.support)
-                          }
+                          disabled={busy || !canEditInspected}
                           onChange={(e) =>
                             onPatchGem({
                               group: inspectedGroup.index,
@@ -1418,7 +1417,7 @@ export const SkillsTab: React.FC<Props> = ({
                               value={inspectedGem.level}
                               min={1}
                               max={30}
-                              disabled={busy || Boolean(inspectedGroup.source)}
+                              disabled={busy || !canEditInspected}
                               onChange={(e) =>
                                 onPatchGem({
                                   group: inspectedGroup.index,
@@ -1427,7 +1426,7 @@ export const SkillsTab: React.FC<Props> = ({
                                 })
                               }
                             />
-                            {!inspectedGroup.source &&
+                            {canEditInspected &&
                               [1, 18, 20, 21].map((lv) => (
                                 <button
                                   key={lv}
@@ -1457,7 +1456,7 @@ export const SkillsTab: React.FC<Props> = ({
                               value={inspectedGem.quality}
                               min={0}
                               max={30}
-                              disabled={busy || Boolean(inspectedGroup.source)}
+                              disabled={busy || !canEditInspected}
                               onChange={(e) =>
                                 onPatchGem({
                                   group: inspectedGroup.index,
@@ -1466,7 +1465,7 @@ export const SkillsTab: React.FC<Props> = ({
                                 })
                               }
                             />
-                            {!inspectedGroup.source &&
+                            {canEditInspected &&
                               [0, 20, 23].map((q) => (
                                 <button
                                   key={q}
@@ -1497,7 +1496,7 @@ export const SkillsTab: React.FC<Props> = ({
                           className="select-field"
                           style={{ flex: 1, padding: "4px 8px", fontSize: 12 }}
                           value={inspectedGem.skillPart ?? 1}
-                          disabled={busy || Boolean(inspectedGroup.source)}
+                          disabled={busy || !canEditInspected}
                           onChange={(e) =>
                             onPatchGem({
                               group: inspectedGroup.index,
@@ -1516,7 +1515,7 @@ export const SkillsTab: React.FC<Props> = ({
                     )}
 
                     {/* PoE1 장비 소켓 부위 선택 (액티브 젬 편집 시) */}
-                    {state.game === "poe1" && !inspectedGem.support && !inspectedGroup.source && (
+                    {state.game === "poe1" && drawer.gemIdx === 0 && !inspectedGem.support && !inspectedGroup.source && (
                       <div className="drawer-edit-row">
                         <span className="k">{t("장착 부위", "Socketed In")}</span>
                         <select
@@ -1543,9 +1542,9 @@ export const SkillsTab: React.FC<Props> = ({
 
                     {/* 액션 버튼 */}
                     <div className="drawer-edit-actions">
-                      {inspectedGem.support ? (
+                      {inspectedGem.support || drawer.gemIdx > 0 ? (
                         <>
-                          {(!inspectedGroup.source || state.game === "poe2") && (
+                          {canEditInspected && (
                             <button
                               type="button"
                               className="btn btn-sm btn-gold"
@@ -1554,10 +1553,10 @@ export const SkillsTab: React.FC<Props> = ({
                                 openPickSupport(inspectedGroup.index, drawer.gemIdx + 1)
                               }
                             >
-                              <RefreshCw size={12} /> {t("다른 보조로 교체", "Swap Support")}
+                              <RefreshCw size={12} /> {inspectedGem.support ? t("다른 보조로 교체", "Swap Support") : t("연결 스킬 교체", "Replace linked skill")}
                             </button>
                           )}
-                          {(!inspectedGroup.source || state.game === "poe2") && (
+                          {canEditInspected && (
                             <button
                               type="button"
                               className="btn btn-sm btn-danger"

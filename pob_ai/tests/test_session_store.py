@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import gzip
+import json
 import sqlite3
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -192,3 +195,123 @@ def test_concurrent_save_touch_and_read_across_two_stores(tmp_path: Path) -> Non
     assert {row["sessionId"]: row["revision"] for row in stores[0].list_metadata()} == {
         str(i): revisions for i in range(count)
     }
+
+
+def test_state_blob_survives_a_restart_and_is_dropped_by_the_next_edit(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path)
+    store.save(_record("shared"), expected_revision=None)
+    blob = gzip.compress(b'{"sessionId":"shared","revision":0}')
+    assert store.put_state_blob(
+        "shared", revision=0, cache_key="tree-a", etag='"e0"', gzipped=blob
+    )
+
+    # 재시작(새 저장소 객체)해도 같은 revision과 키라면 엔진 없이 그대로 읽힌다.
+    reopened = SessionStore(tmp_path)
+    assert reopened.get_state_blob("shared", revision=0, cache_key="tree-a") == (
+        '"e0"',
+        blob,
+    )
+    # 키(트리 파일·PoB 버전 등)나 revision이 다르면 캐시를 쓰지 않는다.
+    assert reopened.get_state_blob("shared", revision=0, cache_key="tree-b") is None
+    assert reopened.get_state_blob("shared", revision=1, cache_key="tree-a") is None
+
+    # 편집으로 revision이 오르면 예전 상태는 지워지고, 늦게 도착한 예전 revision의 저장은 거절된다.
+    reopened.save(_record("shared", revision=1), expected_revision=0)
+    assert reopened.get_state_blob("shared", revision=0, cache_key="tree-a") is None
+    assert reopened.get_state_blob("shared", revision=1, cache_key="tree-a") is None
+    assert not reopened.put_state_blob(
+        "shared", revision=0, cache_key="tree-a", etag='"e0"', gzipped=blob
+    )
+    assert reopened.put_state_blob(
+        "shared", revision=1, cache_key="tree-a", etag='"e1"', gzipped=blob
+    )
+    assert store.get_state_blob("shared", revision=1, cache_key="tree-a") == (
+        '"e1"',
+        blob,
+    )
+
+    # 세션을 지우면 상태 캐시도 함께 사라진다.
+    assert store.delete("shared")
+    assert store.get_state_blob("shared", revision=1, cache_key="tree-a") is None
+
+
+def test_state_blob_refuses_unusable_input_and_keeps_the_access_order(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path)
+    store.save(_record("older"), expected_revision=None)
+    store.save(_record("latest"), expected_revision=None)
+    blob = gzip.compress(b"{}")
+    limit = 2 * 1024 * 1024
+    refused: tuple[dict[str, Any], ...] = (
+        {"revision": 0, "cache_key": "", "etag": '"e"', "gzipped": blob},
+        {"revision": 0, "cache_key": "k", "etag": "", "gzipped": blob},
+        {"revision": 0, "cache_key": "k", "etag": '"e"', "gzipped": bytearray(blob)},
+        {"revision": 0, "cache_key": "k", "etag": '"e"', "gzipped": b"x" * (limit + 1)},
+        {"revision": True, "cache_key": "k", "etag": '"e"', "gzipped": blob},
+    )
+    for arguments in refused:
+        assert not store.put_state_blob("older", **arguments)
+    assert not store.put_state_blob(
+        "missing", revision=0, cache_key="k", etag='"e"', gzipped=blob
+    )
+    assert store.get_state_blob("older", revision=0, cache_key="k") is None
+
+    # 정확히 2 MiB까지는 저장한다.
+    largest = b"x" * limit
+    assert store.put_state_blob(
+        "older", revision=0, cache_key="k", etag='"e"', gzipped=largest
+    )
+    assert store.get_state_blob("older", revision=0, cache_key="k") == ('"e"', largest)
+    # 캐시를 쓰고 읽어도 축출 순서는 바뀌지 않는다.
+    assert [row["sessionId"] for row in store.list_metadata()] == ["latest", "older"]
+
+
+def test_a_store_made_before_the_state_cache_gains_it_and_keeps_its_sessions(
+    tmp_path: Path,
+) -> None:
+    # 상태 캐시 열이 생기기 전의 스키마와 행을 그대로 만든다.
+    record = _record("legacy")
+    snapshot = {key: record[key] for key in ("xml", "history", "treeStamp")}
+    with closing(sqlite3.connect(tmp_path / "sessions.sqlite3")) as db, db:
+        db.execute(
+            """
+            CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 0),
+                name TEXT NOT NULL,
+                game TEXT NOT NULL CHECK (game IN ('poe1', 'poe2')),
+                summary TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                access_order INTEGER NOT NULL,
+                snapshot BLOB NOT NULL
+            )
+            """
+        )
+        db.execute(
+            "INSERT INTO sessions VALUES (?, 0, ?, 'poe2', ?, 1.0, 2.0, 1, ?)",
+            (
+                "legacy",
+                record["name"],
+                json.dumps(record["summary"]),
+                zlib.compress(json.dumps(snapshot).encode("utf-8")),
+            ),
+        )
+
+    store = SessionStore(tmp_path)
+    with closing(sqlite3.connect(tmp_path / "sessions.sqlite3")) as db:
+        columns = [row[1] for row in db.execute("PRAGMA table_info(sessions)")]
+    assert columns[-3:] == ["state_cache_key", "state_etag", "state_gzip"]
+    assert store.get("legacy", touch=False) == record
+    assert store.get_state_blob("legacy", revision=0, cache_key="k") is None
+    blob = gzip.compress(b"{}")
+    assert store.put_state_blob(
+        "legacy", revision=0, cache_key="k", etag='"e"', gzipped=blob
+    )
+    # 두 번째로 열 때는 열이 이미 있으므로 다시 추가하지 않고 캐시도 유지된다.
+    assert SessionStore(tmp_path).get_state_blob(
+        "legacy", revision=0, cache_key="k"
+    ) == ('"e"', blob)

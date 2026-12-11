@@ -30,6 +30,7 @@ import type {
   SelectPresetRequest,
   ServerCapacity,
   SinAskResponse,
+  SkillGemPatch,
   SlotBaseEntry,
   SlotRuneEntry,
   TempTranslateResponse,
@@ -416,31 +417,20 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  patchSkillGem: (
-    sid: string,
-    body: {
-      group: number;
-      index: number;
-      name?: string | null;
-      level?: number;
-      quality?: number;
-      enabled?: boolean;
-      count?: number;
-      skillPart?: number;
-    },
-  ) =>
+  patchSkillGem: (sid: string, body: SkillGemPatch) =>
     requestJson<BuildState>(`/api/sessions/${sid}/skills/gem`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
 
-  compatibleSupports: (sid: string, group: number, replaceIndex?: number) => {
+  compatibleSupports: (sid: string, group: number, replaceIndex?: number, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (replaceIndex !== undefined) qs.set("replaceIndex", String(replaceIndex));
     const q = qs.toString();
     return requestJson<CompatibleSupportsResponse>(
       `/api/sessions/${sid}/skills/${group}/supports${q ? `?${q}` : ""}`,
+      { signal },
     );
   },
 

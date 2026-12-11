@@ -64,6 +64,16 @@ _ITEM_STATS = {
 
 
 _MAX_STATE_BLOB_CACHE = 128
+_STATE_BLOB_SCHEMA_VERSION = "v2"
+
+
+@dataclass(frozen=True)
+class _StandbyEngine:
+    """즉시 재사용할 수 있도록 초기화된 대기 Lua 엔진 항목."""
+
+    engine: Engine
+    install: _TreeInstall
+    pooled_at: float
 
 
 @dataclass(frozen=True)
@@ -344,6 +354,16 @@ class WebSessionManager:
             )
         self._max_private_bytes = int(private_limit) * _MIB
         self._max_sessions = max(1, max_sessions)
+        standby_env = os.environ.get("POB_WARM_STANDBY_PER_GAME")
+        if standby_env is None:
+            # 4워커 이상 운영/다중 세션 구성에서만 게임별 1개 대기 풀을 자동 활성화해 소형 테스트 계약을 보존한다.
+            self._standby_per_game = 1 if self._max_sessions >= 4 else 0
+        else:
+            if not standby_env.isascii() or not standby_env.isdecimal():
+                raise ValueError(
+                    "POB_WARM_STANDBY_PER_GAME must be a nonnegative integer"
+                )
+            self._standby_per_game = min(int(standby_env), max(0, self._max_sessions - 1))
         self._engine_factory: Callable[[GameId], Engine] = (
             engine_factory
             if engine_factory is not None
@@ -356,6 +376,10 @@ class WebSessionManager:
         # and snapshots without a durable copy need to stay strongly referenced.
         self._sessions: WeakValueDictionary[str, WebSession] = WeakValueDictionary()
         self._resident_sessions: OrderedDict[str, WebSession] = OrderedDict()
+        self._standby_engines: dict[GameId, list[_StandbyEngine]] = {
+            "poe1": [],
+            "poe2": [],
+        }
         self._lock = threading.RLock()
         self._engine_changes = threading.Condition(self._lock)
         self._engine_epoch = 0
@@ -370,7 +394,7 @@ class WebSessionManager:
             GameId, tuple[str, _TreeStamp, dict[str, Any]]
         ] = {}
         self._catalogue_cache: dict[GameId, tuple[_TreeStamp, dict[str, Any]]] = {}
-        self._catalogue_locks = {"poe1": threading.Lock(), "poe2": threading.Lock()}
+        self._catalogue_locks = {"poe1": threading.RLock(), "poe2": threading.RLock()}
         # 대용량 공개 JSON(카탈로그·정적 트리)과 읽기 전용 세션 상태의 사전 직렬화·gzip 캐시
         self._blob_cache: dict[
             tuple[str, str, str], tuple[_TreeStamp, _EncodedBlob]
@@ -388,9 +412,11 @@ class WebSessionManager:
         with self._lock:
             live = [s for s in self._resident_sessions.values() if s.engine is not None]
             busy = sum(s.engine_use_depth > 0 for s in live)
+            standby = sum(len(q) for q in self._standby_engines.values())
         workers = worker_status()
         return {
             "liveEngines": len(live),
+            "standbyEngines": standby,
             "maxLiveEngines": self._effective_live_cap(),
             "busyEngines": busy,
             "sessionIdleTtlSec": self._idle_ttl,
@@ -399,6 +425,115 @@ class WebSessionManager:
             "workersWaiting": workers["waiting"],
             "persistedSessions": self._store.count() if self._store is not None else 0,
         }
+
+    def _standby_count_locked(self) -> int:
+        return sum(len(q) for q in self._standby_engines.values())
+
+    def _pop_standby(self, game: GameId, install: _TreeInstall) -> Engine | None:
+        """트리 스탬프·메모리가 정상인 동일 게임 대기 엔진을 꺼낸다."""
+        while True:
+            with self._lock:
+                queue = self._standby_engines[game]
+                if not queue:
+                    return None
+                entry = queue.pop()
+            eng = entry.engine
+            if eng.closed or entry.install != install:
+                eng.close()
+                self._worker_changed()
+                continue
+            dirty = eng.private_dirty_bytes()
+            if dirty is not None and dirty > self._max_private_bytes:
+                _LOG.info(
+                    "Discarding standby %s worker with %.1f MiB private dirty",
+                    game,
+                    dirty / _MIB,
+                )
+                eng.close()
+                self._worker_changed()
+                continue
+            self._worker_changed()
+            return eng
+
+    def _evict_one_standby(self, *, prefer_other_than: GameId | None = None) -> bool:
+        """외부 워커 또는 타 게임 기동을 위해 대기 엔진 1개를 즉시 반납한다."""
+        order: list[GameId] = ["poe1", "poe2"]
+        if prefer_other_than is not None:
+            order.sort(key=lambda g: g == prefer_other_than)
+        evicted: _StandbyEngine | None = None
+        with self._lock:
+            for g in order:
+                if self._standby_engines[g]:
+                    evicted = self._standby_engines[g].pop(0)
+                    break
+        if evicted is None:
+            return False
+        evicted.engine.close()
+        self._worker_changed()
+        return True
+
+    def _recycle_or_close_engine(
+        self,
+        game: GameId,
+        engine: Engine,
+        install: _TreeInstall | None,
+        *,
+        allow_standby: bool = True,
+    ) -> None:
+        """건강한 유휴 엔진을 초기화해 대기 풀에 보관하거나 상한 초과 시 종료한다."""
+        if (
+            not allow_standby
+            or self._standby_per_game <= 0
+            or self._stop_reaper.is_set()
+            or engine.closed
+            or install is None
+        ):
+            engine.close()
+            self._worker_changed()
+            return
+        with self._lock:
+            live = sum(s.engine is not None for s in self._resident_sessions.values())
+            standby = self._standby_count_locked()
+            has_room = (
+                len(self._standby_engines[game]) < self._standby_per_game
+                and live + standby + self._opening_engines < self._effective_live_cap()
+            )
+        if not has_room:
+            engine.close()
+            self._worker_changed()
+            return
+        dirty = engine.private_dirty_bytes()
+        if (
+            (dirty is not None and dirty > self._max_private_bytes)
+            or install != _installed_tree_files(game)
+        ):
+            engine.close()
+            self._worker_changed()
+            return
+        try:
+            engine.disable_diagnostic_tail()
+            # 빈 빌드로 리셋해 Lua GC를 수행하고 이전 세션 데이터를 완전히 지운다.
+            engine.new_build("standby")
+        except (EngineError, OSError):
+            engine.close()
+            self._worker_changed()
+            return
+        with self._lock:
+            live = sum(s.engine is not None for s in self._resident_sessions.values())
+            standby = self._standby_count_locked()
+            if (
+                not self._stop_reaper.is_set()
+                and not engine.closed
+                and len(self._standby_engines[game]) < self._standby_per_game
+                and live + standby + self._opening_engines < self._effective_live_cap()
+            ):
+                self._standby_engines[game].append(
+                    _StandbyEngine(engine=engine, install=install, pooled_at=time.time())
+                )
+                self._worker_changed()
+                return
+        engine.close()
+        self._worker_changed()
 
     def _start_reaper_locked(self) -> None:
         if self._idle_ttl and self._reaper is None:
@@ -430,7 +565,7 @@ class WebSessionManager:
                 continue
             try:
                 if not session.closed and session.updated_at <= cutoff:
-                    self._passivate_locked(session)
+                    self._passivate_locked(session, allow_standby=True)
             except (EngineError, OSError) as exc:
                 # A failed snapshot must leave the live build available for a retry.
                 _LOG.warning(
@@ -530,7 +665,11 @@ class WebSessionManager:
                 )
 
     def _passivate_locked(
-        self, session: WebSession, *, reuse: bool = False
+        self,
+        session: WebSession,
+        *,
+        reuse: bool = False,
+        allow_standby: bool = False,
     ) -> Engine | None:
         """Snapshot the outgoing build before closing or transferring its worker."""
         eng = session.engine
@@ -541,11 +680,20 @@ class WebSessionManager:
             summary = _read_summary(eng)
             session.xml, session.summary_cache = xml, summary
             session.has_uncommitted_snapshot = True
-        return self._release_engine(session, reuse=reuse)
+        return self._release_engine(
+            session, reuse=reuse, allow_standby=allow_standby
+        )
 
-    def _release_engine(self, session: WebSession, *, reuse: bool = False) -> Engine | None:
+    def _release_engine(
+        self,
+        session: WebSession,
+        *,
+        reuse: bool = False,
+        allow_standby: bool = False,
+    ) -> Engine | None:
         """Detach a worker and release any snapshot already in SQLite."""
         engine = session.engine
+        install = session.engine_install
         session.engine = None
         session.engine_tree_stamp = None
         session.engine_install = None
@@ -559,8 +707,9 @@ class WebSessionManager:
                 engine.disable_diagnostic_tail()
                 self._worker_changed()
                 return engine
-            engine.close()
-            self._worker_changed()
+            self._recycle_or_close_engine(
+                session.game, engine, install, allow_standby=allow_standby
+            )
         return None
 
     def release_worker_slot(
@@ -573,15 +722,21 @@ class WebSessionManager:
         cap = self._effective_live_cap(reserve=reserve)
         while True:
             with self._lock:
-                live_count = sum(
-                    1
-                    for sid, s in self._resident_sessions.items()
-                    if sid != exclude_sid and s.engine is not None
+                live_count = (
+                    sum(
+                        1
+                        for sid, s in self._resident_sessions.items()
+                        if sid != exclude_sid and s.engine is not None
+                    )
+                    + self._standby_count_locked()
                 )
             budget = worker_status()
             free = budget["primaryLimit"] - budget["active"]
             if live_count <= cap and free >= reserve:
                 return
+            # 활성 세션을 내리기 전에 대기 풀 엔진을 먼저 반납해 불필요한 패시베이션을 피한다.
+            if self._evict_one_standby():
+                continue
             released, _ = self._passivate_one_lru(
                 deadline=deadline, exclude_sid=exclude_sid
             )
@@ -601,19 +756,34 @@ class WebSessionManager:
         if wait_for_worker and self._reclaim_idle_workers is not None:
             self._reclaim_idle_workers(1)
         install = _installed_tree_files(game)
+        # 동일 게임 대기 풀에 예열된 엔진이 있으면 프로세스 기동(약 2.8초) 없이 즉시 꺼낸다.
+        standby_engine = self._pop_standby(game, install)
+        if standby_engine is not None:
+            try:
+                yield standby_engine, install
+            except BaseException:
+                standby_engine.close()
+                self._worker_changed()
+                raise
+            return
         while True:
             with self._engine_changes:
                 remaining = self._admission_remaining(deadline)
                 live = sum(
                     s.engine is not None for s in self._resident_sessions.values()
                 )
+                standby_total = self._standby_count_locked()
                 pending = self._opening_engines
                 budget = worker_status()
                 free = budget["primaryLimit"] - budget["active"]
                 can_start = (
-                    live + pending < self._effective_live_cap() and free > pending
+                    live + standby_total + pending < self._effective_live_cap()
+                    and free > pending
                 )
-                if not wait_for_worker and (not can_start or budget["waiting"]):
+                if not can_start and standby_total > 0 and not pending:
+                    # 다른 게임 대기 엔진이 슬롯을 점유 중이면 활성 세션보다 먼저 반납한다.
+                    pass
+                elif not wait_for_worker and (not can_start or budget["waiting"]):
                     raise EngineStartupError("interactive worker slots are in use")
                 if not can_start and pending:
                     # Only one opener selects a donor at a time. This also serializes
@@ -623,7 +793,10 @@ class WebSessionManager:
                 self._opening_engines += 1
             try:
                 engine = None
-                if not can_start and live:
+                if not can_start and self._evict_one_standby(prefer_other_than=game):
+                    # 대기 엔진을 반납해 슬롯을 확보했으므로 바로 새 엔진 기동으로 진행한다.
+                    pass
+                elif not can_start and live:
                     _, engine = self._passivate_one_lru(
                         deadline=deadline,
                         exclude_sid=exclude_sid,
@@ -991,7 +1164,13 @@ class WebSessionManager:
         if reaper is not None:
             reaper.join()
         with self._lock:
+            standby_list: list[_StandbyEngine] = []
+            for queue in self._standby_engines.values():
+                standby_list.extend(queue)
+                queue.clear()
             sessions = list(self._sessions.values())
+        for entry in standby_list:
+            entry.engine.close()
         for s in sessions:
             with s.lock:
                 self._discard(s)
@@ -1381,6 +1560,91 @@ class WebSessionManager:
             self._layout_cache[(game, ver)] = (stamp, layout)
         return layout
 
+    def prewarm_game(self, game: GameId) -> bool:
+        """서버 기동 시 1회 엔진 부팅으로 카탈로그·정적 트리·대기 풀을 한꺼번에 예열한다."""
+        if self._stop_reaper.is_set():
+            return False
+        if game == "poe2" and not has_poe2_checkout():
+            return False
+        with self._catalogue_locks[game]:
+            if self._stop_reaper.is_set():
+                return False
+            cat_ready = self._cached_catalogue(game) is not None
+            with self._lock:
+                base_cached = self._base_layout_cache.get(game)
+                standby_ready = (
+                    self._standby_per_game <= 0
+                    or len(self._standby_engines[game]) >= self._standby_per_game
+                )
+            layout_ready = False
+            if base_cached is not None:
+                old_ver, old_stamp, _ = base_cached
+                layout_ready = _tree_data_stamp(game, old_ver) == old_stamp
+            if cat_ready and layout_ready and standby_ready:
+                return True
+
+            self.release_worker_slot(reserve=1)
+            versions_stamp = _game_versions_stamp(game)
+            install = _installed_tree_files(game)
+            engine = self._engine_factory(game)
+            recycled = False
+            try:
+                version = str(engine.info["latestTreeVersion"])
+                stamp = _initial_tree_stamp(game, version, versions_stamp)
+                engine.new_build("prewarm")
+                if not cat_ready:
+                    cat_data = {
+                        "game": engine.game,
+                        "info": engine.info,
+                        "classes": engine.classes(),
+                        "gems": engine.gems(types=True),
+                        "uniques": engine.uniques(),
+                        "configOptions": engine.config_options(),
+                        "configPresets": list(CONFIG_PRESETS),
+                    }
+                    if _tree_data_stamp(game, version) != stamp:
+                        raise EngineError(_TREE_CHANGED)
+                    with self._lock:
+                        self._catalogue_cache[game] = (stamp, cat_data)
+                    cat_with_icons = {
+                        **cat_data,
+                        "gems": [
+                            {
+                                **gem,
+                                "iconUrl": self._item_assets.gem_icon_url(game, gem),
+                            }
+                            for gem in cat_data["gems"]
+                        ],
+                    }
+                    cat_blob = _encode_blob(cat_with_icons)
+                    with self._lock:
+                        self._blob_cache[("catalogue", game, version)] = (
+                            stamp,
+                            cat_blob,
+                        )
+                if not layout_ready:
+                    layout = engine.tree_layout(include_dynamic=False)
+                    if _tree_data_stamp(game, version) != stamp:
+                        raise EngineError(_TREE_CHANGED)
+                    layout_blob = _encode_blob(layout)
+                    with self._lock:
+                        self._base_layout_cache[game] = (version, stamp, layout)
+                        self._layout_cache[(game, version)] = (stamp, layout)
+                        self._blob_cache[("layout", game, version)] = (
+                            stamp,
+                            layout_blob,
+                        )
+                # 예열에 사용한 엔진을 바로 대기 풀에 안착시켜 첫 번째 빌드 생성/임포트 지연을 제거한다.
+                self._recycle_or_close_engine(
+                    game, engine, install, allow_standby=True
+                )
+                recycled = True
+                return True
+            finally:
+                if not recycled:
+                    engine.close()
+                    self._worker_changed()
+
     def get_session_tree_layout(
         self, session: WebSession, *, include_dynamic: bool = False
     ) -> dict[str, Any]:
@@ -1546,8 +1810,63 @@ class WebSessionManager:
             state = self._native_state(session, engine)
         return self._state_with_icons(session.game, state)
 
+    @staticmethod
+    def _state_blob_storage_key(
+        game: GameId, tree_ver: str, observed_content: _TreeStamp, session_name: str
+    ) -> str:
+        """SQLite 영속 상태 캐시 무효화 키(스키마·게임·트리 지문·빌드명 포함)를 계산한다."""
+        raw = json.dumps(
+            [
+                _STATE_BLOB_SCHEMA_VERSION,
+                game,
+                tree_ver,
+                list(observed_content),
+                session_name,
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return sha256(raw).hexdigest()
+
+    def _store_state_blob_locked(
+        self,
+        session: WebSession,
+        tree_ver: str,
+        observed_content: _TreeStamp,
+        blob: _EncodedBlob,
+    ) -> None:
+        cache_key = (
+            session.session_id,
+            session.history.revision,
+            observed_content,
+            session.name,
+        )
+        with self._lock:
+            self._state_blob_cache[cache_key] = blob
+            self._state_blob_cache.move_to_end(cache_key)
+            while len(self._state_blob_cache) > _MAX_STATE_BLOB_CACHE:
+                self._state_blob_cache.popitem(last=False)
+        if self._store is not None:
+            storage_key = self._state_blob_storage_key(
+                session.game, tree_ver, observed_content, session.name
+            )
+            try:
+                self._store.put_state_blob(
+                    session.session_id,
+                    revision=session.history.revision,
+                    cache_key=storage_key,
+                    etag=blob.etag,
+                    gzipped=blob.gzipped,
+                )
+            except Exception:
+                _LOG.debug(
+                    "Could not persist state blob cache for %s",
+                    session.session_id,
+                    exc_info=True,
+                )
+
     def get_session_state_blob(self, session: WebSession) -> _EncodedBlob:
-        """읽기 전용 GET 세션 상태를 리비전·트리스탬프 기준으로 캐시해 공유 빌드 재조회를 워커 없이 처리한다."""
+        """읽기 전용 GET 세션 상태를 RAM·SQLite 캐시로 서빙해 재시작 후 공유 빌드 조회도 워커 없이 처리한다."""
         with session.lock:
             if session.closed:
                 raise KeyError(f"세션을 찾을 수 없습니다: {session.session_id}")
@@ -1570,6 +1889,32 @@ class WebSessionManager:
                         if cached is not None:
                             self._state_blob_cache.move_to_end(cache_key)
                             return cached
+                    # RAM 캐시 미스(예: 배포·재시작 직후) 시 SQLite 영속 캐시를 먼저 확인한다.
+                    if self._store is not None:
+                        storage_key = self._state_blob_storage_key(
+                            session.game, tree_ver, observed.content, session.name
+                        )
+                        stored = self._store.get_state_blob(
+                            session.session_id,
+                            revision=session.history.revision,
+                            cache_key=storage_key,
+                        )
+                        if stored is not None:
+                            etag, gz = stored
+                            try:
+                                raw = gzip.decompress(gz)
+                                restored_blob = _EncodedBlob(
+                                    etag=etag, raw=raw, gzipped=gz
+                                )
+                            except OSError:
+                                restored_blob = None
+                            if restored_blob is not None:
+                                with self._lock:
+                                    self._state_blob_cache[cache_key] = restored_blob
+                                    self._state_blob_cache.move_to_end(cache_key)
+                                    while len(self._state_blob_cache) > _MAX_STATE_BLOB_CACHE:
+                                        self._state_blob_cache.popitem(last=False)
+                                return restored_blob
             state = self.snapshot_state(session)
             blob = _encode_blob(state)
             tree_ver = str(state["summary"].get("treeVersion") or "")
@@ -1580,17 +1925,9 @@ class WebSessionManager:
             if tree_ver and clean_after and not session.has_uncommitted_snapshot:
                 observed = _observe_tree(session.game, tree_ver)
                 if observed.matches(session.saved_tree_stamp):
-                    cache_key = (
-                        session.session_id,
-                        session.history.revision,
-                        observed.content,
-                        session.name,
+                    self._store_state_blob_locked(
+                        session, tree_ver, observed.content, blob
                     )
-                    with self._lock:
-                        self._state_blob_cache[cache_key] = blob
-                        self._state_blob_cache.move_to_end(cache_key)
-                        while len(self._state_blob_cache) > _MAX_STATE_BLOB_CACHE:
-                            self._state_blob_cache.popitem(last=False)
             return blob
 
     def _initial_state(
@@ -1598,7 +1935,17 @@ class WebSessionManager:
     ) -> dict[str, Any]:
         with opening as (session, engine):
             state = self._native_state(session, engine)
-        return self._state_with_icons(session.game, state)
+        result = self._state_with_icons(session.game, state)
+        # 생성·임포트 직후 상태도 영속 캐시에 적재해 배포·재시작 후 첫 공유 링크 조회 지연을 없앤다.
+        with session.lock:
+            tree_ver = str(result["summary"].get("treeVersion") or "")
+            if tree_ver and not session.closed and not session.has_uncommitted_snapshot:
+                observed = _observe_tree(session.game, tree_ver)
+                if observed.matches(session.saved_tree_stamp):
+                    self._store_state_blob_locked(
+                        session, tree_ver, observed.content, _encode_blob(result)
+                    )
+        return result
 
     def _native_state(self, session: WebSession, e: Engine) -> dict[str, Any]:
         summary = e.summary()

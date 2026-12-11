@@ -273,12 +273,18 @@ def test_warnings_weigh_by_whether_the_build_can_be(archer: dict[str, Any]) -> N
         "Your unreserved Life is below 1",
         "You have too many gems in your Gloves slot",
         "You are exceeding jewel limit with the jewel Watcher's Eye",
+        # PoB2: 무기 세트 포인트보다 많은 무기 세트 패시브
+        "You have allocated 11 too many weapon set 1 passives",
     ]
     can_be = [
         "Ignite DPS exceeds in game limit",
         "You have more than one Aspect skill active",
     ]
-    advice = ["You have eligible items missing an anoint: Amulet"]
+    advice = [
+        "You have eligible items missing an anoint: Amulet",
+        # PoB2: 한쪽 무기 세트에 남은 무기 세트 포인트 안내
+        "You have 3 Weapon set 2 passives available",
+    ]
     archer["warnings"] = [*cannot_be, *can_be, *advice]
     findings = found(judge(archer), "pob-warning")
     assert [(f.weight, f.message.split(": ", 1)[1]) for f in findings] == [

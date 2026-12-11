@@ -490,6 +490,18 @@ const MainApp: React.FC = () => {
     onSingleToggle: handleSingleToggleNode,
   });
 
+  const hasUnsavedTreeEdits = treeSyncStatus.pendingCount > 0 || treeSyncStatus.syncing;
+  useEffect(() => {
+    if (!hasUnsavedTreeEdits) return;
+    // 대기 중이거나 저장 중인 트리 편집이 있을 때만 브라우저의 이탈 확인을 요청한다.
+    const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [hasUnsavedTreeEdits]);
+
   const handleStartRecommend = async (
     opts: RecommendRequestOptions = {},
     targetSession?: BuildState,
@@ -1373,7 +1385,7 @@ const MainApp: React.FC = () => {
             <button
               type="button"
               className={`nav-tab ${activeTab === "tree" ? "active" : ""}`}
-              onClick={() => setActiveTab("tree")}
+              onClick={() => selectWorkspaceTab("tree")}
             >
               <PoePassiveTreeIcon size={15} />
               <span>{t("패시브 트리", "Tree")}</span>
@@ -1382,7 +1394,7 @@ const MainApp: React.FC = () => {
             <button
               type="button"
               className={`nav-tab ${activeTab === "skills" ? "active" : ""}`}
-              onClick={() => setActiveTab("skills")}
+              onClick={() => selectWorkspaceTab("skills")}
             >
               <PoeSkillGemIcon size={15} />
               <span>{t("스킬 · 젬", "Skills")}</span>
@@ -1390,7 +1402,7 @@ const MainApp: React.FC = () => {
             <button
               type="button"
               className={`nav-tab ${activeTab === "items" ? "active" : ""}`}
-              onClick={() => setActiveTab("items")}
+              onClick={() => selectWorkspaceTab("items")}
             >
               <PoeGearShieldIcon size={15} />
               <span>{t("장비 · 룬", "Items")}</span>
@@ -1398,7 +1410,7 @@ const MainApp: React.FC = () => {
             <button
               type="button"
               className={`nav-tab ${activeTab === "config" ? "active" : ""}`}
-              onClick={() => setActiveTab("config")}
+              onClick={() => selectWorkspaceTab("config")}
             >
               <PoeCombatSwordsIcon size={15} />
               <span>{t("전투 설정", "Config")}</span>
@@ -1409,7 +1421,7 @@ const MainApp: React.FC = () => {
             <button
               type="button"
               className={`nav-tab ${activeTab === "calcs" ? "active" : ""}`}
-              onClick={() => setActiveTab("calcs")}
+              onClick={() => selectWorkspaceTab("calcs")}
             >
               <PoeCalcsScaleIcon size={15} />
               <span>{t("계산 · 진단", "Calcs")}</span>
@@ -1734,7 +1746,7 @@ const MainApp: React.FC = () => {
                     `오류 ${errorCount} · 주의 ${cautionCount} (클릭 시 진단 탭)`,
                     `Errors ${errorCount} · Cautions ${cautionCount}`,
                   )}
-                  onClick={() => setActiveTab("calcs")}
+                  onClick={() => selectWorkspaceTab("calcs")}
                 >
                   {errorCount > 0 ? <ShieldAlert size={14} /> : <ShieldCheck size={14} />}
                 </button>

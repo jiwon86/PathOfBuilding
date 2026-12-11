@@ -40,6 +40,9 @@ _CANNOT_BE = (
     "You have too many ",
     "You are exceeding jewel limit",
     "You do not meet the ",
+    # PoB2: 무기 세트 패시브를 무기 세트 포인트보다 많이 할당함
+    # ("You have allocated N too many weapon set 1 passives", Modules/Build.lua).
+    "You have allocated ",
 )
 _ATTRIBUTES = (
     ("Str", "strength", "Strength"),

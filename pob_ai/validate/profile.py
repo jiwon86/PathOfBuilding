@@ -634,11 +634,15 @@ def chaos_guard_flasks(slots: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def temporary_flask_slots(
     slots: Iterable[dict[str, Any]], pinned_slots: Collection[str] = ()
 ) -> list[str]:
-    """Ticked, equipped flasks whose effect requires the checkbox, apart from the caller's pins."""
+    """Ticked, equipped flasks whose effect requires the checkbox, apart from the caller's pins.
+
+    PoE2 참(Charm 1..3)도 포함한다. 참은 조건을 만족할 때 몇 초간만 효과가 있으므로, 상자를 켠 참이
+    채운 저항·면역도 플라스크와 마찬가지로 "켜 둔 동안"의 수치로 본다.
+    """
     return [
         s["name"]
         for s in slots
-        if s["kind"] == "flask"
+        if s["kind"] in ("flask", "charm")
         and s.get("flaskActive")
         and "item" in s
         and s["item"]["type"] != _TINCTURE

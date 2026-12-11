@@ -601,9 +601,15 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const sm = overview?.summary;
   const fc = overview?.feedbackCounts;
   const mobilePct = Math.max(0, Math.min(100, Math.round(sm?.mobileRatioPct ?? 0)));
-  // 경보는 의도된 혼잡 거절(호버 503 server_busy)을 뺀 예상 밖 5xx로 판단한다 (구버전 서버는 전체 5xx)
-  const unexpected5xx = sm ? (sm.unexpectedErrors5xx_24h ?? sm.errors5xx_24h) : undefined;
-  const hoverBusy503 = sm?.hoverBusy503_24h;
+  // 이전 서버의 5xx 집계에는 혼잡 응답이 포함될 수 있어 집계 범위를 함께 표시한다.
+  const failed5xx = sm?.failed5xx_24h;
+  const legacy5xx = sm?.unexpectedErrors5xx_24h;
+  const shown5xx = failed5xx ?? legacy5xx ?? sm?.errors5xx_24h;
+  const label5xx =
+    failed5xx != null ? "장애 5xx" : legacy5xx != null ? "호버 혼잡 제외 5xx" : "전체 5xx";
+  const has5xx = shown5xx != null && shown5xx > 0;
+  const rateLimit429 = sm?.rateLimit429_24h;
+  const busy503 = sm?.busy503_24h;
 
   return (
     <div className="admin-shell">
@@ -717,40 +723,29 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
           </div>
 
           <div
-            className={`admin-kpi-card ${(unexpected5xx ?? 0) > 0 || (sm?.rateLimit429_24h ?? 0) > 20 ? "is-warn" : ""}`}
+            className={`admin-kpi-card ${has5xx || (rateLimit429 != null && rateLimit429 > 20) ? "is-warn" : ""}`}
           >
             <div className="admin-kpi-head">
-              <span>429 제한 · 5xx 오류 (24h)</span>
+              <span>요청 오류 · 혼잡 (24h)</span>
               <AlertTriangle size={15} />
             </div>
             <strong className="admin-kpi-val">
-              <span className={(sm?.rateLimit429_24h ?? 0) > 0 ? "tone-warn" : ""}>
-                {fmtNum(sm?.rateLimit429_24h)}
+              <span className={has5xx ? (failed5xx != null ? "tone-err" : "tone-warn") : undefined}>
+                {fmtNum(shown5xx)}
               </span>{" "}
-              <small>
-                /{" "}
-                <span
-                  className={(unexpected5xx ?? 0) > 0 ? "tone-err" : ""}
-                  title={
-                    sm?.unexpectedErrors5xx_24h !== undefined
-                      ? `전체 5xx ${fmtNum(sm.errors5xx_24h)}건 중 의도된 혼잡 거절(503)을 뺀 값`
-                      : undefined
-                  }
-                >
-                  {fmtNum(unexpected5xx)} 5xx
-                </span>
-              </small>
+              <small>{label5xx}</small>
             </strong>
             <span className="admin-kpi-sub">
-              {hoverBusy503 !== undefined && (
-                <>
-                  <span className={hoverBusy503 > 0 ? "tone-warn" : ""}>
-                    호버 혼잡 거절(503) {fmtNum(hoverBusy503)}건
-                  </span>
-                  {" · "}
-                </>
-              )}
-              미처리 제보 {fmtNum(fc?.open)}건
+              <span className={busy503 != null && busy503 > 0 ? "tone-warn" : undefined}>
+                전체 혼잡 503 {fmtNum(busy503)}
+              </span>
+              {" · "}호버 {fmtNum(sm?.hoverBusy503_24h)} · 번역 {fmtNum(sm?.translateBusy503_24h)}
+            </span>
+            <span className="admin-kpi-sub">
+              <span className={rateLimit429 != null && rateLimit429 > 0 ? "tone-warn" : undefined}>
+                429 제한 {fmtNum(rateLimit429)}
+              </span>
+              {" · "}미처리 제보 {fmtNum(fc?.open)}건
             </span>
           </div>
         </section>

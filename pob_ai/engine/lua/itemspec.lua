@@ -554,14 +554,16 @@ function M.modLines(item)
 end
 
 -- PoB2에서는 scourge/crucibleModLines가 nil이고 runeModLines가 존재하므로 필드명 목록으로 안전 순회한다.
-local MOD_LINE_FIELDS = { "runeModLines", "enchantModLines", "scourgeModLines", "implicitModLines", "explicitModLines", "crucibleModLines" }
+-- buffModLines는 베이스가 정한 참(PoE2)·플라스크 버프 줄이다. 파싱되지 않은 버프 줄도 계산에서 빠지므로 함께 보고한다.
+local MOD_LINE_FIELDS = { "runeModLines", "enchantModLines", "scourgeModLines", "implicitModLines", "explicitModLines", "crucibleModLines", "buffModLines" }
 
 --- Lines of the item that contribute nothing because PoB could not (fully) parse them.
 function M.unsupportedLines(item)
 	local lines = support.array()
 	for _, field in ipairs(MOD_LINE_FIELDS) do
 		for _, modLine in ipairs(item[field] or { }) do
-			if modLine.extra and item:CheckModLineVariant(modLine) then
+			-- PoB2 데이터에서 버프 문구가 빈 문자열인 베이스(Cleansing Charm)는 보고할 줄 자체가 없다.
+			if modLine.extra and modLine.line:match("%S") and item:CheckModLineVariant(modLine) then
 				lines[#lines + 1] = modLine.line
 			end
 		end

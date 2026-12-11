@@ -166,3 +166,79 @@ def test_has_dynamic_nodes_detects_unallocated_cluster_and_ignores_normal_jewel(
         )
         assert eq.status_code == 200, eq.text
         assert eq.json()["tree"]["hasDynamicNodes"] is True
+
+
+def test_prewarm_populates_caches_and_standby_pool_avoids_cold_boot(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """prewarm_game이 1회 부팅으로 카탈로그·정적 트리·대기 풀을 채우고 첫 빌드 생성 시 재부팅 없이 즉시 재사용한다."""
+    from pob_ai.web.sessions import WebSessionManager
+
+    monkeypatch.setenv("POB_WARM_STANDBY_PER_GAME", "1")
+    booted: list[Engine] = []
+
+    def factory(game: GameId) -> Engine:
+        eng = Engine(game=game, workers=1)
+        booted.append(eng)
+        return eng
+
+    mgr = WebSessionManager(
+        max_sessions=4,
+        engine_factory=factory,
+    )
+    try:
+        assert mgr.prewarm_game("poe2") is True
+        assert len(booted) == 1
+        assert mgr.runtime_counts()["standbyEngines"] == 1
+
+        # 카탈로그·정적 트리 모두 추가 부팅 없이 즉시 캐시 히트해야 한다
+        cat_blob = mgr.get_catalogue_blob("poe2")
+        layout_blob = mgr.get_static_tree_layout_blob("poe2")
+        assert cat_blob.raw and layout_blob is not None and layout_blob.raw
+        assert len(booted) == 1
+
+        # 새 빌드 생성은 대기 풀의 엔진을 꺼내 쓰므로 추가 프로세스 부팅이 0회여야 한다
+        state = mgr.create_new_state(
+            game="poe2", class_name="Witch", ascendancy="None", level=1
+        )
+        assert state["summary"]["className"] == "Witch"
+        assert len(booted) == 1
+        assert mgr.runtime_counts()["standbyEngines"] == 0
+        assert mgr.runtime_counts()["liveEngines"] == 1
+    finally:
+        mgr.close()
+
+
+def test_durable_sqlite_state_blob_serves_cold_restart_without_booting_lua(
+    tmp_path: Path,
+) -> None:
+    """서버 재시작 후에도 SQLite 영속 상태 캐시 덕분에 공유 빌드 첫 GET이 Lua 워커 부팅 0회로 응답한다."""
+    store_dir = tmp_path / "sessions"
+    app1 = create_app(max_sessions=1, session_store_dir=store_dir)
+    with TestClient(app1) as client1:
+        created = client1.post(
+            "/api/sessions/new",
+            json={"game": "poe2", "className": "Witch", "name": "Restart Persist"},
+        )
+        assert created.status_code == 201, created.text
+        sid = created.json()["sessionId"]
+
+    # 완전한 프로세스/앱 재시작 시뮬레이션: 새 create_app + 부팅 카운터 0
+    booted_after_restart: list[Engine] = []
+
+    def tracking_factory(game: GameId) -> Engine:
+        eng = Engine(game=game, workers=1)
+        booted_after_restart.append(eng)
+        return eng
+
+    app2 = create_app(
+        max_sessions=1,
+        session_store_dir=store_dir,
+        engine_factory=tracking_factory,
+    )
+    with TestClient(app2) as client2:
+        res = client2.get(f"/api/sessions/{sid}", headers={"Accept-Encoding": "gzip"})
+        assert res.status_code == 200, res.text
+        assert res.json()["summary"]["name"] == "Restart Persist"
+        # SQLite 영속 캐시 히트이므로 Lua 엔진 부팅이 단 1회도 발생하면 안 된다
+        assert booted_after_restart == []

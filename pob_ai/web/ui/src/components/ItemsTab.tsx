@@ -1,6 +1,6 @@
 // PoE 인게임 캐릭터 페이퍼돌 장비창 · 공식 아이템 아트워크 · 마우스 호버 정통 PoE 툴팁 · 룬 소켓 편집 탭
 
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ClipboardPaste, Crosshair, Hammer, Loader2, Search, Shield, Swords, Trash2, X } from "lucide-react";
 import { api } from "../api";
@@ -39,6 +39,7 @@ import {
 // 일반 슬롯의 아이템 후보만 게임별로 공유한다. 빌드의 보조무기·주얼 장착 조건은 캐시에 넣지 않는다.
 type SlotCatalogue = Pick<Awaited<ReturnType<typeof api.slotBases>>, "bases" | "uniques">;
 const slotCatalogues = new Map<string, SlotCatalogue>();
+const SLOT_PREVIEW_DELAY_MS = 150;
 
 interface Props {
   state: BuildState;
@@ -302,7 +303,7 @@ export const ItemsTab: React.FC<Props> = ({
     onConsumeInitialSlot?.();
   }, [initialSlot, onConsumeInitialSlot]);
 
-  // 마우스 호버 PoE 정통 플로팅 툴팁 상태 + 호버 브리지
+  // 장비 슬롯에서 마우스가 멈췄을 때만 여는 읽기 전용 미리보기
   const [hoverInfo, setHoverInfo] = useState<{
     slotName: string;
     item: ItemSummary;
@@ -314,8 +315,8 @@ export const ItemsTab: React.FC<Props> = ({
     visible: false,
   });
   const hoverTooltipRef = useRef<HTMLDivElement | null>(null);
-  const tooltipHoveredRef = useRef(false);
-  const hideTimerRef = useRef<number | null>(null);
+  const slotPreviewTimer = useRef<number | null>(null);
+  const dollRuneTarget = useRef<Poe2RuneHoverTarget | null>(null);
   const { hasOpenPopups, hasOpenPopupsRef } = usePoeKeywords();
 
   // PoE 2 룬 마우스 호버 플로팅 상세 툴팁 상태 및 슬롯별 룬 메타데이터 캐시
@@ -342,12 +343,19 @@ export const ItemsTab: React.FC<Props> = ({
   const runeTooltipHoveredRef = useRef(false);
   const runeHideTimerRef = useRef<number | null>(null);
 
-  const clearHoverTimer = () => {
-    if (hideTimerRef.current !== null) {
-      window.clearTimeout(hideTimerRef.current);
-      hideTimerRef.current = null;
+  const clearSlotTimer = useCallback(() => {
+    if (slotPreviewTimer.current !== null) {
+      window.clearTimeout(slotPreviewTimer.current);
+      slotPreviewTimer.current = null;
     }
-  };
+  }, []);
+
+  const cancelSlotPreview = useCallback(() => {
+    clearSlotTimer();
+    setHoverInfo(null);
+    setRuneHover((prev) => (prev?.source === "doll" ? null : prev));
+    runeRequest.current?.controller.abort();
+  }, [clearSlotTimer]);
 
   const clearRuneHoverTimer = () => {
     if (runeHideTimerRef.current !== null) {
@@ -357,37 +365,28 @@ export const ItemsTab: React.FC<Props> = ({
   };
 
   useEffect(() => {
+    // 중첩 스크롤 영역이나 더 이상 스크롤할 수 없는 곳에서의 휠도 예약을 취소한다.
+    const options = { capture: true, passive: true };
+    window.addEventListener("wheel", cancelSlotPreview, options);
+    window.addEventListener("scroll", cancelSlotPreview, options);
     return () => {
-      clearHoverTimer();
+      window.removeEventListener("wheel", cancelSlotPreview, true);
+      window.removeEventListener("scroll", cancelSlotPreview, true);
+      clearSlotTimer();
       clearRuneHoverTimer();
       runeRequest.current?.controller.abort();
     };
-  }, []);
+  }, [cancelSlotPreview, clearSlotTimer]);
 
   useEffect(() => {
-    if (compact) {
-      setHoverInfo(null);
-    }
-  }, [compact]);
+    cancelSlotPreview();
+  }, [compact, state.slots, cancelSlotPreview]);
 
   useEffect(() => {
     if (compactTooltip) {
       setRuneHover(null);
     }
   }, [compactTooltip]);
-
-  const scheduleHideHover = () => {
-    clearHoverTimer();
-    hideTimerRef.current = window.setTimeout(() => {
-      if (
-        !tooltipHoveredRef.current &&
-        !runeTooltipHoveredRef.current &&
-        !hasOpenPopupsRef.current
-      ) {
-        setHoverInfo(null);
-      }
-    }, 180);
-  };
 
   const scheduleHideRuneHover = () => {
     clearRuneHoverTimer();
@@ -399,25 +398,12 @@ export const ItemsTab: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (!hasOpenPopups && !tooltipHoveredRef.current && !runeTooltipHoveredRef.current) {
-      scheduleHideHover();
+    if (hasOpenPopups) {
+      cancelSlotPreview();
+    } else if (!runeTooltipHoveredRef.current) {
       scheduleHideRuneHover();
     }
-  }, [hasOpenPopups]);
-
-  const triggerSlotHover = (slotName: string, item: ItemSummary | undefined, el: HTMLElement) => {
-    if (compact || hasOpenPopupsRef.current) return;
-    if (!item) {
-      scheduleHideHover();
-      return;
-    }
-    clearHoverTimer();
-    setHoverInfo({
-      slotName,
-      item,
-      rect: el.getBoundingClientRect(),
-    });
-  };
+  }, [hasOpenPopups, cancelSlotPreview]);
 
   const showFloatingItemTooltip = !compact && Boolean(hoverInfo) && runeHover?.source !== "doll";
 
@@ -725,6 +711,30 @@ export const ItemsTab: React.FC<Props> = ({
     }
   };
 
+  const slotPreviewEvents = (slotName: string, item?: ItemSummary) => ({
+    onPointerMove: (event: React.PointerEvent<HTMLElement>) => {
+      cancelSlotPreview();
+      if (!item || event.pointerType !== "mouse" || event.buttons || hasOpenPopupsRef.current) return;
+      if (compact && compactTooltip) return;
+      const anchor = event.currentTarget;
+      const hit = event.target;
+      slotPreviewTimer.current = window.setTimeout(() => {
+        slotPreviewTimer.current = null;
+        if (!anchor.isConnected || hasOpenPopupsRef.current) return;
+        // 슬롯과 그 안의 룬은 같은 대기 시간을 사용한다. 실제 룬에 머문 경우에만 룬을 표시한다.
+        const rune = dollRuneTarget.current;
+        if (rune && hit instanceof Node && rune.anchorEl.contains(hit)) {
+          triggerRuneHover({ source: "doll", slotName, item, target: rune });
+        } else if (!compact) {
+          setHoverInfo({ slotName, item, rect: anchor.getBoundingClientRect() });
+        }
+      }, SLOT_PREVIEW_DELAY_MS);
+    },
+    onPointerLeave: cancelSlotPreview,
+    onPointerDown: cancelSlotPreview,
+    onPointerCancel: cancelSlotPreview,
+  });
+
   const filteredRunes = useMemo(() => {
     const q = runeQuery.trim().toLowerCase();
     if (!q) return availableRunes.runes;
@@ -929,7 +939,7 @@ export const ItemsTab: React.FC<Props> = ({
   const showRing3 = Boolean(ring3Slot && (ring3Slot.active || ring3Slot.item));
 
   const selectSlot = (slot: string) => {
-    runeRequest.current?.controller.abort();
+    cancelSlotPreview();
     ++candidateRequest.current;
     setLoadingUniqueKey(null);
     setPendingUnique(null);
@@ -971,8 +981,7 @@ export const ItemsTab: React.FC<Props> = ({
         className={`doll-slot ${areaClass} ${rarityClass(item?.rarity)} ${isSel ? "is-selected" : ""} ${item?.corrupted ? "is-corrupted" : ""} ${iconUrl ? "has-art" : ""} ${slotMeta?.dualWieldActive ? "is-dual-wield" : ""}`}
         onClick={() => selectSlot(slotName)}
         aria-haspopup={compact ? "dialog" : undefined}
-        onMouseEnter={(e) => triggerSlotHover(slotName, item, e.currentTarget)}
-        onMouseLeave={scheduleHideHover}
+        {...slotPreviewEvents(slotName, item)}
       >
         <div className="doll-slot-top">
           <span className="doll-slot-label">{slotLabel(slotName)}</span>
@@ -1019,15 +1028,12 @@ export const ItemsTab: React.FC<Props> = ({
               slots={runeSlots}
               size="doll"
               game={state.game}
-              onSocketHover={(target) =>
-                triggerRuneHover({
-                  source: "doll",
-                  slotName,
-                  item,
-                  target,
-                })
-              }
-              onSocketLeave={scheduleHideRuneHover}
+              onSocketHover={(target) => {
+                dollRuneTarget.current = target;
+              }}
+              onSocketLeave={() => {
+                dollRuneTarget.current = null;
+              }}
             />
           )}
         </div>
@@ -1055,8 +1061,8 @@ export const ItemsTab: React.FC<Props> = ({
             <h4 className="panel-heading">{t("캐릭터 장비창", "Character Equipment")}</h4>
             <span className="paperdoll-sub">
               {compact ? t("슬롯을 탭해 장비를 확인하거나 비교하세요.", "Tap a slot to inspect or compare equipment.") : t(
-                "마우스를 올리면 PoE 툴팁을 바로 확인하고, 클릭하면 룬·장비를 교체합니다",
-                "Hover any slot for an in-game PoE tooltip; click to edit runes or swap gear",
+                "슬롯 위에 잠시 멈추면 장비 정보를 확인할 수 있습니다. 클릭하면 룬이나 장비를 교체합니다.",
+                "Pause over a slot to preview its item. Click to edit runes or swap gear.",
               )}
             </span>
           </div>
@@ -1148,8 +1154,7 @@ export const ItemsTab: React.FC<Props> = ({
                     aria-haspopup={compact ? "dialog" : undefined}
                     onKeyDown={(e) => trayKeyDown(e, slot.name)}
                     onClick={() => selectSlot(slot.name)}
-                    onMouseEnter={(e) => triggerSlotHover(slot.name, slot.item, e.currentTarget)}
-                    onMouseLeave={scheduleHideHover}
+                    {...slotPreviewEvents(slot.name, slot.item)}
                   >
                     <div className="tray-slot-head">
                       <span>#{idx + 1}</span>
@@ -1223,8 +1228,7 @@ export const ItemsTab: React.FC<Props> = ({
                     aria-haspopup={compact ? "dialog" : undefined}
                     onKeyDown={(e) => trayKeyDown(e, slot.name)}
                     onClick={() => selectSlot(slot.name)}
-                    onMouseEnter={(e) => triggerSlotHover(slot.name, slot.item, e.currentTarget)}
-                    onMouseLeave={scheduleHideHover}
+                    {...slotPreviewEvents(slot.name, slot.item)}
                   >
                     <div className="tray-slot-head">
                       <span>{t(`참 ${idx + 1}`, `Charm ${idx + 1}`)}</span>
@@ -1300,8 +1304,7 @@ export const ItemsTab: React.FC<Props> = ({
                     aria-haspopup={compact ? "dialog" : undefined}
                     onClick={() => selectSlot(slot.name)}
                     onKeyDown={(e) => trayKeyDown(e, slot.name)}
-                    onMouseEnter={(e) => triggerSlotHover(slot.name, slot.item, e.currentTarget)}
-                    onMouseLeave={scheduleHideHover}
+                    {...slotPreviewEvents(slot.name, slot.item)}
                   >
                     <div className="tray-slot-head">
                       <span>
@@ -2031,86 +2034,65 @@ export const ItemsTab: React.FC<Props> = ({
 
       </TabDetailSurface>
 
-      {/* 마우스 호버 시 띄우는 정통 PoE 통합 아트워크 + 플로팅 아이템 툴팁 (페이퍼돌 룬 직접 호버 중엔 룬 툴팁 우선 표시) */}
+      {/* 미리보기 안의 키워드 버튼까지 입력을 통과시킨다. 상호작용은 클릭한 슬롯의 상세 패널에서 제공한다. */}
       {showFloatingItemTooltip && hoverInfo && (
-        <PoeItemTooltip
-          ref={hoverTooltipRef}
-          game={state.game}
-          item={hoverInfo.item}
-          slotName={hoverInfo.slotName}
-          playerContext={playerContext}
-          slotInactive={
-            slotMap.get(hoverInfo.slotName)?.kind === "jewel" &&
-            !slotMap.get(hoverInfo.slotName)?.active
-          }
-          runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
-          floating
-          onRuneHover={
-            state.profile.hasRunes
-              ? (target) =>
-                  triggerRuneHover({
-                    source: "tooltip",
-                    slotName: hoverInfo.slotName,
-                    item: hoverInfo.item,
-                    target,
-                  })
-              : undefined
-          }
-          onRuneLeave={state.profile.hasRunes ? scheduleHideRuneHover : undefined}
-          onMouseEnter={() => {
-            tooltipHoveredRef.current = true;
-            clearHoverTimer();
-          }}
-          onMouseLeave={() => {
-            tooltipHoveredRef.current = false;
-            scheduleHideHover();
-          }}
-          style={{
-            position: "fixed",
-            zIndex: 80,
-            left: hoverPos.left,
-            top: hoverPos.top,
-            visibility: hoverPos.visible ? "visible" : "hidden",
-            pointerEvents: "auto",
-          }}
-        />
+        <div inert style={{ display: "contents" }}>
+          <PoeItemTooltip
+            ref={hoverTooltipRef}
+            game={state.game}
+            item={hoverInfo.item}
+            slotName={hoverInfo.slotName}
+            playerContext={playerContext}
+            slotInactive={
+              slotMap.get(hoverInfo.slotName)?.kind === "jewel" &&
+              !slotMap.get(hoverInfo.slotName)?.active
+            }
+            runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
+            floating
+            style={{
+              position: "fixed",
+              zIndex: 80,
+              left: hoverPos.left,
+              top: hoverPos.top,
+              visibility: hoverPos.visible ? "visible" : "hidden",
+              pointerEvents: "none",
+            }}
+          />
+        </div>
       )}
 
       {/* PoE 2 마우스 호버 플로팅 룬 / 영혼 핵 상세 툴팁 (Portal로 overflow 클리핑 차단) */}
       {!compactTooltip &&
         runeHover &&
         createPortal(
-          <PoeRuneTooltip
-            ref={runeTooltipRef}
-            game={state.game}
-            name={runeHover.name}
-            iconUrl={runeHover.iconUrl}
-            meta={runeHover.meta}
-            fallbackLines={runeHover.fallbackLines}
-            slotLabel={slotLabel(runeHover.slotName)}
-            socketIndex={runeHover.socketIndex}
-            playerLevel={playerContext.level}
-            loading={runeHover.loading}
-            onMouseEnter={() => {
-              runeTooltipHoveredRef.current = true;
-              clearRuneHoverTimer();
-              if (runeHover.source === "tooltip") {
-                clearHoverTimer();
-              }
-            }}
-            onMouseLeave={() => {
-              runeTooltipHoveredRef.current = false;
-              scheduleHideRuneHover();
-              if (runeHover.source === "tooltip" && !tooltipHoveredRef.current) {
-                scheduleHideHover();
-              }
-            }}
-            style={{
-              left: runeHoverPos.left,
-              top: runeHoverPos.top,
-              visibility: runeHoverPos.visible ? "visible" : "hidden",
-            }}
-          />,
+          <div inert={runeHover.source === "doll"} style={{ display: "contents" }}>
+            <PoeRuneTooltip
+              ref={runeTooltipRef}
+              game={state.game}
+              name={runeHover.name}
+              iconUrl={runeHover.iconUrl}
+              meta={runeHover.meta}
+              fallbackLines={runeHover.fallbackLines}
+              slotLabel={slotLabel(runeHover.slotName)}
+              socketIndex={runeHover.socketIndex}
+              playerLevel={playerContext.level}
+              loading={runeHover.loading}
+              onMouseEnter={() => {
+                runeTooltipHoveredRef.current = true;
+                clearRuneHoverTimer();
+              }}
+              onMouseLeave={() => {
+                runeTooltipHoveredRef.current = false;
+                scheduleHideRuneHover();
+              }}
+              style={{
+                left: runeHoverPos.left,
+                top: runeHoverPos.top,
+                visibility: runeHoverPos.visible ? "visible" : "hidden",
+                pointerEvents: runeHover.source === "doll" ? "none" : undefined,
+              }}
+            />
+          </div>,
           document.body,
         )}
 

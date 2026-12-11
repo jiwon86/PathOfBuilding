@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Loader2 } from "lucide-react";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
+import { passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
 import type {
   GameId,
   GemSocketColor,
@@ -50,8 +51,8 @@ export function getPassiveSpecialBadges(
   const ko = isKo && !showOriginal;
   const badges: PassiveSpecialBadge[] = [];
 
-  if (node.unlockConstraintAscendancy) {
-    const asc = node.unlockConstraintAscendancy;
+  const asc = passiveUnlockAscendancy(node);
+  if (asc) {
     const ascKo = asc === "Oracle" ? "오라클" : translatedAsc || asc;
     badges.push({
       kind: "oracle",
@@ -59,7 +60,7 @@ export function getPassiveSpecialBadges(
       label: ko ? `${ascKo} 히든` : `${asc} Hidden`,
       shortLabel: ko ? `${ascKo} 히든` : asc,
     });
-  } else if (node.unlockConstraintNodes && node.unlockConstraintNodes.length > 0) {
+  } else if (passivePrerequisites(node).length > 0) {
     badges.push({
       kind: "conditional",
       tone: "conditional",

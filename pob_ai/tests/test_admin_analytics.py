@@ -10,7 +10,15 @@ from threading import Barrier
 
 import pytest
 
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+from starlette.testclient import TestClient
+
 from pob_ai.web.admin_analytics import AnalyticsStore
+from pob_ai.web.http_policy import ClientLimits, UsageMetrics
 
 
 DAY = 86400
@@ -91,6 +99,7 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         "unexpectedErrors5xx_24h": 1,
         "busy503_24h": 1,
         "failed5xx_24h": 0,
+        "translateBusy503_24h": 0,
     }
     assert overview["hourly"][-2:] == [
         {
@@ -159,10 +168,12 @@ def test_legacy_errors_and_only_marked_503s_are_split_without_visitor_data(
     # Every 503 is a refusal for want of a slot; the legacy row, a 500 and a 502 failed.
     assert summary["busy503_24h"] == 2
     assert summary["failed5xx_24h"] == 3
+    # 표시가 없던 예전 기록과 호버 거절은 번역 대기열 거절로 세지 않는다.
+    assert summary["translateBusy503_24h"] == 0
     with closing(sqlite3.connect(path)) as db:
         assert db.execute(
-            "SELECT error, hover_busy, busy FROM events WHERE rowid = 1"
-        ).fetchone() == (500, 0, 0)
+            "SELECT error, hover_busy, busy, translate_busy FROM events WHERE rowid = 1"
+        ).fetchone() == (500, 0, 0, 0)
         assert db.execute(
             "SELECT count(visitor), sum(mobile) FROM events"
         ).fetchone() == (0, 0)
@@ -275,3 +286,71 @@ def test_concurrent_stores_share_one_daily_key_and_do_not_lose_events(
     assert latest["summary"]["mobileRatioPct"] == 100.0
     assert latest["features"][0]["count24h"] == workers + 1
     assert store.overview(MIDNIGHT + 301.01)["activeVisitors5m"] == 0
+
+
+def test_only_translation_queue_503s_count_as_translation_busy(tmp_path: Path) -> None:
+    now = MIDNIGHT + 300
+    store = AnalyticsStore(tmp_path)
+    for status, translate, hover, stamp in (
+        # 임시 번역 대기열이 가득 차 거절한 503: 지난 24시간(경계 포함) 안이면 센다.
+        (503, True, False, now),
+        (503, True, False, now - DAY),
+        (503, True, False, now - DAY - 1),
+        # 워커·호버 미리보기 거절은 busy503에만 들어간다.
+        (503, False, False, now),
+        (503, False, True, now),
+        # 503이 아니면 표시가 붙어 와도 번역 대기열 거절로 세지 않는다.
+        (500, True, False, now),
+        (502, True, False, now),
+        (429, True, False, now),
+        (200, True, False, now),
+    ):
+        store.record(
+            peer="example.invalid",
+            mobile=False,
+            status=status,
+            hover_busy=hover,
+            translate_busy=translate,
+            now=stamp,
+        )
+    summary = AnalyticsStore(tmp_path).overview(now)["summary"]
+    assert summary["translateBusy503_24h"] == 2
+    assert summary["busy503_24h"] == 4
+    assert summary["hoverBusy503_24h"] == 1
+    assert summary["failed5xx_24h"] == 2
+    assert summary["errors5xx_24h"] == 6
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        # 저장된 표시도 503 세 건(24시간 밖 한 건 포함)에만 붙는다.
+        assert db.execute("SELECT SUM(translate_busy) FROM events").fetchone() == (3,)
+
+
+def test_usage_metrics_passes_the_translation_queue_mark(tmp_path: Path) -> None:
+    store = AnalyticsStore(tmp_path)
+
+    async def translate(request: Request) -> JSONResponse:
+        # server.py의 번역 엔드포인트처럼 대기열 초과로 거절할 때 표시를 남긴다.
+        request.state.analytics_translate_busy = True
+        return JSONResponse({"error": "busy"}, status_code=503)
+
+    async def worker(_request: Request) -> JSONResponse:
+        return JSONResponse({"error": "busy"}, status_code=503)
+
+    app = Starlette(
+        routes=[
+            Route("/translate", translate, methods=["POST"]),
+            Route("/worker", worker, methods=["POST"]),
+        ],
+        middleware=[
+            Middleware(
+                UsageMetrics,
+                store=store,
+                limits=ClientLimits(public_mode=False, trusted_proxies=()),
+            )
+        ],
+    )
+    with TestClient(app) as client:
+        assert client.post("/translate").status_code == 503
+        assert client.post("/worker").status_code == 503
+    summary = store.overview()["summary"]
+    assert summary["busy503_24h"] == 2
+    assert summary["translateBusy503_24h"] == 1
