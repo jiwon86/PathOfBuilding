@@ -1256,6 +1256,7 @@
 .db-snapshot dt {
   color: var(--db-dim);
   font-size: 11px;
+  white-space: nowrap;
 }
 
 .db-snapshot dd {

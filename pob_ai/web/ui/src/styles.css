@@ -10084,6 +10084,68 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   color: #e6cd9d;
 }
 
+/* 수치만 변경된 줄: 문장 전체는 정통 PoE 툴팁 색상을 유지하고 바뀐 수치만 빨간 빗금 + 강조 색으로 표기한다. */
+.poe-tt-mod.is-inline-num-diff {
+  color: #b7c4ff;
+  border-radius: 3px;
+  padding: 1px 6px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.poe-tt-mod.is-inline-num-diff.is-diff-upgraded {
+  background: rgba(110, 231, 160, 0.075);
+}
+
+.poe-tt-mod.is-inline-num-diff.is-diff-downgraded {
+  background: rgba(255, 154, 118, 0.075);
+}
+
+.poe-tt-mod.is-inline-num-diff.is-diff-changed {
+  background: rgba(245, 210, 132, 0.065);
+}
+
+.poe-tt-num-diff {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  margin: 0 2px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.34);
+  font-variant-numeric: tabular-nums;
+}
+
+.poe-tt-num-old {
+  color: #f08d89;
+  text-decoration: line-through;
+  text-decoration-color: rgba(248, 113, 113, 0.92);
+  text-decoration-thickness: 1.5px;
+}
+
+.poe-tt-num-arrow {
+  color: rgba(215, 200, 175, 0.65);
+  font-size: 0.88em;
+}
+
+.poe-tt-num-new {
+  text-decoration: none;
+  font-weight: 700;
+  color: #f5d284;
+}
+
+.is-diff-upgraded .poe-tt-num-new,
+.is-diff-added .poe-tt-num-new {
+  color: #6ee7a0;
+}
+
+.is-diff-downgraded .poe-tt-num-new {
+  color: #ff9c79;
+}
+
+.is-diff-changed .poe-tt-num-new {
+  color: #f5d284;
+}
+
 .poe-tt-diff-badge {
   display: inline-block;
   margin-inline-start: 5px;

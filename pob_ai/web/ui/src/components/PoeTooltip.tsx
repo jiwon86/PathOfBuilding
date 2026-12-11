@@ -23,6 +23,7 @@ import type {
   TreeLayoutNode,
 } from "../types";
 import { cleanPoBModTags, tooltipModLines, type ItemModDiff, type ModChange } from "./itemModDiff";
+import { splitInlineNumericDiff, type DiffTextLine } from "../db/patchTooltipDiff";
 import { FlavourText, useFlavourText } from "./FlavourText";
 import { PassiveAnointRecipe } from "./PassiveAnointRecipe";
 import { PoeKeywordText } from "./PoeKeywords";
@@ -75,6 +76,91 @@ const PatchPropertyDiffs: React.FC<{ diffs: TooltipPropertyDiff[]; useKo: boolea
           </span>
         </div>
       ))}
+    </div>
+  );
+};
+
+// 문구 틀은 같고 수치만 바뀐 변경은 한 줄 안에서 구 수치만 빗금 처리하고 새 수치를 바로 옆에 표기한다.
+// 문구·메커니즘 자체가 바뀐 경우에만 이전 줄(전체 빨간 빗금) + 새 줄 2줄로 폴백한다.
+const DiffModLine: React.FC<{
+  game: GameId;
+  useKo: boolean;
+  afterText: string;
+  afterSourceEn: string;
+  beforeText?: string;
+  beforeSourceEn?: string;
+  diffKind?: TooltipDiffKind | ModChange["kind"];
+  baseClassName: string;
+  badge?: React.ReactNode;
+  trailing?: React.ReactNode;
+}> = ({
+  game,
+  useKo,
+  afterText,
+  afterSourceEn,
+  beforeText,
+  beforeSourceEn,
+  diffKind,
+  baseClassName,
+  badge,
+  trailing,
+}) => {
+  if (beforeText && beforeText.trim() && diffKind && diffKind !== "removed" && diffKind !== "added") {
+    const segments = splitInlineNumericDiff(beforeText, afterText);
+    if (segments) {
+      return (
+        <div className={`${baseClassName} is-inline-num-diff is-diff-${diffKind}`}>
+          {segments.map((seg, idx) =>
+            seg.type === "text" ? (
+              <PoeKeywordText
+                key={idx}
+                game={game}
+                text={seg.text}
+                useKo={useKo}
+                sourceEn={afterSourceEn}
+              />
+            ) : (
+              <span key={idx} className="poe-tt-num-diff">
+                <del className="poe-tt-num-old">{seg.before}</del>
+                <span className="poe-tt-num-arrow" aria-hidden="true">→</span>
+                <ins className="poe-tt-num-new">{seg.after}</ins>
+              </span>
+            ),
+          )}
+          {badge}
+          {trailing}
+        </div>
+      );
+    }
+    return (
+      <>
+        <div className={`${baseClassName} is-diff-removed`}>
+          <PoeKeywordText
+            game={game}
+            text={beforeText}
+            useKo={useKo}
+            sourceEn={beforeSourceEn ?? beforeText}
+          />
+        </div>
+        <div className={`${baseClassName} is-diff-${diffKind}`}>
+          <PoeKeywordText
+            game={game}
+            text={afterText}
+            useKo={useKo}
+            sourceEn={afterSourceEn}
+          />
+          {badge}
+          {trailing}
+        </div>
+      </>
+    );
+  }
+  const diffClass = diffKind ? ` is-diff-${diffKind}` : "";
+  return (
+    <div className={`${baseClassName}${diffClass}`}>
+      <PoeKeywordText game={game} text={afterText} useKo={useKo} sourceEn={afterSourceEn} />
+      {badge}
+      {trailing}
     </div>
   );
 };
@@ -398,7 +484,7 @@ interface PassiveTooltipProps {
   deltaHint?: string | null;
   /** 패치 이력 비교 호버 시 툴팁 상단 배너 및 스탯 줄별 빗금/상향/하향 디프 */
   patchBanner?: TooltipPatchBanner;
-  lineDiffs?: Array<{ text: string; diffKind?: TooltipDiffKind; diffBadge?: string }>;
+  lineDiffs?: DiffTextLine[];
   style?: React.CSSProperties;
   onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
   onMouseLeave?: React.MouseEventHandler<HTMLDivElement>;
@@ -501,17 +587,20 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
             <div className="poe-tt-mods">
               {lineDiffs.map((ld, i) => {
                 const trLine = useKoText ? translateStatLine(game, ld.text) : null;
-                const diffClass = ld.diffKind ? ` is-diff-${ld.diffKind}` : "";
+                const trBefore = ld.beforeText && useKoText ? translateStatLine(game, ld.beforeText) : null;
                 return (
-                  <div key={i} className={`poe-tt-mod${diffClass}`}>
-                    <PoeKeywordText
-                      game={game}
-                      text={trLine ? trLine.text : ld.text}
-                      useKo={useKoText}
-                      sourceEn={ld.text}
-                    />
-                    {ld.diffBadge && <span className="poe-tt-diff-badge">{ld.diffBadge}</span>}
-                  </div>
+                  <DiffModLine
+                    key={i}
+                    game={game}
+                    useKo={useKoText}
+                    afterText={trLine ? trLine.text : ld.text}
+                    afterSourceEn={ld.text}
+                    beforeText={ld.beforeText ? (trBefore ? trBefore.text : ld.beforeText) : undefined}
+                    beforeSourceEn={ld.beforeText}
+                    diffKind={ld.diffKind}
+                    baseClassName="poe-tt-mod"
+                    badge={ld.diffBadge ? <span className="poe-tt-diff-badge">{ld.diffBadge}</span> : null}
+                  />
                 );
               })}
             </div>
@@ -811,10 +900,11 @@ function translateItemModLines(
         // 서로 다른 특수 모드 분류(예: 제작 + 분열)를 가로질러 병합하지 않는다.
         const specialClasses = new Set(slice.map(classify).filter(Boolean));
         if (specialClasses.size > 1) break;
-        // 아이템 비교 diff 상태가 서로 다른 줄(예: 제거 + 상향)은 병합하지 않는다.
+        // 아이템 비교 diff 상태가 서로 다르거나 인라인 이전 원문(beforeText)이 있는 줄은 병합하지 않는다.
         if (sectionDiff) {
           const diffKinds = new Set(slice.map((_, offset) => sectionDiff[idx + offset]?.kind ?? ""));
           if (diffKinds.size > 1) break;
+          if (slice.some((_, offset) => Boolean(sectionDiff[idx + offset]?.beforeText))) break;
         }
         const joined = slice
           .map((line) => cleanPoBModTags(line))
@@ -1043,7 +1133,7 @@ export interface PoeRuneTooltipProps {
   /** 패치 이력 비교 호버 시 툴팁 배너·수치 디프·줄별 빗금/상향/하향 */
   patchBanner?: TooltipPatchBanner;
   propertyDiffs?: TooltipPropertyDiff[];
-  lineDiffs?: Array<{ text: string; diffKind?: TooltipDiffKind; diffBadge?: string }>;
+  lineDiffs?: DiffTextLine[];
   style?: React.CSSProperties;
   onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
   onMouseLeave?: React.MouseEventHandler<HTMLDivElement>;
@@ -1195,17 +1285,21 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
                 {lineDiffs.map((ld, idx) => {
                   const sourceEn = cleanPoBModTags(ld.text);
                   const tr = isKo ? translateStatLine(game, sourceEn) : null;
-                  const diffClass = ld.diffKind ? ` is-diff-${ld.diffKind}` : "";
+                  const beforeEn = ld.beforeText ? cleanPoBModTags(ld.beforeText) : undefined;
+                  const trBefore = beforeEn && isKo ? translateStatLine(game, beforeEn) : null;
                   return (
-                    <div key={idx} className={`poe-rune-tt-mod poe-tt-mod${diffClass}`}>
-                      <PoeKeywordText
-                        game={game}
-                        text={tr ? tr.text : sourceEn}
-                        useKo={isKo}
-                        sourceEn={sourceEn}
-                      />
-                      {ld.diffBadge && <span className="poe-tt-diff-badge">{ld.diffBadge}</span>}
-                    </div>
+                    <DiffModLine
+                      key={idx}
+                      game={game}
+                      useKo={isKo}
+                      afterText={tr ? tr.text : sourceEn}
+                      afterSourceEn={sourceEn}
+                      beforeText={beforeEn ? (trBefore ? trBefore.text : beforeEn) : undefined}
+                      beforeSourceEn={beforeEn}
+                      diffKind={ld.diffKind}
+                      baseClassName="poe-rune-tt-mod poe-tt-mod"
+                      badge={ld.diffBadge ? <span className="poe-tt-diff-badge">{ld.diffBadge}</span> : null}
+                    />
                   );
                 })}
               </div>
@@ -1536,22 +1630,32 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
         : [];
       const diff = matchedDiffs.find((entry) => entry.badge !== undefined) ?? matchedDiffs[0];
       const cls = section === "enchantModifiers" ? "mod-enchant" : m.cls;
-      const diffClass = diff ? ` is-diff-${diff.kind}` : "";
       const sourceEn = cleanPoBModTags(m.raw);
+      const beforeEn = diff?.beforeText ? cleanPoBModTags(diff.beforeText) : undefined;
+      const trBefore = beforeEn && useKo ? translateStatLine(game, beforeEn) : null;
       return (
-        <div
+        <DiffModLine
           key={m.sourceIndices[0]}
-          className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : cls}${diffClass}`}
-        >
-          <PoeKeywordText game={game} text={useKo ? m.tr.text : sourceEn} useKo={useKo} sourceEn={sourceEn} />
-          {modDiffBadge(diff?.badge, useKo)}
-          {m.unsupported && (
-            <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
-          )}
-          {section !== "runeModifiers" && useKo && m.tr.origin === "mt" && (
-            <span className="poe-tt-mt-tag">임시</span>
-          )}
-        </div>
+          game={game}
+          useKo={useKo}
+          afterText={useKo ? m.tr.text : sourceEn}
+          afterSourceEn={sourceEn}
+          beforeText={beforeEn ? (trBefore ? trBefore.text : beforeEn) : undefined}
+          beforeSourceEn={beforeEn}
+          diffKind={diff?.kind}
+          baseClassName={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : cls}`.trim()}
+          badge={modDiffBadge(diff?.badge, useKo)}
+          trailing={
+            <>
+              {m.unsupported && (
+                <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
+              )}
+              {section !== "runeModifiers" && useKo && m.tr.origin === "mt" && (
+                <span className="poe-tt-mt-tag">임시</span>
+              )}
+            </>
+          }
+        />
       );
     };
 
@@ -2894,8 +2998,8 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
             )}
             {(set.stats ?? []).map((st, idx) => {
               const striped = idx % 2 === 1 ? "is-striped" : "";
-              const diffClass = st.diffKind ? ` is-diff-${st.diffKind}` : "";
               if (st.undescribed) {
+                const diffClass = st.diffKind ? ` is-diff-${st.diffKind}` : "";
                 return (
                   <div
                     key={idx}
@@ -2907,7 +3011,38 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                 );
               }
               const tr = st.pretranslatedKo ? null : translateGemStat(st.text);
-              const cls = st.diffKind
+              const baseDisplay = useKo ? (st.pretranslatedKo ?? tr!.text) : st.text;
+
+              // 클라이언트 실측 디프(patchStatLines)가 본문 스탯 문장과 일치하면 별도 중복 블록 대신 본문 줄 안에서 수치만 바로 빗금·갱신한다.
+              let inlinedPatch: GemTooltipStatLine | undefined;
+              if (isPrimary && !st.diffKind && patchStatLines && patchStatLines.length > 0 && useKo) {
+                const normBase = baseDisplay.replace(/\s+/g, " ").trim();
+                const matchIdx = patchStatLines.findIndex((ps, pi) => {
+                  if (inlinedPatchIndices.has(pi)) return false;
+                  const psBefore = (ps.beforePretranslatedKo ?? ps.beforeText)?.replace(/\s+/g, " ").trim();
+                  const psAfter = (ps.pretranslatedKo ?? ps.text).replace(/\s+/g, " ").trim();
+                  if (!psBefore || !psAfter) return false;
+                  return psBefore === normBase || Boolean(splitInlineNumericDiff(normBase, psAfter));
+                });
+                if (matchIdx !== -1) {
+                  inlinedPatchIndices.add(matchIdx);
+                  inlinedPatch = patchStatLines[matchIdx];
+                }
+              }
+
+              const activeDiffKind = inlinedPatch?.diffKind ?? st.diffKind;
+              const activeBadge = inlinedPatch?.diffBadge ?? st.diffBadge;
+              const afterDisplay = inlinedPatch
+                ? (inlinedPatch.pretranslatedKo ?? inlinedPatch.text)
+                : baseDisplay;
+              const beforeDisplay = inlinedPatch
+                ? baseDisplay
+                : st.beforePretranslatedKo
+                  ? (useKo ? st.beforePretranslatedKo : st.beforeText)
+                  : st.beforeText
+                    ? (useKo ? translateGemStat(st.beforeText).text : st.beforeText)
+                    : undefined;
+              const cls = activeDiffKind
                 ? ""
                 : st.unsupported
                   ? "mod-unsupported"
@@ -2915,19 +3050,19 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                     ? "mod-enchant"
                     : "";
               return (
-                <div
+                <DiffModLine
                   key={idx}
-                  className={`poe-tt-mod poe-tt-gem-stat ${cls} ${striped}${diffClass}`}
-                >
-                  <PoeKeywordText
-                    game={game}
-                    text={useKo ? (st.pretranslatedKo ?? tr!.text) : st.text}
-                    useKo={useKo}
-                    sourceEn={st.text}
-                  />
-                  {st.diffBadge && <span className="poe-tt-diff-badge">{st.diffBadge}</span>}
-                  {useKo && tr && tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-                </div>
+                  game={game}
+                  useKo={useKo}
+                  afterText={afterDisplay}
+                  afterSourceEn={st.text}
+                  beforeText={beforeDisplay}
+                  beforeSourceEn={st.beforeText ?? st.text}
+                  diffKind={activeDiffKind}
+                  baseClassName={`poe-tt-mod poe-tt-gem-stat ${cls} ${striped}`.trim()}
+                  badge={activeBadge ? <span className="poe-tt-diff-badge">{activeBadge}</span> : null}
+                  trailing={useKo && tr && tr.origin === "mt" ? <span className="poe-tt-mt-tag">임시</span> : null}
+                />
               );
             })}
           </div>,
@@ -2945,8 +3080,8 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
               {useKo ? "퀄리티 추가 효과 (20% 기준)" : "Additional Effects From Quality (20%)"}
             </div>
             {regularQualityStats.map((qs, idx) => {
-              const diffClass = qs.diffKind ? ` is-diff-${qs.diffKind}` : "";
               if (qs.undescribed) {
+                const diffClass = qs.diffKind ? ` is-diff-${qs.diffKind}` : "";
                 return (
                   <div
                     key={idx}
@@ -2958,20 +3093,25 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                 );
               }
               const tr = qs.pretranslatedKo ? null : translateGemStat(qs.text);
+              const beforeDisplay = qs.beforePretranslatedKo
+                ? (useKo ? qs.beforePretranslatedKo : qs.beforeText)
+                : qs.beforeText
+                  ? (useKo ? translateGemStat(qs.beforeText).text : qs.beforeText)
+                  : undefined;
               return (
-                <div
+                <DiffModLine
                   key={idx}
-                  className={`poe-tt-mod ${qs.diffKind ? "" : qs.unsupported ? "mod-unsupported" : ""}${diffClass}`}
-                >
-                  <PoeKeywordText
-                    game={game}
-                    text={useKo ? (qs.pretranslatedKo ?? tr!.text) : qs.text}
-                    useKo={useKo}
-                    sourceEn={qs.text}
-                  />
-                  {qs.diffBadge && <span className="poe-tt-diff-badge">{qs.diffBadge}</span>}
-                  {useKo && tr && tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-                </div>
+                  game={game}
+                  useKo={useKo}
+                  afterText={useKo ? (qs.pretranslatedKo ?? tr!.text) : qs.text}
+                  afterSourceEn={qs.text}
+                  beforeText={beforeDisplay}
+                  beforeSourceEn={qs.beforeText}
+                  diffKind={qs.diffKind}
+                  baseClassName={`poe-tt-mod ${qs.diffKind ? "" : qs.unsupported ? "mod-unsupported" : ""}`.trim()}
+                  badge={qs.diffBadge ? <span className="poe-tt-diff-badge">{qs.diffBadge}</span> : null}
+                  trailing={useKo && tr && tr.origin === "mt" ? <span className="poe-tt-mt-tag">임시</span> : null}
+                />
               );
             })}
           </div>,
@@ -2986,8 +3126,8 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                 : "Gemling Legionnaire Quality (20%)"}
             </div>
             {gemlingQualityStats.map((qs, idx) => {
-              const diffClass = qs.diffKind ? ` is-diff-${qs.diffKind}` : "";
               if (qs.undescribed) {
+                const diffClass = qs.diffKind ? ` is-diff-${qs.diffKind}` : "";
                 return (
                   <div
                     key={idx}
@@ -2999,20 +3139,25 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                 );
               }
               const tr = qs.pretranslatedKo ? null : translateGemStat(qs.text);
+              const beforeDisplay = qs.beforePretranslatedKo
+                ? (useKo ? qs.beforePretranslatedKo : qs.beforeText)
+                : qs.beforeText
+                  ? (useKo ? translateGemStat(qs.beforeText).text : qs.beforeText)
+                  : undefined;
               return (
-                <div
+                <DiffModLine
                   key={idx}
-                  className={`poe-tt-mod ${qs.diffKind ? "" : qs.unsupported ? "mod-unsupported" : "mod-enchant"}${diffClass}`}
-                >
-                  <PoeKeywordText
-                    game={game}
-                    text={useKo ? (qs.pretranslatedKo ?? tr!.text) : qs.text}
-                    useKo={useKo}
-                    sourceEn={qs.text}
-                  />
-                  {qs.diffBadge && <span className="poe-tt-diff-badge">{qs.diffBadge}</span>}
-                  {useKo && tr && tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-                </div>
+                  game={game}
+                  useKo={useKo}
+                  afterText={useKo ? (qs.pretranslatedKo ?? tr!.text) : qs.text}
+                  afterSourceEn={qs.text}
+                  beforeText={beforeDisplay}
+                  beforeSourceEn={qs.beforeText}
+                  diffKind={qs.diffKind}
+                  baseClassName={`poe-tt-mod ${qs.diffKind ? "" : qs.unsupported ? "mod-unsupported" : "mod-enchant"}`.trim()}
+                  badge={qs.diffBadge ? <span className="poe-tt-diff-badge">{qs.diffBadge}</span> : null}
+                  trailing={useKo && tr && tr.origin === "mt" ? <span className="poe-tt-mt-tag">임시</span> : null}
+                />
               );
             })}
           </div>,
@@ -3021,7 +3166,9 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
       return out;
     };
 
+    const inlinedPatchIndices = new Set<number>();
     const primarySections = buildGemSections(tooltip, true);
+    const remainingPatchLines = (patchStatLines ?? []).filter((_, idx) => !inlinedPatchIndices.has(idx));
     const secondarySections = tooltip.secondary ? buildGemSections(tooltip.secondary, false) : [];
 
     return (
@@ -3106,25 +3253,32 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                     <PoeDivider tone={theme} />
                   </>
                 )}
-                {patchStatLines && patchStatLines.length > 0 && (
+                {remainingPatchLines.length > 0 && (
                   <>
                     <div className="poe-tt-mods">
                       <div className="poe-tt-section-label">
                         {useKo ? "변경된 효과" : "Changed Effects"}
                       </div>
-                      {patchStatLines.map((ps, idx) => {
+                      {remainingPatchLines.map((ps, idx) => {
                         const tr = ps.pretranslatedKo ? null : translateGemStat(ps.text);
-                        const diffClass = ps.diffKind ? ` is-diff-${ps.diffKind}` : "";
+                        const beforeDisplay = ps.beforePretranslatedKo
+                          ? (useKo ? ps.beforePretranslatedKo : ps.beforeText)
+                          : ps.beforeText
+                            ? (useKo ? translateGemStat(ps.beforeText).text : ps.beforeText)
+                            : undefined;
                         return (
-                          <div key={idx} className={`poe-tt-mod poe-tt-gem-stat${diffClass}`}>
-                            <PoeKeywordText
-                              game={game}
-                              text={useKo ? (ps.pretranslatedKo ?? tr!.text) : ps.text}
-                              useKo={useKo}
-                              sourceEn={ps.text}
-                            />
-                            {ps.diffBadge && <span className="poe-tt-diff-badge">{ps.diffBadge}</span>}
-                          </div>
+                          <DiffModLine
+                            key={idx}
+                            game={game}
+                            useKo={useKo}
+                            afterText={useKo ? (ps.pretranslatedKo ?? tr!.text) : ps.text}
+                            afterSourceEn={ps.text}
+                            beforeText={beforeDisplay}
+                            beforeSourceEn={ps.beforeText}
+                            diffKind={ps.diffKind}
+                            baseClassName="poe-tt-mod poe-tt-gem-stat"
+                            badge={ps.diffBadge ? <span className="poe-tt-diff-badge">{ps.diffBadge}</span> : null}
+                          />
                         );
                       })}
                     </div>

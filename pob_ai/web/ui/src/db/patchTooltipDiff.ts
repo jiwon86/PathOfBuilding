@@ -19,6 +19,81 @@ const LEVEL_LINES_RE = /^levels\.(\d+)\.(?:primary|stats(?:\.(.+))?)$/;
 const SLOT_LINE_RE = /^slots\.([^.]+)$/;
 const SLOT_LEVEL_RE = /^slots\.([^.]+)\.levelReq$/;
 
+export type InlineDiffSegment =
+  | { type: "text"; text: string }
+  | { type: "num"; before: string; after: string };
+
+// 부호(+/-), 천 단위 쉼표, 소수점, 범위(10-20 / 10~20 / 10–20 / 10 to 20), 뒤따르는 %를 하나의 수치 단위로 인식한다.
+const NUM_PART = String.raw`(?:[+-](?=\d))?\d+(?:,\d{3})*(?:\.\d+)?`;
+const NUM_TOKEN_RE = new RegExp(
+  `(?<![\\d.])${NUM_PART}(?:(?:\\s*[–~-]\\s*|\\s+to\\s+)${NUM_PART})?(?:\\s*%)?`,
+  "gi",
+);
+
+function tokenizeNumbers(text: string): { statics: string[]; nums: string[] } {
+  const statics: string[] = [];
+  const nums: string[] = [];
+  let last = 0;
+  NUM_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = NUM_TOKEN_RE.exec(text)) !== null) {
+    statics.push(text.slice(last, match.index));
+    nums.push(match[0]);
+    last = match.index + match[0].length;
+  }
+  statics.push(text.slice(last));
+  return { statics, nums };
+}
+
+function normStaticChunk(chunk: string): string {
+  return chunk.replace(/\s+/g, " ").replace(/\.$/, "");
+}
+
+/**
+ * 변경 전·후 문구가 같은 틀이고 수치만 바뀐 경우,
+ * 유지되는 텍스트와 바뀐 수치 쌍을 세그먼트로 분리한다.
+ * 문구 자체가 바뀌었거나 수치 차이가 없으면 null을 반환해 2줄 비교로 폴백한다.
+ */
+export function splitInlineNumericDiff(before: string, after: string): InlineDiffSegment[] | null {
+  const b = before.trim();
+  const a = after.trim();
+  if (!b || !a || b === a) return null;
+
+  const tb = tokenizeNumbers(b);
+  const ta = tokenizeNumbers(a);
+  if (tb.nums.length === 0 || tb.nums.length !== ta.nums.length) return null;
+
+  for (let i = 0; i < ta.statics.length; i += 1) {
+    if (normStaticChunk(tb.statics[i]) !== normStaticChunk(ta.statics[i])) {
+      return null;
+    }
+  }
+
+  let anyDiff = false;
+  const segments: InlineDiffSegment[] = [];
+  const pushText = (chunk: string) => {
+    if (!chunk) return;
+    const prev = segments[segments.length - 1];
+    if (prev && prev.type === "text") prev.text += chunk;
+    else segments.push({ type: "text", text: chunk });
+  };
+
+  for (let i = 0; i < ta.nums.length; i += 1) {
+    pushText(ta.statics[i]);
+    const oldVal = tb.nums[i].trim();
+    const newVal = ta.nums[i].trim();
+    if (oldVal !== newVal) {
+      anyDiff = true;
+      segments.push({ type: "num", before: oldVal, after: newVal });
+    } else {
+      pushText(ta.nums[i]);
+    }
+  }
+  pushText(ta.statics[ta.statics.length - 1]);
+
+  return anyDiff ? segments : null;
+}
+
 const PROP_META: Record<string, { ko: string; en: string; unit?: "%" | "s" | "spirit" | "uses"; noPct?: boolean }> = {
   "properties.armour": { ko: "방어도", en: "Armour" },
   "properties.evasion": { ko: "회피", en: "Evasion" },
@@ -235,15 +310,15 @@ export function buildItemPatchTooltip(
         const ch = list[matchIdx];
         consumedChanges.add(matchIdx);
         usedCurrent.add(lineIdx);
-        // 이전 문구가 있으면 바로 위에 빨간 빗금 줄로 삽입한다.
-        if (ch.kind === "modified" && typeof ch.before === "string" && ch.before.trim()) {
-          mergedLines.push(ch.before);
-          mergedDiffs.push({ kind: "removed" });
-        }
+        const beforeText =
+          ch.kind === "modified" && typeof ch.before === "string" && ch.before.trim()
+            ? ch.before
+            : undefined;
         mergedLines.push(line);
         mergedDiffs.push({
           kind: changeKindOf(ch),
           badge: toModChangeBadge(ch),
+          beforeText,
         });
       } else {
         mergedLines.push(line);
@@ -258,13 +333,18 @@ export function buildItemPatchTooltip(
         mergedLines.push(ch.before);
         mergedDiffs.push({ kind: "removed" });
       } else if (ch.kind === "modified") {
-        if (typeof ch.before === "string" && ch.before.trim()) {
-          mergedLines.push(ch.before);
+        const beforeStr = typeof ch.before === "string" && ch.before.trim() ? ch.before : undefined;
+        const afterStr = typeof ch.after === "string" && ch.after.trim() ? ch.after : undefined;
+        if (afterStr) {
+          mergedLines.push(afterStr);
+          mergedDiffs.push({
+            kind: changeKindOf(ch),
+            badge: toModChangeBadge(ch),
+            beforeText: beforeStr,
+          });
+        } else if (beforeStr) {
+          mergedLines.push(beforeStr);
           mergedDiffs.push({ kind: "removed" });
-        }
-        if (typeof ch.after === "string" && ch.after.trim()) {
-          mergedLines.push(ch.after);
-          mergedDiffs.push({ kind: changeKindOf(ch), badge: toModChangeBadge(ch) });
         }
       } else if (ch.kind === "added" && typeof ch.after === "string" && ch.after.trim()) {
         mergedLines.push(ch.after);
@@ -361,11 +441,13 @@ export function buildGemPatchTooltip(
       if (idx !== -1) {
         const ch = list[idx];
         consumed.add(idx);
-        if (ch.kind === "modified" && typeof ch.before === "string" && ch.before.trim()) {
-          next.push({ text: ch.before, altQuality: isAlt || st.altQuality, diffKind: "removed" });
-        }
+        const beforeText =
+          ch.kind === "modified" && typeof ch.before === "string" && ch.before.trim()
+            ? ch.before
+            : undefined;
         next.push({
           ...st,
+          beforeText,
           diffKind: changeKindOf(ch),
           diffBadge: formatDeltaTag(ch, undefined, false, isKo),
         });
@@ -378,16 +460,18 @@ export function buildGemPatchTooltip(
       if (ch.kind === "removed" && typeof ch.before === "string" && ch.before.trim()) {
         next.push({ text: ch.before, altQuality: isAlt, diffKind: "removed" });
       } else if (ch.kind === "modified") {
-        if (typeof ch.before === "string" && ch.before.trim()) {
-          next.push({ text: ch.before, altQuality: isAlt, diffKind: "removed" });
-        }
-        if (typeof ch.after === "string" && ch.after.trim()) {
+        const beforeStr = typeof ch.before === "string" && ch.before.trim() ? ch.before : undefined;
+        const afterStr = typeof ch.after === "string" && ch.after.trim() ? ch.after : undefined;
+        if (afterStr) {
           next.push({
-            text: ch.after,
+            text: afterStr,
+            beforeText: beforeStr,
             altQuality: isAlt,
             diffKind: changeKindOf(ch),
             diffBadge: formatDeltaTag(ch, undefined, false, isKo),
           });
+        } else if (beforeStr) {
+          next.push({ text: beforeStr, altQuality: isAlt, diffKind: "removed" });
         }
       } else if (ch.kind === "added" && typeof ch.after === "string" && ch.after.trim()) {
         next.push({ text: ch.after, altQuality: isAlt, diffKind: "added", diffBadge: isKo ? "신규" : "NEW" });
@@ -435,50 +519,71 @@ export function buildGemPatchTooltip(
       ch.field.startsWith("altQuality.") ||
       /^levels\.\d+\.stat\./.test(ch.field),
   );
-  // 동일 statId가 여러 레벨에 걸쳐 있으면 표시 레벨 우선 1건만 추려 툴팁을 간결하게 유지한다.
-  const seenClientStat = new Set<string>();
+  // 동일 statId가 여러 레벨에 걸쳐 있으면 표시 레벨(preferredLevel → Lv.20 → 첫 항목) 우선 1건만 추려 툴팁을 간결하게 유지한다.
+  const clientByKey = new Map<string, DbDiffChange>();
   for (const ch of clientStatChanges) {
-    const isAltClient = ch.field.startsWith("altQuality.");
     const dedupeKey = ch.field.replace(/^levels\.\d+\./, "levels.");
-    if (seenClientStat.has(dedupeKey)) {
-      if (!ch.field.startsWith(`levels.${preferredLevel}.`)) continue;
+    const existing = clientByKey.get(dedupeKey);
+    if (!existing) {
+      clientByKey.set(dedupeKey, ch);
+    } else if (ch.field.startsWith(`levels.${preferredLevel}.`)) {
+      clientByKey.set(dedupeKey, ch);
+    } else if (!existing.field.startsWith(`levels.${preferredLevel}.`) && ch.field.startsWith("levels.20.")) {
+      clientByKey.set(dedupeKey, ch);
     }
-    seenClientStat.add(dedupeKey);
+  }
+  const clientAltQualityLines: GemTooltipStatLine[] = [];
+  for (const ch of clientByKey.values()) {
+    const isAltClient = ch.field.startsWith("altQuality.");
 
-    if (isAltClient && ch.ko?.before && ch.ko?.after) {
-      // 젬링 추가 퀄리티 변경은 별도 altQualityStats 섹션에 빗금 이전 + 신규 수치로 바로 표시한다.
-      const beforeSentence = ch.ko.field && !ch.ko.before.includes(" ")
-        ? `${ch.ko.field.replace(/^젬링 추가 퀄리티\s*\([^)]*\)\s*·\s*/, "")}: ${ch.ko.before}`
-        : ch.ko.before;
-      const afterSentence = ch.ko.field && !ch.ko.after.includes(" ")
-        ? `${ch.ko.field.replace(/^젬링 추가 퀄리티\s*\([^)]*\)\s*·\s*/, "")}: ${ch.ko.after}`
-        : ch.ko.after;
-      tooltip.altQualityStats = [
-        { text: beforeSentence, pretranslatedKo: beforeSentence, altQuality: true, diffKind: "removed" },
-        {
+    if (isAltClient && (ch.ko?.before || ch.ko?.after)) {
+      // 젬링 추가 퀄리티 변경은 여러 줄이 있어도 모두 누적해 한 줄 인라인 수치 빗금으로 표시한다.
+      const cleanField = ch.ko.field?.replace(/^젬링 추가 퀄리티\s*\([^)]*\)\s*·\s*/, "");
+      const beforeSentence = ch.ko.before
+        ? (cleanField && !ch.ko.before.includes(" ") ? `${cleanField}: ${ch.ko.before}` : ch.ko.before)
+        : undefined;
+      const afterSentence = ch.ko.after
+        ? (cleanField && !ch.ko.after.includes(" ") ? `${cleanField}: ${ch.ko.after}` : ch.ko.after)
+        : undefined;
+      if (afterSentence) {
+        clientAltQualityLines.push({
           text: afterSentence,
           pretranslatedKo: afterSentence,
+          beforeText: beforeSentence,
+          beforePretranslatedKo: beforeSentence,
           altQuality: true,
           diffKind: changeKindOf(ch),
           diffBadge: formatDeltaTag(ch, undefined, false, isKo),
-        },
-      ];
+        });
+      } else if (beforeSentence) {
+        clientAltQualityLines.push({
+          text: beforeSentence,
+          pretranslatedKo: beforeSentence,
+          altQuality: true,
+          diffKind: "removed",
+        });
+      }
       continue;
     }
 
     if (ch.ko?.before || ch.ko?.after) {
       const labelPrefix = ch.ko.field && ch.ko.field !== "효과 수치" ? `${ch.ko.field}: ` : "";
-      if (ch.ko.before) {
-        const line = labelPrefix + ch.ko.before;
-        patchStatLines.push({ text: line, pretranslatedKo: line, diffKind: "removed" });
-      }
-      if (ch.ko.after) {
-        const line = labelPrefix + ch.ko.after;
+      const beforeLine = ch.ko.before ? labelPrefix + ch.ko.before : undefined;
+      const afterLine = ch.ko.after ? labelPrefix + ch.ko.after : undefined;
+      if (afterLine) {
         patchStatLines.push({
-          text: line,
-          pretranslatedKo: line,
+          text: afterLine,
+          pretranslatedKo: afterLine,
+          beforeText: beforeLine,
+          beforePretranslatedKo: beforeLine,
           diffKind: changeKindOf(ch),
           diffBadge: formatDeltaTag(ch, undefined, false, isKo),
+        });
+      } else if (beforeLine) {
+        patchStatLines.push({
+          text: beforeLine,
+          pretranslatedKo: beforeLine,
+          diffKind: "removed",
         });
       }
     } else if (typeof ch.before === "number" || typeof ch.after === "number") {
@@ -494,12 +599,16 @@ export function buildGemPatchTooltip(
       });
     }
   }
+  if (clientAltQualityLines.length > 0) {
+    tooltip.altQualityStats = clientAltQualityLines;
+  }
 
   return { tooltip, propertyDiffs, patchStatLines };
 }
 
 export interface DiffTextLine {
   text: string;
+  beforeText?: string;
   diffKind?: TooltipDiffKind;
   diffBadge?: string;
 }
@@ -547,11 +656,13 @@ export function buildRunePatchTooltip(
     if (idx !== -1) {
       const ch = slotChanges[idx];
       consumed.add(idx);
-      if (ch.kind === "modified" && typeof ch.before === "string" && ch.before.trim()) {
-        lineDiffs.push({ text: ch.before, diffKind: "removed" });
-      }
+      const beforeText =
+        ch.kind === "modified" && typeof ch.before === "string" && ch.before.trim()
+          ? ch.before
+          : undefined;
       lineDiffs.push({
         text: raw,
+        beforeText,
         diffKind: changeKindOf(ch),
         diffBadge: formatDeltaTag(ch, undefined, false, isKo),
       });
@@ -564,9 +675,17 @@ export function buildRunePatchTooltip(
     if (ch.kind === "removed" && typeof ch.before === "string" && ch.before.trim()) {
       lineDiffs.push({ text: ch.before, diffKind: "removed" });
     } else if (ch.kind === "modified") {
-      if (typeof ch.before === "string" && ch.before.trim()) lineDiffs.push({ text: ch.before, diffKind: "removed" });
-      if (typeof ch.after === "string" && ch.after.trim()) {
-        lineDiffs.push({ text: ch.after, diffKind: changeKindOf(ch), diffBadge: formatDeltaTag(ch, undefined, false, isKo) });
+      const beforeStr = typeof ch.before === "string" && ch.before.trim() ? ch.before : undefined;
+      const afterStr = typeof ch.after === "string" && ch.after.trim() ? ch.after : undefined;
+      if (afterStr) {
+        lineDiffs.push({
+          text: afterStr,
+          beforeText: beforeStr,
+          diffKind: changeKindOf(ch),
+          diffBadge: formatDeltaTag(ch, undefined, false, isKo),
+        });
+      } else if (beforeStr) {
+        lineDiffs.push({ text: beforeStr, diffKind: "removed" });
       }
     } else if (ch.kind === "added" && typeof ch.after === "string" && ch.after.trim()) {
       lineDiffs.push({ text: ch.after, diffKind: "added", diffBadge: isKo ? "신규" : "NEW" });
@@ -597,11 +716,13 @@ export function buildPassivePatchLines(
     if (idx !== -1) {
       const ch = statChanges[idx];
       consumed.add(idx);
-      if (ch.kind === "modified" && typeof ch.before === "string" && ch.before.trim()) {
-        out.push({ text: ch.before, diffKind: "removed" });
-      }
+      const beforeText =
+        ch.kind === "modified" && typeof ch.before === "string" && ch.before.trim()
+          ? ch.before
+          : undefined;
       out.push({
         text: raw,
+        beforeText,
         diffKind: changeKindOf(ch),
         diffBadge: formatDeltaTag(ch, undefined, false, isKo),
       });
@@ -614,9 +735,17 @@ export function buildPassivePatchLines(
     if (ch.kind === "removed" && typeof ch.before === "string" && ch.before.trim()) {
       out.push({ text: ch.before, diffKind: "removed" });
     } else if (ch.kind === "modified") {
-      if (typeof ch.before === "string" && ch.before.trim()) out.push({ text: ch.before, diffKind: "removed" });
-      if (typeof ch.after === "string" && ch.after.trim()) {
-        out.push({ text: ch.after, diffKind: changeKindOf(ch), diffBadge: formatDeltaTag(ch, undefined, false, isKo) });
+      const beforeStr = typeof ch.before === "string" && ch.before.trim() ? ch.before : undefined;
+      const afterStr = typeof ch.after === "string" && ch.after.trim() ? ch.after : undefined;
+      if (afterStr) {
+        out.push({
+          text: afterStr,
+          beforeText: beforeStr,
+          diffKind: changeKindOf(ch),
+          diffBadge: formatDeltaTag(ch, undefined, false, isKo),
+        });
+      } else if (beforeStr) {
+        out.push({ text: beforeStr, diffKind: "removed" });
       }
     } else if (ch.kind === "added" && typeof ch.after === "string" && ch.after.trim()) {
       out.push({ text: ch.after, diffKind: "added", diffBadge: isKo ? "신규" : "NEW" });

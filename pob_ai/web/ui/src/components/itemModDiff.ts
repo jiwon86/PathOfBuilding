@@ -7,6 +7,8 @@ type ModSources = Pick<ItemSummary, Section>;
 export interface ModChange {
   kind: "removed" | "replaced" | "added" | "changed" | "upgraded" | "downgraded";
   badge?: "new" | "changed" | { delta: string; total: boolean };
+  /** 패치 이력 비교 시 변경 전 원문(문구가 같고 수치만 바뀐 경우 한 줄 인라인 수치 빗금으로 표시) */
+  beforeText?: string;
 }
 
 // 같은 원문이 여러 번 나올 수 있으므로 화면에 표시되는 섹션과 줄 번호로 구분한다.

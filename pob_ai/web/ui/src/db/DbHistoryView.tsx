@@ -608,7 +608,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                       type="search"
                       value={clientQuery}
                       onChange={(e) => { setClientQuery(e.target.value); setClientPage(1); }}
-                      placeholder={t("1.0 변경 젬 검색 (예: 회오리, 전기불꽃)", "Search 1.0 changed gems (e.g. Spark, Twister)")}
+                      placeholder={t("1.0 변경 젬 검색 (회오리, 전기불꽃)", "Search 1.0 gems (Spark, Twister)")}
                       aria-label={t("1.0 변경 젬 검색", "Search 1.0 changed gems")}
                     />
                   </label>

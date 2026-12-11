@@ -37,8 +37,12 @@ export interface GemTooltipStatLine {
   /** 패치 이력 비교 툴팁에서 빗금 제거·상향·하향·추가 표시용 메타데이터 */
   diffKind?: TooltipDiffKind;
   diffBadge?: string;
+  /** 수치·문구 변경 시 이전 원문(문구가 같고 수치만 바뀐 경우 한 줄 인라인 수치 빗금으로 표시) */
+  beforeText?: string;
   /** 이미 공식 한국어 문장으로 조립된 경우(클라이언트 실측 디프 등) 중복 번역을 생략한다. */
   pretranslatedKo?: string;
+  /** 변경 전 공식 한국어 문장(인라인 수치 빗금 및 본문 매칭용) */
+  beforePretranslatedKo?: string;
 }
 
 export interface GemTooltipStatSet {
