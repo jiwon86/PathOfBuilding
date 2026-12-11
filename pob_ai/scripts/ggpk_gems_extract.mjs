@@ -6,12 +6,14 @@ import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 
 const OPTIONS = {
   archive: { type: 'string' },
   schema: { type: 'string' },
   'runtime-dir': { type: 'string' },
   out: { type: 'string' },
+  'history-diff': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 };
 
@@ -515,10 +517,106 @@ function makeModel(tables) {
   return { gems, diagnostics: [...issues.values()] };
 }
 
+
+// Only read localized description variants for native stats in the requested history.
+const DESCRIPTION_ROOT = 'Data/StatDescriptions/';
+const SHARED_DESCRIPTIONS = [
+  'gem_stat_descriptions.csd', 'skill_stat_descriptions.csd',
+  'active_skill_gem_stat_descriptions.csd', 'stat_descriptions.csd',
+].map(file => DESCRIPTION_ROOT + file);
+const DESCRIPTION_BLOCK = /^\s*(?:description|no_description|include\b)/;
+const KOREAN_ROW = /^\s*(\S+)\s+"((?:[^"\\]|\\.)*)"\s*(.*)$/;
+
+function decodeDescription(bytes) {
+  const data = Buffer.from(bytes);
+  const wide = (data[0] === 0xff && data[1] === 0xfe) ||
+    (data.length > 2 && data[1] === 0);
+  return data.toString(wide ? 'utf16le' : 'utf8').replace(/^\ufeff/, '');
+}
+
+function readKoreanVariants(source, statIds) {
+  const lines = source.split(/\r?\n/);
+  const descriptions = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() !== 'description') continue;
+    let cursor = i + 1;
+    while (cursor < lines.length && !lines[cursor].trim()) cursor++;
+    const header = lines[cursor]?.trim().split(/\s+/);
+    if (header?.length !== 2 || header[0] !== '1' || !statIds.has(header[1])) continue;
+    while (++cursor < lines.length && !DESCRIPTION_BLOCK.test(lines[cursor])) {
+      if (!/^\s*lang\s+"Korean"\s*$/i.test(lines[cursor])) continue;
+      do { cursor++; } while (cursor < lines.length && !lines[cursor].trim());
+      const count = Number(lines[cursor]?.trim());
+      if (!Number.isInteger(count) || count < 1 || cursor + count >= lines.length) break;
+      const variants = descriptions.get(header[1]) ?? [];
+      for (let j = 0; j < count; j++) {
+        const row = KOREAN_ROW.exec(lines[++cursor]);
+        if (row) variants.push({
+          condition: row[1], text: row[2].replace(/\\n/g, '\n').replace(/\\"/g, '"'),
+          suffix: row[3].trim(),
+        });
+      }
+      descriptions.set(header[1], variants);
+      break;
+    }
+  }
+  return descriptions;
+}
+
+function nativeStatIds(history) {
+  if (history?.game !== 'poe2' || !Array.isArray(history?.entries)) {
+    throw new Error('Expected PoE 2 gem history entries');
+  }
+  return new Map(history.entries.map(entry => [
+    entry.gameId, [...new Set(entry.changes.flatMap(change => {
+      const match = /^native\.primary\.stat\.(.+)$/.exec(change.field);
+      return match ? [match[1]] : [];
+    }))],
+  ]));
+}
+
+async function historyDescriptions(loader, descriptions, gems, requests) {
+  const byId = new Map(gems.map(gem => [gem.gameId, gem]));
+  const selected = new Set([...requests.values()].flat());
+  const found = new Map();
+  for (const sourcePath of new Set([...descriptions, ...SHARED_DESCRIPTIONS])) {
+    const bytes = await loader.tryGetFileContents(sourcePath);
+    if (!bytes?.length) continue;
+    const variants = readKoreanVariants(decodeDescription(bytes), selected);
+    if (variants.size) found.set(sourcePath, variants);
+  }
+
+  const localized = {};
+  for (const [gameId, requested] of requests) {
+    const gem = byId.get(gameId);
+    const paths = gem?.effects
+      .filter(effect => effect.role === 'primary')
+      .map(effect => effect.statDescriptionPath)
+      .filter(Boolean) ?? [];
+    const entries = {};
+    for (const id of requested) {
+      const preferred = [...new Set([...paths, ...SHARED_DESCRIPTIONS])];
+      let stat = preferred.map(sourcePath => ({
+        sourcePath, variants: found.get(sourcePath)?.get(id),
+      })).find(record => record.variants?.length);
+      if (!stat) {
+        const other = [...found.entries()].filter(([, variants]) => variants.get(id)?.length);
+        if (other.length === 1) {
+          const [[sourcePath, variants]] = other;
+          stat = { sourcePath, variants: variants.get(id) };
+        }
+      }
+      if (stat) entries[id] = stat;
+    }
+    if (Object.keys(entries).length) localized[gameId] = entries;
+  }
+  return localized;
+}
+
 async function run() {
   const { values } = parseArgs({ options: OPTIONS });
   if (values.help) {
-    process.stdout.write('Usage: node ggpk_gems_extract.mjs --archive <Content.ggpk|Bundles2> --schema <schema.min.json> --runtime-dir <dir> --out <json>\n');
+    process.stdout.write('Usage: node ggpk_gems_extract.mjs --archive <Content.ggpk|Bundles2> --schema <schema.min.json> --runtime-dir <dir> --out <json> [--history-diff <json.gz>]\n');
     return;
   }
   for (const option of ['archive', 'schema', 'runtime-dir', 'out']) {
@@ -526,13 +624,16 @@ async function run() {
   }
   const archivePath = await fs.realpath(values.archive);
   const schemaPath = await fs.realpath(values.schema);
+  const historyInput = values['history-diff'];
+  const historyPath = historyInput ? await fs.realpath(historyInput) : null;
   const outputPath = path.resolve(values.out);
   const archiveStat = await fs.stat(archivePath);
   const existingOutput = await fs.realpath(outputPath).catch(error => {
     if (error.code !== 'ENOENT') throw error;
     return null;
   });
-  if ([outputPath, existingOutput].some(filename => filename === archivePath || filename === schemaPath)) {
+  const inputs = new Set([archivePath, schemaPath, historyPath].filter(Boolean));
+  if ([outputPath, existingOutput].some(filename => inputs.has(filename))) {
     throw new Error('Output would replace an input file');
   }
   const req = createRequire(path.resolve(values['runtime-dir'], 'package.json'));
@@ -542,6 +643,10 @@ async function run() {
     fs.readFile(schemaPath, 'utf8'),
   ]);
   const schema = JSON.parse(schemaText);
+  const historyBytes = historyPath ? await fs.readFile(historyPath) : null;
+  const requests = historyBytes
+    ? nativeStatIds(JSON.parse(historyInput.endsWith('.gz') ? gunzipSync(historyBytes) : historyBytes))
+    : null;
   let ggpkFile;
   let snapshot;
   try {
@@ -559,10 +664,14 @@ async function run() {
     const descriptions = ['Data/StatDescriptions/skill_stat_descriptions.csd',
       'Data/StatDescriptions/gem_stat_descriptions.csd',
       ...data.gems.flatMap(gem => gem.effects.map(effect => effect.statDescriptionPath))];
+    const descriptionPaths = [...new Set(descriptions.filter(Boolean))].sort();
     const statDescriptions = [];
-    for (const sourcePath of [...new Set(descriptions.filter(Boolean))].sort()) {
+    for (const sourcePath of descriptionPaths) {
       statDescriptions.push({ path: sourcePath, present: Boolean(await loader.tryGetFileContents(sourcePath)) });
     }
+    const localizedHistoryStats = requests
+      ? await historyDescriptions(loader, descriptionPaths, data.gems, requests)
+      : null;
     snapshot = {
       schemaVersion: 1, game: 'poe2',
       archive: { format: archiveStat.isDirectory() ? 'bundles2' : 'ggpk',
@@ -587,6 +696,7 @@ async function run() {
         damageEffectiveness: 'Raw stat-set coefficients retained without equating them to PoB damage effectiveness',
       },
       tables: metadata, statDescriptions, ...data,
+      ...(localizedHistoryStats ? { localizedHistoryStats } : {}),
     };
   } finally {
     if (ggpkFile) await ggpkFile.close();

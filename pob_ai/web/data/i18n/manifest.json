@@ -121,11 +121,11 @@
           ]
         },
         "ko": {
-          "bytes": 9069570,
+          "bytes": 9072682,
           "coverage": {
             "classes": 39,
-            "exactStats": 32508,
-            "gems": 1915,
+            "exactStats": 32513,
+            "gems": 1917,
             "items": 6899,
             "nativeTreeNamesMatched": 5420,
             "nativeTreeNodeIdsInSource": 5420,
@@ -135,10 +135,10 @@
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 0,
             "nodesById": 9519,
-            "statTemplates": 25217,
+            "statTemplates": 25232,
             "supportNamesAddedFromSource": 0
           },
-          "sha256": "98c3433f68a00455a8a23009f7a066796b01d657fdea3ca6354da6d710b61ebf",
+          "sha256": "f1161bc6f0af043eec29851130cbf3be4ccfe887866ae1b11845b908de7be838",
           "sourceCacheFingerprintSha256": "27a76b49f4860ca0ed7236380f760b8f35b209c4875a11fb61f28bfd177a64f2",
           "sourceCacheFormat": 3,
           "sources": [

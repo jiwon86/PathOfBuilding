@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Loader2 } from "lucide-react";
-import { useGameI18n, type TranslatedText } from "../gameI18n";
+import { translateCostStringKo, useGameI18n, type TranslatedText } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
 import type {
@@ -250,8 +250,13 @@ function useAutoTempTranslate(
   game: GameId,
   texts: string[],
   resetKey: string,
-  requestTempTranslate: (game: GameId, texts: string[]) => Promise<{ ok: boolean; error?: string }>,
 ) {
+  const { packs, loadingGame, errorGame, ensurePack, requestTempTranslate } = useGameI18n();
+  const pack = packs[game];
+  const loading = Boolean(loadingGame[game]);
+  const packError = enabled && !pack && !loading ? errorGame[game] : null;
+  const canTranslate = enabled && Boolean(pack) && !loading;
+  const packLoading = enabled && !canTranslate && !packError;
   const [mtBusy, setMtBusy] = useState(false);
   const [mtErr, setMtErr] = useState<string | null>(null);
   const attemptedSigRef = useRef<string>("");
@@ -259,6 +264,10 @@ function useAutoTempTranslate(
   const textsRef = useRef(texts);
   textsRef.current = texts;
   const sig = texts.length > 0 ? `${game}\u0000${texts.join("\u0000")}` : "";
+
+  useEffect(() => {
+    if (enabled && !pack && !loading && !packError) void ensurePack(game);
+  }, [enabled, game, pack, loading, packError, ensurePack]);
 
   useEffect(() => {
     setMtErr(null);
@@ -280,20 +289,46 @@ function useAutoTempTranslate(
   }, [game, requestTempTranslate]);
 
   useEffect(() => {
-    if (!enabled || !sig || attemptedSigRef.current === sig) return;
+    if (!canTranslate || !sig || attemptedSigRef.current === sig) return;
     // 짧게 스쳐 지나간 툴팁은 번역을 요청하지 않는다.
     const timer = window.setTimeout(() => {
       if (attemptedSigRef.current !== sig) void translate(sig, textsRef.current);
     }, 80);
     return () => window.clearTimeout(timer);
-  }, [enabled, sig, resetKey, translate]);
+  }, [canTranslate, sig, resetKey, translate]);
 
   const handleTempTranslate = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!mtBusy && textsRef.current.length) void translate(sig, textsRef.current);
+    if (canTranslate && !mtBusy && textsRef.current.length) void translate(sig, textsRef.current);
   };
 
-  return { mtBusy, mtErr: enabled ? mtErr : null, handleTempTranslate };
+  const retryPack = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    void ensurePack(game);
+  };
+  return { canTranslate, packLoading, packError, retryPack, mtBusy, mtErr: canTranslate ? mtErr : null, handleTempTranslate };
+}
+
+function TooltipPackStatus({ loading, error, retry }: {
+  loading: boolean;
+  error?: string | null;
+  retry: (event: React.MouseEvent) => void;
+}) {
+  if (error) {
+    return (
+      <button type="button" className="poe-tt-btn" onClick={retry} title={error}>
+        한국어 사전 다시 불러오기
+      </button>
+    );
+  }
+  if (loading) {
+    return (
+      <span className="poe-tt-origin-note is-mt-busy" role="status">
+        <Loader2 size={10} className="spin" /> 공식 번역 불러오는 중...
+      </span>
+    );
+  }
+  return null;
 }
 
 interface PassiveTooltipProps {
@@ -338,7 +373,7 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
     ref,
   ) => {
     const { isKo } = useI18n();
-    const { translateNode, requestTempTranslate } = useGameI18n();
+    const { translateNode } = useGameI18n();
     const [showOriginal, setShowOriginal] = useState(false);
 
     // 노드가 바뀌면 원문 토글 초기화
@@ -358,12 +393,11 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
       : tr.stats;
     const specialBadges = getPassiveSpecialBadges(node, isKo, showOriginal, tr.ascendancy?.text);
 
-    const { mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
+    const { canTranslate, packLoading, packError, retryPack, mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
       isKo && !showOriginal,
       game,
       pending,
       `${game}:node:${node.id}`,
-      requestTempTranslate,
     );
 
     return (
@@ -624,12 +658,13 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
               >
                 {showOriginal ? "번역 보기" : "원문 보기"}
               </button>
-              {!showOriginal && mtBusy && (
+              <TooltipPackStatus loading={packLoading} error={packError} retry={retryPack} />
+              {canTranslate && mtBusy && (
                 <span className="poe-tt-origin-note is-mt-busy">
                   <Loader2 size={10} className="spin" /> 임시 번역 중...
                 </span>
               )}
-              {!showOriginal && !mtBusy && pending.length > 0 && (
+              {canTranslate && !mtBusy && pending.length > 0 && (
                 <button
                   type="button"
                   className="poe-tt-btn poe-tt-btn-mt"
@@ -638,7 +673,7 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
                   <Languages size={10} /> 임시 번역
                 </button>
               )}
-              {!showOriginal && !mtBusy && (tr.hasMt || flavour.hasMt) && (
+              {canTranslate && !mtBusy && (tr.hasMt || flavour.hasMt) && (
                 <span className="poe-tt-origin-note is-mt-applied">임시 번역 적용됨</span>
               )}
             </div>
@@ -1261,7 +1296,6 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       translateItemName,
       translateNodeName,
       translateStatLine,
-      requestTempTranslate,
     } = useGameI18n();
     const [showOriginal, setShowOriginal] = useState(false);
     const [artFailed, setArtFailed] = useState(false);
@@ -1424,12 +1458,11 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       implicitLines.some((m) => m.tr.origin === "mt") ||
       explicitLines.some((m) => m.tr.origin === "mt");
 
-    const { mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
+    const { canTranslate, packLoading, packError, retryPack, mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
       isKo && !showOriginal,
       game,
       uniqueUntranslated,
       `${game}:item:${name}:${baseName ?? ""}`,
-      requestTempTranslate,
     );
 
     // PoE 인게임 속성 섹션 조립 (아이템 종류, 퀄리티, 방어력/무기피해/플라스크 수치)
@@ -1979,12 +2012,13 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
                   >
                     {showOriginal ? "번역 보기" : "원문 보기"}
                   </button>
-                  {!showOriginal && mtBusy && (
+                  <TooltipPackStatus loading={packLoading} error={packError} retry={retryPack} />
+                  {canTranslate && mtBusy && (
                     <span className="poe-tt-origin-note is-mt-busy">
                       <Loader2 size={10} className="spin" /> 임시 번역 중...
                     </span>
                   )}
-                  {!showOriginal && !mtBusy && uniqueUntranslated.length > 0 && (
+                  {canTranslate && !mtBusy && uniqueUntranslated.length > 0 && (
                     <button
                       type="button"
                       className="poe-tt-btn poe-tt-btn-mt"
@@ -1993,7 +2027,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
                       <Languages size={10} /> 임시 번역
                     </button>
                   )}
-                  {!showOriginal && !mtBusy && hasMt && (
+                  {canTranslate && !mtBusy && hasMt && (
                     <span className="poe-tt-origin-note is-mt-applied">임시 번역 적용됨</span>
                   )}
                 </div>
@@ -2081,7 +2115,27 @@ const GEM_TAG_KO: Record<string, string> = {
   Command: "지휘",
   Plant: "식물",
   ColdDamage: "냉기",
+  Pact: "맹약",
+  Prismatic: "분광",
 };
+
+const GEM_WEAPON_REQUIREMENT_KO: Record<string, string> = {
+  ...ITEM_TYPE_KO,
+  "Any Martial Weapon": "모든 전투 무기",
+  "Any Melee Martial Weapon": "모든 근접 전투 무기",
+  "Any Melee Martial Weapon or Unarmed": "모든 근접 전투 무기 또는 비무장",
+  "Any Shield": "모든 방패",
+  "Any non-Talisman Martial Weapon": "부적을 제외한 모든 전투 무기",
+  "Any non-Talisman Melee Martial Weapon": "부적을 제외한 모든 근접 전투 무기",
+  "Armoured Shield": "방어도 방패",
+  "One Hand Mace": ITEM_TYPE_KO["One Handed Mace"],
+  "Two Hand Mace": ITEM_TYPE_KO["Two Handed Mace"],
+  Talisman: "부적",
+  Unarmed: "비무장",
+};
+
+const GEM_SET_HEADING_KO: Record<string, string> = { "Poison Cloud": "중독 구름" };
+const INTERNAL_SUPPORT_SET = /^(?:Support[A-Z][A-Za-z0-9]+Player|[A-Z][A-Za-z0-9]+Support)$/;
 
 const GEM_SOURCE_KO: Record<string, string> = {
   Item: "아이템",
@@ -2091,24 +2145,19 @@ const GEM_SOURCE_KO: Record<string, string> = {
   "Socket Colour": "소켓 색상",
 };
 
-function translateTagStringKo(tagString: string): string {
-  return tagString
+function translateGemTokens(
+  source: string,
+  lookup: (token: string) => TranslatedText,
+  fallback?: Record<string, string>,
+): string {
+  return source
     .split(",")
     .map((part) => {
       const trimmed = part.trim();
-      return GEM_TAG_KO[trimmed] ?? trimmed;
+      const translated = lookup(trimmed);
+      return translated.origin === "official" ? translated.text : fallback?.[trimmed] ?? trimmed;
     })
     .join(", ");
-}
-
-function translateCostStringKo(raw: string): string {
-  return raw
-    .replace(/\bMana\b/g, "마나")
-    .replace(/\bLife\b/g, "생명력")
-    .replace(/\bSpirit\b/g, "정신력")
-    .replace(/\bRage\b/g, "격노")
-    .replace(/\bEnergy Shield\b/g, "에너지 보호막")
-    .replace(/\bSoul(s)?\b/g, "영혼");
 }
 
 function translateGemTypeKo(gemType: string | undefined, isSupport: boolean, isLineage: boolean): string {
@@ -2120,7 +2169,7 @@ function translateGemTypeKo(gemType: string | undefined, isSupport: boolean, isL
   if (lower.includes("meta")) return "메타 젬";
   if (lower.includes("support")) return "보조 젬";
   if (lower.includes("skill")) return "스킬 젬";
-  return gemType;
+  return GEM_TAG_KO[gemType] ?? gemType;
 }
 
 // 아트워크 미보유 부여 스킬용 보석 컷팅 SVG 폴백
@@ -2209,7 +2258,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
     ref,
   ) => {
     const { isKo } = useI18n();
-    const { translateGem, translateStatLine, requestTempTranslate } = useGameI18n();
+    const { translateGem, translateStatLine } = useGameI18n();
     const [showOriginal, setShowOriginal] = useState(false);
     const [imgFailed, setImgFailed] = useState(false);
 
@@ -2224,7 +2273,44 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
     const isSupport = Boolean(tooltip.support);
     const theme = isLineage ? "unique" : "gem";
 
-    const trName = translateGem(game, tooltip.name);
+    const translateGemHeading = (label: string): TranslatedText => {
+      const gem = translateGem(game, label);
+      if (gem.origin === "official") return gem;
+      const stat = translateStatLine(game, label);
+      if (stat.origin === "official") return stat;
+      // This PoB-only projectile title uses two terms present in the game dictionary.
+      if (game === "poe2" && label === "Ballista Bolt") {
+        const ballista = translateStatLine(game, "Ballista");
+        const bolt = translateStatLine(game, "Bolt");
+        if (ballista.origin === "official" && bolt.origin === "official") {
+          return { text: `${ballista.text} ${bolt.text}`, original: label, origin: "official" };
+        }
+      }
+      return gem.origin === "mt" ? gem : stat;
+    };
+    const translateGemStat = (raw: string): TranslatedText => {
+      const whole = translateStatLine(game, raw);
+      if (whole.origin === "official" || !raw.includes("\n")) return whole;
+      // PoB sometimes joins separate CSD lines in a single tooltip stat.
+      const parts = raw.split(/\r?\n/).map((line) => translateStatLine(game, line));
+      if (parts.some((part) => part.origin === "en" && /[a-zA-Z]/.test(part.original))) {
+        return whole;
+      }
+      if (parts.every((part) => part.origin === "en")) return whole;
+      return {
+        original: whole.original,
+        text: parts.map((part) => part.text).join("\n"),
+        origin: parts.some((part) => part.origin === "mt") ? "mt" : "official",
+      };
+    };
+    const getSetHeading = (data: GemTooltipData, index: number) => {
+      const sets = data.statSets;
+      const label = sets?.[index]?.label;
+      if (!label || label === data.name || !(index > 0 || (sets?.length ?? 0) > 1)) return;
+      return label;
+    };
+    const isInternalSupportSet = (label: string) => game === "poe2" && INTERNAL_SUPPORT_SET.test(label);
+    const trName = translateGemHeading(tooltip.name);
     const gemTypeText = useKo
       ? translateGemTypeKo(tooltip.gemType, isSupport, isLineage)
       : tooltip.gemType || (isLineage ? "Lineage Support Gem" : isSupport ? "Support Gem" : "Skill Gem");
@@ -2240,19 +2326,23 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
       if (isKo) {
         track(trName);
         const inspectData = (data: GemTooltipData) => {
-          if (data.description) track(translateStatLine(game, data.description));
-          for (const set of data.statSets ?? []) {
-            if (set.label && set.label !== data.name) {
-              track(translateStatLine(game, set.label));
+          if (data.description) track(translateGemStat(data.description));
+          for (const [index, set] of (data.statSets ?? []).entries()) {
+            const label = getSetHeading(data, index);
+            if (label && !isInternalSupportSet(label) && !GEM_SET_HEADING_KO[label]) {
+              track(translateGemHeading(label));
             }
             for (const s of set.stats ?? []) {
-              if (!s.undescribed) track(translateStatLine(game, s.text));
+              if (!s.undescribed) track(translateGemStat(s.text));
             }
           }
           for (const q of data.qualityStats ?? []) {
-            if (!q.undescribed) track(translateStatLine(game, q.text));
+            if (!q.undescribed) track(translateGemStat(q.text));
           }
-          if (data.secondary) inspectData(data.secondary);
+          if (data.secondary) {
+            track(translateGemHeading(data.secondary.name));
+            inspectData(data.secondary);
+          }
         };
         inspectData(tooltip);
       }
@@ -2261,12 +2351,11 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
 
     const { untranslated: uniqueUntranslated, hasMt } = collectUntranslated();
 
-    const { mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
+    const { canTranslate, packLoading, packError, retryPack, mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
       isKo && !showOriginal,
       game,
       uniqueUntranslated,
       `${game}:gem:${tooltip.name}:${tooltip.level ?? ""}:${tooltip.quality ?? ""}`,
-      requestTempTranslate,
     );
 
     const renderPropertyRows = (
@@ -2285,7 +2374,9 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
       if (data.tagString) {
         rows.push(
           <div key="tags" className="poe-tt-prop-type">
-            {useKo ? translateTagStringKo(data.tagString) : data.tagString}
+            {useKo
+              ? translateGemTokens(data.tagString, (token) => translateStatLine(game, token), GEM_TAG_KO)
+              : data.tagString}
           </div>,
         );
       }
@@ -2293,7 +2384,11 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
         rows.push(
           <div key="fam" className="poe-tt-prop-row">
             <span className="k">{useKo ? "계통:" : "Category:"}</span>{" "}
-            <span className="v">{data.gemFamily.join(", ")}</span>
+            <span className="v">
+              {useKo
+                ? translateGemTokens(data.gemFamily.join(", "), translateGemHeading)
+                : data.gemFamily.join(", ")}
+            </span>
           </div>,
         );
       }
@@ -2514,7 +2609,11 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
           rows.push(
             <div key="wreq" className="poe-tt-prop-row">
               <span className="k">{useKo ? "필요 무기:" : "Requires:"}</span>{" "}
-              <span className="v">{propsObj.weaponRequirements}</span>
+              <span className="v">
+                {useKo
+                  ? translateGemTokens(propsObj.weaponRequirements, translateGemHeading, GEM_WEAPON_REQUIREMENT_KO)
+                  : propsObj.weaponRequirements}
+              </span>
             </div>,
           );
         }
@@ -2604,7 +2703,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
         if (reqBlock) out.push(<React.Fragment key="reqs">{reqBlock}</React.Fragment>);
       }
       if (data.description) {
-        const descTr = translateStatLine(game, data.description);
+        const descTr = translateGemStat(data.description);
         out.push(
           <div key="desc" className="poe-tt-gem-desc">
             <PoeKeywordText
@@ -2618,19 +2717,23 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
         );
       }
       for (const [sIdx, set] of (data.statSets ?? []).entries()) {
-        const showSetHeader = Boolean(
-          set.label &&
-            set.label !== data.name &&
-            (sIdx > 0 || (data.statSets?.length ?? 0) > 1),
-        );
-        const setLabelTr = set.label ? translateStatLine(game, set.label) : null;
+        const label = getSetHeading(data, sIdx);
         const hasSetMeta = Boolean(set.critChance || set.attackDamagePct);
-        if (!showSetHeader && !hasSetMeta && (!set.stats || set.stats.length === 0)) continue;
+        const hasStats = Boolean(set.stats?.length);
+        const internal = Boolean(label && isInternalSupportSet(label));
+        if (!hasSetMeta && !hasStats && (!label || (useKo && internal))) continue;
+        let heading = label;
+        if (useKo && label) {
+          const translated = translateGemHeading(label);
+          heading = translated.origin === "official"
+            ? translated.text
+            : internal ? "보조 효과" : GEM_SET_HEADING_KO[label] ?? translated.text;
+        }
         out.push(
           <div key={`set-${sIdx}`} className="poe-tt-mods poe-tt-gem-statset">
-            {showSetHeader && setLabelTr && (
+            {heading && (
               <div className="poe-tt-gem-set-label">
-                {useKo ? setLabelTr.text : set.label}
+                {heading}
               </div>
             )}
             {hasSetMeta && (
@@ -2661,7 +2764,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                   </div>
                 );
               }
-              const tr = translateStatLine(game, st.text);
+              const tr = translateGemStat(st.text);
               const cls = st.unsupported
                 ? "mod-unsupported"
                 : st.altQuality
@@ -2702,7 +2805,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                   </div>
                 );
               }
-              const tr = translateStatLine(game, qs.text);
+              const tr = translateGemStat(qs.text);
               return (
                 <div
                   key={idx}
@@ -2809,7 +2912,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                     <PoeDivider tone={theme} />
                     <div className="poe-tt-gem-secondary-title">
                       {useKo
-                        ? translateGem(game, tooltip.secondary.name).text
+                        ? translateGemHeading(tooltip.secondary.name).text
                         : tooltip.secondary.name}
                     </div>
                     {secondarySections.map((sec, idx) => (
@@ -2853,12 +2956,13 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                   >
                     {showOriginal ? "번역 보기" : "원문 보기"}
                   </button>
-                  {!showOriginal && mtBusy && (
+                  <TooltipPackStatus loading={packLoading} error={packError} retry={retryPack} />
+                  {canTranslate && mtBusy && (
                     <span className="poe-tt-origin-note is-mt-busy">
                       <Loader2 size={10} className="spin" /> 임시 번역 중...
                     </span>
                   )}
-                  {!showOriginal && !mtBusy && uniqueUntranslated.length > 0 && (
+                  {canTranslate && !mtBusy && uniqueUntranslated.length > 0 && (
                     <button
                       type="button"
                       className="poe-tt-btn poe-tt-btn-mt"
@@ -2867,7 +2971,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                       <Languages size={10} /> 임시 번역
                     </button>
                   )}
-                  {!showOriginal && !mtBusy && hasMt && (
+                  {canTranslate && !mtBusy && hasMt && (
                     <span className="poe-tt-origin-note is-mt-applied">임시 번역 적용됨</span>
                   )}
                 </div>

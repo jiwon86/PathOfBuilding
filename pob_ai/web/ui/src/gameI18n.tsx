@@ -7,6 +7,26 @@ import type { GameId, GameLocalizationPack, TreeLayoutNode } from "./types";
 
 export type TranslationOrigin = "official" | "mt" | "en";
 
+export function translateCostStringKo(raw: string): string {
+  return raw
+    .split(",")
+    .map((part) => {
+      const value = part.trim();
+      const perSecond = / per second$/i.test(value);
+      const translated = value
+        .replace(/ per second$/i, "")
+        .replace(/\bMana\b/g, "마나")
+        .replace(/\bLife\b/g, "생명력")
+        .replace(/\bSpirit\b/g, "정신력")
+        .replace(/\bRage\b/g, "격노")
+        .replace(/\bEnergy Shield\b/g, "에너지 보호막")
+        .replace(/\bRunic Ward\b/g, "룬 수호")
+        .replace(/\bSouls?\b/g, "영혼");
+      return perSecond ? `초당 ${translated}` : translated;
+    })
+    .join(", ");
+}
+
 export interface TranslatedText {
   text: string;
   original: string;
@@ -320,6 +340,9 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const req = api
         .localizationPack(game, refresh)
         .then((pack) => {
+          if (pack.game !== game || pack.lang !== "ko" || !Array.isArray(pack.sources)) {
+            throw new Error("한국어 사전 응답을 확인할 수 없습니다.");
+          }
           installed.current = { ...installed.current, [game]: compilePack(pack) };
           setCompiled(installed.current);
         })
@@ -664,13 +687,16 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const requestTempTranslate = useCallback(
     async (game: GameId, texts: string[]): Promise<{ ok: boolean; error?: string }> => {
+      if (!installed.current[game] || inflightRef.current[game]) {
+        return { ok: false, error: "공식 번역이 로드된 뒤 다시 시도해 주세요." };
+      }
       const unique = Array.from(
         new Set(
           texts
             .map((s) => s.trim())
             .filter((s) => s.length > 0 && !mtMapRef.current[`${game}:${s}`]),
         ),
-      );
+      ).sort();
       if (unique.length === 0) return { ok: true };
       const reqKey = `${game}\u0000${unique.join("\u0000")}`;
       const existing = mtInflightRef.current.get(reqKey);

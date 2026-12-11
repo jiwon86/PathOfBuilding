@@ -17,6 +17,90 @@ _BASELINE = {
 }
 
 
+def test_korean_history_keeps_native_values_and_applies_exact_csd_rules() -> None:
+    stat = "skill_enemies_affected_by_non_ailment_damage_over_time_life_regeneration_rate_+%"
+    time_stat = "support_arcane_surge_base_duration_ms"
+    first = {
+        "field": f"native.primary.stat.{stat}",
+        "before": -50,
+        "after": -100,
+        "numericDelta": -50,
+        "direction": "adjusted",
+    }
+    second = {
+        "field": f"native.primary.stat.{time_stat}",
+        "before": 10_000,
+        "after": 8_000,
+        "numericDelta": -2_000,
+    }
+    third = {
+        "field": "levels.20.costMultiplier",
+        "before": 110,
+        "after": 120,
+        "numericDelta": 10,
+    }
+    history = {
+        "game": "poe2",
+        "entries": [{"gameId": "Example", "changes": [first, second, third]}],
+    }
+    sources = {
+        "game": "poe2",
+        "localizedHistoryStats": {
+            "Example": {
+                stat: {
+                    "sourcePath": "gem_stat_descriptions.csd",
+                    "variants": [
+                        {
+                            "condition": "1|#",
+                            "text": "생명력 재생 속도 {0}% 증가",
+                            "suffix": "",
+                        },
+                        {
+                            "condition": "#|-1",
+                            "text": "생명력 재생 속도 {0}% 감소",
+                            "suffix": "negate 1",
+                        },
+                    ],
+                },
+                time_stat: {
+                    "sourcePath": "gem_stat_descriptions.csd",
+                    "variants": [
+                        {
+                            "condition": "#",
+                            "text": "잘못된 {0}초",
+                            "suffix": "unknown_unit 1",
+                        }
+                    ],
+                },
+            },
+        },
+    }
+
+    assert gems.localize_history(history, sources) == {
+        "official": 1,
+        "nativeWithoutOfficial": 1,
+        "structured": 1,
+    }
+    assert (first["before"], first["after"], first["numericDelta"]) == (-50, -100, -50)
+    assert (first["ko"]["before"], first["ko"]["after"]) == (
+        "생명력 재생 속도 50% 감소",
+        "생명력 재생 속도 100% 감소",
+    )
+    assert first["ko"]["hideRawDelta"] is True
+    assert second["ko"] == {
+        "field": "비전 쇄도 지속시간",
+        "before": "10초",
+        "after": "8초",
+        "delta": "-2초",
+    }
+    assert third["ko"] == {
+        "field": "20레벨 소모 배율",
+        "before": "110%",
+        "after": "120%",
+        "delta": "+10%p",
+    }
+
+
 def _client_gem(
     native_id: str,
     name: str,

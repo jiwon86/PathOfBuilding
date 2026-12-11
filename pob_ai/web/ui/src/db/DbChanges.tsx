@@ -1,4 +1,4 @@
-import { useGameI18n } from "../gameI18n";
+import { translateCostStringKo, useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import type { ChangeDirection, DbDiffChange, DbHistoryEntry, DbHistoryMeta } from "./types";
@@ -19,7 +19,10 @@ const FIELD_LABELS_KO: Record<string, string> = {
   recipe: "성유 레시피",
   level1Stats: "1레벨 효과",
   maxLevelStats: "최대 레벨 효과",
+  quality: "퀄리티 효과",
   qualityStats: "퀄리티 효과",
+  description: "설명",
+  defaultLevel: "기본 레벨",
   "requirements.level": "요구 레벨",
   "requirements.str": "요구 힘",
   "requirements.dex": "요구 민첩",
@@ -61,7 +64,10 @@ const FIELD_LABELS_EN: Record<string, string> = {
   recipe: "Anoint Recipe",
   level1Stats: "Lv.1 Stats",
   maxLevelStats: "Max Lv Stats",
+  quality: "Quality Stats",
   qualityStats: "Quality Stats",
+  description: "Description",
+  defaultLevel: "Default Level",
   "requirements.level": "Required Level",
   "requirements.str": "Required Str",
   "requirements.dex": "Required Dex",
@@ -91,9 +97,9 @@ const LEVEL_PROP_KO: Record<string, string> = {
   attackTime: "공격 시간",
   cooldown: "재사용 대기시간",
   storedUses: "저장 사용 횟수",
-  cost: "마나 소모",
+  cost: "소모",
   costMultiplier: "소모 배율",
-  reservation: "정신력 점유",
+  reservation: "점유",
   reservationMultiplier: "점유 배율",
   additionalReservation: "추가 정신력 점유",
   critChance: "치명타 확률",
@@ -111,9 +117,9 @@ const LEVEL_PROP_EN: Record<string, string> = {
   attackTime: "Attack Time",
   cooldown: "Cooldown",
   storedUses: "Stored Uses",
-  cost: "Mana Cost",
+  cost: "Cost",
   costMultiplier: "Cost Multiplier %",
-  reservation: "Spirit Reservation",
+  reservation: "Reservation",
   reservationMultiplier: "Reservation Multiplier %",
   additionalReservation: "Additional Reservation",
   critChance: "Critical Chance %",
@@ -125,14 +131,84 @@ const LEVEL_PROP_EN: Record<string, string> = {
 };
 
 const NATIVE_STAT_KO: Record<string, string> = {
-  support_controlled_destruction_spell_damage_final: "적중 주문 피해 증폭 (%)",
-  "support_controlled_destruction_spell_damage_+%_final": "적중 주문 피해 증폭 (%)",
-  "armour_break_for_%_of_poison_damage_over_poison_duration": "중독 피해 대비 방어구 파괴 (%)",
-  "support_rage_attack_speed_+%_while_not_at_maximum_rage": "격노 최대치 미만 공격 속도 (%)",
-  "arc_damage_+%_final_from_infusion_consumption": "번개 주입 소비 피해 증폭 (%)",
-  twister_hit_interval_ms: "적중 간격 (ms)",
-  "movement_speed_+%_final_while_performing_action": "시전 중 이동 속도 (%)",
+  support_controlled_destruction_spell_damage_final: "적중 주문 피해 증폭",
+  "support_controlled_destruction_spell_damage_+%_final": "적중 주문 피해 증폭",
+  "armour_break_for_%_of_poison_damage_over_poison_duration": "중독 피해 대비 방어구 파괴",
+  "support_rage_attack_speed_+%_while_not_at_maximum_rage": "최대 격노 미만 공격 속도",
+  "arc_damage_+%_final_from_infusion_consumption": "번개 주입 소비 피해 증폭",
+  "skill_enemies_affected_by_non_ailment_damage_over_time_life_regeneration_rate_+%":
+    "비-상태 이상 지속 피해를 받는 적의 생명력 재생 속도",
+  twister_hit_interval_ms: "적중 간격",
+  "movement_speed_+%_final_while_performing_action": "동작 중 이동 속도",
 };
+
+const STAT_SET_LABELS_KO: Record<string, string> = {
+  base: "기본",
+  primary: "주 효과",
+  explosion: "폭발",
+  aftershock: "여진",
+  mainhand: "주 무기",
+  offhand: "보조 무기",
+  "main hand": "주 무기",
+  "off hand": "보조 무기",
+};
+
+const PERCENT_FIELDS = new Set([
+  "attackDamagePct", "attackSpeedPct", "blockChance", "costMultiplier", "critChance",
+  "damageEffectiveness", "reservationMultiplier",
+]);
+const SECOND_FIELDS = new Set(["attackTime", "castTime", "cooldown", "duration", "reloadTime"]);
+const NATIVE_STATS_PATH = /^native\.[^.]+\.stat\.(.+)$/;
+const LEVEL_STATS_PATH = /^levels\.(\d+)\.stat\.(.+)$/;
+const LEVEL_PROP_PATH = /^levels\.(\d+)\.([^.]+)$/;
+const LEVEL_LINES_PATH = /^levels\.(\d+)\.(?:primary|stats(?:\.(.+))?)$/;
+
+type LocalizedDiff = {
+  field?: string;
+  before?: string;
+  after?: string;
+  delta?: string;
+  hideRawDelta?: boolean;
+};
+
+type DiffUnit = "percent" | "seconds" | "milliseconds" | "spirit" | "uses";
+
+function wireLocalization(change: DbDiffChange): LocalizedDiff | undefined {
+  const metadata = (change as DbDiffChange & { ko?: unknown }).ko;
+  return metadata && typeof metadata === "object" ? metadata as LocalizedDiff : undefined;
+}
+
+function displayText(text?: string): string | undefined {
+  return typeof text === "string" && text.trim() ? text : undefined;
+}
+
+function gemHistoryText(field: string): boolean {
+  return LEVEL_LINES_PATH.test(field) ||
+    ["description", "quality", "qualityStats", "level1Stats", "maxLevelStats"].includes(field);
+}
+
+function legacyGemStatAlias(raw: string): string {
+  // These spellings vary across PoB snapshots but retain the same subject and effect.
+  const clean = raw.trim().replace(/[‘’]/g, "'").replace(/−/g, "-");
+  if (/^Projectile count cannot be modified\.?$/i.test(clean)) {
+    return "Number of Projectiles cannot be modified";
+  }
+  if (/^Knock Enemies Back on Hit\.?$/i.test(clean)) {
+    return "Knocks Back Enemies on Hit";
+  }
+  if (/^Embers deal [+-]?\d+(?:\.\d+)?% (?:more|less) Damage for each previous Ember fired in sequence\.?$/i.test(clean)) {
+    return clean.replace(/^Embers deal /i, "");
+  }
+  if (/^Maximum \d+ (?:Spikes|areas of Cursed Ground)\.?$/i.test(clean)) {
+    return clean.replace(/^Maximum /i, "Limit ");
+  }
+  if (/^Chains \+\d+ additional times\.?$/i.test(clean)) {
+    return clean.replace(" additional", "");
+  }
+  return clean
+    .replace(/\bModifers\b/gi, "Modifiers")
+    .replace(/^Activates when when /i, "Activates when ");
+}
 
 const ELEMENT_KO: Record<string, string> = {
   fire: "화염",
@@ -149,31 +225,73 @@ function formatStatId(statId: string, isKo: boolean): string {
     if (isKo) return `${ELEMENT_KO[elem] ?? elem} 기본 적중 피해 ${bound === "minimum" ? "최소" : "최대"}`;
     return `${bound === "minimum" ? "Min" : "Max"} Base ${elem[0].toUpperCase() + elem.slice(1)} Damage`;
   }
-  if (isKo && NATIVE_STAT_KO[statId]) return NATIVE_STAT_KO[statId];
+  if (isKo) return NATIVE_STAT_KO[statId] ?? "기본 효과 수치";
   return statId.replaceAll("_+%", " (%)").replaceAll("_%", " (%)").replaceAll("_", " ");
 }
 
-function formatFieldLabel(field: string, isKo: boolean): string {
+function formatFieldLabel(
+  field: string,
+  isKo: boolean,
+  translateSet: (label: string) => string | undefined,
+): string {
+  const levelPrefix = (level: string) => isKo ? level + "레벨" : "Lv." + level;
   const table = isKo ? FIELD_LABELS_KO : FIELD_LABELS_EN;
   if (table[field]) return table[field];
   if (field.startsWith("runeBySlot.")) {
     const slot = field.slice("runeBySlot.".length);
     return isKo ? `장착 부위 (${slot})` : `Slot (${slot})`;
   }
-  const lvlStat = field.match(/^levels\.(\d+)\.stat\.(.+)$/);
+  const lvlLines = LEVEL_LINES_PATH.exec(field);
+  if (lvlLines) {
+    const [, level, rawLabel] = lvlLines;
+    const label = rawLabel && (isKo ? translateSet(rawLabel) : rawLabel);
+    const effects = isKo ? "효과" : "Effects";
+    return levelPrefix(level) + " " + effects + (label ? " (" + label + ")" : "");
+  }
+  const lvlStat = LEVEL_STATS_PATH.exec(field);
   if (lvlStat) {
-    return `Lv.${lvlStat[1]} ${formatStatId(lvlStat[2], isKo)}`;
+    return levelPrefix(lvlStat[1]) + " " + formatStatId(lvlStat[2], isKo);
   }
-  const lvlProp = field.match(/^levels\.(\d+)\.([^.]+)$/);
+  const lvlProp = LEVEL_PROP_PATH.exec(field);
   if (lvlProp) {
-    const label = (isKo ? LEVEL_PROP_KO : LEVEL_PROP_EN)[lvlProp[2]] ?? lvlProp[2];
-    return `Lv.${lvlProp[1]} ${label}`;
+    const label = (isKo ? LEVEL_PROP_KO : LEVEL_PROP_EN)[lvlProp[2]] ??
+      (isKo ? "변경 수치" : lvlProp[2]);
+    return levelPrefix(lvlProp[1]) + " " + label;
   }
-  const nativeStat = field.match(/^native\.[^.]+\.stat\.(.+)$/);
+  const nativeStat = NATIVE_STATS_PATH.exec(field);
   if (nativeStat) {
     return formatStatId(nativeStat[1], isKo);
   }
   return field.replace(/^properties\./, "").replace(/^requirements\./, "req.");
+}
+
+function getDiffUnit(field: string): DiffUnit | undefined {
+  const statId = NATIVE_STATS_PATH.exec(field)?.[1] ?? LEVEL_STATS_PATH.exec(field)?.[2];
+  if (statId) {
+    if (statId.endsWith("_ms")) return "milliseconds";
+    if (NATIVE_STAT_KO[statId]) return "percent";
+    return undefined;
+  }
+  const property = LEVEL_PROP_PATH.exec(field)?.[2] ??
+    (field.startsWith("properties.") ? field.slice("properties.".length) : undefined);
+  if (property) {
+    if (PERCENT_FIELDS.has(property)) return "percent";
+    if (SECOND_FIELDS.has(property)) return "seconds";
+    if (property === "additionalReservation") return "spirit";
+    if (property === "storedUses") return "uses";
+  }
+  return undefined;
+}
+
+function appendUnit(value: string, unit: DiffUnit | undefined, isKo: boolean, isDelta = false): string {
+  switch (unit) {
+    case "percent": return value + (isDelta ? "%p" : "%");
+    case "seconds": return value + (isKo ? "초" : " s");
+    case "milliseconds": return value + " ms";
+    case "spirit": return value + (isKo ? " 정신력" : " Spirit");
+    case "uses": return value + (isKo ? "회" : " uses");
+    default: return value;
+  }
 }
 
 export function changeName(direction: ChangeDirection, ko: boolean) {
@@ -187,47 +305,88 @@ export function ChangeBadge({ direction }: { direction: ChangeDirection }) {
 
 export function DiffFields({ changes, game }: { changes: DbDiffChange[]; game?: GameId }) {
   const { isKo, t } = useI18n();
-  const { translateStatLine } = useGameI18n();
+  const { translateGem, translateStatLine } = useGameI18n();
   const signed = new Intl.NumberFormat(isKo ? "ko" : "en", {
     signDisplay: "exceptZero",
     maximumFractionDigits: 2,
   });
 
-  const formatVal = (val: string | number | null | undefined) => {
+  const translateSet = (raw: string) => {
+    const suffix = /#\d+$/.exec(raw);
+    const label = suffix ? raw.slice(0, suffix.index) : raw;
+    if (label.toLowerCase() === "stats") return undefined;
+    let localized = STAT_SET_LABELS_KO[label.toLowerCase()];
+    if (!localized && game) {
+      const gem = translateGem(game, label);
+      const text = gem.origin === "en" ? translateStatLine(game, label) : gem;
+      if (text.origin !== "en") localized = text.text;
+    }
+    return localized ? localized + (suffix ? " " + suffix[0] : "") : undefined;
+  };
+
+  const formatVal = (
+    val: string | number | null | undefined,
+    field: string,
+    unit: DiffUnit | undefined,
+  ) => {
     if (val == null) return "";
-    if (typeof val === "number") return String(val);
+    if (typeof val === "number") return appendUnit(String(val), unit, isKo);
+    if (isKo && /\.(?:cost|reservation)$/.test(field)) return translateCostStringKo(val);
     if (isKo && game && val.trim()) {
-      return translateStatLine(game, val).text;
+      const whole = translateStatLine(game, val);
+      if (whole.origin !== "en") return whole.text;
+      const gemText = gemHistoryText(field);
+      return val.split(/\r?\n/).map((line, index) => {
+        const original = line === val ? whole : translateStatLine(game, line);
+        if (original.origin !== "en" || !gemText) return original.text;
+        const alias = legacyGemStatAlias(line);
+        if (alias !== line) {
+          const match = translateStatLine(game, alias);
+          if (match.origin === "official") return match.text;
+        }
+        if (!/[A-Za-z]{2}/.test(original.text)) return original.text;
+        return <span key={index}><span lang="en">{original.text}</span> <small>(영문 원문)</small></span>;
+      }).flatMap((line, index) => index === 0 ? [line] : ["\n", line]);
     }
     return val;
   };
 
   return (
     <ul className="db-change-fields">
-      {changes.map((c, i) => (
-        <li key={i} className={"db-change-item dir-" + c.direction}>
-          <span className="db-change-field">{formatFieldLabel(c.field, isKo)}</span>
-          <span className="db-values">
-            {c.kind !== "added" && c.before != null && <del>{formatVal(c.before)}</del>}
-            {c.kind === "modified" && (
-              <i className="db-change-arrow" aria-label={t("에서", "to")}>
-                →
-              </i>
-            )}
-            {c.kind !== "removed" && c.after != null && <ins>{formatVal(c.after)}</ins>}
-            {(c.numericDelta != null || c.numericPct != null) && (
-              <small className={"db-change-delta change-" + c.direction}>
-                {[
-                  c.numericDelta != null ? signed.format(c.numericDelta) : null,
-                  c.numericPct != null ? signed.format(c.numericPct) + "%" : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </small>
-            )}
-          </span>
-        </li>
-      ))}
+      {changes.map((c, i) => {
+        const localized = isKo ? wireLocalization(c) : undefined;
+        const unit = getDiffUnit(c.field);
+        const showRawDelta = localized?.hideRawDelta !== true;
+        const absolute = displayText(localized?.delta) ??
+          (showRawDelta && c.numericDelta != null
+            ? appendUnit(signed.format(c.numericDelta), unit, isKo, true)
+            : undefined);
+        const relative = showRawDelta && c.numericPct != null
+          ? signed.format(c.numericPct) + "%"
+          : undefined;
+        const delta = [absolute, relative].filter(Boolean).join(" · ");
+        return (
+          <li key={i} className={"db-change-item dir-" + c.direction}>
+            <span className="db-change-field">
+              {displayText(localized?.field) ?? formatFieldLabel(c.field, isKo, translateSet)}
+            </span>
+            <span className="db-values">
+              {c.kind !== "added" && c.before != null && (
+                <del>{displayText(localized?.before) ?? formatVal(c.before, c.field, unit)}</del>
+              )}
+              {c.kind === "modified" && (
+                <i className="db-change-arrow" aria-label={t("에서", "to")}>
+                  →
+                </i>
+              )}
+              {c.kind !== "removed" && c.after != null && (
+                <ins>{displayText(localized?.after) ?? formatVal(c.after, c.field, unit)}</ins>
+              )}
+              {delta && <small className={"db-change-delta change-" + c.direction}>{delta}</small>}
+            </span>
+          </li>
+        );
+      })}
     </ul>
   );
 }

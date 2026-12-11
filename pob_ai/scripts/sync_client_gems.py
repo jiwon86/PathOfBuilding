@@ -8,10 +8,11 @@ from dataclasses import dataclass
 import gzip
 from hashlib import sha256
 import json
-from math import isclose, isfinite
+from math import floor, isclose, isfinite
 from pathlib import Path
 import re
 import subprocess
+import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 import unicodedata
@@ -478,12 +479,10 @@ def _git_blob(repo: Path, revision: str, path: str) -> bytes:
     ).stdout.replace(b"\r\n", b"\n")
 
 
-def _write_atomic(path: Path, data: str) -> None:
+def _write_atomic(path: Path, data: str | bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        newline="\n",
+        mode="wb",
         dir=path.parent,
         prefix=f".{path.name}.",
         suffix=".tmp",
@@ -491,7 +490,7 @@ def _write_atomic(path: Path, data: str) -> None:
     ) as stream:
         temporary = Path(stream.name)
         try:
-            stream.write(data)
+            stream.write(data.encode("utf-8") if isinstance(data, str) else data)
         except BaseException:
             stream.close()
             temporary.unlink()
@@ -784,7 +783,332 @@ def _report(result: dict) -> str:
     return "\n".join(lines)
 
 
+# Numeric CSD directives whose PoB/client meanings are independent of skills and levels.
+CSD_FACTORS = {
+    "negate": -1,
+    "divide_by_one_hundred": 0.01,
+    "divide_by_one_thousand": 0.001,
+    "milliseconds_to_seconds": 0.001,
+    "deciseconds_to_seconds": 0.1,
+    "multiply_by_ten": 10,
+    "multiply_by_one_hundred": 100,
+}
+CSD_ROUNDING = {
+    "milliseconds_to_seconds_0dp": (1000, 0),
+    "milliseconds_to_seconds_2dp_if_required": (1000, 2),
+    "divide_by_ten_1dp_if_required": (10, 1),
+}
+CSD_DIRECTIVE = re.compile(r"([a-z][a-z0-9_]*)(?:\s+([1-9]\d*))?")
+CSD_FIELD = re.compile(r"\{0(?::(\+?)([dg]|\.\d[f]))?\}")
+CSD_BOUND = re.compile(r"-?\d+(?:\.\d+)?")
+HANGUL = re.compile(r"[가-힣]")
+CORE_LABELS = {
+    "reqLevel": ("요구 레벨", ""),
+    "reqStr": ("요구 힘", ""),
+    "reqDex": ("요구 민첩", ""),
+    "reqInt": ("요구 지능", ""),
+    "cost": ("소모", ""),
+    "reservation": ("점유", ""),
+    "costMultiplier": ("소모 배율", "%"),
+    "reservationMultiplier": ("점유 배율", "%"),
+    "additionalReservation": ("추가 정신력 점유", ""),
+    "damageEffectiveness": ("추가 피해 효율", "%"),
+    "attackDamagePct": ("공격 피해 배율", "%"),
+    "attackSpeedPct": ("기본 공격 속도 배율", "%"),
+    "critChance": ("기본 치명타 확률", "%"),
+    "cooldown": ("재사용 대기시간", "초"),
+    "castTime": ("기본 시전 시간", "초"),
+    "storedUses": ("저장 사용 횟수", "회"),
+}
+# Labels for independently verified raw modifiers whose full text needs other
+# stats or comes from a different version of the gem. Keep unclear units raw.
+NATIVE_LABELS = {
+    "active_skill_all_elemental_exposure_magnitude": ("최초 원소 노출 효과", "%", 1),
+    "active_skill_attack_speed_+%_final_while_dual_wielding": (
+        "쌍수 사용 중 공격 속도 증폭",
+        "%",
+        1,
+    ),
+    "active_skill_base_secondary_area_of_effect_radius": (
+        "보조 효과 범위 반경",
+        "미터",
+        0.1,
+    ),
+    "active_skill_projectile_speed_+%_variation_final_if_multiple_projectiles": (
+        "투사체가 여러 개일 때 속도 편차",
+        "%",
+        1,
+    ),
+    "ancestral_slam_interval_duration": ("선대 강타 발동 간격", "초", 0.001),
+    "attack_maximum_action_distance_+": ("최대 공격 동작 거리 보정", "", 1),
+    "base_cooldown_modifiable_repeat_interval_ms": ("반복 발동 간격", "초", 0.001),
+    "base_number_of_projectiles": ("기본 투사체 수", "개", 1),
+    "base_skill_effect_duration": ("기본 효과 지속시간", "초", 0.001),
+    "consume_X_heat_on_skill_use": ("스킬 사용 시 소모하는 열기", "", 1),
+    "melee_conditional_step_distance": ("조건부 근접 전진 거리", "", 1),
+    "minion_fire_damage_%_of_maximum_life_taken_per_minute": (
+        "소환수가 받는 초당 화염 피해 (최대 생명력 대비)",
+        "%",
+        1 / 60,
+    ),
+    "movement_speed_+%_final_while_performing_action": (
+        "스킬 사용 중 이동 속도 최종 보정",
+        "%",
+        1,
+    ),
+    "plague_bearer_gains_%_of_damage_from_inflicted_poisons": (
+        "저장하는 예상 중독 피해 비율",
+        "%",
+        1,
+    ),
+    "remnant_delay_X_ms": ("잔류물 생성 지연시간", "초", 0.001),
+    "rip_support_buff_base_duration": ("혈액 잔류물 버프 지속시간", "초", 0.001),
+    "skeletal_graft_buff_effect_magnitude": ("해골 접합 효과 수치", "", 1),
+    "spark_min_time_between_target_clearing_ms": (
+        "같은 대상에 대한 최소 적중 간격",
+        "초",
+        0.001,
+    ),
+    "spiral_volley_X_chains_per_frenzy_charge_consumed": (
+        "소모한 격분 충전당 연쇄 횟수",
+        "회",
+        1,
+    ),
+    "support_arcane_surge_base_duration_ms": ("비전 쇄도 지속시간", "초", 0.001),
+    "support_arcane_surge_gain_buff_on_%_of_maximum_mana_use_threshold": (
+        "비전 쇄도 획득에 필요한 마나 소모 (최대 마나 대비)",
+        "%",
+        1,
+    ),
+    "support_combo_finisher_required_number_of_combo_stacks": (
+        "사용에 필요한 콤보 수",
+        "",
+        1,
+    ),
+    "support_executioner_gain_one_rare_monster_mod_on_kill_ms": (
+        "처치로 훔친 희귀 몬스터 속성의 지속시간",
+        "초",
+        0.001,
+    ),
+    "support_holy_descent_consecrated_ground_base_duration_ms": (
+        "신성화 지대 지속시간",
+        "초",
+        0.001,
+    ),
+    "support_jagged_ground_base_duration_ms": ("톱니 지대 지속시간", "초", 0.001),
+    "support_minions_ignite_for_%_max_life": (
+        "점화의 기본 화염 피해 (소환수 최대 생명력 대비)",
+        "%",
+        1,
+    ),
+    "support_spectral_arrows_damage_+%_final_with_non_spectral_projectiles": (
+        "환영 투사체 이외의 피해 최종 보정",
+        "%",
+        1,
+    ),
+    "twister_hit_interval_ms": ("적중 간격", "초", 0.001),
+}
+RESOURCE_KO = {"Mana": "마나", "Life": "생명력", "Spirit": "정신력", "Rage": "격노"}
+ELEMENT_KO = {
+    "lightning": "번개",
+    "cold": "냉기",
+    "fire": "화염",
+    "physical": "물리",
+    "chaos": "카오스",
+}
+
+
+def _csd_applies(condition: str, value: float) -> bool:
+    if condition == "#":
+        return True
+    parts = condition.split("|")
+    if any(part != "#" and not CSD_BOUND.fullmatch(part) for part in parts):
+        return False
+    if len(parts) == 1:
+        return value == float(parts[0])
+    if len(parts) == 2:
+        lower, upper = parts
+        return (lower == "#" or value >= float(lower)) and (
+            upper == "#" or value <= float(upper)
+        )
+    return False
+
+
+def _csd_value(variant: dict, source_value: float) -> str | None:
+    condition, template, suffix = (
+        variant.get(key) for key in ("condition", "text", "suffix")
+    )
+    if not all(isinstance(part, str) for part in (condition, template, suffix)):
+        return None
+    if not _csd_applies(condition, source_value) or not HANGUL.search(template):
+        return None
+    if not CSD_FIELD.search(template) and not CSD_BOUND.fullmatch(condition):
+        return None
+    value = source_value
+    tail = suffix.strip()
+    while tail:
+        directive = CSD_DIRECTIVE.match(tail)
+        if not directive:
+            return None
+        kind, index = directive.groups()
+        if kind in {"canonical_line", "canonical_stat"} and index in (None, "1"):
+            pass
+        elif kind in CSD_FACTORS and index == "1":
+            value *= CSD_FACTORS[kind]
+        elif kind in CSD_ROUNDING and index == "1":
+            divisor, digits = CSD_ROUNDING[kind]
+            value = round(value / divisor, digits)
+        elif kind == "per_minute_to_per_second" and index == "1":
+            value = floor(value / 6) / 10
+        else:
+            return None
+        tail = tail[directive.end() :].strip()
+
+    def cell(match: re.Match[str]) -> str:
+        signed, spec = match.groups()
+        if spec == "d":
+            return f"{int(value):+d}" if signed else str(int(value))
+        return format(value, (signed or "") + (spec or "g"))
+
+    rendered = CSD_FIELD.sub(cell, template)
+    if "{" in rendered or "}" in rendered:
+        return None
+    rendered = re.sub(r"\[[^|\]\n]+\|([^\]\n]+)\]", r"\1", rendered)
+    # A client tag requiring additional rendering context is never printed as text.
+    if "[" in rendered or "]" in rendered:
+        return None
+    return rendered.strip()
+
+
+def _official_history_text(record: dict, value: Any) -> str | None:
+    if not _number(value):
+        return None
+    for variant in record.get("variants", []):
+        if _csd_applies(variant.get("condition", ""), value):
+            return _csd_value(variant, value)
+    return None
+
+
+def _number_text(value: Any) -> str:
+    return f"{value:g}" if _number(value) else str(value)
+
+
+def _local_display_value(value: Any, unit: str) -> str:
+    if isinstance(value, str):
+        resource = RESOURCE.fullmatch(value)
+        if resource:
+            number, is_percent, kind = resource.groups()
+            return f"{RESOURCE_KO[kind]} {number}{'%' if is_percent else ''}"
+    return _number_text(value) + unit
+
+
+def _history_field_label(path: str) -> tuple[str, str]:
+    name = path.rsplit(".", 1)[-1]
+    if SPELL_HIT_STAT.fullmatch(name):
+        _, bound, _, element, _ = name.split("_")
+        label = f"{ELEMENT_KO[element]} 기본 적중 피해 {'최소' if bound == 'minimum' else '최대'}"
+        unit = ""
+    else:
+        label, unit = CORE_LABELS.get(name, ("효과 수치", ""))
+    level = re.match(r"levels\.(\d+)\.", path)
+    if level:
+        label = f"{level[1]}레벨 {label}"
+    return label, unit
+
+
+def localize_history(history: dict, client: dict) -> dict[str, int]:
+    """Attach display text to existing changes without altering IDs or measured values."""
+    if history.get("game") != "poe2" or not isinstance(history.get("entries"), list):
+        raise ValueError("expected a PoE 2 gem change history")
+    localized = client.get("localizedHistoryStats")
+    if client.get("game") != "poe2" or not isinstance(localized, dict):
+        raise ValueError(
+            "client input lacks the requested Korean native history descriptions"
+        )
+    counts: Counter[str] = Counter()
+    for entry in history["entries"]:
+        native = localized.get(entry.get("gameId"), {})
+        for change in entry["changes"]:
+            path = change["field"]
+            label, unit = _history_field_label(path)
+            stat_id = path.removeprefix("native.primary.stat.")
+            official = native.get(stat_id)
+            values = {
+                key: change[key]
+                for key in ("before", "after")
+                if change.get(key) is not None
+            }
+            rendered = (
+                {
+                    key: _official_history_text(official, value)
+                    for key, value in values.items()
+                }
+                if official
+                else {}
+            )
+            if rendered and all(rendered.values()):
+                change["ko"] = {
+                    "field": label,
+                    **rendered,
+                    "hideRawDelta": True,
+                    "source": official["sourcePath"],
+                }
+                counts["official"] += 1
+                continue
+            factor = 1
+            if stat_id in NATIVE_LABELS:
+                label, unit, factor = NATIVE_LABELS[stat_id]
+            change["ko"] = {
+                "field": label,
+                **{
+                    key: _local_display_value(
+                        value * factor if _number(value) else value, unit
+                    )
+                    for key, value in values.items()
+                },
+            }
+            if _number(delta := change.get("numericDelta")):
+                delta_unit = "%p" if unit == "%" else unit
+                change["ko"]["delta"] = (
+                    f"{delta * factor:+g}{delta_unit}" if delta else f"0{delta_unit}"
+                )
+            counts[
+                "nativeWithoutOfficial" if path.startswith("native.") else "structured"
+            ] += 1
+    return dict(counts)
+
+
+def _localize_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate Korean display text for an existing PoE 2 history"
+    )
+    parser.add_argument(
+        "--history", type=Path, required=True, help="existing history JSON or gzip"
+    )
+    parser.add_argument(
+        "--client", type=Path, required=True, help="GGPK extraction with --history-diff"
+    )
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args(argv)
+    history, _ = _read_json(args.history)
+    client, _ = _read_json(args.client)
+    counts = localize_history(history, client)
+    payload = (
+        json.dumps(history, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        + "\n"
+    ).encode("utf-8")
+    _write_atomic(
+        args.out,
+        gzip.compress(payload, mtime=0) if args.out.suffix == ".gz" else payload,
+    )
+    print(json.dumps(counts))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "localize-history":
+        return _localize_cli(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--client", type=Path, help="기존 GGPK 추출 JSON")

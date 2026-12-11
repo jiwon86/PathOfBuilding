@@ -461,6 +461,7 @@ try {
   const statPairs = [];
   const flavourPairs = [];
   const keywords = {};
+  const nativeSkillStatPaths = new Set();
 
   const addPair = (map, enRaw, koRaw) => {
     const en = cleanText(enRaw);
@@ -542,8 +543,13 @@ try {
   // 4. ActiveSkills, GemEffects, GrantedEffectLabels
   {
     const asCols = ['Id', 'DisplayedName', 'Description', 'ShortDescription'];
+    if (game === 'poe2') asCols.push('StatDescription');
     const as = await readPairedColumns('ActiveSkills', asCols);
     for (let i = 0; i < as.count; i++) {
+      const statPath = as.en.StatDescription?.[i];
+      if (typeof statPath === 'string' && /^data\/statdescriptions\/.+\.(?:csd|txt)$/i.test(statPath)) {
+        nativeSkillStatPaths.add(statPath.toLowerCase());
+      }
       addPair(gems, as.en.DisplayedName[i], as.ko.DisplayedName[i]);
       const dEn = cleanText(as.en.Description[i]);
       const dKo = cleanText(as.ko.Description[i]);
@@ -610,7 +616,8 @@ try {
   const pathsDec = new Uint8Array(decompressedBundleSize(idx.pathRepsBundle));
   decompressSliceInBundle(idx.pathRepsBundle, 0, pathsDec);
 
-  const statFilesSet = new Set();
+  // Bundle directory listings omit some nested PoE2 stat sets.
+  const statFilesSet = new Set(nativeSkillStatPaths);
   const walkStatDir = (dir) => {
     let listing;
     try {
@@ -712,6 +719,7 @@ try {
                 .replace(/\\\\/g, '\\');
               variants.push({
                 cond: `${condTokens}|neg=${hasNegate ? 1 : 0}`,
+                gemQuality: game === 'poe2' && /\bgem_quality\b/.test(prefix),
                 text: unescaped,
               });
             }
@@ -776,11 +784,19 @@ try {
     for (const blk of parseCsdText(text)) {
       csdBlocks++;
       const koByCond = new Map();
+      const koByQualityCond = new Map();
       for (const kv of blk.koVariants) {
-        if (!koByCond.has(kv.cond)) koByCond.set(kv.cond, kv.text);
+        const previous = koByCond.get(kv.cond);
+        if (previous === undefined) koByCond.set(kv.cond, kv.text);
+        else if (previous !== kv.text) koByCond.set(kv.cond, null);
+        const key = `${kv.cond}|quality=${kv.gemQuality}`;
+        if (!koByQualityCond.has(key)) koByQualityCond.set(key, kv.text);
       }
       for (const ev of blk.enVariants) {
-        const kText = koByCond.get(ev.cond);
+        const qualityKey = `${ev.cond}|quality=${ev.gemQuality}`;
+        // The other language sometimes omits gem_quality on a shared string.
+        // Fall back only if the numeric condition has one possible translation.
+        const kText = koByQualityCond.get(qualityKey) ?? koByCond.get(ev.cond);
         if (!kText) continue;
         const enNorm = normalizeCsdPlaceholders(ev.text);
         const koNorm = normalizeCsdPlaceholders(kText);

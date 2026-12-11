@@ -415,6 +415,45 @@ def _clean_string_map(src: Mapping[str, Any]) -> dict[str, str]:
     return out
 
 
+def _add_poe2_gem_stat_aliases(stats: dict[str, str]) -> None:
+    """Adapt official client templates to the equivalent PoB tooltip wording."""
+    retreat = (
+        "Supported Skills deal #% more Projectile Damage if you have Damaged "
+        "an Enemy with a Melee Hit in the past 8 seconds"
+    )
+    retreat_ko = stats.get(retreat, "")
+    if retreat_ko.count("지난 8초") == 1 and retreat_ko.count("#") == 1:
+        # PoB spells the same window with "last" and Retreat III has a 2s window.
+        # Korean puts that second numeric slot before the damage percent.
+        alias = retreat.replace("the past 8 seconds", "the last # seconds")
+        translated = retreat_ko.replace("#", "{0}").replace("지난 8초", "지난 {1}초")
+        if valid_stat_template(alias, translated):
+            stats.setdefault(alias, translated)
+
+    timing = "Skills have a #% longer Perfect Timing window"
+    if timing_ko := stats.get(timing):
+        stats.setdefault("#% longer Perfect Timing window", timing_ko)
+
+    shockwave = "Shockwave radius is # metres"
+    ground = "Shocked Ground radius is # metres"
+    if (shockwave_ko := stats.get(shockwave)) and (ground_ko := stats.get(ground)):
+        combined = f"{shockwave}\n{ground}"
+        translated = f"{shockwave_ko}\n{ground_ko}"
+        if valid_stat_template(combined, translated):
+            stats.setdefault(combined, translated)
+
+
+def _add_poe2_gem_name_aliases(gems: dict[str, str]) -> None:
+    # PoB's generic labels identify the same gems as the client's instance names.
+    for pob_name, client_name in (
+        ("Summon Spectre", "Spectre: {0}"),
+        ("Tamed Companion", "Companion: {0}"),
+    ):
+        native_name = gems.get(client_name, "")
+        if native_name.endswith(": {0}"):
+            gems.setdefault(pob_name, native_name.removesuffix(": {0}"))
+
+
 def compile_raw_extraction(
     raw: Mapping[str, Any], game: GameId
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -449,6 +488,9 @@ def compile_raw_extraction(
     for fe, counts in frag_counts.items():
         if fe not in compiled_stats:
             compiled_stats[fe] = _pick_best_variant(counts, frag_first[fe])
+
+    if game == "poe2":
+        _add_poe2_gem_stat_aliases(compiled_stats)
 
     exact_stats: dict[str, str] = {}
     stat_templates: list[dict[str, str]] = []
@@ -495,6 +537,7 @@ def compile_raw_extraction(
 
     gems_map = _clean_string_map(raw.get("gems", {}))
     if game == "poe2":
+        _add_poe2_gem_name_aliases(gems_map)
         # PoE2 등급제 보조 젬(I/II/III)의 기본명 및 1등급 별칭 보완
         for en_g, ko_g in list(gems_map.items()):
             if m_en := _TIER_RE.search(en_g):

@@ -724,7 +724,7 @@ export const api = {
   localizationPack: (game: GameId, refresh = false) =>
     requestJson<GameLocalizationPack>(
       `/api/i18n/${encodeURIComponent(game)}/ko${refresh ? "?refresh=1" : ""}`,
-      refresh ? { cache: "reload" } : undefined,
+      { cache: refresh ? "reload" : "no-cache" },
     ),
 
   keywordsPack: (game: GameId, refresh = false) =>
