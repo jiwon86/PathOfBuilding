@@ -51,7 +51,7 @@ cd /srv/pob-agent
 
 ```env
 # (기본값은 docker-compose.yml에 Git 추적됨 — 서버 .env에는 긴급 롤백 시에만 임시 재정의)
-# POE2_REVISION=884a319380fa0f976135976aeebf2b664d4ea7fa
+# POE2_REVISION=54cf4ba6f1430d06678a56c94f56837f4b112da2
 
 # 프로세스 전역 PoB 워커 상한 및 컨테이너 메모리 상한 (8 vCPU / 16 GB RAM 기준 4 / 8g 권장)
 # 주의: POB_AI_MAX_WORKERS는 반드시 POB_RECOMMEND_MAX_CONCURRENT보다 커야 함 (일반 세션용 여유 슬롯 확보)
