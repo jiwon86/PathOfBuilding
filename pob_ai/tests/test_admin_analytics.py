@@ -89,6 +89,8 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         "errors5xx_24h": 1,
         "hoverBusy503_24h": 0,
         "unexpectedErrors5xx_24h": 1,
+        "busy503_24h": 1,
+        "failed5xx_24h": 0,
     }
     assert overview["hourly"][-2:] == [
         {
@@ -154,10 +156,13 @@ def test_legacy_errors_and_only_marked_503s_are_split_without_visitor_data(
     assert summary["errors5xx_24h"] == 5
     assert summary["unexpectedErrors5xx_24h"] == 4
     assert summary["hoverBusy503_24h"] == summary["rateLimit429_24h"] == 1
+    # Every 503 is a refusal for want of a slot; the legacy row, a 500 and a 502 failed.
+    assert summary["busy503_24h"] == 2
+    assert summary["failed5xx_24h"] == 3
     with closing(sqlite3.connect(path)) as db:
         assert db.execute(
-            "SELECT error, hover_busy FROM events WHERE rowid = 1"
-        ).fetchone() == (500, 0)
+            "SELECT error, hover_busy, busy FROM events WHERE rowid = 1"
+        ).fetchone() == (500, 0, 0)
         assert db.execute(
             "SELECT count(visitor), sum(mobile) FROM events"
         ).fetchone() == (0, 0)

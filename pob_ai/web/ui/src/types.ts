@@ -440,6 +440,20 @@ export interface SelectPresetRequest {
   configSetId?: number;
 }
 
+export type PresetScope = "loadout" | "tree" | "skill" | "item" | "config";
+export type PresetManageAction = "create" | "duplicate" | "rename" | "delete";
+
+export interface ManagePresetRequest {
+  scope: PresetScope;
+  action: PresetManageAction;
+  name?: string;
+  targetId?: number;
+  targetLoadout?: string;
+  keepClass?: boolean;
+  activate?: boolean;
+  expectedRevision?: number;
+}
+
 export interface ConfigConditionCheck {
   var: string;
   label: string;
@@ -545,6 +559,12 @@ export interface TreeLayoutNode {
   unlockConstraintNodes?: number[];
   /** 해금 조건을 가진 전직 이름 (예: Oracle의 The Unseen Path) */
   unlockConstraintAscendancy?: string;
+  /** 포인트 소모 없이 무료 할당되는 특수 노드 (예: Sacred Unity, Sanguimancy) */
+  isFreeAllocate?: boolean;
+  /** 반경 주얼 효과가 적용되지 않는 불길한 주얼 소켓 (예: Voices, Zarokh's Gift) */
+  sinister?: boolean;
+  /** 패시브 트리에 연결되지 않고 성유(주입)로만 부여되는 히든 성유 전용 노드 */
+  isAnointOnly?: boolean;
 }
 
 export interface TreeAscendancyBackdrop {

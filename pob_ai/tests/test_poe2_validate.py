@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from pob_ai.engine import Engine, default_poe2_repo_root
+from pob_ai.validate import profile
 from pob_ai.validate import (
     CAUTION,
     ERROR,
@@ -239,3 +240,21 @@ def test_poe2_validate_rules_end_to_end(poe2_engine: Engine) -> None:
                 f.rule == "pob-warning" and "unreserved Spirit is negative" in f.message
                 for f in f_sp
             )
+
+
+@pytest.mark.skipif(not HAS_POB2, reason="PoB2 checkout required")
+def test_gem_audit_reads_the_catalogue_once_per_pob_release(
+    poe2_engine: Engine,
+) -> None:
+    """The web editor describes every state it builds; the 970-gem catalogue is read once."""
+    poe2_engine.new_build("Gem audit catalogue")
+    first = profile._poe2_gem_facts(poe2_engine)
+    assert profile._poe2_gem_facts(poe2_engine) is first
+    granted = [name for (name, _), facts in first.items() if facts.granted_by]
+    assert granted, "PoE2 lists skills only equipment or passives grant"
+    spark = first[("Spark", False)]
+    assert spark.character_levels[20] > 35
+    with pytest.raises(TypeError):
+        first[("Spark", False)] = spark  # type: ignore[index]
+    with pytest.raises(TypeError):
+        spark.character_levels[20] = 1  # type: ignore[index]

@@ -26,6 +26,78 @@ export const PoeDivider: React.FC<{ tone?: string }> = ({ tone = "gold" }) => (
   </div>
 );
 
+export type PassiveSpecialBadgeTone =
+  | "oracle"
+  | "conditional"
+  | "anoint"
+  | "sinister"
+  | "free";
+
+export interface PassiveSpecialBadge {
+  kind: PassiveSpecialBadgeTone;
+  tone: PassiveSpecialBadgeTone;
+  label: string;
+  shortLabel: string;
+}
+
+/** 특수·히든 패시브 유형에 따른 라벨·색상 배지 목록 반환 (툴팁·캔버스 공용) */
+export function getPassiveSpecialBadges(
+  node: TreeLayoutNode,
+  isKo: boolean,
+  showOriginal = false,
+  translatedAsc?: string,
+): PassiveSpecialBadge[] {
+  const ko = isKo && !showOriginal;
+  const badges: PassiveSpecialBadge[] = [];
+
+  if (node.unlockConstraintAscendancy) {
+    const asc = node.unlockConstraintAscendancy;
+    const ascKo = asc === "Oracle" ? "오라클" : translatedAsc || asc;
+    badges.push({
+      kind: "oracle",
+      tone: "oracle",
+      label: ko ? `${ascKo} 히든` : `${asc} Hidden`,
+      shortLabel: ko ? `${ascKo} 히든` : asc,
+    });
+  } else if (node.unlockConstraintNodes && node.unlockConstraintNodes.length > 0) {
+    badges.push({
+      kind: "conditional",
+      tone: "conditional",
+      label: ko ? "조건부 히든" : "Conditional Hidden",
+      shortLabel: ko ? "조건부 히든" : "Hidden",
+    });
+  }
+
+  if (node.isAnointOnly) {
+    badges.push({
+      kind: "anoint",
+      tone: "anoint",
+      label: ko ? "히든 성유" : "Hidden Anoint",
+      shortLabel: ko ? "히든 성유" : "Anoint",
+    });
+  }
+
+  if (node.sinister) {
+    badges.push({
+      kind: "sinister",
+      tone: "sinister",
+      label: ko ? "불길한 소켓" : "Sinister Socket",
+      shortLabel: ko ? "불길한 소켓" : "Sinister",
+    });
+  }
+
+  if (node.isFreeAllocate) {
+    badges.push({
+      kind: "free",
+      tone: "free",
+      label: ko ? "무료 할당" : "Free Allocate",
+      shortLabel: ko ? "무료" : "Free",
+    });
+  }
+
+  return badges;
+}
+
 function passiveThemeClass(node: TreeLayoutNode): string {
   if (node.ascendancy) return "ascendancy";
   if (node.type === "Keystone") return "keystone";
@@ -232,6 +304,10 @@ interface PassiveTooltipProps {
   node: TreeLayoutNode;
   statusText: string;
   statusKind: "added" | "refunded" | "allocated" | "unallocated";
+  /** 이 노드를 해금하는 데 필요한 선행 노드 목록 */
+  unlockPrereqs?: Array<{ node: TreeLayoutNode; allocated: boolean }>;
+  /** 이 노드가 선행 조건으로 해금하는 히든 노드 목록 */
+  unlocksHiddenNodes?: TreeLayoutNode[];
   nodeDelta?: NodeDeltaResponse | null;
   deltaLoading?: boolean;
   /** 변화량 대신 보여 줄 안내 (예: 계산 슬롯 포화로 미리보기 대기 중) */
@@ -250,6 +326,8 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
       node,
       statusText,
       statusKind,
+      unlockPrereqs,
+      unlocksHiddenNodes,
       nodeDelta,
       deltaLoading,
       deltaNotice,
@@ -272,10 +350,12 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
     const theme = passiveThemeClass(node);
     const tr = translateNode(game, node);
     const rawLines = parseRawStatLines(node.stats);
-    const displayName = !isKo || showOriginal ? node.name || `Node #${node.id}` : tr.name.text;
-    const displayStats = !isKo || showOriginal
+    const useKoText = isKo && !showOriginal;
+    const displayName = !useKoText ? node.name || `Node #${node.id}` : tr.name.text;
+    const displayStats = !useKoText
       ? rawLines.map((l) => ({ ...l, original: l.text, origin: "en" as const }))
       : tr.stats;
+    const specialBadges = getPassiveSpecialBadges(node, isKo, showOriginal, tr.ascendancy?.text);
 
     const { mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
       isKo && !showOriginal,
@@ -308,6 +388,15 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
             <div className="poe-tt-subtitle">
               {passiveTypeLabel(node, isKo, showOriginal, tr.ascendancy?.text)}
             </div>
+            {specialBadges.length > 0 && (
+              <div className="poe-tt-badge-row">
+                {specialBadges.map((b) => (
+                  <span key={b.kind} className={`poe-tt-badge badge-${b.tone}`}>
+                    {b.label}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
           <span className="poe-tt-cap poe-tt-cap-r" aria-hidden="true" />
         </div>
@@ -334,6 +423,59 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
           ) : (
             <div className="poe-tt-reminder">
               {isKo && !showOriginal ? "직접 스탯 없음" : "No direct stat modifiers"}
+            </div>
+          )}
+
+          {/* 불길한 주얼 소켓 및 조건부 히든 해금 조건·대상 안내 */}
+          {node.sinister && (
+            <div className="poe-tt-reminder">
+              {useKoText
+                ? "반경 주얼 효과가 적용되지 않는 독립 소켓입니다."
+                : "Detached socket: jewel radius effects do not apply."}
+            </div>
+          )}
+
+          {unlockPrereqs && unlockPrereqs.length > 0 && (
+            <div className="poe-tt-hidden-box">
+              <div className="poe-tt-hidden-title">
+                {useKoText ? "해금 조건" : "Unlock Requirements"}
+              </div>
+              <div className="poe-tt-hidden-list">
+                {unlockPrereqs.map((req) => {
+                  const reqName = useKoText
+                    ? translateNode(game, req.node).name.text
+                    : req.node.name || `Node #${req.node.id}`;
+                  return (
+                    <span
+                      key={req.node.id}
+                      className={`poe-tt-hidden-req ${req.allocated ? "is-met" : "is-missing"}`}
+                    >
+                      {req.allocated ? "✓" : "○"} {reqName}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {unlocksHiddenNodes && unlocksHiddenNodes.length > 0 && (
+            <div className="poe-tt-hidden-box">
+              <div className="poe-tt-hidden-title">
+                {useKoText ? "히든 해금 선행" : "Unlocks Hidden Passives"}
+              </div>
+              <div className="poe-tt-hidden-summary">
+                {unlocksHiddenNodes.length > 5
+                  ? useKoText
+                    ? `오라클 히든 노드 ${unlocksHiddenNodes.length}개 해금`
+                    : `Reveals ${unlocksHiddenNodes.length} hidden Oracle passives`
+                  : unlocksHiddenNodes
+                      .map((hn) =>
+                        useKoText
+                          ? translateNode(game, hn).name.text
+                          : hn.name || `Node #${hn.id}`,
+                      )
+                      .join(", ")}
+              </div>
             </div>
           )}
 

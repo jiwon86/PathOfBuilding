@@ -15,14 +15,22 @@ import {
 import { api, isServerBusyError } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
+import { indexPassiveNodes, matchPassiveNodes } from "./passiveTreeSearch";
+import { PresetControls } from "./PresetControls";
 import { formatHistoryAction } from "../sessionStorage";
 import { PoeRedoRuneIcon, PoeUndoRuneIcon } from "./PoeIcons";
 import { usePoeKeywords } from "./PoeKeywords";
-import { PoeItemTooltip, PoePassiveTooltip } from "./PoeTooltip";
+import {
+  getPassiveSpecialBadges,
+  PoeItemTooltip,
+  PoePassiveTooltip,
+  type PassiveSpecialBadgeTone,
+} from "./PoeTooltip";
 import type {
   BuildPresetsState,
   GameId,
   NodeDeltaResponse,
+  PresetScope,
   SelectPresetRequest,
   SessionHistoryInfo,
   SinTreeOverlay,
@@ -52,8 +60,40 @@ const DELTA_BUSY_BASE_SEC = 10;
 const DELTA_BUSY_MAX_SEC = 60;
 // 「호버 수치 계산」 토글 저장 키 (기본 OFF, 명시적 "on"일 때만 서버 계산 요청)
 const HOVER_DELTA_STORAGE_KEY = "pob_ai_tree_hover_delta_v1";
-// PoB2 PassiveTreeView.lua: 미할당 The Unseen Path(Oracle)에 마우스를 올리면 그 노드로 열리는 히든 노드를 미리 보여 준다
+// PoB2 PassiveTreeView.lua: 미할당 The Unseen Path(Oracle) 호버 시 녹색 미리보기 구분용 ID
 const UNSEEN_PATH_NODE_ID = 5571;
+
+// 특수·히든 패시브 캔버스 라벨·링 공용 팔레트 (툴팁 배지 톤과 통일)
+const SPECIAL_CANVAS_COLORS: Record<
+  PassiveSpecialBadgeTone,
+  { fill: string; stroke: string; text: string }
+> = {
+  oracle: {
+    fill: "rgba(6, 78, 59, 0.90)",
+    stroke: "rgba(52, 211, 153, 0.78)",
+    text: "#a7f3d0",
+  },
+  conditional: {
+    fill: "rgba(46, 16, 101, 0.90)",
+    stroke: "rgba(167, 139, 250, 0.82)",
+    text: "#ddd6fe",
+  },
+  anoint: {
+    fill: "rgba(69, 26, 3, 0.90)",
+    stroke: "rgba(251, 191, 36, 0.78)",
+    text: "#fde68a",
+  },
+  sinister: {
+    fill: "rgba(76, 5, 25, 0.92)",
+    stroke: "rgba(251, 113, 133, 0.82)",
+    text: "#fecdd3",
+  },
+  free: {
+    fill: "rgba(12, 74, 110, 0.90)",
+    stroke: "rgba(56, 189, 248, 0.78)",
+    text: "#bae6fd",
+  },
+};
 
 type HoverTarget = { node: TreeLayoutNode; sx: number; sy: number; isCenterCopy?: boolean };
 
@@ -63,7 +103,6 @@ interface PrecomputedEdge {
   orbitX: number | null;
   orbitY: number | null;
   ascendancy: string | null;
-  unseenRevealed: boolean;
   minX: number;
   maxX: number;
   minY: number;
@@ -80,9 +119,6 @@ interface RenderableNode {
 const isSameHoverTarget = (a: HoverTarget, b: HoverTarget) =>
   a.node.id === b.node.id && Boolean(a.isCenterCopy) === Boolean(b.isCenterCopy);
 
-const revealedByUnseenPath = (n: TreeLayoutNode) =>
-  n.unlockConstraintNodes?.[0] === UNSEEN_PATH_NODE_ID;
-
 function loadHoverDeltaEnabled(): boolean {
   try {
     return window.localStorage.getItem(HOVER_DELTA_STORAGE_KEY) === "on";
@@ -93,6 +129,7 @@ function loadHoverDeltaEnabled(): boolean {
 }
 
 interface Props {
+  visible: boolean;
   sessionId?: string;
   deltaSignature?: string;
   layout: TreeLayout | null;
@@ -135,6 +172,7 @@ interface Props {
   onRedo?: () => void;
   presets?: BuildPresetsState;
   onSelectPreset?: (body: SelectPresetRequest) => void;
+  onOpenPresetManager?: (scope: PresetScope) => void;
   treeSyncStatus?: TreeSyncStatus;
   busy?: boolean;
 }
@@ -190,6 +228,7 @@ function ensureSheetImage(
   if (existing) {
     if (!existing.complete) {
       existing.addEventListener("load", onImageReady, { once: true });
+      if (onStaleError) existing.addEventListener("error", onStaleError, { once: true });
     }
     return existing;
   }
@@ -215,92 +254,40 @@ function ensureSheetImage(
   return img;
 }
 
-function getOrLoadAtlas(
-  game: GameId,
-  treeVersion: string,
-  onImageReady: () => void,
-  forceRefresh = false,
-  onRefreshed?: (atlas: LoadedAtlas) => void,
-): Promise<LoadedAtlas | null> {
+function getOrLoadAtlas(game: GameId, treeVersion: string, refresh = false): Promise<LoadedAtlas | null> {
   const key = `${game}:${treeVersion}`;
-  if (!forceRefresh) {
-    const existing = atlasPending.get(key);
-    if (existing) {
-      return existing.then((res) => {
-        if (res) {
-          for (const img of Object.values(res.images)) {
-            if (!img.complete) {
-              img.addEventListener("load", onImageReady, { once: true });
-            }
-          }
-        }
-        return res;
-      });
+  const pending = atlasPending.get(key);
+  if (pending) return pending;
+  const previous = atlasCache.get(key);
+  if (previous && !refresh) return Promise.resolve(previous);
+  const request = api.treeAssetsManifest(game, treeVersion, refresh).then((manifest) => {
+    const atlas: LoadedAtlas = {
+      game, treeVersion, manifest, images: {},
+      byUrl: new Map([...(previous?.byUrl ?? [])].filter(([, img]) => !img.complete || img.naturalWidth > 0)),
+      retriedStale: refresh,
+    };
+    atlasCache.set(key, atlas);
+    return atlas;
+  }, () => previous ?? null).finally(() => atlasPending.delete(key));
+  atlasPending.set(key, request);
+  return request;
+}
+
+// 공용 아이콘과 프레임만 선로드한다. 직업 초상화와 배경은 현재 캐릭터와 보이는 영역에서 결정한다.
+function preloadCommonSheets(atlas: LoadedAtlas, ready: () => void, stale: () => void) {
+  const keys = new Set<string>();
+  const collect = (bank: Record<string, Record<string, TreeSpriteRect | null | undefined>>) => {
+    for (const states of Object.values(bank)) {
+      for (const rect of Object.values(states)) if (rect?.sheet) keys.add(rect.sheet);
     }
+  };
+  collect(atlas.manifest.icons);
+  collect(atlas.manifest.frames);
+  for (const [name, rect] of Object.entries(atlas.manifest.backgrounds ?? {})) {
+    if (name.startsWith("PSGroupBackground") || name.startsWith("GroupBackground") ||
+      (atlas.game === "poe1" && (name === "Background2" || name === "Background1"))) keys.add(rect.sheet);
   }
-
-  const prev = atlasCache.get(key);
-  const req = api
-    .treeAssetsManifest(game, treeVersion)
-    .then((manifest) => {
-      // 동일 버전 토큰의 이미지 인스턴스는 그대로 재사용하고, 핫픽스로 바뀐 시트만 새 URL로 로드
-      const reuseByUrl = new Map(
-        [...(prev?.byUrl ?? [])].filter(([, img]) => !img.complete || img.naturalWidth > 0),
-      );
-      const loaded: LoadedAtlas = {
-        game,
-        treeVersion,
-        manifest,
-        images: {},
-        byUrl: reuseByUrl,
-        retriedStale: forceRefresh,
-      };
-      const handleStale = () => {
-        if (loaded.retriedStale) return;
-        loaded.retriedStale = true;
-        atlasCache.delete(key);
-        void getOrLoadAtlas(game, treeVersion, onImageReady, true).then((fresh) => {
-          if (fresh) onRefreshed?.(fresh);
-          onImageReady();
-        });
-      };
-      // 노드 아이콘·프레임 및 공용 그룹 배경 시트는 즉시 프리로드하고, 대용량 어센던시/중앙 초상화 시트는 뷰포트 진입 시 온디맨드 로드
-      const eagerSheets = new Set<string>();
-      for (const states of Object.values(manifest.icons)) {
-        for (const rect of Object.values(states)) {
-          if (rect?.sheet) eagerSheets.add(rect.sheet);
-        }
-      }
-      for (const states of Object.values(manifest.frames)) {
-        for (const rect of Object.values(states)) {
-          if (rect?.sheet) eagerSheets.add(rect.sheet);
-        }
-      }
-      for (const [bgName, rect] of Object.entries(manifest.backgrounds ?? {})) {
-        if (
-          rect?.sheet &&
-          (bgName.startsWith("PSGroupBackground") ||
-            bgName.startsWith("GroupBackground") ||
-            bgName === "Background2" ||
-            bgName === "Background1")
-        ) {
-          eagerSheets.add(rect.sheet);
-        }
-      }
-      for (const sheetKey of eagerSheets) {
-        ensureSheetImage(loaded, sheetKey, onImageReady, handleStale);
-      }
-      atlasCache.set(key, loaded);
-      atlasPending.delete(key);
-      return loaded;
-    })
-    .catch(() => {
-      atlasPending.delete(key);
-      return prev ?? null;
-    });
-
-  atlasPending.set(key, req);
-  return req;
+  for (const key of keys) ensureSheetImage(atlas, key, ready, stale);
 }
 
 function resolveNodeIcon(
@@ -506,6 +493,7 @@ function shouldUseTouchInspectSheet(pointerType: string): boolean {
 }
 
 export const PassiveTreeCanvas: React.FC<Props> = ({
+  visible,
   sessionId,
   deltaSignature = "",
   layout,
@@ -535,11 +523,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   onRedo,
   presets,
   onSelectPreset,
+  onOpenPresetManager,
   treeSyncStatus,
   busy = false,
 }) => {
   const { isKo, t } = useI18n();
-  const { translateClass, translateItemName, translateNode } = useGameI18n();
+  const { packs, translateClass, translateItemName, translateNode } = useGameI18n();
   const { hasOpenPopups, hasOpenPopupsRef } = usePoeKeywords();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -588,6 +577,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [atlas, setAtlas] = useState<LoadedAtlas | null>(null);
+  const refreshAtlasRef = useRef<() => void>(() => {});
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const browsingTreeRef = useRef(false);
   const [hovered, setHovered] = useState<HoverTarget | null>(null);
   const hoveredRef = useRef<HoverTarget | null>(null);
   hoveredRef.current = hovered;
@@ -679,7 +672,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (!node.ascendancy || node.isAscendancyStart || node.type === "AscendClassStart") {
       return null;
     }
-    if (allocSet.has(node.id)) return null;
+    if (allocSet.has(node.id) || node.isFreeAllocate) return null;
     const isSecondary =
       Boolean(secondaryAscendancy) && node.ascendancy === secondaryAscendancy;
     const ascBg = layout?.ascendancies?.find((a) => a.name === selectedAscendancy);
@@ -693,37 +686,46 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const secUsed = treePoints?.secondaryAscendancyUsed ?? 0;
     const secAvail = treePoints?.secondaryAscendancyAvailable ?? 8;
 
-    // 동일 전직 서브그래프 내 최단 미할당 경로 길이(BFS)로 필요 전직 포인트 계산
-    let cost = 1;
+    // 동일 전직 서브그래프 내 최단 미할당 경로 0-1 BFS로 필요 전직 포인트 계산 (무료 할당 노드는 0pt)
+    let cost = node.isFreeAllocate ? 0 : 1;
     if (layout) {
       const dist = new Map<number, number>();
-      const queue: number[] = [];
+      const deque: number[] = [];
+      let head = 0;
       for (const n of layout.nodes) {
         if (n.ascendancy === node.ascendancy && allocSet.has(n.id)) {
           dist.set(n.id, 0);
-          queue.push(n.id);
+          deque.push(n.id);
         }
       }
-      let head = 0;
-      while (head < queue.length) {
-        const curId = queue[head++];
+      while (head < deque.length) {
+        const curId = deque[head++];
         const curDist = dist.get(curId) ?? 0;
         if (curId === node.id) {
-          cost = Math.max(1, curDist);
+          cost = curDist;
           break;
         }
         const curNode = nodeMap.get(curId);
         if (!curNode) continue;
         for (const nbId of curNode.linked) {
-          if (dist.has(nbId)) continue;
           const nb = nodeMap.get(nbId);
           if (!nb || nb.ascendancy !== node.ascendancy) continue;
-          dist.set(nbId, curDist + (allocSet.has(nbId) ? 0 : 1));
-          queue.push(nbId);
+          const stepCost = allocSet.has(nbId) || nb.isFreeAllocate ? 0 : 1;
+          const nextDist = curDist + stepCost;
+          const prevDist = dist.get(nbId);
+          if (prevDist === undefined || nextDist < prevDist) {
+            dist.set(nbId, nextDist);
+            if (stepCost === 0 && head > 0) {
+              deque[--head] = nbId;
+            } else {
+              deque.push(nbId);
+            }
+          }
         }
       }
     }
 
+    if (cost === 0) return { exceeded: false, cost: 0, used: ascUsed, avail: ascAvail };
     if (isSecondary && secUsed + cost > secAvail) {
       return { exceeded: true, cost, used: secUsed, avail: secAvail };
     }
@@ -768,11 +770,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const syncCanvasSize = (): { width: number; height: number; dpr: number } | null => {
     const canvas = canvasRef.current;
     const wrap = wrapRef.current;
-    if (!canvas || !wrap) return null;
+    if (!visibleRef.current || !canvas || !wrap) return null;
     const width = wrap.clientWidth;
     const height = wrap.clientHeight;
     if (width <= 0 || height <= 0) return null;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const physW = Math.max(1, Math.floor(width * dpr));
     const physH = Math.max(1, Math.floor(height * dpr));
     const cur = canvasSizeRef.current;
@@ -795,7 +797,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
   // 패닝·휠·이미지 로드 시 프레임당 최대 1회 rAF 드로우로 병합 (React 상태 갱신 없음)
   const scheduleCanvasDraw = (interacting = false) => {
+    if (!visibleRef.current) return;
     if (interacting) {
+      browsingTreeRef.current = true;
       isInteractingRef.current = true;
       if (settleTimerRef.current !== null) {
         window.clearTimeout(settleTimerRef.current);
@@ -809,7 +813,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (rafIdRef.current !== null) return;
     rafIdRef.current = window.requestAnimationFrame(() => {
       rafIdRef.current = null;
-      drawCanvasRef.current();
+      if (visibleRef.current) drawCanvasRef.current();
     });
   };
 
@@ -892,27 +896,56 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return s;
   }, [allocSet, diffVariant, sinOverlay]);
 
+  // PoE2 조건부 히든 노드 역인덱스: 선행 노드 ID -> 해당 선행 노드에 의존하는 히든 노드 목록
+  const constrainedNodes = useMemo(() => layout?.nodes.filter((n) => n.unlockConstraintNodes?.length) ?? [], [layout]);
+  const unlockDependentsByReq = useMemo(() => {
+    const map = new Map<number, TreeLayoutNode[]>();
+    for (const n of constrainedNodes) {
+      for (const reqId of n.unlockConstraintNodes!) {
+        let list = map.get(reqId);
+        if (!list) {
+          list = [];
+          map.set(reqId, list);
+        }
+        list.push(n);
+      }
+    }
+    return map;
+  }, [constrainedNodes]);
+
   // PoE2 조건부 히든 노드(PoB2 PassiveTreeView.lua checkUnlockConstraints): 요구 노드가 모두 할당돼야
   // 보이고 고를 수 있다. 숨은 노드는 그리기·연결선·히트테스트·검색에서 모두 빠진다.
-  // 미할당 The Unseen Path에 마우스를 올리면 그 노드로 열리는 Oracle 노드를 미리 보여 준다.
+  // 미할당 선행 노드(Oracle The Unseen Path, The Hollowkeeper 선행 등)에 마우스를 올리면 해금될 히든 노드를 미리 보여 준다.
   // 추천 겹쳐보기가 요구 노드와 함께 추가하는 히든 노드는 그 추천 안에서 보인다.
-  const unseenPathPreview =
-    hovered?.node.id === UNSEEN_PATH_NODE_ID && !allocSet.has(UNSEEN_PATH_NODE_ID);
-  const lockedNodeIds = useMemo(() => {
-    const locked = new Set<number>();
-    if (!layout) return locked;
-    for (const n of layout.nodes) {
+  const previewUnlockedIds = useMemo(() => {
+    const out = new Set<number>();
+    if (!hovered || allocSet.has(hovered.node.id)) return out;
+    const deps = unlockDependentsByReq.get(hovered.node.id);
+    if (!deps?.length) return out;
+    for (const dep of deps) {
+      const reqs = dep.unlockConstraintNodes ?? [];
+      if (!reqs.every((id) => allocSet.has(id))) {
+        out.add(dep.id);
+      }
+    }
+    return out;
+  }, [hovered, allocSet, unlockDependentsByReq]);
+
+  const lockedKey = useMemo(() => {
+    const locked: number[] = [];
+    for (const n of constrainedNodes) {
       const required = n.unlockConstraintNodes;
       if (!required?.length) continue;
-      if (unseenPathPreview && revealedByUnseenPath(n)) continue;
+      if (previewUnlockedIds.has(n.id)) continue;
       if (required.every((id) => allocSet.has(id))) continue;
       if (addedSet.has(n.id) && required.every((id) => allocSet.has(id) || addedSet.has(id))) {
         continue;
       }
-      locked.add(n.id);
+      locked.push(n.id);
     }
-    return locked;
-  }, [layout, allocSet, addedSet, unseenPathPreview]);
+    return locked.join(",");
+  }, [constrainedNodes, allocSet, addedSet, previewUnlockedIds]);
+  const lockedNodeIds = useMemo(() => new Set(lockedKey ? lockedKey.split(",").map(Number) : []), [lockedKey]);
 
   // 보고 있던 노드가 요구 노드 해제·실행 취소로 다시 숨으면 툴팁도 닫는다
   useEffect(() => {
@@ -970,7 +1003,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const node = hovered?.node;
     setDeltaBusyNotice(false);
     if (
-      !hoverDeltaEnabled ||
+      !visible || !hoverDeltaEnabled ||
       treeSyncPending ||
       !node ||
       !sessionId ||
@@ -1075,6 +1108,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     allocSet,
     selectedAscendancy,
     secondaryAscendancy,
+    visible,
     hoverDeltaEnabled,
     treeSyncPending,
     deltaPaused,
@@ -1140,7 +1174,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         if (allocSet.has(nb)) continue;
         const nbNode = nodeMap.get(nb);
         if (isPoe2Ws && nbNode && isWeaponSetForbidden(nbNode)) continue;
-        if (nbNode?.ascendancy) {
+        if (nbNode?.ascendancy && !nbNode.isFreeAllocate) {
           if (ascUsed >= ascAvail) continue;
           if (secondaryAscendancy && nbNode.ascendancy === secondaryAscendancy && secUsed >= secAvail) {
             continue;
@@ -1152,37 +1186,24 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return s;
   }, [layout, allocSet, allocMode, weaponSets, nodeMap, treePoints, secondaryAscendancy]);
 
-  const matchedSet = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q || !layout) return new Set<number>();
-    const hits = new Set<number>();
-    for (const n of layout.nodes) {
-      // 네이티브 PoB(PassiveTreeView.lua)와 동일하게 장식용 OnlyImage 및 ClassStart는 검색 제외
-      if (n.type === "OnlyImage" || n.type === "ClassStart") continue;
-      if (layout.game === "poe2" && n.type === "Mastery") continue;
-      // 아직 열리지 않은 조건부 히든 노드도 검색 제외 (PoB2 DoesNodeMatchSearchParams)
-      if (lockedNodeIds.has(n.id)) continue;
-      if (
-        n.name.toLowerCase().includes(q) ||
-        n.stats.some((s) => s.toLowerCase().includes(q)) ||
-        Boolean(n.unlockConstraintAscendancy?.toLowerCase().includes(q))
-      ) {
-        hits.add(n.id);
-        continue;
-      }
-      // KOR 모드에서는 공식 한국어 노드명·스탯으로도 동시 검색 지원
-      if (isKo) {
-        const tr = translateNode(layout.game, n);
-        if (
-          tr.name.text.toLowerCase().includes(q) ||
-          tr.stats.some((s) => s.text.toLowerCase().includes(q))
-        ) {
-          hits.add(n.id);
-        }
-      }
+  // 사전/직업별 노드 텍스트는 유휴 시 한 번만 만들고 검색어·할당 상태는 색인을 그대로 재사용한다.
+  const getSearchIndex = useMemo(() => {
+    let index: ReturnType<typeof indexPassiveNodes> | undefined;
+    return () => index ??= layout ? indexPassiveNodes(layout, isKo, translateNode) : [];
+  }, [layout, isKo, translateNode]);
+  const currentPack = layout && packs[layout.game];
+  useEffect(() => {
+    if (!visible || !layout || (isKo && !currentPack)) return;
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(getSearchIndex);
+      return () => window.cancelIdleCallback(id);
     }
-    return hits;
-  }, [layout, search, isKo, translateNode, lockedNodeIds]);
+    const id = window.setTimeout(getSearchIndex, 0);
+    return () => window.clearTimeout(id);
+  }, [getSearchIndex, visible, layout, isKo, currentPack]);
+  const matchedSet = useMemo(() => search.trim()
+    ? matchPassiveNodes(getSearchIndex(), search, lockedNodeIds) : new Set<number>(),
+    [getSearchIndex, search, lockedNodeIds]);
 
   // 레이아웃·히든 노드 집합별 사전 인덱싱: 프레임마다 5,400+ 노드를 전수 순회·Map 조회하지 않는다
   const effectNodes = useMemo(() => {
@@ -1224,7 +1245,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           orbitX: orbit ? orbit.orbitX + dx : null,
           orbitY: orbit ? orbit.orbitY + dy : null,
           ascendancy: n.ascendancy ?? null,
-          unseenRevealed: revealedByUnseenPath(n) || revealedByUnseenPath(other),
           minX: Math.min(n.x, other.x),
           maxX: Math.max(n.x, other.x),
           minY: Math.min(n.y, other.y),
@@ -1255,6 +1275,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     [centerAscProjection, lockedNodeIds],
   );
 
+  const classPortraitAssets = useMemo(() => {
+    const portrait = selectedClass ? layout?.centerPortraits?.[selectedClass] : undefined;
+    return new Set([portrait?.defaultAsset, ...Object.values(portrait?.ascendancyAssets ?? {})]);
+  }, [layout?.centerPortraits, selectedClass]);
   const hasClassStartFrame = Boolean(atlas?.manifest?.frames.ClassStart);
   const buildRenderableNodes = (nodesList: TreeLayoutNode[], game: GameId): RenderableNode[] => {
     const out: RenderableNode[] = [];
@@ -1298,23 +1322,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       return;
     }
     let alive = true;
-    const bump = () => {
-      if (alive) scheduleCanvasDraw(false);
-    };
-    const showAtlas = (loaded: LoadedAtlas | null) => {
+    let installed: LoadedAtlas | null = null;
+    const bump = () => { if (alive) stableRedrawRef.current(); };
+    const show = (next: LoadedAtlas | null) => {
       if (!alive) return;
-      setAtlas(loaded);
+      installed = next;
+      setAtlas(next);
+      if (next) preloadCommonSheets(next, bump, reload);
       bump();
     };
-    const refresh = () => {
-      void getOrLoadAtlas(game, treeVersion, bump, false, showAtlas).then(showAtlas);
+    const reload = () => {
+      if (!alive || !installed || installed.retriedStale) return;
+      installed.retriedStale = true;
+      void getOrLoadAtlas(game, treeVersion, true).then(show);
     };
-    refresh();
-    window.addEventListener("focus", refresh);
-    return () => {
-      alive = false;
-      window.removeEventListener("focus", refresh);
-    };
+    refreshAtlasRef.current = reload;
+    void getOrLoadAtlas(game, treeVersion).then(show);
+    return () => { alive = false; refreshAtlasRef.current = () => {}; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout?.game, layout?.treeVersion]);
 
@@ -1345,9 +1369,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     scheduleCanvasDraw(false);
   };
 
+  const fittedTreeRef = useRef("");
   // 레이아웃 최초 로드 시 할당된 노드(또는 시작점/중앙 주변)로 자동 맞춤
   useEffect(() => {
-    if (!layout || layout.nodes.length === 0) return;
+    if (!visible || !layout?.nodes.length) return;
+    const key = `${layout.game}:${layout.treeVersion}`;
+    if (key === fittedTreeRef.current) return;
+    fittedTreeRef.current = key;
+    browsingTreeRef.current = false;
     const allocatedNodes = layout.nodes
       .filter((n) => allocSet.has(n.id))
       .map((n) => centerAscProjection?.byId.get(n.id) ?? n);
@@ -1361,7 +1390,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     );
     fitNodes(nearCenter.length >= 10 ? nearCenter : layout.nodes.slice(0, 600));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layout?.game, layout?.treeVersion]);
+  }, [layout?.game, layout?.treeVersion, visible]);
 
   // 추천안 변경 노드 포커스 요청 시 (+추가 / -회수 노드 영역으로 부드럽게 맞춤)
   useEffect(() => {
@@ -1401,7 +1430,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   // 캔버스 리사이즈·DPR 변경 시에만 backing store 크기 재동기화
   useEffect(() => {
     const wrap = wrapRef.current;
-    if (!wrap) return;
+    if (!visible || !wrap) return;
     const onResize = () => {
       syncCanvasSize();
       scheduleCanvasDraw(false);
@@ -1414,12 +1443,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       window.removeEventListener("resize", onResize);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [visible]);
 
   // React 18 passive wheel 경고 방지를 위해 네이티브 non-passive wheel 리스너 등록
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!visible || !canvas) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       // 확대·축소하는 동안 커서 아래를 지나가는 노드마다 툴팁이 뜨지 않게 호버를 닫고 잠시 쉰다
@@ -1435,12 +1464,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layout]);
+  }, [layout, visible]);
 
   // 메인 캔버스 명령형 드로우 함수 (드래그·휠·핀치 시 React 재렌더링 없이 rAF에서 직접 호출)
   const drawCanvas = () => {
     const canvas = canvasRef.current;
-    if (!canvas || !layout) return;
+    if (!visibleRef.current || !canvas || !layout) return;
 
     let size = canvasSizeRef.current;
     if (size.canvas !== canvas || size.width <= 0 || size.height <= 0) {
@@ -1466,17 +1495,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const manifest = atlas?.manifest ?? null;
     const images = atlas?.images ?? {};
     const triggerRedraw = stableRedrawRef.current;
-    const triggerStaleReload = () => {
-      if (!atlas || atlas.retriedStale) return;
-      atlas.retriedStale = true;
-      atlasCache.delete(`${atlas.game}:${atlas.treeVersion}`);
-      void getOrLoadAtlas(atlas.game, atlas.treeVersion, triggerRedraw, true).then((fresh) => {
-        if (fresh) {
-          setAtlas(fresh);
-          scheduleCanvasDraw(false);
-        }
-      });
-    };
+    const triggerStaleReload = refreshAtlasRef.current;
+    if (atlas && selectedClass) {
+      const portrait = layout.centerPortraits?.[selectedClass];
+      const key = (selectedAscendancy && portrait?.ascendancyAssets?.[selectedAscendancy]) || portrait?.defaultAsset;
+      const back = layout.classBackdrops?.[selectedClass];
+      const spr = key ? manifest?.ascendancies?.[key] : back ? manifest?.backgrounds?.[back.asset] : undefined;
+      if (spr && !images[spr.sheet]) ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
+    }
 
     // 0.0) 네이티브 트리 바탕 배경 (PoE2: #080c11 옵시디언 / PoE1: Background2·1 타일 텍스처)
     ctx.fillStyle = "#080c11";
@@ -1661,6 +1687,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           continue;
         }
 
+        // 다른 직업의 초상화는 사용자가 트리를 탐색해 그 영역을 보거나 전직을 살펴볼 때 불러온다.
+        if (layout.game === "poe2" && selectedClass && bg.className !== selectedClass && !classPortraitAssets.has(bg.asset) &&
+          !browsingTreeRef.current && hovered?.node.ascendancy !== bg.name &&
+          bg.name !== selectedAscendancy && bg.name !== secondaryAscendancy) continue;
         const spr = manifest.ascendancies[bg.asset];
         if (!spr || spr.w <= 0 || spr.h <= 0) continue;
         const img = ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
@@ -1865,7 +1895,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           continue;
         }
 
-        if (unseenPathPreview && e.unseenRevealed) {
+        if (previewUnlockedIds.has(aId) || previewUnlockedIds.has(bId)) {
           bucketUnseen.push(e);
         } else if (
           e.ascendancy &&
@@ -1883,7 +1913,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       strokeEdgeBucket(bucketInactiveAsc, "rgba(110, 128, 165, 0.16)", Math.max(0.8, cam.zoom * 11));
       strokeEdgeBucket(bucketNormal, "rgba(110, 128, 165, 0.28)", Math.max(0.9, cam.zoom * 12));
       strokeEdgeBucket(bucketAsc, "rgba(175, 162, 134, 0.42)", Math.max(0.9, cam.zoom * 14));
-      strokeEdgeBucket(bucketUnseen, "rgba(134, 239, 172, 0.5)", Math.max(1.1, cam.zoom * 14));
+      strokeEdgeBucket(
+        bucketUnseen,
+        hovered?.node.id === UNSEEN_PATH_NODE_ID
+          ? "rgba(134, 239, 172, 0.5)"
+          : "rgba(167, 139, 250, 0.58)",
+        Math.max(1.1, cam.zoom * 14),
+      );
       strokeEdgeBucket(bucketGoldAlloc, "#e5b869", Math.max(1.8, cam.zoom * 26));
 
       for (let i = 0; i < specialEdges.length; i++) {
@@ -2076,14 +2112,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.stroke();
         }
 
-        // The Unseen Path 호버 미리보기: 그 노드를 찍으면 열리는 Oracle 히든 노드를 옅은 녹색 오라로 표시
-        if (unseenPathPreview && !isAlloc && revealedByUnseenPath(n)) {
+        // 선행 노드 호버 미리보기: 미할당 선행 노드를 올렸을 때 해금될 히든 노드를 강조
+        if (!isAlloc && previewUnlockedIds.has(n.id)) {
+          const isOracle = Boolean(n.unlockConstraintAscendancy);
           ctx.save();
           ctx.beginPath();
           ctx.arc(sx, sy, r * frameMult + 3, 0, Math.PI * 2);
-          ctx.fillStyle = "rgba(74, 222, 128, 0.16)";
+          ctx.fillStyle = isOracle ? "rgba(74, 222, 128, 0.16)" : "rgba(139, 92, 246, 0.2)";
           ctx.fill();
-          ctx.strokeStyle = "rgba(134, 239, 172, 0.75)";
+          ctx.strokeStyle = isOracle ? "rgba(134, 239, 172, 0.75)" : "rgba(196, 181, 253, 0.85)";
           ctx.lineWidth = Math.max(1.4, r * 0.14);
           ctx.stroke();
           ctx.restore();
@@ -2348,6 +2385,73 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.restore();
         }
 
+        // PoE2 특수·히든 노드 구분 링 + 확대 시 유형별 소형 라벨 (불길한 소켓/히든 성유/조건부 히든/오라클/무료)
+        if (!isAdded && !isRefunded) {
+          if (n.sinister && !isActive && !socketSlot?.active) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r * frameMult + 2.5, 0, Math.PI * 2);
+            ctx.strokeStyle = "rgba(251, 113, 133, 0.76)";
+            ctx.lineWidth = Math.max(1.3, r * 0.14);
+            ctx.setLineDash([3, 2]);
+            ctx.stroke();
+            ctx.restore();
+          } else if (n.isAnointOnly && !isActive) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r * frameMult + 2.5, 0, Math.PI * 2);
+            ctx.strokeStyle = "rgba(251, 191, 36, 0.76)";
+            ctx.lineWidth = Math.max(1.3, r * 0.14);
+            ctx.setLineDash([3, 2]);
+            ctx.stroke();
+            ctx.restore();
+          } else if (
+            n.unlockConstraintNodes?.length &&
+            !n.unlockConstraintAscendancy &&
+            !previewUnlockedIds.has(n.id) &&
+            !isAlloc
+          ) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r * frameMult + 2, 0, Math.PI * 2);
+            ctx.strokeStyle = "rgba(167, 139, 250, 0.7)";
+            ctx.lineWidth = Math.max(1.2, r * 0.12);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+
+        if (r >= 10 && n.type !== "ClassStart" && n.type !== "AscendClassStart") {
+          const specialBadges = getPassiveSpecialBadges(n, isKo, false);
+          const showCanvasPill =
+            specialBadges.length > 0 &&
+            (!n.unlockConstraintAscendancy || n.type !== "Normal" || previewUnlockedIds.has(n.id));
+          if (showCanvasPill) {
+            const tone = specialBadges[0].tone;
+            const pal = SPECIAL_CANVAS_COLORS[tone];
+            const pillText = specialBadges.map((b) => b.shortLabel).join(" · ");
+            ctx.save();
+            ctx.font = "600 9.5px Pretendard, system-ui, sans-serif";
+            const tw = ctx.measureText(pillText).width;
+            const bw = tw + 10;
+            const bh = 14;
+            const bx = sx - bw / 2;
+            const by = sy + r * frameMult + 4;
+            ctx.fillStyle = pal.fill;
+            ctx.strokeStyle = pal.stroke;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(bx, by, bw, bh, 6);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = pal.text;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(pillText, sx, by + bh / 2 + 0.5);
+            ctx.restore();
+          }
+        }
+
         // 호버 하이라이트
         if (isHov) {
           ctx.beginPath();
@@ -2379,10 +2483,17 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       window.cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
     }
+    if (!visible) {
+      if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+      isInteractingRef.current = false;
+      return;
+    }
     syncCanvasSize();
     drawCanvasRef.current();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    visible,
     layout,
     nodeMap,
     centerAscProjection,
@@ -2408,7 +2519,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     hoveredDelta,
     hovered,
     lockedNodeIds,
-    unseenPathPreview,
+    previewUnlockedIds,
     atlas,
     selectedClass,
     selectedAscendancy,
@@ -2507,6 +2618,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       setHovered(next);
     }, HOVER_DWELL_MS);
   };
+
+  useEffect(() => {
+    if (visible) return;
+    clearHideTimer();
+    cancelPendingHover();
+    setHovered(null);
+    setMobilePinned(false);
+    setAttrPicker(null);
+  }, [visible]);
 
   // 언마운트 시 rAF·정지 보정·툴팁 지연 타이머 정리
   useEffect(() => {
@@ -3111,34 +3231,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               </div>
             )}
 
-            {/* 다중 패시브 트리 스펙(액트별 레벨링 등) 전환 드롭다운 */}
-            {presets && presets.treeSpecs.length > 1 && onSelectPreset && (
-              <label
-                className="preset-select-chip is-tree"
-                title={t("패시브 트리 스펙(프리셋) 전환", "Switch Passive Tree Spec")}
-              >
-                <span className="preset-select-label">{t("트리", "Tree")}</span>
-                <select
-                  className="select-field preset-select-control"
-                  value={presets.activeTreeSpecId ?? presets.treeSpecs[0]?.id ?? 1}
-                  disabled={busy}
-                  aria-label={t("패시브 트리 스펙 선택", "Select Passive Tree Spec")}
-                  onChange={(e) => {
-                    const nextId = Number(e.target.value);
-                    if (Number.isFinite(nextId) && nextId >= 1 && nextId !== presets.activeTreeSpecId) {
-                      onSelectPreset({ treeSpecId: nextId });
-                    }
-                  }}
-                >
-                  {presets.treeSpecs.map((spec) => (
-                    <option key={spec.id} value={spec.id}>
-                      {spec.title}
-                      {typeof spec.nodeCount === "number" ? ` (${spec.nodeCount}pt)` : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            <PresetControls scope="tree" presets={presets} busy={Boolean(busy)}
+              onSelect={onSelectPreset} onManage={onOpenPresetManager} />
 
             {/* PoE2 무기 세트 I / II 패시브 할당 모드 & 계산 적용 세트 토글 */}
             {layout?.game === "poe2" &&
@@ -3338,7 +3432,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               type="button"
               className="hud-chip"
               title={t("전체 패시브 트리 보기", "Fit entire passive tree")}
-              onClick={() => layout && fitNodes(layout.nodes)}
+              onClick={() => { browsingTreeRef.current = true; if (layout) fitNodes(layout.nodes); }}
             >
               <Maximize2 size={12} /> {t("전체", "All")}
             </button>
@@ -3539,6 +3633,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             : hovNode;
           const grantedSources = grantedNodeSources.get(hovNode.id);
           const hovWs = allocSet.has(hovNode.id) ? getNodeWeaponSet(hovNode.id) : 0;
+          const hovPrereqs = (hovNode.unlockConstraintNodes ?? [])
+            .map((id) => nodeMap.get(id))
+            .filter((req): req is TreeLayoutNode => Boolean(req))
+            .map((req) => ({ node: req, allocated: allocSet.has(req.id) }));
+          const hovUnlocks = unlockDependentsByReq.get(hovNode.id);
           const wsPrefix =
             hovWs === 1
               ? t("[무기 세트 I] ", "[Weapon Set I] ")
@@ -3550,6 +3649,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ref={tooltipRef}
               game={layout.game}
               node={hovEff}
+              unlockPrereqs={hovPrereqs}
+              unlocksHiddenNodes={hovUnlocks}
               nodeDelta={hoveredDelta}
               deltaLoading={deltaLoading}
               deltaNotice={deltaNotice}
@@ -3751,6 +3852,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           const pinEff = isAlloc ? resolveEffectiveNode(pinNode) : pinNode;
           const grantedSources = grantedNodeSources.get(pinNode.id);
           const pinWs = isAlloc ? getNodeWeaponSet(pinNode.id) : 0;
+          const pinPrereqs = (pinNode.unlockConstraintNodes ?? [])
+            .map((id) => nodeMap.get(id))
+            .filter((req): req is TreeLayoutNode => Boolean(req))
+            .map((req) => ({ node: req, allocated: allocSet.has(req.id) }));
+          const pinUnlocks = unlockDependentsByReq.get(pinNode.id);
           const nodeAsc = pinNode.ascendancy;
           const isOtherAsc =
             Boolean(nodeAsc) &&
@@ -3834,6 +3940,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   <PoePassiveTooltip
                     game={layout.game}
                     node={pinEff}
+                    unlockPrereqs={pinPrereqs}
+                    unlocksHiddenNodes={pinUnlocks}
                     nodeDelta={hoveredDelta}
                     deltaLoading={deltaLoading}
                     deltaNotice={deltaNotice}

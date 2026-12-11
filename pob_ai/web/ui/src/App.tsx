@@ -7,6 +7,7 @@ import {
   ChevronUp,
   Copy,
   Home,
+  Layers,
   Loader2,
   MoreHorizontal,
   PanelLeftClose,
@@ -20,6 +21,7 @@ import { ApiError, api, formatApiError } from "./api";
 import { BRAND_NAME, BRAND_STAGE } from "./brand";
 import { CalcsDiagnoseTab, ConfigTab, type ConfigUpdateRequest } from "./components/ConfigCalcsTab";
 import { FeedbackModal } from "./components/FeedbackModal";
+import { PresetControls } from "./components/PresetControls";
 import { HeroIndex } from "./components/HeroIndex";
 import { ImportPanel } from "./components/ImportModal";
 import { ItemsTab } from "./components/ItemsTab";
@@ -68,6 +70,8 @@ import type {
   RecommendJobSnapshot,
   RecommendRequestOptions,
   SelectPresetRequest,
+  ManagePresetRequest,
+  PresetScope,
   ServerCapacity,
   SinApplyPayload,
   SinTreeOverlay,
@@ -80,6 +84,8 @@ import type {
 const AdminDashboard = lazy(() =>
   import("./components/AdminDashboard").then((mod) => ({ default: mod.AdminDashboard })),
 );
+
+const PresetManagerModal = lazy(() => import("./components/PresetManagerModal"));
 
 function isAdminLocation(): boolean {
   if (typeof window === "undefined") return false;
@@ -181,6 +187,8 @@ const MainApp: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [recentErrors, setRecentErrors] = useState<string[]>([]);
+  const [presetManagerScope, setPresetManagerScope] = useState<PresetScope | null>(null);
+  const presetRequestPending = useRef(false);
   const [feedbackModalKind, setFeedbackModalKind] = useState<FeedbackKind | null>(null);
   const [appToast, setAppToast] = useState<{ text: string; tone?: "info" | "ok" } | null>(null);
   const [recentBuilds, setRecentBuilds] = useState<RecentBuildEntry[]>(() => loadRecentBuilds());
@@ -192,7 +200,10 @@ const MainApp: React.FC = () => {
 
   // 게임별 정적 카탈로그 및 트리 레이아웃 캐시
   const [catalogues, setCatalogues] = useState<Partial<Record<GameId, GameCatalogue>>>({});
-  const [treeLayout, setTreeLayout] = useState<TreeLayout | null>(null);
+  const [loadedTree, setLoadedTree] = useState<{ key: string; layout: TreeLayout } | null>(null);
+  const [treeLoadError, setTreeLoadError] = useState<{ key: string; cause: unknown } | null>(null);
+  const [treeLoadAttempt, setTreeLoadAttempt] = useState(0);
+  const [visitedTreeSession, setVisitedTreeSession] = useState<string | null>(null);
 
   // 빌드 추천 작업 & 트리 Diff 오버레이 상태
   const [recJob, setRecJob] = useState<RecommendJobSnapshot | null>(null);
@@ -300,6 +311,11 @@ const MainApp: React.FC = () => {
     setCatalogues((prev) => ({ ...prev, [game]: cat }));
   }
 
+  const studioGame = state?.game;
+  useEffect(() => {
+    if (isKo && studioGame) void ensurePack(studioGame);
+  }, [isKo, studioGame, ensurePack]);
+
   // 세션이 열리면 해당 게임 카탈로그 및 PoE2 매커니즘 용어 사전을 자동 로드
   useEffect(() => {
     if (!state) return;
@@ -317,44 +333,48 @@ const MainApp: React.FC = () => {
   }, [activeTab, state?.sessionId, state?.game, closeKeywordPopups]);
 
   const studioSession = state?.sessionId;
-  const dynamicTree = state?.tree.hasDynamicNodes;
-  const activeTreeVersion = state?.summary.treeVersion ?? "";
-  const activeTreeSpecId = state?.presets?.activeTreeSpecId ?? 0;
+  const dynamicTree = state?.tree.hasDynamicNodes === true;
+  const activeTreeVersion = state?.summary.treeVersion;
   const activeClassName = state?.summary.className ?? "";
   const activeAscendancy = state?.summary.ascendClassName ?? "";
-  // 트리 변형 주얼(클러스터·타임리스·Voices 등) 장착/교체 또는 트리 스펙 전환 시 레이아웃 자동 재동기화
-  const jewelSignature = (state?.slots ?? [])
-    .filter((s) => s.kind === "jewel" && s.item)
-    .map((s) => `${s.name}:${s.item?.id ?? s.item?.name}:${s.active ? 1 : 0}`)
-    .join("|");
-  // 동적 트리(타임리스/클러스터 주얼 장착)일 때만 직업·전직 전환 시 서버 레이아웃 재조회
-  const dynamicIdentityKey = dynamicTree ? `${activeClassName}:${activeAscendancy}` : "";
+  const treeVisible = activeTab === "tree";
+  const treeStarted = Boolean(studioSession && (treeVisible || visitedTreeSession === studioSession));
   useEffect(() => {
-    if (!studioSession || activeTab !== "tree") return;
-    let alive = true;
-    const refreshLayout = () => {
-      void api
-        .treeLayout(studioSession, dynamicTree)
-        .then((layout) => {
-          if (alive) setTreeLayout(layout);
-        })
-        .catch(() => {});
+    if (treeVisible && studioSession) setVisitedTreeSession(studioSession);
+  }, [treeVisible, studioSession]);
+
+  // 정적 트리는 게임·버전 단위로 공유한다. 주얼 효과와 스펙이 반영된 레이아웃은 이 빌드에만 속한다.
+  const dynamicKey = useMemo(() => dynamicTree && state ? JSON.stringify([
+    state.presets?.activeTreeSpecId, activeClassName, activeAscendancy, state.summary.secondaryAscendClassName,
+    state.slots.filter((s) => s.kind === "jewel" && s.item).map((s) => [s.name, s.active, s.item]),
+    state.tree.allocatedIds.filter((id) => id >= 0x10000),
+  ]) : "", [dynamicTree, state?.presets?.activeTreeSpecId, activeClassName, activeAscendancy,
+    state?.summary.secondaryAscendClassName, state?.slots, state?.tree.allocatedIds]);
+  const layoutKey = JSON.stringify([studioSession, studioGame, activeTreeVersion, dynamicKey]);
+  const treeLayout = loadedTree?.key === layoutKey ? loadedTree.layout : null;
+  useEffect(() => {
+    if (!studioSession || !studioGame || !treeStarted) return;
+    let current = true;
+    const read = async () => {
+      if (dynamicTree) return api.treeLayout(studioSession, true);
+      try {
+        return await api.getStaticTreeLayout(studioGame, activeTreeVersion);
+      } catch (error) {
+        // 공개 아카이브에 없는 구버전 트리는 그 빌드를 연 PoB에서 읽는다.
+        if (!current || !(error instanceof ApiError && error.status === 404 && activeTreeVersion)) throw error;
+        return api.treeLayout(studioSession, false);
+      }
     };
-    refreshLayout();
-    window.addEventListener("focus", refreshLayout);
-    return () => {
-      alive = false;
-      window.removeEventListener("focus", refreshLayout);
-    };
-  }, [
-    activeTab,
-    studioSession,
-    dynamicTree,
-    activeTreeVersion,
-    activeTreeSpecId,
-    jewelSignature,
-    dynamicIdentityKey,
-  ]);
+    void read().then((layout) => {
+      if (current) {
+        setTreeLoadError(null);
+        setLoadedTree({ key: layoutKey, layout });
+      }
+    }, (cause) => {
+      if (current) setTreeLoadError({ key: layoutKey, cause });
+    });
+    return () => { current = false; };
+  }, [studioGame, studioSession, treeStarted, activeTreeVersion, dynamicTree, layoutKey, treeLoadAttempt]);
 
   // PoE2 직업·전직별 분기 시작/어센던시 노드(isSwitchable)를 현재 캐릭터 직업·전직 기준으로 즉시 치환 (PoB2 PassiveSpec.lua:1547 기준)
   const effectiveTreeLayout = useMemo<TreeLayout | null>(() => {
@@ -525,6 +545,7 @@ const MainApp: React.FC = () => {
     resetTreeSync();
     configReqSeqRef.current += 1;
     applyServerState(next);
+    setPresetManagerScope(null);
     setImportModalMode(null);
     setRecJob(null);
     setRecError(null);
@@ -841,7 +862,7 @@ const MainApp: React.FC = () => {
   undoRef.current = handleUndo;
   redoRef.current = handleRedo;
   useEffect(() => {
-    if (!state || importModalMode || exportModal || editingName || feedbackModalKind) return;
+    if (!state || importModalMode || exportModal || editingName || feedbackModalKind || presetManagerScope) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (isEditableEventTarget(e.target)) return;
@@ -860,7 +881,7 @@ const MainApp: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state, treeSyncStatus.pendingCount, importModalMode, exportModal, editingName, feedbackModalKind]);
+  }, [state, treeSyncStatus.pendingCount, importModalMode, exportModal, editingName, feedbackModalKind, presetManagerScope]);
 
   const handleCopyShareLink = async () => {
     if (!state || busy) return;
@@ -969,46 +990,76 @@ const MainApp: React.FC = () => {
     }
   };
 
-  // PoB 통합 로드아웃(Loadout) 및 탭별 스펙/세트 전환
-  const handleSelectPreset = async (body: SelectPresetRequest) => {
-    if (!state) return;
+  // 트리 변경을 먼저 저장한 뒤 서버가 확인한 최종 리비전에서 프리셋을 편집한다.
+  const runPresetChange = async (
+    request: (sid: string, revision?: number) => Promise<BuildState>,
+    message: (next: BuildState) => string,
+  ): Promise<boolean> => {
+    if (!state || busy || presetRequestPending.current) return false;
     const targetSid = state.sessionId;
+    presetRequestPending.current = true;
     configReqSeqRef.current += 1;
     setBusy(true);
     setBannerError(null);
+    setAppToast(null);
     try {
-      if (!(await flushPendingTreeOps())) return;
-      if (activeSessionIdRef.current !== targetSid) return;
-      const next = await api.selectPreset(targetSid, body);
-      if (activeSessionIdRef.current !== targetSid) return;
+      if (!(await flushPendingTreeOps())) return false;
+      const current = latestStateRef.current;
+      if (!current || current.sessionId !== targetSid) return false;
+      const next = await request(targetSid, current.history?.revision);
+      if (activeSessionIdRef.current !== targetSid) return false;
       setDiffVariant(null);
       setSinOverlay(null);
       setSinHighlight(null);
       applyServerState(next);
-      const nextPresets = next.presets;
-      const switchedLabel =
-        body.loadout
-          ? nextPresets?.activeLoadout || body.loadout
-          : body.treeSpecId !== undefined
-            ? nextPresets?.treeSpecs.find((s) => s.id === nextPresets.activeTreeSpecId)?.title
-            : body.skillSetId !== undefined
-              ? nextPresets?.skillSets.find((s) => s.id === nextPresets.activeSkillSetId)?.title
-              : body.itemSetId !== undefined
-                ? nextPresets?.itemSets.find((s) => s.id === nextPresets.activeItemSetId)?.title
-                : body.configSetId !== undefined
-                  ? nextPresets?.configSets.find((s) => s.id === nextPresets.activeConfigSetId)?.title
-                  : null;
-      if (switchedLabel) {
-        showToast(t(`프리셋 전환: ${switchedLabel}`, `Preset: ${switchedLabel}`), "ok");
-      }
+      showToast(message(next), "ok");
+      return true;
     } catch (err) {
-      if (activeSessionIdRef.current === targetSid) {
-        setBannerError(formatApiError(err, isKo));
+      if (activeSessionIdRef.current !== targetSid) return false;
+      let detail = formatApiError(err, isKo);
+      if (err instanceof ApiError && err.status === 409 && (err.code === "stale_revision" || err.code === "history_conflict")) {
+        // 충돌한 편집은 재시도하지 않고 최신 목록을 보여준다. 입력 중인 이름은 모달에 남긴다.
+        try {
+          const fresh = await api.getSession(targetSid);
+          if (activeSessionIdRef.current !== targetSid) return false;
+          applyServerState(fresh);
+          detail = t("다른 변경이 먼저 저장됐습니다. 최신 목록을 확인하고 다시 시도해 주세요.",
+            "Another change was saved first. Review the updated list and try again.");
+        } catch (refreshError) {
+          detail += " " + t("최신 목록을 불러오지 못했습니다.", "The list could not be refreshed.") + " " + formatApiError(refreshError, isKo);
+        }
       }
+      if (activeSessionIdRef.current === targetSid) setBannerError(detail);
+      return false;
     } finally {
+      presetRequestPending.current = false;
       setBusy(false);
     }
   };
+
+  const handleSelectPreset = (body: SelectPresetRequest) => runPresetChange(
+    (sid) => api.selectPreset(sid, body),
+    ({ presets }) => {
+      const label = body.loadout ? presets?.activeLoadout || body.loadout
+        : body.treeSpecId != null ? presets?.treeSpecs.find((s) => s.id === body.treeSpecId)?.title
+        : body.skillSetId != null ? presets?.skillSets.find((s) => s.id === body.skillSetId)?.title
+        : body.itemSetId != null ? presets?.itemSets.find((s) => s.id === body.itemSetId)?.title
+        : presets?.configSets.find((s) => s.id === body.configSetId)?.title;
+      return label ? t(`‘${label}’로 전환했습니다.`, `Switched to “${label}”.`) : t("전환했습니다.", "Selection updated.");
+    },
+  );
+
+  const handleManagePreset = (body: ManagePresetRequest) => runPresetChange(
+    (sid, expectedRevision) => api.managePreset(sid, { ...body, expectedRevision }),
+    () => {
+      switch (body.action) {
+        case "create": return t(`‘${body.name}’ 항목을 추가했습니다.`, `Added “${body.name}”.`);
+        case "duplicate": return t(`‘${body.name}’ 복사본을 추가했습니다.`, `Added a copy named “${body.name}”.`);
+        case "rename": return t(`‘${body.name}’ 이름으로 저장했습니다.`, `Saved the name “${body.name}”.`);
+        case "delete": return t("삭제했습니다.", "Entry deleted.");
+      }
+    },
+  );
 
   const handleChangeAllocMode = (mode: 0 | 1 | 2) => {
     setAllocMode(mode);
@@ -1071,6 +1122,13 @@ const MainApp: React.FC = () => {
     setMobileMenuOpen(false);
   };
 
+  const openPresetManager = (scope: PresetScope) => {
+    closeMobileSheets();
+    setBannerError(null);
+    setAppToast(null);
+    setPresetManagerScope(scope);
+  };
+
   const selectWorkspaceTab = (tab: TabId) => {
     if (tab !== "tree") {
       void flushPendingTreeOps();
@@ -1086,6 +1144,7 @@ const MainApp: React.FC = () => {
     syncBrowserUrlForSession(null);
     latestStateRef.current = null;
     setState(null);
+    setPresetManagerScope(null);
     setRecJob(null);
     setRecError(null);
     setDiffVariant(null);
@@ -1306,37 +1365,8 @@ const MainApp: React.FC = () => {
                 <Pencil size={11} className="topbar-name-pencil" />
               </button>
             )}
-            {/* 통합 PoB 프리셋(Loadout) 전환 드롭다운 — 다중 로드아웃 빌드에만 표시 */}
-            {state.presets && state.presets.loadouts.length > 1 && (
-              <label
-                className="preset-select-chip is-topbar topbar-preset-desktop"
-                title={t(
-                  "PoB 통합 프리셋(Loadout) — 트리·스킬·장비·전투 설정을 한 번에 전환합니다",
-                  "PoB Loadout — switch Tree, Skills, Gear & Config together",
-                )}
-              >
-                <span className="preset-select-label">{t("프리셋", "Loadout")}</span>
-                <select
-                  className="select-field preset-select-control"
-                  value={state.presets.activeLoadoutRaw ?? state.presets.activeLoadout ?? ""}
-                  disabled={busy}
-                  aria-label={t("빌드 통합 프리셋 선택", "Select Build Loadout")}
-                  onChange={(e) => {
-                    const nextVal = e.target.value;
-                    if (nextVal) void handleSelectPreset({ loadout: nextVal });
-                  }}
-                >
-                  {!state.presets.activeLoadout && (
-                    <option value="">{t("개별 조합", "Custom")}</option>
-                  )}
-                  {state.presets.loadouts.map((lo) => (
-                    <option key={lo.rawName} value={lo.rawName}>
-                      {lo.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            <PresetControls scope="loadout" placement="topbar" presets={state.presets} busy={busy}
+              onSelect={handleSelectPreset} onManage={openPresetManager} />
           </div>
 
           <nav className="topbar-nav" aria-label={t("워크스페이스 탭", "Workspace Tabs")}>
@@ -1598,31 +1628,10 @@ const MainApp: React.FC = () => {
         </button>
       )}
 
-      {/* 모바일 전용 통합 프리셋(Loadout) 전환 스트립 (<=860px, 다중 프리셋 빌드에만 표시) */}
-      {state && state.presets && state.presets.loadouts.length > 1 && (
+      {state?.presets && (
         <div className="mobile-preset-strip">
-          <label className="preset-select-chip">
-            <span className="preset-select-label">{t("프리셋", "Loadout")}</span>
-            <select
-              className="select-field preset-select-control"
-              value={state.presets.activeLoadoutRaw ?? state.presets.activeLoadout ?? ""}
-              disabled={busy}
-              aria-label={t("빌드 통합 프리셋 선택", "Select Build Loadout")}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                if (nextVal) void handleSelectPreset({ loadout: nextVal });
-              }}
-            >
-              {!state.presets.activeLoadout && (
-                <option value="">{t("사용자 조합 (개별 선택)", "Custom Mix")}</option>
-              )}
-              {state.presets.loadouts.map((lo) => (
-                <option key={lo.rawName} value={lo.rawName}>
-                  {lo.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <PresetControls scope="loadout" placement="strip" presets={state.presets} busy={busy}
+            onSelect={handleSelectPreset} onManage={openPresetManager} />
         </div>
       )}
 
@@ -2107,9 +2116,18 @@ const MainApp: React.FC = () => {
 
           {/* 우측 메인 콘텐츠 (패시브 트리는 100% 풀블리드) */}
           <main className="main-area">
-            <div className={`tab-body ${activeTab === "tree" ? "no-pad" : ""}`}>
-              {activeTab === "tree" && (
-                <TreeCompareStudio
+            {treeStarted && <div className="tab-body no-pad" hidden={!treeVisible}
+              style={treeVisible ? undefined : { display: "none" }}>
+              {treeLoadError?.key === layoutKey ? (
+                <div className="error-banner" role="alert">
+                  {formatApiError(treeLoadError.cause, isKo)}{" "}
+                  <button className="btn btn-sm" type="button" onClick={() => {
+                    setTreeLoadError(null);
+                    setTreeLoadAttempt((n) => n + 1);
+                  }}>{t("트리 다시 불러오기", "Retry loading tree")}</button>
+                </div>
+              ) : (
+                <TreeCompareStudio key={state.sessionId} visible={treeVisible}
                   state={effectiveState ?? state}
                   treeLayout={effectiveTreeLayout}
                   recJob={recJob}
@@ -2144,16 +2162,20 @@ const MainApp: React.FC = () => {
                   }
                   onUndo={() => void handleUndo()}
                   onRedo={() => void handleRedo()}
-                  onSelectPreset={(body) => void handleSelectPreset(body)}
+                  onSelectPreset={handleSelectPreset}
+                  onOpenPresetManager={openPresetManager}
                 />
               )}
+            </div>}
 
+            {!treeVisible && <div className="tab-body">
               {activeTab === "skills" && (
                 <SkillsTab
                   state={state}
                   catalogue={activeCatalogue}
                   busy={busy}
-                  onSelectPreset={(body) => void handleSelectPreset(body)}
+                  onSelectPreset={handleSelectPreset}
+                  onOpenPresetManager={openPresetManager}
                   onUpdateSkills={(groups, mainGroup) => {
                     const targetSid = state.sessionId;
                     configReqSeqRef.current += 1;
@@ -2215,7 +2237,8 @@ const MainApp: React.FC = () => {
                     applyServerState(next);
                   }}
                   onChangeWeaponSet={(ws) => void handleChangeCharacter({ activeWeaponSet: ws })}
-                  onSelectPreset={(body) => void handleSelectPreset(body)}
+                  onSelectPreset={handleSelectPreset}
+                  onOpenPresetManager={openPresetManager}
                   onError={setBannerError}
                 />
               )}
@@ -2226,12 +2249,13 @@ const MainApp: React.FC = () => {
                   catalogue={activeCatalogue}
                   busy={busy}
                   onUpdateConfig={handleUpdateConfig}
-                  onSelectPreset={(body) => void handleSelectPreset(body)}
+                  onSelectPreset={handleSelectPreset}
+                  onOpenPresetManager={openPresetManager}
                 />
               )}
 
               {activeTab === "calcs" && <CalcsDiagnoseTab state={state} />}
-            </div>
+            </div>}
           </main>
         </div>
       )}
@@ -2396,6 +2420,10 @@ const MainApp: React.FC = () => {
 
               {/* 공유 · 가져오기 · 내보내기 · 사전 · 버그 제보 */}
               <div className="mobile-menu-list">
+                {state.presets && <button type="button" className="mobile-menu-action" disabled={busy}
+                  aria-haspopup="dialog" onClick={() => openPresetManager("loadout")}>
+                  <Layers size={16} /><span>{t("프리셋 관리", "Manage loadouts")}</span>
+                </button>}
                 <button
                   type="button"
                   className="mobile-menu-action"
@@ -2498,6 +2526,14 @@ const MainApp: React.FC = () => {
           onLoaded={handleLoaded}
           onClose={() => setImportModalMode(null)}
         />
+      )}
+
+      {state?.presets && presetManagerScope && (
+        <Suspense fallback={null}>
+          <PresetManagerModal key={state.sessionId} presets={state.presets} scope={presetManagerScope} busy={busy}
+            error={bannerError} notice={appToast?.text} onScope={openPresetManager}
+            onManage={handleManagePreset} onSelect={handleSelectPreset} onClose={() => setPresetManagerScope(null)} />
+        </Suspense>
       )}
 
       {feedbackModalKind && (

@@ -325,3 +325,281 @@ def test_invalid_presets_and_stale_revisions_leave_snapshot_untouched(
         assert stale["code"] == "stale_revision"
         assert _request(client, "GET", path + "/export") == original
         assert _request(client, "GET", path)["history"] == initial["history"]
+
+
+@pytest.mark.parametrize("game", ["poe1", "poe2"])
+def test_manage_loadout_act_lifecycle_roundtrips_and_undo_redo(
+    game: GameId,
+    tmp_path: Path,
+) -> None:
+    """새 빌드에서 액트별 통합 프리셋 생성·복제·이름변경·삭제·실행취소·내보내기 왕복을 검증한다."""
+    with _client(tmp_path) as client:
+        created = _request(
+            client, "POST", _SESSIONS + "/new", {"game": game}, status=201
+        )
+        path = f"{_SESSIONS}/{created['sessionId']}"
+        chosen_class = "Witch" if game == "poe1" else "Duelist"
+        _request(client, "PATCH", path + "/character", {"className": chosen_class})
+        _request(
+            client,
+            "PUT",
+            path + "/skills",
+            {"groups": [{"gems": [{"name": "Spark", "level": 1}]}], "mainSocketGroup": 1},
+        )
+        _request(
+            client,
+            "POST",
+            path + "/items/equip",
+            {
+                "slot": "Ring 1",
+                "raw": "Rarity: Rare\nAct One Band\nIron Ring\nItem Level: 12\n--------\n+18 to maximum Life",
+            },
+        )
+        _request(
+            client,
+            "PUT",
+            path + "/config",
+            {"customMods": "+20 to maximum Life"},
+        )
+
+        # 1) 기본 Default 프리셋을 '액트 1'로 이름 변경
+        renamed = _request(
+            client,
+            "POST",
+            path + "/presets/manage",
+            {
+                "scope": "loadout",
+                "action": "rename",
+                "targetLoadout": "Default",
+                "name": "액트 1",
+            },
+        )
+        assert renamed["presets"]["activeLoadout"] == "액트 1"
+        assert [lo["name"] for lo in renamed["presets"]["loadouts"]] == ["액트 1"]
+
+        # 2) 현재 활성 상태를 그대로 복제해 '액트 2' 생성 (장비·스킬·설정 유실 없이 승계되어야 함)
+        act2 = _request(
+            client,
+            "POST",
+            path + "/presets/manage",
+            {
+                "scope": "loadout",
+                "action": "duplicate",
+                "name": "액트 2",
+            },
+        )
+        assert act2["presets"]["activeLoadout"] == "액트 2"
+        assert act2["summary"]["className"] == chosen_class
+        assert act2["skills"]["groups"][0]["gems"][0]["name"] == "Spark"
+        act2_ring = next(s for s in act2["slots"] if s["name"] == "Ring 1")
+        assert act2_ring["item"] is not None
+        assert act2_ring["item"]["baseName"] == "Iron Ring"
+        assert act2["config"]["customMods"] == "+20 to maximum Life"
+
+        # 3) 액트 2만 스킬·전투 설정 수정 후 액트 1과 독립 유지 확인
+        _request(
+            client,
+            "PUT",
+            path + "/skills",
+            {"groups": [{"gems": [{"name": "Arc", "level": 1}]}], "mainSocketGroup": 1},
+        )
+        _request(
+            client,
+            "PUT",
+            path + "/config",
+            {"customMods": "+60 to maximum Life"},
+        )
+        back_act1 = _request(
+            client, "PATCH", path + "/preset", {"loadout": "액트 1"}
+        )
+        assert back_act1["skills"]["groups"][0]["gems"][0]["name"] == "Spark"
+        assert back_act1["config"]["customMods"] == "+20 to maximum Life"
+
+        # 4) 빈 프리셋 '엔드게임' 생성(keepClass=True로 현재 직업 유지) + Undo/Redo 검증
+        endgame = _request(
+            client,
+            "POST",
+            path + "/presets/manage",
+            {
+                "scope": "loadout",
+                "action": "create",
+                "name": "엔드게임",
+                "keepClass": True,
+                "activate": True,
+            },
+        )
+        assert endgame["presets"]["activeLoadout"] == "엔드게임"
+        assert endgame["summary"]["className"] == chosen_class
+        assert endgame["summary"]["points"]["used"] == 0
+        assert endgame["skills"]["groups"] == []
+        endgame_ring = next(s for s in endgame["slots"] if s["name"] == "Ring 1")
+        assert endgame_ring.get("item") is None
+
+        undone = _request(client, "POST", path + "/undo")
+        assert undone["presets"]["activeLoadout"] == "액트 1"
+        redone = _request(client, "POST", path + "/redo")
+        assert redone["presets"]["activeLoadout"] == "엔드게임"
+
+        # 5) 중간 프리셋 '액트 2' 삭제 후 새 프리셋 '액트 3' 추가 (ID 충돌 없음 검증)
+        after_del = _request(
+            client,
+            "POST",
+            path + "/presets/manage",
+            {
+                "scope": "loadout",
+                "action": "delete",
+                "targetLoadout": "액트 2",
+            },
+        )
+        assert [lo["name"] for lo in after_del["presets"]["loadouts"]] == [
+            "액트 1",
+            "엔드게임",
+        ]
+        act3 = _request(
+            client,
+            "POST",
+            path + "/presets/manage",
+            {
+                "scope": "loadout",
+                "action": "duplicate",
+                "targetLoadout": "액트 1",
+                "name": "액트 3",
+            },
+        )
+        assert [lo["name"] for lo in act3["presets"]["loadouts"]] == [
+            "액트 1",
+            "엔드게임",
+            "액트 3",
+        ]
+        assert act3["presets"]["activeLoadout"] == "액트 3"
+        assert act3["skills"]["groups"][0]["gems"][0]["name"] == "Spark"
+
+        # 6) PoB 코드 내보내기 -> 재임포트 왕복 검증
+        exported = _request(client, "GET", path + "/export")
+        reopened = _request(
+            client,
+            "POST",
+            _SESSIONS + "/import",
+            {"code": exported["code"]},
+            status=201,
+        )
+        assert [lo["name"] for lo in reopened["presets"]["loadouts"]] == [
+            "액트 1",
+            "엔드게임",
+            "액트 3",
+        ]
+        assert reopened["presets"]["activeLoadout"] == "액트 3"
+
+
+def test_manage_individual_sets_and_validation_guards(tmp_path: Path) -> None:
+    """개별 탭(트리·스킬·장비·전투 설정) 세트 CRUD 및 입력 검증 오류 응답을 확인한다."""
+    with _client(tmp_path) as client:
+        created = _request(
+            client, "POST", _SESSIONS + "/new", {"game": "poe2"}, status=201
+        )
+        path = f"{_SESSIONS}/{created['sessionId']}"
+
+        # 마지막 1개 삭제 시도 -> 400
+        for scope, extra in (
+            ("loadout", {"targetLoadout": "Default"}),
+            ("tree", {"targetId": 1}),
+            ("skill", {"targetId": 1}),
+            ("item", {"targetId": 1}),
+            ("config", {"targetId": 1}),
+        ):
+            _request(
+                client,
+                "POST",
+                path + "/presets/manage",
+                {"scope": scope, "action": "delete", **extra},
+                status=400,
+            )
+
+        # 개별 4종 세트 생성 -> 이름 변경 -> 복제 -> 삭제
+        for scope, list_key, active_key in (
+            ("tree", "treeSpecs", "activeTreeSpecId"),
+            ("skill", "skillSets", "activeSkillSetId"),
+            ("item", "itemSets", "activeItemSetId"),
+            ("config", "configSets", "activeConfigSetId"),
+        ):
+            s1 = _request(
+                client,
+                "POST",
+                path + "/presets/manage",
+                {"scope": scope, "action": "create", "name": f"{scope}-boss"},
+            )
+            assert len(s1["presets"][list_key]) == 2
+            created_id = s1["presets"][active_key]
+
+            # 동일 이름 중복 생성 거부
+            _request(
+                client,
+                "POST",
+                path + "/presets/manage",
+                {"scope": scope, "action": "create", "name": f"{scope}-boss"},
+                status=400,
+            )
+
+            s2 = _request(
+                client,
+                "POST",
+                path + "/presets/manage",
+                {
+                    "scope": scope,
+                    "action": "rename",
+                    "targetId": created_id,
+                    "name": f"{scope}-uber",
+                },
+            )
+            titles = [entry["title"] for entry in s2["presets"][list_key]]
+            assert f"{scope}-uber" in titles
+
+            s3 = _request(
+                client,
+                "POST",
+                path + "/presets/manage",
+                {
+                    "scope": scope,
+                    "action": "duplicate",
+                    "targetId": created_id,
+                    "name": f"{scope}-copy",
+                },
+            )
+            assert len(s3["presets"][list_key]) == 3
+
+            s4 = _request(
+                client,
+                "POST",
+                path + "/presets/manage",
+                {
+                    "scope": scope,
+                    "action": "delete",
+                    "targetId": created_id,
+                },
+            )
+            assert len(s4["presets"][list_key]) == 2
+
+        # 잘못된 요청 및 stale revision 검증
+        for bad in (
+            {"scope": "unknown", "action": "create", "name": "x"},
+            {"scope": "loadout", "action": "boom", "name": "x"},
+            {"scope": "loadout", "action": "create", "name": "   "},
+            {"scope": "loadout", "action": "create", "name": "가" * 61},
+            {"scope": "tree", "action": "create", "name": "x", "keepClass": "yes"},
+            {"scope": "tree", "action": "delete", "targetId": 0},
+        ):
+            _request(client, "POST", path + "/presets/manage", bad, status=400)
+
+        stale = _request(
+            client,
+            "POST",
+            path + "/presets/manage",
+            {
+                "scope": "tree",
+                "action": "create",
+                "name": "stale-test",
+                "expectedRevision": 999,
+            },
+            status=409,
+        )
+        assert stale["code"] == "stale_revision"

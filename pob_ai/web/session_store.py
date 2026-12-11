@@ -20,6 +20,10 @@ DEFAULT_SESSION_STORE_LIMIT = 20
 _METADATA_COLUMNS = "session_id, revision, name, game, summary, created_at, updated_at"
 _NEXT_ACCESS = "(SELECT COALESCE(MAX(access_order), 0) + 1 FROM sessions)"
 _BUSY_SECONDS = 30
+#: A snapshot holds the build and every undo step's XML (2.7 MB of JSON at the 40-step limit),
+#: and it is compressed again on every edit. Level 1 takes 12 ms there where the default level
+#: took 29 ms, for 23% more bytes; any level reads back the same way.
+_SNAPSHOT_COMPRESSION_LEVEL = 1
 
 
 class SessionConflict(RuntimeError):
@@ -99,7 +103,8 @@ class SessionStore:
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
-        with self._writer_lock, self._connection() as db, db:
+        # Opening a connection costs most of a millisecond; writers wait only for the transaction.
+        with self._connection() as db, self._writer_lock, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
@@ -141,7 +146,9 @@ class SessionStore:
             "summary": _json(record["summary"]),
             "created": record["createdAt"],
             "updated": record["updatedAt"],
-            "snapshot": zlib.compress(_json(snapshot).encode("utf-8")),
+            "snapshot": zlib.compress(
+                _json(snapshot).encode("utf-8"), _SNAPSHOT_COMPRESSION_LEVEL
+            ),
         }
 
         with self._write() as db:

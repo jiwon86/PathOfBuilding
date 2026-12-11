@@ -23,6 +23,7 @@ import type {
   ItemCompareRequest,
   ItemCompareResponse,
   ItemSummary,
+  ManagePresetRequest,
   NodeDeltaResponse,
   RecommendJobSnapshot,
   RecommendRequestOptions,
@@ -173,6 +174,25 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+// 공개 게임 데이터만 페이지 수명 동안 재사용한다. 실패는 다음 요청에서 다시 읽을 수 있다.
+function publicGameResource<T>() {
+  const entries = new Map<string, { promise: Promise<T>; refreshing: boolean }>();
+  return (url: string, refresh = false): Promise<T> => {
+    const old = entries.get(url);
+    if (old && (!refresh || old.refreshing)) return old.promise;
+    const promise = requestJson<T>(refresh ? url + "?refresh=1" : url, refresh ? { cache: "reload" } : undefined);
+    const entry = { promise, refreshing: refresh };
+    entries.set(url, entry);
+    void promise.then(() => { entry.refreshing = false; }, () => {
+      if (entries.get(url) === entry) entries.delete(url);
+    });
+    return promise;
+  };
+}
+const readCatalogue = publicGameResource<GameCatalogue>();
+const readKeywords = publicGameResource<GameKeywordsPack>();
+const readStaticTree = publicGameResource<TreeLayout>();
+
 export const api = {
   health: () =>
     requestJson<{
@@ -195,7 +215,7 @@ export const api = {
     }>("/api/sessions"),
 
   catalogue: (game: GameId) =>
-    requestJson<GameCatalogue>(`/api/games/${game}/catalogue`),
+    readCatalogue(`/api/games/${game}/catalogue`),
 
   importBuild: (
     payload: {
@@ -278,16 +298,19 @@ export const api = {
       `/api/sessions/${encodeURIComponent(sid)}/export`,
     ),
 
+  getStaticTreeLayout: (game: GameId, version?: string) =>
+    readStaticTree(`/api/games/${game}/tree-layout${version ? "?version=" + encodeURIComponent(version) : ""}`),
+
   treeLayout: (sid: string, includeDynamic = false) =>
     requestJson<TreeLayout>(
       `/api/sessions/${sid}/tree-layout?include_dynamic=${includeDynamic ? "true" : "false"}`,
       { cache: "no-cache" },
     ),
 
-  treeAssetsManifest: (game: GameId, treeVersion: string) =>
+  treeAssetsManifest: (game: GameId, treeVersion: string, refresh = false) =>
     requestJson<TreeAssetManifest>(
       `/api/tree-assets/${encodeURIComponent(game)}/${encodeURIComponent(treeVersion)}/manifest?v=2`,
-      { cache: "no-cache" },
+      refresh ? { cache: "reload" } : undefined,
     ),
 
   treeAssetSheetUrl: (
@@ -326,6 +349,13 @@ export const api = {
   selectPreset: (sid: string, body: SelectPresetRequest) =>
     requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/preset`, {
       method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  managePreset: (sid: string, body: ManagePresetRequest) =>
+    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/presets/manage`, {
+      method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }),
@@ -417,6 +447,7 @@ export const api = {
   gemTooltip: (
     sid: string,
     params: { name: string; level?: number; quality?: number; support?: boolean },
+    signal?: AbortSignal,
   ) => {
     const qs = new URLSearchParams({ name: params.name });
     if (params.level !== undefined) qs.set("level", String(params.level));
@@ -424,10 +455,11 @@ export const api = {
     if (params.support !== undefined) qs.set("support", params.support ? "1" : "0");
     return requestJson<{ tooltip: GemTooltipData; iconUrl?: string | null }>(
       `/api/sessions/${sid}/skills/gem-tooltip?${qs.toString()}`,
+      { signal },
     );
   },
 
-  slotDetail: (sid: string, slot: string) =>
+  slotDetail: (sid: string, slot: string, signal?: AbortSignal) =>
     requestJson<{
       slot: Record<string, unknown>;
       availableRunes: {
@@ -435,9 +467,9 @@ export const api = {
         runes: SlotRuneEntry[];
       };
       slotMeta?: DualWieldMeta | null;
-    }>(`/api/sessions/${sid}/items/${encodeURIComponent(slot)}`),
+    }>(`/api/sessions/${sid}/items/${encodeURIComponent(slot)}`, { signal }),
 
-  slotBases: (sid: string, slot: string) =>
+  slotBases: (sid: string, slot: string, signal?: AbortSignal) =>
     requestJson<{
       bases: SlotBaseEntry[];
       uniques: Array<{
@@ -448,7 +480,7 @@ export const api = {
         iconUrl?: string | null;
       }>;
       slotMeta?: DualWieldMeta | null;
-    }>(`/api/sessions/${sid}/items/${encodeURIComponent(slot)}/bases`),
+    }>(`/api/sessions/${sid}/items/${encodeURIComponent(slot)}/bases`, { signal }),
 
   uniqueDetail: (sid: string, title: string, baseName?: string) => {
     const qs = baseName ? `?baseName=${encodeURIComponent(baseName)}` : "";
@@ -538,7 +570,7 @@ export const api = {
   configLocalization: (game: GameId, refresh = false) =>
     requestJson<ConfigLocalizationPack>(
       `/api/games/${encodeURIComponent(game)}/config-i18n${refresh ? "?refresh=1" : ""}`,
-      { cache: "no-cache" },
+      refresh ? { cache: "reload" } : undefined,
     ),
 
   diagnose: (sid: string) =>
@@ -567,14 +599,11 @@ export const api = {
   localizationPack: (game: GameId, refresh = false) =>
     requestJson<GameLocalizationPack>(
       `/api/i18n/${encodeURIComponent(game)}/ko${refresh ? "?refresh=1" : ""}`,
-      { cache: "no-cache" },
+      refresh ? { cache: "reload" } : undefined,
     ),
 
   keywordsPack: (game: GameId, refresh = false) =>
-    requestJson<GameKeywordsPack>(
-      `/api/games/${encodeURIComponent(game)}/keywords${refresh ? "?refresh=1" : ""}`,
-      { cache: "no-cache" },
-    ),
+    readKeywords(`/api/games/${encodeURIComponent(game)}/keywords`, refresh),
 
   tempTranslate: (game: GameId, texts: string[]) =>
     requestJson<TempTranslateResponse>("/api/i18n/translate", {

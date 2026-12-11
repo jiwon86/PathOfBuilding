@@ -500,7 +500,16 @@ function M.list(withTypes, withLevels)
 		end
 	end
 	table.sort(gems, function(a, b)
-		return a.name < b.name
+		if a.name ~= b.name then
+			return a.name < b.name
+		end
+		-- 동일 이름 젬(예: PoE2 1.0 일반 Spark vs 장비 부여 fromItem Spark)은 실제 소켓 젬을 우선 정렬한다.
+		local aGranted = (a.fromItem or a.fromTree) and 1 or 0
+		local bGranted = (b.fromItem or b.fromTree) and 1 or 0
+		if aGranted ~= bGranted then
+			return aGranted < bGranted
+		end
+		return (a.tier or 0) > (b.tier or 0)
 	end)
 	return gems
 end

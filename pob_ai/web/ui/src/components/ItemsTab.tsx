@@ -6,10 +6,12 @@ import { ClipboardPaste, Crosshair, Hammer, Loader2, Search, Shield, Swords, Tra
 import { api } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
+import { PresetControls } from "./PresetControls";
 import type {
   BuildState,
   ItemSocketEntry,
   ItemSummary,
+  PresetScope,
   SelectPresetRequest,
   SlotBaseEntry,
   SlotEntry,
@@ -34,6 +36,10 @@ import {
   type UniqueVariantSelection,
 } from "./UniqueVariantPicker";
 
+// 일반 슬롯의 아이템 후보만 게임별로 공유한다. 빌드의 보조무기·주얼 장착 조건은 캐시에 넣지 않는다.
+type SlotCatalogue = Pick<Awaited<ReturnType<typeof api.slotBases>>, "bases" | "uniques">;
+const slotCatalogues = new Map<string, SlotCatalogue>();
+
 interface Props {
   state: BuildState;
   busy: boolean;
@@ -43,6 +49,7 @@ interface Props {
   onRefreshState: (next: BuildState) => void;
   onChangeWeaponSet?: (ws: 1 | 2) => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
+  onOpenPresetManager?: (scope: PresetScope) => void;
   onError: (msg: string) => void;
 }
 
@@ -232,6 +239,7 @@ export const ItemsTab: React.FC<Props> = ({
   onRefreshState,
   onChangeWeaponSet,
   onSelectPreset,
+  onOpenPresetManager,
   onError,
 }) => {
   const { isKo, t } = useI18n();
@@ -312,7 +320,7 @@ export const ItemsTab: React.FC<Props> = ({
 
   // PoE 2 룬 마우스 호버 플로팅 상세 툴팁 상태 및 슬롯별 룬 메타데이터 캐시
   const slotRuneMetaCacheRef = useRef<Map<string, Map<string, SlotRuneEntry>>>(new Map());
-  const slotRuneFetchPendingRef = useRef<Set<string>>(new Set());
+  const runeRequest = useRef<{ key: string; controller: AbortController } | null>(null);
   const [runeHover, setRuneHover] = useState<{
     source: "doll" | "tooltip" | "workbench";
     slotName: string;
@@ -352,6 +360,7 @@ export const ItemsTab: React.FC<Props> = ({
     return () => {
       clearHoverTimer();
       clearRuneHoverTimer();
+      runeRequest.current?.controller.abort();
     };
   }, []);
 
@@ -522,6 +531,12 @@ export const ItemsTab: React.FC<Props> = ({
     [state.slots],
   );
 
+  const currentSlotEntry = slotMap.get(selectedSlot);
+  const dynamicSlot = /^Weapon 2(?: Swap)?$/.test(selectedSlot) || /Jewel Socket/.test(selectedSlot) ||
+    currentSlotEntry?.kind === "jewel" || currentSlotEntry?.kind === "abyssal";
+  const eligibilityRevision = dynamicSlot ? state.history?.revision ?? JSON.stringify(state.slots) : null;
+  const detailSignature = useMemo(() => JSON.stringify([currentSlotEntry, eligibilityRevision]), [currentSlotEntry, eligibilityRevision]);
+
   // 슬롯 또는 세션이 바뀔 때만 검색/필터 상태 초기화 (장비·룬 장착 후 필터 유지)
   useEffect(() => {
     setOffhandFilter("all");
@@ -532,14 +547,18 @@ export const ItemsTab: React.FC<Props> = ({
   }, [state.sessionId, selectedSlot]);
 
   useEffect(() => {
-    let alive = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     setDetail(null);
+    setAvailableRunes({ sockets: 0, runes: [] });
+    setTargetRuneSockets(0);
+    setRuneSelection([]);
     setSlotMetaState(null);
     if (!inspectSlot) return;
     void api
-      .slotDetail(state.sessionId, selectedSlot)
+      .slotDetail(state.sessionId, selectedSlot, signal)
       .then((res) => {
-        if (!alive) return;
+        if (signal.aborted) return;
         setDetail(res.slot);
         setAvailableRunes(res.availableRunes);
         const curItemObj = (res.slot.item ?? null) as ItemSummary | null;
@@ -575,23 +594,31 @@ export const ItemsTab: React.FC<Props> = ({
             : [],
         );
       })
-      .catch(() => {});
-    void api
-      .slotBases(state.sessionId, selectedSlot)
-      .then((res) => {
-        if (!alive) return;
-        setSlotUniques(res.uniques);
-        setSlotBases(res.bases ?? []);
-        if (res.slotMeta) setSlotMetaState(res.slotMeta);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-      ++candidateRequest.current;
-    };
-  }, [state.sessionId, selectedSlot, state.slots, inspectSlot]);
+      .catch((err) => { if (!signal.aborted) onError(err instanceof Error ? err.message : String(err)); });
+    return () => { controller.abort(); ++candidateRequest.current; };
+  }, [state.sessionId, selectedSlot, detailSignature, inspectSlot, onError]);
 
-  const currentSlotEntry: SlotEntry | undefined = slotMap.get(selectedSlot);
+  useEffect(() => {
+    setSlotUniques([]);
+    setSlotBases([]);
+    if (!inspectSlot) return;
+    const key = `${state.game}:${selectedSlot}`;
+    const cached = !dynamicSlot && slotCatalogues.get(key);
+    if (cached) {
+      setSlotUniques(cached.uniques);
+      setSlotBases(cached.bases);
+      return;
+    }
+    const controller = new AbortController();
+    void api.slotBases(state.sessionId, selectedSlot, controller.signal).then(({ bases, uniques }) => {
+      if (controller.signal.aborted) return;
+      if (!dynamicSlot) slotCatalogues.set(key, { bases, uniques });
+      setSlotUniques(uniques);
+      setSlotBases(bases);
+    }).catch((err) => { if (!controller.signal.aborted) onError(err instanceof Error ? err.message : String(err)); });
+    return () => controller.abort();
+  }, [state.game, state.sessionId, selectedSlot, dynamicSlot, eligibilityRevision, inspectSlot, onError]);
+
   const detailItem = (detail?.item ?? null) as ItemSummary | null;
   const mergedSelectedItem: ItemSummary | null = currentSlotEntry?.item
     ? { ...currentSlotEntry.item, ...(detailItem ?? {}) }
@@ -662,11 +689,14 @@ export const ItemsTab: React.FC<Props> = ({
       rect: target.anchorEl.getBoundingClientRect(),
     });
 
-    if (needsFetch && !slotRuneFetchPendingRef.current.has(cacheKey)) {
-      slotRuneFetchPendingRef.current.add(cacheKey);
+    if (runeRequest.current?.key !== cacheKey) runeRequest.current?.controller.abort();
+    if (needsFetch && (runeRequest.current?.key !== cacheKey || runeRequest.current.controller.signal.aborted)) {
+      const controller = new AbortController();
+      runeRequest.current = { key: cacheKey, controller };
       void api
-        .slotDetail(state.sessionId, slotName)
+        .slotDetail(state.sessionId, slotName, controller.signal)
         .then((res) => {
+          if (controller.signal.aborted) return;
           const map = new Map<string, SlotRuneEntry>();
           for (const entry of res.availableRunes.runes) {
             map.set(entry.name, entry);
@@ -684,12 +714,13 @@ export const ItemsTab: React.FC<Props> = ({
           });
         })
         .catch(() => {
+          if (controller.signal.aborted) return;
           setRuneHover((prev) =>
             prev && prev.cacheKey === cacheKey ? { ...prev, loading: false } : prev,
           );
         })
         .finally(() => {
-          slotRuneFetchPendingRef.current.delete(cacheKey);
+          if (runeRequest.current?.controller === controller) runeRequest.current = null;
         });
     }
   };
@@ -898,6 +929,7 @@ export const ItemsTab: React.FC<Props> = ({
   const showRing3 = Boolean(ring3Slot && (ring3Slot.active || ring3Slot.item));
 
   const selectSlot = (slot: string) => {
+    runeRequest.current?.controller.abort();
     ++candidateRequest.current;
     setLoadingUniqueKey(null);
     setPendingUnique(null);
@@ -1041,36 +1073,8 @@ export const ItemsTab: React.FC<Props> = ({
               <ClipboardPaste size={14} />
               <span>{t("아이템 복붙 비교", "Paste & Compare")}</span>
             </button>
-            {state.presets && state.presets.itemSets.length > 1 && onSelectPreset && (
-              <label
-                className="preset-select-chip"
-                title={t("PoB 장비 세트 전환", "Switch PoB Item Set")}
-              >
-                <span className="preset-select-label">{t("장비 세트", "Item Set")}</span>
-                <select
-                  className="select-field preset-select-control"
-                  value={state.presets.activeItemSetId ?? state.presets.itemSets[0]?.id ?? 1}
-                  disabled={busy}
-                  aria-label={t("장비 세트 선택", "Select Item Set")}
-                  onChange={(e) => {
-                    const nextId = Number(e.target.value);
-                    if (
-                      Number.isFinite(nextId) &&
-                      nextId >= 1 &&
-                      nextId !== state.presets?.activeItemSetId
-                    ) {
-                      onSelectPreset({ itemSetId: nextId });
-                    }
-                  }}
-                >
-                  {state.presets.itemSets.map((set) => (
-                    <option key={set.id} value={set.id}>
-                      {set.title}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            <PresetControls scope="item" presets={state.presets} busy={Boolean(busy)}
+              onSelect={onSelectPreset} onManage={onOpenPresetManager} />
             <div className="tree-ws-seg" role="group" aria-label={t("무기 세트 전환", "Weapon Set Switch")}>
               <button
                 type="button"

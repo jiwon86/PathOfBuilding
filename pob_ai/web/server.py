@@ -21,6 +21,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import (
     FileResponse,
@@ -108,6 +109,64 @@ _SHARE_TAGS = re.compile(
     r"""|<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*>""",
     re.IGNORECASE | re.DOTALL,
 )
+
+
+def _accepts_gzip(request: Request) -> bool:
+    return "gzip" in request.headers.get("accept-encoding", "").lower()
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    raw = request.headers.get("if-none-match")
+    if not raw:
+        return False
+    quoted = f'"{etag}"'
+    for candidate in raw.split(","):
+        token = candidate.strip()
+        if token == "*" or token == quoted or token == f"W/{quoted}":
+            return True
+    return False
+
+
+def _encoded_json_response(
+    request: Request,
+    *,
+    raw: bytes,
+    gzipped: bytes | None = None,
+    etag: str | None = None,
+    cache_control: str = "no-store",
+) -> Response:
+    """사전 직렬화·압축된 JSON 바이트를 ETag(304)·gzip 협상으로 즉시 반환한다."""
+    headers: dict[str, str] = {"Cache-Control": cache_control}
+    if etag is not None:
+        headers["ETag"] = f'"{etag}"'
+    if gzipped is not None:
+        headers["Vary"] = "Accept-Encoding"
+    if etag is not None and _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    if gzipped is not None and _accepts_gzip(request):
+        headers["Content-Encoding"] = "gzip"
+        return Response(gzipped, media_type="application/json", headers=headers)
+    return Response(raw, media_type="application/json", headers=headers)
+
+
+class _SafeGZipMiddleware:
+    """SSE 스트림(/stream) 버퍼링을 피하면서 일반 API/정적 응답에만 GZip 압축을 적용한다."""
+
+    def __init__(
+        self, app: Any, *, minimum_size: int = 1024, compresslevel: int = 5
+    ) -> None:
+        self._raw_app = app
+        self._gzip_app = GZipMiddleware(
+            app, minimum_size=minimum_size, compresslevel=compresslevel
+        )
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and str(scope.get("path", "")).endswith(
+            "/stream"
+        ):
+            await self._raw_app(scope, receive, send)
+            return
+        await self._gzip_app(scope, receive, send)
 
 
 def _share_value(value: float) -> str:
@@ -490,13 +549,12 @@ def create_app(
         if refresh not in ("0", "1"):
             return _error_response("refresh는 0 또는 1이어야 합니다")
         if bundle is not None:
-            return Response(
-                bundle.body(game, kind),
-                media_type="application/json",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "ETag": f'"{bundle.fingerprint(game, kind)}"',
-                },
+            return _encoded_json_response(
+                request,
+                raw=bundle.body(game, kind),
+                gzipped=bundle.body_gzip(game, kind),
+                etag=bundle.fingerprint(game, kind),
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
             )
         try:
             dictionary = await asyncio.to_thread(
@@ -521,13 +579,12 @@ def create_app(
             return _error_response("refresh는 0 또는 1이어야 합니다")
 
         if bundle is not None:
-            return Response(
-                bundle.body(game, "config-i18n"),
-                media_type="application/json",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "ETag": f'"{bundle.fingerprint(game, "config-i18n")}"',
-                },
+            return _encoded_json_response(
+                request,
+                raw=bundle.body(game, "config-i18n"),
+                gzipped=bundle.body_gzip(game, "config-i18n"),
+                etag=bundle.fingerprint(game, "config-i18n"),
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
             )
 
         # Authored configuration text is available offline. The two dictionaries
@@ -599,19 +656,43 @@ def create_app(
         rows = await asyncio.to_thread(sessions.list_sessions)
         return JSONResponse({"sessions": rows})
 
-    async def get_catalogue_ep(request: Request) -> JSONResponse:
+    async def get_catalogue_ep(request: Request) -> Response:
         try:
             game = _parse_game(request.path_params["game"], allow_auto=False)
-            data = await asyncio.to_thread(sessions.get_catalogue, game)  # type: ignore[arg-type]
-            return JSONResponse(_clean_json(data))
+            blob = await asyncio.to_thread(sessions.get_catalogue_blob, game)  # type: ignore[arg-type]
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                etag=blob.etag,
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
+            )
         except (WebInputError, EngineError) as exc:
             return _exception_error_response(exc, 400)
 
-    async def get_game_tree_layout_ep(request: Request) -> JSONResponse:
+    async def get_game_tree_layout_ep(request: Request) -> Response:
         try:
             game = _parse_game(request.path_params["game"], allow_auto=False)
-            layout = await asyncio.to_thread(sessions.get_base_tree_layout, game)  # type: ignore[arg-type]
-            return JSONResponse(_clean_json(layout))
+            raw_version = request.query_params.get("version")
+            version = raw_version.strip() if raw_version else None
+            if version is not None and not re.fullmatch(
+                r"[0-9]+_[0-9]+(?:_[a-z]+)*", version
+            ):
+                raise WebInputError("version은 올바른 트리 버전 형식이어야 합니다")
+            blob = await asyncio.to_thread(
+                sessions.get_static_tree_layout_blob,
+                game,  # type: ignore[arg-type]
+                version,
+            )
+            if blob is None:
+                return _error_response("요청한 트리 버전의 정적 레이아웃이 캐시되지 않았습니다", 404)
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                etag=blob.etag,
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
+            )
         except (WebInputError, EngineError) as exc:
             return _exception_error_response(exc, 400)
 
@@ -811,13 +892,18 @@ def create_app(
         except (WebInputError, EngineError, KeyError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
-    async def get_session_ep(request: Request) -> JSONResponse:
+    async def get_session_ep(request: Request) -> Response:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
-            state = await asyncio.to_thread(sessions.snapshot_state, session)
+            blob = await asyncio.to_thread(sessions.get_session_state_blob, session)
             if request.query_params.get("source") == "share":
                 request.state.usage_event = ("share_restore", session.game)
-            return JSONResponse(state)
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                cache_control="no-store",
+            )
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineError as exc:
@@ -880,14 +966,19 @@ def create_app(
         except EngineError as exc:
             return _exception_error_response(exc, 400)
 
-    async def get_session_tree_layout_ep(request: Request) -> JSONResponse:
+    async def get_session_tree_layout_ep(request: Request) -> Response:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             inc_dyn = request.query_params.get("include_dynamic", "false").lower() == "true"
-            layout = await asyncio.to_thread(
-                sessions.get_session_tree_layout, session, include_dynamic=inc_dyn
+            blob = await asyncio.to_thread(
+                sessions.get_session_tree_layout_blob, session, include_dynamic=inc_dyn
             )
-            return JSONResponse(_clean_json(layout))
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                cache_control="no-store",
+            )
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineError as exc:
@@ -984,6 +1075,69 @@ def create_app(
                 skill_set_id=body.get("skillSetId"),
                 item_set_id=body.get("itemSetId"),
                 config_set_id=body.get("configSetId"),
+                expected_revision=body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except EngineCommandError as exc:
+            return _engine_error_response(exc)
+        except (EngineError, ValueError) as exc:
+            return _exception_error_response(exc, 400)
+
+    async def manage_preset_ep(request: Request) -> JSONResponse:
+        # 통합 프리셋(액트별 Loadout) 및 개별 탭 세트 생성·복제·이름 변경·삭제 엔드포인트
+        try:
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            body = await _edit_body(request)
+            scope = body.get("scope")
+            if scope not in ("loadout", "tree", "skill", "item", "config"):
+                raise WebInputError(
+                    "scope는 loadout, tree, skill, item, config 중 하나여야 합니다"
+                )
+            action = body.get("action")
+            if action not in ("create", "duplicate", "rename", "delete"):
+                raise WebInputError(
+                    "action은 create, duplicate, rename, delete 중 하나여야 합니다"
+                )
+            name = body.get("name")
+            if action in ("create", "duplicate", "rename"):
+                if not isinstance(name, str) or not name.strip():
+                    raise WebInputError("프리셋 이름을 입력하세요")
+                cleaned_name = name.strip()
+                if len(cleaned_name) > 60:
+                    raise WebInputError("프리셋 이름은 60자 이내로 입력하세요")
+                name = cleaned_name
+            elif name is not None and not isinstance(name, str):
+                raise WebInputError("name은 문자열이어야 합니다")
+
+            target_id = body.get("targetId")
+            if target_id is not None and (type(target_id) is not int or target_id < 1):
+                raise WebInputError("targetId는 1 이상의 정수여야 합니다")
+
+            target_loadout = body.get("targetLoadout")
+            if target_loadout is not None and (
+                not isinstance(target_loadout, str) or not target_loadout.strip()
+            ):
+                raise WebInputError("targetLoadout은 비어 있지 않은 문자열이어야 합니다")
+
+            keep_class = body.get("keepClass", True)
+            if not isinstance(keep_class, bool):
+                raise WebInputError("keepClass는 불리언이어야 합니다")
+            activate = body.get("activate", True)
+            if not isinstance(activate, bool):
+                raise WebInputError("activate는 불리언이어야 합니다")
+
+            state = await asyncio.to_thread(
+                sessions.manage_preset,
+                session,
+                scope=scope,
+                action=action,
+                name=name,
+                target_id=target_id,
+                target_loadout=target_loadout,
+                keep_class=keep_class,
+                activate=activate,
                 expected_revision=body.get("expectedRevision"),
             )
             return JSONResponse(state)
@@ -1793,6 +1947,7 @@ def create_app(
         ),
         Route("/api/sessions/{sid}/character", patch_character_ep, methods=["PATCH"]),
         Route("/api/sessions/{sid}/preset", patch_preset_ep, methods=["PATCH"]),
+        Route("/api/sessions/{sid}/presets/manage", manage_preset_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/tree/node-delta", node_delta_ep, methods=["GET"]),
         Route("/api/sessions/{sid}/tree/batch", tree_batch_ep, methods=["POST"]),
         Route(
@@ -1917,6 +2072,7 @@ def create_app(
         routes.append(Route("/{path:path}", spa_index, methods=["GET"]))
 
     middleware = [
+        Middleware(_SafeGZipMiddleware, minimum_size=1024, compresslevel=5),
         Middleware(
             AdminApi, directory=data_dir, analytics=analytics, inbox=inbox,
             sessions=sessions, jobs=jobs, limits=limits, token=token, public=public_mode,

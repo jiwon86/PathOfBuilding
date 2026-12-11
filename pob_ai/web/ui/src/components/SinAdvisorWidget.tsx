@@ -217,32 +217,6 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     [state.validation.findings],
   );
 
-  // 초기 표정 외 나머지 3종 64프레임 스프라이트는 브라우저 유휴 시점에 지연 프리로드해 첫 로드 부담 최소화
-  useEffect(() => {
-    const initialMood: SinMood = errorCount > 0 ? "warning" : "idle";
-    const others = (Object.entries(SIN_SPRITE_BY_MOOD) as Array<[SinMood, string]>)
-      .filter(([m]) => m !== initialMood)
-      .map(([, src]) => src);
-    const preloadRest = () => {
-      for (const src of others) {
-        const img = new Image();
-        img.decoding = "async";
-        img.src = src;
-      }
-    };
-    const w = window as Window & {
-      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-    if (typeof w.requestIdleCallback === "function") {
-      const idleId = w.requestIdleCallback(preloadRest, { timeout: 2500 });
-      return () => w.cancelIdleCallback?.(idleId);
-    }
-    const timer = window.setTimeout(preloadRest, 1800);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   // 트리 레이아웃 ID/이름 빠른 조회 인덱스 (노드·성유 한글명 및 위치 점프용)
   const nodeLookups = useMemo(() => {
     const byId = new Map<number, TreeLayoutNode>();
@@ -894,7 +868,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
             title={t("씬 (Sin)과 대화하기", "Speak with Sin")}
           >
             <img
-              src={SIN_SPRITE_BY_MOOD.idle}
+              src={SIN_SPRITE_BY_MOOD[displayedMood]}
               alt="Sin"
               className="sin-mobile-fab-img"
               draggable={false}

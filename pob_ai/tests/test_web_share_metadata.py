@@ -116,9 +116,12 @@ def test_saved_card_does_not_boot_a_worker_touch_lru_or_decompress_xml(
             "Lv.65" in shared.text
             and f"Life {edited['stats']['Life']:,}" in shared.text
         )
-        assert client.head(f"/b/{sid}").headers["content-length"] == str(
-            len(shared.content)
-        )
+        assert client.head(f"/b/{sid}").headers["content-length"] == shared.headers[
+            "content-length"
+        ]
+        assert client.head(
+            f"/b/{sid}", headers={"Accept-Encoding": "identity"}
+        ).headers["content-length"] == str(len(shared.content))
         assert store.list_metadata() == order
         with closing(sqlite3.connect(tmp_path / "sessions.sqlite3")) as db, db:
             db.execute(

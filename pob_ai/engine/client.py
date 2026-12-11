@@ -735,6 +735,31 @@ class Engine:
             ),
         )
 
+    def manage_preset(
+        self,
+        *,
+        scope: str,
+        action: str,
+        name: str | None = None,
+        target_id: int | None = None,
+        target_loadout: str | None = None,
+        keep_class: bool = True,
+        activate: bool = True,
+    ) -> dict[str, Any]:
+        """통합 프리셋(Loadout) 및 개별 탭 세트를 생성·복제·이름 변경·삭제한다."""
+        return self.call(
+            "build.manage_preset",
+            **_without_none(
+                scope=scope,
+                action=action,
+                name=name,
+                targetId=target_id,
+                targetLoadout=target_loadout,
+                keepClass=keep_class,
+                activate=activate,
+            ),
+        )
+
     # ------------------------------------------------------------------------------------------
     # Configuration
     # ------------------------------------------------------------------------------------------

@@ -122,17 +122,20 @@ class AnalyticsStore:
                        occurred_at REAL NOT NULL, day INTEGER NOT NULL, visitor BLOB,
                        mobile INTEGER NOT NULL, pageview INTEGER NOT NULL,
                        feature TEXT, game TEXT, error INTEGER,
-                       hover_busy INTEGER NOT NULL DEFAULT 0
+                       hover_busy INTEGER NOT NULL DEFAULT 0,
+                       busy INTEGER NOT NULL DEFAULT 0
                    )"""
             )
             # Keep error=500 for every 5xx so older readers still report the total.
-            # Historical errors cannot be identified as hover refusals after the fact.
-            if "hover_busy" not in {
-                row[1] for row in db.execute("PRAGMA table_info(events)")
-            }:
-                db.execute(
-                    "ALTER TABLE events ADD COLUMN hover_busy INTEGER NOT NULL DEFAULT 0"
-                )
+            # `busy` marks a 503: the server refusing work it has no slot for (workers,
+            # hover previews, temporary translation), not a failure. Historical errors
+            # cannot be identified as hover or busy refusals after the fact.
+            columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
+            for column in ("hover_busy", "busy"):
+                if column not in columns:
+                    db.execute(
+                        f"ALTER TABLE events ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                    )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS events_occurred ON events(occurred_at)"
             )
@@ -194,8 +197,9 @@ class AnalyticsStore:
             visitor = _visitor(db, day, peer) if peer and error is None else None
             db.execute(
                 """INSERT INTO events
-                       (occurred_at, day, visitor, mobile, pageview, feature, game, error, hover_busy)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (occurred_at, day, visitor, mobile, pageview, feature, game, error,
+                        hover_busy, busy)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     stamp,
                     day,
@@ -206,6 +210,7 @@ class AnalyticsStore:
                     game,
                     error,
                     int(status == 503 and hover_busy),
+                    int(status == 503),
                 ),
             )
 
@@ -257,7 +262,11 @@ class AnalyticsStore:
                            COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND error = 500 AND hover_busy = 1)
                                AS hoverBusy503_24h,
                            COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND error = 500 AND hover_busy = 0)
-                               AS unexpectedErrors5xx_24h
+                               AS unexpectedErrors5xx_24h,
+                           COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND error = 500 AND busy = 1)
+                               AS busy503_24h,
+                           COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND error = 500 AND busy = 0)
+                               AS failed5xx_24h
                     FROM events WHERE occurred_at BETWEEN :week_ago AND :now
                     """,
                     bounds,

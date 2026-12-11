@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+from io import BytesIO
 import json
 import re
 import zlib
@@ -70,6 +71,7 @@ class I18nBundle:
             if not isinstance(manifest, dict) or manifest.get("format") != _FORMAT:
                 raise I18nBundleError("Unsupported i18n bundle manifest")
             self._payloads: dict[tuple[GameId, BundleKind], bytes] = {}
+            self._gzip_payloads: dict[tuple[GameId, BundleKind], bytes] = {}
             self._fingerprints: dict[tuple[GameId, BundleKind], str] = {}
             self._class_names: dict[GameId, dict[str, str]] = {}
             for game in _GAMES:
@@ -80,7 +82,8 @@ class I18nBundle:
                 for kind in _KINDS:
                     filename = _bundle_filename(game, kind)
                     file = record["dictionaries"][kind]
-                    with gzip.open(directory / filename, "rb") as source:
+                    compressed = (directory / filename).read_bytes()
+                    with gzip.GzipFile(fileobj=BytesIO(compressed), mode="rb") as source:
                         contents = source.read(_MAX_DICTIONARY + 1)
                     fingerprint = _sha256(contents)
                     if (
@@ -133,6 +136,7 @@ class I18nBundle:
                     ):
                         raise I18nBundleError(f"Invalid source metadata: {filename}")
                     self._payloads[game, kind] = contents
+                    self._gzip_payloads[game, kind] = compressed
                     self._fingerprints[game, kind] = fingerprint
         except I18nBundleError:
             raise
@@ -152,6 +156,10 @@ class I18nBundle:
     def body(self, game: GameId, kind: BundleKind) -> bytes:
         """Return pre-serialized JSON, avoiding large per-request encodes."""
         return self._payloads[game, kind]
+
+    def body_gzip(self, game: GameId, kind: BundleKind) -> bytes:
+        """디스크에 사전 압축된 gzip 바이트를 그대로 반환해 런타임 압축 비용을 제거한다."""
+        return self._gzip_payloads[game, kind]
 
     def fingerprint(self, game: GameId, kind: BundleKind) -> str:
         return self._fingerprints[game, kind]

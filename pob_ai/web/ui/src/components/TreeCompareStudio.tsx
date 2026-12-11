@@ -9,6 +9,7 @@ import type {
   BuildState,
   RecommendJobSnapshot,
   RecommendRequestOptions,
+  PresetScope,
   SelectPresetRequest,
   ServerCapacity,
   SinTreeOverlay,
@@ -22,6 +23,7 @@ import { RecommendCompareView } from "./RecommendCompareView";
 
 interface Props {
   state: BuildState;
+  visible: boolean;
   treeLayout: TreeLayout | null;
   recJob: RecommendJobSnapshot | null;
   recError?: string | null;
@@ -60,11 +62,13 @@ interface Props {
   onUndo?: () => void;
   onRedo?: () => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
+  onOpenPresetManager?: (scope: PresetScope) => void;
   treeSyncStatus?: TreeSyncStatus;
 }
 
 export const TreeCompareStudio: React.FC<Props> = ({
   state,
+  visible,
   treeLayout,
   recJob,
   recError,
@@ -90,6 +94,7 @@ export const TreeCompareStudio: React.FC<Props> = ({
   onUndo,
   onRedo,
   onSelectPreset,
+  onOpenPresetManager,
   treeSyncStatus,
 }) => {
   const { t } = useI18n();
@@ -131,6 +136,7 @@ export const TreeCompareStudio: React.FC<Props> = ({
       {/* 풀블리드 패시브 트리 영역 (100% 캔버스 + 플로팅 HUD) */}
       <section className="studio-tree-pane">
         <PassiveTreeCanvas
+          visible={visible}
           sessionId={state.sessionId}
           deltaSignature={deltaSignature}
           layout={treeLayout}
@@ -161,6 +167,7 @@ export const TreeCompareStudio: React.FC<Props> = ({
           onRedo={onRedo}
           presets={state.presets}
           onSelectPreset={onSelectPreset}
+          onOpenPresetManager={onOpenPresetManager}
           treeSyncStatus={treeSyncStatus}
         />
 

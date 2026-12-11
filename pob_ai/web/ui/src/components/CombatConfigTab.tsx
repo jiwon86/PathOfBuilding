@@ -41,6 +41,7 @@ import {
 } from "../configI18n";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
+import { PresetControls } from "./PresetControls";
 import { PoeKeywordText } from "./PoeKeywords";
 import type {
   BuildState,
@@ -50,6 +51,7 @@ import type {
   CustomModLineError,
   GameCatalogue,
   GameId,
+  PresetScope,
   SelectPresetRequest,
 } from "../types";
 
@@ -67,6 +69,7 @@ interface Props {
   busy: boolean;
   onUpdateConfig: (body: ConfigUpdateRequest) => Promise<BuildState | null>;
   onSelectPreset?: (body: SelectPresetRequest) => void;
+  onOpenPresetManager?: (scope: PresetScope) => void;
 }
 
 interface StatDeltaToast {
@@ -515,6 +518,7 @@ export const CombatConfigTab: React.FC<Props> = ({
   busy,
   onUpdateConfig,
   onSelectPreset,
+  onOpenPresetManager,
 }) => {
   const { isKo, t } = useI18n();
   const { packs, translateGem } = useGameI18n();
@@ -1319,44 +1323,12 @@ export const CombatConfigTab: React.FC<Props> = ({
           </div>
 
           <div className="cfg-scenario-actions">
-            {state.presets && state.presets.configSets.length > 1 && onSelectPreset ? (
-              <label
-                className="preset-select-chip"
-                title={t("PoB 전투 설정 세트 전환", "Switch PoB Configuration Set")}
-              >
-                <span className="preset-select-label">{t("설정 세트", "Config Set")}</span>
-                <select
-                  className="select-field preset-select-control"
-                  value={state.presets.activeConfigSetId ?? state.presets.configSets[0]?.id ?? 1}
-                  disabled={busy}
-                  aria-label={t("전투 설정 세트 선택", "Select Configuration Set")}
-                  onChange={(e) => {
-                    const nextId = Number(e.target.value);
-                    if (
-                      Number.isFinite(nextId) &&
-                      nextId >= 1 &&
-                      nextId !== state.presets?.activeConfigSetId
-                    ) {
-                      onSelectPreset({ configSetId: nextId });
-                    }
-                  }}
-                >
-                  {state.presets.configSets.map((set) => (
-                    <option key={set.id} value={set.id}>
-                      {set.title}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : (
-              state.config.activeSetTitle && (
-                <span
-                  className="cfg-set-badge"
-                  title={t("현재 활성 PoB 설정 세트", "Active PoB Configuration Set")}
-                >
-                  {t("세트", "Set")}: {state.config.activeSetTitle}
-                </span>
-              )
+            <PresetControls scope="config" presets={state.presets} busy={Boolean(busy)}
+              onSelect={onSelectPreset} onManage={onOpenPresetManager} />
+            {(!onSelectPreset || (state.presets?.configSets.length ?? 0) < 2) && state.config.activeSetTitle && (
+              <span className="cfg-set-badge" title={t("현재 활성 PoB 설정 세트", "Active PoB Configuration Set")}>
+                {t("세트", "Set")}: {state.config.activeSetTitle}
+              </span>
             )}
             <button
               type="button"

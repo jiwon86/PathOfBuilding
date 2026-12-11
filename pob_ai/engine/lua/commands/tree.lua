@@ -276,6 +276,9 @@ commands["tree.layout"] = function(params)
 				isAscendancyStart = node.type == "AscendClassStart",
 				isAttribute = node.isAttribute and true or nil,
 				containsJewelSocket = node.containJewelSocket or nil,
+				-- 포인트 소모 없는 무료 노드 및 반경 미적용 불길한 주얼 소켓 메타데이터 노출
+				isFreeAllocate = (node.isFreeAllocate or (baseNode and baseNode.isFreeAllocate)) and true or nil,
+				sinister = (node.sinister or (baseNode and baseNode.sinister)) and true or nil,
 				frameKey = frameKey(spec.tree, node, poe2),
 			}
 			if node.isAttribute and node.options then
@@ -346,6 +349,16 @@ commands["tree.layout"] = function(params)
 				if byId[id] then entry.linked[#entry.linked + 1] = id end
 			end
 			table.sort(entry.linked)
+			-- 연결선 없이 레시피(성유/주입)만으로 부여되는 히든 성유 전용 노드 판별 (entry.ascendancy는 support.null일 수 있으므로 원본 ascendancyName 검사)
+			local baseNode = spec.tree.nodes[node.id]
+			local recipe = node.recipe or (baseNode and baseNode.recipe)
+			local ascName = node.ascendancyName or (baseNode and baseNode.ascendancyName)
+			if #entry.linked == 0 and type(recipe) == "table" and #recipe > 0
+				and not ascName and node.type ~= "ClassStart"
+				and node.type ~= "AscendClassStart" and node.type ~= "Mastery"
+				and node.type ~= "OnlyImage" then
+				entry.isAnointOnly = true
+			end
 		end
 	end
 	if poe2 then addOrbitCenters(spec.tree, byId) end

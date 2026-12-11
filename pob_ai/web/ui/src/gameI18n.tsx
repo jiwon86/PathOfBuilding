@@ -1,6 +1,6 @@
 // PoE1 · PoE2 공식 한국어 사전 자동 동기화 + O(1) 스탯 템플릿 치환 + 임시 기계번역 캐시 컨텍스트
 
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { useI18n } from "./i18n";
 import type { GameId, GameLocalizationPack, TreeLayoutNode } from "./types";
@@ -297,7 +297,10 @@ const GameI18nContext = createContext<GameI18nContextValue>({
 
 export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { isKo } = useI18n();
-  const [packs, setPacks] = useState<Partial<Record<GameId, GameLocalizationPack>>>({});
+  // 새 사전 응답만 컴파일한다. 다른 게임의 사전 도착이나 언어 전환으로 재컴파일하지 않는다.
+  const installed = useRef<Partial<Record<GameId, CompiledPack>>>({});
+  const [compiled, setCompiled] = useState(installed.current);
+  const packs = useMemo(() => ({ poe1: compiled.poe1?.pack, poe2: compiled.poe2?.pack }), [compiled]);
   const [loadingGame, setLoadingGame] = useState<Partial<Record<GameId, boolean>>>({});
   const [errorGame, setErrorGame] = useState<Partial<Record<GameId, string | null>>>({});
   const [mtMap, setMtMap] = useState<Record<string, string>>({});
@@ -306,24 +309,17 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const mtInflightRef = useRef<Map<string, Promise<{ ok: boolean; error?: string }>>>(new Map());
   const inflightRef = useRef<Partial<Record<GameId, Promise<void>>>>({});
 
-  const compiled = useMemo<Partial<Record<GameId, CompiledPack>>>(() => {
-    const out: Partial<Record<GameId, CompiledPack>> = {};
-    if (packs.poe1) out.poe1 = compilePack(packs.poe1);
-    if (packs.poe2) out.poe2 = compilePack(packs.poe2);
-    return out;
-  }, [packs]);
-
   const ensurePack = useCallback(
     async (game: GameId, refresh = false) => {
-      if (!refresh && (packs[game] || inflightRef.current[game])) {
-        return inflightRef.current[game];
-      }
+      if (inflightRef.current[game]) return inflightRef.current[game];
+      if (!refresh && installed.current[game]) return;
       setLoadingGame((prev) => ({ ...prev, [game]: true }));
       setErrorGame((prev) => ({ ...prev, [game]: null }));
       const req = api
         .localizationPack(game, refresh)
         .then((pack) => {
-          setPacks((prev) => ({ ...prev, [game]: pack }));
+          installed.current = { ...installed.current, [game]: compilePack(pack) };
+          setCompiled(installed.current);
         })
         .catch((err) => {
           setErrorGame((prev) => ({
@@ -338,16 +334,8 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       inflightRef.current[game] = req;
       return req;
     },
-    [packs],
+    [],
   );
-
-  // KOR 모드 진입 시 백그라운드에서 PoE1/PoE2 공식 한국어 사전 캐시 자동 준비
-  useEffect(() => {
-    if (!isKo) return;
-    void ensurePack("poe2");
-    void ensurePack("poe1");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isKo]);
 
   const lookupMt = useCallback(
     (game: GameId, original: string): string | undefined => {

@@ -16,6 +16,7 @@ import {
 import { api } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
+import { PresetControls } from "./PresetControls";
 import type {
   BuildState,
   CompatibleSupportEntry,
@@ -23,6 +24,7 @@ import type {
   GemEntry,
   GemSocketColor,
   GemTooltipData,
+  PresetScope,
   SelectPresetRequest,
   SkillGroup,
 } from "../types";
@@ -46,6 +48,7 @@ interface Props {
     skillPart?: number;
   }) => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
+  onOpenPresetManager?: (scope: PresetScope) => void;
 }
 
 type DrawerMode =
@@ -287,6 +290,7 @@ export const SkillsTab: React.FC<Props> = ({
   onUpdateSkills,
   onPatchGem,
   onSelectPreset,
+  onOpenPresetManager,
 }) => {
   const { isKo, t } = useI18n();
   const { translateGem } = useGameI18n();
@@ -314,7 +318,14 @@ export const SkillsTab: React.FC<Props> = ({
   const previewCacheRef = useRef<
     Map<string, { tooltip: GemTooltipData; iconUrl?: string | null }>
   >(new Map());
-  const previewInflightRef = useRef<Set<string>>(new Set());
+  const previewRequest = useRef<{ key: string; timer: number | null; controller: AbortController } | null>(null);
+  const cancelPreview = () => {
+    const request = previewRequest.current;
+    if (!request) return;
+    if (request.timer !== null) window.clearTimeout(request.timer);
+    request.controller.abort();
+    previewRequest.current = null;
+  };
 
   // 마우스 호버 정통 PoE 플로팅 젬 툴팁 + 180ms 호버 브리지
   const [hoverGem, setHoverGem] = useState<HoverGemState | null>(null);
@@ -338,8 +349,9 @@ export const SkillsTab: React.FC<Props> = ({
   const scheduleHideHover = () => {
     clearHoverTimer();
     if (compact) return;
+    if (previewRequest.current && previewRequest.current.timer !== null) cancelPreview();
     hideTimerRef.current = window.setTimeout(() => {
-      if (!tooltipHoveredRef.current && !hasOpenPopupsRef.current) setHoverGem(null);
+      if (!tooltipHoveredRef.current && !hasOpenPopupsRef.current) { cancelPreview(); setHoverGem(null); }
     }, 180);
   };
 
@@ -349,19 +361,24 @@ export const SkillsTab: React.FC<Props> = ({
     }
   }, [hasOpenPopups]);
 
-  useEffect(() => () => clearHoverTimer(), []);
+  useEffect(() => () => { clearHoverTimer(); cancelPreview(); }, []);
 
   useEffect(() => {
     clearHoverTimer();
+    cancelPreview();
     setHoverGem(null);
     setCandidateName(null);
   }, [compact]);
 
   useEffect(() => {
     previewCacheRef.current.clear();
-    previewInflightRef.current.clear();
+    cancelPreview();
     setDrawer(null);
   }, [state.sessionId, state.game]);
+
+  useEffect(() => {
+    if (!drawer) { cancelPreview(); setHoverGem(null); setCandidateName(null); }
+  }, [drawer]);
 
   // ESC 키로 우측 컨텍스트 드로어 닫기
   useEffect(() => {
@@ -519,6 +536,7 @@ export const SkillsTab: React.FC<Props> = ({
   const triggerEquippedHover = (gem: GemEntry, el: HTMLElement) => {
     if (compact || hasOpenPopupsRef.current) return;
     clearHoverTimer();
+    cancelPreview();
     setHoverGem({
       key: `eq:${gem.name}:${gem.level}:${gem.quality}`,
       tooltip: resolveEquippedTooltip(gem),
@@ -544,7 +562,9 @@ export const SkillsTab: React.FC<Props> = ({
   ) => {
     if (hasOpenPopupsRef.current) return;
     clearHoverTimer();
-    const cacheKey = `cand:${state.sessionId}:${state.game}:${cand.name}:default:0:${cand.support ? 1 : 0}`;
+    const cacheKey = `cand:${state.sessionId}:${state.game}:${state.summary.level}:${cand.name}:0:${cand.support ? 1 : 0}`;
+    if (previewRequest.current?.key === cacheKey) return;
+    cancelPreview();
     const rect = el.getBoundingClientRect();
     const cached = previewCacheRef.current.get(cacheKey);
     if (cached) {
@@ -558,43 +578,29 @@ export const SkillsTab: React.FC<Props> = ({
       return;
     }
 
-    const col = inferGemColor(cand.color, cand.name, gemCatalogueMap.colorMap);
-    setHoverGem({
-      key: cacheKey,
-      tooltip: fallbackGemTooltip({ ...cand, quality: 0 }, col),
-      iconUrl: cand.iconUrl ?? null,
-      rect,
-      loading: true,
-    });
-
-    if (previewInflightRef.current.has(cacheKey)) return;
-    previewInflightRef.current.add(cacheKey);
-    void api
-      .gemTooltip(state.sessionId, {
-        name: cand.name,
-        quality: 0,
-        support: cand.support,
-      })
-      .then((res) => {
-        const entry = {
-          tooltip: res.tooltip,
-          iconUrl: res.iconUrl ?? cand.iconUrl ?? null,
-        };
+    const controller = new AbortController();
+    const request = { key: cacheKey, controller, timer: null as number | null };
+    previewRequest.current = request;
+    const load = () => {
+      request.timer = null;
+      const col = inferGemColor(cand.color, cand.name, gemCatalogueMap.colorMap);
+      setHoverGem({ key: cacheKey, tooltip: fallbackGemTooltip({ ...cand, quality: 0 }, col),
+        iconUrl: cand.iconUrl ?? null, rect, loading: true });
+      void api.gemTooltip(state.sessionId, {
+        name: cand.name, quality: 0, support: cand.support,
+      }, controller.signal).then((res) => {
+        if (controller.signal.aborted) return;
+        const entry = { tooltip: res.tooltip, iconUrl: res.iconUrl ?? cand.iconUrl ?? null };
         previewCacheRef.current.set(cacheKey, entry);
-        setHoverGem((prev) =>
-          prev && prev.key === cacheKey
-            ? { ...prev, tooltip: entry.tooltip, iconUrl: entry.iconUrl, loading: false }
-            : prev,
-        );
-      })
-      .catch((err: Error) => {
-        setHoverGem((prev) =>
-          prev && prev.key === cacheKey ? { ...prev, loading: false, previewError: err.message } : prev,
-        );
-      })
-      .finally(() => {
-        previewInflightRef.current.delete(cacheKey);
-      });
+        setHoverGem((prev) => prev?.key === cacheKey ? { ...prev, ...entry, loading: false } : prev);
+      }).catch((err) => {
+        if (!controller.signal.aborted) setHoverGem((prev) => prev?.key === cacheKey
+          ? { ...prev, loading: false, previewError: err instanceof Error ? err.message : String(err) } : prev);
+      }).finally(() => { if (previewRequest.current === request) previewRequest.current = null; });
+    };
+    // 터치 상세는 즉시 연다. 마우스로 목록을 훑을 때는 120ms 머문 후보만 서버에 요청한다.
+    if (compact) load();
+    else { setHoverGem(null); request.timer = window.setTimeout(load, 120); }
   };
 
   const toWritablePayload = (nextGroups: SkillGroup[]) =>
@@ -815,6 +821,7 @@ export const SkillsTab: React.FC<Props> = ({
       : undefined;
 
   const closeCandidate = () => {
+    cancelPreview();
     setCandidateName(null);
     setHoverGem(null);
   };
@@ -844,36 +851,8 @@ export const SkillsTab: React.FC<Props> = ({
       {/* 상단 PoE2 스킬 슬롯 · 정신력 점유 · 혈통 상한 · 스킬 추가 바 */}
       <div className="skills-board-topbar">
         <div className="skills-board-metrics">
-          {state.presets && state.presets.skillSets.length > 1 && onSelectPreset && (
-            <label
-              className="preset-select-chip"
-              title={t("PoB 스킬 세트 전환", "Switch PoB Skill Set")}
-            >
-              <span className="preset-select-label">{t("스킬 세트", "Skill Set")}</span>
-              <select
-                className="select-field preset-select-control"
-                value={state.presets.activeSkillSetId ?? state.presets.skillSets[0]?.id ?? 1}
-                disabled={busy}
-                aria-label={t("스킬 세트 선택", "Select Skill Set")}
-                onChange={(e) => {
-                  const nextId = Number(e.target.value);
-                  if (
-                    Number.isFinite(nextId) &&
-                    nextId >= 1 &&
-                    nextId !== state.presets?.activeSkillSetId
-                  ) {
-                    onSelectPreset({ skillSetId: nextId });
-                  }
-                }}
-              >
-                {state.presets.skillSets.map((set) => (
-                  <option key={set.id} value={set.id}>
-                    {set.title}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
+          <PresetControls scope="skill" presets={state.presets} busy={Boolean(busy)}
+            onSelect={onSelectPreset} onManage={onOpenPresetManager} />
           {state.game === "poe2" ? (
             <>
               <span className="pill">

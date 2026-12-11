@@ -7,7 +7,9 @@ from collections.abc import Iterable
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
-from hashlib import file_digest
+import gzip
+from hashlib import file_digest, sha256
+import json
 import logging
 import math
 import os
@@ -59,6 +61,27 @@ _ITEM_STATS = {
     "lightningRes": "LightningResist",
     "chaosRes": "ChaosResist",
 }
+
+
+_MAX_STATE_BLOB_CACHE = 128
+
+
+@dataclass(frozen=True)
+class _EncodedBlob:
+    """워커 스레드에서 사전 직렬화·압축된 JSON 응답 캐시 항목."""
+
+    etag: str
+    raw: bytes
+    gzipped: bytes
+
+
+def _encode_blob(payload: Any) -> _EncodedBlob:
+    raw = json.dumps(
+        _clean_json(payload), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    etag = sha256(raw).hexdigest()
+    gzipped = gzip.compress(raw, compresslevel=5, mtime=0)
+    return _EncodedBlob(etag=etag, raw=raw, gzipped=gzipped)
 
 
 def _clean_json(value: Any) -> Any:
@@ -264,6 +287,9 @@ class WebSession:
     verify_saved_stamp: bool = False
     has_uncommitted_snapshot: bool = False
     closed: bool = False
+    last_native_xml: tuple[int, int, str] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def checkpoint(self) -> BuildSnapshot:
         with self.lock:
@@ -345,6 +371,13 @@ class WebSessionManager:
         ] = {}
         self._catalogue_cache: dict[GameId, tuple[_TreeStamp, dict[str, Any]]] = {}
         self._catalogue_locks = {"poe1": threading.Lock(), "poe2": threading.Lock()}
+        # 대용량 공개 JSON(카탈로그·정적 트리)과 읽기 전용 세션 상태의 사전 직렬화·gzip 캐시
+        self._blob_cache: dict[
+            tuple[str, str, str], tuple[_TreeStamp, _EncodedBlob]
+        ] = {}
+        self._state_blob_cache: OrderedDict[
+            tuple[str, int, TreeStamp, str], _EncodedBlob
+        ] = OrderedDict()
 
     def _effective_live_cap(self, *, reserve: int = 0) -> int:
         """예약 워커 수를 제외한 동시 활성 세션 엔진 상한을 계산한다."""
@@ -516,6 +549,7 @@ class WebSessionManager:
         session.engine = None
         session.engine_tree_stamp = None
         session.engine_install = None
+        session.last_native_xml = None
         session.preset_tree_stamps.clear()
         if self._store is not None and not session.has_uncommitted_snapshot:
             with self._lock:
@@ -928,7 +962,13 @@ class WebSessionManager:
                 )
         return rows
 
+    def _purge_state_blob(self, session_id: str) -> None:
+        with self._lock:
+            for key in [k for k in self._state_blob_cache if k[0] == session_id]:
+                self._state_blob_cache.pop(key, None)
+
     def close_session(self, session_id: str) -> bool:
+        self._purge_state_blob(session_id)
         while True:
             with self._lock:
                 session = self._sessions.get(session_id)
@@ -987,7 +1027,17 @@ class WebSessionManager:
             ):
                 raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
             previous_summary = session.summary_cache
-            native_xml = engine.save_xml()
+            # 직전 편집·저장과 동일한 엔진 리비전이면 중복 save_xml 호출(약 17ms)을 생략한다.
+            cached_xml = session.last_native_xml
+            if (
+                cached_xml is not None
+                and cached_xml[0] == id(engine)
+                and cached_xml[1] == engine.revision
+            ):
+                native_xml = cached_xml[2]
+            else:
+                native_xml = engine.save_xml()
+                session.last_native_xml = (id(engine), engine.revision, native_xml)
             native_revision = engine.revision
             try:
                 yield engine, previous, native_xml
@@ -1067,6 +1117,7 @@ class WebSessionManager:
             if extra:
                 state.update(extra)
             xml = engine.save_xml()
+            session.last_native_xml = (id(engine), engine.revision, xml)
             name = state["summary"]["name"]
             if xml != native_before or name != previous.name:
                 version = state["summary"]["treeVersion"]
@@ -1130,6 +1181,41 @@ class WebSessionManager:
                 item_set_id=item_set_id,
                 config_set_id=config_set_id,
             )
+
+        return self.edit(session, "preset", apply, expected_revision)
+
+    def manage_preset(
+        self,
+        session: WebSession,
+        *,
+        scope: str,
+        action: str,
+        name: str | None = None,
+        target_id: int | None = None,
+        target_loadout: str | None = None,
+        keep_class: bool = True,
+        activate: bool = True,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        def apply(engine: Engine) -> None:
+            if not session.preset_tree_stamps:
+                self._read_presets(session, engine)
+            result = engine.manage_preset(
+                scope=scope,
+                action=action,
+                name=name,
+                target_id=target_id,
+                target_loadout=target_loadout,
+                keep_class=keep_class,
+                activate=activate,
+            )
+            # 새 프리셋이 최신 트리 버전으로 생성된 경우 트리 스탬프 맵에 추가해 히스토리 검증을 유지한다.
+            for spec in result.get("presets", {}).get("treeSpecs", []):
+                ver = spec.get("treeVersion")
+                if ver and ver not in session.preset_tree_stamps:
+                    session.preset_tree_stamps[ver] = _tree_data_stamp(
+                        session.game, ver
+                    )
 
         return self.edit(session, "preset", apply, expected_revision)
 
@@ -1217,6 +1303,51 @@ class WebSessionManager:
             ],
         }
 
+    def get_catalogue_blob(self, game: GameId) -> _EncodedBlob:
+        """카탈로그 JSON을 워커 스레드에서 1회 직렬화·gzip 압축해 이벤트 루프 블로킹을 제거한다."""
+        cached = self._native_catalogue(game)
+        version = str(cached["info"]["latestTreeVersion"])
+        stamp = _tree_data_stamp(game, version)
+        blob_key = ("catalogue", game, version)
+        with self._lock:
+            hit = self._blob_cache.get(blob_key)
+            if hit is not None and hit[0] == stamp:
+                return hit[1]
+        blob = _encode_blob(self.get_catalogue(game))
+        with self._lock:
+            self._blob_cache[blob_key] = (stamp, blob)
+        return blob
+
+    def get_static_tree_layout_blob(
+        self, game: GameId, version: str | None = None
+    ) -> _EncodedBlob | None:
+        """세션 워커 없이 정적 패시브 트리 레이아웃의 사전 인코딩·gzip 바이트를 반환한다."""
+        if version is None:
+            layout = self.get_base_tree_layout(game)
+            ver = str(layout["treeVersion"])
+            stamp = _tree_data_stamp(game, ver)
+        else:
+            stamp = _tree_data_stamp(game, version)
+            with self._lock:
+                cached = self._layout_cache.get((game, version))
+            if cached is not None and cached[0] == stamp:
+                ver, layout = version, cached[1]
+            else:
+                base = self.get_base_tree_layout(game)
+                if str(base["treeVersion"]) != version:
+                    return None
+                ver, layout = version, base
+                stamp = _tree_data_stamp(game, ver)
+        blob_key = ("layout", game, ver)
+        with self._lock:
+            hit = self._blob_cache.get(blob_key)
+            if hit is not None and hit[0] == stamp:
+                return hit[1]
+        blob = _encode_blob(layout)
+        with self._lock:
+            self._blob_cache[blob_key] = (stamp, blob)
+        return blob
+
     def cached_character_classes(self, game: GameId) -> dict[str, Any] | None:
         """Read native class metadata already loaded by the game's catalogue."""
         cached = self._cached_catalogue(game)
@@ -1260,6 +1391,12 @@ class WebSessionManager:
             stamp = _tree_data_stamp(*key)
             if session.engine is not None and session.engine_tree_stamp != stamp:
                 self._passivate_locked(session)
+            # 정적 트리 레이아웃이 현재 스탬프로 캐시돼 있으면 Lua 워커를 깨우지 않고 즉시 반환한다.
+            if not include_dynamic:
+                with self._lock:
+                    cached = self._layout_cache.get(key)
+                    if cached is not None and cached[0] == stamp:
+                        return cached[1]
 
             with self.use_engine(session) as engine:
                 if not include_dynamic:
@@ -1278,6 +1415,31 @@ class WebSessionManager:
                     with self._lock:
                         self._layout_cache[key] = (stamp, layout)
                 return layout
+
+    def get_session_tree_layout_blob(
+        self, session: WebSession, *, include_dynamic: bool = False
+    ) -> _EncodedBlob:
+        """세션 트리 레이아웃을 워커 스레드에서 직렬화·압축하며 정적 레이아웃은 전역 캐시를 공유한다."""
+        if not include_dynamic:
+            with session.lock:
+                tree_ver = str(session.summary_cache["treeVersion"])
+                stamp = _tree_data_stamp(session.game, tree_ver)
+                if session.engine is not None and session.engine_tree_stamp != stamp:
+                    self._passivate_locked(session)
+                blob_key = ("layout", session.game, tree_ver)
+                with self._lock:
+                    hit = self._blob_cache.get(blob_key)
+                    if hit is not None and hit[0] == stamp:
+                        return hit[1]
+            layout = self.get_session_tree_layout(session, include_dynamic=False)
+            ver = str(layout["treeVersion"])
+            stamp = _tree_data_stamp(session.game, ver)
+            blob = _encode_blob(layout)
+            with self._lock:
+                self._blob_cache[("layout", session.game, ver)] = (stamp, blob)
+            return blob
+        layout = self.get_session_tree_layout(session, include_dynamic=True)
+        return _encode_blob(layout)
 
     def add_item_icons(self, game: GameId, items: Iterable[dict[str, Any]]) -> None:
         """Attach local artwork URLs to native item and catalogue rows."""
@@ -1384,6 +1546,53 @@ class WebSessionManager:
             state = self._native_state(session, engine)
         return self._state_with_icons(session.game, state)
 
+    def get_session_state_blob(self, session: WebSession) -> _EncodedBlob:
+        """읽기 전용 GET 세션 상태를 리비전·트리스탬프 기준으로 캐시해 공유 빌드 재조회를 워커 없이 처리한다."""
+        with session.lock:
+            if session.closed:
+                raise KeyError(f"세션을 찾을 수 없습니다: {session.session_id}")
+            tree_ver = str(session.summary_cache.get("treeVersion") or "")
+            clean_live = (
+                session.engine is None
+                or session.saved_engine_revision == session.engine.revision
+            )
+            if tree_ver and clean_live and not session.has_uncommitted_snapshot:
+                observed = _observe_tree(session.game, tree_ver)
+                if observed.matches(session.saved_tree_stamp):
+                    cache_key = (
+                        session.session_id,
+                        session.history.revision,
+                        observed.content,
+                        session.name,
+                    )
+                    with self._lock:
+                        cached = self._state_blob_cache.get(cache_key)
+                        if cached is not None:
+                            self._state_blob_cache.move_to_end(cache_key)
+                            return cached
+            state = self.snapshot_state(session)
+            blob = _encode_blob(state)
+            tree_ver = str(state["summary"].get("treeVersion") or "")
+            clean_after = (
+                session.engine is None
+                or session.saved_engine_revision == session.engine.revision
+            )
+            if tree_ver and clean_after and not session.has_uncommitted_snapshot:
+                observed = _observe_tree(session.game, tree_ver)
+                if observed.matches(session.saved_tree_stamp):
+                    cache_key = (
+                        session.session_id,
+                        session.history.revision,
+                        observed.content,
+                        session.name,
+                    )
+                    with self._lock:
+                        self._state_blob_cache[cache_key] = blob
+                        self._state_blob_cache.move_to_end(cache_key)
+                        while len(self._state_blob_cache) > _MAX_STATE_BLOB_CACHE:
+                            self._state_blob_cache.popitem(last=False)
+            return blob
+
     def _initial_state(
         self, opening: AbstractContextManager[tuple[WebSession, Engine]]
     ) -> dict[str, Any]:
@@ -1422,7 +1631,9 @@ class WebSessionManager:
             for n in alloc_nodes
             if n.get("isAttribute")
         }
-        has_dynamic = any(nid >= 0x10000 for nid in allocated_ids)
+        has_dynamic = bool(summary.get("hasDynamicNodes")) or any(
+            nid >= 0x10000 for nid in allocated_ids
+        )
 
         raw_warnings = list(eval_all.get("warnings", ()))
         blocking = blocking_warnings(raw_warnings)

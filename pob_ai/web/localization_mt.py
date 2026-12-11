@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 from http.client import HTTPException
 import json
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
-from threading import Semaphore
+from threading import Lock, Semaphore
 import time
+from types import MappingProxyType
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, build_opener
@@ -32,7 +33,17 @@ _PLACEHOLDER = re.compile(r"[+-]?#%?|\{\w+(?::[^{}\r\n]+)?\}|%(?:\d+\$)?[-+0-9.]
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _CACHE_KEY = re.compile(r"[0-9a-f]{64}")
 _PROVIDER_SLOT = Semaphore(1)
+#: How long a batch waits for the batch ahead of it. Tooltips translate a few lines, so the
+#: batch ahead usually finishes well inside this and leaves the waiter's lines cached.
+_SLOT_WAIT = 4.0
+#: Batches that may wait at once. Each waits on a server thread that every other request
+#: shares, so the queue is short and a batch beyond it is refused at once.
+_WAITING = Semaphore(4)
 _next_request_at = 0.0
+#: Parsed cache files by path, with the (mtime_ns, size) they were parsed at. Every tooltip
+#: hover asks for its lines, and parsing a full cache file took tens of milliseconds.
+_parsed_caches: dict[Path, tuple[tuple[int, int], Mapping[str, str]]] = {}
+_parsed_caches_lock = Lock()
 
 
 class TranslationInputError(ValueError):
@@ -44,7 +55,7 @@ class TranslationError(RuntimeError):
 
 
 class TranslationBusyError(TranslationError):
-    """Another batch is already contacting the upstream translation service."""
+    """Other batches held the upstream translation service for longer than a batch waits."""
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -85,7 +96,38 @@ def _source_keys(texts: Sequence[str]) -> dict[str, str]:
     return keys
 
 
-def _read_cache(path: Path) -> dict[str, str]:
+def _cache_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise TranslationError(
+            "The temporary translation cache could not be read."
+        ) from None
+    return status.st_mtime_ns, status.st_size
+
+
+def _read_cache(path: Path) -> Mapping[str, str]:
+    """The cache file's entries, parsed again only after the file changed."""
+    stamp = _cache_stamp(path)
+    if stamp is None:
+        with _parsed_caches_lock:
+            _parsed_caches.pop(path, None)
+        return MappingProxyType({})
+    with _parsed_caches_lock:
+        parsed = _parsed_caches.get(path)
+    if parsed is not None and parsed[0] == stamp:
+        return parsed[1]
+    # Stamped before reading: a write that lands in between leaves a stale stamp, so the next
+    # call parses the file again rather than keeping the older entries.
+    cache = MappingProxyType(_parse_cache(path))
+    with _parsed_caches_lock:
+        _parsed_caches[path] = (stamp, cache)
+    return cache
+
+
+def _parse_cache(path: Path) -> dict[str, str]:
     try:
         with path.open("rb") as file:
             raw = file.read(_MAX_CACHE_BYTES + 1)
@@ -113,7 +155,7 @@ def _read_cache(path: Path) -> dict[str, str]:
     return cache
 
 
-def _write_cache(path: Path, cache: dict[str, str]) -> None:
+def _write_cache(path: Path, cache: Mapping[str, str]) -> None:
     keep = dict(list(cache.items())[-_MAX_CACHE_ENTRIES:])
     temporary = None
     try:
@@ -125,6 +167,8 @@ def _write_cache(path: Path, cache: dict[str, str]) -> None:
             json.dump(keep, file, ensure_ascii=False, separators=(",", ":"))
         temporary.replace(path)
     except OSError:
+        with _parsed_caches_lock:
+            _parsed_caches.pop(path, None)
         raise TranslationError(
             "The temporary translation cache could not be saved."
         ) from None
@@ -132,6 +176,39 @@ def _write_cache(path: Path, cache: dict[str, str]) -> None:
         if temporary is not None:
             with suppress(OSError):
                 temporary.unlink(missing_ok=True)
+    try:
+        status = path.stat()
+    except OSError:
+        # The file is written; the next read parses it and reports what is wrong with it.
+        with _parsed_caches_lock:
+            _parsed_caches.pop(path, None)
+        return
+    with _parsed_caches_lock:
+        _parsed_caches[path] = (
+            (status.st_mtime_ns, status.st_size),
+            MappingProxyType(keep),
+        )
+
+
+@contextmanager
+def _provider_slot() -> Iterator[None]:
+    """Hold the one provider slot after the batches ahead, or refuse the batch as busy."""
+    if not _WAITING.acquire(blocking=False):
+        raise TranslationBusyError(
+            "The temporary translation service is busy. Try again shortly."
+        )
+    try:
+        acquired = _PROVIDER_SLOT.acquire(timeout=_SLOT_WAIT)
+    finally:
+        _WAITING.release()
+    if not acquired:
+        raise TranslationBusyError(
+            "The temporary translation service is busy. Try again shortly."
+        )
+    try:
+        yield
+    finally:
+        _PROVIDER_SLOT.release()
 
 
 def _translate(text: str, deadline: float) -> str:
@@ -221,12 +298,8 @@ def translate_texts(texts: Sequence[str], *, cache_path: Path) -> dict[str, str]
     cache = _read_cache(cache_path)
     if all(key in cache for key in keys.values()):
         return {text: cache[key] for text, key in keys.items()}
-    if not _PROVIDER_SLOT.acquire(blocking=False):
-        raise TranslationBusyError(
-            "The temporary translation service is busy. Try again shortly."
-        )
-    try:
-        # A preceding request may have published these translations before the slot opened.
+    with _provider_slot():
+        # The batch ahead may have translated these lines while this one waited.
         cache = _read_cache(cache_path)
         deadline = time.monotonic() + _BATCH_TIMEOUT
         missing = {
@@ -234,9 +307,7 @@ def translate_texts(texts: Sequence[str], *, cache_path: Path) -> dict[str, str]
             for text, key in keys.items()
             if key not in cache
         }
-        cache.update(missing)
         if missing:
+            cache = {**cache, **missing}
             _write_cache(cache_path, cache)
         return {text: cache[key] for text, key in keys.items()}
-    finally:
-        _PROVIDER_SLOT.release()

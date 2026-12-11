@@ -1473,6 +1473,96 @@ table.cmp-table th {
   color: var(--tt-sub);
 }
 
+/* 특수·히든 패시브 유형 배지 및 해금 조건 안내 박스 */
+.poe-tt-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.poe-tt-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  letter-spacing: 0.2px;
+}
+
+.poe-tt-badge.badge-oracle {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.48);
+}
+
+.poe-tt-badge.badge-conditional {
+  color: #c4b5fd;
+  background: rgba(139, 92, 246, 0.18);
+  border-color: rgba(167, 139, 250, 0.52);
+}
+
+.poe-tt-badge.badge-anoint {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.48);
+}
+
+.poe-tt-badge.badge-sinister {
+  color: #fda4af;
+  background: rgba(225, 29, 72, 0.18);
+  border-color: rgba(251, 113, 133, 0.52);
+}
+
+.poe-tt-badge.badge-free {
+  color: #7dd3fc;
+  background: rgba(14, 165, 233, 0.16);
+  border-color: rgba(56, 189, 248, 0.48);
+}
+
+.poe-tt-hidden-box {
+  margin-top: 7px;
+  padding: 6px 9px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  font-size: 11px;
+  line-height: 1.38;
+  text-align: center;
+}
+
+.poe-tt-hidden-title {
+  font-size: 10px;
+  font-weight: 700;
+  color: #cbd5e1;
+  letter-spacing: 0.3px;
+  margin-bottom: 3px;
+}
+
+.poe-tt-hidden-list {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 3px 8px;
+}
+
+.poe-tt-hidden-req.is-met {
+  color: #86efac;
+}
+
+.poe-tt-hidden-req.is-missing {
+  color: #94a3b8;
+}
+
+.poe-tt-hidden-summary {
+  color: #cbd5e1;
+  word-break: keep-all;
+}
+
 /* PoE 툴팁 좌우 장식 엔드캡 */
 .poe-tt-cap {
   position: absolute;

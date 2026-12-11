@@ -16,7 +16,10 @@ every build.
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass
+from threading import Lock
+from types import MappingProxyType
 from typing import Any
 
 from pob_ai.engine import Engine
@@ -437,6 +440,58 @@ def _lineage_limits(skills: dict[str, Any]) -> dict[str, Any]:
     return {"limit": limit, "exceeded": exceeded}
 
 
+@dataclass(frozen=True)
+class _GemFacts:
+    """What the PoE2 gem audit reads about one catalogue gem."""
+
+    #: "item" or "tree" when only equipment or a passive grants the skill.
+    granted_by: str | None
+    #: The character level each gem level requires.
+    character_levels: Mapping[int, int]
+
+
+#: A worker loads PoB's gem catalogue once, so a PoB release's catalogue never changes in a
+#: running process. Reading it costs about 50 ms and 1.1 MB of JSON; the web editor described
+#: every state it built and read it each time.
+_GEM_FACTS: dict[tuple[str, str, int], Mapping[tuple[str, bool], _GemFacts]] = {}
+_GEM_FACTS_LOCK = Lock()
+
+
+def _poe2_gem_facts(engine: Engine) -> Mapping[tuple[str, bool], _GemFacts]:
+    """The audit's read-only view of the gem catalogue, read once per PoB release."""
+    info = engine.info
+    key = (engine.game, str(info["pobVersion"]), int(info["counts"]["gems"]))
+    facts = _GEM_FACTS.get(key)
+    if facts is not None:
+        return facts
+    with _GEM_FACTS_LOCK:
+        facts = _GEM_FACTS.get(key)
+        if facts is None:
+            facts = MappingProxyType(
+                {
+                    (gem["name"], bool(gem.get("support"))): _GemFacts(
+                        granted_by=(
+                            "item"
+                            if gem.get("fromItem")
+                            else "tree"
+                            if gem.get("fromTree")
+                            else None
+                        ),
+                        character_levels=MappingProxyType(
+                            {
+                                int(entry["level"]): int(entry["character"])
+                                for entry in gem.get("requirements", ())
+                                if "level" in entry and "character" in entry
+                            }
+                        ),
+                    )
+                    for gem in engine.gems(types=True, requirements=True)
+                }
+            )
+            _GEM_FACTS[key] = facts
+    return facts
+
+
 def _poe2_gem_audit(
     engine: Engine, skills: dict[str, Any], character_level: int
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -450,10 +505,7 @@ def _poe2_gem_audit(
     ]
     if not groups:
         return manual_granted, level_violations
-    catalogue = {
-        (gem["name"], bool(gem.get("support"))): gem
-        for gem in engine.gems(types=True, requirements=True)
-    }
+    catalogue = _poe2_gem_facts(engine)
     for group in groups:
         for gem in group.get("gems", ()):
             if (
@@ -462,25 +514,19 @@ def _poe2_gem_audit(
                 or gem.get("sourcePassive")
             ):
                 continue
-            meta = catalogue.get((gem["name"], bool(gem.get("support"))))
-            if meta is None:
+            facts = catalogue.get((gem["name"], bool(gem.get("support"))))
+            if facts is None:
                 continue
-            if meta.get("fromItem") or meta.get("fromTree"):
-                origin = "item" if meta.get("fromItem") else "tree"
+            if facts.granted_by is not None:
                 manual_granted.append(
                     {
                         "group": group["index"],
                         "name": gem["name"],
-                        "origin": origin,
+                        "origin": facts.granted_by,
                     }
                 )
-            reqs = {
-                int(entry["level"]): int(entry["character"])
-                for entry in meta.get("requirements", ())
-                if "level" in entry and "character" in entry
-            }
             gem_level = int(gem.get("level") or 1)
-            required_level = reqs.get(gem_level)
+            required_level = facts.character_levels.get(gem_level)
             if required_level is not None and required_level > character_level:
                 level_violations.append(
                     {

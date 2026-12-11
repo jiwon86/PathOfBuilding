@@ -12,6 +12,23 @@ local function summary()
 	local spec = build.spec
 	local activeSet = build.itemsTab and build.itemsTab.activeItemSet
 	local activeWeaponSet = activeSet and (activeSet.useSecondWeaponSet and 2 or 1) or nil
+	-- 미할당 클러스터·타임리스·반경 주얼 및 노드 치환 여부까지 네이티브 상태에서 정확히 판별한다.
+	local hasDynamicNodes = (spec.subGraphs ~= nil and next(spec.subGraphs) ~= nil)
+		or (spec.hashOverrides ~= nil and next(spec.hashOverrides) ~= nil)
+	if not hasDynamicNodes and build.itemsTab and build.itemsTab.slots then
+		for _, slot in pairs(build.itemsTab.slots) do
+			if slot.nodeId and spec.allocNodes and spec.allocNodes[slot.nodeId] and (slot.selItemId or 0) ~= 0 then
+				local item = build.itemsTab.items[slot.selItemId]
+				if item and (item.clusterJewel or item.jewelRadiusIndex or item.type == "Timeless Jewel"
+					or (item.baseName and (item.baseName:find("Cluster Jewel", 1, true)
+						or item.baseName:find("Timeless Jewel", 1, true)
+						or item.baseName:find("Time-Lost", 1, true)))) then
+					hasDynamicNodes = true
+					break
+				end
+			end
+		end
+	end
 	return support.object({
 		name = build.buildName,
 		level = build.characterLevel,
@@ -24,6 +41,7 @@ local function summary()
 		activeWeaponSet = activeWeaponSet,
 		mainSocketGroup = build.mainSocketGroup,
 		socketGroupCount = #build.skillsTab.socketGroupList,
+		hasDynamicNodes = hasDynamicNodes,
 	})
 end
 
@@ -636,6 +654,609 @@ commands["build.select_preset"] = function(params)
 	local result = support.object({ summary = summary(), presets = presets() })
 	result.displaced = support.displacedSlots(stored)
 	return result
+end
+
+-- UTF-8 문자열의 문자 수를 센다(한글 등 멀티바이트 이름 길이 검증용).
+local function utf8Len(text)
+	local count = 0
+	for i = 1, #text do
+		local b = text:byte(i)
+		if b < 128 or b >= 192 then
+			count = count + 1
+		end
+	end
+	return count
+end
+
+-- 프리셋·세트 이름 공백 정리 및 유효성 검사(1~60자, 제어문자 금지).
+local function cleanPresetName(raw)
+	if type(raw) ~= "string" then
+		support.fail("invalid_argument", "name must be a nonempty string")
+	end
+	local trimmed = raw:match("^%s*(.-)%s*$")
+	if trimmed == "" or trimmed:find("%c") then
+		support.fail("invalid_argument", "preset name must be nonempty and contain no control characters")
+	end
+	if utf8Len(trimmed) > 60 then
+		support.fail("invalid_argument", "preset name must be 60 characters or fewer")
+	end
+	if trimmed:find("%{[%w,]+%}") then
+		support.fail("invalid_argument", "preset name cannot contain PoB special link tokens like {id}")
+	end
+	return trimmed
+end
+
+-- 삭제된 빈 번호가 있어도 기존 세트를 덮어쓰지 않는 가장 작은 미사용 ID를 반환한다.
+local function nextFreeSetId(sets)
+	local id = 1
+	while sets[id] ~= nil do
+		id = id + 1
+	end
+	return id
+end
+
+local function findOrderIndex(orderList, targetId)
+	for idx, id in ipairs(orderList) do
+		if id == targetId then
+			return idx
+		end
+	end
+	return nil
+end
+
+-- 현재 활성 장비 슬롯·룬 선택을 activeItemSet에 반영해 복제 시 장비 유실을 방지한다.
+local function flushActiveItemSet()
+	local itemsTab = build.itemsTab
+	local curSet = itemsTab and itemsTab.activeItemSet
+	if not curSet then
+		return
+	end
+	for slotName, slot in pairs(itemsTab.slots) do
+		if not slot.nodeId then
+			curSet[slotName] = curSet[slotName] or { }
+			curSet[slotName].selItemId = slot.selItemId
+			curSet[slotName].active = slot.active
+			curSet[slotName].note = slot.note
+		end
+	end
+	if itemsTab.runeSlots then
+		for slotName, slot in pairs(itemsTab.runeSlots) do
+			local sel = slot.GetSelValue and slot:GetSelValue()
+			curSet[slotName] = { runeName = (sel and sel.name) or "None" }
+		end
+	end
+end
+
+-- 현재 활성 트리 스펙에 장착된 주얼 ID를 spec.jewels에 반영해 복제 시 주얼 유실을 방지한다.
+local function flushActiveSpecJewels()
+	local spec = build.spec
+	local itemsTab = build.itemsTab
+	if not (spec and itemsTab and itemsTab.slots) then
+		return
+	end
+	for _, slot in pairs(itemsTab.slots) do
+		if slot.nodeId then
+			spec.jewels[slot.nodeId] = slot.selItemId
+		end
+	end
+end
+
+local function hasDuplicateTreeTitle(title, excludeSpecId)
+	for id, spec in ipairs(build.treeTab.specList) do
+		if id ~= excludeSpecId and setTitle(spec.title) == title then
+			return true
+		end
+	end
+	return false
+end
+
+local function hasDuplicateSetTitle(orderList, sets, title, excludeId)
+	for _, id in ipairs(orderList) do
+		if id ~= excludeId and sets[id] and setTitle(sets[id].title) == title then
+			return true
+		end
+	end
+	return false
+end
+
+local function createEmptyTreeSpec(title, keepClass)
+	local treeTab = build.treeTab
+	local currentSpec = treeTab.specList[treeTab.activeSpec]
+	local newSpec = new("PassiveSpec"):PassiveSpec(build, latestTreeVersion)
+	newSpec.title = title
+	if keepClass and currentSpec and currentSpec.curClassId ~= nil then
+		newSpec:SelectClass(currentSpec.curClassId)
+		if currentSpec.curAscendClassId and currentSpec.curAscendClassId > 0 then
+			newSpec:SelectAscendClass(currentSpec.curAscendClassId)
+		end
+		if currentSpec.curSecondaryAscendClassId and currentSpec.curSecondaryAscendClassId > 0
+			and newSpec.SelectSecondaryAscendClass then
+			newSpec:SelectSecondaryAscendClass(currentSpec.curSecondaryAscendClassId)
+		end
+	end
+	table.insert(treeTab.specList, newSpec)
+	newSpec.id = #treeTab.specList
+	treeTab.modFlag = true
+	return #treeTab.specList
+end
+
+local function duplicateTreeSpec(sourceSpecId, title)
+	local treeTab = build.treeTab
+	if sourceSpecId == treeTab.activeSpec then
+		flushActiveSpecJewels()
+	end
+	local newSpec = treeTab:CopyTree(sourceSpecId, title)
+	newSpec.title = title
+	treeTab.modFlag = true
+	return #treeTab.specList
+end
+
+local function createEmptySkillSet(title)
+	local skillsTab = build.skillsTab
+	local id = nextFreeSetId(skillsTab.skillSets)
+	skillsTab:NewSkillSet(id, title)
+	return id
+end
+
+local function duplicateSkillSetSafe(sourceId, title)
+	local skillsTab = build.skillsTab
+	local freeId = nextFreeSetId(skillsTab.skillSets)
+	local rawSlot = #skillsTab.skillSets + 1
+	local displaced = (rawSlot ~= freeId) and skillsTab.skillSets[rawSlot] or nil
+	local newSet = skillsTab:CopySkillSet(sourceId, title)
+	if newSet.id ~= freeId then
+		-- 상류 CopySkillSet의 #skillSets+1 충돌을 방지하고 빈 ID로 안전하게 배치한다.
+		skillsTab.skillSets[newSet.id] = displaced
+		newSet.id = freeId
+		skillsTab.skillSets[freeId] = newSet
+		skillsTab.skillSetOrderList[#skillsTab.skillSetOrderList] = freeId
+	end
+	skillsTab.modFlag = true
+	return freeId
+end
+
+local function createEmptyItemSet(title)
+	local itemsTab = build.itemsTab
+	local id = nextFreeSetId(itemsTab.itemSets)
+	itemsTab:NewItemSet(id, title)
+	return id
+end
+
+local function duplicateItemSetSafe(sourceId, title)
+	local itemsTab = build.itemsTab
+	if sourceId == itemsTab.activeItemSetId then
+		flushActiveItemSet()
+	end
+	local id = nextFreeSetId(itemsTab.itemSets)
+	local newSet = copyTable(itemsTab.itemSets[sourceId])
+	newSet.id = id
+	newSet.title = title
+	itemsTab.itemSets[id] = newSet
+	table.insert(itemsTab.itemSetOrderList, id)
+	itemsTab.modFlag = true
+	return id
+end
+
+local function createEmptyConfigSet(title)
+	local configTab = build.configTab
+	local id = nextFreeSetId(configTab.configSets)
+	configTab:NewConfigSet(id, title)
+	return id
+end
+
+local function duplicateConfigSetSafe(sourceId, title)
+	local configTab = build.configTab
+	local id = nextFreeSetId(configTab.configSets)
+	local newSet = copyTable(configTab.configSets[sourceId])
+	newSet.id = id
+	newSet.title = title
+	configTab.configSets[id] = newSet
+	table.insert(configTab.configSetOrderList, id)
+	configTab.modFlag = true
+	return id
+end
+
+-- 트리 스펙을 안전하게 제거하고 activeSpec 인덱스를 보정한다.
+local function deleteTreeSpecAt(specId)
+	local treeTab = build.treeTab
+	if #treeTab.specList <= 1 then
+		support.fail("invalid_argument", "cannot delete the last passive tree spec")
+	end
+	local wasActive = (specId == treeTab.activeSpec)
+	table.remove(treeTab.specList, specId)
+	for i, spec in ipairs(treeTab.specList) do
+		spec.id = i
+	end
+	treeTab.modFlag = true
+	if wasActive then
+		local nextSpecId = math.min(specId, #treeTab.specList)
+		treeTab:SetActiveSpec(nextSpecId, true)
+	elseif specId < treeTab.activeSpec then
+		treeTab.activeSpec = treeTab.activeSpec - 1
+		if build.itemsTab and build.itemsTab.controls and build.itemsTab.controls.specSelect then
+			build.itemsTab.controls.specSelect.selIndex = treeTab.activeSpec
+		end
+	end
+end
+
+local function deleteOrderedSet(orderList, sets, activeId, targetId, deleteFn, setActiveFn, kind)
+	if #orderList <= 1 then
+		support.fail("invalid_argument", "cannot delete the last " .. kind)
+	end
+	local idx = findOrderIndex(orderList, targetId)
+	if not idx or not sets[targetId] then
+		support.fail("invalid_argument", kind .. " " .. tostring(targetId) .. " does not exist")
+	end
+	local wasActive = (targetId == activeId)
+	deleteFn(targetId, idx)
+	if wasActive then
+		local nextIdx = math.min(idx, #orderList)
+		setActiveFn(orderList[nextIdx])
+	end
+end
+
+--- 통합 프리셋(Loadout) 및 개별 탭 세트(트리·스킬·장비·전투 설정)를 생성·복제·이름 변경·삭제한다.
+commands["build.manage_preset"] = function(params)
+	support.requireBuild()
+	local scope = support.required(params, "scope", "string")
+	local action = support.required(params, "action", "string")
+	if scope ~= "loadout" and scope ~= "tree" and scope ~= "skill" and scope ~= "item" and scope ~= "config" then
+		support.fail("invalid_argument", "scope must be loadout, tree, skill, item or config")
+	end
+	if action ~= "create" and action ~= "duplicate" and action ~= "rename" and action ~= "delete" then
+		support.fail("invalid_argument", "action must be create, duplicate, rename or delete")
+	end
+	local keepClass = support.optional(params, "keepClass", "boolean", true)
+	local activate = support.optional(params, "activate", "boolean", true)
+	local name
+	if action == "create" or action == "duplicate" or action == "rename" then
+		name = cleanPresetName(support.required(params, "name", "string"))
+	end
+
+	local treeTab, skillsTab, itemsTab, configTab = build.treeTab, build.skillsTab, build.itemsTab, build.configTab
+	withoutLoadoutPick(function()
+		build:SyncLoadouts()
+	end)
+
+	if scope == "loadout" then
+		if action == "create" then
+			if hasDuplicateTreeTitle(name)
+				or hasDuplicateSetTitle(skillsTab.skillSetOrderList, skillsTab.skillSets, name)
+				or hasDuplicateSetTitle(itemsTab.itemSetOrderList, itemsTab.itemSets, name)
+				or hasDuplicateSetTitle(configTab.configSetOrderList, configTab.configSets, name) then
+				support.fail("invalid_argument", "a preset named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				local specId = createEmptyTreeSpec(name, keepClass)
+				local skillId = createEmptySkillSet(name)
+				local itemId = createEmptyItemSet(name)
+				local configId = createEmptyConfigSet(name)
+				if activate then
+					treeTab:SetActiveSpec(specId, true)
+					itemsTab:SetActiveItemSet(itemId, true)
+					skillsTab:SetActiveSkillSet(skillId, true)
+					configTab:SetActiveConfigSet(configId, false, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "duplicate" then
+			if hasDuplicateTreeTitle(name)
+				or hasDuplicateSetTitle(skillsTab.skillSetOrderList, skillsTab.skillSets, name)
+				or hasDuplicateSetTitle(itemsTab.itemSetOrderList, itemsTab.itemSets, name)
+				or hasDuplicateSetTitle(configTab.configSetOrderList, configTab.configSets, name) then
+				support.fail("invalid_argument", "a preset named '" .. name .. "' already exists")
+			end
+			local source
+			local targetLoadout = support.optional(params, "targetLoadout", "string")
+			if targetLoadout and targetLoadout ~= "" then
+				source = namedLoadout(targetLoadout)
+			else
+				-- 대상 로드아웃 미지정 시 현재 활성화된 4개 탭 조합을 그대로 복제해 통합 프리셋으로 만든다.
+				source = activeSets()
+			end
+			withoutLoadoutPick(function()
+				local specId = duplicateTreeSpec(source.specId, name)
+				local skillId = duplicateSkillSetSafe(source.skillSetId, name)
+				local itemId = duplicateItemSetSafe(source.itemSetId, name)
+				local configId = duplicateConfigSetSafe(source.configSetId, name)
+				if activate then
+					treeTab:SetActiveSpec(specId, true)
+					itemsTab:SetActiveItemSet(itemId, true)
+					skillsTab:SetActiveSkillSet(skillId, true)
+					configTab:SetActiveConfigSet(configId, false, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "rename" then
+			local targetLoadout = support.required(params, "targetLoadout", "string")
+			local loadout = namedLoadout(targetLoadout)
+			local oldTitle = loadout.name
+			if hasDuplicateTreeTitle(name, loadout.specId) then
+				support.fail("invalid_argument", "a preset named '" .. name .. "' already exists")
+			end
+			local onlySpec = (#treeTab.specList == 1)
+			local renameSkill = loadout.skillSetId and skillsTab.skillSets[loadout.skillSetId]
+				and (setTitle(skillsTab.skillSets[loadout.skillSetId].title) == oldTitle
+					or (onlySpec and #skillsTab.skillSetOrderList == 1))
+			local renameItem = loadout.itemSetId and itemsTab.itemSets[loadout.itemSetId]
+				and (setTitle(itemsTab.itemSets[loadout.itemSetId].title) == oldTitle
+					or (onlySpec and #itemsTab.itemSetOrderList == 1))
+			local renameConfig = loadout.configSetId and configTab.configSets[loadout.configSetId]
+				and (setTitle(configTab.configSets[loadout.configSetId].title) == oldTitle
+					or (onlySpec and #configTab.configSetOrderList == 1))
+			if (renameSkill and hasDuplicateSetTitle(skillsTab.skillSetOrderList, skillsTab.skillSets, name, loadout.skillSetId))
+				or (renameItem and hasDuplicateSetTitle(itemsTab.itemSetOrderList, itemsTab.itemSets, name, loadout.itemSetId))
+				or (renameConfig and hasDuplicateSetTitle(configTab.configSetOrderList, configTab.configSets, name, loadout.configSetId)) then
+				support.fail("invalid_argument", "a preset named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				treeTab.specList[loadout.specId].title = name
+				treeTab.modFlag = true
+				if renameSkill then
+					skillsTab:RenameSkillSet(loadout.skillSetId, name)
+				end
+				if renameItem then
+					itemsTab:RenameItemSet(loadout.itemSetId, name)
+				end
+				if renameConfig then
+					configTab:RenameConfigSet(loadout.configSetId, name)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "delete" then
+			if #treeTab.specList <= 1 then
+				support.fail("invalid_argument", "cannot delete the last loadout")
+			end
+			local targetLoadout = support.required(params, "targetLoadout", "string")
+			local loadout = namedLoadout(targetLoadout)
+			local oldTitle = loadout.name
+			withoutLoadoutPick(function()
+				deleteTreeSpecAt(loadout.specId)
+				if loadout.itemSetId and #itemsTab.itemSetOrderList > 1
+					and itemsTab.itemSets[loadout.itemSetId]
+					and setTitle(itemsTab.itemSets[loadout.itemSetId].title) == oldTitle then
+					deleteOrderedSet(
+						itemsTab.itemSetOrderList, itemsTab.itemSets, itemsTab.activeItemSetId, loadout.itemSetId,
+						function(id, idx) itemsTab:DeleteItemSet(id, idx) end,
+						function(id) itemsTab:SetActiveItemSet(id, true) end,
+						"item set"
+					)
+				end
+				if loadout.skillSetId and #skillsTab.skillSetOrderList > 1
+					and skillsTab.skillSets[loadout.skillSetId]
+					and setTitle(skillsTab.skillSets[loadout.skillSetId].title) == oldTitle then
+					deleteOrderedSet(
+						skillsTab.skillSetOrderList, skillsTab.skillSets, skillsTab.activeSkillSetId, loadout.skillSetId,
+						function(id, idx) skillsTab:DeleteSkillSet(id, idx) end,
+						function(id) skillsTab:SetActiveSkillSet(id, true) end,
+						"skill set"
+					)
+				end
+				if loadout.configSetId and #configTab.configSetOrderList > 1
+					and configTab.configSets[loadout.configSetId]
+					and setTitle(configTab.configSets[loadout.configSetId].title) == oldTitle then
+					deleteOrderedSet(
+						configTab.configSetOrderList, configTab.configSets, configTab.activeConfigSetId, loadout.configSetId,
+						function(id, idx) configTab:DeleteConfigSet(id, idx) end,
+						function(id) configTab:SetActiveConfigSet(id, false, true) end,
+						"config set"
+					)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		end
+	elseif scope == "tree" then
+		local targetId = requestedSetId(params, "targetId", "tree spec", function(id)
+			return treeTab.specList[id] ~= nil
+		end)
+		if action == "create" then
+			if hasDuplicateTreeTitle(name) then
+				support.fail("invalid_argument", "a tree spec named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				local specId = createEmptyTreeSpec(name, keepClass)
+				if activate then
+					treeTab:SetActiveSpec(specId, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "duplicate" then
+			if hasDuplicateTreeTitle(name) then
+				support.fail("invalid_argument", "a tree spec named '" .. name .. "' already exists")
+			end
+			local sourceId = targetId or treeTab.activeSpec
+			withoutLoadoutPick(function()
+				local specId = duplicateTreeSpec(sourceId, name)
+				if activate then
+					treeTab:SetActiveSpec(specId, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "rename" then
+			local id = targetId or treeTab.activeSpec
+			if hasDuplicateTreeTitle(name, id) then
+				support.fail("invalid_argument", "a tree spec named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				treeTab.specList[id].title = name
+				treeTab.modFlag = true
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "delete" then
+			local id = targetId or support.fail("invalid_argument", "targetId is required to delete a tree spec")
+			withoutLoadoutPick(function()
+				deleteTreeSpecAt(id)
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		end
+	elseif scope == "skill" then
+		local targetId = requestedSetId(params, "targetId", "skill set", function(id)
+			return skillsTab.skillSets[id] ~= nil
+		end)
+		if action == "create" then
+			if hasDuplicateSetTitle(skillsTab.skillSetOrderList, skillsTab.skillSets, name) then
+				support.fail("invalid_argument", "a skill set named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				local id = createEmptySkillSet(name)
+				if activate then
+					skillsTab:SetActiveSkillSet(id, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "duplicate" then
+			if hasDuplicateSetTitle(skillsTab.skillSetOrderList, skillsTab.skillSets, name) then
+				support.fail("invalid_argument", "a skill set named '" .. name .. "' already exists")
+			end
+			local sourceId = targetId or skillsTab.activeSkillSetId
+			withoutLoadoutPick(function()
+				local id = duplicateSkillSetSafe(sourceId, name)
+				if activate then
+					skillsTab:SetActiveSkillSet(id, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "rename" then
+			local id = targetId or skillsTab.activeSkillSetId
+			if hasDuplicateSetTitle(skillsTab.skillSetOrderList, skillsTab.skillSets, name, id) then
+				support.fail("invalid_argument", "a skill set named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				skillsTab:RenameSkillSet(id, name)
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "delete" then
+			local id = targetId or support.fail("invalid_argument", "targetId is required to delete a skill set")
+			withoutLoadoutPick(function()
+				deleteOrderedSet(
+					skillsTab.skillSetOrderList, skillsTab.skillSets, skillsTab.activeSkillSetId, id,
+					function(sid, idx) skillsTab:DeleteSkillSet(sid, idx) end,
+					function(sid) skillsTab:SetActiveSkillSet(sid, true) end,
+					"skill set"
+				)
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		end
+	elseif scope == "item" then
+		local targetId = requestedSetId(params, "targetId", "item set", function(id)
+			return itemsTab.itemSets[id] ~= nil
+		end)
+		if action == "create" then
+			if hasDuplicateSetTitle(itemsTab.itemSetOrderList, itemsTab.itemSets, name) then
+				support.fail("invalid_argument", "an item set named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				local id = createEmptyItemSet(name)
+				if activate then
+					itemsTab:SetActiveItemSet(id, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "duplicate" then
+			if hasDuplicateSetTitle(itemsTab.itemSetOrderList, itemsTab.itemSets, name) then
+				support.fail("invalid_argument", "an item set named '" .. name .. "' already exists")
+			end
+			local sourceId = targetId or itemsTab.activeItemSetId
+			withoutLoadoutPick(function()
+				local id = duplicateItemSetSafe(sourceId, name)
+				if activate then
+					itemsTab:SetActiveItemSet(id, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "rename" then
+			local id = targetId or itemsTab.activeItemSetId
+			if hasDuplicateSetTitle(itemsTab.itemSetOrderList, itemsTab.itemSets, name, id) then
+				support.fail("invalid_argument", "an item set named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				itemsTab:RenameItemSet(id, name)
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "delete" then
+			local id = targetId or support.fail("invalid_argument", "targetId is required to delete an item set")
+			withoutLoadoutPick(function()
+				deleteOrderedSet(
+					itemsTab.itemSetOrderList, itemsTab.itemSets, itemsTab.activeItemSetId, id,
+					function(iid, idx) itemsTab:DeleteItemSet(iid, idx) end,
+					function(iid) itemsTab:SetActiveItemSet(iid, true) end,
+					"item set"
+				)
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		end
+	elseif scope == "config" then
+		local targetId = requestedSetId(params, "targetId", "config set", function(id)
+			return configTab.configSets[id] ~= nil
+		end)
+		if action == "create" then
+			if hasDuplicateSetTitle(configTab.configSetOrderList, configTab.configSets, name) then
+				support.fail("invalid_argument", "a config set named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				local id = createEmptyConfigSet(name)
+				if activate then
+					configTab:SetActiveConfigSet(id, false, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "duplicate" then
+			if hasDuplicateSetTitle(configTab.configSetOrderList, configTab.configSets, name) then
+				support.fail("invalid_argument", "a config set named '" .. name .. "' already exists")
+			end
+			local sourceId = targetId or configTab.activeConfigSetId
+			withoutLoadoutPick(function()
+				local id = duplicateConfigSetSafe(sourceId, name)
+				if activate then
+					configTab:SetActiveConfigSet(id, false, true)
+				end
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "rename" then
+			local id = targetId or configTab.activeConfigSetId
+			if hasDuplicateSetTitle(configTab.configSetOrderList, configTab.configSets, name, id) then
+				support.fail("invalid_argument", "a config set named '" .. name .. "' already exists")
+			end
+			withoutLoadoutPick(function()
+				configTab:RenameConfigSet(id, name)
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		elseif action == "delete" then
+			local id = targetId or support.fail("invalid_argument", "targetId is required to delete a config set")
+			withoutLoadoutPick(function()
+				deleteOrderedSet(
+					configTab.configSetOrderList, configTab.configSets, configTab.activeConfigSetId, id,
+					function(cid, idx) configTab:DeleteConfigSet(cid, idx) end,
+					function(cid) configTab:SetActiveConfigSet(cid, false, true) end,
+					"config set"
+				)
+				build.modFlag = true
+				build:SyncLoadouts()
+			end)
+		end
+	end
+
+	support.rebuild()
+	return support.object({ summary = summary(), presets = presets() })
 end
 
 return commands

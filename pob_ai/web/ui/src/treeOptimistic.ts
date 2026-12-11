@@ -614,7 +614,7 @@ function nodePoints(graph: TreeGraph, items: TreeItemEffects, id: number, mode: 
   const counts: PointCounts = { used: 0, ascendancy: 0, secondary: 0, sockets: 0, ws1: 0, ws2: 0 };
   const node = graph.nodes.get(id);
   if (!node) return counts;
-  if (!isStart(node) && !items.grantedNodeIds.has(id)) {
+  if (!isStart(node) && !node.isFreeAllocate && !items.grantedNodeIds.has(id)) {
     if (node.ascendancy) {
       if (graph.secondaryAscendancies.has(node.ascendancy)) counts.secondary = 1;
       else counts.ascendancy = 1;
@@ -708,7 +708,7 @@ function ascendancyCostFits(
   let secondary = 0;
   for (const id of path) {
     const node = graph.nodes.get(id);
-    if (!node?.ascendancy || before.allocated.has(id) || items.grantedNodeIds.has(id)) continue;
+    if (!node?.ascendancy || node.isFreeAllocate || before.allocated.has(id) || items.grantedNodeIds.has(id)) continue;
     ascendancy += 1;
     if (graph.secondaryAscendancies.has(node.ascendancy)) secondary += 1;
   }
