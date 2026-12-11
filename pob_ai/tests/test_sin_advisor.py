@@ -211,7 +211,8 @@ def test_mechanic_cards_explain_the_game_and_track_only_the_current_build(
         "Surrounded",
     )
     assert (
-        card["subtitle"] == "주위의 적 수를 확인합니다."
+        "3미터 범위 내에 적이 5마리 이상" in card["subtitle"]
+        and "포위" in card["subtitle"]
         and card["definitionLang"] == "ko"
     )
     assert card["canApply"] is False and card["applyPayload"] == {
@@ -232,7 +233,10 @@ def test_mechanic_cards_explain_the_game_and_track_only_the_current_build(
     assert related["recommendations"][0]["keywordId"] == "Presence"
     frozen = _ask(client, route, "동결이 뭐야?")
     assert [c["keywordId"] for c in frozen["recommendations"]] == ["Freeze", "Frozen"]
-    assert "[Freeze|동결]" in frozen["recommendations"][1]["subtitle"]
+    assert (
+        "동결" in frozen["recommendations"][1]["subtitle"]
+        and frozen["recommendations"][1]["definitionLang"] == "ko"
+    )
     assert (
         _ask(client, route, "Explain Frozen mechanic")["recommendations"][0][
             "definitionLang"

@@ -222,3 +222,78 @@ def test_inspect_client_overlays_detects_active_stale_and_retired(
         tmp_path, poe2_version="0.25.0", poe2_revision="c" * 40
     )
     assert retired[0]["status"] == "retired"
+
+
+def test_inspect_gap_dashboard_summarizes_overlays_engine_and_golden(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    lua_dir = tmp_path / "pob_ai" / "engine" / "lua"
+    lua_dir.mkdir(parents=True)
+    for name in (
+        "poe2_release_tree.lua",
+        "poe2_weapon_set3.lua",
+        "poe2_weapon_set3_calc.lua",
+        "boot.lua",
+    ):
+        (lua_dir / name).write_text("-- stub\n", encoding="utf-8")
+
+    golden_dir = tmp_path / "pob_ai" / "tests" / "fixtures" / "golden"
+    golden_dir.mkdir(parents=True)
+    (golden_dir / "poe2_sample.json").write_text(
+        json.dumps({"cases": [{"id": "c1"}, {"id": "c2"}]}), encoding="utf-8"
+    )
+
+    hist_dir = tmp_path / "pob_ai" / "web" / "data" / "db_history" / "poe2"
+    hist_dir.mkdir(parents=True)
+    (hist_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "snapshots": [
+                    {"snapshotId": "poe2-0.24.0-0_5"},
+                    {"snapshotId": "poe2-0.24.0-1_0"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dashboard = su.inspect_gap_dashboard(
+        tmp_path,
+        client_overlays=[
+            {
+                "file": "client_gems_1_0.json.gz",
+                "status": "active",
+                "entryCount": 143,
+                "counts": {"buff": 27, "nerf": 5, "adjusted": 111},
+                "matched": 828,
+                "compared": 822,
+                "altQualityChangedGems": 37,
+            }
+        ],
+    )
+    assert dashboard["clientOverlays"]["statusCounts"]["active"] == 1
+    assert dashboard["clientOverlays"]["activeChangedGems"] == 143
+    assert dashboard["clientOverlays"]["activeAltQualityChangedGems"] == 37
+    assert dashboard["engineOverlays"]["groupCount"] == 2
+    assert dashboard["engineOverlays"]["groups"] == [
+        "poe2_release_tree",
+        "poe2_weapon_set3",
+    ]
+    assert dashboard["engineOverlays"]["fileCount"] == 3
+    assert dashboard["snapshots"]["poe2"] == {
+        "count": 2,
+        "latestId": "poe2-0.24.0-1_0",
+    }
+    assert dashboard["goldenCorpus"]["caseCount"] == 2
+    assert dashboard["goldenCorpus"]["files"] == ["poe2_sample.json"]
+
+
+def test_live_check_status_includes_gap_dashboard() -> None:
+    report = su.check_status(fetch=False)
+    gap = report["gapDashboard"]
+    assert gap["engineOverlays"]["groupCount"] >= 2
+    assert "poe2_weapon_set3" in gap["engineOverlays"]["groups"]
+    assert gap["snapshots"]["poe2"]["count"] >= 6
+    assert gap["i18n"]["poe2"]["nativeTreeMatched"] >= 5400

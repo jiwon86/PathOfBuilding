@@ -90,7 +90,7 @@ class Modifier:
             self.matches_skill,
             self.effect["type"] == "MORE",
             self.row.get("nodeType") == "Keystone",
-            abs(self.effect.get("value") or 0),
+            abs(_num(self.effect.get("value"), 0.0)),
         )
 
     def fits_with(self, other: Modifier) -> bool:
@@ -114,11 +114,28 @@ class Modifier:
         )
 
 
+def _num(value: Any, default: float) -> float:
+    """PoB Lua에서 숫자 문자열(예: '7')로 올 수 있는 수치 필드를 안전하게 실수로 변환한다."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
 def _stack_strength(
     pair: tuple[Modifier, dict[str, Any]],
     hit_outputs: set[str],
 ) -> tuple[bool, bool, bool, bool, float]:
     payoff, dep = pair
+    value = _num(payoff.effect.get("value"), 0.0)
+    percent = _num(dep.get("percent"), 1.0)
+    div = _num(dep.get("div"), 1.0)
     return (
         payoff.row["kind"] == "support" or bool(payoff.effect.get("skillFlags")),
         not any(
@@ -126,9 +143,7 @@ def _stack_strength(
         ),
         payoff.output.removeprefix("stat:") in _HIT_DAMAGE,
         payoff.output in hit_outputs,
-        (payoff.effect.get("value") or 0)
-        * (dep.get("percent") or 1)
-        / (dep.get("div") or 1),
+        value * percent / (div if div != 0.0 else 1.0),
     )
 
 

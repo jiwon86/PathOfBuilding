@@ -313,6 +313,59 @@ def test_unlock_preview_calculates_newly_available_full_dps(duelist: Engine) -> 
     assert duelist.evaluate(["FullDPS"])["stats"]["FullDPS"] == pytest.approx(predicted)
 
 
+def test_what_if_reports_rejected_cases_alongside_real_predictions(
+    duelist: Engine,
+) -> None:
+    duelist.allocate(MANIFOLD_MASTER)
+    before = duelist.save_xml()
+    mastery = {"name": "choose a set", "addNodes": [CONSIDERATION]}
+    invalid = {"name": "duplicate allocation", "addNodes": [MANIFOLD_MASTER]}
+    extra = {"name": "more spirit", "extraMods": ["+7 to Spirit"]}
+    cases = [{}, mastery, extra, invalid, extra]
+    strict = duelist.what_if([{}, extra], stats=["Spirit"])
+    with pytest.raises(EngineCommandError) as rejected:
+        duelist.what_if(cases, stats=["Spirit"])
+    assert rejected.value.code == "unsupported_what_if"
+
+    measured = duelist.what_if(cases, stats=["Spirit"], per_case_status=True)
+    assert measured["base"] == strict["base"]
+    unchanged, unsupported, increased, duplicate, repeated = measured["results"]
+    assert unchanged == {"name": None, "status": "ok", **strict["results"][0]}
+    assert (
+        increased
+        == repeated
+        == {"name": extra["name"], "status": "ok", **strict["results"][1]}
+    )
+    assert increased["stats"]["Spirit"] == unchanged["stats"]["Spirit"] + 7
+    for result, case, code, detail in (
+        (unsupported, mastery, "unsupported_what_if", str(CONSIDERATION)),
+        (duplicate, invalid, "invalid_argument", "already allocated"),
+    ):
+        assert result == {
+            "name": case["name"],
+            "status": "unsupported",
+            "code": code,
+            "reason": result["reason"],
+        }
+        assert detail in result["reason"]
+    reordered = duelist.what_if(
+        [invalid, extra, mastery], stats=["Spirit"], per_case_status=True
+    )
+    assert reordered["results"] == [duplicate, increased, unsupported]
+    assert duelist.save_xml() == before
+
+    duelist.allocate(CONSIDERATION, weapon_set=1)
+    refund = {"name": "refund", "removeNodes": [CONSIDERATION]}
+    answer = duelist.what_if([mastery, refund], stats=["Spirit"], per_case_status=True)
+    assert answer["results"][0]["code"] == "invalid_argument"
+    duelist.deallocate(CONSIDERATION)
+    assert answer["results"][1] == {
+        "name": "refund",
+        "status": "ok",
+        "stats": duelist.evaluate(["Spirit"])["stats"],
+    }
+
+
 def test_scalar_unsupported_metadata_matches_passive_validation(
     duelist: Engine,
 ) -> None:

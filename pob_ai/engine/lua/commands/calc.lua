@@ -323,6 +323,42 @@ local function prepare(spec, case, caseIndex, needsUptime)
 	return { override = override, gemChange = gemChange, circumstances = conditions, unlocksWeaponSet3 = unlocksWeaponSet3 }
 end
 
+local function jsonType(value)
+	local meta = getmetatable(value)
+	return meta and meta.__jsontype
+end
+
+local function prepareCases(spec, params, needsUptime, perCaseStatus, results)
+	local cases = support.list(params, "cases")
+	if perCaseStatus and jsonType(cases) ~= "array" then
+		support.fail("invalid_argument", "parameter 'cases' must be an array")
+	end
+	local prepared = { }
+	for index, case in ipairs(cases) do
+		if perCaseStatus then
+			if jsonType(case) ~= "object" then
+				support.fail("invalid_argument", "case " .. index .. " must be an object")
+			end
+			local name = support.optional(case, "name", "string", support.null)
+			local ok, value = pcall(prepare, spec, case, index, needsUptime)
+			if ok then
+				value.resultIndex, value.name = index, name
+				prepared[#prepared + 1] = value
+			elseif type(value) == "table" and value.pobAiError
+				and (value.code == "unsupported_what_if" or value.code == "invalid_argument") then
+				-- A cached case or worker shard can have a different ordinal on its next use.
+				local reason = value.message:gsub("^case " .. index .. ": ", "")
+				results[index] = { name = name, status = "unsupported", code = value.code, reason = reason }
+			else
+				error(value, 0)
+			end
+		else
+			prepared[index] = prepare(spec, case, index, needsUptime)
+		end
+	end
+	return prepared
+end
+
 --- Evaluate hypothetical changes without applying them. Each case may combine:
 ---   addNodes: [ids], includePath?: bool, masteryEffects?: {nodeId: effectId}
 ---   removeNodes: [ids], includeDependents?: bool
@@ -343,18 +379,16 @@ local function whatIf(params, prepared)
 	local spec = support.requireBuild().spec
 	local fullDps = support.optional(params, "fullDps", "boolean", false)
 	local accelerated = support.optional(params, "accelerate", "boolean", false)
-	local selectPlayer, _, needsUptime, needsEnvironment = stats.selectors(params.stats)
-
-	if not prepared then
-		prepared = { }
-		for index, case in ipairs(support.list(params, "cases")) do
-			prepared[index] = prepare(spec, case, index, needsUptime)
-		end
+	local perCaseStatus = support.optional(params, "perCaseStatus", "boolean", false)
+	if perCaseStatus and jsonType(params.stats) == "object" then
+		support.fail("invalid_argument", "'stats' must be omitted, \"all\" or an array of output names")
 	end
+	local selectPlayer, _, needsUptime, needsEnvironment = stats.selectors(params.stats)
+	local results = support.array()
+	prepared = prepared or prepareCases(spec, params, needsUptime, perCaseStatus, results)
 
 	support.resetItemSupportFlags()
 	local calcFunc, baseOutput = build.calcsTab:GetMiscCalculator()
-	local results = support.array()
 	-- PoB recomputes Full DPS on every what-if while its tree view is selected, whatever the caller
 	-- asked for. Park the view on another tab for the duration so `fullDps = false` is honoured.
 	local viewMode = build.viewMode
@@ -417,7 +451,11 @@ local function whatIf(params, prepared)
 				if key then known[key] = outcome end
 				if inventoryKey then remember(inventoryKey, outcome) end
 			end
-			results[index] = outcome
+			if perCaseStatus then
+				results[case.resultIndex] = { name = case.name, status = "ok", stats = outcome.stats }
+			else
+				results[index] = outcome
+			end
 		end
 	end
 	local ok, err

@@ -57,6 +57,9 @@ DEFAULT_COMPAT_TESTS: tuple[str, ...] = (
     "pob_ai/tests/test_web_upstream_compat.py",
     "pob_ai/tests/test_web_db.py",
     "pob_ai/tests/test_web_db_history.py",
+    "pob_ai/tests/test_poe2_weapon_set3.py",
+    "pob_ai/tests/test_web_weapon_set3.py",
+    "pob_ai/tests/test_poe2_weapon_set3_consumers.py",
     "pob_ai/tests/test_i18n_bundle.py",
     "pob_ai/tests/test_sync_upstream.py",
 )
@@ -340,15 +343,188 @@ def inspect_client_overlays(
             ):
                 status = "stale_revision"
                 reason = f"basePobRevision 불일치({base_rev.strip()[:10]} != {poe2_revision[:10]})"
+        provenance = payload.get("provenance")
+        counts = payload.get("counts")
+        entries = payload.get("entries")
+        alt_q = provenance.get("altQuality") if isinstance(provenance, dict) else None
         results.append(
             {
                 "file": path.name,
                 "status": status,
                 "reason": reason,
                 "policy": policy if isinstance(policy, dict) else None,
+                "entryCount": len(entries) if isinstance(entries, list) else 0,
+                "counts": counts if isinstance(counts, dict) else None,
+                "matched": provenance.get("matched")
+                if isinstance(provenance, dict)
+                else None,
+                "compared": provenance.get("compared")
+                if isinstance(provenance, dict)
+                else None,
+                "altQualityChangedGems": alt_q.get("changedGems")
+                if isinstance(alt_q, dict)
+                else None,
             }
         )
     return results
+
+
+def inspect_gap_dashboard(
+    repo_root: Path = REPO_ROOT,
+    *,
+    client_overlays: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """GGPK 선행 데이터·엔진 격리 오버레이·i18n·스냅샷·골든 코퍼스의 간극 계기판을 집계한다."""
+    overlays = client_overlays if client_overlays is not None else []
+    overlay_status_counts: dict[str, int] = {
+        "active": 0,
+        "retired": 0,
+        "stale_revision": 0,
+        "invalid": 0,
+    }
+    active_changed_gems = 0
+    active_alt_quality_gems = 0
+    active_counts = {"buff": 0, "nerf": 0, "adjusted": 0, "added": 0, "removed": 0}
+    matched_gems: int | None = None
+    compared_gems: int | None = None
+    for ov in overlays:
+        st = str(ov.get("status") or "invalid")
+        overlay_status_counts[st] = overlay_status_counts.get(st, 0) + 1
+        if st == "active":
+            active_changed_gems += int(ov.get("entryCount") or 0)
+            if isinstance(ov.get("altQualityChangedGems"), int):
+                active_alt_quality_gems += int(ov["altQualityChangedGems"])
+            if isinstance(ov.get("counts"), dict):
+                for key in active_counts:
+                    active_counts[key] += int(ov["counts"].get(key) or 0)
+            if isinstance(ov.get("matched"), int):
+                matched_gems = int(ov["matched"])
+            if isinstance(ov.get("compared"), int):
+                compared_gems = int(ov["compared"])
+
+    # PoE 2 격리 런타임 오버레이 파일 및 기능 그룹 수 집계 (Option B 승격 임계치 계측용)
+    lua_dir = repo_root / "pob_ai" / "engine" / "lua"
+    engine_overlay_files = (
+        sorted(p.name for p in lua_dir.glob("poe2_*.lua") if p.is_file())
+        if lua_dir.is_dir()
+        else []
+    )
+    engine_overlay_set = set(engine_overlay_files)
+    engine_overlay_groups = sorted(
+        {
+            (
+                base
+                if (
+                    (base := re.sub(r"_(calc|items|skills|tree)\.lua$", "", name))
+                    != name
+                    and f"{base}.lua" in engine_overlay_set
+                )
+                else name.removesuffix(".lua")
+            )
+            for name in engine_overlay_files
+        }
+    )
+
+    # 한국어 정적 i18n 커버리지 집계
+    i18n_summary: dict[str, Any] = {}
+    i18n_manifest_path = (
+        repo_root / "pob_ai" / "web" / "data" / "i18n" / "manifest.json"
+    )
+    if i18n_manifest_path.is_file():
+        try:
+            i18n_manifest = json.loads(i18n_manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            i18n_manifest = {}
+        for game in ("poe1", "poe2"):
+            g = (i18n_manifest.get("games") or {}).get(game)
+            if not isinstance(g, dict):
+                continue
+            dicts = g.get("dictionaries") or {}
+            ko_cov = (dicts.get("ko") or {}).get("coverage") or {}
+            cfg_cov = (dicts.get("config-i18n") or {}).get("coverage") or {}
+            kw_cov = (dicts.get("keywords") or {}).get("coverage") or {}
+            i18n_summary[game] = {
+                "treeVersion": g.get("treeVersion"),
+                "nativeTreeMatched": ko_cov.get("nativeTreeNamesMatched"),
+                "nativeTreeNodes": ko_cov.get("nativeTreeNodes"),
+                "items": ko_cov.get("items"),
+                "gems": ko_cov.get("gems"),
+                "exactStats": ko_cov.get("exactStats"),
+                "configLabelsKo": cfg_cov.get("labelsKo"),
+                "configLabels": cfg_cov.get("labels"),
+                "keywordsDefinitionsKo": kw_cov.get("definitionsKo"),
+                "keywordsTotal": kw_cov.get("keywords"),
+            }
+
+    # DB 버전 스냅샷 아카이브 수 집계
+    snapshots: dict[str, Any] = {}
+    for game in ("poe1", "poe2"):
+        hist_manifest = (
+            repo_root
+            / "pob_ai"
+            / "web"
+            / "data"
+            / "db_history"
+            / game
+            / "manifest.json"
+        )
+        if not hist_manifest.is_file():
+            snapshots[game] = {"count": 0, "latestId": None}
+            continue
+        try:
+            hm = json.loads(hist_manifest.read_text(encoding="utf-8"))
+            snaps = hm.get("snapshots") or []
+            latest = snaps[-1] if snaps and isinstance(snaps[-1], dict) else None
+            latest_id = (
+                latest.get("snapshotId") or latest.get("id")
+                if isinstance(latest, dict)
+                else None
+            )
+            snapshots[game] = {"count": len(snaps), "latestId": latest_id}
+        except (OSError, ValueError):
+            snapshots[game] = {"count": 0, "latestId": None, "invalid": True}
+
+    # 골든 코퍼스 검증 케이스 집계 (pob_ai/tests/fixtures/golden/*.json)
+    golden_dir = repo_root / "pob_ai" / "tests" / "fixtures" / "golden"
+    golden_files: list[str] = []
+    golden_cases = 0
+    if golden_dir.is_dir():
+        for path in sorted(golden_dir.glob("*.json")):
+            golden_files.append(path.name)
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    golden_cases += len(raw)
+                elif isinstance(raw, dict):
+                    cases = raw.get("cases")
+                    golden_cases += len(cases) if isinstance(cases, list) else 1
+            except (OSError, ValueError):
+                continue
+
+    return {
+        "clientOverlays": {
+            "statusCounts": overlay_status_counts,
+            "activeChangedGems": active_changed_gems,
+            "activeCounts": active_counts,
+            "activeAltQualityChangedGems": active_alt_quality_gems,
+            "matchedGems": matched_gems,
+            "comparedGems": compared_gems,
+        },
+        "engineOverlays": {
+            "groupCount": len(engine_overlay_groups),
+            "groups": engine_overlay_groups,
+            "fileCount": len(engine_overlay_files),
+            "files": engine_overlay_files,
+        },
+        "i18n": i18n_summary,
+        "snapshots": snapshots,
+        "goldenCorpus": {
+            "dir": "pob_ai/tests/fixtures/golden",
+            "fileCount": len(golden_files),
+            "caseCount": golden_cases,
+            "files": golden_files,
+        },
+    }
 
 
 def _remote_tree_versions(poe2_dir: Path, ref: str) -> list[str]:
@@ -406,6 +582,7 @@ def check_status(
     client_overlays = inspect_client_overlays(
         repo_root, poe2_version=poe2_version, poe2_revision=poe2_head
     )
+    gap_dashboard = inspect_gap_dashboard(repo_root, client_overlays=client_overlays)
 
     pinned = read_pinned_poe2_revisions(repo_root)
     all_pinned_vals = {v for vals in pinned.values() for v in vals}
@@ -445,6 +622,7 @@ def check_status(
             "matchesRemotePoe2": pins_match_remote_poe2,
         },
         "clientOverlays": client_overlays,
+        "gapDashboard": gap_dashboard,
     }
 
 
@@ -650,6 +828,41 @@ def _print_check_human(report: dict[str, Any]) -> None:
         for ov in overlays:
             detail = f" ({ov['reason']})" if ov.get("reason") else ""
             print(f"  {ov['file']:36s}: {ov['status']}{detail}")
+
+    gap = report.get("gapDashboard")
+    if isinstance(gap, dict):
+        co = gap.get("clientOverlays") or {}
+        eo = gap.get("engineOverlays") or {}
+        snaps = gap.get("snapshots") or {}
+        golden = gap.get("goldenCorpus") or {}
+        i18n_p2 = (gap.get("i18n") or {}).get("poe2") or {}
+        print("\n=== 독립 파이프라인 · 간극 계기판 (Gap Dashboard) ===")
+        st_counts = co.get("statusCounts") or {}
+        print(
+            f"  GGPK 오버레이   : active={st_counts.get('active', 0)} · "
+            f"retired={st_counts.get('retired', 0)} · stale={st_counts.get('stale_revision', 0)} "
+            f"(1.0 젬 변경 {co.get('activeChangedGems', 0)}건 / 젬링 추가 퀄리티 {co.get('activeAltQualityChangedGems', 0)}건)"
+        )
+        groups = ", ".join(eo.get("groups") or ()) or "-"
+        print(
+            f"  엔진 격리 패치  : {eo.get('groupCount', 0)}개 기능 ({eo.get('fileCount', 0)}개 Lua 파일: {groups})"
+        )
+        if i18n_p2:
+            print(
+                f"  PoE2 한글 커버  : 트리 {i18n_p2.get('nativeTreeMatched')}/{i18n_p2.get('nativeTreeNodes')} · "
+                f"설정 {i18n_p2.get('configLabelsKo')}/{i18n_p2.get('configLabels')} · "
+                f"키워드 {i18n_p2.get('keywordsDefinitionsKo')}/{i18n_p2.get('keywordsTotal')} · "
+                f"아이템 {i18n_p2.get('items')} · 젬 {i18n_p2.get('gems')}"
+            )
+        p2_snap = snaps.get("poe2") or {}
+        p1_snap = snaps.get("poe1") or {}
+        print(
+            f"  버전 스냅샷     : PoE2 {p2_snap.get('count', 0)}개 (최신 {p2_snap.get('latestId') or '-'}) · "
+            f"PoE1 {p1_snap.get('count', 0)}개 (최신 {p1_snap.get('latestId') or '-'})"
+        )
+        print(
+            f"  골든 코퍼스     : {golden.get('caseCount', 0)}건 ({golden.get('fileCount', 0)}개 파일, {golden.get('dir')})"
+        )
 
 
 def run_sync(args: argparse.Namespace) -> None:

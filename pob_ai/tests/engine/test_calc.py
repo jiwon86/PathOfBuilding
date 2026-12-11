@@ -74,6 +74,31 @@ def test_invalid_extra_mods_leave_the_build_intact(
     assert caught.value.code == code and witch.get_config() == before
 
 
+def test_per_case_status_keeps_schema_and_other_engine_errors_batch_wide(
+    engine: Engine,
+) -> None:
+    for params, code in (
+        ({"cases": {}}, "invalid_argument"),
+        ({"cases": [{}, []]}, "invalid_argument"),
+        ({"cases": [{}], "stats": {}}, "invalid_argument"),
+        ({"cases": [{}], "fullDps": "yes"}, "invalid_argument"),
+        (
+            {"cases": [{}, {"extraMods": ["no such PoB modifier"]}]},
+            "unsupported_modifier",
+        ),
+    ):
+        with pytest.raises(EngineCommandError) as caught:
+            engine.call("calc.what_if", perCaseStatus=True, **params)
+        assert caught.value.code == code
+    empty_object: Any = {}
+    with pytest.raises(EngineCommandError, match="must be an array"):
+        engine.what_if(empty_object, per_case_status=True)
+    assert engine.what_if([], stats=["Life"], per_case_status=True) == {
+        "base": {"stats": engine.evaluate(["Life"])["stats"]},
+        "results": [],
+    }
+
+
 def test_default_stats_are_pobs_sidebar(witch: Engine) -> None:
     evaluation = witch.evaluate()
     stats = evaluation["stats"]

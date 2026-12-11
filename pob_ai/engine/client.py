@@ -1433,6 +1433,8 @@ class Engine:
         cases: Sequence[Mapping[str, Any]],
         stats: Sequence[str] | str | None = None,
         full_dps: bool = False,
+        *,
+        per_case_status: bool = False,
     ) -> dict[str, Any]:
         """Evaluate hypothetical changes without applying them (see ``calc.what_if``).
 
@@ -1454,11 +1456,23 @@ class Engine:
         A main-hand item, or a passive change that takes away a PoE2 weapon keystone, is judged
         with the off hands as really making the change leaves them (what ``equip`` and
         ``deallocate`` report under ``displaced``).
+
+        By default a rejected case raises ``EngineCommandError``. With ``per_case_status=True``
+        each result echoes the case's string ``name`` (or ``None``) in input order. Successful
+        cases return ``status="ok"`` and ``stats``. Case validation errors with code
+        ``unsupported_what_if`` or ``invalid_argument`` return ``status="unsupported"``,
+        ``code`` and ``reason``. Batch schema and all other engine errors still raise.
         """
+        # list({}) and list("") would turn a malformed envelope into a valid empty batch.
+        if per_case_status and isinstance(cases, (Mapping, str, bytes, bytearray)):
+            raise EngineCommandError(
+                "invalid_argument", "parameter 'cases' must be an array"
+            )
         return self.call(
             "calc.what_if",
             cases=list(cases),
             fullDps=full_dps,
+            perCaseStatus=per_case_status,
             **_without_none(stats=stats),
         )
 

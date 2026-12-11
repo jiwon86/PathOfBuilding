@@ -93,7 +93,7 @@ def test_tree_refunds_preserve_utility_and_inactive_conditions(caster: Engine) -
         custom_mods="+1000 to maximum Energy Shield\nRegenerate 100 Life per second"
     )
     names = (
-        "Abasement",
+        "Grounded in the Earth",
         "Rapid Recharge",
         "Echoing Thunder",
         "Infused Spell Damage",
@@ -115,7 +115,9 @@ def test_tree_refunds_preserve_utility_and_inactive_conditions(caster: Engine) -
 
     report = audit_build(caster, top_n=90)["branch_audit"]
     protected = {row["root"]: row for row in report["protected"]}
-    assert "StunThreshold" in protected[targets["Abasement"]]["utility_losses"]
+    assert (
+        "StunThreshold" in protected[targets["Grounded in the Earth"]]["utility_losses"]
+    )
     assert (
         "EnergyShieldRechargeDelay"
         in protected[targets["Rapid Recharge"]]["utility_losses"]

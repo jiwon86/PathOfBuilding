@@ -344,6 +344,20 @@ export interface SessionHistoryInfo {
   revision?: number;
 }
 
+export type MeasurabilityStatus =
+  | "data_only"
+  | "unmodelled_lines"
+  | "modelled"
+  | "verified"
+  | "diverged";
+
+export interface BuildMeasurabilitySummary {
+  status: MeasurabilityStatus;
+  unmodelledLineCount: number;
+  unmodelledSources?: string[];
+  unmodelledLines?: string[];
+}
+
 export interface BuildState {
   sessionId: string;
   game: GameId;
@@ -370,6 +384,7 @@ export interface BuildState {
     activeWeaponSet?: WeaponSetNumber;
     calculationWeaponSet?: WeaponSetNumber;
     weaponSetCount?: 2 | 3;
+    measurability?: BuildMeasurabilitySummary;
   };
   mainSkill: {
     name?: string;

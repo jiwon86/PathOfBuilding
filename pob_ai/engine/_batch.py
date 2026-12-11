@@ -274,6 +274,8 @@ class WhatIfBatches:
             try:
                 answer = self._measure(owner, list(missing.values()), options)
             except EngineCommandError as error:
+                if options.get("perCaseStatus"):
+                    raise
                 # 원본은 모든 입력을 먼저 검사한다. 검증 순서와 오류의 case 번호까지 보존한다.
                 owner._request(
                     "calc.what_if", cases=cases, **{**options, "accelerate": False}
@@ -285,13 +287,13 @@ class WhatIfBatches:
             fresh = dict(zip(missing, answer["results"], strict=True))
         # stats.selectors는 스칼라만 반환한다. 호출자별 사본에는 통계 맵 한 겹이면 충분하다.
         assert self.base is not None
-        result = {
-            "base": {"stats": self.base["stats"].copy()},
-            "results": [
-                {"stats": (fresh[k] if k in fresh else self.cache[k])["stats"].copy()}
-                for k in keys
-            ],
-        }
+        results = []
+        for k in keys:
+            row = (fresh[k] if k in fresh else self.cache[k]).copy()
+            if row.get("status") != "unsupported":
+                row["stats"] = row["stats"].copy()
+            results.append(row)
+        result = {"base": {"stats": self.base["stats"].copy()}, "results": results}
         self.cache.update(fresh)
         limit = 96 if options.get("stats") == "all" else 2048
         if len(self.cache) > limit:

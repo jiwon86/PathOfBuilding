@@ -33,6 +33,7 @@ from pob_ai.engine import (
     worker_status,
 )
 from pob_ai.games import GameId
+from pob_ai.measurability import summarize_build_measurability
 from pob_ai.validate import describe, judge
 
 from .combat_presets import CONFIG_PRESETS
@@ -2131,6 +2132,11 @@ class WebSessionManager:
         raw_warnings = list(eval_all.get("warnings", ()))
         blocking = blocking_warnings(raw_warnings)
         advice = [w for w in raw_warnings if w not in blocking]
+        unmodelled_map = prof.get("unmodelled", {})
+        summary = {
+            **summary,
+            "measurability": summarize_build_measurability(unmodelled_map).to_dict(),
+        }
 
         return {
             "sessionId": session.session_id,

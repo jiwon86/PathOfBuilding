@@ -152,7 +152,12 @@ def test_sockets_the_caller_keeps_are_left_as_they_are(witch: Engine) -> None:
     near, *_ = sockets(witch)
     witch.allocate(near["id"])
     slot = socket_slot(witch, near["id"])["name"]
-    witch.equip(slot, raw="Rarity: RARE\nIdle Shard\nCobalt Jewel\n+10 to Strength")
+    # 힘(+10 Str)은 생명력→기절 한계치(StunThreshold)를 올려 유틸리티 보호 대상이 되므로,
+    # Arc 주문 시전자에게 딜·유틸리티가 모두 0인 순수 근접 모드로 "목표에 무관한 주얼"을 구성한다.
+    witch.equip(
+        slot,
+        raw="Rarity: RARE\nIdle Shard\nCrimson Jewel\n10% increased Physical Damage with Axes",
+    )
     start = witch.save_xml()
     damage_only = Goal({"CombinedDPS": 1.0})
     search_tree(

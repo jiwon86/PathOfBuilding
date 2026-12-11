@@ -123,7 +123,8 @@ python pob_ai/scripts/sync_client_data.py sync --game poe2 --force-extract --jso
 python -m pob_ai.web.build_db_bundle --out pob_ai/out/db [--capture-history]
 ```
 
-### Hybrid Data Pipeline, GGPK Mining & Upstream Sync (Single Source of Truth)
+### Hybrid Data Pipeline, GGPK Mining, Upstream Sync & Independent Roadmap (Single Source of Truth)
+- Long-term architecture, 5-state entity measurability vs per-case `what_if` status contracts, Option A+ → Conditional B/Partial C gates, Golden Corpus & GGG ToS 7(i) boundaries live in [`docs/INDEPENDENT_ROADMAP.md`](docs/INDEPENDENT_ROADMAP.md).
 - Full architecture, schemas (`overlayPolicy`, `altQualityStats`, `db_history`), file ownership, and Day-0 playbooks live in [`docs/HYBRID_DATA_PIPELINE.md`](docs/HYBRID_DATA_PIPELINE.md). Read it before touching any mining, DB bundle, i18n, or upstream sync code.
 - **Client patch day (GGPK overlay — PoB lagging)**: Do **not** write ad-hoc GGPK/Bundles2/CSD extraction scripts or duplicate loaders (shared cores are `pob_ai/scripts/ggpk/lib.mjs` and `pob_ai/scripts/ggpk_runtime.py`). Run the unified CLI:
   - `python pob_ai/scripts/sync_client_data.py check [--game poe2|poe1|all] [--targets i18n,gems] [--json]` — read-only audit of client archive, KO i18n/flavour/config coverage, PoB vs client gem diff, and `clientOnlyGems`.

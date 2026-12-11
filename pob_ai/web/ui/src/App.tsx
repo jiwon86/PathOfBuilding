@@ -1487,6 +1487,25 @@ const MainApp: React.FC = () => {
   const primaryDpsVal =
     Number(stats.FullDPS ?? 0) > 0 ? stats.FullDPS : stats.CombinedDPS;
   const primaryDpsLabel = Number(stats.FullDPS ?? 0) > 0 ? "Full DPS" : "Combined DPS";
+  const unmodelledEntries = useMemo(() => {
+    const map = state?.validation.unmodelled ?? {};
+    const out: Array<{ source: string; line: string }> = [];
+    for (const [source, lines] of Object.entries(map)) {
+      for (const line of lines ?? []) {
+        out.push({ source, line });
+      }
+    }
+    return out;
+  }, [state?.validation.unmodelled]);
+  const unmodelledLineCount =
+    state?.summary.measurability?.unmodelledLineCount ?? unmodelledEntries.length;
+  const measurabilityStatus =
+    state?.summary.measurability?.status ??
+    (unmodelledLineCount > 0 ? "unmodelled_lines" : "modelled");
+  const primaryDpsDisplay =
+    unmodelledLineCount > 0 && Number(primaryDpsVal ?? 0) > 0
+      ? `≥ ${fmtStat(primaryDpsVal)}`
+      : fmtStat(primaryDpsVal);
 
   const fireRes = Number(stats.FireResist ?? 0);
   const coldRes = Number(stats.ColdResist ?? 0);
@@ -1793,7 +1812,7 @@ const MainApp: React.FC = () => {
           <span className="mobile-stats-metrics">
             <span className="mobile-stat-chip">
               <span className="k">DPS</span>
-              <strong className="v gold">{fmtStat(primaryDpsVal)}</strong>
+              <strong className="v gold">{primaryDpsDisplay}</strong>
             </span>
             <span className="mobile-stat-chip">
               <span className="k">EHP</span>
@@ -1957,9 +1976,9 @@ const MainApp: React.FC = () => {
                   <PanelLeftOpen size={15} />
                 </button>
                 <div className="sidebar-rail-divider" />
-                <div className="sidebar-rail-metric" title={`${primaryDpsLabel}: ${fmtStat(primaryDpsVal)}`}>
+                <div className="sidebar-rail-metric" title={`${primaryDpsLabel}: ${primaryDpsDisplay}`}>
                   <span className="k">DPS</span>
-                  <span className="v gold">{fmtStat(primaryDpsVal)}</span>
+                  <span className="v gold">{primaryDpsDisplay}</span>
                 </div>
                 <div className="sidebar-rail-metric" title={`Total EHP: ${fmtStat(stats.TotalEHP)}`}>
                   <span className="k">EHP</span>
@@ -2043,8 +2062,46 @@ const MainApp: React.FC = () => {
                 {/* 핵심 2대 지표 히어로 카드 (DPS / EHP) */}
                 <div className="sheet-hero-grid">
                   <div className="sheet-hero-tile">
-                    <span className="sheet-hero-label">{primaryDpsLabel}</span>
-                    <strong className="sheet-hero-val is-gold">{fmtStat(primaryDpsVal)}</strong>
+                    <div className="sheet-hero-head">
+                      <span className="sheet-hero-label">{primaryDpsLabel}</span>
+                      {unmodelledLineCount > 0 && (
+                        <button
+                          type="button"
+                          className="meas-chip is-unmodelled"
+                          onClick={() => selectWorkspaceTab("calcs")}
+                          title={[
+                            t(
+                              `PoB 계산에 아직 미반영된 옵션 ${unmodelledLineCount}줄이 있습니다. 클릭하여 상세 확인.`,
+                              `${unmodelledLineCount} option line(s) are not modelled in PoB yet. Click for details.`,
+                            ),
+                            ...unmodelledEntries
+                              .slice(0, 4)
+                              .map((e) => `• [${e.source}] ${e.line}`),
+                          ].join("\n")}
+                        >
+                          {t(`미반영 ${unmodelledLineCount}줄`, `${unmodelledLineCount} unmod.`)}
+                        </button>
+                      )}
+                      {unmodelledLineCount === 0 && measurabilityStatus === "verified" && (
+                        <span
+                          className="meas-chip is-verified"
+                          title={t("골든 코퍼스 인게임 실측과 일치 검증됨", "Verified against Golden Corpus in-game observations")}
+                        >
+                          {t("검증됨", "Verified")}
+                        </span>
+                      )}
+                      {measurabilityStatus === "diverged" && (
+                        <button
+                          type="button"
+                          className="meas-chip is-diverged"
+                          onClick={() => selectWorkspaceTab("calcs")}
+                          title={t("인게임 실측과 차이가 확인된 메커니즘이 포함되었습니다.", "Includes a mechanic with known divergence from in-game observations.")}
+                        >
+                          {t("실측 차이", "Diverged")}
+                        </button>
+                      )}
+                    </div>
+                    <strong className="sheet-hero-val is-gold">{primaryDpsDisplay}</strong>
                     <span className="sheet-hero-sub" title={state.mainSkill.name}>
                       {state.mainSkill.name
                         ? translateGem(state.game, state.mainSkill.name).text
