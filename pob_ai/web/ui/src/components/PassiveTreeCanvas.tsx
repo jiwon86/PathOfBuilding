@@ -2,6 +2,7 @@
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Calculator,
   Compass,
   HelpCircle,
   Maximize2,
@@ -11,7 +12,7 @@ import {
   Target,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, isServerBusyError } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { formatHistoryAction } from "../sessionStorage";
@@ -32,6 +33,39 @@ import type {
   TreeSpriteRect,
   VariantResult,
 } from "../types";
+
+// 노드 위에 머문 뒤 툴팁을 띄우기까지의 시간: 트리를 훑고 지나갈 때 툴팁이 연달아 뜨며 깜빡이지 않게 한다
+const HOVER_DWELL_MS = 140;
+// 툴팁이 뜬 뒤 PoB 할당·해제 변화량을 서버에 묻기까지의 시간 (멈춘 뒤 합계 약 420ms, 캐시 적중 시 즉시)
+const NODE_DELTA_DEBOUNCE_MS = 280;
+// 휠 확대·축소 직후와 드래그를 마친 직후 호버를 쉬는 시간
+const WHEEL_HOVER_COOLDOWN_MS = 250;
+const DRAG_HOVER_COOLDOWN_MS = 180;
+// 계산 슬롯 포화(503 server_busy) 때 호버 미리보기를 쉬는 시간: Retry-After(기본 10초)에서 시작해
+// 연속이면 두 배씩 늘리고 60초에서 멈춘다. 한 번이라도 성공하면 처음부터 다시 센다.
+const DELTA_BUSY_BASE_SEC = 10;
+const DELTA_BUSY_MAX_SEC = 60;
+// 「호버 수치 계산」 토글 저장 키 (기본 ON, "off"일 때만 끔)
+const HOVER_DELTA_STORAGE_KEY = "pob_ai_tree_hover_delta_v1";
+// PoB2 PassiveTreeView.lua: 미할당 The Unseen Path(Oracle)에 마우스를 올리면 그 노드로 열리는 히든 노드를 미리 보여 준다
+const UNSEEN_PATH_NODE_ID = 5571;
+
+type HoverTarget = { node: TreeLayoutNode; sx: number; sy: number; isCenterCopy?: boolean };
+
+const isSameHoverTarget = (a: HoverTarget, b: HoverTarget) =>
+  a.node.id === b.node.id && Boolean(a.isCenterCopy) === Boolean(b.isCenterCopy);
+
+const revealedByUnseenPath = (n: TreeLayoutNode) =>
+  n.unlockConstraintNodes?.[0] === UNSEEN_PATH_NODE_ID;
+
+function loadHoverDeltaEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(HOVER_DELTA_STORAGE_KEY) !== "off";
+  } catch {
+    // 저장소를 읽을 수 없는 브라우저(프라이빗 모드 등)는 기본값(ON)
+    return true;
+  }
+}
 
 interface Props {
   sessionId?: string;
@@ -494,6 +528,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const [hoveredDelta, setHoveredDelta] = useState<NodeDeltaResponse | null>(null);
   const [deltaLoading, setDeltaLoading] = useState(false);
   const deltaCacheRef = useRef<Map<string, NodeDeltaResponse>>(new Map());
+  // 「호버 수치 계산」 토글(브라우저에 저장, 기본 ON): 끄면 툴팁만 띄우고 node-delta를 묻지 않는다
+  const [hoverDeltaEnabled, setHoverDeltaEnabled] = useState(loadHoverDeltaEnabled);
+  // 계산 슬롯 포화(503 server_busy)로 미리보기를 쉬는 종료 시각(ms), 연속 거절 횟수, 툴팁 안내 표시 여부
+  const [deltaPausedUntil, setDeltaPausedUntil] = useState(0);
+  const deltaBusyStreakRef = useRef(0);
+  const [deltaBusyNotice, setDeltaBusyNotice] = useState(false);
+  const deltaPaused = deltaPausedUntil > 0;
   const lastDeltaSigRef = useRef(deltaSignature);
   if (lastDeltaSigRef.current !== deltaSignature) {
     lastDeltaSigRef.current = deltaSignature;
@@ -517,12 +558,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [atlas, setAtlas] = useState<LoadedAtlas | null>(null);
-  const [hovered, setHovered] = useState<{
-    node: TreeLayoutNode;
-    sx: number;
-    sy: number;
-    isCenterCopy?: boolean;
-  } | null>(null);
+  const [hovered, setHovered] = useState<HoverTarget | null>(null);
+  const hoveredRef = useRef<HoverTarget | null>(null);
+  hoveredRef.current = hovered;
+  // 머무름(dwell)을 기다리는 호버 대상과 그 타이머, 휠·드래그 직후 호버를 쉬는 시각(performance.now 기준)
+  const pendingHoverRef = useRef<HoverTarget | null>(null);
+  const showTimerRef = useRef<number | null>(null);
+  const suppressHoverUntilRef = useRef(0);
   // 모바일/터치에서 노드 탭 시 플로팅 호버 대신 하단 인스펙트 시트로 고정 표시
   const [mobilePinned, setMobilePinned] = useState(false);
   const mobilePinnedRef = useRef(false);
@@ -753,6 +795,36 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return s;
   }, [allocSet, diffVariant, sinOverlay]);
 
+  // PoE2 조건부 히든 노드(PoB2 PassiveTreeView.lua checkUnlockConstraints): 요구 노드가 모두 할당돼야
+  // 보이고 고를 수 있다. 숨은 노드는 그리기·연결선·히트테스트·검색에서 모두 빠진다.
+  // 미할당 The Unseen Path에 마우스를 올리면 그 노드로 열리는 Oracle 노드를 미리 보여 준다.
+  // 추천 겹쳐보기가 요구 노드와 함께 추가하는 히든 노드는 그 추천 안에서 보인다.
+  const unseenPathPreview =
+    hovered?.node.id === UNSEEN_PATH_NODE_ID && !allocSet.has(UNSEEN_PATH_NODE_ID);
+  const lockedNodeIds = useMemo(() => {
+    const locked = new Set<number>();
+    if (!layout) return locked;
+    for (const n of layout.nodes) {
+      const required = n.unlockConstraintNodes;
+      if (!required?.length) continue;
+      if (unseenPathPreview && revealedByUnseenPath(n)) continue;
+      if (required.every((id) => allocSet.has(id))) continue;
+      if (addedSet.has(n.id) && required.every((id) => allocSet.has(id) || addedSet.has(id))) {
+        continue;
+      }
+      locked.add(n.id);
+    }
+    return locked;
+  }, [layout, allocSet, addedSet, unseenPathPreview]);
+
+  // 보고 있던 노드가 요구 노드 해제·실행 취소로 다시 숨으면 툴팁도 닫는다
+  useEffect(() => {
+    if (hovered && lockedNodeIds.has(hovered.node.id)) {
+      setMobilePinned(false);
+      setHovered(null);
+    }
+  }, [hovered, lockedNodeIds]);
+
   // 씬(Sin) 추천 목표 노드의 순위 배지(#1, #2, #3) 매핑
   const sinRankMap = useMemo(() => {
     const m = new Map<number, number>();
@@ -776,10 +848,32 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return new Set<number>(hoveredDelta.pathIds);
   }, [hoveredDelta]);
 
-  // 노드 호버 시 85ms 디바운스 후 실제 PoB 할당/해제 변화량 조회 (캐시 히트 시 즉시 표시)
+  // 혼잡 대기 시간이 끝나면 미리보기를 다시 켠다 (지금 올려 둔 노드는 바로 다시 계산)
+  useEffect(() => {
+    if (!deltaPausedUntil) return;
+    const timer = window.setTimeout(
+      () => setDeltaPausedUntil(0),
+      Math.max(0, deltaPausedUntil - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [deltaPausedUntil]);
+
+  const toggleHoverDelta = () => {
+    const next = !hoverDeltaEnabled;
+    setHoverDeltaEnabled(next);
+    try {
+      window.localStorage.setItem(HOVER_DELTA_STORAGE_KEY, next ? "on" : "off");
+    } catch {
+      // 저장이 막힌 브라우저(프라이빗 모드 등)에서는 이번 화면에서만 적용
+    }
+  };
+
+  // 툴팁이 뜬 노드의 실제 PoB 할당/해제 변화량을 디바운스 후 조회 (캐시 히트 시 즉시 표시)
   useEffect(() => {
     const node = hovered?.node;
+    setDeltaBusyNotice(false);
     if (
+      !hoverDeltaEnabled ||
       !node ||
       !sessionId ||
       !layout ||
@@ -828,6 +922,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       return;
     }
 
+    // 계산 슬롯 포화로 쉬는 동안에는 요청 타이머조차 걸지 않고 툴팁에 안내만 띄운다
+    if (deltaPaused) {
+      setHoveredDelta(null);
+      setDeltaLoading(false);
+      setDeltaBusyNotice(true);
+      return;
+    }
+
     setHoveredDelta(null);
     setDeltaLoading(true);
     const ac = new AbortController();
@@ -836,6 +938,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         .treeNodeDelta(sessionId, node.id, { weaponSet: wsParam, signal: ac.signal })
         .then((res) => {
           if (ac.signal.aborted) return;
+          deltaBusyStreakRef.current = 0;
           if (deltaCacheRef.current.size >= 200) {
             const firstKey = deltaCacheRef.current.keys().next().value;
             if (firstKey !== undefined) deltaCacheRef.current.delete(firstKey);
@@ -844,13 +947,22 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           setHoveredDelta(res);
           setDeltaLoading(false);
         })
-        .catch(() => {
-          if (!ac.signal.aborted) {
-            setHoveredDelta(null);
-            setDeltaLoading(false);
+        .catch((err: unknown) => {
+          if (ac.signal.aborted) return;
+          setHoveredDelta(null);
+          setDeltaLoading(false);
+          if (isServerBusyError(err)) {
+            const streak = deltaBusyStreakRef.current;
+            deltaBusyStreakRef.current = streak + 1;
+            const waitSec = Math.min(
+              DELTA_BUSY_MAX_SEC,
+              Math.max(err.retryAfter ?? DELTA_BUSY_BASE_SEC, DELTA_BUSY_BASE_SEC * 2 ** streak),
+            );
+            setDeltaPausedUntil(Date.now() + waitSec * 1000);
+            setDeltaBusyNotice(true);
           }
         });
-    }, 260);
+    }, NODE_DELTA_DEBOUNCE_MS);
 
     return () => {
       window.clearTimeout(timer);
@@ -865,6 +977,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     allocSet,
     selectedAscendancy,
     secondaryAscendancy,
+    hoverDeltaEnabled,
+    deltaPaused,
   ]);
 
   const nodeMap = useMemo(() => {
@@ -947,9 +1061,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       // 네이티브 PoB(PassiveTreeView.lua)와 동일하게 장식용 OnlyImage 및 ClassStart는 검색 제외
       if (n.type === "OnlyImage" || n.type === "ClassStart") continue;
       if (layout.game === "poe2" && n.type === "Mastery") continue;
+      // 아직 열리지 않은 조건부 히든 노드도 검색 제외 (PoB2 DoesNodeMatchSearchParams)
+      if (lockedNodeIds.has(n.id)) continue;
       if (
         n.name.toLowerCase().includes(q) ||
-        n.stats.some((s) => s.toLowerCase().includes(q))
+        n.stats.some((s) => s.toLowerCase().includes(q)) ||
+        Boolean(n.unlockConstraintAscendancy?.toLowerCase().includes(q))
       ) {
         hits.add(n.id);
         continue;
@@ -966,7 +1083,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       }
     }
     return hits;
-  }, [layout, search, isKo, translateNode]);
+  }, [layout, search, isKo, translateNode, lockedNodeIds]);
 
   // 트리 버전 변경 시 스프라이트 매니페스트 및 시트 이미지 비동기 프리로드
   useEffect(() => {
@@ -1088,6 +1205,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      // 확대·축소하는 동안 커서 아래를 지나가는 노드마다 툴팁이 뜨지 않게 호버를 닫고 잠시 쉰다
+      cancelPendingHover();
+      suppressHoverUntilRef.current = performance.now() + WHEEL_HOVER_COOLDOWN_MS;
+      if (!mobilePinnedRef.current && !tooltipHoverRef.current) setHovered(null);
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
       camRef.current.zoom = Math.min(0.45, Math.max(0.018, camRef.current.zoom * factor));
       setRenderTick((t) => t + 1);
@@ -1387,6 +1508,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           const half = effectDiameter / 2;
           for (const n of layout.nodes) {
             if (!n.activeEffectImage) continue;
+            if (lockedNodeIds.has(n.id)) continue;
             const sx = toScreenX(n.x);
             const sy = toScreenY(n.y);
             if (
@@ -1449,6 +1571,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         if (n.type === "ClassStart" || n.type === "Mastery" || n.type === "OnlyImage") {
           continue;
         }
+        // 아직 열리지 않은 히든 노드에 닿는 연결선은 그리지 않는다 (PoB2와 동일)
+        if (lockedNodeIds.has(n.id)) continue;
         const sx1 = toScreenX(n.x);
         const sy1 = toScreenY(n.y);
         if (sx1 < -200 || sx1 > rect.width + 200 || sy1 < -200 || sy1 > rect.height + 200) {
@@ -1456,6 +1580,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         }
         for (const targetId of n.linked) {
           if (targetId <= n.id) continue;
+          if (lockedNodeIds.has(targetId)) continue;
           const other = lookup.get(targetId);
           if (!other) continue;
           if (
@@ -1566,7 +1691,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             ctx.stroke();
             ctx.restore();
           } else {
-            if (isInactiveAsc) {
+            if (unseenPathPreview && (revealedByUnseenPath(n) || revealedByUnseenPath(other))) {
+              // The Unseen Path 호버 미리보기로 드러난 Oracle 히든 노드의 연결선 (옅은 녹색)
+              ctx.strokeStyle = "rgba(134, 239, 172, 0.5)";
+              ctx.lineWidth = Math.max(1.1, cam.zoom * 14);
+            } else if (isInactiveAsc) {
               ctx.strokeStyle = "rgba(110, 128, 165, 0.16)";
               ctx.lineWidth = Math.max(0.8, cam.zoom * 11);
             } else {
@@ -1638,6 +1767,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         // PoE2 OnlyImage는 배경 워터마크 전용이므로 노드 원형·테두리·하이라이트를 절대 그리지 않음
         if (n.type === "OnlyImage") continue;
         if (layout.game === "poe2" && n.type === "Mastery") continue;
+        // 아직 열리지 않은 조건부 히든 노드는 그리지 않는다 (PoB2 checkUnlockConstraints)
+        if (lockedNodeIds.has(n.id)) continue;
         // The release tree marks the class start with a portrait and has no node frame there.
         if (layout.game === "poe2" && n.type === "ClassStart" && !manifest?.frames.ClassStart) continue;
 
@@ -1690,6 +1821,19 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.strokeStyle = "#facc15";
           ctx.lineWidth = 2.4;
           ctx.stroke();
+        }
+
+        // The Unseen Path 호버 미리보기: 그 노드를 찍으면 열리는 Oracle 히든 노드를 옅은 녹색 오라로 표시
+        if (unseenPathPreview && !isAlloc && revealedByUnseenPath(n)) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * frameMult + 3, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(74, 222, 128, 0.16)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(134, 239, 172, 0.75)";
+          ctx.lineWidth = Math.max(1.4, r * 0.14);
+          ctx.stroke();
+          ctx.restore();
         }
 
         // 추천 노드 겹쳐보기 외곽 오라 & 링 (추천 추가=시안 #22d3ee, 현재 유지+회수 제안=장미색 점선 #fb7185)
@@ -1987,6 +2131,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     hoverPreviewSet,
     hoveredDelta,
     hovered,
+    lockedNodeIds,
+    unseenPathPreview,
     atlas,
     selectedClass,
     selectedAscendancy,
@@ -1999,7 +2145,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     clientX: number,
     clientY: number,
     touchBoost = false,
-  ): { node: TreeLayoutNode; sx: number; sy: number; isCenterCopy?: boolean } | null => {
+  ): HoverTarget | null => {
     const wrap = wrapRef.current;
     if (!wrap || !layout) return null;
     const rect = wrap.getBoundingClientRect();
@@ -2020,6 +2166,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         // 장식용 OnlyImage, 시작점 ClassStart 및 PoE2 비존재 Mastery는 호버·클릭 대상에서 제외
         if (n.type === "OnlyImage" || n.type === "ClassStart") continue;
         if (layout.game === "poe2" && n.type === "Mastery") continue;
+        // 보이지 않는(아직 열리지 않은) 히든 노드는 호버·클릭 대상이 아니다
+        if (lockedNodeIds.has(n.id)) continue;
         const dx = n.x - wx;
         const dy = n.y - wy;
         const d2 = dx * dx + dy * dy;
@@ -2045,9 +2193,34 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
   };
 
-  // 언마운트 시 툴팁 지연 닫기 타이머 정리
+  const cancelPendingHover = () => {
+    if (showTimerRef.current !== null) {
+      window.clearTimeout(showTimerRef.current);
+      showTimerRef.current = null;
+    }
+    pendingHoverRef.current = null;
+  };
+
+  // 새 노드는 HOVER_DWELL_MS 동안 머물러야 툴팁을 띄운다 (지나가기만 하면 띄우지 않음)
+  const schedulePendingHover = (hit: HoverTarget) => {
+    cancelPendingHover();
+    pendingHoverRef.current = hit;
+    showTimerRef.current = window.setTimeout(() => {
+      showTimerRef.current = null;
+      const next = pendingHoverRef.current;
+      pendingHoverRef.current = null;
+      if (!next || hasOpenPopupsRef.current || mobilePinnedRef.current) return;
+      clearHideTimer();
+      setHovered(next);
+    }, HOVER_DWELL_MS);
+  };
+
+  // 언마운트 시 툴팁 지연 닫기·띄우기 타이머 정리
   useEffect(() => {
-    return () => clearHideTimer();
+    return () => {
+      clearHideTimer();
+      cancelPendingHover();
+    };
   }, []);
 
   const scheduleHideTooltip = () => {
@@ -2058,6 +2231,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         setHovered(null);
       }
     }, 200);
+  };
+
+  // 다른 노드로 옮겨 가는 중: 이미 닫기 예약이 있으면 그대로 두어 훑는 동안 이전 툴팁이 남지 않게 한다
+  const ensureHideScheduled = () => {
+    if (hideTimerRef.current === null) scheduleHideTooltip();
   };
 
   // PoE2 매커니즘 팝업이 닫혔을 때 커서가 툴팁 밖에 있으면 고정돼 있던 부모 툴팁을 자연스럽게 닫음
@@ -2235,6 +2413,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       e.pointerType === "mouse" || (e.pointerType === "pen" && supportsFineMouseHover());
     if (isDesktopPointer) {
       if (e.pointerType === "mouse" && e.button !== 0) return;
+      cancelPendingHover();
       dragRef.current = { active: true, moved: false, lx: e.clientX, ly: e.clientY };
       return;
     }
@@ -2262,6 +2441,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const dx = e.clientX - dragRef.current.lx;
         const dy = e.clientY - dragRef.current.ly;
         if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+          if (!dragRef.current.moved) {
+            // 드래그로 트리를 옮기기 시작하면 툴팁을 닫는다
+            cancelPendingHover();
+            clearHideTimer();
+            if (!mobilePinnedRef.current) setHovered(null);
+          }
           dragRef.current.moved = true;
           if (attrPicker) setAttrPicker(null);
         }
@@ -2279,13 +2464,25 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         return;
       }
       if (hasOpenPopupsRef.current) return;
+      // 휠 확대·축소나 드래그를 마친 직후에는 잠시 호버를 쉰다
+      if (performance.now() < suppressHoverUntilRef.current) return;
       const hit = findNearestNode(e.clientX, e.clientY, false);
-      if (hit) {
-        clearHideTimer();
-        setHovered(hit);
-      } else if (!tooltipHoverRef.current) {
-        scheduleHideTooltip();
+      if (!hit) {
+        cancelPendingHover();
+        if (!tooltipHoverRef.current) scheduleHideTooltip();
+        return;
       }
+      const current = hoveredRef.current;
+      if (current && isSameHoverTarget(current, hit)) {
+        // 같은 노드 위에서 움직이는 중: 새 객체로 다시 그리지 않는다
+        cancelPendingHover();
+        clearHideTimer();
+        return;
+      }
+      const pending = pendingHoverRef.current;
+      if (pending && isSameHoverTarget(pending, hit)) return;
+      if (current) ensureHideScheduled();
+      schedulePendingHover(hit);
       return;
     }
 
@@ -2337,6 +2534,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (isDesktopPointer) {
       const wasMoved = dragRef.current.moved;
       dragRef.current.active = false;
+      if (wasMoved) {
+        // 드래그를 마친 직후 커서 아래 노드의 툴팁이 바로 뜨지 않게 잠시 쉰다
+        suppressHoverUntilRef.current = performance.now() + DRAG_HOVER_COOLDOWN_MS;
+      }
       if (!wasMoved && !busy) {
         const useTouchSheet = shouldUseTouchInspectSheet(e.pointerType);
         const hit = findNearestNode(e.clientX, e.clientY, useTouchSheet);
@@ -2414,6 +2615,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   };
 
   const hasAttrPicker = Boolean(attrPicker);
+  const deltaNotice = deltaBusyNotice
+    ? t(
+        "서버 혼잡으로 수치 미리보기 잠시 대기 (클릭하면 계산 슬롯이 나는 대로 적용)",
+        "Server busy: stat preview paused (a click still applies once a calculation slot frees up)",
+      )
+    : null;
   // 실제 툴팁 크기를 페인트 전에 측정하여 노드 옆(오른쪽 우선 -> 왼쪽 반전 -> 상하)에 겹침 없이 정렬
   useLayoutEffect(() => {
     if (!hovered || mobilePinned || hasAttrPicker) {
@@ -2795,6 +3002,28 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             >
               <Maximize2 size={12} /> {t("전체", "All")}
             </button>
+            <button
+              type="button"
+              className={`hud-chip ${hoverDeltaEnabled ? "active" : ""}`}
+              aria-pressed={hoverDeltaEnabled}
+              aria-label={t("호버 수치 계산", "Hover stat calculation")}
+              title={
+                hoverDeltaEnabled
+                  ? t(
+                      "호버 수치 계산 켜짐: 노드에 멈추면 할당·해제 변화량을 계산합니다 (클릭하면 끔)",
+                      "Hover stat preview on: resting on a node calculates its stat change (click to turn off)",
+                    )
+                  : t(
+                      "호버 수치 계산 꺼짐: 툴팁에 노드 설명만 보여 주고 서버 계산을 하지 않습니다 (클릭하면 켬)",
+                      "Hover stat preview off: tooltips show the node only, with no server calculation (click to turn on)",
+                    )
+              }
+              onClick={toggleHoverDelta}
+            >
+              <Calculator size={12} />
+              <span className="hud-chip-long-label">{t("호버 수치 계산", "Hover calc")}</span>
+              {hoverDeltaEnabled ? "ON" : "OFF"}
+            </button>
             {sinHighlightSet.size > 0 && onClearSinHighlight && (
               <button
                 type="button"
@@ -2901,6 +3130,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             onPointerLeave={(e) => {
               if (e.pointerType === "mouse") {
                 dragRef.current.active = false;
+                cancelPendingHover();
                 scheduleHideTooltip();
               }
             }}
@@ -2978,6 +3208,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               node={hovEff}
               nodeDelta={hoveredDelta}
               deltaLoading={deltaLoading}
+              deltaNotice={deltaNotice}
               onMouseEnter={() => {
                 tooltipHoverRef.current = true;
                 clearHideTimer();
@@ -3260,6 +3491,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                     node={pinEff}
                     nodeDelta={hoveredDelta}
                     deltaLoading={deltaLoading}
+                    deltaNotice={deltaNotice}
                     statusKind={
                       addedSet.has(pinNode.id)
                         ? "added"

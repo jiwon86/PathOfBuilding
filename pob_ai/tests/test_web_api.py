@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 import json
 from pathlib import Path
 import re
+import secrets
 import sqlite3
+from threading import Event
 import time
 from typing import Any
 import xml.etree.ElementTree as ET
@@ -17,6 +20,7 @@ from starlette.testclient import TestClient
 from starlette.types import Message, Scope
 
 from pob_ai.engine import Engine, default_poe2_repo_root, default_repo_root, worker_status
+from pob_ai.games import GameId
 from pob_ai.validate import honest_combat_config
 from pob_ai.web import create_app
 from pob_ai.web import sessions as web_sessions
@@ -417,6 +421,8 @@ def test_hover_protects_other_visitors_and_leaves_storage_read_only(
 ) -> None:
     limit = worker_status()["active"] + 2
     monkeypatch.setenv("POB_AI_MAX_WORKERS", str(limit))
+    token = secrets.token_urlsafe(32)
+    monkeypatch.setenv("POB_ADMIN_TOKEN", token)
     socket = sockets(witch, "Large")[0]["id"]
     witch.equip(f"Jewel {socket}", raw=LARGE_CLUSTER)
     witch.allocate(socket)
@@ -443,6 +449,7 @@ def test_hover_protects_other_visitors_and_leaves_storage_read_only(
         assert active(client) == {one, two}
         busy = client.get(hover, params={"nodeId": socket})
         assert busy.status_code == 503 and busy.json()["code"] == "server_busy"
+        assert int(busy.headers["Retry-After"]) == busy.json()["retryAfter"] > 0
         assert client.get(hover, params={"nodeId": class_start}).status_code == 200
         assert active(client) == {one, two}
         monkeypatch.setenv("POB_AI_MAX_WORKERS", str(limit + 1))
@@ -454,7 +461,7 @@ def test_hover_protects_other_visitors_and_leaves_storage_read_only(
     app = create_app(
         session_store_dir=tmp_path, item_assets=item_artwork, max_sessions=1
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
 
         async def aborted(sid: str, *, after_lookup: bool) -> list[int]:
             events: list[Message] = []
@@ -491,6 +498,113 @@ def test_hover_protects_other_visitors_and_leaves_storage_read_only(
         )
         assert cold.status_code == 503 and cold.json()["code"] == "server_busy"
         assert active(client) == {one}
+        # An actual SQLite failure on exactly the same route is an unexpected 503.
+        with closing(sqlite3.connect(tmp_path / "sessions.sqlite3")) as db:
+            db.execute("ALTER TABLE sessions RENAME TO unavailable")
+            try:
+                unavailable = client.get(hover, params={"nodeId": class_start})
+                assert unavailable.status_code == 503
+                assert unavailable.json()["code"] == "session_store_unavailable"
+            finally:
+                db.execute("ALTER TABLE unavailable RENAME TO sessions")
+        assert client.post("/api/admin/login", json={"token": token}).status_code == 200
+        summary = client.get("/api/admin/overview").json()["summary"]
+        assert summary["hoverBusy503_24h"] == 2
+        assert summary["unexpectedErrors5xx_24h"] == 1 and summary["errors5xx_24h"] == 3
+
+
+def test_new_session_process_capacity_timeout_keeps_the_last_saved_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    item_artwork: ItemAssets,
+) -> None:
+    baseline = worker_status()["active"]
+    limit = max(2, baseline + 1)
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", str(limit))
+
+    def factory(game: GameId) -> Engine:
+        return Engine(game=game, workers=1, startup_timeout=15)
+
+    def app():
+        return create_app(
+            session_store_dir=tmp_path,
+            session_store_limit=1,
+            engine_factory=factory,
+            item_assets=item_artwork,
+        )
+
+    with TestClient(app()) as client:
+        original = client.post("/api/sessions/new", json={"level": 11})
+        assert original.status_code == 201
+        sid = original.json()["sessionId"]
+    with TestClient(app()) as client:
+        with ExitStack() as external:
+            for _ in range(limit - baseline):
+                external.enter_context(Engine(game="poe1", workers=1))
+            start = time.monotonic()
+            rejected = client.post("/api/sessions/new", json={"level": 22})
+            assert (
+                time.monotonic() - start < 10
+            )  # The native startup timeout is independently 15 s.
+            assert (
+                rejected.status_code == 503 and rejected.json()["code"] == "server_busy"
+            )
+            assert (
+                int(rejected.headers["Retry-After"])
+                == rejected.json()["retryAfter"]
+                > 0
+            )
+            assert [
+                s["sessionId"] for s in client.get("/api/sessions").json()["sessions"]
+            ] == [sid]
+        accepted = client.post("/api/sessions/new", json={"level": 22})
+        assert accepted.status_code == 201 and accepted.json()["summary"]["level"] == 22
+        assert [
+            s["sessionId"] for s in client.get("/api/sessions").json()["sessions"]
+        ] == [accepted.json()["sessionId"]]
+
+
+def test_initial_http_state_is_ready_before_a_new_build_evicts_the_last_one(
+    tmp_path: Path, item_artwork: ItemAssets, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(
+        session_store_dir=tmp_path,
+        session_store_limit=1,
+        max_sessions=1,
+        item_assets=item_artwork,
+    )
+    with TestClient(app) as client:
+        first = client.post("/api/sessions/new", json={"level": 11})
+        assert first.status_code == 201
+        first_id = first.json()["sessionId"]
+        snapshot, resume = Event(), Event()
+        read_config = Engine.get_config
+
+        def observed_config(
+            engine: Engine, *, include_view: bool = False
+        ) -> dict[str, Any]:
+            result = read_config(engine, include_view=include_view)
+            if include_view:
+                snapshot.set()
+                assert resume.wait(10)
+            return result
+
+        monkeypatch.setattr(Engine, "get_config", observed_config)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            arrival = pool.submit(client.post, "/api/sessions/new", json={"level": 22})
+            try:
+                assert snapshot.wait(5)
+                with closing(sqlite3.connect(tmp_path / "sessions.sqlite3")) as db:
+                    assert db.execute("SELECT session_id FROM sessions").fetchall() == [
+                        (first_id,)
+                    ]
+            finally:
+                resume.set()
+            created = arrival.result(timeout=5)
+        assert created.status_code == 201 and created.json()["summary"]["level"] == 22
+        assert [
+            s["sessionId"] for s in client.get("/api/sessions").json()["sessions"]
+        ] == [created.json()["sessionId"]]
 
 
 @pytest.mark.skipif(not HAS_POE2, reason="requires a PoB2 checkout")

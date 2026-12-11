@@ -17,6 +17,8 @@ services:
       # and their calculation replicas. Keep it above POB_RECOMMEND_MAX_CONCURRENT (+2 advised),
       # or running recommendations leave visitors without an engine.
       POB_AI_MAX_WORKERS: "${POB_AI_MAX_WORKERS:-4}"
+      # 유휴 Warm Handoff 시 워커 Private_Dirty 안전장치 상한(MiB, 초과 시 단일 교체)
+      POB_WORKER_MAX_PRIVATE_MB: "${POB_WORKER_MAX_PRIVATE_MB:-700}"
       # Bearer token of the admin page. Left empty, the admin API stays closed.
       POB_ADMIN_TOKEN: "${POB_ADMIN_TOKEN:-}"
       POB_TRUST_PROXY: "${POB_TRUST_PROXY:-}"

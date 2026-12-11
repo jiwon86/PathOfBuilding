@@ -6,6 +6,7 @@ local passives = require("pob_ai.passives")
 local allocation = require("pob_ai.allocation")
 
 local commands = { }
+local startedBuilds = 0
 
 local function summary()
 	local spec = build.spec
@@ -28,6 +29,7 @@ end
 
 --- Switch the engine to a new build (empty when xmlText is nil) and make sure it really came up.
 local function startBuild(name, xmlText)
+	local collectAfter = startedBuilds > 0
 	support.setBuildActive(false)
 	local main = launch.main
 	-- Build:Init resets its output revision to 1. PoB2 can otherwise reuse a
@@ -45,10 +47,15 @@ local function startBuild(name, xmlText)
 	local ready = ok and main.mode == "BUILD" and not main.newMode and build.targetVersion ~= nil
 		and build.calcsTab ~= nil and build.calcsTab.mainOutput ~= nil
 	if ready then
+		startedBuilds = startedBuilds + 1
 		support.setBuildActive(true)
 		if build.characterLevelAutoMode then
 			-- Loading may have re-derived the level from the passive tree after the first calculation.
 			support.rebuild()
+		end
+		if collectAfter then
+			-- 워커 재사용(Warm Handoff·빌드 전환) 시 이전 빌드 잔여 테이블을 즉시 회수해 LuaJIT 힙이 2배로 팽창하는 OOM을 방지한다.
+			collectgarbage("collect")
 		end
 		return
 	end
@@ -82,6 +89,9 @@ local function startBuild(name, xmlText)
 		pcall(runCallback, "OnFrame")
 	end
 	launch.promptMsg = nil
+	if collectAfter then
+		collectgarbage("collect")
+	end
 	support.fail("build_load_failed", reason)
 end
 

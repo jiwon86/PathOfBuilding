@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from hashlib import file_digest
@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NotRequired, TypedDict, Unpack
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -46,6 +46,7 @@ from .session_history import (
 from .session_store import SessionStore
 
 DEFAULT_SESSION_IDLE_TTL = 900.0
+_MIB = 1024**2
 _LOG = logging.getLogger(__name__)
 _SHARE_STATS = ("CombinedDPS", "TotalEHP", "Life", "EnergyShield")
 _ITEM_STATS = {
@@ -276,6 +277,17 @@ class WebSession:
             )
 
 
+class _NewBuild(TypedDict):
+    game: GameId
+    class_name: str
+    ascendancy: str
+    level: int
+    main_skill: NotRequired[dict[str, Any] | None]
+    other_skills: NotRequired[list[dict[str, Any]] | None]
+    bloodline: NotRequired[str | None]
+    name: NotRequired[str]
+
+
 class WebSessionManager:
     """워커 예산(`WorkerBudget`)을 존중하며 PoB 세션을 XML 패시베이션 LRU로 관리한다."""
 
@@ -287,12 +299,30 @@ class WebSessionManager:
         item_assets: ItemAssets | None = None,
         session_store: SessionStore | None = None,
         idle_ttl: float = DEFAULT_SESSION_IDLE_TTL,
+        admission_timeout: float = 5.0,
         reclaim_idle_workers: Callable[[int], None] | None = None,
     ) -> None:
         if not math.isfinite(idle_ttl) or idle_ttl < 0:
             raise ValueError("idle_ttl must be finite and nonnegative")
+        if not math.isfinite(admission_timeout) or admission_timeout <= 0:
+            raise ValueError("admission_timeout must be finite and positive")
+        self._admission_timeout = admission_timeout
+        private_limit = os.environ.get("POB_WORKER_MAX_PRIVATE_MB", "700")
+        if (
+            not private_limit.isascii()
+            or not private_limit.isdecimal()
+            or int(private_limit) < 1
+        ):
+            raise ValueError(
+                "POB_WORKER_MAX_PRIVATE_MB must be a positive integer in MiB"
+            )
+        self._max_private_bytes = int(private_limit) * _MIB
         self._max_sessions = max(1, max_sessions)
-        self._custom_engine_factory = engine_factory
+        self._engine_factory: Callable[[GameId], Engine] = (
+            engine_factory
+            if engine_factory is not None
+            else lambda game: Engine(game=game, workers=1)
+        )
         self._reclaim_idle_workers = reclaim_idle_workers
         self._item_assets = item_assets if item_assets is not None else ItemAssets()
         self._store = session_store
@@ -302,6 +332,7 @@ class WebSessionManager:
         self._resident_sessions: OrderedDict[str, WebSession] = OrderedDict()
         self._lock = threading.RLock()
         self._engine_changes = threading.Condition(self._lock)
+        self._engine_epoch = 0
         self._opening_engines = 0
         self._idle_ttl = idle_ttl
         self._stop_reaper = threading.Event()
@@ -314,11 +345,6 @@ class WebSessionManager:
         ] = {}
         self._catalogue_cache: dict[GameId, tuple[_TreeStamp, dict[str, Any]]] = {}
         self._catalogue_locks = {"poe1": threading.Lock(), "poe2": threading.Lock()}
-
-    def _engine_factory(self, game: GameId, *, wait_for_worker: bool = True) -> Engine:
-        if self._custom_engine_factory is not None:
-            return self._custom_engine_factory(game)
-        return Engine(game=game, workers=1, wait_for_worker=wait_for_worker)
 
     def _effective_live_cap(self, *, reserve: int = 0) -> int:
         """예약 워커 수를 제외한 동시 활성 세션 엔진 상한을 계산한다."""
@@ -382,28 +408,47 @@ class WebSessionManager:
             finally:
                 session.lock.release()
 
+    def _worker_changed(self) -> None:
+        with self._engine_changes:
+            self._engine_epoch += 1
+            self._engine_changes.notify_all()
+
+    @staticmethod
+    def _admission_remaining(deadline: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EngineStartupError("interactive worker slots are in use")
+        return remaining
+
     def _passivate_one_lru(
         self,
         *,
+        deadline: float,
         exclude_sid: str | None = None,
         reuse_game: GameId | None = None,
         install: _TreeInstall | None = None,
     ) -> tuple[bool, Engine | None]:
         """Detach one idle worker, preferring the oldest eligible worker of the requested game."""
-        with self._lock:
-            candidates = [
-                s
-                for sid, s in self._resident_sessions.items()
-                if sid != exclude_sid and s.engine is not None
-            ]
-        if reuse_game is not None:
-            candidates.sort(key=lambda s: s.game != reuse_game)
-        for blocking in (False, True):
+        while True:
+            self._admission_remaining(deadline)
+            with self._lock:
+                epoch = self._engine_epoch
+                candidates = [
+                    s
+                    for sid, s in self._resident_sessions.items()
+                    if sid != exclude_sid and s.engine is not None
+                ]
+            if reuse_game is not None:
+                candidates.sort(key=lambda s: s.game != reuse_game)
+            blocked = metadata_lock = False
             for cand in candidates:
-                if not cand.lock.acquire(blocking=blocking):
+                if not cand.lock.acquire(blocking=False):
+                    blocked = True
+                    metadata_lock |= not cand.engine_use_depth
                     continue
                 try:
                     if cand.closed or cand.engine is None or cand.engine_use_depth:
+                        # A reentrant holder cannot donate its own in-use worker.
                         continue
                     reuse = (
                         reuse_game == cand.game
@@ -414,10 +459,42 @@ class WebSessionManager:
                             cand.game, str(cand.summary_cache["treeVersion"])
                         )
                     )
+                    if reuse:
+                        dirty = cand.engine.private_dirty_bytes()
+                        if dirty is not None and dirty > self._max_private_bytes:
+                            _LOG.info(
+                                "Replacing idle %s worker with %.1f MiB private dirty",
+                                cand.game,
+                                dirty / _MIB,
+                            )
+                            reuse = False
+                    self._admission_remaining(deadline)
                     return True, self._passivate_locked(cand, reuse=reuse)
                 finally:
                     cand.lock.release()
-        return False, None
+            if not blocked:
+                return False, None
+            # An external engine can return a slot while all of our donors are busy.
+            # Its budget does not signal this manager's condition.
+            with self._lock:
+                can_grow = reuse_game is not None and (
+                    sum(s.engine is not None for s in self._resident_sessions.values())
+                    + self._opening_engines
+                    <= self._effective_live_cap()
+                )
+            if can_grow:
+                budget = worker_status()
+                if budget["active"] < budget["primaryLimit"]:
+                    return False, None
+            with self._engine_changes:
+                remaining = self._admission_remaining(deadline)
+                # Metadata readers also take session.lock without checking out an engine.
+                self._engine_changes.wait_for(
+                    lambda: self._engine_epoch != epoch,
+                    timeout=min(remaining, 0.1)
+                    if metadata_lock or can_grow
+                    else remaining,
+                )
 
     def _passivate_locked(
         self, session: WebSession, *, reuse: bool = False
@@ -446,14 +523,17 @@ class WebSessionManager:
         if engine is not None:
             if reuse:
                 engine.disable_diagnostic_tail()
+                self._worker_changed()
                 return engine
             engine.close()
+            self._worker_changed()
         return None
 
     def release_worker_slot(
         self, *, reserve: int = 1, exclude_sid: str | None = None
     ) -> None:
         """신규 엔진 기동 전 활성 세션 엔진 수를 줄여 WorkerBudget 대기를 방지한다."""
+        deadline = time.monotonic() + self._admission_timeout
         if self._reclaim_idle_workers is not None:
             self._reclaim_idle_workers(reserve)
         cap = self._effective_live_cap(reserve=reserve)
@@ -468,7 +548,9 @@ class WebSessionManager:
             free = budget["primaryLimit"] - budget["active"]
             if live_count <= cap and free >= reserve:
                 return
-            released, _ = self._passivate_one_lru(exclude_sid=exclude_sid)
+            released, _ = self._passivate_one_lru(
+                deadline=deadline, exclude_sid=exclude_sid
+            )
             if not released:
                 return
 
@@ -481,11 +563,13 @@ class WebSessionManager:
         wait_for_worker: bool = True,
     ) -> Iterator[tuple[Engine, _TreeInstall]]:
         """Keep an opening visible until its caller has reset and published the worker."""
+        deadline = time.monotonic() + self._admission_timeout
         if wait_for_worker and self._reclaim_idle_workers is not None:
             self._reclaim_idle_workers(1)
         install = _installed_tree_files(game)
         while True:
             with self._engine_changes:
+                remaining = self._admission_remaining(deadline)
                 live = sum(
                     s.engine is not None for s in self._resident_sessions.values()
                 )
@@ -498,19 +582,23 @@ class WebSessionManager:
                 if not wait_for_worker and (not can_start or budget["waiting"]):
                     raise EngineStartupError("interactive worker slots are in use")
                 if not can_start and pending:
-                    # The opener will publish a donor or free its slot. A second
-                    # opener must not queue a cold boot while it is between owners.
-                    self._engine_changes.wait()
+                    # Only one opener selects a donor at a time. This also serializes
+                    # oversized-worker replacements through cold startup and publication.
+                    self._engine_changes.wait(timeout=remaining)
                     continue
                 self._opening_engines += 1
             try:
                 engine = None
                 if not can_start and live:
                     _, engine = self._passivate_one_lru(
-                        exclude_sid=exclude_sid, reuse_game=game, install=install
+                        deadline=deadline,
+                        exclude_sid=exclude_sid,
+                        reuse_game=game,
+                        install=install,
                     )
                 if engine is None:
-                    engine = self._engine_factory(game, wait_for_worker=wait_for_worker)
+                    with Engine.worker_admission(deadline, wait=wait_for_worker):
+                        engine = self._engine_factory(game)
                 try:
                     yield engine, install
                 except BaseException:
@@ -520,12 +608,23 @@ class WebSessionManager:
             finally:
                 with self._engine_changes:
                     self._opening_engines -= 1
-                    self._engine_changes.notify_all()
+                    self._worker_changed()
+
+    @contextmanager
+    def _engine_use_lock(self, session: WebSession) -> Iterator[None]:
+        session.lock.acquire()
+        try:
+            yield
+        finally:
+            returned = not session.engine_use_depth
+            session.lock.release()
+            if returned:
+                self._worker_changed()
 
     @contextmanager
     def use_engine(self, session: WebSession, *, wait_for_worker: bool = True) -> Iterator[Engine]:
         """세션 락을 보유한 채 활성 엔진을 보장하고 반환한다(패시베이션 시 자동 복원)."""
-        with session.lock:
+        with self._engine_use_lock(session):
             if session.closed:
                 raise KeyError(f"세션을 찾을 수 없습니다: {session.session_id}")
             if session.engine is None:
@@ -578,13 +677,25 @@ class WebSessionManager:
         self, xml_text: str, *, game: GameId, name: str = "Imported Build"
     ) -> WebSession:
         """디코딩된 XML로 새 웹 PoB 세션을 열고 즉시 로드한다."""
-        return self._create_session(
+        with self._opening_xml(xml_text, game, name) as (session, _):
+            return session
+
+    def create_state_from_xml(
+        self, xml_text: str, *, game: GameId, name: str = "Imported Build"
+    ) -> dict[str, Any]:
+        return self._initial_state(self._opening_xml(xml_text, game, name))
+
+    def _opening_xml(
+        self, xml_text: str, game: GameId, name: str
+    ) -> AbstractContextManager[tuple[WebSession, Engine]]:
+        return self._creating_session(
             game, name, lambda engine: engine.load_xml(xml_text, name)
         )
 
-    def _create_session(
+    @contextmanager
+    def _creating_session(
         self, game: GameId, name: str, load: Callable[[Engine], object]
-    ) -> WebSession:
+    ) -> Iterator[tuple[WebSession, Engine]]:
         versions_stamp = _game_versions_stamp(game)
         with self._acquire_engine(game) as (engine, install):
             load(engine)
@@ -606,14 +717,22 @@ class WebSessionManager:
                 engine_tree_stamp=stamp,
                 engine_install=install,
             )
+            # The initial HTTP state uses this same admission before the insert or eviction.
+            yield session, engine
             evicted = self._register(session)
         # An evicted request can itself be waiting for the engine just published.
         for old in evicted:
             with old.lock:
                 self._discard(old)
-        return session
 
-    def create_new(
+    def create_new(self, **seed: Unpack[_NewBuild]) -> WebSession:
+        with self._opening_new(**seed) as (session, _):
+            return session
+
+    def create_new_state(self, **seed: Unpack[_NewBuild]) -> dict[str, Any]:
+        return self._initial_state(self._opening_new(**seed))
+
+    def _opening_new(
         self,
         *,
         game: GameId,
@@ -624,7 +743,7 @@ class WebSessionManager:
         other_skills: list[dict[str, Any]] | None = None,
         bloodline: str | None = None,
         name: str = "New Build",
-    ) -> WebSession:
+    ) -> AbstractContextManager[tuple[WebSession, Engine]]:
         """빈 캐릭터 시드로 새 웹 PoB 세션을 생성한다."""
         def load(engine: Engine) -> None:
             engine.new_build(name)
@@ -636,7 +755,8 @@ class WebSessionManager:
             ]
             if groups:
                 engine.set_skills(groups)
-        return self._create_session(game, name, load)
+
+        return self._creating_session(game, name, load)
 
     def _persist(
         self,
@@ -694,6 +814,7 @@ class WebSessionManager:
         if session.engine is not None:
             session.engine.close()
             session.engine = None
+            self._worker_changed()
 
     def get(self, session_id: str, *, touch: bool = True) -> WebSession:
         store = self._store
@@ -1239,92 +1360,105 @@ class WebSessionManager:
 
     def snapshot_state(self, session: WebSession) -> dict[str, Any]:
         """웹 PoB 5대 탭 렌더링에 필요한 전체 빌드 상태를 한 번에 직렬화한다."""
-        with self.use_engine(session) as e:
-            summary = e.summary()
-            eval_all = e.evaluate("all")
-            session.summary_cache = _cached_summary(summary, eval_all["stats"])
-            skills = e.get_skills(include_tooltips=True, include_support_state=True)
-            slots = e.item_slots()
-            config = e.get_config(include_view=True)
-            alloc_nodes = e.nodes(allocated=True)
-            prof = describe(e)
-            findings = judge(prof)
+        with self.use_engine(session) as engine:
+            state = self._native_state(session, engine)
+        return self._state_with_icons(session.game, state)
 
-            allocated_ids = sorted(n["id"] for n in alloc_nodes)
-            mastery_selections = {
-                str(n["id"]): n["selectedEffect"]
-                for n in alloc_nodes
-                if n.get("selectedEffect") is not None
-            }
-            weapon_sets = {
-                str(n["id"]): int(n["allocMode"])
-                for n in alloc_nodes
-                if n.get("allocMode") in (1, 2)
-            }
-            attribute_choices = {
-                str(n["id"]): {
-                    "name": n["name"],
-                    "icon": n.get("icon"),
-                    "stats": list(n.get("stats") or ()),
-                }
-                for n in alloc_nodes
-                if n.get("isAttribute")
-            }
-            has_dynamic = any(nid >= 0x10000 for nid in allocated_ids)
+    def _initial_state(
+        self, opening: AbstractContextManager[tuple[WebSession, Engine]]
+    ) -> dict[str, Any]:
+        with opening as (session, engine):
+            state = self._native_state(session, engine)
+        return self._state_with_icons(session.game, state)
 
-            raw_warnings = list(eval_all.get("warnings", ()))
-            blocking = blocking_warnings(raw_warnings)
-            advice = [w for w in raw_warnings if w not in blocking]
+    def _native_state(self, session: WebSession, e: Engine) -> dict[str, Any]:
+        summary = e.summary()
+        eval_all = e.evaluate("all")
+        session.summary_cache = _cached_summary(summary, eval_all["stats"])
+        skills = e.get_skills(include_tooltips=True, include_support_state=True)
+        slots = e.item_slots()
+        config = e.get_config(include_view=True)
+        alloc_nodes = e.nodes(allocated=True)
+        prof = describe(e)
+        findings = judge(prof)
 
-            state = {
-                "sessionId": session.session_id,
-                "history": session.history.view(),
-                "presets": self._read_presets(session, e),
-                "game": e.game,
-                "profile": {
-                    "equipmentSlots": list(e.profile.equipment_slots),
-                    "flaskSlots": list(e.profile.flask_slots),
-                    "charmSlots": list(e.profile.charm_slots),
-                    "hasClusters": e.profile.has_clusters,
-                    "hasSpirit": e.profile.has_spirit,
-                    "hasRunes": e.profile.has_runes,
-                    "hasBloodline": e.profile.has_bloodline,
-                    "equipmentLinksSkills": e.profile.equipment_links_skills,
-                    "maxSupports": e.profile.max_supports,
-                },
-                "summary": summary,
-                "mainSkill": eval_all.get("mainSkill", {}),
-                "stats": eval_all.get("stats", {}),
-                "warnings": {"blocking": blocking, "advice": advice},
-                "validation": {
-                    "canBePlayedAsCalculated": not any(
-                        f.weight == "error" for f in findings
-                    ),
-                    "findings": [asdict(f) for f in findings],
-                    "assumptions": prof.get("assumptions", []),
-                    "unmodelled": prof.get("unmodelled", {}),
-                    "emptySlots": prof.get("emptySlots", []),
-                    "charms": prof.get("charms", []),
-                },
-                "skills": skills,
-                "slots": slots,
-                "tree": {
-                    "treeVersion": summary.get("treeVersion"),
-                    "allocatedIds": allocated_ids,
-                    "masterySelections": mastery_selections,
-                    "weaponSets": weapon_sets,
-                    "attributeChoices": attribute_choices,
-                    "activeWeaponSet": summary.get("activeWeaponSet", 1),
-                    "hasDynamicNodes": has_dynamic,
-                    "points": summary.get("points", {}),
-                },
-                "config": config,
+        allocated_ids = sorted(n["id"] for n in alloc_nodes)
+        mastery_selections = {
+            str(n["id"]): n["selectedEffect"]
+            for n in alloc_nodes
+            if n.get("selectedEffect") is not None
+        }
+        weapon_sets = {
+            str(n["id"]): int(n["allocMode"])
+            for n in alloc_nodes
+            if n.get("allocMode") in (1, 2)
+        }
+        attribute_choices = {
+            str(n["id"]): {
+                "name": n["name"],
+                "icon": n.get("icon"),
+                "stats": list(n.get("stats") or ()),
             }
+            for n in alloc_nodes
+            if n.get("isAttribute")
+        }
+        has_dynamic = any(nid >= 0x10000 for nid in allocated_ids)
+
+        raw_warnings = list(eval_all.get("warnings", ()))
+        blocking = blocking_warnings(raw_warnings)
+        advice = [w for w in raw_warnings if w not in blocking]
+
+        return {
+            "sessionId": session.session_id,
+            "history": session.history.view(),
+            "presets": self._read_presets(session, e),
+            "game": e.game,
+            "profile": {
+                "equipmentSlots": list(e.profile.equipment_slots),
+                "flaskSlots": list(e.profile.flask_slots),
+                "charmSlots": list(e.profile.charm_slots),
+                "hasClusters": e.profile.has_clusters,
+                "hasSpirit": e.profile.has_spirit,
+                "hasRunes": e.profile.has_runes,
+                "hasBloodline": e.profile.has_bloodline,
+                "equipmentLinksSkills": e.profile.equipment_links_skills,
+                "maxSupports": e.profile.max_supports,
+            },
+            "summary": summary,
+            "mainSkill": eval_all.get("mainSkill", {}),
+            "stats": eval_all.get("stats", {}),
+            "warnings": {"blocking": blocking, "advice": advice},
+            "validation": {
+                "canBePlayedAsCalculated": not any(
+                    f.weight == "error" for f in findings
+                ),
+                "findings": [asdict(f) for f in findings],
+                "assumptions": prof.get("assumptions", []),
+                "unmodelled": prof.get("unmodelled", {}),
+                "emptySlots": prof.get("emptySlots", []),
+                "charms": prof.get("charms", []),
+            },
+            "skills": skills,
+            "slots": slots,
+            "tree": {
+                "treeVersion": summary.get("treeVersion"),
+                "allocatedIds": allocated_ids,
+                "masterySelections": mastery_selections,
+                "weaponSets": weapon_sets,
+                "attributeChoices": attribute_choices,
+                "activeWeaponSet": summary.get("activeWeaponSet", 1),
+                "hasDynamicNodes": has_dynamic,
+                "points": summary.get("points", {}),
+            },
+            "config": config,
+        }
+
+    def _state_with_icons(self, game: GameId, state: dict[str, Any]) -> dict[str, Any]:
         self.add_item_icons(
-            session.game,
-            (slot["item"] for slot in slots if slot.get("item") is not None),
+            game,
+            (slot["item"] for slot in state["slots"] if slot.get("item") is not None),
         )
-        for group in skills["groups"]:
+        for group in state["skills"]["groups"]:
             for gem in group["gems"]:
-                gem["iconUrl"] = self._item_assets.gem_icon_url(session.game, gem)
+                gem["iconUrl"] = self._item_assets.gem_icon_url(game, gem)
         return _clean_json(state)

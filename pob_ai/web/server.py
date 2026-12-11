@@ -701,12 +701,14 @@ def create_app(
             detected_game, xml_text = await asyncio.to_thread(
                 decode_pob_input, raw_text, game=game_hint
             )
-            session = await asyncio.to_thread(
-                sessions.create_from_xml, xml_text, game=detected_game, name=build_name
+            state = await asyncio.to_thread(
+                sessions.create_state_from_xml,
+                xml_text,
+                game=detected_game,
+                name=build_name,
             )
-            state = await asyncio.to_thread(sessions.snapshot_state, session)
             feature = "share_restore" if request.query_params.get("source") == "share" else "import"
-            request.state.usage_event = (feature, session.game)
+            request.state.usage_event = (feature, detected_game)
             return JSONResponse(state, status_code=201)
         except (_ImportBodyTooLarge, WebInputTooLarge) as exc:
             return _error_response(str(exc), 413)
@@ -725,8 +727,8 @@ def create_app(
             game = _parse_game(body.get("game", "poe1"), allow_auto=False)
             default_class = "Sorceress" if game == "poe2" else "Scion"
             raw_main = body.get("mainSkill")
-            session = await asyncio.to_thread(
-                sessions.create_new,
+            state = await asyncio.to_thread(
+                sessions.create_new_state,
                 game=game,  # type: ignore[arg-type]
                 class_name=str(body.get("className") or default_class),
                 ascendancy=str(body.get("ascendancy", "None")),
@@ -736,8 +738,7 @@ def create_app(
                 bloodline=body.get("bloodline"),
                 name=str(body.get("name") or f"New {game.upper()} Build"),
             )
-            state = await asyncio.to_thread(sessions.snapshot_state, session)
-            request.state.usage_event = ("new", session.game)
+            request.state.usage_event = ("new", game)
             return JSONResponse(state, status_code=201)
         except (WebInputError, EngineError, KeyError, ValueError) as exc:
             return _exception_error_response(exc, 400)
@@ -967,7 +968,10 @@ def create_app(
             )
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except (EngineError, ValueError) as exc:
-            return _exception_error_response(exc, 400)
+            if _is_worker_capacity_error(exc):
+                request.state.analytics_hover_busy = True
+                return _server_busy_response()
+            return _error_response(str(exc), 400)
 
     async def allocate_node_ep(request: Request) -> JSONResponse:
         try:
@@ -1659,10 +1663,9 @@ def create_app(
                 return _error_response(f"추천 버전을 찾을 수 없습니다: {variant_id}", 404)
             detected_game, xml_text = decode_pob_input(match["code"], game=job.game)
             label = str(body.get("name") or f"{variant_id.upper()} 추천안")
-            session = await asyncio.to_thread(
-                sessions.create_from_xml, xml_text, game=detected_game, name=label
+            state = await asyncio.to_thread(
+                sessions.create_state_from_xml, xml_text, game=detected_game, name=label
             )
-            state = await asyncio.to_thread(sessions.snapshot_state, session)
             return JSONResponse(state, status_code=201)
         except KeyError as exc:
             return _error_response(str(exc), 404)

@@ -3093,6 +3093,13 @@ table.cmp-table th {
   color: var(--gold-bright);
 }
 
+/* 좁은 화면에서는 긴 칩 이름을 숨기고 아이콘과 ON/OFF만 보여 하단 검색창 폭을 지킨다 */
+@media (max-width: 560px) {
+  .hud-chip .hud-chip-long-label {
+    display: none;
+  }
+}
+
 .hud-chip-gold {
   border-color: #9e7a42;
   background: rgba(110, 78, 33, 0.45);
@@ -8383,6 +8390,11 @@ table.cmp-table th {
   font-style: italic;
   text-align: center;
   color: #8f8a82;
+}
+
+.poe-tt-delta-empty.is-busy {
+  font-style: normal;
+  color: #fbbf24;
 }
 
 .poe-tt-delta-warn {

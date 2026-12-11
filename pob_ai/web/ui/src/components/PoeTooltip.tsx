@@ -175,6 +175,8 @@ interface PassiveTooltipProps {
   statusKind: "added" | "refunded" | "allocated" | "unallocated";
   nodeDelta?: NodeDeltaResponse | null;
   deltaLoading?: boolean;
+  /** 변화량 대신 보여 줄 안내 (예: 계산 슬롯 포화로 미리보기 대기 중) */
+  deltaNotice?: string | null;
   style?: React.CSSProperties;
   onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
   onMouseLeave?: React.MouseEventHandler<HTMLDivElement>;
@@ -182,7 +184,18 @@ interface PassiveTooltipProps {
 
 export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltipProps>(
   (
-    { game, node, statusText, statusKind, nodeDelta, deltaLoading, style, onMouseEnter, onMouseLeave },
+    {
+      game,
+      node,
+      statusText,
+      statusKind,
+      nodeDelta,
+      deltaLoading,
+      deltaNotice,
+      style,
+      onMouseEnter,
+      onMouseLeave,
+    },
     ref,
   ) => {
     const { isKo } = useI18n();
@@ -271,11 +284,13 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
           )}
 
           {/* PoB 실시간 할당·해제 시 + / - 스탯 변화량 (데스크톱 PoB Node Power 스타일) */}
-          {(deltaLoading || nodeDelta) && (
+          {(deltaLoading || nodeDelta || deltaNotice) && (
             <>
               <PoeDivider tone={theme} />
               <div className="poe-tt-delta-section">
-                {deltaLoading && !nodeDelta ? (
+                {deltaNotice && !deltaLoading && !nodeDelta ? (
+                  <div className="poe-tt-delta-empty is-busy">{deltaNotice}</div>
+                ) : deltaLoading && !nodeDelta ? (
                   <div className="poe-tt-delta-loading">
                     <Loader2 size={11} className="spin" />
                     <span>{isKo ? "할당·해제 변화량 계산 중..." : "Calculating stat impact..."}</span>

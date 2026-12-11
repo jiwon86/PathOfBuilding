@@ -2,17 +2,26 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
+import sys
 from threading import Barrier, Event
 import time
+from types import SimpleNamespace
 from typing import Any
 from weakref import ref
 
 import pytest
 
-from pob_ai.engine import Engine, EngineError, default_poe2_repo_root, worker_status
+from pob_ai.engine import (
+    Engine,
+    EngineError,
+    EngineStartupError,
+    default_poe2_repo_root,
+    worker_status,
+)
 from pob_ai.games import GameId
 from pob_ai.web.session_store import SessionStore
-from pob_ai.web.sessions import WebSessionManager
+from pob_ai.web.sessions import WebSession, WebSessionManager
 
 
 def _wait_until_closed(engine: Engine) -> None:
@@ -20,6 +29,214 @@ def _wait_until_closed(engine: Engine) -> None:
     while not engine.closed and time.monotonic() < deadline:
         time.sleep(0.02)
     assert engine.closed
+
+
+def _new_witch(manager: WebSessionManager, level: int) -> WebSession:
+    return manager.create_new(
+        game="poe1", class_name="Witch", ascendancy="None", level=level
+    )
+
+
+def test_waiter_uses_first_returned_worker_while_the_oldest_is_still_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", str(worker_status()["active"] + 2))
+    manager = WebSessionManager(max_sessions=2, idle_ttl=0)
+    held, release, arriving = Event(), Event(), Event()
+    try:
+        oldest, later = _new_witch(manager, 10), _new_witch(manager, 20)
+
+        def hold_later() -> None:
+            with manager.use_engine(later):
+                held.set()
+                assert release.wait(10)
+
+        def arrive() -> WebSession:
+            arriving.set()
+            return _new_witch(manager, 30)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            with manager.use_engine(oldest) as first:
+                holder = pool.submit(hold_later)
+                try:
+                    assert held.wait(3)
+                    second = later.engine
+                    third = pool.submit(arrive)
+                    assert arriving.wait(3)
+                    with pytest.raises(TimeoutError):
+                        third.result(timeout=0.2)
+                    release.set()
+                    received = third.result(timeout=3)
+                    assert received.engine is second and later.engine is None
+                    assert first.summary()["level"] == 10
+                finally:
+                    release.set()
+                holder.result(timeout=3)
+    finally:
+        manager.close()
+
+
+def test_queued_openers_expire_without_evicting_the_saved_build(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path, limit=1)
+    manager = WebSessionManager(
+        max_sessions=1, session_store=store, idle_ttl=0, admission_timeout=0.5
+    )
+    try:
+        original = _new_witch(manager, 12)
+        start = Barrier(3)
+
+        def arrive(level: int) -> None:
+            start.wait(timeout=5)
+            with pytest.raises(EngineStartupError, match="worker slots are in use"):
+                manager.create_new_state(
+                    game="poe1", class_name="Witch", ascendancy="None", level=level
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool, manager.use_engine(original):
+            requests = [pool.submit(arrive, level) for level in (20, 30)]
+            start.wait(timeout=5)
+            for request in requests:
+                request.result(timeout=2)
+            assert [row["sessionId"] for row in store.list_metadata()] == [
+                original.session_id
+            ]
+        assert _new_witch(manager, 40).summary_cache["level"] == 40
+    finally:
+        manager.close()
+
+
+def test_an_external_slot_can_return_while_the_only_live_build_is_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", str(worker_status()["active"] + 2))
+    manager = WebSessionManager(max_sessions=2, idle_ttl=0)
+    try:
+        pinned = _new_witch(manager, 10)
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            manager.use_engine(pinned) as first,
+        ):
+            with Engine(game="poe1", workers=1):
+                waiting = pool.submit(_new_witch, manager, 20)
+                with pytest.raises(TimeoutError):
+                    waiting.result(timeout=0.2)
+            received = waiting.result(timeout=4)
+            assert received.engine is not None and received.engine is not first
+            assert first.summary()["level"] == 10
+    finally:
+        manager.close()
+
+
+def test_private_dirty_limit_applies_only_to_an_idle_handoff_and_preserves_unsaved_xml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("POB_WORKER_MAX_PRIVATE_MB", raising=False)
+    manager = WebSessionManager(
+        max_sessions=1, session_store=SessionStore(tmp_path), idle_ttl=0
+    )
+    readings: list[Engine] = []
+    dirty: int | None = None
+
+    def sample(engine: Engine) -> int | None:
+        readings.append(engine)
+        return dirty
+
+    monkeypatch.setattr(Engine, "private_dirty_bytes", sample)
+    try:
+        first = _new_witch(manager, 10)
+        worker = first.engine
+        assert worker is not None and not readings
+        second = _new_witch(manager, 20)
+        assert readings == [worker] and second.engine is worker
+        dirty = 700 * 1024**2
+        third = _new_witch(manager, 30)
+        assert readings == [worker, worker] and third.engine is worker
+        dirty += 1024
+        manager.edit(third, "character.patch", lambda e: e.set_level(31))
+        with manager.use_engine(third) as e:
+            e.set_level(32)
+            assert e.summary()["level"] == 32 and len(readings) == 2
+        fresh = _new_witch(manager, 40)
+        assert readings == [worker] * 3 and worker.closed
+        assert fresh.engine is not None and fresh.engine is not worker
+        dirty = None
+        with manager.use_engine(manager.get(third.session_id)) as restored:
+            assert restored.summary()["level"] == 32 and third.history.revision == 1
+        assert manager.move_history(third, "undo")["summary"]["level"] == 30
+    finally:
+        manager.close()
+
+
+def test_oversized_donors_are_replaced_one_at_a_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", str(worker_status()["active"] + 2))
+    monkeypatch.setenv("POB_WORKER_MAX_PRIVATE_MB", "2")
+    boots: list[Engine] = []
+    replacing, resume = Event(), Event()
+
+    def boot(game: GameId) -> Engine:
+        if len(boots) == 2:
+            replacing.set()
+            assert resume.wait(10)
+        engine = Engine(game=game, workers=1)
+        boots.append(engine)
+        return engine
+
+    manager = WebSessionManager(max_sessions=2, engine_factory=boot, idle_ttl=0)
+    try:
+        first, second = _new_witch(manager, 10), _new_witch(manager, 20)
+        first_worker, second_worker = first.engine, second.engine
+        assert first_worker is not None and second_worker is not None
+        monkeypatch.setattr(Engine, "private_dirty_bytes", lambda engine: 3 * 1024**2)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(_new_witch, manager, 30)
+            try:
+                assert replacing.wait(3)
+                b = pool.submit(_new_witch, manager, 40)
+                with pytest.raises(TimeoutError):
+                    b.result(timeout=0.2)
+                assert first_worker.closed and not second_worker.closed
+            finally:
+                resume.set()
+            assert a.result(timeout=5).summary_cache["level"] == 30
+            assert b.result(timeout=5).summary_cache["level"] == 40
+            assert second_worker.closed and len(boots) == 4
+    finally:
+        manager.close()
+
+
+def test_worker_memory_reads_only_private_dirty_kib_and_tolerates_unavailable_procfs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pob_ai.engine import client
+
+    rollup = tmp_path / "smaps_rollup"
+
+    def proc_path(name: str) -> Path:
+        assert re.fullmatch(r"/proc/[1-9][0-9]*/smaps_rollup", name)
+        return rollup
+
+    with Engine(game="poe1", workers=1) as native:
+        observed = native.private_dirty_bytes()
+        if sys.platform == "linux" and Path("/proc/self/smaps_rollup").is_file():
+            assert observed is not None and observed > 0
+        else:
+            assert observed is None
+        with monkeypatch.context() as procfs:
+            procfs.setattr(client, "sys", SimpleNamespace(platform="linux"))
+            procfs.setattr(client, "Path", proc_path)
+            assert native.private_dirty_bytes() is None
+            rollup.write_text(
+                "Rss: 999 kB\nPrivate_Dirty: 27 kB\nPss_Dirty: 40 kB\n",
+                encoding="ascii",
+            )
+            assert native.private_dirty_bytes() == 27 * 1024
+            rollup.write_text("Private_Dirty: unavailable\n", encoding="ascii")
+            assert native.private_dirty_bytes() is None
+    assert native.private_dirty_bytes() is None
 
 
 def test_idle_sessions_release_workers_without_interrupting_a_busy_build(

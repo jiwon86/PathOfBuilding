@@ -290,6 +290,21 @@ commands["tree.layout"] = function(params)
 			if not poe2 and entry.icon and (node.type == "Normal" or node.type == "Notable" or node.type == "Keystone") then
 				entry.iconKey = node.type:lower() .. ":" .. entry.icon
 			end
+			-- PoE2 오라클(The Unseen Path) 등 조건부 히든 노드의 해금 제약 메타데이터를 프론트 렌더링 필터용으로 노출한다.
+			if node.unlockConstraint and type(node.unlockConstraint.nodes) == "table" and #node.unlockConstraint.nodes > 0 then
+				local reqNodes = support.array()
+				for _, reqId in ipairs(node.unlockConstraint.nodes) do
+					if type(reqId) == "number" then
+						reqNodes[#reqNodes + 1] = reqId
+					end
+				end
+				if #reqNodes > 0 then
+					entry.unlockConstraintNodes = reqNodes
+					if type(node.unlockConstraint.ascendancy) == "string" and node.unlockConstraint.ascendancy ~= "" then
+						entry.unlockConstraintAscendancy = node.unlockConstraint.ascendancy
+					end
+				end
+			end
 			byId[node.id] = entry
 			nodes[#nodes + 1] = entry
 		end

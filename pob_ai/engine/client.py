@@ -9,9 +9,10 @@ import queue
 import subprocess
 import sys
 import threading
-from time import perf_counter
+from time import monotonic, perf_counter
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from types import EllipsisType
 from typing import Any, Iterable, Iterator, Mapping, Sequence
@@ -85,6 +86,11 @@ def _restore_non_finite(value: Any) -> Any:
     return value
 
 
+_primary_admission: ContextVar[tuple[float, bool] | None] = ContextVar(
+    "pob_primary_admission", default=None
+)
+
+
 class Engine:
     """A running Path of Building calculation engine holding at most one build.
 
@@ -141,7 +147,18 @@ class Engine:
         self._next_id = 0
         self._closed = False
         startup_started = perf_counter()
-        self._lease = _lease or BUDGET.primary(startup_timeout, wait=wait_for_worker)
+        capacity_timeout = startup_timeout
+        admission = _primary_admission.get()
+        if admission is not None and _lease is None:
+            deadline, allow_wait = admission
+            capacity_timeout = min(startup_timeout, deadline - monotonic())
+            if capacity_timeout <= 0:
+                raise EngineStartupError("interactive worker slots are in use")
+            wait_for_worker = wait_for_worker and allow_wait
+        self._lease = _lease or BUDGET.primary(capacity_timeout, wait=wait_for_worker)
+        if admission is not None and _lease is None and monotonic() >= admission[0]:
+            self._lease.release()
+            raise EngineStartupError("interactive worker slots are in use")
         try:
             self._process = subprocess.Popen(
                 [
@@ -218,6 +235,41 @@ class Engine:
         """Exclude process-wide stderr from errors after a worker changes owners."""
         # The stderr reader runs independently. Late output may still belong to the old build.
         self._stderr_tail = collections.deque(maxlen=0)
+
+    @staticmethod
+    @contextmanager
+    def worker_admission(deadline: float, *, wait: bool) -> Iterator[None]:
+        """Bound primary-slot waits inside a factory without limiting native startup."""
+        outer = _primary_admission.get()
+        if outer is not None:
+            deadline, wait = min(deadline, outer[0]), wait and outer[1]
+        token = _primary_admission.set((deadline, wait))
+        try:
+            yield
+        finally:
+            _primary_admission.reset(token)
+
+    def private_dirty_bytes(self) -> int | None:
+        """Private dirty resident memory of this worker, when Linux exposes its rollup."""
+        if sys.platform != "linux" or self.closed or self._process.poll() is not None:
+            return None
+        try:
+            with Path(f"/proc/{self._process.pid}/smaps_rollup").open(
+                encoding="ascii"
+            ) as stream:
+                for line in stream:
+                    if line.startswith("Private_Dirty:"):
+                        fields = line.split()
+                        if (
+                            len(fields) == 3
+                            and fields[2] == "kB"
+                            and fields[1].isdecimal()
+                        ):
+                            return int(fields[1]) * 1024
+                        break
+        except OSError:
+            pass  # The OS can restrict procfs or the process can exit between reads.
+        return None
 
     def _terminate(self) -> None:
         self._closed = True

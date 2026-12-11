@@ -20,7 +20,7 @@ import {
   Smartphone,
   Users,
 } from "lucide-react";
-import { ApiError, api, formatApiError } from "../api";
+import { ApiError, api } from "../api";
 import { BRAND_NAME, BRAND_STAGE } from "../brand";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type {
@@ -51,6 +51,42 @@ function fmtNum(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "-";
   return Math.round(v).toLocaleString();
 }
+
+// 관리자 화면은 서버의 error 원문을 그대로 보여준다. formatApiError는 모든 503을 계산 혼잡 안내로 바꾸므로
+// (예: 관리자 저장소 503) 이 화면에서는 쓰지 않는다.
+function adminErrorText(err: unknown): string {
+  if (err instanceof ApiError) {
+    return err.message.includes(`HTTP ${err.status}`)
+      ? err.message
+      : `${err.message} (HTTP ${err.status})`;
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  return `서버에 연결할 수 없습니다 (${detail})`;
+}
+
+// 관리자 인증 확인이 404(토큰 미설정)가 아닌 오류로 실패했을 때의 자동 재시도 간격.
+// 배포 재시작(정지 유예 15초 + 부팅)을 넘길 수 있게 점점 늘리고, 서버의 Retry-After가 더 길면 그 값을 따른다.
+const ADMIN_AUTH_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 10_000];
+const ADMIN_AUTH_RETRY_MAX_MS = 60_000;
+
+function adminAuthRetryDelay(err: unknown, attempt: number): number | null {
+  const base = ADMIN_AUTH_RETRY_DELAYS_MS[attempt];
+  if (base === undefined) return null;
+  const serverMs =
+    err instanceof ApiError && typeof err.retryAfter === "number" && err.retryAfter > 0
+      ? err.retryAfter * 1000
+      : 0;
+  return Math.min(ADMIN_AUTH_RETRY_MAX_MS, Math.max(base, serverMs));
+}
+
+const AdminAuthBrand: React.FC = () => (
+  <div className="admin-auth-brand">
+    <PoeBrandEmblem size={22} />
+    <strong>{BRAND_NAME}</strong>
+    <span className="brand-beta-badge is-compact">{BRAND_STAGE}</span>
+    <span className="admin-badge">OPS ADMIN</span>
+  </div>
+);
 
 function toEpochMs(ts: number): number {
   return ts < 1_000_000_000_000 ? ts * 1000 : ts;
@@ -271,24 +307,64 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const [loadingData, setLoadingData] = useState(false);
   const [dataErr, setDataErr] = useState<string | null>(null);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
+  // 인증 확인이 일시 오류로 실패한 상태 (잠김과 구분) · 진행 중 여부 · [다시 확인] 요청 번호
+  const [authCheckErr, setAuthCheckErr] = useState<{
+    message: string;
+    retryInSec: number | null;
+    attempt: number;
+  } | null>(null);
+  const [authChecking, setAuthChecking] = useState(false);
+  const [authCheckSeq, setAuthCheckSeq] = useState(0);
 
-  const checkAuth = useCallback(async () => {
-    try {
-      const status = await api.adminMe();
-      setAuth(status);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 404) {
-        setAuth({ authenticated: false, configured: false });
-        return;
-      }
-      setAuth({ authenticated: false, configured: false });
-      setLoginErr(formatApiError(err, true));
-    }
-  }, []);
-
+  // 404(POB_ADMIN_TOKEN 미설정)만 잠김으로 본다. 그 외 실패(5xx·429·네트워크 끊김)는 연결 오류로 보여 주고
+  // 백오프로 다시 확인한다. [다시 확인]은 재시도 횟수를 처음부터 다시 센다.
   useEffect(() => {
-    void checkAuth();
-  }, [checkAuth]);
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    const check = async (attempt: number) => {
+      setAuthChecking(true);
+      try {
+        const status = await api.adminMe();
+        if (cancelled) return;
+        setAuthCheckErr(null);
+        setAuth(status);
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setAuthCheckErr(null);
+          setAuth({ authenticated: false, configured: false });
+          return;
+        }
+        const delay = adminAuthRetryDelay(err, attempt);
+        setAuthCheckErr({
+          message: adminErrorText(err),
+          retryInSec: delay === null ? null : Math.ceil(delay / 1000),
+          attempt,
+        });
+        if (delay !== null) {
+          retryTimer = window.setTimeout(() => void check(attempt + 1), delay);
+        }
+      } finally {
+        if (!cancelled) setAuthChecking(false);
+      }
+    };
+    void check(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [authCheckSeq]);
+
+  // 로그인 뒤 데이터 요청 실패: 401만 세션 만료로 보고 로그인 화면으로 보낸다.
+  // 일시 오류(5xx·429·네트워크)는 배너에 원문을 띄우고 로그인을 유지한다.
+  const showDataError = useCallback((err: unknown) => {
+    if (err instanceof ApiError && err.status === 401) {
+      setLoginErr("관리자 세션이 만료되었습니다. 다시 로그인해 주세요.");
+      setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      return;
+    }
+    setDataErr(adminErrorText(err));
+  }, []);
 
   const loadDashboard = useCallback(
     async (silent = false) => {
@@ -308,16 +384,17 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
         setFeedbackRows(fb.items);
         setLastRefreshedAt(Date.now());
       } catch (err) {
-        const msg = formatApiError(err, true);
-        setDataErr(msg);
-        if (msg.includes("401") || msg.includes("인증")) {
-          setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+        if (err instanceof ApiError && err.status === 404) {
+          // 서버에서 POB_ADMIN_TOKEN이 빠지면 관리자 API 전체가 404가 된다
+          setAuth({ authenticated: false, configured: false });
+          return;
         }
+        showDataError(err);
       } finally {
         if (!silent) setLoadingData(false);
       }
     },
-    [auth?.authenticated, statusFilter, kindFilter],
+    [auth?.authenticated, statusFilter, kindFilter, showDataError],
   );
 
   useEffect(() => {
@@ -348,7 +425,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
       setTokenInput("");
       setAuth(next);
     } catch (err) {
-      setLoginErr(formatApiError(err, true));
+      setLoginErr(adminErrorText(err));
     } finally {
       setLoginBusy(false);
     }
@@ -372,7 +449,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
       const detail = await api.adminFeedbackDetail(id);
       setSelectedFeedback(detail);
     } catch (err) {
-      setDataErr(formatApiError(err, true));
+      showDataError(err);
     } finally {
       setLoadingDetail(false);
     }
@@ -393,7 +470,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
       );
       void loadDashboard(true);
     } catch (err) {
-      setDataErr(formatApiError(err, true));
+      showDataError(err);
     } finally {
       setUpdatingStatusId(null);
     }
@@ -413,6 +490,45 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
     [overview],
   );
 
+  // ── 인증 확인이 일시 오류로 실패: 잠김이 아니라 연결 오류 (원문 · 자동 재시도 · 다시 확인) ──────
+  if (!auth && authCheckErr) {
+    return (
+      <div className="admin-shell admin-center">
+        <div className="admin-auth-card">
+          <AdminAuthBrand />
+          <div className="admin-locked-box is-conn-error" role="alert">
+            <AlertTriangle size={20} color="#fbbf24" />
+            <div>
+              <strong>관리자 서버에 연결하지 못했습니다</strong>
+              <p className="admin-conn-detail">{authCheckErr.message}</p>
+              <p>
+                {authChecking
+                  ? "다시 확인하는 중..."
+                  : authCheckErr.retryInSec !== null
+                    ? `${authCheckErr.retryInSec}초 뒤 자동으로 다시 확인합니다 (${authCheckErr.attempt + 1}/${ADMIN_AUTH_RETRY_DELAYS_MS.length}).`
+                    : "자동 재시도를 모두 마쳤습니다. 아래 버튼으로 다시 확인해 주세요."}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-gold"
+            disabled={authChecking}
+            onClick={() => setAuthCheckSeq((seq) => seq + 1)}
+            style={{ width: "100%", justifyContent: "center", minHeight: 42 }}
+          >
+            <RefreshCw size={15} className={authChecking ? "spin" : undefined} />
+            <span>다시 확인</span>
+          </button>
+          <button type="button" className="btn btn-sm" onClick={onExitAdmin}>
+            <ArrowLeft size={14} />
+            <span>POB AGENT 메인으로 돌아가기</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   // ── 초기 인증 상태 확인 중 ─────────────────────────────────────────────
   if (!auth) {
     return (
@@ -430,12 +546,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
     return (
       <div className="admin-shell admin-center">
         <div className="admin-auth-card">
-          <div className="admin-auth-brand">
-            <PoeBrandEmblem size={22} />
-            <strong>{BRAND_NAME}</strong>
-            <span className="brand-beta-badge is-compact">{BRAND_STAGE}</span>
-            <span className="admin-badge">OPS ADMIN</span>
-          </div>
+          <AdminAuthBrand />
 
           {!auth.configured ? (
             <div className="admin-locked-box">
@@ -490,6 +601,9 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const sm = overview?.summary;
   const fc = overview?.feedbackCounts;
   const mobilePct = Math.max(0, Math.min(100, Math.round(sm?.mobileRatioPct ?? 0)));
+  // 경보는 의도된 혼잡 거절(호버 503 server_busy)을 뺀 예상 밖 5xx로 판단한다 (구버전 서버는 전체 5xx)
+  const unexpected5xx = sm ? (sm.unexpectedErrors5xx_24h ?? sm.errors5xx_24h) : undefined;
+  const hoverBusy503 = sm?.hoverBusy503_24h;
 
   return (
     <div className="admin-shell">
@@ -603,7 +717,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
           </div>
 
           <div
-            className={`admin-kpi-card ${(sm?.errors5xx_24h ?? 0) > 0 || (sm?.rateLimit429_24h ?? 0) > 20 ? "is-warn" : ""}`}
+            className={`admin-kpi-card ${(unexpected5xx ?? 0) > 0 || (sm?.rateLimit429_24h ?? 0) > 20 ? "is-warn" : ""}`}
           >
             <div className="admin-kpi-head">
               <span>429 제한 · 5xx 오류 (24h)</span>
@@ -615,12 +729,29 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               </span>{" "}
               <small>
                 /{" "}
-                <span className={(sm?.errors5xx_24h ?? 0) > 0 ? "tone-err" : ""}>
-                  {fmtNum(sm?.errors5xx_24h)} 5xx
+                <span
+                  className={(unexpected5xx ?? 0) > 0 ? "tone-err" : ""}
+                  title={
+                    sm?.unexpectedErrors5xx_24h !== undefined
+                      ? `전체 5xx ${fmtNum(sm.errors5xx_24h)}건 중 의도된 혼잡 거절(503)을 뺀 값`
+                      : undefined
+                  }
+                >
+                  {fmtNum(unexpected5xx)} 5xx
                 </span>
               </small>
             </strong>
-            <span className="admin-kpi-sub">미처리 제보 {fmtNum(fc?.open)}건</span>
+            <span className="admin-kpi-sub">
+              {hoverBusy503 !== undefined && (
+                <>
+                  <span className={hoverBusy503 > 0 ? "tone-warn" : ""}>
+                    호버 혼잡 거절(503) {fmtNum(hoverBusy503)}건
+                  </span>
+                  {" · "}
+                </>
+              )}
+              미처리 제보 {fmtNum(fc?.open)}건
+            </span>
           </div>
         </section>
 

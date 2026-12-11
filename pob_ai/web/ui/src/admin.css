@@ -65,6 +65,17 @@
   color: var(--text-muted);
 }
 
+/* 잠김(토큰 미설정)과 구분되는 일시 연결 오류 카드 */
+.admin-locked-box.is-conn-error {
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(120, 83, 9, 0.2);
+}
+
+.admin-locked-box .admin-conn-detail {
+  color: #fde68a;
+  word-break: break-word;
+}
+
 .admin-login-form {
   display: flex;
   flex-direction: column;

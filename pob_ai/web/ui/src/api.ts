@@ -61,6 +61,11 @@ export class ApiError extends Error {
   }
 }
 
+/** 계산 슬롯이 모두 사용 중이라 거절된 요청(503 server_busy): 실패가 아니라 Retry-After만큼 기다릴 대상 */
+export function isServerBusyError(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.status === 503 && err.code === "server_busy";
+}
+
 // 429(요청 과다·대기열 만석) / 503(동시 접속자 포화) / 502·504 지연 등을 사용자 친화적으로 안내
 export function formatApiError(err: unknown, isKo: boolean): string {
   if (err instanceof ApiError) {

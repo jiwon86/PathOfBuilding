@@ -87,6 +87,8 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         "poe2Events": 2,
         "rateLimit429_24h": 1,
         "errors5xx_24h": 1,
+        "hoverBusy503_24h": 0,
+        "unexpectedErrors5xx_24h": 1,
     }
     assert overview["hourly"][-2:] == [
         {
@@ -116,6 +118,49 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         {"name": "feedback", "count24h": 0, "count7d": 1},
         {"name": "share_restore", "count24h": 1, "count7d": 1},
     ]
+
+
+def test_legacy_errors_and_only_marked_503s_are_split_without_visitor_data(
+    tmp_path: Path,
+) -> None:
+    now = MIDNIGHT + 300
+    path = tmp_path / "analytics.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE events (
+            occurred_at REAL NOT NULL, day INTEGER NOT NULL, visitor BLOB,
+            mobile INTEGER NOT NULL, pageview INTEGER NOT NULL, feature TEXT, game TEXT, error INTEGER
+        )""")
+        db.execute(
+            "INSERT INTO events VALUES (?, ?, NULL, 0, 0, NULL, NULL, 500)",
+            (now, MIDNIGHT),
+        )
+    store = AnalyticsStore(tmp_path)
+    for status, marked, stamp in (
+        (503, True, now - DAY - 1),
+        (503, True, now - DAY),
+        (503, False, now),
+        (500, True, now),
+        (502, False, now),
+        (429, False, now),
+    ):
+        store.record(
+            peer="example.invalid",
+            mobile=True,
+            status=status,
+            hover_busy=marked,
+            now=stamp,
+        )
+    summary = AnalyticsStore(tmp_path).overview(now)["summary"]
+    assert summary["errors5xx_24h"] == 5
+    assert summary["unexpectedErrors5xx_24h"] == 4
+    assert summary["hoverBusy503_24h"] == summary["rateLimit429_24h"] == 1
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(
+            "SELECT error, hover_busy FROM events WHERE rowid = 1"
+        ).fetchone() == (500, 0)
+        assert db.execute(
+            "SELECT count(visitor), sum(mobile) FROM events"
+        ).fetchone() == (0, 0)
 
 
 def test_visitor_rotation_retirement_and_private_storage(tmp_path: Path) -> None:

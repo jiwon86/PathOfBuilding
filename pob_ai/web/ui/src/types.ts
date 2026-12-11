@@ -506,6 +506,10 @@ export interface TreeLayoutNode {
   containsJewelSocket?: boolean;
   frameKey?: string | null;
   frame?: string | null;
+  /** PoE2 조건부 히든 노드: 이 노드들이 모두 할당돼야 보이고 할당할 수 있다 (PoB2 unlockConstraint.nodes) */
+  unlockConstraintNodes?: number[];
+  /** 해금 조건을 가진 전직 이름 (예: Oracle의 The Unseen Path) */
+  unlockConstraintAscendancy?: string;
 }
 
 export interface TreeAscendancyBackdrop {
@@ -996,6 +1000,10 @@ export interface AdminOverview {
     poe2Events: number;
     rateLimit429_24h: number;
     errors5xx_24h: number;
+    /** 호버 미리보기(node-delta)가 계산 슬롯 포화로 거절된 503 server_busy 건수 */
+    hoverBusy503_24h?: number;
+    /** 의도된 혼잡 거절(503 server_busy)을 뺀 예상 밖 5xx 건수 — 경보 기준 */
+    unexpectedErrors5xx_24h?: number;
   };
   hourly: AdminTrafficPoint[];
   daily: AdminTrafficPoint[];

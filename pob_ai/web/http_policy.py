@@ -224,6 +224,9 @@ class UsageMetrics:
                             feature=feature if success else None,
                             game=game if success else None,
                             status=status,
+                            hover_busy=getattr(
+                                request.state, "analytics_hover_busy", False
+                            ),
                         )
                     except (sqlite3.Error, OSError):
                         # Telemetry failure must not change an already committed build operation.

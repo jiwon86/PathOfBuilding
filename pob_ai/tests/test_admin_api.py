@@ -273,6 +273,9 @@ def test_pageviews_session_operations_and_bounded_edits(
             and summary["mobileRatioPct"] == 100
         )
         assert summary["poe1Events"] == 7 and summary["errors5xx_24h"] == 1
+        assert (
+            summary["unexpectedErrors5xx_24h"] == 1 and summary["hoverBusy503_24h"] == 0
+        )
         assert live["activeVisitors5m"] == 1 and live["persistedSessions"] == 3
         assert 0 < live["liveEngines"] <= live["maxLiveEngines"] == 3
         assert live["sessionIdleTtlSec"] == 120.5
