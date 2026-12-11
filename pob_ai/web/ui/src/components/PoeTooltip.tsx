@@ -1,6 +1,6 @@
 // 인게임 Path of Exile 1 & 2 원본 규격을 따르는 패시브/아이템 툴팁 컴포넌트 (KOR 공식 번역 · 임시 번역 · 원문 보기 지원)
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Loader2 } from "lucide-react";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
@@ -168,6 +168,65 @@ function formatDeltaValue(row: NodeStatDelta): string {
   return numStr;
 }
 
+// KOR 모드에서 미번역 원문이 노출될 때 자동으로 1회 임시 번역을 요청하고 중복 루프를 방지하는 공용 훅
+function useAutoTempTranslate(
+  enabled: boolean,
+  game: GameId,
+  texts: string[],
+  resetKey: string,
+  requestTempTranslate: (game: GameId, texts: string[]) => Promise<{ ok: boolean; error?: string }>,
+) {
+  const [mtBusy, setMtBusy] = useState(false);
+  const [mtErr, setMtErr] = useState<string | null>(null);
+  const attemptedSigRef = useRef<string>("");
+  const textsRef = useRef(texts);
+  textsRef.current = texts;
+  const sig = texts.length > 0 ? `${game}\u0000${texts.join("\u0000")}` : "";
+
+  useEffect(() => {
+    setMtErr(null);
+    setMtBusy(false);
+    attemptedSigRef.current = "";
+  }, [resetKey]);
+
+  useEffect(() => {
+    if (!enabled || !sig || attemptedSigRef.current === sig) return;
+    let alive = true;
+    // 짧은 80ms 디바운스로 스쳐 지나가는 툴팁의 불필요한 번역 호출을 막는다.
+    const timer = window.setTimeout(() => {
+      attemptedSigRef.current = sig;
+      setMtBusy(true);
+      setMtErr(null);
+      void requestTempTranslate(game, textsRef.current).then((res) => {
+        if (!alive) return;
+        setMtBusy(false);
+        if (!res.ok) {
+          setMtErr(res.error || "임시 번역 실패");
+        }
+      });
+    }, 80);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [enabled, game, sig, requestTempTranslate]);
+
+  const handleTempTranslate = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (mtBusy || textsRef.current.length === 0) return;
+    attemptedSigRef.current = sig;
+    setMtBusy(true);
+    setMtErr(null);
+    const res = await requestTempTranslate(game, textsRef.current);
+    setMtBusy(false);
+    if (!res.ok) {
+      setMtErr(res.error || "임시 번역 실패");
+    }
+  };
+
+  return { mtBusy, mtErr, handleTempTranslate };
+}
+
 interface PassiveTooltipProps {
   game: GameId;
   node: TreeLayoutNode;
@@ -204,14 +263,10 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
     const { isKo } = useI18n();
     const { translateNode, requestTempTranslate } = useGameI18n();
     const [showOriginal, setShowOriginal] = useState(false);
-    const [mtBusy, setMtBusy] = useState(false);
-    const [mtErr, setMtErr] = useState<string | null>(null);
 
-    // 노드가 바뀌면 원문 토글·오류 상태 초기화
+    // 노드가 바뀌면 원문 토글 초기화
     useEffect(() => {
       setShowOriginal(false);
-      setMtErr(null);
-      setMtBusy(false);
     }, [node.id, game]);
 
     const theme = passiveThemeClass(node);
@@ -222,17 +277,13 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
       ? rawLines.map((l) => ({ ...l, original: l.text, origin: "en" as const }))
       : tr.stats;
 
-    const handleTempTranslate = async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (mtBusy || tr.untranslatedTexts.length === 0) return;
-      setMtBusy(true);
-      setMtErr(null);
-      const res = await requestTempTranslate(game, tr.untranslatedTexts);
-      setMtBusy(false);
-      if (!res.ok) {
-        setMtErr(res.error || "임시 번역 실패");
-      }
-    };
+    const { mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
+      isKo && !showOriginal,
+      game,
+      tr.untranslatedTexts,
+      `${game}:node:${node.id}`,
+      requestTempTranslate,
+    );
 
     return (
       <div
@@ -418,26 +469,22 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
               >
                 {showOriginal ? "번역 보기" : "원문 보기"}
               </button>
-              {!showOriginal && tr.hasUntranslated && (
+              {!showOriginal && mtBusy && (
+                <span className="poe-tt-origin-note is-mt-busy">
+                  <Loader2 size={10} className="spin" /> 임시 번역 중...
+                </span>
+              )}
+              {!showOriginal && !mtBusy && tr.hasUntranslated && (
                 <button
                   type="button"
                   className="poe-tt-btn poe-tt-btn-mt"
-                  disabled={mtBusy}
                   onClick={(e) => void handleTempTranslate(e)}
                 >
-                  {mtBusy ? (
-                    <>
-                      <Loader2 size={10} className="spin" /> 번역 중...
-                    </>
-                  ) : (
-                    <>
-                      <Languages size={10} /> 임시 번역
-                    </>
-                  )}
+                  <Languages size={10} /> 임시 번역
                 </button>
               )}
-              {!showOriginal && !tr.hasUntranslated && tr.hasMt && (
-                <span className="poe-tt-origin-note">일부 임시 번역</span>
+              {!showOriginal && !mtBusy && tr.hasMt && (
+                <span className="poe-tt-origin-note is-mt-applied">임시 번역 적용됨</span>
               )}
             </div>
           )}
@@ -976,8 +1023,6 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       requestTempTranslate,
     } = useGameI18n();
     const [showOriginal, setShowOriginal] = useState(false);
-    const [mtBusy, setMtBusy] = useState(false);
-    const [mtErr, setMtErr] = useState<string | null>(null);
     const [artFailed, setArtFailed] = useState(false);
     const [fallbackFailed, setFallbackFailed] = useState(false);
 
@@ -1046,8 +1091,6 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
 
     useEffect(() => {
       setShowOriginal(false);
-      setMtErr(null);
-      setMtBusy(false);
       setArtFailed(false);
       setFallbackFailed(false);
     }, [name, baseName, game, primaryArtUrl, fallbackArtUrl]);
@@ -1125,15 +1168,13 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       implicitLines.some((m) => m.tr.origin === "mt") ||
       explicitLines.some((m) => m.tr.origin === "mt");
 
-    const handleTempTranslate = async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (mtBusy || uniqueUntranslated.length === 0) return;
-      setMtBusy(true);
-      setMtErr(null);
-      const res = await requestTempTranslate(game, uniqueUntranslated);
-      setMtBusy(false);
-      if (!res.ok) setMtErr(res.error || "임시 번역 실패");
-    };
+    const { mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
+      isKo && !showOriginal,
+      game,
+      uniqueUntranslated,
+      `${game}:item:${name}:${baseName ?? ""}`,
+      requestTempTranslate,
+    );
 
     // PoE 인게임 속성 섹션 조립 (아이템 종류, 퀄리티, 방어력/무기피해/플라스크 수치)
     const propLines: React.ReactNode[] = [];
@@ -1675,26 +1716,22 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
                   >
                     {showOriginal ? "번역 보기" : "원문 보기"}
                   </button>
-                  {!showOriginal && uniqueUntranslated.length > 0 && (
+                  {!showOriginal && mtBusy && (
+                    <span className="poe-tt-origin-note is-mt-busy">
+                      <Loader2 size={10} className="spin" /> 임시 번역 중...
+                    </span>
+                  )}
+                  {!showOriginal && !mtBusy && uniqueUntranslated.length > 0 && (
                     <button
                       type="button"
                       className="poe-tt-btn poe-tt-btn-mt"
-                      disabled={mtBusy}
                       onClick={(e) => void handleTempTranslate(e)}
                     >
-                      {mtBusy ? (
-                        <>
-                          <Loader2 size={10} className="spin" /> 번역 중...
-                        </>
-                      ) : (
-                        <>
-                          <Languages size={10} /> 임시 번역
-                        </>
-                      )}
+                      <Languages size={10} /> 임시 번역
                     </button>
                   )}
-                  {!showOriginal && uniqueUntranslated.length === 0 && hasMt && (
-                    <span className="poe-tt-origin-note">일부 임시 번역</span>
+                  {!showOriginal && !mtBusy && hasMt && (
+                    <span className="poe-tt-origin-note is-mt-applied">임시 번역 적용됨</span>
                   )}
                 </div>
                 {mtErr && <div className="poe-tt-mt-err">{mtErr}</div>}
@@ -1911,14 +1948,10 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
     const { isKo } = useI18n();
     const { translateGem, translateStatLine, requestTempTranslate } = useGameI18n();
     const [showOriginal, setShowOriginal] = useState(false);
-    const [mtBusy, setMtBusy] = useState(false);
-    const [mtErr, setMtErr] = useState<string | null>(null);
     const [imgFailed, setImgFailed] = useState(false);
 
     useEffect(() => {
       setShowOriginal(false);
-      setMtErr(null);
-      setMtBusy(false);
       setImgFailed(false);
     }, [tooltip.name, tooltip.level, tooltip.quality, iconUrl, game]);
 
@@ -1965,15 +1998,13 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
 
     const { untranslated: uniqueUntranslated, hasMt } = collectUntranslated();
 
-    const handleTempTranslate = async (e: React.MouseEvent) => {
-      e.stopPropagation();
-      if (mtBusy || uniqueUntranslated.length === 0) return;
-      setMtBusy(true);
-      setMtErr(null);
-      const res = await requestTempTranslate(game, uniqueUntranslated);
-      setMtBusy(false);
-      if (!res.ok) setMtErr(res.error || "임시 번역 실패");
-    };
+    const { mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
+      isKo && !showOriginal,
+      game,
+      uniqueUntranslated,
+      `${game}:gem:${tooltip.name}:${tooltip.level ?? ""}:${tooltip.quality ?? ""}`,
+      requestTempTranslate,
+    );
 
     const renderPropertyRows = (
       data: GemTooltipData,
@@ -2563,26 +2594,22 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                   >
                     {showOriginal ? "번역 보기" : "원문 보기"}
                   </button>
-                  {!showOriginal && uniqueUntranslated.length > 0 && (
+                  {!showOriginal && mtBusy && (
+                    <span className="poe-tt-origin-note is-mt-busy">
+                      <Loader2 size={10} className="spin" /> 임시 번역 중...
+                    </span>
+                  )}
+                  {!showOriginal && !mtBusy && uniqueUntranslated.length > 0 && (
                     <button
                       type="button"
                       className="poe-tt-btn poe-tt-btn-mt"
-                      disabled={mtBusy}
                       onClick={(e) => void handleTempTranslate(e)}
                     >
-                      {mtBusy ? (
-                        <>
-                          <Loader2 size={10} className="spin" /> 번역 중...
-                        </>
-                      ) : (
-                        <>
-                          <Languages size={10} /> 임시 번역
-                        </>
-                      )}
+                      <Languages size={10} /> 임시 번역
                     </button>
                   )}
-                  {!showOriginal && uniqueUntranslated.length === 0 && hasMt && (
-                    <span className="poe-tt-origin-note">일부 임시 번역</span>
+                  {!showOriginal && !mtBusy && hasMt && (
+                    <span className="poe-tt-origin-note is-mt-applied">임시 번역 적용됨</span>
                   )}
                 </div>
                 {mtErr && <div className="poe-tt-mt-err">{mtErr}</div>}

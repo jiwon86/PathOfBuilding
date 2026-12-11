@@ -375,6 +375,7 @@ const ConfigOptionTooltipPopover: React.FC<{
   const canRequestMt =
     isKo && Boolean(effectiveEn) && !effectiveKo && !mtLoading && !dynLoading;
 
+  const autoTriedEnRef = useRef<string | null>(null);
   const handleRequestMt = async () => {
     if (!effectiveEn) return;
     const cacheKey = `${game}:${effectiveEn}`;
@@ -402,6 +403,14 @@ const ConfigOptionTooltipPopover: React.FC<{
       setMtLoading(false);
     }
   };
+
+  // KOR 모드에서 미번역 원문 설명이 열리면 자동으로 1회 임시 번역 요청
+  useEffect(() => {
+    if (!canRequestMt || !effectiveEn || autoTriedEnRef.current === effectiveEn) return;
+    autoTriedEnRef.current = effectiveEn;
+    void handleRequestMt();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canRequestMt, effectiveEn]);
 
   return (
     <TabDetailSurface compact={compact} label={label} onClose={onClose}>

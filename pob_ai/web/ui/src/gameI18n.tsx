@@ -301,6 +301,9 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [loadingGame, setLoadingGame] = useState<Partial<Record<GameId, boolean>>>({});
   const [errorGame, setErrorGame] = useState<Partial<Record<GameId, string | null>>>({});
   const [mtMap, setMtMap] = useState<Record<string, string>>({});
+  const mtMapRef = useRef<Record<string, string>>({});
+  mtMapRef.current = mtMap;
+  const mtInflightRef = useRef<Map<string, Promise<{ ok: boolean; error?: string }>>>(new Map());
   const inflightRef = useRef<Partial<Record<GameId, Promise<void>>>>({});
 
   const compiled = useMemo<Partial<Record<GameId, CompiledPack>>>(() => {
@@ -631,27 +634,43 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const requestTempTranslate = useCallback(
     async (game: GameId, texts: string[]): Promise<{ ok: boolean; error?: string }> => {
       const unique = Array.from(
-        new Set(texts.map((s) => s.trim()).filter((s) => s.length > 0 && !mtMap[`${game}:${s}`])),
+        new Set(
+          texts
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0 && !mtMapRef.current[`${game}:${s}`]),
+        ),
       );
       if (unique.length === 0) return { ok: true };
-      try {
-        const res = await api.tempTranslate(game, unique);
-        setMtMap((prev) => {
-          const next = { ...prev };
-          for (const [en, ko] of Object.entries(res.translations ?? {})) {
-            if (en && ko) next[`${game}:${en}`] = ko;
-          }
-          return next;
-        });
-        return { ok: true };
-      } catch (err) {
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
+      const reqKey = `${game}\u0000${unique.join("\u0000")}`;
+      const existing = mtInflightRef.current.get(reqKey);
+      if (existing) return existing;
+
+      // 동일 문장 묶음의 동시 중복 호출을 병합하고 결과를 메모리 캐시에 반영한다.
+      const run = (async (): Promise<{ ok: boolean; error?: string }> => {
+        try {
+          const res = await api.tempTranslate(game, unique);
+          setMtMap((prev) => {
+            const next = { ...prev };
+            for (const [en, ko] of Object.entries(res.translations ?? {})) {
+              if (en && ko) next[`${game}:${en}`] = ko;
+            }
+            mtMapRef.current = next;
+            return next;
+          });
+          return { ok: true };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          mtInflightRef.current.delete(reqKey);
+        }
+      })();
+      mtInflightRef.current.set(reqKey, run);
+      return run;
     },
-    [mtMap],
+    [],
   );
 
   const value: GameI18nContextValue = {

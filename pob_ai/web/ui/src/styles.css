@@ -10974,6 +10974,26 @@ table.cmp-table th {
   color: rgba(186, 174, 152, 0.72);
   text-align: center;
 }
+.poe-tt-origin-note.is-mt-busy,
+.poe-tt-origin-note.is-mt-applied {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.poe-tt-origin-note.is-mt-busy {
+  background: rgba(96, 165, 250, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  color: #bfdbfe;
+}
+.poe-tt-origin-note.is-mt-applied {
+  background: rgba(217, 174, 98, 0.14);
+  border: 1px solid rgba(217, 174, 98, 0.42);
+  color: #f3d79b;
+}
 
 /* 패시브 트리 낙관적 0ms 편집 배치 동기화 상태 배지 */
 .tree-sync-pill {
