@@ -895,6 +895,104 @@ def _write_details_sqlite(
     }
 
 
+def _load_client_gem_diff(
+    history_dir: Path | None,
+    game: GameId,
+    rows_by_id: dict[str, dict[str, dict[str, Any]]],
+    details: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, Any] | None:
+    """보관소 원본 폴더의 선택적 클라이언트 GGPK 젬 실측 비교(client_gems_*.json.gz)를 읽는다."""
+    if history_dir is None:
+        return None
+    game_history = history_dir / game
+    if not game_history.is_dir():
+        return None
+    candidates = sorted(game_history.glob("client_gems_*.json.gz"))
+    if not candidates:
+        return None
+    path = candidates[-1]
+    raw = json.loads(gzip.decompress(path.read_bytes()))
+    if (
+        not isinstance(raw, dict)
+        or raw.get("schemaVersion") != SCHEMA_VERSION
+        or raw.get("game") != game
+        or not isinstance(raw.get("entries"), list)
+    ):
+        raise ValueError(
+            f"{game} 클라이언트 젬 비교 파일 형식이 올바르지 않습니다: {path.name}"
+        )
+
+    gem_rows = rows_by_id.get("gems", {})
+    gem_details = details.get("gems", {})
+    enriched_entries: list[dict[str, Any]] = []
+    counts = {"buff": 0, "nerf": 0, "adjusted": 0, "added": 0, "removed": 0}
+    from_version = str(raw.get("fromVersion") or "")
+    to_version = str(raw.get("toVersion") or "")
+    from_label = str(raw.get("fromLabel") or from_version)
+    to_label = str(raw.get("toLabel") or to_version)
+    captured_at = raw.get("capturedAt")
+
+    for entry in raw["entries"]:
+        if not isinstance(entry, dict):
+            continue
+        gem_id = entry.get("id")
+        direction = entry.get("direction")
+        changes = entry.get("changes")
+        if (
+            not isinstance(gem_id, str)
+            or direction not in counts
+            or not isinstance(changes, list)
+            or not changes
+        ):
+            continue
+        row = gem_rows.get(gem_id)
+        detail = gem_details.get(gem_id)
+        if row is None or detail is None:
+            continue
+        counts[direction] += 1
+        enriched_entries.append(
+            {
+                "category": "gems",
+                "id": gem_id,
+                "name": row.get("name") or entry.get("name") or gem_id,
+                "nameKo": row.get("nameKo"),
+                "iconUrl": row.get("iconUrl"),
+                "direction": direction,
+                "changes": changes,
+            }
+        )
+        history_item = {
+            "fromVersion": from_version,
+            "toVersion": to_version,
+            "fromLabel": from_label,
+            "toLabel": to_label,
+            "source": "client_ggpk",
+            "capturedAt": captured_at,
+            "direction": direction,
+            "changes": changes,
+        }
+        existing = detail.get("history")
+        if isinstance(existing, list):
+            detail["history"] = [history_item, *existing]
+        else:
+            detail["history"] = [history_item]
+        if direction != "removed":
+            row["latestChange"] = direction
+
+    if not enriched_entries:
+        return None
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "game": game,
+        "fromSnapshotId": str(raw.get("fromSnapshotId") or ""),
+        "toSnapshotId": str(raw.get("toSnapshotId") or ""),
+        "fromLabel": from_label,
+        "toLabel": to_label,
+        "counts": counts,
+        "entries": enriched_entries,
+    }
+
+
 def _copy_snapshot_files(
     source_dir: Path, target_dir: Path, metas: Sequence[Mapping[str, Any]]
 ) -> None:
@@ -1009,6 +1107,8 @@ def write_game_bundle(
             if row is not None and entry["direction"] != "removed":
                 row["latestChange"] = entry["direction"]
 
+    client_gem_diff = _load_client_gem_diff(history_dir, game, rows_by_id, details)
+
     counts = {category: len(index[category]) for category in _DETAIL_CATEGORIES}
     index_payload: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
@@ -1036,6 +1136,7 @@ def write_game_bundle(
         "game": game,
         "snapshots": metas,
         "latestDiff": latest_diff,
+        "clientGemDiff": client_gem_diff,
         "currentSnapshotId": current_snapshot_id,
     }
 

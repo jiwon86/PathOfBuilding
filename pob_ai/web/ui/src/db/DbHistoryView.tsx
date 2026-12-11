@@ -64,6 +64,15 @@ export function DbHistoryView({game,index,params,navigate}:Props) {
   }) ?? [],[diff,direction,catFilter,needle]);
   const pages=Math.max(1,Math.ceil(entries.length/48));
   const page=Math.min(pages,Math.max(1,Number.parseInt(params.get("page")??"1",10)||1));
+  const clientGemDiff=archive.data?.clientGemDiff;
+  const [clientDir,setClientDir]=useState<string>("");
+  const [clientQuery,setClientQuery]=useState("");
+  const clientNeedle=clientQuery.trim().toLowerCase();
+  const clientEntries=useMemo(()=>clientGemDiff?.entries.filter(e=>{
+    if(clientDir && e.direction!==clientDir) return false;
+    if(clientNeedle && !`${e.name} ${e.nameKo ?? ""}`.toLowerCase().includes(clientNeedle)) return false;
+    return true;
+  }) ?? [],[clientGemDiff,clientDir,clientNeedle]);
   const legacy=index?.items.filter(r=>r.kind==="unique" && r.hasLegacyHistory) ?? [];
   const update=(key:string,value:string)=>{
     const p=new URLSearchParams(params);if(value)p.set(key,value);else p.delete(key);if(key!=="page")p.delete("page");
@@ -89,6 +98,29 @@ export function DbHistoryView({game,index,params,navigate}:Props) {
           <div className="db-timeline">{snapshots.map(s=><SnapshotCard key={s.snapshotId} s={s}/>)}</div>}
         {snapshots.length===1&&<p>{t("첫 버전이 기록되었습니다. 두 번째 스냅샷부터 실제 패치 변경 사항을 비교할 수 있습니다.","The baseline is recorded. Patch comparisons become available with the second snapshot.")}</p>}
       </section>
+      {clientGemDiff && clientGemDiff.entries.length>0 && <section className="db-history-block">
+        <h2>{clientGemDiff.fromLabel} → {clientGemDiff.toLabel} <small>{clientGemDiff.entries.length}</small></h2>
+        <p>{t("로컬 PoE 2 1.0.0 클라이언트 GGPK에서 직접 추출해 0.5 기준(PoB 0.24.0)과 1:1 대조한 스킬·보조 젬 실측 수치 변경입니다.",
+          "Observed skill & support gem numeric changes measured directly from local PoE 2 1.0.0 client GGPK against 0.5-era PoB 0.24.0.")}</p>
+        <div className="db-history-filters">
+          <div className="db-chips" aria-label={t("1.0 젬 변경 분류","1.0 gem change filter")}>
+            <button aria-pressed={!clientDir} onClick={()=>setClientDir("")}>{t("전체","All")} <b>{clientGemDiff.entries.length}</b></button>
+            {(["buff","nerf","adjusted"] as const).map(o=><button key={o} aria-pressed={clientDir===o} onClick={()=>setClientDir(clientDir===o?"":o)}>
+              {changeName(o,isKo)} <b>{clientGemDiff.counts[o]}</b></button>)}
+          </div>
+          <label className="db-search db-history-search"><Search size={14}/><input type="search" value={clientQuery} onChange={e=>setClientQuery(e.target.value)}
+            placeholder={t("1.0 변경 젬 이름 검색 (예: 회오리, 부식, Twister)","Search 1.0 changed gems (e.g. Twister, Corrosion)")} aria-label={t("1.0 변경 젬 검색","Search 1.0 changed gems")}/></label>
+        </div>
+        {!clientEntries.length && <p>{t("이 조건에 해당하는 변경이 없습니다.","No changes match this filter.")}</p>}
+        {clientEntries.slice(0,48).map(e=>{
+          const path=currentPath(e),name=(isKo&&e.nameKo)||e.name;
+          return <article className="db-patch-entry" key={"client/"+e.id}><div><ChangeBadge direction={e.direction}/><span className="db-patch-cat">{t("클라이언트 1.0 실측","1.0 client GGPK")}</span>
+            {path?<a href={path} onClick={event=>link(event,path)}>{name}<ArrowRight size={14}/></a>:<strong>{name}</strong>}</div>
+            <details><summary>{t("변경 내용","Changes")} ({e.changes.length})</summary><DiffFields changes={e.changes} game={game}/></details></article>;
+        })}
+        {clientEntries.length>48&&<p>{t(`상위 48건 표시 중 (총 ${clientEntries.length}건) — 이름 검색으로 원하는 젬을 빠르게 찾을 수 있습니다.`,
+          `Showing first 48 of ${clientEntries.length} — use search to filter specific gems.`)}</p>}
+      </section>}
       {snapshots.length>=2 && <section className="db-history-block"><h2><GitCompareArrows size={18}/>{t("버전 비교","Compare versions")}</h2>
         <div className="db-pair">{([["from",t("이전 버전","From version"),from],["to",t("이후 버전","To version"),to]] as const).map(([key,label,val])=><label key={key}>{label}
           <select value={val??""} onChange={e=>update(key,e.target.value)}>{!snapshots.some(s=>s.snapshotId===val)&&<option value={val??""}>{t("버전 선택","Select version")}</option>}

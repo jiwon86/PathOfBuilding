@@ -13,7 +13,7 @@ export interface DbDiffChange {
   numericDelta?: number | null; numericPct?: number | null; direction: "buff" | "nerf" | "adjusted";
 }
 export interface DbHistoryEntry {
-  fromVersion: string; toVersion: string; fromLabel: string; toLabel: string; source: "snapshot" | "pob_variant";
+  fromVersion: string; toVersion: string; fromLabel: string; toLabel: string; source: "snapshot" | "pob_variant" | "client_ggpk";
   capturedAt?: number | null; direction: ChangeDirection; changes: DbDiffChange[];
 }
 export interface DbSnapshotMeta {
@@ -29,6 +29,7 @@ export interface DbPatchDiff {
 }
 export interface DbHistory {
   schemaVersion: number; game: GameId; snapshots: DbSnapshotMeta[]; latestDiff?: DbPatchDiff | null;
+  clientGemDiff?: DbPatchDiff | null;
 }
 
 interface DbRow {

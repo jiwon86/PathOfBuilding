@@ -1,0 +1,427 @@
+"""Regression tests for comparisons between the PoE2 client and a PoB gem export."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from pob_ai.scripts import sync_client_gems as gems
+
+
+_BASELINE = {
+    "game": "poe2",
+    "treeVersion": "0_5",
+    "pobVersion": "0.24.0",
+    "sourceRevision": "a" * 40,
+}
+
+
+def _client_gem(
+    native_id: str,
+    name: str,
+    levels: dict[int, dict[str, Any]],
+    *,
+    support: bool = False,
+) -> dict[str, Any]:
+    return {
+        "gameId": f"Metadata/Items/Gems/{native_id}",
+        "name": name,
+        "isSupport": support,
+        "effects": [
+            {
+                "effectId": f"{native_id}Player",
+                "role": "primary",
+                "levels": [
+                    {"level": level, "fields": fields}
+                    for level, fields in levels.items()
+                ],
+            },
+        ],
+    }
+
+
+def _baseline_gem(
+    name: str, levels: dict[int, dict[str, Any]], *, support: bool = False
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "support": support,
+        "defaultLevel": max(levels),
+        "levelTable": [{"level": level, **fields} for level, fields in levels.items()],
+    }
+
+
+def _compare(
+    client: list[dict[str, Any]],
+    baseline: dict[str, dict[str, Any]],
+    identities: tuple[gems.PobIdentity, ...] = (),
+) -> dict[str, Any]:
+    return gems.compare_gems(
+        {"schemaVersion": 1, "game": "poe2", "gems": client},
+        baseline,
+        list(identities),
+        _BASELINE,
+    )
+
+
+def test_named_section_evidence_handles_hyphen_variant_and_unlisted_nerf() -> None:
+    baseline = {
+        "named": _baseline_gem(
+            "Uul-Netol's Support", {1: {"costMultiplier": 100}}, support=True
+        ),
+        "unlisted": _baseline_gem(
+            "Rage III", {1: {"costMultiplier": 100}}, support=True
+        ),
+    }
+    client = [
+        _client_gem(
+            "Named", "Uul-Netol's Support", {1: {"costMultiplier": 120}}, support=True
+        ),
+        _client_gem("Unlisted", "Rage III", {1: {"costMultiplier": 120}}, support=True),
+    ]
+    result = _compare(client, baseline)
+    gems.attach_patch_evidence(
+        result,
+        {
+            "sourceUrl": "https://example.com/notes",
+            "documentedNames": ["Uul Netol’s Support"],
+            "namedBalanceSectionsComplete": True,
+        },
+    )
+    candidates = result["patchEvidence"]["namedSections"]["unlistedNerfCandidates"]
+    assert [entry["name"] for entry in candidates] == ["Rage III"]
+
+
+def test_parse_pob_identities_uses_effective_game_id_from_lua_table() -> None:
+    source = """-- Generated PoB Gem data
+return {
+\t["Metadata/Items/Gems/SkillGemLegacySupport"] = {
+\t\tname = "Overwritten Support",
+\t\tgemType = "Support",
+\t\tgameId = "Metadata/Items/Gems/OverwrittenSupport",
+\t\tgrantedEffectId = "OverwrittenSupportPlayer",
+\t},
+\t["Metadata/Items/Gems/SkillGemLegacySupport"] = {
+\t\tname = "Blazing Support",
+\t\tgemType = "Support",
+\t\tgameId = "Metadata/Items/Gems/SupportGemBlazing",
+\t\tgrantedEffectId = "BlazingSupportPlayer",
+\t\ttags = {
+\t\t\tsupport = true,
+\t\t},
+\t},
+\t["Metadata/Items/Gems/SkillGemBlazing"] = {
+\t\tname = "Blazing",
+\t\tgemType = "Attack",
+\t\tgameId = "Metadata/Items/Gems/SkillGemBlazing",
+\t\tgrantedEffectId = "BlazingPlayer",
+\t\ttags = {
+\t\t\tattack = true,
+\t\t},
+\t},
+}
+"""
+    identities = {
+        (gem.name, gem.support): (gem.game_id, gem.effect_id)
+        for gem in gems.parse_pob_identities(source)
+    }
+    assert identities == {
+        ("Blazing Support", True): (
+            "Metadata/Items/Gems/SupportGemBlazing",
+            "BlazingSupportPlayer",
+        ),
+        ("Blazing", False): (
+            "Metadata/Items/Gems/SkillGemBlazing",
+            "BlazingPlayer",
+        ),
+    }
+
+
+def test_game_id_keeps_renamed_gem_and_prevents_same_name_collision() -> None:
+    renamed = _client_gem("SkillGemOld", "New Name", {1: {"cost": "12 Mana"}})
+    collision = _client_gem("SkillGemDifferent", "Old Name", {1: {"cost": "7 Mana"}})
+    baseline = {"old-name": _baseline_gem("Old Name", {1: {"cost": "10 Mana"}})}
+    identities = (
+        gems.PobIdentity(
+            "Old Name", False, renamed["gameId"], renamed["effects"][0]["effectId"]
+        ),
+    )
+
+    result = _compare([collision, renamed], baseline, identities)
+
+    assert [
+        (match["pobId"], match["gameId"], match["match"]) for match in result["matches"]
+    ] == [("old-name", renamed["gameId"], "gameId")]
+    [entry] = result["entries"]
+    assert entry["id"] == "old-name"
+    assert entry["direction"] == "nerf"
+    [change] = entry["changes"]
+    assert (change["field"], change["before"], change["after"]) == (
+        "levels.1.cost",
+        "10 Mana",
+        "12 Mana",
+    )
+    assert change["numericDelta"] == 2
+
+
+def test_same_name_with_conflicting_native_id_cannot_count_as_rename_or_patch() -> None:
+    client = _client_gem("SkillGemNew", "Shared Name", {1: {"cost": "15 Mana"}})
+    baseline = {"shared-name": _baseline_gem("Shared Name", {1: {"cost": "8 Mana"}})}
+    identities = (
+        gems.PobIdentity(
+            "Shared Name", False, "Metadata/Items/Gems/SkillGemOld", "OldPlayer"
+        ),
+    )
+
+    result = _compare([client], baseline, identities)
+
+    assert result["matches"] == []
+    assert result["entries"] == []
+    assert len(result["unmatchedClient"]) == 1
+    assert len(result["unmatchedBaseline"]) == 1
+
+
+def test_exact_name_fallback_keeps_support_and_active_variants_distinct() -> None:
+    active = _client_gem("SkillGemEcho", "Echo", {1: {"cost": "10 Mana"}})
+    support = _client_gem(
+        "SupportGemEcho", "Echo", {1: {"costMultiplier": 120}}, support=True
+    )
+    baseline = {
+        "echo--active": _baseline_gem("Echo", {1: {"cost": "12 Mana"}}),
+        "echo--support": _baseline_gem(
+            "Echo", {1: {"costMultiplier": 130}}, support=True
+        ),
+    }
+
+    result = _compare([support, active], baseline)
+
+    assert {
+        (row["pobId"], row["gameId"], row["match"]) for row in result["matches"]
+    } == {
+        ("echo--active", active["gameId"], "exactName"),
+        ("echo--support", support["gameId"], "exactName"),
+    }
+    assert {(entry["id"], entry["direction"]) for entry in result["entries"]} == {
+        ("echo--active", "buff"),
+        ("echo--support", "buff"),
+    }
+
+
+def test_ambiguous_names_or_primary_effects_do_not_supply_values() -> None:
+    duplicate_a = _client_gem("SkillGemEchoA", "Echo", {1: {"cost": "7 Mana"}})
+    duplicate_b = _client_gem("SkillGemEchoB", "Echo", {1: {"cost": "8 Mana"}})
+    ambiguous = _client_gem("SkillGemSplit", "Split", {1: {"cost": "9 Mana"}})
+    ambiguous["effects"].append(
+        {
+            "effectId": "AnotherPlayer",
+            "role": "primary",
+            "levels": [{"level": 1, "fields": {"cost": "11 Mana"}}],
+        }
+    )
+    baseline = {
+        "echo": _baseline_gem("Echo", {1: {"cost": "5 Mana"}}),
+        "split": _baseline_gem("Split", {1: {"cost": "5 Mana"}}),
+    }
+
+    result = _compare([duplicate_a, duplicate_b, ambiguous], baseline)
+
+    assert all(match["pobId"] != "echo" for match in result["matches"])
+    assert result["entries"] == []
+
+
+def test_item_and_tree_skills_do_not_stand_in_for_physical_gems() -> None:
+    client = [
+        _client_gem("SkillGemEcho", "Echo", {1: {"cost": "11 Mana"}}),
+        _client_gem("SkillGemPulse", "Pulse", {1: {"cost": "19 Mana"}}),
+    ]
+    baseline = {
+        "echo": {
+            **_baseline_gem("Echo", {1: {"cost": "8 Mana"}}),
+            "fromItem": True,
+        },
+        "pulse": {
+            **_baseline_gem("Pulse", {1: {"cost": "12 Mana"}}),
+            "fromTree": True,
+        },
+    }
+
+    result = _compare(client, baseline)
+
+    assert result["matches"] == []
+    assert result["entries"] == []
+
+
+def test_numeric_comparison_uses_matching_units_and_levels_only() -> None:
+    client = _client_gem(
+        "SkillGemMeasured",
+        "Measured",
+        {
+            1: {"reqLevel": 2, "cost": "12 Life", "attackDamagePct": 125},
+            20: {"attackDamagePct": 210, "cooldown": 3, "unsupportedRaw": 999},
+            21: {"attackDamagePct": 900},
+        },
+    )
+    baseline = {
+        "measured": _baseline_gem(
+            "Measured",
+            {
+                1: {"reqLevel": 2, "cost": "10 Mana", "attackDamagePct": 100},
+                20: {"attackDamagePct": 190, "unsupportedRaw": 1},
+            },
+        ),
+    }
+
+    result = _compare([client], baseline)
+
+    [entry] = result["entries"]
+    assert entry["direction"] == "buff"
+    assert {
+        (change["field"], change["before"], change["after"])
+        for change in entry["changes"]
+    } == {
+        ("levels.1.attackDamagePct", 100, 125),
+        ("levels.20.attackDamagePct", 190, 210),
+    }
+
+
+def test_rejects_1_0_preview_bundle_as_a_0_5_baseline() -> None:
+    client = _client_gem("SkillGemMeasured", "Measured", {1: {"cost": "21 Mana"}})
+    detail = _baseline_gem("Measured", {1: {"cost": "12 Mana"}})
+
+    with pytest.raises(ValueError, match="treeVersion 0_5"):
+        gems.compare_gems(
+            {"schemaVersion": 1, "game": "poe2", "gems": [client]},
+            {"measured": detail},
+            [],
+            {**_BASELINE, "treeVersion": "1_0"},
+        )
+
+
+def test_compares_raw_constants_only_with_matching_stat_and_primary_effect() -> None:
+    stat_id = "support_controlled_destruction_spell_damage_+%_final"
+    source = f'''skills["SupportGemMeasuredPlayer"] = {{
+\tstatSets = {{
+\t\t[1] = {{
+\t\t\tconstantStats = {{
+\t\t\t\t{{ "{stat_id}", 25 }},
+\t\t\t}},
+\t\t}},
+\t\t[2] = {{
+\t\t\tconstantStats = {{
+\t\t\t\t{{ "{stat_id}", 99 }},
+\t\t\t}},
+\t\t}},
+\t}},
+}}
+'''
+    constants = gems.parse_pob_constants(source)
+    client = _client_gem("SupportGemMeasured", "Measured", {1: {}}, support=True)
+    effect = client["effects"][0]
+    client_source = {"schemaVersion": 1, "game": "poe2", "gems": [client]}
+    effect["statSets"] = [
+        {
+            "role": "primary",
+            "constantStats": [
+                {"statId": stat_id, "value": 30},
+                {"statId": "unmapped_support_spell_damage", "value": 100},
+            ],
+        },
+        {"role": "secondary", "constantStats": [{"statId": stat_id, "value": 200}]},
+    ]
+    identity = gems.PobIdentity("Measured", True, client["gameId"], effect["effectId"])
+    baseline = {"measured": _baseline_gem("Measured", {1: {}}, support=True)}
+
+    result = gems.compare_gems(
+        client_source, baseline, [identity], _BASELINE, pob_constants=constants
+    )
+
+    [entry] = result["entries"]
+    [change] = entry["changes"]
+    assert entry["direction"] == "buff"
+    assert (change["field"], change["before"], change["after"]) == (
+        f"native.primary.stat.{stat_id}",
+        25,
+        30,
+    )
+    assert change["numericDelta"] == 5
+
+    effect["effectId"] = "ReplacementEffectPlayer"
+
+    changed_effect = gems.compare_gems(
+        client_source, baseline, [identity], _BASELINE, pob_constants=constants
+    )
+
+    assert changed_effect["entries"] == []
+    assert changed_effect["matches"][0]["comparisonStatus"] == "primaryEffectChanged"
+
+
+@pytest.mark.parametrize(
+    ("rendered_stats", "expected"),
+    [
+        (
+            ["Deals 10 to 20 Lightning Damage"],
+            {"minimum": (10, 12), "maximum": (20, 25)},
+        ),
+        (["Deals 10 to 20 Lightning Damage per second"], {}),
+        (["Deals 10 to 20 Lightning Damage", "Deals 4 to 9 Lightning Damage"], {}),
+    ],
+    ids=["simple-hit", "damage-over-time", "ambiguous-element"],
+)
+def test_spell_hit_bounds_require_a_unique_rendered_range_and_native_stat_ids(
+    rendered_stats: list[str], expected: dict[str, tuple[int, int]]
+) -> None:
+    client = _client_gem("SkillGemMeasured", "Measured", {20: {}})
+    effect = client["effects"][0]
+    effect["levels"][0]["statSets"] = [
+        {
+            "role": "primary",
+            "resolvedStats": [
+                {"statId": "spell_minimum_base_lightning_damage", "value": 12},
+                {"statId": "spell_maximum_base_lightning_damage", "value": 25},
+                {"statId": "spell_minimum_base_fire_damage", "value": 200},
+                {"statId": "spell_maximum_base_fire_damage", "value": 400},
+            ],
+        },
+    ]
+    baseline = {
+        "measured": _baseline_gem("Measured", {20: {"primaryStats": rendered_stats}})
+    }
+    identity = gems.PobIdentity("Measured", False, client["gameId"], effect["effectId"])
+
+    result = _compare([client], baseline, (identity,))
+
+    if expected:
+        [entry] = result["entries"]
+        assert entry["direction"] == "buff"
+        assert {
+            change["field"]: (change["before"], change["after"])
+            for change in entry["changes"]
+        } == {
+            f"levels.20.stat.spell_{bound}_base_lightning_damage": values
+            for bound, values in expected.items()
+        }
+        assert _compare([client], baseline)["entries"] == []
+    else:
+        assert result["entries"] == []
+
+
+def test_increased_base_attack_speed_with_added_attack_time_is_adjusted() -> None:
+    client = _client_gem(
+        "SkillGemMeasured",
+        "Measured",
+        {1: {"attackSpeedPct": 100, "addedAttackTime": 0.2}},
+    )
+    baseline = {"measured": _baseline_gem("Measured", {1: {"attackSpeedPct": 75}})}
+
+    result = _compare([client], baseline)
+
+    [entry] = result["entries"]
+    [change] = entry["changes"]
+    assert entry["direction"] == change["direction"] == "adjusted"
+    assert (change["field"], change["before"], change["after"]) == (
+        "levels.1.attackSpeedPct",
+        75,
+        100,
+    )
+    assert change["addedAttackTimeSeconds"] == 0.2

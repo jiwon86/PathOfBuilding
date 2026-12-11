@@ -26,15 +26,15 @@ export function useDbResource<T>(key: string | null, read: (signal: AbortSignal)
     retry: () => setAttempt(n => n + 1) };
 }
 
-// 스키마 확장(v2: summaryLines·defenceType·historyMeta) 배포 시 CDN/브라우저 구 캐시를 즉시 우회한다.
-export const indexPath = (game: GameId) => "/api/db/" + game + "/index?v=2";
+// 스키마 확장(v3: PoE 2 1.0 클라이언트 젬 실측 이력 반영) 배포 시 CDN/브라우저 구 캐시를 즉시 우회한다.
+export const indexPath = (game: GameId) => "/api/db/" + game + "/index?v=3";
 export async function readIndex(game: GameId, signal: AbortSignal) {
   const index = await requestJson<DbIndex>(indexPath(game), { signal });
   if (index.schemaVersion !== 1 || index.game !== game) throw new Error("Unsupported PoB database index");
   setEdition(game, [index.historyMeta?.latestSnapshotId, index.pobVersion, index.treeVersion].join("/"));
   return index;
 }
-export const historyPath = (game: GameId) => "/api/db/" + game + "/history";
+export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=2";
 export const diffPath = (game: GameId, from: string, to: string) =>
   "/api/db/" + game + "/diff?" + new URLSearchParams({ from, to });
 
@@ -48,7 +48,8 @@ export async function readHistory(game: GameId, signal: AbortSignal) {
   if (archive?.schemaVersion !== 1 || archive.game !== game || !Array.isArray(archive.snapshots)
     || !archive.snapshots.every(s => s && typeof s.snapshotId === "string" && Number.isFinite(s.capturedAt) && s.counts
       && [s.counts.items, s.counts.gems, s.counts.passives, s.counts.socketables].every(Number.isFinite))
-    || (archive.latestDiff != null && !validDiff(archive.latestDiff, game))) {
+    || (archive.latestDiff != null && !validDiff(archive.latestDiff, game))
+    || (archive.clientGemDiff != null && !validDiff(archive.clientGemDiff, game))) {
     throw new Error("Unsupported PoB patch history response");
   }
   return archive;

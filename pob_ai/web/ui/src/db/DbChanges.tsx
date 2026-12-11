@@ -84,12 +84,94 @@ const FIELD_LABELS_EN: Record<string, string> = {
   "properties.damageEffectiveness": "Damage Effectiveness",
 };
 
+const LEVEL_PROP_KO: Record<string, string> = {
+  attackDamagePct: "공격 피해 배율",
+  attackSpeedPct: "공격 속도 배율",
+  castTime: "시전 시간",
+  attackTime: "공격 시간",
+  cooldown: "재사용 대기시간",
+  storedUses: "저장 사용 횟수",
+  cost: "마나 소모",
+  costMultiplier: "소모 배율",
+  reservation: "정신력 점유",
+  reservationMultiplier: "점유 배율",
+  additionalReservation: "추가 정신력 점유",
+  critChance: "치명타 확률",
+  damageEffectiveness: "추가 피해 효율",
+  reqLevel: "요구 레벨",
+  reqStr: "요구 힘",
+  reqDex: "요구 민첩",
+  reqInt: "요구 지능",
+};
+
+const LEVEL_PROP_EN: Record<string, string> = {
+  attackDamagePct: "Attack Damage %",
+  attackSpeedPct: "Attack Speed %",
+  castTime: "Cast Time",
+  attackTime: "Attack Time",
+  cooldown: "Cooldown",
+  storedUses: "Stored Uses",
+  cost: "Mana Cost",
+  costMultiplier: "Cost Multiplier %",
+  reservation: "Spirit Reservation",
+  reservationMultiplier: "Reservation Multiplier %",
+  additionalReservation: "Additional Reservation",
+  critChance: "Critical Chance %",
+  damageEffectiveness: "Damage Effectiveness %",
+  reqLevel: "Required Level",
+  reqStr: "Required Str",
+  reqDex: "Required Dex",
+  reqInt: "Required Int",
+};
+
+const NATIVE_STAT_KO: Record<string, string> = {
+  support_controlled_destruction_spell_damage_final: "적중 주문 피해 증폭 (%)",
+  "support_controlled_destruction_spell_damage_+%_final": "적중 주문 피해 증폭 (%)",
+  "armour_break_for_%_of_poison_damage_over_poison_duration": "중독 피해 대비 방어구 파괴 (%)",
+  "support_rage_attack_speed_+%_while_not_at_maximum_rage": "격노 최대치 미만 공격 속도 (%)",
+  "arc_damage_+%_final_from_infusion_consumption": "번개 주입 소비 피해 증폭 (%)",
+  twister_hit_interval_ms: "적중 간격 (ms)",
+  "movement_speed_+%_final_while_performing_action": "시전 중 이동 속도 (%)",
+};
+
+const ELEMENT_KO: Record<string, string> = {
+  fire: "화염",
+  cold: "냉기",
+  lightning: "번개",
+  physical: "물리",
+  chaos: "카오스",
+};
+
+function formatStatId(statId: string, isKo: boolean): string {
+  const spellMatch = statId.match(/^spell_(minimum|maximum)_base_(fire|cold|lightning|physical|chaos)_damage$/);
+  if (spellMatch) {
+    const [, bound, elem] = spellMatch;
+    if (isKo) return `${ELEMENT_KO[elem] ?? elem} 기본 적중 피해 ${bound === "minimum" ? "최소" : "최대"}`;
+    return `${bound === "minimum" ? "Min" : "Max"} Base ${elem[0].toUpperCase() + elem.slice(1)} Damage`;
+  }
+  if (isKo && NATIVE_STAT_KO[statId]) return NATIVE_STAT_KO[statId];
+  return statId.replaceAll("_+%", " (%)").replaceAll("_%", " (%)").replaceAll("_", " ");
+}
+
 function formatFieldLabel(field: string, isKo: boolean): string {
   const table = isKo ? FIELD_LABELS_KO : FIELD_LABELS_EN;
   if (table[field]) return table[field];
   if (field.startsWith("runeBySlot.")) {
     const slot = field.slice("runeBySlot.".length);
     return isKo ? `장착 부위 (${slot})` : `Slot (${slot})`;
+  }
+  const lvlStat = field.match(/^levels\.(\d+)\.stat\.(.+)$/);
+  if (lvlStat) {
+    return `Lv.${lvlStat[1]} ${formatStatId(lvlStat[2], isKo)}`;
+  }
+  const lvlProp = field.match(/^levels\.(\d+)\.([^.]+)$/);
+  if (lvlProp) {
+    const label = (isKo ? LEVEL_PROP_KO : LEVEL_PROP_EN)[lvlProp[2]] ?? lvlProp[2];
+    return `Lv.${lvlProp[1]} ${label}`;
+  }
+  const nativeStat = field.match(/^native\.[^.]+\.stat\.(.+)$/);
+  if (nativeStat) {
+    return formatStatId(nativeStat[1], isKo);
   }
   return field.replace(/^properties\./, "").replace(/^requirements\./, "req.");
 }
@@ -222,7 +304,9 @@ export function EntryHistory({
               <small className="db-history-source">
                 {e.source === "pob_variant"
                   ? t("PoB 레거시 이력", "PoB legacy history")
-                  : t("패치 스냅샷", "Patch snapshot")}
+                  : e.source === "client_ggpk"
+                    ? t("클라이언트 1.0 실측", "1.0 client GGPK")
+                    : t("패치 스냅샷", "Patch snapshot")}
               </small>
             </summary>
             <DiffFields changes={e.changes} game={game} />
