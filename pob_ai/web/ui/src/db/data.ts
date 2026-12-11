@@ -26,15 +26,15 @@ export function useDbResource<T>(key: string | null, read: (signal: AbortSignal)
     retry: () => setAttempt(n => n + 1) };
 }
 
-// 스키마 확장(v4: PoE 2 0.1~1.0 스냅샷 6종·젬 버전 선택기·한글화 이력) 배포 시 CDN/브라우저 구 캐시를 즉시 우회한다.
-export const indexPath = (game: GameId) => "/api/db/" + game + "/index?v=4";
+// 스키마 확장(v5: PoE 2 젬링 리저네어 추가 퀄리티 altQualityStats·1.0 젬링 변경 이력) 배포 시 CDN/브라우저 구 캐시를 즉시 우회한다.
+export const indexPath = (game: GameId) => "/api/db/" + game + "/index?v=5";
 export async function readIndex(game: GameId, signal: AbortSignal) {
   const index = await requestJson<DbIndex>(indexPath(game), { signal });
   if (index.schemaVersion !== 1 || index.game !== game) throw new Error("Unsupported PoB database index");
   setEdition(game, [index.historyMeta?.latestSnapshotId, index.pobVersion, index.treeVersion].join("/"));
   return index;
 }
-export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=3";
+export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=4";
 export const diffPath = (game: GameId, from: string, to: string) =>
   "/api/db/" + game + "/diff?" + new URLSearchParams({ from, to });
 
@@ -123,7 +123,7 @@ function getDetail(path: string, category: DbCategory, signal: AbortSignal) {
   return entry.promise.finally(() => signal.removeEventListener("abort", release));
 }
 export function detailPath(game: GameId, category: DbCategory, id: string) {
-  return "/api/db/" + game + "/" + category + "/" + encodeURIComponent(id) + "?v=2";
+  return "/api/db/" + game + "/" + category + "/" + encodeURIComponent(id) + "?v=3";
 }
 export function isDetailCached(game: GameId, category: DbCategory, id: string) {
   return details.has(detailPath(game, category, id));
