@@ -539,16 +539,25 @@ def test_db_usage_validation_privacy_and_fourteen_day_pruning(tmp_path: Path) ->
             item_id="arc",
             now=MIDNIGHT,
         )
-    with pytest.raises(ValueError, match="item_id"):
-        store.record_db_view(
-            peer=peer,
-            mobile=False,
-            game="poe2",
-            section="gems",
-            event="detail",
-            item_id="arc\nsecret",
-            now=MIDNIGHT,
-        )
+    for bad_id in (
+        "arc\nsecret",
+        "abc\u0085",
+        "abc\u009b",
+        "abc\u202e",
+        "abc\u200b",
+        " spark",
+        "a" * 161,
+    ):
+        with pytest.raises(ValueError, match="item_id"):
+            store.record_db_view(
+                peer=peer,
+                mobile=False,
+                game="poe2",
+                section="gems",
+                event="detail",
+                item_id=bad_id,
+                now=MIDNIGHT,
+            )
     with pytest.raises(ValueError, match="resource"):
         store.record_db_fetch(
             peer=peer, game="poe2", resource="secret", status=200, now=MIDNIGHT

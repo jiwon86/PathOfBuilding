@@ -10,7 +10,9 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from math import floor
 import sqlite3
-from typing import Any
+from typing import Any, cast
+
+from pob_ai.games import GameId
 
 
 DB_GAMES = ("poe1", "poe2")
@@ -20,7 +22,7 @@ DB_FETCH_RESOURCES = ("index", "items", "gems", "socketables", "history", "diff"
 DB_FETCH_STATUSES = (200, 304)
 _MAX_ITEM_ID_LEN = 160
 
-DbLabelResolver = Callable[[str, str, str], tuple[str, str | None] | None]
+DbLabelResolver = Callable[[GameId, str, str], tuple[str, str | None] | None]
 
 
 def _bucket_start(timestamp: float, period: int) -> int:
@@ -81,14 +83,15 @@ def validate_db_view_args(
         return None
     if not isinstance(item_id, str):
         raise ValueError("Invalid DB item_id")
-    cleaned = item_id.strip()
+    # 조용한 정규화(.strip) 대신 앞뒤 공백·비인쇄/제어/서식 문자(U+0085·U+009B·RLO·ZWSP 등)를 모두 fail-loud 거절한다.
     if (
-        not cleaned
-        or len(cleaned) > _MAX_ITEM_ID_LEN
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        not item_id
+        or len(item_id) > _MAX_ITEM_ID_LEN
+        or item_id != item_id.strip()
+        or not item_id.isprintable()
     ):
         raise ValueError("Invalid DB item_id")
-    return cleaned
+    return item_id
 
 
 def validate_db_fetch_args(*, game: str, resource: str, status: int) -> bool:
@@ -364,7 +367,7 @@ def query_db_usage_overview(
         """,
         bounds,
     ):
-        game = str(row["game"])
+        game = cast(GameId, str(row["game"]))
         section = str(row["section"])
         item_id = str(row["id"])
         resolved = (
