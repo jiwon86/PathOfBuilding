@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from html import escape
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 from typing import Any, AsyncGenerator, AsyncIterator, Callable, Literal
@@ -60,7 +62,13 @@ from .config_korean_tooltip_templates import korean_config_tooltip
 from .db_store import DbCategory, DbStore, DbUnavailableError, InvalidDbIdError
 from .feedback_api import feedback_route
 from .feedback import FeedbackStore
-from .http_policy import ClientLimits, JsonBodyError, PublicCacheHeaders, UsageMetrics, read_json_body
+from .http_policy import (
+    ClientLimits,
+    JsonBodyError,
+    PublicCacheHeaders,
+    UsageMetrics,
+    read_json_body,
+)
 from .item_assets import (
     InvalidItemAssetPath,
     ItemAssetNotFound,
@@ -85,6 +93,7 @@ from .localization_mt import (
 from .pobbin import WebInputError, WebInputTooLarge, decode_pob_input, fetch_pobbin_code
 from .sessions import (
     DEFAULT_SESSION_IDLE_TTL,
+    WebSession,
     WebSessionManager,
     _clean_json,
     has_poe2_checkout,
@@ -111,6 +120,43 @@ _SHARE_TAGS = re.compile(
     r"""|<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*>""",
     re.IGNORECASE | re.DOTALL,
 )
+_OWNER_COOKIE = "pob_session_owner"
+_OWNER_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_OWNER_COOKIE_MAX_AGE = 365 * 24 * 3600
+
+
+def _request_owner_token(request: Request) -> str | None:
+    """요청 쿠키에서 형식이 유효한 세션 소유자 토큰을 읽는다."""
+    raw = request.cookies.get(_OWNER_COOKIE)
+    if isinstance(raw, str) and _OWNER_TOKEN_RE.fullmatch(raw):
+        return raw
+    return None
+
+
+def _hash_owner_token(token: str | None) -> str | None:
+    """세션 소유자 토큰을 SQLite 저장용 단방향 SHA-256 해시로 변환한다."""
+    if not token:
+        return None
+    return sha256(token.encode("ascii")).hexdigest()
+
+
+def _ensure_owner_cookie(request: Request) -> tuple[str, str]:
+    """기존 소유자 토큰을 재사용하거나 새 토큰·해시 쌍을 발급한다."""
+    existing = _request_owner_token(request)
+    token = existing if existing is not None else secrets.token_urlsafe(32)
+    return token, sha256(token.encode("ascii")).hexdigest()
+
+
+def _read_only_response() -> JSONResponse:
+    """타인이 공유한 원본 세션을 직접 수정·삭제하려 할 때 403 응답을 반환한다."""
+    return JSONResponse(
+        {
+            "error": "공유된 원본 빌드는 직접 수정할 수 없습니다. 복사본으로 복제해 편집하세요.",
+            "code": "session_read_only",
+        },
+        status_code=403,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _accepts_gzip(request: Request) -> bool:
@@ -380,7 +426,9 @@ def _exception_error_response(exc: Exception, status_code: int = 400) -> JSONRes
     return _error_response(str(exc), status_code)
 
 
-def _engine_error_response(exc: EngineCommandError, status_code: int = 400) -> JSONResponse:
+def _engine_error_response(
+    exc: EngineCommandError, status_code: int = 400
+) -> JSONResponse:
     body: dict[str, Any] = {"error": exc.message, "code": exc.code}
     if exc.details is not None:
         body["details"] = exc.details
@@ -418,7 +466,9 @@ def _parse_price_table(
         if not isinstance(prices_data, dict):
             raise WebInputError("pricesData는 시세 스냅샷 JSON 객체여야 합니다")
         if "league" not in prices_data or "categories" not in prices_data:
-            raise WebInputError("시세 스냅샷 JSON에 league와 categories 필드가 필요합니다")
+            raise WebInputError(
+                "시세 스냅샷 JSON에 league와 categories 필드가 필요합니다"
+            )
         snap_game = prices_data.get("game", game)
         if snap_game != game:
             raise WebInputError(
@@ -457,9 +507,13 @@ def create_app(
     trusted_proxies: tuple[str, ...] = (),
 ) -> Starlette:
     """웹 PoB ASGI 애플리케이션을 생성한다."""
-    if type(recommend_max_concurrent) is int and recommend_max_concurrent >= max(2, worker_limit()):
+    if type(recommend_max_concurrent) is int and recommend_max_concurrent >= max(
+        2, worker_limit()
+    ):
         raise ValueError("추천 동시 실행 수는 PoB 주 워커 상한보다 작아야 합니다")
-    data_dir = session_store_dir if session_store_dir is not None else DEFAULT_SESSION_DIR
+    data_dir = (
+        session_store_dir if session_store_dir is not None else DEFAULT_SESSION_DIR
+    )
     token = os.environ.get("POB_ADMIN_TOKEN", "")
     analytics = AnalyticsStore(data_dir)
     inbox = FeedbackStore(data_dir)
@@ -488,7 +542,9 @@ def create_app(
     jobs = RecommendJobManager(
         engine_factory=engine_factory,
         recommender=recommender,
-        before_spawn=lambda: sessions.release_worker_slot(reserve=recommend_max_concurrent),
+        before_spawn=lambda: sessions.release_worker_slot(
+            reserve=recommend_max_concurrent
+        ),
         max_concurrent=recommend_max_concurrent,
         max_queued=recommend_max_queued,
     )
@@ -500,6 +556,32 @@ def create_app(
 
         bundle = I18nBundle(i18n_bundle_dir)
     dist = ui_dist_dir or DEFAULT_UI_DIST
+
+    def _attach_owner_cookie(
+        response: Response, request: Request, token: str
+    ) -> Response:
+        response.set_cookie(
+            _OWNER_COOKIE,
+            token,
+            max_age=_OWNER_COOKIE_MAX_AGE,
+            path="/api",
+            httponly=True,
+            samesite="lax",
+            secure=limits.scheme(request) == "https",
+        )
+        return response
+
+    def _session_access_header(session: WebSession, request: Request) -> str:
+        requester_hash = _hash_owner_token(_request_owner_token(request))
+        return "owner" if session.is_owned_by(requester_hash) else "shared"
+
+    def _require_session_owner(
+        request: Request, session: WebSession
+    ) -> JSONResponse | None:
+        requester_hash = _hash_owner_token(_request_owner_token(request))
+        if session.is_owned_by(requester_hash):
+            return None
+        return _read_only_response()
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -522,12 +604,15 @@ def create_app(
             )
         )
         if should_prewarm:
+
             def _run_prewarm() -> None:
                 for game in ("poe2", "poe1"):
                     try:
                         sessions.prewarm_game(game)  # type: ignore[arg-type]
                     except Exception:
-                        _LOG.warning("Background %s prewarm failed", game, exc_info=True)
+                        _LOG.warning(
+                            "Background %s prewarm failed", game, exc_info=True
+                        )
 
             threading.Thread(
                 target=_run_prewarm, name="pob-web-prewarm", daemon=True
@@ -644,7 +729,9 @@ def create_app(
         )
 
     async def translate_ep(request: Request) -> JSONResponse:
-        media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        media_type = (
+            request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        )
         if media_type != "application/json":
             return _error_response("번역 요청은 application/json이어야 합니다", 415)
         received = bytearray()
@@ -809,7 +896,9 @@ def create_app(
                 version,
             )
             if blob is None:
-                return _error_response("요청한 트리 버전의 정적 레이아웃이 캐시되지 않았습니다", 404)
+                return _error_response(
+                    "요청한 트리 버전의 정적 레이아웃이 캐시되지 않았습니다", 404
+                )
             return _encoded_json_response(
                 request,
                 raw=blob.raw,
@@ -831,7 +920,9 @@ def create_app(
             game = _parse_game(request.path_params["game"], allow_auto=False)
             tree_version = request.path_params["tree_version"]
             manifest = await asyncio.to_thread(
-                get_tree_asset_manifest, game, tree_version  # type: ignore[arg-type]
+                get_tree_asset_manifest,
+                game,
+                tree_version,  # type: ignore[arg-type]
             )
             return JSONResponse(
                 _clean_json(manifest),
@@ -974,15 +1065,26 @@ def create_app(
             detected_game, xml_text = await asyncio.to_thread(
                 decode_pob_input, raw_text, game=game_hint
             )
+            owner_token, owner_hash = _ensure_owner_cookie(request)
             state = await asyncio.to_thread(
                 sessions.create_state_from_xml,
                 xml_text,
                 game=detected_game,
                 name=build_name,
+                owner_hash=owner_hash,
             )
-            feature = "share_restore" if request.query_params.get("source") == "share" else "import"
+            feature = (
+                "share_restore"
+                if request.query_params.get("source") == "share"
+                else "import"
+            )
             request.state.usage_event = (feature, detected_game)
-            return JSONResponse(state, status_code=201)
+            response = JSONResponse(
+                state,
+                status_code=201,
+                headers={"X-PoB-Session-Access": "owner", "Cache-Control": "no-store"},
+            )
+            return _attach_owner_cookie(response, request, owner_token)
         except (_ImportBodyTooLarge, WebInputTooLarge) as exc:
             return _error_response(str(exc), 413)
         except MultiPartException as exc:
@@ -1000,6 +1102,7 @@ def create_app(
             game = _parse_game(body.get("game", "poe1"), allow_auto=False)
             default_class = "Sorceress" if game == "poe2" else "Scion"
             raw_main = body.get("mainSkill")
+            owner_token, owner_hash = _ensure_owner_cookie(request)
             state = await asyncio.to_thread(
                 sessions.create_new_state,
                 game=game,  # type: ignore[arg-type]
@@ -1010,9 +1113,15 @@ def create_app(
                 other_skills=list(body.get("otherSkills") or []),
                 bloodline=body.get("bloodline"),
                 name=str(body.get("name") or f"New {game.upper()} Build"),
+                owner_hash=owner_hash,
             )
             request.state.usage_event = ("new", game)
-            return JSONResponse(state, status_code=201)
+            response = JSONResponse(
+                state,
+                status_code=201,
+                headers={"X-PoB-Session-Access": "owner", "Cache-Control": "no-store"},
+            )
+            return _attach_owner_cookie(response, request, owner_token)
         except (WebInputError, EngineError, KeyError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
@@ -1022,21 +1131,61 @@ def create_app(
             blob = await asyncio.to_thread(sessions.get_session_state_blob, session)
             if request.query_params.get("source") == "share":
                 request.state.usage_event = ("share_restore", session.game)
-            return _encoded_json_response(
+            response = _encoded_json_response(
                 request,
                 raw=blob.raw,
                 gzipped=blob.gzipped,
                 cache_control="no-store",
             )
+            response.headers["X-PoB-Session-Access"] = _session_access_header(
+                session, request
+            )
+            existing_vary = response.headers.get("Vary")
+            if existing_vary and "cookie" not in existing_vary.lower():
+                response.headers["Vary"] = f"{existing_vary}, Cookie"
+            elif not existing_vary:
+                response.headers["Vary"] = "Cookie"
+            return response
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineError as exc:
             return _exception_error_response(exc, 400)
 
+    async def fork_session_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "import"):
+            return limited
+        try:
+            source = await asyncio.to_thread(
+                sessions.get, request.path_params["sid"], touch=False
+            )
+            owner_token, owner_hash = _ensure_owner_cookie(request)
+            state = await asyncio.to_thread(
+                sessions.fork_session_state, source, owner_hash=owner_hash
+            )
+            response = JSONResponse(
+                state,
+                status_code=201,
+                headers={"X-PoB-Session-Access": "owner", "Cache-Control": "no-store"},
+            )
+            return _attach_owner_cookie(response, request, owner_token)
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except (EngineError, ValueError) as exc:
+            return _exception_error_response(exc, 400)
+
     async def delete_session_ep(request: Request) -> JSONResponse:
-        closed = await asyncio.to_thread(
-            sessions.close_session, request.path_params["sid"]
-        )
+        sid = request.path_params["sid"]
+        exists, owner_hash = await asyncio.to_thread(sessions.get_owner_hash, sid)
+        if not exists:
+            return _error_response("세션을 찾을 수 없습니다", 404)
+        requester_hash = _hash_owner_token(_request_owner_token(request))
+        if (
+            not owner_hash
+            or not requester_hash
+            or not secrets.compare_digest(owner_hash, requester_hash)
+        ):
+            return _read_only_response()
+        closed = await asyncio.to_thread(sessions.close_session, sid)
         if not closed:
             return _error_response("세션을 찾을 수 없습니다", 404)
         return JSONResponse({"deleted": True})
@@ -1046,6 +1195,8 @@ def create_app(
     ) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await read_json_body(request, allow_empty=True)
             if not isinstance(body, dict):
                 raise WebInputError("편집 기록 요청 본문은 JSON 객체여야 합니다")
@@ -1093,7 +1244,9 @@ def create_app(
     async def get_session_tree_layout_ep(request: Request) -> Response:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
-            inc_dyn = request.query_params.get("include_dynamic", "false").lower() == "true"
+            inc_dyn = (
+                request.query_params.get("include_dynamic", "false").lower() == "true"
+            )
             blob = await asyncio.to_thread(
                 sessions.get_session_tree_layout_blob, session, include_dynamic=inc_dyn
             )
@@ -1111,6 +1264,8 @@ def create_app(
     async def patch_character_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
             name = None
             allocate_node_id = body.get("allocateNodeId")
@@ -1178,6 +1333,8 @@ def create_app(
     async def patch_preset_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
             loadout = body.get("loadout")
             if loadout is not None and (
@@ -1213,6 +1370,8 @@ def create_app(
         # 통합 프리셋(액트별 Loadout) 및 개별 탭 세트 생성·복제·이름 변경·삭제 엔드포인트
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
             scope = body.get("scope")
             if scope not in ("loadout", "tree", "skill", "item", "config"):
@@ -1243,7 +1402,9 @@ def create_app(
             if target_loadout is not None and (
                 not isinstance(target_loadout, str) or not target_loadout.strip()
             ):
-                raise WebInputError("targetLoadout은 비어 있지 않은 문자열이어야 합니다")
+                raise WebInputError(
+                    "targetLoadout은 비어 있지 않은 문자열이어야 합니다"
+                )
 
             keep_class = body.get("keepClass", True)
             if not isinstance(keep_class, bool):
@@ -1322,6 +1483,8 @@ def create_app(
     async def allocate_node_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
 
             def apply(engine: Engine) -> None:
@@ -1369,6 +1532,8 @@ def create_app(
             session = await asyncio.to_thread(
                 sessions.get, request.path_params["sid"], touch=False
             )
+            if denied := _require_session_owner(request, session):
+                return denied
         except KeyError as exc:
             return _error_response(str(exc), 404)
 
@@ -1392,6 +1557,8 @@ def create_app(
     async def deallocate_node_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
 
             def apply(engine: Engine) -> None:
@@ -1413,6 +1580,8 @@ def create_app(
     async def update_skills_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
 
             def apply(engine: Engine) -> None:
@@ -1480,7 +1649,9 @@ def create_app(
 
             def _do() -> dict[str, Any]:
                 with sessions.use_engine(session) as engine:
-                    result = engine.compatible_supports(group, replace_index=replace_index)
+                    result = engine.compatible_supports(
+                        group, replace_index=replace_index
+                    )
                 for row in result["supports"]:
                     row["iconUrl"] = artwork.gem_icon_url(session.game, row)
                 for row in result.get("compatibleActives") or ():
@@ -1498,6 +1669,8 @@ def create_app(
     async def patch_gem_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
             if not {"group", "index"} <= body.keys():
                 raise WebInputError("젬 편집 요청에는 group과 index가 필요합니다")
@@ -1536,7 +1709,9 @@ def create_app(
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             slot = request.path_params["slot"]
 
-            return JSONResponse(await asyncio.to_thread(sessions.slot_detail, session, slot))
+            return JSONResponse(
+                await asyncio.to_thread(sessions.slot_detail, session, slot)
+            )
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineError as exc:
@@ -1547,7 +1722,9 @@ def create_app(
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             slot = request.path_params["slot"]
 
-            return JSONResponse(await asyncio.to_thread(sessions.slot_bases, session, slot))
+            return JSONResponse(
+                await asyncio.to_thread(sessions.slot_bases, session, slot)
+            )
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineError as exc:
@@ -1631,12 +1808,16 @@ def create_app(
     async def equip_item_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
             if not isinstance(body.get("slot"), str):
                 raise WebInputError("장착할 슬롯의 이름이 필요합니다")
             slot = body["slot"]
             rune_sockets = body.get("runeSockets")
-            if rune_sockets is not None and (type(rune_sockets) is not int or rune_sockets < 0):
+            if rune_sockets is not None and (
+                type(rune_sockets) is not int or rune_sockets < 0
+            ):
                 raise WebInputError("runeSockets는 0 이상의 정수여야 합니다")
 
             def apply(engine: Engine) -> dict[str, Any]:
@@ -1691,6 +1872,8 @@ def create_app(
     async def unequip_item_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
 
             def apply(engine: Engine) -> dict[str, Any]:
@@ -1713,6 +1896,8 @@ def create_app(
     async def set_flask_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
             active = body.get("active")
             if not isinstance(active, bool):
@@ -1737,6 +1922,8 @@ def create_app(
     async def update_config_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
             body = await _edit_body(request)
             values = body.get("values")
             if values is not None and not isinstance(values, dict):
@@ -1807,7 +1994,9 @@ def create_app(
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineCommandError as exc:
-            return _engine_error_response(exc, 404 if exc.code == "invalid_argument" else 400)
+            return _engine_error_response(
+                exc, 404 if exc.code == "invalid_argument" else 400
+            )
         except EngineError as exc:
             return _exception_error_response(exc, 400)
 
@@ -1862,7 +2051,9 @@ def create_app(
                                 else localization.cached_class_names(game)
                             )
                         except LocalizationUnavailableError:
-                            _LOG.warning("Cached Korean character names unavailable for %s", game)
+                            _LOG.warning(
+                                "Cached Korean character names unavailable for %s", game
+                            )
                     return CharacterLexicon(classes, names)
 
                 result = advise(
@@ -1898,7 +2089,9 @@ def create_app(
             return limited
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
-            body = await read_json_body(request, limit=16 * 1024 * 1024, allow_empty=True)
+            body = await read_json_body(
+                request, limit=16 * 1024 * 1024, allow_empty=True
+            )
             if not isinstance(body, dict):
                 raise WebInputError("추천 요청 본문은 JSON 객체여야 합니다")
             mode = body.get("mode", "single")
@@ -1914,7 +2107,9 @@ def create_app(
             prices = _parse_price_table(
                 body, game=session.game, allow_local_path=not public_mode
             )
-            if (max_divines is not None or max_item_divines is not None) and prices is None:
+            if (
+                max_divines is not None or max_item_divines is not None
+            ) and prices is None:
                 raise WebInputError(
                     "디바인 예산 제한(maxDivines / maxItemDivines)은 시세 스냅샷 JSON을 함께 지정해야 합니다"
                 )
@@ -2002,7 +2197,9 @@ def create_app(
         try:
             job = jobs.get(request.path_params["job_id"])
             if job.status != "finished" or not job.result:
-                return _error_response("완료된 추천 작업에서만 XML을 다운로드할 수 있습니다", 409)
+                return _error_response(
+                    "완료된 추천 작업에서만 XML을 다운로드할 수 있습니다", 409
+                )
             variant_id = request.path_params["variant_id"]
             match = next(
                 (
@@ -2013,9 +2210,14 @@ def create_app(
                 None,
             )
             if match is None:
-                return _error_response(f"추천 버전을 찾을 수 없습니다: {variant_id}", 404)
+                return _error_response(
+                    f"추천 버전을 찾을 수 없습니다: {variant_id}", 404
+                )
             _, xml_text = decode_pob_input(match["code"], game=job.game)
-            safe_vid = "".join(ch for ch in variant_id if ch.isalnum() or ch in ("-", "_")) or "variant"
+            safe_vid = (
+                "".join(ch for ch in variant_id if ch.isalnum() or ch in ("-", "_"))
+                or "variant"
+            )
             filename = f"pob_{job.game}_{safe_vid}.xml"
             return Response(
                 content=xml_text.encode("utf-8"),
@@ -2035,7 +2237,9 @@ def create_app(
         try:
             job = jobs.get(request.path_params["job_id"])
             if job.status != "finished" or not job.result:
-                return _error_response("완료된 추천 작업에서만 버전을 열 수 있습니다", 409)
+                return _error_response(
+                    "완료된 추천 작업에서만 버전을 열 수 있습니다", 409
+                )
             body = await _edit_body(request)
             variant_id = str(body["variantId"])
             match = next(
@@ -2047,13 +2251,25 @@ def create_app(
                 None,
             )
             if match is None:
-                return _error_response(f"추천 버전을 찾을 수 없습니다: {variant_id}", 404)
+                return _error_response(
+                    f"추천 버전을 찾을 수 없습니다: {variant_id}", 404
+                )
             detected_game, xml_text = decode_pob_input(match["code"], game=job.game)
             label = str(body.get("name") or f"{variant_id.upper()} 추천안")
+            owner_token, owner_hash = _ensure_owner_cookie(request)
             state = await asyncio.to_thread(
-                sessions.create_state_from_xml, xml_text, game=detected_game, name=label
+                sessions.create_state_from_xml,
+                xml_text,
+                game=detected_game,
+                name=label,
+                owner_hash=owner_hash,
             )
-            return JSONResponse(state, status_code=201)
+            response = JSONResponse(
+                state,
+                status_code=201,
+                headers={"X-PoB-Session-Access": "owner", "Cache-Control": "no-store"},
+            )
+            return _attach_owner_cookie(response, request, owner_token)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (WebInputError, EngineError, ValueError) as exc:
@@ -2067,6 +2283,7 @@ def create_app(
         Route("/api/sessions/new", new_session_ep, methods=["POST"]),
         Route("/api/sessions/{sid}", get_session_ep, methods=["GET"]),
         Route("/api/sessions/{sid}", delete_session_ep, methods=["DELETE"]),
+        Route("/api/sessions/{sid}/fork", fork_session_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/undo", undo_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/redo", redo_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/export", export_session_ep, methods=["GET"]),
@@ -2080,9 +2297,7 @@ def create_app(
         Route("/api/sessions/{sid}/presets/manage", manage_preset_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/tree/node-delta", node_delta_ep, methods=["GET"]),
         Route("/api/sessions/{sid}/tree/batch", tree_batch_ep, methods=["POST"]),
-        Route(
-            "/api/sessions/{sid}/tree/allocate", allocate_node_ep, methods=["POST"]
-        ),
+        Route("/api/sessions/{sid}/tree/allocate", allocate_node_ep, methods=["POST"]),
         Route(
             "/api/sessions/{sid}/tree/deallocate",
             deallocate_node_ep,
@@ -2099,14 +2314,14 @@ def create_app(
         ),
         Route("/api/sessions/{sid}/skills/gem", patch_gem_ep, methods=["PATCH"]),
         Route("/api/sessions/{sid}/items/compare", compare_item_ep, methods=["POST"]),
-        Route(
-            "/api/sessions/{sid}/items/equip", equip_item_ep, methods=["POST"]
-        ),
-        Route(
-            "/api/sessions/{sid}/items/unequip", unequip_item_ep, methods=["POST"]
-        ),
+        Route("/api/sessions/{sid}/items/equip", equip_item_ep, methods=["POST"]),
+        Route("/api/sessions/{sid}/items/unequip", unequip_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/flask", set_flask_ep, methods=["POST"]),
-        Route("/api/sessions/{sid}/items/unique/{title}", get_unique_item_ep, methods=["GET"]),
+        Route(
+            "/api/sessions/{sid}/items/unique/{title}",
+            get_unique_item_ep,
+            methods=["GET"],
+        ),
         Route(
             "/api/sessions/{sid}/items/{slot:path}/bases",
             get_slot_bases_ep,
@@ -2130,9 +2345,7 @@ def create_app(
         ),
         Route("/api/sessions/{sid}/diagnose", diagnose_ep, methods=["GET"]),
         Route("/api/sessions/{sid}/sin/ask", sin_ask_ep, methods=["POST"]),
-        Route(
-            "/api/sessions/{sid}/recommend", start_recommend_ep, methods=["POST"]
-        ),
+        Route("/api/sessions/{sid}/recommend", start_recommend_ep, methods=["POST"]),
         Route("/api/games/{game}/catalogue", get_catalogue_ep, methods=["GET"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
         Route("/api/db/{game}/history", get_db_history_ep, methods=["GET"]),
@@ -2175,16 +2388,16 @@ def create_app(
             download_variant_xml_ep,
             methods=["GET"],
         ),
-        Route(
-            "/api/jobs/{job_id}/open-variant", open_variant_ep, methods=["POST"]
-        ),
+        Route("/api/jobs/{job_id}/open-variant", open_variant_ep, methods=["POST"]),
     ]
 
     if dist.is_dir() and (dist / "index.html").is_file():
         assets_dir = dist / "assets"
         if assets_dir.is_dir():
             routes.append(
-                Mount("/assets", app=StaticFiles(directory=str(assets_dir)), name="assets")
+                Mount(
+                    "/assets", app=StaticFiles(directory=str(assets_dir)), name="assets"
+                )
             )
 
         async def spa_index(request: Request) -> Response:
@@ -2192,7 +2405,9 @@ def create_app(
             if path in {"robots.txt", "sitemap.xml", "og-card.png"}:
                 if (asset := dist / path).is_file():
                     if path == "sitemap.xml":
-                        return FileResponse(asset, media_type="application/xml; charset=utf-8")
+                        return FileResponse(
+                            asset, media_type="application/xml; charset=utf-8"
+                        )
                     return FileResponse(asset)
                 return Response(status_code=404)
             if public_mode and (path == "api" or path.startswith(("api/", "assets/"))):
@@ -2215,8 +2430,15 @@ def create_app(
     middleware = [
         Middleware(_SafeGZipMiddleware, minimum_size=1024, compresslevel=5),
         Middleware(
-            AdminApi, directory=data_dir, analytics=analytics, inbox=inbox,
-            sessions=sessions, jobs=jobs, limits=limits, token=token, public=public_mode,
+            AdminApi,
+            directory=data_dir,
+            analytics=analytics,
+            inbox=inbox,
+            sessions=sessions,
+            jobs=jobs,
+            limits=limits,
+            token=token,
+            public=public_mode,
         ),
         Middleware(
             CORSMiddleware,
@@ -2228,7 +2450,8 @@ def create_app(
             ],
             allow_methods=["*"],
             allow_headers=["*"],
-        )
+            expose_headers=["X-PoB-Session-Access"],
+        ),
     ]
 
     if public_mode:

@@ -26,11 +26,15 @@ _BUSY_SECONDS = 30
 _SNAPSHOT_COMPRESSION_LEVEL = 1
 #: 저장해 두는 상태 응답(gzip)의 최대 크기. 이보다 큰 상태는 캐시하지 않고 그때마다 다시 만든다.
 _MAX_STATE_GZIP_BYTES = 2 * 1024 * 1024
-#: 세션 행에 붙는 상태 응답 캐시 열. 편집으로 revision이 오르면 save()가 세 열을 함께 비운다.
+#: 세션 행에 붙는 상태 응답 캐시 열과 소유자 해시 열. 기존 DB는 ALTER TABLE로 보완한다.
 _STATE_CACHE_COLUMNS = (
     ("state_cache_key", "TEXT"),
     ("state_etag", "TEXT"),
     ("state_gzip", "BLOB"),
+)
+_EXTRA_COLUMNS = (
+    ("owner_hash", "TEXT"),
+    *_STATE_CACHE_COLUMNS,
 )
 
 
@@ -85,15 +89,16 @@ class SessionStore:
                     updated_at REAL NOT NULL,
                     access_order INTEGER NOT NULL,
                     snapshot BLOB NOT NULL,
+                    owner_hash TEXT,
                     state_cache_key TEXT,
                     state_etag TEXT,
                     state_gzip BLOB
                 )
                 """
             )
-            # 상태 캐시 열이 생기기 전에 만든 DB에는 열을 덧붙인다. 기존 행은 NULL, 곧 캐시 없음이다.
+            # 상태 캐시/소유자 열이 생기기 전에 만든 DB에는 열을 덧붙인다. 기존 행은 NULL이다.
             columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
-            for column, kind in _STATE_CACHE_COLUMNS:
+            for column, kind in _EXTRA_COLUMNS:
                 if column not in columns:
                     db.execute(f"ALTER TABLE sessions ADD COLUMN {column} {kind}")
             db.execute(
@@ -150,6 +155,12 @@ class SessionStore:
         ):
             raise ValueError("Session timestamps must be finite numbers")
 
+        owner_hash = record.get("ownerHash")
+        if owner_hash is not None and (
+            not isinstance(owner_hash, str) or not owner_hash
+        ):
+            raise ValueError("Session owner hash must be None or a nonempty string")
+
         snapshot = {key: record[key] for key in ("xml", "history")}
         if "treeStamp" in record:
             snapshot["treeStamp"] = record["treeStamp"]
@@ -162,6 +173,7 @@ class SessionStore:
             "summary": _json(record["summary"]),
             "created": record["createdAt"],
             "updated": record["updatedAt"],
+            "owner_hash": owner_hash,
             "snapshot": zlib.compress(
                 _json(snapshot).encode("utf-8"), _SNAPSHOT_COMPRESSION_LEVEL
             ),
@@ -169,12 +181,12 @@ class SessionStore:
 
         with self._write() as db:
             if expected_revision is None:
-                # 새 행의 상태 캐시 열은 NULL(캐시 없음)로 시작한다.
+                # 새 행의 상태 캐시 열은 NULL(캐시 없음)로 시작하고, owner_hash는 생성 시점에만 기록한다.
                 written = db.execute(
                     f"""
-                    INSERT INTO sessions ({_METADATA_COLUMNS}, access_order, snapshot)
+                    INSERT INTO sessions ({_METADATA_COLUMNS}, access_order, snapshot, owner_hash)
                     VALUES (:sid, :revision, :name, :game, :summary, :created, :updated,
-                            {_NEXT_ACCESS}, :snapshot)
+                            {_NEXT_ACCESS}, :snapshot, :owner_hash)
                     ON CONFLICT(session_id) DO NOTHING
                     """,
                     values,
@@ -208,7 +220,9 @@ class SessionStore:
     def _accessed(
         self, sid: str, *, touch: bool, snapshot: bool = False
     ) -> sqlite3.Row | None:
-        columns = f"{_METADATA_COLUMNS}, snapshot" if snapshot else "revision"
+        columns = (
+            f"{_METADATA_COLUMNS}, snapshot, owner_hash" if snapshot else "revision"
+        )
         select = f"SELECT {columns} FROM sessions WHERE session_id = ?"
         with self._read() as db:
             if not touch:
@@ -241,13 +255,26 @@ class SessionStore:
             ).fetchone()
         return _metadata(row) if row is not None else None
 
+    def owner_hash(self, sid: str) -> tuple[bool, str | None]:
+        """XML을 복호화하거나 LRU 순서를 바꾸지 않고 세션 존재 여부와 소유자 해시만 조회한다."""
+        with self._read() as db:
+            row = db.execute(
+                "SELECT owner_hash FROM sessions WHERE session_id = ?", (sid,)
+            ).fetchone()
+        if row is None:
+            return False, None
+        return True, row["owner_hash"]
+
     def get(self, sid: str, *, touch: bool = True) -> dict[str, Any] | None:
         """Restore one full snapshot, optionally refreshing the durable access order."""
         row = self._accessed(sid, touch=touch, snapshot=True)
         if row is None:
             return None
         snapshot = json.loads(zlib.decompress(row["snapshot"]))
-        return {**_metadata(row), **snapshot}
+        result = {**_metadata(row), **snapshot}
+        if row["owner_hash"] is not None:
+            result["ownerHash"] = row["owner_hash"]
+        return result
 
     def get_state_blob(
         self, sid: str, *, revision: int, cache_key: str

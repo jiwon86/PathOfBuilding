@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 import gzip
 from hashlib import file_digest, sha256
+import hmac
 import json
 import logging
 import math
@@ -299,9 +300,16 @@ class WebSession:
     verify_saved_stamp: bool = False
     has_uncommitted_snapshot: bool = False
     closed: bool = False
+    owner_hash: str | None = None
     last_native_xml: tuple[int, int, str] | None = field(
         default=None, init=False, repr=False
     )
+
+    def is_owned_by(self, requester_hash: str | None) -> bool:
+        """세션 소유자 해시와 요청자 쿠키 해시가 일치하는지 상수 시간으로 확인한다."""
+        if not self.owner_hash or not requester_hash:
+            return False
+        return hmac.compare_digest(self.owner_hash, requester_hash)
 
     def checkpoint(self) -> BuildSnapshot:
         with self.lock:
@@ -324,6 +332,7 @@ class _NewBuild(TypedDict):
     other_skills: NotRequired[list[dict[str, Any]] | None]
     bloodline: NotRequired[str | None]
     name: NotRequired[str]
+    owner_hash: NotRequired[str | None]
 
 
 class WebSessionManager:
@@ -366,7 +375,9 @@ class WebSessionManager:
                 raise ValueError(
                     "POB_WARM_STANDBY_PER_GAME must be a nonnegative integer"
                 )
-            self._standby_per_game = min(int(standby_env), max(0, self._max_sessions - 1))
+            self._standby_per_game = min(
+                int(standby_env), max(0, self._max_sessions - 1)
+            )
         self._engine_factory: Callable[[GameId], Engine] = (
             engine_factory
             if engine_factory is not None
@@ -508,9 +519,8 @@ class WebSessionManager:
             return
         dirty = engine.private_dirty_bytes()
         if (
-            (dirty is not None and dirty > self._max_private_bytes)
-            or install != _installed_tree_files(game)
-        ):
+            dirty is not None and dirty > self._max_private_bytes
+        ) or install != _installed_tree_files(game):
             engine.close()
             self._worker_changed()
             return
@@ -532,7 +542,9 @@ class WebSessionManager:
                 and live + standby + self._opening_engines < self._effective_live_cap()
             ):
                 self._standby_engines[game].append(
-                    _StandbyEngine(engine=engine, install=install, pooled_at=time.time())
+                    _StandbyEngine(
+                        engine=engine, install=install, pooled_at=time.time()
+                    )
                 )
                 self._worker_changed()
                 return
@@ -684,9 +696,7 @@ class WebSessionManager:
             summary = _read_summary(eng)
             session.xml, session.summary_cache = xml, summary
             session.has_uncommitted_snapshot = True
-        return self._release_engine(
-            session, reuse=reuse, allow_standby=allow_standby
-        )
+        return self._release_engine(session, reuse=reuse, allow_standby=allow_standby)
 
     def _release_engine(
         self,
@@ -833,7 +843,9 @@ class WebSessionManager:
                 self._worker_changed()
 
     @contextmanager
-    def use_engine(self, session: WebSession, *, wait_for_worker: bool = True) -> Iterator[Engine]:
+    def use_engine(
+        self, session: WebSession, *, wait_for_worker: bool = True
+    ) -> Iterator[Engine]:
         """세션 락을 보유한 채 활성 엔진을 보장하고 반환한다(패시베이션 시 자동 복원)."""
         with self._engine_use_lock(session):
             if session.closed:
@@ -885,27 +897,67 @@ class WebSessionManager:
                     session.updated_at = time.time()
 
     def create_from_xml(
-        self, xml_text: str, *, game: GameId, name: str = "Imported Build"
+        self,
+        xml_text: str,
+        *,
+        game: GameId,
+        name: str = "Imported Build",
+        owner_hash: str | None = None,
     ) -> WebSession:
         """디코딩된 XML로 새 웹 PoB 세션을 열고 즉시 로드한다."""
-        with self._opening_xml(xml_text, game, name) as (session, _):
+        with self._opening_xml(xml_text, game, name, owner_hash=owner_hash) as (
+            session,
+            _,
+        ):
             return session
 
     def create_state_from_xml(
-        self, xml_text: str, *, game: GameId, name: str = "Imported Build"
+        self,
+        xml_text: str,
+        *,
+        game: GameId,
+        name: str = "Imported Build",
+        owner_hash: str | None = None,
     ) -> dict[str, Any]:
-        return self._initial_state(self._opening_xml(xml_text, game, name))
+        return self._initial_state(
+            self._opening_xml(xml_text, game, name, owner_hash=owner_hash)
+        )
+
+    def fork_session_state(
+        self, source: WebSession, *, owner_hash: str | None = None
+    ) -> dict[str, Any]:
+        """원본 세션의 현재 스냅샷 XML로 요청자 소유의 독립 복사본 세션을 생성한다."""
+        build = source.checkpoint()
+        return self.create_state_from_xml(
+            build.xml,
+            game=source.game,
+            name=build.name,
+            owner_hash=owner_hash,
+        )
 
     def _opening_xml(
-        self, xml_text: str, game: GameId, name: str
+        self,
+        xml_text: str,
+        game: GameId,
+        name: str,
+        *,
+        owner_hash: str | None = None,
     ) -> AbstractContextManager[tuple[WebSession, Engine]]:
         return self._creating_session(
-            game, name, lambda engine: engine.load_xml(xml_text, name)
+            game,
+            name,
+            lambda engine: engine.load_xml(xml_text, name),
+            owner_hash=owner_hash,
         )
 
     @contextmanager
     def _creating_session(
-        self, game: GameId, name: str, load: Callable[[Engine], object]
+        self,
+        game: GameId,
+        name: str,
+        load: Callable[[Engine], object],
+        *,
+        owner_hash: str | None = None,
     ) -> Iterator[tuple[WebSession, Engine]]:
         versions_stamp = _game_versions_stamp(game)
         with self._acquire_engine(game) as (engine, install):
@@ -927,6 +979,7 @@ class WebSessionManager:
                 summary_cache=summary,
                 engine_tree_stamp=stamp,
                 engine_install=install,
+                owner_hash=owner_hash,
             )
             # The initial HTTP state uses this same admission before the insert or eviction.
             yield session, engine
@@ -954,8 +1007,10 @@ class WebSessionManager:
         other_skills: list[dict[str, Any]] | None = None,
         bloodline: str | None = None,
         name: str = "New Build",
+        owner_hash: str | None = None,
     ) -> AbstractContextManager[tuple[WebSession, Engine]]:
         """빈 캐릭터 시드로 새 웹 PoB 세션을 생성한다."""
+
         def load(engine: Engine) -> None:
             engine.new_build(name)
             engine.set_class(class_name, ascendancy, bloodline)
@@ -967,7 +1022,7 @@ class WebSessionManager:
             if groups:
                 engine.set_skills(groups)
 
-        return self._creating_session(game, name, load)
+        return self._creating_session(game, name, load, owner_hash=owner_hash)
 
     def _persist(
         self,
@@ -980,19 +1035,22 @@ class WebSessionManager:
     ) -> tuple[str, ...]:
         if self._store is None:
             return ()
+        record: dict[str, Any] = {
+            "sessionId": session.session_id,
+            "game": session.game,
+            "name": build.name,
+            "xml": build.xml,
+            "treeStamp": build.stamp,
+            "summary": summary,
+            "revision": history.revision,
+            "history": history.record(),
+            "createdAt": session.created_at,
+            "updatedAt": updated_at,
+        }
+        if session.owner_hash is not None:
+            record["ownerHash"] = session.owner_hash
         return self._store.save(
-            {
-                "sessionId": session.session_id,
-                "game": session.game,
-                "name": build.name,
-                "xml": build.xml,
-                "treeStamp": build.stamp,
-                "summary": summary,
-                "revision": history.revision,
-                "history": history.record(),
-                "createdAt": session.created_at,
-                "updatedAt": updated_at,
-            },
+            record,
             expected_revision=expected_revision,
         )
 
@@ -1038,7 +1096,8 @@ class WebSessionManager:
                         continue
                     if (
                         store is None
-                        or store.access(session_id, touch=touch) == session.history.revision
+                        or store.access(session_id, touch=touch)
+                        == session.history.revision
                     ):
                         with self._lock:
                             if session_id in self._resident_sessions:
@@ -1060,6 +1119,7 @@ class WebSessionManager:
                 created_at=row["createdAt"],
                 updated_at=row["updatedAt"],
                 verify_saved_stamp=True,
+                owner_hash=row.get("ownerHash"),
                 history=SessionHistory.from_record(row["revision"], row["history"]),
             )
             with self._lock:
@@ -1074,6 +1134,18 @@ class WebSessionManager:
                     self._sessions[session_id] = restored
                     return restored
         raise KeyError(f"세션을 찾을 수 없습니다: {session_id}")
+
+    def get_owner_hash(self, session_id: str) -> tuple[bool, str | None]:
+        """세션 존재 여부와 소유자 해시만 가볍게 조회한다 (엔진 기동·XML 복호화 없음)."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is not None:
+            with session.lock:
+                if not session.closed:
+                    return True, session.owner_hash
+        if self._store is not None:
+            return self._store.owner_hash(session_id)
+        return False, None
 
     def share_metadata(self, session_id: str) -> dict[str, Any] | None:
         """Read the last saved summary without touching session activity or a worker."""
@@ -1526,8 +1598,10 @@ class WebSessionManager:
         if found is None:
             return None
         ver, db_blob = found
-        return ver, stamp, _EncodedBlob(
-            etag=db_blob.etag, raw=db_blob.raw, gzipped=db_blob.gzipped
+        return (
+            ver,
+            stamp,
+            _EncodedBlob(etag=db_blob.etag, raw=db_blob.raw, gzipped=db_blob.gzipped),
         )
 
     def get_static_tree_layout_blob(
@@ -1688,9 +1762,7 @@ class WebSessionManager:
                             layout_blob,
                         )
                 # 예열에 사용한 엔진을 바로 대기 풀에 안착시켜 첫 번째 빌드 생성/임포트 지연을 제거한다.
-                self._recycle_or_close_engine(
-                    game, engine, install, allow_standby=True
-                )
+                self._recycle_or_close_engine(game, engine, install, allow_standby=True)
                 recycled = True
                 return True
             finally:
@@ -1972,7 +2044,10 @@ class WebSessionManager:
                                 with self._lock:
                                     self._state_blob_cache[cache_key] = restored_blob
                                     self._state_blob_cache.move_to_end(cache_key)
-                                    while len(self._state_blob_cache) > _MAX_STATE_BLOB_CACHE:
+                                    while (
+                                        len(self._state_blob_cache)
+                                        > _MAX_STATE_BLOB_CACHE
+                                    ):
                                         self._state_blob_cache.popitem(last=False)
                                 return restored_blob
             state = self.snapshot_state(session)

@@ -26,7 +26,7 @@ _HAS_POE2 = (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file()
 _SESSIONS = "/api/sessions"
 
 
-def _client(tmp_path: Path) -> TestClient:
+def _client(tmp_path: Path, *, cookies: dict[str, str] | None = None) -> TestClient:
     # These cases use real PoB workers. The unrelated artwork catalogue stays local.
     def catalogue(_url: str, _size: int) -> bytes:
         return b'{"Spark":{"name":"Spark","release_state":"released","visual_identity":{"dds_file":"Art/2DItems/Test/Spark.dds"}}}'
@@ -36,7 +36,8 @@ def _client(tmp_path: Path) -> TestClient:
             session_store_dir=tmp_path / "sessions",
             engine_factory=lambda game: Engine(game=game, workers=1),
             item_assets=ItemAssets(tmp_path / "artwork", fetch_bytes=catalogue),
-        )
+        ),
+        cookies=cookies,
     )
 
 
@@ -392,8 +393,9 @@ def test_history_and_native_xml_survive_restart_then_permanent_delete(
         )
         assert earlier["summary"]["name"] == "Original build"
         _history(_request(client, "GET", other_route), 0, 0, 0)
+        owner_cookies = dict(client.cookies)
 
-    with _client(tmp_path) as client:
+    with _client(tmp_path, cookies=owner_cookies) as client:
         previous = _request(client, "GET", route)
         _history(
             previous, 3, 1, 1, previous="config.update", next_action="character.patch"
@@ -497,9 +499,10 @@ def test_persistent_history_survives_identical_tree_file_replacement(
         route = f"{_SESSIONS}/{initial['sessionId']}"
         edited = _request(client, "PATCH", route + "/character", {"level": 31})
         export = _request(client, "GET", route + "/export")
+        owner_cookies = dict(client.cookies)
 
     root = relocated
-    with _client(tmp_path) as client:
+    with _client(tmp_path, cookies=owner_cookies) as client:
         restored = _request(client, "GET", route)
         assert restored["history"] == edited["history"]
         assert restored["summary"]["level"] == 31
@@ -543,6 +546,7 @@ def test_legacy_tree_stamps_migrate_on_history_save_from_original_install(
         _request(client, "PATCH", route + "/character", {"level": 31})
         _request(client, "PATCH", route + "/character", {"level": 32})
         exported = _request(client, "GET", route + "/export")
+        owner_cookies = dict(client.cookies)
 
     # Build the pre-SHA session row and history shapes through the normal store.
     src = original / "src"
@@ -575,7 +579,7 @@ def test_legacy_tree_stamps_migrate_on_history_save_from_original_install(
         assert _request(client, "GET", route + "/export") == exported
 
     root = original
-    with _client(tmp_path) as client:
+    with _client(tmp_path, cookies=owner_cookies) as client:
         assert _request(client, "GET", route)["summary"]["level"] == 32
         unchanged = store.get(sid)
         assert unchanged is not None and unchanged["treeStamp"] == legacy
@@ -586,7 +590,7 @@ def test_legacy_tree_stamps_migrate_on_history_save_from_original_install(
     assert migrated["history"]["future"][0]["treeStamp"] == expected_stamp
 
     root = relocated
-    with _client(tmp_path) as client:
+    with _client(tmp_path, cookies=owner_cookies) as client:
         assert _request(client, "GET", route)["summary"]["level"] == 31
         assert _request(client, "POST", route + "/undo")["summary"]["level"] == 30
         assert _request(client, "POST", route + "/redo")["summary"]["level"] == 31

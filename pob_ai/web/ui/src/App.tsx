@@ -17,7 +17,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { ApiError, api, formatApiError } from "./api";
+import { ApiError, api, formatApiError, isSessionShared, setSessionForkListener } from "./api";
 import { DbLink } from "./db/DbLink";
 import { isDbPath, removeBuildParams } from "./db/route";
 import { BRAND_NAME, BRAND_STAGE } from "./brand";
@@ -198,6 +198,8 @@ const MainApp: React.FC = () => {
   const [copiedExportLink, setCopiedExportLink] = useState(false);
   const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [isSharedSession, setIsSharedSession] = useState(false);
+  const [forkingBuild, setForkingBuild] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [recentErrors, setRecentErrors] = useState<string[]>([]);
   const [presetManagerScope, setPresetManagerScope] = useState<PresetScope | null>(null);
@@ -476,7 +478,7 @@ const MainApp: React.FC = () => {
       const next = currentlyAllocated
         ? await api.deallocateNode(targetSid, node.id)
         : await api.allocateNode(targetSid, node.id, opts);
-      if (activeSessionIdRef.current === targetSid) {
+      if (activeSessionIdRef.current === targetSid || activeSessionIdRef.current === next.sessionId) {
         applyServerState(next);
       }
     } catch (err) {
@@ -495,6 +497,7 @@ const MainApp: React.FC = () => {
     handleTreeNodeToggle,
     flushPendingTreeOps,
     resetTreeSync,
+    adoptForkedSession,
   } = useTreeEditSync({
     state,
     layout: effectiveTreeLayout,
@@ -581,6 +584,7 @@ const MainApp: React.FC = () => {
     setAllocMode(0);
     setEditingName(false);
     setBannerError(null);
+    setIsSharedSession(isSessionShared(next.sessionId));
     setActiveTab(initialTab);
     setAdvisorOpen(autoRecommend);
     if (!isDbPath(window.location.pathname)) syncBrowserUrlForSession(next.sessionId);
@@ -728,6 +732,50 @@ const MainApp: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 공유된 원본 빌드를 처음 수정할 때 백엔드 /fork 응답에 맞춰 UI 세션과 URL을 복사본으로 즉시 전환한다
+  useEffect(() => {
+    setSessionForkListener((sourceSid, forked, applied) => {
+      if (
+        activeSessionIdRef.current !== sourceSid &&
+        activeSessionIdRef.current !== forked.sessionId
+      ) {
+        return;
+      }
+      adoptForkedSession(sourceSid, forked.sessionId);
+      const finalState = applied ?? forked;
+      applyServerState(finalState);
+      setIsSharedSession(false);
+      if (!isDbPath(window.location.pathname)) {
+        syncBrowserUrlForSession(finalState.sessionId);
+      }
+      setRecentBuilds(
+        upsertRecentBuild(
+          {
+            sessionId: finalState.sessionId,
+            game: finalState.game,
+            name: finalState.summary.name,
+            className: finalState.summary.className,
+            ascendancy: finalState.summary.ascendClassName,
+            level: finalState.summary.level,
+            tab: activeTab,
+            updatedAt: Date.now(),
+          },
+          sourceSid,
+        ),
+      );
+      showToast(
+        t(
+          "공유된 빌드를 나만의 복사본으로 복제해 수정했습니다 (원본 보호)",
+          "Copied shared build into your own session (original stays untouched)",
+        ),
+        "ok",
+      );
+    });
+    return () => setSessionForkListener(null);
+    // 최신 state·콜백을 ref/클로저로 참조하며 리스너는 한 번만 등록
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adoptForkedSession]);
+
   // 세션·탭 변경 시 URL(`/b/{sid}`)과 최근 빌드 메타데이터 즉시 동기화
   useEffect(() => {
     if (!state) return;
@@ -809,9 +857,35 @@ const MainApp: React.FC = () => {
     setRecentBuilds(removeRecentBuild(sessionId));
   };
 
+  const handleManualFork = async () => {
+    if (!state || busy || forkingBuild) return;
+    const sourceSid = state.sessionId;
+    setForkingBuild(true);
+    setBannerError(null);
+    try {
+      const forked = await api.forkSession(sourceSid);
+      if (activeSessionIdRef.current !== sourceSid) return;
+      handleLoaded(forked, false, activeTab, undefined, sourceSid);
+      showToast(
+        t(
+          "내 빌드로 복제되었습니다. 이제 자유롭게 수정할 수 있습니다.",
+          "Copied into your own build. You can now edit freely.",
+        ),
+        "ok",
+      );
+    } catch (err) {
+      if (activeSessionIdRef.current === sourceSid) {
+        setBannerError(formatApiError(err, isKo));
+      }
+    } finally {
+      setForkingBuild(false);
+    }
+  };
+
   const handleUndo = async () => {
     if (
       !state ||
+      isSharedSession ||
       busy ||
       historyInFlightRef.current ||
       (!state.history?.canUndo && treeSyncStatus.pendingCount === 0)
@@ -852,7 +926,7 @@ const MainApp: React.FC = () => {
   };
 
   const handleRedo = async () => {
-    if (!state || busy || historyInFlightRef.current || !state.history?.canRedo) return;
+    if (!state || isSharedSession || busy || historyInFlightRef.current || !state.history?.canRedo) return;
     const targetSid = state.sessionId;
     historyInFlightRef.current = true;
     configReqSeqRef.current += 1;
@@ -900,11 +974,11 @@ const MainApp: React.FC = () => {
       const isZ = key === "z" || e.code === "KeyZ";
       const isY = key === "y" || e.code === "KeyY";
       if (isZ && !e.shiftKey) {
-        if (!state.history?.canUndo && treeSyncStatus.pendingCount === 0) return;
+        if (isSharedSession || (!state.history?.canUndo && treeSyncStatus.pendingCount === 0)) return;
         e.preventDefault();
         void undoRef.current();
       } else if ((isY && !e.shiftKey) || (isZ && e.shiftKey)) {
-        if (!state.history?.canRedo) return;
+        if (isSharedSession || !state.history?.canRedo) return;
         e.preventDefault();
         void redoRef.current();
       }
@@ -1008,7 +1082,7 @@ const MainApp: React.FC = () => {
         ...patch,
         ...(thenAllocateNodeId !== undefined ? { allocateNodeId: thenAllocateNodeId } : {}),
       });
-      if (activeSessionIdRef.current === targetSid) {
+      if (activeSessionIdRef.current === targetSid || activeSessionIdRef.current === next.sessionId) {
         applyServerState(next);
       }
     } catch (err) {
@@ -1037,7 +1111,9 @@ const MainApp: React.FC = () => {
       const current = latestStateRef.current;
       if (!current || current.sessionId !== targetSid) return false;
       const next = await request(targetSid, current.history?.revision);
-      if (activeSessionIdRef.current !== targetSid) return false;
+      if (activeSessionIdRef.current !== targetSid && activeSessionIdRef.current !== next.sessionId) {
+        return false;
+      }
       setDiffVariant(null);
       setSinOverlay(null);
       setSinHighlight(null);
@@ -1119,7 +1195,10 @@ const MainApp: React.FC = () => {
       }
       const next = await api.updateConfig(targetSid, payload);
       // 세션 전환이나 후속 스펙/설정 요청 이후 늦게 도착한 응답은 폐기
-      if (activeSessionIdRef.current !== targetSid || configReqSeqRef.current !== reqSeq) {
+      if (
+        (activeSessionIdRef.current !== targetSid && activeSessionIdRef.current !== next.sessionId) ||
+        configReqSeqRef.current !== reqSeq
+      ) {
         return null;
       }
       applyServerState(next);
@@ -1184,6 +1263,7 @@ const MainApp: React.FC = () => {
     setAllocMode(0);
     setAdvisorOpen(false);
     setEditingName(false);
+    setIsSharedSession(false);
     closeMobileSheets();
     setBannerError(null);
     setRecentBuilds(loadRecentBuilds());
@@ -1317,7 +1397,7 @@ const MainApp: React.FC = () => {
       switch (payload.type) {
         case "allocate_node":
           next = await api.allocateNode(targetSid, payload.nodeId);
-          if (activeSessionIdRef.current === targetSid) {
+          if (activeSessionIdRef.current === targetSid || activeSessionIdRef.current === next.sessionId) {
             setSinHighlight({ ids: [payload.nodeId], seq: Date.now() });
           }
           break;
@@ -1349,7 +1429,7 @@ const MainApp: React.FC = () => {
           });
           break;
       }
-      if (activeSessionIdRef.current === targetSid) {
+      if (activeSessionIdRef.current === targetSid || activeSessionIdRef.current === next.sessionId) {
         applyServerState(next);
       }
     } catch (err) {
@@ -1536,8 +1616,10 @@ const MainApp: React.FC = () => {
 
             {(() => {
               const canUndo =
-                (Boolean(state.history?.canUndo) || treeSyncStatus.pendingCount > 0) && !busy;
-              const canRedo = Boolean(state.history?.canRedo) && !busy;
+                !isSharedSession &&
+                (Boolean(state.history?.canUndo) || treeSyncStatus.pendingCount > 0) &&
+                !busy;
+              const canRedo = !isSharedSession && Boolean(state.history?.canRedo) && !busy;
               const undoLabel = formatHistoryAction(state.history?.undoAction, isKo);
               const redoLabel = formatHistoryAction(state.history?.redoAction, isKo);
               return (
@@ -1714,6 +1796,26 @@ const MainApp: React.FC = () => {
         <div className="mobile-preset-strip">
           <PresetControls scope="loadout" placement="strip" presets={state.presets} busy={busy}
             onSelect={handleSelectPreset} onManage={openPresetManager} />
+        </div>
+      )}
+
+      {state && !dbOpen && isSharedSession && (
+        <div className="workspace-shared-strip" role="status">
+          <span>
+            {t(
+              "공유된 빌드를 보고 있습니다. 수정하면 나만의 복사본이 자동으로 생성되며 원본은 변경되지 않습니다.",
+              "Viewing a shared build. Any edit creates your own copy and leaves the original untouched.",
+            )}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-gold"
+            disabled={busy || forkingBuild}
+            onClick={() => void handleManualFork()}
+          >
+            {forkingBuild ? <Loader2 size={12} className="spin" /> : null}
+            <span>{t("내 빌드로 복제", "Fork My Copy")}</span>
+          </button>
         </div>
       )}
 
@@ -2265,8 +2367,8 @@ const MainApp: React.FC = () => {
                   onChangeCharacter={(patch, allocId) =>
                     void handleChangeCharacter(patch, allocId)
                   }
-                  onUndo={() => void handleUndo()}
-                  onRedo={() => void handleRedo()}
+                  onUndo={isSharedSession ? undefined : () => void handleUndo()}
+                  onRedo={isSharedSession ? undefined : () => void handleRedo()}
                   onSelectPreset={handleSelectPreset}
                   onOpenPresetManager={openPresetManager}
                 />
@@ -2435,8 +2537,10 @@ const MainApp: React.FC = () => {
       {/* 모바일 탑바 더보기(⋯) 유틸리티 바텀 시트 */}
       {state && mobileMenuOpen && (() => {
         const canUndo =
-          (Boolean(state.history?.canUndo) || treeSyncStatus.pendingCount > 0) && !busy;
-        const canRedo = Boolean(state.history?.canRedo) && !busy;
+          !isSharedSession &&
+          (Boolean(state.history?.canUndo) || treeSyncStatus.pendingCount > 0) &&
+          !busy;
+        const canRedo = !isSharedSession && Boolean(state.history?.canRedo) && !busy;
         const undoLabel = formatHistoryAction(state.history?.undoAction, isKo);
         const redoLabel = formatHistoryAction(state.history?.redoAction, isKo);
         return (

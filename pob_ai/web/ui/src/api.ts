@@ -101,6 +101,11 @@ export function formatApiError(err: unknown, isKo: boolean): string {
           ? `PoB calculation slots are momentarily busy due to high traffic. Please try again in ~${waitSec}s.`
           : "PoB calculation slots are momentarily busy due to high traffic. Please try again shortly.";
     }
+    if (err.code === "session_read_only" || err.status === 403) {
+      return isKo
+        ? "공유된 원본 빌드는 직접 수정할 수 없습니다. 복사본으로 복제해 편집해 주세요."
+        : "Shared source builds are read-only. Fork a personal copy to edit.";
+    }
     if (err.status === 429) {
       return isKo
         ? waitSec
@@ -143,8 +148,50 @@ export function formatApiError(err: unknown, isKo: boolean): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+export type SessionAccess = "owner" | "shared";
+export type SessionForkListener = (
+  sourceSid: string,
+  forked: BuildState,
+  applied?: BuildState,
+) => void;
+
+const sessionAccessMap = new Map<string, SessionAccess>();
+const forkedSessionMap = new Map<string, string>();
+const forkInFlight = new Map<string, Promise<BuildState>>();
+let sessionForkListener: SessionForkListener | null = null;
+
+export function setSessionForkListener(listener: SessionForkListener | null): void {
+  sessionForkListener = listener;
+}
+
+export function resolveActiveSessionId(sid: string): string {
+  let cur = sid;
+  const seen = new Set<string>();
+  while (forkedSessionMap.has(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    cur = forkedSessionMap.get(cur)!;
+  }
+  return cur;
+}
+
+export function isSessionShared(sid: string): boolean {
+  return sessionAccessMap.get(resolveActiveSessionId(sid)) === "shared";
+}
+
+function recordSessionAccess(res: Response, data: unknown): void {
+  const access = res.headers.get("X-PoB-Session-Access");
+  if (
+    (access === "owner" || access === "shared") &&
+    data &&
+    typeof data === "object" &&
+    typeof (data as { sessionId?: unknown }).sessionId === "string"
+  ) {
+    sessionAccessMap.set((data as { sessionId: string }).sessionId, access);
+  }
+}
+
 export async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, { credentials: "same-origin", ...init });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const headerRetry = Number(res.headers.get("Retry-After") ?? "");
@@ -172,7 +219,61 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
         : undefined,
     );
   }
+  recordSessionAccess(res, data);
   return data as T;
+}
+
+function requestFork(sid: string): Promise<BuildState> {
+  const existing = forkInFlight.get(sid);
+  if (existing) return existing;
+  const pending = requestJson<BuildState>(
+    `/api/sessions/${encodeURIComponent(sid)}/fork`,
+    { method: "POST" },
+  ).then((forked) => {
+    forkedSessionMap.set(sid, forked.sessionId);
+    sessionAccessMap.set(forked.sessionId, "owner");
+    return forked;
+  }).finally(() => {
+    forkInFlight.delete(sid);
+  });
+  forkInFlight.set(sid, pending);
+  return pending;
+}
+
+async function mutateSession<T extends BuildState>(
+  sid: string,
+  run: (effectiveSid: string, forkedBase: BuildState | null) => Promise<T>,
+): Promise<T> {
+  const effectiveSid = resolveActiveSessionId(sid);
+  if (sessionAccessMap.get(effectiveSid) === "shared") {
+    const forked = await requestFork(effectiveSid);
+    try {
+      const result = await run(forked.sessionId, forked);
+      sessionForkListener?.(effectiveSid, forked, result);
+      return result;
+    } catch (err) {
+      sessionForkListener?.(effectiveSid, forked);
+      throw err;
+    }
+  }
+  try {
+    return await run(effectiveSid, null);
+  } catch (err) {
+    // 쿠키 만료 등으로 서버가 뒤늦게 403(session_read_only)을 반환하면 즉시 복제 후 1회 재시도한다
+    if (err instanceof ApiError && err.status === 403 && err.code === "session_read_only") {
+      sessionAccessMap.set(effectiveSid, "shared");
+      const forked = await requestFork(effectiveSid);
+      try {
+        const result = await run(forked.sessionId, forked);
+        sessionForkListener?.(effectiveSid, forked, result);
+        return result;
+      } catch (retryErr) {
+        sessionForkListener?.(effectiveSid, forked);
+        throw retryErr;
+      }
+    }
+    throw err;
+  }
 }
 
 // 공개 게임 데이터만 페이지 수명 동안 재사용한다. 실패는 다음 요청에서 다시 읽을 수 있다.
@@ -267,6 +368,8 @@ export const api = {
       `/api/sessions/${encodeURIComponent(sid)}${opts?.source ? `?source=${encodeURIComponent(opts.source)}` : ""}`,
     ),
 
+  forkSession: (sid: string) => requestFork(resolveActiveSessionId(sid)),
+
   undoSession: (sid: string, expectedRevision?: number) =>
     requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/undo`, {
       method: "POST",
@@ -336,24 +439,37 @@ export const api = {
       allocateNodeId?: number;
     },
   ) =>
-    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/character`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/character`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    ),
 
   selectPreset: (sid: string, body: SelectPresetRequest) =>
-    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/preset`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/preset`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    ),
 
   managePreset: (sid: string, body: ManagePresetRequest) =>
-    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/presets/manage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const nextBody =
+        forkedBase && body.expectedRevision !== undefined
+          ? { ...body, expectedRevision: forkedBase.history?.revision ?? 0 }
+          : body;
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/presets/manage`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(nextBody),
+        },
+      );
     }),
 
   allocateNode: (
@@ -366,24 +482,36 @@ export const api = {
       weaponSet?: 0 | 1 | 2;
     },
   ) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/tree/allocate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nodeId, ...(opts ?? {}) }),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/tree/allocate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nodeId, ...(opts ?? {}) }),
+      }),
+    ),
 
   deallocateNode: (sid: string, nodeId: number) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/tree/deallocate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nodeId }),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/tree/deallocate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nodeId }),
+      }),
+    ),
 
   batchTreeOps: (sid: string, body: TreeBatchRequest) =>
-    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/tree/batch`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const nextBody = forkedBase
+        ? { ...body, expectedRevision: forkedBase.history?.revision ?? 0 }
+        : body;
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/tree/batch`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(nextBody),
+        },
+      );
     }),
 
   treeNodeDelta: (
@@ -406,18 +534,22 @@ export const api = {
     sid: string,
     body: { groups?: unknown[]; mainSocketGroup?: number },
   ) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/skills`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/skills`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    ),
 
   patchSkillGem: (sid: string, body: SkillGemPatch) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/skills/gem`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/skills/gem`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    ),
 
   compatibleSupports: (sid: string, group: number, replaceIndex?: number, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
@@ -491,11 +623,13 @@ export const api = {
       flaskActive?: boolean;
     },
   ) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/items/equip`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/items/equip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    ),
 
   // 인게임 Ctrl+C 아이템 텍스트를 장착하지 않고 비교 (빌드는 바뀌지 않음)
   compareItem: (sid: string, body: ItemCompareRequest) =>
@@ -506,18 +640,22 @@ export const api = {
     }),
 
   unequipItem: (sid: string, slot: string) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/items/unequip`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slot }),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/items/unequip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot }),
+      }),
+    ),
 
   setFlaskActive: (sid: string, slot: string, active: boolean) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/items/flask`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slot, active }),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/items/flask`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot, active }),
+      }),
+    ),
 
   updateConfig: (
     sid: string,
@@ -528,11 +666,13 @@ export const api = {
       preset?: "honest" | "pinnacle" | "mapping" | "boss" | "uber" | "reset_combat" | "reset" | string;
     },
   ) =>
-    requestJson<BuildState>(`/api/sessions/${sid}/config`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    ),
 
   validateCustomMods: (
     sid: string,

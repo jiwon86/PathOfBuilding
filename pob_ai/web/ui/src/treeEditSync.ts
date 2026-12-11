@@ -62,6 +62,8 @@ interface TreeEditSync {
   flushPendingTreeOps: () => Promise<boolean>;
   /** Leaves the current session: its waiting clicks are saved in the background, not shown. */
   resetTreeSync: () => void;
+  /** 공유 세션이 첫 편집 시 복사본으로 전환되면 기존 세션 ID를 새 세션 ID로 인계한다. */
+  adoptForkedSession: (fromSid: string, toSid: string) => void;
 }
 
 interface Click {
@@ -571,6 +573,19 @@ class TreeSyncController {
     this.sessionId = sessionId;
   }
 
+  /** 공유 세션이 자동 복제될 때 진행 중인 배치/대기 클릭을 끊김 없이 새 세션 ID로 이어받는다. */
+  adoptForkedSession(fromSid: string, toSid: string): void {
+    if (this.sessionId !== fromSid) return;
+    this.sessionId = toSid;
+    if (this.flight && this.flight.sessionId === fromSid) {
+      this.flight.sessionId = toSid;
+    }
+    for (const click of this.deferred) {
+      if (click.sessionId === fromSid) click.sessionId = toSid;
+    }
+    this.host.changed();
+  }
+
   reset(): void {
     this.detach();
   }
@@ -757,6 +772,17 @@ export function useTreeEditSync(params: TreeEditSyncParams): TreeEditSync {
   );
   const flushPendingTreeOps = useCallback(() => controller.flush(), [controller]);
   const resetTreeSync = useCallback(() => controller.reset(), [controller]);
+  const adoptForkedSession = useCallback(
+    (fromSid: string, toSid: string) => controller.adoptForkedSession(fromSid, toSid),
+    [controller],
+  );
 
-  return { effectiveState, syncStatus, handleTreeNodeToggle, flushPendingTreeOps, resetTreeSync };
+  return {
+    effectiveState,
+    syncStatus,
+    handleTreeNodeToggle,
+    flushPendingTreeOps,
+    resetTreeSync,
+    adoptForkedSession,
+  };
 }

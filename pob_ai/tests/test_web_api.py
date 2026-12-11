@@ -19,7 +19,12 @@ import pytest
 from starlette.testclient import TestClient
 from starlette.types import Message, Scope
 
-from pob_ai.engine import Engine, default_poe2_repo_root, default_repo_root, worker_status
+from pob_ai.engine import (
+    Engine,
+    default_poe2_repo_root,
+    default_repo_root,
+    worker_status,
+)
 from pob_ai.games import GameId
 from pob_ai.validate import honest_combat_config
 from pob_ai.web import create_app
@@ -71,7 +76,10 @@ def test_catalogue_reloads_character_choices_after_an_installed_tree_update(
         sessions.close_all()
 
 
-def test_game_keyword_dictionary_http_contract(tmp_path: Path) -> None:
+def test_game_keyword_dictionary_http_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(tmp_path))
     calls: list[str] = []
 
     def get_json(url: str) -> Any:
@@ -722,7 +730,8 @@ def test_new_session_process_capacity_timeout_keeps_the_last_saved_build(
         original = client.post("/api/sessions/new", json={"level": 11})
         assert original.status_code == 201
         sid = original.json()["sessionId"]
-    with TestClient(app()) as client:
+        owner_cookies = dict(client.cookies)
+    with TestClient(app(), cookies=owner_cookies) as client:
         with ExitStack() as external:
             for _ in range(limit - baseline):
                 external.enter_context(Engine(game="poe1", workers=1))

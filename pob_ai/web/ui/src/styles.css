@@ -2595,6 +2595,20 @@ table.cmp-table th {
   flex-shrink: 0;
 }
 
+.workspace-shared-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: #e6d3a7;
+  background: linear-gradient(90deg, rgba(28, 24, 16, 0.96), rgba(20, 26, 36, 0.96));
+  border-bottom: 1px solid rgba(200, 155, 60, 0.35);
+  flex-shrink: 0;
+}
+
 .workspace-error-close {
   background: none;
   border: none;
