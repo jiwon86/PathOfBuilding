@@ -669,17 +669,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     [dormantWeaponSetEntries],
   );
 
-  // 다재다능한 대가 해제로 무기 세트 III가 완전히 사라지면 브러시 모드를 공용으로 복귀한다.
+  // 다재다능한 대가 해제로 무기 세트 III가 비활성화되면 브러시 모드를 즉시 공용으로 복귀한다.
   useEffect(() => {
-    if (
-      allocMode === 3 &&
-      effectiveWeaponSetCount < 3 &&
-      (treePoints?.weaponSet3Used ?? 0) === 0 &&
-      dormantWeaponSetEntries.length === 0
-    ) {
+    if (allocMode === 3 && effectiveWeaponSetCount < 3) {
       setAllocMode(0);
     }
-  }, [allocMode, effectiveWeaponSetCount, treePoints?.weaponSet3Used, dormantWeaponSetEntries.length]);
+  }, [allocMode, effectiveWeaponSetCount]);
 
   const getNodeWeaponSet = (nodeId: number): WeaponSetAllocMode => {
     const ws = weaponSets?.[String(nodeId)];
@@ -3332,8 +3327,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                 const ws2 = treePoints?.weaponSet2Used ?? 0;
                 const ws3 = treePoints?.weaponSet3Used ?? 0;
                 const wsMax = treePoints?.weaponSetAvailable ?? 24;
-                const showWs3 =
-                  effectiveWeaponSetCount === 3 || ws3 > 0 || dormantWeaponSetEntries.length > 0;
+                // 다재다능한 대가가 활성화된 경우에만 무기 세트 III 슬롯을 표시한다.
+                const showWs3 = effectiveWeaponSetCount === 3;
                 const normalUsed =
                   treePoints?.normalUsed ??
                   Math.max(0, (treePoints?.used ?? 0) - Math.max(ws1, ws2, ws3));
@@ -3382,20 +3377,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                       {showWs3 && (
                         <button
                           type="button"
-                          disabled={effectiveWeaponSetCount < 3}
                           className={`ws-btn ws-3 ${allocMode === 3 ? "active" : ""} ${ws3 > wsMax ? "is-over" : ""}`}
                           onClick={() => setAllocMode(3)}
-                          title={
-                            effectiveWeaponSetCount < 3
-                              ? t(
-                                  "다재다능한 대가 노드가 해제되어 무기 세트 III가 잠겨 있습니다.",
-                                  "Weapon Set III is locked until Manifold Master is allocated.",
-                                )
-                              : t(
-                                  "무기 세트 III(파랑) 패시브 할당 및 세트 III 스탯 즉시 적용",
-                                  "Allocate Weapon Set III (blue) passives & activate Set III stats",
-                                )
-                          }
+                          title={t(
+                            "무기 세트 III(파랑) 패시브 할당 및 세트 III 스탯 즉시 적용",
+                            "Allocate Weapon Set III (blue) passives & activate Set III stats",
+                          )}
                         >
                           <span className="ws-dot ws-3" />
                           {t("무기 III", "Set III")} ({ws3}/{wsMax})

@@ -2257,8 +2257,8 @@ const MainApp: React.FC = () => {
                         state.tree.points.weaponSetCount === 3
                           ? 3
                           : 2;
-                      const dormantCount = Object.keys(state.tree.dormantWeaponSets ?? {}).length;
-                      const showWs3 = wsCount === 3 || ws3 > 0 || dormantCount > 0;
+                      // 다재다능한 대가가 활성화된 경우에만 사이드바 무기 세트 III를 표시한다.
+                      const showWs3 = wsCount === 3;
                       const wsMax = state.tree.points.weaponSetAvailable ?? 24;
                       const maxWsUsed = wsCount === 3 ? Math.max(ws1, ws2, ws3) : Math.max(ws1, ws2);
                       const normalUsed =
@@ -2328,23 +2328,16 @@ const MainApp: React.FC = () => {
                             {showWs3 && (
                               <button
                                 type="button"
-                                disabled={busy || wsCount < 3}
+                                disabled={busy}
                                 className={`sidebar-ws-pill ws-3 ${activeWs === 3 ? "is-active" : ""} ${ws3 > wsMax ? "is-over" : ""}`}
                                 onClick={() => {
                                   handleChangeAllocMode(3);
                                   selectWorkspaceTab("tree");
                                 }}
-                                title={
-                                  wsCount < 3
-                                    ? t(
-                                        "다재다능한 대가 노드가 해제되어 무기 세트 III가 잠겨 있습니다.",
-                                        "Weapon Set III is locked until Manifold Master is allocated.",
-                                      )
-                                    : t(
-                                        "클릭 시 무기 세트 III 활성화 및 파란색 패시브 할당 모드로 전환",
-                                        "Activate Weapon Set III & switch tree to Weapon Set III mode",
-                                      )
-                                }
+                                title={t(
+                                  "클릭 시 무기 세트 III 활성화 및 파란색 패시브 할당 모드로 전환",
+                                  "Activate Weapon Set III & switch tree to Weapon Set III mode",
+                                )}
                               >
                                 <span>{t("무기 III", "Set III")}</span>
                                 <strong>

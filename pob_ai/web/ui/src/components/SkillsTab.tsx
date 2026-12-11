@@ -981,8 +981,8 @@ export const SkillsTab: React.FC<Props> = ({
                             state.tree.points.weaponSetCount === 3
                               ? 3
                               : 2;
-                          const visibleSets: WeaponSetNumber[] =
-                            wsCount === 3 || wsInfo.configured.includes(3) ? [1, 2, 3] : [1, 2];
+                          // 다재다능한 대가가 활성화된 경우에만 스킬 무기 세트 III 버튼을 표시한다.
+                          const visibleSets: WeaponSetNumber[] = wsCount === 3 ? [1, 2, 3] : [1, 2];
                           // 잠긴 세트 III가 남아 있을 때 엔진 검증(열린 세트만 허용)에 맞게 기준 목록을 정리
                           const unlockedConfigured = wsInfo.configured.filter((s) => s <= wsCount);
                           const toggleSet = (target: WeaponSetNumber, ev: React.MouseEvent) => {

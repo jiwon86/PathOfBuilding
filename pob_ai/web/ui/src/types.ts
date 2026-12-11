@@ -291,6 +291,9 @@ export interface SlotEntry {
   active: boolean;
   allocated?: boolean;
   nodeId?: number;
+  parent?: string;
+  weaponSet?: WeaponSetNumber;
+  available?: boolean;
   flaskActive?: boolean;
   flaskApplied?: boolean;
   minUptime?: number;

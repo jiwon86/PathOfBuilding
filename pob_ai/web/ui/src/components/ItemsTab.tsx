@@ -256,6 +256,14 @@ export const ItemsTab: React.FC<Props> = ({
 
   const rawActiveWs = state.summary.activeWeaponSet ?? state.tree.activeWeaponSet ?? 1;
   const activeWs: WeaponSetNumber = rawActiveWs === 3 ? 3 : rawActiveWs === 2 ? 2 : 1;
+  // 다재다능한 대가(#50042)가 실제로 활성화된 경우에만 무기 세트 III 슬롯·전환을 노출한다.
+  const weaponSetCount: 2 | 3 =
+    state.summary.weaponSetCount === 3 ||
+    state.tree.weaponSetCount === 3 ||
+    state.tree.points.weaponSetCount === 3
+      ? 3
+      : 2;
+  const showSet3 = state.game === "poe2" && weaponSetCount === 3;
   const [viewingWs, setViewingWs] = useState<WeaponSetNumber>(activeWs);
   const [selectedSlot, setSelectedSlot] = useState<string>(() => initialSlot || "Body Armour");
   const [equipTab, setEquipTab] = useState<"unique" | "base" | "paste">("unique");
@@ -297,6 +305,20 @@ export const ItemsTab: React.FC<Props> = ({
     setComparePaste({ text, seq: comparePasteSeq.current });
   };
   useItemTextPaste(openItemCompare, visible);
+
+  // 다재다능한 대가 해제로 무기 세트 III가 비활성화되면 세트 III 보기·선택 슬롯을 활성 세트로 즉시 되돌린다.
+  useEffect(() => {
+    if (showSet3) return;
+    const fallbackWs: 1 | 2 = activeWs === 2 ? 2 : 1;
+    if (viewingWs === 3) {
+      setViewingWs(fallbackWs);
+    }
+    if (selectedSlot === "Weapon 1 Set 3") {
+      setSelectedSlot(MAIN_HAND_SLOTS[fallbackWs]);
+    } else if (selectedSlot === "Weapon 2 Set 3") {
+      setSelectedSlot(OFF_HAND_SLOTS[fallbackWs]);
+    }
+  }, [showSet3, viewingWs, activeWs, selectedSlot]);
 
   // 패시브 트리 주얼 소켓에서 "장비 탭에서 편집"으로 진입 시 해당 슬롯 자동 선택
   useEffect(() => {
@@ -515,10 +537,20 @@ export const ItemsTab: React.FC<Props> = ({
   );
   const jewelSlots = useMemo(
     () =>
-      state.slots.filter(
-        (s) => (s.kind === "jewel" || s.kind === "abyssal") && (s.active || Boolean(s.item)),
-      ),
-    [state.slots],
+      state.slots.filter((s) => {
+        if (s.kind !== "jewel" && s.kind !== "abyssal") return false;
+        if (
+          !showSet3 &&
+          (s.weaponSet === 3 ||
+            s.parent === "Weapon 1 Set 3" ||
+            s.parent === "Weapon 2 Set 3" ||
+            s.name.includes("Set 3"))
+        ) {
+          return false;
+        }
+        return s.active || Boolean(s.item);
+      }),
+    [state.slots, showSet3],
   );
 
   const currentSlotEntry = slotMap.get(selectedSlot);
@@ -922,17 +954,8 @@ export const ItemsTab: React.FC<Props> = ({
     });
   };
 
-  const weaponSetCount: 2 | 3 =
-    state.summary.weaponSetCount === 3 ||
-    state.tree.weaponSetCount === 3 ||
-    state.tree.points.weaponSetCount === 3
-      ? 3
-      : 2;
-  const hasSet3Item = Boolean(
-    slotMap.get("Weapon 1 Set 3")?.item || slotMap.get("Weapon 2 Set 3")?.item,
-  );
-  const showSet3 = state.game === "poe2" && (weaponSetCount === 3 || hasSet3Item);
-  const effectiveViewingWs: WeaponSetNumber = viewingWs === 3 && !showSet3 ? activeWs : viewingWs;
+  const effectiveViewingWs: WeaponSetNumber =
+    viewingWs === 3 && !showSet3 ? (activeWs === 2 ? 2 : 1) : viewingWs;
 
   const handleSelectWeaponSet = (ws: WeaponSetNumber) => {
     setViewingWs(ws);
@@ -1119,18 +1142,10 @@ export const ItemsTab: React.FC<Props> = ({
                   disabled={busy}
                   className={`ws-btn ws-3 ${effectiveViewingWs === 3 ? "active" : ""}`}
                   onClick={() => handleSelectWeaponSet(3)}
-                  title={
-                    weaponSetCount < 3
-                      ? t(
-                          "다재다능한 대가 노드가 해제되어 잠긴 무기 세트 III 장비를 확인·해제할 수 있습니다.",
-                          "Manifold Master is unallocated — inspect or unequip dormant Weapon Set III gear.",
-                        )
-                      : t("무기 세트 III로 전환", "Switch to Weapon Set III")
-                  }
+                  title={t("무기 세트 III로 전환", "Switch to Weapon Set III")}
                 >
                   <span className="ws-dot ws-3" />
                   {t("무기 세트 III", "Set III")}
-                  {weaponSetCount < 3 ? ` (${t("잠김", "Locked")})` : ""}
                 </button>
               )}
             </div>
