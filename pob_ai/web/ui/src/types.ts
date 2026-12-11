@@ -262,8 +262,10 @@ export interface ItemCompareStats {
 export interface ItemCompareResponse {
   slot: string;
   candidateSlots: string[];
-  item: { name: string; base: string; rarity: string; rawText: string; mods?: string[] };
-  currentItem: { name: string; base: string; rarity: string } | null;
+  /** 붙여넣은 아이템: 장비 탭과 같은 ItemSummary에 비교한 원문(rawText)과 옵션 줄(mods)을 더한 것 */
+  item: ItemSummary & { rawText: string; mods?: string[] };
+  /** 그 슬롯에 지금 장착된 아이템 (비어 있으면 null) */
+  currentItem: ItemSummary | null;
   before: ItemCompareStats;
   after: ItemCompareStats;
   delta: ItemCompareStats & { dpsPct: number | null; ehpPct: number | null };

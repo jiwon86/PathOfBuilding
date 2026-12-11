@@ -91,11 +91,15 @@ def _read_summary(engine: Engine) -> dict[str, Any]:
     return _cached_summary(engine.summary(), engine.evaluate(_SHARE_STATS)["stats"])
 
 
-def _item_identity(item: dict[str, Any]) -> dict[str, str]:
+def _comparison_item(item: dict[str, Any], raw: str) -> dict[str, Any]:
+    """Keep the original comparison keys alongside the equipment tooltip fields."""
     return {
+        **item,
         "name": item.get("title") or item["name"],
         "base": item["baseName"],
-        "rarity": item["rarity"],
+        "rawText": raw,
+        "mods": [*item["implicits"], *item["explicits"]],
+        "imageUrl": item["iconUrl"],
     }
 
 
@@ -120,30 +124,19 @@ def _item_delta(
     return delta
 
 
-def _needs_equipped_item(
-    slots: list[dict[str, Any]],
-    slot: str,
-    item: dict[str, Any],
-    current: dict[str, Any] | None,
-) -> bool:
+def _needs_equipped_item(preview: dict[str, Any]) -> bool:
     # A stat override cannot report emptied dependent slots or rebuild granted skills.
-    return any(
-        row.get("item")
-        and (
-            row.get("parent") == slot
-            or row.get("slotMeta", {}).get("mainHandSlot") == slot
-        )
-        for row in slots
-    ) or any(
+    return preview["hasDependentItems"] or any(
         entry
         and (
             entry.get("grantedSkills")
             or entry.get("changesPassiveTree")
+            or entry.get("physicalJewel")
             or entry.get("grantedNodeIds")
             or entry.get("anoints")
             or entry.get("flaskApplicationRules")
         )
-        for entry in (item, current)
+        for entry in (preview["item"], preview["currentItem"])
     )
 
 
@@ -1081,38 +1074,17 @@ class WebSessionManager:
         self, session: WebSession, raw: str, slot: str | None = None
     ) -> dict[str, Any]:
         """Measure an item on one build revision without equipping it on the live session."""
-        spec = {"raw": raw}
         stats = tuple(_ITEM_STATS.values())
         with self.use_engine(session) as engine:
-            parsed = engine.item_modifiers(spec)
+            parsed = engine.preview_item(raw, slot)
+            selected = parsed["slot"]
             item = parsed["item"]
-            if item["unsupportedLines"]:
-                raise EngineCommandError(
-                    "unsupported_modifier",
-                    "PoB가 계산할 수 없는 아이템 옵션이 있습니다",
-                    {"unsupportedLines": item["unsupportedLines"]},
-                )
-            slots = engine.item_slots()
-            choices = {
-                row["name"]: row.get("item")
-                for row in slots
-                if row["active"]
-                and engine.item_candidates(row["name"], [spec])[0]["fits"]
-            }
-            if not choices or (slot is not None and slot not in choices):
-                raise EngineCommandError(
-                    "invalid_slot",
-                    "이 아이템을 장착할 수 있는 활성 슬롯을 선택하세요",
-                    {"candidateSlots": list(choices)},
-                )
-            selected = slot if slot is not None else next(iter(choices))
-            current = choices[selected]
-            mods = [line["line"] for line in parsed["lines"]]
+            current = parsed["currentItem"]
             comparison = None
-            if not _needs_equipped_item(slots, selected, item, current):
+            if not _needs_equipped_item(parsed):
                 try:
                     comparison = engine.what_if(
-                        [{"item": {"slot": selected, **spec}}], stats=stats
+                        [{"item": {"slot": selected, "raw": raw}}], stats=stats
                     )
                 except EngineCommandError as exc:
                     if exc.code != "unsupported_what_if":
@@ -1134,18 +1106,25 @@ class WebSessionManager:
                 if _tree_data_stamp(session.game, loaded["treeVersion"]) != stamp:
                     raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
                 changed = preview.equip(selected, raw=raw)
+                item = changed["item"]
+                item.pop("id", None)  # The temporary worker's ID is not a live item.
                 displaced = changed["displaced"]
                 after = _item_stats(preview.evaluate(stats)["stats"])
-        return {
-            "slot": selected,
-            "candidateSlots": list(choices),
-            "item": {**_item_identity(item), "rawText": raw, "mods": mods},
-            "currentItem": _item_identity(current) if current else None,
-            "before": before,
-            "after": after,
-            "delta": _item_delta(before, after),
-            "displaced": displaced,
-        }
+        self.add_item_icons(session.game, (item, current) if current else (item,))
+        return _clean_json(
+            {
+                "slot": selected,
+                "candidateSlots": parsed["candidateSlots"],
+                "item": _comparison_item(item, raw),
+                "currentItem": _comparison_item(current, current["raw"])
+                if current
+                else None,
+                "before": before,
+                "after": after,
+                "delta": _item_delta(before, after),
+                "displaced": displaced,
+            }
+        )
 
     def slot_detail(self, session: WebSession, slot: str) -> dict[str, Any]:
         """Read the equipped item and its socketable choices from one build state."""

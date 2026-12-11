@@ -26,13 +26,14 @@ _RING = "Art/2DItems/Rings/Basetypes/IronRing"
 
 
 @pytest.fixture
-def client(tmp_path: Path) -> Iterator[TestClient]:
+def artwork(tmp_path: Path) -> ItemAssets:
     def fetch(url: str, _limit: int) -> bytes:
         if url.endswith("/base_items.min.json"):
             images = {
                 "Iron Rune": _IRON,
                 _CORE_NAME: _CORE,
                 "Rusted Cuirass": _CUIRASS,
+                "Iron Ring": _RING,
                 "Two-Stone Ring": _RING,
             }
         elif url.endswith("/uniques.min.json"):
@@ -46,9 +47,12 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
             }
         ).encode()
 
-    with TestClient(
-        create_app(item_assets=ItemAssets(tmp_path, fetch_bytes=fetch))
-    ) as api:
+    return ItemAssets(tmp_path, fetch_bytes=fetch)
+
+
+@pytest.fixture
+def client(artwork: ItemAssets) -> Iterator[TestClient]:
+    with TestClient(create_app(item_assets=artwork)) as api:
         yield api
 
 
@@ -67,9 +71,11 @@ def test_pasted_item_comparison_matches_equipping_and_preserves_the_build(
         },
     ).json()
     xml = client.get(route + "/export").json()["xml"]
+    vendor_mod = "Item sells for much more to vendors"
     raw = (
         "Item Class: Rings\r\nRarity: Rare\r\nNew Band\r\nIron Ring\r\n--------\r\n"
-        "Item Level: 80\r\n--------\r\n+50 to maximum Life\r\n+30% to Fire Resistance\r\n"
+        f"Item Level: 80\r\n--------\r\n{vendor_mod} (implicit)\r\n--------\r\n"
+        "+50 to maximum Life\r\n+30% to Fire Resistance\r\n"
     )
     response = client.post(compare, json={"itemText": raw})
     assert response.status_code == 200, response.text
@@ -78,18 +84,27 @@ def test_pasted_item_comparison_matches_equipping_and_preserves_the_build(
         "Ring 1",
         "Ring 2",
     ]
-    assert result["item"] == {
-        "name": "New Band",
-        "base": "Iron Ring",
-        "rarity": "RARE",
-        "rawText": raw,
-        "mods": ["+50 to maximum Life", "+30% to Fire Resistance"],
-    }
-    assert result["currentItem"] == {
-        "name": "Old Band",
-        "base": "Iron Ring",
-        "rarity": "RARE",
-    }
+    pasted, current = result["item"], result["currentItem"]
+    for item, title in ((pasted, "New Band"), (current, "Old Band")):
+        assert item["name"] == item["title"] == title
+        assert item["base"] == item["baseName"] == "Iron Ring"
+        assert item["rarity"] == "RARE" and item["type"] == "Ring"
+        assert (
+            item["imageUrl"]
+            == item["iconUrl"]
+            == f"/api/item-assets/{game}/image/{_RING}.webp"
+        )
+        assert item["mods"] == item["implicits"] + item["explicits"]
+    assert pasted["rawText"] == raw and pasted["itemLevel"] == 80
+    assert pasted["implicits"] == pasted["unsupportedLines"] == [vendor_mod]
+    assert pasted["explicits"] == ["+50 to maximum Life", "+30% to Fire Resistance"]
+    assert current["mods"] == ["+10 to maximum Life"]
+    assert (
+        current["rawText"]
+        == client.get(route + "/items/Ring 1").json()["slot"]["item"]["raw"]
+    )
+    old = next(row["item"] for row in original["slots"] if row["name"] == "Ring 1")
+    assert {key: current[key] for key in old} == {**old, "name": "Old Band"}
     assert result["displaced"] == [] and result["delta"]["fireRes"] == 30
     second = client.post(compare, json={"itemText": raw, "slot": "Ring 2"}).json()
     assert second["slot"] == "Ring 2" and second["currentItem"] is None
@@ -99,15 +114,13 @@ def test_pasted_item_comparison_matches_equipping_and_preserves_the_build(
         {"itemText": 5},
         {"itemText": " "},
         {"itemText": "not an item"},
+        {"itemText": "Rarity: Rare\nNew Band\nNonexistent Base"},
         {"itemText": raw, "slot": None},
-        {"itemText": raw, "slot": "Gloves"},
     ):
         assert client.post(compare, json=invalid).status_code == 400
-    unsupported = client.post(
-        compare, json={"itemText": raw + "Grants the power of friendship\r\n"}
-    )
-    assert unsupported.status_code == 400
-    assert unsupported.json()["code"] == "unsupported_modifier"
+    mismatch = client.post(compare, json={"itemText": raw, "slot": "Gloves"})
+    assert mismatch.status_code == 400 and mismatch.json()["code"] == "invalid_slot"
+    assert mismatch.json()["details"]["candidateSlots"] == result["candidateSlots"]
     unchanged = client.get(route).json()
     assert (
         unchanged["slots"] == original["slots"]
@@ -119,6 +132,12 @@ def test_pasted_item_comparison_matches_equipping_and_preserves_the_build(
         route + "/items/equip",
         json={"slot": result["slot"], "raw": result["item"]["rawText"]},
     ).json()
+    new = next(row["item"] for row in equipped["slots"] if row["name"] == "Ring 1")
+    # The comparison keeps its short display name. Only equipped items have a live ID.
+    assert "id" not in pasted
+    for key, value in new.items():
+        if key not in {"name", "id"}:
+            assert pasted[key] == value
     for key, stat in (
         ("dps", "CombinedDPS"),
         ("ehp", "TotalEHP"),
@@ -139,8 +158,31 @@ def test_pasted_item_comparison_matches_equipping_and_preserves_the_build(
             )
 
 
-def test_comparison_reports_displacement_without_touching_the_native_revision() -> None:
-    sessions = WebSessionManager()
+def test_pasted_armour_includes_native_socket_groups_and_properties(
+    client: TestClient,
+) -> None:
+    session = client.post("/api/sessions/new", json={"game": "poe1", "level": 62})
+    items = f"/api/sessions/{session.json()['sessionId']}/items"
+    raw = (
+        "Item Class: Body Armours\r\nRarity: Rare\r\nDoom Shroud\r\nPlate Vest\r\n--------\r\n"
+        "Quality: +20% (augmented)\r\nArmour: 30 (augmented)\r\n--------\r\n"
+        "Requirements:\r\nLevel: 10\r\nStr: 12\r\n--------\r\nSockets: R-G-B\r\n--------\r\n"
+        "Item Level: 80\r\n--------\r\n+50 to maximum Life\r\n"
+        "+30% to Fire Resistance (crafted)\r\n--------\r\nCorrupted\r\n"
+    )
+    response = client.post(items + "/compare", json={"itemText": raw})
+    assert response.status_code == 200, response.text
+    pasted = response.json()["item"]
+    assert pasted["properties"]["armour"] == 30 and pasted["quality"] == 20
+    assert pasted["requirements"]["str"] == 12 and pasted["corrupted"]
+    assert pasted["sockets"] == [{"color": color, "group": 0} for color in "RGB"]
+    assert pasted["imageUrl"] is None and pasted["iconUrl"] is None
+
+
+def test_comparison_reports_displacement_without_touching_the_native_revision(
+    artwork: ItemAssets,
+) -> None:
+    sessions = WebSessionManager(item_assets=artwork)
     try:
         session = sessions.create_new(
             game="poe1",
@@ -154,6 +196,7 @@ def test_comparison_reports_displacement_without_touching_the_native_revision() 
             before = engine.save_xml(), engine.revision, session.history
         result = sessions.compare_item(session, "Rarity: NORMAL\nFishing Rod")
         assert result["displaced"] == ["Weapon 2"]
+        assert "id" not in result["item"] and "properties" in result["item"]
         assert result["before"]["dps"] == 0 and result["delta"]["dpsPct"] is None
         assert session.engine is engine
         assert (engine.save_xml(), engine.revision, session.history) == before
@@ -191,10 +234,17 @@ def test_socketable_icons_match_socket_positions_in_state_and_detail(
     detail = client.get(items + "/Body Armour").json()
     prefix = "/api/item-assets/poe2/image/"
     expected = [prefix + _IRON + ".webp", None, None, prefix + _CORE + ".webp"]
-    for item in (state_item, detail["slot"]["item"]):
+    equipped = detail["slot"]["item"]
+    comparison = client.post(items + "/compare", json={"itemText": equipped["raw"]})
+    assert comparison.status_code == 200, comparison.text
+    result = comparison.json()
+    for item in (state_item, equipped, result["item"], result["currentItem"]):
         assert item["runes"] == names
         assert item["runeSockets"] == len(names)
         assert item["runeIcons"] == expected
+        assert item["runeModifiers"] == state_item["runeModifiers"]
+        assert item["properties"] == state_item["properties"]
+        assert item["iconUrl"] == cuirass["iconUrl"]
     choices = {row["name"]: row for row in detail["availableRunes"]["runes"]}
     assert choices["Iron Rune"]["iconUrl"] == expected[0]
     assert choices[_CORE_NAME]["iconUrl"] == expected[-1]

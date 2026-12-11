@@ -2116,6 +2116,7 @@ export const ItemsTab: React.FC<Props> = ({
           busy={busy}
           pasted={comparePaste}
           slotLabel={slotLabel}
+          playerContext={playerContext}
           onEquipped={onRefreshState}
           onClose={() => setComparePaste(null)}
         />

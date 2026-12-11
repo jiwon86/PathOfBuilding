@@ -153,9 +153,7 @@ local function describeSlot(slot, flaskStates, grants)
 	return entry
 end
 
---- All item slots with what they hold.
-commands["items.slots"] = function()
-	local itemsTab = support.requireBuild().itemsTab
+local function describeSlots(itemsTab)
 	local slots = support.array()
 	local env = build.calcsTab.mainEnv
 	local flaskStates = flasks.slots(env)
@@ -163,7 +161,12 @@ commands["items.slots"] = function()
 	for _, slot in ipairs(itemsTab.orderedSlots) do
 		slots[#slots + 1] = describeSlot(slot, flaskStates, grants)
 	end
-	return support.object({ slots = slots })
+	return slots
+end
+
+--- All item slots with what they hold.
+commands["items.slots"] = function()
+	return support.object({ slots = describeSlots(support.requireBuild().itemsTab) })
 end
 
 --- The item in a slot, with its full text.
@@ -176,6 +179,39 @@ commands["items.get"] = function(params)
 		itemspec.addEditDetails(item, entry.item)
 	end
 	return support.object(entry)
+end
+
+--- Follow ItemsTab:IsItemValidForSlot and the equipped tooltip's slot number without adding the item.
+commands["items.preview"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local item = itemspec.createForEquip({ raw = support.required(params, "raw", "string") })
+	local requested = support.optional(params, "slot", "string")
+	local slots = describeSlots(itemsTab)
+	local candidates, selected = support.array(), nil
+	for _, entry in ipairs(slots) do
+		if entry.active and itemsTab:IsItemValidForSlot(item, entry.name) then
+			candidates[#candidates + 1] = entry.name
+			if not selected and (not requested or requested == entry.name) then selected = entry end
+		end
+	end
+	if not selected then
+		support.fail("invalid_slot", "Choose an active slot that accepts this item", { candidateSlots = candidates })
+	end
+	local slot = itemsTab.slots[selected.name]
+	if selected.item then
+		selected.item.raw = itemspec.raw(itemsTab.items[slot.selItemId])
+	end
+	local hasDependents = false
+	for _, entry in ipairs(slots) do
+		if entry.item and (entry.parent == selected.name or (entry.slotMeta and entry.slotMeta.mainHandSlot == selected.name)) then
+			hasDependents = true
+			break
+		end
+	end
+	return support.object({
+		slot = selected.name, candidateSlots = candidates, hasDependentItems = hasDependents,
+		item = itemspec.describe(item, slot.slotNum or 1), currentItem = selected.item or support.null,
+	})
 end
 
 --- Include passives granted or refunded by the change and other slots that lost their old item.

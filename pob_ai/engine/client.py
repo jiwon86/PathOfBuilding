@@ -1097,6 +1097,14 @@ class Engine:
         """
         return self.call("items.get", slot=slot)
 
+    def preview_item(self, raw: str, slot: str | None = None) -> dict[str, Any]:
+        """Describe a pasted item and its replacement target without changing the build.
+
+        Return the requested or first fitting active slot, all candidate slots, the
+        two item summaries and whether other occupied slots depend on this one.
+        """
+        return self.call("items.preview", **_without_none(raw=raw, slot=slot))
+
     def item_modifiers(self, item: Mapping[str, Any]) -> dict[str, Any]:
         """Inspect PoB's parsed modifiers, with one-based indices within each kind of line."""
         return self.call("items.modifiers", **dict(item))

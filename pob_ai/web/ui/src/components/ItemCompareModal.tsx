@@ -4,9 +4,10 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ArrowRight, ClipboardPaste, Loader2, X } from "lucide-react";
 import { ApiError, api, formatApiError } from "../api";
-import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
-import type { BuildState, GameId, ItemCompareResponse, ItemCompareStats } from "../types";
+import type { BuildState, GameId, ItemCompareResponse, ItemCompareStats, ItemSummary } from "../types";
+import { PoeItemTooltip, type PlayerRequirementContext } from "./PoeTooltip";
+import { SlotSilhouette } from "./SlotSilhouette";
 
 /** 인게임 Ctrl+C 아이템 텍스트는 "Item Class:" 또는 "Rarity:" 줄을 가진다. */
 export function looksLikeItemText(text: string): boolean {
@@ -142,34 +143,31 @@ function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => 
   return { message: formatApiError(err, isKo), lines: [] };
 }
 
-interface ItemBrief {
-  name: string;
-  base: string;
-  rarity: string;
-}
-
-const ItemSide: React.FC<{ game: GameId; label: string; item: ItemBrief | null }> = ({
-  game,
-  label,
-  item,
-}) => {
-  const { isKo, t } = useI18n();
-  const { translateItemName } = useGameI18n();
-  const shown = (name: string) => (isKo ? translateItemName(game, name).text : name);
+// 장비 탭과 같은 PoE 툴팁(아이템 아트·프레임·번역·소켓·룬·옵션·키워드 밑줄)으로 한 쪽 아이템을 그린다.
+const CompareItemColumn: React.FC<{
+  game: GameId;
+  label: string;
+  slotName: string;
+  item: ItemSummary | null;
+  playerContext: PlayerRequirementContext;
+}> = ({ game, label, slotName, item, playerContext }) => {
+  const { t } = useI18n();
   return (
-    <div className="item-cmp-side">
-      <span className="item-cmp-side-label">{label}</span>
+    <div className="item-cmp-col">
+      <span className="item-cmp-col-label">{label}</span>
       {item ? (
-        <>
-          <strong className={`item-cmp-side-name rarity-${(item.rarity || "").toUpperCase()}`}>
-            {shown(item.name || item.base)}
-          </strong>
-          {item.base && item.base !== item.name && (
-            <span className="item-cmp-side-base">{shown(item.base)}</span>
-          )}
-        </>
+        <PoeItemTooltip
+          game={game}
+          item={item}
+          slotName={slotName}
+          playerContext={playerContext}
+          runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
+        />
       ) : (
-        <span className="item-cmp-side-empty">{t("비어 있음", "Empty")}</span>
+        <div className="empty-slot-placeholder item-cmp-empty">
+          <SlotSilhouette game={game} slotName={slotName} className="empty-slot-art" />
+          <div>{t("이 슬롯은 비어 있습니다.", "This slot is empty.")}</div>
+        </div>
       )}
     </div>
   );
@@ -181,6 +179,8 @@ interface Props {
   /** 모달 밖에서 붙여넣은 텍스트. seq가 바뀔 때마다 새 붙여넣기로 보고 바로 비교한다(빈 텍스트면 입력만 기다림). */
   pasted: { text: string; seq: number };
   slotLabel: (slot: string) => string;
+  /** 요구 레벨·능력치 충족 여부를 툴팁에 표시하기 위한 캐릭터 정보 */
+  playerContext: PlayerRequirementContext;
   onEquipped: (next: BuildState) => void;
   onClose: () => void;
 }
@@ -190,6 +190,7 @@ export const ItemCompareModal: React.FC<Props> = ({
   busy,
   pasted,
   slotLabel,
+  playerContext,
   onEquipped,
   onClose,
 }) => {
@@ -197,6 +198,8 @@ export const ItemCompareModal: React.FC<Props> = ({
   const [text, setText] = useState(pasted.text);
   const [result, setResult] = useState<ItemCompareResponse | null>(null);
   const [comparedText, setComparedText] = useState<string | null>(null);
+  // 비교할 때의 빌드 리비전. 모달이 열린 채 Ctrl+Z/Ctrl+Y로 빌드가 바뀌면 결과를 낡은 것으로 본다.
+  const [comparedRevision, setComparedRevision] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [equipping, setEquipping] = useState(false);
   // 받은 오류를 그대로 두고 그릴 때 문구로 바꾼다(언어를 바꾸면 문구도 따라 바뀜).
@@ -205,11 +208,14 @@ export const ItemCompareModal: React.FC<Props> = ({
   const handledPaste = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
+  const revision = state.history?.revision ?? null;
+
   // 늦게 도착한 이전 요청의 응답은 버린다(슬롯 칩을 연달아 누르거나 새로 붙여넣은 경우).
   const compare = useCallback(
     async (itemText: string, slot?: string) => {
       if (!itemText.trim()) return;
       const seq = ++requestSeq.current;
+      const atRevision = revision;
       setLoading(true);
       setError(null);
       try {
@@ -217,6 +223,7 @@ export const ItemCompareModal: React.FC<Props> = ({
         if (seq !== requestSeq.current) return;
         setResult(res);
         setComparedText(itemText);
+        setComparedRevision(atRevision);
       } catch (err) {
         if (seq !== requestSeq.current) return;
         setResult(null);
@@ -226,7 +233,7 @@ export const ItemCompareModal: React.FC<Props> = ({
         if (seq === requestSeq.current) setLoading(false);
       }
     },
-    [state.sessionId],
+    [state.sessionId, revision],
   );
 
   useEffect(() => {
@@ -248,7 +255,9 @@ export const ItemCompareModal: React.FC<Props> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose, equipping]);
 
-  const stale = result !== null && comparedText !== text;
+  const textChanged = result !== null && comparedText !== text;
+  const buildChanged = result !== null && comparedRevision !== revision;
+  const stale = textChanged || buildChanged;
 
   const handleTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const pastedText = e.clipboardData.getData("text/plain");
@@ -258,7 +267,7 @@ export const ItemCompareModal: React.FC<Props> = ({
     void compare(pastedText);
   };
 
-  // 비교한 그 텍스트(서버가 정리한 rawText)를 비교한 슬롯에 장착한다.
+  // 비교에 쓴 원문(서버가 rawText로 그대로 돌려줌)을 비교한 슬롯에 장착한다.
   const handleEquip = async () => {
     if (!result || stale || equipping || busy) return;
     setEquipping(true);
@@ -306,126 +315,138 @@ export const ItemCompareModal: React.FC<Props> = ({
             <X size={16} />
           </button>
         </div>
-        <p className="item-cmp-hint">
-          {t(
-            "인게임에서 아이템에 마우스를 올리고 Ctrl+C로 복사한 뒤 여기에 붙여넣으면, 장착하기 전 변화를 바로 비교합니다.",
-            "Copy an item in game with Ctrl+C and paste it here to see what it changes before you equip it.",
+        <div className="item-cmp-body">
+          <p className="item-cmp-hint">
+            {t(
+              "인게임에서 아이템에 마우스를 올리고 Ctrl+C로 복사한 뒤 여기에 붙여넣으면, 장착하기 전 변화를 바로 비교합니다.",
+              "Copy an item in game with Ctrl+C and paste it here to see what it changes before you equip it.",
+            )}
+          </p>
+          <textarea
+            ref={textareaRef}
+            className="textarea-field item-cmp-input"
+            value={text}
+            spellCheck={false}
+            placeholder={"Item Class: Rings\nRarity: Rare\n..."}
+            aria-label={t("아이템 텍스트", "Item text")}
+            onChange={(e) => setText(e.target.value)}
+            onPaste={handleTextareaPaste}
+          />
+          <div className="item-cmp-actions">
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={loading || !text.trim()}
+              onClick={() => void compare(text, result && !textChanged ? result.slot : undefined)}
+            >
+              {loading && <Loader2 size={14} className="spin" />}
+              {t("비교", "Compare")}
+            </button>
+          </div>
+
+          {errorView && (
+            <div className="error-banner item-cmp-error" role="alert">
+              <span>{errorView.message}</span>
+              {errorView.lines.length > 0 && (
+                <ul className="item-cmp-error-lines">
+                  {errorView.lines.map((line, i) => (
+                    <li key={`${i}-${line}`}>{line}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
-        </p>
-        <textarea
-          ref={textareaRef}
-          className="textarea-field item-cmp-input"
-          value={text}
-          spellCheck={false}
-          placeholder={"Item Class: Rings\nRarity: Rare\n..."}
-          aria-label={t("아이템 텍스트", "Item text")}
-          onChange={(e) => setText(e.target.value)}
-          onPaste={handleTextareaPaste}
-        />
-        <div className="item-cmp-actions">
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={loading || !text.trim()}
-            onClick={() => void compare(text, result && !stale ? result.slot : undefined)}
-          >
-            {loading && <Loader2 size={14} className="spin" />}
-            {t("비교", "Compare")}
-          </button>
+          {loading && !result && (
+            <div className="item-cmp-loading">
+              <Loader2 size={16} className="spin" />
+              {t("비교 중…", "Comparing…")}
+            </div>
+          )}
+
+          {result && (
+            <div className={`item-cmp-result ${stale || loading ? "is-stale" : ""}`}>
+              {result.candidateSlots.length > 1 && (
+                <div className="item-cmp-slots" role="group" aria-label={t("비교할 슬롯", "Slot to compare")}>
+                  {result.candidateSlots.map((slot) => (
+                    <button
+                      key={slot}
+                      type="button"
+                      className={`item-cmp-slot-chip ${slot === result.slot ? "active" : ""}`}
+                      aria-pressed={slot === result.slot}
+                      disabled={loading || textChanged}
+                      title={slot}
+                      onClick={() => {
+                        if ((slot !== result.slot || buildChanged) && comparedText) void compare(comparedText, slot);
+                      }}
+                    >
+                      {slotLabel(slot)}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="item-cmp-grid">
+                {STAT_CARDS.map((card) => {
+                  const delta = fmtStatDelta(
+                    result.delta[card.key],
+                    card.kind,
+                    card.pct ? result.delta[card.pct] : null,
+                  );
+                  return (
+                    <div key={card.key} className={`item-cmp-stat ${card.tone ? `is-${card.tone}` : ""}`}>
+                      <span className="item-cmp-stat-label">{isKo ? card.ko : card.en}</span>
+                      <strong className={`item-cmp-stat-delta ${delta.tone}`}>
+                        {delta.text}
+                        {delta.pct && <span className="item-cmp-stat-pct">{delta.pct}</span>}
+                      </strong>
+                      <span className="item-cmp-stat-range">
+                        {fmtStatValue(result.before[card.key], card.kind)} →{" "}
+                        {fmtStatValue(result.after[card.key], card.kind)}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {result.displaced.length > 0 && (
+                <div className="item-cmp-warning" role="note">
+                  <AlertTriangle size={14} />
+                  <span>
+                    {t(
+                      `장착하면 ${displacedList} 슬롯의 장비가 해제됩니다.`,
+                      `Equipping this also empties ${displacedList}.`,
+                    )}
+                  </span>
+                </div>
+              )}
+              {stale && (
+                <p className="item-cmp-stale">
+                  {textChanged
+                    ? t("텍스트가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The text changed. Compare again before equipping.")
+                    : t("빌드가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The build changed. Compare again before equipping.")}
+                </p>
+              )}
+
+              <div className="item-cmp-items">
+                <CompareItemColumn
+                  game={state.game}
+                  label={`${t("현재 장착", "Equipped")} · ${slotLabel(result.slot)}`}
+                  slotName={result.slot}
+                  item={result.currentItem}
+                  playerContext={playerContext}
+                />
+                <ArrowRight className="item-cmp-arrow" size={18} aria-hidden="true" />
+                <CompareItemColumn
+                  game={state.game}
+                  label={t("붙여넣은 아이템", "Pasted item")}
+                  slotName={result.slot}
+                  item={result.item}
+                  playerContext={playerContext}
+                />
+              </div>
+            </div>
+          )}
         </div>
-
-        {errorView && (
-          <div className="error-banner item-cmp-error" role="alert">
-            <span>{errorView.message}</span>
-            {errorView.lines.length > 0 && (
-              <ul className="item-cmp-error-lines">
-                {errorView.lines.map((line, i) => (
-                  <li key={`${i}-${line}`}>{line}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-        {loading && !result && (
-          <div className="item-cmp-loading">
-            <Loader2 size={16} className="spin" />
-            {t("비교 중…", "Comparing…")}
-          </div>
-        )}
-
-        {result && (
-          <div className={`item-cmp-result ${stale || loading ? "is-stale" : ""}`}>
-            {result.candidateSlots.length > 1 && (
-              <div className="item-cmp-slots" role="group" aria-label={t("비교할 슬롯", "Slot to compare")}>
-                {result.candidateSlots.map((slot) => (
-                  <button
-                    key={slot}
-                    type="button"
-                    className={`item-cmp-slot-chip ${slot === result.slot ? "active" : ""}`}
-                    aria-pressed={slot === result.slot}
-                    disabled={loading || stale}
-                    title={slot}
-                    onClick={() => {
-                      if (slot !== result.slot && comparedText) void compare(comparedText, slot);
-                    }}
-                  >
-                    {slotLabel(slot)}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="item-cmp-items">
-              <ItemSide
-                game={state.game}
-                label={`${t("현재 장착", "Equipped")} · ${slotLabel(result.slot)}`}
-                item={result.currentItem}
-              />
-              <ArrowRight className="item-cmp-arrow" size={16} aria-hidden="true" />
-              <ItemSide game={state.game} label={t("붙여넣은 아이템", "Pasted item")} item={result.item} />
-            </div>
-
-            <div className="item-cmp-grid">
-              {STAT_CARDS.map((card) => {
-                const delta = fmtStatDelta(
-                  result.delta[card.key],
-                  card.kind,
-                  card.pct ? result.delta[card.pct] : null,
-                );
-                return (
-                  <div key={card.key} className={`item-cmp-stat ${card.tone ? `is-${card.tone}` : ""}`}>
-                    <span className="item-cmp-stat-label">{isKo ? card.ko : card.en}</span>
-                    <strong className={`item-cmp-stat-delta ${delta.tone}`}>
-                      {delta.text}
-                      {delta.pct && <span className="item-cmp-stat-pct">{delta.pct}</span>}
-                    </strong>
-                    <span className="item-cmp-stat-range">
-                      {fmtStatValue(result.before[card.key], card.kind)} →{" "}
-                      {fmtStatValue(result.after[card.key], card.kind)}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-
-            {result.displaced.length > 0 && (
-              <div className="item-cmp-warning" role="note">
-                <AlertTriangle size={14} />
-                <span>
-                  {t(
-                    `장착하면 ${displacedList} 슬롯의 장비가 해제됩니다.`,
-                    `Equipping this also empties ${displacedList}.`,
-                  )}
-                </span>
-              </div>
-            )}
-            {stale && (
-              <p className="item-cmp-stale">
-                {t("텍스트가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The text changed. Compare again before equipping.")}
-              </p>
-            )}
-          </div>
-        )}
 
         <div className="item-cmp-foot">
           <button type="button" className="btn btn-sm" disabled={equipping} onClick={onClose}>
