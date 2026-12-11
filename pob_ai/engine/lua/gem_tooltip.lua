@@ -224,16 +224,19 @@ local function displayFor(gem, effect, activeByGem)
 	return instance
 end
 
-local function describeEffect(gem, effect, display, includeAltQuality, mergedEffect)
+local function describeEffect(gem, effect, display, includeAltQuality, mergedEffect, includeAltQualityPreview)
 	local dataRow = gem.gemData
 	local isGem = gems.isSocketed(gem)
 	local level = gem.level or display.level
 	local quality = gem.quality or 0
 	local levelSources, qualitySources = bonuses(gem, display)
-	local statSets, qualityStats, flavourText = support.array(), support.array(), support.array()
+	local statSets, qualityStats, altQualityStats, flavourText = support.array(), support.array(), support.array(), support.array()
 	effectStatSets(statSets, effect, display, includeAltQuality, mergedEffect)
 	qualityLines(qualityStats, effect, effect.qualityStats, false)
-	if includeAltQuality then qualityLines(qualityStats, effect, effect.altQualityStats, true) end
+	-- PoE 2 젬링 리저네어 추가 퀄리티 효과: 빌드 활성화 또는 DB/미리보기 요청 시 별도 필드로 제공한다.
+	if isPoE2 and (includeAltQuality or includeAltQualityPreview) then
+		qualityLines(altQualityStats, effect, effect.altQualityStats, true)
+	end
 	if mergedEffect then qualityLines(qualityStats, mergedEffect, mergedEffect.qualityStats, false) end
 	for _, line in ipairs(effect.flavourText or { }) do flavourText[#flavourText + 1] = clean(line) end
 	local family = dataRow and dataRow.gemFamily or effect.gemFamily
@@ -264,34 +267,45 @@ local function describeEffect(gem, effect, display, includeAltQuality, mergedEff
 		description = clean(effect.description),
 		statSets = statSets,
 		qualityStats = qualityStats,
+		altQualityStats = #altQualityStats > 0 and altQualityStats or nil,
 		secondary = support.null,
 		flavourText = flavourText,
 	})
 end
 
-function M.describe(gem, activeByGem)
+function M.describe(gem, activeByGem, opts)
 	local gemData = gem.gemData
 	local effect = gemData and gemData.grantedEffect or gem.grantedEffect
 	if not effect then return end
 	local env = build.calcsTab.mainEnv
 	local includeAltQuality = isPoE2 and env.modDB:Flag(nil, "GemlingQuality") or false
+	local includeAltQualityPreview = isPoE2 and type(opts) == "table" and opts.includeAltQualityPreview == true or false
 	local secondary = gemData and gemData.secondaryGrantedEffect
 	local merged = not isPoE2 and secondary and secondary.support and not gemData.secondaryEffectName and secondary or nil
-	local result = describeEffect(gem, effect, displayFor(gem, effect, activeByGem), includeAltQuality, merged)
+	local result = describeEffect(gem, effect, displayFor(gem, effect, activeByGem), includeAltQuality, merged, includeAltQualityPreview)
 	if gemData then
 		result.name = clean(gemData.name)
 		if not isPoE2 and secondary and not merged then
-			result.secondary = describeEffect(gem, secondary, displayFor(gem, secondary, activeByGem), false)
+			result.secondary = describeEffect(gem, secondary, displayFor(gem, secondary, activeByGem), false, nil, false)
 			result.secondary.name = clean(gemData.secondaryEffectName) or result.secondary.name
 		elseif isPoE2 then
 			for _, additional in ipairs(gemData.additionalGrantedEffects or { }) do
 				local display = displayFor(gem, additional, activeByGem)
 				if not additional.support and result.secondary == support.null then
-					result.secondary = describeEffect(gem, additional, display, includeAltQuality)
+					result.secondary = describeEffect(gem, additional, display, includeAltQuality, nil, includeAltQualityPreview)
 				else
 					effectStatSets(result.statSets, additional, display, includeAltQuality)
 					qualityLines(result.qualityStats, additional, additional.qualityStats, false)
-					if includeAltQuality then qualityLines(result.qualityStats, additional, additional.altQualityStats, true) end
+					if includeAltQuality or includeAltQualityPreview then
+						local extraAlt = support.array()
+						qualityLines(extraAlt, additional, additional.altQualityStats, true)
+						if #extraAlt > 0 then
+							result.altQualityStats = result.altQualityStats or support.array()
+							for _, line in ipairs(extraAlt) do
+								result.altQualityStats[#result.altQualityStats + 1] = line
+							end
+						end
+					end
 				end
 			end
 		end
@@ -325,7 +339,15 @@ function M.preview(params)
 	if quality < 0 or quality ~= math.floor(quality) or quality == math.huge then
 		support.fail("invalid_argument", "gem quality must be a non-negative whole number")
 	end
-	return M.describe({ gemData = gemData, nameSpec = gemData.name, level = level, quality = quality })
+	local includeAltQualityPreview = support.optional(params, "includeAltQualityPreview", "boolean")
+	if includeAltQualityPreview == nil then
+		includeAltQualityPreview = isPoE2
+	end
+	return M.describe(
+		{ gemData = gemData, nameSpec = gemData.name, level = level, quality = quality },
+		nil,
+		{ includeAltQualityPreview = includeAltQualityPreview }
+	)
 end
 
 return M

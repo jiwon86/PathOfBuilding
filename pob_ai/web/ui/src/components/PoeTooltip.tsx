@@ -2339,6 +2339,9 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
           for (const q of data.qualityStats ?? []) {
             if (!q.undescribed) track(translateGemStat(q.text));
           }
+          for (const q of data.altQualityStats ?? []) {
+            if (!q.undescribed) track(translateGemStat(q.text));
+          }
           if (data.secondary) {
             track(translateGemHeading(data.secondary.name));
             inspectData(data.secondary);
@@ -2788,13 +2791,18 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
           </div>,
         );
       }
-      if (data.qualityStats && data.qualityStats.length > 0) {
+      const regularQualityStats = (data.qualityStats ?? []).filter((qs) => !qs.altQuality);
+      const gemlingQualityStats = [
+        ...(data.qualityStats ?? []).filter((qs) => qs.altQuality),
+        ...(data.altQualityStats ?? []),
+      ];
+      if (regularQualityStats.length > 0) {
         out.push(
           <div key="qstats" className="poe-tt-mods">
             <div className="poe-tt-section-label">
               {useKo ? "퀄리티 추가 효과 (20% 기준)" : "Additional Effects From Quality (20%)"}
             </div>
-            {data.qualityStats.map((qs, idx) => {
+            {regularQualityStats.map((qs, idx) => {
               if (qs.undescribed) {
                 return (
                   <div
@@ -2810,6 +2818,44 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                 <div
                   key={idx}
                   className={`poe-tt-mod ${qs.unsupported ? "mod-unsupported" : ""}`}
+                >
+                  <PoeKeywordText
+                    game={game}
+                    text={useKo ? tr.text : qs.text}
+                    useKo={useKo}
+                    sourceEn={qs.text}
+                  />
+                  {useKo && tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
+                </div>
+              );
+            })}
+          </div>,
+        );
+      }
+      if (gemlingQualityStats.length > 0) {
+        out.push(
+          <div key="alt-qstats" className="poe-tt-mods">
+            <div className="poe-tt-section-label">
+              {useKo
+                ? "젬링 리저네어 퀄리티 추가 효과 (20% 기준)"
+                : "Gemling Legionnaire Quality (20%)"}
+            </div>
+            {gemlingQualityStats.map((qs, idx) => {
+              if (qs.undescribed) {
+                return (
+                  <div
+                    key={idx}
+                    className={`poe-tt-mod is-undescribed ${qs.unsupported ? "mod-unsupported" : "mod-enchant"}`}
+                  >
+                    <UndescribedStat statId={qs.text} useKo={useKo} />
+                  </div>
+                );
+              }
+              const tr = translateGemStat(qs.text);
+              return (
+                <div
+                  key={idx}
+                  className={`poe-tt-mod ${qs.unsupported ? "mod-unsupported" : "mod-enchant"}`}
                 >
                   <PoeKeywordText
                     game={game}

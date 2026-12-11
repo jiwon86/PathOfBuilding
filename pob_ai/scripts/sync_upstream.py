@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+import gzip
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +55,8 @@ DEFAULT_COMPAT_TESTS: tuple[str, ...] = (
     "pob_ai/tests/engine/test_worker_budget.py",
     "pob_ai/tests/test_web_equipment_projection.py",
     "pob_ai/tests/test_web_upstream_compat.py",
+    "pob_ai/tests/test_web_db.py",
+    "pob_ai/tests/test_web_db_history.py",
     "pob_ai/tests/test_i18n_bundle.py",
     "pob_ai/tests/test_sync_upstream.py",
 )
@@ -266,6 +270,87 @@ def _commits_between(
     return count, lines
 
 
+def _read_pob_manifest_version(root: Path) -> str | None:
+    """PoB 저장소 루트의 manifest.xml에서 버전 번호 문자열을 읽는다."""
+    try:
+        elem = ET.parse(root / "manifest.xml").getroot()
+    except (OSError, ET.ParseError, LookupError):
+        return None
+    version = elem.find("Version")
+    if elem.tag != "PoBVersion" or version is None:
+        return None
+    return version.get("number", "").strip() or None
+
+
+def _parse_semver(ver: str | None) -> tuple[int, ...] | None:
+    if not isinstance(ver, str):
+        return None
+    parts = ver.strip().lstrip("vV").split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def inspect_client_overlays(
+    repo_root: Path = REPO_ROOT,
+    *,
+    poe2_version: str | None = None,
+    poe2_revision: str | None = None,
+) -> list[dict[str, Any]]:
+    """보관소의 GGPK 클라이언트 오버레이(client_gems_*.json.gz) 활성/자동 승격 상태를 점검한다."""
+    poe2_history = repo_root / "pob_ai" / "web" / "data" / "db_history" / "poe2"
+    if not poe2_history.is_dir():
+        return []
+    cur_ver = _parse_semver(poe2_version)
+    results: list[dict[str, Any]] = []
+    for path in sorted(poe2_history.glob("client_gems_*.json.gz")):
+        try:
+            payload = json.loads(gzip.decompress(path.read_bytes()))
+        except (OSError, ValueError) as exc:
+            results.append(
+                {
+                    "file": path.name,
+                    "status": "invalid",
+                    "reason": str(exc),
+                }
+            )
+            continue
+        policy = payload.get("overlayPolicy")
+        status = "active"
+        reason: str | None = None
+        if isinstance(policy, dict):
+            retires_at = policy.get("retiresAtPobVersion")
+            base_ver = policy.get("basePobVersion")
+            base_rev = policy.get("basePobRevision")
+            retire_tuple = _parse_semver(str(retires_at)) if retires_at else None
+            base_tuple = _parse_semver(str(base_ver)) if base_ver else None
+            if cur_ver and retire_tuple and cur_ver >= retire_tuple:
+                status = "retired"
+                reason = (
+                    f"pobVersion {poe2_version} >= retiresAtPobVersion {retires_at}"
+                )
+            elif cur_ver and base_tuple and cur_ver > base_tuple:
+                status = "retired"
+                reason = f"pobVersion {poe2_version} > basePobVersion {base_ver}"
+            elif (
+                isinstance(base_rev, str)
+                and base_rev.strip()
+                and poe2_revision
+                and poe2_revision.split("+", 1)[0] != base_rev.strip()
+            ):
+                status = "stale_revision"
+                reason = f"basePobRevision 불일치({base_rev.strip()[:10]} != {poe2_revision[:10]})"
+        results.append(
+            {
+                "file": path.name,
+                "status": status,
+                "reason": reason,
+                "policy": policy if isinstance(policy, dict) else None,
+            }
+        )
+    return results
+
+
 def _remote_tree_versions(poe2_dir: Path, ref: str) -> list[str]:
     proc = _run(
         ["git", "-C", str(poe2_dir), "ls-tree", "--name-only", ref, "src/TreeData/"],
@@ -317,6 +402,10 @@ def check_status(
     poe2_remote_tag = _latest_tag(poe2_dir, poe2_ref)
     poe2_tree = inspect_poe2_tree(poe2_dir)
     poe2_remote_tree_versions = _remote_tree_versions(poe2_dir, poe2_ref)
+    poe2_version = _read_pob_manifest_version(poe2_dir)
+    client_overlays = inspect_client_overlays(
+        repo_root, poe2_version=poe2_version, poe2_revision=poe2_head
+    )
 
     pinned = read_pinned_poe2_revisions(repo_root)
     all_pinned_vals = {v for vals in pinned.values() for v in vals}
@@ -338,6 +427,7 @@ def check_status(
             "dir": str(poe2_dir),
             "branch": poe2_branch,
             "dirtyCount": len(poe2_dirty),
+            "version": poe2_version,
             "head": poe2_head,
             "remoteRef": poe2_ref,
             "remoteHead": poe2_remote,
@@ -354,6 +444,7 @@ def check_status(
             "matchesLocalPoe2": pins_match_local_poe2,
             "matchesRemotePoe2": pins_match_remote_poe2,
         },
+        "clientOverlays": client_overlays,
     }
 
 
@@ -553,6 +644,12 @@ def _print_check_human(report: dict[str, Any]) -> None:
         f"  로컬 PoB2 일치: {'OK' if pins['matchesLocalPoe2'] else 'MISMATCH'} | "
         f"원격 최신 일치: {'OK' if pins['matchesRemotePoe2'] else 'UPDATE AVAILABLE'}"
     )
+    overlays = report.get("clientOverlays") or []
+    if overlays:
+        print("\n=== GGPK 클라이언트 오버레이 상태 ===")
+        for ov in overlays:
+            detail = f" ({ov['reason']})" if ov.get("reason") else ""
+            print(f"  {ov['file']:36s}: {ov['status']}{detail}")
 
 
 def run_sync(args: argparse.Namespace) -> None:
@@ -627,10 +724,25 @@ def run_sync(args: argparse.Namespace) -> None:
 
     after_poe2_head = validate_sha40(_git(poe2_dir, "rev-parse", "HEAD"))
     after_poe2_tree = inspect_poe2_tree(poe2_dir)
+    after_poe2_version = _read_pob_manifest_version(poe2_dir)
 
     # 4) POE2_REVISION 단일 기준 동기화
     print(f"[3/6] POE2_REVISION 고정 파일 갱신 중 ({after_poe2_head[:10]})...")
     update_pinned_poe2_revisions(after_poe2_head, repo_root)
+
+    # 하이브리드 오버레이 자동 승격·정리 필요 여부 사전 안내
+    for ov in inspect_client_overlays(
+        repo_root, poe2_version=after_poe2_version, poe2_revision=after_poe2_head
+    ):
+        if ov["status"] == "retired":
+            print(
+                f"  ★ 클라이언트 오버레이 자동 승격 대상 감지: {ov['file']} "
+                f"({ov['reason']}) — DB 빌드 시 자동 비활성화됩니다(파일 정리 권장)."
+            )
+        elif ov["status"] == "stale_revision":
+            print(
+                f"  [주의] 클라이언트 오버레이 기준 리비전 불일치: {ov['file']} ({ov['reason']})"
+            )
 
     # 신규 직업/트리 버전 및 Cloudflare 캐시 퍼지 필요 여부 점검
     new_classes = sorted(
@@ -675,6 +787,25 @@ def run_sync(args: argparse.Namespace) -> None:
     else:
         print("[4/6] --skip-i18n 지정으로 한국어 번들 갱신을 건너뜁니다.")
 
+    # 5b) 선택적 DB 번들 재빌드 및 새 버전 스냅샷 보관
+    if args.capture_history:
+        print("[4b/6] 정적 DB 번들 재빌드 및 버전 스냅샷 보관 중...")
+        db_env = os.environ.copy()
+        db_env["PYTHONPATH"] = str(repo_root)
+        _run(
+            [
+                sys.executable,
+                "-m",
+                "pob_ai.web.build_db_bundle",
+                "--out",
+                str(repo_root / "pob_ai" / "out" / "db"),
+                "--capture-history",
+            ],
+            cwd=repo_root,
+            env=db_env,
+            capture=False,
+        )
+
     # 6) 호환성 게이트 테스트 + 선택적 프론트 빌드
     if not args.skip_tests:
         print("[5/6] 업스트림 호환성 게이트 테스트 실행 중...")
@@ -704,18 +835,15 @@ def run_sync(args: argparse.Namespace) -> None:
                 "and KO i18n bundles"
             )
             print(f"[6/6] 커밋 생성 중: {msg}")
-            _run(
-                [
-                    "git",
-                    "-C",
-                    str(repo_root),
-                    "add",
-                    "docker-compose.yml",
-                    "pob_ai/web/Dockerfile",
-                    "pob_ai/docs/BETA_LAUNCH_RUNBOOK.md",
-                    "pob_ai/web/data/i18n",
-                ]
-            )
+            add_paths = [
+                "docker-compose.yml",
+                "pob_ai/web/Dockerfile",
+                "pob_ai/docs/BETA_LAUNCH_RUNBOOK.md",
+                "pob_ai/web/data/i18n",
+            ]
+            if args.capture_history:
+                add_paths.append("pob_ai/web/data/db_history")
+            _run(["git", "-C", str(repo_root), "add", *add_paths])
             _run(["git", "-C", str(repo_root), "commit", "-m", msg], capture=False)
         else:
             print("[6/6] 추가 커밋할 고정/번들 변경 사항이 없습니다.")
@@ -793,6 +921,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--skip-i18n", action="store_true")
     p_sync.add_argument("--allow-partial-i18n", action="store_true")
     p_sync.add_argument("--skip-tests", action="store_true")
+    p_sync.add_argument(
+        "--capture-history",
+        action="store_true",
+        help="동기화 후 DB 번들을 재빌드하고 새 PoB 스냅샷을 db_history에 보관",
+    )
     p_sync.add_argument("--build-ui", action="store_true")
     p_sync.add_argument("--allow-dirty", action="store_true")
     p_sync.add_argument(

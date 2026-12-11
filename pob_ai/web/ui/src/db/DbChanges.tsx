@@ -21,6 +21,8 @@ const FIELD_LABELS_KO: Record<string, string> = {
   maxLevelStats: "최대 레벨 효과",
   quality: "퀄리티 효과",
   qualityStats: "퀄리티 효과",
+  altQuality: "젬링 리저네어 퀄리티 효과",
+  altQualityStats: "젬링 리저네어 퀄리티 효과",
   description: "설명",
   defaultLevel: "기본 레벨",
   "requirements.level": "요구 레벨",
@@ -66,6 +68,8 @@ const FIELD_LABELS_EN: Record<string, string> = {
   maxLevelStats: "Max Lv Stats",
   quality: "Quality Stats",
   qualityStats: "Quality Stats",
+  altQuality: "Gemling Quality Stats",
+  altQualityStats: "Gemling Quality Stats",
   description: "Description",
   defaultLevel: "Default Level",
   "requirements.level": "Required Level",
@@ -182,9 +186,12 @@ function displayText(text?: string): string | undefined {
   return typeof text === "string" && text.trim() ? text : undefined;
 }
 
+const ALT_QUALITY_STATS_PATH = /^altQuality\.(.+)$/;
+
 function gemHistoryText(field: string): boolean {
   return LEVEL_LINES_PATH.test(field) ||
-    ["description", "quality", "qualityStats", "level1Stats", "maxLevelStats"].includes(field);
+    ALT_QUALITY_STATS_PATH.test(field) ||
+    ["description", "quality", "qualityStats", "altQuality", "altQualityStats", "level1Stats", "maxLevelStats"].includes(field);
 }
 
 function legacyGemStatAlias(raw: string): string {
@@ -261,6 +268,12 @@ function formatFieldLabel(
   const nativeStat = NATIVE_STATS_PATH.exec(field);
   if (nativeStat) {
     return formatStatId(nativeStat[1], isKo);
+  }
+  const altQual = ALT_QUALITY_STATS_PATH.exec(field);
+  if (altQual) {
+    return isKo
+      ? "젬링 리저네어 퀄리티 효과"
+      : `Gemling Quality · ${formatStatId(altQual[1], false)}`;
   }
   return field.replace(/^properties\./, "").replace(/^requirements\./, "req.");
 }

@@ -123,9 +123,7 @@ def test_poe2_tooltip_preserves_stat_sets_and_granted_skills(
     engine.equip("Weapon 1", unique="Taryn's Shiver")
     baseline = engine.save_xml()
     groups = engine.get_skills(include_tooltips=True)["groups"]
-    active, linked = next(
-        group["gems"] for group in groups if not group.get("source")
-    )
+    active, linked = next(group["gems"] for group in groups if not group.get("source"))
     assert active["isGem"] and linked["isGem"]
     spark = active["tooltip"]
     assert spark["name"] == "Spark" and spark["tier"] == 1
@@ -135,6 +133,14 @@ def test_poe2_tooltip_preserves_stat_sets_and_granted_skills(
         line["unsupported"] for row in spark["statSets"] for line in row["stats"]
     )
     assert spark["qualityStats"] and spark["properties"]["cost"].endswith(" Mana")
+    # 빌드 모드(젬링 리저네어 미할당)에서는 일반 소켓 젬에 젬링 추가 퀄리티가 적용되지 않는다.
+    assert not spark.get("altQualityStats")
+    # 미리보기(M.preview)에서는 PoE 2 젬링 리저네어 추가 퀄리티 효과가 기본 포함된다.
+    spark_preview = engine.gem_tooltip("Spark")
+    assert spark_preview.get("altQualityStats")
+    assert all(
+        line.get("altQuality") is True for line in spark_preview["altQualityStats"]
+    )
     assert linked["tooltip"]["support"] and linked["tooltip"]["gemFamily"]
     granted = next(group["gems"][0] for group in groups if group.get("source"))
     assert granted["sourceSlot"] == "Weapon 1" and not granted["isGem"]

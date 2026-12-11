@@ -625,7 +625,7 @@ class GameSections:
 
 
 def _source_revision(game: GameId) -> str | None:
-    """번들을 만든 PoB 체크아웃의 src 마지막 커밋. git이 없는 환경(Docker 빌드)에서는 None."""
+    """번들을 만든 PoB 체크아웃의 src 마지막 커밋. git이 없는 Docker 빌드에서는 POE2_REVISION 환경변수를 참조한다."""
     root = default_poe2_repo_root() if game == "poe2" else default_repo_root()
     try:
         head = subprocess.run(
@@ -644,19 +644,25 @@ def _source_revision(game: GameId) -> str | None:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         _LOG.info("%s PoB 소스 리비전을 읽지 못했습니다: %s", game, exc)
-        return None
-    revision = head.stdout.strip()
-    if (
-        head.returncode != 0
-        or dirty.returncode != 0
-        or not _GIT_REVISION.fullmatch(revision)
-    ):
-        _LOG.info(
-            "%s PoB 체크아웃이 git 저장소가 아니어서 소스 리비전을 기록하지 않습니다",
-            game,
-        )
-        return None
-    return revision + ("+dirty" if dirty.stdout.strip() else "")
+        head = None
+        dirty = None
+    if head is not None and dirty is not None:
+        revision = head.stdout.strip()
+        if (
+            head.returncode == 0
+            and dirty.returncode == 0
+            and _GIT_REVISION.fullmatch(revision)
+        ):
+            return revision + ("+dirty" if dirty.stdout.strip() else "")
+    if game == "poe2":
+        env_rev = (os.environ.get("POE2_REVISION") or "").strip()
+        if _GIT_REVISION.fullmatch(env_rev):
+            return env_rev
+    _LOG.info(
+        "%s PoB 체크아웃이 git 저장소가 아니어서 소스 리비전을 기록하지 않습니다",
+        game,
+    )
+    return None
 
 
 def _export_errors(category: str, exported: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -960,7 +966,14 @@ def _gem_tooltip_from_snapshot(
     base_weapon_req = (base_tooltip.get("properties") or {}).get("weaponRequirements")
     description = fields.get("description", base_tooltip.get("description"))
     quality_stats = [
-        {"text": line} for line in (lines.get("qualityStats") or []) if line
+        {"text": line}
+        for line in (lines.get("quality") or lines.get("qualityStats") or [])
+        if line
+    ]
+    alt_quality_stats = [
+        {"text": line, "altQuality": True}
+        for line in (lines.get("altQuality") or [])
+        if line
     ]
     gem_name = str(base_tooltip.get("name") or snap_gem.get("name") or "")
 
@@ -1012,6 +1025,7 @@ def _gem_tooltip_from_snapshot(
             "description": description,
             "statSets": stat_sets,
             "qualityStats": quality_stats,
+            **({"altQualityStats": alt_quality_stats} if alt_quality_stats else {}),
         }
     return default_level, levels, level_tooltips
 
@@ -1025,8 +1039,22 @@ def _patch_gem_tooltips_from_client(
     default_level = int(detail.get("defaultLevel") or 1)
     by_level: dict[int, list[tuple[str, Any]]] = {}
     partial_note = False
+    alt_quality_replacements: list[tuple[str | None, str | None]] = []
     for change in changes:
         field = str(change.get("field") or "")
+        if field.startswith("altQuality.") or field == "altQuality":
+            before_val = change.get("before")
+            after_val = change.get("after")
+            if isinstance(before_val, str) or isinstance(after_val, str):
+                alt_quality_replacements.append(
+                    (
+                        before_val if isinstance(before_val, str) else None,
+                        after_val if isinstance(after_val, str) else None,
+                    )
+                )
+            else:
+                partial_note = True
+            continue
         if ".stat." in field or field.startswith("native."):
             partial_note = True
             continue
@@ -1095,6 +1123,37 @@ def _patch_gem_tooltips_from_client(
                     props[prop] = after
         tt["properties"] = props
         tt["requirements"] = reqs
+        if alt_quality_replacements:
+            # 젬링 리저네어 추가 퀄리티 변경 문구가 정확히 매칭되면 실측 툴팁에도 반영한다.
+            cur_alt = [
+                dict(entry)
+                for entry in (tt.get("altQualityStats") or [])
+                if isinstance(entry, Mapping)
+            ]
+            matched_all = True
+            for before_line, after_line in alt_quality_replacements:
+                replaced = False
+                if before_line:
+                    for item in cur_alt:
+                        if item.get("text") == before_line:
+                            if after_line:
+                                item["text"] = after_line
+                            else:
+                                item["text"] = ""
+                            replaced = True
+                            break
+                elif after_line:
+                    cur_alt.append({"text": after_line, "altQuality": True})
+                    replaced = True
+                if not replaced:
+                    matched_all = False
+            cur_alt = [item for item in cur_alt if item.get("text")]
+            if cur_alt:
+                tt["altQualityStats"] = cur_alt
+            elif "altQualityStats" in tt:
+                tt.pop("altQualityStats", None)
+            if not matched_all:
+                partial_note = True
         patched[str(lvl)] = tt
 
     if default_level not in target_levels and target_levels:
@@ -1207,21 +1266,99 @@ def _attach_gem_versions(
             detail["versions"] = versions
 
 
+def _parse_version_tuple(version: str | None) -> tuple[int, ...] | None:
+    """'0.24.0'·'v0.25.0' 같은 점 구분 버전 문자열을 비교 가능한 정수 튜플로 변환한다."""
+    if not isinstance(version, str):
+        return None
+    cleaned = version.strip().lstrip("vV")
+    if not cleaned:
+        return None
+    parts = cleaned.split(".")
+    if not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _evaluate_client_overlay_policy(
+    policy: Any,
+    *,
+    current_pob_version: str | None,
+    current_source_revision: str | None,
+) -> tuple[bool, str | None, str | None]:
+    """클라이언트 오버레이의 자동 승격(비활성화) 정책을 판정한다.
+
+    반환: ``(is_active, retire_reason, drift_warning)``.
+    - 공식 PoB가 ``retiresAtPobVersion`` 이상이거나 ``basePobVersion``을 넘어서면 자동 비활성화한다.
+    - 같은 PoB 버전 내에서 ``basePobRevision``만 달라졌다면 경고만 남기고 유지한다.
+    """
+    if policy is None:
+        return True, None, None
+    if not isinstance(policy, Mapping):
+        raise ValueError("overlayPolicy 형식이 올바르지 않습니다(객체여야 함)")
+
+    cur_ver = _parse_version_tuple(current_pob_version)
+    retires_at = policy.get("retiresAtPobVersion")
+    if retires_at is not None:
+        retire_ver = _parse_version_tuple(str(retires_at))
+        if retire_ver is None:
+            raise ValueError(
+                f"retiresAtPobVersion 형식이 올바르지 않습니다: {retires_at!r}"
+            )
+        if cur_ver is not None and cur_ver >= retire_ver:
+            return (
+                False,
+                f"pobVersion {current_pob_version} >= retiresAtPobVersion {retires_at}",
+                None,
+            )
+
+    base_ver_raw = policy.get("basePobVersion")
+    if base_ver_raw is not None:
+        base_ver = _parse_version_tuple(str(base_ver_raw))
+        if base_ver is None:
+            raise ValueError(
+                f"basePobVersion 형식이 올바르지 않습니다: {base_ver_raw!r}"
+            )
+        if cur_ver is not None and cur_ver > base_ver:
+            return (
+                False,
+                f"pobVersion {current_pob_version} > basePobVersion {base_ver_raw}",
+                None,
+            )
+
+    drift_warning: str | None = None
+    base_rev = policy.get("basePobRevision")
+    if isinstance(base_rev, str) and base_rev.strip() and current_source_revision:
+        clean_cur_rev = current_source_revision.split("+", 1)[0]
+        if clean_cur_rev != base_rev.strip():
+            drift_warning = (
+                f"basePobRevision 불일치(정책={base_rev.strip()[:10]}, "
+                f"현재={clean_cur_rev[:10]}) — sync_client_data.py 재검증 권장"
+            )
+    return True, None, drift_warning
+
+
 def _load_client_gem_diff(
     history_dir: Path | None,
     game: GameId,
     rows_by_id: dict[str, dict[str, dict[str, Any]]],
     details: dict[str, dict[str, dict[str, Any]]],
-) -> dict[str, Any] | None:
-    """보관소 원본 폴더의 선택적 클라이언트 GGPK 젬 실측 비교(client_gems_*.json.gz)를 읽는다."""
+    *,
+    current_pob_version: str | None = None,
+    current_source_revision: str | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """보관소 원본 폴더의 선택적 클라이언트 GGPK 젬 실측 비교(client_gems_*.json.gz)를 읽는다.
+
+    ``overlayPolicy``에 따라 공식 PoB가 목표 버전을 따라잡았으면 자동 승격(비활성화)하고
+    ``retiredOverlays`` 목록에 사유를 기록한다.
+    """
     if history_dir is None:
-        return None
+        return None, []
     game_history = history_dir / game
     if not game_history.is_dir():
-        return None
+        return None, []
     candidates = sorted(game_history.glob("client_gems_*.json.gz"))
     if not candidates:
-        return None
+        return None, []
     path = candidates[-1]
     raw = json.loads(gzip.decompress(path.read_bytes()))
     if (
@@ -1233,6 +1370,30 @@ def _load_client_gem_diff(
         raise ValueError(
             f"{game} 클라이언트 젬 비교 파일 형식이 올바르지 않습니다: {path.name}"
         )
+
+    policy = raw.get("overlayPolicy")
+    is_active, retire_reason, drift_warning = _evaluate_client_overlay_policy(
+        policy,
+        current_pob_version=current_pob_version,
+        current_source_revision=current_source_revision,
+    )
+    if not is_active:
+        _LOG.info(
+            "%s 클라이언트 오버레이 %s 자동 승격(비활성화): %s",
+            game,
+            path.name,
+            retire_reason,
+        )
+        return None, [
+            {
+                "file": path.name,
+                "kind": "client_gems",
+                "reason": retire_reason,
+                "policy": dict(policy) if isinstance(policy, Mapping) else None,
+            }
+        ]
+    if drift_warning:
+        _LOG.warning("%s 클라이언트 오버레이 %s: %s", game, path.name, drift_warning)
 
     gem_rows = rows_by_id.get("gems", {})
     gem_details = details.get("gems", {})
@@ -1292,17 +1453,21 @@ def _load_client_gem_diff(
             row["latestChange"] = direction
 
     if not enriched_entries:
-        return None
-    return {
-        "schemaVersion": SCHEMA_VERSION,
-        "game": game,
-        "fromSnapshotId": str(raw.get("fromSnapshotId") or ""),
-        "toSnapshotId": str(raw.get("toSnapshotId") or ""),
-        "fromLabel": from_label,
-        "toLabel": to_label,
-        "counts": counts,
-        "entries": enriched_entries,
-    }
+        return None, []
+    return (
+        {
+            "schemaVersion": SCHEMA_VERSION,
+            "game": game,
+            "fromSnapshotId": str(raw.get("fromSnapshotId") or ""),
+            "toSnapshotId": str(raw.get("toSnapshotId") or ""),
+            "fromLabel": from_label,
+            "toLabel": to_label,
+            "counts": counts,
+            "entries": enriched_entries,
+            **({"overlayPolicy": dict(policy)} if isinstance(policy, Mapping) else {}),
+        },
+        [],
+    )
 
 
 def _copy_snapshot_files(
@@ -1419,7 +1584,14 @@ def write_game_bundle(
             if row is not None and entry["direction"] != "removed":
                 row["latestChange"] = entry["direction"]
 
-    client_gem_diff = _load_client_gem_diff(history_dir, game, rows_by_id, details)
+    client_gem_diff, retired_overlays = _load_client_gem_diff(
+        history_dir,
+        game,
+        rows_by_id,
+        details,
+        current_pob_version=sections.pob_version,
+        current_source_revision=sections.source_revision,
+    )
     _attach_gem_versions(history_dir, game, metas, details, client_gem_diff)
 
     counts = {category: len(index[category]) for category in _DETAIL_CATEGORIES}
@@ -1484,6 +1656,7 @@ def write_game_bundle(
         "generatedAt": int(time.time()),
         "counts": counts,
         "overlays": sections.overlays,
+        "retiredOverlays": retired_overlays,
         "exportErrors": sections.export_errors,
         "history": {
             "snapshots": metas,

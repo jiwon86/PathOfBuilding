@@ -222,15 +222,19 @@ end
 
 local function hasQualityStats(gemData)
 	local effect = gemData.grantedEffect
-	if effect and effect.qualityStats and #effect.qualityStats > 0 then
+	if effect and ((effect.qualityStats and #effect.qualityStats > 0)
+		or (effect.altQualityStats and #effect.altQualityStats > 0)) then
 		return true
 	end
-	if gemData.secondaryGrantedEffect and gemData.secondaryGrantedEffect.qualityStats
-		and #gemData.secondaryGrantedEffect.qualityStats > 0 then
+	if gemData.secondaryGrantedEffect and ((gemData.secondaryGrantedEffect.qualityStats
+		and #gemData.secondaryGrantedEffect.qualityStats > 0)
+		or (gemData.secondaryGrantedEffect.altQualityStats
+		and #gemData.secondaryGrantedEffect.altQualityStats > 0)) then
 		return true
 	end
 	for _, extra in ipairs(gemData.additionalGrantedEffects or { }) do
-		if extra.qualityStats and #extra.qualityStats > 0 then
+		if (extra.qualityStats and #extra.qualityStats > 0)
+			or (extra.altQualityStats and #extra.altQualityStats > 0) then
 			return true
 		end
 	end
@@ -354,6 +358,8 @@ commands["db.export_gems"] = function()
 				for lvl in pairs(snapSet) do availableLevels[#availableLevels + 1] = lvl end
 				table.sort(availableLevels)
 
+				-- DB 내보내기는 빈 빌드 기준이므로 PoE 2 젬링 리저네어 추가 퀄리티 미리보기를 항상 포함한다.
+				local dbTooltipOpts = isPoE2 and { includeAltQualityPreview = true } or nil
 				local levelTooltips = support.object()
 				local levelTable = support.array()
 				for _, lvl in ipairs(tableLevels) do
@@ -362,7 +368,7 @@ commands["db.export_gems"] = function()
 						nameSpec = gemData.name,
 						level = lvl,
 						quality = 0,
-					})
+					}, nil, dbTooltipOpts)
 					if tt then
 						if snapSet[lvl] then
 							levelTooltips[tostring(lvl)] = tt
@@ -378,7 +384,7 @@ commands["db.export_gems"] = function()
 						nameSpec = gemData.name,
 						level = defaultLevel,
 						quality = 0,
-					})
+					}, nil, dbTooltipOpts)
 					if defaultTooltip then
 						levelTooltips[tostring(defaultLevel)] = defaultTooltip
 						if not snapSet[defaultLevel] then
@@ -400,7 +406,7 @@ commands["db.export_gems"] = function()
 							nameSpec = gemData.name,
 							level = lvl,
 							quality = 20,
-						})
+						}, nil, dbTooltipOpts)
 						if tt20 then
 							q20Tooltips[tostring(lvl)] = tt20
 						end

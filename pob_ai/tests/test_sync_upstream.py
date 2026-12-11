@@ -183,3 +183,42 @@ def test_validate_manifest_sources_allows_poe2db_outage_when_local_keywords_pres
     }
     with pytest.raises(su.SyncError, match="repoe-keywords"):
         su.validate_manifest_sources(broken)
+
+
+def test_inspect_client_overlays_detects_active_stale_and_retired(
+    tmp_path: Path,
+) -> None:
+    import gzip
+    import json
+
+    poe2_hist = tmp_path / "pob_ai" / "web" / "data" / "db_history" / "poe2"
+    poe2_hist.mkdir(parents=True)
+    payload = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "overlayPolicy": {
+            "basePobRevision": "a" * 40,
+            "basePobVersion": "0.24.0",
+            "targetGameVersion": "1.0.0",
+            "retiresAtPobVersion": "0.25.0",
+        },
+        "entries": [],
+    }
+    (poe2_hist / "client_gems_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(payload).encode("utf-8"))
+    )
+
+    active = su.inspect_client_overlays(
+        tmp_path, poe2_version="0.24.0", poe2_revision="a" * 40
+    )
+    assert active[0]["status"] == "active"
+
+    stale = su.inspect_client_overlays(
+        tmp_path, poe2_version="0.24.0", poe2_revision="b" * 40
+    )
+    assert stale[0]["status"] == "stale_revision"
+
+    retired = su.inspect_client_overlays(
+        tmp_path, poe2_version="0.25.0", poe2_revision="c" * 40
+    )
+    assert retired[0]["status"] == "retired"

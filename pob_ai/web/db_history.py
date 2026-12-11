@@ -141,7 +141,10 @@ def project_gem(detail: Mapping[str, Any]) -> dict[str, Any]:
     fields: dict[str, Any] = {"defaultLevel": default_level}
     if isinstance(tooltip.get("description"), str) and tooltip["description"].strip():
         fields["description"] = tooltip["description"].strip()
-    lines: dict[str, list[str]] = {"quality": _text_lines(tooltip.get("qualityStats"))}
+    lines: dict[str, list[str]] = {
+        "quality": _text_lines(tooltip.get("qualityStats")),
+        "altQuality": _text_lines(tooltip.get("altQualityStats")),
+    }
     for level in sorted({1, default_level, max(table)} & set(table)):
         row = table[level]
         for key, value in row.items():

@@ -72,6 +72,8 @@ export interface GemTooltipData {
   description?: string | null;
   statSets?: GemTooltipStatSet[];
   qualityStats?: GemTooltipStatLine[];
+  /** PoE 2 젬링 리저네어(Gemling Legionnaire) 전용 20% 추가 퀄리티 효과 */
+  altQualityStats?: GemTooltipStatLine[];
   secondary?: GemTooltipData | null;
   flavourText?: string[];
 }

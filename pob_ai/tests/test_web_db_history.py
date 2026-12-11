@@ -22,6 +22,9 @@ from pob_ai.games import GameId
 from pob_ai.web import db_history
 from pob_ai.web.build_db_bundle import (
     GameSections,
+    _evaluate_client_overlay_policy,
+    _gem_tooltip_from_snapshot,
+    _load_client_gem_diff,
     build_bundles,
     load_game_sections,
     write_game_bundle,
@@ -1067,3 +1070,136 @@ def test_db_exports_report_skipped_entries(engine: Engine, db_bundle_dir: Path) 
         assert isinstance(manifest["exportErrors"], list)
         for error in manifest["exportErrors"]:
             assert set(error) == {"category", "kind", "name", "message"}
+
+
+def test_gem_snapshot_preserves_quality_and_gemling_alt_quality() -> None:
+    """젬 스냅샷 투영·복원 시 일반 퀄리티와 젬링 리저네어 추가 퀄리티가 모두 보존된다."""
+    detail = {
+        "id": "spark",
+        "name": "Spark",
+        "defaultLevel": 20,
+        "levelTable": [{"level": 20, "reqLevel": 90}],
+        "tooltip": {
+            "name": "Spark",
+            "description": "Launches sparks",
+            "qualityStats": [{"text": "Fires +4 Projectiles"}],
+            "altQualityStats": [
+                {"text": "+20% to Critical Damage Bonus", "altQuality": True}
+            ],
+        },
+        "levelTooltips": {
+            "20": {
+                "name": "Spark",
+                "statSets": [
+                    {
+                        "label": "Base",
+                        "stats": [{"text": "Deals 10 to 200 Lightning Damage"}],
+                    }
+                ],
+                "qualityStats": [{"text": "Fires +4 Projectiles"}],
+                "altQualityStats": [
+                    {"text": "+20% to Critical Damage Bonus", "altQuality": True}
+                ],
+            }
+        },
+    }
+    projected = db_history.project_gem(detail)
+    assert projected["lines"]["quality"] == ["Fires +4 Projectiles"]
+    assert projected["lines"]["altQuality"] == ["+20% to Critical Damage Bonus"]
+
+    _, levels, restored = _gem_tooltip_from_snapshot(detail["tooltip"], projected)
+    assert levels == [20]
+    tt = restored["20"]
+    assert tt["qualityStats"] == [{"text": "Fires +4 Projectiles"}]
+    assert tt["altQualityStats"] == [
+        {"text": "+20% to Critical Damage Bonus", "altQuality": True}
+    ]
+
+
+def test_client_overlay_policy_auto_retires_when_pob_catches_up(tmp_path: Path) -> None:
+    """공식 PoB가 overlayPolicy.retiresAtPobVersion에 도달하면 클라이언트 오버레이가 자동 승격(비활성화)된다."""
+    policy = {
+        "basePobRevision": "5" * 40,
+        "basePobVersion": "0.24.0",
+        "targetGameVersion": "1.0.0",
+        "retiresAtPobVersion": "0.25.0",
+    }
+    active, reason, drift = _evaluate_client_overlay_policy(
+        policy, current_pob_version="0.24.0", current_source_revision="5" * 40
+    )
+    assert active is True and reason is None and drift is None
+
+    active_drift, reason_drift, drift_msg = _evaluate_client_overlay_policy(
+        policy, current_pob_version="0.24.0", current_source_revision="6" * 40
+    )
+    assert active_drift is True and reason_drift is None and drift_msg is not None
+
+    retired, retire_reason, _ = _evaluate_client_overlay_policy(
+        policy, current_pob_version="0.25.0", current_source_revision="7" * 40
+    )
+    assert retired is False and retire_reason is not None
+
+    with pytest.raises(ValueError, match="overlayPolicy"):
+        _evaluate_client_overlay_policy(
+            "invalid", current_pob_version="0.24.0", current_source_revision=None
+        )
+
+    poe2_hist = tmp_path / "poe2"
+    poe2_hist.mkdir(parents=True)
+    payload = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "fromVersion": "0.5",
+        "toVersion": "1.0.0",
+        "fromLabel": "PoE2 0.5",
+        "toLabel": "PoE2 1.0.0 (클라이언트 실측)",
+        "fromSnapshotId": "poe2-0.24.0-0_5",
+        "toSnapshotId": "client-1.0.0",
+        "overlayPolicy": policy,
+        "entries": [
+            {
+                "id": "spark",
+                "name": "Spark",
+                "direction": "buff",
+                "changes": [
+                    {
+                        "field": "levels.20.cost",
+                        "before": "50 Mana",
+                        "after": "40 Mana",
+                        "direction": "buff",
+                    }
+                ],
+            }
+        ],
+    }
+    (poe2_hist / "client_gems_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(payload).encode("utf-8"))
+    )
+
+    rows_active = {"gems": {"spark": {"id": "spark", "name": "Spark"}}}
+    details_active: dict[str, dict[str, Any]] = {"gems": {"spark": {"id": "spark"}}}
+    diff_active, retired_active = _load_client_gem_diff(
+        tmp_path,
+        "poe2",
+        rows_active,
+        details_active,
+        current_pob_version="0.24.0",
+        current_source_revision="5" * 40,
+    )
+    assert diff_active is not None and not retired_active
+    assert details_active["gems"]["spark"]["history"][0]["source"] == "client_ggpk"
+
+    rows_retired = {"gems": {"spark": {"id": "spark", "name": "Spark"}}}
+    details_retired: dict[str, dict[str, Any]] = {"gems": {"spark": {"id": "spark"}}}
+    diff_retired, retired_list = _load_client_gem_diff(
+        tmp_path,
+        "poe2",
+        rows_retired,
+        details_retired,
+        current_pob_version="0.25.0",
+        current_source_revision="7" * 40,
+    )
+    assert diff_retired is None
+    assert len(retired_list) == 1
+    assert retired_list[0]["file"] == "client_gems_1_0.json.gz"
+    assert "history" not in details_retired["gems"]["spark"]
