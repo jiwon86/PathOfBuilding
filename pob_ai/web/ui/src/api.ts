@@ -310,7 +310,7 @@ export const api = {
 
   treeAssetsManifest: (game: GameId, treeVersion: string, refresh = false) =>
     requestJson<TreeAssetManifest>(
-      `/api/tree-assets/${encodeURIComponent(game)}/${encodeURIComponent(treeVersion)}/manifest?v=2`,
+      `/api/tree-assets/${encodeURIComponent(game)}/${encodeURIComponent(treeVersion)}/manifest?v=3`,
       refresh ? { cache: "reload" } : undefined,
     ),
 

@@ -35,6 +35,7 @@ pob_ai/web/**
 !pob_ai/web/requirements.txt
 !pob_ai/web/data/
 pob_ai/web/data/**
+!pob_ai/web/data/unique_flavour.json.gz
 !pob_ai/web/data/i18n/
 pob_ai/web/data/i18n/**
 !pob_ai/web/data/i18n/manifest.json
