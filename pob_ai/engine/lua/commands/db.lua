@@ -17,6 +17,16 @@ local MAX_LEVEL_TABLE_LEVEL = 30
 -- 추출 실패 메시지는 매니페스트에 남기므로 스택 추적이 번들을 키우지 않게 이 길이에서 자른다.
 local MAX_ERROR_MESSAGE = 400
 
+-- 지금 PoB는 new("Item"):Item(raw)로 만들고 new()의 추가 인자를 거부한다. PoB2 0.15 이전 태그는 생성자를
+-- newClass 인자로 받아 new("Item", raw)로만 만들 수 있다. 지난 패치 스냅샷을 옛 태그에서 추출하도록 둘 다 지원한다.
+local function newItem(raw)
+	local item = new("Item")
+	if type(item.Item) == "function" then
+		return item:Item(raw)
+	end
+	return new("Item", raw)
+end
+
 local function hasVariantGroups(item)
 	if item.HasVariantGroups then return item:HasVariantGroups() end
 	return item.usesVariantGroups
@@ -64,7 +74,7 @@ local function buildUniqueVariants(item, defaultInfo, errors)
 			})
 		else
 			local ok, variantInfo = pcall(function()
-				local clone = new("Item"):Item(baseRaw)
+				local clone = newItem(baseRaw)
 				clone.variant = idx
 				clone:BuildAndParseRaw()
 				local desc = itemspec.describe(clone, 1)
@@ -90,7 +100,7 @@ end
 
 local function buildNormalBaseItem(listedName, base)
 	local baseName = crafting.itemBaseName(listedName, base)
-	local item = new("Item"):Item()
+	local item = newItem()
 	item.name = baseName
 	item.base = base
 	item.baseName = baseName

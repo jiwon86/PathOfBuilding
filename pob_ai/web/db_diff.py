@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+import math
 import re
 from typing import Any, Literal
 
@@ -32,11 +33,14 @@ _SLOT = re.compile(
 # 여러 수치를 한 값으로 볼 수 있는 유일한 형태: "Adds # to # Fire Damage" 같은 피해 범위.
 _DAMAGE_RANGE = re.compile(r"#\s+to\s+#[^#]*\bdamage\b")
 
-_FLIPPERS = re.compile(r"\b(?:reduced|less)\b")
+# "20% reduced", "30% less"처럼 수치 바로 뒤에 올 때만 뒤집는다("27 Life or less"는 배율이 아니다).
+_FLIPPERS = re.compile(r"#%? (?:reduced|less)\b")
 # 값이 클수록 나쁜 능력치. 효율·회복·사용 횟수처럼 이름은 같아도 좋은 쪽은 제외한다.
 _NEGATIVE_STATS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\btaken\b(?! recouped)"),
-    re.compile(r"\byou take\b"),
+    # 적이 받는 피해는 _AMBIGUOUS가 먼저 거른다. 남는 것은 자신·소환수·토템이 받는 피해다.
+    re.compile(r"\btakes?\b"),
+    re.compile(r"\bpenalt(?:y|ies)\b"),
     re.compile(r"\bcosts?\b(?! efficiency)"),
     re.compile(r"\breservation\b(?! efficiency)"),
     re.compile(r"\brequirements?\b"),
@@ -55,8 +59,14 @@ _AMBIGUOUS: tuple[re.Pattern[str], ...] = (
         r"\benem(?:y|ies)(?: [a-z'-]+){0,4} "
         r"(?:have|has|take|takes|deal|deals|lose|loses|gain|gains|cannot|regenerate)\b"
     ),
-    re.compile(r"\b(?:cannot|can't|unable|instead|converted|random|randomly)\b"),
+    re.compile(
+        r"\b(?:cannot|can't|unable|instead|convert(?:s|ed|ing)?|random|randomly|no)\b"
+    ),
     re.compile(r"\btaken as\b|\bbefore life\b"),
+    # 저주는 적에게 거는 효과라 수치 부호(-8 → -16 Armour)로 좋고 나쁨을 정할 수 없다.
+    re.compile(r"\bcurse inflicts\b|\bcursed (?:enem(?:y|ies)|targets?)\b"),
+    # 간격·분모("every 2 seconds", "delay between", "per 3 Strength")는 비용인지 이득인지 문장에 달렸다.
+    re.compile(r"\bevery #|\bbetween\b|\bper #"),
 )
 _POSITIVE_STATS = re.compile(
     r"\b(?:damage|life|mana|energy shield|armour|evasion|ward|resistances?|critical|crit|"
@@ -110,6 +120,7 @@ _FIELD_POLARITY: dict[str, int] = {
     "lifeTotal": 1,
     "manaTotal": 1,
     "chargesMax": 1,
+    "storedUses": 1,
 }
 # 경로 이름이 "level"이어도 극성이 정해지지 않는 경우는 요구 레벨이 아닌 자리뿐이므로
 # 극성 표는 "requirements.level"처럼 상위 경로를 함께 본다.
@@ -236,10 +247,29 @@ def _lone_line_direction(line: str, *, added: bool) -> ChangeDirection:
     return _judge(trend, polarity)
 
 
-def diff_lines(
-    field: str, before: Sequence[str], after: Sequence[str]
-) -> list[dict[str, Any]]:
-    """두 문구 목록을 같은 줄 → 같은 틀(수치만 다름) → 남은 줄 순서로 맞춰 본다."""
+def _same_in_metres(old: str, new: str) -> bool:
+    """단위 표기만 미터로 바뀌고 값은 같은 줄("+2 to Melee Strike Range" ↔ "+0.2 metres to …")."""
+    old_template, old_slots = line_template(old)
+    new_template, new_slots = line_template(new)
+    if not old_slots or len(old_slots) != len(new_slots):
+        return False
+    for units, metres, unit_slots, metre_slots in (
+        (old_template, new_template, old_slots, new_slots),
+        (new_template, old_template, new_slots, old_slots),
+    ):
+        if " metres" in metres and metres.replace(" metres", "", 1) == units:
+            return all(
+                math.isclose(unit[0], metre[0] * 10, abs_tol=1e-6)
+                and math.isclose(unit[1], metre[1] * 10, abs_tol=1e-6)
+                for unit, metre in zip(unit_slots, metre_slots, strict=True)
+            )
+    return False
+
+
+def _unmatched(
+    before: Sequence[str], after: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    """두 목록에서 같은 줄을 하나씩 지우고, 남은 줄을 각자의 원래 순서대로 돌려준다."""
     remaining_after = Counter(after)
     old_rest: list[str] = []
     for line in before:
@@ -254,22 +284,64 @@ def diff_lines(
             remaining_before[line] -= 1
         else:
             new_rest.append(line)
+    return old_rest, new_rest
 
-    by_template: dict[str, list[str]] = {}
-    for line in new_rest:
-        by_template.setdefault(line_template(line)[0], []).append(line)
+
+def _take_same(
+    old_rest: list[tuple[str, str]], new_rest: list[tuple[str, str]]
+) -> list[tuple[str, str, str]]:
+    """남은 줄끼리 맞춘다. 단위 표기만 바뀐 줄은 지우고, 같은 틀(수치만 다름)은 짝으로 돌려준다.
+
+    줄은 (필드, 문구)이고, 짝은 (새 필드, 이전 문구, 새 문구)다. 맞춘 줄은 두 목록에서 빠진다.
+    """
+    for old in list(old_rest):
+        same = next((new for new in new_rest if _same_in_metres(old[1], new[1])), None)
+        if same is not None:
+            old_rest.remove(old)
+            new_rest.remove(same)
+    pairs: list[tuple[str, str, str]] = []
+    for old in list(old_rest):
+        template = line_template(old[1])[0]
+        match = next(
+            (new for new in new_rest if line_template(new[1])[0] == template), None
+        )
+        if match is not None:
+            old_rest.remove(old)
+            new_rest.remove(match)
+            pairs.append((match[0], old[1], match[1]))
+    return pairs
+
+
+def _diff_line_group(
+    group: Sequence[tuple[str, Sequence[str], Sequence[str]]],
+) -> list[dict[str, Any]]:
+    """줄이 서로 오갈 수 있는 필드 묶음의 (필드, 이전 문구, 새 문구) 목록을 비교한다.
+
+    필드마다 같은 줄 → 단위 표기만 바뀐 줄 → 같은 틀(수치만 다름) 순서로 맞춘 뒤, 남은 줄을 묶음의
+    다른 필드와 같은 순서로 다시 맞춘다. 젬 능력치 묶음 이름이 바뀌거나 쪼개져 옮겨진 줄은 변경이 아니다.
+    """
     changes: list[dict[str, Any]] = []
-    removed: list[str] = []
-    for line in old_rest:
-        candidates = by_template.get(line_template(line)[0])
-        if candidates:
-            changes.append(_line_change(field, line, candidates.pop(0)))
-        else:
-            removed.append(line)
-    added = [line for lines in by_template.values() for line in lines]
-    # 같은 필드에서 줄이 빠지고 다른 줄이 들어왔다면 문구 리워크이므로 방향을 판정하지 않는다.
+    removed: list[tuple[str, str]] = []
+    added: list[tuple[str, str]] = []
+    for field, before, after in group:
+        old_rest, new_rest = _unmatched(before, after)
+        old_lines = [(field, line) for line in old_rest]
+        new_lines = [(field, line) for line in new_rest]
+        for new_field, old, new in _take_same(old_lines, new_lines):
+            changes.append(_line_change(new_field, old, new))
+        removed.extend(old_lines)
+        added.extend(new_lines)
+    if len(group) > 1:
+        for gone in list(removed):
+            moved = next((new for new in added if new[1] == gone[1]), None)
+            if moved is not None:
+                removed.remove(gone)
+                added.remove(moved)
+        for new_field, old, new in _take_same(removed, added):
+            changes.append(_line_change(new_field, old, new))
+    # 묶음에서 줄이 빠지고 다른 줄이 들어왔다면 문구 리워크이므로 방향을 판정하지 않는다.
     rework = bool(removed) and bool(added)
-    for line in removed:
+    for field, line in removed:
         changes.append(
             {
                 "field": field,
@@ -280,7 +352,7 @@ def diff_lines(
                 else _lone_line_direction(line, added=False),
             }
         )
-    for line in sorted(added, key=after.index):
+    for field, line in added:
         changes.append(
             {
                 "field": field,
@@ -292,6 +364,13 @@ def diff_lines(
             }
         )
     return changes
+
+
+def diff_lines(
+    field: str, before: Sequence[str], after: Sequence[str]
+) -> list[dict[str, Any]]:
+    """두 문구 목록을 같은 줄 → 단위 표기만 바뀐 줄 → 같은 틀(수치만 다름) → 남은 줄 순서로 맞춰 본다."""
+    return _diff_line_group([(field, before, after)])
 
 
 def _is_number(value: Any) -> bool:
@@ -326,6 +405,30 @@ def _scalar_change(path: str, before: Any, after: Any) -> dict[str, Any]:
     return change
 
 
+_LEVEL_PATH = re.compile(r"^levels\.(\d+)\.")
+# 젬 한 레벨의 능력치 묶음들(project_gem의 levels.{L}.stats.{label}, levels.{L}.primary). 패치마다
+# 묶음 이름이 바뀌거나 쪼개지며 줄이 묶음 사이를 옮겨 다니므로, 같은 레벨의 묶음들은 함께 맞춘다.
+_LEVEL_LINES = re.compile(r"^(levels\.\d+)\.(?:primary|stats\..+)$")
+
+
+def _zero_like(value: Any) -> bool:
+    """값이 없거나 0인 필드(0, "0 Mana"). 옛 PoB는 0을 적지 않았으므로 둘은 같은 값이다."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, str):
+        return line_template(value)[1] == ((0.0, 0.0),)
+    return False
+
+
+def _levels(entity: Mapping[str, Any]) -> set[str]:
+    paths = [*(entity.get("fields") or {}), *(entity.get("lines") or {})]
+    return {match.group(1) for path in paths if (match := _LEVEL_PATH.match(path))}
+
+
 def diff_entity(
     before: Mapping[str, Any],
     after: Mapping[str, Any],
@@ -333,30 +436,57 @@ def diff_entity(
     field_paths: frozenset[str] | None = None,
     line_paths: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """한 항목의 두 버전을 비교한다. 경로 집합이 주어지면 그 안의 경로만 본다."""
+    """한 항목의 두 버전을 비교한다. 경로 집합이 주어지면 그 안의 경로만 본다.
+
+    레벨 묶음(`levels.{L}.…`)은 두 버전 모두 그 레벨이 있을 때만 비교한다. 최고 레벨이나 툴팁
+    레벨이 바뀌어 한쪽에만 생긴 레벨은 같은 레벨끼리의 변경이 아니기 때문이다.
+    """
+    shared_levels = _levels(before) & _levels(after)
+
+    def comparable(path: str, allowed: frozenset[str] | None) -> bool:
+        if allowed is not None and path not in allowed:
+            return False
+        match = _LEVEL_PATH.match(path)
+        return match is None or match.group(1) in shared_levels
+
     changes: list[dict[str, Any]] = []
     old_fields = before.get("fields") or {}
     new_fields = after.get("fields") or {}
     for path in sorted(set(old_fields) | set(new_fields)):
-        if field_paths is not None and path not in field_paths:
+        if not comparable(path, field_paths):
             continue
         old, new = old_fields.get(path), new_fields.get(path)
-        if old != new:
+        if old != new and not (_zero_like(old) and _zero_like(new)):
             changes.append(_scalar_change(path, old, new))
     old_lines = before.get("lines") or {}
     new_lines = after.get("lines") or {}
+    groups: dict[str, list[tuple[str, Sequence[str], Sequence[str]]]] = {}
     for path in sorted(set(old_lines) | set(new_lines)):
-        if line_paths is not None and path not in line_paths:
+        if not comparable(path, line_paths):
             continue
-        changes.extend(
-            diff_lines(path, old_lines.get(path) or [], new_lines.get(path) or [])
+        match = _LEVEL_LINES.match(path)
+        groups.setdefault(match.group(1) if match else path, []).append(
+            (path, old_lines.get(path) or [], new_lines.get(path) or [])
         )
+    for group in groups.values():
+        changes.extend(_diff_line_group(group))
     return changes
 
 
+# 균형이 아니라 글만 바뀌는 필드. 다른 변경이 있으면 항목 방향을 정할 때 빼고 본다.
+_INFORMATIONAL_FIELDS = frozenset({"description"})
+
+
 def entry_direction(changes: Iterable[Mapping[str, Any]]) -> ChangeDirection | None:
-    """변경 목록 전체의 방향. 모두 buff/모두 nerf일 때만 그 방향이고, 섞이면 adjusted."""
-    directions = {str(change["direction"]) for change in changes}
+    """변경 목록 전체의 방향. 모두 buff/모두 nerf일 때만 그 방향이고, 섞이면 adjusted.
+
+    설명 문구만 바뀐 항목은 adjusted이고, 수치 변경과 함께 바뀐 설명은 방향을 흐리지 않는다.
+    """
+    listed = list(changes)
+    weighed = [
+        change for change in listed if change.get("field") not in _INFORMATIONAL_FIELDS
+    ]
+    directions = {str(change["direction"]) for change in weighed or listed}
     if not directions:
         return None
     if directions == {"buff"}:

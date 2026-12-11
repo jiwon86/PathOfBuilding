@@ -392,18 +392,15 @@ class CaptureResult:
     created: bool
 
 
-def capture_snapshot(
-    history_dir: Path,
+def _prepared_snapshot(
     game: GameId,
     content: Mapping[str, Any],
     *,
     pob_version: Any,
     tree_version: Any,
     source_revision: Any,
-    captured_at: int | None = None,
-    label: str | None = None,
-) -> CaptureResult:
-    """스냅샷을 보관소에 추가한다. 마지막 스냅샷과 내용이 같으면 그 스냅샷을 그대로 돌려준다."""
+) -> tuple[str, str, str, bytes, str]:
+    """캡처 입력을 검증해 (pobVersion, treeVersion, sourceRevision, 원문, sha256)을 돌려준다."""
     pob_version = _require_text("pobVersion", pob_version)
     tree_version = _require_text("treeVersion", tree_version)
     source_revision = _require_text(
@@ -417,15 +414,23 @@ def capture_snapshot(
             f"{game} 스냅샷 내용의 schemaVersion/game이 맞지 않습니다"
         )
     raw = encode_snapshot(content)
-    digest = sha256(raw).hexdigest()
-    metas = load_archive(history_dir, game)
-    if metas and metas[-1]["sha256"] == digest:
-        return CaptureResult(meta=metas[-1], created=False)
-    when = int(time.time()) if captured_at is None else int(captured_at)
-    if metas and when < metas[-1]["capturedAt"]:
-        raise HistoryArchiveError(
-            f"캡처 시각 {when}이 마지막 스냅샷 {metas[-1]['snapshotId']}보다 이릅니다"
-        )
+    return pob_version, tree_version, source_revision, raw, sha256(raw).hexdigest()
+
+
+def _new_snapshot_meta(
+    game: GameId,
+    metas: Sequence[Mapping[str, Any]],
+    content: Mapping[str, Any],
+    raw: bytes,
+    digest: str,
+    *,
+    pob_version: str,
+    tree_version: str,
+    source_revision: str,
+    captured_at: int,
+    label: str | None,
+) -> dict[str, Any]:
+    """새 스냅샷 메타데이터. 같은 버전 ID가 이미 있으면 -r2, -r3 …을 붙인다."""
     base_id = _snapshot_id(game, pob_version, tree_version)
     used = {meta["snapshotId"] for meta in metas}
     snapshot_id, revision = base_id, 1
@@ -436,22 +441,132 @@ def capture_snapshot(
         f"{_GAME_LABELS[game]} {tree_version.replace('_', '.')} · PoB {pob_version}"
         + (f" (r{revision})" if revision > 1 else "")
     )
-    meta: dict[str, Any] = {
+    return {
         "snapshotId": snapshot_id,
         "pobVersion": pob_version,
         "treeVersion": tree_version,
         "sourceRevision": source_revision,
-        "capturedAt": when,
+        "capturedAt": captured_at,
         "label": (label or "").strip() or default_label,
         "counts": snapshot_counts(content),
         "file": f"{snapshot_id}.json.gz",
         "sha256": digest,
         "bytes": len(raw),
     }
+
+
+def _store_snapshot(
+    history_dir: Path,
+    game: GameId,
+    meta: Mapping[str, Any],
+    raw: bytes,
+    ordered_metas: Sequence[Mapping[str, Any]],
+) -> None:
+    """스냅샷 파일을 먼저 쓰고 매니페스트를 바꾼다(중간에 멈춰도 매니페스트는 온전하다)."""
     game_dir = history_dir / game
     _atomic_write(game_dir / meta["file"], gzip.compress(raw, compresslevel=9, mtime=0))
     _atomic_write(
-        game_dir / "manifest.json", _archive_manifest_bytes(game, [*metas, meta])
+        game_dir / "manifest.json", _archive_manifest_bytes(game, ordered_metas)
+    )
+
+
+def capture_snapshot(
+    history_dir: Path,
+    game: GameId,
+    content: Mapping[str, Any],
+    *,
+    pob_version: Any,
+    tree_version: Any,
+    source_revision: Any,
+    captured_at: int | None = None,
+    label: str | None = None,
+) -> CaptureResult:
+    """스냅샷을 보관소 끝에 추가한다. 마지막 스냅샷과 내용이 같으면 그 스냅샷을 그대로 돌려준다."""
+    pob_version, tree_version, source_revision, raw, digest = _prepared_snapshot(
+        game,
+        content,
+        pob_version=pob_version,
+        tree_version=tree_version,
+        source_revision=source_revision,
+    )
+    metas = load_archive(history_dir, game)
+    if metas and metas[-1]["sha256"] == digest:
+        return CaptureResult(meta=metas[-1], created=False)
+    when = int(time.time()) if captured_at is None else int(captured_at)
+    if metas and when < metas[-1]["capturedAt"]:
+        raise HistoryArchiveError(
+            f"캡처 시각 {when}이 마지막 스냅샷 {metas[-1]['snapshotId']}보다 이릅니다"
+        )
+    meta = _new_snapshot_meta(
+        game,
+        metas,
+        content,
+        raw,
+        digest,
+        pob_version=pob_version,
+        tree_version=tree_version,
+        source_revision=source_revision,
+        captured_at=when,
+        label=label,
+    )
+    _store_snapshot(history_dir, game, meta, raw, [*metas, meta])
+    return CaptureResult(meta=meta, created=True)
+
+
+def backfill_snapshot(
+    history_dir: Path,
+    game: GameId,
+    content: Mapping[str, Any],
+    *,
+    pob_version: Any,
+    tree_version: Any,
+    source_revision: Any,
+    captured_at: int,
+    label: str | None = None,
+) -> CaptureResult:
+    """지난 버전 스냅샷을 capturedAt 순서 자리에 끼워 넣는다(PoB 릴리즈 태그 소급 캡처).
+
+    보관소 어디에든 같은 내용이 있으면 쓰지 않는다. 같은 커밋이 다른 내용으로 이미 있으면
+    스냅샷 형식이 바뀐 것이므로 하나를 조용히 고르지 않고 실패한다.
+    """
+    pob_version, tree_version, source_revision, raw, digest = _prepared_snapshot(
+        game,
+        content,
+        pob_version=pob_version,
+        tree_version=tree_version,
+        source_revision=source_revision,
+    )
+    if isinstance(captured_at, bool) or not isinstance(captured_at, int):
+        raise HistoryArchiveError(
+            "소급 스냅샷에는 정수 capturedAt(커밋 시각)이 필요합니다"
+        )
+    metas = load_archive(history_dir, game)
+    same = next((meta for meta in metas if meta["sha256"] == digest), None)
+    if same is not None:
+        return CaptureResult(meta=same, created=False)
+    clash = next(
+        (meta for meta in metas if meta["sourceRevision"] == source_revision), None
+    )
+    if clash is not None:
+        raise HistoryArchiveError(
+            f"커밋 {source_revision}의 스냅샷 {clash['snapshotId']}이 이미 다른 내용으로 있습니다"
+        )
+    meta = _new_snapshot_meta(
+        game,
+        metas,
+        content,
+        raw,
+        digest,
+        pob_version=pob_version,
+        tree_version=tree_version,
+        source_revision=source_revision,
+        captured_at=captured_at,
+        label=label,
+    )
+    # 보관소는 capturedAt 오름차순이므로 같은 시각까지 지난 자리에 넣는다.
+    position = sum(1 for existing in metas if existing["capturedAt"] <= captured_at)
+    _store_snapshot(
+        history_dir, game, meta, raw, [*metas[:position], meta, *metas[position:]]
     )
     return CaptureResult(meta=meta, created=True)
 

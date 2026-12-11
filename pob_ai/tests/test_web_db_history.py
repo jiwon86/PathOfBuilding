@@ -35,6 +35,7 @@ from pob_ai.web.db_diff import (
 )
 from pob_ai.web.db_history import (
     HistoryArchiveError,
+    backfill_snapshot,
     capture_snapshot,
     load_archive,
     pob_variant_history,
@@ -198,6 +199,54 @@ def patched_bundle(
             "12% of Physical Damage taken as Fire Damage",
             "adjusted",
         ),
+        # 지난 패치 젬 문구에서 확인한 오판들: 저주 수치, 페널티 감소, 자신이 받는 피해,
+        # 수치 뒤가 아닌 "less", 간격·분모, 부정문, 전환 비율은 극성이 다르거나 정할 수 없다.
+        (
+            "Curse inflicts -18% to Chaos Resistance",
+            "Curse inflicts -35% to Chaos Resistance",
+            "adjusted",
+        ),
+        (
+            "80% reduced Movement Speed Penalty from",
+            "100% reduced Movement Speed Penalty from",
+            "buff",
+        ),
+        (
+            "Minions from Supported Skills take 30% of their maximum Life as Fire Damage per second",
+            "Minions from Supported Skills take 10% of their maximum Life as Fire Damage per second",
+            "buff",
+        ),
+        (
+            "Can target Minions with 27 Life or less",
+            "Can target Minions with 30 Life or less",
+            "buff",
+        ),
+        (
+            "Supported Skills deal 50% less Damage with Hits",
+            "Supported Skills deal 30% less Damage with Hits",
+            "buff",
+        ),
+        (
+            "Consumes a Power Charge every 2 seconds to",
+            "Consumes a Power Charge every 1.5 seconds to",
+            "adjusted",
+        ),
+        (
+            "2.55 second duration between gaining Ghost Shrouds",
+            "5.1 second duration between gaining Ghost Shrouds",
+            "adjusted",
+        ),
+        ("per 3 of your Strength", "per 1 of your Strength", "adjusted"),
+        (
+            "First 2 minions summoned have no base spirit reservation",
+            "First 3 minions summoned have no base spirit reservation",
+            "adjusted",
+        ),
+        (
+            "Converts 60% of Physical Damage to Fire Damage",
+            "Converts 80% of Physical Damage to Fire Damage",
+            "adjusted",
+        ),
     ],
 )
 def test_modified_line_direction(before: str, after: str, direction: str) -> None:
@@ -286,6 +335,125 @@ def test_entity_direction_requires_one_polarity() -> None:
         "nerf",
         4,
     )
+
+
+def test_unit_rewrites_and_zero_values_are_not_changes() -> None:
+    """옛 PoB가 적지 않던 0과 미터 단위로 바뀐 표기는 같은 값이므로 변경이 아니다."""
+    assert (
+        diff_lines(
+            "levels.30.primary",
+            ["+2 to Melee Strike Range"],
+            ["+0.2 metres to Melee Strike Range"],
+        )
+        == []
+    )
+    # 단위가 바뀌면서 값도 달라졌다면 변경으로 남는다.
+    assert (
+        diff_lines(
+            "levels.30.primary",
+            ["+2 to Melee Strike Range"],
+            ["+0.3 metres to Melee Strike Range"],
+        )
+        != []
+    )
+
+    def entity(**fields: Any) -> dict[str, Any]:
+        return {"name": "X", "fields": fields, "lines": {}}
+
+    assert diff_entity(entity(**{"requirements.level": 0}), entity()) == []
+    assert diff_entity(entity(), entity(**{"levels.20.cost": "0 Mana"})) == []
+    [level] = diff_entity(entity(**{"requirements.level": 5}), entity())
+    assert (level["field"], level["kind"]) == ("requirements.level", "removed")
+    [cost] = diff_entity(
+        entity(**{"levels.20.cost": "0 Mana"}),
+        entity(**{"levels.20.cost": "4 Mana"}),
+    )
+    assert cost["direction"] == "nerf"
+
+
+def test_gem_levels_compare_like_with_like() -> None:
+    """젬은 두 버전에 모두 있는 레벨만 비교하고, 한 레벨의 능력치 묶음 사이로 옮겨진 줄은 따라간다."""
+    before: dict[str, Any] = {
+        "name": "G",
+        "fields": {"levels.1.cost": "10 Mana", "levels.20.cost": "20 Mana"},
+        "lines": {
+            "levels.20.stats.Arrow": [
+                "200% increased Critical Damage Bonus",
+                "Deals 10 to 20 Fire Damage",
+            ],
+            "levels.20.stats.Explosion": ["Explosion radius is 2 metres"],
+        },
+    }
+    # 최고 레벨이 20 → 30으로 바뀌면 레벨 20과 30의 값은 같은 레벨끼리의 변경이 아니다.
+    longer = {
+        "name": "G",
+        "fields": {"levels.1.cost": "8 Mana", "levels.30.cost": "30 Mana"},
+        "lines": {"levels.30.primary": ["Explosion radius is 3 metres"]},
+    }
+    [cost] = diff_entity(before, longer)
+    assert (cost["field"], cost["direction"]) == ("levels.1.cost", "buff")
+
+    # 묶음 이름이 바뀌거나("Arrow" → "Projectile") 쪼개져 옮겨진 줄은 같은 문구면 변경이 아니고,
+    # 수치가 달라졌으면 새 묶음 이름으로 수치 변경 한 건이 된다.
+    regrouped: dict[str, Any] = {
+        "name": "G",
+        "fields": {"levels.1.cost": "10 Mana", "levels.20.cost": "20 Mana"},
+        "lines": {
+            "levels.20.stats.Projectile": ["200% increased Critical Damage Bonus"],
+            "levels.20.stats.Wall": ["Deals 12 to 24 Fire Damage"],
+            "levels.20.stats.Explosion": ["Explosion radius is 2.4 metres"],
+        },
+    }
+    changes = diff_entity(before, regrouped)
+    assert [(c["field"], c["kind"], c["direction"]) for c in changes] == [
+        ("levels.20.stats.Explosion", "modified", "buff"),
+        ("levels.20.stats.Wall", "modified", "buff"),
+    ]
+    assert entry_direction(changes) == "buff"
+
+    # 한 레벨에서 줄이 빠지고 다른 줄이 들어왔다면 묶음이 달라도 문구 리워크다.
+    reworked = {
+        **regrouped,
+        "lines": {
+            **before["lines"],
+            "levels.20.stats.Arrow": ["Deals 10 to 20 Fire Damage"],
+            "levels.20.stats.Bolt": ["Fires 3 Projectiles"],
+        },
+    }
+    assert [
+        (c["field"], c["kind"], c["direction"]) for c in diff_entity(before, reworked)
+    ] == [
+        ("levels.20.stats.Arrow", "removed", "adjusted"),
+        ("levels.20.stats.Bolt", "added", "adjusted"),
+    ]
+
+    # 레벨 묶음이 아닌 필드(아이템 고유 속성과 추가 속성)는 서로 맞추지 않는다.
+    item_old = {"name": "I", "fields": {}, "lines": {"implicits": ["+10 to Strength"]}}
+    item_new = {"name": "I", "fields": {}, "lines": {"explicits": ["+10 to Strength"]}}
+    assert [c["kind"] for c in diff_entity(item_old, item_new)] == ["added", "removed"]
+
+
+def test_description_text_does_not_set_direction() -> None:
+    """설명 문구는 수치 변경의 방향을 흐리지 않고, 설명만 바뀌면 adjusted다."""
+    before: dict[str, Any] = {
+        "name": "G",
+        "fields": {"description": "Fires a bolt.", "levels.20.cost": "20 Mana"},
+        "lines": {},
+    }
+    cheaper = {
+        "name": "G",
+        "fields": {
+            "description": "Fires a bolt that chains.",
+            "levels.20.cost": "16 Mana",
+        },
+        "lines": {},
+    }
+    assert entry_direction(diff_entity(before, cheaper)) == "buff"
+    reworded = {
+        **before,
+        "fields": {**before["fields"], "description": "Fires an arc."},
+    }
+    assert entry_direction(diff_entity(before, reworded)) == "adjusted"
 
 
 def test_snapshot_diff_on_real_data(db_bundle_dir: Path) -> None:
@@ -384,6 +552,79 @@ def test_capture_is_idempotent_and_revisions_changed_content(
         read_snapshot(history_dir / "poe1", second.meta, "poe1")
 
 
+def test_backfill_inserts_past_snapshots_in_time_order(
+    db_bundle_dir: Path, tmp_path: Path
+) -> None:
+    """지난 릴리즈 태그 스냅샷은 capturedAt 자리에 끼우고, 같은 내용이나 같은 커밋은 다시 쓰지 않는다."""
+    content = _current_content(load_game_sections(db_bundle_dir, "poe1"))
+    history_dir = tmp_path / "history"
+    current = capture_snapshot(history_dir, "poe1", content, captured_at=500, **_POB)
+    past, _ = _previous_patch(content)
+    oldest = {
+        "pob_version": "2.60.0",
+        "tree_version": "3_28",
+        "source_revision": "c" * 40,
+    }
+    first = backfill_snapshot(history_dir, "poe1", past, captured_at=100, **oldest)
+    assert first.created
+    assert first.meta["snapshotId"] == "poe1-2.60.0-3_28"
+    assert first.meta["label"] == "PoE1 3.28 · PoB 2.60.0"
+    assert read_snapshot(history_dir / "poe1", first.meta, "poe1") == past
+
+    middle_content = copy.deepcopy(past)
+    middle_content["categories"]["items"].pop(
+        min(middle_content["categories"]["items"])
+    )
+    middle = {
+        "pob_version": "2.65.0",
+        "tree_version": "3_29",
+        "source_revision": "d" * 40,
+    }
+    second = backfill_snapshot(
+        history_dir, "poe1", middle_content, captured_at=300, **middle
+    )
+    assert [m["snapshotId"] for m in load_archive(history_dir, "poe1")] == [
+        "poe1-2.60.0-3_28",
+        "poe1-2.65.0-3_29",
+        current.meta["snapshotId"],
+    ]
+    assert second.meta["capturedAt"] == 300
+
+    # 보관소 어디에든 같은 내용이 있거나 같은 커밋을 다시 넣으면 아무것도 쓰지 않는다.
+    archive_bytes = (history_dir / "poe1" / "manifest.json").read_bytes()
+    again = backfill_snapshot(
+        history_dir, "poe1", copy.deepcopy(past), captured_at=100, **oldest
+    )
+    assert (again.created, again.meta) == (False, first.meta)
+    newer_copy = backfill_snapshot(
+        history_dir,
+        "poe1",
+        copy.deepcopy(content),
+        captured_at=50,
+        pob_version="2.50.0",
+        tree_version="3_27",
+        source_revision="e" * 40,
+    )
+    assert (newer_copy.created, newer_copy.meta) == (False, current.meta)
+    assert (history_dir / "poe1" / "manifest.json").read_bytes() == archive_bytes
+
+    # 같은 커밋이 다른 내용이면(스냅샷 형식이 바뀐 것) 하나를 고르지 않고 실패한다.
+    unseen = copy.deepcopy(past)
+    unseen["categories"]["items"].pop(max(unseen["categories"]["items"]))
+    with pytest.raises(HistoryArchiveError, match="다른 내용"):
+        backfill_snapshot(history_dir, "poe1", unseen, captured_at=100, **oldest)
+    with pytest.raises(HistoryArchiveError, match="capturedAt"):
+        backfill_snapshot(
+            history_dir,
+            "poe1",
+            unseen,
+            captured_at=True,
+            pob_version="2.61.0",
+            tree_version="3_28",
+            source_revision="f" * 40,
+        )
+
+
 def test_capture_cli_reads_a_built_bundle(
     db_bundle_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -473,29 +714,44 @@ def test_pob_variant_history_follows_patch_order(db_bundle_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_single_snapshot_bundle_has_no_latest_changes(db_bundle_dir: Path) -> None:
-    """스냅샷이 하나뿐이면 최근 변경 표시는 없고 상세 이력은 PoB 변형뿐이다."""
+def test_bundle_history_summary_follows_the_archive(db_bundle_dir: Path) -> None:
+    """최근 변경 표시는 보관소 마지막 두 스냅샷의 비교이고, 스냅샷이 하나뿐이면 없다.
+
+    지난 패치를 소급 백필한 게임은 상세 이력에 패치 구간마다 한 건씩 최신순으로 쌓인다.
+    """
     store = DbStore(db_bundle_dir)
     for game in _GAMES:
         metas = store.snapshot_metas(game)
-        if len(metas) != 1:
-            pytest.skip(
-                f"{game} 보관소에 스냅샷이 {len(metas)}개라 기준선 상태가 아닙니다"
-            )
+        ids = [meta["snapshotId"] for meta in metas]
         index = json.loads(store.get_index_blob(game).raw)
-        assert index["historyMeta"]["snapshotCount"] == 1
-        assert index["historyMeta"]["latestSnapshotId"] == metas[0]["snapshotId"]
-        assert index["historyMeta"]["latestDiffCounts"] is None
-        assert not any(
-            "latestChange" in row
-            for category in ("items", "gems", "socketables")
-            for row in index[category]
-        )
         history = json.loads(store.get_history_blob(game).raw)
-        assert history["latestDiff"] is None
-        assert [m["snapshotId"] for m in history["snapshots"]] == [
-            metas[0]["snapshotId"]
-        ]
+        assert index["historyMeta"]["snapshotCount"] == len(ids)
+        assert index["historyMeta"]["latestSnapshotId"] == ids[-1]
+        assert [m["snapshotId"] for m in history["snapshots"]] == ids
+        if len(ids) == 1:
+            assert index["historyMeta"]["latestDiffCounts"] is None
+            assert history["latestDiff"] is None
+            assert not any(
+                "latestChange" in row
+                for category in ("items", "gems", "socketables")
+                for row in index[category]
+            )
+        else:
+            latest = history["latestDiff"]
+            assert (latest["fromSnapshotId"], latest["toSnapshotId"]) == (
+                ids[-2],
+                ids[-1],
+            )
+            assert index["historyMeta"]["latestDiffCounts"] == latest["counts"]
+            spark = json.loads(store.get_detail_blob(game, "gems", "spark").raw)  # type: ignore[union-attr]
+            spans = [
+                (ids.index(entry["fromSnapshotId"]), ids.index(entry["toSnapshotId"]))
+                for entry in spark["history"]
+                if entry["source"] == "snapshot"
+            ]
+            assert len(spans) >= 2
+            assert all(end == start + 1 for start, end in spans)
+            assert spans == sorted(spans, reverse=True)
         # 목록 행 요약: 유니크는 고유 옵션 2줄까지, 방어구는 방어 유형, 젬은 설명 한 줄.
         unique = next(
             row
