@@ -83,7 +83,7 @@ def main() -> None:
     # Let ClientLimits see the transport peer before it evaluates forwarding headers.
     uvicorn.run(
         app, host=args.host, port=args.port, log_level="info", proxy_headers=False,
-        access_log=not args.public,
+        access_log=not args.public, timeout_graceful_shutdown=8,
     )
 
 

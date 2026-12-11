@@ -9,7 +9,8 @@ from weakref import ref
 
 import pytest
 
-from pob_ai.engine import Engine, EngineError, worker_status
+from pob_ai.engine import Engine, EngineError, default_poe2_repo_root, worker_status
+from pob_ai.games import GameId
 from pob_ai.web.session_store import SessionStore
 from pob_ai.web.sessions import WebSessionManager
 
@@ -212,8 +213,8 @@ def test_cold_lookup_cannot_publish_a_snapshot_removed_during_load(
     read, resume = Event(), Event()
 
     class PausedStore(SessionStore):
-        def get(self, sid: str) -> dict[str, Any] | None:
-            row = super().get(sid)
+        def get(self, sid: str, *, touch: bool = True) -> dict[str, Any] | None:
+            row = super().get(sid, touch=touch)
             read.set()
             if not resume.wait(timeout=15):
                 raise TimeoutError("The test did not resume the SQLite snapshot lookup")
@@ -244,3 +245,97 @@ def test_cold_lookup_cannot_publish_a_snapshot_removed_during_load(
                 lookup.result(timeout=5)
     finally:
         manager.close_all()
+
+
+def test_handoff_resets_build_and_preserves_independent_history(tmp_path: Path) -> None:
+    manager = WebSessionManager(max_sessions=1, session_store=SessionStore(tmp_path), idle_ttl=0)
+    try:
+        old = manager.create_new(
+            game="poe1", class_name="Witch", ascendancy="None", level=35, name="Private first",
+        )
+        manager.edit(old, "character.patch", lambda e: e.set_level(41))
+        with manager.use_engine(old) as native:
+            native.set_skills([{"gems": [{"name": "Arc"}], "label": "private gems"}])
+            native.equip("Helmet", unique="Goldrim")
+            original = native.save_xml()
+        new = manager.create_new(
+            game="poe1", class_name="Ranger", ascendancy="None", level=9, name="Second",
+        )
+        assert old.engine is None and new.engine is native and not native.closed
+        assert new.summary_cache["level"] == 9 and new.summary_cache["className"] == "Ranger"
+        assert new.history.revision == 0 and old.history.revision == 1
+        assert all(marker not in new.xml for marker in ("private gems", "Goldrim", "Private first"))
+        imported = manager.create_from_xml(new.xml, game="poe1", name="Third")
+        assert imported.engine is native and new.engine is None
+        assert imported.summary_cache["level"] == 9 and imported.history.revision == 0
+        with manager.use_engine(manager.get(old.session_id)) as restored:
+            assert restored is native
+            assert old.xml == original and "private gems" in restored.save_xml()
+            assert "Goldrim" in restored.save_xml() and restored.summary()["level"] == 41
+        assert manager.move_history(old, "undo")["summary"]["level"] == 35
+        with pytest.raises(EngineError):
+            manager.create_from_xml("<not-a-pob-build/>", game="poe1")
+        assert native.closed and old.engine is None
+        with manager.use_engine(old) as replacement:
+            assert replacement is not native and replacement.summary()["level"] == 35
+    finally:
+        manager.close()
+
+
+def test_simultaneous_arrivals_share_one_native_boot_at_capacity(tmp_path: Path) -> None:
+    boots: list[Engine] = []
+    start = Barrier(5)
+
+    def boot(game: GameId) -> Engine:
+        engine = Engine(game=game, workers=1)
+        boots.append(engine)
+        return engine
+
+    manager = WebSessionManager(
+        max_sessions=1, engine_factory=boot, session_store=SessionStore(tmp_path), idle_ttl=0
+    )
+    try:
+        def arrive(i: int) -> str:
+            start.wait(timeout=10)
+            return manager.create_new(
+                game="poe1", class_name="Witch", ascendancy="None", level=20 + i, name=f"User {i}"
+            ).session_id
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            ids = list(pool.map(arrive, range(5)))
+        assert len(boots) == 1 and len(set(ids)) == 5
+        for i, sid in enumerate(ids):
+            with manager.use_engine(manager.get(sid)) as worker:
+                assert worker is boots[0]
+                assert worker.summary()["level"] == 20 + i and worker.summary()["name"] == f"User {i}"
+    finally:
+        manager.close()
+    assert all(engine.closed for engine in boots)
+
+
+def test_changed_install_and_cross_game_handoff_start_a_fresh_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pob_ai.web import sessions
+
+    tree = tmp_path / "src" / "TreeData" / "inactive" / "tree.lua"
+    tree.parent.mkdir(parents=True)
+    tree.write_text("-- old")
+    monkeypatch.setattr(sessions, "resolve_repo_root", lambda **_: tmp_path)
+    manager = WebSessionManager(max_sessions=1, idle_ttl=0)
+    try:
+        def create(game: GameId) -> Engine:
+            cls = "Witch" if game == "poe1" else "Sorceress"
+            engine = manager.create_new(game=game, class_name=cls, ascendancy="None", level=10).engine
+            assert engine is not None
+            return engine
+
+        first = create("poe1")
+        tree.write_text("-- changed after boot")
+        updated = create("poe1")
+        assert first.closed and updated is not first
+        if (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file():
+            other_game = create("poe2")
+            assert updated.closed and other_game is not updated
+    finally:
+        manager.close()

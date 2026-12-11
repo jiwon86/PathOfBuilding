@@ -106,6 +106,7 @@ class Engine:
         request_timeout: float = 300.0,
         accelerated: bool = True,
         workers: int | None = None,
+        wait_for_worker: bool = True,
         _lease: WorkerLease | None = None,
     ) -> None:
         if workers is not None and (type(workers) is not int or not 1 <= workers <= 12):
@@ -140,7 +141,7 @@ class Engine:
         self._next_id = 0
         self._closed = False
         startup_started = perf_counter()
-        self._lease = _lease or BUDGET.primary(startup_timeout)
+        self._lease = _lease or BUDGET.primary(startup_timeout, wait=wait_for_worker)
         try:
             self._process = subprocess.Popen(
                 [
@@ -212,6 +213,11 @@ class Engine:
     def _with_diagnostics(self, message: str) -> str:
         tail = "\n".join(self._stderr_tail)
         return f"{message}\n--- engine output ---\n{tail}" if tail else message
+
+    def disable_diagnostic_tail(self) -> None:
+        """Exclude process-wide stderr from errors after a worker changes owners."""
+        # The stderr reader runs independently. Late output may still belong to the old build.
+        self._stderr_tail = collections.deque(maxlen=0)
 
     def _terminate(self) -> None:
         self._closed = True
@@ -1004,9 +1010,11 @@ class Engine:
         attribute: str | None = None,
         weapon_set: int | None = None,
         mastery_effect: int | None = None,
+        wait_for_worker: bool = True,
     ) -> dict[str, Any] | Callable[[], dict[str, Any]]:
         """Preview a tree click. If a full rebuild is necessary, freeze this revision
-        and return its comparison to run after releasing the interactive worker.
+        and return its comparison to run after releasing the interactive worker. With
+        wait_for_worker=False, a comparison that needs an occupied slot fails immediately.
         """
         selected = tuple(stats)
         options = _without_none(
@@ -1028,7 +1036,7 @@ class Engine:
         def measure() -> dict[str, Any]:
             # Node overrides cannot rebuild occupied jewel sockets, select a new
             # main skill or recalculate the character level in automatic level mode.
-            with Engine(checkout, workers=1) as other:
+            with Engine(checkout, workers=1, wait_for_worker=wait_for_worker) as other:
                 other.load_xml(xml, name)
                 if preview["action"] == "allocate":
                     change = other.call(

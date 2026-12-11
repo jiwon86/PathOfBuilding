@@ -84,20 +84,16 @@ def node_delta(
     weapon_set: int | None = None,
     mastery_effect: int | None = None,
 ) -> dict[str, Any]:
-    with sessions.use_engine(session) as engine:
+    with sessions.use_engine(session, wait_for_worker=False) as engine:
         planned = engine.prepare_node_delta(
             node_id,
             _NATIVE_STATS,
             attribute=attribute,
             weapon_set=weapon_set,
             mastery_effect=mastery_effect,
+            wait_for_worker=False,
         )
-    if callable(planned):
-        # The frozen comparison can wait for a worker independently of live edits.
-        sessions.release_worker_slot(reserve=2, exclude_sid=session.session_id)
-        preview = planned()
-    else:
-        preview = planned
+    preview = planned() if callable(planned) else planned
     reason = preview.get("reason")
     rows = []
     if reason is None:

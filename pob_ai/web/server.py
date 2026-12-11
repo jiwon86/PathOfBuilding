@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from html import escape
 import json
@@ -376,6 +377,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        # asyncio.to_thread 기본 스레드풀(8코어=12스레드)이 20+ 워커 동시 처리의 병목이 되지 않도록 확장
+        loop = asyncio.get_running_loop()
+        io_pool = ThreadPoolExecutor(
+            max_workers=max(32, worker_limit() * 2 + 8),
+            thread_name_prefix="pob-web-io",
+        )
+        loop.set_default_executor(io_pool)
         try:
             yield
         finally:
@@ -383,6 +391,7 @@ def create_app(
                 await asyncio.to_thread(jobs.close)
             finally:
                 await asyncio.to_thread(sessions.close)
+            io_pool.shutdown(wait=False)
 
     def health(_request: Request) -> JSONResponse:
         rec_cap = jobs.capacity()
@@ -923,9 +932,13 @@ def create_app(
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
-    async def node_delta_ep(request: Request) -> JSONResponse:
+    async def node_delta_ep(request: Request) -> Response:
+        if await request.is_disconnected():
+            return Response(status_code=499)
         try:
-            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            session = await asyncio.to_thread(
+                sessions.get, request.path_params["sid"], touch=False
+            )
         except KeyError as exc:
             return _error_response(str(exc), 404)
         try:
@@ -948,6 +961,8 @@ def create_app(
             raw_effect = query.get("masteryEffect")
             mastery_effect = int(raw_effect) if raw_effect is not None else None
 
+            if await request.is_disconnected():
+                return Response(status_code=499)
             result = await asyncio.to_thread(
                 node_delta,
                 sessions,

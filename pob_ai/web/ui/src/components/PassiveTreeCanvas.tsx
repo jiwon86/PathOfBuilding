@@ -850,7 +850,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             setDeltaLoading(false);
           }
         });
-    }, 85);
+    }, 260);
 
     return () => {
       window.clearTimeout(timer);

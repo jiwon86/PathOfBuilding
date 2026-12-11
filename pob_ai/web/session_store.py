@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from math import isfinite
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 from .sqlite_wal import enable_wal
@@ -18,6 +19,7 @@ DEFAULT_SESSION_DIR = Path(__file__).resolve().parents[1] / "out" / "web_session
 DEFAULT_SESSION_STORE_LIMIT = 20
 _METADATA_COLUMNS = "session_id, revision, name, game, summary, created_at, updated_at"
 _NEXT_ACCESS = "(SELECT COALESCE(MAX(access_order), 0) + 1 FROM sessions)"
+_BUSY_SECONDS = 30
 
 
 class SessionConflict(RuntimeError):
@@ -50,6 +52,7 @@ class SessionStore:
             raise ValueError("The session store limit must be a positive integer")
         self._limit = limit
         self._path = directory / "sessions.sqlite3"
+        self._writer_lock = RLock()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             self._path.touch(mode=0o600, exist_ok=False)
@@ -57,6 +60,7 @@ class SessionStore:
             pass
         with self._connection() as db:
             enable_wal(db)
+        with self._write() as db:
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -72,14 +76,31 @@ class SessionStore:
                 )
                 """
             )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_access_order "
+                "ON sessions(access_order DESC)"
+            )
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        with (
-            closing(sqlite3.connect(self._path, isolation_level="IMMEDIATE")) as db,
-            db,
-        ):
+        with closing(
+            sqlite3.connect(self._path, timeout=_BUSY_SECONDS, isolation_level=None)
+        ) as db:
             db.row_factory = sqlite3.Row
+            db.execute(f"PRAGMA busy_timeout = {_BUSY_SECONDS * 1000}")
+            db.execute("PRAGMA synchronous = NORMAL")
+            yield db
+
+    @contextmanager
+    def _read(self) -> Iterator[sqlite3.Connection]:
+        with self._connection() as db:
+            db.execute("PRAGMA query_only = ON")
+            yield db
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with self._writer_lock, self._connection() as db, db:
+            db.execute("BEGIN IMMEDIATE")
             yield db
 
     def save(
@@ -123,7 +144,7 @@ class SessionStore:
             "snapshot": zlib.compress(_json(snapshot).encode("utf-8")),
         }
 
-        with self._connection() as db:
+        with self._write() as db:
             if expected_revision is None:
                 written = db.execute(
                     f"""
@@ -157,52 +178,64 @@ class SessionStore:
             ).fetchall()
             return tuple(row["session_id"] for row in evicted)
 
-    def _accessed(self, sid: str, *, snapshot: bool = False) -> sqlite3.Row | None:
+    def _accessed(
+        self, sid: str, *, touch: bool, snapshot: bool = False
+    ) -> sqlite3.Row | None:
         columns = f"{_METADATA_COLUMNS}, snapshot" if snapshot else "revision"
-        with self._connection() as db:
+        select = f"SELECT {columns} FROM sessions WHERE session_id = ?"
+        with self._read() as db:
+            if not touch:
+                return db.execute(select, (sid,)).fetchone()
+            row = db.execute(
+                f"SELECT {columns}, access_order = (SELECT MAX(access_order) FROM sessions) "
+                "AS newest FROM sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            if row is None or row["newest"]:
+                return row
+        with self._write() as db:
             db.execute(
-                f"UPDATE sessions SET access_order = {_NEXT_ACCESS} WHERE session_id = ?",
+                f"UPDATE sessions SET access_order = {_NEXT_ACCESS} WHERE session_id = ? "
+                "AND access_order < (SELECT MAX(access_order) FROM sessions)",
                 (sid,),
             )
-            return db.execute(
-                f"SELECT {columns} FROM sessions WHERE session_id = ?", (sid,)
-            ).fetchone()
+            return db.execute(select, (sid,)).fetchone()
 
-    def access(self, sid: str) -> int | None:
-        """Update access order and read the current revision without loading a snapshot."""
-        row = self._accessed(sid)
+    def access(self, sid: str, *, touch: bool = True) -> int | None:
+        """Read the current revision, optionally refreshing the durable access order."""
+        row = self._accessed(sid, touch=touch)
         return int(row["revision"]) if row is not None else None
 
     def metadata(self, sid: str) -> dict[str, Any] | None:
         """Read one share card without loading the snapshot or refreshing eviction order."""
-        with self._connection() as db:
+        with self._read() as db:
             row = db.execute(
                 f"SELECT {_METADATA_COLUMNS} FROM sessions WHERE session_id = ?", (sid,)
             ).fetchone()
         return _metadata(row) if row is not None else None
 
-    def get(self, sid: str) -> dict[str, Any] | None:
-        """Restore one full snapshot and count it as accessed."""
-        row = self._accessed(sid, snapshot=True)
+    def get(self, sid: str, *, touch: bool = True) -> dict[str, Any] | None:
+        """Restore one full snapshot, optionally refreshing the durable access order."""
+        row = self._accessed(sid, touch=touch, snapshot=True)
         if row is None:
             return None
         snapshot = json.loads(zlib.decompress(row["snapshot"]))
         return {**_metadata(row), **snapshot}
 
     def delete(self, sid: str) -> bool:
-        with self._connection() as db:
+        with self._write() as db:
             return (
                 db.execute("DELETE FROM sessions WHERE session_id = ?", (sid,)).rowcount
                 == 1
             )
 
     def count(self) -> int:
-        with self._connection() as db:
+        with self._read() as db:
             return db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
 
     def list_metadata(self) -> list[dict[str, Any]]:
         """List most recently accessed sessions without reading XML or history."""
-        with self._connection() as db:
+        with self._read() as db:
             rows = db.execute(
                 f"SELECT {_METADATA_COLUMNS} FROM sessions ORDER BY access_order DESC LIMIT ?",
                 (self._limit,),

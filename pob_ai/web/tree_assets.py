@@ -6,6 +6,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 import json
+import os
 from pathlib import Path
 import re
 from shutil import copyfile
@@ -55,6 +56,7 @@ _FRAMES = {
 }
 _CONVERSION_LOCK = Lock()
 _MANIFEST_LOCK = Lock()
+_MANIFEST_BUILD_LOCKS = {"poe1": Lock(), "poe2": Lock()}
 _MAX_MANIFESTS = 16
 _CONVERSION_VERSION = 1
 
@@ -519,20 +521,37 @@ def _build_tree_sprites(
 
 def _tree_sprites(game: GameId, tree_version: str, directory: Path) -> _TreeSprites:
     key = (game, tree_version, directory)
-    try:
+    # Only the release container declares its installed trees immutable. Writable
+    # checkouts must detect replacements even when a file keeps its size and mtime.
+    immutable = os.environ.get("POB_IMMUTABLE_TREE_ASSETS") == "1"
+
+    def cached() -> _TreeSprites | None:
         with _MANIFEST_LOCK:
-            stamps = _input_stamps(game, directory)
             current = _MANIFESTS.get(key)
-            if current is None or current.stamps != stamps:
-                current = _build_tree_sprites(game, tree_version, directory, stamps)
-                if _input_stamps(game, directory) != stamps:
-                    raise TreeAssetVersionChanged(
-                        "passive tree artwork changed while reading its manifest"
-                    )
+            if current is not None:
+                _MANIFESTS.move_to_end(key)
+            return current
+
+    if immutable and (current := cached()) is not None:
+        return current
+    try:
+        with _MANIFEST_BUILD_LOCKS[game]:
+            current = cached()
+            if immutable and current is not None:
+                return current
+            stamps = _input_stamps(game, directory)
+            if current is not None and current.stamps == stamps:
+                return current
+            current = _build_tree_sprites(game, tree_version, directory, stamps)
+            if not immutable and _input_stamps(game, directory) != stamps:
+                raise TreeAssetVersionChanged(
+                    "passive tree artwork changed while reading its manifest"
+                )
+            with _MANIFEST_LOCK:
                 _MANIFESTS[key] = current
+                _MANIFESTS.move_to_end(key)
                 if len(_MANIFESTS) > _MAX_MANIFESTS:
                     _MANIFESTS.popitem(last=False)
-            _MANIFESTS.move_to_end(key)
             return current
     except (KeyError, ValueError, TypeError, OSError, LuaError) as exc:
         raise TreeAssetError(

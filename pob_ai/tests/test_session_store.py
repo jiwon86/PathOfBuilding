@@ -148,3 +148,45 @@ def test_failed_eviction_rolls_back_the_new_snapshot(tmp_path: Path) -> None:
         store.save(_record("new"), expected_revision=None)
     assert store.get("new") is None
     assert store.get("kept") == _record("kept")
+
+
+def test_read_only_access_proceeds_during_writer_and_does_not_reorder(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    store.save(_record("older"), expected_revision=None)
+    store.save(_record("latest"), expected_revision=None)
+    (database,) = tmp_path.glob("*.sqlite3")
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        # An attempted write here would block on this independent connection.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            older = pool.submit(store.get, "older", touch=False)
+            latest = pool.submit(store.access, "latest")
+            try:
+                assert older.result(timeout=3) == _record("older")
+                assert latest.result(timeout=3) == 0
+            finally:
+                writer.rollback()
+    assert [row["sessionId"] for row in store.list_metadata()] == ["latest", "older"]
+
+
+def test_concurrent_save_touch_and_read_across_two_stores(tmp_path: Path) -> None:
+    stores = (SessionStore(tmp_path), SessionStore(tmp_path))
+    count, revisions = 12, 8
+    start = Barrier(count)
+
+    def edit(index: int) -> None:
+        writer, reader = stores[index % 2], stores[(index + 1) % 2]
+        sid = str(index)
+        writer.save(_record(sid), expected_revision=None)
+        start.wait(timeout=10)
+        for revision in range(1, revisions + 1):
+            writer.save(_record(sid, revision=revision), expected_revision=revision - 1)
+            other = str((index + 1) % count)
+            assert reader.access(other) is not None
+            assert reader.get(sid, touch=False) == _record(sid, revision=revision)
+
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        list(pool.map(edit, range(count)))
+    assert {row["sessionId"]: row["revision"] for row in stores[0].list_metadata()} == {
+        str(i): revisions for i in range(count)
+    }

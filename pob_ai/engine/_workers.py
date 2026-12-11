@@ -158,10 +158,15 @@ class WorkerBudget:
                 return None
             return self._reserve()
 
-    def primary(self, timeout: float) -> WorkerLease:
+    def primary(self, timeout: float, *, wait: bool = True) -> WorkerLease:
         deadline = monotonic() + timeout
         limit = primary_limit()
         with self.condition:
+            if not wait:
+                # An advisory preview must never displace a worker or jump a queued build.
+                if not self.waiting and self.active < limit:
+                    return self._reserve()
+                raise EngineStartupError(f"all {limit} process-wide PoB worker slots are in use")
             self.waiting += 1
         try:
             while True:

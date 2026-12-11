@@ -22,6 +22,7 @@ from pob_ai.engine import (
     Engine,
     EngineCommandError,
     EngineError,
+    EngineStartupError,
     blocking_warnings,
     default_poe2_repo_root,
     resolve_repo_root,
@@ -222,6 +223,19 @@ def _initial_tree_stamp(
     return stamp
 
 
+_TreeInstall = dict[Path, LegacyFileStamp]
+
+
+def _installed_tree_files(game: GameId) -> _TreeInstall:
+    """A worker can retain any loaded tree, including an inactive or earlier build's preset."""
+    src = resolve_repo_root(game=game) / "src"
+    trees = src / "TreeData"
+    files = [src / "GameVersions.lua"]
+    for name in ("tree.lua", "tree.json", "sprites.lua"):
+        files.extend(trees.glob(f"*/{name}"))
+    return {p: _legacy_file_stamp(p.stat()) for p in files if p.is_file()}
+
+
 @dataclass
 class WebSession:
     """웹 브라우저 탭에서 편집 중인 단일 PoB 세션.
@@ -238,6 +252,7 @@ class WebSession:
     engine: Engine | None = None
     summary_cache: dict[str, Any] = field(default_factory=dict)
     engine_tree_stamp: _TreeStamp | None = None
+    engine_install: _TreeInstall | None = None
     preset_tree_stamps: dict[str, _TreeStamp] = field(default_factory=dict)
     saved_engine_revision: int | None = None
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -276,9 +291,7 @@ class WebSessionManager:
         if not math.isfinite(idle_ttl) or idle_ttl < 0:
             raise ValueError("idle_ttl must be finite and nonnegative")
         self._max_sessions = max(1, max_sessions)
-        self._engine_factory = engine_factory or (
-            lambda game: Engine(game=game, workers=1)
-        )
+        self._custom_engine_factory = engine_factory
         self._item_assets = item_assets if item_assets is not None else ItemAssets()
         self._store = session_store
         # Preserve identity while a request holds a cold session. Only live workers
@@ -286,6 +299,8 @@ class WebSessionManager:
         self._sessions: WeakValueDictionary[str, WebSession] = WeakValueDictionary()
         self._resident_sessions: OrderedDict[str, WebSession] = OrderedDict()
         self._lock = threading.RLock()
+        self._engine_changes = threading.Condition(self._lock)
+        self._opening_engines = 0
         self._idle_ttl = idle_ttl
         self._stop_reaper = threading.Event()
         self._reaper: threading.Thread | None = None
@@ -297,6 +312,11 @@ class WebSessionManager:
         ] = {}
         self._catalogue_cache: dict[GameId, tuple[_TreeStamp, dict[str, Any]]] = {}
         self._catalogue_locks = {"poe1": threading.Lock(), "poe2": threading.Lock()}
+
+    def _engine_factory(self, game: GameId, *, wait_for_worker: bool = True) -> Engine:
+        if self._custom_engine_factory is not None:
+            return self._custom_engine_factory(game)
+        return Engine(game=game, workers=1, wait_for_worker=wait_for_worker)
 
     def _effective_live_cap(self, *, reserve: int = 0) -> int:
         """예약 워커 수를 제외한 동시 활성 세션 엔진 상한을 계산한다."""
@@ -360,55 +380,66 @@ class WebSessionManager:
             finally:
                 session.lock.release()
 
-    def _passivate_one_lru(self, *, exclude_sid: str | None = None) -> bool:
-        """가장 오래된 유휴 활성 세션 1건의 XML을 보존하고 엔진 워커를 반납한다."""
+    def _passivate_one_lru(
+        self, *, exclude_sid: str | None = None, reuse_game: GameId | None = None,
+        install: _TreeInstall | None = None,
+    ) -> tuple[bool, Engine | None]:
+        """Detach one idle worker, preferring the oldest eligible worker of the requested game."""
         with self._lock:
             candidates = [
                 s
                 for sid, s in self._resident_sessions.items()
                 if sid != exclude_sid and s.engine is not None
             ]
-        # 1차: 현재 요청이 실행 중이지 않은(락 즉시 획득 가능) 세션 우선 반납
-        for cand in candidates:
-            if not cand.lock.acquire(blocking=False):
-                continue
-            try:
-                if cand.engine is not None:
-                    self._passivate_locked(cand)
-                    return True
-            finally:
-                cand.lock.release()
-        # 2차: 모두 사용 중이면 가장 오래된 세션의 작업 완료를 기다려 안전 반납
-        for cand in candidates:
-            with cand.lock:
-                if cand.engine is not None:
-                    self._passivate_locked(cand)
-                    return True
-        return False
+        if reuse_game is not None:
+            candidates.sort(key=lambda s: s.game != reuse_game)
+        for blocking in (False, True):
+            for cand in candidates:
+                if not cand.lock.acquire(blocking=blocking):
+                    continue
+                try:
+                    if cand.closed or cand.engine is None or cand.engine_use_depth:
+                        continue
+                    reuse = (
+                        reuse_game == cand.game and install == cand.engine_install
+                        and not cand.engine.closed
+                        and cand.engine_tree_stamp == _tree_data_stamp(
+                            cand.game, str(cand.summary_cache["treeVersion"])
+                        )
+                    )
+                    return True, self._passivate_locked(cand, reuse=reuse)
+                finally:
+                    cand.lock.release()
+        return False, None
 
-    def _passivate_locked(self, session: WebSession) -> None:
-        """`session.lock`을 보유한 상태에서 최신 XML을 저장하고 엔진을 닫는다."""
+    def _passivate_locked(self, session: WebSession, *, reuse: bool = False) -> Engine | None:
+        """Snapshot the outgoing build before closing or transferring its worker."""
         eng = session.engine
         if eng is None:
-            return
+            return None
         if eng.revision != session.saved_engine_revision:
             xml = eng.save_xml()
             summary = _read_summary(eng)
             session.xml, session.summary_cache = xml, summary
             session.has_uncommitted_snapshot = True
-        self._release_engine(session)
+        return self._release_engine(session, reuse=reuse)
 
-    def _release_engine(self, session: WebSession) -> None:
+    def _release_engine(self, session: WebSession, *, reuse: bool = False) -> Engine | None:
         """Detach a worker and release any snapshot already in SQLite."""
         engine = session.engine
         session.engine = None
         session.engine_tree_stamp = None
+        session.engine_install = None
         session.preset_tree_stamps.clear()
         if self._store is not None and not session.has_uncommitted_snapshot:
             with self._lock:
                 self._resident_sessions.pop(session.session_id, None)
         if engine is not None:
+            if reuse:
+                engine.disable_diagnostic_tail()
+                return engine
             engine.close()
+        return None
 
     def release_worker_slot(
         self, *, reserve: int = 1, exclude_sid: str | None = None
@@ -426,17 +457,57 @@ class WebSessionManager:
             free = budget["primaryLimit"] - budget["active"]
             if live_count <= cap and free >= reserve:
                 return
-            if not self._passivate_one_lru(exclude_sid=exclude_sid):
+            released, _ = self._passivate_one_lru(exclude_sid=exclude_sid)
+            if not released:
                 return
 
     @contextmanager
-    def use_engine(self, session: WebSession) -> Iterator[Engine]:
+    def _acquire_engine(
+        self, game: GameId, *, exclude_sid: str | None = None, wait_for_worker: bool = True
+    ) -> Iterator[tuple[Engine, _TreeInstall]]:
+        """Keep an opening visible until its caller has reset and published the worker."""
+        install = _installed_tree_files(game)
+        while True:
+            with self._engine_changes:
+                live = sum(s.engine is not None for s in self._resident_sessions.values())
+                pending = self._opening_engines
+                budget = worker_status()
+                free = budget["primaryLimit"] - budget["active"]
+                can_start = live + pending < self._effective_live_cap() and free > pending
+                if not wait_for_worker and (not can_start or budget["waiting"]):
+                    raise EngineStartupError("interactive worker slots are in use")
+                if not can_start and pending:
+                    # The opener will publish a donor or free its slot. A second
+                    # opener must not queue a cold boot while it is between owners.
+                    self._engine_changes.wait()
+                    continue
+                self._opening_engines += 1
+            try:
+                engine = None
+                if not can_start and live:
+                    _, engine = self._passivate_one_lru(
+                        exclude_sid=exclude_sid, reuse_game=game, install=install
+                    )
+                if engine is None:
+                    engine = self._engine_factory(game, wait_for_worker=wait_for_worker)
+                try:
+                    yield engine, install
+                except BaseException:
+                    engine.close()
+                    raise
+                return
+            finally:
+                with self._engine_changes:
+                    self._opening_engines -= 1
+                    self._engine_changes.notify_all()
+
+    @contextmanager
+    def use_engine(self, session: WebSession, *, wait_for_worker: bool = True) -> Iterator[Engine]:
         """세션 락을 보유한 채 활성 엔진을 보장하고 반환한다(패시베이션 시 자동 복원)."""
         with session.lock:
             if session.closed:
                 raise KeyError(f"세션을 찾을 수 없습니다: {session.session_id}")
             if session.engine is None:
-                self.release_worker_slot(reserve=1, exclude_sid=session.session_id)
                 version = str(session.summary_cache["treeVersion"])
                 observed = _observe_tree(session.game, version)
                 if (
@@ -446,22 +517,24 @@ class WebSessionManager:
                         "tree_data_changed",
                         "저장된 빌드와 설치된 패시브 트리 데이터가 다릅니다",
                     )
-                engine = self._engine_factory(session.game)
-                try:
+                with self._acquire_engine(
+                    session.game, exclude_sid=session.session_id, wait_for_worker=wait_for_worker
+                ) as (engine, install):
                     summary = engine.load_xml(session.xml, session.name)
                     if summary["treeVersion"] != version:
                         raise EngineError(
                             f"세션의 패시브 트리 버전 {version}을(를) 다시 열지 못했습니다"
                         )
-                    if _tree_data_stamp(session.game, version) != observed.content:
+                    if (_tree_data_stamp(session.game, version) != observed.content
+                            or install != _installed_tree_files(session.game)):
                         raise EngineError(_TREE_CHANGED)
-                except Exception:
-                    engine.close()
-                    raise
-                session.engine = engine
-                session.engine_tree_stamp = observed.content
-                session.saved_engine_revision = engine.revision
-                session.verify_saved_stamp = False
+                    session.engine = engine
+                    session.engine_install = install
+                    session.engine_tree_stamp = observed.content
+                    session.saved_engine_revision = engine.revision
+                    session.verify_saved_stamp = False
+                    with self._lock:
+                        self._resident_sessions[session.session_id] = session
             with self._lock:
                 self._resident_sessions[session.session_id] = session
                 self._resident_sessions.move_to_end(session.session_id)
@@ -479,31 +552,30 @@ class WebSessionManager:
         self, xml_text: str, *, game: GameId, name: str = "Imported Build"
     ) -> WebSession:
         """디코딩된 XML로 새 웹 PoB 세션을 열고 즉시 로드한다."""
-        self.release_worker_slot(reserve=1)
+        return self._create_session(game, name, lambda engine: engine.load_xml(xml_text, name))
+
+    def _create_session(self, game: GameId, name: str, load: Callable[[Engine], object]) -> WebSession:
         versions_stamp = _game_versions_stamp(game)
-        engine = self._engine_factory(game)
-        try:
-            engine.load_xml(xml_text, name)
+        with self._acquire_engine(game) as (engine, install):
+            load(engine)
             saved_xml = engine.save_xml()
             summary = _read_summary(engine)
             stamp = _initial_tree_stamp(
                 game, str(summary["treeVersion"]), versions_stamp
             )
-        except Exception:
-            engine.close()
-            raise
-        sid = uuid4().hex
-        session = WebSession(
-            session_id=sid,
-            name=name,
-            game=game,
-            xml=saved_xml,
-            saved_tree_stamp=stamp,
-            engine=engine,
-            summary_cache=summary,
-            engine_tree_stamp=stamp,
-        )
-        return self._register(session)
+            if install != _installed_tree_files(game):
+                raise EngineError(_TREE_CHANGED)
+            session = WebSession(
+                session_id=uuid4().hex, name=name, game=game, xml=saved_xml,
+                saved_tree_stamp=stamp, engine=engine, summary_cache=summary,
+                engine_tree_stamp=stamp, engine_install=install,
+            )
+            evicted = self._register(session)
+        # An evicted request can itself be waiting for the engine just published.
+        for old in evicted:
+            with old.lock:
+                self._discard(old)
+        return session
 
     def create_new(
         self,
@@ -518,10 +590,7 @@ class WebSessionManager:
         name: str = "New Build",
     ) -> WebSession:
         """빈 캐릭터 시드로 새 웹 PoB 세션을 생성한다."""
-        self.release_worker_slot(reserve=1)
-        versions_stamp = _game_versions_stamp(game)
-        engine = self._engine_factory(game)
-        try:
+        def load(engine: Engine) -> None:
             engine.new_build(name)
             engine.set_class(class_name, ascendancy, bloodline)
             engine.set_level(level)
@@ -531,26 +600,7 @@ class WebSessionManager:
             ]
             if groups:
                 engine.set_skills(groups)
-            saved_xml = engine.save_xml()
-            summary = _read_summary(engine)
-            stamp = _initial_tree_stamp(
-                game, str(summary["treeVersion"]), versions_stamp
-            )
-        except Exception:
-            engine.close()
-            raise
-        sid = uuid4().hex
-        session = WebSession(
-            session_id=sid,
-            name=name,
-            game=game,
-            xml=saved_xml,
-            saved_tree_stamp=stamp,
-            engine=engine,
-            summary_cache=summary,
-            engine_tree_stamp=stamp,
-        )
-        return self._register(session)
+        return self._create_session(game, name, load)
 
     def _persist(
         self,
@@ -579,32 +629,20 @@ class WebSessionManager:
             expected_revision=expected_revision,
         )
 
-    def _register(self, session: WebSession) -> WebSession:
+    def _register(self, session: WebSession) -> list[WebSession]:
         assert session.engine is not None
         session.saved_engine_revision = session.engine.revision
-        try:
-            evicted = self._persist(
-                session,
-                session.checkpoint(),
-                session.history,
-                session.summary_cache,
-                session.updated_at,
-                None,
-            )
-        except Exception:
-            session.engine.close()
-            raise
+        evicted = self._persist(
+            session, session.checkpoint(), session.history, session.summary_cache,
+            session.updated_at, None,
+        )
         with self._lock:
             self._sessions[session.session_id] = session
             self._resident_sessions[session.session_id] = session
             self._start_reaper_locked()
-            cached = [
+            return [
                 old for sid in evicted if (old := self._sessions.get(sid)) is not None
             ]
-        for old in cached:
-            with old.lock:
-                self._discard(old)
-        return session
 
     def _discard(self, session: WebSession) -> None:
         """Release a cached session under its lock, leaving durable storage to the caller."""
@@ -617,7 +655,7 @@ class WebSessionManager:
             session.engine.close()
             session.engine = None
 
-    def get(self, session_id: str) -> WebSession:
+    def get(self, session_id: str, *, touch: bool = True) -> WebSession:
         store = self._store
         while True:
             with self._lock:
@@ -628,7 +666,7 @@ class WebSessionManager:
                         continue
                     if (
                         store is None
-                        or store.access(session_id) == session.history.revision
+                        or store.access(session_id, touch=touch) == session.history.revision
                     ):
                         with self._lock:
                             if session_id in self._resident_sessions:
@@ -637,7 +675,7 @@ class WebSessionManager:
                     self._discard(session)
                     continue
 
-            row = store.get(session_id) if store is not None else None
+            row = store.get(session_id, touch=touch) if store is not None else None
             if store is None or row is None:
                 break
             restored = WebSession(
@@ -657,7 +695,7 @@ class WebSessionManager:
                     continue
                 # The snapshot was decompressed without holding the registry lock.
                 # A deletion or another process's edit may have raced this read.
-                revision = store.access(session_id)
+                revision = store.access(session_id, touch=False)
                 if revision is None:
                     break
                 if revision == restored.history.revision:

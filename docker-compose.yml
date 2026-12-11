@@ -7,6 +7,8 @@ services:
         POE2_REVISION: "${POE2_REVISION:-884a319380fa0f976135976aeebf2b664d4ea7fa}"
     environment:
       POB_SESSION_STORE_LIMIT: "${POB_SESSION_STORE_LIMIT:-500}"
+      # Both native trees are baked into the read-only image. A new image starts a new cache.
+      POB_IMMUTABLE_TREE_ASSETS: "1"
       # 유휴 세션 엔진을 자동 패시베이션(XML 보존 후 워커 반납)하기까지의 시간(초, 0이면 비활성)
       POB_SESSION_IDLE_TTL: "${POB_SESSION_IDLE_TTL:-900}"
       POB_RECOMMEND_MAX_CONCURRENT: "${POB_RECOMMEND_MAX_CONCURRENT:-1}"
@@ -27,7 +29,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    stop_grace_period: 2m
+    stop_grace_period: 15s
     # A busy engine holds about 1 GB: four workers and the app stay near 5.5 GB. Equal limits
     # keep the container out of swap. Leave the host about 2 GB (POB_MEM_LIMIT=6g on 8 GB).
     mem_limit: "${POB_MEM_LIMIT:-8g}"

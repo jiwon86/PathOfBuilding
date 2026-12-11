@@ -1,10 +1,13 @@
 """Regression checks for artwork updates to an already loaded tree version."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 from shutil import copyfile
+from threading import Barrier
+from unittest.mock import patch
 
 import pytest
 
@@ -77,6 +80,31 @@ def test_poe1_same_size_and_date_replacements_refresh_manifest_and_sheet(
     )
     assert fresh_sheet.read_bytes() == replacement
     assert first_sheet.read_bytes() == original_bytes
+
+
+def test_immutable_install_hashes_once_across_concurrent_manifests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    version = "3_30"
+    original = default_repo_root() / "src" / "TreeData" / version
+    directory = _temporary_tree(tmp_path, monkeypatch, version)
+    for name in ("sprites.lua", "skills-3.jpg"):
+        copyfile(original / name, directory / name)
+    monkeypatch.setenv("POB_IMMUTABLE_TREE_ASSETS", "1")
+    start = Barrier(8)
+
+    def fetch(_: int) -> dict:
+        start.wait(timeout=5)
+        return tree_assets.get_tree_asset_manifest("poe1", version)
+
+    with patch.object(tree_assets, "_file_digest", wraps=tree_assets._file_digest) as digest:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            manifests = list(pool.map(fetch, range(8)))
+        assert all(m["sheetVersions"] == manifests[0]["sheetVersions"] for m in manifests)
+        assert sorted(call.args[0].name for call in digest.call_args_list) == ["skills-3.jpg", "sprites.lua"]
+        digest.reset_mock()
+        assert tree_assets.get_tree_asset_manifest("poe1", version)["sheets"]
+        digest.assert_not_called()
 
 
 @pytest.mark.skipif(
