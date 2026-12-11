@@ -2422,7 +2422,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         }
 
         if (r >= 10 && n.type !== "ClassStart" && n.type !== "AscendClassStart") {
-          const specialBadges = getPassiveSpecialBadges(n, isKo, false);
+          // 불길한 소켓은 호버 툴팁에서만 안내하고 캔버스 노드 하단 라벨은 생략해 트리 시인성을 유지한다.
+          const specialBadges = getPassiveSpecialBadges(n, isKo, false).filter(
+            (b) => b.kind !== "sinister",
+          );
           const showCanvasPill =
             specialBadges.length > 0 &&
             (!n.unlockConstraintAscendancy || n.type !== "Normal" || previewUnlockedIds.has(n.id));
