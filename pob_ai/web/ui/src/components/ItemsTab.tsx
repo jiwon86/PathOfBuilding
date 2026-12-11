@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ClipboardPaste, Crosshair, Hammer, Loader2, Search, Shield, Swords, Trash2, X } from "lucide-react";
+import { equipmentSlotLabel } from "../equipmentSlots";
 import { api } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
@@ -42,6 +43,7 @@ const slotCatalogues = new Map<string, SlotCatalogue>();
 const SLOT_PREVIEW_DELAY_MS = 150;
 
 interface Props {
+  visible?: boolean;
   state: BuildState;
   busy: boolean;
   initialSlot?: string | null;
@@ -53,22 +55,6 @@ interface Props {
   onOpenPresetManager?: (scope: PresetScope) => void;
   onError: (msg: string) => void;
 }
-
-const SLOT_LABELS_KO: Record<string, string> = {
-  "Weapon 1": "주무기 I",
-  "Weapon 2": "보조무기 I",
-  "Weapon 1 Swap": "주무기 II",
-  "Weapon 2 Swap": "보조무기 II",
-  Helmet: "투구",
-  "Body Armour": "갑옷",
-  Amulet: "목걸이",
-  "Ring 1": "반지 1",
-  "Ring 2": "반지 2",
-  "Ring 3": "반지 3",
-  Gloves: "장갑",
-  Belt: "허리띠",
-  Boots: "장화",
-};
 
 function rarityClass(rarity?: string): string {
   const r = (rarity || "").toUpperCase();
@@ -232,6 +218,7 @@ const MiniSocketOverlay: React.FC<{ sockets: ItemSocketEntry[] }> = ({ sockets }
 };
 
 export const ItemsTab: React.FC<Props> = ({
+  visible = true,
   state,
   busy,
   initialSlot,
@@ -248,7 +235,7 @@ export const ItemsTab: React.FC<Props> = ({
   const compact = useCompactWorkspace();
   const compactTooltip = useCompactTooltipSheet();
   const [inspectorOpen, setInspectorOpen] = useState(Boolean(initialSlot));
-  const inspectSlot = !compact || inspectorOpen;
+  const inspectSlot = visible && (!compact || inspectorOpen);
   const candidateRequest = useRef(0);
 
   const activeWs: 1 | 2 = state.tree.activeWeaponSet === 2 ? 2 : 1;
@@ -292,7 +279,7 @@ export const ItemsTab: React.FC<Props> = ({
     comparePasteSeq.current += 1;
     setComparePaste({ text, seq: comparePasteSeq.current });
   };
-  useItemTextPaste(openItemCompare);
+  useItemTextPaste(openItemCompare, visible);
 
   // 패시브 트리 주얼 소켓에서 "장비 탭에서 편집"으로 진입 시 해당 슬롯 자동 선택
   useEffect(() => {
@@ -848,15 +835,11 @@ export const ItemsTab: React.FC<Props> = ({
 
   const slotLabel = (slotName: string) => {
     if (!isKo) return slotName;
-    if (SLOT_LABELS_KO[slotName]) return SLOT_LABELS_KO[slotName];
     if (slotName.startsWith("Jewel ")) {
       const idx = jewelSlots.findIndex((s) => s.name === slotName);
       return idx >= 0 ? `주얼 소켓 #${idx + 1}` : slotName.replace(/^Jewel /, "주얼 소켓 ");
     }
-    if (slotName.includes("Abyssal Socket")) {
-      return slotName.replace("Abyssal Socket", "심연 소켓");
-    }
-    return slotName;
+    return equipmentSlotLabel(slotName, true);
   };
 
   // 유니크 검색 목록에서 항목 클릭 시 (title+baseName 쌍으로 Grand Spectrum 3종 구분) 변형 여부 조회
@@ -1052,6 +1035,7 @@ export const ItemsTab: React.FC<Props> = ({
     );
   };
 
+  if (!visible) return null;
   return (
     <div className="items-workbench">
       {/* 좌측: PoE 인게임 캐릭터 페이퍼돌 인벤토리 */}

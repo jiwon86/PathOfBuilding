@@ -143,7 +143,7 @@ export function formatApiError(err: unknown, isKo: boolean): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+export async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

@@ -8,7 +8,7 @@ local json = require("dkjson")
 local support = require("pob_ai.support")
 
 local handlers = { }
-for _, group in ipairs({ "engine", "build", "config", "skills", "tree", "items", "craft", "calc", "party" }) do
+for _, group in ipairs({ "engine", "build", "config", "skills", "tree", "items", "craft", "calc", "party", "db" }) do
 	for name, handler in pairs(require("pob_ai.commands." .. group)) do
 		assert(not handlers[name], "duplicate bridge command " .. name)
 		handlers[name] = handler
@@ -64,8 +64,11 @@ function __pob_ai_dispatch(requestText)
 	if not encoded then
 		text = json.encode(failure(response.id, { code = "internal", message = "result could not be serialised: " .. tostring(text) }))
 	end
-	if type(request) == "table" and request.command == "engine.modifier_catalogue" then
-		-- 직렬화가 끝난 카탈로그와 인코더의 임시 테이블을 다음 빌드 계산까지 보유하지 않는다.
+	if type(request) == "table" and (
+		request.command == "engine.modifier_catalogue"
+		or (type(request.command) == "string" and request.command:sub(1, 3) == "db.")
+	) then
+		-- 직렬화가 끝난 카탈로그·도감 스냅샷 임시 테이블을 즉시 회수해 워커 메모리를 유지한다.
 		response = nil
 		collectgarbage("collect")
 	end

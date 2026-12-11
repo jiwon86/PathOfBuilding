@@ -30,12 +30,13 @@ function anotherModalIsOpen(): boolean {
 }
 
 /** 입력란 밖에서 Ctrl+V로 붙여넣은 인게임 아이템 텍스트를 넘겨받는다. 쓰는 컴포넌트가 마운트된 동안만 듣는다. */
-export function useItemTextPaste(onItemText: (text: string) => void): void {
+export function useItemTextPaste(onItemText: (text: string) => void, enabled = true): void {
   const handlerRef = useRef(onItemText);
   useEffect(() => {
     handlerRef.current = onItemText;
   }, [onItemText]);
   useEffect(() => {
+    if (!enabled) return;
     const onPaste = (e: ClipboardEvent) => {
       if (isEditableTarget(e.target) || anotherModalIsOpen()) return;
       const text = e.clipboardData?.getData("text/plain") ?? "";
@@ -45,7 +46,7 @@ export function useItemTextPaste(onItemText: (text: string) => void): void {
     };
     document.addEventListener("paste", onPaste);
     return () => document.removeEventListener("paste", onPaste);
-  }, []);
+  }, [enabled]);
 }
 
 type StatKind = "big" | "int" | "res";
@@ -184,6 +185,7 @@ interface Props {
   slotLabel: (slot: string) => string;
   /** 요구 레벨·능력치 충족 여부를 툴팁에 표시하기 위한 캐릭터 정보 */
   playerContext: PlayerRequirementContext;
+  prepareBuild?: (expectedRevision?: number) => Promise<BuildState>;
   onEquipped: (next: BuildState) => void;
   onClose: () => void;
 }
@@ -194,6 +196,7 @@ export const ItemCompareModal: React.FC<Props> = ({
   pasted,
   slotLabel,
   playerContext,
+  prepareBuild,
   onEquipped,
   onClose,
 }) => {
@@ -222,10 +225,12 @@ export const ItemCompareModal: React.FC<Props> = ({
     async (itemText: string, slot?: string) => {
       if (!itemText.trim()) return;
       const seq = ++requestSeq.current;
-      const atRevision = revision;
       setLoading(true);
       setError(null);
       try {
+        const prepared = prepareBuild ? await prepareBuild() : null;
+        const atRevision = prepared?.history?.revision ?? revision;
+        if (seq !== requestSeq.current) return;
         const res = await api.compareItem(state.sessionId, slot ? { itemText, slot } : { itemText });
         if (seq !== requestSeq.current) return;
         setResult(res);
@@ -240,7 +245,7 @@ export const ItemCompareModal: React.FC<Props> = ({
         if (seq === requestSeq.current) setLoading(false);
       }
     },
-    [state.sessionId, revision],
+    [state.sessionId, revision, prepareBuild],
   );
 
   useEffect(() => {
@@ -280,6 +285,7 @@ export const ItemCompareModal: React.FC<Props> = ({
     setEquipping(true);
     setError(null);
     try {
+      if (prepareBuild) await prepareBuild(comparedRevision ?? undefined);
       const next = await api.equipItem(state.sessionId, { slot: result.slot, raw: result.item.rawText });
       onEquipped(next);
       onClose();

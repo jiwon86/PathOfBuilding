@@ -1,0 +1,609 @@
+-- pob_ai engine bridge commands: db.*
+-- 워커 점유 0 정적 도감(DB) 번들 빌드를 위해 PoB 원본 아이템·젬·장착물 데이터를 1회 일괄 추출한다.
+local support = require("pob_ai.support")
+local itemspec = require("pob_ai.itemspec")
+local crafting = require("pob_ai.crafting")
+local gems = require("pob_ai.gems")
+local gemTooltip = require("pob_ai.gem_tooltip")
+
+local commands = { }
+local isPoE2 = support.isPoE2
+
+-- 다중 변형 유니크 중 실체화할 최대 변형 개수(Watcher's Eye 등 조합형 대형 목록은 번들 비대화를 막기 위해 생략).
+local MAX_MATERIALIZED_VARIANTS = 24
+-- 젬 레벨 테이블에 포함할 최대 레벨 상한(PoE1/2 고레벨 스케일링 커버).
+local MAX_LEVEL_TABLE_LEVEL = 30
+
+local function hasVariantGroups(item)
+	if item.HasVariantGroups then return item:HasVariantGroups() end
+	return item.usesVariantGroups
+end
+
+local function buildUniqueVariants(item, defaultInfo)
+	local variantList = item.variantList
+	if not variantList or #variantList <= 1 then
+		return nil
+	end
+	if hasVariantGroups(item) then
+		return nil
+	end
+	local altSlots = itemspec.altVariants(item)
+	if altSlots and altSlots > 0 then
+		return nil
+	end
+	if #variantList > MAX_MATERIALIZED_VARIANTS then
+		return nil
+	end
+	local baseRaw = defaultInfo.raw
+	if type(baseRaw) ~= "string" or baseRaw == "" then
+		return nil
+	end
+	local variants = support.array()
+	for idx, label in ipairs(variantList) do
+		if idx == item.variant then
+			variants[#variants + 1] = support.object({
+				index = idx,
+				label = label,
+				item = defaultInfo,
+			})
+		else
+			local ok, variantInfo = pcall(function()
+				local clone = new("Item"):Item(baseRaw)
+				clone.variant = idx
+				clone:BuildAndParseRaw()
+				local desc = itemspec.describe(clone, 1)
+				itemspec.addEditDetails(clone, desc)
+				return desc
+			end)
+			if ok and variantInfo then
+				variants[#variants + 1] = support.object({
+					index = idx,
+					label = label,
+					item = variantInfo,
+				})
+			end
+		end
+	end
+	if #variants <= 1 then
+		return nil
+	end
+	return variants
+end
+
+local function buildNormalBaseItem(listedName, base)
+	local baseName = crafting.itemBaseName(listedName, base)
+	local item = new("Item"):Item()
+	item.name = baseName
+	item.base = base
+	item.baseName = baseName
+	item.buffModLines = { }
+	item.runeModLines = { }
+	item.enchantModLines = { }
+	item.classRequirementModLines = { }
+	item.scourgeModLines = { }
+	item.implicitModLines = { }
+	item.explicitModLines = { }
+	item.crucibleModLines = { }
+	item.rarity = "NORMAL"
+	if base.implicit then
+		local idx = 1
+		for line in base.implicit:gmatch("[^\n]+") do
+			local modList, extra = modLib.parseMod(line)
+			table.insert(item.implicitModLines, {
+				line = line,
+				extra = extra,
+				modList = modList or { },
+				modTags = base.implicitModTypes and base.implicitModTypes[idx] or { },
+			})
+			idx = idx + 1
+		end
+	end
+	local raw = item:BuildRaw()
+	item:ParseRaw(raw)
+	if not item.base then
+		return nil
+	end
+	local info = itemspec.describe(item, 1)
+	info.raw = itemspec.raw(item)
+	info.implicits = info.implicits or support.array()
+	info.explicits = info.explicits or support.array()
+	return info
+end
+
+--- PoB 유니크 및 베이스 장비 전체 스냅샷을 결정적 순서로 추출한다.
+commands["db.export_items"] = function()
+	support.requireBuild()
+
+	-- 1. 유니크 아이템 전체 수집 및 결정적 정렬
+	local uniqueItems = { }
+	for _, item in pairs(launch.main.uniqueDB.list) do
+		uniqueItems[#uniqueItems + 1] = item
+	end
+	table.sort(uniqueItems, function(a, b)
+		local ta, tb = a.title or a.name or "", b.title or b.name or ""
+		if ta ~= tb then return ta < tb end
+		local ba, bb = a.baseName or "", b.baseName or ""
+		if ba ~= bb then return ba < bb end
+		return (a.name or "") < (b.name or "")
+	end)
+
+	local uniques = support.array()
+	for _, item in ipairs(uniqueItems) do
+		local ok, row = pcall(function()
+			local info = itemspec.describe(item, 1)
+			itemspec.addEditDetails(item, info)
+			local variants = buildUniqueVariants(item, info)
+			return support.object({
+				kind = "unique",
+				title = item.title or item.name,
+				name = item.name,
+				baseName = item.baseName,
+				itemType = item.type,
+				league = item.league,
+				reqLevel = (item.requirements and item.requirements.level) or 0,
+				variantCount = item.variantList and #item.variantList or 1,
+				changesPassiveTree = itemspec.changesPassiveTree(item) or nil,
+				item = info,
+				variants = variants,
+			})
+		end)
+		if ok and row then
+			uniques[#uniques + 1] = row
+		end
+	end
+
+	-- 2. 베이스 장비 전체 수집(craft.bases 카탈로그 기준, 숨김 베이스 제외)
+	local offered = crafting.offered()
+	local baseNames = { }
+	for listedName, base in pairs(offered) do
+		if type(base) == "table" and not base.hidden then
+			baseNames[#baseNames + 1] = listedName
+		end
+	end
+	table.sort(baseNames)
+
+	local bases = support.array()
+	for _, listedName in ipairs(baseNames) do
+		local base = offered[listedName]
+		local ok, info = pcall(buildNormalBaseItem, listedName, base)
+		if ok and info then
+			local baseName = crafting.itemBaseName(listedName, base)
+			bases[#bases + 1] = support.object({
+				kind = "base",
+				listedName = listedName,
+				name = baseName,
+				baseName = baseName,
+				itemType = info.type or base.type,
+				reqLevel = (info.requirements and info.requirements.level) or (base.req and base.req.level) or 0,
+				item = info,
+			})
+		end
+	end
+
+	return support.object({
+		uniques = uniques,
+		bases = bases,
+	})
+end
+
+local function hasQualityStats(gemData)
+	local effect = gemData.grantedEffect
+	if effect and effect.qualityStats and #effect.qualityStats > 0 then
+		return true
+	end
+	if gemData.secondaryGrantedEffect and gemData.secondaryGrantedEffect.qualityStats
+		and #gemData.secondaryGrantedEffect.qualityStats > 0 then
+		return true
+	end
+	for _, extra in ipairs(gemData.additionalGrantedEffects or { }) do
+		if extra.qualityStats and #extra.qualityStats > 0 then
+			return true
+		end
+	end
+	return false
+end
+
+local function extractPrimaryStats(tooltip)
+	local stats = support.array()
+	if not tooltip or not tooltip.statSets or not tooltip.statSets[1] then
+		return stats
+	end
+	for _, entry in ipairs(tooltip.statSets[1].stats or { }) do
+		if type(entry.text) == "string" and entry.text ~= "" then
+			stats[#stats + 1] = entry.text
+		end
+	end
+	return stats
+end
+
+local function buildLevelRow(lvl, tt)
+	local req = tt.requirements or { }
+	local props = tt.properties or { }
+	local firstSet = tt.statSets and tt.statSets[1] or nil
+	return support.object({
+		level = lvl,
+		reqLevel = req.level,
+		reqStr = req.str,
+		reqDex = req.dex,
+		reqInt = req.int,
+		cost = props.cost,
+		reservation = props.reservation,
+		costMultiplier = props.costMultiplier,
+		reservationMultiplier = props.reservationMultiplier,
+		additionalReservation = props.additionalReservation,
+		damageEffectiveness = props.damageEffectiveness,
+		attackDamagePct = props.attackDamagePct or (firstSet and firstSet.attackDamagePct) or nil,
+		attackSpeedPct = props.attackSpeedPct,
+		critChance = props.critChance or (firstSet and firstSet.critChance) or nil,
+		cooldown = props.cooldown,
+		castTime = props.castTime,
+		primaryStats = extractPrimaryStats(tt),
+	})
+end
+
+--- PoB 스킬·보조 젬 전체의 레벨 스케일링 테이블과 네이티브 툴팁(품질 0/20 포함)을 추출한다.
+commands["db.export_gems"] = function()
+	support.requireBuild()
+
+	local list = { }
+	for _, gemData in pairs(data.gems) do
+		if gems.offered(gemData) and gemData.grantedEffect then
+			list[#list + 1] = gemData
+		end
+	end
+	table.sort(list, function(a, b)
+		if a.name ~= b.name then return a.name < b.name end
+		local aSup = a.grantedEffect.support and 1 or 0
+		local bSup = b.grantedEffect.support and 1 or 0
+		if aSup ~= bSup then return aSup < bSup end
+		local aGranted = (a.grantedEffect.fromItem or a.grantedEffect.fromTree) and 1 or 0
+		local bGranted = (b.grantedEffect.fromItem or b.grantedEffect.fromTree) and 1 or 0
+		if aGranted ~= bGranted then return aGranted < bGranted end
+		local aTier, bTier = a.Tier or 0, b.Tier or 0
+		if aTier ~= bTier then return aTier > bTier end
+		return tostring(a.id or "") < tostring(b.id or "")
+	end)
+
+	-- 동일 이름·유형의 일반 소켓 젬이 존재할 때 아이템/트리 부여 중복 항목을 제외해 도감 노이즈를 줄인다.
+	local regularSeen = { }
+	for _, gemData in ipairs(list) do
+		local eff = gemData.grantedEffect
+		if not (eff.fromItem or eff.fromTree) then
+			regularSeen[gemData.name:lower() .. "|" .. (eff.support and "1" or "0")] = true
+		end
+	end
+
+	local out = support.array()
+	for _, gemData in ipairs(list) do
+		local effect = gemData.grantedEffect
+		local key = gemData.name:lower() .. "|" .. (effect.support and "1" or "0")
+		local isGranted = (effect.fromItem or effect.fromTree) and true or false
+		if not (isGranted and regularSeen[key]) then
+			local ok, row = pcall(function()
+				local validLevels = { }
+				for lvl in pairs(effect.levels or { }) do
+					if type(lvl) == "number" and lvl >= 1 and lvl == math.floor(lvl) and lvl <= 40 then
+						validLevels[#validLevels + 1] = lvl
+					end
+				end
+				table.sort(validLevels)
+				if #validLevels == 0 then return nil end
+
+				local maxTableCap = math.max(gemData.naturalMaxLevel or 20, MAX_LEVEL_TABLE_LEVEL)
+				local tableLevels = { }
+				for _, lvl in ipairs(validLevels) do
+					if lvl <= maxTableCap then
+						tableLevels[#tableLevels + 1] = lvl
+					end
+				end
+				if #tableLevels == 0 then tableLevels = { validLevels[1] } end
+
+				local defaultLevel = gemData.naturalMaxLevel
+				if not defaultLevel or not effect.levels[defaultLevel] then
+					defaultLevel = tableLevels[#tableLevels]
+				end
+
+				-- 대표 툴팁 스냅샷 레벨(8개 이하이면 전체, 그 이상은 핵심 구간 + 최대/타락 레벨).
+				local snapSet = { }
+				if #tableLevels <= 8 then
+					for _, lvl in ipairs(tableLevels) do snapSet[lvl] = true end
+				else
+					for _, cand in ipairs({ 1, 5, 10, 15, 20, 21, gemData.naturalMaxLevel, defaultLevel }) do
+						if cand and effect.levels[cand] then
+							snapSet[cand] = true
+						end
+					end
+					if not next(snapSet) then snapSet[defaultLevel] = true end
+				end
+				local availableLevels = support.array()
+				for lvl in pairs(snapSet) do availableLevels[#availableLevels + 1] = lvl end
+				table.sort(availableLevels)
+
+				local levelTooltips = support.object()
+				local levelTable = support.array()
+				for _, lvl in ipairs(tableLevels) do
+					local tt = gemTooltip.describe({
+						gemData = gemData,
+						nameSpec = gemData.name,
+						level = lvl,
+						quality = 0,
+					})
+					if tt then
+						if snapSet[lvl] then
+							levelTooltips[tostring(lvl)] = tt
+						end
+						levelTable[#levelTable + 1] = buildLevelRow(lvl, tt)
+					end
+				end
+
+				local defaultTooltip = levelTooltips[tostring(defaultLevel)]
+				if not defaultTooltip then
+					defaultTooltip = gemTooltip.describe({
+						gemData = gemData,
+						nameSpec = gemData.name,
+						level = defaultLevel,
+						quality = 0,
+					})
+					if defaultTooltip then
+						levelTooltips[tostring(defaultLevel)] = defaultTooltip
+						if not snapSet[defaultLevel] then
+							availableLevels[#availableLevels + 1] = defaultLevel
+							table.sort(availableLevels)
+						end
+					end
+				end
+				if not defaultTooltip then return nil end
+
+				-- 품질 효과가 있는 젬은 20% 품질 네이티브 툴팁 스냅샷도 함께 생성한다.
+				local availableQualities = support.array({ 0 })
+				local qualityTooltips = nil
+				if hasQualityStats(gemData) then
+					local q20Tooltips = support.object()
+					for _, lvl in ipairs(availableLevels) do
+						local tt20 = gemTooltip.describe({
+							gemData = gemData,
+							nameSpec = gemData.name,
+							level = lvl,
+							quality = 20,
+						})
+						if tt20 then
+							q20Tooltips[tostring(lvl)] = tt20
+						end
+					end
+					if next(q20Tooltips) then
+						availableQualities = support.array({ 0, 20 })
+						qualityTooltips = support.object({
+							["0"] = levelTooltips,
+							["20"] = q20Tooltips,
+						})
+					end
+				end
+
+				local tags = support.array()
+				for tag, enabled in pairs(gemData.tags or { }) do
+					if enabled == true then tags[#tags + 1] = tag end
+				end
+				table.sort(tags)
+
+				local family = gemData.gemFamily or effect.gemFamily
+				if type(family) == "string" then family = { family } end
+
+				local firstLevel = effect.levels[tableLevels[1]] or { }
+				return support.object({
+					name = gemData.name,
+					support = effect.support == true,
+					color = gems.socketColor(effect),
+					tags = tags,
+					tagString = type(gemData.tagString) == "string" and StripEscapes(gemData.tagString) or nil,
+					tier = isPoE2 and gemData.Tier or nil,
+					reqLevel = firstLevel.levelRequirement or 1,
+					maxLevel = gemData.naturalMaxLevel,
+					isLineage = effect.isLineage == true or nil,
+					exceptional = gems.isExceptional(gemData) or nil,
+					vaal = gemData.vaalGem == true or nil,
+					gemFamily = type(family) == "table" and support.array({ unpack(family) }) or nil,
+					fromItem = effect.fromItem == true or nil,
+					fromTree = effect.fromTree == true or nil,
+					defaultLevel = defaultLevel,
+					defaultQuality = 0,
+					availableLevels = availableLevels,
+					availableQualities = availableQualities,
+					tooltip = defaultTooltip,
+					levelTable = levelTable,
+					levelTooltips = levelTooltips,
+					qualityTooltips = qualityTooltips,
+				})
+			end)
+			if ok and row then
+				out[#out + 1] = row
+			end
+		end
+	end
+
+	return support.object({ gems = out })
+end
+
+local RUNE_SLOT_RANK = {
+	["weapon"] = 1,
+	["martial weapon"] = 2,
+	["caster"] = 3,
+	["bow"] = 4,
+	["crossbow"] = 5,
+	["wand"] = 6,
+	["staff"] = 7,
+	["sceptre"] = 8,
+	["shield"] = 9,
+	["focus"] = 10,
+	["quiver"] = 11,
+	["armour"] = 12,
+	["helmet"] = 13,
+	["body armour"] = 14,
+	["gloves"] = 15,
+	["boots"] = 16,
+	["amulet"] = 17,
+	["ring"] = 18,
+	["belt"] = 19,
+}
+
+local function normalizeRuneType(rawType)
+	if rawType == "SoulCore" then return "Soul Core" end
+	if type(rawType) == "string" and rawType ~= "" then return rawType end
+	return "Rune"
+end
+
+local function runeKind(rawType)
+	if rawType == "SoulCore" or rawType == "Soul Core" then return "soul_core" end
+	if rawType == "Idol" then return "idol" end
+	return "rune"
+end
+
+local function normalizeRuneLimit(rawLimit)
+	if type(rawLimit) == "number" then
+		return "Limited to: " .. tostring(rawLimit)
+	end
+	if type(rawLimit) == "string" and rawLimit ~= "" then
+		return rawLimit
+	end
+	return nil
+end
+
+--- PoE 2 룬·영혼 핵·우상 또는 PoE 1 주얼(유니크·베이스) 목록과 상세를 추출한다.
+commands["db.export_socketables"] = function()
+	support.requireBuild()
+
+	local entries = support.array()
+	if isPoE2 and data.itemMods and data.itemMods.Runes then
+		local names = { }
+		for name, slotMap in pairs(data.itemMods.Runes) do
+			if type(name) == "string" and type(slotMap) == "table" and name ~= "None" then
+				names[#names + 1] = name
+			end
+		end
+		table.sort(names)
+
+		for _, name in ipairs(names) do
+			local slotMap = data.itemMods.Runes[name]
+			local slotKeys = { }
+			for slotKey, entry in pairs(slotMap) do
+				if type(slotKey) == "string" and type(entry) == "table" then
+					slotKeys[#slotKeys + 1] = slotKey
+				end
+			end
+			table.sort(slotKeys, function(a, b)
+				local ra, rb = RUNE_SLOT_RANK[a] or 999, RUNE_SLOT_RANK[b] or 999
+				if ra ~= rb then return ra < rb end
+				return a < b
+			end)
+			if #slotKeys > 0 then
+				local runeBySlot = support.object()
+				local slotOrder = support.array()
+				local primaryType = nil
+				local minLevelReq = nil
+				local summaryLine = nil
+				for _, slotKey in ipairs(slotKeys) do
+					local entry = slotMap[slotKey]
+					local lines = support.array()
+					for _, line in ipairs(entry) do
+						if type(line) == "string" and line ~= "" then
+							lines[#lines + 1] = line
+						end
+					end
+					local normType = normalizeRuneType(entry.type)
+					primaryType = primaryType or normType
+					local lvlReq = type(entry.levelReq) == "number" and entry.levelReq or 1
+					if minLevelReq == nil or lvlReq < minLevelReq then
+						minLevelReq = lvlReq
+					end
+					if not summaryLine and lines[1] then
+						summaryLine = lines[1]
+					end
+					slotOrder[#slotOrder + 1] = slotKey
+					runeBySlot[slotKey] = support.object({
+						name = name,
+						type = normType,
+						lines = lines,
+						levelReq = lvlReq,
+						limit = normalizeRuneLimit(entry.limit),
+						isSocketBound = entry.isSocketBound == true,
+						canSocketInUniqueItems = entry.canSocketInUniqueItems == true,
+						canSocketInJewellery = entry.canSocketInJewellery == true,
+					})
+				end
+				entries[#entries + 1] = support.object({
+					kind = runeKind(primaryType),
+					name = name,
+					reqLevel = minLevelReq or 1,
+					slots = slotOrder,
+					slotOrder = slotOrder,
+					summaryLine = summaryLine,
+					runeBySlot = runeBySlot,
+				})
+			end
+		end
+	else
+		-- PoE 1: 주얼 유니크 및 주얼 베이스를 장착물(주얼) 탭으로 노출한다.
+		local uniqueJewels = { }
+		for _, item in pairs(launch.main.uniqueDB.list) do
+			if item.type == "Jewel" then
+				uniqueJewels[#uniqueJewels + 1] = item
+			end
+		end
+		table.sort(uniqueJewels, function(a, b)
+			local ta, tb = a.title or a.name or "", b.title or b.name or ""
+			if ta ~= tb then return ta < tb end
+			return (a.baseName or "") < (b.baseName or "")
+		end)
+		for _, item in ipairs(uniqueJewels) do
+			local ok, info = pcall(function()
+				local desc = itemspec.describe(item, 1)
+				itemspec.addEditDetails(item, desc)
+				return desc
+			end)
+			if ok and info then
+				local firstLine = (info.explicits and info.explicits[1]) or (info.implicits and info.implicits[1]) or nil
+				entries[#entries + 1] = support.object({
+					kind = "jewel",
+					subKind = "unique",
+					name = item.title or item.name,
+					baseName = item.baseName,
+					reqLevel = (info.requirements and info.requirements.level) or 0,
+					slots = support.array({ "Jewel Socket" }),
+					summaryLine = firstLine,
+					item = info,
+				})
+			end
+		end
+
+		local offered = crafting.offered()
+		local jewelBases = { }
+		for listedName, base in pairs(offered) do
+			if type(base) == "table" and not base.hidden and base.type == "Jewel" then
+				jewelBases[#jewelBases + 1] = listedName
+			end
+		end
+		table.sort(jewelBases)
+		for _, listedName in ipairs(jewelBases) do
+			local base = offered[listedName]
+			local ok, info = pcall(buildNormalBaseItem, listedName, base)
+			if ok and info then
+				local baseName = crafting.itemBaseName(listedName, base)
+				local firstLine = (info.implicits and info.implicits[1]) or nil
+				entries[#entries + 1] = support.object({
+					kind = "jewel",
+					subKind = "base",
+					listedName = listedName,
+					name = baseName,
+					baseName = baseName,
+					reqLevel = (info.requirements and info.requirements.level) or 0,
+					slots = support.array({ "Jewel Socket" }),
+					summaryLine = firstLine,
+					item = info,
+				})
+			end
+		end
+	end
+
+	return support.object({ socketables = entries })
+end
+
+return commands

@@ -63,7 +63,10 @@ class AstrolabeErrorBoundary extends React.Component<
   }
 }
 
+import { DbLink } from "../db/DbLink";
+
 interface Props {
+  onOpenDb: (path: string) => void;
   gamesAvailable: { poe1: boolean; poe2: boolean };
   poe2Classes?: GameCatalogue["classes"]["classes"];
   onLoadPoe2Classes: () => Promise<void>;
@@ -96,6 +99,7 @@ export const HeroIndex: React.FC<Props> = ({
   serverCapacity,
   recentBuilds,
   onLoaded,
+  onOpenDb,
   onResumeRecent,
   onRemoveRecent,
   onOpenFeedback,
@@ -302,6 +306,7 @@ export const HeroIndex: React.FC<Props> = ({
               </button>
             </div>
           )}
+          <DbLink onOpen={onOpenDb} />
           <LangToggle />
         </div>
       </header>

@@ -18,6 +18,8 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, api, formatApiError } from "./api";
+import { DbLink } from "./db/DbLink";
+import { isDbPath, removeBuildParams } from "./db/route";
 import { BRAND_NAME, BRAND_STAGE } from "./brand";
 import { CalcsDiagnoseTab, ConfigTab, type ConfigUpdateRequest } from "./components/ConfigCalcsTab";
 import { FeedbackModal } from "./components/FeedbackModal";
@@ -85,6 +87,7 @@ const AdminDashboard = lazy(() =>
   import("./components/AdminDashboard").then((mod) => ({ default: mod.AdminDashboard })),
 );
 
+const DbWorkspace = lazy(() => import("./db/DbWorkspace"));
 const PresetManagerModal = lazy(() => import("./components/PresetManagerModal"));
 
 function isAdminLocation(): boolean {
@@ -167,6 +170,16 @@ const MainApp: React.FC = () => {
   const [serverCapacity, setServerCapacity] = useState<ServerCapacity | null>(null);
   const [state, setState] = useState<BuildState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("tree");
+  const [address, setAddress] = useState(() => window.location.pathname + window.location.search);
+  const dbOpen = isDbPath(address.split("?")[0]);
+  useEffect(() => {
+    if (!dbOpen) return;
+    const url = new URL(location.href);
+    if (removeBuildParams(url)) {
+      history.replaceState(history.state, "", url);
+      setAddress(url.pathname + url.search);
+    }
+  }, [address, dbOpen]);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileStatsOpen, setMobileStatsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -193,6 +206,7 @@ const MainApp: React.FC = () => {
   const [appToast, setAppToast] = useState<{ text: string; tone?: "info" | "ok" } | null>(null);
   const [recentBuilds, setRecentBuilds] = useState<RecentBuildEntry[]>(() => loadRecentBuilds());
   const [restoringKind, setRestoringKind] = useState<"share" | "session" | null>(() => {
+    if (isDbPath(window.location.pathname)) return null;
     if (parseShareCodeFromLocation()) return "share";
     if (parseSessionIdFromLocation()) return "session";
     return null;
@@ -297,7 +311,7 @@ const MainApp: React.FC = () => {
 
   // 홈 화면이거나 추천 대기열/워커 포화 안내가 떠 있을 때만 20초 간격으로 수용량 상태를 갱신
   const shouldPollCapacity =
-    !state ||
+    (!state && !dbOpen) ||
     Boolean(serverCapacity?.recommendFull || serverCapacity?.workersFull || recError);
   useEffect(() => {
     if (!shouldPollCapacity) return;
@@ -330,14 +344,14 @@ const MainApp: React.FC = () => {
   // 탭 또는 세션 전환 시 열려 있던 PoE2 매커니즘 중첩 팝업을 깔끔히 닫음
   useEffect(() => {
     closeKeywordPopups();
-  }, [activeTab, state?.sessionId, state?.game, closeKeywordPopups]);
+  }, [activeTab, dbOpen, state?.sessionId, state?.game, closeKeywordPopups]);
 
   const studioSession = state?.sessionId;
   const dynamicTree = state?.tree.hasDynamicNodes === true;
   const activeTreeVersion = state?.summary.treeVersion;
   const activeClassName = state?.summary.className ?? "";
   const activeAscendancy = state?.summary.ascendClassName ?? "";
-  const treeVisible = activeTab === "tree";
+  const treeVisible = !dbOpen && activeTab === "tree";
   const treeStarted = Boolean(studioSession && (treeVisible || visitedTreeSession === studioSession));
   useEffect(() => {
     if (treeVisible && studioSession) setVisitedTreeSession(studioSession);
@@ -569,7 +583,7 @@ const MainApp: React.FC = () => {
     setBannerError(null);
     setActiveTab(initialTab);
     setAdvisorOpen(autoRecommend);
-    syncBrowserUrlForSession(next.sessionId);
+    if (!isDbPath(window.location.pathname)) syncBrowserUrlForSession(next.sessionId);
     setRecentBuilds(
       upsertRecentBuild(
         {
@@ -597,18 +611,21 @@ const MainApp: React.FC = () => {
     fallbackEntry: RecentBuildEntry | null,
     announceRestore: boolean,
     fromDirectUrl = false,
+    acceptsResult?: () => boolean,
   ): Promise<void> => {
     try {
       const restored = await api.getSession(
         sid,
         fromDirectUrl ? { source: "share" } : undefined,
       );
+      if (acceptsResult && !acceptsResult()) return;
       handleLoaded(restored, false, fallbackEntry?.tab ?? "tree", fallbackEntry?.code);
       if (announceRestore) {
         showToast(t("이전 작업 세션을 복구했습니다", "Restored previous session"), "ok");
       }
       return;
     } catch (err) {
+      if (acceptsResult && !acceptsResult()) return;
       const isNotFound = err instanceof ApiError && err.status === 404;
       if (isNotFound && fallbackEntry?.code) {
         const reimported = await api.importBuild({
@@ -616,6 +633,7 @@ const MainApp: React.FC = () => {
           game: fallbackEntry.game,
           name: fallbackEntry.name,
         });
+        if (acceptsResult && !acceptsResult()) return;
         handleLoaded(
           reimported,
           false,
@@ -667,7 +685,7 @@ const MainApp: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    const initialShareCode = parseShareCodeFromLocation();
+    const initialShareCode = !isDbPath(window.location.pathname) && parseShareCodeFromLocation();
     const initialSid = parseSessionIdFromLocation();
 
     if (initialShareCode) {
@@ -675,7 +693,7 @@ const MainApp: React.FC = () => {
     } else if (initialSid) {
       const cached = findRecentBuild(initialSid);
       setRestoringKind("session");
-      void restoreSessionById(initialSid, cached, true, true)
+      void restoreSessionById(initialSid, cached, true, true, () => !cancelled && parseSessionIdFromLocation() === initialSid)
         .catch((err) => {
           if (cancelled) return;
           // 404 등 복구 불가 시 홈 경로로 정리하되, 409/5xx 등 실제 오류 원인은 그대로 노출
@@ -696,7 +714,7 @@ const MainApp: React.FC = () => {
     }
 
     const onHashChange = () => {
-      const nextCode = parseShareCodeFromLocation();
+      const nextCode = !isDbPath(window.location.pathname) && parseShareCodeFromLocation();
       if (nextCode) {
         void bootImportShareCode(nextCode, false);
       }
@@ -713,7 +731,7 @@ const MainApp: React.FC = () => {
   // 세션·탭 변경 시 URL(`/b/{sid}`)과 최근 빌드 메타데이터 즉시 동기화
   useEffect(() => {
     if (!state) return;
-    syncBrowserUrlForSession(state.sessionId);
+    if (!isDbPath(window.location.pathname)) syncBrowserUrlForSession(state.sessionId);
     setRecentBuilds(
       upsertRecentBuild({
         sessionId: state.sessionId,
@@ -874,7 +892,7 @@ const MainApp: React.FC = () => {
   undoRef.current = handleUndo;
   redoRef.current = handleRedo;
   useEffect(() => {
-    if (!state || importModalMode || exportModal || editingName || feedbackModalKind || presetManagerScope) return;
+    if (!state || dbOpen || importModalMode || exportModal || editingName || feedbackModalKind || presetManagerScope) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (isEditableEventTarget(e.target)) return;
@@ -893,7 +911,7 @@ const MainApp: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state, treeSyncStatus.pendingCount, importModalMode, exportModal, editingName, feedbackModalKind, presetManagerScope]);
+  }, [state, dbOpen, treeSyncStatus.pendingCount, importModalMode, exportModal, editingName, feedbackModalKind, presetManagerScope]);
 
   const handleCopyShareLink = async () => {
     if (!state || busy) return;
@@ -1154,6 +1172,7 @@ const MainApp: React.FC = () => {
     sseRef.current?.close();
     configReqSeqRef.current += 1;
     syncBrowserUrlForSession(null);
+    setAddress("/");
     latestStateRef.current = null;
     setState(null);
     setPresetManagerScope(null);
@@ -1230,6 +1249,55 @@ const MainApp: React.FC = () => {
     if (nodeIds.length === 0) return;
     setActiveTab("tree");
     setSinHighlight({ ids: nodeIds, seq: Date.now() });
+  };
+
+  const navigateDb = (path: string, replace = false) => {
+    const returnSid = latestStateRef.current?.sessionId ?? (isDbPath(location.pathname) ? history.state?.dbReturnSid : null);
+    if (replace) history.replaceState({ dbReturnSid: returnSid }, "", path);
+    else history.pushState({ dbReturnSid: returnSid }, "", path);
+    closeMobileSheets();
+    closeKeywordPopups();
+    setRestoringKind(null);
+    setAddress(path);
+  };
+  const changeLocation = () => {
+    const path = location.pathname + location.search;
+    setAddress(path);
+    closeKeywordPopups();
+    if (isDbPath(location.pathname) || isAdminLocation()) return;
+    const sid = parseSessionIdFromLocation();
+    if (sid && sid !== latestStateRef.current?.sessionId) {
+      setRestoringKind("session");
+      const stillHere = () => parseSessionIdFromLocation() === sid;
+      void restoreSessionById(sid, findRecentBuild(sid), false, false, stillHere).catch((err: unknown) => {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }).finally(() => { if (stillHere()) setRestoringKind(null); });
+    } else if (!sid && location.pathname === "/" && latestStateRef.current && !location.hash) {
+      handleGoHome();
+    }
+  };
+  const locationHandler = useRef(changeLocation);
+  locationHandler.current = changeLocation;
+  useEffect(() => {
+    const pop = () => locationHandler.current();
+    window.addEventListener("popstate", pop);
+    return () => window.removeEventListener("popstate", pop);
+  }, []);
+  const exitDb = () => {
+    const sid = latestStateRef.current?.sessionId ?? history.state?.dbReturnSid;
+    history.pushState(null, "", sid ? "/b/" + encodeURIComponent(sid) : "/");
+    changeLocation();
+  };
+  const prepareDbBuild = async (revision?: number) => {
+    const sid = state?.sessionId;
+    const source = location.pathname + location.search;
+    if (!sid || busy || !(await flushPendingTreeOps())) throw new Error(t("빌드 편집을 먼저 완료해 주세요.", "Finish the pending build edit first."));
+    const current = latestStateRef.current;
+    if (!current || current.sessionId !== sid || !isDbPath(location.pathname) || source !== location.pathname + location.search ||
+        (revision !== undefined && current.history?.revision !== revision)) {
+      throw new Error(t("빌드가 변경되었습니다. 다시 확인해 주세요.", "The build changed. Check your selection again."));
+    }
+    return current;
   };
 
   // 씬(Sin) 어드바이저 추천 카드 원클릭 적용 (노드 할당/회수 · 보조 젬 교체 · 성유 적용 · 캐릭터 변경 · 탭 이동)
@@ -1329,7 +1397,7 @@ const MainApp: React.FC = () => {
   return (
     <div className="app-shell">
       {/* 통합 1줄 슬림 워크스페이스 헤더 (44px) — 브랜드 · 5대 탭 · 빌드 추천 드로어 · 유틸리티 통합 */}
-      {state && (
+      {state && !dbOpen && (
         <header className="topbar-unified">
           <div className="topbar-left">
             <button
@@ -1431,9 +1499,11 @@ const MainApp: React.FC = () => {
                 <span className="nav-dot dot-warn" />
               ) : null}
             </button>
+            <DbLink onOpen={navigateDb} game={state.game} className="nav-tab" />
           </nav>
 
           <div className="topbar-right">
+            <DbLink onOpen={navigateDb} game={state.game} className="db-mobile-entry" />
             <button
               type="button"
               className={`btn btn-sm topbar-advisor-btn ${advisorOpen && activeTab === "tree" ? "btn-gold-active" : "btn-gold"}`}
@@ -1589,7 +1659,7 @@ const MainApp: React.FC = () => {
       )}
 
       {/* 모바일 전용 실시간 캐릭터 요약 스트립 (탭 시 풀폭 스탯 시트 펼침) */}
-      {state && (
+      {state && !dbOpen && (
         <button
           type="button"
           className={`mobile-stats-strip ${mobileStatsOpen ? "is-open" : ""}`}
@@ -1640,7 +1710,7 @@ const MainApp: React.FC = () => {
         </button>
       )}
 
-      {state?.presets && (
+      {state?.presets && !dbOpen && (
         <div className="mobile-preset-strip">
           <PresetControls scope="loadout" placement="strip" presets={state.presets} busy={busy}
             onSelect={handleSelectPreset} onManage={openPresetManager} />
@@ -1676,8 +1746,30 @@ const MainApp: React.FC = () => {
         </div>
       )}
 
+      {dbOpen && <Suspense fallback={<div role="status">{t("도감을 여는 중…", "Opening database…")}</div>}>
+        <DbWorkspace address={address} defaultGame={state?.game ?? "poe2"} navigate={navigateDb}
+          onExit={exitDb} hasReturn={Boolean(state || history.state?.dbReturnSid)} bridge={{
+            state, prepare: prepareDbBuild,
+            apply: (next) => {
+              if (activeSessionIdRef.current === next.sessionId) { configReqSeqRef.current++; applyServerState(next); }
+            },
+            created: (next, foreground) => {
+              if (foreground && !latestStateRef.current && isDbPath(location.pathname)) {
+                handleLoaded(next);
+                history.replaceState({ dbReturnSid: next.sessionId }, "", location.href);
+              } else {
+                setRecentBuilds(upsertRecentBuild({ sessionId: next.sessionId, game: next.game, name: next.summary.name,
+                  className: next.summary.className, ascendancy: next.summary.ascendClassName, level: next.summary.level,
+                  tab: "tree", updatedAt: Date.now() }));
+                showToast(t("도감에서 생성한 빌드를 최근 빌드에 저장했습니다.", "Saved the new build to recent builds."), "ok");
+              }
+            },
+            focusPassive: (id) => { exitDb(); handleFocusSinTreeNodes([id]); },
+            editSlot: (slot) => { exitDb(); setActiveTab("items"); setPendingItemSlot(slot ?? null); },
+          }} />
+      </Suspense>}
       {!state ? (
-        restoringKind ? (
+        dbOpen ? null : restoringKind ? (
           <div className="session-restoring-screen">
             <div className="session-restoring-card">
               <Loader2 size={24} className="spin" color="var(--gold)" />
@@ -1696,6 +1788,7 @@ const MainApp: React.FC = () => {
           </div>
         ) : (
           <HeroIndex
+            onOpenDb={navigateDb}
             gamesAvailable={gamesAvailable}
             poe2Classes={catalogues.poe2?.classes.classes}
             onLoadPoe2Classes={() => loadCatalogue("poe2")}
@@ -1709,7 +1802,7 @@ const MainApp: React.FC = () => {
           />
         )
       ) : (
-        <div className="workspace">
+        <div className="workspace" hidden={dbOpen} style={dbOpen ? { display: "none" } : undefined}>
           {mobileStatsOpen && (
             <div
               className="mobile-sheet-backdrop mobile-stats-backdrop"
@@ -2180,9 +2273,10 @@ const MainApp: React.FC = () => {
               )}
             </div>}
 
-            {!treeVisible && <div className="tab-body">
+            {activeTab !== "tree" && <div className="tab-body">
               {activeTab === "skills" && (
                 <SkillsTab
+                  visible={!dbOpen}
                   state={state}
                   catalogue={activeCatalogue}
                   busy={busy}
@@ -2236,14 +2330,12 @@ const MainApp: React.FC = () => {
 
               {activeTab === "items" && (
                 <ItemsTab
+                  visible={!dbOpen}
                   state={state}
                   busy={busy}
                   initialSlot={pendingItemSlot}
                   onConsumeInitialSlot={() => setPendingItemSlot(null)}
-                  onFocusTreeNode={(nodeId) => {
-                    setSinHighlight({ ids: [nodeId], seq: Date.now() });
-                    setActiveTab("tree");
-                  }}
+                  onFocusTreeNode={(nodeId) => handleFocusSinTreeNodes([nodeId])}
                   onRefreshState={(next) => {
                     configReqSeqRef.current += 1;
                     applyServerState(next);
@@ -2273,7 +2365,7 @@ const MainApp: React.FC = () => {
       )}
 
       {/* 모바일 전용 하단 5탭 고정 내비게이션 바 (<=860px) */}
-      {state && (
+      {state && !dbOpen && (
         <nav
           className="mobile-bottom-nav"
           aria-label={t("모바일 워크스페이스 탭", "Mobile Workspace Tabs")}
@@ -2517,7 +2609,7 @@ const MainApp: React.FC = () => {
         );
       })()}
 
-      {state && (
+      {state && !dbOpen && (
         <SinAdvisorWidget
           state={state}
           treeLayout={effectiveTreeLayout}

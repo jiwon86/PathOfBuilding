@@ -66,6 +66,12 @@ def main() -> None:
         default=os.environ.get("POB_I18N_BUNDLE_DIR") or None,
         help="공식 한국어 사전 배포본 디렉터리",
     )
+    parser.add_argument(
+        "--db-bundle-dir",
+        type=Path,
+        default=os.environ.get("POB_DB_BUNDLE_DIR") or None,
+        help="정적 도감(DB) 스냅샷 번들 디렉터리",
+    )
     args = parser.parse_args()
     proxies = tuple(args.trust_proxy.split(",")) if args.trust_proxy else ()
     try:
@@ -77,6 +83,7 @@ def main() -> None:
             recommend_max_concurrent=args.recommend_max_concurrent,
             recommend_max_queued=args.recommend_max_queued,
             i18n_bundle_dir=args.i18n_bundle_dir,
+            db_bundle_dir=args.db_bundle_dir,
         )
     except ValueError as exc:
         parser.error(str(exc))

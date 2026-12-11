@@ -300,8 +300,8 @@ interface PassiveTooltipProps {
   game: GameId;
   node: TreeLayoutNode;
   assets?: TreeAssetManifest;
-  statusText: string;
-  statusKind: "added" | "refunded" | "allocated" | "unallocated";
+  statusText?: string;
+  statusKind?: "added" | "refunded" | "allocated" | "unallocated";
   /** 이 노드를 해금하는 데 필요한 선행 노드 목록 */
   unlockPrereqs?: Array<{ node: TreeLayoutNode; allocated: boolean }>;
   /** 이 노드가 선행 조건으로 해금하는 히든 노드 목록 */
@@ -603,9 +603,10 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
             </>
           )}
 
-          <PoeDivider tone={theme} />
-
-          <div className={`poe-tt-status status-${statusKind}`}>{statusText}</div>
+          {statusText && <>
+            <PoeDivider tone={theme} />
+            <div className={`poe-tt-status status-${statusKind ?? ""}`}>{statusText}</div>
+          </>}
           {deltaHint && !deltaLoading && !nodeDelta && !deltaNotice && (
             <div className="poe-tt-delta-hint">{deltaHint}</div>
           )}
@@ -829,6 +830,7 @@ function translateRuneLimit(rawLimit: string, isKo: boolean): string {
 }
 
 export interface PoeRuneTooltipProps {
+  floating?: boolean;
   game: GameId;
   name: string | null;
   iconUrl?: string | null;
@@ -852,6 +854,7 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
       iconUrl,
       meta,
       fallbackLines = [],
+      floating = true,
       slotLabel,
       socketIndex,
       playerLevel,
@@ -876,8 +879,8 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
       return (
         <div
           ref={ref}
-          className="poe-rune-tooltip"
-          role="tooltip"
+          className={floating ? "poe-rune-tooltip" : "poe-rune-tooltip is-inline"}
+          role={floating ? "tooltip" : "group"}
           style={style}
           onMouseEnter={onMouseEnter}
           onMouseLeave={onMouseLeave}
@@ -924,8 +927,8 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
     return (
       <div
         ref={ref}
-        className="poe-rune-tooltip"
-        role="tooltip"
+        className={floating ? "poe-rune-tooltip" : "poe-rune-tooltip is-inline"}
+        role={floating ? "tooltip" : "group"}
         style={style}
         onMouseEnter={onMouseEnter}
         onMouseLeave={onMouseLeave}

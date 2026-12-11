@@ -57,6 +57,7 @@ from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
 from .config_i18n import config_translations
 from .config_korean_tooltip_templates import korean_config_tooltip
+from .db_store import DbCategory, DbStore, DbUnavailableError, InvalidDbIdError
 from .feedback_api import feedback_route
 from .feedback import FeedbackStore
 from .http_policy import ClientLimits, JsonBodyError, PublicCacheHeaders, UsageMetrics, read_json_body
@@ -450,6 +451,8 @@ def create_app(
     item_assets: ItemAssets | None = None,
     keywords: KeywordCatalog | None = None,
     i18n_bundle_dir: Path | None = None,
+    db_bundle_dir: Path | None = None,
+    db_store: DbStore | None = None,
     public_mode: bool = False,
     trusted_proxies: tuple[str, ...] = (),
 ) -> Starlette:
@@ -462,6 +465,7 @@ def create_app(
     inbox = FeedbackStore(data_dir)
     limits = ClientLimits(public_mode=public_mode, trusted_proxies=trusted_proxies)
     artwork = item_assets if item_assets is not None else ItemAssets()
+    static_db = db_store if db_store is not None else DbStore(bundle_dir=db_bundle_dir)
     effective_max_sessions = (
         max(3, worker_limit()) if max_sessions is None else max_sessions
     )
@@ -471,6 +475,7 @@ def create_app(
         engine_factory=engine_factory,
         reclaim_idle_workers=lambda reserve: jobs.evict_idle(reserve=reserve),
         item_assets=artwork,
+        db_store=static_db,
         idle_ttl=float(
             os.environ.get("POB_SESSION_IDLE_TTL", DEFAULT_SESSION_IDLE_TTL)
         ),
@@ -694,6 +699,55 @@ def create_app(
             )
         except (WebInputError, EngineError) as exc:
             return _exception_error_response(exc, 400)
+
+    async def get_db_index_ep(request: Request) -> Response:
+        try:
+            game = _parse_game(request.path_params["game"], allow_auto=False)
+            blob = await asyncio.to_thread(static_db.get_index_blob, game)  # type: ignore[arg-type]
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                etag=blob.etag,
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
+            )
+        except WebInputError as exc:
+            return _error_response(str(exc), 400)
+        except DbUnavailableError as exc:
+            return _error_response(str(exc), 503)
+
+    async def _db_detail_response(request: Request, category: DbCategory) -> Response:
+        try:
+            game = _parse_game(request.path_params["game"], allow_auto=False)
+            item_id = request.path_params["item_id"]
+            blob = await asyncio.to_thread(
+                static_db.get_detail_blob,
+                game,  # type: ignore[arg-type]
+                category,
+                item_id,
+            )
+            if blob is None:
+                return _error_response(f"도감 항목을 찾을 수 없습니다: {item_id}", 404)
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                etag=blob.etag,
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
+            )
+        except (WebInputError, InvalidDbIdError) as exc:
+            return _error_response(str(exc), 400)
+        except DbUnavailableError as exc:
+            return _error_response(str(exc), 503)
+
+    async def get_db_item_ep(request: Request) -> Response:
+        return await _db_detail_response(request, "items")
+
+    async def get_db_gem_ep(request: Request) -> Response:
+        return await _db_detail_response(request, "gems")
+
+    async def get_db_socketable_ep(request: Request) -> Response:
+        return await _db_detail_response(request, "socketables")
 
     async def get_game_tree_layout_ep(request: Request) -> Response:
         try:
@@ -2035,6 +2089,14 @@ def create_app(
             "/api/sessions/{sid}/recommend", start_recommend_ep, methods=["POST"]
         ),
         Route("/api/games/{game}/catalogue", get_catalogue_ep, methods=["GET"]),
+        Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
+        Route("/api/db/{game}/items/{item_id}", get_db_item_ep, methods=["GET"]),
+        Route("/api/db/{game}/gems/{item_id}", get_db_gem_ep, methods=["GET"]),
+        Route(
+            "/api/db/{game}/socketables/{item_id}",
+            get_db_socketable_ep,
+            methods=["GET"],
+        ),
         Route("/api/games/{game}/config-i18n", config_i18n_ep, methods=["GET"]),
         Route("/api/games/{game}/keywords", keywords_ep, methods=["GET"]),
         Route("/api/i18n/{game}/ko", korean_dictionary_ep, methods=["GET"]),
@@ -2089,7 +2151,8 @@ def create_app(
             if public_mode and (path == "api" or path.startswith(("api/", "assets/"))):
                 return _error_response("경로를 찾을 수 없습니다", 404)
             share = path.startswith("b/") and path.count("/") == 1 and len(path) > 2
-            if request.method == "GET" and (not path or share):
+            db_page = path == "db" or path.startswith("db/")
+            if request.method == "GET" and (not path or share or db_page):
                 request.state.pageview = True
             if share:
                 page = await asyncio.to_thread(

@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api, formatApiError } from "../api";
+import { toWritablePayload, withActiveGroup } from "../skillGroups";
 import { useGemCompatibility } from "./useGemCompatibility";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
@@ -35,6 +36,7 @@ import { PoeGemTooltip, type PlayerRequirementContext } from "./PoeTooltip";
 import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
 
 interface Props {
+  visible?: boolean;
   state: BuildState;
   catalogue: GameCatalogue | null;
   busy: boolean;
@@ -280,6 +282,7 @@ const GemIconBadge: React.FC<{
 };
 
 export const SkillsTab: React.FC<Props> = ({
+  visible = true,
   state,
   catalogue,
   busy,
@@ -388,13 +391,13 @@ export const SkillsTab: React.FC<Props> = ({
 
   // ESC 키로 우측 컨텍스트 드로어 닫기
   useEffect(() => {
-    if (!drawer) return;
+    if (!visible || !drawer) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") setDrawer(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [drawer]);
+  }, [drawer, visible]);
 
   // 플로팅 젬 툴팁 뷰포트 경계 자동 정렬 (우측 우선 -> 좌측 반전)
   useLayoutEffect(() => {
@@ -440,7 +443,7 @@ export const SkillsTab: React.FC<Props> = ({
   const buildVersion = useMemo(() => String(state.history?.revision ?? JSON.stringify(
     groups.map((g) => [g.index, g.enabled, g.gems.map((gem) => [gem.name, gem.enabled])]),
   )), [state.history?.revision, groups]);
-  const compat = useGemCompatibility(state.sessionId, pickGroupIdx, pickReplaceIdx, buildVersion);
+  const compat = useGemCompatibility(state.sessionId, visible ? pickGroupIdx : null, pickReplaceIdx, buildVersion);
   const compatData = compat.result?.status === "ready" ? compat.result.data : undefined;
   const compatReason = compatData?.reason;
   const compatLoading = pickGroupIdx !== null && !compat.result;
@@ -581,26 +584,6 @@ export const SkillsTab: React.FC<Props> = ({
     else { setHoverGem(null); request.timer = window.setTimeout(load, 160); }
   };
 
-  const toWritablePayload = (nextGroups: SkillGroup[]) =>
-    nextGroups
-      .filter((g) => !g.source)
-      .map((g) => ({
-        label: g.label,
-        ...(g.slot ? { slot: g.slot } : {}),
-        enabled: g.enabled,
-        includeInFullDPS: g.includeInFullDPS,
-        mainActiveSkill: g.mainActiveSkill,
-        gems: g.gems.map((m) => ({
-          name: m.name,
-          support: m.support,
-          level: m.level,
-          quality: m.quality,
-          enabled: m.enabled,
-          count: m.count ?? 1,
-          ...(m.skillPart ? { skillPart: m.skillPart } : {}),
-        })),
-      }));
-
   const mutateGroup = (groupIndex: number, updater: (grp: SkillGroup) => SkillGroup) => {
     const target = groups.find((g) => g.index === groupIndex);
     if (!target || target.source) return;
@@ -609,18 +592,7 @@ export const SkillsTab: React.FC<Props> = ({
   };
 
   const handleAddNewGroup = (gemName: string) => {
-    const writable = toWritablePayload(groups);
-    const nextPayload = [
-      ...writable,
-      {
-        label: "",
-        enabled: true,
-        includeInFullDPS: false,
-        mainActiveSkill: 1,
-        // level 생략 시 백엔드가 PoE2 캐릭터 레벨 및 젬 고유 최대 레벨에 맞춰 자동 설정
-        gems: [{ name: gemName, support: false, quality: 0, enabled: true, count: 1 }],
-      },
-    ];
+    const nextPayload = withActiveGroup(groups, gemName);
     setHoverGem(null);
     setDrawer(null);
     onUpdateSkills(nextPayload, groups.length === 0 ? 1 : state.skills.mainSocketGroup);
@@ -812,6 +784,7 @@ export const SkillsTab: React.FC<Props> = ({
     }
   };
 
+  if (!visible) return null;
   return (
     <div className="skills-board-shell">
       {/* 상단 PoE2 스킬 슬롯 · 정신력 점유 · 혈통 상한 · 스킬 추가 바 */}

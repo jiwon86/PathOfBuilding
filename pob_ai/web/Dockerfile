@@ -62,6 +62,7 @@ ENV PYTHONUNBUFFERED=1 \
     POE2_REVISION=${POE2_REVISION} \
     POB2_REPO_ROOT=/opt/poe2 \
     POB_I18N_BUNDLE_DIR=/app/pob_ai/web/data/i18n \
+    POB_DB_BUNDLE_DIR=/app/pob_ai/web/data/db \
     HOME=/var/lib/pob
 WORKDIR /app
 RUN apt-get update \
@@ -82,10 +83,16 @@ COPY --from=poe2-source /poe2/ /opt/poe2/
 COPY --from=frontend /ui/dist/ pob_ai/web/ui/dist/
 
 RUN test -s "$POB_I18N_BUNDLE_DIR/manifest.json" \
+    && mkdir -p /var/lib/pob \
+    && python -m pob_ai.web.build_db_bundle --out "$POB_DB_BUNDLE_DIR" --i18n-dir "$POB_I18N_BUNDLE_DIR" \
+    && test -s "$POB_DB_BUNDLE_DIR/poe1/index.json.gz" \
+    && test -s "$POB_DB_BUNDLE_DIR/poe2/index.json.gz" \
+    && chmod -R a+rX "$POB_DB_BUNDLE_DIR" \
     && groupadd --gid 10001 pob \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /var/lib/pob --shell /usr/sbin/nologin pob \
     && install -d -m 0700 -o 10001 -g 10001 /var/lib/pob \
-        /app/pob_ai/out/item_assets /app/pob_ai/out/i18n /app/pob_ai/out/web-sprites
+        /app/pob_ai/out/item_assets /app/pob_ai/out/i18n /app/pob_ai/out/web-sprites \
+    && chown -R 10001:10001 /var/lib/pob /app/pob_ai/out/item_assets
 ENV POB_SESSION_STORE_LIMIT=500
 USER 10001:10001
 EXPOSE 8765

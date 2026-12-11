@@ -35,6 +35,7 @@ from pob_ai.games import GameId
 from pob_ai.validate import describe, judge
 
 from .combat_presets import CONFIG_PRESETS
+from .db_store import DbStore
 from .item_assets import ItemAssets
 from .item_flavour import lookup_unique_flavour
 from .session_history import (
@@ -335,6 +336,7 @@ class WebSessionManager:
         engine_factory: Callable[[GameId], Engine] | None = None,
         item_assets: ItemAssets | None = None,
         session_store: SessionStore | None = None,
+        db_store: DbStore | None = None,
         idle_ttl: float = DEFAULT_SESSION_IDLE_TTL,
         admission_timeout: float = 5.0,
         reclaim_idle_workers: Callable[[int], None] | None = None,
@@ -373,6 +375,7 @@ class WebSessionManager:
         self._reclaim_idle_workers = reclaim_idle_workers
         self._item_assets = item_assets if item_assets is not None else ItemAssets()
         self._store = session_store
+        self._db_store = db_store
         # Preserve identity while a request holds a cold session. Only live workers
         # and snapshots without a durable copy need to stay strongly referenced.
         self._sessions: WeakValueDictionary[str, WebSession] = WeakValueDictionary()
@@ -1498,10 +1501,46 @@ class WebSessionManager:
             self._blob_cache[blob_key] = (stamp, blob)
         return blob
 
+    def _bundled_tree_layout_blob(
+        self, game: GameId, version: str | None = None
+    ) -> tuple[str, _TreeStamp, _EncodedBlob] | None:
+        """설치된 트리 파일 지문과 일치하는 정적 도감 번들 트리 레이아웃을 워커 없이 로드한다."""
+        if self._db_store is None or not self._db_store.has_game(game):
+            return None
+        try:
+            manifest = self._db_store.manifest(game)
+        except Exception:
+            return None
+        bundled_ver = manifest.get("treeVersion")
+        if not isinstance(bundled_ver, str) or not bundled_ver:
+            return None
+        if version is not None and bundled_ver != version:
+            return None
+        try:
+            stamp = _tree_data_stamp(game, bundled_ver)
+        except EngineError:
+            return None
+        found = self._db_store.get_tree_layout_blob(
+            game, expected_version=bundled_ver, expected_stamp=stamp
+        )
+        if found is None:
+            return None
+        ver, db_blob = found
+        return ver, stamp, _EncodedBlob(
+            etag=db_blob.etag, raw=db_blob.raw, gzipped=db_blob.gzipped
+        )
+
     def get_static_tree_layout_blob(
         self, game: GameId, version: str | None = None
     ) -> _EncodedBlob | None:
         """세션 워커 없이 정적 패시브 트리 레이아웃의 사전 인코딩·gzip 바이트를 반환한다."""
+        # 완전 콜드 기동에서도 정적 DB 번들 스냅샷이 설치된 트리 파일과 일치하면 Lua 워커를 띄우지 않는다.
+        bundled = self._bundled_tree_layout_blob(game, version)
+        if bundled is not None:
+            ver, stamp, blob = bundled
+            with self._lock:
+                self._blob_cache[("layout", game, ver)] = (stamp, blob)
+            return blob
         if version is None:
             layout = self.get_base_tree_layout(game)
             ver = str(layout["treeVersion"])
@@ -1542,6 +1581,19 @@ class WebSessionManager:
             observed = _tree_data_stamp(game, old_version)
             if observed == old_stamp:
                 return layout_cached
+        bundled = self._bundled_tree_layout_blob(game, None)
+        if bundled is not None:
+            ver, stamp, blob = bundled
+            try:
+                layout_data = json.loads(blob.raw)
+            except (ValueError, RecursionError):
+                layout_data = None
+            if isinstance(layout_data, dict):
+                with self._lock:
+                    self._base_layout_cache[game] = (ver, stamp, layout_data)
+                    self._layout_cache[(game, ver)] = (stamp, layout_data)
+                    self._blob_cache[("layout", game, ver)] = (stamp, blob)
+                return layout_data
         self.release_worker_slot(reserve=1)
         versions_stamp = _game_versions_stamp(game)
         stamp_before_boot = (

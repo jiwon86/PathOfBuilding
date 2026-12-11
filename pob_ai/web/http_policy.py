@@ -237,9 +237,13 @@ class UsageMetrics:
                         _LOG.exception("Could not persist web usage metrics")
 
 
-# ETag 지문을 동반하는 공개 정적 게임 사전·카탈로그·트리 레이아웃 경로만 브라우저/CDN 캐시를 허용한다.
+# ETag 지문을 동반하는 공개 정적 게임 사전·카탈로그·트리 레이아웃·도감(DB) 경로만 브라우저/CDN 캐시를 허용한다.
 _PUBLIC_CACHEABLE_API = re.compile(
-    r"^/api/(?:i18n/(?:poe1|poe2)/ko|games/(?:poe1|poe2)/(?:config-i18n|keywords|catalogue|tree-layout))$"
+    r"^/api/(?:"
+    r"i18n/(?:poe1|poe2)/ko"
+    r"|games/(?:poe1|poe2)/(?:config-i18n|keywords|catalogue|tree-layout)"
+    r"|db/(?:poe1|poe2)/(?:index|(?:items|gems|socketables)/[a-z0-9][a-z0-9._-]{0,120})"
+    r")$"
 )
 
 

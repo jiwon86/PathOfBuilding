@@ -11192,6 +11192,13 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   background: currentColor;
   animation: treeSyncPulse 1.1s ease-in-out infinite;
 }
+.db-entry { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; color: #d3bc94; text-decoration: none; font-size: 12px; white-space: nowrap; }
+.db-entry:hover { color: #f0debb; }
+.db-entry.db-mobile-entry { display: none; }
+@media (max-width: 860px) {
+  .db-entry.db-mobile-entry { display: inline-flex; justify-content: center; min-width: 36px; min-height: 36px; padding: 0; }
+  .db-mobile-entry span { display: none; }
+}
 @keyframes treeSyncPulse {
   0%, 100% { opacity: 0.35; transform: scale(0.85); }
   50% { opacity: 1; transform: scale(1.1); }

@@ -1,0 +1,119 @@
+import { Fragment } from "react";
+import { api, formatApiError } from "../api";
+import { useI18n } from "../i18n";
+import { PoeGemTooltip, PoeItemTooltip, PoePassiveTooltip, PoeRuneTooltip } from "../components/PoeTooltip";
+import { passivePrerequisites } from "../passiveNodeUnlock";
+import type { GameId, TreeAssetManifest, TreeLayout } from "../types";
+import { DbActions, requirementContext, type ActionTarget } from "./DbActions";
+import type { DbBuildBridge } from "./buildBridge";
+import { useDbDetail, useDbResource } from "./data";
+import { facetLabel } from "./rows";
+import type { DbCategory, DbGemLevel, DbIndex } from "./types";
+
+export function ResourceError({ cause, retry }: { cause: unknown; retry: () => void }) {
+  const { t, isKo } = useI18n();
+  return <div className="db-notice" role="alert"><strong>{t("데이터를 불러오지 못했습니다.", "Could not load this data.")}</strong>
+    <p>{formatApiError(cause, isKo)}</p><button onClick={retry}>{t("다시 시도", "Try again")}</button></div>;
+}
+function ScalingTable({ rows, level }: { rows: DbGemLevel[]; level: number }) {
+  const { t } = useI18n();
+  const columns: [keyof DbGemLevel, string, string?][] = [
+    ["level", t("젬 레벨", "Gem level")], ["reqLevel", t("요구 레벨", "Required level")], ["reqStr", t("힘", "Str")],
+    ["reqDex", t("민첩", "Dex")], ["reqInt", t("지능", "Int")], ["cost", t("소모", "Cost")], ["reservation", t("점유", "Reservation")],
+    ["attackDamagePct", t("공격 피해", "Attack damage"), "%"], ["damageEffectiveness", t("추가 피해 효율", "Damage effectiveness"), "%"],
+    ["attackSpeedPct", t("공격 속도", "Attack speed"), "%"], ["castTime", t("시전 시간", "Cast time"), "s"],
+    ["costMultiplier", t("소모 배율", "Cost multiplier"), "%"], ["reservationMultiplier", t("점유 배율", "Reservation multiplier"), "%"],
+    ["additionalReservation", t("추가 정신력 점유", "Additional spirit reservation")], ["critChance", t("치명타 확률", "Critical chance"), "%"], ["cooldown", t("재사용 대기시간", "Cooldown"), "s"], ["primaryStats", t("효과", "Effects")],
+  ];
+  const visible = columns.filter(([key]) => rows.some(row => Array.isArray(row[key]) ? (row[key] as string[]).length > 0 : row[key] != null));
+  return <details className="db-scaling"><summary>{t("레벨별 수치", "Stats by level")} <small>{rows.length}</small></summary>
+    <div className="db-table-scroll" tabIndex={0}><table><thead><tr>{visible.map(([key, label]) => <th key={key}>{label}</th>)}</tr></thead>
+      <tbody>{rows.map(row => <tr key={row.level} className={row.level === level ? "current" : ""}>{visible.map(([key, ,unit]) => {
+        const value = row[key];
+        return <td key={key}>{Array.isArray(value) ? value.map((s, i) => <Fragment key={i}>{i > 0 && <br />}{s}</Fragment>) :
+          value == null ? "—" : String(value) + (unit ?? "")}</td>;
+      })}</tr>)}</tbody></table></div></details>;
+}
+
+interface Props {
+  game: GameId; category: DbCategory; id: string; pinned: boolean; params: URLSearchParams; index?: DbIndex;
+  tree?: TreeLayout; bridge: DbBuildBridge; setOption: (key: string, value: string) => void;
+}
+export function DbInspector({ game, category, id, pinned, params, index, tree, bridge, setOption }: Props) {
+  const { t, isKo } = useI18n();
+  const request = useDbDetail(game, category, id);
+  const manifest = useDbResource<TreeAssetManifest>(category === "passives" && tree ? game + "/" + tree.treeVersion : null,
+    () => api.treeAssetsManifest(game, tree!.treeVersion));
+  const opts = pinned ? params : new URLSearchParams();
+  const player = bridge.state?.game === game ? requirementContext(bridge.state) : undefined;
+  const pick = (label: string, key: string, value: string | number, options: [string | number, string][]) =>
+    <label>{label}<select aria-label={label} value={String(value)} disabled={!pinned} onChange={e => setOption(key, e.target.value)}>
+      {options.map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label>;
+  const invalid = (key: string) => <div className="db-notice" role="alert">{t("이 데이터에 없는 옵션입니다.", "This option is not available for this entry.")} <button onClick={() => setOption(key, "")}>{t("기본값 보기", "Show default")}</button></div>;
+  const actions = (target: ActionTarget, selection: string) => pinned ? <DbActions key={[game, category, id, selection].join("/")}
+    game={game} version={category === "passives" ? tree?.treeVersion : index?.treeVersion ?? undefined} target={target} bridge={bridge} index={index} /> :
+    <p className="db-muted">{t("목록에서 선택하면 빌드와 연결할 수 있습니다.", "Select this entry to use it with a build.")}</p>;
+  if (category === "passives") {
+    if (!tree) return null;
+    const node = tree.nodes.find(n => tree.treeVersion + ":" + n.id === id);
+    if (!node) return <p className="db-notice" role="alert">{t("이 트리 버전에서 노드를 찾을 수 없습니다.", "Node not found in this tree version.")}</p>;
+    const allocated = bridge.state?.game === game && bridge.state.summary.treeVersion === tree.treeVersion ? new Set(bridge.state.tree.allocatedIds) : null;
+    const prerequisites = passivePrerequisites(node);
+    const unlocks = tree.nodes.filter(n => passivePrerequisites(n).includes(node.id));
+    const isAllocated = Boolean(allocated?.has(node.id));
+    return <>
+      <div className="db-tooltip"><PoePassiveTooltip game={game} node={node} assets={manifest.data}
+        statusKind={allocated ? (isAllocated ? "allocated" : "unallocated") : undefined}
+        statusText={allocated ? (isAllocated ? t("할당됨", "Allocated") : t("미할당", "Unallocated")) : undefined}
+        unlockPrereqs={tree.nodes.filter(n => prerequisites.includes(n.id)).map(n => ({ node: n, allocated: Boolean(allocated?.has(n.id)) }))}
+        unlocksHiddenNodes={unlocks} /></div>
+      {manifest.error != null && <ResourceError cause={manifest.error} retry={manifest.retry} />}
+      {actions({ type: "passive", node }, "")}
+    </>;
+  }
+  if (request.error != null) return <ResourceError cause={request.error} retry={request.retry} />;
+  if (!request.data) return <p className="db-notice" role="status">{t("상세 정보 로딩 중…", "Loading entry…")}</p>;
+  const detail = request.data;
+  if (detail.category === "items") {
+    const d = detail.value;
+    const variants = d.variants ?? [];
+    const param = opts.get("variant");
+    const variant = param == null ? undefined : variants.find(v => String(v.index) === param);
+    if (param != null && !variant) return invalid("variant");
+    const item = variant?.item ?? d.item;
+    return <>{variants.length > 0 && <div className="db-options">{pick(t("변형", "Variant"), "variant", variant?.index ?? "",
+      [["", t("기본 변형", "Default variant")], ...variants.map(v => [v.index, v.label] as [number,string])])}</div>}
+      <div className="db-tooltip"><PoeItemTooltip game={game} item={item} playerContext={player} floating={false} /></div>
+      {actions({ type: "item", item }, String(variant?.index ?? ""))}</>;
+  }
+  if (detail.category === "gems") {
+    const d = detail.value;
+    const level = opts.has("lv") ? Number(opts.get("lv")) : d.defaultLevel;
+    const quality = opts.has("qual") ? Number(opts.get("qual")) : d.defaultQuality ?? 0;
+    if (!d.availableLevels.includes(level)) return invalid("lv");
+    const qualities = d.availableQualities ?? [d.defaultQuality ?? 0];
+    if (!qualities.includes(quality)) return invalid("qual");
+    const tooltip = d.qualityTooltips?.[quality]?.[level] ?? (quality === (d.defaultQuality ?? 0)
+      ? d.levelTooltips[level] ?? (level === d.defaultLevel ? d.tooltip : undefined) : undefined);
+    const row = index?.gems.find(r => r.id === id);
+    return <><div className="db-options">{pick(t("젬 레벨", "Gem level"), "lv", level, d.availableLevels.map(l => [l, String(l)]))}
+      {pick(t("퀄리티", "Quality"), "qual", quality, qualities.map(q => [q, q + "%"]))}</div>
+      {tooltip ? <div className="db-tooltip"><PoeGemTooltip game={game} tooltip={tooltip} iconUrl={d.iconUrl} playerContext={player} floating={false} /></div> :
+        <p role="alert">{t("이 조합의 원본 툴팁이 없습니다.", "No source tooltip is available for this combination.")}</p>}
+      {d.levelTable.length > 0 && <ScalingTable rows={d.levelTable} level={level} />}
+      {tooltip && actions({ type: "gem", name: d.name, support: d.support, level, quality, restricted: Boolean(d.fromItem || d.fromTree || row?.fromItem || row?.fromTree) }, level + "/" + quality)}
+    </>;
+  }
+  const d = detail.value;
+  if (d.item) return <><div className="db-tooltip"><PoeItemTooltip game={game} item={d.item} floating={false} playerContext={player} /></div>
+    {actions({ type: "item", item: d.item }, "")}</>;
+  const slots = d.slotOrder?.length ? d.slotOrder : Object.keys(d.runeBySlot ?? {});
+  const slot = opts.get("slot") ?? slots[0];
+  if (opts.has("slot") && !slots.includes(slot)) return invalid("slot");
+  const meta = d.runeBySlot?.[slot];
+  if (!meta) return <p role="alert">{t("적용 부위별 원본 데이터가 없습니다.", "No source data is available for this slot.")}</p>;
+  return <><div className="db-options">{pick(t("적용 부위", "Applies to"), "slot", slot, slots.map(s => [s, facetLabel("slot", s, game, isKo)]))}</div>
+    <div className="db-tooltip"><PoeRuneTooltip floating={false} game={game} name={d.name} meta={meta} iconUrl={d.iconUrl}
+      slotLabel={facetLabel("slot", slot, game, isKo)} playerLevel={player?.level} /></div>
+    {actions({ type: "rune", slot }, slot)}</>;
+}
