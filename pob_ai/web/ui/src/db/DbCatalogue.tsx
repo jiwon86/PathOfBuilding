@@ -20,7 +20,7 @@ export const sectionTitles={items:["장비","Items"],gems:["스킬 젬","Skill g
 const icons={items:Shield,gems:Gem,passives:Network,socketables:Layers};
 const viewParams=(params:URLSearchParams)=>{
   const copy=new URLSearchParams(params);
-  for(const k of ["variant","lv","qual","slot"])copy.delete(k);
+  for(const k of ["variant","ver","lv","qual","slot"])copy.delete(k);
   return copy;
 };
 function Art({row,category,assets}:{row:DbListRow;category:DbCategory;assets?:TreeAssetManifest}) {

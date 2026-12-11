@@ -103,20 +103,55 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
   }
   if (detail.category === "gems") {
     const d = detail.value;
-    const level = opts.has("lv") ? Number(opts.get("lv")) : d.defaultLevel;
-    const quality = opts.has("qual") ? Number(opts.get("qual")) : d.defaultQuality ?? 0;
-    if (!d.availableLevels.includes(level)) return invalid("lv");
-    const qualities = d.availableQualities ?? [d.defaultQuality ?? 0];
-    if (!qualities.includes(quality)) return invalid("qual");
-    const tooltip = d.qualityTooltips?.[quality]?.[level] ?? (quality === (d.defaultQuality ?? 0)
-      ? d.levelTooltips[level] ?? (level === d.defaultLevel ? d.tooltip : undefined) : undefined);
+    const versions = d.versions ?? [];
+    const verParam = opts.get("ver");
+    const selectedVersion = verParam ? versions.find(v => v.versionId === verParam) : undefined;
+    if (verParam && !selectedVersion) return invalid("ver");
+    const hasClientVersion = versions.some(v => v.source === "client_ggpk");
+    const currentVersionLabel = hasClientVersion
+      ? (index?.pobVersion ? `PoE2 0.5 · PoB ${index.pobVersion}` : t("PoB 기준 (0.5)", "PoB baseline (0.5)"))
+      : formatVariantLabel("Current", index?.treeVersion, isKo);
+    const versionOptions: [string, string][] = [
+      ...versions.filter(v => v.source === "snapshot").map(v => [v.versionId, v.label] as [string, string]),
+      ["", currentVersionLabel],
+      ...versions.filter(v => v.source === "client_ggpk").map(v => [v.versionId, v.label] as [string, string]),
+    ];
+
+    const availableLevels = selectedVersion ? selectedVersion.availableLevels : d.availableLevels;
+    const rawLevel = opts.has("lv") ? Number(opts.get("lv")) : (selectedVersion ? selectedVersion.defaultLevel : d.defaultLevel);
+    const level = selectedVersion
+      ? (availableLevels.includes(rawLevel) ? rawLevel : selectedVersion.defaultLevel)
+      : rawLevel;
+    if (!selectedVersion && !d.availableLevels.includes(level)) return invalid("lv");
+
+    const qualities = selectedVersion ? [0] : (d.availableQualities ?? [d.defaultQuality ?? 0]);
+    const rawQuality = opts.has("qual") ? Number(opts.get("qual")) : (selectedVersion ? 0 : d.defaultQuality ?? 0);
+    const quality = selectedVersion ? 0 : rawQuality;
+    if (!selectedVersion && !qualities.includes(quality)) return invalid("qual");
+
+    const tooltip = selectedVersion
+      ? selectedVersion.levelTooltips[level] ?? selectedVersion.levelTooltips[selectedVersion.defaultLevel]
+      : d.qualityTooltips?.[quality]?.[level] ?? (quality === (d.defaultQuality ?? 0)
+        ? d.levelTooltips[level] ?? (level === d.defaultLevel ? d.tooltip : undefined) : undefined);
     const row = index?.gems.find(r => r.id === id);
-    return <><div className="db-options">{pick(t("젬 레벨", "Gem level"), "lv", level, d.availableLevels.map(l => [l, String(l)]))}
-      {pick(t("퀄리티", "Quality"), "qual", quality, qualities.map(q => [q, q + "%"]))}</div>
+    return <><div className="db-options">
+      {versions.length > 0 && pick(t("버전", "Version"), "ver", selectedVersion?.versionId ?? "", versionOptions)}
+      {pick(t("젬 레벨", "Gem level"), "lv", level, availableLevels.map(l => [l, String(l)]))}
+      {!selectedVersion && pick(t("퀄리티", "Quality"), "qual", quality, qualities.map(q => [q, q + "%"]))}
+    </div>
+      {selectedVersion && <p className="db-version-note">{selectedVersion.source === "client_ggpk"
+        ? (selectedVersion.partialClientNote
+          ? t("PoE 2 1.0.0 클라이언트 실측 속성·요구치가 반영된 툴팁입니다. 세부 스탯 변동은 아래 변경 이력을 참고하세요.",
+              "Tooltip reflects measured PoE 2 1.0.0 client properties & requirements; see Version history below for detailed stat changes.")
+          : t("PoE 2 1.0.0 클라이언트 GGPK 실측 수치가 반영된 툴팁입니다.",
+              "Tooltip reflects measured PoE 2 1.0.0 client GGPK values."))
+        : t("과거 패치 스냅샷 기록입니다 (Lv.1 · Lv.20 · 최대 레벨 기준).",
+            "Historical patch snapshot (recorded at Lv.1, Lv.20 & max level).")}</p>}
       {tooltip ? <div className="db-tooltip"><PoeGemTooltip game={game} tooltip={tooltip} iconUrl={d.iconUrl} playerContext={player} floating={false} /></div> :
         <p role="alert">{t("이 조합의 원본 툴팁이 없습니다.", "No source tooltip is available for this combination.")}</p>}
-      {d.levelTable.length > 0 && <ScalingTable rows={d.levelTable} level={level} />}
-      {tooltip && actions({ type: "gem", name: d.name, support: d.support, level, quality, restricted: Boolean(d.fromItem || d.fromTree || row?.fromItem || row?.fromTree) }, level + "/" + quality)}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} />
+      {!selectedVersion && d.levelTable.length > 0 && <ScalingTable rows={d.levelTable} level={level} />}
+      {!selectedVersion && tooltip && actions({ type: "gem", name: d.name, support: d.support, level, quality, restricted: Boolean(d.fromItem || d.fromTree || row?.fromItem || row?.fromTree) }, level + "/" + quality)}
+      <EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} />
     </>;
   }
   const d = detail.value;

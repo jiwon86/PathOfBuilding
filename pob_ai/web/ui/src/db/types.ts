@@ -8,9 +8,18 @@ export type DiffCounts = Record<ChangeDirection, number>;
 export interface DbHistoryMeta {
   snapshotCount: number; latestSnapshotId: string; latestLabel: string; latestCapturedAt: number; latestDiffCounts?: DiffCounts | null;
 }
+export interface DbDiffChangeLocalized {
+  field?: string;
+  before?: string;
+  after?: string;
+  delta?: string;
+  hideRawDelta?: boolean;
+  source?: string;
+}
 export interface DbDiffChange {
   field: string; kind: "modified" | "added" | "removed"; before?: string | number | null; after?: string | number | null;
   numericDelta?: number | null; numericPct?: number | null; direction: "buff" | "nerf" | "adjusted";
+  ko?: DbDiffChangeLocalized;
 }
 export interface DbHistoryEntry {
   fromVersion: string; toVersion: string; fromLabel: string; toLabel: string; source: "snapshot" | "pob_variant" | "client_ggpk";
@@ -117,6 +126,15 @@ export interface DbGemLevel {
   cooldown?: number | null;
   primaryStats: string[];
 }
+export interface DbGemVersion {
+  versionId: string;
+  label: string;
+  source: "snapshot" | "client_ggpk";
+  defaultLevel: number;
+  availableLevels: number[];
+  levelTooltips: Record<string, GemTooltipData>;
+  partialClientNote?: boolean;
+}
 export interface DbGemDetail {
   id: string;
   name: string;
@@ -133,6 +151,7 @@ export interface DbGemDetail {
   availableQualities?: number[];
   qualityTooltips?: Record<string, Record<string, GemTooltipData>>;
   history?: DbHistoryEntry[];
+  versions?: DbGemVersion[];
   datamined?: Record<string, unknown> | null;
 }
 export interface DbSocketableDetail {

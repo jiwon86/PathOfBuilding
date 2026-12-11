@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+import copy
 from dataclasses import dataclass
 import gzip
 from hashlib import sha256
@@ -600,7 +601,7 @@ _DERIVED_ROW_KEYS: dict[str, tuple[str, ...]] = {
     "gems": ("summaryLine", "latestChange"),
     "socketables": ("latestChange",),
 }
-_DERIVED_DETAIL_KEYS: tuple[str, ...] = ("history",)
+_DERIVED_DETAIL_KEYS: tuple[str, ...] = ("history", "versions")
 _MAX_SUMMARY_LINES = 2
 _GIT_REVISION = re.compile(r"^[0-9a-f]{40}$")
 
@@ -895,6 +896,317 @@ def _write_details_sqlite(
     }
 
 
+_GEM_TOOLTIP_META_KEYS: tuple[str, ...] = (
+    "name",
+    "gemType",
+    "support",
+    "color",
+    "isLineage",
+    "exceptional",
+    "vaal",
+    "tier",
+    "tagString",
+    "gemFamily",
+    "maxLevel",
+)
+_GEM_PROP_FIELDS: tuple[str, ...] = (
+    "cost",
+    "reservation",
+    "costMultiplier",
+    "reservationMultiplier",
+    "additionalReservation",
+    "cooldown",
+    "storedUses",
+    "castTime",
+    "attackSpeedPct",
+    "attackTime",
+    "attackDamagePct",
+    "critChance",
+    "damageEffectiveness",
+    "weaponRequirements",
+)
+_GEM_REQ_MAP: dict[str, str] = {
+    "reqLevel": "level",
+    "reqStr": "str",
+    "reqDex": "dex",
+    "reqInt": "int",
+}
+_LEVEL_KEY_RE = re.compile(r"^levels\.(\d+)\.(.+)$")
+
+
+def _gem_tooltip_from_snapshot(
+    base_tooltip: Mapping[str, Any],
+    snap_gem: Mapping[str, Any],
+) -> tuple[int, list[int], dict[str, dict[str, Any]]]:
+    """과거 PoB 스냅샷의 젬 fields/lines로 레벨별 GemTooltipData를 복원한다."""
+    fields = snap_gem.get("fields") or {}
+    lines = snap_gem.get("lines") or {}
+    levels_set: set[int] = set()
+    for source in (fields, lines):
+        for key in source:
+            match = _LEVEL_KEY_RE.match(key)
+            if match:
+                levels_set.add(int(match.group(1)))
+    if not levels_set:
+        return 1, [], {}
+    levels = sorted(levels_set)
+    default_level = fields.get("defaultLevel")
+    if not isinstance(default_level, int) or default_level not in levels_set:
+        default_level = 20 if 20 in levels_set else levels[-1]
+
+    base_meta = {
+        k: base_tooltip[k] for k in _GEM_TOOLTIP_META_KEYS if k in base_tooltip
+    }
+    base_weapon_req = (base_tooltip.get("properties") or {}).get("weaponRequirements")
+    description = fields.get("description", base_tooltip.get("description"))
+    quality_stats = [
+        {"text": line} for line in (lines.get("qualityStats") or []) if line
+    ]
+    gem_name = str(base_tooltip.get("name") or snap_gem.get("name") or "")
+
+    level_tooltips: dict[str, dict[str, Any]] = {}
+    for lvl in levels:
+        prefix = f"levels.{lvl}."
+        props: dict[str, Any] = {}
+        for prop_key in _GEM_PROP_FIELDS:
+            val = fields.get(prefix + prop_key)
+            if val is not None:
+                props[prop_key] = val
+        if "weaponRequirements" not in props and base_weapon_req:
+            props["weaponRequirements"] = base_weapon_req
+
+        reqs: dict[str, Any] = {}
+        for req_field, req_key in _GEM_REQ_MAP.items():
+            val = fields.get(prefix + req_field)
+            if isinstance(val, (int, float)) and val > 0:
+                reqs[req_key] = int(val)
+
+        stat_prefix = prefix + "stats."
+        stat_entries = [
+            (k[len(stat_prefix) :], v)
+            for k, v in lines.items()
+            if k.startswith(stat_prefix) and isinstance(v, list) and v
+        ]
+        stat_sets: list[dict[str, Any]] = []
+        for set_label, stat_lines in stat_entries:
+            show_label = (
+                set_label
+                if len(stat_entries) > 1 or (set_label and set_label != gem_name)
+                else None
+            )
+            stat_sets.append(
+                {
+                    **({"label": show_label} if show_label else {}),
+                    "stats": [{"text": str(s)} for s in stat_lines if s],
+                }
+            )
+
+        level_tooltips[str(lvl)] = {
+            **base_meta,
+            "level": lvl,
+            "effectiveLevel": lvl,
+            "quality": 0,
+            "effectiveQuality": 0,
+            "properties": props,
+            "requirements": reqs,
+            "description": description,
+            "statSets": stat_sets,
+            "qualityStats": quality_stats,
+        }
+    return default_level, levels, level_tooltips
+
+
+def _patch_gem_tooltips_from_client(
+    detail: Mapping[str, Any],
+    changes: list[dict[str, Any]],
+) -> tuple[int, list[int], dict[str, dict[str, Any]], bool]:
+    """클라이언트 1.0 실측 변경(levels.{L}.{prop})을 젬 툴팁 속성에 반영한 비교 뷰를 만든다."""
+    source_tooltips = detail.get("levelTooltips") or {}
+    default_level = int(detail.get("defaultLevel") or 1)
+    by_level: dict[int, list[tuple[str, Any]]] = {}
+    partial_note = False
+    for change in changes:
+        field = str(change.get("field") or "")
+        if ".stat." in field or field.startswith("native."):
+            partial_note = True
+            continue
+        match = _LEVEL_KEY_RE.match(field)
+        if not match:
+            continue
+        lvl, prop = int(match.group(1)), match.group(2)
+        by_level.setdefault(lvl, []).append((prop, change.get("after")))
+
+    target_levels = sorted(
+        {
+            lvl
+            for lvl in ({default_level, *by_level.keys()})
+            if str(lvl) in source_tooltips or lvl in source_tooltips
+        }
+    )
+    if not target_levels and detail.get("tooltip"):
+        target_levels = [default_level]
+
+    patched: dict[str, dict[str, Any]] = {}
+    for lvl in target_levels:
+        raw_tt = (
+            source_tooltips.get(str(lvl))
+            or source_tooltips.get(lvl)
+            or detail.get("tooltip")
+        )
+        if not isinstance(raw_tt, Mapping):
+            continue
+        tt = copy.deepcopy(dict(raw_tt))
+        props = dict(tt.get("properties") or {})
+        reqs = dict(tt.get("requirements") or {})
+        for prop, after in by_level.get(lvl, ()):
+            if prop in _GEM_REQ_MAP:
+                req_key = _GEM_REQ_MAP[prop]
+                if isinstance(after, (int, float)) and after > 0:
+                    reqs[req_key] = int(after)
+                else:
+                    reqs.pop(req_key, None)
+            elif prop == "cost":
+                if after is None or after == 0:
+                    props.pop("cost", None)
+                elif isinstance(after, (int, float)):
+                    props["cost"] = (
+                        f"{int(after) if float(after).is_integer() else after} Mana"
+                    )
+                else:
+                    props["cost"] = str(after)
+            elif prop == "reservation":
+                if after is None or after == 0:
+                    props.pop("reservation", None)
+                elif isinstance(after, (int, float)):
+                    props["reservation"] = (
+                        f"{int(after) if float(after).is_integer() else after} Spirit"
+                    )
+                else:
+                    props["reservation"] = str(after)
+            elif prop == "cooldown":
+                if after is None or after == 0:
+                    props.pop("cooldown", None)
+                else:
+                    props["cooldown"] = after
+            elif prop in _GEM_PROP_FIELDS:
+                if after is None:
+                    props.pop(prop, None)
+                else:
+                    props[prop] = after
+        tt["properties"] = props
+        tt["requirements"] = reqs
+        patched[str(lvl)] = tt
+
+    if default_level not in target_levels and target_levels:
+        default_level = target_levels[-1]
+    return default_level, target_levels, patched, partial_note
+
+
+def _attach_gem_versions(
+    history_dir: Path | None,
+    game: GameId,
+    metas: list[dict[str, Any]],
+    details: dict[str, dict[str, dict[str, Any]]],
+    client_gem_diff: dict[str, Any] | None,
+) -> None:
+    """과거 스냅샷(내용이 달라진 패치만 중복 제거)과 1.0 클라이언트 실측 버전을 젬 상세에 붙인다."""
+    gem_details = details.get("gems", {})
+    if not gem_details:
+        return
+
+    # 스냅샷 파일은 한 번씩만 읽어 젬별 이전 패치 상태를 조립한다.
+    snap_gems_by_meta: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    if history_dir is not None and len(metas) >= 2:
+        game_history = history_dir / game
+        for meta in metas:
+            snap_path = game_history / str(meta.get("file") or "")
+            if not snap_path.is_file():
+                continue
+            try:
+                snap = json.loads(gzip.decompress(snap_path.read_bytes()))
+            except (OSError, ValueError):
+                continue
+            gems_map = (snap.get("categories") or {}).get("gems")
+            if isinstance(gems_map, dict):
+                snap_gems_by_meta.append((meta, gems_map))
+
+    client_by_id: dict[str, dict[str, Any]] = {}
+    if client_gem_diff and isinstance(client_gem_diff.get("entries"), list):
+        for entry in client_gem_diff["entries"]:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                client_by_id[entry["id"]] = entry
+
+    def _sig(gem_entry: Mapping[str, Any]) -> str:
+        return json.dumps(
+            {"f": gem_entry.get("fields"), "l": gem_entry.get("lines")},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+
+    latest_gems = snap_gems_by_meta[-1][1] if snap_gems_by_meta else {}
+    older_snaps = snap_gems_by_meta[:-1] if len(snap_gems_by_meta) >= 2 else []
+
+    for gem_id, detail in gem_details.items():
+        base_tooltip = detail.get("tooltip")
+        if not isinstance(base_tooltip, Mapping):
+            continue
+        versions: list[dict[str, Any]] = []
+        latest_sig = _sig(latest_gems[gem_id]) if gem_id in latest_gems else None
+        prev_sig: str | None = None
+        for meta, gems_map in older_snaps:
+            snap_gem = gems_map.get(gem_id)
+            if not isinstance(snap_gem, Mapping):
+                continue
+            sig = _sig(snap_gem)
+            if sig == prev_sig or (latest_sig is not None and sig == latest_sig):
+                continue
+            default_lvl, avail_lvls, level_tts = _gem_tooltip_from_snapshot(
+                base_tooltip, snap_gem
+            )
+            if not level_tts:
+                continue
+            versions.append(
+                {
+                    "versionId": str(meta["snapshotId"]),
+                    "label": str(meta.get("label") or meta["snapshotId"]),
+                    "source": "snapshot",
+                    "defaultLevel": default_lvl,
+                    "availableLevels": avail_lvls,
+                    "levelTooltips": level_tts,
+                }
+            )
+            prev_sig = sig
+
+        client_entry = client_by_id.get(gem_id)
+        if client_entry and client_gem_diff is not None:
+            default_lvl, avail_lvls, patched_tts, partial_note = (
+                _patch_gem_tooltips_from_client(
+                    detail, list(client_entry.get("changes") or [])
+                )
+            )
+            if patched_tts:
+                versions.append(
+                    {
+                        "versionId": str(
+                            client_gem_diff.get("toSnapshotId") or "client-1.0"
+                        ),
+                        "label": str(
+                            client_gem_diff.get("toLabel")
+                            or "PoE2 1.0.0 (클라이언트 실측)"
+                        ),
+                        "source": "client_ggpk",
+                        "defaultLevel": default_lvl,
+                        "availableLevels": avail_lvls,
+                        "levelTooltips": patched_tts,
+                        "partialClientNote": partial_note,
+                    }
+                )
+
+        if versions:
+            detail["versions"] = versions
+
+
 def _load_client_gem_diff(
     history_dir: Path | None,
     game: GameId,
@@ -1108,6 +1420,7 @@ def write_game_bundle(
                 row["latestChange"] = entry["direction"]
 
     client_gem_diff = _load_client_gem_diff(history_dir, game, rows_by_id, details)
+    _attach_gem_versions(history_dir, game, metas, details, client_gem_diff)
 
     counts = {category: len(index[category]) for category in _DETAIL_CATEGORIES}
     index_payload: dict[str, Any] = {
