@@ -1,15 +1,21 @@
 import { Fragment } from "react";
-import { EntryHistory } from "./DbChanges";
+import { EntryHistory, formatVariantLabel } from "./DbChanges";
 import { ResourceError } from "./DbNotice";
 import { useI18n } from "../i18n";
 import { PoeGemTooltip, PoeItemTooltip, PoePassiveTooltip, PoeRuneTooltip } from "../components/PoeTooltip";
 import { passivePrerequisites } from "../passiveNodeUnlock";
-import type { GameId, TreeAssetManifest, TreeLayout } from "../types";
+import type { GameId, ItemSummary, TreeAssetManifest, TreeLayout } from "../types";
 import { DbActions, requirementContext, type ActionTarget } from "./DbActions";
 import type { DbBuildBridge } from "./buildBridge";
 import { useDbDetail } from "./data";
 import { facetLabel } from "./rows";
-import type { DbCategory, DbGemLevel, DbIndex } from "./types";
+import type { DbCategory, DbGemLevel, DbIndex, DbItemDetail } from "./types";
+
+// 기본 표시 아이템과 일치하는 변형 항목을 찾아 중복 "기본 변형" 선택지 없이 초기값으로 사용한다.
+function defaultVariantOf(item: ItemSummary, variants: NonNullable<DbItemDetail["variants"]>) {
+  const baseJson = JSON.stringify(item);
+  return variants.find(v => JSON.stringify(v.item) === baseJson) ?? variants[variants.length - 1];
+}
 
 function ScalingTable({ rows, level }: { rows: DbGemLevel[]; level: number }) {
   const { t } = useI18n();
@@ -41,8 +47,15 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
   const request = useDbDetail(game, category, id);
   const opts = pinned ? params : new URLSearchParams();
   const player = bridge.state?.game === game ? requirementContext(bridge.state) : undefined;
-  const pick = (label: string, key: string, value: string | number, options: [string | number, string][]) =>
-    <label>{label}<select aria-label={label} value={String(value)} disabled={!pinned} onChange={e => setOption(key, e.target.value)}>
+  const pick = (
+    label: string,
+    key: string,
+    value: string | number,
+    options: [string | number, string][],
+    onSelect?: (nextValue: string) => void,
+  ) =>
+    <label>{label}<select aria-label={label} value={String(value)} disabled={!pinned}
+      onChange={e => (onSelect ? onSelect(e.target.value) : setOption(key, e.target.value))}>
       {options.map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label>;
   const invalid = (key: string) => <div className="db-notice" role="alert">{t("이 데이터에 없는 옵션입니다.", "This option is not available for this entry.")} <button onClick={() => setOption(key, "")}>{t("기본값 보기", "Show default")}</button></div>;
   const actions = (target: ActionTarget, selection: string) => pinned ? <DbActions key={[game, category, id, selection].join("/")}
@@ -63,7 +76,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
         unlockPrereqs={tree.nodes.filter(n => prerequisites.includes(n.id)).map(n => ({ node: n, allocated: Boolean(allocated?.has(n.id)) }))}
         unlocksHiddenNodes={unlocks} /></div>
       {assetError != null && <ResourceError cause={assetError} retry={retryAssets} />}
-      {actions({ type: "passive", node }, "")}<EntryHistory meta={index?.historyMeta} game={game}/>
+      {actions({ type: "passive", node }, "")}<EntryHistory meta={index?.historyMeta} game={game} treeVersion={tree.treeVersion} />
     </>;
   }
   if (request.error != null) return <ResourceError cause={request.error} retry={request.retry} />;
@@ -75,11 +88,18 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     const param = opts.get("variant");
     const variant = param == null ? undefined : variants.find(v => String(v.index) === param);
     if (param != null && !variant) return invalid("variant");
-    const item = variant?.item ?? d.item;
-    return <>{variants.length > 0 && <div className="db-options">{pick(t("변형", "Variant"), "variant", variant?.index ?? "",
-      [["", t("기본 변형", "Default variant")], ...variants.map(v => [v.index, v.label] as [number,string])])}</div>}
+    const defaultVariant = variants.length > 0 ? defaultVariantOf(d.item, variants) : undefined;
+    const activeVariant = variant ?? defaultVariant;
+    const item = activeVariant?.item ?? d.item;
+    return <>{variants.length > 0 && activeVariant && <div className="db-options">{pick(
+      t("변형", "Variant"),
+      "variant",
+      activeVariant.index,
+      variants.map(v => [v.index, formatVariantLabel(v.label, index?.treeVersion, isKo)] as [number, string]),
+      next => setOption("variant", defaultVariant && next === String(defaultVariant.index) ? "" : next),
+    )}</div>}
       <div className="db-tooltip"><PoeItemTooltip game={game} item={item} playerContext={player} floating={false} /></div>
-      {actions({ type: "item", item }, String(variant?.index ?? ""))}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game}/></>;
+      {actions({ type: "item", item }, String(activeVariant?.index ?? ""))}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} /></>;
   }
   if (detail.category === "gems") {
     const d = detail.value;
@@ -96,12 +116,12 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
       {tooltip ? <div className="db-tooltip"><PoeGemTooltip game={game} tooltip={tooltip} iconUrl={d.iconUrl} playerContext={player} floating={false} /></div> :
         <p role="alert">{t("이 조합의 원본 툴팁이 없습니다.", "No source tooltip is available for this combination.")}</p>}
       {d.levelTable.length > 0 && <ScalingTable rows={d.levelTable} level={level} />}
-      {tooltip && actions({ type: "gem", name: d.name, support: d.support, level, quality, restricted: Boolean(d.fromItem || d.fromTree || row?.fromItem || row?.fromTree) }, level + "/" + quality)}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game}/>
+      {tooltip && actions({ type: "gem", name: d.name, support: d.support, level, quality, restricted: Boolean(d.fromItem || d.fromTree || row?.fromItem || row?.fromTree) }, level + "/" + quality)}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} />
     </>;
   }
   const d = detail.value;
   if (d.item) return <><div className="db-tooltip"><PoeItemTooltip game={game} item={d.item} floating={false} playerContext={player} /></div>
-    {actions({ type: "item", item: d.item }, "")}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game}/></>;
+    {actions({ type: "item", item: d.item }, "")}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} /></>;
   const slots = d.slotOrder?.length ? d.slotOrder : Object.keys(d.runeBySlot ?? {});
   const slot = opts.get("slot") ?? slots[0];
   if (opts.has("slot") && !slots.includes(slot)) return invalid("slot");
@@ -110,5 +130,5 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
   return <><div className="db-options">{pick(t("적용 부위", "Applies to"), "slot", slot, slots.map(s => [s, facetLabel("slot", s, game, isKo)]))}</div>
     <div className="db-tooltip"><PoeRuneTooltip floating={false} game={game} name={d.name} meta={meta} iconUrl={d.iconUrl}
       slotLabel={facetLabel("slot", slot, game, isKo)} playerLevel={player?.level} /></div>
-    {actions({ type: "rune", slot }, slot)}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game}/></>;
+    {actions({ type: "rune", slot }, slot)}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} /></>;
 }

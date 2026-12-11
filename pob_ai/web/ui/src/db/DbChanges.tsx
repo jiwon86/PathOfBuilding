@@ -150,16 +150,44 @@ export function DiffFields({ changes, game }: { changes: DbDiffChange[]; game?: 
   );
 }
 
+// 트리 버전 문자열("1_0", "3_30" 등)에서 게임 패치 번호("1.0", "3.30")를 추출한다.
+export function formatGameVersion(treeVersion?: string | null): string | null {
+  if (!treeVersion) return null;
+  const match = treeVersion.match(/^(\d+_\d+(?:_\d+)?)/);
+  return match ? match[1].replaceAll("_", ".") : null;
+}
+
+// PoB의 "Current" 변형·이력 라벨에 현재 게임 버전을 함께 표기한다.
+export function formatVariantLabel(
+  label: string,
+  treeVersion: string | null | undefined,
+  isKo: boolean,
+): string {
+  const trimmed = label.trim();
+  const ver = formatGameVersion(treeVersion);
+  if (/^current$/i.test(trimmed)) {
+    const head = isKo ? "현재" : "Current";
+    return ver ? `${head} (${ver})` : head;
+  }
+  if (/\bcurrent\b/i.test(trimmed)) {
+    const tag = ver ? (isKo ? `현재 ${ver}` : `Current ${ver}`) : (isKo ? "현재" : "Current");
+    return trimmed.replace(/\bCurrent\b/gi, tag);
+  }
+  return label;
+}
+
 export function EntryHistory({
   entries,
   meta,
   game,
+  treeVersion,
 }: {
   entries?: DbHistoryEntry[];
   meta?: DbHistoryMeta;
   game?: GameId;
+  treeVersion?: string | null;
 }) {
-  const { t } = useI18n();
+  const { t, isKo } = useI18n();
   return (
     <section className="db-entry-history">
       <header>
@@ -188,7 +216,8 @@ export function EntryHistory({
             <summary>
               <ChangeBadge direction={e.direction} />
               <strong>
-                {e.fromLabel || e.fromVersion} → {e.toLabel || e.toVersion}
+                {formatVariantLabel(e.fromLabel || e.fromVersion, treeVersion, isKo)} →{" "}
+                {formatVariantLabel(e.toLabel || e.toVersion, treeVersion, isKo)}
               </strong>
               <small className="db-history-source">
                 {e.source === "pob_variant"
