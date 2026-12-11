@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Gem, Layers, Network, Search, Shield, X } from "lucide-react";
+import { BRAND_NAME, BRAND_STAGE } from "../brand";
 import { useI18n, LangToggle } from "../i18n";
 import { useGameI18n } from "../gameI18n";
+import { PoeBrandEmblem } from "../components/PoeIcons";
 import { usePoeKeywords } from "../components/PoeKeywords";
 import type { GameId } from "../types";
 import type { DbBuildBridge } from "./buildBridge";
@@ -109,14 +111,33 @@ export default function DbWorkspace({ address, defaultGame, navigate, onExit, ha
   const label = (row: DbListRow) => (isKo && row.ko) || row.name;
   const tabTitle = t(titles[category][0], titles[category][1]);
   const CatIcon = icons[category];
-  return <main className={"db-workspace" + (id ? " has-selection" : "")} aria-label={t("PoB 도감", "PoB database")}>
-    <header className="db-header"><div className="db-brand"><BookOpen aria-hidden="true" size={22}/><span>PoB <b>{t("도감", "Database")}</b></span></div>
-      <div className="db-head-actions"><LangToggle /><button onClick={onExit}><ArrowLeft size={15}/>{hasReturn ? t("빌드로 돌아가기", "Return to build") : t("홈으로", "Home")}</button></div></header>
-    {route.invalid ? <div className="db-notice" role="alert">{t("존재하지 않는 도감 주소입니다.", "Unknown database address.")} <button onClick={() => navigate(dbPath(defaultGame, "items"), true)}>{t("도감 목록", "Browse database")}</button></div> :
-    <div className="db-body"><section className="db-list-pane" aria-label={t("도감 목록", "Database list")}>
+  return <main className={"db-workspace" + (id ? " has-selection" : "")} aria-label="POB AGENT DB">
+    <header className="db-header">
+      <button
+        type="button"
+        className="db-brand"
+        onClick={onExit}
+        title={hasReturn ? t("빌드로 돌아가기", "Return to build") : t("홈으로", "Home")}
+      >
+        <PoeBrandEmblem size={18} className="index-brand-emblem" />
+        <span className="index-brand-wordmark">{BRAND_NAME}</span>
+        <span className="brand-beta-badge is-compact">{BRAND_STAGE}</span>
+        <span className="db-brand-sep" aria-hidden="true" />
+        <span className="db-brand-tag">DB</span>
+      </button>
+      <div className="db-head-actions">
+        <LangToggle />
+        <button type="button" className="db-exit-btn" onClick={onExit}>
+          <ArrowLeft size={14} />
+          <span>{hasReturn ? t("빌드로", "Build") : t("홈으로", "Home")}</span>
+        </button>
+      </div>
+    </header>
+    {route.invalid ? <div className="db-notice" role="alert">{t("존재하지 않는 DB 주소입니다.", "Unknown DB address.")} <button onClick={() => navigate(dbPath(defaultGame, "items"), true)}>{t("DB 목록", "Browse DB")}</button></div> :
+    <div className="db-body"><section className="db-list-pane" aria-label={t("DB 목록", "DB list")}>
       <div className="db-controls"><div className="db-game"><span>{t("게임", "Game")}</span>
         {(["poe2","poe1"] as const).map(g => <button key={g} aria-pressed={g === game} onClick={() => { if (g !== game) navigate(dbPath(g, category)); }}>{g === "poe1" ? "PoE 1" : "PoE 2"}</button>)}</div>
-        <nav className="db-cats" aria-label={t("도감 분류", "Database categories")}>{dbCategories.map(c => {
+        <nav className="db-cats" aria-label={t("DB 분류", "DB categories")}>{dbCategories.map(c => {
           const Icon = icons[c]; return <a key={c} href={dbPath(game,c)} aria-current={category === c ? "page" : undefined}
             onClick={e => { if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) { e.preventDefault(); navigate(dbPath(game,c)); } }}>
             <Icon size={16}/>{t(titles[c][0], titles[c][1])}</a>;

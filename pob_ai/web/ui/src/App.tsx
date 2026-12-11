@@ -1746,7 +1746,7 @@ const MainApp: React.FC = () => {
         </div>
       )}
 
-      {dbOpen && <Suspense fallback={<div role="status">{t("도감을 여는 중…", "Opening database…")}</div>}>
+      {dbOpen && <Suspense fallback={<div role="status">{t("DB를 여는 중…", "Opening DB…")}</div>}>
         <DbWorkspace address={address} defaultGame={state?.game ?? "poe2"} navigate={navigateDb}
           onExit={exitDb} hasReturn={Boolean(state || history.state?.dbReturnSid)} bridge={{
             state, prepare: prepareDbBuild,
@@ -1761,7 +1761,7 @@ const MainApp: React.FC = () => {
                 setRecentBuilds(upsertRecentBuild({ sessionId: next.sessionId, game: next.game, name: next.summary.name,
                   className: next.summary.className, ascendancy: next.summary.ascendClassName, level: next.summary.level,
                   tab: "tree", updatedAt: Date.now() }));
-                showToast(t("도감에서 생성한 빌드를 최근 빌드에 저장했습니다.", "Saved the new build to recent builds."), "ok");
+                showToast(t("DB에서 생성한 빌드를 최근 빌드에 저장했습니다.", "Saved the new build to recent builds."), "ok");
               }
             },
             focusPassive: (id) => { exitDb(); handleFocusSinTreeNodes([id]); },
