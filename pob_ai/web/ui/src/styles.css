@@ -9865,6 +9865,48 @@ table.cmp-table th {
   color: var(--text-muted);
 }
 
+/* 비교 창에서만 변경된 옵션을 강조한다. 키워드 버튼의 점선 밑줄은 유지한다. */
+.item-cmp-col .poe-tt-mod.is-diff-removed {
+  color: #c98a88;
+}
+
+.item-cmp-col .is-diff-removed,
+.item-cmp-col .is-diff-removed .poe-kw-link {
+  text-decoration: line-through;
+}
+
+.item-cmp-col .poe-tt-mod.is-diff-replaced {
+  opacity: 0.78;
+}
+
+.item-cmp-col .poe-tt-mod.is-diff-added,
+.item-cmp-col .poe-tt-mod.is-diff-upgraded {
+  color: #83dfa2;
+}
+
+.item-cmp-col .poe-tt-mod.is-diff-downgraded {
+  color: #ff9c79;
+}
+
+.item-cmp-col .poe-tt-mod.is-diff-changed {
+  color: #e6cd9d;
+}
+
+.item-cmp-col .poe-tt-diff-badge {
+  display: inline-block;
+  margin-inline-start: 5px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, currentColor 42%, transparent);
+  border-radius: 2px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
 .item-cmp-empty {
   display: flex;
   flex-direction: column;

@@ -16,6 +16,7 @@ import type {
   SlotRuneEntry,
   TreeLayoutNode,
 } from "../types";
+import { cleanPoBModTags, tooltipModLines, type ItemModDiff, type ModChange } from "./itemModDiff";
 import { PoeKeywordText } from "./PoeKeywords";
 import { slotPlaceholderUrl } from "./SlotSilhouette";
 
@@ -436,10 +437,6 @@ function classifyItemMod(line: string): string {
   return "";
 }
 
-function cleanPoBModTags(line: string): string {
-  return line.replace(/\{[^}]+\}/g, "").trim();
-}
-
 const ITEM_TYPE_KO: Record<string, string> = {
   "Body Armour": "갑옷",
   Helmet: "투구",
@@ -491,11 +488,6 @@ function socketColorClass(color: string): string {
   if (c === "B") return "color-int";
   if (c === "A") return "color-abyss";
   return "color-white";
-}
-
-function isEnchantLine(line: string): boolean {
-  const lower = line.toLowerCase();
-  return lower.includes("(enchant)") || lower.includes("{enchant}");
 }
 
 // PoE 인게임 2열 지그재그 소켓·링크 오버레이 (아이템 아트워크 위 직접 표기)
@@ -890,9 +882,22 @@ export interface PlayerRequirementContext {
   int?: number;
 }
 
+function modDiffBadge(badge: ModChange["badge"], useKo: boolean) {
+  if (!badge) return null;
+  let label: string;
+  if (badge === "new") label = "NEW";
+  else if (badge === "changed") label = useKo ? "변경" : "Changed";
+  else {
+    const total = badge.total ? (useKo ? "합계 " : "Total ") : "";
+    label = `${total}(${badge.delta})`;
+  }
+  return <span className="poe-tt-diff-badge">{label}</span>;
+}
+
 interface ItemTooltipProps {
   game: GameId;
   item?: ItemSummary;
+  modDiff?: ItemModDiff;
   slotName?: string;
   name?: string;
   baseName?: string;
@@ -919,6 +924,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     {
       game,
       item,
+      modDiff,
       slotName,
       name: propName,
       baseName: propBaseName,
@@ -981,14 +987,18 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       () =>
         (item?.runeModifiers ?? []).map((raw) => ({
           raw,
+          cls: "poe-tt-rune-effect-line",
+          unsupported: false,
           tr: translateStatLine(game, raw),
         })),
       [item?.runeModifiers, game, translateStatLine],
     );
     const emptyRuneSocketCount = Math.max(0, runeSocketSlots.length - filledRuneEntries.length);
-    const implicits = propImplicits ?? item?.implicits ?? [];
-    const explicits = propExplicits ?? item?.explicits ?? [];
-    const explicitEnchants = propEnchantModifiers ?? item?.enchantModifiers ?? [];
+    const lines = tooltipModLines({
+      implicits: propImplicits ?? item?.implicits,
+      explicits: propExplicits ?? item?.explicits,
+      enchantModifiers: propEnchantModifiers ?? item?.enchantModifiers,
+    });
     const unsupportedSet = useMemo(
       () =>
         new Set(
@@ -1039,38 +1049,34 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     const trBase = baseName ? translateItemName(game, baseName) : null;
     const trRunes = runes.map((r) => translateItemName(game, r));
 
-    // 인챈트(과대망상 Allocates · 성유 · 축복)와 일반 고정 속성(임플리싯)을 PoE 인게임 규격대로 통합 구분
-    const seenEnchants = new Set<string>();
-    const rawEnchantStrings: string[] = [];
-    for (const line of [...explicitEnchants, ...implicits.filter(isEnchantLine)]) {
-      const norm = cleanPoBModTags(line).trim().toLowerCase();
-      if (!norm || seenEnchants.has(norm)) continue;
-      seenEnchants.add(norm);
-      rawEnchantStrings.push(line);
-    }
-    const isLineUnsupported = (raw: string) =>
-      unsupportedSet.has(cleanPoBModTags(raw).trim().toLowerCase());
+    const translateMod = (raw: string) => ({
+      raw,
+      cls: classifyItemMod(raw),
+      unsupported: unsupportedSet.has(cleanPoBModTags(raw).toLowerCase()),
+      tr: translateStatLine(game, raw),
+    });
+    const enchantLines = lines.enchantModifiers.map(translateMod);
+    const implicitLines = lines.implicits.map(translateMod);
+    const explicitLines = lines.explicits.map(translateMod);
 
-    const enchantLines = rawEnchantStrings.map((line) => ({
-      raw: line,
-      cls: "mod-enchant",
-      unsupported: isLineUnsupported(line),
-      tr: translateStatLine(game, line),
-    }));
-    const implicitLines = implicits
-      .filter((l) => !isEnchantLine(l))
-      .map((line) => ({
-        raw: line,
-        cls: classifyItemMod(line),
-        unsupported: isLineUnsupported(line),
-        tr: translateStatLine(game, line),
-      }));
-    const explicitLines = explicits.map((line) => ({
-      raw: line,
-      cls: classifyItemMod(line),
-      unsupported: isLineUnsupported(line),
-      tr: translateStatLine(game, line),
-    }));
+    const renderMod = (section: keyof ItemModDiff) => (m: ReturnType<typeof translateMod>, idx: number) => {
+      const diff = modDiff?.[section][idx];
+      const cls = section === "enchantModifiers" ? "mod-enchant" : m.cls;
+      const diffClass = diff ? ` is-diff-${diff.kind}` : "";
+      const sourceEn = cleanPoBModTags(m.raw);
+      return (
+        <div key={idx} className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : cls}${diffClass}`}>
+          <PoeKeywordText game={game} text={useKo ? m.tr.text : sourceEn} useKo={useKo} sourceEn={sourceEn} />
+          {modDiffBadge(diff?.badge, useKo)}
+          {m.unsupported && (
+            <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
+          )}
+          {section !== "runeModifiers" && useKo && m.tr.origin === "mt" && (
+            <span className="poe-tt-mt-tag">임시</span>
+          )}
+        </div>
+      );
+    };
 
     const untranslated: string[] = [];
     if (isKo) {
@@ -1453,16 +1459,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
               })}
               {runeModifierLines.length > 0 && (
                 <div className="poe-tt-rune-effects">
-                  {runeModifierLines.map((rm, idx) => (
-                    <div key={idx} className="poe-tt-mod poe-tt-rune-effect-line">
-                      <PoeKeywordText
-                        game={game}
-                        text={useKo ? rm.tr.text : cleanPoBModTags(rm.raw)}
-                        useKo={useKo}
-                        sourceEn={cleanPoBModTags(rm.raw)}
-                      />
-                    </div>
-                  ))}
+                  {runeModifierLines.map(renderMod("runeModifiers"))}
                 </div>
               )}
               {emptyRuneSocketCount > 0 && (
@@ -1480,23 +1477,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     if (enchantLines.length > 0) {
       sections.push(
         <div key="enchants" className="poe-tt-mods">
-          {enchantLines.map((m, idx) => (
-            <div
-              key={idx}
-              className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : "mod-enchant"}`}
-            >
-              <PoeKeywordText
-                game={game}
-                text={useKo ? m.tr.text : cleanPoBModTags(m.raw)}
-                useKo={useKo}
-                sourceEn={cleanPoBModTags(m.raw)}
-              />
-              {m.unsupported && (
-                <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
-              )}
-              {useKo && m.tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-            </div>
-          ))}
+          {enchantLines.map(renderMod("enchantModifiers"))}
         </div>,
       );
     }
@@ -1539,46 +1520,14 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     if (implicitLines.length > 0) {
       sections.push(
         <div key="implicits" className="poe-tt-mods">
-          {implicitLines.map((m, idx) => (
-            <div
-              key={idx}
-              className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : m.cls}`}
-            >
-              <PoeKeywordText
-                game={game}
-                text={useKo ? m.tr.text : cleanPoBModTags(m.raw)}
-                useKo={useKo}
-                sourceEn={cleanPoBModTags(m.raw)}
-              />
-              {m.unsupported && (
-                <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
-              )}
-              {useKo && m.tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-            </div>
-          ))}
+          {implicitLines.map(renderMod("implicits"))}
         </div>,
       );
     }
     if (explicitLines.length > 0) {
       sections.push(
         <div key="explicits" className="poe-tt-mods">
-          {explicitLines.map((m, idx) => (
-            <div
-              key={idx}
-              className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : m.cls}`}
-            >
-              <PoeKeywordText
-                game={game}
-                text={useKo ? m.tr.text : cleanPoBModTags(m.raw)}
-                useKo={useKo}
-                sourceEn={cleanPoBModTags(m.raw)}
-              />
-              {m.unsupported && (
-                <span className="poe-tt-unsup-tag">{useKo ? "PoB 미계산" : "Unmodelled"}</span>
-              )}
-              {useKo && m.tr.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-            </div>
-          ))}
+          {explicitLines.map(renderMod("explicits"))}
         </div>,
       );
     } else if (!hasPropsBlock && !hasSocketsOrRunes && enchantLines.length === 0 && implicitLines.length === 0) {

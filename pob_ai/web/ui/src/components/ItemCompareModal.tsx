@@ -1,11 +1,12 @@
 // 인게임 Ctrl+C 아이템 텍스트를 붙여넣어, 장착하기 전에 DPS·EHP·생명력·에너지 보호막·저항 변화를 비교하는 모달
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ArrowRight, ClipboardPaste, Loader2, X } from "lucide-react";
 import { ApiError, api, formatApiError } from "../api";
 import { useI18n } from "../i18n";
 import type { BuildState, GameId, ItemCompareResponse, ItemCompareStats, ItemSummary } from "../types";
+import { diffItemMods, type ItemModDiff } from "./itemModDiff";
 import { PoeItemTooltip, type PlayerRequirementContext } from "./PoeTooltip";
 import { SlotSilhouette } from "./SlotSilhouette";
 
@@ -149,8 +150,9 @@ const CompareItemColumn: React.FC<{
   label: string;
   slotName: string;
   item: ItemSummary | null;
+  modDiff?: ItemModDiff;
   playerContext: PlayerRequirementContext;
-}> = ({ game, label, slotName, item, playerContext }) => {
+}> = ({ game, label, slotName, item, modDiff, playerContext }) => {
   const { t } = useI18n();
   return (
     <div className="item-cmp-col">
@@ -159,6 +161,7 @@ const CompareItemColumn: React.FC<{
         <PoeItemTooltip
           game={game}
           item={item}
+          modDiff={modDiff}
           slotName={slotName}
           playerContext={playerContext}
           runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
@@ -197,6 +200,10 @@ export const ItemCompareModal: React.FC<Props> = ({
   const { isKo, t } = useI18n();
   const [text, setText] = useState(pasted.text);
   const [result, setResult] = useState<ItemCompareResponse | null>(null);
+  const modDiff = useMemo(
+    () => result ? diffItemMods(result.currentItem, result.item) : undefined,
+    [result],
+  );
   const [comparedText, setComparedText] = useState<string | null>(null);
   // 비교할 때의 빌드 리비전. 모달이 열린 채 Ctrl+Z/Ctrl+Y로 빌드가 바뀌면 결과를 낡은 것으로 본다.
   const [comparedRevision, setComparedRevision] = useState<number | null>(null);
@@ -433,6 +440,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                   label={`${t("현재 장착", "Equipped")} · ${slotLabel(result.slot)}`}
                   slotName={result.slot}
                   item={result.currentItem}
+                  modDiff={modDiff?.current}
                   playerContext={playerContext}
                 />
                 <ArrowRight className="item-cmp-arrow" size={18} aria-hidden="true" />
@@ -441,6 +449,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                   label={t("붙여넣은 아이템", "Pasted item")}
                   slotName={result.slot}
                   item={result.item}
+                  modDiff={modDiff?.pasted}
                   playerContext={playerContext}
                 />
               </div>
