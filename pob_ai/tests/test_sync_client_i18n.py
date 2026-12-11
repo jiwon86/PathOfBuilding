@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from pob_ai.scripts import ggpk_runtime
 from pob_ai.scripts import sync_client_i18n as sci
 
 
@@ -322,3 +323,74 @@ def test_run_ggpk_extract_allows_trailing_extension_after_schema_refresh_unless_
     ):
         sci.run_ggpk_extract("poe2", archive, runtime, raw_out, strict_schema=True)
     assert len(attempt_cmds) == 2
+
+
+def test_shared_archive_discovery_accepts_steam_paths_and_keeps_install_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "Path of Exile 2"
+    bundles = install / "Bundles2"
+    bundles.mkdir(parents=True)
+    index = bundles / "_.index.bin"
+    index.write_bytes(b"bundle index")
+    export_dir = install / "pob-ai-i18n"
+    export_dir.mkdir()
+    dictionary = export_dir / "ko.json"
+    dictionary.write_bytes(b"{}")
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(install))
+    monkeypatch.delenv("POE2_KO_DICTIONARY", raising=False)
+
+    inputs = ggpk_runtime.discover_client_inputs("poe2")
+    assert inputs.archive == index
+    assert inputs.export == dictionary
+    assert ggpk_runtime.resolve_client_root(inputs) == install
+    assert ggpk_runtime.discover_client_archive("poe2", bundles) == index
+    assert ggpk_runtime.discover_client_archive("poe2", index) == index
+
+    standalone = install / "Content.ggpk"
+    standalone.write_bytes(b"GGPK")
+    assert ggpk_runtime.discover_client_archive("poe2", install) == standalone
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(bundles))
+    assert ggpk_runtime.discover_client_archive("poe2") == index
+
+    with pytest.raises(ggpk_runtime.GgpkRuntimeError, match="아카이브가 없습니다"):
+        ggpk_runtime.discover_client_archive("poe2", tmp_path / "missing")
+
+
+def test_shared_schema_override_does_not_bootstrap_or_change_cached_runtime(
+    tmp_path: Path,
+) -> None:
+    override = tmp_path / "override.min.json"
+    override.write_text('{"tables":[]}', encoding="utf-8")
+    missing_runtime = tmp_path / "runtime"
+    assert ggpk_runtime.ensure_schema_file(
+        missing_runtime, schema_override=override
+    ) == (override, False)
+    assert not missing_runtime.exists()
+
+    override.write_text('{"tables":null}', encoding="utf-8")
+    with pytest.raises(ggpk_runtime.GgpkRuntimeError, match="스키마|schema.min.json"):
+        ggpk_runtime.ensure_schema_file(missing_runtime, schema_override=override)
+    assert not missing_runtime.exists()
+
+
+def test_shared_json_write_keeps_canonical_bytes_and_digest_through_gzip(
+    tmp_path: Path,
+) -> None:
+    document = {"젬": ["시전 속도", 4.2]}
+    raw_path = tmp_path / "plain.json"
+    gzip_path = tmp_path / "compressed.json.gz"
+    for path in (raw_path, gzip_path):
+        count = ggpk_runtime.write_json(path, document)
+        original = path.read_bytes()
+        assert len(original) == count
+        assert ggpk_runtime.write_json(path, document) == count
+        assert path.read_bytes() == original
+
+    raw = raw_path.read_bytes()
+    assert gzip.decompress(gzip_path.read_bytes()) == raw
+    assert ggpk_runtime.read_json_with_digest(gzip_path) == (
+        document,
+        sha256(raw).hexdigest(),
+    )
+    assert not list(tmp_path.glob(".*.tmp"))

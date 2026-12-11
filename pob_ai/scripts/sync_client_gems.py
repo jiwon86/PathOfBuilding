@@ -5,23 +5,48 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-import gzip
+from datetime import datetime
+from decimal import Decimal
 from hashlib import sha256
 import json
 from math import floor, isclose, isfinite
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 from typing import Any
 import unicodedata
 
 from pob_ai.web.db_diff import diff_entity, entry_direction
+from pob_ai.engine.client import default_poe2_repo_root
+from pob_ai.games import GameId, detect_game_from_checkout
+from pob_ai.scripts.ggpk_runtime import (
+    DEFAULT_RUNTIME_DIR,
+    GgpkRuntimeError,
+    atomic_write as _write_atomic,
+    discover_client_archive,
+    ensure_extractor_runtime,
+    ensure_schema_file,
+    read_json_with_digest as _read_json,
+    write_json,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "pob_ai" / "out"
 EXTRACTOR = Path(__file__).with_name("ggpk_gems_extract.mjs")
+CLIENT_VERSION = "1.0.0"
+# 1.0.0 설치본의 젬 데이터 해시다. 다른 클라이언트도 감사할 수 있지만
+# 이 데이터와 일치할 때만 고정된 1.0.0 이력 경로에 기록한다.
+CLIENT_GEM_SHA256_1_0 = (
+    "40065ebdd60eb9fc4a8ea9dc168736ca6a98ef6fbcf787e355ad8e7f484e66b5"
+)
+BASELINE_DIR = OUT / "poe2-gems-baseline-v0.24.0" / "db" / "poe2"
+OVERLAY_PATH = ROOT / "pob_ai/web/data/db_history/poe2/client_gems_1_0.json.gz"
+KOREAN_PACK = ROOT / "pob_ai/web/data/i18n/poe2-ko.json.gz"
+GEM_CLASS = {True: {"Support Skill Gem"}, False: {"Active Skill Gem", "Meta Skill Gem"}}
 FIELDS = frozenset(
     {
         "reqLevel",
@@ -131,6 +156,94 @@ def parse_pob_constants(source: str) -> dict[str, dict[str, int | float]]:
         counts = Counter(stat for stat, _ in rows)
         values[key] = {stat: value for stat, value in rows if counts[stat] == 1}
     return values
+
+
+LUA_ALT_QUALITY = re.compile(r"^\taltQualityStats = \{\n(.*?)^\t\},?$", re.M | re.S)
+LUA_ALT_ROW = re.compile(
+    r"^\t\t\{ " + LUA_STRING + r", (" + LUA_NUMBER + r"), \{([\d, ]*)\} \},$", re.M
+)
+
+
+@dataclass(frozen=True)
+class PobAltQuality:
+    coefficient: Decimal
+    stat_sets: tuple[int, ...]
+
+
+def parse_pob_alt_quality(source: str) -> dict[str, dict[str, PobAltQuality]]:
+    """생성된 Lua에서 추가 퀄리티 계수와 0부터 시작하는 스탯 세트 번호를 읽는다."""
+    effects = {}
+    for effect in LUA_EFFECT.finditer(source):
+        block = LUA_ALT_QUALITY.search(effect[2])
+        rows = list(LUA_ALT_ROW.finditer(block[1])) if block else []
+        keys = Counter(_lua_text(row[1]) for row in rows)
+        effects[_lua_text(effect[1])] = {
+            _lua_text(row[1]): PobAltQuality(
+                Decimal(row[2]),
+                tuple(sorted(int(v) for v in re.findall(r"\d+", row[3]))),
+            )
+            for row in rows
+            if keys[_lua_text(row[1])] == 1
+        }
+    return effects
+
+
+def _client_alt_quality(effect: dict) -> dict[str, PobAltQuality]:
+    # PoB 추출기와 같은 DAT 행만 비교한다. 여러 행이면 첫 행을 임의로 택하지 않는다.
+    rows = [row for row in effect.get("qualityStats", []) if row.get("altStats")]
+    if len(rows) != 1:
+        return {}
+    row = rows[0]
+    indexes = row.get("altApplyToStatSets")
+    if not isinstance(indexes, list) or any(
+        type(v) is not int or v < 0 for v in indexes
+    ):
+        return {}
+    scope = tuple(sorted(indexes))
+    if len(set(scope)) != len(scope):
+        return {}
+    stats = row["altStats"]
+    keys = Counter(stat.get("statId") for stat in stats)
+    return {
+        stat["statId"]: PobAltQuality(Decimal(stat["valuePermille"]) / 1000, scope)
+        for stat in stats
+        if isinstance(stat.get("statId"), str)
+        and keys[stat["statId"]] == 1
+        and type(stat.get("valuePermille")) is int
+    }
+
+
+def _alt_quality_changes(
+    old: dict[str, PobAltQuality], effect: dict
+) -> tuple[list[dict], int, int]:
+    client = _client_alt_quality(effect)
+    changes = []
+    compared = ambiguous = 0
+    for stat in sorted(old.keys() & client.keys()):
+        before, after = old[stat], client[stat]
+        if before.stat_sets != after.stat_sets:
+            ambiguous += 1
+            continue
+        compared += 1
+        if before.coefficient == after.coefficient:
+            continue
+        a, b = before.coefficient, after.coefficient
+        # PoB의 Skills 추출기는 AltStatValues를 1000으로 나누고 실제 스탯은
+        # CalcTools에서 20을 곱한 후 0 방향으로 절삭한다.
+        changes.append(
+            {
+                "field": "altQuality." + stat,
+                "kind": "modified",
+                "before": float(a),
+                "after": float(b),
+                "numericDelta": float(b - a),
+                "direction": "adjusted",
+                "coefficientUnit": "nativePerQualityPercent",
+                "statSetIndices": list(before.stat_sets),
+                "atQuality20": {"before": int(a * 20), "after": int(b * 20)},
+            }
+        )
+    return changes, compared, ambiguous
 
 
 def _number(value: Any) -> bool:
@@ -263,6 +376,7 @@ def compare_gems(
     *,
     offered: set[str] | None = None,
     pob_constants: dict[str, dict[str, int | float]] | None = None,
+    pob_alt_quality: dict[str, dict[str, PobAltQuality]] | None = None,
 ) -> dict:
     """Compare one-to-one, retaining reasons why other rows were skipped."""
     if client.get("schemaVersion") != 1 or client.get("game") != "poe2":
@@ -313,6 +427,7 @@ def compare_gems(
     matches, entries, normalized, misses = [], [], {}, []
     used: set[int] = set()
     path_counts = Counter()
+    quality_coverage = Counter()
     for key in sorted(baseline):
         name, support = labels[key]
         identity = old_ids.get(key)
@@ -366,9 +481,19 @@ def compare_gems(
                         constants,
                         known_effect=identity is not None,
                     )
-                    if before:
+                    quality_changes, quality_compared, scopes = _alt_quality_changes(
+                        (pob_alt_quality or {}).get(identity.effect_id, {})
+                        if identity
+                        else {},
+                        primary[0],
+                    )
+                    quality_coverage["comparedStats"] += quality_compared
+                    quality_coverage["scopeMismatchStats"] += scopes
+                    quality_coverage["changedStats"] += len(quality_changes)
+                    quality_coverage["changedGems"] += bool(quality_changes)
+                    if before or quality_compared:
                         match["comparisonStatus"] = "compared"
-                        match["fieldCount"] = len(before)
+                        match["fieldCount"] = len(before) + quality_compared
                         path_counts.update(before.keys())
                         normalized[key] = {"name": name, "fields": after, "lines": {}}
                         changes = diff_entity(
@@ -403,6 +528,7 @@ def compare_gems(
                                 # The base multiplier or time does not express total timing.
                                 change["direction"] = "adjusted"
                                 change.update(timing[change["field"]])
+                        changes.extend(quality_changes)
                         if changes:
                             entries.append(
                                 {
@@ -455,17 +581,9 @@ def compare_gems(
             ),
             "directions": dict(Counter(row["direction"] for row in entries)),
             "fieldObservations": dict(sorted(path_counts.items())),
+            "altQuality": dict(quality_coverage),
         },
     }
-
-
-def _read_json(path: Path) -> tuple[dict, str]:
-    payload = (
-        gzip.decompress(path.read_bytes())
-        if path.suffix == ".gz"
-        else path.read_bytes()
-    )
-    return json.loads(payload), sha256(payload).hexdigest()
 
 
 def _git_blob(repo: Path, revision: str, path: str) -> bytes:
@@ -477,28 +595,6 @@ def _git_blob(repo: Path, revision: str, path: str) -> bytes:
         capture_output=True,
         timeout=120,
     ).stdout.replace(b"\r\n", b"\n")
-
-
-def _write_atomic(path: Path, data: str | bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(
-        mode="wb",
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        delete=False,
-    ) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(data.encode("utf-8") if isinstance(data, str) else data)
-        except BaseException:
-            stream.close()
-            temporary.unlink()
-            raise
-    try:
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def attach_patch_evidence(result: dict, evidence: dict) -> None:
@@ -584,6 +680,9 @@ def attach_patch_evidence(result: dict, evidence: dict) -> None:
 
 def _display_change(change: dict) -> str:
     path = change["field"]
+    if path.startswith("altQuality."):
+        display = _alt_quality_display(change)
+        return f"{display['field']} {display['before']} → {display['after']}"
     field = path.rsplit(".", 1)[-1]
     label, unit = {
         "attackDamagePct": ("공격 피해 배율", "%"),
@@ -656,10 +755,18 @@ def _report(result: dict) -> str:
         "다른 효과로 교체됐거나 비교 필드가 부족한 항목은 JSON의 비교 상태에서 확인할 수 있습니다. "
         "미연결 행의 획득 상태를 확인할 수 없어 신규·삭제 집계에는 반영하지 않았습니다.",
         "",
-        "## 대표 수치 변화",
-        "",
     ]
     evidence = result.get("patchEvidence", {})
+    quality = coverage.get("altQuality", {})
+    if quality.get("comparedStats"):
+        lines.extend(
+            [
+                f"젬링 추가 퀄리티는 {quality['comparedStats']:,}개 스탯을 비교했고 "
+                f"{quality['changedGems']:,}개 젬에서 계수 {quality['changedStats']:,}개가 달라졌습니다.",
+                "",
+            ]
+        )
+    lines.extend(["## 대표 수치 변화", ""])
     representative = {
         name: i for i, name in enumerate(evidence.get("representativeNames", []))
     }
@@ -980,10 +1087,157 @@ def _csd_value(variant: dict, source_value: float) -> str | None:
     return rendered.strip()
 
 
-def _official_history_text(record: dict, value: Any) -> str | None:
+ALT_QUALITY_UNITS = {
+    "active_skill_area_of_effect_+%_final": ("효과 범위 증폭", "%", Decimal(1)),
+    "active_skill_cast_speed_+%_final": ("시전 속도 증폭", "%", Decimal(1)),
+    "active_skill_hit_damage_stun_multiplier_+%_final": (
+        "기절 축적 증폭",
+        "%",
+        Decimal(1),
+    ),
+    "active_skill_minion_attack_speed_+%_final": (
+        "소환수 공격 속도 증폭",
+        "%",
+        Decimal(1),
+    ),
+    "active_skill_projectile_damage_+%_final_for_each_remaining_chain": (
+        "남은 연쇄 횟수당 투사체 피해 증폭",
+        "%",
+        Decimal(1),
+    ),
+    "alchemists_boon_attack_speed_granted_+%_during_life_flask": (
+        "생명력 플라스크 사용 중 공격 속도 증가",
+        "%",
+        Decimal(1),
+    ),
+    "alchemists_boon_cast_speed_granted_+%_during_mana_flask": (
+        "마나 플라스크 사용 중 시전 속도 증가",
+        "%",
+        Decimal(1),
+    ),
+    "arctic_armour_armour_granted_+%_per_stage": (
+        "단계당 방어도 증가",
+        "%",
+        Decimal(1),
+    ),
+    "armour_break_physical_damage_%_dealt_as_armour_break": (
+        "물리 피해 대비 방어구 파괴",
+        "%",
+        Decimal(1),
+    ),
+    "base_number_of_projectiles": ("투사체 수", "개", Decimal(1)),
+    "base_reservation_efficiency_+%": ("점유 효율 증가", "%", Decimal(1)),
+    "base_secondary_skill_effect_duration": (
+        "보조 효과 지속시간",
+        "초",
+        Decimal("0.001"),
+    ),
+    "bell_hit_limit": ("종에 가할 수 있는 최대 타격", "회", Decimal(1)),
+    "berserk_maximum_rage_granted_+": ("최대 격노", "", Decimal(1)),
+    "cast_on_crit_global_critical_hit_chance_granted_+%": (
+        "치명타 확률 증가",
+        "%",
+        Decimal(1),
+    ),
+    "cast_on_dodge_dodge_roll_distance_granted_+": (
+        "회피 구르기 거리 보정",
+        "",
+        Decimal(1),
+    ),
+    "chance_%_to_double_effect_of_removing_charges": (
+        "충전 소모 효과가 두 배가 될 확률",
+        "%",
+        Decimal(1),
+    ),
+    "chance_to_not_consume_glory_%": ("영광을 소모하지 않을 확률", "%", Decimal(1)),
+    "chance_to_not_consume_infusion_%": ("주입을 소모하지 않을 확률", "%", Decimal(1)),
+    "charge_skip_consume_chance_%": ("충전을 소모하지 않을 확률", "%", Decimal(1)),
+    "damage_+%_vs_frozen_enemies": ("동결된 적에게 주는 피해 증가", "%", Decimal(1)),
+    "frozen_monsters_take_increased_damage": (
+        "동결된 적이 받는 피해 증가",
+        "%",
+        Decimal(1),
+    ),
+    "gem_quality_flameblast_damaging_ailment_effect_per_stage_+%_final": (
+        "단계당 피해를 주는 상태 이상의 효과 증폭",
+        "%",
+        Decimal(1),
+    ),
+    "herald_of_blood_global_physical_damage_granted_+%": (
+        "물리 피해 증가",
+        "%",
+        Decimal(1),
+    ),
+    "ice_crystal_maximum_life_+%": ("얼음 결정 최대 생명력 증가", "%", Decimal(1)),
+    "lightning_conduit_x_additional_strikes_if_consumed_a_shock": (
+        "감전을 소모했을 때 추가 타격 횟수",
+        "회",
+        Decimal(1),
+    ),
+    "minion_cast_speed_+%": ("소환수 시전 속도 증가", "%", Decimal(1)),
+    "minion_damage_taken_+%": ("소환수가 받는 피해 보정", "%", Decimal(1)),
+    "movement_speed_penalty_+%_while_performing_action": (
+        "스킬 사용 중 이동 속도 페널티 보정",
+        "%",
+        Decimal(1),
+    ),
+    "number_of_additional_forks_base": ("추가 갈래 횟수", "회", Decimal(1)),
+    "number_of_tornados_allowed": ("허용 회오리바람 수", "개", Decimal(1)),
+    "projectile_return_%_chance": ("투사체가 돌아올 확률", "%", Decimal(1)),
+    "slam_aftershock_chance_%": ("강타 여진 발생 확률", "%", Decimal(1)),
+    "windstorm_gain_all_damage_%_as_corresponding_element_if_empowered": (
+        "강화된 바람 폭풍의 추가 원소 피해 비율",
+        "%",
+        Decimal(1),
+    ),
+}
+
+
+def _alt_quality_display(change: dict, official: dict | None = None) -> dict:
+    stat_id = change["field"].removeprefix("altQuality.")
+    label, unit, factor = ALT_QUALITY_UNITS.get(
+        stat_id, ("추가 효과 원시 수치", "", Decimal(1))
+    )
+    values = change["atQuality20"]
+    at_twenty = values["before"] != values["after"]
+    if official and at_twenty:
+        # 추가 퀄리티에 맞춘 조건을 먼저 쓴다. 같은 효과의 일반 문장만
+        # 있는 경우에도 숫자와 스탯 ID가 확인되면 설명을 공유할 수 있다.
+        primary = {
+            key: _official_history_text(official, value, quality=True)
+            for key, value in values.items()
+        }
+        if all(primary.values()):
+            return {
+                "field": "젬링 추가 퀄리티 (20%)",
+                **primary,
+                "hideRawDelta": True,
+                "source": official["sourcePath"],
+            }
+    scope = "퀄리티 20%" if at_twenty else "퀄리티 1%당"
+    display = values if at_twenty else change
+    return {
+        "field": f"젬링 추가 퀄리티 ({scope}) · {label}",
+        **{
+            key: _number_text(float(Decimal(str(display[key])) * factor)) + unit
+            for key in ("before", "after")
+        },
+        "hideRawDelta": True,
+    }
+
+
+def _official_history_text(
+    record: dict, value: Any, *, quality: bool = False
+) -> str | None:
     if not _number(value):
         return None
-    for variant in record.get("variants", []):
+    variants = record.get("variants", [])
+    selected = [
+        variant for variant in variants if bool(variant.get("quality")) == quality
+    ]
+    if quality and not selected:
+        selected = variants
+    for variant in selected:
         if _csd_applies(variant.get("condition", ""), value):
             return _csd_value(variant, value)
     return None
@@ -1030,6 +1284,16 @@ def localize_history(history: dict, client: dict) -> dict[str, int]:
         native = localized.get(entry.get("gameId"), {})
         for change in entry["changes"]:
             path = change["field"]
+            if path.startswith("altQuality."):
+                change["ko"] = _alt_quality_display(
+                    change, native.get(path.removeprefix("altQuality."))
+                )
+                counts[
+                    "altQualityOfficial"
+                    if "source" in change["ko"]
+                    else "altQualityStructured"
+                ] += 1
+                continue
             label, unit = _history_field_label(path)
             stat_id = path.removeprefix("native.primary.stat.")
             official = native.get(stat_id)
@@ -1093,14 +1357,7 @@ def _localize_cli(argv: list[str]) -> int:
     history, _ = _read_json(args.history)
     client, _ = _read_json(args.client)
     counts = localize_history(history, client)
-    payload = (
-        json.dumps(history, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-        + "\n"
-    ).encode("utf-8")
-    _write_atomic(
-        args.out,
-        gzip.compress(payload, mtime=0) if args.out.suffix == ".gz" else payload,
-    )
+    write_json(args.out, history, newline=True)
     print(json.dumps(counts))
     return 0
 
@@ -1125,7 +1382,7 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="기준 리비전이 있는 PoB2 Git 저장소",
     )
-    parser.add_argument("--runtime-dir", type=Path, default=OUT / "ggpk-extractor")
+    parser.add_argument("--runtime-dir", type=Path, default=DEFAULT_RUNTIME_DIR)
     parser.add_argument(
         "--patch-evidence", type=Path, help="검토한 공식 패치 근거 JSON"
     )
@@ -1135,11 +1392,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    manifest, _ = _read_json(args.baseline / "manifest.json")
-    details, details_digest = _read_json(args.baseline / "gems.json.gz")
+    baseline = resolve_gem_baseline(args.baseline)
+    if args.client:
+        client, client_digest = _read_json(args.client)
+    else:
+        client, client_digest = _extract_client(
+            args.archive, args.runtime_dir, setup=True
+        )
+    result = compare_client_export(
+        client,
+        client_digest,
+        baseline=baseline,
+        pob_repo=args.pob_repo,
+        client_version=args.client_version,
+        patch_evidence=args.patch_evidence,
+    )
+    write_json(args.out, result, indent=2, newline=True)
+    _write_atomic(args.report, _report(result))
+    print(json.dumps(_summary(result), ensure_ascii=False))
+    print(args.out)
+    print(args.report)
+    return 0
+
+
+def compare_client_export(
+    client: dict,
+    client_digest: str,
+    *,
+    baseline: Path,
+    pob_repo: Path,
+    client_version: str,
+    patch_evidence: Path | None = None,
+) -> dict:
+    manifest, _ = _read_json(baseline / "manifest.json")
+    details, details_digest = _read_json(baseline / "gems.json.gz")
     if manifest["files"]["gems"]["sha256"] != details_digest:
         raise ValueError("baseline gem export SHA-256 does not match its manifest")
-    index, index_digest = _read_json(args.baseline / "index.json.gz")
+    index, index_digest = _read_json(baseline / "index.json.gz")
     if manifest["files"]["index"]["sha256"] != index_digest:
         raise ValueError("baseline index SHA-256 does not match its manifest")
     offered = {
@@ -1148,48 +1437,35 @@ def main(argv: list[str] | None = None) -> int:
         if not row.get("fromTree") and not row.get("fromItem")
     }
     revision = manifest["sourceRevision"]
-    raw_gems = _git_blob(args.pob_repo, revision, "src/Data/Gems.lua")
+    raw_gems = _git_blob(pob_repo, revision, "src/Data/Gems.lua")
     identities = parse_pob_identities(raw_gems.decode("utf-8"))
     constants = {}
+    quality = {}
     for kind in ("act", "sup"):
         for attribute in ("str", "dex", "int"):
             source_path = f"src/Data/Skills/{kind}_{attribute}.lua"
-            lua = _git_blob(args.pob_repo, revision, source_path).decode("utf-8")
+            lua = _git_blob(pob_repo, revision, source_path).decode("utf-8")
+            for effect_id, values in parse_pob_alt_quality(lua).items():
+                quality[effect_id] = {} if effect_id in quality else values
             for effect_id, values in parse_pob_constants(lua).items():
                 if effect_id in constants:
-                    # A repeated effect ID in a separate generated source is ambiguous.
+                    # 다른 파일에서 같은 효과 ID가 나오면 어느 쪽인지 확정하지 않는다.
                     constants[effect_id] = {}
                 else:
                     constants[effect_id] = values
-
-    if args.client:
-        client, client_digest = _read_json(args.client)
-    else:
-        with TemporaryDirectory(prefix="pob-gems-extract-") as directory:
-            client_path = Path(directory) / "client.json"
-            subprocess.run(
-                [
-                    "node",
-                    str(EXTRACTOR),
-                    "--archive",
-                    str(args.archive),
-                    "--schema",
-                    str(args.runtime_dir / "schema.min.json"),
-                    "--runtime-dir",
-                    str(args.runtime_dir),
-                    "--out",
-                    str(client_path),
-                ],
-                check=True,
-                timeout=900,
-            )
-            client, client_digest = _read_json(client_path)
+    # 물리 젬의 일부 주요 효과는 분류별 활성/보조 파일 대신 other에 있다.
+    for name in ("other", "minion", "spectre"):
+        lua = _git_blob(pob_repo, revision, f"src/Data/Skills/{name}.lua").decode(
+            "utf-8"
+        )
+        for effect_id, values in parse_pob_alt_quality(lua).items():
+            quality[effect_id] = {} if effect_id in quality else values
 
     result = {
         "schemaVersion": 1,
         "game": "poe2",
         "provenance": {
-            "clientVersion": args.client_version,
+            "clientVersion": client_version,
             "clientExtractionSha256": client_digest,
             "clientArchive": client.get("archive"),
             "clientTables": client.get("tables"),
@@ -1212,29 +1488,349 @@ def main(argv: list[str] | None = None) -> int:
             manifest,
             offered=offered,
             pob_constants=constants,
+            pob_alt_quality=quality,
         ),
     }
-    if args.patch_evidence:
-        evidence, _ = _read_json(args.patch_evidence)
+    if patch_evidence:
+        evidence, _ = _read_json(patch_evidence)
         attach_patch_evidence(result, evidence)
-    _write_atomic(
-        args.out,
-        json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
-    )
-    _write_atomic(args.report, _report(result))
-    print(
-        json.dumps(
-            {
-                key: value
-                for key, value in result["coverage"].items()
-                if key != "fieldObservations"
-            },
-            ensure_ascii=False,
+    return result
+
+
+def _extract_client(
+    source: Path, runtime: Path, *, setup: bool, cache_output: Path | None = None
+) -> tuple[dict, str]:
+    archive = discover_client_archive("poe2", source)
+    if not archive:
+        raise GgpkRuntimeError(
+            f"PoE 2 클라이언트 아카이브를 찾을 수 없습니다: {source}"
         )
+    if setup:
+        ensure_extractor_runtime(runtime)
+        schema, _ = ensure_schema_file(runtime, max_age_hours=float("inf"))
+    else:
+        schema = runtime / "schema.min.json"
+        for path in (
+            schema,
+            runtime / "node_modules" / "pathofexile-dat" / "package.json",
+            runtime / "node_modules" / "pathofexile-dat-schema" / "package.json",
+        ):
+            if not path.is_file():
+                raise GgpkRuntimeError(f"검사에 필요한 GGPK 런타임이 없습니다: {path}")
+    node = shutil.which("node")
+    if not node:
+        raise GgpkRuntimeError("GGPK 젬 추출에 필요한 node가 없습니다.")
+    with TemporaryDirectory(prefix="pob-gems-extract-") as directory:
+        output = Path(directory) / "client.json"
+        try:
+            result = subprocess.run(
+                [
+                    node,
+                    str(EXTRACTOR),
+                    "--archive",
+                    str(archive),
+                    "--schema",
+                    str(schema),
+                    "--runtime-dir",
+                    str(runtime),
+                    "--out",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=900,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise GgpkRuntimeError(
+                f"GGPK 젬 추출을 실행하지 못했습니다: {error}"
+            ) from error
+        if result.returncode:
+            reason = result.stderr.strip() or result.stdout.strip()
+            raise GgpkRuntimeError(f"GGPK 젬 추출 실패 ({result.returncode}): {reason}")
+        client, digest = _read_json(output)
+        if cache_output is not None:
+            _write_atomic(cache_output, output.read_bytes())
+        return client, digest
+
+
+def _same_archive(client: dict, archive: Path) -> bool:
+    meta = client.get("archive")
+    if not isinstance(meta, dict) or meta.get("format") != "ggpk":
+        return False
+    if archive.name.lower() != "content.ggpk" or not isinstance(
+        meta.get("lastModifiedUtc"), str
+    ):
+        return False
+    try:
+        time_seconds = datetime.fromisoformat(meta["lastModifiedUtc"]).timestamp()
+        current = archive.stat()
+    except (OSError, ValueError, OverflowError):
+        return False
+    return (
+        current.st_size == meta.get("size")
+        and abs(current.st_mtime - time_seconds) < 0.001
     )
-    print(args.out)
-    print(args.report)
-    return 0
+
+
+def _client_raw(
+    archive: Path, runtime: Path, *, setup: bool, force_extract: bool = False
+) -> tuple[dict, str]:
+    cache = runtime / "raw_poe2_gems.json"
+    if not force_extract:
+        for path in (cache, OUT / "poe2_1_0_client_gems_raw.json"):
+            if path.is_file():
+                client, fingerprint = _read_json(path)
+                if client.get("schemaVersion") == 1 and _same_archive(client, archive):
+                    return client, fingerprint
+    return _extract_client(
+        archive, runtime, setup=setup, cache_output=cache if setup else None
+    )
+
+
+def _pob_head(repo: Path) -> str:
+    if detect_game_from_checkout(repo) != "poe2":
+        raise GgpkRuntimeError(f"PoE 2용 PoB 체크아웃이 필요합니다: {repo}")
+    command = ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"]
+    try:
+        revision = subprocess.run(
+            command, check=True, capture_output=True, text=True, timeout=20
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GgpkRuntimeError(f"PoB2 Git 리비전을 읽을 수 없습니다: {repo}") from error
+    if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise GgpkRuntimeError(f"PoB2 커밋 해시를 확인할 수 없습니다: {repo}")
+    return revision
+
+
+def client_only_gems(
+    client: dict, identities: list[PobIdentity], korean: dict[str, str]
+) -> list[dict]:
+    """현재 PoB의 게임 ID에 없는 클라이언트 젬 후보를 감사한다."""
+    if client.get("schemaVersion") != 1 or client.get("game") != "poe2":
+        raise GgpkRuntimeError("PoE 2 젬 추출 형식을 확인할 수 없습니다.")
+    gems = client.get("gems")
+    if not isinstance(gems, list) or not gems:
+        raise GgpkRuntimeError("PoE 2 클라이언트 젬 행을 찾을 수 없습니다.")
+    pob_ids = {row.game_id for row in identities}
+    duplicate_ids = Counter(row.get("gameId") for row in gems)
+    candidates = []
+    for gem in gems:
+        game_id, name, support = (
+            gem.get(key) for key in ("gameId", "name", "isSupport")
+        )
+        if (
+            not isinstance(game_id, str)
+            or not game_id.startswith(("Metadata/Items/Gem/", "Metadata/Items/Gems/"))
+            or duplicate_ids[game_id] != 1
+            or game_id in pob_ids
+            or not isinstance(name, str)
+            or not name.strip()
+            or type(support) is not bool
+            or gem.get("internalMarker")
+            or gem.get("native", {}).get("itemClassId") not in GEM_CLASS[support]
+        ):
+            continue
+        primary = [
+            row for row in gem.get("effects", []) if row.get("role") == "primary"
+        ]
+        if len(primary) != 1 or primary[0].get("internalMarker"):
+            continue
+        candidates.append(
+            {
+                "gameId": game_id,
+                "name": name,
+                "nameKo": korean.get(name),
+                "isSupport": support,
+                "tags": list(gem.get("tags") or []),
+            }
+        )
+    return sorted(candidates, key=lambda row: row["gameId"])
+
+
+def _audit_client(client: dict, digest: str, repo: Path) -> dict:
+    revision = _pob_head(repo)
+    lua = _git_blob(repo, revision, "src/Data/Gems.lua")
+    identities = parse_pob_identities(lua.decode("utf-8"))
+    translation, _ = _read_json(KOREAN_PACK)
+    candidates = client_only_gems(client, identities, translation["gems"])
+    gem_digest = _client_gem_digest(client)
+    return {
+        "clientOnlyGems": candidates,
+        "clientOnlyGemCount": len(candidates),
+        "availabilityVerified": False,
+        "comparisonPobRevision": revision,
+        "clientExtractionSha256": digest,
+        "clientGemContentSha256": gem_digest,
+        "matchesReleaseOverlayInput": gem_digest == CLIENT_GEM_SHA256_1_0,
+        "clientArchive": client.get("archive"),
+    }
+
+
+def _client_gem_digest(client: dict) -> str:
+    payload = json.dumps(
+        client["gems"],
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def check_client_gems(*, game: GameId, archive: Path | None, runtime_dir: Path) -> dict:
+    if game != "poe2":
+        raise GgpkRuntimeError("클라이언트 젬 추출은 현재 PoE 2를 지원합니다.")
+    source = discover_client_archive(game, archive)
+    if not source:
+        raise GgpkRuntimeError("PoE 2 Content.ggpk 또는 Bundles2를 찾을 수 없습니다.")
+    client, digest = _client_raw(source, runtime_dir, setup=False)
+    return _audit_client(client, digest, default_poe2_repo_root())
+
+
+def _summary(result: dict) -> dict:
+    return {
+        key: value
+        for key, value in result["coverage"].items()
+        if key != "fieldObservations"
+    }
+
+
+def _observation_key(entry: dict, change: dict) -> tuple:
+    return (
+        entry["id"],
+        entry.get("gameId"),
+        change["field"],
+        change["kind"],
+        change.get("before"),
+        change.get("after"),
+    )
+
+
+def make_client_overlay(result: dict, *, previous: dict, base_revision: str) -> dict:
+    """기존 이력 계약과 같은 관측값의 한국어 표시를 보존해 새 오버레이를 만든다."""
+    target = result["provenance"]["clientVersion"]
+    basis = result["provenance"]["baseline"]
+    if target != CLIENT_VERSION or previous.get("toVersion") != target:
+        raise GgpkRuntimeError("이 오버레이 경로는 PoE 2 1.0.0 이력에만 사용됩니다.")
+    if result.get("clientGemContentSha256") != CLIENT_GEM_SHA256_1_0:
+        raise GgpkRuntimeError(
+            "1.0.0 기준과 다른 클라이언트 젬 데이터입니다. "
+            "기존 이력은 갱신하지 않았습니다. check --targets gems로 감사할 수 있습니다."
+        )
+    if basis["sourceRevision"] != previous["provenance"]["baselineRevision"]:
+        raise GgpkRuntimeError("오버레이의 0.5 비교 기준 리비전이 다릅니다.")
+    if not re.fullmatch(r"[0-9a-f]{40}", base_revision):
+        raise GgpkRuntimeError(
+            "오버레이 적용 기준의 PoB 커밋 해시가 올바르지 않습니다."
+        )
+    policy = previous.get("overlayPolicy")
+    if policy is None:
+        policy = {
+            "basePobRevision": base_revision,
+            "basePobVersion": "0.24.0",
+            "targetGameVersion": CLIENT_VERSION,
+            "retiresAtPobVersion": "0.25.0",
+        }
+    prior = {
+        _observation_key(entry, change): change
+        for entry in previous["entries"]
+        for change in entry["changes"]
+    }
+    entries = []
+    for entry in result["entries"]:
+        changes = []
+        for change in entry["changes"]:
+            old = prior.get(_observation_key(entry, change))
+            if old and "ko" in old:
+                change = {**change, "ko": old["ko"]}
+            elif change["field"].startswith("altQuality."):
+                change = {**change, "ko": _alt_quality_display(change)}
+            changes.append(change)
+        entries.append({**entry, "changes": changes})
+
+    counts = Counter(row["direction"] for row in entries)
+    return {
+        **previous,
+        "overlayPolicy": policy,
+        "provenance": {
+            **previous["provenance"],
+            "clientExtractionSha256": result["provenance"]["clientExtractionSha256"],
+            "clientGemContentSha256": result["clientGemContentSha256"],
+            "altQuality": result["coverage"]["altQuality"],
+        },
+        "entries": entries,
+        "counts": {
+            key: counts[key] for key in ("buff", "nerf", "adjusted", "added", "removed")
+        },
+    }
+
+
+def resolve_gem_baseline(baseline: Path | None = None) -> Path:
+    if baseline is None:
+        configured = os.environ.get("POB_GEM_BASELINE_DIR")
+        baseline = Path(configured).expanduser() if configured else BASELINE_DIR
+    if not all(
+        (baseline / name).is_file()
+        for name in ("manifest.json", "index.json.gz", "gems.json.gz")
+    ):
+        raise GgpkRuntimeError(
+            "검증된 0.5 PoB 젬 번들이 필요합니다. "
+            f"POB_GEM_BASELINE_DIR로 poe2 번들 디렉터리를 지정하세요: {baseline}"
+        )
+    return baseline
+
+
+def sync_client_gems(
+    *,
+    game: GameId,
+    archive: Path,
+    runtime_dir: Path,
+    force_extract: bool,
+    baseline: Path | None = None,
+    output_dir: Path = OUT,
+    overlay_path: Path = OVERLAY_PATH,
+) -> dict:
+    if game != "poe2":
+        raise GgpkRuntimeError("클라이언트 젬 추출은 현재 PoE 2를 지원합니다.")
+    source = discover_client_archive(game, archive)
+    if not source:
+        raise GgpkRuntimeError(
+            f"PoE 2 클라이언트 아카이브를 찾을 수 없습니다: {archive}"
+        )
+    repo = default_poe2_repo_root()
+    baseline = resolve_gem_baseline(baseline)
+    previous, _ = _read_json(overlay_path)
+    client, digest = _client_raw(
+        source, runtime_dir, setup=True, force_extract=force_extract
+    )
+    audit = _audit_client(client, digest, repo)
+    evidence = OUT / "poe2_1_0_gem_patch_evidence.json"
+    result = compare_client_export(
+        client,
+        digest,
+        baseline=baseline,
+        pob_repo=repo,
+        client_version=CLIENT_VERSION,
+        patch_evidence=evidence if evidence.is_file() else None,
+    )
+    result.update(audit)
+    overlay = make_client_overlay(
+        result, previous=previous, base_revision=audit["comparisonPobRevision"]
+    )
+    output = output_dir / "poe2_1_0_client_gems.json"
+    report = output_dir / "poe2_1_0_client_gems_report.md"
+    write_json(output, result, indent=2, newline=True)
+    _write_atomic(report, _report(result))
+    write_json(overlay_path, overlay, newline=True)
+    return {
+        **audit,
+        **_summary(result),
+        "overlayPath": str(overlay_path),
+        "outputPath": str(output),
+        "reportPath": str(report),
+        "overlayPolicy": overlay["overlayPolicy"],
+    }
 
 
 if __name__ == "__main__":

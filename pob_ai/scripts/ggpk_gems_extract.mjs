@@ -1,12 +1,14 @@
-// Read-only PoE 2 gem extraction from a standalone GGPK or Steam Bundles2.
-// Table relationships and units are kept alongside any PoB-comparable fields.
+// Content.ggpk 또는 Steam Bundles2에서 PoE 2 젬 데이터를 읽는다.
+// PoB 비교용 수치와 함께 원본 테이블 관계 및 단위를 남긴다.
 import * as fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
+import {
+  buildHeaders, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, parseCsdBlocks,
+  readDatTable, SchemaMismatchError,
+} from './ggpk/lib.mjs';
 
 const OPTIONS = {
   archive: { type: 'string' },
@@ -50,153 +52,14 @@ const TABLES = {
   ItemExperiencePerLevel: ['ItemExperienceType', 'ItemCurrentLevel', 'Level'],
 };
 
-// Observed trailing fields in the target client with dat-schema v7. An unexpected
-// row width can mean a changed offset rather than a new trailing field.
+// dat-schema v7과 대상 클라이언트에서 검증한 후행 필드 폭 조합이다.
+// 다른 행 폭은 기존 컬럼의 오프셋 변경일 수 있다.
 const OBSERVED_LAYOUTS = {
   ActiveSkills: [338, 348],
   BaseItemTypes: [360, 365],
   GrantedEffectsPerLevel: [116, 120],
   GrantedEffectStatSets: [101, 125],
 };
-
-async function readExact(file, position, length) {
-  const bytes = Buffer.allocUnsafe(length);
-  for (let offset = 0; offset < length;) {
-    const { bytesRead } = await file.read(bytes, offset, length - offset, position + offset);
-    if (!bytesRead) throw new Error('Truncated GGPK record at byte ' + (position + offset));
-    offset += bytesRead;
-  }
-  return bytes;
-}
-
-class GgpkBundles {
-  constructor(file, size) {
-    this.file = file;
-    this.size = size;
-    this.entries = new Map();
-  }
-
-  async read(position, length) {
-    if (!Number.isSafeInteger(position) || !Number.isSafeInteger(length)
-        || position < 0 || length < 0 || position + length > this.size) {
-      throw new Error('GGPK record is outside the archive');
-    }
-    return readExact(this.file, position, length);
-  }
-
-  async header(position) {
-    const bytes = await this.read(position, 8);
-    const length = bytes.readUInt32LE(0);
-    if (length < 8 || position + length > this.size) throw new Error('Invalid GGPK record length');
-    return { length, tag: bytes.toString('ascii', 4, 8) };
-  }
-
-  async directory(position) {
-    const { length, tag } = await this.header(position);
-    if (tag !== 'PDIR') throw new Error('Expected GGPK directory at byte ' + position);
-    const body = await this.read(position + 8, length - 8);
-    const count = body.readUInt32LE(4);
-    const start = 40 + body.readUInt32LE(0) * 2;
-    if (start + count * 12 !== body.length) throw new Error('Invalid GGPK directory size');
-
-    const result = [];
-    for (let i = 0; i < count; i++) {
-      const child = Number(body.readBigUInt64LE(start + 12 * i + 4));
-      const record = await this.header(child);
-      if (record.tag !== 'PDIR' && record.tag !== 'FILE') {
-        throw new Error('Invalid child record type ' + record.tag);
-      }
-      const nameLength = (await this.read(child + 8, 4)).readUInt32LE(0) * 2;
-      const nameOffset = record.tag === 'PDIR' ? 48 : 44;
-      if (nameOffset + nameLength > record.length) throw new Error('Invalid GGPK child name length');
-      const name = (await this.read(child + nameOffset, nameLength)).toString('utf16le').replace(/\0+$/, '');
-      const dataOffset = child + nameOffset + nameLength;
-      result.push({ name, tag: record.tag, child, dataOffset, dataLength: record.length - nameOffset - nameLength });
-    }
-    return result;
-  }
-
-  async index() {
-    const meta = await this.read(0, 12);
-    const length = meta.readUInt32LE(0);
-    if (meta.toString('ascii', 4, 8) !== 'GGPK' || length < 20 || (length - 12) % 8) {
-      throw new Error('Expected GGPK archive header');
-    }
-    const offsets = await this.read(12, length - 12);
-    let bundleDir;
-    for (let i = 0; i < offsets.length; i += 8) {
-      const root = Number(offsets.readBigUInt64LE(i));
-      if ((await this.header(root)).tag !== 'PDIR') continue;
-      bundleDir = (await this.directory(root)).find(e => e.tag === 'PDIR' && e.name === 'Bundles2');
-      if (bundleDir) break;
-    }
-    if (!bundleDir) throw new Error('Bundles2 is absent from the GGPK root');
-
-    const stack = [{ position: bundleDir.child, prefix: '' }];
-    const visited = new Set();
-    while (stack.length) {
-      const { position, prefix } = stack.pop();
-      if (visited.has(position)) throw new Error('GGPK directory records are linked more than once');
-      visited.add(position);
-      for (const entry of await this.directory(position)) {
-        const relative = prefix + entry.name;
-        if (entry.tag === 'PDIR') stack.push({ position: entry.child, prefix: relative + '/' });
-        else this.entries.set(relative.toLowerCase(), entry);
-      }
-    }
-  }
-
-  async fetchFile(name) {
-    const entry = this.entries.get(name.toLowerCase());
-    if (!entry) throw new Error('Bundle missing from GGPK: ' + name);
-    return this.read(entry.dataOffset, entry.dataLength);
-  }
-}
-
-function datHeader(column, offset) {
-  const integers = /^(?:[ui](?:8|16|32|64)|enumrow)$/.test(column.type);
-  const decimals = column.type === 'f32' || column.type === 'f64';
-  return {
-    name: column.name ?? '',
-    offset,
-    type: {
-      array: column.array,
-      interval: column.interval,
-      integer: integers ? {
-        unsigned: column.type.startsWith('u'),
-        size: column.type === 'enumrow' ? 4 : Number(column.type.slice(1)) / 8,
-      } : undefined,
-      decimal: decimals ? { size: Number(column.type.slice(1)) / 8 } : undefined,
-      string: column.type === 'string' ? {} : undefined,
-      boolean: column.type === 'bool' ? {} : undefined,
-      key: column.type === 'row' || column.type === 'foreignrow'
-        ? { foreign: column.type === 'foreignrow' } : undefined,
-    },
-  };
-}
-
-function rowHeaders(name, dat, definition, wanted, getHeaderLength) {
-  const select = new Set(wanted);
-  const headers = new Map();
-  let offset = 0;
-  for (const column of definition.columns) {
-    const header = datHeader(column, offset);
-    const size = getHeaderLength(header, dat);
-    if (!Number.isSafeInteger(size) || size <= 0) throw new Error('Invalid schema field in ' + name);
-    if (select.has(header.name)) {
-      if (headers.has(header.name)) throw new Error(name + ' has conflicting definitions for ' + header.name);
-      headers.set(header.name, header);
-    }
-    offset += size;
-  }
-  const missing = wanted.filter(column => !headers.has(column));
-  if (missing.length) throw new Error(name + ' schema is missing ' + missing.join(', '));
-  const observed = OBSERVED_LAYOUTS[name];
-  if (dat.rowLength !== offset && !(observed?.[0] === offset && observed[1] === dat.rowLength)) {
-    throw new Error(name + ' row width ' + dat.rowLength + ' does not match schema width ' + offset);
-  }
-  return { headers, schemaLength: offset };
-}
 
 async function readTables(loader, schema, schemaModule, datModule) {
   if (schema.version !== schemaModule.SCHEMA_VERSION) {
@@ -207,25 +70,32 @@ async function readTables(loader, schema, schemaModule, datModule) {
   for (const [name, wanted] of Object.entries(TABLES)) {
     const definitions = schema.tables.filter(table => table.name === name && (table.validFor & schemaModule.ValidFor.PoE2));
     if (definitions.length !== 1) throw new Error('Expected one PoE 2 schema for ' + name);
-    let filePath;
-    let contents;
-    for (const directory of ['Data/Balance', 'Data']) {
-      filePath = directory + '/' + name + '.datc64';
-      contents = await loader.tryGetFileContents(filePath);
-      if (contents) break;
-    }
-    if (!contents) throw new Error('Required client table is absent: ' + name);
-    const dat = datModule.readDatFile('.datc64', contents);
+    const table = await readDatTable(loader, datModule, 'poe2', name);
+    if (!table) throw new Error('Required client table is absent: ' + name);
+    const { file: filePath, dat } = table;
     if (!dat.rowCount) throw new Error('Required client table is empty: ' + name);
-    const { headers, schemaLength } = rowHeaders(name, dat, definitions[0], wanted, datModule.getHeaderLength);
+    let layout;
+    try {
+      layout = buildHeaders(name, dat, definitions[0], wanted, {
+        getHeaderLength: datModule.getHeaderLength,
+        strictColumns: true,
+        observedLayout: OBSERVED_LAYOUTS[name],
+      });
+    } catch (error) {
+      if (error instanceof SchemaMismatchError) {
+        throw new Error(name + ' row width ' + error.actual + ' does not match schema width ' + error.expected);
+      }
+      throw error;
+    }
+    const { headers, schemaLength } = layout;
     const rows = Array.from({ length: dat.rowCount }, () => ({}));
     for (const [column, header] of headers) {
       const values = datModule.readColumn(header, dat);
       for (let i = 0; i < rows.length; i++) rows[i][column] = values[i];
     }
     if (name === 'GrantedEffectsPerLevel' && schemaLength === 116 && dat.rowLength === 120) {
-      // The 1.0 suffix matches the patch-note Added Attack Time in ms for
-      // Sunder (700), Boneshatter (450), and Armour Breaker (150).
+      // 1.0에서 추가된 밀리초 값은 패치 노트의 추가 공격 시간과 일치한다.
+      // 지면 분쇄 700, 뼈 박살 450, 방어구 파괴자 150을 대조했다.
       for (let i = 0; i < rows.length; i++) {
         rows[i].AddedAttackTime = dat.readerFixed.getInt32(i * dat.rowLength + schemaLength, true);
       }
@@ -518,47 +388,38 @@ function makeModel(tables) {
 }
 
 
-// Only read localized description variants for native stats in the requested history.
+// 요청한 이력에 있는 클라이언트 스탯의 한국어 설명만 남긴다.
 const DESCRIPTION_ROOT = 'Data/StatDescriptions/';
 const SHARED_DESCRIPTIONS = [
   'gem_stat_descriptions.csd', 'skill_stat_descriptions.csd',
   'active_skill_gem_stat_descriptions.csd', 'stat_descriptions.csd',
 ].map(file => DESCRIPTION_ROOT + file);
-const DESCRIPTION_BLOCK = /^\s*(?:description|no_description|include\b)/;
-const KOREAN_ROW = /^\s*(\S+)\s+"((?:[^"\\]|\\.)*)"\s*(.*)$/;
-
-function decodeDescription(bytes) {
-  const data = Buffer.from(bytes);
-  const wide = (data[0] === 0xff && data[1] === 0xfe) ||
-    (data.length > 2 && data[1] === 0);
-  return data.toString(wide ? 'utf16le' : 'utf8').replace(/^\ufeff/, '');
-}
-
-function readKoreanVariants(source, statIds) {
-  const lines = source.split(/\r?\n/);
+function readKoreanVariants(raw, statIds, qualityIds) {
   const descriptions = new Map();
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim() !== 'description') continue;
-    let cursor = i + 1;
-    while (cursor < lines.length && !lines[cursor].trim()) cursor++;
-    const header = lines[cursor]?.trim().split(/\s+/);
-    if (header?.length !== 2 || header[0] !== '1' || !statIds.has(header[1])) continue;
-    while (++cursor < lines.length && !DESCRIPTION_BLOCK.test(lines[cursor])) {
-      if (!/^\s*lang\s+"Korean"\s*$/i.test(lines[cursor])) continue;
-      do { cursor++; } while (cursor < lines.length && !lines[cursor].trim());
-      const count = Number(lines[cursor]?.trim());
-      if (!Number.isInteger(count) || count < 1 || cursor + count >= lines.length) break;
-      const variants = descriptions.get(header[1]) ?? [];
-      for (let j = 0; j < count; j++) {
-        const row = KOREAN_ROW.exec(lines[++cursor]);
-        if (row) variants.push({
-          condition: row[1], text: row[2].replace(/\\n/g, '\n').replace(/\\"/g, '"'),
-          suffix: row[3].trim(),
-        });
+  for (const block of parseCsdBlocks(raw)) {
+    const [id] = block.statIds;
+    if (block.statCount !== 1 || block.statIds.length !== 1 || !statIds.has(id)) continue;
+    const korean = [...block.translations].find(([lang]) => lang.toLowerCase() === 'korean');
+    if (!korean) continue;
+    const variants = descriptions.get(id) ?? [];
+    for (const row of korean[1]) {
+      if (row.multiline) continue;
+      const marker = /\bgem_quality\b/;
+      if (qualityIds.has(id) && (marker.test(row.prefix) || marker.test(row.suffix))) {
+        const condition = row.prefix.replace(marker, '').trim();
+        if (/^\S+$/.test(condition)) {
+          variants.push({
+            condition,
+            text: row.text,
+            suffix: row.suffix.replace(marker, '').trim(),
+            quality: true,
+          });
+        }
+      } else if (/^\S+$/.test(row.prefix)) {
+        variants.push({ condition: row.prefix, text: row.text, suffix: row.suffix });
       }
-      descriptions.set(header[1], variants);
-      break;
     }
+    descriptions.set(id, variants);
   }
   return descriptions;
 }
@@ -567,27 +428,34 @@ function nativeStatIds(history) {
   if (history?.game !== 'poe2' || !Array.isArray(history?.entries)) {
     throw new Error('Expected PoE 2 gem history entries');
   }
-  return new Map(history.entries.map(entry => [
-    entry.gameId, [...new Set(entry.changes.flatMap(change => {
-      const match = /^native\.primary\.stat\.(.+)$/.exec(change.field);
-      return match ? [match[1]] : [];
-    }))],
-  ]));
+  const gems = new Map();
+  const quality = new Set();
+  for (const entry of history.entries) {
+    const selected = new Set();
+    for (const change of entry.changes) {
+      const match = /^(native\.primary\.stat|altQuality)\.(.+)$/.exec(change.field);
+      if (!match) continue;
+      selected.add(match[2]);
+      if (match[1] === 'altQuality') quality.add(match[2]);
+    }
+    gems.set(entry.gameId, selected);
+  }
+  return { gems, quality };
 }
 
 async function historyDescriptions(loader, descriptions, gems, requests) {
   const byId = new Map(gems.map(gem => [gem.gameId, gem]));
-  const selected = new Set([...requests.values()].flat());
+  const selected = new Set([...requests.gems.values()].flatMap(ids => [...ids]));
   const found = new Map();
   for (const sourcePath of new Set([...descriptions, ...SHARED_DESCRIPTIONS])) {
     const bytes = await loader.tryGetFileContents(sourcePath);
     if (!bytes?.length) continue;
-    const variants = readKoreanVariants(decodeDescription(bytes), selected);
+    const variants = readKoreanVariants(bytes, selected, requests.quality);
     if (variants.size) found.set(sourcePath, variants);
   }
 
   const localized = {};
-  for (const [gameId, requested] of requests) {
+  for (const [gameId, requested] of requests.gems) {
     const gem = byId.get(gameId);
     const paths = gem?.effects
       .filter(effect => effect.role === 'primary')
@@ -616,7 +484,7 @@ async function historyDescriptions(loader, descriptions, gems, requests) {
 async function run() {
   const { values } = parseArgs({ options: OPTIONS });
   if (values.help) {
-    process.stdout.write('Usage: node ggpk_gems_extract.mjs --archive <Content.ggpk|Bundles2> --schema <schema.min.json> --runtime-dir <dir> --out <json> [--history-diff <json.gz>]\n');
+    process.stdout.write('Usage: node ggpk_gems_extract.mjs --archive <Content.ggpk|Bundles2|Bundles2/_.index.bin> --schema <schema.min.json> --runtime-dir <dir> --out <json> [--history-diff <json.gz>]\n');
     return;
   }
   for (const option of ['archive', 'schema', 'runtime-dir', 'out']) {
@@ -636,28 +504,17 @@ async function run() {
   if ([outputPath, existingOutput].some(filename => inputs.has(filename))) {
     throw new Error('Output would replace an input file');
   }
-  const req = createRequire(path.resolve(values['runtime-dir'], 'package.json'));
-  const load = name => import(pathToFileURL(req.resolve(name)).href);
-  const [bundles, dat, schemaModule, schemaText] = await Promise.all([
-    load('pathofexile-dat/bundles.js'), load('pathofexile-dat/dat.js'), load('pathofexile-dat-schema'),
-    fs.readFile(schemaPath, 'utf8'),
-  ]);
-  const schema = JSON.parse(schemaText);
+  const { bundles, dat, schemaModule, schema } = await loadDatRuntime(values['runtime-dir'], schemaPath);
   const historyBytes = historyPath ? await fs.readFile(historyPath) : null;
   const requests = historyBytes
     ? nativeStatIds(JSON.parse(historyInput.endsWith('.gz') ? gunzipSync(historyBytes) : historyBytes))
     : null;
-  let ggpkFile;
+  const isBundles2 = archiveStat.isDirectory() || path.basename(archivePath).toLowerCase() === '_.index.bin';
+  const source = isBundles2
+    ? await DiskBundleLoader.open(archivePath)
+    : await GgpkBundleLoader.open(archivePath);
   let snapshot;
   try {
-    let source;
-    if (archiveStat.isDirectory()) {
-      source = { fetchFile: name => fs.readFile(path.join(archivePath, ...name.split('/'))) };
-    } else {
-      ggpkFile = await fs.open(archivePath, 'r');
-      source = new GgpkBundles(ggpkFile, archiveStat.size);
-      await source.index();
-    }
     const loader = await bundles.FileLoader.create(source);
     const { tables, metadata } = await readTables(loader, schema, schemaModule, dat);
     const data = makeModel(tables);
@@ -674,8 +531,8 @@ async function run() {
       : null;
     snapshot = {
       schemaVersion: 1, game: 'poe2',
-      archive: { format: archiveStat.isDirectory() ? 'bundles2' : 'ggpk',
-        size: archiveStat.isDirectory() ? null : archiveStat.size, lastModifiedUtc: archiveStat.mtime.toISOString() },
+      archive: { format: isBundles2 ? 'bundles2' : 'ggpk',
+        size: isBundles2 ? null : archiveStat.size, lastModifiedUtc: archiveStat.mtime.toISOString() },
       datSchemaVersion: schema.version,
       coverage: { catalogue: 'SkillGems', obtainableInventoryVerified: false },
       fieldSources: {
@@ -699,7 +556,7 @@ async function run() {
       ...(localizedHistoryStats ? { localizedHistoryStats } : {}),
     };
   } finally {
-    if (ggpkFile) await ggpkFile.close();
+    await source.close();
   }
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
   const temporary = outputPath + '.' + randomUUID() + '.tmp';

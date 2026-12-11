@@ -29,10 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from typing import Any, Literal
-import urllib.error
-import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -45,6 +42,21 @@ from pob_ai.engine import (  # noqa: E402
     default_repo_root,
 )
 from pob_ai.games import GameId  # noqa: E402
+from pob_ai.scripts.ggpk_runtime import (  # noqa: E402
+    DEFAULT_RUNTIME_DIR,
+    EXTRACTOR_PACKAGE_MANIFEST as EXTRACTOR_PACKAGE_MANIFEST,
+    GgpkRuntimeError as ClientI18nError,
+    SCHEMA_URL as SCHEMA_URL,
+    atomic_write as _atomic_write_bytes,
+    discover_client_archive,
+    discover_client_inputs as discover_local_inputs,
+    ensure_extractor_runtime as _ensure_extractor_runtime,
+    ensure_schema_file,
+    json_bytes as _json_compact_bytes,
+    read_json,
+    resolve_client_root as _resolve_client_root,
+    write_json,
+)
 from pob_ai.web.config_i18n import config_translations  # noqa: E402
 from pob_ai.web.i18n_bundle import (  # noqa: E402
     DEFAULT_BUNDLE_DIR,
@@ -56,19 +68,13 @@ from pob_ai.web.localization import LocalizationCatalog  # noqa: E402
 from pob_ai.web.localization_io import DEFAULT_I18N_CACHE  # noqa: E402
 from pob_ai.web.localization_local import (  # noqa: E402
     _MAX_EXPORT_BYTES,
-    LocalInputs,
+    LocalInputs as LocalInputs,
     _dictionary_data,
-    discover_local_inputs,
 )
 from pob_ai.web.localization_sources import _indexed_stat_pair  # noqa: E402
 from pob_ai.web.localization_templates import valid_stat_template  # noqa: E402
 
-SCHEMA_URL = "https://github.com/poe-tool-dev/dat-schema/releases/download/latest/schema.min.json"
-DEFAULT_RUNTIME_DIR = REPO_ROOT / "pob_ai" / "out" / "ggpk-extractor"
 EXTRACTOR_SCRIPT = Path(__file__).resolve().with_name("ggpk_extract.mjs")
-EXTRACTOR_PACKAGE_MANIFEST = (
-    Path(__file__).resolve().with_name("ggpk_extractor.package.json")
-)
 DEFAULT_FLAVOUR_BUNDLE = (
     REPO_ROOT / "pob_ai" / "web" / "data" / "unique_flavour.json.gz"
 )
@@ -114,31 +120,9 @@ _SUFFIX_KO = {
 }
 
 
-class ClientI18nError(RuntimeError):
-    """클라이언트 패치 한국어 동기화 중 Fail-Loud 중단을 알리는 예외."""
-
-
 def _log(message: str) -> None:
     """--json 표준 출력 오염을 막기 위해 진행 로그는 항상 stderr로 출력한다."""
     print(message, file=sys.stderr, flush=True)
-
-
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    """임시 파일에 먼저 기록한 뒤 원자적으로 교체한다."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-
-
-def _json_compact_bytes(payload: Any) -> bytes:
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
-    )
 
 
 def _expand_games(choice: str) -> list[GameId]:
@@ -147,17 +131,6 @@ def _expand_games(choice: str) -> list[GameId]:
     if choice in ("poe1", "poe2"):
         return [choice]  # type: ignore[list-item]
     raise ClientI18nError(f"지원하지 않는 게임 옵션입니다: {choice!r}")
-
-
-def _resolve_client_root(local_inputs: LocalInputs) -> Path | None:
-    if local_inputs.archive is not None:
-        if local_inputs.archive.name.casefold() == "_.index.bin":
-            return local_inputs.archive.parent.parent
-        return local_inputs.archive.parent
-    if local_inputs.export is not None:
-        parent = local_inputs.export.parent
-        return parent.parent if parent.name == "pob-ai-i18n" else parent
-    return None
 
 
 def _lua_repo_root(game: GameId) -> Path:
@@ -174,127 +147,10 @@ def ensure_extractor_runtime(
     *,
     reinstall: bool = False,
 ) -> Path:
-    """격리된 런타임 디렉터리에 GGPK 추출용 Node 패키지(pathofexile-dat)를 준비한다."""
-    if not EXTRACTOR_PACKAGE_MANIFEST.is_file():
-        raise ClientI18nError(
-            f"추출기 패키지 매니페스트가 없습니다: {EXTRACTOR_PACKAGE_MANIFEST}"
-        )
+    """i18n 추출기의 스크립트와 공유 Node 런타임을 준비한다."""
     if not EXTRACTOR_SCRIPT.is_file():
         raise ClientI18nError(f"GGPK 추출 스크립트가 없습니다: {EXTRACTOR_SCRIPT}")
-
-    manifest_bytes = EXTRACTOR_PACKAGE_MANIFEST.read_bytes()
-    manifest_sha = sha256(manifest_bytes).hexdigest()
-    stamp_path = runtime_dir / ".manifest.sha256"
-    dat_pkg = runtime_dir / "node_modules" / "pathofexile-dat" / "package.json"
-    schema_pkg = (
-        runtime_dir / "node_modules" / "pathofexile-dat-schema" / "package.json"
-    )
-
-    needs_install = (
-        reinstall
-        or not dat_pkg.is_file()
-        or not schema_pkg.is_file()
-        or not stamp_path.is_file()
-        or stamp_path.read_text(encoding="utf-8").strip() != manifest_sha
-    )
-    if not needs_install:
-        return runtime_dir
-
-    npm_cmd = "npm.cmd" if os.name == "nt" else "npm"
-    if shutil.which(npm_cmd) is None:
-        raise ClientI18nError(
-            f"Node 패키지 설치를 위한 '{npm_cmd}' 실행 파일을 찾을 수 없습니다."
-        )
-
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_bytes(runtime_dir / "package.json", manifest_bytes)
-    _log(f"[런타임] {runtime_dir}에 GGPK 추출기 패키지 설치 중...")
-    proc = subprocess.run(
-        [npm_cmd, "install", "--no-audit", "--no-fund"],
-        cwd=str(runtime_dir),
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise ClientI18nError(
-            f"GGPK 추출기 npm install 실패 (exit={proc.returncode}):\n{detail}"
-        )
-    if not dat_pkg.is_file() or not schema_pkg.is_file():
-        raise ClientI18nError(
-            f"npm install 완료 후에도 pathofexile-dat 패키지를 찾지 못했습니다: {runtime_dir}"
-        )
-    _atomic_write_bytes(stamp_path, (manifest_sha + "\n").encode("utf-8"))
-    return runtime_dir
-
-
-def ensure_schema_file(
-    runtime_dir: Path = DEFAULT_RUNTIME_DIR,
-    *,
-    refresh: bool = False,
-    schema_override: Path | None = None,
-    max_age_hours: float = 24.0,
-) -> tuple[Path, bool]:
-    """dat-schema(schema.min.json)를 확보하고, (경로, 이번_호출에서_새로_받았는지)를 반환한다."""
-    if schema_override is not None:
-        resolved = schema_override.expanduser().resolve()
-        if not resolved.is_file():
-            raise ClientI18nError(f"지정한 스키마 파일이 없습니다: {resolved}")
-        try:
-            parsed = json.loads(resolved.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ClientI18nError(
-                f"지정한 스키마 파일을 읽을 수 없습니다: {resolved}"
-            ) from exc
-        if not isinstance(parsed, dict) or "tables" not in parsed:
-            raise ClientI18nError(
-                f"유효하지 않은 schema.min.json 형식입니다: {resolved}"
-            )
-        return resolved, False
-
-    schema_path = runtime_dir / "schema.min.json"
-    is_fresh = False
-    if schema_path.is_file() and not refresh:
-        age_hours = (time.time() - schema_path.stat().st_mtime) / 3600.0
-        if age_hours <= max_age_hours:
-            is_fresh = True
-    if is_fresh:
-        return schema_path, False
-
-    _log("[스키마] poe-tool-dev/dat-schema 최신 schema.min.json 다운로드 중...")
-    req = urllib.request.Request(
-        SCHEMA_URL,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": "pob-ai-sync-client-i18n/1.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw_bytes = resp.read()
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-    ) as exc:
-        if schema_path.is_file() and not refresh:
-            _log(
-                f"[경고] 최신 스키마 다운로드 실패({exc}); 기존 캐시({schema_path})를 사용합니다."
-            )
-            return schema_path, False
-        raise ClientI18nError(
-            f"dat-schema(schema.min.json) 다운로드 또는 검증에 실패했습니다: {exc}"
-        ) from exc
-
-    if not isinstance(parsed, dict) or "tables" not in parsed:
-        raise ClientI18nError("다운로드한 schema.min.json에 'tables' 키가 없습니다.")
-    _atomic_write_bytes(schema_path, raw_bytes)
-    return schema_path, True
+    return _ensure_extractor_runtime(runtime_dir, reinstall=reinstall)
 
 
 def run_ggpk_extract(
@@ -312,8 +168,8 @@ def run_ggpk_extract(
         raise ClientI18nError(
             "'node' 실행 파일을 찾을 수 없습니다. Node.js(>=20)가 설치되어 있어야 합니다."
         )
-    if not archive.exists():
-        raise ClientI18nError(f"{game} 클라이언트 아카이브가 없습니다: {archive}")
+    resolved_archive = discover_client_archive(game, archive)
+    assert resolved_archive is not None
 
     ensure_extractor_runtime(runtime_dir)
     schema_path, downloaded_now = ensure_schema_file(
@@ -328,7 +184,7 @@ def run_ggpk_extract(
             "--game",
             game,
             "--archive",
-            str(archive),
+            str(resolved_archive),
             "--schema",
             str(schema_path),
             "--runtime-dir",
@@ -338,7 +194,7 @@ def run_ggpk_extract(
         ]
         if allow_trailing:
             cmd.append("--allow-trailing-columns")
-        _log(f"[추출] {game} 클라이언트 데이터 추출 중 ({archive})...")
+        _log(f"[추출] {game} 클라이언트 데이터 추출 중 ({resolved_archive})...")
         proc = subprocess.run(
             cmd,
             cwd=str(REPO_ROOT),
@@ -773,13 +629,7 @@ def update_unique_flavour_bundle(
             f"unique_flavour.json.gz 갱신 중 상대 게임({other_game}) 데이터 변형이 감지되었습니다."
         )
 
-    out_bytes = gzip.compress(
-        json.dumps(
-            bundle, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-        ).encode("utf-8"),
-        mtime=0,
-    )
-    _atomic_write_bytes(bundle_path, out_bytes)
+    bundle_bytes = write_json(bundle_path, bundle, sort_keys=True, compressed=True)
     _load_flavour_bundle.cache_clear()
 
     after_ko = sum(
@@ -792,7 +642,7 @@ def update_unique_flavour_bundle(
     ]
     return {
         "game": game,
-        "bundleBytes": len(out_bytes),
+        "bundleBytes": bundle_bytes,
         "beforeTotal": before_total,
         "beforeWithKo": before_ko,
         "afterTotal": len(bundle[game]),
@@ -1081,12 +931,7 @@ def audit_and_prune_mt_cache(
 
     removed_count = 0
     if mode == "prune" and len(kept) != before_count:
-        _atomic_write_bytes(
-            mt_path,
-            (json.dumps(kept, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
-                "utf-8"
-            ),
-        )
+        write_json(mt_path, kept, newline=True)
         removed_count = before_count - len(kept)
 
     return {
@@ -1411,7 +1256,7 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
                 schema_override=schema_override,
                 strict_schema=args.strict_schema,
             )
-            raw_payload = json.loads(raw_out.read_text(encoding="utf-8"))
+            raw_payload = read_json(raw_out)
             ko_payload, kw_payload = compile_raw_extraction(raw_payload, game)
             written = write_local_exports(client_root, game, ko_payload, kw_payload)
             extract_results[game] = {
@@ -1425,7 +1270,7 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
         if args.skip_flavour:
             flavour_results[game] = {"skipped": True, "reason": "--skip-flavour"}
         elif raw_out.is_file():
-            raw_payload = json.loads(raw_out.read_text(encoding="utf-8"))
+            raw_payload = read_json(raw_out)
             _log(f"[플레이버] {game} 고유 아이템 플레이버 텍스트 매칭 및 보강 중...")
             flavour_results[game] = update_unique_flavour_bundle(
                 flavour_path,

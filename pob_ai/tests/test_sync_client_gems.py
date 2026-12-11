@@ -17,6 +17,111 @@ _BASELINE = {
 }
 
 
+def test_alt_quality_uses_pob_export_units_and_requires_the_same_stat_set_scope() -> (
+    None
+):
+    source = """skills["ColdPlayer"] = {
+\taltQualityStats = {
+\t\t{ "chance_to_not_consume_infusion_%", 2, { 0 } },
+\t\t{ "second", 0.5, { 1 } },
+\t},
+}
+"""
+    quality = gems.parse_pob_alt_quality(source)
+    client = _client_gem("Cold", "Cold", {1: {}})
+    effect = client["effects"][0]
+    effect["qualityStats"] = [
+        {
+            "altStats": [
+                {"statId": "chance_to_not_consume_infusion_%", "valuePermille": 1000},
+                {"statId": "second", "valuePermille": 250},
+            ],
+            "altApplyToStatSets": [0],
+        }
+    ]
+    result = gems.compare_gems(
+        {"game": "poe2", "schemaVersion": 1, "gems": [client]},
+        {"cold": _baseline_gem("Cold", {1: {}})},
+        [gems.PobIdentity("Cold", False, client["gameId"], "ColdPlayer")],
+        _BASELINE,
+        pob_alt_quality=quality,
+    )
+    assert result["coverage"]["altQuality"] == {
+        "comparedStats": 1,
+        "scopeMismatchStats": 1,
+        "changedStats": 1,
+        "changedGems": 1,
+    }
+    change = result["entries"][0]["changes"][0]
+    assert (change["field"], change["before"], change["after"]) == (
+        "altQuality.chance_to_not_consume_infusion_%",
+        2,
+        1,
+    )
+    assert change["atQuality20"] == {"before": 40, "after": 20}
+    assert change["statSetIndices"] == [0]
+
+
+def test_client_only_audit_excludes_known_ids_and_internal_or_ambiguous_rows() -> None:
+    def row(native_id: str, name: str) -> dict:
+        data = _client_gem(native_id, name, {1: {}})
+        data["native"] = {"itemClassId": "Active Skill Gem"}
+        data["tags"] = ["Attack"]
+        return data
+
+    old = row("Old", "Old renamed")
+    new = row("New", "New")
+    internal = row("Internal", "Internal")
+    internal["internalMarker"] = True
+    duplicate = row("Duplicate", "Duplicate")
+    candidates = gems.client_only_gems(
+        {
+            "schemaVersion": 1,
+            "game": "poe2",
+            "gems": [old, new, internal, duplicate, duplicate],
+        },
+        [gems.PobIdentity("Old", False, old["gameId"], "OldPlayer")],
+        {"New": "새 젬"},
+    )
+    assert candidates == [
+        {
+            "gameId": new["gameId"],
+            "name": "New",
+            "nameKo": "새 젬",
+            "isSupport": False,
+            "tags": ["Attack"],
+        }
+    ]
+
+
+def test_overlay_rejects_unknown_client_and_preserves_comparison_provenance() -> None:
+    revision = "b" * 40
+    previous = {
+        "toVersion": "1.0.0",
+        "provenance": {"baselineRevision": _BASELINE["sourceRevision"]},
+        "entries": [],
+    }
+    result = {
+        "provenance": {
+            "clientVersion": "1.0.0",
+            "clientExtractionSha256": "a" * 64,
+            "baseline": _BASELINE,
+        },
+        "clientGemContentSha256": "b" * 64,
+        "coverage": {"altQuality": {"changedStats": 0}},
+        "entries": [],
+    }
+    with pytest.raises(gems.GgpkRuntimeError, match="기준과 다른 클라이언트"):
+        gems.make_client_overlay(result, previous=previous, base_revision=revision)
+    result["clientGemContentSha256"] = gems.CLIENT_GEM_SHA256_1_0
+    overlay = gems.make_client_overlay(
+        result, previous=previous, base_revision=revision
+    )
+    assert overlay["overlayPolicy"]["basePobRevision"] == revision
+    assert overlay["overlayPolicy"]["retiresAtPobVersion"] == "0.25.0"
+    assert overlay["provenance"]["baselineRevision"] == _BASELINE["sourceRevision"]
+
+
 def test_korean_history_keeps_native_values_and_applies_exact_csd_rules() -> None:
     stat = "skill_enemies_affected_by_non_ailment_damage_over_time_life_regeneration_rate_+%"
     time_stat = "support_arcane_surge_base_duration_ms"
