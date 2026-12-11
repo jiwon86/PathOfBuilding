@@ -17,6 +17,8 @@ root.
 | `discover/` | Finding build ideas: what fits a skill unusually well and is not what the characters using it do, measured on real characters, and why it fits; then a whole build made around an idea, next to the same search without it. | `discover/AGENTS.md` |
 | `companion/` | Joint leader and mercenary search from native PartyTab buffs, allocated Luminary passives and the two characters' resources. | `python -m pob_ai.companion --help` |
 | `agent/` | Tools for a language model to design builds with, served over MCP. The model decides what kind of build it is and whether the result could be played. | `agent/AGENTS.md` |
+| `web/` | Public Web PoB app (FastAPI/Starlette API, React UI, worker-free static DB bundle & snapshot history, KO i18n bundle, session ownership). | `docs/HYBRID_DATA_PIPELINE.md`, `docs/BETA_LAUNCH_RUNBOOK.md` |
+| `scripts/` | Hybrid GGPK client mining (`ggpk/lib.mjs`, `ggpk_runtime.py`, `sync_client_data.py`), upstream PoB1/PoB2 sync (`sync_upstream.py`), history backfill & deploy CLIs. | `docs/HYBRID_DATA_PIPELINE.md` |
 | `tests/` | The pytest suite, one folder per package, with shared fixtures and helpers. | below |
 | `out/` | Builds exported through the agent's tools. Ignored by git. | |
 | `corpus/` | The real characters that were downloaded. Ignored by git. | |
@@ -115,21 +117,21 @@ python -m pob_ai.discover uniques --skill "Lightning Arrow" --unworn
 python -m pob_ai.discover try --class Ranger --ascendancy Deadeye --skill "Lightning Arrow" --unique Amulet "Natural Hierarchy"
 python -m pob_ai.agent
 python pob_ai/scripts/sync_upstream.py check
-python pob_ai/scripts/sync_upstream.py sync --commit
-python pob_ai/scripts/sync_client_i18n.py check --game all --json
-python pob_ai/scripts/sync_client_i18n.py sync --game poe2 --force-extract --json
+python pob_ai/scripts/sync_upstream.py sync --capture-history --commit
+python pob_ai/scripts/sync_client_data.py check --game poe2 --json
+python pob_ai/scripts/sync_client_data.py sync --game poe2 --force-extract --json
+python -m pob_ai.web.build_db_bundle --out pob_ai/out/db [--capture-history]
 ```
 
-### Client Patch Korean i18n Sync (Single Source of Truth)
-- After any PoE 1 or PoE 2 client patch (`Content.ggpk` or Steam `Bundles2`), do **not** write ad-hoc extraction or flavour-patching scripts. Run the unified CLI:
-  - `python pob_ai/scripts/sync_client_i18n.py check [--game poe2|poe1|all] [--json]` — read-only audit of client vs local export staleness, `unique_flavour.json.gz`, native Config option gaps, and `mt_cache_ko.json` candidates.
-  - `python pob_ai/scripts/sync_client_i18n.py sync [--game poe2|poe1|all] [--force-extract] [--json]` — fail-loud pipeline: isolated Node GGPK extractor bootstrap (`pob_ai/out/ggpk-extractor/`) + auto-retry `dat-schema` refresh → `.datc64` & `.csd`/`.txt` compile/validation → `<Client>/pob-ai-i18n/` atomic export → `unique_flavour.json.gz` update → `LocalizationCatalog` / `KeywordCatalog` refresh & `i18n_bundle export` → `mt_cache_ko.json` prune of officially superseded entries → pytest gate.
-- Inspect the returned `actionRequired` list (e.g., new PoB Config labels/tooltips missing from `pob_ai/web/config_korean_text.py` or new UI formatting patterns in `pob_ai/web/ui/src/gameI18n.tsx`) and resolve only those remaining gaps manually.
-
-### Upstream PoB 1 / PoB 2 Sync & Deploy (Single Source of Truth)
-- Never hand-edit `POE2_REVISION` across individual files or manually stitch together upstream merges, i18n exports, and deploys. Use `pob_ai/scripts/sync_upstream.py`:
-  - `python pob_ai/scripts/sync_upstream.py check [--json]` — read-only inspection of PoB 1 (`upstream/dev`), PoB 2 (`origin/dev`), PoE 2 `TreeData` versions/classes (including Duelist/Shadow arrival), and `POE2_REVISION` pin consistency.
-  - `python pob_ai/scripts/sync_upstream.py sync [--commit] [--deploy]` — fail-loud pipeline: clean-tree check → PoB 1 merge → PoB 2 fast-forward → atomic `POE2_REVISION` pin update (`docker-compose.yml` is the runtime SSoT; server `.env` must not keep stale overrides) → ephemeral server Korean i18n refresh & `i18n_bundle export` → upstream compatibility pytest gate → optional commit & Osaka deploy (`deploy_prod.ps1`).
+### Hybrid Data Pipeline, GGPK Mining & Upstream Sync (Single Source of Truth)
+- Full architecture, schemas (`overlayPolicy`, `altQualityStats`, `db_history`), file ownership, and Day-0 playbooks live in [`docs/HYBRID_DATA_PIPELINE.md`](docs/HYBRID_DATA_PIPELINE.md). Read it before touching any mining, DB bundle, i18n, or upstream sync code.
+- **Client patch day (GGPK overlay — PoB lagging)**: Do **not** write ad-hoc GGPK/Bundles2/CSD extraction scripts or duplicate loaders (shared cores are `pob_ai/scripts/ggpk/lib.mjs` and `pob_ai/scripts/ggpk_runtime.py`). Run the unified CLI:
+  - `python pob_ai/scripts/sync_client_data.py check [--game poe2|poe1|all] [--targets i18n,gems] [--json]` — read-only audit of client archive, KO i18n/flavour/config coverage, PoB vs client gem diff, and `clientOnlyGems`.
+  - `python pob_ai/scripts/sync_client_data.py sync [--game poe2|poe1|all] [--targets i18n,gems] [--force-extract] [--json]` — fail-loud sequential pipeline (`sync_client_i18n` → `sync_client_gems`) writing KO bundles, `unique_flavour.json.gz`, and `client_gems_*.json.gz` with `overlayPolicy` auto-retirement metadata.
+- **Official PoB 1 / PoB 2 release day (Base layer update)**: Never hand-edit `POE2_REVISION` across files. Run `pob_ai/scripts/sync_upstream.py`:
+  - `python pob_ai/scripts/sync_upstream.py check [--json]` — read-only inspection of PoB 1 (`upstream/dev`), PoB 2 (`origin/dev`), PoE 2 `TreeData`, `POE2_REVISION` pin consistency, and client overlay retirement status.
+  - `python pob_ai/scripts/sync_upstream.py sync [--capture-history] [--commit] [--deploy]` — fail-loud pipeline: clean-tree check → PoB 1 merge → PoB 2 fast-forward → atomic `POE2_REVISION` pin update → KO i18n refresh → optional DB bundle rebuild & snapshot archive → compatibility pytest gate (including DB & history suites) → optional commit & Osaka deploy.
+- **Static DB bundle & Gemling quality**: `build_db_bundle.py` exports PoE 2 Gemling Legionnaire `altQualityStats` alongside `qualityStats`, and automatically retires (`retiredOverlays`) any `client_gems_*.json.gz` once PoB reaches `overlayPolicy.retiresAtPobVersion`. User-facing UI/API text always uses `"DB"` (never `"도감"`).
 
 The suite takes about eight minutes (378 tests, November 2026) and starts several engine workers
 (about 2 s each).

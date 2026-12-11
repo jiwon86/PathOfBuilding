@@ -38,7 +38,7 @@
 
 ---
 
-## 3. 7대 Agent-Ready 핵심 불변 원칙
+## 3. 8대 Agent-Ready 핵심 불변 원칙
 
 ### 원칙 ① 완전한 재현 단위 (Reproducible State Unit)
 - 모든 빌드 상태·비교·진단·추천의 최소 재현 단위는 다음 요소의 조합이다.
@@ -90,11 +90,16 @@
 - API 계약·JSON 스키마·에이전트 도구 정의(`pob_ai/agent/tools/`)·이 문서는 기능 변경 시 함께 갱신한다.
 - 테스트 전용 변형(예: PoE2 `From Nothing`의 `Everything (QoL Test Variant)`)은 신규 장착 기본 후보에서 제외하되, 기존 임포트 XML에 들어 있는 경우는 원형을 보존 표시한다.
 
+### 원칙 ⑧ 하이브리드 데이터 출처 분리 및 오버레이 자동 승격 (Hybrid Base + Auto-Promoting Overlay)
+- **출처 분리**: 빌드 수치 계산과 정식 버전 스냅샷은 공식 PoB 엔진(Base Layer)이 소유하고, 패치 당일 선행 반영(한글 사전·플레이버·클라이언트 젬 실측 비교)은 GGPK 마이닝 오버레이(Overlay Layer)가 소유한다. 두 계층을 혼합해 원본 PoB 소스를 직접 수정하지 않는다.
+- **자동 승격(Auto-Promotion)**: 클라이언트 오버레이(`client_gems_*.json.gz` 등)는 `overlayPolicy`(`basePobRevision`, `basePobVersion`, `targetGameVersion`, `retiresAtPobVersion`)를 명시하며, 공식 PoB가 목표 버전에 도달하면 `build_db_bundle.py`가 자동으로 오버레이를 비활성화하고 `manifest.json`의 `retiredOverlays`에 기록한다. 상세 절차는 [HYBRID_DATA_PIPELINE.md](./HYBRID_DATA_PIPELINE.md)를 따른다.
+- **워커 점유 0 정적 DB**: DB 조회·버전 비교·툴팁 미리보기(`qualityStats` + PoE 2 젬링 리저네어 `altQualityStats`)는 오프라인/빌드 시 생성된 정적 번들과 읽기 전용 `details.sqlite`로 서빙해 실시간 빌드 계산 워커 슬롯을 점유하지 않는다.
+
 ---
 
 ## 4. 향후 LLM 연결 청사진 (Plug-in Architecture)
 
-기반 구조가 위 7대 원칙을 만족하면, LLM 연결은 기존 엔진·UI를 뜯어고치지 않고 **오케스트레이션 레이어 1개만 추가**하면 된다.
+기반 구조가 위 8대 원칙을 만족하면, LLM 연결은 기존 엔진·UI를 뜯어고치지 않고 **오케스트레이션 레이어 1개만 추가**하면 된다.
 
 1. **도구 표면 통합**: `pob_ai/agent/toolbox.py`의 도구 계약과 `pob_ai/web/server.py`의 세션 액션(`allocate`, `equip`, `patch_gem`, `set_config`, `diagnose`, `node_delta`, `recommend`)을 동일한 정준 스키마로 정렬한다.
 2. **2단계 검증 루프**:

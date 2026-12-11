@@ -172,20 +172,38 @@ your-domain.com {
 
 ---
 
-## 4. 토요일 PoE 2 정출 패치 원커맨드 통합 업데이트 (5분 목표)
+## 4. 하이브리드 패치 업데이트 절차 (클라이언트 당일 반영 + 업스트림 PoB 동기화)
 
-정출 당일 PoB 1·PoB 2 업스트림 패치(듀얼리스트·쉐도우·신규 패시브 트리·공식 한국어)가 배포되면 **수동 단계를 밟지 말고 통합 동기화 툴 1줄**로 일괄 반영합니다.
+> 상세 아키텍처·오버레이 자동 승격(`overlayPolicy`)·파일 소유권·장애 대응 기준은 **[HYBRID_DATA_PIPELINE.md](./HYBRID_DATA_PIPELINE.md)** 를 단일 기준(SSoT)으로 참고합니다.
+
+### 트랙 A — GGG 클라이언트 패치 당일 (PoB 업스트림 미출시 시)
+로컬 PC의 PoE 1 · PoE 2 클라이언트가 패치되면 PoB 업데이트를 기다리지 않고 통합 마이닝 CLI 1줄로 한국어 번들·플레이버·젬 실측 변경 이력(`client_gems_*.json.gz`)을 즉시 반영합니다.
 
 ```powershell
-# 1) 업스트림 최신 커밋 · 신규 트리/직업(Duelist, Shadow 등) · 고정 SHA 정합성 사전 조회
-python pob_ai/scripts/sync_upstream.py check
+# 1) 클라이언트 아카이브 · 번역 커버리지 · 젬 차이 · PoB 미등록 신규 젬 사전 점검
+python pob_ai/scripts/sync_client_data.py check --game poe2 --json
 
-# 2) PoB 1 머지 + PoB 2 fast-forward + POE2_REVISION 일괄 고정 +
-#    임시 서버 기동 후 한국어 정적 i18n 번들 자동 갱신 + 호환성 게이트 pytest 실행 + 커밋 + 오사카 원클릭 배포
-python pob_ai/scripts/sync_upstream.py sync --deploy
+# 2) GGPK 추출 → 한국어 정적 번들/플레이버 갱신 → 젬 실측 오버레이 갱신
+python pob_ai/scripts/sync_client_data.py sync --game poe2 --force-extract --json
+
+# 3) 정적 DB 번들 재빌드 및 검증 후 운영 배포
+python -m pob_ai.web.build_db_bundle --out pob_ai/out/db --games poe2
+.\pob_ai\scripts\deploy_prod.ps1
 ```
 
-- 커밋·배포 전 변경 내역만 먼저 확인하려면 `--deploy` 대신 `python pob_ai/scripts/sync_upstream.py sync`만 실행한 뒤, 이상 없을 때 `.\pob_ai\scripts\deploy_prod.ps1`로 배포하면 됩니다.
+### 트랙 B — 공식 PoB 1 · PoB 2 업스트림 릴리즈 당일
+업스트림 PoB 패치가 배포되면 **수동으로 `POE2_REVISION`을 편집하지 말고 통합 동기화 툴**로 일괄 반영합니다. 공식 PoB 버전이 `overlayPolicy.retiresAtPobVersion`에 도달하면 기존 클라이언트 젬 오버레이는 DB 빌드 시 자동 승격(비활성화)됩니다.
+
+```powershell
+# 1) 업스트림 최신 커밋 · 신규 트리/직업 · POE2_REVISION 정합성 · 오버레이 승격 상태 조회
+python pob_ai/scripts/sync_upstream.py check
+
+# 2) PoB 1 머지 + PoB 2 fast-forward + POE2_REVISION 일괄 고정 + i18n 갱신 +
+#    DB 스냅샷 보관(--capture-history) + 호환성 게이트(DB 포함) + 커밋 + 오사카 원클릭 배포
+python pob_ai/scripts/sync_upstream.py sync --capture-history --deploy
+```
+
+- 커밋·배포 전 변경 내역과 `retiredOverlays` 자동 승격 상태를 먼저 확인하려면 `--deploy` 대신 `python pob_ai/scripts/sync_upstream.py sync --capture-history`만 실행한 뒤, 필요 시 임시 프리뷰 스냅샷(`poe2-0.24.0-1_0`) 및 퇴역한 `client_gems_*.json.gz`를 정리하고 `.\pob_ai\scripts\deploy_prod.ps1`로 배포하면 됩니다.
 - `docker-compose.yml`의 `POE2_REVISION`이 단일 기준(SSoT)이며, 오사카 `/srv/pob-agent/.env`에 구버전 `POE2_REVISION`이 남아 있으면 `deploy_osaka.sh`가 조용한 구버전 빌드를 막기 위해 즉시 실패(Fail-Loud)합니다.
 
 ### PoE 2 1.0 트리 선반영
@@ -196,14 +214,7 @@ python pob_ai/scripts/sync_upstream.py sync --deploy
 
 ### 수동 단계 참고 (개별 트러블슈팅용)
 ### 1단계: 로컬 Windows PC(PoE 2 클라이언트 설치 환경)에서 캐시 갱신 후 정적 번들 추출
-> **권장 (원커맨드 자동화)**: 로컬 클라이언트(`Content.ggpk` / Steam `Bundles2`)가 새로 패치된 경우에는 수동으로 추출 스크립트를 짜지 말고 `sync_client_i18n.py`를 실행하면 추출 → 플레이버 보강 → 캐시/정적 번들 내보내기 → 임시번역(`mt_cache_ko.json`) 정리 → 검증까지 한 번에 완료됩니다.
->
-> ```powershell
-> python pob_ai/scripts/sync_client_i18n.py check --game all --json
-> python pob_ai/scripts/sync_client_i18n.py sync --game poe2 --force-extract
-> ```
->
-> 수동 트러블슈팅 시에는 `i18n_bundle export` CLI가 로컬 캐시를 읽어 번들로 묶으므로 **반드시 `--i18n-bundle-dir` 없이 기동한 로컬 개발 서버에서 캐시를 먼저 갱신**한 뒤 내보내세요.
+> **권장 (원커맨드 자동화)**: 개별 추출이나 i18n만 단독 실행해야 할 때도 `sync_client_data.py --targets i18n` 또는 `sync_client_i18n.py`를 사용합니다. 수동 트러블슈팅 시에는 `i18n_bundle export` CLI가 로컬 캐시를 읽어 번들로 묶으므로 **반드시 `--i18n-bundle-dir` 없이 기동한 로컬 개발 서버에서 캐시를 먼저 갱신**한 뒤 내보내세요.
 
 ```powershell
 # 1) 로컬 PoE 2 클라이언트 패치 완료 확인
