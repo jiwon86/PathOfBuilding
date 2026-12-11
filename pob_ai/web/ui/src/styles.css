@@ -9777,13 +9777,14 @@ table.cmp-table th {
   padding: 2px 4px 2px 7px;
   border-color: rgba(214, 178, 106, 0.56);
   background: linear-gradient(180deg, rgba(44, 34, 22, 0.92) 0%, rgba(20, 17, 24, 0.96) 100%);
-  max-width: 182px;
+  max-width: 196px;
+  flex-shrink: 0;
 }
 
 .preset-select-chip.is-topbar .preset-select-control {
-  width: 122px;
-  min-width: 92px;
-  max-width: 132px;
+  width: 132px;
+  min-width: 96px;
+  max-width: 144px;
 }
 
 .preset-select-chip.is-tree {
@@ -9801,11 +9802,15 @@ table.cmp-table th {
 
 .preset-select-control {
   height: 22px;
+  line-height: 20px;
   min-width: 108px;
   max-width: 185px;
   padding: 0 22px 0 7px !important;
   font-size: 11.5px !important;
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: #f4eee1;
   background-color: rgba(12, 11, 16, 0.85);
   border: 1px solid rgba(200, 165, 103, 0.25);
