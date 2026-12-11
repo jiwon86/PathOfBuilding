@@ -24,7 +24,10 @@ export const kinds: Record<string, string> = {
   Normal: "일반", Notable: "주요", Keystone: "핵심", Mastery: "숙련", Socket: "소켓", JewelSocket: "주얼 소켓", Ascendancy: "전직",
   anoint: "성유 전용", hidden: "조건부 해금", recipe: "주입 가능", weapon: "무기", offhand: "보조 장비", body: "갑옷",
   helmet: "투구", gloves: "장갑", boots: "장화", amulet: "목걸이", ring: "반지", belt: "허리띠", flask: "플라스크", charm: "호신부",
-  "body armour": "갑옷", red: "빨강", green: "초록", blue: "파랑", white: "흰색", str: "힘", dex: "민첩", int: "지능",
+  "body armour": "갑옷", armour: "방어구", caster: "시전자", wand: "마법봉", staff: "지팡이", sceptre: "셉터",
+  bow: "활", crossbow: "석궁", focus: "집중구", shield: "방패", quiver: "화살통", spear: "창", quarterstaff: "육척봉",
+  "martial weapon": "전투 무기", talisman: "부적", "jewel socket": "주얼 소켓",
+  red: "빨강", green: "초록", blue: "파랑", white: "흰색", str: "힘", dex: "민첩", int: "지능",
 };
 type NodeLookup = (game: GameId, node: TreeLayoutNode) => TranslatedNodeResult;
 const norm = (s: string) => s.trim().toLowerCase();

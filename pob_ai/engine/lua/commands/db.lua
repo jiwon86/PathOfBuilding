@@ -508,6 +508,14 @@ commands["db.export_socketables"] = function()
 							lines[#lines + 1] = line
 						end
 					end
+					-- PoE2 ItemsTab과 동일하게 샤먼 결속(Bonded) 효과도 룬 설명 줄에 포함한다.
+					if type(entry.bonded) == "table" then
+						for _, line in ipairs(entry.bonded) do
+							if type(line) == "string" and line ~= "" then
+								lines[#lines + 1] = "Bonded: " .. line
+							end
+						end
+					end
 					local normType = normalizeRuneType(entry.type)
 					primaryType = primaryType or normType
 					local lvlReq = type(entry.levelReq) == "number" and entry.levelReq or 1

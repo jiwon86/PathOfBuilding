@@ -211,9 +211,21 @@ def test_db_disambiguation_flavour_and_rune_normalization(db_bundle_dir: Path) -
         sc = json.loads(sc_blob.raw)
         for slot_entry in sc["runeBySlot"].values():
             assert slot_entry["type"] == "Soul Core"
+            assert slot_entry["lines"]
             if slot_entry.get("limit") is not None:
                 assert isinstance(slot_entry["limit"], str)
                 assert slot_entry["limit"].startswith("Limited to:")
+
+        # PoE 2 Bonded 전용 부위(Adept Rune wand/staff 등)도 빈 줄 없이 Bonded 효과가 포함돼야 한다.
+        adept_blob = store.get_detail_blob("poe2", "socketables", "rune--adept-rune")
+        assert adept_blob is not None
+        adept = json.loads(adept_blob.raw)
+        for slot_key, slot_entry in adept["runeBySlot"].items():
+            assert slot_entry["lines"], f"empty lines on Adept Rune slot {slot_key}"
+        assert any(
+            line.startswith("Bonded: ")
+            for line in adept["runeBySlot"]["wand"]["lines"]
+        )
 
 
 def test_db_error_responses_and_missing_bundle(
