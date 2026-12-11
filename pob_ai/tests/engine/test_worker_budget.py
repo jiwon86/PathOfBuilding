@@ -27,12 +27,12 @@ def test_default_limit_leaves_a_web_server_engines_for_its_visitors() -> None:
 def test_a_configured_limit_is_taken_as_given_or_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("POB_AI_MAX_WORKERS", "12")
-    assert worker_limit() == 12
-    assert worker_status()["limit"] == 12 and worker_status()["primaryLimit"] == 12
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", "24")
+    assert worker_limit() == 24
+    assert worker_status()["limit"] == 24 and worker_status()["primaryLimit"] == 24
     monkeypatch.setenv("POB_AI_MAX_WORKERS", "1")
     assert worker_status()["limit"] == 1 and worker_status()["primaryLimit"] == 2
-    for wrong in ("0", "13", "four", "4.0", " 4", "٤"):
+    for wrong in ("0", "25", "four", "4.0", " 4", "٤"):
         monkeypatch.setenv("POB_AI_MAX_WORKERS", wrong)
         with pytest.raises(ValueError, match="POB_AI_MAX_WORKERS"):
             worker_limit()

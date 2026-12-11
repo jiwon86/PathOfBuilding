@@ -87,11 +87,11 @@ export function formatApiError(err: unknown, isKo: boolean): string {
     if (err.code === "server_busy" || err.status === 503) {
       return isKo
         ? waitSec
-          ? `현재 동시 접속자가 최대치에 도달해 잠시 이용할 수 없습니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
-          : "현재 동시 접속자가 최대치에 도달해 잠시 이용할 수 없습니다. 잠시 후 다시 시도해 주세요."
+          ? `현재 PoB 계산 요청이 순간 몰려 잠시 대기 중입니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
+          : "현재 PoB 계산 요청이 순간 몰려 잠시 대기 중입니다. 잠시 후 다시 시도해 주세요."
         : waitSec
-          ? `The server is currently at max capacity due to high traffic. Please try again in ~${waitSec}s.`
-          : "The server is currently at max capacity due to high traffic. Please try again shortly.";
+          ? `PoB calculation slots are momentarily busy due to high traffic. Please try again in ~${waitSec}s.`
+          : "PoB calculation slots are momentarily busy due to high traffic. Please try again shortly.";
     }
     if (err.status === 429) {
       return isKo

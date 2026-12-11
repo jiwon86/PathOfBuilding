@@ -32,7 +32,7 @@ def _default_worker_limit(cpus: int | None) -> int:
 
 def worker_limit() -> int:
     """How many PoB worker processes this Python process may run at once: engines that own a
-    build and the replicas that share their comparisons. ``POB_AI_MAX_WORKERS`` sets it (1 to 12);
+    build and the replicas that share their comparisons. ``POB_AI_MAX_WORKERS`` sets it (1 to 24);
     anything else there is refused."""
     configured = os.environ.get("POB_AI_MAX_WORKERS")
     if configured is None:
@@ -40,9 +40,9 @@ def worker_limit() -> int:
     if (
         not configured.isascii()
         or not configured.isdecimal()
-        or not 1 <= int(configured) <= 12
+        or not 1 <= int(configured) <= 24
     ):
-        raise ValueError("POB_AI_MAX_WORKERS must be between 1 and 12")
+        raise ValueError("POB_AI_MAX_WORKERS must be between 1 and 24")
     return int(configured)
 
 

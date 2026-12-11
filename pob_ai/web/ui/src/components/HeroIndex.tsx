@@ -522,8 +522,8 @@ export const HeroIndex: React.FC<Props> = ({
               <strong>
                 {serverCapacity.workersFull
                   ? t(
-                      `현재 동시 접속자가 최대치(${serverCapacity.workersActive}/${serverCapacity.workersLimit})에 도달했습니다`,
-                      `Server is currently at max capacity (${serverCapacity.workersActive}/${serverCapacity.workersLimit})`,
+                      `현재 PoB 계산 요청이 순간 몰려 대기 중입니다 (연산 워커 ${serverCapacity.workersActive}/${serverCapacity.workersLimit} 가동 중)`,
+                      `PoB calculation engines are momentarily busy (${serverCapacity.workersActive}/${serverCapacity.workersLimit} workers active)`,
                     )
                   : t(
                       `현재 자동 추천 대기열이 가득 찼습니다 (${serverCapacity.recommendRunning}건 분석 중 · 대기 ${serverCapacity.recommendQueued}/${serverCapacity.recommendMaxQueued})`,
@@ -533,8 +533,8 @@ export const HeroIndex: React.FC<Props> = ({
               <span>
                 {serverCapacity.workersFull
                   ? t(
-                      "접속자가 몰려 빌드 불러오기가 일시적으로 제한되거나 지연될 수 있습니다. 잠시 후 다시 시도해 주세요.",
-                      "High traffic may temporarily delay or refuse build loads. Please try again shortly.",
+                      "접속 인원 제한이 아니라 동시 연산 워커가 바쁜 상태이며, 보통 몇 초 안에 바로 처리됩니다. 잠시 후 다시 시도해 주세요.",
+                      "This reflects simultaneous PoB calculation slots (not a visitor cap) and usually clears within a few seconds. Please retry shortly.",
                     )
                   : t(
                       "지금은 자동 빌드 추천을 바로 시작할 수 없습니다. '웹 PoB로만 열기'와 트리·장비 편집은 이용 가능하며, 추천은 잠시 후 다시 시도해 주세요.",
