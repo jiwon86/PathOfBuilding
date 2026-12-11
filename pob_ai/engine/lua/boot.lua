@@ -63,7 +63,14 @@ local readFromStdin = io.read
 io.read = function()
 	return nil
 end
-dofile("HeadlessWrapper.lua")
+local function startHeadless()
+	dofile("HeadlessWrapper.lua")
+end
+if __pob_ai_checkout.game == "poe2" then
+	require("pob_ai.poe2_release_tree").boot(startHeadless)
+else
+	startHeadless()
+end
 io.read = readFromStdin
 
 local function startupError()
@@ -85,6 +92,10 @@ end
 -- In a repository checkout the engine runs in dev mode and saves the outgoing build to
 -- `<buildPath>/~~temp~~.xml` on every build switch. This is PoB's own setting for turning that off.
 launch.main.disableDevAutoSave = true
+
+if __pob_ai_checkout.game == "poe2" and latestTreeVersion == "1_0" then
+	require("pob_ai.poe2_release_tree").completeWeapons(launch.main.tree[latestTreeVersion])
+end
 
 -- The stock headless stubs for Inflate/Deflate return an empty string, which would silently break
 -- build codes and timeless jewels. Replace them with real zlib.

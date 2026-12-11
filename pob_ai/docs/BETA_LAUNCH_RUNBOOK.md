@@ -51,7 +51,7 @@ cd /srv/pob-agent
 
 ```env
 # (기본값은 docker-compose.yml에 Git 추적됨 — 서버 .env에는 긴급 롤백 시에만 임시 재정의)
-# POE2_REVISION=0ed218c5477844352ee8b1465ae895a64245a6e1
+# POE2_REVISION=884a319380fa0f976135976aeebf2b664d4ea7fa
 
 # 프로세스 전역 PoB 워커 상한 및 컨테이너 메모리 상한 (8 vCPU / 16 GB RAM 기준 4 / 8g 권장)
 # 주의: POB_AI_MAX_WORKERS는 반드시 POB_RECOMMEND_MAX_CONCURRENT보다 커야 함 (일반 세션용 여유 슬롯 확보)
@@ -187,6 +187,12 @@ python pob_ai/scripts/sync_upstream.py sync --deploy
 
 - 커밋·배포 전 변경 내역만 먼저 확인하려면 `--deploy` 대신 `python pob_ai/scripts/sync_upstream.py sync`만 실행한 뒤, 이상 없을 때 `.\pob_ai\scripts\deploy_prod.ps1`로 배포하면 됩니다.
 - `docker-compose.yml`의 `POE2_REVISION`이 단일 기준(SSoT)이며, 오사카 `/srv/pob-agent/.env`에 구버전 `POE2_REVISION`이 남아 있으면 `deploy_osaka.sh`가 조용한 구버전 빌드를 막기 위해 즉시 실패(Fail-Loud)합니다.
+
+### PoE 2 1.0 트리 선반영
+
+[PoB2 PR #2699](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/pull/2699)는 1.0 패시브 트리를 추가합니다. 이 리비전에서 빠진 성유 조합은 [GGG 1.0.0 트리](https://github.com/grindinggear/poe2-skilltree-export/tree/73854d1d3484e99dac5a4f82f3b6e0ab9ee45c18)에서 가져옵니다. 키타바의 대장장이 노드와 특수 주얼 소켓 속성은 0.5와 1.0의 노드 ID, 이름, 효과가 일치하는 경우에 복구합니다.
+
+`python pob_ai/scripts/export_poe2_1_0_tree_data.py`로 이 데이터를 재생성할 수 있습니다. 서버는 저장소에 포함된 데이터를 사용하며 기동할 때 다운로드하지 않습니다. 업스트림이 해당 속성을 제공하면 엔진은 그 값을 사용합니다. 다음 업스트림 동기화 때는 듀얼리스트·쉐도우의 비무장 피해, 성유 조합, 키타바 방어도 및 Voices 소켓 테스트로 보완 코드의 제거 여부를 확인합니다.
 
 ### 수동 단계 참고 (개별 트러블슈팅용)
 ### 1단계: 로컬 Windows PC(PoE 2 클라이언트 설치 환경)에서 캐시 갱신 후 정적 번들 추출

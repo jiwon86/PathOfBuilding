@@ -223,6 +223,32 @@ local function groupBackdropLayout(spec, poe2, dynamic)
 	return groups
 end
 
+-- BuildArc's first vertex is the orbit center in tree space, including for split arcs.
+-- Put each circle on the lower endpoint so the two directions share one description.
+local function addOrbitCenters(tree, byId)
+	for _, link in ipairs(tree.connectors) do
+		if link.type and link.type:match("^Orbit%d+$") then
+			local a, b = math.min(link.nodeId1, link.nodeId2), math.max(link.nodeId1, link.nodeId2)
+			if byId[a] and byId[b] then
+				local vert = link.vert.Normal
+				local node = byId[a]
+				node.arcs = node.arcs or support.object()
+				node.arcs[tostring(b)] = { orbitX = vert[1], orbitY = vert[2] }
+			end
+		end
+	end
+end
+
+local function groupCenters(tree)
+	local centers = support.object()
+	for id, group in pairs(tree.groups) do
+		if not group.isProxy then
+			centers[tostring(id)] = { x = group.x * tree.scaleImage, y = group.y * tree.scaleImage }
+		end
+	end
+	return centers
+end
+
 --- Fixed tree coordinates belong to the tree version. Spec nodes also include equipped clusters
 --- and the display text of transformed nodes, so the dynamic layout belongs to this build.
 commands["tree.layout"] = function(params)
@@ -279,12 +305,15 @@ commands["tree.layout"] = function(params)
 			table.sort(entry.linked)
 		end
 	end
+	if poe2 then addOrbitCenters(spec.tree, byId) end
 	table.sort(nodes, function(a, b) return a.id < b.id end)
 	local game = poe2 and "poe2" or "poe1"
 	return support.object({
 		game = game, treeVersion = spec.treeVersion, nodes = nodes,
+		characterClasses = classes.list(spec),
 		ascendancies = ascendancyBackdropLayout(spec.tree, poe2),
 		centerPortraits = poe2 and centerPortraitLayout(spec.tree) or nil,
+		groupCenters = poe2 and groupCenters(spec.tree) or nil,
 		groups = groupBackdropLayout(spec, poe2, dynamic),
 		classBackdrops = (not poe2) and classBackdropLayout(spec.tree) or nil,
 	})

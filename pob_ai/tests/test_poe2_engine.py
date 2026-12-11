@@ -144,9 +144,9 @@ def test_poe2_center_portraits_follow_the_passive_tree_version() -> None:
         sorceress = portraits["Sorceress"]
         assert (sorceress["x"], sorceress["y"]) == (0, 0)
         assert (sorceress["width"], sorceress["height"]) == (3000, 3000)
-        assert sorceress["defaultAsset"] == "ClassesSorceress"
-        assert sorceress["ascendancyAssets"]["Stormweaver"] == "ClassesStormweaver"
-        assert portraits["Druid"]["defaultAsset"] == "ClassesDruid"
+        assert sorceress["defaultAsset"] == "classSorceress:Class0"
+        assert sorceress["ascendancyAssets"]["Stormweaver"] == "classSorceress:Class1"
+        assert portraits["Duelist"]["ascendancyAssets"]["Knight"] == "classDuelist:Class2"
 
         engine.set_class("Ranger", "Pathfinder")
         assert engine.tree_layout(include_dynamic=True)["centerPortraits"] == portraits

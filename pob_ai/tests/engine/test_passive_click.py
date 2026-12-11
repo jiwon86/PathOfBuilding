@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pytest
@@ -136,16 +137,39 @@ def test_import_discards_previous_time_lost_jewel_modifiers(
     engine = poe2_engine
     engine.set_class("Warrior")
     engine.set_level(90)
-    # A Warrior socket and its nearby shield, stun and rage passives on tree 0_5.
-    for node_id in (26725, 49198, 21885, 52126, 14176, 58838):
+    # The Warrior's nearest plain socket and the small passives nearest to it inside the jewel's
+    # radius, read from the tree this checkout loads rather than one version's node IDs.
+    socket = sockets(engine, "none")[0]["id"]
+    slot = f"Jewel {socket}"
+    engine.allocate(socket)
+    radius = engine.equip(slot, raw=ruby(4))["item"]["jewelRadius"]
+    position = {n["id"]: (n["x"], n["y"]) for n in engine.tree_layout()["nodes"]}
+
+    def distance(node_id: int) -> float:
+        return math.dist(position[node_id], position[socket])
+
+    in_radius = sorted(
+        (
+            n["id"]
+            for n in engine.nodes(allocated=False, types=["Normal"])
+            if "pathDist" in n
+            and not n.get("isAttribute")
+            and not n["cost"].get("ascendancy")
+            and n["id"] in position
+            and radius["inner"] <= distance(n["id"]) <= radius["outer"]
+        ),
+        key=distance,
+    )[:3]
+    assert in_radius, f"no small passive inside the radius of socket {socket}"
+    for node_id in in_radius:
+        # A nearer passive's path can already have taken this one.
         if node_id not in {n["id"] for n in engine.nodes(allocated=True)}:
             engine.allocate(node_id)
-    engine.equip("Jewel 26725", raw=ruby(4))
     saved = engine.save_xml()
     original = engine.evaluate(["Str"])["stats"]
-    engine.equip("Jewel 26725", raw=ruby(1))
+    engine.equip(slot, raw=ruby(1))
     assert engine.evaluate(["Str"])["stats"]["Str"] < original["Str"]
     engine.load_xml(saved)
     assert engine.evaluate(["Str"])["stats"] == original
-    preview = engine.node_delta(49198, ["Str"])
+    preview = engine.node_delta(in_radius[0], ["Str"])
     assert _measured(preview, "before") == original

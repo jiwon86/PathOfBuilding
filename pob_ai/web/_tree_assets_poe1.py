@@ -8,7 +8,9 @@ from struct import unpack
 from typing import Any
 from urllib.parse import urlsplit
 
-from lupa import LuaRuntime, lua_type
+from lupa import lua_type
+
+from ._tree_data_lua import read_tree_table
 
 
 def _last_zoom(value: Any) -> Any:
@@ -31,16 +33,6 @@ def read_poe1(
     if re.fullmatch(r"[0-9]+_[0-9]+(?:_ruthless)?(?:_alternate)?", version) is None:
         raise ValueError(f"invalid PoE1 passive tree version: {version!r}")
     version_dir = data_dir / version
-    lua = LuaRuntime(register_eval=False, register_builtins=False)
-    # Only generated Lua tables from the trusted checkout are loaded. Limit them to
-    # source text and an empty environment, without the Lua I/O or Python libraries.
-    load = lua.eval(
-        'function(source, name) return assert(load(source, name, "t", {}))() end'
-    )
-
-    def read_table(path: Path) -> Any:
-        return load(path.read_text(encoding="utf-8-sig"), f"@{path}")
-
     categories: dict[str, dict[str, dict[str, Any]]] = {}
     sheets: dict[str, Path] = {}
 
@@ -59,7 +51,7 @@ def read_poe1(
             sprites[key] = {"sheet": filename, **rect}
 
     separate_sprites = version_dir / "sprites.lua"
-    tree = read_table(
+    tree = read_tree_table(
         separate_sprites if separate_sprites.is_file() else version_dir / "tree.lua"
     )
     major, minor, *_ = version.split("_")
@@ -79,7 +71,7 @@ def read_poe1(
     assets = tree["assets"]
     default_assets = data_dir / "3_19" / "Assets.lua"
     if assets is None and default_assets.is_file():
-        assets = read_table(default_assets)["assets"]
+        assets = read_tree_table(default_assets)["assets"]
     if assets is not None:
         standalone = categories.setdefault("assets", {})
         for key in assets:
@@ -96,7 +88,7 @@ def read_poe1(
     legion_dir = data_dir / "legion"
     legion_sprites = legion_dir / "tree-legion.lua"
     if legion_sprites.is_file():
-        for category, data in read_table(legion_sprites).items():
+        for category, data in read_tree_table(legion_sprites).items():
             # Timeless Jewel transformations share the base icon groups. The native
             # replacement frames instead span multiple sheets in treeAssets.
             atlases = data.values() if category == "treeAssets" else (data[len(data)],)

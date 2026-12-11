@@ -20,7 +20,6 @@ import { usePoeKeywords } from "./PoeKeywords";
 import { PoeItemTooltip, PoePassiveTooltip } from "./PoeTooltip";
 import type {
   BuildPresetsState,
-  GameCatalogue,
   GameId,
   NodeDeltaResponse,
   SelectPresetRequest,
@@ -38,7 +37,6 @@ interface Props {
   sessionId?: string;
   deltaSignature?: string;
   layout: TreeLayout | null;
-  catalogue?: GameCatalogue | null;
   allocatedIds: number[];
   slots?: SlotEntry[];
   weaponSets?: Record<string, 1 | 2>;
@@ -451,7 +449,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   sessionId,
   deltaSignature = "",
   layout,
-  catalogue = null,
   allocatedIds,
   slots,
   weaponSets,
@@ -1445,6 +1442,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const drawConnectorPass = (
       nodesList: TreeLayoutNode[],
       lookup: Map<number, TreeLayoutNode>,
+      dx = 0,
+      dy = 0,
     ) => {
       for (const n of nodesList) {
         if (n.type === "ClassStart" || n.type === "Mastery" || n.type === "OnlyImage") {
@@ -1472,6 +1471,19 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           }
           const sx2 = toScreenX(other.x);
           const sy2 = toScreenY(other.y);
+
+          ctx.beginPath();
+          const orbit = n.arcs?.[targetId];
+          if (orbit) {
+            const ox = toScreenX(orbit.orbitX + dx);
+            const oy = toScreenY(orbit.orbitY + dy);
+            const from = Math.atan2(sy1 - oy, sx1 - ox);
+            const to = Math.atan2(sy2 - oy, sx2 - ox);
+            ctx.arc(ox, oy, Math.hypot(sx1 - ox, sy1 - oy), from, to, Math.sin(to - from) < 0);
+          } else {
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+          }
 
           const nAlloc = allocSet.has(n.id);
           const oAlloc = allocSet.has(other.id);
@@ -1502,9 +1514,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                 edgeMode === 1 ? "#ef4444" : edgeMode === 2 ? "#22c55e" : "#e5b869";
               ctx.lineWidth = Math.max(1.8, cam.zoom * 26);
             }
-            ctx.beginPath();
-            ctx.moveTo(sx1, sy1);
-            ctx.lineTo(sx2, sy2);
             ctx.stroke();
 
             // 2) 회수 제안 간선은 현재 금색 선을 지우지 않고 위에 장미색 점선을 겹쳐 표시
@@ -1513,9 +1522,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ctx.strokeStyle = "#fb7185";
               ctx.lineWidth = Math.max(1.8, cam.zoom * 20);
               ctx.setLineDash([6, 5]);
-              ctx.beginPath();
-              ctx.moveTo(sx1, sy1);
-              ctx.lineTo(sx2, sy2);
               ctx.stroke();
               ctx.restore();
             }
@@ -1529,9 +1535,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ctx.strokeStyle = "#fb923c";
               ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
               ctx.setLineDash([5, 4]);
-              ctx.beginPath();
-              ctx.moveTo(sx1, sy1);
-              ctx.lineTo(sx2, sy2);
               ctx.stroke();
               ctx.restore();
             }
@@ -1546,9 +1549,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             ctx.strokeStyle = "#fde68a";
             ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
             ctx.setLineDash([6, 4]);
-            ctx.beginPath();
-            ctx.moveTo(sx1, sy1);
-            ctx.lineTo(sx2, sy2);
             ctx.stroke();
             ctx.restore();
           } else if (isOverlayAddEdge) {
@@ -1556,9 +1556,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             ctx.save();
             ctx.strokeStyle = "rgba(34, 211, 238, 0.34)";
             ctx.lineWidth = Math.max(4.2, cam.zoom * 42);
-            ctx.beginPath();
-            ctx.moveTo(sx1, sy1);
-            ctx.lineTo(sx2, sy2);
             ctx.stroke();
 
             ctx.strokeStyle = "#22d3ee";
@@ -1566,9 +1563,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             if (cam.zoom >= 0.08) {
               ctx.setLineDash([8, 4]);
             }
-            ctx.beginPath();
-            ctx.moveTo(sx1, sy1);
-            ctx.lineTo(sx2, sy2);
             ctx.stroke();
             ctx.restore();
           } else {
@@ -1581,9 +1575,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                 : "rgba(110, 128, 165, 0.28)";
               ctx.lineWidth = Math.max(0.9, cam.zoom * (n.ascendancy ? 14 : 12));
             }
-            ctx.beginPath();
-            ctx.moveTo(sx1, sy1);
-            ctx.lineTo(sx2, sy2);
             ctx.stroke();
           }
         }
@@ -1592,7 +1583,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
     drawConnectorPass(layout.nodes, nodeMap);
     if (centerAscProjection) {
-      drawConnectorPass(centerAscProjection.nodes, centerAscProjection.byId);
+      const { nodes, byId, dx, dy } = centerAscProjection;
+      drawConnectorPass(nodes, byId, dx, dy);
     }
 
     // 1.5) 활성 주얼 반경 링 렌더링 (다중 중심 jewelRadii 지원 · 호버 중인 주얼은 진하게 표시)
@@ -1646,6 +1638,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         // PoE2 OnlyImage는 배경 워터마크 전용이므로 노드 원형·테두리·하이라이트를 절대 그리지 않음
         if (n.type === "OnlyImage") continue;
         if (layout.game === "poe2" && n.type === "Mastery") continue;
+        // The release tree marks the class start with a portrait and has no node frame there.
+        if (layout.game === "poe2" && n.type === "ClassStart" && !manifest?.frames.ClassStart) continue;
 
         const sx = toScreenX(n.x);
         const sy = toScreenY(n.y);
@@ -2073,8 +2067,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
   }, [hasOpenPopups]);
 
-  const classList = catalogue?.classes?.classes ?? [];
-  const secondaryAscList = catalogue?.classes?.secondaryAscendancies ?? [];
+  const classList = layout?.characterClasses?.classes ?? [];
+  const secondaryAscList = layout?.characterClasses?.secondaryAscendancies ?? [];
   const currentClassObj = classList.find((c) => c.name === selectedClass) ?? classList[0];
   const currentAscOptions = currentClassObj?.ascendancies ?? [];
 

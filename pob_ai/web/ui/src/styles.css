@@ -10912,3 +10912,45 @@ table.cmp-table th {
     font-size: 10.5px;
   }
 }
+.poe2-start-classes {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+.poe2-start-classes label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.poe2-start-classes select {
+  color: inherit;
+  background-color: #171a21;
+  border: 1px solid #5e5343;
+  border-radius: 4px;
+  padding: 0.3rem;
+}
+.poe2-start-go {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0.34rem 0.72rem;
+  border-radius: 4px;
+  border: 1px solid rgba(200, 165, 103, 0.55);
+  background: rgba(200, 165, 103, 0.14);
+  color: var(--gold-bright, #e6cc93);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.poe2-start-go:hover:not(:disabled) {
+  background: rgba(200, 165, 103, 0.24);
+  border-color: rgba(230, 204, 147, 0.8);
+}
+.poe2-start-go:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

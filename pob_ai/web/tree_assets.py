@@ -21,6 +21,7 @@ from pob_ai.games import GameId
 
 from ._dds_sprite import slice_origin, write_sprite_sheet, write_sprite_slice
 from ._tree_assets_poe1 import read_poe1
+from ._tree_data_lua import read_tree_table
 
 
 class TreeAssetError(Exception):
@@ -231,12 +232,42 @@ def _poe1(
     )
 
 
+def _poe2_art_data(directory: Path) -> dict[str, Any]:
+    if (metadata := directory / "tree.json").is_file():
+        return json.loads(metadata.read_text(encoding="utf-8-sig"))
+    tree = read_tree_table(directory / "tree.lua")
+    # Project only artwork metadata. Node stats and connection tables are owned by the engine.
+    return {
+        "nodeOverlay": {k: dict(v.items()) for k, v in tree.nodeOverlay.items()},
+        "nodes": {
+            k: {"nodeOverlay": dict(n.nodeOverlay.items())}
+            for k, n in tree.nodes.items()
+            if n.nodeOverlay is not None
+        },
+        "classes": [
+            {
+                "background": c.background,
+                "ascendancies": [
+                    {"background": a.background} for a in c.ascendancies.values()
+                ],
+            }
+            for c in tree.classes.values()
+        ],
+        "groups": [
+            {"background": dict(g.background.items())}
+            for g in tree.groups.values()
+            if g.background is not None
+        ],
+        "spriteCoords": tree.spriteCoords,
+    }
+
+
 def _poe2(
     directory: Path,
 ) -> tuple[
     _SpriteMap, _SpriteMap, dict[str, _Rect], dict[str, _Rect], dict[str, _SheetSource]
 ]:
-    data = json.loads((directory / "tree.json").read_text(encoding="utf-8-sig"))
+    data = _poe2_art_data(directory)
     overlays = data.get("nodeOverlay") or {
         key: dict(zip(("alloc", "unalloc", "path"), names))
         for key, names in _FRAMES.items()
@@ -279,7 +310,35 @@ def _poe2(
     portraits: dict[str, _Rect] = {}
     backgrounds: dict[str, _Rect] = {}
     sources: dict[str, _SheetSource] = {}
-    sheets = data["ddsCoords"]
+    if sprites := data.get("spriteCoords"):
+        for filename, coords in sprites.items():
+            if not re.fullmatch(r"[\w.-]+\.webp", filename):
+                raise TreeAssetError(f"invalid native WebP sheet name {filename!r}")
+            path = directory / filename
+            if not path.is_file():
+                raise TreeAssetError(
+                    f"missing native asset sheet {filename} for {directory.name}"
+                )
+            sources[filename] = _SheetSource(path)
+            for asset, position in coords.items():
+                rect = {
+                    "sheet": filename,
+                    **{k: int(position[k]) for k in ("x", "y", "w", "h")},
+                }
+                if asset in overlay_names:
+                    assets[asset] = rect
+                if asset in portrait_names:
+                    portraits[asset] = rect
+                if (
+                    asset in slice_background_names
+                    or asset in group_background_names
+                    or asset == "Background2"
+                ):
+                    backgrounds[asset] = rect
+                if filename in ("skills.webp", "mastery-effect-active.webp"):
+                    # These native atlases supply identical artwork for both allocation states.
+                    icons[asset] = dict.fromkeys(("active", "inactive"), rect)
+    sheets = data.get("ddsCoords", {})
     for filename, coords in sheets.items():
         sheet_portraits = portrait_names.intersection(coords)
         sheet_slice_bgs = slice_background_names.intersection(coords)
@@ -394,7 +453,12 @@ def _tree_directory(game: GameId, tree_version: str) -> Path:
 def _input_stamps(game: GameId, directory: Path) -> dict[Path, str]:
     if game == "poe2":
         # Include both source sheets when active and inactive images share a file.
-        paths = [directory / "tree.json", *directory.glob("*.dds.zst")]
+        metadata = directory / "tree.json"
+        paths = [
+            metadata if metadata.is_file() else directory / "tree.lua",
+            *directory.glob("*.dds.zst"),
+            *directory.glob("*.webp"),
+        ]
     else:
         data_dir = directory.parent
         paths = [

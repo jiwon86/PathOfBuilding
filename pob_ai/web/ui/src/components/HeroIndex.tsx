@@ -22,7 +22,7 @@ import {
   formatRelativeTime,
   type RecentBuildEntry,
 } from "../sessionStorage";
-import type { BuildState, FeedbackKind, GameId, ServerCapacity } from "../types";
+import type { BuildState, FeedbackKind, GameCatalogue, GameId, ServerCapacity } from "../types";
 import { PoeBrandEmblem, PoeFeedbackScrollIcon } from "./PoeIcons";
 
 // Three.js 3D 성운 패시브 트리 성좌 & 실시간 AI 탐색 광맥 배경
@@ -56,6 +56,8 @@ class AstrolabeErrorBoundary extends React.Component<
 
 interface Props {
   gamesAvailable: { poe1: boolean; poe2: boolean };
+  poe2Classes?: GameCatalogue["classes"]["classes"];
+  onLoadPoe2Classes: () => Promise<void>;
   pobVersions?: { poe1?: string | null; poe2?: string | null };
   serverCapacity?: ServerCapacity | null;
   recentBuilds: RecentBuildEntry[];
@@ -79,6 +81,8 @@ function detectInputKind(raw: string): DetectedKind {
 
 export const HeroIndex: React.FC<Props> = ({
   gamesAvailable,
+  poe2Classes,
+  onLoadPoe2Classes,
   pobVersions,
   serverCapacity,
   recentBuilds,
@@ -88,7 +92,10 @@ export const HeroIndex: React.FC<Props> = ({
   onOpenFeedback,
 }) => {
   const { isKo, t } = useI18n();
-  const { translateClass } = useGameI18n();
+  const { translateClass, ensurePack } = useGameI18n();
+  const [showClasses, setShowClasses] = useState(false);
+  const [poe2Class, setPoe2Class] = useState("Sorceress");
+  const [poe2Ascendancy, setPoe2Ascendancy] = useState("None");
   const [query, setQuery] = useState("");
   const [omniboxFocused, setOmniboxFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -100,6 +107,19 @@ export const HeroIndex: React.FC<Props> = ({
 
   const detected = useMemo(() => detectInputKind(query), [query]);
   const busy = loadingMode !== null;
+
+  const toggleClasses = async () => {
+    setShowClasses(!showClasses);
+    if (showClasses) return;
+    if (isKo) void ensurePack("poe2");
+    setError(null);
+    try {
+      await onLoadPoe2Classes();
+    } catch (err) {
+      setError(formatApiError(err, isKo));
+      setShowClasses(false);
+    }
+  };
 
   // 데스크톱에서만 검색창 자동 포커스 (모바일 첫 진입 시 가상 키보드가 화면을 가리는 현상 방지)
   useEffect(() => {
@@ -177,8 +197,8 @@ export const HeroIndex: React.FC<Props> = ({
     try {
       const next = await api.newBuild({
         game,
-        className: game === "poe2" ? "Sorceress" : "Scion",
-        ascendancy: "None",
+        className: game === "poe2" ? poe2Class : "Scion",
+        ascendancy: game === "poe2" ? poe2Ascendancy : "None",
         level: 90,
         name: isKo ? "새 빌드" : "New Build",
       });
@@ -450,7 +470,52 @@ export const HeroIndex: React.FC<Props> = ({
                 <span>{t("PoE 2 빈 빌드", "Blank PoE 2")}</span>
               </button>
             )}
+            {gamesAvailable.poe2 && (
+              <button type="button" className="ghost-action" disabled={busy}
+                aria-expanded={showClasses} aria-controls="poe2-start-classes"
+                onClick={() => void toggleClasses()}>
+                {t("PoE 2 직업 선택", "Choose PoE 2 class")}
+              </button>
+            )}
           </div>
+          {showClasses && gamesAvailable.poe2 && (
+            <div id="poe2-start-classes" className="poe2-start-classes">
+              {poe2Classes ? <>
+                <label>{t("직업", "Class")}
+                  <select value={poe2Class} disabled={busy} onChange={(e) => {
+                    setPoe2Class(e.target.value);
+                    setPoe2Ascendancy("None");
+                  }}>
+                    {poe2Classes.map((c) => (
+                      <option key={c.name} value={c.name}>{translateClass("poe2", c.name).text}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>{t("전직", "Ascendancy")}
+                  <select value={poe2Ascendancy} disabled={busy} onChange={(e) => setPoe2Ascendancy(e.target.value)}>
+                    <option value="None">{t("미전직", "None")}</option>
+                    {poe2Classes.find((c) => c.name === poe2Class)?.ascendancies.map((a) => (
+                      <option key={a.name} value={a.name}>{translateClass("poe2", a.name).text}</option>
+                    ))}
+                  </select>
+                </label>
+                {/* 선택한 직업·전직으로 바로 1.0 패시브 트리 시작 */}
+                <button
+                  type="button"
+                  className="poe2-start-go"
+                  disabled={busy}
+                  onClick={() => void startBlankBuild("poe2")}
+                >
+                  {loadingMode === "blank-poe2" ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <Plus size={12} />
+                  )}
+                  <span>{t("이 직업으로 시작", "Start")}</span>
+                </button>
+              </> : <span role="status">{t("직업 목록을 불러오는 중…", "Loading classes…")}</span>}
+            </div>
+          )}
 
           {serverCapacity && (serverCapacity.workersFull || serverCapacity.recommendFull) && (
             <div className="capacity-notice-banner" role="status" style={{ marginTop: 12 }}>

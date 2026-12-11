@@ -287,14 +287,17 @@ const MainApp: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [shouldPollCapacity]);
 
+  async function loadCatalogue(game: GameId) {
+    if (catalogues[game]) return;
+    const cat = await api.catalogue(game);
+    setCatalogues((prev) => ({ ...prev, [game]: cat }));
+  }
+
   // 세션이 열리면 해당 게임 카탈로그 및 PoE2 매커니즘 용어 사전을 자동 로드
   useEffect(() => {
     if (!state) return;
     if (!catalogues[state.game]) {
-      void api
-        .catalogue(state.game)
-        .then((cat) => setCatalogues((prev) => ({ ...prev, [state.game]: cat })))
-        .catch(() => {});
+      void loadCatalogue(state.game).catch(() => {});
     }
     if (state.game === "poe2") {
       ensureKeywords("poe2");
@@ -1565,6 +1568,8 @@ const MainApp: React.FC = () => {
         ) : (
           <HeroIndex
             gamesAvailable={gamesAvailable}
+            poe2Classes={catalogues.poe2?.classes.classes}
+            onLoadPoe2Classes={() => loadCatalogue("poe2")}
             pobVersions={pobVersions}
             serverCapacity={serverCapacity}
             recentBuilds={recentBuilds}
@@ -1998,7 +2003,6 @@ const MainApp: React.FC = () => {
               {activeTab === "tree" && (
                 <TreeCompareStudio
                   state={state}
-                  catalogue={activeCatalogue}
                   treeLayout={treeLayout}
                   recJob={recJob}
                   recError={recError}

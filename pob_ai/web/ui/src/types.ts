@@ -492,6 +492,7 @@ export interface TreeLayoutNode {
   stats: string[];
   ascendancy: string | null;
   linked: number[];
+  arcs?: Record<number, { orbitX: number; orbitY: number }>;
   group: number | null;
   orbit: number | null;
   icon?: string | null;
@@ -553,9 +554,11 @@ export interface TreeClassBackdrop {
 export interface TreeLayout {
   game: GameId;
   treeVersion: string;
+  characterClasses: GameCatalogue["classes"];
   nodes: TreeLayoutNode[];
   ascendancies?: TreeAscendancyBackdrop[];
   centerPortraits?: Record<string, TreeCenterPortrait>;
+  groupCenters?: Record<number, { x: number; y: number }>;
   groups?: TreeGroupBackdrop[];
   classBackdrops?: Record<string, TreeClassBackdrop>;
 }

@@ -49,6 +49,27 @@ def _add_native_names(data: dict[str, Any]) -> None:
     """Index published PoE2 labels under the spellings used by the engine."""
     if data["game"] != "poe2":
         return
+    # Kakao's release preview lists these before the bilingual GGPK export:
+    # https://poe2.kakaogames.com/fullrelease#classes
+    release_classes = {
+        "Duelist": "듀얼리스트",
+        "Master at Arms": "마스터 앳 암즈",
+        "Knight": "나이트",
+        "Shadow": "쉐도우",
+        "Assassin": "어쌔신",
+        "Infiltrator": "인필트레이터",
+    }
+    if release_classes.keys() - data["classes"].keys():
+        for class_name, korean_name in release_classes.items():
+            data["classes"].setdefault(class_name, korean_name)
+        if "kakao-poe2-fullrelease-classes" not in data["sources"]:
+            data["sources"].append("kakao-poe2-fullrelease-classes")
+
+    # Archived trees used the ascendancy's own name for its start node.
+    # Release starts can have distinct names (Invoker now starts at Master of the Elements).
+    for class_name, korean_name in data["classes"].items():
+        data["nodeNames"].setdefault(class_name, korean_name)
+
     for field in ("gems", "items"):
         data[field].update(ascii_aliases(data[field]))
 

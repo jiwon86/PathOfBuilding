@@ -73,25 +73,26 @@
     "poe2": {
       "dictionaries": {
         "config-i18n": {
-          "bytes": 97818,
+          "bytes": 97540,
           "coverage": {
-            "labels": 566,
-            "labelsKo": 565,
+            "labels": 564,
+            "labelsKo": 563,
             "neutralChoices": 5,
             "staticTooltips": 260,
             "staticTooltipsKo": 255,
-            "subSections": 93,
-            "subSectionsKo": 92,
-            "textChoices": 137,
-            "textChoicesKo": 137
+            "subSections": 92,
+            "subSectionsKo": 91,
+            "textChoices": 133,
+            "textChoicesKo": 133
           },
-          "fingerprint": "614ce2ec283d48c85bb940d24df009664821a3d79d1be6bdb4792350796cbe94",
-          "sha256": "fefd0eb9713cacb0044c78bc596318e19d340c0acc81eede5d19ff649017f88c",
+          "fingerprint": "da4a6063c199e6cd7b517b7b40e9d38fc906dee14e6eb8f68d13224d436925ed",
+          "sha256": "8286e589eba715decb0f7df89f0a2a35c52ce12260eb97cc484b0c2574181ce3",
           "sources": [
             "pob-native-options",
             "pob-ai-authored-config-ko",
             "kakao-trade2",
             "poe-game-data-ko",
+            "kakao-poe2-fullrelease-classes",
             "repoe-keywords",
             "poe2db-ko-keywords",
             "repoe-stat-translations"
@@ -105,7 +106,7 @@
             "keywords": 769,
             "termsKo": 749
           },
-          "sha256": "65790ed4b9064facf8277a9c8612138318dc5d479112c3daba8e61629bb39f76",
+          "sha256": "cd501e6a9256a5aadb0bdecdeab55972421488d693ce96f47e3e5bb5ea34c152",
           "sourceCacheFingerprintSha256": "6bd7c33113ebcf885e0636701dedf63da8d0b1e88ce06e9eef882c255d075c56",
           "sourceCacheFormat": 5,
           "sources": [
@@ -116,35 +117,36 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 6290301,
+          "bytes": 6290845,
           "coverage": {
-            "classes": 31,
+            "classes": 37,
             "exactStats": 21138,
             "gems": 1386,
             "items": 3854,
-            "nativeTreeNamesMatched": 4910,
-            "nativeTreeNodeIdsInSource": 1936,
-            "nativeTreeNodeIdsNameMatched": 1932,
-            "nativeTreeNodes": 4914,
-            "nodeNames": 3209,
-            "nodeNamesAddedFromClasses": 6,
+            "nativeTreeNamesMatched": 4831,
+            "nativeTreeNodeIdsInSource": 1894,
+            "nativeTreeNodeIdsNameMatched": 1749,
+            "nativeTreeNodes": 5422,
+            "nodeNames": 3222,
+            "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 0,
             "nodesById": 3007,
             "statTemplates": 22712,
             "supportNamesAddedFromSource": 0
           },
-          "sha256": "a327c36212658dbb2b35e3a9d566bd0f80096c74ab2eb56d72fa8d847203f586",
+          "sha256": "23840aacfd6a1517f7afc169ac800a5d8616dac85306c5a2dc5e926f8e298186",
           "sourceCacheFingerprintSha256": "6bd7c33113ebcf885e0636701dedf63da8d0b1e88ce06e9eef882c255d075c56",
           "sourceCacheFormat": 3,
           "sources": [
             "kakao-trade2",
-            "poe-game-data-ko"
+            "poe-game-data-ko",
+            "kakao-poe2-fullrelease-classes"
           ],
           "unavailableSources": []
         }
       },
       "liveTargetVersion": "0_1",
-      "treeVersion": "0_5"
+      "treeVersion": "1_0"
     }
   }
 }

@@ -7,7 +7,6 @@ import { useI18n } from "../i18n";
 import { PoeAtlasOracleIcon } from "./PoeIcons";
 import type {
   BuildState,
-  GameCatalogue,
   RecommendJobSnapshot,
   RecommendRequestOptions,
   SelectPresetRequest,
@@ -22,7 +21,6 @@ import { RecommendCompareView } from "./RecommendCompareView";
 
 interface Props {
   state: BuildState;
-  catalogue: GameCatalogue | null;
   treeLayout: TreeLayout | null;
   recJob: RecommendJobSnapshot | null;
   recError?: string | null;
@@ -65,7 +63,6 @@ interface Props {
 
 export const TreeCompareStudio: React.FC<Props> = ({
   state,
-  catalogue,
   treeLayout,
   recJob,
   recError,
@@ -134,7 +131,6 @@ export const TreeCompareStudio: React.FC<Props> = ({
           sessionId={state.sessionId}
           deltaSignature={deltaSignature}
           layout={treeLayout}
-          catalogue={catalogue}
           allocatedIds={state.tree.allocatedIds}
           slots={state.slots}
           weaponSets={state.tree.weaponSets}
