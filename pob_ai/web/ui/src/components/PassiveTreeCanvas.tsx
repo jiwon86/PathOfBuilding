@@ -233,11 +233,8 @@ function ensureSheetImage(
     }
     return existing;
   }
-  const sheetVal = atlas.manifest.sheets[sheetKey];
-  if (!sheetVal) return null;
-  const versionToken =
-    atlas.manifest.sheetVersions?.[sheetKey] ?? atlas.manifest.sheetVersions?.[sheetVal];
-  const url = api.treeAssetSheetUrl(atlas.game, atlas.treeVersion, sheetVal, versionToken);
+  const url = api.treeAssetSheetUrl(atlas.manifest, sheetKey);
+  if (!url) return null;
   let img = atlas.byUrl.get(url);
   if (!img) {
     img = new Image();
@@ -578,6 +575,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [atlas, setAtlas] = useState<LoadedAtlas | null>(null);
+  const tooltipAssets = atlas && atlas.game === layout?.game && atlas.treeVersion === layout.treeVersion
+    ? atlas.manifest : undefined;
   const refreshAtlasRef = useRef<() => void>(() => {});
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -3680,6 +3679,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ref={tooltipRef}
               game={layout.game}
               node={hovEff}
+              assets={tooltipAssets}
               unlockPrereqs={hovPrereqs}
               unlocksHiddenNodes={hovUnlocks}
               nodeDelta={hoveredDelta}
@@ -3971,6 +3971,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   <PoePassiveTooltip
                     game={layout.game}
                     node={pinEff}
+                    assets={tooltipAssets}
                     unlockPrereqs={pinPrereqs}
                     unlocksHiddenNodes={pinUnlocks}
                     nodeDelta={hoveredDelta}

@@ -297,6 +297,40 @@ commands["tree.layout"] = function(params)
 					}
 				end
 			end
+			-- 성유(PoE1)·액체 감정(PoE2) 목걸이 할당 레시피 메타데이터 노출
+			local recipe = node.recipe or (baseNode and baseNode.recipe)
+			if type(recipe) == "table" and #recipe > 0 then
+				entry.recipe = support.array({ unpack(recipe) })
+			end
+			-- 키스톤·전직 노터블 서사 텍스트(flavourText) 노출 (PoE1 테이블·PoE2 문자열 모두 줄 배열로 정규화)
+			local rawFlavour = node.flavourText or (baseNode and baseNode.flavourText)
+			if type(rawFlavour) == "string" and rawFlavour:match("%S") then
+				local flines = support.array()
+				for line in (rawFlavour:gsub("\r\n", "\n"):gsub("\r", "\n") .. "\n"):gmatch("(.-)\n") do
+					local trimmed = line:match("^%s*(.-)%s*$")
+					if trimmed ~= "" then
+						flines[#flines + 1] = trimmed
+					end
+				end
+				if #flines > 0 then
+					entry.flavourText = flines
+				end
+			elseif type(rawFlavour) == "table" and #rawFlavour > 0 then
+				local flines = support.array()
+				for _, line in ipairs(rawFlavour) do
+					if type(line) == "string" then
+						for sub in (line:gsub("\r\n", "\n"):gsub("\r", "\n") .. "\n"):gmatch("(.-)\n") do
+							local trimmed = sub:match("^%s*(.-)%s*$")
+							if trimmed ~= "" then
+								flines[#flines + 1] = trimmed
+							end
+						end
+					end
+				end
+				if #flines > 0 then
+					entry.flavourText = flines
+				end
+			end
 			if node.isAttribute and node.options then
 				local opts = support.array()
 				for optIdx, opt in ipairs(node.options) do

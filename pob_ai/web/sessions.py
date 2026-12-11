@@ -36,6 +36,7 @@ from pob_ai.validate import describe, judge
 
 from .combat_presets import CONFIG_PRESETS
 from .item_assets import ItemAssets
+from .item_flavour import lookup_unique_flavour
 from .session_history import (
     BuildSnapshot,
     HistoryConflict,
@@ -64,7 +65,7 @@ _ITEM_STATS = {
 
 
 _MAX_STATE_BLOB_CACHE = 128
-_STATE_BLOB_SCHEMA_VERSION = "v2"
+_STATE_BLOB_SCHEMA_VERSION = "v3"
 
 
 @dataclass(frozen=True)
@@ -1706,7 +1707,7 @@ class WebSessionManager:
         return _encode_blob(layout)
 
     def add_item_icons(self, game: GameId, items: Iterable[dict[str, Any]]) -> None:
-        """Attach local artwork URLs to native item and catalogue rows."""
+        """Attach local artwork URLs and unique flavour text to native item and catalogue rows."""
         for item in items:
             item["iconUrl"] = self._item_assets.icon_url(game, item)
             if game == "poe2" and "runes" in item:
@@ -1714,6 +1715,13 @@ class WebSessionManager:
                     self._item_assets.rune_icon_url(game, name)
                     for name in item["runes"]
                 ]
+            if not item.get("flavourText"):
+                flavour = lookup_unique_flavour(game, item)
+                if flavour is not None:
+                    flavour_en, flavour_ko = flavour
+                    item["flavourText"] = flavour_en
+                    if flavour_ko:
+                        item["flavourTextKo"] = flavour_ko
 
     def compare_item(
         self, session: WebSession, raw: str, slot: str | None = None

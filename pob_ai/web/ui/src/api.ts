@@ -314,19 +314,14 @@ export const api = {
       refresh ? { cache: "reload" } : undefined,
     ),
 
-  treeAssetSheetUrl: (
-    game: GameId,
-    treeVersion: string,
-    sheetKeyOrFile: string,
-    versionToken?: string,
-  ) => {
-    const base =
-      sheetKeyOrFile.startsWith("/") || sheetKeyOrFile.startsWith("http")
-        ? sheetKeyOrFile
-        : `/api/tree-assets/${encodeURIComponent(game)}/${encodeURIComponent(treeVersion)}/sheet/${encodeURIComponent(sheetKeyOrFile)}`;
-    if (!versionToken) return base;
-    const sep = base.includes("?") ? "&" : "?";
-    return `${base}${sep}v=${encodeURIComponent(versionToken)}`;
+  treeAssetSheetUrl: (manifest: TreeAssetManifest, sheetKey: string) => {
+    const file = manifest.sheets[sheetKey];
+    if (!file) return null;
+    const base = file.startsWith("/") || file.startsWith("http")
+      ? file
+      : `/api/tree-assets/${encodeURIComponent(manifest.game)}/${encodeURIComponent(manifest.treeVersion)}/sheet/${encodeURIComponent(file)}`;
+    const version = manifest.sheetVersions?.[sheetKey] ?? manifest.sheetVersions?.[file];
+    return version ? `${base}${base.includes("?") ? "&" : "?"}v=${encodeURIComponent(version)}` : base;
   },
 
   patchCharacter: (

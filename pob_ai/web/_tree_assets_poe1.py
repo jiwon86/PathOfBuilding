@@ -85,6 +85,16 @@ def read_poe1(
                 standalone[key] = _png_rect(path)
                 sheets[filename] = path
 
+    # PoE1 성유(*Oil.png) 단독 아이콘을 수집해 패시브 툴팁 레시피 표시에 제공한다.
+    oils = categories.setdefault("oils", {})
+    for path in sorted(data_dir.glob("*Oil.png")):
+        if path.is_file():
+            rect = _png_rect(path)
+            rect["sheetW"] = rect["w"]
+            rect["sheetH"] = rect["h"]
+            oils[path.stem] = rect
+            sheets[path.name] = path
+
     legion_dir = data_dir / "legion"
     legion_sprites = legion_dir / "tree-legion.lua"
     if legion_sprites.is_file():

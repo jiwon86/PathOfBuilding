@@ -1,6 +1,6 @@
 // 인게임 Path of Exile 1 & 2 원본 규격을 따르는 패시브/아이템 툴팁 컴포넌트 (KOR 공식 번역 · 임시 번역 · 원문 보기 지원)
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Loader2 } from "lucide-react";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
@@ -15,9 +15,12 @@ import type {
   NodeDeltaResponse,
   NodeStatDelta,
   SlotRuneEntry,
+  TreeAssetManifest,
   TreeLayoutNode,
 } from "../types";
 import { cleanPoBModTags, tooltipModLines, type ItemModDiff, type ModChange } from "./itemModDiff";
+import { FlavourText, useFlavourText } from "./FlavourText";
+import { PassiveAnointRecipe } from "./PassiveAnointRecipe";
 import { PoeKeywordText } from "./PoeKeywords";
 import { slotPlaceholderUrl } from "./SlotSilhouette";
 
@@ -252,6 +255,7 @@ function useAutoTempTranslate(
   const [mtBusy, setMtBusy] = useState(false);
   const [mtErr, setMtErr] = useState<string | null>(null);
   const attemptedSigRef = useRef<string>("");
+  const requestId = useRef(0);
   const textsRef = useRef(texts);
   textsRef.current = texts;
   const sig = texts.length > 0 ? `${game}\u0000${texts.join("\u0000")}` : "";
@@ -260,49 +264,42 @@ function useAutoTempTranslate(
     setMtErr(null);
     setMtBusy(false);
     attemptedSigRef.current = "";
+    return () => { requestId.current += 1; };
   }, [resetKey]);
+
+  const translate = useCallback(async (signature: string, source: string[]) => {
+    const id = ++requestId.current;
+    attemptedSigRef.current = signature;
+    setMtBusy(true);
+    setMtErr(null);
+    const res = await requestTempTranslate(game, source);
+    // 원문을 보는 동안에도 같은 항목의 요청을 마무리하고, 이전 항목의 응답은 버린다.
+    if (id !== requestId.current) return;
+    setMtBusy(false);
+    if (!res.ok) setMtErr(res.error || "임시 번역 실패");
+  }, [game, requestTempTranslate]);
 
   useEffect(() => {
     if (!enabled || !sig || attemptedSigRef.current === sig) return;
-    let alive = true;
-    // 짧은 80ms 디바운스로 스쳐 지나가는 툴팁의 불필요한 번역 호출을 막는다.
+    // 짧게 스쳐 지나간 툴팁은 번역을 요청하지 않는다.
     const timer = window.setTimeout(() => {
-      attemptedSigRef.current = sig;
-      setMtBusy(true);
-      setMtErr(null);
-      void requestTempTranslate(game, textsRef.current).then((res) => {
-        if (!alive) return;
-        setMtBusy(false);
-        if (!res.ok) {
-          setMtErr(res.error || "임시 번역 실패");
-        }
-      });
+      if (attemptedSigRef.current !== sig) void translate(sig, textsRef.current);
     }, 80);
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [enabled, game, sig, requestTempTranslate]);
+    return () => window.clearTimeout(timer);
+  }, [enabled, sig, resetKey, translate]);
 
-  const handleTempTranslate = async (e: React.MouseEvent) => {
+  const handleTempTranslate = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (mtBusy || textsRef.current.length === 0) return;
-    attemptedSigRef.current = sig;
-    setMtBusy(true);
-    setMtErr(null);
-    const res = await requestTempTranslate(game, textsRef.current);
-    setMtBusy(false);
-    if (!res.ok) {
-      setMtErr(res.error || "임시 번역 실패");
-    }
+    if (!mtBusy && textsRef.current.length) void translate(sig, textsRef.current);
   };
 
-  return { mtBusy, mtErr, handleTempTranslate };
+  return { mtBusy, mtErr: enabled ? mtErr : null, handleTempTranslate };
 }
 
 interface PassiveTooltipProps {
   game: GameId;
   node: TreeLayoutNode;
+  assets?: TreeAssetManifest;
   statusText: string;
   statusKind: "added" | "refunded" | "allocated" | "unallocated";
   /** 이 노드를 해금하는 데 필요한 선행 노드 목록 */
@@ -325,6 +322,7 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
     {
       game,
       node,
+      assets,
       statusText,
       statusKind,
       unlockPrereqs,
@@ -352,6 +350,8 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
     const tr = translateNode(game, node);
     const rawLines = parseRawStatLines(node.stats);
     const useKoText = isKo && !showOriginal;
+    const flavour = useFlavourText(game, useKoText, node.flavourText);
+    const pending = Array.from(new Set([...tr.untranslatedTexts, ...flavour.untranslated]));
     const displayName = !useKoText ? node.name || `Node #${node.id}` : tr.name.text;
     const displayStats = !useKoText
       ? rawLines.map((l) => ({ ...l, original: l.text, origin: "en" as const }))
@@ -361,7 +361,7 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
     const { mtBusy, mtErr, handleTempTranslate } = useAutoTempTranslate(
       isKo && !showOriginal,
       game,
-      tr.untranslatedTexts,
+      pending,
       `${game}:node:${node.id}`,
       requestTempTranslate,
     );
@@ -425,6 +425,17 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
             <div className="poe-tt-reminder">
               {isKo && !showOriginal ? "직접 스탯 없음" : "No direct stat modifiers"}
             </div>
+          )}
+
+          {node.recipe && node.recipe.length > 0 && (
+            <PassiveAnointRecipe game={game} recipe={node.recipe} useKo={useKoText} assets={assets} />
+          )}
+
+          {flavour.lines.length > 0 && (
+            <>
+              <PoeDivider tone={theme} />
+              <FlavourText lines={flavour.lines} />
+            </>
           )}
 
           {/* 불길한 주얼 소켓 및 조건부 히든 해금 조건·대상 안내 */}
@@ -617,7 +628,7 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
                   <Loader2 size={10} className="spin" /> 임시 번역 중...
                 </span>
               )}
-              {!showOriginal && !mtBusy && tr.hasUntranslated && (
+              {!showOriginal && !mtBusy && pending.length > 0 && (
                 <button
                   type="button"
                   className="poe-tt-btn poe-tt-btn-mt"
@@ -626,7 +637,7 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
                   <Languages size={10} /> 임시 번역
                 </button>
               )}
-              {!showOriginal && !mtBusy && tr.hasMt && (
+              {!showOriginal && !mtBusy && (tr.hasMt || flavour.hasMt) && (
                 <span className="poe-tt-origin-note is-mt-applied">임시 번역 적용됨</span>
               )}
             </div>
@@ -1252,6 +1263,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     const showBase = Boolean(baseName && baseName !== name && !name.includes(baseName));
     const useKo = isKo && !showOriginal;
 
+    const flavour = useFlavourText(game, useKo, item?.flavourText, item?.flavourTextKo);
     const trName = translateItemName(game, name);
     const trBase = baseName ? translateItemName(game, baseName) : null;
     const trRunes = runes.map((r) => translateItemName(game, r));
@@ -1285,7 +1297,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       );
     };
 
-    const untranslated: string[] = [];
+    const untranslated = [...flavour.untranslated];
     if (isKo) {
       if (rar !== "RARE" && trName.origin === "en" && /[a-zA-Z]/.test(trName.original)) {
         untranslated.push(trName.original);
@@ -1304,6 +1316,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     }
     const uniqueUntranslated = Array.from(new Set(untranslated));
     const hasMt =
+      flavour.hasMt ||
       trName.origin === "mt" ||
       trBase?.origin === "mt" ||
       trRunes.some((r) => r.origin === "mt") ||
@@ -1837,6 +1850,13 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
                 {sec}
               </React.Fragment>
             ))}
+
+            {flavour.lines.length > 0 && (
+              <>
+                <PoeDivider tone={theme} />
+                <FlavourText lines={flavour.lines} />
+              </>
+            )}
 
             {footerSlot && (
               <>
@@ -2713,11 +2733,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                 {tooltip.flavourText && tooltip.flavourText.length > 0 && (
                   <>
                     <PoeDivider tone={theme} />
-                    <div className="poe-tt-flavour">
-                      {tooltip.flavourText.map((line, idx) => (
-                        <div key={idx}>{line}</div>
-                      ))}
-                    </div>
+                    <FlavourText lines={tooltip.flavourText} />
                   </>
                 )}
               </>

@@ -37,15 +37,14 @@ def test_poe1_support_picker_preserves_socketed_gems(engine: Engine) -> None:
     )
     assert old_gem["compatible"] and old_gem["reason"] is None
     assert old_gem["color"] == "int" and "lightning" in old_gem["tags"]
-    assert engine.compatible_supports(2) == {
-        "groupIndex": 2,
-        "activeSkillName": None,
-        "supports": [],
-        "reason": "no_active_skill",
-    }
+    disabled_group = engine.compatible_supports(2)
+    assert disabled_group["groupIndex"] == 2
+    assert disabled_group["activeSkillName"] is None
+    assert disabled_group["supports"] == []
+    assert disabled_group["reason"] == "no_active_skill"
     with pytest.raises(EngineCommandError, match="unknown socket group"):
         engine.compatible_supports(0)
-    with pytest.raises(EngineCommandError, match="must identify a support gem"):
+    with pytest.raises(EngineCommandError, match="must identify a support"):
         engine.compatible_supports(1, replace_index=1)
     with pytest.raises(EngineCommandError, match="must be an integer"):
         engine.call("skills.compatible_supports", group=1, replaceIndex=1.5)

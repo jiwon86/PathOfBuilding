@@ -20,7 +20,12 @@ from zstandard import ZstdError
 from pob_ai.engine import default_repo_root, resolve_repo_root
 from pob_ai.games import GameId
 
-from ._dds_sprite import slice_origin, write_sprite_sheet, write_sprite_slice
+from ._dds_sprite import (
+    sheet_dimensions,
+    slice_origin,
+    write_sprite_sheet,
+    write_sprite_slice,
+)
 from ._tree_assets_poe1 import read_poe1
 from ._tree_data_lua import read_tree_table
 
@@ -38,7 +43,7 @@ _States = dict[str, _Rect]
 _SpriteMap = dict[str, _States]
 _IMAGE_SUFFIXES = {".png", ".jpg", ".webp"}
 _VERSION = re.compile(r"[0-9]+_[0-9]+(?:_[a-z]+)*")
-_DDS_SIZE = re.compile(r"_(\d+)_(\d+)_BC[17]\.dds\.zst$")
+_DDS_SIZE = re.compile(r"_(\d+)_(\d+)_(?:BC[17]|RGBA)\.dds\.zst$")
 _FRAME_STATES = {"alloc": "alloc", "unalloc": "unalloc", "path": "canAlloc"}
 _FRAMES = {
     "Normal": ("PSSkillFrameActive", "PSSkillFrame", "PSSkillFrameHighlighted"),
@@ -114,7 +119,12 @@ _POE2_CENTER_BACKGROUNDS = ("BGTree", "BGTreeActive")
 def _poe1(
     directory: Path, version: str
 ) -> tuple[
-    _SpriteMap, _SpriteMap, dict[str, _Rect], dict[str, _Rect], dict[str, _SheetSource]
+    _SpriteMap,
+    _SpriteMap,
+    dict[str, _Rect],
+    dict[str, _Rect],
+    dict[str, _Rect],
+    dict[str, _SheetSource],
 ]:
     categories, sources = read_poe1(directory.parent, version)
     icons: _SpriteMap = {}
@@ -225,13 +235,65 @@ def _poe1(
         if bg_rect := group_atlas.get(name) or standalone_assets.get(name):
             backgrounds[name] = bg_rect
 
+    oils: dict[str, _Rect] = dict(categories.get("oils", {}))
     return (
         icons,
         frames,
         portraits,
         backgrounds,
+        oils,
         {name: _SheetSource(path) for name, path in sources.items()},
     )
+
+
+def _version_sort_key(path: Path) -> tuple[int, ...]:
+    parts = [int(token) for token in path.name.split("_") if token.isdigit()]
+    return tuple(parts)
+
+
+def _find_poe2_fallback_oils(
+    directory: Path,
+) -> tuple[Path, Path, str] | None:
+    """현재 PoE2 트리 버전에 oils DDS 시트가 없으면 형제 최신 버전의 시트와 메타 파일을 찾는다."""
+    parent = directory.parent
+    if not parent.is_dir():
+        return None
+    candidates = [
+        d for d in parent.iterdir() if d.is_dir() and d != directory and _VERSION.fullmatch(d.name)
+    ]
+    candidates.sort(key=_version_sort_key, reverse=True)
+    for sibling in candidates:
+        for dds in sorted(sibling.glob("oils_*_RGBA.dds.zst")):
+            meta = sibling / "tree.json"
+            if not meta.is_file():
+                meta = sibling / "tree.lua"
+            if meta.is_file():
+                return dds, meta, dds.name
+    return None
+
+
+def _read_poe2_oils_coords(meta_path: Path, dds_name: str) -> dict[str, int] | None:
+    """PoE2 tree.json 또는 tree.lua에서 oils 스프라이트 슬라이스 인덱스 맵을 추출한다."""
+    if meta_path.suffix == ".json":
+        parsed = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        coords = (parsed.get("ddsCoords") or {}).get(dds_name)
+        if isinstance(coords, dict):
+            return {str(k): int(v) for k, v in coords.items() if isinstance(v, int)}
+        return None
+    # tree.lua 전체를 Lua로 다시 파싱하지 않고 oils 테이블 블록만 빠르게 추출한다.
+    text = meta_path.read_text(encoding="utf-8", errors="ignore")
+    marker = f'["{dds_name}"]={{'
+    pos = text.find(marker)
+    if pos < 0:
+        return None
+    end = text.find("}", pos + len(marker))
+    if end < 0:
+        return None
+    block = text[pos + len(marker) : end]
+    coords: dict[str, int] = {}
+    for m in re.finditer(r"([A-Za-z0-9_]+)\s*=\s*(\d+)", block):
+        coords[m.group(1)] = int(m.group(2))
+    return coords or None
 
 
 def _poe2_art_data(directory: Path) -> dict[str, Any]:
@@ -267,7 +329,12 @@ def _poe2_art_data(directory: Path) -> dict[str, Any]:
 def _poe2(
     directory: Path,
 ) -> tuple[
-    _SpriteMap, _SpriteMap, dict[str, _Rect], dict[str, _Rect], dict[str, _SheetSource]
+    _SpriteMap,
+    _SpriteMap,
+    dict[str, _Rect],
+    dict[str, _Rect],
+    dict[str, _Rect],
+    dict[str, _SheetSource],
 ]:
     data = _poe2_art_data(directory)
     overlays = data.get("nodeOverlay") or {
@@ -311,6 +378,7 @@ def _poe2(
     assets: dict[str, _Rect] = {}
     portraits: dict[str, _Rect] = {}
     backgrounds: dict[str, _Rect] = {}
+    oils: dict[str, _Rect] = {}
     sources: dict[str, _SheetSource] = {}
     if sprites := data.get("spriteCoords"):
         for filename, coords in sprites.items():
@@ -359,9 +427,11 @@ def _poe2(
             )
             else None
         )
+        is_oils = filename.startswith("oils_") and filename.endswith("_RGBA.dds.zst")
         match = _DDS_SIZE.search(filename)
         if not match or (
             mode is None
+            and not is_oils
             and not sheet_portraits
             and not sheet_slice_bgs
             and not sheet_group_bgs
@@ -374,6 +444,29 @@ def _poe2(
             raise TreeAssetError(
                 f"missing native asset sheet {filename} for {directory.name}"
             )
+
+        if is_oils:
+            oil_sheet_name = filename.removesuffix(".dds.zst") + ".png"
+            slice_indices = [
+                int(pos) if isinstance(pos, int) else int(pos[4])
+                for pos in coords.values()
+            ]
+            if slice_indices:
+                sheet_w, sheet_h = sheet_dimensions(width, height, max(slice_indices))
+                sources[oil_sheet_name] = _SheetSource(source)
+                for asset, position in coords.items():
+                    idx = int(position) if isinstance(position, int) else int(position[4])
+                    left, top = slice_origin(width, height, idx)
+                    oils[str(asset)] = {
+                        "sheet": oil_sheet_name,
+                        "x": left,
+                        "y": top,
+                        "w": width,
+                        "h": height,
+                        "sheetW": sheet_w,
+                        "sheetH": sheet_h,
+                    }
+            continue
 
         if sheet_portraits or sheet_slice_bgs:
             stem = filename.removesuffix(".dds.zst")
@@ -432,6 +525,27 @@ def _poe2(
                     icons.setdefault(asset, {}).setdefault(state, rect)
             elif mode:
                 icons.setdefault(asset, {})[mode] = rect
+    # PoE2 1.0처럼 최신 트리 폴더에 oils DDS가 아직 없으면 형제 최신 버전(예: 0_5)의 oils 시트를 폴백 사용한다.
+    if not oils and (fallback := _find_poe2_fallback_oils(directory)) is not None:
+        dds_path, meta_path, dds_name = fallback
+        match = _DDS_SIZE.search(dds_name)
+        oil_coords = _read_poe2_oils_coords(meta_path, dds_name) if match else None
+        if match and oil_coords:
+            width, height = map(int, match.groups())
+            oil_sheet_name = dds_name.removesuffix(".dds.zst") + ".png"
+            sheet_w, sheet_h = sheet_dimensions(width, height, max(oil_coords.values()))
+            sources[oil_sheet_name] = _SheetSource(dds_path)
+            for asset, idx in oil_coords.items():
+                left, top = slice_origin(width, height, idx)
+                oils[asset] = {
+                    "sheet": oil_sheet_name,
+                    "x": left,
+                    "y": top,
+                    "w": width,
+                    "h": height,
+                    "sheetW": sheet_w,
+                    "sheetH": sheet_h,
+                }
     frames = {
         key: {
             browser_state: assets[native_name]
@@ -440,7 +554,7 @@ def _poe2(
         }
         for key, overlay in overlays.items()
     }
-    return icons, frames, portraits, backgrounds, sources
+    return icons, frames, portraits, backgrounds, oils, sources
 
 
 def _tree_directory(game: GameId, tree_version: str) -> Path:
@@ -461,6 +575,10 @@ def _input_stamps(game: GameId, directory: Path) -> dict[Path, str]:
             *directory.glob("*.dds.zst"),
             *directory.glob("*.webp"),
         ]
+        # 현재 버전에 oils 시트가 없을 때 폴백 사용하는 형제 버전 oils 시트도 변경 감지·토큰 대상에 포함한다.
+        if not any(directory.glob("oils_*_RGBA.dds.zst")):
+            if (fallback := _find_poe2_fallback_oils(directory)) is not None:
+                paths.append(fallback[0])
     else:
         data_dir = directory.parent
         paths = [
@@ -485,13 +603,14 @@ def _sheet_token(source: _SheetSource, stamp: str) -> str:
 def _build_tree_sprites(
     game: GameId, tree_version: str, directory: Path, stamps: dict[Path, str]
 ) -> _TreeSprites:
-    icons, frames, portraits, backgrounds, sources = (
+    icons, frames, portraits, backgrounds, oils, sources = (
         _poe2(directory) if game == "poe2" else _poe1(directory, tree_version)
     )
     frames = {key: states for key, states in frames.items() if states}
     sheets = sorted(
         {rect["sheet"] for rect in portraits.values()}
         | {rect["sheet"] for rect in backgrounds.values()}
+        | {rect["sheet"] for rect in oils.values()}
         | {
             rect["sheet"]
             for states in (*icons.values(), *frames.values())
@@ -513,6 +632,7 @@ def _build_tree_sprites(
             "frames": frames,
             "ascendancies": portraits,
             "backgrounds": backgrounds,
+            "oils": oils,
         },
         {name: sources[name] for name in sheets},
         stamps,

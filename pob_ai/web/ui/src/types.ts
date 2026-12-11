@@ -202,6 +202,8 @@ export interface JewelRadiusInfo {
 }
 
 export interface ItemSummary {
+  flavourText?: string[];
+  flavourTextKo?: string[];
   id?: number;
   name: string;
   title?: string;
@@ -582,6 +584,9 @@ export interface TreeLayoutNode {
   sinister?: boolean;
   /** 패시브 트리에 연결되지 않고 성유(주입)로만 부여되는 히든 성유 전용 노드 */
   isAnointOnly?: boolean;
+  /** 주입 재료의 네이티브 순서와 중복을 그대로 유지한다. */
+  recipe?: string[];
+  flavourText?: string[];
 }
 
 export interface TreeAscendancyBackdrop {
@@ -652,6 +657,7 @@ export interface TreeAssetManifest {
   treeVersion: string;
   sheets: Record<string, string>;
   sheetVersions?: Record<string, string>;
+  oils?: Record<string, TreeSpriteRect & { sheetW: number; sheetH: number }>;
   icons: Record<
     string,
     {

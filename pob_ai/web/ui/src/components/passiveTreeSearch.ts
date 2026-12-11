@@ -1,4 +1,5 @@
 import type { TranslatedNodeResult } from "../gameI18n";
+import { passiveAnointMaterial } from "../passiveAnoint";
 import { passiveUnlockAscendancy } from "../passiveNodeUnlock";
 import type { GameId, TreeLayout, TreeLayoutNode } from "../types";
 import { getPassiveSpecialBadges } from "./PoeTooltip";
@@ -15,6 +16,10 @@ export function indexPassiveNodes(
     if (node.type === "OnlyImage" || node.type === "ClassStart" ||
       (layout.game === "poe2" && node.type === "Mastery")) continue;
     const fields = [node.name, ...node.stats, passiveUnlockAscendancy(node) ?? ""];
+    for (const key of new Set(node.recipe)) {
+      const material = passiveAnointMaterial(layout.game, key);
+      fields.push(key, material.en, material.fullEn, material.ko, material.fullKo);
+    }
     for (const badge of getPassiveSpecialBadges(node, false, false)) fields.push(badge.label);
     if (isKo) {
       for (const badge of getPassiveSpecialBadges(node, true, false)) fields.push(badge.label);

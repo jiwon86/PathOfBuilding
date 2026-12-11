@@ -257,6 +257,7 @@ interface GameI18nContextValue {
   translateItemName: (game: GameId, name: string) => TranslatedText;
   translateNodeName: (game: GameId, name: string) => TranslatedText;
   translateStatLine: (game: GameId, line: string) => TranslatedText;
+  translateFlavourLine: (game: GameId, line: string) => TranslatedText;
   translateNode: (game: GameId, node: TreeLayoutNode) => TranslatedNodeResult;
   requestTempTranslate: (
     game: GameId,
@@ -280,6 +281,7 @@ const GameI18nContext = createContext<GameI18nContextValue>({
   translateItemName: (_g, name) => EMPTY_TEXT(name),
   translateNodeName: (_g, name) => EMPTY_TEXT(name),
   translateStatLine: (_g, line) => EMPTY_TEXT(line),
+  translateFlavourLine: (_g, line) => EMPTY_TEXT(line),
   translateNode: (_g, node) => ({
     name: EMPTY_TEXT(node.name || `Node #${node.id}`),
     stats: splitPassiveStatLines(node.stats).map((s) => ({
@@ -433,6 +435,14 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       return EMPTY_TEXT(trimmed);
     },
     [compiled, isKo, lookupMt],
+  );
+
+  const translateFlavourLine = useCallback(
+    (game: GameId, line: string): TranslatedText => {
+      const mt = isKo && lookupMt(game, line.trim());
+      return mt ? { text: mt, original: line, origin: "mt" } : EMPTY_TEXT(line);
+    },
+    [isKo, lookupMt],
   );
 
   const translateStatLine = useCallback(
@@ -677,6 +687,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     translateItemName,
     translateNodeName,
     translateStatLine,
+    translateFlavourLine,
     translateNode,
     requestTempTranslate,
   };
