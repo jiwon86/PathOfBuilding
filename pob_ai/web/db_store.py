@@ -157,9 +157,7 @@ class DbStore:
         try:
             data = json.loads(path.read_bytes())
         except (OSError, ValueError, RecursionError) as exc:
-            raise DbUnavailableError(
-                f"{game} DB 매니페스트를 읽지 못했습니다"
-            ) from exc
+            raise DbUnavailableError(f"{game} DB 매니페스트를 읽지 못했습니다") from exc
         if (
             not isinstance(data, dict)
             or data.get("schemaVersion") != SCHEMA_VERSION
@@ -444,9 +442,7 @@ class DbStore:
         try:
             index = json.loads(self.get_index_blob(game).raw)
         except (ValueError, RecursionError) as exc:
-            raise DbUnavailableError(
-                f"{game} DB 인덱스를 파싱하지 못했습니다"
-            ) from exc
+            raise DbUnavailableError(f"{game} DB 인덱스를 파싱하지 못했습니다") from exc
         return {
             (category, row["id"]): row
             for category in _VALID_CATEGORIES
