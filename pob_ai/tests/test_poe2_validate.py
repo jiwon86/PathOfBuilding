@@ -258,3 +258,24 @@ def test_gem_audit_reads_the_catalogue_once_per_pob_release(
         first[("Spark", False)] = spark  # type: ignore[index]
     with pytest.raises(TypeError):
         spark.character_levels[20] = 1  # type: ignore[index]
+
+
+@pytest.mark.skipif(not HAS_POB2, reason="PoB2 checkout required")
+def test_a_gem_an_item_also_grants_is_no_granted_skill(poe2_engine: Engine) -> None:
+    """PoE2 1.0 lists Spark as a gem and as an item's skill; a socketed Spark is legal."""
+    e = poe2_engine
+    e.new_build("Spark is a gem")
+    e.set_level(90)
+    e.set_class("Sorceress", "Stormweaver")
+    listed = [
+        g
+        for g in e.gems(types=True)
+        if (g["name"], bool(g.get("support"))) == ("Spark", False)
+    ]
+    assert {bool(g.get("fromItem")) for g in listed} == {False, True}
+    assert profile._poe2_gem_facts(e)[("Spark", False)].granted_by is None
+
+    e.set_skills([{"gems": [{"name": "Spark", "level": 20, "quality": 0}]}])
+    prof = describe(e)
+    assert not prof.get("manualGrantedSkills")
+    assert not any(f.rule == "granted-skill" for f in judge(prof))

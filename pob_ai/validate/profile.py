@@ -467,29 +467,45 @@ def _poe2_gem_facts(engine: Engine) -> Mapping[tuple[str, bool], _GemFacts]:
     with _GEM_FACTS_LOCK:
         facts = _GEM_FACTS.get(key)
         if facts is None:
+            listed: dict[tuple[str, bool], list[dict[str, Any]]] = {}
+            for gem in engine.gems(types=True, requirements=True):
+                listed.setdefault((gem["name"], bool(gem.get("support"))), []).append(
+                    gem
+                )
             facts = MappingProxyType(
-                {
-                    (gem["name"], bool(gem.get("support"))): _GemFacts(
-                        granted_by=(
-                            "item"
-                            if gem.get("fromItem")
-                            else "tree"
-                            if gem.get("fromTree")
-                            else None
-                        ),
-                        character_levels=MappingProxyType(
-                            {
-                                int(entry["level"]): int(entry["character"])
-                                for entry in gem.get("requirements", ())
-                                if "level" in entry and "character" in entry
-                            }
-                        ),
-                    )
-                    for gem in engine.gems(types=True, requirements=True)
-                }
+                {name: _facts_of_name(gems) for name, gems in listed.items()}
             )
             _GEM_FACTS[key] = facts
     return facts
+
+
+def _facts_of_name(gems: list[dict[str, Any]]) -> _GemFacts:
+    """One name's facts, whatever order the catalogue lists its entries in.
+
+    PoE2 lists some names twice: Spark and Ember Fusillade are gems and also skills an item
+    grants. A gem with the name can be socketed, so the name is no granted skill, and its
+    level requirements are the gem's.
+    """
+    socketable = [
+        gem for gem in gems if not gem.get("fromItem") and not gem.get("fromTree")
+    ]
+    if socketable:
+        granted_by = None
+    elif any(gem.get("fromItem") for gem in gems):
+        granted_by = "item"
+    else:
+        granted_by = "tree"
+    source = (socketable or gems)[0]
+    return _GemFacts(
+        granted_by=granted_by,
+        character_levels=MappingProxyType(
+            {
+                int(entry["level"]): int(entry["character"])
+                for entry in source.get("requirements", ())
+                if "level" in entry and "character" in entry
+            }
+        ),
+    )
 
 
 def _poe2_gem_audit(
