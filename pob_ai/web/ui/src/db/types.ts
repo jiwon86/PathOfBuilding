@@ -30,7 +30,21 @@ export interface DbSnapshotMeta {
   counts: Record<DbCategory, number>;
 }
 export interface DbDiffEntry {
-  category: DbCategory; id: string; name: string; nameKo?: string | null; iconUrl?: string | null; direction: ChangeDirection; changes: DbDiffChange[];
+  category: DbCategory;
+  id: string;
+  name: string;
+  nameKo?: string | null;
+  iconUrl?: string | null;
+  direction: ChangeDirection;
+  changes: DbDiffChange[];
+  /** 동명 항목 구분용 선택 메타데이터 (백엔드 entry_labels 제공) */
+  itemType?: string | null;
+  kind?: string | null;
+  support?: boolean | null;
+  color?: GemSocketColor | null;
+  tier?: number | null;
+  ascendancy?: string | null;
+  subLabel?: string | null;
 }
 export interface DbPatchDiff {
   schemaVersion: number; game: GameId; fromSnapshotId: string; toSnapshotId: string; fromLabel: string; toLabel: string;

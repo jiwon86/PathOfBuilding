@@ -1642,12 +1642,13 @@ table.cmp-table th {
   gap: 3px;
 }
 
-/* 원본 PoE 모드 블루 (#8888ff) */
+/* 원본 PoE 모드 블루 (#8888ff) — 다중 줄 PoB 설명(\n)이 한 줄로 붙지 않도록 pre-line 유지 */
 .poe-tt-mod {
   color: #8888ff;
   font-size: 12.5px;
   line-height: 1.42;
   text-align: center;
+  white-space: pre-line;
   word-break: keep-all;
   overflow-wrap: break-word;
 }
@@ -10051,34 +10052,39 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   color: var(--text-muted);
 }
 
-/* 비교 창에서만 변경된 옵션을 강조한다. 키워드 버튼의 점선 밑줄은 유지한다. */
-.item-cmp-col .poe-tt-mod.is-diff-removed {
+/* 비교 창 및 패치 이력 호버 툴팁에서 변경된 옵션을 빗금·색상으로 강조한다. 키워드 버튼의 점선 밑줄은 유지한다. */
+.poe-tt-mod.is-diff-removed,
+.poe-tt-prop-diff-row .is-diff-removed {
   color: #c98a88;
 }
 
-.item-cmp-col .is-diff-removed,
-.item-cmp-col .is-diff-removed .poe-kw-link {
+.poe-tt-mod.is-diff-removed,
+.poe-tt-mod.is-diff-removed .poe-kw-link,
+.poe-tt-prop-diff-row .is-diff-removed {
   text-decoration: line-through;
 }
 
-.item-cmp-col .poe-tt-mod.is-diff-replaced {
+.poe-tt-mod.is-diff-replaced {
   opacity: 0.78;
 }
 
-.item-cmp-col .poe-tt-mod.is-diff-added,
-.item-cmp-col .poe-tt-mod.is-diff-upgraded {
+.poe-tt-mod.is-diff-added,
+.poe-tt-mod.is-diff-upgraded,
+.poe-tt-prop-diff-row .is-diff-upgraded {
   color: #83dfa2;
 }
 
-.item-cmp-col .poe-tt-mod.is-diff-downgraded {
+.poe-tt-mod.is-diff-downgraded,
+.poe-tt-prop-diff-row .is-diff-downgraded {
   color: #ff9c79;
 }
 
-.item-cmp-col .poe-tt-mod.is-diff-changed {
+.poe-tt-mod.is-diff-changed,
+.poe-tt-prop-diff-row .is-diff-changed {
   color: #e6cd9d;
 }
 
-.item-cmp-col .poe-tt-diff-badge {
+.poe-tt-diff-badge {
   display: inline-block;
   margin-inline-start: 5px;
   padding: 0 4px;
@@ -10091,6 +10097,71 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   line-height: 1.4;
   vertical-align: 1px;
   white-space: nowrap;
+}
+
+.poe-tt-patch-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 11px;
+  color: #d6cfc2;
+}
+
+.poe-tt-patch-pill {
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.poe-tt-patch-pill.dir-buff,
+.poe-tt-patch-pill.dir-added {
+  background: rgba(74, 222, 128, 0.16);
+  color: #83dfa2;
+  border: 1px solid rgba(74, 222, 128, 0.4);
+}
+.poe-tt-patch-pill.dir-nerf,
+.poe-tt-patch-pill.dir-removed {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+}
+.poe-tt-patch-pill.dir-adjusted {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fde68a;
+  border: 1px solid rgba(251, 191, 36, 0.4);
+}
+
+.poe-tt-prop-diffs {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+
+.poe-tt-prop-diff-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.poe-tt-prop-diff-row .k {
+  color: #9e9688;
+}
+.poe-tt-prop-diff-row .vals {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.poe-tt-prop-diff-row .arrow {
+  color: #7d776d;
 }
 
 .item-cmp-empty {

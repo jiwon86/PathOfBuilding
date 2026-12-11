@@ -34,9 +34,10 @@ export async function readIndex(game: GameId, signal: AbortSignal) {
   setEdition(game, [index.historyMeta?.latestSnapshotId, index.pobVersion, index.treeVersion].join("/"));
   return index;
 }
-export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=4";
+// 스키마 확장(v5: 패치 디프 아이콘·한글명·구분 메타 일관 첨부 및 절대 정수 필드 numericPct 제거) 배포 시 CDN 구 캐시 우회
+export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=5";
 export const diffPath = (game: GameId, from: string, to: string) =>
-  "/api/db/" + game + "/diff?" + new URLSearchParams({ from, to });
+  "/api/db/" + game + "/diff?" + new URLSearchParams({ from, to, v: "2" });
 
 function validDiff(diff: DbPatchDiff | null | undefined, game: GameId) {
   return diff?.schemaVersion === 1 && diff.game === game && typeof diff.fromSnapshotId === "string"
@@ -123,7 +124,7 @@ function getDetail(path: string, category: DbCategory, signal: AbortSignal) {
   return entry.promise.finally(() => signal.removeEventListener("abort", release));
 }
 export function detailPath(game: GameId, category: DbCategory, id: string) {
-  return "/api/db/" + game + "/" + category + "/" + encodeURIComponent(id) + "?v=3";
+  return "/api/db/" + game + "/" + category + "/" + encodeURIComponent(id) + "?v=4";
 }
 export function isDetailCached(game: GameId, category: DbCategory, id: string) {
   return details.has(detailPath(game, category, id));

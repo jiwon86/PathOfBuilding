@@ -28,7 +28,7 @@ Path of Building 업스트림 업데이트는 게임 패치보다 며칠~몇 주
 [공식 PoB1/PoB2 체크아웃] ──▶ build_db_bundle.py ──▶ 정적 DB 번들 (워커 점유 0)
   (POE2_REVISION 고정)       (Lua db.lua +          • index / items / gems / socketables .json.gz
                               db_history.py)        • details.sqlite (단건 조회 전용)
-                                                    • history.json.gz + tree-layout.json.gz
+                                                    • history.json.gz + diff-names-ko.json.gz + tree-layout.json.gz
 ```
 
 ---

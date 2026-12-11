@@ -11,12 +11,34 @@ export interface Finding {
 
 export type GemSocketColor = "str" | "dex" | "int" | "white";
 
+export type TooltipDiffKind = "removed" | "replaced" | "added" | "upgraded" | "downgraded" | "changed";
+
+export interface TooltipPropertyDiff {
+  field: string;
+  labelKo: string;
+  labelEn: string;
+  before?: string | null;
+  after?: string | null;
+  delta?: string;
+  direction: "buff" | "nerf" | "adjusted";
+}
+
+export interface TooltipPatchBanner {
+  label: string;
+  direction: "buff" | "nerf" | "adjusted" | "added" | "removed";
+}
+
 export interface GemTooltipStatLine {
   text: string;
   unsupported?: boolean;
   altQuality?: boolean;
   /** PoB에 설명 문구가 없는 스탯(예: PoE1 "On Kill Monster Explosion"). 이때 `text`는 원시 스탯 ID다. */
   undescribed?: boolean;
+  /** 패치 이력 비교 툴팁에서 빗금 제거·상향·하향·추가 표시용 메타데이터 */
+  diffKind?: TooltipDiffKind;
+  diffBadge?: string;
+  /** 이미 공식 한국어 문장으로 조립된 경우(클라이언트 실측 디프 등) 중복 번역을 생략한다. */
+  pretranslatedKo?: string;
 }
 
 export interface GemTooltipStatSet {

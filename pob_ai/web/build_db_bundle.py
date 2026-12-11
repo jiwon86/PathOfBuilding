@@ -35,7 +35,7 @@ import xml.etree.ElementTree as ET
 from pob_ai.engine import Engine, default_poe2_repo_root, default_repo_root
 from pob_ai.games import GameId
 
-from .db_diff import build_patch_payload
+from .db_diff import CATEGORIES, build_patch_payload, entry_labels, is_absolute_field
 from .db_history import (
     DEFAULT_HISTORY_DIR,
     build_snapshot_history,
@@ -43,6 +43,7 @@ from .db_history import (
     load_archive,
     pob_variant_history,
     project_snapshot,
+    read_snapshot,
     snapshot_digest,
 )
 from .db_store import (
@@ -180,32 +181,38 @@ def _installed_pob_version(game: GameId) -> str | None:
     return version.get("number", "").strip() or None
 
 
-def _load_ko_lookups(
-    game: GameId, i18n_dir: Path | None
-) -> tuple[dict[str, str], dict[str, str]]:
-    """번들된 공식 한국어 사전에서 아이템·젬 소문자 조회 맵을 구성한다."""
+def _read_ko_dictionary(game: GameId, i18n_dir: Path | None) -> dict[str, Any]:
+    """번들된 공식 한국어 사전. 사전이 없거나 읽지 못하면 경고하고 빈 사전(한국어 이름 없음)."""
     directory = i18n_dir if i18n_dir is not None else DEFAULT_I18N_BUNDLE_DIR
     if not (directory / "manifest.json").is_file():
-        return {}, {}
+        return {}
     try:
         bundle = I18nBundle(directory)
         payload = json.loads(bundle.body(game, "ko"))
     except (I18nBundleError, ValueError, KeyError, OSError) as exc:
         _LOG.warning("Could not load %s i18n bundle for DB Korean names: %s", game, exc)
-        return {}, {}
-    items_raw = payload.get("items") if isinstance(payload.get("items"), dict) else {}
-    gems_raw = payload.get("gems") if isinstance(payload.get("gems"), dict) else {}
-    items_map = {
-        str(en).strip().lower(): str(ko).strip()
-        for en, ko in items_raw.items()
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _ko_name_map(payload: Mapping[str, Any], key: str) -> dict[str, str]:
+    """사전의 영문 → 한국어 이름 맵을 소문자 영문 키로 만든다."""
+    raw = payload.get(key)
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        en.strip().lower(): ko.strip()
+        for en, ko in raw.items()
         if isinstance(en, str) and isinstance(ko, str) and ko.strip()
     }
-    gems_map = {
-        str(en).strip().lower(): str(ko).strip()
-        for en, ko in gems_raw.items()
-        if isinstance(en, str) and isinstance(ko, str) and ko.strip()
-    }
-    return items_map, gems_map
+
+
+def _load_ko_lookups(
+    game: GameId, i18n_dir: Path | None
+) -> tuple[dict[str, str], dict[str, str]]:
+    """번들된 공식 한국어 사전에서 아이템·젬 소문자 조회 맵을 구성한다."""
+    payload = _read_ko_dictionary(game, i18n_dir)
+    return _ko_name_map(payload, "items"), _ko_name_map(payload, "gems")
 
 
 def _lookup_item_ko(items_ko: Mapping[str, str], name: str | None) -> str | None:
@@ -1337,6 +1344,17 @@ def _evaluate_client_overlay_policy(
     return True, None, drift_warning
 
 
+def _current_number_contract(change: Any) -> Any:
+    """저장된 변경 한 줄을 지금의 수치 계약으로 맞춘다: 요구치·레벨·개수 필드에는 백분율이 없다.
+
+    클라이언트 비교 파일은 이 규칙보다 먼저 만들어졌을 수 있으므로, 번들에 실을 때 스냅샷 비교
+    (db_diff._scalar_change)와 같은 계약으로 낸다.
+    """
+    if isinstance(change, dict) and is_absolute_field(str(change.get("field") or "")):
+        return {key: value for key, value in change.items() if key != "numericPct"}
+    return change
+
+
 def _load_client_gem_diff(
     history_dir: Path | None,
     game: GameId,
@@ -1423,13 +1441,14 @@ def _load_client_gem_diff(
         if row is None or detail is None:
             continue
         counts[direction] += 1
+        changes = [_current_number_contract(change) for change in changes]
+        name = row.get("name") or entry.get("name") or gem_id
         enriched_entries.append(
             {
                 "category": "gems",
                 "id": gem_id,
-                "name": row.get("name") or entry.get("name") or gem_id,
-                "nameKo": row.get("nameKo"),
-                "iconUrl": row.get("iconUrl"),
+                "name": name,
+                **entry_labels("gems", name, row, {}),
                 "direction": direction,
                 "changes": changes,
             }
@@ -1470,6 +1489,47 @@ def _load_client_gem_diff(
     )
 
 
+def _diff_names_ko(
+    game: GameId,
+    history_dir: Path | None,
+    metas: Sequence[Mapping[str, Any]],
+    rows_by_id: Mapping[str, Mapping[str, Any]],
+    i18n_dir: Path | None,
+) -> dict[str, dict[str, str]]:
+    """보관 스냅샷 항목 중 현재 인덱스 행이 없는 것(패시브, 사라진 아이템·젬·장착물)의 한국어 이름표.
+
+    카테고리 → 스냅샷의 영문 이름 → 한국어 이름. 빌드 때의 latestDiff와 요청 때의 /diff가 같은 표로
+    nameKo를 채운다. 사전에 없는 이름은 넣지 않는다(그 항목의 nameKo는 null).
+    """
+    names: dict[str, dict[str, str]] = {category: {} for category in CATEGORIES}
+    if history_dir is None or not metas:
+        return names
+    payload = _read_ko_dictionary(game, i18n_dir)
+    items_ko = _ko_name_map(payload, "items")
+    gems_ko = _ko_name_map(payload, "gems")
+    nodes_ko = _ko_name_map(payload, "nodeNames")
+    seen: set[tuple[str, str]] = set()
+    for meta in metas:
+        content = read_snapshot(history_dir / game, meta, game)
+        categories = content["categories"]
+        for category in CATEGORIES:
+            rows = rows_by_id.get(category, {})
+            for entity_id, entity in (categories.get(category) or {}).items():
+                name = str(entity.get("name") or "")
+                if not name or entity_id in rows or (category, name) in seen:
+                    continue
+                seen.add((category, name))
+                if category == "passives":
+                    name_ko = nodes_ko.get(name.strip().lower())
+                elif category == "gems":
+                    name_ko = _lookup_gem_ko(gems_ko, items_ko, name, False)
+                else:
+                    name_ko = _lookup_item_ko(items_ko, name)
+                if name_ko:
+                    names[category][name] = name_ko
+    return {category: dict(sorted(table.items())) for category, table in names.items()}
+
+
 def _copy_snapshot_files(
     source_dir: Path, target_dir: Path, metas: Sequence[Mapping[str, Any]]
 ) -> None:
@@ -1491,10 +1551,12 @@ def write_game_bundle(
     capture_history: bool = False,
     captured_at: int | None = None,
     snapshot_label: str | None = None,
+    i18n_dir: Path | None = None,
 ) -> dict[str, Any]:
     """섹션에 요약·버전 이력을 붙여 번들 파일(gzip JSON, details.sqlite, history)을 쓴다.
 
     capture_history면 현재 내용을 먼저 보관소에 스냅샷으로 추가한다(같은 내용이면 그대로).
+    i18n_dir은 패치 비교의 한국어 이름표(diff-names-ko)를 만들 공식 한국어 사전 위치다.
     """
     started = time.perf_counter()
     game = sections.game
@@ -1565,6 +1627,7 @@ def write_game_bundle(
             if entries:
                 detail["history"] = entries
 
+    names_ko = _diff_names_ko(game, history_dir, metas, rows_by_id, i18n_dir)
     latest_diff: dict[str, Any] | None = None
     if snapshot_history.latest is not None:
         from_meta, to_meta, diff = snapshot_history.latest
@@ -1578,6 +1641,7 @@ def write_game_bundle(
                 for category, rows in rows_by_id.items()
                 for row_id, row in rows.items()
             },
+            names_ko=names_ko,
         )
         for entry in diff["entries"]:
             row = rows_by_id.get(entry["category"], {}).get(entry["id"])
@@ -1636,6 +1700,10 @@ def write_game_bundle(
             game_dir / "tree-layout.json.gz", sections.tree_layout
         ),
         "history": _write_gzip_artifact(game_dir / "history.json.gz", history_payload),
+        "diffNamesKo": _write_gzip_artifact(
+            game_dir / "diff-names-ko.json.gz",
+            {"schemaVersion": SCHEMA_VERSION, "game": game, "categories": names_ko},
+        ),
         "detailsSqlite": _write_details_sqlite(game_dir / "details.sqlite", details),
     }
     if sections.export_errors:
@@ -1707,7 +1775,11 @@ def build_game_bundle(
         item_assets=item_assets,
     )
     return write_game_bundle(
-        sections, out_dir, history_dir=history_dir, capture_history=capture_history
+        sections,
+        out_dir,
+        history_dir=history_dir,
+        capture_history=capture_history,
+        i18n_dir=i18n_dir,
     )
 
 
@@ -1740,6 +1812,7 @@ def build_bundles(
                 out_dir,
                 history_dir=history_dir,
                 capture_history=capture_history,
+                i18n_dir=i18n_dir,
             )
             continue
         if game == "poe2" and not has_poe2_checkout():

@@ -1,6 +1,8 @@
-import { translateCostStringKo, useGameI18n } from "../gameI18n";
+import { useEffect, useRef } from "react";
+import { translateCostStringKo, useGameI18n, type TranslatedText } from "../gameI18n";
 import { useI18n } from "../i18n";
 import type { GameId } from "../types";
+import { facetLabel } from "./rows";
 import type { ChangeDirection, DbDiffChange, DbHistoryEntry, DbHistoryMeta } from "./types";
 
 const names = {
@@ -29,7 +31,12 @@ const FIELD_LABELS_KO: Record<string, string> = {
   "requirements.str": "요구 힘",
   "requirements.dex": "요구 민첩",
   "requirements.int": "요구 지능",
+  levelReq: "요구 레벨",
   reqLevel: "요구 레벨",
+  reqStr: "요구 힘",
+  reqDex: "요구 민첩",
+  reqInt: "요구 지능",
+  storedUses: "저장 사용 횟수",
   "properties.armour": "방어도",
   "properties.evasion": "회피",
   "properties.energyShield": "에너지 보호막",
@@ -76,7 +83,12 @@ const FIELD_LABELS_EN: Record<string, string> = {
   "requirements.str": "Required Str",
   "requirements.dex": "Required Dex",
   "requirements.int": "Required Int",
+  levelReq: "Required Level",
   reqLevel: "Required Level",
+  reqStr: "Required Strength",
+  reqDex: "Required Dexterity",
+  reqInt: "Required Intelligence",
+  storedUses: "Stored Uses",
   "properties.armour": "Armour",
   "properties.evasion": "Evasion",
   "properties.energyShield": "Energy Shield",
@@ -162,25 +174,17 @@ const PERCENT_FIELDS = new Set([
   "damageEffectiveness", "reservationMultiplier",
 ]);
 const SECOND_FIELDS = new Set(["attackTime", "castTime", "cooldown", "duration", "reloadTime"]);
+const NO_PCT_FIELDS = new Set([
+  "defaultLevel", "levelReq", "reqLevel", "reqStr", "reqDex", "reqInt", "storedUses",
+  "requirements.level", "requirements.str", "requirements.dex", "requirements.int",
+]);
+const SLOT_PATH = /^slots\.([^.]+)(\.levelReq)?$/;
 const NATIVE_STATS_PATH = /^native\.[^.]+\.stat\.(.+)$/;
 const LEVEL_STATS_PATH = /^levels\.(\d+)\.stat\.(.+)$/;
 const LEVEL_PROP_PATH = /^levels\.(\d+)\.([^.]+)$/;
 const LEVEL_LINES_PATH = /^levels\.(\d+)\.(?:primary|stats(?:\.(.+))?)$/;
 
-type LocalizedDiff = {
-  field?: string;
-  before?: string;
-  after?: string;
-  delta?: string;
-  hideRawDelta?: boolean;
-};
-
 type DiffUnit = "percent" | "seconds" | "milliseconds" | "spirit" | "uses";
-
-function wireLocalization(change: DbDiffChange): LocalizedDiff | undefined {
-  const metadata = (change as DbDiffChange & { ko?: unknown }).ko;
-  return metadata && typeof metadata === "object" ? metadata as LocalizedDiff : undefined;
-}
 
 function displayText(text?: string): string | undefined {
   return typeof text === "string" && text.trim() ? text : undefined;
@@ -195,7 +199,7 @@ function gemHistoryText(field: string): boolean {
 }
 
 function legacyGemStatAlias(raw: string): string {
-  // These spellings vary across PoB snapshots but retain the same subject and effect.
+  // PoB 스냅샷마다 표기가 다른 같은 효과는 공식 사전의 표현으로도 조회한다.
   const clean = raw.trim().replace(/[‘’]/g, "'").replace(/−/g, "-");
   if (/^Projectile count cannot be modified\.?$/i.test(clean)) {
     return "Number of Projectiles cannot be modified";
@@ -236,14 +240,20 @@ function formatStatId(statId: string, isKo: boolean): string {
   return statId.replaceAll("_+%", " (%)").replaceAll("_%", " (%)").replaceAll("_", " ");
 }
 
-function formatFieldLabel(
+export function formatFieldLabel(
   field: string,
   isKo: boolean,
-  translateSet: (label: string) => string | undefined,
+  translateSet?: (label: string) => string | undefined,
 ): string {
   const levelPrefix = (level: string) => isKo ? level + "레벨" : "Lv." + level;
   const table = isKo ? FIELD_LABELS_KO : FIELD_LABELS_EN;
   if (table[field]) return table[field];
+  const slot = SLOT_PATH.exec(field);
+  if (slot) {
+    const label = facetLabel("slot", slot[1], "poe2", isKo);
+    const fieldLabel = slot[2] ? table.levelReq : (isKo ? "장착 효과" : "Socket Effect");
+    return `[${label}] ${fieldLabel}`;
+  }
   if (field.startsWith("runeBySlot.")) {
     const slot = field.slice("runeBySlot.".length);
     return isKo ? `장착 부위 (${slot})` : `Slot (${slot})`;
@@ -251,7 +261,7 @@ function formatFieldLabel(
   const lvlLines = LEVEL_LINES_PATH.exec(field);
   if (lvlLines) {
     const [, level, rawLabel] = lvlLines;
-    const label = rawLabel && (isKo ? translateSet(rawLabel) : rawLabel);
+    const label = rawLabel && (isKo ? translateSet?.(rawLabel) : rawLabel);
     const effects = isKo ? "효과" : "Effects";
     return levelPrefix(level) + " " + effects + (label ? " (" + label + ")" : "");
   }
@@ -307,6 +317,60 @@ function appendUnit(value: string, unit: DiffUnit | undefined, isKo: boolean, is
   }
 }
 
+type DiffDisplay = { text: string; missing?: string[]; temporary?: boolean };
+type TranslateHistory = (text: string) => TranslatedText;
+
+const hasKorean = (text: string) => /[가-힣]/.test(text);
+const isEnglishText = (text: string) => /[A-Za-z]{2}/.test(text) && !hasKorean(text);
+
+function splitHistoryText(text: string): string[] {
+  return text.trim().split(/\r?\n|(?<=[.!?])[^\S\r\n]+/).map((part) => part.trim()).filter(Boolean);
+}
+
+function historySentenceDelta(before: string, after: string) {
+  const oldParts = splitHistoryText(before);
+  const newParts = splitHistoryText(after);
+  if (oldParts.length === newParts.length) return undefined;
+  const added = oldParts.length < newParts.length;
+  const shorter = added ? oldParts : newParts;
+  const longer = added ? newParts : oldParts;
+  if (!shorter.length) return undefined;
+  let start = 0;
+  while (start < shorter.length && shorter[start] === longer[start]) start += 1;
+  const end = start + longer.length - shorter.length;
+  if (longer.slice(end).some((part, i) => part !== shorter[start + i])) return undefined;
+  return { added, start, end, parts: longer, whole: added ? after : before };
+}
+
+function localizeHistoryText(
+  text: string,
+  translate: TranslateHistory,
+  allowLegacyAliases: boolean,
+): DiffDisplay {
+  const whole = translate(text);
+  if (whole.origin === "official" || (whole.origin === "mt" && hasKorean(whole.text))) {
+    return { text: whole.text, temporary: whole.origin === "mt" };
+  }
+  const missing: string[] = [];
+  let temporary = false;
+  const lines = splitHistoryText(whole.original).map((part) => {
+    const line = part === whole.original ? whole : translate(part);
+    if (line.origin === "official") return line.text;
+    const alias = allowLegacyAliases ? legacyGemStatAlias(part) : part;
+    if (alias !== part) {
+      const match = translate(alias);
+      if (match.origin === "official") return match.text;
+    }
+    if (line.origin === "mt" && hasKorean(line.text)) {
+      temporary = true;
+      return line.text;
+    }
+    if (isEnglishText(line.original)) missing.push(line.original);
+    return line.original;
+  });
+  return { text: lines.join(" "), missing, temporary };
+}
+
 export function changeName(direction: ChangeDirection, ko: boolean) {
   return names[direction][ko ? 0 : 1];
 }
@@ -318,7 +382,11 @@ export function ChangeBadge({ direction }: { direction: ChangeDirection }) {
 
 export function DiffFields({ changes, game }: { changes: DbDiffChange[]; game?: GameId }) {
   const { isKo, t } = useI18n();
-  const { translateGem, translateStatLine } = useGameI18n();
+  const { packs, requestTempTranslate, translateGem, translateStatLine } = useGameI18n();
+  const pack = game ? packs[game] : undefined;
+  const list = useRef<HTMLUListElement>(null);
+  const attempted = useRef(new Set<string>());
+  const missingTexts = new Set<string>();
   const signed = new Intl.NumberFormat(isKo ? "ko" : "en", {
     signDisplay: "exceptZero",
     maximumFractionDigits: 2,
@@ -337,71 +405,130 @@ export function DiffFields({ changes, game }: { changes: DbDiffChange[]; game?: 
     return localized ? localized + (suffix ? " " + suffix[0] : "") : undefined;
   };
 
-  const formatVal = (
+  const translate: TranslateHistory | undefined = isKo && game
+    ? (text) => translateStatLine(game, text)
+    : undefined;
+  const formatValue = (
     val: string | number | null | undefined,
     field: string,
     unit: DiffUnit | undefined,
-  ) => {
-    if (val == null) return "";
-    if (typeof val === "number") return appendUnit(String(val), unit, isKo);
-    if (isKo && /\.(?:cost|reservation)$/.test(field)) return translateCostStringKo(val);
-    if (isKo && game && val.trim()) {
-      const whole = translateStatLine(game, val);
-      if (whole.origin !== "en") return whole.text;
-      const gemText = gemHistoryText(field);
-      return val.split(/\r?\n/).map((line, index) => {
-        const original = line === val ? whole : translateStatLine(game, line);
-        if (original.origin !== "en" || !gemText) return original.text;
-        const alias = legacyGemStatAlias(line);
-        if (alias !== line) {
-          const match = translateStatLine(game, alias);
-          if (match.origin === "official") return match.text;
-        }
-        if (!/[A-Za-z]{2}/.test(original.text)) return original.text;
-        return <span key={index}><span lang="en">{original.text}</span> <small>(영문 원문)</small></span>;
-      }).flatMap((line, index) => index === 0 ? [line] : ["\n", line]);
-    }
-    return val;
+    localized?: string,
+  ): DiffDisplay => {
+    const text = displayText(localized);
+    if (text) return { text };
+    if (val == null) return { text: "" };
+    if (typeof val === "number") return { text: appendUnit(String(val), unit, isKo) };
+    if (isKo && /\.(?:cost|reservation)$/.test(field)) return { text: translateCostStringKo(val) };
+    return translate && val.trim()
+      ? localizeHistoryText(val, translate, gemHistoryText(field))
+      : { text: val };
   };
 
-  return (
-    <ul className="db-change-fields">
-      {changes.map((c, i) => {
-        const localized = isKo ? wireLocalization(c) : undefined;
-        const unit = getDiffUnit(c.field);
-        const showRawDelta = localized?.hideRawDelta !== true;
-        const absolute = displayText(localized?.delta) ??
-          (showRawDelta && c.numericDelta != null
-            ? appendUnit(signed.format(c.numericDelta), unit, isKo, true)
-            : undefined);
-        const relative = showRawDelta && c.numericPct != null
-          ? signed.format(c.numericPct) + "%"
-          : undefined;
-        const delta = [absolute, relative].filter(Boolean).join(" · ");
-        return (
-          <li key={i} className={"db-change-item dir-" + c.direction}>
-            <span className="db-change-field">
-              {displayText(localized?.field) ?? formatFieldLabel(c.field, isKo, translateSet)}
-            </span>
-            <span className="db-values">
-              {c.kind !== "added" && c.before != null && (
-                <del>{displayText(localized?.before) ?? formatVal(c.before, c.field, unit)}</del>
-              )}
-              {c.kind === "modified" && (
-                <i className="db-change-arrow" aria-label={t("에서", "to")}>
-                  →
-                </i>
-              )}
-              {c.kind !== "removed" && c.after != null && (
-                <ins>{displayText(localized?.after) ?? formatVal(c.after, c.field, unit)}</ins>
-              )}
-              {delta && <small className={"db-change-delta change-" + c.direction}>{delta}</small>}
-            </span>
-          </li>
-        );
-      })}
-    </ul>
-  );
+  const rows = changes.map((c, i) => {
+    const localized = isKo ? c.ko : undefined;
+    const unit = getDiffUnit(c.field);
+    const showRawDelta = localized?.hideRawDelta !== true;
+    const prop = c.field.split(".").at(-1) ?? c.field;
+    const absolute = displayText(localized?.delta) ??
+      (showRawDelta && c.numericDelta != null
+        ? appendUnit(signed.format(c.numericDelta), unit, isKo, true)
+        : undefined);
+    const relative = showRawDelta && c.numericPct != null && !NO_PCT_FIELDS.has(c.field) && !NO_PCT_FIELDS.has(prop)
+      ? signed.format(c.numericPct) + "%"
+      : undefined;
+    const delta = [absolute, relative].filter(Boolean).join(" · ");
+    const { before: oldValue, after: newValue } = c;
+    const isTextPair = c.kind === "modified" && typeof oldValue === "string" && typeof newValue === "string";
+    const textField = gemHistoryText(c.field) ||
+      ["stats", "implicits", "explicits", "enchantModifiers"].includes(c.field) ||
+      (SLOT_PATH.test(c.field) && prop !== "levelReq");
+    const sentenceDelta = isTextPair && textField && !localized?.before && !localized?.after
+      ? historySentenceDelta(oldValue, newValue)
+      : undefined;
+    let before = formatValue(oldValue, c.field, unit, localized?.before);
+    let after = formatValue(newValue, c.field, unit, localized?.after);
+    if (sentenceDelta) {
+      const { added, start, end, parts, whole } = sentenceDelta;
+      const changedText = parts.slice(start, end).join(" ");
+      let changed = formatValue(changedText, c.field, unit);
+      // 전체 설명의 공식 번역과 문장 경계가 일치하면 바뀐 부분만 표시한다.
+      if (translate && changed.missing?.length) {
+        const full = translate(whole);
+        const translatedParts = splitHistoryText(full.text);
+        if (full.origin === "official" && translatedParts.length === parts.length) {
+          changed = { text: translatedParts.slice(start, end).join(" ") };
+        }
+      }
+      before = added ? { text: "" } : changed;
+      after = added ? changed : { text: "" };
+    }
+    if (textField) {
+      for (const text of [...(before.missing ?? []), ...(after.missing ?? [])]) missingTexts.add(text);
+    }
+    const differentLanguages = () =>
+      (isEnglishText(before.text) && hasKorean(after.text)) ||
+      (hasKorean(before.text) && isEnglishText(after.text));
+    const originalPair = isKo && isTextPair && !sentenceDelta &&
+      !hasKorean(oldValue + newValue) &&
+      Boolean(before.missing?.length || after.missing?.length || differentLanguages());
+    if (originalPair) {
+      before = { text: translate?.(oldValue).original ?? oldValue };
+      after = { text: translate?.(newValue).original ?? newValue };
+    }
+    const separated = isKo && isTextPair && !sentenceDelta && differentLanguages();
+    const english = isKo && (isEnglishText(before.text) || isEnglishText(after.text));
+    const shownBefore = c.kind !== "added" && Boolean(before.text);
+    const shownAfter = c.kind !== "removed" && Boolean(after.text);
+    return (
+      <li key={i} className={"db-change-item dir-" + c.direction}>
+        <span className="db-change-field">
+          {displayText(localized?.field) ?? formatFieldLabel(c.field, isKo, translateSet)}
+        </span>
+        <span className="db-values">
+          {sentenceDelta && <small>{sentenceDelta.added ? t("추가됨", "Added") : t("삭제됨", "Removed")}</small>}
+          {shownBefore && (
+            <del lang={isKo && isEnglishText(before.text) ? "en" : undefined}>
+              {separated && <small>{t("이전", "Before")} </small>}{before.text}
+            </del>
+          )}
+          {c.kind === "modified" && !sentenceDelta && !separated && shownBefore && shownAfter && (
+            <i className="db-change-arrow" aria-label={t("에서", "to")}>
+              →
+            </i>
+          )}
+          {shownAfter && (
+            <ins lang={isKo && isEnglishText(after.text) ? "en" : undefined}>
+              {separated && <small>{t("이후", "After")} </small>}{after.text}
+            </ins>
+          )}
+          {english && <small>{originalPair ? "영문 원문 비교" : "영문 원문"}</small>}
+          {(before.temporary || after.temporary) && <small>임시 번역</small>}
+          {delta && <small className={"db-change-delta change-" + c.direction}>{delta}</small>}
+        </span>
+      </li>
+    );
+  });
+
+  const missingKey = JSON.stringify([...missingTexts].sort());
+  useEffect(() => {
+    if (!game || !pack || !list.current || missingKey === "[]") return;
+    const encoder = new TextEncoder();
+    const texts = (JSON.parse(missingKey) as string[]).filter((text) =>
+      !attempted.current.has(`${game}:${text}`) && encoder.encode(text).byteLength <= 600,
+    ).slice(0, 16);
+    if (!texts.length) return;
+    // 접힌 이력이나 화면 밖 카드는 번역 요청을 만들지 않는다.
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      observer.disconnect();
+      for (const text of texts) attempted.current.add(`${game}:${text}`);
+      void requestTempTranslate(game, texts);
+    });
+    observer.observe(list.current);
+    return () => observer.disconnect();
+  }, [game, missingKey, pack, requestTempTranslate]);
+
+  return <ul className="db-change-fields" ref={list}>{rows}</ul>;
 }
 
 // 트리 버전 문자열("1_0", "3_30" 등)에서 게임 패치 번호("1.0", "3.30")를 추출한다.

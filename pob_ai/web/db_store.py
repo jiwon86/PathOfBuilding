@@ -128,6 +128,7 @@ class DbStore:
             GameId, tuple[sqlite3.Connection, threading.Lock] | None
         ] = {}
         self._history_blobs: dict[GameId, EncodedDbBlob] = {}
+        self._diff_names: dict[GameId, dict[str, dict[str, str]]] = {}
         self._diff_blobs: OrderedDict[tuple[GameId, str, str], EncodedDbBlob] = (
             OrderedDict()
         )
@@ -450,6 +451,44 @@ class DbStore:
             if isinstance(row, dict) and isinstance(row.get("id"), str)
         }
 
+    def _diff_names_ko(self, game: GameId) -> dict[str, dict[str, str]]:
+        """인덱스 행이 없는 비교 항목(패시브, 사라진 항목)의 한국어 이름표(diff-names-ko.json.gz).
+
+        빌드할 때 latestDiff에 쓴 것과 같은 표다. 이 표가 없는 번들은 이 기능 이전에 빌드된 것이므로
+        이름을 비운 채 응답하지 않고 다시 빌드하라고 실패한다.
+        """
+        with self._lock:
+            cached = self._diff_names.get(game)
+            if cached is not None:
+                return cached
+        files = self.manifest(game).get("files")
+        if not isinstance(files, dict) or not isinstance(
+            files.get("diffNamesKo"), dict
+        ):
+            raise DbUnavailableError(
+                f"{game} DB 번들에 패치 비교용 한국어 이름표가 없습니다. 번들을 다시 빌드하세요"
+            )
+        raw, _ = self._read_gzip_file(game, "diffNamesKo", "diff-names-ko.json.gz")
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise DbUnavailableError(
+                f"{game} 패치 비교용 한국어 이름표를 파싱하지 못했습니다"
+            ) from exc
+        categories = data.get("categories") if isinstance(data, dict) else None
+        if (
+            not isinstance(categories, dict)
+            or data.get("game") != game
+            or not all(isinstance(table, dict) for table in categories.values())
+        ):
+            raise DbUnavailableError(
+                f"{game} 패치 비교용 한국어 이름표 형식이 올바르지 않습니다"
+            )
+        names = {str(category): dict(table) for category, table in categories.items()}
+        with self._lock:
+            self._diff_names[game] = names
+            return names
+
     def _cached_diff(self, key: tuple[GameId, str, str]) -> EncodedDbBlob | None:
         with self._lock:
             hit = self._diff_blobs.get(key)
@@ -496,6 +535,7 @@ class DbStore:
                 to_meta=to_meta,
                 diff=diff,
                 index_rows=self._index_rows(game),
+                names_ko=self._diff_names_ko(game),
             )
             blob = _encode_blob(_json_bytes(payload))
             with self._lock:

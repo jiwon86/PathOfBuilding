@@ -80,7 +80,7 @@ export default function DbWorkspace({ address, defaultGame, navigate, onExit, ha
       </div>
       {category === "history" ? <>
         {index.error != null && <ResourceError cause={index.error} retry={index.retry}/>}
-        <DbHistoryView game={game} index={index.data} params={params} navigate={navigate}/>
+        <DbHistoryView game={game} index={index.data} params={params} compact={compact} bridge={bridge} navigate={navigate}/>
       </> : <DbCatalogue key={game + "/" + category} game={game} category={category} id={id} params={params}
         address={address} compact={compact} index={index.data} indexError={index.error} retryIndex={index.retry}
         bridge={bridge} navigate={navigate}/>}

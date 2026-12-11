@@ -125,6 +125,21 @@ _FIELD_POLARITY: dict[str, int] = {
 # 경로 이름이 "level"이어도 극성이 정해지지 않는 경우는 요구 레벨이 아닌 자리뿐이므로
 # 극성 표는 "requirements.level"처럼 상위 경로를 함께 본다.
 _LEVEL_LIKE_PARENTS = frozenset({"requirements"})
+# 요구치·레벨·개수처럼 0이나 1 근처에서 시작하는 절대 수치. 1 → 60을 +5,900%로 보이지 않게
+# 차이(numericDelta)만 적고 백분율(numericPct)은 적지 않는다.
+_ABSOLUTE_FIELDS = frozenset(
+    {
+        "reqLevel",
+        "reqStr",
+        "reqDex",
+        "reqInt",
+        "levelReq",
+        "defaultLevel",
+        "gemSockets",
+        "runeSockets",
+        "storedUses",
+    }
+)
 
 
 def line_template(line: str) -> tuple[str, tuple[tuple[float, float], ...]]:
@@ -166,6 +181,15 @@ def field_polarity(path: str) -> int | None:
         # "levels.20.reqLevel"과 달리 "level"·"str"은 요구치 묶음 아래에서만 요구치를 뜻한다.
         return -1 if len(parts) >= 2 and parts[-2] in _LEVEL_LIKE_PARENTS else None
     return _FIELD_POLARITY.get(name)
+
+
+def is_absolute_field(path: str) -> bool:
+    """요구치·레벨·개수 필드인지. 이런 필드의 변경에는 백분율(numericPct)을 적지 않는다."""
+    parts = path.split(".")
+    name = parts[-1]
+    if name in ("level", "str", "dex", "int"):
+        return len(parts) >= 2 and parts[-2] in _LEVEL_LIKE_PARENTS
+    return name in _ABSOLUTE_FIELDS
 
 
 def _midpoint(slot: tuple[float, float]) -> float:
@@ -401,7 +425,8 @@ def _scalar_change(path: str, before: Any, after: Any) -> dict[str, Any]:
     change["direction"] = _judge(_slot_trend(old_slots, new_slots), polarity)
     delta, pct = _numeric_summary(old_slots, new_slots)
     change["numericDelta"] = delta
-    change["numericPct"] = pct
+    if not is_absolute_field(path):
+        change["numericPct"] = pct
     return change
 
 
@@ -503,6 +528,19 @@ def _vocabulary(entities: Mapping[str, Mapping[str, Any]], key: str) -> set[str]
     return paths
 
 
+def _entity_identity(category: str, entity: Mapping[str, Any]) -> dict[str, Any]:
+    """비교 항목에 싣는 스냅샷 속 구분 정보. 패시브는 인덱스 행이 없으므로 노드 종류(kind)와
+    전직(ascendancy)을 스냅샷에서 가져온다."""
+    if category != "passives":
+        return {}
+    fields = entity.get("fields") or {}
+    return {
+        key: fields[source]
+        for key, source in (("kind", "type"), ("ascendancy", "ascendancy"))
+        if fields.get(source)
+    }
+
+
 def diff_snapshots(
     before: Mapping[str, Any], after: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -529,9 +567,9 @@ def diff_snapshots(
             if entity_id not in old:
                 direction: str | None = "added"
                 changes: list[dict[str, Any]] = []
-                name = new[entity_id].get("name")
+                entity = new[entity_id]
             elif entity_id not in new:
-                direction, changes, name = "removed", [], old[entity_id].get("name")
+                direction, changes, entity = "removed", [], old[entity_id]
             else:
                 changes = diff_entity(
                     old[entity_id],
@@ -540,7 +578,7 @@ def diff_snapshots(
                     line_paths=line_paths,
                 )
                 direction = entry_direction(changes)
-                name = new[entity_id].get("name")
+                entity = new[entity_id]
             if direction is None:
                 continue
             counts[direction] += 1
@@ -548,7 +586,8 @@ def diff_snapshots(
                 {
                     "category": category,
                     "id": entity_id,
-                    "name": str(name or entity_id),
+                    "name": str(entity.get("name") or entity_id),
+                    **_entity_identity(category, entity),
                     "direction": direction,
                     "changes": changes,
                 }
@@ -558,6 +597,34 @@ def diff_snapshots(
     return {"counts": counts, "entries": entries}
 
 
+# 동명 항목(스킬/보조 젬, 유니크/베이스 아이템, 젬 티어, 룬/부적)을 카드에서 구분하는 인덱스 행 필드.
+_ROW_LABEL_FIELDS: tuple[str, ...] = ("kind", "itemType", "support", "color", "tier")
+
+
+def entry_labels(
+    category: str,
+    name: str,
+    row: Mapping[str, Any] | None,
+    names_ko: Mapping[str, Mapping[str, str]],
+) -> dict[str, Any]:
+    """패치 비교 항목 하나에 붙일 한국어 이름·아이콘·구분 필드.
+
+    현재 인덱스 행이 있으면 그 행의 nameKo·iconUrl과 구분 필드(kind·itemType·support·color·tier 중
+    값이 있는 것)를 쓴다. 행이 없으면(패시브, 지금은 사라진 항목) 번들의 한국어 이름표
+    (카테고리 → 영문 이름 → 한국어 이름)에서 찾고, 아이콘은 없다. 모르는 한국어 이름은 null이다.
+    """
+    if row is None:
+        return {"nameKo": (names_ko.get(category) or {}).get(name), "iconUrl": None}
+    labels: dict[str, Any] = {
+        "nameKo": row.get("nameKo"),
+        "iconUrl": row.get("iconUrl"),
+    }
+    labels.update(
+        (key, row[key]) for key in _ROW_LABEL_FIELDS if row.get(key) is not None
+    )
+    return labels
+
+
 def build_patch_payload(
     game: str,
     *,
@@ -565,18 +632,21 @@ def build_patch_payload(
     to_meta: Mapping[str, Any],
     diff: Mapping[str, Any],
     index_rows: Mapping[tuple[str, str], Mapping[str, Any]],
+    names_ko: Mapping[str, Mapping[str, str]],
 ) -> dict[str, Any]:
-    """diff_snapshots 결과를 API의 DbPatchDiffPayload로 만들고 현재 인덱스의 한국어 이름·아이콘을 붙인다."""
-    entries: list[dict[str, Any]] = []
-    for entry in diff["entries"]:
-        row = index_rows.get((entry["category"], entry["id"])) or {}
-        entries.append(
-            {
-                **entry,
-                "nameKo": row.get("nameKo"),
-                "iconUrl": row.get("iconUrl"),
-            }
-        )
+    """diff_snapshots 결과를 API의 DbPatchDiffPayload로 만들고 항목마다 entry_labels를 붙인다."""
+    entries = [
+        {
+            **entry,
+            **entry_labels(
+                entry["category"],
+                entry["name"],
+                index_rows.get((entry["category"], entry["id"])),
+                names_ko,
+            ),
+        }
+        for entry in diff["entries"]
+    ]
     return {
         "schemaVersion": 1,
         "game": game,

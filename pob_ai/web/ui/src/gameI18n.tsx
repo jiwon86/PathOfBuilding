@@ -478,7 +478,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const translateStatLine = useCallback(
-    (game: GameId, line: string): TranslatedText => {
+    function translateStatLine(game: GameId, line: string): TranslatedText {
       const orig = line.replace(POB_TAG_RE, "").trim();
       if (!isKo || !orig) return EMPTY_TEXT(orig);
       const c = compiled[game];
@@ -565,6 +565,14 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
               origin: "official",
             };
           }
+        }
+      }
+      // 전체 문장의 공식 번역을 우선하고, 없으면 결속 효과의 본문을 사전에서 찾는다.
+      const bonded = orig.match(/^Bonded:\s*(.+)$/is);
+      if (bonded) {
+        const effect = translateStatLine(game, bonded[1]);
+        if (effect.origin === "official") {
+          return { text: `결속됨: ${effect.text}`, original: orig, origin: "official" };
         }
       }
       const mt = lookupMt(game, orig);

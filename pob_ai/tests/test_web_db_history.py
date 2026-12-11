@@ -31,6 +31,7 @@ from pob_ai.web.build_db_bundle import (
 )
 from pob_ai.web.db_diff import (
     SnapshotMismatchError,
+    build_patch_payload,
     diff_entity,
     diff_lines,
     diff_snapshots,
@@ -54,6 +55,8 @@ from pob_ai.web.db_store import (
     EncodedDbBlob,
     InvalidDbIdError,
 )
+from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR as DEFAULT_I18N_BUNDLE_DIR
+from pob_ai.web.i18n_bundle import I18nBundle
 from pob_ai.web.server import create_app
 from pob_ai.web.sessions import has_poe2_checkout
 
@@ -342,6 +345,55 @@ def test_entity_direction_requires_one_polarity() -> None:
     )
 
 
+def test_requirement_and_count_fields_have_no_percentage() -> None:
+    """요구치·레벨·개수 필드는 차이만 적는다(1 → 60이 +5,900%로 보이면 안 된다). 크기 필드는 백분율을 둔다."""
+    before = {
+        "requirements.level": 8,
+        "requirements.str": 10,
+        "levels.20.reqLevel": 1,
+        "levels.20.storedUses": 3,
+        "slots.helmet.levelReq": 1,
+        "defaultLevel": 1,
+        "gemSockets": 6,
+        "runeSockets": 1,
+        "properties.armour": 100,
+        "levels.20.cost": "20 Mana",
+    }
+    after = {
+        "requirements.level": 52,
+        "requirements.str": 20,
+        "levels.20.reqLevel": 60,
+        "levels.20.storedUses": 1,
+        "slots.helmet.levelReq": 60,
+        "defaultLevel": 20,
+        "gemSockets": 0,
+        "runeSockets": 2,
+        "properties.armour": 150,
+        "levels.20.cost": "30 Mana",
+    }
+    changes = diff_entity(
+        {"name": "X", "fields": before, "lines": {}},
+        {"name": "X", "fields": after, "lines": {}},
+    )
+    assert {change["field"]: change["numericDelta"] for change in changes} == {
+        "requirements.level": 44,
+        "requirements.str": 10,
+        "levels.20.reqLevel": 59,
+        "levels.20.storedUses": -2,
+        "slots.helmet.levelReq": 59,
+        "defaultLevel": 19,
+        "gemSockets": -6,
+        "runeSockets": 1,
+        "properties.armour": 50,
+        "levels.20.cost": 10,
+    }
+    assert {
+        change["field"]: change["numericPct"]
+        for change in changes
+        if "numericPct" in change
+    } == {"properties.armour": 50.0, "levels.20.cost": 50.0}
+
+
 def test_unit_rewrites_and_zero_values_are_not_changes() -> None:
     """옛 PoB가 적지 않던 0과 미터 단위로 바뀐 표기는 같은 값이므로 변경이 아니다."""
     assert (
@@ -489,6 +541,135 @@ def test_snapshot_diff_on_real_data(db_bundle_dir: Path) -> None:
     other_game = {**copy.deepcopy(content), "game": "poe2"}
     with pytest.raises(SnapshotMismatchError):
         diff_snapshots(content, other_game)
+
+
+def test_patch_payload_labels_every_entry() -> None:
+    """비교 항목마다 한국어 이름·아이콘·구분 필드를 붙인다.
+
+    인덱스 행이 있으면 그 행의 값을, 행이 없는 패시브와 사라진 항목은 번들 이름표의 한국어 이름을
+    쓴다. 패시브는 스냅샷의 노드 종류(kind)와 전직(ascendancy)을 싣는다.
+    """
+
+    def entity(name: str, fields: dict[str, Any], *stats: str) -> dict[str, Any]:
+        return {"name": name, "fields": fields, "lines": {"stats": list(stats)}}
+
+    def snapshot(**categories: dict[str, Any]) -> dict[str, Any]:
+        return {"schemaVersion": 1, "game": "poe2", "categories": categories}
+
+    before = snapshot(
+        items={
+            "kaoms-heart": entity("Kaom's Heart", {"requirements.level": 8}),
+            "base--ascetic-garb": entity("Ascetic Garb", {"requirements.dex": 10}),
+        },
+        gems={"fireball": entity("Fireball", {"levels.20.cost": "10 Mana"})},
+        passives={
+            "101": entity("Heavy Blade", {"type": "Notable"}, "+10 to Strength"),
+            "202": entity("Retired Keystone", {"type": "Keystone"}, "Old effect"),
+        },
+    )
+    after = snapshot(
+        items={"kaoms-heart": entity("Kaom's Heart", {"requirements.level": 52})},
+        gems={"fireball": entity("Fireball", {"levels.20.cost": "12 Mana"})},
+        passives={
+            "101": entity("Heavy Blade", {"type": "Notable"}, "+20 to Strength"),
+            "303": entity(
+                "Fresh Ascendancy Node",
+                {"type": "Notable", "ascendancy": "Infernalist"},
+                "+5 to Strength",
+            ),
+        },
+    )
+    rows = {
+        ("items", "kaoms-heart"): {
+            "id": "kaoms-heart",
+            "name": "Kaom's Heart",
+            "nameKo": "유니크 한글명",
+            "iconUrl": "/icons/kaom.png",
+            "kind": "unique",
+            "itemType": "Body Armour",
+            "reqLevel": 52,
+        },
+        ("gems", "fireball"): {
+            "id": "fireball",
+            "name": "Fireball",
+            "nameKo": "젬 한글명",
+            "iconUrl": "/icons/fireball.png",
+            "support": False,
+            "color": "int",
+            "tier": 1,
+            "reqLevel": 1,
+        },
+    }
+    names_ko = {
+        "items": {"Ascetic Garb": "사라진 베이스 한글명"},
+        "passives": {
+            "Heavy Blade": "패시브 한글명",
+            "Retired Keystone": "사라진 키스톤 한글명",
+        },
+    }
+    payload = build_patch_payload(
+        "poe2",
+        from_meta={"snapshotId": "a", "label": "A"},
+        to_meta={"snapshotId": "b", "label": "B"},
+        diff=diff_snapshots(before, after),
+        index_rows=rows,
+        names_ko=names_ko,
+    )
+    labels = {
+        (entry["category"], entry["id"]): {
+            key: value
+            for key, value in entry.items()
+            if key not in ("category", "id", "changes")
+        }
+        for entry in payload["entries"]
+    }
+    assert labels == {
+        ("items", "kaoms-heart"): {
+            "name": "Kaom's Heart",
+            "nameKo": "유니크 한글명",
+            "iconUrl": "/icons/kaom.png",
+            "kind": "unique",
+            "itemType": "Body Armour",
+            "direction": "nerf",
+        },
+        ("items", "base--ascetic-garb"): {
+            "name": "Ascetic Garb",
+            "nameKo": "사라진 베이스 한글명",
+            "iconUrl": None,
+            "direction": "removed",
+        },
+        ("gems", "fireball"): {
+            "name": "Fireball",
+            "nameKo": "젬 한글명",
+            "iconUrl": "/icons/fireball.png",
+            "support": False,
+            "color": "int",
+            "tier": 1,
+            "direction": "nerf",
+        },
+        ("passives", "101"): {
+            "name": "Heavy Blade",
+            "nameKo": "패시브 한글명",
+            "iconUrl": None,
+            "kind": "Notable",
+            "direction": "buff",
+        },
+        ("passives", "202"): {
+            "name": "Retired Keystone",
+            "nameKo": "사라진 키스톤 한글명",
+            "iconUrl": None,
+            "kind": "Keystone",
+            "direction": "removed",
+        },
+        ("passives", "303"): {
+            "name": "Fresh Ascendancy Node",
+            "nameKo": None,
+            "iconUrl": None,
+            "kind": "Notable",
+            "ascendancy": "Infernalist",
+            "direction": "added",
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -989,6 +1170,29 @@ def test_history_and_diff_endpoints_use_zero_workers(
         assert rows[expected["added"]]["latestChange"] == "added"
         assert sum(1 for r in rows.values() if r.get("latestChange")) == 3
 
+        # 인덱스 행이 있는 항목은 행의 구분 필드를 그대로 싣는다(동명 항목 구분).
+        for entry in latest["entries"]:
+            row = rows.get((entry["category"], entry["id"]))
+            if row is not None:
+                for key in ("kind", "itemType", "support", "color", "tier"):
+                    assert entry.get(key) == row.get(key), (entry["id"], key)
+        assert (by_direction["buff"]["kind"], by_direction["nerf"]["support"]) == (
+            "unique",
+            False,
+        )
+        # 행이 없는 패시브는 공식 한국어 사전의 노드 이름과 스냅샷의 노드 종류를 싣는다.
+        passive = by_direction["adjusted"]
+        dictionary = json.loads(I18nBundle(DEFAULT_I18N_BUNDLE_DIR).body("poe1", "ko"))
+        assert passive["nameKo"] == dictionary["nodeNames"][passive["name"]]
+        snapshot = read_snapshot(
+            patched_bundle["history_dir"] / "poe1",
+            load_archive(patched_bundle["history_dir"], "poe1")[-1],
+            "poe1",
+        )
+        node = snapshot["categories"]["passives"][passive["id"]]
+        assert passive["kind"] == node["fields"]["type"]
+        assert passive["iconUrl"] is None
+
         # 상세 이력: 스냅샷 변경이 먼저, 그 뒤에 PoB 변형 이력.
         item_category, item_id = expected["buff"]
         detail = client.get(f"/api/db/poe1/{item_category}/{item_id}").json()
@@ -1066,6 +1270,36 @@ def test_missing_bundle_history_is_unavailable(tmp_path: Path) -> None:
         assert client.get("/api/db/poe1/history").status_code == 503
         assert (
             client.get("/api/db/poe1/diff", params={"from": "a", "to": "b"}).status_code
+            == 503
+        )
+
+
+def test_diff_requires_the_bundled_names_table(
+    patched_bundle: dict[str, Any], tmp_path: Path
+) -> None:
+    """한국어 이름표(diffNamesKo)가 없는 옛 번들은 패시브·사라진 항목의 이름을 비운 채 응답하지 않는다."""
+    bundle = tmp_path / "bundle"
+    shutil.copytree(patched_bundle["dir"] / "poe1", bundle / "poe1")
+    manifest_path = bundle / "poe1" / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    del manifest["files"]["diffNamesKo"]
+    manifest_path.write_bytes(json.dumps(manifest).encode("utf-8"))
+    from_id, to_id = patched_bundle["from"], patched_bundle["to"]
+    with pytest.raises(DbUnavailableError, match="다시 빌드"):
+        DbStore(bundle).get_diff_blob("poe1", from_id, to_id)
+
+    app = create_app(
+        session_store_dir=tmp_path / "sessions",
+        engine_factory=_forbid_engine,
+        db_bundle_dir=bundle,
+        public_mode=True,
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/db/poe1/history").status_code == 200
+        assert (
+            client.get(
+                "/api/db/poe1/diff", params={"from": from_id, "to": to_id}
+            ).status_code
             == 503
         )
 
@@ -1349,3 +1583,81 @@ def test_client_overlay_policy_auto_retires_when_pob_catches_up(tmp_path: Path) 
     assert len(retired_list) == 1
     assert retired_list[0]["file"] == "client_gems_1_0.json.gz"
     assert "history" not in details_retired["gems"]["spark"]
+
+
+def test_client_gem_diff_follows_the_patch_diff_contract(tmp_path: Path) -> None:
+    """클라이언트 젬 비교 항목도 스냅샷 비교와 같은 구분 필드를 싣고, 저장된 파일에 남은
+    횟수·요구치 백분율은 내지 않는다(차이는 그대로)."""
+    stored_uses = {
+        "field": "levels.20.storedUses",
+        "kind": "modified",
+        "before": 3,
+        "after": 6,
+        "direction": "buff",
+        "numericDelta": 3,
+        "numericPct": 100.0,
+    }
+    cost = {
+        "field": "levels.20.cost",
+        "kind": "modified",
+        "before": "50 Mana",
+        "after": "40 Mana",
+        "direction": "buff",
+        "numericDelta": -10,
+        "numericPct": -20.0,
+    }
+    payload = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "fromVersion": "0.5",
+        "toVersion": "1.0.0",
+        "fromSnapshotId": "poe2-0.24.0-0_5",
+        "toSnapshotId": "client-1.0.0",
+        "entries": [
+            {
+                "id": "gas-grenade",
+                "name": "Gas Grenade",
+                "direction": "buff",
+                "changes": [stored_uses, cost],
+            }
+        ],
+    }
+    (tmp_path / "poe2").mkdir()
+    (tmp_path / "poe2" / "client_gems_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(payload).encode("utf-8"))
+    )
+    row = {
+        "id": "gas-grenade",
+        "name": "Gas Grenade",
+        "nameKo": "젬 한글명",
+        "iconUrl": "/icons/gas-grenade.png",
+        "support": False,
+        "color": "dex",
+        "tier": 3,
+        "reqLevel": 1,
+    }
+    details: dict[str, dict[str, Any]] = {
+        "gems": {"gas-grenade": {"id": "gas-grenade"}}
+    }
+    diff, retired = _load_client_gem_diff(
+        tmp_path, "poe2", {"gems": {"gas-grenade": row}}, details
+    )
+    assert diff is not None and retired == []
+    count_only = {
+        key: value for key, value in stored_uses.items() if key != "numericPct"
+    }
+    assert diff["entries"] == [
+        {
+            "category": "gems",
+            "id": "gas-grenade",
+            "name": "Gas Grenade",
+            "nameKo": "젬 한글명",
+            "iconUrl": "/icons/gas-grenade.png",
+            "support": False,
+            "color": "dex",
+            "tier": 3,
+            "direction": "buff",
+            "changes": [count_only, cost],
+        }
+    ]
+    assert details["gems"]["gas-grenade"]["history"][0]["changes"] == [count_only, cost]

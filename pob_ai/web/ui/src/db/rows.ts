@@ -35,17 +35,42 @@ const english: Record<string,string> = {
   hidden: "Hidden / Oracle", anoint: "Anoint only", sinister: "Sinister sockets", "unique-jewel": "Unique jewels", "base-jewel": "Base jewels",
   ar: "Armour", ev: "Evasion", es: "Energy shield", ar_ev: "Armour / evasion", ar_es: "Armour / ES", ev_es: "Evasion / ES", ar_ev_es: "Armour / evasion / ES",
 };
+
+// PoE 2 클라이언트의 공식 젬 태그 문구를 사용한다. 스킬 부여는 내부 태그의 표시명이다.
+const poe2GemTagKo: Record<string, string> = {
+  ammunition: "탄약", area: "효과 범위", banner: "깃발", bear: "곰", buff: "버프",
+  chaining: "연쇄", channelling: "집중 유지", command: "명령", companion: "반려수", conditional: "조건부",
+  detonator: "기폭 장치", dexterity: "민첩", grants_active_skill: "스킬 부여", grenade: "유탄", hazard: "위해 요소",
+  herald: "전령", intelligence: "지능", invocation: "기원", mark: "징표", merging: "합쳐짐", nova: "폭발",
+  orb: "보주", payoff: "청산", persistent: "유지형", plant: "식물", remnant: "잔류물", repeatable: "반복 가능",
+  shapeshift: "형태 변환", stages: "단계", storm: "태풍", strength: "힘", support: "보조", sustained: "지속형",
+  totem: "토템", travel: "이동 전용", warcry: "함성", wind: "바람", wolf: "늑대인간", wyvern: "와이번",
+};
+const poe2GemTagEn: Record<string, string> = {
+  area: "AoE", grants_active_skill: "Grants active skill", stages: "Staged", support: "Support", wolf: "Werewolf",
+};
+const poe2GemTagAliases: Record<string, string> = { aoe: "area", staged: "stages", werewolf: "wolf" };
+
+const norm = (s: string) => s.trim().toLowerCase();
+const titleCase = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
 export function facetLabel(key: string, value: string, game: GameId, ko: boolean) {
   if (key === "material") {
     const mat = passiveAnointMaterial(game, value);
     return ko ? mat.fullKo : mat.fullEn;
   }
+  if (key === "tag" && game === "poe2") {
+    // 필터와 검색 주소에는 원래 태그 키를 유지하고, 표시할 때만 별칭을 맞춘다.
+    const tag = norm(value);
+    const canonical = poe2GemTagAliases[tag] ?? tag;
+    const en = poe2GemTagEn[canonical] ?? titleCase(canonical.replaceAll("_", " "));
+    return ko ? poe2GemTagKo[canonical] ?? korean[canonical] ?? en : en;
+  }
   const label = (ko ? korean : english)[value.toLowerCase()];
   const name = value.replaceAll("_", " ");
-  return label || name.charAt(0).toUpperCase() + name.slice(1);
+  return label || titleCase(name);
 }
 type NodeLookup = (game: GameId, node: TreeLayoutNode) => TranslatedNodeResult;
-const norm = (s: string) => s.trim().toLowerCase();
 export function buildRows(category: DbCategory, index: DbIndex | undefined, tree: TreeLayout | undefined,
   pack: GameLocalizationPack | undefined, translate: NodeLookup): DbListRow[] {
   if (category === "passives") {
@@ -71,13 +96,20 @@ export function buildRows(category: DbCategory, index: DbIndex | undefined, tree
   if (category === "items") rows = index.items.map(r => ({ id:r.id, name:r.name, ko:r.nameKo, sub:r.baseName, subKo:r.baseNameKo,
     kind:r.kind, icon:r.iconUrl, groups:[r.kind], slots:[r.slotGroup], type:r.itemType, defence:r.defenceType, level:r.reqLevel,
     tags:[r.itemType, ...(r.league ? [r.league] : [])], materials:[], lines:r.summaryLines ?? [], latest:r.latestChange, legacy:r.hasLegacyHistory }));
-  else if (category === "gems") rows = index.gems.map(r => ({ id:r.id, name:r.name, ko:r.nameKo, sub:r.tagString ?? r.tags.join(", "),
-    kind:r.support ? "support" : "active", groups:[r.support ? "support" : "active", ...(r.isLineage ? ["lineage"] : []),
+  else if (category === "gems") rows = index.gems.map(r => {
+    const sub = r.tagString ?? r.tags.join(", ");
+    const subKo = index.game === "poe2"
+      ? sub.split(",").filter(tag => tag.trim()).map(tag => facetLabel("tag", tag, index.game, true)).join(", ")
+      : undefined;
+    return { id:r.id, name:r.name, ko:r.nameKo, sub, subKo, kind:r.support ? "support" : "active",
+      groups:[r.support ? "support" : "active", ...(r.isLineage ? ["lineage"] : []),
       ...(r.vaal || r.tags.includes("vaal") ? ["vaal"] : []), ...(r.tags.includes("awakened") ? ["awakened"] : [])],
-    icon:r.iconUrl, slots:[], tags:r.tags, color:r.color, level:r.reqLevel, materials:[], lines:r.summaryLine ? [r.summaryLine] : [], latest:r.latestChange }));
+      icon:r.iconUrl, slots:[], tags:r.tags, color:r.color, level:r.reqLevel, materials:[], lines:r.summaryLine ? [r.summaryLine] : [], latest:r.latestChange };
+  });
   else rows = index.socketables.map(r => ({ id:r.id, name:r.name, ko:r.nameKo, sub:r.baseName, subKo:r.baseNameKo, kind:r.kind,
     icon:r.iconUrl, slots:r.slots, tags:[], groups:[r.kind === "jewel" ? (r.id.startsWith("jewel--base--") ? "base-jewel" : "unique-jewel") : r.kind],
     materials:[], level:r.reqLevel, lines:r.summaryLine ? [r.summaryLine] : [], latest:r.latestChange }));
   return rows.map(r => ({ ...r, text: [r.name,r.ko,r.sub,r.subKo,r.color,...r.lines,...r.tags,...r.groups,...r.slots,
-    ...[...r.tags,...r.groups,...r.slots].map(k=>korean[norm(k)])].filter(Boolean).join(" ").toLowerCase() }));
+    ...r.tags.map(tag => category === "gems" && index.game === "poe2" ? facetLabel("tag", tag, index.game, true) : korean[norm(tag)]),
+    ...[...r.groups,...r.slots].map(k=>korean[norm(k)])].filter(Boolean).join(" ").toLowerCase() }));
 }
