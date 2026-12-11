@@ -259,6 +259,19 @@ try {
         flavourPairs.push([flEn, flKo]);
       }
     }
+    // 패시브 포인트·무기 세트 포인트 부여 문구는 .csd가 아닌 ClientStrings에 수록되어 있어 함께 추출한다.
+    const cs = await readPairedColumns('ClientStrings', ['Id', 'Text'], { required: false });
+    if (cs) {
+      for (let i = 0; i < cs.count; i++) {
+        const id = String(cs.en.Id[i] || '').trim();
+        if (!id.startsWith('PassiveNodeGrants')) continue;
+        const enNorm = normalizeCsdPlaceholders(cs.en.Text[i]);
+        const koNorm = normalizeCsdPlaceholders(cs.ko.Text[i]);
+        if (enNorm && koNorm && enNorm !== koNorm && hasKo(koNorm)) {
+          statPairs.push([enNorm, koNorm]);
+        }
+      }
+    }
   }
 
   // 2. Characters & Ascendancy

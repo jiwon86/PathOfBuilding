@@ -13,7 +13,7 @@ export interface DbListRow {
 }
 const korean: Record<string, string> = {
   unique: "유니크", base: "베이스", active: "스킬 젬", support: "보조 젬", rune: "룬", soul_core: "영혼 핵", idol: "우상", jewel: "주얼",
-  normal: "일반", notable: "주요", keystone: "핵심", mastery: "숙련", socket: "소켓", jewelsocket: "주얼 소켓", ascendancy: "전직",
+  normal: "일반", notable: "주요", keystone: "핵심", mastery: "숙련", socket: "소켓", jewelsocket: "주얼 소켓", ascendancy: "전직", ascendclassstart: "전직 시작",
   anoint: "성유 전용", hidden: "히든·오라클", sinister: "불길한 소켓", recipe: "주입 가능", weapon: "무기", offhand: "보조 장비", body: "갑옷",
   helmet: "투구", gloves: "장갑", boots: "장화", amulet: "목걸이", ring: "반지", belt: "허리띠", flask: "플라스크", charm: "호신부", other: "기타",
   "body armour": "갑옷", armour: "방어구", caster: "시전자", wand: "마법봉", staff: "지팡이", sceptre: "셉터", spear: "창",
@@ -32,7 +32,7 @@ const korean: Record<string, string> = {
 };
 const english: Record<string,string> = {
   str: "Strength", dex: "Dexterity", int: "Intelligence", active: "Skill gems", support: "Support gems",
-  hidden: "Hidden / Oracle", anoint: "Anoint only", sinister: "Sinister sockets", "unique-jewel": "Unique jewels", "base-jewel": "Base jewels",
+  hidden: "Hidden / Oracle", anoint: "Anoint only", sinister: "Sinister sockets", ascendclassstart: "Ascendancy start", "unique-jewel": "Unique jewels", "base-jewel": "Base jewels",
   ar: "Armour", ev: "Evasion", es: "Energy shield", ar_ev: "Armour / evasion", ar_es: "Armour / ES", ev_es: "Evasion / ES", ar_ev_es: "Armour / evasion / ES",
 };
 
@@ -54,10 +54,25 @@ const poe2GemTagAliases: Record<string, string> = { aoe: "area", staged: "stages
 const norm = (s: string) => s.trim().toLowerCase();
 const titleCase = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-export function facetLabel(key: string, value: string, game: GameId, ko: boolean) {
+export function facetLabel(
+  key: string,
+  value: string,
+  game: GameId,
+  ko: boolean,
+  classes?: Record<string, string>,
+) {
   if (key === "material") {
     const mat = passiveAnointMaterial(game, value);
     return ko ? mat.fullKo : mat.fullEn;
+  }
+  if (key === "ascendancy" && ko && classes) {
+    // 공식 사전(pack.classes)에서 전직 한국어명을 우선 조회한다.
+    const exact = classes[value];
+    if (exact) return exact;
+    const target = norm(value);
+    for (const [en, koName] of Object.entries(classes)) {
+      if (norm(en) === target && koName) return koName;
+    }
   }
   if (key === "tag" && game === "poe2") {
     // 필터와 검색 주소에는 원래 태그 키를 유지하고, 표시할 때만 별칭을 맞춘다.
@@ -83,11 +98,15 @@ export function buildRows(category: DbCategory, index: DbIndex | undefined, tree
       const idEntry = pack?.nodesById?.[String(node.variantId ?? node.id)];
       const namedEntry = idEntry && (!idEntry.en || norm(idEntry.en) === norm(node.name)) ? idEntry : undefined;
       const ko = namedEntry?.name ?? pack?.nodeNames?.[node.name] ?? translate(tree.game, node).name.text;
+      const ascKo = node.ascendancy
+        ? facetLabel("ascendancy", node.ascendancy, tree.game, true, pack?.classes)
+        : undefined;
+      const subKo = ascKo && ascKo !== node.ascendancy ? ascKo : korean[norm(node.type)];
       const groups = [node.type, node.ascendancy && "ascendancy", node.isAnointOnly && "anoint", node.sinister && "sinister",
         (passivePrerequisites(node).length || passiveUnlockAscendancy(node) || node.isAnointOnly) && "hidden"].filter((g): g is string => typeof g === "string" && Boolean(g));
-      rows.push({ id: tree.treeVersion + ":" + node.id, name: node.name, ko, sub: node.ascendancy ?? node.type, kind: node.type,
+      rows.push({ id: tree.treeVersion + ":" + node.id, name: node.name, ko, sub: node.ascendancy ?? node.type, subKo, kind: node.type,
         ascendancy: node.ascendancy, node, groups, slots: [], tags: [...groups,...(node.ascendancy ? [node.ascendancy] : []),...(node.recipe?.length ? ["recipe"] : [])], materials: node.recipe ?? [], lines: node.stats,
-        text: [text, ko, ...(namedEntry?.stats ?? []), node.id, ...groups.map(k => korean[k.toLowerCase()] ?? k)].join(" ").toLowerCase() });
+        text: [text, ko, ascKo, ...(namedEntry?.stats ?? []), node.id, ...groups.map(k => korean[k.toLowerCase()] ?? k)].filter(Boolean).join(" ").toLowerCase() });
     }
     return rows;
   }

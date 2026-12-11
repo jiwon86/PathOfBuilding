@@ -394,3 +394,60 @@ def test_shared_json_write_keeps_canonical_bytes_and_digest_through_gzip(
         sha256(raw).hexdigest(),
     )
     assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_compile_raw_extraction_preserves_client_string_grants_and_poe2_passive_aliases() -> (
+    None
+):
+    raw = {
+        "nodesById": {"5252": {"name": "번개 타격", "en": "Lightning Strikes"}},
+        "nodeNames": {"Lightning Strikes": "번개 타격"},
+        "classes": {"Master at Arms": "마스터 앳 암즈"},
+        "gems": {},
+        "items": {},
+        "exactPairs": [],
+        "statPairs": [
+            ["Grants {0} Passive Skill Point", "패시브 스킬 포인트 {0}포인트 제공"],
+            [
+                "{0} Passive Skill Points become Weapon Set Skill Points",
+                "패시브 스킬 포인트 {0}포인트가 무기 세트 패시브 스킬 포인트가 됨",
+            ],
+            [
+                "Conduit of the Stormy Seas also Triggers Brinerot Arc when you use a Strike within its radius",
+                "폭풍이 치는 바다의 도관 반경 내에서 플레이어가 타격 사용 시 부패한 염수단 연쇄 번개도 발동",
+            ],
+            [
+                "Your Melee Totems can be Overgrown\n\nSkills used by Overgrown Totems have:\n•Fissures Branch an additional time",
+                "플레이어의 근접 토템이 과성장할 수 있음\n\n과성장한 토템이 사용하는 스킬에 다음 효과 적용:\n•균열이 1회 추가로 파생",
+            ],
+            [
+                "Molten Eruptions have a {0}% chance to grant Redblade-Forged on Hit",
+                "녹아내린 분출이 적에게 명중하면 {0}% 확률로 적검단 용광로 중첩 1개 획득",
+            ],
+        ],
+        "flavourPairs": [],
+        "keywords": {},
+    }
+
+    ko_payload, _ = sci.compile_raw_extraction(raw, "poe2")
+    templates = {row["en"]: row["ko"] for row in ko_payload["statTemplates"]}
+    exact = ko_payload["exactStats"]
+
+    assert (
+        templates["Grants # Passive Skill Point"] == "패시브 스킬 포인트 #포인트 제공"
+    )
+    assert (
+        templates["# Passive Skill Points become Weapon Set Skill Points"]
+        == "패시브 스킬 포인트 #포인트가 무기 세트 패시브 스킬 포인트가 됨"
+    )
+    assert (
+        exact[
+            "Conduit of the Stormy Seas also Triggers Brinerot Arc when you use a Strike within the its radius"
+        ]
+        == "폭풍이 치는 바다의 도관 반경 내에서 플레이어가 타격 사용 시 부패한 염수단 연쇄 번개도 발동"
+    )
+    assert exact["Fissures Branch an additional time"] == "균열이 1회 추가로 파생"
+    assert (
+        exact["Molten Eruptions grant Redblade-Forged on Hit"]
+        == "녹아내린 분출이 적에게 명중하면 적검단 용광로 중첩 1개 획득"
+    )

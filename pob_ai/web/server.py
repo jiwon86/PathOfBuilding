@@ -669,7 +669,7 @@ def create_app(
                 raw=bundle.body(game, kind),
                 gzipped=bundle.body_gzip(game, kind),
                 etag=bundle.fingerprint(game, kind),
-                cache_control="public, max-age=300, stale-while-revalidate=86400",
+                cache_control="public, max-age=300, stale-while-revalidate=600",
             )
         try:
             dictionary = await asyncio.to_thread(
@@ -699,7 +699,7 @@ def create_app(
                 raw=bundle.body(game, "config-i18n"),
                 gzipped=bundle.body_gzip(game, "config-i18n"),
                 etag=bundle.fingerprint(game, "config-i18n"),
-                cache_control="public, max-age=300, stale-while-revalidate=86400",
+                cache_control="public, max-age=300, stale-while-revalidate=600",
             )
 
         # Authored configuration text is available offline. The two dictionaries

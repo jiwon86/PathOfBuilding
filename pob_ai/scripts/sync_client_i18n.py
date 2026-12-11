@@ -299,6 +299,39 @@ def _add_poe2_gem_stat_aliases(stats: dict[str, str]) -> None:
             stats.setdefault(combined, translated)
 
 
+def _add_poe2_passive_stat_aliases(stats: dict[str, str]) -> None:
+    """PoE2 1.0 패시브 트리의 원문 오타 및 한국어 .csd 100% 분기 누락을 공식 문구로 보정한다."""
+    # PoB 1.0 프리뷰 트리 JSON의 GGG 오타('within the its radius')를 공식 정상 문구와 연결한다.
+    brinerot_canonical = (
+        "Conduit of the Stormy Seas also Triggers Brinerot Arc "
+        "when you use a Strike within its radius"
+    )
+    if brinerot_ko := stats.get(brinerot_canonical):
+        stats.setdefault(
+            brinerot_canonical.replace("within its radius", "within the its radius"),
+            brinerot_ko,
+        )
+
+    # GGG 1.0.0 한국어 stat_descriptions.csd에 100% 확정 분기가 빠진 균열 파생 문구를
+    # 동일 클라이언트 passive_skill_stat_descriptions.csd의 공식 항목에서 보완한다.
+    if fissure_bullet_ko := stats.get("•Fissures Branch an additional time"):
+        fissure_ko = fissure_bullet_ko.lstrip("•").strip()
+        if fissure_ko:
+            stats.setdefault("Fissures Branch an additional time", fissure_ko)
+
+    # GGG 1.0.0 한국어 passive_skill_stat_descriptions.csd에 100% 확정 분기 대신 1|# 행만
+    # 중복 기재된 적검단 용광로 중첩 문구에서 확률 접두어를 제거해 100% 확정 문구를 유도한다.
+    redblade_chance = (
+        "Molten Eruptions have a #% chance to grant Redblade-Forged on Hit"
+    )
+    redblade_chance_ko = stats.get(redblade_chance, "")
+    if "#% 확률로 " in redblade_chance_ko:
+        stats.setdefault(
+            "Molten Eruptions grant Redblade-Forged on Hit",
+            redblade_chance_ko.replace("#% 확률로 ", "", 1),
+        )
+
+
 def _add_poe2_gem_name_aliases(gems: dict[str, str]) -> None:
     # PoB's generic labels identify the same gems as the client's instance names.
     for pob_name, client_name in (
@@ -347,6 +380,7 @@ def compile_raw_extraction(
 
     if game == "poe2":
         _add_poe2_gem_stat_aliases(compiled_stats)
+        _add_poe2_passive_stat_aliases(compiled_stats)
 
     exact_stats: dict[str, str] = {}
     stat_templates: list[dict[str, str]] = []

@@ -284,10 +284,14 @@ class UsageMetrics:
                         _LOG.exception("Could not persist web usage metrics")
 
 
-# ETag 지문이 있는 공개 정적 게임 사전·카탈로그·트리 레이아웃·DB만 브라우저/CDN 캐시를 허용한다.
-_PUBLIC_CACHEABLE_API = re.compile(
+# 번역 사전은 패치 배포 후 구버전 임시번역 체류를 줄이기 위해 stale-while-revalidate를 10분으로 제한한다.
+_PUBLIC_I18N_API = re.compile(
     r"/api/(?:i18n/(?:poe1|poe2)/ko"
-    r"|games/(?:poe1|poe2)/(?:config-i18n|keywords|catalogue|tree-layout))"
+    r"|games/(?:poe1|poe2)/(?:config-i18n|keywords))"
+)
+# ETag 지문이 있는 공개 정적 카탈로그·트리 레이아웃·DB만 24시간 stale-while-revalidate를 허용한다.
+_PUBLIC_CACHEABLE_API = re.compile(
+    r"/api/games/(?:poe1|poe2)/(?:catalogue|tree-layout)"
     rf"|{_DB_FETCH_PATH}"
 )
 
@@ -322,6 +326,8 @@ class PublicCacheHeaders:
                         policy = "public, max-age=86400"
                     elif path.startswith("/api/item-assets/"):
                         policy = "public, max-age=604800"
+                    elif _PUBLIC_I18N_API.fullmatch(path) and headers.get("etag"):
+                        policy = "public, max-age=300, stale-while-revalidate=600"
                     elif _PUBLIC_CACHEABLE_API.fullmatch(path) and headers.get("etag"):
                         policy = "public, max-age=300, stale-while-revalidate=86400"
                 headers["Cache-Control"] = policy

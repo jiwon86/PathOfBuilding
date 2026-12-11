@@ -108,11 +108,11 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
       <div className={"db-facet-panel"+(filtersOpen?" expanded":"")}>
         {facets.map(f=>f.select?<label className="db-facet-select" key={f.key}>{isKo?f.ko:f.en}
           <select value={params.get(f.key)??""} onChange={e=>update(f.key,e.target.value)}><option value="">{t("전체","All")} ({count(f.key,"")})</option>
-            {f.options.map(v=><option key={v} value={v}>{facetLabel(f.key,v,game,isKo)} ({count(f.key,v)})</option>)}</select></label>:
+            {f.options.map(v=><option key={v} value={v}>{facetLabel(f.key,v,game,isKo,packs[game]?.classes)} ({count(f.key,v)})</option>)}</select></label>:
           <div className="db-facet" key={f.key} role="group" aria-label={isKo?f.ko:f.en}><strong>{isKo?f.ko:f.en}</strong><div className="db-chips">
             {["",...f.options].map(v=><button key={v} className={"db-chip"+(f.key==="color"?" color-"+v:"")} aria-pressed={(params.get(f.key)??"")===v}
               disabled={!!v && loaded && count(f.key,v)===0 && params.get(f.key)!==v} onClick={()=>update(f.key,params.get(f.key)===v?"":v)}>
-              {v?facetLabel(f.key,v,game,isKo):t("전체","All")} <b>{count(f.key,v).toLocaleString()}</b></button>)}
+              {v?facetLabel(f.key,v,game,isKo,packs[game]?.classes):t("전체","All")} <b>{count(f.key,v).toLocaleString()}</b></button>)}
             {f.key==="tag"&&<select aria-label={t("전체 태그","All tags")} value={params.get("tag")??""} onChange={e=>update("tag",e.target.value)}>
               <option value="">{t("태그 더 보기","More tags")}</option>{visibleTags.map(v=><option key={v} value={v}>{facetLabel("tag",v,game,isKo)} ({count("tag",v)})</option>)}</select>}
           </div></div>)}

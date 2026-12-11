@@ -107,8 +107,8 @@
             "keywords": 917,
             "termsKo": 908
           },
-          "sha256": "67a224a84f3477087f9df16790d7a198b00244c5a860fbf1148a97685f923cdd",
-          "sourceCacheFingerprintSha256": "92c7ad6f10100798bf80d7404a7513cb6cc4643c067fa46abb8e938e6a18bda6",
+          "sha256": "457e3af191af7bfb56a724e19ee25ff2634236689374cd2d3b4b19ed973cfaf7",
+          "sourceCacheFingerprintSha256": "6da39961f7e8cca6881b75d8a17dac316a63512c6c9971d7960cca1078de8b69",
           "sourceCacheFormat": 5,
           "sources": [
             "repoe-keywords",
@@ -119,10 +119,10 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 9070564,
+          "bytes": 9074771,
           "coverage": {
             "classes": 39,
-            "exactStats": 32506,
+            "exactStats": 32510,
             "gems": 1917,
             "items": 6899,
             "nativeTreeNamesMatched": 5420,
@@ -133,11 +133,11 @@
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 0,
             "nodesById": 9519,
-            "statTemplates": 25225,
+            "statTemplates": 25259,
             "supportNamesAddedFromSource": 0
           },
-          "sha256": "187d06987536480bdf535cab835c1b26bbb9a43dd51964d1a6950376b3d3ac7b",
-          "sourceCacheFingerprintSha256": "2c1638b745ca812423fc614a4e70a53e192d68d9f6eb84b608d44bfcecf567fe",
+          "sha256": "058fe27ab4d09c679f615ac3be2728f556334adf479873ee4f29003d1f6e6fd4",
+          "sourceCacheFingerprintSha256": "5a6b9c3404016207382085376abfa8d38f24ea1281c473a86827c5a97ecb82f5",
           "sourceCacheFormat": 3,
           "sources": [
             "local-extract",

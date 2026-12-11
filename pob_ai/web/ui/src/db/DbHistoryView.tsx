@@ -273,7 +273,7 @@ interface Props {
 
 export function DbHistoryView({ game, index, params, compact, bridge, navigate }: Props) {
   const { t, isKo } = useI18n();
-  const { translateNode } = useGameI18n();
+  const { packs, translateNode } = useGameI18n();
   const archive = useDbResource(historyPath(game), (signal) => readHistory(game, signal));
   const snapshots = useMemo(
     () => [...(archive.data?.snapshots ?? [])].sort((a, b) => b.capturedAt - a.capturedAt),
@@ -351,10 +351,17 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
       diff?.entries.filter((e) => {
         if (direction && e.direction !== direction) return false;
         if (catFilter && e.category !== catFilter) return false;
-        if (needle && !`${e.name} ${e.nameKo ?? ""}`.toLowerCase().includes(needle)) return false;
+        if (needle) {
+          const ascKo = e.ascendancy
+            ? facetLabel("ascendancy", e.ascendancy, game, true, packs[game]?.classes)
+            : "";
+          if (!`${e.name} ${e.nameKo ?? ""} ${e.ascendancy ?? ""} ${ascKo}`.toLowerCase().includes(needle)) {
+            return false;
+          }
+        }
         return true;
       }) ?? [],
-    [diff, direction, catFilter, needle],
+    [diff, direction, catFilter, needle, game, packs],
   );
   const pages = Math.max(1, Math.ceil(entries.length / PAGE_SIZE));
   const page = Math.min(pages, Math.max(1, Number.parseInt(params.get("page") ?? "1", 10) || 1));
@@ -463,7 +470,9 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
         Mastery: ["숙련", "Mastery"],
       };
       const kindLabel = e.kind ? (kindMap[e.kind]?.[isKo ? 0 : 1] ?? e.kind) : undefined;
-      const ascLabel = e.ascendancy ? facetLabel("ascendancy", e.ascendancy, game, isKo) : undefined;
+      const ascLabel = e.ascendancy
+        ? facetLabel("ascendancy", e.ascendancy, game, isKo, packs[game]?.classes)
+        : undefined;
       return { label: [ascLabel, kindLabel].filter(Boolean).join(" · ") || e.subLabel || undefined };
     }
     return { label: e.subLabel ?? undefined };

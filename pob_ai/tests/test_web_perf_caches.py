@@ -22,21 +22,22 @@ def test_public_static_apis_serve_gzip_etag_304_and_cache_control(
         i18n_bundle_dir=DEFAULT_BUNDLE_DIR,
     )
     with TestClient(app) as client:
-        for path in (
-            "/api/i18n/poe2/ko",
-            "/api/games/poe2/config-i18n",
-            "/api/games/poe2/keywords",
-            "/api/games/poe2/catalogue",
-            "/api/games/poe2/tree-layout",
-        ):
+        expected_cache = {
+            "/api/i18n/poe2/ko": "public, max-age=300, stale-while-revalidate=600",
+            "/api/games/poe2/config-i18n": "public, max-age=300, stale-while-revalidate=600",
+            "/api/games/poe2/keywords": "public, max-age=300, stale-while-revalidate=600",
+            "/api/games/poe2/catalogue": "public, max-age=300, stale-while-revalidate=86400",
+            "/api/games/poe2/tree-layout": "public, max-age=300, stale-while-revalidate=86400",
+        }
+        for path, expected_cc in expected_cache.items():
             res = client.get(path, headers={"Accept-Encoding": "gzip"})
             assert res.status_code == 200, (path, res.text[:200])
             assert res.headers.get("content-encoding") == "gzip", path
             assert "etag" in res.headers, path
-            assert (
-                res.headers.get("cache-control")
-                == "public, max-age=300, stale-while-revalidate=86400"
-            ), (path, res.headers.get("cache-control"))
+            assert res.headers.get("cache-control") == expected_cc, (
+                path,
+                res.headers.get("cache-control"),
+            )
 
             # 동일 ETag 재요청 시 304 Not Modified(본문 0바이트) 반환
             res_304 = client.get(
@@ -141,7 +142,9 @@ def test_has_dynamic_nodes_detects_unallocated_cluster_and_ignores_normal_jewel(
 
         layout = client.get("/api/games/poe1/tree-layout").json()
         outer_socket = next(
-            n for n in layout["nodes"] if n.get("type") == "Socket" and n.get("frameKey") == "SocketAlt"
+            n
+            for n in layout["nodes"]
+            if n.get("type") == "Socket" and n.get("frameKey") == "SocketAlt"
         )
         alloc = client.post(
             f"/api/sessions/{sid1}/tree/allocate",
