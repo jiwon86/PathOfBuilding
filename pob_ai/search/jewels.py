@@ -402,10 +402,16 @@ def _compose(
         for slot in engine.item_slots()
         if slot["kind"] == "jewel" and "item" not in slot
     }
+    nearby = engine.nodes(allocated=False, paths=True)
+    # 엔진이 what-if로 잴 수 없는 노드(잠겨 보존된 PoE 2 무기 세트 III 노드 등)를 지나는 경로는 쓰지 않는다.
+    unmeasurable = {node["id"] for node in nearby if node.get("whatIfUnsupported")}
     reachable = sorted(
         (node["pathDist"], node["id"])
-        for node in engine.nodes(allocated=False, types=["Socket"])
-        if node.get("cost") is not None and node["id"] in empty
+        for node in nearby
+        if node["type"] == "Socket"
+        and node.get("cost") is not None
+        and node["id"] in empty
+        and unmeasurable.isdisjoint(node.get("path", ()))
     )
     if reachable:
         _, node = reachable[0]

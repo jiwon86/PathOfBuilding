@@ -30,6 +30,7 @@ const HISTORY_ACTION_LABELS: Record<string, { ko: string; en: string }> = {
   "items.flask": { ko: "플라스크 전환", en: "Toggle Flask" },
   "skills.update": { ko: "스킬 구성 변경", en: "Update Skills" },
   "skills.gem": { ko: "스킬 젬 변경", en: "Edit Gem" },
+  "skills.weaponSets": { ko: "스킬 무기 세트 변경", en: "Change Skill Weapon Sets" },
   "config.update": { ko: "전투 설정 변경", en: "Update Config" },
   preset: { ko: "프리셋 변경", en: "Change Preset" },
   "preset.select": { ko: "프리셋 전환", en: "Switch Preset" },

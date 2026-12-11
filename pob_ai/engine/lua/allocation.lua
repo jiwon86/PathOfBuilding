@@ -6,6 +6,7 @@
 -- checked before it is applied and the result is compared with it afterwards.
 local support = require("pob_ai.support")
 local passives = require("pob_ai.passives")
+local wsPassives = require("pob_ai.weapon_set3_passives")
 
 local M = { }
 
@@ -53,6 +54,7 @@ function M.capture(spec)
 	for nodeId, effectId in pairs(spec.masterySelections) do
 		masterySelections[nodeId] = effectId
 	end
+	wsPassives.captureParked(spec, nodeIds, weaponSets, masterySelections)
 	return {
 		classId = spec.curClassId,
 		ascendClassId = spec.curAscendClassId,
@@ -88,10 +90,11 @@ end
 ---@return integer[] unrequested allocated passives that were not asked for
 function M.difference(spec, nodeIds)
 	local wanted, missing, unrequested = { }, { }, { }
+	local allocated = M.allocatedSet(spec)
 	for _, nodeId in ipairs(nodeIds) do
 		if not wanted[nodeId] then
 			wanted[nodeId] = true
-			if not spec.allocNodes[nodeId] then
+			if not allocated[nodeId] then
 				missing[#missing + 1] = nodeId
 			end
 		end
@@ -100,6 +103,9 @@ function M.difference(spec, nodeIds)
 		if not wanted[nodeId] and not passives.isStart(node) then
 			unrequested[#unrequested + 1] = nodeId
 		end
+	end
+	for nodeId in pairs(spec.weaponSetDormant or { }) do
+		if not wanted[nodeId] then unrequested[#unrequested + 1] = nodeId end
 	end
 	table.sort(missing)
 	table.sort(unrequested)
@@ -112,6 +118,7 @@ function M.allocatedSet(spec)
 	for nodeId in pairs(spec.allocNodes) do
 		set[nodeId] = true
 	end
+	for nodeId in pairs(spec.weaponSetDormant or { }) do set[nodeId] = true end
 	return set
 end
 
@@ -119,14 +126,15 @@ end
 --- in the order of `expectedOrder` first, so a path reads from the tree outwards.
 function M.changesSince(spec, before, expectedOrder)
 	local allocated, deallocated, listed = support.array(), support.array(), { }
+	local after = M.allocatedSet(spec)
 	for _, nodeId in ipairs(expectedOrder or { }) do
-		if spec.allocNodes[nodeId] and not before[nodeId] and not listed[nodeId] then
+		if after[nodeId] and not before[nodeId] and not listed[nodeId] then
 			listed[nodeId] = true
 			allocated[#allocated + 1] = nodeId
 		end
 	end
 	local others = { }
-	for nodeId in pairs(spec.allocNodes) do
+	for nodeId in pairs(after) do
 		if not before[nodeId] and not listed[nodeId] then
 			others[#others + 1] = nodeId
 		end
@@ -136,7 +144,7 @@ function M.changesSince(spec, before, expectedOrder)
 		allocated[#allocated + 1] = nodeId
 	end
 	for nodeId in pairs(before) do
-		if not spec.allocNodes[nodeId] then
+		if not after[nodeId] then
 			deallocated[#deallocated + 1] = nodeId
 		end
 	end

@@ -864,6 +864,11 @@ textarea {
   box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
 }
 
+.ws-dot.ws-3 {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.75);
+}
+
 .ws-btn.is-over {
   color: #f87171;
   text-decoration: underline dotted;
@@ -915,6 +920,16 @@ textarea {
   border-color: rgba(34, 197, 94, 0.72);
 }
 
+.sidebar-ws-pill.ws-3 {
+  color: #7dd3fc;
+}
+
+.sidebar-ws-pill.ws-3:hover:not(:disabled),
+.sidebar-ws-pill.ws-3.is-active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.72);
+}
+
 .sidebar-ws-pill.is-over {
   box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.8);
 }
@@ -945,6 +960,12 @@ textarea {
   color: #86efac;
   border-color: rgba(34, 197, 94, 0.55);
   background: rgba(34, 197, 94, 0.14);
+}
+
+.slot-ws-badge.ws-3 {
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.14);
 }
 
 /* 트리 캔버스 무기 세트 I / II 활성 브러시 테두리 & 상단 안내 배너 */
@@ -982,6 +1003,11 @@ textarea {
 .tree-ws-banner.ws-2 {
   border-color: rgba(34, 197, 94, 0.65);
   color: #bbf7d0;
+}
+
+.tree-ws-banner.ws-3 {
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #bae6fd;
 }
 
 .tree-ws-banner-exit {
@@ -1023,6 +1049,11 @@ textarea {
 .ws-btn.ws-2.active {
   background: rgba(34, 197, 94, 0.22);
   color: #86efac;
+}
+
+.ws-btn.ws-3.active {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
 }
 
 .ws-btn.ws-calc.active {
@@ -1075,6 +1106,12 @@ textarea {
   border-color: rgba(34, 197, 94, 0.6);
   color: #86efac;
   background: rgba(34, 197, 94, 0.14);
+}
+
+.poe-attr-ws-tag.ws-3 {
+  border-color: rgba(56, 189, 248, 0.6);
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
 }
 
 .poe-attr-btn-list {
@@ -3093,6 +3130,72 @@ table.cmp-table th {
 .tree-ws-banner-inline.ws-2 {
   border-color: rgba(34, 197, 94, 0.65);
   color: #bbf7d0;
+}
+
+.tree-ws-banner-inline.ws-3 {
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #bae6fd;
+}
+
+/* 스킬 그룹 카드 내 PoE2 무기 세트 I / II / III 토글 배지 */
+.skill-ws-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 4px;
+}
+
+.skill-ws-pill {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+  border-radius: 4px;
+  padding: 0 5px;
+  height: 18px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.skill-ws-pill:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.35);
+  color: var(--text);
+}
+
+.skill-ws-pill:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.skill-ws-pill.ws-1.is-on {
+  border-color: rgba(239, 68, 68, 0.65);
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+.skill-ws-pill.ws-2.is-on {
+  border-color: rgba(34, 197, 94, 0.65);
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+}
+
+.skill-ws-pill.ws-3.is-on {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+}
+
+.skill-ws-pill.is-locked-off {
+  border-style: dashed;
+  opacity: 0.65;
+}
+
+.skill-tag-pill.is-ws-locked {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fcd34d;
 }
 
 .tree-diff-hud-wrap {

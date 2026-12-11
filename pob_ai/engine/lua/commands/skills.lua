@@ -33,6 +33,18 @@ local function grantedBy(group, gemIndex)
 	end
 end
 
+local function groupWeaponSets(group)
+	if not support.isPoE2 then return nil end
+	local sets = build.skillsTab:GetSocketGroupWeaponSets(group)
+	return support.object({
+		configured = support.array(sets.configured),
+		effective = support.array(sets.effective),
+		active = sets.active or support.null,
+		locked = sets.locked,
+		inactiveReason = sets.inactiveReason,
+	})
+end
+
 local function describeGroups(includeTooltips, includeSupportState)
 	local mainEnv = build.calcsTab.mainEnv
 	local supportState = includeSupportState and skillSupports.context(mainEnv)
@@ -101,6 +113,7 @@ local function describeGroups(includeTooltips, includeSupportState)
 			-- The source owns the granted skill. PoB2 can socket supports on its group.
 			source = socketGroup.source,
 			noSupports = socketGroup.noSupports or nil,
+			weaponSets = groupWeaponSets(socketGroup),
 			gems = entries,
 		}
 	end
@@ -188,11 +201,40 @@ commands["skills.select_group"] = function(params)
 	local index = support.integer(support.required(params, "group", "number"), "group")
 	local group = build.skillsTab.socketGroupList[index]
 	if not group then support.fail("invalid_argument", "unknown socket group " .. index) end
+	if support.isPoE2 and not build.skillsTab:GetSocketGroupWeaponSet(group) then
+		support.fail("invalid_argument", "socket group " .. index .. " is assigned only to a locked weapon set")
+	end
 	local include = support.optional(params, "includeInFullDPS", "boolean")
 	if include ~= nil then group.includeInFullDPS = include end
 	build.mainSocketGroup = index
 	build.modFlag = true
 	support.rebuild(group)
+	return describeGroups()
+end
+
+-- 사용자 그룹 하나의 지정만 바꾼다. 부여 스킬·항상 점유 스킬의 지정은 출처가 관리한다.
+commands["skills.set_group_weapon_sets"] = function(params)
+	support.requireBuild()
+	if not support.isPoE2 then support.fail("invalid_argument", "skill group weapon sets require PoE 2") end
+	local index = support.integer(support.required(params, "group", "number"), "group")
+	local skillsTab = build.skillsTab
+	local group = skillsTab.socketGroupList[index]
+	if not group then support.fail("invalid_argument", "unknown socket group " .. index) end
+	if skillsTab:GetSocketGroupWeaponSets(group).locked then
+		support.fail("invalid_argument", "socket group " .. index .. " has a fixed weapon set assignment")
+	end
+	local set1, set2, set3 = group.set1, group.set2, group.set3
+	local modFlag, mainGroup = build.modFlag, build.mainSocketGroup
+	gems.configureWeaponSets(group, support.list(params, "weaponSets"))
+	local ok, err = pcall(support.rebuild)
+	if not ok then
+		group.set1, group.set2, group.set3 = set1, set2, set3
+		build.modFlag, build.mainSocketGroup = modFlag, mainGroup
+		support.rebuild()
+		error(err, 0)
+	end
+	build.modFlag = true
+	skillsTab:AddUndoState()
 	return describeGroups()
 end
 

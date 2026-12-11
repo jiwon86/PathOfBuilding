@@ -84,8 +84,9 @@ def mechanic_references(
             references[key].sources[kind].append(name)
 
     nodes = engine.nodes(allocated=True)
+    # PoB은 화면에서 고른 세트가 아니라 주 스킬 그룹이 정한 계산 세트의 패시브만 적용한다.
     weapon_set = (
-        engine.summary()["activeWeaponSet"]
+        engine.summary()["calculationWeaponSet"]
         if any(n.get("allocMode") for n in nodes)
         else None
     )

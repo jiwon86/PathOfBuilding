@@ -7,6 +7,8 @@ local allocation = require("pob_ai.allocation")
 local click = require("pob_ai.passive_click")
 local catalogue = require("pob_ai.catalogue")
 local builds = require("pob_ai.commands.build")
+local weaponSets = require("pob_ai.poe2_weapon_set3")
+local wsPassives = require("pob_ai.weapon_set3_passives")
 
 local commands = { }
 
@@ -462,6 +464,18 @@ end
 local function result(spec, extra)
 	local value = extra or { }
 	value.points = passives.points(spec)
+	if spec.allocMode ~= nil then
+		local modes, dormant = support.object(), support.object()
+		for nodeId, node in pairs(spec.allocNodes) do
+			if node.allocMode and node.allocMode > 0 then modes[tostring(nodeId)] = node.allocMode end
+		end
+		for nodeId, choice in pairs(spec.weaponSetDormant or { }) do
+			local key = tostring(nodeId)
+			dormant[key] = choice.mode
+			if choice.mode > 0 then modes[key] = choice.mode end
+		end
+		value.weaponSets, value.dormantWeaponSets = modes, dormant
+	end
 	return support.object(value)
 end
 
@@ -597,6 +611,12 @@ commands["tree.set"] = function(params)
 	local selections = masterySelections(spec, params.masteryEffects, requested)
 
 	local previous = allocation.capture(spec)
+	for _, nodeId in ipairs(requested) do
+		if wsPassives.isMastery(spec, spec.nodes[nodeId]) and not previous.weaponSets[nodeId]
+			and not (spec.weaponSetDormant and spec.weaponSetDormant[nodeId]) then
+			support.fail("invalid_argument", "allocate weapon mastery " .. nodeId .. " using an explicit weapon set")
+		end
+	end
 	local selectedBefore = support.itemSelections()
 	local classId, ascendClassId = previous.classId, previous.ascendClassId
 	local className = support.optional(params, "className", "string")
@@ -654,7 +674,7 @@ end
 --- Allocate one node the way a click in PoB's tree does: together with the shortest path to it, or
 --- alone when a jewel such as Intuitive Leap covers it. A mastery needs `masteryEffect`; calling this for
 --- an allocated mastery changes its effect. PoE2 attribute nodes accept `attribute`/`attributeIndex` and
---- PoE2 weapon-set allocation accepts `weaponSet` (0=Normal, 1=Weapon Set I, 2=Weapon Set II).
+--- PoE2 패시브는 공용 0과 해금된 무기 세트 1~3에 할당할 수 있다.
 local function allocate(spec, params, batching)
 	local node = passives.node(spec, support.required(params, "nodeId", "number"))
 	local effectId = support.optional(params, "masteryEffect", "number")
@@ -663,6 +683,9 @@ local function allocate(spec, params, batching)
 	local rawWeaponSet = support.optional(params, "weaponSet", "number")
 	if passives.isStart(node) then
 		support.fail("invalid_argument", "node " .. node.id .. " is a start node; use build.set_class")
+	end
+	if spec.weaponSetDormant and spec.weaponSetDormant[node.id] then
+		support.fail("invalid_argument", "remove the inactive weapon-set allocation before allocating node " .. node.id)
 	end
 
 	local attrIdx = click.attributeIndex(node, rawAttrIndex, rawAttrName)
@@ -796,6 +819,11 @@ local function deallocate(spec, params, batching)
 		support.fail("invalid_argument", "node " .. node.id .. " is a start node and cannot be deallocated")
 	end
 	if not node.alloc then
+		if wsPassives.removeParked(spec, node) then
+			spec:BuildAllDependsAndPaths()
+			build.modFlag = true
+			return nil, batching
+		end
 		support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") is not allocated")
 	end
 	local refresh = batching and needsFrame(spec, node)
@@ -832,7 +860,7 @@ local function batchDetails(index, op)
 		nodeId = type(op) == "table" and type(op.nodeId) == "number" and op.nodeId or nil }
 end
 
-local batchOptions = { attribute = true, attributeIndex = {1, 3}, masteryEffect = {0}, weaponSet = {0, 2} }
+local batchOptions = { attribute = true, attributeIndex = {1, 3}, masteryEffect = {0}, weaponSet = {0, 3} }
 
 -- The IDs double as the membership set for changesSince. Verify the choices and gear
 -- on reload too: PoB's native loader can accept a build after dropping invalid entries.
@@ -841,19 +869,29 @@ local function batchNodes(spec)
 	for id, node in pairs(spec.allocNodes) do
 		nodes[id] = { name = node.dn, mode = node.allocMode or 0, effect = spec.masterySelections[id] }
 	end
+	for id, choice in pairs(spec.weaponSetDormant or { }) do
+		nodes[id] = { name = spec.nodes[id] and spec.nodes[id].dn, mode = choice.mode, effect = choice.effect, dormant = true }
+	end
 	return nodes
 end
 
-local function checkRestoredBatch(spec, before, selected)
+local function checkRestoredBatch(spec, before, selected, activeWeaponSet)
 	local added, removed = allocation.changesSince(spec, before)
 	if #added > 0 or #removed > 0 or #support.displacedSlots(selected) > 0 then
 		error("the restored build has different allocated nodes or equipment")
 	end
 	for id, old in pairs(before) do
-		local node = spec.allocNodes[id]
-		if node.dn ~= old.name or (node.allocMode or 0) ~= old.mode or spec.masterySelections[id] ~= old.effect then
+		local node = spec.nodes[id]
+		local dormant = spec.weaponSetDormant and spec.weaponSetDormant[id]
+		local effect = dormant and dormant.effect or spec.masterySelections[id]
+		if (node and node.dn) ~= old.name or (dormant ~= nil) ~= (old.dormant == true)
+			or (node and wsPassives.modeFor(spec, node, true) or dormant and dormant.mode) ~= old.mode
+			or effect ~= old.effect then
 			error("the restored passive choice differs")
 		end
+	end
+	if activeWeaponSet and activeWeaponSet ~= weaponSets.getActive(build.itemsTab.activeItemSet) then
+		error("the restored active weapon set differs")
 	end
 	for slot, id in pairs(support.itemSelections()) do
 		if id ~= 0 and id ~= selected[slot] then error("the restored item slot differs") end
@@ -892,6 +930,7 @@ commands["tree.batch"] = function(params)
 	local xml, name = builds["build.save_xml"]().xml, build.buildName
 	local attr, mode = spec.attributeIndex, spec.allocMode
 	local before, selected = batchNodes(spec), support.itemSelections()
+	local activeWeaponSet = support.isPoE2 and weaponSets.getActive(build.itemsTab.activeItemSet) or nil
 	local index = 1
 	local ok, value = pcall(function()
 		for i, op in ipairs(ops) do
@@ -916,7 +955,7 @@ commands["tree.batch"] = function(params)
 		build.spec.attributeIndex, build.spec.allocMode = attr, mode
 		support.checkEngineError()
 		if build.buildName ~= name then error("the restored build name differs") end
-		checkRestoredBatch(build.spec, before, selected)
+		checkRestoredBatch(build.spec, before, selected, activeWeaponSet)
 	end)
 	if not restored then
 		support.setBuildActive(false)

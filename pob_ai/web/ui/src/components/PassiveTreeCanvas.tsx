@@ -42,6 +42,8 @@ import type {
   TreeSpriteRect,
   TreeSyncStatus,
   VariantResult,
+  WeaponSetAllocMode,
+  WeaponSetNumber,
 } from "../types";
 
 // 노드 위에 커서가 멈춘 뒤 툴팁을 띄우기까지의 시간: 트리를 훑고 지나갈 때 툴팁이 연달아 뜨며 깜빡이지 않게 한다
@@ -136,11 +138,13 @@ interface Props {
   layout: TreeLayout | null;
   allocatedIds: number[];
   slots?: SlotEntry[];
-  weaponSets?: Record<string, 1 | 2>;
+  weaponSets?: Record<string, WeaponSetNumber>;
+  dormantWeaponSets?: Record<string, WeaponSetNumber>;
   attributeChoices?: Record<string, { name: string; icon?: string | null; stats?: string[] }>;
-  activeWeaponSet?: 1 | 2;
-  allocMode?: 0 | 1 | 2;
-  onChangeAllocMode?: (mode: 0 | 1 | 2) => void;
+  activeWeaponSet?: WeaponSetNumber;
+  weaponSetCount?: 2 | 3;
+  allocMode?: WeaponSetAllocMode;
+  onChangeAllocMode?: (mode: WeaponSetAllocMode) => void;
   treePoints?: Record<string, number>;
   selectedClass?: string | null;
   selectedAscendancy?: string | null;
@@ -155,7 +159,7 @@ interface Props {
   onToggleNode: (
     node: TreeLayoutNode,
     currentlyAllocated: boolean,
-    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: 0 | 1 | 2 },
+    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: WeaponSetAllocMode },
   ) => void;
   onOpenItemSlot?: (slotName: string) => void;
   onChangeCharacter?: (
@@ -164,7 +168,7 @@ interface Props {
       ascendancy?: string;
       bloodline?: string;
       level?: number;
-      activeWeaponSet?: 1 | 2;
+      activeWeaponSet?: WeaponSetNumber;
     },
     thenAllocateNodeId?: number,
   ) => void;
@@ -498,8 +502,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   allocatedIds,
   slots,
   weaponSets,
+  dormantWeaponSets,
   attributeChoices,
   activeWeaponSet = 1,
+  weaponSetCount,
   allocMode: controlledAllocMode,
   onChangeAllocMode,
   treePoints,
@@ -557,10 +563,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     lastDeltaSigRef.current = deltaSignature;
     deltaCacheRef.current.clear();
   }
-  // PoE2 무기 세트 할당 모드 (0=공용 일반, 1=무기 세트 I, 2=무기 세트 II) 및 능력치 3택 팝오버
-  const [localAllocMode, setLocalAllocMode] = useState<0 | 1 | 2>(0);
-  const allocMode: 0 | 1 | 2 = controlledAllocMode ?? localAllocMode;
-  const setAllocMode = (mode: 0 | 1 | 2) => {
+  // PoE2 무기 세트 할당 모드 (0=공용 일반, 1=무기 세트 I, 2=무기 세트 II, 3=무기 세트 III) 및 능력치 3택 팝오버
+  const [localAllocMode, setLocalAllocMode] = useState<WeaponSetAllocMode>(0);
+  const allocMode: WeaponSetAllocMode = controlledAllocMode ?? localAllocMode;
+  const setAllocMode = (mode: WeaponSetAllocMode) => {
     if (onChangeAllocMode) {
       onChangeAllocMode(mode);
     } else {
@@ -652,19 +658,48 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     };
   };
 
-  const getNodeWeaponSet = (nodeId: number): 0 | 1 | 2 => {
+  const effectiveWeaponSetCount: 2 | 3 =
+    weaponSetCount === 3 || treePoints?.weaponSetCount === 3 ? 3 : 2;
+  const dormantWeaponSetEntries = useMemo(
+    () => Object.entries(dormantWeaponSets ?? {}),
+    [dormantWeaponSets],
+  );
+  const dormantNodeIds = useMemo(
+    () => new Set(dormantWeaponSetEntries.map(([id]) => Number(id))),
+    [dormantWeaponSetEntries],
+  );
+
+  // 다재다능한 대가 해제로 무기 세트 III가 완전히 사라지면 브러시 모드를 공용으로 복귀한다.
+  useEffect(() => {
+    if (
+      allocMode === 3 &&
+      effectiveWeaponSetCount < 3 &&
+      (treePoints?.weaponSet3Used ?? 0) === 0 &&
+      dormantWeaponSetEntries.length === 0
+    ) {
+      setAllocMode(0);
+    }
+  }, [allocMode, effectiveWeaponSetCount, treePoints?.weaponSet3Used, dormantWeaponSetEntries.length]);
+
+  const getNodeWeaponSet = (nodeId: number): WeaponSetAllocMode => {
     const ws = weaponSets?.[String(nodeId)];
-    return ws === 1 || ws === 2 ? ws : 0;
+    return ws === 1 || ws === 2 || ws === 3 ? ws : 0;
   };
 
-  // PoE2 규칙: 키스톤·주얼 소켓·전직 노드는 공용(0) 전용으로 무기 세트 포인트 사용 불가
-  const isWeaponSetForbidden = (node: TreeLayoutNode): boolean =>
-    Boolean(
+  // 마스터 앳 암즈 '다재다능한 대가'의 무료 무기 숙련 노드 7개는 무기 세트 I/II/III 전용으로 할당한다.
+  const isFreeWeaponMastery = (node: TreeLayoutNode): boolean =>
+    Boolean(node.isFreeAllocate && node.ascendancy === "Master at Arms");
+
+  // PoE2 규칙: 키스톤·주얼 소켓·일반 전직 노드는 공용(0) 전용 (무료 무기 숙련 7개만 무기 세트 전용 예외)
+  const isWeaponSetForbidden = (node: TreeLayoutNode): boolean => {
+    if (isFreeWeaponMastery(node)) return false;
+    return Boolean(
       node.ascendancy ||
         node.type === "Keystone" ||
         node.type === "Socket" ||
         node.containsJewelSocket,
     );
+  };
 
   // 현재 선택된 주/보조 전직의 포인트 상한(8/8) 초과 여부 계산 (최단 경로 비용 포함)
   const checkAscendancyCap = (
@@ -1023,7 +1058,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       return;
     }
 
-    const wsParam: 0 | 1 | 2 | undefined =
+    const wsParam: WeaponSetAllocMode | undefined =
       layout.game === "poe2" && allocMode > 0 && !allocSet.has(node.id) ? allocMode : undefined;
     const cacheKey = `${deltaSignature}:${node.id}:${wsParam ?? 0}`;
     const cached = deltaCacheRef.current.get(cacheKey);
@@ -1936,7 +1971,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           } else {
             const edgeMode = m1 || m2;
             ctx.strokeStyle =
-              edgeMode === 1 ? "#ef4444" : edgeMode === 2 ? "#22c55e" : "#e5b869";
+              edgeMode === 1
+                ? "#ef4444"
+                : edgeMode === 2
+                  ? "#22c55e"
+                  : edgeMode === 3
+                    ? "#38bdf8"
+                    : "#e5b869";
             ctx.lineWidth = Math.max(1.8, cam.zoom * 26);
           }
           ctx.stroke();
@@ -2359,13 +2400,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           }
         }
 
-        // PoE2 무기 세트 I(빨강) / II(초록) 소속 노드 외곽 링 강조
+        // PoE2 무기 세트 I(빨강) / II(초록) / III(파랑) 소속 노드 외곽 링 강조
         if (nodeWs !== 0 && !isAdded && !isRefunded) {
           ctx.beginPath();
           ctx.arc(sx, sy, r * (drewFrame ? frameMult * 0.88 : 1.12), 0, Math.PI * 2);
-          ctx.strokeStyle = nodeWs === 1 ? "#ef4444" : "#22c55e";
+          ctx.strokeStyle = nodeWs === 1 ? "#ef4444" : nodeWs === 2 ? "#22c55e" : "#38bdf8";
           ctx.lineWidth = Math.max(2, r * 0.18);
           ctx.stroke();
+        } else if (dormantNodeIds.has(n.id) && !isAdded && !isRefunded) {
+          // 다재다능한 대가 해제로 잠긴 무기 세트 III 보존 노드는 파란 점선 링으로 구분 표시
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sx, sy, r * (drewFrame ? frameMult * 0.88 : 1.12), 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.78)";
+          ctx.lineWidth = Math.max(2, r * 0.18);
+          ctx.setLineDash([4, 3]);
+          ctx.stroke();
+          ctx.restore();
         }
 
         // 호버 경로/연쇄 해제 미리보기 링 (대상 노드 외 경유·종속 노드 표시)
@@ -2774,8 +2825,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     if (layout?.game === "poe2") {
       const nodeWs = getNodeWeaponSet(node.id);
-      if (isAllocated) {
-        if (allocMode === 0 || nodeWs === allocMode) {
+      const isDormantNode = dormantNodeIds.has(node.id);
+      if (isAllocated || isDormantNode) {
+        if (isDormantNode || allocMode === 0 || nodeWs === allocMode) {
           onToggleNode(node, true);
         } else if (nodeWs === 0) {
           if (isWeaponSetForbidden(node)) {
@@ -2795,13 +2847,27 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   "무기 세트 I(빨강) 전용 노드입니다. 해제하려면 [무기 I] 또는 [공용 일반] 모드로 전환하세요.",
                   "Weapon Set I (red) passive. Switch to Set I or Main mode to refund it.",
                 )
-              : t(
-                  "무기 세트 II(초록) 전용 노드입니다. 해제하려면 [무기 II] 또는 [공용 일반] 모드로 전환하세요.",
-                  "Weapon Set II (green) passive. Switch to Set II or Main mode to refund it.",
-                ),
+              : nodeWs === 2
+                ? t(
+                    "무기 세트 II(초록) 전용 노드입니다. 해제하려면 [무기 II] 또는 [공용 일반] 모드로 전환하세요.",
+                    "Weapon Set II (green) passive. Switch to Set II or Main mode to refund it.",
+                  )
+                : t(
+                    "무기 세트 III(파랑) 전용 노드입니다. 해제하려면 [무기 III] 또는 [공용 일반] 모드로 전환하세요.",
+                    "Weapon Set III (blue) passive. Switch to Set III or Main mode to refund it.",
+                  ),
           );
         }
       } else {
+        if (isFreeWeaponMastery(node) && allocMode === 0) {
+          showModeNotice(
+            t(
+              "무기 숙련은 상단 [무기 I / II / III] 모드에서 무기 세트별로 1개씩 무료 할당할 수 있습니다.",
+              "Weapon Masteries are free per weapon set. Switch to Set I / II / III mode to assign one.",
+            ),
+          );
+          return;
+        }
         if (allocMode > 0 && isWeaponSetForbidden(node)) {
           showModeNotice(
             t(
@@ -3259,15 +3325,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             <PresetControls scope="tree" presets={presets} busy={Boolean(busy)}
               onSelect={onSelectPreset} onManage={onOpenPresetManager} />
 
-            {/* PoE2 무기 세트 I / II 패시브 할당 모드 & 계산 적용 세트 토글 */}
+            {/* PoE2 무기 세트 I / II / (III) 패시브 할당 모드 & 계산 적용 세트 토글 */}
             {layout?.game === "poe2" &&
               (() => {
                 const ws1 = treePoints?.weaponSet1Used ?? 0;
                 const ws2 = treePoints?.weaponSet2Used ?? 0;
+                const ws3 = treePoints?.weaponSet3Used ?? 0;
                 const wsMax = treePoints?.weaponSetAvailable ?? 24;
+                const showWs3 =
+                  effectiveWeaponSetCount === 3 || ws3 > 0 || dormantWeaponSetEntries.length > 0;
                 const normalUsed =
                   treePoints?.normalUsed ??
-                  Math.max(0, (treePoints?.used ?? 0) - Math.max(ws1, ws2));
+                  Math.max(0, (treePoints?.used ?? 0) - Math.max(ws1, ws2, ws3));
                 return (
                   <div className="tree-ws-controls">
                     <div
@@ -3280,8 +3349,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         className={`ws-btn ws-0 ${allocMode === 0 ? "active" : ""}`}
                         onClick={() => setAllocMode(0)}
                         title={t(
-                          "공용 일반 패시브 할당·해제 (두 무기 세트 모두 적용)",
-                          "Allocate / refund main passives shared by both weapon sets",
+                          "공용 일반 패시브 할당·해제 (모든 무기 세트에 공통 적용)",
+                          "Allocate / refund main passives shared by all weapon sets",
                         )}
                       >
                         {t("공용", "Main")} ({normalUsed})
@@ -3310,6 +3379,28 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         <span className="ws-dot ws-2" />
                         {t("무기 II", "Set II")} ({ws2}/{wsMax})
                       </button>
+                      {showWs3 && (
+                        <button
+                          type="button"
+                          disabled={effectiveWeaponSetCount < 3}
+                          className={`ws-btn ws-3 ${allocMode === 3 ? "active" : ""} ${ws3 > wsMax ? "is-over" : ""}`}
+                          onClick={() => setAllocMode(3)}
+                          title={
+                            effectiveWeaponSetCount < 3
+                              ? t(
+                                  "다재다능한 대가 노드가 해제되어 무기 세트 III가 잠겨 있습니다.",
+                                  "Weapon Set III is locked until Manifold Master is allocated.",
+                                )
+                              : t(
+                                  "무기 세트 III(파랑) 패시브 할당 및 세트 III 스탯 즉시 적용",
+                                  "Allocate Weapon Set III (blue) passives & activate Set III stats",
+                                )
+                          }
+                        >
+                          <span className="ws-dot ws-3" />
+                          {t("무기 III", "Set III")} ({ws3}/{wsMax})
+                        </button>
+                      )}
                     </div>
 
                     {onChangeCharacter && (
@@ -3318,8 +3409,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         role="group"
                         aria-label={t("스탯 계산 기준 무기 세트", "Active Weapon Set for Calculations")}
                         title={t(
-                          "좌측 DPS/생존 계산에 적용할 활성 무기 세트 미리보기 (I / II)",
-                          "Preview active weapon set in DPS & defence stats (I / II)",
+                          effectiveWeaponSetCount === 3
+                            ? "좌측 DPS/생존 계산에 적용할 활성 무기 세트 미리보기 (I / II / III)"
+                            : "좌측 DPS/생존 계산에 적용할 활성 무기 세트 미리보기 (I / II)",
+                          effectiveWeaponSetCount === 3
+                            ? "Preview active weapon set in DPS & defence stats (I / II / III)"
+                            : "Preview active weapon set in DPS & defence stats (I / II)",
                         )}
                       >
                         <button
@@ -3342,6 +3437,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         >
                           {t("적용 II", "II")}
                         </button>
+                        {effectiveWeaponSetCount === 3 && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            className={`ws-btn ws-calc ${activeWeaponSet === 3 ? "active" : ""}`}
+                            onClick={() =>
+                              activeWeaponSet !== 3 && onChangeCharacter({ activeWeaponSet: 3 })
+                            }
+                          >
+                            {t("적용 III", "III")}
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3358,10 +3465,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                       "무기 세트 I 할당 중 · 미할당 클릭: 무기 I 배분 / 공용 분기 클릭: 전환",
                       "Weapon Set I Mode · Click to spend Set I or convert Main branch",
                     )
-                  : t(
-                      "무기 세트 II 할당 중 · 미할당 클릭: 무기 II 배분 / 공용 분기 클릭: 전환",
-                      "Weapon Set II Mode · Click to spend Set II or convert Main branch",
-                    )}
+                  : allocMode === 2
+                    ? t(
+                        "무기 세트 II 할당 중 · 미할당 클릭: 무기 II 배분 / 공용 분기 클릭: 전환",
+                        "Weapon Set II Mode · Click to spend Set II or convert Main branch",
+                      )
+                    : t(
+                        "무기 세트 III 할당 중 · 미할당 클릭: 무기 III 배분 / 공용 분기 클릭: 전환",
+                        "Weapon Set III Mode · Click to spend Set III or convert Main branch",
+                      )}
               </span>
               <button
                 type="button"
@@ -3370,6 +3482,17 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               >
                 {t("공용 복귀", "Main")}
               </button>
+            </div>
+          )}
+          {layout?.game === "poe2" && dormantWeaponSetEntries.length > 0 && (
+            <div className="tree-ws-banner-inline ws-3">
+              <span className="ws-dot ws-3" />
+              <span>
+                {t(
+                  `무기 세트 III 잠김 · 보존된 패시브 ${dormantWeaponSetEntries.length}개 (다재다능한 대가 재할당 시 복원 · 클릭해 개별 해제 가능)`,
+                  `Weapon Set III locked · ${dormantWeaponSetEntries.length} preserved passive(s) (re-allocate Manifold Master to restore or click to remove)`,
+                )}
+              </span>
             </div>
           )}
         </div>
@@ -3673,7 +3796,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ? t("[무기 세트 I] ", "[Weapon Set I] ")
               : hovWs === 2
                 ? t("[무기 세트 II] ", "[Weapon Set II] ")
-                : "";
+                : hovWs === 3
+                  ? t("[무기 세트 III] ", "[Weapon Set III] ")
+                  : "";
           return (
             <PoePassiveTooltip
               ref={tooltipRef}
@@ -3730,8 +3855,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         ? allocSet.has(hovered.node.id)
                           ? `${wsPrefix}${t("할당됨 (클릭하여 힘·민·지 변경 / 무기 세트 전환 / 해제)", "Allocated (click to change Str/Dex/Int, switch set, or refund)")}`
                           : t(
-                              `미할당 (클릭하여 ${allocMode === 1 ? "무기 세트 I" : allocMode === 2 ? "무기 세트 II" : "공용"} 힘·민·지 3중 선택 할당)`,
-                              `Unallocated (click to pick Str/Dex/Int${allocMode === 1 ? " for Weapon Set I" : allocMode === 2 ? " for Weapon Set II" : ""})`,
+                              `미할당 (클릭하여 ${allocMode === 1 ? "무기 세트 I" : allocMode === 2 ? "무기 세트 II" : allocMode === 3 ? "무기 세트 III" : "공용"} 힘·민·지 3중 선택 할당)`,
+                              `Unallocated (click to pick Str/Dex/Int${allocMode === 1 ? " for Weapon Set I" : allocMode === 2 ? " for Weapon Set II" : allocMode === 3 ? " for Weapon Set III" : ""})`,
+                            )
+                        : layout.game === "poe2" && dormantNodeIds.has(hovered.node.id)
+                          ? t(
+                              "[무기 세트 III 잠김] 보존됨 (다재다능한 대가 재할당 시 복원 · 클릭하여 제거)",
+                              "[Weapon Set III Locked] Preserved (restore with Manifold Master or click to remove)",
+                            )
+                        : layout.game === "poe2" && allocMode === 0 && !allocSet.has(hovered.node.id) && isFreeWeaponMastery(hovered.node)
+                          ? t(
+                              "무기 숙련 · 상단 [무기 I / II / III] 모드에서 세트별 1개 무료 선택",
+                              "Weapon Mastery · Switch to Set I / II / III mode to pick 1 free per set",
                             )
                         : layout.game === "poe2" && allocMode > 0 && isWeaponSetForbidden(hovered.node)
                           ? t(
@@ -3741,8 +3876,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                           : allocSet.has(hovered.node.id)
                             ? layout.game === "poe2" && allocMode > 0 && hovWs === 0
                               ? t(
-                                  `공용 할당됨 (클릭하여 무기 세트 ${allocMode === 1 ? "I" : "II"} 분기로 전환)`,
-                                  `Main-tree allocated (click to convert branch to Weapon Set ${allocMode === 1 ? "I" : "II"})`,
+                                  `공용 할당됨 (클릭하여 무기 세트 ${allocMode === 1 ? "I" : allocMode === 2 ? "II" : "III"} 분기로 전환)`,
+                                  `Main-tree allocated (click to convert branch to Weapon Set ${allocMode === 1 ? "I" : allocMode === 2 ? "II" : "III"})`,
                                 )
                               : layout.game === "poe2" && allocMode > 0 && hovWs !== 0 && hovWs !== allocMode
                                 ? `${wsPrefix}${t("할당됨 (해당 세트 또는 공용 모드에서 해제 가능)", "Allocated (switch to its set or Main mode to refund)")}`
@@ -3761,8 +3896,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                                       );
                                 }
                                 return t(
-                                  `미할당 (클릭하여 ${allocMode === 1 ? "무기 세트 I" : allocMode === 2 ? "무기 세트 II" : "최단 경로"} 할당)`,
-                                  `Unallocated (click to allocate${allocMode === 1 ? " to Weapon Set I" : allocMode === 2 ? " to Weapon Set II" : " shortest path"})`,
+                                  `미할당 (클릭하여 ${allocMode === 1 ? "무기 세트 I" : allocMode === 2 ? "무기 세트 II" : allocMode === 3 ? "무기 세트 III" : "최단 경로"} 할당)`,
+                                  `Unallocated (click to allocate${allocMode === 1 ? " to Weapon Set I" : allocMode === 2 ? " to Weapon Set II" : allocMode === 3 ? " to Weapon Set III" : " shortest path"})`,
                                 );
                               })()
               }
@@ -3810,7 +3945,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                     ? t("무기 1", "Set I")
                     : curWs === 2
                       ? t("무기 2", "Set II")
-                      : t("일반", "Main")}
+                      : curWs === 3
+                        ? t("무기 3", "Set III")
+                        : t("일반", "Main")}
                 </span>
               </div>
               <div className="poe-attr-btn-list">
@@ -3855,7 +3992,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                     ? t("무기 세트 I로 전환", "Move to Weapon Set I")
                     : allocMode === 2
                       ? t("무기 세트 II로 전환", "Move to Weapon Set II")
-                      : t("일반 패시브로 전환", "Promote to Main Tree")}
+                      : allocMode === 3
+                        ? t("무기 세트 III로 전환", "Move to Weapon Set III")
+                        : t("일반 패시브로 전환", "Promote to Main Tree")}
                 </button>
               )}
               {isAlloc && (
@@ -3927,8 +4066,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             primaryDisabled = true;
           } else if (layout.game === "poe2" && isAlloc && allocMode > 0 && pinWs === 0) {
             primaryBtnLabel = t(
-              `무기 세트 ${allocMode === 1 ? "I" : "II"}로 전환`,
-              `Convert to Set ${allocMode === 1 ? "I" : "II"}`,
+              `무기 세트 ${allocMode === 1 ? "I" : allocMode === 2 ? "II" : "III"}로 전환`,
+              `Convert to Set ${allocMode === 1 ? "I" : allocMode === 2 ? "II" : "III"}`,
             );
             primaryBtnTone = "gold";
           }

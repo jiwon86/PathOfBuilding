@@ -17,6 +17,8 @@ import type {
   TreeLayoutNode,
   TreeSyncStatus,
   VariantResult,
+  WeaponSetAllocMode,
+  WeaponSetNumber,
 } from "../types";
 import { PassiveTreeCanvas } from "./PassiveTreeCanvas";
 import { RecommendCompareView } from "./RecommendCompareView";
@@ -32,10 +34,10 @@ interface Props {
   diffVariant: VariantResult | null;
   sinOverlay?: SinTreeOverlay | null;
   sinHighlight?: { ids: number[]; seq: number } | null;
-  allocMode: 0 | 1 | 2;
+  allocMode: WeaponSetAllocMode;
   advisorOpen: boolean;
   busy: boolean;
-  onChangeAllocMode: (mode: 0 | 1 | 2) => void;
+  onChangeAllocMode: (mode: WeaponSetAllocMode) => void;
   onChangeAdvisorOpen: (open: boolean) => void;
   onSelectDiffVariant: (variant: VariantResult | null) => void;
   onToggleSinOverlay?: () => void;
@@ -46,7 +48,7 @@ interface Props {
   onToggleNode: (
     node: TreeLayoutNode,
     currentlyAllocated: boolean,
-    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: 0 | 1 | 2 },
+    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: WeaponSetAllocMode },
   ) => void;
   onOpenItemSlot?: (slotName: string) => void;
   onChangeCharacter: (
@@ -55,7 +57,7 @@ interface Props {
       ascendancy?: string;
       bloodline?: string;
       level?: number;
-      activeWeaponSet?: 1 | 2;
+      activeWeaponSet?: WeaponSetNumber;
     },
     thenAllocateNodeId?: number,
   ) => void;
@@ -143,8 +145,10 @@ export const TreeCompareStudio: React.FC<Props> = ({
           allocatedIds={state.tree.allocatedIds}
           slots={state.slots}
           weaponSets={state.tree.weaponSets}
+          dormantWeaponSets={state.tree.dormantWeaponSets}
           attributeChoices={state.tree.attributeChoices}
-          activeWeaponSet={state.tree.activeWeaponSet}
+          activeWeaponSet={state.summary.activeWeaponSet ?? state.tree.activeWeaponSet}
+          weaponSetCount={state.summary.weaponSetCount ?? state.tree.weaponSetCount}
           allocMode={allocMode}
           onChangeAllocMode={onChangeAllocMode}
           treePoints={state.tree.points}

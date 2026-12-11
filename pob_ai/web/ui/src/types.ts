@@ -162,6 +162,17 @@ export interface CompatibleSupportsResponse {
   compatibleActives?: CompatibleSupportEntry[];
 }
 
+export type WeaponSetNumber = 1 | 2 | 3;
+export type WeaponSetAllocMode = 0 | 1 | 2 | 3;
+
+export interface SkillGroupWeaponSets {
+  configured: WeaponSetNumber[];
+  effective: WeaponSetNumber[];
+  active: WeaponSetNumber | null;
+  locked: boolean;
+  inactiveReason?: string | null;
+}
+
 export interface SkillGroup {
   index: number;
   label: string;
@@ -171,6 +182,7 @@ export interface SkillGroup {
   mainActiveSkill: number;
   source?: string;
   noSupports?: boolean;
+  weaponSets?: SkillGroupWeaponSets;
   gems: GemEntry[];
 }
 
@@ -352,7 +364,9 @@ export interface BuildState {
     level: number;
     treeVersion: string;
     points: Record<string, number>;
-    activeWeaponSet?: 1 | 2;
+    activeWeaponSet?: WeaponSetNumber;
+    calculationWeaponSet?: WeaponSetNumber;
+    weaponSetCount?: 2 | 3;
   };
   mainSkill: {
     name?: string;
@@ -386,9 +400,11 @@ export interface BuildState {
     treeVersion: string;
     allocatedIds: number[];
     masterySelections: Record<string, number>;
-    weaponSets?: Record<string, 1 | 2>;
+    weaponSets?: Record<string, WeaponSetNumber>;
+    dormantWeaponSets?: Record<string, WeaponSetNumber>;
     attributeChoices?: Record<string, { name: string; icon?: string | null; stats?: string[] }>;
-    activeWeaponSet?: 1 | 2;
+    activeWeaponSet?: WeaponSetNumber;
+    weaponSetCount?: 2 | 3;
     hasDynamicNodes: boolean;
     points: Record<string, number>;
   };
@@ -413,7 +429,7 @@ export interface TreeBatchOp {
   nodeId: number;
   attribute?: string;
   attributeIndex?: number;
-  weaponSet?: 0 | 1 | 2;
+  weaponSet?: WeaponSetAllocMode;
   masteryEffect?: number;
 }
 
@@ -878,7 +894,7 @@ export type SinApplyPayload =
       ascendancy?: string;
       bloodline?: string;
       level?: number;
-      activeWeaponSet?: 1 | 2;
+      activeWeaponSet?: WeaponSetNumber;
     }
   | { type: "open_tab"; tab: "tree" | "skills" | "items" | "config" | "calcs" };
 

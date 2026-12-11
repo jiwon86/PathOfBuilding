@@ -4,6 +4,7 @@ local support = require("pob_ai.support")
 local classes = require("pob_ai.classes")
 local passives = require("pob_ai.passives")
 local allocation = require("pob_ai.allocation")
+local weaponSet3 = support.isPoE2 and require("pob_ai.poe2_weapon_set3")
 
 local commands = { }
 local startedBuilds = 0
@@ -11,7 +12,11 @@ local startedBuilds = 0
 local function summary()
 	local spec = build.spec
 	local activeSet = build.itemsTab and build.itemsTab.activeItemSet
-	local activeWeaponSet = activeSet and (activeSet.useSecondWeaponSet and 2 or 1) or nil
+	local activeWeaponSet = activeSet and (weaponSet3 and weaponSet3.getActive(activeSet)
+		or (activeSet.useSecondWeaponSet and 2 or 1)) or nil
+	local weaponSetCount = weaponSet3 and weaponSet3.weaponSetCount(spec) or 2
+	local env = build.calcsTab and build.calcsTab.mainEnv
+	local calculationWeaponSet = weaponSet3 and (env and env.weaponSet or activeWeaponSet) or activeWeaponSet
 	-- 미할당 클러스터·타임리스·반경 주얼 및 노드 치환 여부까지 네이티브 상태에서 정확히 판별한다.
 	local hasDynamicNodes = (spec.subGraphs ~= nil and next(spec.subGraphs) ~= nil)
 		or (spec.hashOverrides ~= nil and next(spec.hashOverrides) ~= nil)
@@ -39,6 +44,8 @@ local function summary()
 		treeVersion = spec.treeVersion,
 		points = passives.points(spec),
 		activeWeaponSet = activeWeaponSet,
+		calculationWeaponSet = calculationWeaponSet,
+		weaponSetCount = weaponSetCount,
 		mainSocketGroup = build.mainSocketGroup,
 		socketGroupCount = #build.skillsTab.socketGroupList,
 		hasDynamicNodes = hasDynamicNodes,
@@ -359,14 +366,24 @@ commands["build.save_xml"] = function()
 	return support.object({ xml = composeXml() })
 end
 
+local function requiresWeaponSet3(group)
+	if not weaponSet3 or not group then return false end
+	local source = group.slot and build.itemsTab.slots[group.slot]
+	return (source and source.weaponSet == 3) or (group.set3 and group.set1 == false and group.set2 == false)
+end
+
 -- 선택한 주 스킬의 젬 단계·소환수·변형을 PoB의 저장 형식 그대로 빈 트리에 옮긴다.
 commands["build.core_template"] = function(params)
 	support.requireBuild()
 	local tabs = build.skillsTab
 	local group = tabs.socketGroupList[build.mainSocketGroup]
-	local active = build.calcsTab.mainEnv.player.mainSkill.activeEffect
+	local env = build.calcsTab.mainEnv
+	local active = env.player.mainSkill.activeEffect
 	if not group or not active.srcInstance then
 		support.fail("invalid_argument", "the matrix needs a selected skill from a gem or a pinned item")
+	end
+	if (weaponSet3 and env.weaponSet == 3) or requiresWeaponSet3(group) then
+		support.fail("invalid_argument", "a weapon set 3 skill requires Manifold Master and cannot be copied to an empty passive tree")
 	end
 	local slots, wanted, held = { }, { }, { }
 	for _, slot in ipairs(support.list(params, "slots")) do slots[slot] = true end
@@ -424,6 +441,9 @@ commands["build.core_template"] = function(params)
 					end
 				end
 				if #kept > 0 then
+					if requiresWeaponSet3(other) then
+						support.fail("invalid_argument", "a weapon set 3 support group cannot be copied to an empty passive tree")
+					end
 					kept.attrib.imbuedSupport = nil
 					keptSet[#keptSet + 1] = kept
 				end
@@ -564,19 +584,23 @@ commands["build.set_level"] = function(params)
 	return summary()
 end
 
---- Set active weapon set (1 or 2) used for PoE2 calculations and weapon-set passive evaluation.
+--- 장비의 활성 무기 세트를 선택한다. 계산 세트는 주 스킬의 마스크에서 결정한다.
 commands["build.set_weapon_set"] = function(params)
 	support.requireBuild()
 	local ws = support.integer(support.required(params, "weaponSet", "number"), "weaponSet")
-	if ws ~= 1 and ws ~= 2 then
-		support.fail("invalid_argument", "weaponSet must be 1 or 2")
+	local maximum = weaponSet3 and weaponSet3.weaponSetCount(build.spec) or 2
+	if ws < 1 or ws > maximum then
+		if ws == 3 and weaponSet3 then
+			support.fail("invalid_argument", "weapon set 3 is locked; allocate Manifold Master first")
+		end
+		support.fail("invalid_argument", "weaponSet must be between 1 and " .. maximum)
 	end
 	local activeSet = build.itemsTab and build.itemsTab.activeItemSet
 	if not activeSet then
 		support.fail("invalid_argument", "active item set is unavailable")
 	end
 	local selectedBefore = support.itemSelections()
-	activeSet.useSecondWeaponSet = (ws == 2)
+	if weaponSet3 then weaponSet3.setActive(activeSet, ws) else activeSet.useSecondWeaponSet = (ws == 2) end
 	build.modFlag = true
 	support.rebuild()
 	local result = summary()

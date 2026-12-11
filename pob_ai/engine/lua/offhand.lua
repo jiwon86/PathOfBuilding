@@ -17,11 +17,16 @@ local crafting = require("pob_ai.crafting")
 local M = { }
 
 local isPoE2 = support.isPoE2
+local weaponSet3 = isPoE2 and require("pob_ai.poe2_weapon_set3")
 
 local OFF_HAND = { ["Weapon 1"] = "Weapon 2", ["Weapon 1 Swap"] = "Weapon 2 Swap" }
 local MAIN_HAND = { ["Weapon 2"] = "Weapon 1", ["Weapon 2 Swap"] = "Weapon 1 Swap" }
+if isPoE2 then
+	OFF_HAND["Weapon 1 Set 3"] = "Weapon 2 Set 3"
+	MAIN_HAND["Weapon 2 Set 3"] = "Weapon 1 Set 3"
+end
 -- PoB2's flags that let a two-handed main hand keep an off hand, keyed as CalcSetup's weaponFlagState.
-local WEAPON_FLAGS = { giantsBlood = "GiantsBlood", instrumentsOfPower = "InstrumentsOfPower", lordOfTheWilds = "LordOfTheWilds" }
+local WEAPON_FLAGS = { giantsBlood = "GiantsBlood", instrumentsOfPower = "InstrumentsOfPower", lordOfTheWilds = "LordOfTheWilds", arcaneArchery = "ArcaneArchery" }
 
 function M.isOffHand(slotName)
 	return MAIN_HAND[slotName] ~= nil
@@ -36,19 +41,21 @@ end
 
 -- The off hand of the active weapon set, the one ValidateWeaponSlots checks.
 local function activeOffHand()
-	return build.itemsTab.activeItemSet.useSecondWeaponSet and "Weapon 2 Swap" or "Weapon 2"
+	local itemSet = build.itemsTab.activeItemSet
+	if weaponSet3 then
+		local active = weaponSet3.getActive(itemSet)
+		return weaponSet3.weaponSlot("Weapon 2", active <= weaponSet3.weaponSetCount(build.spec) and active or 1)
+	end
+	return itemSet.useSecondWeaponSet and "Weapon 2 Swap" or "Weapon 2"
 end
 
 -- The off hand of the weapon set PoB's main calculation used: PoB2 calculates the weapon set of the
 -- main skill's socket group (CalcSetup's env.weaponSet), PoB1 the active one.
 local function calculatedOffHand(env)
-	local secondSet
-	if isPoE2 then
-		secondSet = env.weaponSet == 2
-	else
-		secondSet = build.itemsTab.activeItemSet.useSecondWeaponSet
+	if weaponSet3 and env.weaponSet then
+		return weaponSet3.weaponSlot("Weapon 2", env.weaponSet)
 	end
-	return secondSet and "Weapon 2 Swap" or "Weapon 2"
+	return activeOffHand()
 end
 
 --- Run fn(id) while the item is in the item list under that id, the way slots refer to items, and
@@ -132,8 +139,12 @@ local function acceptedTypes(offSlot, flagState)
 	return types, weapon
 end
 
-local function currentFlags()
+local function currentFlags(offSlot)
 	local env = build.calcsTab.mainEnv
+	local slot = build.itemsTab.slots[offSlot]
+	if weaponSet3 and env and env.weaponSetEnvs and slot then
+		env = env.weaponSetEnvs[slot.weaponSet] or env
+	end
 	local flags = { }
 	for key, flag in pairs(WEAPON_FLAGS) do
 		flags[key] = env ~= nil and env.modDB:Flag(nil, flag) and true or false
@@ -161,7 +172,8 @@ local function noWeaponReason(offSlot, allowed, flags)
 	end
 	-- Only PoE2 has a keystone that frees the off hand next to a two-handed weapon.
 	if isPoE2 and not flags.giantsBlood then
-		local _, weapon = acceptedTypes(offSlot, { giantsBlood = true, instrumentsOfPower = flags.instrumentsOfPower, lordOfTheWilds = flags.lordOfTheWilds })
+		local _, weapon = acceptedTypes(offSlot, { giantsBlood = true, instrumentsOfPower = flags.instrumentsOfPower,
+			lordOfTheWilds = flags.lordOfTheWilds, arcaneArchery = flags.arcaneArchery })
 		if weapon then
 			return "giants_blood_required", holds .. ": the off hand can hold a weapon next to it only with Giant's Blood"
 		end
@@ -181,8 +193,13 @@ function M.meta(offSlot)
 		support.fail("invalid_argument", "'" .. offSlot .. "' is not an off-hand slot")
 	end
 	local env = build.calcsTab.mainEnv
-	local flags = currentFlags()
-	local allowed, weapon = acceptedTypes(offSlot)
+	local flags = currentFlags(offSlot)
+	if offSlot == "Weapon 2 Set 3" and not weaponSet3.isUnlocked(build.spec) then
+		return support.object({ mainHandSlot = mainSlot, canDualWield = false, dualWieldActive = false,
+			allowedItemTypes = support.array(), giantsBlood = flags.giantsBlood,
+			reasonCode = "weapon_set_locked", reason = "weapon set 3 is locked" })
+	end
+	local allowed, weapon = acceptedTypes(offSlot, isPoE2 and flags or nil)
 	local reasonCode, reason
 	if not weapon then
 		reasonCode, reason = noWeaponReason(offSlot, allowed, flags)
@@ -228,7 +245,8 @@ local function lostWeaponFlags(override)
 				if grantsFlag(node, flag) then removes = true; break end
 			end
 			if removes and not passivesGrant(override, flag) then
-				after = after or { giantsBlood = last.giantsBlood, instrumentsOfPower = last.instrumentsOfPower, lordOfTheWilds = last.lordOfTheWilds }
+				after = after or { giantsBlood = last.giantsBlood, instrumentsOfPower = last.instrumentsOfPower,
+					lordOfTheWilds = last.lordOfTheWilds, arcaneArchery = last.arcaneArchery }
 				after[key] = false
 			end
 		end
@@ -247,12 +265,13 @@ function M.plan(override)
 	if offSlot then
 		local item = override.repItem
 		local offItem = selected(offSlot)
-		if offItem and not accepts(offSlot, offItem, item) then
+		if offItem and not accepts(offSlot, offItem, item, isPoE2 and currentFlags(offSlot) or nil) then
 			emptied[offSlot] = true
 		end
 		if item and not (data.weaponTypeInfo[item.base.type] or { }).oneHand then
 			for otherOff in pairs(MAIN_HAND) do
-				if not emptied[otherOff] and selected(otherOff) then
+				if not emptied[otherOff] and selected(otherOff)
+					and (otherOff ~= "Weapon 2 Set 3" or weaponSet3.isUnlocked(build.spec)) then
 					standIn = { slot = slotName, item = item }
 				end
 			end

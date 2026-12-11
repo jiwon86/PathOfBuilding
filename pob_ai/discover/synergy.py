@@ -397,20 +397,25 @@ class _Probes:
                 # 프로브는 짧은 경로 세 개만 선투자하고 정식 라운드에 전체 예산을 남긴다.
                 for _ in range(3):
                     points = self.engine.summary()["points"]
+                    nearby = self.engine.nodes(
+                        allocated=False,
+                        types=["Normal", "Notable"],
+                        max_path_dist=min(
+                            tree.horizon,
+                            max(0, points["available"] - points["used"]),
+                        ),
+                        paths=True,
+                    )
+                    # 엔진이 what-if로 잴 수 없는 노드(PoE 2 무기 세트 변경)는 대상도 경유지도 아니다.
+                    blocked = tree.excluded.union(
+                        n["id"] for n in nearby if n.get("whatIfUnsupported")
+                    )
                     nodes = [
                         n
-                        for n in self.engine.nodes(
-                            allocated=False,
-                            types=["Normal", "Notable"],
-                            max_path_dist=min(
-                                tree.horizon,
-                                max(0, points["available"] - points["used"]),
-                            ),
-                            paths=True,
-                        )
+                        for n in nearby
                         if n.get("path")
                         and not n.get("ascendancy")
-                        and not tree.excluded.intersection(n["path"])
+                        and not blocked.intersection(n["path"])
                         and not n.get("unsupported")
                     ]
                     if not nodes:

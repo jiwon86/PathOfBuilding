@@ -206,6 +206,8 @@ HONEST_COMBAT_CONFIG = {**COUNTED_ALIKE, **AFTER_BEING_HIT}
 def honest_combat_config(game: GameId = "poe1") -> dict[str, Any]:
     """게임별 정직한 전투 비교 기본 설정을 반환한다."""
     return dict(get_profile(game).honest_combat_config)
+
+
 # The numbers an assumption is weighed by, and how small a share of them is not worth keeping.
 _DEPENDENT = (*DAMAGE_STATS, "TotalEHP")
 _WORTH_KEEPING = 0.02
@@ -562,11 +564,14 @@ def empty_equipment_slots(
     allowed: set[str] | None = None
     if game == "poe2":
         profile = get_profile("poe2")
-        # PoE2 기본 착용 슬롯과 활성 무기 스왑만 일반 빈 슬롯으로 검사한다(인커전 Arm 1/2, Leg 1/2 제외).
+        # PoE2 기본 착용 슬롯과 활성 무기 세트(스왑, Manifold Master로 열리는 세트 III)만
+        # 일반 빈 슬롯으로 검사한다(인커전 Arm 1/2, Leg 1/2 제외).
         allowed = {
             *profile.equipment_slots,
             "Weapon 1 Swap",
             "Weapon 2 Swap",
+            "Weapon 1 Set 3",
+            "Weapon 2 Set 3",
         }
     empty = [
         slot["name"]
@@ -579,7 +584,7 @@ def empty_equipment_slots(
     for slot in slots:
         if (
             slot["active"]
-            and slot["name"] in ("Weapon 1", "Weapon 1 Swap")
+            and slot["name"] in ("Weapon 1", "Weapon 1 Swap", "Weapon 1 Set 3")
             and slot.get("item", {}).get("type") in _BOTH_HANDS
         ):
             offhand = slot["name"].replace("Weapon 1", "Weapon 2")

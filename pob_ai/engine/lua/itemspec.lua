@@ -44,10 +44,14 @@ function M.raw(item)
 end
 
 --- The item slot of the active build with that name.
-function M.slot(slotName)
+function M.slot(slotName, requireAvailable)
 	local slot = build.itemsTab.slots[slotName]
 	if not slot then
 		support.fail("invalid_argument", "there is no item slot named '" .. tostring(slotName) .. "'")
+	end
+	if requireAvailable ~= false and slot.weaponSet == 3
+		and not require("pob_ai.poe2_weapon_set3").isUnlocked(build.spec) then
+		support.fail("invalid_argument", "weapon set 3 is locked; allocate Manifold Master to use '" .. slotName .. "'")
 	end
 	return slot
 end

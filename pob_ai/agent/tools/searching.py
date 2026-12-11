@@ -249,6 +249,7 @@ def summarise(result: BuildSearchResult) -> dict[str, Any]:
     taken_off: list[str] = []
     mispredicted = 0
     left_out: dict[str, set[str]] = {"uniques": set(), "passives": set()}
+    unmeasurable: set[str] = set()
     removed: dict[str, list[str]] = {"gems": [], "uniques": [], "passives": []}
     for number, search_round in enumerate(result.rounds, 1):
         described: dict[str, Any] = {}
@@ -301,6 +302,9 @@ def summarise(result: BuildSearchResult) -> dict[str, Any]:
             left_out["passives"].update(
                 name for _, name in search_round.tree.skipped_unsupported
             )
+            unmeasurable.update(
+                name for _, name in search_round.tree.skipped_unmeasurable
+            )
             removed["passives"] += [name for _, name in search_round.tree.ruled_out]
         rounds.append(described)
 
@@ -347,6 +351,13 @@ def summarise(result: BuildSearchResult) -> dict[str, Any]:
             for kind, names in left_out.items()
             if names
         }
+    if unmeasurable:
+        # what-if로 잴 수 없어 고려하지 않은 패시브: 전체 트리 편집이 필요한 PoE 2 무기 세트 변경
+        # (세트가 정해지지 않은 무료 무기 숙련, 잠겨 보존된 세트 III 패시브).
+        summary["leftOutAsUnmeasurable"] = {
+            "count": len(unmeasurable),
+            "examples": sorted(unmeasurable)[:_EXAMPLES],
+        }
     return summary
 
 
@@ -369,7 +380,9 @@ def tools(context: Context) -> list[Tool]:
                 arguments.get("max_probes", SynergyOptions.max_probes),
                 _options(session, {}, session.steering),
             ),
-            index=context.data_for(getattr(session.engine, "game", "poe1")).interactions,
+            index=context.data_for(
+                getattr(session.engine, "game", "poe1")
+            ).interactions,
         )
         bundles = []
         for bundle in survey.bundles:

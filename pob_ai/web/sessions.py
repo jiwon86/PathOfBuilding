@@ -67,7 +67,8 @@ _ITEM_STATS = {
 
 
 _MAX_STATE_BLOB_CACHE = 128
-_STATE_BLOB_SCHEMA_VERSION = "v3"
+# v4: PoE 2 무기 세트 III(tree.dormantWeaponSets·weaponSetCount, 그룹 weaponSets)
+_STATE_BLOB_SCHEMA_VERSION = "v4"
 
 
 @dataclass(frozen=True)
@@ -1929,7 +1930,7 @@ class WebSessionManager:
             bases = engine.item_bases(slot)
             uniques = engine.uniques(slot=slot)
             result: dict[str, Any] = {"bases": bases, "uniques": uniques}
-            if slot in ("Weapon 2", "Weapon 2 Swap"):
+            if slot in ("Weapon 2", "Weapon 2 Swap", "Weapon 2 Set 3"):
                 result["slotMeta"] = engine.get_item(slot)["slotMeta"]
         for base in bases:
             base.setdefault("weaponForm", None)
@@ -2089,7 +2090,8 @@ class WebSessionManager:
         skills = e.get_skills(include_tooltips=True, include_support_state=True)
         slots = e.item_slots()
         config = e.get_config(include_view=True)
-        alloc_nodes = e.nodes(allocated=True)
+        allocated_tree = e.allocated_tree()
+        alloc_nodes = allocated_tree["nodes"]
         prof = describe(e)
         findings = judge(prof)
 
@@ -2099,11 +2101,20 @@ class WebSessionManager:
             for n in alloc_nodes
             if n.get("selectedEffect") is not None
         }
+        # 할당된 노드의 무기 세트만 담는다. Manifold Master 해제로 잠긴(할당이 풀린)
+        # 세트 배정은 dormantWeaponSets로 따로 내보낸다.
         weapon_sets = {
             str(n["id"]): int(n["allocMode"])
             for n in alloc_nodes
-            if n.get("allocMode") in (1, 2)
+            if n.get("allocMode") in (1, 2, 3)
         }
+        weapon_set_state: dict[str, Any] = {}
+        if e.game == "poe2":
+            # PoE 2 엔진 계약이 보장하는 키라 기본값 없이 읽는다.
+            weapon_set_state = {
+                "dormantWeaponSets": allocated_tree["dormantWeaponSets"],
+                "weaponSetCount": summary["weaponSetCount"],
+            }
         attribute_choices = {
             str(n["id"]): {
                 "name": n["name"],
@@ -2158,6 +2169,7 @@ class WebSessionManager:
                 "allocatedIds": allocated_ids,
                 "masterySelections": mastery_selections,
                 "weaponSets": weapon_sets,
+                **weapon_set_state,
                 "attributeChoices": attribute_choices,
                 "activeWeaponSet": summary.get("activeWeaponSet", 1),
                 "hasDynamicNodes": has_dynamic,

@@ -37,6 +37,8 @@ import type {
   TreeAssetManifest,
   TreeBatchRequest,
   TreeLayout,
+  WeaponSetAllocMode,
+  WeaponSetNumber,
 } from "./types";
 
 export class ApiError extends Error {
@@ -435,7 +437,7 @@ export const api = {
       ascendancy?: string;
       bloodline?: string;
       level?: number;
-      activeWeaponSet?: 1 | 2;
+      activeWeaponSet?: WeaponSetNumber;
       allocateNodeId?: number;
     },
   ) =>
@@ -479,7 +481,7 @@ export const api = {
       masteryEffect?: number;
       attribute?: string;
       attributeIndex?: number;
-      weaponSet?: 0 | 1 | 2;
+      weaponSet?: WeaponSetAllocMode;
     },
   ) =>
     mutateSession(sid, (effectiveSid) =>
@@ -517,7 +519,7 @@ export const api = {
   treeNodeDelta: (
     sid: string,
     nodeId: number,
-    opts?: { attribute?: string; weaponSet?: 0 | 1 | 2; signal?: AbortSignal },
+    opts?: { attribute?: string; weaponSet?: WeaponSetAllocMode; signal?: AbortSignal },
   ) => {
     const qs = new URLSearchParams({ nodeId: String(nodeId) });
     if (opts?.attribute) qs.set("attribute", opts.attribute);
@@ -549,6 +551,18 @@ export const api = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }),
+    ),
+
+  setSkillGroupWeaponSets: (sid: string, group: number, weaponSets: WeaponSetNumber[]) =>
+    mutateSession(sid, (effectiveSid) =>
+      requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/skills/${group}/weapon-sets`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ weaponSets }),
+        },
+      ),
     ),
 
   compatibleSupports: (sid: string, group: number, replaceIndex?: number, signal?: AbortSignal) => {

@@ -18,6 +18,7 @@ import type {
   SlotEntry,
   SlotMeta,
   SlotRuneEntry,
+  WeaponSetNumber,
 } from "../types";
 import { usePoeKeywords } from "./PoeKeywords";
 import {
@@ -42,6 +43,21 @@ type SlotCatalogue = Pick<Awaited<ReturnType<typeof api.slotBases>>, "bases" | "
 const slotCatalogues = new Map<string, SlotCatalogue>();
 const SLOT_PREVIEW_DELAY_MS = 150;
 
+const MAIN_HAND_SLOTS: Record<WeaponSetNumber, string> = {
+  1: "Weapon 1",
+  2: "Weapon 1 Swap",
+  3: "Weapon 1 Set 3",
+};
+const OFF_HAND_SLOTS: Record<WeaponSetNumber, string> = {
+  1: "Weapon 2",
+  2: "Weapon 2 Swap",
+  3: "Weapon 2 Set 3",
+};
+const isMainHandWeaponSlot = (slotName: string) =>
+  slotName === "Weapon 1" || slotName === "Weapon 1 Swap" || slotName === "Weapon 1 Set 3";
+const isOffHandWeaponSlot = (slotName: string) =>
+  slotName === "Weapon 2" || slotName === "Weapon 2 Swap" || slotName === "Weapon 2 Set 3";
+
 interface Props {
   visible?: boolean;
   state: BuildState;
@@ -50,7 +66,7 @@ interface Props {
   onConsumeInitialSlot?: () => void;
   onFocusTreeNode?: (nodeId: number) => void;
   onRefreshState: (next: BuildState) => void;
-  onChangeWeaponSet?: (ws: 1 | 2) => void;
+  onChangeWeaponSet?: (ws: WeaponSetNumber) => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
   onError: (msg: string) => void;
@@ -238,8 +254,9 @@ export const ItemsTab: React.FC<Props> = ({
   const inspectSlot = visible && (!compact || inspectorOpen);
   const candidateRequest = useRef(0);
 
-  const activeWs: 1 | 2 = state.tree.activeWeaponSet === 2 ? 2 : 1;
-  const [viewingWs, setViewingWs] = useState<1 | 2>(activeWs);
+  const rawActiveWs = state.summary.activeWeaponSet ?? state.tree.activeWeaponSet ?? 1;
+  const activeWs: WeaponSetNumber = rawActiveWs === 3 ? 3 : rawActiveWs === 2 ? 2 : 1;
+  const [viewingWs, setViewingWs] = useState<WeaponSetNumber>(activeWs);
   const [selectedSlot, setSelectedSlot] = useState<string>(() => initialSlot || "Body Armour");
   const [equipTab, setEquipTab] = useState<"unique" | "base" | "paste">("unique");
   const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
@@ -505,7 +522,7 @@ export const ItemsTab: React.FC<Props> = ({
   );
 
   const currentSlotEntry = slotMap.get(selectedSlot);
-  const dynamicSlot = /^Weapon 2(?: Swap)?$/.test(selectedSlot) || /Jewel Socket/.test(selectedSlot) ||
+  const dynamicSlot = /^Weapon 2(?: Swap| Set 3)?$/.test(selectedSlot) || /Jewel Socket/.test(selectedSlot) ||
     currentSlotEntry?.kind === "jewel" || currentSlotEntry?.kind === "abyssal";
   const eligibilityRevision = dynamicSlot ? state.history?.revision ?? JSON.stringify(state.slots) : null;
   const detailSignature = useMemo(() => JSON.stringify([currentSlotEntry, eligibilityRevision]), [currentSlotEntry, eligibilityRevision]);
@@ -597,7 +614,7 @@ export const ItemsTab: React.FC<Props> = ({
     ? { ...currentSlotEntry.item, ...(detailItem ?? {}) }
     : detailItem;
   const activeSlotMeta: SlotMeta | null = slotMetaState ?? currentSlotEntry?.slotMeta ?? null;
-  const isOffhandWeaponSlot = selectedSlot === "Weapon 2" || selectedSlot === "Weapon 2 Swap";
+  const isOffhandWeaponSlot = isOffHandWeaponSlot(selectedSlot);
 
   const maxRuneSockets = Math.max(
     availableRunes.sockets ?? 0,
@@ -905,19 +922,29 @@ export const ItemsTab: React.FC<Props> = ({
     });
   };
 
-  const handleSelectWeaponSet = (ws: 1 | 2) => {
+  const weaponSetCount: 2 | 3 =
+    state.summary.weaponSetCount === 3 ||
+    state.tree.weaponSetCount === 3 ||
+    state.tree.points.weaponSetCount === 3
+      ? 3
+      : 2;
+  const hasSet3Item = Boolean(
+    slotMap.get("Weapon 1 Set 3")?.item || slotMap.get("Weapon 2 Set 3")?.item,
+  );
+  const showSet3 = state.game === "poe2" && (weaponSetCount === 3 || hasSet3Item);
+  const effectiveViewingWs: WeaponSetNumber = viewingWs === 3 && !showSet3 ? activeWs : viewingWs;
+
+  const handleSelectWeaponSet = (ws: WeaponSetNumber) => {
     setViewingWs(ws);
-    if (selectedSlot === "Weapon 1" && ws === 2) setSelectedSlot("Weapon 1 Swap");
-    if (selectedSlot === "Weapon 2" && ws === 2) setSelectedSlot("Weapon 2 Swap");
-    if (selectedSlot === "Weapon 1 Swap" && ws === 1) setSelectedSlot("Weapon 1");
-    if (selectedSlot === "Weapon 2 Swap" && ws === 1) setSelectedSlot("Weapon 2");
-    if (state.game === "poe2" && onChangeWeaponSet && activeWs !== ws) {
+    if (isMainHandWeaponSlot(selectedSlot)) setSelectedSlot(MAIN_HAND_SLOTS[ws]);
+    if (isOffHandWeaponSlot(selectedSlot)) setSelectedSlot(OFF_HAND_SLOTS[ws]);
+    if (state.game === "poe2" && onChangeWeaponSet && ws <= weaponSetCount && activeWs !== ws) {
       onChangeWeaponSet(ws);
     }
   };
 
-  const weapon1Name = viewingWs === 2 ? "Weapon 1 Swap" : "Weapon 1";
-  const weapon2Name = viewingWs === 2 ? "Weapon 2 Swap" : "Weapon 2";
+  const weapon1Name = MAIN_HAND_SLOTS[effectiveViewingWs];
+  const weapon2Name = OFF_HAND_SLOTS[effectiveViewingWs];
   const ring3Slot = slotMap.get("Ring 3");
   const showRing3 = Boolean(ring3Slot && (ring3Slot.active || ring3Slot.item));
 
@@ -943,7 +970,7 @@ export const ItemsTab: React.FC<Props> = ({
     }
   };
 
-  const renderDollSlot = (slotName: string, areaClass: string, badge?: "ws1" | "ws2") => {
+  const renderDollSlot = (slotName: string, areaClass: string, badge?: "ws1" | "ws2" | "ws3") => {
     const entry = slotMap.get(slotName);
     const item = entry?.item;
     const slotMeta = entry?.slotMeta ?? null;
@@ -952,7 +979,7 @@ export const ItemsTab: React.FC<Props> = ({
     const iconUrl = item?.iconUrl && !brokenIcons.has(item.iconUrl) ? item.iconUrl : null;
     const isOffhandBlockedBy2H =
       !item &&
-      (slotName === "Weapon 2" || slotName === "Weapon 2 Swap") &&
+      isOffHandWeaponSlot(slotName) &&
       slotMeta &&
       !slotMeta.canDualWield &&
       (slotMeta.allowedItemTypes?.length ?? 0) === 0;
@@ -978,8 +1005,10 @@ export const ItemsTab: React.FC<Props> = ({
               </span>
             )}
             {badge && (
-              <span className={`slot-ws-badge ${badge === "ws1" ? "ws-1" : "ws-2"}`}>
-                {badge === "ws1" ? "I" : "II"}
+              <span
+                className={`slot-ws-badge ${badge === "ws1" ? "ws-1" : badge === "ws2" ? "ws-2" : "ws-3"}`}
+              >
+                {badge === "ws1" ? "I" : badge === "ws2" ? "II" : "III"}
               </span>
             )}
           </span>
@@ -1069,7 +1098,7 @@ export const ItemsTab: React.FC<Props> = ({
               <button
                 type="button"
                 disabled={busy}
-                className={`ws-btn ws-1 ${viewingWs === 1 ? "active" : ""}`}
+                className={`ws-btn ws-1 ${effectiveViewingWs === 1 ? "active" : ""}`}
                 onClick={() => handleSelectWeaponSet(1)}
               >
                 <span className="ws-dot ws-1" />
@@ -1078,12 +1107,32 @@ export const ItemsTab: React.FC<Props> = ({
               <button
                 type="button"
                 disabled={busy}
-                className={`ws-btn ws-2 ${viewingWs === 2 ? "active" : ""}`}
+                className={`ws-btn ws-2 ${effectiveViewingWs === 2 ? "active" : ""}`}
                 onClick={() => handleSelectWeaponSet(2)}
               >
                 <span className="ws-dot ws-2" />
                 {t("무기 세트 II", "Set II")}
               </button>
+              {showSet3 && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={`ws-btn ws-3 ${effectiveViewingWs === 3 ? "active" : ""}`}
+                  onClick={() => handleSelectWeaponSet(3)}
+                  title={
+                    weaponSetCount < 3
+                      ? t(
+                          "다재다능한 대가 노드가 해제되어 잠긴 무기 세트 III 장비를 확인·해제할 수 있습니다.",
+                          "Manifold Master is unallocated — inspect or unequip dormant Weapon Set III gear.",
+                        )
+                      : t("무기 세트 III로 전환", "Switch to Weapon Set III")
+                  }
+                >
+                  <span className="ws-dot ws-3" />
+                  {t("무기 세트 III", "Set III")}
+                  {weaponSetCount < 3 ? ` (${t("잠김", "Locked")})` : ""}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -1093,13 +1142,25 @@ export const ItemsTab: React.FC<Props> = ({
           {renderDollSlot(
             weapon1Name,
             "area-w1",
-            state.game === "poe2" ? (viewingWs === 1 ? "ws1" : "ws2") : undefined,
+            state.game === "poe2"
+              ? effectiveViewingWs === 1
+                ? "ws1"
+                : effectiveViewingWs === 2
+                  ? "ws2"
+                  : "ws3"
+              : undefined,
           )}
           {renderDollSlot("Helmet", "area-helm")}
           {renderDollSlot(
             weapon2Name,
             "area-w2",
-            state.game === "poe2" ? (viewingWs === 1 ? "ws1" : "ws2") : undefined,
+            state.game === "poe2"
+              ? effectiveViewingWs === 1
+                ? "ws1"
+                : effectiveViewingWs === 2
+                  ? "ws2"
+                  : "ws3"
+              : undefined,
           )}
 
           {renderDollSlot("Ring 1", "area-r1")}

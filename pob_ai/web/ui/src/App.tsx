@@ -80,6 +80,8 @@ import type {
   TreeLayout,
   TreeLayoutNode,
   VariantResult,
+  WeaponSetAllocMode,
+  WeaponSetNumber,
 } from "./types";
 
 // 운영자 대시보드는 /admin 진입 시에만 지연 로드(일반 사용자 번들 크기 0 증가)
@@ -231,7 +233,7 @@ const MainApp: React.FC = () => {
   // 패시브 트리 주얼 소켓 클릭 시 장비 탭에서 바로 열 슬롯 이름
   const [pendingItemSlot, setPendingItemSlot] = useState<string | null>(null);
   // PoE2 무기 세트 할당 모드 (0=공용 일반, 1=무기 세트 I, 2=무기 세트 II) — 탭 전환에도 유지
-  const [allocMode, setAllocMode] = useState<0 | 1 | 2>(0);
+  const [allocMode, setAllocMode] = useState<WeaponSetAllocMode>(0);
   const sseRef = useRef<EventSource | null>(null);
   // 비동기 씬/전투 설정 응답이 홈 복귀·세션/스펙 전환 이후 화면을 덮어쓰지 않도록 추적
   const activeSessionIdRef = useRef<string | null>(null);
@@ -466,7 +468,7 @@ const MainApp: React.FC = () => {
   const handleSingleToggleNode = async (
     node: TreeLayoutNode,
     currentlyAllocated: boolean,
-    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: 0 | 1 | 2 },
+    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: WeaponSetAllocMode },
   ) => {
     const cur = latestStateRef.current;
     if (!cur) return;
@@ -475,9 +477,36 @@ const MainApp: React.FC = () => {
     setBusy(true);
     setBannerError(null);
     try {
-      const next = currentlyAllocated
-        ? await api.deallocateNode(targetSid, node.id)
-        : await api.allocateNode(targetSid, node.id, opts);
+      let next: BuildState;
+      if (currentlyAllocated) {
+        next = await api.deallocateNode(targetSid, node.id);
+      } else {
+        // 같은 무기 세트에 이미 다른 무료 무기 숙련이 할당돼 있으면 해제+할당 2-op 배치로 원자 교체한다.
+        const targetWs = opts?.weaponSet;
+        const isFreeMastery =
+          cur.game === "poe2" &&
+          Boolean(node.isFreeAllocate && node.ascendancy === "Master at Arms") &&
+          (targetWs === 1 || targetWs === 2 || targetWs === 3);
+        const existingMasteryId = isFreeMastery
+          ? cur.tree.allocatedIds.find((id) => {
+              if (id === node.id) return false;
+              if (cur.tree.weaponSets?.[String(id)] !== targetWs) return false;
+              const other = treeLayout?.nodes.find((n) => n.id === id);
+              return Boolean(other?.isFreeAllocate && other.ascendancy === "Master at Arms");
+            })
+          : undefined;
+        if (existingMasteryId !== undefined && targetWs) {
+          next = await api.batchTreeOps(targetSid, {
+            expectedRevision: cur.history?.revision ?? 0,
+            ops: [
+              { action: "deallocate", nodeId: existingMasteryId },
+              { action: "allocate", nodeId: node.id, weaponSet: targetWs },
+            ],
+          });
+        } else {
+          next = await api.allocateNode(targetSid, node.id, opts);
+        }
+      }
       if (activeSessionIdRef.current === targetSid || activeSessionIdRef.current === next.sessionId) {
         applyServerState(next);
       }
@@ -1065,7 +1094,7 @@ const MainApp: React.FC = () => {
       ascendancy?: string;
       bloodline?: string;
       level?: number;
-      activeWeaponSet?: 1 | 2;
+      activeWeaponSet?: WeaponSetNumber;
     },
     thenAllocateNodeId?: number,
   ) => {
@@ -1167,13 +1196,15 @@ const MainApp: React.FC = () => {
     },
   );
 
-  const handleChangeAllocMode = (mode: 0 | 1 | 2) => {
+  const handleChangeAllocMode = (mode: WeaponSetAllocMode) => {
     setAllocMode(mode);
-    // PoE2에서 무기 세트 I/II 브러시를 선택하면 계산 기준 무기 세트도 함께 동기화하여 스탯 변화를 즉시 표시
+    // PoE2에서 무기 세트 I/II/III 브러시를 선택하면 계산 기준 무기 세트도 함께 동기화하여 스탯 변화를 즉시 표시
+    const wsCount = state?.summary.weaponSetCount ?? state?.tree.weaponSetCount ?? 2;
+    const curActiveWs = state?.summary.activeWeaponSet ?? state?.tree.activeWeaponSet ?? 1;
     if (
       state?.game === "poe2" &&
-      (mode === 1 || mode === 2) &&
-      (state.tree.activeWeaponSet ?? 1) !== mode
+      (mode === 1 || mode === 2 || (mode === 3 && wsCount === 3)) &&
+      curActiveWs !== mode
     ) {
       void handleChangeCharacter({ activeWeaponSet: mode });
     }
@@ -2219,13 +2250,38 @@ const MainApp: React.FC = () => {
                     (() => {
                       const ws1 = state.tree.points.weaponSet1Used ?? 0;
                       const ws2 = state.tree.points.weaponSet2Used ?? 0;
+                      const ws3 = state.tree.points.weaponSet3Used ?? 0;
+                      const wsCount: 2 | 3 =
+                        state.summary.weaponSetCount === 3 ||
+                        state.tree.weaponSetCount === 3 ||
+                        state.tree.points.weaponSetCount === 3
+                          ? 3
+                          : 2;
+                      const dormantCount = Object.keys(state.tree.dormantWeaponSets ?? {}).length;
+                      const showWs3 = wsCount === 3 || ws3 > 0 || dormantCount > 0;
                       const wsMax = state.tree.points.weaponSetAvailable ?? 24;
+                      const maxWsUsed = wsCount === 3 ? Math.max(ws1, ws2, ws3) : Math.max(ws1, ws2);
                       const normalUsed =
                         state.tree.points.normalUsed ??
-                        Math.max(0, (state.tree.points.used ?? 0) - Math.max(ws1, ws2));
-                      const activeWs = state.tree.activeWeaponSet ?? 1;
-                      const freePairDiff = Math.abs(ws1 - ws2);
-                      const freePairSet = ws1 > ws2 ? 2 : 1;
+                        Math.max(0, (state.tree.points.used ?? 0) - maxWsUsed);
+                      const activeWs = state.summary.activeWeaponSet ?? state.tree.activeWeaponSet ?? 1;
+                      const activeCounts: Array<[WeaponSetNumber, number]> =
+                        wsCount === 3
+                          ? [
+                              [1, ws1],
+                              [2, ws2],
+                              [3, ws3],
+                            ]
+                          : [
+                              [1, ws1],
+                              [2, ws2],
+                            ];
+                      const spareSets = activeCounts
+                        .filter(([, used]) => used < maxWsUsed)
+                        .map(([setNum, used]) => ({
+                          setNum,
+                          spare: maxWsUsed - used,
+                        }));
                       return (
                         <div className="sidebar-ws-box">
                           <div className="stat-row" style={{ marginBottom: 5 }}>
@@ -2269,13 +2325,45 @@ const MainApp: React.FC = () => {
                                 {ws2}/{wsMax}
                               </strong>
                             </button>
+                            {showWs3 && (
+                              <button
+                                type="button"
+                                disabled={busy || wsCount < 3}
+                                className={`sidebar-ws-pill ws-3 ${activeWs === 3 ? "is-active" : ""} ${ws3 > wsMax ? "is-over" : ""}`}
+                                onClick={() => {
+                                  handleChangeAllocMode(3);
+                                  selectWorkspaceTab("tree");
+                                }}
+                                title={
+                                  wsCount < 3
+                                    ? t(
+                                        "다재다능한 대가 노드가 해제되어 무기 세트 III가 잠겨 있습니다.",
+                                        "Weapon Set III is locked until Manifold Master is allocated.",
+                                      )
+                                    : t(
+                                        "클릭 시 무기 세트 III 활성화 및 파란색 패시브 할당 모드로 전환",
+                                        "Activate Weapon Set III & switch tree to Weapon Set III mode",
+                                      )
+                                }
+                              >
+                                <span>{t("무기 III", "Set III")}</span>
+                                <strong>
+                                  {ws3}/{wsMax}
+                                </strong>
+                              </button>
+                            )}
                           </div>
-                          {freePairDiff > 0 && (
+                          {spareSets.length > 0 && (
                             <div className="sidebar-ws-hint">
-                              {t(
-                                `무기 ${freePairSet === 1 ? "I" : "II"}에 ${freePairDiff}pt 추가 소모 없이 배분 가능`,
-                                `${freePairDiff} paired pts free for Set ${freePairSet === 1 ? "I" : "II"}`,
-                              )}
+                              {spareSets
+                                .map(({ setNum, spare }) => {
+                                  const roman = setNum === 1 ? "I" : setNum === 2 ? "II" : "III";
+                                  return t(
+                                    `무기 ${roman} +${spare}pt 무료 배분 가능`,
+                                    `Set ${roman} +${spare} free`,
+                                  );
+                                })
+                                .join(" · ")}
                             </div>
                           )}
                         </div>
@@ -2418,6 +2506,31 @@ const MainApp: React.FC = () => {
                         if (activeSessionIdRef.current !== targetSid) return;
                         const next = await api.patchSkillGem(targetSid, body);
                         if (activeSessionIdRef.current === targetSid) applyServerState(next);
+                      } catch (e) {
+                        if (activeSessionIdRef.current === targetSid) {
+                          setBannerError(formatApiError(e, isKo));
+                        }
+                      } finally {
+                        setBusy(false);
+                      }
+                    })();
+                  }}
+                  onSetGroupWeaponSets={(group, weaponSets) => {
+                    const targetSid = state.sessionId;
+                    configReqSeqRef.current += 1;
+                    setBusy(true);
+                    setBannerError(null);
+                    void (async () => {
+                      try {
+                        if (!(await flushPendingTreeOps())) return;
+                        if (activeSessionIdRef.current !== targetSid) return;
+                        const next = await api.setSkillGroupWeaponSets(targetSid, group, weaponSets);
+                        if (
+                          activeSessionIdRef.current === targetSid ||
+                          activeSessionIdRef.current === next.sessionId
+                        ) {
+                          applyServerState(next);
+                        }
                       } catch (e) {
                         if (activeSessionIdRef.current === targetSid) {
                           setBannerError(formatApiError(e, isKo));
@@ -2764,6 +2877,8 @@ const MainApp: React.FC = () => {
 
       {exportModal && (() => {
         const shareUrl = buildShareUrl(exportModal.code);
+        const hasWeaponSet3Xml =
+          /Weapon [12] Set 3|<WeaponSet3\b|activeWeaponSet="3"|set3="true"/.test(exportModal.xml);
         return (
           <div className="modal-backdrop" onClick={() => setExportModal(null)}>
             <div className="modal-card" onClick={(e) => e.stopPropagation()}>
@@ -2775,6 +2890,20 @@ const MainApp: React.FC = () => {
                   {t("닫기", "Close")}
                 </button>
               </div>
+              {hasWeaponSet3Xml && (
+                <div
+                  className="tree-ws-banner-inline ws-3"
+                  style={{ margin: 0, fontSize: 11.5, lineHeight: 1.45 }}
+                >
+                  <span className="ws-dot ws-3" />
+                  <span>
+                    {t(
+                      "이 빌드는 PoB Agent 선행 구현 기능인 마스터 앳 암즈 무기 세트 III 데이터를 포함합니다. 웹 공유 링크는 세트 III까지 완전히 보존되지만, 공식 데스크톱 PoB2 정식 지원 전까지 일부 세트 III 슬롯·스킬 설정이 공식 PoB에서 무시될 수 있습니다.",
+                      "This build includes PoB Agent's early Weapon Set III data for Master at Arms. Web share links preserve Set III in full, but official desktop PoB2 may ignore Set III slots/skills until upstream adds native support.",
+                    )}
+                  </span>
+                </div>
+              )}
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                   {t(

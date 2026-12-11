@@ -111,6 +111,7 @@ function M.describe(description, item, slot, env, byItem)
 	local slotName = slot.slotName
 	local rightWeaponSet = not slot.weaponSet or slot.weaponSet == env.weaponSet
 	if slot.weaponSet == 2 then slotName = slotName:gsub(" Swap", "") end
+	if slot.weaponSet == 3 then slotName = require("pob_ai.poe2_weapon_set3").logicalSlot(slotName) end
 	local applied = rightWeaponSet and env.player.itemList[slotName] == item
 	if applied then
 		local nodes = (byItem or M.grants(env))[item.id]

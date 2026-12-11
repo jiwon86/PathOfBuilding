@@ -10,6 +10,8 @@ local flasks = require("pob_ai.flasks")
 local calculator = require("pob_ai.calculator")
 local itemKeys = require("pob_ai.itemkeys")
 local offhand = require("pob_ai.offhand")
+local weaponSets = require("pob_ai.poe2_weapon_set3")
+local wsPassives = require("pob_ai.weapon_set3_passives")
 
 local commands = { }
 
@@ -107,6 +109,11 @@ end
 local function nodeSet(spec, case, caseIndex)
 	local addNodes, removeNodes
 	local addedOptions = { }
+	local function requireScalarNode(node)
+		if passives.whatIfUnsupported(spec, node) then
+			support.fail("unsupported_what_if", "case " .. caseIndex .. ": weapon-set changes through passive " .. node.id .. " need a full tree edit; use node_delta for a single click")
+		end
+	end
 	local addList = support.list(case, "addNodes", true)
 	if addList then
 		addNodes = { }
@@ -117,6 +124,7 @@ local function nodeSet(spec, case, caseIndex)
 		local includePath = support.optional(case, "includePath", "boolean", false)
 		for _, nodeId in ipairs(addList) do
 			local node = passives.node(spec, nodeId)
+			requireScalarNode(node)
 			if node.alloc then
 				support.fail("invalid_argument", "case " .. caseIndex .. ": node " .. node.id .. " is already allocated")
 			end
@@ -128,6 +136,7 @@ local function nodeSet(spec, case, caseIndex)
 				end
 				for _, pathNode in ipairs(path) do
 					if pathNode ~= node and not pathNode.alloc then
+						requireScalarNode(pathNode)
 						addNodes[pathNode] = true
 					end
 				end
@@ -154,12 +163,14 @@ local function nodeSet(spec, case, caseIndex)
 		local includeDependents = support.optional(case, "includeDependents", "boolean", false)
 		for _, nodeId in ipairs(removeList) do
 			local node = passives.node(spec, nodeId)
+			requireScalarNode(node)
 			if not node.alloc or passives.isStart(node) then
 				support.fail("invalid_argument", "case " .. caseIndex .. ": node " .. node.id .. " is not an allocated passive")
 			end
 			removeNodes[node] = true
 			if includeDependents then
 				for _, dependent in ipairs(node.depends) do
+					requireScalarNode(dependent)
 					removeNodes[dependent] = true
 				end
 			end
@@ -250,6 +261,15 @@ local function prepare(spec, case, caseIndex, needsUptime)
 	end
 	local conditions = circumstances.prepare(case, "case " .. caseIndex)
 	override.addNodes, override.removeNodes = nodeSet(spec, case, caseIndex)
+	local unlocksWeaponSet3 = false
+	if support.isPoE2 and override.addNodes then
+		for node in pairs(override.addNodes) do
+			if wsPassives.isGate(node) and spec.curAscendClassBaseName == node.ascendancyName then
+				unlocksWeaponSet3 = true
+				break
+			end
+		end
+	end
 	local itemCase = case.item
 	if itemCase ~= nil and itemCase ~= support.null then
 		if type(itemCase) ~= "table" then
@@ -259,6 +279,9 @@ local function prepare(spec, case, caseIndex, needsUptime)
 		local slot = build.itemsTab.slots[slotName]
 		if not slot then
 			support.fail("invalid_argument", "case " .. caseIndex .. ": there is no item slot named '" .. slotName .. "'")
+		end
+		if slot.weaponSet == 3 and weaponSets.weaponSetCount(spec) < 3 then
+			support.fail("invalid_argument", "case " .. caseIndex .. ": weapon set 3 requires Manifold Master (50042)")
 		end
 		local remove = support.optional(itemCase, "remove", "boolean", false)
 		local item
@@ -297,7 +320,7 @@ local function prepare(spec, case, caseIndex, needsUptime)
 		override.repSlotName = slotName
 		override.repItem = item
 	end
-	return { override = override, gemChange = gemChange, circumstances = conditions }
+	return { override = override, gemChange = gemChange, circumstances = conditions, unlocksWeaponSet3 = unlocksWeaponSet3 }
 end
 
 --- Evaluate hypothetical changes without applying them. Each case may combine:
@@ -360,8 +383,9 @@ local function whatIf(params, prepared)
 						calcs.perform(env)
 					end
 					output = output or (env and not fullDps and env.player.output or calcFunc(override, fullDps))
-					if fullDps and case.gemChange and case.gemChange.append and not baseOutput.FullDPS then
-						-- 원본에 집계 대상이 없으면 네이티브 비교기는 새 그룹도 건너뛴다.
+					local activatesGroups = case.unlocksWeaponSet3 or case.gemChange and case.gemChange.append
+					if fullDps and activatesGroups and not baseOutput.FullDPS then
+						-- 원본에 집계 대상이 없으면 네이티브 비교기는 새로 활성화된 그룹도 건너뛴다.
 						local full = calcs.calcFullDPS(build, "CALCULATOR", override)
 						output.FullDPS, output.FullDotDPS = full.combinedDPS, full.TotalDotDPS
 					end

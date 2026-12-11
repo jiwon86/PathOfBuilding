@@ -12,10 +12,20 @@
  * module cannot predict is refused with a reason, and the caller lets the server decide it alone.
  * Every server response replaces the prediction.
  */
-import type { BuildState, SlotEntry, TreeBatchOp, TreeLayout, TreeLayoutNode } from "./types";
+import type {
+  BuildState,
+  SlotEntry,
+  TreeBatchOp,
+  TreeLayout,
+  TreeLayoutNode,
+  WeaponSetAllocMode,
+  WeaponSetNumber,
+} from "./types";
 import { isPassiveUnlocked } from "./passiveNodeUnlock";
 
-export type WeaponSetMode = 0 | 1 | 2;
+export type WeaponSetMode = WeaponSetAllocMode;
+/** PoE 2 마스터 앳 암즈 '다재다능한 대가(Manifold Master)' 노드 ID */
+const MANIFOLD_MASTER_NODE_ID = 50042;
 
 type TreeState = BuildState["tree"];
 type AttributeChoice = NonNullable<TreeState["attributeChoices"]>[string];
@@ -39,8 +49,8 @@ export interface TreeItemEffects {
 /** A predicted tree: the server's tree with some clicks applied on top. */
 export interface TreePrediction {
   readonly allocated: ReadonlySet<number>;
-  /** Weapon set of each node allocated to one (PoB allocMode 1 or 2); others are normal. */
-  readonly weaponSets: ReadonlyMap<number, 1 | 2>;
+  /** Weapon set of each node allocated to one (PoB allocMode 1, 2, or 3); others are normal. */
+  readonly weaponSets: ReadonlyMap<number, WeaponSetNumber>;
   readonly attributeChoices: Readonly<Record<string, AttributeChoice>>;
   readonly masterySelections: Readonly<Record<string, number>>;
   /** PoB's spec.attributeIndex: the attribute that path attribute nodes take (null = Strength). */
@@ -128,9 +138,9 @@ export function readTreeItemEffects(slots: readonly SlotEntry[] | undefined): Tr
 }
 
 function treeFromState(tree: TreeState, attributeIndex: number | null): TreePrediction {
-  const weaponSets = new Map<number, 1 | 2>();
+  const weaponSets = new Map<number, WeaponSetNumber>();
   for (const [id, set] of Object.entries(tree.weaponSets ?? {})) {
-    if (set === 1 || set === 2) weaponSets.set(Number(id), set);
+    if (set === 1 || set === 2 || set === 3) weaponSets.set(Number(id), set);
   }
   return {
     allocated: new Set(tree.allocatedIds),
@@ -163,7 +173,7 @@ export function predictionFromState(
 
 class Work {
   readonly allocated: Set<number>;
-  readonly weaponSets: Map<number, 1 | 2>;
+  readonly weaponSets: Map<number, WeaponSetNumber>;
   readonly attributeChoices: Record<string, AttributeChoice>;
   readonly masterySelections: Record<string, number>;
   attributeIndex: number | null;
@@ -610,13 +620,15 @@ interface PointCounts {
   sockets: number;
   ws1: number;
   ws2: number;
+  ws3: number;
 }
 
 function nodePoints(graph: TreeGraph, items: TreeItemEffects, id: number, mode: WeaponSetMode): PointCounts {
-  const counts: PointCounts = { used: 0, ascendancy: 0, secondary: 0, sockets: 0, ws1: 0, ws2: 0 };
+  const counts: PointCounts = { used: 0, ascendancy: 0, secondary: 0, sockets: 0, ws1: 0, ws2: 0, ws3: 0 };
   const node = graph.nodes.get(id);
   if (!node) return counts;
-  if (!isStart(node) && !node.isFreeAllocate && !items.grantedNodeIds.has(id)) {
+  const countsForPoints = !isStart(node) && !node.isFreeAllocate && !items.grantedNodeIds.has(id);
+  if (countsForPoints) {
     if (node.ascendancy) {
       if (graph.secondaryAscendancies.has(node.ascendancy)) counts.secondary = 1;
       else counts.ascendancy = 1;
@@ -624,9 +636,11 @@ function nodePoints(graph: TreeGraph, items: TreeItemEffects, id: number, mode: 
       counts.used = 1;
     }
     if (node.type === "Socket") counts.sockets = 1;
+    // 무료 할당 노드(무기 숙련 등)와 시작 노드는 무기 세트 포인트 사용량에서도 제외한다.
+    if (mode === 1) counts.ws1 = 1;
+    if (mode === 2) counts.ws2 = 1;
+    if (mode === 3) counts.ws3 = 1;
   }
-  if (mode === 1) counts.ws1 = 1;
-  if (mode === 2) counts.ws2 = 1;
   return counts;
 }
 
@@ -637,6 +651,7 @@ function addCounts(into: PointCounts, from: PointCounts, sign: 1 | -1): void {
   into.sockets += sign * from.sockets;
   into.ws1 += sign * from.ws1;
   into.ws2 += sign * from.ws2;
+  into.ws3 += sign * from.ws3;
 }
 
 function countChange(
@@ -645,7 +660,7 @@ function countChange(
   before: TreePrediction,
   after: TreePrediction,
 ): PointCounts {
-  const change: PointCounts = { used: 0, ascendancy: 0, secondary: 0, sockets: 0, ws1: 0, ws2: 0 };
+  const change: PointCounts = { used: 0, ascendancy: 0, secondary: 0, sockets: 0, ws1: 0, ws2: 0, ws3: 0 };
   const modeIn = (p: TreePrediction, id: number): WeaponSetMode => p.weaponSets.get(id) ?? 0;
   for (const id of before.allocated) {
     const was = nodePoints(graph, items, id, modeIn(before, id));
@@ -679,16 +694,23 @@ export function predictPoints(
   }
   if (typeof base.jewelSockets === "number") next.jewelSockets = base.jewelSockets + change.sockets;
   if (typeof base.weaponSet1Used === "number" && typeof base.weaponSet2Used === "number") {
-    // PoE2: a node in weapon set I and one in set II share a point.
+    // PoE2: 무기 세트 I/II/(III) 포인트는 공유 풀이므로 max(ws1, ws2, ws3)만 소비 패시브에 반영한다.
     const ws1 = base.weaponSet1Used;
     const ws2 = base.weaponSet2Used;
-    const raw = num("used") + Math.min(ws1, ws2) + change.used;
+    const ws3 = typeof base.weaponSet3Used === "number" ? base.weaponSet3Used : 0;
+    const baseShared = ws1 + ws2 + ws3 - Math.max(ws1, ws2, ws3);
+    const raw = num("used") + baseShared + change.used;
     const nextWs1 = ws1 + change.ws1;
     const nextWs2 = ws2 + change.ws2;
+    const nextWs3 = ws3 + change.ws3;
+    const nextShared = nextWs1 + nextWs2 + nextWs3 - Math.max(nextWs1, nextWs2, nextWs3);
     next.weaponSet1Used = nextWs1;
     next.weaponSet2Used = nextWs2;
-    next.used = raw - Math.min(nextWs1, nextWs2);
-    next.normalUsed = Math.max(0, raw - nextWs1 - nextWs2);
+    if (typeof base.weaponSet3Used === "number" || nextWs3 > 0) {
+      next.weaponSet3Used = nextWs3;
+    }
+    next.used = raw - nextShared;
+    next.normalUsed = Math.max(0, raw - nextWs1 - nextWs2 - nextWs3);
   } else {
     next.used = num("used") + change.used;
   }
@@ -759,6 +781,10 @@ export function predictOp(
   if (!node) return { ok: false, reason: "unknown_node" };
   if (isStart(node)) return { ok: false, reason: "start_node" };
   if (node.type === "Mastery" || op.masteryEffect !== undefined) return { ok: false, reason: "mastery" };
+  // 다재다능한 대가(#50042) 및 무료 무기 숙련 노드는 무기 세트 3 해금·세트당 1개 제약을 서버가 직접 확정한다.
+  if (node.id === MANIFOLD_MASTER_NODE_ID || (node.isFreeAllocate && node.ascendancy === "Master at Arms")) {
+    return { ok: false, reason: "weapon_set_switch" };
+  }
   const work = new Work(graph, items, before);
   const hadUncertainty = before.uncertain.size > 0;
 
@@ -823,7 +849,7 @@ export function stateWithPrediction(
   state: BuildState,
   prediction: TreePrediction,
 ): BuildState {
-  const weaponSets: Record<string, 1 | 2> = {};
+  const weaponSets: Record<string, WeaponSetNumber> = {};
   for (const [id, set] of prediction.weaponSets) weaponSets[String(id)] = set;
   return {
     ...state,

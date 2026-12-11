@@ -329,6 +329,48 @@ async def _edit_body(request: Request) -> dict[str, Any]:
     return body
 
 
+# PoE 2 무기 세트 번호의 상한. 세트 III가 실제로 열렸는지는 실행 시점에 엔진이 판정한다.
+_MAX_WEAPON_SET = 3
+
+
+def _weapon_set_field(
+    body: dict[str, Any], field: str, *, minimum: int, nullable: bool
+) -> int | None:
+    """본문의 무기 세트 번호를 읽는다. 필드가 없으면(nullable이면 null도) None이다.
+
+    불리언·실수·문자열을 정수로 바꿔 받지 않는다(예: true가 세트 1이 되지 않게).
+    """
+    if field not in body:
+        return None
+    value = body[field]
+    if value is None and nullable:
+        return None
+    if type(value) is not int or not minimum <= value <= _MAX_WEAPON_SET:
+        raise WebInputError(
+            f"{field}은 {minimum}~{_MAX_WEAPON_SET} 사이의 정수여야 합니다"
+        )
+    return value
+
+
+def _group_weapon_sets_body(body: dict[str, Any]) -> list[int]:
+    """스킬 그룹 무기 세트 지정 본문: 서로 다른 세트 번호 1~3개."""
+    if set(body) - {"weaponSets", "expectedRevision"}:
+        raise WebInputError(
+            "무기 세트 지정 요청에는 weaponSets와 expectedRevision만 쓸 수 있습니다"
+        )
+    sets = body.get("weaponSets")
+    if (
+        not isinstance(sets, list)
+        or not 1 <= len(sets) <= _MAX_WEAPON_SET
+        or any(type(s) is not int or not 1 <= s <= _MAX_WEAPON_SET for s in sets)
+        or len(set(sets)) != len(sets)
+    ):
+        raise WebInputError(
+            "weaponSets는 1~3 사이의 서로 다른 정수를 하나 이상 담은 배열이어야 합니다"
+        )
+    return sets
+
+
 def _error_response(message: str, status_code: int = 400) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status_code)
 
@@ -385,7 +427,7 @@ def _tree_batch_body(body: Any) -> tuple[int, list[dict[str, Any]]]:
             )
         for field, minimum, maximum in (
             ("attributeIndex", 1, 3),
-            ("weaponSet", 0, 2),
+            ("weaponSet", 0, _MAX_WEAPON_SET),
             ("masteryEffect", 0, None),
         ):
             if field in op:
@@ -1343,6 +1385,9 @@ def create_app(
                         "빌드명은 비어 있지 않은 한 줄의 문자열이어야 합니다"
                     )
                 name = raw_name.strip()
+            active_weapon_set = _weapon_set_field(
+                body, "activeWeaponSet", minimum=1, nullable=False
+            )
 
             def apply(e: Engine) -> None:
                 if "className" in body or "ascendancy" in body or "bloodline" in body:
@@ -1364,8 +1409,8 @@ def create_app(
                     e.set_class(next_class, next_asc, next_bloodline)
                 if "level" in body:
                     e.set_level(int(body["level"]))
-                if "activeWeaponSet" in body:
-                    e.set_weapon_set(int(body["activeWeaponSet"]))
+                if active_weapon_set is not None:
+                    e.set_weapon_set(active_weapon_set)
                 if name is not None:
                     e.set_name(name)
                 if allocate_node_id is not None:
@@ -1511,8 +1556,8 @@ def create_app(
             ):
                 raise WebInputError("attribute는 Str, Dex, Int 중 하나여야 합니다")
             raw_mode = query.get("weaponSet")
-            if raw_mode not in (None, "0", "1", "2"):
-                raise WebInputError("weaponSet은 0, 1, 2 중 하나여야 합니다")
+            if raw_mode not in (None, "0", "1", "2", "3"):
+                raise WebInputError("weaponSet은 0, 1, 2, 3 중 하나여야 합니다")
             raw_effect = query.get("masteryEffect")
             mastery_effect = int(raw_effect) if raw_effect is not None else None
 
@@ -1540,6 +1585,7 @@ def create_app(
             if denied := _require_session_owner(request, session):
                 return denied
             body = await _edit_body(request)
+            weapon_set = _weapon_set_field(body, "weaponSet", minimum=0, nullable=True)
 
             def apply(engine: Engine) -> None:
                 engine.allocate(
@@ -1551,11 +1597,7 @@ def create_app(
                         if body.get("attributeIndex") is not None
                         else None
                     ),
-                    weapon_set=(
-                        int(body["weaponSet"])
-                        if body.get("weaponSet") is not None
-                        else None
-                    ),
+                    weapon_set=weapon_set,
                 )
 
             state = await asyncio.to_thread(
@@ -1749,6 +1791,36 @@ def create_app(
                 sessions.edit,
                 session,
                 "skills.gem",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except (EngineError, ValueError) as exc:
+            return _exception_error_response(exc, 400)
+
+    async def set_group_weapon_sets_ep(request: Request) -> JSONResponse:
+        """PoE 2 스킬 그룹 하나를 무기 세트에 지정한다.
+
+        PoE 1, 열리지 않은 세트 III, 장비가 정한 지정은 엔진이 거절한다(400).
+        """
+        try:
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
+            body = await _edit_body(request)
+            group = request.path_params["group"]
+            weapon_sets = _group_weapon_sets_body(body)
+
+            def apply(engine: Engine) -> None:
+                # 엔진이 돌려주는 그룹 목록은 스냅숏의 skills에 이미 들어 있다.
+                engine.set_group_weapon_sets(group, weapon_sets)
+
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "skills.weaponSets",
                 apply,
                 body.get("expectedRevision"),
             )
@@ -2367,6 +2439,11 @@ def create_app(
             methods=["GET"],
         ),
         Route("/api/sessions/{sid}/skills/gem", patch_gem_ep, methods=["PATCH"]),
+        Route(
+            "/api/sessions/{sid}/skills/{group:int}/weapon-sets",
+            set_group_weapon_sets_ep,
+            methods=["PATCH"],
+        ),
         Route("/api/sessions/{sid}/items/compare", compare_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/equip", equip_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/unequip", unequip_item_ep, methods=["POST"]),

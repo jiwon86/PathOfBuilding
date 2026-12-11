@@ -30,6 +30,7 @@ import type {
   SelectPresetRequest,
   SkillGroup,
   SkillGemPatch,
+  WeaponSetNumber,
 } from "../types";
 import { usePoeKeywords } from "./PoeKeywords";
 import { PoeGemTooltip, type PlayerRequirementContext } from "./PoeTooltip";
@@ -42,6 +43,7 @@ interface Props {
   busy: boolean;
   onUpdateSkills: (groups: unknown[], mainSocketGroup?: number) => void;
   onPatchGem: (body: SkillGemPatch) => void;
+  onSetGroupWeaponSets?: (group: number, weaponSets: WeaponSetNumber[]) => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
 }
@@ -72,6 +74,8 @@ const SLOT_KO: Record<string, string> = {
   "Weapon 2": "보조무기",
   "Weapon 1 Swap": "주무기 II",
   "Weapon 2 Swap": "보조무기 II",
+  "Weapon 1 Set 3": "주무기 III",
+  "Weapon 2 Set 3": "보조무기 III",
   Amulet: "목걸이",
   "Ring 1": "반지 1",
   "Ring 2": "반지 2",
@@ -288,6 +292,7 @@ export const SkillsTab: React.FC<Props> = ({
   busy,
   onUpdateSkills,
   onPatchGem,
+  onSetGroupWeaponSets,
   onSelectPreset,
   onOpenPresetManager,
 }) => {
@@ -897,8 +902,14 @@ export const SkillsTab: React.FC<Props> = ({
                       <button
                         type="button"
                         className={`skill-star-btn ${isMain ? "is-active" : ""}`}
-                        disabled={busy || isMain}
-                        title={isMain ? t("현재 주력 스킬", "Current Main Skill") : t("주력 스킬로 지정", "Set as Main Skill")}
+                        disabled={busy || isMain || grp.weaponSets?.inactiveReason === "weapon_set_locked"}
+                        title={
+                          grp.weaponSets?.inactiveReason === "weapon_set_locked"
+                            ? t("무기 세트 III가 잠겨 주력 스킬로 지정할 수 없습니다.", "Cannot set as main skill while Weapon Set III is locked.")
+                            : isMain
+                              ? t("현재 주력 스킬", "Current Main Skill")
+                              : t("주력 스킬로 지정", "Set as Main Skill")
+                        }
                         onClick={() => onUpdateSkills(toWritablePayload(groups), grp.index)}
                       >
                         <Star size={13} fill={isMain ? "currentColor" : "none"} />
@@ -962,6 +973,106 @@ export const SkillsTab: React.FC<Props> = ({
                             {t("부여", "Granted")}
                           </span>
                         )}
+                        {isPoe2 && grp.weaponSets && (() => {
+                          const wsInfo = grp.weaponSets;
+                          const wsCount: 2 | 3 =
+                            state.summary.weaponSetCount === 3 ||
+                            state.tree.weaponSetCount === 3 ||
+                            state.tree.points.weaponSetCount === 3
+                              ? 3
+                              : 2;
+                          const visibleSets: WeaponSetNumber[] =
+                            wsCount === 3 || wsInfo.configured.includes(3) ? [1, 2, 3] : [1, 2];
+                          // 잠긴 세트 III가 남아 있을 때 엔진 검증(열린 세트만 허용)에 맞게 기준 목록을 정리
+                          const unlockedConfigured = wsInfo.configured.filter((s) => s <= wsCount);
+                          const toggleSet = (target: WeaponSetNumber, ev: React.MouseEvent) => {
+                            ev.stopPropagation();
+                            if (!onSetGroupWeaponSets || busy || wsInfo.locked) return;
+                            if (target > wsCount) {
+                              // 잠긴 세트 III를 해제해 열린 세트만 남기는 동작만 허용
+                              if (wsInfo.configured.includes(target) && unlockedConfigured.length > 0) {
+                                onSetGroupWeaponSets(grp.index, unlockedConfigured as WeaponSetNumber[]);
+                              }
+                              return;
+                            }
+                            const has = unlockedConfigured.includes(target);
+                            const next = has
+                              ? unlockedConfigured.filter((s) => s !== target)
+                              : [...unlockedConfigured, target].sort((a, b) => a - b);
+                            // 최소 1개 이상의 열린 무기 세트가 선택되어 있어야 한다.
+                            if (next.length === 0) return;
+                            onSetGroupWeaponSets(grp.index, next as WeaponSetNumber[]);
+                          };
+                          return (
+                            <>
+                              <span
+                                className="skill-ws-seg"
+                                role="group"
+                                aria-label={t("스킬 무기 세트 지정", "Skill Weapon Sets")}
+                                onClick={(ev) => ev.stopPropagation()}
+                              >
+                                {visibleSets.map((wsNum) => {
+                                  const isOn = wsInfo.configured.includes(wsNum);
+                                  const isLockedThird = wsNum === 3 && wsCount < 3;
+                                  const roman = wsNum === 1 ? "I" : wsNum === 2 ? "II" : "III";
+                                  const soleSelected = isLockedThird
+                                    ? isOn && unlockedConfigured.length === 0
+                                    : isOn && unlockedConfigured.length === 1;
+                                  return (
+                                    <button
+                                      key={wsNum}
+                                      type="button"
+                                      className={`skill-ws-pill ws-${wsNum} ${isOn ? "is-on" : ""} ${isLockedThird ? "is-locked-off" : ""}`}
+                                      disabled={
+                                        busy ||
+                                        wsInfo.locked ||
+                                        !onSetGroupWeaponSets ||
+                                        soleSelected ||
+                                        (isLockedThird && !isOn)
+                                      }
+                                      aria-pressed={isOn}
+                                      title={
+                                        wsInfo.locked
+                                          ? t(
+                                              `장비 슬롯에 고정된 스킬 (무기 세트 ${roman})`,
+                                              `Locked to item slot (Weapon Set ${roman})`,
+                                            )
+                                          : isLockedThird
+                                            ? t(
+                                                "다재다능한 대가 노드가 해제되어 무기 세트 III가 잠겨 있습니다.",
+                                                "Weapon Set III is locked until Manifold Master is allocated.",
+                                              )
+                                            : soleSelected
+                                              ? t(
+                                                  `무기 세트 ${roman} 전용 (최소 1개 세트 필요)`,
+                                                  `Weapon Set ${roman} only (at least 1 set required)`,
+                                                )
+                                              : t(
+                                                  `무기 세트 ${roman} 사용 ${isOn ? "해제" : "지정"}`,
+                                                  `${isOn ? "Disable" : "Enable"} for Weapon Set ${roman}`,
+                                                )
+                                      }
+                                      onClick={(ev) => toggleSet(wsNum, ev)}
+                                    >
+                                      {roman}
+                                    </button>
+                                  );
+                                })}
+                              </span>
+                              {wsInfo.inactiveReason === "weapon_set_locked" && (
+                                <span
+                                  className="skill-tag-pill is-ws-locked"
+                                  title={t(
+                                    "다재다능한 대가 노드가 해제되어 무기 세트 III 전용 스킬이 비활성 상태입니다.",
+                                    "Skill is assigned only to locked Weapon Set III.",
+                                  )}
+                                >
+                                  {t("세트 III 잠김", "Set III Locked")}
+                                </span>
+                              )}
+                            </>
+                          );
+                        })()}
                         {!isPoe2 && grp.slot && (
                           <span className="skill-tag-pill">
                             {isKo ? SLOT_KO[grp.slot] ?? grp.slot : grp.slot}
@@ -1553,7 +1664,12 @@ export const SkillsTab: React.FC<Props> = ({
                             <button
                               type="button"
                               className="btn btn-sm btn-gold"
-                              disabled={busy}
+                              disabled={busy || inspectedGroup.weaponSets?.inactiveReason === "weapon_set_locked"}
+                              title={
+                                inspectedGroup.weaponSets?.inactiveReason === "weapon_set_locked"
+                                  ? t("무기 세트 III가 잠겨 주력 스킬로 지정할 수 없습니다.", "Cannot set as main skill while Weapon Set III is locked.")
+                                  : undefined
+                              }
                               onClick={() =>
                                 onUpdateSkills(toWritablePayload(groups), inspectedGroup.index)
                               }

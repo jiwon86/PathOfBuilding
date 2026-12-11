@@ -165,9 +165,10 @@ def _number_response(
                 "This weapon set switch is available for PoE 2 builds.",
             ),
         )
-    maximum = 2 if weapon_set else 100
+    summary = engine.summary() if weapon_set or current else {}
+    # 무기 세트 수(2, 또는 Manifold Master로 세트 III가 열리면 3)는 PoE 2 엔진 계약이 보장한다.
+    maximum = summary["weaponSetCount"] if weapon_set else 100
     if current:
-        summary = engine.summary()
         value = summary["activeWeaponSet"] if weapon_set else summary["level"]
         reply = (
             _text(
@@ -183,18 +184,33 @@ def _number_response(
             )
         )
         return _response(lang, goal, reply)
-    if (
-        len(values) != 1
-        or not _NUMBER.fullmatch(values[0])
-        or not 1 <= int(values[0]) <= maximum
-    ):
+    requested = (
+        int(values[0]) if len(values) == 1 and _NUMBER.fullmatch(values[0]) else None
+    )
+    if weapon_set and requested == 3 and maximum < 3:
         return _response(
             lang,
             goal,
             _text(
                 lang,
-                "무기 세트는 1 또는 2 하나를 지정해 주세요.",
-                "Specify one weapon set, either 1 or 2.",
+                "무기 세트 3은 아직 잠겨 있습니다. Duelist의 Master at Arms 전직 노드"
+                " Manifold Master를 찍으면 열립니다.",
+                "Weapon set 3 is locked. It unlocks with Manifold Master,"
+                " a Master at Arms (Duelist) ascendancy node.",
+            ),
+        )
+    if requested is None or not 1 <= requested <= maximum:
+        return _response(
+            lang,
+            goal,
+            _text(
+                lang,
+                "무기 세트는 1 또는 2 하나를 지정해 주세요."
+                if maximum == 2
+                else "무기 세트는 1, 2, 3 중 하나를 지정해 주세요.",
+                "Specify one weapon set, either 1 or 2."
+                if maximum == 2
+                else "Specify one weapon set: 1, 2 or 3.",
             )
             if weapon_set
             else _text(
@@ -203,7 +219,7 @@ def _number_response(
                 "Specify one character level as an integer from 1 to 100.",
             ),
         )
-    value = int(values[0])
+    value = requested
     if weapon_set:
         title = _text(lang, f"무기 세트 {value}", f"Weapon set {value}")
         reply = _text(

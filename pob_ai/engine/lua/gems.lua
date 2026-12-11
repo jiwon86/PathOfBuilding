@@ -174,6 +174,29 @@ function M.requireResolved(socketGroup, where)
 	end
 end
 
+-- 새 그룹과 기존 그룹 편집은 같은 입력 검증을 사용한다.
+function M.configureWeaponSets(group, sets)
+	if not support.isPoE2 then
+		support.fail("invalid_argument", "skill group weapon sets require PoE 2")
+	end
+	local count = require("pob_ai.poe2_weapon_set3").weaponSetCount(build.spec)
+	if #sets == 0 or #sets > count then
+		support.fail("invalid_argument", "weaponSets must contain at least one unlocked set")
+	end
+	local chosen = { }
+	for index, set in pairs(sets) do
+		if type(index) ~= "number" or index < 1 or index > #sets or index % 1 ~= 0 then
+			support.fail("invalid_argument", "weaponSets must be an array")
+		end
+		set = support.integer(set, "weapon set")
+		if set < 1 or set > count or chosen[set] then
+			support.fail("invalid_argument", "weaponSets must contain distinct unlocked sets")
+		end
+		chosen[set] = true
+	end
+	group.set1, group.set2, group.set3 = chosen[1] == true, chosen[2] == true, chosen[3] == true
+end
+
 function M.group(spec, groupIndex)
 	if type(spec) ~= "table" then
 		support.fail("invalid_argument", "every socket group must be an object with 'gems'")
@@ -183,6 +206,9 @@ function M.group(spec, groupIndex)
 		local slotControl = build.itemsTab.slots[slot]
 		if not slotControl or slotControl.nodeId or slotControl.controls.activate then
 			support.fail("invalid_argument", "group " .. groupIndex .. ": '" .. slot .. "' is not an equipment slot")
+		end
+		if slotControl.weaponSet == 3 and not require("pob_ai.poe2_weapon_set3").isUnlocked(build.spec) then
+			support.fail("invalid_argument", "group " .. groupIndex .. ": weapon set 3 is locked")
 		end
 	end
 	local socketGroup = {
@@ -194,6 +220,8 @@ function M.group(spec, groupIndex)
 		mainActiveSkillCalcs = 1,
 		gemList = { },
 	}
+	local weaponSets = support.list(spec, "weaponSets", true)
+	if weaponSets then M.configureWeaponSets(socketGroup, weaponSets) end
 	local where = "group " .. groupIndex
 	for index, gemSpec in ipairs(support.list(spec, "gems")) do
 		socketGroup.gemList[index] = M.instance(gemSpec, where, isPoE2 and index > 1)

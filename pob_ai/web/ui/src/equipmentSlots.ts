@@ -3,6 +3,8 @@ const SLOT_LABELS_KO: Record<string, string> = {
   "Weapon 2": "보조무기 I",
   "Weapon 1 Swap": "주무기 II",
   "Weapon 2 Swap": "보조무기 II",
+  "Weapon 1 Set 3": "주무기 III",
+  "Weapon 2 Set 3": "보조무기 III",
   Helmet: "투구",
   "Body Armour": "갑옷",
   Amulet: "목걸이",

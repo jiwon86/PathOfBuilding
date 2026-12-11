@@ -67,7 +67,9 @@ local function startHeadless()
 	dofile("HeadlessWrapper.lua")
 end
 if __pob_ai_checkout.game == "poe2" then
-	require("pob_ai.poe2_release_tree").boot(startHeadless)
+	require("pob_ai.poe2_weapon_set3").boot(function()
+		require("pob_ai.poe2_release_tree").boot(startHeadless)
+	end)
 else
 	startHeadless()
 end

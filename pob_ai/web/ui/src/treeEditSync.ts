@@ -34,7 +34,7 @@ const BUSY_RETRY_FALLBACK_SEC = 5;
 export interface TreeToggleOptions {
   attribute?: string;
   attributeIndex?: number;
-  weaponSet?: 0 | 1 | 2;
+  weaponSet?: 0 | 1 | 2 | 3;
 }
 
 interface TreeEditSyncParams {
@@ -135,9 +135,17 @@ function opForClick(click: Click): TreeBatchOp {
 }
 
 /** The tree already looks the way the click asks for: sending it would only be refused. */
-function alreadySatisfied(prediction: TreePrediction, op: TreeBatchOp): boolean {
+function alreadySatisfied(
+  prediction: TreePrediction,
+  op: TreeBatchOp,
+  dormantWeaponSets?: BuildState["tree"]["dormantWeaponSets"],
+): boolean {
   const allocated = prediction.allocated.has(op.nodeId);
-  if (op.action === "deallocate") return !allocated;
+  if (op.action === "deallocate") {
+    // 잠긴 무기 세트 III 보존 노드는 allocatedIds에 없더라도 명시적 클릭 해제를 허용한다.
+    if (dormantWeaponSets?.[String(op.nodeId)] !== undefined) return false;
+    return !allocated;
+  }
   if (!allocated) return false;
   if (op.attribute !== undefined || op.attributeIndex !== undefined || op.masteryEffect !== undefined) return false;
   return op.weaponSet === undefined || (prediction.weaponSets.get(op.nodeId) ?? 0) === op.weaponSet;
@@ -219,7 +227,7 @@ class TreeSyncController {
     for (const op of ops.slice(from)) {
       // A click the server's last answer already settled, or one this model cannot place, is
       // not drawn; the server still decides it.
-      if (alreadySatisfied(prediction, op)) continue;
+      if (alreadySatisfied(prediction, op, base.tree.dormantWeaponSets)) continue;
       const result = predictOp(graph, items, base.tree, prediction, op);
       if (result.ok) prediction = result.prediction;
     }
@@ -271,7 +279,7 @@ class TreeSyncController {
       this.runSingle(click);
       return;
     }
-    if (alreadySatisfied(prediction, op)) return;
+    if (alreadySatisfied(prediction, op, base.tree.dormantWeaponSets)) return;
     const result = predictOp(graph, this.host.items(), base.tree, prediction, op);
     if (!result.ok) {
       this.runSingle(click);
@@ -307,7 +315,7 @@ class TreeSyncController {
       const graph = this.host.graph();
       if (base && graph && base.sessionId === click.sessionId) {
         const now = predictionFromState(graph, this.host.items(), base.tree, this.baseAttributeIndex);
-        if (alreadySatisfied(now, opForClick(click))) return;
+        if (alreadySatisfied(now, opForClick(click), base.tree.dormantWeaponSets)) return;
       }
       await this.host.singleToggle(click.node, click.currentlyAllocated, click.opts);
       if (click.opts?.attributeIndex !== undefined) this.baseAttributeIndex = click.opts.attributeIndex;
@@ -412,7 +420,7 @@ class TreeSyncController {
     let prediction = predictionFromState(graph, items, base.tree, this.baseAttributeIndex);
     const keep: TreeBatchOp[] = [];
     for (const op of ops) {
-      if (alreadySatisfied(prediction, op)) continue;
+      if (alreadySatisfied(prediction, op, base.tree.dormantWeaponSets)) continue;
       keep.push(op);
       const result = predictOp(graph, items, base.tree, prediction, op);
       if (result.ok) prediction = result.prediction;

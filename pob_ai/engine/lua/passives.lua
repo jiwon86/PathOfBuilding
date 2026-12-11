@@ -1,5 +1,7 @@
 -- pob_ai engine bridge: passive tree node lookup and description.
 local support = require("pob_ai.support")
+local weaponSets = require("pob_ai.poe2_weapon_set3")
+local wsPassives = require("pob_ai.weapon_set3_passives")
 
 local M = { }
 
@@ -140,12 +142,13 @@ end
 
 --- Point usage of the spec as PoB counts it, and what a character of the build's level may spend.
 function M.points(spec)
-	local used, ascendancyUsed, secondaryAscendancyUsed, jewelSockets, weaponSet1, weaponSet2 = spec:CountAllocNodes()
-	local maxWeaponSets, normalUsed
+	local used, ascendancyUsed, secondaryAscendancyUsed, jewelSockets, weaponSet1, weaponSet2, weaponSet3 = spec:CountAllocNodes()
+	local maxWeaponSets, normalUsed, weaponSetCount
 	if weaponSet1 then
-		-- PoB2는 무기 세트 1·2 쌍에 패시브 포인트 1개만 소모하며, 공용 일반 패시브와 무기 세트 소모량을 분리 집계한다.
-		normalUsed = math.max(0, used - weaponSet1 - weaponSet2)
-		used = used - math.min(weaponSet1, weaponSet2)
+		-- 각 세트의 같은 순서에 쓰인 포인트는 하나만 소모한다.
+		weaponSet3 = weaponSet3 or 0
+		normalUsed, used = wsPassives.pointUsage(used, weaponSet1, weaponSet2, weaponSet3)
+		weaponSetCount = weaponSets.weaponSetCount(spec)
 		local extraWs = build.calcsTab and build.calcsTab.mainOutput and build.calcsTab.mainOutput.PassivePointsToWeaponSetPoints or 0
 		maxWeaponSets = (build.maxWeaponSets or 24) + extraWs
 	end
@@ -163,8 +166,61 @@ function M.points(spec)
 		secondaryAscendancyAvailable = SECONDARY_ASCENDANCY_POINTS,
 		weaponSet1Used = weaponSet1,
 		weaponSet2Used = weaponSet2,
+		weaponSet3Used = weaponSet3,
 		weaponSetAvailable = maxWeaponSets,
+		weaponSetCount = weaponSetCount,
 	})
+end
+
+local function unlockRestoresGeneratedGroups(spec)
+	local items, skills = spec.build.itemsTab, spec.build.skillsTab
+	for _, slot in ipairs(items.orderedSlots) do
+		if slot.weaponSet == 3 then
+			local item = items.items[slot.selItemId]
+			if item and item.grantedSkills and #item.grantedSkills > 0 then return true end
+		end
+	end
+	local skillSet = skills.skillSets[skills.activeSkillSetId]
+	for key, group in pairs(skillSet.removedSocketGroupList or { }) do
+		-- PoB keys its cached groups by source, slot, and skill ID separated by NULs.
+		local slot = items.slots[key:match("^[^%z]*%z([^%z]+)%z")]
+		if slot and slot.weaponSet == 3 and group.enabled ~= false
+			and (group.includeInFullDPS or #group.gemList > 0) then return true end
+	end
+	return false
+end
+
+local function refundLowersAutomaticLevel(spec)
+	local current = spec.build
+	if not current.characterLevelAutoMode or current.characterLevel <= 1 then return false end
+	local total, _, _, _, first, second, third = spec:CountAllocNodes()
+	local remaining = math.max(first, second)
+	if third <= remaining then return false end
+	local normal = wsPassives.pointUsage(total, first, second, third)
+	local extra = current.calcsTab.mainOutput.ExtraPoints or 0
+	return normal + remaining <= M.pointsAtLevel(current.characterLevel - 1, extra)
+end
+
+function M.whatIfUnsupported(spec, node)
+	if not support.isPoE2 then return false end
+	local parked = spec.weaponSetDormant
+	-- The existing allocation carries its set. An addition would need an explicit choice.
+	if (parked and parked[node.id]) or (not node.alloc and wsPassives.isMastery(spec, node)) then return true end
+	if not wsPassives.isGate(node) or spec.curAscendClassBaseName ~= node.ascendancyName then return false end
+	if node.alloc then
+		local skills = spec.build.skillsTab
+		local mainGroup = skills.socketGroupList[spec.build.mainSocketGroup]
+		-- A rebuild can select a different main skill after removing a generated group.
+		return (mainGroup and mainGroup.source ~= nil and not skills:GetSocketGroupWeaponSet(mainGroup, 2))
+			or refundLowersAutomaticLevel(spec)
+	end
+	-- Reopening III can restore saved branches after PoB rebuilds their paths.
+	for id, choice in pairs(parked or { }) do
+		local candidate = spec.nodes[id]
+		if candidate and (wsPassives.isMastery(spec, candidate)
+			or choice.mode == 3 and not wsPassives.weaponSetForbidden(candidate)) then return true end
+	end
+	return unlockRestoresGeneratedGroups(spec)
 end
 
 --- Look up a node of the spec by id, failing when the tree has no such node.
@@ -254,6 +310,7 @@ end
 
 --- JSON description of a node in its current state. `withPath` adds the nodes that allocating it takes.
 function M.describe(spec, node, withPath)
+	local dormant = spec.weaponSetDormant and spec.weaponSetDormant[node.id]
 	local info = {
 		id = node.id,
 		name = node.dn,
@@ -261,6 +318,9 @@ function M.describe(spec, node, withPath)
 		ascendancy = node.ascendancyName,
 		allocated = node.alloc == true,
 		allocMode = (node.alloc and node.allocMode and node.allocMode ~= 0) and node.allocMode or nil,
+		dormantWeaponSet = dormant and dormant.mode or nil,
+		isWeaponMastery = wsPassives.isMastery(spec, node) and true or nil,
+		whatIfUnsupported = M.whatIfUnsupported(spec, node) and true or nil,
 		isAttribute = node.isAttribute and true or nil,
 		icon = node.isAttribute and node.icon or nil,
 		jewelSocket = node.isJewelSocket and true or nil,

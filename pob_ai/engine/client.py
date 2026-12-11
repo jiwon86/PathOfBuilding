@@ -915,6 +915,14 @@ class Engine:
             **_without_none(includeInFullDPS=include_in_full_dps),
         )
 
+    def set_group_weapon_sets(
+        self, group: int, weapon_sets: Sequence[int]
+    ) -> dict[str, Any]:
+        """PoE 2에서 기존 스킬 그룹 하나를 지정된 해금 무기 세트에 연결한다."""
+        return self.call(
+            "skills.set_group_weapon_sets", group=group, weaponSets=list(weapon_sets)
+        )
+
     def change_gem(
         self,
         group: int,
@@ -983,6 +991,10 @@ class Engine:
         """Node geometry, adjacency and ascendancy artwork placement for the active tree."""
         return self.call("tree.layout", includeDynamic=include_dynamic)
 
+    def allocated_tree(self) -> dict[str, Any]:
+        """Allocated nodes, passive points, and configured and dormant weapon-set assignments."""
+        return self.call("tree.nodes", allocated=True)
+
     def nodes(
         self,
         allocated: bool | None = None,
@@ -1045,7 +1057,7 @@ class Engine:
         )
 
     def set_weapon_set(self, weapon_set: int) -> dict[str, Any]:
-        """Switch the active weapon set (1 or 2) for PoE2 passive/weapon calculations.
+        """Switch the active weapon set, including PoE 2's unlocked third set.
 
         The summary's ``displaced`` lists any item slots PoB emptied in doing so.
         """
@@ -1067,7 +1079,7 @@ class Engine:
         ``deallocated`` in turn (the other option of a multiple choice passive), and ``displaced`` the
         item slots PoB emptied (see ``set_tree``).
         For PoE2, ``attribute``/``attribute_index`` picks Strength/Dexterity/Intelligence on
-        attribute travel nodes and ``weapon_set`` (0/1/2) allocates to Normal or Weapon Set I/II.
+        attribute travel nodes and ``weapon_set`` selects Common (0) or an unlocked set.
         """
         return self.call(
             "tree.allocate",

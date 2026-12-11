@@ -7,6 +7,7 @@ local allocation = require("pob_ai.allocation")
 local flasks = require("pob_ai.flasks")
 local itemPassives = require("pob_ai.item_passives")
 local offhand = require("pob_ai.offhand")
+local weaponSet3 = support.isPoE2 and require("pob_ai.poe2_weapon_set3")
 
 local commands = { }
 
@@ -117,6 +118,11 @@ local function describeSlot(slot, flaskStates, grants)
 		kind = slotKind(slot),
 		item = item and itemspec.describe(item, slot.slotNum or 1) or nil,
 	}
+	local set3 = slot.weaponSet == 3
+	if weaponSet3 and slot.weaponSet then
+		entry.weaponSet = slot.weaponSet
+		entry.available = not set3 or weaponSet3.isUnlocked(build.spec)
+	end
 	if slot.nodeId then
 		entry.nodeId = slot.nodeId
 		-- A jewel only counts while its socket is allocated.
@@ -124,7 +130,7 @@ local function describeSlot(slot, flaskStates, grants)
 		entry.active = entry.allocated
 	elseif slot.parentSlot then
 		entry.parent = slot.parentSlot.slotName
-		entry.active = not slot.inactive
+		entry.active = not slot.inactive and (not set3 or slot:IsShown())
 	else
 		entry.active = slot:IsShown() and true or false
 	end
@@ -158,8 +164,20 @@ local function describeSlots(itemsTab)
 	local env = build.calcsTab.mainEnv
 	local flaskStates = flasks.slots(env)
 	local grants = itemPassives.grants(env)
+	local showThird = weaponSet3 and weaponSet3.isUnlocked(build.spec)
+	local hasDormantThird = false
+	if weaponSet3 and not showThird then
+		for _, slot in ipairs(itemsTab.orderedSlots) do
+			if slot.weaponSet == 3 and (slot.selItemId or 0) ~= 0 then
+				hasDormantThird = true
+				break
+			end
+		end
+	end
 	for _, slot in ipairs(itemsTab.orderedSlots) do
-		slots[#slots + 1] = describeSlot(slot, flaskStates, grants)
+		if slot.weaponSet ~= 3 or showThird or (slot.selItemId or 0) ~= 0 or (hasDormantThird and not slot.parentSlot) then
+			slots[#slots + 1] = describeSlot(slot, flaskStates, grants)
+		end
 	end
 	return slots
 end
@@ -172,7 +190,7 @@ end
 --- The item in a slot, with its full text.
 commands["items.get"] = function(params)
 	support.requireBuild()
-	local slot = requireSlot(support.required(params, "slot", "string"))
+	local slot = requireSlot(support.required(params, "slot", "string"), false)
 	local entry = describeSlot(slot)
 	if entry.item then
 		local item = build.itemsTab.items[slot.selItemId]
@@ -186,10 +204,13 @@ commands["items.preview"] = function(params)
 	local itemsTab = support.requireBuild().itemsTab
 	local item = itemspec.createForEquip({ raw = support.required(params, "raw", "string") })
 	local requested = support.optional(params, "slot", "string")
+	if requested and itemsTab.slots[requested] and itemsTab.slots[requested].weaponSet == 3 then requireSlot(requested) end
 	local slots = describeSlots(itemsTab)
 	local candidates, selected = support.array(), nil
 	for _, entry in ipairs(slots) do
-		if entry.active and itemsTab:IsItemValidForSlot(item, entry.name) then
+		local explicitlySelectedThird = requested == entry.name and entry.weaponSet == 3 and entry.available
+			and not itemsTab.slots[entry.name].inactive
+		if (entry.active or explicitlySelectedThird) and itemsTab:IsItemValidForSlot(item, entry.name) then
 			candidates[#candidates + 1] = entry.name
 			if not selected and (not requested or requested == entry.name) then selected = entry end
 		end
@@ -264,7 +285,7 @@ end
 --- Empty a slot.
 commands["items.unequip"] = function(params)
 	local itemsTab = support.requireBuild().itemsTab
-	local slot = requireSlot(support.required(params, "slot", "string"))
+	local slot = requireSlot(support.required(params, "slot", "string"), false)
 	local allocatedBefore, selectedBefore = allocation.allocatedSet(build.spec), support.itemSelections()
 	local previousId = slot.selItemId
 	slot:SetSelItemId(0)

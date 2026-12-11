@@ -370,7 +370,7 @@ def test_tree_batch_rejects_bad_inputs_before_opening_a_session(tmp_path: Path) 
             {},
             {"action": "refund", "nodeId": 2},
             {"action": "allocate", "nodeId": False},
-            {**op, "weaponSet": 3},
+            {**op, "weaponSet": 4},
             {**op, "masteryEffect": None},
             {**op, "attributeIndex": 0},
             {**op, "attribute": "Life"},
@@ -559,10 +559,16 @@ def test_node_delta_route_matches_allocate_and_cascading_refund(
         assert client.get(preview_url).status_code == 400
         assert (
             client.get(
-                preview_url, params={"nodeId": target["id"], "weaponSet": 3}
+                preview_url, params={"nodeId": target["id"], "weaponSet": 4}
             ).status_code
             == 400
         )
+        # 세트 1~3은 형식상 받되, PoE 1에는 무기 세트 패시브가 없다고 엔진이 알린다.
+        poe1_set = client.get(
+            preview_url, params={"nodeId": target["id"], "weaponSet": 3}
+        ).json()
+        assert not poe1_set["reachable"] and poe1_set["deltas"] == []
+        assert "Path of Exile 2" in poe1_set["reason"]
         assert (
             client.get(
                 "/api/sessions/missing/tree/node-delta", params={"nodeId": start}

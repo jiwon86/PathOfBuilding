@@ -2,6 +2,8 @@
 local support = require("pob_ai.support")
 local passives = require("pob_ai.passives")
 local catalogue = require("pob_ai.catalogue")
+local weaponSets = require("pob_ai.poe2_weapon_set3")
+local wsPassives = require("pob_ai.weapon_set3_passives")
 
 local M = { }
 local ATTRIBUTES = { str = "strength", dex = "dexterity", int = "intelligence" }
@@ -24,17 +26,22 @@ function M.attributeIndex(node, rawIndex, rawName)
 	support.fail("invalid_argument", "unknown attribute '" .. rawName .. "' for node " .. node.id)
 end
 
-function M.weaponSetForbidden(node)
-	return node.ascendancyName ~= nil or node.type == "Keystone" or node.type == "Socket" or node.containJewelSocket == true
-end
+M.weaponSetForbidden = wsPassives.weaponSetForbidden
 
 function M.weaponSet(spec, node, raw)
-	if raw == nil then return nil end
-	local mode = support.integer(raw, "weaponSet")
-	if mode < 0 or mode > 2 then
-		support.fail("invalid_argument", "weaponSet must be 0 (normal), 1 (weapon set 1), or 2 (weapon set 2)")
+	local mode = raw ~= nil and support.integer(raw, "weaponSet") or nil
+	if wsPassives.isMastery(spec, node) then
+		local problem = wsPassives.masteryError(spec, node, mode)
+		if problem then support.fail("invalid_argument", problem) end
+		return mode
+	end
+	if mode == nil then return nil end
+	if mode < 0 or mode > 3 then
+		support.fail("invalid_argument", "weaponSet must be 0 (normal) or a weapon set from 1 to 3")
 	elseif mode > 0 and spec.allocMode == nil then
 		support.fail("invalid_argument", "weapon-set passive allocation is only supported in Path of Exile 2")
+	elseif mode == 3 and weaponSets.weaponSetCount(spec) < 3 then
+		support.fail("invalid_argument", "weapon set 3 requires Manifold Master (50042)")
 	elseif mode > 0 and M.weaponSetForbidden(node) then
 		support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") cannot be allocated to a weapon set")
 	end
@@ -44,6 +51,7 @@ end
 -- PassiveSpec:AllocNode reads the allocation mode when finding a route. A preview must
 -- see the same route, including promotion of a weapon-set branch, without switching modes.
 function M.path(spec, node, mode)
+	if wsPassives.isMastery(spec, node) then return { node } end
 	local path
 	if spec.GetEffectiveAllocationPath and node.path then
 		local view = mode ~= nil and setmetatable({ allocMode = mode }, { __index = spec }) or spec
@@ -91,7 +99,8 @@ local function projectedNode(spec, node, mode, attribute)
 end
 
 function M.preview(spec, node, params)
-	local allocating = not node.alloc
+	local dormant = spec.weaponSetDormant and spec.weaponSetDormant[node.id]
+	local allocating = not node.alloc and not dormant
 	local ids, lines, seen = support.array(), support.array(), { }
 	local info = { action = allocating and "allocate" or "deallocate", pathIds = ids, unmodelledLines = lines }
 	local add, remove = { }, { }
@@ -117,12 +126,17 @@ function M.preview(spec, node, params)
 	local function plan()
 		if passives.isStart(node) then support.fail("invalid_argument", "Class and ascendancy starts are fixed by the character's class.") end
 		if not allocating then
+			if dormant then
+				ids[1], info.fullBuild = node.id, true
+				return
+			end
 			local rest = { }
 			for _, dependent in ipairs(node.depends) do
 				if dependent.alloc and not remove[dependent] then
 					remove[dependent] = true
 					if dependent ~= node then rest[#rest + 1] = dependent.id end
 					observe(dependent)
+					if wsPassives.isSensitive(spec, dependent) then info.fullBuild = true end
 				end
 			end
 			table.sort(rest)
@@ -132,6 +146,7 @@ function M.preview(spec, node, params)
 		end
 		local attr = M.attributeIndex(node, nil, support.optional(params, "attribute", "string"))
 		local mode = M.weaponSet(spec, node, support.optional(params, "weaponSet", "number"))
+		if mode == 3 or wsPassives.isSensitive(spec, node) then info.fullBuild = true end
 		local path = M.path(spec, node, mode)
 		local effectId = support.optional(params, "masteryEffect", "number")
 		local effect
@@ -144,6 +159,7 @@ function M.preview(spec, node, params)
 		end
 		for index = #path, 1, -1 do
 			local original = path[index]
+			if wsPassives.isSensitive(spec, original) then info.fullBuild = true end
 			local projected = original
 			if original == node and effect then
 				projected = passives.masteryEffectNode(spec, node, effect)

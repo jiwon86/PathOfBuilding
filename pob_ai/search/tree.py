@@ -110,6 +110,9 @@ class TreeSearchResult:
     warnings: list[str] = field(default_factory=list)
     #: Passives left out because PoB cannot model all of their lines: ``(id, name)``.
     skipped_unsupported: list[tuple[int, str]] = field(default_factory=list)
+    #: 엔진이 what-if로 잴 수 없어 빼 둔 패시브(전체 트리 편집이 필요한 PoE 2 무기 세트 변경,
+    #: ``whatIfUnsupported``): ``(id, name)``.
+    skipped_unmeasurable: list[tuple[int, str]] = field(default_factory=list)
     mispredictions: list[Misprediction] = field(default_factory=list)
     #: Passives the build had that the caller ruled out, and that were given back: ``(id, name)``.
     ruled_out: list[tuple[int, str]] = field(default_factory=list)
@@ -178,6 +181,7 @@ class _TreeSearch:
         self.result = TreeSearchResult(fitness_before=self.fitness)
         self.rejected: set[tuple[int, int]] = set()
         self.skipped: dict[int, str] = {}
+        self.unmeasurable: dict[int, str] = {}
         self.locked = set(options.locked) | self._sockets_that_shape_the_tree()
         self._intrinsic_refund_locks: set[int] = set()
         if options.preserve_passive_utility:
@@ -454,20 +458,38 @@ class _TreeSearch:
             node["optionOf"]: node["id"] for node in allocated if "optionOf" in node
         }
         excluded = self.options.excluded
-        additions = [
-            addition
-            # The paths are only asked for when there is something they must not lead through.
-            for node in self.engine.nodes(
-                allocated=False, max_path_dist=reach, paths=bool(excluded)
-            )
-            if (not ascendancies_only or node.get("ascendancy"))
-            and node["id"] not in forbidden
-            and not excluded.intersection(node.get("path", ()))
-            for addition in self._additions_for(
-                node, left, taken_effects, chosen_options
-            )
-            if addition.key not in self.rejected
-        ]
+        # The paths are only asked for when there is something they must not lead through.
+        nearby = self.engine.nodes(
+            allocated=False, max_path_dist=reach, paths=bool(excluded)
+        )
+        # 엔진이 잴 수 없다고 표시한 패시브는 what-if로 더할 수도, 경로로 지나갈 수도 없다.
+        unmeasurable = _unmeasurable_ids(nearby)
+        if unmeasurable and not excluded:
+            nearby = self.engine.nodes(allocated=False, max_path_dist=reach, paths=True)
+        additions: list[_Addition] = []
+        for node in nearby:
+            path = node.get("path", ())
+            flagged = node["id"] in unmeasurable
+            if (
+                (ascendancies_only and not node.get("ascendancy"))
+                or node["id"] in forbidden
+                or excluded.intersection(path)
+                or (not flagged and unmeasurable.intersection(path))
+            ):
+                continue
+            found = [
+                addition
+                for addition in self._additions_for(
+                    node, left, taken_effects, chosen_options
+                )
+                if addition.key not in self.rejected
+            ]
+            if flagged:
+                if found:
+                    # 후보였을 패시브만 재지 않고 뺐다고 보고한다.
+                    self.unmeasurable[node["id"]] = node["name"]
+                continue
+            additions += found
         if not additions:
             return None
 
@@ -713,7 +735,7 @@ class _TreeSearch:
             self._intrinsic_refund_locks |= _intrinsic_refund_ids(
                 nodes, allow_unsupported=self.options.allow_unsupported
             )
-        locked = self.locked | self._intrinsic_refund_locks
+        locked = self.locked | self._intrinsic_refund_locks | _unmeasurable_ids(nodes)
         branches = [
             node
             for node in nodes
@@ -796,7 +818,13 @@ class _TreeSearch:
         result.warnings = evaluation["warnings"]
         result.points = self.engine.summary()["points"]
         result.skipped_unsupported = sorted(self.skipped.items())
+        result.skipped_unmeasurable = sorted(self.unmeasurable.items())
         return result
+
+
+def _unmeasurable_ids(nodes: list[dict[str, Any]]) -> set[int]:
+    """what-if로 더하거나 뺄 수 없는 패시브: 엔진은 이런 노드가 든 경우를 거절한다."""
+    return {node["id"] for node in nodes if node.get("whatIfUnsupported")}
 
 
 def _intrinsic_refund_ids(

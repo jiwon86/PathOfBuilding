@@ -53,6 +53,7 @@ def _branches(
         elif item["unsupportedLines"]:
             unmodelled.setdefault(socket["id"], []).extend(item["unsupportedLines"])
     candidates = []
+    unsupported = []
     for node in nodes:
         if node["type"] in {"ClassStart", "AscendClassStart"}:
             continue
@@ -61,16 +62,22 @@ def _branches(
             continue
         # 전직의 하위 선택지는 해제해도 포인트를 돌려주지 않는다.
         points = sum(not allocated[i].get("multipleChoiceOption", False) for i in ids)
-        if points:
-            candidates.append(
-                {
-                    "root": node["id"],
-                    "name": node["name"],
-                    "nodes": ids,
-                    "points": points,
-                    "keystones": [i for i in ids if allocated[i]["type"] == "Keystone"],
-                }
-            )
+        if not points:
+            continue
+        branch = {
+            "root": node["id"],
+            "name": node["name"],
+            "nodes": ids,
+            "points": points,
+            "keystones": [i for i in ids if allocated[i]["type"] == "Keystone"],
+        }
+        # 엔진이 what-if 측정을 거절하는 노드(PoE 2 무기 세트 III의 무료 무기 숙련,
+        # 보존 경로를 되살려야 하는 Manifold Master 등)가 낀 가지는 재지 않고 따로 보고한다.
+        refused = [i for i in ids if allocated[i].get("whatIfUnsupported")]
+        if refused:
+            unsupported.append({**branch, "what_if_unsupported": refused})
+        else:
+            candidates.append(branch)
     report = {
         "tested": len(candidates),
         "branch_limit": branch_limit,
@@ -80,6 +87,8 @@ def _branches(
         "partial": [],
         "protected_count": 0,
         "protected": [],
+        "unsupported_count": len(unsupported),
+        "unsupported": unsupported[:top_n],
     }
     if not candidates:
         return report
