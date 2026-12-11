@@ -35,13 +35,17 @@ import type {
   VariantResult,
 } from "../types";
 
-// 노드 위에 머문 뒤 툴팁을 띄우기까지의 시간: 트리를 훑고 지나갈 때 툴팁이 연달아 뜨며 깜빡이지 않게 한다
-const HOVER_DWELL_MS = 140;
-// 툴팁이 뜬 뒤 PoB 할당·해제 변화량을 서버에 묻기까지의 시간 (멈춘 뒤 합계 약 420ms, 캐시 적중 시 즉시)
+// 노드 위에 커서가 멈춘 뒤 툴팁을 띄우기까지의 시간: 트리를 훑고 지나갈 때 툴팁이 연달아 뜨며 깜빡이지 않게 한다
+const HOVER_DWELL_MS = 180;
+// 툴팁이 뜬 뒤 PoB 할당·해제 변화량을 서버에 묻기까지의 시간 (멈춘 뒤 합계 약 460ms, 캐시 적중 시 즉시)
 const NODE_DELTA_DEBOUNCE_MS = 280;
 // 휠 확대·축소 직후와 드래그를 마친 직후 호버를 쉬는 시간
-const WHEEL_HOVER_COOLDOWN_MS = 250;
-const DRAG_HOVER_COOLDOWN_MS = 180;
+const WHEEL_HOVER_COOLDOWN_MS = 320;
+const DRAG_HOVER_COOLDOWN_MS = 220;
+// 호버 대기 중 이 픽셀 이상 움직이면 이동 중으로 보고 대기 타이머를 다시 잰다
+const HOVER_SETTLE_MOVE_PX = 5;
+// 패닝·줌 종료 후 고화질(imageSmoothingQuality="high") 정지 프레임 1회 보정까지 대기 시간
+const INTERACT_SETTLE_MS = 120;
 // 계산 슬롯 포화(503 server_busy) 때 호버 미리보기를 쉬는 시간: Retry-After(기본 10초)에서 시작해
 // 연속이면 두 배씩 늘리고 60초에서 멈춘다. 한 번이라도 성공하면 처음부터 다시 센다.
 const DELTA_BUSY_BASE_SEC = 10;
@@ -52,6 +56,26 @@ const HOVER_DELTA_STORAGE_KEY = "pob_ai_tree_hover_delta_v1";
 const UNSEEN_PATH_NODE_ID = 5571;
 
 type HoverTarget = { node: TreeLayoutNode; sx: number; sy: number; isCenterCopy?: boolean };
+
+interface PrecomputedEdge {
+  a: TreeLayoutNode;
+  b: TreeLayoutNode;
+  orbitX: number | null;
+  orbitY: number | null;
+  ascendancy: string | null;
+  unseenRevealed: boolean;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+interface RenderableNode {
+  node: TreeLayoutNode;
+  baseR: number;
+  frameMult: number;
+  isSocket: boolean;
+}
 
 const isSameHoverTarget = (a: HoverTarget, b: HoverTarget) =>
   a.node.id === b.node.id && Boolean(a.isCenterCopy) === Boolean(b.isCenterCopy);
@@ -567,8 +591,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const [hovered, setHovered] = useState<HoverTarget | null>(null);
   const hoveredRef = useRef<HoverTarget | null>(null);
   hoveredRef.current = hovered;
-  // 머무름(dwell)을 기다리는 호버 대상과 그 타이머, 휠·드래그 직후 호버를 쉬는 시각(performance.now 기준)
+  // 머무름(dwell)을 기다리는 호버 대상·기준 좌표·타이머, 휠·드래그 직후 호버를 쉬는 시각(performance.now 기준)
   const pendingHoverRef = useRef<HoverTarget | null>(null);
+  const pendingHoverPosRef = useRef<{ x: number; y: number } | null>(null);
   const showTimerRef = useRef<number | null>(null);
   const suppressHoverUntilRef = useRef(0);
   // 모바일/터치에서 노드 탭 시 플로팅 호버 대신 하단 인스펙트 시트로 고정 표시
@@ -725,7 +750,73 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     startZoom: number;
   } | null>(null);
   const wasPinchRef = useRef(false);
-  const [renderTick, setRenderTick] = useState(0);
+  // React 재렌더링 없이 rAF로 캔버스만 직접 그리기 위한 크기·스케줄러 refs
+  const canvasSizeRef = useRef<{
+    canvas: HTMLCanvasElement | null;
+    width: number;
+    height: number;
+    dpr: number;
+    physW: number;
+    physH: number;
+  }>({ canvas: null, width: 0, height: 0, dpr: 1, physW: 0, physH: 0 });
+  const rafIdRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+  const isInteractingRef = useRef(false);
+  const drawCanvasRef = useRef<() => void>(() => {});
+
+  // 캔버스 실제 CSS/물리 크기가 달라졌을 때만 backing store 재할당 (패닝·줌 중 GPU 텍스처 재생성 방지)
+  const syncCanvasSize = (): { width: number; height: number; dpr: number } | null => {
+    const canvas = canvasRef.current;
+    const wrap = wrapRef.current;
+    if (!canvas || !wrap) return null;
+    const width = wrap.clientWidth;
+    const height = wrap.clientHeight;
+    if (width <= 0 || height <= 0) return null;
+    const dpr = window.devicePixelRatio || 1;
+    const physW = Math.max(1, Math.floor(width * dpr));
+    const physH = Math.max(1, Math.floor(height * dpr));
+    const cur = canvasSizeRef.current;
+    if (
+      cur.canvas !== canvas ||
+      cur.physW !== physW ||
+      cur.physH !== physH ||
+      cur.width !== width ||
+      cur.height !== height ||
+      cur.dpr !== dpr
+    ) {
+      canvas.width = physW;
+      canvas.height = physH;
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+      canvasSizeRef.current = { canvas, width, height, dpr, physW, physH };
+    }
+    return canvasSizeRef.current;
+  };
+
+  // 패닝·휠·이미지 로드 시 프레임당 최대 1회 rAF 드로우로 병합 (React 상태 갱신 없음)
+  const scheduleCanvasDraw = (interacting = false) => {
+    if (interacting) {
+      isInteractingRef.current = true;
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+      }
+      settleTimerRef.current = window.setTimeout(() => {
+        settleTimerRef.current = null;
+        isInteractingRef.current = false;
+        scheduleCanvasDraw(false);
+      }, INTERACT_SETTLE_MS);
+    }
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = window.requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      drawCanvasRef.current();
+    });
+  };
+
+  // 이미지 onLoad 콜백용 안정적 함수 참조 (동일 이미지에 리스너 중복 누적 방지)
+  const stableRedrawCallbackRef = useRef<() => void>(() => {});
+  stableRedrawCallbackRef.current = () => scheduleCanvasDraw(false);
+  const stableRedrawRef = useRef<() => void>(() => stableRedrawCallbackRef.current());
 
   const allocSet = useMemo(() => new Set(allocatedIds), [allocatedIds]);
 
@@ -1093,6 +1184,111 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return hits;
   }, [layout, search, isKo, translateNode, lockedNodeIds]);
 
+  // 레이아웃·히든 노드 집합별 사전 인덱싱: 프레임마다 5,400+ 노드를 전수 순회·Map 조회하지 않는다
+  const effectNodes = useMemo(() => {
+    if (!layout) return [] as TreeLayoutNode[];
+    const list: TreeLayoutNode[] = [];
+    for (const n of layout.nodes) {
+      if (!n.activeEffectImage) continue;
+      if (lockedNodeIds.has(n.id)) continue;
+      if (layout.game !== "poe2" && n.type !== "Mastery") continue;
+      list.push(n);
+    }
+    return list;
+  }, [layout, lockedNodeIds]);
+
+  const buildPrecomputedEdges = (
+    nodesList: TreeLayoutNode[],
+    lookup: Map<number, TreeLayoutNode>,
+    dx = 0,
+    dy = 0,
+  ): PrecomputedEdge[] => {
+    const edges: PrecomputedEdge[] = [];
+    for (const n of nodesList) {
+      if (n.type === "ClassStart" || n.type === "Mastery" || n.type === "OnlyImage") continue;
+      if (lockedNodeIds.has(n.id)) continue;
+      for (const targetId of n.linked) {
+        if (targetId <= n.id) continue;
+        if (lockedNodeIds.has(targetId)) continue;
+        const other = lookup.get(targetId);
+        if (!other) continue;
+        if (other.type === "ClassStart" || other.type === "Mastery" || other.type === "OnlyImage") {
+          continue;
+        }
+        // 일반 트리 ↔ 어센던시, 또는 서로 다른 어센던시 간의 내부 그래프 연결선은 표시하지 않음
+        if ((n.ascendancy ?? null) !== (other.ascendancy ?? null)) continue;
+        const orbit = n.arcs?.[targetId];
+        edges.push({
+          a: n,
+          b: other,
+          orbitX: orbit ? orbit.orbitX + dx : null,
+          orbitY: orbit ? orbit.orbitY + dy : null,
+          ascendancy: n.ascendancy ?? null,
+          unseenRevealed: revealedByUnseenPath(n) || revealedByUnseenPath(other),
+          minX: Math.min(n.x, other.x),
+          maxX: Math.max(n.x, other.x),
+          minY: Math.min(n.y, other.y),
+          maxY: Math.max(n.y, other.y),
+        });
+      }
+    }
+    return edges;
+  };
+
+  const mainEdges = useMemo(
+    () => (layout ? buildPrecomputedEdges(layout.nodes, nodeMap) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [layout, nodeMap, lockedNodeIds],
+  );
+
+  const centerAscEdges = useMemo(
+    () =>
+      centerAscProjection
+        ? buildPrecomputedEdges(
+            centerAscProjection.nodes,
+            centerAscProjection.byId,
+            centerAscProjection.dx,
+            centerAscProjection.dy,
+          )
+        : [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [centerAscProjection, lockedNodeIds],
+  );
+
+  const hasClassStartFrame = Boolean(atlas?.manifest?.frames.ClassStart);
+  const buildRenderableNodes = (nodesList: TreeLayoutNode[], game: GameId): RenderableNode[] => {
+    const out: RenderableNode[] = [];
+    for (const n of nodesList) {
+      if (n.type === "OnlyImage") continue;
+      if (game === "poe2" && n.type === "Mastery") continue;
+      if (lockedNodeIds.has(n.id)) continue;
+      if (game === "poe2" && n.type === "ClassStart" && !hasClassStartFrame) continue;
+      const { baseR, frameMult } = getNodeRadiusMetrics(n, game);
+      out.push({
+        node: n,
+        baseR,
+        frameMult,
+        isSocket: n.type === "Socket" || Boolean(n.containsJewelSocket),
+      });
+    }
+    return out;
+  };
+
+  const renderableMainNodes = useMemo(
+    () => (layout ? buildRenderableNodes(layout.nodes, layout.game) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [layout, lockedNodeIds, hasClassStartFrame],
+  );
+
+  const renderableCenterNodes = useMemo(
+    () =>
+      layout && centerAscProjection
+        ? buildRenderableNodes(centerAscProjection.nodes, layout.game)
+        : [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [layout, centerAscProjection, lockedNodeIds, hasClassStartFrame],
+  );
+
   // 트리 버전 변경 시 스프라이트 매니페스트 및 시트 이미지 비동기 프리로드
   useEffect(() => {
     const game = layout?.game;
@@ -1103,7 +1299,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     let alive = true;
     const bump = () => {
-      if (alive) setRenderTick((tick) => tick + 1);
+      if (alive) scheduleCanvasDraw(false);
     };
     const showAtlas = (loaded: LoadedAtlas | null) => {
       if (!alive) return;
@@ -1119,6 +1315,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       alive = false;
       window.removeEventListener("focus", refresh);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout?.game, layout?.treeVersion]);
 
   const fitNodes = (subset: TreeLayoutNode[]) => {
@@ -1136,14 +1333,16 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     const w = Math.max(1, maxX - minX);
     const h = Math.max(1, maxY - minY);
-    const rect = wrap.getBoundingClientRect();
-    const zoom = Math.min((rect.width * 0.82) / w, (rect.height * 0.82) / h, 0.28);
+    const viewW = wrap.clientWidth || wrap.getBoundingClientRect().width;
+    const viewH = wrap.clientHeight || wrap.getBoundingClientRect().height;
+    const zoom = Math.min((viewW * 0.82) / w, (viewH * 0.82) / h, 0.28);
     camRef.current = {
       x: (minX + maxX) / 2,
       y: (minY + maxY) / 2,
       zoom: Math.max(0.025, zoom),
     };
-    setRenderTick((t) => t + 1);
+    if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+    scheduleCanvasDraw(false);
   };
 
   // 레이아웃 최초 로드 시 할당된 노드(또는 시작점/중앙 주변)로 자동 맞춤
@@ -1191,20 +1390,30 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (targets.length === 1) {
       // 단일 추천 노드는 주변 연결 경로가 함께 보이도록 적정 줌(0.18)으로 중앙 정렬
       camRef.current = { x: targets[0].x, y: targets[0].y, zoom: 0.18 };
-      setRenderTick((t) => t + 1);
+      if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+      scheduleCanvasDraw(false);
     } else {
       fitNodes(targets);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sinHighlight?.seq, layout?.game, layout?.treeVersion]);
 
-  // 캔버스 리사이즈 감지
+  // 캔버스 리사이즈·DPR 변경 시에만 backing store 크기 재동기화
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
-    const obs = new ResizeObserver(() => setRenderTick((t) => t + 1));
+    const onResize = () => {
+      syncCanvasSize();
+      scheduleCanvasDraw(false);
+    };
+    const obs = new ResizeObserver(onResize);
     obs.observe(wrap);
-    return () => obs.disconnect();
+    window.addEventListener("resize", onResize);
+    return () => {
+      obs.disconnect();
+      window.removeEventListener("resize", onResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // React 18 passive wheel 경고 방지를 위해 네이티브 non-passive wheel 리스너 등록
@@ -1216,44 +1425,47 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       // 확대·축소하는 동안 커서 아래를 지나가는 노드마다 툴팁이 뜨지 않게 호버를 닫고 잠시 쉰다
       cancelPendingHover();
       suppressHoverUntilRef.current = performance.now() + WHEEL_HOVER_COOLDOWN_MS;
-      if (!mobilePinnedRef.current && !tooltipHoverRef.current) setHovered(null);
+      if (!mobilePinnedRef.current && !tooltipHoverRef.current && hoveredRef.current) {
+        setHovered(null);
+      }
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
       camRef.current.zoom = Math.min(0.45, Math.max(0.018, camRef.current.zoom * factor));
-      setRenderTick((t) => t + 1);
+      scheduleCanvasDraw(true);
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layout]);
 
-  // 메인 캔버스 드로우 루프
-  useEffect(() => {
+  // 메인 캔버스 명령형 드로우 함수 (드래그·휠·핀치 시 React 재렌더링 없이 rAF에서 직접 호출)
+  const drawCanvas = () => {
     const canvas = canvasRef.current;
-    const wrap = wrapRef.current;
-    if (!canvas || !wrap || !layout) return;
+    if (!canvas || !layout) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const rect = wrap.getBoundingClientRect();
-    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
-    canvas.style.width = `${rect.width}px`;
-    canvas.style.height = `${rect.height}px`;
+    let size = canvasSizeRef.current;
+    if (size.canvas !== canvas || size.width <= 0 || size.height <= 0) {
+      const synced = syncCanvasSize();
+      if (!synced) return;
+      size = canvasSizeRef.current;
+    }
+    const { width: viewW, height: viewH, dpr } = size;
 
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: false }) ?? canvas.getContext("2d");
     if (!ctx) return;
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, rect.width, rect.height);
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
+    // 패닝·줌 중에는 고속 바이리니어("low")로 60fps를 유지하고 정지 120ms 뒤 고화질("high")로 1회 보정
+    ctx.imageSmoothingQuality = isInteractingRef.current ? "low" : "high";
 
     const cam = camRef.current;
-    const cx = rect.width / 2;
-    const cy = rect.height / 2;
+    const cx = viewW / 2;
+    const cy = viewH / 2;
     const toScreenX = (wx: number) => cx + (wx - cam.x) * cam.zoom;
     const toScreenY = (wy: number) => cy + (wy - cam.y) * cam.zoom;
     const manifest = atlas?.manifest ?? null;
     const images = atlas?.images ?? {};
-    const triggerRedraw = () => setRenderTick((tick) => tick + 1);
+    const triggerRedraw = stableRedrawRef.current;
     const triggerStaleReload = () => {
       if (!atlas || atlas.retriedStale) return;
       atlas.retriedStale = true;
@@ -1261,16 +1473,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       void getOrLoadAtlas(atlas.game, atlas.treeVersion, triggerRedraw, true).then((fresh) => {
         if (fresh) {
           setAtlas(fresh);
-          setRenderTick((tick) => tick + 1);
+          scheduleCanvasDraw(false);
         }
       });
     };
 
-    // 0.0) 네이티브 트리 바탕 배경 (PoE1: Background2/1 타일 텍스처, PoE2: 원본 #080c11 옵시디언)
-    if (layout.game === "poe2") {
-      ctx.fillStyle = "#080c11";
-      ctx.fillRect(0, 0, rect.width, rect.height);
-    } else if (atlas && manifest?.backgrounds) {
+    // 0.0) 네이티브 트리 바탕 배경 (PoE2: #080c11 옵시디언 / PoE1: Background2·1 타일 텍스처)
+    ctx.fillStyle = "#080c11";
+    ctx.fillRect(0, 0, viewW, viewH);
+    if (layout.game !== "poe2" && atlas && manifest?.backgrounds) {
       const tileRect = manifest.backgrounds.Background2 ?? manifest.backgrounds.Background1;
       if (tileRect && tileRect.w > 0 && tileRect.h > 0) {
         const tileImg = ensureSheetImage(atlas, tileRect.sheet, triggerRedraw, triggerStaleReload);
@@ -1321,9 +1532,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const sy = toScreenY(classBg.y);
         if (
           sx + dw / 2 >= -120 &&
-          sx - dw / 2 <= rect.width + 120 &&
+          sx - dw / 2 <= viewW + 120 &&
           sy + dh / 2 >= -120 &&
-          sy - dh / 2 <= rect.height + 120
+          sy - dh / 2 <= viewH + 120
         ) {
           const img = ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
           if (img && img.complete && img.naturalWidth > 0) {
@@ -1342,9 +1553,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const maxDim = Math.max(cp.width, cp.height, cp.bgWidth ?? 0, cp.activeWidth ?? 0) * cam.zoom;
         if (
           sx + maxDim / 2 >= -120 &&
-          sx - maxDim / 2 <= rect.width + 120 &&
+          sx - maxDim / 2 <= viewW + 120 &&
           sy + maxDim / 2 >= -120 &&
-          sy - maxDim / 2 <= rect.height + 120
+          sy - maxDim / 2 <= viewH + 120
         ) {
           // 1) 중앙 직업/어센던시 초상화
           const centerAssetKey =
@@ -1421,7 +1632,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
 
     // 0.3) 어센던시(전직 · 블러드라인) 배경 초상화 렌더링
+    // ctx.filter("brightness(0.5)")는 매 프레임 오프스크린 필터 버퍼를 유발하므로 globalAlpha로 대체
     if (atlas && manifest?.ascendancies && layout.ascendancies?.length) {
+      const dimAlpha = layout.game === "poe2" ? 0.45 : 0.5;
       for (const bg of layout.ascendancies) {
         // PoE2 대체 전직(예: Abyssal Lich ↔ Lich) 표시 규칙 준수
         if (bg.replaceBy && bg.replaceBy === selectedAscendancy) continue;
@@ -1441,9 +1654,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const sy = toScreenY(bg.y);
         if (
           sx + dw / 2 < -120 ||
-          sx - dw / 2 > rect.width + 120 ||
+          sx - dw / 2 > viewW + 120 ||
           sy + dh / 2 < -120 ||
-          sy - dh / 2 > rect.height + 120
+          sy - dh / 2 > viewH + 120
         ) {
           continue;
         }
@@ -1458,16 +1671,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           (Boolean(selectedAscendancy) && bg.name === selectedAscendancy) ||
           (Boolean(secondaryAscendancy) && bg.name === secondaryAscendancy);
 
-        ctx.save();
-        if (layout.game === "poe2") {
-          ctx.globalAlpha = 1;
-          ctx.filter = isSelected ? "none" : "brightness(0.5)";
-        } else {
-          ctx.globalAlpha = isSelected ? 1 : 0.5;
-        }
+        ctx.globalAlpha = isSelected ? 1 : dimAlpha;
         ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, sx - dw / 2, sy - dh / 2, dw, dh);
-        ctx.restore();
       }
+      ctx.globalAlpha = 1;
     }
 
     // 0.4) 패시브 클러스터 원형 그룹 배경 문양 (PoE1 PSGroupBackground1~3 / 클러스터 Alt / PoE2 group.background)
@@ -1484,9 +1691,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const halfH = grp.isHalf ? dh : dh / 2;
         if (
           sx + dw / 2 < -60 ||
-          sx - dw / 2 > rect.width + 60 ||
+          sx - dw / 2 > viewW + 60 ||
           sy + halfH < -60 ||
-          sy - halfH > rect.height + 60
+          sy - halfH > viewH + 60
         ) {
           continue;
         }
@@ -1508,43 +1715,40 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
 
     // 0.5) 클러스터·주요 노드·숙련 배경 문양(activeEffectImage) — 네이티브 Layer 15(연결선·노드 뒤)
-    if (manifest) {
+    if (manifest && effectNodes.length > 0) {
       if (layout.game === "poe2") {
-        // PoE2: OnlyImage(항상 alpha 0.15) + 주요/핵심 노드 activeEffectImage(미할당 0.15 / 할당 시 1.0 점등)
+        // PoE2: OnlyImage(항상 alpha 0.15) + 주요/핵심 노드 activeEffectImage(미할당 0.15 / 할당 시 0.95 점등)
         const effectDiameter = 760 * cam.zoom;
         if (effectDiameter >= 14) {
           const half = effectDiameter / 2;
-          for (const n of layout.nodes) {
-            if (!n.activeEffectImage) continue;
-            if (lockedNodeIds.has(n.id)) continue;
+          for (const n of effectNodes) {
             const sx = toScreenX(n.x);
             const sy = toScreenY(n.y);
             if (
               sx + half < -40 ||
-              sx - half > rect.width + 40 ||
+              sx - half > viewW + 40 ||
               sy + half < -40 ||
-              sy - half > rect.height + 40
+              sy - half > viewH + 40
             ) {
               continue;
             }
-            const entry = manifest.icons[n.activeEffectImage];
+            const entry = manifest.icons[n.activeEffectImage!];
             const bgRect = entry ? entry.active || entry.inactive || null : null;
             if (!bgRect) continue;
             const isAllocEff =
               n.type !== "OnlyImage" && (allocSet.has(n.id) || addedSet.has(n.id));
-            ctx.save();
             ctx.globalAlpha = isAllocEff ? 0.95 : 0.15;
             drawSpriteCentered(ctx, images, bgRect, sx, sy, effectDiameter);
-            ctx.restore();
           }
+          ctx.globalAlpha = 1;
         }
       } else {
         // PoE1: 할당된 숙련(Mastery) 노드의 masteryActiveEffect 문양 점등
-        for (const n of layout.nodes) {
-          if (n.type !== "Mastery" || !n.activeEffectImage) continue;
+        ctx.globalAlpha = 0.85;
+        for (const n of effectNodes) {
           const isAllocEff = allocSet.has(n.id) || addedSet.has(n.id);
           if (!isAllocEff) continue;
-          const entry = manifest.icons[n.activeEffectImage];
+          const entry = manifest.icons[n.activeEffectImage!];
           const bgRect = entry ? entry.active || entry.inactive || null : null;
           if (!bgRect || bgRect.w <= 0) continue;
           const diameter = bgRect.w * 2.66 * cam.zoom;
@@ -1554,174 +1758,216 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           const half = diameter / 2;
           if (
             sx + half < -40 ||
-            sx - half > rect.width + 40 ||
+            sx - half > viewW + 40 ||
             sy + half < -40 ||
-            sy - half > rect.height + 40
+            sy - half > viewH + 40
           ) {
             continue;
           }
-          ctx.save();
-          ctx.globalAlpha = 0.85;
           drawSpriteCentered(ctx, images, bgRect, sx, sy, diameter);
-          ctx.restore();
         }
+        ctx.globalAlpha = 1;
       }
     }
 
-    // 1) 간선(연결선) 그리기 — 메인/외곽 트리 + PoE2 중앙 투영 어센던시 트리 공용 패스
-    const drawConnectorPass = (
-      nodesList: TreeLayoutNode[],
-      lookup: Map<number, TreeLayoutNode>,
-      dx = 0,
-      dy = 0,
-    ) => {
-      for (const n of nodesList) {
-        if (n.type === "ClassStart" || n.type === "Mastery" || n.type === "OnlyImage") {
+    // 1) 간선(연결선) 배치 드로우 — 수천 개 미할당/할당 선을 스타일별 단일 Path로 묶어 stroke 호출 최소화
+    const edgePadWorld = Math.max(450, 220 / cam.zoom);
+    const edgeMinX = cam.x - cx / cam.zoom - edgePadWorld;
+    const edgeMaxX = cam.x + cx / cam.zoom + edgePadWorld;
+    const edgeMinY = cam.y - cy / cam.zoom - edgePadWorld;
+    const edgeMaxY = cam.y + cy / cam.zoom + edgePadWorld;
+
+    const appendEdgeGeometry = (e: PrecomputedEdge) => {
+      const sx1 = toScreenX(e.a.x);
+      const sy1 = toScreenY(e.a.y);
+      const sx2 = toScreenX(e.b.x);
+      const sy2 = toScreenY(e.b.y);
+      if (e.orbitX !== null && e.orbitY !== null) {
+        const ox = toScreenX(e.orbitX);
+        const oy = toScreenY(e.orbitY);
+        const rad = Math.hypot(sx1 - ox, sy1 - oy);
+        const from = Math.atan2(sy1 - oy, sx1 - ox);
+        const to = Math.atan2(sy2 - oy, sx2 - ox);
+        // 배치 패스에서 이전 간선 끝점과 직선으로 이어지지 않도록 호 시작점으로 명시 이동
+        ctx.moveTo(ox + rad * Math.cos(from), oy + rad * Math.sin(from));
+        ctx.arc(ox, oy, rad, from, to, Math.sin(to - from) < 0);
+      } else {
+        ctx.moveTo(sx1, sy1);
+        ctx.lineTo(sx2, sy2);
+      }
+    };
+
+    const strokeEdgeBucket = (bucket: PrecomputedEdge[], color: string, lineWidth: number) => {
+      if (bucket.length === 0) return;
+      ctx.beginPath();
+      for (let i = 0; i < bucket.length; i++) {
+        appendEdgeGeometry(bucket[i]);
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      ctx.stroke();
+    };
+
+    const drawConnectorPass = (edges: PrecomputedEdge[]) => {
+      const bucketInactiveAsc: PrecomputedEdge[] = [];
+      const bucketNormal: PrecomputedEdge[] = [];
+      const bucketAsc: PrecomputedEdge[] = [];
+      const bucketUnseen: PrecomputedEdge[] = [];
+      const bucketGoldAlloc: PrecomputedEdge[] = [];
+      const specialEdges: PrecomputedEdge[] = [];
+      const hasHoverPreview = hoverPreviewSet.size > 1;
+      const hoverAction = hoveredDelta?.action;
+
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (e.maxX < edgeMinX || e.minX > edgeMaxX || e.maxY < edgeMinY || e.minY > edgeMaxY) {
           continue;
         }
-        // 아직 열리지 않은 히든 노드에 닿는 연결선은 그리지 않는다 (PoB2와 동일)
-        if (lockedNodeIds.has(n.id)) continue;
-        const sx1 = toScreenX(n.x);
-        const sy1 = toScreenY(n.y);
-        if (sx1 < -200 || sx1 > rect.width + 200 || sy1 < -200 || sy1 > rect.height + 200) {
+        const aId = e.a.id;
+        const bId = e.b.id;
+        const nAlloc = allocSet.has(aId);
+        const oAlloc = allocSet.has(bId);
+        const isCurrentEdge = nAlloc && oAlloc;
+
+        if (isCurrentEdge) {
+          const m1 = getNodeWeaponSet(aId);
+          const m2 = getNodeWeaponSet(bId);
+          const isOverlayRefundEdge = refundedSet.has(aId) || refundedSet.has(bId);
+          const isHoverDealloc =
+            hoverAction === "deallocate" &&
+            hasHoverPreview &&
+            (hoverPreviewSet.has(aId) || hoverPreviewSet.has(bId));
+          if (m1 !== 0 && m2 !== 0 && m1 !== m2) {
+            if (isOverlayRefundEdge || isHoverDealloc) {
+              specialEdges.push(e);
+            } else {
+              bucketNormal.push(e);
+            }
+          } else if (m1 === 0 && m2 === 0 && !isOverlayRefundEdge && !isHoverDealloc) {
+            bucketGoldAlloc.push(e);
+          } else {
+            specialEdges.push(e);
+          }
           continue;
         }
-        for (const targetId of n.linked) {
-          if (targetId <= n.id) continue;
-          if (lockedNodeIds.has(targetId)) continue;
-          const other = lookup.get(targetId);
-          if (!other) continue;
+
+        const nAdded = addedSet.has(aId);
+        const oAdded = addedSet.has(bId);
+        const isOverlayAddEdge =
+          (nAdded && (oAlloc || oAdded)) || (oAdded && (nAlloc || nAdded));
+        const isHoverAlloc =
+          hoverAction === "allocate" &&
+          hasHoverPreview &&
+          ((hoverPreviewSet.has(aId) && (oAlloc || hoverPreviewSet.has(bId))) ||
+            (hoverPreviewSet.has(bId) && (nAlloc || hoverPreviewSet.has(aId))));
+        if (isHoverAlloc || isOverlayAddEdge) {
+          specialEdges.push(e);
+          continue;
+        }
+
+        if (unseenPathPreview && e.unseenRevealed) {
+          bucketUnseen.push(e);
+        } else if (
+          e.ascendancy &&
+          e.ascendancy !== selectedAscendancy &&
+          e.ascendancy !== secondaryAscendancy
+        ) {
+          bucketInactiveAsc.push(e);
+        } else if (e.ascendancy) {
+          bucketAsc.push(e);
+        } else {
+          bucketNormal.push(e);
+        }
+      }
+
+      strokeEdgeBucket(bucketInactiveAsc, "rgba(110, 128, 165, 0.16)", Math.max(0.8, cam.zoom * 11));
+      strokeEdgeBucket(bucketNormal, "rgba(110, 128, 165, 0.28)", Math.max(0.9, cam.zoom * 12));
+      strokeEdgeBucket(bucketAsc, "rgba(175, 162, 134, 0.42)", Math.max(0.9, cam.zoom * 14));
+      strokeEdgeBucket(bucketUnseen, "rgba(134, 239, 172, 0.5)", Math.max(1.1, cam.zoom * 14));
+      strokeEdgeBucket(bucketGoldAlloc, "#e5b869", Math.max(1.8, cam.zoom * 26));
+
+      for (let i = 0; i < specialEdges.length; i++) {
+        const e = specialEdges[i];
+        const aId = e.a.id;
+        const bId = e.b.id;
+        const nAlloc = allocSet.has(aId);
+        const oAlloc = allocSet.has(bId);
+        const nAdded = addedSet.has(aId);
+        const oAdded = addedSet.has(bId);
+        const isCurrentEdge = nAlloc && oAlloc;
+        const isOverlayAddEdge =
+          (nAdded && (oAlloc || oAdded)) || (oAdded && (nAlloc || nAdded));
+        const isOverlayRefundEdge = isCurrentEdge && (refundedSet.has(aId) || refundedSet.has(bId));
+
+        ctx.beginPath();
+        appendEdgeGeometry(e);
+
+        if (isCurrentEdge) {
+          const m1 = getNodeWeaponSet(aId);
+          const m2 = getNodeWeaponSet(bId);
+          if (m1 !== 0 && m2 !== 0 && m1 !== m2) {
+            ctx.strokeStyle = "rgba(110, 128, 165, 0.28)";
+            ctx.lineWidth = Math.max(0.9, cam.zoom * 12);
+          } else {
+            const edgeMode = m1 || m2;
+            ctx.strokeStyle =
+              edgeMode === 1 ? "#ef4444" : edgeMode === 2 ? "#22c55e" : "#e5b869";
+            ctx.lineWidth = Math.max(1.8, cam.zoom * 26);
+          }
+          ctx.stroke();
+
+          if (isOverlayRefundEdge) {
+            ctx.save();
+            ctx.strokeStyle = "#fb7185";
+            ctx.lineWidth = Math.max(1.8, cam.zoom * 20);
+            ctx.setLineDash([6, 5]);
+            ctx.stroke();
+            ctx.restore();
+          }
           if (
-            other.type === "ClassStart" ||
-            other.type === "Mastery" ||
-            other.type === "OnlyImage"
+            hoverAction === "deallocate" &&
+            hasHoverPreview &&
+            (hoverPreviewSet.has(aId) || hoverPreviewSet.has(bId))
           ) {
-            continue;
-          }
-          // 일반 트리 ↔ 어센던시, 또는 서로 다른 어센던시 간의 내부 그래프 연결선은 표시하지 않음
-          if ((n.ascendancy ?? null) !== (other.ascendancy ?? null)) {
-            continue;
-          }
-          const sx2 = toScreenX(other.x);
-          const sy2 = toScreenY(other.y);
-
-          ctx.beginPath();
-          const orbit = n.arcs?.[targetId];
-          if (orbit) {
-            const ox = toScreenX(orbit.orbitX + dx);
-            const oy = toScreenY(orbit.orbitY + dy);
-            const from = Math.atan2(sy1 - oy, sx1 - ox);
-            const to = Math.atan2(sy2 - oy, sx2 - ox);
-            ctx.arc(ox, oy, Math.hypot(sx1 - ox, sy1 - oy), from, to, Math.sin(to - from) < 0);
-          } else {
-            ctx.moveTo(sx1, sy1);
-            ctx.lineTo(sx2, sy2);
-          }
-
-          const nAlloc = allocSet.has(n.id);
-          const oAlloc = allocSet.has(other.id);
-          const nAdded = addedSet.has(n.id);
-          const oAdded = addedSet.has(other.id);
-          const isCurrentEdge = nAlloc && oAlloc;
-          // 추천 추가 노드와 기존/추천 노드 간 연결선 (현재 트리는 유지하고 시안색으로 겹쳐 표시)
-          const isOverlayAddEdge =
-            (nAdded && (oAlloc || oAdded)) || (oAdded && (nAlloc || nAdded));
-          // 현재 할당 간선 중 회수 제안 노드에 연결된 간선 (금색 유지 위 장미색 점선 오버레이)
-          const isOverlayRefundEdge =
-            isCurrentEdge && (refundedSet.has(n.id) || refundedSet.has(other.id));
-          const isInactiveAsc =
-            Boolean(n.ascendancy) &&
-            n.ascendancy !== selectedAscendancy &&
-            n.ascendancy !== secondaryAscendancy;
-
-          if (isCurrentEdge) {
-            // 1) 현재 할당된 연결선은 항상 원래 색상(금색 또는 PoE2 무기 세트 I/II) 그대로 유지
-            const m1 = getNodeWeaponSet(n.id);
-            const m2 = getNodeWeaponSet(other.id);
-            if (m1 !== 0 && m2 !== 0 && m1 !== m2) {
-              ctx.strokeStyle = "rgba(110, 128, 165, 0.28)";
-              ctx.lineWidth = Math.max(0.9, cam.zoom * 12);
-            } else {
-              const edgeMode = m1 || m2;
-              ctx.strokeStyle =
-                edgeMode === 1 ? "#ef4444" : edgeMode === 2 ? "#22c55e" : "#e5b869";
-              ctx.lineWidth = Math.max(1.8, cam.zoom * 26);
-            }
-            ctx.stroke();
-
-            // 2) 회수 제안 간선은 현재 금색 선을 지우지 않고 위에 장미색 점선을 겹쳐 표시
-            if (isOverlayRefundEdge) {
-              ctx.save();
-              ctx.strokeStyle = "#fb7185";
-              ctx.lineWidth = Math.max(1.8, cam.zoom * 20);
-              ctx.setLineDash([6, 5]);
-              ctx.stroke();
-              ctx.restore();
-            }
-            // 3) 호버 시 연쇄 해제되는 의존 간선 주황 점선 미리보기
-            if (
-              hoveredDelta?.action === "deallocate" &&
-              hoverPreviewSet.size > 1 &&
-              (hoverPreviewSet.has(n.id) || hoverPreviewSet.has(other.id))
-            ) {
-              ctx.save();
-              ctx.strokeStyle = "#fb923c";
-              ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
-              ctx.setLineDash([5, 4]);
-              ctx.stroke();
-              ctx.restore();
-            }
-          } else if (
-            hoveredDelta?.action === "allocate" &&
-            hoverPreviewSet.size > 1 &&
-            ((hoverPreviewSet.has(n.id) && (oAlloc || hoverPreviewSet.has(other.id))) ||
-              (hoverPreviewSet.has(other.id) && (nAlloc || hoverPreviewSet.has(n.id))))
-          ) {
-            // 호버 시 최단 할당 경로 미리보기 연결선(따뜻한 연금색 점선)
             ctx.save();
-            ctx.strokeStyle = "#fde68a";
+            ctx.strokeStyle = "#fb923c";
             ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
-            ctx.setLineDash([6, 4]);
+            ctx.setLineDash([5, 4]);
             ctx.stroke();
             ctx.restore();
-          } else if (isOverlayAddEdge) {
-            // 추천 추가 연결선: 기존 금색·무기세트(빨강/초록)와 확실히 구분되는 선명한 시안(#22d3ee) 오버레이
-            ctx.save();
-            ctx.strokeStyle = "rgba(34, 211, 238, 0.34)";
-            ctx.lineWidth = Math.max(4.2, cam.zoom * 42);
-            ctx.stroke();
-
-            ctx.strokeStyle = "#22d3ee";
-            ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
-            if (cam.zoom >= 0.08) {
-              ctx.setLineDash([8, 4]);
-            }
-            ctx.stroke();
-            ctx.restore();
-          } else {
-            if (unseenPathPreview && (revealedByUnseenPath(n) || revealedByUnseenPath(other))) {
-              // The Unseen Path 호버 미리보기로 드러난 Oracle 히든 노드의 연결선 (옅은 녹색)
-              ctx.strokeStyle = "rgba(134, 239, 172, 0.5)";
-              ctx.lineWidth = Math.max(1.1, cam.zoom * 14);
-            } else if (isInactiveAsc) {
-              ctx.strokeStyle = "rgba(110, 128, 165, 0.16)";
-              ctx.lineWidth = Math.max(0.8, cam.zoom * 11);
-            } else {
-              ctx.strokeStyle = n.ascendancy
-                ? "rgba(175, 162, 134, 0.42)"
-                : "rgba(110, 128, 165, 0.28)";
-              ctx.lineWidth = Math.max(0.9, cam.zoom * (n.ascendancy ? 14 : 12));
-            }
-            ctx.stroke();
           }
+        } else if (
+          hoverAction === "allocate" &&
+          hasHoverPreview &&
+          ((hoverPreviewSet.has(aId) && (oAlloc || hoverPreviewSet.has(bId))) ||
+            (hoverPreviewSet.has(bId) && (nAlloc || hoverPreviewSet.has(aId))))
+        ) {
+          ctx.save();
+          ctx.strokeStyle = "#fde68a";
+          ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
+          ctx.setLineDash([6, 4]);
+          ctx.stroke();
+          ctx.restore();
+        } else if (isOverlayAddEdge) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(34, 211, 238, 0.34)";
+          ctx.lineWidth = Math.max(4.2, cam.zoom * 42);
+          ctx.stroke();
+
+          ctx.strokeStyle = "#22d3ee";
+          ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
+          if (cam.zoom >= 0.08) {
+            ctx.setLineDash([8, 4]);
+          }
+          ctx.stroke();
+          ctx.restore();
         }
       }
     };
 
-    drawConnectorPass(layout.nodes, nodeMap);
-    if (centerAscProjection) {
-      const { nodes, byId, dx, dy } = centerAscProjection;
-      drawConnectorPass(nodes, byId, dx, dy);
+    drawConnectorPass(mainEdges);
+    if (centerAscEdges.length > 0) {
+      drawConnectorPass(centerAscEdges);
     }
 
     // 1.5) 활성 주얼 반경 링 렌더링 (다중 중심 jewelRadii 지원 · 호버 중인 주얼은 진하게 표시)
@@ -1734,17 +1980,17 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         if (!jr || !jr.active || !(jr.outer > 0)) continue;
         const center = nodeMap.get(jr.nodeId);
         if (!center) continue;
-        const cx = toScreenX(center.x);
-        const cy = toScreenY(center.y);
+        const jcx = toScreenX(center.x);
+        const jcy = toScreenY(center.y);
         const outerPx = jr.outer * cam.zoom;
         const innerPx = jr.inner > 0 ? jr.inner * cam.zoom : 0;
         if (outerPx < 4) continue;
 
         ctx.save();
         ctx.beginPath();
-        ctx.arc(cx, cy, outerPx, 0, Math.PI * 2);
+        ctx.arc(jcx, jcy, outerPx, 0, Math.PI * 2);
         if (innerPx > 0) {
-          ctx.arc(cx, cy, innerPx, 0, Math.PI * 2, true);
+          ctx.arc(jcx, jcy, innerPx, 0, Math.PI * 2, true);
         }
         ctx.fillStyle = isHoveredRadius
           ? "rgba(56, 189, 248, 0.14)"
@@ -1752,7 +1998,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         ctx.fill(innerPx > 0 ? "evenodd" : "nonzero");
 
         ctx.beginPath();
-        ctx.arc(cx, cy, outerPx, 0, Math.PI * 2);
+        ctx.arc(jcx, jcy, outerPx, 0, Math.PI * 2);
         ctx.strokeStyle = isHoveredRadius
           ? "rgba(125, 211, 252, 0.85)"
           : "rgba(56, 189, 248, 0.34)";
@@ -1762,7 +2008,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
         if (innerPx > 0) {
           ctx.beginPath();
-          ctx.arc(cx, cy, innerPx, 0, Math.PI * 2);
+          ctx.arc(jcx, jcy, innerPx, 0, Math.PI * 2);
           ctx.stroke();
         }
         ctx.restore();
@@ -1770,25 +2016,28 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
 
     // 2) 노드 아이콘 + 프레임 그리기 — 메인/외곽 트리 + PoE2 중앙 투영 어센던시 트리 공용 패스
-    const drawNodePass = (nodesList: TreeLayoutNode[], isCenterPass: boolean) => {
-      for (const n of nodesList) {
-        // PoE2 OnlyImage는 배경 워터마크 전용이므로 노드 원형·테두리·하이라이트를 절대 그리지 않음
-        if (n.type === "OnlyImage") continue;
-        if (layout.game === "poe2" && n.type === "Mastery") continue;
-        // 아직 열리지 않은 조건부 히든 노드는 그리지 않는다 (PoB2 checkUnlockConstraints)
-        if (lockedNodeIds.has(n.id)) continue;
-        // The release tree marks the class start with a portrait and has no node frame there.
-        if (layout.game === "poe2" && n.type === "ClassStart" && !manifest?.frames.ClassStart) continue;
+    const nodePadWorld = 96 / cam.zoom;
+    const nodeMinX = cam.x - cx / cam.zoom - nodePadWorld;
+    const nodeMaxX = cam.x + cx / cam.zoom + nodePadWorld;
+    const nodeMinY = cam.y - cy / cam.zoom - nodePadWorld;
+    const nodeMaxY = cam.y + cy / cam.zoom + nodePadWorld;
+    const isPoe2 = layout.game === "poe2";
+
+    const drawNodePass = (items: RenderableNode[], isCenterPass: boolean) => {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const n = item.node;
+        if (n.x < nodeMinX || n.x > nodeMaxX || n.y < nodeMinY || n.y > nodeMaxY) continue;
 
         const sx = toScreenX(n.x);
         const sy = toScreenY(n.y);
-        if (sx < -96 || sx > rect.width + 96 || sy < -96 || sy > rect.height + 96) continue;
+        const { baseR, frameMult } = item;
+        const r = Math.max(2.6, baseR * cam.zoom);
 
         const isAlloc = allocSet.has(n.id);
         const isGranted = grantedNodeSources.has(n.id);
         const isAllocatableByJewel = !isAlloc && hoveredAllocatableSet.has(n.id);
-        const socketSlot =
-          n.type === "Socket" || n.containsJewelSocket ? jewelSlotByNodeId.get(n.id) : undefined;
+        const socketSlot = item.isSocket ? jewelSlotByNodeId.get(n.id) : undefined;
         const equippedJewel = socketSlot?.item ?? null;
         const isAdded = addedSet.has(n.id);
         const isRefunded = refundedSet.has(n.id);
@@ -1800,10 +2049,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const sinRank = sinRankMap.get(n.id);
         const isHov =
           hovered?.node.id === n.id && Boolean(hovered.isCenterCopy) === isCenterPass;
-
-        // 노드 유형·어센던시별 원본 PoB1/PoB2 월드 반지름 및 프레임 배율
-        const { baseR, frameMult } = getNodeRadiusMetrics(n, layout.game);
-        const r = Math.max(2.6, baseR * cam.zoom);
 
         // 씬(Sin) [트리에서 보기] 단일 포커스 스포트라이트 링
         if (isSinTarget) {
@@ -1911,28 +2156,33 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           const frameRect = resolveNodeFrame(effNode, manifest, isActive, isCanAlloc);
 
           if (iconRect) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(sx, sy, r, 0, Math.PI * 2);
-            ctx.clip();
-            ctx.fillStyle = "#0b0e16";
-            ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
-            drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 2.08);
-            // PoE2 0.4/0.5는 active/disabled 시트가 동일하므로 미할당 아이콘을 네이티브 halfGray로 감광
-            if (layout.game === "poe2" && !isActive && drewIcon) {
-              ctx.fillStyle = "rgba(8, 10, 16, 0.52)";
+            if (r >= 5.5) {
+              // 확대 뷰(보통 300개 미만 가시): 원형 클리핑으로 또렷한 아이콘 표현
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(sx, sy, r, 0, Math.PI * 2);
+              ctx.clip();
+              ctx.fillStyle = "#0b0e16";
               ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+              // PoE2 active/disabled 공용 시트는 추가 fillRect 대신 globalAlpha 감광으로 동등 표현
+              if (isPoe2 && !isActive) ctx.globalAlpha = 0.48;
+              drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 2.08);
+              if (isPoe2 && !isActive) ctx.globalAlpha = 1;
+              if (isRefunded && drewIcon) {
+                ctx.fillStyle = "rgba(244, 63, 94, 0.18)";
+                ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+              } else if (isAdded && drewIcon) {
+                ctx.fillStyle = "rgba(6, 182, 212, 0.30)";
+                ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
+              }
+              ctx.restore();
+            } else {
+              // 축소 뷰(수천 노드 동시 가시): 노드당 stencil clip을 생략하고 프레임 내접 크기로 그려 60fps 유지
+              const dimPoe2 = isPoe2 && !isActive;
+              if (dimPoe2) ctx.globalAlpha = 0.48;
+              drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 1.56);
+              if (dimPoe2) ctx.globalAlpha = 1;
             }
-            if (isRefunded && drewIcon) {
-              // 현재 할당 아이콘을 유지하면서 아주 은은한 장미색 테두리 워시만 겹침
-              ctx.fillStyle = "rgba(244, 63, 94, 0.18)";
-              ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
-            } else if (isAdded && drewIcon) {
-              // 추천 추가 노드 전용 시안 틴트 워시
-              ctx.fillStyle = "rgba(6, 182, 212, 0.30)";
-              ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
-            }
-            ctx.restore();
           }
 
           if (frameRect) {
@@ -1950,7 +2200,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         // 장착된 주얼이 있는 주얼 소켓 노드는 공식 주얼 WebP 아트워크 + 희귀도 링 오버레이 렌더링
         if (equippedJewel) {
           const jImg = equippedJewel.iconUrl
-            ? ensureJewelImage(equippedJewel.iconUrl, () => setRenderTick((t) => t + 1))
+            ? ensureJewelImage(equippedJewel.iconUrl, triggerRedraw)
             : null;
           const jR = Math.max(r * 0.92, 3.6);
           ctx.save();
@@ -2115,14 +2365,32 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       }
     };
 
-    drawNodePass(layout.nodes, false);
-    if (centerAscProjection) {
-      drawNodePass(centerAscProjection.nodes, true);
+    drawNodePass(renderableMainNodes, false);
+    if (renderableCenterNodes.length > 0) {
+      drawNodePass(renderableCenterNodes, true);
     }
+  };
+
+  drawCanvasRef.current = drawCanvas;
+
+  // React 상태·레이아웃 변경 시 rAF 대기열을 취소하고 즉시 동기화 드로우 (클릭 0ms 피드백 유지)
+  useEffect(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    syncCanvasSize();
+    drawCanvasRef.current();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     layout,
     nodeMap,
     centerAscProjection,
+    effectNodes,
+    mainEdges,
+    centerAscEdges,
+    renderableMainNodes,
+    renderableCenterNodes,
     allocSet,
     jewelSlotByNodeId,
     grantedNodeSources,
@@ -2146,40 +2414,54 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     selectedAscendancy,
     secondaryAscendancy,
     isKo,
-    renderTick,
   ]);
 
   const findNearestNode = (
     clientX: number,
     clientY: number,
     touchBoost = false,
+    localPos?: { sx: number; sy: number },
   ): HoverTarget | null => {
     const wrap = wrapRef.current;
     if (!wrap || !layout) return null;
-    const rect = wrap.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
+    let sx: number;
+    let sy: number;
+    let viewW: number;
+    let viewH: number;
+    if (localPos && canvasSizeRef.current.width > 0 && canvasSizeRef.current.height > 0) {
+      sx = localPos.sx;
+      sy = localPos.sy;
+      viewW = canvasSizeRef.current.width;
+      viewH = canvasSizeRef.current.height;
+    } else {
+      const rect = wrap.getBoundingClientRect();
+      sx = clientX - rect.left;
+      sy = clientY - rect.top;
+      viewW = rect.width;
+      viewH = rect.height;
+    }
     const cam = camRef.current;
-    const wx = cam.x + (sx - rect.width / 2) / cam.zoom;
-    const wy = cam.y + (sy - rect.height / 2) / cam.zoom;
-    const maxDist = touchBoost
-      ? Math.max(120, 32 / cam.zoom)
-      : Math.max(95, 22 / cam.zoom);
+    const wx = cam.x + (sx - viewW / 2) / cam.zoom;
+    const wy = cam.y + (sy - viewH / 2) / cam.zoom;
+    // 데스크톱 호버는 실제 노드 시각 반지름 기준(최소 9px)으로 빈 공간 오탐지 방지, 터치는 손가락 보정(28px)
+    const minWorldR = (touchBoost ? 28 : 9) / cam.zoom;
+    const quickCap = Math.max(155, minWorldR);
     let best: TreeLayoutNode | null = null;
     let bestIsCenter = false;
-    let bestD2 = maxDist * maxDist;
+    let bestD2 = Infinity;
 
-    const scan = (list: TreeLayoutNode[], isCenterCopy: boolean) => {
-      for (const n of list) {
-        // 장식용 OnlyImage, 시작점 ClassStart 및 PoE2 비존재 Mastery는 호버·클릭 대상에서 제외
-        if (n.type === "OnlyImage" || n.type === "ClassStart") continue;
-        if (layout.game === "poe2" && n.type === "Mastery") continue;
-        // 보이지 않는(아직 열리지 않은) 히든 노드는 호버·클릭 대상이 아니다
-        if (lockedNodeIds.has(n.id)) continue;
+    const scan = (items: RenderableNode[], isCenterCopy: boolean) => {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const n = item.node;
+        if (n.type === "ClassStart") continue;
         const dx = n.x - wx;
+        if (dx > quickCap || dx < -quickCap) continue;
         const dy = n.y - wy;
+        if (dy > quickCap || dy < -quickCap) continue;
+        const hitR = Math.max(item.baseR * item.frameMult * 1.15, minWorldR);
         const d2 = dx * dx + dy * dy;
-        if (d2 < bestD2) {
+        if (d2 <= hitR * hitR && d2 < bestD2) {
           bestD2 = d2;
           best = n;
           bestIsCenter = isCenterCopy;
@@ -2187,10 +2469,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       }
     };
 
-    if (centerAscProjection) {
-      scan(centerAscProjection.nodes, true);
+    if (renderableCenterNodes.length > 0) {
+      scan(renderableCenterNodes, true);
     }
-    scan(layout.nodes, false);
+    scan(renderableMainNodes, false);
     return best ? { node: best, sx, sy, isCenterCopy: bestIsCenter } : null;
   };
 
@@ -2207,27 +2489,38 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       showTimerRef.current = null;
     }
     pendingHoverRef.current = null;
+    pendingHoverPosRef.current = null;
   };
 
-  // 새 노드는 HOVER_DWELL_MS 동안 머물러야 툴팁을 띄운다 (지나가기만 하면 띄우지 않음)
-  const schedulePendingHover = (hit: HoverTarget) => {
+  // 커서가 노드 위에서 HOVER_DWELL_MS 동안 멈춰야 툴팁을 띄운다 (훑고 지나가거나 스크롤 이동 중 팝업 차단)
+  const schedulePendingHover = (hit: HoverTarget, clientX: number, clientY: number) => {
     cancelPendingHover();
     pendingHoverRef.current = hit;
+    pendingHoverPosRef.current = { x: clientX, y: clientY };
     showTimerRef.current = window.setTimeout(() => {
       showTimerRef.current = null;
       const next = pendingHoverRef.current;
       pendingHoverRef.current = null;
+      pendingHoverPosRef.current = null;
       if (!next || hasOpenPopupsRef.current || mobilePinnedRef.current) return;
       clearHideTimer();
       setHovered(next);
     }, HOVER_DWELL_MS);
   };
 
-  // 언마운트 시 툴팁 지연 닫기·띄우기 타이머 정리
+  // 언마운트 시 rAF·정지 보정·툴팁 지연 타이머 정리
   useEffect(() => {
     return () => {
       clearHideTimer();
       cancelPendingHover();
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -2238,7 +2531,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       if (!tooltipHoverRef.current && !hasOpenPopupsRef.current && !mobilePinnedRef.current) {
         setHovered(null);
       }
-    }, 200);
+    }, 150);
   };
 
   // 다른 노드로 옮겨 가는 중: 이미 닫기 예약이 있으면 그대로 두어 훑는 동안 이전 툴팁이 남지 않게 한다
@@ -2453,7 +2746,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             // 드래그로 트리를 옮기기 시작하면 툴팁을 닫는다
             cancelPendingHover();
             clearHideTimer();
-            if (!mobilePinnedRef.current) setHovered(null);
+            if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
           }
           dragRef.current.moved = true;
           if (attrPicker) setAttrPicker(null);
@@ -2462,7 +2755,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         camRef.current.y -= dy / camRef.current.zoom;
         dragRef.current.lx = e.clientX;
         dragRef.current.ly = e.clientY;
-        setRenderTick((t) => t + 1);
+        scheduleCanvasDraw(true);
         return;
       }
       // 터치 후 다시 PC 마우스를 움직이면 하단 고정 인스펙트 모드를 풀고 기존 플로팅 호버로 복귀
@@ -2474,10 +2767,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       if (hasOpenPopupsRef.current) return;
       // 휠 확대·축소나 드래그를 마친 직후에는 잠시 호버를 쉰다
       if (performance.now() < suppressHoverUntilRef.current) return;
-      const hit = findNearestNode(e.clientX, e.clientY, false);
+      const localPos =
+        e.target === canvasRef.current
+          ? { sx: e.nativeEvent.offsetX, sy: e.nativeEvent.offsetY }
+          : undefined;
+      const hit = findNearestNode(e.clientX, e.clientY, false, localPos);
       if (!hit) {
         cancelPendingHover();
-        if (!tooltipHoverRef.current) scheduleHideTooltip();
+        if (!tooltipHoverRef.current && hoveredRef.current) scheduleHideTooltip();
         return;
       }
       const current = hoveredRef.current;
@@ -2488,9 +2785,19 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         return;
       }
       const pending = pendingHoverRef.current;
-      if (pending && isSameHoverTarget(pending, hit)) return;
+      if (pending && isSameHoverTarget(pending, hit)) {
+        // 같은 노드 안에서도 커서가 계속 이동 중이면 정지 시점부터 다시 잰다
+        const prevPos = pendingHoverPosRef.current;
+        if (
+          prevPos &&
+          Math.hypot(e.clientX - prevPos.x, e.clientY - prevPos.y) > HOVER_SETTLE_MOVE_PX
+        ) {
+          schedulePendingHover(hit, e.clientX, e.clientY);
+        }
+        return;
+      }
       if (current) ensureHideScheduled();
-      schedulePendingHover(hit);
+      schedulePendingHover(hit, e.clientX, e.clientY);
       return;
     }
 
@@ -2515,7 +2822,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       camRef.current.zoom = nextZoom;
       camRef.current.x = pinchRef.current.worldMidX - (midX - rect.width / 2) / nextZoom;
       camRef.current.y = pinchRef.current.worldMidY - (midY - rect.height / 2) / nextZoom;
-      setRenderTick((t) => t + 1);
+      scheduleCanvasDraw(true);
       return;
     }
 
@@ -2531,7 +2838,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         camRef.current.y -= dy / camRef.current.zoom;
         dragRef.current.lx = e.clientX;
         dragRef.current.ly = e.clientY;
-        setRenderTick((t) => t + 1);
+        scheduleCanvasDraw(true);
       }
     }
   };
@@ -2708,7 +3015,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     hasAttrPicker,
     hoveredDelta,
     deltaLoading,
-    renderTick,
     allocSet,
     addedSet,
     refundedSet,
@@ -3020,7 +3326,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         )
                       : 0.14;
                     camRef.current = { x: bg.x, y: bg.y, zoom: Math.max(0.03, zoom) };
-                    setRenderTick((tick) => tick + 1);
+                    if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+                    scheduleCanvasDraw(false);
                   }
                 }}
               >
@@ -3121,7 +3428,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               title={t("축소", "Zoom out")}
               onClick={() => {
                 camRef.current.zoom = Math.max(0.018, camRef.current.zoom * 0.8);
-                setRenderTick((tick) => tick + 1);
+                if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+                scheduleCanvasDraw(false);
               }}
             >
               <Minus size={12} />
@@ -3132,7 +3440,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               title={t("확대", "Zoom in")}
               onClick={() => {
                 camRef.current.zoom = Math.min(0.45, camRef.current.zoom * 1.25);
-                setRenderTick((tick) => tick + 1);
+                if (!mobilePinnedRef.current && hoveredRef.current) setHovered(null);
+                scheduleCanvasDraw(false);
               }}
             >
               <Plus size={12} />
