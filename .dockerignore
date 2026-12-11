@@ -12,6 +12,7 @@ runtime/**
 !pob_ai/
 pob_ai/**
 !pob_ai/__init__.py
+!pob_ai/measurability.py
 !pob_ai/diagnose/
 !pob_ai/diagnose/**
 !pob_ai/discover/
