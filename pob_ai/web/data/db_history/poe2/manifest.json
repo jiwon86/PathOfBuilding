@@ -84,8 +84,8 @@
         "socketables": 305
       },
       "file": "poe2-0.24.0-0_5.json.gz",
-      "sha256": "54c09c3eadd5618f23b61deb2a04fa45c9728451e72cca6d5dab3472bb0efaa5",
-      "bytes": 2277692
+      "sha256": "5d0f7c53d6e9c3dc8aa44d642c05cee37c861925917b61bc2fc280d133b74f46",
+      "bytes": 2290595
     },
     {
       "snapshotId": "poe2-0.24.0-1_0",
@@ -101,8 +101,8 @@
         "socketables": 305
       },
       "file": "poe2-0.24.0-1_0.json.gz",
-      "sha256": "beb7ee66ca2d5d1721723296b42bc9ab2c19b9959b9a5a04af5b4a7a6baf0a4c",
-      "bytes": 2357120
+      "sha256": "e4e055b0e6be50906f771808b27df94ee074d3a2c485b766d0128f53e0ad7eb4",
+      "bytes": 2370023
     }
   ]
 }

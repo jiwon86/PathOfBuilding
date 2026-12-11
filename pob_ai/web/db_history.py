@@ -40,6 +40,11 @@ from .db_store import (
 SNAPSHOT_SCHEMA_VERSION = 1
 ARCHIVE_SCHEMA_VERSION = 1
 DEFAULT_HISTORY_DIR = Path(__file__).resolve().parent / "data" / "db_history"
+# 스냅샷 형식이 넓어지며 투영에 나중에 더해진 경로: (카테고리, "fields"|"lines", 경로).
+# 이 경로가 없던 때 보관된 스냅샷만 같은 커밋을 다시 추출해 제자리에서 형식을 옮길 수 있다.
+_FORMAT_ADDITIONS: frozenset[tuple[str, str, str]] = frozenset(
+    {("gems", "lines", "altQuality")}
+)
 
 _GAMES: tuple[GameId, ...] = ("poe1", "poe2")
 _GAME_LABELS: dict[str, str] = {"poe1": "PoE1", "poe2": "PoE2"}
@@ -572,6 +577,178 @@ def backfill_snapshot(
         history_dir, game, meta, raw, [*metas[:position], meta, *metas[position:]]
     )
     return CaptureResult(meta=meta, created=True)
+
+
+# ---------------------------------------------------------------------------
+# 스냅샷 형식 이전
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FormatMigrationResult:
+    """형식 이전 결과. migrated가 False면 이미 같은 내용이라 아무것도 쓰지 않았다.
+
+    added는 형식 추가 경로("카테고리.fields|lines.경로")별로 그 값을 새로 얻은 항목 수다.
+    """
+
+    meta: dict[str, Any]
+    migrated: bool
+    added: dict[str, int]
+
+
+def _format_addition_counts(content: Mapping[str, Any]) -> dict[str, int]:
+    """형식 추가 경로를 가진 항목 수(경로별). 하나도 없으면 빈 사전."""
+    categories = content.get("categories") or {}
+    counts: Counter[str] = Counter()
+    for category, part, path in _FORMAT_ADDITIONS:
+        for entity in (categories.get(category) or {}).values():
+            values = entity.get(part)
+            if isinstance(values, dict) and path in values:
+                counts[f"{category}.{part}.{path}"] += 1
+    return dict(sorted(counts.items()))
+
+
+def _without_format_additions(content: Mapping[str, Any]) -> dict[str, Any]:
+    """형식 추가 경로를 뺀 얕은 사본. 원본은 바꾸지 않는다."""
+    categories = dict(content.get("categories") or {})
+    for category, part, path in _FORMAT_ADDITIONS:
+        entities = categories.get(category)
+        if not isinstance(entities, dict):
+            continue
+        stripped: dict[str, Any] = {}
+        for entity_id, entity in entities.items():
+            values = entity.get(part)
+            if isinstance(values, dict) and path in values:
+                entity = {
+                    **entity,
+                    part: {key: value for key, value in values.items() if key != path},
+                }
+            stripped[entity_id] = entity
+        categories[category] = stripped
+    return {**content, "categories": categories}
+
+
+def _entity_differences(old: Mapping[str, Any], new: Mapping[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for key in sorted(set(old) | set(new)):
+        before, after = old.get(key), new.get(key)
+        if isinstance(before, dict) and isinstance(after, dict):
+            paths.extend(
+                f"{key}.{path}"
+                for path in sorted(set(before) | set(after))
+                if before.get(path) != after.get(path)
+            )
+        elif before != after:
+            paths.append(key)
+    return paths
+
+
+def _content_differences(
+    before: Mapping[str, Any], after: Mapping[str, Any], limit: int = 5
+) -> str:
+    """두 스냅샷 내용이 다른 곳의 건수와 앞의 limit곳을 사람이 읽을 수 있게 적는다."""
+    found = [
+        f"{key} {before.get(key)!r} → {after.get(key)!r}"
+        for key in ("schemaVersion", "game")
+        if before.get(key) != after.get(key)
+    ]
+    old_categories = before.get("categories") or {}
+    new_categories = after.get("categories") or {}
+    for category in sorted(set(old_categories) | set(new_categories)):
+        old = old_categories.get(category) or {}
+        new = new_categories.get(category) or {}
+        for entity_id in sorted(set(old) | set(new)):
+            if entity_id not in old:
+                found.append(f"{category}/{entity_id} 추가")
+            elif entity_id not in new:
+                found.append(f"{category}/{entity_id} 제거")
+            elif old[entity_id] != new[entity_id]:
+                paths = ", ".join(_entity_differences(old[entity_id], new[entity_id]))
+                found.append(f"{category}/{entity_id} {paths}")
+    if not found:
+        # 값은 같아도 정수/실수 표기처럼 정규 JSON 바이트만 다를 수 있다.
+        return "정규 JSON 바이트가 다릅니다"
+    return f"{len(found)}곳: " + "; ".join(found[:limit])
+
+
+def _require_format_additions_only(
+    archived: Mapping[str, Any], content: Mapping[str, Any], snapshot_id: str
+) -> dict[str, int]:
+    """새 내용이 보관된 내용에 형식 추가 경로만 더한 것인지 확인하고 경로별 항목 수를 돌려준다."""
+    already = _format_addition_counts(archived)
+    if already:
+        raise HistoryArchiveError(
+            f"스냅샷 {snapshot_id}은 이미 새 형식({', '.join(already)})인데 다시 추출한 내용과 다릅니다: "
+            + _content_differences(archived, content)
+        )
+    stripped = _without_format_additions(content)
+    if encode_snapshot(stripped) != encode_snapshot(archived):
+        raise HistoryArchiveError(
+            f"스냅샷 {snapshot_id}을 다시 추출한 내용이 형식 추가 경로 밖에서도 다릅니다: "
+            + _content_differences(archived, stripped)
+        )
+    return _format_addition_counts(content)
+
+
+def migrate_snapshot_format(
+    history_dir: Path,
+    game: GameId,
+    snapshot_id: str,
+    content: Mapping[str, Any],
+    *,
+    pob_version: Any,
+    tree_version: Any,
+    source_revision: Any,
+) -> FormatMigrationResult:
+    """보관된 스냅샷을 같은 커밋을 지금 형식으로 다시 추출한 내용으로 제자리에서 바꾼다.
+
+    snapshotId·label·capturedAt·sourceRevision·counts와 보관소 순서는 그대로 두고 파일과
+    sha256·bytes만 바꾼다. 다시 추출한 버전·트리·커밋이 보관된 것과 같아야 하고, 새 내용에서
+    형식 추가 경로를 빼면 보관된 내용과 바이트까지 같아야 한다. 그 밖의 값이 하나라도 다르면
+    아무것도 쓰지 않고 실패한다. 파일을 먼저 쓰고 매니페스트를 바꾸므로 그 사이에 멈추면
+    읽을 때 무결성 검사에서 실패한다(이전 파일은 git에 남아 있다).
+    """
+    pob_version, tree_version, source_revision, raw, digest = _prepared_snapshot(
+        game,
+        content,
+        pob_version=pob_version,
+        tree_version=tree_version,
+        source_revision=source_revision,
+    )
+    metas = load_archive(history_dir, game)
+    position = next(
+        (
+            index
+            for index, meta in enumerate(metas)
+            if meta["snapshotId"] == snapshot_id
+        ),
+        None,
+    )
+    if position is None:
+        raise HistoryArchiveError(f"{game} 보관소에 스냅샷 {snapshot_id}가 없습니다")
+    meta = metas[position]
+    for key, value in (
+        ("pobVersion", pob_version),
+        ("treeVersion", tree_version),
+        ("sourceRevision", source_revision),
+    ):
+        if meta[key] != value:
+            raise HistoryArchiveError(
+                f"스냅샷 {snapshot_id}의 {key} {meta[key]!r}와 다시 추출한 {value!r}가 다릅니다"
+            )
+    if meta["sha256"] == digest:
+        return FormatMigrationResult(meta=meta, migrated=False, added={})
+    archived = read_snapshot(history_dir / game, meta, game)
+    added = _require_format_additions_only(archived, content, snapshot_id)
+    migrated = {**meta, "sha256": digest, "bytes": len(raw)}
+    _store_snapshot(
+        history_dir,
+        game,
+        migrated,
+        raw,
+        [*metas[:position], migrated, *metas[position + 1 :]],
+    )
+    return FormatMigrationResult(meta=migrated, migrated=True, added=added)
 
 
 # ---------------------------------------------------------------------------

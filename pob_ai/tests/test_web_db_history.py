@@ -40,7 +40,9 @@ from pob_ai.web.db_history import (
     HistoryArchiveError,
     backfill_snapshot,
     capture_snapshot,
+    encode_snapshot,
     load_archive,
+    migrate_snapshot_format,
     pob_variant_history,
     project_snapshot,
     read_snapshot,
@@ -628,6 +630,150 @@ def test_backfill_inserts_past_snapshots_in_time_order(
         )
 
 
+def _gem_detail(name: str, quality: str, alt_quality: str | None) -> dict[str, Any]:
+    tooltip: dict[str, Any] = {"name": name, "qualityStats": [{"text": quality}]}
+    if alt_quality is not None:
+        tooltip["altQualityStats"] = [{"text": alt_quality, "altQuality": True}]
+    return {
+        "id": name.lower(),
+        "name": name,
+        "defaultLevel": 20,
+        "levelTable": [{"level": 20, "reqLevel": 90, "cost": "10 Mana"}],
+        "tooltip": tooltip,
+    }
+
+
+def test_format_migration_adds_only_new_format_paths_in_place(tmp_path: Path) -> None:
+    """altQuality가 없던 형식으로 보관된 스냅샷은 같은 커밋 재추출본으로 제자리에서 바뀐다.
+
+    ID·라벨·캡처 시각·순서는 그대로고, 형식 추가 경로 밖의 값이나 버전이 다르면 아무것도 쓰지 않는다.
+    """
+    current = project_snapshot(
+        "poe2",
+        items={},
+        gems={
+            "spark": _gem_detail(
+                "Spark", "Fires +4 Projectiles", "+20% to Critical Damage Bonus"
+            ),
+            "fireball": _gem_detail("Fireball", "+10% to Ignite Magnitude", None),
+        },
+        socketables={},
+        tree_layout={"nodes": []},
+    )
+    gems = current["categories"]["gems"]
+    assert gems["spark"]["lines"]["altQuality"] == ["+20% to Critical Damage Bonus"]
+    # 형식이 넓어지기 전에 보관된 모습: 같은 내용에서 altQuality 줄만 없다.
+    old = copy.deepcopy(current)
+    del old["categories"]["gems"]["spark"]["lines"]["altQuality"]
+
+    history_dir = tmp_path / "history"
+    game_dir = history_dir / "poe2"
+    version = {
+        "pob_version": "0.24.0",
+        "tree_version": "0_5",
+        "source_revision": "b" * 40,
+    }
+    older = copy.deepcopy(old)
+    older["categories"]["gems"]["fireball"]["fields"]["levels.20.cost"] = "12 Mana"
+    capture_snapshot(
+        history_dir,
+        "poe2",
+        older,
+        captured_at=100,
+        pob_version="0.15.0",
+        tree_version="0_4",
+        source_revision="a" * 40,
+    )
+    target = capture_snapshot(
+        history_dir, "poe2", old, captured_at=200, label="PoE2 0.5", **version
+    ).meta
+    newer = copy.deepcopy(current)
+    newer["categories"]["gems"]["spark"]["fields"]["levels.20.cost"] = "8 Mana"
+    capture_snapshot(
+        history_dir,
+        "poe2",
+        newer,
+        captured_at=300,
+        pob_version="0.24.0",
+        tree_version="1_0",
+        source_revision="c" * 40,
+    )
+    ids = [meta["snapshotId"] for meta in load_archive(history_dir, "poe2")]
+    assert ids == ["poe2-0.15.0-0_4", "poe2-0.24.0-0_5", "poe2-0.24.0-1_0"]
+
+    def files() -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in sorted(game_dir.iterdir())}
+
+    def migrate(content: dict[str, Any], **overrides: str) -> Any:
+        return migrate_snapshot_format(
+            history_dir,
+            "poe2",
+            overrides.pop("snapshot_id", target["snapshotId"]),
+            content,
+            **{**version, **overrides},
+        )
+
+    before = files()
+    changed = copy.deepcopy(current)
+    changed["categories"]["gems"]["fireball"]["lines"]["quality"] = [
+        "+12% to Ignite Magnitude"
+    ]
+    with pytest.raises(
+        HistoryArchiveError, match="경로 밖.*gems/fireball lines.quality"
+    ):
+        migrate(changed)
+    extra_path = copy.deepcopy(current)
+    extra_path["categories"]["gems"]["spark"]["lines"]["levels.20.stats.Base"] = [
+        "Deals 1 to 2 Lightning Damage"
+    ]
+    with pytest.raises(HistoryArchiveError, match="gems/spark lines.levels.20.stats"):
+        migrate(extra_path)
+    extra_gem = copy.deepcopy(current)
+    extra_gem["categories"]["gems"]["arc"] = copy.deepcopy(gems["spark"])
+    with pytest.raises(HistoryArchiveError, match="gems/arc 추가"):
+        migrate(extra_gem)
+    with pytest.raises(HistoryArchiveError, match="sourceRevision"):
+        migrate(current, source_revision="d" * 40)
+    with pytest.raises(HistoryArchiveError, match="treeVersion"):
+        migrate(current, tree_version="1_0")
+    with pytest.raises(HistoryArchiveError, match="없습니다"):
+        migrate(current, snapshot_id="poe2-9.9.9-9_9")
+    assert files() == before
+
+    result = migrate(current)
+    raw = encode_snapshot(current)
+    assert result.migrated
+    assert result.added == {"gems.lines.altQuality": 1}
+    assert result.meta == {
+        **target,
+        "sha256": sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+    metas = load_archive(history_dir, "poe2")
+    assert [meta["snapshotId"] for meta in metas] == ids
+    assert metas[1] == result.meta
+    assert read_snapshot(game_dir, result.meta, "poe2") == current
+    after = files()
+    assert {name for name in after if after[name] != before[name]} == {
+        target["file"],
+        "manifest.json",
+    }
+
+    # 같은 내용으로 다시 하면 아무것도 쓰지 않는다.
+    again = migrate(copy.deepcopy(current))
+    assert (again.migrated, again.meta, again.added) == (False, result.meta, {})
+    # 이미 새 형식인 스냅샷에서 추가 퀄리티 값이 다르면 형식 이전이 아니라 내용 변경이다.
+    altered = copy.deepcopy(current)
+    altered["categories"]["gems"]["spark"]["lines"]["altQuality"] = [
+        "+30% to Critical Damage Bonus"
+    ]
+    with pytest.raises(
+        HistoryArchiveError, match="이미 새 형식.*gems/spark lines.altQuality"
+    ):
+        migrate(altered)
+    assert files() == after
+
+
 def test_capture_cli_reads_a_built_bundle(
     db_bundle_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1074,7 +1220,7 @@ def test_db_exports_report_skipped_entries(engine: Engine, db_bundle_dir: Path) 
 
 def test_gem_snapshot_preserves_quality_and_gemling_alt_quality() -> None:
     """젬 스냅샷 투영·복원 시 일반 퀄리티와 젬링 리저네어 추가 퀄리티가 모두 보존된다."""
-    detail = {
+    detail: dict[str, Any] = {
         "id": "spark",
         "name": "Spark",
         "defaultLevel": 20,

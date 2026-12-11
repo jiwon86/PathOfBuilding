@@ -7,10 +7,15 @@
 추출하지 않고 건너뛰므로 몇 번이고 다시 실행해도 된다. 지금 패치(체크아웃 HEAD의 트리 버전)는
 `build_db_bundle --capture-history`가 맡는다. PoE1은 엔진이 PoE1 체크아웃 경로를 바꿀 수 없어 아직 지원하지 않는다.
 
+스냅샷 투영에 새 경로가 더해지면(예: 젬링 추가 퀄리티 `altQuality`) 그 전에 보관된 스냅샷은
+`migrate`로 같은 커밋을 다시 추출해 제자리에서 형식을 옮긴다. ID·라벨·캡처 시각은 그대로이고,
+새 형식 경로 밖에서 하나라도 다르면 아무것도 쓰지 않고 실패한다.
+
 사용 예시:
   python pob_ai/scripts/backfill_db_history.py plan
   python pob_ai/scripts/backfill_db_history.py run
   python pob_ai/scripts/backfill_db_history.py run --tags v0.12.2 v0.15.0
+  python pob_ai/scripts/backfill_db_history.py migrate --snapshots poe2-0.24.0-0_5 poe2-0.24.0-1_0
   python pob_ai/scripts/backfill_db_history.py report
 번들 반영: python -m pob_ai.web.build_db_bundle --from-bundle pob_ai/out/db --out pob_ai/out/db --games poe2
 """
@@ -43,9 +48,11 @@ from pob_ai.games import GameId  # noqa: E402
 from pob_ai.web.db_diff import CATEGORIES, diff_snapshots  # noqa: E402
 from pob_ai.web.db_history import (  # noqa: E402
     DEFAULT_HISTORY_DIR,
+    HistoryArchiveError,
     backfill_snapshot,
     encode_snapshot,
     load_archive,
+    migrate_snapshot_format,
     project_snapshot,
     read_snapshot,
 )
@@ -56,6 +63,10 @@ EXPORT_TIMEOUT_SECONDS = 1800
 GIT_TIMEOUT_SECONDS = 300
 GAME_VERSIONS_PATH = "src/GameVersions.lua"
 
+_BUNDLE_HINT = (
+    "번들에 반영하려면: python -m pob_ai.web.build_db_bundle "
+    "--from-bundle pob_ai/out/db --out pob_ai/out/db --games poe2"
+)
 _RELEASE_TAG = re.compile(r"^v(\d+(?:\.\d+)+)$")
 _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _TREE_LIST = re.compile(r"treeVersionList\s*=\s*\{([^}]*)\}")
@@ -240,14 +251,14 @@ def select_patch_ends(
 # ---------------------------------------------------------------------------
 
 
-def extract_tag(repo: Path, tag: ReleaseTag, target: Path) -> None:
-    """원본 체크아웃은 그대로 두고 태그 커밋의 파일을 target에 푼다."""
+def extract_commit(repo: Path, commit: str, target: Path, *, label: str) -> None:
+    """원본 체크아웃은 그대로 두고 커밋의 파일을 target에 푼다. label은 오류 메시지용 이름이다."""
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True)
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(
-            ["git", "-C", str(repo), "archive", "--format=tar", tag.commit],
+            ["git", "-C", str(repo), "archive", "--format=tar", commit],
             stdout=subprocess.PIPE,
             stderr=errors,
         )
@@ -261,9 +272,9 @@ def extract_tag(repo: Path, tag: ReleaseTag, target: Path) -> None:
         errors.seek(0)
         message = errors.read().decode("utf-8", "replace").strip()[:400]
     if code != 0:
-        raise BackfillError(f"git archive {tag.name} 실패: {message}")
+        raise BackfillError(f"git archive {label} 실패: {message}")
     if not (target / "src" / "Launch.lua").is_file():
-        raise BackfillError(f"{tag.name} 압축을 풀었지만 src/Launch.lua가 없습니다")
+        raise BackfillError(f"{label} 압축을 풀었지만 src/Launch.lua가 없습니다")
 
 
 def _export_child(out: Path) -> int:
@@ -323,6 +334,36 @@ def export_tag(root: Path, out: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def extract_snapshot(
+    repo: Path, commit: str, label: str, work_dir: Path, *, keep_work: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """커밋 하나를 작업 폴더에 풀어 별도 프로세스로 추출하고 (스냅샷 내용, 추출 요약)을 돌려준다."""
+    target = work_dir / label
+    out = work_dir / f"{label}.snapshot.json.gz"
+    try:
+        extract_commit(repo, commit, target, label=label)
+        summary = export_tag(target, out)
+        if summary["exportErrors"]:
+            # 빠진 항목은 다음 스냅샷과 비교할 때 거짓 '추가/제거'가 되므로 저장하지 않는다.
+            raise BackfillError(
+                f"{label} 추출에서 {len(summary['exportErrors'])}건이 빠졌습니다: "
+                f"{summary['exportErrors'][:3]}"
+            )
+        content: dict[str, Any] = json.loads(gzip.decompress(out.read_bytes()))
+    finally:
+        # 압축을 풀다 실패해도 반쯤 풀린 폴더를 남기지 않는다.
+        if not keep_work:
+            if target.exists():
+                shutil.rmtree(target)
+            out.unlink(missing_ok=True)
+    return content, summary
+
+
+def _remove_empty_work_dir(work_dir: Path, keep_work: bool) -> None:
+    if not keep_work and work_dir.is_dir() and not any(work_dir.iterdir()):
+        work_dir.rmdir()
+
+
 def backfill(
     repo: Path,
     history_dir: Path,
@@ -347,37 +388,22 @@ def backfill(
                 }
             )
             continue
-        target = work_dir / tag.name
-        out = work_dir / f"{tag.name}.snapshot.json.gz"
-        try:
-            extract_tag(repo, tag, target)
-            summary = export_tag(target, out)
-            if summary["treeVersion"] != tag.tree_version:
-                raise BackfillError(
-                    f"{tag.name}의 엔진 트리 {summary['treeVersion']}가 태그 트리 {tag.tree_version}와 다릅니다"
-                )
-            if summary["exportErrors"]:
-                # 빠진 항목은 다음 스냅샷과 비교할 때 거짓 '추가/제거'가 되므로 저장하지 않는다.
-                raise BackfillError(
-                    f"{tag.name} 추출에서 {len(summary['exportErrors'])}건이 빠졌습니다: "
-                    f"{summary['exportErrors'][:3]}"
-                )
-            content = json.loads(gzip.decompress(out.read_bytes()))
-            result = backfill_snapshot(
-                history_dir,
-                GAME,
-                content,
-                pob_version=tag.pob_version,
-                tree_version=tag.tree_version,
-                source_revision=tag.commit,
-                captured_at=tag.committed_at,
+        content, summary = extract_snapshot(
+            repo, tag.commit, tag.name, work_dir, keep_work=keep_work
+        )
+        if summary["treeVersion"] != tag.tree_version:
+            raise BackfillError(
+                f"{tag.name}의 엔진 트리 {summary['treeVersion']}가 태그 트리 {tag.tree_version}와 다릅니다"
             )
-        finally:
-            # 압축을 풀다 실패해도 반쯤 풀린 폴더를 남기지 않는다.
-            if not keep_work:
-                if target.exists():
-                    shutil.rmtree(target)
-                out.unlink(missing_ok=True)
+        result = backfill_snapshot(
+            history_dir,
+            GAME,
+            content,
+            pob_version=tag.pob_version,
+            tree_version=tag.tree_version,
+            source_revision=tag.commit,
+            captured_at=tag.committed_at,
+        )
         results.append(
             {
                 "tag": tag.name,
@@ -387,8 +413,50 @@ def backfill(
                 "counts": result.meta["counts"],
             }
         )
-    if not keep_work and work_dir.is_dir() and not any(work_dir.iterdir()):
-        work_dir.rmdir()
+    _remove_empty_work_dir(work_dir, keep_work)
+    return results
+
+
+def migrate(
+    repo: Path,
+    history_dir: Path,
+    work_dir: Path,
+    snapshot_ids: Sequence[str],
+    *,
+    keep_work: bool = False,
+) -> list[dict[str, Any]]:
+    """보관된 스냅샷마다 그 커밋을 지금 코드로 다시 추출해 제자리에서 형식을 옮긴다.
+
+    형식 추가 경로 밖에서 하나라도 다르면 그 스냅샷은 쓰지 않고 멈춘다(앞서 옮긴 것은 남는다).
+    """
+    metas = {meta["snapshotId"]: meta for meta in load_archive(history_dir, GAME)}
+    unknown = [snapshot_id for snapshot_id in snapshot_ids if snapshot_id not in metas]
+    if unknown:
+        raise BackfillError(f"{GAME} 보관소에 없는 스냅샷입니다: {unknown}")
+    results = []
+    for snapshot_id in dict.fromkeys(snapshot_ids):
+        meta = metas[snapshot_id]
+        content, summary = extract_snapshot(
+            repo, meta["sourceRevision"], snapshot_id, work_dir, keep_work=keep_work
+        )
+        result = migrate_snapshot_format(
+            history_dir,
+            GAME,
+            snapshot_id,
+            content,
+            pob_version=summary["pobVersion"],
+            tree_version=summary["treeVersion"],
+            source_revision=meta["sourceRevision"],
+        )
+        results.append(
+            {
+                "snapshotId": snapshot_id,
+                "status": "migrated" if result.migrated else "unchanged",
+                "added": result.added,
+                "sha256": result.meta["sha256"],
+            }
+        )
+    _remove_empty_work_dir(work_dir, keep_work)
     return results
 
 
@@ -459,10 +527,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--tags", nargs="+", default=None, help="자동 선정 대신 쓸 태그"
         )
     run = sub.choices["run"]
-    run.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
-    run.add_argument(
-        "--keep-work", action="store_true", help="풀어 둔 태그 폴더를 남긴다"
+    migrate_command = sub.add_parser(
+        "migrate",
+        help="보관된 스냅샷을 같은 커밋을 지금 형식으로 다시 추출해 제자리에서 바꾼다",
     )
+    migrate_command.add_argument(
+        "--repo", type=Path, default=None, help="PoB2 git 체크아웃"
+    )
+    migrate_command.add_argument(
+        "--history-dir", type=Path, default=DEFAULT_HISTORY_DIR
+    )
+    migrate_command.add_argument(
+        "--snapshots", nargs="+", required=True, help="형식을 옮길 스냅샷 ID"
+    )
+    for command in (run, migrate_command):
+        command.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
+        command.add_argument(
+            "--keep-work", action="store_true", help="풀어 둔 체크아웃 폴더를 남긴다"
+        )
     report = sub.add_parser(
         "report", help="보관소 구간별 변경 건수를 보여준다(읽기 전용)"
     )
@@ -483,6 +565,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(f"  {category:12} {counts}")
             return 0
         repo = (args.repo or default_poe2_repo_root()).resolve()
+        if args.command == "migrate":
+            for result in migrate(
+                repo,
+                args.history_dir,
+                args.work_dir,
+                args.snapshots,
+                keep_work=args.keep_work,
+            ):
+                print(json.dumps(result, ensure_ascii=False))
+            print(_BUNDLE_HINT)
+            return 0
         tags = _selected(repo, args.tags)
         if args.command == "plan":
             archived = {
@@ -500,12 +593,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo, args.history_dir, args.work_dir, tags, keep_work=args.keep_work
         ):
             print(json.dumps(result, ensure_ascii=False))
-        print(
-            "번들에 반영하려면: python -m pob_ai.web.build_db_bundle "
-            "--from-bundle pob_ai/out/db --out pob_ai/out/db --games poe2"
-        )
+        print(_BUNDLE_HINT)
         return 0
-    except BackfillError as exc:
+    except (BackfillError, HistoryArchiveError) as exc:
         print(f"backfill_db_history: {exc}", file=sys.stderr)
         return 1
 

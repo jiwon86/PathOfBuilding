@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+import gzip
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -11,7 +14,7 @@ import pytest
 from pob_ai.engine import default_poe2_repo_root
 from pob_ai.scripts import backfill_db_history as tool
 from pob_ai.scripts.backfill_db_history import BackfillError, ReleaseTag
-from pob_ai.web.db_history import load_archive
+from pob_ai.web.db_history import encode_snapshot, load_archive, read_snapshot
 
 _ARCHIVE = tool.REPO_ROOT / "pob_ai" / "web" / "data" / "db_history"
 _PATCH_ENDS = ["v0.5.0", "v0.9.0", "v0.12.2", "v0.15.0", "v0.24.0"]
@@ -117,3 +120,50 @@ def test_oldest_tag_backfill_reproduces_the_archive(repo: Path, tmp_path: Path) 
     ).read_bytes()
     assert load_archive(history_dir, tool.GAME) == load_archive(_ARCHIVE, tool.GAME)
     assert not (tmp_path / "work").exists()
+
+
+@pytest.mark.poe2
+def test_migrate_rewrites_an_old_format_snapshot_in_place(
+    repo: Path, tmp_path: Path
+) -> None:
+    """altQuality 이전 형식으로 보관된 0.5 스냅샷을 v0.24.0 재추출로 제자리에서 지금 형식으로 바꾼다."""
+    source = _ARCHIVE / tool.GAME
+    history_dir = tmp_path / "history"
+    game_dir = history_dir / tool.GAME
+    shutil.copytree(source, game_dir)
+    manifest_path = game_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    [entry] = [
+        meta
+        for meta in manifest["snapshots"]
+        if meta["snapshotId"] == "poe2-0.24.0-0_5"
+    ]
+    current = read_snapshot(source, entry, tool.GAME)
+    # 형식이 넓어지기 전에 보관된 모습: 같은 내용에서 젬의 altQuality 줄만 없다.
+    old = copy.deepcopy(current)
+    for gem in old["categories"]["gems"].values():
+        gem["lines"].pop("altQuality", None)
+    raw = encode_snapshot(old)
+    assert raw != encode_snapshot(current)
+    (game_dir / entry["file"]).write_bytes(gzip.compress(raw))
+    entry.update(sha256=sha256(raw).hexdigest(), bytes=len(raw))
+    manifest_path.write_bytes(
+        json.dumps(manifest, ensure_ascii=False, indent=2).encode() + b"\n"
+    )
+    work_dir = tmp_path / "work"
+    with pytest.raises(BackfillError, match="없는 스냅샷"):
+        tool.migrate(repo, history_dir, work_dir, ["poe2-9.9.9-9_9"])
+
+    [result] = tool.migrate(repo, history_dir, work_dir, [entry["snapshotId"]])
+    gemling = sum(
+        "altQuality" in gem["lines"] for gem in current["categories"]["gems"].values()
+    )
+    assert (result["status"], result["added"]) == (
+        "migrated",
+        {"gems.lines.altQuality": gemling},
+    )
+    assert (game_dir / entry["file"]).read_bytes() == (
+        source / entry["file"]
+    ).read_bytes()
+    assert load_archive(history_dir, tool.GAME) == load_archive(_ARCHIVE, tool.GAME)
+    assert not work_dir.exists()
