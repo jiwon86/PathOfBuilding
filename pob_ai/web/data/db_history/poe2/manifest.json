@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "game": "poe2",
+  "snapshots": [
+    {
+      "snapshotId": "poe2-0.24.0-1_0",
+      "pobVersion": "0.24.0",
+      "treeVersion": "1_0",
+      "sourceRevision": "54cf4ba6f1430d06678a56c94f56837f4b112da2",
+      "capturedAt": 1796985290,
+      "label": "PoE2 1.0 · PoB 0.24.0",
+      "counts": {
+        "items": 1980,
+        "gems": 968,
+        "passives": 4881,
+        "socketables": 305
+      },
+      "file": "poe2-0.24.0-1_0.json.gz",
+      "sha256": "beb7ee66ca2d5d1721723296b42bc9ab2c19b9959b9a5a04af5b4a7a6baf0a4c",
+      "bytes": 2357120
+    }
+  ]
+}

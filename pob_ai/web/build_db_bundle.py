@@ -3,6 +3,10 @@
 사용 예:
     python -m pob_ai.web.build_db_bundle --out pob_ai/out/db
     python -m pob_ai.web.build_db_bundle --out pob_ai/web/data/db --overlay-dir ./datamined
+    # 새 PoB 버전: 번들을 만들면서 그 내용을 버전 스냅샷으로 보관소에 추가한다.
+    python -m pob_ai.web.build_db_bundle --out pob_ai/out/db --capture-history
+    # 엔진 없이 기존 번들의 섹션으로 이력·파생 필드만 다시 붙인다.
+    python -m pob_ai.web.build_db_bundle --from-bundle pob_ai/out/db --out pob_ai/out/db
 """
 
 from __future__ import annotations
@@ -10,13 +14,18 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 import gzip
 from hashlib import sha256
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
+import shutil
+import sqlite3
+import subprocess
 import time
 from typing import Any
 import unicodedata
@@ -25,8 +34,27 @@ import xml.etree.ElementTree as ET
 from pob_ai.engine import Engine, default_poe2_repo_root, default_repo_root
 from pob_ai.games import GameId
 
-from .db_store import LOCAL_DB_BUNDLE_DIR, SCHEMA_VERSION, VALID_DB_ID
-from .i18n_bundle import DEFAULT_BUNDLE_DIR as DEFAULT_I18N_BUNDLE_DIR, I18nBundle, I18nBundleError
+from .db_diff import build_patch_payload
+from .db_history import (
+    DEFAULT_HISTORY_DIR,
+    build_snapshot_history,
+    capture_snapshot,
+    load_archive,
+    pob_variant_history,
+    project_snapshot,
+    snapshot_digest,
+)
+from .db_store import (
+    LOCAL_DB_BUNDLE_DIR,
+    SCHEMA_VERSION,
+    VALID_DB_ID,
+    read_verified_gzip,
+)
+from .i18n_bundle import (
+    DEFAULT_BUNDLE_DIR as DEFAULT_I18N_BUNDLE_DIR,
+    I18nBundle,
+    I18nBundleError,
+)
 from .item_assets import ItemAssets
 from .item_flavour import lookup_unique_flavour
 from .sessions import _tree_data_stamp, has_poe2_checkout
@@ -65,7 +93,11 @@ _OFFHAND_TYPES: frozenset[str] = frozenset({"Shield", "Quiver", "Focus", "Buckle
 def slugify(text: str, *, max_len: int = 96) -> str:
     """영문 게임 이름을 결정적·URL 안전한 ASCII 슬러그로 변환한다."""
     stripped = _APOSTROPHES.sub("", str(text or ""))
-    normalized = unicodedata.normalize("NFKD", stripped).encode("ascii", "ignore").decode("ascii")
+    normalized = (
+        unicodedata.normalize("NFKD", stripped)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
     slug = _NON_SLUG.sub("-", normalized.lower()).strip("-")
     if not slug:
         slug = "entry"
@@ -188,7 +220,11 @@ def _lookup_gem_ko(
     if label := gems_ko.get(key):
         return label
     if is_support:
-        alt = key.removesuffix(" support") if key.endswith(" support") else f"{key} support"
+        alt = (
+            key.removesuffix(" support")
+            if key.endswith(" support")
+            else f"{key} support"
+        )
         if label := gems_ko.get(alt) or items_ko.get(alt):
             return label
     return items_ko.get(key)
@@ -200,9 +236,7 @@ def _enrich_item_summary(
     if artwork is not None:
         item["iconUrl"] = artwork.icon_url(game, item)
         if game == "poe2" and isinstance(item.get("runes"), list):
-            item["runeIcons"] = [
-                artwork.rune_icon_url(game, r) for r in item["runes"]
-            ]
+            item["runeIcons"] = [artwork.rune_icon_url(game, r) for r in item["runes"]]
     else:
         item.setdefault("iconUrl", None)
     if not item.get("flavourText"):
@@ -407,9 +441,7 @@ def _build_gems_section(
             raw_id = base_slug
         gem_id = _finalize_id(raw_id, used_ids)
 
-        icon_url = (
-            artwork.gem_icon_url(game, row) if artwork is not None else None
-        )
+        icon_url = artwork.gem_icon_url(game, row) if artwork is not None else None
         name_ko = _lookup_gem_ko(gems_ko, items_ko, name, is_support)
 
         index_row: dict[str, Any] = {
@@ -561,17 +593,96 @@ def _build_socketables_section(
     return index_rows, details
 
 
-def build_game_bundle(
+_DETAIL_CATEGORIES: tuple[str, ...] = ("items", "gems", "socketables")
+# 다시 빌드할 때마다 새로 계산하는 파생 필드. 기존 번들에서 섹션을 읽을 때 지운다.
+_DERIVED_ROW_KEYS: dict[str, tuple[str, ...]] = {
+    "items": ("summaryLines", "defenceType", "latestChange", "hasLegacyHistory"),
+    "gems": ("summaryLine", "latestChange"),
+    "socketables": ("latestChange",),
+}
+_DERIVED_DETAIL_KEYS: tuple[str, ...] = ("history",)
+_MAX_SUMMARY_LINES = 2
+_GIT_REVISION = re.compile(r"^[0-9a-f]{40}$")
+
+
+@dataclass
+class GameSections:
+    """번들의 원본 섹션. 엔진 추출이나 기존 번들에서 얻고, 파생 필드는 쓰기 단계에서 붙인다."""
+
+    game: GameId
+    pob_version: str | None
+    tree_version: str
+    tree_stamp: list[Any]
+    source_revision: str | None
+    source_tag: str
+    overlays: list[dict[str, Any]]
+    # None은 오류 수집 이전에 만든 번들이라 추출 실패 여부를 모른다는 뜻이다(빈 목록과 구분).
+    export_errors: list[dict[str, Any]] | None
+    index: dict[str, list[dict[str, Any]]]
+    details: dict[str, dict[str, dict[str, Any]]]
+    tree_layout: dict[str, Any]
+
+
+def _source_revision(game: GameId) -> str | None:
+    """번들을 만든 PoB 체크아웃의 src 마지막 커밋. git이 없는 환경(Docker 빌드)에서는 None."""
+    root = default_poe2_repo_root() if game == "poe2" else default_repo_root()
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(root), "log", "-1", "--format=%H", "--", "src"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        dirty = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "--", "src"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LOG.info("%s PoB 소스 리비전을 읽지 못했습니다: %s", game, exc)
+        return None
+    revision = head.stdout.strip()
+    if (
+        head.returncode != 0
+        or dirty.returncode != 0
+        or not _GIT_REVISION.fullmatch(revision)
+    ):
+        _LOG.info(
+            "%s PoB 체크아웃이 git 저장소가 아니어서 소스 리비전을 기록하지 않습니다",
+            game,
+        )
+        return None
+    return revision + ("+dirty" if dirty.stdout.strip() else "")
+
+
+def _export_errors(category: str, exported: Mapping[str, Any]) -> list[dict[str, Any]]:
+    errors = exported.get("errors")
+    if not isinstance(errors, list):
+        raise ValueError(f"db 추출 결과에 {category} 오류 목록이 없습니다")
+    return [
+        {
+            "category": category,
+            "kind": str(error.get("kind") or ""),
+            "name": str(error.get("name") or ""),
+            "message": str(error.get("message") or ""),
+        }
+        for error in errors
+        if isinstance(error, dict)
+    ]
+
+
+def export_game_sections(
     game: GameId,
-    out_dir: Path,
     *,
     i18n_dir: Path | None = None,
     overlay_dir: Path | None = None,
     include_icons: bool = True,
     item_assets: ItemAssets | None = None,
-) -> dict[str, Any]:
-    """단일 게임(poe1/poe2)의 정적 도감 번들과 트리 레이아웃 스냅샷을 빌드한다."""
-    started = time.perf_counter()
+) -> GameSections:
+    """PoB 엔진에서 한 게임의 아이템·젬·장착물·트리를 추출해 번들 섹션을 만든다."""
     items_ko, gems_ko = _load_ko_lookups(game, i18n_dir)
     artwork = (item_assets or ItemAssets()) if include_icons else None
 
@@ -579,7 +690,9 @@ def build_game_bundle(
     gems_overlay, gems_overlay_meta = _load_overlay(overlay_dir, game, "gems")
     socks_overlay, socks_overlay_meta = _load_overlay(overlay_dir, game, "socketables")
     overlays_meta = [
-        m for m in (items_overlay_meta, gems_overlay_meta, socks_overlay_meta) if m is not None
+        m
+        for m in (items_overlay_meta, gems_overlay_meta, socks_overlay_meta)
+        if m is not None
     ]
 
     with Engine(game=game, workers=1) as engine:
@@ -589,9 +702,6 @@ def build_game_bundle(
         exported_gems = engine.call("db.export_gems")
         exported_socks = engine.call("db.export_socketables")
         tree_layout = engine.tree_layout(include_dynamic=False)
-
-    tree_stamp = list(_tree_data_stamp(game, tree_version))
-    pob_version = _installed_pob_version(game)
 
     items_index, items_details = _build_items_section(
         game,
@@ -615,48 +725,362 @@ def build_game_bundle(
         artwork=artwork,
         overlay=socks_overlay,
     )
+    return GameSections(
+        game=game,
+        pob_version=_installed_pob_version(game),
+        tree_version=tree_version,
+        tree_stamp=list(_tree_data_stamp(game, tree_version)),
+        source_revision=_source_revision(game),
+        source_tag="pob+datamined" if overlays_meta else "pob",
+        overlays=overlays_meta,
+        export_errors=[
+            *_export_errors("items", exported_items),
+            *_export_errors("gems", exported_gems),
+            *_export_errors("socketables", exported_socks),
+        ],
+        index={"items": items_index, "gems": gems_index, "socketables": socks_index},
+        details={
+            "items": items_details,
+            "gems": gems_details,
+            "socketables": socks_details,
+        },
+        tree_layout=dict(tree_layout),
+    )
 
-    source_tag = "pob+datamined" if overlays_meta else "pob"
-    counts = {
-        "items": len(items_index),
-        "gems": len(gems_index),
-        "socketables": len(socks_index),
+
+def load_game_sections(bundle_dir: Path, game: GameId) -> GameSections:
+    """이미 빌드된 번들에서 섹션을 읽고 파생 필드(요약·이력)를 지운다. 엔진을 쓰지 않는다."""
+    game_dir = bundle_dir / game
+    manifest_path = game_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schemaVersion") != SCHEMA_VERSION
+        or manifest.get("game") != game
+        or not isinstance(manifest.get("files"), dict)
+    ):
+        raise ValueError(f"{manifest_path} 형식이 올바르지 않습니다")
+    files = manifest["files"]
+
+    def read(key: str, filename: str) -> Any:
+        raw, _ = read_verified_gzip(
+            game_dir / filename, files.get(key), what=f"{game} 도감"
+        )
+        return json.loads(raw)
+
+    index = read("index", "index.json.gz")
+    details = {
+        category: read(category, f"{category}.json.gz")
+        for category in _DETAIL_CATEGORIES
     }
-    index_payload = {
+    for category, keys in _DERIVED_ROW_KEYS.items():
+        for row in index[category]:
+            for key in keys:
+                row.pop(key, None)
+    for category_details in details.values():
+        for detail in category_details.values():
+            for key in _DERIVED_DETAIL_KEYS:
+                detail.pop(key, None)
+    export_errors = manifest.get("exportErrors")
+    return GameSections(
+        game=game,
+        pob_version=manifest.get("pobVersion"),
+        tree_version=str(manifest["treeVersion"]),
+        tree_stamp=list(manifest.get("treeStamp") or []),
+        source_revision=manifest.get("sourceRevision"),
+        source_tag=str(manifest.get("source") or "pob"),
+        overlays=list(manifest.get("overlays") or []),
+        export_errors=list(export_errors) if isinstance(export_errors, list) else None,
+        index={category: list(index[category]) for category in _DETAIL_CATEGORIES},
+        details=details,
+        tree_layout=read("treeLayout", "tree-layout.json.gz"),
+    )
+
+
+def _defence_type(properties: Any) -> str | None:
+    """방어 속성 조합(ar/ev/es 조합 또는 ward). 방어 속성이 없으면 None.
+
+    수호는 다른 방어 속성이 없을 때만 유형이 된다. 행마다 유형이 하나뿐이라, 방어도·회피·보호막에
+    수호가 덧붙은 베이스(PoE2 룬 단조 계열 다수, 스발린)는 원래 방어 조합으로 걸러져야 한다.
+    """
+    if not isinstance(properties, dict):
+        return None
+
+    def positive(key: str) -> bool:
+        value = properties.get(key)
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value > 0
+        )
+
+    parts = [
+        code
+        for code, key in (("ar", "armour"), ("ev", "evasion"), ("es", "energyShield"))
+        if positive(key)
+    ]
+    if parts:
+        return "_".join(parts)
+    return "ward" if positive("ward") else None
+
+
+def _attach_summaries(sections: GameSections) -> None:
+    """목록 행에 대표 문구(아이템 2줄, 젬 설명 1줄)와 방어 유형을 붙인다."""
+    item_details = sections.details["items"]
+    for row in sections.index["items"]:
+        summary = item_details[row["id"]]["item"]
+        if row.get("kind") == "unique":
+            source = summary.get("explicits") or summary.get("implicits")
+        else:
+            source = summary.get("implicits")
+        lines = [
+            line for line in source or [] if isinstance(line, str) and line.strip()
+        ]
+        if lines:
+            row["summaryLines"] = lines[:_MAX_SUMMARY_LINES]
+        defence = _defence_type(summary.get("properties"))
+        if defence:
+            row["defenceType"] = defence
+    gem_details = sections.details["gems"]
+    for row in sections.index["gems"]:
+        tooltip = gem_details[row["id"]].get("tooltip")
+        description = tooltip.get("description") if isinstance(tooltip, dict) else None
+        if isinstance(description, str) and description.strip():
+            row["summaryLine"] = description.strip().split("\n")[0].strip()
+
+
+def _write_details_sqlite(
+    path: Path, details: Mapping[str, Mapping[str, Mapping[str, Any]]]
+) -> dict[str, Any]:
+    """ID별 상세 JSON을 미리 gzip한 읽기 전용 SQLite. 서버는 요청한 ID 한 건만 읽는다."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp")
+    temporary.unlink(missing_ok=True)
+    rows = 0
+    connection = sqlite3.connect(temporary)
+    try:
+        # 행 대부분이 1KB를 넘는 gzip 상세라 4KB 페이지에서는 넘침 페이지 낭비로 파일이 두 배가 된다.
+        connection.execute("PRAGMA page_size=16384")
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute(
+            "CREATE TABLE details (category TEXT NOT NULL, id TEXT NOT NULL, "
+            "etag TEXT NOT NULL, gzipped BLOB NOT NULL, PRIMARY KEY (category, id)) "
+            "WITHOUT ROWID"
+        )
+        for category, category_details in details.items():
+            for detail_id, detail in category_details.items():
+                raw = _json_bytes(detail)
+                connection.execute(
+                    "INSERT INTO details VALUES (?, ?, ?, ?)",
+                    (
+                        category,
+                        detail_id,
+                        sha256(raw).hexdigest()[:24],
+                        gzip.compress(raw, compresslevel=9, mtime=0),
+                    ),
+                )
+                rows += 1
+        connection.commit()
+        connection.execute("VACUUM")
+    finally:
+        connection.close()
+    os.replace(temporary, path)
+    data = path.read_bytes()
+    return {
+        "file": path.name,
+        "bytes": len(data),
+        "sha256": sha256(data).hexdigest(),
+        "rows": rows,
+    }
+
+
+def _copy_snapshot_files(
+    source_dir: Path, target_dir: Path, metas: Sequence[Mapping[str, Any]]
+) -> None:
+    """검증을 마친 스냅샷 파일을 번들 안으로 복사하고, 보관소에 없는 예전 복사본은 지운다."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    wanted = {str(meta["file"]) for meta in metas}
+    for stale in target_dir.glob("*.json.gz"):
+        if stale.name not in wanted:
+            stale.unlink()
+    for name in sorted(wanted):
+        shutil.copyfile(source_dir / name, target_dir / name)
+
+
+def write_game_bundle(
+    sections: GameSections,
+    out_dir: Path,
+    *,
+    history_dir: Path | None = DEFAULT_HISTORY_DIR,
+    capture_history: bool = False,
+    captured_at: int | None = None,
+    snapshot_label: str | None = None,
+) -> dict[str, Any]:
+    """섹션에 요약·버전 이력을 붙여 번들 파일(gzip JSON, details.sqlite, history)을 쓴다.
+
+    capture_history면 현재 내용을 먼저 보관소에 스냅샷으로 추가한다(같은 내용이면 그대로).
+    """
+    started = time.perf_counter()
+    game = sections.game
+    index, details = sections.index, sections.details
+    _attach_summaries(sections)
+
+    content = project_snapshot(
+        game,
+        items=details["items"],
+        gems=details["gems"],
+        socketables=details["socketables"],
+        tree_layout=sections.tree_layout,
+    )
+    current_digest = snapshot_digest(content)
+    if capture_history:
+        if history_dir is None:
+            raise ValueError("스냅샷을 보관하려면 history_dir가 필요합니다")
+        capture_snapshot(
+            history_dir,
+            game,
+            content,
+            pob_version=sections.pob_version,
+            tree_version=sections.tree_version,
+            source_revision=sections.source_revision,
+            captured_at=captured_at,
+            label=snapshot_label,
+        )
+    del content
+
+    metas = load_archive(history_dir, game) if history_dir is not None else []
+    game_dir = out_dir / game
+    snapshot_history = build_snapshot_history(
+        history_dir / game if history_dir is not None else game_dir, game, metas
+    )
+    if history_dir is not None:
+        _copy_snapshot_files(history_dir / game, game_dir / "history", metas)
+    current_snapshot_id = (
+        metas[-1]["snapshotId"]
+        if metas and metas[-1]["sha256"] == current_digest
+        else None
+    )
+    if metas and current_snapshot_id is None:
+        _LOG.warning(
+            "%s 번들 내용이 최신 스냅샷 %s와 다릅니다. 새 버전이면 --capture-history로 보관하세요",
+            game,
+            metas[-1]["snapshotId"],
+        )
+
+    rows_by_id = {
+        category: {row["id"]: row for row in index[category]}
+        for category in _DETAIL_CATEGORIES
+    }
+    legacy_items = 0
+    legacy_skipped: Counter[str] = Counter()
+    legacy_unchanged = 0
+    for category in _DETAIL_CATEGORIES:
+        for detail_id, detail in details[category].items():
+            entries = list(snapshot_history.entries.get((category, detail_id), []))
+            if category == "items":
+                legacy = pob_variant_history(detail)
+                if legacy.skipped:
+                    legacy_skipped[legacy.skipped] += 1
+                legacy_unchanged += legacy.unchanged_transitions
+                if legacy.entries:
+                    legacy_items += 1
+                    rows_by_id["items"][detail_id]["hasLegacyHistory"] = True
+                    entries.extend(legacy.entries)
+            if entries:
+                detail["history"] = entries
+
+    latest_diff: dict[str, Any] | None = None
+    if snapshot_history.latest is not None:
+        from_meta, to_meta, diff = snapshot_history.latest
+        latest_diff = build_patch_payload(
+            game,
+            from_meta=from_meta,
+            to_meta=to_meta,
+            diff=diff,
+            index_rows={
+                (category, row_id): row
+                for category, rows in rows_by_id.items()
+                for row_id, row in rows.items()
+            },
+        )
+        for entry in diff["entries"]:
+            row = rows_by_id.get(entry["category"], {}).get(entry["id"])
+            if row is not None and entry["direction"] != "removed":
+                row["latestChange"] = entry["direction"]
+
+    counts = {category: len(index[category]) for category in _DETAIL_CATEGORIES}
+    index_payload: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
         "game": game,
-        "source": source_tag,
-        "pobVersion": pob_version,
-        "treeVersion": tree_version,
+        "source": sections.source_tag,
+        "pobVersion": sections.pob_version,
+        "treeVersion": sections.tree_version,
         "counts": counts,
-        "items": items_index,
-        "gems": gems_index,
-        "socketables": socks_index,
+        "items": index["items"],
+        "gems": index["gems"],
+        "socketables": index["socketables"],
+    }
+    if metas:
+        latest = metas[-1]
+        index_payload["historyMeta"] = {
+            "snapshotCount": len(metas),
+            "latestSnapshotId": latest["snapshotId"],
+            "latestLabel": latest["label"],
+            "latestCapturedAt": latest["capturedAt"],
+            "latestDiffCounts": latest_diff["counts"] if latest_diff else None,
+            "currentSnapshotId": current_snapshot_id,
+        }
+    history_payload = {
+        "schemaVersion": SCHEMA_VERSION,
+        "game": game,
+        "snapshots": metas,
+        "latestDiff": latest_diff,
+        "currentSnapshotId": current_snapshot_id,
     }
 
-    game_dir = out_dir / game
     files_meta = {
         "index": _write_gzip_artifact(game_dir / "index.json.gz", index_payload),
-        "items": _write_gzip_artifact(game_dir / "items.json.gz", items_details),
-        "gems": _write_gzip_artifact(game_dir / "gems.json.gz", gems_details),
+        "items": _write_gzip_artifact(game_dir / "items.json.gz", details["items"]),
+        "gems": _write_gzip_artifact(game_dir / "gems.json.gz", details["gems"]),
         "socketables": _write_gzip_artifact(
-            game_dir / "socketables.json.gz", socks_details
+            game_dir / "socketables.json.gz", details["socketables"]
         ),
         "treeLayout": _write_gzip_artifact(
-            game_dir / "tree-layout.json.gz", tree_layout
+            game_dir / "tree-layout.json.gz", sections.tree_layout
         ),
+        "history": _write_gzip_artifact(game_dir / "history.json.gz", history_payload),
+        "detailsSqlite": _write_details_sqlite(game_dir / "details.sqlite", details),
     }
+    if sections.export_errors:
+        _LOG.warning(
+            "%s DB 추출에서 %d건을 건너뛰었습니다(manifest.exportErrors 참고)",
+            game,
+            len(sections.export_errors),
+        )
 
     manifest = {
         "schemaVersion": SCHEMA_VERSION,
         "game": game,
-        "source": source_tag,
-        "pobVersion": pob_version,
-        "treeVersion": tree_version,
-        "treeStamp": tree_stamp,
+        "source": sections.source_tag,
+        "pobVersion": sections.pob_version,
+        "treeVersion": sections.tree_version,
+        "treeStamp": sections.tree_stamp,
+        "sourceRevision": sections.source_revision,
         "generatedAt": int(time.time()),
         "counts": counts,
-        "overlays": overlays_meta,
+        "overlays": sections.overlays,
+        "exportErrors": sections.export_errors,
+        "history": {
+            "snapshots": metas,
+            "currentSnapshotId": current_snapshot_id,
+            "currentSha256": current_digest,
+            "legacy": {
+                "items": legacy_items,
+                "skipped": dict(sorted(legacy_skipped.items())),
+                "unchangedTransitions": legacy_unchanged,
+            },
+        },
         "files": files_meta,
     }
     (game_dir / "manifest.json").write_bytes(
@@ -665,15 +1089,39 @@ def build_game_bundle(
 
     elapsed = time.perf_counter() - started
     _LOG.info(
-        "Built %s DB bundle in %.2fs (items=%d, gems=%d, socketables=%d, index=%.1fKB gz)",
+        "Wrote %s DB bundle in %.2fs (items=%d, gems=%d, socketables=%d, snapshots=%d)",
         game,
         elapsed,
         counts["items"],
         counts["gems"],
         counts["socketables"],
-        files_meta["index"]["gzipBytes"] / 1024,
+        len(metas),
     )
     return manifest
+
+
+def build_game_bundle(
+    game: GameId,
+    out_dir: Path,
+    *,
+    i18n_dir: Path | None = None,
+    overlay_dir: Path | None = None,
+    include_icons: bool = True,
+    item_assets: ItemAssets | None = None,
+    history_dir: Path | None = DEFAULT_HISTORY_DIR,
+    capture_history: bool = False,
+) -> dict[str, Any]:
+    """단일 게임(poe1/poe2)의 정적 도감 번들과 트리 레이아웃 스냅샷을 빌드한다."""
+    sections = export_game_sections(
+        game,
+        i18n_dir=i18n_dir,
+        overlay_dir=overlay_dir,
+        include_icons=include_icons,
+        item_assets=item_assets,
+    )
+    return write_game_bundle(
+        sections, out_dir, history_dir=history_dir, capture_history=capture_history
+    )
 
 
 def build_bundles(
@@ -683,6 +1131,9 @@ def build_bundles(
     i18n_dir: Path | None = None,
     overlay_dir: Path | None = None,
     include_icons: bool = True,
+    history_dir: Path | None = DEFAULT_HISTORY_DIR,
+    capture_history: bool = False,
+    from_bundle: Path | None = None,
 ) -> dict[GameId, dict[str, Any]]:
     target_games: list[GameId]
     if games is None:
@@ -692,9 +1143,18 @@ def build_bundles(
     else:
         target_games = list(games)
 
-    artwork = ItemAssets() if include_icons else None
+    artwork = ItemAssets() if include_icons and from_bundle is None else None
     results: dict[GameId, dict[str, Any]] = {}
     for game in target_games:
+        if from_bundle is not None:
+            sections = load_game_sections(from_bundle, game)
+            results[game] = write_game_bundle(
+                sections,
+                out_dir,
+                history_dir=history_dir,
+                capture_history=capture_history,
+            )
+            continue
         if game == "poe2" and not has_poe2_checkout():
             _LOG.warning("Skipping poe2 DB bundle: PoB2 checkout not available")
             continue
@@ -705,6 +1165,8 @@ def build_bundles(
             overlay_dir=overlay_dir,
             include_icons=include_icons,
             item_assets=artwork,
+            history_dir=history_dir,
+            capture_history=capture_history,
         )
     return results
 
@@ -743,7 +1205,31 @@ def main(argv: Iterable[str] | None = None) -> int:
         action="store_true",
         help="RePoE 아이콘 URL 조회를 건너뛴다(오프라인 환경용)",
     )
+    parser.add_argument(
+        "--history-dir",
+        type=Path,
+        default=DEFAULT_HISTORY_DIR,
+        help="버전 스냅샷 보관소 (기본값: pob_ai/web/data/db_history)",
+    )
+    parser.add_argument(
+        "--capture-history",
+        action="store_true",
+        help="빌드한 내용을 보관소에 새 버전 스냅샷으로 추가한다(같은 내용이면 그대로)",
+    )
+    parser.add_argument(
+        "--from-bundle",
+        type=Path,
+        default=None,
+        help="엔진 대신 이미 빌드된 번들의 섹션을 다시 쓴다(이력·요약 필드만 새로 계산)",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.from_bundle is not None and (
+        args.overlay_dir is not None or args.i18n_dir is not None or args.skip_icons
+    ):
+        parser.error(
+            "--from-bundle은 기존 번들의 이름·아이콘·오버레이를 그대로 쓰므로 "
+            "--overlay-dir, --i18n-dir, --skip-icons와 함께 쓸 수 없습니다"
+        )
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     manifests = build_bundles(
@@ -752,6 +1238,9 @@ def main(argv: Iterable[str] | None = None) -> int:
         i18n_dir=args.i18n_dir,
         overlay_dir=args.overlay_dir,
         include_icons=not args.skip_icons,
+        history_dir=args.history_dir,
+        capture_history=args.capture_history,
+        from_bundle=args.from_bundle,
     )
     for game, m in manifests.items():
         idx_kb = m["files"]["index"]["gzipBytes"] / 1024
@@ -759,10 +1248,18 @@ def main(argv: Iterable[str] | None = None) -> int:
         gems_kb = m["files"]["gems"]["gzipBytes"] / 1024
         socks_kb = m["files"]["socketables"]["gzipBytes"] / 1024
         tree_kb = m["files"]["treeLayout"]["gzipBytes"] / 1024
+        sqlite_kb = m["files"]["detailsSqlite"]["bytes"] / 1024
+        history = m["history"]
+        errors = m["exportErrors"]
         print(
             f"[{game}] counts={m['counts']} tree={m['treeVersion']} "
             f"gz(KB): index={idx_kb:.1f} items={items_kb:.1f} gems={gems_kb:.1f} "
-            f"socketables={socks_kb:.1f} treeLayout={tree_kb:.1f}"
+            f"socketables={socks_kb:.1f} treeLayout={tree_kb:.1f} details.sqlite={sqlite_kb:.1f}"
+        )
+        print(
+            f"[{game}] snapshots={len(history['snapshots'])} "
+            f"current={history['currentSnapshotId']} legacy={history['legacy']} "
+            f"exportErrors={'unknown' if errors is None else len(errors)}"
         )
     return 0
 

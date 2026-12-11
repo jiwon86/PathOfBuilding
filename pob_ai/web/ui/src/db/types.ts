@@ -2,7 +2,37 @@ import type { GameId, GemSocketColor, GemTooltipData, ItemSummary, SlotRuneEntry
 
 export type DbCategory = "items" | "gems" | "passives" | "socketables";
 
+export type DbSection = DbCategory | "history";
+export type ChangeDirection = "buff" | "nerf" | "adjusted" | "added" | "removed";
+export type DiffCounts = Record<ChangeDirection, number>;
+export interface DbHistoryMeta {
+  snapshotCount: number; latestSnapshotId: string; latestLabel: string; latestCapturedAt: number; latestDiffCounts?: DiffCounts | null;
+}
+export interface DbDiffChange {
+  field: string; kind: "modified" | "added" | "removed"; before?: string | number | null; after?: string | number | null;
+  numericDelta?: number | null; numericPct?: number | null; direction: "buff" | "nerf" | "adjusted";
+}
+export interface DbHistoryEntry {
+  fromVersion: string; toVersion: string; fromLabel: string; toLabel: string; source: "snapshot" | "pob_variant";
+  capturedAt?: number | null; direction: ChangeDirection; changes: DbDiffChange[];
+}
+export interface DbSnapshotMeta {
+  snapshotId: string; pobVersion: string; treeVersion: string; sourceRevision: string; capturedAt: number; label: string;
+  counts: Record<DbCategory, number>;
+}
+export interface DbDiffEntry {
+  category: DbCategory; id: string; name: string; nameKo?: string | null; iconUrl?: string | null; direction: ChangeDirection; changes: DbDiffChange[];
+}
+export interface DbPatchDiff {
+  schemaVersion: number; game: GameId; fromSnapshotId: string; toSnapshotId: string; fromLabel: string; toLabel: string;
+  counts: DiffCounts; entries: DbDiffEntry[];
+}
+export interface DbHistory {
+  schemaVersion: number; game: GameId; snapshots: DbSnapshotMeta[]; latestDiff?: DbPatchDiff | null;
+}
+
 interface DbRow {
+  latestChange?: Exclude<ChangeDirection, "removed"> | null;
   id: string;
   name: string;
   nameKo?: string | null;
@@ -18,8 +48,12 @@ export interface DbItemRow extends DbRow {
   league?: string | null;
   variantCount?: number;
   changesPassiveTree?: boolean;
+  defenceType?: string | null;
+  summaryLines?: string[];
+  hasLegacyHistory?: boolean;
 }
 export interface DbGemRow extends DbRow {
+  summaryLine?: string | null;
   support: boolean;
   color: GemSocketColor;
   tags: string[];
@@ -41,6 +75,7 @@ export interface DbSocketableRow extends DbRow {
   summaryLine?: string | null;
 }
 export interface DbIndex {
+  historyMeta?: DbHistoryMeta;
   schemaVersion: number;
   game: GameId;
   source: string;
@@ -59,6 +94,7 @@ export interface DbItemDetail {
   itemType: string;
   slotGroup: string;
   variants?: Array<{ index: number; label: string; item: ItemSummary }>;
+  history?: DbHistoryEntry[];
   datamined?: Record<string, unknown> | null;
 }
 export interface DbGemLevel {
@@ -95,6 +131,7 @@ export interface DbGemDetail {
   defaultQuality?: number;
   availableQualities?: number[];
   qualityTooltips?: Record<string, Record<string, GemTooltipData>>;
+  history?: DbHistoryEntry[];
   datamined?: Record<string, unknown> | null;
 }
 export interface DbSocketableDetail {
@@ -105,5 +142,6 @@ export interface DbSocketableDetail {
   runeBySlot?: Record<string, SlotRuneEntry>;
   slotOrder?: string[];
   item?: ItemSummary | null;
+  history?: DbHistoryEntry[];
   datamined?: Record<string, unknown> | null;
 }

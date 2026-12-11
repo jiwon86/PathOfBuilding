@@ -10,10 +10,13 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import threading
 from typing import Any, Literal
 
 from pob_ai.games import GameId
+
+from .db_diff import SnapshotMismatchError, build_patch_payload, diff_snapshots
 
 DbCategory = Literal["items", "gems", "socketables"]
 
@@ -24,7 +27,9 @@ SCHEMA_VERSION = 1
 VALID_DB_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,120}$")
 _VALID_CATEGORIES: frozenset[str] = frozenset({"items", "gems", "socketables"})
 _MAX_DETAIL_BLOB_CACHE = 512
+_MAX_DIFF_BLOB_CACHE = 16
 _MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+_DETAILS_QUERY = "SELECT etag, gzipped FROM details WHERE category = ? AND id = ?"
 
 
 class DbUnavailableError(RuntimeError):
@@ -56,6 +61,32 @@ def _encode_blob(raw: bytes, *, gzipped: bytes | None = None) -> EncodedDbBlob:
     return EncodedDbBlob(etag=etag, raw=raw, gzipped=compressed)
 
 
+def read_verified_gzip(path: Path, meta: Any, *, what: str) -> tuple[bytes, bytes]:
+    """gzip 파일을 읽어 풀고, 매니페스트 항목의 원문 크기·sha256과 다르면 DbUnavailableError를 낸다.
+
+    번들 파일과 버전 스냅샷 파일이 같은 무결성 규칙(원문 기준 bytes·sha256)을 쓴다.
+    """
+    if not path.is_file():
+        raise DbUnavailableError(f"{what} 파일이 없습니다: {path.name}")
+    try:
+        compressed = path.read_bytes()
+        raw = gzip.decompress(compressed)
+    except (OSError, EOFError, ValueError) as exc:
+        raise DbUnavailableError(f"{what} 파일을 읽지 못했습니다: {path.name}") from exc
+    if len(raw) > _MAX_BUNDLE_BYTES:
+        raise DbUnavailableError(f"{what} 파일 크기 제한을 초과했습니다: {path.name}")
+    if isinstance(meta, dict):
+        expected_bytes = meta.get("bytes")
+        expected_sha = meta.get("sha256")
+        if (isinstance(expected_bytes, int) and len(raw) != expected_bytes) or (
+            isinstance(expected_sha, str) and sha256(raw).hexdigest() != expected_sha
+        ):
+            raise DbUnavailableError(
+                f"{what} 파일 무결성 검증에 실패했습니다: {path.name}"
+            )
+    return raw, compressed
+
+
 def _has_manifest(directory: Path) -> bool:
     return any(
         (directory / game / "manifest.json").is_file() for game in ("poe2", "poe1")
@@ -85,11 +116,23 @@ class DbStore:
         self._manifests: dict[GameId, dict[str, Any]] = {}
         self._index_blobs: dict[GameId, EncodedDbBlob] = {}
         # 상세 JSON을 ID별 UTF-8 직렬화 바이트 사전으로 보관해 Python 객체 메모리 점유를 최소화한다.
+        # details.sqlite가 없는 구버전 번들에서만 쓴다.
         self._detail_tables: dict[tuple[GameId, DbCategory], dict[str, bytes]] = {}
         self._detail_blobs: OrderedDict[
             tuple[GameId, DbCategory, str], EncodedDbBlob
         ] = OrderedDict()
         self._tree_layout_blobs: dict[GameId, tuple[str, EncodedDbBlob]] = {}
+        # 같은 파일을 동시에 처음 읽는 요청이 각자 파싱하지 않도록 키마다 한 번만 읽는다.
+        self._load_locks: dict[tuple[str, ...], threading.Lock] = {}
+        self._details_dbs: dict[
+            GameId, tuple[sqlite3.Connection, threading.Lock] | None
+        ] = {}
+        self._history_blobs: dict[GameId, EncodedDbBlob] = {}
+        self._diff_blobs: OrderedDict[tuple[GameId, str, str], EncodedDbBlob] = (
+            OrderedDict()
+        )
+        # 스냅샷 비교는 한 번에 하나만 계산해 임의의 버전 쌍 요청이 CPU·메모리를 나눠 쓰지 않게 한다.
+        self._diff_lock = threading.Lock()
 
     @property
     def bundle_dir(self) -> Path:
@@ -110,47 +153,32 @@ class DbStore:
                 return cached
         path = self._game_dir(game) / "manifest.json"
         if not path.is_file():
-            raise DbUnavailableError(
-                f"{game} 도감 번들이 준비되지 않았습니다 ({path})"
-            )
+            raise DbUnavailableError(f"{game} DB 번들이 준비되지 않았습니다 ({path})")
         try:
             data = json.loads(path.read_bytes())
         except (OSError, ValueError, RecursionError) as exc:
-            raise DbUnavailableError(f"{game} 도감 매니페스트를 읽지 못했습니다") from exc
+            raise DbUnavailableError(
+                f"{game} DB 매니페스트를 읽지 못했습니다"
+            ) from exc
         if (
             not isinstance(data, dict)
             or data.get("schemaVersion") != SCHEMA_VERSION
             or data.get("game") != game
         ):
-            raise DbUnavailableError(f"{game} 도감 매니페스트 형식이 올바르지 않습니다")
+            raise DbUnavailableError(f"{game} DB 매니페스트 형식이 올바르지 않습니다")
         with self._lock:
             self._manifests[game] = data
             return data
 
-    def _read_gzip_file(self, game: GameId, file_key: str, filename: str) -> tuple[bytes, bytes]:
+    def _read_gzip_file(
+        self, game: GameId, file_key: str, filename: str
+    ) -> tuple[bytes, bytes]:
         manifest = self.manifest(game)
         files = manifest.get("files")
         meta = files.get(file_key) if isinstance(files, dict) else None
-        path = self._game_dir(game) / filename
-        if not path.is_file():
-            raise DbUnavailableError(f"{game} 도감 파일이 없습니다: {filename}")
-        try:
-            compressed = path.read_bytes()
-            raw = gzip.decompress(compressed)
-        except (OSError, EOFError, ValueError) as exc:
-            raise DbUnavailableError(f"{game} 도감 파일을 읽지 못했습니다: {filename}") from exc
-        if len(raw) > _MAX_BUNDLE_BYTES:
-            raise DbUnavailableError(f"{game} 도감 파일 크기 제한을 초과했습니다: {filename}")
-        if isinstance(meta, dict):
-            expected_bytes = meta.get("bytes")
-            expected_sha = meta.get("sha256")
-            if (
-                isinstance(expected_bytes, int) and len(raw) != expected_bytes
-            ) or (
-                isinstance(expected_sha, str) and sha256(raw).hexdigest() != expected_sha
-            ):
-                raise DbUnavailableError(f"{game} 도감 파일 무결성 검증에 실패했습니다: {filename}")
-        return raw, compressed
+        return read_verified_gzip(
+            self._game_dir(game) / filename, meta, what=f"{game} DB"
+        )
 
     def get_index_blob(self, game: GameId) -> EncodedDbBlob:
         """도감 검색 인덱스 JSON의 사전 압축 바이트와 ETag를 반환한다."""
@@ -164,53 +192,135 @@ class DbStore:
             self._index_blobs[game] = blob
             return blob
 
+    def _key_lock(self, *key: str) -> threading.Lock:
+        with self._lock:
+            return self._load_locks.setdefault(key, threading.Lock())
+
     def _load_detail_table(
         self, game: GameId, category: DbCategory
     ) -> dict[str, bytes]:
-        if category not in _VALID_CATEGORIES:
-            raise ValueError(f"유효하지 않은 도감 카테고리입니다: {category!r}")
         key = (game, category)
         with self._lock:
             cached = self._detail_tables.get(key)
             if cached is not None:
                 return cached
-        raw, _ = self._read_gzip_file(game, category, f"{category}.json.gz")
-        try:
-            parsed = json.loads(raw)
-        except (ValueError, RecursionError) as exc:
+        with self._key_lock("detailTable", game, category):
+            with self._lock:
+                cached = self._detail_tables.get(key)
+                if cached is not None:
+                    return cached
+            raw, _ = self._read_gzip_file(game, category, f"{category}.json.gz")
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
+                raise DbUnavailableError(
+                    f"{game} {category} DB JSON을 파싱하지 못했습니다"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise DbUnavailableError(
+                    f"{game} {category} DB 형식이 올바르지 않습니다"
+                )
+            # ID별 완성 JSON 바이트만 보관해 요청 시 재직렬화 비용과 힙 객체 수를 동시에 줄인다.
+            table: dict[str, bytes] = {}
+            for item_id, payload in parsed.items():
+                if isinstance(item_id, str) and VALID_DB_ID.fullmatch(item_id):
+                    table[item_id] = _json_bytes(payload)
+            del parsed
+            with self._lock:
+                self._detail_tables[key] = table
+                return table
+
+    def _open_details_db(self, game: GameId, meta: Any) -> sqlite3.Connection:
+        if not isinstance(meta, dict) or not isinstance(meta.get("file"), str):
             raise DbUnavailableError(
-                f"{game} {category} 도감 JSON을 파싱하지 못했습니다"
-            ) from exc
-        if not isinstance(parsed, dict):
-            raise DbUnavailableError(
-                f"{game} {category} 도감 형식이 올바르지 않습니다"
+                f"{game} DB details.sqlite 정보가 올바르지 않습니다"
             )
-        # ID별 완성 JSON 바이트만 보관해 요청 시 재직렬화 비용과 힙 객체 수를 동시에 줄인다.
-        table: dict[str, bytes] = {}
-        for item_id, payload in parsed.items():
-            if isinstance(item_id, str) and VALID_DB_ID.fullmatch(item_id):
-                table[item_id] = _json_bytes(payload)
+        path = self._game_dir(game) / meta["file"]
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise DbUnavailableError(
+                f"{game} DB 파일을 읽지 못했습니다: {path.name}"
+            ) from exc
+        if len(data) != meta.get("bytes") or sha256(data).hexdigest() != meta.get(
+            "sha256"
+        ):
+            raise DbUnavailableError(
+                f"{game} DB 파일 무결성 검증에 실패했습니다: {path.name}"
+            )
+        del data
+        try:
+            connection = sqlite3.connect(
+                f"{path.resolve().as_uri()}?mode=ro&immutable=1",
+                uri=True,
+                check_same_thread=False,
+            )
+            connection.execute("SELECT 1 FROM details LIMIT 1").fetchall()
+        except sqlite3.Error as exc:
+            raise DbUnavailableError(
+                f"{game} DB details.sqlite를 열지 못했습니다"
+            ) from exc
+        return connection
+
+    def _details_db(
+        self, game: GameId
+    ) -> tuple[sqlite3.Connection, threading.Lock] | None:
+        """ID별 상세 SQLite(읽기 전용). 매니페스트에 없으면 구버전 번들이라 None."""
         with self._lock:
-            self._detail_tables[key] = table
-            return table
+            if game in self._details_dbs:
+                return self._details_dbs[game]
+        files = self.manifest(game).get("files")
+        meta = files.get("detailsSqlite") if isinstance(files, dict) else None
+        with self._key_lock("detailsSqlite", game):
+            with self._lock:
+                if game in self._details_dbs:
+                    return self._details_dbs[game]
+            opened = (
+                None
+                if meta is None
+                else (self._open_details_db(game, meta), threading.Lock())
+            )
+            with self._lock:
+                self._details_dbs[game] = opened
+                return opened
 
     def get_detail_blob(
         self, game: GameId, category: DbCategory, item_id: str
     ) -> EncodedDbBlob | None:
         """단건 상세 JSON의 ETag·gzip 바이트를 반환한다. 없는 ID는 None."""
+        if category not in _VALID_CATEGORIES:
+            raise ValueError(f"유효하지 않은 DB 카테고리입니다: {category!r}")
         if not isinstance(item_id, str) or VALID_DB_ID.fullmatch(item_id) is None:
-            raise InvalidDbIdError(f"올바르지 않은 도감 ID 형식입니다: {item_id!r}")
+            raise InvalidDbIdError(f"올바르지 않은 DB ID 형식입니다: {item_id!r}")
         cache_key = (game, category, item_id)
         with self._lock:
             hit = self._detail_blobs.get(cache_key)
             if hit is not None:
                 self._detail_blobs.move_to_end(cache_key)
                 return hit
-        table = self._load_detail_table(game, category)
-        raw = table.get(item_id)
-        if raw is None:
-            return None
-        blob = _encode_blob(raw)
+        details_db = self._details_db(game)
+        if details_db is not None:
+            connection, connection_lock = details_db
+            try:
+                with connection_lock:
+                    row = connection.execute(
+                        _DETAILS_QUERY, (category, item_id)
+                    ).fetchone()
+                if row is None:
+                    return None
+                etag, gzipped = str(row[0]), bytes(row[1])
+                blob = EncodedDbBlob(
+                    etag=etag, raw=gzip.decompress(gzipped), gzipped=gzipped
+                )
+            except (sqlite3.Error, OSError, EOFError) as exc:
+                raise DbUnavailableError(
+                    f"{game} {category} DB 상세를 읽지 못했습니다: {item_id}"
+                ) from exc
+        else:
+            raw = self._load_detail_table(game, category).get(item_id)
+            if raw is None:
+                return None
+            blob = _encode_blob(raw)
         with self._lock:
             self._detail_blobs[cache_key] = blob
             self._detail_blobs.move_to_end(cache_key)
@@ -277,3 +387,123 @@ class DbStore:
         if not isinstance(data, dict):
             return None
         return tree_version, data
+
+    def snapshot_metas(self, game: GameId) -> list[dict[str, Any]]:
+        """번들에 들어 있는 버전 스냅샷 메타데이터(캡처 순서). 이력이 없는 번들은 빈 목록."""
+        history = self.manifest(game).get("history")
+        if history is None:
+            return []
+        snapshots = history.get("snapshots") if isinstance(history, dict) else None
+        if not isinstance(snapshots, list) or not all(
+            isinstance(meta, dict) for meta in snapshots
+        ):
+            raise DbUnavailableError(
+                f"{game} DB 매니페스트의 이력 형식이 올바르지 않습니다"
+            )
+        return list(snapshots)
+
+    def get_history_blob(self, game: GameId) -> EncodedDbBlob:
+        """스냅샷 목록과 최근 패치 비교(history.json.gz)의 압축 바이트와 ETag를 반환한다."""
+        with self._lock:
+            cached = self._history_blobs.get(game)
+            if cached is not None:
+                return cached
+        raw, compressed = self._read_gzip_file(game, "history", "history.json.gz")
+        blob = _encode_blob(raw, gzipped=compressed)
+        with self._lock:
+            self._history_blobs[game] = blob
+            return blob
+
+    def _read_snapshot(self, game: GameId, meta: dict[str, Any]) -> dict[str, Any]:
+        snapshot_id = meta.get("snapshotId")
+        if (
+            not isinstance(snapshot_id, str)
+            or VALID_DB_ID.fullmatch(snapshot_id) is None
+            or meta.get("file") != f"{snapshot_id}.json.gz"
+            or not isinstance(meta.get("sha256"), str)
+        ):
+            raise DbUnavailableError(f"{game} 스냅샷 메타데이터가 올바르지 않습니다")
+        raw, _ = read_verified_gzip(
+            self._game_dir(game) / "history" / f"{snapshot_id}.json.gz",
+            meta,
+            what=f"{game} 스냅샷",
+        )
+        try:
+            content = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise DbUnavailableError(
+                f"{game} 스냅샷 {snapshot_id}을 파싱하지 못했습니다"
+            ) from exc
+        if not isinstance(content, dict) or content.get("game") != game:
+            raise DbUnavailableError(
+                f"{game} 스냅샷 {snapshot_id} 형식이 올바르지 않습니다"
+            )
+        return content
+
+    def _index_rows(self, game: GameId) -> dict[tuple[str, str], dict[str, Any]]:
+        try:
+            index = json.loads(self.get_index_blob(game).raw)
+        except (ValueError, RecursionError) as exc:
+            raise DbUnavailableError(
+                f"{game} DB 인덱스를 파싱하지 못했습니다"
+            ) from exc
+        return {
+            (category, row["id"]): row
+            for category in _VALID_CATEGORIES
+            for row in index.get(category) or []
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+
+    def _cached_diff(self, key: tuple[GameId, str, str]) -> EncodedDbBlob | None:
+        with self._lock:
+            hit = self._diff_blobs.get(key)
+            if hit is not None:
+                self._diff_blobs.move_to_end(key)
+            return hit
+
+    def get_diff_blob(
+        self, game: GameId, from_id: str, to_id: str
+    ) -> EncodedDbBlob | None:
+        """두 버전 스냅샷의 항목별 변경(DbPatchDiffPayload). 없는 스냅샷 ID면 None."""
+        for snapshot_id in (from_id, to_id):
+            if (
+                not isinstance(snapshot_id, str)
+                or VALID_DB_ID.fullmatch(snapshot_id) is None
+            ):
+                raise InvalidDbIdError(
+                    f"올바르지 않은 스냅샷 ID 형식입니다: {snapshot_id!r}"
+                )
+        if from_id == to_id:
+            raise InvalidDbIdError("비교할 두 스냅샷 ID가 같습니다")
+        key = (game, from_id, to_id)
+        hit = self._cached_diff(key)
+        if hit is not None:
+            return hit
+        metas = {meta.get("snapshotId"): meta for meta in self.snapshot_metas(game)}
+        from_meta, to_meta = metas.get(from_id), metas.get(to_id)
+        if from_meta is None or to_meta is None:
+            return None
+        with self._diff_lock:
+            hit = self._cached_diff(key)
+            if hit is not None:
+                return hit
+            before = self._read_snapshot(game, from_meta)
+            after = self._read_snapshot(game, to_meta)
+            try:
+                diff = diff_snapshots(before, after)
+            except SnapshotMismatchError as exc:
+                raise DbUnavailableError(str(exc)) from exc
+            del before, after
+            payload = build_patch_payload(
+                game,
+                from_meta=from_meta,
+                to_meta=to_meta,
+                diff=diff,
+                index_rows=self._index_rows(game),
+            )
+            blob = _encode_blob(_json_bytes(payload))
+            with self._lock:
+                self._diff_blobs[key] = blob
+                while len(self._diff_blobs) > _MAX_DIFF_BLOB_CACHE:
+                    self._diff_blobs.popitem(last=False)
+            return blob

@@ -727,7 +727,7 @@ def create_app(
                 item_id,
             )
             if blob is None:
-                return _error_response(f"도감 항목을 찾을 수 없습니다: {item_id}", 404)
+                return _error_response(f"DB 항목을 찾을 수 없습니다: {item_id}", 404)
             return _encoded_json_response(
                 request,
                 raw=blob.raw,
@@ -748,6 +748,51 @@ def create_app(
 
     async def get_db_socketable_ep(request: Request) -> Response:
         return await _db_detail_response(request, "socketables")
+
+    async def get_db_history_ep(request: Request) -> Response:
+        try:
+            game = _parse_game(request.path_params["game"], allow_auto=False)
+            blob = await asyncio.to_thread(static_db.get_history_blob, game)  # type: ignore[arg-type]
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                etag=blob.etag,
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
+            )
+        except WebInputError as exc:
+            return _error_response(str(exc), 400)
+        except DbUnavailableError as exc:
+            return _error_response(str(exc), 503)
+
+    async def get_db_diff_ep(request: Request) -> Response:
+        try:
+            game = _parse_game(request.path_params["game"], allow_auto=False)
+            from_id = request.query_params.get("from")
+            to_id = request.query_params.get("to")
+            if not from_id or not to_id:
+                return _error_response("from과 to 스냅샷 ID가 모두 필요합니다", 400)
+            blob = await asyncio.to_thread(
+                static_db.get_diff_blob,
+                game,  # type: ignore[arg-type]
+                from_id,
+                to_id,
+            )
+            if blob is None:
+                return _error_response(
+                    f"DB 스냅샷을 찾을 수 없습니다: {from_id}, {to_id}", 404
+                )
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                etag=blob.etag,
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
+            )
+        except (WebInputError, InvalidDbIdError) as exc:
+            return _error_response(str(exc), 400)
+        except DbUnavailableError as exc:
+            return _error_response(str(exc), 503)
 
     async def get_game_tree_layout_ep(request: Request) -> Response:
         try:
@@ -2090,6 +2135,8 @@ def create_app(
         ),
         Route("/api/games/{game}/catalogue", get_catalogue_ep, methods=["GET"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
+        Route("/api/db/{game}/history", get_db_history_ep, methods=["GET"]),
+        Route("/api/db/{game}/diff", get_db_diff_ep, methods=["GET"]),
         Route("/api/db/{game}/items/{item_id}", get_db_item_ep, methods=["GET"]),
         Route("/api/db/{game}/gems/{item_id}", get_db_gem_ep, methods=["GET"]),
         Route(

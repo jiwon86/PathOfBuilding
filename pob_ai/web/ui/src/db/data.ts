@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, requestJson } from "../api";
 import type { GameId, TreeLayout } from "../types";
-import type { DbCategory, DbGemDetail, DbIndex, DbItemDetail, DbSocketableDetail } from "./types";
+import type { DbCategory, DbGemDetail, DbHistory, DbIndex, DbItemDetail, DbPatchDiff, DbSocketableDetail } from "./types";
 
 type Result<T> = { key: string; data: T; error?: undefined } | { key: string; error: unknown; data?: undefined };
 
@@ -30,7 +30,34 @@ export const indexPath = (game: GameId) => "/api/db/" + game + "/index";
 export async function readIndex(game: GameId, signal: AbortSignal) {
   const index = await requestJson<DbIndex>(indexPath(game), { signal });
   if (index.schemaVersion !== 1 || index.game !== game) throw new Error("Unsupported PoB database index");
+  setEdition(game, [index.historyMeta?.latestSnapshotId, index.pobVersion, index.treeVersion].join("/"));
   return index;
+}
+export const historyPath = (game: GameId) => "/api/db/" + game + "/history";
+export const diffPath = (game: GameId, from: string, to: string) =>
+  "/api/db/" + game + "/diff?" + new URLSearchParams({ from, to });
+
+function validDiff(diff: DbPatchDiff | null | undefined, game: GameId) {
+  return diff?.schemaVersion === 1 && diff.game === game && typeof diff.fromSnapshotId === "string"
+    && typeof diff.toSnapshotId === "string" && diff.counts && Array.isArray(diff.entries)
+    && diff.entries.every(e => e && typeof e.id === "string" && Array.isArray(e.changes));
+}
+export async function readHistory(game: GameId, signal: AbortSignal) {
+  const archive = await requestJson<DbHistory>(historyPath(game), { signal });
+  if (archive?.schemaVersion !== 1 || archive.game !== game || !Array.isArray(archive.snapshots)
+    || !archive.snapshots.every(s => s && typeof s.snapshotId === "string" && Number.isFinite(s.capturedAt) && s.counts
+      && [s.counts.items, s.counts.gems, s.counts.passives, s.counts.socketables].every(Number.isFinite))
+    || (archive.latestDiff != null && !validDiff(archive.latestDiff, game))) {
+    throw new Error("Unsupported PoB patch history response");
+  }
+  return archive;
+}
+export async function readPatchDiff(game: GameId, from: string, to: string, signal: AbortSignal) {
+  const diff = await requestJson<DbPatchDiff>(diffPath(game, from, to), { signal });
+  if (!validDiff(diff, game) || diff.fromSnapshotId !== from || diff.toSnapshotId !== to) {
+    throw new Error("Unsupported PoB patch comparison response");
+  }
+  return diff;
 }
 export function useDbTree(game: GameId, version: string | undefined, enabled: boolean) {
   const latest = useRef<Partial<Record<GameId, string>>>({});
@@ -43,11 +70,65 @@ export function useDbTree(game: GameId, version: string | undefined, enabled: bo
 }
 export type DbDetail = { category: "items"; value: DbItemDetail } | { category: "gems"; value: DbGemDetail }
   | { category: "socketables"; value: DbSocketableDetail };
+const MAX_DETAILS = 200;
+const details = new Map<string, DbDetail>();
+interface Pending { controller: AbortController; users: number; promise: Promise<DbDetail> }
+const inflight = new Map<string, Pending>();
+const editions = new Map<GameId, string>();
+
+function setEdition(game: GameId, edition: string) {
+  const prev = editions.get(game);
+  if (prev && prev !== edition) {
+    const prefix = "/api/db/" + game + "/";
+    for (const key of details.keys()) if (key.startsWith(prefix)) details.delete(key);
+    for (const [key, pending] of inflight) if (key.startsWith(prefix)) {
+      inflight.delete(key); pending.controller.abort();
+    }
+  }
+  editions.set(game, edition);
+}
+async function fetchDetail(path: string, category: DbCategory, signal: AbortSignal): Promise<DbDetail> {
+  if (category === "items") return { category, value: await requestJson<DbItemDetail>(path, { signal }) };
+  if (category === "gems") return { category, value: await requestJson<DbGemDetail>(path, { signal }) };
+  return { category: "socketables", value: await requestJson<DbSocketableDetail>(path, { signal }) };
+}
+function getDetail(path: string, category: DbCategory, signal: AbortSignal) {
+  const hit = details.get(path);
+  if (hit) { details.delete(path); details.set(path, hit); return Promise.resolve(hit); }
+  let pending = inflight.get(path);
+  if (!pending) {
+    const controller = new AbortController();
+    const promise = fetchDetail(path, category, controller.signal).then(detail => {
+      if (!controller.signal.aborted) {
+        if (details.size >= MAX_DETAILS) details.delete(details.keys().next().value!);
+        details.set(path, detail);
+      }
+      return detail;
+    }).finally(() => { if (inflight.get(path)?.controller === controller) inflight.delete(path); });
+    pending = { controller, promise, users: 0 };
+    inflight.set(path, pending);
+  }
+  const entry = pending;
+  entry.users++;
+  // A click unmounts the preview and mounts the dock in the same React commit.
+  const release = () => {
+    if (--entry.users !== 0) return;
+    queueMicrotask(() => {
+      if (entry.users === 0 && inflight.get(path) === entry) { inflight.delete(path); entry.controller.abort(); }
+    });
+  };
+  signal.addEventListener("abort", release, { once: true });
+  return entry.promise.finally(() => signal.removeEventListener("abort", release));
+}
+export function detailPath(game: GameId, category: DbCategory, id: string) {
+  return "/api/db/" + game + "/" + category + "/" + encodeURIComponent(id);
+}
+export function isDetailCached(game: GameId, category: DbCategory, id: string) {
+  return details.has(detailPath(game, category, id));
+}
 export function useDbDetail(game: GameId, category: DbCategory, id?: string) {
-  const path = id && category !== "passives" ? "/api/db/" + game + "/" + category + "/" + encodeURIComponent(id) : null;
-  return useDbResource<DbDetail>(path, async signal => {
-    if (category === "items") return { category, value: await requestJson<DbItemDetail>(path!, { signal }) };
-    if (category === "gems") return { category, value: await requestJson<DbGemDetail>(path!, { signal }) };
-    return { category: "socketables", value: await requestJson<DbSocketableDetail>(path!, { signal }) };
-  });
+  const path = id && category !== "passives" ? detailPath(game, category, id) : null;
+  const request = useDbResource<DbDetail>(path, signal => getDetail(path!, category, signal));
+  const cached = path ? details.get(path) : undefined;
+  return cached ? { ...request, data: cached, loading: false, error: undefined } : request;
 }

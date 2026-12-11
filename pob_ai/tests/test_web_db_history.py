@@ -1,0 +1,813 @@
+"""도감 버전 이력(스냅샷 보관·비교·PoB 변형 이력)과 상세 SQLite·단일 적재 회귀 테스트."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable
+import copy
+import gzip
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import shutil
+import threading
+from typing import Any
+
+import pytest
+from starlette.testclient import TestClient
+
+from pob_ai.engine import Engine
+from pob_ai.games import GameId
+from pob_ai.web import db_history
+from pob_ai.web.build_db_bundle import (
+    GameSections,
+    build_bundles,
+    load_game_sections,
+    write_game_bundle,
+)
+from pob_ai.web.db_diff import (
+    SnapshotMismatchError,
+    diff_entity,
+    diff_lines,
+    diff_snapshots,
+    entry_direction,
+)
+from pob_ai.web.db_history import (
+    HistoryArchiveError,
+    capture_snapshot,
+    load_archive,
+    pob_variant_history,
+    project_snapshot,
+    read_snapshot,
+)
+from pob_ai.web.db_store import (
+    LOCAL_DB_BUNDLE_DIR,
+    DbStore,
+    DbUnavailableError,
+    EncodedDbBlob,
+    InvalidDbIdError,
+)
+from pob_ai.web.server import create_app
+from pob_ai.web.sessions import has_poe2_checkout
+
+_GAMES: list[GameId] = ["poe1", "poe2"] if has_poe2_checkout() else ["poe1"]
+_POB = {"pob_version": "2.69.1", "tree_version": "3_30", "source_revision": "a" * 40}
+
+
+def _is_current_bundle(directory: Path, game: str) -> bool:
+    path = directory / game / "manifest.json"
+    if not path.is_file():
+        return False
+    manifest = json.loads(path.read_bytes())
+    return "detailsSqlite" in manifest.get("files", {}) and isinstance(
+        manifest.get("exportErrors"), list
+    )
+
+
+@pytest.fixture(scope="module")
+def db_bundle_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """현재 형식(details.sqlite·exportErrors)으로 빌드된 로컬 번들을 쓰고, 없으면 한 번 빌드한다."""
+    if all(_is_current_bundle(LOCAL_DB_BUNDLE_DIR, game) for game in _GAMES):
+        return LOCAL_DB_BUNDLE_DIR
+    out = tmp_path_factory.mktemp("db_bundle_v2")
+    build_bundles(out, games=_GAMES, include_icons=False)
+    return out
+
+
+def _forbid_engine(game: str) -> Any:
+    raise AssertionError(f"정적 도감 조회 중 Lua 엔진이 기동되어서는 안 됩니다: {game}")
+
+
+def _current_content(sections: GameSections) -> dict[str, Any]:
+    return project_snapshot(
+        sections.game,
+        items=sections.details["items"],
+        gems=sections.details["gems"],
+        socketables=sections.details["socketables"],
+        tree_layout=sections.tree_layout,
+    )
+
+
+def _shift_numbers(line: str, delta: int) -> str:
+    return re.sub(r"\d+", lambda m: str(max(1, int(m.group()) + delta)), line)
+
+
+def _previous_patch(
+    content: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, tuple[str, str]]]:
+    """현재 스냅샷에서 거꾸로 '지난 패치'를 만든다. 지난 패치→현재가 방향별로 한 건씩 바뀌게 한다."""
+    old = copy.deepcopy(content)
+    categories = old["categories"]
+    life = re.compile(r"^\+(?:\d+|\(\d+-\d+\)) to maximum Life$")
+    item_id, position = next(
+        (item_id, index)
+        for item_id, entity in sorted(categories["items"].items())
+        if not item_id.startswith("base--")
+        for index, line in enumerate(entity["lines"].get("explicits", []))
+        if life.fullmatch(line) and min(int(n) for n in re.findall(r"\d+", line)) > 10
+    )
+    explicits = categories["items"][item_id]["lines"]["explicits"]
+    explicits[position] = _shift_numbers(explicits[position], -10)
+    fireball = categories["gems"]["fireball"]["fields"]
+    cost = int(str(fireball["levels.20.cost"]).split()[0])
+    fireball["levels.20.cost"] = f"{cost - 5} Mana"
+    node_id = next(
+        node_id
+        for node_id, entity in sorted(categories["passives"].items())
+        if entity["lines"]
+    )
+    categories["passives"][node_id]["lines"]["stats"] = ["Test Rework Placeholder"]
+    added_id = sorted(categories["socketables"])[0]
+    del categories["socketables"][added_id]
+    categories["items"]["retired-test-unique"] = {
+        "name": "Retired Test Unique",
+        "fields": {},
+        "lines": {"explicits": ["+10 to maximum Life"]},
+    }
+    expected = {
+        "buff": ("items", item_id),
+        "nerf": ("gems", "fireball"),
+        "adjusted": ("passives", node_id),
+        "added": ("socketables", added_id),
+        "removed": ("items", "retired-test-unique"),
+    }
+    return old, expected
+
+
+@pytest.fixture(scope="module")
+def patched_bundle(
+    db_bundle_dir: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """'지난 패치' 스냅샷과 현재 스냅샷 두 개가 보관된 PoE1 번들(엔진 없이 기존 번들에서 다시 쓴다)."""
+    root = tmp_path_factory.mktemp("db_history_patch")
+    history_dir = root / "history"
+    sections = load_game_sections(db_bundle_dir, "poe1")
+    old, expected = _previous_patch(_current_content(sections))
+    previous = capture_snapshot(
+        history_dir, "poe1", old, captured_at=1_000, label="Previous", **_POB
+    )
+    manifest = write_game_bundle(
+        sections,
+        root / "bundle",
+        history_dir=history_dir,
+        capture_history=True,
+        captured_at=2_000,
+    )
+    current_id = manifest["history"]["currentSnapshotId"]
+    assert current_id == "poe1-2.69.1-3_30-r2"
+    return {
+        "dir": root / "bundle",
+        "history_dir": history_dir,
+        "from": previous.meta["snapshotId"],
+        "to": current_id,
+        "expected": expected,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 비교 엔진: 극성이 분명할 때만 buff/nerf, 나머지는 adjusted
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "direction"),
+    [
+        ("+50 to maximum Life", "+80 to maximum Life", "buff"),
+        ("+(50-60) to maximum Life", "+(40-50) to maximum Life", "nerf"),
+        ("+(10-16) to all Attributes", "+20 to all Attributes", "buff"),
+        ("-10% to Fire Resistance", "-20% to Fire Resistance", "nerf"),
+        ("20% reduced Mana Cost of Skills", "10% reduced Mana Cost of Skills", "nerf"),
+        (
+            "10% increased Mana Cost of Skills",
+            "20% increased Mana Cost of Skills",
+            "nerf",
+        ),
+        ("10% less Damage taken", "15% less Damage taken", "buff"),
+        ("10% increased Flask Charges used", "5% increased Flask Charges used", "buff"),
+        ("10% increased Attack Speed", "5% increased Attack Speed", "nerf"),
+        ("Adds 10 to 20 Fire Damage", "Adds 12 to 18 Fire Damage", "adjusted"),
+        ("Adds 10 to 20 Fire Damage", "Adds 12 to 24 Fire Damage", "buff"),
+        (
+            "Enemies take 10% increased Damage",
+            "Enemies take 15% increased Damage",
+            "adjusted",
+        ),
+        (
+            "10% of Physical Damage taken as Fire Damage",
+            "12% of Physical Damage taken as Fire Damage",
+            "adjusted",
+        ),
+    ],
+)
+def test_modified_line_direction(before: str, after: str, direction: str) -> None:
+    [change] = diff_lines("explicits", [before], [after])
+    assert change["kind"] == "modified"
+    assert (change["before"], change["after"]) == (before, after)
+    assert change["direction"] == direction
+
+
+def test_line_numeric_summary_and_lone_lines() -> None:
+    [life] = diff_lines("explicits", ["+50 to maximum Life"], ["+80 to maximum Life"])
+    assert (life["numericDelta"], life["numericPct"]) == (30, 60.0)
+    [ranged] = diff_lines(
+        "implicits",
+        ["(9-12)% increased Spell Damage"],
+        ["(10-14)% increased Spell Damage"],
+    )
+    assert (ranged["numericDelta"], ranged["numericPct"]) == (1.5, 14.29)
+
+    kept = ["+30 to maximum Life"]
+    assert diff_lines("explicits", kept, [*kept, "+20% to Fire Resistance"]) == [
+        {
+            "field": "explicits",
+            "kind": "added",
+            "after": "+20% to Fire Resistance",
+            "direction": "buff",
+        }
+    ]
+    assert diff_lines("explicits", [*kept, "+20% to Fire Resistance"], kept) == [
+        {
+            "field": "explicits",
+            "kind": "removed",
+            "before": "+20% to Fire Resistance",
+            "direction": "nerf",
+        }
+    ]
+    [cost] = diff_lines("explicits", [], ["10% increased Mana Cost of Skills"])
+    assert cost["direction"] == "nerf"
+    # 숫자 없는 줄이나 같은 필드에서 빠지고 들어온 줄(문구 리워크)은 방향을 판정하지 않는다.
+    reworded = diff_lines(
+        "explicits",
+        ["Cannot be Frozen", "+20 to maximum Life"],
+        ["Cannot be Ignited", "+20 to maximum Life"],
+    )
+    assert [(c["kind"], c["direction"]) for c in reworded] == [
+        ("removed", "adjusted"),
+        ("added", "adjusted"),
+    ]
+    # 같은 줄이 순서만 바뀌면 변경이 아니다.
+    assert diff_lines("explicits", ["A 1", "B 2"], ["B 2", "A 1"]) == []
+
+
+def test_entity_direction_requires_one_polarity() -> None:
+    before = {
+        "name": "X",
+        "fields": {"requirements.level": 40, "properties.armour": 100},
+        "lines": {},
+    }
+    stronger = {
+        "name": "X",
+        "fields": {"requirements.level": 30, "properties.armour": 120},
+        "lines": {},
+    }
+    mixed = {
+        "name": "X",
+        "fields": {"requirements.level": 50, "properties.armour": 120},
+        "lines": {},
+    }
+    assert entry_direction(diff_entity(before, stronger)) == "buff"
+    assert entry_direction(diff_entity(stronger, before)) == "nerf"
+    assert entry_direction(diff_entity(before, mixed)) == "adjusted"
+    assert entry_direction(diff_entity(before, before)) is None
+    gem_old = {
+        "name": "G",
+        "fields": {"levels.20.cost": "20 Mana", "levels.20.level": 20},
+        "lines": {},
+    }
+    gem_new = {
+        "name": "G",
+        "fields": {"levels.20.cost": "24 Mana", "levels.20.level": 20},
+        "lines": {},
+    }
+    [change] = diff_entity(gem_old, gem_new)
+    assert (change["field"], change["direction"], change["numericDelta"]) == (
+        "levels.20.cost",
+        "nerf",
+        4,
+    )
+
+
+def test_snapshot_diff_on_real_data(db_bundle_dir: Path) -> None:
+    """실제 번들의 스냅샷에서 만든 '지난 패치'와 비교하면 방향별로 정확히 한 건씩 나온다."""
+    content = _current_content(load_game_sections(db_bundle_dir, "poe1"))
+    assert diff_snapshots(content, copy.deepcopy(content))["entries"] == []
+    old, expected = _previous_patch(content)
+    diff = diff_snapshots(old, content)
+    assert diff["counts"] == {
+        "buff": 1,
+        "nerf": 1,
+        "adjusted": 1,
+        "added": 1,
+        "removed": 1,
+    }
+    found = {
+        entry["direction"]: (entry["category"], entry["id"])
+        for entry in diff["entries"]
+    }
+    assert found == expected
+
+    # 새 스냅샷에만 있는 필드(스냅샷 형식 확장)는 바뀐 것으로 세지 않는다.
+    extended = copy.deepcopy(content)
+    for entity in extended["categories"]["gems"].values():
+        entity["fields"]["newMetric"] = 1
+    assert diff_snapshots(content, extended)["entries"] == []
+
+    other_game = {**copy.deepcopy(content), "game": "poe2"}
+    with pytest.raises(SnapshotMismatchError):
+        diff_snapshots(content, other_game)
+
+
+# ---------------------------------------------------------------------------
+# 보관소: 캡처 멱등성, 개정 ID, 무결성
+# ---------------------------------------------------------------------------
+
+
+def test_capture_is_idempotent_and_revisions_changed_content(
+    db_bundle_dir: Path, tmp_path: Path
+) -> None:
+    content = _current_content(load_game_sections(db_bundle_dir, "poe1"))
+    history_dir = tmp_path / "history"
+    first = capture_snapshot(history_dir, "poe1", content, captured_at=100, **_POB)
+    assert first.created
+    assert first.meta["snapshotId"] == "poe1-2.69.1-3_30"
+    assert first.meta["label"] == "PoE1 3.30 · PoB 2.69.1"
+    assert first.meta["counts"]["passives"] > 1000
+    archive_bytes = (history_dir / "poe1" / "manifest.json").read_bytes()
+
+    # 버전 메타데이터만 다르고 내용이 같으면 아무것도 쓰지 않는다.
+    again = capture_snapshot(
+        history_dir,
+        "poe1",
+        copy.deepcopy(content),
+        pob_version="2.70.0",
+        tree_version="3_31",
+        source_revision="b" * 40,
+        captured_at=200,
+    )
+    assert not again.created
+    assert again.meta == first.meta
+    assert (history_dir / "poe1" / "manifest.json").read_bytes() == archive_bytes
+    assert sorted(p.name for p in (history_dir / "poe1").glob("*.json.gz")) == [
+        first.meta["file"]
+    ]
+
+    changed, _ = _previous_patch(content)
+    second = capture_snapshot(history_dir, "poe1", changed, captured_at=300, **_POB)
+    assert second.created
+    assert second.meta["snapshotId"] == "poe1-2.69.1-3_30-r2"
+    assert second.meta["label"].endswith("(r2)")
+    assert [m["snapshotId"] for m in load_archive(history_dir, "poe1")] == [
+        "poe1-2.69.1-3_30",
+        "poe1-2.69.1-3_30-r2",
+    ]
+    assert read_snapshot(history_dir / "poe1", second.meta, "poe1") == changed
+
+    with pytest.raises(HistoryArchiveError, match="이릅니다"):
+        capture_snapshot(history_dir, "poe1", content, captured_at=250, **_POB)
+    with pytest.raises(HistoryArchiveError, match="sourceRevision"):
+        capture_snapshot(
+            history_dir,
+            "poe1",
+            content,
+            pob_version="2.69.1",
+            tree_version="3_30",
+            source_revision=None,
+        )
+
+    # 보관된 파일이 바뀌면 조용히 읽지 않고 실패한다.
+    path = history_dir / "poe1" / second.meta["file"]
+    raw = bytearray(gzip.decompress(path.read_bytes()))
+    raw[50] ^= 1
+    path.write_bytes(gzip.compress(bytes(raw)))
+    with pytest.raises(HistoryArchiveError, match="무결성"):
+        read_snapshot(history_dir / "poe1", second.meta, "poe1")
+
+
+def test_capture_cli_reads_a_built_bundle(
+    db_bundle_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    history_dir = tmp_path / "history"
+    args = [
+        "capture",
+        "--bundle-dir",
+        str(db_bundle_dir),
+        "--history-dir",
+        str(history_dir),
+        "--games",
+        "poe1",
+    ]
+    assert db_history.main(args) == 0
+    assert "[poe1] captured poe1-" in capsys.readouterr().out
+    assert db_history.main(args) == 0
+    assert "[poe1] unchanged poe1-" in capsys.readouterr().out
+    [meta] = load_archive(history_dir, "poe1")
+    manifest = json.loads((db_bundle_dir / "poe1" / "manifest.json").read_bytes())
+    assert meta["sha256"] == manifest["history"]["currentSha256"]
+    assert meta["sourceRevision"] == manifest["sourceRevision"]
+
+
+# ---------------------------------------------------------------------------
+# PoB 레거시 변형 이력
+# ---------------------------------------------------------------------------
+
+
+def test_pob_variant_history_follows_patch_order(db_bundle_dir: Path) -> None:
+    store = DbStore(db_bundle_dir)
+    index = json.loads(store.get_index_blob("poe1").raw)
+    rows = {row["id"]: row for row in index["items"]}
+    assert rows["abberaths-horn"]["hasLegacyHistory"] is True
+    horn = json.loads(store.get_detail_blob("poe1", "items", "abberaths-horn").raw)  # type: ignore[union-attr]
+    legacy = [entry for entry in horn["history"] if entry["source"] == "pob_variant"]
+    # 최신 변경이 먼저 온다. 가장 오래된 두 변경은 지난 패치의 기록이라 바뀌지 않는다.
+    assert [
+        (e["fromLabel"], e["toLabel"], e["fromVersion"], e["toVersion"])
+        for e in legacy[-2:]
+    ] == [
+        ("Pre 3.21.0", "Pre 3.29.0", "2.3.0", "3.21.0"),
+        ("Pre 2.3.0", "Pre 3.21.0", "", "2.3.0"),
+    ]
+    oldest = legacy[-1]
+    assert oldest["direction"] == "buff"
+    assert oldest["capturedAt"] is None
+    assert oldest["changes"] == [
+        {
+            "field": "implicits",
+            "kind": "modified",
+            "before": "(9-12)% increased Spell Damage",
+            "after": "(10-14)% increased Spell Damage",
+            "direction": "buff",
+            "numericDelta": 1.5,
+            "numericPct": 14.29,
+        }
+    ]
+    # 3.21.0의 고유 옵션 교체는 문구 리워크라 방향을 정하지 않는다.
+    assert legacy[-2]["direction"] == "adjusted"
+
+    # 연대순이 아닌 변형(선택지·복합 라벨)은 이력으로 보여주지 않는다.
+    for item_id, reason in (
+        ("rathpith-globe", "compound_label"),
+        ("auls-uprising", "no_current"),
+    ):
+        detail = json.loads(store.get_detail_blob("poe1", "items", item_id).raw)  # type: ignore[union-attr]
+        assert pob_variant_history(detail).skipped == reason
+        assert "hasLegacyHistory" not in rows[item_id]
+        assert all(
+            entry["source"] != "pob_variant" for entry in detail.get("history", [])
+        )
+
+    manifest = json.loads((db_bundle_dir / "poe1" / "manifest.json").read_bytes())
+    assert manifest["history"]["legacy"]["items"] == sum(
+        1 for row in index["items"] if row.get("hasLegacyHistory")
+    )
+    if has_poe2_checkout():
+        poe2_rows = {
+            row["id"]: row
+            for row in json.loads(store.get_index_blob("poe2").raw)["items"]
+        }
+        assert poe2_rows["ab-aeterno"]["hasLegacyHistory"] is True
+
+
+# ---------------------------------------------------------------------------
+# 번들·API: 인덱스 확장, /history, /diff, 워커 0
+# ---------------------------------------------------------------------------
+
+
+def test_single_snapshot_bundle_has_no_latest_changes(db_bundle_dir: Path) -> None:
+    """스냅샷이 하나뿐이면 최근 변경 표시는 없고 상세 이력은 PoB 변형뿐이다."""
+    store = DbStore(db_bundle_dir)
+    for game in _GAMES:
+        metas = store.snapshot_metas(game)
+        if len(metas) != 1:
+            pytest.skip(
+                f"{game} 보관소에 스냅샷이 {len(metas)}개라 기준선 상태가 아닙니다"
+            )
+        index = json.loads(store.get_index_blob(game).raw)
+        assert index["historyMeta"]["snapshotCount"] == 1
+        assert index["historyMeta"]["latestSnapshotId"] == metas[0]["snapshotId"]
+        assert index["historyMeta"]["latestDiffCounts"] is None
+        assert not any(
+            "latestChange" in row
+            for category in ("items", "gems", "socketables")
+            for row in index[category]
+        )
+        history = json.loads(store.get_history_blob(game).raw)
+        assert history["latestDiff"] is None
+        assert [m["snapshotId"] for m in history["snapshots"]] == [
+            metas[0]["snapshotId"]
+        ]
+        # 목록 행 요약: 유니크는 고유 옵션 2줄까지, 방어구는 방어 유형, 젬은 설명 한 줄.
+        unique = next(
+            row
+            for row in index["items"]
+            if row["kind"] == "unique" and row.get("summaryLines")
+        )
+        assert 1 <= len(unique["summaryLines"]) <= 2
+        assert {row.get("defenceType") for row in index["items"]} >= {
+            "ar",
+            "ev",
+            "es",
+            "ar_ev",
+            None,
+        }
+        # 수호는 다른 방어 속성이 없을 때만 유형이다: 방어도+수호 방패는 방어도로 걸러진다.
+        defence = {row["id"]: row.get("defenceType") for row in index["items"]}
+        assert defence["svalinn"] == "ar"
+        pure_ward = (
+            "cadigans-crown" if game == "poe1" else "base--runefathers-grasping-mail"
+        )
+        assert defence[pure_ward] == "ward"
+        fireball_row = next(row for row in index["gems"] if row["id"] == "fireball")
+        fireball = json.loads(store.get_detail_blob(game, "gems", "fireball").raw)  # type: ignore[union-attr]
+        assert (
+            fireball_row["summaryLine"]
+            == fireball["tooltip"]["description"].split("\n")[0]
+        )
+
+
+def test_history_and_diff_endpoints_use_zero_workers(
+    patched_bundle: dict[str, Any], tmp_path: Path
+) -> None:
+    app = create_app(
+        session_store_dir=tmp_path / "sessions",
+        engine_factory=_forbid_engine,
+        db_bundle_dir=patched_bundle["dir"],
+        public_mode=True,
+    )
+    expected = patched_bundle["expected"]
+    from_id, to_id = patched_bundle["from"], patched_bundle["to"]
+    with TestClient(app) as client:
+        res = client.get("/api/db/poe1/history")
+        assert res.status_code == 200
+        assert res.headers.get("etag")
+        assert "public, max-age=300" in res.headers["cache-control"]
+        history = res.json()
+        assert [m["snapshotId"] for m in history["snapshots"]] == [from_id, to_id]
+        assert history["currentSnapshotId"] == to_id
+        latest = history["latestDiff"]
+        assert (latest["fromSnapshotId"], latest["toSnapshotId"]) == (from_id, to_id)
+        assert (latest["fromLabel"], latest["toLabel"]) == (
+            "Previous",
+            "PoE1 3.30 · PoB 2.69.1 (r2)",
+        )
+        assert latest["counts"] == {
+            "buff": 1,
+            "nerf": 1,
+            "adjusted": 1,
+            "added": 1,
+            "removed": 1,
+        }
+        by_direction = {e["direction"]: e for e in latest["entries"]}
+        assert {
+            d: (e["category"], e["id"]) for d, e in by_direction.items()
+        } == expected
+
+        index = client.get("/api/db/poe1/index").json()
+        fireball_row = next(row for row in index["gems"] if row["id"] == "fireball")
+        assert by_direction["nerf"]["name"] == "Fireball"
+        assert by_direction["nerf"]["nameKo"] == fireball_row["nameKo"]
+        assert by_direction["nerf"]["iconUrl"] == fireball_row["iconUrl"]
+        assert by_direction["removed"]["nameKo"] is None
+        assert index["historyMeta"] == {
+            "snapshotCount": 2,
+            "latestSnapshotId": to_id,
+            "latestLabel": "PoE1 3.30 · PoB 2.69.1 (r2)",
+            "latestCapturedAt": 2_000,
+            "latestDiffCounts": latest["counts"],
+            "currentSnapshotId": to_id,
+        }
+        rows = {
+            (c, r["id"]): r for c in ("items", "gems", "socketables") for r in index[c]
+        }
+        assert rows[expected["buff"]]["latestChange"] == "buff"
+        assert rows[expected["nerf"]]["latestChange"] == "nerf"
+        assert rows[expected["added"]]["latestChange"] == "added"
+        assert sum(1 for r in rows.values() if r.get("latestChange")) == 3
+
+        # 상세 이력: 스냅샷 변경이 먼저, 그 뒤에 PoB 변형 이력.
+        item_category, item_id = expected["buff"]
+        detail = client.get(f"/api/db/poe1/{item_category}/{item_id}").json()
+        first = detail["history"][0]
+        assert first["source"] == "snapshot"
+        assert (
+            first["fromSnapshotId"],
+            first["toSnapshotId"],
+            first["capturedAt"],
+        ) == (from_id, to_id, 2_000)
+        assert first["direction"] == "buff"
+        [change] = first["changes"]
+        assert change["kind"] == "modified" and change["numericDelta"] == 10
+        sources = [entry["source"] for entry in detail["history"]]
+        assert sources == sorted(sources, key=lambda source: source != "snapshot")
+        gem = client.get("/api/db/poe1/gems/fireball").json()
+        assert gem["history"][0]["changes"][0]["field"] == "levels.20.cost"
+
+        diff = client.get("/api/db/poe1/diff", params={"from": from_id, "to": to_id})
+        assert diff.status_code == 200
+        assert "public, max-age=300" in diff.headers["cache-control"]
+        assert diff.json() == latest
+        assert (
+            client.get(
+                "/api/db/poe1/diff",
+                params={"from": from_id, "to": to_id},
+                headers={"If-None-Match": diff.headers["etag"]},
+            ).status_code
+            == 304
+        )
+        reverse = client.get(
+            "/api/db/poe1/diff", params={"from": to_id, "to": from_id}
+        ).json()
+        flipped = {e["direction"]: (e["category"], e["id"]) for e in reverse["entries"]}
+        assert flipped == {
+            "nerf": expected["buff"],
+            "buff": expected["nerf"],
+            "adjusted": expected["adjusted"],
+            "removed": expected["added"],
+            "added": expected["removed"],
+        }
+
+        assert (
+            client.get("/api/db/poe1/diff", params={"from": from_id}).status_code == 400
+        )
+        assert (
+            client.get(
+                "/api/db/poe1/diff", params={"from": "BAD", "to": to_id}
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/api/db/poe1/diff", params={"from": to_id, "to": to_id}
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/api/db/poe1/diff", params={"from": "poe1-9.9.9-9_99", "to": to_id}
+            ).status_code
+            == 404
+        )
+        assert client.get("/api/db/poe3/history").status_code == 400
+
+
+def test_missing_bundle_history_is_unavailable(tmp_path: Path) -> None:
+    app = create_app(
+        session_store_dir=tmp_path / "sessions",
+        engine_factory=_forbid_engine,
+        db_bundle_dir=tmp_path / "no_bundle",
+        public_mode=True,
+    )
+    with TestClient(app) as client:
+        assert client.get("/api/db/poe1/history").status_code == 503
+        assert (
+            client.get("/api/db/poe1/diff", params={"from": "a", "to": "b"}).status_code
+            == 503
+        )
+
+
+# ---------------------------------------------------------------------------
+# 상세 SQLite와 동시 콜드 적재
+# ---------------------------------------------------------------------------
+
+
+def _copy_game(source: Path, target: Path, game: str = "poe1") -> Path:
+    shutil.copytree(source / game, target / game)
+    return target
+
+
+def _without_sqlite(source: Path, target: Path) -> Path:
+    """details.sqlite 도입 전 번들처럼 매니페스트와 파일에서 SQLite를 뺀다."""
+    _copy_game(source, target)
+    manifest_path = target / "poe1" / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    del manifest["files"]["detailsSqlite"]
+    manifest_path.write_bytes(json.dumps(manifest).encode("utf-8"))
+    (target / "poe1" / "details.sqlite").unlink()
+    return target
+
+
+def test_details_sqlite_serves_single_ids(db_bundle_dir: Path, tmp_path: Path) -> None:
+    legacy = DbStore(_without_sqlite(db_bundle_dir, tmp_path / "legacy"))
+    reference = legacy.get_detail_blob("poe1", "items", "abberaths-horn")
+    assert reference is not None
+
+    # SQLite 경로는 카테고리 JSON 전체를 읽지 않는다: 파일이 없어도 한 건을 돌려준다.
+    bundle = _copy_game(db_bundle_dir, tmp_path / "sqlite")
+    (bundle / "poe1" / "items.json.gz").unlink()
+    store = DbStore(bundle)
+    blob = store.get_detail_blob("poe1", "items", "abberaths-horn")
+    assert blob is not None
+    assert (blob.raw, blob.etag) == (reference.raw, reference.etag)
+    assert blob.etag == sha256(blob.raw).hexdigest()[:24]
+    assert gzip.decompress(blob.gzipped) == blob.raw
+    assert store.get_detail_blob("poe1", "items", "does-not-exist") is None
+    with pytest.raises(InvalidDbIdError):
+        store.get_detail_blob("poe1", "items", "../etc/passwd")
+
+    # 손상된 SQLite는 JSON으로 넘어가지 않고 실패를 알린다.
+    broken = _copy_game(db_bundle_dir, tmp_path / "broken")
+    path = broken / "poe1" / "details.sqlite"
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    path.write_bytes(bytes(data))
+    with pytest.raises(DbUnavailableError, match="무결성"):
+        DbStore(broken).get_detail_blob("poe1", "items", "abberaths-horn")
+
+
+class _CountingStore(DbStore):
+    """실제 읽기를 그대로 하면서 파일을 몇 번 읽었는지 센다."""
+
+    def __init__(self, bundle_dir: Path) -> None:
+        super().__init__(bundle_dir)
+        self.reads: Counter[str] = Counter()
+        self._reads_lock = threading.Lock()
+
+    def _count(self, name: str) -> None:
+        with self._reads_lock:
+            self.reads[name] += 1
+
+    def _read_gzip_file(
+        self, game: Any, file_key: str, filename: str
+    ) -> tuple[bytes, bytes]:
+        self._count(filename)
+        return super()._read_gzip_file(game, file_key, filename)
+
+    def _open_details_db(self, game: Any, meta: Any) -> Any:
+        self._count("details.sqlite")
+        return super()._open_details_db(game, meta)
+
+    def _read_snapshot(self, game: Any, meta: dict[str, Any]) -> dict[str, Any]:
+        self._count(str(meta["file"]))
+        return super()._read_snapshot(game, meta)
+
+
+def _together(
+    count: int, call: Callable[[int], EncodedDbBlob | None]
+) -> list[EncodedDbBlob | None]:
+    barrier = threading.Barrier(count)
+    results: list[EncodedDbBlob | None] = [None] * count
+    errors: list[BaseException] = []
+
+    def run(position: int) -> None:
+        barrier.wait()
+        try:
+            results[position] = call(position)
+        except BaseException as exc:  # noqa: BLE001 - 스레드 실패를 본 스레드에서 다시 확인한다
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=run, args=(position,)) for position in range(count)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=300)
+    assert not errors, errors
+    return results
+
+
+def test_cold_loads_are_single_flight(
+    db_bundle_dir: Path, patched_bundle: dict[str, Any], tmp_path: Path
+) -> None:
+    gem_ids = [
+        row["id"]
+        for row in json.loads(DbStore(db_bundle_dir).get_index_blob("poe1").raw)["gems"]
+    ][:8]
+
+    legacy = _CountingStore(_without_sqlite(db_bundle_dir, tmp_path / "legacy"))
+    blobs = _together(
+        8, lambda position: legacy.get_detail_blob("poe1", "gems", gem_ids[position])
+    )
+    assert all(blobs)
+    assert legacy.reads["gems.json.gz"] == 1
+
+    current = _CountingStore(db_bundle_dir)
+    blobs = _together(
+        8, lambda position: current.get_detail_blob("poe1", "gems", gem_ids[position])
+    )
+    assert all(blobs)
+    assert current.reads["details.sqlite"] == 1
+    assert current.reads["gems.json.gz"] == 0
+
+    diffing = _CountingStore(patched_bundle["dir"])
+    from_id, to_id = patched_bundle["from"], patched_bundle["to"]
+    blobs = _together(8, lambda _: diffing.get_diff_blob("poe1", from_id, to_id))
+    assert len({blob.etag for blob in blobs if blob is not None}) == 1
+    assert diffing.reads[f"{from_id}.json.gz"] == 1
+    assert diffing.reads[f"{to_id}.json.gz"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Lua 추출: 건너뛴 항목을 버리지 않고 보고한다
+# ---------------------------------------------------------------------------
+
+
+def test_db_exports_report_skipped_entries(engine: Engine, db_bundle_dir: Path) -> None:
+    exported = engine.call("db.export_socketables")
+    assert exported["socketables"]
+    assert exported["errors"] == []
+    for game in _GAMES:
+        manifest = json.loads((db_bundle_dir / game / "manifest.json").read_bytes())
+        assert isinstance(manifest["exportErrors"], list)
+        for error in manifest["exportErrors"]:
+            assert set(error) == {"category", "kind", "name", "message"}

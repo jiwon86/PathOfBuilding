@@ -14,12 +14,28 @@ local MAX_MATERIALIZED_VARIANTS = 24
 -- 젬 레벨 테이블에 포함할 최대 레벨 상한(PoE1/2 고레벨 스케일링 커버).
 local MAX_LEVEL_TABLE_LEVEL = 30
 
+-- 추출 실패 메시지는 매니페스트에 남기므로 스택 추적이 번들을 키우지 않게 이 길이에서 자른다.
+local MAX_ERROR_MESSAGE = 400
+
 local function hasVariantGroups(item)
 	if item.HasVariantGroups then return item:HasVariantGroups() end
 	return item.usesVariantGroups
 end
 
-local function buildUniqueVariants(item, defaultInfo)
+-- pcall로 건너뛴 항목을 조용히 버리지 않고 종류·이름·원인을 모아 빌더가 매니페스트에 기록하게 한다.
+local function recordError(errors, kind, name, err)
+	local message = tostring(err)
+	if #message > MAX_ERROR_MESSAGE then
+		message = message:sub(1, MAX_ERROR_MESSAGE)
+	end
+	errors[#errors + 1] = support.object({
+		kind = kind,
+		name = tostring(name or "?"),
+		message = message,
+	})
+end
+
+local function buildUniqueVariants(item, defaultInfo, errors)
 	local variantList = item.variantList
 	if not variantList or #variantList <= 1 then
 		return nil
@@ -61,6 +77,8 @@ local function buildUniqueVariants(item, defaultInfo)
 					label = label,
 					item = variantInfo,
 				})
+			elseif not ok then
+				recordError(errors, "variant", (item.title or item.name or "?") .. " / " .. tostring(label), variantInfo)
 			end
 		end
 	end
@@ -127,12 +145,13 @@ commands["db.export_items"] = function()
 		return (a.name or "") < (b.name or "")
 	end)
 
+	local errors = support.array()
 	local uniques = support.array()
 	for _, item in ipairs(uniqueItems) do
 		local ok, row = pcall(function()
 			local info = itemspec.describe(item, 1)
 			itemspec.addEditDetails(item, info)
-			local variants = buildUniqueVariants(item, info)
+			local variants = buildUniqueVariants(item, info, errors)
 			return support.object({
 				kind = "unique",
 				title = item.title or item.name,
@@ -149,6 +168,8 @@ commands["db.export_items"] = function()
 		end)
 		if ok and row then
 			uniques[#uniques + 1] = row
+		elseif not ok then
+			recordError(errors, "unique", item.title or item.name, row)
 		end
 	end
 
@@ -177,12 +198,15 @@ commands["db.export_items"] = function()
 				reqLevel = (info.requirements and info.requirements.level) or (base.req and base.req.level) or 0,
 				item = info,
 			})
+		elseif not ok then
+			recordError(errors, "base", listedName, info)
 		end
 	end
 
 	return support.object({
 		uniques = uniques,
 		bases = bases,
+		errors = errors,
 	})
 end
 
@@ -273,6 +297,7 @@ commands["db.export_gems"] = function()
 		end
 	end
 
+	local errors = support.array()
 	local out = support.array()
 	for _, gemData in ipairs(list) do
 		local effect = gemData.grantedEffect
@@ -416,11 +441,13 @@ commands["db.export_gems"] = function()
 			end)
 			if ok and row then
 				out[#out + 1] = row
+			elseif not ok then
+				recordError(errors, "gem", gemData.name, row)
 			end
 		end
 	end
 
-	return support.object({ gems = out })
+	return support.object({ gems = out, errors = errors })
 end
 
 local RUNE_SLOT_RANK = {
@@ -471,6 +498,7 @@ end
 commands["db.export_socketables"] = function()
 	support.requireBuild()
 
+	local errors = support.array()
 	local entries = support.array()
 	if isPoE2 and data.itemMods and data.itemMods.Runes then
 		local names = { }
@@ -579,6 +607,8 @@ commands["db.export_socketables"] = function()
 					summaryLine = firstLine,
 					item = info,
 				})
+			elseif not ok then
+				recordError(errors, "jewel", item.title or item.name, info)
 			end
 		end
 
@@ -607,11 +637,13 @@ commands["db.export_socketables"] = function()
 					summaryLine = firstLine,
 					item = info,
 				})
+			elseif not ok then
+				recordError(errors, "jewel base", listedName, info)
 			end
 		end
 	end
 
-	return support.object({ socketables = entries })
+	return support.object({ socketables = entries, errors = errors })
 end
 
 return commands

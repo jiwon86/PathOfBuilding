@@ -1,34 +1,47 @@
-import type { GameLocalizationPack, TreeLayout, TreeLayoutNode } from "../types";
-import { indexPassiveNodes } from "../components/passiveTreeSearch";
+import type { GameId, GameLocalizationPack, TreeLayout, TreeLayoutNode } from "../types";
 import type { TranslatedNodeResult } from "../gameI18n";
-import type { GameId } from "../types";
+import { indexPassiveNodes } from "../components/passiveTreeSearch";
 import { passiveAnointMaterial } from "../passiveAnoint";
-import type { DbCategory, DbIndex } from "./types";
+import { passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
+import type { ChangeDirection, DbCategory, DbIndex } from "./types";
 
 export interface DbListRow {
-  id: string;
-  name: string;
-  ko?: string | null;
-  sub?: string | null;
-  subKo?: string | null;
-  icon?: string | null;
-  kind: string;
-  slots: string[];
-  tags: string[];
-  color?: string;
-  materials: string[];
-  text: string;
+  id: string; name: string; ko?: string | null; sub?: string | null; subKo?: string | null; icon?: string | null;
+  kind: string; slots: string[]; tags: string[]; groups: string[]; materials: string[]; color?: string;
+  type?: string; defence?: string | null; level?: number; ascendancy?: string | null; node?: TreeLayoutNode;
+  lines: string[]; latest?: ChangeDirection | null; legacy?: boolean; text: string;
 }
-export const kinds: Record<string, string> = {
-  unique: "유니크", base: "베이스", active: "액티브", support: "보조", rune: "룬", soul_core: "영혼핵", idol: "우상", jewel: "주얼",
-  Normal: "일반", Notable: "주요", Keystone: "핵심", Mastery: "숙련", Socket: "소켓", JewelSocket: "주얼 소켓", Ascendancy: "전직",
-  anoint: "성유 전용", hidden: "조건부 해금", recipe: "주입 가능", weapon: "무기", offhand: "보조 장비", body: "갑옷",
-  helmet: "투구", gloves: "장갑", boots: "장화", amulet: "목걸이", ring: "반지", belt: "허리띠", flask: "플라스크", charm: "호신부",
-  "body armour": "갑옷", armour: "방어구", caster: "시전자", wand: "마법봉", staff: "지팡이", sceptre: "셉터",
-  bow: "활", crossbow: "석궁", focus: "집중구", shield: "방패", quiver: "화살통", spear: "창", quarterstaff: "육척봉",
-  "martial weapon": "전투 무기", talisman: "부적", "jewel socket": "주얼 소켓",
-  red: "빨강", green: "초록", blue: "파랑", white: "흰색", str: "힘", dex: "민첩", int: "지능",
+const korean: Record<string, string> = {
+  unique: "유니크", base: "베이스", active: "스킬 젬", support: "보조 젬", rune: "룬", soul_core: "영혼 핵", idol: "우상", jewel: "주얼",
+  normal: "일반", notable: "주요", keystone: "핵심", mastery: "숙련", socket: "소켓", jewelsocket: "주얼 소켓", ascendancy: "전직",
+  anoint: "성유 전용", hidden: "히든·오라클", sinister: "불길한 소켓", recipe: "주입 가능", weapon: "무기", offhand: "보조 장비", body: "갑옷",
+  helmet: "투구", gloves: "장갑", boots: "장화", amulet: "목걸이", ring: "반지", belt: "허리띠", flask: "플라스크", charm: "호신부", other: "기타",
+  "body armour": "갑옷", armour: "방어구", caster: "시전자", wand: "마법봉", staff: "지팡이", sceptre: "셉터", spear: "창",
+  bow: "활", crossbow: "석궁", focus: "집중구", shield: "방패", buckler: "소형 방패", quiver: "화살통", quarterstaff: "육척봉", talisman: "부적",
+  dagger: "단검", claw: "클로", "fishing rod": "낚싯대", "one handed sword": "한손 검", "two handed sword": "양손 검",
+  "one handed axe": "한손 도끼", "two handed axe": "양손 도끼", "one handed mace": "한손 철퇴", "two handed mace": "양손 철퇴",
+  "one hand mace": "한손 철퇴", "two hand mace": "양손 철퇴", "martial weapon": "전투 무기", "martial weapon wand or staff": "전투 무기·마법봉·지팡이", "jewel socket": "주얼 소켓",
+  red: "힘", green: "민첩", blue: "지능", white: "흰색", str: "힘", dex: "민첩", int: "지능",
+  attack: "공격", spell: "주문", projectile: "투사체", melee: "근접", minion: "소환수", fire: "화염", cold: "냉기", lightning: "번개",
+  chaos: "카오스", physical: "물리", duration: "지속시간", meta: "메타", trigger: "발동", curse: "저주", lineage: "혈통", vaal: "바알", awakened: "각성",
+  area: "범위", critical: "치명타", aura: "오라", movement: "이동", strike: "타격", slam: "강타", support_gem: "보조 젬",
+  ar: "방어도", ev: "회피", es: "에너지 보호막", ar_ev: "방어도·회피", ar_es: "방어도·보호막", ev_es: "회피·보호막", ar_ev_es: "방어도·회피·보호막", ward: "수호",
+  "unique-jewel": "유니크 주얼", "base-jewel": "베이스 주얼",
 };
+const english: Record<string,string> = {
+  str: "Strength", dex: "Dexterity", int: "Intelligence", active: "Skill gems", support: "Support gems",
+  hidden: "Hidden / Oracle", anoint: "Anoint only", sinister: "Sinister sockets", "unique-jewel": "Unique jewels", "base-jewel": "Base jewels",
+  ar: "Armour", ev: "Evasion", es: "Energy shield", ar_ev: "Armour / evasion", ar_es: "Armour / ES", ev_es: "Evasion / ES", ar_ev_es: "Armour / evasion / ES",
+};
+export function facetLabel(key: string, value: string, game: GameId, ko: boolean) {
+  if (key === "material") {
+    const mat = passiveAnointMaterial(game, value);
+    return ko ? mat.fullKo : mat.fullEn;
+  }
+  const label = (ko ? korean : english)[value.toLowerCase()];
+  const name = value.replaceAll("_", " ");
+  return label || name.charAt(0).toUpperCase() + name.slice(1);
+}
 type NodeLookup = (game: GameId, node: TreeLayoutNode) => TranslatedNodeResult;
 const norm = (s: string) => s.trim().toLowerCase();
 export function buildRows(category: DbCategory, index: DbIndex | undefined, tree: TreeLayout | undefined,
@@ -42,30 +55,27 @@ export function buildRows(category: DbCategory, index: DbIndex | undefined, tree
       if (text === undefined) continue;
       const idEntry = pack?.nodesById?.[String(node.variantId ?? node.id)];
       const namedEntry = idEntry && (!idEntry.en || norm(idEntry.en) === norm(node.name)) ? idEntry : undefined;
-      const ko = namedEntry?.name ??
-        pack?.nodeNames?.[node.name] ?? translate(tree.game, node).name.text;
-      const tags = [node.ascendancy, node.isAnointOnly && "anoint", (node.unlockConstraint || node.unlockConstraintNodes?.length) && "hidden",
-        node.recipe?.length && "recipe"].filter((tag): tag is string => typeof tag === "string" && Boolean(tag));
+      const ko = namedEntry?.name ?? pack?.nodeNames?.[node.name] ?? translate(tree.game, node).name.text;
+      const groups = [node.type, node.ascendancy && "ascendancy", node.isAnointOnly && "anoint", node.sinister && "sinister",
+        (passivePrerequisites(node).length || passiveUnlockAscendancy(node) || node.isAnointOnly) && "hidden"].filter((g): g is string => typeof g === "string" && Boolean(g));
       rows.push({ id: tree.treeVersion + ":" + node.id, name: node.name, ko, sub: node.ascendancy ?? node.type, kind: node.type,
-        slots: [], tags, materials: node.recipe ?? [], text: [text, ko, ...(namedEntry?.stats ?? []), node.id, ...tags.map(k => kinds[k] ?? k)].join(" ").toLowerCase() });
+        ascendancy: node.ascendancy, node, groups, slots: [], tags: [...groups,...(node.ascendancy ? [node.ascendancy] : []),...(node.recipe?.length ? ["recipe"] : [])], materials: node.recipe ?? [], lines: node.stats,
+        text: [text, ko, ...(namedEntry?.stats ?? []), node.id, ...groups.map(k => korean[k.toLowerCase()] ?? k)].join(" ").toLowerCase() });
     }
     return rows;
   }
   if (!index) return [];
   let rows: Omit<DbListRow, "text">[];
-  if (category === "items") rows = index.items.map(r => ({ id: r.id, name: r.name, ko: r.nameKo, sub: r.baseName,
-    subKo: r.baseNameKo, icon: r.iconUrl, kind: r.kind, slots: [r.slotGroup], tags: [r.itemType, ...(r.league ? [r.league] : [])], materials: [] }));
-  else if (category === "gems") rows = index.gems.map(r => ({ id: r.id, name: r.name, ko: r.nameKo, sub: r.tagString ?? r.tags.join(", "),
-    kind: r.support ? "support" : "active", icon: r.iconUrl, slots: [], tags: r.tags, color: r.color, materials: [] }));
-  else rows = index.socketables.map(r => ({ id: r.id, name: r.name, ko: r.nameKo, sub: r.baseName ?? r.summaryLine,
-    subKo: r.baseNameKo, icon: r.iconUrl, kind: r.kind, slots: r.slots, tags: [], materials: [] }));
-  return rows.map(r => ({ ...r, text: [r.name, r.ko, r.sub, r.subKo, r.kind, kinds[r.kind], r.color, ...r.slots, ...r.tags,
-    ...r.slots.map(k => kinds[k])].filter(Boolean).join(" ").toLowerCase() }));
-}
-export function facetLabel(key: string, value: string, game: GameId, ko: boolean) {
-  if (key === "material") {
-    const mat = passiveAnointMaterial(game, value);
-    return ko ? mat.fullKo : mat.fullEn;
-  }
-  return (ko && (kinds[value] || kinds[value.toLowerCase()])) || value.replaceAll("_", " ");
+  if (category === "items") rows = index.items.map(r => ({ id:r.id, name:r.name, ko:r.nameKo, sub:r.baseName, subKo:r.baseNameKo,
+    kind:r.kind, icon:r.iconUrl, groups:[r.kind], slots:[r.slotGroup], type:r.itemType, defence:r.defenceType, level:r.reqLevel,
+    tags:[r.itemType, ...(r.league ? [r.league] : [])], materials:[], lines:r.summaryLines ?? [], latest:r.latestChange, legacy:r.hasLegacyHistory }));
+  else if (category === "gems") rows = index.gems.map(r => ({ id:r.id, name:r.name, ko:r.nameKo, sub:r.tagString ?? r.tags.join(", "),
+    kind:r.support ? "support" : "active", groups:[r.support ? "support" : "active", ...(r.isLineage ? ["lineage"] : []),
+      ...(r.vaal || r.tags.includes("vaal") ? ["vaal"] : []), ...(r.tags.includes("awakened") ? ["awakened"] : [])],
+    icon:r.iconUrl, slots:[], tags:r.tags, color:r.color, level:r.reqLevel, materials:[], lines:r.summaryLine ? [r.summaryLine] : [], latest:r.latestChange }));
+  else rows = index.socketables.map(r => ({ id:r.id, name:r.name, ko:r.nameKo, sub:r.baseName, subKo:r.baseNameKo, kind:r.kind,
+    icon:r.iconUrl, slots:r.slots, tags:[], groups:[r.kind === "jewel" ? (r.id.startsWith("jewel--base--") ? "base-jewel" : "unique-jewel") : r.kind],
+    materials:[], level:r.reqLevel, lines:r.summaryLine ? [r.summaryLine] : [], latest:r.latestChange }));
+  return rows.map(r => ({ ...r, text: [r.name,r.ko,r.sub,r.subKo,r.color,...r.lines,...r.tags,...r.groups,...r.slots,
+    ...[...r.tags,...r.groups,...r.slots].map(k=>korean[norm(k)])].filter(Boolean).join(" ").toLowerCase() }));
 }

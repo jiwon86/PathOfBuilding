@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "game": "poe1",
+  "snapshots": [
+    {
+      "snapshotId": "poe1-2.69.1-3_30",
+      "pobVersion": "2.69.1",
+      "treeVersion": "3_30",
+      "sourceRevision": "f3cc432cdbb74ac3bd71f6f13ad6dc33037a656a",
+      "capturedAt": 1796985280,
+      "label": "PoE1 3.30 · PoB 2.69.1",
+      "counts": {
+        "items": 2607,
+        "gems": 872,
+        "passives": 2479,
+        "socketables": 211
+      },
+      "file": "poe1-2.69.1-3_30.json.gz",
+      "sha256": "8b13cb8ab07fce0564731d06282e1401748cf008474180b681274756c374550d",
+      "bytes": 2830271
+    }
+  ]
+}

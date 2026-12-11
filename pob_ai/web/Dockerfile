@@ -85,8 +85,13 @@ COPY --from=frontend /ui/dist/ pob_ai/web/ui/dist/
 RUN test -s "$POB_I18N_BUNDLE_DIR/manifest.json" \
     && mkdir -p /var/lib/pob \
     && python -m pob_ai.web.build_db_bundle --out "$POB_DB_BUNDLE_DIR" --i18n-dir "$POB_I18N_BUNDLE_DIR" \
+        --history-dir /app/pob_ai/web/data/db_history \
     && test -s "$POB_DB_BUNDLE_DIR/poe1/index.json.gz" \
     && test -s "$POB_DB_BUNDLE_DIR/poe2/index.json.gz" \
+    && test -s "$POB_DB_BUNDLE_DIR/poe1/details.sqlite" \
+    && test -s "$POB_DB_BUNDLE_DIR/poe2/details.sqlite" \
+    && test -s "$POB_DB_BUNDLE_DIR/poe1/history.json.gz" \
+    && test -s "$POB_DB_BUNDLE_DIR/poe2/history.json.gz" \
     && chmod -R a+rX "$POB_DB_BUNDLE_DIR" \
     && groupadd --gid 10001 pob \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /var/lib/pob --shell /usr/sbin/nologin pob \

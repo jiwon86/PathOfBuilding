@@ -1,7 +1,7 @@
 import type { GameId } from "../types";
-import type { DbCategory } from "./types";
+import type { DbSection } from "./types";
 
-export const dbCategories: readonly DbCategory[] = ["items", "gems", "passives", "socketables"];
+export const dbCategories: readonly DbSection[] = ["items", "gems", "passives", "socketables", "history"];
 export function isDbPath(path: string) {
   return path === "/db" || path.startsWith("/db/");
 }
@@ -15,7 +15,7 @@ export function removeBuildParams(url: URL) {
 }
 export interface DbRoute {
   game: GameId;
-  category: DbCategory;
+  category: DbSection;
   id?: string;
   params: URLSearchParams;
   invalid: boolean;
@@ -25,14 +25,14 @@ export function parseDbRoute(address: string, defaultGame: GameId): DbRoute {
   const parts = url.pathname.replace(/\/$/, "").split("/").slice(2);
   const [game = defaultGame, category = "items", key] = parts;
   const validGame = game === "poe1" || game === "poe2";
-  const validCategory = dbCategories.includes(category as DbCategory);
+  const validCategory = dbCategories.includes(category as DbSection);
   let id: string | undefined;
-  let invalid = !validGame || !validCategory || parts.length > 3;
+  let invalid = !validGame || !validCategory || parts.length > 3 || (category === "history" && Boolean(key));
   try { id = key ? decodeURIComponent(key) : undefined; } catch { invalid = true; }
-  return { game: validGame ? game : defaultGame, category: validCategory ? category as DbCategory : "items",
+  return { game: validGame ? game : defaultGame, category: validCategory ? category as DbSection : "items",
     id, params: url.searchParams, invalid };
 }
-export function dbPath(game: GameId, category: DbCategory, id?: string, params?: URLSearchParams) {
+export function dbPath(game: GameId, category: DbSection, id?: string, params?: URLSearchParams) {
   const query = params?.toString();
   return "/db/" + game + "/" + category + (id ? "/" + encodeURIComponent(id) : "") + (query ? "?" + query : "");
 }

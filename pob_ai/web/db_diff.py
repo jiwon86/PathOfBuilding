@@ -1,0 +1,459 @@
+"""도감 스냅샷 두 개를 비교해 항목별 변경과 버프·너프·조정 방향을 판정한다.
+
+입출력 없는 순수 함수만 둔다. 극성이 분명한 변경만 buff/nerf로 판정하고, 문구가 바뀌었거나
+극성을 확신할 수 없거나 방향이 섞이면 adjusted로 둔다. 잘못된 buff/nerf보다 adjusted가 낫다.
+
+스냅샷 항목(entity)의 모양: {"name": str, "fields": {경로: 스칼라}, "lines": {경로: [문구]}}
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+import re
+from typing import Any, Literal
+
+ChangeDirection = Literal["buff", "nerf", "adjusted"]
+EntryDirection = Literal["buff", "nerf", "adjusted", "added", "removed"]
+
+CATEGORIES: tuple[str, ...] = ("items", "gems", "passives", "socketables")
+DIRECTIONS: tuple[str, ...] = ("buff", "nerf", "adjusted", "added", "removed")
+
+
+class SnapshotMismatchError(ValueError):
+    """서로 다른 게임이나 스키마 버전의 스냅샷을 비교하려 할 때 발생한다."""
+
+
+# 문구 속 수치: "+(4-6)" 같은 범위 또는 부호가 붙을 수 있는 단일 수. 범위 앞 부호도 수치에 포함해
+# "+(10-16)"과 "+12"가 같은 틀("# to all Attributes")이 되게 한다.
+_SLOT = re.compile(
+    r"([+-]?)\((-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)\)|([+-]?\d+(?:\.\d+)?)"
+)
+# 여러 수치를 한 값으로 볼 수 있는 유일한 형태: "Adds # to # Fire Damage" 같은 피해 범위.
+_DAMAGE_RANGE = re.compile(r"#\s+to\s+#[^#]*\bdamage\b")
+
+_FLIPPERS = re.compile(r"\b(?:reduced|less)\b")
+# 값이 클수록 나쁜 능력치. 효율·회복·사용 횟수처럼 이름은 같아도 좋은 쪽은 제외한다.
+_NEGATIVE_STATS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\btaken\b(?! recouped)"),
+    re.compile(r"\byou take\b"),
+    re.compile(r"\bcosts?\b(?! efficiency)"),
+    re.compile(r"\breservation\b(?! efficiency)"),
+    re.compile(r"\brequirements?\b"),
+    re.compile(r"\bcooldown\b(?! (?:recovery|use))"),
+    re.compile(r"\bcharges? used\b"),
+    re.compile(r"\b(?:lose|loses|loss)\b"),
+    re.compile(r"\bdegenerat"),
+    re.compile(r"\bchance to be\b"),
+    re.compile(r"\bon you\b"),
+)
+# 적에게 거는 효과, 전환, 조건부 금지처럼 수치가 커질 때 좋은지 나쁜지 문구만으로 알 수 없는 줄.
+_AMBIGUOUS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:nearby )?enem(?:y|ies)\b"),
+    # "Enemies that are on Low Life" 같은 조건절은 대상 한정일 뿐이므로 be 동사는 넣지 않는다.
+    re.compile(
+        r"\benem(?:y|ies)(?: [a-z'-]+){0,4} "
+        r"(?:have|has|take|takes|deal|deals|lose|loses|gain|gains|cannot|regenerate)\b"
+    ),
+    re.compile(r"\b(?:cannot|can't|unable|instead|converted|random|randomly)\b"),
+    re.compile(r"\btaken as\b|\bbefore life\b"),
+)
+_POSITIVE_STATS = re.compile(
+    r"\b(?:damage|life|mana|energy shield|armour|evasion|ward|resistances?|critical|crit|"
+    r"speed|accuracy|attributes?|strength|dexterity|intelligence|regenerat\w*|leech\w*|"
+    r"block|suppress\w*|levels?|duration|area|radius|projectiles?|recover\w*|flasks?|"
+    r"charges?|effect|efficiency|rarity|quantity|spirit|penetrat\w*|multiplier|"
+    r"stun threshold|quality|avoid\w*|recouped|chance to)\b"
+)
+
+# 스칼라 필드의 극성(마지막 경로 이름 기준): +1이면 클수록 좋고, -1이면 클수록 나쁘다.
+_FIELD_POLARITY: dict[str, int] = {
+    "level": -1,
+    "str": -1,
+    "dex": -1,
+    "int": -1,
+    "reqLevel": -1,
+    "reqStr": -1,
+    "reqDex": -1,
+    "reqInt": -1,
+    "levelReq": -1,
+    "cost": -1,
+    "reservation": -1,
+    "costMultiplier": -1,
+    "reservationMultiplier": -1,
+    "additionalReservation": -1,
+    "cooldown": -1,
+    "castTime": -1,
+    "chargesUsed": -1,
+    "reloadTime": -1,
+    "damageEffectiveness": 1,
+    "attackDamagePct": 1,
+    "attackSpeedPct": 1,
+    "critChance": 1,
+    "armour": 1,
+    "evasion": 1,
+    "energyShield": 1,
+    "ward": 1,
+    "blockChance": 1,
+    "attackRate": 1,
+    "physicalMin": 1,
+    "physicalMax": 1,
+    "fireMin": 1,
+    "fireMax": 1,
+    "coldMin": 1,
+    "coldMax": 1,
+    "lightningMin": 1,
+    "lightningMax": 1,
+    "chaosMin": 1,
+    "chaosMax": 1,
+    "weaponRange": 1,
+    "lifeTotal": 1,
+    "manaTotal": 1,
+    "chargesMax": 1,
+}
+# 경로 이름이 "level"이어도 극성이 정해지지 않는 경우는 요구 레벨이 아닌 자리뿐이므로
+# 극성 표는 "requirements.level"처럼 상위 경로를 함께 본다.
+_LEVEL_LIKE_PARENTS = frozenset({"requirements"})
+
+
+def line_template(line: str) -> tuple[str, tuple[tuple[float, float], ...]]:
+    """문구의 수치를 "#"로 바꾼 틀과, 각 자리의 (최솟값, 최댓값)을 돌려준다."""
+    slots: list[tuple[float, float]] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        if match.group(2) is not None:
+            low, high = float(match.group(2)), float(match.group(3))
+            if match.group(1) == "-":
+                low, high = -high, -low
+        else:
+            low = high = float(match.group(4))
+        slots.append((min(low, high), max(low, high)))
+        return "#"
+
+    return _SLOT.sub(_replace, line), tuple(slots)
+
+
+def line_polarity(template: str) -> int | None:
+    """수치 틀의 극성: +1(클수록 좋음), -1(클수록 나쁨), None(확신할 수 없음)."""
+    text = template.lower().strip()
+    if any(pattern.search(text) for pattern in _AMBIGUOUS):
+        return None
+    flips = len(_FLIPPERS.findall(text))
+    negatives = sum(1 for pattern in _NEGATIVE_STATS if pattern.search(text))
+    if flips > 1 or negatives > 1:
+        return None
+    if negatives == 0 and not _POSITIVE_STATS.search(text):
+        return None
+    return -1 if (flips + negatives) % 2 else 1
+
+
+def field_polarity(path: str) -> int | None:
+    """스칼라 필드 경로의 극성. 표에 없는 필드는 None."""
+    parts = path.split(".")
+    name = parts[-1]
+    if name in ("level", "str", "dex", "int"):
+        # "levels.20.reqLevel"과 달리 "level"·"str"은 요구치 묶음 아래에서만 요구치를 뜻한다.
+        return -1 if len(parts) >= 2 and parts[-2] in _LEVEL_LIKE_PARENTS else None
+    return _FIELD_POLARITY.get(name)
+
+
+def _midpoint(slot: tuple[float, float]) -> float:
+    return (slot[0] + slot[1]) / 2
+
+
+def _number(value: float) -> int | float:
+    rounded = round(value, 4)
+    return int(rounded) if rounded == int(rounded) else rounded
+
+
+def _numeric_summary(
+    before: Sequence[tuple[float, float]], after: Sequence[tuple[float, float]]
+) -> tuple[int | float | None, int | float | None]:
+    """한 값으로 요약할 수 있는 변경(자리 하나 또는 피해 범위)의 차이와 백분율."""
+    if not before or len(before) != len(after):
+        return None, None
+    old = sum(_midpoint(s) for s in before) / len(before)
+    new = sum(_midpoint(s) for s in after) / len(after)
+    delta = new - old
+    pct = (delta / abs(old) * 100) if old else None
+    return _number(delta), (round(pct, 2) if pct is not None else None)
+
+
+def _slot_trend(
+    before: Sequence[tuple[float, float]], after: Sequence[tuple[float, float]]
+) -> int | None:
+    """모든 자리가 같은 쪽으로 움직였으면 +1/-1, 섞였거나 변화가 없으면 None."""
+    trends: set[int] = set()
+    for (old_low, old_high), (new_low, new_high) in zip(before, after, strict=True):
+        if (old_low, old_high) == (new_low, new_high):
+            continue
+        if new_low >= old_low and new_high >= old_high:
+            trends.add(1)
+        elif new_low <= old_low and new_high <= old_high:
+            trends.add(-1)
+        else:
+            return None
+    return trends.pop() if len(trends) == 1 else None
+
+
+def _judge(trend: int | None, polarity: int | None) -> ChangeDirection:
+    if trend is None or polarity is None:
+        return "adjusted"
+    return "buff" if trend * polarity > 0 else "nerf"
+
+
+def _line_change(field: str, before: str, after: str) -> dict[str, Any]:
+    template, old_slots = line_template(before)
+    _, new_slots = line_template(after)
+    summarizable = len(old_slots) == 1 or (
+        len(old_slots) == 2 and _DAMAGE_RANGE.search(template.lower()) is not None
+    )
+    trend = _slot_trend(old_slots, new_slots) if summarizable else None
+    change: dict[str, Any] = {
+        "field": field,
+        "kind": "modified",
+        "before": before,
+        "after": after,
+        "direction": _judge(trend, line_polarity(template) if summarizable else None),
+    }
+    if summarizable:
+        delta, pct = _numeric_summary(old_slots, new_slots)
+        change["numericDelta"] = delta
+        change["numericPct"] = pct
+    return change
+
+
+def _lone_line_direction(line: str, *, added: bool) -> ChangeDirection:
+    """다른 줄로 바뀐 것이 아니라 줄 하나가 새로 생기거나 사라진 경우의 방향."""
+    template, slots = line_template(line)
+    polarity = line_polarity(template)
+    if polarity is None or not slots:
+        return "adjusted"
+    signs = {1 if _midpoint(slot) > 0 else -1 for slot in slots if _midpoint(slot) != 0}
+    if len(signs) != 1:
+        return "adjusted"
+    trend = signs.pop() * (1 if added else -1)
+    return _judge(trend, polarity)
+
+
+def diff_lines(
+    field: str, before: Sequence[str], after: Sequence[str]
+) -> list[dict[str, Any]]:
+    """두 문구 목록을 같은 줄 → 같은 틀(수치만 다름) → 남은 줄 순서로 맞춰 본다."""
+    remaining_after = Counter(after)
+    old_rest: list[str] = []
+    for line in before:
+        if remaining_after[line] > 0:
+            remaining_after[line] -= 1
+        else:
+            old_rest.append(line)
+    remaining_before = Counter(before)
+    new_rest: list[str] = []
+    for line in after:
+        if remaining_before[line] > 0:
+            remaining_before[line] -= 1
+        else:
+            new_rest.append(line)
+
+    by_template: dict[str, list[str]] = {}
+    for line in new_rest:
+        by_template.setdefault(line_template(line)[0], []).append(line)
+    changes: list[dict[str, Any]] = []
+    removed: list[str] = []
+    for line in old_rest:
+        candidates = by_template.get(line_template(line)[0])
+        if candidates:
+            changes.append(_line_change(field, line, candidates.pop(0)))
+        else:
+            removed.append(line)
+    added = [line for lines in by_template.values() for line in lines]
+    # 같은 필드에서 줄이 빠지고 다른 줄이 들어왔다면 문구 리워크이므로 방향을 판정하지 않는다.
+    rework = bool(removed) and bool(added)
+    for line in removed:
+        changes.append(
+            {
+                "field": field,
+                "kind": "removed",
+                "before": line,
+                "direction": "adjusted"
+                if rework
+                else _lone_line_direction(line, added=False),
+            }
+        )
+    for line in sorted(added, key=after.index):
+        changes.append(
+            {
+                "field": field,
+                "kind": "added",
+                "after": line,
+                "direction": "adjusted"
+                if rework
+                else _lone_line_direction(line, added=True),
+            }
+        )
+    return changes
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _scalar_change(path: str, before: Any, after: Any) -> dict[str, Any]:
+    change: dict[str, Any] = {"field": path, "direction": "adjusted"}
+    if before is None:
+        change.update(kind="added", after=after)
+        return change
+    if after is None:
+        change.update(kind="removed", before=before)
+        return change
+    change.update(kind="modified", before=before, after=after)
+    polarity = field_polarity(path)
+    if _is_number(before) and _is_number(after):
+        old_slots: tuple[tuple[float, float], ...] = ((float(before), float(before)),)
+        new_slots: tuple[tuple[float, float], ...] = ((float(after), float(after)),)
+    elif isinstance(before, str) and isinstance(after, str):
+        # "20 Mana"처럼 수치가 하나 든 문자열 필드는 틀이 같을 때만 수치로 비교한다.
+        old_template, old_slots = line_template(before)
+        new_template, new_slots = line_template(after)
+        if old_template != new_template or len(old_slots) != 1:
+            return change
+    else:
+        return change
+    change["direction"] = _judge(_slot_trend(old_slots, new_slots), polarity)
+    delta, pct = _numeric_summary(old_slots, new_slots)
+    change["numericDelta"] = delta
+    change["numericPct"] = pct
+    return change
+
+
+def diff_entity(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    *,
+    field_paths: frozenset[str] | None = None,
+    line_paths: frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """한 항목의 두 버전을 비교한다. 경로 집합이 주어지면 그 안의 경로만 본다."""
+    changes: list[dict[str, Any]] = []
+    old_fields = before.get("fields") or {}
+    new_fields = after.get("fields") or {}
+    for path in sorted(set(old_fields) | set(new_fields)):
+        if field_paths is not None and path not in field_paths:
+            continue
+        old, new = old_fields.get(path), new_fields.get(path)
+        if old != new:
+            changes.append(_scalar_change(path, old, new))
+    old_lines = before.get("lines") or {}
+    new_lines = after.get("lines") or {}
+    for path in sorted(set(old_lines) | set(new_lines)):
+        if line_paths is not None and path not in line_paths:
+            continue
+        changes.extend(
+            diff_lines(path, old_lines.get(path) or [], new_lines.get(path) or [])
+        )
+    return changes
+
+
+def entry_direction(changes: Iterable[Mapping[str, Any]]) -> ChangeDirection | None:
+    """변경 목록 전체의 방향. 모두 buff/모두 nerf일 때만 그 방향이고, 섞이면 adjusted."""
+    directions = {str(change["direction"]) for change in changes}
+    if not directions:
+        return None
+    if directions == {"buff"}:
+        return "buff"
+    if directions == {"nerf"}:
+        return "nerf"
+    return "adjusted"
+
+
+def _vocabulary(entities: Mapping[str, Mapping[str, Any]], key: str) -> set[str]:
+    paths: set[str] = set()
+    for entity in entities.values():
+        paths.update((entity.get(key) or {}).keys())
+    return paths
+
+
+def diff_snapshots(
+    before: Mapping[str, Any], after: Mapping[str, Any]
+) -> dict[str, Any]:
+    """두 스냅샷의 모든 카테고리를 비교해 방향별 건수와 바뀐 항목 목록을 돌려준다.
+
+    한쪽 스냅샷에만 있는 필드 경로(스냅샷 형식이 넓어진 경우)는 변경으로 세지 않는다.
+    """
+    for key in ("schemaVersion", "game"):
+        if before.get(key) != after.get(key):
+            raise SnapshotMismatchError(
+                f"스냅샷 {key}가 달라 비교할 수 없습니다: {before.get(key)!r} != {after.get(key)!r}"
+            )
+    counts = dict.fromkeys(DIRECTIONS, 0)
+    entries: list[dict[str, Any]] = []
+    old_categories = before.get("categories") or {}
+    new_categories = after.get("categories") or {}
+    for category in CATEGORIES:
+        old = old_categories.get(category) or {}
+        new = new_categories.get(category) or {}
+        field_paths = frozenset(_vocabulary(old, "fields") & _vocabulary(new, "fields"))
+        line_paths = frozenset(_vocabulary(old, "lines") & _vocabulary(new, "lines"))
+        found: list[dict[str, Any]] = []
+        for entity_id in set(old) | set(new):
+            if entity_id not in old:
+                direction: str | None = "added"
+                changes: list[dict[str, Any]] = []
+                name = new[entity_id].get("name")
+            elif entity_id not in new:
+                direction, changes, name = "removed", [], old[entity_id].get("name")
+            else:
+                changes = diff_entity(
+                    old[entity_id],
+                    new[entity_id],
+                    field_paths=field_paths,
+                    line_paths=line_paths,
+                )
+                direction = entry_direction(changes)
+                name = new[entity_id].get("name")
+            if direction is None:
+                continue
+            counts[direction] += 1
+            found.append(
+                {
+                    "category": category,
+                    "id": entity_id,
+                    "name": str(name or entity_id),
+                    "direction": direction,
+                    "changes": changes,
+                }
+            )
+        found.sort(key=lambda entry: (entry["name"].casefold(), entry["id"]))
+        entries.extend(found)
+    return {"counts": counts, "entries": entries}
+
+
+def build_patch_payload(
+    game: str,
+    *,
+    from_meta: Mapping[str, Any],
+    to_meta: Mapping[str, Any],
+    diff: Mapping[str, Any],
+    index_rows: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """diff_snapshots 결과를 API의 DbPatchDiffPayload로 만들고 현재 인덱스의 한국어 이름·아이콘을 붙인다."""
+    entries: list[dict[str, Any]] = []
+    for entry in diff["entries"]:
+        row = index_rows.get((entry["category"], entry["id"])) or {}
+        entries.append(
+            {
+                **entry,
+                "nameKo": row.get("nameKo"),
+                "iconUrl": row.get("iconUrl"),
+            }
+        )
+    return {
+        "schemaVersion": 1,
+        "game": game,
+        "fromSnapshotId": from_meta["snapshotId"],
+        "toSnapshotId": to_meta["snapshotId"],
+        "fromLabel": from_meta["label"],
+        "toLabel": to_meta["label"],
+        "counts": dict(diff["counts"]),
+        "entries": entries,
+    }

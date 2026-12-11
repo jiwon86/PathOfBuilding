@@ -1,10 +1,51 @@
+/* ============================================================================
+ * POB AGENT — DB 워크스페이스 비주얼 스타일 (다크 스톤 & 브론즈 RPG 카탈로그)
+ * - 선택 전 전체 폭 2~4열 비주얼 카드 그리드 / 표 전환
+ * - 선택 시 우측 도킹형 상세 패널 + 어디서든 동작하는 플로팅 호버 툴팁
+ * - 버전별 스냅샷 & 너프/버프 변경 이력 뷰
+ * ============================================================================ */
+
 .db-workspace {
-  --db-line: #3a3833;
-  --db-dim: #aca399;
-  --db-gold: #d0b37e;
-  display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; color: #dedbd3; background: #141518;
+  --db-bg: #0e0f13;
+  --db-surface: #15161b;
+  --db-card: #1a1b21;
+  --db-card-hover: #222026;
+  --db-line: rgba(132, 112, 78, 0.28);
+  --db-line-strong: rgba(196, 162, 102, 0.56);
+  --db-dim: #a59c90;
+  --db-text: #e4dfd5;
+  --db-gold: #d6b67c;
+  --db-gold-bright: #f2d9a2;
+  --db-unique: #e09356;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  color: var(--db-text);
+  background: radial-gradient(ellipse 90% 45% at 50% 0%, rgba(164, 124, 62, 0.08), transparent 62%), var(--db-bg);
 }
-.db-header, .db-head-actions, .db-brand, .db-game, .db-cats, .db-pager, .db-row, .db-detail-head, .db-results-head { display: flex; align-items: center; }
+
+.db-header,
+.db-head-actions,
+.db-brand,
+.db-game,
+.db-cats,
+.db-pager,
+.db-detail-head,
+.db-results-head,
+.db-navigation,
+.db-catalog-heading,
+.db-search-bar,
+.db-card-head,
+.db-card-meta,
+.db-pair,
+.db-view-tools {
+  display: flex;
+  align-items: center;
+}
+
+/* ── 1. POB AGENT 통합 상단 헤더 ────────────────────────────────────────── */
 .db-header {
   min-height: 50px;
   padding: 0 clamp(12px, 2.5vw, 28px);
@@ -13,7 +54,9 @@
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(214, 174, 102, 0.08);
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
 }
+
 .db-brand {
   gap: 8px;
   min-width: 0;
@@ -24,8 +67,18 @@
   cursor: pointer;
   white-space: nowrap;
 }
-.db-brand:hover .index-brand-wordmark { color: #f6e0aa; }
-.db-brand-sep { width: 1px; height: 14px; background: #3a3228; flex-shrink: 0; }
+
+.db-brand:hover .index-brand-wordmark {
+  color: #f6e0aa;
+}
+
+.db-brand-sep {
+  width: 1px;
+  height: 14px;
+  background: #3a3228;
+  flex-shrink: 0;
+}
+
 .db-brand-tag {
   display: inline-flex;
   align-items: center;
@@ -34,87 +87,1355 @@
   border-radius: 3px;
   border: 1px solid rgba(200, 165, 103, 0.45);
   background: rgba(200, 165, 103, 0.14);
-  color: #f0d5a4;
+  color: var(--db-gold-bright);
   font: 700 11px/1 system-ui, sans-serif;
   letter-spacing: 0.08em;
   flex-shrink: 0;
 }
-.db-head-actions, .db-game { gap: 6px; flex-shrink: 0; }
-.db-exit-btn { height: 28px; white-space: nowrap; }
-.db-head-actions > button, .db-detail-head > button, .db-game button, .db-pager button, .db-actions > button, .db-action-form button, .db-notice button {
-  display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid #49443d; background: #282729; color: #e3dcd1; border-radius: 4px; padding: 6px 10px; cursor: pointer; font: inherit; font-size: 12px;
+
+.db-head-actions {
+  gap: 6px;
+  flex-shrink: 0;
 }
-.db-workspace button:disabled { opacity: .45; cursor: default; }
-.db-workspace :is(button,a,select,input,summary):focus-visible { outline: 2px solid #e2bc7a; outline-offset: -2px; }
-.db-body { min-height: 0; flex: 1; display: grid; grid-template-columns: minmax(325px, 39%) minmax(0, 1fr); }
-.db-list-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--db-line); background: #191a1d; }
-.db-controls { padding: 16px clamp(12px, 1.5vw, 24px) 12px; }
-.db-game { font-size: 11px; color: var(--db-dim); }
-.db-game > span { margin-right: 4px; }
-.db-game [aria-pressed=true], .db-actions > button:hover:not(:disabled), .db-action-form button:hover:not(:disabled) { border-color: #aa8956; color: #f0d5a4; }
-.db-cats { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); border-bottom: 1px solid var(--db-line); margin: 9px 0 13px; }
-.db-cats a { display: flex; align-items: center; justify-content: center; gap: 5px; padding: 10px 0; color: #b9b4a9; font-size: 12px; text-decoration: none; white-space: nowrap; }
-.db-cats a[aria-current] { color: #ead1a5; box-shadow: inset 0 -2px #ba995f; }
-.db-search { display: flex; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid #49453f; border-radius: 4px; color: var(--db-dim); background: #101113; }
-.db-search input { width: 100%; border: 0; height: 36px; background: transparent; color: #eee8dc; font: inherit; font-size: 13px; }
-.db-filters, .db-options { display: flex; align-items: end; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-.db-filters label, .db-options label, .db-action-form label { display: grid; gap: 3px; min-width: 0; color: var(--db-dim); font-size: 11px; }
-.db-filters label { flex: 1; }
-.db-filters select, .db-options select, .db-action-form :is(select,input) { box-sizing: border-box; min-width: 0; max-width: 100%; border: 1px solid #49453f; border-radius: 3px; color: #ddd9d0; background: #232326; font: inherit; font-size: 12px; padding: 5px; }
-.db-results-head, .db-pager { justify-content: space-between; min-height: 35px; padding: 4px clamp(12px,1.5vw,24px); border-block: 1px solid var(--db-line); font-size: 12px; }
-.db-results-head span, .db-pager small { color: var(--db-dim); }
-.db-results { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-.db-row { padding: 7px clamp(12px,1.5vw,24px); gap: 10px; min-height: 47px; color: inherit; border-bottom: 1px solid #2b2b2e; text-decoration: none; }
-.db-row:hover, .db-row:focus-visible { background: #272729; }
-.db-row[aria-current] { background: #34302a; box-shadow: inset 3px 0 #c8a86b; }
-.db-row-art { flex: 0 0 30px; height: 30px; display: grid; place-items: center; color: #93836a; }
-.db-row-art img { width: 100%; height: 100%; object-fit: contain; }
-.db-row-copy { flex: 1; display: grid; min-width: 0; gap: 1px; }
-.db-row-copy strong, .db-row-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.db-row-copy strong { font: 550 13px/1.45 system-ui, sans-serif; }
-.db-row-copy small, .db-row-kind { color: var(--db-dim); font-size: 10px; }
-.db-pager { justify-content: end; gap: 10px; border-bottom: 0; }
-.db-pager small { margin-right: auto; }
-.db-pager button { padding: 4px; }
-.db-detail-pane { min-width: 0; overflow-y: auto; padding: 23px clamp(18px,3vw,48px) 40px; }
-.db-detail-pane > :is(.db-detail-head,.db-options,.db-tooltip,.db-scaling,.db-actions,.db-muted) { max-width: 680px; margin-inline: auto; }
-.db-detail-head { justify-content: space-between; gap: 8px; margin-bottom: 15px; }
-.db-detail-head small { color: var(--db-gold); font-size: 11px; }
-.db-detail-head h2 { font-size: clamp(18px,2vw,26px); margin: 3px 0 0; }
-.db-options { margin: 0 0 12px; }
-.db-tooltip > .poe-tooltip, .poe-rune-tooltip.is-inline { position: relative; z-index: auto; width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box; }
-.db-scaling, .db-actions { background: #1c1d20; border: 1px solid var(--db-line); border-radius: 4px; padding: 12px 14px; margin-top: 14px; }
-.db-scaling summary { cursor: pointer; font-size: 13px; }
-.db-scaling small { color: var(--db-dim); }
-.db-table-scroll { overflow: auto; max-height: 320px; margin-top: 10px; }
-.db-table-scroll table { border-collapse: collapse; font-size: 11px; width: 100%; }
-.db-table-scroll :is(th,td) { white-space: nowrap; padding: 4px 7px; border-bottom: 1px solid var(--db-line); text-align: left; }
-.db-table-scroll .current { background: #373025; }
-.db-actions > button, .db-action-form > button { margin: 3px 6px 3px 0; }
-.db-actions h3 { margin: 0 0 8px; font-size: 13px; }
-.db-action-form { display: grid; justify-items: start; gap: 7px; margin-top: 8px; }
-.db-actions > small { display: block; color: var(--db-dim); margin-bottom: 4px; }
-.db-actions p, .db-muted, .db-notice { color: var(--db-dim); font-size: 12px; line-height: 1.55; }
-.db-actions p { margin: 5px 0; }
-.db-notice { padding: 14px; }
-.db-empty { min-height: 50%; display: grid; align-content: center; justify-items: center; text-align: center; color: var(--db-dim); }
-.db-empty svg { color: var(--db-gold); }
-.db-empty h2 { font-size: 17px; color: #d9d0bf; margin: 12px 0 3px; }
-.db-empty p { font-size: 12px; }
+
+.db-exit-btn {
+  height: 28px;
+  white-space: nowrap;
+}
+
+.db-head-actions > button,
+.db-detail-head > button,
+.db-pager button,
+.db-actions > button,
+.db-action-form button,
+.db-notice button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid rgba(132, 112, 78, 0.42);
+  background: linear-gradient(180deg, #1d1c23 0%, #141319 100%);
+  color: #e3dcd1;
+  border-radius: 4px;
+  padding: 5px 10px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.db-head-actions > button:hover:not(:disabled),
+.db-detail-head > button:hover:not(:disabled),
+.db-pager button:hover:not(:disabled),
+.db-actions > button:hover:not(:disabled),
+.db-action-form button:hover:not(:disabled),
+.db-notice button:hover:not(:disabled) {
+  border-color: var(--db-line-strong);
+  color: var(--db-gold-bright);
+  background: linear-gradient(180deg, #27232d 0%, #1a1820 100%);
+}
+
+.db-workspace button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.db-workspace :is(button, a, select, input, summary):focus-visible {
+  outline: 2px solid #e2bc7a;
+  outline-offset: -2px;
+}
+
+/* ── 2. 서브 내비게이션 (게임 전환 + 5대 분류 탭) ────────────────────────── */
+.db-navigation {
+  gap: 18px;
+  padding: 0 clamp(12px, 2.5vw, 28px);
+  background: rgba(17, 17, 22, 0.94);
+  border-bottom: 1px solid var(--db-line);
+  flex: none;
+}
+
+.db-game {
+  gap: 2px;
+  padding: 2px;
+  border-radius: 4px;
+  background: #0c0c10;
+  border: 1px solid rgba(132, 112, 78, 0.36);
+  flex-shrink: 0;
+}
+
+.db-game button {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--db-dim);
+  font: 600 11.5px/1 system-ui, sans-serif;
+  cursor: pointer;
+  transition: color 0.14s, background 0.14s, border-color 0.14s;
+}
+
+.db-game button:hover {
+  color: var(--db-text);
+}
+
+.db-game button[aria-pressed="true"] {
+  background: linear-gradient(180deg, rgba(196, 152, 72, 0.28) 0%, rgba(128, 92, 36, 0.22) 100%);
+  border-color: rgba(212, 172, 98, 0.58);
+  color: var(--db-gold-bright);
+}
+
+.db-navigation .db-cats {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin: 0;
+  border: 0;
+}
+
+.db-navigation .db-cats::-webkit-scrollbar {
+  display: none;
+}
+
+.db-cats a {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 11px 14px;
+  color: #ada699;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color 0.14s, background 0.14s;
+}
+
+.db-cats a:hover {
+  color: #efe7d8;
+  background: rgba(200, 165, 103, 0.06);
+}
+
+.db-cats a[aria-current="page"] {
+  color: var(--db-gold-bright);
+  font-weight: 600;
+  background: linear-gradient(180deg, transparent 0%, rgba(200, 165, 103, 0.1) 100%);
+  box-shadow: inset 0 -2px 0 var(--db-gold);
+}
+
+/* ── 3. 본문 레이아웃 (전체 폭 그리드 ↔ 우측 도킹형 상세 패널) ──────────── */
+.db-body {
+  min-height: 0;
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.has-selection .db-body {
+  grid-template-columns: minmax(0, 1fr) clamp(430px, 37vw, 510px);
+}
+
+.db-list-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: transparent;
+}
+
+.has-selection .db-list-pane {
+  border-right: 1px solid var(--db-line);
+}
+
+/* ── 4. 검색 & 카테고리별 시각적 칩 필터 영역 ───────────────────────────── */
+.db-controls {
+  padding: 14px clamp(14px, 2.2vw, 28px) 12px;
+  background: linear-gradient(180deg, rgba(22, 22, 28, 0.86) 0%, rgba(16, 17, 22, 0.72) 100%);
+  border-bottom: 1px solid rgba(132, 112, 78, 0.18);
+  flex-shrink: 0;
+}
+
+.db-catalog-heading {
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.db-catalog-heading h1,
+.db-page-title h1 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: #f0e7d6;
+}
+
+.db-catalog-heading span {
+  font-size: 11.5px;
+  color: var(--db-dim);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(132, 112, 78, 0.28);
+  background: rgba(14, 14, 18, 0.7);
+}
+
+.db-search-bar {
+  gap: 8px;
+}
+
+.db-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 12px;
+  border: 1px solid rgba(132, 112, 78, 0.36);
+  border-radius: 5px;
+  color: var(--db-dim);
+  background: #0b0c0f;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.db-search:focus-within {
+  border-color: var(--db-gold);
+  box-shadow: 0 0 0 2px rgba(208, 179, 126, 0.16);
+  color: var(--db-gold);
+}
+
+.db-search input {
+  width: 100%;
+  border: 0;
+  outline: none;
+  height: 36px;
+  background: transparent;
+  color: #f2ece0;
+  font: inherit;
+  font-size: 13px;
+}
+
+.db-search input::placeholder {
+  color: #777168;
+}
+
+.db-filter-toggle {
+  display: none;
+}
+
+.db-facet-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 10px;
+}
+
+.db-facet {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  min-width: 0;
+}
+
+.db-facet strong {
+  color: #8f887d;
+  font-size: 11px;
+  font-weight: 600;
+  padding-top: 5px;
+  white-space: nowrap;
+}
+
+.db-facet-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--db-dim);
+  font-size: 11.5px;
+}
+
+.db-chips {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.db-workspace :is(.db-chip, .db-chips button, .db-history-toggle, .db-reset, .db-view-tools button, .db-filter-toggle, select) {
+  background: #1a1b21;
+  border: 1px solid rgba(132, 112, 78, 0.28);
+  border-radius: 4px;
+  color: #d6cfc2;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 4px 9px;
+  min-width: 0;
+  max-width: 100%;
+  transition: border-color 0.13s, background 0.13s, color 0.13s;
+}
+
+.db-workspace :is(.db-chip, .db-chips button, .db-history-toggle, .db-reset, .db-view-tools button, .db-filter-toggle):not(:disabled) {
+  cursor: pointer;
+}
+
+.db-workspace :is(.db-chip, .db-chips button, .db-history-toggle, .db-reset, .db-view-tools button, .db-filter-toggle):hover:not(:disabled) {
+  border-color: rgba(208, 179, 126, 0.62);
+  background: #242228;
+  color: #f3ead8;
+}
+
+.db-workspace :is(.db-chip, .db-chips button, .db-history-toggle, .db-view-tools button)[aria-pressed="true"] {
+  border-color: var(--db-gold);
+  background: linear-gradient(180deg, rgba(200, 165, 103, 0.22) 0%, rgba(136, 102, 48, 0.16) 100%);
+  color: var(--db-gold-bright);
+  box-shadow: inset 0 1px 0 rgba(255, 232, 180, 0.14);
+}
+
+.db-chip b,
+.db-history-toggle b {
+  font-weight: 500;
+  font-size: 10.5px;
+  opacity: 0.72;
+  margin-left: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 젬 속성 색상 칩 강조 */
+.db-chip.color-str {
+  border-color: rgba(196, 86, 82, 0.45);
+}
+.db-chip.color-str[aria-pressed="true"] {
+  border-color: #e06c68;
+  background: rgba(196, 72, 68, 0.24);
+  color: #ffc7c4;
+}
+.db-chip.color-dex {
+  border-color: rgba(84, 168, 96, 0.45);
+}
+.db-chip.color-dex[aria-pressed="true"] {
+  border-color: #6cc47a;
+  background: rgba(70, 152, 82, 0.24);
+  color: #c8f7ce;
+}
+.db-chip.color-int {
+  border-color: rgba(82, 138, 214, 0.45);
+}
+.db-chip.color-int[aria-pressed="true"] {
+  border-color: #70aaf0;
+  background: rgba(68, 124, 200, 0.24);
+  color: #cde3ff;
+}
+.db-chip.color-white {
+  border-color: rgba(210, 206, 198, 0.4);
+}
+
+.db-reset {
+  color: #e6b4a8 !important;
+  border-color: rgba(220, 110, 96, 0.36) !important;
+}
+
+/* ── 5. 결과 툴바 (개수 · 이력 토글 · 정렬 · 그리드/표 전환) ────────────── */
+.db-results-head,
+.db-pager {
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 38px;
+  padding: 5px clamp(14px, 2.2vw, 28px);
+  border-bottom: 1px solid var(--db-line);
+  background: rgba(16, 16, 21, 0.9);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.db-results-head {
+  flex-wrap: wrap;
+}
+
+.db-results-head > span {
+  color: var(--db-gold);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.db-view-tools {
+  margin-left: auto;
+  gap: 6px;
+}
+
+.db-view-tools button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+.db-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* ── 6. 비주얼 카드 그리드 & 컴팩트 표 ──────────────────────────────────── */
+.db-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(265px, 100%), 1fr));
+  gap: 10px;
+  padding: 14px clamp(14px, 2.2vw, 28px) 22px;
+}
+
+@media (min-width: 1360px) {
+  .db-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 861px) {
+  .has-selection .db-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 861px) and (max-width: 1080px) {
+  .has-selection .db-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.db-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 11px 12px;
+  color: inherit;
+  text-decoration: none;
+  background: linear-gradient(180deg, #1b1c22 0%, #14151a 100%);
+  border: 1px solid rgba(132, 112, 78, 0.24);
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  transition: transform 0.12s ease, border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.db-card:hover {
+  transform: translateY(-1px);
+  background: linear-gradient(180deg, #232127 0%, #19181e 100%);
+  border-color: rgba(208, 179, 126, 0.72);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(242, 217, 162, 0.1);
+}
+
+.db-card[aria-current="true"] {
+  background: linear-gradient(180deg, #2a241f 0%, #1c1917 100%);
+  border-color: var(--db-gold);
+  box-shadow: 0 0 0 1px rgba(214, 182, 124, 0.45), 0 8px 20px rgba(0, 0, 0, 0.48);
+}
+
+/* 희귀도·유형별 미세 카드 악센트 */
+.db-card.kind-unique {
+  border-color: rgba(196, 118, 58, 0.34);
+  background: linear-gradient(180deg, rgba(164, 88, 36, 0.11) 0%, #15151a 52%);
+}
+.db-card.kind-unique:hover,
+.db-card.kind-unique[aria-current="true"] {
+  border-color: #e09356;
+}
+.db-card.kind-keystone {
+  border-color: rgba(214, 178, 102, 0.45);
+}
+.db-card.kind-soul_core {
+  border-color: rgba(102, 172, 196, 0.36);
+}
+
+.db-card-head {
+  gap: 10px;
+  align-items: center;
+}
+
+.db-art {
+  display: grid;
+  place-items: center;
+  flex: 0 0 46px;
+  width: 46px;
+  height: 46px;
+  padding: 3px;
+  background: radial-gradient(circle at 50% 42%, #24232a 0%, #101014 82%);
+  border: 1px solid rgba(132, 112, 78, 0.32);
+  border-radius: 5px;
+  box-sizing: border-box;
+  overflow: hidden;
+  color: #a49272;
+}
+
+.db-art :is(img, svg) {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.72));
+}
+
+.db-art img {
+  width: 100%;
+  height: 100%;
+}
+
+.db-art.art-unique {
+  border-color: rgba(214, 132, 68, 0.56);
+  background: radial-gradient(circle at 50% 40%, rgba(196, 108, 44, 0.24) 0%, #110f12 80%);
+}
+.db-art.art-str {
+  border-color: rgba(208, 92, 88, 0.62);
+  background: radial-gradient(circle at 50% 40%, rgba(188, 58, 54, 0.24) 0%, #120f12 80%);
+}
+.db-art.art-dex {
+  border-color: rgba(88, 174, 100, 0.62);
+  background: radial-gradient(circle at 50% 40%, rgba(62, 152, 74, 0.24) 0%, #0f1311 80%);
+}
+.db-art.art-int {
+  border-color: rgba(88, 146, 218, 0.62);
+  background: radial-gradient(circle at 50% 40%, rgba(56, 114, 198, 0.24) 0%, #0f1217 80%);
+}
+.db-art.art-white {
+  border-color: rgba(216, 212, 204, 0.55);
+}
+
+.db-card-names,
+.db-table-entry > span:last-child {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  overflow-wrap: anywhere;
+}
+
+.db-card-names strong {
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  color: #efe9dc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+
+.db-card.kind-unique .db-card-names strong {
+  color: var(--db-unique);
+}
+
+.db-card-names small,
+.db-table-entry small {
+  color: #8f897e;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.db-card-meta {
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: #a9a091;
+}
+
+.db-card-meta span:last-child {
+  font-variant-numeric: tabular-nums;
+  color: #c7bba4;
+}
+
+.db-card-summary {
+  padding-top: 7px;
+  border-top: 1px solid rgba(132, 112, 78, 0.16);
+  display: grid;
+  gap: 3px;
+  color: #9ab3e4;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.db-card-summary p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
+  margin: 0;
+}
+
+.db-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+/* 컴팩트 표 뷰 */
+.db-catalog-table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12.5px;
+}
+
+.db-catalog-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #14151a;
+  color: var(--db-dim);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 8px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--db-line);
+}
+
+.db-catalog-table td {
+  padding: 6px 12px;
+  text-align: left;
+  border-bottom: 1px solid rgba(132, 112, 78, 0.14);
+  overflow-wrap: anywhere;
+}
+
+.db-catalog-table tbody tr {
+  cursor: pointer;
+  transition: background 0.12s;
+}
+
+.db-catalog-table tbody tr:hover {
+  background: rgba(208, 179, 126, 0.08);
+}
+
+.db-catalog-table tr.selected {
+  background: rgba(208, 179, 126, 0.14);
+}
+
+.db-table-entry {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  color: inherit;
+  text-decoration: none;
+}
+
+.db-table-entry .db-art {
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+}
+
+/* 페이지네이션 */
+.db-pager {
+  justify-content: flex-end;
+  gap: 8px;
+  border-top: 1px solid var(--db-line);
+  border-bottom: 0;
+}
+
+.db-pager small {
+  margin-right: auto;
+  color: var(--db-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.db-pager button {
+  padding: 4px 6px;
+}
+
+/* ── 7. 도킹형 우측 상세 인스펙터 ───────────────────────────────────────── */
+.db-detail-pane {
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 18px 20px 36px;
+  background: linear-gradient(180deg, #131419 0%, #0f1014 100%);
+}
+
+.db-detail-pane > :is(.db-detail-head, .db-options, .db-tooltip, .db-scaling, .db-actions, .db-entry-history, .db-muted) {
+  max-width: 680px;
+  margin-inline: auto;
+}
+
+.db-detail-head {
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--db-line);
+}
+
+.db-detail-head small {
+  color: var(--db-gold);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.db-detail-head h2 {
+  font-size: clamp(18px, 1.8vw, 23px);
+  margin: 3px 0 0;
+  color: #f4ecdc;
+}
+
+.db-options {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.db-options label,
+.db-action-form label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--db-dim);
+  font-size: 11px;
+}
+
+.db-options select,
+.db-action-form :is(select, input) {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid rgba(132, 112, 78, 0.36);
+  border-radius: 4px;
+  color: #e4ded2;
+  background: #1d1e24;
+  font: inherit;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
+.db-tooltip > .poe-tooltip,
+.poe-rune-tooltip.is-inline {
+  position: relative;
+  z-index: auto;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.db-scaling,
+.db-actions,
+.db-entry-history,
+.db-history-block {
+  background: #17181e;
+  border: 1px solid var(--db-line);
+  border-radius: 6px;
+  padding: 13px 15px;
+  margin-top: 14px;
+}
+
+.db-scaling summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: #ebe3d3;
+}
+
+.db-scaling small {
+  color: var(--db-dim);
+  margin-left: 4px;
+}
+
+.db-table-scroll {
+  overflow: auto;
+  max-height: 320px;
+  margin-top: 10px;
+}
+
+.db-table-scroll table {
+  border-collapse: collapse;
+  font-size: 11.5px;
+  width: 100%;
+}
+
+.db-table-scroll :is(th, td) {
+  white-space: nowrap;
+  padding: 5px 8px;
+  border-bottom: 1px solid rgba(132, 112, 78, 0.2);
+  text-align: left;
+}
+
+.db-table-scroll .current {
+  background: rgba(208, 179, 126, 0.16);
+}
+
+.db-actions h3,
+.db-entry-history h3,
+.db-history-block h2 {
+  margin: 0 0 8px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: #efe6d4;
+}
+
+.db-actions > button,
+.db-action-form > button {
+  margin: 3px 6px 3px 0;
+}
+
+.db-action-form {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.db-actions > small {
+  display: block;
+  color: var(--db-dim);
+  margin-bottom: 4px;
+}
+
+.db-actions p,
+.db-muted,
+.db-notice {
+  color: var(--db-dim);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.db-actions p {
+  margin: 5px 0;
+}
+
+.db-notice {
+  padding: 18px 20px;
+}
+
+/* ── 8. 플로팅 호버 PoE 툴팁 (카드/표 마우스 호버 시 즉시 표시) ─────────── */
+.db-hover-box {
+  position: fixed;
+  z-index: 10000;
+  visibility: hidden;
+  pointer-events: none;
+  width: min(460px, calc(100vw - 24px));
+  max-height: calc(100dvh - 20px);
+  overflow: hidden;
+  box-sizing: border-box;
+  filter: drop-shadow(0 16px 36px rgba(0, 0, 0, 0.85));
+}
+
+.db-hover-box > :is(.poe-tooltip, .poe-rune-tooltip) {
+  position: static !important;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  pointer-events: none;
+  box-sizing: border-box;
+}
+
+.db-hover-box * {
+  pointer-events: none !important;
+}
+
+.db-hover-note {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  border: 1px solid rgba(208, 179, 126, 0.58);
+  border-radius: 5px;
+  background: rgba(15, 14, 19, 0.96);
+  color: #ece3d2;
+  padding: 11px 13px;
+  font-size: 12px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.72);
+}
+
+.db-hover-note span {
+  color: var(--db-dim);
+  font-size: 11px;
+}
+
+/* ── 9. 버전 변경 이력 (상향/하향/조정/신규/삭제 디프 UI) ───────────────── */
+.db-entry-history header,
+.db-entry-diff summary,
+.db-history-block h2,
+.db-patch-entry > div,
+.db-page-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.db-entry-history header {
+  margin-bottom: 6px;
+}
+
+.db-entry-history header h3 {
+  margin: 0;
+}
+
+.db-history-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(208, 179, 126, 0.16);
+  color: var(--db-gold-bright);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.db-history-empty-note {
+  margin: 4px 0 0;
+  color: var(--db-dim);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.db-entry-diff,
+.db-patch-entry {
+  padding: 9px 0;
+  border-top: 1px solid rgba(132, 112, 78, 0.18);
+}
+
+.db-entry-diff summary,
+.db-patch-entry summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: #eae3d4;
+}
+
+.db-history-source {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--db-dim);
+  font-size: 10.5px;
+}
+
+.db-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+}
+
+.change-buff {
+  color: #86efac;
+  background: rgba(56, 172, 92, 0.14);
+}
+.change-nerf,
+.change-removed {
+  color: #fca5a5;
+  background: rgba(220, 76, 76, 0.14);
+}
+.change-adjusted {
+  color: #fcd34d;
+  background: rgba(218, 165, 64, 0.14);
+}
+.change-legacy {
+  color: #dfc28b;
+  background: rgba(200, 165, 103, 0.11);
+  border-color: rgba(200, 165, 103, 0.42);
+}
+.change-added {
+  color: #93c5fd;
+  background: rgba(84, 152, 236, 0.14);
+}
+
+.db-change-fields {
+  list-style: none;
+  margin: 8px 0 2px;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.db-change-item {
+  display: grid;
+  gap: 3px;
+  padding: 6px 9px;
+  border-radius: 4px;
+  background: rgba(10, 11, 15, 0.65);
+  border-left: 2px solid rgba(168, 140, 92, 0.4);
+}
+
+.db-change-item.dir-buff {
+  border-left-color: #4ade80;
+}
+.db-change-item.dir-nerf {
+  border-left-color: #f87171;
+}
+.db-change-item.dir-adjusted {
+  border-left-color: #fbbf24;
+}
+
+.db-change-field {
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--db-dim);
+  letter-spacing: 0.02em;
+}
+
+.db-values {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.db-values del {
+  color: #e69595;
+  text-decoration: line-through;
+  opacity: 0.86;
+}
+
+.db-change-arrow {
+  font-style: normal;
+  color: #7d776d;
+}
+
+.db-values ins {
+  color: #a6efb8;
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.db-change-delta {
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 10. 패치 이력 탭 전용 레이아웃 ─────────────────────────────────────── */
+.db-history-page {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px clamp(14px, 3vw, 40px) 40px;
+}
+
+.db-history-page > * {
+  max-width: 1120px;
+  margin-inline: auto;
+}
+
+.db-page-title {
+  justify-content: space-between;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--db-line);
+}
+
+.db-page-title small {
+  color: var(--db-gold);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+.db-page-title p,
+.db-history-block p {
+  margin: 4px 0 0;
+  color: var(--db-dim);
+  font-size: 12.5px;
+}
+
+.db-page-title svg {
+  color: var(--db-gold);
+  opacity: 0.85;
+}
+
+.db-history-block h2 small {
+  color: var(--db-dim);
+  font-weight: 500;
+}
+
+.db-timeline,
+.db-legacy-links {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.db-snapshot {
+  padding: 12px 14px;
+  border-radius: 6px;
+  border: 1px solid rgba(168, 140, 92, 0.34);
+  background: linear-gradient(180deg, #1b1c23 0%, #131419 100%);
+}
+
+.db-snapshot > div span {
+  font-size: 11px;
+  color: var(--db-gold);
+}
+
+.db-snapshot strong {
+  display: block;
+  margin-top: 2px;
+  font-size: 14px;
+  color: #f2ead9;
+}
+
+.db-snapshot > p {
+  margin: 4px 0 10px;
+  font-size: 11.5px;
+}
+
+.db-snapshot dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid rgba(132, 112, 78, 0.18);
+}
+
+.db-snapshot dl div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.db-snapshot dt {
+  color: var(--db-dim);
+  font-size: 11px;
+}
+
+.db-snapshot dd {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #ede6d7;
+  font-variant-numeric: tabular-nums;
+}
+
+.db-pair {
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.db-pair label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11.5px;
+  color: var(--db-dim);
+}
+
+.db-patch-cat {
+  font-size: 11px;
+  color: var(--db-dim);
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.db-legacy-links a {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(196, 118, 58, 0.3);
+  background: rgba(164, 88, 36, 0.08);
+  color: #e6a36c;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.db-legacy-links a:hover {
+  border-color: #e09356;
+  background: rgba(196, 108, 44, 0.16);
+  color: #f6c292;
+}
+
+.db-text-link,
+.db-patch-entry a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--db-gold-bright);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.db-text-link:hover,
+.db-patch-entry a:hover {
+  text-decoration: underline;
+}
+
+.db-legacy-links img,
+.db-patch-entry img {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+/* ── 11. 모바일 반응형 (<= 860px) ───────────────────────────────────────── */
 @media (max-width: 860px) {
-  .db-body { display: flex; }
-  .db-list-pane, .db-detail-pane { flex: 1; border: 0; }
-  .db-detail-pane { display: none; padding: 14px 12px 22px; }
-  .db-workspace.has-selection .db-list-pane { display: none; }
-  .db-workspace.has-selection .db-detail-pane { display: block; }
-  .db-header { min-height: 46px; padding: 0 10px; gap: 6px; }
-  .db-brand { gap: 5px; }
-  .db-brand .index-brand-emblem { width: 16px; height: 16px; flex-shrink: 0; }
-  .db-brand .index-brand-wordmark { font-size: 13px; letter-spacing: 0.05em; }
-  .db-brand-sep { height: 12px; }
-  .db-brand-tag { height: 18px; padding: 0 5px; font-size: 10px; }
-  .db-exit-btn { padding: 4px 8px; font-size: 11px; }
-  .db-controls { padding: 10px 12px; }
-  .db-options select { max-width: 80vw; }
-  .db-row { min-height: 48px; }
+  .db-body {
+    display: flex;
+  }
+
+  .db-list-pane,
+  .db-detail-pane {
+    flex: 1;
+    border: 0;
+  }
+
+  .db-detail-pane {
+    display: none;
+    padding: 14px 12px 24px;
+  }
+
+  .db-workspace.has-selection .db-list-pane {
+    display: none;
+  }
+
+  .db-workspace.has-selection .db-detail-pane {
+    display: block;
+  }
+
+  .db-header {
+    min-height: 46px;
+    padding: 0 10px;
+    gap: 6px;
+  }
+
+  .db-brand {
+    gap: 5px;
+  }
+
+  .db-brand .index-brand-emblem {
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+  }
+
+  .db-brand .index-brand-wordmark {
+    font-size: 13px;
+    letter-spacing: 0.05em;
+  }
+
+  .db-brand-sep {
+    height: 12px;
+  }
+
+  .db-brand-tag {
+    height: 18px;
+    padding: 0 5px;
+    font-size: 10px;
+  }
+
+  .db-exit-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .db-navigation {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    padding: 6px 10px 0;
+  }
+
+  .db-game {
+    align-self: flex-start;
+  }
+
+  .db-navigation .db-cats a {
+    flex: 1 0 auto;
+    padding: 8px 8px;
+    font-size: 11.5px;
+    gap: 4px;
+  }
+
+  .db-controls {
+    padding: 10px 12px;
+  }
+
+  .db-catalog-heading {
+    margin-bottom: 8px;
+  }
+
+  .db-catalog-heading h1 {
+    font-size: 16px;
+  }
+
+  .db-filter-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 36px;
+    padding: 0 10px;
+    flex-shrink: 0;
+  }
+
+  .db-facet-panel {
+    display: none;
+  }
+
+  .db-facet-panel.expanded {
+    display: flex;
+    max-height: 34dvh;
+    overflow: auto;
+    padding-top: 4px;
+  }
+
+  .db-facet {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .db-facet strong {
+    padding-top: 0;
+  }
+
+  .db-results-head {
+    padding: 6px 10px;
+  }
+
+  .db-view-tools {
+    gap: 4px;
+  }
+
+  .db-grid {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 10px 10px 18px;
+    gap: 8px;
+  }
+
+  .db-options select {
+    max-width: 80vw;
+  }
+
+  .db-history-page {
+    padding: 14px 12px 28px;
+  }
 }

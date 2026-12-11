@@ -242,7 +242,7 @@ _PUBLIC_CACHEABLE_API = re.compile(
     r"^/api/(?:"
     r"i18n/(?:poe1|poe2)/ko"
     r"|games/(?:poe1|poe2)/(?:config-i18n|keywords|catalogue|tree-layout)"
-    r"|db/(?:poe1|poe2)/(?:index|(?:items|gems|socketables)/[a-z0-9][a-z0-9._-]{0,120})"
+    r"|db/(?:poe1|poe2)/(?:index|history|diff|(?:items|gems|socketables)/[a-z0-9][a-z0-9._-]{0,120})"
     r")$"
 )
 
