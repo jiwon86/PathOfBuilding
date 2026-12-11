@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -97,8 +98,9 @@ def test_patch_refresh_preserves_offline_snapshot_until_recovery(
 
 
 def test_concurrent_cold_requests_share_a_partial_then_refresh_all_sources(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(tmp_path))
     source = GlossarySource()
     source.unavailable = {"kr", "passive_skill_stat_descriptions"}
     catalog = KeywordCatalog(tmp_path, fetch_json=source.json, fetch_html=source.html)
@@ -121,7 +123,10 @@ def test_concurrent_cold_requests_share_a_partial_then_refresh_all_sources(
     assert recovered["keywords"]["Deflect"]["termKo"] == "튕겨내기"
 
 
-def test_unusable_disk_and_offline_base_return_http_error(tmp_path: Path) -> None:
+def test_unusable_disk_and_offline_base_return_http_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(tmp_path))
     path = tmp_path / "poe2_keywords.json"
     path.write_text("{broken", encoding="utf-8")
     source = GlossarySource()
@@ -132,6 +137,74 @@ def test_unusable_disk_and_offline_base_return_http_error(tmp_path: Path) -> Non
     assert result.status_code == 502 and result.json()["error"]
     assert source.calls == ["keywords"]
     assert path.read_text(encoding="utf-8") == "{broken"
+
+
+def test_local_keywords_override_and_extend_repoe_and_ignore_stale_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "client"
+    install.mkdir()
+    archive = install / "Content.ggpk"
+    archive.write_bytes(b"1.0.0")
+    os.utime(archive, (1_700_000_020, 1_700_000_020))
+
+    kw_file = install / "pob-ai-i18n" / "keywords_ko.json"
+    kw_file.parent.mkdir()
+    kw_file.write_text(
+        json.dumps(
+            {
+                "game": "poe2",
+                "lang": "ko",
+                "keywords": {
+                    "Deflect": {
+                        "termEn": "Deflect",
+                        "termKo": "굴절",
+                        "definitionEn": "Updated 1.0 definition [MissingRef|fallback].",
+                        "definitionKo": "1.0 공식 굴절 설명 [Snare|속박]",
+                    },
+                    "Snare": {
+                        "termEn": "Snare",
+                        "termKo": "속박",
+                        "definitionEn": "Immobilises an enemy.",
+                        "definitionKo": "적을 움직이지 못하게 합니다.",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8-sig",
+    )
+    # 아카이브보다 오래된 로컬 키워드 파일은 무시된다
+    os.utime(kw_file, (1_700_000_010, 1_700_000_010))
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(install))
+    monkeypatch.delenv("POE2_KO_DICTIONARY", raising=False)
+
+    source = GlossarySource()
+    cache = tmp_path / "cache"
+    catalog = KeywordCatalog(cache, fetch_json=source.json, fetch_html=source.html)
+    stale_ignored = catalog.get("poe2")
+    assert "local-extract-keywords" not in stale_ignored["sources"]
+    assert "Snare" not in stale_ignored["keywords"]
+    assert stale_ignored["keywords"]["Deflect"]["termKo"] == "튕겨내기"
+
+    # 최신 타임스탬프로 갱신하면 핑거프린트가 바뀌며 1.0.0 공식 키워드가 병합된다
+    os.utime(kw_file, (1_700_000_030, 1_700_000_030))
+    merged = catalog.get("poe2")
+    assert "local-extract-keywords" in merged["sources"]
+    assert str(install) not in json.dumps(merged)
+    assert merged["keywords"]["Deflect"]["termKo"] == "굴절"
+    assert (
+        merged["keywords"]["Deflect"]["definitionEn"]
+        == "Updated 1.0 definition fallback."
+    )
+    assert merged["keywords"]["Snare"]["termKo"] == "속박"
+    assert merged["keywords"]["Snare"]["definitionKo"] == "적을 움직이지 못하게 합니다."
+
+    # poe2db가 응답하지 않아도 로컬 1.0.0 공식 키워드가 있으면 stale로 되돌리지 않고 최신 캐시를 유지한다
+    source.unavailable = {"kr"}
+    local_only_ko = catalog.get("poe2", refresh=True)
+    assert "stale" not in local_only_ko
+    assert "local-extract-keywords" in local_only_ko["sources"]
+    assert local_only_ko["keywords"]["Deflect"]["termKo"] == "굴절"
 
 
 def test_allowlist_limits_each_source_type_to_its_expected_urls() -> None:

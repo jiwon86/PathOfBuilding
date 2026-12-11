@@ -1,0 +1,324 @@
+"""pob_ai/scripts/sync_client_i18n.py 단위 · 회귀 테스트."""
+
+from __future__ import annotations
+
+import gzip
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+from typing import Any
+
+import pytest
+
+from pob_ai.scripts import sync_client_i18n as sci
+
+
+def test_compile_raw_extraction_majority_vote_exact_lines_and_tier_aliases() -> None:
+    raw = {
+        "nodesById": {
+            "101": {"name": "비전 궁술", "en": "Arcane Archery"},
+            "invalid": {"name": "무시됨"},
+        },
+        "nodeNames": {"Arcane Archery": "비전 궁술"},
+        "classes": {"Duelist": "듀얼리스트"},
+        "gems": {
+            "Ambrosia II": "암브로시아 II",
+            "Decompose": "부패",
+        },
+        "items": {"Short Bow": "단궁"},
+        "exactPairs": [
+            [
+                "Base\nConsumes Mana Flask",
+                "기본\n마나 플라스크 소모",
+            ]
+        ],
+        "flavourPairs": [
+            ["Forged in shadow.", "어둠 속에서 벼려졌다."],
+        ],
+        "statPairs": [
+            # 글로벌 우선 다수결 확인: '폭발 반경 {0}미터' 2표 vs '폭발 반경 +{0}미터' 1표
+            ["Explosion radius is {0} metres", "폭발 반경 {0}미터"],
+            ["Explosion radius is {0} metres", "폭발 반경 {0}미터"],
+            ["Explosion radius is {0} metres", "폭발 반경 +{0}미터"],
+            # 유효하지 않은 플레이스홀더 개수 불일치 템플릿은 필터링
+            ["Deals {0} to {1} Damage", "피해 {0}"],
+            # {0} 없는 고정 문구 -> exactStats
+            ["Cannot Poison", "중독 불가"],
+        ],
+        "keywords": {
+            "Snare": {
+                "termEn": "Snare",
+                "termKo": "속박",
+                "definitionEn": "Immobilises enemies.",
+                "definitionKo": "적을 속박합니다.",
+            }
+        },
+    }
+
+    ko_payload, kw_payload = sci.compile_raw_extraction(raw, "poe2")
+    assert ko_payload["nodesById"] == {
+        "101": {"name": "비전 궁술", "en": "Arcane Archery"}
+    }
+    assert ko_payload["gems"]["Ambrosia"] == "암브로시아"
+    assert ko_payload["gems"]["Ambrosia I"] == "암브로시아 I"
+    assert ko_payload["gems"]["Ambrosia II"] == "암브로시아 II"
+    assert ko_payload["exactStats"]["Cannot Poison"] == "중독 불가"
+    assert ko_payload["exactStats"]["Base"] == "기본"
+    assert ko_payload["exactStats"]["Forged in shadow."] == "어둠 속에서 벼려졌다."
+    tpls = {row["en"]: row["ko"] for row in ko_payload["statTemplates"]}
+    assert tpls["Explosion radius is # metres"] == "폭발 반경 #미터"
+    assert "Deals # to # Damage" not in tpls
+    assert kw_payload is not None and "Snare" in kw_payload["keywords"]
+
+    _, poe1_kw = sci.compile_raw_extraction(raw, "poe1")
+    assert poe1_kw is None
+
+
+def test_update_unique_flavour_bundle_preserves_other_game_and_matches_variants(
+    tmp_path: Path,
+) -> None:
+    bundle_path = tmp_path / "unique_flavour.json.gz"
+    initial = {
+        "poe1": {
+            "Abberath's Horn": {
+                "en": ["Goat King"],
+                "ko": ["염소왕"],
+            }
+        },
+        "poe2": {
+            "Mist Whisper": {"en": ["For lonely travelers."]},
+            "Smart Quote": {"en": ["\u201cLook\u2019s sharp.\u201d"]},
+            "NoMatch": {"en": ["Removed unique flavour"]},
+        },
+    }
+    bundle_path.write_bytes(
+        gzip.compress(json.dumps(initial, ensure_ascii=False).encode("utf-8"), mtime=0)
+    )
+
+    lua_path = tmp_path / "FlavourText.lua"
+    lua_path.write_text(
+        '-- auto\nreturn {\n\t{\n\t\t["id"] = "U1",\n\t\t["name"] = "Northpaw",\n\t\t["text"] = {\n\t\t\t"Fight like a wolf.",\n\t\t},\n\t},\n}\n',
+        encoding="utf-8",
+    )
+    pairs = [
+        ["For lonely travellers.", "외로운 여행자들을 위하여."],
+        ['"Look\'s sharp."', '"날카로워 보이는군."'],
+        ["Fight like a wolf.", "늑대처럼 싸워라."],
+    ]
+
+    stats = sci.update_unique_flavour_bundle(bundle_path, "poe2", pairs, lua_path)
+    assert stats["filledExisting"] == 2
+    assert stats["addedNew"] == 1
+    assert stats["addedWithKo"] == 1
+    assert stats["afterWithKo"] == 3
+    assert stats["missingKoCount"] == 1
+
+    updated = json.loads(gzip.decompress(bundle_path.read_bytes()).decode("utf-8"))
+    # poe1은 1바이트도 변형되지 않는다
+    assert updated["poe1"] == initial["poe1"]
+    assert updated["poe2"]["Mist Whisper"]["ko"] == ["외로운 여행자들을 위하여."]
+    assert updated["poe2"]["Smart Quote"]["ko"] == ['"날카로워 보이는군."']
+    assert updated["poe2"]["Northpaw"]["ko"] == ["늑대처럼 싸워라."]
+    assert "ko" not in updated["poe2"]["NoMatch"]
+
+
+def test_audit_and_prune_mt_cache_handles_official_rules_and_modes(
+    tmp_path: Path,
+) -> None:
+    mt_path = tmp_path / "mt_cache_ko.json"
+    entries_en = {
+        "Grants Skill: Level (1-20) Decompose": "부여 스킬: 레벨(1-20) 분해",
+        "Explosion radius is 1.8 metres": "폭발 반경은 1.8미터",
+        "Allocates Arcane Archery": "비전 궁술 할당(임시)",
+        "His enemy was for endurance forged.": "임시 플레이버",
+        "Unmapped custom line": "아직 공식 번역 없음",
+    }
+    initial_mt = {
+        sha256(k.encode("utf-8")).hexdigest(): v for k, v in entries_en.items()
+    }
+    unknown_hash = "f" * 64
+    initial_mt[unknown_hash] = "알 수 없는 해시"
+    mt_path.write_text(json.dumps(initial_mt, ensure_ascii=False), encoding="utf-8")
+
+    game_dicts: dict[Any, Any] = {
+        "poe2": {
+            "exactStats": {},
+            "nodeNames": {"Arcane Archery": "비전 궁술"},
+            "gems": {"Decompose": "부패"},
+            "items": {},
+            "statTemplates": [
+                {"en": "Explosion radius is # metres", "ko": "폭발 반경 #미터"}
+            ],
+        }
+    }
+    flavour_bundle = {
+        "poe2": {
+            "Ab Aeterno": {
+                "en": ["His enemy was for endurance forged."],
+                "ko": ["그의 적은 인내력 있게 만들어졌다."],
+            }
+        }
+    }
+
+    audit_res = sci.audit_and_prune_mt_cache(
+        mt_path,
+        game_dicts,
+        flavour_bundle,
+        mode="audit",
+        extra_candidates=entries_en.keys(),
+    )
+    assert audit_res["beforeCount"] == 6
+    assert len(audit_res["replaced"]) == 4
+    assert len(audit_res["untranslatedKnown"]) == 1
+    assert audit_res["unidentifiedCount"] == 1
+    assert len(json.loads(mt_path.read_text(encoding="utf-8"))) == 6
+
+    prune_res = sci.audit_and_prune_mt_cache(
+        mt_path,
+        game_dicts,
+        flavour_bundle,
+        mode="prune",
+        extra_candidates=entries_en.keys(),
+    )
+    assert prune_res["removedCount"] == 4
+    assert prune_res["afterCount"] == 2
+    remaining = json.loads(mt_path.read_text(encoding="utf-8"))
+    assert sha256(b"Unmapped custom line").hexdigest() in remaining
+    assert unknown_hash in remaining
+
+    clear_res = sci.audit_and_prune_mt_cache(
+        mt_path, game_dicts, flavour_bundle, mode="clear"
+    )
+    assert clear_res["afterCount"] == 0
+    assert json.loads(mt_path.read_text(encoding="utf-8")) == {}
+
+
+def test_run_ggpk_extract_retries_once_on_schema_mismatch_and_fails_loud(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "Content.ggpk"
+    archive.write_bytes(b"ggpk")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    schema_v1 = runtime / "schema.min.json"
+    schema_v2 = runtime / "schema_refreshed.min.json"
+    schema_v1.write_text('{"tables":[]}', encoding="utf-8")
+    schema_v2.write_text('{"tables":[]}', encoding="utf-8")
+    raw_out = tmp_path / "raw_poe2.json"
+
+    monkeypatch.setattr(sci.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sci, "ensure_extractor_runtime", lambda r: r)
+
+    refresh_calls: list[bool] = []
+
+    def fake_schema(
+        runtime_dir: Path,
+        *,
+        refresh: bool = False,
+        schema_override: Path | None = None,
+        max_age_hours: float = 24.0,
+    ) -> tuple[Path, bool]:
+        refresh_calls.append(refresh)
+        return (schema_v2, True) if refresh else (schema_v1, False)
+
+    monkeypatch.setattr(sci, "ensure_schema_file", fake_schema)
+
+    attempt_cmds: list[list[str]] = []
+
+    def fake_run_retry_ok(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        attempt_cmds.append(cmd)
+        if len(attempt_cmds) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 2, "", "SCHEMA_MISMATCH:PassiveSkills:409:413"
+            )
+        raw_out.write_text('{"meta":{"game":"poe2"}}', encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, '{"ok":true}\n', "")
+
+    monkeypatch.setattr(sci.subprocess, "run", fake_run_retry_ok)
+    res = sci.run_ggpk_extract("poe2", archive, runtime, raw_out)
+    assert res["ok"] is True
+    assert refresh_calls == [False, True]
+    assert len(attempt_cmds) == 2
+
+    # 재시도 후에도 exit=2이면 즉시 Fail-Loud 실패한다
+    attempt_cmds.clear()
+    refresh_calls.clear()
+
+    def fake_run_always_mismatch(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        attempt_cmds.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd, 2, "", "SCHEMA_MISMATCH:PassiveSkills:409:413"
+        )
+
+    monkeypatch.setattr(sci.subprocess, "run", fake_run_always_mismatch)
+    with pytest.raises(sci.ClientI18nError, match="SCHEMA_MISMATCH:PassiveSkills"):
+        sci.run_ggpk_extract("poe2", archive, runtime, raw_out)
+    assert len(attempt_cmds) == 2
+
+
+def test_run_ggpk_extract_allows_trailing_extension_after_schema_refresh_unless_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "Content.ggpk"
+    archive.write_bytes(b"ggpk")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    schema_v1 = runtime / "schema.min.json"
+    schema_v2 = runtime / "schema_refreshed.min.json"
+    schema_v1.write_text('{"tables":[]}', encoding="utf-8")
+    schema_v2.write_text('{"tables":[]}', encoding="utf-8")
+    raw_out = tmp_path / "raw_poe2.json"
+
+    monkeypatch.setattr(sci.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(sci, "ensure_extractor_runtime", lambda r: r)
+
+    refresh_calls: list[bool] = []
+
+    def fake_schema(
+        runtime_dir: Path,
+        *,
+        refresh: bool = False,
+        schema_override: Path | None = None,
+        max_age_hours: float = 24.0,
+    ) -> tuple[Path, bool]:
+        refresh_calls.append(refresh)
+        return (schema_v2, True) if refresh else (schema_v1, False)
+
+    monkeypatch.setattr(sci, "ensure_schema_file", fake_schema)
+
+    attempt_cmds: list[list[str]] = []
+
+    def fake_run_trailing(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        attempt_cmds.append(cmd)
+        if "--allow-trailing-columns" not in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 2, "", "SCHEMA_TRAILING_EXTENSION:BaseItemTypes:360:365"
+            )
+        raw_out.write_text('{"meta":{"game":"poe2"}}', encoding="utf-8")
+        return subprocess.CompletedProcess(
+            cmd, 0, '{"ok":true,"warnings":["후행 컬럼 확장 감지"]}\n', ""
+        )
+
+    monkeypatch.setattr(sci.subprocess, "run", fake_run_trailing)
+    res = sci.run_ggpk_extract("poe2", archive, runtime, raw_out)
+    assert res["ok"] is True
+    assert refresh_calls == [False, True]
+    assert len(attempt_cmds) == 3
+    assert "--allow-trailing-columns" not in attempt_cmds[1]
+    assert "--allow-trailing-columns" in attempt_cmds[2]
+
+    # strict_schema=True면 후행 컬럼 확장을 허용하지 않고 Fail-Loud 실패한다
+    attempt_cmds.clear()
+    refresh_calls.clear()
+    with pytest.raises(
+        sci.ClientI18nError, match="SCHEMA_TRAILING_EXTENSION:BaseItemTypes"
+    ):
+        sci.run_ggpk_extract("poe2", archive, runtime, raw_out, strict_schema=True)
+    assert len(attempt_cmds) == 2

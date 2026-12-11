@@ -139,3 +139,47 @@ def test_live_repo_pins_are_consistent_without_network() -> None:
     assert report["poe2"]["tree"]["latest_version"] is not None
     assert len(report["poe2"]["tree"]["classes"]) >= 8
     assert su.resolve_compat_gate_files() == list(su.DEFAULT_COMPAT_TESTS)
+
+
+def test_validate_manifest_sources_allows_poe2db_outage_when_local_keywords_present() -> (
+    None
+):
+    manifest = {
+        "games": {
+            "poe2": {
+                "dictionaries": {
+                    "keywords": {
+                        "sources": [
+                            "repoe-keywords",
+                            "local-extract-keywords",
+                        ],
+                        "unavailableSources": ["poe2db-ko-keywords"],
+                    },
+                    "ko": {
+                        "sources": ["local-extract"],
+                        "unavailableSources": [],
+                    },
+                }
+            }
+        }
+    }
+    assert su.validate_manifest_sources(manifest) == manifest
+
+    # poe2db-ko-keywords 외 소스가 비가용이면 여전히 Fail-Loud 실패한다
+    broken = {
+        "games": {
+            "poe2": {
+                "dictionaries": {
+                    "keywords": {
+                        "sources": ["local-extract-keywords"],
+                        "unavailableSources": [
+                            "poe2db-ko-keywords",
+                            "repoe-keywords",
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    with pytest.raises(su.SyncError, match="repoe-keywords"):
+        su.validate_manifest_sources(broken)

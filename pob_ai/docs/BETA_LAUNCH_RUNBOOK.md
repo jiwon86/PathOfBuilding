@@ -196,7 +196,14 @@ python pob_ai/scripts/sync_upstream.py sync --deploy
 
 ### 수동 단계 참고 (개별 트러블슈팅용)
 ### 1단계: 로컬 Windows PC(PoE 2 클라이언트 설치 환경)에서 캐시 갱신 후 정적 번들 추출
-> `i18n_bundle export` CLI는 로컬에 이미 생성된 최신 캐시를 읽어 번들로 묶으므로, **반드시 `--i18n-bundle-dir` 없이 기동한 로컬 개발 서버에서 캐시를 먼저 갱신**한 뒤 내보내야 합니다.
+> **권장 (원커맨드 자동화)**: 로컬 클라이언트(`Content.ggpk` / Steam `Bundles2`)가 새로 패치된 경우에는 수동으로 추출 스크립트를 짜지 말고 `sync_client_i18n.py`를 실행하면 추출 → 플레이버 보강 → 캐시/정적 번들 내보내기 → 임시번역(`mt_cache_ko.json`) 정리 → 검증까지 한 번에 완료됩니다.
+>
+> ```powershell
+> python pob_ai/scripts/sync_client_i18n.py check --game all --json
+> python pob_ai/scripts/sync_client_i18n.py sync --game poe2 --force-extract
+> ```
+>
+> 수동 트러블슈팅 시에는 `i18n_bundle export` CLI가 로컬 캐시를 읽어 번들로 묶으므로 **반드시 `--i18n-bundle-dir` 없이 기동한 로컬 개발 서버에서 캐시를 먼저 갱신**한 뒤 내보내세요.
 
 ```powershell
 # 1) 로컬 PoE 2 클라이언트 패치 완료 확인

@@ -371,6 +371,27 @@ def _http_get_json(url: str, timeout: float = 30.0) -> Any:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def validate_manifest_sources(
+    manifest: dict[str, Any], *, allow_partial: bool = False
+) -> dict[str, Any]:
+    """i18n manifest의 비가용 소스를 검증하고 허용되지 않은 누락 시 Fail-Loud 실패한다."""
+    unavailable: dict[str, list[str]] = {}
+    for game, gdata in manifest.get("games", {}).items():
+        for dname, dinfo in gdata.get("dictionaries", {}).items():
+            sources = set(dinfo.get("sources") or ())
+            missing = list(dinfo.get("unavailableSources") or ())
+            # 로컬 1.0.0 공식 키워드 추출이 포함된 경우 poe2db-ko-keywords 비가용은 정상 대체로 허용
+            if "local-extract-keywords" in sources:
+                missing = [item for item in missing if item != "poe2db-ko-keywords"]
+            if missing:
+                unavailable[f"{game}.{dname}"] = missing
+    if unavailable and not allow_partial:
+        raise SyncError(
+            f"일부 한국어 사전 소스가 비가용 상태입니다(--allow-partial-i18n으로 우회 가능): {unavailable}"
+        )
+    return manifest
+
+
 def refresh_i18n_bundles(
     *,
     repo_root: Path = REPO_ROOT,
@@ -452,18 +473,7 @@ def refresh_i18n_bundles(
             encoding="utf-8"
         )
     )
-
-    unavailable: dict[str, list[str]] = {}
-    for game, gdata in manifest.get("games", {}).items():
-        for dname, dinfo in gdata.get("dictionaries", {}).items():
-            missing = dinfo.get("unavailableSources") or []
-            if missing:
-                unavailable[f"{game}.{dname}"] = list(missing)
-    if unavailable and not allow_partial:
-        raise SyncError(
-            f"일부 한국어 사전 소스가 비가용 상태입니다(--allow-partial-i18n으로 우회 가능): {unavailable}"
-        )
-    return manifest
+    return validate_manifest_sources(manifest, allow_partial=allow_partial)
 
 
 def resolve_compat_gate_files(

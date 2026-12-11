@@ -698,6 +698,8 @@ LABELS: dict[str, str] = {
     "Have Blood Shrine of Toads?": "‘두꺼비의 피 성소’ 버프가 적용되어 있나요?",
     "Have Blood Shrine of Crows?": "‘까마귀의 피 성소’ 버프가 적용되어 있나요?",
     "Have Blood Shrine of Bats?": "‘박쥐의 피 성소’ 버프가 적용되어 있나요?",
+    "Meta Skills:": "메타 스킬:",
+    "Charm Charges used per second:": "초당 사용한 호신부 충전:",
 }
 
 CHOICES: dict[str, str] = {
@@ -2407,5 +2409,36 @@ TOOLTIPS: dict[str, str] = {
         "‘박쥐의 피 성소’ 버프를 활성화합니다.\n"
         "\t적중 시 적에게 쇠약 저주 적용\n"
         "\t저주 1개 추가 적용 가능"
+    ),
+    (
+        "Meta Skills gain Energy in proportion to the Power of the enemies involved.\n"
+        "Power is assumed to be 20, the Power of a Unique enemy, but you can override it here.\n"
+        "\tEach enemy's Power is its base Power multiplied by a rarity coefficient\n"
+        "\tBase Power is usually between 0.5 and 3, depending on how strong the monster is\n"
+        "\tThe rarity coefficient is 1, 2 or 5 for Normal, Magic or Rare enemies\n"
+        "\tUnique enemies always have 20 Power\n"
+        "\n"
+        "The total Power of a full pack is usually also around 15 to 20, but only if you hit every monster in it."
+    ): (
+        "메타 스킬은 관여한 적의 위세에 비례해 에너지를 획득합니다.\n"
+        "기본값은 고유 적의 위세인 20으로 가정하지만, 여기에서 직접 변경할 수 있습니다.\n"
+        "\t각 적의 위세는 기본 위세에 희귀도 계수를 곱한 값입니다\n"
+        "\t기본 위세는 몬스터의 강함에 따라 보통 0.5~3 사이입니다\n"
+        "\t희귀도 계수는 일반 1, 마법 2, 희귀 5입니다\n"
+        "\t고유 적은 항상 위세가 20입니다\n"
+        "\n"
+        "무리 전체의 총 위세도 보통 15~20 정도지만, 무리의 모든 몬스터를 명중시켰을 때만 해당합니다."
+    ),
+    "Withered applies 5% increased Damage over Time taken per stack to you, up to 10 stacks.": (
+        "위축 중첩 하나당 자신이 받는 지속 피해가 5% 증가합니다. 최대 10개까지 중첩됩니다."
+    ),
+    "Withered applies 5% increased Damage over Time taken per stack to the enemy, up to 10 stacks.": (
+        "위축 중첩 하나당 적이 받는 지속 피해가 5% 증가합니다. 최대 10개까지 중첩됩니다."
+    ),
+    "Hits against Critically Weak enemies gain up to +10% to Total Critical Hit Chance. Critical Weakness lasts 8 seconds by default.": (
+        "치명타 약화 상태의 적에 대한 명중은 총 치명타 명중 확률이 최대 +10% 증가합니다. 치명타 약화의 기본 지속시간은 8초입니다."
+    ),
+    "Each stack adds +1% to Total Critical Hit Chance against the enemy, up to 10 stacks.": (
+        "중첩 하나당 해당 적에 대한 총 치명타 명중 확률이 +1% 증가하며, 최대 10개까지 중첩됩니다."
     ),
 }

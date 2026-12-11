@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from pob_ai.games import GameId
 
 from .keyword_aliases import apply_keyword_aliases, has_stat_keyword_rows
-from .keyword_definitions import KeywordDefinition, add_korean, parse_repoe_keywords
+from .keyword_definitions import (
+    KeywordDefinition,
+    add_korean,
+    is_valid_keyword_id,
+    parse_repoe_keywords,
+    strip_dangling_links,
+)
 from .localization_io import (
     DEFAULT_I18N_CACHE,
     KEYWORD_PAGES,
@@ -23,13 +33,16 @@ from .localization_io import (
     publish_snapshot,
     read_snapshot,
 )
-from .localization_local import discover_local_inputs
+from .localization_local import LocalInputs, discover_local_inputs
 
+_LOG = logging.getLogger(__name__)
 _FORMAT_VERSION = 5
 _REPOE = "https://repoe-fork.github.io/poe2"
 _BASE = "repoe-keywords"
 _KOREAN = "poe2db-ko-keywords"
 _STATS = "repoe-stat-translations"
+_LOCAL_KEYWORDS = "local-extract-keywords"
+_MAX_KEYWORDS_BYTES = 16 * 1024 * 1024
 _STAT_FILES = (
     "stat_descriptions",
     "passive_skill_stat_descriptions",
@@ -83,6 +96,150 @@ def _valid_data(data: dict[str, Any]) -> bool:
     )
 
 
+def _stat_regular_file(path: Path) -> os.stat_result | None:
+    """정규 파일의 stat 정보를 읽고, 접근할 수 없으면 None을 반환한다."""
+    try:
+        stat = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as error:
+        _LOG.warning(
+            "로컬 키워드 파일을 확인할 수 없습니다 (%s): %s", path.name, error.strerror
+        )
+        return None
+    return stat if S_ISREG(stat.st_mode) else None
+
+
+def _local_keywords_path(local_inputs: LocalInputs) -> Path | None:
+    """PoE2 클라이언트 옆에 추출된 keywords_ko.json 경로가 있으면 반환한다."""
+    candidates: list[Path] = []
+    if local_inputs.export is not None:
+        candidates.append(local_inputs.export.parent / "keywords_ko.json")
+    if local_inputs.archive is not None:
+        root = (
+            local_inputs.archive.parent.parent
+            if local_inputs.archive.name.casefold() == "_.index.bin"
+            else local_inputs.archive.parent
+        )
+        candidates.append(root / "pob-ai-i18n" / "keywords_ko.json")
+    for candidate in dict.fromkeys(candidates):
+        if _stat_regular_file(candidate) is not None:
+            return candidate
+    return None
+
+
+def _keywords_fingerprint(
+    local_inputs: LocalInputs, keywords_path: Path | None
+) -> list[list[int | str]]:
+    """아카이브와 선택적 로컬 키워드 파일 메타데이터를 결합해 캐시 핑거프린트를 만든다."""
+    fingerprint = local_inputs.fingerprint(include_export=False)
+    if (
+        keywords_path is not None
+        and (stat := _stat_regular_file(keywords_path)) is not None
+    ):
+        fingerprint.append(
+            [str(keywords_path.absolute()), stat.st_mtime_ns, stat.st_size]
+        )
+    return fingerprint
+
+
+def _load_local_keywords(
+    local_inputs: LocalInputs, keywords_path: Path | None
+) -> dict[str, KeywordDefinition] | None:
+    """클라이언트 아카이브보다 최신이며 스키마가 유효한 로컬 키워드 사전을 읽는다."""
+    if keywords_path is None:
+        return None
+    stat = _stat_regular_file(keywords_path)
+    if stat is None:
+        return None
+    if not local_inputs.explicit_export and local_inputs.archive is not None:
+        archive_stat = _stat_regular_file(local_inputs.archive)
+        if archive_stat is not None and stat.st_mtime_ns < archive_stat.st_mtime_ns:
+            _LOG.info(
+                "클라이언트 아카이브보다 오래된 로컬 PoE2 키워드 파일을 무시합니다"
+            )
+            return None
+    if stat.st_size > _MAX_KEYWORDS_BYTES:
+        _LOG.warning("로컬 PoE2 키워드 파일 크기가 상한(16 MiB)을 초과해 무시합니다")
+        return None
+    try:
+        payload = json.loads(keywords_path.read_bytes().decode("utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        _LOG.warning("로컬 PoE2 키워드 파일을 파싱할 수 없습니다: %s", error)
+        return None
+    if (
+        not isinstance(payload, dict)
+        or (payload.get("game"), payload.get("lang")) != ("poe2", "ko")
+        or not isinstance(raw_keywords := payload.get("keywords"), dict)
+    ):
+        _LOG.warning("로컬 PoE2 키워드 파일 스키마가 올바르지 않아 무시합니다")
+        return None
+    parsed: dict[str, KeywordDefinition] = {}
+    for keyword_id, row in raw_keywords.items():
+        if (
+            not isinstance(keyword_id, str)
+            or not is_valid_keyword_id(keyword_id)
+            or not isinstance(row, dict)
+        ):
+            continue
+        term_en = row.get("termEn")
+        def_en = row.get("definitionEn")
+        if not (
+            isinstance(term_en, str)
+            and term_en.strip()
+            and isinstance(def_en, str)
+            and def_en.strip()
+        ):
+            continue
+        term_ko = row.get("termKo")
+        def_ko = row.get("definitionKo")
+        parsed[keyword_id] = {
+            "id": keyword_id,
+            "termEn": term_en.strip(),
+            "termKo": term_ko.strip() if isinstance(term_ko, str) else "",
+            "definitionEn": def_en.replace("\r\n", "\n").replace("\r", "\n").strip(),
+            "definitionKo": (
+                def_ko.replace("\r\n", "\n").replace("\r", "\n").strip()
+                if isinstance(def_ko, str)
+                else ""
+            ),
+        }
+    return parsed or None
+
+
+def _merge_local_keywords(
+    definitions: dict[str, KeywordDefinition],
+    local_keywords: dict[str, KeywordDefinition] | None,
+) -> bool:
+    """로컬 1.0.0 키워드 용어/설명을 우선 반영하고 신규 키워드를 병합한다."""
+    if not local_keywords:
+        return False
+    merged = False
+    for keyword_id, local_row in local_keywords.items():
+        existing = definitions.get(keyword_id)
+        if existing is None:
+            definitions[keyword_id] = dict(local_row)
+            merged = True
+            continue
+        updated_row: KeywordDefinition = {
+            **existing,
+            "termEn": local_row["termEn"],
+            "definitionEn": local_row["definitionEn"],
+            "termKo": local_row["termKo"] or existing["termKo"],
+            "definitionKo": local_row["definitionKo"] or existing["definitionKo"],
+        }
+        definitions[keyword_id] = updated_row
+        merged = True
+    if merged:
+        for row in definitions.values():
+            row["definitionEn"] = strip_dangling_links(row["definitionEn"], definitions)
+            if row["definitionKo"]:
+                row["definitionKo"] = strip_dangling_links(
+                    row["definitionKo"], definitions
+                )
+    return merged
+
+
 class KeywordCatalog:
     def __init__(
         self,
@@ -112,7 +269,9 @@ class KeywordCatalog:
         en, ko = KEYWORD_PAGES
         return add_korean(rows, self._fetch_html(en), self._fetch_html(ko))
 
-    def _refresh(self) -> dict[str, Any]:
+    def _refresh(
+        self, local_keywords: dict[str, KeywordDefinition] | None = None
+    ) -> dict[str, Any]:
         definitions = parse_repoe_keywords(
             self._fetch_json(f"{_REPOE}/keywords.min.json")
         )
@@ -144,6 +303,8 @@ class KeywordCatalog:
                 unavailable.append(f"{_STATS}/{name}")
         if stat_payloads:
             sources.append(_STATS)
+        if _merge_local_keywords(definitions, local_keywords):
+            sources.append(_LOCAL_KEYWORDS)
         entries = {key: dict(row) for key, row in definitions.items()}
         ambiguous_korean = apply_keyword_aliases(entries, stat_payloads)
         return {
@@ -165,7 +326,9 @@ class KeywordCatalog:
                 "keywords": {},
             }
         with self._lock:
-            fingerprint = discover_local_inputs(game).fingerprint(include_export=False)
+            local_inputs = discover_local_inputs(game)
+            keywords_path = _local_keywords_path(local_inputs)
+            fingerprint = _keywords_fingerprint(local_inputs, keywords_path)
             if not refresh and self._retry:
                 previous_patch, retry_at, result = self._retry
                 if previous_patch == fingerprint and time.monotonic() < retry_at:
@@ -182,8 +345,9 @@ class KeywordCatalog:
                 and is_fresh(old)
             ):
                 return old
+            local_keywords = _load_local_keywords(local_inputs, keywords_path)
             try:
-                data = self._refresh()
+                data = self._refresh(local_keywords)
             except (ValueError, OSError) as exc:
                 if old is None:
                     raise KeywordsUnavailableError(
@@ -192,8 +356,14 @@ class KeywordCatalog:
                 failed = [_BASE]
             else:
                 failed = data["unavailableSources"]
+                # 로컬 1.0.0 공식 키워드가 병합된 경우에는 poe2db가 응답하지 않아도 신버전 사전을 우선 게시한다
+                effective_failed = (
+                    set(failed) - {_KOREAN}
+                    if _LOCAL_KEYWORDS in data["sources"]
+                    else set(failed)
+                )
                 # Keep a coherent, more complete dictionary during an upstream outage.
-                if old is None or not set(failed) > set(old["unavailableSources"]):
+                if old is None or not effective_failed > set(old["unavailableSources"]):
                     try:
                         publish_snapshot(self._path, _FORMAT_VERSION, fingerprint, data)
                     except OSError as exc:

@@ -45,7 +45,10 @@ def test_korean_dictionary_cache_refreshes_when_client_changes(
         first = client.get(route)
         assert first.status_code == 200
         assert first.json()["gems"] == {"Spark": "스파크"}
-        assert first.json()["sources"] == ["local-extract"]
+        assert first.json()["sources"] == [
+            "local-extract",
+            "kakao-poe2-fullrelease-classes",
+        ]
         assert first.json()["unavailableSources"] == ["online"]
         assert str(install) not in first.text
         started = len(calls)
@@ -102,3 +105,59 @@ def test_unavailable_dictionary_and_bad_translate_requests_fail_at_boundary(
             client.post(url, json={"game": "poe1", "texts": ["x" * 25000]}).status_code
             == 413
         )
+
+
+def test_local_dictionary_overrides_stale_online_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "client"
+    install.mkdir()
+    (install / "Content.ggpk").write_bytes(b"1.0.0")
+    export = tmp_path / "ko.json"
+    export.write_text(
+        json.dumps(
+            {
+                "game": "poe2",
+                "lang": "ko",
+                "gems": {"Decompose": "부패"},
+                "nodeNames": {"Arcane Archery": "비전 궁술"},
+                "statTemplates": [
+                    {
+                        "en": "Grants Skill: Level # Decompose",
+                        "ko": "스킬 부여: #레벨 부패",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(install))
+    monkeypatch.setenv("POE2_KO_DICTIONARY", str(export))
+
+    def online_source(url: str) -> Any:
+        if url.endswith("/poe2/dict/gems.json"):
+            return {"분해": "Decompose", "스파크": "Spark"}
+        if url.endswith("/poe2/passives.json"):
+            return {
+                "passives": [
+                    {"name": {"en": "Arcane Archery", "kr": "구버전 궁술"}},
+                    {"name": {"en": "Resolute Technique", "kr": "결연한 기술"}},
+                ]
+            }
+        if url.endswith("/poe2/dict/stats.json"):
+            return {"부여 스킬: {0}레벨 분해": "Grants Skill: Level {0} Decompose"}
+        raise OSError(f"Offline in test: {url}")
+
+    dictionary = LocalizationCatalog(tmp_path / "i18n", fetch_json=online_source).get(
+        "poe2"
+    )
+    assert dictionary["sources"][0] == "local-extract"
+    assert "poe-game-data-ko" in dictionary["sources"]
+    # 로컬 1.0.0 항목은 구버전 온라인 항목을 덮어쓰고, 겹치지 않는 온라인 항목은 유지된다
+    assert dictionary["gems"]["Decompose"] == "부패"
+    assert dictionary["gems"]["Spark"] == "스파크"
+    assert dictionary["nodeNames"]["Arcane Archery"] == "비전 궁술"
+    assert dictionary["nodeNames"]["Resolute Technique"] == "결연한 기술"
+    assert {row["en"]: row["ko"] for row in dictionary["statTemplates"]}[
+        "Grants Skill: Level # Decompose"
+    ] == "스킬 부여: #레벨 부패"

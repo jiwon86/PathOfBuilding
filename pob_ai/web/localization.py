@@ -89,9 +89,10 @@ def _dictionary(
 ) -> dict[str, Any]:
     local = local or {}
     online = online or {}
+    # 최신 로컬 클라이언트 추출 데이터가 구버전 온라인 사전 항목을 우선 덮어쓴다
     templates = {
         row["en"]: row
-        for source in (local, online)
+        for source in (online, local)
         for row in source.get("statTemplates", ())
     }
     return {
@@ -99,13 +100,13 @@ def _dictionary(
         "lang": "ko",
         "updatedAt": int(time.time()),
         "sources": list(
-            dict.fromkeys([*online.get("sources", ()), *local.get("sources", ())])
+            dict.fromkeys([*local.get("sources", ()), *online.get("sources", ())])
         ),
         "unavailableSources": online.get("unavailableSources", [])
         if online
         else ["online"],
         **{
-            field: {**local.get(field, {}), **online.get(field, {})}
+            field: {**online.get(field, {}), **local.get(field, {})}
             for field in _MAP_FIELDS
         },
         "statTemplates": list(templates.values()),

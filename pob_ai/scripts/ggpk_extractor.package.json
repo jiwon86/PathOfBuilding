@@ -1,0 +1,7 @@
+{
+  "name": "pob-ai-ggpk-extractor",
+  "private": true,
+  "dependencies": {
+    "pathofexile-dat": "^16.1.0"
+  }
+}

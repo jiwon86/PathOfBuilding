@@ -73,74 +73,78 @@
     "poe2": {
       "dictionaries": {
         "config-i18n": {
-          "bytes": 97540,
+          "bytes": 98959,
           "coverage": {
             "labels": 564,
-            "labelsKo": 563,
+            "labelsKo": 564,
             "neutralChoices": 5,
             "staticTooltips": 260,
-            "staticTooltipsKo": 255,
+            "staticTooltipsKo": 260,
             "subSections": 92,
-            "subSectionsKo": 91,
+            "subSectionsKo": 92,
             "textChoices": 133,
             "textChoicesKo": 133
           },
-          "fingerprint": "da4a6063c199e6cd7b517b7b40e9d38fc906dee14e6eb8f68d13224d436925ed",
-          "sha256": "8286e589eba715decb0f7df89f0a2a35c52ce12260eb97cc484b0c2574181ce3",
+          "fingerprint": "e162ced119b75b808a648030497e33ac1b311f9c1e6dea2744d2cc6c91b23c2b",
+          "sha256": "e3af70799d77af46fd64f6e390113ada508d2329dbfbb80a81650556cd02d492",
           "sources": [
             "pob-native-options",
             "pob-ai-authored-config-ko",
+            "local-extract",
             "kakao-trade2",
             "poe-game-data-ko",
-            "kakao-poe2-fullrelease-classes",
             "repoe-keywords",
-            "poe2db-ko-keywords",
-            "repoe-stat-translations"
+            "repoe-stat-translations",
+            "local-extract-keywords"
           ],
-          "unavailableSources": []
+          "unavailableSources": [
+            "poe2db-ko-keywords"
+          ]
         },
         "keywords": {
-          "bytes": 550874,
+          "bytes": 635965,
           "coverage": {
-            "definitionsKo": 749,
-            "keywords": 769,
-            "termsKo": 749
+            "definitionsKo": 904,
+            "keywords": 917,
+            "termsKo": 907
           },
-          "sha256": "62f849942e8fd00cf861fd270336536cb77ce1cd72f6d072464dec34f512b777",
-          "sourceCacheFingerprintSha256": "6bd7c33113ebcf885e0636701dedf63da8d0b1e88ce06e9eef882c255d075c56",
+          "sha256": "01bbe0023e9247e8f50ad9b9192101cbd3ae3e718d5b5380b3183a9593157fe0",
+          "sourceCacheFingerprintSha256": "2acad20193de25974969ff76798f2fafb84bcb583e02fd0f621dc47c15b8e555",
           "sourceCacheFormat": 5,
           "sources": [
             "repoe-keywords",
-            "poe2db-ko-keywords",
-            "repoe-stat-translations"
+            "repoe-stat-translations",
+            "local-extract-keywords"
           ],
-          "unavailableSources": []
+          "unavailableSources": [
+            "poe2db-ko-keywords"
+          ]
         },
         "ko": {
-          "bytes": 6290845,
+          "bytes": 9069570,
           "coverage": {
-            "classes": 37,
-            "exactStats": 21138,
-            "gems": 1386,
-            "items": 3854,
-            "nativeTreeNamesMatched": 4831,
-            "nativeTreeNodeIdsInSource": 1894,
-            "nativeTreeNodeIdsNameMatched": 1749,
+            "classes": 39,
+            "exactStats": 32508,
+            "gems": 1915,
+            "items": 6899,
+            "nativeTreeNamesMatched": 5420,
+            "nativeTreeNodeIdsInSource": 5420,
+            "nativeTreeNodeIdsNameMatched": 5420,
             "nativeTreeNodes": 5422,
-            "nodeNames": 3222,
+            "nodeNames": 3732,
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 0,
-            "nodesById": 3007,
-            "statTemplates": 22712,
+            "nodesById": 9519,
+            "statTemplates": 25217,
             "supportNamesAddedFromSource": 0
           },
-          "sha256": "407e522a935f00b84c923b077fadc11e951dbf1d003ddcc5cce42044f255211c",
-          "sourceCacheFingerprintSha256": "6bd7c33113ebcf885e0636701dedf63da8d0b1e88ce06e9eef882c255d075c56",
+          "sha256": "98c3433f68a00455a8a23009f7a066796b01d657fdea3ca6354da6d710b61ebf",
+          "sourceCacheFingerprintSha256": "27a76b49f4860ca0ed7236380f760b8f35b209c4875a11fb61f28bfd177a64f2",
           "sourceCacheFormat": 3,
           "sources": [
+            "local-extract",
             "kakao-trade2",
-            "poe-game-data-ko",
-            "kakao-poe2-fullrelease-classes"
+            "poe-game-data-ko"
           ],
           "unavailableSources": []
         }

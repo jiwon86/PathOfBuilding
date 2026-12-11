@@ -116,7 +116,15 @@ python -m pob_ai.discover try --class Ranger --ascendancy Deadeye --skill "Light
 python -m pob_ai.agent
 python pob_ai/scripts/sync_upstream.py check
 python pob_ai/scripts/sync_upstream.py sync --commit
+python pob_ai/scripts/sync_client_i18n.py check --game all --json
+python pob_ai/scripts/sync_client_i18n.py sync --game poe2 --force-extract --json
 ```
+
+### Client Patch Korean i18n Sync (Single Source of Truth)
+- After any PoE 1 or PoE 2 client patch (`Content.ggpk` or Steam `Bundles2`), do **not** write ad-hoc extraction or flavour-patching scripts. Run the unified CLI:
+  - `python pob_ai/scripts/sync_client_i18n.py check [--game poe2|poe1|all] [--json]` — read-only audit of client vs local export staleness, `unique_flavour.json.gz`, native Config option gaps, and `mt_cache_ko.json` candidates.
+  - `python pob_ai/scripts/sync_client_i18n.py sync [--game poe2|poe1|all] [--force-extract] [--json]` — fail-loud pipeline: isolated Node GGPK extractor bootstrap (`pob_ai/out/ggpk-extractor/`) + auto-retry `dat-schema` refresh → `.datc64` & `.csd`/`.txt` compile/validation → `<Client>/pob-ai-i18n/` atomic export → `unique_flavour.json.gz` update → `LocalizationCatalog` / `KeywordCatalog` refresh & `i18n_bundle export` → `mt_cache_ko.json` prune of officially superseded entries → pytest gate.
+- Inspect the returned `actionRequired` list (e.g., new PoB Config labels/tooltips missing from `pob_ai/web/config_korean_text.py` or new UI formatting patterns in `pob_ai/web/ui/src/gameI18n.tsx`) and resolve only those remaining gaps manually.
 
 ### Upstream PoB 1 / PoB 2 Sync & Deploy (Single Source of Truth)
 - Never hand-edit `POE2_REVISION` across individual files or manually stitch together upstream merges, i18n exports, and deploys. Use `pob_ai/scripts/sync_upstream.py`:

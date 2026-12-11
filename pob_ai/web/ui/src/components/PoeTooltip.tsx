@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Loader2 } from "lucide-react";
-import { useGameI18n } from "../gameI18n";
+import { useGameI18n, type TranslatedText } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
 import type {
@@ -660,6 +660,93 @@ function classifyItemMod(line: string): string {
   return "";
 }
 
+interface TranslatedItemModLine {
+  raw: string;
+  cls: string;
+  unsupported: boolean;
+  tr: TranslatedText;
+  // 원본 섹션 배열의 줄 인덱스(병합 시 [i, i+1] 등)를 보존해 modDiff 매핑 어긋남을 방지한다.
+  sourceIndices: number[];
+}
+
+// PoB가 긴 아이템·룬 옵션을 2~3줄로 래핑해 저장한 경우, 단일 줄 공식 매칭 실패 시 인접 줄을 공백 결합해 공식 사전 일치 시에만 병합한다.
+function translateItemModLines(
+  rawLines: string[],
+  game: GameId,
+  translateStatLine: (game: GameId, line: string) => TranslatedText,
+  options: {
+    classify?: (raw: string) => string;
+    unsupportedSet?: ReadonlySet<string>;
+    sectionDiff?: (ModChange | undefined)[];
+  } = {},
+): TranslatedItemModLine[] {
+  const classify = options.classify ?? (() => "");
+  const { unsupportedSet, sectionDiff } = options;
+  const result: TranslatedItemModLine[] = [];
+  let idx = 0;
+
+  while (idx < rawLines.length) {
+    const raw = rawLines[idx];
+    const cls = classify(raw);
+    const tr = translateStatLine(game, raw);
+
+    if (tr.origin !== "official") {
+      let merged = false;
+      for (const span of [2, 3]) {
+        if (idx + span > rawLines.length) break;
+        const slice = rawLines.slice(idx, idx + span);
+        // 서로 다른 특수 모드 분류(예: 제작 + 분열)를 가로질러 병합하지 않는다.
+        const specialClasses = new Set(slice.map(classify).filter(Boolean));
+        if (specialClasses.size > 1) break;
+        // 아이템 비교 diff 상태가 서로 다른 줄(예: 제거 + 상향)은 병합하지 않는다.
+        if (sectionDiff) {
+          const diffKinds = new Set(slice.map((_, offset) => sectionDiff[idx + offset]?.kind ?? ""));
+          if (diffKinds.size > 1) break;
+        }
+        const joined = slice
+          .map((line) => cleanPoBModTags(line))
+          .filter(Boolean)
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!joined) continue;
+        const joinedTr = translateStatLine(game, joined);
+        if (joinedTr.origin === "official") {
+          const sourceIndices = Array.from({ length: span }, (_, offset) => idx + offset);
+          const mergedCls = specialClasses.size === 1 ? Array.from(specialClasses)[0] : cls;
+          const unsupported = Boolean(
+            unsupportedSet &&
+              (unsupportedSet.has(joined.toLowerCase()) ||
+                slice.some((line) => unsupportedSet.has(cleanPoBModTags(line).toLowerCase()))),
+          );
+          result.push({
+            raw: joined,
+            cls: mergedCls,
+            unsupported,
+            tr: joinedTr,
+            sourceIndices,
+          });
+          idx += span;
+          merged = true;
+          break;
+        }
+      }
+      if (merged) continue;
+    }
+
+    result.push({
+      raw,
+      cls,
+      unsupported: Boolean(unsupportedSet?.has(cleanPoBModTags(raw).toLowerCase())),
+      tr,
+      sourceIndices: [idx],
+    });
+    idx += 1;
+  }
+
+  return result;
+}
+
 const ITEM_TYPE_KO: Record<string, string> = {
   "Body Armour": "갑옷",
   Helmet: "투구",
@@ -917,10 +1004,7 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
     const title = isKo ? trName.text : rawName;
     const subEn = isKo && trName.text !== rawName ? rawName : null;
     const rawLines = meta && meta.lines.length > 0 ? meta.lines : fallbackLines;
-    const translatedLines = rawLines.map((line) => ({
-      raw: line,
-      tr: translateStatLine(game, line),
-    }));
+    const translatedLines = translateItemModLines(rawLines, game, translateStatLine);
     const levelReq = meta?.levelReq ?? 0;
     const levelShort = playerLevel !== undefined && levelReq > 0 && playerLevel < levelReq;
 
@@ -1208,13 +1292,11 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     const runes = filledRuneEntries.map((s) => s.name);
     const runeModifierLines = useMemo(
       () =>
-        (item?.runeModifiers ?? []).map((raw) => ({
-          raw,
-          cls: "poe-tt-rune-effect-line",
-          unsupported: false,
-          tr: translateStatLine(game, raw),
-        })),
-      [item?.runeModifiers, game, translateStatLine],
+        translateItemModLines(item?.runeModifiers ?? [], game, translateStatLine, {
+          classify: () => "poe-tt-rune-effect-line",
+          sectionDiff: modDiff?.runeModifiers,
+        }),
+      [item?.runeModifiers, game, translateStatLine, modDiff?.runeModifiers],
     );
     const emptyRuneSocketCount = Math.max(0, runeSocketSlots.length - filledRuneEntries.length);
     const lines = tooltipModLines({
@@ -1271,23 +1353,38 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     const trBase = baseName ? translateItemName(game, baseName) : null;
     const trRunes = runes.map((r) => translateItemName(game, r));
 
-    const translateMod = (raw: string) => ({
-      raw,
-      cls: classifyItemMod(raw),
-      unsupported: unsupportedSet.has(cleanPoBModTags(raw).toLowerCase()),
-      tr: translateStatLine(game, raw),
+    const enchantLines = translateItemModLines(lines.enchantModifiers, game, translateStatLine, {
+      classify: classifyItemMod,
+      unsupportedSet,
+      sectionDiff: modDiff?.enchantModifiers,
     });
-    const enchantLines = lines.enchantModifiers.map(translateMod);
-    const implicitLines = lines.implicits.map(translateMod);
-    const explicitLines = lines.explicits.map(translateMod);
+    const implicitLines = translateItemModLines(lines.implicits, game, translateStatLine, {
+      classify: classifyItemMod,
+      unsupportedSet,
+      sectionDiff: modDiff?.implicits,
+    });
+    const explicitLines = translateItemModLines(lines.explicits, game, translateStatLine, {
+      classify: classifyItemMod,
+      unsupportedSet,
+      sectionDiff: modDiff?.explicits,
+    });
 
-    const renderMod = (section: keyof ItemModDiff) => (m: ReturnType<typeof translateMod>, idx: number) => {
-      const diff = modDiff?.[section][idx];
+    const renderMod = (section: keyof ItemModDiff) => (m: TranslatedItemModLine) => {
+      const sectionDiffs = modDiff?.[section];
+      const matchedDiffs = sectionDiffs
+        ? m.sourceIndices
+            .map((sourceIdx) => sectionDiffs[sourceIdx])
+            .filter((entry): entry is ModChange => Boolean(entry))
+        : [];
+      const diff = matchedDiffs.find((entry) => entry.badge !== undefined) ?? matchedDiffs[0];
       const cls = section === "enchantModifiers" ? "mod-enchant" : m.cls;
       const diffClass = diff ? ` is-diff-${diff.kind}` : "";
       const sourceEn = cleanPoBModTags(m.raw);
       return (
-        <div key={idx} className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : cls}${diffClass}`}>
+        <div
+          key={m.sourceIndices[0]}
+          className={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : cls}${diffClass}`}
+        >
           <PoeKeywordText game={game} text={useKo ? m.tr.text : sourceEn} useKo={useKo} sourceEn={sourceEn} />
           {modDiffBadge(diff?.badge, useKo)}
           {m.unsupported && (

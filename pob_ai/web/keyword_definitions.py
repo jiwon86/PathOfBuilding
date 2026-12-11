@@ -28,10 +28,19 @@ class KeywordDefinition(TypedDict):
     definitionKo: str
 
 
-def _strip_dangling_links(text: str, ids: Collection[str]) -> str:
+def is_valid_keyword_id(keyword_id: str) -> bool:
+    """키워드 식별자 허용 문자 패턴 여부를 확인한다."""
+    return bool(_KEYWORD_ID.fullmatch(keyword_id))
+
+
+def strip_dangling_links(text: str, ids: Collection[str]) -> str:
+    """정의 사전에 없는 키워드 링크 토큰은 표시 텍스트만 남긴다."""
     return KEYWORD_LINK.sub(
         lambda match: match[0] if match[1] in ids else match[2] or match[1], text
     )
+
+
+_strip_dangling_links = strip_dangling_links
 
 
 def parse_repoe_keywords(raw: object) -> dict[str, KeywordDefinition]:

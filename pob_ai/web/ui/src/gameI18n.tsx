@@ -439,10 +439,19 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const translateFlavourLine = useCallback(
     (game: GameId, line: string): TranslatedText => {
-      const mt = isKo && lookupMt(game, line.trim());
+      const trimmed = line.trim();
+      if (!isKo || !trimmed) return EMPTY_TEXT(line);
+      const c = compiled[game];
+      if (c) {
+        // 공식 플레이버 텍스트가 exactStats에 수록된 경우 임시 번역보다 우선 반환한다
+        const key = normalizeKey(trimmed);
+        const exact = c.exactStats.get(key) ?? c.exactStats.get(stripTrailingDot(key));
+        if (exact) return { text: exact, original: line, origin: "official" };
+      }
+      const mt = lookupMt(game, trimmed);
       return mt ? { text: mt, original: line, origin: "mt" } : EMPTY_TEXT(line);
     },
-    [isKo, lookupMt],
+    [compiled, isKo, lookupMt],
   );
 
   const translateStatLine = useCallback(
@@ -515,6 +524,24 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             original: orig,
             origin: "official",
           };
+        }
+        // PoE2 1.0.0 공식 ClientStrings(ItemDisplayGrantedSkill) 형식에 맞춰 'Grants Skill:' 문구를 공식 번역한다
+        const grantMatch = clean.match(
+          /^Grants Skill:\s*(?:Level\s+(\([+-]?\d+(?:\.\d+)?-[+-]?\d+(?:\.\d+)?\)|\d+)\s+)?(.+)$/i,
+        );
+        if (grantMatch) {
+          const levelPart = grantMatch[1];
+          const skillName = grantMatch[2].trim();
+          const skillKey = normalizeKey(skillName);
+          const koSkill = c.gems.get(skillKey) ?? c.items.get(skillKey);
+          if (koSkill) {
+            const levelText = levelPart ? `${levelPart}레벨 ` : "";
+            return {
+              text: `스킬 부여: ${levelText}${koSkill}${suffixKo}`,
+              original: orig,
+              origin: "official",
+            };
+          }
         }
       }
       const mt = lookupMt(game, orig);
