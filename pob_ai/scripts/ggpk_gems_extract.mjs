@@ -5,8 +5,9 @@ import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
+import { buildGemTableLayout } from './ggpk/gem_schema.mjs';
 import {
-  buildHeaders, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, parseCsdBlocks,
+  DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, parseCsdBlocks,
   readDatTable, SchemaMismatchError,
 } from './ggpk/lib.mjs';
 
@@ -52,15 +53,6 @@ const TABLES = {
   ItemExperiencePerLevel: ['ItemExperienceType', 'ItemCurrentLevel', 'Level'],
 };
 
-// dat-schema v7과 대상 클라이언트에서 검증한 후행 필드 폭 조합이다.
-// 다른 행 폭은 기존 컬럼의 오프셋 변경일 수 있다.
-const OBSERVED_LAYOUTS = {
-  ActiveSkills: [338, 348],
-  BaseItemTypes: [360, 365],
-  GrantedEffectsPerLevel: [116, 120],
-  GrantedEffectStatSets: [101, 125],
-};
-
 async function readTables(loader, schema, schemaModule, datModule) {
   if (schema.version !== schemaModule.SCHEMA_VERSION) {
     throw new Error('Unsupported dat-schema version ' + schema.version);
@@ -76,11 +68,7 @@ async function readTables(loader, schema, schemaModule, datModule) {
     if (!dat.rowCount) throw new Error('Required client table is empty: ' + name);
     let layout;
     try {
-      layout = buildHeaders(name, dat, definitions[0], wanted, {
-        getHeaderLength: datModule.getHeaderLength,
-        strictColumns: true,
-        observedLayout: OBSERVED_LAYOUTS[name],
-      });
+      layout = buildGemTableLayout(name, dat, definitions[0], wanted, datModule.getHeaderLength);
     } catch (error) {
       if (error instanceof SchemaMismatchError) {
         throw new Error(name + ' row width ' + error.actual + ' does not match schema width ' + error.expected);
@@ -93,16 +81,11 @@ async function readTables(loader, schema, schemaModule, datModule) {
       const values = datModule.readColumn(header, dat);
       for (let i = 0; i < rows.length; i++) rows[i][column] = values[i];
     }
-    if (name === 'GrantedEffectsPerLevel' && schemaLength === 116 && dat.rowLength === 120) {
-      // 1.0에서 추가된 밀리초 값은 패치 노트의 추가 공격 시간과 일치한다.
-      // 지면 분쇄 700, 뼈 박살 450, 방어구 파괴자 150을 대조했다.
-      for (let i = 0; i < rows.length; i++) {
-        rows[i].AddedAttackTime = dat.readerFixed.getInt32(i * dat.rowLength + schemaLength, true);
-      }
-    }
+    const addedAttackTime = headers.get('AddedAttackTime');
     tables[name] = rows;
     metadata[name] = { path: filePath, rows: rows.length, rowLength: dat.rowLength, schemaLength,
-      trailingBytes: dat.rowLength - schemaLength };
+      trailingBytes: dat.rowLength - schemaLength,
+      ...(addedAttackTime ? { addedAttackTimeOffset: addedAttackTime.offset } : {}) };
   }
   return { tables, metadata };
 }

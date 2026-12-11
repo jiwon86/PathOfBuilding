@@ -38,8 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "pob_ai" / "out"
 EXTRACTOR = Path(__file__).with_name("ggpk_gems_extract.mjs")
 CLIENT_VERSION = "1.0.0"
-# 1.0.0 설치본의 젬 데이터 해시다. 다른 클라이언트도 감사할 수 있지만
-# 이 데이터와 일치할 때만 고정된 1.0.0 이력 경로에 기록한다.
+# 검증에 사용한 1.0.0 최초 설치본의 젬 데이터 해시다.
 CLIENT_GEM_SHA256_1_0 = (
     "40065ebdd60eb9fc4a8ea9dc168736ca6a98ef6fbcf787e355ad8e7f484e66b5"
 )
@@ -732,13 +731,14 @@ def _display_change(change: dict) -> str:
 def _report(result: dict) -> str:
     coverage = result["coverage"]
     meta = result["provenance"]["baseline"]
+    target = result["provenance"]["clientVersion"]
     directions = coverage["directions"]
     compared = coverage["comparisonStatuses"].get("compared", 0)
     lines = [
         "# PoE 2 젬 수치 비교",
         "",
         f"기준 PoB {meta['pobVersion']} · 트리 {meta['treeVersion']} · {meta['sourceRevision']}",
-        f"비교 대상 로컬 PoE 2 {result['provenance']['clientVersion']} 클라이언트",
+        f"대상 PoE 2 이력 {target} · 관측 출처 로컬 클라이언트",
         "",
         f"- 기준 젬 {coverage['baselineGemCount']:,}개 중 {coverage['matched']:,}개 1:1 연결 "
         f"({coverage['baselineMatchPct']:.2f}%).",
@@ -756,6 +756,16 @@ def _report(result: dict) -> str:
         "미연결 행의 획득 상태를 확인할 수 없어 신규·삭제 집계에는 반영하지 않았습니다.",
         "",
     ]
+    if verification := result.get("overlayVerification"):
+        archive_status = "변경" if verification["clientGemContentChanged"] else "동일"
+        lines.extend(
+            [
+                f"1.0 이력 재검증 · 젬 {verification['verifiedGemCount']:,}개 · "
+                f"관측 {verification['verifiedObservationCount']:,}건 일치 · "
+                f"클라이언트 젬 데이터 해시 {archive_status}.",
+                "",
+            ]
+        )
     evidence = result.get("patchEvidence", {})
     quality = coverage.get("altQuality", {})
     if quality.get("comparedStats"):
@@ -1581,7 +1591,18 @@ def _client_raw(
         for path in (cache, OUT / "poe2_1_0_client_gems_raw.json"):
             if path.is_file():
                 client, fingerprint = _read_json(path)
-                if client.get("schemaVersion") == 1 and _same_archive(client, archive):
+                level_table = client.get("tables", {}).get("GrantedEffectsPerLevel", {})
+                # 새 스키마에서 추가 공격 시간을 빠뜨렸던 추출 캐시는 다시 만든다.
+                missing_attack_time = (
+                    level_table.get("rowLength") == 120
+                    and level_table.get("schemaLength") == 120
+                    and level_table.get("addedAttackTimeOffset") != 116
+                )
+                if (
+                    client.get("schemaVersion") == 1
+                    and not missing_attack_time
+                    and _same_archive(client, archive)
+                ):
                     return client, fingerprint
     return _extract_client(
         archive, runtime, setup=setup, cache_output=cache if setup else None
@@ -1696,30 +1717,56 @@ def _summary(result: dict) -> dict:
     }
 
 
-def _observation_key(entry: dict, change: dict) -> tuple:
-    return (
-        entry["id"],
-        entry.get("gameId"),
-        change["field"],
-        change["kind"],
-        change.get("before"),
-        change.get("after"),
-    )
+def _overlay_measurements(entries: list[dict]) -> dict[str, dict]:
+    """한국어 표현을 제외한 젬별 공개 관측 계약을 비교한다."""
+    measurements = {}
+    for entry in entries:
+        gem_id = entry["id"]
+        if gem_id in measurements:
+            raise GgpkRuntimeError(f"오버레이에 중복 젬 ID가 있습니다: {gem_id}")
+        changes = [
+            {key: value for key, value in change.items() if key != "ko"}
+            for change in entry["changes"]
+        ]
+        measurements[gem_id] = {
+            **entry,
+            "changes": sorted(changes, key=lambda row: (row["field"], row["kind"])),
+        }
+    return measurements
 
 
 def make_client_overlay(result: dict, *, previous: dict, base_revision: str) -> dict:
-    """기존 이력 계약과 같은 관측값의 한국어 표시를 보존해 새 오버레이를 만든다."""
+    """1.0 관측을 재현한 클라이언트의 추출 출처를 이력에 기록한다."""
     target = result["provenance"]["clientVersion"]
     basis = result["provenance"]["baseline"]
     if target != CLIENT_VERSION or previous.get("toVersion") != target:
         raise GgpkRuntimeError("이 오버레이 경로는 PoE 2 1.0.0 이력에만 사용됩니다.")
-    if result.get("clientGemContentSha256") != CLIENT_GEM_SHA256_1_0:
-        raise GgpkRuntimeError(
-            "1.0.0 기준과 다른 클라이언트 젬 데이터입니다. "
-            "기존 이력은 갱신하지 않았습니다. check --targets gems로 감사할 수 있습니다."
-        )
-    if basis["sourceRevision"] != previous["provenance"]["baselineRevision"]:
+    previous_source = previous["provenance"]
+    if basis["sourceRevision"] != previous_source["baselineRevision"]:
         raise GgpkRuntimeError("오버레이의 0.5 비교 기준 리비전이 다릅니다.")
+    prior = _overlay_measurements(previous["entries"])
+    current = _overlay_measurements(result["entries"])
+    changed = sorted(
+        gem_id
+        for gem_id in prior.keys() | current.keys()
+        if prior.get(gem_id) != current.get(gem_id)
+    )
+    if not prior or changed:
+        raise GgpkRuntimeError(
+            "PoE 2 1.0 젬 이력의 기존 관측을 재현하지 못했습니다. "
+            f"변경된 젬 {len(changed)}개 ({', '.join(changed[:8]) or '없음'}). "
+            "1.0 이력을 갱신하려면 이 비교 결과를 먼저 검토하세요."
+        )
+    coverage = result["coverage"]
+    current_coverage = {
+        "matched": coverage["matched"],
+        "compared": coverage["comparisonStatuses"].get("compared", 0),
+        "altQuality": coverage["altQuality"],
+    }
+    if any(
+        previous_source.get(key) != value for key, value in current_coverage.items()
+    ):
+        raise GgpkRuntimeError("PoE 2 1.0 젬 이력의 비교 범위가 다릅니다.")
     if not re.fullmatch(r"[0-9a-f]{40}", base_revision):
         raise GgpkRuntimeError(
             "오버레이 적용 기준의 PoB 커밋 해시가 올바르지 않습니다."
@@ -1732,36 +1779,14 @@ def make_client_overlay(result: dict, *, previous: dict, base_revision: str) -> 
             "targetGameVersion": CLIENT_VERSION,
             "retiresAtPobVersion": "0.25.0",
         }
-    prior = {
-        _observation_key(entry, change): change
-        for entry in previous["entries"]
-        for change in entry["changes"]
-    }
-    entries = []
-    for entry in result["entries"]:
-        changes = []
-        for change in entry["changes"]:
-            old = prior.get(_observation_key(entry, change))
-            if old and "ko" in old:
-                change = {**change, "ko": old["ko"]}
-            elif change["field"].startswith("altQuality."):
-                change = {**change, "ko": _alt_quality_display(change)}
-            changes.append(change)
-        entries.append({**entry, "changes": changes})
-
-    counts = Counter(row["direction"] for row in entries)
     return {
         **previous,
         "overlayPolicy": policy,
         "provenance": {
-            **previous["provenance"],
+            **previous_source,
+            "releaseClientGemContentSha256": CLIENT_GEM_SHA256_1_0,
             "clientExtractionSha256": result["provenance"]["clientExtractionSha256"],
             "clientGemContentSha256": result["clientGemContentSha256"],
-            "altQuality": result["coverage"]["altQuality"],
-        },
-        "entries": entries,
-        "counts": {
-            key: counts[key] for key in ("buff", "nerf", "adjusted", "added", "removed")
         },
     }
 
@@ -1818,11 +1843,22 @@ def sync_client_gems(
     overlay = make_client_overlay(
         result, previous=previous, base_revision=audit["comparisonPobRevision"]
     )
+    previous_digest = previous["provenance"].get("clientGemContentSha256")
+    verification = {
+        "previousClientGemContentSha256": previous_digest,
+        "clientGemContentChanged": previous_digest != audit["clientGemContentSha256"],
+        "verifiedGemCount": len(overlay["entries"]),
+        "verifiedObservationCount": sum(
+            len(entry["changes"]) for entry in overlay["entries"]
+        ),
+    }
+    result["overlayVerification"] = verification
     output = output_dir / "poe2_1_0_client_gems.json"
     report = output_dir / "poe2_1_0_client_gems_report.md"
     write_json(output, result, indent=2, newline=True)
     _write_atomic(report, _report(result))
-    write_json(overlay_path, overlay, newline=True)
+    if overlay != previous:
+        write_json(overlay_path, overlay, newline=True)
     return {
         **audit,
         **_summary(result),
@@ -1830,6 +1866,7 @@ def sync_client_gems(
         "outputPath": str(output),
         "reportPath": str(report),
         "overlayPolicy": overlay["overlayPolicy"],
+        "overlayVerification": verification,
     }
 
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -94,12 +97,41 @@ def test_client_only_audit_excludes_known_ids_and_internal_or_ambiguous_rows() -
     ]
 
 
-def test_overlay_rejects_unknown_client_and_preserves_comparison_provenance() -> None:
-    revision = "b" * 40
+@pytest.fixture
+def overlay_comparison() -> tuple[dict, dict]:
+    change = {
+        "field": "altQuality.sample_stat",
+        "kind": "modified",
+        "direction": "adjusted",
+        "before": 2,
+        "after": 1,
+        "statSetIndices": [0],
+        "atQuality20": {"before": 40, "after": 20},
+    }
+    entry = {
+        "id": "ice-nova",
+        "gameId": "Metadata/Items/Gems/IceNova",
+        "direction": "adjusted",
+        "scope": "observedFields",
+        "changes": [change],
+    }
     previous = {
         "toVersion": "1.0.0",
-        "provenance": {"baselineRevision": _BASELINE["sourceRevision"]},
-        "entries": [],
+        "capturedAt": 42,
+        "overlayPolicy": {"basePobRevision": "a" * 40},
+        "provenance": {
+            "baselineRevision": _BASELINE["sourceRevision"],
+            "clientGemContentSha256": gems.CLIENT_GEM_SHA256_1_0,
+            "matched": 3,
+            "compared": 2,
+            "altQuality": {"changedStats": 1},
+        },
+        "entries": [
+            {
+                **entry,
+                "changes": [{**change, "ko": {"field": "추가 퀄리티"}}],
+            }
+        ],
     }
     result = {
         "provenance": {
@@ -108,18 +140,93 @@ def test_overlay_rejects_unknown_client_and_preserves_comparison_provenance() ->
             "baseline": _BASELINE,
         },
         "clientGemContentSha256": "b" * 64,
-        "coverage": {"altQuality": {"changedStats": 0}},
-        "entries": [],
+        "coverage": {
+            "matched": 3,
+            "comparisonStatuses": {"compared": 2},
+            "altQuality": {"changedStats": 1},
+        },
+        "entries": [entry],
     }
-    with pytest.raises(gems.GgpkRuntimeError, match="기준과 다른 클라이언트"):
-        gems.make_client_overlay(result, previous=previous, base_revision=revision)
-    result["clientGemContentSha256"] = gems.CLIENT_GEM_SHA256_1_0
+    return result, previous
+
+
+def test_overlay_accepts_changed_client_digest_with_identical_observations(
+    overlay_comparison: tuple[dict, dict],
+) -> None:
+    result, previous = overlay_comparison
     overlay = gems.make_client_overlay(
-        result, previous=previous, base_revision=revision
+        result, previous=previous, base_revision="b" * 40
     )
-    assert overlay["overlayPolicy"]["basePobRevision"] == revision
-    assert overlay["overlayPolicy"]["retiresAtPobVersion"] == "0.25.0"
+    assert overlay["entries"] == previous["entries"]
+    assert overlay["capturedAt"] == previous["capturedAt"]
+    assert overlay["overlayPolicy"] == previous["overlayPolicy"]
     assert overlay["provenance"]["baselineRevision"] == _BASELINE["sourceRevision"]
+    assert overlay["provenance"]["clientGemContentSha256"] == "b" * 64
+    assert (
+        overlay["provenance"]["releaseClientGemContentSha256"]
+        == gems.CLIENT_GEM_SHA256_1_0
+    )
+    assert overlay["provenance"]["clientExtractionSha256"] == "a" * 64
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("after", 0.5),
+        ("direction", "buff"),
+        ("statSetIndices", [1]),
+        ("atQuality20", {"before": 40, "after": 19}),
+        ("addedAttackTimeSeconds", 0.5),
+    ],
+)
+def test_overlay_rejects_changed_observation_contract(
+    overlay_comparison: tuple[dict, dict], field: str, value: Any
+) -> None:
+    result, previous = overlay_comparison
+    result["entries"][0]["changes"][0][field] = value
+    with pytest.raises(gems.GgpkRuntimeError, match="1개 \\(ice-nova\\)"):
+        gems.make_client_overlay(result, previous=previous, base_revision="b" * 40)
+
+
+def test_overlay_rejects_missing_gem_or_lost_coverage(
+    overlay_comparison: tuple[dict, dict],
+) -> None:
+    result, previous = overlay_comparison
+    after = deepcopy(result)
+    after["entries"].clear()
+    with pytest.raises(gems.GgpkRuntimeError, match="1개 \\(ice-nova\\)"):
+        gems.make_client_overlay(after, previous=previous, base_revision="b" * 40)
+    result["coverage"]["comparisonStatuses"]["compared"] -= 1
+    with pytest.raises(gems.GgpkRuntimeError, match="비교 범위"):
+        gems.make_client_overlay(result, previous=previous, base_revision="b" * 40)
+
+
+def test_attack_time_cache_requires_verified_offset_for_120_byte_rows(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "Content.ggpk"
+    archive.write_bytes(b"GGPK")
+    stat = archive.stat()
+    level_table = {"rowLength": 120, "schemaLength": 120}
+    cached = {
+        "schemaVersion": 1,
+        "archive": {
+            "format": "ggpk",
+            "size": stat.st_size,
+            "lastModifiedUtc": datetime.fromtimestamp(
+                stat.st_mtime, timezone.utc
+            ).isoformat(),
+        },
+        "tables": {"GrantedEffectsPerLevel": level_table},
+    }
+    cache = tmp_path / "raw_poe2_gems.json"
+    gems.write_json(cache, cached)
+    with pytest.raises(gems.GgpkRuntimeError, match="검사에 필요한 GGPK 런타임"):
+        gems._client_raw(archive, tmp_path, setup=False)
+    level_table["addedAttackTimeOffset"] = 116
+    gems.write_json(cache, cached)
+    reading, _ = gems._client_raw(archive, tmp_path, setup=False)
+    assert reading == cached
 
 
 def test_korean_history_keeps_native_values_and_applies_exact_csd_rules() -> None:

@@ -201,6 +201,13 @@ def _print_human(report: dict[str, Any]) -> None:
     for game, result in report["results"].get("gems", {}).items():
         if result.get("status") == "unsupported":
             print(f"{game} — {result['reason']}")
+        if verification := result.get("overlayVerification"):
+            print(
+                f"{game} 1.0 이력 검증 · 젬 {verification['verifiedGemCount']}개 · "
+                f"관측 {verification['verifiedObservationCount']}건 일치"
+            )
+            if verification["clientGemContentChanged"]:
+                print(f"{game} 클라이언트 젬 데이터 해시 갱신")
     if "clientOnlyGemsCount" in report:
         print(f"PoB에 없는 클라이언트 젬 {report['clientOnlyGemsCount']}개")
 
