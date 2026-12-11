@@ -150,7 +150,9 @@ def test_failed_eviction_rolls_back_the_new_snapshot(tmp_path: Path) -> None:
     assert store.get("kept") == _record("kept")
 
 
-def test_read_only_access_proceeds_during_writer_and_does_not_reorder(tmp_path: Path) -> None:
+def test_read_only_access_proceeds_during_writer_and_does_not_reorder(
+    tmp_path: Path,
+) -> None:
     store = SessionStore(tmp_path)
     store.save(_record("older"), expected_revision=None)
     store.save(_record("latest"), expected_revision=None)

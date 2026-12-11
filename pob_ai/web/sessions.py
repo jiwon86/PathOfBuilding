@@ -287,11 +287,13 @@ class WebSessionManager:
         item_assets: ItemAssets | None = None,
         session_store: SessionStore | None = None,
         idle_ttl: float = DEFAULT_SESSION_IDLE_TTL,
+        reclaim_idle_workers: Callable[[int], None] | None = None,
     ) -> None:
         if not math.isfinite(idle_ttl) or idle_ttl < 0:
             raise ValueError("idle_ttl must be finite and nonnegative")
         self._max_sessions = max(1, max_sessions)
         self._custom_engine_factory = engine_factory
+        self._reclaim_idle_workers = reclaim_idle_workers
         self._item_assets = item_assets if item_assets is not None else ItemAssets()
         self._store = session_store
         # Preserve identity while a request holds a cold session. Only live workers
@@ -381,7 +383,10 @@ class WebSessionManager:
                 session.lock.release()
 
     def _passivate_one_lru(
-        self, *, exclude_sid: str | None = None, reuse_game: GameId | None = None,
+        self,
+        *,
+        exclude_sid: str | None = None,
+        reuse_game: GameId | None = None,
         install: _TreeInstall | None = None,
     ) -> tuple[bool, Engine | None]:
         """Detach one idle worker, preferring the oldest eligible worker of the requested game."""
@@ -401,9 +406,11 @@ class WebSessionManager:
                     if cand.closed or cand.engine is None or cand.engine_use_depth:
                         continue
                     reuse = (
-                        reuse_game == cand.game and install == cand.engine_install
+                        reuse_game == cand.game
+                        and install == cand.engine_install
                         and not cand.engine.closed
-                        and cand.engine_tree_stamp == _tree_data_stamp(
+                        and cand.engine_tree_stamp
+                        == _tree_data_stamp(
                             cand.game, str(cand.summary_cache["treeVersion"])
                         )
                     )
@@ -412,7 +419,9 @@ class WebSessionManager:
                     cand.lock.release()
         return False, None
 
-    def _passivate_locked(self, session: WebSession, *, reuse: bool = False) -> Engine | None:
+    def _passivate_locked(
+        self, session: WebSession, *, reuse: bool = False
+    ) -> Engine | None:
         """Snapshot the outgoing build before closing or transferring its worker."""
         eng = session.engine
         if eng is None:
@@ -445,6 +454,8 @@ class WebSessionManager:
         self, *, reserve: int = 1, exclude_sid: str | None = None
     ) -> None:
         """신규 엔진 기동 전 활성 세션 엔진 수를 줄여 WorkerBudget 대기를 방지한다."""
+        if self._reclaim_idle_workers is not None:
+            self._reclaim_idle_workers(reserve)
         cap = self._effective_live_cap(reserve=reserve)
         while True:
             with self._lock:
@@ -463,17 +474,27 @@ class WebSessionManager:
 
     @contextmanager
     def _acquire_engine(
-        self, game: GameId, *, exclude_sid: str | None = None, wait_for_worker: bool = True
+        self,
+        game: GameId,
+        *,
+        exclude_sid: str | None = None,
+        wait_for_worker: bool = True,
     ) -> Iterator[tuple[Engine, _TreeInstall]]:
         """Keep an opening visible until its caller has reset and published the worker."""
+        if wait_for_worker and self._reclaim_idle_workers is not None:
+            self._reclaim_idle_workers(1)
         install = _installed_tree_files(game)
         while True:
             with self._engine_changes:
-                live = sum(s.engine is not None for s in self._resident_sessions.values())
+                live = sum(
+                    s.engine is not None for s in self._resident_sessions.values()
+                )
                 pending = self._opening_engines
                 budget = worker_status()
                 free = budget["primaryLimit"] - budget["active"]
-                can_start = live + pending < self._effective_live_cap() and free > pending
+                can_start = (
+                    live + pending < self._effective_live_cap() and free > pending
+                )
                 if not wait_for_worker and (not can_start or budget["waiting"]):
                     raise EngineStartupError("interactive worker slots are in use")
                 if not can_start and pending:
@@ -518,15 +539,20 @@ class WebSessionManager:
                         "저장된 빌드와 설치된 패시브 트리 데이터가 다릅니다",
                     )
                 with self._acquire_engine(
-                    session.game, exclude_sid=session.session_id, wait_for_worker=wait_for_worker
+                    session.game,
+                    exclude_sid=session.session_id,
+                    wait_for_worker=wait_for_worker,
                 ) as (engine, install):
                     summary = engine.load_xml(session.xml, session.name)
                     if summary["treeVersion"] != version:
                         raise EngineError(
                             f"세션의 패시브 트리 버전 {version}을(를) 다시 열지 못했습니다"
                         )
-                    if (_tree_data_stamp(session.game, version) != observed.content
-                            or install != _installed_tree_files(session.game)):
+                    if _tree_data_stamp(
+                        session.game, version
+                    ) != observed.content or install != _installed_tree_files(
+                        session.game
+                    ):
                         raise EngineError(_TREE_CHANGED)
                     session.engine = engine
                     session.engine_install = install
@@ -552,9 +578,13 @@ class WebSessionManager:
         self, xml_text: str, *, game: GameId, name: str = "Imported Build"
     ) -> WebSession:
         """디코딩된 XML로 새 웹 PoB 세션을 열고 즉시 로드한다."""
-        return self._create_session(game, name, lambda engine: engine.load_xml(xml_text, name))
+        return self._create_session(
+            game, name, lambda engine: engine.load_xml(xml_text, name)
+        )
 
-    def _create_session(self, game: GameId, name: str, load: Callable[[Engine], object]) -> WebSession:
+    def _create_session(
+        self, game: GameId, name: str, load: Callable[[Engine], object]
+    ) -> WebSession:
         versions_stamp = _game_versions_stamp(game)
         with self._acquire_engine(game) as (engine, install):
             load(engine)
@@ -566,9 +596,15 @@ class WebSessionManager:
             if install != _installed_tree_files(game):
                 raise EngineError(_TREE_CHANGED)
             session = WebSession(
-                session_id=uuid4().hex, name=name, game=game, xml=saved_xml,
-                saved_tree_stamp=stamp, engine=engine, summary_cache=summary,
-                engine_tree_stamp=stamp, engine_install=install,
+                session_id=uuid4().hex,
+                name=name,
+                game=game,
+                xml=saved_xml,
+                saved_tree_stamp=stamp,
+                engine=engine,
+                summary_cache=summary,
+                engine_tree_stamp=stamp,
+                engine_install=install,
             )
             evicted = self._register(session)
         # An evicted request can itself be waiting for the engine just published.
@@ -633,8 +669,12 @@ class WebSessionManager:
         assert session.engine is not None
         session.saved_engine_revision = session.engine.revision
         evicted = self._persist(
-            session, session.checkpoint(), session.history, session.summary_cache,
-            session.updated_at, None,
+            session,
+            session.checkpoint(),
+            session.history,
+            session.summary_cache,
+            session.updated_at,
+            None,
         )
         with self._lock:
             self._sessions[session.session_id] = session

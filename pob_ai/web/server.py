@@ -338,17 +338,10 @@ def create_app(
         max(3, worker_limit()) if max_sessions is None else max_sessions
     )
 
-    class AppSessions(WebSessionManager):
-        def release_worker_slot(
-            self, *, reserve: int = 1, exclude_sid: str | None = None
-        ) -> None:
-            # Reclaim idle jobs before passivating a visitor or waiting on their lock.
-            jobs.evict_idle(reserve=reserve)
-            super().release_worker_slot(reserve=reserve, exclude_sid=exclude_sid)
-
-    sessions = AppSessions(
+    sessions = WebSessionManager(
         max_sessions=effective_max_sessions,
         engine_factory=engine_factory,
+        reclaim_idle_workers=lambda reserve: jobs.evict_idle(reserve=reserve),
         item_assets=artwork,
         idle_ttl=float(
             os.environ.get("POB_SESSION_IDLE_TTL", DEFAULT_SESSION_IDLE_TTL)

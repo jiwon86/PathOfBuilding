@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 from shutil import copyfile
 from threading import Barrier
-from unittest.mock import patch
 
 import pytest
 
@@ -97,14 +96,21 @@ def test_immutable_install_hashes_once_across_concurrent_manifests(
         start.wait(timeout=5)
         return tree_assets.get_tree_asset_manifest("poe1", version)
 
-    with patch.object(tree_assets, "_file_digest", wraps=tree_assets._file_digest) as digest:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            manifests = list(pool.map(fetch, range(8)))
-        assert all(m["sheetVersions"] == manifests[0]["sheetVersions"] for m in manifests)
-        assert sorted(call.args[0].name for call in digest.call_args_list) == ["skills-3.jpg", "sprites.lua"]
-        digest.reset_mock()
-        assert tree_assets.get_tree_asset_manifest("poe1", version)["sheets"]
-        digest.assert_not_called()
+    hashed = []
+    native_digest = tree_assets._file_digest
+
+    def digest(path: Path) -> str:
+        hashed.append(path.name)
+        return native_digest(path)
+
+    monkeypatch.setattr(tree_assets, "_file_digest", digest)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        manifests = list(pool.map(fetch, range(8)))
+    assert all(m["sheetVersions"] == manifests[0]["sheetVersions"] for m in manifests)
+    assert sorted(hashed) == ["skills-3.jpg", "sprites.lua"]
+    hashed.clear()
+    assert tree_assets.get_tree_asset_manifest("poe1", version)["sheets"]
+    assert not hashed
 
 
 @pytest.mark.skipif(

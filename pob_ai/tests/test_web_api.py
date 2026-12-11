@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import closing
 import json
 from pathlib import Path
 import re
+import sqlite3
 import time
 from typing import Any
 import xml.etree.ElementTree as ET
 
 import pytest
 from starlette.testclient import TestClient
+from starlette.types import Message, Scope
 
-from pob_ai.engine import Engine, default_poe2_repo_root, default_repo_root
+from pob_ai.engine import Engine, default_poe2_repo_root, default_repo_root, worker_status
 from pob_ai.validate import honest_combat_config
 from pob_ai.web import create_app
 from pob_ai.web import sessions as web_sessions
@@ -21,7 +25,7 @@ from pob_ai.web.keywords import KeywordCatalog
 from pob_ai.web.localization import LocalizationCatalog
 from pob_ai.web.pobbin import WebInputError, parse_pobbin_id
 
-from .helpers import sockets
+from .helpers import LARGE_CLUSTER, sockets
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 POE1_SAMPLE = (
@@ -403,6 +407,90 @@ def test_node_delta_route_matches_allocate_and_cascading_refund(
         assert difference["delta"] == pytest.approx(-measured["delta"])
         actual = client.post(route + "/tree/deallocate", json={"nodeId": root}).json()
         assert difference["after"] == pytest.approx(actual["stats"]["CombinedDPS"])
+
+
+def test_hover_protects_other_visitors_and_leaves_storage_read_only(
+    witch: Engine,
+    item_artwork: ItemAssets,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limit = worker_status()["active"] + 2
+    monkeypatch.setenv("POB_AI_MAX_WORKERS", str(limit))
+    socket = sockets(witch, "Large")[0]["id"]
+    witch.equip(f"Jewel {socket}", raw=LARGE_CLUSTER)
+    witch.allocate(socket)
+    class_start = witch.nodes(allocated=True, types=["ClassStart"])[0]["id"]
+    with TestClient(
+        create_app(session_store_dir=tmp_path, item_assets=item_artwork)
+    ) as client:
+        first = client.post("/api/sessions/import", json={"xml": witch.save_xml()})
+        second = client.post("/api/sessions/new", json={"className": "Witch"})
+        assert first.status_code == second.status_code == 201
+        one, two = first.json()["sessionId"], second.json()["sessionId"]
+        hover = f"/api/sessions/{one}/tree/node-delta"
+
+        def active(client: TestClient) -> set[str]:
+            return {
+                s["sessionId"]
+                for s in client.get("/api/sessions").json()["sessions"]
+                if s["active"]
+            }
+
+        with closing(sqlite3.connect(tmp_path / "sessions.sqlite3")) as db:
+            db.execute("""CREATE TRIGGER reject_hover_write BEFORE UPDATE ON sessions
+                          BEGIN SELECT RAISE(ABORT, 'hover wrote to SQLite'); END""")
+        assert active(client) == {one, two}
+        busy = client.get(hover, params={"nodeId": socket})
+        assert busy.status_code == 503 and busy.json()["code"] == "server_busy"
+        assert client.get(hover, params={"nodeId": class_start}).status_code == 200
+        assert active(client) == {one, two}
+        monkeypatch.setenv("POB_AI_MAX_WORKERS", str(limit + 1))
+        preview = client.get(hover, params={"nodeId": socket})
+        assert preview.status_code == 200 and socket in preview.json()["pathIds"]
+        assert active(client) == {one, two}
+
+    # A cold snapshot lookup and restoration must also avoid writing the durable LRU.
+    app = create_app(
+        session_store_dir=tmp_path, item_assets=item_artwork, max_sessions=1
+    )
+    with TestClient(app) as client:
+
+        async def aborted(sid: str, *, after_lookup: bool) -> list[int]:
+            events: list[Message] = []
+            if after_lookup:
+                events.append({"type": "http.request", "body": b""})
+            events.append({"type": "http.disconnect"})
+            statuses: list[int] = []
+
+            async def receive() -> Message:
+                return events.pop(0)
+
+            async def send(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    statuses.append(message["status"])
+
+            scope: Scope = {
+                "type": "http",
+                "method": "GET",
+                "scheme": "http",
+                "path": f"/api/sessions/{sid}/tree/node-delta",
+                "headers": [],
+                "query_string": f"nodeId={class_start}".encode(),
+                "http_version": "1.1",
+            }
+            await app(scope, receive, send)
+            return statuses
+
+        assert asyncio.run(aborted("missing", after_lookup=False)) == [499]
+        assert asyncio.run(aborted(one, after_lookup=True)) == [499]
+        assert not active(client)
+        assert client.get(hover, params={"nodeId": class_start}).status_code == 200
+        cold = client.get(
+            f"/api/sessions/{two}/tree/node-delta", params={"nodeId": class_start}
+        )
+        assert cold.status_code == 503 and cold.json()["code"] == "server_busy"
+        assert active(client) == {one}
 
 
 @pytest.mark.skipif(not HAS_POE2, reason="requires a PoB2 checkout")
