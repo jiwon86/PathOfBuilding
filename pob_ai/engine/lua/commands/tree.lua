@@ -6,6 +6,7 @@ local passives = require("pob_ai.passives")
 local allocation = require("pob_ai.allocation")
 local click = require("pob_ai.passive_click")
 local catalogue = require("pob_ai.catalogue")
+local builds = require("pob_ai.commands.build")
 
 local commands = { }
 
@@ -540,12 +541,31 @@ commands["tree.set"] = function(params)
 	return result(spec, { displaced = support.displacedSlots(selectedBefore) })
 end
 
+-- AllocNode/DeallocNode still rebuild native paths on every click. Only defer
+-- the full calculation for plain scalar passives, whose effects can be read at
+-- the end. A full frame can change item slots, granted nodes, skills or level.
+local function needsFrame(spec, node)
+	if build.characterLevelAutoMode or (node.type ~= "Normal" and node.type ~= "Notable")
+		or node.ascendancyName or node.containJewelSocket or node.expansionJewel
+		or node.isGrantedPassive or node.isFreeAllocate or node.isMultipleChoice or node.isMultipleChoiceOption
+		or node.conqueredBy or node.unlockConstraint or (spec.jewels[node.id] or 0) ~= 0
+		or not node.modList or (node.grantedSkills and next(node.grantedSkills)) then return true end
+	for _, mod in ipairs(node.modList) do
+		-- PoB marks each neighbour of a class start for conditional item stats (Pure Talent).
+		local startCondition = mod.type == "FLAG" and mod.name:match("^Condition:ConnectedTo%a+Start$")
+		local scalar = type(mod.value) == "number" and (mod.type == "BASE" or mod.type == "INC" or mod.type == "MORE")
+		if not (scalar or startCondition) or mod.name == "ExtraPoints" or mod.name == "PassivePointsToWeaponSetPoints" then
+			return true
+		end
+	end
+	return false
+end
+
 --- Allocate one node the way a click in PoB's tree does: together with the shortest path to it, or
 --- alone when a jewel such as Intuitive Leap covers it. A mastery needs `masteryEffect`; calling this for
 --- an allocated mastery changes its effect. PoE2 attribute nodes accept `attribute`/`attributeIndex` and
 --- PoE2 weapon-set allocation accepts `weaponSet` (0=Normal, 1=Weapon Set I, 2=Weapon Set II).
-commands["tree.allocate"] = function(params)
-	local spec = support.requireBuild().spec
+local function allocate(spec, params, batching)
 	local node = passives.node(spec, support.required(params, "nodeId", "number"))
 	local effectId = support.optional(params, "masteryEffect", "number")
 	local rawAttrIndex = support.optional(params, "attributeIndex", "number")
@@ -556,12 +576,21 @@ commands["tree.allocate"] = function(params)
 	end
 
 	local attrIdx = click.attributeIndex(node, rawAttrIndex, rawAttrName)
+	if batching and rawAttrIndex and rawAttrName and click.attributeIndex(node, nil, rawAttrName) ~= attrIdx then
+		support.fail("invalid_argument", "attribute and attributeIndex select different attributes")
+	end
 	local pathAttr = support.optional(params, "pathAttributeIndex", "number")
 	if pathAttr ~= nil and (not spec.SwitchAttributeNode or pathAttr < 1 or pathAttr > 3 or pathAttr ~= math.floor(pathAttr)) then
 		support.fail("invalid_argument", "pathAttributeIndex must be a PoE2 attribute index (1, 2 or 3)")
 	end
 	local weaponSet = click.weaponSet(spec, node, rawWeaponSet)
 	local path = not node.alloc and click.path(spec, node, weaponSet)
+	local refresh = batching and (needsFrame(spec, node) or (node.alloc and weaponSet ~= nil and weaponSet ~= (node.allocMode or 0)))
+	if batching and not refresh and path then
+		for _, part in ipairs(path) do
+			if not part.alloc and needsFrame(spec, part) then refresh = true; break end
+		end
+	end
 
 	local prevAllocMode = spec.allocMode
 	if weaponSet ~= nil and spec.allocMode ~= nil then
@@ -587,7 +616,6 @@ commands["tree.allocate"] = function(params)
 		support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") is already allocated")
 	end
 
-	local before, selectedBefore = allocation.allocatedSet(spec), support.itemSelections()
 	if node.type == "Mastery" then
 		if not effectId then
 			finishAllocMode()
@@ -667,17 +695,12 @@ commands["tree.allocate"] = function(params)
 		end
 	end
 	finishAllocMode()
-
 	build.modFlag = true
-	support.rebuild()
-	-- PoE2 resolves item-granted passives when it recalculates after the click.
-	local allocated, deallocated = allocation.changesSince(spec, before, pathIds)
-	return result(spec, { allocated = allocated, deallocated = deallocated, displaced = support.displacedSlots(selectedBefore) })
+	return pathIds, refresh
 end
 
 --- Deallocate a node and everything that is only connected to the tree through it.
-commands["tree.deallocate"] = function(params)
-	local spec = support.requireBuild().spec
+local function deallocate(spec, params, batching)
 	local node = passives.node(spec, support.required(params, "nodeId", "number"))
 	if passives.isStart(node) then
 		support.fail("invalid_argument", "node " .. node.id .. " is a start node and cannot be deallocated")
@@ -685,12 +708,135 @@ commands["tree.deallocate"] = function(params)
 	if not node.alloc then
 		support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") is not allocated")
 	end
-	local before, selectedBefore = allocation.allocatedSet(spec), support.itemSelections()
+	local refresh = batching and needsFrame(spec, node)
+	if batching and not refresh then
+		for _, dep in ipairs(node.depends) do
+			if dep.alloc and needsFrame(spec, dep) then refresh = true; break end
+		end
+	end
 	spec:DeallocNode(node)
 	build.modFlag = true
+	return nil, refresh
+end
+
+commands["tree.allocate"] = function(params)
+	local spec = support.requireBuild().spec
+	local before, selected = allocation.allocatedSet(spec), support.itemSelections()
+	local pathIds = allocate(spec, params, false)
 	support.rebuild()
-	local _, deallocated = allocation.changesSince(spec, before)
-	return result(spec, { deallocated = deallocated, displaced = support.displacedSlots(selectedBefore) })
+	local added, removed = allocation.changesSince(spec, before, pathIds)
+	return result(spec, { allocated = added, deallocated = removed, displaced = support.displacedSlots(selected) })
+end
+
+commands["tree.deallocate"] = function(params)
+	local spec = support.requireBuild().spec
+	local before, selected = allocation.allocatedSet(spec), support.itemSelections()
+	deallocate(spec, params, false)
+	support.rebuild()
+	local _, removed = allocation.changesSince(spec, before)
+	return result(spec, { deallocated = removed, displaced = support.displacedSlots(selected) })
+end
+
+local function batchDetails(index, op)
+	return { opIndex = index - 1, action = type(op) == "table" and type(op.action) == "string" and op.action or nil,
+		nodeId = type(op) == "table" and type(op.nodeId) == "number" and op.nodeId or nil }
+end
+
+local batchOptions = { attribute = true, attributeIndex = {1, 3}, masteryEffect = {0}, weaponSet = {0, 2} }
+
+-- The IDs double as the membership set for changesSince. Verify the choices and gear
+-- on reload too: PoB's native loader can accept a build after dropping invalid entries.
+local function batchNodes(spec)
+	local nodes = { }
+	for id, node in pairs(spec.allocNodes) do
+		nodes[id] = { name = node.dn, mode = node.allocMode or 0, effect = spec.masterySelections[id] }
+	end
+	return nodes
+end
+
+local function checkRestoredBatch(spec, before, selected)
+	local added, removed = allocation.changesSince(spec, before)
+	if #added > 0 or #removed > 0 or #support.displacedSlots(selected) > 0 then
+		error("the restored build has different allocated nodes or equipment")
+	end
+	for id, old in pairs(before) do
+		local node = spec.allocNodes[id]
+		if node.dn ~= old.name or (node.allocMode or 0) ~= old.mode or spec.masterySelections[id] ~= old.effect then
+			error("the restored passive choice differs")
+		end
+	end
+	for slot, id in pairs(support.itemSelections()) do
+		if id ~= 0 and id ~= selected[slot] then error("the restored item slot differs") end
+	end
+end
+
+commands["tree.batch"] = function(params)
+	local ops = support.list(params, "ops")
+	if #ops < 1 or #ops > 120 then support.fail("invalid_argument", "tree.batch requires 1 to 120 operations") end
+	for key in pairs(ops) do
+		if type(key) ~= "number" or key < 1 or key > #ops or key ~= math.floor(key) then
+			support.fail("invalid_argument", "ops must be an array")
+		end
+	end
+	for i, op in ipairs(ops) do
+		local details = batchDetails(i, op)
+		if type(op) ~= "table" or (op.action ~= "allocate" and op.action ~= "deallocate") or
+			type(op.nodeId) ~= "number" or op.nodeId < 0 or op.nodeId ~= math.floor(op.nodeId) then
+			support.fail("invalid_argument", "each operation requires an action and integer nodeId", details)
+		end
+		for key, val in pairs(op) do
+			if key ~= "nodeId" and key ~= "action" then
+				local range = batchOptions[key]
+				if op.action ~= "allocate" or not range then
+					support.fail("invalid_argument", "unexpected tree operation parameter: " .. tostring(key), details)
+				elseif key == "attribute" then
+					if type(val) ~= "string" then support.fail("invalid_argument", "attribute must be a name", details) end
+				elseif type(val) ~= "number" or val ~= math.floor(val) or val < range[1] or (range[2] and val > range[2]) then
+					support.fail("invalid_argument", "invalid " .. key, details)
+				end
+			end
+		end
+	end
+
+	local spec = support.requireBuild().spec
+	local xml, name = builds["build.save_xml"]().xml, build.buildName
+	local attr, mode = spec.attributeIndex, spec.allocMode
+	local before, selected = batchNodes(spec), support.itemSelections()
+	local index = 1
+	local ok, value = pcall(function()
+		for i, op in ipairs(ops) do
+			index = i
+			local apply = op.action == "allocate" and allocate or deallocate
+			local _, refresh = apply(spec, op, true)
+			if refresh or i == #ops then support.rebuild() end
+			support.checkEngineError()
+		end
+		local added, removed = allocation.changesSince(spec, before)
+		local delta = result(spec, { allocated = added, deallocated = removed, displaced = support.displacedSlots(selected) })
+		support.checkEngineError()
+		return delta
+	end)
+	if ok then return value end
+	local details = batchDetails(index, ops[index])
+	-- The allocation alone omits attribute overrides and slots PoB can displace.
+	-- Use the build's own serializer and loader. XML does not save the travel brush.
+	local restored = pcall(function()
+		launch.promptMsg = nil
+		builds["build.load_xml"]({ xml = xml, name = name })
+		build.spec.attributeIndex, build.spec.allocMode = attr, mode
+		support.checkEngineError()
+		if build.buildName ~= name then error("the restored build name differs") end
+		checkRestoredBatch(build.spec, before, selected)
+	end)
+	if not restored then
+		support.setBuildActive(false)
+		support.fail("tree_batch_rollback_failed", "could not restore the build after a refused tree batch", details)
+	end
+	if type(value) == "table" and value.pobAiError then
+		for k, v in pairs(value.details or { }) do if details[k] == nil then details[k] = v end end
+		support.fail(value.code, value.message, details)
+	end
+	support.fail("internal", tostring(value), details)
 end
 
 return commands

@@ -968,6 +968,8 @@ class WebSessionManager:
         self,
         session: WebSession,
         expected_revision: int | None,
+        *,
+        action: str | None = None,
     ) -> Iterator[tuple[Engine, BuildSnapshot, str]]:
         """Keep a composite change, its response and the durable write under one lock."""
         with self.use_engine(session) as engine:
@@ -980,12 +982,30 @@ class WebSessionManager:
                         "다른 편집이 먼저 적용됐습니다. 최신 빌드를 다시 불러오세요",
                     )
             previous = session.checkpoint()
+            if action == "tree.batch" and session.engine_tree_stamp != _tree_data_stamp(
+                session.game, previous.tree_version
+            ):
+                raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
             previous_summary = session.summary_cache
             native_xml = engine.save_xml()
+            native_revision = engine.revision
             try:
                 yield engine, previous, native_xml
-            except Exception:
+            except Exception as exc:
                 session.summary_cache = previous_summary
+                # Indexed tree.batch rejections are emitted before mutation or after
+                # verified restoration, including the unsaved attribute brush. Reloading
+                # native XML can normalize defaults. Unindexed bridge errors and a failed
+                # restore have no such guarantee and still take the usual recovery path.
+                if (
+                    action == "tree.batch"
+                    and isinstance(exc, EngineCommandError)
+                    and isinstance(exc.details, dict)
+                    and type(exc.details.get("opIndex")) is int
+                    and engine.revision == native_revision
+                ):
+                    session.saved_engine_revision = native_revision
+                    raise
                 # A rejected first command leaves the worker intact. If any part
                 # of a composite edit ran, reopen the last committed XML on demand.
                 try:
@@ -1037,7 +1057,7 @@ class WebSessionManager:
         apply: Callable[[Engine], dict[str, Any] | None],
         expected_revision: int | None = None,
     ) -> dict[str, Any]:
-        with self._edit_engine(session, expected_revision) as (
+        with self._edit_engine(session, expected_revision, action=action) as (
             engine,
             previous,
             native_before,

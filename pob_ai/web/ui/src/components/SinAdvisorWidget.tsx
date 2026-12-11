@@ -62,6 +62,7 @@ interface Props {
   advisorOpen: boolean;
   busy: boolean;
   onApplyRecommendation: (payload: SinApplyPayload) => Promise<void>;
+  onBeforeAsk?: () => Promise<boolean>;
   onFocusTreeNodes: (nodeIds: number[]) => void;
   onUpdateSinOverlay?: (overlay: SinTreeOverlay | null) => void;
 }
@@ -139,6 +140,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
   advisorOpen,
   busy,
   onApplyRecommendation,
+  onBeforeAsk,
   onFocusTreeNodes,
   onUpdateSinOverlay,
 }) => {
@@ -375,6 +377,14 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     setMood("thinking");
 
     try {
+      if (onBeforeAsk) {
+        const synced = await onBeforeAsk();
+        if (!synced || !mountedRef.current || sessionIdRef.current !== reqSessionId) {
+          setAsking(false);
+          setMood("idle");
+          return;
+        }
+      }
       const res: SinAskResponse = await api.askSin(reqSessionId, {
         prompt: clean,
         lang,

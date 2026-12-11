@@ -361,6 +361,30 @@ export interface BuildState {
   presets?: BuildPresetsState;
 }
 
+// 패시브 트리 배치 동기화(클라이언트 0ms 즉시 예측 후 450ms 디바운스 일괄 전송)
+export interface TreeBatchOp {
+  action: "allocate" | "deallocate";
+  nodeId: number;
+  attribute?: string;
+  attributeIndex?: number;
+  weaponSet?: 0 | 1 | 2;
+  masteryEffect?: number;
+}
+
+export interface TreeBatchRequest {
+  expectedRevision: number;
+  ops: TreeBatchOp[];
+}
+
+export interface TreeSyncStatus {
+  /** 서버 확정 대기 중인 로컬 트리 변경 건수 (대기열 + 송신 중) */
+  pendingCount: number;
+  /** 서버로 배치 동기화 요청을 송신 중인지 여부 */
+  syncing: boolean;
+  /** 503 혼잡 재시도 대기 남은 초 (0이면 재시도 대기 없음) */
+  retryInSec: number;
+}
+
 // PoB 통합 로드아웃(Loadouts) 및 탭별 다중 스펙·세트 목록
 export interface BuildLoadoutEntry {
   name: string;

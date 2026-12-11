@@ -30,6 +30,7 @@ MUTATIONS = REPLACE_BUILD | {
     "skills.change_gem",
     "tree.set",
     "tree.allocate",
+    "tree.batch",
     "tree.deallocate",
     "items.equip",
     "items.unequip",

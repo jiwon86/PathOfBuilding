@@ -343,6 +343,191 @@ def test_health_reports_installed_manifest_versions_without_starting_an_engine(
         assert versions()["poe2"] is None
 
 
+def test_tree_batch_rejects_bad_inputs_before_opening_a_session(tmp_path: Path) -> None:
+    route = "/api/sessions/missing/tree/batch"
+    op = {"action": "allocate", "nodeId": 1}
+    with TestClient(create_app(session_store_dir=tmp_path)) as client:
+        for body in [
+            [],
+            {"ops": [op]},
+            {"expectedRevision": True, "ops": [op]},
+            {"expectedRevision": -1, "ops": [op]},
+            {"expectedRevision": 0, "ops": []},
+            {"expectedRevision": 0, "ops": [op] * 121},
+        ]:
+            res = client.post(route, json=body)
+            assert res.status_code == 400 and res.json()["code"] == "invalid_argument"
+            assert res.json()["error"] and res.json()["details"] == {}
+        for invalid in [
+            {},
+            {"action": "refund", "nodeId": 2},
+            {"action": "allocate", "nodeId": False},
+            {**op, "weaponSet": 3},
+            {**op, "masteryEffect": None},
+            {**op, "attributeIndex": 0},
+            {**op, "attribute": "Life"},
+            {**op, "action": "deallocate", "attribute": "Str"},
+        ]:
+            res = client.post(route, json={"expectedRevision": 0, "ops": [op, invalid]})
+            assert res.status_code == 400 and res.json()["details"]["opIndex"] == 1
+            assert res.json()["details"].get("action") == invalid.get("action")
+            if type(invalid.get("nodeId")) is int:
+                assert res.json()["details"]["nodeId"] == invalid["nodeId"]
+        malformed = client.post(
+            route, content=b"{", headers={"Content-Type": "application/json"}
+        )
+        assert (
+            malformed.status_code == 400
+            and malformed.json()["code"] == "invalid_argument"
+        )
+        assert (
+            client.post(
+                route, json={"expectedRevision": 0, "ops": [op] * 120}
+            ).status_code
+            == 404
+        )
+
+
+def test_tree_batch_is_one_revision_and_one_undo(
+    witch: Engine,
+    tmp_path: Path,
+    item_artwork: ItemAssets,
+) -> None:
+    node = next(
+        n
+        for n in witch.nodes(allocated=False, max_path_dist=3, paths=True)
+        if n["type"] == "Normal" and n["pathDist"] == 3
+    )
+    target = node["id"]
+    with TestClient(
+        create_app(session_store_dir=tmp_path, item_assets=item_artwork)
+    ) as client:
+        original = client.post(
+            "/api/sessions/import", json={"xml": witch.save_xml()}
+        ).json()
+        route = f"/api/sessions/{original['sessionId']}"
+        batch = route + "/tree/batch"
+        ops = [
+            {"action": "allocate", "nodeId": target},
+            {"action": "deallocate", "nodeId": target},
+        ]
+        response = client.post(batch, json={"ops": ops, "expectedRevision": 0})
+        assert response.status_code == 200, response.text
+        changed = response.json()
+        assert changed.keys() == original.keys()
+        assert changed["history"]["revision"] == changed["history"]["undoCount"] == 1
+        assert changed["history"]["undoAction"] == "tree.batch"
+        assert set(changed["tree"]["allocatedIds"]) - set(
+            original["tree"]["allocatedIds"]
+        ) == set(node["path"][:-1])
+        stale = client.post(batch, json={"ops": ops, "expectedRevision": 0})
+        assert stale.status_code == 409 and stale.json()["code"] == "stale_revision"
+        duplicate = client.post(
+            batch, json={"ops": [ops[0], ops[0]], "expectedRevision": 1}
+        )
+        assert duplicate.status_code == 400
+        assert duplicate.json()["details"] == {
+            "opIndex": 1,
+            "action": "allocate",
+            "nodeId": target,
+        }
+        current = client.get(route).json()
+        assert (
+            current["tree"] == changed["tree"]
+            and current["history"] == changed["history"]
+        )
+        undo = client.post(route + "/undo", json={"expectedRevision": 1}).json()
+        assert undo["tree"] == original["tree"] and undo["history"]["undoCount"] == 0
+        redo = client.post(route + "/redo", json={"expectedRevision": 2}).json()
+        assert redo["tree"] == changed["tree"] and redo["history"]["revision"] == 3
+        same = client.post(batch, json={"ops": ops, "expectedRevision": 3}).json()
+        assert same["tree"] == redo["tree"] and same["history"] == redo["history"]
+
+
+def test_tree_batch_detects_a_changed_tree_before_applying_clicks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    item_artwork: ItemAssets,
+) -> None:
+    monkeypatch.setattr(web_sessions, "resolve_repo_root", lambda **_: tmp_path)
+    versions = tmp_path / "src" / "GameVersions.lua"
+    versions.parent.mkdir()
+    versions.write_text("-- before", encoding="utf-8")
+    with TestClient(
+        create_app(session_store_dir=tmp_path / "sessions", item_assets=item_artwork)
+    ) as client:
+        created = client.post("/api/sessions/new", json={"level": 20}).json()
+        route = f"/api/sessions/{created['sessionId']}"
+        exported = client.get(route + "/export").json()
+        versions.write_text("-- changed tree data", encoding="utf-8")
+        fixed = created["tree"]["allocatedIds"][0]
+        result = client.post(
+            route + "/tree/batch",
+            json={
+                "expectedRevision": 0,
+                "ops": [{"action": "deallocate", "nodeId": fixed}],
+            },
+        )
+        assert (
+            result.status_code == 409 and result.json()["code"] == "tree_data_changed"
+        )
+        assert client.get(route + "/export").json() == exported
+
+
+@pytest.mark.skipif(not HAS_POE2, reason="requires the PoE2 checkout")
+def test_tree_batch_rejected_on_a_new_web_build_keeps_its_attribute_brush(
+    poe2_engine: Engine,
+    tmp_path: Path,
+    item_artwork: ItemAssets,
+) -> None:
+    poe2_engine.set_class("Sorceress")
+    attributes = sorted(
+        (
+            n
+            for n in poe2_engine.nodes(allocated=False)
+            if n.get("isAttribute") and n.get("pathDist")
+        ),
+        key=lambda n: (n["pathDist"], n["id"]),
+    )
+    first = attributes[0]["id"]
+    start = poe2_engine.nodes(allocated=True, types=["ClassStart"])[0]["id"]
+    with TestClient(
+        create_app(session_store_dir=tmp_path, item_assets=item_artwork)
+    ) as client:
+        new = client.post(
+            "/api/sessions/new", json={"game": "poe2", "level": 60}
+        ).json()
+        batch = f"/api/sessions/{new['sessionId']}/tree/batch"
+        pick = {"action": "allocate", "nodeId": first, "attribute": "Int"}
+        before = client.post(batch, json={"ops": [pick], "expectedRevision": 0}).json()
+        assert before["tree"]["attributeChoices"][str(first)]["name"] == "Intelligence"
+        bad = client.post(
+            batch,
+            json={
+                "expectedRevision": 1,
+                "ops": [
+                    {**pick, "attribute": "Str"},
+                    {"action": "deallocate", "nodeId": start},
+                ],
+            },
+        )
+        assert bad.status_code == 400 and bad.json()["details"]["opIndex"] == 1
+        other = next(
+            n["id"] for n in attributes if n["id"] not in before["tree"]["allocatedIds"]
+        )
+        after = client.post(
+            batch,
+            json={
+                "expectedRevision": 1,
+                "ops": [{"action": "allocate", "nodeId": other}],
+            },
+        ).json()
+        assert after["history"]["revision"] == 2
+        assert {
+            after["tree"]["attributeChoices"][str(n)]["name"] for n in (other, first)
+        } == {"Intelligence"}
+
+
 def test_node_delta_route_matches_allocate_and_cascading_refund(
     witch: Engine, item_artwork: ItemAssets
 ) -> None:
@@ -557,6 +742,15 @@ def test_new_session_process_capacity_timeout_keeps_the_last_saved_build(
             assert [
                 s["sessionId"] for s in client.get("/api/sessions").json()["sessions"]
             ] == [sid]
+            batch = client.post(
+                f"/api/sessions/{sid}/tree/batch",
+                json={
+                    "expectedRevision": 0,
+                    "ops": [{"action": "allocate", "nodeId": 1}],
+                },
+            )
+            assert batch.status_code == 503 and batch.json()["code"] == "server_busy"
+            assert int(batch.headers["Retry-After"]) == batch.json()["retryAfter"] > 0
         accepted = client.post("/api/sessions/new", json={"level": 22})
         assert accepted.status_code == 201 and accepted.json()["summary"]["level"] == 22
         assert [

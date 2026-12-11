@@ -1,0 +1,762 @@
+/**
+ * Passive-tree clicks answer at once and reach the server in batches.
+ *
+ * A click is predicted with treeOptimistic.ts and queued. 450 ms after the last click the queue is
+ * sent as one `POST /api/sessions/{sid}/tree/batch` (one Undo step on the server). Clicks made while
+ * a batch is on its way wait for its answer and go next, with its revision. The server's answer
+ * always replaces the prediction.
+ *
+ * A click the prediction cannot vouch for (mastery, weapon-set switch, unreachable node, point
+ * limit, a node on a path PoB could choose differently) is not batched: the queue is sent first,
+ * then the click goes through the caller's single-request path and the server decides it alone.
+ */
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError, formatApiError } from "./api";
+import {
+  buildTreeGraph,
+  chosenAttributeIndex,
+  predictOp,
+  predictionFromState,
+  readTreeItemEffects,
+  stateWithPrediction,
+  type TreeGraph,
+  type TreeItemEffects,
+  type TreePrediction,
+} from "./treeOptimistic";
+import type { BuildState, TreeBatchOp, TreeLayout, TreeLayoutNode, TreeSyncStatus } from "./types";
+
+const BATCH_DELAY_MS = 450;
+const MAX_BATCH_OPS = 120;
+/** 503 answers in a row before the queued clicks are given up. */
+const MAX_BUSY_RETRIES = 3;
+const BUSY_RETRY_FALLBACK_SEC = 5;
+
+export interface TreeToggleOptions {
+  attribute?: string;
+  attributeIndex?: number;
+  weaponSet?: 0 | 1 | 2;
+}
+
+interface TreeEditSyncParams {
+  state: BuildState | null;
+  layout: TreeLayout | null;
+  isKo: boolean;
+  onServerState: (next: BuildState) => void;
+  onError: (msg: string | null) => void;
+  onSingleToggle: (
+    node: TreeLayoutNode,
+    currentlyAllocated: boolean,
+    opts?: TreeToggleOptions,
+  ) => Promise<void>;
+}
+
+interface TreeEditSync {
+  effectiveState: BuildState | null;
+  syncStatus: TreeSyncStatus;
+  handleTreeNodeToggle: (
+    node: TreeLayoutNode,
+    currentlyAllocated: boolean,
+    opts?: TreeToggleOptions,
+  ) => void;
+  /** Sends every waiting click and resolves true once the server has them all. */
+  flushPendingTreeOps: () => Promise<boolean>;
+  /** Leaves the current session: its waiting clicks are saved in the background, not shown. */
+  resetTreeSync: () => void;
+}
+
+interface Click {
+  node: TreeLayoutNode;
+  currentlyAllocated: boolean;
+  opts?: TreeToggleOptions;
+  sessionId: string;
+}
+
+type BatchOutcome =
+  | { kind: "ok"; next: BuildState }
+  | { kind: "busy"; err: unknown; retryAfterSec: number }
+  /** 409: the session changed elsewhere; nothing was applied. */
+  | { kind: "conflict"; err: unknown }
+  /** 400: the server refused an operation and rolled the whole batch back. */
+  | { kind: "rejected"; err: unknown }
+  /** 404: the session no longer exists. */
+  | { kind: "gone"; err: unknown }
+  /** Network failure or a server error: whether the batch was applied is unknown. */
+  | { kind: "unknown"; err: unknown };
+
+interface Flight {
+  sessionId: string;
+  ops: TreeBatchOp[];
+  promise: Promise<BatchOutcome>;
+  /** The session was left while this batch was on its way: its answer is not shown. */
+  detached: boolean;
+}
+
+interface Host {
+  graph(): TreeGraph | null;
+  items(): TreeItemEffects;
+  isKo(): boolean;
+  applyServerState(next: BuildState): void;
+  reportError(msg: string | null): void;
+  singleToggle(node: TreeLayoutNode, currentlyAllocated: boolean, opts?: TreeToggleOptions): Promise<void>;
+  changed(): void;
+}
+
+const revisionOf = (state: BuildState | null | undefined) => state?.history?.revision ?? -1;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+
+async function postBatch(sessionId: string, expectedRevision: number, ops: TreeBatchOp[]): Promise<BatchOutcome> {
+  try {
+    const next = await api.batchTreeOps(sessionId, { expectedRevision, ops });
+    return { kind: "ok", next };
+  } catch (err) {
+    if (err instanceof ApiError) {
+      if (err.status === 503 || err.status === 429) {
+        const sec = typeof err.retryAfter === "number" && err.retryAfter > 0 ? err.retryAfter : BUSY_RETRY_FALLBACK_SEC;
+        return { kind: "busy", err, retryAfterSec: sec };
+      }
+      if (err.status === 409) return { kind: "conflict", err };
+      if (err.status === 404) return { kind: "gone", err };
+      if (err.status >= 400 && err.status < 500) return { kind: "rejected", err };
+    }
+    return { kind: "unknown", err };
+  }
+}
+
+function opForClick(click: Click): TreeBatchOp {
+  if (click.currentlyAllocated) return { action: "deallocate", nodeId: click.node.id };
+  const op: TreeBatchOp = { action: "allocate", nodeId: click.node.id };
+  if (click.opts?.attribute !== undefined) op.attribute = click.opts.attribute;
+  if (click.opts?.attributeIndex !== undefined) op.attributeIndex = click.opts.attributeIndex;
+  if (click.opts?.weaponSet !== undefined) op.weaponSet = click.opts.weaponSet;
+  return op;
+}
+
+/** The tree already looks the way the click asks for: sending it would only be refused. */
+function alreadySatisfied(prediction: TreePrediction, op: TreeBatchOp): boolean {
+  const allocated = prediction.allocated.has(op.nodeId);
+  if (op.action === "deallocate") return !allocated;
+  if (!allocated) return false;
+  if (op.attribute !== undefined || op.attributeIndex !== undefined || op.masteryEffect !== undefined) return false;
+  return op.weaponSet === undefined || (prediction.weaponSets.get(op.nodeId) ?? 0) === op.weaponSet;
+}
+
+/** The attribute PoB gives path attribute nodes after these operations succeed. */
+function attributeIndexAfter(ops: readonly TreeBatchOp[], graph: TreeGraph | null, before: number | null): number | null {
+  let index = before;
+  for (const op of ops) {
+    if (op.action !== "allocate" || !graph) continue;
+    index = chosenAttributeIndex(graph, op) ?? index;
+  }
+  return index;
+}
+
+class TreeSyncController {
+  private sessionId: string | null = null;
+  /** The newest state the server confirmed for this session. */
+  private base: BuildState | null = null;
+  private baseAttributeIndex: number | null = null;
+  private queued: TreeBatchOp[] = [];
+  private flight: Flight | null = null;
+  /** Clicks made while a click is waiting on the single-request path. */
+  private deferred: Click[] = [];
+  private exclusive: Promise<void> | null = null;
+  private debounceTimer: number | null = null;
+  private retryTimer: number | null = null;
+  private countdownTimer: number | null = null;
+  private retryAt = 0;
+  private busyStreak = 0;
+  private flushing = 0;
+  private failures = 0;
+  private generation = 0;
+  private renderWaiters: Array<() => void> = [];
+  private cache: {
+    base: BuildState;
+    graph: TreeGraph;
+    items: TreeItemEffects;
+    attributeIndex: number | null;
+    ops: TreeBatchOp[];
+    prediction: TreePrediction;
+  } | null = null;
+
+  constructor(private readonly host: Host) {}
+
+  // -- reading ---------------------------------------------------------------------------------
+
+  /** Called on every render with the App's state. */
+  observe(state: BuildState | null): void {
+    if (!state || state.sessionId !== this.sessionId) return;
+    if (!this.base || revisionOf(state) >= revisionOf(this.base)) this.base = state;
+  }
+
+  private pendingOps(): TreeBatchOp[] {
+    return this.flight ? [...this.flight.ops, ...this.queued] : [...this.queued];
+  }
+
+  private predict(base: BuildState, ops: TreeBatchOp[]): TreePrediction | null {
+    const graph = this.host.graph();
+    if (!graph) return null;
+    const items = this.host.items();
+    const cache = this.cache;
+    let prediction: TreePrediction;
+    let from = 0;
+    if (
+      cache &&
+      cache.base === base &&
+      cache.graph === graph &&
+      cache.items === items &&
+      cache.attributeIndex === this.baseAttributeIndex &&
+      cache.ops.length <= ops.length &&
+      cache.ops.every((op, i) => op === ops[i])
+    ) {
+      prediction = cache.prediction;
+      from = cache.ops.length;
+    } else {
+      prediction = predictionFromState(graph, items, base.tree, this.baseAttributeIndex);
+    }
+    for (const op of ops.slice(from)) {
+      // A click the server's last answer already settled, or one this model cannot place, is
+      // not drawn; the server still decides it.
+      if (alreadySatisfied(prediction, op)) continue;
+      const result = predictOp(graph, items, base.tree, prediction, op);
+      if (result.ok) prediction = result.prediction;
+    }
+    this.cache = { base, graph, items, attributeIndex: this.baseAttributeIndex, ops, prediction };
+    return prediction;
+  }
+
+  effectiveState(state: BuildState | null): BuildState | null {
+    if (!state || state.sessionId !== this.sessionId) return state;
+    const base = this.base && revisionOf(this.base) > revisionOf(state) ? this.base : state;
+    const ops = this.pendingOps();
+    const graph = this.host.graph();
+    if (ops.length === 0 || !graph) return base;
+    const prediction = this.predict(base, ops);
+    return prediction ? stateWithPrediction(graph, this.host.items(), base, prediction) : base;
+  }
+
+  status(now: number): TreeSyncStatus {
+    return {
+      pendingCount: this.queued.length + (this.flight?.ops.length ?? 0) + this.deferred.length,
+      syncing: this.flight !== null,
+      retryInSec: this.retryAt > now ? Math.ceil((this.retryAt - now) / 1000) : 0,
+    };
+  }
+
+  // -- clicks ----------------------------------------------------------------------------------
+
+  toggle(click: Click): void {
+    if (click.sessionId !== this.sessionId) this.switchSession(click.sessionId);
+    if (this.exclusive || this.deferred.length > 0) {
+      this.deferred.push(click);
+      this.host.changed();
+      return;
+    }
+    this.process(click);
+  }
+
+  private process(click: Click): void {
+    const base = this.base;
+    const graph = this.host.graph();
+    if (!base || !graph || base.sessionId !== click.sessionId) {
+      this.runSingle(click);
+      return;
+    }
+    const op = opForClick(click);
+    const ops = this.pendingOps();
+    const prediction = this.predict(base, ops);
+    if (!prediction) {
+      this.runSingle(click);
+      return;
+    }
+    if (alreadySatisfied(prediction, op)) return;
+    const result = predictOp(graph, this.host.items(), base.tree, prediction, op);
+    if (!result.ok) {
+      this.runSingle(click);
+      return;
+    }
+    if (result.touched.some((id) => prediction.uncertain.has(id))) {
+      // PoB may have taken another path than the one drawn: let the server settle the queue,
+      // then look at this click again against what it says.
+      this.runExclusive(async (generation) => {
+        if (!(await this.sendQueued()) || generation !== this.generation) return;
+        this.deferred.unshift(click);
+      });
+      return;
+    }
+    this.queued.push(op);
+    this.cache = {
+      base,
+      graph,
+      items: this.host.items(),
+      attributeIndex: this.baseAttributeIndex,
+      ops: [...ops, op],
+      prediction: result.prediction,
+    };
+    this.scheduleSend();
+    this.host.changed();
+  }
+
+  /** Sends the queue, then hands the click to the caller's single request if still needed. */
+  private runSingle(click: Click): void {
+    this.runExclusive(async (generation) => {
+      if (!(await this.sendQueued()) || generation !== this.generation) return;
+      const base = this.base;
+      const graph = this.host.graph();
+      if (base && graph && base.sessionId === click.sessionId) {
+        const now = predictionFromState(graph, this.host.items(), base.tree, this.baseAttributeIndex);
+        if (alreadySatisfied(now, opForClick(click))) return;
+      }
+      await this.host.singleToggle(click.node, click.currentlyAllocated, click.opts);
+      if (click.opts?.attributeIndex !== undefined) this.baseAttributeIndex = click.opts.attributeIndex;
+    });
+  }
+
+  private runExclusive(task: (generation: number) => Promise<void>): void {
+    const generation = this.generation;
+    let finish: () => void = () => {};
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    this.exclusive = done;
+    this.host.changed();
+    void (async () => {
+      try {
+        await task(generation);
+      } catch (err) {
+        if (generation === this.generation) this.host.reportError(formatApiError(err, this.host.isKo()));
+      } finally {
+        if (this.exclusive === done) this.exclusive = null;
+        finish();
+        // Deferred clicks wait for the render that shows the server's answer.
+        this.host.changed();
+      }
+    })();
+  }
+
+  /** Called after every render: replays clicks that waited, on the state now shown. */
+  afterRender(): void {
+    while (!this.exclusive && this.deferred.length > 0) {
+      const click = this.deferred.shift()!;
+      if (click.sessionId === this.sessionId) this.process(click);
+    }
+    const waiters = this.renderWaiters;
+    this.renderWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  private nextRender(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this.renderWaiters.push(resolve);
+      this.host.changed();
+    });
+  }
+
+  // -- sending ---------------------------------------------------------------------------------
+
+  private scheduleSend(): void {
+    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
+    if (this.flushing > 0) {
+      this.pump();
+      return;
+    }
+    this.debounceTimer = window.setTimeout(() => {
+      this.debounceTimer = null;
+      this.pump();
+    }, BATCH_DELAY_MS);
+  }
+
+  private pump(): void {
+    if (this.flight || this.queued.length === 0 || this.retryAt > Date.now()) return;
+    const base = this.base;
+    const sessionId = this.sessionId;
+    if (!base || !sessionId || base.sessionId !== sessionId) return;
+    const revision = base.history?.revision;
+    if (typeof revision !== "number") {
+      this.fail(
+        new Error(
+          this.host.isKo()
+            ? "서버 응답에 빌드 revision이 없어 트리 변경을 보낼 수 없습니다"
+            : "The server state has no build revision, so tree edits cannot be sent",
+        ),
+        this.queued.length,
+        "rejected",
+      );
+      return;
+    }
+    const ops = this.withoutSettledOps(base, this.queued);
+    if (ops.length === 0) {
+      this.queued = [];
+      this.host.changed();
+      return;
+    }
+    const chunk = ops.slice(0, MAX_BATCH_OPS);
+    this.queued = ops.slice(MAX_BATCH_OPS);
+    const generation = this.generation;
+    const flight: Flight = { sessionId, ops: chunk, promise: postBatch(sessionId, revision, chunk), detached: false };
+    this.flight = flight;
+    void flight.promise.then((outcome) => {
+      if (!flight.detached && generation === this.generation) this.finishBatch(flight, outcome);
+    });
+    this.host.changed();
+  }
+
+  /** Drops queued clicks the server's last answer already settled (they would be refused). */
+  private withoutSettledOps(base: BuildState, ops: TreeBatchOp[]): TreeBatchOp[] {
+    const graph = this.host.graph();
+    if (!graph) return ops;
+    const items = this.host.items();
+    let prediction = predictionFromState(graph, items, base.tree, this.baseAttributeIndex);
+    const keep: TreeBatchOp[] = [];
+    for (const op of ops) {
+      if (alreadySatisfied(prediction, op)) continue;
+      keep.push(op);
+      const result = predictOp(graph, items, base.tree, prediction, op);
+      if (result.ok) prediction = result.prediction;
+    }
+    return keep;
+  }
+
+  private finishBatch(flight: Flight, outcome: BatchOutcome): void {
+    this.flight = null;
+    if (outcome.kind === "ok") {
+      this.busyStreak = 0;
+      this.base = outcome.next;
+      this.baseAttributeIndex = attributeIndexAfter(flight.ops, this.host.graph(), this.baseAttributeIndex);
+      this.cache = null;
+      this.host.applyServerState(outcome.next);
+      this.host.changed();
+      // Clicks made meanwhile go now, unless the user is still clicking.
+      if (this.queued.length > 0 && (this.flushing > 0 || this.debounceTimer === null)) this.pump();
+      return;
+    }
+    if (outcome.kind === "busy") {
+      this.queued = [...flight.ops, ...this.queued];
+      this.busyStreak += 1;
+      if (this.busyStreak > MAX_BUSY_RETRIES) {
+        this.fail(outcome.err, this.queued.length, "busy");
+        return;
+      }
+      this.waitBeforeRetry(outcome.retryAfterSec);
+      return;
+    }
+    this.fail(outcome.err, flight.ops.length + this.queued.length, outcome.kind);
+  }
+
+  private waitBeforeRetry(seconds: number): void {
+    this.retryAt = Date.now() + seconds * 1000;
+    if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = null;
+      this.retryAt = 0;
+      this.stopCountdown();
+      this.pump();
+      this.host.changed();
+    }, seconds * 1000);
+    this.stopCountdown();
+    this.countdownTimer = window.setInterval(() => this.host.changed(), 1000);
+    this.host.changed();
+  }
+
+  private stopCountdown(): void {
+    if (this.countdownTimer !== null) window.clearInterval(this.countdownTimer);
+    this.countdownTimer = null;
+  }
+
+  private clearTimers(): void {
+    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
+    if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
+    this.debounceTimer = null;
+    this.retryTimer = null;
+    this.retryAt = 0;
+    this.stopCountdown();
+  }
+
+  /** Gives up the waiting clicks, shows the server's state and says why. */
+  private fail(err: unknown, lost: number, kind: Exclude<BatchOutcome["kind"], "ok"> | "busy"): void {
+    const sessionId = this.sessionId;
+    const generation = this.generation;
+    this.failures += 1;
+    this.queued = [];
+    this.deferred = [];
+    this.cache = null;
+    this.busyStreak = 0;
+    this.clearTimers();
+    const isKo = this.host.isKo();
+    this.host.reportError(failureMessage(err, lost, kind, isKo));
+    this.host.changed();
+    // After a conflict or an unknown result the shown state may be stale: read the server's.
+    if ((kind === "conflict" || kind === "unknown") && sessionId) {
+      void api
+        .getSession(sessionId)
+        .then((fresh) => {
+          if (generation !== this.generation || fresh.sessionId !== this.sessionId) return;
+          this.base = fresh;
+          this.host.applyServerState(fresh);
+          this.host.changed();
+        })
+        .catch(() => {
+          // The banner already says the clicks were not saved; the next edit re-checks the revision.
+        });
+    }
+  }
+
+  /** Sends everything queued and waits for the answers. False when any of it failed. */
+  private async sendQueued(): Promise<boolean> {
+    const failuresBefore = this.failures;
+    const generation = this.generation;
+    this.flushing += 1;
+    try {
+      for (;;) {
+        // The App left this session: its clicks are saved in the background.
+        if (generation !== this.generation) return false;
+        if (this.debounceTimer !== null) {
+          window.clearTimeout(this.debounceTimer);
+          this.debounceTimer = null;
+        }
+        if (this.flight) {
+          await this.flight.promise;
+          // finishBatch ran in the reaction registered before this one.
+          continue;
+        }
+        if (this.queued.length === 0 || this.failures !== failuresBefore) break;
+        const wait = this.retryAt - Date.now();
+        if (wait > 0) {
+          await sleep(wait + 20);
+          continue;
+        }
+        this.pump();
+        if (!this.flight && this.queued.length > 0) {
+          // pump could not send (no revision or no confirmed state): not saved.
+          return false;
+        }
+      }
+    } finally {
+      this.flushing -= 1;
+    }
+    return this.failures === failuresBefore;
+  }
+
+  /** flushPendingTreeOps: waits for clicks on the single path and replays, then sends the queue. */
+  async flush(): Promise<boolean> {
+    const failuresBefore = this.failures;
+    const generation = this.generation;
+    for (;;) {
+      // Leaving the session hands its clicks to the background save.
+      if (generation !== this.generation) return false;
+      if (this.exclusive) {
+        await this.exclusive;
+        continue;
+      }
+      if (this.deferred.length > 0) {
+        await this.nextRender();
+        continue;
+      }
+      if (this.flight || this.queued.length > 0) {
+        if (!(await this.sendQueued())) return false;
+        continue;
+      }
+      break;
+    }
+    return this.failures === failuresBefore;
+  }
+
+  // -- sessions --------------------------------------------------------------------------------
+
+  /** The App now shows `sessionId` (or nothing): earlier clicks are saved in the background. */
+  switchSession(sessionId: string | null): void {
+    if (sessionId === this.sessionId) return;
+    this.detach();
+    this.sessionId = sessionId;
+  }
+
+  reset(): void {
+    this.detach();
+  }
+
+  private detach(): void {
+    const sessionId = this.sessionId;
+    const flight = this.flight;
+    const queued = this.queued;
+    const revision = this.base?.history?.revision;
+    this.generation += 1;
+    this.clearTimers();
+    this.flight = null;
+    this.queued = [];
+    this.deferred = [];
+    this.exclusive = null;
+    this.base = null;
+    this.baseAttributeIndex = null;
+    this.cache = null;
+    this.busyStreak = 0;
+    if (flight) flight.detached = true;
+    if (sessionId && (flight || queued.length > 0)) {
+      void this.saveInBackground(sessionId, flight, queued, revision);
+    }
+    this.host.changed();
+    const waiters = this.renderWaiters;
+    this.renderWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  /** Saves the clicks of a session the App has left. The answers are not shown. */
+  private async saveInBackground(
+    sessionId: string,
+    flight: Flight | null,
+    queued: TreeBatchOp[],
+    baseRevision: number | undefined,
+  ): Promise<void> {
+    let revision = baseRevision;
+    let ops = [...queued];
+    if (flight) {
+      const outcome = await flight.promise;
+      if (outcome.kind === "ok") {
+        revision = outcome.next.history?.revision;
+      } else if (outcome.kind === "busy") {
+        ops = [...flight.ops, ...ops];
+      } else {
+        this.reportBackgroundFailure(outcome, flight.ops.length + ops.length);
+        return;
+      }
+    }
+    let busyLeft = MAX_BUSY_RETRIES;
+    while (ops.length > 0) {
+      if (typeof revision !== "number") {
+        this.reportBackgroundFailure({ kind: "unknown", err: new Error("no revision") }, ops.length);
+        return;
+      }
+      const chunk = ops.slice(0, MAX_BATCH_OPS);
+      const outcome = await postBatch(sessionId, revision, chunk);
+      if (outcome.kind === "ok") {
+        ops = ops.slice(MAX_BATCH_OPS);
+        revision = outcome.next.history?.revision;
+      } else if (outcome.kind === "busy" && busyLeft > 0) {
+        busyLeft -= 1;
+        await sleep(outcome.retryAfterSec * 1000);
+      } else {
+        this.reportBackgroundFailure(outcome, ops.length);
+        return;
+      }
+    }
+  }
+
+  private reportBackgroundFailure(outcome: Exclude<BatchOutcome, { kind: "ok" }>, lost: number): void {
+    // A session that no longer exists has nothing left to save.
+    if (outcome.kind === "gone") return;
+    const isKo = this.host.isKo();
+    const detail = formatApiError(outcome.err, isKo);
+    this.host.reportError(
+      isKo
+        ? `이전 빌드의 트리 변경 ${lost}건을 저장하지 못했습니다: ${detail}`
+        : `Could not save ${lost} tree change(s) of the previous build: ${detail}`,
+    );
+  }
+
+  dispose(): void {
+    this.clearTimers();
+    const waiters = this.renderWaiters;
+    this.renderWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+}
+
+function failureMessage(
+  err: unknown,
+  lost: number,
+  kind: Exclude<BatchOutcome["kind"], "ok">,
+  isKo: boolean,
+): string {
+  const detail = formatApiError(err, isKo);
+  switch (kind) {
+    case "rejected": {
+      const index = err instanceof ApiError ? err.details?.opIndex : undefined;
+      const which =
+        typeof index === "number" ? (isKo ? ` (${index + 1}번째 클릭)` : ` (click ${index + 1})`) : "";
+      return isKo
+        ? `트리 변경 ${lost}건을 적용하지 못해 되돌렸습니다${which}: ${detail}`
+        : `Could not apply ${lost} tree change(s), so they were undone${which}: ${detail}`;
+    }
+    case "conflict":
+      return isKo
+        ? `다른 곳에서 빌드가 바뀌어 트리 변경 ${lost}건을 적용하지 못했습니다. 최신 빌드를 다시 불러옵니다.`
+        : `The build changed elsewhere, so ${lost} tree change(s) were not applied. Reloading the latest build.`;
+    case "busy":
+      return isKo
+        ? `서버가 혼잡해 트리 변경 ${lost}건을 저장하지 못하고 되돌렸습니다. ${detail}`
+        : `The server stayed busy, so ${lost} tree change(s) were not saved and were undone. ${detail}`;
+    case "gone":
+      return isKo
+        ? `빌드 세션을 찾을 수 없어 트리 변경 ${lost}건을 저장하지 못했습니다: ${detail}`
+        : `The build session no longer exists, so ${lost} tree change(s) were not saved: ${detail}`;
+    case "unknown":
+      return isKo
+        ? `트리 변경 ${lost}건의 저장 여부를 확인하지 못해 서버의 최신 빌드를 다시 불러옵니다: ${detail}`
+        : `Could not confirm whether ${lost} tree change(s) were saved; reloading the server's build: ${detail}`;
+  }
+}
+
+export function useTreeEditSync(params: TreeEditSyncParams): TreeEditSync {
+  const { state, layout } = params;
+  const paramsRef = useRef(params);
+  paramsRef.current = params;
+  const [version, setVersion] = useState(0);
+  const graph = useMemo(() => (layout ? buildTreeGraph(layout) : null), [layout]);
+  const slots = state?.slots;
+  const items = useMemo(() => readTreeItemEffects(slots), [slots]);
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  const controllerRef = useRef<TreeSyncController | null>(null);
+  if (controllerRef.current === null) {
+    controllerRef.current = new TreeSyncController({
+      graph: () => graphRef.current,
+      items: () => itemsRef.current,
+      isKo: () => paramsRef.current.isKo,
+      applyServerState: (next) => paramsRef.current.onServerState(next),
+      reportError: (msg) => paramsRef.current.onError(msg),
+      singleToggle: (node, currentlyAllocated, opts) =>
+        paramsRef.current.onSingleToggle(node, currentlyAllocated, opts),
+      changed: () => setVersion((v) => v + 1),
+    });
+  }
+  const controller = controllerRef.current;
+  const sessionId = state?.sessionId ?? null;
+  // Before observe(): a new session must not take the old one's confirmed state.
+  useLayoutEffect(() => {
+    controller.switchSession(sessionId);
+    controller.observe(paramsRef.current.state);
+  }, [controller, sessionId]);
+  controller.observe(state);
+
+  useEffect(() => {
+    controller.afterRender();
+  });
+  useEffect(() => () => controller.dispose(), [controller]);
+
+  // `version` changes whenever the queue or the flight does.
+  const effectiveState = useMemo(
+    () => controller.effectiveState(state),
+    [controller, state, graph, items, version],
+  );
+  const { pendingCount, syncing, retryInSec } = controller.status(Date.now());
+  const syncStatus = useMemo<TreeSyncStatus>(
+    () => ({ pendingCount, syncing, retryInSec }),
+    [pendingCount, syncing, retryInSec],
+  );
+
+  const handleTreeNodeToggle = useCallback(
+    (node: TreeLayoutNode, currentlyAllocated: boolean, opts?: TreeToggleOptions) => {
+      const current = paramsRef.current.state;
+      if (!current) return;
+      controller.toggle({ node, currentlyAllocated, opts, sessionId: current.sessionId });
+    },
+    [controller],
+  );
+  const flushPendingTreeOps = useCallback(() => controller.flush(), [controller]);
+  const resetTreeSync = useCallback(() => controller.reset(), [controller]);
+
+  return { effectiveState, syncStatus, handleTreeNodeToggle, flushPendingTreeOps, resetTreeSync };
+}

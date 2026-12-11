@@ -42,6 +42,7 @@ import { usePoeKeywords } from "./components/PoeKeywords";
 import { SinAdvisorWidget } from "./components/SinAdvisorWidget";
 import { SkillsTab } from "./components/SkillsTab";
 import { TreeCompareStudio } from "./components/TreeCompareStudio";
+import { useTreeEditSync } from "./treeEditSync";
 import { useGameI18n } from "./gameI18n";
 import { LangToggle, useI18n } from "./i18n";
 import {
@@ -208,6 +209,12 @@ const MainApp: React.FC = () => {
   // 비동기 씬/전투 설정 응답이 홈 복귀·세션/스펙 전환 이후 화면을 덮어쓰지 않도록 추적
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = state?.sessionId ?? null;
+  const latestStateRef = useRef<BuildState | null>(null);
+  latestStateRef.current = state;
+  const applyServerState = (next: BuildState) => {
+    latestStateRef.current = next;
+    setState(next);
+  };
   const configReqSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const shareCopyTimerRef = useRef<number | null>(null);
@@ -380,11 +387,57 @@ const MainApp: React.FC = () => {
     };
   };
 
+  const handleSingleToggleNode = async (
+    node: TreeLayoutNode,
+    currentlyAllocated: boolean,
+    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: 0 | 1 | 2 },
+  ) => {
+    const cur = latestStateRef.current;
+    if (!cur) return;
+    const targetSid = cur.sessionId;
+    configReqSeqRef.current += 1;
+    setBusy(true);
+    setBannerError(null);
+    try {
+      const next = currentlyAllocated
+        ? await api.deallocateNode(targetSid, node.id)
+        : await api.allocateNode(targetSid, node.id, opts);
+      if (activeSessionIdRef.current === targetSid) {
+        applyServerState(next);
+      }
+    } catch (err) {
+      if (activeSessionIdRef.current === targetSid) {
+        setBannerError(formatApiError(err, isKo));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // 패시브 트리 0ms 낙관적 예측 + 450ms 디바운스 배치 동기화 훅
+  const {
+    effectiveState,
+    syncStatus: treeSyncStatus,
+    handleTreeNodeToggle,
+    flushPendingTreeOps,
+    resetTreeSync,
+  } = useTreeEditSync({
+    state,
+    layout: treeLayout,
+    isKo,
+    onServerState: applyServerState,
+    onError: setBannerError,
+    onSingleToggle: handleSingleToggleNode,
+  });
+
   const handleStartRecommend = async (
     opts: RecommendRequestOptions = {},
     targetSession?: BuildState,
   ) => {
-    const s = targetSession ?? state;
+    if (!targetSession) {
+      if (!(await flushPendingTreeOps())) return;
+    }
+    const s = targetSession ?? latestStateRef.current;
     if (!s) return;
     setBannerError(null);
     setRecError(null);
@@ -429,8 +482,9 @@ const MainApp: React.FC = () => {
     knownCode?: string,
     replaceSessionId?: string,
   ) => {
+    resetTreeSync();
     configReqSeqRef.current += 1;
-    setState(next);
+    applyServerState(next);
     setImportModalMode(null);
     setRecJob(null);
     setRecError(null);
@@ -665,18 +719,28 @@ const MainApp: React.FC = () => {
   };
 
   const handleUndo = async () => {
-    if (!state || busy || historyInFlightRef.current || !state.history?.canUndo) return;
+    if (
+      !state ||
+      busy ||
+      historyInFlightRef.current ||
+      (!state.history?.canUndo && treeSyncStatus.pendingCount === 0)
+    ) {
+      return;
+    }
     const targetSid = state.sessionId;
-    const expectedRev = state.history.revision;
-    const actionLabel = formatHistoryAction(state.history.undoAction, isKo);
     historyInFlightRef.current = true;
     configReqSeqRef.current += 1;
     setBusy(true);
     setBannerError(null);
     try {
+      if (!(await flushPendingTreeOps())) return;
+      const cur = latestStateRef.current;
+      if (!cur || cur.sessionId !== targetSid || !cur.history?.canUndo) return;
+      const expectedRev = cur.history.revision;
+      const actionLabel = formatHistoryAction(cur.history.undoAction, isKo);
       const next = await api.undoSession(targetSid, expectedRev);
       if (activeSessionIdRef.current !== targetSid) return;
-      setState(next);
+      applyServerState(next);
       showToast(
         actionLabel
           ? t(`실행 취소: ${actionLabel}`, `Undone: ${actionLabel}`)
@@ -699,16 +763,19 @@ const MainApp: React.FC = () => {
   const handleRedo = async () => {
     if (!state || busy || historyInFlightRef.current || !state.history?.canRedo) return;
     const targetSid = state.sessionId;
-    const expectedRev = state.history.revision;
-    const actionLabel = formatHistoryAction(state.history.redoAction, isKo);
     historyInFlightRef.current = true;
     configReqSeqRef.current += 1;
     setBusy(true);
     setBannerError(null);
     try {
+      if (!(await flushPendingTreeOps())) return;
+      const cur = latestStateRef.current;
+      if (!cur || cur.sessionId !== targetSid || !cur.history?.canRedo) return;
+      const expectedRev = cur.history.revision;
+      const actionLabel = formatHistoryAction(cur.history.redoAction, isKo);
       const next = await api.redoSession(targetSid, expectedRev);
       if (activeSessionIdRef.current !== targetSid) return;
-      setState(next);
+      applyServerState(next);
       showToast(
         actionLabel
           ? t(`다시 실행: ${actionLabel}`, `Redone: ${actionLabel}`)
@@ -742,7 +809,7 @@ const MainApp: React.FC = () => {
       const isZ = key === "z" || e.code === "KeyZ";
       const isY = key === "y" || e.code === "KeyY";
       if (isZ && !e.shiftKey) {
-        if (!state.history?.canUndo) return;
+        if (!state.history?.canUndo && treeSyncStatus.pendingCount === 0) return;
         e.preventDefault();
         void undoRef.current();
       } else if ((isY && !e.shiftKey) || (isZ && e.shiftKey)) {
@@ -753,7 +820,7 @@ const MainApp: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state, importModalMode, exportModal, editingName, feedbackModalKind]);
+  }, [state, treeSyncStatus.pendingCount, importModalMode, exportModal, editingName, feedbackModalKind]);
 
   const handleCopyShareLink = async () => {
     if (!state || busy) return;
@@ -763,6 +830,9 @@ const MainApp: React.FC = () => {
     setBusy(true);
     setBannerError(null);
     try {
+      if (!(await flushPendingTreeOps())) return;
+      const cur = latestStateRef.current;
+      if (!cur || cur.sessionId !== targetSid) return;
       const exp = await api.exportSession(targetSid);
       const shareUrl = buildShareUrl(exp.code);
       if (backupSeqRef.current === shareSeq && activeSessionIdRef.current === targetSid) {
@@ -770,11 +840,11 @@ const MainApp: React.FC = () => {
         setRecentBuilds(
           upsertRecentBuild({
             sessionId: targetSid,
-            game: state.game,
-            name: state.summary.name,
-            className: state.summary.className,
-            ascendancy: state.summary.ascendClassName,
-            level: state.summary.level,
+            game: cur.game,
+            name: cur.summary.name,
+            className: cur.summary.className,
+            ascendancy: cur.summary.ascendClassName,
+            level: cur.summary.level,
             code: exp.code,
             tab: activeTab,
             updatedAt: Date.now(),
@@ -808,32 +878,14 @@ const MainApp: React.FC = () => {
 
   const handleExport = async () => {
     if (!state) return;
+    const targetSid = state.sessionId;
     setBusy(true);
     try {
-      setExportModal(await api.exportSession(state.sessionId));
+      if (!(await flushPendingTreeOps())) return;
+      if (activeSessionIdRef.current !== targetSid) return;
+      setExportModal(await api.exportSession(targetSid));
       setCopiedExport(false);
       setCopiedExportLink(false);
-    } catch (err) {
-      setBannerError(formatApiError(err, isKo));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleToggleNode = async (
-    node: TreeLayoutNode,
-    currentlyAllocated: boolean,
-    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: 0 | 1 | 2 },
-  ) => {
-    if (!state) return;
-    configReqSeqRef.current += 1;
-    setBusy(true);
-    setBannerError(null);
-    try {
-      const next = currentlyAllocated
-        ? await api.deallocateNode(state.sessionId, node.id)
-        : await api.allocateNode(state.sessionId, node.id, opts);
-      setState(next);
     } catch (err) {
       setBannerError(formatApiError(err, isKo));
     } finally {
@@ -858,13 +910,15 @@ const MainApp: React.FC = () => {
     setBusy(true);
     setBannerError(null);
     try {
+      if (!(await flushPendingTreeOps())) return;
+      if (activeSessionIdRef.current !== targetSid) return;
       // 타 전직 노드 원클릭 전환+할당도 서버 단일 트랜잭션(allocateNodeId)으로 처리해 1회 Undo 원자성 보장
       const next = await api.patchCharacter(targetSid, {
         ...patch,
         ...(thenAllocateNodeId !== undefined ? { allocateNodeId: thenAllocateNodeId } : {}),
       });
       if (activeSessionIdRef.current === targetSid) {
-        setState(next);
+        applyServerState(next);
       }
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
@@ -883,12 +937,14 @@ const MainApp: React.FC = () => {
     setBusy(true);
     setBannerError(null);
     try {
+      if (!(await flushPendingTreeOps())) return;
+      if (activeSessionIdRef.current !== targetSid) return;
       const next = await api.selectPreset(targetSid, body);
       if (activeSessionIdRef.current !== targetSid) return;
       setDiffVariant(null);
       setSinOverlay(null);
       setSinHighlight(null);
-      setState(next);
+      applyServerState(next);
       const nextPresets = next.presets;
       const switchedLabel =
         body.loadout
@@ -936,12 +992,16 @@ const MainApp: React.FC = () => {
     setBusy(true);
     if (!silentError) setBannerError(null);
     try {
+      if (!(await flushPendingTreeOps())) return null;
+      if (activeSessionIdRef.current !== targetSid || configReqSeqRef.current !== reqSeq) {
+        return null;
+      }
       const next = await api.updateConfig(targetSid, payload);
       // 세션 전환이나 후속 스펙/설정 요청 이후 늦게 도착한 응답은 폐기
       if (activeSessionIdRef.current !== targetSid || configReqSeqRef.current !== reqSeq) {
         return null;
       }
-      setState(next);
+      applyServerState(next);
       return next;
     } catch (err) {
       if (activeSessionIdRef.current === targetSid && configReqSeqRef.current === reqSeq) {
@@ -972,14 +1032,19 @@ const MainApp: React.FC = () => {
   };
 
   const selectWorkspaceTab = (tab: TabId) => {
+    if (tab !== "tree") {
+      void flushPendingTreeOps();
+    }
     setActiveTab(tab);
     closeMobileSheets();
   };
 
   const handleGoHome = () => {
+    resetTreeSync();
     sseRef.current?.close();
     configReqSeqRef.current += 1;
     syncBrowserUrlForSession(null);
+    latestStateRef.current = null;
     setState(null);
     setRecJob(null);
     setRecError(null);
@@ -1060,13 +1125,15 @@ const MainApp: React.FC = () => {
   const handleApplySinRecommendation = async (payload: SinApplyPayload) => {
     if (!state) return;
     if (payload.type === "open_tab") {
-      setActiveTab(payload.tab);
+      selectWorkspaceTab(payload.tab);
       return;
     }
     const targetSid = state.sessionId;
     setBusy(true);
     setBannerError(null);
     try {
+      if (!(await flushPendingTreeOps())) return;
+      if (activeSessionIdRef.current !== targetSid) return;
       let next: BuildState;
       switch (payload.type) {
         case "allocate_node":
@@ -1104,7 +1171,7 @@ const MainApp: React.FC = () => {
           break;
       }
       if (activeSessionIdRef.current === targetSid) {
-        setState(next);
+        applyServerState(next);
       }
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
@@ -1316,7 +1383,8 @@ const MainApp: React.FC = () => {
             <span className="topbar-sep topbar-desktop-only" aria-hidden="true" />
 
             {(() => {
-              const canUndo = Boolean(state.history?.canUndo) && !busy;
+              const canUndo =
+                (Boolean(state.history?.canUndo) || treeSyncStatus.pendingCount > 0) && !busy;
               const canRedo = Boolean(state.history?.canRedo) && !busy;
               const undoLabel = formatHistoryAction(state.history?.undoAction, isKo);
               const redoLabel = formatHistoryAction(state.history?.redoAction, isKo);
@@ -2002,7 +2070,7 @@ const MainApp: React.FC = () => {
             <div className={`tab-body ${activeTab === "tree" ? "no-pad" : ""}`}>
               {activeTab === "tree" && (
                 <TreeCompareStudio
-                  state={state}
+                  state={effectiveState ?? state}
                   treeLayout={treeLayout}
                   recJob={recJob}
                   recError={recError}
@@ -2014,6 +2082,7 @@ const MainApp: React.FC = () => {
                   allocMode={allocMode}
                   advisorOpen={advisorOpen}
                   busy={busy}
+                  treeSyncStatus={treeSyncStatus}
                   onChangeAllocMode={handleChangeAllocMode}
                   onChangeAdvisorOpen={setAdvisorOpen}
                   onSelectDiffVariant={setDiffVariant}
@@ -2024,8 +2093,9 @@ const MainApp: React.FC = () => {
                   onClearSinHighlight={() => setSinHighlight(null)}
                   onStartRecommend={(opts) => void handleStartRecommend(opts)}
                   onOpenVariant={(v) => void handleOpenVariant(v)}
-                  onToggleNode={(n, alloc, opts) => void handleToggleNode(n, alloc, opts)}
+                  onToggleNode={(n, alloc, opts) => handleTreeNodeToggle(n, alloc, opts)}
                   onOpenItemSlot={(slotName) => {
+                    void flushPendingTreeOps();
                     setPendingItemSlot(slotName);
                     setActiveTab("items");
                   }}
@@ -2045,24 +2115,47 @@ const MainApp: React.FC = () => {
                   busy={busy}
                   onSelectPreset={(body) => void handleSelectPreset(body)}
                   onUpdateSkills={(groups, mainGroup) => {
+                    const targetSid = state.sessionId;
                     configReqSeqRef.current += 1;
                     setBusy(true);
                     setBannerError(null);
-                    void api
-                      .updateSkills(state.sessionId, { groups, mainSocketGroup: mainGroup })
-                      .then(setState)
-                      .catch((e) => setBannerError(formatApiError(e, isKo)))
-                      .finally(() => setBusy(false));
+                    void (async () => {
+                      try {
+                        if (!(await flushPendingTreeOps())) return;
+                        if (activeSessionIdRef.current !== targetSid) return;
+                        const next = await api.updateSkills(targetSid, {
+                          groups,
+                          mainSocketGroup: mainGroup,
+                        });
+                        if (activeSessionIdRef.current === targetSid) applyServerState(next);
+                      } catch (e) {
+                        if (activeSessionIdRef.current === targetSid) {
+                          setBannerError(formatApiError(e, isKo));
+                        }
+                      } finally {
+                        setBusy(false);
+                      }
+                    })();
                   }}
                   onPatchGem={(body) => {
+                    const targetSid = state.sessionId;
                     configReqSeqRef.current += 1;
                     setBusy(true);
                     setBannerError(null);
-                    void api
-                      .patchSkillGem(state.sessionId, body)
-                      .then(setState)
-                      .catch((e) => setBannerError(formatApiError(e, isKo)))
-                      .finally(() => setBusy(false));
+                    void (async () => {
+                      try {
+                        if (!(await flushPendingTreeOps())) return;
+                        if (activeSessionIdRef.current !== targetSid) return;
+                        const next = await api.patchSkillGem(targetSid, body);
+                        if (activeSessionIdRef.current === targetSid) applyServerState(next);
+                      } catch (e) {
+                        if (activeSessionIdRef.current === targetSid) {
+                          setBannerError(formatApiError(e, isKo));
+                        }
+                      } finally {
+                        setBusy(false);
+                      }
+                    })();
                   }}
                 />
               )}
@@ -2079,7 +2172,7 @@ const MainApp: React.FC = () => {
                   }}
                   onRefreshState={(next) => {
                     configReqSeqRef.current += 1;
-                    setState(next);
+                    applyServerState(next);
                   }}
                   onChangeWeaponSet={(ws) => void handleChangeCharacter({ activeWeaponSet: ws })}
                   onSelectPreset={(body) => void handleSelectPreset(body)}
@@ -2173,7 +2266,8 @@ const MainApp: React.FC = () => {
 
       {/* 모바일 탑바 더보기(⋯) 유틸리티 바텀 시트 */}
       {state && mobileMenuOpen && (() => {
-        const canUndo = Boolean(state.history?.canUndo) && !busy;
+        const canUndo =
+          (Boolean(state.history?.canUndo) || treeSyncStatus.pendingCount > 0) && !busy;
         const canRedo = Boolean(state.history?.canRedo) && !busy;
         const undoLabel = formatHistoryAction(state.history?.undoAction, isKo);
         const redoLabel = formatHistoryAction(state.history?.redoAction, isKo);
@@ -2351,6 +2445,7 @@ const MainApp: React.FC = () => {
           advisorOpen={advisorOpen && activeTab === "tree"}
           busy={busy}
           onApplyRecommendation={handleApplySinRecommendation}
+          onBeforeAsk={flushPendingTreeOps}
           onFocusTreeNodes={handleFocusSinTreeNodes}
           onUpdateSinOverlay={setSinOverlay}
         />

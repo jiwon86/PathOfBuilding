@@ -458,7 +458,7 @@ class Engine:
                 )
         if not message.get("ok"):
             error = message.get("error") or {}
-            raise EngineCommandError(
+            rejected = EngineCommandError(
                 str(error.get("code", "internal")),
                 str(
                     error.get(
@@ -468,6 +468,14 @@ class Engine:
                 error.get("details"),
                 error.get("traceback"),
             )
+            if (
+                command == "tree.batch"
+                and rejected.code == "tree_batch_rollback_failed"
+            ):
+                self._terminate()
+                self._batches.close()
+                raise EngineCrashedError(rejected.message) from rejected
+            raise rejected
         result = message.get("result")
         return _restore_non_finite(result) if command.startswith("calc.") else result
 
@@ -1053,6 +1061,10 @@ class Engine:
         two-handed weapon, for example.
         """
         return self.call("tree.deallocate", nodeId=node_id)
+
+    def apply_tree_batch(self, ops: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Apply ordered native passive clicks atomically and return their net changes."""
+        return self.call("tree.batch", ops=[dict(op) for op in ops])
 
     def prepare_node_delta(
         self,

@@ -33,6 +33,7 @@ import type {
   SlotRuneEntry,
   TempTranslateResponse,
   TreeAssetManifest,
+  TreeBatchRequest,
   TreeLayout,
 } from "./types";
 
@@ -350,6 +351,13 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ nodeId }),
+    }),
+
+  batchTreeOps: (sid: string, body: TreeBatchRequest) =>
+    requestJson<BuildState>(`/api/sessions/${encodeURIComponent(sid)}/tree/batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     }),
 
   treeNodeDelta: (

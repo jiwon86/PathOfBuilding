@@ -224,6 +224,74 @@ def _error_response(message: str, status_code: int = 400) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status_code)
 
 
+def _tree_batch_body(body: Any) -> tuple[int, list[dict[str, Any]]]:
+    if not isinstance(body, dict) or set(body) - {"ops", "expectedRevision"}:
+        raise EngineCommandError(
+            "invalid_argument", "트리 배치 요청 형식이 올바르지 않습니다", {}
+        )
+    revision, ops = body.get("expectedRevision"), body.get("ops")
+    if type(revision) is not int or revision < 0:
+        raise EngineCommandError(
+            "invalid_argument", "expectedRevision은 0 이상의 정수여야 합니다", {}
+        )
+    if not isinstance(ops, list) or not 1 <= len(ops) <= 120:
+        raise EngineCommandError(
+            "invalid_argument", "ops는 1~120개의 편집을 담은 배열이어야 합니다", {}
+        )
+    attributes = {"str", "dex", "int", "strength", "dexterity", "intelligence"}
+    for index, op in enumerate(ops):
+        details: dict[str, Any] = {"opIndex": index}
+        if not isinstance(op, dict):
+            raise EngineCommandError(
+                "invalid_argument", "각 편집은 JSON 객체여야 합니다", details
+            )
+        action, node_id = op.get("action"), op.get("nodeId")
+        if isinstance(action, str):
+            details["action"] = action
+        if type(node_id) is int:
+            details["nodeId"] = node_id
+        if (
+            action not in ("allocate", "deallocate")
+            or type(node_id) is not int
+            or node_id < 0
+        ):
+            raise EngineCommandError(
+                "invalid_argument", "action 또는 nodeId가 올바르지 않습니다", details
+            )
+        allowed = {"action", "nodeId"}
+        if action == "allocate":
+            allowed.update(
+                ("attribute", "attributeIndex", "weaponSet", "masteryEffect")
+            )
+        if set(op) - allowed:
+            raise EngineCommandError(
+                "invalid_argument", "이 편집에 사용할 수 없는 필드가 있습니다", details
+            )
+        if "attribute" in op and (
+            not isinstance(op["attribute"], str)
+            or op["attribute"].lower() not in attributes
+        ):
+            raise EngineCommandError(
+                "invalid_argument", "attribute가 올바르지 않습니다", details
+            )
+        for field, minimum, maximum in (
+            ("attributeIndex", 1, 3),
+            ("weaponSet", 0, 2),
+            ("masteryEffect", 0, None),
+        ):
+            if field in op:
+                value = op[field]
+                if (
+                    type(value) is not int
+                    or value < minimum
+                    or (maximum is not None and value > maximum)
+                ):
+                    raise EngineCommandError(
+                        "invalid_argument", f"{field}가 올바르지 않습니다", details
+                    )
+    return revision, ops
+
+
 def _is_worker_capacity_error(exc: Exception) -> bool:
     """PoB 워커 슬롯이 모두 사용 중이라 새 엔진을 열지 못한 경우를 판별한다."""
     return isinstance(exc, EngineStartupError) and "worker slots are in use" in str(exc)
@@ -1008,6 +1076,41 @@ def create_app(
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
+    async def tree_batch_ep(request: Request) -> JSONResponse:
+        try:
+            revision, ops = _tree_batch_body(await read_json_body(request))
+        except JsonBodyError as exc:
+            if exc.status_code != 400:
+                raise
+            return _engine_error_response(
+                EngineCommandError("invalid_argument", str(exc.detail), {})
+            )
+        except EngineCommandError as exc:
+            return _engine_error_response(exc)
+        try:
+            session = await asyncio.to_thread(
+                sessions.get, request.path_params["sid"], touch=False
+            )
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+
+        def apply(engine: Engine) -> None:
+            engine.apply_tree_batch(ops)
+
+        try:
+            state = await asyncio.to_thread(
+                sessions.edit, session, "tree.batch", apply, revision
+            )
+        except EngineCommandError as exc:
+            if exc.code in {"internal", "engine_error"}:
+                return _error_response("PoB가 트리 편집을 계산하지 못했습니다", 500)
+            return _engine_error_response(exc)
+        except EngineError as exc:
+            if _is_worker_capacity_error(exc):
+                return _server_busy_response()
+            return _error_response("PoB 엔진에서 트리 편집을 완료하지 못했습니다", 500)
+        return JSONResponse(state)
+
     async def deallocate_node_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
@@ -1691,6 +1794,7 @@ def create_app(
         Route("/api/sessions/{sid}/character", patch_character_ep, methods=["PATCH"]),
         Route("/api/sessions/{sid}/preset", patch_preset_ep, methods=["PATCH"]),
         Route("/api/sessions/{sid}/tree/node-delta", node_delta_ep, methods=["GET"]),
+        Route("/api/sessions/{sid}/tree/batch", tree_batch_ep, methods=["POST"]),
         Route(
             "/api/sessions/{sid}/tree/allocate", allocate_node_ep, methods=["POST"]
         ),

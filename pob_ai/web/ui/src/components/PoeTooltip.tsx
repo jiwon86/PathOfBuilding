@@ -177,6 +177,8 @@ interface PassiveTooltipProps {
   deltaLoading?: boolean;
   /** 변화량 대신 보여 줄 안내 (예: 계산 슬롯 포화로 미리보기 대기 중) */
   deltaNotice?: string | null;
+  /** 호버 수치 계산이 꺼져 있거나 로컬 편집 대기 중일 때 하단에 띄우는 짧은 안내 */
+  deltaHint?: string | null;
   style?: React.CSSProperties;
   onMouseEnter?: React.MouseEventHandler<HTMLDivElement>;
   onMouseLeave?: React.MouseEventHandler<HTMLDivElement>;
@@ -192,6 +194,7 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
       nodeDelta,
       deltaLoading,
       deltaNotice,
+      deltaHint,
       style,
       onMouseEnter,
       onMouseLeave,
@@ -398,6 +401,9 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
           <PoeDivider tone={theme} />
 
           <div className={`poe-tt-status status-${statusKind}`}>{statusText}</div>
+          {deltaHint && !deltaLoading && !nodeDelta && !deltaNotice && (
+            <div className="poe-tt-delta-hint">{deltaHint}</div>
+          )}
 
           {/* KOR 모드 툴팁 액션 바: 원문 보기 / 미번역 시 임시 번역 */}
           {isKo && (

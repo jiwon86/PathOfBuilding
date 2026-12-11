@@ -10966,3 +10966,53 @@ table.cmp-table th {
   opacity: 0.55;
   cursor: not-allowed;
 }
+
+/* 호버 수치 계산 OFF / 동기화 대기 툴팁 1줄 안내 */
+.poe-tt-delta-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  color: rgba(186, 174, 152, 0.72);
+  text-align: center;
+}
+
+/* 패시브 트리 낙관적 0ms 편집 배치 동기화 상태 배지 */
+.tree-sync-pill {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(13, 16, 22, 0.88);
+  border: 1px solid rgba(200, 165, 103, 0.42);
+  color: #e6cc93;
+  font-size: 11.5px;
+  font-weight: 500;
+  pointer-events: none;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(6px);
+  white-space: nowrap;
+}
+.tree-sync-pill.is-syncing {
+  border-color: rgba(96, 165, 250, 0.5);
+  color: #bfdbfe;
+}
+.tree-sync-pill.is-retry {
+  border-color: rgba(248, 113, 113, 0.55);
+  color: #fecaca;
+}
+.tree-sync-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: treeSyncPulse 1.1s ease-in-out infinite;
+}
+@keyframes treeSyncPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.1); }
+}

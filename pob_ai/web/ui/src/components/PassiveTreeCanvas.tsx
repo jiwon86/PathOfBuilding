@@ -31,6 +31,7 @@ import type {
   TreeLayout,
   TreeLayoutNode,
   TreeSpriteRect,
+  TreeSyncStatus,
   VariantResult,
 } from "../types";
 
@@ -45,7 +46,7 @@ const DRAG_HOVER_COOLDOWN_MS = 180;
 // 연속이면 두 배씩 늘리고 60초에서 멈춘다. 한 번이라도 성공하면 처음부터 다시 센다.
 const DELTA_BUSY_BASE_SEC = 10;
 const DELTA_BUSY_MAX_SEC = 60;
-// 「호버 수치 계산」 토글 저장 키 (기본 ON, "off"일 때만 끔)
+// 「호버 수치 계산」 토글 저장 키 (기본 OFF, 명시적 "on"일 때만 서버 계산 요청)
 const HOVER_DELTA_STORAGE_KEY = "pob_ai_tree_hover_delta_v1";
 // PoB2 PassiveTreeView.lua: 미할당 The Unseen Path(Oracle)에 마우스를 올리면 그 노드로 열리는 히든 노드를 미리 보여 준다
 const UNSEEN_PATH_NODE_ID = 5571;
@@ -60,10 +61,10 @@ const revealedByUnseenPath = (n: TreeLayoutNode) =>
 
 function loadHoverDeltaEnabled(): boolean {
   try {
-    return window.localStorage.getItem(HOVER_DELTA_STORAGE_KEY) !== "off";
+    return window.localStorage.getItem(HOVER_DELTA_STORAGE_KEY) === "on";
   } catch {
-    // 저장소를 읽을 수 없는 브라우저(프라이빗 모드 등)는 기본값(ON)
-    return true;
+    // 저장소를 읽을 수 없는 브라우저(프라이빗 모드 등)는 기본값(OFF)
+    return false;
   }
 }
 
@@ -110,6 +111,7 @@ interface Props {
   onRedo?: () => void;
   presets?: BuildPresetsState;
   onSelectPreset?: (body: SelectPresetRequest) => void;
+  treeSyncStatus?: TreeSyncStatus;
   busy?: boolean;
 }
 
@@ -509,6 +511,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   onRedo,
   presets,
   onSelectPreset,
+  treeSyncStatus,
   busy = false,
 }) => {
   const { isKo, t } = useI18n();
@@ -528,8 +531,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const [hoveredDelta, setHoveredDelta] = useState<NodeDeltaResponse | null>(null);
   const [deltaLoading, setDeltaLoading] = useState(false);
   const deltaCacheRef = useRef<Map<string, NodeDeltaResponse>>(new Map());
-  // 「호버 수치 계산」 토글(브라우저에 저장, 기본 ON): 끄면 툴팁만 띄우고 node-delta를 묻지 않는다
+  // 「호버 수치 계산」 토글(브라우저에 저장, 기본 OFF): 명시적 ON일 때만 node-delta를 묻는다
   const [hoverDeltaEnabled, setHoverDeltaEnabled] = useState(loadHoverDeltaEnabled);
+  const treeSyncPending = Boolean(
+    treeSyncStatus && (treeSyncStatus.pendingCount > 0 || treeSyncStatus.syncing),
+  );
   // 계산 슬롯 포화(503 server_busy)로 미리보기를 쉬는 종료 시각(ms), 연속 거절 횟수, 툴팁 안내 표시 여부
   const [deltaPausedUntil, setDeltaPausedUntil] = useState(0);
   const deltaBusyStreakRef = useRef(0);
@@ -874,6 +880,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     setDeltaBusyNotice(false);
     if (
       !hoverDeltaEnabled ||
+      treeSyncPending ||
       !node ||
       !sessionId ||
       !layout ||
@@ -978,6 +985,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     selectedAscendancy,
     secondaryAscendancy,
     hoverDeltaEnabled,
+    treeSyncPending,
     deltaPaused,
   ]);
 
@@ -2621,6 +2629,31 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         "Server busy: stat preview paused (a click still applies once a calculation slot frees up)",
       )
     : null;
+  const hoverNodeForHint = hovered?.node;
+  const canPreviewHoveredNode = Boolean(
+    hoverNodeForHint &&
+      hoverNodeForHint.type !== "ClassStart" &&
+      hoverNodeForHint.type !== "AscendClassStart" &&
+      hoverNodeForHint.type !== "OnlyImage" &&
+      !(
+        hoverNodeForHint.ascendancy &&
+        hoverNodeForHint.ascendancy !== selectedAscendancy &&
+        hoverNodeForHint.ascendancy !== secondaryAscendancy
+      ),
+  );
+  const deltaHint = !canPreviewHoveredNode
+    ? null
+    : !hoverDeltaEnabled
+      ? t(
+          "수치 변화 계산: 하단 [호버 수치 계산] 켜기",
+          "Stat impact preview: enable [Hover calc] below",
+        )
+      : treeSyncPending
+        ? t(
+            "트리 변경 동기화 후 수치 미리보기 표시",
+            "Stat preview resumes after tree sync",
+          )
+        : null;
   // 실제 툴팁 크기를 페인트 전에 측정하여 노드 옆(오른쪽 우선 -> 왼쪽 반전 -> 상하)에 겹침 없이 정렬
   useLayoutEffect(() => {
     if (!hovered || mobilePinned || hasAttrPicker) {
@@ -3037,7 +3070,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           </div>
 
           {onUndo && onRedo && (() => {
-            const canUndo = Boolean(history?.canUndo) && !busy;
+            const canUndo =
+              (Boolean(history?.canUndo) || (treeSyncStatus?.pendingCount ?? 0) > 0) && !busy;
             const canRedo = Boolean(history?.canRedo) && !busy;
             const undoLabel = formatHistoryAction(history?.undoAction, isKo);
             const redoLabel = formatHistoryAction(history?.redoAction, isKo);
@@ -3209,6 +3243,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               nodeDelta={hoveredDelta}
               deltaLoading={deltaLoading}
               deltaNotice={deltaNotice}
+              deltaHint={deltaHint}
               onMouseEnter={() => {
                 tooltipHoverRef.current = true;
                 clearHideTimer();
@@ -3492,6 +3527,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                     nodeDelta={hoveredDelta}
                     deltaLoading={deltaLoading}
                     deltaNotice={deltaNotice}
+                    deltaHint={deltaHint}
                     statusKind={
                       addedSet.has(pinNode.id)
                         ? "added"
@@ -3586,6 +3622,31 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           );
         })()}
 
+        {treeSyncStatus &&
+          (treeSyncStatus.pendingCount > 0 ||
+            treeSyncStatus.syncing ||
+            treeSyncStatus.retryInSec > 0) && (
+            <div
+              className={`tree-sync-pill ${treeSyncStatus.retryInSec > 0 ? "is-retry" : treeSyncStatus.syncing ? "is-syncing" : ""}`}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="tree-sync-dot" aria-hidden="true" />
+              <span>
+                {treeSyncStatus.retryInSec > 0
+                  ? t(
+                      `서버 혼잡 · ${treeSyncStatus.retryInSec}초 뒤 자동 동기화 (${treeSyncStatus.pendingCount}건)`,
+                      `Server busy · retrying in ${treeSyncStatus.retryInSec}s (${treeSyncStatus.pendingCount})`,
+                    )
+                  : treeSyncStatus.syncing
+                    ? t("PoB 수치 동기화 중...", "Syncing PoB stats...")
+                    : t(
+                        `즉시 반영 ${treeSyncStatus.pendingCount}건 · 잠시 후 PoB 계산`,
+                        `${treeSyncStatus.pendingCount} pending · syncing shortly`,
+                      )}
+              </span>
+            </div>
+          )}
         {modeNotice && <div className="tree-mode-notice">{modeNotice}</div>}
       </div>
     </div>

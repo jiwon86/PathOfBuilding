@@ -14,6 +14,7 @@ import type {
   SinTreeOverlay,
   TreeLayout,
   TreeLayoutNode,
+  TreeSyncStatus,
   VariantResult,
 } from "../types";
 import { PassiveTreeCanvas } from "./PassiveTreeCanvas";
@@ -59,6 +60,7 @@ interface Props {
   onUndo?: () => void;
   onRedo?: () => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
+  treeSyncStatus?: TreeSyncStatus;
 }
 
 export const TreeCompareStudio: React.FC<Props> = ({
@@ -88,6 +90,7 @@ export const TreeCompareStudio: React.FC<Props> = ({
   onUndo,
   onRedo,
   onSelectPreset,
+  treeSyncStatus,
 }) => {
   const { t } = useI18n();
   const [advisorWide, setAdvisorWide] = useState(false);
@@ -158,6 +161,7 @@ export const TreeCompareStudio: React.FC<Props> = ({
           onRedo={onRedo}
           presets={state.presets}
           onSelectPreset={onSelectPreset}
+          treeSyncStatus={treeSyncStatus}
         />
 
         {/* 추천 결과 또는 씬 추천 오버레이가 있을 때 우측 상단 플로팅 겹쳐보기 컨트롤 + 색상 범례 */}
