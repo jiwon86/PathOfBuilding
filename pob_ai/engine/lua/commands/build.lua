@@ -114,32 +114,69 @@ local function withoutLoadoutPick(fn)
 	end
 end
 
+-- 구버전(아카이브) 트리 스펙의 제목과 일치하는 단일/동명 세트 ID를 찾는다.
+local function findSetByTitle(orderList, sets, title)
+	if #orderList == 1 then
+		return orderList[1]
+	end
+	for _, id in ipairs(orderList) do
+		if (sets[id].title or "Default") == title then
+			return id
+		end
+	end
+	return nil
+end
+
 --- The loadouts Build:SyncLoadouts puts in the dropdown, between its "Loadouts:" heading and the
 --- separator before its own entries (those begin with "^7^7", which no title can match), each with
 --- the sets Build:GetLoadoutByName selects for it.
 local function loadouts()
 	local list = support.array()
+	local matchedSpecs = { }
 	local entries = build.controls.buildLoadouts.list
-	if entries[1] ~= "^7^7Loadouts:" then
-		return list
+	if entries[1] == "^7^7Loadouts:" then
+		for index = 2, #entries do
+			local raw = entries[index]
+			if raw == "^7^7-----" then
+				break
+			end
+			local sets = build:GetLoadoutByName(raw)
+			if not (sets and sets.specId and sets.skillSetId and sets.itemSetId and sets.configSetId) then
+				support.fail("internal", "Path of Building lists the loadout '" .. StripEscapes(raw) .. "' but does not resolve all four of its sets")
+			end
+			matchedSpecs[sets.specId] = true
+			list[#list + 1] = support.object({
+				name = StripEscapes(raw),
+				rawName = raw,
+				specId = sets.specId,
+				skillSetId = sets.skillSetId,
+				itemSetId = sets.itemSetId,
+				configSetId = sets.configSetId,
+			})
+		end
 	end
-	for index = 2, #entries do
-		local raw = entries[index]
-		if raw == "^7^7-----" then
-			break
+	-- 원본 Build:SyncLoadouts는 구버전 트리(예: 1_0 엔진의 0_5 스펙) 제목 앞에 "[0.5] "를 붙여
+	-- 스킬·장비·설정 세트와 이름 매칭이 깨지는 문제가 있어, 원본 제목 기준 일치 로드아웃을 보완한다.
+	local skillsTab, itemsTab, configTab = build.skillsTab, build.itemsTab, build.configTab
+	for specId, spec in ipairs(build.treeTab.specList) do
+		if not matchedSpecs[specId] and spec.treeVersion ~= latestTreeVersion then
+			local raw = spec.title or "Default"
+			if not raw:match("%{([%w,]+)%}") then
+				local skillSetId = findSetByTitle(skillsTab.skillSetOrderList, skillsTab.skillSets, raw)
+				local itemSetId = findSetByTitle(itemsTab.itemSetOrderList, itemsTab.itemSets, raw)
+				local configSetId = findSetByTitle(configTab.configSetOrderList, configTab.configSets, raw)
+				if skillSetId and itemSetId and configSetId then
+					list[#list + 1] = support.object({
+						name = StripEscapes(raw),
+						rawName = raw,
+						specId = specId,
+						skillSetId = skillSetId,
+						itemSetId = itemSetId,
+						configSetId = configSetId,
+					})
+				end
+			end
 		end
-		local sets = build:GetLoadoutByName(raw)
-		if not (sets and sets.specId and sets.skillSetId and sets.itemSetId and sets.configSetId) then
-			support.fail("internal", "Path of Building lists the loadout '" .. StripEscapes(raw) .. "' but does not resolve all four of its sets")
-		end
-		list[#list + 1] = support.object({
-			name = StripEscapes(raw),
-			rawName = raw,
-			specId = sets.specId,
-			skillSetId = sets.skillSetId,
-			itemSetId = sets.itemSetId,
-			configSetId = sets.configSetId,
-		})
 	end
 	return list
 end
