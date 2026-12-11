@@ -12,6 +12,7 @@ from starlette.testclient import TestClient
 from pob_ai.engine import default_poe2_repo_root
 from pob_ai.web import create_app
 from pob_ai.web.item_assets import ItemAssets
+from pob_ai.web.sessions import WebSessionManager
 
 _REQUIRES_POE2 = pytest.mark.skipif(
     not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
@@ -49,6 +50,116 @@ def client(tmp_path: Path) -> Iterator[TestClient]:
         create_app(item_assets=ItemAssets(tmp_path, fetch_bytes=fetch))
     ) as api:
         yield api
+
+
+@pytest.mark.parametrize("game", ["poe1", pytest.param("poe2", marks=_REQUIRES_POE2)])
+def test_pasted_item_comparison_matches_equipping_and_preserves_the_build(
+    client: TestClient, game: str
+) -> None:
+    session = client.post("/api/sessions/new", json={"game": game, "level": 62})
+    route = f"/api/sessions/{session.json()['sessionId']}"
+    compare = route + "/items/compare"
+    original = client.post(
+        route + "/items/equip",
+        json={
+            "slot": "Ring 1",
+            "raw": "Rarity: RARE\nOld Band\nIron Ring\n+10 to maximum Life",
+        },
+    ).json()
+    xml = client.get(route + "/export").json()["xml"]
+    raw = (
+        "Item Class: Rings\r\nRarity: Rare\r\nNew Band\r\nIron Ring\r\n--------\r\n"
+        "Item Level: 80\r\n--------\r\n+50 to maximum Life\r\n+30% to Fire Resistance\r\n"
+    )
+    response = client.post(compare, json={"itemText": raw})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["slot"] == "Ring 1" and result["candidateSlots"] == [
+        "Ring 1",
+        "Ring 2",
+    ]
+    assert result["item"] == {
+        "name": "New Band",
+        "base": "Iron Ring",
+        "rarity": "RARE",
+        "rawText": raw,
+        "mods": ["+50 to maximum Life", "+30% to Fire Resistance"],
+    }
+    assert result["currentItem"] == {
+        "name": "Old Band",
+        "base": "Iron Ring",
+        "rarity": "RARE",
+    }
+    assert result["displaced"] == [] and result["delta"]["fireRes"] == 30
+    second = client.post(compare, json={"itemText": raw, "slot": "Ring 2"}).json()
+    assert second["slot"] == "Ring 2" and second["currentItem"] is None
+    assert second["delta"]["life"] > result["delta"]["life"] > 0
+    for invalid in (
+        {},
+        {"itemText": 5},
+        {"itemText": " "},
+        {"itemText": "not an item"},
+        {"itemText": raw, "slot": None},
+        {"itemText": raw, "slot": "Gloves"},
+    ):
+        assert client.post(compare, json=invalid).status_code == 400
+    unsupported = client.post(
+        compare, json={"itemText": raw + "Grants the power of friendship\r\n"}
+    )
+    assert unsupported.status_code == 400
+    assert unsupported.json()["code"] == "unsupported_modifier"
+    unchanged = client.get(route).json()
+    assert (
+        unchanged["slots"] == original["slots"]
+        and unchanged["history"] == original["history"]
+    )
+    assert client.get(route + "/export").json()["xml"] == xml
+
+    equipped = client.post(
+        route + "/items/equip",
+        json={"slot": result["slot"], "raw": result["item"]["rawText"]},
+    ).json()
+    for key, stat in (
+        ("dps", "CombinedDPS"),
+        ("ehp", "TotalEHP"),
+        ("life", "Life"),
+        ("es", "EnergyShield"),
+        ("fireRes", "FireResist"),
+        ("coldRes", "ColdResist"),
+        ("lightningRes", "LightningResist"),
+        ("chaosRes", "ChaosResist"),
+    ):
+        before, after = original["stats"][stat], equipped["stats"][stat]
+        assert result["before"][key] == pytest.approx(before)
+        assert result["after"][key] == pytest.approx(after)
+        assert result["delta"][key] == pytest.approx(after - before)
+        if key in ("dps", "ehp"):
+            assert result["delta"][key + "Pct"] == pytest.approx(
+                100 * (after - before) / before
+            )
+
+
+def test_comparison_reports_displacement_without_touching_the_native_revision() -> None:
+    sessions = WebSessionManager()
+    try:
+        session = sessions.create_new(
+            game="poe1",
+            class_name="Witch",
+            ascendancy="None",
+            level=65,
+            main_skill={"gems": [{"name": "Clarity", "level": 1}]},
+        )
+        with sessions.use_engine(session) as engine:
+            engine.equip("Weapon 2", craft={"base": "Yew Spirit Shield"})
+            before = engine.save_xml(), engine.revision, session.history
+        result = sessions.compare_item(session, "Rarity: NORMAL\nFishing Rod")
+        assert result["displaced"] == ["Weapon 2"]
+        assert result["before"]["dps"] == 0 and result["delta"]["dpsPct"] is None
+        assert session.engine is engine
+        assert (engine.save_xml(), engine.revision, session.history) == before
+        assert engine.get_item("Weapon 2")["item"]["baseName"] == "Yew Spirit Shield"
+    finally:
+        sessions.close()
 
 
 @_REQUIRES_POE2

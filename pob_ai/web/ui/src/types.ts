@@ -241,6 +241,36 @@ export interface SlotEntry {
   item?: ItemSummary;
 }
 
+/** 인게임 Ctrl+C 아이템 텍스트를 장착 전에 비교하는 요청 (`POST /api/sessions/{sid}/items/compare`) */
+export interface ItemCompareRequest {
+  itemText: string;
+  /** 비우면 서버가 아이템에 맞는 슬롯을 고른다 */
+  slot?: string;
+}
+
+export interface ItemCompareStats {
+  dps: number;
+  ehp: number;
+  life: number;
+  es: number;
+  fireRes: number;
+  coldRes: number;
+  lightningRes: number;
+  chaosRes: number;
+}
+
+export interface ItemCompareResponse {
+  slot: string;
+  candidateSlots: string[];
+  item: { name: string; base: string; rarity: string; rawText: string; mods?: string[] };
+  currentItem: { name: string; base: string; rarity: string } | null;
+  before: ItemCompareStats;
+  after: ItemCompareStats;
+  delta: ItemCompareStats & { dpsPct: number | null; ehpPct: number | null };
+  /** 이 아이템을 장착하면 비워지는 다른 슬롯 */
+  displaced: string[];
+}
+
 export interface SessionHistoryInfo {
   canUndo: boolean;
   canRedo: boolean;

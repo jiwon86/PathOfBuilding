@@ -20,6 +20,7 @@ from weakref import WeakValueDictionary
 
 from pob_ai.engine import (
     Engine,
+    EngineCommandError,
     EngineError,
     blocking_warnings,
     default_poe2_repo_root,
@@ -45,6 +46,17 @@ from .session_store import SessionStore
 
 DEFAULT_SESSION_IDLE_TTL = 900.0
 _LOG = logging.getLogger(__name__)
+_SHARE_STATS = ("CombinedDPS", "TotalEHP", "Life", "EnergyShield")
+_ITEM_STATS = {
+    "dps": "CombinedDPS",
+    "ehp": "TotalEHP",
+    "life": "Life",
+    "es": "EnergyShield",
+    "fireRes": "FireResist",
+    "coldRes": "ColdResist",
+    "lightningRes": "LightningResist",
+    "chaosRes": "ChaosResist",
+}
 
 
 def _clean_json(value: Any) -> Any:
@@ -60,6 +72,79 @@ def _clean_json(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_clean_json(v) for v in value]
     return value
+
+
+def _cached_summary(summary: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the share card's numeric outputs alongside the build metadata."""
+    return {
+        **summary,
+        "shareStats": {
+            key: value
+            for key in _SHARE_STATS
+            if isinstance(value := stats.get(key), (int, float))
+            and math.isfinite(value)
+        },
+    }
+
+
+def _read_summary(engine: Engine) -> dict[str, Any]:
+    return _cached_summary(engine.summary(), engine.evaluate(_SHARE_STATS)["stats"])
+
+
+def _item_identity(item: dict[str, Any]) -> dict[str, str]:
+    return {
+        "name": item.get("title") or item["name"],
+        "base": item["baseName"],
+        "rarity": item["rarity"],
+    }
+
+
+def _item_stats(stats: dict[str, Any]) -> dict[str, float]:
+    values = {}
+    for key, native in _ITEM_STATS.items():
+        # PoB omits CombinedDPS when the selected skill has no damage output.
+        value = stats.get(native, 0 if key == "dps" else None)
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise EngineError(f"PoB에서 {native} 수치를 비교할 수 없습니다")
+        values[key] = value
+    return values
+
+
+def _item_delta(
+    before: dict[str, float], after: dict[str, float]
+) -> dict[str, float | None]:
+    delta: dict[str, float | None] = {k: after[k] - v for k, v in before.items()}
+    for key in ("dps", "ehp"):
+        base = before[key]
+        delta[key + "Pct"] = 100 * (after[key] - base) / abs(base) if base else None
+    return delta
+
+
+def _needs_equipped_item(
+    slots: list[dict[str, Any]],
+    slot: str,
+    item: dict[str, Any],
+    current: dict[str, Any] | None,
+) -> bool:
+    # A stat override cannot report emptied dependent slots or rebuild granted skills.
+    return any(
+        row.get("item")
+        and (
+            row.get("parent") == slot
+            or row.get("slotMeta", {}).get("mainHandSlot") == slot
+        )
+        for row in slots
+    ) or any(
+        entry
+        and (
+            entry.get("grantedSkills")
+            or entry.get("changesPassiveTree")
+            or entry.get("grantedNodeIds")
+            or entry.get("anoints")
+            or entry.get("flaskApplicationRules")
+        )
+        for entry in (item, current)
+    )
 
 
 def has_poe2_checkout() -> bool:
@@ -315,7 +400,7 @@ class WebSessionManager:
             return
         if eng.revision != session.saved_engine_revision:
             xml = eng.save_xml()
-            summary = dict(eng.summary())
+            summary = _read_summary(eng)
             session.xml, session.summary_cache = xml, summary
             session.has_uncommitted_snapshot = True
         self._release_engine(session)
@@ -407,7 +492,7 @@ class WebSessionManager:
         try:
             engine.load_xml(xml_text, name)
             saved_xml = engine.save_xml()
-            summary = dict(engine.summary())
+            summary = _read_summary(engine)
             stamp = _initial_tree_stamp(
                 game, str(summary["treeVersion"]), versions_stamp
             )
@@ -454,7 +539,7 @@ class WebSessionManager:
             if groups:
                 engine.set_skills(groups)
             saved_xml = engine.save_xml()
-            summary = dict(engine.summary())
+            summary = _read_summary(engine)
             stamp = _initial_tree_stamp(
                 game, str(summary["treeVersion"]), versions_stamp
             )
@@ -587,6 +672,24 @@ class WebSessionManager:
                     return restored
         raise KeyError(f"세션을 찾을 수 없습니다: {session_id}")
 
+    def share_metadata(self, session_id: str) -> dict[str, Any] | None:
+        """Read the last saved summary without touching session activity or a worker."""
+        if self._store is not None:
+            return self._store.metadata(session_id)
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is None:
+            return None
+        with session.lock:
+            if session.closed:
+                return None
+            return {
+                "sessionId": session_id,
+                "game": session.game,
+                "name": session.name,
+                "summary": session.summary_cache,
+            }
+
     def list_sessions(self) -> list[dict[str, Any]]:
         if self._store is not None:
             metadata = self._store.list_metadata()
@@ -615,7 +718,7 @@ class WebSessionManager:
         for s in items:
             with s.lock:
                 if s.engine is not None:
-                    summary = dict(s.engine.summary())
+                    summary = _read_summary(s.engine)
                     s.summary_cache = summary
                 else:
                     summary = s.summary_cache
@@ -723,14 +826,13 @@ class WebSessionManager:
             session,
             build,
             history,
-            state["summary"],
+            session.summary_cache,
             updated_at,
             session.history.revision,
         )
         session.xml, session.name = build.xml, build.name
         session.saved_tree_stamp = build.stamp
         session.engine_tree_stamp = observed.content
-        session.summary_cache = state["summary"]
         session.updated_at = updated_at
         session.history = history
         session.has_uncommitted_snapshot = False
@@ -975,6 +1077,76 @@ class WebSessionManager:
                     for name in item["runes"]
                 ]
 
+    def compare_item(
+        self, session: WebSession, raw: str, slot: str | None = None
+    ) -> dict[str, Any]:
+        """Measure an item on one build revision without equipping it on the live session."""
+        spec = {"raw": raw}
+        stats = tuple(_ITEM_STATS.values())
+        with self.use_engine(session) as engine:
+            parsed = engine.item_modifiers(spec)
+            item = parsed["item"]
+            if item["unsupportedLines"]:
+                raise EngineCommandError(
+                    "unsupported_modifier",
+                    "PoB가 계산할 수 없는 아이템 옵션이 있습니다",
+                    {"unsupportedLines": item["unsupportedLines"]},
+                )
+            slots = engine.item_slots()
+            choices = {
+                row["name"]: row.get("item")
+                for row in slots
+                if row["active"]
+                and engine.item_candidates(row["name"], [spec])[0]["fits"]
+            }
+            if not choices or (slot is not None and slot not in choices):
+                raise EngineCommandError(
+                    "invalid_slot",
+                    "이 아이템을 장착할 수 있는 활성 슬롯을 선택하세요",
+                    {"candidateSlots": list(choices)},
+                )
+            selected = slot if slot is not None else next(iter(choices))
+            current = choices[selected]
+            mods = [line["line"] for line in parsed["lines"]]
+            comparison = None
+            if not _needs_equipped_item(slots, selected, item, current):
+                try:
+                    comparison = engine.what_if(
+                        [{"item": {"slot": selected, **spec}}], stats=stats
+                    )
+                except EngineCommandError as exc:
+                    if exc.code != "unsupported_what_if":
+                        raise
+            if comparison is None:
+                xml, name = engine.save_xml(), session.name
+                stamp = session.engine_tree_stamp
+                before = _item_stats(engine.evaluate(stats)["stats"])
+            else:
+                before = _item_stats(comparison["base"]["stats"])
+                after = _item_stats(comparison["results"][0]["stats"])
+
+        displaced: list[str] = []
+        if comparison is None:
+            # Never hold a visitor's lock while waiting for an independent worker.
+            self.release_worker_slot(reserve=1, exclude_sid=session.session_id)
+            with self._engine_factory(session.game) as preview:
+                loaded = preview.load_xml(xml, name)
+                if _tree_data_stamp(session.game, loaded["treeVersion"]) != stamp:
+                    raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
+                changed = preview.equip(selected, raw=raw)
+                displaced = changed["displaced"]
+                after = _item_stats(preview.evaluate(stats)["stats"])
+        return {
+            "slot": selected,
+            "candidateSlots": list(choices),
+            "item": {**_item_identity(item), "rawText": raw, "mods": mods},
+            "currentItem": _item_identity(current) if current else None,
+            "before": before,
+            "after": after,
+            "delta": _item_delta(before, after),
+            "displaced": displaced,
+        }
+
     def slot_detail(self, session: WebSession, slot: str) -> dict[str, Any]:
         """Read the equipped item and its socketable choices from one build state."""
         with self.use_engine(session) as engine:
@@ -1012,8 +1184,8 @@ class WebSessionManager:
         """웹 PoB 5대 탭 렌더링에 필요한 전체 빌드 상태를 한 번에 직렬화한다."""
         with self.use_engine(session) as e:
             summary = e.summary()
-            session.summary_cache = dict(summary)
             eval_all = e.evaluate("all")
+            session.summary_cache = _cached_summary(summary, eval_all["stats"])
             skills = e.get_skills(include_tooltips=True, include_support_state=True)
             slots = e.item_slots()
             config = e.get_config(include_view=True)

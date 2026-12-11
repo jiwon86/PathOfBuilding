@@ -20,6 +20,8 @@ import type {
   GameLocalizationPack,
   GameSelection,
   GemTooltipData,
+  ItemCompareRequest,
+  ItemCompareResponse,
   ItemSummary,
   NodeDeltaResponse,
   RecommendJobSnapshot,
@@ -460,6 +462,14 @@ export const api = {
     },
   ) =>
     requestJson<BuildState>(`/api/sessions/${sid}/items/equip`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  // 인게임 Ctrl+C 아이템 텍스트를 장착하지 않고 비교 (빌드는 바뀌지 않음)
+  compareItem: (sid: string, body: ItemCompareRequest) =>
+    requestJson<ItemCompareResponse>(`/api/sessions/${encodeURIComponent(sid)}/items/compare`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),

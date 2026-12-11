@@ -25,6 +25,7 @@ import {
   type Poe2RuneHoverTarget,
   type Poe2RuneSocketSlot,
 } from "./PoeTooltip";
+import { ItemCompareModal, useItemTextPaste } from "./ItemCompareModal";
 import { SlotSilhouette } from "./SlotSilhouette";
 import { TabDetailSurface, useCompactTooltipSheet, useCompactWorkspace } from "./TabDetailSurface";
 import {
@@ -274,6 +275,15 @@ export const ItemsTab: React.FC<Props> = ({
   const [runeQuery, setRuneQuery] = useState("");
   // 로드 실패한 이미지 URL 기록 (깨진 엑스박스 대신 브론즈 실루엣 폴백)
   const [brokenIcons, setBrokenIcons] = useState<Set<string>>(() => new Set());
+
+  // 아이템 복붙 비교 모달: 버튼으로 열면 빈 입력, 장비 탭에서 Ctrl+V면 붙여넣은 텍스트로 바로 비교
+  const [comparePaste, setComparePaste] = useState<{ text: string; seq: number } | null>(null);
+  const comparePasteSeq = useRef(0);
+  const openItemCompare = (text: string) => {
+    comparePasteSeq.current += 1;
+    setComparePaste({ text, seq: comparePasteSeq.current });
+  };
+  useItemTextPaste(openItemCompare);
 
   // 패시브 트리 주얼 소켓에서 "장비 탭에서 편집"으로 진입 시 해당 슬롯 자동 선택
   useEffect(() => {
@@ -1019,6 +1029,18 @@ export const ItemsTab: React.FC<Props> = ({
             </span>
           </div>
           <div className="paperdoll-header-controls">
+            <button
+              type="button"
+              className="btn btn-sm item-cmp-open-btn"
+              onClick={() => openItemCompare("")}
+              title={t(
+                "인게임 Ctrl+C 아이템을 붙여넣어 장착 전 변화를 비교합니다 (장비 탭에서 바로 Ctrl+V도 됩니다)",
+                "Paste an in-game Ctrl+C item to compare it before equipping (or just press Ctrl+V on this tab)",
+              )}
+            >
+              <ClipboardPaste size={14} />
+              <span>{t("아이템 복붙 비교", "Paste & Compare")}</span>
+            </button>
             {state.presets && state.presets.itemSets.length > 1 && onSelectPreset && (
               <label
                 className="preset-select-chip"
@@ -2087,6 +2109,17 @@ export const ItemsTab: React.FC<Props> = ({
           />,
           document.body,
         )}
+
+      {comparePaste && (
+        <ItemCompareModal
+          state={state}
+          busy={busy}
+          pasted={comparePaste}
+          slotLabel={slotLabel}
+          onEquipped={onRefreshState}
+          onClose={() => setComparePaste(null)}
+        />
+      )}
     </div>
   );
 };

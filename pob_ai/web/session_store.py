@@ -173,6 +173,14 @@ class SessionStore:
         row = self._accessed(sid)
         return int(row["revision"]) if row is not None else None
 
+    def metadata(self, sid: str) -> dict[str, Any] | None:
+        """Read one share card without loading the snapshot or refreshing eviction order."""
+        with self._connection() as db:
+            row = db.execute(
+                f"SELECT {_METADATA_COLUMNS} FROM sessions WHERE session_id = ?", (sid,)
+            ).fetchone()
+        return _metadata(row) if row is not None else None
+
     def get(self, sid: str) -> dict[str, Any] | None:
         """Restore one full snapshot and count it as accessed."""
         row = self._accessed(sid, snapshot=True)

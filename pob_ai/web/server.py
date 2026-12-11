@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from html import escape
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, AsyncGenerator, AsyncIterator, Callable, Literal
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 from starlette.applications import Starlette
@@ -18,7 +21,13 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -92,6 +101,87 @@ _LOG = logging.getLogger(__name__)
 _MAX_TRANSLATION_BODY_BYTES = 24 * 1024
 _MAX_ADVISOR_BODY_BYTES = 16 * 1024
 _MAX_IMPORT_BODY_BYTES = 20 * 1024 * 1024
+_SHARE_TAGS = re.compile(
+    r"""<title\b[^>]*>.*?</title\s*>"""
+    r"""|<meta\b[^>]*\b(?:name|property)\s*=\s*["'](?:og:(?:title|description|url)|twitter:(?:title|description)|description)["'][^>]*>"""
+    r"""|<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*>""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _share_value(value: float) -> str:
+    for unit, scale in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if abs(value) >= scale:
+            return f"{value / scale:.1f}{unit}"
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def _share_page(
+    index: Path, sessions: WebSessionManager, sid: str
+) -> HTMLResponse | None:
+    """Personalize the trusted SPA head using only the saved public build summary."""
+    try:
+        row = sessions.share_metadata(sid)
+        if row is None:
+            return None
+        summary = row["summary"]
+        game = {"poe1": "PoE 1", "poe2": "PoE 2"}[row["game"]]
+        ascendancy = summary.get("ascendClassName")
+        character = (
+            ascendancy if ascendancy and ascendancy != "None" else summary["className"]
+        )
+        name = " ".join(row["name"].split())[:120]
+        label = f"[{game}] Lv.{summary['level']} {character}"
+        if name:
+            label += f" · {name}"
+        title = escape(f"{label} — PoB Agent")
+
+        # Sessions saved before share cards have character metadata only.
+        stats = summary.get("shareStats", {})
+        parts = []
+        for key, caption in (
+            ("CombinedDPS", "Combined DPS"),
+            ("TotalEHP", "Total EHP"),
+            ("Life", "Life"),
+            ("EnergyShield", "ES"),
+        ):
+            if key in stats:
+                value = stats[key]
+                display = (
+                    f"{value:,.0f}"
+                    if key in ("Life", "EnergyShield")
+                    else _share_value(value)
+                )
+                parts.append(f"{caption} {display}")
+        description = escape(
+            " · ".join(parts or [label]) + " (웹/모바일 설치 없는 한글 PoB)"
+        )
+        url = "https://pobagent.com/b/" + quote(sid, safe="")
+        tags = (
+            f"<title>{title}</title>\n"
+            f'<meta name="description" content="{description}" />\n'
+            f'<meta property="og:title" content="{title}" />\n'
+            f'<meta property="og:description" content="{description}" />\n'
+            f'<meta property="og:url" content="{url}" />\n'
+            f'<meta name="twitter:title" content="{title}" />\n'
+            f'<meta name="twitter:description" content="{description}" />\n'
+            f'<link rel="canonical" href="{url}" />\n'
+        )
+        head, end, body = index.read_text(encoding="utf-8").partition("</head>")
+        return HTMLResponse(
+            _SHARE_TAGS.sub("", head) + tags + end + body,
+            headers={"Cache-Control": "no-store"},
+        )
+    except (
+        sqlite3.Error,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ) as exc:
+        _LOG.warning("Share card unavailable (%s)", type(exc).__name__)
+        return None
 
 
 class _ImportBodyTooLarge(MultiPartException):
@@ -1120,6 +1210,25 @@ def create_app(
             }
         }
 
+    async def compare_item_ep(request: Request) -> JSONResponse:
+        try:
+            body = await _edit_body(request)
+            raw = body.get("itemText")
+            slot = body.get("slot")
+            if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+                raise WebInputError("게임에서 복사한 아이템 텍스트가 필요합니다")
+            if "slot" in body and (not isinstance(slot, str) or not slot.strip()):
+                raise WebInputError("비교할 슬롯의 이름이 필요합니다")
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            result = await asyncio.to_thread(sessions.compare_item, session, raw, slot)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except EngineCommandError as exc:
+            return _engine_error_response(exc)
+        except (EngineError, ValueError) as exc:
+            return _exception_error_response(exc)
+
     async def equip_item_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
@@ -1589,6 +1698,7 @@ def create_app(
             methods=["GET"],
         ),
         Route("/api/sessions/{sid}/skills/gem", patch_gem_ep, methods=["PATCH"]),
+        Route("/api/sessions/{sid}/items/compare", compare_item_ep, methods=["POST"]),
         Route(
             "/api/sessions/{sid}/items/equip", equip_item_ep, methods=["POST"]
         ),
@@ -1677,8 +1787,15 @@ def create_app(
                 return Response(status_code=404)
             if public_mode and (path == "api" or path.startswith(("api/", "assets/"))):
                 return _error_response("경로를 찾을 수 없습니다", 404)
-            if request.method == "GET" and (not path or (path.startswith("b/") and len(path.split("/")) == 2 and path[2:])):
+            share = path.startswith("b/") and path.count("/") == 1 and len(path) > 2
+            if request.method == "GET" and (not path or share):
                 request.state.pageview = True
+            if share:
+                page = await asyncio.to_thread(
+                    _share_page, dist / "index.html", sessions, path[2:]
+                )
+                if page is not None:
+                    return page
             return FileResponse(dist / "index.html")
 
         routes.append(Route("/", spa_index, methods=["GET"]))
