@@ -221,7 +221,7 @@ export function EntryHistory({
               </strong>
               <small className="db-history-source">
                 {e.source === "pob_variant"
-                  ? t("PoB 레거시 변형", "PoB legacy variant")
+                  ? t("PoB 레거시 이력", "PoB legacy history")
                   : t("패치 스냅샷", "Patch snapshot")}
               </small>
             </summary>

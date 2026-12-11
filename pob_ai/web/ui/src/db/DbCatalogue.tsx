@@ -95,7 +95,7 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
   const sourceError=category==="passives"?tree.error:indexError, loaded=category==="passives"?!!tree.data:!!index;
   const title=sectionTitles[category][isKo?0:1];
   const cardBadges=(r:DbListRow)=><>{r.latest&&<ChangeBadge direction={r.latest}/>}
-    {r.legacy&&<span className="db-badge change-legacy">{t("변형 이력","Legacy history")}</span>}</>;
+    {r.legacy&&<span className="db-badge change-legacy">{t("변경 이력","Change history")}</span>}</>;
   const visibleTags=useMemo(()=>category==="gems"?[...new Set(rows.flatMap(r=>r.tags))].sort():[],[category,rows]);
   return <div className="db-body"><section className="db-list-pane" aria-label={t("DB 목록","DB catalogue")}>
     <div className="db-controls">
@@ -119,7 +119,7 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
       </div>
     </div>
     <div className="db-results-head"><span aria-live="polite">{loaded?filtered.length.toLocaleString()+" "+t("개","results"):"…"}</span>
-      {category==="items"&&<button className="db-history-toggle" aria-pressed={params.get("changed")==="1"} onClick={()=>update("changed",params.has("changed")?"":"1")}>{t("변경 이력 있음","Has history")} <b>{count("changed","1")}</b></button>}
+      {(category==="items"||count("changed","1")>0)&&<button className="db-history-toggle" aria-pressed={params.get("changed")==="1"} onClick={()=>update("changed",params.has("changed")?"":"1")}>{t("변경 이력 있음","Has history")} <b>{count("changed","1")}</b></button>}
       {(activeFilterCount>0||q)&&<button className="db-reset" onClick={clearFilters}>{t("초기화","Reset")}</button>}
       <div className="db-view-tools"><select aria-label={t("정렬","Sort")} value={sort} onChange={e=>update("sort",e.target.value)}>
         <option value="">{t("기본순","Default order")}</option>{category!=="passives"&&<><option value="level-asc">{t("요구 레벨 ↑","Required level ↑")}</option><option value="level-desc">{t("요구 레벨 ↓","Required level ↓")}</option></>}

@@ -460,17 +460,35 @@
   font-variant-numeric: tabular-nums;
 }
 
-.db-view-tools {
+.db-workspace .db-view-tools {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
 }
 
-.db-view-tools button {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
+.db-workspace .db-view-tools select {
+  height: 30px;
+  padding: 0 24px 0 10px;
+  line-height: 28px;
+  box-sizing: border-box;
+}
+
+.db-workspace .db-view-tools button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
   padding: 0;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+.db-workspace .db-view-tools button svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
 }
 
 .db-results {
@@ -743,8 +761,17 @@
   font-variant-numeric: tabular-nums;
 }
 
-.db-pager button {
-  padding: 4px 6px;
+.db-workspace .db-pager button {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.db-workspace .db-pager button svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
 }
 
 /* ── 7. 도킹형 우측 상세 인스펙터 ───────────────────────────────────────── */
@@ -1241,6 +1268,21 @@
   max-width: 100%;
   font-size: 11.5px;
   color: var(--db-dim);
+}
+
+.db-history-filters {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.db-history-search {
+  max-width: 360px;
+}
+
+.db-history-search input {
+  padding: 6px 10px 6px 32px;
+  font-size: 12.5px;
 }
 
 .db-patch-cat {

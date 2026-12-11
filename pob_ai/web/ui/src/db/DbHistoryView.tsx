@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { ArrowRight, GitCompareArrows, History } from "lucide-react";
+import { useMemo, useState } from "react";
+import { ArrowRight, ChevronLeft, ChevronRight, GitCompareArrows, History, Search } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import { diffPath, historyPath, readHistory, readPatchDiff, useDbResource } from "./data";
@@ -7,9 +7,10 @@ import { ChangeBadge, changeName, DiffFields } from "./DbChanges";
 import { sectionTitles } from "./DbCatalogue";
 import { ResourceError } from "./DbNotice";
 import { dbPath } from "./route";
-import type { ChangeDirection, DbDiffEntry, DbIndex, DbSnapshotMeta } from "./types";
+import type { ChangeDirection, DbCategory, DbDiffEntry, DbIndex, DbSnapshotMeta } from "./types";
 
 const order: ChangeDirection[]=["buff","nerf","adjusted","added","removed"];
+const categories: DbCategory[]=["gems","items","passives","socketables"];
 function stamp(value:number,ko:boolean) {
   const d=new Date(value<1e12?value*1000:value);
   return new Intl.DateTimeFormat(ko?"ko-KR":"en",{year:"numeric",month:"short",day:"numeric"}).format(d);
@@ -36,7 +37,31 @@ export function DbHistoryView({game,index,params,navigate}:Props) {
   const diffReq=useDbResource(requestPath,signal=>readPatchDiff(game,from!,to!,signal));
   const diff=ready ?? diffReq.data;
   const direction=params.get("direction") ?? "";
-  const entries=useMemo(()=>diff?.entries.filter(e=>!direction || e.direction===direction) ?? [],[diff,direction]);
+  const catFilter=params.get("cat") ?? "";
+  const [query,setQuery]=useState("");
+  const needle=query.trim().toLowerCase();
+  const catCounts=useMemo(()=>{
+    const map=new Map<string,number>();
+    for(const e of diff?.entries??[]) {
+      if(direction && e.direction!==direction) continue;
+      map.set(e.category,(map.get(e.category)??0)+1);
+    }
+    return map;
+  },[diff,direction]);
+  const dirCounts=useMemo(()=>{
+    const map=new Map<string,number>();
+    for(const e of diff?.entries??[]) {
+      if(catFilter && e.category!==catFilter) continue;
+      map.set(e.direction,(map.get(e.direction)??0)+1);
+    }
+    return map;
+  },[diff,catFilter]);
+  const entries=useMemo(()=>diff?.entries.filter(e=>{
+    if(direction && e.direction!==direction) return false;
+    if(catFilter && e.category!==catFilter) return false;
+    if(needle && !`${e.name} ${e.nameKo ?? ""}`.toLowerCase().includes(needle)) return false;
+    return true;
+  }) ?? [],[diff,direction,catFilter,needle]);
   const pages=Math.max(1,Math.ceil(entries.length/48));
   const page=Math.min(pages,Math.max(1,Number.parseInt(params.get("page")??"1",10)||1));
   const legacy=index?.items.filter(r=>r.kind==="unique" && r.hasLegacyHistory) ?? [];
@@ -71,8 +96,18 @@ export function DbHistoryView({game,index,params,navigate}:Props) {
         {!comparable ? <p role="status">{t("기록된 서로 다른 두 버전을 시간 순서대로 선택하세요.","Choose two recorded versions in chronological order.")}</p> :
           diffReq.error!=null ? <ResourceError cause={diffReq.error} retry={diffReq.retry}/> : !diff ?
             <p role="status">{t("변경 사항 비교 중…","Comparing snapshots…")}</p> : <>
-            <div className="db-chips" aria-label={t("변경 분류","Change filter")}><button aria-pressed={!direction} onClick={()=>update("direction","")}>{t("전체","All")} <b>{diff.entries.length}</b></button>
-              {order.map(o=><button key={o} aria-pressed={direction===o} onClick={()=>update("direction",o)}>{changeName(o,isKo)} <b>{diff.counts[o]}</b></button>)}</div>
+            <div className="db-history-filters">
+              <div className="db-chips" aria-label={t("카테고리 분류","Category filter")}>
+                <button aria-pressed={!catFilter} onClick={()=>update("cat","")}>{t("전체 카테고리","All categories")} <b>{Array.from(catCounts.values()).reduce((s,n)=>s+n,0)}</b></button>
+                {categories.map(c=><button key={c} aria-pressed={catFilter===c} onClick={()=>update("cat",catFilter===c?"":c)}>{sectionTitles[c][isKo?0:1]} <b>{catCounts.get(c)??0}</b></button>)}
+              </div>
+              <div className="db-chips" aria-label={t("변경 분류","Change filter")}>
+                <button aria-pressed={!direction} onClick={()=>update("direction","")}>{t("전체","All")} <b>{Array.from(dirCounts.values()).reduce((s,n)=>s+n,0)}</b></button>
+                {order.map(o=><button key={o} aria-pressed={direction===o} onClick={()=>update("direction",direction===o?"":o)}>{changeName(o,isKo)} <b>{dirCounts.get(o)??0}</b></button>)}
+              </div>
+              <label className="db-search db-history-search"><Search size={14}/><input type="search" value={query} onChange={e=>setQuery(e.target.value)}
+                placeholder={t("변경된 젬·장비·패시브 이름 검색","Filter changed gems, items, passives")} aria-label={t("변경 항목 검색","Filter changed entries")}/></label>
+            </div>
             {!entries.length && <p>{t("이 조건에 해당하는 변경이 없습니다.","No changes match this filter.")}</p>}
             {entries.slice((page-1)*48,page*48).map(e=>{
               const path=currentPath(e),name=(isKo&&e.nameKo)||e.name;
@@ -80,11 +115,13 @@ export function DbHistoryView({game,index,params,navigate}:Props) {
                 {path?<a href={path} onClick={event=>link(event,path)}>{name}<ArrowRight size={14}/></a>:<strong>{name}</strong>}</div>
                 <details><summary>{t("변경 내용","Changes")} ({e.changes.length})</summary><DiffFields changes={e.changes} game={game}/></details></article>;
             })}
-            {pages>1&&<div className="db-pager"><button disabled={page<=1} onClick={()=>update("page",String(page-1))}>{t("이전","Previous")}</button>
-              <span>{page} / {pages}</span><button disabled={page>=pages} onClick={()=>update("page",String(page+1))}>{t("다음","Next")}</button></div>}
+            {pages>1&&<div className="db-pager"><small>{(page-1)*48+1}–{Math.min(page*48,entries.length)} / {entries.length.toLocaleString()}</small>
+              <button disabled={page<=1} aria-label={t("이전 페이지","Previous page")} onClick={()=>update("page",String(page-1))}><ChevronLeft size={16}/></button>
+              <span>{page} / {pages}</span>
+              <button disabled={page>=pages} aria-label={t("다음 페이지","Next page")} onClick={()=>update("page",String(page+1))}><ChevronRight size={16}/></button></div>}
           </>}
       </section>}
-      {legacy.length>0 && <section className="db-history-block"><h2>{t("PoB 레거시 변형","PoB legacy variants")} <small>{legacy.length}</small></h2>
+      {legacy.length>0 && <section className="db-history-block"><h2>{t("장비 변경 이력 (PoB 레거시)","Item change history (PoB legacy)")} <small>{legacy.length}</small></h2>
         <p>{t("PoB에 보존된 유니크 장비의 과거 옵션을 살펴보세요.","Explore earlier versions of unique items preserved by PoB.")}</p>
         <div className="db-legacy-links">{legacy.slice(0,12).map(r=>{
           const href=dbPath(game,"items",r.id);return <a key={r.id} href={href} onClick={e=>link(e,href)}>{r.iconUrl&&<img src={r.iconUrl} loading="lazy" alt=""/>}{(isKo&&r.nameKo)||r.name}</a>;
