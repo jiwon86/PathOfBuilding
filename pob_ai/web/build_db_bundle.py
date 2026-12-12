@@ -666,6 +666,451 @@ def _affix_stat_magnitude(stats: Sequence[str]) -> float:
     return best
 
 
+_AFFIX_TYPE_ALIASES: dict[str, str] = {"TrapTool": "Trap Tool"}
+
+
+def _normalize_affix_type_name(name: str) -> str:
+    clean = str(name or "").strip()
+    return _AFFIX_TYPE_ALIASES.get(clean, clean)
+
+
+def _normalize_affix_weights(raw_weights: Any) -> dict[str, int | float]:
+    if not isinstance(raw_weights, Mapping):
+        return {}
+    out: dict[str, int | float] = {}
+    for k, v in sorted(raw_weights.items()):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            norm_k = _normalize_affix_type_name(str(k))
+            val = int(v) if float(v).is_integer() else round(float(v), 2)
+            prev = out.get(norm_k)
+            if prev is None or val > prev:
+                out[norm_k] = val
+    return out
+
+
+def _compact_affix_families(
+    grouped: Mapping[tuple[str, str, str], list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], int, Counter[str]]:
+    """가족(pool, type, group)별 티어를 T1 우선 정렬하고 공통 weights/defences를 가족 단위로 압축한다."""
+    used_family_ids: set[str] = set()
+    families: list[dict[str, Any]] = []
+    total_tiers = 0
+    tag_counts: Counter[str] = Counter()
+
+    for (pool, affix_type, group), raw_tiers in sorted(
+        grouped.items(),
+        key=lambda kv: (
+            _AFFIX_POOL_ORDER.get(kv[0][0], 99),
+            0 if kv[0][1] == "Prefix" else 1,
+            kv[0][2].lower(),
+        ),
+    ):
+        tiers = sorted(
+            raw_tiers,
+            key=lambda row: (
+                -row["level"],
+                -_affix_stat_magnitude(row["stats"]),
+                row["id"],
+            ),
+        )
+        family_tags: list[str] = []
+        seen_tag: set[str] = set()
+        for row in tiers:
+            for tag in row.get("tags") or ():
+                if tag not in seen_tag:
+                    seen_tag.add(tag)
+                    family_tags.append(tag)
+                    tag_counts[tag] += 1
+
+        weight_freq = Counter(
+            json.dumps(row["weights"], sort_keys=True) for row in tiers
+        )
+        common_weight_key, _ = weight_freq.most_common(1)[0]
+        family_weights: dict[str, int | float] = json.loads(common_weight_key)
+
+        defence_freq = Counter(tuple(row.get("defences") or ()) for row in tiers)
+        common_def_tuple, _ = defence_freq.most_common(1)[0]
+        family_defences: list[str] | None = (
+            list(common_def_tuple) if common_def_tuple else None
+        )
+
+        compact_tiers: list[dict[str, Any]] = []
+        for row in tiers:
+            tier_obj: dict[str, Any] = {
+                "id": row["id"],
+                "affix": row["affix"],
+                "level": row["level"],
+                "stats": row["stats"],
+            }
+            if row.get("affixKo"):
+                tier_obj["affixKo"] = row["affixKo"]
+            if row.get("statsKo"):
+                tier_obj["statsKo"] = row["statsKo"]
+            if row.get("changedFromPob"):
+                tier_obj["changedFromPob"] = True
+            if row.get("pobStats"):
+                tier_obj["pobStats"] = row["pobStats"]
+            if row.get("pobLevel") is not None:
+                tier_obj["pobLevel"] = row["pobLevel"]
+            if row.get("isNewInClient"):
+                tier_obj["isNewInClient"] = True
+            if row.get("clientVerified"):
+                tier_obj["clientVerified"] = True
+            if row["weights"] != family_weights:
+                tier_obj["weights"] = row["weights"]
+            row_def = row.get("defences")
+            if row_def != family_defences:
+                tier_obj["defences"] = row_def if row_def is not None else []
+            compact_tiers.append(tier_obj)
+
+        total_tiers += len(compact_tiers)
+        fid = _finalize_id(
+            slugify(f"{pool}-{affix_type.lower()}-{group}"), used_family_ids
+        )
+        family_obj: dict[str, Any] = {
+            "id": fid,
+            "pool": pool,
+            "type": affix_type,
+            "group": group,
+            "tags": family_tags,
+            "weights": family_weights,
+            "tiers": compact_tiers,
+        }
+        if family_defences:
+            family_obj["defences"] = family_defences
+        families.append(family_obj)
+
+    return families, total_tiers, tag_counts
+
+
+def _apply_client_affixes_overlay(
+    history_dir: Path | None,
+    game: GameId,
+    affixes_payload: Mapping[str, Any] | None,
+    *,
+    current_pob_version: str | None = None,
+    current_source_revision: str | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """보관소의 GGPK 어픽스 실측 오버레이(client_affixes_*.json.gz)를 어픽스 번들에 병합한다.
+
+    ``overlayPolicy``에 따라 공식 PoB가 목표 버전을 따라잡았으면 자동 비활성화(retired)한다.
+    """
+    if affixes_payload is None:
+        return None, []
+    result = copy.deepcopy(dict(affixes_payload))
+    if history_dir is None:
+        return result, []
+    game_history = history_dir / game
+    if not game_history.is_dir():
+        return result, []
+    candidates = sorted(game_history.glob("client_affixes_*.json.gz"))
+    if not candidates:
+        return result, []
+    path = candidates[-1]
+    raw = json.loads(gzip.decompress(path.read_bytes()))
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("schemaVersion") != SCHEMA_VERSION
+        or raw.get("game") != game
+        or not isinstance(raw.get("mods"), Mapping)
+    ):
+        raise ValueError(
+            f"{game} 클라이언트 어픽스 오버레이 형식이 올바르지 않습니다: {path.name}"
+        )
+
+    policy = raw.get("overlayPolicy")
+    is_active, retire_reason, drift_warning = _evaluate_client_overlay_policy(
+        policy,
+        current_pob_version=current_pob_version,
+        current_source_revision=current_source_revision,
+    )
+    if not is_active:
+        _LOG.info(
+            "%s 클라이언트 어픽스 오버레이 %s 자동 승격(비활성화): %s",
+            game,
+            path.name,
+            retire_reason,
+        )
+        return (
+            result,
+            [
+                {
+                    "file": path.name,
+                    "reason": retire_reason,
+                    "overlayPolicy": dict(policy)
+                    if isinstance(policy, Mapping)
+                    else None,
+                }
+            ],
+        )
+    if drift_warning:
+        _LOG.warning(
+            "%s 클라이언트 어픽스 오버레이 %s: %s", game, path.name, drift_warning
+        )
+
+    # 기존 가족/티어를 펼쳐 모드 ID 기준으로 색인한다(Flask·Charm 공용 ModId는 복수 풀 모두 유지).
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    tiers_by_id: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    used_types: set[str] = set()
+    used_pools: set[str] = set()
+
+    for fam in result.get("families") or ():
+        if not isinstance(fam, Mapping):
+            continue
+        pool = str(fam.get("pool") or "item")
+        affix_type = str(fam.get("type") or "")
+        group = str(fam.get("group") or "")
+        fam_weights = _normalize_affix_weights(fam.get("weights"))
+        fam_defs = (
+            fam.get("defences") if isinstance(fam.get("defences"), list) else None
+        )
+        fam_tags = [str(t) for t in (fam.get("tags") or ()) if isinstance(t, str) and t]
+        for tier in fam.get("tiers") or ():
+            if not isinstance(tier, Mapping):
+                continue
+            mod_id = str(tier.get("id") or "")
+            if not mod_id:
+                continue
+            w = (
+                _normalize_affix_weights(tier.get("weights"))
+                if "weights" in tier
+                else dict(fam_weights)
+            )
+            if "defences" in tier:
+                t_def_raw = tier.get("defences")
+                t_defs = (
+                    [str(d) for d in t_def_raw if isinstance(d, str) and d]
+                    if isinstance(t_def_raw, list) and t_def_raw
+                    else None
+                )
+            else:
+                t_defs = list(fam_defs) if fam_defs else None
+            unpacked: dict[str, Any] = {
+                "id": mod_id,
+                "affix": str(tier.get("affix") or ""),
+                "level": int(tier.get("level") or 1),
+                "stats": [str(s) for s in (tier.get("stats") or ()) if str(s).strip()],
+                "tags": list(fam_tags),
+                "weights": w,
+                **({"defences": t_defs} if t_defs else {}),
+            }
+            grouped.setdefault((pool, affix_type, group), []).append(unpacked)
+            tiers_by_id.setdefault(mod_id, []).append((pool, unpacked))
+            used_types.update(w.keys())
+            used_pools.add(pool)
+
+    def _pool_weights(
+        pool_name: str, weights_map: dict[str, int | float]
+    ) -> dict[str, int | float]:
+        if pool_name == "flask":
+            return {k: v for k, v in weights_map.items() if k == "Flask"}
+        if pool_name == "charm":
+            return {k: v for k, v in weights_map.items() if k == "Charm"}
+        if pool_name == "jewel":
+            return {k: v for k, v in weights_map.items() if k == "Jewel"}
+        if pool_name == "desecrated":
+            return {k: v for k, v in weights_map.items() if k not in ("Flask", "Charm")}
+        return {
+            k: v for k, v in weights_map.items() if k not in ("Flask", "Charm", "Jewel")
+        }
+
+    def _target_pool_entries(
+        base_pool: str, weights_map: dict[str, int | float]
+    ) -> list[tuple[str, dict[str, int | float]]]:
+        if "Flask" in weights_map and "Charm" in weights_map:
+            return [
+                ("flask", {"Flask": weights_map["Flask"]}),
+                ("charm", {"Charm": weights_map["Charm"]}),
+            ]
+        return [(base_pool, weights_map)]
+
+    weighted_count = 0
+    changed_count = 0
+    new_count = 0
+    seen_changed_ids: set[str] = set()
+    seen_new_ids: set[str] = set()
+
+    for mod_id, ov in raw["mods"].items():
+        if not isinstance(mod_id, str) or not isinstance(ov, Mapping):
+            continue
+        ov_weights = _normalize_affix_weights(ov.get("weights"))
+        if not ov_weights:
+            continue
+        ov_defs_raw = ov.get("defences")
+        ov_defs = (
+            [str(d) for d in ov_defs_raw if isinstance(d, str) and d]
+            if isinstance(ov_defs_raw, list) and ov_defs_raw
+            else None
+        )
+        ov_affix_ko = str(ov.get("affixKo") or "").strip() or None
+        ov_stats_en = (
+            [str(s).strip() for s in ov.get("statsEn") if str(s).strip()]
+            if isinstance(ov.get("statsEn"), list)
+            else []
+        )
+        ov_stats_ko = (
+            [str(s).strip() for s in ov.get("statsKo") if str(s).strip()]
+            if isinstance(ov.get("statsKo"), list)
+            else []
+        )
+        ov_level_raw = ov.get("level")
+        ov_level = (
+            int(ov_level_raw)
+            if isinstance(ov_level_raw, (int, float))
+            and not isinstance(ov_level_raw, bool)
+            and ov_level_raw > 0
+            else None
+        )
+        is_changed = bool(ov.get("changedFromPob"))
+        is_new = bool(ov.get("isNewInClient"))
+
+        existing_entries = list(tiers_by_id.get(mod_id) or ())
+        existing_pools = {p for p, _ in existing_entries}
+
+        for pool_name, existing in existing_entries:
+            scoped_w = _pool_weights(pool_name, ov_weights) or ov_weights
+            existing["weights"] = scoped_w
+            used_types.update(scoped_w.keys())
+            weighted_count += 1
+            # 클라이언트 오버레이에서 defences 생략은 해당 모드의 방어/주얼 제한 없음을 의미한다.
+            if ov_defs:
+                existing["defences"] = ov_defs
+            else:
+                existing.pop("defences", None)
+            if ov_affix_ko:
+                existing["affixKo"] = ov_affix_ko
+            if ov_stats_ko:
+                existing["statsKo"] = ov_stats_ko
+
+            orig_level = existing["level"]
+            orig_stats = list(existing["stats"])
+
+            if ov_level is not None and ov_level != orig_level:
+                existing["pobLevel"] = orig_level
+                existing["level"] = ov_level
+
+            if ov_stats_en:
+                if is_changed and ov_stats_en != orig_stats:
+                    pob_stats_en = (
+                        [str(s).strip() for s in ov.get("pobStatsEn") if str(s).strip()]
+                        if isinstance(ov.get("pobStatsEn"), list)
+                        else orig_stats
+                    )
+                    existing["pobStats"] = pob_stats_en
+                existing["stats"] = ov_stats_en
+
+            if is_changed:
+                existing["changedFromPob"] = True
+                if (
+                    "pobStats" not in existing
+                    and isinstance(ov.get("pobStatsEn"), list)
+                    and ov["pobStatsEn"]
+                ):
+                    existing["pobStats"] = [
+                        str(s).strip() for s in ov["pobStatsEn"] if str(s).strip()
+                    ]
+                seen_changed_ids.add(mod_id)
+            existing["clientVerified"] = True
+
+        # 기존 PoB 추출에 없던 항목(신규 1.0 모드, 모독 주얼 30건, 공용 풀 누락 한쪽)을 추가한다.
+        if ov.get("type") in ("Prefix", "Suffix"):
+            base_pool = str(ov.get("pool") or "item").strip()
+            affix_type = str(ov["type"])
+            group = str(ov.get("group") or mod_id).strip()
+            tags = [
+                str(t).strip()
+                for t in (ov.get("tags") or ())
+                if str(t).strip() and str(t).strip() not in _AFFIX_INTERNAL_TAGS
+            ]
+            for pool_name, scoped_w in _target_pool_entries(base_pool, ov_weights):
+                if pool_name in existing_pools:
+                    continue
+                new_row: dict[str, Any] = {
+                    "id": mod_id,
+                    "affix": str(ov.get("affix") or "").strip(),
+                    "level": ov_level or 1,
+                    "stats": ov_stats_en,
+                    "tags": tags,
+                    "weights": scoped_w,
+                    "clientVerified": True,
+                    **({"changedFromPob": True} if is_changed else {}),
+                    **({"isNewInClient": True} if is_new else {}),
+                    **(
+                        {
+                            "pobStats": [
+                                str(s).strip()
+                                for s in ov["pobStatsEn"]
+                                if str(s).strip()
+                            ]
+                        }
+                        if is_changed
+                        and isinstance(ov.get("pobStatsEn"), list)
+                        and ov["pobStatsEn"]
+                        else {}
+                    ),
+                    **({"affixKo": ov_affix_ko} if ov_affix_ko else {}),
+                    **({"statsKo": ov_stats_ko} if ov_stats_ko else {}),
+                    **({"defences": ov_defs} if ov_defs else {}),
+                }
+                grouped.setdefault((pool_name, affix_type, group), []).append(new_row)
+                tiers_by_id.setdefault(mod_id, []).append((pool_name, new_row))
+                existing_pools.add(pool_name)
+                used_types.update(scoped_w.keys())
+                used_pools.add(pool_name)
+                weighted_count += 1
+                if is_changed:
+                    seen_changed_ids.add(mod_id)
+                if is_new:
+                    seen_new_ids.add(mod_id)
+
+    changed_count = len(seen_changed_ids)
+    new_count = len(seen_new_ids)
+
+    families, total_tiers, tag_counts = _compact_affix_families(grouped)
+
+    existing_types: dict[str, dict[str, Any]] = {}
+    for t in result.get("itemTypes") or ():
+        if isinstance(t, Mapping) and t.get("type"):
+            norm_t = _normalize_affix_type_name(str(t["type"]))
+            existing_types[norm_t] = {**dict(t), "type": norm_t}
+    item_types_meta: list[dict[str, Any]] = []
+    for item_type in sorted(used_types):
+        if item_type in existing_types:
+            item_types_meta.append(existing_types[item_type])
+        else:
+            item_types_meta.append(
+                {
+                    "type": item_type,
+                    "slotGroup": classify_slot_group(item_type),
+                    "defences": [],
+                }
+            )
+
+    result["counts"] = {
+        "families": len(families),
+        "tiers": total_tiers,
+        "weightedTiers": weighted_count,
+        "changedTiers": changed_count,
+        "newTiers": new_count,
+    }
+    result["pools"] = sorted(
+        used_pools, key=lambda p: (_AFFIX_POOL_ORDER.get(p, 99), p)
+    )
+    result["itemTypes"] = item_types_meta
+    result["tags"] = [tag for tag, _ in tag_counts.most_common()]
+    result["families"] = families
+    result["clientOverlay"] = {
+        "file": path.name,
+        "targetGameVersion": str(raw.get("targetGameVersion") or "1.0.0"),
+        "capturedAt": raw.get("capturedAt"),
+        "weightedTiers": weighted_count,
+        "changedTiers": changed_count,
+        "newTiers": new_count,
+        **({"overlayPolicy": dict(policy)} if isinstance(policy, Mapping) else {}),
+    }
+    return result, []
+
+
 def _build_affixes_section(
     game: GameId,
     exported: Mapping[str, Any],
@@ -699,11 +1144,7 @@ def _build_affixes_section(
             or not isinstance(raw_weights, Mapping)
         ):
             continue
-        weights = {
-            str(k): int(v) if float(v).is_integer() else round(float(v), 2)
-            for k, v in sorted(raw_weights.items())
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
-        }
+        weights = _normalize_affix_weights(raw_weights)
         if not weights:
             continue
         used_types.update(weights.keys())
@@ -737,86 +1178,14 @@ def _build_affixes_section(
             }
         )
 
-    used_family_ids: set[str] = set()
-    families: list[dict[str, Any]] = []
-    total_tiers = 0
-
-    for (pool, affix_type, group), tiers in sorted(
-        grouped.items(),
-        key=lambda kv: (
-            _AFFIX_POOL_ORDER.get(kv[0][0], 99),
-            0 if kv[0][1] == "Prefix" else 1,
-            kv[0][2].lower(),
-        ),
-    ):
-        # 가장 높은 요구 레벨 · 대표 수치를 T1(상단)으로 정렬한다.
-        tiers.sort(
-            key=lambda row: (
-                -row["level"],
-                -_affix_stat_magnitude(row["stats"]),
-                row["id"],
-            )
-        )
-        family_tags: list[str] = []
-        seen_tag: set[str] = set()
-        for row in tiers:
-            for tag in row["tags"]:
-                if tag not in seen_tag:
-                    seen_tag.add(tag)
-                    family_tags.append(tag)
-                    tag_counts[tag] += 1
-
-        # 가족 내 가장 흔한 weights/defences를 기본값으로 끌어올려 중복 JSON 크기를 줄인다.
-        weight_freq = Counter(
-            json.dumps(row["weights"], sort_keys=True) for row in tiers
-        )
-        common_weight_key, _ = weight_freq.most_common(1)[0]
-        family_weights: dict[str, int | float] = json.loads(common_weight_key)
-
-        defence_freq = Counter(tuple(row.get("defences") or ()) for row in tiers)
-        common_def_tuple, _ = defence_freq.most_common(1)[0]
-        family_defences: list[str] | None = (
-            list(common_def_tuple) if common_def_tuple else None
-        )
-
-        compact_tiers: list[dict[str, Any]] = []
-        for row in tiers:
-            tier_obj: dict[str, Any] = {
-                "id": row["id"],
-                "affix": row["affix"],
-                "level": row["level"],
-                "stats": row["stats"],
-            }
-            if row["weights"] != family_weights:
-                tier_obj["weights"] = row["weights"]
-            row_def = row.get("defences")
-            if row_def != family_defences:
-                tier_obj["defences"] = row_def if row_def is not None else []
-            compact_tiers.append(tier_obj)
-
-        total_tiers += len(compact_tiers)
-        fid = _finalize_id(
-            slugify(f"{pool}-{affix_type.lower()}-{group}"), used_family_ids
-        )
-        family_obj: dict[str, Any] = {
-            "id": fid,
-            "pool": pool,
-            "type": affix_type,
-            "group": group,
-            "tags": family_tags,
-            "weights": family_weights,
-            "tiers": compact_tiers,
-        }
-        if family_defences:
-            family_obj["defences"] = family_defences
-        families.append(family_obj)
+    families, total_tiers, tag_counts = _compact_affix_families(grouped)
 
     item_types_meta: list[dict[str, Any]] = []
     if isinstance(raw_types, list):
         for entry in raw_types:
             if not isinstance(entry, Mapping):
                 continue
-            item_type = str(entry.get("type") or "").strip()
+            item_type = _normalize_affix_type_name(str(entry.get("type") or ""))
             if not item_type or item_type not in used_types:
                 continue
             defs = [
@@ -1892,6 +2261,16 @@ def write_game_bundle(
     )
     _attach_gem_versions(history_dir, game, metas, details, client_gem_diff)
 
+    merged_affixes, retired_affix_overlays = _apply_client_affixes_overlay(
+        history_dir,
+        game,
+        sections.affixes,
+        current_pob_version=sections.pob_version,
+        current_source_revision=sections.source_revision,
+    )
+    if retired_affix_overlays:
+        retired_overlays = [*retired_overlays, *retired_affix_overlays]
+
     counts = {category: len(index[category]) for category in _DETAIL_CATEGORIES}
     index_payload: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
@@ -1940,9 +2319,9 @@ def write_game_bundle(
         ),
         "detailsSqlite": _write_details_sqlite(game_dir / "details.sqlite", details),
     }
-    if sections.affixes is not None:
+    if merged_affixes is not None:
         files_meta["affixes"] = _write_gzip_artifact(
-            game_dir / "affixes.json.gz", sections.affixes
+            game_dir / "affixes.json.gz", merged_affixes
         )
     if sections.export_errors:
         _LOG.warning(

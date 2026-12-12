@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import gzip
+import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 from starlette.testclient import TestClient
 
-from pob_ai.web.build_db_bundle import build_bundles
+from pob_ai.web.build_db_bundle import (
+    _apply_client_affixes_overlay,
+    build_bundles,
+)
 from pob_ai.web.db_store import LOCAL_DB_BUNDLE_DIR
 from pob_ai.web.server import create_app
 from pob_ai.web.sessions import has_poe2_checkout
@@ -108,3 +113,245 @@ def test_db_affixes_endpoint_zero_worker_etag_and_schema(
                 headers={"Origin": "https://testserver"},
             )
             assert view.status_code == 204
+
+
+def test_client_affixes_overlay_merges_real_weights_changes_and_auto_retires(
+    tmp_path: Path,
+) -> None:
+    """GGPK 어픽스 오버레이가 실가중치·1.0 범위 변경·신규 모드를 병합하고 0.25.0에서 자동 비활성화된다."""
+    base_payload = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "pobVersion": "0.24.0",
+        "counts": {"families": 1, "tiers": 2},
+        "pools": ["item"],
+        "itemTypes": [
+            {"type": "Body Armour", "slotGroup": "body", "defences": ["ar", "es"]}
+        ],
+        "tags": ["life"],
+        "families": [
+            {
+                "id": "item-prefix-increasedlife",
+                "pool": "item",
+                "type": "Prefix",
+                "group": "IncreasedLife",
+                "tags": ["life"],
+                "weights": {"Body Armour": 1},
+                "tiers": [
+                    {
+                        "id": "IncreasedLife5",
+                        "affix": "Stout",
+                        "level": 33,
+                        "stats": ["+(60-69) to maximum Life"],
+                    },
+                    {
+                        "id": "IncreasedLife1",
+                        "affix": "Hale",
+                        "level": 1,
+                        "stats": ["+(10-19) to maximum Life"],
+                    },
+                ],
+            }
+        ],
+    }
+
+    hist = tmp_path / "db_history"
+    poe2_hist = hist / "poe2"
+    poe2_hist.mkdir(parents=True)
+    overlay = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "targetGameVersion": "1.0.0",
+        "capturedAt": 1_796_950_000,
+        "overlayPolicy": {
+            "basePobVersion": "0.24.0",
+            "targetGameVersion": "1.0.0",
+            "retiresAtPobVersion": "0.25.0",
+        },
+        "mods": {
+            "IncreasedLife5": {
+                "pool": "item",
+                "type": "Prefix",
+                "group": "IncreasedLife",
+                "affix": "Stout",
+                "affixKo": "강인한",
+                "level": 33,
+                "weights": {"Body Armour": 1000},
+                "statsEn": ["+(60-79) to maximum Life"],
+                "statsKo": ["생명력 최대치 +(60-79)"],
+                "changedFromPob": True,
+                "pobStatsEn": ["+(60-69) to maximum Life"],
+            },
+            # statsEn 생략(null) 시 PoB 기존 문구를 보존하되 실가중치·한글 어픽스명은 적용한다.
+            "IncreasedLife1": {
+                "pool": "item",
+                "type": "Prefix",
+                "group": "IncreasedLife",
+                "affix": "Hale",
+                "affixKo": "건강한",
+                "level": 1,
+                "weights": {"Body Armour": 1000},
+                "statsEn": None,
+                "changedFromPob": False,
+            },
+            # 1.0 신규 모드 병합 (changedFromPob=False, isNewInClient=True)
+            "IncreasedLife10New": {
+                "pool": "item",
+                "type": "Prefix",
+                "group": "IncreasedLife",
+                "affix": "Prime",
+                "affixKo": "최고의",
+                "level": 82,
+                "weights": {"Body Armour": 500},
+                "statsEn": ["+(150-169) to maximum Life"],
+                "statsKo": ["생명력 최대치 +(150-169)"],
+                "isNewInClient": True,
+                "changedFromPob": False,
+            },
+            # 모독 주얼(PoB db.lua에는 없으나 isNewInClient=False인 항목)도 누락 없이 삽입된다.
+            "AbyssModJewelPrefixAttackDamageEnergyShield": {
+                "pool": "desecrated",
+                "type": "Prefix",
+                "group": "AttackDamageEnergyShield",
+                "affix": "Amanamu's",
+                "affixKo": "아마나무의",
+                "level": 65,
+                "weights": {"Jewel": 1},
+                "statsEn": ["(5-10)% increased Attack Damage"],
+                "isNewInClient": False,
+                "changedFromPob": False,
+            },
+        },
+    }
+    (poe2_hist / "client_affixes_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(overlay, ensure_ascii=False).encode("utf-8"))
+    )
+
+    merged, retired = _apply_client_affixes_overlay(
+        hist, "poe2", base_payload, current_pob_version="0.24.0"
+    )
+    assert retired == []
+    assert merged is not None
+    assert merged["clientOverlay"]["weightedTiers"] == 4
+    assert merged["clientOverlay"]["changedTiers"] == 1
+    assert merged["clientOverlay"]["newTiers"] == 1
+    assert "desecrated" in merged["pools"]
+    assert any(t["type"] == "Jewel" for t in merged["itemTypes"])
+    fam = next(f for f in merged["families"] if f["group"] == "IncreasedLife")
+    assert [t["id"] for t in fam["tiers"]] == [
+        "IncreasedLife10New",
+        "IncreasedLife5",
+        "IncreasedLife1",
+    ]
+    assert fam["weights"] == {"Body Armour": 1000}
+    assert fam["tiers"][0]["weights"] == {"Body Armour": 500}
+    assert fam["tiers"][0]["isNewInClient"] is True
+    assert "changedFromPob" not in fam["tiers"][0]
+    assert fam["tiers"][1]["affixKo"] == "강인한"
+    assert fam["tiers"][1]["stats"] == ["+(60-79) to maximum Life"]
+    assert fam["tiers"][1]["pobStats"] == ["+(60-69) to maximum Life"]
+    assert fam["tiers"][1]["changedFromPob"] is True
+    assert fam["tiers"][2]["stats"] == ["+(10-19) to maximum Life"]
+    assert fam["tiers"][2]["affixKo"] == "건강한"
+
+    # PoB 0.25.0 도달 시 오버레이는 자동 승격(비활성화)된다.
+    unmodified, retired_025 = _apply_client_affixes_overlay(
+        hist, "poe2", base_payload, current_pob_version="0.25.0"
+    )
+    assert len(retired_025) == 1
+    assert retired_025[0]["file"] == "client_affixes_1_0.json.gz"
+    assert unmodified is not None
+    assert "clientOverlay" not in unmodified
+    assert unmodified["families"][0]["weights"] == {"Body Armour": 1}
+
+
+def test_client_affixes_overlay_preserves_shared_flask_and_charm_pools(
+    tmp_path: Path,
+) -> None:
+    """Flask와 Charm 양쪽에 공존하는 동일 ModId가 각 풀을 유지한 채 오버레이된다."""
+    base_payload = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "pobVersion": "0.24.0",
+        "counts": {"families": 2, "tiers": 2},
+        "pools": ["flask", "charm"],
+        "itemTypes": [
+            {"type": "Flask", "slotGroup": "flask", "defences": []},
+            {"type": "Charm", "slotGroup": "charm", "defences": []},
+        ],
+        "tags": [],
+        "families": [
+            {
+                "id": "flask-prefix-extracharges",
+                "pool": "flask",
+                "type": "Prefix",
+                "group": "ExtraCharges",
+                "tags": [],
+                "weights": {"Flask": 1},
+                "tiers": [
+                    {
+                        "id": "FlaskExtraCharges3_",
+                        "affix": "Ample",
+                        "level": 20,
+                        "stats": ["(30-40)% increased Charges"],
+                    }
+                ],
+            },
+            {
+                "id": "charm-prefix-extracharges",
+                "pool": "charm",
+                "type": "Prefix",
+                "group": "ExtraCharges",
+                "tags": [],
+                "weights": {"Charm": 1},
+                "tiers": [
+                    {
+                        "id": "FlaskExtraCharges3_",
+                        "affix": "Ample",
+                        "level": 20,
+                        "stats": ["(30-40)% increased Charges"],
+                    }
+                ],
+            },
+        ],
+    }
+    hist = tmp_path / "db_history" / "poe2"
+    hist.mkdir(parents=True)
+    overlay = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "targetGameVersion": "1.0.0",
+        "overlayPolicy": {"basePobVersion": "0.24.0", "retiresAtPobVersion": "0.25.0"},
+        "mods": {
+            "FlaskExtraCharges3_": {
+                "pool": "flask",
+                "type": "Prefix",
+                "group": "ExtraCharges",
+                "affix": "Ample",
+                "affixKo": "넉넉한",
+                "level": 22,
+                "weights": {"Flask": 1, "Charm": 1},
+                "statsEn": ["(35-45)% increased Charges"],
+                "changedFromPob": True,
+            }
+        },
+    }
+    (hist / "client_affixes_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(overlay, ensure_ascii=False).encode("utf-8"))
+    )
+    merged, retired = _apply_client_affixes_overlay(
+        tmp_path / "db_history", "poe2", base_payload, current_pob_version="0.24.0"
+    )
+    assert retired == []
+    assert merged is not None
+    by_pool = {fam["pool"]: fam for fam in merged["families"]}
+    assert set(by_pool) == {"flask", "charm"}
+    assert by_pool["flask"]["weights"] == {"Flask": 1}
+    assert by_pool["charm"]["weights"] == {"Charm": 1}
+    for pool in ("flask", "charm"):
+        tier = by_pool[pool]["tiers"][0]
+        assert tier["affixKo"] == "넉넉한"
+        assert tier["level"] == 22
+        assert tier["pobLevel"] == 20
+        assert tier["stats"] == ["(35-45)% increased Charges"]
+        assert tier["changedFromPob"] is True

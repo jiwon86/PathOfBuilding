@@ -185,8 +185,15 @@ export type DbAffixPool = "item" | "desecrated" | "jewel" | "flask" | "charm";
 export interface DbAffixTier {
   id: string;
   affix: string;
+  affixKo?: string;
   level: number;
+  pobLevel?: number;
   stats: string[];
+  statsKo?: string[];
+  pobStats?: string[];
+  changedFromPob?: boolean;
+  isNewInClient?: boolean;
+  clientVerified?: boolean;
   weights?: Record<string, number>;
   defences?: string[];
 }
@@ -208,13 +215,29 @@ export interface DbAffixItemType {
   defences: string[];
 }
 
+export interface DbAffixClientOverlay {
+  file: string;
+  targetGameVersion: string;
+  capturedAt?: number | null;
+  weightedTiers: number;
+  changedTiers: number;
+  newTiers: number;
+}
+
 export interface DbAffixesData {
   schemaVersion: number;
   game: GameId;
   pobVersion?: string | null;
-  counts: { families: number; tiers: number };
+  counts: {
+    families: number;
+    tiers: number;
+    weightedTiers?: number;
+    changedTiers?: number;
+    newTiers?: number;
+  };
   pools: DbAffixPool[];
   itemTypes: DbAffixItemType[];
   tags: string[];
   families: DbAffixFamily[];
+  clientOverlay?: DbAffixClientOverlay | null;
 }

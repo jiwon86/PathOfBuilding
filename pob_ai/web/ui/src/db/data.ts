@@ -36,7 +36,7 @@ export async function readIndex(game: GameId, signal: AbortSignal) {
 }
 // 스키마 확장(v5: 패치 디프 아이콘·한글명·구분 메타 일관 첨부 및 절대 정수 필드 numericPct 제거) 배포 시 CDN 구 캐시 우회
 export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=5";
-export const affixesPath = (game: GameId) => "/api/db/" + game + "/affixes?v=1";
+export const affixesPath = (game: GameId) => "/api/db/" + game + "/affixes?v=2";
 export const diffPath = (game: GameId, from: string, to: string) =>
   "/api/db/" + game + "/diff?" + new URLSearchParams({ from, to, v: "2" });
 

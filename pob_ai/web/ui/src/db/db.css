@@ -2581,3 +2581,247 @@
     padding-top: 0;
   }
 }
+
+/* ── 어픽스 1.0 실측 오버레이 · 변경 표시 · 크래프팅 목표 플래너 ───────── */
+.db-affixes-note.is-client-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #a6e3b6;
+  background: rgba(66, 160, 96, 0.14);
+  border-color: rgba(102, 200, 130, 0.42);
+}
+
+.db-affix-tool-btn.is-changed-toggle.is-active {
+  border-color: rgba(112, 206, 138, 0.72);
+  background: rgba(66, 160, 96, 0.22);
+  color: #baf0c8;
+  font-weight: 600;
+}
+
+.db-affix-row-wrap {
+  display: flex;
+  align-items: stretch;
+}
+
+.db-affix-row-wrap .db-affix-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.db-affix-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  flex-shrink: 0;
+  border: 0;
+  border-left: 1px solid rgba(132, 112, 78, 0.18);
+  background: transparent;
+  color: var(--db-dim);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.db-affix-pin-btn:hover:not(:disabled) {
+  background: rgba(214, 182, 124, 0.12);
+  color: var(--db-gold-bright);
+}
+
+.db-affix-pin-btn.is-active {
+  background: rgba(214, 182, 124, 0.2);
+  color: var(--db-gold-bright);
+}
+
+.db-affix-pin-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.db-affix-card.is-pinned {
+  border-color: rgba(214, 182, 124, 0.72);
+  box-shadow: 0 0 0 1px rgba(214, 182, 124, 0.22);
+}
+
+.db-affix-pill.is-client-changed {
+  background: rgba(224, 166, 72, 0.16);
+  border-color: rgba(224, 166, 72, 0.48);
+  color: #f4d08c;
+}
+
+.db-affix-pill.is-client-new {
+  background: rgba(74, 186, 118, 0.18);
+  border-color: rgba(102, 212, 140, 0.52);
+  color: #a6f0bc;
+}
+
+.db-affix-pill.is-pob-unverified {
+  background: rgba(154, 146, 134, 0.12);
+  border-color: rgba(154, 146, 134, 0.34);
+  color: #b7afa4;
+}
+
+.db-affix-table td.is-tier small.is-tier-badge-pob {
+  display: block;
+  font-size: 9px;
+  font-weight: 600;
+  margin-top: 1px;
+  color: #9e968b;
+}
+
+.db-affix-planner-pill.is-warn {
+  border-color: rgba(224, 166, 72, 0.55);
+  background: rgba(224, 166, 72, 0.14);
+  color: #f4d08c;
+}
+
+.db-affix-table tr.is-tier-changed td {
+  background: rgba(224, 166, 72, 0.055);
+}
+
+.db-affix-table td.is-tier small.is-tier-badge-chg,
+.db-affix-table td.is-tier small.is-tier-badge-new {
+  display: block;
+  font-size: 9.5px;
+  font-weight: 700;
+  margin-top: 1px;
+}
+
+.db-affix-table td.is-tier small.is-tier-badge-chg {
+  color: #f4d08c;
+}
+
+.db-affix-table td.is-tier small.is-tier-badge-new {
+  color: #9be8b4;
+}
+
+.db-affix-table .is-pob-old-line {
+  font-size: 11px;
+  color: #b48a8a;
+  margin-bottom: 2px;
+}
+
+.db-affix-table .is-pob-old-line span {
+  font-size: 10px;
+  color: var(--db-dim);
+}
+
+.db-affix-table .is-pob-old {
+  color: #c88787;
+  text-decoration: line-through;
+}
+
+.db-affix-planner {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border-radius: 7px;
+  background: linear-gradient(180deg, rgba(214, 182, 124, 0.11) 0%, #15161c 100%);
+  border: 1px solid rgba(214, 182, 124, 0.48);
+}
+
+.db-affix-planner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.db-affix-planner-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--db-gold-bright);
+  font-size: 13px;
+}
+
+.db-affix-planner-count {
+  font-size: 11.5px;
+  color: var(--db-dim);
+}
+
+.db-affix-planner-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.db-affix-planner-pill {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(132, 112, 78, 0.35);
+  background: #13141a;
+  color: var(--db-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.db-affix-planner-pill.is-ilvl {
+  border-color: rgba(214, 182, 124, 0.5);
+  color: var(--db-gold-bright);
+  font-weight: 600;
+}
+
+.db-affix-planner-pill.is-odds {
+  border-color: rgba(102, 204, 134, 0.5);
+  color: #9ce6b4;
+  font-weight: 600;
+}
+
+.db-affix-planner-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.db-affix-planner-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #121319;
+  border: 1px solid rgba(132, 112, 78, 0.32);
+  font-size: 12px;
+  max-width: 100%;
+}
+
+.db-affix-planner-chip.is-prefix {
+  border-color: rgba(107, 166, 232, 0.42);
+}
+
+.db-affix-planner-chip.is-suffix {
+  border-color: rgba(212, 161, 90, 0.42);
+}
+
+.db-affix-planner-text {
+  color: #cadcf8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.db-affix-planner-sub {
+  font-size: 11px;
+  color: var(--db-dim);
+  white-space: nowrap;
+}
+
+.db-affix-planner-chip > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--db-dim);
+  cursor: pointer;
+  padding: 2px;
+}
+
+.db-affix-planner-chip > button:hover {
+  color: #f2a2a2;
+}

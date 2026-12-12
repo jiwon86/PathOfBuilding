@@ -29,6 +29,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -300,19 +301,43 @@ def inspect_client_overlays(
     poe2_version: str | None = None,
     poe2_revision: str | None = None,
 ) -> list[dict[str, Any]]:
-    """보관소의 GGPK 클라이언트 오버레이(client_gems_*.json.gz) 활성/자동 승격 상태를 점검한다."""
+    """보관소의 GGPK 젬·어픽스 오버레이 활성 및 자동 승격 상태를 점검한다."""
     poe2_history = repo_root / "pob_ai" / "web" / "data" / "db_history" / "poe2"
     if not poe2_history.is_dir():
         return []
     cur_ver = _parse_semver(poe2_version)
     results: list[dict[str, Any]] = []
-    for path in sorted(poe2_history.glob("client_gems_*.json.gz")):
+    paths = sorted(
+        p
+        for kind in ("gems", "affixes")
+        for p in poe2_history.glob(f"client_{kind}_*.json.gz")
+    )
+    for path in paths:
+        kind = path.name.split("_", 2)[1]
         try:
             payload = json.loads(gzip.decompress(path.read_bytes()))
-        except (OSError, ValueError) as exc:
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a client overlay object")
+            counts = payload.get("counts")
+            if kind == "affixes":
+                entries = payload.get("mods")
+                if not isinstance(entries, dict):
+                    raise ValueError("Expected an affix overlay with a mods object")
+                if not isinstance(counts, dict) or any(
+                    type(counts.get(field)) is not int
+                    or not 0 <= counts[field] <= len(entries)
+                    for field in ("modsWeighted", "modsChangedFromPob")
+                ):
+                    raise ValueError("Invalid modsWeighted or modsChangedFromPob count")
+                entry_count = len(entries)
+            else:
+                entries = payload.get("entries")
+                entry_count = len(entries) if isinstance(entries, list) else 0
+        except (OSError, EOFError, ValueError, zlib.error) as exc:
             results.append(
                 {
                     "file": path.name,
+                    "kind": kind,
                     "status": "invalid",
                     "reason": str(exc),
                 }
@@ -344,16 +369,15 @@ def inspect_client_overlays(
                 status = "stale_revision"
                 reason = f"basePobRevision 불일치({base_rev.strip()[:10]} != {poe2_revision[:10]})"
         provenance = payload.get("provenance")
-        counts = payload.get("counts")
-        entries = payload.get("entries")
         alt_q = provenance.get("altQuality") if isinstance(provenance, dict) else None
         results.append(
             {
                 "file": path.name,
+                "kind": kind,
                 "status": status,
                 "reason": reason,
                 "policy": policy if isinstance(policy, dict) else None,
-                "entryCount": len(entries) if isinstance(entries, list) else 0,
+                "entryCount": entry_count,
                 "counts": counts if isinstance(counts, dict) else None,
                 "matched": provenance.get("matched")
                 if isinstance(provenance, dict)
@@ -384,6 +408,8 @@ def inspect_gap_dashboard(
     }
     active_changed_gems = 0
     active_alt_quality_gems = 0
+    mods_weighted = 0
+    mods_changed = 0
     active_counts = {"buff": 0, "nerf": 0, "adjusted": 0, "added": 0, "removed": 0}
     matched_gems: int | None = None
     compared_gems: int | None = None
@@ -391,6 +417,11 @@ def inspect_gap_dashboard(
         st = str(ov.get("status") or "invalid")
         overlay_status_counts[st] = overlay_status_counts.get(st, 0) + 1
         if st == "active":
+            if ov.get("kind") == "affixes":
+                counts = ov.get("counts") or {}
+                mods_weighted += int(counts.get("modsWeighted") or 0)
+                mods_changed += int(counts.get("modsChangedFromPob") or 0)
+                continue
             active_changed_gems += int(ov.get("entryCount") or 0)
             if isinstance(ov.get("altQualityChangedGems"), int):
                 active_alt_quality_gems += int(ov["altQualityChangedGems"])
@@ -505,6 +536,8 @@ def inspect_gap_dashboard(
         "clientOverlays": {
             "statusCounts": overlay_status_counts,
             "activeChangedGems": active_changed_gems,
+            "modsWeighted": mods_weighted,
+            "modsChangedFromPob": mods_changed,
             "activeCounts": active_counts,
             "activeAltQualityChangedGems": active_alt_quality_gems,
             "matchedGems": matched_gems,
@@ -841,7 +874,8 @@ def _print_check_human(report: dict[str, Any]) -> None:
         print(
             f"  GGPK 오버레이   : active={st_counts.get('active', 0)} · "
             f"retired={st_counts.get('retired', 0)} · stale={st_counts.get('stale_revision', 0)} "
-            f"(1.0 젬 변경 {co.get('activeChangedGems', 0)}건 / 젬링 추가 퀄리티 {co.get('activeAltQualityChangedGems', 0)}건)"
+            f"(1.0 젬 변경 {co.get('activeChangedGems', 0)}건 / 젬링 추가 퀄리티 {co.get('activeAltQualityChangedGems', 0)}건 / "
+            f"적격 베이스를 확인한 어픽스 {co.get('modsWeighted', 0)}건 / 수치·레벨 변경 {co.get('modsChangedFromPob', 0)}건)"
         )
         groups = ", ".join(eo.get("groups") or ()) or "-"
         print(

@@ -9,11 +9,23 @@ import {
   parseCsdBlocks, readDatTable,
 } from './ggpk/lib.mjs';
 
-const FAMILIES = ['Two Hand Mace', 'Body Armour'];
+const ITEM_TYPES = new Set([
+  'Body Armour', 'Helmet', 'Gloves', 'Boots', 'Shield', 'Focus', 'Quiver', 'Ring', 'Amulet', 'Belt',
+  'Bow', 'Crossbow', 'Wand', 'Staff', 'Quarterstaff', 'Sceptre', 'Spear', 'Flail', 'Talisman',
+  'Dagger', 'Claw', 'One Hand Axe', 'One Hand Mace', 'One Hand Sword', 'Two Hand Axe',
+  'Two Hand Mace', 'Two Hand Sword', 'Trap Tool', 'Jewel', 'Flask', 'Charm',
+]);
+const CLASS_TYPES = {
+  TowerShield: 'Shield', Targe: 'Shield', CrestShield: 'Shield', Buckler: 'Shield',
+  Warstaff: 'Quarterstaff', TrapTool: 'Trap Tool', LifeFlask: 'Flask', ManaFlask: 'Flask', UtilityFlask: 'Charm',
+};
+const ITEM_DOMAIN = 1, FLASK_CHARM_DOMAIN = 2, JEWEL_DOMAIN = 11, DESECRATED_DOMAIN = 28;
+const BASE_DOMAINS = new Set([ITEM_DOMAIN, FLASK_CHARM_DOMAIN, JEWEL_DOMAIN]);
+const MOD_DOMAINS = new Set([...BASE_DOMAINS, DESECRATED_DOMAIN]);
 const STAT_SLOTS = Array.from({ length: 8 }, (_, i) => 'Stat' + (i + 1));
 const CSD = 'Data/StatDescriptions/stat_descriptions.csd';
 const TABLES = {
-  BaseItemTypes: ['Id', 'Name', 'ItemClass', 'InheritsFrom', 'DropLevel', 'Tags', 'Implicit_Mods'],
+  BaseItemTypes: ['Id', 'Name', 'ItemClass', 'InheritsFrom', 'DropLevel', 'Tags', 'Implicit_Mods', 'ModDomain', 'Unmodifiable'],
   ItemClasses: ['Id'], Tags: ['Id'], Stats: ['Id'], ModFamily: ['Id'], ModType: ['Name'],
   Mods: ['Id', 'Name', 'Domain', 'GenerationType', 'Level', 'ModType', 'Families', 'Tags',
     'ImplicitTags', 'SpawnWeight_Tags', 'SpawnWeight_Values', 'GenerationWeight_Tags',
@@ -77,30 +89,38 @@ export async function inheritedTags(name, read, cache = new Map(), ancestors = n
   return result;
 }
 
+function craftingFamily(row, classes) {
+  if (row.Unmodifiable || !BASE_DOMAINS.has(row.ModDomain)) return null;
+  const itemClass = lookup(classes, row.ItemClass);
+  const family = CLASS_TYPES[itemClass] ?? itemClass;
+  return ITEM_TYPES.has(family) ? family : null;
+}
+
 function collectBases(tables, templates, koNames) {
   const weapons = new Map(tables.WeaponTypes.map(row => [row.BaseItemType, row]));
   const armours = new Map(tables.ArmourTypes.map(row => [row.BaseItemType, row]));
   const attributes = new Map(tables.AttributeRequirements.map(row => [row.BaseItemType, row]));
   const result = [];
   for (const [index, row] of tables.BaseItemTypes.entries()) {
-    const family = lookup(tables.ItemClasses, row.ItemClass);
-    if (!FAMILIES.includes(family)) continue;
+    let family = craftingFamily(row, tables.ItemClasses);
+    if (!family) continue;
     const tags = new Set([...templates.get(row.InheritsFrom), ...row.Tags.map(i => lookup(tables.Tags, i))]);
     for (const i of row.Implicit_Mods) {
       for (const tag of lookup(tables.Mods, i, 'Tags')) tags.add(lookup(tables.Tags, tag));
     }
-    const component = family === 'Body Armour' ? armours.get(index) : weapons.get(index);
+    if (family === 'Staff' && tags.has('warstaff')) family = 'Quarterstaff';
+    if (family === 'Jewel' && (tags.has('radius_jewel') || tags.has('abyss_jewel') ||
+      ['strjewel', 'dexjewel', 'intjewel'].filter(tag => tags.has(tag)).length !== 1)) continue;
+    const component = armours.get(index) ?? weapons.get(index);
     const { BaseItemType, ...baseStats } = component ?? {};
     const req = attributes.get(index);
-    const level = Math.max((component || req) && row.DropLevel > 4 ? row.DropLevel : 1,
+    const usesDropLevel = family === 'Flask' || family === 'Charm' ? row.DropLevel > 2 : (component || req) && row.DropLevel > 4;
+    const level = Math.max(usesDropLevel ? row.DropLevel : 1,
       ...row.Implicit_Mods.map(i => Math.floor(lookup(tables.Mods, i, 'Level') * 0.8)));
-    result.push({ id: row.Id, name: row.Name, nameKo: koNames.get(row.Id) || null, family,
+    result.push({ id: row.Id, name: row.Name, nameKo: koNames.get(row.Id) || null, family, domain: row.ModDomain,
       dataRow: index, dropLevel: row.DropLevel, inheritsFrom: row.InheritsFrom, tags: [...tags].sort(),
       requirements: { level, str: req?.ReqStr ?? 0, dex: req?.ReqDex ?? 0, int: req?.ReqInt ?? 0 },
       implicitModIds: row.Implicit_Mods.map(i => lookup(tables.Mods, i)), baseStats: component ? baseStats : null });
-  }
-  for (const family of FAMILIES) {
-    if (!result.some(b => b.family === family)) throw new Error('No client bases for ' + family);
   }
   return result;
 }
@@ -112,7 +132,7 @@ function affix(row, index, tables, koNames) {
     const [min, max] = row[slot + 'Value'];
     stats.push({ id: lookup(tables.Stats, row[slot]), min, max });
   }
-  return { id: row.Id, dataRow: index, type: row.GenerationType === 1 ? 'Prefix' : 'Suffix',
+  return { id: row.Id, dataRow: index, domain: row.Domain, type: row.GenerationType === 1 ? 'Prefix' : 'Suffix',
     name: row.Name, nameKo: koNames.get(row.Id) || null, minItemLevel: row.Level,
     group: lookup(tables.ModType, row.ModType, 'Name'), families: row.Families.map(i => lookup(tables.ModFamily, i)),
     tags: row.Tags.map(i => lookup(tables.Tags, i)), implicitTags: row.ImplicitTags.map(i => lookup(tables.Tags, i)),
@@ -121,23 +141,19 @@ function affix(row, index, tables, koNames) {
     stats };
 }
 
-function spawnWeight(mod, tags) {
-  const weight = mod.spawnWeights.find(entry => tags.has(entry.tag))?.weight ?? 0;
-  const multiplier = mod.generationWeights.find(entry => tags.has(entry.tag))?.weight ?? 100;
-  return weight * multiplier / 100;
-}
-
 // Rank eligible natural affixes on this tag set. Equal ilvl shares a rank.
 // This is derived from the levels; Mods.datc64 has no named display-tier column.
 export function makePool(mods, tags) {
   const series = new Map();
   const entries = [];
   for (const mod of mods) {
-    const weight = spawnWeight(mod, tags);
+    const spawnWeight = mod.spawnWeights.find(entry => tags.has(entry.tag))?.weight ?? 0;
+    const multiplier = mod.generationWeights.find(entry => tags.has(entry.tag))?.weight ?? 100;
+    const weight = spawnWeight * multiplier / 100;
     if (weight <= 0) continue;
     const key = JSON.stringify([mod.type, mod.group, mod.stats.map(stat => stat.id)]);
     if (!series.has(key)) series.set(key, []);
-    const entry = { modId: mod.id, weight, tier: null };
+    const entry = { modId: mod.id, spawnWeight, weight, tier: null };
     series.get(key).push([mod.minItemLevel, entry]);
     entries.push(entry);
   }
@@ -172,27 +188,31 @@ export function buildPilot(tables, templates, ko, csd) {
   const bases = collectBases(tables, templates, ko.BaseItemTypes);
   const catalogue = [];
   for (const [index, row] of tables.Mods.entries()) {
-    if (row.Domain === 1 && (row.GenerationType === 1 || row.GenerationType === 2)) {
+    if (MOD_DOMAINS.has(row.Domain) && (row.GenerationType === 1 || row.GenerationType === 2)) {
       catalogue.push(affix(row, index, tables, ko.Mods));
     }
   }
   const pools = [];
+  const catalogueByDomain = new Map();
   const byTags = new Map();
   const eligible = new Set();
   for (const base of bases) {
-    const key = JSON.stringify(base.tags);
+    const key = JSON.stringify([base.domain, base.tags]);
     if (!byTags.has(key)) {
-      const rolls = makePool(catalogue, new Set(base.tags));
+      const mayDesecrate = base.domain === ITEM_DOMAIN || base.domain === JEWEL_DOMAIN;
+      if (!catalogueByDomain.has(base.domain)) catalogueByDomain.set(base.domain,
+        catalogue.filter(mod => mod.domain === base.domain || (mayDesecrate && mod.domain === DESECRATED_DOMAIN)));
+      const rolls = makePool(catalogueByDomain.get(base.domain), new Set(base.tags));
       byTags.set(key, pools.length);
-      pools.push({ tags: base.tags, rolls });
+      pools.push({ domain: base.domain, tags: base.tags, rolls });
       for (const roll of rolls) eligible.add(roll.modId);
     }
     base.affixPool = byTags.get(key);
   }
   const mods = catalogue.filter(mod => eligible.has(mod.id));
-  if (!mods.length) throw new Error('No rollable affixes for the pilot equipment');
+  if (!mods.length) throw new Error('No eligible item affixes in the client tables');
   const statDescriptions = linkDescriptions(csd, mods);
-  return { bases, mods, pools, statDescriptions };
+  return { families: [...new Set(bases.map(b => b.family))].sort(), bases, mods, pools, statDescriptions };
 }
 
 async function main() {
@@ -223,23 +243,23 @@ async function main() {
       return bytes;
     };
     for (const row of tables.BaseItemTypes) {
-      if (FAMILIES.includes(lookup(tables.ItemClasses, row.ItemClass))) {
+      if (craftingFamily(row, tables.ItemClasses)) {
         await inheritedTags(row.InheritsFrom, readTemplate, templates);
       }
     }
     const csd = await loader.tryGetFileContents(CSD);
     if (!csd) throw new Error('Missing ' + CSD);
     sources.push({ path: CSD, sha256: digest(csd) });
-    const pack = { schemaVersion: 1, game: 'poe2', families: FAMILIES,
+    const pack = { schemaVersion: 1, game: 'poe2',
       provenance: { copyright: 'Grinding Gear Games', archive: { format: disk ? 'bundles2' : 'ggpk',
         size: stat.isFile() ? stat.size : null, lastModifiedUtc: stat.mtime.toISOString() },
         datSchemaVersion: runtime.schema.version, schemaSha256: digest(await fs.readFile(values.schema)), sources },
-      scope: { bases: 'All client definitions in the two ItemClasses; drop availability is unverified.',
-        mods: 'Domain 1 natural prefixes and suffixes with positive weight on at least one pilot base, before item-level filtering.',
+      scope: { bases: 'Modifiable bases in crafting domains 1, 2 and 11: equipment, regular single-colour jewels, flasks and charms in BaseItemTypes. Static definitions do not establish availability in play.',
+        mods: 'Positive first-match eligibility on a compatible base. Domains 1, 2, 11 and 28 cover equipment, flasks/charms, jewels and desecrated affixes. Item-level filtering is separate.',
         tier: 'Derived per base tag set, affix type, ModType and ordered stat IDs; rank 1 is the highest distinct minimum item level.',
-        weights: 'First matching spawn tag times first matching generation multiplier / 100.',
+        weights: 'spawnWeight is the first matching integer in Mods.SpawnWeight_Values; weight includes the first matching generation multiplier / 100. Client eligibility does not provide server-side roll probabilities.',
         descriptions: 'Original English and Korean CSD variants including value predicates and transforms; referenced by descriptionIds.',
-        baseRequirements: 'Attributes from AttributeRequirements. The comparable level follows the PoB equipment exporter: drop level above 4 and floor(0.8 x implicit mod level), minimum 1.' },
+        baseRequirements: 'Attributes from AttributeRequirements. Comparable level uses drop level above 2 for flasks/charms or above 4 for bases with weapon/armour/attribute data, and floor(0.8 x implicit mod level), minimum 1.' },
       ...buildPilot(tables, templates, ko, csd) };
     await fs.writeFile(values.out, JSON.stringify(pack));
   } finally {

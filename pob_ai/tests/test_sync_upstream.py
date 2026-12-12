@@ -207,21 +207,55 @@ def test_inspect_client_overlays_detects_active_stale_and_retired(
     (poe2_hist / "client_gems_1_0.json.gz").write_bytes(
         gzip.compress(json.dumps(payload).encode("utf-8"))
     )
+    affixes = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "overlayPolicy": payload["overlayPolicy"],
+        "mods": {"Life": {"weights": {"Ring": 1}}},
+        "counts": {"modsWeighted": 1, "modsChangedFromPob": 1},
+    }
+    (poe2_hist / "client_affixes_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(affixes).encode("utf-8"))
+    )
 
     active = su.inspect_client_overlays(
         tmp_path, poe2_version="0.24.0", poe2_revision="a" * 40
     )
-    assert active[0]["status"] == "active"
+    assert {o["kind"]: (o["status"], o["entryCount"]) for o in active} == {
+        "affixes": ("active", 1),
+        "gems": ("active", 0),
+    }
 
     stale = su.inspect_client_overlays(
         tmp_path, poe2_version="0.24.0", poe2_revision="b" * 40
     )
-    assert stale[0]["status"] == "stale_revision"
+    assert {o["status"] for o in stale} == {"stale_revision"}
 
     retired = su.inspect_client_overlays(
         tmp_path, poe2_version="0.25.0", poe2_revision="c" * 40
     )
-    assert retired[0]["status"] == "retired"
+    assert {o["status"] for o in retired} == {"retired"}
+    for overlays, expected in [(active, 1), (stale, 0), (retired, 0)]:
+        counts = su.inspect_gap_dashboard(tmp_path, client_overlays=overlays)[
+            "clientOverlays"
+        ]
+        assert counts["modsWeighted"] == counts["modsChangedFromPob"] == expected
+        assert counts["activeChangedGems"] == 0
+    affixes["counts"]["modsWeighted"] = "unknown"
+    (poe2_hist / "client_affixes_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(affixes).encode("utf-8"))
+    )
+    damaged = su.inspect_client_overlays(tmp_path)
+    assert {o["kind"]: o["status"] for o in damaged} == {
+        "affixes": "invalid",
+        "gems": "active",
+    }
+    assert (
+        su.inspect_gap_dashboard(tmp_path, client_overlays=damaged)["clientOverlays"][
+            "modsWeighted"
+        ]
+        == 0
+    )
 
 
 def test_inspect_gap_dashboard_summarizes_overlays_engine_and_golden(
@@ -270,12 +304,21 @@ def test_inspect_gap_dashboard_summarizes_overlays_engine_and_golden(
                 "matched": 828,
                 "compared": 822,
                 "altQualityChangedGems": 37,
-            }
+            },
+            {
+                "kind": "affixes",
+                "status": "active",
+                "entryCount": 64,
+                "counts": {"modsWeighted": 64, "modsChangedFromPob": 12},
+            },
         ],
     )
-    assert dashboard["clientOverlays"]["statusCounts"]["active"] == 1
+    assert dashboard["clientOverlays"]["statusCounts"]["active"] == 2
     assert dashboard["clientOverlays"]["activeChangedGems"] == 143
     assert dashboard["clientOverlays"]["activeAltQualityChangedGems"] == 37
+    assert dashboard["clientOverlays"]["modsWeighted"] == 64
+    assert dashboard["clientOverlays"]["modsChangedFromPob"] == 12
+    assert dashboard["clientOverlays"]["matchedGems"] == 828
     assert dashboard["engineOverlays"]["groupCount"] == 2
     assert dashboard["engineOverlays"]["groups"] == [
         "poe2_release_tree",

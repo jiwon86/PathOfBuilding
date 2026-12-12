@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
+from datetime import datetime
+from decimal import Decimal
+import gzip
 from hashlib import sha256
 import json
 from math import floor
@@ -20,6 +23,7 @@ from pob_ai.engine import default_poe2_repo_root
 from pob_ai.scripts.ggpk_runtime import (
     DEFAULT_RUNTIME_DIR,
     GgpkRuntimeError,
+    atomic_write,
     discover_client_archive,
     ensure_extractor_runtime,
     ensure_schema_file,
@@ -29,7 +33,70 @@ from pob_ai.scripts.ggpk_runtime import (
 )
 
 EXTRACTOR = Path(__file__).with_name("ggpk_mods_extract.mjs")
-BASE_FILES = {"Two Hand Mace": "Bases/mace.lua", "Body Armour": "Bases/body.lua"}
+BASE_FILES = (
+    "amulet",
+    "axe",
+    "belt",
+    "body",
+    "boots",
+    "bow",
+    "claw",
+    "crossbow",
+    "dagger",
+    "flail",
+    "flask",
+    "focus",
+    "gloves",
+    "helmet",
+    "jewel",
+    "mace",
+    "quiver",
+    "ring",
+    "sceptre",
+    "shield",
+    "spear",
+    "staff",
+    "sword",
+    "talisman",
+    "traptool",
+    "wand",
+)
+MOD_FILES = {
+    "item": "ModItem.lua",
+    "desecrated": "ModVeiled.lua",
+    "jewel": "ModJewel.lua",
+    "flask": "ModFlask.lua",
+    "charm": "ModCharm.lua",
+}
+OVERLAY_POLICY = {
+    "basePobRevision": "54cf4ba6f1430d06678a56c94f56837f4b112da2",
+    "basePobVersion": "0.24.0",
+    "targetGameVersion": "1.0.0",
+    "retiresAtPobVersion": "0.25.0",
+}
+CLIENT_SOURCES_SHA256_1_0 = (
+    "e5988839532903a8eec6358cab2d6afd5d80c4a386a0b4ff43fee162f95b35af"
+)
+CLIENT_CAPTURED_AT_1_0 = datetime.fromisoformat("2026-12-12T01:28:05+00:00")
+
+# Order agrees with the affix exporter's classification of a single base in db.lua.
+DEFENCE_TAGS = {
+    "str_dex_int_armour": "ar_ev_es",
+    "str_dex_armour": "ar_ev",
+    "str_int_armour": "ar_es",
+    "dex_int_armour": "ev_es",
+    "str_armour": "ar",
+    "dex_armour": "ev",
+    "int_armour": "es",
+    "ward_armour": "ward",
+    "str_dex_shield": "ar_ev",
+    "str_int_shield": "ar_es",
+    "dex_int_shield": "ev_es",
+    "str_shield": "ar",
+    "dex_shield": "ev",
+    "int_shield": "es",
+}
+JEWEL_TAGS = {"strjewel": "ruby", "dexjewel": "emerald", "intjewel": "sapphire"}
 
 
 def _lua_array(table) -> list:
@@ -60,35 +127,39 @@ def read_pob_catalogue(repo: Path) -> tuple[dict, dict, dict]:
             raise ValueError(f"Invalid PoB catalogue {relative}: {error}") from error
 
     bases = {}
-    for family, name in BASE_FILES.items():
+    for name in BASE_FILES:
         table = lua.table()
-        load_file(name)(table)
+        load_file(f"Bases/{name}.lua")(table)
         for key, row in table.items():
-            if row.type == family:
-                component = row.weapon if row.weapon is not None else row.armour
-                bases[key] = {
-                    "family": family,
-                    "name": row.name,
-                    "requirements": {
-                        k: row.req[k] or default
-                        for k, default in (
-                            ("level", 1),
-                            ("str", 0),
-                            ("dex", 0),
-                            ("int", 0),
-                        )
-                    },
-                    "tags": sorted(k for k, enabled in row.tags.items() if enabled),
-                    "component": dict(component.items())
-                    if component is not None
-                    else None,
-                }
-        if not any(b["family"] == family for b in bases.values()):
-            raise ValueError(f"No {family} definitions in {name}")
+            tags = sorted(k for k, enabled in row.tags.items() if enabled)
+            family = row.type
+            if family == "Jewel" and (
+                row.subType in ("Abyss", "Charm", "Radius")
+                or len({"strjewel", "dexjewel", "intjewel"}.intersection(tags)) != 1
+            ):
+                continue
+            if family == "Staff" and (row.subType == "Warstaff" or "warstaff" in tags):
+                family = "Quarterstaff"
+            if family == "TrapTool":
+                family = "Trap Tool"
+            component = row.weapon if row.weapon is not None else row.armour
+            bases[key] = {
+                "family": family,
+                "name": row.name,
+                "tags": tags,
+                "requirements": {
+                    k: row.req[k] or default
+                    for k, default in (("level", 1), ("str", 0), ("dex", 0), ("int", 0))
+                },
+                "component": dict(component.items()) if component is not None else None,
+            }
     mods = {}
-    for key, row in load_file("ModItem.lua").items():
-        if row.type in ("Prefix", "Suffix"):
-            mods[key] = {
+    for pool, filename in MOD_FILES.items():
+        mods[pool] = {}
+        for key, row in load_file(filename).items():
+            if row.type not in ("Prefix", "Suffix"):
+                continue
+            mods[pool][key] = {
                 "type": row.type,
                 "name": row.affix,
                 "group": row.group,
@@ -101,8 +172,8 @@ def read_pob_catalogue(repo: Path) -> tuple[dict, dict, dict]:
                 "implicitTags": sorted(_lua_array(row.modTags)),
                 "lines": _lua_array(row),
             }
-    if not mods:
-        raise ValueError("Empty PoB affix catalogue")
+        if not mods[pool]:
+            raise ValueError(f"Empty PoB affix catalogue: {filename}")
     git = ["git", "-C", str(repo), "rev-parse"]
     root, revision = subprocess.check_output(
         [*git, "--show-toplevel", "HEAD"], text=True
@@ -140,7 +211,7 @@ def _base_stats(base: dict) -> dict:
     raw = base["baseStats"]
     if raw is None:
         return {}
-    if base["family"] == "Body Armour":
+    if "Armour" in raw:
         return {
             key: raw[key] for key in ("Armour", "Evasion", "EnergyShield", "Ward")
         } | {
@@ -157,36 +228,46 @@ def _base_stats(base: dict) -> dict:
     return stats
 
 
-def _in_range(rule: str, value: int) -> bool:
+def _predicate_match(rule: str, values: tuple[int, int]) -> str:
+    low, high = sorted(values)
     if rule == "#":
-        return True
+        return "all"
     if rule.startswith("!"):
-        return value != int(rule[1:])
-    if "|" in rule:
-        low, high = rule.split("|")
-        return (low == "#" or int(low) <= value) and (high == "#" or value <= int(high))
-    return value == int(rule)
+        if low <= int(rule[1:]) <= high:
+            return "none" if low == high else "partial"
+        return "all"
+    left, _, right = rule.partition("|")
+    start = low if left == "#" else int(left)
+    end = high if right == "#" else int(right or left)
+    if end < low or high < start:
+        return "none"
+    return "all" if start <= low and high <= end else "partial"
 
 
 PLACEHOLDER = re.compile(r"\{(\d+)(?::(\+?d))?\}")
 
 
-def _english_line(description: dict, stats: dict) -> str | None:
+def _csd_line(description: dict, stats: dict, language: str) -> str | None:
     """Render directly comparable integer ranges; retain every other CSD form in the pack."""
     # PoB Export/statdesc.lua describeStats sets a missing companion stat to 0.
     values = [stats.get(key, (0, 0)) for key in description["statIds"]]
-    for variant in description["en"]:
+    for variant in description[language]:
         rules = variant["prefix"].split()
         if len(rules) != len(values) or any(
             not re.fullmatch(r"#|!-?\d+|-?\d+|(?:#|-?\d+)\|(?:#|-?\d+)", rule)
             for rule in rules
         ):
             return None
-        if not all(_in_range(rule, low) for rule, (low, _) in zip(rules, values)):
+        matches = [
+            _predicate_match(rule, value)
+            for rule, value in zip(rules, values, strict=True)
+        ]
+        if "none" in matches:
             continue
-        if variant["suffix"] or not all(
-            _in_range(rule, high) for rule, (_, high) in zip(rules, values)
-        ):
+        if "partial" in matches or variant["suffix"] or variant.get("multiline"):
+            return None
+
+        if any(int(m[1]) >= len(values) for m in PLACEHOLDER.finditer(variant["text"])):
             return None
 
         def replace(match):
@@ -195,13 +276,170 @@ def _english_line(description: dict, stats: dict) -> str | None:
             return sign + (str(low) if low == high else f"({low}-{high})")
 
         plain = re.sub(
-            r"\[([^|\]]+)(?:\|([^\]]+))?\]", lambda m: m[2] or m[1], variant["text"]
+            r"\[([^|\[\]]+)(?:\|([^|\[\]]+))?\]",
+            lambda m: m[2] or m[1],
+            variant["text"],
         )
         rendered = PLACEHOLDER.sub(replace, plain)
-        if "{" in rendered or "}" in rendered:
+        if (
+            not rendered.strip()
+            or re.search(r"[{}\[\]#|]|%\d|\\[a-zA-Z]|\r|\n", rendered)
+            or (language == "ko" and not re.search("[가-힣]", rendered))
+        ):
             return None
         return rendered
     return None
+
+
+def _render_mod(mod: dict, descriptions: list[dict], language: str) -> list[str] | None:
+    ranges = {s["id"]: (s["min"], s["max"]) for s in mod["stats"]}
+    covered = set()
+    lines = []
+    for index in mod["descriptionIds"]:
+        description = descriptions[index]
+        members = ranges.keys() & description["statIds"]
+        if covered & members:
+            return None
+        line = _csd_line(description, ranges, language)
+        if line is None:
+            return None
+        covered.update(members)
+        lines.append(line)
+    return lines if lines and covered == ranges.keys() else None
+
+
+ROLL_NUMBER = re.compile(r"\((-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)\)|(-?\d+(?:\.\d+)?)")
+
+
+def _numeric_ranges(lines: list[str]) -> dict:
+    """Group roll values by their surrounding text so wording alone cannot imply a change."""
+    result = defaultdict(list)
+    for line in lines:
+        values = tuple(
+            (Decimal(a or v), Decimal(b or v)) for a, b, v in ROLL_NUMBER.findall(line)
+        )
+        if values:
+            shape = " ".join(ROLL_NUMBER.sub("#", line.casefold()).split())
+            result[shape].append(values)
+    return {shape: sorted(rows) for shape, rows in result.items()}
+
+
+def overlay_mods(pack: dict, pob_mods: dict) -> dict:
+    profiles = {(b["family"], b["affixPool"]) for b in pack["bases"]}
+    available = defaultdict(set)
+    eligible = defaultdict(set)
+    weights = defaultdict(dict)
+    for family, index in sorted(profiles):
+        profile = pack["pools"][index]
+        tags = set(profile["tags"])
+        defence_tags = JEWEL_TAGS if family == "Jewel" else DEFENCE_TAGS
+        defence = next(
+            (code for tag, code in defence_tags.items() if tag in tags), None
+        )
+        if defence:
+            available[family].add(defence)
+        for roll in profile["rolls"]:
+            key = roll["modId"]
+            weights[key][family] = max(weights[key].get(family, 0), roll["spawnWeight"])
+            if defence:
+                eligible[key].add(defence)
+
+    baseline = {key: row for pool in pob_mods.values() for key, row in pool.items()}
+    result = {}
+    for key, mod in sorted(_by_id(pack["mods"]).items()):
+        item_weights = weights[key]
+        if not item_weights:
+            raise ValueError(f"Client mod has no eligible base: {key}")
+        pool = {
+            1: "item",
+            11: "jewel",
+            28: "desecrated",
+            2: "flask" if "Flask" in item_weights else "charm",
+        }[mod["domain"]]
+        previous = pob_mods.get(pool, {}).get(key) or baseline.get(key)
+        row = {
+            "pool": pool,
+            "type": mod["type"],
+            "group": mod["group"],
+            "affix": mod["name"],
+            "affixKo": mod["nameKo"],
+            "level": mod["minItemLevel"],
+            "weights": item_weights,
+            "changedFromPob": False,
+            "isNewInClient": previous is None,
+        }
+        possible = set().union(*(available[family] for family in item_weights))
+        if eligible[key] and eligible[key] < possible:
+            row["defences"] = sorted(eligible[key])
+        for lang, field in (("en", "statsEn"), ("ko", "statsKo")):
+            if lines := _render_mod(mod, pack["statDescriptions"], lang):
+                row[field] = lines
+        if previous is not None:
+            original = _numeric_ranges(previous["lines"])
+            client = _numeric_ranges(row.get("statsEn", []))
+            changed = any(
+                len(client[shape]) == len(original[shape])
+                and client[shape] != original[shape]
+                for shape in client.keys() & original.keys()
+            )
+            if changed or previous["minItemLevel"] != row["level"]:
+                row["changedFromPob"] = True
+                if previous["lines"]:
+                    row["pobStatsEn"] = previous["lines"]
+        result[key] = row
+    return result
+
+
+def write_release_overlay(
+    path: Path, pack: dict, pob_mods: dict, pob_provenance: dict
+) -> dict:
+    provenance = pack["provenance"]
+    files = sorted((s["path"], s["sha256"]) for s in provenance["sources"])
+    digest = sha256(json_bytes(files)).hexdigest()
+    if digest != CLIENT_SOURCES_SHA256_1_0:
+        raise ValueError(
+            "Client source files differ from the recorded PoE 2 1.0 affix release"
+        )
+    if (
+        pob_provenance["revision"] != OVERLAY_POLICY["basePobRevision"]
+        or pob_provenance["catalogueFilesModified"]
+    ):
+        raise ValueError(
+            "The 1.0 affix overlay requires the unmodified pinned PoB 0.24 catalogue"
+        )
+    mods = overlay_mods(pack, pob_mods)
+    counts = {
+        "itemTypes": len(pack["families"]),
+        "modsTotal": len(pack["mods"]),
+        "modsWeighted": len(mods),
+        "modsChangedFromPob": sum(m["changedFromPob"] for m in mods.values()),
+        "modsNewInClient": sum(m["isNewInClient"] for m in mods.values()),
+    }
+    overlay = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "targetGameVersion": OVERLAY_POLICY["targetGameVersion"],
+        "capturedAt": int(CLIENT_CAPTURED_AT_1_0.timestamp()),
+        "overlayPolicy": OVERLAY_POLICY,
+        "provenance": {
+            **provenance,
+            "clientSourcesSha256": digest,
+            "pob": pob_provenance,
+            "capturedAtSource": "First local capture of the 1.0 client tables (UTC)",
+            "scope": pack["scope"]["bases"],
+            "weights": "Maximum positive first matching Mods.SpawnWeight_Values integer across eligible base tag profiles of the item type. In this release 0/1 records eligibility only. Server-side relative rarity and roll probabilities are unknown.",
+            "stats": "Complete directly renderable English and Korean client descriptions are included per language. Changes compare matching numeric wording or required item level with the pinned PoB catalogue.",
+        },
+        "counts": counts,
+        "mods": mods,
+    }
+    data = gzip.compress(json_bytes(overlay), mtime=0)
+    if len(data) > 500_000:
+        raise ValueError(
+            f"Affix overlay exceeds the release size limit: {len(data)} bytes"
+        )
+    atomic_write(path, data)
+    return counts
 
 
 def _coverage(client: set, pob: set) -> dict:
@@ -235,9 +473,19 @@ def compare_catalogues(pack: dict, pob_bases: dict, pob_mods: dict) -> dict:
     client_pools = [
         {r["modId"]: r["weight"] for r in p["rolls"]} for p in pack["pools"]
     ]
+    sources = {
+        "Flask": pob_mods.get("flask", {}),
+        "Charm": pob_mods.get("charm", {}),
+        "Jewel": {**pob_mods.get("jewel", {}), **pob_mods.get("desecrated", {})},
+    }
+    equipment = {**pob_mods.get("item", {}), **pob_mods.get("desecrated", {})}
+    profiles = {k: (b["family"], frozenset(b["tags"])) for k, b in pob_bases.items()}
     pob_pools = {
-        tags: _pool(pob_mods, tags)
-        for tags in {frozenset(b["tags"]) for b in pob_bases.values()}
+        (family, tags): _pool(sources.get(family, equipment), tags)
+        for family, tags in set(profiles.values())
+    }
+    references = {
+        key: row for pool in reversed(pob_mods.values()) for key, row in pool.items()
     }
     pob_eligible = set().union(*(p.keys() for p in pob_pools.values()))
     base_coverage = _coverage(set(bases), set(pob_bases))
@@ -249,21 +497,21 @@ def compare_catalogues(pack: dict, pob_bases: dict, pob_mods: dict) -> dict:
             {k: client[k] for k in ("family", "name", "tags", "requirements")}, pob
         )
         component = pob["component"]
-        if client["baseStats"] is None or component is None:
+        if (client["baseStats"] is None) != (component is None):
             differences["component"] = {"client": client["baseStats"], "pob": component}
-        else:
+        elif component is not None:
             stats = _base_stats(client)
             # The generated armour table omits zero defences and movement penalty.
             compared = (
                 {k: component.get(k, 0) for k in stats}
-                if client["family"] == "Body Armour"
+                if "Armour" in client["baseStats"]
                 else component
             )
             differences.update(_differences(stats, compared))
         if differences:
             base_diffs[key] = differences
         a = client_pools[client["affixPool"]]
-        b = pob_pools[frozenset(pob["tags"])]
+        b = pob_pools[profiles[key]]
         weights = _differences({k: a[k] for k in sorted(a.keys() & b.keys())}, b)
         if a.keys() != b.keys() or weights:
             pool_diffs[key] = {
@@ -287,7 +535,7 @@ def compare_catalogues(pack: dict, pob_bases: dict, pob_mods: dict) -> dict:
             incomplete.append(key)
         if key not in pob_eligible:
             continue
-        pob = pob_mods[key]
+        pob = references[key]
         fields = {
             k: mod[k]
             for k in (
@@ -304,7 +552,9 @@ def compare_catalogues(pack: dict, pob_bases: dict, pob_mods: dict) -> dict:
         )
         differences = _differences(fields, pob)
         rendered = [
-            line for d in descriptions if (line := _english_line(d, ranges)) is not None
+            line
+            for d in descriptions
+            if (line := _csd_line(d, ranges, "en")) is not None
         ]
         lines_compared += len(rendered)
         compared_mods += bool(rendered)
@@ -328,9 +578,7 @@ def compare_catalogues(pack: dict, pob_bases: dict, pob_mods: dict) -> dict:
         client_mods = set().union(
             *(client_pools[bases[k]["affixPool"]].keys() for k in client_ids)
         )
-        native_mods = set().union(
-            *(pob_pools[frozenset(pob_bases[k]["tags"])].keys() for k in pob_ids)
-        )
+        native_mods = set().union(*(pob_pools[profiles[k]].keys() for k in pob_ids))
         families[family] = {
             "clientBases": len(client_ids),
             "pobBases": len(pob_ids),
@@ -382,6 +630,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--report-out", type=Path, help="Write the comparison and source fingerprints"
     )
+    parser.add_argument(
+        "--overlay-out",
+        type=Path,
+        help="Publish the pinned PoE 2 1.0 affix overlay as .json.gz",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -390,21 +643,23 @@ def main(argv: list[str] | None = None) -> int:
             raise GgpkRuntimeError(
                 "PoE 2 client archive not found; supply --client-dir"
             )
-        if (
-            args.pack_out
-            and args.report_out
-            and args.pack_out.resolve() == args.report_out.resolve()
-        ):
-            raise ValueError("--pack-out and --report-out require distinct paths")
+        destinations = [
+            p
+            for p in (args.pack_out, args.report_out, args.overlay_out)
+            if p is not None
+        ]
+        if len({p.resolve() for p in destinations}) != len(destinations):
+            raise ValueError("Pack, report, and overlay outputs require distinct paths")
+        if args.overlay_out and not args.overlay_out.name.endswith(".json.gz"):
+            raise ValueError("--overlay-out requires a .json.gz path")
         runtime = ensure_extractor_runtime(args.runtime_dir)
         schema, _ = ensure_schema_file(
             runtime, schema_override=args.schema, max_age_hours=float("inf")
         )
-        for destination in (args.pack_out, args.report_out):
-            if destination is not None and (
-                not destination.name.lower().endswith((".json", ".json.gz"))
-                or destination.resolve() in (archive.resolve(), schema.resolve())
-            ):
+        for destination in destinations:
+            if not destination.name.lower().endswith(
+                (".json", ".json.gz")
+            ) or destination.resolve() in (archive.resolve(), schema.resolve()):
                 raise ValueError(
                     f"Output must be a separate .json or .json.gz file: {destination}"
                 )
@@ -435,7 +690,7 @@ def main(argv: list[str] | None = None) -> int:
             "game": args.game,
             "scope": {
                 **pack["scope"],
-                "rangeComparison": "Compare English lines with integer ranges and supported predicates against ModItem.lua. Transformed or ambiguous CSD ranges remain in the pack for review.",
+                "rangeComparison": "Compare directly renderable integer ranges with the corresponding PoB affix pool. The raw pack preserves transformed or ambiguous CSD ranges.",
             },
             "provenance": {
                 "client": pack["provenance"],
@@ -444,6 +699,10 @@ def main(argv: list[str] | None = None) -> int:
             },
             "coverage": compare_catalogues(pack, bases, mods),
         }
+        if args.overlay_out:
+            report["overlayCounts"] = write_release_overlay(
+                args.overlay_out, pack, mods, provenance
+            )
         if args.pack_out:
             write_json(args.pack_out, pack)
         if args.report_out:
@@ -468,6 +727,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"{group}: {summary['client']} client, {summary['pob']} PoB, {summary['shared']} shared, {len(summary['fieldDifferences'])} with field differences"
             )
+        if args.overlay_out:
+            print(f"{args.overlay_out}: {json.dumps(report['overlayCounts'])}")
     return 0
 
 
