@@ -13,7 +13,7 @@ import statistics
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from pob_ai.engine import Engine, EngineCommandError
+from pob_ai.engine import Engine, EngineCommandError, case_refusal
 from pob_ai.ladder import Character
 from pob_ai.validate import damage_stat, nothing_assumed
 
@@ -244,23 +244,26 @@ def _line_shares(
     if with_it is None:
         return None
     shares: dict[int, float | str] = {}
+    if not lines:
+        return shares
     # Lines the item already goes without stay out.
     removed = sorted(set(spec.get("without") or ()))
-    for line in lines:
-        case = {
-            **basis,
-            "item": {**item, "without": sorted({*removed, line["index"]})},
-        }
-        try:
-            (outcome,) = engine.what_if([case], stats=wanted, full_dps=full_dps)[
-                "results"
-            ]
-        except EngineCommandError as error:
-            if error.code != "invalid_argument":
-                raise
+    # 줄마다 한 케이스씩 한 배치로 잰다. 한 줄이 거절돼도 나머지 줄은 그대로 잰다.
+    outcomes = engine.what_if(
+        [
+            {**basis, "item": {**item, "without": sorted({*removed, line["index"]})}}
+            for line in lines
+        ],
+        stats=wanted,
+        full_dps=full_dps,
+        per_case_status=True,
+    )["results"]
+    for line, outcome in zip(lines, outcomes, strict=True):
+        refusal = case_refusal(outcome, expected={"invalid_argument"})
+        if refusal is not None:
             # Path of Building puts another option of a group in the place of one taken out
             # (Ralakesh's charges, say): the line cannot be judged by itself.
-            shares[line["index"]] = f"cannot be taken out by itself: {error.message}"
+            shares[line["index"]] = f"cannot be taken out by itself: {refusal}"
             continue
         stats = outcome["stats"]
         without = weighed(stats, stat)

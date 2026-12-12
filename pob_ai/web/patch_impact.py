@@ -113,9 +113,8 @@ def build_patch_impact(
     game: GameId = raw_game
 
     measurability = _build_measurability(state)
-    summary_dict = (
-        state.get("summary") if isinstance(state.get("summary"), dict) else {}
-    )
+    raw_summary = state.get("summary")
+    summary_dict: dict[str, Any] = raw_summary if isinstance(raw_summary, dict) else {}
     ascendancy = str(summary_dict.get("ascendClassName") or "")
     is_gemling = game == "poe2" and ascendancy == "Gemling Legionnaire"
 
@@ -240,7 +239,8 @@ def build_patch_impact(
     # 2) 소켓 젬 대조 (1.0 클라이언트 실측 우선 + 스냅샷 이력 병합)
     affected_gems: list[dict[str, Any]] = []
     seen_gem_keys: set[tuple[str, str]] = set()
-    skills = state.get("skills") if isinstance(state.get("skills"), dict) else {}
+    raw_skills = state.get("skills")
+    skills: dict[str, Any] = raw_skills if isinstance(raw_skills, dict) else {}
     for group in skills.get("groups") or ():
         if not isinstance(group, dict):
             continue
@@ -296,24 +296,25 @@ def build_patch_impact(
 
     # 3) 할당 패시브 노드 대조
     affected_passives: list[dict[str, Any]] = []
-    tree = state.get("tree") if isinstance(state.get("tree"), dict) else {}
+    raw_tree = state.get("tree")
+    tree: dict[str, Any] = raw_tree if isinstance(raw_tree, dict) else {}
     for raw_nid in tree.get("allocatedIds") or ():
         nid_str = str(raw_nid)
-        entry = passives_idx.get(nid_str)
-        if entry is None:
+        passive_entry = passives_idx.get(nid_str)
+        if passive_entry is None:
             continue
         affected_passives.append(
             {
                 "category": "passives",
                 "nodeId": int(raw_nid) if isinstance(raw_nid, int) else nid_str,
                 "id": nid_str,
-                "name": entry.get("name"),
-                "nameKo": entry.get("nameKo"),
-                "kind": entry.get("kind"),
-                "ascendancy": entry.get("ascendancy"),
-                "direction": entry.get("direction") or "adjusted",
+                "name": passive_entry.get("name"),
+                "nameKo": passive_entry.get("nameKo"),
+                "kind": passive_entry.get("kind"),
+                "ascendancy": passive_entry.get("ascendancy"),
+                "direction": passive_entry.get("direction") or "adjusted",
                 "source": "snapshot_diff",
-                "changes": list(entry.get("changes") or ()),
+                "changes": list(passive_entry.get("changes") or ()),
             }
         )
 

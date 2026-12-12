@@ -7,10 +7,11 @@ Large read-only comparisons can use additional workers.
 
 | Path | Owns |
 |---|---|
-| `__init__.py` | Public API: `Engine`, the `Engine*Error` types, `blocking_warnings`. Other packages import from here only. |
+| `__init__.py` | Public API: `Engine`, the `Engine*Error` types, `blocking_warnings`, `case_refusal`. Other packages import from here only. |
 | `warnings.py` | Which of PoB's warnings are more than advice. |
 | `client.py` | `Engine` owns the authoritative build, serializes calls and raises typed errors. |
 | `_batch.py` | Bounded what-if result cache, lazy replica synchronization and ordered batch assembly. |
+| `what_if.py` | `case_refusal`: how a caller reads one per-case what-if result: measured, refused with a code it said it expects, or raised as the `EngineCommandError` the whole batch would have given. |
 | `_workers.py` | Process-wide PoB worker admission and physical-memory headroom. |
 | `lua/calculator.lua` | Batch-local native base modifiers, equivalent node sets and shared main / Full DPS calculation. |
 | `worker.py` | Worker entry point (`python -m pob_ai.engine.worker`): JSON lines on stdin/stdout. |
@@ -69,6 +70,9 @@ replacement with the equipped flask, including when an automatically applied slo
   for equip and what-if.
 - A prediction (`calc.what_if`) has to equal what really applying the change gives. Where PoB's
   calculator cannot do that, the case is refused (`unsupported_what_if`), not approximated.
+  With `per_case_status=True` the batch keeps the other cases. Read each result with
+  `case_refusal(result, expected=...)`, naming the codes the caller reports as not measured.
+  Any other refusal is a case built wrongly and is raised, never dropped.
 - Side effects are reported: a command that makes PoB drop passives or empty another slot lists them
   (`deallocated`, `displaced`).
 - PoB functions meant for input PoB trusts (its save files, the game's API) do not validate. Check a

@@ -34,9 +34,10 @@ raises the required enemy count, including when the configuration forces Surroun
 `audit.py` tests each eligible branch with its dependents in a single batch, excluding starts and
 branches that touch a tree-changing socket or its dependents. Divide damage and EHP loss by the
 points actually refunded. The greater share sets the rank. Branches can overlap, so their values
-cannot be added. A branch with unmodelled passive or jewel lines is reported separately. A branch
-holding a passive the engine marks `whatIfUnsupported` (a PoE 2 weapon-set change that needs a full
-tree edit) is not measured; it is listed under `unsupported` with those passives.
+cannot be added. A branch with unmodelled passive or jewel lines is reported separately. The batch
+asks for per-case status. A branch the engine refuses to measure (`unsupported_what_if`, such as a
+PoE 2 weapon-set change that needs a full tree edit) is not scored. It is listed under
+`unsupported` with the engine's `reason`, and `tested` counts only the branches measured.
 
 `tests/diagnose/` uses real ladder codes on the latest tree. The MCP import, diagnosis and
 replacement lifecycle is covered by `tests/agent/test_mcp_server.py` over stdio.

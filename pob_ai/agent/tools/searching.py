@@ -352,8 +352,9 @@ def summarise(result: BuildSearchResult) -> dict[str, Any]:
             if names
         }
     if unmeasurable:
-        # what-if로 잴 수 없어 고려하지 않은 패시브: 전체 트리 편집이 필요한 PoE 2 무기 세트 변경
-        # (세트가 정해지지 않은 무료 무기 숙련, 잠겨 보존된 세트 III 패시브).
+        # 엔진이 what-if 측정을 거절해 고려하지 않은 패시브: 전체 트리 편집이 필요한 PoE 2 무기
+        # 세트 변경(세트가 정해지지 않은 무료 무기 숙련, 잠겨 보존된 세트 III 패시브와 그것을
+        # 지나야 닿는 패시브).
         summary["leftOutAsUnmeasurable"] = {
             "count": len(unmeasurable),
             "examples": sorted(unmeasurable)[:_EXAMPLES],

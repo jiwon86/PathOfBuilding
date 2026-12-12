@@ -7,10 +7,10 @@ from typing import Any
 
 import pytest
 
-from pob_ai.discover import UniqueFit, explain, reacts_to, survey_uniques
-from pob_ai.engine import Engine
+from pob_ai.discover import UniqueFit, explain, line_worth, reacts_to, survey_uniques
+from pob_ai.engine import Engine, default_poe2_repo_root
 from pob_ai.ladder import Character
-from pob_ai.validate import damage_stat, nothing_assumed
+from pob_ai.validate import damage_stat, describe, nothing_assumed
 
 from .. import real_characters
 
@@ -88,6 +88,57 @@ def test_a_unique_whose_lines_cannot_be_read_is_said_so(
     assert found.lines and not found.note
     assert missing.lines == [] and missing.characters == 0
     assert missing.note.startswith("its lines cannot be read: ")
+
+
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="PoE 2 체크아웃이 필요합니다",
+)
+def test_a_line_that_cannot_be_taken_out_alone_leaves_the_others_measured(
+    poe2_engine: Engine,
+) -> None:
+    # Atziri's Splendour의 변형 그룹 줄은 빼면 고른 그룹이 바뀌어 엔진이 그 케이스를 거절한다.
+    # 줄 전체를 한 배치로 재도 그 줄들만 사유와 함께 남고, 나머지 줄은 그대로 측정된다.
+    item: dict[str, Any] = {
+        "unique": "Atziri's Splendour",
+        "variant_groups": {"1": 3, "2": 6},
+    }
+    poe2_engine.set_class("Witch", "Infernalist")
+    poe2_engine.set_level(90)
+    poe2_engine.set_skills([{"gems": [{"name": "Spark", "level": 20}]}])
+    poe2_engine.equip("Body Armour", **item)
+    profile = describe(poe2_engine)
+
+    lines = line_worth(poe2_engine, profile, "Body Armour", item)
+
+    assert lines is not None
+    refused = [line for line in lines if line.share is None]
+    measured = [line for line in lines if line.share is not None]
+    assert refused and measured
+    note = (
+        "cannot be taken out by itself: "
+        "omitting these modifiers changes the item's selected variant group"
+    )
+    assert all(line.note == note for line in refused)
+    # 측정된 줄의 몫은 그 줄 하나만 뺀 what-if로 잰 값과 같다.
+    top = max(measured, key=lambda line: line.share or 0.0)
+    stat = damage_stat(profile["stats"])
+    basis = nothing_assumed(profile["config"])
+    worn = {"slot": "Body Armour", **item}
+    whole, without = (
+        outcome["stats"]
+        for outcome in poe2_engine.what_if(
+            [
+                {**basis, "item": worn},
+                {**basis, "item": {**worn, "without": [top.index]}},
+            ],
+            stats=[stat, "TotalEHP"],
+            full_dps=stat == "FullDPS",
+        )["results"]
+    )
+    assert top.share == pytest.approx(
+        1 - _weighed(without, stat) / _weighed(whole, stat)
+    )
 
 
 def test_what_a_line_reacts_to_is_read_from_its_modifiers(engine: Engine) -> None:

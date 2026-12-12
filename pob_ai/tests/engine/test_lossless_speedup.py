@@ -37,16 +37,24 @@ class CandidateTrace(Engine):
         cases: Sequence[Mapping[str, Any]],
         stats: Sequence[str] | str | None = None,
         full_dps: bool = False,
+        *,
+        per_case_status: bool = False,
     ) -> dict[str, Any]:
         if hasattr(self, "candidates"):
             for case in cases:
                 key = json.dumps(
-                    [self.revision - self.start_revision, case, stats, full_dps],
+                    [
+                        self.revision - self.start_revision,
+                        case,
+                        stats,
+                        full_dps,
+                        per_case_status,
+                    ],
                     sort_keys=True,
                     separators=(",", ":"),
                 )
                 self.candidates.add(sha256(key.encode()).digest())
-        return super().what_if(cases, stats, full_dps)
+        return super().what_if(cases, stats, full_dps, per_case_status=per_case_status)
 
 
 @pytest.fixture(scope="module")

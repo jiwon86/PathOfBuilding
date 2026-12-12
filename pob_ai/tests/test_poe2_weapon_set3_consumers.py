@@ -1,5 +1,6 @@
-"""엔진이 what-if로 잴 수 없다고 표시한 PoE 2 무기 세트 III 패시브(whatIfUnsupported)를
-진단·트리 탐색·보석 탐색이 재지 않고 따로 보고하는지 실제 엔진으로 검증한다.
+"""엔진이 what-if 측정을 거절하는 PoE 2 무기 세트 III 변경을 진단·트리 탐색·보석 탐색·시너지
+조사가 케이스별 상태(per_case_status)로 받아, 배치 전체를 잃지 않고 그 케이스만 재지 않은 채
+보고하거나 건너뛰는지 실제 엔진으로 검증한다.
 
 표시 규칙 자체는 test_poe2_weapon_set3.py가, 웹 Sin 패시브 추천은 test_web_weapon_set3.py가 맡는다.
 """
@@ -171,8 +172,9 @@ def test_branch_audit_reports_branches_it_cannot_measure(poe2_engine: Engine) ->
     reported = {branch["root"]: branch for branch in audit["unsupported"]}
     assert set(reported) == {PASSIVE_POINTS, MANIFOLD_MASTER}
     assert audit["unsupported_count"] == 2
+    # 두 가지 모두 Manifold Master 때문에 엔진이 거절했다는 사유를 그대로 싣는다.
     assert all(
-        branch["what_if_unsupported"] == [MANIFOLD_MASTER]
+        f"passive {MANIFOLD_MASTER} need a full tree edit" in branch["reason"]
         for branch in reported.values()
     )
     # 나머지 가지(세트 III 두 노드)만 측정한다.
@@ -187,10 +189,14 @@ def test_tree_search_keeps_branches_it_cannot_measure(poe2_engine: Engine) -> No
     _automatic_level_with_third_set(poe2_engine)
     everything = frozenset(n["id"] for n in poe2_engine.nodes(allocated=False))
 
+    # 회수 보호를 끄면 전직 노드와 세트 III 노드도 회수 후보가 된다. 그래서 탐색은 엔진이
+    # 거절하는 Manifold Master 가지까지 한 배치로 재려 하고, 그 케이스만 빼야 한다.
     search_tree(
         poe2_engine,
         Goal({"CombinedDPS": 1}),
-        TreeSearchOptions(refinements=0, excluded=everything),
+        TreeSearchOptions(
+            refinements=0, excluded=everything, preserve_passive_utility=False
+        ),
     )
 
     allocated = {n["id"] for n in poe2_engine.nodes(allocated=True)}
@@ -230,10 +236,7 @@ def test_jewel_search_avoids_sockets_behind_parked_third_set_passives(
 def test_synergy_tree_probes_do_not_path_through_parked_third_set_passives(
     poe2_engine: Engine,
 ) -> None:
-    # 공격 빌드는 PoE 2 스태킹 순위 계산에서 따로 실패하므로 주문 빌드로 본다.
-    poe2_engine.set_class("Duelist", "Master at Arms")
-    poe2_engine.set_level(90)
-    poe2_engine.set_skills([{"gems": [{"name": "Spark", "level": 20}]}])
+    _master_at_arms(poe2_engine)
     _parked_third_set(poe2_engine)
     code = poe2_engine.export_code()
 

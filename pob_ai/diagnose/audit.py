@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any
 
-from pob_ai.engine import Engine
+from pob_ai.engine import Engine, case_refusal
 from pob_ai.validate import (
     CAUTION,
     DAMAGE_STATS,
@@ -53,7 +53,6 @@ def _branches(
         elif item["unsupportedLines"]:
             unmodelled.setdefault(socket["id"], []).extend(item["unsupportedLines"])
     candidates = []
-    unsupported = []
     for node in nodes:
         if node["type"] in {"ClassStart", "AscendClassStart"}:
             continue
@@ -64,22 +63,17 @@ def _branches(
         points = sum(not allocated[i].get("multipleChoiceOption", False) for i in ids)
         if not points:
             continue
-        branch = {
-            "root": node["id"],
-            "name": node["name"],
-            "nodes": ids,
-            "points": points,
-            "keystones": [i for i in ids if allocated[i]["type"] == "Keystone"],
-        }
-        # 엔진이 what-if 측정을 거절하는 노드(PoE 2 무기 세트 III의 무료 무기 숙련,
-        # 보존 경로를 되살려야 하는 Manifold Master 등)가 낀 가지는 재지 않고 따로 보고한다.
-        refused = [i for i in ids if allocated[i].get("whatIfUnsupported")]
-        if refused:
-            unsupported.append({**branch, "what_if_unsupported": refused})
-        else:
-            candidates.append(branch)
+        candidates.append(
+            {
+                "root": node["id"],
+                "name": node["name"],
+                "nodes": ids,
+                "points": points,
+                "keystones": [i for i in ids if allocated[i]["type"] == "Keystone"],
+            }
+        )
     report = {
-        "tested": len(candidates),
+        "tested": 0,
         "branch_limit": branch_limit,
         "weakest": [],
         "unranked": 0,
@@ -87,8 +81,8 @@ def _branches(
         "partial": [],
         "protected_count": 0,
         "protected": [],
-        "unsupported_count": len(unsupported),
-        "unsupported": unsupported[:top_n],
+        "unsupported_count": 0,
+        "unsupported": [],
     }
     if not candidates:
         return report
@@ -99,12 +93,20 @@ def _branches(
         [{"removeNodes": [b["root"]], "includeDependents": True} for b in candidates],
         stats=stats,
         full_dps=full_dps,
+        per_case_status=True,
     )
     scored = []
     partial = []
     guarded = []
+    unsupported = []
     baseline = batch["base"]["stats"]
     for branch, result in zip(candidates, batch["results"], strict=True):
+        # 엔진이 잴 수 없다고 거절한 가지(PoE 2 무기 세트 III를 다시 짜야 하는 변경 등)는
+        # 재지 않고 엔진이 준 사유와 함께 따로 보고한다.
+        reason = case_refusal(result, expected={"unsupported_what_if"})
+        if reason is not None:
+            unsupported.append({**branch, "reason": reason})
+            continue
         for field, stat in (
             ("damage_loss_per_point", metric),
             ("ehp_loss_per_point", "TotalEHP"),
@@ -137,13 +139,17 @@ def _branches(
             branch["loss_per_point"] = max(values)
             scored.append(branch)
     scored.sort(key=lambda b: (b["loss_per_point"], b["root"]))
+    tested = len(candidates) - len(unsupported)
     report.update(
+        tested=tested,
         weakest=scored[:top_n],
-        unranked=len(candidates) - len(scored),
+        unranked=tested - len(scored),
         partial_count=len(partial),
         partial=partial[:top_n],
         protected_count=len(guarded),
         protected=guarded[:top_n],
+        unsupported_count=len(unsupported),
+        unsupported=unsupported[:top_n],
     )
     return report
 

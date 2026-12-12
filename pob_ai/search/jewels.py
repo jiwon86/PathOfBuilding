@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from pob_ai.engine import Engine
+from pob_ai.engine import Engine, case_refusal
 
 from ._uniques import UniqueChoice, unique_choices
 from .budget import AcquisitionBudget
@@ -397,25 +397,9 @@ def _compose(
 ) -> _Composed:
     """Rares composed on every base for the nearest empty socket the build could take, with the
     path to it; for the first of ``sockets`` when there is no such socket."""
-    empty = {
-        slot["nodeId"]: slot["name"]
-        for slot in engine.item_slots()
-        if slot["kind"] == "jewel" and "item" not in slot
-    }
-    nearby = engine.nodes(allocated=False, paths=True)
-    # 엔진이 what-if로 잴 수 없는 노드(잠겨 보존된 PoE 2 무기 세트 III 노드 등)를 지나는 경로는 쓰지 않는다.
-    unmeasurable = {node["id"] for node in nearby if node.get("whatIfUnsupported")}
-    reachable = sorted(
-        (node["pathDist"], node["id"])
-        for node in nearby
-        if node["type"] == "Socket"
-        and node.get("cost") is not None
-        and node["id"] in empty
-        and unmeasurable.isdisjoint(node.get("path", ()))
-    )
-    if reachable:
-        _, node = reachable[0]
-        slot, around = empty[node], {"addNodes": [node], "includePath": True}
+    opening = _nearest_opening(engine, goal)
+    if opening is not None:
+        slot, around = opening.slot, opening.case
     elif sockets:
         slot, around = sockets[0], {}
     else:
@@ -429,14 +413,46 @@ def _compose(
     rares.sort(key=lambda rare: -rare.fitness)
     crafts = [rare.craft for rare in rares]
     names = [craft["base"] for craft in crafts]
-    if not reachable or not rares:
+    if opening is None or not rares:
         return _Composed(crafts, names)
-    without = goal.fitness(
-        engine.what_if([around], stats=goal.stats, full_dps="FullDPS" in goal.stats)[
-            "results"
-        ][0]["stats"]
-    )
     best = rares[0]
+    without = opening.fitness
     if not best.fitness > without + abs(without) * _MIN_RELATIVE_GAIN:
         return _Composed(crafts, names)
     return _Composed(crafts, names, {"craft": best.craft})
+
+
+@dataclass(frozen=True)
+class _Opening:
+    """엔진이 잴 수 있는 가장 가까운 빈 소켓: 아이템 슬롯, 경로째 찍는 케이스, 보석 없이 그 경로만
+    찍었을 때의 적합도."""
+
+    slot: str
+    case: dict[str, Any]
+    fitness: float
+
+
+def _nearest_opening(engine: Engine, goal: Goal) -> _Opening | None:
+    """가까운 빈 소켓부터 경로째 재 보고, 엔진이 잴 수 있는 첫 소켓을 고른다. 경로에 PoE 2 무기
+    세트 변경이 걸리면 엔진이 그 케이스를 거절한다."""
+    empty = {
+        slot["nodeId"]: slot["name"]
+        for slot in engine.item_slots()
+        if slot["kind"] == "jewel" and "item" not in slot
+    }
+    reachable = sorted(
+        (node["pathDist"], node["id"])
+        for node in engine.nodes(allocated=False, types=["Socket"])
+        if node.get("cost") is not None and node["id"] in empty
+    )
+    for _, node in reachable:
+        case = {"addNodes": [node], "includePath": True}
+        (outcome,) = engine.what_if(
+            [case],
+            stats=goal.stats,
+            full_dps="FullDPS" in goal.stats,
+            per_case_status=True,
+        )["results"]
+        if case_refusal(outcome, expected={"unsupported_what_if"}) is None:
+            return _Opening(empty[node], case, goal.fitness(outcome["stats"]))
+    return None

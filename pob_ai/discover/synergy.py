@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from itertools import zip_longest
 from typing import Any
 
-from pob_ai.engine import Engine, EngineCommandError
+from pob_ai.engine import Engine, EngineCommandError, case_refusal
 from pob_ai.search import (
     BuildSearchOptions,
     Goal,
@@ -406,16 +406,12 @@ class _Probes:
                         ),
                         paths=True,
                     )
-                    # 엔진이 what-if로 잴 수 없는 노드(PoE 2 무기 세트 변경)는 대상도 경유지도 아니다.
-                    blocked = tree.excluded.union(
-                        n["id"] for n in nearby if n.get("whatIfUnsupported")
-                    )
                     nodes = [
                         n
                         for n in nearby
                         if n.get("path")
                         and not n.get("ascendancy")
-                        and not blocked.intersection(n["path"])
+                        and not tree.excluded.intersection(n["path"])
                         and not n.get("unsupported")
                     ]
                     if not nodes:
@@ -424,6 +420,7 @@ class _Probes:
                         [{"addNodes": n["path"]} for n in nodes],
                         stats=goal.stats,
                         full_dps="FullDPS" in goal.stats,
+                        per_case_status=True,
                     )
                     base = values["base"]["stats"]
                     scored = [
@@ -432,8 +429,10 @@ class _Probes:
                             / len(n["path"]),
                             n["id"],
                         )
-                        for n, r in zip(nodes, values["results"])
-                        if r["stats"].get(axis, 0) > base.get(axis, 0)
+                        for n, r in zip(nodes, values["results"], strict=True)
+                        # 엔진이 잴 수 없다고 거절한 경로(PoE 2 무기 세트 변경)는 고르지 않는다.
+                        if case_refusal(r, expected={"unsupported_what_if"}) is None
+                        and r["stats"].get(axis, 0) > base.get(axis, 0)
                     ]
                     if not scored or max(scored)[0] <= 0:
                         break

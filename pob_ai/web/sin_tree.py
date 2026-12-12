@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pob_ai.engine import Engine
+from pob_ai.engine import Engine, case_refusal
 from pob_ai.validate import (
     REFUND_UTILITY_STATS,
     passive_refund_reasons,
@@ -27,12 +27,6 @@ def _plain_node(node: dict[str, Any]) -> bool:
         and not node.get("multipleChoiceOption")
         and not node.get("unsupported")
     )
-
-
-def _measurable(node: dict[str, Any]) -> bool:
-    # 엔진이 what-if 측정을 거절하는 노드(무료 무기 숙련, 잠겨 보존된 세트 III 노드,
-    # 보존 경로를 되살려야 하는 Manifold Master)는 추천 대상도 경로의 경유지도 아니다.
-    return not node.get("whatIfUnsupported")
 
 
 def _weapon_set_neighbors(engine: Engine, nodes: list[dict[str, Any]]) -> set[int]:
@@ -68,10 +62,7 @@ def node_recommendations(
     path_ids = {
         node["id"]
         for node in nodes
-        if not node["allocated"]
-        and not node.get("isAttribute")
-        and _measurable(node)
-        and _plain_node(node)
+        if not node["allocated"] and not node.get("isAttribute") and _plain_node(node)
     }
     # Normal allocation through a PoE2 weapon-set root also promotes its existing
     # branch. A node-addition what-if only models the unallocated nodes.
@@ -133,6 +124,7 @@ def node_recommendations(
         ],
         stats=tuple(dict.fromkeys((*ADVISOR_STATS, *REFUND_UTILITY_STATS))),
         full_dps=True,
+        per_case_status=True,
     )
     base = comparison["base"]["stats"]
     metric = advisor_damage_stat(base)
@@ -140,6 +132,9 @@ def node_recommendations(
     for (cost, node, refund), measured in zip(
         candidates, comparison["results"], strict=True
     ):
+        # 엔진이 잴 수 없다고 거절한 후보(PoE 2 무기 세트 변경이 걸린 노드나 경로)는 추천하지 않는다.
+        if case_refusal(measured, expected={"unsupported_what_if"}) is not None:
+            continue
         stats = measured["stats"]
         if refund and passive_utility_losses(base, stats):
             continue

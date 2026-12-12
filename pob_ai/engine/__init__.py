@@ -27,6 +27,7 @@ from .errors import (
     EngineTimeoutError,
 )
 from .warnings import blocking_warnings
+from .what_if import case_refusal
 from ._workers import WorkerStatus, worker_limit, worker_status
 
 __all__ = [
@@ -40,6 +41,7 @@ __all__ = [
     "EngineStartupError",
     "EngineTimeoutError",
     "blocking_warnings",
+    "case_refusal",
     "decode_build",
     "encode_build",
     "default_poe2_repo_root",

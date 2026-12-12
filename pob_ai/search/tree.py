@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from pob_ai.engine import Engine
+from pob_ai.engine import Engine, case_refusal
 from pob_ai.validate import (
     REFUND_UTILITY_STATS,
     passive_refund_reasons,
@@ -110,8 +110,8 @@ class TreeSearchResult:
     warnings: list[str] = field(default_factory=list)
     #: Passives left out because PoB cannot model all of their lines: ``(id, name)``.
     skipped_unsupported: list[tuple[int, str]] = field(default_factory=list)
-    #: 엔진이 what-if로 잴 수 없어 빼 둔 패시브(전체 트리 편집이 필요한 PoE 2 무기 세트 변경,
-    #: ``whatIfUnsupported``): ``(id, name)``.
+    #: 엔진이 what-if 측정을 거절해(``unsupported_what_if``, 전체 트리 편집이 필요한 PoE 2 무기
+    #: 세트 변경 등) 더하지 않은 패시브: ``(id, name)``.
     skipped_unmeasurable: list[tuple[int, str]] = field(default_factory=list)
     mispredictions: list[Misprediction] = field(default_factory=list)
     #: Passives the build had that the caller ruled out, and that were given back: ``(id, name)``.
@@ -462,34 +462,21 @@ class _TreeSearch:
         nearby = self.engine.nodes(
             allocated=False, max_path_dist=reach, paths=bool(excluded)
         )
-        # 엔진이 잴 수 없다고 표시한 패시브는 what-if로 더할 수도, 경로로 지나갈 수도 없다.
-        unmeasurable = _unmeasurable_ids(nearby)
-        if unmeasurable and not excluded:
-            nearby = self.engine.nodes(allocated=False, max_path_dist=reach, paths=True)
         additions: list[_Addition] = []
         for node in nearby:
-            path = node.get("path", ())
-            flagged = node["id"] in unmeasurable
             if (
                 (ascendancies_only and not node.get("ascendancy"))
                 or node["id"] in forbidden
-                or excluded.intersection(path)
-                or (not flagged and unmeasurable.intersection(path))
+                or excluded.intersection(node.get("path", ()))
             ):
                 continue
-            found = [
+            additions += [
                 addition
                 for addition in self._additions_for(
                     node, left, taken_effects, chosen_options
                 )
                 if addition.key not in self.rejected
             ]
-            if flagged:
-                if found:
-                    # 후보였을 패시브만 재지 않고 뺐다고 보고한다.
-                    self.unmeasurable[node["id"]] = node["name"]
-                continue
-            additions += found
         if not additions:
             return None
 
@@ -498,10 +485,16 @@ class _TreeSearch:
             [addition.case for addition in additions],
             stats=self._refund_stats() if swaps else self.goal.stats,
             full_dps="FullDPS" in self.goal.stats,
+            per_case_status=True,
         )
         base = self.goal.fitness(answer["base"]["stats"])
         best: tuple[float, _Addition, float] | None = None
-        for addition, outcome in zip(additions, answer["results"]):
+        for addition, outcome in zip(additions, answer["results"], strict=True):
+            # 엔진이 잴 수 없다고 거절한 후보(PoE 2 무기 세트 변경이 걸린 노드나 경로)는
+            # 고르지 않고 보고한다.
+            if case_refusal(outcome, expected={"unsupported_what_if"}) is not None:
+                self.unmeasurable[addition.node] = addition.name
+                continue
             if "removeNodes" in addition.case and self._loses_utility(
                 answer["base"]["stats"], outcome["stats"]
             ):
@@ -735,7 +728,7 @@ class _TreeSearch:
             self._intrinsic_refund_locks |= _intrinsic_refund_ids(
                 nodes, allow_unsupported=self.options.allow_unsupported
             )
-        locked = self.locked | self._intrinsic_refund_locks | _unmeasurable_ids(nodes)
+        locked = self.locked | self._intrinsic_refund_locks
         branches = [
             node
             for node in nodes
@@ -822,11 +815,6 @@ class _TreeSearch:
         return result
 
 
-def _unmeasurable_ids(nodes: list[dict[str, Any]]) -> set[int]:
-    """what-if로 더하거나 뺄 수 없는 패시브: 엔진은 이런 노드가 든 경우를 거절한다."""
-    return {node["id"] for node in nodes if node.get("whatIfUnsupported")}
-
-
 def _intrinsic_refund_ids(
     nodes: list[dict[str, Any]], *, allow_unsupported: bool
 ) -> set[int]:
@@ -850,21 +838,29 @@ def branch_losses(
     *,
     preserve_passive_utility: bool,
 ) -> list[tuple[dict[str, Any], float]]:
-    """Measure the loss of each branch together with every passive that depends on it."""
+    """Measure the loss of each branch together with every passive that depends on it.
+
+    엔진이 잴 수 없다고 거절한 가지(PoE 2 무기 세트 III를 다시 짜야 하는 변경 등)는 결과에서
+    빠지므로 회수 후보가 되지 않는다.
+    """
     if not branches:
         return []
     answer = engine.what_if(
         [{"removeNodes": [n["id"]], "includeDependents": True} for n in branches],
         stats=_refund_stats(goal, preserve_passive_utility),
         full_dps="FullDPS" in goal.stats,
+        per_case_status=True,
     )
     baseline = answer["base"]["stats"]
     base = goal.fitness(baseline)
     return [
         (n, base - goal.fitness(out["stats"]))
-        for n, out in zip(branches, answer["results"])
-        if not preserve_passive_utility
-        or not passive_utility_losses(baseline, out["stats"])
+        for n, out in zip(branches, answer["results"], strict=True)
+        if case_refusal(out, expected={"unsupported_what_if"}) is None
+        and (
+            not preserve_passive_utility
+            or not passive_utility_losses(baseline, out["stats"])
+        )
     ]
 
 
