@@ -117,10 +117,12 @@ python -m pob_ai.discover uniques --skill "Lightning Arrow" --unworn
 python -m pob_ai.discover try --class Ranger --ascendancy Deadeye --skill "Lightning Arrow" --unique Amulet "Natural Hierarchy"
 python -m pob_ai.agent
 python pob_ai/scripts/sync_upstream.py check
+python pob_ai/scripts/sync_upstream.py check-icons
 python pob_ai/scripts/sync_upstream.py sync --capture-history --commit
 python pob_ai/scripts/sync_client_data.py check --game poe2 --json
 python pob_ai/scripts/sync_client_data.py sync --game poe2 --force-extract --json
-python -m pob_ai.web.build_db_bundle --out pob_ai/out/db [--capture-history]
+python -m pob_ai.scripts.sync_client_icons --game poe2 [--check]
+python -m pob_ai.web.build_db_bundle --out pob_ai/out/db [--capture-history] [--fresh-icon-cache --fail-on-missing-icons]
 ```
 
 ### Hybrid Data Pipeline, GGPK Mining, Upstream Sync & Independent Roadmap (Single Source of Truth)

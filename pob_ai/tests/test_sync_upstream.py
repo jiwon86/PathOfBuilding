@@ -352,3 +352,7 @@ def test_live_check_status_includes_gap_dashboard() -> None:
     assert "poe2_weapon_set3" in gap["engineOverlays"]["groups"]
     assert gap["snapshots"]["poe2"]["count"] >= 6
     assert gap["i18n"]["poe2"]["nativeTreeMatched"] >= 5400
+    assert gap["iconPacks"]["poe2"]["status"] == "active"
+    assert gap["iconPacks"]["poe2"]["webpFiles"] >= 300
+    assert gap["iconPacks"]["poe1"]["status"] == "active"
+    assert gap["iconPacks"]["poe1"]["webpFiles"] >= 10

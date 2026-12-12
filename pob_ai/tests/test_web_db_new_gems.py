@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Any
 from zipfile import ZIP_STORED, ZipFile
 
-from pob_ai.web.build_db_bundle import _apply_client_new_gems_overlay
+from pob_ai.web.build_db_bundle import (
+    _apply_client_new_gems_overlay,
+    _summarize_icon_coverage,
+)
 from pob_ai.web.item_assets import ItemAssets
 
 _WEBP = b64decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQmSIXqv+BiOh/AAA=")
@@ -179,3 +182,37 @@ def test_client_new_gems_overlay_merges_and_deduplicates_and_auto_retires(
     assert retired_025[0]["file"] == "client_new_gems_1_0.json.gz"
     assert retired_025[0]["kind"] == "client_new_gems"
     assert "assassins-mark" not in rows2["gems"]
+
+
+def test_summarize_icon_coverage_flags_missing_and_blank_placeholders() -> None:
+    """아이콘 누락과 BlankGem 플레이스홀더를 카테고리와 패치 이력까지 정확히 집계한다."""
+    cov = _summarize_icon_coverage(
+        {
+            "items": [
+                {
+                    "id": "ok-item",
+                    "iconUrl": "/api/item-assets/poe2/image/Art/2DItems/A.webp",
+                },
+                {"id": "missing-item", "iconUrl": None},
+            ],
+            "gems": [
+                {
+                    "id": "blank-gem",
+                    "iconUrl": "/api/item-assets/poe2/image/Art/2DItems/Gems/New/BlankGem.webp",
+                },
+            ],
+            "socketables": [],
+        },
+        {
+            "entries": [
+                {"category": "passives", "id": "p1", "iconUrl": None},
+                {"category": "items", "id": "removed-item", "iconUrl": None},
+            ]
+        },
+        None,
+    )
+    assert cov["totalMissing"] == 2
+    assert cov["totalBlank"] == 1
+    assert cov["items"]["missingIds"] == ["missing-item"]
+    assert cov["gems"]["blankIds"] == ["blank-gem"]
+    assert cov["latestDiff"]["missingIds"] == ["removed-item"]

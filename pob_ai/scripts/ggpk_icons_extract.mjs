@@ -74,7 +74,7 @@ function candidates(target, db) {
   const ids = new Set(target.baseIds.map(key));
   const effects = new Set(target.effectIds.map(key));
   const names = new Set(target.names.map(key));
-  if (target.map === 'bases') {
+  if (target.map === 'bases' || target.map === 'runes') {
     const matched = db.bases.filter(row => ids.size ? ids.has(row.id) : names.has(row.name));
     return [{ via: ids.size ? 'base-id' : 'base-name', files: matched.map(row => row.file) }];
   }
@@ -97,7 +97,17 @@ function candidates(target, db) {
   const nativeEffects = db.effects.filter(row => effects.has(key(row.id)));
   const skill = { via: 'granted-effect-active-skill', files: (nativeEffects.length ? nativeEffects : selected.map(r => r.effect)).map(row => row.file) };
   const gem = { via: 'skill-gem-inventory', files: selected.map(row => row.base.file) };
-  return target.map === 'skills' ? [skill, gem] : [gem, skill];
+  // A retained physical base can outlive its SkillGems -> GrantedEffect link.
+  if (target.map === 'skills') return [skill, gem];
+  const physicalBases = db.bases.filter(row => ids.has(row.id));
+  const named = physicalBases.filter(row => names.has(row.name));
+  const current = named.length ? named : physicalBases;
+  const physicalBase = {
+    via: named.length ? 'gem-base-id' : 'retained-gem-base-id',
+    files: current.map(row => row.file),
+    bases: current.map(row => ({ id: row.id, name: row.name })),
+  };
+  return [gem, physicalBase, skill];
 }
 
 function* artworkRequests(targets) {
@@ -122,11 +132,17 @@ async function extract(loader, db, targets, directory) {
     return digest;
   }
   for (const target of artworkRequests(targets)) {
-    const record = { map: target.map, id: target.id, key: target.key, label: target.label,
+    const record = { map: target.map, category: target.category, id: target.id, key: target.key, label: target.label,
       historical: target.historical, primary: target.ordinal === 0 || target.default === true };
     if (target.variantOnly) record.variantOnly = true;
     const observed = new Set();
-    for (const choice of candidates(target, db)) {
+    const options = candidates(target, db);
+    if (target.referenceFile && !target.variantOnly) {
+      // An earlier published row can still name real art in this client even after its DAT row
+      // was retired. Read the DDS from the archive and retain the source method in the manifest.
+      options.push({ via: 'published-path-in-client', files: [target.referenceFile] });
+    }
+    for (const choice of options) {
       const files = [...new Set(choice.files.filter(Boolean))].sort();
       for (const file of files) observed.add(file);
       const found = [];
@@ -143,6 +159,7 @@ async function extract(loader, db, targets, directory) {
         record.reason = 'multiple distinct native icons for the same DB name';
       } else {
         Object.assign(record, found[0], { via: choice.via });
+        if (choice.via === 'retained-gem-base-id') record.nativeBases = choice.bases;
       }
       break;
     }

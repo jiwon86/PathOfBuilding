@@ -438,6 +438,7 @@ def test_bundled_client_icon_pack_fills_missing_items_gems_and_granted_skills(
     buff_rel = "Art/2DArt/BuffIcons/consecrated.webp"
     mace_2h_rel = "Art/Textures/Interface/2D/2DArt/SkillIcons/MaceStrike2H.webp"
     blank_override_rel = "Art/2DItems/Gems/New/CoilingBoltsReal.webp"
+    rune_rel = "Art/2DItems/Currency/Expedition2/WorthyFoeRune.webp"
     manifest = {
         "schemaVersion": 1,
         "game": "poe2",
@@ -465,8 +466,9 @@ def test_bundled_client_icon_pack_fills_missing_items_gems_and_granted_skills(
                 "guiding-palm": unique_rel,
             },
             "gems": {"mace-strike--2h": mace_2h_rel},
+            "socketables": {"rune--legacy-of-a-worthy-foe": rune_rel},
         },
-        "runes": {},
+        "runes": {"legacy of a worthy foe": rune_rel},
     }
     with ZipFile(bundled_dir / "poe2_client_icons_1_0.zip", "w", ZIP_STORED) as zf:
         zf.writestr("manifest.json", json.dumps(manifest).encode("utf-8"))
@@ -480,6 +482,7 @@ def test_bundled_client_icon_pack_fills_missing_items_gems_and_granted_skills(
             buff_rel,
             mace_2h_rel,
             blank_override_rel,
+            rune_rel,
         ):
             zf.writestr(rel, _WEBP)
 
@@ -576,6 +579,16 @@ def test_bundled_client_icon_pack_fills_missing_items_gems_and_granted_skills(
     assert assets.get_image("poe2", skill_rel).read_bytes() == _WEBP
     assert assets.get_image("poe2", buff_rel).read_bytes() == _WEBP
     assert source.calls == calls_before
+
+    # 번들 소켓 룬(byId.socketables + runes) 및 원격 카탈로그 로드 건수 확인
+    assert (
+        assets.rune_icon_url(
+            "poe2", "Legacy of a Worthy Foe", db_id="rune--legacy-of-a-worthy-foe"
+        )
+        == f"/api/item-assets/poe2/image/{rune_rel}"
+    )
+    counts = assets.catalogue_counts("poe2")
+    assert counts["bases"] > 0 and counts["uniques"] > 0
 
     # 번들에 없는 SkillIcons 경로는 RePoE로 우회하지 않고 404(ItemAssetNotFound)로 거절한다.
     with pytest.raises(ItemAssetNotFound):

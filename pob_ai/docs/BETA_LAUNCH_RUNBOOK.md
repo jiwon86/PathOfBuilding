@@ -186,8 +186,11 @@ python pob_ai/scripts/sync_client_data.py check --game poe2 --json
 # 2) GGPK 추출 → 한국어 정적 번들/플레이버 갱신 → 젬 실측 오버레이 갱신
 python pob_ai/scripts/sync_client_data.py sync --game poe2 --force-extract --json
 
-# 3) 정적 DB 번들 재빌드 및 검증 후 운영 배포
-python -m pob_ai.web.build_db_bundle --out pob_ai/out/db --games poe2
+# 3) 정적 DB 번들 재빌드(콜드 RePoE 아이콘 게이트 포함) 및 누락 아이콘 보강 후 운영 배포
+python -m pob_ai.web.build_db_bundle --out pob_ai/out/db --games poe2 --fresh-icon-cache --fail-on-missing-icons
+# 아이콘 누락 감지 시 로컬 GGPK에서 WebP 번들 ZIP 갱신 후 재검증:
+# python -m pob_ai.scripts.sync_client_icons --game poe2
+# python pob_ai/scripts/sync_upstream.py check-icons --games poe2
 .\pob_ai\scripts\deploy_prod.ps1
 ```
 

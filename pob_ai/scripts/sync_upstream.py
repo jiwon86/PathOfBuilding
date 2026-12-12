@@ -29,6 +29,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from zipfile import BadZipFile, ZipFile
 import zlib
 
 
@@ -401,6 +402,54 @@ def inspect_client_overlays(
     return results
 
 
+def inspect_client_icon_packs(
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, dict[str, Any]]:
+    """정적 GGPK 클라이언트 아이콘 번들 ZIP(poe1/poe2)의 무결성과 수량을 점검한다."""
+    assets_dir = repo_root / "pob_ai" / "web" / "data" / "item_assets"
+    packs: dict[str, dict[str, Any]] = {}
+    for game in ("poe1", "poe2"):
+        candidates = (
+            sorted(assets_dir.glob(f"{game}_client_icons_*.zip"))
+            if assets_dir.is_dir()
+            else []
+        )
+        if not candidates:
+            packs[game] = {"status": "missing", "file": None, "webpFiles": 0}
+            continue
+        zip_path = candidates[-1]
+        try:
+            with ZipFile(zip_path, "r") as zf:
+                names = zf.namelist()
+                manifest = json.loads(zf.read("manifest.json"))
+            if (
+                not isinstance(manifest, dict)
+                or manifest.get("schemaVersion") != 1
+                or manifest.get("game") != game
+            ):
+                raise ValueError("Invalid icon pack manifest schema")
+            webp_count = sum(1 for n in names if n.endswith(".webp"))
+            by_id = (
+                manifest.get("byId") if isinstance(manifest.get("byId"), dict) else {}
+            )
+            packs[game] = {
+                "status": "active",
+                "file": zip_path.name,
+                "bytes": zip_path.stat().st_size,
+                "webpFiles": webp_count,
+                "targetGameVersion": manifest.get("targetGameVersion"),
+                "byId": {k: len(v) for k, v in by_id.items() if isinstance(v, dict)},
+            }
+        except (OSError, BadZipFile, KeyError, ValueError) as exc:
+            packs[game] = {
+                "status": "invalid",
+                "file": zip_path.name,
+                "reason": str(exc),
+                "webpFiles": 0,
+            }
+    return packs
+
+
 def inspect_gap_dashboard(
     repo_root: Path = REPO_ROOT,
     *,
@@ -544,6 +593,8 @@ def inspect_gap_dashboard(
             except (OSError, ValueError):
                 continue
 
+    icon_packs = inspect_client_icon_packs(repo_root)
+
     return {
         "clientOverlays": {
             "statusCounts": overlay_status_counts,
@@ -556,6 +607,7 @@ def inspect_gap_dashboard(
             "matchedGems": matched_gems,
             "comparedGems": compared_gems,
         },
+        "iconPacks": icon_packs,
         "engineOverlays": {
             "groupCount": len(engine_overlay_groups),
             "groups": engine_overlay_groups,
@@ -911,6 +963,20 @@ def _print_check_human(report: dict[str, Any]) -> None:
         print(
             f"  골든 코퍼스     : {golden.get('caseCount', 0)}건 ({golden.get('fileCount', 0)}개 파일, {golden.get('dir')})"
         )
+        icon_packs = gap.get("iconPacks") or {}
+        if icon_packs:
+            parts = []
+            for g in ("poe2", "poe1"):
+                info = icon_packs.get(g) or {}
+                st = info.get("status", "missing")
+                if st == "active":
+                    kb = int(info.get("bytes") or 0) / 1024
+                    parts.append(
+                        f"{g.upper()} {info.get('webpFiles', 0)} WebP ({kb:.0f}KB)"
+                    )
+                else:
+                    parts.append(f"{g.upper()} {st}")
+            print(f"  클라이언트 아이콘: {' · '.join(parts)}")
 
 
 def run_sync(args: argparse.Namespace) -> None:
@@ -1048,20 +1114,26 @@ def run_sync(args: argparse.Namespace) -> None:
     else:
         print("[4/6] --skip-i18n 지정으로 한국어 번들 갱신을 건너뜁니다.")
 
-    # 5b) 선택적 DB 번들 재빌드 및 새 버전 스냅샷 보관
+    # 5b) 선택적 DB 번들 재빌드 및 새 버전 스냅샷 보관 (콜드 RePoE 아이콘 게이트 포함)
     if args.capture_history:
-        print("[4b/6] 정적 DB 번들 재빌드 및 버전 스냅샷 보관 중...")
+        print(
+            "[4b/6] 정적 DB 번들 재빌드(콜드 RePoE 아이콘 게이트) 및 버전 스냅샷 보관 중..."
+        )
         db_env = os.environ.copy()
         db_env["PYTHONPATH"] = str(repo_root)
+        bundle_cmd = [
+            sys.executable,
+            "-m",
+            "pob_ai.web.build_db_bundle",
+            "--out",
+            str(repo_root / "pob_ai" / "out" / "db"),
+            "--capture-history",
+            "--fresh-icon-cache",
+        ]
+        if not args.allow_missing_icons:
+            bundle_cmd.append("--fail-on-missing-icons")
         _run(
-            [
-                sys.executable,
-                "-m",
-                "pob_ai.web.build_db_bundle",
-                "--out",
-                str(repo_root / "pob_ai" / "out" / "db"),
-                "--capture-history",
-            ],
+            bundle_cmd,
             cwd=repo_root,
             env=db_env,
             capture=False,
@@ -1104,6 +1176,8 @@ def run_sync(args: argparse.Namespace) -> None:
             ]
             if args.capture_history:
                 add_paths.append("pob_ai/web/data/db_history")
+                if (repo_root / "pob_ai" / "web" / "data" / "item_assets").is_dir():
+                    add_paths.append("pob_ai/web/data/item_assets")
             _run(["git", "-C", str(repo_root), "add", *add_paths])
             _run(["git", "-C", str(repo_root), "commit", "-m", msg], capture=False)
         else:
@@ -1151,6 +1225,52 @@ def run_sync(args: argparse.Namespace) -> None:
         )
 
 
+def run_check_icons(args: argparse.Namespace) -> int:
+    """신선한 콜드 RePoE 카탈로그 + 번들 ZIP 기준으로 아이콘 누락·BlankGem을 전수 점검한다."""
+    repo_root = REPO_ROOT
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+    games: list[str] = list(args.games) if args.games else ["poe2", "poe1"]
+    if args.rebuild:
+        cmd = [
+            sys.executable,
+            "-m",
+            "pob_ai.web.build_db_bundle",
+            "--out",
+            str(Path(args.bundle_dir).resolve()),
+            "--games",
+            *games,
+            "--fresh-icon-cache",
+            "--fail-on-missing-icons",
+        ]
+        proc = _run(cmd, cwd=repo_root, env=env, check=False, capture=False)
+        return proc.returncode
+
+    failed = False
+    for game in games:
+        cmd = [
+            sys.executable,
+            "-m",
+            "pob_ai.scripts.sync_client_icons",
+            "--game",
+            game,
+            "--check",
+        ]
+        if args.db_url:
+            cmd.extend(["--db-url", args.db_url])
+        else:
+            cmd.extend(["--bundle-dir", str(Path(args.bundle_dir).resolve())])
+        proc = _run(cmd, cwd=repo_root, env=env, check=False, capture=False)
+        if proc.returncode != 0:
+            failed = True
+            print(
+                f"[아이콘 게이트 실패] {game}: 아래 명령으로 누락 아이콘 번들 ZIP을 갱신하세요:\n"
+                f"  python -m pob_ai.scripts.sync_client_icons --game {game}",
+                file=sys.stderr,
+            )
+    return 1 if failed else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="PoB 1 & PoB 2 업스트림 일괄 조회 · 동기화 · i18n 갱신 · 호환 검증 · 배포 툴"
@@ -1187,6 +1307,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="동기화 후 DB 번들을 재빌드하고 새 PoB 스냅샷을 db_history에 보관",
     )
+    p_sync.add_argument(
+        "--allow-missing-icons",
+        action="store_true",
+        help="--capture-history 실행 시 아이콘 누락 게이트 실패를 허용",
+    )
     p_sync.add_argument("--build-ui", action="store_true")
     p_sync.add_argument("--allow-dirty", action="store_true")
     p_sync.add_argument(
@@ -1196,6 +1321,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--deploy",
         action="store_true",
         help="자동 커밋 + GitHub 푸시 + 오사카 원클릭 배포",
+    )
+
+    p_icons = sub.add_parser(
+        "check-icons",
+        help="콜드 RePoE + 번들 ZIP 기준 아이템·젬·룬 아이콘 누락 0 전수 점검",
+    )
+    p_icons.add_argument(
+        "--games",
+        nargs="+",
+        choices=("poe1", "poe2"),
+        default=None,
+        help="점검할 게임 목록 (기본: poe2 poe1)",
+    )
+    p_icons.add_argument(
+        "--bundle-dir",
+        default=str(REPO_ROOT / "pob_ai" / "out" / "db"),
+        help="로컬 DB 번들 루트 (기본: pob_ai/out/db)",
+    )
+    p_icons.add_argument(
+        "--db-url",
+        default=None,
+        help="운영/원격 사이트 URL (예: https://pobagent.com) 기준 실시간 점검",
+    )
+    p_icons.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="기존 번들 대신 콜드 캐시로 DB 번들을 새로 빌드하며 아이콘 누락 0을 검증",
     )
     return parser
 
@@ -1220,6 +1372,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "sync":
             run_sync(args)
             return 0
+        if args.command == "check-icons":
+            return run_check_icons(args)
         parser.error(f"알 수 없는 명령: {args.command}")
     except SyncError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

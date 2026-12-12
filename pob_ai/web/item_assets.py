@@ -327,6 +327,7 @@ class _BundledIconPack:
     runes: dict[str, str]
     by_item_id: dict[str, str]
     by_gem_id: dict[str, str]
+    by_socketable_id: dict[str, str]
 
 
 def _load_bundled_pack(
@@ -402,6 +403,7 @@ def _load_bundled_pack(
         runes=_clean_map("runes"),
         by_item_id=_clean_id_map("items"),
         by_gem_id=_clean_id_map("gems"),
+        by_socketable_id=_clean_id_map("socketables"),
     )
 
 
@@ -507,6 +509,12 @@ class ItemAssets:
                     )
                     self._bundled_loaded.add(game)
         return self._bundled_packs.get(game)
+
+    def catalogue_counts(self, game: GameId) -> dict[str, int]:
+        """원격 RePoE 카탈로그 소스별(bases/uniques) 로드 건수를 반환한다(콜드 체크 가용성 판정용)."""
+        return {
+            name: len(source.icons) for name, source in self._catalogue(game).items()
+        }
 
     def _catalogue(self, game: GameId) -> dict[str, _IconSource]:
         with self._catalogue_locks[game]:
@@ -648,18 +656,29 @@ class ItemAssets:
                     break
         return f"/api/item-assets/{game}/image/{_validate_path(path)}" if path else None
 
-    def rune_icon_url(self, game: GameId, name: str | None) -> str | None:
+    def rune_icon_url(
+        self, game: GameId, name: str | None, *, db_id: str | None = None
+    ) -> str | None:
         """Look up a native PoE2 socketable in the published base-item artwork."""
         key = _canonical_name(name)
-        if game != "poe2" or not key or key == "none":
+        if game != "poe2" or (not key and not db_id) or key == "none":
             return None
+        bundled = self._bundled(game)
+        if (
+            bundled is not None
+            and isinstance(db_id, str)
+            and db_id.strip() in bundled.by_socketable_id
+        ):
+            by_id_path = bundled.by_socketable_id[db_id.strip()]
+            return f"/api/item-assets/{game}/image/{_validate_path(by_id_path)}"
         bases = self._catalogue(game).get("bases")
         path = bases.icons.get(key) if bases is not None else None
         if path is not None and path.startswith("Art/2DItems/Currency/"):
             return f"/api/item-assets/{game}/image/{_validate_path(path)}"
-        bundled = self._bundled(game)
         if bundled is not None:
-            b_path = bundled.runes.get(key) or bundled.bases.get(key)
+            if b_rune := bundled.runes.get(key):
+                return f"/api/item-assets/{game}/image/{_validate_path(b_rune)}"
+            b_path = bundled.bases.get(key)
             if b_path is not None and b_path.startswith("Art/2DItems/Currency/"):
                 return f"/api/item-assets/{game}/image/{_validate_path(b_path)}"
         return None

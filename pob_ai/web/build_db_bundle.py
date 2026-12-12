@@ -27,6 +27,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 from typing import Any
 import unicodedata
@@ -583,7 +584,9 @@ def _build_socketables_section(
 
         if isinstance(row.get("runeBySlot"), dict):
             icon_url = (
-                artwork.rune_icon_url(game, name) if artwork is not None else None
+                artwork.rune_icon_url(game, name, db_id=sock_id)
+                if artwork is not None
+                else None
             )
             slot_order = list(row.get("slotOrder") or row.get("slots") or [])
             rune_by_slot = {}
@@ -593,7 +596,7 @@ def _build_socketables_section(
                 rune_by_slot[slot_key] = slot_entry
         elif isinstance(row.get("item"), dict):
             item_summary = dict(row["item"])
-            _enrich_item_summary(game, item_summary, artwork)
+            _enrich_item_summary(game, item_summary, artwork, db_id=sock_id)
             icon_url = item_summary.get("iconUrl")
 
         index_row: dict[str, Any] = {
@@ -2527,7 +2530,7 @@ def write_game_bundle(
                     )
                 elif cat == "socketables":
                     entry["iconUrl"] = item_assets.rune_icon_url(
-                        game, ename
+                        game, ename, db_id=entry.get("id")
                     ) or item_assets.icon_url(
                         game,
                         {
@@ -2649,6 +2652,24 @@ def write_game_bundle(
             len(sections.export_errors),
         )
 
+    icon_coverage = _summarize_icon_coverage(index, latest_diff, client_gem_diff)
+    if item_assets is not None and (
+        icon_coverage["totalMissing"] > 0 or icon_coverage["totalBlank"] > 0
+    ):
+        sample_missing = [
+            f"{cat}:{rid}"
+            for cat in ("items", "gems", "socketables", "latestDiff", "clientGemDiff")
+            for rid in (icon_coverage[cat].get("missingIds") or ())
+        ][:10]
+        _LOG.warning(
+            "%s DB 아이콘 누락 감지: missing=%d, blank=%d (샘플: %s) — "
+            "sync_client_icons.py로 클라이언트 아이콘 팩을 갱신하세요",
+            game,
+            icon_coverage["totalMissing"],
+            icon_coverage["totalBlank"],
+            ", ".join(sample_missing) or "-",
+        )
+
     manifest = {
         "schemaVersion": SCHEMA_VERSION,
         "game": game,
@@ -2659,6 +2680,7 @@ def write_game_bundle(
         "sourceRevision": sections.source_revision,
         "generatedAt": int(time.time()),
         "counts": counts,
+        "iconCoverage": icon_coverage,
         "overlays": sections.overlays,
         "retiredOverlays": retired_overlays,
         "exportErrors": sections.export_errors,
@@ -2689,6 +2711,75 @@ def write_game_bundle(
         len(metas),
     )
     return manifest
+
+
+def _summarize_icon_coverage(
+    index: Mapping[str, Sequence[Mapping[str, Any]]],
+    latest_diff: Mapping[str, Any] | None,
+    client_gem_diff: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """인덱스와 패치 이력의 아이콘 누락·BlankGem 플레이스홀더 현황을 집계한다."""
+
+    def _scan(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        missing_ids: list[str] = []
+        blank_ids: list[str] = []
+        for row in rows:
+            url = row.get("iconUrl")
+            rid = str(row.get("id") or row.get("name") or "")
+            if not isinstance(url, str) or not url.strip():
+                missing_ids.append(rid)
+            elif url.lower().endswith("/blankgem.webp"):
+                blank_ids.append(rid)
+        return {
+            "total": len(rows),
+            "missing": len(missing_ids),
+            "blank": len(blank_ids),
+            "missingIds": missing_ids[:30],
+            "blankIds": blank_ids[:30],
+        }
+
+    def _scan_diff(diff_payload: Mapping[str, Any] | None) -> dict[str, Any]:
+        if not isinstance(diff_payload, Mapping):
+            return {
+                "total": 0,
+                "missing": 0,
+                "blank": 0,
+                "missingIds": [],
+                "blankIds": [],
+            }
+        non_passive = [
+            entry
+            for entry in (diff_payload.get("entries") or ())
+            if isinstance(entry, Mapping) and entry.get("category") != "passives"
+        ]
+        return _scan(non_passive)
+
+    items_cov = _scan(index.get("items") or ())
+    gems_cov = _scan(index.get("gems") or ())
+    socks_cov = _scan(index.get("socketables") or ())
+    latest_cov = _scan_diff(latest_diff)
+    client_cov = _scan_diff(client_gem_diff)
+    return {
+        "items": items_cov,
+        "gems": gems_cov,
+        "socketables": socks_cov,
+        "latestDiff": latest_cov,
+        "clientGemDiff": client_cov,
+        "totalMissing": (
+            items_cov["missing"]
+            + gems_cov["missing"]
+            + socks_cov["missing"]
+            + latest_cov["missing"]
+            + client_cov["missing"]
+        ),
+        "totalBlank": (
+            items_cov["blank"]
+            + gems_cov["blank"]
+            + socks_cov["blank"]
+            + latest_cov["blank"]
+            + client_cov["blank"]
+        ),
+    }
 
 
 def build_game_bundle(
@@ -2728,6 +2819,7 @@ def build_bundles(
     i18n_dir: Path | None = None,
     overlay_dir: Path | None = None,
     include_icons: bool = True,
+    fresh_icon_cache: bool = False,
     history_dir: Path | None = DEFAULT_HISTORY_DIR,
     capture_history: bool = False,
     from_bundle: Path | None = None,
@@ -2740,33 +2832,47 @@ def build_bundles(
     else:
         target_games = list(games)
 
-    artwork = ItemAssets() if include_icons and from_bundle is None else None
-    results: dict[GameId, dict[str, Any]] = {}
-    for game in target_games:
-        if from_bundle is not None:
-            sections = load_game_sections(from_bundle, game)
-            results[game] = write_game_bundle(
-                sections,
+    temp_icon_cache: TemporaryDirectory[str] | None = None
+    try:
+        if include_icons and from_bundle is None:
+            if fresh_icon_cache:
+                temp_icon_cache = TemporaryDirectory(prefix="pob-fresh-icons-")
+                artwork: ItemAssets | None = ItemAssets(
+                    cache_dir=Path(temp_icon_cache.name)
+                )
+            else:
+                artwork = ItemAssets()
+        else:
+            artwork = None
+        results: dict[GameId, dict[str, Any]] = {}
+        for game in target_games:
+            if from_bundle is not None:
+                sections = load_game_sections(from_bundle, game)
+                results[game] = write_game_bundle(
+                    sections,
+                    out_dir,
+                    history_dir=history_dir,
+                    capture_history=capture_history,
+                    i18n_dir=i18n_dir,
+                )
+                continue
+            if game == "poe2" and not has_poe2_checkout():
+                _LOG.warning("Skipping poe2 DB bundle: PoB2 checkout not available")
+                continue
+            results[game] = build_game_bundle(
+                game,
                 out_dir,
+                i18n_dir=i18n_dir,
+                overlay_dir=overlay_dir,
+                include_icons=include_icons,
+                item_assets=artwork,
                 history_dir=history_dir,
                 capture_history=capture_history,
-                i18n_dir=i18n_dir,
             )
-            continue
-        if game == "poe2" and not has_poe2_checkout():
-            _LOG.warning("Skipping poe2 DB bundle: PoB2 checkout not available")
-            continue
-        results[game] = build_game_bundle(
-            game,
-            out_dir,
-            i18n_dir=i18n_dir,
-            overlay_dir=overlay_dir,
-            include_icons=include_icons,
-            item_assets=artwork,
-            history_dir=history_dir,
-            capture_history=capture_history,
-        )
-    return results
+        return results
+    finally:
+        if temp_icon_cache is not None:
+            temp_icon_cache.cleanup()
 
 
 def main(argv: Iterable[str] | None = None) -> int:
@@ -2804,6 +2910,16 @@ def main(argv: Iterable[str] | None = None) -> int:
         help="RePoE 아이콘 URL 조회를 건너뛴다(오프라인 환경용)",
     )
     parser.add_argument(
+        "--fresh-icon-cache",
+        action="store_true",
+        help="로컬 24시간 RePoE 캐시 대신 임시 콜드 캐시로 최신 업스트림 아이콘 기준을 검증한다",
+    )
+    parser.add_argument(
+        "--fail-on-missing-icons",
+        action="store_true",
+        help="아이콘 누락 또는 BlankGem 플레이스홀더가 1건이라도 있으면 0이 아닌 종료 코드로 실패한다",
+    )
+    parser.add_argument(
         "--history-dir",
         type=Path,
         default=DEFAULT_HISTORY_DIR,
@@ -2822,12 +2938,17 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.from_bundle is not None and (
-        args.overlay_dir is not None or args.i18n_dir is not None or args.skip_icons
+        args.overlay_dir is not None
+        or args.i18n_dir is not None
+        or args.skip_icons
+        or args.fresh_icon_cache
     ):
         parser.error(
             "--from-bundle은 기존 번들의 이름·아이콘·오버레이를 그대로 쓰므로 "
-            "--overlay-dir, --i18n-dir, --skip-icons와 함께 쓸 수 없습니다"
+            "--overlay-dir, --i18n-dir, --skip-icons, --fresh-icon-cache와 함께 쓸 수 없습니다"
         )
+    if args.skip_icons and args.fail_on_missing_icons:
+        parser.error("--skip-icons와 --fail-on-missing-icons는 함께 쓸 수 없습니다")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
     manifests = build_bundles(
@@ -2836,10 +2957,12 @@ def main(argv: Iterable[str] | None = None) -> int:
         i18n_dir=args.i18n_dir,
         overlay_dir=args.overlay_dir,
         include_icons=not args.skip_icons,
+        fresh_icon_cache=args.fresh_icon_cache,
         history_dir=args.history_dir,
         capture_history=args.capture_history,
         from_bundle=args.from_bundle,
     )
+    icon_failures: list[str] = []
     for game, m in manifests.items():
         idx_kb = m["files"]["index"]["gzipBytes"] / 1024
         items_kb = m["files"]["items"]["gzipBytes"] / 1024
@@ -2849,6 +2972,9 @@ def main(argv: Iterable[str] | None = None) -> int:
         sqlite_kb = m["files"]["detailsSqlite"]["bytes"] / 1024
         history = m["history"]
         errors = m["exportErrors"]
+        icon_cov = m.get("iconCoverage") or {}
+        missing_n = int(icon_cov.get("totalMissing") or 0)
+        blank_n = int(icon_cov.get("totalBlank") or 0)
         print(
             f"[{game}] counts={m['counts']} tree={m['treeVersion']} "
             f"gz(KB): index={idx_kb:.1f} items={items_kb:.1f} gems={gems_kb:.1f} "
@@ -2857,8 +2983,17 @@ def main(argv: Iterable[str] | None = None) -> int:
         print(
             f"[{game}] snapshots={len(history['snapshots'])} "
             f"current={history['currentSnapshotId']} legacy={history['legacy']} "
-            f"exportErrors={'unknown' if errors is None else len(errors)}"
+            f"exportErrors={'unknown' if errors is None else len(errors)} "
+            f"iconMissing={missing_n} iconBlank={blank_n}"
         )
+        if args.fail_on_missing_icons and (missing_n > 0 or blank_n > 0):
+            icon_failures.append(f"{game}(missing={missing_n}, blank={blank_n})")
+    if icon_failures:
+        _LOG.error(
+            "아이콘 커버리지 게이트 실패: %s — sync_client_icons.py로 누락 아이콘 팩을 갱신하세요",
+            ", ".join(icon_failures),
+        )
+        return 1
     return 0
 
 
