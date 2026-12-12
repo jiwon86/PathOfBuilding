@@ -314,6 +314,90 @@ commands["items.set_flask_active"] = function(params)
 	return support.object(describeSlot(slot))
 end
 
+-- PoE 2 캐릭터 문신 룬 칸(Runic Meridians). PoB2 ItemsTab의 runeSlots 드롭다운을 그 UI처럼 읽고 바꾼다.
+-- 칸 이름과 칸마다 고를 수 있는 룬 목록(그 몸 부위에 새길 수 있는 룬)은 PoB2가 정한 그대로다.
+local function characterRuneSlots(itemsTab)
+	if not itemsTab.runeSlots or not itemsTab.runeSlotOrder then
+		support.fail("invalid_argument", "character rune slots exist only in Path of Exile 2 builds")
+	end
+	return itemsTab.runeSlots
+end
+
+-- ItemsTab이 문신 룬 칸을 보여 주는 조건(runeSlot.shown)이자 CalcSetup이 그 룬을 더하는 조건이다.
+local function characterRunesCount()
+	return build.calcsTab.mainEnv.modDB:Flag(nil, "SocketRunesOnCharacter") and true or false
+end
+
+local function runeLines(rune)
+	local lines = support.array()
+	for _, line in ipairs(rune.lines or { }) do
+		lines[#lines + 1] = line
+	end
+	return lines
+end
+
+local function describeCharacterRune(slotName, dropdown, withChoices)
+	local selected = dropdown:GetSelValue()
+	local entry = {
+		name = slotName,
+		rune = selected.name ~= "None" and selected.name or support.null,
+		lines = selected.name ~= "None" and runeLines(selected) or support.array(),
+	}
+	if withChoices then
+		entry.choices = support.array()
+		for _, rune in ipairs(dropdown.list) do
+			if rune.name ~= "None" then
+				entry.choices[#entry.choices + 1] = { name = rune.name, lines = runeLines(rune), levelReq = rune.req, limit = rune.limit }
+			end
+		end
+	end
+	return entry
+end
+
+--- 캐릭터 문신 룬 칸과 각 칸의 룬. `active`는 그 칸을 여는 효과(Runic Meridians)가 있어 룬이 계산에 들어가는지다.
+--- `choices`를 주면 칸마다 새길 수 있는 룬과 그 줄도 돌려준다.
+commands["items.character_runes"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local runeSlots = characterRuneSlots(itemsTab)
+	local withChoices = support.optional(params, "choices", "boolean", false)
+	local slots = support.array()
+	for _, slotName in ipairs(itemsTab.runeSlotOrder) do
+		slots[#slots + 1] = describeCharacterRune(slotName, runeSlots[slotName], withChoices)
+	end
+	return support.object({ active = characterRunesCount(), slots = slots })
+end
+
+--- 캐릭터 문신 룬 칸 하나에 룬을 새기거나(`rune`) 비운다(`rune` 없음). PoB2 룬 드롭다운의 선택 처리
+--- (ItemsTab의 runeSlot 콜백과 SetActiveItemSet)를 따르므로 내보낸 빌드에는 <RuneSlot>으로 남는다.
+commands["items.set_character_rune"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local runeSlots = characterRuneSlots(itemsTab)
+	local slotName = support.required(params, "slot", "string")
+	local dropdown = runeSlots[slotName]
+	if not dropdown then
+		support.fail("invalid_argument", "there is no character rune slot named '" .. slotName .. "'")
+	end
+	local runeName = support.optional(params, "rune", "string") or "None"
+	local known = false
+	for _, rune in ipairs(dropdown.list) do
+		if rune.name == runeName then
+			known = true
+			break
+		end
+	end
+	if not known then
+		support.fail("invalid_item", "'" .. runeName .. "' is not a rune that can be tattooed into the " .. slotName .. " slot")
+	end
+	if runeName ~= "None" and not characterRunesCount() then
+		support.fail("invalid_argument", "character rune slots are locked; allocate Runic Meridians to use '" .. slotName .. "'")
+	end
+	dropdown:SelByValue(runeName, "name")
+	itemsTab.activeItemSet[slotName].runeName = runeName
+	build.modFlag = true
+	support.rebuild()
+	return support.object(describeCharacterRune(slotName, dropdown, false))
+end
+
 --- PoB's unique item database. Optional filters: `type` (base type such as "Amulet" or "Body Armour")
 --- and `slot` (only uniques that may go into that slot of the active build). `text` adds every
 --- unique's modifier lines (`implicits`, `explicits`) and which of them PoB cannot model.

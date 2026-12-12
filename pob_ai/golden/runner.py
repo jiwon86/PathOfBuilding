@@ -62,7 +62,16 @@ def _build(engine: Engine, case: dict) -> None:
     recipe = case["build"]
     _only(
         recipe,
-        {"class", "ascendancy", "level", "allocations", "items", "skills", "weaponSet"},
+        {
+            "class",
+            "ascendancy",
+            "level",
+            "allocations",
+            "items",
+            "characterRunes",
+            "skills",
+            "weaponSet",
+        },
         case["id"],
     )
     engine.new_build(case["title"])
@@ -78,6 +87,10 @@ def _build(engine: Engine, case: dict) -> None:
     for item in recipe.get("items", []):
         _only(item, {"slot", "raw"}, "item")
         engine.equip(item["slot"], raw=item["raw"])
+    # PoE 2 캐릭터 문신 룬 칸은 그 칸을 여는 패시브(Runic Meridians)를 찍은 뒤에만 채울 수 있다.
+    for tattoo in recipe.get("characterRunes", []):
+        _only(tattoo, {"slot", "rune"}, "characterRune")
+        engine.set_character_rune(tattoo["slot"], tattoo["rune"])
     if "skills" in recipe:
         engine.set_skills(recipe["skills"])
     if "weaponSet" in recipe:
@@ -104,7 +117,9 @@ def _compare(measured: Any, expectation: dict) -> dict:
         "measured": measured if valid else None,
         "difference": difference,
         "tolerance": tolerance,
-        "status": "verified" if valid and abs(difference) <= tolerance else "diverged",
+        "status": "verified"
+        if difference is not None and abs(difference) <= tolerance
+        else "diverged",
         **({} if valid else {"error": "Missing or non-finite numeric measurement"}),
     }
 

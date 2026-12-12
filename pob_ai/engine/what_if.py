@@ -12,8 +12,11 @@ from typing import Any
 
 from .errors import EngineCommandError, EngineError
 
-# calc.what_if가 케이스별 상태로 돌려주는 거절 코드. 다른 오류는 여전히 배치 전체를 거절한다.
-_PER_CASE_CODES = frozenset({"unsupported_what_if", "invalid_argument"})
+# calc.what_if가 케이스별 상태로 돌려주는 거절 코드(lua/commands/calc.lua의 perCaseCodes와 같다).
+# 케이스를 준비하는 동안 나는 오류만 해당하고, 다른 오류는 여전히 배치 전체를 거절한다.
+_PER_CASE_CODES = frozenset(
+    {"unsupported_what_if", "invalid_argument", "invalid_item", "invalid_slot"}
+)
 
 
 def case_refusal(result: Mapping[str, Any], *, expected: Collection[str]) -> str | None:

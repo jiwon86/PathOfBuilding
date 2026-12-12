@@ -68,8 +68,8 @@ _ITEM_STATS = {
 
 
 _MAX_STATE_BLOB_CACHE = 128
-# v4: PoE 2 무기 세트 III(tree.dormantWeaponSets·weaponSetCount, 그룹 weaponSets)
-_STATE_BLOB_SCHEMA_VERSION = "v4"
+# v5: PoE 2 캐릭터 문신 룬 슬롯(characterRunes, 룬 경락) 추가
+_STATE_BLOB_SCHEMA_VERSION = "v5"
 
 
 @dataclass(frozen=True)
@@ -1925,6 +1925,25 @@ class WebSessionManager:
             result["slotMeta"] = detail["slotMeta"]
         return _clean_json(result)
 
+    def character_runes(
+        self, session: WebSession, *, choices: bool = True
+    ) -> dict[str, Any]:
+        """PoE 2 캐릭터 문신 룬 슬롯(Runic Meridians)과 슬롯별 장착 가능 룬 목록을 조회한다."""
+        with self.use_engine(session) as engine:
+            data = engine.character_runes(choices=choices)
+        for slot in data.get("slots", ()):
+            rune_name = slot.get("rune")
+            slot["iconUrl"] = (
+                self._item_assets.rune_icon_url(session.game, rune_name)
+                if rune_name
+                else None
+            )
+            for choice in slot.get("choices", ()):
+                choice["iconUrl"] = self._item_assets.rune_icon_url(
+                    session.game, choice["name"]
+                )
+        return _clean_json(data)
+
     def slot_bases(self, session: WebSession, slot: str) -> dict[str, Any]:
         """Project native legal crafting bases, unique items and offhand metadata."""
         with self.use_engine(session) as engine:
@@ -2110,12 +2129,14 @@ class WebSessionManager:
             if n.get("allocMode") in (1, 2, 3)
         }
         weapon_set_state: dict[str, Any] = {}
+        character_runes: dict[str, Any] | None = None
         if e.game == "poe2":
             # PoE 2 엔진 계약이 보장하는 키라 기본값 없이 읽는다.
             weapon_set_state = {
                 "dormantWeaponSets": allocated_tree["dormantWeaponSets"],
                 "weaponSetCount": summary["weaponSetCount"],
             }
+            character_runes = e.character_runes(choices=False)
         attribute_choices = {
             str(n["id"]): {
                 "name": n["name"],
@@ -2170,6 +2191,11 @@ class WebSessionManager:
             },
             "skills": skills,
             "slots": slots,
+            **(
+                {"characterRunes": character_runes}
+                if character_runes is not None
+                else {}
+            ),
             "tree": {
                 "treeVersion": summary.get("treeVersion"),
                 "allocatedIds": allocated_ids,
@@ -2192,4 +2218,12 @@ class WebSessionManager:
         for group in state["skills"]["groups"]:
             for gem in group["gems"]:
                 gem["iconUrl"] = self._item_assets.gem_icon_url(game, gem)
+        if char_runes := state.get("characterRunes"):
+            for slot in char_runes.get("slots", ()):
+                rune_name = slot.get("rune")
+                slot["iconUrl"] = (
+                    self._item_assets.rune_icon_url(game, rune_name)
+                    if rune_name
+                    else None
+                )
         return _clean_json(state)

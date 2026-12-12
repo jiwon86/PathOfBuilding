@@ -2069,6 +2069,49 @@ def create_app(
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
+    async def get_character_runes_ep(request: Request) -> JSONResponse:
+        try:
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            return JSONResponse(
+                await asyncio.to_thread(sessions.character_runes, session, choices=True)
+            )
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except (EngineError, ValueError) as exc:
+            return _exception_error_response(exc, 400)
+
+    async def set_character_rune_ep(request: Request) -> JSONResponse:
+        try:
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            if denied := _require_session_owner(request, session):
+                return denied
+            body = await _edit_body(request)
+            slot_name = body.get("slot")
+            if not isinstance(slot_name, str) or not slot_name.strip():
+                raise WebInputError("문신 룬 슬롯 이름(slot)이 필요합니다")
+            raw_rune = body.get("rune")
+            if raw_rune is not None and not isinstance(raw_rune, str):
+                raise WebInputError("rune은 룬 이름 문자열 또는 null이어야 합니다")
+            rune_name = raw_rune.strip() if isinstance(raw_rune, str) else None
+            if rune_name == "":
+                rune_name = None
+
+            def apply(engine: Engine) -> None:
+                engine.set_character_rune(slot_name.strip(), rune_name)
+
+            state = await asyncio.to_thread(
+                sessions.edit,
+                session,
+                "items.character_rune",
+                apply,
+                body.get("expectedRevision"),
+            )
+            return JSONResponse(state)
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except (EngineError, ValueError) as exc:
+            return _exception_error_response(exc, 400)
+
     async def update_config_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
@@ -2497,6 +2540,16 @@ def create_app(
         Route("/api/sessions/{sid}/items/equip", equip_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/unequip", unequip_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/flask", set_flask_ep, methods=["POST"]),
+        Route(
+            "/api/sessions/{sid}/items/character-runes",
+            get_character_runes_ep,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/sessions/{sid}/items/character-runes",
+            set_character_rune_ep,
+            methods=["POST"],
+        ),
         Route(
             "/api/sessions/{sid}/items/unique/{title}",
             get_unique_item_ep,

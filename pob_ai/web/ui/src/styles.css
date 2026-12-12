@@ -11656,3 +11656,152 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   0%, 100% { opacity: 0.35; transform: scale(0.85); }
   50% { opacity: 1; transform: scale(1.1); }
 }
+
+/* PoE 2 무술가 '룬 경락(Runic Meridians)' 캐릭터 문신 룬 5칸 */
+.char-rune-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+@media (max-width: 720px) {
+  .char-rune-grid {
+    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  }
+}
+.char-rune-card {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.char-rune-art-wrap {
+  min-height: 36px;
+}
+.char-rune-empty-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1px dashed rgba(176, 146, 92, 0.35);
+  color: rgba(176, 146, 92, 0.55);
+  font-size: 13px;
+}
+.char-rune-preview {
+  font-size: 10px;
+  line-height: 1.25;
+  color: #9dc2f0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.char-rune-picker {
+  margin-top: 4px;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(196, 160, 96, 0.38);
+  background: rgba(14, 15, 22, 0.94);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.char-rune-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--gold);
+}
+.char-rune-picker-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.char-rune-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(132, 112, 78, 0.35);
+  background: rgba(10, 11, 16, 0.85);
+  color: var(--text-muted);
+}
+.char-rune-search input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.char-rune-picker-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.char-rune-choice-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.char-rune-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(132, 112, 78, 0.28);
+  background: rgba(22, 23, 33, 0.86);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+.char-rune-choice:hover {
+  border-color: rgba(204, 168, 102, 0.65);
+  background: rgba(31, 31, 44, 0.94);
+}
+.char-rune-choice.is-active {
+  border-color: rgba(212, 175, 104, 0.9);
+  background: rgba(58, 48, 30, 0.55);
+}
+.char-rune-choice-icon {
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+.char-rune-choice-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.char-rune-choice-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #d6e4ff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.char-rune-choice-name small {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+.char-rune-choice-stats {
+  font-size: 11px;
+  color: #9dc2f0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

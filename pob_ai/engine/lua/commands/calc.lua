@@ -328,6 +328,15 @@ local function jsonType(value)
 	return meta and meta.__jsontype
 end
 
+-- perCaseStatus에서 케이스 하나만 거절되는 오류. 케이스를 준비하는 동안 나는 오류만 해당하고,
+-- 그 밖의 오류는 배치 전체를 거절한다(pob_ai/engine/what_if.py의 _PER_CASE_CODES와 같아야 한다).
+local perCaseCodes = {
+	unsupported_what_if = true,
+	invalid_argument = true,
+	invalid_item = true,
+	invalid_slot = true,
+}
+
 local function prepareCases(spec, params, needsUptime, perCaseStatus, results)
 	local cases = support.list(params, "cases")
 	if perCaseStatus and jsonType(cases) ~= "array" then
@@ -344,8 +353,7 @@ local function prepareCases(spec, params, needsUptime, perCaseStatus, results)
 			if ok then
 				value.resultIndex, value.name = index, name
 				prepared[#prepared + 1] = value
-			elseif type(value) == "table" and value.pobAiError
-				and (value.code == "unsupported_what_if" or value.code == "invalid_argument") then
+			elseif type(value) == "table" and value.pobAiError and perCaseCodes[value.code] then
 				-- A cached case or worker shard can have a different ordinal on its next use.
 				local reason = value.message:gsub("^case " .. index .. ": ", "")
 				results[index] = { name = name, status = "unsupported", code = value.code, reason = reason }

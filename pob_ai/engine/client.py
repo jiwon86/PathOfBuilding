@@ -1371,6 +1371,27 @@ class Engine:
         """Mark the flask in a slot as in use or not; flasks only take effect while in use."""
         return self.call("items.set_flask_active", slot=slot, active=active)
 
+    def character_runes(self, *, choices: bool = False) -> dict[str, Any]:
+        """PoE 2's character rune slots, the tattoos Runic Meridians opens.
+
+        Returns ``active`` (whether the build has the effect that opens them, so their runes
+        count) and ``slots`` in PoB's order, each with its ``name``, the ``rune`` tattooed there
+        (``None`` when empty) and that rune's ``lines``. ``choices`` adds the runes each slot
+        accepts, with their lines, ``levelReq`` and ``limit``. Raises ``invalid_argument`` on PoE 1.
+        """
+        return self.call(
+            "items.character_runes", **_without_none(choices=choices or None)
+        )
+
+    def set_character_rune(self, slot: str, rune: str | None) -> dict[str, Any]:
+        """Tattoo ``rune`` into a character rune slot, or empty it with ``None``.
+
+        Uses PoB2's own rune selection, so exported builds keep it as ``<RuneSlot>``. A rune the
+        slot does not accept raises ``invalid_item``; tattooing while the slots are locked raises
+        ``invalid_argument``.
+        """
+        return self.call("items.set_character_rune", slot=slot, rune=rune)
+
     def uniques(
         self,
         item_type: str | None = None,
@@ -1460,8 +1481,9 @@ class Engine:
         By default a rejected case raises ``EngineCommandError``. With ``per_case_status=True``
         each result echoes the case's string ``name`` (or ``None``) in input order. Successful
         cases return ``status="ok"`` and ``stats``. Case validation errors with code
-        ``unsupported_what_if`` or ``invalid_argument`` return ``status="unsupported"``,
-        ``code`` and ``reason``. Batch schema and all other engine errors still raise.
+        ``unsupported_what_if``, ``invalid_argument``, ``invalid_item`` or ``invalid_slot``
+        return ``status="unsupported"``, ``code`` and ``reason``; read them with
+        ``case_refusal``. Batch schema and all other engine errors still raise.
         """
         # list({}) and list("") would turn a malformed envelope into a valid empty batch.
         if per_case_status and isinstance(cases, (Mapping, str, bytes, bytearray)):

@@ -1,0 +1,169 @@
+[
+  {
+    "id": "poe2-runic-meridians-tattoos",
+    "title": "Runic Meridians tattoo runes count toward resistances",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Data/Balance/PassiveSkills.datc64, graph ID 39552 (Runic Meridians: Rune-only sockets tattooed on the body, among them 1 helmet and 2 body armour sockets). SoulCores.datc64 and SoulCoreStats.datc64: on armour, Desert Rune gives +14% to Fire Resistance and Glacial Rune +14% to Cold Resistance. Endgame elemental resistance penalty -60% plus the campaign rewards of +10% cold (Act 1, Beira), +10% lightning (Act 2, Sisters of Garukhan Shrine) and +10% fire (Act 3, Blackjaw). Fire -60 + 10 + 14 + 14 = -22, cold -60 + 10 + 14 = -36, lightning -60 + 10 = -50."
+    },
+    "build": {
+      "class": "Monk",
+      "ascendancy": "Martial Artist",
+      "level": 90,
+      "allocations": [
+        {
+          "node": 39552
+        }
+      ],
+      "characterRunes": [
+        {
+          "slot": "Helmet Rune #1",
+          "rune": "Glacial Rune"
+        },
+        {
+          "slot": "Body Armour Rune #1",
+          "rune": "Desert Rune"
+        },
+        {
+          "slot": "Body Armour Rune #2",
+          "rune": "Desert Rune"
+        }
+      ]
+    },
+    "expected": {
+      "FireResist": {
+        "value": -22
+      },
+      "ColdResist": {
+        "value": -36
+      },
+      "LightningResist": {
+        "value": -50
+      }
+    },
+    "notes": "The path to Runic Meridians allocates graph ID 20437 (+5 to all Attributes), which leaves resistances alone."
+  },
+  {
+    "id": "poe2-idolatry-augments",
+    "title": "Idolatry lowers resistances per non-Idol augment in equipment",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Data/Balance/PassiveSkills.datc64, graph ID 56489 (Idolatry: -4% to all Elemental Resistances per non-Idol Augment in your Equipment). SoulCores.datc64 and SoulCoreStats.datc64: Idol of Sirrius (gloves) and Idol of Grold (boots) are Idols; Desert Rune is a Rune giving +14% to Fire Resistance on armour. Endgame elemental resistance penalty -60% plus the campaign rewards of +10% cold (Act 1, Beira), +10% lightning (Act 2, Sisters of Garukhan Shrine) and +10% fire (Act 3, Blackjaw). One non-Idol augment: fire -60 + 10 + 14 - 4 = -40, cold and lightning -60 + 10 - 4 = -54."
+    },
+    "build": {
+      "class": "Huntress",
+      "ascendancy": "Spirit Walker",
+      "level": 90,
+      "allocations": [
+        {
+          "node": 56489
+        }
+      ],
+      "items": [
+        {
+          "slot": "Helmet",
+          "raw": "Rarity: NORMAL\nTwig Circlet\nSockets: S\nRune: Desert Rune"
+        },
+        {
+          "slot": "Gloves",
+          "raw": "Rarity: NORMAL\nGrand Mitts\nSockets: S\nRune: Idol of Sirrius"
+        },
+        {
+          "slot": "Boots",
+          "raw": "Rarity: NORMAL\nReefsteel Greaves\nSockets: S\nRune: Idol of Grold"
+        }
+      ]
+    },
+    "expected": {
+      "FireResist": {
+        "value": -40
+      },
+      "ColdResist": {
+        "value": -54
+      },
+      "LightningResist": {
+        "value": -54
+      }
+    },
+    "notes": "The path to Idolatry allocates graph ID 5733 (+10 to Spirit). Idolatry's reservation efficiency per Idol is not asserted: Path of Building rounds flat Spirit reservations, which published data does not settle."
+  },
+  {
+    "id": "poe2-expert-planning-cooldown-use",
+    "title": "Expert Planning adds a cooldown use to a non-instant skill",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Data/Balance/PassiveSkills.datc64, graph IDs 58418 (Expert Planning: Non-Instant Skills with Cooldowns have +1 Cooldown Use; 30% increased Cooldown Recovery Rate) and 36668 on its path (8% increased Cooldown Recovery Rate). GrantedEffects and GrantedEffectsPerLevel: level-10 Frost Bomb is a non-instant spell with a 6 second cooldown and one stored use. Uses 1 + 1 = 2; cooldown 6 / 1.38 seconds, within one 33 ms server tick."
+    },
+    "build": {
+      "class": "Shadow",
+      "ascendancy": "Infiltrator",
+      "level": 90,
+      "allocations": [
+        {
+          "node": 58418
+        }
+      ],
+      "skills": [
+        {
+          "gems": [
+            {
+              "name": "Frost Bomb",
+              "level": 10
+            }
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "StoredUses": {
+        "value": 2
+      },
+      "Cooldown": {
+        "value": 4.347826086956522,
+        "absTol": 0.033
+      }
+    }
+  },
+  {
+    "id": "poe2-stonefist-glove-requirements",
+    "title": "Way of the Stonefist ignores only the gloves' attribute requirements",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Data/Balance/PassiveSkills.datc64, graph ID 39595 (Way of the Stonefist: Ignore Attribute Requirements to equip Gloves). BaseItemTypes.datc64 and AttributeRequirements.datc64: Grand Mitts need 80 Strength and Reefsteel Greaves 60. Only the boots' 60 remains."
+    },
+    "build": {
+      "class": "Monk",
+      "ascendancy": "Martial Artist",
+      "level": 90,
+      "allocations": [
+        {
+          "node": 39595
+        }
+      ],
+      "items": [
+        {
+          "slot": "Gloves",
+          "raw": "Rarity: NORMAL\nGrand Mitts"
+        },
+        {
+          "slot": "Boots",
+          "raw": "Rarity: NORMAL\nReefsteel Greaves"
+        }
+      ]
+    },
+    "expected": {
+      "ReqStr": {
+        "value": 60
+      }
+    },
+    "notes": "The node's other two lines, which turn gloves into Fists of Stone and strengthen their explicit modifiers, stay unmodelled."
+  }
+]

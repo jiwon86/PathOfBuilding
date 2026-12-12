@@ -7,6 +7,7 @@ import type {
   AdminFeedbackStatus,
   AdminOverview,
   BuildState,
+  CharacterRunesState,
   CompatibleSupportsResponse,
   ConfigLocalizationPack,
   CustomModBlock,
@@ -671,6 +672,30 @@ export const api = {
         body: JSON.stringify({ slot, active }),
       }),
     ),
+
+  characterRunes: (sid: string, signal?: AbortSignal) =>
+    requestJson<CharacterRunesState>(
+      `/api/sessions/${encodeURIComponent(sid)}/items/character-runes`,
+      { signal },
+    ),
+
+  setCharacterRune: (
+    sid: string,
+    body: { slot: string; rune: string | null; expectedRevision?: number },
+  ) =>
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const nextBody = forkedBase
+        ? { ...body, expectedRevision: forkedBase.history?.revision }
+        : body;
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/items/character-runes`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(nextBody),
+        },
+      );
+    }),
 
   updateConfig: (
     sid: string,

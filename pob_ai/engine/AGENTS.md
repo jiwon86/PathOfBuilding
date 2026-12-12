@@ -27,6 +27,9 @@ Large read-only comparisons can use additional workers.
 | `lua/allocation.lua` | Replacing a whole passive allocation exactly: request checks, apply, compare, restore. |
 | `lua/crafting.lua` | Rares made from a base and affixes, as PoB's item editor makes them; flasks made magic, as its craft dialog makes them. |
 | `lua/offhand.lua` | What an off hand may hold next to its main hand (`slotMeta`), and the off hands as a main-hand or weapon-keystone change really leaves them, for what-ifs. |
+| `lua/poe2_weapon_set3.lua`, `lua/poe2_weapon_set3_{items,tree,skills,calc}.lua` | PoE 2 only: Manifold Master's third weapon set, through anchored changes to PoB2's sources at start-up (see "Differences" below). |
+| `lua/poe2_release_tree.lua`, `lua/data/poe2_1_0.lua` | PoE 2 only: what PoB2's 1_0 release tree lacks, from GGG's tree export (see "Differences" below). |
+| `lua/poe2_1_0_ascendancies.lua` | PoE 2 only: 1.0 ascendancy lines PoB2 does not parse yet, retired line by line once its parser reads them (see "Differences" below). |
 
 Nothing outside this package may know that the engine is Lua, a process, or JSON.
 
@@ -70,9 +73,12 @@ replacement with the equipped flask, including when an automatically applied slo
   for equip and what-if.
 - A prediction (`calc.what_if`) has to equal what really applying the change gives. Where PoB's
   calculator cannot do that, the case is refused (`unsupported_what_if`), not approximated.
-  With `per_case_status=True` the batch keeps the other cases. Read each result with
-  `case_refusal(result, expected=...)`, naming the codes the caller reports as not measured.
-  Any other refusal is a case built wrongly and is raised, never dropped.
+  With `per_case_status=True` the batch keeps the other cases: an error raised while one case is
+  prepared (`unsupported_what_if`, `invalid_argument`, `invalid_item`, `invalid_slot`) becomes that
+  case's result, its reason without the engine's "case N: " prefix; any other error still refuses
+  the batch. Read each result with `case_refusal(result, expected=...)`, naming the codes the
+  caller reports as not measured. Any other refusal is a case built wrongly and is raised, never
+  dropped.
 - Side effects are reported: a command that makes PoB drop passives or empty another slot lists them
   (`deallocated`, `displaced`).
 - PoB functions meant for input PoB trusts (its save files, the game's API) do not validate. Check a
@@ -90,6 +96,10 @@ granted by equipment requires its original source slot to be in the supplied cor
 `skills.get` also reports the count of active golems from PoB's calculated skill list
 and whether the character ignores attribute requirements.
 `Engine.viscera(slot)` reads the native Wickerman database for that active slot.
+`Engine.character_runes()` and `Engine.set_character_rune(slot, rune)` read and set PoE 2's five
+character rune slots (Runic Meridians' tattoos) through PoB2's own dropdowns, so a saved build
+keeps them as `<RuneSlot>`. PoB2 adds a tattooed rune's main lines, not its Bonded lines, and only
+while the build has `SocketRunesOnCharacter`; the slots report that as `active`.
 
 ## Differences from stock headless PoB
 
@@ -104,6 +114,26 @@ All in `lua/boot.lua`, each with its reason next to it:
   Build codes and timeless jewels depend on this.
 - The timeless jewel loader is called with its "do not cache" flag, so workers never write
   `src/Data/TimelessJewelData/*.bin`.
+
+PoE 2 workers also start through three patches of their own, chained in `lua/boot.lua`. They wrap
+`loadfile` only while PoB starts, never write a file under `src/`, and step aside once PoB2 has
+what they add:
+
+- `poe2_weapon_set3.lua` and its `_items`, `_tree`, `_skills` and `_calc` parts enable Manifold
+  Master's third weapon set by changing PoB2's sources at anchors as they load. An anchor that no
+  longer matches stops the start-up. The patch is skipped as a whole when PoB2's sources already
+  support the third set.
+- `poe2_release_tree.lua` fills the node fields the 1_0 release tree lacks (`recipe`,
+  `applyToArmour`, `sinister`, from GGG's tree export in `lua/data/poe2_1_0.lua`) only where no
+  node carries the field, and gives the Duelist and the Shadow unarmed attacks if PoB2 has none
+  (`completeWeapons`).
+- `poe2_1_0_ascendancies.lua` reads two 1.0 ascendancy lines PoB2 0.24.0 leaves unparsed: Expert
+  Planning's "+1 Cooldown Use" for non-instant skills with a cooldown, and Way of the Stonefist's
+  "Ignore Attribute Requirements to equip Gloves". For the latter it also wraps `calcs.initEnv`
+  for the worker's life and drops the gloves' entries from `env.requirementsTable`. A line the
+  native parser reads completely is never replaced. Lines the patch supplies nothing for stay in
+  `unsupportedLines`, such as Way of the Stonefist's two Fists of Stone lines. A start-up that
+  never loads the modifier parser fails.
 
 `support.rebuild()` recalculates once more when PoB re-derives the character level in automatic level
 mode, because PoB applies that level one calculation late.

@@ -67,8 +67,11 @@ local function startHeadless()
 	dofile("HeadlessWrapper.lua")
 end
 if __pob_ai_checkout.game == "poe2" then
+	-- 1.0 전직 패치는 가장 안쪽에서 ModParser를 감싸므로, 무기 세트 III 패치가 바꾼 파서 위에 얹힌다.
 	require("pob_ai.poe2_weapon_set3").boot(function()
-		require("pob_ai.poe2_release_tree").boot(startHeadless)
+		require("pob_ai.poe2_release_tree").boot(function()
+			require("pob_ai.poe2_1_0_ascendancies").boot(startHeadless)
+		end)
 	end)
 else
 	startHeadless()
@@ -97,6 +100,10 @@ launch.main.disableDevAutoSave = true
 
 if __pob_ai_checkout.game == "poe2" and latestTreeVersion == "1_0" then
 	require("pob_ai.poe2_release_tree").completeWeapons(launch.main.tree[latestTreeVersion])
+end
+if __pob_ai_checkout.game == "poe2" then
+	-- Way of the Stonefist의 장갑 요구치 무시를 계산 환경에 넣는다(poe2_1_0_ascendancies.lua).
+	require("pob_ai.poe2_1_0_ascendancies").install()
 end
 
 -- The stock headless stubs for Inflate/Deflate return an empty string, which would silently break

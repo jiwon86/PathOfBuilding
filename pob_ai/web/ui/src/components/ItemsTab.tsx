@@ -10,6 +10,7 @@ import { useI18n } from "../i18n";
 import { PresetControls } from "./PresetControls";
 import type {
   BuildState,
+  CharacterRuneChoice,
   ItemSocketEntry,
   ItemSummary,
   PresetScope,
@@ -70,6 +71,19 @@ interface Props {
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
   onError: (msg: string) => void;
+}
+
+const CHAR_RUNE_SLOT_LABELS_KO: Record<string, string> = {
+  "Helmet Rune #1": "투구 문신 #1",
+  "Body Armour Rune #1": "갑옷 문신 #1",
+  "Body Armour Rune #2": "갑옷 문신 #2",
+  "Gloves Rune #1": "장갑 문신 #1",
+  "Boots Rune #1": "장화 문신 #1",
+};
+
+function characterRuneSlotLabel(slotName: string, isKo: boolean): string {
+  if (isKo) return CHAR_RUNE_SLOT_LABELS_KO[slotName] ?? slotName;
+  return slotName.replace(" Rune ", " ");
 }
 
 function rarityClass(rarity?: string): string {
@@ -296,6 +310,49 @@ export const ItemsTab: React.FC<Props> = ({
   const [runeQuery, setRuneQuery] = useState("");
   // 로드 실패한 이미지 URL 기록 (깨진 엑스박스 대신 브론즈 실루엣 폴백)
   const [brokenIcons, setBrokenIcons] = useState<Set<string>>(() => new Set());
+  // PoE2 무술가(Martial Artist) '룬 경락(Runic Meridians)' 캐릭터 문신 룬 5칸 편집 상태
+  const activeCharRunes =
+    state.game === "poe2" && state.characterRunes?.active ? state.characterRunes : null;
+  const [selectedCharRuneSlot, setSelectedCharRuneSlot] = useState<string | null>(null);
+  const [charRuneQuery, setCharRuneQuery] = useState("");
+  const [charRuneChoicesBySlot, setCharRuneChoicesBySlot] = useState<{
+    sessionId: string;
+    choices: Record<string, CharacterRuneChoice[]>;
+  } | null>(null);
+  const [charRuneLoading, setCharRuneLoading] = useState(false);
+
+  // 룬 경락이 해제되거나 세션이 바뀌면 열린 문신 룬 선택기를 정리한다.
+  useEffect(() => {
+    if (!activeCharRunes) {
+      setSelectedCharRuneSlot(null);
+      setCharRuneQuery("");
+    }
+  }, [activeCharRunes]);
+
+  useEffect(() => {
+    if (!activeCharRunes || !selectedCharRuneSlot) return;
+    if (charRuneChoicesBySlot?.sessionId === state.sessionId) return;
+    const controller = new AbortController();
+    setCharRuneLoading(true);
+    void api
+      .characterRunes(state.sessionId, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const map: Record<string, CharacterRuneChoice[]> = {};
+        for (const s of res.slots) {
+          map[s.name] = s.choices ?? [];
+        }
+        setCharRuneChoicesBySlot({ sessionId: state.sessionId, choices: map });
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        onError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setCharRuneLoading(false);
+      });
+    return () => controller.abort();
+  }, [activeCharRunes, selectedCharRuneSlot, charRuneChoicesBySlot?.sessionId, state.sessionId, onError]);
 
   // 아이템 복붙 비교 모달: 버튼으로 열면 빈 입력, 장비 탭에서 Ctrl+V면 붙여넣은 텍스트로 바로 비교
   const [comparePaste, setComparePaste] = useState<{ text: string; seq: number } | null>(null);
@@ -1418,6 +1475,192 @@ export const ItemsTab: React.FC<Props> = ({
                 );
               })}
             </div>
+          </div>
+        )}
+
+        {/* PoE2 1.0 무술가 '룬 경락(Runic Meridians)' 캐릭터 문신 룬 5칸 (할당 시에만 노출) */}
+        {activeCharRunes && (
+          <div className="paperdoll-tray char-rune-tray" aria-label={t("룬 경락 문신 소켓", "Runic Meridians Tattoos")}>
+            <div className="paperdoll-tray-title">
+              {t(
+                `룬 경락 문신 소켓 (${activeCharRunes.slots.length})`,
+                `Runic Meridians Tattoos (${activeCharRunes.slots.length})`,
+              )}
+            </div>
+            <div className="char-rune-grid">
+              {activeCharRunes.slots.map((slot) => {
+                const iconUrl =
+                  slot.iconUrl && !brokenIcons.has(slot.iconUrl) ? slot.iconUrl : null;
+                const isSelected = selectedCharRuneSlot === slot.name;
+                const runeLabel = slot.rune
+                  ? translateItemName(state.game, slot.rune).text
+                  : t("비어 있음", "Empty");
+                const firstLine = slot.lines.find((ln) => !ln.startsWith("Bonded:")) ?? slot.lines[0];
+                return (
+                  <button
+                    key={slot.name}
+                    type="button"
+                    className={`tray-slot char-rune-card ${slot.rune ? "is-magic" : "is-empty"} ${isSelected ? "is-selected" : ""}`}
+                    onClick={() => {
+                      setSelectedCharRuneSlot((prev) => (prev === slot.name ? null : slot.name));
+                      setCharRuneQuery("");
+                    }}
+                  >
+                    <div className="tray-slot-head">
+                      <span>{characterRuneSlotLabel(slot.name, isKo)}</span>
+                    </div>
+                    <div className="tray-art-wrap char-rune-art-wrap">
+                      {iconUrl ? (
+                        <img
+                          src={iconUrl}
+                          alt={slot.rune ?? slot.name}
+                          className="tray-art-img"
+                          loading="lazy"
+                          onError={() => markBrokenIcon(iconUrl)}
+                        />
+                      ) : (
+                        <span className="char-rune-empty-glyph" aria-hidden="true">◇</span>
+                      )}
+                    </div>
+                    <div className={`tray-slot-name ${slot.rune ? "rarity-MAGIC" : "is-empty"}`}>
+                      {runeLabel}
+                    </div>
+                    {firstLine && (
+                      <div className="char-rune-preview">
+                        {isKo ? translateStatLine(state.game, firstLine).text : firstLine}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {selectedCharRuneSlot && (() => {
+              const currentSlot = activeCharRunes.slots.find((s) => s.name === selectedCharRuneSlot);
+              const allChoices =
+                charRuneChoicesBySlot?.sessionId === state.sessionId
+                  ? charRuneChoicesBySlot.choices[selectedCharRuneSlot] ?? []
+                  : [];
+              const q = charRuneQuery.trim().toLowerCase();
+              const filteredChoices = allChoices.filter((choice) => {
+                if (!q) return true;
+                const koName = translateItemName(state.game, choice.name).text.toLowerCase();
+                if (choice.name.toLowerCase().includes(q) || koName.includes(q)) return true;
+                return choice.lines.some((ln) => {
+                  const koLn = isKo ? translateStatLine(state.game, ln).text.toLowerCase() : "";
+                  return ln.toLowerCase().includes(q) || koLn.includes(q);
+                });
+              });
+              return (
+                <div className="char-rune-picker">
+                  <div className="char-rune-picker-head">
+                    <strong>{characterRuneSlotLabel(selectedCharRuneSlot, isKo)}</strong>
+                    <div className="char-rune-picker-actions">
+                      {currentSlot?.rune && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(() =>
+                              api.setCharacterRune(state.sessionId, {
+                                slot: selectedCharRuneSlot,
+                                rune: null,
+                              }),
+                            )
+                          }
+                        >
+                          <Trash2 size={12} /> {t("문신 제거", "Clear")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setSelectedCharRuneSlot(null)}
+                        aria-label={t("닫기", "Close")}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  </div>
+                  <label className="char-rune-search">
+                    <Search size={13} />
+                    <input
+                      type="search"
+                      value={charRuneQuery}
+                      onChange={(e) => setCharRuneQuery(e.target.value)}
+                      placeholder={t("룬 이름·효과 검색…", "Search runes or stats…")}
+                    />
+                  </label>
+                  {charRuneLoading ? (
+                    <div className="char-rune-picker-status">
+                      <Loader2 size={14} className="spin" />{" "}
+                      {t("문신 가능 룬 목록 불러오는 중…", "Loading eligible runes…")}
+                    </div>
+                  ) : filteredChoices.length === 0 ? (
+                    <div className="char-rune-picker-status">
+                      {t("조건에 맞는 룬이 없습니다.", "No matching runes.")}
+                    </div>
+                  ) : (
+                    <div className="char-rune-choice-list">
+                      {filteredChoices.map((choice) => {
+                        const isEquipped = currentSlot?.rune === choice.name;
+                        const choiceIcon =
+                          choice.iconUrl && !brokenIcons.has(choice.iconUrl)
+                            ? choice.iconUrl
+                            : null;
+                        return (
+                          <button
+                            key={choice.name}
+                            type="button"
+                            disabled={busy}
+                            className={`char-rune-choice ${isEquipped ? "is-active" : ""}`}
+                            onClick={() =>
+                              void runAction(() =>
+                                api.setCharacterRune(state.sessionId, {
+                                  slot: selectedCharRuneSlot,
+                                  rune: choice.name,
+                                }),
+                              )
+                            }
+                          >
+                            {choiceIcon ? (
+                              <img
+                                src={choiceIcon}
+                                alt=""
+                                className="char-rune-choice-icon"
+                                loading="lazy"
+                                onError={() => markBrokenIcon(choiceIcon)}
+                              />
+                            ) : (
+                              <span className="char-rune-empty-glyph" aria-hidden="true">◇</span>
+                            )}
+                            <span className="char-rune-choice-body">
+                              <span className="char-rune-choice-name">
+                                {translateItemName(state.game, choice.name).text}
+                                {isKo &&
+                                  translateItemName(state.game, choice.name).text !== choice.name && (
+                                    <small> · {choice.name}</small>
+                                  )}
+                              </span>
+                              <span className="char-rune-choice-stats">
+                                {choice.lines
+                                  .filter((ln) => !ln.startsWith("Bonded:"))
+                                  .slice(0, 2)
+                                  .map((ln) =>
+                                    isKo ? translateStatLine(state.game, ln).text : ln,
+                                  )
+                                  .join(" · ")}
+                              </span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         )}
       </div>

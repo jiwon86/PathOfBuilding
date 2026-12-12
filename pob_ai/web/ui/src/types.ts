@@ -429,6 +429,27 @@ export interface PatchImpactReport {
   measurability: BuildMeasurabilitySummary;
 }
 
+export interface CharacterRuneChoice {
+  name: string;
+  lines: string[];
+  levelReq?: number | null;
+  limit?: string | null;
+  iconUrl?: string | null;
+}
+
+export interface CharacterRuneSlot {
+  name: string;
+  rune: string | null;
+  lines: string[];
+  iconUrl?: string | null;
+  choices?: CharacterRuneChoice[];
+}
+
+export interface CharacterRunesState {
+  active: boolean;
+  slots: CharacterRuneSlot[];
+}
+
 export interface BuildState {
   sessionId: string;
   game: GameId;
@@ -485,6 +506,7 @@ export interface BuildState {
     usedSkillSlots?: number;
   };
   slots: SlotEntry[];
+  characterRunes?: CharacterRunesState;
   tree: {
     treeVersion: string;
     allocatedIds: number[];
