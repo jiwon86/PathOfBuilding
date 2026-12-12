@@ -8,12 +8,13 @@ import {
   Link2,
   Loader2,
   LogOut,
+  Pencil,
   RefreshCw,
   Search,
   Trash2,
   X,
 } from "lucide-react";
-import { api } from "../api";
+import { api, formatApiError } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
@@ -125,6 +126,7 @@ export interface MyBuildsDrawerProps {
   onRefresh: () => void;
   onOpenBuild: (entry: AccountBuildEntry) => void;
   onDeleteBuild: (sessionId: string) => Promise<void>;
+  onUpdateNickname: (name: string) => Promise<void>;
   onLogout: () => Promise<void>;
 }
 
@@ -139,6 +141,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   onRefresh,
   onOpenBuild,
   onDeleteBuild,
+  onUpdateNickname,
   onLogout,
 }) => {
   const { isKo, t } = useI18n();
@@ -149,6 +152,10 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   const [deletingSid, setDeletingSid] = useState<string | null>(null);
   const [copiedSid, setCopiedSid] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [editingNickname, setEditingNickname] = useState(false);
+  const [nicknameDraft, setNicknameDraft] = useState("");
+  const [savingNickname, setSavingNickname] = useState(false);
+  const [nicknameError, setNicknameError] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -196,6 +203,35 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
     }
   };
 
+  const startNicknameEdit = () => {
+    setNicknameDraft(auth.user?.name ?? "");
+    setNicknameError(null);
+    setEditingNickname(true);
+  };
+
+  const handleSaveNickname = async () => {
+    const trimmed = nicknameDraft.replace(/\s+/g, " ").trim();
+    if (!trimmed) {
+      setNicknameError(t("닉네임을 입력해 주세요.", "Please enter a nickname."));
+      return;
+    }
+    if (trimmed === auth.user?.name) {
+      setEditingNickname(false);
+      setNicknameError(null);
+      return;
+    }
+    setSavingNickname(true);
+    setNicknameError(null);
+    try {
+      await onUpdateNickname(trimmed);
+      setEditingNickname(false);
+    } catch (err) {
+      setNicknameError(formatApiError(err, isKo));
+    } finally {
+      setSavingNickname(false);
+    }
+  };
+
   const initial = (auth.user.name || auth.user.email || "U").trim().charAt(0).toUpperCase();
 
   return (
@@ -222,8 +258,66 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
               </span>
             )}
             <div className="mybuilds-profile-text">
-              <strong>{auth.user.name}</strong>
+              {editingNickname ? (
+                <div className="mybuilds-nickname-edit">
+                  <input
+                    type="text"
+                    className="input-field mybuilds-nickname-input"
+                    value={nicknameDraft}
+                    maxLength={30}
+                    autoFocus
+                    disabled={savingNickname}
+                    aria-label={t("새 닉네임", "New nickname")}
+                    onChange={(e) => {
+                      setNicknameDraft(e.target.value);
+                      if (nicknameError) setNicknameError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void handleSaveNickname();
+                      if (e.key === "Escape") {
+                        setEditingNickname(false);
+                        setNicknameError(null);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-gold"
+                    disabled={savingNickname}
+                    onClick={() => void handleSaveNickname()}
+                    title={t("닉네임 저장", "Save nickname")}
+                  >
+                    {savingNickname ? <Loader2 size={11} className="spin" /> : <Check size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={savingNickname}
+                    onClick={() => {
+                      setEditingNickname(false);
+                      setNicknameError(null);
+                    }}
+                    title={t("취소", "Cancel")}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ) : (
+                <div className="mybuilds-name-row">
+                  <strong>{auth.user.name}</strong>
+                  <button
+                    type="button"
+                    className="mybuilds-name-edit-btn"
+                    onClick={startNicknameEdit}
+                    title={t("닉네임 변경", "Edit nickname")}
+                    aria-label={t("닉네임 변경", "Edit nickname")}
+                  >
+                    <Pencil size={11} />
+                  </button>
+                </div>
+              )}
               <span>{auth.user.email}</span>
+              {nicknameError && <div className="mybuilds-nickname-error">{nicknameError}</div>}
             </div>
           </div>
           <div className="mybuilds-head-actions">

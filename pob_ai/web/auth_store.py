@@ -21,6 +21,7 @@ AUTH_SESSION_LIFETIME_SECONDS = 30 * 24 * 3600
 OAUTH_STATE_LIFETIME_SECONDS = 600
 _MAX_SESSIONS_PER_USER = 10
 _LAST_SEEN_REFRESH_SECONDS = 300
+MAX_NICKNAME_LENGTH = 30
 
 
 def hash_secret(raw: str) -> str:
@@ -75,12 +76,18 @@ class AuthStore:
                     google_sub TEXT UNIQUE NOT NULL,
                     email TEXT NOT NULL,
                     display_name TEXT NOT NULL,
+                    custom_name INTEGER NOT NULL DEFAULT 0,
                     avatar_url TEXT,
                     created_at REAL NOT NULL,
                     last_login_at REAL NOT NULL
                 )
                 """
             )
+            user_cols = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+            if "custom_name" not in user_cols:
+                db.execute(
+                    "ALTER TABLE users ADD COLUMN custom_name INTEGER NOT NULL DEFAULT 0"
+                )
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -235,23 +242,61 @@ class AuthStore:
                     created_at=ts,
                     last_login_at=ts,
                 )
+            kept_name = (
+                existing["display_name"] if existing["custom_name"] else clean_name
+            )
             db.execute(
                 """
                 UPDATE users
                 SET email = ?, display_name = ?, avatar_url = ?, last_login_at = ?
                 WHERE user_id = ?
                 """,
-                (clean_email, clean_name, clean_avatar, ts, existing["user_id"]),
+                (clean_email, kept_name, clean_avatar, ts, existing["user_id"]),
             )
             return UserRecord(
                 user_id=existing["user_id"],
                 google_sub=google_sub,
                 email=clean_email,
-                display_name=clean_name,
+                display_name=kept_name,
                 avatar_url=clean_avatar,
                 created_at=existing["created_at"],
                 last_login_at=ts,
             )
+
+    def update_display_name(self, user_id: str, raw_name: str) -> UserRecord | None:
+        """사용자 닉네임을 검증·저장하고 이후 Google 재로그인 시 덮어쓰지 않도록 고정한다."""
+        if not isinstance(raw_name, str):
+            raise ValueError("닉네임은 문자열이어야 합니다")
+        cleaned = " ".join(raw_name.split()).strip()
+        if not cleaned:
+            raise ValueError("닉네임을 입력해 주세요")
+        if len(cleaned) > MAX_NICKNAME_LENGTH:
+            raise ValueError(
+                f"닉네임은 최대 {MAX_NICKNAME_LENGTH}자까지 입력할 수 있습니다"
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("닉네임에 제어 문자를 사용할 수 없습니다")
+        with self._write() as db:
+            updated = db.execute(
+                """
+                UPDATE users
+                SET display_name = ?, custom_name = 1
+                WHERE user_id = ?
+                RETURNING user_id, google_sub, email, display_name, avatar_url, created_at, last_login_at
+                """,
+                (cleaned, user_id),
+            ).fetchone()
+        if updated is None:
+            return None
+        return UserRecord(
+            user_id=updated["user_id"],
+            google_sub=updated["google_sub"],
+            email=updated["email"],
+            display_name=updated["display_name"],
+            avatar_url=updated["avatar_url"],
+            created_at=updated["created_at"],
+            last_login_at=updated["last_login_at"],
+        )
 
     def create_session(self, user_id: str, *, now: float | None = None) -> str:
         """새 로그인 세션 토큰을 발급하고 해시만 저장한다."""

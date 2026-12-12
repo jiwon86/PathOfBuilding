@@ -1596,6 +1596,12 @@ const MainApp: React.FC = () => {
     }
   };
 
+  const handleUpdateNickname = async (name: string) => {
+    const res = await api.updateAuthProfile(name);
+    setAuth((prev) => (prev ? { ...prev, user: res.user } : prev));
+    showToast(t("닉네임을 변경했습니다", "Nickname updated"), "ok");
+  };
+
   const handleLogout = async () => {
     await api.authLogout();
     clearSessionAccessCache();
@@ -3415,6 +3421,7 @@ const MainApp: React.FC = () => {
           onRefresh={() => void refreshAccountBuilds()}
           onOpenBuild={(entry) => void handleOpenAccountBuild(entry)}
           onDeleteBuild={handleDeleteAccountBuild}
+          onUpdateNickname={handleUpdateNickname}
           onLogout={handleLogout}
         />
       )}

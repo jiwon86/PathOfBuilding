@@ -7,6 +7,7 @@ import type {
   AdminFeedbackStatus,
   AdminOverview,
   AuthStatus,
+  AuthUser,
   BuildState,
   CharacterRunesState,
   CompatibleSupportsResponse,
@@ -347,6 +348,13 @@ export const api = {
     }>("/api/health"),
 
   authMe: () => requestJson<AuthStatus>("/api/auth/me", { cache: "no-store" }),
+
+  updateAuthProfile: (name: string) =>
+    requestJson<{ user: AuthUser }>("/api/auth/profile", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    }),
 
   authLogout: () => requestJson<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
 

@@ -83,6 +83,22 @@ def test_auth_store_oauth_state_single_use_and_sessions(tmp_path: Path) -> None:
     assert same.user_id == user.user_id
     assert same.display_name == "Exile Updated"
 
+    # 닉네임 수동 변경 후 Google 재로그인 시 커스텀 닉네임이 덮어쓰이지 않아야 한다
+    renamed = store.update_display_name(user.user_id, "  검성  레전드  ")
+    assert renamed is not None and renamed.display_name == "검성 레전드"
+    after_relogin = store.upsert_google_user(
+        google_sub="google-sub-1",
+        email="exile@example.com",
+        display_name="Google Real Name",
+        avatar_url=None,
+        now=1020.0,
+    )
+    assert after_relogin.display_name == "검성 레전드"
+    with pytest.raises(ValueError):
+        store.update_display_name(user.user_id, "   ")
+    with pytest.raises(ValueError):
+        store.update_display_name(user.user_id, "a" * 31)
+
     tok = store.create_session(user.user_id, now=1000.0)
     loaded = store.get_user_by_token(tok, now=1050.0)
     assert loaded is not None and loaded.user_id == user.user_id
@@ -269,6 +285,20 @@ def test_google_oauth_login_cross_device_edit_logout_and_claim(tmp_path: Path) -
         assert me["user"]["email"] == "alice@example.com"
         assert me["buildCount"] == 1
         assert me["buildLimit"] == 2
+
+        # 닉네임 변경 API(CSRF 차단 + 정상 변경 + /api/auth/me 즉시 반영) 검증
+        assert (
+            alice_pc1.patch(
+                "/api/auth/profile",
+                json={"name": "Blocked"},
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        prof = alice_pc1.patch("/api/auth/profile", json={"name": "엘리스PoE"})
+        assert prof.status_code == 200, prof.text
+        assert prof.json()["user"]["name"] == "엘리스PoE"
+        assert alice_pc1.get("/api/auth/me").json()["user"]["name"] == "엘리스PoE"
 
         # 3) 로그인 상태에서 2번째 빌드 생성 -> 계정 귀속 + 3번째 빌드는 한도(2) 409 거부
         acct_res = alice_pc1.post(

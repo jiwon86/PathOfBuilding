@@ -17,7 +17,7 @@ export function DbLink({ onOpen, game, className = "" }: {
         onOpen(href);
       }}
     >
-      <BookOpen size={14} aria-hidden="true" />
+      <BookOpen size={15} className="db-entry-icon" aria-hidden="true" />
       <span>DB</span>
     </a>
   );

@@ -26,7 +26,7 @@ from .auth_store import (
     AuthStore,
     UserRecord,
 )
-from .http_policy import ClientLimits, same_origin
+from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
 
 _LOG = logging.getLogger(__name__)
 
@@ -360,6 +360,40 @@ class GoogleAuthController:
         resp.headers["Cache-Control"] = "no-store"
         return resp
 
+    async def update_profile_ep(self, request: Request) -> JSONResponse:
+        scheme = "https" if self.public_mode else self.limits.scheme(request)
+        if not same_origin(request, scheme):
+            return JSONResponse(
+                {"error": "다른 출처에서는 프로필을 수정할 수 없습니다"},
+                status_code=403,
+            )
+        user = await self.resolve_user(request)
+        if user is None:
+            return JSONResponse(
+                {"error": "로그인이 필요합니다", "code": "auth_required"},
+                status_code=401,
+            )
+        try:
+            body = await read_json_body(request, limit=4096)
+        except JsonBodyError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
+        if not isinstance(body, dict) or "name" not in body:
+            return JSONResponse(
+                {"error": "닉네임(name) 필드가 필요합니다"}, status_code=400
+            )
+        try:
+            updated = await asyncio.to_thread(
+                self.store.update_display_name, user.user_id, body["name"]
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if updated is None:
+            return JSONResponse({"error": "사용자를 찾을 수 없습니다"}, status_code=404)
+        return JSONResponse(
+            {"user": updated.public_dict()},
+            headers={"Cache-Control": "no-store", "Vary": "Cookie"},
+        )
+
     async def logout_ep(self, request: Request) -> JSONResponse:
         scheme = "https" if self.public_mode else self.limits.scheme(request)
         if not same_origin(request, scheme):
@@ -376,6 +410,7 @@ class GoogleAuthController:
     def routes(self) -> list[Route]:
         return [
             Route("/api/auth/me", self.me_ep, methods=["GET"]),
+            Route("/api/auth/profile", self.update_profile_ep, methods=["PATCH"]),
             Route("/api/auth/google/start", self.google_start_ep, methods=["GET"]),
             Route(
                 "/api/auth/google/callback", self.google_callback_ep, methods=["GET"]
