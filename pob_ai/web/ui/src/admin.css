@@ -82,6 +82,41 @@
   gap: 12px;
 }
 
+.admin-auth-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.admin-auth-account-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(200, 165, 103, 0.25);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.admin-auth-account-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.admin-auth-account-meta strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.admin-auth-account-meta span {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .admin-field-label {
   display: flex;
   flex-direction: column;
@@ -126,7 +161,22 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
   color: var(--gold);
+}
+
+.admin-account-chip {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(200, 165, 103, 0.25);
+  color: var(--text);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .admin-updated-at {
@@ -448,6 +498,12 @@
   background: rgba(255, 255, 255, 0.07);
   color: var(--text);
   white-space: nowrap;
+}
+
+.admin-pill.is-admin {
+  background: rgba(200, 165, 103, 0.2);
+  border: 1px solid rgba(200, 165, 103, 0.5);
+  color: var(--gold);
 }
 
 .admin-fb-split {
@@ -1283,6 +1339,10 @@
 @media (max-width: 860px) {
   .admin-main {
     padding: 10px;
+  }
+
+  .admin-account-chip {
+    max-width: 150px;
   }
 
   .admin-subnav-inner {

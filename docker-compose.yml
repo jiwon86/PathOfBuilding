@@ -19,8 +19,6 @@ services:
       POB_AI_MAX_WORKERS: "${POB_AI_MAX_WORKERS:-4}"
       # 유휴 Warm Handoff 시 워커 Private_Dirty 안전장치 상한(MiB, 초과 시 단일 교체)
       POB_WORKER_MAX_PRIVATE_MB: "${POB_WORKER_MAX_PRIVATE_MB:-700}"
-      # Bearer token of the admin page. Left empty, the admin API stays closed.
-      POB_ADMIN_TOKEN: "${POB_ADMIN_TOKEN:-}"
       POB_TRUST_PROXY: "${POB_TRUST_PROXY:-}"
       POB_FEEDBACK_WEBHOOK_URL: "${POB_FEEDBACK_WEBHOOK_URL:-}"
       # Google OAuth 2.0 로그인 설정 (미설정 시 로그인 UI 자동 비활성)

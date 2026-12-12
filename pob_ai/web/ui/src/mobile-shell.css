@@ -807,7 +807,8 @@
     max-width: 140px;
     font-size: 12px;
     height: 30px;
-    padding: 2px 6px;
+    padding: 0 6px;
+    line-height: 28px;
   }
 
   .tree-level-wrap {
@@ -818,6 +819,8 @@
 
   .tree-level-input {
     width: 38px !important;
+    height: 30px;
+    line-height: 28px;
     font-size: 13px;
   }
 

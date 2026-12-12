@@ -643,22 +643,43 @@ export default function GuideDirectoryPage({
         )}
 
         {loading && !data ? (
-          <div className="gd-skeleton-stage" role="status" aria-label={t("가이드를 불러오는 중입니다...", "Loading build guides...")}>
-            <div className="gd-skeleton-card">
-              <div className="gd-skeleton-row">
-                <div className="gd-skeleton-box is-icon" />
-                <div className="gd-skeleton-col">
-                  <div className="gd-skeleton-line is-sm" />
-                  <div className="gd-skeleton-line is-lg" />
-                  <div className="gd-skeleton-line is-md" />
+          <div
+            className={`gd-skeleton-stage ${viewMode === "list" ? "is-list" : "is-grid"}`}
+            role="status"
+            aria-label={t("가이드를 불러오는 중입니다...", "Loading build guides...")}
+          >
+            {Array.from({ length: 6 }, (_, idx) =>
+              viewMode === "list" ? (
+                <div key={idx} className="gd-skeleton-list-row">
+                  <div className="gd-skeleton-box is-icon-sm" />
+                  <div className="gd-skeleton-col">
+                    <div className="gd-skeleton-line is-sm" />
+                    <div className="gd-skeleton-line is-md" />
+                  </div>
+                  <div className="gd-skeleton-line is-stat" />
                 </div>
-              </div>
-              <div className="gd-skeleton-stats">
-                <div className="gd-skeleton-line is-stat" />
-                <div className="gd-skeleton-line is-stat" />
-                <div className="gd-skeleton-line is-stat" />
-              </div>
-            </div>
+              ) : (
+                <div key={idx} className="gd-skeleton-card">
+                  <div className="gd-skeleton-row">
+                    <div className="gd-skeleton-box is-icon" />
+                    <div className="gd-skeleton-col">
+                      <div className="gd-skeleton-line is-sm" />
+                      <div className="gd-skeleton-line is-lg" />
+                      <div className="gd-skeleton-line is-md" />
+                    </div>
+                  </div>
+                  <div className="gd-skeleton-stats">
+                    <div className="gd-skeleton-line is-stat" />
+                    <div className="gd-skeleton-line is-stat" />
+                    <div className="gd-skeleton-line is-stat" />
+                  </div>
+                  <div className="gd-skeleton-foot">
+                    <div className="gd-skeleton-line is-chip" />
+                    <div className="gd-skeleton-line is-chip" />
+                  </div>
+                </div>
+              ),
+            )}
           </div>
         ) : items.length === 0 ? (
           <section className="gd-empty-open" aria-label={t("발행된 가이드 안내", "Empty build guides notice")}>
@@ -1226,47 +1247,49 @@ export default function GuideDirectoryPage({
         )}
       </div>
 
-      {/* 6. 풀블리드 오픈 에디토리얼 푸터 밴드 (둥근 카드 박스 제거 · 상단 헤어라인으로 분리) */}
-      <footer className="gd-editorial-footer" aria-label={t("가이드 작성 안내", "Guide publishing workflow")}>
-        <div className="gd-container gd-editorial-footer-inner">
-          <div className="gd-footer-lead">
-            <div>
-              <h2>{t("내 PoB 빌드를 가이드로 공유해 보세요", "Share your PoB build as a live guide")}</h2>
-              <p>
-                {t(
-                  "현재 PoB 프리셋에서 단계별 트리·장비·스킬 스냅샷을 그대로 연결해 바로 발행할 수 있습니다.",
-                  "Capture stage snapshots straight from your PoB presets and publish with live tooltips and tree diff.",
-                )}
-              </p>
+      {/* 6. 풀블리드 오픈 에디토리얼 푸터 밴드 — 최초 로딩 중 밀림(CLS) 방지를 위해 데이터 응답 후 마운트 */}
+      {(!loading || Boolean(data)) && (
+        <footer className="gd-editorial-footer" aria-label={t("가이드 작성 안내", "Guide publishing workflow")}>
+          <div className="gd-container gd-editorial-footer-inner">
+            <div className="gd-footer-lead">
+              <div>
+                <h2>{t("내 PoB 빌드를 가이드로 공유해 보세요", "Share your PoB build as a live guide")}</h2>
+                <p>
+                  {t(
+                    "현재 PoB 프리셋에서 단계별 트리·장비·스킬 스냅샷을 그대로 연결해 바로 발행할 수 있습니다.",
+                    "Capture stage snapshots straight from your PoB presets and publish with live tooltips and tree diff.",
+                  )}
+                </p>
+              </div>
+              <button type="button" className="gd-footer-cta" onClick={primaryWriteAction}>
+                <PenSquare size={14} aria-hidden="true" />
+                <span>{t("가이드 작성하기", "Write a Guide")}</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
             </div>
-            <button type="button" className="gd-footer-cta" onClick={primaryWriteAction}>
-              <PenSquare size={14} aria-hidden="true" />
-              <span>{t("가이드 작성하기", "Write a Guide")}</span>
-              <ArrowRight size={13} aria-hidden="true" />
-            </button>
-          </div>
 
-          {items.length <= 2 && (
-            <div className="gd-footer-steps">
-              <div className="gd-footer-step">
-                <span className="gd-footer-step-num" aria-hidden="true">01</span>
-                <strong>{t("PoB 빌드 열기", "Open a PoB Build")}</strong>
-                <p>{t("공유 코드를 불러오거나 웹 PoB에서 바로 세팅합니다.", "Import a share code or craft directly in Web PoB.")}</p>
+            {items.length <= 2 && (
+              <div className="gd-footer-steps">
+                <div className="gd-footer-step">
+                  <span className="gd-footer-step-num" aria-hidden="true">01</span>
+                  <strong>{t("PoB 빌드 열기", "Open a PoB Build")}</strong>
+                  <p>{t("공유 코드를 불러오거나 웹 PoB에서 바로 세팅합니다.", "Import a share code or craft directly in Web PoB.")}</p>
+                </div>
+                <div className="gd-footer-step">
+                  <span className="gd-footer-step-num" aria-hidden="true">02</span>
+                  <strong>{t("단계별 스냅샷 캡처", "Capture Stage Snapshots")}</strong>
+                  <p>{t("액트·맵핑·엔드게임 프리셋을 단계별로 연결해 변경점을 비교합니다.", "Link leveling-to-endgame presets with automatic tree diffs.")}</p>
+                </div>
+                <div className="gd-footer-step">
+                  <span className="gd-footer-step-num" aria-hidden="true">03</span>
+                  <strong>{t("발행 및 1클릭 공유", "Publish & Share")}</strong>
+                  <p>{t("아이템·젬 실시간 툴팁과 원클릭 PoB 복사 링크가 자동 생성됩니다.", "Live gear/gem tooltips and 1-click PoB fork included.")}</p>
+                </div>
               </div>
-              <div className="gd-footer-step">
-                <span className="gd-footer-step-num" aria-hidden="true">02</span>
-                <strong>{t("단계별 스냅샷 캡처", "Capture Stage Snapshots")}</strong>
-                <p>{t("액트·맵핑·엔드게임 프리셋을 단계별로 연결해 변경점을 비교합니다.", "Link leveling-to-endgame presets with automatic tree diffs.")}</p>
-              </div>
-              <div className="gd-footer-step">
-                <span className="gd-footer-step-num" aria-hidden="true">03</span>
-                <strong>{t("발행 및 1클릭 공유", "Publish & Share")}</strong>
-                <p>{t("아이템·젬 실시간 툴팁과 원클릭 PoB 복사 링크가 자동 생성됩니다.", "Live gear/gem tooltips and 1-click PoB fork included.")}</p>
-              </div>
-            </div>
-          )}
-        </div>
-      </footer>
+            )}
+          </div>
+        </footer>
+      )}
     </main>
   );
 }

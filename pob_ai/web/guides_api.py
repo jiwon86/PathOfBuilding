@@ -58,7 +58,13 @@ from .guides_store import (
     sanitize_guide_xml,
     validate_guide_links,
 )
-from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
+from .http_policy import (
+    GUIDE_LAYOUT_CACHE_CONTROL,
+    ClientLimits,
+    JsonBodyError,
+    read_json_body,
+    same_origin,
+)
 from .session_history import HistoryConflict
 from .session_store import SessionConflict, UserBuildLimitExceeded
 from .sessions import WebSession, WebSessionManager
@@ -740,7 +746,9 @@ class GuidesController:
             return _not_found()
         user = await self._auth.resolve_user(request)
         record = await asyncio.to_thread(
-            self._store.get_guide, guide_id, include_documents=True
+            self._store.get_guide_for_reader,
+            guide_id,
+            viewer_user_id=user.user_id if user is not None else None,
         )
         if record is None:
             return _not_found()
@@ -786,6 +794,22 @@ class GuidesController:
             user = await self._auth.resolve_user(request)
             if not self._is_author(record, user):
                 return _not_found()
+        headers = {
+            "Cache-Control": (
+                GUIDE_LAYOUT_CACHE_CONTROL
+                if record.visibility == "public" and record.has_published
+                else "no-store"
+            ),
+            "Vary": "Accept-Encoding",
+        }
+        # 접근 권한을 확인한 뒤, 지문이 같으면 큰 압축 레이아웃을 읽지 않는다.
+        if request.headers.get("if-none-match"):
+            etag = await asyncio.to_thread(
+                self._store.tree_layout_etag, record.game, version
+            )
+            if etag is not None and _etag_matches(request, etag):
+                headers["ETag"] = f'"{etag}"'
+                return Response(status_code=304, headers=headers)
         archived = await asyncio.to_thread(
             self._store.get_tree_layout, record.game, version
         )
@@ -794,13 +818,7 @@ class GuidesController:
                 "이 트리 버전의 레이아웃이 없습니다", 404, "tree_layout_unavailable"
             )
         etag, gzipped = archived
-        headers = {
-            "Cache-Control": "public, max-age=3600",
-            "ETag": f'"{etag}"',
-            "Vary": "Accept-Encoding",
-        }
-        if _etag_matches(request, etag):
-            return Response(status_code=304, headers=headers)
+        headers["ETag"] = f'"{etag}"'
         if "gzip" in request.headers.get("accept-encoding", "").lower():
             headers["Content-Encoding"] = "gzip"
             return Response(gzipped, media_type="application/json", headers=headers)

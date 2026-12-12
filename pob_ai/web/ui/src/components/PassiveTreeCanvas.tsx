@@ -57,6 +57,8 @@ const DRAG_HOVER_COOLDOWN_MS = 220;
 const HOVER_SETTLE_MOVE_PX = 5;
 // 패닝·줌 종료 후 고화질(imageSmoothingQuality="high") 정지 프레임 1회 보정까지 대기 시간
 const INTERACT_SETTLE_MS = 120;
+const NODE_SPRITE_MIN_RADIUS = 2.8;
+const ZOOM_IN_STEP = 1.25;
 // 계산 슬롯 포화(503 server_busy) 때 호버 미리보기를 쉬는 시간: Retry-After(기본 10초)에서 시작해
 // 연속이면 두 배씩 늘리고 60초에서 멈춘다. 한 번이라도 성공하면 처음부터 다시 센다.
 const DELTA_BUSY_BASE_SEC = 10;
@@ -234,31 +236,22 @@ function jewelRarityStroke(rarity?: string): string {
 function ensureSheetImage(
   atlas: LoadedAtlas,
   sheetKey: string,
-  onImageReady: () => void,
-  onStaleError?: () => void,
+  onImageReady: (() => void) | null,
+  onStaleError: () => void,
 ): HTMLImageElement | null {
-  const existing = atlas.images[sheetKey];
-  if (existing) {
-    if (!existing.complete) {
-      existing.addEventListener("load", onImageReady, { once: true });
-      if (onStaleError) existing.addEventListener("error", onStaleError, { once: true });
-    }
-    return existing;
-  }
   const url = api.treeAssetSheetUrl(atlas.manifest, sheetKey);
   if (!url) return null;
-  let img = atlas.byUrl.get(url);
-  if (!img) {
-    img = new Image();
+  const cached = atlas.images[sheetKey] ?? atlas.byUrl.get(url);
+  const img = cached ?? new Image();
+  if (!cached || !img.complete) {
+    if (onImageReady) img.addEventListener("load", onImageReady, { once: true });
+    img.addEventListener("error", onStaleError, { once: true });
+  }
+  if (!cached) {
     img.decoding = "async";
-    img.addEventListener("load", onImageReady, { once: true });
-    if (onStaleError) {
-      img.addEventListener("error", onStaleError, { once: true });
-    }
+    if (!onImageReady) img.fetchPriority = "low";
     img.src = url;
     atlas.byUrl.set(url, img);
-  } else if (!img.complete) {
-    img.addEventListener("load", onImageReady, { once: true });
   }
   atlas.images[sheetKey] = img;
   return img;
@@ -281,23 +274,6 @@ function getOrLoadAtlas(game: GameId, treeVersion: string, refresh = false): Pro
   }, () => previous ?? null).finally(() => atlasPending.delete(key));
   atlasPending.set(key, request);
   return request;
-}
-
-// 공용 아이콘과 프레임만 선로드한다. 직업 초상화와 배경은 현재 캐릭터와 보이는 영역에서 결정한다.
-function preloadCommonSheets(atlas: LoadedAtlas, ready: () => void, stale: () => void) {
-  const keys = new Set<string>();
-  const collect = (bank: Record<string, Record<string, TreeSpriteRect | null | undefined>>) => {
-    for (const states of Object.values(bank)) {
-      for (const rect of Object.values(states)) if (rect?.sheet) keys.add(rect.sheet);
-    }
-  };
-  collect(atlas.manifest.icons);
-  collect(atlas.manifest.frames);
-  for (const [name, rect] of Object.entries(atlas.manifest.backgrounds ?? {})) {
-    if (name.startsWith("PSGroupBackground") || name.startsWith("GroupBackground") ||
-      (atlas.game === "poe1" && (name === "Background2" || name === "Background1"))) keys.add(rect.sheet);
-  }
-  for (const key of keys) ensureSheetImage(atlas, key, ready, stale);
 }
 
 function resolveNodeIcon(
@@ -400,14 +376,14 @@ function resolveNodeFrame(
 
 function drawSpriteCentered(
   ctx: CanvasRenderingContext2D,
-  images: Record<string, HTMLImageElement>,
+  sheetImage: (key: string) => HTMLImageElement | null,
   rect: TreeSpriteRect | null,
   cx: number,
   cy: number,
   diameter: number,
 ): boolean {
   if (!rect || rect.w <= 0 || rect.h <= 0) return false;
-  const img = images[rect.sheet];
+  const img = sheetImage(rect.sheet);
   if (!img || !img.complete || img.naturalWidth === 0) return false;
   const scale = diameter / Math.max(rect.w, rect.h);
   const dw = rect.w * scale;
@@ -593,9 +569,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   } | null>(null);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [atlas, setAtlas] = useState<LoadedAtlas | null>(null);
-  const tooltipAssets = atlas && atlas.game === layout?.game && atlas.treeVersion === layout.treeVersion
-    ? atlas.manifest : undefined;
+  const [loadedAtlas, setAtlas] = useState<LoadedAtlas | null>(null);
+  const atlas = loadedAtlas && loadedAtlas.game === layout?.game && loadedAtlas.treeVersion === layout.treeVersion
+    ? loadedAtlas : null;
+  const tooltipAssets = atlas?.manifest;
+  const cancelSheetWarmup = useRef<(() => void) | null>(null);
   const refreshAtlasRef = useRef<() => void>(() => {});
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
@@ -1335,7 +1313,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     [layout, centerAscProjection, hasClassStartFrame],
   );
 
-  // 트리 버전 변경 시 스프라이트 매니페스트 및 시트 이미지 비동기 프리로드
+  // 버전별 매니페스트를 공유하고 시트는 실제 그리기 경로에서 요청한다.
   useEffect(() => {
     const game = layout?.game;
     const treeVersion = layout?.treeVersion;
@@ -1345,13 +1323,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     let alive = true;
     let installed: LoadedAtlas | null = null;
-    const bump = () => { if (alive) stableRedrawRef.current(); };
     const show = (next: LoadedAtlas | null) => {
       if (!alive) return;
       installed = next;
       setAtlas(next);
-      if (next) preloadCommonSheets(next, bump, reload);
-      bump();
     };
     const reload = () => {
       if (!alive || !installed || installed.retriedStale) return;
@@ -1497,6 +1472,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
   // 메인 캔버스 명령형 드로우 함수 (드래그·휠·핀치 시 React 재렌더링 없이 rAF에서 직접 호출)
   const drawCanvas = () => {
+    cancelSheetWarmup.current?.();
+    cancelSheetWarmup.current = null;
     const canvas = canvasRef.current;
     if (!visibleRef.current || !canvas || !layout) return;
 
@@ -1522,16 +1499,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const toScreenX = (wx: number) => cx + (wx - cam.x) * cam.zoom;
     const toScreenY = (wy: number) => cy + (wy - cam.y) * cam.zoom;
     const manifest = atlas?.manifest ?? null;
-    const images = atlas?.images ?? {};
     const triggerRedraw = stableRedrawRef.current;
     const triggerStaleReload = refreshAtlasRef.current;
-    if (atlas && selectedClass) {
-      const portrait = layout.centerPortraits?.[selectedClass];
-      const key = (selectedAscendancy && portrait?.ascendancyAssets?.[selectedAscendancy]) || portrait?.defaultAsset;
-      const back = layout.classBackdrops?.[selectedClass];
-      const spr = key ? manifest?.ascendancies?.[key] : back ? manifest?.backgrounds?.[back.asset] : undefined;
-      if (spr && !images[spr.sheet]) ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
-    }
+    const requested = new Set<string>();
+    const upcomingSheets = new Set<string>();
+    const sheetImage = (key: string) => {
+      if (!atlas) return null;
+      const cached = atlas.images[key];
+      if (cached?.complete || requested.has(key)) return cached ?? null;
+      // 다른 뷰에서 시작한 다운로드도 완료 시 이 캔버스를 갱신한다.
+      requested.add(key);
+      return ensureSheetImage(atlas, key, triggerRedraw, triggerStaleReload);
+    };
 
     // 0.0) 네이티브 트리 바탕 배경 (PoE2: #080c11 옵시디언 / PoE1: Background2·1 타일 텍스처)
     ctx.fillStyle = "#080c11";
@@ -1539,7 +1518,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (layout.game !== "poe2" && atlas && manifest?.backgrounds) {
       const tileRect = manifest.backgrounds.Background2 ?? manifest.backgrounds.Background1;
       if (tileRect && tileRect.w > 0 && tileRect.h > 0) {
-        const tileImg = ensureSheetImage(atlas, tileRect.sheet, triggerRedraw, triggerStaleReload);
+        const tileImg = sheetImage(tileRect.sheet);
         if (tileImg && tileImg.complete && tileImg.naturalWidth > 0) {
           // PoB1 PassiveTreeView.lua:554 원본 타일 비율 (w * 1.33 * 2.5)
           const rawTilePx = tileRect.w * 3.325 * cam.zoom;
@@ -1591,7 +1570,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           sy + dh / 2 >= -120 &&
           sy - dh / 2 <= viewH + 120
         ) {
-          const img = ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
+          const img = sheetImage(spr.sheet);
           if (img && img.complete && img.naturalWidth > 0) {
             ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, sx - dw / 2, sy - dh / 2, dw, dh);
           }
@@ -1617,7 +1596,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             (selectedAscendancy && cp.ascendancyAssets?.[selectedAscendancy]) || cp.defaultAsset;
           const centerSpr = centerAssetKey ? manifest.ascendancies?.[centerAssetKey] : undefined;
           if (centerSpr && centerSpr.w > 0 && centerSpr.h > 0) {
-            const img = ensureSheetImage(atlas, centerSpr.sheet, triggerRedraw, triggerStaleReload);
+            const img = sheetImage(centerSpr.sheet);
             if (img && img.complete && img.naturalWidth > 0) {
               const dw = cp.width * cam.zoom;
               const dh = cp.height * cam.zoom;
@@ -1638,7 +1617,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           // 2) 선택 직업 시작 노드를 가리키는 회전 포인터 링(BGTreeActive)
           const activeSpr = cp.activeAsset ? manifest.backgrounds?.[cp.activeAsset] : undefined;
           if (activeSpr && activeSpr.w > 0 && activeSpr.h > 0 && cp.activeWidth && cp.activeHeight) {
-            const img = ensureSheetImage(atlas, activeSpr.sheet, triggerRedraw, triggerStaleReload);
+            const img = sheetImage(activeSpr.sheet);
             if (img && img.complete && img.naturalWidth > 0) {
               const dw = cp.activeWidth * cam.zoom;
               const dh = cp.activeHeight * cam.zoom;
@@ -1665,7 +1644,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           // 3) 중앙 황금 나침반 외곽 프레임(BGTree)
           const frameSpr = cp.bgAsset ? manifest.backgrounds?.[cp.bgAsset] : undefined;
           if (frameSpr && frameSpr.w > 0 && frameSpr.h > 0 && cp.bgWidth && cp.bgHeight) {
-            const img = ensureSheetImage(atlas, frameSpr.sheet, triggerRedraw, triggerStaleReload);
+            const img = sheetImage(frameSpr.sheet);
             if (img && img.complete && img.naturalWidth > 0) {
               const dw = cp.bgWidth * cam.zoom;
               const dh = cp.bgHeight * cam.zoom;
@@ -1722,7 +1701,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           bg.name !== selectedAscendancy && bg.name !== secondaryAscendancy) continue;
         const spr = manifest.ascendancies[bg.asset];
         if (!spr || spr.w <= 0 || spr.h <= 0) continue;
-        const img = ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
+        const img = sheetImage(spr.sheet);
         if (!img || !img.complete || img.naturalWidth === 0) continue;
 
         const isSelected =
@@ -1756,7 +1735,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         ) {
           continue;
         }
-        const img = ensureSheetImage(atlas, spr.sheet, triggerRedraw, triggerStaleReload);
+        const img = sheetImage(spr.sheet);
         if (!img || !img.complete || img.naturalWidth === 0) continue;
 
         if (grp.isHalf) {
@@ -1813,7 +1792,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   : null;
             ctx.globalAlpha = preview ? 0.65 : isAllocEff ? 0.95 : 0.15;
             if (effFilter) ctx.filter = effFilter;
-            drawSpriteCentered(ctx, images, bgRect, sx, sy, effectDiameter);
+            drawSpriteCentered(ctx, sheetImage, bgRect, sx, sy, effectDiameter);
             if (effFilter) ctx.filter = "none";
           }
           ctx.globalAlpha = 1;
@@ -1841,7 +1820,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ) {
             continue;
           }
-          drawSpriteCentered(ctx, images, bgRect, sx, sy, diameter);
+          drawSpriteCentered(ctx, sheetImage, bgRect, sx, sy, diameter);
         }
         ctx.globalAlpha = 1;
       }
@@ -2315,9 +2294,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         let drewIcon = false;
         let drewFrame = false;
 
-        if (manifest && r >= 2.8) {
-          const iconRect = resolveNodeIcon(effNode, manifest, isVisualActive, isCanAlloc);
-          const frameRect = resolveNodeFrame(effNode, manifest, isVisualActive, isCanAlloc);
+        const inRange = manifest && baseR * cam.zoom * ZOOM_IN_STEP >= NODE_SPRITE_MIN_RADIUS;
+        const iconRect = inRange ? resolveNodeIcon(effNode, manifest, isVisualActive, isCanAlloc) : null;
+        const frameRect = inRange ? resolveNodeFrame(effNode, manifest, isVisualActive, isCanAlloc) : null;
+        if (r < NODE_SPRITE_MIN_RADIUS) {
+          if (iconRect && !atlas?.images[iconRect.sheet]) upcomingSheets.add(iconRect.sheet);
+          if (frameRect && !atlas?.images[frameRect.sheet]) upcomingSheets.add(frameRect.sheet);
+        } else if (manifest) {
           if (spriteFilter) ctx.filter = spriteFilter;
 
           if (iconRect) {
@@ -2337,14 +2320,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
               // PoE2 active/disabled 공용 시트는 추가 fillRect 대신 globalAlpha 감광으로 동등 표현
               if (isPoe2 && !isVisualActive && !isPreview) ctx.globalAlpha = 0.48;
-              drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 2.08);
+              drewIcon = drawSpriteCentered(ctx, sheetImage, iconRect, sx, sy, r * 2.08);
               if (isPoe2 && !isVisualActive) ctx.globalAlpha = 1;
               ctx.restore();
             } else {
               // 축소 뷰(수천 노드 동시 가시): 노드당 stencil clip을 생략하고 프레임 내접 크기로 그려 60fps 유지
               const dimPoe2 = isPoe2 && !isVisualActive && !isPreview;
               if (dimPoe2) ctx.globalAlpha = 0.48;
-              drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 1.56);
+              drewIcon = drawSpriteCentered(ctx, sheetImage, iconRect, sx, sy, r * 1.56);
               if (dimPoe2) ctx.globalAlpha = 1;
             }
           }
@@ -2352,7 +2335,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           if (frameRect) {
             drewFrame = drawSpriteCentered(
               ctx,
-              images,
+              sheetImage,
               frameRect,
               sx,
               sy,
@@ -2641,6 +2624,24 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (renderableCenterNodes.length > 0) {
       drawNodePass(renderableCenterNodes, true);
     }
+
+    // 현재 화면을 먼저 그린 뒤 다음 확대 단계에서 보일 노드의 시트만 준비한다.
+    if (atlas && upcomingSheets.size) {
+      const warmup = () => {
+        cancelSheetWarmup.current = null;
+        if (!visibleRef.current || document.hidden) return;
+        for (const key of upcomingSheets) {
+          if (!atlas.images[key]) ensureSheetImage(atlas, key, null, triggerStaleReload);
+        }
+      };
+      if (typeof window.requestIdleCallback === "function") {
+        const id = window.requestIdleCallback(warmup);
+        cancelSheetWarmup.current = () => window.cancelIdleCallback(id);
+      } else {
+        const id = window.setTimeout(warmup, INTERACT_SETTLE_MS);
+        cancelSheetWarmup.current = () => window.clearTimeout(id);
+      }
+    }
   };
 
   drawCanvasRef.current = drawCanvas;
@@ -2659,6 +2660,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     syncCanvasSize();
     drawCanvasRef.current();
+    return () => {
+      cancelSheetWarmup.current?.();
+      cancelSheetWarmup.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     visible,
@@ -3806,7 +3811,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               className="hud-icon-btn"
               title={t("확대", "Zoom in")}
               onClick={() => {
-                camRef.current.zoom = Math.min(0.45, camRef.current.zoom * 1.25);
+                camRef.current.zoom = Math.min(0.45, camRef.current.zoom * ZOOM_IN_STEP);
                 dismissTreeHover();
                 scheduleCanvasDraw(false);
               }}

@@ -43,6 +43,7 @@ import type {
   GameId,
   ServerCapacity,
 } from "../types";
+import { scheduleAstrolabeStart } from "./astrolabeStart";
 import { GggDisclaimer } from "./BrandPrimitives";
 import { BuildEntryCard } from "./BuildEntryCard";
 import { CapacityNoticeBanner } from "./CapacityNoticeBanner";
@@ -127,6 +128,12 @@ export const HeroIndex: React.FC<Props> = ({
     subscribeMotionPreference,
     () => motionPreference.matches,
   );
+  // 검색창이 그려지고 입력 가능해진 뒤에 Three.js 청크 요청과 WebGL 초기화를 시작한다.
+  const [astrolabeStarted, setAstrolabeStarted] = useState(false);
+  useEffect(() => {
+    if (reducedMotion || astrolabeStarted) return;
+    return scheduleAstrolabeStart(() => setAstrolabeStarted(true));
+  }, [reducedMotion, astrolabeStarted]);
   const [openStartGame, setOpenStartGame] = useState<GameId | null>(null);
   const [startingBlankClass, setStartingBlankClass] = useState<{
     game: GameId;
@@ -267,8 +274,9 @@ export const HeroIndex: React.FC<Props> = ({
         if (file) void submitFile(file, false);
       }}
     >
-      {/* 동작 줄이기가 켜져 있으면 첫 렌더부터 정적 배경을 사용해 Three.js 로딩을 피한다. */}
-      {reducedMotion ? (
+      {/* 동작 줄이기가 켜져 있으면 첫 렌더부터 정적 배경을 사용해 Three.js 로딩을 피한다.
+          켜져 있지 않아도 검색창이 먼저 그려지고 입력 가능해질 때까지는 같은 정적 배경을 보여 준다. */}
+      {reducedMotion || !astrolabeStarted ? (
         <AstrolabeNebulaBackdrop />
       ) : (
         <AstrolabeErrorBoundary>
@@ -337,7 +345,7 @@ export const HeroIndex: React.FC<Props> = ({
               onFocus={() => setOmniboxFocused(true)}
               onBlur={() => setOmniboxFocused(false)}
               placeholder={t(
-                "피오비 입력창 (공유코드 · pobb.in / Maxroll / poe.ninja 링크 · XML · .build — PoE1/2)",
+                "PoB 공유코드 · pobb.in / Maxroll / poe.ninja 링크 · XML · .build 붙여넣기 (PoE 1 · 2)",
                 "Paste PoB code, pobb.in / Maxroll / poe.ninja URL, XML, or .build JSON (PoE1/2)",
               )}
               aria-label={t(

@@ -65,10 +65,6 @@ POB_RECOMMEND_MAX_QUEUED=12
 # SQLite 영속 세션 보존 상한 (Docker 기본 500개, 로컬 기본 20개 · 메모리 활성 엔진 수와는 분리)
 POB_SESSION_STORE_LIMIT=500
 
-# 운영자 대시보드(/admin) 전용 비밀 토큰 (비워 두면 /api/admin/* 전체 404 Fail-Closed 차단)
-# 생성 예시: openssl rand -hex 32
-POB_ADMIN_TOKEN=
-
 # 신뢰 리버스 프록시 CIDR (기본 OFF)
 # 주의: 호스트의 cloudflared/Caddy가 Docker 127.0.0.1:8765로 접속하면
 # 컨테이너 내부에서는 루프백(127.0.0.1)이 아니라 Docker 브리지 게이트웨이 IP로 관측됩니다!
@@ -262,8 +258,8 @@ bash /srv/pob-agent/pob_ai/scripts/deploy_osaka.sh
 ## 5. 일상 운영 · 관리자 대시보드(`/admin`) · 백업 명령어
 
 ### 운영자 대시보드 (`/admin`) — 실시간 방문자·트래픽·서버 상태·제보 관리
-- `.env`에 `POB_ADMIN_TOKEN`을 설정하고 컨테이너를 재기동하면 `https://pobagent.com/admin`에서 실시간 운영 현황(일일 솔트 해시 UV/PV, 최근 5분 활성, 24시간/14일 차트, 모바일/PC 비율, PoE1/PoE2 비중, 기능 사용량, 429/5xx, 워커/메모리/대기열 상태, 버그 제보·건의 처리)을 바로 확인할 수 있습니다.
-- `POB_ADMIN_TOKEN`이 비어 있으면 모든 `/api/admin/*` 엔드포인트는 자동으로 `404` 차단(Fail-Closed)되며, 로그인 세션 쿠키는 `HttpOnly; SameSite=Strict` + HTTPS `Secure`로 보호됩니다.
+- `.env`에 Google OAuth 설정(`POB_GOOGLE_CLIENT_ID`, `POB_GOOGLE_CLIENT_SECRET`, `POB_PUBLIC_ORIGIN`)을 구성한 뒤 기본 최고 관리자 계정(`parkjack185@gmail.com`)으로 Google 로그인하면 `https://pobagent.com/admin`에서 실시간 운영 현황(일일 솔트 해시 UV/PV, 최근 5분 활성, 24시간/14일 차트, 모바일/PC 비율, PoE1/PoE2 비중, 기능 사용량, 429/5xx, 워커/메모리/대기열 상태, 버그 제보·건의 처리, `/admin/users` 회원·관리자 권한 관리)을 바로 이용할 수 있습니다.
+- 관리자 권한(`is_admin=1`)이 없는 일반 계정이나 미로그인 상태에서는 `/api/admin/*` 엔드포인트가 자동으로 `401` / `403` 차단되며, 인증은 `HttpOnly; SameSite=Lax` + HTTPS `Secure` Google OAuth 세션 쿠키 및 변조 변경 요청의 동일 출처(CSRF) 검증으로 보호됩니다.
 
 ### 사용자 버그 제보 / 건의사항 조회 (운영자 전용 CLI) & 선택 알림 웹훅
 공개 HTTP 목록을 열지 않으므로 아래 명령어로 컨테이너 내부 `feedback.sqlite3`를 직접 조회합니다.

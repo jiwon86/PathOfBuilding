@@ -46,7 +46,10 @@ interface Props {
 export function DbInspector({ game, category, id, pinned, params, index, tree, assets, assetError, retryAssets, bridge, setOption }: Props) {
   const { t, isKo } = useI18n();
   const request = useDbDetail(game, category, id);
-  const passiveNode = category === "passives" && tree ? tree.nodes.find(n => tree.treeVersion + ":" + n.id === id) : undefined;
+  const passiveNode =
+    category === "passives" && tree
+      ? tree.nodes.find((n) => tree.treeVersion + ":" + n.id === id || String(n.id) === id)
+      : undefined;
   const loadedForReport =
     pinned &&
     (category === "passives"

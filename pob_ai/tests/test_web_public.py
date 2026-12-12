@@ -140,7 +140,11 @@ def test_public_cache_and_dist_responses(tmp_path: Path, engine: Engine) -> None
     script = "window.ready = true;"
     (assets / "index-A1b2C3d4.js").write_text(script, encoding="utf-8")
     (assets / "index.js").write_text(script, encoding="utf-8")
-    app = create_app(public_mode=True, ui_dist_dir=dist)
+    app = create_app(
+        public_mode=True,
+        ui_dist_dir=dist,
+        db_bundle_dir=tmp_path / "empty-db",
+    )
 
     with TestClient(app, raise_server_exceptions=False) as client:
         for path in ("/", "/b/example"):
@@ -156,7 +160,10 @@ def test_public_cache_and_dist_responses(tmp_path: Path, engine: Engine) -> None
         assert response.status_code == 200 and response.content == image
         assert response.headers["Content-Type"] == "image/png"
         assert response.headers["Cache-Control"] == "public, max-age=86400"
-        assert client.head("/og-card.png").headers["Cache-Control"] == "public, max-age=86400"
+        assert (
+            client.head("/og-card.png").headers["Cache-Control"]
+            == "public, max-age=86400"
+        )
 
         hashed_path = "/assets/index-A1b2C3d4.js"
         response = client.get(hashed_path)

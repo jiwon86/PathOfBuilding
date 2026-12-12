@@ -98,7 +98,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
                 onGoPlanner();
               }}
             >
-              {plannerLabel}
+              <span>{plannerLabel}</span>
             </button>
             <a
               href={guidesHref}
@@ -106,7 +106,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
               aria-current={activeSection === "guides" ? "page" : undefined}
               onClick={(e) => handleLinkClick(guidesHref, e)}
             >
-              {t("빌드 가이드", "Build Guides")}
+              <span>{t("빌드 가이드", "Build Guides")}</span>
             </a>
             <a
               href={dbHref}

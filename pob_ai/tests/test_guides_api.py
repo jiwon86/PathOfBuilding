@@ -116,6 +116,7 @@ def _app(
     db_bundle_dir: Path,
     *,
     engine: bool = False,
+    public_mode: bool = False,
     trusted_proxies: tuple[str, ...] = (),
 ) -> Any:
     """가이드 라우트가 연결된 실제 웹 앱. engine=False면 워커 기동을 금지한다."""
@@ -127,6 +128,7 @@ def _app(
         session_store_dir=root / "sessions",
         max_sessions=1,
         engine_factory=factory,
+        public_mode=public_mode,
         db_bundle_dir=db_bundle_dir,
         google_oauth=_OAUTH,
         google_exchange_fn=_fake_exchange,
@@ -970,6 +972,36 @@ def test_directory_preview_uses_only_current_published_snapshot_without_workers(
         assert removed["facets"] == {"classes": {}, "ascendancies": {}, "tags": {}}
 
 
+def test_guide_readers_do_not_decode_the_authors_draft(
+    tmp_path: Path, db_bundle_dir: Path, poe1_layout: _Layout
+) -> None:
+    app = _app(tmp_path, db_bundle_dir)
+    with TestClient(app) as alice:
+        _login(alice, "code-alice")
+        created = alice.post("/api/guides", json={"game": "poe1", "title": "Maps"})
+        gid = created.json()["guideId"]
+        path = f"/api/guides/{gid}"
+        _seed_stage(tmp_path, gid, poe1_layout, stage_id="maps", allocated=[])
+        published = alice.post(f"{path}/publish", json={"visibility": "public"})
+        assert published.status_code == 200, published.text
+        document = published.json()["guide"]["document"]
+
+        # 독자가 초안까지 파싱하면 발행본이 온전해도 이 요청이 실패한다.
+        with closing(sqlite3.connect(tmp_path / "sessions" / GUIDES_DB_FILENAME)) as db:
+            db.execute("UPDATE guides SET draft_json = '{' WHERE guide_id = ?", (gid,))
+            db.commit()
+
+        reader = TestClient(app)
+        for logged_in in (False, True):
+            if logged_in:
+                _login(reader, "code-bob")
+            page = reader.get(path)
+            assert page.status_code == 200, page.text
+            detail = page.json()["guide"]
+            assert detail["document"] == document
+            assert detail["draftDocument"] is None
+
+
 def test_publish_then_read_list_like_share_and_remove_without_workers(
     tmp_path: Path, db_bundle_dir: Path, poe1_layout: _Layout
 ) -> None:
@@ -1224,6 +1256,49 @@ def test_publish_then_read_list_like_share_and_remove_without_workers(
         assert alice.delete(f"/api/guides/{gid}").status_code == 404
     store = GuidesStore(tmp_path / "sessions")
     assert store.stage_xml(gid, snapshot["snapshotId"], published=True) is None
+
+
+def test_public_tree_layout_revalidates_only_after_checking_guide_access(
+    tmp_path: Path, db_bundle_dir: Path, poe1_layout: _Layout
+) -> None:
+    app = _app(tmp_path, db_bundle_dir, public_mode=True)
+    with TestClient(app, base_url="https://testserver") as alice:
+        _login(alice, "code-alice")
+        reader = TestClient(app, base_url="https://testserver")
+        created = alice.post("/api/guides", json={"game": "poe1", "title": "Maps"})
+        gid = created.json()["guideId"]
+        _seed_stage(tmp_path, gid, poe1_layout, stage_id="maps", allocated=[])
+        guide = f"/api/guides/{gid}"
+        path = f"{guide}/tree-layout/{poe1_layout.version}"
+        published = alice.post(f"{guide}/publish", json={"visibility": "public"})
+        assert published.status_code == 200, published.text
+
+        layout = reader.get(path)
+        assert layout.status_code == 200
+        assert layout.headers["cache-control"] == "private, no-cache"
+        assert reader.get(guide).headers["cache-control"] == "no-store"
+        etag = layout.headers["etag"]
+        conditional = {"If-None-Match": etag}
+        unchanged = reader.get(path, headers=conditional)
+        assert unchanged.status_code == 304 and not unchanged.content
+        for key in ("etag", "vary", "cache-control"):
+            assert unchanged.headers[key] == layout.headers[key]
+        stale = reader.get(path, headers={"If-None-Match": '"old"'})
+        assert stale.status_code == 200 and stale.content == layout.content
+
+        unlisted = alice.post(f"{guide}/publish", json={"visibility": "unlisted"})
+        assert unlisted.status_code == 200, unlisted.text
+        shared = reader.get(path)
+        assert shared.status_code == 200
+        assert shared.headers["cache-control"] == "no-store"
+        assert alice.post(f"{guide}/unpublish").status_code == 200
+        revoked = reader.get(path, headers=conditional)
+        assert revoked.status_code == 404
+        assert revoked.headers["cache-control"] == "no-store"
+        assert "etag" not in revoked.headers
+        own = alice.get(path)
+        assert own.status_code == 200
+        assert own.headers["cache-control"] == "no-store"
 
 
 def test_likes_have_their_own_rate_limit(

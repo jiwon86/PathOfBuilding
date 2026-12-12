@@ -417,6 +417,8 @@
 }
 
 .gd-toolbar-count {
+  min-width: 58px;
+  text-align: right;
   font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -689,34 +691,58 @@
   }
 }
 
-/* 스켈레톤 로딩 (첫 로딩 시 빈 화면 대신 실제 쇼케이스 골격 유지) */
+/* 스켈레톤 로딩 (첫 화면 열 수·카드 높이를 미리 예약해 목록 로드 시 CLS 방지) */
 .gd-skeleton-stage {
   display: grid;
+  gap: 20px;
+  min-height: min(68vh, 660px);
+  align-content: start;
+}
+
+.gd-skeleton-stage.is-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.gd-skeleton-stage.is-list {
   grid-template-columns: 1fr;
-  gap: 18px;
+  gap: 10px;
 }
 
 .gd-skeleton-card {
-  padding: 28px;
+  min-height: 292px;
+  padding: 22px 20px 18px;
   border-radius: 12px;
   border: 1px solid var(--gd-hairline);
   background: rgba(18, 20, 28, 0.72);
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.gd-skeleton-list-row {
+  min-height: 74px;
+  padding: 14px 18px;
+  border-radius: 10px;
+  border: 1px solid var(--gd-hairline);
+  background: rgba(18, 20, 28, 0.72);
+  display: flex;
+  align-items: center;
+  gap: 14px;
 }
 
 .gd-skeleton-row {
   display: flex;
-  gap: 16px;
+  gap: 14px;
   align-items: flex-start;
 }
 
 .gd-skeleton-col {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 
 .gd-skeleton-box,
@@ -727,12 +753,15 @@
   animation: gd-shimmer 1.4s infinite linear;
 }
 
-.gd-skeleton-box.is-icon { width: 58px; height: 58px; border-radius: 10px; flex-shrink: 0; }
-.gd-skeleton-line.is-sm { width: 180px; height: 14px; }
-.gd-skeleton-line.is-lg { width: min(460px, 82%); height: 26px; }
-.gd-skeleton-line.is-md { width: min(360px, 68%); height: 15px; }
-.gd-skeleton-stats { display: flex; gap: 24px; }
-.gd-skeleton-line.is-stat { width: 88px; height: 32px; }
+.gd-skeleton-box.is-icon { width: 48px; height: 48px; border-radius: 10px; flex-shrink: 0; }
+.gd-skeleton-box.is-icon-sm { width: 38px; height: 38px; border-radius: 8px; flex-shrink: 0; }
+.gd-skeleton-line.is-sm { width: 52%; height: 13px; }
+.gd-skeleton-line.is-lg { width: 88%; height: 22px; }
+.gd-skeleton-line.is-md { width: 72%; height: 14px; }
+.gd-skeleton-stats { display: flex; gap: 14px; }
+.gd-skeleton-line.is-stat { width: 74px; height: 28px; flex-shrink: 0; }
+.gd-skeleton-foot { display: flex; gap: 8px; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.gd-skeleton-line.is-chip { width: 64px; height: 22px; border-radius: 999px; }
 
 @keyframes gd-shimmer {
   0% { background-position: 200% 0; }
@@ -1620,7 +1649,8 @@
 
 /* ── 반응형 ───────────────────────────────────────────────────────────────── */
 @media (max-width: 1120px) {
-  .gd-showcase-grid.is-multi {
+  .gd-showcase-grid.is-multi,
+  .gd-skeleton-stage.is-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
@@ -1650,12 +1680,21 @@
   }
 
   .gd-showcase-grid.is-duo,
-  .gd-showcase-grid.is-multi {
+  .gd-showcase-grid.is-multi,
+  .gd-skeleton-stage.is-grid {
     grid-template-columns: 1fr;
   }
 }
 
 @media (max-width: 760px) {
+  .gd-skeleton-stage {
+    min-height: 52vh;
+  }
+
+  .gd-skeleton-card {
+    min-height: 224px;
+    padding: 18px 16px 16px;
+  }
   /* 모바일 첫 화면에 실제 빌드가 바로 보이도록 히어로·레일 압축 */
   .gd-open-hero-inner {
     flex-direction: row;

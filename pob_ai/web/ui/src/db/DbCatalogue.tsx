@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, Filter, Gem, Grid2X2, Layers, Network, Searc
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import { useGameI18n } from "../gameI18n";
+import { applyDocumentSeo } from "../seoMeta";
 import type { GameId, TreeAssetManifest } from "../types";
 import type { DbBuildBridge } from "./buildBridge";
 import { useDbResource, useDbTree } from "./data";
@@ -90,7 +91,33 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
   const name=(r:DbListRow)=>(isKo&&r.ko)||r.name;
   const subtype=(r:DbListRow)=>(isKo&&r.subKo)||r.sub||"";
   const secondary=(r:DbListRow)=>isKo&&r.ko&&r.ko!==r.name?r.name:subtype(r);
-  const selected=useMemo(()=>id?rows.find(r=>r.id===id):undefined,[rows,id]);
+  const selected=useMemo(()=>id?rows.find(r=>r.id===id || (category==="passives" && r.node && String(r.node.id)===id)):undefined,[rows,id,category]);
+  const { lang } = useI18n();
+  useEffect(()=>{
+    const gKo = game === "poe2" ? "패스 오브 엑자일 2" : "패스 오브 엑자일 1";
+    const gEn = game === "poe2" ? "Path of Exile 2" : "Path of Exile 1";
+    const secLabel = sectionTitles[category][isKo ? 0 : 1];
+    if (selected) {
+      const dispKo = selected.ko && selected.ko !== selected.name ? `${selected.ko} (${selected.name})` : selected.name;
+      const dispEn = selected.ko && selected.ko !== selected.name ? `${selected.name} (${selected.ko})` : selected.name;
+      const seoId = category === "passives" && selected.node ? String(selected.node.id) : selected.id;
+      applyDocumentSeo({
+        title: isKo ? `${dispKo} — ${gKo} ${secLabel} DB | POB AGENT` : `${dispEn} — ${gEn} ${secLabel} | POB AGENT DB`,
+        description: selected.lines.slice(0, 3).join(" · ") || `${dispEn} (${gEn})`,
+        canonicalPath: `/db/${game}/${category}/${encodeURIComponent(seoId)}`,
+        lang,
+      });
+    } else {
+      applyDocumentSeo({
+        title: isKo ? `${gKo} ${secLabel} DB | POB AGENT` : `${gEn} ${secLabel} Database | POB AGENT`,
+        description: isKo
+          ? `${gKo} ${secLabel} 한글·영문 통합 도감 — 능력치, 요구 조건, 패치 변경 이력 검색.`
+          : `${gEn} ${secLabel} database with stats, requirements, Korean/English names, and patch history.`,
+        canonicalPath: `/db/${game}/${category}`,
+        lang,
+      });
+    }
+  },[game,category,selected,isKo,lang]);
   const count=(key:FacetKey,v:string)=>counts.get(key)?.get(v)??0;
   const sourceError=category==="passives"?tree.error:indexError, loaded=category==="passives"?!!tree.data:!!index;
   const title=sectionTitles[category][isKo?0:1];

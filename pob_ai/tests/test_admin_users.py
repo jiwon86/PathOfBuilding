@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from contextlib import closing
 from pathlib import Path
-import secrets
 import sqlite3
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-import pytest
 from starlette.testclient import TestClient
 
 from pob_ai.engine import Engine
@@ -19,14 +17,7 @@ from pob_ai.web.auth_store import AuthStore
 
 ADMIN = "/api/admin"
 ORIGIN = "https://testserver"
-
-
-@pytest.fixture
-def admin_token(monkeypatch: pytest.MonkeyPatch) -> str:
-    value = secrets.token_urlsafe(32)
-    monkeypatch.setenv("POB_ADMIN_TOKEN", value)
-    monkeypatch.delenv("POB_FEEDBACK_WEBHOOK_URL", raising=False)
-    return value
+OWNER_EMAIL = "parkjack185@gmail.com"
 
 
 def _oauth_login(client: TestClient, *, code: str, next_path: str = "/") -> str:
@@ -44,14 +35,9 @@ def _oauth_login(client: TestClient, *, code: str, next_path: str = "/") -> str:
     return cb.headers["location"]
 
 
-def _admin_client(app: Any, token: str) -> TestClient:
+def _admin_client(app: Any, *, code: str = "code-owner") -> TestClient:
     client = TestClient(app, base_url=ORIGIN)
-    res = client.post(
-        f"{ADMIN}/login",
-        json={"token": token},
-        headers={"Origin": ORIGIN},
-    )
-    assert res.status_code == 200, res.text
+    _oauth_login(client, code=code, next_path="/admin")
     return client
 
 
@@ -73,17 +59,16 @@ def _make_oauth_app(tmp_path: Path, identities: dict[str, GoogleIdentity]) -> An
     )
 
 
-def test_admin_users_requires_token_auth_and_same_origin(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("POB_ADMIN_TOKEN", raising=False)
-    app_no_token = create_app(session_store_dir=tmp_path / "no_tok")
-    with TestClient(app_no_token, base_url=ORIGIN) as client:
-        assert client.get(f"{ADMIN}/users").status_code == 404
-
-    token = secrets.token_urlsafe(32)
-    monkeypatch.setenv("POB_ADMIN_TOKEN", token)
-    app = create_app(session_store_dir=tmp_path / "with_tok")
+def test_admin_users_requires_admin_account_and_same_origin(tmp_path: Path) -> None:
+    identities = {
+        "code-owner": GoogleIdentity(
+            sub="sub-owner", email=OWNER_EMAIL, name="ZedOwner"
+        ),
+        "code-user": GoogleIdentity(
+            sub="sub-user", email="user@example.com", name="NormalUser"
+        ),
+    }
+    app = _make_oauth_app(tmp_path, identities)
     with TestClient(app, base_url=ORIGIN) as anon:
         assert anon.get(f"{ADMIN}/users").status_code == 401
         assert (
@@ -93,7 +78,19 @@ def test_admin_users_requires_token_auth_and_same_origin(
             == 401
         )
 
-    with _admin_client(app, token) as admin:
+    with TestClient(app, base_url=ORIGIN) as normal_user:
+        _oauth_login(normal_user, code="code-user")
+        assert normal_user.get(f"{ADMIN}/users").status_code == 403
+        assert (
+            normal_user.patch(
+                f"{ADMIN}/users/u1",
+                json={"displayName": "X"},
+                headers={"Origin": ORIGIN},
+            ).status_code
+            == 403
+        )
+
+    with _admin_client(app) as admin:
         assert admin.get(f"{ADMIN}/users").status_code == 200
         # 다른 출처에서의 변경·삭제 요청은 CSRF 방어로 403 차단된다
         assert (
@@ -134,24 +131,31 @@ def test_legacy_users_db_migration_preserves_users(tmp_path: Path) -> None:
             """
             INSERT INTO users
                 (user_id, google_sub, email, display_name, custom_name, avatar_url, created_at, last_login_at)
-            VALUES ('legacy-u1', 'sub-legacy', 'legacy@example.com', 'LegacyExile', 1, NULL, 100.0, 200.0)
+            VALUES
+                ('legacy-u1', 'sub-legacy', 'legacy@example.com', 'LegacyExile', 1, NULL, 100.0, 200.0),
+                ('legacy-owner', 'sub-owner', 'ParkJack185@gmail.com', 'OwnerExile', 0, NULL, 110.0, 210.0)
             """
         )
 
     store = AuthStore(tmp_path)
-    items, total = store.list_users(now=300.0)
-    assert total == 1
-    assert items[0]["userId"] == "legacy-u1"
-    assert items[0]["status"] == "active"
-    assert items[0]["customName"] is True
-    assert items[0]["suspendedReason"] is None
-    assert items[0]["adminNote"] is None
+    items, total = store.list_users(sort="created", now=300.0)
+    assert total == 2
+    by_id = {row["userId"]: row for row in items}
+    assert by_id["legacy-u1"]["status"] == "active"
+    assert by_id["legacy-u1"]["customName"] is True
+    assert by_id["legacy-u1"]["isAdmin"] is False
+    assert by_id["legacy-u1"]["isDefaultAdmin"] is False
+    assert by_id["legacy-u1"]["suspendedReason"] is None
+    assert by_id["legacy-u1"]["adminNote"] is None
+    assert by_id["legacy-owner"]["isAdmin"] is True
+    assert by_id["legacy-owner"]["isDefaultAdmin"] is True
 
 
-def test_admin_users_list_filter_sort_pagination_and_overview(
-    tmp_path: Path, admin_token: str
-) -> None:
+def test_admin_users_list_filter_sort_pagination_and_overview(tmp_path: Path) -> None:
     identities = {
+        "code-owner": GoogleIdentity(
+            sub="sub-owner", email=OWNER_EMAIL, name="ZedOwner"
+        ),
         "code-alice": GoogleIdentity(
             sub="sub-secret-alice", email="alice_100%@example.com", name="Charlie"
         ),
@@ -186,14 +190,14 @@ def test_admin_users_list_filter_sort_pagination_and_overview(
     with TestClient(app, base_url=ORIGIN) as c_cara:
         _oauth_login(c_cara, code="code-cara")
 
-    with _admin_client(app, admin_token) as admin:
-        # 1) 이름순 정렬 + 페이지네이션 검증
+    with _admin_client(app) as admin:
+        # 1) 이름순 정렬 + 페이지네이션 검증 (Alpha, Bravo, Charlie, ZedOwner)
         page1 = admin.get(
             f"{ADMIN}/users", params={"sort": "name", "limit": 2, "offset": 0}
         )
         assert page1.status_code == 200, page1.text
         p1 = page1.json()
-        assert p1["total"] == 3
+        assert p1["total"] == 4
         assert [u["displayName"] for u in p1["items"]] == ["Alpha", "Bravo"]
         assert p1["items"][0]["buildCount"] == 1
         assert p1["items"][1]["buildCount"] == 0
@@ -208,9 +212,10 @@ def test_admin_users_list_filter_sort_pagination_and_overview(
             f"{ADMIN}/users", params={"sort": "name", "limit": 2, "offset": 2}
         )
         p2 = page2.json()
-        assert len(p2["items"]) == 1
-        assert p2["items"][0]["displayName"] == "Charlie"
+        assert [u["displayName"] for u in p2["items"]] == ["Charlie", "ZedOwner"]
         assert p2["items"][0]["buildCount"] == 2
+        assert p2["items"][1]["isAdmin"] is True
+        assert p2["items"][1]["isDefaultAdmin"] is True
         alice_uid = p2["items"][0]["userId"]
 
         # 2) '%' 문자가 포함된 부분 검색어가 와일드카드로 오동작하지 않는지 확인
@@ -235,16 +240,18 @@ def test_admin_users_list_filter_sort_pagination_and_overview(
         ov = admin.get(f"{ADMIN}/overview")
         assert ov.status_code == 200
         uc = ov.json()["userCounts"]
-        assert uc["total"] == 3
-        assert uc["active"] == 2
+        assert uc["total"] == 4
+        assert uc["active"] == 3
         assert uc["suspended"] == 1
+        assert uc["admins"] == 1
         assert uc["accountBuilds"] == 3
 
 
-def test_admin_user_lifecycle_suspend_revoke_builds_and_delete(
-    tmp_path: Path, admin_token: str
-) -> None:
+def test_admin_user_lifecycle_suspend_revoke_builds_and_delete(tmp_path: Path) -> None:
     identities = {
+        "code-owner": GoogleIdentity(
+            sub="sub-owner", email=OWNER_EMAIL, name="OwnerAdmin"
+        ),
         "code-alice": GoogleIdentity(
             sub="sub-alice", email="alice@example.com", name="Alice Original"
         ),
@@ -255,13 +262,74 @@ def test_admin_user_lifecycle_suspend_revoke_builds_and_delete(
     with (
         TestClient(app, base_url=ORIGIN) as c_alice,
         TestClient(app, base_url=ORIGIN) as c_bob,
-        _admin_client(app, admin_token) as admin,
+        _admin_client(app) as admin,
     ):
         _oauth_login(c_alice, code="code-alice")
         _oauth_login(c_bob, code="code-bob")
 
+        owner_uid = admin.get("/api/auth/me").json()["user"]["id"]
         alice_uid = c_alice.get("/api/auth/me").json()["user"]["id"]
         bob_uid = c_bob.get("/api/auth/me").json()["user"]["id"]
+
+        owner_b = admin.post(
+            "/api/sessions/new", json={"game": "poe1", "name": "Owner Build"}
+        )
+        assert owner_b.status_code == 201
+        owner_sid = owner_b.json()["sessionId"]
+
+        # 기본 최고 관리자 및 본인 보호 검증 (권한 해제 · 정지 · 삭제 불가 + 소유 빌드 보존)
+        for bad_payload in (
+            {"isAdmin": False},
+            {"status": "suspended"},
+            {"isAdmin": "yes"},
+        ):
+            assert (
+                admin.patch(
+                    f"{ADMIN}/users/{owner_uid}",
+                    json=bad_payload,
+                    headers={"Origin": ORIGIN},
+                ).status_code
+                == 400
+            )
+        assert (
+            admin.delete(
+                f"{ADMIN}/users/{owner_uid}", headers={"Origin": ORIGIN}
+            ).status_code
+            == 400
+        )
+        assert admin.get(f"/api/sessions/{owner_sid}").status_code == 200
+
+        # Bob에게 관리자 권한 부여 후 관리자 API 접근 확인 -> 다시 해제
+        promo = admin.patch(
+            f"{ADMIN}/users/{bob_uid}",
+            json={"isAdmin": True},
+            headers={"Origin": ORIGIN},
+        )
+        assert promo.status_code == 200 and promo.json()["user"]["isAdmin"] is True
+        assert c_bob.get(f"{ADMIN}/overview").status_code == 200
+        # 다른 관리자 계정이 기본 최고 관리자의 권한을 해제하려고 하면 400 차단
+        assert (
+            c_bob.patch(
+                f"{ADMIN}/users/{owner_uid}",
+                json={"isAdmin": False},
+                headers={"Origin": ORIGIN},
+            ).status_code
+            == 400
+        )
+        assert (
+            c_bob.delete(
+                f"{ADMIN}/users/{owner_uid}",
+                headers={"Origin": ORIGIN},
+            ).status_code
+            == 400
+        )
+        demote = admin.patch(
+            f"{ADMIN}/users/{bob_uid}",
+            json={"isAdmin": False},
+            headers={"Origin": ORIGIN},
+        )
+        assert demote.status_code == 200 and demote.json()["user"]["isAdmin"] is False
+        assert c_bob.get(f"{ADMIN}/overview").status_code == 403
 
         b1 = c_alice.post(
             "/api/sessions/new", json={"game": "poe1", "name": "Alice One"}

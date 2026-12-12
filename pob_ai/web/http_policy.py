@@ -296,6 +296,9 @@ _PUBLIC_CACHEABLE_API = re.compile(
     r"/api/games/(?:poe1|poe2)/(?:catalogue|tree-layout)"
     rf"|{_DB_FETCH_PATH}"
 )
+# 공개 가이드도 내릴 수 있으므로 공유 캐시와 재검증 없는 재사용은 허용하지 않는다.
+_GUIDE_LAYOUT_API = re.compile(r"/api/guides/[^/]+/tree-layout/[^/]+")
+GUIDE_LAYOUT_CACHE_CONTROL = "private, no-cache"
 
 
 class PublicCacheHeaders:
@@ -328,6 +331,12 @@ class PublicCacheHeaders:
                         policy = "public, max-age=86400"
                     elif path.startswith("/api/item-assets/"):
                         policy = "public, max-age=604800"
+                    elif (
+                        _GUIDE_LAYOUT_API.fullmatch(path)
+                        and headers.get("etag")
+                        and headers.get("cache-control") == GUIDE_LAYOUT_CACHE_CONTROL
+                    ):
+                        policy = GUIDE_LAYOUT_CACHE_CONTROL
                     elif _PUBLIC_I18N_API.fullmatch(path) and headers.get("etag"):
                         policy = "public, max-age=300, stale-while-revalidate=600"
                     elif _PUBLIC_CACHEABLE_API.fullmatch(path) and headers.get("etag"):

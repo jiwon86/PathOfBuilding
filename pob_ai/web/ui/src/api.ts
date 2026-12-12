@@ -920,19 +920,11 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  // 운영자 전용 관리자 API (HttpOnly 세션 쿠키 인증)
+  // 운영자 전용 관리자 API (Google 계정 HttpOnly 세션 쿠키 인증)
   adminMe: () =>
     requestJson<AdminAuthStatus>("/api/admin/me", {
       credentials: "same-origin",
       cache: "no-store",
-    }),
-
-  adminLogin: (token: string) =>
-    requestJson<AdminAuthStatus>("/api/admin/login", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token }),
     }),
 
   adminLogout: () =>

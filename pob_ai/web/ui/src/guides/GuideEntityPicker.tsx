@@ -63,7 +63,9 @@ export function GuideEntityPicker(props: GuideEntityPickerProps) {
 
 function PickerDialog({ game, stageId, snapshot, state, treeLayout, initialQuery, onSelect, onClose }: GuideEntityPickerProps) {
   const { isKo, t } = useI18n();
-  const { packs, translateGem, translateItemName, translateNode } = useGuideLanguage(game);
+  const { packs, translateGem, translateItemName, translateNode } = useGuideLanguage(game, {
+    alwaysLoadPack: true,
+  });
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);

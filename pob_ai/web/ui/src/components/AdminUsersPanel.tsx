@@ -1,13 +1,14 @@
 // 운영자 대시보드 전용 유저 관리 페이지 (/admin/users)
 // Google 로그인 계정 조회 · 검색 · 닉네임/메모 수정 · 정지/해제 · 강제 로그아웃 · 소유 빌드 및 계정 삭제
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Crown,
   ExternalLink,
   FolderOpen,
   Loader2,
@@ -16,6 +17,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Trash2,
   UserPlus,
   Users,
@@ -32,8 +34,9 @@ import type {
 
 interface Props {
   refreshSeq: number;
+  currentAdminUserId?: string | null;
   onUnauthorized: () => void;
-  onUnconfigured: () => void;
+  onForbidden: () => void;
   onError: (err: unknown) => void;
   onSummaryChange?: (summary: AdminUserSummary) => void;
 }
@@ -56,8 +59,9 @@ function fmtCompactNum(v: number | undefined): string {
 
 export const AdminUsersPanel: React.FC<Props> = ({
   refreshSeq,
+  currentAdminUserId,
   onUnauthorized,
-  onUnconfigured,
+  onForbidden,
   onError,
   onSummaryChange,
 }) => {
@@ -95,24 +99,28 @@ export const AdminUsersPanel: React.FC<Props> = ({
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [copiedUserId, setCopiedUserId] = useState(false);
 
-  const handleApiFailure = useCallback(
-    (err: unknown) => {
-      if (err instanceof ApiError) {
-        if (err.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        if (err.status === 404 && !err.message.includes("사용자") && !err.message.includes("빌드")) {
-          onUnconfigured();
-          return;
-        }
-        setNotice({ kind: "err", text: `${err.message} (HTTP ${err.status})` });
+  // 콜백 props와 선택 사용자 ID를 ref로 참조해 부모 리렌더·선택 변경 시 불필요한 재요청 루프를 차단한다.
+  const callbacksRef = useRef({ onUnauthorized, onForbidden, onError, onSummaryChange });
+  callbacksRef.current = { onUnauthorized, onForbidden, onError, onSummaryChange };
+  const selectedUserIdRef = useRef<string | null>(null);
+  selectedUserIdRef.current = selectedUserId;
+  const listReqSeqRef = useRef(0);
+
+  const handleApiFailure = useCallback((err: unknown) => {
+    if (err instanceof ApiError) {
+      if (err.status === 401) {
+        callbacksRef.current.onUnauthorized();
         return;
       }
-      onError(err);
-    },
-    [onError, onUnconfigured, onUnauthorized],
-  );
+      if (err.status === 403 && err.code === "admin_forbidden") {
+        callbacksRef.current.onForbidden();
+        return;
+      }
+      setNotice({ kind: "err", text: `${err.message} (HTTP ${err.status})` });
+      return;
+    }
+    callbacksRef.current.onError(err);
+  }, []);
 
   // 검색 입력 디바운스 (300ms)
   useEffect(() => {
@@ -128,6 +136,7 @@ export const AdminUsersPanel: React.FC<Props> = ({
 
   const loadList = useCallback(
     async (silent = false) => {
+      const reqSeq = ++listReqSeqRef.current;
       if (!silent) setLoadingList(true);
       try {
         const res = await api.adminUsersList({
@@ -137,18 +146,20 @@ export const AdminUsersPanel: React.FC<Props> = ({
           limit: PAGE_LIMIT,
           offset,
         });
+        if (reqSeq !== listReqSeqRef.current) return;
         setSummary(res.summary);
         setUsers(res.items);
         setTotal(res.total);
         setBuildLimit(res.buildLimit);
-        onSummaryChange?.(res.summary);
+        callbacksRef.current.onSummaryChange?.(res.summary);
       } catch (err) {
+        if (reqSeq !== listReqSeqRef.current) return;
         handleApiFailure(err);
       } finally {
-        if (!silent) setLoadingList(false);
+        if (!silent && reqSeq === listReqSeqRef.current) setLoadingList(false);
       }
     },
-    [appliedQuery, statusFilter, sortBy, offset, onSummaryChange, handleApiFailure],
+    [appliedQuery, statusFilter, sortBy, offset, handleApiFailure],
   );
 
   const loadDetail = useCallback(
@@ -182,13 +193,15 @@ export const AdminUsersPanel: React.FC<Props> = ({
 
   useEffect(() => {
     void loadList(false);
-  }, [loadList, refreshSeq]);
+  }, [loadList]);
 
   useEffect(() => {
-    if (selectedUserId && refreshSeq > 0) {
-      void loadDetail(selectedUserId, true);
+    if (refreshSeq <= 0) return;
+    void loadList(true);
+    if (selectedUserIdRef.current) {
+      void loadDetail(selectedUserIdRef.current, true);
     }
-  }, [refreshSeq, selectedUserId, loadDetail]);
+  }, [refreshSeq, loadList, loadDetail]);
 
   const handleSelectUser = (userId: string) => {
     setNotice(null);
@@ -221,6 +234,28 @@ export const AdminUsersPanel: React.FC<Props> = ({
       handleApiFailure(err);
     } finally {
       setSavingProfile(false);
+    }
+  };
+
+  const handleToggleAdmin = async (nextAdmin: boolean) => {
+    if (!detailUser) return;
+    setActionBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.adminUserUpdate(detailUser.userId, { isAdmin: nextAdmin });
+      setDetailUser(res.user);
+      setDetailBuilds(res.builds);
+      setNotice({
+        kind: "ok",
+        text: nextAdmin
+          ? `${detailUser.email} 계정에 관리자 권한을 부여했습니다.`
+          : `${detailUser.email} 계정의 관리자 권한을 해제했습니다.`,
+      });
+      await loadList(true);
+    } catch (err) {
+      handleApiFailure(err);
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -479,6 +514,11 @@ export const AdminUsersPanel: React.FC<Props> = ({
                         <div className="admin-user-row-meta">
                           <div className="admin-user-row-top">
                             <strong className="admin-user-name">{u.displayName}</strong>
+                            {u.isDefaultAdmin ? (
+                              <span className="admin-pill is-admin">최고 관리자</span>
+                            ) : u.isAdmin ? (
+                              <span className="admin-pill is-admin">관리자</span>
+                            ) : null}
                             {u.customName && <span className="admin-pill">커스텀</span>}
                             <span
                               className={`admin-pill ${u.status === "suspended" ? "tone-err" : "tone-good"}`}
@@ -562,6 +602,11 @@ export const AdminUsersPanel: React.FC<Props> = ({
                     <div>
                       <div className="admin-user-row-top">
                         <h4>{detailUser.displayName}</h4>
+                        {detailUser.isDefaultAdmin ? (
+                          <span className="admin-pill is-admin">최고 관리자</span>
+                        ) : detailUser.isAdmin ? (
+                          <span className="admin-pill is-admin">관리자</span>
+                        ) : null}
                         <span
                           className={`admin-pill ${detailUser.status === "suspended" ? "tone-err" : "tone-good"}`}
                         >
@@ -647,14 +692,47 @@ export const AdminUsersPanel: React.FC<Props> = ({
                   </div>
                 </form>
 
-                {/* 계정 상태 및 세션 제어 */}
+                {/* 계정 상태, 관리자 권한 및 세션 제어 */}
+                {(() => {
+                  const isSelfAccount = Boolean(
+                    currentAdminUserId && detailUser.userId === currentAdminUserId,
+                  );
+                  const isProtectedAccount = Boolean(detailUser.isDefaultAdmin || isSelfAccount);
+                  const protectReason = detailUser.isDefaultAdmin
+                    ? "기본 최고 관리자 계정은 보호됩니다"
+                    : "현재 로그인한 본인 계정은 보호됩니다";
+                  return (
                 <div className="admin-user-controls">
                   <div className="admin-user-control-btns">
+                    {detailUser.isAdmin ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={actionBusy || isProtectedAccount}
+                        title={isProtectedAccount ? protectReason : undefined}
+                        onClick={() => void handleToggleAdmin(false)}
+                      >
+                        <ShieldOff size={13} />
+                        <span>관리자 권한 해제</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-gold"
+                        disabled={actionBusy}
+                        onClick={() => void handleToggleAdmin(true)}
+                      >
+                        <Crown size={13} />
+                        <span>관리자 권한 부여</span>
+                      </button>
+                    )}
+
                     {detailUser.status === "active" ? (
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
-                        disabled={actionBusy}
+                        disabled={actionBusy || isProtectedAccount}
+                        title={isProtectedAccount ? protectReason : undefined}
                         onClick={() => setSuspendOpen((v) => !v)}
                       >
                         <ShieldAlert size={13} />
@@ -685,7 +763,8 @@ export const AdminUsersPanel: React.FC<Props> = ({
                     <button
                       type="button"
                       className="btn btn-sm btn-danger"
-                      disabled={actionBusy}
+                      disabled={actionBusy || isProtectedAccount}
+                      title={isProtectedAccount ? protectReason : undefined}
                       onClick={() => {
                         setConfirmDeleteUser((v) => !v);
                         setDeleteEmailConfirm("");
@@ -771,6 +850,8 @@ export const AdminUsersPanel: React.FC<Props> = ({
                     </div>
                   )}
                 </div>
+                  );
+                })()}
 
                 {/* 활성 로그인 세션 목록 */}
                 <div className="admin-user-subsection">

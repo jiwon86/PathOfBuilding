@@ -5,9 +5,9 @@ import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
-import secrets
 import sqlite3
 from threading import Event
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from starlette.testclient import TestClient
@@ -15,20 +15,54 @@ from starlette.testclient import TestClient
 from pob_ai.engine import Engine, encode_build, worker_status
 from pob_ai.web import create_app
 from pob_ai.web import http_policy
+from pob_ai.web.auth_api import AUTH_COOKIE_NAME, GoogleIdentity, GoogleOAuthConfig
+from pob_ai.web.auth_store import AuthStore
 
 
 ADMIN = "/api/admin"
 ORIGIN = "https://testserver"
 DB_VIEWS = "/api/db/poe2/views"
 FETCH_ONLY_ITEM = "fetch-only-item-marker"
+OWNER_EMAIL = "parkjack185@gmail.com"
 
 
-@pytest.fixture
-def token(monkeypatch: pytest.MonkeyPatch) -> str:
-    value = secrets.token_urlsafe(32)
-    monkeypatch.setenv("POB_ADMIN_TOKEN", value)
+@pytest.fixture(autouse=True)
+def _clean_webhook_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("POB_FEEDBACK_WEBHOOK_URL", raising=False)
-    return value
+
+
+def _grant_account_cookie(
+    client: TestClient,
+    session_dir: Path,
+    *,
+    email: str = OWNER_EMAIL,
+    google_sub: str = "sub-owner-admin",
+    name: str = "OwnerAdmin",
+) -> str:
+    store = AuthStore(session_dir)
+    user = store.upsert_google_user(
+        google_sub=google_sub,
+        email=email,
+        display_name=name,
+    )
+    tok = store.create_session(user.user_id)
+    client.cookies.set(AUTH_COOKIE_NAME, tok)
+    return tok
+
+
+def _oauth_login(client: TestClient, *, code: str, next_path: str = "/admin") -> str:
+    start = client.get(
+        "/api/auth/google/start", params={"next": next_path}, follow_redirects=False
+    )
+    assert start.status_code == 302, start.text
+    qs = parse_qs(urlparse(start.headers["location"]).query)
+    cb = client.get(
+        "/api/auth/google/callback",
+        params={"state": qs["state"][0], "code": code},
+        follow_redirects=False,
+    )
+    assert cb.status_code == 302, cb.text
+    return cb.headers["location"]
 
 
 @pytest.fixture
@@ -95,9 +129,7 @@ def view_bundle(tmp_path: Path) -> Path:
     return bundle
 
 
-def test_db_views_validate_public_targets(
-    tmp_path: Path, token: str, view_bundle: Path
-) -> None:
+def test_db_views_validate_public_targets(tmp_path: Path, view_bundle: Path) -> None:
     proxy = "192.0.2.20"
     app = create_app(
         session_store_dir=tmp_path, db_bundle_dir=view_bundle, trusted_proxies=(proxy,)
@@ -145,13 +177,13 @@ def test_db_views_validate_public_targets(
             ).status_code
             == 400
         )
-        client.post(ADMIN + "/login", json={"token": token}).raise_for_status()
+        _grant_account_cookie(client, tmp_path)
         summary = client.get(ADMIN + "/overview").json()["dbUsage"]["summary"]
         assert summary["list24h"] == 1 and summary["detail24h"] == 5
         assert summary["poe1Views24h"] == 1 and summary["poe2Views24h"] == 5
 
 
-def test_db_view_body_and_origin_boundary(tmp_path: Path, token: str) -> None:
+def test_db_view_body_and_origin_boundary(tmp_path: Path) -> None:
     app = create_app(session_store_dir=tmp_path, db_bundle_dir=tmp_path / "empty")
     with TestClient(app, base_url=ORIGIN) as client:
         payload = {"section": "history", "event": "list"}
@@ -176,7 +208,7 @@ def test_db_view_body_and_origin_boundary(tmp_path: Path, token: str) -> None:
 
 
 def test_db_view_rejection_does_not_increment_operational_rate_limit(
-    tmp_path: Path, token: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(http_policy, "monotonic", lambda: 100.0)
     app = create_app(session_store_dir=tmp_path, db_bundle_dir=tmp_path / "empty")
@@ -187,14 +219,14 @@ def test_db_view_rejection_does_not_increment_operational_rate_limit(
         limited = client.post(DB_VIEWS, json=payload)
         assert limited.status_code == 429 and limited.headers["retry-after"] == "60"
 
-        client.post(ADMIN + "/login", json={"token": token}).raise_for_status()
+        _grant_account_cookie(client, tmp_path)
         overview = client.get(ADMIN + "/overview").json()
         assert overview["summary"]["rateLimit429_24h"] == 0
         assert overview["dbUsage"]["summary"]["list24h"] == 120
 
 
 def test_db_analytics_fetch_codes_labels_and_privacy(
-    tmp_path: Path, token: str, view_bundle: Path
+    tmp_path: Path, view_bundle: Path
 ) -> None:
     def forbidden_worker(game: str) -> Engine:
         raise AssertionError(f"정적 DB 조회에 엔진을 호출했습니다: {game}")
@@ -214,7 +246,7 @@ def test_db_analytics_fetch_codes_labels_and_privacy(
     }
     with TestClient(app, base_url=ORIGIN, client=(peer, 50000)) as client:
         assert client.get(ADMIN + "/overview").status_code == 401
-        client.post(ADMIN + "/login", json={"token": token}).raise_for_status()
+        _grant_account_cookie(client, tmp_path)
         empty_usage = (
             client.get(ADMIN + "/overview").raise_for_status().json()["dbUsage"]
         )
@@ -316,23 +348,34 @@ def test_db_analytics_fetch_codes_labels_and_privacy(
                     assert marker.encode() not in persisted, path.name
 
 
-def test_disabled_admin_stays_closed_with_spa_and_cors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_unauthenticated_and_non_admin_boundary_with_spa_and_cors(
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.delenv("POB_ADMIN_TOKEN", raising=False)
     (tmp_path / "index.html").write_text("PoB UI", encoding="utf-8")
-    with TestClient(
-        create_app(ui_dist_dir=tmp_path, session_store_dir=tmp_path)
-    ) as client:
+    app = create_app(
+        ui_dist_dir=tmp_path,
+        session_store_dir=tmp_path,
+        google_oauth=GoogleOAuthConfig(client_id="", client_secret=""),
+    )
+    with TestClient(app, base_url=ORIGIN) as client:
         assert client.get("/admin").text == "PoB UI"
-        for route in ("", "/", "/me", "/overview", "/feedback", "/feedback/example"):
+        me_unauth = client.get(ADMIN + "/me")
+        assert me_unauth.status_code == 200
+        assert me_unauth.headers["Cache-Control"] == "no-store"
+        assert me_unauth.json() == {
+            "authenticated": False,
+            "configured": False,
+            "reason": "oauth_unconfigured",
+            "user": None,
+        }
+        for route in ("", "/", "/overview", "/feedback", "/feedback/example", "/users"):
             response = client.get(ADMIN + route)
             assert (
-                response.status_code == 404
+                response.status_code == 401
                 and response.headers["Cache-Control"] == "no-store"
             )
             assert response.headers["Content-Type"].startswith("application/json")
-        assert client.post(ADMIN + "/login", json={"token": ""}).status_code == 404
+        assert client.post(ADMIN + "/login", json={"token": ""}).status_code == 401
         preflight = client.options(
             ADMIN + "/feedback/example",
             headers={
@@ -341,17 +384,57 @@ def test_disabled_admin_stays_closed_with_spa_and_cors(
             },
         )
         assert (
-            preflight.status_code == 404
+            preflight.status_code == 403
             and "access-control-allow-origin" not in preflight.headers
         )
+
+        # 일반 계정은 로그인되어도 관리자 권한이 없으므로 403(forbidden)으로 차단된다.
+        _grant_account_cookie(
+            client,
+            tmp_path,
+            email="normal@example.com",
+            google_sub="sub-normal",
+            name="NormalExile",
+        )
+        me_forbidden = client.get(ADMIN + "/me")
+        assert me_forbidden.status_code == 200
+        assert me_forbidden.json()["authenticated"] is False
+        assert me_forbidden.json()["reason"] == "forbidden"
+        assert me_forbidden.json()["user"]["isAdmin"] is False
+        for route in ("/overview", "/feedback", "/users"):
+            assert client.get(ADMIN + route).status_code == 403
     assert not (tmp_path / "admin_sessions.sqlite3").exists()
 
 
-def test_admin_cookie_and_feedback_lifecycle(
-    tmp_path: Path, token: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_account_admin_auth_lifecycle_and_feedback(tmp_path: Path) -> None:
+    identities = {
+        "code-owner": GoogleIdentity(
+            sub="sub-owner",
+            email="ParkJack185@gmail.com",
+            name="JackOwner",
+            avatar_url="https://example.com/owner.png",
+        ),
+        "code-bob": GoogleIdentity(
+            sub="sub-bob",
+            email="bob@example.com",
+            name="Bob",
+        ),
+    }
+
+    async def fake_exchange(
+        code: str, _verifier: str, _redirect: str, _nonce: str
+    ) -> GoogleIdentity:
+        return identities[code]
+
     def app():
-        return create_app(session_store_dir=tmp_path, public_mode=True)
+        return create_app(
+            session_store_dir=tmp_path,
+            public_mode=True,
+            google_oauth=GoogleOAuthConfig(
+                client_id="cid", client_secret="csec", public_origin=ORIGIN
+            ),
+            google_exchange_fn=fake_exchange,
+        )
 
     context = {
         "game": "poe2",
@@ -366,33 +449,29 @@ def test_admin_cookie_and_feedback_lifecycle(
         "contact": "qa@example.invalid",
         "context": context,
     }
-    with TestClient(app(), base_url=ORIGIN) as client:
+    with (
+        TestClient(app(), base_url=ORIGIN) as client,
+        TestClient(app(), base_url=ORIGIN) as bob_client,
+    ):
         response = client.post("/api/feedback", json=report)
         assert response.status_code == 201
         detail = ADMIN + "/feedback/" + response.json()["id"]
         assert client.get(ADMIN + "/me").json() == {
             "authenticated": False,
             "configured": True,
+            "reason": "unauthenticated",
+            "user": None,
         }
         for route in (ADMIN + "/overview", ADMIN + "/feedback", detail):
             assert client.get(route).status_code == 401
-        login = client.post(
-            ADMIN + "/login", json={"token": token}, headers={"Origin": ORIGIN}
-        )
-        assert login.status_code == 200 and login.json()["authenticated"]
-        cookie = login.headers["set-cookie"].lower()
-        assert all(
-            part in cookie
-            for part in (
-                "httponly",
-                "samesite=strict",
-                "secure",
-                "path=/api/admin",
-                "max-age=28800",
-            )
-        )
-        assert token not in login.text and token not in cookie
-        assert client.get(ADMIN + "/me").json()["authenticated"] is True
+
+        assert _oauth_login(client, code="code-owner", next_path="/admin") == "/admin"
+        me_ok = client.get(ADMIN + "/me").json()
+        assert me_ok["authenticated"] is True
+        assert me_ok["reason"] == "ok"
+        assert me_ok["user"]["email"] == "ParkJack185@gmail.com"
+        assert me_ok["user"]["isAdmin"] is True
+
         items = client.get(
             ADMIN + "/feedback", params={"status": "open", "kind": "bug"}
         ).json()["items"]
@@ -437,48 +516,76 @@ def test_admin_cookie_and_feedback_lifecycle(
             "bugsOpen": 0,
             "suggestionsOpen": 0,
         }
-        first_cookie = client.cookies["pob_admin_session"]
+
+        # 일반 계정에 관리자 권한을 부여했다가 해제하면 즉시 반영된다.
+        _oauth_login(bob_client, code="code-bob", next_path="/admin")
+        bob_uid = bob_client.get("/api/auth/me").json()["user"]["id"]
+        assert bob_client.get(ADMIN + "/overview").status_code == 403
+        assert (
+            client.patch(
+                f"{ADMIN}/users/{bob_uid}",
+                json={"isAdmin": True},
+                headers={"Origin": ORIGIN},
+            ).status_code
+            == 200
+        )
+        assert bob_client.get(ADMIN + "/overview").status_code == 200
+        assert (
+            client.patch(
+                f"{ADMIN}/users/{bob_uid}",
+                json={"isAdmin": False},
+                headers={"Origin": ORIGIN},
+            ).status_code
+            == 200
+        )
+        assert bob_client.get(ADMIN + "/overview").status_code == 403
+        assert bob_client.get(ADMIN + "/me").json()["reason"] == "forbidden"
+
+        first_cookie = client.cookies[AUTH_COOKIE_NAME]
 
     with TestClient(app(), base_url=ORIGIN) as restarted:
-        restarted.cookies.set("pob_admin_session", first_cookie)
+        restarted.cookies.set(AUTH_COOKIE_NAME, first_cookie)
         assert restarted.get(detail).status_code == 200
         assert (
             restarted.post(ADMIN + "/logout", headers={"Origin": ORIGIN}).status_code
             == 200
         )
-        restarted.cookies.set("pob_admin_session", first_cookie)
+        restarted.cookies.set(AUTH_COOKIE_NAME, first_cookie)
         assert restarted.get(detail).status_code == 401
-        restarted.cookies.clear()
-        restarted.post(ADMIN + "/login", json={"token": token}).raise_for_status()
-        before_rotation = restarted.cookies["pob_admin_session"]
-    monkeypatch.setenv("POB_ADMIN_TOKEN", secrets.token_urlsafe(32))
-    with TestClient(app(), base_url=ORIGIN) as rotated:
-        rotated.cookies.set("pob_admin_session", before_rotation)
-        assert rotated.get(detail).status_code == 401
+        assert restarted.get(ADMIN + "/me").json()["authenticated"] is False
 
 
-def test_login_rate_limit_expires_and_is_counted(
-    tmp_path: Path, token: str, monkeypatch: pytest.MonkeyPatch
+def test_auth_rate_limit_expires_and_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = 100.0
     monkeypatch.setattr(http_policy, "monotonic", lambda: now)
-    with TestClient(create_app(session_store_dir=tmp_path), base_url=ORIGIN) as client:
-        for _ in range(5):
+    app = create_app(
+        session_store_dir=tmp_path,
+        public_mode=True,
+        google_oauth=GoogleOAuthConfig(client_id="cid", client_secret="csec"),
+    )
+    with TestClient(app, base_url=ORIGIN) as client:
+        for _ in range(20):
             assert (
-                client.post(ADMIN + "/login", json={"token": "invalid"}).status_code
-                == 401
+                client.get("/api/auth/google/start", follow_redirects=False).status_code
+                == 302
             )
-        limited = client.post(ADMIN + "/login", json={"token": token})
+        limited = client.get("/api/auth/google/start", follow_redirects=False)
         assert limited.status_code == 429 and limited.headers["retry-after"] == "60"
         now += 60
-        assert client.post(ADMIN + "/login", json={"token": token}).status_code == 200
+        assert (
+            client.get("/api/auth/google/start", follow_redirects=False).status_code
+            == 302
+        )
+        _grant_account_cookie(client, tmp_path)
         overview = client.get(ADMIN + "/overview").json()
         assert overview["summary"]["rateLimit429_24h"] == 1
         assert overview["realtime"]["activeVisitors5m"] == 0
 
 
 def test_pageviews_session_operations_and_bounded_edits(
-    tmp_path: Path, token: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("POE2_REVISION", "a" * 40)
     monkeypatch.setenv("POB_AI_MAX_WORKERS", "3")
@@ -503,7 +610,7 @@ def test_pageviews_session_operations_and_bounded_edits(
         ExitStack() as cleanup,
     ):
         cleanup.callback(release.set)
-        client.post(ADMIN + "/login", json={"token": token}).raise_for_status()
+        _grant_account_cookie(client, tmp_path)
         assert client.get("/", headers={"User-Agent": "Mobile"}).status_code == 200
         assert client.get("/admin").status_code == 200
         assert client.head("/").status_code == 200

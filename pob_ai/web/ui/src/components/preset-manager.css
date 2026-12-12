@@ -19,16 +19,29 @@
   color: var(--gold-bright);
   cursor: pointer;
 }
+/* [UI INVARIANT] 트리·프리셋 관리 버튼(+ 트리) 세로 중앙 정렬 및 26px 높이 통일 */
 .preset-manage-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   min-width: 26px;
+  height: 26px;
   min-height: 26px;
-  padding: 2px 7px;
-  font-size: 11.5px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
   white-space: nowrap;
+}
+.preset-manage-button > svg {
+  display: block;
+  flex-shrink: 0;
+}
+.preset-manage-button > span {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 .preset-manage-button:hover:enabled,
 .preset-scope-tabs button:hover:enabled,
@@ -354,6 +367,7 @@
   }
   .preset-manage-button {
     min-width: 34px;
+    height: 34px;
     min-height: 34px;
   }
   .preset-dialog {

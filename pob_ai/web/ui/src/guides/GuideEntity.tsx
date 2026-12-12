@@ -23,51 +23,64 @@ import "./guide-entities.css";
 const indexRequests = new Map<GameId, Promise<DbIndex>>();
 const manifestRequests = new Map<string, Promise<TreeAssetManifest>>();
 
-export function useGuideIndex(game: GameId, enabled: boolean) {
-  return useDbResource(enabled ? indexPath(game) : null, () => {
-    const cached = indexRequests.get(game);
+export function useGuideIndex(game: GameId | null | undefined, enabled: boolean) {
+  return useDbResource(game && enabled ? indexPath(game) : null, () => {
+    const cached = indexRequests.get(game!);
     if (cached) return cached;
-    const request = readIndex(game, new AbortController().signal).catch(error => {
-      indexRequests.delete(game);
+    const request = readIndex(game!, new AbortController().signal).catch(error => {
+      indexRequests.delete(game!);
       throw error;
     });
-    indexRequests.set(game, request);
+    indexRequests.set(game!, request);
     return request;
   });
 }
 
-export function useGuideAssets(game: GameId, version?: string) {
-  const key = game + "/" + version;
-  return useDbResource(version ? key : null, () => {
-    const cached = manifestRequests.get(key);
+export function useGuideAssets(game: GameId | null | undefined, version?: string) {
+  const key = game && version ? `${game}/${version}` : null;
+  return useDbResource(key, () => {
+    const cached = manifestRequests.get(key!);
     if (cached) return cached;
-    const request = api.treeAssetsManifest(game, version!).catch(error => {
-      manifestRequests.delete(key);
+    const request = api.treeAssetsManifest(game!, version!).catch(error => {
+      manifestRequests.delete(key!);
       throw error;
     });
-    manifestRequests.set(key, request);
+    manifestRequests.set(key!, request);
     return request;
   });
 }
 
-export function useGuideLanguage(game: GameId) {
+export interface UseGuideLanguageOptions {
+  /** 영어 UI에서도 한글 엔티티 검색이 필요한 피커 등에서는 한국어 팩을 선행 로드한다. */
+  alwaysLoadPack?: boolean;
+}
+
+export function useGuideLanguage(
+  game: GameId | null | undefined,
+  options?: UseGuideLanguageOptions,
+) {
+  const { isKo } = useI18n();
   const language = useGameI18n();
   const { ensurePack } = language;
   const { ensureKeywords } = usePoeKeywords();
+  const alwaysLoadPack = Boolean(options?.alwaysLoadPack);
   useEffect(() => {
-    void ensurePack(game);
+    // 게임이 확정되기 전에는 기본 게임(PoE 2) 사전·키워드를 미리 받지 않는다.
+    if (!game) return;
+    if (isKo || alwaysLoadPack) void ensurePack(game);
     if (game === "poe2") ensureKeywords(game);
-  }, [game, ensurePack, ensureKeywords]);
+  }, [game, isKo, alwaysLoadPack, ensurePack, ensureKeywords]);
   return language;
 }
 
 // 공개 독자는 세션·일반 트리 API를 사용하지 않는다. 작성 중에는 에디터가 가진 레이아웃을 그대로 쓴다.
 export function useGuideTree(
-  game: GameId, guideId?: string, version?: string, supplied?: TreeLayout | null,
+  game: GameId | null | undefined, guideId?: string, version?: string, supplied?: TreeLayout | null,
 ) {
   const { t } = useI18n();
-  const existing = supplied?.game === game && (!version || supplied.treeVersion === version) ? supplied : undefined;
-  const key = !existing && guideId && version ? JSON.stringify([game, guideId, version]) : null;
+  const existing =
+    game && supplied?.game === game && (!version || supplied.treeVersion === version) ? supplied : undefined;
+  const key = !existing && game && guideId && version ? JSON.stringify([game, guideId, version]) : null;
   const resource = useDbResource(key, async () => {
     const data = await guideApi.getTreeLayout(guideId!, version!);
     if (data.game !== game || data.treeVersion !== version || !Array.isArray(data.nodes)) {

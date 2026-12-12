@@ -1,5 +1,9 @@
 User-agent: *
 Allow: /
+Allow: /api/db/
+Allow: /api/item-assets/
+Allow: /api/i18n/
+Allow: /api/guides
 Disallow: /admin
 Disallow: /api/
 Disallow: /b/

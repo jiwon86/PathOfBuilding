@@ -110,8 +110,8 @@ async function guideRequest<T>(path: string, init?: RequestInit): Promise<T> {
   return data as unknown as T;
 }
 
-// 정적 트리 레이아웃은 워커 0 읽기 전용 캐시로 브라우저 세션 내 메모리 재사용
-const layoutCache = new Map<string, Promise<TreeLayout>>();
+// 본문과 패시브 칩의 동시 요청만 공유한다. 다시 열 때는 접근 권한과 ETag를 서버에서 재검증한다.
+const pendingLayouts = new Map<string, Promise<TreeLayout>>();
 
 export const guideApi = {
   list(params: GuideListParams = {}, signal?: AbortSignal): Promise<GuideListResponse> {
@@ -145,16 +145,15 @@ export const guideApi = {
     signal?: AbortSignal,
   ): Promise<TreeLayout> {
     const key = `${guideId}::${treeVersion}`;
-    const existing = layoutCache.get(key);
+    const existing = pendingLayouts.get(key);
     if (existing) return existing;
     const req = guideRequest<TreeLayout>(
       `/api/guides/${encodeURIComponent(guideId)}/tree-layout/${encodeURIComponent(treeVersion)}`,
       { method: "GET", signal },
-    ).catch((err) => {
-      layoutCache.delete(key);
-      throw err;
+    ).finally(() => {
+      pendingLayouts.delete(key);
     });
-    layoutCache.set(key, req);
+    pendingLayouts.set(key, req);
     return req;
   },
 

@@ -25,7 +25,16 @@ MAX_NICKNAME_LENGTH = 30
 MAX_SUSPEND_REASON_LENGTH = 300
 MAX_ADMIN_NOTE_LENGTH = 500
 _VALID_USER_STATUSES = ("active", "suspended")
+# 기본 최고 관리자 계정 목록 (이메일 대소문자 구분 없이 자동 부여 · 해제/정지/삭제 불가)
+DEFAULT_ADMIN_EMAILS: frozenset[str] = frozenset({"parkjack185@gmail.com"})
 _UNSET: Any = object()
+
+
+def is_default_admin_email(email: str | None) -> bool:
+    """기본 최고 관리자 이메일 여부를 대소문자·앞뒤 공백을 무시하고 판별한다."""
+    if not isinstance(email, str):
+        return False
+    return email.strip().lower() in DEFAULT_ADMIN_EMAILS
 
 
 def hash_secret(raw: str) -> str:
@@ -89,6 +98,7 @@ class UserRecord:
     suspended_reason: str | None = None
     suspended_at: float | None = None
     admin_note: str | None = None
+    is_admin: bool = False
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +106,7 @@ class UserRecord:
             "email": self.email,
             "name": self.display_name,
             "avatarUrl": self.avatar_url,
+            "isAdmin": self.is_admin,
         }
 
 
@@ -115,6 +126,7 @@ def _user_record_from_row(row: sqlite3.Row) -> UserRecord:
             float(row["suspended_at"]) if row["suspended_at"] is not None else None
         ),
         admin_note=row["admin_note"],
+        is_admin=bool(row["is_admin"]),
     )
 
 
@@ -152,6 +164,7 @@ class AuthStore:
                     suspended_reason TEXT,
                     suspended_at REAL,
                     admin_note TEXT,
+                    is_admin INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     last_login_at REAL NOT NULL
                 )
@@ -164,9 +177,16 @@ class AuthStore:
                 ("suspended_reason", "TEXT"),
                 ("suspended_at", "REAL"),
                 ("admin_note", "TEXT"),
+                ("is_admin", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in user_cols:
                     db.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+            # 기존에 가입해 둔 기본 최고 관리자 계정도 마이그레이션 시 즉시 권한을 부여한다.
+            for admin_email in DEFAULT_ADMIN_EMAILS:
+                db.execute(
+                    "UPDATE users SET is_admin = 1 WHERE lower(trim(email)) = ? AND is_admin = 0",
+                    (admin_email,),
+                )
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -290,6 +310,7 @@ class AuthStore:
         clean_name = display_name.strip()[:80] or email.split("@", 1)[0][:80] or "Exile"
         clean_email = email.strip()[:254]
         clean_avatar = avatar_url.strip()[:512] if avatar_url else None
+        owner_flag = 1 if is_default_admin_email(clean_email) else 0
         with self._write() as db:
             existing = db.execute(
                 "SELECT * FROM users WHERE google_sub = ?", (google_sub,)
@@ -299,10 +320,11 @@ class AuthStore:
                 row = db.execute(
                     """
                     INSERT INTO users
-                        (user_id, google_sub, email, display_name, avatar_url, created_at, last_login_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (user_id, google_sub, email, display_name, avatar_url, is_admin, created_at, last_login_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
-                              status, suspended_reason, suspended_at, admin_note, created_at, last_login_at
+                              status, suspended_reason, suspended_at, admin_note, is_admin,
+                              created_at, last_login_at
                     """,
                     (
                         user_id,
@@ -310,6 +332,7 @@ class AuthStore:
                         clean_email,
                         clean_name,
                         clean_avatar,
+                        owner_flag,
                         ts,
                         ts,
                     ),
@@ -321,12 +344,21 @@ class AuthStore:
             updated = db.execute(
                 """
                 UPDATE users
-                SET email = ?, display_name = ?, avatar_url = ?, last_login_at = ?
+                SET email = ?, display_name = ?, avatar_url = ?, last_login_at = ?,
+                    is_admin = CASE WHEN is_admin = 1 OR ? = 1 THEN 1 ELSE 0 END
                 WHERE user_id = ?
                 RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
-                          status, suspended_reason, suspended_at, admin_note, created_at, last_login_at
+                          status, suspended_reason, suspended_at, admin_note, is_admin,
+                          created_at, last_login_at
                 """,
-                (clean_email, kept_name, clean_avatar, ts, existing["user_id"]),
+                (
+                    clean_email,
+                    kept_name,
+                    clean_avatar,
+                    ts,
+                    owner_flag,
+                    existing["user_id"],
+                ),
             ).fetchone()
             return _user_record_from_row(updated)
 
@@ -340,7 +372,8 @@ class AuthStore:
                 SET display_name = ?, custom_name = 1
                 WHERE user_id = ?
                 RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
-                          status, suspended_reason, suspended_at, admin_note, created_at, last_login_at
+                          status, suspended_reason, suspended_at, admin_note, is_admin,
+                          created_at, last_login_at
                 """,
                 (cleaned, user_id),
             ).fetchone()
@@ -390,7 +423,7 @@ class AuthStore:
                 """
                 SELECT u.user_id, u.google_sub, u.email, u.display_name, u.custom_name,
                        u.avatar_url, u.status, u.suspended_reason, u.suspended_at, u.admin_note,
-                       u.created_at, u.last_login_at, s.expires_at, s.last_seen_at
+                       u.is_admin, u.created_at, u.last_login_at, s.expires_at, s.last_seen_at
                 FROM auth_sessions AS s
                 JOIN users AS u ON u.user_id = s.user_id
                 WHERE s.token_hash = ?
@@ -438,6 +471,8 @@ class AuthStore:
                 float(row["suspended_at"]) if row["suspended_at"] is not None else None
             ),
             "adminNote": row["admin_note"],
+            "isAdmin": bool(row["is_admin"]),
+            "isDefaultAdmin": is_default_admin_email(row["email"]),
             "createdAt": float(row["created_at"]),
             "lastLoginAt": float(row["last_login_at"]),
             "activeSessions": int(row["active_sessions"] or 0),
@@ -458,6 +493,7 @@ class AuthStore:
                     COUNT(*) AS total,
                     COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
                     COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended,
+                    COALESCE(SUM(CASE WHEN is_admin = 1 THEN 1 ELSE 0 END), 0) AS admins,
                     COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS new24h,
                     COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS new7d,
                     COALESCE(SUM(CASE WHEN last_login_at >= ? THEN 1 ELSE 0 END), 0) AS active_login24h
@@ -473,6 +509,7 @@ class AuthStore:
             "total": int(row["total"]),
             "active": int(row["active"]),
             "suspended": int(row["suspended"]),
+            "admins": int(row["admins"]),
             "activeSessions": int(sessions_row["cnt"]),
             "new24h": int(row["new24h"]),
             "new7d": int(row["new7d"]),
@@ -534,7 +571,7 @@ class AuthStore:
                 f"""
                 SELECT u.user_id, u.email, u.display_name, u.custom_name, u.avatar_url,
                        u.status, u.suspended_reason, u.suspended_at, u.admin_note,
-                       u.created_at, u.last_login_at,
+                       u.is_admin, u.created_at, u.last_login_at,
                        COALESCE(s.active_sessions, 0) AS active_sessions,
                        s.last_seen_at AS last_seen_at
                 FROM users AS u
@@ -562,7 +599,7 @@ class AuthStore:
                 """
                 SELECT u.user_id, u.email, u.display_name, u.custom_name, u.avatar_url,
                        u.status, u.suspended_reason, u.suspended_at, u.admin_note,
-                       u.created_at, u.last_login_at,
+                       u.is_admin, u.created_at, u.last_login_at,
                        COALESCE(s.active_sessions, 0) AS active_sessions,
                        s.last_seen_at AS last_seen_at
                 FROM users AS u
@@ -607,9 +644,10 @@ class AuthStore:
         status: Any = _UNSET,
         suspended_reason: Any = _UNSET,
         admin_note: Any = _UNSET,
+        is_admin: Any = _UNSET,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """관리자가 사용자 닉네임·계정 상태·정지 사유·운영 메모를 갱신한다."""
+        """관리자가 사용자 닉네임·계정 상태·정지 사유·운영 메모·관리자 권한을 갱신한다."""
         ts = time.time() if now is None else now
         with self._write() as db:
             existing = db.execute(
@@ -617,6 +655,8 @@ class AuthStore:
             ).fetchone()
             if existing is None:
                 return None
+
+            is_owner = is_default_admin_email(existing["email"])
 
             new_name = existing["display_name"]
             new_custom_name = int(existing["custom_name"])
@@ -628,6 +668,8 @@ class AuthStore:
             if status is not _UNSET:
                 if status not in _VALID_USER_STATUSES:
                     raise ValueError("status는 active 또는 suspended여야 합니다")
+                if is_owner and status == "suspended":
+                    raise ValueError("기본 최고 관리자 계정은 정지할 수 없습니다")
                 new_status = status
 
             new_reason = existing["suspended_reason"]
@@ -656,11 +698,22 @@ class AuthStore:
                     allow_newlines=True,
                 )
 
+            new_is_admin = 1 if existing["is_admin"] else 0
+            if is_admin is not _UNSET:
+                if not isinstance(is_admin, bool):
+                    raise ValueError("isAdmin은 불리언(true/false)이어야 합니다")
+                if is_owner and not is_admin:
+                    raise ValueError(
+                        "기본 최고 관리자 계정의 관리자 권한은 해제할 수 없습니다"
+                    )
+                new_is_admin = 1 if is_admin else 0
+
             db.execute(
                 """
                 UPDATE users
                 SET display_name = ?, custom_name = ?, status = ?,
-                    suspended_reason = ?, suspended_at = ?, admin_note = ?
+                    suspended_reason = ?, suspended_at = ?, admin_note = ?,
+                    is_admin = ?
                 WHERE user_id = ?
                 """,
                 (
@@ -670,6 +723,7 @@ class AuthStore:
                     new_reason,
                     new_suspended_at,
                     new_note,
+                    new_is_admin,
                     user_id,
                 ),
             )
@@ -695,6 +749,13 @@ class AuthStore:
     def delete_user(self, user_id: str) -> bool:
         """사용자 계정과 연결된 모든 인증 세션을 영구 삭제한다."""
         with self._write() as db:
+            row = db.execute(
+                "SELECT email FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            if is_default_admin_email(row["email"]):
+                raise ValueError("기본 최고 관리자 계정은 삭제할 수 없습니다")
             return (
                 db.execute("DELETE FROM users WHERE user_id = ?", (user_id,)).rowcount
                 == 1

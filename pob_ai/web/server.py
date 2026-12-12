@@ -61,6 +61,7 @@ from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
 from .auth_store import AuthStore, UserRecord
 from .config_i18n import config_translations
 from .config_korean_tooltip_templates import korean_config_tooltip
+from .db_seo import DbSeoService
 from .db_store import DbCategory, DbStore, DbUnavailableError, InvalidDbIdError
 from .feedback_api import feedback_route
 from .feedback import FeedbackStore
@@ -581,7 +582,6 @@ def create_app(
     data_dir = (
         session_store_dir if session_store_dir is not None else DEFAULT_SESSION_DIR
     )
-    token = os.environ.get("POB_ADMIN_TOKEN", "")
     analytics = AnalyticsStore(data_dir)
     inbox = FeedbackStore(data_dir)
     auth_store = AuthStore(data_dir)
@@ -688,6 +688,12 @@ def create_app(
             default_repo_root() if g == "poe1" else default_poe2_repo_root()
         ),
         public_mode=public_mode,
+    )
+    db_seo = DbSeoService(
+        static_db,
+        i18n_bundle=bundle,
+        localization=localization,
+        guides_store=guides._store,
     )
 
     def _requester_user_id(request: Request) -> str | None:
@@ -2868,9 +2874,46 @@ def create_app(
                 )
             )
 
+        async def get_sitemap_shard_ep(request: Request) -> Response:
+            shard_name = request.path_params.get("name", "")
+            result = await asyncio.to_thread(db_seo.render_sitemap_shard, shard_name)
+            if result is None:
+                return _error_response("사이트맵을 찾을 수 없습니다", 404)
+            body, etag = result
+            headers = {
+                "Cache-Control": "public, max-age=3600",
+                "ETag": f'"{etag}"',
+            }
+            if _etag_matches(request, etag):
+                return Response(status_code=304, headers=headers)
+            return Response(
+                body,
+                media_type="application/xml; charset=utf-8",
+                headers=headers,
+            )
+
+        routes.append(
+            Route("/sitemaps/{name}.xml", get_sitemap_shard_ep, methods=["GET"])
+        )
+
         async def spa_index(request: Request) -> Response:
             path = request.path_params.get("path", "")
             if path in {"robots.txt", "sitemap.xml", "og-card.png"}:
+                if path == "sitemap.xml" and (
+                    static_db.has_game("poe1") or static_db.has_game("poe2")
+                ):
+                    body, etag = await asyncio.to_thread(db_seo.render_sitemap_index)
+                    headers = {
+                        "Cache-Control": "public, max-age=3600",
+                        "ETag": f'"{etag}"',
+                    }
+                    if _etag_matches(request, etag):
+                        return Response(status_code=304, headers=headers)
+                    return Response(
+                        body,
+                        media_type="application/xml; charset=utf-8",
+                        headers=headers,
+                    )
                 if (asset := dist / path).is_file():
                     if path == "sitemap.xml":
                         return FileResponse(
@@ -2888,6 +2931,8 @@ def create_app(
             guide_page = path == "guides" or path.startswith("guides/") or guide_detail
             if request.method == "GET" and (not path or share or db_page or guide_page):
                 request.state.pageview = True
+            raw_lang = (request.query_params.get("lang") or "").strip().lower()
+            page_lang = "ko" if raw_lang == "ko" else "en"
             if share:
                 page = await asyncio.to_thread(
                     _share_page, dist / "index.html", sessions, path[2:]
@@ -2900,6 +2945,16 @@ def create_app(
                 )
                 if page is not None:
                     return page
+            if db_page or path == "guides":
+                page = await asyncio.to_thread(
+                    db_seo.render_page, dist / "index.html", "/" + path, page_lang
+                )
+                if page is not None:
+                    return page
+            if not path:
+                return await asyncio.to_thread(
+                    db_seo.render_home_page, dist / "index.html", page_lang
+                )
             return FileResponse(
                 dist / "index.html",
                 headers={"Cache-Control": "no-store"},
@@ -2912,15 +2967,13 @@ def create_app(
         Middleware(_SafeGZipMiddleware, minimum_size=1024, compresslevel=5),
         Middleware(
             AdminApi,
-            directory=data_dir,
             analytics=analytics,
             db_store=static_db,
-            auth_store=auth_store,
+            auth=auth,
             inbox=inbox,
             sessions=sessions,
             jobs=jobs,
             limits=limits,
-            token=token,
             public=public_mode,
         ),
         Middleware(
@@ -2939,8 +2992,7 @@ def create_app(
 
     if public_mode:
         middleware.insert(0, Middleware(PublicCacheHeaders))
-    if public_mode or token.strip():
-        middleware.insert(0, Middleware(UsageMetrics, store=analytics, limits=limits))
+    middleware.insert(0, Middleware(UsageMetrics, store=analytics, limits=limits))
 
     async def public_server_error(_request: Request, _exc: Exception) -> JSONResponse:
         # Starlette emits unexpected errors outside the user middleware stack.

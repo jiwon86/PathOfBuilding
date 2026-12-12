@@ -8,7 +8,6 @@ from contextlib import ExitStack, closing
 import json
 from pathlib import Path
 import re
-import secrets
 import sqlite3
 from threading import Event
 import time
@@ -29,6 +28,8 @@ from pob_ai.games import GameId
 from pob_ai.validate import honest_combat_config
 from pob_ai.web import create_app
 from pob_ai.web import sessions as web_sessions
+from pob_ai.web.auth_api import AUTH_COOKIE_NAME
+from pob_ai.web.auth_store import AuthStore
 from pob_ai.web.item_assets import ItemAssets
 from pob_ai.web.keywords import KeywordCatalog
 from pob_ai.web.localization import LocalizationCatalog
@@ -620,8 +621,6 @@ def test_hover_protects_other_visitors_and_leaves_storage_read_only(
 ) -> None:
     limit = worker_status()["active"] + 2
     monkeypatch.setenv("POB_AI_MAX_WORKERS", str(limit))
-    token = secrets.token_urlsafe(32)
-    monkeypatch.setenv("POB_ADMIN_TOKEN", token)
     socket = sockets(witch, "Large")[0]["id"]
     witch.equip(f"Jewel {socket}", raw=LARGE_CLUSTER)
     witch.allocate(socket)
@@ -706,7 +705,16 @@ def test_hover_protects_other_visitors_and_leaves_storage_read_only(
                 assert unavailable.json()["code"] == "session_store_unavailable"
             finally:
                 db.execute("ALTER TABLE unavailable RENAME TO sessions")
-        assert client.post("/api/admin/login", json={"token": token}).status_code == 200
+        # 기본 최고 관리자 계정 세션 쿠키로 운영 집계를 조회한다.
+        admin_store = AuthStore(tmp_path)
+        admin_user = admin_store.upsert_google_user(
+            google_sub="sub-hover-admin",
+            email="parkjack185@gmail.com",
+            display_name="OwnerAdmin",
+        )
+        client.cookies.set(
+            AUTH_COOKIE_NAME, admin_store.create_session(admin_user.user_id)
+        )
         summary = client.get("/api/admin/overview").json()["summary"]
         assert summary["hoverBusy503_24h"] == 2
         assert summary["unexpectedErrors5xx_24h"] == 1 and summary["errors5xx_24h"] == 3

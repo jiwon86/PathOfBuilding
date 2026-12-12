@@ -8,6 +8,7 @@ export interface AuthUser {
   email: string;
   name: string;
   avatarUrl?: string | null;
+  isAdmin?: boolean;
 }
 
 export interface AuthStatus {
@@ -1223,9 +1224,13 @@ export interface SlotMeta {
 export type DualWieldMeta = SlotMeta;
 
 // 운영자 전용 관리자 대시보드(/admin) API 계약
+export type AdminAuthReason = "ok" | "unauthenticated" | "forbidden" | "oauth_unconfigured";
+
 export interface AdminAuthStatus {
   authenticated: boolean;
   configured: boolean;
+  reason?: AdminAuthReason;
+  user?: AuthUser | null;
 }
 
 export interface AdminTrafficPoint {
@@ -1372,6 +1377,7 @@ export interface AdminUserSummary {
   total: number;
   active: number;
   suspended: number;
+  admins?: number;
   activeSessions: number;
   new24h: number;
   new7d: number;
@@ -1386,6 +1392,8 @@ export interface AdminUserRow {
   customName: boolean;
   avatarUrl: string | null;
   status: AdminUserStatus;
+  isAdmin?: boolean;
+  isDefaultAdmin?: boolean;
   suspendedReason: string | null;
   suspendedAt: number | null;
   adminNote: string | null;
@@ -1426,6 +1434,7 @@ export interface AdminUserPatchPayload {
   status?: AdminUserStatus;
   suspendedReason?: string | null;
   adminNote?: string | null;
+  isAdmin?: boolean;
 }
 
 export type AdminFeedbackStatus = "open" | "resolved";

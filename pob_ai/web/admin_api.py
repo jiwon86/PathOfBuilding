@@ -4,19 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-from contextlib import closing
-from hashlib import sha256
-import hmac
 import os
 from pathlib import Path
 import re
-import secrets
 import sqlite3
 import subprocess
 import sys
-from threading import Lock
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
@@ -27,77 +22,42 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from pob_ai.engine import default_poe2_repo_root
 from .admin_analytics import AnalyticsStore
-from .auth_store import _UNSET, AuthStore
+from .auth_api import GoogleAuthController
+from .auth_store import _UNSET, AuthStore, UserRecord
 from .feedback import FeedbackStore
 from .http_policy import ClientLimits, read_json_body, same_origin
 from .jobs import RecommendJobManager
 from .sessions import WebSessionManager, has_poe2_checkout
-from .sqlite_wal import enable_wal
 
 if TYPE_CHECKING:
     from .db_store import DbStore
 
 
-_COOKIE = "pob_admin_session"
-_COOKIE_PATH = "/api/admin"
-_LIFETIME = 8 * 3600
+_ADMIN_PREFIX = "/api/admin"
 
 
-class _Grants:
-    """Signed, expiring cookies with logout revocation shared by server processes."""
-
-    def __init__(self, directory: Path, token: str):
-        self.path = directory / "admin_sessions.sqlite3"
-        self.key = hmac.digest(token.encode(), b"pob-admin-cookie-v1", "sha256")
-        self.lock = Lock()
-        self.ready = False
-
-    def _connect(self) -> sqlite3.Connection:
-        if not self.ready:
-            with self.lock:
-                if not self.ready:
-                    self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    self.path.touch(mode=0o600, exist_ok=True)
-                    with closing(sqlite3.connect(self.path)) as db:
-                        enable_wal(db)
-                        db.execute(
-                            "CREATE TABLE IF NOT EXISTS grants (id BLOB PRIMARY KEY, expires INTEGER NOT NULL)"
-                        )
-                    self.ready = True
-        return sqlite3.connect(self.path)
-
-    def issue(self) -> str:
-        now = int(time.time())
-        nonce = secrets.token_hex(24)
-        payload = f"{now + _LIFETIME}.{nonce}"
-        with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM grants WHERE expires <= ?", (now,))
-            db.execute(
-                "INSERT INTO grants VALUES (?, ?)",
-                (sha256(nonce.encode()).digest(), now + _LIFETIME),
-            )
-        return f"{payload}.{hmac.new(self.key, payload.encode(), sha256).hexdigest()}"
-
-    def lookup(self, cookie: str) -> bytes | None:
-        if not re.fullmatch(r"[0-9]{1,12}\.[0-9a-f]{48}\.[0-9a-f]{64}", cookie):
-            return None
-        payload, signature = cookie.rsplit(".", 1)
-        expires, nonce = payload.split(".")
-        if int(expires) <= time.time() or not hmac.compare_digest(
-            signature, hmac.new(self.key, payload.encode(), sha256).hexdigest()
-        ):
-            return None
-        grant_id = sha256(nonce.encode()).digest()
-        with closing(self._connect()) as db:
-            present = db.execute(
-                "SELECT 1 FROM grants WHERE id = ? AND expires = ?",
-                (grant_id, int(expires)),
-            ).fetchone()
-        return grant_id if present else None
-
-    def revoke(self, grant_id: bytes) -> None:
-        with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM grants WHERE id = ?", (grant_id,))
+def _auth_status_payload(configured: bool, user: UserRecord | None) -> dict[str, Any]:
+    """현재 세션의 관리자 인증·권한 상태를 응답 페이로드로 조립한다."""
+    if user is None:
+        return {
+            "authenticated": False,
+            "configured": configured,
+            "reason": "unauthenticated" if configured else "oauth_unconfigured",
+            "user": None,
+        }
+    if not user.is_admin:
+        return {
+            "authenticated": False,
+            "configured": configured,
+            "reason": "forbidden",
+            "user": user.public_dict(),
+        }
+    return {
+        "authenticated": True,
+        "configured": configured,
+        "reason": "ok",
+        "user": user.public_dict(),
+    }
 
 
 def _rss_mb() -> float | None:
@@ -150,52 +110,48 @@ class AdminApi:
         self,
         app: ASGIApp,
         *,
-        directory: Path,
         analytics: AnalyticsStore,
         inbox: FeedbackStore,
         sessions: WebSessionManager,
         jobs: RecommendJobManager,
         limits: ClientLimits,
-        token: str,
+        auth: GoogleAuthController,
         public: bool,
         db_store: DbStore | None = None,
-        auth_store: AuthStore | None = None,
     ):
         self.app = app
-        self.token = token.encode() if token.strip() else b""
-        self.grants = _Grants(directory, token)
         self.analytics, self.inbox = analytics, inbox
         self.sessions, self.jobs = sessions, jobs
         self.limits, self.public = limits, public
+        self.auth = auth
+        self.auth_store = auth.store
         self.db_store = db_store
-        self.auth_store = auth_store
         self.started = time.monotonic()
-        self.revision = _poe2_revision() if self.token else None
+        self.revision = _poe2_revision()
         self.router = Router(
             routes=[
-                Route(f"{_COOKIE_PATH}/login", self.login, methods=["POST"]),
-                Route(f"{_COOKIE_PATH}/logout", self.logout, methods=["POST"]),
-                Route(f"{_COOKIE_PATH}/me", self.me, methods=["GET"]),
-                Route(f"{_COOKIE_PATH}/overview", self.overview, methods=["GET"]),
-                Route(f"{_COOKIE_PATH}/feedback", self.list_feedback, methods=["GET"]),
+                Route(f"{_ADMIN_PREFIX}/logout", self.logout, methods=["POST"]),
+                Route(f"{_ADMIN_PREFIX}/me", self.me, methods=["GET"]),
+                Route(f"{_ADMIN_PREFIX}/overview", self.overview, methods=["GET"]),
+                Route(f"{_ADMIN_PREFIX}/feedback", self.list_feedback, methods=["GET"]),
                 Route(
-                    f"{_COOKIE_PATH}/feedback/{{id}}",
+                    f"{_ADMIN_PREFIX}/feedback/{{id}}",
                     self.feedback,
                     methods=["GET", "PATCH"],
                 ),
-                Route(f"{_COOKIE_PATH}/users", self.list_users, methods=["GET"]),
+                Route(f"{_ADMIN_PREFIX}/users", self.list_users, methods=["GET"]),
                 Route(
-                    f"{_COOKIE_PATH}/users/{{user_id}}",
+                    f"{_ADMIN_PREFIX}/users/{{user_id}}",
                     self.user_detail,
                     methods=["GET", "PATCH", "DELETE"],
                 ),
                 Route(
-                    f"{_COOKIE_PATH}/users/{{user_id}}/revoke-sessions",
+                    f"{_ADMIN_PREFIX}/users/{{user_id}}/revoke-sessions",
                     self.revoke_user_sessions,
                     methods=["POST"],
                 ),
                 Route(
-                    f"{_COOKIE_PATH}/users/{{user_id}}/builds/{{sid}}",
+                    f"{_ADMIN_PREFIX}/users/{{user_id}}/builds/{{sid}}",
                     self.delete_user_build,
                     methods=["DELETE"],
                 ),
@@ -205,7 +161,7 @@ class AdminApi:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         path = scope.get("path", "").removeprefix(scope.get("root_path", ""))
         if scope["type"] != "http" or not (
-            path == _COOKIE_PATH or path.startswith(_COOKIE_PATH + "/")
+            path == _ADMIN_PREFIX or path.startswith(_ADMIN_PREFIX + "/")
         ):
             await self.app(scope, receive, send)
             return
@@ -213,11 +169,13 @@ class AdminApi:
 
         async def private(message: Message) -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store"
+                headers["Vary"] = "Cookie"
             await send(message)
 
         try:
-            response = await self.authorize(request, path[len(_COOKIE_PATH) :])
+            response = await self.authorize(request, path[len(_ADMIN_PREFIX) :])
             if response is None:
                 await self.router(scope, receive, private)
                 return
@@ -232,67 +190,48 @@ class AdminApi:
         await response(scope, receive, private)
 
     async def authorize(self, request: Request, path: str) -> Response | None:
-        if not self.token:
-            return JSONResponse({"error": "Not found"}, status_code=404)
         scheme = "https" if self.public else self.limits.scheme(request)
         if request.method not in {"GET", "HEAD"} and not same_origin(request, scheme):
             return JSONResponse(
                 {"error": "요청 출처를 확인할 수 없습니다"}, status_code=403
             )
-        if path == "/login":
+        user = await self.auth.resolve_user(request)
+        request.state.auth_user = user
+        request.state.admin_user = (
+            user if (user is not None and user.is_admin) else None
+        )
+        if path in {"/me", "/logout"}:
             return None
-        cookie = request.cookies.get(_COOKIE, "")
-        grant = await asyncio.to_thread(self.grants.lookup, cookie) if cookie else None
-        request.state.admin_grant = grant
-        if grant is None and path not in {"/me", "/logout"}:
+        if user is None:
             return JSONResponse(
-                {"error": "관리자 로그인이 필요합니다"}, status_code=401
+                {
+                    "error": "관리자 계정으로 로그인이 필요합니다",
+                    "code": "admin_auth_required",
+                },
+                status_code=401,
+            )
+        if not user.is_admin:
+            return JSONResponse(
+                {
+                    "error": "관리자 권한이 없는 계정입니다",
+                    "code": "admin_forbidden",
+                },
+                status_code=403,
             )
         return None
 
-    def cookie_options(self, request: Request) -> dict:
-        return dict(
-            path=_COOKIE_PATH,
-            httponly=True,
-            samesite="strict",
-            secure=self.public or self.limits.scheme(request) == "https",
-        )
-
-    async def login(self, request: Request) -> Response:
-        if limited := self.limits.check(request, "admin_login"):
-            return limited
-        if (
-            request.headers.get("content-type", "").partition(";")[0].strip().lower()
-            != "application/json"
-        ):
-            return JSONResponse(
-                {"error": "application/json 본문이 필요합니다"}, status_code=415
-            )
-        body = await read_json_body(request, limit=8192)
-        token = body.get("token") if isinstance(body, dict) else None
-        if not isinstance(token, str) or not hmac.compare_digest(
-            token.encode("utf-8", "surrogatepass"), self.token
-        ):
-            return JSONResponse(
-                {"error": "관리자 토큰이 올바르지 않습니다"}, status_code=401
-            )
-        cookie = await asyncio.to_thread(self.grants.issue)
-        response = JSONResponse({"authenticated": True, "configured": True})
-        response.set_cookie(
-            _COOKIE, cookie, max_age=_LIFETIME, **self.cookie_options(request)
-        )
-        return response
-
     async def logout(self, request: Request) -> Response:
-        if request.state.admin_grant is not None:
-            await asyncio.to_thread(self.grants.revoke, request.state.admin_grant)
-        response = JSONResponse({"authenticated": False, "configured": True})
-        response.delete_cookie(_COOKIE, **self.cookie_options(request))
+        await self.auth.revoke_request_session(request)
+        response = JSONResponse(_auth_status_payload(self.auth.config.enabled, None))
+        self.auth.clear_session_cookie(response)
         return response
 
     async def me(self, request: Request) -> Response:
         return JSONResponse(
-            {"authenticated": request.state.admin_grant is not None, "configured": True}
+            _auth_status_payload(
+                self.auth.config.enabled,
+                getattr(request.state, "auth_user", None),
+            )
         )
 
     async def overview(self, request: Request) -> Response:
@@ -466,22 +405,34 @@ class AdminApi:
             return JSONResponse(payload)
 
         if request.method == "DELETE":
+            actor: UserRecord | None = getattr(request.state, "admin_user", None)
+            if actor is not None and user_id == actor.user_id:
+                return JSONResponse(
+                    {"error": "현재 로그인한 본인 계정은 삭제할 수 없습니다"},
+                    status_code=400,
+                )
 
             def delete_all() -> int | None:
-                if store_or_err.get_user(user_id) is None:
+                target = store_or_err.get_user(user_id)
+                if target is None:
                     return None
+                if target.get("isDefaultAdmin"):
+                    raise ValueError("기본 최고 관리자 계정은 삭제할 수 없습니다")
                 deleted_builds = self.sessions.delete_all_user_builds(user_id)
                 store_or_err.delete_user(user_id)
                 return deleted_builds
 
-            deleted_builds = await asyncio.to_thread(delete_all)
+            try:
+                deleted_builds = await asyncio.to_thread(delete_all)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
             if deleted_builds is None:
                 return JSONResponse(
                     {"error": "사용자를 찾을 수 없습니다"}, status_code=404
                 )
             return JSONResponse({"deleted": True, "deletedBuilds": deleted_builds})
 
-        # PATCH: 닉네임, 계정 상태(정지/해제), 정지 사유, 관리자 메모 수정
+        # PATCH: 닉네임, 계정 상태(정지/해제), 정지 사유, 관리자 메모, 관리자 권한 수정
         if (
             request.headers.get("content-type", "").partition(";")[0].strip().lower()
             != "application/json"
@@ -490,14 +441,28 @@ class AdminApi:
                 {"error": "application/json 본문이 필요합니다"}, status_code=415
             )
         body = await read_json_body(request, limit=4096)
-        allowed = {"displayName", "status", "suspendedReason", "adminNote"}
+        allowed = {"displayName", "status", "suspendedReason", "adminNote", "isAdmin"}
         if not isinstance(body, dict) or not body or not (set(body) <= allowed):
             return JSONResponse(
                 {
-                    "error": "displayName, status, suspendedReason, adminNote 중 하나 이상의 유효한 필드가 필요합니다"
+                    "error": "displayName, status, suspendedReason, adminNote, isAdmin 중 하나 이상의 유효한 필드가 필요합니다"
                 },
                 status_code=400,
             )
+        actor = getattr(request.state, "admin_user", None)
+        if actor is not None and user_id == actor.user_id:
+            if body.get("isAdmin") is False:
+                return JSONResponse(
+                    {
+                        "error": "현재 로그인한 본인 계정의 관리자 권한은 해제할 수 없습니다"
+                    },
+                    status_code=400,
+                )
+            if body.get("status") == "suspended":
+                return JSONResponse(
+                    {"error": "현재 로그인한 본인 계정은 정지할 수 없습니다"},
+                    status_code=400,
+                )
 
         def apply_patch() -> dict | None:
             updated = store_or_err.admin_update_user(
@@ -506,6 +471,7 @@ class AdminApi:
                 status=body.get("status", _UNSET),
                 suspended_reason=body.get("suspendedReason", _UNSET),
                 admin_note=body.get("adminNote", _UNSET),
+                is_admin=body.get("isAdmin", _UNSET),
             )
             if updated is None:
                 return None

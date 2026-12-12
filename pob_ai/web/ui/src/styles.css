@@ -27,6 +27,7 @@
   --warn: #d49b38;
   --bad: #d95b5b;
   --radius: 3px;
+  --font-sans: "Pretendard Variable", "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Segoe UI", system-ui, -apple-system, sans-serif;
   --font-display: "Cinzel", "Palatino Linotype", "Book Antiqua", Georgia, serif;
 }
 
@@ -42,7 +43,7 @@ body,
   height: 100%;
   background: var(--bg);
   color: var(--text);
-  font-family: "Pretendard", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--font-sans);
   font-size: 13.5px;
   line-height: 1.45;
 }
@@ -880,6 +881,7 @@ textarea {
   flex-wrap: wrap;
 }
 
+/* [UI INVARIANT] 패시브 트리 상단 HUD 직업·전직·레벨 컨트롤 세로 중앙 정렬 (26px 통일, 단일 네이티브 화살표 유지) */
 .tree-char-select {
   width: auto;
   min-width: 112px;
@@ -887,17 +889,28 @@ textarea {
   padding: 0 8px;
   font-size: 12px;
   font-weight: 600;
+  line-height: 24px;
+  vertical-align: middle;
   color: var(--gold-bright);
   background: #131115;
+  cursor: pointer;
 }
 
 .tree-level-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   height: 26px;
   font-size: 12px;
+  line-height: 1;
   color: var(--text-muted);
+}
+
+.tree-level-wrap > span {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  line-height: 1;
 }
 
 .tree-level-input {
@@ -905,6 +918,8 @@ textarea {
   height: 26px;
   padding: 0 6px;
   font-size: 12px;
+  line-height: 24px;
+  font-variant-numeric: tabular-nums;
   text-align: center;
 }
 
@@ -1188,7 +1203,7 @@ textarea {
 }
 
 .poe-attr-ws-tag {
-  font-family: "Pretendard", "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 2px;
@@ -1922,7 +1937,7 @@ table.cmp-table th {
   display: inline-block;
   margin-left: 5px;
   padding: 0 4px;
-  font-family: "Pretendard", "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 9.5px;
   font-weight: 600;
   font-style: normal;
@@ -2698,6 +2713,8 @@ table.cmp-table th {
     inset 0 1px 0 rgba(255, 232, 180, 0.26);
 }
 
+/* [UI INVARIANT] 활성 황금 토글 버튼(.btn.btn-gold-active) 호버 시 .btn:hover 회색 역전 방지 */
+.btn.btn-gold-active,
 .btn-gold-active {
   background: linear-gradient(180deg, #8b632a 0%, #5e4019 100%);
   border-color: #e2be7d;
@@ -2705,6 +2722,23 @@ table.cmp-table th {
   box-shadow:
     0 0 12px rgba(200, 165, 103, 0.28),
     inset 0 1px 0 rgba(255, 238, 198, 0.32);
+}
+
+.btn.btn-gold-active:hover:not(:disabled),
+.btn-gold-active:hover:not(:disabled) {
+  background: linear-gradient(180deg, #a27535 0%, #704d1f 100%);
+  border-color: #f4d89b;
+  color: #ffffff;
+  box-shadow:
+    0 0 14px rgba(214, 178, 106, 0.38),
+    inset 0 1px 0 rgba(255, 244, 214, 0.38);
+}
+
+.btn.btn-gold-active:active:not(:disabled),
+.btn-gold-active:active:not(:disabled) {
+  background: linear-gradient(180deg, #775322 0%, #4f3514 100%);
+  border-color: #d9b574;
+  color: #fff6e0;
 }
 
 .topbar-icon-group {
@@ -6966,7 +7000,7 @@ table.cmp-table th {
   display: inline-block;
   margin-left: 5px;
   padding: 0 4px;
-  font-family: "Pretendard", "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 9.5px;
   font-weight: 600;
   line-height: 1.45;
@@ -10299,13 +10333,16 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 }
 
 .preset-select-chip.is-tree {
-  height: 28px;
-  padding: 2px 6px 2px 8px;
+  height: 26px;
+  padding: 0 6px 0 8px;
 }
 
 .preset-select-label {
+  display: inline-flex;
+  align-items: center;
   font-size: 10.5px;
   font-weight: 700;
+  line-height: 1;
   letter-spacing: 0.02em;
   color: #e4c583;
   white-space: nowrap;
@@ -11918,10 +11955,26 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 .topbar-guide-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   height: 28px;
+  padding: 0 10px;
+  line-height: 1;
   white-space: nowrap;
   flex-shrink: 0;
   gap: 5px;
+}
+
+.topbar-guide-btn > svg,
+.topbar-advisor-btn > svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.topbar-guide-btn > span,
+.topbar-advisor-btn > span {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 /* 홈 헤더 로그인 후 우측 버튼 확장 시 1120px 이하에서도 1줄 유지 */
 @media (max-width: 1120px) {
@@ -12883,22 +12936,34 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   height: 100%;
 }
 
+/* [UI INVARIANT] 글로벌 헤더 주 메뉴(POB · 빌드 가이드 · DB) 폰트 크기·굵기·수직 정렬 통일 */
+.site-primary-nav .site-nav-item,
 .site-nav-item {
   position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   height: 100%;
   padding: 0 12px;
   border: 0;
   background: transparent;
   color: #9e9689;
+  font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 600;
   line-height: 1;
+  letter-spacing: 0;
   text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
   transition: color 140ms ease;
+}
+
+.site-primary-nav .site-nav-item > span,
+.site-nav-item > span {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 
 .site-nav-item:hover {
@@ -12915,11 +12980,13 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   color: #f8e5b8;
 }
 
-/* 글로벌 헤더 DB 탭 전용 황금빛 시머 애니메이션 (비활성 상태에서도 은은히 시선 유도, 활성 밑줄(::after)과 비충돌) */
+/* 글로벌 헤더 DB 탭 전용 황금빛 시머 애니메이션 (폰트 크기·굵기는 주 메뉴와 동일 13px/600 유지) */
+.site-primary-nav .site-nav-item.is-db,
 .site-nav-item.is-db {
   overflow: hidden;
   color: #ebd092;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
   text-shadow: 0 0 10px rgba(235, 208, 146, 0.24);
 }
 

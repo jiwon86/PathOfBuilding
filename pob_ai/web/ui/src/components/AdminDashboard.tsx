@@ -1,7 +1,7 @@
 // POB AGENT 운영자 전용 실시간 관리자 대시보드 (/admin)
 // 방문자 추이(UV/PV) · 동시접속 · 게임/모바일 비율 · 엔진/메모리 상태 · 버그 제보/건의 관리
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -14,10 +14,12 @@ import {
   Eye,
   Loader2,
   Lock,
+  LogIn,
   LogOut,
   MessageSquare,
   RefreshCw,
   Server,
+  ShieldAlert,
   Smartphone,
   Users,
 } from "lucide-react";
@@ -96,10 +98,18 @@ function adminErrorText(err: unknown): string {
   return `서버에 연결할 수 없습니다 (${detail})`;
 }
 
-// 관리자 인증 확인이 404(토큰 미설정)가 아닌 오류로 실패했을 때의 자동 재시도 간격.
+// 관리자 인증 확인이 일시 오류로 실패했을 때의 자동 재시도 간격.
 // 배포 재시작(정지 유예 15초 + 부팅)을 넘길 수 있게 점점 늘리고, 서버의 Retry-After가 더 길면 그 값을 따른다.
 const ADMIN_AUTH_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 10_000];
 const ADMIN_AUTH_RETRY_MAX_MS = 60_000;
+
+const OAUTH_ERROR_TEXT: Record<string, string> = {
+  cancelled: "Google 로그인이 취소되었습니다.",
+  suspended: "정지된 계정에서는 관리자 페이지에 로그인할 수 없습니다.",
+  not_configured: "서버에 Google 로그인 설정이 구성되지 않았습니다.",
+  invalid_state: "로그인 인증 상태가 만료되었습니다. 다시 시도해 주세요.",
+  oauth_failed: "Google 계정 인증에 실패했습니다. 잠시 후 다시 시도해 주세요.",
+};
 
 function adminAuthRetryDelay(err: unknown, attempt: number): number | null {
   const base = ADMIN_AUTH_RETRY_DELAYS_MS[attempt];
@@ -461,8 +471,7 @@ const DbUsageSvgChart: React.FC<{
 
 export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const [auth, setAuth] = useState<AdminAuthStatus | null>(null);
-  const [tokenInput, setTokenInput] = useState("");
-  const [loginBusy, setLoginBusy] = useState(false);
+  const [switchBusy, setSwitchBusy] = useState(false);
   const [loginErr, setLoginErr] = useState<string | null>(null);
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -491,9 +500,23 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   } | null>(null);
   const [authChecking, setAuthChecking] = useState(false);
   const [authCheckSeq, setAuthCheckSeq] = useState(0);
+  // overview 상태를 useEffect 의존성에 넣지 않고 최초 동기화 여부와 최신 요청 순번만 추적해 무한 루프를 막는다.
+  const hasLoadedOverviewRef = useRef(false);
+  const overviewReqSeqRef = useRef(0);
 
-  // 404(POB_ADMIN_TOKEN 미설정)만 잠김으로 본다. 그 외 실패(5xx·429·네트워크 끊김)는 연결 오류로 보여 주고
-  // 백오프로 다시 확인한다. [다시 확인]은 재시도 횟수를 처음부터 다시 센다.
+  // Google OAuth 리다이렉트 복귀 시 ?auth_error=... 안내를 읽어 표시하고 URL 쿼리를 정리한다.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const errCode = url.searchParams.get("auth_error");
+    if (!errCode) return;
+    setLoginErr(OAUTH_ERROR_TEXT[errCode] ?? "Google 계정 로그인 중 오류가 발생했습니다.");
+    url.searchParams.delete("auth_error");
+    const clean = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState(null, "", clean || "/admin");
+  }, []);
+
+  // 일시 연결 오류(5xx·429·네트워크 끊김)만 연결 오류 카드로 보여주고 백오프로 재시도한다.
   useEffect(() => {
     let cancelled = false;
     let retryTimer: number | null = null;
@@ -506,11 +529,6 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
         setAuth(status);
       } catch (err) {
         if (cancelled) return;
-        if (err instanceof ApiError && err.status === 404) {
-          setAuthCheckErr(null);
-          setAuth({ authenticated: false, configured: false });
-          return;
-        }
         const delay = adminAuthRetryDelay(err, attempt);
         setAuthCheckErr({
           message: adminErrorText(err),
@@ -546,12 +564,22 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
     }
   }, []);
 
-  // 로그인 뒤 데이터 요청 실패: 401만 세션 만료로 보고 로그인 화면으로 보낸다.
+  // 로그인 뒤 데이터 요청 실패: 401/admin_forbidden은 권한 상태를 즉시 재확인하고
   // 일시 오류(5xx·429·네트워크)는 배너에 원문을 띄우고 로그인을 유지한다.
   const showDataError = useCallback((err: unknown) => {
     if (err instanceof ApiError && err.status === 401) {
-      setLoginErr("관리자 세션이 만료되었습니다. 다시 로그인해 주세요.");
-      setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      hasLoadedOverviewRef.current = false;
+      setLoginErr("로그인 세션이 만료되었습니다. Google 계정으로 다시 로그인해 주세요.");
+      setAuth((prev) =>
+        prev
+          ? { ...prev, authenticated: false, reason: "unauthenticated", user: null }
+          : { authenticated: false, configured: true, reason: "unauthenticated", user: null },
+      );
+      return;
+    }
+    if (err instanceof ApiError && err.status === 403 && err.code === "admin_forbidden") {
+      hasLoadedOverviewRef.current = false;
+      setAuthCheckSeq((seq) => seq + 1);
       return;
     }
     setDataErr(adminErrorText(err));
@@ -560,6 +588,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const loadDashboard = useCallback(
     async (silent = false) => {
       if (!auth?.authenticated) return;
+      const reqSeq = ++overviewReqSeqRef.current;
       if (!silent) setLoadingData(true);
       setDataErr(null);
       try {
@@ -571,6 +600,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             limit: 60,
           }),
         ]);
+        if (reqSeq !== overviewReqSeqRef.current) return;
+        hasLoadedOverviewRef.current = true;
         setOverview(ov);
         if (ov.userCounts) {
           setUsersSummary(ov.userCounts);
@@ -578,35 +609,35 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
         setFeedbackRows(fb.items);
         setLastRefreshedAt(Date.now());
       } catch (err) {
-        if (err instanceof ApiError && err.status === 404) {
-          // 서버에서 POB_ADMIN_TOKEN이 빠지면 관리자 API 전체가 404가 된다
-          setAuth({ authenticated: false, configured: false });
-          return;
-        }
+        if (reqSeq !== overviewReqSeqRef.current) return;
         showDataError(err);
       } finally {
-        if (!silent) setLoadingData(false);
+        if (!silent && reqSeq === overviewReqSeqRef.current) {
+          setLoadingData(false);
+        }
       }
     },
     [auth?.authenticated, statusFilter, kindFilter, showDataError],
   );
 
   useEffect(() => {
-    if (!auth?.authenticated) return;
+    if (!auth?.authenticated) {
+      hasLoadedOverviewRef.current = false;
+      return;
+    }
     if (activePage === "overview") {
       void loadDashboard(false);
-    } else if (!overview) {
+    } else if (!hasLoadedOverviewRef.current) {
       // /admin/users 직접 진입 시에도 상단 배지용 요약을 1회 가볍게 동기화한다
       void loadDashboard(true);
     }
-  }, [auth?.authenticated, activePage, overview, loadDashboard]);
+  }, [auth?.authenticated, activePage, loadDashboard]);
 
   const handleRefreshNow = useCallback(
     (silent = false) => {
       if (activePage === "users") {
         setDataErr(null);
         setUsersRefreshSeq((seq) => seq + 1);
-        setLastRefreshedAt(Date.now());
       } else {
         void loadDashboard(silent);
       }
@@ -617,41 +648,70 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   useEffect(() => {
     if (!auth?.authenticated || !autoRefresh) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       handleRefreshNow(true);
     }, 30_000);
     return () => window.clearInterval(timer);
   }, [auth?.authenticated, autoRefresh, handleRefreshNow]);
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = tokenInput.trim();
-    if (!trimmed) {
-      setLoginErr("관리자 토큰(POB_ADMIN_TOKEN)을 입력해 주세요.");
-      return;
-    }
-    setLoginBusy(true);
+  const adminNextPath = activePage === "users" ? "/admin/users" : "/admin";
+
+  const handleGoogleLogin = useCallback(() => {
+    setLoginErr(null);
+    window.location.assign(api.googleLoginUrl(adminNextPath));
+  }, [adminNextPath]);
+
+  const handleSwitchGoogleAccount = useCallback(async () => {
+    setSwitchBusy(true);
     setLoginErr(null);
     try {
-      const next = await api.adminLogin(trimmed);
-      setTokenInput("");
-      setAuth(next);
-    } catch (err) {
-      setLoginErr(adminErrorText(err));
+      await api.adminLogout();
+    } catch {
+      // 로그아웃 실패 여부와 무관하게 Google 계정 선택 화면으로 이동한다.
     } finally {
-      setLoginBusy(false);
+      window.location.assign(api.googleLoginUrl(adminNextPath));
     }
-  };
+  }, [adminNextPath]);
 
   const handleLogout = async () => {
+    hasLoadedOverviewRef.current = false;
     try {
-      await api.adminLogout();
+      const next = await api.adminLogout();
+      setAuth(next);
+    } catch {
+      setAuth((prev) =>
+        prev
+          ? { ...prev, authenticated: false, reason: "unauthenticated", user: null }
+          : { authenticated: false, configured: true, reason: "unauthenticated", user: null },
+      );
     } finally {
       setOverview(null);
       setFeedbackRows([]);
       setSelectedFeedback(null);
-      setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      setUsersSummary(null);
     }
   };
+
+  // AdminUsersPanel에 안정된 콜백 참조를 전달해 부모 리렌더 시 무한 재조회가 일어나지 않게 한다.
+  const handleUsersUnauthorized = useCallback(() => {
+    hasLoadedOverviewRef.current = false;
+    setLoginErr("로그인 세션이 만료되었습니다. Google 계정으로 다시 로그인해 주세요.");
+    setAuth((prev) =>
+      prev
+        ? { ...prev, authenticated: false, reason: "unauthenticated", user: null }
+        : { authenticated: false, configured: true, reason: "unauthenticated", user: null },
+    );
+  }, []);
+
+  const handleUsersForbidden = useCallback(() => {
+    hasLoadedOverviewRef.current = false;
+    setAuthCheckSeq((seq) => seq + 1);
+  }, []);
+
+  const handleUsersSummaryChange = useCallback((nextSummary: AdminUserSummary) => {
+    setUsersSummary(nextSummary);
+    setLastRefreshedAt(Date.now());
+  }, []);
 
   const handleOpenFeedback = async (id: string) => {
     setLoadingDetail(true);
@@ -752,49 +812,92 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
     );
   }
 
-  // ── 미인증 / 미구성 로그인 게이트 ──────────────────────────────────────
+  // ── 미인증 / 권한 없음 / 미구성 로그인 게이트 ──────────────────────────────────────
   if (!auth.authenticated) {
+    const isForbidden = auth.reason === "forbidden" && Boolean(auth.user);
     return (
       <div className="admin-shell admin-center">
         <div className="admin-auth-card">
           <AdminAuthBrand />
 
-          {!auth.configured ? (
+          {isForbidden && auth.user ? (
+            <>
+              <div className="admin-locked-box" role="alert">
+                <ShieldAlert size={20} color="#f87171" />
+                <div>
+                  <strong>관리자 권한이 없는 계정입니다</strong>
+                  <p>
+                    현재 로그인한 계정(<code>{auth.user.email}</code>)에는 관리자 권한이 부여되어 있지 않습니다.
+                    관리자 권한이 있는 Google 계정으로 다시 로그인하세요.
+                  </p>
+                </div>
+              </div>
+              <div className="admin-auth-account-box">
+                {auth.user.avatarUrl ? (
+                  <img
+                    src={auth.user.avatarUrl}
+                    alt=""
+                    className="admin-user-avatar"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className="admin-user-avatar-fallback" aria-hidden="true">
+                    {(auth.user.name || auth.user.email || "U").trim().charAt(0).toUpperCase()}
+                  </span>
+                )}
+                <div className="admin-auth-account-meta">
+                  <strong>{auth.user.name}</strong>
+                  <span>{auth.user.email}</span>
+                </div>
+              </div>
+              {loginErr && <div className="admin-err-inline">{loginErr}</div>}
+              <button
+                type="button"
+                className="btn btn-gold"
+                disabled={switchBusy}
+                onClick={() => void handleSwitchGoogleAccount()}
+                style={{ width: "100%", justifyContent: "center", minHeight: 42 }}
+              >
+                {switchBusy ? <Loader2 size={15} className="spin" /> : <LogIn size={15} />}
+                <span>다른 Google 계정으로 로그인</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={switchBusy}
+                onClick={() => void handleLogout()}
+              >
+                <LogOut size={14} />
+                <span>현재 계정 로그아웃</span>
+              </button>
+            </>
+          ) : !auth.configured ? (
             <div className="admin-locked-box">
               <Lock size={20} color="#f87171" />
               <div>
-                <strong>관리자 페이지가 잠겨 있습니다</strong>
+                <strong>Google 로그인이 구성되지 않았습니다</strong>
                 <p>
-                  서버 환경변수 <code>POB_ADMIN_TOKEN</code>이 설정되어 있지 않아 보안 정책상
-                  관리자 API가 비활성화되었습니다.
+                  서버 환경변수 <code>POB_GOOGLE_CLIENT_ID</code>와 <code>POB_GOOGLE_CLIENT_SECRET</code>이
+                  설정되어 있어야 관리자 계정 로그인을 사용할 수 있습니다.
                 </p>
               </div>
             </div>
           ) : (
-            <form className="admin-login-form" onSubmit={handleLogin}>
-              <label className="admin-field-label">
-                <span>운영자 토큰 (POB_ADMIN_TOKEN)</span>
-                <input
-                  type="password"
-                  className="input-field"
-                  value={tokenInput}
-                  autoComplete="current-password"
-                  placeholder="서버 .env에 설정된 운영자 토큰 입력"
-                  disabled={loginBusy}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                />
-              </label>
+            <div className="admin-login-form">
+              <p className="admin-auth-desc">
+                관리자 권한이 부여된 Google 계정으로 로그인해 운영 대시보드와 회원 관리에 접근합니다.
+              </p>
               {loginErr && <div className="admin-err-inline">{loginErr}</div>}
               <button
-                type="submit"
+                type="button"
                 className="btn btn-gold"
-                disabled={loginBusy}
+                onClick={handleGoogleLogin}
                 style={{ width: "100%", justifyContent: "center", minHeight: 42 }}
               >
-                {loginBusy ? <Loader2 size={15} className="spin" /> : <Lock size={15} />}
-                <span>관리자 로그인</span>
+                <LogIn size={15} />
+                <span>Google 계정으로 관리자 로그인</span>
               </button>
-            </form>
+            </div>
           )}
 
           <button type="button" className="btn btn-sm" onClick={onExitAdmin}>
@@ -846,6 +949,11 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
           <PoeBrandEmblem size={18} />
           <strong>{BRAND_NAME}</strong>
           <span className="admin-badge">OPS ADMIN</span>
+          {auth.user?.email && (
+            <span className="admin-account-chip" title={auth.user.email}>
+              {auth.user.email}
+            </span>
+          )}
           {lastRefreshedAt && (
             <span className="admin-updated-at">
               갱신: {new Date(lastRefreshedAt).toLocaleTimeString()}
@@ -924,16 +1032,11 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
         {activePage === "users" ? (
           <AdminUsersPanel
             refreshSeq={usersRefreshSeq}
-            onUnauthorized={() => {
-              setLoginErr("관리자 세션이 만료되었습니다. 다시 로그인해 주세요.");
-              setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
-            }}
-            onUnconfigured={() => setAuth({ authenticated: false, configured: false })}
+            currentAdminUserId={auth.user?.id ?? null}
+            onUnauthorized={handleUsersUnauthorized}
+            onForbidden={handleUsersForbidden}
             onError={showDataError}
-            onSummaryChange={(nextSummary) => {
-              setUsersSummary(nextSummary);
-              setLastRefreshedAt(Date.now());
-            }}
+            onSummaryChange={handleUsersSummaryChange}
           />
         ) : (
           <>

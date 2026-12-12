@@ -216,6 +216,17 @@ class GoogleAuthController:
             return None
         return await asyncio.to_thread(self.store.get_user_by_token, token)
 
+    async def revoke_request_session(self, request: Request) -> bool:
+        """요청 쿠키에 담긴 로그인 세션을 서버 저장소에서 무효화한다."""
+        token = self._request_token(request)
+        if token is None:
+            return False
+        return await asyncio.to_thread(self.store.delete_session, token)
+
+    def clear_session_cookie(self, response: Response) -> None:
+        """브라우저의 로그인 세션 쿠키를 만료시킨다."""
+        response.delete_cookie(AUTH_COOKIE_NAME, path="/api")
+
     async def me_ep(self, request: Request) -> JSONResponse:
         user = await self.resolve_user(request)
         build_count = 0
@@ -408,11 +419,9 @@ class GoogleAuthController:
             return JSONResponse(
                 {"error": "다른 출처에서는 로그아웃할 수 없습니다"}, status_code=403
             )
-        token = self._request_token(request)
-        if token is not None:
-            await asyncio.to_thread(self.store.delete_session, token)
+        await self.revoke_request_session(request)
         resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
-        resp.delete_cookie(AUTH_COOKIE_NAME, path="/api")
+        self.clear_session_cookie(resp)
         return resp
 
     def routes(self) -> list[Route]:

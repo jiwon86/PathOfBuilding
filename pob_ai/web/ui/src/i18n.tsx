@@ -1,7 +1,6 @@
 // 전역 KOR / ENG 다국어 컨텍스트 및 우측 상단 언어 토글 컴포넌트
 
 import React, { createContext, useContext, useEffect, useState } from "react";
-import { BRAND_NAME, BRAND_STAGE } from "./brand";
 import { PoeAstrolabeLangIcon } from "./components/PoeIcons";
 
 export type Lang = "ko" | "en";
@@ -71,7 +70,6 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     document.documentElement.lang = lang;
-    document.title = `${BRAND_NAME} (${BRAND_STAGE}) — Is Your Build Good? (PoE1 & PoE2)`;
   }, [lang]);
 
   const value: I18nContextValue = {

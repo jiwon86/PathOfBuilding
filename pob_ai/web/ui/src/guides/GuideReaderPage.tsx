@@ -3,7 +3,7 @@
 //   우측 도킹형 가이드 패널을 열고 닫으며 마우스 드래그로 너비를 자유롭게 조절할 수 있다.
 // - 스킬·장비·계산 탭은 기존 SkillsTab/ItemsTab/CalcsDiagnoseTab을 readOnly(워커 0)로 그대로 재사용한다.
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -40,8 +40,6 @@ import {
   getClassFallbackKo,
   resolveSkillElementTheme,
 } from "../classEmblems";
-import { CalcsDiagnoseTab } from "../components/ConfigCalcsTab";
-import { ItemsTab } from "../components/ItemsTab";
 import { PassiveTreeCanvas } from "../components/PassiveTreeCanvas";
 import {
   PoeCalcsScaleIcon,
@@ -50,11 +48,11 @@ import {
   PoePassiveTreeIcon,
   PoeSkillGemIcon,
 } from "../components/PoeIcons";
-import { SkillsTab } from "../components/SkillsTab";
+import { lazyWithRecovery } from "../lazyWithRecovery";
 import { ResourceError } from "../db/DbNotice";
 import { useI18n } from "../i18n";
 import { copyTextToClipboard, formatRelativeTime, type WorkspaceTabId } from "../sessionStorage";
-import type { AuthStatus, GemEntry, SkillGroup, SlotEntry } from "../types";
+import type { AuthStatus, GameId, GemEntry, SkillGroup, SlotEntry } from "../types";
 import { guideApi, type GuideDetailResponse } from "./api";
 import { useGuideDrawerWidth } from "./drawerResize";
 import {
@@ -103,6 +101,21 @@ export interface GuideReaderPageProps {
 const NOOP = () => {};
 const GUIDE_CHECKLIST_STORAGE_KEY = "pob_guide_checklist_v1";
 
+// 가이드 열람 초기 화면은 패시브 트리이므로 스킬·장비·계산 탭은 클릭 또는 호버 시 지연 로드한다.
+const loadReaderSkillsTab = () => import("../components/SkillsTab");
+const loadReaderItemsTab = () => import("../components/ItemsTab");
+const loadReaderCalcsTab = () => import("../components/ConfigCalcsTab");
+
+const SkillsTab = lazyWithRecovery(() =>
+  loadReaderSkillsTab().then((mod) => ({ default: mod.SkillsTab })),
+);
+const ItemsTab = lazyWithRecovery(() =>
+  loadReaderItemsTab().then((mod) => ({ default: mod.ItemsTab })),
+);
+const CalcsDiagnoseTab = lazyWithRecovery(() =>
+  loadReaderCalcsTab().then((mod) => ({ default: mod.CalcsDiagnoseTab })),
+);
+
 function loadGuideChecklistState(guideId: string): Record<string, boolean> {
   try {
     const raw = window.localStorage.getItem(`${GUIDE_CHECKLIST_STORAGE_KEY}:${guideId}`);
@@ -137,9 +150,10 @@ export default function GuideReaderPage({
 }: GuideReaderPageProps) {
   const { isKo, t } = useI18n();
   const [detail, setDetail] = useState<GuideDetailResponse | null>(null);
-  const { ensurePack, translateClass, translateGem, translateItemName } = useGuideLanguage(
-    detail?.guide.game ?? "poe2",
-  );
+  // 상세 응답으로 현재 guideId의 게임이 확정되기 전에는 사전·키워드·에셋 요청을 보류한다.
+  const resolvedGame: GameId | null =
+    detail?.guide.guideId === guideId ? detail.guide.game : null;
+  const { translateClass, translateGem, translateItemName } = useGuideLanguage(resolvedGame);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -210,7 +224,6 @@ export default function GuideReaderPage({
         if (controller.signal.aborted) return;
         setDetail(res);
         setLoading(false);
-        void ensurePack(res.guide.game);
 
         const stages = res.guide.document.stages ?? [];
         const queryStage = params.get("stage");
@@ -225,9 +238,9 @@ export default function GuideReaderPage({
         setLoading(false);
       });
     return () => controller.abort();
-  }, [guideId, ensurePack, isKo]);
+  }, [guideId, isKo]);
 
-  const guide = detail?.guide ?? null;
+  const guide = detail?.guide.guideId === guideId ? detail.guide : null;
   const doc = guide?.document ?? null;
   const stages: GuideStage[] = doc?.stages ?? [];
 
@@ -263,7 +276,7 @@ export default function GuideReaderPage({
     () => Boolean(doc?.faq?.some((row) => /\[\[\s*(?:item|gem|socketable)\s*:/i.test(row.a))),
     [doc?.faq],
   );
-  const faqDbIndex = useGuideIndex(guide?.game ?? "poe2", Boolean(guide && faqHasDbRef));
+  const faqDbIndex = useGuideIndex(resolvedGame, Boolean(guide && faqHasDbRef));
 
   // 기존 PoB SkillsTab·ItemsTab·CalcsDiagnoseTab(readOnly)에 넘길 BuildState 어댑터
   const syntheticBuildState = useMemo(
@@ -276,13 +289,13 @@ export default function GuideReaderPage({
 
   // 워커-0 정적 트리 레이아웃 및 어센던시 아트워크 에셋 로드 (캡처 시점 보존 트리 버전 사용)
   const treeResource = useGuideTree(
-    guide?.game ?? "poe2",
+    resolvedGame,
     guide?.guideId,
     activeSnapshot?.treeVersion,
   );
   const heroTreeVersion =
-    activeSnapshot?.treeVersion || (guide?.game === "poe2" ? "1_0" : "3_30");
-  const heroAssets = useGuideAssets(guide?.game ?? "poe2", guide ? heroTreeVersion : undefined);
+    activeSnapshot?.treeVersion || (resolvedGame === "poe2" ? "1_0" : resolvedGame === "poe1" ? "3_30" : undefined);
+  const heroAssets = useGuideAssets(resolvedGame, resolvedGame ? heroTreeVersion : undefined);
 
   // 현재 선택된 단계 스냅샷 기준으로 주력 젬·보조 젬·핵심 고유 장비를 직접 추출한다 (추가 API 호출 0)
   const activeStageVisual = useMemo(() => {
@@ -605,6 +618,8 @@ export default function GuideReaderPage({
             type="button"
             className={`nav-tab ${activeTab === "skills" ? "active" : ""}`}
             onClick={() => setActiveTab("skills")}
+            onMouseEnter={() => void loadReaderSkillsTab()}
+            onFocus={() => void loadReaderSkillsTab()}
           >
             <PoeSkillGemIcon size={15} />
             <span>{t("스킬 · 젬", "Skills")}</span>
@@ -613,6 +628,8 @@ export default function GuideReaderPage({
             type="button"
             className={`nav-tab ${activeTab === "items" ? "active" : ""}`}
             onClick={() => setActiveTab("items")}
+            onMouseEnter={() => void loadReaderItemsTab()}
+            onFocus={() => void loadReaderItemsTab()}
           >
             <PoeGearShieldIcon size={15} />
             <span>{t("장비 · 룬", "Items")}</span>
@@ -630,6 +647,8 @@ export default function GuideReaderPage({
             type="button"
             className={`nav-tab ${activeTab === "calcs" ? "active" : ""}`}
             onClick={() => setActiveTab("calcs")}
+            onMouseEnter={() => void loadReaderCalcsTab()}
+            onFocus={() => void loadReaderCalcsTab()}
           >
             <PoeCalcsScaleIcon size={15} />
             <span>{t("계산 · 진단", "Calcs")}</span>
@@ -1089,69 +1108,78 @@ export default function GuideReaderPage({
               {/* 2~5. 기존 PoB 스킬·장비·전투설정·계산 탭 그대로 재사용 (readOnly · 워커 0) */}
               {activeTab !== "tree" && (
                 <div className="tab-body">
-                  {activeTab === "skills" && (
-                    <SkillsTab
-                      visible
-                      readOnly
-                      state={syntheticBuildState}
-                      catalogue={null}
-                      busy={false}
-                      initialGroupIndex={pendingSkillGroup}
-                      onConsumeInitialGroup={() => setPendingSkillGroup(null)}
-                      onUpdateSkills={NOOP}
-                      onPatchGem={NOOP}
-                    />
-                  )}
+                  <Suspense
+                    fallback={
+                      <div className="gd-loading-box" style={{ margin: 24 }} role="status">
+                        <Loader2 size={20} className="spin" />
+                        <span>{t("탭 화면을 불러오는 중...", "Loading tab...")}</span>
+                      </div>
+                    }
+                  >
+                    {activeTab === "skills" && (
+                      <SkillsTab
+                        visible
+                        readOnly
+                        state={syntheticBuildState}
+                        catalogue={null}
+                        busy={false}
+                        initialGroupIndex={pendingSkillGroup}
+                        onConsumeInitialGroup={() => setPendingSkillGroup(null)}
+                        onUpdateSkills={NOOP}
+                        onPatchGem={NOOP}
+                      />
+                    )}
 
-                  {activeTab === "items" && (
-                    <ItemsTab
-                      visible
-                      readOnly
-                      state={syntheticBuildState}
-                      busy={false}
-                      initialSlot={pendingItemSlot}
-                      onConsumeInitialSlot={() => setPendingItemSlot(null)}
-                      onFocusTreeNode={(nodeId) => {
-                        setActiveTab("tree");
-                        setTreeHighlight({ ids: [nodeId], seq: Date.now() });
-                      }}
-                      onRefreshState={NOOP}
-                      onError={NOOP}
-                    />
-                  )}
+                    {activeTab === "items" && (
+                      <ItemsTab
+                        visible
+                        readOnly
+                        state={syntheticBuildState}
+                        busy={false}
+                        initialSlot={pendingItemSlot}
+                        onConsumeInitialSlot={() => setPendingItemSlot(null)}
+                        onFocusTreeNode={(nodeId) => {
+                          setActiveTab("tree");
+                          setTreeHighlight({ ids: [nodeId], seq: Date.now() });
+                        }}
+                        onRefreshState={NOOP}
+                        onError={NOOP}
+                      />
+                    )}
 
-                  {activeTab === "config" && (
-                    <div className="gd-section-card" style={{ maxWidth: 820, margin: "0 auto" }}>
-                      <h2 className="gd-section-title">
-                        <PoeCombatSwordsIcon size={16} />
-                        <span>{t("스냅샷 전투 설정 (읽기 전용)", "Snapshot Config (Read-Only)")}</span>
-                      </h2>
-                      <p style={{ margin: 0, fontSize: 12.5, color: "#9e9586" }}>
-                        {t(
-                          "가이드 발행 시 계산에 반영된 전투 조건입니다. 직접 조건을 바꿔 보려면 상단의 [내 PoB로 복사]를 눌러 편집 세션을 여세요.",
-                          "Combat conditions active when this stage was captured. Click [Copy to PoB] to modify and recalculate.",
+                    {activeTab === "config" && (
+                      <div className="gd-section-card" style={{ maxWidth: 820, margin: "0 auto" }}>
+                        <h2 className="gd-section-title">
+                          <PoeCombatSwordsIcon size={16} />
+                          <span>{t("스냅샷 전투 설정 (읽기 전용)", "Snapshot Config (Read-Only)")}</span>
+                        </h2>
+                        <p style={{ margin: 0, fontSize: 12.5, color: "#9e9586" }}>
+                          {t(
+                            "가이드 발행 시 계산에 반영된 전투 조건입니다. 직접 조건을 바꿔 보려면 상단의 [내 PoB로 복사]를 눌러 편집 세션을 여세요.",
+                            "Combat conditions active when this stage was captured. Click [Copy to PoB] to modify and recalculate.",
+                          )}
+                        </p>
+                        {activeSnapshot.configSummary.length > 0 ? (
+                          <ul className="gd-checklist">
+                            {activeSnapshot.configSummary.map((line, idx) => (
+                              <li key={idx}>
+                                <Check size={13} className="gd-checklist-icon" />
+                                <span>{line}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <div style={{ color: "#9e9586", fontSize: 13 }}>
+                            {t("기본 전투 설정이 적용된 스냅샷입니다.", "Default combat configuration applied.")}
+                          </div>
                         )}
-                      </p>
-                      {activeSnapshot.configSummary.length > 0 ? (
-                        <ul className="gd-checklist">
-                          {activeSnapshot.configSummary.map((line, idx) => (
-                            <li key={idx}>
-                              <Check size={13} className="gd-checklist-icon" />
-                              <span>{line}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <div style={{ color: "#9e9586", fontSize: 13 }}>
-                          {t("기본 전투 설정이 적용된 스냅샷입니다.", "Default combat configuration applied.")}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                      </div>
+                    )}
 
-                  {activeTab === "calcs" && (
-                    <CalcsDiagnoseTab state={syntheticBuildState} readOnly />
-                  )}
+                    {activeTab === "calcs" && (
+                      <CalcsDiagnoseTab state={syntheticBuildState} readOnly />
+                    )}
+                  </Suspense>
                 </div>
               )}
             </>

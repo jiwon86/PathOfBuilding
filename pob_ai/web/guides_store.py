@@ -690,7 +690,7 @@ def validate_guide_links(
 
 @dataclass(frozen=True)
 class GuideRecord:
-    """가이드 한 편. draft·published 문서는 include_documents=True로 읽을 때만 채워진다."""
+    """가이드 한 편. 목록은 문서를 생략하고 상세 조회는 작성자에게만 초안을 포함한다."""
 
     guide_id: str
     author_user_id: str
@@ -756,7 +756,8 @@ def _record_from_row(row: sqlite3.Row, *, with_documents: bool = False) -> Guide
         }
     draft = published = None
     if with_documents:
-        draft = json.loads(row["draft_json"])
+        if row["draft_json"] is not None:
+            draft = json.loads(row["draft_json"])
         published = (
             json.loads(row["published_json"])
             if row["published_json"] is not None
@@ -937,6 +938,21 @@ class GuidesStore:
         if row is None:
             return None
         return _record_from_row(row, with_documents=include_documents)
+
+    def get_guide_for_reader(
+        self, guide_id: str, *, viewer_user_id: str | None
+    ) -> GuideRecord | None:
+        """한 조회에서 발행본과 작성자 본인의 초안만 가져온다."""
+        with self._read() as db:
+            row = db.execute(
+                f"""SELECT {_LIGHT_COLUMNS}, published_json,
+                           CASE WHEN author_user_id = ? THEN draft_json END AS draft_json
+                    FROM guides WHERE guide_id = ?""",
+                (viewer_user_id, guide_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return _record_from_row(row, with_documents=True)
 
     def list_public(
         self,
