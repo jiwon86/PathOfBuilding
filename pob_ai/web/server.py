@@ -2873,6 +2873,15 @@ def create_app(
                     "/assets", app=StaticFiles(directory=str(assets_dir)), name="assets"
                 )
             )
+        showcase_dir = dist / "showcase"
+        if showcase_dir.is_dir():
+            routes.append(
+                Mount(
+                    "/showcase",
+                    app=StaticFiles(directory=str(showcase_dir)),
+                    name="showcase",
+                )
+            )
 
         async def get_sitemap_shard_ep(request: Request) -> Response:
             shard_name = request.path_params.get("name", "")
@@ -2921,7 +2930,7 @@ def create_app(
                         )
                     return FileResponse(asset)
                 return Response(status_code=404)
-            if path == "api" or path.startswith(("api/", "assets/")):
+            if path == "api" or path.startswith(("api/", "assets/", "showcase/")):
                 return _error_response("경로를 찾을 수 없습니다", 404)
             share = path.startswith("b/") and path.count("/") == 1 and len(path) > 2
             db_page = path == "db" or path.startswith("db/")

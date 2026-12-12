@@ -344,7 +344,11 @@ class PublicCacheHeaders:
                     ):
                         # 트리 매니페스트 스키마 변경이 CDN 24시간 캐시에 묶이지 않도록 5분으로 제한한다.
                         policy = "public, max-age=300, stale-while-revalidate=86400"
-                    elif path == "/og-card.png" or path.startswith("/api/tree-assets/"):
+                    elif (
+                        path == "/og-card.png"
+                        or path.startswith("/showcase/")
+                        or path.startswith("/api/tree-assets/")
+                    ):
                         policy = "public, max-age=86400"
                     elif path.startswith("/api/item-assets/"):
                         policy = "public, max-age=604800"
