@@ -313,6 +313,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                     aria-label={t("닉네임 변경", "Edit nickname")}
                   >
                     <Pencil size={11} />
+                    <span>{t("변경", "Edit")}</span>
                   </button>
                 </div>
               )}

@@ -11727,16 +11727,26 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   animation: treeSyncPulse 1.1s ease-in-out infinite;
 }
 @keyframes db-gleam-sweep {
-  0%, 62% {
+  0%, 64% {
     transform: translateX(-140%) skewX(-22deg);
     opacity: 0;
   }
-  74% {
-    opacity: 0.72;
+  76% {
+    opacity: 0.55;
   }
   92%, 100% {
     transform: translateX(240%) skewX(-22deg);
     opacity: 0;
+  }
+}
+@keyframes db-sparkle-twinkle {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
   }
 }
 .db-entry {
@@ -11747,10 +11757,10 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   justify-content: center;
   gap: 5px;
   padding: 5px 8px;
-  color: #f0d79f;
+  color: #ebd092;
   text-decoration: none;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -11758,57 +11768,42 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   content: "";
   position: absolute;
   inset: 0;
-  width: 48%;
+  width: 44%;
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 232, 166, 0.34) 50%,
+    rgba(255, 232, 166, 0.28) 50%,
     transparent 100%
   );
   pointer-events: none;
-  animation: db-gleam-sweep 4.2s ease-in-out infinite;
+  animation: db-gleam-sweep 3.8s ease-in-out infinite;
 }
 .db-entry .db-entry-icon {
-  color: #f2cf7c;
-  filter: drop-shadow(0 0 5px rgba(235, 191, 96, 0.55));
+  color: #e8c474;
+}
+.db-entry .db-entry-sparkle {
+  color: #f6dc96;
+  margin-left: -2px;
+  filter: drop-shadow(0 0 4px rgba(246, 220, 150, 0.7));
+  animation: db-sparkle-twinkle 2.4s ease-in-out infinite;
 }
 .db-entry:hover {
   color: #fff0c4;
 }
-/* 워크스페이스 상단 탭(.nav-tab)과 높이·패딩·폰트 동일 정렬 + 골드 하이라이트 & 쉬머 */
+/* 워크스페이스 상단 탭(.nav-tab)과 동일한 투명 배경·정렬 유지 (활성 탭처럼 보이지 않게 밑줄·배경 제거) */
 .topbar-nav .db-entry.nav-tab {
   height: 100%;
-  padding: 0 11px;
+  padding: 0 10px;
   gap: 5px;
   font-size: 12.5px;
-  font-weight: 700;
-  color: #f2d594;
-  background: linear-gradient(
-    180deg,
-    rgba(218, 174, 88, 0.14) 0%,
-    rgba(200, 155, 68, 0.06) 100%
-  );
-  border-left: 1px solid rgba(200, 165, 103, 0.18);
-  border-right: 1px solid rgba(200, 165, 103, 0.18);
-  text-shadow: 0 0 10px rgba(226, 183, 94, 0.38);
-}
-.topbar-nav .db-entry.nav-tab::after {
-  content: "";
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: 0;
-  height: 2px;
-  background: linear-gradient(90deg, rgba(200, 165, 103, 0.35), #f2cf7c, rgba(200, 165, 103, 0.35));
-  box-shadow: 0 0 8px rgba(235, 191, 96, 0.58);
+  font-weight: 600;
+  color: #ebd092;
+  background: transparent;
+  border: none;
 }
 .topbar-nav .db-entry.nav-tab:hover {
   color: #fff2cc;
-  background: linear-gradient(
-    180deg,
-    rgba(226, 183, 94, 0.24) 0%,
-    rgba(200, 155, 68, 0.12) 100%
-  );
+  background: rgba(255, 255, 255, 0.04);
 }
 .index-nav-right .db-entry {
   height: 30px;
@@ -11825,8 +11820,11 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   box-shadow: 0 0 14px rgba(226, 183, 94, 0.32), inset 0 1px 0 rgba(255, 236, 184, 0.22);
 }
 @media (prefers-reduced-motion: reduce) {
-  .db-entry::before {
+  .db-entry::before,
+  .db-entry .db-entry-sparkle {
     animation: none;
+  }
+  .db-entry::before {
     display: none;
   }
 }
@@ -12196,21 +12194,24 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 .mybuilds-name-edit-btn {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border: 1px solid transparent;
+  gap: 3px;
+  height: 21px;
+  padding: 0 7px;
+  border: 1px solid rgba(218, 174, 88, 0.48);
   border-radius: 4px;
-  background: transparent;
-  color: var(--text-muted);
+  background: rgba(218, 174, 88, 0.14);
+  color: #f4dca1;
+  font-size: 11px;
+  font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .mybuilds-name-edit-btn:hover {
-  color: var(--gold-bright);
-  border-color: rgba(200, 165, 103, 0.35);
-  background: rgba(200, 165, 103, 0.1);
+  color: #fff2cc;
+  border-color: rgba(242, 207, 124, 0.85);
+  background: rgba(218, 174, 88, 0.26);
 }
 
 .mybuilds-nickname-edit {
