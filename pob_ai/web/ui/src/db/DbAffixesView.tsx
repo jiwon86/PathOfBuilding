@@ -28,37 +28,62 @@ interface Props {
   navigate: (url: string, replace?: boolean) => void;
 }
 
-const SLOT_GROUP_ORDER = [
-  "body",
-  "helmet",
-  "gloves",
-  "boots",
-  "offhand",
-  "amulet",
-  "ring",
-  "belt",
-  "weapon",
-  "jewel",
-  "flask",
-  "charm",
-  "other",
-] as const;
+const ARMOUR_SLOTS = ["body", "helmet", "gloves", "boots"] as const;
+const JEWELLERY_SLOTS = ["amulet", "ring", "belt"] as const;
+const OFFHAND_SLOTS = ["offhand"] as const;
+const CONSUMABLE_SLOTS = ["jewel", "flask", "charm", "other"] as const;
 
-const EQUIPMENT_GROUPS: ReadonlyArray<{
+// PoE 1(13종)·PoE 2(18종) 무기를 역할·손잡이 기준으로 명확히 4분류
+const WEAPON_SUBGROUPS: ReadonlyArray<{
   key: string;
   ko: string;
   en: string;
-  slots: readonly string[];
+  types: readonly string[];
 }> = [
-  { key: "armour", ko: "방어구", en: "Armour", slots: ["body", "helmet", "gloves", "boots"] },
-  { key: "jewellery", ko: "장신구", en: "Jewellery", slots: ["ring", "amulet", "belt"] },
-  { key: "offhand", ko: "보조장비", en: "Off-hand", slots: ["offhand"] },
-  { key: "weapon", ko: "무기", en: "Weapons", slots: ["weapon"] },
   {
-    key: "consumable",
-    ko: "주얼·플라스크·부적",
-    en: "Jewel / Flask / Charm",
-    slots: ["jewel", "flask", "charm", "other"],
+    key: "ranged",
+    ko: "원거리",
+    en: "Ranged",
+    types: ["Bow", "Crossbow"],
+  },
+  {
+    key: "caster",
+    ko: "주문·특수",
+    en: "Caster / Special",
+    types: ["Wand", "Staff", "Sceptre", "Talisman", "Trap Tool"],
+  },
+  {
+    key: "one_hand",
+    ko: "한손 근접",
+    en: "1H Melee",
+    types: [
+      "Dagger",
+      "Claw",
+      "One Hand Sword",
+      "One Handed Sword",
+      "Thrusting One Handed Sword",
+      "One Hand Axe",
+      "One Handed Axe",
+      "One Hand Mace",
+      "One Handed Mace",
+      "Spear",
+      "Flail",
+    ],
+  },
+  {
+    key: "two_hand",
+    ko: "양손 근접",
+    en: "2H Melee",
+    types: [
+      "Quarterstaff",
+      "Warstaff",
+      "Two Hand Sword",
+      "Two Handed Sword",
+      "Two Hand Axe",
+      "Two Handed Axe",
+      "Two Hand Mace",
+      "Two Handed Mace",
+    ],
   },
 ];
 
@@ -340,16 +365,17 @@ export function DbAffixesView({ game, params, navigate }: Props) {
   // 열별 심연 모독 하위 섹션 접힘 상태
   const [collapsedDesecrated, setCollapsedDesecrated] = useState<Record<string, boolean>>({});
 
-  // 장비 선택 팝오버 · 태그 팝오버 · 모바일 보조필터/접두·접미 탭 상태
-  const [typeMenuOpen, setTypeMenuOpen] = useState(false);
-  const [typeQuery, setTypeQuery] = useState("");
-  const [tagMenuOpen, setTagMenuOpen] = useState(false);
+  // 팝오버(무기 / 보조·기타 / 모바일 전체 / 태그) 및 모바일 보조필터·탭 상태
+  const [openMenu, setOpenMenu] = useState<null | "weapons" | "others" | "all" | "tags">(null);
+  const [menuQuery, setMenuQuery] = useState("");
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [mobileSide, setMobileSide] = useState<"Prefix" | "Suffix">("Prefix");
 
-  const typeMenuRef = useRef<HTMLDivElement>(null);
-  const typeSearchRef = useRef<HTMLInputElement>(null);
+  const weaponMenuRef = useRef<HTMLDivElement>(null);
+  const otherMenuRef = useRef<HTMLDivElement>(null);
+  const allMenuRef = useRef<HTMLDivElement>(null);
   const tagMenuRef = useRef<HTMLDivElement>(null);
+  const menuSearchRef = useRef<HTMLInputElement>(null);
   const composing = useRef(false);
 
   useEffect(() => {
@@ -370,21 +396,23 @@ export function DbAffixesView({ game, params, navigate }: Props) {
 
   // 팝오버 바깥 클릭 · Escape 키 닫기
   useEffect(() => {
-    if (!typeMenuOpen && !tagMenuOpen) return;
+    if (!openMenu) return;
     const onMouseDown = (ev: MouseEvent) => {
       const target = ev.target as Node;
-      if (typeMenuOpen && typeMenuRef.current && !typeMenuRef.current.contains(target)) {
-        setTypeMenuOpen(false);
-      }
-      if (tagMenuOpen && tagMenuRef.current && !tagMenuRef.current.contains(target)) {
-        setTagMenuOpen(false);
+      const activeRef =
+        openMenu === "weapons"
+          ? weaponMenuRef
+          : openMenu === "others"
+            ? otherMenuRef
+            : openMenu === "all"
+              ? allMenuRef
+              : tagMenuRef;
+      if (activeRef.current && !activeRef.current.contains(target)) {
+        setOpenMenu(null);
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
-        setTypeMenuOpen(false);
-        setTagMenuOpen(false);
-      }
+      if (ev.key === "Escape") setOpenMenu(null);
     };
     document.addEventListener("mousedown", onMouseDown);
     document.addEventListener("keydown", onKeyDown);
@@ -392,14 +420,14 @@ export function DbAffixesView({ game, params, navigate }: Props) {
       document.removeEventListener("mousedown", onMouseDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [typeMenuOpen, tagMenuOpen]);
+  }, [openMenu]);
 
   useEffect(() => {
-    if (typeMenuOpen) {
-      setTypeQuery("");
-      requestAnimationFrame(() => typeSearchRef.current?.focus());
+    if (openMenu === "weapons" || openMenu === "all") {
+      setMenuQuery("");
+      requestAnimationFrame(() => menuSearchRef.current?.focus());
     }
-  }, [typeMenuOpen]);
+  }, [openMenu]);
 
   const updateParam = useCallback(
     (updates: Record<string, string>) => {
@@ -451,40 +479,154 @@ export function DbAffixesView({ game, params, navigate }: Props) {
     [game, isKo, translateStatLine],
   );
 
-  const groupedItemTypes = useMemo(() => {
-    if (!data) return [];
-    const slotOrderIndex = (slot: string) => {
-      const idx = SLOT_GROUP_ORDER.indexOf(slot as (typeof SLOT_GROUP_ORDER)[number]);
-      return idx === -1 ? 99 : idx;
-    };
-    return EQUIPMENT_GROUPS.map((grp) => {
-      const items = data.itemTypes
-        .filter((it) => grp.slots.includes(it.slotGroup))
+  // 장비 변경 시 호환되는 방어 베이스·모드 풀 선택은 유지하고 무효한 값만 해제
+  const selectItemType = useCallback(
+    (nextType: string) => {
+      const nextMeta = data?.itemTypes.find((it) => it.type === nextType);
+      const nextDef =
+        selectedDef && nextMeta?.defences.includes(selectedDef) ? selectedDef : "";
+      const nextPool =
+        selectedPool &&
+        data?.families.some(
+          (fam) =>
+            fam.pool === selectedPool &&
+            (nextType === "__all__" ||
+              fam.tiers.some((tr) => (tierWeights(fam, tr)[nextType] ?? 0) > 0)),
+        )
+          ? selectedPool
+          : "";
+      updateParam({ itemType: nextType, def: nextDef, pool: nextPool });
+      setOpenMenu(null);
+    },
+    [data, selectedDef, selectedPool, updateParam],
+  );
+
+  // 장비 유형을 방어구·장신구·무기 4분류·보조장비·주얼/플라스크/부적으로 정돈
+  const categorizedItems = useMemo(() => {
+    if (!data) {
+      return {
+        armour: [] as DbAffixItemType[],
+        jewellery: [] as DbAffixItemType[],
+        weaponGroups: [] as Array<{ key: string; ko: string; en: string; items: DbAffixItemType[] }>,
+        otherGroups: [] as Array<{ key: string; ko: string; en: string; items: DbAffixItemType[] }>,
+        allGroups: [] as Array<{ key: string; ko: string; en: string; items: DbAffixItemType[] }>,
+        weaponTypes: new Set<string>(),
+        otherTypes: new Set<string>(),
+      };
+    }
+
+    const bySlotOrder = (slots: readonly string[]) =>
+      data.itemTypes
+        .filter((it) => slots.includes(it.slotGroup))
         .sort((a, b) => {
-          const sa = slotOrderIndex(a.slotGroup);
-          const sb = slotOrderIndex(b.slotGroup);
+          const sa = slots.indexOf(a.slotGroup);
+          const sb = slots.indexOf(b.slotGroup);
           if (sa !== sb) return sa - sb;
           return formatTypeLabel(a.type).localeCompare(formatTypeLabel(b.type), isKo ? "ko" : "en");
         });
-      return { ...grp, items };
-    }).filter((grp) => grp.items.length > 0);
+
+    const armour = bySlotOrder(ARMOUR_SLOTS);
+    const jewellery = bySlotOrder(JEWELLERY_SLOTS);
+    const offhand = bySlotOrder(OFFHAND_SLOTS);
+    const consumable = bySlotOrder(CONSUMABLE_SLOTS);
+
+    // 무기 4분류 + 미분류 무기 자동 수집(누락·중복 방지)
+    const weaponItems = data.itemTypes.filter((it) => it.slotGroup === "weapon");
+    const weaponByType = new Map(weaponItems.map((it) => [it.type, it]));
+    const assignedWeapons = new Set<string>();
+    const weaponGroups: Array<{ key: string; ko: string; en: string; items: DbAffixItemType[] }> =
+      [];
+
+    for (const grp of WEAPON_SUBGROUPS) {
+      const items: DbAffixItemType[] = [];
+      for (const tName of grp.types) {
+        const found = weaponByType.get(tName);
+        if (found && !assignedWeapons.has(found.type)) {
+          assignedWeapons.add(found.type);
+          items.push(found);
+        }
+      }
+      if (items.length > 0) {
+        weaponGroups.push({ key: grp.key, ko: grp.ko, en: grp.en, items });
+      }
+    }
+
+    const extraWeapons = weaponItems
+      .filter((it) => !assignedWeapons.has(it.type))
+      .sort((a, b) =>
+        formatTypeLabel(a.type).localeCompare(formatTypeLabel(b.type), isKo ? "ko" : "en"),
+      );
+    if (extraWeapons.length > 0) {
+      weaponGroups.push({
+        key: "other_weapon",
+        ko: "기타 무기",
+        en: "Other Weapons",
+        items: extraWeapons,
+      });
+    }
+
+    const otherGroups: Array<{ key: string; ko: string; en: string; items: DbAffixItemType[] }> =
+      [];
+    if (offhand.length > 0) {
+      otherGroups.push({ key: "offhand", ko: "보조장비", en: "Off-hand", items: offhand });
+    }
+    if (consumable.length > 0) {
+      otherGroups.push({
+        key: "consumable",
+        ko: "주얼·플라스크·부적",
+        en: "Jewel / Flask / Charm",
+        items: consumable,
+      });
+    }
+
+    const allGroups: Array<{ key: string; ko: string; en: string; items: DbAffixItemType[] }> = [];
+    if (armour.length > 0) allGroups.push({ key: "armour", ko: "방어구", en: "Armour", items: armour });
+    if (jewellery.length > 0) {
+      allGroups.push({ key: "jewellery", ko: "장신구", en: "Jewellery", items: jewellery });
+    }
+    allGroups.push(...otherGroups, ...weaponGroups);
+
+    return {
+      armour,
+      jewellery,
+      weaponGroups,
+      otherGroups,
+      allGroups,
+      weaponTypes: new Set(weaponItems.map((it) => it.type)),
+      otherTypes: new Set([...offhand, ...consumable].map((it) => it.type)),
+    };
   }, [data, formatTypeLabel, isKo]);
 
-  // 장비 선택 팝오버 내 빠른 검색 필터링
-  const filteredItemGroups = useMemo(() => {
-    const tok = typeQuery.trim().toLowerCase();
-    if (!tok) return groupedItemTypes;
-    return groupedItemTypes
-      .map((grp) => ({
-        ...grp,
-        items: grp.items.filter(
-          (it) =>
-            it.type.toLowerCase().includes(tok) ||
-            (ITEM_TYPE_KO[it.type] ?? "").toLowerCase().includes(tok),
-        ),
-      }))
-      .filter((grp) => grp.items.length > 0);
-  }, [groupedItemTypes, typeQuery]);
+  // 팝오버 내 빠른 검색 필터링(무기 / 모바일 전체)
+  const filterGroupsByQuery = useCallback(
+    (
+      groups: Array<{ key: string; ko: string; en: string; items: DbAffixItemType[] }>,
+      queryStr: string,
+    ) => {
+      const tok = queryStr.trim().toLowerCase();
+      if (!tok) return groups;
+      return groups
+        .map((grp) => ({
+          ...grp,
+          items: grp.items.filter(
+            (it) =>
+              it.type.toLowerCase().includes(tok) ||
+              (ITEM_TYPE_KO[it.type] ?? "").toLowerCase().includes(tok),
+          ),
+        }))
+        .filter((grp) => grp.items.length > 0);
+    },
+    [],
+  );
+
+  const filteredWeaponGroups = useMemo(
+    () => filterGroupsByQuery(categorizedItems.weaponGroups, menuQuery),
+    [categorizedItems.weaponGroups, filterGroupsByQuery, menuQuery],
+  );
+  const filteredAllGroups = useMemo(
+    () => filterGroupsByQuery(categorizedItems.allGroups, menuQuery),
+    [categorizedItems.allGroups, filterGroupsByQuery, menuQuery],
+  );
 
   const availablePools = useMemo(() => {
     if (!data) return [];
@@ -1157,6 +1299,8 @@ export function DbAffixesView({ game, params, navigate }: Props) {
   const selectedTagObj = selectedTag
     ? FEATURED_TAGS.find((ft) => ft.key === selectedTag)
     : undefined;
+  const isWeaponSelected = categorizedItems.weaponTypes.has(selectedType);
+  const isOtherSelected = categorizedItems.otherTypes.has(selectedType);
 
   return (
     <section
@@ -1166,25 +1310,223 @@ export function DbAffixesView({ game, params, navigate }: Props) {
       <div className="db-affixes-container">
         {/* 상단 2줄 슬림 컨트롤 바 */}
         <div className="db-affixes-top">
-          {/* 1줄차: 장비 선택 팝오버 · 방어 베이스 · 검색 · 펼치기 */}
-          <div className="db-affixes-row1">
-            <div className="db-affix-popover-anchor" ref={typeMenuRef}>
+          {/* 데스크톱 1줄차: 방어구·장신구 1클릭 퀵 슬롯 + 무기 4분류/보조·기타 드롭다운 + 요약 */}
+          <div className="db-affix-slot-bar" role="region" aria-label={t("장비 유형 선택", "Select equipment type")}>
+            <div className="db-affix-slot-strip">
+              {categorizedItems.armour.map((it) => (
+                <button
+                  key={it.type}
+                  type="button"
+                  className={`db-affix-slot-btn ${selectedType === it.type ? "is-active" : ""}`}
+                  aria-pressed={selectedType === it.type}
+                  onClick={() => selectItemType(it.type)}
+                >
+                  {formatTypeLabel(it.type)}
+                </button>
+              ))}
+
+              {categorizedItems.armour.length > 0 && categorizedItems.jewellery.length > 0 && (
+                <span className="db-affix-slot-sep" aria-hidden="true" />
+              )}
+
+              {categorizedItems.jewellery.map((it) => (
+                <button
+                  key={it.type}
+                  type="button"
+                  className={`db-affix-slot-btn ${selectedType === it.type ? "is-active" : ""}`}
+                  aria-pressed={selectedType === it.type}
+                  onClick={() => selectItemType(it.type)}
+                >
+                  {formatTypeLabel(it.type)}
+                </button>
+              ))}
+
+              <span className="db-affix-slot-sep" aria-hidden="true" />
+
+              {/* 무기 4분류 드롭다운 */}
+              {categorizedItems.weaponGroups.length > 0 && (
+                <div className="db-affix-popover-anchor" ref={weaponMenuRef}>
+                  <button
+                    type="button"
+                    className={`db-affix-slot-btn is-drop ${
+                      isWeaponSelected ? "is-active" : ""
+                    } ${openMenu === "weapons" ? "is-open" : ""}`}
+                    aria-expanded={openMenu === "weapons"}
+                    aria-haspopup="dialog"
+                    onClick={() =>
+                      setOpenMenu((prev) => (prev === "weapons" ? null : "weapons"))
+                    }
+                  >
+                    <span>
+                      {isWeaponSelected ? formatTypeLabel(selectedType) : t("무기", "Weapons")}
+                    </span>
+                    <ChevronDown size={13} aria-hidden="true" />
+                  </button>
+
+                  {openMenu === "weapons" && (
+                    <div
+                      className="db-affix-popover is-weapons"
+                      role="dialog"
+                      aria-label={t("무기 유형 선택", "Select weapon type")}
+                    >
+                      <div className="db-affix-popover-search">
+                        <Search size={13} aria-hidden="true" />
+                        <input
+                          ref={menuSearchRef}
+                          type="search"
+                          value={menuQuery}
+                          placeholder={t("무기 검색 (예: 활, 석궁, 마법봉, 육척봉)", "Filter weapons...")}
+                          onChange={(e) => setMenuQuery(e.target.value)}
+                        />
+                        {menuQuery && (
+                          <button
+                            type="button"
+                            className="db-affix-clear-btn"
+                            aria-label={t("지우기", "Clear")}
+                            onClick={() => setMenuQuery("")}
+                          >
+                            <X size={13} />
+                          </button>
+                        )}
+                      </div>
+                      <div className="db-affix-popover-body">
+                        {filteredWeaponGroups.map((grp) => (
+                          <div key={grp.key} className="db-affix-pop-group">
+                            <span className="db-affix-pop-label">{isKo ? grp.ko : grp.en}</span>
+                            <div className="db-affix-chip-row">
+                              {grp.items.map((it) => (
+                                <button
+                                  key={it.type}
+                                  type="button"
+                                  className={`db-affix-chip ${
+                                    selectedType === it.type ? "is-active" : ""
+                                  }`}
+                                  onClick={() => selectItemType(it.type)}
+                                >
+                                  {formatTypeLabel(it.type)}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                        {filteredWeaponGroups.length === 0 && (
+                          <div className="db-affix-pop-empty">
+                            {t("일치하는 무기가 없습니다.", "No matching weapons.")}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 보조장비 · 주얼 · 플라스크 · 부적 드롭다운 */}
+              {categorizedItems.otherGroups.length > 0 && (
+                <div className="db-affix-popover-anchor" ref={otherMenuRef}>
+                  <button
+                    type="button"
+                    className={`db-affix-slot-btn is-drop ${
+                      isOtherSelected ? "is-active" : ""
+                    } ${openMenu === "others" ? "is-open" : ""}`}
+                    aria-expanded={openMenu === "others"}
+                    aria-haspopup="dialog"
+                    onClick={() =>
+                      setOpenMenu((prev) => (prev === "others" ? null : "others"))
+                    }
+                  >
+                    <span>
+                      {isOtherSelected
+                        ? formatTypeLabel(selectedType)
+                        : t("보조·주얼·기타", "Off-hand & More")}
+                    </span>
+                    <ChevronDown size={13} aria-hidden="true" />
+                  </button>
+
+                  {openMenu === "others" && (
+                    <div
+                      className="db-affix-popover is-others"
+                      role="dialog"
+                      aria-label={t("보조장비 및 기타 선택", "Select off-hand or other")}
+                    >
+                      <div className="db-affix-popover-body">
+                        {categorizedItems.otherGroups.map((grp) => (
+                          <div key={grp.key} className="db-affix-pop-group">
+                            <span className="db-affix-pop-label">{isKo ? grp.ko : grp.en}</span>
+                            <div className="db-affix-chip-row">
+                              {grp.items.map((it) => (
+                                <button
+                                  key={it.type}
+                                  type="button"
+                                  className={`db-affix-chip ${
+                                    selectedType === it.type ? "is-active" : ""
+                                  }`}
+                                  onClick={() => selectItemType(it.type)}
+                                >
+                                  {formatTypeLabel(it.type)}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <span className="db-affix-slot-sep" aria-hidden="true" />
+
               <button
                 type="button"
-                className={`db-affix-picker-btn ${typeMenuOpen ? "is-open" : ""}`}
-                aria-expanded={typeMenuOpen}
+                className={`db-affix-slot-btn is-all ${
+                  selectedType === "__all__" ? "is-active" : ""
+                }`}
+                aria-pressed={selectedType === "__all__"}
+                onClick={() => selectItemType("__all__")}
+              >
+                {t("전체", "All")}
+              </button>
+            </div>
+
+            <div className="db-affix-slot-right">
+              <span className="db-affixes-summary">
+                {t(
+                  `${visibleFamilies.length.toLocaleString()}그룹 · ${visibleTierCount.toLocaleString()}티어`,
+                  `${visibleFamilies.length.toLocaleString()} groups · ${visibleTierCount.toLocaleString()} tiers`,
+                )}
+              </span>
+              <button
+                type="button"
+                className="db-affix-tool-btn is-compact"
+                onClick={toggleExpandAll}
+                disabled={visibleFamilies.length === 0}
+                title={allExpanded ? t("모두 접기", "Collapse all") : t("전체 펼치기", "Expand all")}
+              >
+                {allExpanded ? <ChevronsDownUp size={12} /> : <ChevronsUpDown size={12} />}
+                <span>
+                  {allExpanded ? t("모두 접기", "Collapse") : t("전체 펼치기", "Expand")}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* 2줄차(모바일에서는 1줄차): 모바일 통합 선택기 · 방어 베이스 · 검색 · 보조 필터 */}
+          <div className="db-affixes-row1">
+            {/* 좁은 화면/모바일 전용 통합 분류 선택기 */}
+            <div className="db-affix-popover-anchor db-affix-mobile-picker" ref={allMenuRef}>
+              <button
+                type="button"
+                className={`db-affix-picker-btn ${openMenu === "all" ? "is-open" : ""}`}
+                aria-expanded={openMenu === "all"}
                 aria-haspopup="dialog"
-                onClick={() => {
-                  setTypeMenuOpen((v) => !v);
-                  setTagMenuOpen(false);
-                }}
+                onClick={() => setOpenMenu((prev) => (prev === "all" ? null : "all"))}
               >
                 <Wrench size={14} aria-hidden="true" />
                 <span className="db-affix-picker-label">{formatTypeLabel(selectedType)}</span>
                 <ChevronDown size={14} aria-hidden="true" />
               </button>
 
-              {typeMenuOpen && (
+              {openMenu === "all" && (
                 <div
                   className="db-affix-popover is-types"
                   role="dialog"
@@ -1193,18 +1535,18 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                   <div className="db-affix-popover-search">
                     <Search size={13} aria-hidden="true" />
                     <input
-                      ref={typeSearchRef}
+                      ref={menuSearchRef}
                       type="search"
-                      value={typeQuery}
-                      placeholder={t("장비 검색 (예: 갑옷, 활, 반지)", "Filter item type...")}
-                      onChange={(e) => setTypeQuery(e.target.value)}
+                      value={menuQuery}
+                      placeholder={t("장비 검색 (예: 갑옷, 활, 석궁, 반지)", "Filter item type...")}
+                      onChange={(e) => setMenuQuery(e.target.value)}
                     />
-                    {typeQuery && (
+                    {menuQuery && (
                       <button
                         type="button"
                         className="db-affix-clear-btn"
                         aria-label={t("지우기", "Clear")}
-                        onClick={() => setTypeQuery("")}
+                        onClick={() => setMenuQuery("")}
                       >
                         <X size={13} />
                       </button>
@@ -1212,10 +1554,10 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                   </div>
 
                   <div className="db-affix-popover-body">
-                    {(!typeQuery.trim() ||
+                    {(!menuQuery.trim() ||
                       t("전체 장비", "all types")
                         .toLowerCase()
-                        .includes(typeQuery.trim().toLowerCase())) && (
+                        .includes(menuQuery.trim().toLowerCase())) && (
                       <div className="db-affix-pop-group">
                         <span className="db-affix-pop-label">{t("보기", "Scope")}</span>
                         <div className="db-affix-chip-row">
@@ -1224,10 +1566,7 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                             className={`db-affix-chip ${
                               selectedType === "__all__" ? "is-active" : ""
                             }`}
-                            onClick={() => {
-                              updateParam({ itemType: "__all__", def: "", pool: "" });
-                              setTypeMenuOpen(false);
-                            }}
+                            onClick={() => selectItemType("__all__")}
                           >
                             {t("전체 장비", "All Types")}
                           </button>
@@ -1235,7 +1574,7 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                       </div>
                     )}
 
-                    {filteredItemGroups.map((grp) => (
+                    {filteredAllGroups.map((grp) => (
                       <div key={grp.key} className="db-affix-pop-group">
                         <span className="db-affix-pop-label">{isKo ? grp.ko : grp.en}</span>
                         <div className="db-affix-chip-row">
@@ -1246,10 +1585,7 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                               className={`db-affix-chip ${
                                 selectedType === it.type ? "is-active" : ""
                               }`}
-                              onClick={() => {
-                                updateParam({ itemType: it.type, def: "", pool: "" });
-                                setTypeMenuOpen(false);
-                              }}
+                              onClick={() => selectItemType(it.type)}
                             >
                               {formatTypeLabel(it.type)}
                             </button>
@@ -1258,7 +1594,7 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                       </div>
                     ))}
 
-                    {filteredItemGroups.length === 0 && (
+                    {filteredAllGroups.length === 0 && (
                       <div className="db-affix-pop-empty">
                         {t("일치하는 장비 유형이 없습니다.", "No matching equipment type.")}
                       </div>
@@ -1342,23 +1678,8 @@ export function DbAffixesView({ game, params, navigate }: Props) {
               )}
             </button>
 
-            <button
-              type="button"
-              className="db-affix-tool-btn db-affix-expand-btn"
-              onClick={toggleExpandAll}
-              disabled={visibleFamilies.length === 0}
-              title={allExpanded ? t("모두 접기", "Collapse all") : t("전체 펼치기", "Expand all")}
-            >
-              {allExpanded ? <ChevronsDownUp size={13} /> : <ChevronsUpDown size={13} />}
-              <span>
-                {allExpanded ? t("모두 접기", "Collapse") : t("전체 펼치기", "Expand")}
-              </span>
-            </button>
-          </div>
-
-          {/* 2줄차: 풀 · ilvl · 접두/접미 · 1.0 변경만 · 태그 팝오버 · 요약 */}
-          <div className={`db-affixes-row2 ${mobileFiltersOpen ? "is-mobile-open" : ""}`}>
-            <div className="db-affixes-row2-left">
+            {/* 보조 필터 그룹: 데스크톱에서는 검색 옆에 인라인, 모바일에서는 필터 토글 시 노출 */}
+            <div className={`db-affixes-filters-inline ${mobileFiltersOpen ? "is-mobile-open" : ""}`}>
               {availablePools.length > 1 && (
                 <label className="db-affix-control">
                   <span>{t("풀", "Pool")}</span>
@@ -1397,9 +1718,9 @@ export function DbAffixesView({ game, params, navigate }: Props) {
               >
                 {(
                   [
-                    ["", t("접두+접미", "Both")],
-                    ["Prefix", t("접두어", "Prefix")],
-                    ["Suffix", t("접미어", "Suffix")],
+                    ["", t("전체", "Both")],
+                    ["Prefix", t("접두", "Prefix")],
+                    ["Suffix", t("접미", "Suffix")],
                   ] as const
                 ).map(([val, label]) => (
                   <button
@@ -1435,23 +1756,20 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                   <button
                     type="button"
                     className={`db-affix-tool-btn ${
-                      tagMenuOpen || selectedTag ? "is-active" : ""
+                      openMenu === "tags" || selectedTag ? "is-active" : ""
                     }`}
-                    aria-expanded={tagMenuOpen}
+                    aria-expanded={openMenu === "tags"}
                     aria-haspopup="dialog"
-                    onClick={() => {
-                      setTagMenuOpen((v) => !v);
-                      setTypeMenuOpen(false);
-                    }}
+                    onClick={() => setOpenMenu((prev) => (prev === "tags" ? null : "tags"))}
                   >
                     <Tag size={12} />
                     <span>{t("태그", "Tags")}</span>
                     <ChevronDown size={12} />
                   </button>
 
-                  {tagMenuOpen && (
+                  {openMenu === "tags" && (
                     <div
-                      className="db-affix-popover is-tags"
+                      className="db-affix-popover is-tags is-align-right"
                       role="dialog"
                       aria-label={t("모드 태그 필터", "Mod tag filter")}
                     >
@@ -1461,7 +1779,7 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                           className={`db-affix-tag-chip ${!selectedTag ? "is-active" : ""}`}
                           onClick={() => {
                             updateParam({ tag: "" });
-                            setTagMenuOpen(false);
+                            setOpenMenu(null);
                           }}
                         >
                           {t("전체 태그", "All tags")}
@@ -1475,7 +1793,7 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                             }`}
                             onClick={() => {
                               updateParam({ tag: selectedTag === ft.key ? "" : ft.key });
-                              setTagMenuOpen(false);
+                              setOpenMenu(null);
                             }}
                           >
                             {isKo ? ft.ko : ft.en}
@@ -1504,13 +1822,6 @@ export function DbAffixesView({ game, params, navigate }: Props) {
                   <RotateCcw size={12} />
                   <span>{t("초기화", "Reset")}</span>
                 </button>
-              )}
-            </div>
-
-            <div className="db-affixes-summary">
-              {t(
-                `${visibleFamilies.length.toLocaleString()}그룹 · ${visibleTierCount.toLocaleString()}티어`,
-                `${visibleFamilies.length.toLocaleString()} groups · ${visibleTierCount.toLocaleString()} tiers`,
               )}
             </div>
           </div>
