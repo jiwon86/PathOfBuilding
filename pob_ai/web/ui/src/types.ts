@@ -1347,6 +1347,7 @@ export interface AdminOverview {
   daily: AdminTrafficPoint[];
   features: AdminFeatureUsage[];
   dbUsage?: AdminDbUsage;
+  userCounts?: AdminUserSummary;
   feedbackCounts: {
     total: number;
     open: number;
@@ -1354,6 +1355,68 @@ export interface AdminOverview {
     bugsOpen: number;
     suggestionsOpen: number;
   };
+}
+
+export type AdminUserStatus = "active" | "suspended";
+
+export interface AdminUserSummary {
+  total: number;
+  active: number;
+  suspended: number;
+  activeSessions: number;
+  new24h: number;
+  new7d: number;
+  activeLogin24h: number;
+  accountBuilds?: number;
+}
+
+export interface AdminUserRow {
+  userId: string;
+  email: string;
+  displayName: string;
+  customName: boolean;
+  avatarUrl: string | null;
+  status: AdminUserStatus;
+  suspendedReason: string | null;
+  suspendedAt: number | null;
+  adminNote: string | null;
+  createdAt: number;
+  lastLoginAt: number;
+  activeSessions: number;
+  lastSeenAt: number | null;
+  buildCount: number;
+}
+
+export interface AdminUserSessionInfo {
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+}
+
+export interface AdminUserDetail extends AdminUserRow {
+  sessions: AdminUserSessionInfo[];
+}
+
+export interface AdminUsersListResponse {
+  summary: AdminUserSummary;
+  items: AdminUserRow[];
+  total: number;
+  limit: number;
+  offset: number;
+  buildLimit: number;
+}
+
+export interface AdminUserDetailResponse {
+  user: AdminUserDetail;
+  builds: AccountBuildEntry[];
+  buildLimit: number;
+}
+
+export interface AdminUserPatchPayload {
+  displayName?: string;
+  status?: AdminUserStatus;
+  suspendedReason?: string | null;
+  adminNote?: string | null;
 }
 
 export type AdminFeedbackStatus = "open" | "resolved";

@@ -32,12 +32,22 @@ import type {
   AdminFeedbackStatus,
   AdminOverview,
   AdminTrafficPoint,
+  AdminUserSummary,
 } from "../types";
+import { AdminUsersPanel } from "./AdminUsersPanel";
 import { PoeBrandEmblem } from "./PoeIcons";
 import "../admin.css";
 
 interface Props {
   onExitAdmin: () => void;
+}
+
+type AdminPage = "overview" | "users";
+
+function readAdminPageFromLocation(): AdminPage {
+  if (typeof window === "undefined") return "overview";
+  const p = window.location.pathname;
+  return p === "/admin/users" || p.startsWith("/admin/users/") ? "users" : "overview";
 }
 
 const FEATURE_LABELS: Record<string, string> = {
@@ -465,6 +475,9 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
   const [chartMode, setChartMode] = useState<"hourly" | "daily">("hourly");
   const [dbChartMode, setDbChartMode] = useState<"hourly" | "daily">("hourly");
+  const [activePage, setActivePage] = useState<AdminPage>(() => readAdminPageFromLocation());
+  const [usersSummary, setUsersSummary] = useState<AdminUserSummary | null>(null);
+  const [usersRefreshSeq, setUsersRefreshSeq] = useState(0);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loadingData, setLoadingData] = useState(false);
   const [dataErr, setDataErr] = useState<string | null>(null);
@@ -517,6 +530,21 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
     };
   }, [authCheckSeq]);
 
+  useEffect(() => {
+    const onPop = () => setActivePage(readAdminPageFromLocation());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  const navigateAdminPage = useCallback((next: AdminPage) => {
+    setActivePage(next);
+    setDataErr(null);
+    const targetPath = next === "users" ? "/admin/users" : "/admin";
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, "", targetPath);
+    }
+  }, []);
+
   // 로그인 뒤 데이터 요청 실패: 401만 세션 만료로 보고 로그인 화면으로 보낸다.
   // 일시 오류(5xx·429·네트워크)는 배너에 원문을 띄우고 로그인을 유지한다.
   const showDataError = useCallback((err: unknown) => {
@@ -543,6 +571,9 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
           }),
         ]);
         setOverview(ov);
+        if (ov.userCounts) {
+          setUsersSummary(ov.userCounts);
+        }
         setFeedbackRows(fb.items);
         setLastRefreshedAt(Date.now());
       } catch (err) {
@@ -560,18 +591,35 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   );
 
   useEffect(() => {
-    if (auth?.authenticated) {
+    if (!auth?.authenticated) return;
+    if (activePage === "overview") {
       void loadDashboard(false);
+    } else if (!overview) {
+      // /admin/users 직접 진입 시에도 상단 배지용 요약을 1회 가볍게 동기화한다
+      void loadDashboard(true);
     }
-  }, [auth?.authenticated, loadDashboard]);
+  }, [auth?.authenticated, activePage, overview, loadDashboard]);
+
+  const handleRefreshNow = useCallback(
+    (silent = false) => {
+      if (activePage === "users") {
+        setDataErr(null);
+        setUsersRefreshSeq((seq) => seq + 1);
+        setLastRefreshedAt(Date.now());
+      } else {
+        void loadDashboard(silent);
+      }
+    },
+    [activePage, loadDashboard],
+  );
 
   useEffect(() => {
     if (!auth?.authenticated || !autoRefresh) return;
     const timer = window.setInterval(() => {
-      void loadDashboard(true);
+      handleRefreshNow(true);
     }, 30_000);
     return () => window.clearInterval(timer);
-  }, [auth?.authenticated, autoRefresh, loadDashboard]);
+  }, [auth?.authenticated, autoRefresh, handleRefreshNow]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -816,7 +864,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             type="button"
             className="btn btn-sm"
             disabled={loadingData}
-            onClick={() => void loadDashboard(false)}
+            onClick={() => handleRefreshNow(false)}
           >
             <RefreshCw size={13} className={loadingData ? "spin" : undefined} />
             <span>새로고침</span>
@@ -832,6 +880,38 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
         </div>
       </header>
 
+      <nav className="admin-subnav" aria-label="관리자 메뉴">
+        <div className="admin-subnav-inner">
+          <button
+            type="button"
+            className={`admin-nav-tab ${activePage === "overview" ? "active" : ""}`}
+            onClick={() => navigateAdminPage("overview")}
+          >
+            <Activity size={14} />
+            <span>운영 현황</span>
+            {fc && fc.open > 0 && <span className="admin-nav-pill is-warn">{fmtNum(fc.open)}</span>}
+          </button>
+          <button
+            type="button"
+            className={`admin-nav-tab ${activePage === "users" ? "active" : ""}`}
+            onClick={() => navigateAdminPage("users")}
+          >
+            <Users size={14} />
+            <span>유저 관리</span>
+            {(usersSummary ?? overview?.userCounts) && (
+              <span className="admin-nav-pill">
+                {fmtNum((usersSummary ?? overview?.userCounts)?.total)}명
+              </span>
+            )}
+            {((usersSummary ?? overview?.userCounts)?.suspended ?? 0) > 0 && (
+              <span className="admin-nav-pill is-err">
+                정지 {fmtNum((usersSummary ?? overview?.userCounts)?.suspended)}
+              </span>
+            )}
+          </button>
+        </div>
+      </nav>
+
       <main className="admin-main">
         {dataErr && (
           <div className="admin-err-banner">
@@ -840,7 +920,23 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
           </div>
         )}
 
-        {/* 1. 핵심 실시간 KPI 6카드 */}
+        {activePage === "users" ? (
+          <AdminUsersPanel
+            refreshSeq={usersRefreshSeq}
+            onUnauthorized={() => {
+              setLoginErr("관리자 세션이 만료되었습니다. 다시 로그인해 주세요.");
+              setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+            }}
+            onUnconfigured={() => setAuth({ authenticated: false, configured: false })}
+            onError={showDataError}
+            onSummaryChange={(nextSummary) => {
+              setUsersSummary(nextSummary);
+              setLastRefreshedAt(Date.now());
+            }}
+          />
+        ) : (
+          <>
+            {/* 1. 핵심 실시간 KPI 6카드 */}
         <section className="admin-kpi-grid">
           <div className="admin-kpi-card is-accent">
             <div className="admin-kpi-head">
@@ -1424,6 +1520,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             </div>
           </div>
         </section>
+          </>
+        )}
       </main>
     </div>
   );

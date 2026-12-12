@@ -27,6 +27,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from pob_ai.engine import default_poe2_repo_root
 from .admin_analytics import AnalyticsStore
+from .auth_store import _UNSET, AuthStore
 from .feedback import FeedbackStore
 from .http_policy import ClientLimits, read_json_body, same_origin
 from .jobs import RecommendJobManager
@@ -158,6 +159,7 @@ class AdminApi:
         token: str,
         public: bool,
         db_store: DbStore | None = None,
+        auth_store: AuthStore | None = None,
     ):
         self.app = app
         self.token = token.encode() if token.strip() else b""
@@ -166,6 +168,7 @@ class AdminApi:
         self.sessions, self.jobs = sessions, jobs
         self.limits, self.public = limits, public
         self.db_store = db_store
+        self.auth_store = auth_store
         self.started = time.monotonic()
         self.revision = _poe2_revision() if self.token else None
         self.router = Router(
@@ -179,6 +182,22 @@ class AdminApi:
                     f"{_COOKIE_PATH}/feedback/{{id}}",
                     self.feedback,
                     methods=["GET", "PATCH"],
+                ),
+                Route(f"{_COOKIE_PATH}/users", self.list_users, methods=["GET"]),
+                Route(
+                    f"{_COOKIE_PATH}/users/{{user_id}}",
+                    self.user_detail,
+                    methods=["GET", "PATCH", "DELETE"],
+                ),
+                Route(
+                    f"{_COOKIE_PATH}/users/{{user_id}}/revoke-sessions",
+                    self.revoke_user_sessions,
+                    methods=["POST"],
+                ),
+                Route(
+                    f"{_COOKIE_PATH}/users/{{user_id}}/builds/{{sid}}",
+                    self.delete_user_build,
+                    methods=["DELETE"],
                 ),
             ]
         )
@@ -292,11 +311,17 @@ class AdminApi:
                 "games": {"poe1": True, "poe2": has_poe2_checkout()},
                 "poe2Revision": self.revision,
             }
-            return {
+            result = {
                 "realtime": realtime,
                 **metrics,
                 "feedbackCounts": self.inbox.counts(),
             }
+            if self.auth_store is not None:
+                result["userCounts"] = {
+                    **self.auth_store.summary(),
+                    "accountBuilds": self.sessions.total_account_builds(),
+                }
+            return result
 
         return JSONResponse(await asyncio.to_thread(read))
 
@@ -353,3 +378,192 @@ class AdminApi:
                 "hasShareCode": "shareCode" in context,
             }
         )
+
+    def _require_auth_store(self) -> AuthStore | JSONResponse:
+        if self.auth_store is None:
+            return JSONResponse(
+                {"error": "사용자 계정 저장소를 사용할 수 없습니다"},
+                status_code=503,
+            )
+        return self.auth_store
+
+    def _build_user_detail_payload(
+        self, auth_store: AuthStore, user_id: str
+    ) -> dict | None:
+        user = auth_store.get_user(user_id)
+        if user is None:
+            return None
+        builds = self.sessions.list_user_builds(user_id)
+        return {
+            "user": {**user, "buildCount": len(builds)},
+            "builds": builds,
+            "buildLimit": self.sessions.user_build_limit(),
+        }
+
+    async def list_users(self, request: Request) -> Response:
+        store_or_err = self._require_auth_store()
+        if isinstance(store_or_err, JSONResponse):
+            return store_or_err
+        query = request.query_params
+        try:
+            raw_limit = int(query.get("limit", "50"))
+            raw_offset = int(query.get("offset", "0"))
+        except ValueError:
+            return JSONResponse(
+                {"error": "사용자 목록 limit 또는 offset이 올바르지 않습니다"},
+                status_code=400,
+            )
+        limit = max(1, min(200, raw_limit))
+        offset = max(0, raw_offset)
+        q = query.get("q", "")
+        status = query.get("status", "all")
+        sort = query.get("sort", "last_login")
+
+        def read() -> dict:
+            summary = store_or_err.summary()
+            summary["accountBuilds"] = self.sessions.total_account_builds()
+            items, total = store_or_err.list_users(
+                query=q,
+                status=status,
+                sort=sort,
+                limit=limit,
+                offset=offset,
+            )
+            counts = self.sessions.count_user_builds_map(
+                [item["userId"] for item in items]
+            )
+            enriched = [
+                {**item, "buildCount": counts.get(item["userId"], 0)} for item in items
+            ]
+            return {
+                "summary": summary,
+                "items": enriched,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "buildLimit": self.sessions.user_build_limit(),
+            }
+
+        try:
+            return JSONResponse(await asyncio.to_thread(read))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def user_detail(self, request: Request) -> Response:
+        store_or_err = self._require_auth_store()
+        if isinstance(store_or_err, JSONResponse):
+            return store_or_err
+        user_id = request.path_params["user_id"]
+
+        if request.method == "GET":
+            payload = await asyncio.to_thread(
+                self._build_user_detail_payload, store_or_err, user_id
+            )
+            if payload is None:
+                return JSONResponse(
+                    {"error": "사용자를 찾을 수 없습니다"}, status_code=404
+                )
+            return JSONResponse(payload)
+
+        if request.method == "DELETE":
+
+            def delete_all() -> int | None:
+                if store_or_err.get_user(user_id) is None:
+                    return None
+                deleted_builds = self.sessions.delete_all_user_builds(user_id)
+                store_or_err.delete_user(user_id)
+                return deleted_builds
+
+            deleted_builds = await asyncio.to_thread(delete_all)
+            if deleted_builds is None:
+                return JSONResponse(
+                    {"error": "사용자를 찾을 수 없습니다"}, status_code=404
+                )
+            return JSONResponse({"deleted": True, "deletedBuilds": deleted_builds})
+
+        # PATCH: 닉네임, 계정 상태(정지/해제), 정지 사유, 관리자 메모 수정
+        if (
+            request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            != "application/json"
+        ):
+            return JSONResponse(
+                {"error": "application/json 본문이 필요합니다"}, status_code=415
+            )
+        body = await read_json_body(request, limit=4096)
+        allowed = {"displayName", "status", "suspendedReason", "adminNote"}
+        if not isinstance(body, dict) or not body or not (set(body) <= allowed):
+            return JSONResponse(
+                {
+                    "error": "displayName, status, suspendedReason, adminNote 중 하나 이상의 유효한 필드가 필요합니다"
+                },
+                status_code=400,
+            )
+
+        def apply_patch() -> dict | None:
+            updated = store_or_err.admin_update_user(
+                user_id,
+                display_name=body.get("displayName", _UNSET),
+                status=body.get("status", _UNSET),
+                suspended_reason=body.get("suspendedReason", _UNSET),
+                admin_note=body.get("adminNote", _UNSET),
+            )
+            if updated is None:
+                return None
+            builds = self.sessions.list_user_builds(user_id)
+            return {
+                "user": {**updated, "buildCount": len(builds)},
+                "builds": builds,
+                "buildLimit": self.sessions.user_build_limit(),
+            }
+
+        try:
+            payload = await asyncio.to_thread(apply_patch)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if payload is None:
+            return JSONResponse({"error": "사용자를 찾을 수 없습니다"}, status_code=404)
+        return JSONResponse(payload)
+
+    async def revoke_user_sessions(self, request: Request) -> Response:
+        store_or_err = self._require_auth_store()
+        if isinstance(store_or_err, JSONResponse):
+            return store_or_err
+        user_id = request.path_params["user_id"]
+
+        def revoke() -> dict | None:
+            exists, revoked = store_or_err.revoke_user_sessions(user_id)
+            if not exists:
+                return None
+            user = store_or_err.get_user(user_id)
+            if user is None:
+                return None
+            build_count, _ = self.sessions.user_build_stats(user_id)
+            return {"revoked": revoked, "user": {**user, "buildCount": build_count}}
+
+        payload = await asyncio.to_thread(revoke)
+        if payload is None:
+            return JSONResponse({"error": "사용자를 찾을 수 없습니다"}, status_code=404)
+        return JSONResponse(payload)
+
+    async def delete_user_build(self, request: Request) -> Response:
+        store_or_err = self._require_auth_store()
+        if isinstance(store_or_err, JSONResponse):
+            return store_or_err
+        user_id = request.path_params["user_id"]
+        sid = request.path_params["sid"]
+
+        def remove() -> str:
+            if store_or_err.get_user(user_id) is None:
+                return "no_user"
+            if not self.sessions.delete_user_build(user_id, sid):
+                return "no_build"
+            return "ok"
+
+        outcome = await asyncio.to_thread(remove)
+        if outcome == "no_user":
+            return JSONResponse({"error": "사용자를 찾을 수 없습니다"}, status_code=404)
+        if outcome == "no_build":
+            return JSONResponse(
+                {"error": "해당 사용자의 빌드를 찾을 수 없습니다"}, status_code=404
+            )
+        return JSONResponse({"deleted": True, "sessionId": sid})

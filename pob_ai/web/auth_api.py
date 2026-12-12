@@ -338,6 +338,14 @@ class GoogleAuthController:
             display_name=identity.name,
             avatar_url=identity.avatar_url,
         )
+        if user.status != "active":
+            resp = RedirectResponse(
+                _redirect_with_error(saved_state.next_path, "suspended"),
+                status_code=302,
+            )
+            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
         session_token = await asyncio.to_thread(self.store.create_session, user.user_id)
 
         if self._on_login_claim is not None:

@@ -378,7 +378,9 @@ const MainApp: React.FC = () => {
               ? t("로그인 요청이 만료되었습니다. 다시 시도해 주세요.", "Sign-in session expired. Please try again.")
               : authErr === "not_configured"
                 ? t("Google 로그인이 아직 서버에 설정되지 않았습니다.", "Google sign-in is not configured on this server yet.")
-                : t("Google 로그인 중 오류가 발생했습니다. 다시 시도해 주세요.", "Google sign-in failed. Please try again.");
+                : authErr === "suspended"
+                  ? t("정지된 계정입니다. 관리자에게 문의해 주세요.", "This account has been suspended. Please contact an administrator.")
+                  : t("Google 로그인 중 오류가 발생했습니다. 다시 시도해 주세요.", "Google sign-in failed. Please try again.");
         setBannerError(msg);
       }
     } catch {

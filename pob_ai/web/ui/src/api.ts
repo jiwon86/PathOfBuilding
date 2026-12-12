@@ -6,6 +6,11 @@ import type {
   AdminFeedbackRow,
   AdminFeedbackStatus,
   AdminOverview,
+  AdminUserDetail,
+  AdminUserDetailResponse,
+  AdminUserPatchPayload,
+  AdminUsersListResponse,
+  AdminUserStatus,
   AuthStatus,
   AuthUser,
   BuildState,
@@ -933,6 +938,70 @@ export const api = {
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status }),
+      },
+    ),
+
+  adminUsersList: (params?: {
+    q?: string;
+    status?: "all" | AdminUserStatus;
+    sort?: "last_login" | "created" | "name";
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.q?.trim()) qs.set("q", params.q.trim());
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.sort) qs.set("sort", params.sort);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.offset) qs.set("offset", String(params.offset));
+    const q = qs.toString();
+    return requestJson<AdminUsersListResponse>(
+      `/api/admin/users${q ? `?${q}` : ""}`,
+      { credentials: "same-origin", cache: "no-store" },
+    );
+  },
+
+  adminUserDetail: (userId: string) =>
+    requestJson<AdminUserDetailResponse>(
+      `/api/admin/users/${encodeURIComponent(userId)}`,
+      { credentials: "same-origin", cache: "no-store" },
+    ),
+
+  adminUserUpdate: (userId: string, payload: AdminUserPatchPayload) =>
+    requestJson<AdminUserDetailResponse>(
+      `/api/admin/users/${encodeURIComponent(userId)}`,
+      {
+        method: "PATCH",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  adminUserRevokeSessions: (userId: string) =>
+    requestJson<{ revoked: number; user: AdminUserDetail }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/revoke-sessions`,
+      {
+        method: "POST",
+        credentials: "same-origin",
+      },
+    ),
+
+  adminUserDeleteBuild: (userId: string, sid: string) =>
+    requestJson<{ deleted: boolean; sessionId: string }>(
+      `/api/admin/users/${encodeURIComponent(userId)}/builds/${encodeURIComponent(sid)}`,
+      {
+        method: "DELETE",
+        credentials: "same-origin",
+      },
+    ),
+
+  adminUserDelete: (userId: string) =>
+    requestJson<{ deleted: boolean; deletedBuilds: number }>(
+      `/api/admin/users/${encodeURIComponent(userId)}`,
+      {
+        method: "DELETE",
+        credentials: "same-origin",
       },
     ),
 };

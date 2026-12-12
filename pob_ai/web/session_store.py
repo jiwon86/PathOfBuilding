@@ -421,6 +421,38 @@ class SessionStore:
                 (user_id,),
             ).fetchone()[0]
 
+    def count_by_users(self, user_ids: list[str]) -> dict[str, int]:
+        """여러 사용자 ID별 저장 빌드 수를 단일 쿼리로 집계한다."""
+        cleaned = [uid for uid in dict.fromkeys(user_ids) if uid]
+        if not cleaned:
+            return {}
+        placeholders = ",".join("?" for _ in cleaned)
+        with self._read() as db:
+            rows = db.execute(
+                f"SELECT owner_user_id, COUNT(*) AS cnt FROM sessions "
+                f"WHERE owner_user_id IN ({placeholders}) GROUP BY owner_user_id",
+                cleaned,
+            ).fetchall()
+        return {row["owner_user_id"]: int(row["cnt"]) for row in rows}
+
+    def count_all_account_builds(self) -> int:
+        """계정에 귀속된 전체 빌드 수를 반환한다."""
+        with self._read() as db:
+            return int(
+                db.execute(
+                    "SELECT COUNT(*) FROM sessions WHERE owner_user_id IS NOT NULL"
+                ).fetchone()[0]
+            )
+
+    def list_session_ids_by_user(self, user_id: str) -> list[str]:
+        """특정 사용자에게 귀속된 모든 빌드 세션 ID를 반환한다."""
+        with self._read() as db:
+            rows = db.execute(
+                "SELECT session_id FROM sessions WHERE owner_user_id = ?",
+                (user_id,),
+            ).fetchall()
+        return [row["session_id"] for row in rows]
+
     def claim_by_owner_hash(self, owner_hash: str, user_id: str) -> list[str]:
         """로그인 직후 현재 브라우저에서 만든 익명 게스트 빌드를 잔여 한도 내에서 계정으로 편입한다."""
         if not owner_hash or not user_id:

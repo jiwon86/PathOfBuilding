@@ -1201,6 +1201,14 @@ class WebSessionManager:
             return self._store.ownership(session_id)
         return False, None, None
 
+    def user_build_limit(self) -> int:
+        """계정당 저장 가능한 빌드 수 상한을 반환한다."""
+        return (
+            self._store.user_limit
+            if self._store is not None
+            else DEFAULT_USER_BUILD_LIMIT
+        )
+
     def user_build_stats(self, user_id: str) -> tuple[int, int]:
         """특정 계정이 보유한 빌드 수와 허용 상한을 반환한다."""
         if self._store is not None:
@@ -1212,6 +1220,59 @@ class WebSessionManager:
                 if not s.closed and s.owner_user_id == user_id
             )
         return count, DEFAULT_USER_BUILD_LIMIT
+
+    def count_user_builds_map(self, user_ids: list[str]) -> dict[str, int]:
+        """여러 계정의 보유 빌드 수를 {user_id: count} 맵으로 반환한다."""
+        if self._store is not None:
+            return self._store.count_by_users(user_ids)
+        target = set(user_ids)
+        counts: dict[str, int] = {}
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for s in sessions:
+            with s.lock:
+                if not s.closed and s.owner_user_id in target:
+                    uid = s.owner_user_id
+                    if uid is not None:
+                        counts[uid] = counts.get(uid, 0) + 1
+        return counts
+
+    def total_account_builds(self) -> int:
+        """모든 로그인 계정에 귀속된 전체 빌드 수를 반환한다."""
+        if self._store is not None:
+            return self._store.count_all_account_builds()
+        with self._lock:
+            sessions = list(self._sessions.values())
+        total = 0
+        for s in sessions:
+            with s.lock:
+                if not s.closed and s.owner_user_id is not None:
+                    total += 1
+        return total
+
+    def delete_user_build(self, user_id: str, session_id: str) -> bool:
+        """지정한 사용자가 소유한 빌드 세션을 상수 시간 검증 후 안전하게 삭제한다."""
+        exists, _, owner_uid = self.get_ownership(session_id)
+        if not exists or not owner_uid or not hmac.compare_digest(owner_uid, user_id):
+            return False
+        return self.close_session(session_id)
+
+    def delete_all_user_builds(self, user_id: str) -> int:
+        """특정 사용자가 소유한 모든 빌드 세션을 메모리와 저장소에서 일괄 삭제한다."""
+        sids: set[str] = set()
+        if self._store is not None:
+            sids.update(self._store.list_session_ids_by_user(user_id))
+        with self._lock:
+            mem_sessions = list(self._sessions.values())
+        for s in mem_sessions:
+            with s.lock:
+                if not s.closed and s.owner_user_id == user_id:
+                    sids.add(s.session_id)
+        deleted = 0
+        for sid in sorted(sids):
+            if self.close_session(sid):
+                deleted += 1
+        return deleted
 
     def list_user_builds(self, user_id: str) -> list[dict[str, Any]]:
         """특정 계정에 귀속된 빌드 메타데이터 목록을 최근 수정순으로 반환한다."""

@@ -22,11 +22,57 @@ OAUTH_STATE_LIFETIME_SECONDS = 600
 _MAX_SESSIONS_PER_USER = 10
 _LAST_SEEN_REFRESH_SECONDS = 300
 MAX_NICKNAME_LENGTH = 30
+MAX_SUSPEND_REASON_LENGTH = 300
+MAX_ADMIN_NOTE_LENGTH = 500
+_VALID_USER_STATUSES = ("active", "suspended")
+_UNSET: Any = object()
 
 
 def hash_secret(raw: str) -> str:
     """민감 토큰·state를 저장 전 SHA-256 16진 해시로 변환한다."""
     return sha256(raw.encode("ascii")).hexdigest()
+
+
+def _normalize_nickname(raw_name: Any) -> str:
+    """닉네임 문자열을 정규화하고 길이·제어문자 규칙을 검증한다."""
+    if not isinstance(raw_name, str):
+        raise ValueError("닉네임은 문자열이어야 합니다")
+    cleaned = " ".join(raw_name.split()).strip()
+    if not cleaned:
+        raise ValueError("닉네임을 입력해 주세요")
+    if len(cleaned) > MAX_NICKNAME_LENGTH:
+        raise ValueError(
+            f"닉네임은 최대 {MAX_NICKNAME_LENGTH}자까지 입력할 수 있습니다"
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("닉네임에 제어 문자를 사용할 수 없습니다")
+    return cleaned
+
+
+def _normalize_admin_text(
+    raw: Any,
+    *,
+    field_label: str,
+    max_len: int,
+    allow_newlines: bool = False,
+) -> str | None:
+    """정지 사유·관리자 메모 등 선택적 관리 문자열을 검증·정규화한다."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_label}은(는) 문자열 또는 null이어야 합니다")
+    cleaned = raw.strip() if allow_newlines else " ".join(raw.split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        raise ValueError(f"{field_label}은(는) 최대 {max_len}자까지 입력할 수 있습니다")
+    for ch in cleaned:
+        code = ord(ch)
+        if allow_newlines and ch in ("\n", "\r", "\t"):
+            continue
+        if code < 32 or code == 127:
+            raise ValueError(f"{field_label}에 제어 문자를 사용할 수 없습니다")
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -38,6 +84,11 @@ class UserRecord:
     avatar_url: str | None
     created_at: float
     last_login_at: float
+    custom_name: bool = False
+    status: str = "active"
+    suspended_reason: str | None = None
+    suspended_at: float | None = None
+    admin_note: str | None = None
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +97,25 @@ class UserRecord:
             "name": self.display_name,
             "avatarUrl": self.avatar_url,
         }
+
+
+def _user_record_from_row(row: sqlite3.Row) -> UserRecord:
+    return UserRecord(
+        user_id=row["user_id"],
+        google_sub=row["google_sub"],
+        email=row["email"],
+        display_name=row["display_name"],
+        avatar_url=row["avatar_url"],
+        created_at=float(row["created_at"]),
+        last_login_at=float(row["last_login_at"]),
+        custom_name=bool(row["custom_name"]),
+        status=row["status"] or "active",
+        suspended_reason=row["suspended_reason"],
+        suspended_at=(
+            float(row["suspended_at"]) if row["suspended_at"] is not None else None
+        ),
+        admin_note=row["admin_note"],
+    )
 
 
 @dataclass(frozen=True)
@@ -78,16 +148,25 @@ class AuthStore:
                     display_name TEXT NOT NULL,
                     custom_name INTEGER NOT NULL DEFAULT 0,
                     avatar_url TEXT,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    suspended_reason TEXT,
+                    suspended_at REAL,
+                    admin_note TEXT,
                     created_at REAL NOT NULL,
                     last_login_at REAL NOT NULL
                 )
                 """
             )
             user_cols = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
-            if "custom_name" not in user_cols:
-                db.execute(
-                    "ALTER TABLE users ADD COLUMN custom_name INTEGER NOT NULL DEFAULT 0"
-                )
+            for col_name, col_def in (
+                ("custom_name", "INTEGER NOT NULL DEFAULT 0"),
+                ("status", "TEXT NOT NULL DEFAULT 'active'"),
+                ("suspended_reason", "TEXT"),
+                ("suspended_at", "REAL"),
+                ("admin_note", "TEXT"),
+            ):
+                if col_name not in user_cols:
+                    db.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
             db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -217,11 +296,13 @@ class AuthStore:
             ).fetchone()
             if existing is None:
                 user_id = secrets.token_urlsafe(16)
-                db.execute(
+                row = db.execute(
                     """
                     INSERT INTO users
                         (user_id, google_sub, email, display_name, avatar_url, created_at, last_login_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
+                    RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
+                              status, suspended_reason, suspended_at, admin_note, created_at, last_login_at
                     """,
                     (
                         user_id,
@@ -232,71 +313,40 @@ class AuthStore:
                         ts,
                         ts,
                     ),
-                )
-                return UserRecord(
-                    user_id=user_id,
-                    google_sub=google_sub,
-                    email=clean_email,
-                    display_name=clean_name,
-                    avatar_url=clean_avatar,
-                    created_at=ts,
-                    last_login_at=ts,
-                )
+                ).fetchone()
+                return _user_record_from_row(row)
             kept_name = (
                 existing["display_name"] if existing["custom_name"] else clean_name
             )
-            db.execute(
+            updated = db.execute(
                 """
                 UPDATE users
                 SET email = ?, display_name = ?, avatar_url = ?, last_login_at = ?
                 WHERE user_id = ?
+                RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
+                          status, suspended_reason, suspended_at, admin_note, created_at, last_login_at
                 """,
                 (clean_email, kept_name, clean_avatar, ts, existing["user_id"]),
-            )
-            return UserRecord(
-                user_id=existing["user_id"],
-                google_sub=google_sub,
-                email=clean_email,
-                display_name=kept_name,
-                avatar_url=clean_avatar,
-                created_at=existing["created_at"],
-                last_login_at=ts,
-            )
+            ).fetchone()
+            return _user_record_from_row(updated)
 
     def update_display_name(self, user_id: str, raw_name: str) -> UserRecord | None:
         """사용자 닉네임을 검증·저장하고 이후 Google 재로그인 시 덮어쓰지 않도록 고정한다."""
-        if not isinstance(raw_name, str):
-            raise ValueError("닉네임은 문자열이어야 합니다")
-        cleaned = " ".join(raw_name.split()).strip()
-        if not cleaned:
-            raise ValueError("닉네임을 입력해 주세요")
-        if len(cleaned) > MAX_NICKNAME_LENGTH:
-            raise ValueError(
-                f"닉네임은 최대 {MAX_NICKNAME_LENGTH}자까지 입력할 수 있습니다"
-            )
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-            raise ValueError("닉네임에 제어 문자를 사용할 수 없습니다")
+        cleaned = _normalize_nickname(raw_name)
         with self._write() as db:
             updated = db.execute(
                 """
                 UPDATE users
                 SET display_name = ?, custom_name = 1
                 WHERE user_id = ?
-                RETURNING user_id, google_sub, email, display_name, avatar_url, created_at, last_login_at
+                RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
+                          status, suspended_reason, suspended_at, admin_note, created_at, last_login_at
                 """,
                 (cleaned, user_id),
             ).fetchone()
         if updated is None:
             return None
-        return UserRecord(
-            user_id=updated["user_id"],
-            google_sub=updated["google_sub"],
-            email=updated["email"],
-            display_name=updated["display_name"],
-            avatar_url=updated["avatar_url"],
-            created_at=updated["created_at"],
-            last_login_at=updated["last_login_at"],
-        )
+        return _user_record_from_row(updated)
 
     def create_session(self, user_id: str, *, now: float | None = None) -> str:
         """새 로그인 세션 토큰을 발급하고 해시만 저장한다."""
@@ -338,7 +388,8 @@ class AuthStore:
         with self._read() as db:
             row = db.execute(
                 """
-                SELECT u.user_id, u.google_sub, u.email, u.display_name, u.avatar_url,
+                SELECT u.user_id, u.google_sub, u.email, u.display_name, u.custom_name,
+                       u.avatar_url, u.status, u.suspended_reason, u.suspended_at, u.admin_note,
                        u.created_at, u.last_login_at, s.expires_at, s.last_seen_at
                 FROM auth_sessions AS s
                 JOIN users AS u ON u.user_id = s.user_id
@@ -348,8 +399,9 @@ class AuthStore:
             ).fetchone()
         if row is None:
             return None
-        if row["expires_at"] <= ts:
-            self.delete_session(token)
+        if row["expires_at"] <= ts or row["status"] != "active":
+            if row["expires_at"] <= ts:
+                self.delete_session(token)
             return None
         if ts - float(row["last_seen_at"]) >= _LAST_SEEN_REFRESH_SECONDS:
             with self._write() as db:
@@ -357,15 +409,7 @@ class AuthStore:
                     "UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?",
                     (ts, token_hash),
                 )
-        return UserRecord(
-            user_id=row["user_id"],
-            google_sub=row["google_sub"],
-            email=row["email"],
-            display_name=row["display_name"],
-            avatar_url=row["avatar_url"],
-            created_at=row["created_at"],
-            last_login_at=row["last_login_at"],
-        )
+        return _user_record_from_row(row)
 
     def delete_session(self, token: str | None) -> bool:
         if not token:
@@ -376,5 +420,282 @@ class AuthStore:
                 db.execute(
                     "DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,)
                 ).rowcount
+                == 1
+            )
+
+    @staticmethod
+    def _admin_user_dict(row: sqlite3.Row) -> dict[str, Any]:
+        """운영자 UI용 사용자 요약 딕셔너리를 조립한다 (민감 식별자 google_sub/토큰 해시 제외)."""
+        return {
+            "userId": row["user_id"],
+            "email": row["email"],
+            "displayName": row["display_name"],
+            "customName": bool(row["custom_name"]),
+            "avatarUrl": row["avatar_url"],
+            "status": row["status"] or "active",
+            "suspendedReason": row["suspended_reason"],
+            "suspendedAt": (
+                float(row["suspended_at"]) if row["suspended_at"] is not None else None
+            ),
+            "adminNote": row["admin_note"],
+            "createdAt": float(row["created_at"]),
+            "lastLoginAt": float(row["last_login_at"]),
+            "activeSessions": int(row["active_sessions"] or 0),
+            "lastSeenAt": (
+                float(row["last_seen_at"]) if row["last_seen_at"] is not None else None
+            ),
+        }
+
+    def summary(self, *, now: float | None = None) -> dict[str, int]:
+        """전체 가입자, 상태별 수, 활성 로그인 세션 및 최근 가입/로그인 통계를 집계한다."""
+        ts = time.time() if now is None else now
+        cutoff_24h = ts - 24 * 3600
+        cutoff_7d = ts - 7 * 24 * 3600
+        with self._read() as db:
+            row = db.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active,
+                    COALESCE(SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END), 0) AS suspended,
+                    COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS new24h,
+                    COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS new7d,
+                    COALESCE(SUM(CASE WHEN last_login_at >= ? THEN 1 ELSE 0 END), 0) AS active_login24h
+                FROM users
+                """,
+                (cutoff_24h, cutoff_7d, cutoff_24h),
+            ).fetchone()
+            sessions_row = db.execute(
+                "SELECT COUNT(*) AS cnt FROM auth_sessions WHERE expires_at > ?",
+                (ts,),
+            ).fetchone()
+        return {
+            "total": int(row["total"]),
+            "active": int(row["active"]),
+            "suspended": int(row["suspended"]),
+            "activeSessions": int(sessions_row["cnt"]),
+            "new24h": int(row["new24h"]),
+            "new7d": int(row["new7d"]),
+            "activeLogin24h": int(row["active_login24h"]),
+        }
+
+    def list_users(
+        self,
+        *,
+        query: str = "",
+        status: str = "all",
+        sort: str = "last_login",
+        limit: int = 50,
+        offset: int = 0,
+        now: float | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """검색어·상태 필터·정렬·페이지네이션 조건으로 사용자 목록과 전체 건수를 반환한다."""
+        if status not in ("all", *_VALID_USER_STATUSES):
+            raise ValueError("status는 all, active, suspended 중 하나여야 합니다")
+        order_clauses = {
+            "last_login": "u.last_login_at DESC, u.created_at DESC",
+            "created": "u.created_at DESC, u.user_id DESC",
+            "name": "lower(u.display_name) ASC, u.last_login_at DESC",
+        }
+        order_sql = order_clauses.get(sort)
+        if order_sql is None:
+            raise ValueError("sort는 last_login, created, name 중 하나여야 합니다")
+        clamped_limit = max(1, min(200, int(limit)))
+        clamped_offset = max(0, int(offset))
+        ts = time.time() if now is None else now
+
+        where_parts: list[str] = []
+        where_params: list[Any] = []
+        if status != "all":
+            where_parts.append("u.status = ?")
+            where_params.append(status)
+        q_clean = query.strip().lower()
+        if q_clean:
+            escaped = (
+                q_clean.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            like = f"%{escaped}%"
+            where_parts.append(
+                "(lower(u.email) LIKE ? ESCAPE '\\' "
+                "OR lower(u.display_name) LIKE ? ESCAPE '\\' "
+                "OR lower(u.user_id) LIKE ? ESCAPE '\\')"
+            )
+            where_params.extend([like, like, like])
+        where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
+
+        with self._read() as db:
+            total = int(
+                db.execute(
+                    f"SELECT COUNT(*) FROM users AS u {where_sql}",
+                    where_params,
+                ).fetchone()[0]
+            )
+            rows = db.execute(
+                f"""
+                SELECT u.user_id, u.email, u.display_name, u.custom_name, u.avatar_url,
+                       u.status, u.suspended_reason, u.suspended_at, u.admin_note,
+                       u.created_at, u.last_login_at,
+                       COALESCE(s.active_sessions, 0) AS active_sessions,
+                       s.last_seen_at AS last_seen_at
+                FROM users AS u
+                LEFT JOIN (
+                    SELECT user_id, COUNT(*) AS active_sessions, MAX(last_seen_at) AS last_seen_at
+                    FROM auth_sessions
+                    WHERE expires_at > ?
+                    GROUP BY user_id
+                ) AS s ON s.user_id = u.user_id
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                (ts, *where_params, clamped_limit, clamped_offset),
+            ).fetchall()
+        return [self._admin_user_dict(row) for row in rows], total
+
+    def get_user(
+        self, user_id: str, *, now: float | None = None
+    ) -> dict[str, Any] | None:
+        """단일 사용자의 상세 프로필과 활성 로그인 세션 메타목록을 반환한다."""
+        ts = time.time() if now is None else now
+        with self._read() as db:
+            row = db.execute(
+                """
+                SELECT u.user_id, u.email, u.display_name, u.custom_name, u.avatar_url,
+                       u.status, u.suspended_reason, u.suspended_at, u.admin_note,
+                       u.created_at, u.last_login_at,
+                       COALESCE(s.active_sessions, 0) AS active_sessions,
+                       s.last_seen_at AS last_seen_at
+                FROM users AS u
+                LEFT JOIN (
+                    SELECT user_id, COUNT(*) AS active_sessions, MAX(last_seen_at) AS last_seen_at
+                    FROM auth_sessions
+                    WHERE expires_at > ?
+                    GROUP BY user_id
+                ) AS s ON s.user_id = u.user_id
+                WHERE u.user_id = ?
+                """,
+                (ts, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            session_rows = db.execute(
+                """
+                SELECT created_at, last_seen_at, expires_at
+                FROM auth_sessions
+                WHERE user_id = ? AND expires_at > ?
+                ORDER BY last_seen_at DESC
+                LIMIT 20
+                """,
+                (user_id, ts),
+            ).fetchall()
+        detail = self._admin_user_dict(row)
+        detail["sessions"] = [
+            {
+                "createdAt": float(s["created_at"]),
+                "lastSeenAt": float(s["last_seen_at"]),
+                "expiresAt": float(s["expires_at"]),
+            }
+            for s in session_rows
+        ]
+        return detail
+
+    def admin_update_user(
+        self,
+        user_id: str,
+        *,
+        display_name: Any = _UNSET,
+        status: Any = _UNSET,
+        suspended_reason: Any = _UNSET,
+        admin_note: Any = _UNSET,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """관리자가 사용자 닉네임·계정 상태·정지 사유·운영 메모를 갱신한다."""
+        ts = time.time() if now is None else now
+        with self._write() as db:
+            existing = db.execute(
+                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+
+            new_name = existing["display_name"]
+            new_custom_name = int(existing["custom_name"])
+            if display_name is not _UNSET:
+                new_name = _normalize_nickname(display_name)
+                new_custom_name = 1
+
+            new_status = existing["status"] or "active"
+            if status is not _UNSET:
+                if status not in _VALID_USER_STATUSES:
+                    raise ValueError("status는 active 또는 suspended여야 합니다")
+                new_status = status
+
+            new_reason = existing["suspended_reason"]
+            new_suspended_at = existing["suspended_at"]
+            if suspended_reason is not _UNSET:
+                new_reason = _normalize_admin_text(
+                    suspended_reason,
+                    field_label="정지 사유",
+                    max_len=MAX_SUSPEND_REASON_LENGTH,
+                    allow_newlines=False,
+                )
+
+            if new_status == "suspended":
+                if new_suspended_at is None or existing["status"] != "suspended":
+                    new_suspended_at = ts
+            else:
+                new_suspended_at = None
+                new_reason = None
+
+            new_note = existing["admin_note"]
+            if admin_note is not _UNSET:
+                new_note = _normalize_admin_text(
+                    admin_note,
+                    field_label="관리자 메모",
+                    max_len=MAX_ADMIN_NOTE_LENGTH,
+                    allow_newlines=True,
+                )
+
+            db.execute(
+                """
+                UPDATE users
+                SET display_name = ?, custom_name = ?, status = ?,
+                    suspended_reason = ?, suspended_at = ?, admin_note = ?
+                WHERE user_id = ?
+                """,
+                (
+                    new_name,
+                    new_custom_name,
+                    new_status,
+                    new_reason,
+                    new_suspended_at,
+                    new_note,
+                    user_id,
+                ),
+            )
+            if new_status == "suspended":
+                # 정지된 계정은 기존 모든 기기의 로그인 쿠키를 즉시 무효화한다.
+                db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+
+        return self.get_user(user_id, now=ts)
+
+    def revoke_user_sessions(self, user_id: str) -> tuple[bool, int]:
+        """특정 사용자의 모든 로그인 세션을 즉시 무효화해 강제 로그아웃시킨다."""
+        with self._write() as db:
+            exists = db.execute(
+                "SELECT 1 FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if exists is None:
+                return False, 0
+            deleted = db.execute(
+                "DELETE FROM auth_sessions WHERE user_id = ?", (user_id,)
+            ).rowcount
+            return True, int(deleted)
+
+    def delete_user(self, user_id: str) -> bool:
+        """사용자 계정과 연결된 모든 인증 세션을 영구 삭제한다."""
+        with self._write() as db:
+            return (
+                db.execute("DELETE FROM users WHERE user_id = ?", (user_id,)).rowcount
                 == 1
             )

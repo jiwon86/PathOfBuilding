@@ -2839,6 +2839,7 @@ def create_app(
             directory=data_dir,
             analytics=analytics,
             db_store=static_db,
+            auth_store=auth_store,
             inbox=inbox,
             sessions=sessions,
             jobs=jobs,
