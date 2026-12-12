@@ -87,6 +87,7 @@ from .jobs import (
     RecommendQueueFull,
 )
 from .keywords import KeywordCatalog, KeywordsUnavailableError
+from .legal_pages import legal_routes
 from .localization import LocalizationCatalog, LocalizationUnavailableError
 from .localization_mt import (
     TranslationBusyError,
@@ -2659,6 +2660,7 @@ def create_app(
 
     routes: list[Any] = [
         Route("/api/health", health, methods=["GET"]),
+        *legal_routes(),
         feedback_route(inbox, limits),
         *auth.routes(),
         Route("/api/me/builds", list_my_builds_ep, methods=["GET"]),

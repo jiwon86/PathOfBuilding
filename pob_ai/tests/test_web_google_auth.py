@@ -189,6 +189,12 @@ def test_google_oauth_unconfigured_fallback(tmp_path: Path) -> None:
         assert start.status_code == 302
         assert "auth_error=not_configured" in start.headers["location"]
         assert client.get("/api/me/builds").status_code == 401
+        privacy = client.get("/privacy")
+        assert privacy.status_code == 200
+        assert "Privacy Policy" in privacy.text
+        terms = client.get("/terms")
+        assert terms.status_code == 200
+        assert "Terms of Service" in terms.text
 
 
 def test_google_oauth_login_cross_device_edit_logout_and_claim(tmp_path: Path) -> None:

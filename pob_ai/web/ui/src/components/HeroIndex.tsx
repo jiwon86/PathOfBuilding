@@ -789,6 +789,14 @@ export const HeroIndex: React.FC<Props> = ({
             </button>
           </>
         )}
+        <span className="index-footer-dot" aria-hidden="true">·</span>
+        <a className="index-footer-feedback" href="/privacy">
+          {t("개인정보처리방침", "Privacy Policy")}
+        </a>
+        <span className="index-footer-dot" aria-hidden="true">·</span>
+        <a className="index-footer-feedback" href="/terms">
+          {t("이용약관", "Terms")}
+        </a>
         {/* GGG 공식 제3자 앱 면책 문구 (최하단 소형 표기) */}
         <div className="index-ggg-disclaimer">
           This product isn&apos;t affiliated with or endorsed by Grinding Gear Games in any way.
