@@ -562,26 +562,100 @@
 }
 
 .gd-empty-open {
+  position: relative;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 64px 16px;
+  justify-content: flex-end;
+  min-height: 420px;
+  padding: 210px 24px 36px;
+  border-radius: 12px;
+  border: 1px solid rgba(214, 182, 124, 0.22);
+  background: #0b0c12;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.45);
   text-align: center;
+}
+
+.gd-empty-art-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.gd-empty-art-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 32%;
+  opacity: 0.88;
+  filter: saturate(1.04) contrast(1.04);
+}
+
+.gd-empty-art-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 74% 68% at 50% 34%, transparent 24%, rgba(11, 12, 18, 0.72) 100%),
+    linear-gradient(
+      180deg,
+      rgba(11, 12, 18, 0.14) 0%,
+      rgba(11, 12, 18, 0.16) 36%,
+      rgba(11, 12, 18, 0.84) 68%,
+      rgba(11, 12, 18, 0.98) 100%
+    );
+}
+
+.gd-empty-content {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 540px;
+}
+
+.gd-empty-eyebrow {
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #e4c382;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.85);
 }
 
 .gd-empty-open h2 {
   margin: 0;
-  font-size: 18px;
-  color: #f6e2b4;
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #faf0d8;
+  word-break: keep-all;
+  text-shadow: 0 2px 14px rgba(0, 0, 0, 0.88);
 }
 
 .gd-empty-open p {
   margin: 0;
-  max-width: 460px;
+  max-width: 480px;
   font-size: 13.5px;
-  color: #9e9689;
+  line-height: 1.62;
+  color: #c8c0b2;
+  word-break: keep-all;
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.82);
+}
+
+@media (max-width: 680px) {
+  .gd-empty-open {
+    min-height: 350px;
+    padding: 156px 16px 26px;
+  }
+
+  .gd-empty-open h2 {
+    font-size: 18px;
+  }
 }
 
 /* 스켈레톤 로딩 (첫 로딩 시 빈 화면 대신 실제 쇼케이스 골격 유지) */

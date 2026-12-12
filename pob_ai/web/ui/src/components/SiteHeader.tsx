@@ -52,7 +52,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
     activeGame === "poe1" ? new URLSearchParams({ game: "poe1" }) : undefined,
   );
   const dbHref = dbPath(activeGame, "items");
-  const plannerLabel = hasReturn ? t("내 빌드", "My Build") : t("빌드 플래너", "Planner");
+  const plannerLabel = "POB";
 
   const handleLinkClick = (href: string, e: React.MouseEvent) => {
     if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -88,6 +88,11 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
               type="button"
               className={`site-nav-item ${activeSection === "home" ? "is-active" : ""}`}
               aria-current={activeSection === "home" ? "page" : undefined}
+              title={
+                hasReturn
+                  ? t("열려 있는 PoB 빌드로 돌아가기", "Return to active PoB build")
+                  : t("PoB 빌드 플래너", "PoB Build Planner")
+              }
               onClick={() => {
                 setMobileMenuOpen(false);
                 onGoPlanner();

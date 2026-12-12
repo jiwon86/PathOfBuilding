@@ -19,6 +19,7 @@ import {
   X,
 } from "lucide-react";
 import { formatApiError } from "../api";
+import guidesEmptyHeroUrl from "../assets/guides/guides-empty-hero.webp";
 import {
   getClassAccentRgb,
   getClassEmblem,
@@ -26,7 +27,7 @@ import {
   getFilterClassesForGame,
   resolveSkillElementTheme,
 } from "../classEmblems";
-import { PoeBrandEmblem, PoeGuideScrollIcon } from "../components/PoeIcons";
+import { PoeBrandEmblem } from "../components/PoeIcons";
 import { dbPath } from "../db/route";
 import type { DbGemRow, DbItemRow } from "../db/types";
 import { useI18n } from "../i18n";
@@ -660,46 +661,54 @@ export default function GuideDirectoryPage({
             </div>
           </div>
         ) : items.length === 0 ? (
-          <div className="gd-empty-open">
-            <PoeGuideScrollIcon size={30} className="gd-empty-icon" aria-hidden="true" />
-            <h2>
-              {hasFilters
-                ? t("조건에 맞는 가이드가 아직 없습니다.", "No guides match your filters.")
-                : t(
-                    `아직 발행된 ${activeGame === "poe2" ? "PoE 2" : "PoE 1"} 가이드가 없습니다.`,
-                    `No published ${activeGame === "poe2" ? "PoE 2" : "PoE 1"} build guides yet.`,
-                  )}
-            </h2>
-            <p>
-              {hasFilters
-                ? t(
-                    "필터를 완화하거나 직접 첫 번째 가이드를 작성해 공유해 보세요.",
-                    "Try relaxing your filters, or author and publish the first guide for this archetype.",
-                  )
-                : t(
-                    "내 PoB 빌드에서 단계별 스냅샷과 아이템·젬 툴팁을 연결해 첫 가이드를 발행해 보세요.",
-                    "Open a PoB build, capture stage snapshots, link items/gems with live tooltips, and publish the first guide.",
-                  )}
-            </p>
-            <div className="gd-empty-actions">
-              {hasFilters && (
-                <button type="button" className="gd-btn-secondary" onClick={handleResetFilters}>
-                  {t("필터 초기화", "Clear Filters")}
-                </button>
-              )}
-              <button type="button" className="gd-btn-primary" onClick={primaryWriteAction}>
-                <PenSquare size={14} />
-                <span>{t("가이드 작성하러 가기", "Write a Guide")}</span>
-              </button>
-              <button
-                type="button"
-                className="gd-btn-secondary"
-                onClick={() => onNavigate(dbHref)}
-              >
-                {t("DB 둘러보기", "Browse DB")}
-              </button>
+          <section className="gd-empty-open" aria-label={t("발행된 가이드 안내", "Empty build guides notice")}>
+            <div className="gd-empty-art-stage" aria-hidden="true">
+              <img src={guidesEmptyHeroUrl} alt="" decoding="async" />
+              <div className="gd-empty-art-scrim" />
             </div>
-          </div>
+            <div className="gd-empty-content">
+              <span className="gd-empty-eyebrow">
+                {activeGame === "poe2" ? "PATH OF EXILE 2 · BUILD CHRONICLE" : "PATH OF EXILE 1 · BUILD CHRONICLE"}
+              </span>
+              <h2>
+                {hasFilters
+                  ? t("조건에 맞는 빌드 가이드가 아직 없습니다.", "No build guides match your filters yet.")
+                  : t(
+                      `아직 발행된 ${activeGame === "poe2" ? "PoE 2" : "PoE 1"} 가이드가 없습니다.`,
+                      `No published ${activeGame === "poe2" ? "PoE 2" : "PoE 1"} build guides yet.`,
+                    )}
+              </h2>
+              <p>
+                {hasFilters
+                  ? t(
+                      "필터를 초기화하거나, 이 직업·태그의 첫 번째 빌드 가이드를 직접 작성해 공유해 보세요.",
+                      "Clear your filters, or be the first exile to publish a guide for this archetype.",
+                    )
+                  : t(
+                      "내 PoB 빌드에서 액트·맵핑·엔드게임 스냅샷과 아이템·젬 툴팁을 연결해 첫 번째 빌드 가이드를 발행해 보세요.",
+                      "Open a PoB build, capture stage snapshots with live item & gem tooltips, and publish the very first guide.",
+                    )}
+              </p>
+              <div className="gd-empty-actions">
+                {hasFilters && (
+                  <button type="button" className="gd-btn-secondary" onClick={handleResetFilters}>
+                    {t("필터 초기화", "Clear Filters")}
+                  </button>
+                )}
+                <button type="button" className="gd-btn-primary" onClick={primaryWriteAction}>
+                  <PenSquare size={14} />
+                  <span>{t("첫 가이드 작성하러 가기", "Write the First Guide")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="gd-btn-secondary"
+                  onClick={() => onNavigate(dbHref)}
+                >
+                  {t("DB 둘러보기", "Browse DB")}
+                </button>
+              </div>
+            </div>
+          </section>
         ) : viewMode === "list" ? (
           <section className="gd-editorial-list" aria-label={t("빌드 가이드 리스트", "Build guide list")}>
             {items.map((guide) => {

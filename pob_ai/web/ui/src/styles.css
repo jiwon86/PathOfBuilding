@@ -12842,14 +12842,34 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 .site-brand {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
+  height: 24px;
   padding: 0;
   border: 0;
   background: transparent;
   color: inherit;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.site-brand .index-brand-emblem {
+  display: block;
+  flex-shrink: 0;
+}
+
+.site-brand .index-brand-wordmark {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  line-height: 1;
+  transform: translateY(1px);
+}
+
+.site-brand .brand-beta-badge.is-compact {
+  height: 18px;
+  line-height: 1;
 }
 
 .site-brand:hover .index-brand-wordmark {
