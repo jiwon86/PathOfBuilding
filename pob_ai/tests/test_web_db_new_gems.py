@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import gzip
 import json
+from base64 import b64decode
 from pathlib import Path
 from typing import Any
+from zipfile import ZIP_STORED, ZipFile
 
 from pob_ai.web.build_db_bundle import _apply_client_new_gems_overlay
+from pob_ai.web.item_assets import ItemAssets
+
+_WEBP = b64decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQmSIXqv+BiOh/AAA=")
 
 
 def _make_gem_fixtures() -> tuple[
@@ -108,6 +113,27 @@ def test_client_new_gems_overlay_merges_and_deduplicates_and_auto_retires(
         gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     )
 
+    bundled = tmp_path / "bundled"
+    bundled.mkdir()
+    skill_rel = "Art/Textures/Interface/2D/2DArt/SkillIcons/AssassinsMark.webp"
+    with ZipFile(bundled / "poe2_client_icons_1_0.zip", "w", ZIP_STORED) as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "game": "poe2",
+                    "skills": {"assassin's mark": skill_rel},
+                }
+            ).encode("utf-8"),
+        )
+        zf.writestr(skill_rel, _WEBP)
+    assets = ItemAssets(
+        tmp_path / "cache",
+        fetch_bytes=lambda _u, _l: b"{}",
+        bundled_dir=bundled,
+    )
+
     index, rows_by_id, details, gem_diff = _make_gem_fixtures()
     added, retired = _apply_client_new_gems_overlay(
         hist,
@@ -117,19 +143,24 @@ def test_client_new_gems_overlay_merges_and_deduplicates_and_auto_retires(
         details,
         gem_diff,
         current_pob_version="0.24.0",
+        item_assets=assets,
     )
     assert added == 1
     assert retired == []
     assert "assassins-mark" in rows_by_id["gems"]
     row = rows_by_id["gems"]["assassins-mark"]
+    expected_icon = f"/api/item-assets/poe2/image/{skill_rel}"
     assert row["nameKo"] == "암살자의 징표"
     assert row["fromTree"] is True
     assert row["clientOnly"] is True
+    assert row["iconUrl"] == expected_icon
     assert row["latestChange"] == "added"
+    assert details["gems"]["assassins-mark"]["iconUrl"] == expected_icon
     assert details["gems"]["assassins-mark"]["clientOnly"] is True
     assert details["gems"]["assassins-mark"]["datamined"]["isNewInClient"] is True
     assert gem_diff["counts"]["added"] == 1
     assert gem_diff["entries"][0]["id"] == "assassins-mark"
+    assert gem_diff["entries"][0]["iconUrl"] == expected_icon
     assert gem_diff["entries"][0]["direction"] == "added"
 
     # PoB 0.25.0 도달 시 자동 비활성화

@@ -26,16 +26,16 @@ export function useDbResource<T>(key: string | null, read: (signal: AbortSignal)
     retry: () => setAttempt(n => n + 1) };
 }
 
-// 스키마 확장(v6: PoE 2 1.0 신규 젬·전직 스킬 153종 및 clientOnly 플래그) 배포 시 CDN/브라우저 구 캐시를 즉시 우회한다.
-export const indexPath = (game: GameId) => "/api/db/" + game + "/index?v=6";
+// 스키마 확장(v7: PoE 2 1.0 누락 아이템·신규 젬·부여 스킬 클라이언트 GGPK 아이콘 번들 반영) 배포 시 CDN/브라우저 구 캐시를 즉시 우회한다.
+export const indexPath = (game: GameId) => "/api/db/" + game + "/index?v=7";
 export async function readIndex(game: GameId, signal: AbortSignal) {
   const index = await requestJson<DbIndex>(indexPath(game), { signal });
   if (index.schemaVersion !== 1 || index.game !== game) throw new Error("Unsupported PoB database index");
   setEdition(game, [index.historyMeta?.latestSnapshotId, index.pobVersion, index.treeVersion].join("/"));
   return index;
 }
-// 스키마 확장(v6: PoE 2 1.0 신규 젬 153건 added 이력 반영) 배포 시 CDN 구 캐시 우회
-export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=6";
+// 스키마 확장(v7: 1.0 신규 젬 및 삭제 베이스 아트워크 보강 반영) 배포 시 CDN 구 캐시 우회
+export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=7";
 export const affixesPath = (game: GameId) => "/api/db/" + game + "/affixes?v=2";
 export const diffPath = (game: GameId, from: string, to: string) =>
   "/api/db/" + game + "/diff?" + new URLSearchParams({ from, to, v: "2" });
@@ -132,7 +132,7 @@ function getDetail(path: string, category: DbCategory, signal: AbortSignal) {
   return entry.promise.finally(() => signal.removeEventListener("abort", release));
 }
 export function detailPath(game: GameId, category: DbCategory, id: string) {
-  return "/api/db/" + game + "/" + category + "/" + encodeURIComponent(id) + "?v=5";
+  return "/api/db/" + game + "/" + category + "/" + encodeURIComponent(id) + "?v=6";
 }
 export function isDetailCached(game: GameId, category: DbCategory, id: string) {
   return details.has(detailPath(game, category, id));

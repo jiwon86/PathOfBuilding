@@ -246,10 +246,20 @@ def _lookup_gem_ko(
 
 
 def _enrich_item_summary(
-    game: GameId, item: dict[str, Any], artwork: ItemAssets | None
+    game: GameId,
+    item: dict[str, Any],
+    artwork: ItemAssets | None,
+    *,
+    db_id: str | None = None,
+    variant_label: str | None = None,
 ) -> None:
     if artwork is not None:
-        item["iconUrl"] = artwork.icon_url(game, item)
+        lookup = dict(item)
+        if db_id:
+            lookup["dbId"] = db_id
+        if variant_label and not lookup.get("variant"):
+            lookup["variant"] = variant_label
+        item["iconUrl"] = artwork.icon_url(game, lookup)
         if game == "poe2" and isinstance(item.get("runes"), list):
             item["runeIcons"] = [artwork.rune_icon_url(game, r) for r in item["runes"]]
     else:
@@ -331,14 +341,20 @@ def _build_items_section(
         item_id = _finalize_id(raw_id, used_ids)
 
         summary = dict(row["item"])
-        _enrich_item_summary(game, summary, artwork)
+        _enrich_item_summary(game, summary, artwork, db_id=item_id)
 
         variants_out: list[dict[str, Any]] | None = None
         if isinstance(row.get("variants"), list) and len(row["variants"]) > 1:
             variants_out = []
             for v in row["variants"]:
                 v_summary = dict(v["item"])
-                _enrich_item_summary(game, v_summary, artwork)
+                _enrich_item_summary(
+                    game,
+                    v_summary,
+                    artwork,
+                    db_id=item_id,
+                    variant_label=str(v.get("label") or "") or None,
+                )
                 variants_out.append(
                     {
                         "index": int(v["index"]),
@@ -398,7 +414,7 @@ def _build_items_section(
         item_id = _finalize_id(raw_id, used_ids)
 
         summary = dict(row["item"])
-        _enrich_item_summary(game, summary, artwork)
+        _enrich_item_summary(game, summary, artwork, db_id=item_id)
         item_type = str(row.get("itemType") or summary.get("type") or "")
         slot_group = classify_slot_group(item_type)
         base_ko = _lookup_item_ko(items_ko, base_name)
@@ -456,7 +472,11 @@ def _build_gems_section(
             raw_id = base_slug
         gem_id = _finalize_id(raw_id, used_ids)
 
-        icon_url = artwork.gem_icon_url(game, row) if artwork is not None else None
+        icon_url = (
+            artwork.gem_icon_url(game, {**row, "dbId": gem_id})
+            if artwork is not None
+            else None
+        )
         name_ko = _lookup_gem_ko(gems_ko, items_ko, name, is_support)
 
         index_row: dict[str, Any] = {
@@ -1121,6 +1141,7 @@ def _apply_client_new_gems_overlay(
     *,
     current_pob_version: str | None = None,
     current_source_revision: str | None = None,
+    item_assets: ItemAssets | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """보관소의 PoE 2 1.0 신규 젬·전직 스킬 오버레이(client_new_gems_*.json.gz)를 DB 젬 목록·상세·이력에 병합한다.
 
@@ -1253,6 +1274,22 @@ def _apply_client_new_gems_overlay(
             else []
         )
 
+        raw_icon = item.get("iconUrl")
+        resolved_icon: str | None = (
+            raw_icon if isinstance(raw_icon, str) and raw_icon else None
+        )
+        if resolved_icon is None and item_assets is not None:
+            resolved_icon = item_assets.gem_icon_url(
+                game,
+                {
+                    "dbId": gem_id,
+                    "name": name,
+                    "support": is_support,
+                    "fromTree": bool(item.get("fromTree")),
+                    "fromItem": bool(item.get("fromItem")),
+                },
+            )
+
         row_obj: dict[str, Any] = {
             "id": gem_id,
             "name": name,
@@ -1270,11 +1307,7 @@ def _apply_client_new_gems_overlay(
             "clientOnly": True,
             "latestChange": "added",
             **({"summaryLine": summary_line} if summary_line else {}),
-            **(
-                {"iconUrl": item["iconUrl"]}
-                if isinstance(item.get("iconUrl"), str) and item["iconUrl"]
-                else {}
-            ),
+            **({"iconUrl": resolved_icon} if resolved_icon else {}),
         }
         detail_obj: dict[str, Any] = {
             "id": gem_id,
@@ -1305,11 +1338,7 @@ def _apply_client_new_gems_overlay(
                 "targetGameVersion": target_ver,
                 "isNewInClient": True,
             },
-            **(
-                {"iconUrl": item["iconUrl"]}
-                if isinstance(item.get("iconUrl"), str) and item["iconUrl"]
-                else {}
-            ),
+            **({"iconUrl": resolved_icon} if resolved_icon else {}),
         }
 
         index["gems"].append(row_obj)
@@ -2386,6 +2415,7 @@ def write_game_bundle(
     captured_at: int | None = None,
     snapshot_label: str | None = None,
     i18n_dir: Path | None = None,
+    item_assets: ItemAssets | None = None,
 ) -> dict[str, Any]:
     """섹션에 요약·버전 이력을 붙여 번들 파일(gzip JSON, details.sqlite, history)을 쓴다.
 
@@ -2477,6 +2507,50 @@ def write_game_bundle(
             },
             names_ko=names_ko,
         )
+        if item_assets is not None:
+            # 스냅샷 비교에서 삭제(removed)되어 현재 인덱스에 없는 항목도 아트워크가 있으면 보강한다.
+            for entry in latest_diff["entries"]:
+                if entry.get("iconUrl") or entry.get("category") == "passives":
+                    continue
+                cat = entry.get("category")
+                ename = str(entry.get("name") or "")
+                if not ename:
+                    continue
+                if cat == "gems":
+                    entry["iconUrl"] = item_assets.gem_icon_url(
+                        game,
+                        {
+                            "dbId": entry.get("id"),
+                            "name": ename,
+                            "support": entry.get("support"),
+                        },
+                    )
+                elif cat == "socketables":
+                    entry["iconUrl"] = item_assets.rune_icon_url(
+                        game, ename
+                    ) or item_assets.icon_url(
+                        game,
+                        {
+                            "dbId": entry.get("id"),
+                            "rarity": "UNIQUE",
+                            "title": ename,
+                            "name": ename,
+                        },
+                    )
+                elif cat == "items":
+                    is_unique = entry.get("kind") == "unique" or str(
+                        entry.get("id") or ""
+                    ).startswith("unique--")
+                    entry["iconUrl"] = item_assets.icon_url(
+                        game,
+                        {
+                            "dbId": entry.get("id"),
+                            "rarity": "UNIQUE" if is_unique else "NORMAL",
+                            "title": ename if is_unique else None,
+                            "name": ename,
+                            "baseName": ename,
+                        },
+                    )
         for entry in diff["entries"]:
             row = rows_by_id.get(entry["category"], {}).get(entry["id"])
             if row is not None and entry["direction"] != "removed":
@@ -2501,6 +2575,7 @@ def write_game_bundle(
         client_gem_diff,
         current_pob_version=sections.pob_version,
         current_source_revision=sections.source_revision,
+        item_assets=item_assets,
     )
     if retired_new_gem_overlays:
         retired_overlays = [*retired_overlays, *retired_new_gem_overlays]
@@ -2628,12 +2703,13 @@ def build_game_bundle(
     capture_history: bool = False,
 ) -> dict[str, Any]:
     """단일 게임(poe1/poe2)의 정적 도감 번들과 트리 레이아웃 스냅샷을 빌드한다."""
+    artwork = (item_assets or ItemAssets()) if include_icons else None
     sections = export_game_sections(
         game,
         i18n_dir=i18n_dir,
         overlay_dir=overlay_dir,
         include_icons=include_icons,
-        item_assets=item_assets,
+        item_assets=artwork,
     )
     return write_game_bundle(
         sections,
@@ -2641,6 +2717,7 @@ def build_game_bundle(
         history_dir=history_dir,
         capture_history=capture_history,
         i18n_dir=i18n_dir,
+        item_assets=artwork,
     )
 
 

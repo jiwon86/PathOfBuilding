@@ -6,12 +6,14 @@ import json
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from zipfile import ZIP_STORED, ZipFile
 
 import pytest
 
 from pob_ai.games import GameId
 from pob_ai.web.item_assets import (
     InvalidItemAssetPath,
+    ItemAssetNotFound,
     ItemAssets,
     ItemAssetUnavailable,
 )
@@ -417,3 +419,167 @@ def test_rejects_non_webp_and_does_not_publish_it(tmp_path: Path) -> None:
     with pytest.raises(ItemAssetUnavailable, match="valid WebP"):
         assets.get_image("poe1", "Art/2DItems/Belts/Leather.webp")
     assert not tuple(tmp_path.glob("**/*.webp"))
+
+
+def test_bundled_client_icon_pack_fills_missing_items_gems_and_granted_skills(
+    tmp_path: Path,
+) -> None:
+    """번들된 GGPK 클라이언트 아이콘 ZIP이 누락 아이템·1.0 신규 젬·부여 스킬·BlankGem을 로컬 서빙으로 채운다."""
+    bundled_dir = tmp_path / "bundled"
+    bundled_dir.mkdir()
+    base_rel = "Art/2DItems/Armours/BodyArmours/AsceticGarb.webp"
+    base_lv51_rel = "Art/2DItems/Armours/BodyArmours/AsceticGarbAlt.webp"
+    unique_rel = "Art/2DItems/Weapons/OneHandWeapons/Sceptres/Uniques/GuidingPalm.webp"
+    unique_fire_rel = (
+        "Art/2DItems/Weapons/OneHandWeapons/Sceptres/Uniques/GuidingPalmFire.webp"
+    )
+    gem_rel = "Art/2DItems/Gems/New/FireTrapSkillGem.webp"
+    skill_rel = "Art/Textures/Interface/2D/2DArt/SkillIcons/AssassinsMark.webp"
+    buff_rel = "Art/2DArt/BuffIcons/consecrated.webp"
+    mace_2h_rel = "Art/Textures/Interface/2D/2DArt/SkillIcons/MaceStrike2H.webp"
+    blank_override_rel = "Art/2DItems/Gems/New/CoilingBoltsReal.webp"
+    manifest = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "targetGameVersion": "1.0.0",
+        "source": "client_ggpk",
+        "bases": {
+            "ascetic garb": base_rel,
+            "ascetic garb (level 51)": base_lv51_rel,
+        },
+        "uniques": {
+            "guiding palm": unique_rel,
+            "guiding palm (fire)": unique_fire_rel,
+        },
+        "gems": {
+            "fire trap": gem_rel,
+            "coiling bolts": blank_override_rel,
+        },
+        "skills": {
+            "assassin's mark": skill_rel,
+            "consecrate": buff_rel,
+        },
+        "byId": {
+            "items": {
+                "base--ascetic-garb-level-51": base_lv51_rel,
+                "guiding-palm": unique_rel,
+            },
+            "gems": {"mace-strike--2h": mace_2h_rel},
+        },
+        "runes": {},
+    }
+    with ZipFile(bundled_dir / "poe2_client_icons_1_0.zip", "w", ZIP_STORED) as zf:
+        zf.writestr("manifest.json", json.dumps(manifest).encode("utf-8"))
+        for rel in (
+            base_rel,
+            base_lv51_rel,
+            unique_rel,
+            unique_fire_rel,
+            gem_rel,
+            skill_rel,
+            buff_rel,
+            mace_2h_rel,
+            blank_override_rel,
+        ):
+            zf.writestr(rel, _WEBP)
+
+    source = _Source()
+    source.bases["coiling"] = _row("Coiling Bolts", "Art/2DItems/Gems/New/BlankGem.dds")
+    assets = ItemAssets(
+        tmp_path / "cache", fetch_bytes=source.fetch, bundled_dir=bundled_dir
+    )
+
+    # 괄호 변형이 붙은 베이스명과 누락 유니크, byId·craftBase 변형 우선 조회까지 모두 해석된다.
+    assert (
+        assets.icon_url(
+            "poe2",
+            {
+                "rarity": "NORMAL",
+                "name": "Ascetic Garb (Level 45)",
+                "baseName": "Ascetic Garb",
+            },
+        )
+        == f"/api/item-assets/poe2/image/{base_rel}"
+    )
+    assert (
+        assets.icon_url(
+            "poe2",
+            {
+                "dbId": "base--ascetic-garb-level-51",
+                "rarity": "NORMAL",
+                "name": "Ascetic Garb (Level 51)",
+                "baseName": "Ascetic Garb",
+            },
+        )
+        == f"/api/item-assets/poe2/image/{base_lv51_rel}"
+    )
+    assert (
+        assets.icon_url(
+            "poe2",
+            {
+                "rarity": "RARE",
+                "name": "Custom Coat",
+                "baseName": "Ascetic Garb",
+                "craftBase": "Ascetic Garb (Level 51)",
+            },
+        )
+        == f"/api/item-assets/poe2/image/{base_lv51_rel}"
+    )
+    assert (
+        assets.icon_url(
+            "poe2",
+            {"rarity": "UNIQUE", "title": "Guiding Palm", "baseName": "Shrine Sceptre"},
+        )
+        == f"/api/item-assets/poe2/image/{unique_rel}"
+    )
+    assert (
+        assets.icon_url(
+            "poe2",
+            {
+                "dbId": "guiding-palm",
+                "rarity": "UNIQUE",
+                "title": "Guiding Palm",
+                "baseName": "Shrine Sceptre",
+                "variant": "Fire (Pre 0.2.1)",
+            },
+        )
+        == f"/api/item-assets/poe2/image/{unique_fire_rel}"
+    )
+    # 1.0 신규 물리 젬, BlankGem 치환, byId 동명 변형 스킬, BuffIcons 경로
+    assert (
+        assets.gem_icon_url("poe2", {"name": "Fire Trap", "support": False})
+        == f"/api/item-assets/poe2/image/{gem_rel}"
+    )
+    assert (
+        assets.gem_icon_url("poe2", {"name": "Coiling Bolts", "support": False})
+        == f"/api/item-assets/poe2/image/{blank_override_rel}"
+    )
+    assert (
+        assets.gem_icon_url(
+            "poe2", {"dbId": "mace-strike--2h", "name": "Mace Strike", "fromItem": True}
+        )
+        == f"/api/item-assets/poe2/image/{mace_2h_rel}"
+    )
+    # 전직 부여 스킬(fromTree) 및 BuffIcons는 RePoE 호출 없이 번들에서 반환한다.
+    calls_before = list(source.calls)
+    assert (
+        assets.gem_icon_url("poe2", {"name": "Assassin's Mark", "fromTree": True})
+        == f"/api/item-assets/poe2/image/{skill_rel}"
+    )
+    assert (
+        assets.gem_icon_url("poe2", {"name": "Consecrate", "fromTree": True})
+        == f"/api/item-assets/poe2/image/{buff_rel}"
+    )
+    assert source.calls == calls_before
+
+    # get_image는 원격 RePoE 호출 없이 ZIP에서 바로 캐시로 꺼내 서빙한다.
+    assert assets.get_image("poe2", skill_rel).read_bytes() == _WEBP
+    assert assets.get_image("poe2", buff_rel).read_bytes() == _WEBP
+    assert source.calls == calls_before
+
+    # 번들에 없는 SkillIcons 경로는 RePoE로 우회하지 않고 404(ItemAssetNotFound)로 거절한다.
+    with pytest.raises(ItemAssetNotFound):
+        assets.get_image(
+            "poe2", "Art/Textures/Interface/2D/2DArt/SkillIcons/MissingSkill.webp"
+        )
+    assert source.calls == calls_before
