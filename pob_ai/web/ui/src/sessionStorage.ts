@@ -17,7 +17,16 @@ export interface RecentBuildEntry {
 }
 
 const RECENT_BUILDS_STORAGE_KEY = "pob_agent_recent_builds_v1";
+const VARIANT_ORIGINS_STORAGE_KEY = "pob_agent_variant_origins_v1";
 const MAX_RECENT_BUILDS = 6;
+const MAX_VARIANT_ORIGINS = 16;
+
+export interface VariantOriginEntry {
+  sessionId: string;
+  name: string;
+  tag?: string;
+  createdAt: number;
+}
 const VALID_TABS = new Set<WorkspaceTabId>(["tree", "skills", "items", "config", "calcs"]);
 
 // 백엔드 정규 영문 액션 키 -> UI 표시용 한국어/영어 라벨 (Invariant #5: 로직·계약은 영문 키, 표시는 UI 번역)
@@ -91,14 +100,76 @@ export function buildShareUrl(code: string, origin: string = window.location.ori
 }
 
 // 워크스페이스 진입/세션 전환/홈 복귀 시 브라우저 주소창 경로를 깔끔하게 동기화
-export function syncBrowserUrlForSession(sessionId: string | null): void {
+export function syncBrowserUrlForSession(
+  sessionId: string | null,
+  opts?: { pushHistory?: boolean },
+): void {
   try {
     const target = sessionId ? `/b/${encodeURIComponent(sessionId)}` : "/";
     if (window.location.pathname !== target || window.location.hash || window.location.search) {
-      window.history.replaceState(null, "", target);
+      if (opts?.pushHistory) {
+        window.history.pushState(null, "", target);
+      } else {
+        window.history.replaceState(null, "", target);
+      }
     }
   } catch {
     // 샌드박스 iframe 등 History API 제한 환경에서는 무시
+  }
+}
+
+function readVariantOriginMap(): Record<string, VariantOriginEntry> {
+  try {
+    const raw = window.localStorage.getItem(VARIANT_ORIGINS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const valid: Record<string, VariantOriginEntry> = {};
+    for (const [variantSid, entry] of Object.entries(parsed)) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const sid = typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+      if (!sid || !variantSid.trim()) continue;
+      valid[variantSid] = {
+        sessionId: sid,
+        name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "Build",
+        tag: typeof rec.tag === "string" && rec.tag.trim() ? rec.tag.trim() : undefined,
+        createdAt: typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
+      };
+    }
+    return valid;
+  } catch {
+    return {};
+  }
+}
+
+export function saveVariantOrigin(variantSessionId: string, origin: VariantOriginEntry): void {
+  try {
+    const map = readVariantOriginMap();
+    map[variantSessionId] = origin;
+    const trimmed = Object.entries(map)
+      .sort((a, b) => b[1].createdAt - a[1].createdAt)
+      .slice(0, MAX_VARIANT_ORIGINS);
+    window.localStorage.setItem(VARIANT_ORIGINS_STORAGE_KEY, JSON.stringify(Object.fromEntries(trimmed)));
+  } catch {
+    // 프라이빗 모드 등 localStorage 차단 환경에서는 안전 무시
+  }
+}
+
+export function loadVariantOrigin(variantSessionId: string): VariantOriginEntry | null {
+  if (!variantSessionId) return null;
+  const map = readVariantOriginMap();
+  return map[variantSessionId] ?? null;
+}
+
+export function clearVariantOrigin(variantSessionId: string): void {
+  try {
+    const map = readVariantOriginMap();
+    if (!(variantSessionId in map)) return;
+    delete map[variantSessionId];
+    window.localStorage.setItem(VARIANT_ORIGINS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // 안전 무시
   }
 }
 

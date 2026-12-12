@@ -372,8 +372,13 @@ def _group_weapon_sets_body(body: dict[str, Any]) -> list[int]:
     return sets
 
 
-def _error_response(message: str, status_code: int = 400) -> JSONResponse:
-    return JSONResponse({"error": message}, status_code=status_code)
+def _error_response(
+    message: str, status_code: int = 400, *, code: str | None = None
+) -> JSONResponse:
+    payload: dict[str, Any] = {"error": message}
+    if code:
+        payload["code"] = code
+    return JSONResponse(payload, status_code=status_code)
 
 
 def _tree_batch_body(body: Any) -> tuple[int, list[dict[str, Any]]]:
@@ -2373,13 +2378,15 @@ def create_app(
             job = jobs.get(request.path_params["job_id"])
             return JSONResponse(job.snapshot())
         except KeyError as exc:
-            return _error_response(str(exc), 404)
+            msg = str(exc.args[0]) if exc.args else str(exc)
+            return _error_response(msg, 404, code="recommend_job_not_found")
 
     async def stream_job_ep(request: Request) -> Response:
         try:
             job = jobs.get(request.path_params["job_id"])
         except KeyError as exc:
-            return _error_response(str(exc), 404)
+            msg = str(exc.args[0]) if exc.args else str(exc)
+            return _error_response(msg, 404, code="recommend_job_not_found")
 
         async def event_generator() -> AsyncIterator[str]:
             backlog, queue, done = job.subscribe()
@@ -2445,7 +2452,8 @@ def create_app(
                 },
             )
         except KeyError as exc:
-            return _error_response(str(exc), 404)
+            msg = str(exc.args[0]) if exc.args else str(exc)
+            return _error_response(msg, 404, code="recommend_job_not_found")
         except (WebInputError, ValueError) as exc:
             return _error_response(str(exc), 400)
 
@@ -2489,7 +2497,8 @@ def create_app(
             )
             return _attach_owner_cookie(response, request, owner_token)
         except KeyError as exc:
-            return _error_response(str(exc), 404)
+            msg = str(exc.args[0]) if exc.args else str(exc)
+            return _error_response(msg, 404, code="recommend_job_not_found")
         except (WebInputError, EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 

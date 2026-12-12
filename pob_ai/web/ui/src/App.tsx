@@ -2,6 +2,7 @@
 
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   Check,
   ChevronDown,
   ChevronUp,
@@ -51,16 +52,20 @@ import { useGameI18n } from "./gameI18n";
 import { LangToggle, useI18n } from "./i18n";
 import {
   buildShareUrl,
+  clearVariantOrigin,
   copyTextToClipboard,
   findRecentBuild,
   formatHistoryAction,
   loadRecentBuilds,
+  loadVariantOrigin,
   parseSessionIdFromLocation,
   parseShareCodeFromLocation,
   removeRecentBuild,
+  saveVariantOrigin,
   syncBrowserUrlForSession,
   upsertRecentBuild,
   type RecentBuildEntry,
+  type VariantOriginEntry,
   type WorkspaceTabId,
 } from "./sessionStorage";
 import { translatePobWarning } from "./validationI18n";
@@ -201,6 +206,7 @@ const MainApp: React.FC = () => {
   const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isSharedSession, setIsSharedSession] = useState(false);
+  const [variantOrigin, setVariantOrigin] = useState<VariantOriginEntry | null>(null);
   const [forkingBuild, setForkingBuild] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [recentErrors, setRecentErrors] = useState<string[]>([]);
@@ -454,7 +460,18 @@ const MainApp: React.FC = () => {
             es.close();
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (activeSessionIdRef.current !== targetSid) {
+            es.close();
+            return;
+          }
+          // 배포 재시작·TTL 만료로 작업이 사라진 경우 무한 재연결을 멈추고 재시도 안내 표시
+          if (err instanceof ApiError && err.status === 404) {
+            es.close();
+            setRecJob(null);
+            setRecError(formatApiError(err, isKo));
+          }
+        });
     };
     es.addEventListener("status", refresh);
     es.addEventListener("progress", refresh);
@@ -599,6 +616,7 @@ const MainApp: React.FC = () => {
     initialTab: TabId = "tree",
     knownCode?: string,
     replaceSessionId?: string,
+    opts?: { pushHistory?: boolean },
   ) => {
     resetTreeSync();
     configReqSeqRef.current += 1;
@@ -614,9 +632,12 @@ const MainApp: React.FC = () => {
     setEditingName(false);
     setBannerError(null);
     setIsSharedSession(isSessionShared(next.sessionId));
+    setVariantOrigin(loadVariantOrigin(next.sessionId));
     setActiveTab(initialTab);
     setAdvisorOpen(autoRecommend);
-    if (!isDbPath(window.location.pathname)) syncBrowserUrlForSession(next.sessionId);
+    if (!isDbPath(window.location.pathname)) {
+      syncBrowserUrlForSession(next.sessionId, { pushHistory: opts?.pushHistory });
+    }
     setRecentBuilds(
       upsertRecentBuild(
         {
@@ -645,6 +666,7 @@ const MainApp: React.FC = () => {
     announceRestore: boolean,
     fromDirectUrl = false,
     acceptsResult?: () => boolean,
+    pushHistory = false,
   ): Promise<void> => {
     try {
       const restored = await api.getSession(
@@ -652,7 +674,14 @@ const MainApp: React.FC = () => {
         fromDirectUrl ? { source: "share" } : undefined,
       );
       if (acceptsResult && !acceptsResult()) return;
-      handleLoaded(restored, false, fallbackEntry?.tab ?? "tree", fallbackEntry?.code);
+      handleLoaded(
+        restored,
+        false,
+        fallbackEntry?.tab ?? "tree",
+        fallbackEntry?.code,
+        undefined,
+        { pushHistory },
+      );
       if (announceRestore) {
         showToast(t("이전 작업 세션을 복구했습니다", "Restored previous session"), "ok");
       }
@@ -673,6 +702,7 @@ const MainApp: React.FC = () => {
           fallbackEntry.tab ?? "tree",
           fallbackEntry.code,
           sid,
+          { pushHistory },
         );
         showToast(
           t("로컬 백업에서 빌드를 복구했습니다", "Restored build from local backup"),
@@ -1295,6 +1325,7 @@ const MainApp: React.FC = () => {
     setAdvisorOpen(false);
     setEditingName(false);
     setIsSharedSession(false);
+    setVariantOrigin(null);
     closeMobileSheets();
     setBannerError(null);
     setRecentBuilds(loadRecentBuilds());
@@ -1335,19 +1366,111 @@ const MainApp: React.FC = () => {
 
   const handleOpenVariant = async (variant: VariantResult) => {
     if (!recJob) return;
+    const sourceSid = state?.sessionId ?? null;
+    const sourceName = state?.summary.name ?? "Build";
+    const tag =
+      recJob.result?.mode === "single" && recJob.result?.direction
+        ? recJob.result.direction.toUpperCase()
+        : variant.id.toUpperCase();
+    // 클릭 제스처 안에서 동기적으로 새 탭을 먼저 열어 브라우저 팝업 차단을 방지
+    let popup: Window | null = null;
+    try {
+      popup = window.open("", "_blank");
+      if (popup && popup.document) {
+        const loadingText = t(
+          "추천 빌드를 새 탭에서 여는 중...",
+          "Opening recommended build in a new tab...",
+        );
+        popup.document.title = `${BRAND_NAME} — ${loadingText}`;
+        popup.document.body.style.cssText =
+          "margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e0d12;color:#e6d3a7;font-family:system-ui,-apple-system,sans-serif;font-size:14px;";
+        popup.document.body.textContent = loadingText;
+      }
+    } catch {
+      popup = null;
+    }
     setBusy(true);
     setBannerError(null);
     try {
-      const tag =
-        recJob.result?.mode === "single" && recJob.result?.direction
-          ? recJob.result.direction.toUpperCase()
-          : variant.id.toUpperCase();
       const next = await api.openVariant(
         recJob.jobId,
         variant.id,
-        `${state?.summary.name ?? "Build"} [${tag}]`,
+        `${sourceName} [${tag}]`,
       );
-      handleLoaded(next, false, "tree");
+      if (sourceSid) {
+        saveVariantOrigin(next.sessionId, {
+          sessionId: sourceSid,
+          name: sourceName,
+          tag,
+          createdAt: Date.now(),
+        });
+      }
+      setRecentBuilds(
+        upsertRecentBuild({
+          sessionId: next.sessionId,
+          game: next.game,
+          name: next.summary.name,
+          className: next.summary.className,
+          ascendancy: next.summary.ascendClassName,
+          level: next.summary.level,
+          code: variant.code,
+          tab: "tree",
+          updatedAt: Date.now(),
+        }),
+      );
+      if (popup && !popup.closed) {
+        popup.location.replace(`/b/${encodeURIComponent(next.sessionId)}`);
+        try {
+          popup.opener = null;
+        } catch {
+          // 일부 브라우저 환경의 opener 초기화 제한은 무시
+        }
+        popup.focus();
+        showToast(
+          t(
+            "추천안을 새 탭에서 열었습니다. 현재 탭의 원본 빌드는 그대로 유지됩니다.",
+            "Opened recommendation in a new tab. Your original build stays intact here.",
+          ),
+          "ok",
+        );
+      } else {
+        handleLoaded(next, false, "tree", variant.code, undefined, { pushHistory: true });
+        showToast(
+          t(
+            "팝업이 차단되어 현재 탭에서 열었습니다. 상단 버튼이나 뒤로가기로 원본 빌드로 돌아갈 수 있습니다.",
+            "Popup blocked — opened in this tab. Use the top bar or browser Back to return to the original build.",
+          ),
+          "info",
+        );
+      }
+    } catch (err) {
+      if (popup && !popup.closed) {
+        try {
+          popup.close();
+        } catch {
+          // 안전 무시
+        }
+      }
+      setBannerError(formatApiError(err, isKo));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReturnToOriginal = async () => {
+    if (!variantOrigin || busy) return;
+    setBusy(true);
+    setBannerError(null);
+    try {
+      await restoreSessionById(
+        variantOrigin.sessionId,
+        findRecentBuild(variantOrigin.sessionId),
+        false,
+        false,
+        undefined,
+        true,
+      );
+      showToast(t("원본 빌드로 돌아왔습니다", "Returned to original build"), "ok");
     } catch (err) {
       setBannerError(formatApiError(err, isKo));
     } finally {
@@ -1868,6 +1991,43 @@ const MainApp: React.FC = () => {
           </button>
         </div>
       )}
+
+      {state &&
+        !dbOpen &&
+        !isSharedSession &&
+        variantOrigin &&
+        variantOrigin.sessionId !== state.sessionId && (
+          <div className="workspace-origin-strip" role="status">
+            <span>
+              {t(
+                `원본 빌드 '${variantOrigin.name}'에서 생성된 추천안입니다.`,
+                `Recommended variant opened from '${variantOrigin.name}'.`,
+              )}
+            </span>
+            <div className="workspace-origin-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-gold"
+                disabled={busy}
+                onClick={() => void handleReturnToOriginal()}
+              >
+                <ArrowLeft size={12} />
+                <span>{t("원본 빌드로 돌아가기", "Return to Original")}</span>
+              </button>
+              <button
+                type="button"
+                className="workspace-error-close"
+                aria-label={t("안내 닫기", "Dismiss notice")}
+                onClick={() => {
+                  clearVariantOrigin(state.sessionId);
+                  setVariantOrigin(null);
+                }}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
 
       {bannerError && (
         <div className="workspace-error-strip">

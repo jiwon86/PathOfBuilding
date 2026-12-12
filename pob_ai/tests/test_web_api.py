@@ -1823,6 +1823,14 @@ def test_poe1_full_web_pob_flow_and_recommend(item_artwork: ItemAssets) -> None:
         assert "<PathOfBuilding" in xml_res.text
         assert "attachment" in xml_res.headers.get("content-disposition", "")
 
+        # 만료·없는 추천 작업 조회 시 repr 따옴표 없는 명확한 404 코드 반환 검증
+        missing_job = client.get("/api/jobs/nonexistent_job_id")
+        assert missing_job.status_code == 404
+        missing_body = missing_job.json()
+        assert missing_body["code"] == "recommend_job_not_found"
+        assert not missing_body["error"].startswith("'")
+        assert not missing_body["error"].endswith("'")
+
         # 시세 JSON 없이 디바인 예산 전달 시 400 거부, 유효한 pricesData 동반 시 202 허용
         no_price_budget = client.post(
             f"/api/sessions/{sid}/recommend",

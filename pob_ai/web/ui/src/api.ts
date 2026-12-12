@@ -119,6 +119,16 @@ export function formatApiError(err: unknown, isKo: boolean): string {
           ? `Too many requests in a short time. Please try again in ~${waitSec}s.`
           : "Too many requests in a short time. Please try again shortly.";
     }
+    if (
+      err.code === "recommend_job_not_found" ||
+      (err.status === 404 &&
+        (err.message.includes("추천 작업을 찾을 수 없습니다") ||
+          err.message.includes("추천 작업이 만료")))
+    ) {
+      return isKo
+        ? "이전 빌드 추천 작업이 만료되었거나 서버 업데이트로 초기화되었습니다. 추천을 다시 실행해 주세요."
+        : "This build recommendation job expired or was reset by a server update. Please run the recommendation again.";
+    }
     if (err.status === 502 || err.status === 504) {
       return isKo
         ? "서버 응답이 지연되고 있습니다. 접속자가 몰린 상태일 수 있으니 잠시 후 다시 시도해 주세요."

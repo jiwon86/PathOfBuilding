@@ -493,6 +493,105 @@ textarea {
   box-shadow: inset 0 0 0 1px rgba(200, 165, 103, 0.35);
 }
 
+/* 추천 장비 변경 목록 · 가상 크래프팅 희귀 배지 및 기준 안내 */
+.rec-gear-list {
+  margin: 4px 0 0 16px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rec-gear-row {
+  line-height: 1.45;
+}
+
+.rec-gear-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.rec-rare-name {
+  color: #f3d27a;
+}
+
+.rec-synthetic-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 3px;
+  color: #f3d27a;
+  background: rgba(243, 210, 122, 0.12);
+  border: 1px solid rgba(243, 210, 122, 0.34);
+}
+
+.rec-synthetic-badge.is-magic {
+  color: #8cb4ff;
+  background: rgba(140, 180, 255, 0.12);
+  border-color: rgba(140, 180, 255, 0.34);
+}
+
+.rec-rare-mods {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.rec-rare-mods summary {
+  cursor: pointer;
+  color: var(--gold-bright);
+  user-select: none;
+  display: inline-block;
+}
+
+.rec-rare-mods ul {
+  margin: 4px 0 2px 14px;
+  padding: 6px 8px;
+  border-left: 2px solid rgba(243, 210, 122, 0.35);
+  background: rgba(255, 255, 255, 0.025);
+  border-radius: 0 4px 4px 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: #cfd8e3;
+}
+
+.rec-synthetic-guide {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(200, 165, 103, 0.28);
+  background: rgba(200, 165, 103, 0.07);
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #d6d0c4;
+}
+
+.rec-synthetic-guide-icon {
+  color: var(--gold);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.rec-synthetic-guide strong {
+  display: block;
+  color: var(--gold-bright);
+  margin-bottom: 2px;
+  font-size: 11.5px;
+}
+
+.rec-synthetic-guide p {
+  margin: 0;
+}
+
 /* 다각도 방향성 탐색 바 및 방향성 제안 카드 */
 .direction-pill-row {
   display: flex;
@@ -2645,6 +2744,26 @@ table.cmp-table th {
   background: linear-gradient(90deg, rgba(28, 24, 16, 0.96), rgba(20, 26, 36, 0.96));
   border-bottom: 1px solid rgba(200, 155, 60, 0.35);
   flex-shrink: 0;
+}
+
+.workspace-origin-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: #d7e4f2;
+  background: linear-gradient(90deg, rgba(18, 25, 34, 0.96), rgba(26, 22, 16, 0.96));
+  border-bottom: 1px solid rgba(110, 158, 198, 0.32);
+  flex-shrink: 0;
+}
+
+.workspace-origin-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .workspace-error-close {

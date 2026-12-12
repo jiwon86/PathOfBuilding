@@ -97,13 +97,25 @@ const ELE_KO: Record<string, string> = {
   chaos: "카오스",
 };
 
+export function translateSlotName(slot: string): string {
+  const trimmed = slot.trim();
+  if (!trimmed) return trimmed;
+  if (SLOT_KO[trimmed]) return SLOT_KO[trimmed];
+  let m = trimmed.match(/^Jewel\s+(\d+)$/i);
+  if (m) return `주얼 ${m[1]}`;
+  m = trimmed.match(/^Abyssal Socket\s+(\d+)$/i);
+  if (m) return `심연 소켓 ${m[1]}`;
+  m = trimmed.match(/^(.+?)\s+Abyssal Socket\s+(\d+)$/i);
+  if (m) return `${SLOT_KO[m[1].trim()] ?? m[1].trim()} 심연 소켓 ${m[2]}`;
+  m = trimmed.match(/^(.+?)\s+Socket\s+(\d+)$/i);
+  if (m) return `${SLOT_KO[m[1].trim()] ?? m[1].trim()} 소켓 ${m[2]}`;
+  return trimmed;
+}
+
 function translateSlotList(raw: string): string {
   return raw
     .split(",")
-    .map((part) => {
-      const trimmed = part.trim();
-      return SLOT_KO[trimmed] ?? trimmed;
-    })
+    .map((part) => translateSlotName(part))
     .join(", ");
 }
 

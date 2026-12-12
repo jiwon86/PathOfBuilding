@@ -1,6 +1,6 @@
 // PoB 첨부 후 빠른 핵심 1안 추천 + 다각도 빌드 방향성 제시(및 선택적 3안 비교) 대시보드
 
-import React, { useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Check,
   Compass,
@@ -10,6 +10,7 @@ import {
   FileCode2,
   GitCompare,
   HeartPulse,
+  Info,
   Play,
   Shield,
   Scale,
@@ -22,6 +23,14 @@ import { api } from "../api";
 import { useCompactWorkspace } from "./TabDetailSurface";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
+import {
+  parseRecommendEquipmentItem,
+  translateDamageMetric,
+  translateRecommendDirection,
+  translateRecommendProgress,
+  translateRecommendReason,
+  translateRecommendSlot,
+} from "../recommendI18n";
 import type {
   RecommendDirectionEvidence,
   RecommendDirectionId,
@@ -157,14 +166,6 @@ function fmtNum(val: unknown, nonfinite?: string): string {
   return val.toFixed(2);
 }
 
-function itemDisplayName(
-  item?: { name?: string; title?: string; baseName?: string } | null,
-  isKo = true,
-): string {
-  if (!item) return isKo ? "(비어 있음)" : "(Empty)";
-  return item.title || item.name || item.baseName || (isKo ? "(아이템)" : "(Item)");
-}
-
 function fmtDelta(base: unknown, delta: unknown): { text: string; cls: string } {
   if (typeof delta !== "number" || !Number.isFinite(delta)) {
     return { text: "-", cls: "delta-zero" };
@@ -196,7 +197,11 @@ export const RecommendCompareView: React.FC<Props> = ({
   const { isKo, t } = useI18n();
   const mobile = useCompactWorkspace();
   const [comparisonId, setComparisonId] = useState<string>();
-  const { translateGem, translateItemName } = useGameI18n();
+  const { translateGem, translateItemName, translateNodeName, translateStatLine } = useGameI18n();
+  const recI18nHelpers = useMemo(
+    () => ({ game, translateGem, translateItemName, translateNodeName, translateStatLine }),
+    [game, translateGem, translateItemName, translateNodeName, translateStatLine],
+  );
   const [maxDivines, setMaxDivines] = useState("");
   const [maxItemDivines, setMaxItemDivines] = useState("");
   const [selectedDirection, setSelectedDirection] = useState<RecommendDirectionId>("balanced");
@@ -288,7 +293,10 @@ export const RecommendCompareView: React.FC<Props> = ({
   };
 
   const damageLabel = result?.original.damageStat
-    ? t(`주력 피해 (${result.original.damageStat})`, `Primary Damage (${result.original.damageStat})`)
+    ? t(
+        `주력 피해 (${translateDamageMetric(result.original.damageStat, true)})`,
+        `Primary Damage (${result.original.damageStat})`,
+      )
     : t("주력 피해 (DPS)", "Primary Damage (DPS)");
 
   const statRows: Array<{ key: string; label: string }> = [
@@ -540,22 +548,21 @@ export const RecommendCompareView: React.FC<Props> = ({
             <div className="progress-log">
               {job.progress.map((ev) => {
                 const rawMsg = String(ev.data.message || ev.data.error || ev.event);
-                const localizedMsg = isKo
-                  ? rawMsg
-                  : rawMsg
-                      .replace(
-                        /^(POE[12]) 전용 엔진에서 추천안 실측을 시작합니다\.\.\.$/,
-                        "Starting measured build recommendation in the dedicated $1 engine...",
-                      )
-                      .replace(
-                        /^(POE[12]) 전용 엔진에서 안정형·균형형·엔드게임형 추천안 실측을 시작합니다\.\.\.$/,
-                        "Starting Safe, Balanced, and Endgame evaluations in the dedicated $1 engine...",
-                      )
-                      .replace(/^최적화 워커 대기 중\.\.\.$/, "Waiting for an optimization worker...");
+                const localizedMsg = translateRecommendProgress(rawMsg, recI18nHelpers, isKo);
+                const variantTag = ev.data.variantId
+                  ? isKo
+                    ? ev.data.variantId === "safe"
+                      ? "[안정형] "
+                      : ev.data.variantId === "balanced"
+                        ? "[균형형] "
+                        : ev.data.variantId === "endgame"
+                          ? "[엔드게임] "
+                          : `[${String(ev.data.variantId).toUpperCase()}] `
+                    : `[${String(ev.data.variantId).toUpperCase()}] `
+                  : "";
                 return (
                   <div key={ev.seq}>
-                    [{ev.seq}]{" "}
-                    {ev.data.variantId ? `[${String(ev.data.variantId).toUpperCase()}] ` : ""}
+                    [{ev.seq}] {variantTag}
                     {localizedMsg}
                   </div>
                 );
@@ -737,7 +744,7 @@ export const RecommendCompareView: React.FC<Props> = ({
                         borderRadius: 6,
                       }}
                     >
-                      {v.reason}
+                      {translateRecommendReason(v.reason, recI18nHelpers, isKo)}
                     </div>
                   )}
 
@@ -756,29 +763,101 @@ export const RecommendCompareView: React.FC<Props> = ({
                       </span>
                     </div>
 
-                    {eqChanges.length > 0 && (
-                      <div>
-                        <strong style={{ color: "var(--gold)" }}>
-                          {t(`장비 변경 (${eqChanges.length}건)`, `Gear Changes (${eqChanges.length})`)}
-                        </strong>
-                        <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
-                          {eqChanges.slice(0, 6).map((c, idx) => (
-                            <li key={idx}>
-                              <strong>{c.slot}</strong>:{" "}
-                              {c.before
-                                ? translateItemName(game, itemDisplayName(c.before, isKo)).text
-                                : t("(비어 있음)", "(Empty)")}{" "}
-                              →{" "}
-                              <strong>
-                                {c.after
-                                  ? translateItemName(game, itemDisplayName(c.after, isKo)).text
-                                  : t("(비어 있음)", "(Empty)")}
-                              </strong>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
+                    {eqChanges.length > 0 && (() => {
+                      const parsedEq = eqChanges.slice(0, 6).map((c) => ({
+                        change: c,
+                        before: parseRecommendEquipmentItem(c.before, c.slot, recI18nHelpers, isKo),
+                        after: parseRecommendEquipmentItem(c.after, c.slot, recI18nHelpers, isKo),
+                      }));
+                      const hasSyntheticGear = parsedEq.some(
+                        (row) => row.after.isSyntheticRare || row.after.isSyntheticMagic,
+                      );
+                      const isEndgameTier = v.id === "endgame";
+                      return (
+                        <div>
+                          <strong style={{ color: "var(--gold)" }}>
+                            {t(`장비 변경 (${eqChanges.length}건)`, `Gear Changes (${eqChanges.length})`)}
+                          </strong>
+                          <ul className="rec-gear-list">
+                            {parsedEq.map(({ change: c, before, after }, idx) => {
+                              const isSynthetic = after.isSyntheticRare || after.isSyntheticMagic;
+                              const modLines = [...after.implicits, ...after.explicits];
+                              return (
+                                <li key={idx} className="rec-gear-row">
+                                  <div className="rec-gear-line">
+                                    <strong>{translateRecommendSlot(c.slot, isKo)}</strong>:{" "}
+                                    <span>{before.displayName}</span> →{" "}
+                                    <strong className={after.isSyntheticRare ? "rec-rare-name" : undefined}>
+                                      {after.displayName}
+                                    </strong>
+                                    {after.isSyntheticRare && (
+                                      <span
+                                        className="rec-synthetic-badge"
+                                        title={t(
+                                          "거래소 실매물이 아니라 PoB 어픽스 풀에서 빌드 효율이 가장 높은 목표 옵션 조합으로 자동 생성된 가상 희귀 장비입니다.",
+                                          "Synthetic target rare crafted from PoB's affix pool (not a live trade listing).",
+                                        )}
+                                      >
+                                        {t("목표 희귀 (가상 크래프팅)", "Target Rare (Crafted)")}
+                                        {after.itemLevel ? ` · ilvl ${after.itemLevel}` : ""}
+                                      </span>
+                                    )}
+                                    {!after.isSyntheticRare && after.isSyntheticMagic && (
+                                      <span className="rec-synthetic-badge is-magic">
+                                        {t("목표 마법 (가상 크래프팅)", "Target Magic (Crafted)")}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {isSynthetic && modLines.length > 0 && (
+                                    <details
+                                      className="rec-rare-mods"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <summary>
+                                        {t(
+                                          `목표 옵션 보기 (${modLines.length}줄)`,
+                                          `View target affixes (${modLines.length} lines)`,
+                                        )}
+                                      </summary>
+                                      <ul>
+                                        {modLines.map((line, mIdx) => (
+                                          <li key={mIdx}>{line}</li>
+                                        ))}
+                                      </ul>
+                                    </details>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                          {hasSyntheticGear && (
+                            <div
+                              className="rec-synthetic-guide"
+                              role="note"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <Info size={13} className="rec-synthetic-guide-icon" />
+                              <div>
+                                <strong>
+                                  {t("추천 희귀·마법 장비 생성 기준 안내", "How Recommended Rare/Magic Gear Is Generated")}
+                                </strong>
+                                <p>
+                                  {isEndgameTier
+                                    ? t(
+                                        "거래소 실매물이 아니라 PoB 어픽스 풀 기준(ilvl 86 · 1티어 최상급 롤 · 작업대/엘드리치 포함)으로 현재 빌드 효율을 극대화하는 종결 목표 옵션 예시입니다. 거래소에서 동일 매물을 찾기보다 핵심 유효 옵션을 추려 검색하거나 크래프팅 목표치로 참고해 주세요.",
+                                        "Not a live trade listing. Synthesized from PoB's affix pool (ilvl 86 · T1 max roll · bench/eldritch enabled) as an endgame target template. Use its key mods as a trade filter or crafting target.",
+                                      )
+                                    : t(
+                                        "거래소 실매물이 아니라 PoB 어픽스 풀 기준(기본 ilvl 84 · 2티어 · 중간 롤 50% · 접두 3 / 접미 3)으로 현재 빌드 효율을 가장 크게 올리는 목표 옵션 예시입니다. 옵션 전체를 그대로 거래소에 검색하기보다 핵심 유효 옵션 2~3개를 추려 검색하거나 크래프팅 가이드로 활용해 주세요.",
+                                        "Not a live trade listing. Synthesized from PoB's affix pool (default ilvl 84 · Tier 2 · mid roll 50% · 3 prefixes / 3 suffixes) to maximize your build's efficiency. Pick the top 2–3 core mods for trade search or use it as a crafting guide.",
+                                      )}
+                                </p>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {runeChanges.length > 0 && (
                       <div>
@@ -791,7 +870,7 @@ export const RecommendCompareView: React.FC<Props> = ({
                         <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
                           {runeChanges.slice(0, 5).map((r, idx) => (
                             <li key={idx}>
-                              <strong>{r.slot}</strong>:{" "}
+                              <strong>{translateRecommendSlot(r.slot, isKo)}</strong>:{" "}
                               {(r.after ?? []).length > 0
                                 ? (r.after ?? [])
                                     .map((name) => translateItemName(game, name).text)
@@ -894,12 +973,16 @@ export const RecommendCompareView: React.FC<Props> = ({
                   >
                     <button
                       className="btn btn-gold btn-sm"
+                      title={t(
+                        "현재 원본 빌드는 그대로 유지하고, 이 추천안을 새 탭에서 편집할 수 있게 엽니다",
+                        "Keep your original build here and open this recommended build in a new tab",
+                      )}
                       onClick={(e) => {
                         e.stopPropagation();
                         onOpenVariant(v);
                       }}
                     >
-                      <ExternalLink size={13} /> {t("웹 PoB로 열기", "Open in Web PoB")}
+                      <ExternalLink size={13} /> {t("새 탭에서 열기", "Open in New Tab")}
                     </button>
                     <button
                       className={`btn btn-sm ${isSelectedCard ? "btn-gold" : ""}`}
@@ -979,7 +1062,8 @@ export const RecommendCompareView: React.FC<Props> = ({
               </div>
 
               <div className={compact ? "direction-stack" : "direction-grid"}>
-                {result.directions.map((dir) => {
+                {result.directions.map((rawDir) => {
+                  const dir = translateRecommendDirection(rawDir, recI18nHelpers, isKo);
                   const dirKey = dir.id as RecommendDirectionId;
                   const meta = DIRECTION_META[dirKey];
                   const isCurrentDir = result.direction === dir.id;

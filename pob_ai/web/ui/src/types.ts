@@ -844,8 +844,8 @@ export interface TreeAssetManifest {
 export interface EquipmentChangeItem {
   slot: string;
   kind?: string;
-  before?: { name?: string; title?: string; baseName?: string; runes?: string[] } | null;
-  after?: { name?: string; title?: string; baseName?: string; runes?: string[] } | null;
+  before?: { name?: string; title?: string; baseName?: string; runes?: string[]; raw?: string } | null;
+  after?: { name?: string; title?: string; baseName?: string; runes?: string[]; raw?: string } | null;
 }
 
 export interface VariantResult {

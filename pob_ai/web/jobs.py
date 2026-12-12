@@ -507,5 +507,7 @@ class RecommendJobManager:
             if job_id in self._completed:
                 self._completed.move_to_end(job_id)
         if job is None:
-            raise KeyError(f"추천 작업을 찾을 수 없습니다: {job_id}")
+            raise KeyError(
+                f"추천 작업이 만료되었거나 서버 업데이트로 종료되었습니다 ({job_id}). 추천을 다시 실행해 주세요."
+            )
         return job
