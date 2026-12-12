@@ -23,6 +23,11 @@ services:
       POB_ADMIN_TOKEN: "${POB_ADMIN_TOKEN:-}"
       POB_TRUST_PROXY: "${POB_TRUST_PROXY:-}"
       POB_FEEDBACK_WEBHOOK_URL: "${POB_FEEDBACK_WEBHOOK_URL:-}"
+      # Google OAuth 2.0 로그인 설정 (미설정 시 로그인 UI 자동 비활성)
+      POB_GOOGLE_CLIENT_ID: "${POB_GOOGLE_CLIENT_ID:-}"
+      POB_GOOGLE_CLIENT_SECRET: "${POB_GOOGLE_CLIENT_SECRET:-}"
+      POB_PUBLIC_ORIGIN: "${POB_PUBLIC_ORIGIN:-}"
+      POB_USER_BUILD_LIMIT: "${POB_USER_BUILD_LIMIT:-50}"
     ports:
       - "127.0.0.1:8765:8765"
     init: true

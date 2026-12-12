@@ -3,6 +3,42 @@
 export type GameId = "poe1" | "poe2";
 export type GameSelection = "auto" | GameId;
 
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  avatarUrl?: string | null;
+}
+
+export interface AuthStatus {
+  enabled: boolean;
+  user: AuthUser | null;
+  buildCount: number;
+  buildLimit: number;
+}
+
+export interface AccountBuildEntry {
+  sessionId: string;
+  revision: number;
+  name: string;
+  game: GameId;
+  summary: {
+    className?: string;
+    ascendClassName?: string;
+    level?: number;
+    treeVersion?: string;
+    shareStats?: Record<string, number>;
+  };
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MyBuildsResponse {
+  builds: AccountBuildEntry[];
+  count: number;
+  limit: number;
+}
+
 export interface Finding {
   rule: string;
   weight: "error" | "caution" | "note";

@@ -6,6 +6,7 @@ import React, {
 import {
   ArrowRight,
   Clock,
+  Cloud,
   FileCode2,
   Link2,
   Loader2,
@@ -24,7 +25,16 @@ import {
   formatRelativeTime,
   type RecentBuildEntry,
 } from "../sessionStorage";
-import type { BuildState, FeedbackKind, GameCatalogue, GameId, ServerCapacity } from "../types";
+import type {
+  AccountBuildEntry,
+  AuthStatus,
+  BuildState,
+  FeedbackKind,
+  GameCatalogue,
+  GameId,
+  ServerCapacity,
+} from "../types";
+import { AccountControl } from "./AccountMenu";
 import { PoeBrandEmblem, PoeFeedbackScrollIcon } from "./PoeIcons";
 
 // Three.js 3D 성운 패시브 트리 성좌 & 실시간 AI 탐색 광맥 배경
@@ -73,6 +83,10 @@ interface Props {
   pobVersions?: { poe1?: string | null; poe2?: string | null };
   serverCapacity?: ServerCapacity | null;
   recentBuilds: RecentBuildEntry[];
+  auth?: AuthStatus | null;
+  accountBuilds?: AccountBuildEntry[];
+  onOpenMyBuilds?: () => void;
+  onOpenAccountBuild?: (entry: AccountBuildEntry) => Promise<void>;
   onLoaded: (state: BuildState, autoRecommend?: boolean) => void;
   onResumeRecent: (entry: RecentBuildEntry) => Promise<void>;
   onRemoveRecent: (sessionId: string) => void;
@@ -98,6 +112,10 @@ export const HeroIndex: React.FC<Props> = ({
   pobVersions,
   serverCapacity,
   recentBuilds,
+  auth = null,
+  accountBuilds = [],
+  onOpenMyBuilds,
+  onOpenAccountBuild,
   onLoaded,
   onOpenDb,
   onResumeRecent,
@@ -307,6 +325,13 @@ export const HeroIndex: React.FC<Props> = ({
             </div>
           )}
           <DbLink onOpen={onOpenDb} />
+          {onOpenMyBuilds && (
+            <AccountControl
+              auth={auth}
+              buildCount={accountBuilds.length}
+              onOpenBuilds={onOpenMyBuilds}
+            />
+          )}
           <LangToggle />
         </div>
       </header>
@@ -568,8 +593,92 @@ export const HeroIndex: React.FC<Props> = ({
 
           {error && <div className="error-banner" style={{ marginTop: 12 }}>{error}</div>}
 
+          {/* 로그인 계정에 저장된 빌드 1클릭 이어쓰기 스트립 */}
+          {auth?.user && accountBuilds.length > 0 && onOpenAccountBuild && (
+            <section
+              className="index-recent-strip index-account-strip"
+              aria-label={t("내 계정 빌드", "My Saved Builds")}
+            >
+              <div className="index-recent-head">
+                <span className="index-recent-title">
+                  <Cloud size={12} color="var(--gold)" />
+                  {t(
+                    `내 계정 빌드 (${accountBuilds.length}/${auth.buildLimit})`,
+                    `My Account Builds (${accountBuilds.length}/${auth.buildLimit})`,
+                  )}
+                </span>
+                {onOpenMyBuilds && (
+                  <button
+                    type="button"
+                    className="index-account-manage-btn"
+                    onClick={onOpenMyBuilds}
+                  >
+                    {t("전체 관리", "Manage All")}
+                  </button>
+                )}
+              </div>
+              <div className="index-recent-grid">
+                {accountBuilds.slice(0, 6).map((entry) => {
+                  const isItemBusy = loadingRecentSid === entry.sessionId;
+                  const roleRaw =
+                    entry.summary?.ascendClassName && entry.summary.ascendClassName !== "None"
+                      ? entry.summary.ascendClassName
+                      : entry.summary?.className ?? "";
+                  const roleLabel = roleRaw ? translateClass(entry.game, roleRaw).text : "";
+                  return (
+                    <div
+                      key={entry.sessionId}
+                      className={`index-recent-card is-account ${isItemBusy ? "is-loading" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="index-recent-main"
+                        disabled={busy}
+                        onClick={async () => {
+                          setLoadingMode("recent");
+                          setLoadingRecentSid(entry.sessionId);
+                          setError(null);
+                          try {
+                            await onOpenAccountBuild(entry);
+                          } catch (err) {
+                            setError(formatApiError(err, isKo));
+                          } finally {
+                            setLoadingMode(null);
+                            setLoadingRecentSid(null);
+                          }
+                        }}
+                        title={t(`${entry.name} 이어서 편집`, `Continue editing ${entry.name}`)}
+                      >
+                        <div className="index-recent-top">
+                          <span className={`game-badge ${entry.game}`}>
+                            {entry.game === "poe2" ? "PoE 2" : "PoE 1"}
+                          </span>
+                          <span className="index-recent-name">{entry.name}</span>
+                          {isItemBusy && <Loader2 size={12} className="spin" />}
+                        </div>
+                        <div className="index-recent-meta">
+                          <span>
+                            Lv.{entry.summary?.level ?? 90}
+                            {roleLabel ? ` · ${roleLabel}` : ""}
+                          </span>
+                          <span>{formatRelativeTime(entry.updatedAt * 1000, isKo)}</span>
+                        </div>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
           {/* 최근 작업한 빌드 1클릭 복원 스트립 */}
-          {recentBuilds.length > 0 && (
+          {(() => {
+            const accountIds = new Set(accountBuilds.map((b) => b.sessionId));
+            const guestRecents = auth?.user
+              ? recentBuilds.filter((r) => !accountIds.has(r.sessionId))
+              : recentBuilds;
+            if (guestRecents.length === 0) return null;
+            return (
             <section
               className="index-recent-strip"
               aria-label={t("최근 작업한 빌드", "Recent Builds")}
@@ -584,7 +693,7 @@ export const HeroIndex: React.FC<Props> = ({
                 </span>
               </div>
               <div className="index-recent-grid">
-                {recentBuilds.map((entry) => {
+                {guestRecents.map((entry) => {
                   const isItemBusy = loadingRecentSid === entry.sessionId;
                   const roleLabel =
                     entry.ascendancy && entry.ascendancy !== "None"
@@ -640,7 +749,8 @@ export const HeroIndex: React.FC<Props> = ({
                 })}
               </div>
             </section>
-          )}
+            );
+          })()}
         </form>
       </main>
 

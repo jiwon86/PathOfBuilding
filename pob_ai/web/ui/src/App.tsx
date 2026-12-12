@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Cloud,
   Copy,
   Home,
   Layers,
@@ -18,7 +19,17 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { ApiError, api, formatApiError, isSessionShared, setSessionForkListener } from "./api";
+import {
+  ApiError,
+  api,
+  clearSessionAccessCache,
+  formatApiError,
+  getSessionScope,
+  isSessionShared,
+  setSessionForkListener,
+  type SessionScope,
+} from "./api";
+import { AccountControl, MyBuildsDrawer } from "./components/AccountMenu";
 import { DbLink } from "./db/DbLink";
 import { isDbPath, removeBuildParams } from "./db/route";
 import { BRAND_NAME, BRAND_STAGE } from "./brand";
@@ -70,6 +81,8 @@ import {
 } from "./sessionStorage";
 import { translatePobWarning } from "./validationI18n";
 import type {
+  AccountBuildEntry,
+  AuthStatus,
   BuildState,
   FeedbackKind,
   GameCatalogue,
@@ -206,8 +219,14 @@ const MainApp: React.FC = () => {
   const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isSharedSession, setIsSharedSession] = useState(false);
+  const [sessionScope, setSessionScope] = useState<SessionScope | null>(null);
   const [variantOrigin, setVariantOrigin] = useState<VariantOriginEntry | null>(null);
   const [forkingBuild, setForkingBuild] = useState(false);
+  const [claimingBuild, setClaimingBuild] = useState(false);
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [accountBuilds, setAccountBuilds] = useState<AccountBuildEntry[]>([]);
+  const [accountBuildsLoading, setAccountBuildsLoading] = useState(false);
+  const [myBuildsOpen, setMyBuildsOpen] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [recentErrors, setRecentErrors] = useState<string[]>([]);
   const [presetManagerScope, setPresetManagerScope] = useState<PresetScope | null>(null);
@@ -310,13 +329,68 @@ const MainApp: React.FC = () => {
       .catch(() => {});
   };
 
+  const refreshAccountBuilds = async () => {
+    setAccountBuildsLoading(true);
+    try {
+      const res = await api.myBuilds();
+      setAccountBuilds(res.builds);
+      setAuth((prev) =>
+        prev ? { ...prev, buildCount: res.count, buildLimit: res.limit } : prev,
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAccountBuilds([]);
+        setAuth((prev) => (prev ? { ...prev, user: null, buildCount: 0 } : prev));
+      }
+    } finally {
+      setAccountBuildsLoading(false);
+    }
+  };
+
+  const refreshAuth = async () => {
+    try {
+      const status = await api.authMe();
+      setAuth(status);
+      if (status.user) {
+        void refreshAccountBuilds();
+      } else {
+        setAccountBuilds([]);
+      }
+    } catch {
+      // 인증 상태 조회 실패 시 게스트 모드로 안전 유지
+    }
+  };
+
   useEffect(() => {
     refreshHealth();
+    void refreshAuth();
+    // Google OAuth 콜백 오류 쿼리 파라미터 처리 후 주소창 정리
+    try {
+      const url = new URL(window.location.href);
+      const authErr = url.searchParams.get("auth_error");
+      if (authErr) {
+        url.searchParams.delete("auth_error");
+        window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+        const msg =
+          authErr === "cancelled"
+            ? t("Google 로그인이 취소되었습니다.", "Google sign-in was cancelled.")
+            : authErr === "invalid_state"
+              ? t("로그인 요청이 만료되었습니다. 다시 시도해 주세요.", "Sign-in session expired. Please try again.")
+              : authErr === "not_configured"
+                ? t("Google 로그인이 아직 서버에 설정되지 않았습니다.", "Google sign-in is not configured on this server yet.")
+                : t("Google 로그인 중 오류가 발생했습니다. 다시 시도해 주세요.", "Google sign-in failed. Please try again.");
+        setBannerError(msg);
+      }
+    } catch {
+      // 안전 무시
+    }
     return () => {
       sseRef.current?.close();
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
       if (shareCopyTimerRef.current !== null) window.clearTimeout(shareCopyTimerRef.current);
     };
+    // 최초 마운트 시 1회 실행
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // 홈 화면이거나 추천 대기열/워커 포화 안내가 떠 있을 때만 20초 간격으로 수용량 상태를 갱신
@@ -632,7 +706,11 @@ const MainApp: React.FC = () => {
     setEditingName(false);
     setBannerError(null);
     setIsSharedSession(isSessionShared(next.sessionId));
+    setSessionScope(getSessionScope(next.sessionId));
     setVariantOrigin(loadVariantOrigin(next.sessionId));
+    if (getSessionScope(next.sessionId) === "account") {
+      void refreshAccountBuilds();
+    }
     setActiveTab(initialTab);
     setAdvisorOpen(autoRecommend);
     if (!isDbPath(window.location.pathname)) {
@@ -804,6 +882,10 @@ const MainApp: React.FC = () => {
       const finalState = applied ?? forked;
       applyServerState(finalState);
       setIsSharedSession(false);
+      setSessionScope(getSessionScope(finalState.sessionId));
+      if (getSessionScope(finalState.sessionId) === "account") {
+        void refreshAccountBuilds();
+      }
       if (!isDbPath(window.location.pathname)) {
         syncBrowserUrlForSession(finalState.sessionId);
       }
@@ -1325,6 +1407,7 @@ const MainApp: React.FC = () => {
     setAdvisorOpen(false);
     setEditingName(false);
     setIsSharedSession(false);
+    setSessionScope(null);
     setVariantOrigin(null);
     closeMobileSheets();
     setBannerError(null);
@@ -1455,6 +1538,75 @@ const MainApp: React.FC = () => {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleOpenAccountBuild = async (entry: AccountBuildEntry) => {
+    setMyBuildsOpen(false);
+    setBusy(true);
+    setBannerError(null);
+    try {
+      await restoreSessionById(
+        entry.sessionId,
+        findRecentBuild(entry.sessionId),
+        false,
+        false,
+        undefined,
+        true,
+      );
+      if (dbOpen) {
+        setAddress(`/b/${encodeURIComponent(entry.sessionId)}`);
+      }
+    } catch (err) {
+      setBannerError(formatApiError(err, isKo));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAccountBuild = async (sid: string) => {
+    await api.deleteSession(sid);
+    setAccountBuilds((prev) => prev.filter((item) => item.sessionId !== sid));
+    setRecentBuilds(removeRecentBuild(sid));
+    setAuth((prev) =>
+      prev ? { ...prev, buildCount: Math.max(0, prev.buildCount - 1) } : prev,
+    );
+    if (activeSessionIdRef.current === sid) {
+      handleGoHome();
+    }
+    showToast(t("내 계정에서 빌드를 삭제했습니다", "Deleted build from your account"), "ok");
+  };
+
+  const handleClaimCurrentBuild = async () => {
+    if (!state || !auth?.user || claimingBuild || busy) return;
+    setClaimingBuild(true);
+    setBannerError(null);
+    try {
+      await api.claimSession(state.sessionId);
+      setSessionScope("account");
+      setIsSharedSession(false);
+      await refreshAccountBuilds();
+      showToast(
+        t("이 빌드를 내 Google 계정에 저장했습니다", "Saved this build to your Google account"),
+        "ok",
+      );
+    } catch (err) {
+      setBannerError(formatApiError(err, isKo));
+    } finally {
+      setClaimingBuild(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await api.authLogout();
+    clearSessionAccessCache();
+    setAuth((prev) => (prev ? { ...prev, user: null, buildCount: 0 } : prev));
+    setAccountBuilds([]);
+    setMyBuildsOpen(false);
+    if (state && sessionScope === "account") {
+      setIsSharedSession(true);
+      setSessionScope("shared");
+    }
+    showToast(t("로그아웃했습니다", "Signed out"), "info");
   };
 
   const handleReturnToOriginal = async () => {
@@ -1894,6 +2046,17 @@ const MainApp: React.FC = () => {
               </button>
             </div>
             <div className="topbar-desktop-only">
+              <AccountControl
+                auth={auth}
+                buildCount={accountBuilds.length}
+                compact
+                onOpenBuilds={() => {
+                  setMyBuildsOpen(true);
+                  void refreshAccountBuilds();
+                }}
+              />
+            </div>
+            <div className="topbar-desktop-only">
               <LangToggle />
             </div>
             <button
@@ -1975,10 +2138,15 @@ const MainApp: React.FC = () => {
       {state && !dbOpen && isSharedSession && (
         <div className="workspace-shared-strip" role="status">
           <span>
-            {t(
-              "공유된 빌드를 보고 있습니다. 수정하면 나만의 복사본이 자동으로 생성되며 원본은 변경되지 않습니다.",
-              "Viewing a shared build. Any edit creates your own copy and leaves the original untouched.",
-            )}
+            {auth?.user
+              ? t(
+                  "공유된 빌드를 보고 있습니다. 수정하면 내 계정의 복사본으로 자동 저장되며 원본은 변경되지 않습니다.",
+                  "Viewing a shared build. Any edit automatically saves a copy to your account without changing the original.",
+                )
+              : t(
+                  "공유된 빌드를 보고 있습니다. 수정하면 나만의 복사본이 자동으로 생성되며 원본은 변경되지 않습니다.",
+                  "Viewing a shared build. Any edit creates your own copy and leaves the original untouched.",
+                )}
           </span>
           <button
             type="button"
@@ -1987,7 +2155,31 @@ const MainApp: React.FC = () => {
             onClick={() => void handleManualFork()}
           >
             {forkingBuild ? <Loader2 size={12} className="spin" /> : null}
-            <span>{t("내 빌드로 복제", "Fork My Copy")}</span>
+            <span>
+              {auth?.user
+                ? t("내 계정에 복제", "Fork to My Account")
+                : t("내 빌드로 복제", "Fork My Copy")}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {state && !dbOpen && !isSharedSession && auth?.user && sessionScope === "guest" && (
+        <div className="workspace-claim-strip" role="status">
+          <span>
+            {t(
+              "이 빌드는 현재 브라우저에만 임시 저장되어 있습니다. 계정에 저장하면 PC·모바일 어디서든 이어서 편집할 수 있습니다.",
+              "This build is stored only in this browser. Save it to your account to keep editing from any device.",
+            )}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-gold"
+            disabled={busy || claimingBuild}
+            onClick={() => void handleClaimCurrentBuild()}
+          >
+            {claimingBuild ? <Loader2 size={12} className="spin" /> : <Cloud size={12} />}
+            <span>{t("내 Google 계정에 저장", "Save to My Account")}</span>
           </button>
         </div>
       )}
@@ -2107,6 +2299,13 @@ const MainApp: React.FC = () => {
             pobVersions={pobVersions}
             serverCapacity={serverCapacity}
             recentBuilds={recentBuilds}
+            auth={auth}
+            accountBuilds={accountBuilds}
+            onOpenMyBuilds={() => {
+              setMyBuildsOpen(true);
+              void refreshAccountBuilds();
+            }}
+            onOpenAccountBuild={handleOpenAccountBuild}
             onLoaded={handleLoaded}
             onResumeRecent={handleResumeRecent}
             onRemoveRecent={handleRemoveRecent}
@@ -2890,6 +3089,21 @@ const MainApp: React.FC = () => {
                 </button>
               </div>
 
+              {/* Google 계정 · 내 빌드 */}
+              {auth && (auth.enabled || auth.user) && (
+                <div className="mobile-menu-account">
+                  <AccountControl
+                    auth={auth}
+                    buildCount={accountBuilds.length}
+                    onOpenBuilds={() => {
+                      setMobileMenuOpen(false);
+                      setMyBuildsOpen(true);
+                      void refreshAccountBuilds();
+                    }}
+                  />
+                </div>
+              )}
+
               {/* 빌드 이름 변경 */}
               <div className="mobile-menu-rename">
                 <input
@@ -3188,6 +3402,22 @@ const MainApp: React.FC = () => {
           </div>
         );
       })()}
+
+      {auth && auth.user && (
+        <MyBuildsDrawer
+          open={myBuildsOpen}
+          auth={auth}
+          builds={accountBuilds}
+          loading={accountBuildsLoading}
+          busy={busy}
+          currentSessionId={state?.sessionId ?? null}
+          onClose={() => setMyBuildsOpen(false)}
+          onRefresh={() => void refreshAccountBuilds()}
+          onOpenBuild={(entry) => void handleOpenAccountBuild(entry)}
+          onDeleteBuild={handleDeleteAccountBuild}
+          onLogout={handleLogout}
+        />
+      )}
     </div>
   );
 };

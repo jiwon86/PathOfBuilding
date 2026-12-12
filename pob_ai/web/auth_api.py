@@ -1,0 +1,384 @@
+"""Google OAuth 2.0 (PKCE S256) 인증 핸들러 및 세션 쿠키 관리."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import logging
+import os
+import re
+import secrets
+from typing import Any
+from urllib.parse import urlencode
+
+import httpx
+from starlette.requests import Request
+from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.routing import Route
+
+from .auth_store import (
+    AUTH_SESSION_LIFETIME_SECONDS,
+    OAUTH_STATE_LIFETIME_SECONDS,
+    AuthStore,
+    UserRecord,
+)
+from .http_policy import ClientLimits, same_origin
+
+_LOG = logging.getLogger(__name__)
+
+AUTH_COOKIE_NAME = "pob_user_session"
+_OAUTH_STATE_COOKIE = "pob_oauth_state"
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+_GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
+
+
+@dataclass(frozen=True)
+class GoogleIdentity:
+    sub: str
+    email: str
+    name: str
+    avatar_url: str | None = None
+
+
+@dataclass(frozen=True)
+class GoogleOAuthConfig:
+    client_id: str = ""
+    client_secret: str = ""
+    public_origin: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.client_id and self.client_secret)
+
+    @classmethod
+    def from_env(cls) -> GoogleOAuthConfig:
+        return cls(
+            client_id=os.environ.get("POB_GOOGLE_CLIENT_ID", "").strip(),
+            client_secret=os.environ.get("POB_GOOGLE_CLIENT_SECRET", "").strip(),
+            public_origin=os.environ.get("POB_PUBLIC_ORIGIN", "").strip().rstrip("/"),
+        )
+
+
+GoogleExchangeFn = Callable[[str, str, str, str], Awaitable[GoogleIdentity]]
+
+
+def _pkce_challenge(verifier: str) -> str:
+    digest = sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _safe_next_path(raw: str | None) -> str:
+    """오픈 리다이렉트를 차단하고 같은 출처의 안전한 상대 경로만 허용한다."""
+    if not raw or not isinstance(raw, str):
+        return "/"
+    path = raw.strip()
+    if (
+        not path.startswith("/")
+        or path.startswith("//")
+        or path.startswith("/\\")
+        or "\r" in path
+        or "\n" in path
+        or len(path) > 256
+    ):
+        return "/"
+    return path
+
+
+def _redirect_with_error(next_path: str, code: str) -> str:
+    sep = "&" if "?" in next_path else "?"
+    return f"{next_path}{sep}{urlencode({'auth_error': code})}"
+
+
+def _decode_jwt_payload_unverified(id_token: str) -> dict[str, Any]:
+    """Google 토큰 엔드포인트의 TLS 직결 응답에 포함된 id_token 페이로드를 파싱한다."""
+    parts = id_token.split(".")
+    if len(parts) != 3:
+        return {}
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        return json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+
+
+async def _exchange_google_code(
+    config: GoogleOAuthConfig,
+    code: str,
+    code_verifier: str,
+    redirect_uri: str,
+    expected_nonce: str,
+) -> GoogleIdentity:
+    """Google OAuth 토큰 교환 및 OpenID Connect userinfo 조회를 수행한다."""
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        token_res = await client.post(
+            _GOOGLE_TOKEN_URL,
+            data={
+                "code": code,
+                "client_id": config.client_id,
+                "client_secret": config.client_secret,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+                "code_verifier": code_verifier,
+            },
+            headers={"Accept": "application/json"},
+        )
+        if token_res.status_code != 200:
+            raise ValueError(f"Google 토큰 교환 실패 (HTTP {token_res.status_code})")
+        token_data = token_res.json()
+        access_token = str(token_data.get("access_token") or "")
+        if not access_token:
+            raise ValueError("Google 응답에 access_token이 없습니다")
+
+        id_token = str(token_data.get("id_token") or "")
+        if id_token:
+            claims = _decode_jwt_payload_unverified(id_token)
+            if claims.get("aud") and claims.get("aud") != config.client_id:
+                raise ValueError("Google id_token 대상(aud)이 일치하지 않습니다")
+            if claims.get("nonce") and claims.get("nonce") != expected_nonce:
+                raise ValueError("Google id_token nonce가 일치하지 않습니다")
+
+        info_res = await client.get(
+            _GOOGLE_USERINFO_URL,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/json",
+            },
+        )
+        if info_res.status_code != 200:
+            raise ValueError(f"Google 프로필 조회 실패 (HTTP {info_res.status_code})")
+        info = info_res.json()
+
+    sub = str(info.get("sub") or "").strip()
+    email = str(info.get("email") or "").strip()
+    if not sub or not email:
+        raise ValueError("Google 계정 식별 정보(sub/email)가 누락되었습니다")
+    if info.get("email_verified") is False:
+        raise ValueError("이메일 인증이 완료되지 않은 Google 계정입니다")
+    name = str(info.get("name") or "").strip() or email.split("@", 1)[0]
+    picture = str(info.get("picture") or "").strip() or None
+    return GoogleIdentity(sub=sub, email=email, name=name, avatar_url=picture)
+
+
+class GoogleAuthController:
+    """Google OAuth 라우트와 요청 사용자 인증 헬퍼를 묶어 제공한다."""
+
+    def __init__(
+        self,
+        store: AuthStore,
+        limits: ClientLimits,
+        *,
+        config: GoogleOAuthConfig | None = None,
+        public_mode: bool = False,
+        exchange_fn: GoogleExchangeFn | None = None,
+        on_login_claim: Callable[[Request, UserRecord], Awaitable[int]] | None = None,
+        build_stats_fn: Callable[[UserRecord], Awaitable[tuple[int, int]]]
+        | None = None,
+    ) -> None:
+        self.store = store
+        self.limits = limits
+        self.config = config if config is not None else GoogleOAuthConfig.from_env()
+        self.public_mode = public_mode
+        self._exchange_fn = exchange_fn
+        self._on_login_claim = on_login_claim
+        self._build_stats_fn = build_stats_fn
+
+    def _cookie_secure(self, request: Request) -> bool:
+        return self.public_mode or self.limits.scheme(request) == "https"
+
+    def _callback_uri(self, request: Request) -> str:
+        if self.config.public_origin:
+            return f"{self.config.public_origin}/api/auth/google/callback"
+        scheme = self.limits.scheme(request)
+        host = request.headers.get("host") or request.url.netloc or "127.0.0.1:8765"
+        return f"{scheme}://{host}/api/auth/google/callback"
+
+    def _request_token(self, request: Request) -> str | None:
+        raw = request.cookies.get(AUTH_COOKIE_NAME)
+        if isinstance(raw, str) and _TOKEN_RE.fullmatch(raw):
+            return raw
+        return None
+
+    def resolve_user_sync(self, request: Request) -> UserRecord | None:
+        token = self._request_token(request)
+        if token is None:
+            return None
+        return self.store.get_user_by_token(token)
+
+    async def resolve_user(self, request: Request) -> UserRecord | None:
+        token = self._request_token(request)
+        if token is None:
+            return None
+        return await asyncio.to_thread(self.store.get_user_by_token, token)
+
+    async def me_ep(self, request: Request) -> JSONResponse:
+        user = await self.resolve_user(request)
+        build_count = 0
+        build_limit = 50
+        if user is not None and self._build_stats_fn is not None:
+            build_count, build_limit = await self._build_stats_fn(user)
+        return JSONResponse(
+            {
+                "enabled": self.config.enabled,
+                "user": user.public_dict() if user is not None else None,
+                "buildCount": build_count,
+                "buildLimit": build_limit,
+            },
+            headers={"Cache-Control": "no-store", "Vary": "Cookie"},
+        )
+
+    async def google_start_ep(self, request: Request) -> Response:
+        if limited := self.limits.check(request, "auth"):
+            return limited
+        next_path = _safe_next_path(request.query_params.get("next"))
+        if not self.config.enabled:
+            return RedirectResponse(
+                _redirect_with_error(next_path, "not_configured"), status_code=302
+            )
+
+        code_verifier = secrets.token_urlsafe(48)
+        nonce = secrets.token_urlsafe(24)
+        state, state_cookie = await asyncio.to_thread(
+            self.store.create_oauth_state,
+            code_verifier=code_verifier,
+            nonce=nonce,
+            next_path=next_path,
+        )
+        params = urlencode(
+            {
+                "client_id": self.config.client_id,
+                "redirect_uri": self._callback_uri(request),
+                "response_type": "code",
+                "scope": "openid email profile",
+                "state": state,
+                "nonce": nonce,
+                "code_challenge": _pkce_challenge(code_verifier),
+                "code_challenge_method": "S256",
+                "prompt": "select_account",
+            }
+        )
+        response = RedirectResponse(f"{_GOOGLE_AUTH_URL}?{params}", status_code=302)
+        response.set_cookie(
+            _OAUTH_STATE_COOKIE,
+            state_cookie,
+            max_age=OAUTH_STATE_LIFETIME_SECONDS,
+            path="/api/auth",
+            httponly=True,
+            samesite="lax",
+            secure=self._cookie_secure(request),
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def google_callback_ep(self, request: Request) -> Response:
+        if limited := self.limits.check(request, "auth"):
+            return limited
+        state_cookie = request.cookies.get(_OAUTH_STATE_COOKIE, "")
+        error_param = request.query_params.get("error")
+        if error_param:
+            code = "cancelled" if error_param == "access_denied" else "oauth_failed"
+            resp = RedirectResponse(_redirect_with_error("/", code), status_code=302)
+            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
+            return resp
+
+        state_param = request.query_params.get("state", "")
+        auth_code = request.query_params.get("code", "")
+        if not self.config.enabled or not state_param or not auth_code:
+            resp = RedirectResponse(
+                _redirect_with_error("/", "invalid_state"), status_code=302
+            )
+            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
+            return resp
+
+        saved_state = await asyncio.to_thread(
+            self.store.consume_oauth_state, state_param, state_cookie
+        )
+        if saved_state is None:
+            resp = RedirectResponse(
+                _redirect_with_error("/", "invalid_state"), status_code=302
+            )
+            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
+            return resp
+
+        redirect_uri = self._callback_uri(request)
+        try:
+            if self._exchange_fn is not None:
+                identity = await self._exchange_fn(
+                    auth_code,
+                    saved_state.code_verifier,
+                    redirect_uri,
+                    saved_state.nonce,
+                )
+            else:
+                identity = await _exchange_google_code(
+                    self.config,
+                    auth_code,
+                    saved_state.code_verifier,
+                    redirect_uri,
+                    saved_state.nonce,
+                )
+        except Exception as exc:
+            _LOG.warning("Google OAuth 로그인 실패: %s", exc)
+            resp = RedirectResponse(
+                _redirect_with_error(saved_state.next_path, "oauth_failed"),
+                status_code=302,
+            )
+            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
+            return resp
+
+        user = await asyncio.to_thread(
+            self.store.upsert_google_user,
+            google_sub=identity.sub,
+            email=identity.email,
+            display_name=identity.name,
+            avatar_url=identity.avatar_url,
+        )
+        session_token = await asyncio.to_thread(self.store.create_session, user.user_id)
+
+        if self._on_login_claim is not None:
+            try:
+                await self._on_login_claim(request, user)
+            except Exception as exc:
+                _LOG.warning("게스트 빌드 자동 편입 실패 (로그인은 유지): %s", exc)
+
+        resp = RedirectResponse(saved_state.next_path, status_code=302)
+        resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
+        resp.set_cookie(
+            AUTH_COOKIE_NAME,
+            session_token,
+            max_age=AUTH_SESSION_LIFETIME_SECONDS,
+            path="/api",
+            httponly=True,
+            samesite="lax",
+            secure=self._cookie_secure(request),
+        )
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
+    async def logout_ep(self, request: Request) -> JSONResponse:
+        scheme = "https" if self.public_mode else self.limits.scheme(request)
+        if not same_origin(request, scheme):
+            return JSONResponse(
+                {"error": "다른 출처에서는 로그아웃할 수 없습니다"}, status_code=403
+            )
+        token = self._request_token(request)
+        if token is not None:
+            await asyncio.to_thread(self.store.delete_session, token)
+        resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        resp.delete_cookie(AUTH_COOKIE_NAME, path="/api")
+        return resp
+
+    def routes(self) -> list[Route]:
+        return [
+            Route("/api/auth/me", self.me_ep, methods=["GET"]),
+            Route("/api/auth/google/start", self.google_start_ep, methods=["GET"]),
+            Route(
+                "/api/auth/google/callback", self.google_callback_ep, methods=["GET"]
+            ),
+            Route("/api/auth/logout", self.logout_ep, methods=["POST"]),
+        ]

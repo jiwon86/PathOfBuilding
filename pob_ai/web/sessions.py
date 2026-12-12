@@ -49,7 +49,11 @@ from .session_history import (
     TreeStamp,
     stored_stamp,
 )
-from .session_store import SessionStore
+from .session_store import (
+    DEFAULT_USER_BUILD_LIMIT,
+    SessionStore,
+    UserBuildLimitExceeded,
+)
 
 DEFAULT_SESSION_IDLE_TTL = 900.0
 _MIB = 1024**2
@@ -303,12 +307,21 @@ class WebSession:
     has_uncommitted_snapshot: bool = False
     closed: bool = False
     owner_hash: str | None = None
+    owner_user_id: str | None = None
     last_native_xml: tuple[int, int, str] | None = field(
         default=None, init=False, repr=False
     )
 
-    def is_owned_by(self, requester_hash: str | None) -> bool:
-        """세션 소유자 해시와 요청자 쿠키 해시가 일치하는지 상수 시간으로 확인한다."""
+    def is_owned_by(
+        self,
+        requester_hash: str | None,
+        requester_user_id: str | None = None,
+    ) -> bool:
+        """계정 소유 빌드면 로그인 계정을, 게스트 빌드면 브라우저 쿠키 해시를 상수 시간으로 대조한다."""
+        if self.owner_user_id is not None:
+            if not requester_user_id:
+                return False
+            return hmac.compare_digest(self.owner_user_id, requester_user_id)
         if not self.owner_hash or not requester_hash:
             return False
         return hmac.compare_digest(self.owner_hash, requester_hash)
@@ -335,6 +348,7 @@ class _NewBuild(TypedDict):
     bloodline: NotRequired[str | None]
     name: NotRequired[str]
     owner_hash: NotRequired[str | None]
+    owner_user_id: NotRequired[str | None]
 
 
 class WebSessionManager:
@@ -905,9 +919,16 @@ class WebSessionManager:
         game: GameId,
         name: str = "Imported Build",
         owner_hash: str | None = None,
+        owner_user_id: str | None = None,
     ) -> WebSession:
         """디코딩된 XML로 새 웹 PoB 세션을 열고 즉시 로드한다."""
-        with self._opening_xml(xml_text, game, name, owner_hash=owner_hash) as (
+        with self._opening_xml(
+            xml_text,
+            game,
+            name,
+            owner_hash=owner_hash,
+            owner_user_id=owner_user_id,
+        ) as (
             session,
             _,
         ):
@@ -920,13 +941,24 @@ class WebSessionManager:
         game: GameId,
         name: str = "Imported Build",
         owner_hash: str | None = None,
+        owner_user_id: str | None = None,
     ) -> dict[str, Any]:
         return self._initial_state(
-            self._opening_xml(xml_text, game, name, owner_hash=owner_hash)
+            self._opening_xml(
+                xml_text,
+                game,
+                name,
+                owner_hash=owner_hash,
+                owner_user_id=owner_user_id,
+            )
         )
 
     def fork_session_state(
-        self, source: WebSession, *, owner_hash: str | None = None
+        self,
+        source: WebSession,
+        *,
+        owner_hash: str | None = None,
+        owner_user_id: str | None = None,
     ) -> dict[str, Any]:
         """원본 세션의 현재 스냅샷 XML로 요청자 소유의 독립 복사본 세션을 생성한다."""
         build = source.checkpoint()
@@ -935,6 +967,7 @@ class WebSessionManager:
             game=source.game,
             name=build.name,
             owner_hash=owner_hash,
+            owner_user_id=owner_user_id,
         )
 
     def _opening_xml(
@@ -944,12 +977,14 @@ class WebSessionManager:
         name: str,
         *,
         owner_hash: str | None = None,
+        owner_user_id: str | None = None,
     ) -> AbstractContextManager[tuple[WebSession, Engine]]:
         return self._creating_session(
             game,
             name,
             lambda engine: engine.load_xml(xml_text, name),
             owner_hash=owner_hash,
+            owner_user_id=owner_user_id,
         )
 
     @contextmanager
@@ -960,6 +995,7 @@ class WebSessionManager:
         load: Callable[[Engine], object],
         *,
         owner_hash: str | None = None,
+        owner_user_id: str | None = None,
     ) -> Iterator[tuple[WebSession, Engine]]:
         versions_stamp = _game_versions_stamp(game)
         with self._acquire_engine(game) as (engine, install):
@@ -982,6 +1018,7 @@ class WebSessionManager:
                 engine_tree_stamp=stamp,
                 engine_install=install,
                 owner_hash=owner_hash,
+                owner_user_id=owner_user_id,
             )
             # The initial HTTP state uses this same admission before the insert or eviction.
             yield session, engine
@@ -1010,6 +1047,7 @@ class WebSessionManager:
         bloodline: str | None = None,
         name: str = "New Build",
         owner_hash: str | None = None,
+        owner_user_id: str | None = None,
     ) -> AbstractContextManager[tuple[WebSession, Engine]]:
         """빈 캐릭터 시드로 새 웹 PoB 세션을 생성한다."""
 
@@ -1024,7 +1062,13 @@ class WebSessionManager:
             if groups:
                 engine.set_skills(groups)
 
-        return self._creating_session(game, name, load, owner_hash=owner_hash)
+        return self._creating_session(
+            game,
+            name,
+            load,
+            owner_hash=owner_hash,
+            owner_user_id=owner_user_id,
+        )
 
     def _persist(
         self,
@@ -1051,6 +1095,8 @@ class WebSessionManager:
         }
         if session.owner_hash is not None:
             record["ownerHash"] = session.owner_hash
+        if session.owner_user_id is not None:
+            record["ownerUserId"] = session.owner_user_id
         return self._store.save(
             record,
             expected_revision=expected_revision,
@@ -1122,6 +1168,7 @@ class WebSessionManager:
                 updated_at=row["updatedAt"],
                 verify_saved_stamp=True,
                 owner_hash=row.get("ownerHash"),
+                owner_user_id=row.get("ownerUserId"),
                 history=SessionHistory.from_record(row["revision"], row["history"]),
             )
             with self._lock:
@@ -1139,15 +1186,147 @@ class WebSessionManager:
 
     def get_owner_hash(self, session_id: str) -> tuple[bool, str | None]:
         """세션 존재 여부와 소유자 해시만 가볍게 조회한다 (엔진 기동·XML 복호화 없음)."""
+        exists, owner_hash, _ = self.get_ownership(session_id)
+        return exists, owner_hash
+
+    def get_ownership(self, session_id: str) -> tuple[bool, str | None, str | None]:
+        """세션 존재 여부·브라우저 소유자 해시·계정 ID를 가볍게 조회한다."""
         with self._lock:
             session = self._sessions.get(session_id)
         if session is not None:
             with session.lock:
                 if not session.closed:
-                    return True, session.owner_hash
+                    return True, session.owner_hash, session.owner_user_id
         if self._store is not None:
-            return self._store.owner_hash(session_id)
-        return False, None
+            return self._store.ownership(session_id)
+        return False, None, None
+
+    def user_build_stats(self, user_id: str) -> tuple[int, int]:
+        """특정 계정이 보유한 빌드 수와 허용 상한을 반환한다."""
+        if self._store is not None:
+            return self._store.count_by_user(user_id), self._store.user_limit
+        with self._lock:
+            count = sum(
+                1
+                for s in self._sessions.values()
+                if not s.closed and s.owner_user_id == user_id
+            )
+        return count, DEFAULT_USER_BUILD_LIMIT
+
+    def list_user_builds(self, user_id: str) -> list[dict[str, Any]]:
+        """특정 계정에 귀속된 빌드 메타데이터 목록을 최근 수정순으로 반환한다."""
+        if self._store is not None:
+            return self._store.list_by_user(user_id)
+        rows: list[dict[str, Any]] = []
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for s in sessions:
+            with s.lock:
+                if s.closed or s.owner_user_id != user_id:
+                    continue
+                rows.append(
+                    {
+                        "sessionId": s.session_id,
+                        "revision": s.history.revision,
+                        "name": s.name,
+                        "game": s.game,
+                        "summary": dict(s.summary_cache),
+                        "createdAt": s.created_at,
+                        "updatedAt": s.updated_at,
+                    }
+                )
+        rows.sort(key=lambda r: r["updatedAt"], reverse=True)
+        return rows
+
+    def claim_guest_sessions(self, owner_hash: str, user_id: str) -> list[str]:
+        """현재 브라우저 쿠키로 만든 게스트 세션들을 로그인 계정으로 일괄 귀속한다."""
+        if not owner_hash or not user_id:
+            return []
+        claimed_ids: list[str] = []
+        if self._store is not None:
+            claimed_ids = self._store.claim_by_owner_hash(owner_hash, user_id)
+            claimed_set = set(claimed_ids)
+            with self._lock:
+                targets = [
+                    self._sessions[sid] for sid in claimed_set if sid in self._sessions
+                ]
+            for s in targets:
+                with s.lock:
+                    if not s.closed and s.owner_user_id is None:
+                        s.owner_user_id = user_id
+            return claimed_ids
+        # 메모리 전용 모드(테스트 등)
+        with self._lock:
+            all_sessions = list(self._sessions.values())
+        owned = sum(
+            1 for s in all_sessions if not s.closed and s.owner_user_id == user_id
+        )
+        remaining = max(0, DEFAULT_USER_BUILD_LIMIT - owned)
+        candidates = sorted(
+            (
+                s
+                for s in all_sessions
+                if not s.closed
+                and s.owner_user_id is None
+                and s.owner_hash
+                and hmac.compare_digest(s.owner_hash, owner_hash)
+            ),
+            key=lambda s: s.updated_at,
+            reverse=True,
+        )[:remaining]
+        for s in candidates:
+            with s.lock:
+                if not s.closed and s.owner_user_id is None:
+                    s.owner_user_id = user_id
+                    claimed_ids.append(s.session_id)
+        return claimed_ids
+
+    def claim_session(
+        self, session_id: str, *, owner_hash: str | None, user_id: str
+    ) -> str:
+        """단일 게스트 세션을 로그인 계정으로 귀속한다."""
+        if self._store is not None:
+            status = self._store.claim_session(
+                session_id, owner_hash=owner_hash, user_id=user_id
+            )
+            if status == "claimed":
+                with self._lock:
+                    session = self._sessions.get(session_id)
+                if session is not None:
+                    with session.lock:
+                        if not session.closed and session.owner_user_id is None:
+                            session.owner_user_id = user_id
+            return status
+        with self._lock:
+            session = self._sessions.get(session_id)
+            owned = sum(
+                1
+                for s in self._sessions.values()
+                if not s.closed and s.owner_user_id == user_id
+            )
+        if session is None:
+            return "not_found"
+        with session.lock:
+            if session.closed:
+                return "not_found"
+            if session.owner_user_id is not None:
+                return (
+                    "already_owned"
+                    if hmac.compare_digest(session.owner_user_id, user_id)
+                    else "forbidden"
+                )
+            if (
+                not session.owner_hash
+                or not owner_hash
+                or not hmac.compare_digest(session.owner_hash, owner_hash)
+            ):
+                return "forbidden"
+            if owned >= DEFAULT_USER_BUILD_LIMIT:
+                raise UserBuildLimitExceeded(
+                    f"계정당 저장 가능한 빌드 상한({DEFAULT_USER_BUILD_LIMIT}개)에 도달했습니다."
+                )
+            session.owner_user_id = user_id
+            return "claimed"
 
     def share_metadata(self, session_id: str) -> dict[str, Any] | None:
         """Read the last saved summary without touching session activity or a worker."""

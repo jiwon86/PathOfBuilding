@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 _PER_MINUTE = {
     "admin_login": 5,
+    "auth": 20,
     "feedback": 5,
     "db_view": 120,
     "import": 10,

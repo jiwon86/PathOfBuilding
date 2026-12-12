@@ -6,6 +6,7 @@ import type {
   AdminFeedbackRow,
   AdminFeedbackStatus,
   AdminOverview,
+  AuthStatus,
   BuildState,
   CharacterRunesState,
   CompatibleSupportsResponse,
@@ -25,6 +26,7 @@ import type {
   ItemCompareResponse,
   ItemSummary,
   ManagePresetRequest,
+  MyBuildsResponse,
   NodeDeltaResponse,
   PatchImpactReport,
   RecommendJobSnapshot,
@@ -110,6 +112,14 @@ export function formatApiError(err: unknown, isKo: boolean): string {
         ? "공유된 원본 빌드는 직접 수정할 수 없습니다. 복사본으로 복제해 편집해 주세요."
         : "Shared source builds are read-only. Fork a personal copy to edit.";
     }
+    if (err.code === "user_build_limit_reached") {
+      return isKo
+        ? err.message
+        : "You have reached your account build storage limit. Please delete an unused build and try again.";
+    }
+    if (err.code === "auth_required" || err.status === 401) {
+      return isKo ? "Google 로그인이 필요합니다." : "Please sign in with Google first.";
+    }
     if (err.status === 429) {
       return isKo
         ? waitSec
@@ -163,6 +173,7 @@ export function formatApiError(err: unknown, isKo: boolean): string {
 }
 
 export type SessionAccess = "owner" | "shared";
+export type SessionScope = "account" | "guest" | "shared";
 export type SessionForkListener = (
   sourceSid: string,
   forked: BuildState,
@@ -170,6 +181,7 @@ export type SessionForkListener = (
 ) => void;
 
 const sessionAccessMap = new Map<string, SessionAccess>();
+const sessionScopeMap = new Map<string, SessionScope>();
 const forkedSessionMap = new Map<string, string>();
 const forkInFlight = new Map<string, Promise<BuildState>>();
 let sessionForkListener: SessionForkListener | null = null;
@@ -192,15 +204,31 @@ export function isSessionShared(sid: string): boolean {
   return sessionAccessMap.get(resolveActiveSessionId(sid)) === "shared";
 }
 
+export function getSessionScope(sid: string): SessionScope | null {
+  return sessionScopeMap.get(resolveActiveSessionId(sid)) ?? null;
+}
+
+export function clearSessionAccessCache(): void {
+  sessionAccessMap.clear();
+  sessionScopeMap.clear();
+  forkedSessionMap.clear();
+}
+
 function recordSessionAccess(res: Response, data: unknown): void {
   const access = res.headers.get("X-PoB-Session-Access");
+  const scope = res.headers.get("X-PoB-Session-Scope");
   if (
-    (access === "owner" || access === "shared") &&
     data &&
     typeof data === "object" &&
     typeof (data as { sessionId?: unknown }).sessionId === "string"
   ) {
-    sessionAccessMap.set((data as { sessionId: string }).sessionId, access);
+    const sid = (data as { sessionId: string }).sessionId;
+    if (access === "owner" || access === "shared") {
+      sessionAccessMap.set(sid, access);
+    }
+    if (scope === "account" || scope === "guest" || scope === "shared") {
+      sessionScopeMap.set(sid, scope);
+    }
   }
 }
 
@@ -317,6 +345,24 @@ export const api = {
       versions?: { poe1?: string | null; poe2?: string | null };
       capacity?: ServerCapacity;
     }>("/api/health"),
+
+  authMe: () => requestJson<AuthStatus>("/api/auth/me", { cache: "no-store" }),
+
+  authLogout: () => requestJson<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
+
+  myBuilds: () => requestJson<MyBuildsResponse>("/api/me/builds", { cache: "no-store" }),
+
+  claimSession: (sid: string) =>
+    requestJson<{ claimed: boolean; status: string; sessionId: string }>(
+      `/api/sessions/${encodeURIComponent(resolveActiveSessionId(sid))}/claim`,
+      { method: "POST" },
+    ),
+
+  googleLoginUrl: (nextPath?: string) => {
+    const safeNext =
+      nextPath && nextPath.startsWith("/") && !nextPath.startsWith("//") ? nextPath : "/";
+    return `/api/auth/google/start?next=${encodeURIComponent(safeNext)}`;
+  },
 
   listSessions: () =>
     requestJson<{

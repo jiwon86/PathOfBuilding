@@ -57,6 +57,8 @@ from pob_ai.ladder.errors import LadderError
 from .combat_presets import combat_preset
 from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
+from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
+from .auth_store import AuthStore, UserRecord
 from .config_i18n import config_translations
 from .config_korean_tooltip_templates import korean_config_tooltip
 from .db_store import DbCategory, DbStore, DbUnavailableError, InvalidDbIdError
@@ -105,8 +107,10 @@ from .session_history import HistoryConflict, HistoryDirection
 from .session_store import (
     DEFAULT_SESSION_DIR,
     DEFAULT_SESSION_STORE_LIMIT,
+    DEFAULT_USER_BUILD_LIMIT,
     SessionConflict,
     SessionStore,
+    UserBuildLimitExceeded,
 )
 from .sin_advisor import advise, read_question
 from .sin_character_catalog import CharacterLexicon
@@ -555,6 +559,9 @@ def create_app(
     db_store: DbStore | None = None,
     public_mode: bool = False,
     trusted_proxies: tuple[str, ...] = (),
+    google_oauth: GoogleOAuthConfig | None = None,
+    google_exchange_fn: GoogleExchangeFn | None = None,
+    user_build_limit: int | None = None,
 ) -> Starlette:
     """웹 PoB ASGI 애플리케이션을 생성한다."""
     if type(recommend_max_concurrent) is int and recommend_max_concurrent >= max(
@@ -567,11 +574,20 @@ def create_app(
     token = os.environ.get("POB_ADMIN_TOKEN", "")
     analytics = AnalyticsStore(data_dir)
     inbox = FeedbackStore(data_dir)
+    auth_store = AuthStore(data_dir)
     limits = ClientLimits(public_mode=public_mode, trusted_proxies=trusted_proxies)
     artwork = item_assets if item_assets is not None else ItemAssets()
     static_db = db_store if db_store is not None else DbStore(bundle_dir=db_bundle_dir)
     effective_max_sessions = (
         max(3, worker_limit()) if max_sessions is None else max_sessions
+    )
+    effective_user_build_limit = (
+        user_build_limit
+        if user_build_limit is not None
+        else max(
+            1,
+            int(os.environ.get("POB_USER_BUILD_LIMIT", DEFAULT_USER_BUILD_LIMIT)),
+        )
     )
 
     sessions = WebSessionManager(
@@ -584,10 +600,36 @@ def create_app(
             os.environ.get("POB_SESSION_IDLE_TTL", DEFAULT_SESSION_IDLE_TTL)
         ),
         session_store=(
-            SessionStore(session_store_dir, limit=session_store_limit)
+            SessionStore(
+                session_store_dir,
+                limit=session_store_limit,
+                user_limit=effective_user_build_limit,
+            )
             if session_store_dir is not None
             else None
         ),
+    )
+
+    async def _claim_on_login(request: Request, user: UserRecord) -> int:
+        requester_hash = _hash_owner_token(_request_owner_token(request))
+        if not requester_hash:
+            return 0
+        claimed = await asyncio.to_thread(
+            sessions.claim_guest_sessions, requester_hash, user.user_id
+        )
+        return len(claimed)
+
+    async def _user_build_stats(user: UserRecord) -> tuple[int, int]:
+        return await asyncio.to_thread(sessions.user_build_stats, user.user_id)
+
+    auth = GoogleAuthController(
+        auth_store,
+        limits,
+        config=google_oauth,
+        public_mode=public_mode,
+        exchange_fn=google_exchange_fn,
+        on_login_claim=_claim_on_login,
+        build_stats_fn=_user_build_stats,
     )
     jobs = RecommendJobManager(
         engine_factory=engine_factory,
@@ -621,17 +663,35 @@ def create_app(
         )
         return response
 
-    def _session_access_header(session: WebSession, request: Request) -> str:
+    def _requester_user_id(request: Request) -> str | None:
+        user = auth.resolve_user_sync(request)
+        return user.user_id if user is not None else None
+
+    def _session_access_headers(
+        session: WebSession, request: Request
+    ) -> tuple[str, str]:
         requester_hash = _hash_owner_token(_request_owner_token(request))
-        return "owner" if session.is_owned_by(requester_hash) else "shared"
+        requester_uid = (
+            _requester_user_id(request) if session.owner_user_id is not None else None
+        )
+        if session.is_owned_by(requester_hash, requester_uid):
+            scope = "account" if session.owner_user_id is not None else "guest"
+            return "owner", scope
+        return "shared", "shared"
 
     def _require_session_owner(
         request: Request, session: WebSession
     ) -> JSONResponse | None:
         requester_hash = _hash_owner_token(_request_owner_token(request))
-        if session.is_owned_by(requester_hash):
+        requester_uid = (
+            _requester_user_id(request) if session.owner_user_id is not None else None
+        )
+        if session.is_owned_by(requester_hash, requester_uid):
             return None
         return _read_only_response()
+
+    def _build_limit_response(exc: UserBuildLimitExceeded) -> JSONResponse:
+        return _error_response(str(exc), 409, code="user_build_limit_reached")
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -1191,12 +1251,15 @@ def create_app(
                 decode_pob_input, raw_text, game=game_hint
             )
             owner_token, owner_hash = _ensure_owner_cookie(request)
+            current_user = await auth.resolve_user(request)
+            owner_uid = current_user.user_id if current_user is not None else None
             state = await asyncio.to_thread(
                 sessions.create_state_from_xml,
                 xml_text,
                 game=detected_game,
                 name=build_name,
                 owner_hash=owner_hash,
+                owner_user_id=owner_uid,
             )
             feature = (
                 "share_restore"
@@ -1207,9 +1270,15 @@ def create_app(
             response = JSONResponse(
                 state,
                 status_code=201,
-                headers={"X-PoB-Session-Access": "owner", "Cache-Control": "no-store"},
+                headers={
+                    "X-PoB-Session-Access": "owner",
+                    "X-PoB-Session-Scope": "account" if owner_uid else "guest",
+                    "Cache-Control": "no-store",
+                },
             )
             return _attach_owner_cookie(response, request, owner_token)
+        except UserBuildLimitExceeded as exc:
+            return _build_limit_response(exc)
         except (_ImportBodyTooLarge, WebInputTooLarge) as exc:
             return _error_response(str(exc), 413)
         except MultiPartException as exc:
@@ -1228,6 +1297,8 @@ def create_app(
             default_class = "Sorceress" if game == "poe2" else "Scion"
             raw_main = body.get("mainSkill")
             owner_token, owner_hash = _ensure_owner_cookie(request)
+            current_user = await auth.resolve_user(request)
+            owner_uid = current_user.user_id if current_user is not None else None
             state = await asyncio.to_thread(
                 sessions.create_new_state,
                 game=game,  # type: ignore[arg-type]
@@ -1239,14 +1310,21 @@ def create_app(
                 bloodline=body.get("bloodline"),
                 name=str(body.get("name") or f"New {game.upper()} Build"),
                 owner_hash=owner_hash,
+                owner_user_id=owner_uid,
             )
             request.state.usage_event = ("new", game)
             response = JSONResponse(
                 state,
                 status_code=201,
-                headers={"X-PoB-Session-Access": "owner", "Cache-Control": "no-store"},
+                headers={
+                    "X-PoB-Session-Access": "owner",
+                    "X-PoB-Session-Scope": "account" if owner_uid else "guest",
+                    "Cache-Control": "no-store",
+                },
             )
             return _attach_owner_cookie(response, request, owner_token)
+        except UserBuildLimitExceeded as exc:
+            return _build_limit_response(exc)
         except (WebInputError, EngineError, KeyError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
@@ -1262,9 +1340,9 @@ def create_app(
                 gzipped=blob.gzipped,
                 cache_control="no-store",
             )
-            response.headers["X-PoB-Session-Access"] = _session_access_header(
-                session, request
-            )
+            access, scope = _session_access_headers(session, request)
+            response.headers["X-PoB-Session-Access"] = access
+            response.headers["X-PoB-Session-Scope"] = scope
             existing_vary = response.headers.get("Vary")
             if existing_vary and "cookie" not in existing_vary.lower():
                 response.headers["Vary"] = f"{existing_vary}, Cookie"
@@ -1284,15 +1362,26 @@ def create_app(
                 sessions.get, request.path_params["sid"], touch=False
             )
             owner_token, owner_hash = _ensure_owner_cookie(request)
+            current_user = await auth.resolve_user(request)
+            owner_uid = current_user.user_id if current_user is not None else None
             state = await asyncio.to_thread(
-                sessions.fork_session_state, source, owner_hash=owner_hash
+                sessions.fork_session_state,
+                source,
+                owner_hash=owner_hash,
+                owner_user_id=owner_uid,
             )
             response = JSONResponse(
                 state,
                 status_code=201,
-                headers={"X-PoB-Session-Access": "owner", "Cache-Control": "no-store"},
+                headers={
+                    "X-PoB-Session-Access": "owner",
+                    "X-PoB-Session-Scope": "account" if owner_uid else "guest",
+                    "Cache-Control": "no-store",
+                },
             )
             return _attach_owner_cookie(response, request, owner_token)
+        except UserBuildLimitExceeded as exc:
+            return _build_limit_response(exc)
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
@@ -1300,20 +1389,77 @@ def create_app(
 
     async def delete_session_ep(request: Request) -> JSONResponse:
         sid = request.path_params["sid"]
-        exists, owner_hash = await asyncio.to_thread(sessions.get_owner_hash, sid)
+        exists, owner_hash, owner_uid = await asyncio.to_thread(
+            sessions.get_ownership, sid
+        )
         if not exists:
             return _error_response("세션을 찾을 수 없습니다", 404)
-        requester_hash = _hash_owner_token(_request_owner_token(request))
-        if (
-            not owner_hash
-            or not requester_hash
-            or not secrets.compare_digest(owner_hash, requester_hash)
-        ):
-            return _read_only_response()
+        if owner_uid is not None:
+            current_user = await auth.resolve_user(request)
+            if current_user is None or not secrets.compare_digest(
+                owner_uid, current_user.user_id
+            ):
+                return _read_only_response()
+        else:
+            requester_hash = _hash_owner_token(_request_owner_token(request))
+            if (
+                not owner_hash
+                or not requester_hash
+                or not secrets.compare_digest(owner_hash, requester_hash)
+            ):
+                return _read_only_response()
         closed = await asyncio.to_thread(sessions.close_session, sid)
         if not closed:
             return _error_response("세션을 찾을 수 없습니다", 404)
         return JSONResponse({"deleted": True})
+
+    async def list_my_builds_ep(request: Request) -> JSONResponse:
+        current_user = await auth.resolve_user(request)
+        if current_user is None:
+            return _error_response("로그인이 필요합니다", 401, code="auth_required")
+        builds = await asyncio.to_thread(
+            sessions.list_user_builds, current_user.user_id
+        )
+        count, limit = await asyncio.to_thread(
+            sessions.user_build_stats, current_user.user_id
+        )
+        return JSONResponse(
+            {"builds": builds, "count": count, "limit": limit},
+            headers={"Cache-Control": "no-store", "Vary": "Cookie"},
+        )
+
+    async def claim_session_ep(request: Request) -> JSONResponse:
+        scheme = "https" if public_mode else limits.scheme(request)
+        if not same_origin(request, scheme):
+            return _error_response(
+                "다른 출처에서는 빌드를 계정에 저장할 수 없습니다", 403
+            )
+        current_user = await auth.resolve_user(request)
+        if current_user is None:
+            return _error_response("로그인이 필요합니다", 401, code="auth_required")
+        sid = request.path_params["sid"]
+        requester_hash = _hash_owner_token(_request_owner_token(request))
+        try:
+            status = await asyncio.to_thread(
+                sessions.claim_session,
+                sid,
+                owner_hash=requester_hash,
+                user_id=current_user.user_id,
+            )
+        except UserBuildLimitExceeded as exc:
+            return _build_limit_response(exc)
+        if status == "not_found":
+            return _error_response("세션을 찾을 수 없습니다", 404)
+        if status == "forbidden":
+            return _read_only_response()
+        return JSONResponse(
+            {"claimed": True, "status": status, "sessionId": sid},
+            headers={
+                "X-PoB-Session-Access": "owner",
+                "X-PoB-Session-Scope": "account",
+                "Cache-Control": "no-store",
+            },
+        )
 
     async def move_history_ep(
         request: Request, direction: HistoryDirection
@@ -2483,19 +2629,28 @@ def create_app(
             detected_game, xml_text = decode_pob_input(match["code"], game=job.game)
             label = str(body.get("name") or f"{variant_id.upper()} 추천안")
             owner_token, owner_hash = _ensure_owner_cookie(request)
+            current_user = await auth.resolve_user(request)
+            owner_uid = current_user.user_id if current_user is not None else None
             state = await asyncio.to_thread(
                 sessions.create_state_from_xml,
                 xml_text,
                 game=detected_game,
                 name=label,
                 owner_hash=owner_hash,
+                owner_user_id=owner_uid,
             )
             response = JSONResponse(
                 state,
                 status_code=201,
-                headers={"X-PoB-Session-Access": "owner", "Cache-Control": "no-store"},
+                headers={
+                    "X-PoB-Session-Access": "owner",
+                    "X-PoB-Session-Scope": "account" if owner_uid else "guest",
+                    "Cache-Control": "no-store",
+                },
             )
             return _attach_owner_cookie(response, request, owner_token)
+        except UserBuildLimitExceeded as exc:
+            return _build_limit_response(exc)
         except KeyError as exc:
             msg = str(exc.args[0]) if exc.args else str(exc)
             return _error_response(msg, 404, code="recommend_job_not_found")
@@ -2505,12 +2660,15 @@ def create_app(
     routes: list[Any] = [
         Route("/api/health", health, methods=["GET"]),
         feedback_route(inbox, limits),
+        *auth.routes(),
+        Route("/api/me/builds", list_my_builds_ep, methods=["GET"]),
         Route("/api/sessions", list_sessions_ep, methods=["GET"]),
         Route("/api/sessions/import", import_session_ep, methods=["POST"]),
         Route("/api/sessions/new", new_session_ep, methods=["POST"]),
         Route("/api/sessions/{sid}", get_session_ep, methods=["GET"]),
         Route("/api/sessions/{sid}", delete_session_ep, methods=["DELETE"]),
         Route("/api/sessions/{sid}/fork", fork_session_ep, methods=["POST"]),
+        Route("/api/sessions/{sid}/claim", claim_session_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/undo", undo_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/redo", redo_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/export", export_session_ep, methods=["GET"]),

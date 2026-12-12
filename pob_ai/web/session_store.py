@@ -7,6 +7,7 @@ import sqlite3
 import zlib
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+import hmac
 from math import isfinite
 from pathlib import Path
 from threading import RLock
@@ -17,6 +18,7 @@ from .sqlite_wal import enable_wal
 
 DEFAULT_SESSION_DIR = Path(__file__).resolve().parents[1] / "out" / "web_sessions"
 DEFAULT_SESSION_STORE_LIMIT = 20
+DEFAULT_USER_BUILD_LIMIT = 50
 _METADATA_COLUMNS = "session_id, revision, name, game, summary, created_at, updated_at"
 _NEXT_ACCESS = "(SELECT COALESCE(MAX(access_order), 0) + 1 FROM sessions)"
 _BUSY_SECONDS = 30
@@ -34,12 +36,17 @@ _STATE_CACHE_COLUMNS = (
 )
 _EXTRA_COLUMNS = (
     ("owner_hash", "TEXT"),
+    ("owner_user_id", "TEXT"),
     *_STATE_CACHE_COLUMNS,
 )
 
 
 class SessionConflict(RuntimeError):
     """The session already exists or its saved revision no longer matches."""
+
+
+class UserBuildLimitExceeded(RuntimeError):
+    """로그인 계정이 저장 가능한 최대 빌드 수를 초과했을 때 발생한다."""
 
 
 def _metadata(row: sqlite3.Row) -> dict[str, Any]:
@@ -62,11 +69,18 @@ class SessionStore:
     """Persist build and history together, with a durable access order for eviction."""
 
     def __init__(
-        self, directory: Path, *, limit: int = DEFAULT_SESSION_STORE_LIMIT
+        self,
+        directory: Path,
+        *,
+        limit: int = DEFAULT_SESSION_STORE_LIMIT,
+        user_limit: int = DEFAULT_USER_BUILD_LIMIT,
     ) -> None:
         if type(limit) is not int or limit < 1:
             raise ValueError("The session store limit must be a positive integer")
+        if type(user_limit) is not int or user_limit < 1:
+            raise ValueError("The per-user build limit must be a positive integer")
         self._limit = limit
+        self._user_limit = user_limit
         self._path = directory / "sessions.sqlite3"
         self._writer_lock = RLock()
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -90,6 +104,7 @@ class SessionStore:
                     access_order INTEGER NOT NULL,
                     snapshot BLOB NOT NULL,
                     owner_hash TEXT,
+                    owner_user_id TEXT,
                     state_cache_key TEXT,
                     state_etag TEXT,
                     state_gzip BLOB
@@ -105,6 +120,14 @@ class SessionStore:
                 "CREATE INDEX IF NOT EXISTS idx_sessions_access_order "
                 "ON sessions(access_order DESC)"
             )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_owner_user "
+                "ON sessions(owner_user_id, updated_at DESC)"
+            )
+
+    @property
+    def user_limit(self) -> int:
+        return self._user_limit
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -160,6 +183,11 @@ class SessionStore:
             not isinstance(owner_hash, str) or not owner_hash
         ):
             raise ValueError("Session owner hash must be None or a nonempty string")
+        owner_user_id = record.get("ownerUserId")
+        if owner_user_id is not None and (
+            not isinstance(owner_user_id, str) or not owner_user_id
+        ):
+            raise ValueError("Session owner user ID must be None or a nonempty string")
 
         snapshot = {key: record[key] for key in ("xml", "history")}
         if "treeStamp" in record:
@@ -174,6 +202,7 @@ class SessionStore:
             "created": record["createdAt"],
             "updated": record["updatedAt"],
             "owner_hash": owner_hash,
+            "owner_user_id": owner_user_id,
             "snapshot": zlib.compress(
                 _json(snapshot).encode("utf-8"), _SNAPSHOT_COMPRESSION_LEVEL
             ),
@@ -181,12 +210,23 @@ class SessionStore:
 
         with self._write() as db:
             if expected_revision is None:
-                # 새 행의 상태 캐시 열은 NULL(캐시 없음)로 시작하고, owner_hash는 생성 시점에만 기록한다.
+                if owner_user_id is not None:
+                    owned_count = db.execute(
+                        "SELECT COUNT(*) FROM sessions WHERE owner_user_id = ?",
+                        (owner_user_id,),
+                    ).fetchone()[0]
+                    if owned_count >= self._user_limit:
+                        raise UserBuildLimitExceeded(
+                            f"계정당 저장 가능한 빌드 상한({self._user_limit}개)에 도달했습니다. "
+                            "사용하지 않는 빌드를 삭제한 뒤 다시 시도해 주세요."
+                        )
+                # 새 행의 상태 캐시 열은 NULL(캐시 없음)로 시작하고, 소유자 정보는 생성 시점에 기록한다.
                 written = db.execute(
                     f"""
-                    INSERT INTO sessions ({_METADATA_COLUMNS}, access_order, snapshot, owner_hash)
+                    INSERT INTO sessions
+                        ({_METADATA_COLUMNS}, access_order, snapshot, owner_hash, owner_user_id)
                     VALUES (:sid, :revision, :name, :game, :summary, :created, :updated,
-                            {_NEXT_ACCESS}, :snapshot, :owner_hash)
+                            {_NEXT_ACCESS}, :snapshot, :owner_hash, :owner_user_id)
                     ON CONFLICT(session_id) DO NOTHING
                     """,
                     values,
@@ -206,10 +246,13 @@ class SessionStore:
                 )
             if written.rowcount != 1:
                 raise SessionConflict("The saved web session was changed or removed")
+            # 익명 게스트 세션만 LRU 상한으로 축출하고, 계정 귀속 빌드는 영구 보존한다.
             evicted = db.execute(
                 """
                 DELETE FROM sessions WHERE session_id IN (
-                    SELECT session_id FROM sessions ORDER BY access_order DESC LIMIT -1 OFFSET ?
+                    SELECT session_id FROM sessions
+                    WHERE owner_user_id IS NULL
+                    ORDER BY access_order DESC LIMIT -1 OFFSET ?
                 )
                 RETURNING session_id
                 """,
@@ -221,7 +264,9 @@ class SessionStore:
         self, sid: str, *, touch: bool, snapshot: bool = False
     ) -> sqlite3.Row | None:
         columns = (
-            f"{_METADATA_COLUMNS}, snapshot, owner_hash" if snapshot else "revision"
+            f"{_METADATA_COLUMNS}, snapshot, owner_hash, owner_user_id"
+            if snapshot
+            else "revision"
         )
         select = f"SELECT {columns} FROM sessions WHERE session_id = ?"
         with self._read() as db:
@@ -257,13 +302,19 @@ class SessionStore:
 
     def owner_hash(self, sid: str) -> tuple[bool, str | None]:
         """XML을 복호화하거나 LRU 순서를 바꾸지 않고 세션 존재 여부와 소유자 해시만 조회한다."""
+        exists, owner_hash, _ = self.ownership(sid)
+        return exists, owner_hash
+
+    def ownership(self, sid: str) -> tuple[bool, str | None, str | None]:
+        """XML을 복호화하거나 LRU 순서를 바꾸지 않고 세션 존재 여부·브라우저 소유자 해시·계정 ID를 조회한다."""
         with self._read() as db:
             row = db.execute(
-                "SELECT owner_hash FROM sessions WHERE session_id = ?", (sid,)
+                "SELECT owner_hash, owner_user_id FROM sessions WHERE session_id = ?",
+                (sid,),
             ).fetchone()
         if row is None:
-            return False, None
-        return True, row["owner_hash"]
+            return False, None, None
+        return True, row["owner_hash"], row["owner_user_id"]
 
     def get(self, sid: str, *, touch: bool = True) -> dict[str, Any] | None:
         """Restore one full snapshot, optionally refreshing the durable access order."""
@@ -274,6 +325,8 @@ class SessionStore:
         result = {**_metadata(row), **snapshot}
         if row["owner_hash"] is not None:
             result["ownerHash"] = row["owner_hash"]
+        if row["owner_user_id"] is not None:
+            result["ownerUserId"] = row["owner_user_id"]
         return result
 
     def get_state_blob(
@@ -347,3 +400,89 @@ class SessionStore:
                 (self._limit,),
             ).fetchall()
         return [_metadata(row) for row in rows]
+
+    def list_by_user(
+        self, user_id: str, *, limit: int | None = None
+    ) -> list[dict[str, Any]]:
+        """특정 계정에 귀속된 빌드 목록을 최근 수정순으로 반환한다."""
+        max_rows = self._user_limit if limit is None else max(1, limit)
+        with self._read() as db:
+            rows = db.execute(
+                f"SELECT {_METADATA_COLUMNS} FROM sessions "
+                "WHERE owner_user_id = ? ORDER BY updated_at DESC LIMIT ?",
+                (user_id, max_rows),
+            ).fetchall()
+        return [_metadata(row) for row in rows]
+
+    def count_by_user(self, user_id: str) -> int:
+        with self._read() as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM sessions WHERE owner_user_id = ?",
+                (user_id,),
+            ).fetchone()[0]
+
+    def claim_by_owner_hash(self, owner_hash: str, user_id: str) -> list[str]:
+        """로그인 직후 현재 브라우저에서 만든 익명 게스트 빌드를 잔여 한도 내에서 계정으로 편입한다."""
+        if not owner_hash or not user_id:
+            return []
+        with self._write() as db:
+            current = db.execute(
+                "SELECT COUNT(*) FROM sessions WHERE owner_user_id = ?",
+                (user_id,),
+            ).fetchone()[0]
+            remaining = max(0, self._user_limit - current)
+            if remaining == 0:
+                return []
+            candidates = db.execute(
+                "SELECT session_id FROM sessions "
+                "WHERE owner_user_id IS NULL AND owner_hash = ? "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (owner_hash, remaining),
+            ).fetchall()
+            claimed = [row["session_id"] for row in candidates]
+            if not claimed:
+                return []
+            placeholders = ",".join("?" for _ in claimed)
+            db.execute(
+                f"UPDATE sessions SET owner_user_id = ? "
+                f"WHERE owner_user_id IS NULL AND session_id IN ({placeholders})",
+                (user_id, *claimed),
+            )
+            return claimed
+
+    def claim_session(self, sid: str, *, owner_hash: str | None, user_id: str) -> str:
+        """단일 게스트 세션을 로그인 계정 소유로 전환한다."""
+        with self._write() as db:
+            row = db.execute(
+                "SELECT owner_hash, owner_user_id FROM sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            if row is None:
+                return "not_found"
+            if row["owner_user_id"] is not None:
+                return (
+                    "already_owned"
+                    if hmac.compare_digest(row["owner_user_id"], user_id)
+                    else "forbidden"
+                )
+            if (
+                not row["owner_hash"]
+                or not owner_hash
+                or not hmac.compare_digest(row["owner_hash"], owner_hash)
+            ):
+                return "forbidden"
+            current = db.execute(
+                "SELECT COUNT(*) FROM sessions WHERE owner_user_id = ?",
+                (user_id,),
+            ).fetchone()[0]
+            if current >= self._user_limit:
+                raise UserBuildLimitExceeded(
+                    f"계정당 저장 가능한 빌드 상한({self._user_limit}개)에 도달했습니다. "
+                    "사용하지 않는 빌드를 삭제한 뒤 다시 시도해 주세요."
+                )
+            db.execute(
+                "UPDATE sessions SET owner_user_id = ? "
+                "WHERE session_id = ? AND owner_user_id IS NULL",
+                (user_id, sid),
+            )
+            return "claimed"
