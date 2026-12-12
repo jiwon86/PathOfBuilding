@@ -19,15 +19,29 @@ function M.weaponSetCount(spec)
 	return M.isUnlocked(spec) and 3 or 2
 end
 
+function M.fromXML(attrib)
+	local saved = attrib.weaponSet or attrib.activeWeaponSet
+	if saved then
+		local set = tonumber(saved)
+		if set ~= 1 and set ~= 2 and set ~= 3 then error("Invalid weapon set in item set XML") end
+		return set
+	end
+	return attrib.useThirdWeaponSet == "true" and 3 or attrib.useSecondWeaponSet == "true" and 2 or 1
+end
+
 function M.getActive(itemSet)
 	if not itemSet then return 1 end
-	local selected = itemSet.activeWeaponSet
+	local selected = itemSet.weaponSet or itemSet.activeWeaponSet
 	if selected == 1 or selected == 2 or selected == 3 then return selected end
 	if itemSet.useThirdWeaponSet then return 3 end
 	return itemSet.useSecondWeaponSet and 2 or 1
 end
 
 function M.setActive(itemSet, set)
+	if itemSet.weaponSet ~= nil then
+		itemSet.weaponSet = set
+		return
+	end
 	itemSet.activeWeaponSet = set
 	itemSet.useSecondWeaponSet = set == 2
 	if itemSet.useThirdWeaponSet ~= nil then itemSet.useThirdWeaponSet = set == 3 end
@@ -85,9 +99,18 @@ function M.boot(headless)
 		end
 		transformed[path] = source:sub(1, first - 1) .. after .. source:sub(last + 1)
 	end
-	for _, part in ipairs({ "items", "tree", "skills", "calc" }) do
-		require("pob_ai.poe2_weapon_set3_" .. part)(patch)
+	-- v0.25부터 PoB가 세 슬롯과 계산 환경을 직접 만든다. 구형 핀의 구현과 중첩하지 않는다.
+	local nativeSets = read("Classes/ItemsTab.lua"):find("function ItemsTabClass:GetWeaponSetCount(modDB)", 1, true)
+		and read("Classes/PassiveSpec.lua"):find("weaponSet3Used", 1, true)
+		and read("Modules/CalcSetup.lua"):find("env.weaponSetEnvs", 1, true)
+	if nativeSets then
+		require("pob_ai.poe2_native_sets")(patch)
+	else
+		require("pob_ai.poe2_weapon_set3_items")(patch)
 	end
+	require("pob_ai.poe2_weapon_set3_tree")(patch, nativeSets)
+	require("pob_ai.poe2_weapon_set3_skills")(patch, nativeSets)
+	require("pob_ai.poe2_weapon_set3_calc")(patch, nativeSets)
 
 	-- LoadModule과 require가 서로 다른 로더를 쓰므로 같은 패치 청크를 두 경로에 등록한다.
 	local chunks, loaded = { }, { }

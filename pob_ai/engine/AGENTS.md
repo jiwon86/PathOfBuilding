@@ -121,19 +121,24 @@ what they add:
 
 - `poe2_weapon_set3.lua` and its `_items`, `_tree`, `_skills` and `_calc` parts enable Manifold
   Master's third weapon set by changing PoB2's sources at anchors as they load. An anchor that no
-  longer matches stops the start-up. The patch is skipped as a whole when PoB2's sources already
-  support the third set.
+  longer matches stops the start-up. On PoB2 0.25 the `poe2_native_sets.lua` adapter uses the
+  native slots and calculation environments, preserves legacy XML and applies the unlock rules.
+  The bridge steps aside when the entire contract is available upstream.
 - `poe2_release_tree.lua` fills the node fields the 1_0 release tree lacks (`recipe`,
-  `applyToArmour`, `sinister`, from GGG's tree export in `lua/data/poe2_1_0.lua`) only where no
-  node carries the field, and gives the Duelist and the Shadow unarmed attacks if PoB2 has none
+  `applyToArmour`, `sinister`, from GGG's tree export in `lua/data/poe2_1_0.lua`) only where the
+  individual node has no native value, and gives the Duelist and the Shadow unarmed attacks if PoB2 has none
   (`completeWeapons`).
-- `poe2_1_0_ascendancies.lua` reads two 1.0 ascendancy lines PoB2 0.24.0 leaves unparsed: Expert
+- `poe2_1_0_ascendancies.lua` supplies Manifold Master's martial weapon requirement reduction
+  and free mastery when the native modifier cache marks them unsupported. It also handles Expert
   Planning's "+1 Cooldown Use" for non-instant skills with a cooldown, and Way of the Stonefist's
   "Ignore Attribute Requirements to equip Gloves". For the latter it also wraps `calcs.initEnv`
   for the worker's life and drops the gloves' entries from `env.requirementsTable`. A line the
   native parser reads completely is never replaced. Lines the patch supplies nothing for stay in
   `unsupportedLines`, such as Way of the Stonefist's two Fists of Stone lines. A start-up that
   never loads the modifier parser fails.
+
+`poe2_quest_boons.lua` adds the expedition boons to the native Quest Rewards options before
+the first PoE2 build. Config sets and XML use the same keys as the API.
 
 `support.rebuild()` recalculates once more when PoB re-derives the character level in automatic level
 mode, because PoB applies that level one calculation late.

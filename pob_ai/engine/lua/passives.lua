@@ -201,8 +201,23 @@ local function refundLowersAutomaticLevel(spec)
 	return normal + remaining <= M.pointsAtLevel(current.characterLevel - 1, extra)
 end
 
+-- Refunding a prerequisite makes BuildAllDependsAndPaths discard the affected
+-- travel choices. A calculator override cannot update those saved selections.
+function M.unlocksChosenAttributes(spec, node)
+	if not node.alloc or not spec.GetAttributeIndexForNodeId then return false end
+	for id, override in pairs(spec.hashOverrides) do
+		if override.isAttribute then
+			local index = spec:GetAttributeIndexForNodeId(id, override.dn)
+			local option = spec.tree.nodes[id].options[index]
+			if option and option.unlockedBy and isValueInArray(option.unlockedBy, node.id) then return true end
+		end
+	end
+	return false
+end
+
 function M.whatIfUnsupported(spec, node)
 	if not support.isPoE2 then return false end
+	if M.unlocksChosenAttributes(spec, node) then return true end
 	local parked = spec.weaponSetDormant
 	-- The existing allocation carries its set. An addition would need an explicit choice.
 	if (parked and parked[node.id]) or (not node.alloc and wsPassives.isMastery(spec, node)) then return true end
@@ -231,6 +246,43 @@ function M.node(spec, nodeId)
 		support.fail("invalid_argument", "tree " .. spec.treeVersion .. " has no passive node " .. id)
 	end
 	return node
+end
+
+-- PoB2's variant effect is saved in the override, distinct from a mastery or
+-- a class-dependent node. AllocNode picks the first option for a new choice.
+function M.variantOption(spec, node, effectId)
+	if not node.isMultipleChoiceVariant then
+		if effectId then support.fail("invalid_argument", "node " .. node.id .. " takes no variantEffect") end
+		return
+	end
+	if not effectId then return spec.hashOverrides[node.id] or node.options[1] end
+	for _, option in ipairs(node.options) do
+		if option.effectId == effectId then return option end
+	end
+	support.fail("invalid_argument", "node " .. node.id .. " does not offer variant effect " .. effectId)
+end
+
+function M.variantPreview(spec, node, option)
+	local projected = setmetatable({ grantedSkills = { } }, { __index = node })
+	spec:ReplaceNode(projected, option)
+	return projected
+end
+
+function M.describeVariant(spec, node, info, dynamic)
+	local requirement = node.variantRequirement
+	if requirement then
+		info.variantRequirement = { nodeId = requirement.nodeId, effectId = requirement.effectId }
+	end
+	if not node.isMultipleChoiceVariant then return end
+	local override = dynamic and spec.hashOverrides[node.id]
+	if override then info.variantEffect = override.variantEffectId end
+	info.variantOptions = support.array()
+	for _, option in ipairs(node.options) do
+		info.variantOptions[#info.variantOptions + 1] = {
+			effectId = option.effectId, name = option.dn, icon = option.icon,
+			stats = support.array({ unpack(option.sd or { }) }),
+		}
+	end
 end
 
 --- Resolve a mastery effect and check that the given mastery node offers it.
@@ -335,6 +387,7 @@ function M.describe(spec, node, withPath)
 		cost = M.cost(spec, node),
 	}
 	local path = withPath and M.allocationPath(node)
+	M.describeVariant(spec, node, info, true)
 	if path then
 		-- The nodes PoB takes when asked for this one, in the order they connect; the node itself last.
 		info.path = support.array()

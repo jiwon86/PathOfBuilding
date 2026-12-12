@@ -16,12 +16,7 @@ local function visibleWeaponSet(itemsTab)
 end
 
 local function loadWeaponSet(itemSet, attrib)
-	local active = tonumber(attrib.activeWeaponSet)
-	if attrib.activeWeaponSet ~= nil and active ~= 1 and active ~= 2 and active ~= 3 then
-		error("Invalid activeWeaponSet in item set XML")
-	end
-	weaponSet3.setActive(itemSet, active or (attrib.useThirdWeaponSet == "true" and 3)
-		or (attrib.useSecondWeaponSet == "true" and 2 or 1))
+	weaponSet3.setActive(itemSet, weaponSet3.fromXML(attrib))
 end
 
 local function weaponSlotFromXML(slotName)

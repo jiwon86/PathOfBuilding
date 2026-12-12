@@ -1,4 +1,4 @@
--- PoB2 0.24.0이 수정치로 읽지 못하는 PoE 2 1.0 전직 패시브 줄을, 업스트림 소스를 고치지 않고 계산에 넣는다.
+-- PoB2가 수정치로 읽지 못하는 PoE 2 1.0 전직 패시브 줄을 업스트림 소스를 고치지 않고 계산에 넣는다.
 -- 네이티브 파서가 줄을 완전히 읽으면(업스트림이 지원을 넣으면) 그 결과를 그대로 쓰고 여기서는 아무것도 더하지 않는다.
 -- 여기 없는 줄은 PoB가 읽지 못한 그대로 남아 unsupportedLines로 보고된다.
 -- Runic Meridians(캐릭터 문신 룬 칸)와 Idolatry(장비 속 Idol·증강물 수)는 PoB2가 이미 계산하므로 다루지 않는다.
@@ -12,6 +12,13 @@ local parserPath = "Modules/ModParser.lua"
 -- 네이티브 파서가 못 읽을 때만 쓰는 줄의 수정치. 키는 앞뒤 공백을 뺀 소문자 줄 전체다.
 local function suppliedLines()
 	return {
+		-- Manifold Master(50042). v0.25의 ModCache에는 두 줄이 미지원으로 저장돼 있다.
+		["martial weapons have 20% reduced attribute requirements"] = {
+			modLib.createMod("GlobalWeaponAttributeRequirements", "INC", -20),
+		},
+		["select 1 free weapon mastery for each weapon set"] = {
+			modLib.createMod("FreeWeaponMasteryPerSet", "FLAG", true),
+		},
 		-- Expert Planning(58418) 첫 줄. PoB2는 "skills with cooldowns"를 SkillType.Cooldown으로 읽고
 		-- (ModParser의 CooldownChanceNotConsume), 추가 쿨다운 사용 횟수는 CalcOffence가 StoredUses에 더한다.
 		["non-instant skills with cooldowns have +1 cooldown use"] = {

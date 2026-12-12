@@ -1313,6 +1313,54 @@ export interface AdminDbUsage {
   fetches: AdminDbFetchSummary[];
 }
 
+export interface AdminCountryRankRow {
+  code: string;
+  active5m: number;
+  todayUv: number;
+  todayPv: number;
+  uv24h: number;
+  pv24h: number;
+  events24h: number;
+  uv7d: number;
+  pv7d: number;
+  uv14d: number;
+  pv14d: number;
+  sharePctToday: number;
+  sharePct24h: number;
+  sharePct7d: number;
+  sharePct14d: number;
+  poe1Events24h: number;
+  poe2Events24h: number;
+  lastSeenAt: string | null;
+}
+
+export interface AdminCountryRecentRow {
+  occurredAt: string | null;
+  country: string;
+  action: string;
+  game: GameId | null;
+  mobile: boolean;
+}
+
+export interface AdminCountryUsage {
+  firstObservedAt: string | null;
+  summary: {
+    activeCountries5m: number;
+    countriesToday: number;
+    countries24h: number;
+    countries7d: number;
+    countries14d: number;
+    trackedUvToday: number;
+    trackedUv24h: number;
+    trackedUv7d: number;
+    trackedUv14d: number;
+    overseasRatioPct24h: number;
+    overseasRatioPct7d: number;
+  };
+  ranking: AdminCountryRankRow[];
+  recent: AdminCountryRecentRow[];
+}
+
 export interface AdminOverview {
   realtime: {
     activeVisitors5m: number;
@@ -1361,6 +1409,7 @@ export interface AdminOverview {
   daily: AdminTrafficPoint[];
   features: AdminFeatureUsage[];
   dbUsage?: AdminDbUsage;
+  countries?: AdminCountryUsage;
   userCounts?: AdminUserSummary;
   feedbackCounts: {
     total: number;

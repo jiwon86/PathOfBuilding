@@ -10,9 +10,12 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
+from pob_ai.engine import Engine
 from pob_ai.web.build_db_bundle import (
     _apply_client_affixes_overlay,
+    _build_affixes_section,
     build_bundles,
+    classify_slot_group,
 )
 from pob_ai.web.db_store import LOCAL_DB_BUNDLE_DIR
 from pob_ai.web.server import create_app
@@ -115,11 +118,46 @@ def test_db_affixes_endpoint_zero_worker_etag_and_schema(
             assert view.status_code == 204
 
 
+@pytest.mark.parametrize("native_type", ["TrapTool", "Trap"])
+def test_poe2_traps_keep_the_two_hand_weapon_filter(native_type: str) -> None:
+    exported = {
+        "itemTypes": [{"type": native_type}],
+        "affixes": [
+            {
+                "id": "Dexterity1",
+                "type": "Suffix",
+                "stats": ["+(5-8) to Dexterity"],
+                "weights": {native_type: 1},
+            }
+        ],
+    }
+    data = _build_affixes_section("poe2", exported, pob_version=None)
+    assert data["itemTypes"] == [
+        {"type": "Trap Tool", "slotGroup": "weapon", "defences": []}
+    ]
+    assert data["families"][0]["weights"] == {"Trap Tool": 1}
+    assert classify_slot_group(native_type) == "weapon"
+
+
+def test_poe2_exports_desecrated_jewels_without_client_overlay(
+    poe2_engine: Engine,
+) -> None:
+    exported = poe2_engine.call("db.export_affixes")
+    rows = [
+        row
+        for row in exported["affixes"]
+        if row["id"] == "AbyssModJewelPrefixAttackDamageArmour"
+    ]
+    assert len(rows) == 1
+    assert rows[0]["pool"] == "desecrated"
+    assert rows[0]["weights"] == {"Jewel": 1}
+
+
 def test_client_affixes_overlay_merges_real_weights_changes_and_auto_retires(
     tmp_path: Path,
 ) -> None:
     """GGPK 어픽스 오버레이가 실가중치·1.0 범위 변경·신규 모드를 병합하고 0.25.0에서 자동 비활성화된다."""
-    base_payload = {
+    base_payload: dict[str, Any] = {
         "schemaVersion": 1,
         "game": "poe2",
         "pobVersion": "0.24.0",
@@ -263,6 +301,18 @@ def test_client_affixes_overlay_merges_real_weights_changes_and_auto_retires(
     assert unmodified is not None
     assert "clientOverlay" not in unmodified
     assert unmodified["families"][0]["weights"] == {"Body Armour": 1}
+    tiers = unmodified["families"][0]["tiers"]
+    assert [row["affixKo"] for row in tiers] == ["강인한", "건강한"]
+    assert tiers[0]["stats"] == ["+(60-69) to maximum Life"]
+    assert "changedFromPob" not in tiers[0]
+    assert "affixKo" not in base_payload["families"][0]["tiers"][0]
+
+    base_payload["families"][0]["tiers"][0]["affix"] = "Renamed"
+    renamed, _ = _apply_client_affixes_overlay(
+        hist, "poe2", base_payload, current_pob_version="0.25.0"
+    )
+    assert renamed is not None
+    assert "affixKo" not in renamed["families"][0]["tiers"][0]
 
 
 def test_client_affixes_overlay_preserves_shared_flask_and_charm_pools(

@@ -1092,6 +1092,7 @@ class Engine:
         *,
         attribute: str | None = None,
         attribute_index: int | None = None,
+        variant_effect: int | None = None,
         weapon_set: int | None = None,
     ) -> dict[str, Any]:
         """Allocate a node the way a click in Path of Building does.
@@ -1100,8 +1101,9 @@ class Engine:
         Leap covers it. The result lists what was ``allocated`` (the node last) and what was
         ``deallocated`` in turn (the other option of a multiple choice passive), and ``displaced`` the
         item slots PoB emptied (see ``set_tree``).
-        For PoE2, ``attribute``/``attribute_index`` picks Strength/Dexterity/Intelligence on
-        attribute travel nodes and ``weapon_set`` selects Common (0) or an unlocked set.
+        For PoE2, ``attribute``/``attribute_index`` picks an unlocked travel option,
+        ``variant_effect`` selects an effect ID from ``variantOptions``, and
+        ``weapon_set`` selects Common (0) or an unlocked set.
         """
         return self.call(
             "tree.allocate",
@@ -1110,6 +1112,7 @@ class Engine:
                 masteryEffect=mastery_effect,
                 attribute=attribute,
                 attributeIndex=attribute_index,
+                variantEffect=variant_effect,
                 weaponSet=weapon_set,
             ),
         )
@@ -1135,6 +1138,7 @@ class Engine:
         attribute: str | None = None,
         weapon_set: int | None = None,
         mastery_effect: int | None = None,
+        variant_effect: int | None = None,
         wait_for_worker: bool = True,
     ) -> dict[str, Any] | Callable[[], dict[str, Any]]:
         """Preview a tree click. If a full rebuild is necessary, freeze this revision
@@ -1143,7 +1147,10 @@ class Engine:
         """
         selected = tuple(stats)
         options = _without_none(
-            attribute=attribute, weaponSet=weapon_set, masteryEffect=mastery_effect
+            attribute=attribute,
+            weaponSet=weapon_set,
+            masteryEffect=mastery_effect,
+            variantEffect=variant_effect,
         )
         with self._state_lock:
             preview = self.call(
@@ -1192,6 +1199,7 @@ class Engine:
         attribute: str | None = None,
         weapon_set: int | None = None,
         mastery_effect: int | None = None,
+        variant_effect: int | None = None,
     ) -> dict[str, Any]:
         """Measure the complete native tree click from a single build revision."""
         preview = self.prepare_node_delta(
@@ -1200,6 +1208,7 @@ class Engine:
             attribute=attribute,
             weapon_set=weapon_set,
             mastery_effect=mastery_effect,
+            variant_effect=variant_effect,
         )
         return preview() if callable(preview) else preview
 

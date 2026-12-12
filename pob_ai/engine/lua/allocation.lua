@@ -62,6 +62,8 @@ function M.capture(spec)
 		nodeIds = nodeIds,
 		weaponSets = weaponSets,
 		masterySelections = masterySelections,
+		-- The attempted import may drop an unlock and invalidate its overrides.
+		overrides = spec.SwitchVariantNode and copyTable(spec.hashOverrides, true) or nil,
 	}
 end
 
@@ -69,15 +71,30 @@ end
 --- to PoB, in the order PoB itself uses when it loads a tree (PassiveSpec:Load, then PostLoad).
 --- PoB drops what is not connected, so compare with M.difference afterwards.
 function M.apply(spec, allocation)
-	local overrides = { }
-	for nodeId, override in pairs(spec.hashOverrides) do
-		overrides[nodeId] = override
+	local overrides = allocation.overrides
+	if not overrides then
+		if spec.SwitchVariantNode then
+			-- Retain choices only for nodes the new allocation keeps.
+			overrides = { }
+			for _, id in ipairs(allocation.nodeIds) do overrides[id] = spec.hashOverrides[id] end
+		else
+			overrides = copyTable(spec.hashOverrides, true)
+		end
 	end
 	-- PoB keeps the cluster jewel passives it restored after rebuilding a cluster and allocates them
 	-- again on every import, including the ones deallocated since. Here the list is the whole tree.
 	wipeTable(spec.allocExtendedNodes)
 	if spec.allocMode ~= nil then
 		spec:ImportFromNodeList(nil, allocation.classId, allocation.ascendClassId, allocation.secondaryAscendClassId, allocation.nodeIds, allocation.weaponSets, overrides, allocation.masterySelections)
+		if spec.SwitchVariantNode and not allocation.overrides then
+			-- Import infers a variant from requested dependents. A new parent
+			-- without dependents still needs the same default as AllocNode.
+			for id, node in pairs(spec.allocNodes) do
+				if node.isMultipleChoiceVariant and not spec.hashOverrides[id] then
+					spec:SwitchVariantNode(id, node.options[1].effectId)
+				end
+			end
+		end
 	else
 		spec:ImportFromNodeList(nil, allocation.classId, allocation.ascendClassId, allocation.secondaryAscendClassId, allocation.nodeIds, overrides, allocation.masterySelections)
 	end

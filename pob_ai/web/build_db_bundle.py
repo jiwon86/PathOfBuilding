@@ -98,6 +98,7 @@ _WEAPON_TYPES: frozenset[str] = frozenset(
     }
 )
 _OFFHAND_TYPES: frozenset[str] = frozenset({"Shield", "Quiver", "Focus", "Buckler"})
+_ITEM_TYPE_ALIASES = {"TrapTool": "Trap Tool", "Trap": "Trap Tool"}
 
 
 def slugify(text: str, *, max_len: int = 96) -> str:
@@ -137,9 +138,15 @@ def _finalize_id(raw_id: str, used: set[str]) -> str:
         suffix += 1
 
 
+def _normalize_item_type_name(name: str | None) -> str:
+    """PoB 0.25에서 TrapTool이 Trap으로 바뀌어도 DB 필터 키를 유지한다."""
+    clean = str(name or "").strip()
+    return _ITEM_TYPE_ALIASES.get(clean, clean)
+
+
 def classify_slot_group(item_type: str | None) -> str:
-    """PoB item.type을 도감 필터용 표준 슬롯 그룹으로 정규화한다."""
-    t = str(item_type or "").strip()
+    """PoB item.type을 DB 필터용 표준 슬롯 그룹으로 정규화한다."""
+    t = _normalize_item_type_name(item_type)
     if t in _WEAPON_TYPES:
         return "weapon"
     if t in _OFFHAND_TYPES:
@@ -689,21 +696,13 @@ def _affix_stat_magnitude(stats: Sequence[str]) -> float:
     return best
 
 
-_AFFIX_TYPE_ALIASES: dict[str, str] = {"TrapTool": "Trap Tool"}
-
-
-def _normalize_affix_type_name(name: str) -> str:
-    clean = str(name or "").strip()
-    return _AFFIX_TYPE_ALIASES.get(clean, clean)
-
-
 def _normalize_affix_weights(raw_weights: Any) -> dict[str, int | float]:
     if not isinstance(raw_weights, Mapping):
         return {}
     out: dict[str, int | float] = {}
     for k, v in sorted(raw_weights.items()):
         if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
-            norm_k = _normalize_affix_type_name(str(k))
+            norm_k = _normalize_item_type_name(str(k))
             val = int(v) if float(v).is_integer() else round(float(v), 2)
             prev = out.get(norm_k)
             if prev is None or val > prev:
@@ -854,6 +853,19 @@ def _apply_client_affixes_overlay(
             path.name,
             retire_reason,
         )
+        # PoB supplies current tiers and weights, but no localized affix names.
+        # Keep the official translation only while the ID and source name match.
+        for family in result.get("families", ()):
+            for tier in family["tiers"]:
+                source = raw["mods"].get(tier["id"])
+                if (
+                    isinstance(source, Mapping)
+                    and source.get("affix") == tier.get("affix")
+                    and source.get("type") == family["type"]
+                    and isinstance(label := source.get("affixKo"), str)
+                    and label.strip()
+                ):
+                    tier.setdefault("affixKo", label.strip())
         return (
             result,
             [
@@ -1094,7 +1106,7 @@ def _apply_client_affixes_overlay(
     existing_types: dict[str, dict[str, Any]] = {}
     for t in result.get("itemTypes") or ():
         if isinstance(t, Mapping) and t.get("type"):
-            norm_t = _normalize_affix_type_name(str(t["type"]))
+            norm_t = _normalize_item_type_name(str(t["type"]))
             existing_types[norm_t] = {**dict(t), "type": norm_t}
     item_types_meta: list[dict[str, Any]] = []
     for item_type in sorted(used_types):
@@ -1448,7 +1460,7 @@ def _build_affixes_section(
         for entry in raw_types:
             if not isinstance(entry, Mapping):
                 continue
-            item_type = _normalize_affix_type_name(str(entry.get("type") or ""))
+            item_type = _normalize_item_type_name(entry.get("type"))
             if not item_type or item_type not in used_types:
                 continue
             defs = [

@@ -45,6 +45,7 @@ _PER_MINUTE = {
 }
 _HASHED_ASSET = re.compile(r"/assets/[^/]+-[A-Za-z0-9_-]{8,}\.[\w.]+$")
 _MOBILE_AGENT = re.compile(r"mobile|android|iphone|ipad|ipod|iemobile", re.I)
+_COUNTRY_CODE = re.compile(r"^(?:[A-Z]{2}|T1)$")
 _DB_FETCH_PATH = (
     r"/api/db/(?P<game>poe1|poe2)/"
     r"(?:(?P<collection>index|affixes|history|diff)"
@@ -138,6 +139,21 @@ class ClientLimits:
         if len(cloudflare) == 1 and (address := _address(cloudflare[0])) is not None:
             return str(address)
         return transport
+
+    def country(self, request: Request) -> str | None:
+        """신뢰 프록시(Cloudflare) 경유 요청에서만 CF-IPCountry 국가 코드를 추출한다."""
+        if not self.proxies or not request.client:
+            return None
+        transport = _address(request.client.host)
+        if transport is None or not any(transport in net for net in self.proxies):
+            return None
+        values = request.headers.getlist("cf-ipcountry")
+        if len(values) != 1:
+            return None
+        code = values[0].strip().upper()
+        if not code or code == "XX" or not _COUNTRY_CODE.fullmatch(code):
+            return None
+        return code
 
     def check(self, request: Request, action: str) -> JSONResponse | None:
         if action not in ("admin_login", "feedback", "db_view") and not self.enabled:
@@ -273,6 +289,7 @@ class UsageMetrics:
                             feature=feature if success else None,
                             game=game if success else None,
                             status=status,
+                            country=self.limits.country(request) if success else None,
                             hover_busy=getattr(
                                 request.state, "analytics_hover_busy", False
                             ),

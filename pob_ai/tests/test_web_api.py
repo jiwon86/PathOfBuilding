@@ -951,6 +951,18 @@ def test_workspace_catalogue_and_native_combat_presets(
         assert boss["optionId"] in initial["config"]["visibleOptionIds"]
         assert initial["config"]["activeSetId"] == "1"
         assert isinstance(initial["config"]["conditionChecks"], list)
+        expected_blank_boons = (
+            {
+                "questPoe2VoranasBoon": True,
+                "questPoe2UhtredsBoon": True,
+                "questPoe2MedvedsBoon": True,
+            }
+            if game == "poe2"
+            else {}
+        )
+        assert initial["config"]["changed"] == expected_blank_boons
+        for boon_key in expected_blank_boons:
+            assert initial["config"]["values"][boon_key] is True
         assert {
             "Str",
             "Dex",
@@ -1012,7 +1024,7 @@ def test_workspace_catalogue_and_native_combat_presets(
             progress, explicit = "bandit", "Alira"
         configure(values={progress: explicit})
         scoped = configure(preset="reset_combat")
-        assert scoped["changed"] == {progress: explicit}
+        assert scoped["changed"] == {**expected_blank_boons, progress: explicit}
         assert scoped["customMods"] == custom
         assert client.put(route, json={"preset": "unsupported"}).status_code == 400
         reset = configure(preset="reset")

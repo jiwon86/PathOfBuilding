@@ -12,6 +12,7 @@ import {
   Cpu,
   Database,
   Eye,
+  Globe,
   Loader2,
   Lock,
   LogIn,
@@ -61,6 +62,61 @@ const FEATURE_LABELS: Record<string, string> = {
   share_restore: "공유 링크 복원 (#pob=)",
   feedback: "버그 제보 · 건의 접수",
 };
+
+const COUNTRY_ACTION_LABELS: Record<string, string> = {
+  pageview: "페이지 방문",
+  edit: "빌드 편집",
+  import: "빌드 가져오기",
+  new: "빈 빌드 시작",
+  recommend: "빌드 추천",
+  sin_ask: "씬 질문",
+  share_restore: "공유 링크 복원",
+  feedback: "버그·건의 접수",
+};
+
+const regionDisplayNamesKo: Intl.DisplayNames | null = (() => {
+  try {
+    if (typeof Intl !== "undefined" && typeof Intl.DisplayNames === "function") {
+      return new Intl.DisplayNames(["ko"], { type: "region" });
+    }
+  } catch {
+    // 일부 구형 환경에서는 Intl.DisplayNames가 없을 수 있음
+  }
+  return null;
+})();
+
+function countryNameKo(code: string): string {
+  if (code === "T1") return "Tor 네트워크";
+  try {
+    return regionDisplayNamesKo?.of(code) || code;
+  } catch {
+    return code;
+  }
+}
+
+function fmtIsoShort(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "-";
+  return new Date(ms).toLocaleString("ko-KR", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function fmtIsoTime(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "-";
+  return new Date(ms).toLocaleTimeString("ko-KR", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
 
 const DB_SECTION_LABELS: Record<string, string> = {
   items: "장비",
@@ -485,6 +541,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
   const [chartMode, setChartMode] = useState<"hourly" | "daily">("hourly");
   const [dbChartMode, setDbChartMode] = useState<"hourly" | "daily">("hourly");
+  const [countryRange, setCountryRange] = useState<"today" | "24h" | "7d" | "14d">("24h");
+  const [selectedCountry, setSelectedCountry] = useState<string | null>(null);
   const [activePage, setActivePage] = useState<AdminPage>(() => readAdminPageFromLocation());
   const [usersSummary, setUsersSummary] = useState<AdminUserSummary | null>(null);
   const [usersRefreshSeq, setUsersRefreshSeq] = useState(0);
@@ -934,13 +992,51 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
       : 0;
   const maxDbSection24h = Math.max(1, ...(db?.sections.map((s) => s.views24h) ?? [1]));
   const dbFirstLabel = db?.firstObservedAt
-    ? new Date(db.firstObservedAt).toLocaleString("ko-KR", {
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      })
+    ? fmtIsoShort(db.firstObservedAt)
     : null;
+  const countries = overview?.countries;
+  const countryFirstLabel = countries?.firstObservedAt
+    ? fmtIsoShort(countries.firstObservedAt)
+    : null;
+  const countryMetricsFor = (row: NonNullable<AdminOverview["countries"]>["ranking"][number]) => {
+    switch (countryRange) {
+      case "today":
+        return { uv: row.todayUv, pv: row.todayPv, share: row.sharePctToday };
+      case "7d":
+        return { uv: row.uv7d, pv: row.pv7d, share: row.sharePct7d };
+      case "14d":
+        return { uv: row.uv14d, pv: row.pv14d, share: row.sharePct14d };
+      default:
+        return { uv: row.uv24h, pv: row.pv24h, share: row.sharePct24h };
+    }
+  };
+  const countryRanking = [...(countries?.ranking ?? [])]
+    .sort((a, b) => {
+      const ma = countryMetricsFor(a);
+      const mb = countryMetricsFor(b);
+      if (mb.uv !== ma.uv) return mb.uv - ma.uv;
+      if (mb.pv !== ma.pv) return mb.pv - ma.pv;
+      return b.uv14d - a.uv14d || a.code.localeCompare(b.code);
+    })
+    .filter((row) => countryMetricsFor(row).uv > 0 || countryRange === "14d");
+  const maxCountryUv = Math.max(1, ...countryRanking.map((r) => countryMetricsFor(r).uv));
+  const topCountry = countryRanking[0] ?? null;
+  const topCountryMetric = topCountry ? countryMetricsFor(topCountry) : null;
+  const countryRecentRows = (countries?.recent ?? []).filter(
+    (row) => !selectedCountry || row.country === selectedCountry,
+  );
+  const overseasPct24h = Math.max(
+    0,
+    Math.min(100, Math.round(countries?.summary.overseasRatioPct24h ?? 0)),
+  );
+  const countryRangeLabel =
+    countryRange === "today"
+      ? "오늘"
+      : countryRange === "7d"
+        ? "7일"
+        : countryRange === "14d"
+          ? "14일"
+          : "24시간";
 
   return (
     <div className="admin-shell">
@@ -1226,6 +1322,243 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
                     </div>
                   );
                 })
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* 3.5. 국가별 접속 기록 (Cloudflare GeoIP) */}
+        <section className="admin-panel admin-country-panel">
+          <div className="admin-panel-head">
+            <div className="admin-fb-title">
+              <Globe size={15} color="var(--gold)" />
+              <h3>국가별 접속 기록 (Cloudflare GeoIP)</h3>
+              <span className="admin-db-since">
+                {countryFirstLabel
+                  ? `수집 시작: ${countryFirstLabel} · 최근 14일 보존`
+                  : "Cloudflare 경유 접속부터 자동 집계됩니다"}
+              </span>
+            </div>
+            <div className="admin-seg">
+              {(
+                [
+                  ["today", "오늘"],
+                  ["24h", "24시간"],
+                  ["7d", "7일"],
+                  ["14d", "14일"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={countryRange === key ? "active" : ""}
+                  onClick={() => setCountryRange(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="admin-db-kpi-grid">
+            <div className="admin-db-kpi">
+              <span>접속 국가 수 (24h / 7d)</span>
+              <strong>
+                {fmtNum(countries?.summary.countries24h)}개국{" "}
+                <small>/ 7일 {fmtNum(countries?.summary.countries7d)}개국</small>
+              </strong>
+              <small>
+                5분 활성 {fmtNum(countries?.summary.activeCountries5m)}개국 · 14일{" "}
+                {fmtNum(countries?.summary.countries14d)}개국
+              </small>
+            </div>
+            <div className="admin-db-kpi">
+              <span>해외 접속 비중 (24h)</span>
+              <strong>
+                해외 {countries ? `${countries.summary.overseasRatioPct24h.toFixed(1)}%` : "-"}{" "}
+                <small>· 한국 {(100 - (countries?.summary.overseasRatioPct24h ?? 0)).toFixed(1)}%</small>
+              </strong>
+              <div className="admin-ratio-bar">
+                <div className="bar-poe2" style={{ width: `${overseasPct24h}%` }} />
+              </div>
+              <small>
+                7일 해외 {countries ? `${countries.summary.overseasRatioPct7d.toFixed(1)}%` : "-"} (KR 제외 기준)
+              </small>
+            </div>
+            <div className="admin-db-kpi">
+              <span>최다 접속 국가 ({countryRangeLabel})</span>
+              <strong>
+                {topCountry ? (
+                  <>
+                    {countryNameKo(topCountry.code)}{" "}
+                    <small>({topCountry.code})</small>
+                  </>
+                ) : (
+                  "-"
+                )}
+              </strong>
+              <small>
+                {topCountry && topCountryMetric
+                  ? `UV ${fmtNum(topCountryMetric.uv)} · 점유율 ${topCountryMetric.share.toFixed(1)}%`
+                  : "수집된 국가 데이터 대기 중"}
+              </small>
+            </div>
+            <div className="admin-db-kpi">
+              <span>국가 식별 UV (24h)</span>
+              <strong>
+                {fmtNum(countries?.summary.trackedUv24h)}{" "}
+                <small>/ 전체 {fmtNum(sm?.uv24h)}</small>
+              </strong>
+              <small>
+                오늘 {fmtNum(countries?.summary.trackedUvToday)} · 7일{" "}
+                {fmtNum(countries?.summary.trackedUv7d)} (로컬·이전 기록 미분류)
+              </small>
+            </div>
+          </div>
+
+          <div className="admin-grid-2">
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>국가별 접속 순위 ({countryRangeLabel})</h4>
+                <span className="admin-subpanel-note">
+                  행 클릭 시 우측 접속 기록 필터링
+                </span>
+              </div>
+              {countryRanking.length === 0 ? (
+                <div className="admin-empty-box">
+                  아직 수집된 국가별 접속 통계가 없습니다. Cloudflare 프록시(CF-IPCountry) 경유 요청부터 자동 집계됩니다.
+                </div>
+              ) : (
+                <div className="admin-country-rank-list">
+                  {countryRanking.map((row, idx) => {
+                    const metric = countryMetricsFor(row);
+                    const pct = Math.max(2, Math.round((metric.uv / maxCountryUv) * 100));
+                    const isSelected = selectedCountry === row.code;
+                    const lastMs = row.lastSeenAt ? Date.parse(row.lastSeenAt) : NaN;
+                    return (
+                      <button
+                        key={row.code}
+                        type="button"
+                        className={`admin-country-rank-row ${isSelected ? "is-selected" : ""}`}
+                        onClick={() =>
+                          setSelectedCountry((prev) => (prev === row.code ? null : row.code))
+                        }
+                      >
+                        <div className="admin-country-rank-top">
+                          <span className="admin-country-rank-left">
+                            <span className="rank">{idx + 1}</span>
+                            <span className="admin-country-code-pill">{row.code}</span>
+                            <strong className="admin-country-name">{countryNameKo(row.code)}</strong>
+                            {row.active5m > 0 && (
+                              <span
+                                className="admin-country-live-pill"
+                                title={`최근 5분 활성 UV ${row.active5m}`}
+                              >
+                                <span className="admin-country-live-dot" />
+                                {fmtNum(row.active5m)}
+                              </span>
+                            )}
+                          </span>
+                          <span className="admin-country-rank-right">
+                            <strong>UV {fmtNum(metric.uv)}</strong>
+                            <small>
+                              PV {fmtNum(metric.pv)} · {metric.share.toFixed(1)}%
+                            </small>
+                          </span>
+                        </div>
+                        <div className="admin-feature-track">
+                          <div
+                            className={`admin-feature-fill ${row.code === "KR" ? "" : "is-db"}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <div className="admin-db-sec-sub">
+                          <span>
+                            24h PoE2 {fmtNum(row.poe2Events24h)} · PoE1 {fmtNum(row.poe1Events24h)}
+                          </span>
+                          <span>
+                            최근 접속 {Number.isFinite(lastMs) ? formatRelativeTime(lastMs, true) : "-"}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="admin-subpanel">
+              <div className="admin-subpanel-head">
+                <h4>
+                  최근 국가별 접속 기록
+                  {selectedCountry && (
+                    <button
+                      type="button"
+                      className="admin-country-filter-chip"
+                      onClick={() => setSelectedCountry(null)}
+                      title="국가 필터 해제"
+                    >
+                      {selectedCountry} {countryNameKo(selectedCountry)} ×
+                    </button>
+                  )}
+                </h4>
+                <span className="admin-subpanel-note">
+                  최근 {fmtNum(countryRecentRows.length)}건 (익명 이벤트 · IP 미저장)
+                </span>
+              </div>
+              {countryRecentRows.length === 0 ? (
+                <div className="admin-empty-box">
+                  {selectedCountry
+                    ? `${countryNameKo(selectedCountry)}(${selectedCountry})의 최근 기록이 현재 목록에 없습니다.`
+                    : "아직 수집된 국가별 접속 기록이 없습니다."}
+                </div>
+              ) : (
+                <div className="admin-country-recent-table">
+                  <div className="admin-country-recent-row is-head">
+                    <span>시각</span>
+                    <span>국가</span>
+                    <span>활동</span>
+                    <span>게임</span>
+                    <span>기기</span>
+                  </div>
+                  {countryRecentRows.map((ev, idx) => {
+                    const evMs = ev.occurredAt ? Date.parse(ev.occurredAt) : NaN;
+                    return (
+                      <div
+                        key={`${ev.occurredAt ?? "ts"}-${ev.country}-${idx}`}
+                        className="admin-country-recent-row"
+                      >
+                        <span
+                          className="tone-muted"
+                          title={ev.occurredAt ? fmtIsoShort(ev.occurredAt) : undefined}
+                        >
+                          {fmtIsoTime(ev.occurredAt)}
+                          {Number.isFinite(evMs) && (
+                            <small className="admin-country-rel">
+                              {" "}
+                              {formatRelativeTime(evMs, true)}
+                            </small>
+                          )}
+                        </span>
+                        <span className="admin-country-recent-geo">
+                          <span className="admin-country-code-pill is-sm">{ev.country}</span>
+                          <span>{countryNameKo(ev.country)}</span>
+                        </span>
+                        <span>{COUNTRY_ACTION_LABELS[ev.action] ?? ev.action}</span>
+                        <span>
+                          {ev.game ? (
+                            <span className={`pill game-${ev.game}`}>
+                              {ev.game === "poe2" ? "PoE2" : "PoE1"}
+                            </span>
+                          ) : (
+                            <span className="tone-muted">-</span>
+                          )}
+                        </span>
+                        <span className="tone-muted">{ev.mobile ? "모바일" : "PC"}</span>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
           </div>

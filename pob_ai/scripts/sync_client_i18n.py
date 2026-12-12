@@ -341,6 +341,14 @@ def _add_poe2_gem_name_aliases(gems: dict[str, str]) -> None:
         native_name = gems.get(client_name, "")
         if native_name.endswith(": {0}"):
             gems.setdefault(pob_name, native_name.removesuffix(": {0}"))
+    # PoB 1.0 labels for TriggeredMoonbeamFromPowerChargePlayer and
+    # TriggeredToxicPustuleOnPoisonPlayer. "Toxic Pustule" is a different skill.
+    for pob_name, client_name in (
+        ("Moonbeams", "Moonbeam"),
+        ("Toxic Pustules", "Poison Pustule"),
+    ):
+        if translated := gems.get(client_name):
+            gems.setdefault(pob_name, translated)
 
 
 def compile_raw_extraction(

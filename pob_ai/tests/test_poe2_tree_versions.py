@@ -6,7 +6,7 @@ from xml.etree import ElementTree
 
 import pytest
 
-from pob_ai.engine import Engine, default_poe2_repo_root
+from pob_ai.engine import Engine, EngineCommandError, default_poe2_repo_root
 
 pytestmark = pytest.mark.skipif(
     not (default_poe2_repo_root() / "src/TreeData/1_0/tree.lua").is_file(),
@@ -48,11 +48,20 @@ def test_release_distillations_feed_anoints_and_unique_choices() -> None:
     with Engine(game="poe2", workers=1) as engine:
         engine.new_build()
         recipes = {n["id"]: n["name"] for n in engine.anoints()}
+        assert len(recipes) == 960
         assert recipes[54603] == "Cataclysm"
         assert recipes[11184] == "Zarokh's Gift"
         choices = engine.unique("Megalomaniac")["variants"]
         assert "Cataclysm" in choices
         assert "Zarokh's Gift" not in choices  # The native unique only grants notables.
+        layout = {node["id"]: node for node in engine.tree_layout()["nodes"]}
+        assert len(layout) == 5422
+        assert layout[24655]["recipe"] == ["Fear", "Ire", "Isolation"]
+        strength = engine.evaluate(["Str"])["stats"]["Str"]
+        engine.equip(
+            "Amulet", raw="Rarity: NORMAL\nAmber Amulet", anoint=recipes[24655]
+        )
+        assert engine.evaluate(["Str"])["stats"]["Str"] == strength + 10
 
 
 def test_release_smith_masterwork_counts_only_connected_armour_notables() -> None:
@@ -60,7 +69,8 @@ def test_release_smith_masterwork_counts_only_connected_armour_notables() -> Non
         engine.new_build()
         engine.set_class("Warrior", "Smith of Kitava")
         nodes = {n["name"]: n["id"] for n in engine.nodes(ascendancy="Smith of Kitava")}
-        engine.allocate(nodes["Smith's Masterwork"])
+        points = engine.summary()["points"]
+        assert engine.allocate(nodes["Smith's Masterwork"])["points"] == points
         base = engine.evaluate(["Armour"])["stats"]["Armour"]
         engine.allocate(nodes["Tantalum Alloy"])
         assert engine.evaluate(["Armour"])["stats"]["Armour"] == base + 200
@@ -68,6 +78,130 @@ def test_release_smith_masterwork_counts_only_connected_armour_notables() -> Non
         assert engine.evaluate(["Armour"])["stats"]["Armour"] == base + 400
         engine.deallocate(nodes["Tantalum Alloy"])
         assert engine.evaluate(["Armour"])["stats"]["Armour"] == base + 200
+
+
+def test_release_traveller_only_offers_options_in_its_own_tree(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Ranger", "Pathfinder")
+    engine.allocate(46454)
+    layout = engine.tree_layout(include_dynamic=True)
+    travel = next(node for node in layout["nodes"] if node["id"] == 722)
+    assert [option["name"] for option in travel["attributeOptions"]] == [
+        "Strength",
+        "Dexterity",
+        "Intelligence",
+    ]
+    with pytest.raises(EngineCommandError, match="unknown attribute"):
+        engine.allocate(722, attribute="Damage")
+
+
+@pytest.fixture
+def native_choices(poe2_engine: Engine) -> Engine:
+    if poe2_engine.info["pobVersion"] == "0.24.0":
+        pytest.skip("The legacy checkout predates native passive choices")
+    poe2_engine.set_level(90)
+    return poe2_engine
+
+
+@pytest.mark.parametrize("version", ["0_4", "0_5"])
+def test_archived_traveller_unlocks_and_refunds_choices(
+    native_choices: Engine, version: str
+) -> None:
+    engine = native_choices
+    engine.set_class("Ranger", "Pathfinder")
+    engine.set_skills([{"gems": [{"name": "Spark", "level": 10}]}])
+    source = engine.save_xml().replace('treeVersion="1_0"', f'treeVersion="{version}"')
+    engine.load_xml(source)
+    assert engine.summary()["treeVersion"] == version
+    travel = 1140
+    static = next(n for n in engine.tree_layout()["nodes"] if n["id"] == travel)
+    assert [o["unlockedBy"] for o in static["attributeOptions"][3:]] == [[46454]] * 3
+    with pytest.raises(EngineCommandError, match="locked"):
+        engine.allocate(travel, attribute_index=4)
+    assert "locked" in engine.node_delta(travel, ["Life"], attribute="Damage")["reason"]
+    engine.allocate(46454)
+    before = engine.evaluate(["CombinedDPS"])["stats"]
+    preview = engine.node_delta(travel, ["CombinedDPS"], attribute="Damage")
+    engine.apply_tree_batch(
+        [{"action": "allocate", "nodeId": travel, "attributeIndex": 4}]
+    )
+    damage = engine.evaluate(["CombinedDPS"])["stats"]
+    assert damage["CombinedDPS"] > before["CombinedDPS"]
+    assert preview["comparison"]["results"][0]["stats"] == damage
+    engine.load_xml(engine.save_xml())
+    assert engine.evaluate(["CombinedDPS"])["stats"] == damage
+    with pytest.raises(EngineCommandError, match="full tree edit"):
+        engine.what_if([{"removeNodes": [46454]}], stats=["CombinedDPS"])
+    refund = engine.node_delta(46454, ["CombinedDPS"])
+    engine.deallocate(46454)
+    assert (
+        refund["comparison"]["results"][0]["stats"]
+        == engine.evaluate(["CombinedDPS"])["stats"]
+    )
+    dynamic = engine.tree_layout(include_dynamic=True)["nodes"]
+    current = next(n for n in dynamic if n["id"] == travel)
+    assert len(current["attributeOptions"]) == 3
+    assert current["name"] == "Attribute"
+
+
+def test_variant_branch_selection_refund_and_restore(native_choices: Engine) -> None:
+    engine = native_choices
+    engine.set_class("Duelist", "Master at Arms")
+    nodes = {n["id"]: n for n in engine.tree_layout()["nodes"]}
+    assert sum("variantOptions" in n for n in nodes.values()) == 15
+    assert nodes[2349]["variantRequirement"] == {"nodeId": 635, "effectId": 20051}
+    assert nodes[65349]["variantRequirement"] == {"nodeId": 635}
+    with pytest.raises(EngineCommandError, match="cannot be reached"):
+        engine.allocate(2349)
+    with pytest.raises(EngineCommandError, match="does not offer"):
+        engine.allocate(635, variant_effect=9999)
+    engine.allocate(635, variant_effect=20051)
+    engine.allocate(2349)
+    engine.load_xml(engine.save_xml())
+    with pytest.raises(EngineCommandError, match="previous tree was kept"):
+        engine.set_tree([15479])
+    active = {n["id"]: n for n in engine.tree_layout(include_dynamic=True)["nodes"]}
+    assert active[635]["variantEffect"] == 20051
+    assert 2349 in active and 15479 not in active and 65349 not in active
+    assert engine.allocate(635, variant_effect=19007)["deallocated"] == [2349]
+    with pytest.raises(EngineCommandError, match="different passive variant"):
+        engine.what_if([{"addNodes": [2349]}], stats=["Life"])
+    engine.allocate(15479)
+    engine.set_tree([])
+    assert ElementTree.fromstring(engine.save_xml()).find(".//VariantOverride") is None
+    engine.set_tree([42459, 635, 2349])
+    chosen = next(n for n in engine.nodes(allocated=True) if n["id"] == 635)
+    assert chosen["variantEffect"] == 20051 and chosen["name"] == "Brinerot"
+
+
+def test_default_variant_modifiers_match_the_actual_click(
+    native_choices: Engine,
+) -> None:
+    engine = native_choices
+    engine.set_class("Mercenary", "Gemling Legionnaire")
+    engine.equip("Weapon 1", raw="Rarity: NORMAL\nFelled Greatclub")
+    engine.set_skills([{"gems": [{"name": "Earthquake", "level": 10}]}])
+    # The path grants Virtuous Barrier, which only a full edit can activate.
+    with pytest.raises(EngineCommandError, match="grants a skill"):
+        engine.what_if([{"addNodes": [60287], "includePath": True}], stats=["Life"])
+    path = engine.node_delta(60287, ["Life"])
+    engine.allocate(55582)
+    stats = ["CombinedDPS"]
+    prediction = engine.what_if([{"addNodes": [60287]}], stats=stats)
+    engine.allocate(60287)
+    applied = engine.evaluate(stats)["stats"]
+    assert (
+        engine.evaluate(["Life"])["stats"] == path["comparison"]["results"][0]["stats"]
+    )
+    assert applied == prediction["results"][0]["stats"]
+    assert applied["CombinedDPS"] > prediction["base"]["stats"]["CombinedDPS"]
+    preview = engine.node_delta(60287, stats, variant_effect=37397)
+    engine.allocate(60287, variant_effect=37397)
+    assert (
+        engine.evaluate(stats)["stats"] == preview["comparison"]["results"][0]["stats"]
+    )
 
 
 def test_poe2_orbits_and_archived_tree_presets() -> None:

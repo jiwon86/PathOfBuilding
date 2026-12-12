@@ -2,7 +2,7 @@
 local spec = "Classes/PassiveSpec.lua"
 local build = "Modules/Build.lua"
 
-return function(patch)
+return function(patch, nativeSets)
 	patch(spec, [=[local PassiveSpecClass = newClass("PassiveSpec", "UndoHandler")]=], [=[local PassiveSpecClass = newClass("PassiveSpec", "UndoHandler")
 local wsPassives = require("pob_ai.weapon_set3_passives")]=])
 	patch(spec, [=[
@@ -92,7 +92,9 @@ function PassiveSpecClass:ImportFromNodeList(className, classId, ascendClassId, 
 		t_insert(masterySelections, "{"..mastery..","..dormantEffects[mastery].."}")
 	end
 ]=])
-	patch(spec, [=[if #weaponSets > 0 then]=], [=[if next(weaponSets) ~= nil then]=])
+	if not nativeSets then
+		patch(spec, [=[if #weaponSets > 0 then]=], [=[if next(weaponSets) ~= nil then]=])
+	end
 	patch(spec, [=[
 	self.ignoreAllocatingSubgraph = false
 
@@ -115,31 +117,31 @@ function PassiveSpecClass:AllocNode(node, altPath)
 function PassiveSpecClass:DeallocNode(node)
 	self.build.treeTab.viewer.searchStrCached = ""
 	for _, depNode in ipairs(node.depends) do
-		-- reset any switched attribute nodes
-		if depNode.isAttribute then
-			self.hashOverrides[depNode.id] = nil
-		end
-		self:DeallocSingleNode(depNode)
-	end
 ]=], [=[
 function PassiveSpecClass:DeallocNode(node)
 	self.build.treeTab.viewer.searchStrCached = ""
 	wsPassives.beforeRefund(self, node)
 	for _, depNode in ipairs(node.depends) do
-		if depNode.alloc then
-			if depNode.isAttribute then self.hashOverrides[depNode.id] = nil end
-			self:DeallocSingleNode(depNode)
-		end
-	end
+		if not depNode.alloc then goto parkedWeaponNode end
 ]=])
 	patch(spec, [=[
-	local used, ascUsed, secondaryAscUsed, sockets, weaponSet1Used, weaponSet2Used = 0, 0, 0, 0, 0, 0
-	for _, node in pairs(self.allocNodes) do
+		self:DeallocSingleNode(depNode)
+	end
+
+	-- Rebuild all paths and dependencies for all allocated nodes
 ]=], [=[
-	local used, ascUsed, secondaryAscUsed, sockets = 0, 0, 0, 0
-	local weaponPoints = { 0, 0, 0 }
-	for _, node in pairs(self.allocNodes) do
+		self:DeallocSingleNode(depNode)
+		::parkedWeaponNode::
+	end
+
+	-- Rebuild all paths and dependencies for all allocated nodes
 ]=])
+	-- 두 버전 모두 일반 패시브에 비용을 부과하는 지점에서 세트 사용량을 센다.
+	local third = nativeSets and ", weaponSet3Used" or ""
+	local counters = "weaponSet1Used, weaponSet2Used" .. third
+	patch(spec, "local used, ascUsed, secondaryAscUsed, sockets, " .. counters
+		.. " = 0, 0, 0, 0, 0, 0" .. (nativeSets and ", 0" or ""), [=[local used, ascUsed, secondaryAscUsed, sockets = 0, 0, 0, 0
+	local weaponPoints = { 0, 0, 0 }]=])
 	patch(spec, [=[
 			else
 				used = used + 1
@@ -153,10 +155,13 @@ function PassiveSpecClass:DeallocNode(node)
 			weaponSet1Used = weaponSet1Used + 1
 		elseif node.allocMode == 2 then
 			weaponSet2Used = weaponSet2Used + 1
+]=] .. (nativeSets and [=[
+		elseif node.allocMode == 3 then
+			weaponSet3Used = weaponSet3Used + 1
+]=] or "") .. [=[
 		end
 	end
-	return used, ascUsed, secondaryAscUsed, sockets, weaponSet1Used, weaponSet2Used
-]=], [=[
+	return used, ascUsed, secondaryAscUsed, sockets, ]=] .. counters, [=[
 			else
 				used = used + 1
 				if weaponPoints[node.allocMode] then
@@ -166,8 +171,7 @@ function PassiveSpecClass:DeallocNode(node)
 			if node.type == "Socket" then sockets = sockets + 1 end
 		end
 	end
-	return used, ascUsed, secondaryAscUsed, sockets, unpack(weaponPoints)
-]=])
+	return used, ascUsed, secondaryAscUsed, sockets, unpack(weaponPoints)]=])
 	patch(spec, [=[function PassiveSpecClass:BuildAllDependsAndPaths()]=], [=[function PassiveSpecClass:BuildAllDependsAndPaths()
 	local wasUnlocked, resumedWeaponNodes = wsPassives.beforePaths(self)]=])
 	patch(spec, [=[
@@ -216,6 +220,7 @@ local ws3 = require("pob_ai.poe2_weapon_set3")]=])
 		self.itemsTab:ReconcileWeaponSet3()
 		self.calcsTab:BuildOutput()
 ]=])
+	if nativeSets then return end
 	patch(build, [=[
 		local PointsUsed, AscUsed, SecondaryAscUsed, socketsUsed, weaponSet1Used, weaponSet2Used = self.spec:CountAllocNodes()
 ]=], [=[

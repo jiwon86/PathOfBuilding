@@ -111,12 +111,24 @@ local function nodeSet(spec, case, caseIndex)
 	local addedOptions = { }
 	local function requireScalarNode(node)
 		if passives.whatIfUnsupported(spec, node) then
-			support.fail("unsupported_what_if", "case " .. caseIndex .. ": weapon-set changes through passive " .. node.id .. " need a full tree edit; use node_delta for a single click")
+			support.fail("unsupported_what_if", "case " .. caseIndex .. ": changes through passive " .. node.id .. " need a full tree edit; use node_delta for a single click")
 		end
 	end
 	local addList = support.list(case, "addNodes", true)
 	if addList then
 		addNodes = { }
+		local variants = { }
+		local function addNode(node)
+			if node.variantRequirement and (not node.variantRequirement.effectId or not spec:IsNodeVariantVisible(node)) then
+				support.fail("invalid_argument", "case " .. caseIndex .. ": node " .. node.id .. " requires a different passive variant")
+			end
+			if node.isMultipleChoiceVariant then
+				-- Match AllocNode even when a variant is only an intermediate path node.
+				variants[node] = variants[node] or passives.variantPreview(spec, node, passives.variantOption(spec, node))
+				node = variants[node]
+			end
+			addNodes[node] = true
+		end
 		local effects = case.masteryEffects
 		if effects == support.null then
 			effects = nil
@@ -137,7 +149,13 @@ local function nodeSet(spec, case, caseIndex)
 				for _, pathNode in ipairs(path) do
 					if pathNode ~= node and not pathNode.alloc then
 						requireScalarNode(pathNode)
-						addNodes[pathNode] = true
+						-- A path to a variant may first grant a new skill group
+						-- (Virtuous Barrier before Implanted Gems). Only a full
+						-- tree click creates it before computing the chosen effect.
+						if node.isMultipleChoiceVariant and pathNode.modList:List(nil, "ExtraSkill")[1] then
+							support.fail("unsupported_what_if", "case " .. caseIndex .. ": path to variant " .. node.id .. " grants a skill; use node_delta for the full tree edit")
+						end
+						addNode(pathNode)
 					end
 				end
 			end
@@ -153,7 +171,7 @@ local function nodeSet(spec, case, caseIndex)
 				passives.requireMasteryEffectFree(spec, node, effectId)
 				addNodes[passives.masteryEffectNode(spec, node, effect)] = true
 			else
-				addNodes[node] = true
+				addNode(node)
 			end
 		end
 	end

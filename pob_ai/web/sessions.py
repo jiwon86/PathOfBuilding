@@ -1093,6 +1093,15 @@ class WebSessionManager:
             engine.new_build(name)
             engine.set_class(class_name, ascendancy, bloodline)
             engine.set_level(level)
+            if game == "poe2":
+                # PoE 2 빈 빌드는 1~5장 고정 보상(기본 활성)에 더해 엔드게임 원정 은혜 3종도 기본 활성화한다.
+                engine.set_config(
+                    {
+                        "questPoe2VoranasBoon": True,
+                        "questPoe2UhtredsBoon": True,
+                        "questPoe2MedvedsBoon": True,
+                    }
+                )
             groups = [
                 *([] if main_skill is None else [main_skill]),
                 *(other_skills or []),

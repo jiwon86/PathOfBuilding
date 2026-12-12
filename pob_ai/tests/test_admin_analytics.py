@@ -585,3 +585,171 @@ def test_db_usage_validation_privacy_and_fourteen_day_pruning(tmp_path: Path) ->
     with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
         assert db.execute("SELECT COUNT(*) FROM db_views").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM db_fetches").fetchone() == (0,)
+
+
+def test_country_analytics_tracks_windows_ranking_overseas_ratio_and_recent_log(
+    tmp_path: Path,
+) -> None:
+    now = MIDNIGHT + 3600
+    path = tmp_path / "analytics.sqlite3"
+    # 구 스키마(country 열 없음)에서도 자동 마이그레이션되어야 한다.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE events (
+            occurred_at REAL NOT NULL, day INTEGER NOT NULL, visitor BLOB,
+            mobile INTEGER NOT NULL, pageview INTEGER NOT NULL, feature TEXT, game TEXT, error INTEGER
+        )""")
+        db.execute(
+            "INSERT INTO events VALUES (?, ?, NULL, 0, 1, NULL, 'poe2', NULL)",
+            (now - 600, MIDNIGHT),
+        )
+
+    store = AnalyticsStore(tmp_path)
+    empty_countries = store.overview(now)["countries"]
+    assert empty_countries["firstObservedAt"] is None
+    assert empty_countries["ranking"] == []
+    assert empty_countries["recent"] == []
+    assert empty_countries["summary"]["countries24h"] == 0
+
+    # 잘못된 국가 코드는 거부한다.
+    with pytest.raises(ValueError, match="Unknown analytics country"):
+        store.record(peer="bad", mobile=False, pageview=True, country="KOR", now=now - 10 * DAY)
+
+    # 10일 전(14일 범위) → 3일 전(7일 범위) → 24시간/오늘/5분 활성 순서로 기록
+    store.record(
+        peer="de-old",
+        mobile=False,
+        pageview=True,
+        game="poe2",
+        country="de",
+        now=now - 10 * DAY,
+    )
+    store.record(
+        peer="jp-week",
+        mobile=True,
+        pageview=True,
+        feature="import",
+        game="poe2",
+        country="JP",
+        now=now - 3 * DAY,
+    )
+    # XX(Cloudflare 미확인)은 None으로 정규화한다.
+    store.record(peer="unknown", mobile=False, pageview=True, country="XX", now=now - 500)
+    store.record(
+        peer="kr-1",
+        mobile=False,
+        pageview=True,
+        game="poe2",
+        country="KR",
+        now=now - 120,
+    )
+    store.record(
+        peer="kr-2",
+        mobile=True,
+        feature="recommend",
+        game="poe2",
+        country="KR",
+        now=now - 60,
+    )
+    store.record(
+        peer="us-1",
+        mobile=False,
+        pageview=True,
+        feature="new",
+        game="poe1",
+        country="US",
+        now=now - 30,
+    )
+    store.record(
+        peer="tor-1",
+        mobile=False,
+        pageview=True,
+        country="T1",
+        now=now - 400,
+    )
+    # 오류 응답(429/500)은 국가를 저장하지 않는다.
+    store.record(
+        peer="err-1",
+        mobile=False,
+        status=500,
+        country="FR",
+        now=now - 5,
+    )
+
+    countries = AnalyticsStore(tmp_path).overview(now)["countries"]
+    summary = countries["summary"]
+    assert countries["firstObservedAt"] is not None
+    assert summary["activeCountries5m"] == 2  # KR, US
+    assert summary["countriesToday"] == 3  # KR, US, T1
+    assert summary["countries24h"] == 3
+    assert summary["countries7d"] == 4  # + JP
+    assert summary["countries14d"] == 5  # + DE
+    assert summary["trackedUv24h"] == 4  # kr-1, kr-2, us-1, tor-1
+    assert summary["overseasRatioPct24h"] == 50.0  # us-1, tor-1 out of 4
+    assert summary["overseasRatioPct7d"] == 60.0  # + jp-week -> 3 out of 5
+
+    ranking = {row["code"]: row for row in countries["ranking"]}
+    assert [row["code"] for row in countries["ranking"][:3]] == ["KR", "T1", "US"]
+    assert "FR" not in ranking
+    assert ranking["KR"]["uv24h"] == 2
+    assert ranking["KR"]["active5m"] == 2
+    assert ranking["KR"]["sharePct24h"] == 50.0
+    assert ranking["KR"]["poe2Events24h"] == 2
+    assert ranking["US"]["uv24h"] == 1
+    assert ranking["US"]["todayPv"] == 1
+    assert ranking["US"]["poe1Events24h"] == 1
+    assert ranking["DE"]["uv14d"] == 1 and ranking["DE"]["uv7d"] == 0
+
+    recent = countries["recent"]
+    assert len(recent) == 6
+    assert recent[0]["country"] == "US" and recent[0]["action"] == "new"
+    assert recent[1]["country"] == "KR" and recent[1]["action"] == "recommend"
+    assert recent[1]["mobile"] is True
+    assert recent[2]["country"] == "KR" and recent[2]["action"] == "pageview"
+
+    # 14일 보존 기간 경과 후 국가 기록도 자동 정리된다.
+    expired = store.overview(now + 15 * DAY)["countries"]
+    assert expired["ranking"] == [] and expired["recent"] == []
+
+
+def test_usage_metrics_trusts_cf_ipcountry_only_from_trusted_proxy(
+    tmp_path: Path,
+) -> None:
+    async def page(request: Request) -> JSONResponse:
+        request.state.pageview = True
+        return JSONResponse({"ok": True})
+
+    # 1) 신뢰 프록시 미설정 시 외부 클라이언트의 CF-IPCountry 위조 헤더를 무시한다.
+    untrusted_store = AnalyticsStore(tmp_path / "untrusted")
+    untrusted_app = Starlette(
+        routes=[Route("/", page)],
+        middleware=[
+            Middleware(
+                UsageMetrics,
+                store=untrusted_store,
+                limits=ClientLimits(public_mode=True, trusted_proxies=()),
+            )
+        ],
+    )
+    with TestClient(untrusted_app) as client:
+        assert client.get("/", headers={"CF-IPCountry": "US"}).status_code == 200
+    assert untrusted_store.overview()["countries"]["ranking"] == []
+
+    # 2) 신뢰 프록시(127.0.0.1/32, TestClient 기본 client=("testclient", ...)->127.0.0.1 지정)에서는 정상 수집한다.
+    trusted_store = AnalyticsStore(tmp_path / "trusted")
+    trusted_app = Starlette(
+        routes=[Route("/", page)],
+        middleware=[
+            Middleware(
+                UsageMetrics,
+                store=trusted_store,
+                limits=ClientLimits(public_mode=True, trusted_proxies=("127.0.0.1/32",)),
+            )
+        ],
+    )
+    with TestClient(trusted_app, client=("127.0.0.1", 50000)) as client:
+        assert client.get("/", headers={"CF-IPCountry": "jp"}).status_code == 200
+        assert client.get("/", headers={"CF-IPCountry": "XX"}).status_code == 200
+        assert client.get("/", headers={"CF-IPCountry": "INVALID"}).status_code == 200
+    countries = trusted_store.overview()["countries"]
+    assert [row["code"] for row in countries["ranking"]] == ["JP"]
+    assert len(countries["recent"]) == 1 and countries["recent"][0]["country"] == "JP"

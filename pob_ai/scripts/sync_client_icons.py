@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import gzip
 from hashlib import sha256
 from io import BytesIO
+from itertools import pairwise
 import json
 from pathlib import Path
 import re
@@ -36,6 +37,9 @@ from pob_ai.scripts.ggpk_runtime import (
     read_json,
     write_json,
 )
+from pob_ai.scripts.sync_client_gems import LUA_EFFECT
+from pob_ai.web.build_db_bundle import slugify
+from pob_ai.web.db_history import load_archive, read_snapshot
 from pob_ai.web.item_assets import ItemAssets
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -182,7 +186,7 @@ def audit_coverage(index, history, assets):
 def collect_targets(
     index, history, previous, reference_index=None, *, cold_missing=None
 ):
-    """Keep missing/blank DB rows, including rows already served by this client pack."""
+    """Keep gaps, variants with ambiguous catalogue artwork and previously served rows."""
     targets = []
     reference = {}
     if reference_index:
@@ -200,30 +204,51 @@ def collect_targets(
         }
     current = defaultdict(set)
     siblings = defaultdict(list)
+    previous_labels = {
+        (f"base--{slugify(label)}", path): label
+        for label, path in previous.get("bases", {}).items()
+    }
     for row in index["gems"]:
         current[row["name"]].add(_map_name(row, "gems")[0])
         siblings[row["name"], bool(row.get("support"))].append(row["id"])
 
     def add(row, category, snapshot, historical=False):
         group, name = _map_name(row, category)
-        if historical and category == "gems" and current[row["name"]] == {"skills"}:
-            group = "skills"
         key = name.strip().casefold()
         url = unquote(urlsplit(row.get("iconUrl") or "").path)
         before = previous.get("byId", {}).get(category, {}).get(row["id"])
+        if (
+            historical
+            and category == "gems"
+            and (
+                current[row["name"]] == {"skills"}
+                or (before and previous.get("skills", {}).get(key) == before)
+            )
+        ):
+            group = "skills"
         missing = (
             (category, row["id"]) in cold_missing
             if cold_missing is not None
             else _missing(url)
         )
-        if not missing and not before:
+        # A shared catalogue name can return the wrong sibling's image. Resolve
+        # PoE2 variant labels and same-kind gem siblings by their exact native IDs.
+        group_ids = siblings.get((row["name"], bool(row.get("support"))), ())
+        variant = index.get("game") == "poe2" and (
+            (group == "bases" and row["name"] != name)
+            or (category == "gems" and not historical and len(group_ids) > 1)
+        )
+        if not missing and not before and not variant:
             return
+        label = row["name"].strip().casefold()
+        if historical and group == "bases":
+            label = previous_labels.get((row["id"], before), label)
         target = {
             "map": group,
             "category": category,
             "id": row["id"],
             "key": key,
-            "label": row["name"].strip().casefold(),
+            "label": label,
             "names": [name],
             "snapshot": snapshot,
             "historical": historical,
@@ -251,12 +276,7 @@ def collect_targets(
             and not prior_path.casefold().endswith("/blankgem.webp")
         ):
             target["referenceFile"] = prior_path[:-5] + ".dds"
-        if (
-            category == "gems"
-            and not historical
-            and row["id"] in siblings[row["name"], target["support"]]
-        ):
-            group_ids = siblings[row["name"], target["support"]]
+        if category == "gems" and not historical and row["id"] in group_ids:
             target["ordinal"] = group_ids.index(row["id"])
             target["siblings"] = len(group_ids)
         targets.append(target)
@@ -275,6 +295,37 @@ def collect_targets(
             history[source]["fromSnapshotId"] if removed else sid,
             historical=removed,
         )
+
+    # The public diff only lists the last transition. Keep older published IDs tied
+    # to their most recent archived PoB identity when refreshing the same pack.
+    retired = {
+        (category, db_id)
+        for category, ids in previous.get("byId", {}).items()
+        for db_id in ids
+    } - seen
+    if retired:
+        game = index["game"]
+        revisions = {s["snapshotId"] for s in history["snapshots"]}
+        for meta in reversed(load_archive(DATA / "db_history", game)):
+            snapshot = meta["snapshotId"]
+            if snapshot == sid or snapshot not in revisions:
+                continue
+            records = read_snapshot(DATA / "db_history" / game, meta, game)[
+                "categories"
+            ]
+            for category, db_id in sorted(retired):
+                if record := records[category].get(db_id):
+                    add(
+                        {"id": db_id, "name": record["name"]},
+                        category,
+                        snapshot,
+                        historical=True,
+                    )
+                    retired.remove((category, db_id))
+            if not retired:
+                break
+        if retired:
+            raise ValueError(f"Missing archived artwork identities: {sorted(retired)}")
     return targets
 
 
@@ -301,6 +352,7 @@ def _pob_identities(repo, revision):
             revision,
             "src/Data/Bases",
             "src/Data/Gems.lua",
+            "src/Data/Skills",
         ],
         capture_output=True,
         check=True,
@@ -310,11 +362,19 @@ def _pob_identities(repo, revision):
         "function(s) return assert(load(s, 'PoB data', 't', {}))() end"
     )
     bases, gems = defaultdict(set), defaultdict(set)
+    granted = set()
     with tarfile.open(fileobj=BytesIO(data)) as archive:
         for member in archive:
             if not member.isfile() or not member.name.endswith(".lua"):
                 continue
             source = archive.extractfile(member).read().decode("utf-8-sig")
+            if member.name.startswith("src/Data/Skills/"):
+                granted.update(
+                    effect
+                    for effect, body in LUA_EFFECT.findall(source.replace("\r\n", "\n"))
+                    if re.search(r"^\tfrom(?:Tree|Item) = true,", body, re.M)
+                )
+                continue
             if member.name.endswith("/Gems.lua"):
                 for key, row in load_data(source).items():
                     if not row.name or not row.grantedEffectId:
@@ -344,7 +404,24 @@ def _pob_identities(repo, revision):
                     )
                     bases[(row.name or key).casefold()].add(base)
                     bases[key.casefold()].add(base)
+    # db.export_gems omits same-name granted skills if a regular gem is offered.
+    for key, variants in gems.items():
+        regular = {v for v in variants if v[3] not in granted}
+        gems[key] = regular or variants
     return bases, gems
+
+
+def _historical_bases(matches, successor, record):
+    if len(matches) == 1:
+        return matches
+    # A shared display name can denote several bases whose levels changed later.
+    # For tables without native IDs, use the release that first removed this row.
+    level = record["fields"].get("requirements.level")
+    implicits = tuple(record["lines"].get("implicits", []))
+    exact = {
+        b for b in matches or successor if b.level == level and b.implicits == implicits
+    }
+    return exact or matches
 
 
 def attach_identities(game, targets, history, repo, bundle_dir, db_url):
@@ -354,7 +431,7 @@ def attach_identities(game, targets, history, repo, bundle_dir, db_url):
         s: _pob_identities(repo, snapshots[s])
         for s in {current, *(t["snapshot"] for t in targets)}
     }
-    current_bases = revisions[current][0]
+    successors = dict(pairwise(snapshots))
     historical_items = {}
     for sid in {
         t["snapshot"] for t in targets if t["historical"] and t["map"] == "bases"
@@ -377,6 +454,9 @@ def attach_identities(game, targets, history, repo, bundle_dir, db_url):
         if group in ("gems", "skills"):
             native = additions.get(db_id) if not target["historical"] else None
             if native:
+                # Native PoB 0.25 omits fromTree for some ascendancy skills.
+                if native.get("grants"):
+                    target["map"] = "skills"
                 target.update(
                     baseIds=[native["gameId"]], effectIds=[native["effectId"]]
                 )
@@ -397,17 +477,16 @@ def attach_identities(game, targets, history, repo, bundle_dir, db_url):
             continue
 
         matches = bases.get(key, set())
-        if target["historical"] and group == "bases" and not matches:
-            # Older PoB item tables used display names as keys. Match their published level
-            # and explicit implicit lines against today's native IDs before using an unqualified name.
-            fields = historical_items[target["snapshot"]][db_id]
-            level = fields["fields"].get("requirements.level")
-            implicits = tuple(fields["lines"].get("implicits", []))
-            matches = {
-                b
-                for b in current_bases.get(key, ())
-                if b.level == level and b.implicits == implicits
-            }
+        if target["historical"] and group == "bases":
+            sid = target["snapshot"]
+            successor = successors[sid]
+            if not matches and successor not in revisions:
+                revisions[successor] = _pob_identities(repo, snapshots[successor])
+            matches = _historical_bases(
+                matches,
+                revisions[successor][0].get(key, ()) if not matches else (),
+                historical_items[sid][db_id],
+            )
         target["baseIds"] = sorted({b.id for b in matches})
         if game == "poe2" and group != "runes" and not target["historical"]:
             if bundle_dir is None:

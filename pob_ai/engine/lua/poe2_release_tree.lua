@@ -1,22 +1,13 @@
--- PoB2 PR 2699 supplies the release graph but omits three entire node fields.
--- Retire the bridge when the pinned engine supplies them. A published native
--- field always takes precedence, including an explicit false.
+-- The release graph gains missing fields incrementally. Keep every native
+-- value (including an explicit false) and complete only missing node fields.
 local M = { }
 local version = "1_0"
 
 local function completeNodes(nodes)
 	for field, values in pairs(require("pob_ai.data.poe2_1_0")) do
-		local supplied = false
-		for _, node in pairs(nodes) do
-			if node[field] ~= nil then
-				supplied = true
-				break
-			end
-		end
-		if not supplied then
-			for id, value in pairs(values) do
-				nodes[id][field] = value
-			end
+		for id, value in pairs(values) do
+			local node = assert(nodes[id], "PoE 2 1.0 " .. field .. " references missing node " .. id)
+			if node[field] == nil then node[field] = value end
 		end
 	end
 end

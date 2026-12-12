@@ -104,6 +104,7 @@ end
 if __pob_ai_checkout.game == "poe2" then
 	-- Way of the Stonefist의 장갑 요구치 무시를 계산 환경에 넣는다(poe2_1_0_ascendancies.lua).
 	require("pob_ai.poe2_1_0_ascendancies").install()
+	require("pob_ai.poe2_quest_boons").install()
 end
 
 -- The stock headless stubs for Inflate/Deflate return an empty string, which would silently break

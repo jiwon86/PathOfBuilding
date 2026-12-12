@@ -19,10 +19,25 @@ import { isPassiveUnlocked, passivePrerequisites, passiveUnlockAscendancy } from
 import { indexPassiveNodes, matchPassiveNodes } from "./passiveTreeSearch";
 import { PresetControls } from "./PresetControls";
 import { formatHistoryAction } from "../sessionStorage";
+import poe2MainCircleBonusesUrl from "../assets/sprites/poe2-main-circle-bonuses.webp";
+import poe2QuestMedallionsUrl from "../assets/sprites/poe2-quest-medallions.webp";
+import {
+  MEDALLION_GLOW_SIZE,
+  MEDALLION_ICON_SIZE,
+  MEDALLION_WORLD_SIZE,
+  QUEST_MEDALLION_SPRITES,
+  computeQuestMedallionPlacements,
+  hitTestQuestMedallion,
+  resolveQuestMedallionState,
+  type QuestMedallionDef,
+  type QuestMedallionPlacement,
+  type QuestMedallionSpriteKey,
+} from "./poe2QuestMedallions";
 import { PoeRedoRuneIcon, PoeUndoRuneIcon } from "./PoeIcons";
-import { usePoeKeywords } from "./PoeKeywords";
+import { PoeKeywordText, usePoeKeywords } from "./PoeKeywords";
 import {
   getPassiveSpecialBadges,
+  PoeDivider,
   PoeItemTooltip,
   PoePassiveTooltip,
   type PassiveSpecialBadgeTone,
@@ -189,6 +204,8 @@ interface Props {
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
   treeSyncStatus?: TreeSyncStatus;
+  configValues?: Record<string, unknown>;
+  onUpdateConfig?: (body: { values: Record<string, unknown> }) => Promise<unknown> | void;
   busy?: boolean;
 }
 
@@ -517,6 +534,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   onSelectPreset,
   onOpenPresetManager,
   treeSyncStatus,
+  configValues,
+  onUpdateConfig,
   busy = false,
 }) => {
   const { isKo, t } = useI18n();
@@ -567,6 +586,77 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     left: number;
     top: number;
   } | null>(null);
+  // PoE2 중앙 어센던시 링 테두리 퀘스트 보상 메달 호버·선택 팝오버·낙관적 반영 상태
+  const [hoveredQuest, setHoveredQuest] = useState<{
+    placement: QuestMedallionPlacement;
+    sx: number;
+    sy: number;
+  } | null>(null);
+  const hoveredQuestRef = useRef<{
+    placement: QuestMedallionPlacement;
+    sx: number;
+    sy: number;
+  } | null>(null);
+  hoveredQuestRef.current = hoveredQuest;
+  const [questPicker, setQuestPicker] = useState<{
+    placement: QuestMedallionPlacement;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [optimisticQuestValues, setOptimisticQuestValues] = useState<Record<string, unknown>>({});
+  const questSheetImgRef = useRef<HTMLImageElement | null>(null);
+  const [questSheetReady, setQuestSheetReady] = useState(false);
+  const bonusRingImgRef = useRef<HTMLImageElement | null>(null);
+  const [bonusRingReady, setBonusRingReady] = useState(false);
+
+  // 서버 configValues가 새로 내려오면 낙관적 임시 덮어쓰기를 정리한다.
+  useEffect(() => {
+    setOptimisticQuestValues({});
+  }, [configValues]);
+
+  // PoE2 트리일 때만 공식 퀘스트 메달 스프라이트 시트와 1.0 중앙 보너스 링 텍스처를 지연 로드한다.
+  useEffect(() => {
+    if (layout?.game !== "poe2" || !configValues) return;
+    if (questSheetImgRef.current?.complete && questSheetImgRef.current.naturalWidth > 0) {
+      setQuestSheetReady(true);
+    } else {
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => {
+        questSheetImgRef.current = img;
+        setQuestSheetReady(true);
+      };
+      img.src = poe2QuestMedallionsUrl;
+      questSheetImgRef.current = img;
+    }
+
+    if (bonusRingImgRef.current?.complete && bonusRingImgRef.current.naturalWidth > 0) {
+      setBonusRingReady(true);
+    } else {
+      const ringImg = new Image();
+      ringImg.decoding = "async";
+      ringImg.onload = () => {
+        bonusRingImgRef.current = ringImg;
+        setBonusRingReady(true);
+      };
+      ringImg.src = poe2MainCircleBonusesUrl;
+      bonusRingImgRef.current = ringImg;
+    }
+  }, [layout?.game, Boolean(configValues)]);
+
+  const effectiveConfigValues = useMemo(() => {
+    if (!configValues) return undefined;
+    if (Object.keys(optimisticQuestValues).length === 0) return configValues;
+    return { ...configValues, ...optimisticQuestValues };
+  }, [configValues, optimisticQuestValues]);
+
+  const questPlacements = useMemo(() => {
+    if (layout?.game !== "poe2" || !configValues) return [] as QuestMedallionPlacement[];
+    const cp =
+      (selectedClass && layout.centerPortraits?.[selectedClass]) ||
+      (layout.centerPortraits ? Object.values(layout.centerPortraits)[0] : undefined);
+    return computeQuestMedallionPlacements(cp?.x ?? 0, cp?.y ?? 0);
+  }, [layout, selectedClass, Boolean(configValues)]);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [loadedAtlas, setAtlas] = useState<LoadedAtlas | null>(null);
@@ -618,17 +708,53 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (layout?.game !== "poe2") {
       setLocalAllocMode(0);
     }
-    if (!canEdit || layout?.game !== "poe2") setAttrPicker(null);
+    if (!canEdit || layout?.game !== "poe2") {
+      setAttrPicker(null);
+      setQuestPicker(null);
+    }
   }, [layout?.game, canEdit]);
 
+  const commitQuestValue = (medallion: QuestMedallionDef, nextValue: unknown) => {
+    if (!canEdit || !onUpdateConfig || busy) return;
+    setQuestPicker(null);
+    setOptimisticQuestValues((prev) => ({ ...prev, [medallion.configVar]: nextValue }));
+    Promise.resolve(onUpdateConfig({ values: { [medallion.configVar]: nextValue } })).catch(() => {
+      setOptimisticQuestValues((prev) => {
+        const next = { ...prev };
+        delete next[medallion.configVar];
+        return next;
+      });
+    });
+  };
+
   useEffect(() => {
-    if (!attrPicker) return;
+    if (!attrPicker && !questPicker) return;
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setAttrPicker(null);
+      if (ev.key === "Escape") {
+        setAttrPicker(null);
+        setQuestPicker(null);
+        return;
+      }
+      if (!questPicker || !canEdit || !onUpdateConfig || busy) return;
+      const med = questPicker.placement.medallion;
+      const qState = resolveQuestMedallionState(med, effectiveConfigValues);
+      if (!qState.engineBacked) return;
+      if (med.kind === "list" && med.choices) {
+        if (ev.key === "0" || ev.key === "Backspace") {
+          ev.preventDefault();
+          commitQuestValue(med, "None");
+          return;
+        }
+        const num = Number(ev.key);
+        if (Number.isInteger(num) && num >= 1 && num <= med.choices.length) {
+          ev.preventDefault();
+          commitQuestValue(med, med.choices[num - 1].engineValue);
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [attrPicker]);
+  }, [attrPicker, questPicker, canEdit, onUpdateConfig, busy, effectiveConfigValues]);
 
   const showModeNotice = (msg: string) => {
     setModeNotice(msg);
@@ -1450,6 +1576,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       e.preventDefault();
       // 확대·축소하는 동안 커서 아래를 지나가는 노드마다 툴팁이 뜨지 않게 호버를 닫고 잠시 쉰다
       dismissTreeHover();
+      setQuestPicker(null);
       suppressHoverUntilRef.current = performance.now() + WHEEL_HOVER_COOLDOWN_MS;
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
       camRef.current.zoom = Math.min(0.45, Math.max(0.018, camRef.current.zoom * factor));
@@ -1641,24 +1768,37 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             }
           }
 
-          // 3) 중앙 황금 나침반 외곽 프레임(BGTree)
-          const frameSpr = cp.bgAsset ? manifest.backgrounds?.[cp.bgAsset] : undefined;
-          if (frameSpr && frameSpr.w > 0 && frameSpr.h > 0 && cp.bgWidth && cp.bgHeight) {
-            const img = sheetImage(frameSpr.sheet);
-            if (img && img.complete && img.naturalWidth > 0) {
-              const dw = cp.bgWidth * cam.zoom;
-              const dh = cp.bgHeight * cam.zoom;
-              ctx.drawImage(
-                img,
-                frameSpr.x,
-                frameSpr.y,
-                frameSpr.w,
-                frameSpr.h,
-                sx - dw / 2,
-                sy - dh / 2,
-                dw,
-                dh,
-              );
+          // 3) 중앙 황금 나침반 외곽 프레임: 1.0 퀘스트 메달 활성화 시 공식 이중 트랙 링(PassiveTreeMainCircleBonuses) 우선 사용
+          const bonusRingImg = questPlacements.length > 0 ? bonusRingImgRef.current : null;
+          if (
+            bonusRingImg &&
+            bonusRingImg.complete &&
+            bonusRingImg.naturalWidth > 0 &&
+            cp.bgWidth &&
+            cp.bgHeight
+          ) {
+            const dw = cp.bgWidth * cam.zoom;
+            const dh = cp.bgHeight * cam.zoom;
+            ctx.drawImage(bonusRingImg, sx - dw / 2, sy - dh / 2, dw, dh);
+          } else {
+            const frameSpr = cp.bgAsset ? manifest.backgrounds?.[cp.bgAsset] : undefined;
+            if (frameSpr && frameSpr.w > 0 && frameSpr.h > 0 && cp.bgWidth && cp.bgHeight) {
+              const img = sheetImage(frameSpr.sheet);
+              if (img && img.complete && img.naturalWidth > 0) {
+                const dw = cp.bgWidth * cam.zoom;
+                const dh = cp.bgHeight * cam.zoom;
+                ctx.drawImage(
+                  img,
+                  frameSpr.x,
+                  frameSpr.y,
+                  frameSpr.w,
+                  frameSpr.h,
+                  sx - dw / 2,
+                  sy - dh / 2,
+                  dw,
+                  dh,
+                );
+              }
             }
           }
         }
@@ -2625,6 +2765,120 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       drawNodePass(renderableCenterNodes, true);
     }
 
+    // 2.5) PoE2 중앙 어센던시 링 외곽 퀘스트 보상 메달 (1~5장 16종 + 엔드게임 원정 은혜 3종)
+    if (questPlacements.length > 0) {
+      const sheet = questSheetImgRef.current;
+      const sheetLoaded = Boolean(sheet && sheet.complete && sheet.naturalWidth > 0);
+      const drawSize = MEDALLION_WORLD_SIZE * cam.zoom;
+      const iconSize = MEDALLION_ICON_SIZE * cam.zoom;
+      const glowSize = MEDALLION_GLOW_SIZE * cam.zoom;
+      const activeHoverId =
+        questPicker?.placement.medallion.id ?? hoveredQuestRef.current?.placement.medallion.id ?? null;
+
+      for (let i = 0; i < questPlacements.length; i++) {
+        const p = questPlacements[i];
+        const sx = toScreenX(p.wx);
+        const sy = toScreenY(p.wy);
+        if (
+          sx + glowSize < -40 ||
+          sx - glowSize > viewW + 40 ||
+          sy + glowSize < -40 ||
+          sy - glowSize > viewH + 40
+        ) {
+          continue;
+        }
+        const qState = resolveQuestMedallionState(p.medallion, effectiveConfigValues);
+        const isHover = activeHoverId === p.medallion.id;
+
+        if (drawSize < 6.5) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, Math.max(2.2, drawSize * 0.48), 0, Math.PI * 2);
+          ctx.fillStyle = qState.active ? "#d9b061" : "rgba(92, 82, 68, 0.72)";
+          ctx.fill();
+          ctx.strokeStyle = qState.active ? "#ffe6a6" : "rgba(148, 126, 94, 0.52)";
+          ctx.lineWidth = 0.85;
+          ctx.stroke();
+          continue;
+        }
+
+        ctx.save();
+        if (!qState.engineBacked && !qState.active) {
+          ctx.globalAlpha = isHover ? 0.86 : 0.62;
+        }
+
+        if (sheetLoaded && sheet) {
+          // 활성 메달은 공식 황금 광륜(BonusBGCanAllocate)을 먼저 그려 인게임 발광감을 재현한다.
+          if (qState.active) {
+            const gRect = QUEST_MEDALLION_SPRITES.bonusbgcanallocate;
+            ctx.save();
+            ctx.globalAlpha *= isHover ? 1 : 0.86;
+            ctx.drawImage(
+              sheet,
+              gRect.x,
+              gRect.y,
+              gRect.w,
+              gRect.h,
+              sx - glowSize / 2,
+              sy - glowSize / 2,
+              glowSize,
+              glowSize,
+            );
+            ctx.restore();
+          }
+
+          const bgKey: QuestMedallionSpriteKey = isHover ? "bonusbghover" : "bonusbg";
+          const bgRect = QUEST_MEDALLION_SPRITES[bgKey];
+          ctx.drawImage(
+            sheet,
+            bgRect.x,
+            bgRect.y,
+            bgRect.w,
+            bgRect.h,
+            sx - drawSize / 2,
+            sy - drawSize / 2,
+            drawSize,
+            drawSize,
+          );
+
+          const icRect = QUEST_MEDALLION_SPRITES[qState.iconKey];
+          ctx.save();
+          if (!qState.active) {
+            ctx.globalAlpha *= isHover ? 0.96 : 0.82;
+          }
+          ctx.drawImage(
+            sheet,
+            icRect.x,
+            icRect.y,
+            icRect.w,
+            icRect.h,
+            sx - iconSize / 2,
+            sy - iconSize / 2,
+            iconSize,
+            iconSize,
+          );
+          ctx.restore();
+        } else {
+          // 스프라이트 로드 전 짧은 프레임 동안에도 원형 청동 소켓을 깔끔하게 표시한다.
+          ctx.beginPath();
+          ctx.arc(sx, sy, drawSize * 0.45, 0, Math.PI * 2);
+          ctx.fillStyle = qState.active ? "rgba(48, 36, 18, 0.95)" : "rgba(18, 17, 20, 0.92)";
+          ctx.fill();
+          ctx.strokeStyle = qState.active ? "#e7c174" : "#6c5c45";
+          ctx.lineWidth = Math.max(1.2, drawSize * 0.06);
+          ctx.stroke();
+        }
+
+        if (isHover) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, drawSize * 0.48, 0, Math.PI * 2);
+          ctx.strokeStyle = "#f7dc94";
+          ctx.lineWidth = Math.max(1.5, drawSize * 0.055);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
     // 현재 화면을 먼저 그린 뒤 다음 확대 단계에서 보일 노드의 시트만 준비한다.
     if (atlas && upcomingSheets.size) {
       const warmup = () => {
@@ -2698,7 +2952,65 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     selectedAscendancy,
     secondaryAscendancy,
     isKo,
+    questPlacements,
+    effectiveConfigValues,
+    hoveredQuest,
+    questPicker,
+    questSheetReady,
+    bonusRingReady,
   ]);
+
+  const findQuestMedallionAt = (
+    clientX: number,
+    clientY: number,
+    touchBoost = false,
+    localPos?: { sx: number; sy: number },
+  ): { placement: QuestMedallionPlacement; sx: number; sy: number } | null => {
+    if (questPlacements.length === 0) return null;
+    const wrap = wrapRef.current;
+    if (!wrap) return null;
+    let sx: number;
+    let sy: number;
+    let viewW: number;
+    let viewH: number;
+    if (localPos && canvasSizeRef.current.width > 0 && canvasSizeRef.current.height > 0) {
+      sx = localPos.sx;
+      sy = localPos.sy;
+      viewW = canvasSizeRef.current.width;
+      viewH = canvasSizeRef.current.height;
+    } else {
+      const rect = wrap.getBoundingClientRect();
+      sx = clientX - rect.left;
+      sy = clientY - rect.top;
+      viewW = rect.width;
+      viewH = rect.height;
+    }
+    const cam = camRef.current;
+    const wx = cam.x + (sx - viewW / 2) / cam.zoom;
+    const wy = cam.y + (sy - viewH / 2) / cam.zoom;
+    const hit = hitTestQuestMedallion(questPlacements, wx, wy, cam.zoom, touchBoost);
+    return hit ? { placement: hit, sx, sy } : null;
+  };
+
+  const openQuestPickerAt = (placement: QuestMedallionPlacement) => {
+    const wrap = wrapRef.current;
+    const wrapW = wrap?.clientWidth ?? 640;
+    const wrapH = wrap?.clientHeight ?? 480;
+    const popW = 356;
+    const choiceCount = placement.medallion.choices?.length ?? 1;
+    const popH = Math.min(390, 210 + choiceCount * 54);
+    const cam = camRef.current;
+    const nodeSx = wrapW / 2 + (placement.wx - cam.x) * cam.zoom;
+    const nodeSy = wrapH / 2 + (placement.wy - cam.y) * cam.zoom;
+    // 중앙 링의 왼쪽 메달은 왼쪽으로, 오른쪽 메달은 오른쪽으로 우선 배치해 링 본체를 덜 가린다.
+    const preferLeft = placement.wx < 0 && nodeSx - popW - 22 >= 12;
+    const rawLeft = preferLeft ? nodeSx - popW - 22 : nodeSx + 22;
+    const left = Math.round(Math.max(12, Math.min(rawLeft, wrapW - popW - 12)));
+    const top = Math.round(Math.max(12, Math.min(nodeSy - popH / 2, wrapH - popH - 12)));
+    setAttrPicker(null);
+    setHoveredQuest(null);
+    setQuestPicker({ placement, left, top });
+  };
 
   const findNearestNode = (
     clientX: number,
@@ -2782,6 +3094,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     clearHideTimer();
     tooltipHoverRef.current = false;
     setHoveredPrerequisite(null);
+    if (hoveredQuestRef.current) {
+      hoveredQuestRef.current = null;
+      setHoveredQuest(null);
+    }
     if (hoveredRef.current) {
       hoveredRef.current = null;
       setHovered(null);
@@ -2812,6 +3128,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (visible) return;
     dismissTreeHover();
     setAttrPicker(null);
+    setQuestPicker(null);
   }, [visible]);
 
   // 언마운트 시 rAF·정지 보정·툴팁 지연 타이머 정리
@@ -3030,6 +3347,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     dragRef.current.moved = true;
     dismissTreeHover();
     if (attrPicker) setAttrPicker(null);
+    if (questPicker) setQuestPicker(null);
   };
 
   const handlePointerDown: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
@@ -3072,6 +3390,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           dismissTreeHover();
           dragRef.current.moved = true;
           if (attrPicker) setAttrPicker(null);
+          if (questPicker) setQuestPicker(null);
         }
         camRef.current.x -= dx / camRef.current.zoom;
         camRef.current.y -= dy / camRef.current.zoom;
@@ -3093,6 +3412,25 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         e.target === canvasRef.current
           ? { sx: e.nativeEvent.offsetX, sy: e.nativeEvent.offsetY }
           : undefined;
+      // PoE2 중앙 링 퀘스트 보상 메달 우선 판정
+      const questHit = findQuestMedallionAt(e.clientX, e.clientY, false, localPos);
+      if (questHit) {
+        cancelPendingHover();
+        clearHideTimer();
+        setHoveredPrerequisite(null);
+        if (hoveredRef.current) {
+          hoveredRef.current = null;
+          setHovered(null);
+        }
+        if (hoveredQuestRef.current?.placement.medallion.id !== questHit.placement.medallion.id) {
+          setHoveredQuest(questHit);
+        }
+        return;
+      }
+      if (hoveredQuestRef.current) {
+        hoveredQuestRef.current = null;
+        setHoveredQuest(null);
+      }
       const hit = findNearestNode(e.clientX, e.clientY, false, localPos);
       const current = hoveredRef.current;
       if (!hit) {
@@ -3165,6 +3503,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         dragRef.current.moved = true;
         dismissTreeHover();
         if (attrPicker) setAttrPicker(null);
+        if (questPicker) setQuestPicker(null);
       }
       if (dragRef.current.moved) {
         camRef.current.x -= dx / camRef.current.zoom;
@@ -3202,6 +3541,37 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       }
       if (!wasMoved) {
         const useTouchSheet = shouldUseTouchInspectSheet(e.pointerType);
+        const questHit = findQuestMedallionAt(e.clientX, e.clientY, useTouchSheet);
+        if (questHit) {
+          setAttrPicker(null);
+          if (mobilePinnedRef.current) {
+            setMobilePinned(false);
+            setHovered(null);
+          }
+          const med = questHit.placement.medallion;
+          const qState = resolveQuestMedallionState(med, effectiveConfigValues);
+          if (!canEdit || !onUpdateConfig) {
+            openQuestPickerAt(questHit.placement);
+            return;
+          }
+          if (!qState.engineBacked) {
+            showModeNotice(
+              t(
+                "이 보상은 현재 엔진 워커에서 아직 활성화되지 않았습니다.",
+                "This quest reward is not active in the current engine worker yet.",
+              ),
+            );
+            openQuestPickerAt(questHit.placement);
+            return;
+          }
+          if (med.kind === "check" && !useTouchSheet) {
+            commitQuestValue(med, !qState.active);
+            return;
+          }
+          openQuestPickerAt(questHit.placement);
+          return;
+        }
+        setQuestPicker(null);
         const hit = findNearestNode(e.clientX, e.clientY, useTouchSheet);
         if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
           setAttrPicker(null);
@@ -3247,6 +3617,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       wasPinchRef.current = false;
 
       if (!wasMoved) {
+        const questHit = findQuestMedallionAt(e.clientX, e.clientY, true);
+        if (questHit) {
+          setMobilePinned(false);
+          setHovered(null);
+          openQuestPickerAt(questHit.placement);
+          return;
+        }
+        setQuestPicker(null);
         const hit = findNearestNode(e.clientX, e.clientY, true);
         if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
           setAttrPicker(null);
@@ -3839,7 +4217,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         ) : (
           <canvas
             ref={canvasRef}
-            style={{ touchAction: "none" }}
+            style={{
+              touchAction: "none",
+              cursor: hoveredQuest ? "pointer" : undefined,
+            }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
@@ -4044,6 +4425,257 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                 visibility: tooltipPos.visible ? "visible" : "hidden",
               }}
             />
+          );
+        })()}
+
+        {/* PoE2 중앙 어센던시 링 퀘스트 보상 메달 호버 툴팁 (인게임 원형 테두리 스타일) */}
+        {hoveredQuest && layout?.game === "poe2" && !questPicker && !attrPicker && !mobilePinned && (() => {
+          const med = hoveredQuest.placement.medallion;
+          const qState = resolveQuestMedallionState(med, effectiveConfigValues);
+          const wrap = wrapRef.current;
+          const wrapW = wrap?.clientWidth ?? 960;
+          const wrapH = wrap?.clientHeight ?? 640;
+          const tipW = 356;
+          const tipH = med.kind === "list" ? 186 + (med.choices?.length ?? 2) * 38 : 188;
+          const preferLeft = hoveredQuest.placement.wx < 0 && hoveredQuest.sx - tipW - 22 >= 12;
+          const left = Math.round(
+            Math.max(12, Math.min(preferLeft ? hoveredQuest.sx - tipW - 22 : hoveredQuest.sx + 22, wrapW - tipW - 12)),
+          );
+          const top = Math.round(Math.max(12, Math.min(hoveredQuest.sy - tipH / 2, wrapH - tipH - 12)));
+          return (
+            <div
+              className={`poe-quest-tooltip ${qState.active ? "is-active" : "is-inactive"}`}
+              style={{ left, top }}
+              role="tooltip"
+            >
+              <div className="poe-quest-plaque-wrap">
+                <div className="poe-quest-plaque">
+                  <span className="poe-quest-title">{isKo ? qState.titleKo : qState.titleEn}</span>
+                </div>
+              </div>
+              <div className="poe-quest-tooltip-body">
+                {med.kind === "list" && med.choices ? (
+                  <>
+                    <div className="poe-quest-prompt">
+                      {t("할당할 옵션을 하나 선택하십시오.", "Select one option to allocate")}
+                    </div>
+                    <div className="poe-quest-choice-list">
+                      {med.choices.map((ch) => {
+                        const isSel = qState.activeChoiceIndex === ch.index;
+                        const lines = isKo ? ch.statsKo : ch.statsEn;
+                        return (
+                          <div
+                            key={ch.index}
+                            className={`poe-quest-choice-row ${isSel ? "is-selected" : ""}`}
+                          >
+                            <span className="poe-quest-keycap">{ch.index}</span>
+                            <div className="poe-quest-choice-lines">
+                              {lines.map((line, li) => (
+                                <div key={li} className="poe-quest-stat-line">
+                                  <PoeKeywordText game="poe2" useKo={isKo} text={line} sourceEn={ch.statsEn[li]} />
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <div className="poe-quest-check-stats">
+                    {(isKo ? med.statsKo : med.statsEn)?.map((line, li) => (
+                      <div key={li} className="poe-quest-stat-line is-centered">
+                        <PoeKeywordText game="poe2" useKo={isKo} text={line} sourceEn={med.statsEn?.[li]} />
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="poe-quest-unlock">
+                  <PoeDivider tone="gold" />
+                  <div className="poe-quest-unlock-meta">
+                    <span className="poe-quest-unlock-label">
+                      {t("해금 조건", "Unlock")}
+                    </span>
+                    <span className="poe-quest-unlock-sep" aria-hidden="true">·</span>
+                    <span className="poe-quest-act">{isKo ? med.actKo : med.actEn}</span>
+                    <span className={`poe-quest-status-text ${qState.active ? "is-on" : "is-off"}`}>
+                      {qState.active ? t("할당됨", "Allocated") : t("미할당", "Unallocated")}
+                    </span>
+                  </div>
+                  <div className="poe-quest-hint">{isKo ? med.hintKo : med.hintEn}</div>
+                </div>
+
+                <div className="poe-quest-keybar">
+                  {!qState.engineBacked ? (
+                    <span className="poe-quest-keybar-item is-muted">
+                      {t("엔진 워커 업데이트 후 실계산 연동 예정", "Engine sync pending")}
+                    </span>
+                  ) : !canEdit ? (
+                    <span className="poe-quest-keybar-item is-muted">
+                      {t("읽기 전용 · PoB에서 편집 가능", "Read-only")}
+                    </span>
+                  ) : med.kind === "list" ? (
+                    <>
+                      <span className="poe-quest-keybar-item">
+                        <kbd className="poe-quest-kbd">{t("클릭", "CLICK")}</kbd>
+                        <span>{t("옵션 선택", "Choose option")}</span>
+                      </span>
+                      <span className="poe-quest-keybar-item">
+                        <span>{t("PoB 수치 즉시 반영", "Live PoB calc")}</span>
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="poe-quest-keybar-item">
+                        <kbd className="poe-quest-kbd">{t("클릭", "CLICK")}</kbd>
+                        <span>{qState.active ? t("보상 해제", "Disable") : t("보상 할당", "Allocate")}</span>
+                      </span>
+                      <span className="poe-quest-keybar-item">
+                        <span>{t("PoB 수치 즉시 반영", "Live PoB calc")}</span>
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* PoE2 중앙 어센던시 링 퀘스트 보상 선택/토글 팝오버 */}
+        {questPicker && layout?.game === "poe2" && (() => {
+          const med = questPicker.placement.medallion;
+          const qState = resolveQuestMedallionState(med, effectiveConfigValues);
+          const canMutate = canEdit && Boolean(onUpdateConfig) && qState.engineBacked;
+          return (
+            <div
+              className={`poe-quest-picker ${qState.active ? "is-active" : "is-inactive"}`}
+              style={{ left: questPicker.left, top: questPicker.top }}
+              role="dialog"
+              aria-label={isKo ? qState.titleKo : qState.titleEn}
+              onPointerDown={(ev) => ev.stopPropagation()}
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <div className="poe-quest-plaque-wrap">
+                <div className="poe-quest-plaque is-closable">
+                  <span className="poe-quest-title">{isKo ? qState.titleKo : qState.titleEn}</span>
+                  <button
+                    type="button"
+                    className="poe-quest-close-btn"
+                    aria-label={t("닫기", "Close")}
+                    onClick={() => setQuestPicker(null)}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+              <div className="poe-quest-tooltip-body">
+                {med.kind === "list" && med.choices ? (
+                  <>
+                    <div className="poe-quest-prompt">
+                      {t("할당할 옵션을 하나 선택하십시오.", "Select one option to allocate")}
+                    </div>
+                    <div className="poe-quest-choice-list">
+                      {med.choices.map((ch) => {
+                        const isSel = qState.activeChoiceIndex === ch.index;
+                        const lines = isKo ? ch.statsKo : ch.statsEn;
+                        return (
+                          <button
+                            key={ch.index}
+                            type="button"
+                            disabled={!canMutate || busy}
+                            className={`poe-quest-choice-btn ${isSel ? "is-selected" : ""}`}
+                            onClick={() => commitQuestValue(med, ch.engineValue)}
+                          >
+                            <span className="poe-quest-keycap">{ch.index}</span>
+                            <div className="poe-quest-choice-lines">
+                              <div className="poe-quest-choice-subname">
+                                {isKo ? ch.titleKo : ch.titleEn}
+                              </div>
+                              {lines.map((line, li) => (
+                                <div key={li} className="poe-quest-stat-line">
+                                  <PoeKeywordText game="poe2" useKo={isKo} text={line} sourceEn={ch.statsEn[li]} />
+                                </div>
+                              ))}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {canMutate && qState.active && (
+                      <div className="poe-quest-action-pad">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className="poe-quest-clear-btn"
+                          onClick={() => commitQuestValue(med, "None")}
+                        >
+                          {t("할당 해제 (미적용)", "Clear Allocation (None)")}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="poe-quest-check-stats">
+                      {(isKo ? med.statsKo : med.statsEn)?.map((line, li) => (
+                        <div key={li} className="poe-quest-stat-line is-centered">
+                          <PoeKeywordText game="poe2" useKo={isKo} text={line} sourceEn={med.statsEn?.[li]} />
+                        </div>
+                      ))}
+                    </div>
+                    {canMutate && (
+                      <div className="poe-quest-action-pad">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className={`poe-quest-toggle-btn ${qState.active ? "is-active" : ""}`}
+                          onClick={() => commitQuestValue(med, !qState.active)}
+                        >
+                          {qState.active
+                            ? t("보상 비활성화 (해제)", "Disable Reward")
+                            : t("보상 활성화 (적용)", "Enable Reward")}
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div className="poe-quest-unlock">
+                  <PoeDivider tone="gold" />
+                  <div className="poe-quest-unlock-meta">
+                    <span className="poe-quest-unlock-label">
+                      {t("해금 조건", "Unlock")}
+                    </span>
+                    <span className="poe-quest-unlock-sep" aria-hidden="true">·</span>
+                    <span className="poe-quest-act">{isKo ? med.actKo : med.actEn}</span>
+                    <span className={`poe-quest-status-text ${qState.active ? "is-on" : "is-off"}`}>
+                      {qState.active ? t("할당됨", "Allocated") : t("미할당", "Unallocated")}
+                    </span>
+                  </div>
+                  <div className="poe-quest-hint">{isKo ? med.hintKo : med.hintEn}</div>
+                </div>
+
+                {med.kind === "list" && med.choices && (
+                  <div className="poe-quest-keybar">
+                    <span className="poe-quest-keybar-item">
+                      <kbd className="poe-quest-kbd">1–{med.choices.length}</kbd>
+                      <span>{t("즉시 할당", "Quick pick")}</span>
+                    </span>
+                    {qState.active && (
+                      <span className="poe-quest-keybar-item">
+                        <kbd className="poe-quest-kbd">0</kbd>
+                        <span>{t("해제", "Clear")}</span>
+                      </span>
+                    )}
+                    <span className="poe-quest-keybar-item">
+                      <kbd className="poe-quest-kbd">ESC</kbd>
+                      <span>{t("닫기", "Close")}</span>
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
           );
         })()}
 

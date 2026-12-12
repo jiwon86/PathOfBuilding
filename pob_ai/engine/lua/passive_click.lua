@@ -8,22 +8,50 @@ local wsPassives = require("pob_ai.weapon_set3_passives")
 local M = { }
 local ATTRIBUTES = { str = "strength", dex = "dexterity", int = "intelligence" }
 
-function M.attributeIndex(node, rawIndex, rawName)
+function M.attributeUnlocked(spec, node, option)
+	return not option.unlockedBy or spec:IsUnlockedAttributeForNodeId(node.id, option.dn)
+end
+
+function M.attributeIndex(spec, node, rawIndex, rawName)
 	if rawIndex == nil and rawName == nil then return nil end
 	if not node.isAttribute or not node.options then
 		support.fail("invalid_argument", "node " .. node.id .. " (" .. tostring(node.dn) .. ") is not a PoE2 attribute choice node")
 	end
+	local index
 	if rawIndex ~= nil then
-		local idx = support.integer(rawIndex, "attributeIndex")
-		if not node.options[idx] then support.fail("invalid_argument", "invalid attributeIndex " .. idx .. " for node " .. node.id) end
-		return idx
+		index = support.integer(rawIndex, "attributeIndex")
+		if not node.options[index] then support.fail("invalid_argument", "invalid attributeIndex " .. index .. " for node " .. node.id) end
+	else
+		local name = rawName:lower()
+		name = ATTRIBUTES[name] or name
+		for idx, option in ipairs(node.options) do
+			if tostring(option.dn or option.name or ""):lower() == name then index = idx; break end
+		end
+		if not index then support.fail("invalid_argument", "unknown attribute '" .. rawName .. "' for node " .. node.id) end
 	end
-	local name = rawName:lower()
-	name = ATTRIBUTES[name] or name
-	for idx, option in ipairs(node.options) do
-		if tostring(option.dn or option.name or ""):lower() == name then return idx end
+	local option = node.options[index]
+	-- SwitchAttributeNode silently ignores locked options. Refuse the click
+	-- before it can spend points or preview an unavailable modifier.
+	if not M.attributeUnlocked(spec, node, option) then
+		support.fail("invalid_argument", "attribute '" .. option.dn .. "' is locked for node " .. node.id)
 	end
-	support.fail("invalid_argument", "unknown attribute '" .. rawName .. "' for node " .. node.id)
+	return index
+end
+
+-- Refunding an unlock can leave the last-used brush pointing at a locked
+-- option. Subsequent clicks without an explicit choice use PoB's initial brush.
+function M.pathAttribute(spec, path, selected)
+	local index = selected or spec.attributeIndex
+	if not index then return end
+	local brush
+	for _, node in ipairs(path) do
+		if node.isAttribute then
+			local option = node.options[index]
+			if not selected and option and not M.attributeUnlocked(spec, node, option) then return 1 end
+			brush = M.attributeIndex(spec, node, index)
+		end
+	end
+	return brush
 end
 
 M.weaponSetForbidden = wsPassives.weaponSetForbidden
@@ -100,10 +128,10 @@ end
 
 function M.preview(spec, node, params)
 	local dormant = spec.weaponSetDormant and spec.weaponSetDormant[node.id]
-	local allocating = not node.alloc and not dormant
+	local allocating = (not node.alloc or params.variantEffect ~= nil) and not dormant
 	local ids, lines, seen = support.array(), support.array(), { }
 	local info = { action = allocating and "allocate" or "deallocate", pathIds = ids, unmodelledLines = lines }
-	local add, remove = { }, { }
+	local add, remove, pathAttr = { }, { }
 	local skill = build.calcsTab.mainEnv.player.mainSkill
 	local source = { db = skill.skillModList or build.calcsTab.mainEnv.player.modDB, cfg = skill.skillCfg }
 	local inactive = { }
@@ -136,7 +164,8 @@ function M.preview(spec, node, params)
 					remove[dependent] = true
 					if dependent ~= node then rest[#rest + 1] = dependent.id end
 					observe(dependent)
-					if wsPassives.isSensitive(spec, dependent) then info.fullBuild = true end
+					if wsPassives.isSensitive(spec, dependent) or passives.unlocksChosenAttributes(spec, dependent)
+						or dependent.isMultipleChoiceVariant then info.fullBuild = true end
 				end
 			end
 			table.sort(rest)
@@ -144,10 +173,12 @@ function M.preview(spec, node, params)
 			for _, id in ipairs(rest) do ids[#ids + 1] = id end
 			return
 		end
-		local attr = M.attributeIndex(node, nil, support.optional(params, "attribute", "string"))
+		local attr = M.attributeIndex(spec, node, nil, support.optional(params, "attribute", "string"))
+		local variant = passives.variantOption(spec, node, support.optional(params, "variantEffect", "number"))
 		local mode = M.weaponSet(spec, node, support.optional(params, "weaponSet", "number"))
 		if mode == 3 or wsPassives.isSensitive(spec, node) then info.fullBuild = true end
-		local path = M.path(spec, node, mode)
+		local path = node.alloc and { node } or M.path(spec, node, mode)
+		pathAttr = M.pathAttribute(spec, path, attr)
 		local effectId = support.optional(params, "masteryEffect", "number")
 		local effect
 		if node.type == "Mastery" then
@@ -163,11 +194,15 @@ function M.preview(spec, node, params)
 			local projected = original
 			if original == node and effect then
 				projected = passives.masteryEffectNode(spec, node, effect)
+			elseif original.isMultipleChoiceVariant then
+				local option = original == node and variant or passives.variantOption(spec, original)
+				projected = passives.variantPreview(spec, original, option)
+				info.fullBuild = true
 			elseif spec.allocMode ~= nil then
 				local allocMode = (node.ascendancyName or M.weaponSetForbidden(original)) and 0 or (mode or spec.allocMode)
 				-- Intuitive Leap skips AllocNode's loop that switches attribute path nodes.
 				local selected = original.isAttribute and (#node.intuitiveLeapLikesAffecting == 0 or attr)
-					and (attr or spec.attributeIndex or 1)
+					and (pathAttr or 1)
 				projected = projectedNode(spec, original, allocMode, selected)
 				if selected and original.conqueredBy then info.fullBuild = true end
 			end
@@ -189,7 +224,7 @@ function M.preview(spec, node, params)
 	for line in pairs(inactive) do info.inactiveLines[#info.inactiveLines + 1] = line end
 	table.sort(info.inactiveLines)
 	info.fullBuild = info.fullBuild or build.characterLevelAutoMode or nil
-	if info.fullBuild and allocating then info.pathAttributeIndex = spec.attributeIndex end
+	if info.fullBuild and allocating then info.pathAttributeIndex = pathAttr end
 	return info, { addNodes = next(add) and add, removeNodes = next(remove) and remove }
 end
 

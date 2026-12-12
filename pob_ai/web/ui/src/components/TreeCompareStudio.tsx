@@ -65,6 +65,7 @@ interface Props {
   onRedo?: () => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
+  onUpdateConfig?: (body: { values: Record<string, unknown> }) => Promise<unknown> | void;
   treeSyncStatus?: TreeSyncStatus;
   pickNodeMode?: boolean;
   onPickNode?: (node: TreeLayoutNode) => void;
@@ -99,6 +100,7 @@ export const TreeCompareStudio: React.FC<Props> = ({
   onRedo,
   onSelectPreset,
   onOpenPresetManager,
+  onUpdateConfig,
   treeSyncStatus,
   pickNodeMode,
   onPickNode,
@@ -176,6 +178,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
           presets={state.presets}
           onSelectPreset={onSelectPreset}
           onOpenPresetManager={onOpenPresetManager}
+          configValues={state.config?.values}
+          onUpdateConfig={onUpdateConfig}
           treeSyncStatus={treeSyncStatus}
           pickNodeMode={pickNodeMode}
           onPickNode={onPickNode}

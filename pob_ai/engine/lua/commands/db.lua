@@ -764,6 +764,7 @@ commands["db.export_affixes"] = function()
 	-- 풀별 대표 베이스 태그 프로파일을 중복 제거해 수집한다.
 	local profilesByKind = {
 		equipment = { },
+		desecrated = { },
 		jewel = { },
 		flask = { },
 		charm = { },
@@ -784,11 +785,16 @@ commands["db.export_affixes"] = function()
 			return
 		end
 		seenProfiles[kind][sig] = true
-		profilesByKind[kind][#profilesByKind[kind] + 1] = {
+		local profile = {
 			itemType = itemType,
 			defence = defence,
 			tags = tags,
 		}
+		table.insert(profilesByKind[kind], profile)
+		-- PoE 2 ModVeiled에는 장비와 주얼의 모독 옵션이 함께 들어 있다.
+		if isPoE2 and (kind == "equipment" or kind == "jewel") then
+			table.insert(profilesByKind.desecrated, profile)
+		end
 		itemTypeSet[itemType] = true
 		if defence then
 			allDefencesByType[itemType] = allDefencesByType[itemType] or { }
@@ -822,7 +828,7 @@ commands["db.export_affixes"] = function()
 	if isPoE2 then
 		pools = {
 			{ name = "item", kind = "equipment", source = data.itemMods and data.itemMods.Item },
-			{ name = "desecrated", kind = "equipment", source = data.itemMods and data.itemMods.Desecrated },
+			{ name = "desecrated", kind = "desecrated", source = data.itemMods and data.itemMods.Desecrated },
 			{ name = "jewel", kind = "jewel", source = data.itemMods and data.itemMods.Jewel },
 			{ name = "flask", kind = "flask", source = data.itemMods and data.itemMods.Flask },
 			{ name = "charm", kind = "charm", source = data.itemMods and data.itemMods.Charm },

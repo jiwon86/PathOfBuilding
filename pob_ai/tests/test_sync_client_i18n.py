@@ -26,6 +26,9 @@ def test_compile_raw_extraction_majority_vote_exact_lines_and_tier_aliases() -> 
         "gems": {
             "Ambrosia II": "암브로시아 II",
             "Decompose": "부패",
+            "Moonbeam": "달의 광선",
+            "Poison Pustule": "독성 농포",
+            "Toxic Pustule": "맹독성 농포",
         },
         "items": {"Short Bow": "단궁"},
         "exactPairs": [
@@ -64,6 +67,8 @@ def test_compile_raw_extraction_majority_vote_exact_lines_and_tier_aliases() -> 
     assert ko_payload["gems"]["Ambrosia"] == "암브로시아"
     assert ko_payload["gems"]["Ambrosia I"] == "암브로시아 I"
     assert ko_payload["gems"]["Ambrosia II"] == "암브로시아 II"
+    assert ko_payload["gems"]["Moonbeams"] == "달의 광선"
+    assert ko_payload["gems"]["Toxic Pustules"] == "독성 농포"
     assert ko_payload["exactStats"]["Cannot Poison"] == "중독 불가"
     assert ko_payload["exactStats"]["Base"] == "기본"
     assert ko_payload["exactStats"]["Forged in shadow."] == "어둠 속에서 벼려졌다."

@@ -261,7 +261,8 @@ commands["tree.layout"] = function(params)
 	local source = dynamic and spec.nodes or spec.tree.nodes
 	local nodes, byId = support.array(), { }
 	for _, node in pairs(source) do
-		if node.x and node.y and not node.isProxy and not (node.group and node.group.isProxy) then
+		if node.x and node.y and not node.isProxy and not (node.group and node.group.isProxy)
+			and (not dynamic or not node.variantRequirement or spec:IsNodeVariantVisible(node)) then
 			local override = dynamic and node.type == "Mastery" and spec.hashOverrides and spec.hashOverrides[node.id]
 			local baseNode = dynamic and spec.tree.nodes[node.id] or node
 			local art = override or node
@@ -333,15 +334,19 @@ commands["tree.layout"] = function(params)
 					entry.flavourText = flines
 				end
 			end
+			passives.describeVariant(spec, node, entry, dynamic)
 			if node.isAttribute and node.options then
 				local opts = support.array()
 				for optIdx, opt in ipairs(node.options) do
-					opts[#opts + 1] = {
-						index = optIdx,
-						name = opt.dn or opt.name,
-						icon = opt.icon,
-						stats = support.array({ unpack(opt.sd or opt.stats or { }) }),
-					}
+					if not dynamic or click.attributeUnlocked(spec, node, opt) then
+						opts[#opts + 1] = {
+							index = optIdx,
+							name = opt.dn or opt.name,
+							icon = opt.icon,
+							stats = support.array({ unpack(opt.sd or opt.stats or { }) }),
+							unlockedBy = opt.unlockedBy and support.array({ unpack(opt.unlockedBy) }) or nil,
+						}
+					end
 				end
 				entry.attributeOptions = opts
 			end
@@ -678,6 +683,7 @@ end
 local function allocate(spec, params, batching)
 	local node = passives.node(spec, support.required(params, "nodeId", "number"))
 	local effectId = support.optional(params, "masteryEffect", "number")
+	local variantId = support.optional(params, "variantEffect", "number")
 	local rawAttrIndex = support.optional(params, "attributeIndex", "number")
 	local rawAttrName = support.optional(params, "attribute", "string")
 	local rawWeaponSet = support.optional(params, "weaponSet", "number")
@@ -688,16 +694,18 @@ local function allocate(spec, params, batching)
 		support.fail("invalid_argument", "remove the inactive weapon-set allocation before allocating node " .. node.id)
 	end
 
-	local attrIdx = click.attributeIndex(node, rawAttrIndex, rawAttrName)
-	if batching and rawAttrIndex and rawAttrName and click.attributeIndex(node, nil, rawAttrName) ~= attrIdx then
+	if variantId then passives.variantOption(spec, node, variantId) end
+	local attrIdx = click.attributeIndex(spec, node, rawAttrIndex, rawAttrName)
+	if batching and rawAttrIndex and rawAttrName and click.attributeIndex(spec, node, nil, rawAttrName) ~= attrIdx then
 		support.fail("invalid_argument", "attribute and attributeIndex select different attributes")
 	end
 	local pathAttr = support.optional(params, "pathAttributeIndex", "number")
-	if pathAttr ~= nil and (not spec.SwitchAttributeNode or pathAttr < 1 or pathAttr > 3 or pathAttr ~= math.floor(pathAttr)) then
-		support.fail("invalid_argument", "pathAttributeIndex must be a PoE2 attribute index (1, 2 or 3)")
+	if pathAttr ~= nil and (not spec.SwitchAttributeNode or pathAttr < 1 or pathAttr ~= math.floor(pathAttr)) then
+		support.fail("invalid_argument", "pathAttributeIndex must be a positive PoE2 attribute index")
 	end
 	local weaponSet = click.weaponSet(spec, node, rawWeaponSet)
 	local path = not node.alloc and click.path(spec, node, weaponSet)
+	if path then pathAttr = click.pathAttribute(spec, path, attrIdx or pathAttr) end
 	local refresh = batching and (needsFrame(spec, node) or (node.alloc and weaponSet ~= nil and weaponSet ~= (node.allocMode or 0)))
 	if batching and not refresh and path then
 		for _, part in ipairs(path) do
@@ -722,7 +730,7 @@ local function allocate(spec, params, batching)
 		for index = #path, 1, -1 do pathIds[#pathIds + 1] = path[index].id end
 	elseif node.type == "Mastery" then
 		modifyingExisting = true
-	elseif attrIdx ~= nil or (weaponSet ~= nil and (node.allocMode or 0) ~= weaponSet) then
+	elseif variantId or attrIdx ~= nil or (weaponSet ~= nil and (node.allocMode or 0) ~= weaponSet) then
 		modifyingExisting = true
 	else
 		finishAllocMode()
@@ -750,10 +758,14 @@ local function allocate(spec, params, batching)
 			finishAllocMode()
 			support.fail("invalid_argument", "node " .. node.id .. " is not a mastery and takes no 'masteryEffect'")
 		end
+		-- TreeTab:ModifyVariantPopup switches first, then rebuilds the active
+		-- branch, refunding dependents whose variantRequirement no longer holds.
+		if variantId and not spec:SwitchVariantNode(node.id, variantId) then
+			finishAllocMode()
+			support.fail("invalid_argument", "could not select variant effect " .. variantId .. " for node " .. node.id)
+		end
 		if not modifyingExisting then
-			if attrIdx ~= nil or pathAttr ~= nil then
-				spec.attributeIndex = attrIdx or pathAttr
-			end
+			if pathAttr ~= nil then spec.attributeIndex = pathAttr end
 			spec:AllocNode(node)
 			if attrIdx ~= nil and node.isAttribute then
 				spec:SwitchAttributeNode(node.id, attrIdx)
@@ -802,7 +814,7 @@ local function allocate(spec, params, batching)
 				spec:SwitchAttributeNode(node.id, attrIdx)
 				spec.attributeIndex = attrIdx
 				spec:BuildAllDependsAndPaths()
-			elseif weaponSet == nil then
+			elseif variantId or weaponSet == nil then
 				spec:BuildAllDependsAndPaths()
 			end
 		end
@@ -860,14 +872,16 @@ local function batchDetails(index, op)
 		nodeId = type(op) == "table" and type(op.nodeId) == "number" and op.nodeId or nil }
 end
 
-local batchOptions = { attribute = true, attributeIndex = {1, 3}, masteryEffect = {0}, weaponSet = {0, 3} }
+local batchOptions = { attribute = true, attributeIndex = {1}, masteryEffect = {0}, variantEffect = {0}, weaponSet = {0, 3} }
 
 -- The IDs double as the membership set for changesSince. Verify the choices and gear
 -- on reload too: PoB's native loader can accept a build after dropping invalid entries.
 local function batchNodes(spec)
 	local nodes = { }
 	for id, node in pairs(spec.allocNodes) do
-		nodes[id] = { name = node.dn, mode = node.allocMode or 0, effect = spec.masterySelections[id] }
+		local override = spec.hashOverrides[id]
+		nodes[id] = { name = node.dn, mode = node.allocMode or 0, effect = spec.masterySelections[id],
+			variant = override and override.variantEffectId }
 	end
 	for id, choice in pairs(spec.weaponSetDormant or { }) do
 		nodes[id] = { name = spec.nodes[id] and spec.nodes[id].dn, mode = choice.mode, effect = choice.effect, dormant = true }
@@ -884,9 +898,10 @@ local function checkRestoredBatch(spec, before, selected, activeWeaponSet)
 		local node = spec.nodes[id]
 		local dormant = spec.weaponSetDormant and spec.weaponSetDormant[id]
 		local effect = dormant and dormant.effect or spec.masterySelections[id]
+		local override = spec.hashOverrides[id]
 		if (node and node.dn) ~= old.name or (dormant ~= nil) ~= (old.dormant == true)
 			or (node and wsPassives.modeFor(spec, node, true) or dormant and dormant.mode) ~= old.mode
-			or effect ~= old.effect then
+			or effect ~= old.effect or (override and override.variantEffectId) ~= old.variant then
 			error("the restored passive choice differs")
 		end
 	end

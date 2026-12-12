@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -32,6 +33,176 @@ _HOUR = 3600
 _DAY = 24 * _HOUR
 _HISTORY_DAYS = 14
 _FEATURES = ("import", "new", "recommend", "sin_ask", "feedback", "share_restore")
+_COUNTRY_CODE = re.compile(r"^(?:[A-Z]{2}|T1)$")
+_COUNTRY_RANK_LIMIT = 30
+_COUNTRY_RECENT_LIMIT = 60
+
+
+def _normalize_country(raw: str | None) -> str | None:
+    """ISO 3166-1 alpha-2 국가 코드(또는 Tor 'T1')를 정규화하고 미확인('XX')은 None으로 처리한다."""
+    if raw is None:
+        return None
+    cleaned = raw.strip().upper()
+    if not cleaned or cleaned == "XX":
+        return None
+    if not _COUNTRY_CODE.fullmatch(cleaned):
+        raise ValueError("Unknown analytics country")
+    return cleaned
+
+
+def _iso_utc(timestamp: float | None) -> str | None:
+    if timestamp is None:
+        return None
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def _country_overview(
+    db: sqlite3.Connection, now: float, *, today: int
+) -> dict[str, Any]:
+    """최근 14일 보존 구간 내 국가별 접속 집계(순위·해외 비중·최근 접속 기록)를 생성한다."""
+    bounds = {
+        "now": now,
+        "active": now - 300,
+        "today": today,
+        "day_ago": now - _DAY,
+        "week_ago": now - 7 * _DAY,
+        "history_ago": now - _HISTORY_DAYS * _DAY,
+    }
+    first_row = db.execute(
+        "SELECT MIN(occurred_at) FROM events WHERE country IS NOT NULL AND occurred_at <= :now",
+        bounds,
+    ).fetchone()
+    first_observed = _iso_utc(first_row[0] if first_row else None)
+
+    summary_row = dict(
+        db.execute(
+            """
+            SELECT COUNT(DISTINCT country) FILTER (WHERE occurred_at >= :active)
+                       AS activeCountries5m,
+                   COUNT(DISTINCT country) FILTER (WHERE occurred_at >= :today)
+                       AS countriesToday,
+                   COUNT(DISTINCT country) FILTER (WHERE occurred_at >= :day_ago)
+                       AS countries24h,
+                   COUNT(DISTINCT country) FILTER (WHERE occurred_at >= :week_ago)
+                       AS countries7d,
+                   COUNT(DISTINCT country) AS countries14d,
+                   COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :today)
+                       AS trackedUvToday,
+                   COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :day_ago)
+                       AS trackedUv24h,
+                   COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :week_ago)
+                       AS trackedUv7d,
+                   COUNT(DISTINCT visitor) AS trackedUv14d,
+                   COUNT(DISTINCT visitor) FILTER (
+                       WHERE occurred_at >= :day_ago AND country != 'KR'
+                   ) AS overseasUv24h,
+                   COUNT(DISTINCT visitor) FILTER (
+                       WHERE occurred_at >= :week_ago AND country != 'KR'
+                   ) AS overseasUv7d
+            FROM events
+            WHERE country IS NOT NULL
+              AND error IS NULL
+              AND occurred_at BETWEEN :history_ago AND :now
+            """,
+            bounds,
+        ).fetchone()
+    )
+    tracked_today = summary_row["trackedUvToday"]
+    tracked_24h = summary_row["trackedUv24h"]
+    tracked_7d = summary_row["trackedUv7d"]
+    tracked_14d = summary_row["trackedUv14d"]
+    overseas_24h = summary_row.pop("overseasUv24h")
+    overseas_7d = summary_row.pop("overseasUv7d")
+    summary_row["overseasRatioPct24h"] = (
+        round(100 * overseas_24h / tracked_24h, 1) if tracked_24h else 0.0
+    )
+    summary_row["overseasRatioPct7d"] = (
+        round(100 * overseas_7d / tracked_7d, 1) if tracked_7d else 0.0
+    )
+
+    rank_rows = db.execute(
+        """
+        SELECT country AS code,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :active) AS active5m,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :today) AS todayUv,
+               COUNT(*) FILTER (WHERE occurred_at >= :today AND pageview) AS todayPv,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :day_ago) AS uv24h,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND pageview) AS pv24h,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago) AS events24h,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :week_ago) AS uv7d,
+               COUNT(*) FILTER (WHERE occurred_at >= :week_ago AND pageview) AS pv7d,
+               COUNT(DISTINCT visitor) AS uv14d,
+               COUNT(*) FILTER (WHERE pageview) AS pv14d,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND game = 'poe1') AS poe1Events24h,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND game = 'poe2') AS poe2Events24h,
+               MAX(occurred_at) AS lastSeenAt
+        FROM events
+        WHERE country IS NOT NULL
+          AND error IS NULL
+          AND occurred_at BETWEEN :history_ago AND :now
+        GROUP BY country
+        ORDER BY uv24h DESC, uv7d DESC, uv14d DESC, pv14d DESC, code ASC
+        LIMIT :limit
+        """,
+        {**bounds, "limit": _COUNTRY_RANK_LIMIT},
+    )
+    ranking: list[dict[str, Any]] = []
+    for row in rank_rows:
+        item = dict(row)
+        item["lastSeenAt"] = _iso_utc(item["lastSeenAt"])
+        item["sharePctToday"] = (
+            round(100 * item["todayUv"] / tracked_today, 1) if tracked_today else 0.0
+        )
+        item["sharePct24h"] = (
+            round(100 * item["uv24h"] / tracked_24h, 1) if tracked_24h else 0.0
+        )
+        item["sharePct7d"] = (
+            round(100 * item["uv7d"] / tracked_7d, 1) if tracked_7d else 0.0
+        )
+        item["sharePct14d"] = (
+            round(100 * item["uv14d"] / tracked_14d, 1) if tracked_14d else 0.0
+        )
+        ranking.append(item)
+
+    recent_rows = db.execute(
+        """
+        SELECT occurred_at, country, mobile, pageview, feature, game
+        FROM events
+        WHERE country IS NOT NULL
+          AND error IS NULL
+          AND occurred_at BETWEEN :history_ago AND :now
+        ORDER BY occurred_at DESC
+        LIMIT :limit
+        """,
+        {**bounds, "limit": _COUNTRY_RECENT_LIMIT},
+    )
+    recent: list[dict[str, Any]] = []
+    for row in recent_rows:
+        feature = row["feature"]
+        if feature:
+            action = feature
+        elif row["pageview"]:
+            action = "pageview"
+        else:
+            action = "edit"
+        recent.append(
+            {
+                "occurredAt": _iso_utc(row["occurred_at"]),
+                "country": row["country"],
+                "action": action,
+                "game": row["game"],
+                "mobile": bool(row["mobile"]),
+            }
+        )
+
+    return {
+        "firstObservedAt": first_observed,
+        "summary": summary_row,
+        "ranking": ranking,
+        "recent": recent,
+    }
 
 
 def _bucket_start(timestamp: float, period: int) -> int:
@@ -135,7 +306,8 @@ class AnalyticsStore:
                        feature TEXT, game TEXT, error INTEGER,
                        hover_busy INTEGER NOT NULL DEFAULT 0,
                        busy INTEGER NOT NULL DEFAULT 0,
-                       translate_busy INTEGER NOT NULL DEFAULT 0
+                       translate_busy INTEGER NOT NULL DEFAULT 0,
+                       country TEXT
                    )"""
             )
             # 기존 집계가 5xx 전체를 계속 셀 수 있도록 모든 5xx는 error=500으로 남긴다.
@@ -148,8 +320,13 @@ class AnalyticsStore:
                     db.execute(
                         f"ALTER TABLE events ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                     )
+            if "country" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN country TEXT")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS events_occurred ON events(occurred_at)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS events_country_occurred ON events(country, occurred_at)"
             )
             initialize_db_usage_schema(db)
 
@@ -173,6 +350,7 @@ class AnalyticsStore:
         feature: str | None = None,
         game: str | None = None,
         status: int = 200,
+        country: str | None = None,
         hover_busy: bool = False,
         translate_busy: bool = False,
         now: float | None = None,
@@ -187,15 +365,17 @@ class AnalyticsStore:
         error = None
         if status == 429 or 500 <= status < 600:
             error = 429 if status == 429 else 500
-            pageview, feature, game = False, None, None
+            pageview, feature, game, country_code = False, None, None, None
         elif not 200 <= status < 300:
             return
         elif feature is not None and feature not in _FEATURES:
             raise ValueError("Unknown analytics feature")
         elif game is not None and game not in ("poe1", "poe2"):
             raise ValueError("Unknown analytics game")
-        elif not pageview and feature is None:
-            game = None
+        else:
+            if not pageview and feature is None:
+                game = None
+            country_code = _normalize_country(country)
 
         stamp = time.time() if now is None else now
         day = _bucket_start(stamp, _DAY)
@@ -212,8 +392,8 @@ class AnalyticsStore:
             db.execute(
                 """INSERT INTO events
                        (occurred_at, day, visitor, mobile, pageview, feature, game, error,
-                        hover_busy, busy, translate_busy)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        hover_busy, busy, translate_busy, country)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     stamp,
                     day,
@@ -227,6 +407,7 @@ class AnalyticsStore:
                     int(status == 503),
                     # 임시 번역 대기열이 가득 차 거절한 503만 표시한다. 다른 상태 코드는 표시하지 않는다.
                     int(status == 503 and translate_busy),
+                    country_code,
                 ),
             )
 
@@ -391,6 +572,7 @@ class AnalyticsStore:
                 history_days=_HISTORY_DAYS,
                 db_label_resolver=db_label_resolver,
             )
+            countries = _country_overview(db, stamp, today=today)
         active = summary.pop("activeVisitors5m")
         mobile = summary.pop("mobileUv")
         summary["mobileRatioPct"] = (
@@ -406,4 +588,5 @@ class AnalyticsStore:
                 for name in _FEATURES
             ],
             "dbUsage": db_usage,
+            "countries": countries,
         }

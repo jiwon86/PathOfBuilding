@@ -73,20 +73,20 @@
     "poe2": {
       "dictionaries": {
         "config-i18n": {
-          "bytes": 98960,
+          "bytes": 101493,
           "coverage": {
-            "labels": 564,
-            "labelsKo": 564,
+            "labels": 579,
+            "labelsKo": 579,
             "neutralChoices": 5,
-            "staticTooltips": 260,
-            "staticTooltipsKo": 260,
+            "staticTooltips": 269,
+            "staticTooltipsKo": 269,
             "subSections": 92,
             "subSectionsKo": 92,
             "textChoices": 133,
             "textChoicesKo": 133
           },
-          "fingerprint": "be88eee3e42fc0b6230c5b7e8b68276aa1c9a2438b3809807abf793e61ad1c23",
-          "sha256": "8ef3fcb6383913ff57ac303c74a47eae587dd19c06200882832c0d0952adbe75",
+          "fingerprint": "59b5aaedfe115952836b0b67b7cee4b8d09eeb9df70dce994242014ffc98546f",
+          "sha256": "b637ddac2db804269ae17cf08f46315de2f55440c1b27de1e77f272e37f78972",
           "sources": [
             "pob-native-options",
             "pob-ai-authored-config-ko",
@@ -119,11 +119,11 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 9074771,
+          "bytes": 9092064,
           "coverage": {
             "classes": 39,
-            "exactStats": 32510,
-            "gems": 1917,
+            "exactStats": 32626,
+            "gems": 1919,
             "items": 6899,
             "nativeTreeNamesMatched": 5420,
             "nativeTreeNodeIdsInSource": 5420,
@@ -133,11 +133,11 @@
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 0,
             "nodesById": 9519,
-            "statTemplates": 25259,
+            "statTemplates": 25348,
             "supportNamesAddedFromSource": 0
           },
-          "sha256": "058fe27ab4d09c679f615ac3be2728f556334adf479873ee4f29003d1f6e6fd4",
-          "sourceCacheFingerprintSha256": "5a6b9c3404016207382085376abfa8d38f24ea1281c473a86827c5a97ecb82f5",
+          "sha256": "0bb904d6e4e9311adb6432e2d7305ac6daf7464f2453650db0b3214f5386a073",
+          "sourceCacheFingerprintSha256": "7384fafab7cd5f37a43c67e6e88399ad6c9297a9d46b63e0050e905650b50197",
           "sourceCacheFormat": 3,
           "sources": [
             "local-extract",

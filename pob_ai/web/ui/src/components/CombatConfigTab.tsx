@@ -70,6 +70,7 @@ interface Props {
   onUpdateConfig: (body: ConfigUpdateRequest) => Promise<BuildState | null>;
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
+  onOpenPassiveTree?: () => void;
 }
 
 interface StatDeltaToast {
@@ -519,6 +520,7 @@ export const CombatConfigTab: React.FC<Props> = ({
   onUpdateConfig,
   onSelectPreset,
   onOpenPresetManager,
+  onOpenPassiveTree,
 }) => {
   const { isKo, t } = useI18n();
   const { packs, translateGem } = useGameI18n();
@@ -611,10 +613,31 @@ export const CombatConfigTab: React.FC<Props> = ({
     };
   }, []);
 
+  // PoE 2 퀘스트 보상은 패시브 트리 중앙 어센던시 링 테두리로 통합되었으므로 전투 설정 목록에서 제외한다.
+  const isPoe2 = state.game === "poe2";
+  const questRewardVarSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const o of catalogue?.configOptions ?? []) {
+      if (isQuestRewardOption(o)) set.add(o.var);
+    }
+    return set;
+  }, [catalogue?.configOptions]);
+
   const allOptions = useMemo(() => {
     const raw = catalogue?.configOptions ?? [];
-    return raw.filter((o) => (o.section || "") !== "Custom Modifiers");
-  }, [catalogue?.configOptions]);
+    return raw.filter((o) => {
+      const sec = o.section || "";
+      if (sec === "Custom Modifiers") return false;
+      if (isPoe2 && sec === QUEST_REWARDS_SECTION) return false;
+      return true;
+    });
+  }, [catalogue?.configOptions, isPoe2]);
+
+  useEffect(() => {
+    if (isPoe2 && selectedSection === QUEST_REWARDS_SECTION) {
+      setSelectedSection("__all__");
+    }
+  }, [isPoe2, selectedSection]);
 
   const optionByVar = useMemo(() => {
     const map = new Map<string, ConfigOptionEntry>();
@@ -725,11 +748,14 @@ export const CombatConfigTab: React.FC<Props> = ({
     [sectionStats],
   );
 
-  // 변경된 항목을 전투 설정 vs 퀘스트 보상으로 분리
+  // 변경된 항목을 전투 설정 vs 퀘스트 보상으로 분리 (PoE 2 퀘스트 보상은 패시브 트리 링에서 관리)
   const changedSplit = useMemo(() => {
     const combat: Array<[string, unknown, ConfigOptionEntry | undefined]> = [];
     const quest: Array<[string, unknown, ConfigOptionEntry | undefined]> = [];
     for (const [k, v] of Object.entries(changedMap)) {
+      if (isPoe2 && (questRewardVarSet.has(k) || k.startsWith("quest"))) {
+        continue;
+      }
       const opt = optionByVar.get(k);
       if (opt && isQuestRewardOption(opt)) {
         quest.push([k, v, opt]);
@@ -738,7 +764,9 @@ export const CombatConfigTab: React.FC<Props> = ({
       }
     }
     return { combat, quest };
-  }, [changedMap, optionByVar]);
+  }, [changedMap, isPoe2, optionByVar, questRewardVarSet]);
+
+  const activeOverrideCount = changedSplit.combat.length + changedSplit.quest.length;
 
   // 검색 및 표시 범위 필터 적용 (절대 80개 절단하지 않음!)
   const filteredItems = useMemo(() => {
@@ -1578,9 +1606,9 @@ export const CombatConfigTab: React.FC<Props> = ({
             >
               <span>{t("변경됨", "Modified")}</span>
               <span
-                className={`cfg-nav-count ${Object.keys(changedMap).length > 0 ? "is-gold" : ""}`}
+                className={`cfg-nav-count ${activeOverrideCount > 0 ? "is-gold" : ""}`}
               >
-                {Object.keys(changedMap).length}
+                {activeOverrideCount}
               </span>
             </button>
 
@@ -1631,6 +1659,28 @@ export const CombatConfigTab: React.FC<Props> = ({
                     <span className="cfg-nav-count">
                       {showAllCatalog ? questSectionStat.total : questSectionStat.visible}
                     </span>
+                  </span>
+                </button>
+              </>
+            )}
+
+            {isPoe2 && onOpenPassiveTree && (
+              <>
+                <div className="cfg-nav-divider">{t("캐릭터 진행", "Character Progression")}</div>
+                <button
+                  type="button"
+                  className="cfg-nav-item is-quest"
+                  title={t(
+                    "PoE 2 영구 퀘스트 보상 19종은 패시브 트리 중앙 어센던시 테두리에서 설정합니다.",
+                    "Configure all 19 PoE 2 permanent quest rewards around the central Ascendancy ring on the Passive Tree.",
+                  )}
+                  onClick={onOpenPassiveTree}
+                >
+                  <span className="cfg-nav-label">
+                    {t("퀘스트 보상 (트리 링)", "Quest Rewards (Tree)")}
+                  </span>
+                  <span className="cfg-nav-badges">
+                    <ChevronRight size={13} />
                   </span>
                 </button>
               </>
@@ -1771,8 +1821,8 @@ export const CombatConfigTab: React.FC<Props> = ({
             <div className="cfg-side-card-head">
               <h4>
                 {t(
-                  `적용 중인 변경 (${Object.keys(changedMap).length})`,
-                  `Active Overrides (${Object.keys(changedMap).length})`,
+                  `적용 중인 변경 (${activeOverrideCount})`,
+                  `Active Overrides (${activeOverrideCount})`,
                 )}
               </h4>
               {changedSplit.combat.length > 0 && (
@@ -1792,7 +1842,7 @@ export const CombatConfigTab: React.FC<Props> = ({
               )}
             </div>
 
-            {Object.keys(changedMap).length === 0 ? (
+            {activeOverrideCount === 0 ? (
               <div className="cfg-side-empty">
                 {t(
                   "모든 항목이 PoB 기본값으로 계산되고 있습니다.",

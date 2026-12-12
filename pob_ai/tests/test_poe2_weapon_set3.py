@@ -75,6 +75,37 @@ def test_legacy_xml_and_locked_set_reject_without_mutation(duelist: Engine) -> N
     assert duelist.save_xml() == before
 
 
+def test_set3_import_respects_native_and_legacy_selection_and_unlock(
+    duelist: Engine,
+) -> None:
+    def saved_with(field: str, value: str) -> str:
+        tree = ElementTree.fromstring(duelist.save_xml())
+        for item_set in tree.findall(".//Items") + tree.findall(".//ItemSet"):
+            for key in (
+                "weaponSet",
+                "activeWeaponSet",
+                "useSecondWeaponSet",
+                "useThirdWeaponSet",
+            ):
+                item_set.attrib.pop(key, None)
+            item_set.set(field, value)
+        return ElementTree.tostring(tree, encoding="unicode")
+
+    duelist.load_xml(saved_with("weaponSet", "3"))
+    assert duelist.summary()["activeWeaponSet"] == 1
+    duelist.allocate(MANIFOLD_MASTER)
+    for field, value in (
+        ("weaponSet", "3"),
+        ("activeWeaponSet", "3"),
+        ("useThirdWeaponSet", "true"),
+    ):
+        duelist.set_weapon_set(1)
+        duelist.load_xml(saved_with(field, value))
+        assert duelist.summary()["activeWeaponSet"] == 3
+        xml = ElementTree.fromstring(duelist.save_xml())
+        assert xml.find(".//ItemSet[@activeWeaponSet='3']") is not None
+
+
 def test_native_calculation_uses_all_three_physical_sets(duelist: Engine) -> None:
     baseline = duelist.evaluate(["Str"])["stats"]["Str"]
     duelist.allocate(MANIFOLD_MASTER)
@@ -83,6 +114,17 @@ def test_native_calculation_uses_all_three_physical_sets(duelist: Engine) -> Non
     assert (
         slot(duelist, "Weapon 2 Set 3")["slotMeta"]["mainHandSlot"] == "Weapon 1 Set 3"
     )
+    attacks = {
+        group["slot"]: group
+        for group in duelist.get_skills()["groups"]
+        if group.get("source") == "Default Attack"
+    }
+    for number, slot_name in enumerate(PARENT_SLOT_NAMES, 1):
+        attack = attacks[slot_name]
+        assert attack["gems"][0]["name"] == "Mace Strike"
+        duelist.select_skill_group(attack["index"])
+        assert duelist.summary()["calculationWeaponSet"] == number
+        assert duelist.evaluate(["Str"])["stats"]["Str"] == baseline + 10 * number
     duelist.set_weapon_set(1)
     gems = ("Spark", "Arc", "Frostbolt")
     duelist.set_skills(

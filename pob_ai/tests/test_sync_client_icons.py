@@ -12,10 +12,13 @@ from pob_ai.scripts.ggpk_runtime import GgpkRuntimeError, read_json
 from pob_ai.scripts.sync_client_icons import (
     DATA,
     MAPS,
+    Base,
+    _historical_bases,
     audit_coverage,
     build_pack,
     collect_targets,
 )
+from pob_ai.web.db_history import load_archive
 from pob_ai.web.item_assets import ItemAssets, _webp_header
 
 
@@ -26,7 +29,7 @@ def _pack(game):
 
 @pytest.mark.parametrize(
     ("game", "item_count", "gem_count", "socketable_count"),
-    [("poe1", 16, 1, 0), ("poe2", 76, 338, 3)],
+    [("poe1", 16, 1, 0), ("poe2", 111, 433, 3)],
 )
 def test_release_pack_covers_missing_rows_and_serves_real_webps(
     tmp_path, game, item_count, gem_count, socketable_count
@@ -71,6 +74,9 @@ def test_native_variants_and_bound_skills_resolve_by_db_identity(tmp_path):
     items = {
         "base--ascetic-garb": "BodyDexInt01",
         "base--ascetic-garb-level-51": "BodyDexInt08",
+        "base--ornate-buckler-level-52": "Buckler11",
+        "base--ornate-buckler-level-54": "Buckler11",
+        "base--ornate-buckler-level-65": "Buckler03",
         "base--shrine-sceptre-purity-of-cold": "Sceptre06b",
         "base--shrine-sceptre-purity-of-lighting": "Sceptre06c",
         "guiding-palm": "GuidingPalmLightning",
@@ -90,6 +96,12 @@ def test_native_variants_and_bound_skills_resolve_by_db_identity(tmp_path):
         "consecrate": "consecrated",
         "cackling-companions": "HandoftheClanSkill",
         "coiling-bolts": "CoilOfUndoingSkill",
+        "demon-magus": "SpellcastingMinionSupport",
+        "pyromantic-pact": "PyromanticPactSkill",
+        "parry": "HuntressBucklerParry",
+        "parry--active": "DuelistParry",
+        "parry--active--2": "DuelistParry",
+        "parry--active--3": "DuelistTwoHandParry",
     }
     for db_id, native in skills.items():
         url = assets.gem_icon_url(
@@ -106,6 +118,9 @@ def test_native_variants_and_bound_skills_resolve_by_db_identity(tmp_path):
     assert (
         additions["provenance"]["gemSources"].keys() <= manifest["byId"]["gems"].keys()
     )
+    for gem in additions["gems"]:
+        if gem.get("fromTree"):
+            assert assets.gem_icon_url("poe2", {"name": gem["name"], "isGem": False})
 
 
 def test_target_selection_preserves_served_pack_rows_and_ignores_existing_art():
@@ -160,6 +175,55 @@ def test_target_selection_preserves_served_pack_rows_and_ignores_existing_art():
         ("blank", "gems", False),
         ("strike", "skills", True),
     ]
+
+
+def test_new_same_name_bases_require_exact_art_even_when_catalogue_resolves():
+    index = {
+        "game": "poe2",
+        "items": [
+            {
+                "id": f"base--ornate-buckler-level-{level}",
+                "name": f"Ornate Buckler (Level {level})",
+                "baseName": "Ornate Buckler",
+                "iconUrl": "/image/Buckler03.webp",
+            }
+            for level in (54, 65)
+        ],
+        "gems": [],
+    }
+    targets = collect_targets(
+        index, {"currentSnapshotId": "current"}, {}, cold_missing=set()
+    )
+    assert [t["id"] for t in targets] == [r["id"] for r in index["items"]]
+
+
+def test_pack_retains_removed_ids_after_the_latest_diff_moves_on():
+    index = {"game": "poe2", "items": [], "gems": [], "socketables": []}
+    history = {
+        "currentSnapshotId": "poe2-0.25.0-1_0",
+        "snapshots": load_archive(DATA / "db_history", "poe2"),
+    }
+    assert collect_targets(index, history, {}) == []
+    previous = {
+        "byId": {"items": {"base--ascetic-garb": "Art/2DItems/BodyDexInt01.webp"}}
+    }
+    targets = collect_targets(index, history, previous, cold_missing=set())
+    assert [(r["id"], r["historical"], r["snapshot"]) for r in targets] == [
+        ("base--ascetic-garb", True, "poe2-0.24.0-0_5")
+    ]
+
+
+def test_removed_buckler_matches_its_archived_level_before_current_bases():
+    implicit = ("Grants Skill: Parry",)
+    original = Base("FourShieldDex11", 52, implicit, False)
+    high = Base("FourShieldDex3Endgame", 65, implicit, False)
+    current = Base("FourShieldDex11", 54, implicit, False)
+    record = {
+        "fields": {"requirements.level": 52},
+        "lines": {"implicits": list(implicit)},
+    }
+    assert _historical_bases({original, high}, {current, high}, record) == {original}
+    assert _historical_bases(set(), {original, high}, record) == {original}
 
 
 def test_unsafe_artwork_cannot_become_a_zip_member(tmp_path):

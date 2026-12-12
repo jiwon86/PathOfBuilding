@@ -99,6 +99,9 @@ LABELS: dict[str, str] = {
     "Enemy Skill Fire Pen:": "적 스킬의 화염 저항 관통:",
     "Enemy Skill Chaos Damage:": "적 스킬의 카오스 피해:",
     # Quest Rewards
+    "Vorana's Boon": "보라나의 은혜",
+    "Uhtred's Boon": "우트레드의 은혜",
+    "Medved's Boon": "메드베드의 은혜",
     "Act 1: Clearfell": "1장: 클리어펠",
     "Act 1: Freythorn": "1장: 프레이쏜",
     "Act 1: Ogham Manor": "1장: 오검 저택",
@@ -489,6 +492,18 @@ LABELS: dict[str, str] = {
     "Minion Rage:": "소환수의 격노:",
     "Combo:": "연계:",
     "Are you out of Life Flask uses?": "생명력 플라스크 사용 횟수를 모두 소진했나요?",
+    "Guard:": "가호:",
+    "Do you have a Life Flask active?": "생명력 플라스크 효과를 받고 있나요?",
+    "Do you have a Mana Flask active?": "마나 플라스크 효과를 받고 있나요?",
+    "# of Buried Blades in your Presence:": "자신의 접근 범위 내 매장된 칼날 수:",
+    "Is the hit an Opening Blow?": "이번 명중이 최초 일격인가요?",
+    "Are you in Stealth?": "은신 상태인가요?",
+    "Has Stealth broken Recently?": "최근 은신이 해제됐나요?",
+    "Are you Readied?": "준비 태세인가요?",
+    "Used a Skill from Ready Stance Recently?": "최근 준비 태세에서 스킬을 사용했나요?",
+    "# of Hazards triggered in past 8s:": "지난 8초 동안 발동한 위해 요소 수:",
+    "Additional Decay inflicted per second:": "초당 추가 부패 유발량:",
+    "Does the enemy always have Decay?": "적이 항상 부패 상태인가요?",
     "Do you have a Charm active?": "호신부가 활성화되어 있나요?",
     "Is a Companion in your Presence?": "자신의 접근 범위에 동료가 있나요?",
     "# of Minions in your Presence:": "자신의 접근 범위에 있는 소환수 수:",
@@ -877,6 +892,37 @@ CHOICES: dict[str, str] = {
 }
 
 TOOLTIPS: dict[str, str] = {
+    (
+        "Guard absorbs damage from Hits before your Energy Shield and Life.\n"
+        "Enter the amount of your current Guard buff."
+    ): "가호가 에너지 보호막과 생명력보다 먼저 명중 피해를 흡수합니다.\n현재 가호 버프 수치를 입력하세요.",
+    (
+        "This is automatically enabled if you have a Life flask active,\n"
+        "but you can use this option to force it if necessary."
+    ): "생명력 플라스크 효과를 받으면 자동으로 켜집니다.\n필요하면 이 옵션으로 직접 켤 수 있습니다.",
+    (
+        "This is automatically enabled if you have a Mana flask active,\n"
+        "but you can use this option to force it if necessary."
+    ): "마나 플라스크 효과를 받으면 자동으로 켜집니다.\n필요하면 이 옵션으로 직접 켤 수 있습니다.",
+    (
+        "Decay inflicted on the enemy per second by sources Path of Building does not calculate,\n"
+        "such as Herald of Chayula or allies.\n"
+        "This is added to the Decay inflicted by your skills when working out how long the enemy has Decay."
+    ): (
+        "차율라의 전령이나 동료 등 Path of Building이 계산하지 않는 원인이 적에게 초당 유발하는 부패의 양입니다.\n"
+        "적의 부패 지속시간을 계산할 때 자신의 스킬이 유발하는 부패에 더합니다."
+    ),
+    (
+        "Skills that remove Decay deal their extra damage all of the time, instead of only as long as\n"
+        "the Decay you inflict lasts.\n"
+        "Use this for burst damage against an enemy that is already fully Decayed."
+    ): (
+        "부패를 제거하는 스킬의 추가 피해가 부패 지속시간과 관계없이 항상 적용됩니다.\n"
+        "이미 부패가 최대치에 도달한 적에게 가하는 순간 피해를 계산할 때 사용하세요."
+    ),
+    "+5% to all Elemental Resistances": "모든 원소 저항 +5%",
+    "+10 to Spirit": "정신력 +10",
+    "5% increased maximum Life\n5% increased maximum Mana": "최대 생명력 5% 증가\n최대 마나 5% 증가",
     (
         "Sets the maximum life of the target corpse for Detonate Dead and similar skills.\n"
         "For reference, a level 70 monster has 6937 base life, and a level 80 monster has 12787."

@@ -1,41 +1,9 @@
 -- PoE2의 계산 환경과 물리 장비 슬롯을 세 번째 무기 세트까지 확장한다.
-return function(patch)
-	local setup = "Modules/CalcSetup.lua"
-	local perform = "Modules/CalcPerform.lua"
-	local activeSkill = "Modules/CalcActiveSkill.lua"
-	local parser = "Modules/ModParser.lua"
-	local calcBase = 'local calcs = require("Modules.CalcBase")'
-	local calcBaseWithWeaponSets = calcBase .. '\nlocal weaponSets = require("pob_ai.poe2_weapon_set3")'
-	for _, file in ipairs({ setup, perform, activeSkill }) do
-		patch(file, calcBase, calcBaseWithWeaponSets)
-	end
+local function patchSetCalculations(patch, setup)
+	local anchor = 'local calcs = require("Modules.CalcBase")'
+	patch(setup, anchor, anchor .. [=[
 
-	patch(parser, [=[
-	["(%d+) passive skill points become weapon set skill points"] = function(num) return { mod("PassivePointsToWeaponSetPoints", "BASE", num) } end,
-]=], [=[
-	["(%d+) passive skill points become weapon set skill points"] = function(num) return { mod("PassivePointsToWeaponSetPoints", "BASE", num) } end,
-	["martial weapons have (%d+)%% reduced attribute requirements"] = function(num) return { mod("GlobalWeaponAttributeRequirements", "INC", -num) } end,
-]=])
-	patch(parser, [=[
-	["triple attribute requirements of martial weapons"] = function() return { mod("GlobalWeaponAttributeRequirements", "MORE", 200) } end,
-]=], [=[
-	["triple attribute requirements of martial weapons"] = function() return { mod("GlobalWeaponAttributeRequirements", "MORE", 200) } end,
-	["gain an additional weapon set"] = { flag("AdditionalWeaponSet") },
-	["select 1 free weapon mastery for each weapon set"] = { flag("FreeWeaponMasteryPerSet") },
-]=])
-
-	patch(setup, [=[
-local defaultAttackSlots = {
-	{ "Weapon 1", "Weapon 2" },
-	{ "Weapon 1 Swap", "Weapon 2 Swap" },
-}
-]=], [=[
-local defaultAttackSlots = {
-	{ "Weapon 1", "Weapon 2" },
-	{ "Weapon 1 Swap", "Weapon 2 Swap" },
-	{ "Weapon 1 Set 3", "Weapon 2 Set 3" },
-}
-
+local weaponSets = require("pob_ai.poe2_weapon_set3")
 local function effectiveWeaponSetCount(spec, override)
 	-- 변경 미리보기에서는 실제 트리나 장비 선택을 바꾸지 않는다.
 	if not override.addNodes and not override.removeNodes then
@@ -74,15 +42,6 @@ local function isPhysicalSlotInSet(env, slotName)
 end
 ]=])
 	patch(setup, [=[
-local function replaceWeaponSetActiveSkills(targetEnv, sourceEnv, sourceSet)
-	local replacements = { }
-	for _, activeSkill in ipairs(sourceEnv.player.activeSkillList) do
-]=], [=[
-local function replaceWeaponSetActiveSkills(targetEnv, sourceSkills, sourceSet)
-	local replacements = { }
-	for _, activeSkill in ipairs(sourceSkills) do
-]=])
-	patch(setup, [=[
 	if hasExplode then
 		if modList:Flag(nil, "CanExplode") then
 			t_insert(env.explodeSources, node)
@@ -90,17 +49,6 @@ local function replaceWeaponSetActiveSkills(targetEnv, sourceSkills, sourceSet)
 	if hasExplode and (env.weaponSetCount == 2 or (node.allocMode or 0) == 0 or node.allocMode == env.weaponSet) then
 		if modList:Flag(nil, "CanExplode") then
 			t_insert(env.explodeSources, node)
-]=])
-	patch(setup, [=[
-local grantedSkillGroupStateFields = { "label", "enabled", "includeInFullDPS", "groupCount", "set1", "set2", "mainActiveSkill", "mainActiveSkillCalcs" }
-]=], [=[
-local grantedSkillGroupStateFields = { "label", "enabled", "includeInFullDPS", "groupCount", "set1", "set2", "set3", "mainActiveSkill", "mainActiveSkillCalcs" }
-]=])
-	patch(setup, [=[
-		or not (sourceSlot and sourceSlot.weaponSet) and (group.set1 == false or group.set2 == false)
-]=], [=[
-		or not (sourceSlot and sourceSlot.weaponSet) and (group.set1 == false or group.set2 == false
-			or group.set3 ~= nil and group.set3 ~= (group.set1 ~= false and group.set2 ~= false))
 ]=])
 	patch(setup, [=[
 	local mainSocketGroup = build.skillsTab.socketGroupList[env.mainSocketGroup]
@@ -150,6 +98,130 @@ local grantedSkillGroupStateFields = { "label", "enabled", "includeInFullDPS", "
 	end
 
 	local nodesModsList = calcs.buildModListForNodeList(env, env.allocNodes, true, true)
+]=])
+	patch(setup, [=[
+								or build.skillsTab:GetSocketGroupWeaponSet(socketGroup) == build.itemsTab.slots[grantedSkill.slotName].weaponSet) then
+]=], [=[
+								or build.skillsTab:GetSocketGroupWeaponSet(socketGroup, env.weaponSetCount) == build.itemsTab.slots[grantedSkill.slotName].weaponSet) then
+]=])
+	patch(setup, [=[
+						if socketGroup.source ~= "Thorns" and socketGroup.enabled ~= false then
+]=], [=[
+						if socketGroup.source ~= "Thorns" and socketGroup.enabled ~= false
+							and build.skillsTab:GetSocketGroupWeaponSet(socketGroup, env.weaponSetCount) then
+]=])
+	patch(setup, [=[
+				local resolvedWeaponSet = build.skillsTab:GetSocketGroupWeaponSet(resolvedGroup)
+]=], [=[
+				local resolvedWeaponSet = effectiveWeaponSet(build, resolvedGroup, env.weaponSetCount)
+]=])
+	patch(setup, [=[
+			group.usingSkillSet = build.skillsTab:GetSocketGroupWeaponSet(group)
+]=], [=[
+			group.usingSkillSet = build.skillsTab:GetSocketGroupWeaponSet(group, env.weaponSetCount)
+]=])
+	patch(setup, [=[
+													if otherSocketGroup.slot and otherSocketGroup.slot == crossLinkedSupportSlot then
+]=], [=[
+													if weaponSets.logicalSlot(otherSocketGroup.slot) == crossLinkedSupportSlot
+														and isPhysicalSlotInSet(env, otherSocketGroup.slot) then
+]=])
+	patch(setup, [=[
+												for _, supportGroup in pairs(supportLists[crossLinkedSupportSlot]) do
+													for _, supportEffect in ipairs(supportGroup) do
+														addBestSupport(supportEffect, appliedSupportList, env.mode)
+													end
+												end
+]=], [=[
+												for sourceGroup, supportGroup in pairs(supportLists[crossLinkedSupportSlot]) do
+													if isPhysicalSlotInSet(env, sourceGroup.slot) then
+														for _, supportEffect in ipairs(supportGroup) do
+															addBestSupport(supportEffect, appliedSupportList, env.mode)
+														end
+													end
+												end
+]=])
+	patch(setup, [=[
+				elseif not group.displaySkillList then
+					group.displaySkillList = { }
+				end
+			elseif env.mode == "CALCS" and group.usingSkillSet == env.weaponSet then
+				group.displaySkillListCalcs = socketGroupSkillList
+			end
+
+			-- Check for enabled energy blade to see if we need to regenerate everything.
+			if not modDB.conditions["AffectedByEnergyBlade"] and group.enabled then
+]=], [=[
+				elseif not group.usingSkillSet or not group.displaySkillList then
+					group.displaySkillList = { }
+				end
+			elseif env.mode == "CALCS" and (not group.usingSkillSet or group.usingSkillSet == env.weaponSet) then
+				group.displaySkillListCalcs = socketGroupSkillList
+			end
+
+			-- Check for enabled energy blade to see if we need to regenerate everything.
+			if not modDB.conditions["AffectedByEnergyBlade"] and group.enabled and group.usingSkillSet then
+]=])
+end
+
+return function(patch, nativeSets)
+	local setup = "Modules/CalcSetup.lua"
+	local perform = "Modules/CalcPerform.lua"
+	local activeSkill = "Modules/CalcActiveSkill.lua"
+	local parser = "Modules/ModParser.lua"
+	local calcBase = 'local calcs = require("Modules.CalcBase")'
+	local calcBaseWithWeaponSets = calcBase .. '\nlocal weaponSets = require("pob_ai.poe2_weapon_set3")'
+	patchSetCalculations(patch, setup)
+	if nativeSets then return end
+	for _, file in ipairs({ perform, activeSkill }) do
+		patch(file, calcBase, calcBaseWithWeaponSets)
+	end
+
+	patch(parser, [=[
+	["(%d+) passive skill points become weapon set skill points"] = function(num) return { mod("PassivePointsToWeaponSetPoints", "BASE", num) } end,
+]=], [=[
+	["(%d+) passive skill points become weapon set skill points"] = function(num) return { mod("PassivePointsToWeaponSetPoints", "BASE", num) } end,
+	["martial weapons have (%d+)%% reduced attribute requirements"] = function(num) return { mod("GlobalWeaponAttributeRequirements", "INC", -num) } end,
+]=])
+	patch(parser, [=[
+	["triple attribute requirements of martial weapons"] = function() return { mod("GlobalWeaponAttributeRequirements", "MORE", 200) } end,
+]=], [=[
+	["triple attribute requirements of martial weapons"] = function() return { mod("GlobalWeaponAttributeRequirements", "MORE", 200) } end,
+	["gain an additional weapon set"] = { flag("AdditionalWeaponSet") },
+	["select 1 free weapon mastery for each weapon set"] = { flag("FreeWeaponMasteryPerSet") },
+]=])
+
+	patch(setup, [=[
+local defaultAttackSlots = {
+	{ "Weapon 1", "Weapon 2" },
+	{ "Weapon 1 Swap", "Weapon 2 Swap" },
+}
+]=], [=[
+local defaultAttackSlots = {
+	{ "Weapon 1", "Weapon 2" },
+	{ "Weapon 1 Swap", "Weapon 2 Swap" },
+	{ "Weapon 1 Set 3", "Weapon 2 Set 3" },
+}
+]=])
+	patch(setup, [=[
+local function replaceWeaponSetActiveSkills(targetEnv, sourceEnv, sourceSet)
+	local replacements = { }
+	for _, activeSkill in ipairs(sourceEnv.player.activeSkillList) do
+]=], [=[
+local function replaceWeaponSetActiveSkills(targetEnv, sourceSkills, sourceSet)
+	local replacements = { }
+	for _, activeSkill in ipairs(sourceSkills) do
+]=])
+	patch(setup, [=[
+local grantedSkillGroupStateFields = { "label", "enabled", "includeInFullDPS", "groupCount", "set1", "set2", "mainActiveSkill", "mainActiveSkillCalcs" }
+]=], [=[
+local grantedSkillGroupStateFields = { "label", "enabled", "includeInFullDPS", "groupCount", "set1", "set2", "set3", "mainActiveSkill", "mainActiveSkillCalcs" }
+]=])
+	patch(setup, [=[
+		or not (sourceSlot and sourceSlot.weaponSet) and (group.set1 == false or group.set2 == false)
+]=], [=[
+		or not (sourceSlot and sourceSlot.weaponSet) and (group.set1 == false or group.set2 == false
+			or group.set3 ~= nil and group.set3 ~= (group.set1 ~= false and group.set2 ~= false))
 ]=])
 	patch(setup, [=[
 		for _, slot in pairs(build.itemsTab.orderedSlots) do
@@ -242,27 +314,6 @@ local grantedSkillGroupStateFields = { "label", "enabled", "includeInFullDPS", "
 				end
 ]=])
 	patch(setup, [=[
-								or build.skillsTab:GetSocketGroupWeaponSet(socketGroup) == build.itemsTab.slots[grantedSkill.slotName].weaponSet) then
-]=], [=[
-								or build.skillsTab:GetSocketGroupWeaponSet(socketGroup, env.weaponSetCount) == build.itemsTab.slots[grantedSkill.slotName].weaponSet) then
-]=])
-	patch(setup, [=[
-						if socketGroup.source ~= "Thorns" and socketGroup.enabled ~= false then
-]=], [=[
-						if socketGroup.source ~= "Thorns" and socketGroup.enabled ~= false
-							and build.skillsTab:GetSocketGroupWeaponSet(socketGroup, env.weaponSetCount) then
-]=])
-	patch(setup, [=[
-				local resolvedWeaponSet = build.skillsTab:GetSocketGroupWeaponSet(resolvedGroup)
-]=], [=[
-				local resolvedWeaponSet = effectiveWeaponSet(build, resolvedGroup, env.weaponSetCount)
-]=])
-	patch(setup, [=[
-			group.usingSkillSet = build.skillsTab:GetSocketGroupWeaponSet(group)
-]=], [=[
-			group.usingSkillSet = build.skillsTab:GetSocketGroupWeaponSet(group, env.weaponSetCount)
-]=])
-	patch(setup, [=[
 			-- if group is main skill or group is enabled
 			if index == env.mainSocketGroup or group.enabled then
 				local slotName = group.slot and group.slot:gsub(" Swap","")
@@ -300,48 +351,6 @@ local grantedSkillGroupStateFields = { "label", "enabled", "includeInFullDPS", "
 			socketGroupSkillListList[slotName or "noSlot"][group] = socketGroupSkillListList[slotName or "noSlot"][group] or {}
 			local socketGroupSkillList = socketGroupSkillListList[slotName or "noSlot"][group]
 			if group.usingSkillSet and (index == env.mainSocketGroup or group.enabled) then
-]=])
-	patch(setup, [=[
-													if otherSocketGroup.slot and otherSocketGroup.slot == crossLinkedSupportSlot then
-]=], [=[
-													if weaponSets.logicalSlot(otherSocketGroup.slot) == crossLinkedSupportSlot
-														and isPhysicalSlotInSet(env, otherSocketGroup.slot) then
-]=])
-	patch(setup, [=[
-												for _, supportGroup in pairs(supportLists[crossLinkedSupportSlot]) do
-													for _, supportEffect in ipairs(supportGroup) do
-														addBestSupport(supportEffect, appliedSupportList, env.mode)
-													end
-												end
-]=], [=[
-												for sourceGroup, supportGroup in pairs(supportLists[crossLinkedSupportSlot]) do
-													if isPhysicalSlotInSet(env, sourceGroup.slot) then
-														for _, supportEffect in ipairs(supportGroup) do
-															addBestSupport(supportEffect, appliedSupportList, env.mode)
-														end
-													end
-												end
-]=])
-	patch(setup, [=[
-				elseif not group.displaySkillList then
-					group.displaySkillList = { }
-				end
-			elseif env.mode == "CALCS" and group.usingSkillSet == env.weaponSet then
-				group.displaySkillListCalcs = socketGroupSkillList
-			end
-
-			-- Check for enabled energy blade to see if we need to regenerate everything.
-			if not modDB.conditions["AffectedByEnergyBlade"] and group.enabled then
-]=], [=[
-				elseif not group.usingSkillSet or not group.displaySkillList then
-					group.displaySkillList = { }
-				end
-			elseif env.mode == "CALCS" and (not group.usingSkillSet or group.usingSkillSet == env.weaponSet) then
-				group.displaySkillListCalcs = socketGroupSkillList
-			end
-
-			-- Check for enabled energy blade to see if we need to regenerate everything.
-			if not modDB.conditions["AffectedByEnergyBlade"] and group.enabled and group.usingSkillSet then
 ]=])
 	patch(setup, [=[
 		-- Rebuild auxiliary groups assigned exclusively to the other weapon set in

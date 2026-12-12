@@ -82,17 +82,17 @@ def test_expert_planning_adds_a_use_only_to_non_instant_cooldown_skills(
 def test_stonefist_ignores_only_the_gloves_requirements(poe2_engine: Engine) -> None:
     poe2_engine.set_class("Monk", "Martial Artist")
     poe2_engine.set_level(90)
-    poe2_engine.equip("Gloves", raw="Rarity: NORMAL\nGrand Mitts")  # 힘 80
+    poe2_engine.equip("Gloves", raw="Rarity: NORMAL\nKnightly Mitts")  # 힘 80
     poe2_engine.equip("Boots", raw="Rarity: NORMAL\nReefsteel Greaves")  # 힘 60
     before = poe2_engine.evaluate(["ReqStr"])
     assert before["stats"]["ReqStr"] == 80
-    assert any("Grand Mitts" in warning for warning in before["warnings"])
+    assert any("Knightly Mitts" in warning for warning in before["warnings"])
 
     poe2_engine.allocate(STONEFIST)
     after = poe2_engine.evaluate(["ReqStr"])
     # 장갑의 요구치만 빠지고 장화의 요구치와 경고는 남는다.
     assert after["stats"]["ReqStr"] == 60
-    assert not any("Grand Mitts" in warning for warning in after["warnings"])
+    assert not any("Knightly Mitts" in warning for warning in after["warnings"])
     assert any("Reefsteel Greaves" in warning for warning in after["warnings"])
 
 

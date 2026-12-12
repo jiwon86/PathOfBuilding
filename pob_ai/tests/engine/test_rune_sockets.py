@@ -130,7 +130,12 @@ def test_bases_say_how_many_rune_sockets_artificers_orbs_give(
             assert counts[kind] == {count}, kind
     for base in socketed.values():
         editor = warrior.runes(base=base["name"])["sockets"]
-        assert editor == base["runeSockets"] + 2, base["name"]
+        if base["type"] == "Trap":
+            # PoB2 0.25 lists traps as two-handed bases without an augment socket limit.
+            assert counts["Trap"] == {None}
+            assert editor == 0, base["name"]
+        else:
+            assert editor == base["runeSockets"] + 2, base["name"]
 
     # Path of Exile 1 has no rune sockets.
     assert not any("runeSockets" in base for base in engine.item_bases(BODY))

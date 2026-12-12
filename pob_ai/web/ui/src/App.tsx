@@ -2035,7 +2035,10 @@ const MainApp: React.FC = () => {
     state?.validation.findings.filter((f) => f.weight === "error").length ?? 0;
   const cautionCount =
     state?.validation.findings.filter((f) => f.weight === "caution").length ?? 0;
-  const configOverrideCount = Object.keys(state?.config.changed ?? {}).length;
+  // PoE 2 퀘스트 보상은 패시브 트리 중앙 링에서 관리하므로 전투 설정 탭 변경 배지에서 제외한다.
+  const configOverrideCount = Object.keys(state?.config.changed ?? {}).filter(
+    (k) => !(state?.game === "poe2" && k.startsWith("quest")),
+  ).length;
   const recRunning = recJob?.status === "running" || recJob?.status === "queued";
   const recReady = recJob?.status === "finished" && Boolean(recJob.result);
 
@@ -3252,6 +3255,7 @@ const MainApp: React.FC = () => {
                     onRedo={isSharedSession ? undefined : () => void handleRedo()}
                     onSelectPreset={handleSelectPreset}
                     onOpenPresetManager={openPresetManager}
+                    onUpdateConfig={handleUpdateConfig}
                     pickNodeMode={guideDrawerOpen && pickNodeMode}
                     onPickNode={(node) => {
                       setPickedNode({
@@ -3385,6 +3389,7 @@ const MainApp: React.FC = () => {
                       onUpdateConfig={handleUpdateConfig}
                       onSelectPreset={handleSelectPreset}
                       onOpenPresetManager={openPresetManager}
+                      onOpenPassiveTree={() => selectWorkspaceTab("tree")}
                     />
                   )}
 
