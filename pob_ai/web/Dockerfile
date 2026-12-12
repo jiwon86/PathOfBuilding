@@ -92,6 +92,8 @@ RUN test -s "$POB_I18N_BUNDLE_DIR/manifest.json" \
     && test -s "$POB_DB_BUNDLE_DIR/poe2/details.sqlite" \
     && test -s "$POB_DB_BUNDLE_DIR/poe1/history.json.gz" \
     && test -s "$POB_DB_BUNDLE_DIR/poe2/history.json.gz" \
+    && test -s "$POB_DB_BUNDLE_DIR/poe1/affixes.json.gz" \
+    && test -s "$POB_DB_BUNDLE_DIR/poe2/affixes.json.gz" \
     && chmod -R a+rX "$POB_DB_BUNDLE_DIR" \
     && groupadd --gid 10001 pob \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /var/lib/pob --shell /usr/sbin/nologin pob \

@@ -358,6 +358,77 @@ export interface BuildMeasurabilitySummary {
   unmodelledLines?: string[];
 }
 
+export interface PatchImpactChange {
+  field?: string;
+  direction?: "buff" | "nerf" | "adjusted" | "added" | "removed" | string;
+  kind?: string;
+  before?: unknown;
+  after?: unknown;
+  numericDelta?: number | null;
+  numericPct?: number | null;
+  ko?: {
+    field?: string;
+    before?: string;
+    after?: string;
+    delta?: string;
+  };
+}
+
+export interface PatchImpactEntry {
+  category: "items" | "gems" | "passives";
+  id: string;
+  name: string;
+  nameKo?: string | null;
+  iconUrl?: string | null;
+  direction: "buff" | "nerf" | "adjusted" | "added" | "removed" | string;
+  source: "client_1_0" | "snapshot_diff" | string;
+  slot?: string;
+  rarity?: string;
+  groupIndex?: number;
+  enabled?: boolean;
+  support?: boolean;
+  nodeId?: number | string;
+  kind?: string;
+  ascendancy?: string | null;
+  changes: PatchImpactChange[];
+}
+
+export interface PatchImpactReport {
+  game: GameId;
+  available: boolean;
+  reason?: string;
+  snapshots: Array<{
+    snapshotId: string;
+    label: string;
+    pobVersion?: string;
+    treeVersion?: string;
+  }>;
+  transition: {
+    fromSnapshotId?: string;
+    toSnapshotId?: string;
+    fromLabel?: string;
+    toLabel?: string;
+  } | null;
+  clientGemTransition: {
+    fromLabel?: string;
+    toLabel?: string;
+  } | null;
+  counts: {
+    buff: number;
+    nerf: number;
+    adjusted: number;
+    added: number;
+    removed: number;
+    total: number;
+  };
+  affected: {
+    items: PatchImpactEntry[];
+    gems: PatchImpactEntry[];
+    passives: PatchImpactEntry[];
+  };
+  measurability: BuildMeasurabilitySummary;
+}
+
 export interface BuildState {
   sessionId: string;
   game: GameId;

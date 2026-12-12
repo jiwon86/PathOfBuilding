@@ -1,12 +1,12 @@
 // 상세 계산 · 실측 병목 진단(Calcs & Diagnose) 탭 + 개편된 CombatConfigTab 재노출
 
-import React, { useMemo, useState } from "react";
-import { Activity, CheckCircle2, Lock, ShieldAlert } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { Activity, CheckCircle2, ExternalLink, History, Lock, ShieldAlert } from "lucide-react";
 import { api } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { formatFindingBadge, translateFindingMessage } from "../validationI18n";
-import type { BuildState } from "../types";
+import type { BuildState, PatchImpactChange, PatchImpactEntry, PatchImpactReport } from "../types";
 
 export { CombatConfigTab as ConfigTab } from "./CombatConfigTab";
 export type { ConfigUpdateRequest } from "./CombatConfigTab";
@@ -71,6 +71,72 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
   const [diag, setDiag] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  // 워커 점유 없이 현재 빌드의 패치 변경 영향(장비·젬·패시브 + 미반영 줄)을 자동 조회한다.
+  const [impact, setImpact] = useState<PatchImpactReport | null>(null);
+  const [impactLoading, setImpactLoading] = useState(false);
+  const [impactErr, setImpactErr] = useState<string | null>(null);
+  const [impactFrom, setImpactFrom] = useState<string>("");
+  const [impactTo, setImpactTo] = useState<string>("");
+  const impactRev = state.history?.revision ?? 0;
+
+  useEffect(() => {
+    setImpactFrom("");
+    setImpactTo("");
+  }, [state.sessionId]);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    setImpactLoading(true);
+    setImpactErr(null);
+    const opts: { from?: string; to?: string; signal: AbortSignal } = { signal: ac.signal };
+    if (impactFrom && impactTo && impactFrom !== impactTo) {
+      opts.from = impactFrom;
+      opts.to = impactTo;
+    }
+    void api
+      .patchImpact(state.sessionId, opts)
+      .then((res) => {
+        if (!ac.signal.aborted) {
+          setImpact(res);
+          setImpactLoading(false);
+        }
+      })
+      .catch((e: unknown) => {
+        if (ac.signal.aborted) return;
+        setImpactErr(e instanceof Error ? e.message : String(e));
+        setImpactLoading(false);
+      });
+    return () => ac.abort();
+  }, [state.sessionId, impactRev, impactFrom, impactTo]);
+
+  const formatImpactDirection = (dir: string) => {
+    if (dir === "buff") return t("상향", "Buff");
+    if (dir === "nerf") return t("하향", "Nerf");
+    if (dir === "added") return t("신규", "Added");
+    if (dir === "removed") return t("제거", "Removed");
+    return t("조정", "Adjusted");
+  };
+
+  const formatImpactChangeLine = (ch: PatchImpactChange) => {
+    if (isKo && ch.ko) {
+      const label = ch.ko.field ? `${ch.ko.field}: ` : "";
+      const body =
+        ch.ko.before && ch.ko.after
+          ? `${ch.ko.before} → ${ch.ko.after}`
+          : ch.ko.after || ch.ko.before || "";
+      const delta = ch.ko.delta ? ` (${ch.ko.delta})` : "";
+      return `${label}${body}${delta}`.trim();
+    }
+    const label = ch.field ? `${ch.field}: ` : "";
+    const before = ch.before !== undefined && ch.before !== null ? String(ch.before) : "";
+    const after = ch.after !== undefined && ch.after !== null ? String(ch.after) : "";
+    if (before && after) return `${label}${before} → ${after}`;
+    return `${label}${after || before}`.trim();
+  };
+
+  const dbDetailHref = (entry: PatchImpactEntry) =>
+    `/db/${state.game}/${entry.category}/${encodeURIComponent(entry.id)}`;
 
   const runDiagnose = async () => {
     setLoading(true);
@@ -274,6 +340,217 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
                 </span>
               </div>
             ))}
+          </div>
+        )}
+      </div>
+
+      {/* 내 빌드 패치 영향 리포트 (워커 점유 0 · 스냅샷 + 1.0 클라이언트 실측 대조 + 미반영 줄) */}
+      <div className="stat-card patch-impact-card">
+        <div className="calcs-card-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <History size={14} style={{ color: "var(--gold)" }} />
+            <h4 style={{ margin: 0 }}>
+              {t("내 빌드 패치 영향 리포트 (Patch Impact)", "Build Patch Impact Report")}
+            </h4>
+          </div>
+          {impact && impact.snapshots.length >= 2 && (
+            <div className="patch-impact-range">
+              <select
+                className="input-field patch-impact-select"
+                aria-label={t("이전 기준 버전", "From snapshot")}
+                value={impactFrom || impact.transition?.fromSnapshotId || ""}
+                onChange={(e) => {
+                  const nextFrom = e.target.value;
+                  setImpactFrom(nextFrom);
+                  if (!impactTo && impact.transition?.toSnapshotId) {
+                    setImpactTo(impact.transition.toSnapshotId);
+                  }
+                }}
+              >
+                {impact.snapshots.map((sn) => (
+                  <option key={sn.snapshotId} value={sn.snapshotId}>
+                    {sn.label}
+                  </option>
+                ))}
+              </select>
+              <span className="patch-impact-arrow">→</span>
+              <select
+                className="input-field patch-impact-select"
+                aria-label={t("비교 대상 버전", "To snapshot")}
+                value={impactTo || impact.transition?.toSnapshotId || ""}
+                onChange={(e) => {
+                  const nextTo = e.target.value;
+                  setImpactTo(nextTo);
+                  if (!impactFrom && impact.transition?.fromSnapshotId) {
+                    setImpactFrom(impact.transition.fromSnapshotId);
+                  }
+                }}
+              >
+                {impact.snapshots.map((sn) => (
+                  <option key={sn.snapshotId} value={sn.snapshotId}>
+                    {sn.label}
+                  </option>
+                ))}
+              </select>
+              {(impactFrom || impactTo) && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setImpactFrom("");
+                    setImpactTo("");
+                  }}
+                >
+                  {t("최신", "Latest")}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {impactErr && <div className="error-box">{impactErr}</div>}
+        {impactLoading && !impact && (
+          <div style={{ color: "var(--text-muted)", fontSize: 12.5 }}>
+            {t("패치 변경 이력을 대조하는 중...", "Checking patch history for this build...")}
+          </div>
+        )}
+        {impact && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="patch-impact-summary">
+              {impact.transition?.fromLabel && impact.transition?.toLabel && (
+                <span className="patch-impact-period">
+                  {impact.transition.fromLabel} → {impact.transition.toLabel}
+                </span>
+              )}
+              {impact.clientGemTransition && (
+                <span className="patch-impact-source-badge">
+                  {t("1.0 클라이언트 젬 실측 포함", "Includes 1.0 Client Gem Diff")}
+                </span>
+              )}
+              <span className="pill error">
+                {t(`하향 ${impact.counts.nerf}`, `Nerf ${impact.counts.nerf}`)}
+              </span>
+              <span className="pill caution">
+                {t(`조정 ${impact.counts.adjusted}`, `Adjusted ${impact.counts.adjusted}`)}
+              </span>
+              <span className="pill ok">
+                {t(`상향 ${impact.counts.buff}`, `Buff ${impact.counts.buff}`)}
+              </span>
+              {impact.measurability.unmodelledLineCount > 0 && (
+                <span className="meas-chip is-unmodelled">
+                  {t(
+                    `PoB 미반영 ${impact.measurability.unmodelledLineCount}줄`,
+                    `${impact.measurability.unmodelledLineCount} unmodelled`,
+                  )}
+                </span>
+              )}
+            </div>
+
+            {!impact.available ? (
+              <div style={{ color: "var(--text-muted)", fontSize: 12.5 }}>
+                {t(
+                  "이 게임의 패치 비교 스냅샷이 아직 준비되지 않았습니다.",
+                  "No patch comparison snapshot is available for this game yet.",
+                )}
+              </div>
+            ) : impact.counts.total === 0 ? (
+              <div style={{ color: "var(--good)", fontSize: 12.5 }}>
+                {t(
+                  "현재 빌드의 장착 장비·소켓 젬·할당 패시브 중 이 구간에서 변경된 항목이 없습니다.",
+                  "None of your equipped items, socketed gems, or allocated passives changed in this patch range.",
+                )}
+              </div>
+            ) : (
+              <div className="patch-impact-groups">
+                {(
+                  [
+                    ["gems", t("스킬 · 보조 젬", "Skill & Support Gems"), impact.affected.gems],
+                    ["items", t("장착 장비", "Equipped Items"), impact.affected.items],
+                    ["passives", t("할당 패시브", "Allocated Passives"), impact.affected.passives],
+                  ] as const
+                )
+                  .filter(([, , list]) => list.length > 0)
+                  .map(([key, title, list]) => (
+                    <div key={key} className="patch-impact-section">
+                      <div className="patch-impact-sec-title">
+                        {title} ({list.length})
+                      </div>
+                      <div className="patch-impact-list">
+                        {list.map((entry, idx) => (
+                          <div key={`${entry.source}:${entry.id}:${idx}`} className="patch-impact-row">
+                            <div className="patch-impact-row-head">
+                              <span
+                                className={`pill ${
+                                  entry.direction === "nerf" || entry.direction === "removed"
+                                    ? "error"
+                                    : entry.direction === "buff" || entry.direction === "added"
+                                      ? "ok"
+                                      : "caution"
+                                }`}
+                              >
+                                {formatImpactDirection(entry.direction)}
+                              </span>
+                              <strong className="patch-impact-name">
+                                {isKo && entry.nameKo ? entry.nameKo : entry.name}
+                              </strong>
+                              {isKo && entry.nameKo && entry.nameKo !== entry.name && (
+                                <span className="patch-impact-en">{entry.name}</span>
+                              )}
+                              {entry.slot && (
+                                <span className="patch-impact-meta">{entry.slot}</span>
+                              )}
+                              {entry.source === "client_1_0" && (
+                                <span className="patch-impact-meta is-client">1.0 실측</span>
+                              )}
+                              <a
+                                href={dbDetailHref(entry)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="patch-impact-link"
+                                title={t("DB 상세 페이지에서 전체 변경 이력 보기", "Open full change history in DB")}
+                              >
+                                <span>DB</span>
+                                <ExternalLink size={11} />
+                              </a>
+                            </div>
+                            {entry.changes.length > 0 && (
+                              <ul className="patch-impact-changes">
+                                {entry.changes.slice(0, 4).map((ch, ci) => (
+                                  <li key={ci}>{formatImpactChangeLine(ch)}</li>
+                                ))}
+                                {entry.changes.length > 4 && (
+                                  <li className="is-more">
+                                    {t(
+                                      `외 ${entry.changes.length - 4}건 더 보기 (DB 링크 참조)`,
+                                      `+${entry.changes.length - 4} more changes (see DB)`,
+                                    )}
+                                  </li>
+                                )}
+                              </ul>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {impact.measurability.unmodelledLineCount > 0 && (
+              <div className="patch-impact-unmodelled">
+                <div className="patch-impact-sec-title" style={{ color: "#f6c478" }}>
+                  {t(
+                    `PoB 계산 미반영 옵션 (${impact.measurability.unmodelledLineCount}줄)`,
+                    `Unmodelled Option Lines (${impact.measurability.unmodelledLineCount})`,
+                  )}
+                </div>
+                <ul className="patch-impact-changes">
+                  {(impact.measurability.unmodelledLines ?? []).map((line, idx) => (
+                    <li key={idx}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
         )}
       </div>

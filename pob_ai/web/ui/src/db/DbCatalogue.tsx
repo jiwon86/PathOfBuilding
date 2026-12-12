@@ -16,7 +16,7 @@ import { dbPath } from "./route";
 import type { DbCategory, DbIndex } from "./types";
 
 const PAGE=48;
-export const sectionTitles={items:["장비","Items"],gems:["스킬 젬","Skill gems"],passives:["패시브","Passives"],socketables:["룬·주얼","Socketables"],history:["패치 이력","Patch history"]} as const;
+export const sectionTitles={items:["장비","Items"],gems:["스킬 젬","Skill gems"],passives:["패시브","Passives"],socketables:["룬·주얼","Socketables"],affixes:["어픽스","Affixes"],history:["패치 이력","Patch history"]} as const;
 const icons={items:Shield,gems:Gem,passives:Network,socketables:Layers};
 const viewParams=(params:URLSearchParams)=>{
   const copy=new URLSearchParams(params);

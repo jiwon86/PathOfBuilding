@@ -1,7 +1,7 @@
 import type { GameId } from "../types";
 import type { DbSection } from "./types";
 
-export const dbCategories: readonly DbSection[] = ["items", "gems", "passives", "socketables", "history"];
+export const dbCategories: readonly DbSection[] = ["items", "gems", "passives", "socketables", "affixes", "history"];
 export function isDbPath(path: string) {
   return path === "/db" || path.startsWith("/db/");
 }
@@ -27,7 +27,7 @@ export function parseDbRoute(address: string, defaultGame: GameId): DbRoute {
   const validGame = game === "poe1" || game === "poe2";
   const validCategory = dbCategories.includes(category as DbSection);
   let id: string | undefined;
-  let invalid = !validGame || !validCategory || parts.length > 3 || (category === "history" && Boolean(key));
+  let invalid = !validGame || !validCategory || parts.length > 3 || ((category === "history" || category === "affixes") && Boolean(key));
   try { id = key ? decodeURIComponent(key) : undefined; } catch { invalid = true; }
   return { game: validGame ? game : defaultGame, category: validCategory ? category as DbSection : "items",
     id, params: url.searchParams, invalid };

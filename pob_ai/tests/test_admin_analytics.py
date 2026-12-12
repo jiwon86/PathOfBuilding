@@ -362,7 +362,7 @@ def test_db_views_and_fetches_aggregation_top_items_and_beacon_miss(
     store = AnalyticsStore(tmp_path)
     now = MIDNIGHT + 3600
 
-    # 빈 상태: firstObservedAt None, 모든 지표 0, 고정 섹션 5개·자원 6개
+    # 빈 상태: firstObservedAt None, 모든 지표 0, 고정 섹션 6개·자원 7개
     empty_db = store.overview(now)["dbUsage"]
     assert empty_db["firstObservedAt"] is None
     assert [s["section"] for s in empty_db["sections"]] == [
@@ -370,6 +370,7 @@ def test_db_views_and_fetches_aggregation_top_items_and_beacon_miss(
         "gems",
         "passives",
         "socketables",
+        "affixes",
         "history",
     ]
     assert [f["resource"] for f in empty_db["fetches"]] == [
@@ -377,6 +378,7 @@ def test_db_views_and_fetches_aggregation_top_items_and_beacon_miss(
         "items",
         "gems",
         "socketables",
+        "affixes",
         "history",
         "diff",
     ]

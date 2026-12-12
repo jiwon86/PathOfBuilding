@@ -92,6 +92,7 @@ from .localization_mt import (
     TranslationInputError,
     translate_texts,
 )
+from .patch_impact import build_patch_impact
 from .pobbin import WebInputError, WebInputTooLarge, decode_pob_input, fetch_pobbin_code
 from .sessions import (
     DEFAULT_SESSION_IDLE_TTL,
@@ -904,7 +905,14 @@ def create_app(
         ):
             return _error_response("DB 조회 요청 형식이 올바르지 않습니다")
         section, event = body["section"], body["event"]
-        if section not in ("items", "gems", "passives", "socketables", "history"):
+        if section not in (
+            "items",
+            "gems",
+            "passives",
+            "socketables",
+            "affixes",
+            "history",
+        ):
             return _error_response("유효하지 않은 DB 조회 분류입니다")
         if event not in ("list", "detail"):
             return _error_response("유효하지 않은 DB 조회 유형입니다")
@@ -936,6 +944,22 @@ def create_app(
         try:
             game = _parse_game(request.path_params["game"], allow_auto=False)
             blob = await asyncio.to_thread(static_db.get_history_blob, game)  # type: ignore[arg-type]
+            return _encoded_json_response(
+                request,
+                raw=blob.raw,
+                gzipped=blob.gzipped,
+                etag=blob.etag,
+                cache_control="public, max-age=300, stale-while-revalidate=86400",
+            )
+        except WebInputError as exc:
+            return _error_response(str(exc), 400)
+        except DbUnavailableError as exc:
+            return _error_response(str(exc), 503)
+
+    async def get_db_affixes_ep(request: Request) -> Response:
+        try:
+            game = _parse_game(request.path_params["game"], allow_auto=False)
+            blob = await asyncio.to_thread(static_db.get_affixes_blob, game)  # type: ignore[arg-type]
             return _encoded_json_response(
                 request,
                 raw=blob.raw,
@@ -2140,6 +2164,31 @@ def create_app(
         except (EngineCommandError, EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
+    async def patch_impact_ep(request: Request) -> JSONResponse:
+        """현재 빌드에 영향을 주는 패치 변경점(장비·젬·패시브)과 미반영 줄을 워커 점유 없이 집계한다."""
+        try:
+            session = await asyncio.to_thread(
+                sessions.get, request.path_params["sid"], touch=False
+            )
+            blob = await asyncio.to_thread(sessions.get_session_state_blob, session)
+            state = json.loads(blob.raw)
+            from_id = request.query_params.get("from") or None
+            to_id = request.query_params.get("to") or None
+            payload = await asyncio.to_thread(
+                build_patch_impact,
+                state,
+                static_db,
+                from_snapshot=from_id,
+                to_snapshot=to_id,
+            )
+            return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except (InvalidDbIdError, EngineError, ValueError) as exc:
+            return _error_response(str(exc), 400)
+        except DbUnavailableError as exc:
+            return _error_response(str(exc), 503)
+
     async def sin_ask_ep(request: Request) -> JSONResponse:
         received = bytearray()
         try:
@@ -2475,10 +2524,12 @@ def create_app(
             methods=["GET"],
         ),
         Route("/api/sessions/{sid}/diagnose", diagnose_ep, methods=["GET"]),
+        Route("/api/sessions/{sid}/patch-impact", patch_impact_ep, methods=["GET"]),
         Route("/api/sessions/{sid}/sin/ask", sin_ask_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/recommend", start_recommend_ep, methods=["POST"]),
         Route("/api/games/{game}/catalogue", get_catalogue_ep, methods=["GET"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
+        Route("/api/db/{game}/affixes", get_db_affixes_ep, methods=["GET"]),
         Route("/api/db/{game}/history", get_db_history_ep, methods=["GET"]),
         Route("/api/db/{game}/diff", get_db_diff_ep, methods=["GET"]),
         Route("/api/db/{game}/views", record_db_view_ep, methods=["POST"]),

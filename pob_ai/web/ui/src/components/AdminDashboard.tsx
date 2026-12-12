@@ -54,6 +54,7 @@ const DB_SECTION_LABELS: Record<string, string> = {
   gems: "스킬 젬",
   passives: "패시브",
   socketables: "룬·주얼",
+  affixes: "어픽스",
   history: "패치 이력",
 };
 
@@ -62,6 +63,7 @@ const DB_FETCH_LABELS: Record<string, string> = {
   items: "장비 상세 (/items)",
   gems: "젬 상세 (/gems)",
   socketables: "룬·주얼 상세 (/socketables)",
+  affixes: "어픽스 (/affixes)",
   history: "패치 이력 (/history)",
   diff: "버전 비교 (/diff)",
 };

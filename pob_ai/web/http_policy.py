@@ -45,7 +45,7 @@ _HASHED_ASSET = re.compile(r"/assets/[^/]+-[A-Za-z0-9_-]{8,}\.[\w.]+$")
 _MOBILE_AGENT = re.compile(r"mobile|android|iphone|ipad|ipod|iemobile", re.I)
 _DB_FETCH_PATH = (
     r"/api/db/(?P<game>poe1|poe2)/"
-    r"(?:(?P<collection>index|history|diff)"
+    r"(?:(?P<collection>index|affixes|history|diff)"
     r"|(?P<detail>items|gems|socketables)/[a-z0-9][a-z0-9._-]{0,120})"
 )
 _DB_FETCH = re.compile(_DB_FETCH_PATH)

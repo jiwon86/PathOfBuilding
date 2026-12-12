@@ -16,9 +16,17 @@ from pob_ai.games import GameId
 
 
 DB_GAMES = ("poe1", "poe2")
-DB_SECTIONS = ("items", "gems", "passives", "socketables", "history")
+DB_SECTIONS = ("items", "gems", "passives", "socketables", "affixes", "history")
 DB_EVENTS = ("list", "detail")
-DB_FETCH_RESOURCES = ("index", "items", "gems", "socketables", "history", "diff")
+DB_FETCH_RESOURCES = (
+    "index",
+    "items",
+    "gems",
+    "socketables",
+    "affixes",
+    "history",
+    "diff",
+)
 DB_FETCH_STATUSES = (200, 304)
 _MAX_ITEM_ID_LEN = 160
 

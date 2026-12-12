@@ -73,6 +73,9 @@ _WEAPON_TYPES: frozenset[str] = frozenset(
         "Dagger",
         "Fishing Rod",
         "Flail",
+        "One Hand Axe",
+        "One Hand Mace",
+        "One Hand Sword",
         "One Handed Axe",
         "One Handed Mace",
         "One Handed Sword",
@@ -83,10 +86,14 @@ _WEAPON_TYPES: frozenset[str] = frozenset(
         "Talisman",
         "Thrusting One Handed Sword",
         "Trap Tool",
+        "Two Hand Axe",
+        "Two Hand Mace",
+        "Two Hand Sword",
         "Two Handed Axe",
         "Two Handed Mace",
         "Two Handed Sword",
         "Wand",
+        "Warstaff",
     }
 )
 _OFFHAND_TYPES: frozenset[str] = frozenset({"Shield", "Quiver", "Focus", "Buckler"})
@@ -629,6 +636,223 @@ class GameSections:
     index: dict[str, list[dict[str, Any]]]
     details: dict[str, dict[str, dict[str, Any]]]
     tree_layout: dict[str, Any]
+    affixes: dict[str, Any] | None = None
+
+
+_AFFIX_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
+_AFFIX_POOL_ORDER: dict[str, int] = {
+    "item": 0,
+    "desecrated": 1,
+    "jewel": 2,
+    "flask": 3,
+    "charm": 4,
+}
+_AFFIX_INTERNAL_TAGS: frozenset[str] = frozenset(
+    {"unveiled_mod", "amanamu_mod", "ulaman_mod", "kurgal_mod"}
+)
+
+
+def _affix_stat_magnitude(stats: Sequence[str]) -> float:
+    """동일 요구 레벨 티어 정렬용 대표 수치(가장 큰 양수값)."""
+    best = 0.0
+    for line in stats:
+        for match in _AFFIX_NUM_RE.findall(line):
+            try:
+                val = float(match)
+            except ValueError:
+                continue
+            if val > best:
+                best = val
+    return best
+
+
+def _build_affixes_section(
+    game: GameId,
+    exported: Mapping[str, Any],
+    *,
+    pob_version: str | None,
+) -> dict[str, Any]:
+    """Lua db.export_affixes 결과를 가족(pool, type, group) 단위로 정규화해 affixes.json.gz 페이로드를 만든다."""
+    raw_affixes = exported.get("affixes")
+    raw_types = exported.get("itemTypes")
+    if not isinstance(raw_affixes, list):
+        raise ValueError("db.export_affixes 결과에 affixes 목록이 없습니다")
+
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    used_types: set[str] = set()
+    used_pools: set[str] = set()
+    tag_counts: Counter[str] = Counter()
+
+    for entry in raw_affixes:
+        if not isinstance(entry, Mapping):
+            continue
+        mod_id = str(entry.get("id") or "").strip()
+        pool = str(entry.get("pool") or "item").strip()
+        affix_type = str(entry.get("type") or "").strip()
+        group = str(entry.get("group") or mod_id).strip()
+        stats = [str(s).strip() for s in (entry.get("stats") or []) if str(s).strip()]
+        raw_weights = entry.get("weights")
+        if (
+            not mod_id
+            or affix_type not in ("Prefix", "Suffix")
+            or not stats
+            or not isinstance(raw_weights, Mapping)
+        ):
+            continue
+        weights = {
+            str(k): int(v) if float(v).is_integer() else round(float(v), 2)
+            for k, v in sorted(raw_weights.items())
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+        }
+        if not weights:
+            continue
+        used_types.update(weights.keys())
+        used_pools.add(pool)
+        tags = [
+            str(t).strip()
+            for t in (entry.get("tags") or [])
+            if str(t).strip() and str(t).strip() not in _AFFIX_INTERNAL_TAGS
+        ]
+        defences_raw = entry.get("defences")
+        defences = (
+            [str(d) for d in defences_raw if isinstance(d, str) and d]
+            if isinstance(defences_raw, list) and defences_raw
+            else None
+        )
+        level_val = entry.get("level")
+        level = (
+            int(level_val)
+            if isinstance(level_val, (int, float)) and not isinstance(level_val, bool)
+            else 1
+        )
+        grouped.setdefault((pool, affix_type, group), []).append(
+            {
+                "id": mod_id,
+                "affix": str(entry.get("affix") or "").strip(),
+                "level": level,
+                "stats": stats,
+                "tags": tags,
+                "weights": weights,
+                **({"defences": defences} if defences else {}),
+            }
+        )
+
+    used_family_ids: set[str] = set()
+    families: list[dict[str, Any]] = []
+    total_tiers = 0
+
+    for (pool, affix_type, group), tiers in sorted(
+        grouped.items(),
+        key=lambda kv: (
+            _AFFIX_POOL_ORDER.get(kv[0][0], 99),
+            0 if kv[0][1] == "Prefix" else 1,
+            kv[0][2].lower(),
+        ),
+    ):
+        # 가장 높은 요구 레벨 · 대표 수치를 T1(상단)으로 정렬한다.
+        tiers.sort(
+            key=lambda row: (
+                -row["level"],
+                -_affix_stat_magnitude(row["stats"]),
+                row["id"],
+            )
+        )
+        family_tags: list[str] = []
+        seen_tag: set[str] = set()
+        for row in tiers:
+            for tag in row["tags"]:
+                if tag not in seen_tag:
+                    seen_tag.add(tag)
+                    family_tags.append(tag)
+                    tag_counts[tag] += 1
+
+        # 가족 내 가장 흔한 weights/defences를 기본값으로 끌어올려 중복 JSON 크기를 줄인다.
+        weight_freq = Counter(
+            json.dumps(row["weights"], sort_keys=True) for row in tiers
+        )
+        common_weight_key, _ = weight_freq.most_common(1)[0]
+        family_weights: dict[str, int | float] = json.loads(common_weight_key)
+
+        defence_freq = Counter(tuple(row.get("defences") or ()) for row in tiers)
+        common_def_tuple, _ = defence_freq.most_common(1)[0]
+        family_defences: list[str] | None = (
+            list(common_def_tuple) if common_def_tuple else None
+        )
+
+        compact_tiers: list[dict[str, Any]] = []
+        for row in tiers:
+            tier_obj: dict[str, Any] = {
+                "id": row["id"],
+                "affix": row["affix"],
+                "level": row["level"],
+                "stats": row["stats"],
+            }
+            if row["weights"] != family_weights:
+                tier_obj["weights"] = row["weights"]
+            row_def = row.get("defences")
+            if row_def != family_defences:
+                tier_obj["defences"] = row_def if row_def is not None else []
+            compact_tiers.append(tier_obj)
+
+        total_tiers += len(compact_tiers)
+        fid = _finalize_id(
+            slugify(f"{pool}-{affix_type.lower()}-{group}"), used_family_ids
+        )
+        family_obj: dict[str, Any] = {
+            "id": fid,
+            "pool": pool,
+            "type": affix_type,
+            "group": group,
+            "tags": family_tags,
+            "weights": family_weights,
+            "tiers": compact_tiers,
+        }
+        if family_defences:
+            family_obj["defences"] = family_defences
+        families.append(family_obj)
+
+    item_types_meta: list[dict[str, Any]] = []
+    if isinstance(raw_types, list):
+        for entry in raw_types:
+            if not isinstance(entry, Mapping):
+                continue
+            item_type = str(entry.get("type") or "").strip()
+            if not item_type or item_type not in used_types:
+                continue
+            defs = [
+                str(d)
+                for d in (entry.get("defences") or [])
+                if isinstance(d, str) and d
+            ]
+            item_types_meta.append(
+                {
+                    "type": item_type,
+                    "slotGroup": classify_slot_group(item_type),
+                    "defences": defs,
+                }
+            )
+    else:
+        for item_type in sorted(used_types):
+            item_types_meta.append(
+                {
+                    "type": item_type,
+                    "slotGroup": classify_slot_group(item_type),
+                    "defences": [],
+                }
+            )
+
+    pools_present = sorted(used_pools, key=lambda p: (_AFFIX_POOL_ORDER.get(p, 99), p))
+    sorted_tags = [tag for tag, _ in tag_counts.most_common()]
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "game": game,
+        "pobVersion": pob_version,
+        "counts": {"families": len(families), "tiers": total_tiers},
+        "pools": pools_present,
+        "itemTypes": item_types_meta,
+        "tags": sorted_tags,
+        "families": families,
+    }
 
 
 def _source_revision(game: GameId) -> str | None:
@@ -715,8 +939,10 @@ def export_game_sections(
         exported_items = engine.call("db.export_items")
         exported_gems = engine.call("db.export_gems")
         exported_socks = engine.call("db.export_socketables")
+        exported_affixes = engine.call("db.export_affixes")
         tree_layout = engine.tree_layout(include_dynamic=False)
 
+    pob_version = _installed_pob_version(game)
     items_index, items_details = _build_items_section(
         game,
         exported_items,
@@ -739,9 +965,14 @@ def export_game_sections(
         artwork=artwork,
         overlay=socks_overlay,
     )
+    affixes_section = _build_affixes_section(
+        game,
+        exported_affixes,
+        pob_version=pob_version,
+    )
     return GameSections(
         game=game,
-        pob_version=_installed_pob_version(game),
+        pob_version=pob_version,
         tree_version=tree_version,
         tree_stamp=list(_tree_data_stamp(game, tree_version)),
         source_revision=_source_revision(game),
@@ -751,6 +982,7 @@ def export_game_sections(
             *_export_errors("items", exported_items),
             *_export_errors("gems", exported_gems),
             *_export_errors("socketables", exported_socks),
+            *_export_errors("affixes", exported_affixes),
         ],
         index={"items": items_index, "gems": gems_index, "socketables": socks_index},
         details={
@@ -759,6 +991,7 @@ def export_game_sections(
             "socketables": socks_details,
         },
         tree_layout=dict(tree_layout),
+        affixes=affixes_section,
     )
 
 
@@ -808,6 +1041,7 @@ def load_game_sections(bundle_dir: Path, game: GameId) -> GameSections:
         index={category: list(index[category]) for category in _DETAIL_CATEGORIES},
         details=details,
         tree_layout=read("treeLayout", "tree-layout.json.gz"),
+        affixes=read("affixes", "affixes.json.gz") if "affixes" in files else None,
     )
 
 
@@ -1706,6 +1940,10 @@ def write_game_bundle(
         ),
         "detailsSqlite": _write_details_sqlite(game_dir / "details.sqlite", details),
     }
+    if sections.affixes is not None:
+        files_meta["affixes"] = _write_gzip_artifact(
+            game_dir / "affixes.json.gz", sections.affixes
+        )
     if sections.export_errors:
         _LOG.warning(
             "%s DB 추출에서 %d건을 건너뛰었습니다(manifest.exportErrors 참고)",

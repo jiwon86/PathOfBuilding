@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, requestJson } from "../api";
 import type { GameId, TreeLayout } from "../types";
-import type { DbCategory, DbGemDetail, DbHistory, DbIndex, DbItemDetail, DbPatchDiff, DbSocketableDetail } from "./types";
+import type { DbAffixesData, DbCategory, DbGemDetail, DbHistory, DbIndex, DbItemDetail, DbPatchDiff, DbSocketableDetail } from "./types";
 
 type Result<T> = { key: string; data: T; error?: undefined } | { key: string; error: unknown; data?: undefined };
 
@@ -36,6 +36,7 @@ export async function readIndex(game: GameId, signal: AbortSignal) {
 }
 // 스키마 확장(v5: 패치 디프 아이콘·한글명·구분 메타 일관 첨부 및 절대 정수 필드 numericPct 제거) 배포 시 CDN 구 캐시 우회
 export const historyPath = (game: GameId) => "/api/db/" + game + "/history?v=5";
+export const affixesPath = (game: GameId) => "/api/db/" + game + "/affixes?v=1";
 export const diffPath = (game: GameId, from: string, to: string) =>
   "/api/db/" + game + "/diff?" + new URLSearchParams({ from, to, v: "2" });
 
@@ -61,6 +62,13 @@ export async function readPatchDiff(game: GameId, from: string, to: string, sign
     throw new Error("Unsupported PoB patch comparison response");
   }
   return diff;
+}
+export async function readAffixes(game: GameId, signal: AbortSignal) {
+  const data = await requestJson<DbAffixesData>(affixesPath(game), { signal });
+  if (data?.schemaVersion !== 1 || data.game !== game || !Array.isArray(data.families) || !Array.isArray(data.itemTypes)) {
+    throw new Error("Unsupported PoB affixes response");
+  }
+  return data;
 }
 export function useDbTree(game: GameId, version: string | undefined, enabled: boolean) {
   const latest = useRef<Partial<Record<GameId, string>>>({});

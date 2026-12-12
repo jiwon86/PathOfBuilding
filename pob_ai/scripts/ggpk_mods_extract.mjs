@@ -1,0 +1,252 @@
+// Extract the raw client catalogue. PoB data is read only by the separate comparison.
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import {
+  buildHeaders, decodeCsd, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime,
+  parseCsdBlocks, readDatTable,
+} from './ggpk/lib.mjs';
+
+const FAMILIES = ['Two Hand Mace', 'Body Armour'];
+const STAT_SLOTS = Array.from({ length: 8 }, (_, i) => 'Stat' + (i + 1));
+const CSD = 'Data/StatDescriptions/stat_descriptions.csd';
+const TABLES = {
+  BaseItemTypes: ['Id', 'Name', 'ItemClass', 'InheritsFrom', 'DropLevel', 'Tags', 'Implicit_Mods'],
+  ItemClasses: ['Id'], Tags: ['Id'], Stats: ['Id'], ModFamily: ['Id'], ModType: ['Name'],
+  Mods: ['Id', 'Name', 'Domain', 'GenerationType', 'Level', 'ModType', 'Families', 'Tags',
+    'ImplicitTags', 'SpawnWeight_Tags', 'SpawnWeight_Values', 'GenerationWeight_Tags',
+    'GenerationWeight_Values', ...STAT_SLOTS.flatMap(name => [name, name + 'Value'])],
+  WeaponTypes: ['BaseItemType', 'DamageMin', 'DamageMax', 'CritChance', 'Speed', 'RangeMax'],
+  ArmourTypes: ['BaseItemType', 'Armour', 'Evasion', 'EnergyShield', 'Ward', 'IncreasedMovementSpeed'],
+  AttributeRequirements: ['BaseItemType', 'ReqStr', 'ReqDex', 'ReqInt'],
+};
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+async function readTable(loader, runtime, name, columns, language = '') {
+  const { dat, schema, schemaModule } = runtime;
+  const definitions = schema.tables.filter(t => t.name === name && (t.validFor & schemaModule.ValidFor.PoE2));
+  if (definitions.length !== 1) throw new Error('Expected one PoE 2 DAT schema for ' + name);
+  const table = await readDatTable(loader, dat, 'poe2', name, language);
+  if (!table?.dat.rowCount) throw new Error('Missing or empty table: ' + language + '/' + name);
+  const { headers, schemaLength } = buildHeaders(name, table.dat, definitions[0], columns,
+    { getHeaderLength: dat.getHeaderLength, strictColumns: true });
+  const rows = Array.from({ length: table.dat.rowCount }, () => ({}));
+  for (const [key, header] of headers) {
+    const values = dat.readColumn(header, table.dat);
+    for (let i = 0; i < rows.length; i++) rows[i][key] = values[i];
+  }
+  const bytes = await loader.tryGetFileContents(table.file);
+  return { rows, source: { path: table.file, rows: rows.length, rowLength: table.dat.rowLength,
+    schemaLength, sha256: digest(bytes) } };
+}
+
+function lookup(rows, index, field = 'Id') {
+  const value = rows[index]?.[field];
+  if (value == null) throw new Error('Unresolved ' + field + ' reference at DAT row ' + index);
+  return value;
+}
+
+function orderedWeights(tags, indices, weights, id) {
+  if (indices.length !== weights.length) throw new Error(id + ': different tag and weight counts');
+  return indices.map((index, i) => ({ tag: lookup(tags, index), weight: weights[i] }));
+}
+
+// Template operations are ordered. A child may remove or restore a parent tag.
+export async function inheritedTags(name, read, cache = new Map(), ancestors = new Set()) {
+  if (name === 'nothing') cache.set(name, []);
+  if (cache.has(name)) return cache.get(name);
+  if (ancestors.has(name)) throw new Error('Cyclic item template: ' + name);
+  const bytes = await read(name + '.it');
+  if (!bytes) throw new Error('Missing item template: ' + name);
+  const tags = new Set();
+  for (const line of decodeCsd(bytes).split(/\r?\n/)) {
+    const match = /^\s*(extends\s+|(?:remove_tag|tag)\s*=\s*)"([^"]+)"/.exec(line);
+    if (!match) continue;
+    if (match[1].startsWith('extends')) {
+      for (const tag of await inheritedTags(match[2], read, cache, new Set([...ancestors, name]))) tags.add(tag);
+    } else if (match[1].startsWith('remove_tag')) {
+      tags.delete(match[2]);
+    } else {
+      tags.add(match[2]);
+    }
+  }
+  const result = [...tags];
+  cache.set(name, result);
+  return result;
+}
+
+function collectBases(tables, templates, koNames) {
+  const weapons = new Map(tables.WeaponTypes.map(row => [row.BaseItemType, row]));
+  const armours = new Map(tables.ArmourTypes.map(row => [row.BaseItemType, row]));
+  const attributes = new Map(tables.AttributeRequirements.map(row => [row.BaseItemType, row]));
+  const result = [];
+  for (const [index, row] of tables.BaseItemTypes.entries()) {
+    const family = lookup(tables.ItemClasses, row.ItemClass);
+    if (!FAMILIES.includes(family)) continue;
+    const tags = new Set([...templates.get(row.InheritsFrom), ...row.Tags.map(i => lookup(tables.Tags, i))]);
+    for (const i of row.Implicit_Mods) {
+      for (const tag of lookup(tables.Mods, i, 'Tags')) tags.add(lookup(tables.Tags, tag));
+    }
+    const component = family === 'Body Armour' ? armours.get(index) : weapons.get(index);
+    const { BaseItemType, ...baseStats } = component ?? {};
+    const req = attributes.get(index);
+    const level = Math.max((component || req) && row.DropLevel > 4 ? row.DropLevel : 1,
+      ...row.Implicit_Mods.map(i => Math.floor(lookup(tables.Mods, i, 'Level') * 0.8)));
+    result.push({ id: row.Id, name: row.Name, nameKo: koNames.get(row.Id) || null, family,
+      dataRow: index, dropLevel: row.DropLevel, inheritsFrom: row.InheritsFrom, tags: [...tags].sort(),
+      requirements: { level, str: req?.ReqStr ?? 0, dex: req?.ReqDex ?? 0, int: req?.ReqInt ?? 0 },
+      implicitModIds: row.Implicit_Mods.map(i => lookup(tables.Mods, i)), baseStats: component ? baseStats : null });
+  }
+  for (const family of FAMILIES) {
+    if (!result.some(b => b.family === family)) throw new Error('No client bases for ' + family);
+  }
+  return result;
+}
+
+function affix(row, index, tables, koNames) {
+  const stats = [];
+  for (const slot of STAT_SLOTS) {
+    if (row[slot] == null) continue;
+    const [min, max] = row[slot + 'Value'];
+    stats.push({ id: lookup(tables.Stats, row[slot]), min, max });
+  }
+  return { id: row.Id, dataRow: index, type: row.GenerationType === 1 ? 'Prefix' : 'Suffix',
+    name: row.Name, nameKo: koNames.get(row.Id) || null, minItemLevel: row.Level,
+    group: lookup(tables.ModType, row.ModType, 'Name'), families: row.Families.map(i => lookup(tables.ModFamily, i)),
+    tags: row.Tags.map(i => lookup(tables.Tags, i)), implicitTags: row.ImplicitTags.map(i => lookup(tables.Tags, i)),
+    spawnWeights: orderedWeights(tables.Tags, row.SpawnWeight_Tags, row.SpawnWeight_Values, row.Id),
+    generationWeights: orderedWeights(tables.Tags, row.GenerationWeight_Tags, row.GenerationWeight_Values, row.Id),
+    stats };
+}
+
+function spawnWeight(mod, tags) {
+  const weight = mod.spawnWeights.find(entry => tags.has(entry.tag))?.weight ?? 0;
+  const multiplier = mod.generationWeights.find(entry => tags.has(entry.tag))?.weight ?? 100;
+  return weight * multiplier / 100;
+}
+
+// Rank eligible natural affixes on this tag set. Equal ilvl shares a rank.
+// This is derived from the levels; Mods.datc64 has no named display-tier column.
+export function makePool(mods, tags) {
+  const series = new Map();
+  const entries = [];
+  for (const mod of mods) {
+    const weight = spawnWeight(mod, tags);
+    if (weight <= 0) continue;
+    const key = JSON.stringify([mod.type, mod.group, mod.stats.map(stat => stat.id)]);
+    if (!series.has(key)) series.set(key, []);
+    const entry = { modId: mod.id, weight, tier: null };
+    series.get(key).push([mod.minItemLevel, entry]);
+    entries.push(entry);
+  }
+  for (const members of series.values()) {
+    const levels = [...new Set(members.map(([level]) => level))].sort((a, b) => b - a);
+    for (const [level, entry] of members) entry.tier = 1 + levels.indexOf(level);
+  }
+  return entries;
+}
+
+export function linkDescriptions(bytes, mods) {
+  const byStat = new Map();
+  for (const mod of mods) {
+    mod.descriptionIds = [];
+    for (const id of new Set(mod.stats.map(stat => stat.id))) {
+      if (!byStat.has(id)) byStat.set(id, []);
+      byStat.get(id).push(mod);
+    }
+  }
+  const descriptions = [];
+  for (const block of parseCsdBlocks(bytes)) {
+    const matches = new Set(block.statIds.flatMap(id => byStat.get(id) ?? []));
+    if (!matches.size) continue;
+    const index = descriptions.length;
+    descriptions.push({ statIds: block.statIds, en: block.english, ko: block.translations.get('Korean') ?? [] });
+    for (const mod of matches) mod.descriptionIds.push(index);
+  }
+  return descriptions;
+}
+
+export function buildPilot(tables, templates, ko, csd) {
+  const bases = collectBases(tables, templates, ko.BaseItemTypes);
+  const catalogue = [];
+  for (const [index, row] of tables.Mods.entries()) {
+    if (row.Domain === 1 && (row.GenerationType === 1 || row.GenerationType === 2)) {
+      catalogue.push(affix(row, index, tables, ko.Mods));
+    }
+  }
+  const pools = [];
+  const byTags = new Map();
+  const eligible = new Set();
+  for (const base of bases) {
+    const key = JSON.stringify(base.tags);
+    if (!byTags.has(key)) {
+      const rolls = makePool(catalogue, new Set(base.tags));
+      byTags.set(key, pools.length);
+      pools.push({ tags: base.tags, rolls });
+      for (const roll of rolls) eligible.add(roll.modId);
+    }
+    base.affixPool = byTags.get(key);
+  }
+  const mods = catalogue.filter(mod => eligible.has(mod.id));
+  if (!mods.length) throw new Error('No rollable affixes for the pilot equipment');
+  const statDescriptions = linkDescriptions(csd, mods);
+  return { bases, mods, pools, statDescriptions };
+}
+
+async function main() {
+  const { values } = parseArgs({ options: { archive: { type: 'string' }, 'runtime-dir': { type: 'string' },
+    schema: { type: 'string' }, out: { type: 'string' } } });
+  const runtime = await loadDatRuntime(values['runtime-dir'], values.schema);
+  if (runtime.schema.version !== runtime.schemaModule.SCHEMA_VERSION) throw new Error('Unsupported DAT schema version');
+  const stat = await fs.stat(values.archive);
+  const disk = stat.isDirectory() || path.basename(values.archive).toLowerCase() === '_.index.bin';
+  const source = await (disk ? DiskBundleLoader : GgpkBundleLoader).open(values.archive);
+  try {
+    const loader = await runtime.bundles.FileLoader.create(source);
+    const tables = {}, sources = [], ko = {};
+    for (const [name, columns] of Object.entries(TABLES)) {
+      const data = await readTable(loader, runtime, name, columns);
+      tables[name] = data.rows;
+      sources.push(data.source);
+    }
+    for (const name of ['BaseItemTypes', 'Mods']) {
+      const data = await readTable(loader, runtime, name, ['Id', 'Name'], 'Korean');
+      ko[name] = new Map(data.rows.map(row => [row.Id, row.Name]));
+      sources.push(data.source);
+    }
+    const templates = new Map();
+    const readTemplate = async file => {
+      const bytes = await loader.tryGetFileContents(file);
+      if (bytes) sources.push({ path: file, sha256: digest(bytes) });
+      return bytes;
+    };
+    for (const row of tables.BaseItemTypes) {
+      if (FAMILIES.includes(lookup(tables.ItemClasses, row.ItemClass))) {
+        await inheritedTags(row.InheritsFrom, readTemplate, templates);
+      }
+    }
+    const csd = await loader.tryGetFileContents(CSD);
+    if (!csd) throw new Error('Missing ' + CSD);
+    sources.push({ path: CSD, sha256: digest(csd) });
+    const pack = { schemaVersion: 1, game: 'poe2', families: FAMILIES,
+      provenance: { copyright: 'Grinding Gear Games', archive: { format: disk ? 'bundles2' : 'ggpk',
+        size: stat.isFile() ? stat.size : null, lastModifiedUtc: stat.mtime.toISOString() },
+        datSchemaVersion: runtime.schema.version, schemaSha256: digest(await fs.readFile(values.schema)), sources },
+      scope: { bases: 'All client definitions in the two ItemClasses; drop availability is unverified.',
+        mods: 'Domain 1 natural prefixes and suffixes with positive weight on at least one pilot base, before item-level filtering.',
+        tier: 'Derived per base tag set, affix type, ModType and ordered stat IDs; rank 1 is the highest distinct minimum item level.',
+        weights: 'First matching spawn tag times first matching generation multiplier / 100.',
+        descriptions: 'Original English and Korean CSD variants including value predicates and transforms; referenced by descriptionIds.',
+        baseRequirements: 'Attributes from AttributeRequirements. The comparable level follows the PoB equipment exporter: drop level above 4 and floor(0.8 x implicit mod level), minimum 1.' },
+      ...buildPilot(tables, templates, ko, csd) };
+    await fs.writeFile(values.out, JSON.stringify(pack));
+  } finally {
+    await source.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch(error => { console.error(error.message); process.exitCode = 1; });
+}

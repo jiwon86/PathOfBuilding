@@ -662,4 +662,298 @@ commands["db.export_socketables"] = function()
 	return support.object({ socketables = entries, errors = errors })
 end
 
+local AFFIX_SKIP_EQUIP_TYPES = {
+	["Jewel"] = true,
+	["Flask"] = true,
+	["Charm"] = true,
+	["Tincture"] = true,
+	["Map"] = true,
+	["Graft"] = true,
+	["Fishing Rod"] = true,
+	["Relic"] = true,
+	["Waystone"] = true,
+	["Tablet"] = true,
+	["Rune"] = true,
+	["Soul Core"] = true,
+	["Idol"] = true,
+	["Socketable"] = true,
+	["Transcendent Limb"] = true,
+	["Viscera"] = true,
+	["None"] = true,
+}
+
+local AFFIX_DEFENCE_TAGS = {
+	{ tag = "str_dex_int_armour", code = "ar_ev_es" },
+	{ tag = "str_dex_armour", code = "ar_ev" },
+	{ tag = "str_int_armour", code = "ar_es" },
+	{ tag = "dex_int_armour", code = "ev_es" },
+	{ tag = "str_armour", code = "ar" },
+	{ tag = "dex_armour", code = "ev" },
+	{ tag = "int_armour", code = "es" },
+	{ tag = "ward_armour", code = "ward" },
+	{ tag = "str_dex_shield", code = "ar_ev" },
+	{ tag = "str_int_shield", code = "ar_es" },
+	{ tag = "dex_int_shield", code = "ev_es" },
+	{ tag = "str_shield", code = "ar" },
+	{ tag = "dex_shield", code = "ev" },
+	{ tag = "int_shield", code = "es" },
+}
+
+local AFFIX_JEWEL_SUBTYPES = {
+	{ tag = "strjewel", code = "ruby" },
+	{ tag = "dexjewel", code = "emerald" },
+	{ tag = "intjewel", code = "sapphire" },
+}
+
+local function baseDefenceCode(itemType, tags)
+	if itemType == "Jewel" then
+		for _, entry in ipairs(AFFIX_JEWEL_SUBTYPES) do
+			if tags[entry.tag] then
+				return entry.code
+			end
+		end
+		return nil
+	end
+	for _, entry in ipairs(AFFIX_DEFENCE_TAGS) do
+		if tags[entry.tag] then
+			return entry.code
+		end
+	end
+	return nil
+end
+
+local function tagSignature(tags)
+	local keys = { }
+	for k, v in pairs(tags) do
+		if v then
+			keys[#keys + 1] = tostring(k)
+		end
+	end
+	table.sort(keys)
+	return table.concat(keys, ",")
+end
+
+local function evalModWeight(mod, tags)
+	local wKey, wVal = mod.weightKey, mod.weightVal
+	if type(wKey) ~= "table" or type(wVal) ~= "table" then
+		return 0
+	end
+	for i = 1, #wKey do
+		if tags[wKey[i]] then
+			local w = tonumber(wVal[i]) or 0
+			return w > 0 and w or 0
+		end
+	end
+	return 0
+end
+
+local function sortedStringKeys(map)
+	local out = { }
+	for k in pairs(map) do
+		out[#out + 1] = k
+	end
+	table.sort(out)
+	return out
+end
+
+--- PoE 1 / PoE 2 장비·주얼·플라스크·부적·모독 어픽스 풀과 베이스 유형별 가중치를 추출한다.
+commands["db.export_affixes"] = function()
+	support.requireBuild()
+
+	local errors = support.array()
+	-- 풀별 대표 베이스 태그 프로파일을 중복 제거해 수집한다.
+	local profilesByKind = {
+		equipment = { },
+		jewel = { },
+		flask = { },
+		charm = { },
+	}
+	local seenProfiles = {
+		equipment = { },
+		jewel = { },
+		flask = { },
+		charm = { },
+	}
+	local allDefencesByType = { }
+	local itemTypeSet = { }
+
+	local function registerProfile(kind, itemType, tags)
+		local defence = baseDefenceCode(itemType, tags)
+		local sig = itemType .. "|" .. (defence or "") .. "|" .. tagSignature(tags)
+		if seenProfiles[kind][sig] then
+			return
+		end
+		seenProfiles[kind][sig] = true
+		profilesByKind[kind][#profilesByKind[kind] + 1] = {
+			itemType = itemType,
+			defence = defence,
+			tags = tags,
+		}
+		itemTypeSet[itemType] = true
+		if defence then
+			allDefencesByType[itemType] = allDefencesByType[itemType] or { }
+			allDefencesByType[itemType][defence] = true
+		end
+	end
+
+	for _, base in pairs(data.itemBases or { }) do
+		if type(base) == "table" and not base.hidden and type(base.type) == "string" and type(base.tags) == "table" then
+			local tags = base.tags
+			if base.type == "Jewel" then
+				local isDiamond = tags.strjewel and tags.dexjewel and tags.intjewel
+				if base.subType ~= "Abyss" and base.subType ~= "Charm" and base.subType ~= "Radius" and not isDiamond then
+					registerProfile("jewel", "Jewel", tags)
+				end
+			elseif base.type == "Flask" or base.flask then
+				registerProfile("flask", "Flask", tags)
+			elseif base.type == "Charm" or base.charm then
+				registerProfile("charm", "Charm", tags)
+			elseif not AFFIX_SKIP_EQUIP_TYPES[base.type] and next(tags) ~= nil then
+				local itemType = base.type
+				if itemType == "Staff" and (base.subType == "Warstaff" or tags.warstaff) then
+					itemType = isPoE2 and "Quarterstaff" or "Warstaff"
+				end
+				registerProfile("equipment", itemType, tags)
+			end
+		end
+	end
+
+	local pools
+	if isPoE2 then
+		pools = {
+			{ name = "item", kind = "equipment", source = data.itemMods and data.itemMods.Item },
+			{ name = "desecrated", kind = "equipment", source = data.itemMods and data.itemMods.Desecrated },
+			{ name = "jewel", kind = "jewel", source = data.itemMods and data.itemMods.Jewel },
+			{ name = "flask", kind = "flask", source = data.itemMods and data.itemMods.Flask },
+			{ name = "charm", kind = "charm", source = data.itemMods and data.itemMods.Charm },
+		}
+	else
+		pools = {
+			{ name = "item", kind = "equipment", source = data.itemMods and data.itemMods.Explicit },
+			{ name = "jewel", kind = "jewel", source = data.itemMods and data.itemMods.Jewel },
+			{ name = "flask", kind = "flask", source = data.itemMods and data.itemMods.Flask },
+		}
+	end
+
+	local affixes = support.array()
+	for _, pool in ipairs(pools) do
+		local source = pool.source
+		local profiles = profilesByKind[pool.kind]
+		if type(source) == "table" and profiles and #profiles > 0 then
+			local modIds = { }
+			for modId, mod in pairs(source) do
+				if type(modId) == "string" and type(mod) == "table" then
+					if mod.type == "Prefix" or mod.type == "Suffix" then
+						modIds[#modIds + 1] = modId
+					end
+				end
+			end
+			table.sort(modIds)
+
+			for _, modId in ipairs(modIds) do
+				local ok, row = pcall(function()
+					local mod = source[modId]
+					local stats = support.array()
+					for _, line in ipairs(mod) do
+						if type(line) == "string" and line ~= "" then
+							stats[#stats + 1] = line
+						end
+					end
+					if #stats == 0 then
+						return nil
+					end
+
+					local weights = { }
+					local matchedDefences = { }
+					local possibleDefences = { }
+					local hasAny = false
+					for _, prof in ipairs(profiles) do
+						local w = evalModWeight(mod, prof.tags)
+						if w > 0 then
+							hasAny = true
+							local prev = weights[prof.itemType]
+							if not prev or w > prev then
+								weights[prof.itemType] = w
+							end
+							if prof.defence then
+								matchedDefences[prof.defence] = true
+							end
+						end
+					end
+					if not hasAny then
+						return nil
+					end
+
+					-- 매칭된 장비 유형들이 보유한 전체 방어/주얼 세부 유형과 비교해 제한이 있을 때만 기록한다.
+					for itemType in pairs(weights) do
+						local avail = allDefencesByType[itemType]
+						if avail then
+							for code in pairs(avail) do
+								possibleDefences[code] = true
+							end
+						end
+					end
+					local defences = nil
+					if next(possibleDefences) ~= nil and next(matchedDefences) ~= nil then
+						local restricted = false
+						for code in pairs(possibleDefences) do
+							if not matchedDefences[code] then
+								restricted = true
+								break
+							end
+						end
+						if restricted then
+							defences = support.array(sortedStringKeys(matchedDefences))
+						end
+					end
+
+					local tags = support.array()
+					if type(mod.modTags) == "table" then
+						local seenTag = { }
+						for _, tag in ipairs(mod.modTags) do
+							if type(tag) == "string" and tag ~= "" and not seenTag[tag] then
+								seenTag[tag] = true
+								tags[#tags + 1] = tag
+							end
+						end
+					end
+
+					return support.object({
+						id = modId,
+						pool = pool.name,
+						type = mod.type,
+						affix = type(mod.affix) == "string" and mod.affix or "",
+						group = type(mod.group) == "string" and mod.group ~= "" and mod.group or modId,
+						level = tonumber(mod.level) or 1,
+						stats = stats,
+						tags = tags,
+						weights = support.object(weights),
+						defences = defences,
+					})
+				end)
+				if ok and row then
+					affixes[#affixes + 1] = row
+				elseif not ok then
+					recordError(errors, "affix", modId, row)
+				end
+			end
+		end
+	end
+
+	local itemTypes = support.array()
+	for _, itemType in ipairs(sortedStringKeys(itemTypeSet)) do
+		local defMap = allDefencesByType[itemType]
+		itemTypes[#itemTypes + 1] = support.object({
+			type = itemType,
+			defences = defMap and support.array(sortedStringKeys(defMap)) or support.array(),
+		})
+	end
+
+	return support.object({
+		itemTypes = itemTypes,
+		affixes = affixes,
+		errors = errors,
+	})
+end
+
 return commands

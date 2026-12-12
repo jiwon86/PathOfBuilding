@@ -1,0 +1,64 @@
+[
+  {
+    "id": "poe1-marauder-level-one",
+    "title": "Level-one Marauder starting attributes and resources",
+    "game": "poe1",
+    "gamePatch": "3.30",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 1 3.30 published class data, src/TreeData/3_30/tree.lua (Marauder 32/14/14), and src/Data/Misc.lua (12 Life and 6 Mana per level). Starting resources are 50 + floor(32/2) Life and 40 + floor(14/2) Mana."
+    },
+    "build": {
+      "class": "Marauder",
+      "level": 1
+    },
+    "expected": {
+      "Str": {
+        "value": 32
+      },
+      "Dex": {
+        "value": 14
+      },
+      "Int": {
+        "value": 14
+      },
+      "Life": {
+        "value": 66
+      },
+      "Mana": {
+        "value": 47
+      }
+    }
+  },
+  {
+    "id": "poe1-marauder-odd-strength",
+    "title": "Second level and the odd Strength boundary",
+    "game": "poe1",
+    "gamePatch": "3.30",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 1 3.30 published class data, src/TreeData/3_30/tree.lua (Marauder 32/14/14), and src/Data/Misc.lua (12 Life and 6 Mana per level). At level two the Iron Hat adds 11 Strength. Final Life is 50 + 12 + floor(43/2); Mana is 40 + 6 + floor(14/2)."
+    },
+    "build": {
+      "class": "Marauder",
+      "level": 2,
+      "items": [
+        {
+          "slot": "Helmet",
+          "raw": "Rarity: RARE\nTest Crown\nIron Hat\n--------\n+11 to Strength"
+        }
+      ]
+    },
+    "expected": {
+      "Str": {
+        "value": 43
+      },
+      "Life": {
+        "value": 83
+      },
+      "Mana": {
+        "value": 53
+      }
+    }
+  }
+]

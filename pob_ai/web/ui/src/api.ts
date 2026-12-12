@@ -25,6 +25,7 @@ import type {
   ItemSummary,
   ManagePresetRequest,
   NodeDeltaResponse,
+  PatchImpactReport,
   RecommendJobSnapshot,
   RecommendRequestOptions,
   SelectPresetRequest,
@@ -714,6 +715,20 @@ export const api = {
 
   diagnose: (sid: string) =>
     requestJson<Record<string, unknown>>(`/api/sessions/${sid}/diagnose`),
+
+  patchImpact: (
+    sid: string,
+    opts?: { from?: string; to?: string; signal?: AbortSignal },
+  ) => {
+    const q = new URLSearchParams();
+    if (opts?.from) q.set("from", opts.from);
+    if (opts?.to) q.set("to", opts.to);
+    const qs = q.toString();
+    return requestJson<PatchImpactReport>(
+      `/api/sessions/${sid}/patch-impact${qs ? `?${qs}` : ""}`,
+      opts?.signal ? { signal: opts.signal } : undefined,
+    );
+  },
 
   startRecommend: (sid: string, body: RecommendRequestOptions = {}) =>
     requestJson<RecommendJobSnapshot>(`/api/sessions/${sid}/recommend`, {

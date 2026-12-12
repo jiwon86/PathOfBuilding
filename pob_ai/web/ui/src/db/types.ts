@@ -2,7 +2,7 @@ import type { GameId, GemSocketColor, GemTooltipData, ItemSummary, SlotRuneEntry
 
 export type DbCategory = "items" | "gems" | "passives" | "socketables";
 
-export type DbSection = DbCategory | "history";
+export type DbSection = DbCategory | "affixes" | "history";
 export type ChangeDirection = "buff" | "nerf" | "adjusted" | "added" | "removed";
 export type DiffCounts = Record<ChangeDirection, number>;
 export interface DbHistoryMeta {
@@ -178,4 +178,43 @@ export interface DbSocketableDetail {
   item?: ItemSummary | null;
   history?: DbHistoryEntry[];
   datamined?: Record<string, unknown> | null;
+}
+
+export type DbAffixPool = "item" | "desecrated" | "jewel" | "flask" | "charm";
+
+export interface DbAffixTier {
+  id: string;
+  affix: string;
+  level: number;
+  stats: string[];
+  weights?: Record<string, number>;
+  defences?: string[];
+}
+
+export interface DbAffixFamily {
+  id: string;
+  pool: DbAffixPool;
+  type: "Prefix" | "Suffix";
+  group: string;
+  tags: string[];
+  weights: Record<string, number>;
+  defences?: string[];
+  tiers: DbAffixTier[];
+}
+
+export interface DbAffixItemType {
+  type: string;
+  slotGroup: string;
+  defences: string[];
+}
+
+export interface DbAffixesData {
+  schemaVersion: number;
+  game: GameId;
+  pobVersion?: string | null;
+  counts: { families: number; tiers: number };
+  pools: DbAffixPool[];
+  itemTypes: DbAffixItemType[];
+  tags: string[];
+  families: DbAffixFamily[];
 }

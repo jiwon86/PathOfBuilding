@@ -135,6 +135,7 @@ class DbStore:
             GameId, tuple[sqlite3.Connection, threading.Lock] | None
         ] = {}
         self._history_blobs: dict[GameId, EncodedDbBlob] = {}
+        self._affixes_blobs: dict[GameId, EncodedDbBlob] = {}
         self._diff_names: dict[GameId, dict[str, dict[str, str]]] = {}
         self._diff_blobs: OrderedDict[tuple[GameId, str, str], EncodedDbBlob] = (
             OrderedDict()
@@ -418,6 +419,18 @@ class DbStore:
         blob = _encode_blob(raw, gzipped=compressed)
         with self._lock:
             self._history_blobs[game] = blob
+            return blob
+
+    def get_affixes_blob(self, game: GameId) -> EncodedDbBlob:
+        """어픽스·크래프팅 풀(affixes.json.gz)의 압축 바이트와 ETag를 반환한다."""
+        with self._lock:
+            cached = self._affixes_blobs.get(game)
+            if cached is not None:
+                return cached
+        raw, compressed = self._read_gzip_file(game, "affixes", "affixes.json.gz")
+        blob = _encode_blob(raw, gzipped=compressed)
+        with self._lock:
+            self._affixes_blobs[game] = blob
             return blob
 
     def _read_snapshot(self, game: GameId, meta: dict[str, Any]) -> dict[str, Any]:

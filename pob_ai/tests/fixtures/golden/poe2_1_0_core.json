@@ -1,0 +1,264 @@
+[
+  {
+    "id": "poe2-duelist-locked-swap",
+    "title": "Weapon-set budget before Manifold Master",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Data/Balance/Characters.datc64, StrDexFour. The normal two weapon sets and 24 campaign weapon-set points precede Manifold Master's conversion of six points (1_0/tree.lua, node 50042)."
+    },
+    "build": {
+      "class": "Duelist",
+      "ascendancy": "Master at Arms",
+      "level": 80,
+      "weaponSet": 2
+    },
+    "expected": {
+      "summary.weaponSetCount": {
+        "value": 2
+      },
+      "summary.activeWeaponSet": {
+        "value": 2
+      },
+      "points.weaponSetAvailable": {
+        "value": 24
+      },
+      "Str": {
+        "value": 11
+      }
+    }
+  },
+  {
+    "id": "poe2-manifold-third-weapon",
+    "title": "Manifold Master unlocks the third weapon and converts six points",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Characters.datc64 StrDexFour and PassiveSkills.datc64 #50042. The published 1_0 tree grants six weapon-set points. Budget 24 + 6. The set III club adds 12 Strength to the Duelist's 11. Level-one Boneshatter costs 9 Mana in GrantedEffectsPerLevel."
+    },
+    "build": {
+      "class": "Duelist",
+      "ascendancy": "Master at Arms",
+      "level": 80,
+      "allocations": [
+        {
+          "node": 50042
+        }
+      ],
+      "items": [
+        {
+          "slot": "Weapon 1",
+          "raw": "Rarity: RARE\nTest Grip\nWooden Club\n--------\n+4 to Strength"
+        },
+        {
+          "slot": "Weapon 1 Set 3",
+          "raw": "Rarity: RARE\nTest Grip\nWooden Club\n--------\n+12 to Strength"
+        }
+      ],
+      "skills": [
+        {
+          "gems": [{"name": "Boneshatter", "level": 1}],
+          "weaponSets": [1, 2, 3]
+        }
+      ],
+      "weaponSet": 3
+    },
+    "expected": {
+      "summary.weaponSetCount": {
+        "value": 3
+      },
+      "summary.activeWeaponSet": {
+        "value": 3
+      },
+      "summary.calculationWeaponSet": {
+        "value": 3
+      },
+      "points.weaponSetAvailable": {
+        "value": 30
+      },
+      "Str": {
+        "value": 23
+      },
+      "ManaCost": {
+        "value": 9
+      }
+    }
+  },
+  {
+    "id": "poe2-consideration-active",
+    "title": "A free set III mastery increases Spirit on set III",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Data/Balance/PassiveSkills.datc64, graph IDs 50042 and 18262. IsFree = true, spirit_+% = 10. Campaign rewards grant 100 Spirit, scaled to 110 on the assigned set."
+    },
+    "build": {
+      "class": "Duelist",
+      "ascendancy": "Master at Arms",
+      "level": 80,
+      "allocations": [
+        {
+          "node": 50042
+        },
+        {
+          "node": 18262,
+          "weaponSet": 3
+        }
+      ],
+      "weaponSet": 3
+    },
+    "expected": {
+      "Spirit": {
+        "value": 110
+      },
+      "points.weaponSet3Used": {
+        "value": 0
+      },
+      "points.normalUsed": {
+        "value": 0
+      }
+    }
+  },
+  {
+    "id": "poe2-consideration-inactive",
+    "title": "A set III mastery leaves set I at campaign Spirit",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Data/Balance/PassiveSkills.datc64, graph IDs 50042 and 18262. Consideration applies to its assigned set. The reference build includes all three permanent Spirit rewards (30 + 30 + 40)."
+    },
+    "build": {
+      "class": "Duelist",
+      "ascendancy": "Master at Arms",
+      "level": 80,
+      "allocations": [
+        {
+          "node": 50042
+        },
+        {
+          "node": 18262,
+          "weaponSet": 3
+        }
+      ],
+      "weaponSet": 1
+    },
+    "expected": {
+      "Spirit": {
+        "value": 100
+      },
+      "summary.calculationWeaponSet": {
+        "value": 1
+      }
+    }
+  },
+  {
+    "id": "poe2-spark-level-one",
+    "title": "Level-one Spark against 20% lightning resistance",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "static-client-data",
+      "reference": "PoE 2 1.0 SkillGemSpark → SparkPlayer. GrantedEffects, GrantedEffectsPerLevel and GrantedEffectStatSetsPerLevel give 1–10 lightning damage, a 0.7 second cast, 5 Mana and 9% critical chance. At 20% target resistance and double damage on a critical hit, mean single-projectile DPS is ((1 + 10) / 2) × 0.8 × 1.09 / 0.7."
+    },
+    "build": {
+      "class": "Sorceress",
+      "level": 1,
+      "skills": [
+        {
+          "gems": [
+            {
+              "name": "Spark",
+              "level": 1
+            }
+          ],
+          "includeInFullDPS": true
+        }
+      ]
+    },
+    "conditions": {"enemyLightningResist": 20},
+    "expected": {
+      "ManaCost": {"value": 5},
+      "CombinedDPS": {"value": 6.851428571428571, "absTol": 0.000001},
+      "Speed": {
+        "value": 1.4285714285714286,
+        "absTol": 1e-10
+      },
+      "CritChance": {
+        "value": 9
+      }
+    }
+  },
+  {
+    "id": "poe2-holdout-spark-calculation-set",
+    "title": "Set III Spark while set I is selected",
+    "game": "poe2",
+    "gamePatch": "1.0",
+    "source": {
+      "kind": "published-data-and-arithmetic",
+      "reference": "PoE 2 1.0 Data/Balance/Characters.datc64, StrDexFour. PoE 2 1.0 Data/Balance/PassiveSkills.datc64, graph IDs 50042 and 18262. The set III club grants 17 Strength. Spark uses set III for its cast, including that club and 10% increased Spirit; set I holds the +4 club."
+    },
+    "build": {
+      "class": "Duelist",
+      "ascendancy": "Master at Arms",
+      "level": 80,
+      "allocations": [
+        {
+          "node": 50042
+        },
+        {
+          "node": 18262,
+          "weaponSet": 3
+        }
+      ],
+      "items": [
+        {
+          "slot": "Weapon 1",
+          "raw": "Rarity: RARE\nTest Grip\nWooden Club\n--------\n+4 to Strength"
+        },
+        {
+          "slot": "Weapon 1 Set 3",
+          "raw": "Rarity: RARE\nTest Grip\nWooden Club\n--------\n+17 to Strength"
+        }
+      ],
+      "skills": [
+        {
+          "gems": [
+            {
+              "name": "Spark",
+              "level": 1
+            }
+          ],
+          "weaponSets": [
+            3
+          ],
+          "includeInFullDPS": true
+        }
+      ],
+      "weaponSet": 1
+    },
+    "expected": {
+      "summary.activeWeaponSet": {
+        "value": 1
+      },
+      "summary.calculationWeaponSet": {
+        "value": 3
+      },
+      "Str": {
+        "value": 28
+      },
+      "Spirit": {
+        "value": 110
+      },
+      "Speed": {
+        "value": 1.4285714285714286,
+        "relTol": 1e-10
+      }
+    },
+    "holdout": true,
+    "notes": "Combined reference derived from the separate class, weapon, mastery and gem records."
+  }
+]

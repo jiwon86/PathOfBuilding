@@ -1,5 +1,5 @@
 import { useEffect, useMemo } from "react";
-import { ArrowLeft, Gem, History, Layers, Network, Shield } from "lucide-react";
+import { ArrowLeft, Gem, History, Layers, Network, Shield, Wrench } from "lucide-react";
 import { BRAND_NAME, BRAND_STAGE } from "../brand";
 import { PoeBrandEmblem } from "../components/PoeIcons";
 import { usePoeKeywords } from "../components/PoeKeywords";
@@ -9,6 +9,7 @@ import { LangToggle, useI18n } from "../i18n";
 import type { GameId } from "../types";
 import type { DbBuildBridge } from "./buildBridge";
 import { indexPath, readIndex, useDbResource } from "./data";
+import { DbAffixesView } from "./DbAffixesView";
 import { DbCatalogue, sectionTitles } from "./DbCatalogue";
 import { DbHistoryView } from "./DbHistoryView";
 import { ResourceError } from "./DbNotice";
@@ -16,7 +17,7 @@ import { clearActiveDbDetail, reportDbView } from "./metrics";
 import { dbCategories, dbPath, parseDbRoute } from "./route";
 import "./db.css";
 
-const icons = { items: Shield, gems: Gem, passives: Network, socketables: Layers, history: History };
+const icons = { items: Shield, gems: Gem, passives: Network, socketables: Layers, affixes: Wrench, history: History };
 interface Props {
   address: string;
   defaultGame: GameId;
@@ -90,7 +91,9 @@ export default function DbWorkspace({ address, defaultGame, navigate, onExit, ha
       {category === "history" ? <>
         {index.error != null && <ResourceError cause={index.error} retry={index.retry}/>}
         <DbHistoryView game={game} index={index.data} params={params} compact={compact} bridge={bridge} navigate={navigate}/>
-      </> : <DbCatalogue key={game + "/" + category} game={game} category={category} id={id} params={params}
+      </> : category === "affixes" ? (
+        <DbAffixesView key={game + "/affixes"} game={game} params={params} navigate={navigate}/>
+      ) : <DbCatalogue key={game + "/" + category} game={game} category={category} id={id} params={params}
         address={address} compact={compact} index={index.data} indexError={index.error} retryIndex={index.retry}
         bridge={bridge} navigate={navigate}/>}
     </>}
