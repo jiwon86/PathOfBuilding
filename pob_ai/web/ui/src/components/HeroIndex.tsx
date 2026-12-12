@@ -1,8 +1,9 @@
 // PoE 다크 스톤 & 브론즈 미학의 메인 INDEX 검색 화면 ("Is Your Build Good?")
 
 import React, {
-  Suspense, lazy, useEffect, useMemo, useRef, useState, useSyncExternalStore,
+  Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore,
 } from "react";
+import { lazyWithRecovery } from "../lazyWithRecovery";
 import {
   ArrowRight,
   Clock,
@@ -13,16 +14,24 @@ import {
   Paperclip,
   Plus,
   Search,
-  Wrench,
   X,
 } from "lucide-react";
 import { api, formatApiError } from "../api";
-import { BRAND_NAME, BRAND_STAGE, BRAND_SUBTITLE } from "../brand";
-import { useGameI18n } from "../gameI18n";
-import { LangToggle, useI18n } from "../i18n";
 import {
-  extractShareCodeFromHash,
-  formatRelativeTime,
+  BUILD_FILE_ACCEPT,
+  detectBuildInputKind,
+  detectExternalUrlBadge,
+  resolveBuildImportPayload,
+  type BuildInputKind,
+} from "../buildInput";
+import {
+  getClassEmblem,
+  getClassFallbackKo,
+  sortClassesClockwise,
+} from "../classEmblems";
+import { useGameI18n } from "../gameI18n";
+import { useI18n } from "../i18n";
+import {
   type RecentBuildEntry,
 } from "../sessionStorage";
 import type {
@@ -34,12 +43,14 @@ import type {
   GameId,
   ServerCapacity,
 } from "../types";
-import { AccountControl } from "./AccountMenu";
-import { PoeBrandEmblem, PoeFeedbackScrollIcon } from "./PoeIcons";
+import { GggDisclaimer } from "./BrandPrimitives";
+import { BuildEntryCard } from "./BuildEntryCard";
+import { CapacityNoticeBanner } from "./CapacityNoticeBanner";
+import { PoeFeedbackScrollIcon } from "./PoeIcons";
 
 // Three.js 3D 성운 패시브 트리 성좌 & 실시간 AI 탐색 광맥 배경
 // 로딩 중 또는 WebGL 비활성 환경에서도 구버전 와이어프레임 SVG 대신 일관된 다크 성운 배경을 유지한다.
-const PoeAstrolabeCanvas = lazy(() =>
+const PoeAstrolabeCanvas = lazyWithRecovery(() =>
   import("./PoeAstrolabeCanvas").then((mod) => ({ default: mod.PoeAstrolabeCanvas })),
 );
 
@@ -73,13 +84,12 @@ class AstrolabeErrorBoundary extends React.Component<
   }
 }
 
-import { DbLink } from "../db/DbLink";
-
 interface Props {
-  onOpenDb: (path: string) => void;
+  onOpenDb?: (path: string) => void;
+  onOpenGuides?: (path: string) => void;
   gamesAvailable: { poe1: boolean; poe2: boolean };
+  poe1Classes?: GameCatalogue["classes"]["classes"];
   poe2Classes?: GameCatalogue["classes"]["classes"];
-  onLoadPoe2Classes: () => Promise<void>;
   pobVersions?: { poe1?: string | null; poe2?: string | null };
   serverCapacity?: ServerCapacity | null;
   recentBuilds: RecentBuildEntry[];
@@ -93,31 +103,20 @@ interface Props {
   onOpenFeedback?: (kind?: FeedbackKind) => void;
 }
 
-type DetectedKind = "empty" | "url" | "share-url" | "xml" | "code";
+type DetectedKind = BuildInputKind;
 type LoadingMode = "recommend" | "open" | "blank-poe1" | "blank-poe2" | "recent" | null;
-
-function detectInputKind(raw: string): DetectedKind {
-  const trimmed = raw.trim();
-  if (!trimmed) return "empty";
-  if (extractShareCodeFromHash(trimmed)) return "share-url";
-  if (/^https?:\/\/(www\.)?pobb\.in\//i.test(trimmed)) return "url";
-  if (trimmed.startsWith("<")) return "xml";
-  return "code";
-}
 
 export const HeroIndex: React.FC<Props> = ({
   gamesAvailable,
+  poe1Classes,
   poe2Classes,
-  onLoadPoe2Classes,
   pobVersions,
   serverCapacity,
   recentBuilds,
   auth = null,
   accountBuilds = [],
-  onOpenMyBuilds,
   onOpenAccountBuild,
   onLoaded,
-  onOpenDb,
   onResumeRecent,
   onRemoveRecent,
   onOpenFeedback,
@@ -128,9 +127,11 @@ export const HeroIndex: React.FC<Props> = ({
     subscribeMotionPreference,
     () => motionPreference.matches,
   );
-  const [showClasses, setShowClasses] = useState(false);
-  const [poe2Class, setPoe2Class] = useState("Sorceress");
-  const [poe2Ascendancy, setPoe2Ascendancy] = useState("None");
+  const [openStartGame, setOpenStartGame] = useState<GameId | null>(null);
+  const [startingBlankClass, setStartingBlankClass] = useState<{
+    game: GameId;
+    className: string;
+  } | null>(null);
   const [query, setQuery] = useState("");
   const [omniboxFocused, setOmniboxFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -140,20 +141,26 @@ export const HeroIndex: React.FC<Props> = ({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  const detected = useMemo(() => detectInputKind(query), [query]);
+  const detected = useMemo(() => detectBuildInputKind(query), [query]);
   const busy = loadingMode !== null;
 
-  const toggleClasses = async () => {
-    setShowClasses(!showClasses);
-    if (showClasses) return;
-    if (isKo) void ensurePack("poe2");
+  const sortedPoe1Classes = useMemo(
+    () => sortClassesClockwise("poe1", poe1Classes),
+    [poe1Classes],
+  );
+
+  const sortedPoe2Classes = useMemo(
+    () => sortClassesClockwise("poe2", poe2Classes),
+    [poe2Classes],
+  );
+
+  const toggleBlankClasses = (game: GameId) => {
+    setOpenStartGame((prev) => {
+      const next = prev === game ? null : game;
+      if (next && isKo) void ensurePack(next);
+      return next;
+    });
     setError(null);
-    try {
-      await onLoadPoe2Classes();
-    } catch (err) {
-      setError(formatApiError(err, isKo));
-      setShowClasses(false);
-    }
   };
 
   // 데스크톱에서만 검색창 자동 포커스 (모바일 첫 진입 시 가상 키보드가 화면을 가리는 현상 방지)
@@ -168,8 +175,8 @@ export const HeroIndex: React.FC<Props> = ({
     if (!trimmed) {
       setError(
         t(
-          "PoB 공유코드, pobb.in 링크 또는 XML을 입력하거나 파일을 첨부해 주세요.",
-          "Paste a PoB share code, pobb.in URL, or XML — or attach a .xml / .txt file.",
+          "PoB 공유코드, pobb.in / Maxroll / poe.ninja 링크, XML 또는 .build 파일을 입력·첨부해 주세요.",
+          "Paste a PoB share code, pobb.in / Maxroll / poe.ninja URL, XML, or attach a .build / .xml / .txt file.",
         ),
       );
       inputRef.current?.focus();
@@ -178,16 +185,7 @@ export const HeroIndex: React.FC<Props> = ({
     setLoadingMode(autoRecommend ? "recommend" : "open");
     setError(null);
     try {
-      const kind = detectInputKind(trimmed);
-      const shareCode = kind === "share-url" ? extractShareCodeFromHash(trimmed) : null;
-      const payload =
-        shareCode
-          ? { code: shareCode, game: "auto" as const }
-          : kind === "url"
-            ? { url: trimmed, game: "auto" as const }
-            : kind === "xml"
-              ? { xml: trimmed, game: "auto" as const }
-              : { code: trimmed, game: "auto" as const };
+      const payload = resolveBuildImportPayload(trimmed, { game: "auto" });
       const next = await api.importBuild(payload);
       onLoaded(next, autoRecommend);
     } catch (err) {
@@ -225,15 +223,16 @@ export const HeroIndex: React.FC<Props> = ({
     }
   };
 
-  // 팝업 없이 1클릭으로 빈 빌드 즉시 시작 (직업·전직은 패시브 트리 내에서 바로 선택 가능)
-  const startBlankBuild = async (game: GameId) => {
+  // 팝업 없이 1클릭으로 빈 빌드 즉시 시작 (PoE1/PoE2 모두 하단 캐릭터 선택 후 전직은 트리 내에서 선택)
+  const startBlankBuild = async (game: GameId, className: string) => {
     setLoadingMode(game === "poe2" ? "blank-poe2" : "blank-poe1");
+    setStartingBlankClass({ game, className });
     setError(null);
     try {
       const next = await api.newBuild({
         game,
-        className: game === "poe2" ? poe2Class : "Scion",
-        ascendancy: game === "poe2" ? poe2Ascendancy : "None",
+        className,
+        ascendancy: "None",
         level: 90,
         name: isKo ? "새 빌드" : "New Build",
       });
@@ -242,12 +241,13 @@ export const HeroIndex: React.FC<Props> = ({
       setError(formatApiError(err, isKo));
     } finally {
       setLoadingMode(null);
+      setStartingBlankClass(null);
     }
   };
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void submitQuery(true);
+    void submitQuery(false);
   };
 
   return (
@@ -264,7 +264,7 @@ export const HeroIndex: React.FC<Props> = ({
         e.preventDefault();
         setDragging(false);
         const file = e.dataTransfer.files?.[0];
-        if (file) void submitFile(file, true);
+        if (file) void submitFile(file, false);
       }}
     >
       {/* 동작 줄이기가 켜져 있으면 첫 렌더부터 정적 배경을 사용해 Three.js 로딩을 피한다. */}
@@ -274,7 +274,7 @@ export const HeroIndex: React.FC<Props> = ({
         <AstrolabeErrorBoundary>
           <Suspense fallback={<AstrolabeNebulaBackdrop />}>
             <PoeAstrolabeCanvas
-              detectedKind={detected}
+              detectedKind={detected === "build" ? "xml" : detected}
               isFocused={omniboxFocused}
               isDragging={dragging}
               isBusy={busy}
@@ -282,59 +282,6 @@ export const HeroIndex: React.FC<Props> = ({
           </Suspense>
         </AstrolabeErrorBoundary>
       )}
-
-      {/* 상단 미니멀 헤더 (우측 상단 ENG / KOR 토글 포함) */}
-      <header className="index-nav">
-        <div className="index-brand">
-          <PoeBrandEmblem size={18} className="index-brand-emblem" />
-          <span className="index-brand-wordmark">{BRAND_NAME}</span>
-          <span
-            className="brand-beta-badge"
-            title={t("현재 베타 버전으로 제공 중입니다", "Currently in Beta")}
-          >
-            {BRAND_STAGE}
-          </span>
-          <span className="index-brand-sep" aria-hidden="true" />
-          <span className="index-brand-tag">{BRAND_SUBTITLE}</span>
-        </div>
-
-        <div className="index-nav-right">
-          <div
-            className="index-engine-group"
-            title={t("로컬 PoB 엔진 연결 상태", "Local PoB engine status")}
-          >
-            <span className={`index-engine-pill ${gamesAvailable.poe1 ? "on" : ""}`}>
-              <i /> PoE 1
-            </span>
-            <span className={`index-engine-pill ${gamesAvailable.poe2 ? "on" : ""}`}>
-              <i /> PoE 2
-            </span>
-          </div>
-          <span className="topbar-sep" aria-hidden="true" />
-          {onOpenFeedback && (
-            <div className="topbar-icon-group">
-              <button
-                type="button"
-                className="topbar-icon-btn"
-                onClick={() => onOpenFeedback("bug")}
-                aria-label={t("버그 제보 및 건의사항", "Bug Report & Suggestions")}
-                title={t("버그 제보 · 기능 건의", "Report a bug or suggest a feature")}
-              >
-                <PoeFeedbackScrollIcon size={15} />
-              </button>
-            </div>
-          )}
-          <DbLink onOpen={onOpenDb} />
-          {onOpenMyBuilds && (
-            <AccountControl
-              auth={auth}
-              buildCount={accountBuilds.length}
-              onOpenBuilds={onOpenMyBuilds}
-            />
-          )}
-          <LangToggle />
-        </div>
-      </header>
 
       {/* 중앙 검색 포털 (장식 없는 정통 PoE 스톤/브론즈 타이포그래피) */}
       <main className="index-center">
@@ -390,24 +337,28 @@ export const HeroIndex: React.FC<Props> = ({
               onFocus={() => setOmniboxFocused(true)}
               onBlur={() => setOmniboxFocused(false)}
               placeholder={t(
-                "피오비 입력창 (PoB 공유코드 · pobb.in 링크 · XML — PoE1 OR PoE2 지원)",
-                "Paste PoB code, pobb.in URL, or XML (PoE1 OR PoE2 supported)",
+                "피오비 입력창 (공유코드 · pobb.in / Maxroll / poe.ninja 링크 · XML · .build — PoE1/2)",
+                "Paste PoB code, pobb.in / Maxroll / poe.ninja URL, XML, or .build JSON (PoE1/2)",
               )}
               aria-label={t(
-                "PoB 공유코드, pobb.in 링크 또는 XML 입력 (PoE1 OR PoE2 지원)",
-                "Paste PoB code, pobb.in URL, or XML (PoE1 OR PoE2 supported)",
+                "PoB 공유코드, 외부 공유 링크, XML 또는 .build 입력 (PoE1 OR PoE2 지원)",
+                "Paste PoB code, external share URL, XML, or .build JSON (PoE1 OR PoE2 supported)",
               )}
             />
 
             {detected !== "empty" && (
-              <span className={`omnibox-kind kind-${detected === "share-url" ? "url" : detected}`}>
+              <span
+                className={`omnibox-kind kind-${detected === "share-url" ? "url" : detected === "build" ? "xml" : detected}`}
+              >
                 {detected === "share-url"
                   ? t("공유 링크", "Share URL")
                   : detected === "url"
-                    ? "pobb.in"
+                    ? detectExternalUrlBadge(query)
                     : detected === "xml"
                       ? "XML"
-                      : t("PoB 코드", "PoB Code")}
+                      : detected === "build"
+                        ? ".build"
+                        : t("PoB 코드", "PoB Code")}
               </span>
             )}
 
@@ -429,11 +380,11 @@ export const HeroIndex: React.FC<Props> = ({
             <input
               ref={fileRef}
               type="file"
-              accept=".xml,.txt"
+              accept={BUILD_FILE_ACCEPT}
               style={{ display: "none" }}
               onChange={(e) => {
                 const file = e.target.files?.[0];
-                if (file) void submitFile(file, true);
+                if (file) void submitFile(file, false);
                 e.currentTarget.value = "";
               }}
             />
@@ -442,20 +393,20 @@ export const HeroIndex: React.FC<Props> = ({
               type="button"
               className="omnibox-icon-btn"
               disabled={busy}
-              title={t(".xml / .txt 파일 첨부", "Attach .xml / .txt file")}
+              title={t(".xml / .txt / .build 파일 첨부", "Attach .xml / .txt / .build file")}
               onClick={() => fileRef.current?.click()}
             >
               <Paperclip size={16} />
             </button>
 
             <button type="submit" className="omnibox-submit" disabled={busy}>
-              {loadingMode === "recommend" ? (
+              {loadingMode === "open" || loadingMode === "recommend" ? (
                 <>
-                  <Loader2 size={14} className="spin" /> {t("분석 중...", "Analyzing...")}
+                  <Loader2 size={14} className="spin" /> {t("여는 중...", "Opening...")}
                 </>
               ) : (
                 <>
-                  <span>{t("빌드 검증 · 핵심 추천", "Analyze & Recommend")}</span>
+                  <span>{t("빌드 열기", "Open Build")}</span>
                   <ArrowRight size={14} />
                 </>
               )}
@@ -468,31 +419,19 @@ export const HeroIndex: React.FC<Props> = ({
               type="button"
               className="ghost-action"
               disabled={busy}
-              onClick={() => void submitQuery(false)}
-            >
-              {loadingMode === "open" ? (
-                <Loader2 size={13} className="spin" />
-              ) : (
-                <Wrench size={13} />
-              )}
-              <span>{t("웹 PoB로만 열기", "Open in Web PoB")}</span>
-            </button>
-
-            <button
-              type="button"
-              className="ghost-action"
-              disabled={busy}
               onClick={() => fileRef.current?.click()}
             >
               <Paperclip size={13} />
-              <span>{t(".xml / .txt 파일 첨부", "Attach .xml / .txt")}</span>
+              <span>{t(".xml / .txt / .build 첨부", "Attach .xml / .txt / .build")}</span>
             </button>
 
             <button
               type="button"
-              className="ghost-action"
+              className={`ghost-action ${openStartGame === "poe1" ? "is-active" : ""}`}
               disabled={busy || !gamesAvailable.poe1}
-              onClick={() => void startBlankBuild("poe1")}
+              aria-expanded={openStartGame === "poe1"}
+              aria-controls="poe-start-classes"
+              onClick={() => toggleBlankClasses("poe1")}
             >
               {loadingMode === "blank-poe1" ? (
                 <Loader2 size={13} className="spin" />
@@ -505,9 +444,11 @@ export const HeroIndex: React.FC<Props> = ({
             {gamesAvailable.poe2 && (
               <button
                 type="button"
-                className="ghost-action"
+                className={`ghost-action ${openStartGame === "poe2" ? "is-active" : ""}`}
                 disabled={busy}
-                onClick={() => void startBlankBuild("poe2")}
+                aria-expanded={openStartGame === "poe2"}
+                aria-controls="poe-start-classes"
+                onClick={() => toggleBlankClasses("poe2")}
               >
                 {loadingMode === "blank-poe2" ? (
                   <Loader2 size={13} className="spin" />
@@ -517,79 +458,84 @@ export const HeroIndex: React.FC<Props> = ({
                 <span>{t("PoE 2 빈 빌드", "Blank PoE 2")}</span>
               </button>
             )}
-            {gamesAvailable.poe2 && (
-              <button type="button" className="ghost-action" disabled={busy}
-                aria-expanded={showClasses} aria-controls="poe2-start-classes"
-                onClick={() => void toggleClasses()}>
-                {t("PoE 2 직업 선택", "Choose PoE 2 class")}
-              </button>
-            )}
           </div>
-          {showClasses && gamesAvailable.poe2 && (
-            <div id="poe2-start-classes" className="poe2-start-classes">
-              {poe2Classes ? <>
-                <label>{t("직업", "Class")}
-                  <select value={poe2Class} disabled={busy} onChange={(e) => {
-                    setPoe2Class(e.target.value);
-                    setPoe2Ascendancy("None");
-                  }}>
-                    {poe2Classes.map((c) => (
-                      <option key={c.name} value={c.name}>{translateClass("poe2", c.name).text}</option>
-                    ))}
-                  </select>
-                </label>
-                <label>{t("전직", "Ascendancy")}
-                  <select value={poe2Ascendancy} disabled={busy} onChange={(e) => setPoe2Ascendancy(e.target.value)}>
-                    <option value="None">{t("미전직", "None")}</option>
-                    {poe2Classes.find((c) => c.name === poe2Class)?.ascendancies.map((a) => (
-                      <option key={a.name} value={a.name}>{translateClass("poe2", a.name).text}</option>
-                    ))}
-                  </select>
-                </label>
-                {/* 선택한 직업·전직으로 바로 1.0 패시브 트리 시작 */}
-                <button
-                  type="button"
-                  className="poe2-start-go"
-                  disabled={busy}
-                  onClick={() => void startBlankBuild("poe2")}
-                >
-                  {loadingMode === "blank-poe2" ? (
-                    <Loader2 size={12} className="spin" />
-                  ) : (
-                    <Plus size={12} />
-                  )}
-                  <span>{t("이 직업으로 시작", "Start")}</span>
-                </button>
-              </> : <span role="status">{t("직업 목록을 불러오는 중…", "Loading classes…")}</span>}
-            </div>
-          )}
+          {openStartGame &&
+            ((openStartGame === "poe1" && gamesAvailable.poe1) ||
+              (openStartGame === "poe2" && gamesAvailable.poe2)) &&
+            (() => {
+              const startGame = openStartGame;
+              const classList = startGame === "poe2" ? sortedPoe2Classes : sortedPoe1Classes;
+              const isPortrait = startGame === "poe1";
+              return (
+                <div id="poe-start-classes" className="poe2-start-classes">
+                  <div className="poe2-start-classes-head">
+                    <span>
+                      {startGame === "poe2"
+                        ? t(
+                            "시작할 PoE 2 캐릭터를 선택하세요 (전직은 빌드 진입 후 트리에서 선택)",
+                            "Pick a PoE 2 character to start (choose ascendancy inside the build)",
+                          )
+                        : t(
+                            "시작할 PoE 1 캐릭터를 선택하세요 (전직은 빌드 진입 후 트리에서 선택)",
+                            "Pick a PoE 1 character to start (choose ascendancy inside the build)",
+                          )}
+                    </span>
+                  </div>
+                  <div
+                    className="poe2-start-class-grid"
+                    style={
+                      {
+                        "--poe2-class-cols": Math.max(1, Math.ceil(classList.length / 2)),
+                      } as React.CSSProperties
+                    }
+                  >
+                    {classList.map((c) => {
+                      const isStarting =
+                        startingBlankClass?.game === startGame &&
+                        startingBlankClass?.className === c.name &&
+                        (loadingMode === "blank-poe1" || loadingMode === "blank-poe2");
+                      const iconUrl = getClassEmblem(startGame, c.name);
+                      const translated = translateClass(startGame, c.name).text;
+                      const label =
+                        isKo && translated === c.name
+                          ? getClassFallbackKo(c.name)
+                          : translated;
+                      return (
+                        <button
+                          key={`${startGame}:${c.name}`}
+                          type="button"
+                          className="poe2-start-go"
+                          disabled={busy}
+                          onClick={() => void startBlankBuild(startGame, c.name)}
+                        >
+                          {isStarting ? (
+                            <Loader2 size={18} className="spin" />
+                          ) : iconUrl ? (
+                            <img
+                              src={iconUrl}
+                              alt=""
+                              className={`poe2-start-class-icon ${isPortrait ? "is-portrait" : ""}`}
+                              width={28}
+                              height={28}
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Plus size={14} />
+                          )}
+                          <span>{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
 
-          {serverCapacity && (serverCapacity.workersFull || serverCapacity.recommendFull) && (
-            <div className="capacity-notice-banner" role="status" style={{ marginTop: 12 }}>
-              <strong>
-                {serverCapacity.workersFull
-                  ? t(
-                      `현재 PoB 계산 요청이 순간 몰려 대기 중입니다 (연산 워커 ${serverCapacity.workersActive}/${serverCapacity.workersLimit} 가동 중)`,
-                      `PoB calculation engines are momentarily busy (${serverCapacity.workersActive}/${serverCapacity.workersLimit} workers active)`,
-                    )
-                  : t(
-                      `현재 자동 추천 대기열이 가득 찼습니다 (${serverCapacity.recommendRunning}건 분석 중 · 대기 ${serverCapacity.recommendQueued}/${serverCapacity.recommendMaxQueued})`,
-                      `Auto-recommend queue is currently full (${serverCapacity.recommendRunning} running · ${serverCapacity.recommendQueued}/${serverCapacity.recommendMaxQueued} queued)`,
-                    )}
-              </strong>
-              <span>
-                {serverCapacity.workersFull
-                  ? t(
-                      "접속 인원 제한이 아니라 동시 연산 워커가 바쁜 상태이며, 보통 몇 초 안에 바로 처리됩니다. 잠시 후 다시 시도해 주세요.",
-                      "This reflects simultaneous PoB calculation slots (not a visitor cap) and usually clears within a few seconds. Please retry shortly.",
-                    )
-                  : t(
-                      "지금은 자동 빌드 추천을 바로 시작할 수 없습니다. '웹 PoB로만 열기'와 트리·장비 편집은 이용 가능하며, 추천은 잠시 후 다시 시도해 주세요.",
-                      "New auto-recommendations are temporarily unavailable. You can still use 'Open in Web PoB' to edit passives and gear, then retry recommendation shortly.",
-                    )}
-              </span>
-            </div>
-          )}
+          <CapacityNoticeBanner
+            serverCapacity={serverCapacity}
+            context="home"
+            style={{ marginTop: 12 }}
+          />
 
           {error && <div className="error-banner" style={{ marginTop: 12 }}>{error}</div>}
 
@@ -607,15 +553,6 @@ export const HeroIndex: React.FC<Props> = ({
                     `My Account Builds (${accountBuilds.length}/${auth.buildLimit})`,
                   )}
                 </span>
-                {onOpenMyBuilds && (
-                  <button
-                    type="button"
-                    className="index-account-manage-btn"
-                    onClick={onOpenMyBuilds}
-                  >
-                    {t("전체 관리", "Manage All")}
-                  </button>
-                )}
               </div>
               <div className="index-recent-grid">
                 {accountBuilds.slice(0, 6).map((entry) => {
@@ -626,45 +563,31 @@ export const HeroIndex: React.FC<Props> = ({
                       : entry.summary?.className ?? "";
                   const roleLabel = roleRaw ? translateClass(entry.game, roleRaw).text : "";
                   return (
-                    <div
+                    <BuildEntryCard
                       key={entry.sessionId}
-                      className={`index-recent-card is-account ${isItemBusy ? "is-loading" : ""}`}
-                    >
-                      <button
-                        type="button"
-                        className="index-recent-main"
-                        disabled={busy}
-                        onClick={async () => {
-                          setLoadingMode("recent");
-                          setLoadingRecentSid(entry.sessionId);
-                          setError(null);
-                          try {
-                            await onOpenAccountBuild(entry);
-                          } catch (err) {
-                            setError(formatApiError(err, isKo));
-                          } finally {
-                            setLoadingMode(null);
-                            setLoadingRecentSid(null);
-                          }
-                        }}
-                        title={t(`${entry.name} 이어서 편집`, `Continue editing ${entry.name}`)}
-                      >
-                        <div className="index-recent-top">
-                          <span className={`game-badge ${entry.game}`}>
-                            {entry.game === "poe2" ? "PoE 2" : "PoE 1"}
-                          </span>
-                          <span className="index-recent-name">{entry.name}</span>
-                          {isItemBusy && <Loader2 size={12} className="spin" />}
-                        </div>
-                        <div className="index-recent-meta">
-                          <span>
-                            Lv.{entry.summary?.level ?? 90}
-                            {roleLabel ? ` · ${roleLabel}` : ""}
-                          </span>
-                          <span>{formatRelativeTime(entry.updatedAt * 1000, isKo)}</span>
-                        </div>
-                      </button>
-                    </div>
+                      game={entry.game}
+                      name={entry.name}
+                      level={entry.summary?.level ?? 90}
+                      roleLabel={roleLabel}
+                      updatedAtMs={entry.updatedAt * 1000}
+                      variant="account"
+                      isLoading={isItemBusy}
+                      disabled={busy}
+                      title={t(`${entry.name} 이어서 편집`, `Continue editing ${entry.name}`)}
+                      onOpen={async () => {
+                        setLoadingMode("recent");
+                        setLoadingRecentSid(entry.sessionId);
+                        setError(null);
+                        try {
+                          await onOpenAccountBuild(entry);
+                        } catch (err) {
+                          setError(formatApiError(err, isKo));
+                        } finally {
+                          setLoadingMode(null);
+                          setLoadingRecentSid(null);
+                        }
+                      }}
+                    />
                   );
                 })}
               </div>
@@ -702,49 +625,20 @@ export const HeroIndex: React.FC<Props> = ({
                         ? translateClass(entry.game, entry.className).text
                         : "";
                   return (
-                    <div
+                    <BuildEntryCard
                       key={entry.sessionId}
-                      className={`index-recent-card ${isItemBusy ? "is-loading" : ""}`}
-                    >
-                      <button
-                        type="button"
-                        className="index-recent-main"
-                        disabled={busy}
-                        onClick={() => void handleResumeRecentClick(entry)}
-                        title={t(
-                          `${entry.name} 이어서 열기`,
-                          `Resume ${entry.name}`,
-                        )}
-                      >
-                        <div className="index-recent-top">
-                          <span className={`game-badge ${entry.game}`}>
-                            {entry.game === "poe2" ? "PoE 2" : "PoE 1"}
-                          </span>
-                          <span className="index-recent-name">{entry.name}</span>
-                          {isItemBusy && <Loader2 size={12} className="spin" />}
-                        </div>
-                        <div className="index-recent-meta">
-                          <span>
-                            Lv.{entry.level}
-                            {roleLabel ? ` · ${roleLabel}` : ""}
-                          </span>
-                          <span>{formatRelativeTime(entry.updatedAt, isKo)}</span>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        className="index-recent-remove"
-                        disabled={busy}
-                        title={t("최근 목록에서 제거", "Remove from recent list")}
-                        aria-label={t("최근 목록에서 제거", "Remove from recent list")}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onRemoveRecent(entry.sessionId);
-                        }}
-                      >
-                        <X size={11} />
-                      </button>
-                    </div>
+                      game={entry.game}
+                      name={entry.name}
+                      level={entry.level}
+                      roleLabel={roleLabel}
+                      updatedAtMs={entry.updatedAt}
+                      variant="recent"
+                      isLoading={isItemBusy}
+                      disabled={busy}
+                      title={t(`${entry.name} 이어서 열기`, `Resume ${entry.name}`)}
+                      onOpen={() => void handleResumeRecentClick(entry)}
+                      onRemove={() => onRemoveRecent(entry.sessionId)}
+                    />
                   );
                 })}
               </div>
@@ -772,8 +666,8 @@ export const HeroIndex: React.FC<Props> = ({
       <footer className="index-footer">
         <span>
           {t(
-            "로컬 Path of Building 1 & 2 실측 계산 엔진 기반 · 공유코드 / XML / pobb.in 자동 판별",
-            "Powered by native Path of Building 1 & 2 calculation engines · Auto-detects Share Code / XML / pobb.in",
+            "로컬 Path of Building 1 & 2 실측 계산 엔진 기반 · 공유코드 / XML / .build / pobb.in · Maxroll · poe.ninja 자동 판별",
+            "Powered by native Path of Building 1 & 2 engines · Auto-detects Share Code / XML / .build / pobb.in / Maxroll / poe.ninja",
           )}
         </span>
         {onOpenFeedback && (
@@ -798,9 +692,7 @@ export const HeroIndex: React.FC<Props> = ({
           {t("이용약관", "Terms")}
         </a>
         {/* GGG 공식 제3자 앱 면책 문구 (최하단 소형 표기) */}
-        <div className="index-ggg-disclaimer">
-          This product isn&apos;t affiliated with or endorsed by Grinding Gear Games in any way.
-        </div>
+        <GggDisclaimer className="index-ggg-disclaimer" />
       </footer>
 
       {dragging && (
@@ -808,11 +700,11 @@ export const HeroIndex: React.FC<Props> = ({
           <div className="index-drop-box">
             <FileCode2 size={32} color="#c8a567" />
             <strong>
-              {t("여기에 PoB .xml / .txt 파일을 놓으세요", "Drop your PoB .xml / .txt file here")}
+              {t("여기에 PoB .xml / .txt / .build 파일을 놓으세요", "Drop your PoB .xml / .txt / .build file here")}
             </strong>
             <span>
               {t(
-                "PoE 1 / PoE 2 자동 판별 후 즉시 분석을 시작합니다",
+                "PoE 1 / PoE 2 자동 판별 후 빌드를 바로 엽니다",
                 "Automatically detects PoE 1 / PoE 2 and opens the build",
               )}
             </span>

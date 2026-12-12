@@ -113,6 +113,39 @@ export function formatApiError(err: unknown, isKo: boolean): string {
           ? `PoB calculation slots are momentarily busy due to high traffic. Please try again in ~${waitSec}s.`
           : "PoB calculation slots are momentarily busy due to high traffic. Please try again shortly.";
     }
+    if (err.code === "account_suspended") {
+      return isKo
+        ? "정지된 계정에서는 이 작업을 수행할 수 없습니다."
+        : "This action is unavailable for suspended accounts.";
+    }
+    if (err.code === "guide_forbidden") {
+      return isKo
+        ? "이 공략을 수정할 권한이 없습니다."
+        : "You do not have permission to edit this guide.";
+    }
+    if (err.code === "session_not_owned") {
+      return isKo
+        ? "공유된 원본 빌드는 바로 캡처할 수 없습니다. 먼저 [내 빌드로 복제]한 뒤 스냅샷을 캡처해 주세요."
+        : "Cannot capture a shared source build directly. Fork your own copy first, then capture.";
+    }
+    if (err.code === "guide_limit_reached") {
+      return isKo
+        ? err.message
+        : "Guide or stage storage limit reached. Please remove an unused guide or stage.";
+    }
+    if (err.code === "missing_title") {
+      return isKo ? "공략 제목을 입력해 주세요." : "Please enter a guide title before publishing.";
+    }
+    if (err.code === "missing_snapshot") {
+      return isKo
+        ? "최소 1개 이상의 단계에 빌드 스냅샷을 캡처해야 발행할 수 있습니다."
+        : "Capture a build snapshot in at least one stage before publishing.";
+    }
+    if (err.code === "snapshot_too_large") {
+      return isKo
+        ? "빌드 스냅샷 크기가 제한을 초과했습니다."
+        : "Captured build snapshot exceeds the maximum allowed size.";
+    }
     if (err.code === "session_read_only" || err.status === 403) {
       return isKo
         ? "공유된 원본 빌드는 직접 수정할 수 없습니다. 복사본으로 복제해 편집해 주세요."
@@ -473,6 +506,12 @@ export const api = {
   exportSession: (sid: string) =>
     requestJson<{ game: GameId; code: string; xml: string; filename: string }>(
       `/api/sessions/${encodeURIComponent(sid)}/export`,
+    ),
+
+  exportPoE2Build: (sid: string) =>
+    requestJson<{ json: string; filename: string }>(
+      `/api/sessions/${encodeURIComponent(sid)}/export/build-planner`,
+      { cache: "no-store" },
     ),
 
   getStaticTreeLayout: (game: GameId, version?: string) =>

@@ -61,6 +61,7 @@ const isOffHandWeaponSlot = (slotName: string) =>
 
 interface Props {
   visible?: boolean;
+  readOnly?: boolean;
   state: BuildState;
   busy: boolean;
   initialSlot?: string | null;
@@ -249,6 +250,7 @@ const MiniSocketOverlay: React.FC<{ sockets: ItemSocketEntry[] }> = ({ sockets }
 
 export const ItemsTab: React.FC<Props> = ({
   visible = true,
+  readOnly = false,
   state,
   busy,
   initialSlot,
@@ -330,7 +332,7 @@ export const ItemsTab: React.FC<Props> = ({
   }, [activeCharRunes]);
 
   useEffect(() => {
-    if (!activeCharRunes || !selectedCharRuneSlot) return;
+    if (readOnly || !activeCharRunes || !selectedCharRuneSlot) return;
     if (charRuneChoicesBySlot?.sessionId === state.sessionId) return;
     const controller = new AbortController();
     setCharRuneLoading(true);
@@ -361,7 +363,7 @@ export const ItemsTab: React.FC<Props> = ({
     comparePasteSeq.current += 1;
     setComparePaste({ text, seq: comparePasteSeq.current });
   };
-  useItemTextPaste(openItemCompare, visible);
+  useItemTextPaste(openItemCompare, visible && !readOnly);
 
   // 다재다능한 대가 해제로 무기 세트 III가 비활성화되면 세트 III 보기·선택 슬롯을 활성 세트로 즉시 되돌린다.
   useEffect(() => {
@@ -633,7 +635,7 @@ export const ItemsTab: React.FC<Props> = ({
     setTargetRuneSockets(0);
     setRuneSelection([]);
     setSlotMetaState(null);
-    if (!inspectSlot) return;
+    if (readOnly || !inspectSlot) return;
     void api
       .slotDetail(state.sessionId, selectedSlot, signal)
       .then((res) => {
@@ -680,7 +682,7 @@ export const ItemsTab: React.FC<Props> = ({
   useEffect(() => {
     setSlotUniques([]);
     setSlotBases([]);
-    if (!inspectSlot) return;
+    if (readOnly || !inspectSlot) return;
     const key = `${state.game}:${selectedSlot}`;
     const cached = !dynamicSlot && slotCatalogues.get(key);
     if (cached) {
@@ -1153,13 +1155,21 @@ export const ItemsTab: React.FC<Props> = ({
           <div>
             <h4 className="panel-heading">{t("캐릭터 장비창", "Character Equipment")}</h4>
             <span className="paperdoll-sub">
-              {compact ? t("슬롯을 탭해 장비를 확인하거나 비교하세요.", "Tap a slot to inspect or compare equipment.") : t(
-                "슬롯 위에 잠시 멈추면 장비 정보를 확인할 수 있습니다. 클릭하면 룬이나 장비를 교체합니다.",
-                "Pause over a slot to preview its item. Click to edit runes or swap gear.",
-              )}
+              {readOnly
+                ? t(
+                    "슬롯 위에 마우스를 올리거나 클릭하면 장착 장비의 상세 툴팁을 확인할 수 있습니다.",
+                    "Hover or click any slot to inspect the equipped item's full tooltip.",
+                  )
+                : compact
+                  ? t("슬롯을 탭해 장비를 확인하거나 비교하세요.", "Tap a slot to inspect or compare equipment.")
+                  : t(
+                      "슬롯 위에 잠시 멈추면 장비 정보를 확인할 수 있습니다. 클릭하면 룬이나 장비를 교체합니다.",
+                      "Pause over a slot to preview its item. Click to edit runes or swap gear.",
+                    )}
             </span>
           </div>
           <div className="paperdoll-header-controls">
+            {!readOnly && (
             <button
               type="button"
               className="btn btn-sm item-cmp-open-btn"
@@ -1172,6 +1182,7 @@ export const ItemsTab: React.FC<Props> = ({
               <ClipboardPaste size={14} />
               <span>{t("아이템 복붙 비교", "Paste & Compare")}</span>
             </button>
+            )}
             <PresetControls scope="item" presets={state.presets} busy={Boolean(busy)}
               onSelect={onSelectPreset} onManage={onOpenPresetManager} />
             <div className="tree-ws-seg" role="group" aria-label={t("무기 세트 전환", "Weapon Set Switch")}>
@@ -1279,14 +1290,15 @@ export const ItemsTab: React.FC<Props> = ({
                         <input
                           type="checkbox"
                           checked={Boolean(slot.flaskActive)}
-                          disabled={busy}
+                          disabled={busy || readOnly}
                           title={t("전투 계산에 플라스크 활성 반영", "Include flask in calculations")}
                           onClick={(e) => e.stopPropagation()}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            if (readOnly) return;
                             void runAction(() =>
                               api.setFlaskActive(state.sessionId, slot.name, e.target.checked),
-                            )
-                          }
+                            );
+                          }}
                         />
                       )}
                     </div>
@@ -1353,14 +1365,15 @@ export const ItemsTab: React.FC<Props> = ({
                         <input
                           type="checkbox"
                           checked={Boolean(slot.flaskActive)}
-                          disabled={busy}
+                          disabled={busy || readOnly}
                           title={t("참 활성 반영", "Activate charm")}
                           onClick={(e) => e.stopPropagation()}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            if (readOnly) return;
                             void runAction(() =>
                               api.setFlaskActive(state.sessionId, slot.name, e.target.checked),
-                            )
-                          }
+                            );
+                          }}
                         />
                       )}
                     </div>
@@ -1535,7 +1548,7 @@ export const ItemsTab: React.FC<Props> = ({
               })}
             </div>
 
-            {selectedCharRuneSlot && (() => {
+            {!readOnly && selectedCharRuneSlot && (() => {
               const currentSlot = activeCharRunes.slots.find((s) => s.name === selectedCharRuneSlot);
               const allChoices =
                 charRuneChoicesBySlot?.sessionId === state.sessionId
@@ -1702,7 +1715,7 @@ export const ItemsTab: React.FC<Props> = ({
                 <Crosshair size={12} /> {t("트리에서 보기", "Show on Tree")}
               </button>
             )}
-            {currentSlotEntry?.item && (
+            {!readOnly && currentSlotEntry?.item && (
               <button
                 type="button"
                 className="btn btn-sm btn-danger"
@@ -1794,16 +1807,22 @@ export const ItemsTab: React.FC<Props> = ({
               className="empty-slot-art"
             />
             <div>
-              {t(
-                "장착된 아이템이 없습니다. 아래에서 유니크를 검색하거나 게임 내 아이템(Ctrl+C)을 붙여넣어 장착하세요.",
-                "No item equipped. Search a unique below or paste in-game Ctrl+C item text to equip.",
-              )}
+              {readOnly
+                ? t(
+                    "이 슬롯에는 장착된 아이템이 없습니다.",
+                    "No item equipped in this slot.",
+                  )
+                : t(
+                    "장착된 아이템이 없습니다. 아래에서 유니크를 검색하거나 게임 내 아이템(Ctrl+C)을 붙여넣어 장착하세요.",
+                    "No item equipped. Search a unique below or paste in-game Ctrl+C item text to equip.",
+                  )}
             </div>
           </div>
         )}
 
         {/* 장착 중인 고유 주얼·유니크의 변형(과대망상 주요 노드·무로부터 키스톤 등) 인라인 편집 */}
-        {mergedSelectedItem &&
+        {!readOnly &&
+          mergedSelectedItem &&
           mergedSelectedItem.raw &&
           hasConfigurableVariants(mergedSelectedItem) && (
             <UniqueVariantPicker
@@ -1817,7 +1836,7 @@ export const ItemsTab: React.FC<Props> = ({
           )}
 
         {/* PoE2 인게임 원형 룬 소켓 뚫기 & 비주얼 룬/소울코어 장착 작업대 */}
-        {state.profile.hasRunes && mergedSelectedItem?.raw && maxRuneSockets > 0 && (
+        {!readOnly && state.profile.hasRunes && mergedSelectedItem?.raw && maxRuneSockets > 0 && (
           <div className="rune-workbench-box">
             <div className="rune-workbench-head">
               <div className="rune-workbench-title">
@@ -2054,6 +2073,7 @@ export const ItemsTab: React.FC<Props> = ({
         )}
 
         {/* 장비 교체 서브탭 (유니크 검색 | 베이스 무기/장비 | Ctrl+C 텍스트 붙여넣기) */}
+        {!readOnly && (
         <div className="equip-switcher">
           <div className="equip-switcher-tabs is-three-col">
             <button
@@ -2333,6 +2353,7 @@ export const ItemsTab: React.FC<Props> = ({
             </div>
           )}
         </div>
+        )}
       </div>
 
       </TabDetailSurface>

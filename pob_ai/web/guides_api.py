@@ -1,0 +1,1245 @@
+"""빌드 공략 가이드 HTTP 라우트(Starlette)와 단계 스냅샷 캡처.
+
+- 열람(목록·상세·트리 레이아웃·OG 카드)은 SQLite와 정적 번들만 읽고 PoB 워커를 띄우지 않는다.
+- 작성(생성·초안·캡처·발행·내리기·삭제·내 가이드)은 같은 출처 요청 + Google 로그인 +
+  정지되지 않은 계정 + 작성자 본인만 받는다.
+- 단계 캡처는 작성자가 소유한 빌드 세션의 지금 상태를 읽는다. preset을 주면 먼저 그 프리셋으로
+  바꾸고(세션 편집 기록에 남는다), PoB가 그 전환으로 비운 장비 슬롯을 displaced로 알린다.
+- 단계 Fork는 발행본의 정제된 XML로 요청자 소유의 새 세션을 만든다. 원본 세션은 쓰지 않는다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Set
+from dataclasses import dataclass
+import gzip
+import hmac
+from html import escape
+import json
+import logging
+import math
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Any, overload
+from urllib.parse import quote
+
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.routing import Route
+
+from pob_ai.engine import Engine, EngineCommandError, EngineError, EngineStartupError
+
+from .auth_api import GoogleAuthController
+from .auth_store import UserRecord
+from .db_store import DbStore
+from .guides_store import (
+    GUIDE_GAMES,
+    GUIDE_ID_RE,
+    GUIDE_SORTS,
+    MAX_PAGE_SIZE,
+    PUBLISHED_VISIBILITIES,
+    SNAPSHOT_SCHEMA_VERSION,
+    STAGE_ID_RE,
+    TREE_VERSION_RE,
+    GuideDocumentError,
+    GuideLimitExceeded,
+    GuideNotFound,
+    GuidePublishError,
+    GuideRecord,
+    GuidesStore,
+    empty_guide_document,
+    new_stage,
+    normalize_guide_document,
+    sanitize_guide_xml,
+    validate_guide_links,
+)
+from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
+from .session_history import HistoryConflict
+from .session_store import SessionConflict, UserBuildLimitExceeded
+from .sessions import WebSession, WebSessionManager
+
+_LOG = logging.getLogger(__name__)
+
+LIKE_RATE_ACTION = "guide_like"
+MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+_MAX_DRAFT_BODY_BYTES = 8 * 1024 * 1024
+_MAX_SMALL_BODY_BYTES = 16 * 1024
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_PRESET_SET_FIELDS = (
+    ("treeSpecId", "tree_spec_id"),
+    ("skillSetId", "skill_set_id"),
+    ("itemSetId", "item_set_id"),
+    ("configSetId", "config_set_id"),
+)
+_GAME_LABELS = {"poe1": "PoE 1", "poe2": "PoE 2"}
+_PUBLIC_ORIGIN = "https://pobagent.com"
+_OG_TAGS = re.compile(
+    r"""<title\b[^>]*>.*?</title\s*>"""
+    r"""|<meta\b[^>]*\b(?:name|property)\s*=\s*["'](?:og:(?:title|description|url|type)|twitter:(?:title|description)|description|robots)["'][^>]*>"""
+    r"""|<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*>""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+@dataclass(frozen=True)
+class GuestOwnerCookies:
+    """server.py가 소유한 게스트 빌드 소유 쿠키 처리를 가이드 라우트에 넘긴다.
+
+    requester_hash: 요청 쿠키의 소유 토큰 해시(없으면 None)
+    issue: 기존 토큰을 쓰거나 새로 발급한 (토큰, 해시)
+    attach: 응답에 소유 쿠키를 붙인다
+    """
+
+    requester_hash: Callable[[Request], str | None]
+    issue: Callable[[Request], tuple[str, str]]
+    attach: Callable[[Response, Request, str], Response]
+
+
+@dataclass(frozen=True)
+class StageCapture:
+    """세션에서 읽은 단계 스냅샷, 정제한 XML, 전환으로 비워진 슬롯, 정적 트리 레이아웃."""
+
+    snapshot: dict[str, Any]
+    xml: str
+    displaced: list[str]
+    layout_etag: str
+    layout_gzipped: bytes
+
+
+class GuideSnapshotTooLarge(ValueError):
+    """캡처한 스냅샷이 저장 상한을 넘었다(HTTP 413)."""
+
+
+class SessionGone(LookupError):
+    """캡처하던 빌드 세션이 도중에 닫혔다(HTTP 404)."""
+
+
+def _error(message: str, status_code: int, code: str, **extra: Any) -> JSONResponse:
+    return JSONResponse(
+        {"error": message, "code": code, **extra},
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _not_found() -> JSONResponse:
+    return _error("가이드를 찾을 수 없습니다", 404, "guide_not_found")
+
+
+def _server_busy(retry_after: int = 10) -> JSONResponse:
+    return JSONResponse(
+        {
+            "code": "server_busy",
+            "error": (
+                "현재 동시 접속자가 많아 PoB 계산 슬롯이 모두 사용 중입니다. "
+                f"약 {retry_after}초 후 다시 시도해 주세요."
+            ),
+            "retryAfter": retry_after,
+        },
+        status_code=503,
+        headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+    )
+
+
+def _engine_failure(exc: Exception) -> JSONResponse:
+    """세션 엔진을 쓰는 요청의 실패를 HTTP 응답으로 바꾼다."""
+    if isinstance(exc, EngineStartupError) and "worker slots are in use" in str(exc):
+        return _server_busy()
+    if isinstance(exc, EngineCommandError):
+        return _error(exc.message, 400, exc.code)
+    if isinstance(exc, HistoryConflict):
+        return _error(str(exc), 409, exc.code)
+    if isinstance(exc, SessionConflict):
+        return _error(str(exc), 409, "session_conflict")
+    return _error(str(exc), 400, "engine_error")
+
+
+def _no_store(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(
+        payload,
+        status_code=status_code,
+        headers={"Cache-Control": "no-store", "Vary": "Cookie"},
+    )
+
+
+@overload
+def _ms(seconds: float) -> int: ...
+@overload
+def _ms(seconds: None) -> None: ...
+def _ms(seconds: float | None) -> int | None:
+    """저장은 초(float), 응답은 프론트 시간 표시에 맞춰 ms 정수다."""
+    return None if seconds is None else int(seconds * 1000)
+
+
+def _config_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, str)):
+        return str(value)
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _dynamic_tree_changes(
+    static_layout: dict[str, Any], dynamic_layout: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """빌드 레이아웃(spec.nodes)을 정적 레이아웃과 비교해 새로 생긴 노드(클러스터 등)와
+    설명이 바뀐 노드(타임리스·시간을 잃은 주얼, 마스터리 선택, 전직 치환 등)를 나눈다."""
+    base = {node["id"]: node for node in static_layout.get("nodes") or ()}
+    dynamic: dict[str, Any] = {}
+    modified: dict[str, Any] = {}
+    for node in dynamic_layout.get("nodes") or ():
+        original = base.get(node["id"])
+        if original is None:
+            dynamic[str(node["id"])] = node
+            continue
+        stats = list(node.get("stats") or ())
+        if node.get("name") != original.get("name") or stats != list(
+            original.get("stats") or ()
+        ):
+            modified[str(node["id"])] = {"name": node.get("name"), "stats": stats}
+    return dynamic, modified
+
+
+def build_stage_snapshot(
+    state: dict[str, Any],
+    *,
+    snapshot_id: str,
+    captured_at: float,
+    pob_version: str | None,
+    preset_label: str | None,
+    static_layout: dict[str, Any],
+    dynamic_layout: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """웹 세션 상태(BuildState)에서 워커 없이 다시 그릴 수 있는 단계 스냅샷을 만든다."""
+    summary = state["summary"]
+    tree = dict(state["tree"])
+    if dynamic_layout is not None:
+        dynamic, modified = _dynamic_tree_changes(static_layout, dynamic_layout)
+        if dynamic:
+            tree["dynamicNodes"] = dynamic
+        if modified:
+            tree["modifiedNodes"] = modified
+    warnings = state["warnings"]
+    unmodelled = state["validation"]["unmodelled"]
+    config = state.get("config") or {}
+    config_summary = [
+        f"{key}: {_config_value(value)}"
+        for key, value in sorted((config.get("changed") or {}).items())
+    ]
+    config_summary.extend(
+        f"custom: {line.strip()}"
+        for line in str(config.get("customMods") or "").splitlines()
+        if line.strip()
+    )
+    presets = state.get("presets") or {}
+    ascendancy = str(summary.get("ascendClassName") or "")
+    bloodline = str(summary.get("secondaryAscendClassName") or "")
+    tree_version = str(summary["treeVersion"])
+    snapshot: dict[str, Any] = {
+        "snapshotId": snapshot_id,
+        "schemaVersion": SNAPSHOT_SCHEMA_VERSION,
+        "capturedAt": _ms(captured_at),
+        "game": state["game"],
+        "pobVersion": pob_version,
+        "treeVersion": tree_version,
+        "layoutKey": f"{state['game']}/{tree_version}",
+        "className": str(summary["className"]),
+        "ascendancy": "" if ascendancy == "None" else ascendancy,
+        "level": summary["level"],
+        "mainSkill": str((state.get("mainSkill") or {}).get("name") or ""),
+        "presetLabel": preset_label or presets.get("activeLoadout") or None,
+        "configSummary": config_summary,
+        "stats": state["stats"],
+        "warnings": list(dict.fromkeys([*warnings["blocking"], *warnings["advice"]])),
+        "unsupportedLines": [
+            f"{source}: {line}" if source else str(line)
+            for source, lines in unmodelled.items()
+            for line in lines
+        ],
+        "tree": tree,
+        "skills": state["skills"],
+        "slots": state["slots"],
+        "hasCopyableXml": True,
+    }
+    if bloodline and bloodline != "None":
+        snapshot["bloodline"] = bloodline
+    if "characterRunes" in state:
+        snapshot["characterRunes"] = state["characterRunes"]
+    return snapshot
+
+
+def _preset_arguments(raw: Any) -> dict[str, Any] | None:
+    """capture-stage의 preset 본문을 engine.select_preset 인자로 바꾼다."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise GuideDocumentError("preset은 JSON 객체여야 합니다", field="preset")
+    arguments: dict[str, Any] = {}
+    loadout = raw.get("loadout")
+    if loadout is not None:
+        if not isinstance(loadout, str) or not loadout.strip():
+            raise GuideDocumentError(
+                "preset.loadout은 비어 있지 않은 문자열이어야 합니다",
+                field="preset.loadout",
+            )
+        arguments["loadout"] = loadout
+    for field, argument in _PRESET_SET_FIELDS:
+        value = raw.get(field)
+        if value is None:
+            continue
+        if type(value) is not int or value < 1:
+            raise GuideDocumentError(
+                f"preset.{field}는 1 이상의 정수여야 합니다", field=f"preset.{field}"
+            )
+        arguments[argument] = value
+    if not arguments:
+        raise GuideDocumentError(
+            "preset에 전환할 프리셋 이름 또는 세트 ID가 필요합니다", field="preset"
+        )
+    return arguments
+
+
+def _optional_label(raw: Any, field: str) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str) or len(raw.strip()) > 120:
+        raise GuideDocumentError(
+            f"{field}은(는) 120자 이하 문자열이어야 합니다", field=field
+        )
+    return " ".join(raw.split())
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    raw = request.headers.get("if-none-match")
+    if not raw:
+        return False
+    quoted = f'"{etag}"'
+    return any(
+        token.strip() in ("*", quoted, f"W/{quoted}") for token in raw.split(",")
+    )
+
+
+class GuidesController:
+    """가이드 라우트 묶음. server.py가 저장소·세션·인증·정적 DB·요청 한도를 넘겨 만든다."""
+
+    def __init__(
+        self,
+        store: GuidesStore,
+        *,
+        sessions: WebSessionManager,
+        auth: GoogleAuthController,
+        db_store: DbStore,
+        limits: ClientLimits,
+        owner_cookies: GuestOwnerCookies,
+        pob_version: Callable[[str], str | None],
+        public_mode: bool = False,
+    ) -> None:
+        if LIKE_RATE_ACTION not in limits.windows:
+            raise ValueError(
+                "ClientLimits에 'guide_like' 요청 한도가 없습니다 "
+                "(http_policy._PER_MINUTE에 추가해야 합니다)"
+            )
+        self._store = store
+        self._sessions = sessions
+        self._auth = auth
+        self._db_store = db_store
+        self._limits = limits
+        self._owner_cookies = owner_cookies
+        self._pob_version = pob_version
+        self._public_mode = public_mode
+        self._node_id_cache: dict[tuple[str, str], tuple[str, frozenset[int]]] = {}
+        self._node_id_lock = threading.Lock()
+
+    # -- 요청 주체 ----------------------------------------------------------
+
+    def _scheme(self, request: Request) -> str:
+        return "https" if self._public_mode else self._limits.scheme(request)
+
+    async def _writer(self, request: Request) -> UserRecord | JSONResponse:
+        """작성 요청의 주체: 같은 출처, 로그인, 정지되지 않은 계정."""
+        if not same_origin(request, self._scheme(request)):
+            return _error(
+                "다른 출처에서는 가이드를 다룰 수 없습니다", 403, "cross_origin"
+            )
+        user = await self._auth.resolve_user(request)
+        if user is None:
+            return _error("로그인이 필요합니다", 401, "auth_required")
+        if user.status != "active":
+            return _error(
+                "정지된 계정은 가이드를 작성할 수 없습니다", 403, "account_suspended"
+            )
+        return user
+
+    async def _owned_guide(
+        self, request: Request, *, documents: bool = False
+    ) -> tuple[UserRecord, GuideRecord] | JSONResponse:
+        user = await self._writer(request)
+        if isinstance(user, JSONResponse):
+            return user
+        guide_id = request.path_params["guide_id"]
+        if not GUIDE_ID_RE.fullmatch(guide_id):
+            return _not_found()
+        record = await asyncio.to_thread(
+            self._store.get_guide, guide_id, include_documents=documents
+        )
+        if record is None:
+            return _not_found()
+        if not hmac.compare_digest(record.author_user_id, user.user_id):
+            return _error("이 가이드를 수정할 권한이 없습니다", 403, "guide_forbidden")
+        return user, record
+
+    def _viewer_hash(self, request: Request, user: UserRecord | None) -> str:
+        """추천·조회 중복 판정 주체: 로그인 계정, 아니면 접속 주소."""
+        if user is not None:
+            return self._store.identity_hash("user", user.user_id)
+        return self._store.identity_hash("peer", self._limits.peer(request))
+
+    @staticmethod
+    def _is_author(record: GuideRecord, user: UserRecord | None) -> bool:
+        return user is not None and hmac.compare_digest(
+            record.author_user_id, user.user_id
+        )
+
+    def _owns_session(
+        self, request: Request, session: WebSession, user: UserRecord
+    ) -> bool:
+        return session.is_owned_by(
+            self._owner_cookies.requester_hash(request), user.user_id
+        )
+
+    # -- 응답 모양 ----------------------------------------------------------
+
+    def _author_profiles(
+        self, user_ids: list[str]
+    ) -> dict[str, tuple[str, str | None]]:
+        """작성자의 지금 닉네임·아바타(계정이 지워졌으면 이름만 대신한다)."""
+        profiles: dict[str, tuple[str, str | None]] = {}
+        for user_id in sorted(set(user_ids)):
+            detail = self._auth.store.get_user(user_id)
+            profiles[user_id] = (
+                (str(detail["displayName"]), detail["avatarUrl"])
+                if detail is not None
+                else ("알 수 없는 작성자", None)
+            )
+        return profiles
+
+    @staticmethod
+    def _summary(
+        record: GuideRecord,
+        meta: dict[str, Any],
+        author: tuple[str, str | None],
+    ) -> dict[str, Any]:
+        return {
+            "guideId": record.guide_id,
+            "game": record.game,
+            "visibility": record.visibility,
+            "title": meta["title"],
+            "subtitle": meta["subtitle"],
+            "authorName": author[0],
+            "authorAvatarUrl": author[1],
+            "className": meta["className"],
+            "ascendancy": meta["ascendancy"],
+            "mainSkill": meta["mainSkill"],
+            "patchVersion": meta["patchVersion"],
+            "tags": meta["tags"],
+            "ratings": meta["ratings"],
+            "stageCount": meta["stageCount"],
+            "keyStats": meta["keyStats"],
+            "views": record.views,
+            "likes": record.likes,
+            "createdAt": _ms(record.created_at),
+            "updatedAt": _ms(record.updated_at),
+            "publishedAt": _ms(record.published_at),
+        }
+
+    def _detail(
+        self,
+        record: GuideRecord,
+        *,
+        is_author: bool,
+        liked: bool,
+        author: tuple[str, str | None],
+    ) -> dict[str, Any]:
+        """GuideDetail. 작성자가 아니면 발행본만, 작성자면 발행본(없으면 초안)과 초안을 준다."""
+        if is_author:
+            document = (
+                record.published if record.published is not None else record.draft
+            )
+            meta = record.published_meta or record.draft_meta
+            draft = record.draft
+        else:
+            document = record.published
+            meta = record.published_meta or {}
+            draft = None
+        return {
+            **self._summary(record, meta, author),
+            "document": document,
+            "draftDocument": draft,
+            "likedByMe": liked,
+        }
+
+    async def _detail_for(
+        self, request: Request, record: GuideRecord, user: UserRecord
+    ) -> dict[str, Any]:
+        """작성자 본인 요청(작성 라우트) 뒤에 돌려줄 GuideDetail."""
+        liked = await asyncio.to_thread(
+            self._store.has_liked, record.guide_id, self._viewer_hash(request, user)
+        )
+        return self._detail(
+            record,
+            is_author=True,
+            liked=liked,
+            author=(user.display_name, user.avatar_url),
+        )
+
+    # -- 트리 레이아웃 --------------------------------------------------------
+
+    def _node_ids(
+        self, game: str, version: str, etag: str, load: Callable[[], bytes]
+    ) -> frozenset[int]:
+        key = (game, version)
+        with self._node_id_lock:
+            cached = self._node_id_cache.get(key)
+        if cached is not None and cached[0] == etag:
+            return cached[1]
+        layout = json.loads(load())
+        ids = frozenset(
+            node["id"]
+            for node in layout.get("nodes") or ()
+            if isinstance(node, dict) and type(node.get("id")) is int
+        )
+        with self._node_id_lock:
+            self._node_id_cache[key] = (etag, ids)
+        return ids
+
+    def _layout_node_ids(self, game: str) -> Callable[[str | None], Set[int] | None]:
+        """링크 검증용: 버전별 정적 노드 ID 집합. None 버전은 현재 정적 DB 번들 버전이다."""
+
+        def lookup(version: str | None) -> Set[int] | None:
+            if version is None:
+                bundled = self._db_store.get_tree_layout_blob(game)  # type: ignore[arg-type]
+                if bundled is None:
+                    return None
+                bundled_version, blob = bundled
+                return self._node_ids(
+                    game, bundled_version, blob.etag, lambda: blob.raw
+                )
+            etag = self._store.tree_layout_etag(game, version)
+            if etag is None:
+                return None
+
+            def load() -> bytes:
+                archived = self._store.get_tree_layout(game, version)
+                if archived is None:
+                    raise RuntimeError(f"트리 레이아웃 {game}/{version}이 사라졌습니다")
+                return gzip.decompress(archived[1])
+
+            return self._node_ids(game, version, etag, load)
+
+        return lookup
+
+    # -- 캡처 ---------------------------------------------------------------
+
+    def _capture(
+        self,
+        session: WebSession,
+        *,
+        preset: dict[str, Any] | None,
+        preset_label: str,
+    ) -> StageCapture:
+        """세션 락 하나 안에서 상태·저장된 XML·트리 레이아웃을 함께 읽어 서로 어긋나지 않게 한다."""
+        displaced: list[str] = []
+        with self._sessions.use_engine(session):
+            # snapshot_state는 프리셋별 트리 스탬프도 채운다. 프리셋 전환(edit "preset")에 필요하다.
+            state = self._sessions.snapshot_state(session)
+            if preset is not None:
+                emptied: list[str] = []
+
+                def apply(engine: Engine) -> None:
+                    changed = engine.select_preset(**preset)
+                    emptied.extend(str(slot) for slot in changed["displaced"])
+
+                state = self._sessions.edit(session, "preset", apply)
+                displaced = emptied
+            build = session.checkpoint()
+            static_layout = self._sessions.get_session_tree_layout(
+                session, include_dynamic=False
+            )
+            layout_blob = self._sessions.get_session_tree_layout_blob(
+                session, include_dynamic=False
+            )
+            dynamic_layout = (
+                self._sessions.get_session_tree_layout(session, include_dynamic=True)
+                if state["tree"]["hasDynamicNodes"]
+                else None
+            )
+        if str(static_layout.get("treeVersion")) != str(
+            state["summary"]["treeVersion"]
+        ):
+            raise EngineError("세션 트리 버전과 레이아웃 버전이 다릅니다")
+        snapshot = build_stage_snapshot(
+            state,
+            snapshot_id=secrets.token_hex(8),
+            captured_at=time.time(),
+            pob_version=self._pob_version(session.game),
+            preset_label=preset_label or None,
+            static_layout=static_layout,
+            dynamic_layout=dynamic_layout,
+        )
+        size = len(
+            json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode()
+        )
+        if size > MAX_SNAPSHOT_BYTES:
+            raise GuideSnapshotTooLarge(
+                f"단계 스냅샷이 너무 큽니다({size:,}바이트, 최대 {MAX_SNAPSHOT_BYTES:,}바이트)"
+            )
+        return StageCapture(
+            snapshot=snapshot,
+            xml=sanitize_guide_xml(build.xml),
+            displaced=displaced,
+            layout_etag=layout_blob.etag,
+            layout_gzipped=layout_blob.gzipped,
+        )
+
+    def _archive_layout(self, capture: StageCapture) -> None:
+        """스냅샷 트리 버전의 정적 레이아웃을 가이드 저장소에 남긴다(워커 없는 열람용)."""
+        self._store.put_tree_layout(
+            capture.snapshot["game"],
+            capture.snapshot["treeVersion"],
+            etag=capture.layout_etag,
+            gzipped=capture.layout_gzipped,
+        )
+
+    async def _owned_session(
+        self, request: Request, user: UserRecord, raw_sid: Any, game: str, *, field: str
+    ) -> WebSession | JSONResponse:
+        if not isinstance(raw_sid, str) or not _SESSION_ID_RE.fullmatch(raw_sid):
+            return _error(
+                f"{field} 형식이 올바르지 않습니다",
+                422,
+                "invalid_document",
+                field=field,
+            )
+        try:
+            session = await asyncio.to_thread(self._sessions.get, raw_sid)
+        except KeyError:
+            return _error("빌드 세션을 찾을 수 없습니다", 404, "session_not_found")
+        if session.game != game:
+            return _error("가이드와 빌드의 게임이 다릅니다", 422, "game_mismatch")
+        if not self._owns_session(request, session, user):
+            return _error(
+                "내 빌드만 캡처할 수 있습니다. 공유 빌드는 복사본을 만든 뒤 캡처하세요.",
+                403,
+                "session_not_owned",
+            )
+        return session
+
+    async def _run_capture(
+        self,
+        session: WebSession,
+        *,
+        preset: dict[str, Any] | None,
+        preset_label: str,
+    ) -> StageCapture:
+        try:
+            capture = await asyncio.to_thread(
+                self._capture, session, preset=preset, preset_label=preset_label
+            )
+        except KeyError:
+            # 세션 API는 캡처 도중 닫힌 세션을 KeyError로 알린다. 그 밖의 KeyError는 버그다.
+            if session.closed:
+                raise SessionGone(session.session_id) from None
+            raise
+        await asyncio.to_thread(self._archive_layout, capture)
+        return capture
+
+    # -- 라우트: 열람 --------------------------------------------------------
+
+    async def list_guides_ep(self, request: Request) -> JSONResponse:
+        params = request.query_params
+        game = params.get("game") or None
+        sort = params.get("sort") or "latest"
+        page_raw = params.get("page") or "1"
+        size_raw = params.get("pageSize") or "20"
+        class_name = (params.get("className") or "").strip()
+        ascendancy = (params.get("ascendancy") or "").strip()
+        tag = (params.get("tag") or "").strip()
+        query = (params.get("q") or "").strip()
+        if (
+            (game is not None and game not in GUIDE_GAMES)
+            or sort not in GUIDE_SORTS
+            or not page_raw.isdecimal()
+            or not size_raw.isdecimal()
+            or not 1 <= int(page_raw) <= 1000
+            or not 1 <= int(size_raw) <= MAX_PAGE_SIZE
+            or len(class_name) > 60
+            or len(ascendancy) > 60
+            or len(tag) > 24
+            or len(query) > 80
+        ):
+            return _error("가이드 목록 조건이 올바르지 않습니다", 400, "invalid_query")
+        page, page_size = int(page_raw), int(size_raw)
+        directory = await asyncio.to_thread(
+            self._store.public_directory,
+            game=game,
+            class_name=class_name or None,
+            ascendancy=ascendancy or None,
+            tag=tag or None,
+            query=query,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+        )
+        profiles = await asyncio.to_thread(
+            self._author_profiles, [r.author_user_id for r in directory.records]
+        )
+        items = [
+            {
+                **self._summary(r, r.published_meta or {}, profiles[r.author_user_id]),
+                **directory.previews[r.guide_id],
+            }
+            for r in directory.records
+        ]
+        return JSONResponse(
+            {
+                "items": items,
+                "total": directory.total,
+                "page": page,
+                "pageSize": page_size,
+                "facets": directory.facets,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def my_guides_ep(self, request: Request) -> JSONResponse:
+        user = await self._writer(request)
+        if isinstance(user, JSONResponse):
+            return user
+        records = await asyncio.to_thread(self._store.list_by_author, user.user_id)
+        author = (user.display_name, user.avatar_url)
+        items = [
+            {
+                **self._summary(r, r.draft_meta, author),
+                "hasDraft": True,
+                "hasPublished": r.has_published,
+                "hasUnpublishedChanges": r.has_unpublished_changes,
+                "sourceSessionId": r.source_session_id,
+            }
+            for r in records
+        ]
+        return _no_store({"items": items})
+
+    async def get_guide_ep(self, request: Request) -> JSONResponse:
+        guide_id = request.path_params["guide_id"]
+        if not GUIDE_ID_RE.fullmatch(guide_id):
+            return _not_found()
+        user = await self._auth.resolve_user(request)
+        record = await asyncio.to_thread(
+            self._store.get_guide, guide_id, include_documents=True
+        )
+        if record is None:
+            return _not_found()
+        is_author = self._is_author(record, user)
+        if not is_author and not record.is_readable_by_public:
+            return _not_found()
+        viewer = self._viewer_hash(request, user)
+        views_added = 0
+        if not is_author:
+            counted = await asyncio.to_thread(self._store.record_view, guide_id, viewer)
+            views_added = int(counted)
+        liked = await asyncio.to_thread(self._store.has_liked, guide_id, viewer)
+        profiles = await asyncio.to_thread(
+            self._author_profiles, [record.author_user_id]
+        )
+        detail = self._detail(
+            record,
+            is_author=is_author,
+            liked=liked,
+            author=profiles[record.author_user_id],
+        )
+        detail["views"] = record.views + views_added
+        return _no_store(
+            {
+                "guide": detail,
+                "canEdit": is_author and user is not None and user.status == "active",
+                "hasUnpublishedChanges": is_author and record.has_unpublished_changes,
+            }
+        )
+
+    async def tree_layout_ep(self, request: Request) -> Response:
+        """스냅샷 트리 버전의 정적 레이아웃. 가이드 저장소에 보관한 것만 읽는다(워커 없음)."""
+        guide_id = request.path_params["guide_id"]
+        version = request.path_params["tree_version"]
+        if not GUIDE_ID_RE.fullmatch(guide_id) or not TREE_VERSION_RE.fullmatch(
+            version
+        ):
+            return _not_found()
+        record = await asyncio.to_thread(self._store.get_guide, guide_id)
+        if record is None:
+            return _not_found()
+        if not record.is_readable_by_public:
+            user = await self._auth.resolve_user(request)
+            if not self._is_author(record, user):
+                return _not_found()
+        archived = await asyncio.to_thread(
+            self._store.get_tree_layout, record.game, version
+        )
+        if archived is None:
+            return _error(
+                "이 트리 버전의 레이아웃이 없습니다", 404, "tree_layout_unavailable"
+            )
+        etag, gzipped = archived
+        headers = {
+            "Cache-Control": "public, max-age=3600",
+            "ETag": f'"{etag}"',
+            "Vary": "Accept-Encoding",
+        }
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers=headers)
+        if "gzip" in request.headers.get("accept-encoding", "").lower():
+            headers["Content-Encoding"] = "gzip"
+            return Response(gzipped, media_type="application/json", headers=headers)
+        raw = await asyncio.to_thread(gzip.decompress, gzipped)
+        return Response(raw, media_type="application/json", headers=headers)
+
+    # -- 라우트: 작성 --------------------------------------------------------
+
+    async def _json_body(
+        self, request: Request, limit: int
+    ) -> dict[str, Any] | JSONResponse:
+        try:
+            body = await read_json_body(request, limit=limit)
+        except JsonBodyError as exc:
+            return _error(str(exc.detail), exc.status_code, "invalid_body")
+        if not isinstance(body, dict):
+            return _error("요청 본문은 JSON 객체여야 합니다", 400, "invalid_body")
+        return body
+
+    async def _guarded(
+        self, action: Callable[[], Awaitable[JSONResponse]]
+    ) -> JSONResponse:
+        """작성 라우트 공통 예외 → HTTP 응답 변환."""
+        try:
+            return await action()
+        except GuideDocumentError as exc:
+            return _error(str(exc), 422, "invalid_document", field=exc.field)
+        except GuidePublishError as exc:
+            extra = (
+                {"brokenLinks": exc.broken_links} if exc.code == "broken_links" else {}
+            )
+            return _error(str(exc), 422, exc.code, **extra)
+        except GuideLimitExceeded as exc:
+            return _error(str(exc), 409, "guide_limit_reached")
+        except GuideSnapshotTooLarge as exc:
+            return _error(str(exc), 413, "snapshot_too_large")
+        except UserBuildLimitExceeded as exc:
+            return _error(str(exc), 409, "user_build_limit_reached")
+        except GuideNotFound:
+            return _not_found()
+        except SessionGone:
+            return _error("빌드 세션을 찾을 수 없습니다", 404, "session_not_found")
+        except (
+            EngineError,
+            HistoryConflict,
+            SessionConflict,
+        ) as exc:
+            return _engine_failure(exc)
+
+    async def create_guide_ep(self, request: Request) -> JSONResponse:
+        if limited := self._limits.check(request, "new"):
+            return limited
+        user = await self._writer(request)
+        if isinstance(user, JSONResponse):
+            return user
+        body = await self._json_body(request, _MAX_SMALL_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+
+        async def create() -> JSONResponse:
+            game = body.get("game")
+            if game not in GUIDE_GAMES:
+                raise GuideDocumentError(
+                    "game은 poe1 또는 poe2여야 합니다", field="game"
+                )
+            document = normalize_guide_document(
+                {**empty_guide_document(), "title": body.get("title")}, snapshots={}
+            )
+            stage_title = _optional_label(
+                body.get("initialPresetName"), "initialPresetName"
+            )
+            source_sid = body.get("sourceSessionId")
+            stage_xml: dict[str, str] = {}
+            if source_sid is not None:
+                session = await self._owned_session(
+                    request, user, source_sid, game, field="sourceSessionId"
+                )
+                if isinstance(session, JSONResponse):
+                    return session
+                capture = await self._run_capture(
+                    session, preset=None, preset_label=stage_title
+                )
+                snapshot = capture.snapshot
+                stage = new_stage("stage-1", title=stage_title)
+                stage["snapshotId"] = snapshot["snapshotId"]
+                stage["linkedPresetName"] = snapshot["presetLabel"]
+                document["stages"] = [stage]
+                document["snapshots"] = {snapshot["snapshotId"]: snapshot}
+                stage_xml[snapshot["snapshotId"]] = capture.xml
+            record = await asyncio.to_thread(
+                self._store.create_guide,
+                author_user_id=user.user_id,
+                game=game,
+                source_session_id=source_sid,
+                document=document,
+                stage_xml=stage_xml,
+            )
+            detail = await self._detail_for(request, record, user)
+            return _no_store({"guideId": record.guide_id, "guide": detail}, 201)
+
+        return await self._guarded(create)
+
+    async def save_draft_ep(self, request: Request) -> JSONResponse:
+        owned = await self._owned_guide(request)
+        if isinstance(owned, JSONResponse):
+            return owned
+        user, record = owned
+        body = await self._json_body(request, _MAX_DRAFT_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+
+        async def save() -> JSONResponse:
+            if "document" not in body:
+                raise GuideDocumentError("document가 필요합니다", field="document")
+            saved = await asyncio.to_thread(
+                self._store.save_draft, record.guide_id, body["document"]
+            )
+            detail = await self._detail_for(request, saved, user)
+            return _no_store({"guide": detail, "updatedAt": _ms(saved.updated_at)})
+
+        return await self._guarded(save)
+
+    async def capture_stage_ep(self, request: Request) -> JSONResponse:
+        if limited := self._limits.check(request, "import"):
+            return limited
+        owned = await self._owned_guide(request)
+        if isinstance(owned, JSONResponse):
+            return owned
+        user, record = owned
+        body = await self._json_body(request, _MAX_SMALL_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+
+        async def capture_stage() -> JSONResponse:
+            stage_id = body.get("stageId")
+            if not isinstance(stage_id, str) or not STAGE_ID_RE.fullmatch(stage_id):
+                raise GuideDocumentError(
+                    "stageId 형식이 올바르지 않습니다", field="stageId"
+                )
+            preset = _preset_arguments(body.get("preset"))
+            label = _optional_label(body.get("presetLabel"), "presetLabel")
+            session = await self._owned_session(
+                request, user, body.get("sessionId"), record.game, field="sessionId"
+            )
+            if isinstance(session, JSONResponse):
+                return session
+            capture = await self._run_capture(
+                session, preset=preset, preset_label=label
+            )
+            saved = await asyncio.to_thread(
+                self._store.put_stage_snapshot,
+                record.guide_id,
+                stage_id=stage_id,
+                snapshot=capture.snapshot,
+                xml_text=capture.xml,
+                stage_title=label,
+            )
+            detail = await self._detail_for(request, saved, user)
+            return _no_store(
+                {
+                    "snapshot": capture.snapshot,
+                    "displaced": capture.displaced,
+                    "guide": detail,
+                }
+            )
+
+        return await self._guarded(capture_stage)
+
+    def _publish_check(self, game: str) -> Callable[[dict[str, Any]], None]:
+        layout_node_ids = self._layout_node_ids(game)
+
+        def check(draft: dict[str, Any]) -> None:
+            if not str(draft.get("title") or "").strip():
+                raise GuidePublishError(
+                    "missing_title", "제목을 입력해야 발행할 수 있습니다"
+                )
+            if not draft.get("snapshots"):
+                raise GuidePublishError(
+                    "missing_snapshot",
+                    "캡처한 단계가 하나 이상 있어야 발행할 수 있습니다",
+                )
+            broken = validate_guide_links(
+                draft, self._db_store, game=game, layout_node_ids=layout_node_ids
+            )
+            if broken:
+                raise GuidePublishError(
+                    "broken_links",
+                    f"깨진 링크 {len(broken)}개를 고쳐야 발행할 수 있습니다",
+                    broken_links=broken,
+                )
+
+        return check
+
+    async def publish_ep(self, request: Request) -> JSONResponse:
+        owned = await self._owned_guide(request)
+        if isinstance(owned, JSONResponse):
+            return owned
+        user, record = owned
+        body = await self._json_body(request, _MAX_SMALL_BODY_BYTES)
+        if isinstance(body, JSONResponse):
+            return body
+
+        async def publish() -> JSONResponse:
+            visibility = body.get("visibility")
+            if visibility not in PUBLISHED_VISIBILITIES:
+                raise GuideDocumentError(
+                    "visibility는 public 또는 unlisted여야 합니다", field="visibility"
+                )
+            published = await asyncio.to_thread(
+                self._store.publish,
+                record.guide_id,
+                visibility=visibility,
+                check=self._publish_check(record.game),
+            )
+            detail = await self._detail_for(request, published, user)
+            return _no_store(
+                {"guide": detail, "publishedAt": _ms(published.published_at)}
+            )
+
+        return await self._guarded(publish)
+
+    async def unpublish_ep(self, request: Request) -> JSONResponse:
+        owned = await self._owned_guide(request)
+        if isinstance(owned, JSONResponse):
+            return owned
+        user, record = owned
+
+        async def unpublish() -> JSONResponse:
+            updated = await asyncio.to_thread(self._store.unpublish, record.guide_id)
+            return _no_store({"guide": await self._detail_for(request, updated, user)})
+
+        return await self._guarded(unpublish)
+
+    async def delete_guide_ep(self, request: Request) -> JSONResponse:
+        owned = await self._owned_guide(request)
+        if isinstance(owned, JSONResponse):
+            return owned
+        _, record = owned
+        deleted = await asyncio.to_thread(self._store.delete_guide, record.guide_id)
+        if not deleted:
+            return _not_found()
+        return _no_store({"deleted": True})
+
+    # -- 라우트: 독자 행동 ----------------------------------------------------
+
+    async def like_ep(self, request: Request) -> JSONResponse:
+        if limited := self._limits.check(request, LIKE_RATE_ACTION):
+            return limited
+        if not same_origin(request, self._scheme(request)):
+            return _error("다른 출처에서는 추천할 수 없습니다", 403, "cross_origin")
+        guide_id = request.path_params["guide_id"]
+        if not GUIDE_ID_RE.fullmatch(guide_id):
+            return _not_found()
+        user = await self._auth.resolve_user(request)
+        if user is not None and user.status != "active":
+            return _error("정지된 계정은 추천할 수 없습니다", 403, "account_suspended")
+        record = await asyncio.to_thread(self._store.get_guide, guide_id)
+        if record is None or not record.is_readable_by_public:
+            return _not_found()
+        if self._is_author(record, user):
+            return _error("자기 가이드는 추천할 수 없습니다", 403, "own_guide")
+        try:
+            liked, likes = await asyncio.to_thread(
+                self._store.toggle_like, guide_id, self._viewer_hash(request, user)
+            )
+        except GuideNotFound:
+            return _not_found()
+        return _no_store({"liked": liked, "likes": likes})
+
+    async def fork_stage_ep(self, request: Request) -> Response:
+        if limited := self._limits.check(request, "import"):
+            return limited
+        guide_id = request.path_params["guide_id"]
+        stage_id = request.path_params["stage_id"]
+        if not GUIDE_ID_RE.fullmatch(guide_id) or not STAGE_ID_RE.fullmatch(stage_id):
+            return _not_found()
+        user = await self._auth.resolve_user(request)
+        record = await asyncio.to_thread(
+            self._store.get_guide, guide_id, include_documents=True
+        )
+        if record is None or record.published is None:
+            return _not_found()
+        if not record.is_readable_by_public and not self._is_author(record, user):
+            return _not_found()
+        document = record.published
+        stage = next((s for s in document["stages"] if s["stageId"] == stage_id), None)
+        if stage is None:
+            return _error("발행본에 그 단계가 없습니다", 404, "stage_not_found")
+        snapshot_id = stage.get("snapshotId")
+        if not snapshot_id:
+            return _error(
+                "그 단계에는 캡처한 빌드가 없습니다", 404, "stage_has_no_snapshot"
+            )
+        xml = await asyncio.to_thread(
+            self._store.stage_xml, guide_id, snapshot_id, published=True
+        )
+        if xml is None:
+            # 발행할 때 스냅샷과 XML을 함께 복사한다. 없으면 저장소가 깨진 것이다.
+            raise RuntimeError(f"발행된 단계 XML이 없습니다: {guide_id}/{snapshot_id}")
+        name = (
+            " · ".join(part for part in (document["title"], stage["title"]) if part)[
+                :120
+            ]
+            or "Guide Build"
+        )
+        owner_token, owner_hash = self._owner_cookies.issue(request)
+        try:
+            session = await asyncio.to_thread(
+                self._sessions.create_from_xml,
+                xml,
+                game=record.game,  # type: ignore[arg-type]
+                name=name,
+                owner_hash=owner_hash,
+                owner_user_id=user.user_id if user is not None else None,
+            )
+        except UserBuildLimitExceeded as exc:
+            return _error(str(exc), 409, "user_build_limit_reached")
+        except (EngineError, HistoryConflict, SessionConflict) as exc:
+            return _engine_failure(exc)
+        response = JSONResponse(
+            {
+                "sessionId": session.session_id,
+                "game": session.game,
+                "url": f"/b/{session.session_id}",
+            },
+            status_code=201,
+            headers={
+                "Cache-Control": "no-store",
+                "X-PoB-Session-Access": "owner",
+                "X-PoB-Session-Scope": "account" if user is not None else "guest",
+            },
+        )
+        return self._owner_cookies.attach(response, request, owner_token)
+
+    # -- OG 카드 -------------------------------------------------------------
+
+    def render_guide_og_page(
+        self, index_html: Path, guide_id: str
+    ) -> HTMLResponse | None:
+        """/g/<id> 공유 카드: 발행본 메타데이터로 SPA head를 바꾼다. 볼 수 없는 가이드는 None."""
+        if not GUIDE_ID_RE.fullmatch(guide_id):
+            return None
+        try:
+            record = self._store.get_guide(guide_id)
+            if (
+                record is None
+                or not record.is_readable_by_public
+                or record.published_meta is None
+            ):
+                return None
+            meta = record.published_meta
+            character = meta["ascendancy"] or meta["className"]
+            label = " · ".join(
+                part
+                for part in (
+                    f"[{_GAME_LABELS[record.game]}]",
+                    character,
+                    meta["mainSkill"],
+                )
+                if part
+            )
+            title = escape(f"{meta['title']} — {label} 공략 | PoB Agent")
+            stats = meta["keyStats"]
+            parts = [
+                f"{caption} {_card_number(stats[key])}"
+                for key, caption in (
+                    ("dps", "DPS"),
+                    ("ehp", "EHP"),
+                    ("life", "Life"),
+                    ("es", "ES"),
+                )
+                if key in stats
+            ]
+            description = escape(
+                " · ".join(
+                    part for part in (meta["subtitle"], " · ".join(parts)) if part
+                )
+                or label
+            )
+            url = f"{_PUBLIC_ORIGIN}/g/" + quote(guide_id, safe="")
+            tags = (
+                f"<title>{title}</title>\n"
+                f'<meta name="description" content="{description}" />\n'
+                f'<meta property="og:type" content="article" />\n'
+                f'<meta property="og:title" content="{title}" />\n'
+                f'<meta property="og:description" content="{description}" />\n'
+                f'<meta property="og:url" content="{url}" />\n'
+                f'<meta name="twitter:title" content="{title}" />\n'
+                f'<meta name="twitter:description" content="{description}" />\n'
+                f'<link rel="canonical" href="{url}" />\n'
+            )
+            if record.visibility == "unlisted":
+                tags += '<meta name="robots" content="noindex" />\n'
+            head, end, body = index_html.read_text(encoding="utf-8").partition(
+                "</head>"
+            )
+            return HTMLResponse(
+                _OG_TAGS.sub("", head) + tags + end + body,
+                headers={"Cache-Control": "no-store"},
+            )
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError) as exc:
+            _LOG.warning("Guide card unavailable (%s)", type(exc).__name__)
+            return None
+
+    def routes(self) -> list[Route]:
+        return [
+            Route("/api/guides", self.list_guides_ep, methods=["GET"]),
+            Route("/api/guides", self.create_guide_ep, methods=["POST"]),
+            Route("/api/me/guides", self.my_guides_ep, methods=["GET"]),
+            Route("/api/guides/{guide_id}", self.get_guide_ep, methods=["GET"]),
+            Route("/api/guides/{guide_id}", self.delete_guide_ep, methods=["DELETE"]),
+            Route(
+                "/api/guides/{guide_id}/tree-layout/{tree_version}",
+                self.tree_layout_ep,
+                methods=["GET"],
+            ),
+            Route("/api/guides/{guide_id}/draft", self.save_draft_ep, methods=["PUT"]),
+            Route(
+                "/api/guides/{guide_id}/capture-stage",
+                self.capture_stage_ep,
+                methods=["POST"],
+            ),
+            Route("/api/guides/{guide_id}/publish", self.publish_ep, methods=["POST"]),
+            Route(
+                "/api/guides/{guide_id}/unpublish", self.unpublish_ep, methods=["POST"]
+            ),
+            Route("/api/guides/{guide_id}/like", self.like_ep, methods=["POST"]),
+            Route(
+                "/api/guides/{guide_id}/stages/{stage_id}/fork",
+                self.fork_stage_ep,
+                methods=["POST"],
+            ),
+        ]
+
+
+def _card_number(value: float) -> str:
+    if not math.isfinite(value):
+        return "-"
+    for unit, scale in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if abs(value) >= scale:
+            return f"{value / scale:.1f}{unit}"
+    return f"{value:,.0f}"

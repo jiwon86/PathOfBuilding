@@ -4,7 +4,7 @@ import React, { useRef, useState } from "react";
 import { FileUp, Link2, Sparkles, Upload } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import { extractShareCodeFromHash } from "../sessionStorage";
+import { BUILD_FILE_ACCEPT, resolveBuildImportPayload } from "../buildInput";
 import type { BuildState, GameId, GameSelection } from "../types";
 
 interface Props {
@@ -63,30 +63,34 @@ export const ImportPanel: React.FC<Props> = ({
         const trimmed = codeText.trim();
         if (!trimmed) {
           throw new Error(
-            t("PoB 공유코드 또는 XML을 붙여넣으세요.", "Paste a PoB share code or XML."),
+            t("PoB 공유코드, XML 또는 .build JSON을 붙여넣으세요.", "Paste a PoB share code, XML, or .build JSON."),
           );
         }
-        const hashCode = extractShareCodeFromHash(trimmed);
-        const isXml = !hashCode && trimmed.startsWith("<");
-        const state = await api.importBuild({
-          ...(hashCode ? { code: hashCode } : isXml ? { xml: trimmed } : { code: trimmed }),
-          game,
-          name: buildName.trim() || undefined,
-        });
+        const state = await api.importBuild(
+          resolveBuildImportPayload(trimmed, {
+            game,
+            name: buildName,
+            mode: "code",
+          }),
+        );
         onLoaded(state, autoRecommend);
       } else if (mode === "url") {
         const trimmedUrl = urlText.trim();
         if (!trimmedUrl) {
           throw new Error(
-            t("pobb.in URL 또는 웹 공유 링크를 입력하세요.", "Enter a pobb.in or share URL."),
+            t(
+              "pobb.in, Maxroll(/poe2/pob), poe.ninja, pob.codes 또는 웹 공유 링크를 입력하세요.",
+              "Enter a pobb.in, Maxroll (/poe2/pob), poe.ninja, pob.codes, or share URL.",
+            ),
           );
         }
-        const hashCode = extractShareCodeFromHash(trimmedUrl);
-        const state = await api.importBuild({
-          ...(hashCode ? { code: hashCode } : { url: trimmedUrl }),
-          game,
-          name: buildName.trim() || undefined,
-        });
+        const state = await api.importBuild(
+          resolveBuildImportPayload(trimmedUrl, {
+            game,
+            name: buildName,
+            mode: "url",
+          }),
+        );
         onLoaded(state, autoRecommend);
       } else if (mode === "new") {
         const state = await api.newBuild({
@@ -138,14 +142,14 @@ export const ImportPanel: React.FC<Props> = ({
           className={`btn btn-sm ${mode === "url" ? "btn-gold" : ""}`}
           onClick={() => setMode("url")}
         >
-          <Link2 size={14} /> pobb.in URL
+          <Link2 size={14} /> {t("외부 공유 URL", "External URL")}
         </button>
         <button
           type="button"
           className={`btn btn-sm ${mode === "file" ? "btn-gold" : ""}`}
           onClick={() => setMode("file")}
         >
-          <FileUp size={14} /> {t(".xml / .txt 파일 첨부", "Attach .xml / .txt")}
+          <FileUp size={14} /> {t(".xml / .txt / .build 첨부", "Attach .xml / .txt / .build")}
         </button>
         <button
           type="button"
@@ -192,8 +196,8 @@ export const ImportPanel: React.FC<Props> = ({
         <textarea
           className="textarea-field"
           placeholder={t(
-            "PoB 공유코드(eNr...) 또는 XML 텍스트를 여기에 붙여넣으세요...",
-            "Paste PoB share code (eNr...) or raw XML here...",
+            "PoB 공유코드(eNr...), XML 또는 PoE 2 인게임 .build JSON을 여기에 붙여넣으세요...",
+            "Paste PoB share code (eNr...), raw XML, or PoE 2 .build JSON here...",
           )}
           value={codeText}
           onChange={(e) => setCodeText(e.target.value)}
@@ -203,7 +207,7 @@ export const ImportPanel: React.FC<Props> = ({
       {mode === "url" && (
         <input
           className="input-field"
-          placeholder="https://pobb.in/..."
+          placeholder="https://pobb.in/... | https://maxroll.gg/poe2/pob/... | https://poe.ninja/poe2/pob/..."
           value={urlText}
           onChange={(e) => setUrlText(e.target.value)}
         />
@@ -229,24 +233,24 @@ export const ImportPanel: React.FC<Props> = ({
           <div style={{ fontWeight: 600 }}>
             {isKo ? (
               <>
-                여기에 PoB <code>.xml</code> 또는 공유코드 <code>.txt</code> 파일을 드래그하거나 클릭해 선택하세요
+                여기에 PoB <code>.xml</code>, <code>.txt</code> 또는 인게임 <code>.build</code> 파일을 드래그하거나 클릭해 선택하세요
               </>
             ) : (
               <>
-                Drag &amp; drop or click to choose a PoB <code>.xml</code> or share-code <code>.txt</code> file
+                Drag &amp; drop or click to choose a PoB <code>.xml</code>, <code>.txt</code>, or <code>.build</code> file
               </>
             )}
           </div>
           <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
             {t(
-              "PoE 1 (<PathOfBuilding>)과 PoE 2 (<PathOfBuilding2>)를 자동으로 판별합니다.",
-              "Automatically detects PoE 1 (<PathOfBuilding>) and PoE 2 (<PathOfBuilding2>).",
+              "PoE 1 (<PathOfBuilding>), PoE 2 (<PathOfBuilding2>) 및 PoE 2 인게임 .build JSON을 자동으로 판별합니다.",
+              "Automatically detects PoE 1 (<PathOfBuilding>), PoE 2 (<PathOfBuilding2>), and PoE 2 in-game .build JSON.",
             )}
           </div>
           <input
             ref={fileRef}
             type="file"
-            accept=".xml,.txt"
+            accept={BUILD_FILE_ACCEPT}
             style={{ display: "none" }}
             onChange={(e) => {
               const f = e.target.files?.[0];

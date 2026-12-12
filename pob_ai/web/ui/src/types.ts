@@ -490,6 +490,15 @@ export interface BuildState {
   sessionId: string;
   game: GameId;
   history?: SessionHistoryInfo;
+  importNotice?: {
+    kind: "poe2_build_planner";
+    allocatedPassives: number;
+    skippedPassives: number;
+    importedSkills: number;
+    skippedSkills: number;
+    equippedUniques: number;
+    rareSlotNotes: number;
+  };
   profile: {
     equipmentSlots: string[];
     flaskSlots: string[];

@@ -6,12 +6,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import poe2KeystonesUrl from "../assets/sprites/poe2_keystones.webp";
+import { computeNebulaSize, computeRenderPixelRatio, createFrameSchedule } from "./astrolabeRendering";
 
-// 모바일/저사양 GPU에서 고성능 MSAA 컨텍스트 생성이 거절될 때 단계적으로 안전한 옵션으로 재시도
+// 성좌 간선·노드 선명도(MSAA)는 유지하되 불필요한 depth/stencil 버퍼와 외장 GPU 강제 부스트("high-performance")는 피한다.
 function createResilientWebGLRenderer(): THREE.WebGLRenderer | null {
   const attempts: THREE.WebGLRendererParameters[] = [
-    { antialias: true, alpha: false, powerPreference: "high-performance" },
-    { antialias: false, alpha: false, powerPreference: "default" },
+    { antialias: true, alpha: false, depth: false, stencil: false, powerPreference: "default" },
+    { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: "default" },
     { antialias: false, alpha: false, failIfMajorPerformanceCaveat: false },
   ];
   for (const opts of attempts) {
@@ -23,6 +24,9 @@ function createResilientWebGLRenderer(): THREE.WebGLRenderer | null {
   }
   return null;
 }
+
+const TARGET_FPS = 60;
+const NEBULA_TARGET_FPS = 15;
 
 export type AstrolabeDetectedKind = "empty" | "url" | "share-url" | "xml" | "code";
 
@@ -429,7 +433,7 @@ function findPathWithBranches(
 }
 
 // ============================================================================
-// GLSL 셰이더 1: 풀스크린 다크 성운 + 활성화된 키스톤의 고유 색상이 성운 안개로 스며드는 광원 확산
+// GLSL 셰이더 1A: 오프스크린 저해상도·15fps용 5옥타브 도메인 워핑 성운 노이즈 생성
 // ============================================================================
 const NEBULA_VERT = /* glsl */ `
   varying vec2 vUv;
@@ -439,16 +443,9 @@ const NEBULA_VERT = /* glsl */ `
   }
 `;
 
-const NEBULA_FRAG = /* glsl */ `
+const NEBULA_CLOUD_FRAG = /* glsl */ `
   uniform float uTime;
   uniform vec2 uResolution;
-  uniform vec2 uPointerUv;
-  uniform float uEnergy;
-  uniform vec3 uAccent;
-  // 최대 4개 활성 키스톤의 화면 UV 좌표(xy)와 발광 강도(z), 고유 색상
-  uniform vec3 uKsScreen[4];
-  uniform vec3 uKsPrimary[4];
-  uniform vec3 uKsSecondary[4];
   varying vec2 vUv;
 
   float hash(vec2 p) {
@@ -486,6 +483,31 @@ const NEBULA_FRAG = /* glsl */ `
     vec2 q = vec2(fbm(centered * 1.45 + vec2(t, -t * 0.6)), fbm(centered * 1.45 + vec2(-t * 0.7, t * 0.8)));
     float neb = fbm(centered * 1.95 + q * 1.6 - vec2(0.0, t * 0.35));
 
+    gl_FragColor = vec4(neb, 0.0, 0.0, 1.0);
+  }
+`;
+
+// ============================================================================
+// GLSL 셰이더 1B: 풀스크린 합성 (오프스크린 성운 텍스처 샘플 + 키스톤 고유색 광원 확산 + 비네트)
+// ============================================================================
+const NEBULA_FRAG = /* glsl */ `
+  uniform sampler2D uNebulaTex;
+  uniform float uTime;
+  uniform vec2 uResolution;
+  uniform vec2 uPointerUv;
+  uniform float uEnergy;
+  uniform vec3 uAccent;
+  // 최대 4개 활성 키스톤의 화면 UV 좌표(xy)와 발광 강도(z), 고유 색상
+  uniform vec3 uKsScreen[4];
+  uniform vec3 uKsPrimary[4];
+  uniform vec3 uKsSecondary[4];
+  varying vec2 vUv;
+
+  void main() {
+    vec2 aspect = vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
+    vec2 centered = (vUv - 0.5) * aspect;
+    float neb = texture2D(uNebulaTex, vUv).r;
+
     vec3 abyss = vec3(0.022, 0.020, 0.028);
     vec3 astralSlate = vec3(0.050, 0.064, 0.108);
     vec3 bronzeDust = mix(vec3(0.17, 0.118, 0.058), uAccent * 0.24, 0.22);
@@ -499,14 +521,16 @@ const NEBULA_FRAG = /* glsl */ `
       float strength = uKsScreen[i].z;
       if (strength > 0.001) {
         vec2 d = (vUv - uKsScreen[i].xy) * aspect;
-        float dist = length(d);
-        float ang = atan(d.y, d.x);
-        float cloudMod = 0.45 + 0.85 * neb;
-        float dualMix = clamp(0.5 + 0.46 * sin(ang - uTime * 0.18 + neb * 2.4), 0.0, 1.0);
-        vec3 ksHue = mix(uKsPrimary[i], uKsSecondary[i], dualMix);
-        float innerGlow = exp(-dist * dist * 26.0) * strength;
-        float wideWash = exp(-dist * dist * 5.6) * cloudMod * strength;
-        col += uKsPrimary[i] * innerGlow * 0.09 + ksHue * wideWash * 0.075;
+        float distSq = dot(d, d);
+        if (distSq < 1.2) {
+          float ang = atan(d.y, d.x);
+          float cloudMod = 0.45 + 0.85 * neb;
+          float dualMix = clamp(0.5 + 0.46 * sin(ang - uTime * 0.18 + neb * 2.4), 0.0, 1.0);
+          vec3 ksHue = mix(uKsPrimary[i], uKsSecondary[i], dualMix);
+          float innerGlow = exp(-distSq * 26.0) * strength;
+          float wideWash = exp(-distSq * 5.6) * cloudMod * strength;
+          col += uKsPrimary[i] * innerGlow * 0.09 + ksHue * wideWash * 0.075;
+        }
       }
     }
 
@@ -1084,12 +1108,11 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
     const geometries: THREE.BufferGeometry[] = [];
     const materials: THREE.Material[] = [];
 
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    const initialW = container.clientWidth || window.innerWidth;
+    const initialH = Math.max(container.clientHeight || window.innerHeight, 1);
+    const pixelRatio = computeRenderPixelRatio(initialW, initialH, window.devicePixelRatio);
     renderer.setPixelRatio(pixelRatio);
-    renderer.setSize(
-      container.clientWidth || window.innerWidth,
-      container.clientHeight || window.innerHeight,
-    );
+    renderer.setSize(initialW, initialH);
     renderer.setClearColor(0x060609, 1);
     renderer.domElement.className = "poe-astrolabe-canvas";
     container.appendChild(renderer.domElement);
@@ -1139,14 +1162,40 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
       new THREE.Color("#000000"),
     ];
 
-    // 1) 풀스크린 다크 성운 배경
+    // 1A) 오프스크린 5옥타브 성운 노이즈 렌더 타깃 (최대 960px 폭, 15fps 갱신)
+    const { nebW: initNebW, nebH: initNebH } = computeNebulaSize(initialW, initialH);
+    const nebulaTarget = new THREE.WebGLRenderTarget(initNebW, initNebH, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+    });
+    const nebulaCloudScene = new THREE.Scene();
+    const nebulaCloudCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const nebulaCloudUniforms = {
+      uTime: { value: 0 },
+      uResolution: { value: new THREE.Vector2(initialW, initialH) },
+    };
+    const nebulaCloudGeo = new THREE.PlaneGeometry(2, 2);
+    const nebulaCloudMat = new THREE.ShaderMaterial({
+      uniforms: nebulaCloudUniforms,
+      vertexShader: NEBULA_VERT,
+      fragmentShader: NEBULA_CLOUD_FRAG,
+      depthTest: false,
+      depthWrite: false,
+    });
+    geometries.push(nebulaCloudGeo);
+    materials.push(nebulaCloudMat);
+    const nebulaCloudQuad = new THREE.Mesh(nebulaCloudGeo, nebulaCloudMat);
+    nebulaCloudQuad.frustumCulled = false;
+    nebulaCloudScene.add(nebulaCloudQuad);
+
+    // 1B) 풀스크린 다크 성운 합성 배경 (오프스크린 텍스처 샘플링 + 키스톤 광원)
     const nebulaUniforms = {
+      uNebulaTex: { value: nebulaTarget.texture },
       uTime: { value: 0 },
       uResolution: {
-        value: new THREE.Vector2(
-          container.clientWidth || window.innerWidth,
-          container.clientHeight || window.innerHeight,
-        ),
+        value: new THREE.Vector2(initialW, initialH),
       },
       uPointerUv: { value: new THREE.Vector2(0.5, 0.5) },
       uEnergy: { value: 1.0 },
@@ -1191,6 +1240,7 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
       color: "#614c30",
       transparent: true,
       opacity: 0.14,
+      depthWrite: false,
     });
     geometries.push(voidRingGeo);
     materials.push(voidRingMat);
@@ -1585,13 +1635,20 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
     let halfWorldH = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)) * camera.position.z;
     let halfWorldW = halfWorldH * camera.aspect;
 
+    const sceneSchedule = createFrameSchedule(TARGET_FPS);
+    const nebulaSchedule = createFrameSchedule(NEBULA_TARGET_FPS);
+
     const handleResize = () => {
       const w = container.clientWidth || window.innerWidth;
       const h = Math.max(container.clientHeight || window.innerHeight, 1);
-      const nextRatio = Math.min(window.devicePixelRatio || 1, 2);
+      const nextRatio = computeRenderPixelRatio(w, h, window.devicePixelRatio);
       renderer.setPixelRatio(nextRatio);
       renderer.setSize(w, h);
       nebulaUniforms.uResolution.value.set(w, h);
+      nebulaCloudUniforms.uResolution.value.set(w, h);
+      const { nebW, nebH } = computeNebulaSize(w, h);
+      nebulaTarget.setSize(nebW, nebH);
+      nebulaSchedule.reset();
       nodeUniforms.uPixelRatio.value = nextRatio;
       moteUniforms.uPixelRatio.value = nextRatio;
       dustUniforms.uPixelRatio.value = nextRatio;
@@ -1667,7 +1724,7 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
     renderer.domElement.addEventListener("webglcontextlost", handleContextLost);
     renderer.domElement.addEventListener("webglcontextrestored", handleContextRestored);
 
-    const stepFrame = (dt: number) => {
+    const stepFrame = (dt: number, nowMs: number) => {
       const flags = flagsRef.current;
       const desiredScouts =
         flags.isBusy || flags.isDragging
@@ -1697,14 +1754,16 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
             : 1.0;
       const targetAccent = accentColorForKind(flags.detectedKind, flags.isDragging);
 
-      energySmooth += (targetEnergy - energySmooth) * 0.06;
-      speedMultSmooth += (targetSpeed - speedMultSmooth) * 0.06;
-      accentSmooth.lerp(targetAccent, 0.06);
+      const smoothAlpha60 = 1 - Math.exp(-3.6 * dt);
+      const camSmoothAlpha = 1 - Math.exp(-2.4 * dt);
+      energySmooth += (targetEnergy - energySmooth) * smoothAlpha60;
+      speedMultSmooth += (targetSpeed - speedMultSmooth) * smoothAlpha60;
+      accentSmooth.lerp(targetAccent, smoothAlpha60);
 
       simTime += dt;
 
-      camSmoothX += (ptrNormX - camSmoothX) * 0.04;
-      camSmoothY += (ptrNormY - camSmoothY) * 0.04;
+      camSmoothX += (ptrNormX - camSmoothX) * camSmoothAlpha;
+      camSmoothY += (ptrNormY - camSmoothY) * camSmoothAlpha;
 
       camera.position.x = camSmoothX * 0.88 + Math.sin(simTime * 0.12) * 0.3;
       camera.position.y = -0.18 + camSmoothY * 0.64 + Math.cos(simTime * 0.09) * 0.22;
@@ -1881,38 +1940,65 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
       moteUniforms.uSimTime.value = simTime;
       dustUniforms.uTime.value = simTime;
 
-      renderer.render(scene, camera);
+      if (!contextLost && nebulaSchedule.shouldRender(nowMs)) {
+        nebulaCloudUniforms.uTime.value = simTime;
+        renderer.setRenderTarget(nebulaTarget);
+        renderer.render(nebulaCloudScene, nebulaCloudCamera);
+        renderer.setRenderTarget(null);
+      }
+
+      if (!contextLost) {
+        renderer.render(scene, camera);
+      }
     };
 
     const tick = (now: number) => {
-      if (disposed) return;
-      const dt = Math.min((now - prevMs) / 1000, 0.05);
-      prevMs = now;
-      if (!document.hidden) {
-        stepFrame(dt);
+      if (disposed || document.hidden || contextLost) {
+        rafId = 0;
+        return;
+      }
+      if (sceneSchedule.shouldRender(now)) {
+        const dt = Math.max(0, Math.min((now - prevMs) / 1000, 0.08));
+        prevMs = now;
+        stepFrame(dt, now);
       }
       rafId = requestAnimationFrame(tick);
     };
 
+    const startLoop = () => {
+      if (disposed || reducedMotion || document.hidden || contextLost || rafId !== 0) return;
+      prevMs = performance.now();
+      sceneSchedule.reset();
+      nebulaSchedule.reset();
+      rafId = requestAnimationFrame(tick);
+    };
+
     const handleVisibility = () => {
-      if (!document.hidden) {
-        prevMs = performance.now();
-        if (contextLost && recoveryTimer === null) {
-          recoveryTimer = window.setTimeout(() => {
-            recoveryTimer = null;
-            if (contextLost && !disposed) {
-              scheduleContextRebuild();
-            }
-          }, 1200);
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
         }
+        return;
+      }
+      prevMs = performance.now();
+      if (contextLost && recoveryTimer === null) {
+        recoveryTimer = window.setTimeout(() => {
+          recoveryTimer = null;
+          if (contextLost && !disposed) {
+            scheduleContextRebuild();
+          }
+        }, 1200);
+      } else {
+        startLoop();
       }
     };
     document.addEventListener("visibilitychange", handleVisibility);
 
     if (reducedMotion) {
-      stepFrame(0.016);
+      stepFrame(0.016, performance.now());
     } else {
-      rafId = requestAnimationFrame(tick);
+      startLoop();
     }
 
     return () => {
@@ -1926,6 +2012,7 @@ export const PoeAstrolabeCanvas: React.FC<PoeAstrolabeCanvasProps> = ({
       resizeObserver.disconnect();
 
       keystoneAtlasTex.dispose();
+      nebulaTarget.dispose();
       for (const g of geometries) g.dispose();
       for (const m of materials) m.dispose();
       renderer.dispose();

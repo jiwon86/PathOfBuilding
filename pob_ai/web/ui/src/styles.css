@@ -271,6 +271,7 @@ textarea {
    ============================================================ */
 
 .workspace {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -1951,7 +1952,7 @@ table.cmp-table th {
 .index-portal {
   position: relative;
   flex: 1;
-  min-height: 100vh;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow-x: hidden;
@@ -1967,6 +1968,8 @@ table.cmp-table th {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
   padding: 14px 28px;
   border-bottom: 1px solid #211d18;
   background: rgba(11, 10, 13, 0.88);
@@ -2057,6 +2060,8 @@ table.cmp-table th {
   display: inline-flex;
   align-items: center;
   gap: 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .index-brand-wordmark {
@@ -2464,7 +2469,7 @@ table.cmp-table th {
    워크스페이스 A안 풀 리디자인 — 통합 슬림 헤더 · 스탯 시트 · 풀블리드 HUD · 페이퍼돌 · 소켓 스트립
    ============================================================ */
 
-/* 1) 통합 1줄 슬림 헤더 (44px) */
+/* 1) 워크스페이스 컨텍스트 서브바 (2단 38px) — 고정 글로벌 <SiteHeader /> 하단에 도킹 */
 .topbar-unified {
   display: flex;
   align-items: center;
@@ -2478,7 +2483,33 @@ table.cmp-table th {
     0 2px 12px rgba(0, 0, 0, 0.55),
     inset 0 1px 0 rgba(214, 174, 102, 0.08);
   flex-shrink: 0;
-  z-index: 40;
+  z-index: 35;
+}
+
+.topbar-unified.is-subbar {
+  height: 38px;
+  padding: 0 14px;
+  background: linear-gradient(180deg, #15161f 0%, #101119 100%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.38);
+}
+
+.topbar-unified.is-subbar .nav-tab {
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.topbar-unified.is-subbar .topbar-build-name {
+  max-width: 190px;
+}
+
+.topbar-unified.is-subbar .topbar-guide-btn,
+.topbar-unified.is-subbar .topbar-advisor-btn {
+  height: 26px;
+}
+
+.topbar-unified.is-subbar .topbar-icon-btn {
+  height: 26px;
 }
 
 .topbar-left {
@@ -2486,7 +2517,7 @@ table.cmp-table th {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   overflow: hidden;
 }
 
@@ -2505,7 +2536,7 @@ table.cmp-table th {
   color: var(--text);
   cursor: pointer;
   min-width: 44px;
-  flex: 0 1 150px;
+  flex: 0 1 auto;
   max-width: 160px;
   overflow: hidden;
   transition: border-color 0.14s, background 0.14s;
@@ -2565,6 +2596,7 @@ table.cmp-table th {
   color: var(--text-muted);
   font-size: 12.5px;
   font-weight: 600;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.14s, background 0.14s;
@@ -2645,8 +2677,9 @@ table.cmp-table th {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  flex: 1 1 auto;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: max-content;
 }
 
 .topbar-advisor-btn {
@@ -3485,7 +3518,7 @@ table.cmp-table th {
 .tree-diff-hud-wrap {
   position: absolute;
   top: 10px;
-  right: 12px;
+  right: calc(12px + var(--guide-drawer-offset, 0px));
   z-index: 23;
   display: flex;
   flex-direction: column;
@@ -3516,7 +3549,7 @@ table.cmp-table th {
 
 .tree-hud-bottom {
   position: absolute;
-  left: 50%;
+  left: calc((100% - var(--guide-drawer-offset, 0px)) / 2);
   bottom: 14px;
   transform: translateX(-50%);
   z-index: 22;
@@ -3529,7 +3562,7 @@ table.cmp-table th {
   border: 1px solid rgba(120, 96, 58, 0.55);
   border-radius: 3px;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.78);
-  max-width: calc(100% - 24px);
+  max-width: calc(100% - var(--guide-drawer-offset, 0px) - 24px);
 }
 
 .tree-mode-notice {
@@ -4515,7 +4548,7 @@ table.cmp-table th {
 /* 실시간 DPS / Total EHP 변화량 플로팅 토스트 (상단 중앙 고정 — 씬 위젯과 비충돌) */
 .cfg-delta-toast {
   position: fixed;
-  top: 54px;
+  top: 90px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 70;
@@ -6141,14 +6174,26 @@ table.cmp-table th {
   .topbar-unified {
     height: auto;
     flex-wrap: wrap;
-    padding: 6px 10px;
+    gap: 4px 8px;
+    padding: 4px 10px 0;
+  }
+  .topbar-left {
+    flex: 1 1 auto;
+  }
+  .topbar-right {
+    flex: 0 0 auto;
+    min-width: 0;
   }
   .topbar-nav {
     order: 3;
     width: 100%;
+    justify-content: safe center;
     overflow-x: auto;
     height: 34px;
     border-top: 1px solid var(--border);
+  }
+  .app-toast {
+    top: 84px;
   }
 }
 
@@ -9526,7 +9571,7 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 
 .app-toast {
   position: fixed;
-  top: 54px;
+  top: 88px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 100;
@@ -9644,8 +9689,7 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   align-items: stretch;
   border-radius: 3px;
   border: 1px solid rgba(114, 94, 62, 0.34);
-  background: rgba(15, 14, 18, 0.86);
-  backdrop-filter: blur(6px);
+  background: rgba(15, 14, 18, 0.92);
   transition: border-color 0.14s, background 0.14s;
   overflow: hidden;
 }
@@ -11620,35 +11664,46 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 }
 .poe2-start-classes {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  flex-direction: column;
   align-items: center;
-  gap: 0.75rem;
-  margin-top: 0.75rem;
+  gap: 0.6rem;
+  width: 100%;
+  margin-top: 0.85rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 10px;
+  border: 1px solid rgba(200, 165, 103, 0.28);
+  background: rgba(14, 13, 20, 0.72);
 }
-.poe2-start-classes label {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
+.poe2-start-classes-head {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  text-align: center;
 }
-.poe2-start-classes select {
-  color: inherit;
-  background-color: #171a21;
-  border: 1px solid #5e5343;
-  border-radius: 4px;
-  padding: 0.3rem;
+.poe2-start-class-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--poe2-class-cols, 5), minmax(0, 1fr));
+  gap: 0.45rem;
+  width: 100%;
+}
+.ghost-action.is-active {
+  border-color: rgba(200, 165, 103, 0.65);
+  color: var(--gold-bright, #e6cc93);
+  background: rgba(200, 165, 103, 0.14);
 }
 .poe2-start-go {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 0.34rem 0.72rem;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 0.44rem 0.72rem;
   border-radius: 4px;
   border: 1px solid rgba(200, 165, 103, 0.55);
   background: rgba(200, 165, 103, 0.14);
   color: var(--gold-bright, #e6cc93);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
 }
@@ -11659,6 +11714,24 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 .poe2-start-go:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+.poe2-start-class-icon {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+  flex-shrink: 0;
+  display: block;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.65));
+}
+.poe2-start-class-icon.is-portrait {
+  object-fit: cover;
+  border-radius: 3px;
+  border: 1px solid rgba(200, 165, 103, 0.45);
+}
+@media (max-width: 640px) {
+  .poe2-start-class-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 /* 호버 수치 계산 OFF / 동기화 대기 툴팁 1줄 안내 */
@@ -11804,6 +11877,243 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 .topbar-nav .db-entry.nav-tab:hover {
   color: #fff2cc;
   background: rgba(255, 255, 255, 0.04);
+}
+.guide-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #e6cb94;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.guide-entry .guide-entry-icon {
+  color: #d6b67c;
+  flex-shrink: 0;
+}
+.guide-entry:hover {
+  color: #fff0c4;
+}
+/* 상단 워크스페이스 탭 내 가이드 링크는 패시브 트리·스킬·장비 탭(.nav-tab)과 완전히 동일한 구성·색상 유지 */
+.topbar-nav .guide-entry.nav-tab {
+  height: 100%;
+  padding: 0 10px;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.topbar-nav .guide-entry.nav-tab:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.03);
+  border-color: transparent;
+  box-shadow: none;
+}
+.topbar-guide-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  gap: 5px;
+}
+/* 홈 헤더 로그인 후 우측 버튼 확장 시 1120px 이하에서도 1줄 유지 */
+@media (max-width: 1120px) {
+  .index-brand-sep,
+  .index-brand-tag {
+    display: none;
+  }
+  .index-nav {
+    padding: 12px 18px;
+  }
+}
+/* 1081px~1520px 데스크톱·노트북(125% 배율 포함)에서 워크스페이스 헤더가 2줄로 벌어지지 않고 1줄(44px) 유지 */
+@media (max-width: 1520px) {
+  .topbar-unified {
+    gap: 5px;
+    padding: 0 10px;
+  }
+  .topbar-left {
+    gap: 5px;
+    min-width: 0;
+    flex: 1 1 0;
+  }
+  .topbar-left .brand-title {
+    flex-shrink: 0;
+    font-size: 14px;
+  }
+  .topbar-left .brand-beta-badge.is-compact,
+  .topbar-left .topbar-sep {
+    display: none;
+  }
+  .topbar-nav {
+    gap: 1px;
+  }
+  .topbar-nav .nav-tab,
+  .topbar-nav .db-entry.nav-tab,
+  .topbar-nav .guide-entry.nav-tab {
+    padding: 0 9px;
+    gap: 5px;
+    font-size: 12px;
+  }
+  .topbar-build-name {
+    max-width: 150px;
+    min-width: 0;
+    padding: 0 5px;
+    font-size: 12px;
+  }
+  .preset-select-chip.is-topbar {
+    max-width: 130px;
+    padding: 2px 5px 2px 6px;
+    font-size: 11px;
+  }
+  .topbar-right {
+    gap: 5px;
+    flex: 1 1 0;
+    min-width: max-content;
+  }
+  .topbar-guide-btn,
+  .topbar-advisor-btn {
+    height: 26px;
+    padding: 0 8px;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+  .topbar-icon-btn {
+    width: 26px;
+  }
+  .account-login-btn.is-compact,
+  .account-user-btn.is-compact {
+    height: 28px;
+    padding: 0 7px;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+  .account-user-btn.is-compact .account-user-label {
+    max-width: 68px;
+  }
+}
+@media (max-width: 1320px) {
+  .topbar-unified {
+    gap: 4px;
+    padding: 0 8px;
+  }
+  .topbar-nav .nav-tab,
+  .topbar-nav .db-entry.nav-tab,
+  .topbar-nav .guide-entry.nav-tab {
+    padding: 0 5px;
+    gap: 3px;
+    font-size: 11px;
+  }
+  .topbar-nav .nav-tab svg {
+    width: 13px;
+    height: 13px;
+  }
+  .topbar-build-name {
+    max-width: 72px;
+    font-size: 11.5px;
+  }
+  .preset-select-chip.is-topbar {
+    max-width: 92px;
+  }
+  .topbar-guide-btn,
+  .topbar-advisor-btn {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+  .topbar-icon-btn {
+    width: 24px;
+  }
+  .topbar-unified .account-user-btn.is-compact .account-user-label {
+    display: none;
+  }
+  .lang-toggle button {
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+}
+@media (max-width: 1080px) {
+  .topbar-left {
+    flex: 1 1 auto;
+  }
+  .topbar-right {
+    flex: 0 0 auto;
+    min-width: 0;
+  }
+}
+.tree-hud-bottom {
+  max-width: calc(100% - var(--guide-drawer-offset, 0px) - 16px);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.index-nav-right .guide-entry,
+.db-head-actions .guide-entry {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(196, 162, 102, 0.42);
+  background: linear-gradient(180deg, rgba(36, 31, 22, 0.9) 0%, rgba(20, 18, 16, 0.94) 100%);
+}
+.index-nav-right .guide-entry:hover,
+.db-head-actions .guide-entry:hover {
+  border-color: rgba(242, 207, 124, 0.85);
+  background: linear-gradient(180deg, rgba(52, 43, 25, 0.96) 0%, rgba(26, 22, 16, 0.98) 100%);
+}
+.mybuilds-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 16px 10px;
+  border-bottom: 1px solid rgba(132, 112, 78, 0.22);
+}
+.mybuilds-tab-btn {
+  flex: 1;
+  height: 30px;
+  border-radius: 4px;
+  border: 1px solid rgba(132, 112, 78, 0.25);
+  background: rgba(16, 17, 22, 0.78);
+  color: #a69d8f;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.mybuilds-tab-btn.is-active {
+  border-color: rgba(214, 182, 124, 0.56);
+  background: rgba(200, 165, 103, 0.18);
+  color: #f2d9a2;
+}
+.mybuilds-guide-status {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.mybuilds-guide-status.is-public {
+  background: rgba(110, 196, 126, 0.16);
+  border: 1px solid rgba(110, 196, 126, 0.42);
+  color: #9be8aa;
+}
+.mybuilds-guide-status.is-unlisted {
+  background: rgba(111, 168, 220, 0.16);
+  border: 1px solid rgba(111, 168, 220, 0.42);
+  color: #b5dbfa;
+}
+.mybuilds-guide-status.is-draft {
+  background: rgba(212, 155, 56, 0.16);
+  border: 1px solid rgba(212, 155, 56, 0.42);
+  color: #f3d284;
 }
 .index-nav-right .db-entry {
   height: 30px;
@@ -12096,20 +12406,6 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   border-color: rgba(200, 165, 103, 0.35);
 }
 
-.index-account-manage-btn {
-  background: none;
-  border: none;
-  color: var(--gold-bright);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  padding: 0;
-}
-
-.index-account-manage-btn:hover {
-  text-decoration: underline;
-}
-
 .index-recent-card.is-account {
   border-color: rgba(200, 165, 103, 0.28);
 }
@@ -12396,4 +12692,353 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   background: rgba(196, 59, 59, 0.22);
   border-color: rgba(224, 92, 92, 0.6);
   color: #ffb4b4;
+}
+
+/* 지연 로딩 라우트 전환 스피너 및 최상위 ErrorBoundary 복구 화면 */
+.route-loading-fallback {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--gold-bright, #e6cb94);
+  font-size: 13.5px;
+  background:
+    radial-gradient(ellipse 70% 45% at 50% 0%, rgba(168, 126, 60, 0.08), transparent 65%),
+    var(--bg-0, #0a0a0c);
+}
+
+.app-error-boundary {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(ellipse 75% 45% at 50% 0%, rgba(168, 126, 60, 0.1), transparent 68%),
+    #0a0a0c;
+  color: #ece6da;
+}
+
+.app-error-card {
+  width: min(460px, 100%);
+  padding: 26px 24px;
+  border-radius: 10px;
+  border: 1px solid rgba(200, 165, 103, 0.34);
+  background: rgba(20, 22, 30, 0.96);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.app-error-card h1 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.4;
+  color: #f3dfb3;
+}
+
+.app-error-card p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: #c8c1b4;
+}
+
+.app-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.app-error-btn {
+  height: 36px;
+  padding: 0 15px;
+  border-radius: 6px;
+  border: 1px solid rgba(200, 165, 103, 0.36);
+  background: rgba(32, 34, 44, 0.9);
+  color: #ece6da;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.app-error-btn:hover {
+  border-color: rgba(230, 203, 148, 0.72);
+  background: rgba(46, 48, 60, 0.95);
+}
+
+.app-error-btn.is-primary {
+  border-color: rgba(230, 203, 148, 0.7);
+  background: linear-gradient(180deg, rgba(168, 132, 68, 0.85), rgba(118, 88, 38, 0.95));
+  color: #fff6e0;
+}
+
+.app-error-btn.is-primary:hover {
+  background: linear-gradient(180deg, rgba(190, 152, 82, 0.92), rgba(136, 102, 45, 0.98));
+}
+
+.app-error-detail {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #9e9586;
+}
+
+.app-error-detail summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.app-error-detail pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: 6px;
+  background: rgba(9, 10, 14, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #d8c8b8;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow: auto;
+}
+
+/* ============================================================================
+ * 전역 공용 사이트 헤더 (홈 · 가이드 · DB 간 고정 골조 · 0px 흔들림 보장)
+ * ============================================================================ */
+.site-header {
+  position: relative;
+  z-index: 60;
+  width: 100%;
+  flex-shrink: 0;
+  background: rgba(10, 11, 16, 0.97);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(196, 162, 102, 0.22);
+  box-shadow: 0 1px 10px rgba(0, 0, 0, 0.36);
+}
+
+.site-header-inner {
+  width: 100%;
+  height: 44px;
+  padding: 0 clamp(12px, 1.8vw, 22px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.site-header-left {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  height: 100%;
+  min-width: 0;
+}
+
+.site-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.site-brand:hover .index-brand-wordmark {
+  color: #f8e4b0;
+}
+
+.site-primary-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+}
+
+.site-nav-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: #9e9689;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 140ms ease;
+}
+
+.site-nav-item:hover {
+  color: #f3ece0;
+}
+
+.site-nav-item:focus-visible {
+  outline: 2px solid rgba(232, 198, 134, 0.72);
+  outline-offset: -4px;
+  border-radius: 4px;
+}
+
+.site-nav-item.is-active {
+  color: #f8e5b8;
+}
+
+/* 글로벌 헤더 DB 탭 전용 황금빛 시머 애니메이션 (비활성 상태에서도 은은히 시선 유도, 활성 밑줄(::after)과 비충돌) */
+.site-nav-item.is-db {
+  overflow: hidden;
+  color: #ebd092;
+  font-weight: 700;
+  text-shadow: 0 0 10px rgba(235, 208, 146, 0.24);
+}
+
+.site-nav-item.is-db:hover,
+.site-nav-item.is-db.is-active {
+  color: #fff2cc;
+  text-shadow: 0 0 12px rgba(255, 232, 166, 0.42);
+}
+
+.site-nav-item.is-db::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 52%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 232, 166, 0.32) 50%,
+    transparent 100%
+  );
+  pointer-events: none;
+  animation: db-gleam-sweep 3.8s ease-in-out infinite;
+}
+
+.site-nav-item.is-active::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: linear-gradient(90deg, #d8b36d, #f6e0aa);
+  box-shadow: 0 0 8px rgba(214, 182, 124, 0.5);
+}
+
+.site-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.site-feedback-btn {
+  height: 30px;
+  width: 30px;
+  border-radius: 4px;
+  border: 1px solid rgba(132, 112, 78, 0.32);
+  background: rgba(20, 20, 26, 0.8);
+}
+
+.site-feedback-btn:hover {
+  border-color: rgba(214, 182, 124, 0.62);
+}
+
+.site-mobile-menu-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(20, 22, 30, 0.72);
+  color: #e4ddd0;
+  cursor: pointer;
+}
+
+.site-mobile-drawer {
+  display: none;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px 14px;
+  background: rgba(12, 13, 19, 0.98);
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid rgba(214, 182, 124, 0.24);
+}
+
+.site-mobile-link {
+  display: flex;
+  align-items: center;
+  height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #cfc6b8;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.site-mobile-link.is-active {
+  color: #f8e5b8;
+  background: rgba(214, 182, 124, 0.12);
+}
+
+@media (max-width: 1080px) {
+  .site-engine-status {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .site-header-inner {
+    height: 44px;
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  .site-primary-nav,
+  .site-feedback-btn,
+  .site-brand .brand-beta-badge {
+    display: none;
+  }
+
+  .site-brand .index-brand-wordmark {
+    font-size: 13.5px;
+  }
+
+  .site-header-right {
+    gap: 6px;
+  }
+
+  .site-header-right .account-name {
+    max-width: 78px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .site-mobile-menu-btn {
+    display: inline-flex;
+  }
+
+  .site-mobile-drawer {
+    display: flex;
+  }
 }

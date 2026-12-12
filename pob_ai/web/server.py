@@ -64,6 +64,8 @@ from .config_korean_tooltip_templates import korean_config_tooltip
 from .db_store import DbCategory, DbStore, DbUnavailableError, InvalidDbIdError
 from .feedback_api import feedback_route
 from .feedback import FeedbackStore
+from .guides_api import GuestOwnerCookies, GuidesController
+from .guides_store import GuidesStore
 from .http_policy import (
     ClientLimits,
     JsonBodyError,
@@ -96,7 +98,14 @@ from .localization_mt import (
     translate_texts,
 )
 from .patch_impact import build_patch_impact
-from .pobbin import WebInputError, WebInputTooLarge, decode_pob_input, fetch_pobbin_code
+from .pobbin import (
+    WebInputError,
+    WebInputTooLarge,
+    decode_pob_input,
+    fetch_pobbin_code,
+    is_poe2_build_planner_json,
+    parse_poe2_build_planner_json,
+)
 from .sessions import (
     DEFAULT_SESSION_IDLE_TTL,
     WebSession,
@@ -663,6 +672,23 @@ def create_app(
             secure=limits.scheme(request) == "https",
         )
         return response
+
+    guides = GuidesController(
+        GuidesStore(data_dir),
+        sessions=sessions,
+        auth=auth,
+        db_store=static_db,
+        limits=limits,
+        owner_cookies=GuestOwnerCookies(
+            requester_hash=lambda r: _hash_owner_token(_request_owner_token(r)),
+            issue=_ensure_owner_cookie,
+            attach=_attach_owner_cookie,
+        ),
+        pob_version=lambda g: _installed_pob_version(
+            default_repo_root() if g == "poe1" else default_poe2_repo_root()
+        ),
+        public_mode=public_mode,
+    )
 
     def _requester_user_id(request: Request) -> str | None:
         user = auth.resolve_user_sync(request)
@@ -1245,23 +1271,44 @@ def create_app(
                 raw_text = await fetch_pobbin_code(url)
             if not raw_text:
                 raise WebInputError(
-                    "PoB 공유코드, XML, 파일 또는 pobb.in URL 중 하나를 입력하세요"
+                    "PoB 공유코드, XML, .build 파일 또는 외부 공유 URL(pobb.in·Maxroll·poe.ninja 등)을 입력하세요"
                 )
 
-            detected_game, xml_text = await asyncio.to_thread(
-                decode_pob_input, raw_text, game=game_hint
-            )
             owner_token, owner_hash = _ensure_owner_cookie(request)
             current_user = await auth.resolve_user(request)
             owner_uid = current_user.user_id if current_user is not None else None
-            state = await asyncio.to_thread(
-                sessions.create_state_from_xml,
-                xml_text,
-                game=detected_game,
-                name=build_name,
-                owner_hash=owner_hash,
-                owner_user_id=owner_uid,
-            )
+
+            if is_poe2_build_planner_json(raw_text):
+                if game_hint == "poe1":
+                    raise WebInputError(
+                        "PoE 2 Build Planner(.build) 파일은 PoE 1 빌드로 불러올 수 없습니다"
+                    )
+                build_data = parse_poe2_build_planner_json(raw_text)
+                effective_name = (
+                    build_name
+                    if build_name != "Imported Build"
+                    else str(build_data.get("name") or build_name)
+                )
+                detected_game: GameId = "poe2"
+                state = await asyncio.to_thread(
+                    sessions.create_state_from_poe2_build,
+                    build_data,
+                    name=effective_name,
+                    owner_hash=owner_hash,
+                    owner_user_id=owner_uid,
+                )
+            else:
+                detected_game, xml_text = await asyncio.to_thread(
+                    decode_pob_input, raw_text, game=game_hint
+                )
+                state = await asyncio.to_thread(
+                    sessions.create_state_from_xml,
+                    xml_text,
+                    game=detected_game,
+                    name=build_name,
+                    owner_hash=owner_hash,
+                    owner_user_id=owner_uid,
+                )
             feature = (
                 "share_restore"
                 if request.query_params.get("source") == "share"
@@ -1511,6 +1558,16 @@ def create_app(
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except EngineError as exc:
+            return _exception_error_response(exc, 400)
+
+    async def export_poe2_build_ep(request: Request) -> JSONResponse:
+        try:
+            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
+            result = await asyncio.to_thread(sessions.export_poe2_build, session)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except KeyError as exc:
+            return _error_response(str(exc), 404)
+        except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
     async def get_session_tree_layout_ep(request: Request) -> Response:
@@ -2663,6 +2720,7 @@ def create_app(
         *legal_routes(),
         feedback_route(inbox, limits),
         *auth.routes(),
+        *guides.routes(),
         Route("/api/me/builds", list_my_builds_ep, methods=["GET"]),
         Route("/api/sessions", list_sessions_ep, methods=["GET"]),
         Route("/api/sessions/import", import_session_ep, methods=["POST"]),
@@ -2674,6 +2732,11 @@ def create_app(
         Route("/api/sessions/{sid}/undo", undo_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/redo", redo_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/export", export_session_ep, methods=["GET"]),
+        Route(
+            "/api/sessions/{sid}/export/build-planner",
+            export_poe2_build_ep,
+            methods=["GET"],
+        ),
         Route(
             "/api/sessions/{sid}/tree-layout",
             get_session_tree_layout_ep,
@@ -2815,11 +2878,15 @@ def create_app(
                         )
                     return FileResponse(asset)
                 return Response(status_code=404)
-            if public_mode and (path == "api" or path.startswith(("api/", "assets/"))):
+            if path == "api" or path.startswith(("api/", "assets/")):
                 return _error_response("경로를 찾을 수 없습니다", 404)
             share = path.startswith("b/") and path.count("/") == 1 and len(path) > 2
             db_page = path == "db" or path.startswith("db/")
-            if request.method == "GET" and (not path or share or db_page):
+            guide_detail = (
+                path.startswith("g/") and path.count("/") == 1 and len(path) > 2
+            )
+            guide_page = path == "guides" or path.startswith("guides/") or guide_detail
+            if request.method == "GET" and (not path or share or db_page or guide_page):
                 request.state.pageview = True
             if share:
                 page = await asyncio.to_thread(
@@ -2827,7 +2894,16 @@ def create_app(
                 )
                 if page is not None:
                     return page
-            return FileResponse(dist / "index.html")
+            if guide_detail:
+                page = await asyncio.to_thread(
+                    guides.render_guide_og_page, dist / "index.html", path[2:]
+                )
+                if page is not None:
+                    return page
+            return FileResponse(
+                dist / "index.html",
+                headers={"Cache-Control": "no-store"},
+            )
 
         routes.append(Route("/", spa_index, methods=["GET"]))
         routes.append(Route("/{path:path}", spa_index, methods=["GET"]))

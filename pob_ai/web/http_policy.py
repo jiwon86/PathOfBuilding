@@ -37,6 +37,7 @@ _PER_MINUTE = {
     "admin_login": 5,
     "auth": 20,
     "feedback": 5,
+    "guide_like": 20,
     "db_view": 120,
     "import": 10,
     "new": 10,

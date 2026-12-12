@@ -72,6 +72,15 @@ export const PoeCombatSwordsIcon: React.FC<PoeIconProps> = ({ size = 14, classNa
   </svg>
 );
 
+// 빌드 가이드: 봉인 리본이 감긴 고딕 양피지 두루마리 (패시브 트리·스킬·장비 탭 아이콘과 동일 선폭)
+export const PoeGuideScrollIcon: React.FC<PoeIconProps> = ({ size = 14, className, ...rest }) => (
+  <svg {...baseProps(size, className)} {...rest}>
+    <path d="M5.2 3.2H14.8C15.8 3.2 16.5 3.9 16.5 4.9V15.1C16.5 16.1 15.8 16.8 14.8 16.8H6.8C5.9 16.8 5.2 16.1 5.2 15.2V3.2Z" fill="currentColor" fillOpacity="0.14" />
+    <path d="M5.2 3.2C4.2 3.2 3.5 3.9 3.5 4.9V6.8H5.2" />
+    <path d="M7.8 7.2H13.6M7.8 10.2H13.6M7.8 13.2H11.4" strokeOpacity="0.82" />
+  </svg>
+);
+
 // 계산 · 진단: 고딕 연금 천칭(정밀 계측·검증 균형)
 export const PoeCalcsScaleIcon: React.FC<PoeIconProps> = ({ size = 14, className, ...rest }) => (
   <svg {...baseProps(size, className)} {...rest}>

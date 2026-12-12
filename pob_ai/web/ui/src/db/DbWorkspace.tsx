@@ -1,11 +1,9 @@
 import { useEffect, useMemo } from "react";
-import { ArrowLeft, Gem, History, Layers, Network, Shield, Wrench } from "lucide-react";
-import { BRAND_NAME, BRAND_STAGE } from "../brand";
-import { PoeBrandEmblem } from "../components/PoeIcons";
+import { Gem, History, Layers, Network, Shield, Wrench } from "lucide-react";
 import { usePoeKeywords } from "../components/PoeKeywords";
 import { useCompactWorkspace } from "../components/TabDetailSurface";
 import { useGameI18n } from "../gameI18n";
-import { LangToggle, useI18n } from "../i18n";
+import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import type { DbBuildBridge } from "./buildBridge";
 import { indexPath, readIndex, useDbResource } from "./data";
@@ -22,11 +20,11 @@ interface Props {
   address: string;
   defaultGame: GameId;
   navigate: (url: string, replace?: boolean) => void;
-  onExit: () => void;
-  hasReturn: boolean;
+  onExit?: () => void;
+  hasReturn?: boolean;
   bridge: DbBuildBridge;
 }
-export default function DbWorkspace({ address, defaultGame, navigate, onExit, hasReturn, bridge }: Props) {
+export default function DbWorkspace({ address, defaultGame, navigate, bridge }: Props) {
   const { t, isKo } = useI18n();
   const { ensurePack } = useGameI18n();
   const { ensureKeywords, closeAll } = usePoeKeywords();
@@ -50,27 +48,6 @@ export default function DbWorkspace({ address, defaultGame, navigate, onExit, ha
   useEffect(() => { closeAll(); }, [game, category, id, closeAll]);
 
   return <main className={"db-workspace" + (id && !route.invalid ? " has-selection" : "")} aria-label="POB AGENT DB">
-    <header className="db-header">
-      <button
-        type="button"
-        className="db-brand"
-        onClick={onExit}
-        title={hasReturn ? t("빌드로 돌아가기", "Return to build") : t("홈으로", "Home")}
-      >
-        <PoeBrandEmblem size={18} className="index-brand-emblem" />
-        <span className="index-brand-wordmark">{BRAND_NAME}</span>
-        <span className="brand-beta-badge is-compact">{BRAND_STAGE}</span>
-        <span className="db-brand-sep" aria-hidden="true" />
-        <span className="db-brand-tag">DB</span>
-      </button>
-      <div className="db-head-actions">
-        <LangToggle />
-        <button type="button" className="db-exit-btn" onClick={onExit}>
-          <ArrowLeft size={14} />
-          <span>{hasReturn ? t("빌드로", "Build") : t("홈으로", "Home")}</span>
-        </button>
-      </div>
-    </header>
     {route.invalid ? <div className="db-notice" role="alert">
       {t("존재하지 않는 DB 주소입니다.", "Unknown DB address.")}{" "}
       <button onClick={() => navigate(dbPath(defaultGame, "items"), true)}>{t("DB 목록", "Browse DB")}</button>

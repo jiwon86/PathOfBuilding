@@ -65,7 +65,10 @@ interface DiagProbeRow {
   [k: string]: unknown;
 }
 
-export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => {
+export const CalcsDiagnoseTab: React.FC<{ state: BuildState; readOnly?: boolean }> = ({
+  state,
+  readOnly = false,
+}) => {
   const { isKo, t } = useI18n();
   const { translateGem, translateItemName, translateStatLine } = useGameI18n();
   const [diag, setDiag] = useState<Record<string, unknown> | null>(null);
@@ -86,6 +89,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
   }, [state.sessionId]);
 
   useEffect(() => {
+    if (readOnly) return;
     const ac = new AbortController();
     setImpactLoading(true);
     setImpactErr(null);
@@ -345,6 +349,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
       </div>
 
       {/* 내 빌드 패치 영향 리포트 (워커 점유 0 · 스냅샷 + 1.0 클라이언트 실측 대조 + 미반영 줄) */}
+      {!readOnly && (
       <div className="stat-card patch-impact-card">
         <div className="calcs-card-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -554,8 +559,10 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
           </div>
         )}
       </div>
+      )}
 
       {/* 실측 병목 & 한계효용 진단 대시보드 */}
+      {!readOnly && (
       <div className="stat-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="calcs-card-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
           <div>
@@ -699,6 +706,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState }> = ({ state }) => 
           </div>
         )}
       </div>
+      )}
     </div>
   );
 };

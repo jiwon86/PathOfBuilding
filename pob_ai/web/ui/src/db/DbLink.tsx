@@ -1,4 +1,4 @@
-import { BookOpen, Sparkles } from "lucide-react";
+import { BookOpen } from "lucide-react";
 import type { GameId } from "../types";
 
 export function DbLink({ onOpen, game, className = "" }: {
@@ -19,7 +19,6 @@ export function DbLink({ onOpen, game, className = "" }: {
     >
       <BookOpen size={15} className="db-entry-icon" aria-hidden="true" />
       <span>DB</span>
-      <Sparkles size={11} className="db-entry-sparkle" aria-hidden="true" />
     </a>
   );
 }

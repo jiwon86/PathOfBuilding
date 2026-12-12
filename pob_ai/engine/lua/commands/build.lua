@@ -503,6 +503,537 @@ commands["build.import_code"] = function(params)
 	return summary()
 end
 
+-- PoE 2 인게임 Build Planner(.build JSON) 내보내기 (업스트림 BuildExportPoE2 연동)
+commands["build.export_poe2_build"] = function(params)
+	if not support.isPoE2 then
+		support.fail("invalid_argument", "PoE 2 Build Planner (.build) export is only available for PoE 2")
+	end
+	local current = support.requireBuild()
+	local BuildExportPoE2 = require("Modules.BuildExportPoE2")
+	local buildName = support.optional(params, "name", "string") or current.buildName
+	local metadata = {
+		name = buildName,
+		author = support.optional(params, "author", "string"),
+		description = support.optional(params, "description", "string"),
+		useGeneratedItemText = support.optional(params, "useGeneratedItemText", "boolean", true),
+	}
+	local selection = {
+		specIndex = current.treeTab and current.treeTab.activeSpec or 1,
+		skillSetId = current.skillsTab and current.skillsTab.activeSkillSetId or 1,
+		itemSetId = current.itemsTab and current.itemsTab.activeItemSetId or 1,
+	}
+	local jsonText, err = BuildExportPoE2.Export(current, metadata, selection)
+	if not jsonText then
+		support.fail("internal", tostring(err or "failed to export .build JSON"))
+	end
+	local fullPath = BuildExportPoE2.BuildPath(buildName, current.spec and current.spec.treeVersion, "")
+	local filename = fullPath:match("([^/\\]+)$") or "pob_build.build"
+	return support.object({ json = jsonText, filename = filename })
+end
+
+-- GGG Build Planner 마크업(<rgb(...)>{...}, <b>{...})에서 평문 첫 줄을 추출한다.
+local function firstPlainTextLine(raw)
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local stripped = raw:gsub("<[^>]+>%s*{", ""):gsub("[{}]", "")
+	for line in stripped:gmatch("[^\r\n]+") do
+		local trimmed = line:match("^%s*(.-)%s*$")
+		if trimmed and trimmed ~= "" then
+			return trimmed
+		end
+	end
+	return nil
+end
+
+-- Gem additional_text("Level 20, 20% Quality" 등)에서 레벨과 퀄리티를 추출한다.
+local function parseGemLevelQuality(text, defaultLevel)
+	local level = defaultLevel
+	local quality = 0
+	if type(text) == "string" and text ~= "" then
+		local lv = tonumber(text:match("[Ll]evel%s+(%d+)"))
+		if lv and lv >= 1 and lv <= 40 then
+			level = lv
+		end
+		local q = tonumber(text:match("(%d+)%%%s*[Qq]uality"))
+		if q and q >= 0 and q <= 30 then
+			quality = q
+		end
+	end
+	return level, quality
+end
+
+-- PoE 2 인게임 Build Planner(.build JSON)를 헤드리스 PoB2 빌드로 복원한다.
+commands["build.import_poe2_build"] = function(params)
+	if not support.isPoE2 then
+		support.fail("invalid_argument", "PoE 2 Build Planner (.build) import is only available for PoE 2")
+	end
+	local b = support.required(params, "build", "table")
+	local buildName = support.optional(params, "name", "string")
+		or (type(b.name) == "string" and b.name ~= "" and b.name)
+		or "Imported Build"
+
+	startBuild(buildName, nil)
+
+	local gemsMod = require("pob_ai.gems")
+	local itemspec = require("pob_ai.itemspec")
+	local spec = build.spec
+	local tree = spec.tree
+
+	-- 1) 전직·직업 결정 (ascendancy internalId/id/name 우선, 미지정 시 패시브 노드 전직·시작노드 추론)
+	local classId = tree.classNameMap and tree.classNameMap["Sorceress"] or 1
+	local ascendClassId = 0
+	local matchedAsc = false
+	local function resolveAscByText(wantRaw)
+		if type(wantRaw) ~= "string" or wantRaw == "" then
+			return false
+		end
+		local want = wantRaw:lower()
+		for cid, cls in pairs(tree.classes or { }) do
+			if type(cls) == "table" then
+				if cls.name and cls.name:lower() == want then
+					classId = cid
+					ascendClassId = 0
+					return true
+				end
+				for aid, asc in pairs(cls.classes or { }) do
+					if aid ~= 0 and (
+						(asc.internalId and asc.internalId:lower() == want)
+						or (asc.id and asc.id:lower() == want)
+						or (asc.name and asc.name:lower() == want)
+					) then
+						classId = cid
+						ascendClassId = aid
+						return true
+					end
+				end
+			end
+		end
+		return false
+	end
+
+	matchedAsc = resolveAscByText(b.ascendancy)
+	if not matchedAsc and type(b.passives) == "table" then
+		-- ascendancy 필드가 없으면 패시브 목록에 포함된 전직명이나 단일 직업 시작 노드로 추정한다.
+		local preIndex = { }
+		for nid, node in pairs(spec.nodes or { }) do
+			if type(nid) == "number" and nid < 65536 and type(node) == "table" and node.stringId then
+				local key = tostring(node.stringId):lower()
+				local list = preIndex[key]
+				if not list then
+					list = { }
+					preIndex[key] = list
+				end
+				list[#list + 1] = node
+			end
+		end
+		for _, entry in ipairs(b.passives) do
+			local rawKey = type(entry) == "string" and entry or (type(entry) == "table" and entry.id or nil)
+			if type(rawKey) == "string" and rawKey ~= "" then
+				for _, node in ipairs(preIndex[rawKey:lower()] or { }) do
+					if type(node.ascendancyName) == "string" and node.ascendancyName ~= "" then
+						if resolveAscByText(node.ascendancyName) then
+							matchedAsc = true
+							break
+						end
+					elseif node.type == "ClassStart" and node.name then
+						if resolveAscByText(node.name) then
+							matchedAsc = true
+							break
+						end
+					end
+				end
+			end
+			if matchedAsc then break end
+		end
+	end
+
+	-- 2) 먼저 직업·전직을 적용해 시작 노드와 직업별 분기 노드(switchable)를 활성화한 뒤 연결성 기반으로 stringId를 해석한다.
+	spec:ImportFromNodeList(nil, classId, ascendClassId, 0, { }, { }, { }, { })
+
+	local stringIdCandidates = { }
+	for nid, node in pairs(spec.nodes or { }) do
+		if type(nid) == "number" and nid < 65536 and type(node) == "table" and node.stringId then
+			local key = tostring(node.stringId):lower()
+			local list = stringIdCandidates[key]
+			if not list then
+				list = { }
+				stringIdCandidates[key] = list
+			end
+			list[#list + 1] = nid
+		end
+	end
+
+	local selectedNodes = { }
+	for nid in pairs(spec.allocNodes or { }) do
+		selectedNodes[nid] = true
+	end
+	local weaponSets = { }
+	local nodeNotes = { }
+	local pendingAmbiguous = { }
+	local wantKeySet = { }
+	local skippedPassives = 0
+
+	local function assignNode(nid, wsMode, noteText)
+		selectedNodes[nid] = true
+		if wsMode and (wsMode == 1 or wsMode == 2 or wsMode == 3) then
+			weaponSets[nid] = wsMode
+		end
+		if noteText then
+			nodeNotes[nid] = noteText
+		end
+	end
+
+	if type(b.passives) == "table" then
+		for _, entry in ipairs(b.passives) do
+			local rawKey, wsMode, noteText
+			if type(entry) == "string" then
+				rawKey = entry
+			elseif type(entry) == "table" then
+				rawKey = entry.id
+				wsMode = tonumber(entry.weapon_set)
+				if type(entry.additional_text) == "string" and entry.additional_text ~= "" then
+					noteText = entry.additional_text
+				end
+			end
+
+			if type(rawKey) == "number" and spec.nodes[rawKey] then
+				if not passives.isStart(spec.nodes[rawKey]) then
+					assignNode(rawKey, wsMode, noteText)
+				end
+			elseif type(rawKey) == "string" and rawKey ~= "" then
+				local lkey = rawKey:lower()
+				local cands = stringIdCandidates[lkey]
+				if not cands then
+					local numId = tonumber(rawKey)
+					if numId and spec.nodes[numId] then
+						if not passives.isStart(spec.nodes[numId]) then
+							assignNode(numId, wsMode, noteText)
+						end
+					else
+						skippedPassives = skippedPassives + 1
+					end
+				elseif #cands == 1 then
+					local nid = cands[1]
+					if not passives.isStart(spec.nodes[nid]) then
+						assignNode(nid, wsMode, noteText)
+					end
+				else
+					-- 동일 stringId를 공유하는 스몰/주얼 노드는 연결성 BFS로 정확한 위치를 찾는다.
+					local allStart = true
+					for _, cid in ipairs(cands) do
+						if not passives.isStart(spec.nodes[cid]) then
+							allStart = false
+							break
+						end
+					end
+					if not allStart then
+						wantKeySet[lkey] = (wantKeySet[lkey] or 0) + 1
+						pendingAmbiguous[#pendingAmbiguous + 1] = {
+							key = lkey,
+							cands = cands,
+							wsMode = wsMode,
+							noteText = noteText,
+						}
+					end
+				end
+			else
+				skippedPassives = skippedPassives + 1
+			end
+		end
+	end
+
+	-- 시작 노드와 고유 노드의 프론티어로부터 연결된 중복 stringId 노드(예: 'Spell Damage', 'Attribute')를 단계적으로 해결한다.
+	local function isConnectedToSelected(nid)
+		local node = spec.nodes[nid]
+		if not node or not node.linked then
+			return false
+		end
+		for _, neighbor in ipairs(node.linked) do
+			if selectedNodes[neighbor.id] then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function hasFutureNeighbor(nid)
+		local node = spec.nodes[nid]
+		if not node or not node.linked then
+			return false
+		end
+		for _, neighbor in ipairs(node.linked) do
+			if not selectedNodes[neighbor.id] and neighbor.stringId then
+				local nk = tostring(neighbor.stringId):lower()
+				if (wantKeySet[nk] or 0) > 0 then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	while #pendingAmbiguous > 0 do
+		local progressed = false
+		local nextPending = { }
+		for _, item in ipairs(pendingAmbiguous) do
+			local connectedCands = { }
+			for _, cid in ipairs(item.cands) do
+				local node = spec.nodes[cid]
+				if node and not selectedNodes[cid] and not passives.isStart(node) and isConnectedToSelected(cid) then
+					connectedCands[#connectedCands + 1] = cid
+				end
+			end
+			local chosen
+			if #connectedCands == 1 then
+				chosen = connectedCands[1]
+			elseif #connectedCands > 1 then
+				-- 복수의 후보가 프론티어와 닿아 있을 때는 아직 미할당된 다음 요청 노드로 이어지는 후보를 우선한다.
+				for _, cid in ipairs(connectedCands) do
+					if hasFutureNeighbor(cid) then
+						chosen = cid
+						break
+					end
+				end
+				chosen = chosen or connectedCands[1]
+			end
+			if chosen then
+				assignNode(chosen, item.wsMode, item.noteText)
+				wantKeySet[item.key] = math.max(0, (wantKeySet[item.key] or 1) - 1)
+				progressed = true
+			else
+				nextPending[#nextPending + 1] = item
+			end
+		end
+		pendingAmbiguous = nextPending
+		if not progressed then
+			break
+		end
+	end
+	skippedPassives = skippedPassives + #pendingAmbiguous
+
+	local rawNodeIds = { }
+	for nid in pairs(selectedNodes) do
+		local node = spec.nodes[nid]
+		if node and not passives.isStart(node) then
+			rawNodeIds[#rawNodeIds + 1] = nid
+		end
+	end
+
+	spec:ImportFromNodeList(nil, classId, ascendClassId, 0, rawNodeIds, weaponSets, { }, { })
+	spec.nodeNotes = spec.nodeNotes or { }
+	for nid, noteText in pairs(nodeNotes) do
+		if spec.allocNodes[nid] then
+			spec.nodeNotes[nid] = noteText
+		end
+	end
+	spec:AddUndoState()
+
+	local allocatedPassives = 0
+	for _, node in pairs(spec.allocNodes or { }) do
+		if not passives.isStart(node) then
+			allocatedPassives = allocatedPassives + 1
+		end
+	end
+
+	-- 할당된 패시브 수와 기본 엔드게임 기준을 반영해 캐릭터 레벨을 설정한다.
+	local targetLevel = math.min(100, math.max(90, allocatedPassives))
+	build.characterLevel = targetLevel
+	build.characterLevelAutoMode = false
+	if build.controls and build.controls.characterLevel then
+		build.controls.characterLevel:SetText(targetLevel)
+	end
+	if build.controls and build.controls.levelScalingButton then
+		build.controls.levelScalingButton.label = "Manual"
+	end
+	build.configTab:BuildModList()
+
+	-- 3) 스킬 및 보조 젬 구성 (gameId / 표시 이름 양쪽 매칭 지원)
+	local gemByGameId = { }
+	local gemByLowerName = { }
+	for _, gd in pairs(data.gems or { }) do
+		if type(gd) == "table" and gd.name then
+			gemByLowerName[gd.name:lower()] = gd.name
+			if type(gd.gameId) == "string" and gd.gameId ~= "" then
+				gemByGameId[gd.gameId:lower()] = gd.name
+			end
+		end
+	end
+
+	local function resolveGemEntry(rawGem, defaultLevel)
+		local rawId, rawName, extraText
+		if type(rawGem) == "string" then
+			rawId = rawGem
+		elseif type(rawGem) == "table" then
+			rawId = type(rawGem.id) == "string" and rawGem.id or nil
+			rawName = type(rawGem.name) == "string" and rawGem.name or nil
+			extraText = type(rawGem.additional_text) == "string" and rawGem.additional_text or nil
+		else
+			return nil
+		end
+		local resolvedName = (rawId and (gemByGameId[rawId:lower()] or gemByLowerName[rawId:lower()]))
+			or (rawName and (gemByLowerName[rawName:lower()] or gemByGameId[rawName:lower()]))
+			or rawName
+			or rawId
+		if not resolvedName or resolvedName == "" then
+			return nil
+		end
+		local lv, qual = parseGemLevelQuality(extraText, defaultLevel)
+		return { name = resolvedName, level = lv, quality = qual, enabled = true }
+	end
+
+	local socketGroups = { }
+	local importedSkills = 0
+	local skippedSkills = 0
+	if type(b.skills) == "table" then
+		for _, rawSkill in ipairs(b.skills) do
+			local activeSpec = resolveGemEntry(rawSkill, 20)
+			if not activeSpec then
+				skippedSkills = skippedSkills + 1
+			else
+				local groupGems = { activeSpec }
+				local supList = type(rawSkill) == "table" and (rawSkill.support_skills or rawSkill.support_gems) or nil
+				if type(supList) == "table" then
+					for _, rawSup in ipairs(supList) do
+						local supSpec = resolveGemEntry(rawSup, 1)
+						if supSpec then
+							groupGems[#groupGems + 1] = supSpec
+						end
+					end
+				end
+				local okGroup, groupOrErr = pcall(gemsMod.group, { gems = groupGems, enabled = true }, #socketGroups + 1)
+				if okGroup and groupOrErr then
+					socketGroups[#socketGroups + 1] = groupOrErr
+					importedSkills = importedSkills + 1
+				else
+					-- 일부 미지원 보조 젬으로 실패한 경우 액티브 젬 단독 그룹으로 폴백 시도한다.
+					local okSolo, soloGroup = pcall(gemsMod.group, { gems = { activeSpec }, enabled = true }, #socketGroups + 1)
+					if okSolo and soloGroup then
+						socketGroups[#socketGroups + 1] = soloGroup
+						importedSkills = importedSkills + 1
+					else
+						skippedSkills = skippedSkills + 1
+					end
+				end
+			end
+		end
+	end
+
+	if #socketGroups > 0 then
+		local skillsTab = build.skillsTab
+		wipeTable(skillsTab.socketGroupList)
+		for index, sg in ipairs(socketGroups) do
+			skillsTab.socketGroupList[index] = sg
+		end
+		skillsTab:SetDisplayGroup(socketGroups[1])
+		build.mainSocketGroup = 1
+	end
+
+	-- 4) 장비 슬롯 매핑 (고유 아이템 자동 장착 + 인게임 슬롯 메모 보존)
+	local slotByKey = { }
+	local slotByInvId = { }
+	for pobSlotName, mapping in pairs(data.buildFileInventorySlotMap or { }) do
+		local invKey = tostring(mapping.id or ""):lower()
+		local sx = tonumber(mapping.slot_x) or 0
+		slotByKey[invKey .. ":" .. tostring(sx)] = pobSlotName
+		if not slotByInvId[invKey] then
+			slotByInvId[invKey] = pobSlotName
+		end
+	end
+
+	local uniqueTitles = { }
+	for _, item in pairs(launch.main.uniqueDB and launch.main.uniqueDB.list or { }) do
+		if item.title then
+			uniqueTitles[item.title:lower()] = item.title
+		end
+	end
+
+	local equippedUniques = 0
+	local rareSlotNotes = 0
+	local itemsTab = build.itemsTab
+	local activeSet = itemsTab and itemsTab.activeItemSet
+	if type(b.inventory_slots) == "table" and itemsTab then
+		for _, slotSpec in ipairs(b.inventory_slots) do
+			if type(slotSpec) == "table" then
+				local invId = type(slotSpec.inventory_id) == "string" and slotSpec.inventory_id or slotSpec.slot
+				local slotX = tonumber(slotSpec.slot_x) or 0
+				local pobSlotName = invId and (
+					slotByKey[invId:lower() .. ":" .. tostring(slotX)]
+					or slotByInvId[invId:lower()]
+					or (itemsTab.slots[invId] and invId)
+				)
+				local slotControl = pobSlotName and itemsTab.slots[pobSlotName]
+				local extraText = type(slotSpec.additional_text) == "string" and slotSpec.additional_text or nil
+				if slotControl then
+					if extraText and extraText ~= "" and activeSet and activeSet[pobSlotName] then
+						activeSet[pobSlotName].note = extraText
+					end
+					local candidateName = (type(slotSpec.unique_name) == "string" and slotSpec.unique_name ~= "" and slotSpec.unique_name)
+						or firstPlainTextLine(extraText)
+					local matchedTitle = candidateName and uniqueTitles[candidateName:lower()] or nil
+					local equipped = false
+					if matchedTitle then
+						local okItem, item = pcall(itemspec.createForEquip, { unique = matchedTitle })
+						if not okItem or not item then
+							okItem, item = pcall(itemspec.create, { unique = matchedTitle })
+						end
+						if okItem and item and itemsTab:IsItemValidForSlot(item, pobSlotName) then
+							itemsTab:AddItem(item, true)
+							slotControl:SetSelItemId(item.id)
+							itemsTab:PopulateSlots()
+							if slotControl.selItemId == item.id then
+								equipped = true
+								equippedUniques = equippedUniques + 1
+							else
+								itemsTab:DeleteItem(item, true)
+								itemsTab:PopulateSlots()
+							end
+						end
+					end
+					if not equipped and extraText and extraText ~= "" then
+						rareSlotNotes = rareSlotNotes + 1
+					end
+				end
+			end
+		end
+	end
+
+	-- 5) 빌드 설명 · 출처 링크 · 장비 메모를 PoB 노트 탭에 기록한다.
+	local noteLines = { }
+	if type(b.author) == "string" and b.author ~= "" then
+		noteLines[#noteLines + 1] = "Author: " .. b.author
+	end
+	if type(b.link) == "string" and b.link ~= "" then
+		noteLines[#noteLines + 1] = "Source: " .. b.link
+	end
+	if type(b.description) == "string" and b.description ~= "" then
+		noteLines[#noteLines + 1] = b.description
+	end
+	if rareSlotNotes > 0 then
+		noteLines[#noteLines + 1] = string.format(
+			"[.build Import Notice] %d non-unique slot note(s) preserved in item slot notes; in-game .build files do not carry structured rare item mods.",
+			rareSlotNotes
+		)
+	end
+	if #noteLines > 0 and build.notesTab and build.notesTab.controls and build.notesTab.controls.edit then
+		build.notesTab.controls.edit:SetText(table.concat(noteLines, "\n\n"))
+	end
+
+	build.modFlag = true
+	support.rebuild()
+	return support.object({
+		summary = summary(),
+		importReport = {
+			allocatedPassives = allocatedPassives,
+			skippedPassives = skippedPassives,
+			importedSkills = importedSkills,
+			skippedSkills = skippedSkills,
+			equippedUniques = equippedUniques,
+			rareSlotNotes = rareSlotNotes,
+		},
+	})
+end
+
 --- Name, class, level and passive point usage of the active build.
 commands["build.summary"] = function()
 	support.requireBuild()

@@ -66,6 +66,8 @@ interface Props {
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
   treeSyncStatus?: TreeSyncStatus;
+  pickNodeMode?: boolean;
+  onPickNode?: (node: TreeLayoutNode) => void;
 }
 
 export const TreeCompareStudio: React.FC<Props> = ({
@@ -98,6 +100,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
   onSelectPreset,
   onOpenPresetManager,
   treeSyncStatus,
+  pickNodeMode,
+  onPickNode,
 }) => {
   const { t } = useI18n();
   const [advisorWide, setAdvisorWide] = useState(false);
@@ -173,6 +177,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
           onSelectPreset={onSelectPreset}
           onOpenPresetManager={onOpenPresetManager}
           treeSyncStatus={treeSyncStatus}
+          pickNodeMode={pickNodeMode}
+          onPickNode={onPickNode}
         />
 
         {/* 추천 결과 또는 씬 추천 오버레이가 있을 때 우측 상단 플로팅 겹쳐보기 컨트롤 + 색상 범례 */}

@@ -557,6 +557,28 @@ class Engine:
         """The active build as a share code that Path of Building's "Import from code" accepts."""
         return self.call("build.export_code")["code"]
 
+    def export_poe2_build(
+        self,
+        *,
+        name: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """활성 PoE 2 빌드를 인게임 Build Planner(`.build` JSON) 형식으로 내보낸다."""
+        return self.call(
+            "build.export_poe2_build",
+            **_without_none(name=name, author=author, description=description),
+        )
+
+    def import_poe2_build(
+        self, build_data: dict[str, Any], *, name: str | None = None
+    ) -> dict[str, Any]:
+        """PoE 2 인게임 Build Planner(`.build` JSON) 데이터를 엔진 빌드로 복원한다."""
+        return self.call(
+            "build.import_poe2_build",
+            **_without_none(build=build_data, name=name),
+        )
+
     def party_export(self) -> dict[str, Any]:
         """현재 빌드의 정식 파티 채널과 링크별 버프 효과 백분율."""
         return self.call("party.export")

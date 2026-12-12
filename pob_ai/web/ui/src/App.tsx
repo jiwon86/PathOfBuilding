@@ -1,6 +1,6 @@
 // POB AGENT 메인 애플리케이션 — 통합 슬림 헤더 · PoE 캐릭터 스탯 시트 · 풀블리드 패시브 트리 스튜디오
 
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -15,6 +15,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
+  ScrollText,
   ShieldAlert,
   ShieldCheck,
   X,
@@ -30,9 +31,16 @@ import {
   type SessionScope,
 } from "./api";
 import { AccountControl, MyBuildsDrawer } from "./components/AccountMenu";
-import { DbLink } from "./db/DbLink";
+import { BRAND_NAME } from "./brand";
+import { SiteHeader } from "./components/SiteHeader";
 import { isDbPath, removeBuildParams } from "./db/route";
-import { BRAND_NAME, BRAND_STAGE } from "./brand";
+import { guideApi } from "./guides/api";
+import { guideDetailPath, isGuidesPath, parseGuideRoute } from "./guides/route";
+import type { MyGuideSummary } from "./guides/types";
+import {
+  GameBadge,
+  GggDisclaimer,
+} from "./components/BrandPrimitives";
 import { CalcsDiagnoseTab, ConfigTab, type ConfigUpdateRequest } from "./components/ConfigCalcsTab";
 import { FeedbackModal } from "./components/FeedbackModal";
 import { PresetControls } from "./components/PresetControls";
@@ -79,6 +87,7 @@ import {
   type VariantOriginEntry,
   type WorkspaceTabId,
 } from "./sessionStorage";
+import { lazyWithRecovery } from "./lazyWithRecovery";
 import { translatePobWarning } from "./validationI18n";
 import type {
   AccountBuildEntry,
@@ -103,12 +112,15 @@ import type {
 } from "./types";
 
 // 운영자 대시보드는 /admin 진입 시에만 지연 로드(일반 사용자 번들 크기 0 증가)
-const AdminDashboard = lazy(() =>
+const AdminDashboard = lazyWithRecovery(() =>
   import("./components/AdminDashboard").then((mod) => ({ default: mod.AdminDashboard })),
 );
 
-const DbWorkspace = lazy(() => import("./db/DbWorkspace"));
-const PresetManagerModal = lazy(() => import("./components/PresetManagerModal"));
+const DbWorkspace = lazyWithRecovery(() => import("./db/DbWorkspace"));
+const GuideDirectoryPage = lazyWithRecovery(() => import("./guides/GuideDirectoryPage"));
+const GuideReaderPage = lazyWithRecovery(() => import("./guides/GuideReaderPage"));
+const GuideDrawerEditor = lazyWithRecovery(() => import("./guides/GuideDrawerEditor"));
+const PresetManagerModal = lazyWithRecovery(() => import("./components/PresetManagerModal"));
 
 function isAdminLocation(): boolean {
   if (typeof window === "undefined") return false;
@@ -159,7 +171,7 @@ export const App: React.FC = () => {
 
   if (adminRoute) {
     return (
-      <Suspense fallback={null}>
+      <Suspense fallback={<div className="route-loading-fallback" role="status"><Loader2 size={20} className="spin" /><span>관리자 화면을 여는 중…</span></div>}>
         <AdminDashboard
           onExitAdmin={() => {
             window.history.pushState(null, "", "/");
@@ -192,6 +204,12 @@ const MainApp: React.FC = () => {
   const [activeTab, setActiveTab] = useState<TabId>("tree");
   const [address, setAddress] = useState(() => window.location.pathname + window.location.search);
   const dbOpen = isDbPath(address.split("?")[0]);
+  const guidesOpen = isGuidesPath(address.split("?")[0]);
+  const subAppOpen = dbOpen || guidesOpen;
+  const guideRoute = useMemo(
+    () => (guidesOpen ? parseGuideRoute(address) : null),
+    [guidesOpen, address],
+  );
   useEffect(() => {
     if (!dbOpen) return;
     const url = new URL(location.href);
@@ -204,6 +222,14 @@ const MainApp: React.FC = () => {
   const [mobileStatsOpen, setMobileStatsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [advisorOpen, setAdvisorOpen] = useState(false);
+  const [guideDrawerOpen, setGuideDrawerOpen] = useState(false);
+  const [editingGuideId, setEditingGuideId] = useState<string | null>(null);
+  const [pickNodeMode, setPickNodeMode] = useState(false);
+  const [pickedNode, setPickedNode] = useState<{
+    nodeId: number;
+    treeVersion?: string;
+    seq: number;
+  } | null>(null);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
   const [importModalMode, setImportModalMode] = useState<"code" | "url" | "file" | "new" | null>(
@@ -216,6 +242,7 @@ const MainApp: React.FC = () => {
   } | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
   const [copiedExportLink, setCopiedExportLink] = useState(false);
+  const [exportingBuildFile, setExportingBuildFile] = useState(false);
   const [copiedShareLink, setCopiedShareLink] = useState(false);
   const [busy, setBusy] = useState(false);
   const [isSharedSession, setIsSharedSession] = useState(false);
@@ -226,6 +253,8 @@ const MainApp: React.FC = () => {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [accountBuilds, setAccountBuilds] = useState<AccountBuildEntry[]>([]);
   const [accountBuildsLoading, setAccountBuildsLoading] = useState(false);
+  const [myGuides, setMyGuides] = useState<MyGuideSummary[]>([]);
+  const [myGuidesLoading, setMyGuidesLoading] = useState(false);
   const [myBuildsOpen, setMyBuildsOpen] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [recentErrors, setRecentErrors] = useState<string[]>([]);
@@ -235,7 +264,7 @@ const MainApp: React.FC = () => {
   const [appToast, setAppToast] = useState<{ text: string; tone?: "info" | "ok" } | null>(null);
   const [recentBuilds, setRecentBuilds] = useState<RecentBuildEntry[]>(() => loadRecentBuilds());
   const [restoringKind, setRestoringKind] = useState<"share" | "session" | null>(() => {
-    if (isDbPath(window.location.pathname)) return null;
+    if (isDbPath(window.location.pathname) || isGuidesPath(window.location.pathname)) return null;
     if (parseShareCodeFromLocation()) return "share";
     if (parseSessionIdFromLocation()) return "session";
     return null;
@@ -347,14 +376,30 @@ const MainApp: React.FC = () => {
     }
   };
 
+  const refreshMyGuides = async () => {
+    setMyGuidesLoading(true);
+    try {
+      const res = await guideApi.listMine();
+      setMyGuides(res.items);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setMyGuides([]);
+      }
+    } finally {
+      setMyGuidesLoading(false);
+    }
+  };
+
   const refreshAuth = async () => {
     try {
       const status = await api.authMe();
       setAuth(status);
       if (status.user) {
         void refreshAccountBuilds();
+        void refreshMyGuides();
       } else {
         setAccountBuilds([]);
+        setMyGuides([]);
       }
     } catch {
       // 인증 상태 조회 실패 시 게스트 모드로 안전 유지
@@ -397,7 +442,7 @@ const MainApp: React.FC = () => {
 
   // 홈 화면이거나 추천 대기열/워커 포화 안내가 떠 있을 때만 20초 간격으로 수용량 상태를 갱신
   const shouldPollCapacity =
-    (!state && !dbOpen) ||
+    (!state && !subAppOpen) ||
     Boolean(serverCapacity?.recommendFull || serverCapacity?.workersFull || recError);
   useEffect(() => {
     if (!shouldPollCapacity) return;
@@ -430,14 +475,14 @@ const MainApp: React.FC = () => {
   // 탭 또는 세션 전환 시 열려 있던 PoE2 매커니즘 중첩 팝업을 깔끔히 닫음
   useEffect(() => {
     closeKeywordPopups();
-  }, [activeTab, dbOpen, state?.sessionId, state?.game, closeKeywordPopups]);
+  }, [activeTab, subAppOpen, state?.sessionId, state?.game, closeKeywordPopups]);
 
   const studioSession = state?.sessionId;
   const dynamicTree = state?.tree.hasDynamicNodes === true;
   const activeTreeVersion = state?.summary.treeVersion;
   const activeClassName = state?.summary.className ?? "";
   const activeAscendancy = state?.summary.ascendClassName ?? "";
-  const treeVisible = !dbOpen && activeTab === "tree";
+  const treeVisible = !subAppOpen && activeTab === "tree";
   const treeStarted = Boolean(studioSession && (treeVisible || visitedTreeSession === studioSession));
   useEffect(() => {
     if (treeVisible && studioSession) setVisitedTreeSession(studioSession);
@@ -692,7 +737,7 @@ const MainApp: React.FC = () => {
     initialTab: TabId = "tree",
     knownCode?: string,
     replaceSessionId?: string,
-    opts?: { pushHistory?: boolean },
+    opts?: { pushHistory?: boolean; preserveBannerError?: boolean },
   ) => {
     resetTreeSync();
     configReqSeqRef.current += 1;
@@ -706,7 +751,9 @@ const MainApp: React.FC = () => {
     setSinOverlay(null);
     setAllocMode(0);
     setEditingName(false);
-    setBannerError(null);
+    if (!opts?.preserveBannerError) {
+      setBannerError(null);
+    }
     setIsSharedSession(isSessionShared(next.sessionId));
     setSessionScope(getSessionScope(next.sessionId));
     setVariantOrigin(loadVariantOrigin(next.sessionId));
@@ -736,6 +783,15 @@ const MainApp: React.FC = () => {
     );
     if (autoRecommend) {
       void handleStartRecommend({ mode: "single", direction: "balanced" }, next);
+    } else if (next.importNotice?.kind === "poe2_build_planner") {
+      const r = next.importNotice;
+      showToast(
+        t(
+          `.build 불러오기 완료 (패시브 ${r.allocatedPassives}개 · 스킬 ${r.importedSkills}개 · 고유장비 ${r.equippedUniques}개${r.rareSlotNotes > 0 ? ` · 희귀 장비 ${r.rareSlotNotes}슬롯은 메모/노트에 보존` : ""})`,
+          `Imported .build (passives ${r.allocatedPassives}, skills ${r.importedSkills}, uniques ${r.equippedUniques}${r.rareSlotNotes > 0 ? `, ${r.rareSlotNotes} non-unique slot notes saved` : ""})`,
+        ),
+        "ok",
+      );
     }
   };
 
@@ -747,6 +803,7 @@ const MainApp: React.FC = () => {
     fromDirectUrl = false,
     acceptsResult?: () => boolean,
     pushHistory = false,
+    preserveBannerError = false,
   ): Promise<void> => {
     try {
       const restored = await api.getSession(
@@ -760,7 +817,7 @@ const MainApp: React.FC = () => {
         fallbackEntry?.tab ?? "tree",
         fallbackEntry?.code,
         undefined,
-        { pushHistory },
+        { pushHistory, preserveBannerError },
       );
       if (announceRestore) {
         showToast(t("이전 작업 세션을 복구했습니다", "Restored previous session"), "ok");
@@ -782,7 +839,7 @@ const MainApp: React.FC = () => {
           fallbackEntry.tab ?? "tree",
           fallbackEntry.code,
           sid,
-          { pushHistory },
+          { pushHistory, preserveBannerError },
         );
         showToast(
           t("로컬 백업에서 빌드를 복구했습니다", "Restored build from local backup"),
@@ -828,15 +885,33 @@ const MainApp: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    const initialShareCode = !isDbPath(window.location.pathname) && parseShareCodeFromLocation();
-    const initialSid = parseSessionIdFromLocation();
+    const isSubRoute =
+      isDbPath(window.location.pathname) || isGuidesPath(window.location.pathname);
+    const initialShareCode = !isSubRoute && parseShareCodeFromLocation();
+    const initialSid = !isSubRoute ? parseSessionIdFromLocation() : null;
+    const wantsGuideDrawer =
+      !isSubRoute && new URLSearchParams(window.location.search).get("guide") === "edit";
 
     if (initialShareCode) {
       void bootImportShareCode(initialShareCode, true);
     } else if (initialSid) {
       const cached = findRecentBuild(initialSid);
       setRestoringKind("session");
-      void restoreSessionById(initialSid, cached, true, true, () => !cancelled && parseSessionIdFromLocation() === initialSid)
+      void restoreSessionById(
+        initialSid,
+        cached,
+        true,
+        true,
+        () => !cancelled && parseSessionIdFromLocation() === initialSid,
+        false,
+        true,
+      )
+        .then(() => {
+          // 가이드 작성 드로어에서 로그인하고 돌아온 경우 드로어를 바로 다시 연다
+          if (!cancelled && wantsGuideDrawer) {
+            handleToggleGuideDrawer(true);
+          }
+        })
         .catch((err) => {
           if (cancelled) return;
           // 404 등 복구 불가 시 홈 경로로 정리하되, 409/5xx 등 실제 오류 원인은 그대로 노출
@@ -857,7 +932,9 @@ const MainApp: React.FC = () => {
     }
 
     const onHashChange = () => {
-      const nextCode = !isDbPath(window.location.pathname) && parseShareCodeFromLocation();
+      const isSubRoute =
+        isDbPath(window.location.pathname) || isGuidesPath(window.location.pathname);
+      const nextCode = !isSubRoute && parseShareCodeFromLocation();
       if (nextCode) {
         void bootImportShareCode(nextCode, false);
       }
@@ -888,7 +965,7 @@ const MainApp: React.FC = () => {
       if (getSessionScope(finalState.sessionId) === "account") {
         void refreshAccountBuilds();
       }
-      if (!isDbPath(window.location.pathname)) {
+      if (!isDbPath(window.location.pathname) && !isGuidesPath(window.location.pathname)) {
         syncBrowserUrlForSession(finalState.sessionId);
       }
       setRecentBuilds(
@@ -922,7 +999,9 @@ const MainApp: React.FC = () => {
   // 세션·탭 변경 시 URL(`/b/{sid}`)과 최근 빌드 메타데이터 즉시 동기화
   useEffect(() => {
     if (!state) return;
-    if (!isDbPath(window.location.pathname)) syncBrowserUrlForSession(state.sessionId);
+    if (!isDbPath(window.location.pathname) && !isGuidesPath(window.location.pathname)) {
+      syncBrowserUrlForSession(state.sessionId);
+    }
     setRecentBuilds(
       upsertRecentBuild({
         sessionId: state.sessionId,
@@ -1109,7 +1188,7 @@ const MainApp: React.FC = () => {
   undoRef.current = handleUndo;
   redoRef.current = handleRedo;
   useEffect(() => {
-    if (!state || dbOpen || importModalMode || exportModal || editingName || feedbackModalKind || presetManagerScope) return;
+    if (!state || subAppOpen || importModalMode || exportModal || editingName || feedbackModalKind || presetManagerScope) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       if (isEditableEventTarget(e.target)) return;
@@ -1128,7 +1207,7 @@ const MainApp: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state, dbOpen, treeSyncStatus.pendingCount, importModalMode, exportModal, editingName, feedbackModalKind, presetManagerScope]);
+  }, [state, subAppOpen, treeSyncStatus.pendingCount, importModalMode, exportModal, editingName, feedbackModalKind, presetManagerScope]);
 
   const handleCopyShareLink = async () => {
     if (!state || busy) return;
@@ -1407,6 +1486,9 @@ const MainApp: React.FC = () => {
     setSinOverlay(null);
     setAllocMode(0);
     setAdvisorOpen(false);
+    setGuideDrawerOpen(false);
+    setEditingGuideId(null);
+    setPickNodeMode(false);
     setEditingName(false);
     setIsSharedSession(false);
     setSessionScope(null);
@@ -1433,6 +1515,8 @@ const MainApp: React.FC = () => {
     closeMobileSheets();
     if (activeTab !== "tree") {
       setActiveTab("tree");
+      setGuideDrawerOpen(false);
+      setPickNodeMode(false);
       setAdvisorOpen(true);
       if (!recJob) {
         void handleStartRecommend({ mode: "single", direction: "balanced" });
@@ -1443,10 +1527,32 @@ const MainApp: React.FC = () => {
       setAdvisorOpen(false);
       return;
     }
+    setGuideDrawerOpen(false);
+    setPickNodeMode(false);
     setAdvisorOpen(true);
     if (!recJob) {
       void handleStartRecommend({ mode: "single", direction: "balanced" });
     }
+  };
+
+  const handleToggleGuideDrawer = (forceOpen?: boolean, targetGuideId?: string | null) => {
+    const nextOpen = forceOpen !== undefined ? forceOpen : !guideDrawerOpen;
+    if (nextOpen) {
+      closeMobileSheets();
+      setAdvisorOpen(false);
+      if (typeof window !== "undefined" && window.innerWidth < 1560) {
+        setSidebarCollapsed(true);
+      }
+      if (targetGuideId !== undefined) {
+        setEditingGuideId(targetGuideId);
+      }
+      if (auth?.user) {
+        void refreshMyGuides();
+      }
+    } else {
+      setPickNodeMode(false);
+    }
+    setGuideDrawerOpen(nextOpen);
   };
 
   const handleOpenVariant = async (variant: VariantResult) => {
@@ -1555,7 +1661,7 @@ const MainApp: React.FC = () => {
         undefined,
         true,
       );
-      if (dbOpen) {
+      if (subAppOpen) {
         setAddress(`/b/${encodeURIComponent(entry.sessionId)}`);
       }
     } catch (err) {
@@ -1609,6 +1715,7 @@ const MainApp: React.FC = () => {
     clearSessionAccessCache();
     setAuth((prev) => (prev ? { ...prev, user: null, buildCount: 0 } : prev));
     setAccountBuilds([]);
+    setMyGuides([]);
     setMyBuildsOpen(false);
     if (state && sessionScope === "account") {
       setIsSharedSession(true);
@@ -1646,7 +1753,8 @@ const MainApp: React.FC = () => {
   };
 
   const navigateDb = (path: string, replace = false) => {
-    const returnSid = latestStateRef.current?.sessionId ?? (isDbPath(location.pathname) ? history.state?.dbReturnSid : null);
+    const onSubRoute = isDbPath(location.pathname) || isGuidesPath(location.pathname);
+    const returnSid = latestStateRef.current?.sessionId ?? (onSubRoute ? history.state?.dbReturnSid : null);
     if (replace) history.replaceState({ dbReturnSid: returnSid }, "", path);
     else history.pushState({ dbReturnSid: returnSid }, "", path);
     closeMobileSheets();
@@ -1658,7 +1766,7 @@ const MainApp: React.FC = () => {
     const path = location.pathname + location.search;
     setAddress(path);
     closeKeywordPopups();
-    if (isDbPath(location.pathname) || isAdminLocation()) return;
+    if (isDbPath(location.pathname) || isGuidesPath(location.pathname) || isAdminLocation()) return;
     const sid = parseSessionIdFromLocation();
     if (sid && sid !== latestStateRef.current?.sessionId) {
       setRestoringKind("session");
@@ -1669,6 +1777,59 @@ const MainApp: React.FC = () => {
     } else if (!sid && location.pathname === "/" && latestStateRef.current && !location.hash) {
       handleGoHome();
     }
+  };
+  const handleOpenForkedGuideSession = (sessionId: string, editGuideId?: string) => {
+    setBusy(true);
+    setBannerError(null);
+    void restoreSessionById(sessionId, null, false, false, undefined, true)
+      .then(() => {
+        setAddress(`/b/${encodeURIComponent(sessionId)}`);
+        if (editGuideId) {
+          handleToggleGuideDrawer(true, editGuideId);
+        }
+      })
+      .catch((err) => {
+        setBannerError(formatApiError(err, isKo));
+      })
+      .finally(() => {
+        setBusy(false);
+      });
+  };
+  const handleEditMyGuide = async (guide: MyGuideSummary) => {
+    setMyBuildsOpen(false);
+    if (guide.sourceSessionId) {
+      if (state && state.sessionId === guide.sourceSessionId) {
+        if (subAppOpen) exitDb();
+        handleToggleGuideDrawer(true, guide.guideId);
+        return;
+      }
+      setBusy(true);
+      setBannerError(null);
+      try {
+        await restoreSessionById(guide.sourceSessionId, null, false, false, undefined, true);
+        setAddress(`/b/${encodeURIComponent(guide.sourceSessionId)}`);
+        handleToggleGuideDrawer(true, guide.guideId);
+        return;
+      } catch {
+        // 원본 세션이 만료된 경우 공략 상세에서 편집/복제로 연결
+      } finally {
+        setBusy(false);
+      }
+    }
+    if (state && state.game === guide.game) {
+      if (subAppOpen) exitDb();
+      handleToggleGuideDrawer(true, guide.guideId);
+      return;
+    }
+    navigateDb(guideDetailPath(guide.guideId));
+  };
+  const handleDeleteMyGuide = async (guideId: string) => {
+    await guideApi.remove(guideId);
+    setMyGuides((prev) => prev.filter((item) => item.guideId !== guideId));
+    if (editingGuideId === guideId) {
+      setEditingGuideId(null);
+    }
+    showToast(t("가이드를 삭제했습니다", "Deleted guide"), "ok");
   };
   const locationHandler = useRef(changeLocation);
   locationHandler.current = changeLocation;
@@ -1807,30 +1968,51 @@ const MainApp: React.FC = () => {
   const reqDex = Number(stats.ReqDex ?? 0);
   const reqInt = Number(stats.ReqInt ?? 0);
 
+  const activeSiteGame: GameId = (() => {
+    if (dbOpen) {
+      const m = /^\/db\/(poe1|poe2)(?:\/|$)/.exec(address.split("?")[0]);
+      if (m) return m[1] as GameId;
+    }
+    if (guidesOpen) {
+      const g = guideRoute?.params.get("game");
+      if (g === "poe1" || g === "poe2") return g;
+    }
+    return state?.game ?? "poe2";
+  })();
+
   return (
     <div className="app-shell">
-      {/* 통합 1줄 슬림 워크스페이스 헤더 (44px) — 브랜드 · 5대 탭 · 빌드 추천 드로어 · 유틸리티 통합 */}
-      {state && !dbOpen && (
-        <header className="topbar-unified">
+      {/* 전 페이지 고정 최상단 글로벌 헤더 (44px) — 홈 · 워크스페이스 · 가이드 · DB 이동 시 언마운트 없이 동일 골조 유지 */}
+      <SiteHeader
+        activeSection={dbOpen ? "db" : guidesOpen ? "guides" : "home"}
+        activeGame={activeSiteGame}
+        gamesAvailable={gamesAvailable}
+        hasReturn={Boolean(state || history.state?.dbReturnSid)}
+        auth={auth}
+        accountBuildCount={accountBuilds.length}
+        onGoHome={() => {
+          if (dbOpen || guidesOpen) {
+            history.pushState(null, "", "/");
+            setAddress("/");
+          }
+          handleGoHome();
+        }}
+        onGoPlanner={() => {
+          if (dbOpen || guidesOpen) exitDb();
+        }}
+        onNavigate={navigateDb}
+        onOpenMyBuilds={() => {
+          setMyBuildsOpen(true);
+          void refreshAccountBuilds();
+          void refreshMyGuides();
+        }}
+        onOpenFeedback={(kind) => setFeedbackModalKind(kind ?? "bug")}
+      />
+      {/* 워크스페이스 전용 컨텍스트 서브바 (38px) — 빌드 메타·프리셋 · 중앙 5대 PoB 탭 · 빌드 도구 */}
+      {state && !subAppOpen && (
+        <div className="topbar-unified is-subbar" role="toolbar" aria-label={t("워크스페이스 툴바", "Workspace toolbar")}>
           <div className="topbar-left">
-            <button
-              type="button"
-              className="brand-title brand-home-btn"
-              title={t("메인 검색 화면으로 돌아가기", "Back to home search")}
-              onClick={handleGoHome}
-            >
-              {BRAND_NAME}
-            </button>
-            <span
-              className="brand-beta-badge is-compact"
-              title={t("현재 베타 버전으로 제공 중입니다", "Currently in Beta")}
-            >
-              {BRAND_STAGE}
-            </span>
-            <span className="topbar-sep" aria-hidden="true" />
-            <span className={`game-badge ${state.game}`}>
-              {state.game === "poe2" ? "PoE 2" : "PoE 1"}
-            </span>
+            <GameBadge game={state.game} />
             {editingName ? (
               <input
                 className="topbar-name-input"
@@ -1912,11 +2094,21 @@ const MainApp: React.FC = () => {
                 <span className="nav-dot dot-warn" />
               ) : null}
             </button>
-            <DbLink onOpen={navigateDb} game={state.game} className="nav-tab" />
           </nav>
 
           <div className="topbar-right">
-            <DbLink onOpen={navigateDb} game={state.game} className="db-mobile-entry" />
+            <button
+              type="button"
+              className={`btn btn-sm topbar-desktop-only topbar-guide-btn ${guideDrawerOpen ? "btn-gold-active" : ""}`}
+              onClick={() => handleToggleGuideDrawer()}
+              title={t(
+                "우측에 가이드 작성 패널을 열어 현재 빌드와 프리셋으로 가이드를 작성합니다",
+                "Toggle right-docked guide authoring drawer",
+              )}
+            >
+              <ScrollText size={14} />
+              <span>{guideDrawerOpen ? t("가이드 닫기", "Hide Guide") : t("가이드 쓰기", "Write Guide")}</span>
+            </button>
             <button
               type="button"
               className={`btn btn-sm topbar-advisor-btn ${advisorOpen && activeTab === "tree" ? "btn-gold-active" : "btn-gold"}`}
@@ -2043,29 +2235,6 @@ const MainApp: React.FC = () => {
                   />
                 </button>
               )}
-              <button
-                type="button"
-                className="topbar-icon-btn topbar-desktop-only"
-                onClick={() => setFeedbackModalKind("bug")}
-                aria-label={t("버그 제보 및 건의사항", "Bug Report & Suggestions")}
-                title={t("버그 제보 · 기능 건의", "Report a bug or suggest a feature")}
-              >
-                <PoeFeedbackScrollIcon size={15} />
-              </button>
-            </div>
-            <div className="topbar-desktop-only">
-              <AccountControl
-                auth={auth}
-                buildCount={accountBuilds.length}
-                compact
-                onOpenBuilds={() => {
-                  setMyBuildsOpen(true);
-                  void refreshAccountBuilds();
-                }}
-              />
-            </div>
-            <div className="topbar-desktop-only">
-              <LangToggle />
             </div>
             <button
               type="button"
@@ -2081,11 +2250,11 @@ const MainApp: React.FC = () => {
               {mobileMenuOpen ? <X size={16} /> : <MoreHorizontal size={16} />}
             </button>
           </div>
-        </header>
+        </div>
       )}
 
       {/* 모바일 전용 실시간 캐릭터 요약 스트립 (탭 시 풀폭 스탯 시트 펼침) */}
-      {state && !dbOpen && (
+      {state && !subAppOpen && (
         <button
           type="button"
           className={`mobile-stats-strip ${mobileStatsOpen ? "is-open" : ""}`}
@@ -2136,14 +2305,14 @@ const MainApp: React.FC = () => {
         </button>
       )}
 
-      {state?.presets && !dbOpen && (
+      {state?.presets && !subAppOpen && (
         <div className="mobile-preset-strip">
           <PresetControls scope="loadout" placement="strip" presets={state.presets} busy={busy}
             onSelect={handleSelectPreset} onManage={openPresetManager} />
         </div>
       )}
 
-      {state && !dbOpen && isSharedSession && (
+      {state && !subAppOpen && isSharedSession && (
         <div className="workspace-shared-strip" role="status">
           <span>
             {auth?.user
@@ -2172,7 +2341,7 @@ const MainApp: React.FC = () => {
         </div>
       )}
 
-      {state && !dbOpen && !isSharedSession && auth?.user && sessionScope === "guest" && (
+      {state && !subAppOpen && !isSharedSession && auth?.user && sessionScope === "guest" && (
         <div className="workspace-claim-strip" role="status">
           <span>
             {t(
@@ -2193,7 +2362,7 @@ const MainApp: React.FC = () => {
       )}
 
       {state &&
-        !dbOpen &&
+        !subAppOpen &&
         !isSharedSession &&
         variantOrigin &&
         variantOrigin.sessionId !== state.sessionId && (
@@ -2258,7 +2427,7 @@ const MainApp: React.FC = () => {
         </div>
       )}
 
-      {dbOpen && <Suspense fallback={<div role="status">{t("DB를 여는 중…", "Opening DB…")}</div>}>
+      {dbOpen && <Suspense fallback={<div className="route-loading-fallback" role="status"><Loader2 size={20} className="spin" /><span>{t("DB를 여는 중…", "Opening DB…")}</span></div>}>
         <DbWorkspace address={address} defaultGame={state?.game ?? "poe2"} navigate={navigateDb}
           onExit={exitDb} hasReturn={Boolean(state || history.state?.dbReturnSid)} bridge={{
             state, prepare: prepareDbBuild,
@@ -2280,8 +2449,77 @@ const MainApp: React.FC = () => {
             editSlot: (slot) => { exitDb(); setActiveTab("items"); setPendingItemSlot(slot ?? null); },
           }} />
       </Suspense>}
+      {guidesOpen && guideRoute && (
+        <Suspense fallback={<div className="route-loading-fallback" role="status"><Loader2 size={20} className="spin" /><span>{t("가이드를 여는 중…", "Opening guides…")}</span></div>}>
+          {guideRoute.kind === "list" ? (
+            <GuideDirectoryPage
+              params={guideRoute.params}
+              defaultGame={state?.game ?? "poe2"}
+              auth={auth}
+              accountBuildCount={accountBuilds.length}
+              hasReturn={Boolean(state || history.state?.dbReturnSid)}
+              onNavigate={navigateDb}
+              onExit={exitDb}
+              onOpenMyBuilds={() => {
+                setMyBuildsOpen(true);
+                void refreshAccountBuilds();
+                void refreshMyGuides();
+              }}
+              onStartWriteFromCurrentBuild={
+                state
+                  ? () => {
+                      exitDb();
+                      handleToggleGuideDrawer(true);
+                    }
+                  : undefined
+              }
+            />
+          ) : !guideRoute.invalid && guideRoute.guideId ? (
+            <GuideReaderPage
+              guideId={guideRoute.guideId}
+              params={guideRoute.params}
+              auth={auth}
+              accountBuildCount={accountBuilds.length}
+              onNavigate={navigateDb}
+              onGoHome={() => {
+                history.pushState(null, "", "/");
+                setAddress("/");
+                handleGoHome();
+              }}
+              onOpenMyBuilds={() => {
+                setMyBuildsOpen(true);
+                void refreshAccountBuilds();
+                void refreshMyGuides();
+              }}
+              onOpenForkedSession={handleOpenForkedGuideSession}
+              onEditGuide={(gid) => {
+                const matched = myGuides.find((g) => g.guideId === gid);
+                if (matched) {
+                  void handleEditMyGuide(matched);
+                } else if (state) {
+                  exitDb();
+                  handleToggleGuideDrawer(true, gid);
+                } else {
+                  setEditingGuideId(gid);
+                  setGuideDrawerOpen(true);
+                  exitDb();
+                }
+              }}
+            />
+          ) : (
+            <div className="gd-dir-shell" style={{ paddingTop: 40 }}>
+              <div className="gd-empty-box">
+                <h2>{t("존재하지 않는 가이드 주소입니다.", "Unknown guide address.")}</h2>
+                <button type="button" className="gd-btn-primary" onClick={() => navigateDb("/guides", true)}>
+                  {t("가이드 목록으로", "Browse Guides")}
+                </button>
+              </div>
+            </div>
+          )}
+        </Suspense>
+      )}
       {!state ? (
-        dbOpen ? null : restoringKind ? (
+        subAppOpen ? null : restoringKind ? (
           <div className="session-restoring-screen">
             <div className="session-restoring-card">
               <Loader2 size={24} className="spin" color="var(--gold)" />
@@ -2301,9 +2539,10 @@ const MainApp: React.FC = () => {
         ) : (
           <HeroIndex
             onOpenDb={navigateDb}
+            onOpenGuides={navigateDb}
             gamesAvailable={gamesAvailable}
+            poe1Classes={catalogues.poe1?.classes.classes}
             poe2Classes={catalogues.poe2?.classes.classes}
-            onLoadPoe2Classes={() => loadCatalogue("poe2")}
             pobVersions={pobVersions}
             serverCapacity={serverCapacity}
             recentBuilds={recentBuilds}
@@ -2312,6 +2551,7 @@ const MainApp: React.FC = () => {
             onOpenMyBuilds={() => {
               setMyBuildsOpen(true);
               void refreshAccountBuilds();
+              void refreshMyGuides();
             }}
             onOpenAccountBuild={handleOpenAccountBuild}
             onLoaded={handleLoaded}
@@ -2321,7 +2561,7 @@ const MainApp: React.FC = () => {
           />
         )
       ) : (
-        <div className="workspace" hidden={dbOpen} style={dbOpen ? { display: "none" } : undefined}>
+        <div className="workspace" hidden={subAppOpen} style={subAppOpen ? { display: "none" } : undefined}>
           {mobileStatsOpen && (
             <div
               className="mobile-sheet-backdrop mobile-stats-backdrop"
@@ -2817,10 +3057,7 @@ const MainApp: React.FC = () => {
                         : ""}
                     </div>
                   )}
-                  <div className="sidebar-ggg-disclaimer">
-                    This product isn&apos;t affiliated with or endorsed by Grinding Gear Games in
-                    any way.
-                  </div>
+                  <GggDisclaimer className="sidebar-ggg-disclaimer" />
                 </div>
               </>
             )}
@@ -2876,6 +3113,18 @@ const MainApp: React.FC = () => {
                   onRedo={isSharedSession ? undefined : () => void handleRedo()}
                   onSelectPreset={handleSelectPreset}
                   onOpenPresetManager={openPresetManager}
+                  pickNodeMode={guideDrawerOpen && pickNodeMode}
+                  onPickNode={(node) => {
+                    setPickedNode({
+                      nodeId: node.id,
+                      treeVersion: state.tree.treeVersion || effectiveTreeLayout?.treeVersion,
+                      seq: Date.now(),
+                    });
+                    showToast(
+                      t(`패시브 노드 #${node.id}을 가이드에 삽입했습니다`, `Inserted passive #${node.id} into guide`),
+                      "ok",
+                    );
+                  }}
                 />
               )}
             </div>}
@@ -2883,7 +3132,7 @@ const MainApp: React.FC = () => {
             {activeTab !== "tree" && <div className="tab-body">
               {activeTab === "skills" && (
                 <SkillsTab
-                  visible={!dbOpen}
+                  visible={!subAppOpen}
                   state={state}
                   catalogue={activeCatalogue}
                   busy={busy}
@@ -2962,7 +3211,7 @@ const MainApp: React.FC = () => {
 
               {activeTab === "items" && (
                 <ItemsTab
-                  visible={!dbOpen}
+                  visible={!subAppOpen}
                   state={state}
                   busy={busy}
                   initialSlot={pendingItemSlot}
@@ -2993,11 +3242,31 @@ const MainApp: React.FC = () => {
               {activeTab === "calcs" && <CalcsDiagnoseTab state={state} />}
             </div>}
           </main>
+
+          {guideDrawerOpen && (
+            <Suspense fallback={null}>
+              <GuideDrawerEditor
+                open={guideDrawerOpen}
+                state={effectiveState ?? state}
+                treeLayout={effectiveTreeLayout}
+                auth={auth}
+                myGuides={myGuides}
+                initialGuideId={editingGuideId}
+                pickNodeMode={pickNodeMode}
+                pickedNode={pickedNode}
+                onTogglePickNodeMode={setPickNodeMode}
+                onFlushPendingTreeOps={flushPendingTreeOps}
+                onRefreshMyGuides={refreshMyGuides}
+                onOpenGuidePage={navigateDb}
+                onClose={() => handleToggleGuideDrawer(false)}
+              />
+            </Suspense>
+          )}
         </div>
       )}
 
       {/* 모바일 전용 하단 5탭 고정 내비게이션 바 (<=860px) */}
-      {state && !dbOpen && (
+      {state && !subAppOpen && (
         <nav
           className="mobile-bottom-nav"
           aria-label={t("모바일 워크스페이스 탭", "Mobile Workspace Tabs")}
@@ -3173,6 +3442,28 @@ const MainApp: React.FC = () => {
 
               {/* 공유 · 가져오기 · 내보내기 · 사전 · 버그 제보 */}
               <div className="mobile-menu-list">
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    handleToggleGuideDrawer(true);
+                  }}
+                >
+                  <ScrollText size={16} />
+                  <span>{t("이 빌드로 가이드 쓰기", "Write Guide from Build")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    navigateDb(`/guides?game=${state.game}`);
+                  }}
+                >
+                  <ScrollText size={16} />
+                  <span>{t("빌드 가이드 목록 보기", "Browse Build Guides")}</span>
+                </button>
                 {state.presets && <button type="button" className="mobile-menu-action" disabled={busy}
                   aria-haspopup="dialog" onClick={() => openPresetManager("loadout")}>
                   <Layers size={16} /><span>{t("프리셋 관리", "Manage loadouts")}</span>
@@ -3258,7 +3549,7 @@ const MainApp: React.FC = () => {
         );
       })()}
 
-      {state && !dbOpen && (
+      {state && !subAppOpen && !guideDrawerOpen && (
         <SinAdvisorWidget
           state={state}
           treeLayout={effectiveTreeLayout}
@@ -3405,6 +3696,45 @@ const MainApp: React.FC = () => {
                 >
                   <PoeScrollExportIcon size={15} /> {exportModal.filename} {t("다운로드", "Download")}
                 </button>
+                {state?.game === "poe2" && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-gold"
+                    disabled={exportingBuildFile}
+                    onClick={async () => {
+                      if (!state) return;
+                      setExportingBuildFile(true);
+                      try {
+                        const expBuild = await api.exportPoE2Build(state.sessionId);
+                        const blob = new Blob([expBuild.json], { type: "application/json" });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement("a");
+                        a.href = url;
+                        a.download = expBuild.filename;
+                        a.click();
+                        URL.revokeObjectURL(url);
+                        showToast(
+                          t(
+                            `${expBuild.filename} 다운로드 완료 (Documents\\My Games\\Path of Exile 2\\BuildPlanner\\ 폴더에 넣으면 인게임에서 열립니다)`,
+                            `Downloaded ${expBuild.filename} — drop into Documents/My Games/Path of Exile 2/BuildPlanner/ for the in-game planner`,
+                          ),
+                          "ok",
+                        );
+                      } catch (err) {
+                        setBannerError(formatApiError(err, isKo));
+                      } finally {
+                        setExportingBuildFile(false);
+                      }
+                    }}
+                  >
+                    {exportingBuildFile ? (
+                      <Loader2 size={14} className="spin" />
+                    ) : (
+                      <PoeScrollExportIcon size={15} />
+                    )}
+                    {t("PoE 2 인게임 .build 다운로드", "Download In-Game .build")}
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -3416,13 +3746,22 @@ const MainApp: React.FC = () => {
           open={myBuildsOpen}
           auth={auth}
           builds={accountBuilds}
+          guides={myGuides}
           loading={accountBuildsLoading}
+          guidesLoading={myGuidesLoading}
           busy={busy}
           currentSessionId={state?.sessionId ?? null}
           onClose={() => setMyBuildsOpen(false)}
           onRefresh={() => void refreshAccountBuilds()}
+          onRefreshGuides={() => void refreshMyGuides()}
           onOpenBuild={(entry) => void handleOpenAccountBuild(entry)}
           onDeleteBuild={handleDeleteAccountBuild}
+          onOpenGuide={(g) => {
+            setMyBuildsOpen(false);
+            navigateDb(guideDetailPath(g.guideId));
+          }}
+          onEditGuide={(g) => void handleEditMyGuide(g)}
+          onDeleteGuide={handleDeleteMyGuide}
           onUpdateNickname={handleUpdateNickname}
           onLogout={handleLogout}
         />

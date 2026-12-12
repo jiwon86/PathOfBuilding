@@ -22,7 +22,7 @@ import {
   Users,
 } from "lucide-react";
 import { ApiError, api } from "../api";
-import { BRAND_NAME, BRAND_STAGE } from "../brand";
+import { BRAND_NAME } from "../brand";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type {
   AdminAuthStatus,
@@ -35,6 +35,7 @@ import type {
   AdminUserSummary,
 } from "../types";
 import { AdminUsersPanel } from "./AdminUsersPanel";
+import { BetaBadge } from "./BrandPrimitives";
 import { PoeBrandEmblem } from "./PoeIcons";
 import "../admin.css";
 
@@ -114,7 +115,7 @@ const AdminAuthBrand: React.FC = () => (
   <div className="admin-auth-brand">
     <PoeBrandEmblem size={22} />
     <strong>{BRAND_NAME}</strong>
-    <span className="brand-beta-badge is-compact">{BRAND_STAGE}</span>
+    <BetaBadge compact />
     <span className="admin-badge">OPS ADMIN</span>
   </div>
 );

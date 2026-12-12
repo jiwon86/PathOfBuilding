@@ -953,6 +953,44 @@ class WebSessionManager:
             )
         )
 
+    def create_state_from_poe2_build(
+        self,
+        build_data: dict[str, Any],
+        *,
+        name: str = "Imported Build",
+        owner_hash: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        """PoE 2 인게임 `.build` JSON을 복원해 새 웹 PoB2 세션을 생성한다."""
+        report_box: dict[str, Any] = {}
+
+        def load(engine: Engine) -> None:
+            res = engine.import_poe2_build(build_data, name=name)
+            if isinstance(res.get("importReport"), dict):
+                report_box.update(res["importReport"])
+
+        state = self._initial_state(
+            self._creating_session(
+                "poe2",
+                name,
+                load,
+                owner_hash=owner_hash,
+                owner_user_id=owner_user_id,
+            )
+        )
+        if report_box:
+            state["importNotice"] = {"kind": "poe2_build_planner", **report_box}
+        return state
+
+    def export_poe2_build(self, session: WebSession) -> dict[str, Any]:
+        """활성 PoE 2 세션을 인게임 Build Planner(`.build` JSON)로 내보낸다."""
+        if session.game != "poe2":
+            raise ValueError(
+                "PoE 2 Build Planner (.build) 내보내기는 PoE 2 빌드에서만 지원됩니다"
+            )
+        with self.use_engine(session) as engine:
+            return engine.export_poe2_build(name=session.name)
+
     def fork_session_state(
         self,
         source: WebSession,

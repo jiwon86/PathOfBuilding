@@ -65,6 +65,10 @@ const DELTA_BUSY_MAX_SEC = 60;
 const HOVER_DELTA_STORAGE_KEY = "pob_ai_tree_hover_delta_v1";
 // 미리보기 중인 노드와 배경 문양의 원본 알파를 유지하며 녹색으로 착색한다.
 const UNLOCK_PREVIEW_FILTER = "sepia(1) saturate(3) hue-rotate(78deg)";
+// 단계 비교·추천 오버레이 시 노드 아이콘·프레임 자체를 선명한 녹색/시안/적색으로 직접 착색
+const DIFF_ADDED_GREEN_FILTER = "sepia(1) saturate(3.5) hue-rotate(84deg) brightness(1.12)";
+const DIFF_ADDED_CYAN_FILTER = "sepia(1) saturate(3.5) hue-rotate(148deg) brightness(1.14)";
+const DIFF_REFUNDED_RED_FILTER = "sepia(1) saturate(4.4) hue-rotate(-46deg) brightness(1.04)";
 
 // 특수·히든 패시브 캔버스 라벨·링 공용 팔레트 (툴팁 배지 톤과 통일)
 const SPECIAL_CANVAS_COLORS: Record<
@@ -133,6 +137,10 @@ function loadHoverDeltaEnabled(): boolean {
 
 interface Props {
   visible: boolean;
+  readOnly?: boolean;
+  pickNodeMode?: boolean;
+  onPickNode?: (node: TreeLayoutNode) => void;
+  modifiedNodeOverrides?: Record<string, { name?: string; stats?: string[] }>;
   sessionId?: string;
   deltaSignature?: string;
   layout: TreeLayout | null;
@@ -156,7 +164,7 @@ interface Props {
   sinOverlay?: SinTreeOverlay | null;
   sinHighlight?: { ids: number[]; seq: number } | null;
   onClearSinHighlight?: () => void;
-  onToggleNode: (
+  onToggleNode?: (
     node: TreeLayoutNode,
     currentlyAllocated: boolean,
     opts?: { attribute?: string; attributeIndex?: number; weaponSet?: WeaponSetAllocMode },
@@ -496,6 +504,10 @@ function shouldUseTouchInspectSheet(pointerType: string): boolean {
 
 export const PassiveTreeCanvas: React.FC<Props> = ({
   visible,
+  readOnly = false,
+  pickNodeMode = false,
+  onPickNode,
+  modifiedNodeOverrides,
   sessionId,
   deltaSignature = "",
   layout,
@@ -532,6 +544,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   busy = false,
 }) => {
   const { isKo, t } = useI18n();
+  const canEdit = !readOnly && !pickNodeMode && !!onToggleNode;
   const { packs, translateClass, translateItemName, translateNode } = useGameI18n();
   const { hasOpenPopups, hasOpenPopupsRef } = usePoeKeywords();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -565,7 +578,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   }
   // PoE2 무기 세트 할당 모드 (0=공용 일반, 1=무기 세트 I, 2=무기 세트 II, 3=무기 세트 III) 및 능력치 3택 팝오버
   const [localAllocMode, setLocalAllocMode] = useState<WeaponSetAllocMode>(0);
-  const allocMode: WeaponSetAllocMode = controlledAllocMode ?? localAllocMode;
+  const allocMode: WeaponSetAllocMode = canEdit ? controlledAllocMode ?? localAllocMode : 0;
   const setAllocMode = (mode: WeaponSetAllocMode) => {
     if (onChangeAllocMode) {
       onChangeAllocMode(mode);
@@ -626,9 +639,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   useEffect(() => {
     if (layout?.game !== "poe2") {
       setLocalAllocMode(0);
-      setAttrPicker(null);
     }
-  }, [layout?.game]);
+    if (!canEdit || layout?.game !== "poe2") setAttrPicker(null);
+  }, [layout?.game, canEdit]);
 
   useEffect(() => {
     if (!attrPicker) return;
@@ -646,15 +659,16 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }, 2600);
   };
 
-  // PoE2 스탯 선택 노드(힘/민/지)가 이미 할당된 경우 선택된 능력치의 이름·아이콘·스탯을 반영
+  // 선택한 능력치 위에 주얼 등으로 바뀐 실제 할당 노드의 문구를 적용한다.
   const resolveEffectiveNode = (node: TreeLayoutNode): TreeLayoutNode => {
     const chosen = attributeChoices?.[String(node.id)];
-    if (!chosen) return node;
+    const modified = modifiedNodeOverrides?.[node.id];
+    if (!chosen && !modified) return node;
     return {
       ...node,
-      name: chosen.name || node.name,
-      icon: chosen.icon || node.icon,
-      stats: chosen.stats && chosen.stats.length > 0 ? chosen.stats : node.stats,
+      name: modified?.name ?? (chosen?.name || node.name),
+      icon: chosen?.icon || node.icon,
+      stats: modified?.stats ?? (chosen?.stats?.length ? chosen.stats : node.stats),
     };
   };
 
@@ -900,7 +914,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     return s;
   }, [hoveredJewelSlot]);
-  // 현재 할당된 노드는 유지하고, 미할당 추천 추가 노드만 고유 시안 색상으로 겹쳐 표시
+  // 공략은 이미 변경이 적용된 두 단계 사이의 차이를 전달한다. 추천에만 현재 할당 기준 필터를 적용한다.
+  const addColor = readOnly ? "#4ade80" : "#22d3ee";
+  const addOutline = readOnly ? "#86efac" : "#67e8f9";
+  const addLabel = readOnly ? t("+추가", "+New") : t("+추천", "+Rec");
   const addedSet = useMemo(() => {
     const s = new Set<number>();
     for (const id of diffVariant?.changes?.tree?.allocated ?? []) {
@@ -908,11 +925,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     if (sinOverlay?.visible) {
       for (const id of sinOverlay.addIds) {
-        if (!allocSet.has(id)) s.add(id);
+        if (readOnly || !allocSet.has(id)) s.add(id);
       }
     }
     return s;
-  }, [allocSet, diffVariant, sinOverlay]);
+  }, [allocSet, diffVariant, sinOverlay, readOnly]);
 
   const refundedSet = useMemo(() => {
     const s = new Set<number>();
@@ -921,11 +938,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     if (sinOverlay?.visible) {
       for (const id of sinOverlay.refundIds) {
-        if (allocSet.has(id)) s.add(id);
+        if (readOnly || allocSet.has(id)) s.add(id);
       }
     }
     return s;
-  }, [allocSet, diffVariant, sinOverlay]);
+  }, [allocSet, diffVariant, sinOverlay, readOnly]);
 
   // PoE2 조건부 히든 노드 역인덱스: 선행 노드 ID -> 해당 선행 노드에 의존하는 히든 노드 목록
   const constrainedNodes = useMemo(() => layout?.nodes.filter((n) => passivePrerequisites(n).length) ?? [], [layout]);
@@ -1016,7 +1033,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const node = hovered?.node;
     setDeltaBusyNotice(false);
     if (
-      !visible || !hoverDeltaEnabled ||
+      !canEdit || !visible || !hoverDeltaEnabled ||
       treeSyncPending ||
       !node ||
       !sessionId ||
@@ -1122,6 +1139,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     selectedAscendancy,
     secondaryAscendancy,
     visible,
+    canEdit,
     hoverDeltaEnabled,
     treeSyncPending,
     deltaPaused,
@@ -1779,13 +1797,24 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             const entry = manifest.icons[n.activeEffectImage!];
             const bgRect = entry ? entry.active || entry.inactive || null : null;
             if (!bgRect) continue;
+            const isAddedEff = !unlockPreviewIds.has(n.id) && addedSet.has(n.id);
+            const isRefundedEff = !unlockPreviewIds.has(n.id) && refundedSet.has(n.id);
             const isAllocEff =
-              n.type !== "OnlyImage" && (allocSet.has(n.id) || addedSet.has(n.id));
+              n.type !== "OnlyImage" && (allocSet.has(n.id) || isAddedEff || isRefundedEff);
             const preview = unlockPreviewIds.has(n.id);
+            const effFilter = preview
+              ? UNLOCK_PREVIEW_FILTER
+              : isAddedEff
+                ? readOnly
+                  ? DIFF_ADDED_GREEN_FILTER
+                  : DIFF_ADDED_CYAN_FILTER
+                : isRefundedEff
+                  ? DIFF_REFUNDED_RED_FILTER
+                  : null;
             ctx.globalAlpha = preview ? 0.65 : isAllocEff ? 0.95 : 0.15;
-            if (preview) ctx.filter = UNLOCK_PREVIEW_FILTER;
+            if (effFilter) ctx.filter = effFilter;
             drawSpriteCentered(ctx, images, bgRect, sx, sy, effectDiameter);
-            if (preview) ctx.filter = "none";
+            if (effFilter) ctx.filter = "none";
           }
           ctx.globalAlpha = 1;
         }
@@ -1865,6 +1894,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       const specialEdges: PrecomputedEdge[] = [];
       const hasHoverPreview = hoverPreviewSet.size > 1;
       const hoverAction = hoveredDelta?.action;
+      const isStageCompare = readOnly && (addedSet.size > 0 || refundedSet.size > 0);
 
       for (let i = 0; i < edges.length; i++) {
         const e = edges[i];
@@ -1880,12 +1910,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         }
         const nAlloc = allocSet.has(aId);
         const oAlloc = allocSet.has(bId);
+        const nAdded = addedSet.has(aId);
+        const oAdded = addedSet.has(bId);
+        const nRefunded = refundedSet.has(aId);
+        const oRefunded = refundedSet.has(bId);
         const isCurrentEdge = nAlloc && oAlloc;
+        // 추가 경로: 한쪽 이상이 addedSet이고 반대쪽이 현재·추가 할당 노드인 간선
+        const isOverlayAddEdge =
+          (nAdded && (oAlloc || oAdded) && !oRefunded) ||
+          (oAdded && (nAlloc || nAdded) && !nRefunded);
+        // 회수 경로: 이전 단계((alloc \ added) ∪ refunded)에서 양쪽 모두 할당돼 있던 간선
+        const nInPrior = (nAlloc && !nAdded) || nRefunded;
+        const oInPrior = (oAlloc && !oAdded) || oRefunded;
+        const isOverlayRefundEdge = (nRefunded || oRefunded) && nInPrior && oInPrior;
 
         if (isCurrentEdge) {
           const m1 = getNodeWeaponSet(aId);
           const m2 = getNodeWeaponSet(bId);
-          const isOverlayRefundEdge = refundedSet.has(aId) || refundedSet.has(bId);
           const isHoverDealloc =
             hoverAction === "deallocate" &&
             hasHoverPreview &&
@@ -1896,7 +1937,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             } else {
               bucketNormal.push(e);
             }
-          } else if (m1 === 0 && m2 === 0 && !isOverlayRefundEdge && !isHoverDealloc) {
+          } else if (
+            m1 === 0 &&
+            m2 === 0 &&
+            !isOverlayAddEdge &&
+            !isOverlayRefundEdge &&
+            !isHoverDealloc
+          ) {
             bucketGoldAlloc.push(e);
           } else {
             specialEdges.push(e);
@@ -1904,16 +1951,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           continue;
         }
 
-        const nAdded = addedSet.has(aId);
-        const oAdded = addedSet.has(bId);
-        const isOverlayAddEdge =
-          (nAdded && (oAlloc || oAdded)) || (oAdded && (nAlloc || nAdded));
         const isHoverAlloc =
           hoverAction === "allocate" &&
           hasHoverPreview &&
           ((hoverPreviewSet.has(aId) && (oAlloc || hoverPreviewSet.has(bId))) ||
             (hoverPreviewSet.has(bId) && (nAlloc || hoverPreviewSet.has(aId))));
-        if (isHoverAlloc || isOverlayAddEdge) {
+        if (isHoverAlloc || isOverlayAddEdge || isOverlayRefundEdge) {
           specialEdges.push(e);
           continue;
         }
@@ -1939,7 +1982,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         "rgba(134, 239, 172, 0.75)",
         Math.max(1.1, cam.zoom * 14),
       );
-      strokeEdgeBucket(bucketGoldAlloc, "#e5b869", Math.max(1.8, cam.zoom * 26));
+      strokeEdgeBucket(
+        bucketGoldAlloc,
+        isStageCompare ? "#d4a857" : "#e5b869",
+        Math.max(1.8, cam.zoom * 26),
+      );
 
       for (let i = 0; i < specialEdges.length; i++) {
         const e = specialEdges[i];
@@ -1949,10 +1996,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const oAlloc = allocSet.has(bId);
         const nAdded = addedSet.has(aId);
         const oAdded = addedSet.has(bId);
+        const nRefunded = refundedSet.has(aId);
+        const oRefunded = refundedSet.has(bId);
         const isCurrentEdge = nAlloc && oAlloc;
         const isOverlayAddEdge =
-          (nAdded && (oAlloc || oAdded)) || (oAdded && (nAlloc || nAdded));
-        const isOverlayRefundEdge = isCurrentEdge && (refundedSet.has(aId) || refundedSet.has(bId));
+          (nAdded && (oAlloc || oAdded) && !oRefunded) ||
+          (oAdded && (nAlloc || nAdded) && !nRefunded);
+        const nInPrior = (nAlloc && !nAdded) || nRefunded;
+        const oInPrior = (oAlloc && !oAdded) || oRefunded;
+        const isOverlayRefundEdge = (nRefunded || oRefunded) && nInPrior && oInPrior;
 
         ctx.beginPath();
         appendEdgeGeometry(e);
@@ -1963,6 +2015,17 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           if (m1 !== 0 && m2 !== 0 && m1 !== m2) {
             ctx.strokeStyle = "rgba(110, 128, 165, 0.28)";
             ctx.lineWidth = Math.max(0.9, cam.zoom * 12);
+            ctx.stroke();
+          } else if (isOverlayAddEdge) {
+            // 단계 비교에서 새로 추가된 할당 경로는 금색 대신 선명한 에메랄드 녹색 간선으로 표시
+            ctx.save();
+            ctx.strokeStyle = readOnly ? "rgba(34, 197, 94, 0.36)" : "rgba(34, 211, 238, 0.34)";
+            ctx.lineWidth = Math.max(4.6, cam.zoom * 46);
+            ctx.stroke();
+            ctx.strokeStyle = addColor;
+            ctx.lineWidth = Math.max(2.3, cam.zoom * 28);
+            ctx.stroke();
+            ctx.restore();
           } else {
             const edgeMode = m1 || m2;
             ctx.strokeStyle =
@@ -1972,16 +2035,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   ? "#22c55e"
                   : edgeMode === 3
                     ? "#38bdf8"
-                    : "#e5b869";
+                    : isStageCompare
+                      ? "#d4a857"
+                      : "#e5b869";
             ctx.lineWidth = Math.max(1.8, cam.zoom * 26);
+            ctx.stroke();
           }
-          ctx.stroke();
 
           if (isOverlayRefundEdge) {
             ctx.save();
-            ctx.strokeStyle = "#fb7185";
-            ctx.lineWidth = Math.max(1.8, cam.zoom * 20);
-            ctx.setLineDash([6, 5]);
+            ctx.strokeStyle = "rgba(239, 68, 68, 0.34)";
+            ctx.lineWidth = Math.max(4.2, cam.zoom * 42);
+            ctx.stroke();
+            ctx.strokeStyle = "#f87171";
+            ctx.lineWidth = Math.max(2.1, cam.zoom * 24);
+            if (cam.zoom >= 0.07) {
+              ctx.setLineDash([7, 4]);
+            }
             ctx.stroke();
             ctx.restore();
           }
@@ -2011,14 +2081,28 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.restore();
         } else if (isOverlayAddEdge) {
           ctx.save();
-          ctx.strokeStyle = "rgba(34, 211, 238, 0.34)";
+          ctx.strokeStyle = readOnly ? "rgba(34, 197, 94, 0.36)" : "rgba(34, 211, 238, 0.34)";
           ctx.lineWidth = Math.max(4.2, cam.zoom * 42);
           ctx.stroke();
 
-          ctx.strokeStyle = "#22d3ee";
+          ctx.strokeStyle = addColor;
           ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
-          if (cam.zoom >= 0.08) {
+          if (!readOnly && cam.zoom >= 0.08) {
             ctx.setLineDash([8, 4]);
+          }
+          ctx.stroke();
+          ctx.restore();
+        } else if (isOverlayRefundEdge) {
+          // 이전 단계에서 회수되어 현재 미할당 상태인 경로를 선명한 적색 간선으로 표시
+          ctx.save();
+          ctx.strokeStyle = "rgba(239, 68, 68, 0.34)";
+          ctx.lineWidth = Math.max(4.2, cam.zoom * 42);
+          ctx.stroke();
+
+          ctx.strokeStyle = "#f87171";
+          ctx.lineWidth = Math.max(2.2, cam.zoom * 26);
+          if (cam.zoom >= 0.07) {
+            ctx.setLineDash([7, 4]);
           }
           ctx.stroke();
           ctx.restore();
@@ -2152,29 +2236,35 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.restore();
         }
 
-        // 추천 노드 겹쳐보기 외곽 오라 & 링 (추천 추가=시안 #22d3ee, 현재 유지+회수 제안=장미색 점선 #fb7185)
+        // 단계 비교·추천 노드 겹쳐보기 외곽 오라 & 링 (추가=녹색/시안, 회수=적색 오라+점선 링)
         if (isAdded) {
           ctx.save();
           const outerR = r * (r >= 4 ? frameMult : 1.45) + 3;
           ctx.beginPath();
           ctx.arc(sx, sy, outerR + 4, 0, Math.PI * 2);
-          ctx.fillStyle = "rgba(34, 211, 238, 0.22)";
+          ctx.fillStyle = readOnly ? "rgba(34, 197, 94, 0.28)" : "rgba(34, 211, 238, 0.24)";
           ctx.fill();
           ctx.beginPath();
           ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
-          ctx.strokeStyle = "#22d3ee";
+          ctx.strokeStyle = addColor;
           ctx.lineWidth = Math.max(2.4, r * 0.24);
-          ctx.shadowColor = "rgba(34, 211, 238, 0.78)";
-          ctx.shadowBlur = 10;
+          ctx.shadowColor = readOnly ? "rgba(34, 197, 94, 0.85)" : "rgba(34, 211, 238, 0.78)";
+          ctx.shadowBlur = 11;
           ctx.stroke();
           ctx.restore();
         } else if (isRefunded) {
           ctx.save();
-          const outerR = r * (r >= 4 ? frameMult : 1.4) + 3;
+          const outerR = r * (r >= 4 ? frameMult : 1.45) + 3;
+          ctx.beginPath();
+          ctx.arc(sx, sy, outerR + 4, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(239, 68, 68, 0.26)";
+          ctx.fill();
           ctx.beginPath();
           ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
-          ctx.strokeStyle = "#fb7185";
-          ctx.lineWidth = Math.max(2.3, r * 0.22);
+          ctx.strokeStyle = "#f87171";
+          ctx.lineWidth = Math.max(2.4, r * 0.24);
+          ctx.shadowColor = "rgba(239, 68, 68, 0.85)";
+          ctx.shadowBlur = 11;
           ctx.setLineDash([5, 3]);
           ctx.stroke();
           ctx.restore();
@@ -2209,15 +2299,26 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         }
 
         // 충분히 확대된 경우 공식 GGG 아이콘 + 프레임 스프라이트 렌더링
+        // 단계 비교에서 추가·회수된 노드는 프레임·아이콘 자체를 녹색/시안/적색으로 직접 착색한다
         const effNode = isAlloc && n.isAttribute ? resolveEffectiveNode(n) : n;
         const nodeWs = isAlloc ? getNodeWeaponSet(n.id) : 0;
+        const isVisualActive = isActive || isRefunded;
+        const spriteFilter = isPreview
+          ? UNLOCK_PREVIEW_FILTER
+          : isAdded
+            ? readOnly
+              ? DIFF_ADDED_GREEN_FILTER
+              : DIFF_ADDED_CYAN_FILTER
+            : isRefunded
+              ? DIFF_REFUNDED_RED_FILTER
+              : null;
         let drewIcon = false;
         let drewFrame = false;
 
         if (manifest && r >= 2.8) {
-          const iconRect = resolveNodeIcon(effNode, manifest, isActive, isCanAlloc);
-          const frameRect = resolveNodeFrame(effNode, manifest, isActive, isCanAlloc);
-          if (isPreview) ctx.filter = UNLOCK_PREVIEW_FILTER;
+          const iconRect = resolveNodeIcon(effNode, manifest, isVisualActive, isCanAlloc);
+          const frameRect = resolveNodeFrame(effNode, manifest, isVisualActive, isCanAlloc);
+          if (spriteFilter) ctx.filter = spriteFilter;
 
           if (iconRect) {
             if (r >= 5.5) {
@@ -2226,23 +2327,22 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ctx.beginPath();
               ctx.arc(sx, sy, r, 0, Math.PI * 2);
               ctx.clip();
-              ctx.fillStyle = "#0b0e16";
+              ctx.fillStyle = isAdded
+                ? readOnly
+                  ? "#062b16"
+                  : "#08293a"
+                : isRefunded
+                  ? "#310b12"
+                  : "#0b0e16";
               ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
               // PoE2 active/disabled 공용 시트는 추가 fillRect 대신 globalAlpha 감광으로 동등 표현
-              if (isPoe2 && !isActive && !isPreview) ctx.globalAlpha = 0.48;
+              if (isPoe2 && !isVisualActive && !isPreview) ctx.globalAlpha = 0.48;
               drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 2.08);
-              if (isPoe2 && !isActive) ctx.globalAlpha = 1;
-              if (isRefunded && drewIcon) {
-                ctx.fillStyle = "rgba(244, 63, 94, 0.18)";
-                ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
-              } else if (isAdded && drewIcon) {
-                ctx.fillStyle = "rgba(6, 182, 212, 0.30)";
-                ctx.fillRect(sx - r, sy - r, r * 2, r * 2);
-              }
+              if (isPoe2 && !isVisualActive) ctx.globalAlpha = 1;
               ctx.restore();
             } else {
               // 축소 뷰(수천 노드 동시 가시): 노드당 stencil clip을 생략하고 프레임 내접 크기로 그려 60fps 유지
-              const dimPoe2 = isPoe2 && !isActive && !isPreview;
+              const dimPoe2 = isPoe2 && !isVisualActive && !isPreview;
               if (dimPoe2) ctx.globalAlpha = 0.48;
               drewIcon = drawSpriteCentered(ctx, images, iconRect, sx, sy, r * 1.56);
               if (dimPoe2) ctx.globalAlpha = 1;
@@ -2259,7 +2359,22 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               r * 2 * frameMult,
             );
           }
-          if (isPreview) ctx.filter = "none";
+          if (spriteFilter) ctx.filter = "none";
+
+          // 단계 비교·추천 노드는 축소 뷰(r < 5.5)에서도 본체 색이 즉시 구분되도록 반투명 색상 워시를 덧입힌다
+          if ((isAdded || isRefunded) && (drewIcon || drewFrame)) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(sx, sy, r * (drewFrame ? Math.min(frameMult * 0.78, 1.05) : 1), 0, Math.PI * 2);
+            const tintAlpha = r >= 5.5 ? 0.24 : 0.42;
+            ctx.fillStyle = isAdded
+              ? readOnly
+                ? `rgba(34, 197, 94, ${tintAlpha})`
+                : `rgba(34, 211, 238, ${tintAlpha})`
+              : `rgba(239, 68, 68, ${tintAlpha})`;
+            ctx.fill();
+            ctx.restore();
+          }
         }
 
         // 장착된 주얼이 있는 주얼 소켓 노드는 공식 주얼 WebP 아트워크 + 희귀도 링 오버레이 렌더링
@@ -2315,8 +2430,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             ctx.fillStyle = "#166534";
             ctx.strokeStyle = "#86efac";
           } else if (isAdded) {
-            ctx.fillStyle = "#0891b2";
-            ctx.strokeStyle = "#67e8f9";
+            ctx.fillStyle = readOnly ? "#22c55e" : "#06b6d4";
+            ctx.strokeStyle = readOnly ? "#dcfce7" : addOutline;
+          } else if (isRefunded) {
+            ctx.fillStyle = "#ef4444";
+            ctx.strokeStyle = "#fecaca";
           } else if (isAlloc) {
             ctx.fillStyle =
               n.type === "Keystone"
@@ -2324,7 +2442,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                 : n.type === "Socket"
                   ? "#06b6d4"
                   : "#d49b42";
-            ctx.strokeStyle = isRefunded ? "#fb7185" : "#fff3d1";
+            ctx.strokeStyle = "#fff3d1";
           } else {
             ctx.fillStyle =
               n.type === "Keystone"
@@ -2346,7 +2464,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.beginPath();
           ctx.arc(sx, sy, r, 0, Math.PI * 2);
           ctx.strokeStyle = isAdded
-            ? "#67e8f9"
+            ? addOutline
             : isRefunded
               ? "#fb7185"
               : isAlloc
@@ -2364,9 +2482,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             sinRank !== undefined
               ? `#${sinRank}`
               : isAdded && (n.type === "Notable" || n.type === "Keystone" || n.type === "Socket" || n.ascendancy)
-                ? isKo
-                  ? "+추천"
-                  : "+Rec"
+                ? addLabel
                 : isRefunded && (n.type === "Notable" || n.type === "Keystone" || n.ascendancy)
                   ? isKo
                     ? "-회수"
@@ -2380,14 +2496,22 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             const bh = 15;
             const bx = sx - bw / 2;
             const by = sy - r * frameMult - bh - 4;
-            ctx.fillStyle = isAdded ? "rgba(8, 47, 73, 0.94)" : "rgba(76, 15, 29, 0.92)";
-            ctx.strokeStyle = isAdded ? "#22d3ee" : "#fb7185";
+            ctx.fillStyle = isAdded
+              ? readOnly
+                ? "#052e16"
+                : "rgba(8, 47, 73, 0.94)"
+              : "rgba(76, 15, 29, 0.94)";
+            ctx.strokeStyle = isAdded ? addColor : "#f87171";
             ctx.lineWidth = 1.2;
             ctx.beginPath();
             ctx.roundRect(bx, by, bw, bh, 7);
             ctx.fill();
             ctx.stroke();
-            ctx.fillStyle = isAdded ? "#cffafe" : "#ffe4e6";
+            ctx.fillStyle = isAdded
+              ? readOnly
+                ? "#dcfce7"
+                : "#cffafe"
+              : "#ffe4e6";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
             ctx.fillText(badgeText, sx, by + bh / 2 + 0.5);
@@ -2752,7 +2876,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
   // 데스크톱 클릭 및 모바일 노드 인스펙트 카드의 [할당/해제] 공통 실행기
   const executeNodeAction = (node: TreeLayoutNode, fromTouchSheet = false) => {
-    if (busy || lockedNodeIds.has(node.id)) return;
+    if (!canEdit || busy || lockedNodeIds.has(node.id)) return;
     if (node.type === "ClassStart" || node.type === "OnlyImage") {
       setAttrPicker(null);
       return;
@@ -3047,6 +3171,19 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
   };
 
+  // 드래그와 핀치 종료 후의 실제 탭만 처리한다. 공략에 삽입할 때는 편집·전직 변경을 거치지 않는다.
+  const inspectOrPick = (hit: HoverTarget) => {
+    clearHideTimer();
+    setAttrPicker(null);
+    if (pickNodeMode) {
+      dismissTreeHover();
+      onPickNode?.(allocSet.has(hit.node.id) ? resolveEffectiveNode(hit.node) : hit.node);
+      return;
+    }
+    setMobilePinned(true);
+    setHovered(hit);
+  };
+
   const handlePointerUp: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
     const isDesktopPointer =
       e.pointerType === "mouse" || (e.pointerType === "pen" && supportsFineMouseHover());
@@ -3070,11 +3207,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           return;
         }
         // 호버 불가 모바일 에뮬레이션 뷰포트에서만 탭 인스펙트 카드 사용; PC 마우스는 즉시 할당/해제 실행
-        if (useTouchSheet) {
-          clearHideTimer();
-          setAttrPicker(null);
-          setMobilePinned(true);
-          setHovered(hit);
+        if (useTouchSheet || pickNodeMode) {
+          inspectOrPick(hit);
           return;
         }
         setMobilePinned(false);
@@ -3115,10 +3249,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           setHovered(null);
           return;
         }
-        clearHideTimer();
-        setAttrPicker(null);
-        setMobilePinned(true);
-        setHovered(hit);
+        inspectOrPick(hit);
       }
     }
   };
@@ -3136,7 +3267,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   };
 
   const hasAttrPicker = Boolean(attrPicker);
-  const deltaNotice = deltaBusyNotice
+  const inspectionStatus = (nodeId: number) => {
+    if (pickNodeMode) return t("공략에 이 노드 삽입", "Insert this passive in the guide");
+    if (addedSet.has(nodeId)) return t("이 단계에서 추가", "Added this stage");
+    if (refundedSet.has(nodeId)) return t("이 단계에서 회수", "Refunded this stage");
+    if (grantedNodeSources.has(nodeId) && !allocSet.has(nodeId)) return t("장비로 부여됨", "Granted by gear");
+    return allocSet.has(nodeId) ? t("할당됨", "Allocated") : t("미할당", "Unallocated");
+  };
+  const deltaNotice = canEdit && deltaBusyNotice
     ? t(
         "서버 혼잡으로 수치 미리보기 잠시 대기 (클릭하면 계산 슬롯이 나는 대로 적용)",
         "Server busy: stat preview paused (a click still applies once a calculation slot frees up)",
@@ -3154,7 +3292,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         hoverNodeForHint.ascendancy !== secondaryAscendancy
       ),
   );
-  const deltaHint = !canPreviewHoveredNode
+  const deltaHint = !canEdit || !canPreviewHoveredNode
     ? null
     : !hoverDeltaEnabled
       ? t(
@@ -3235,7 +3373,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         ref={wrapRef}
       >
         {/* 좌측 상단 플로팅 HUD: 직업 · 전직 · 레벨 · PoE2 무기 세트 할당 컨트롤 */}
-        <div className="tree-hud-top-left" onMouseDown={(e) => e.stopPropagation()}>
+        {canEdit && <div className="tree-hud-top-left" onMouseDown={(e) => e.stopPropagation()}>
           <div className="tree-hud-bar">
             {classList.length > 0 && onChangeCharacter && (
               <div className="tree-char-controls">
@@ -3482,7 +3620,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               </span>
             </div>
           )}
-        </div>
+        </div>}
 
         {/* 하단 중앙 플로팅 독: 검색 · 카메라 맞춤 · 줌 컨트롤 */}
         <div className="tree-hud-bottom" onMouseDown={(e) => e.stopPropagation()}>
@@ -3571,7 +3709,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             >
               <Maximize2 size={12} /> {t("전체", "All")}
             </button>
-            <button
+            {canEdit && <button
               type="button"
               className={`hud-chip ${hoverDeltaEnabled ? "active" : ""}`}
               aria-pressed={hoverDeltaEnabled}
@@ -3592,7 +3730,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               <Calculator size={12} />
               <span className="hud-chip-long-label">{t("호버 수치 계산", "Hover calc")}</span>
               {hoverDeltaEnabled ? "ON" : "OFF"}
-            </button>
+            </button>}
             {sinHighlightSet.size > 0 && onClearSinHighlight && (
               <button
                 type="button"
@@ -3605,7 +3743,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             )}
           </div>
 
-          {onUndo && onRedo && (() => {
+          {canEdit && onUndo && onRedo && (() => {
             const canUndo =
               (Boolean(history?.canUndo) || (treeSyncStatus?.pendingCount ?? 0) > 0) && !busy;
             const canRedo = Boolean(history?.canRedo) && !busy;
@@ -3675,15 +3813,17 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             >
               <Plus size={12} />
             </button>
-            <span
-              className="hud-help-dot"
-              title={t(
-                "클릭: 노드 할당·해제 · 드래그: 트리 이동 · 휠: 확대/축소 · Ctrl+Z/Y: 실행 취소/다시 실행",
-                "Click: Toggle passive · Drag: Pan · Wheel: Zoom · Ctrl+Z/Y: Undo/Redo",
-              )}
-            >
-              <HelpCircle size={12} />
-            </span>
+            {canEdit && (
+              <span
+                className="hud-help-dot"
+                title={t(
+                  "클릭: 노드 할당·해제 · 드래그: 트리 이동 · 휠: 확대/축소 · Ctrl+Z/Y: 실행 취소/다시 실행",
+                  "Click: Toggle passive · Drag: Pan · Wheel: Zoom · Ctrl+Z/Y: Undo/Redo",
+                )}
+              >
+                <HelpCircle size={12} />
+              </span>
+            )}
           </div>
         </div>
 
@@ -3735,7 +3875,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   scheduleHideTooltip();
                 }}
                 footerSlot={
-                  onOpenItemSlot ? (
+                  canEdit && onOpenItemSlot ? (
                     <div className="tree-jewel-tt-foot">
                       <span>
                         {hovJewelSlot.active
@@ -3791,6 +3931,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               ref={tooltipRef}
               game={layout.game}
               node={hovEff}
+              lineDiffs={modifiedNodeOverrides?.[hovNode.id]?.stats?.map(text => ({ text }))}
               assets={tooltipAssets}
               unlockPrereqs={hovPrereqs}
               unlocksHiddenNodes={hovUnlocks}
@@ -3816,7 +3957,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                       : "unallocated"
               }
               statusText={
-                grantedSources && !allocSet.has(hovered.node.id)
+                !canEdit ? wsPrefix + inspectionStatus(hovNode.id)
+                : grantedSources && !allocSet.has(hovered.node.id)
                   ? t(
                       `직접 부여됨 (${grantedSources.map((s) => translateItemName(layout.game, s).text).join(", ")})`,
                       `Granted by ${grantedSources.join(", ")}`,
@@ -3901,7 +4043,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         })()}
 
         {/* PoE2 스탯 능력치 3중 선택 팝오버 (힘 / 민첩 / 지능 + 해제) */}
-        {attrPicker && layout?.game === "poe2" && (() => {
+        {canEdit && attrPicker && layout?.game === "poe2" && (() => {
           const isAlloc = allocSet.has(attrPicker.node.id);
           const curChoice = attributeChoices?.[String(attrPicker.node.id)]?.name;
           const curWs = isAlloc ? getNodeWeaponSet(attrPicker.node.id) : allocMode;
@@ -4019,7 +4161,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             Boolean(nodeAsc) &&
             nodeAsc !== selectedAscendancy &&
             nodeAsc !== secondaryAscendancy;
-          const ascCap = !isAlloc ? checkAscendancyCap(pinNode) : null;
+          const ascCap = canEdit && !isAlloc ? checkAscendancyCap(pinNode) : null;
           const isAttrNode = layout.game === "poe2" && Boolean(pinNode.isAttribute);
           const attrOpts = pinNode.attributeOptions ?? [
             { index: 1, name: "Strength", stats: ["+5 to Strength"] },
@@ -4097,6 +4239,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   <PoePassiveTooltip
                     game={layout.game}
                     node={pinEff}
+                    lineDiffs={modifiedNodeOverrides?.[pinNode.id]?.stats?.map(text => ({ text }))}
                     assets={tooltipAssets}
                     unlockPrereqs={pinPrereqs}
                     unlocksHiddenNodes={pinUnlocks}
@@ -4114,7 +4257,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                             : "unallocated"
                     }
                     statusText={
-                      isAlloc
+                      !canEdit ? inspectionStatus(pinNode.id)
+                      : isAlloc
                         ? t("현재 할당됨", "Allocated")
                         : t("미할당 · 아래 버튼으로 할당", "Unallocated · Tap below to allocate")
                     }
@@ -4122,7 +4266,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                 )}
               </div>
 
-              <div className="tree-mobile-inspect-actions">
+              {canEdit && <div className="tree-mobile-inspect-actions">
                 {isAttrNode ? (
                   <div className="tree-mobile-attr-row">
                     {attrOpts.map((opt) => {
@@ -4193,12 +4337,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                     </button>
                   </div>
                 )}
-              </div>
+              </div>}
             </div>
           );
         })()}
 
-        {treeSyncStatus &&
+        {canEdit && treeSyncStatus &&
           (treeSyncStatus.pendingCount > 0 ||
             treeSyncStatus.syncing ||
             treeSyncStatus.retryInSec > 0) && (

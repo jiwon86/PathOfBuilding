@@ -38,6 +38,9 @@ import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
 
 interface Props {
   visible?: boolean;
+  readOnly?: boolean;
+  initialGroupIndex?: number | null;
+  onConsumeInitialGroup?: () => void;
   state: BuildState;
   catalogue: GameCatalogue | null;
   busy: boolean;
@@ -287,6 +290,9 @@ const GemIconBadge: React.FC<{
 
 export const SkillsTab: React.FC<Props> = ({
   visible = true,
+  readOnly = false,
+  initialGroupIndex = null,
+  onConsumeInitialGroup,
   state,
   catalogue,
   busy,
@@ -304,6 +310,16 @@ export const SkillsTab: React.FC<Props> = ({
 
   const [drawer, setDrawer] = useState<DrawerMode | null>(null);
   const [brokenIcons, setBrokenIcons] = useState<Set<string>>(() => new Set());
+
+  // 가이드 본문에서 [[skill:...]] 칩 클릭 시 해당 스킬 그룹의 대표 젬 상세를 즉시 연다.
+  useEffect(() => {
+    if (initialGroupIndex == null) return;
+    const found = state.skills.groups.find((g) => g.index === initialGroupIndex);
+    if (found && found.gems.length > 0) {
+      setDrawer({ kind: "inspect", groupIndex: found.index, gemIdx: 0 });
+    }
+    onConsumeInitialGroup?.();
+  }, [initialGroupIndex, state.skills.groups, onConsumeInitialGroup]);
 
   // 드로어 검색·필터 상태
   const [searchQuery, setSearchQuery] = useState("");
@@ -590,6 +606,7 @@ export const SkillsTab: React.FC<Props> = ({
   };
 
   const mutateGroup = (groupIndex: number, updater: (grp: SkillGroup) => SkillGroup) => {
+    if (readOnly) return;
     const target = groups.find((g) => g.index === groupIndex);
     if (!target || target.source) return;
     const next = groups.map((g) => (g.index === groupIndex ? updater(g) : g));
@@ -597,6 +614,7 @@ export const SkillsTab: React.FC<Props> = ({
   };
 
   const handleAddNewGroup = (gemName: string) => {
+    if (readOnly) return;
     const nextPayload = withActiveGroup(groups, gemName);
     setHoverGem(null);
     setDrawer(null);
@@ -604,7 +622,7 @@ export const SkillsTab: React.FC<Props> = ({
   };
 
   const handleDeleteGroup = (target: SkillGroup) => {
-    if (target.source) return;
+    if (readOnly || target.source) return;
     const remaining = groups.filter((g) => g.index !== target.index);
     if (drawer && "groupIndex" in drawer && drawer.groupIndex === target.index) {
       setDrawer(null);
@@ -613,6 +631,7 @@ export const SkillsTab: React.FC<Props> = ({
   };
 
   const openPickSupport = (groupIndex: number, replaceIndex?: number) => {
+    if (readOnly) return;
     setSearchQuery("");
     setAttrFilter("all");
     setCompatibleOnly(true);
@@ -624,6 +643,7 @@ export const SkillsTab: React.FC<Props> = ({
   };
 
   const openAddSkill = (replaceGroupIndex?: number) => {
+    if (readOnly) return;
     setSearchQuery("");
     setAttrFilter("all");
     setSkillCategory("all");
@@ -751,7 +771,7 @@ export const SkillsTab: React.FC<Props> = ({
       ? inspectedGroup.gems[drawer.gemIdx]
       : undefined;
 
-  const canEditInspected = Boolean(inspectedGroup && (!inspectedGroup.source ||
+  const canEditInspected = Boolean(!readOnly && inspectedGroup && (!inspectedGroup.source ||
     (state.game === "poe2" && !inspectedGroup.noSupports && drawer?.kind === "inspect" &&
       drawer.gemIdx > 0 && inspectedGem?.support)));
 
@@ -842,13 +862,18 @@ export const SkillsTab: React.FC<Props> = ({
             </span>
           )}
           <span className="skills-board-tip">
-            {compact ? t("젬을 탭해 상세 정보와 장착 옵션을 확인하세요.", "Tap a gem for details and socket options.") : t(
-              "소켓 클릭: 상세·교체 · 우클릭: 보조 활성 토글",
-              "Click socket: inspect/swap · Right-click: toggle support",
-            )}
+            {readOnly
+              ? t("소켓에 마우스를 올리거나 클릭하면 스킬·보조 젬 상세 툴팁을 볼 수 있습니다.", "Hover or click any socket to inspect gem tooltips.")
+              : compact
+                ? t("젬을 탭해 상세 정보와 장착 옵션을 확인하세요.", "Tap a gem for details and socket options.")
+                : t(
+                    "소켓 클릭: 상세·교체 · 우클릭: 보조 활성 토글",
+                    "Click socket: inspect/swap · Right-click: toggle support",
+                  )}
           </span>
         </div>
 
+        {!readOnly && (
         <button
           type="button"
           className="btn btn-sm btn-gold"
@@ -857,6 +882,7 @@ export const SkillsTab: React.FC<Props> = ({
         >
           <Plus size={13} /> {t("스킬 추가", "Add Skill")}
         </button>
+        )}
       </div>
 
       {/* 메인 영역: 좌측 풀폭 PoE2 스킬 보드 + 우측 컨텍스트 슬라이드 드로어 */}
@@ -878,7 +904,7 @@ export const SkillsTab: React.FC<Props> = ({
                 : "white";
               const linkedEntries = grp.gems.slice(1);
               const isPoe2 = state.game === "poe2";
-              const canEditSupports = isPoe2 ? !grp.noSupports : !grp.source;
+              const canEditSupports = !readOnly && (isPoe2 ? !grp.noSupports : !grp.source);
               const poe2SlotCap = grp.noSupports
                 ? 0
                 : Math.max(state.profile.maxSupports || 5, linkedEntries.length);
@@ -902,7 +928,7 @@ export const SkillsTab: React.FC<Props> = ({
                       <button
                         type="button"
                         className={`skill-star-btn ${isMain ? "is-active" : ""}`}
-                        disabled={busy || isMain || grp.weaponSets?.inactiveReason === "weapon_set_locked"}
+                        disabled={readOnly || busy || isMain || grp.weaponSets?.inactiveReason === "weapon_set_locked"}
                         title={
                           grp.weaponSets?.inactiveReason === "weapon_set_locked"
                             ? t("무기 세트 III가 잠겨 주력 스킬로 지정할 수 없습니다.", "Cannot set as main skill while Weapon Set III is locked.")
@@ -910,14 +936,14 @@ export const SkillsTab: React.FC<Props> = ({
                               ? t("현재 주력 스킬", "Current Main Skill")
                               : t("주력 스킬로 지정", "Set as Main Skill")
                         }
-                        onClick={() => onUpdateSkills(toWritablePayload(groups), grp.index)}
+                        onClick={() => !readOnly && onUpdateSkills(toWritablePayload(groups), grp.index)}
                       >
                         <Star size={13} fill={isMain ? "currentColor" : "none"} />
                       </button>
                       <input
                         type="checkbox"
                         checked={grp.enabled}
-                        disabled={busy || Boolean(grp.source)}
+                        disabled={readOnly || busy || Boolean(grp.source)}
                         title={t("스킬 그룹 활성/비활성", "Enable / disable skill group")}
                         onChange={(e) =>
                           mutateGroup(grp.index, (g) => ({ ...g, enabled: e.target.checked }))
@@ -1116,7 +1142,7 @@ export const SkillsTab: React.FC<Props> = ({
                                 aria-haspopup={compact ? "dialog" : undefined}
                                 onContextMenu={(e) => {
                                   e.preventDefault();
-                                  if (compact) return;
+                                  if (compact || readOnly) return;
                                   if (busy || (grp.source && (!isPoe2 || grp.noSupports || !gem.support))) return;
                                   onPatchGem({
                                     group: grp.index,
@@ -1197,9 +1223,10 @@ export const SkillsTab: React.FC<Props> = ({
                     <button
                       type="button"
                       className={`skill-fulldps-btn ${grp.includeInFullDPS ? "is-on" : ""}`}
-                      disabled={busy || Boolean(grp.source)}
+                      disabled={readOnly || busy || Boolean(grp.source)}
                       title={t("Full DPS 합산 포함 토글", "Include in Full DPS")}
                       onClick={() =>
+                        !readOnly &&
                         mutateGroup(grp.index, (g) => ({
                           ...g,
                           includeInFullDPS: !g.includeInFullDPS,
@@ -1208,7 +1235,7 @@ export const SkillsTab: React.FC<Props> = ({
                     >
                       FullDPS
                     </button>
-                    {!grp.source && (
+                    {!readOnly && !grp.source && (
                       <button
                         type="button"
                         className="btn btn-sm btn-danger"
@@ -1470,6 +1497,7 @@ export const SkillsTab: React.FC<Props> = ({
                   />
 
                   {/* 빠른 편집 카드 (활성 · 레벨/퀄리티 프리셋 · 파트 · 교체/제거) */}
+                  {!readOnly && (
                   <div className="drawer-edit-card">
                     <div className="drawer-edit-row">
                       <span className="k">{t("젬 활성화", "Gem Enabled")}</span>
@@ -1701,6 +1729,7 @@ export const SkillsTab: React.FC<Props> = ({
                       )}
                     </div>
                   </div>
+                  )}
                 </div>
               </>
             )}
