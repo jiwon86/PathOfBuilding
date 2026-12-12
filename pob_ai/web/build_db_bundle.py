@@ -1111,6 +1111,237 @@ def _apply_client_affixes_overlay(
     return result, []
 
 
+def _apply_client_new_gems_overlay(
+    history_dir: Path | None,
+    game: GameId,
+    index: dict[str, list[dict[str, Any]]],
+    rows_by_id: dict[str, dict[str, dict[str, Any]]],
+    details: dict[str, dict[str, dict[str, Any]]],
+    client_gem_diff: dict[str, Any] | None,
+    *,
+    current_pob_version: str | None = None,
+    current_source_revision: str | None = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    """보관소의 PoE 2 1.0 신규 젬·전직 스킬 오버레이(client_new_gems_*.json.gz)를 DB 젬 목록·상세·이력에 병합한다.
+
+    ``overlayPolicy``에 따라 공식 PoB가 목표 버전을 따라잡았으면 자동 비활성화(retired)한다.
+    """
+    if history_dir is None:
+        return 0, []
+    game_history = history_dir / game
+    if not game_history.is_dir():
+        return 0, []
+    candidates = sorted(game_history.glob("client_new_gems_*.json.gz"))
+    if not candidates:
+        return 0, []
+    path = candidates[-1]
+    raw = json.loads(gzip.decompress(path.read_bytes()))
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("schemaVersion") != SCHEMA_VERSION
+        or raw.get("game") != game
+        or not isinstance(raw.get("gems"), list)
+    ):
+        raise ValueError(
+            f"{game} 클라이언트 신규 젬 오버레이 형식이 올바르지 않습니다: {path.name}"
+        )
+
+    policy = raw.get("overlayPolicy")
+    is_active, retire_reason, drift_warning = _evaluate_client_overlay_policy(
+        policy,
+        current_pob_version=current_pob_version,
+        current_source_revision=current_source_revision,
+    )
+    if not is_active:
+        _LOG.info(
+            "%s 클라이언트 신규 젬 오버레이 %s 자동 승격(비활성화): %s",
+            game,
+            path.name,
+            retire_reason,
+        )
+        return (
+            0,
+            [
+                {
+                    "file": path.name,
+                    "kind": "client_new_gems",
+                    "reason": retire_reason,
+                    "policy": dict(policy) if isinstance(policy, Mapping) else None,
+                }
+            ],
+        )
+    if drift_warning:
+        _LOG.warning(
+            "%s 클라이언트 신규 젬 오버레이 %s: %s", game, path.name, drift_warning
+        )
+
+    target_ver = str(raw.get("targetGameVersion") or "1.0.0")
+    captured_at = raw.get("capturedAt")
+    from_ver = f"PoB {current_pob_version or '0.24.0'}"
+    to_ver = f"PoE2 {target_ver}"
+    from_label = f"{from_ver}"
+    to_label = f"PoE2 {target_ver} (클라이언트 실측)"
+
+    used_ids = set(rows_by_id["gems"].keys())
+    existing_names = {
+        (str(row.get("name") or "").strip().lower(), bool(row.get("support")))
+        for row in rows_by_id["gems"].values()
+    }
+
+    added_count = 0
+    for item in raw["gems"]:
+        if not isinstance(item, Mapping):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        is_support = bool(item.get("support"))
+        if (name.lower(), is_support) in existing_names:
+            continue
+        raw_id = str(item.get("id") or "").strip() or slugify(name)
+        if raw_id in used_ids:
+            continue
+        gem_id = _finalize_id(raw_id, used_ids)
+
+        tooltip = item.get("tooltip")
+        if not isinstance(tooltip, Mapping):
+            continue
+        color = str(item.get("color") or "white").lower()
+        if color not in ("red", "green", "blue", "white"):
+            color = "white"
+        tags = [str(t).strip() for t in (item.get("tags") or ()) if str(t).strip()]
+        tag_string = str(item.get("tagString") or ", ".join(tags)).strip() or None
+        name_ko = str(item.get("nameKo") or "").strip() or None
+        summary_line = str(item.get("summaryLine") or "").strip() or None
+        if summary_line is None:
+            desc = tooltip.get("description")
+            if isinstance(desc, str) and desc.strip():
+                summary_line = desc.strip().split("\n")[0].strip()
+
+        req_level_raw = item.get("reqLevel")
+        req_level = (
+            int(req_level_raw)
+            if isinstance(req_level_raw, (int, float))
+            and not isinstance(req_level_raw, bool)
+            else 0
+        )
+        default_level_raw = item.get("defaultLevel")
+        default_level = (
+            int(default_level_raw)
+            if isinstance(default_level_raw, (int, float))
+            and not isinstance(default_level_raw, bool)
+            else 1
+        )
+        avail_levels = [
+            int(lv)
+            for lv in (item.get("availableLevels") or (default_level,))
+            if isinstance(lv, (int, float)) and not isinstance(lv, bool)
+        ] or [default_level]
+        level_tooltips_raw = item.get("levelTooltips")
+        level_tooltips = (
+            {
+                str(k): dict(v)
+                for k, v in level_tooltips_raw.items()
+                if isinstance(v, Mapping)
+            }
+            if isinstance(level_tooltips_raw, Mapping)
+            else {str(default_level): dict(tooltip)}
+        )
+        level_table = (
+            [dict(row) for row in item.get("levelTable") if isinstance(row, Mapping)]
+            if isinstance(item.get("levelTable"), list)
+            else []
+        )
+
+        row_obj: dict[str, Any] = {
+            "id": gem_id,
+            "name": name,
+            "nameKo": name_ko,
+            "reqLevel": req_level,
+            "support": is_support,
+            "color": color,
+            "tags": tags,
+            "tagString": tag_string,
+            "tier": item.get("tier"),
+            "maxLevel": item.get("maxLevel"),
+            "isLineage": bool(item.get("isLineage")),
+            "fromTree": bool(item.get("fromTree")),
+            "fromItem": bool(item.get("fromItem")),
+            "clientOnly": True,
+            "latestChange": "added",
+            **({"summaryLine": summary_line} if summary_line else {}),
+            **(
+                {"iconUrl": item["iconUrl"]}
+                if isinstance(item.get("iconUrl"), str) and item["iconUrl"]
+                else {}
+            ),
+        }
+        detail_obj: dict[str, Any] = {
+            "id": gem_id,
+            "name": name,
+            "support": is_support,
+            "fromTree": bool(item.get("fromTree")),
+            "fromItem": bool(item.get("fromItem")),
+            "clientOnly": True,
+            "defaultLevel": default_level,
+            "availableLevels": avail_levels,
+            "tooltip": dict(tooltip),
+            "levelTable": level_table,
+            "levelTooltips": level_tooltips,
+            "history": [
+                {
+                    "fromVersion": from_ver,
+                    "toVersion": to_ver,
+                    "fromLabel": from_label,
+                    "toLabel": to_label,
+                    "source": "client_ggpk",
+                    "capturedAt": captured_at,
+                    "direction": "added",
+                    "changes": [],
+                }
+            ],
+            "datamined": {
+                "source": "client_ggpk",
+                "targetGameVersion": target_ver,
+                "isNewInClient": True,
+            },
+            **(
+                {"iconUrl": item["iconUrl"]}
+                if isinstance(item.get("iconUrl"), str) and item["iconUrl"]
+                else {}
+            ),
+        }
+
+        index["gems"].append(row_obj)
+        rows_by_id["gems"][gem_id] = row_obj
+        details["gems"][gem_id] = detail_obj
+        existing_names.add((name.lower(), is_support))
+        added_count += 1
+
+        if client_gem_diff is not None and isinstance(
+            client_gem_diff.get("entries"), list
+        ):
+            client_gem_diff["entries"].append(
+                {
+                    "category": "gems",
+                    "id": gem_id,
+                    "name": name,
+                    **entry_labels("gems", name, row_obj, {}),
+                    "direction": "added",
+                    "changes": [],
+                }
+            )
+            counts_map = client_gem_diff.get("counts")
+            if isinstance(counts_map, dict):
+                counts_map["added"] = int(counts_map.get("added") or 0) + 1
+
+    if added_count > 0:
+        index["gems"].sort(
+            key=lambda r: (str(r.get("name") or "").lower(), str(r.get("id") or ""))
+        )
+    return added_count, []
+
+
 def _build_affixes_section(
     game: GameId,
     exported: Mapping[str, Any],
@@ -2260,6 +2491,19 @@ def write_game_bundle(
         current_source_revision=sections.source_revision,
     )
     _attach_gem_versions(history_dir, game, metas, details, client_gem_diff)
+
+    _, retired_new_gem_overlays = _apply_client_new_gems_overlay(
+        history_dir,
+        game,
+        index,
+        rows_by_id,
+        details,
+        client_gem_diff,
+        current_pob_version=sections.pob_version,
+        current_source_revision=sections.source_revision,
+    )
+    if retired_new_gem_overlays:
+        retired_overlays = [*retired_overlays, *retired_new_gem_overlays]
 
     merged_affixes, retired_affix_overlays = _apply_client_affixes_overlay(
         history_dir,

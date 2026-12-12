@@ -13,7 +13,7 @@ import { useDbResource, useDbTree } from "./data";
 
 export type ActionTarget =
   | { type: "item"; item: ItemSummary }
-  | { type: "gem"; name: string; support: boolean; level: number; quality: number; restricted: boolean }
+  | { type: "gem"; name: string; support: boolean; level: number; quality: number; restricted: boolean; clientOnly?: boolean }
   | { type: "passive"; node: TreeLayoutNode }
   | { type: "rune"; slot: string };
 
@@ -97,6 +97,16 @@ function GemActions({ gem, bridge, onDone }: { gem: Extract<ActionTarget, {type:
       bridge.apply(next); setChoosing(false); onDone(t("스킬에 추가했습니다.", "Added to skills."));
     } catch (cause) { setError(cause); } finally { setSaving(false); }
   };
+  if (gem.clientOnly) {
+    return (
+      <p>
+        {t(
+          "PoE 2 1.0.0 클라이언트 실측 신규 젬으로, PoB 계산 엔진 지원 전까지 빌드에 직접 장착할 수 없습니다.",
+          "This PoE 2 1.0.0 client-extracted gem cannot be added to a build until PoB calculation engine support lands.",
+        )}
+      </p>
+    );
+  }
   if (gem.restricted) return <p>{t("아이템이나 패시브에서 부여되는 스킬입니다.", "This skill is granted by an item or passive.")}</p>;
   return <>
     {!gem.support && <button disabled={saving || (state.skills.skillSlots != null && (state.skills.usedSkillSlots ?? 0) >= state.skills.skillSlots)}
@@ -143,7 +153,7 @@ function NewBuildForm({ game, target, index, bridge }: { game: GameId; target: A
     {tree.error != null && <p role="alert">{formatApiError(tree.error, isKo)} <button type="button" onClick={tree.retry}>{t("재시도", "Retry")}</button></p>}
     <label>{t("캐릭터 레벨", "Character level")} <input type="number" min={1} max={100} required value={level || ""} disabled={busy} onChange={e => setLevel(Number(e.target.value))} /></label>
     {needsSkill && <><label>{t("주력 액티브 젬", "Primary active gem")} <select required value={primary} disabled={busy} onChange={e => setPrimary(e.target.value)}>
-      <option value="">{t("선택", "Select")}</option>{index?.gems.filter(g => !g.support && !g.fromItem && !g.fromTree).map(g => <option key={g.id} value={g.name}>{(isKo && g.nameKo) || g.name}</option>)}</select></label>
+      <option value="">{t("선택", "Select")}</option>{index?.gems.filter(g => !g.support && !g.fromItem && !g.fromTree && !g.clientOnly).map(g => <option key={g.id} value={g.name}>{(isKo && g.nameKo) || g.name}</option>)}</select></label>
       <p>{t("생성 후 그룹 호환성을 확인하고 보조 젬을 연결하세요.", "After creation, check group compatibility and link the support gem.")}</p></>}
     <button disabled={busy || !className || (needsSkill && !primary)}>{t("빌드 생성", "Create build")}</button>
     {error != null && <p role="alert">{formatApiError(error, isKo)}</p>}
@@ -177,7 +187,7 @@ export function DbActions({ game, target, version, index, bridge }: { game: Game
   return <section className="db-actions" aria-label={t("빌드 연동", "Build actions")}>
     <h3>{t("빌드 연동", "Build actions")}</h3>
     {mismatch ? <p>{t("현재 빌드와 게임 또는 트리 버전이 다릅니다.", "The game or tree version differs from your build.")}</p> :
-      !state ? target.type === "gem" && target.restricted ? <p>{t("아이템이나 패시브에서 부여되는 스킬입니다.", "Granted by an item or passive.")}</p> : <>
+      !state ? target.type === "gem" && target.clientOnly ? <p>{t("PoE 2 1.0.0 클라이언트 실측 신규 젬으로, PoB 계산 엔진 지원 전까지 DB 조회 전용입니다.", "Client-extracted PoE 2 1.0.0 gem (DB reference only until PoB engine support lands).")}</p> : target.type === "gem" && target.restricted ? <p>{t("아이템이나 패시브에서 부여되는 스킬입니다.", "Granted by an item or passive.")}</p> : <>
         <button onClick={() => setMode("new")}>{t("이 항목으로 새 빌드 시작", "Start a build with this entry")}</button>
         {mode === "new" && <NewBuildForm game={game} target={target} index={index} bridge={bridge} />}</> :
       <>

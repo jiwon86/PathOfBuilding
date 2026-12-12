@@ -20,6 +20,9 @@ from tempfile import TemporaryDirectory
 from typing import Any
 import unicodedata
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from pob_ai.web.db_diff import diff_entity, entry_direction
 from pob_ai.engine.client import default_poe2_repo_root
 from pob_ai.games import GameId, detect_game_from_checkout
@@ -30,6 +33,7 @@ from pob_ai.scripts.ggpk_runtime import (
     discover_client_archive,
     ensure_extractor_runtime,
     ensure_schema_file,
+    json_bytes,
     read_json_with_digest as _read_json,
     write_json,
 )
@@ -44,6 +48,14 @@ CLIENT_GEM_SHA256_1_0 = (
 )
 BASELINE_DIR = OUT / "poe2-gems-baseline-v0.24.0" / "db" / "poe2"
 OVERLAY_PATH = ROOT / "pob_ai/web/data/db_history/poe2/client_gems_1_0.json.gz"
+NEW_GEMS_PATH = OVERLAY_PATH.with_name("client_new_gems_1_0.json.gz")
+RELEASE_ADDITIONS = Path(__file__).with_name("poe2_1_0_added_gems_evidence.json")
+RELEASE_SNAPSHOT = "poe2-0.24.0-1_0"
+# The native tables have no patch-number field. Pin the reviewed release inputs so
+# a later installed client cannot silently overwrite a historical 1.0 catalogue.
+RELEASE_GEM_TABLES_SHA256 = (
+    "868bdb2721258b3fc3f258bee216b36fc9c58003e571de0d0c0ca9ce29497693"
+)
 KOREAN_PACK = ROOT / "pob_ai/web/data/i18n/poe2-ko.json.gz"
 GEM_CLASS = {True: {"Support Skill Gem"}, False: {"Active Skill Gem", "Meta Skill Gem"}}
 FIELDS = frozenset(
@@ -1376,6 +1388,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "localize-history":
         return _localize_cli(argv[1:])
+    if argv and argv[0] == "emit-new-gems":
+        return _new_gems_cli(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--client", type=Path, help="기존 GGPK 추출 JSON")
@@ -1508,7 +1522,12 @@ def compare_client_export(
 
 
 def _extract_client(
-    source: Path, runtime: Path, *, setup: bool, cache_output: Path | None = None
+    source: Path,
+    runtime: Path,
+    *,
+    setup: bool,
+    cache_output: Path | None = None,
+    player_catalogue: bool = False,
 ) -> tuple[dict, str]:
     archive = discover_client_archive("poe2", source)
     if not archive:
@@ -1545,6 +1564,7 @@ def _extract_client(
                     str(runtime),
                     "--out",
                     str(output),
+                    *(["--player-catalogue"] if player_catalogue else []),
                 ],
                 capture_output=True,
                 text=True,
@@ -1667,6 +1687,674 @@ def client_only_gems(
             }
         )
     return sorted(candidates, key=lambda row: row["gameId"])
+
+
+def _release_name(name: str) -> str:
+    return " ".join(name.replace("’", "'").casefold().split())
+
+
+def _grant_names(node: dict) -> set[str]:
+    return {
+        _release_name(line.removeprefix("Grants Skill: "))
+        for line in node.get("lines", {}).get("stats", ())
+        if line.startswith("Grants Skill: ")
+    }
+
+
+def _release_candidates(
+    client: dict,
+    identities: list[PobIdentity],
+    baseline: dict,
+    old_tree: dict,
+    evidence: dict,
+    released_classes: set[str],
+) -> list[tuple[dict, dict, dict, dict, dict]]:
+    """Intersect player inventory identities with the documented physical and tree release paths."""
+    catalogue = client["playerCatalogue"]
+    primary_ids = {row.effect_id for row in identities}
+    base_names = defaultdict(set)
+    for row in identities:
+        base_names[_release_name(row.name)].add(row.support)
+    # Snapshot entries also include tree/item skills without a physical Gems.lua row.
+    for key, row in baseline["gems"].items():
+        kinds = base_names[_release_name(row["name"])]
+        if "--active" in key or not kinds:
+            kinds.add(False)
+        if "--support" in key:
+            kinds.add(True)
+    candidates = {r["gameId"] for r in client_only_gems(client, identities, {})}
+    additions = {
+        (kind == "support", _release_name(name))
+        for kind in ("active", "support")
+        for name in evidence[kind]
+    }
+    old_grants = set().union(*(_grant_names(n) for n in old_tree.values()))
+    grants = defaultdict(list)
+    for grant in catalogue["grants"]:
+        key = str(grant["graphId"])
+        release = baseline["passives"].get(key)
+        if not release or _grant_names(old_tree.get(key, {})):
+            continue
+        if release["fields"].get("ascendancy") == grant["ascendancy"]:
+            for name in _grant_names(release) - old_grants:
+                grants[grant["skillGemRow"], name].append(grant)
+    uncut = defaultdict(set)
+    for tier in catalogue["uncutTiers"]:
+        if tier["item"].startswith("Metadata/Items/Gems/"):
+            uncut[tier["itemClass"]].add(tier["tier"])
+    selected = []
+    for gem in client["gems"]:
+        if gem["gameId"] not in candidates:
+            continue
+        effect = next(e for e in gem["effects"] if e["role"] == "primary")
+        name, support = _release_name(gem["name"]), gem["isSupport"]
+        if support in base_names.get(name, ()) or effect["effectId"] in primary_ids:
+            continue
+        native = gem["native"]
+        extra = catalogue["entries"][gem["nativeRow"]]
+        sources = {"gameId": gem["gameId"], "effectId": effect["effectId"]}
+        tree = grants.get((gem["nativeRow"], name))
+        if tree and not support:
+            sources["grants"] = [
+                {k: link[k] for k in ("graphId", "nodeId", "ascendancy")}
+                for link in tree
+            ]
+        elif (support, name) in additions:
+            crafting_tiers = (
+                uncut["UncutSupportGemStackable"]
+                if support
+                else uncut["UncutSkillGemStackable"]
+                | uncut["UncutReservationGemStackable"]
+            )
+            classes = sorted(released_classes.intersection(extra["craftingClasses"]))
+            if (
+                native["craftingLevel"] in crafting_tiers
+                and native["craftingTypes"]
+                and classes
+            ):
+                sources["craftingLevel"] = native["craftingLevel"]
+                sources["craftingClasses"] = classes
+            elif (
+                support
+                and any(s["isLineage"] for s in native["supportGemRows"])
+                and extra["dropLevel"] > 0
+            ):
+                sources["lineageDropLevel"] = extra["dropLevel"]
+            else:
+                continue
+        else:
+            continue
+        variant = extra["variants"][effect["variantIndex"]]
+        if variant["effectId"] != effect["effectId"]:
+            raise GgpkRuntimeError(f"GemEffects link disagrees for {gem['gameId']}")
+        selected.append((gem, effect, extra, variant, sources))
+    return selected
+
+
+_PLAYER_FIELD = re.compile(r"\{(\d+)(?::(\+?)(d|g|\.\df))?\}")
+_PLAYER_TAG = re.compile(r"\[([^\[\]|\n]+)(?:\|([^\[\]\n]+))?\]")
+_PLAYER_ROUNDING = {
+    **CSD_ROUNDING,
+    "divide_by_one_hundred_2dp_if_required": (100, 2),
+    "divide_by_one_hundred_2dp": (100, 2),
+    "divide_by_one_hundred_1dp": (100, 1),
+    "milliseconds_to_seconds_2dp": (1000, 2),
+    "divide_by_ten_1dp": (10, 1),
+}
+
+
+def _player_csd_line(block: dict, values: dict, quality: bool) -> str | None:
+    # The client descriptor may refer to companion stats missing from this set.
+    # PoB's Export/statdesc.lua describeStats also supplies zero for those slots.
+    raw = [values.get(stat, 0) for stat in block["statIds"]]
+    variants = block["variants"]
+    if quality:
+        variants = sorted(
+            variants,
+            key=lambda v: (
+                "gem_quality" not in (v["prefix"] + " " + v["suffix"]).split()
+            ),
+        )
+    for variant in variants:
+        prefix = variant["prefix"].split()
+        suffix = variant["suffix"].split()
+        if "table_only" in prefix or "table_only" in suffix:
+            continue
+        if "gem_quality" in prefix + suffix and not quality:
+            continue
+        rules = [r for r in prefix if r != "gem_quality"]
+        if len(rules) != len(raw) or not all(
+            (
+                v != float(r[1:])
+                if r.startswith("!") and CSD_BOUND.fullmatch(r[1:])
+                else _csd_applies(r, v)
+            )
+            for r, v in zip(rules, raw)
+        ):
+            continue
+        cells = list(raw)
+        tail = " ".join(s for s in suffix if s != "gem_quality")
+        while tail:
+            match = CSD_DIRECTIVE.match(tail)
+            if not match:
+                return None
+            kind, index = match.groups()
+            tail = tail[match.end() :].strip()
+            if kind in {"canonical_line", "canonical_stat"}:
+                continue
+            if not index or not 1 <= int(index) <= len(cells):
+                return None
+            i = int(index) - 1
+            if kind in CSD_FACTORS:
+                cells[i] *= CSD_FACTORS[kind]
+            elif kind in _PLAYER_ROUNDING:
+                divisor, digits = _PLAYER_ROUNDING[kind]
+                cells[i] = floor(cells[i] / divisor * 10**digits + 0.5) / 10**digits
+            elif kind == "per_minute_to_per_second":
+                cells[i] = floor(cells[i] / 6) / 10
+            else:
+                return None
+
+        def field(match: re.Match[str]) -> str:
+            index, sign, spec = match.groups()
+            if int(index) >= len(cells):
+                return match[0]
+            value = cells[int(index)]
+            # CSD uses :d even for values with a unit conversion to fractional metres/seconds.
+            return format(value, (sign or "") + (spec if spec and spec != "d" else "g"))
+
+        rendered = _PLAYER_FIELD.sub(field, variant["text"])
+        rendered = _PLAYER_TAG.sub(lambda m: m[2] or m[1], rendered)
+        if not any(char in rendered for char in "{}[]"):
+            return rendered.strip() or None
+        return None
+    return None
+
+
+class _PlayerDescriptions:
+    """Resolve native per-skill CSD includes and no_description directives."""
+
+    def __init__(self, catalogue: dict):
+        self.files = catalogue["descriptions"]["files"]
+        self.scopes: dict[str, dict] = {}
+        self.missing_scopes: set[str] = set()
+
+    def scope(self, path: str) -> dict:
+        if path not in self.scopes:
+            definitions = {}
+            if path not in self.files:
+                self.missing_scopes.add(path)
+            else:
+                for block in self.files[path]["blocks"]:
+                    if "include" in block:
+                        definitions.update(self.scope(block["include"]))
+                    else:
+                        definitions.update(dict.fromkeys(block["statIds"], block))
+            self.scopes[path] = definitions
+        return self.scopes[path]
+
+    def lines(self, path: str, values: dict, *, quality: bool = False) -> list[str]:
+        definitions = self.scope(path)
+        blocks = {
+            id(definitions[k]): definitions[k]
+            for k, v in values.items()
+            if v and k in definitions
+        }
+        lines = (_player_csd_line(block, values, quality) for block in blocks.values())
+        return list(dict.fromkeys(line for line in lines if line))
+
+
+def _stat_scope(effect: dict, index: int, tags: list[str]) -> str:
+    path = effect["statDescriptionPath"]
+    if path:
+        return path.replace("statset_0", f"statset_{index}")
+    name = "meta_gem_stat_descriptions" if "meta" in tags else "gem_stat_descriptions"
+    return f"Data/StatDescriptions/{name}.csd"
+
+
+def _player_stat_sets(
+    effect: dict,
+    level: dict,
+    tags: list[str],
+    descriptions: _PlayerDescriptions,
+    labels: dict,
+) -> list[dict]:
+    result = []
+    levels_by_set = {s["statSetId"]: s for s in level["statSets"]}
+    for i, stat_set in enumerate(effect["statSets"]):
+        if stat_set["labelId"] == "Hidden":
+            continue
+        source = levels_by_set.get(stat_set["statSetId"])
+        values = dict.fromkeys(stat_set["implicitStats"], 1)
+        values.update({r["statId"]: r["value"] for r in stat_set["constantStats"]})
+        if source:
+            values.update(dict.fromkeys(source["flags"], 1))
+            if len(effect["levels"]) > 5:
+                values.update(
+                    {r["statId"]: r["value"] for r in source["resolvedStats"]}
+                )
+            values.update({r["statId"]: r["value"] for r in source["additionalStats"]})
+        lines = descriptions.lines(_stat_scope(effect, i, tags), values)
+        label = labels.get(stat_set["labelId"])
+        result.append(
+            {
+                **({"label": label} if label else {}),
+                "stats": [{"text": s} for s in lines],
+            }
+        )
+    return result
+
+
+def _player_quality(
+    effect: dict, tags: list[str], descriptions: _PlayerDescriptions, *, alternate: bool
+) -> list[dict]:
+    lines = []
+    for row in effect["qualityStats"]:
+        prefix = "altApplyToStatSets" if alternate else "applyToStatSets"
+        # Empty scope lists apply to the primary stat set. The GGPK stores
+        # zero-based stat-set indices for explicitly scoped quality entries.
+        for i in row[prefix] or [0]:
+            for stat in row["altStats" if alternate else "stats"]:
+                values = {stat["statId"]: stat["valuePermille"] * 20 / 1000}
+                lines.extend(
+                    descriptions.lines(
+                        _stat_scope(effect, i, tags), values, quality=True
+                    )
+                )
+    return [
+        {"text": s, **({"altQuality": True} if alternate else {})}
+        for s in dict.fromkeys(lines)
+    ]
+
+
+def _effect_tooltips(
+    effect: dict,
+    gem: dict,
+    description: str | None,
+    requirements: dict[int, int],
+    heading: dict,
+    descriptions: _PlayerDescriptions,
+    labels: dict,
+) -> dict[int, dict]:
+    tags = gem["tags"]
+    quality = _player_quality(effect, tags, descriptions, alternate=False)
+    alternate = _player_quality(effect, tags, descriptions, alternate=True)
+    tooltips = {}
+    for i, level in _rows_by_level(effect["levels"]).items():
+        if i not in requirements:
+            continue
+        tooltips[i] = {
+            **heading,
+            "description": description,
+            "support": effect["isSupport"],
+            "level": i,
+            "effectiveLevel": i,
+            "requirements": {"level": requirements[i]},
+            "quality": 0,
+            "effectiveQuality": 0,
+            "qualityStats": quality.copy(),
+            "altQualityStats": alternate.copy(),
+            "properties": {
+                k: v for k, v in level["fields"].items() if k != "addedAttackTime"
+            },
+            "statSets": _player_stat_sets(effect, level, tags, descriptions, labels),
+        }
+    return tooltips
+
+
+def _new_gem_detail(
+    gem: dict,
+    effect: dict,
+    extra: dict,
+    variant: dict,
+    sources: dict,
+    descriptions: _PlayerDescriptions,
+    labels: dict,
+) -> dict:
+    support = gem["isSupport"]
+    progression = _rows_by_level(gem["requirements"]["progression"])
+    levels = _rows_by_level(effect["levels"])
+    # PoB's PoE 2 exporter caps supports at one even when the client reuses
+    # active-gem experience or granted-effect rows on the same support.
+    natural = [1] if support else sorted(progression)
+    if not natural or any(i not in levels or i not in progression for i in natural):
+        raise GgpkRuntimeError(
+            f"Incomplete natural gem level range for {gem['gameId']}"
+        )
+    selected = (
+        natural
+        if len(natural) <= 5
+        else [i for i in natural if i in {natural[0], 5, 10, 15, natural[-1]}]
+    )
+    native = gem["native"]
+    color = {1: "red", 2: "green", 3: "blue", 4: "white"}[native["gemColour"]]
+    lineage = any(r["isLineage"] for r in native["supportGemRows"])
+    from_tree = "grants" in sources
+    tier = native["tier"] or None
+    tags = list(dict.fromkeys(variant["labels"]))
+    description = variant["description"]
+    tag_string = ", ".join(tags)
+    heading = {
+        "name": gem["name"],
+        "gemType": "Granted Skill"
+        if from_tree
+        else tags[0]
+        if tags
+        else native["itemClassId"],
+        "color": color,
+        "isLineage": lineage,
+        "tier": tier,
+        "maxLevel": natural[-1],
+        "tagString": tag_string if from_tree else ", ".join(tags[1:]),
+    }
+    requirements = {
+        i: max(gem["requirements"]["minLevel"], progression[i]["reqLevel"])
+        for i in natural
+    }
+    tooltips = _effect_tooltips(
+        effect, gem, description, requirements, heading, descriptions, labels
+    )
+    extras = {e["effectId"]: e["description"] for e in variant["additional"]}
+    effects_by_level = [tooltips]
+    for other in gem["effects"]:
+        if (
+            other["role"] != "additional"
+            or other["variantIndex"] != effect["variantIndex"]
+        ):
+            continue
+        if other["internalMarker"]:
+            effects_by_level.append({})
+            continue
+        granted = _effect_tooltips(
+            other,
+            gem,
+            extras[other["effectId"]],
+            requirements,
+            {"name": other["name"], "gemType": "Granted Skill", "color": color},
+            descriptions,
+            labels,
+        )
+        effects_by_level.append(granted)
+        for i, other_tip in granted.items():
+            parent = tooltips[i]
+            if other["name"] and not other["isSupport"] and "secondary" not in parent:
+                parent["secondary"] = other_tip
+            else:
+                for stat_set in other_tip["statSets"]:
+                    if not stat_set.get("label") and other["name"]:
+                        stat_set = {**stat_set, "label": other["name"]}
+                    parent["statSets"].append(stat_set)
+                parent["qualityStats"].extend(other_tip["qualityStats"])
+                parent["altQualityStats"].extend(other_tip["altQualityStats"])
+    # Some gems display the triggered effect first, for example the detonation of a thrown trap.
+    order = native["effectDisplayOrders"][effect["variantIndex"]]
+    first_effect = effects_by_level[order[0] if order else 0]
+    table = []
+    for i in natural:
+        tip = tooltips[i]
+        sets = first_effect.get(i, {}).get("statSets", [])
+        table.append(
+            {
+                "level": i,
+                "reqLevel": requirements[i],
+                **{
+                    k: v
+                    for k, v in tip["properties"].items()
+                    if k not in {"attackTime", "storedUses"}
+                },
+                "primaryStats": [s["text"] for s in sets[0]["stats"]] if sets else [],
+            }
+        )
+    name_ko = extra["nameKo"]
+    return {
+        "name": gem["name"],
+        "nameKo": name_ko if name_ko and HANGUL.search(name_ko) else None,
+        "support": support,
+        "color": color,
+        "tags": tags,
+        "tagString": tag_string,
+        "tier": tier,
+        "maxLevel": natural[-1],
+        "reqLevel": table[0]["reqLevel"],
+        "isLineage": lineage,
+        "fromTree": from_tree,
+        "summaryLine": description.splitlines()[0].strip() if description else None,
+        "defaultLevel": natural[-1],
+        "availableLevels": selected,
+        "tooltip": tooltips[natural[-1]],
+        "levelTooltips": {str(i): tooltips[i] for i in selected},
+        "levelTable": table,
+    }
+
+
+def _load_release_snapshot(manifest: dict, snapshot_id: str) -> tuple[dict, dict]:
+    entry = next(
+        (row for row in manifest["snapshots"] if row["snapshotId"] == snapshot_id), None
+    )
+    if not entry:
+        raise GgpkRuntimeError(f"Missing pinned PoB snapshot {snapshot_id}")
+    snapshot, digest = _read_json(OVERLAY_PATH.with_name(entry["file"]))
+    if digest != entry["sha256"] or snapshot.get("game") != "poe2":
+        raise GgpkRuntimeError(f"PoB snapshot digest/game mismatch for {snapshot_id}")
+    return entry, snapshot["categories"]
+
+
+def _existing_release_names(
+    evidence: dict, rows: list[dict], client: dict, identities: list[PobIdentity]
+) -> list[dict]:
+    """Account for release-note additions that reuse a PoB inventory identity."""
+    documented = {
+        (name, kind == "support")
+        for kind in ("active", "support")
+        for name in evidence[kind]
+    }
+    missing = documented - {(r["name"], r["support"]) for r in rows}
+    by_id = {r.game_id: r for r in identities}
+    existing = []
+    for gem in client["gems"]:
+        key = (gem["name"], gem["isSupport"])
+        before = by_id.get(gem["gameId"])
+        if key not in missing or not before or before.support != gem["isSupport"]:
+            continue
+        if any(
+            effect["role"] == "primary" and effect["effectId"] == before.effect_id
+            for effect in gem["effects"]
+        ):
+            existing.append(
+                {
+                    "name": gem["name"],
+                    "pobName": before.name,
+                    "gameId": before.game_id,
+                    "effectId": before.effect_id,
+                }
+            )
+            missing.remove(key)
+    if missing:
+        raise GgpkRuntimeError(
+            f"Unaccounted for physical gem release entries: {sorted(missing)}"
+        )
+    return sorted(existing, key=lambda row: row["name"])
+
+
+def make_new_gem_overlay(client: dict, repo: Path) -> dict:
+    from pob_ai.web.build_db_bundle import slugify
+
+    catalogue = client.get("playerCatalogue")
+    if (
+        not catalogue
+        or not catalogue.get("descriptions", {}).get("files")
+        or not catalogue.get("capturedAt")
+    ):
+        raise GgpkRuntimeError(
+            "A fresh PoE 2 --player-catalogue GGPK extraction is required."
+        )
+    source_tables = {m["path"]: m["sha256"] for m in client["tables"].values()}
+    tables_digest = sha256(json_bytes(source_tables, sort_keys=True)).hexdigest()
+    if tables_digest != RELEASE_GEM_TABLES_SHA256:
+        raise GgpkRuntimeError(
+            f"Unreviewed PoE 2 client table set for 1.0.0: {tables_digest}"
+        )
+    manifest, _ = _read_json(OVERLAY_PATH.with_name("manifest.json"))
+    base, categories = _load_release_snapshot(manifest, RELEASE_SNAPSHOT)
+    previous, old_categories = _load_release_snapshot(manifest, "poe2-0.24.0-0_5")
+    policy = _read_json(OVERLAY_PATH)[0]["overlayPolicy"]
+    if (
+        base["sourceRevision"] != policy["basePobRevision"]
+        or base["pobVersion"] != policy["basePobVersion"]
+        or policy["targetGameVersion"] != CLIENT_VERSION
+    ):
+        raise GgpkRuntimeError(
+            "The pinned PoB release snapshot and overlay policy disagree."
+        )
+    identity_source = _git_blob(repo, base["sourceRevision"], "src/Data/Gems.lua")
+    identities = parse_pob_identities(identity_source.decode("utf-8-sig"))
+    tree_source = _git_blob(repo, base["sourceRevision"], "src/TreeData/1_0/tree.lua")
+    class_block = re.search(
+        r"^\tclasses=\{\n(.*?)^\t\},?$", tree_source.decode("utf-8-sig"), re.M | re.S
+    )
+    classes = (
+        set(re.findall(r'^\t{3}name="([^"]+)",?$', class_block[1], re.M))
+        if class_block
+        else set()
+    )
+    evidence, _ = _read_json(RELEASE_ADDITIONS)
+    if not classes or not identities or evidence["targetGameVersion"] != CLIENT_VERSION:
+        raise GgpkRuntimeError(
+            "Incomplete PoB identities, released classes or 1.0 patch evidence."
+        )
+    descriptions = _PlayerDescriptions(catalogue)
+    choices = _release_candidates(
+        client, identities, categories, old_categories["passives"], evidence, classes
+    )
+    if not choices:
+        raise GgpkRuntimeError("No eligible release gems found.")
+    rows, sources = [], {}
+    name_counts = Counter(slugify(g["name"]) for g, *_ in choices)
+    for gem, effect, extra, variant, proof in choices:
+        key = slugify(gem["name"])
+        if key in categories["gems"] or name_counts[key] > 1:
+            key += "--support" if gem["isSupport"] else "--active"
+        if key in sources or key in categories["gems"]:
+            raise GgpkRuntimeError(f"Ambiguous new gem DB id: {key}")
+        sources[key] = proof
+        row = _new_gem_detail(
+            gem, effect, extra, variant, proof, descriptions, catalogue["statSetLabels"]
+        )
+        rows.append({"id": key, **row})
+    rows.sort(key=lambda r: r["id"])
+    supports = sum(row["support"] for row in rows)
+    existing = _existing_release_names(evidence, rows, client, identities)
+    if descriptions.missing_scopes:
+        raise GgpkRuntimeError(
+            f"Missing release gem CSD files: {sorted(descriptions.missing_scopes)}"
+        )
+    used_csd = {
+        p: descriptions.files[p]["sha256"]
+        for p in descriptions.scopes
+        if p in descriptions.files
+    }
+    return {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "targetGameVersion": CLIENT_VERSION,
+        "capturedAt": catalogue["capturedAt"],
+        "overlayPolicy": policy,
+        "provenance": {
+            "archive": client["archive"],
+            "datSchemaVersion": client["datSchemaVersion"],
+            "nativeTables": source_tables,
+            "nativeTablesSha256": tables_digest,
+            "koreanBaseItemTypesSha256": catalogue["localization"]["BaseItemTypes"][
+                "sha256"
+            ],
+            "statDescriptionFiles": used_csd,
+            "comparisonSnapshots": {
+                m["snapshotId"]: m["sha256"] for m in (base, previous)
+            },
+            "gemsLuaSha256": sha256(identity_source).hexdigest(),
+            "treeLuaSha256": sha256(tree_source).hexdigest(),
+            "releaseNotes": {
+                "url": evidence["sourceUrl"],
+                "corroboratingUrl": evidence["corroboratingUrl"],
+                "evidenceFile": RELEASE_ADDITIONS.name,
+                "contentSha256": sha256(
+                    json_bytes(evidence, sort_keys=True)
+                ).hexdigest(),
+            },
+            "inclusion": [
+                "Physical gems require a named 1.0 patch addition plus a valid uncut tier and crafting link to a released class, or a native lineage support with a positive item drop level.",
+                "Tree grants require the same SkillGems row, passive graph ID, ascendancy and named Grants Skill in the shipped 1_0 tree. Prior 0_5 grants and nodes that already granted a skill are excluded.",
+                "Unique player gem identities only. Existing PoB item IDs, granted-effect IDs, same-kind names and marked internal rows are excluded. HideOnWebsite alone does not determine acquisition.",
+            ],
+            "display": "Linked primary and additional granted effects, natural levels (supports cap at one), native English descriptions and Korean item names. Level requirements follow native gem progression, not ascendancy unlocks. Stats use visible English CSD formats, includes and suppression. Quality previews use 20%. Unresolved formats, interpolated coefficients and attribute requirements without measured values are omitted.",
+            "gemSources": dict(sorted(sources.items())),
+            "existingReleaseNames": existing,
+        },
+        "counts": {
+            "total": len(rows),
+            "active": len(rows) - supports,
+            "support": supports,
+            "fromTree": sum(row["fromTree"] for row in rows),
+        },
+        "gems": rows,
+    }
+
+
+def _new_gems_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Export released PoE 2 1.0 gems absent from PoB 0.24."
+    )
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--archive",
+        type=Path,
+        help="Content.ggpk or Bundles2 (default: installed PoE 2)",
+    )
+    source.add_argument(
+        "--client", type=Path, help="Existing --player-catalogue extraction"
+    )
+    parser.add_argument("--runtime-dir", type=Path, default=DEFAULT_RUNTIME_DIR)
+    parser.add_argument("--pob-repo", type=Path, default=default_poe2_repo_root())
+    parser.add_argument("--out", type=Path, default=NEW_GEMS_PATH)
+    args = parser.parse_args(argv)
+    output = args.out.resolve()
+    if output.suffixes[-2:] != [".json", ".gz"]:
+        parser.error("--out must end in .json.gz")
+    history_dir = OVERLAY_PATH.parent.resolve()
+    if output.parent == history_dir and output != NEW_GEMS_PATH.resolve():
+        parser.error("The new-gem overlay may not replace another DB history artifact.")
+    try:
+        if args.client:
+            if output == args.client.resolve():
+                parser.error("Output would replace the extracted input")
+            client, _ = _read_json(args.client)
+        else:
+            archive = discover_client_archive("poe2", args.archive)
+            if not archive:
+                raise GgpkRuntimeError(
+                    "PoE 2 archive missing. Supply --archive or --client."
+                )
+            client, _ = _extract_client(
+                archive, args.runtime_dir, setup=True, player_catalogue=True
+            )
+        overlay = make_new_gem_overlay(client, args.pob_repo)
+        if output.is_file():
+            previous, _ = _read_json(output)
+            if (
+                isinstance(previous, dict)
+                and type(previous.get("capturedAt")) is int
+                and previous
+                == {
+                    **overlay,
+                    "capturedAt": previous["capturedAt"],
+                }
+            ):
+                overlay["capturedAt"] = previous["capturedAt"]
+        size = write_json(output, overlay)
+        print(json.dumps({"out": str(output), **overlay["counts"], "bytes": size}))
+        return 0
+    except (GgpkRuntimeError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"{error}\n")
 
 
 def _audit_client(client: dict, digest: str, repo: Path) -> dict:

@@ -146,11 +146,20 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
       : d.qualityTooltips?.[quality]?.[level] ?? (quality === (d.defaultQuality ?? 0)
         ? d.levelTooltips[level] ?? (level === d.defaultLevel ? d.tooltip : undefined) : undefined);
     const row = index?.gems.find(r => r.id === id);
+    const isClientOnlyGem = Boolean(
+      d.clientOnly || row?.clientOnly || (d.datamined && d.datamined.isNewInClient === true),
+    );
     return <><div className="db-options">
       {versions.length > 0 && pick(t("버전", "Version"), "ver", selectedVersion?.versionId ?? "", versionOptions)}
       {pick(t("젬 레벨", "Gem level"), "lv", level, availableLevels.map(l => [l, String(l)]))}
-      {!selectedVersion && pick(t("퀄리티", "Quality"), "qual", quality, qualities.map(q => [q, q + "%"]))}
+      {!selectedVersion && qualities.length > 1 && pick(t("퀄리티", "Quality"), "qual", quality, qualities.map(q => [q, q + "%"]))}
     </div>
+      {isClientOnlyGem && !selectedVersion && <p className="db-version-note">
+        {t(
+          "PoE 2 1.0.0 클라이언트 GGPK에서 실측 추출된 신규 젬입니다. PoB 계산 엔진 반영 전까지 DB 조회 전용으로 제공됩니다.",
+          "New gem extracted directly from PoE 2 1.0.0 client GGPK. Available in DB reference view until PoB calculation engine support lands.",
+        )}
+      </p>}
       {selectedVersion && <p className="db-version-note">{selectedVersion.source === "client_ggpk"
         ? (selectedVersion.partialClientNote
           ? t("PoE 2 1.0.0 클라이언트 실측 속성·요구치가 반영된 툴팁입니다. 세부 스탯 변동은 아래 변경 이력을 참고하세요.",
@@ -162,7 +171,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
       {tooltip ? <div className="db-tooltip"><PoeGemTooltip game={game} tooltip={tooltip} iconUrl={d.iconUrl} playerContext={player} floating={false} /></div> :
         <p role="alert">{t("이 조합의 원본 툴팁이 없습니다.", "No source tooltip is available for this combination.")}</p>}
       {!selectedVersion && d.levelTable.length > 0 && <ScalingTable rows={d.levelTable} level={level} />}
-      {!selectedVersion && tooltip && actions({ type: "gem", name: d.name, support: d.support, level, quality, restricted: Boolean(d.fromItem || d.fromTree || row?.fromItem || row?.fromTree) }, level + "/" + quality)}
+      {!selectedVersion && tooltip && actions({ type: "gem", name: d.name, support: d.support, level, quality, restricted: Boolean(d.fromItem || d.fromTree || row?.fromItem || row?.fromTree), clientOnly: isClientOnlyGem }, level + "/" + quality)}
       <EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} />
     </>;
   }

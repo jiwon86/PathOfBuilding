@@ -1,0 +1,150 @@
+"""PoE 2 1.0 신규 젬·전직 스킬 GGPK 오버레이(client_new_gems_*.json.gz) 병합 및 자동 은퇴 테스트."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+from typing import Any
+
+from pob_ai.web.build_db_bundle import _apply_client_new_gems_overlay
+
+
+def _make_gem_fixtures() -> tuple[
+    dict[str, list[dict[str, Any]]],
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, dict[str, dict[str, Any]]],
+    dict[str, Any],
+]:
+    existing_row = {
+        "id": "arc",
+        "name": "Arc",
+        "nameKo": "연쇄 번개",
+        "reqLevel": 1,
+        "support": False,
+        "color": "blue",
+        "tags": ["Spell"],
+    }
+    index = {"items": [], "gems": [existing_row], "socketables": []}
+    rows_by_id = {"items": {}, "gems": {"arc": existing_row}, "socketables": {}}
+    details = {
+        "items": {},
+        "gems": {"arc": {"id": "arc", "name": "Arc"}},
+        "socketables": {},
+    }
+    client_gem_diff = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "counts": {"buff": 1, "nerf": 0, "adjusted": 0, "added": 0, "removed": 0},
+        "entries": [],
+    }
+    return index, rows_by_id, details, client_gem_diff
+
+
+def test_client_new_gems_overlay_merges_and_deduplicates_and_auto_retires(
+    tmp_path: Path,
+) -> None:
+    """신규 1.0 젬을 병합·중복 방지하고 clientGemDiff.counts.added에 반영하며 0.25에서 자동 은퇴한다."""
+    hist = tmp_path / "db_history"
+    poe2 = hist / "poe2"
+    poe2.mkdir(parents=True)
+    payload = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "targetGameVersion": "1.0.0",
+        "capturedAt": 1_796_990_000,
+        "overlayPolicy": {
+            "basePobVersion": "0.24.0",
+            "targetGameVersion": "1.0.0",
+            "retiresAtPobVersion": "0.25.0",
+        },
+        "gems": [
+            # 이미 PoB에 있는 Arc는 덮어쓰지 않고 건너뛴다.
+            {
+                "id": "arc",
+                "name": "Arc",
+                "support": False,
+                "color": "blue",
+                "tags": ["Spell"],
+                "defaultLevel": 20,
+                "availableLevels": [1, 20],
+                "tooltip": {"name": "Arc", "level": 20},
+            },
+            {
+                "id": "assassins-mark",
+                "name": "Assassin's Mark",
+                "nameKo": "암살자의 징표",
+                "support": False,
+                "color": "green",
+                "tags": ["Mark", "Spell", "Critical"],
+                "tagString": "Mark, Spell, Critical",
+                "reqLevel": 1,
+                "fromTree": True,
+                "defaultLevel": 20,
+                "availableLevels": [1, 20],
+                "tooltip": {
+                    "name": "Assassin's Mark",
+                    "gemType": "Active Skill Gem",
+                    "support": False,
+                    "color": "green",
+                    "level": 20,
+                    "description": "Marks a target, granting Critical Hit Chance against them.",
+                    "properties": {},
+                    "requirements": {},
+                    "statSets": [],
+                },
+                "levelTable": [
+                    {"level": 1, "primaryStats": []},
+                    {"level": 20, "primaryStats": []},
+                ],
+                "levelTooltips": {
+                    "1": {"name": "Assassin's Mark", "level": 1},
+                    "20": {"name": "Assassin's Mark", "level": 20},
+                },
+            },
+        ],
+    }
+    (poe2 / "client_new_gems_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    )
+
+    index, rows_by_id, details, gem_diff = _make_gem_fixtures()
+    added, retired = _apply_client_new_gems_overlay(
+        hist,
+        "poe2",
+        index,
+        rows_by_id,
+        details,
+        gem_diff,
+        current_pob_version="0.24.0",
+    )
+    assert added == 1
+    assert retired == []
+    assert "assassins-mark" in rows_by_id["gems"]
+    row = rows_by_id["gems"]["assassins-mark"]
+    assert row["nameKo"] == "암살자의 징표"
+    assert row["fromTree"] is True
+    assert row["clientOnly"] is True
+    assert row["latestChange"] == "added"
+    assert details["gems"]["assassins-mark"]["clientOnly"] is True
+    assert details["gems"]["assassins-mark"]["datamined"]["isNewInClient"] is True
+    assert gem_diff["counts"]["added"] == 1
+    assert gem_diff["entries"][0]["id"] == "assassins-mark"
+    assert gem_diff["entries"][0]["direction"] == "added"
+
+    # PoB 0.25.0 도달 시 자동 비활성화
+    index2, rows2, details2, diff2 = _make_gem_fixtures()
+    added_025, retired_025 = _apply_client_new_gems_overlay(
+        hist,
+        "poe2",
+        index2,
+        rows2,
+        details2,
+        diff2,
+        current_pob_version="0.25.0",
+    )
+    assert added_025 == 0
+    assert len(retired_025) == 1
+    assert retired_025[0]["file"] == "client_new_gems_1_0.json.gz"
+    assert retired_025[0]["kind"] == "client_new_gems"
+    assert "assassins-mark" not in rows2["gems"]

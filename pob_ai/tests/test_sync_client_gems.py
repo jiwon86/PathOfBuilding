@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from pob_ai.scripts.ggpk_runtime import read_json
 from pob_ai.scripts import sync_client_gems as gems
 
 
@@ -95,6 +96,197 @@ def test_client_only_audit_excludes_known_ids_and_internal_or_ambiguous_rows() -
             "tags": ["Attack"],
         }
     ]
+
+
+def test_release_selection_requires_acquisition_or_a_new_named_tree_grant() -> None:
+    names = [
+        "Released",
+        "Recipe Only",
+        "Note Only",
+        "Lineage",
+        "Granted",
+        "Old Grant",
+        "Wrong Node",
+    ]
+    raw, entries = [], []
+    for index, name in enumerate(names):
+        support = name == "Lineage"
+        gem = _client_gem(name, name, {1: {}}, support=support)
+        effect = gem["effects"][0]
+        effect.update(
+            variantIndex=0, native={"hiddenOnWebsite": True, "isGem": not support}
+        )
+        craft = name in {"Released", "Recipe Only", "Note Only"}
+        gem.update(
+            nativeRow=index,
+            native={
+                "itemClassId": "Support Skill Gem" if support else "Active Skill Gem",
+                "craftingLevel": 3 if craft else 0,
+                "craftingTypes": ["recipe"] if craft else [],
+                "supportGemRows": [{"isLineage": True}] if support else [],
+            },
+        )
+        raw.append(gem)
+        entries.append(
+            {
+                "dropLevel": 65,
+                "craftingClasses": ["Future"] if name == "Note Only" else ["Shadow"],
+                "variants": [{"effectId": effect["effectId"]}],
+            }
+        )
+    tree = {
+        str(i): {
+            "fields": {"ascendancy": "Assassin"},
+            "lines": {"stats": [f"Grants Skill: {n}"]},
+        }
+        for i, n in [(14, "Granted"), (15, "Old Grant"), (16, "Other")]
+    }
+    links = [
+        {
+            "skillGemRow": i,
+            "graphId": i + 10,
+            "nodeId": str(i),
+            "ascendancy": "Assassin",
+        }
+        for i in (4, 5, 6)
+    ]
+    client = {
+        "game": "poe2",
+        "schemaVersion": 1,
+        "gems": raw,
+        "playerCatalogue": {
+            "entries": entries,
+            "grants": links,
+            "uncutTiers": [
+                {
+                    "itemClass": "UncutSkillGemStackable",
+                    "item": "Metadata/Items/Gems/Uncut3",
+                    "tier": 3,
+                }
+            ],
+        },
+    }
+    chosen = gems._release_candidates(
+        client,
+        [],
+        {"gems": {}, "passives": tree},
+        {"15": tree["15"]},
+        {"active": ["Released", "Note Only"], "support": ["Lineage"]},
+        {"Shadow"},
+    )
+    assert {row["name"] for row, *_ in chosen} == {"Released", "Lineage", "Granted"}
+    proof = {row["name"]: source for row, _, _, _, source in chosen}
+    assert proof["Released"]["craftingClasses"] == ["Shadow"]
+    assert proof["Lineage"]["lineageDropLevel"] == 65
+    assert proof["Granted"]["grants"][0]["graphId"] == 14
+
+
+def test_player_gem_stat_descriptions_respect_scope_and_native_units() -> None:
+    shared = [
+        {
+            "statIds": ["hidden"],
+            "variants": [{"prefix": "#", "text": "Hidden {0}", "suffix": ""}],
+        },
+        {
+            "statIds": ["low", "high"],
+            "variants": [
+                {
+                    "prefix": "# #",
+                    "text": "Deals {0} to {1} [Fire] Damage",
+                    "suffix": "",
+                }
+            ],
+        },
+    ]
+    specific = [
+        {"include": "shared"},
+        {"statIds": ["hidden"], "variants": []},
+        {
+            "statIds": ["range"],
+            "variants": [
+                {"prefix": "# gem_quality", "text": "Quality range {0}", "suffix": ""},
+                {
+                    "prefix": "!0",
+                    "text": "Range {0:+d} metres",
+                    "suffix": "divide_by_ten_1dp_if_required 1",
+                },
+            ],
+        },
+        {
+            "statIds": ["unknown_unit"],
+            "variants": [{"prefix": "#", "text": "{0}", "suffix": "unresolved 1"}],
+        },
+    ]
+    desc = gems._PlayerDescriptions(
+        {
+            "descriptions": {
+                "files": {
+                    "shared": {"blocks": shared},
+                    "specific": {"blocks": specific},
+                }
+            }
+        }
+    )
+    assert desc.lines(
+        "specific", {"range": 5, "low": 3, "high": 7, "hidden": 9, "unknown_unit": 5}
+    ) == ["Range +0.5 metres", "Deals 3 to 7 Fire Damage"]
+    assert desc.lines("specific", {"range": 5}, quality=True) == ["Quality range 5"]
+
+
+def test_published_new_gem_catalogue_covers_release_identities_and_levels() -> None:
+    pack = read_json(gems.NEW_GEMS_PATH)
+    rows = {r["id"]: r for r in pack["gems"]}
+    assert len(rows) == len(pack["gems"]) == pack["counts"]["total"]
+    assert pack["counts"] == {"total": 153, "active": 71, "support": 82, "fromTree": 15}
+    assert gems.NEW_GEMS_PATH.stat().st_size <= 250_000
+    assert rows.keys() == pack["provenance"]["gemSources"].keys()
+    documented = read_json(gems.RELEASE_ADDITIONS)
+    assert {r["name"] for r in rows.values() if not r["fromTree"]} | {
+        r["name"] for r in pack["provenance"]["existingReleaseNames"]
+    } == set(documented["active"] + documented["support"])
+    assert {"hollow-focus", "primal-bounty"}.isdisjoint(rows)
+    assert rows["summon-squire"]["nameKo"] == "종자 소환"
+    assert rows["assassins-mark"]["fromTree"]
+    for row in rows.values():
+        assert row["tooltip"] == row["levelTooltips"][str(row["defaultLevel"])]
+        assert set(row["availableLevels"]) == {int(k) for k in row["levelTooltips"]}
+        assert row["summaryLine"] and row["nameKo"]
+        if row["support"]:
+            assert row["availableLevels"] == [1]
+        assert any(
+            s["stats"]
+            for t in (row["tooltip"], row["tooltip"].get("secondary") or {})
+            for s in t.get("statSets", [])
+        )
+    trap = rows["fire-trap"]
+    assert trap["availableLevels"] == [1, 5, 10, 15, 20]
+    assert "Explosion radius is 2.4 metres" in trap["levelTable"][0]["primaryStats"]
+    assert trap["levelTooltips"]["1"]["secondary"]["name"] == "Fire Trap"
+    stalker = rows["bloodstalker"]["levelTooltips"]
+    assert stalker["1"]["statSets"] != stalker["20"]["statSets"]
+
+
+def test_historical_catalogue_rejects_unreviewed_client_without_replacing_output(
+    tmp_path: Path,
+) -> None:
+    client = tmp_path / "client.json"
+    gems.write_json(
+        client,
+        {
+            "playerCatalogue": {
+                "capturedAt": 1,
+                "descriptions": {"files": {"file": {}}},
+            },
+            "tables": {"SkillGems": {"path": "SkillGems", "sha256": "0" * 64}},
+        },
+    )
+    out = tmp_path / "release.json.gz"
+    original = b"a previously published release"
+    out.write_bytes(original)
+    with pytest.raises(SystemExit) as exc:
+        gems.main(["emit-new-gems", "--client", str(client), "--out", str(out)])
+    assert exc.value.code == 1
+    assert out.read_bytes() == original
 
 
 @pytest.fixture

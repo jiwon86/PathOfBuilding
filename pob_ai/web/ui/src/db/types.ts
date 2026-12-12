@@ -90,6 +90,7 @@ export interface DbGemRow extends DbRow {
   gemFamily?: string[];
   fromItem?: boolean;
   fromTree?: boolean;
+  clientOnly?: boolean;
 }
 export interface DbSocketableRow extends DbRow {
   kind: "rune" | "soul_core" | "idol" | "jewel";
@@ -156,6 +157,7 @@ export interface DbGemDetail {
   iconUrl?: string | null;
   fromItem?: boolean;
   fromTree?: boolean;
+  clientOnly?: boolean;
   defaultLevel: number;
   availableLevels: number[];
   tooltip: GemTooltipData;

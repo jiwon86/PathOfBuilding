@@ -1,13 +1,13 @@
 // Content.ggpk 또는 Steam Bundles2에서 PoE 2 젬 데이터를 읽는다.
 // PoB 비교용 수치와 함께 원본 테이블 관계 및 단위를 남긴다.
 import * as fs from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { buildGemTableLayout } from './ggpk/gem_schema.mjs';
 import {
-  DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, parseCsdBlocks,
+  DiskBundleLoader, GgpkBundleLoader, decodeCsd, loadDatRuntime, parseCsdBlocks,
   readDatTable, SchemaMismatchError,
 } from './ggpk/lib.mjs';
 
@@ -17,6 +17,7 @@ const OPTIONS = {
   'runtime-dir': { type: 'string' },
   out: { type: 'string' },
   'history-diff': { type: 'string' },
+  'player-catalogue': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 };
 
@@ -53,16 +54,16 @@ const TABLES = {
   ItemExperiencePerLevel: ['ItemExperienceType', 'ItemCurrentLevel', 'Level'],
 };
 
-async function readTables(loader, schema, schemaModule, datModule) {
+async function readTables(loader, schema, schemaModule, datModule, columns = TABLES, language = '', fingerprint = false) {
   if (schema.version !== schemaModule.SCHEMA_VERSION) {
     throw new Error('Unsupported dat-schema version ' + schema.version);
   }
   const tables = {};
   const metadata = {};
-  for (const [name, wanted] of Object.entries(TABLES)) {
+  for (const [name, wanted] of Object.entries(columns)) {
     const definitions = schema.tables.filter(table => table.name === name && (table.validFor & schemaModule.ValidFor.PoE2));
     if (definitions.length !== 1) throw new Error('Expected one PoE 2 schema for ' + name);
-    const table = await readDatTable(loader, datModule, 'poe2', name);
+    const table = await readDatTable(loader, datModule, 'poe2', name, language);
     if (!table) throw new Error('Required client table is absent: ' + name);
     const { file: filePath, dat } = table;
     if (!dat.rowCount) throw new Error('Required client table is empty: ' + name);
@@ -86,8 +87,70 @@ async function readTables(loader, schema, schemaModule, datModule) {
     metadata[name] = { path: filePath, rows: rows.length, rowLength: dat.rowLength, schemaLength,
       trailingBytes: dat.rowLength - schemaLength,
       ...(addedAttackTime ? { addedAttackTimeOffset: addedAttackTime.offset } : {}) };
+    if (fingerprint) metadata[name].sha256 = createHash('sha256').update(await loader.tryGetFileContents(filePath)).digest('hex');
   }
   return { tables, metadata };
+}
+
+// Additional release evidence for the searchable DB. The balance-history extractor
+// keeps its original model so existing fingerprints and cached comparisons stay valid.
+const PLAYER_TABLES = {
+  ...TABLES,
+  ActiveSkills: [...TABLES.ActiveSkills, 'Description'],
+  BaseItemTypes: [...TABLES.BaseItemTypes, 'DropLevel'],
+  GemEffects: [...TABLES.GemEffects, 'SupportText'],
+  GemTags: ['Id', 'Name'],
+  GrantedEffectLabels: ['Id', 'Text'],
+  SkillCraftingData: ['Id', 'Character'],
+  Characters: ['Name'],
+  PassiveSkills: ['Id', 'Name', 'GrantedSkill', 'PassiveSkillGraphId', 'Ascendancy'],
+  Ascendancy: ['Id', 'Name', 'Disabled'],
+  UncutGemTiers: ['ItemClass', 'Tier', 'BaseItemTypes'],
+};
+
+async function playerCatalogue(loader, schema, schemaModule, dat, tables, gems, descriptionPaths) {
+  const ko = await readTables(loader, schema, schemaModule, dat, { BaseItemTypes: ['Id', 'Name'] }, 'Korean', true);
+  const namesKo = new Map(ko.tables.BaseItemTypes.map(row => [row.Id, row.Name]));
+  const grants = [];
+  for (const row of tables.PassiveSkills) {
+    if (row.GrantedSkill === null) continue;
+    const ascendancy = row.Ascendancy === null ? null : tables.Ascendancy[row.Ascendancy];
+    if (ascendancy?.Disabled) continue;
+    grants.push({ skillGemRow: row.GrantedSkill, graphId: row.PassiveSkillGraphId,
+      nodeId: row.Id, nodeName: row.Name, ascendancy: ascendancy?.Name || null });
+  }
+  const entries = tables.SkillGems.map(row => {
+    const item = tables.BaseItemTypes[row.BaseItemType];
+    const variants = row.GemEffects.map(id => {
+      const variant = tables.GemEffects[id];
+      const effect = tables.GrantedEffects[variant.GrantedEffect];
+      const active = effect.ActiveSkill === null ? null : tables.ActiveSkills[effect.ActiveSkill];
+      return {
+        effectId: effect.Id, description: cleanName(effect.IsSupport ? variant.SupportText : active?.Description),
+        labels: variant.GemTags.map(ref => cleanName(tables.GemTags[ref].Name)).filter(Boolean),
+        additional: variant.AdditionalGrantedEffects.map(ref => {
+          const other = tables.GrantedEffects[ref];
+          const skill = other.ActiveSkill === null ? null : tables.ActiveSkills[other.ActiveSkill];
+          return { effectId: other.Id, description: cleanName(skill?.Description) };
+        }),
+      };
+    });
+    return {
+      nameKo: cleanName(namesKo.get(item?.Id)), dropLevel: item?.DropLevel,
+      craftingClasses: row.CraftingTypes.map(ref => {
+        const category = tables.SkillCraftingData[ref];
+        return category.Character === null ? null : tables.Characters[category.Character].Name;
+      }),
+      variants,
+    };
+  });
+  return {
+    capturedAt: Math.floor(Date.now() / 1000), entries, grants, localization: ko.metadata,
+    descriptions: await playerDescriptions(loader, gems, descriptionPaths),
+    uncutTiers: tables.UncutGemTiers.map(row => ({ itemClass: tables.ItemClasses[row.ItemClass].Id,
+      tier: row.Tier, item: tables.BaseItemTypes[row.BaseItemTypes].Id })),
+    statSetLabels: Object.fromEntries(tables.GrantedEffectLabels.map(row => [row.Id, cleanName(row.Text)])),
+  };
 }
 
 function groupRows(rows, key) {
@@ -377,6 +440,57 @@ const SHARED_DESCRIPTIONS = [
   'gem_stat_descriptions.csd', 'skill_stat_descriptions.csd',
   'active_skill_gem_stat_descriptions.csd', 'stat_descriptions.csd',
 ].map(file => DESCRIPTION_ROOT + file);
+
+async function playerDescriptions(loader, gems, paths) {
+  const ids = new Set();
+  const sources = new Set([...paths, ...SHARED_DESCRIPTIONS, DESCRIPTION_ROOT + 'meta_gem_stat_descriptions.csd']);
+  for (const gem of gems) {
+    for (const effect of gem.effects) {
+      for (const [index, set] of effect.statSets.entries()) {
+        if (effect.statDescriptionPath?.includes('statset_0')) {
+          sources.add(effect.statDescriptionPath.replace('statset_0', 'statset_' + index));
+        }
+        for (const row of set.constantStats) ids.add(row.statId);
+        for (const id of set.implicitStats) ids.add(id);
+      }
+      for (const level of effect.levels) {
+        for (const set of level.statSets) {
+          for (const row of [...set.resolvedStats, ...set.additionalStats]) ids.add(row.statId);
+          for (const id of set.flags) ids.add(id);
+        }
+      }
+      for (const quality of effect.qualityStats) {
+        for (const row of [...quality.stats, ...quality.altStats]) ids.add(row.statId);
+      }
+    }
+  }
+  const files = {};
+  for (const file of sources) {
+    const bytes = await loader.tryGetFileContents(file);
+    if (!bytes?.length) continue;
+    const blocks = [];
+    // Apply includes and local suppression in the same order as the client file.
+    for (const part of decodeCsd(bytes).split(/^[ \t]*(include "[^"\r\n]+"|no_description [^\s]+)[ \t]*\r?$/gm)) {
+      if (part.startsWith('include "')) {
+        const include = part.slice(9, -1);
+        sources.add(include);
+        blocks.push({ include });
+      } else if (part.startsWith('no_description ')) {
+        const id = part.slice(15);
+        if (ids.has(id)) blocks.push({ statIds: [id], variants: [] });
+      } else if (part.includes('description')) {
+        for (const { statIds, statCount, english } of parseCsdBlocks(part)) {
+          if (statIds.length === statCount && statIds.some(id => ids.has(id))) {
+            blocks.push({ statIds, variants: english });
+          }
+        }
+      }
+    }
+    files[file] = { sha256: createHash('sha256').update(bytes).digest('hex'), blocks };
+  }
+  return { files };
+}
+
 function readKoreanVariants(raw, statIds, qualityIds) {
   const descriptions = new Map();
   for (const block of parseCsdBlocks(raw)) {
@@ -467,7 +581,7 @@ async function historyDescriptions(loader, descriptions, gems, requests) {
 async function run() {
   const { values } = parseArgs({ options: OPTIONS });
   if (values.help) {
-    process.stdout.write('Usage: node ggpk_gems_extract.mjs --archive <Content.ggpk|Bundles2|Bundles2/_.index.bin> --schema <schema.min.json> --runtime-dir <dir> --out <json> [--history-diff <json.gz>]\n');
+    process.stdout.write('Usage: node ggpk_gems_extract.mjs --archive <Content.ggpk|Bundles2|Bundles2/_.index.bin> --schema <schema.min.json> --runtime-dir <dir> --out <json> [--history-diff <json.gz>] [--player-catalogue]\n');
     return;
   }
   for (const option of ['archive', 'schema', 'runtime-dir', 'out']) {
@@ -499,7 +613,8 @@ async function run() {
   let snapshot;
   try {
     const loader = await bundles.FileLoader.create(source);
-    const { tables, metadata } = await readTables(loader, schema, schemaModule, dat);
+    const player = Boolean(values['player-catalogue']);
+    const { tables, metadata } = await readTables(loader, schema, schemaModule, dat, player ? PLAYER_TABLES : TABLES, '', player);
     const data = makeModel(tables);
     const descriptions = ['Data/StatDescriptions/skill_stat_descriptions.csd',
       'Data/StatDescriptions/gem_stat_descriptions.csd',
@@ -536,6 +651,7 @@ async function run() {
         damageEffectiveness: 'Raw stat-set coefficients retained without equating them to PoB damage effectiveness',
       },
       tables: metadata, statDescriptions, ...data,
+      ...(player ? { playerCatalogue: await playerCatalogue(loader, schema, schemaModule, dat, tables, data.gems, descriptionPaths) } : {}),
       ...(localizedHistoryStats ? { localizedHistoryStats } : {}),
     };
   } finally {

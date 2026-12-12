@@ -217,6 +217,15 @@ def test_inspect_client_overlays_detects_active_stale_and_retired(
     (poe2_hist / "client_affixes_1_0.json.gz").write_bytes(
         gzip.compress(json.dumps(affixes).encode("utf-8"))
     )
+    new_gems = {
+        "schemaVersion": 1,
+        "game": "poe2",
+        "overlayPolicy": payload["overlayPolicy"],
+        "gems": [{"id": "assassins-mark", "name": "Assassin's Mark"}],
+    }
+    (poe2_hist / "client_new_gems_1_0.json.gz").write_bytes(
+        gzip.compress(json.dumps(new_gems).encode("utf-8"))
+    )
 
     active = su.inspect_client_overlays(
         tmp_path, poe2_version="0.24.0", poe2_revision="a" * 40
@@ -224,6 +233,7 @@ def test_inspect_client_overlays_detects_active_stale_and_retired(
     assert {o["kind"]: (o["status"], o["entryCount"]) for o in active} == {
         "affixes": ("active", 1),
         "gems": ("active", 0),
+        "new_gems": ("active", 1),
     }
 
     stale = su.inspect_client_overlays(
@@ -240,6 +250,7 @@ def test_inspect_client_overlays_detects_active_stale_and_retired(
             "clientOverlays"
         ]
         assert counts["modsWeighted"] == counts["modsChangedFromPob"] == expected
+        assert counts["activeNewGems"] == expected
         assert counts["activeChangedGems"] == 0
     affixes["counts"]["modsWeighted"] = "unknown"
     (poe2_hist / "client_affixes_1_0.json.gz").write_bytes(
@@ -249,6 +260,7 @@ def test_inspect_client_overlays_detects_active_stale_and_retired(
     assert {o["kind"]: o["status"] for o in damaged} == {
         "affixes": "invalid",
         "gems": "active",
+        "new_gems": "active",
     }
     assert (
         su.inspect_gap_dashboard(tmp_path, client_overlays=damaged)["clientOverlays"][
