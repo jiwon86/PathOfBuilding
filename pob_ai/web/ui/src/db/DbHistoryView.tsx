@@ -663,7 +663,9 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                   >
                     {t("전체", "All")} <b>{clientGemDiff.entries.length}</b>
                   </button>
-                  {(["buff", "nerf", "adjusted"] as const).map((o) => (
+                  {(["buff", "nerf", "adjusted", "added", "removed"] as const)
+                    .filter((o) => (clientGemDiff.counts[o] ?? 0) > 0 || clientDir === o)
+                    .map((o) => (
                     <button
                       key={o}
                       aria-pressed={clientDir === o}

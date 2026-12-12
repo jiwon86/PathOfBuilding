@@ -310,7 +310,7 @@ export const ItemsTab: React.FC<Props> = ({
   const [runeQuery, setRuneQuery] = useState("");
   // 로드 실패한 이미지 URL 기록 (깨진 엑스박스 대신 브론즈 실루엣 폴백)
   const [brokenIcons, setBrokenIcons] = useState<Set<string>>(() => new Set());
-  // PoE2 무술가(Martial Artist) '룬 경락(Runic Meridians)' 캐릭터 문신 룬 5칸 편집 상태
+  // PoE2 마셜 아티스트(Martial Artist) '룬 기혈(Runic Meridians)' 캐릭터 문신 룬 5칸 편집 상태
   const activeCharRunes =
     state.game === "poe2" && state.characterRunes?.active ? state.characterRunes : null;
   const [selectedCharRuneSlot, setSelectedCharRuneSlot] = useState<string | null>(null);
@@ -321,7 +321,7 @@ export const ItemsTab: React.FC<Props> = ({
   } | null>(null);
   const [charRuneLoading, setCharRuneLoading] = useState(false);
 
-  // 룬 경락이 해제되거나 세션이 바뀌면 열린 문신 룬 선택기를 정리한다.
+  // 룬 기혈이 해제되거나 세션이 바뀌면 열린 문신 룬 선택기를 정리한다.
   useEffect(() => {
     if (!activeCharRunes) {
       setSelectedCharRuneSlot(null);
@@ -1478,12 +1478,12 @@ export const ItemsTab: React.FC<Props> = ({
           </div>
         )}
 
-        {/* PoE2 1.0 무술가 '룬 경락(Runic Meridians)' 캐릭터 문신 룬 5칸 (할당 시에만 노출) */}
+        {/* PoE2 1.0 마셜 아티스트 '룬 기혈(Runic Meridians)' 캐릭터 문신 룬 5칸 (할당 시에만 노출) */}
         {activeCharRunes && (
-          <div className="paperdoll-tray char-rune-tray" aria-label={t("룬 경락 문신 소켓", "Runic Meridians Tattoos")}>
+          <div className="paperdoll-tray char-rune-tray" aria-label={t("룬 기혈 문신 소켓", "Runic Meridians Tattoos")}>
             <div className="paperdoll-tray-title">
               {t(
-                `룬 경락 문신 소켓 (${activeCharRunes.slots.length})`,
+                `룬 기혈 문신 소켓 (${activeCharRunes.slots.length})`,
                 `Runic Meridians Tattoos (${activeCharRunes.slots.length})`,
               )}
             </div>
