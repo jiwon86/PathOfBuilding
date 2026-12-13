@@ -19,11 +19,13 @@ import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import { affixesPath, readAffixes, useDbResource } from "./data";
 import { ResourceError } from "./DbNotice";
+import { DbTabHeader } from "./DbTabLayout";
 import { dbPath } from "./route";
 import type { DbAffixFamily, DbAffixItemType, DbAffixPool, DbAffixTier } from "./types";
 
 interface Props {
   game: GameId;
+  version?: string | null;
   params: URLSearchParams;
   navigate: (url: string, replace?: boolean) => void;
 }
@@ -421,7 +423,7 @@ function formatPct(pct: number): string {
   return `${pct.toFixed(3)}%`;
 }
 
-export function DbAffixesView({ game, params, navigate }: Props) {
+export function DbAffixesView({ game, version, params, navigate }: Props) {
   const { t, isKo } = useI18n();
   const { packs, translateStatLine } = useGameI18n();
   const resource = useDbResource(affixesPath(game), (signal) => readAffixes(game, signal));
@@ -946,27 +948,19 @@ export function DbAffixesView({ game, params, navigate }: Props) {
     selectedPool || selectedSide || selectedTag || onlyChanged || maxIlvl > 0 || q,
   );
 
-  if (resource.error != null) {
+  const header = <DbTabHeader game={game} category="affixes" version={version} />;
+  if (resource.error != null || resource.loading || !data) {
     return (
       <section className="db-affixes-view" aria-label={t("어픽스 DB", "Affixes DB")}>
+        {header}
         <div className="db-affixes-scroll">
-          <div className="db-affixes-container">
+          {resource.error != null ? (
             <ResourceError cause={resource.error} retry={resource.retry} />
-          </div>
-        </div>
-      </section>
-    );
-  }
-
-  if (resource.loading || !data) {
-    return (
-      <section className="db-affixes-view" aria-label={t("어픽스 DB", "Affixes DB")}>
-        <div className="db-affixes-scroll">
-          <div className="db-affixes-container">
-            <div className="db-notice">
+          ) : (
+            <div className="db-notice" role="status">
               {t("어픽스 크래프팅 데이터를 불러오는 중...", "Loading affix crafting data...")}
             </div>
-          </div>
+          )}
         </div>
       </section>
     );
@@ -1310,6 +1304,7 @@ export function DbAffixesView({ game, params, navigate }: Props) {
       className="db-affixes-view"
       aria-label={t("어픽스 크래프팅 DB", "Affixes Crafting DB")}
     >
+      {header}
       {/* 1차 서브 메뉴 바: 어픽스 탭 바로 아래에 방어구·장신구·보조장비·한손 무기·양손 무기·주얼·소모품 분리 */}
       <nav
         className="db-affix-subnav"

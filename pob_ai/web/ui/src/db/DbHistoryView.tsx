@@ -9,7 +9,6 @@ import {
   ChevronsUpDown,
   Gem,
   GitCompareArrows,
-  History,
   Layers,
   Network,
   Search,
@@ -22,14 +21,28 @@ import type { GameId, TreeAssetManifest, TreeLayoutNode } from "../types";
 import type { DbBuildBridge } from "./buildBridge";
 import { diffPath, historyPath, readHistory, readPatchDiff, useDbResource, useDbTree } from "./data";
 import { ChangeBadge, changeName, DiffFields, formatFieldLabel } from "./DbChanges";
-import { sectionTitles } from "./DbCatalogue";
+import { DbTabHeader, sectionTitles } from "./DbTabLayout";
 import { DbPatchHoverTooltip, usePatchHover } from "./DbHoverTooltip";
 import { ResourceError } from "./DbNotice";
 import { reportDbView } from "./metrics";
+import {
+  extractGameVersion,
+  formatCleanSnapshotLabel,
+  formatCleanTransitionText,
+  selectDistinctGameSnapshots,
+} from "./patchVersionLabels";
 import { splitInlineNumericDiff } from "./patchTooltipDiff";
 import { dbPath } from "./route";
 import { facetLabel } from "./rows";
-import type { ChangeDirection, DbCategory, DbDiffChange, DbDiffEntry, DbIndex, DbSnapshotMeta } from "./types";
+import type {
+  ChangeDirection,
+  DbCategory,
+  DbDiffChange,
+  DbDiffEntry,
+  DbIndex,
+  DbSnapshotChangeSummary,
+  DbSnapshotMeta,
+} from "./types";
 
 const order: ChangeDirection[] = ["buff", "nerf", "adjusted", "added", "removed"];
 const categories: DbCategory[] = ["gems", "items", "passives", "socketables"];
@@ -40,20 +53,85 @@ function stamp(value: number, ko: boolean) {
   return new Intl.DateTimeFormat(ko ? "ko-KR" : "en", { year: "numeric", month: "short", day: "numeric" }).format(d);
 }
 
-function SnapshotCard({ s }: { s: DbSnapshotMeta }) {
+function SnapshotCard({
+  s,
+  game,
+  deduped,
+  summary,
+  active,
+  onSelectCompare,
+}: {
+  s: DbSnapshotMeta;
+  game: GameId;
+  deduped: boolean;
+  summary?: DbSnapshotChangeSummary | null;
+  active?: boolean;
+  onSelectCompare?: (fromId: string, toId: string) => void;
+}) {
   const { t, isKo } = useI18n();
+  const title = formatCleanSnapshotLabel(s, game, isKo, deduped);
+  const clickable = Boolean(summary && onSelectCompare);
+  const counts = summary ? summary.byCategory : s.counts;
+  const dirOrder: ChangeDirection[] = ["buff", "nerf", "adjusted", "added", "removed"];
+  const activeDirs = summary
+    ? dirOrder.filter((dir) => (summary.byDirection[dir] ?? 0) > 0)
+    : [];
+
   return (
-    <article className="db-snapshot">
-      <div>
-        <span>{stamp(s.capturedAt, isKo)}</span>
-        <strong>{s.label}</strong>
+    <article
+      className={`db-snapshot${clickable ? " is-clickable" : ""}${active ? " is-active" : ""}`}
+      onClick={clickable ? () => onSelectCompare!(summary!.fromSnapshotId, s.snapshotId) : undefined}
+      onKeyDown={
+        clickable
+          ? (ev) => {
+              if (ev.key === "Enter" || ev.key === " ") {
+                ev.preventDefault();
+                onSelectCompare!(summary!.fromSnapshotId, s.snapshotId);
+              }
+            }
+          : undefined
+      }
+      role={clickable ? "button" : undefined}
+      tabIndex={clickable ? 0 : undefined}
+      aria-pressed={clickable ? active : undefined}
+    >
+      <div className="db-snapshot-head">
+        <div>
+          <span>{stamp(s.capturedAt, isKo)}</span>
+          <strong>{title}</strong>
+        </div>
+        {summary ? (
+          <span className="db-snapshot-delta-pill">
+            {isKo
+              ? `${summary.total.toLocaleString()}건 변경`
+              : `${summary.total.toLocaleString()} changed`}
+          </span>
+        ) : (
+          <span className="db-snapshot-base-pill">{t("기준 버전", "Baseline")}</span>
+        )}
       </div>
-      <p>PoB {s.pobVersion} · {t("트리", "Tree")} {s.treeVersion}</p>
+      <p className="db-snapshot-sub">
+        {summary
+          ? t(
+              `이전 ${summary.fromGameVersion} 대비 변경 건수`,
+              `Changed entries vs ${summary.fromGameVersion}`,
+            )
+          : t("최초 기준 스냅샷 (전체 등록 수량)", "Initial baseline (total indexed entries)")}
+      </p>
+      {activeDirs.length > 0 && (
+        <div className="db-snapshot-dirs" aria-label={t("변경 유형 요약", "Change breakdown")}>
+          {activeDirs.map((dir) => (
+            <span key={dir} className={`db-snapshot-dir dir-${dir}`}>
+              {changeName(dir, isKo)} <b>{summary!.byDirection[dir].toLocaleString()}</b>
+            </span>
+          ))}
+        </div>
+      )}
       <dl>
         {(["items", "gems", "passives", "socketables"] as const).map((c, i) => (
           <div key={c}>
             <dt>{(isKo ? ["장비", "젬", "패시브", "룬·주얼"] : ["Items", "Gems", "Passives", "Socketables"])[i]}</dt>
-            <dd>{s.counts[c].toLocaleString()}</dd>
+            <dd>{(counts[c] ?? 0).toLocaleString()}</dd>
           </div>
         ))}
       </dl>
@@ -275,20 +353,43 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
   const { t, isKo } = useI18n();
   const { packs, translateNode } = useGameI18n();
   const archive = useDbResource(historyPath(game), (signal) => readHistory(game, signal));
-  const snapshots = useMemo(
+  const rawSnapshots = useMemo(
     () => [...(archive.data?.snapshots ?? [])].sort((a, b) => b.capturedAt - a.capturedAt),
     [archive.data],
   );
+  // 동일 게임 버전의 내부 PoB 스냅샷 중복을 합쳐 최신 대표 버전만 노출한다.
+  const distinctSnaps = useMemo(
+    () => selectDistinctGameSnapshots(archive.data?.snapshots ?? []),
+    [archive.data],
+  );
+  const chronologicalSnaps = distinctSnaps.list;
+  const snapshots = useMemo(
+    () => [...chronologicalSnaps].reverse(),
+    [chronologicalSnaps],
+  );
+  const summaries = archive.data?.snapshotChangeSummaries ?? null;
   const precomputed = archive.data?.latestDiff;
-  const from = params.get("from") ?? precomputed?.fromSnapshotId ?? snapshots[1]?.snapshotId;
-  const to = params.get("to") ?? precomputed?.toSnapshotId ?? snapshots[0]?.snapshotId;
-  const a = snapshots.find((s) => s.snapshotId === from);
-  const b = snapshots.find((s) => s.snapshotId === to);
+  const defaultComparison = archive.data?.defaultComparison;
+  const defaultFrom =
+    defaultComparison?.fromSnapshotId ??
+    (chronologicalSnaps.length >= 2 ? chronologicalSnaps[chronologicalSnaps.length - 2]?.snapshotId : undefined) ??
+    precomputed?.fromSnapshotId ??
+    rawSnapshots[1]?.snapshotId;
+  const defaultTo =
+    defaultComparison?.toSnapshotId ??
+    (chronologicalSnaps.length >= 2 ? chronologicalSnaps[chronologicalSnaps.length - 1]?.snapshotId : undefined) ??
+    precomputed?.toSnapshotId ??
+    rawSnapshots[0]?.snapshotId;
+  const from = params.get("from") ?? defaultFrom;
+  const to = params.get("to") ?? defaultTo;
+  const a = rawSnapshots.find((s) => s.snapshotId === from);
+  const b = rawSnapshots.find((s) => s.snapshotId === to);
   const comparable = !!(a && b && a.snapshotId !== b.snapshotId && a.capturedAt <= b.capturedAt);
   const ready = comparable && from === precomputed?.fromSnapshotId && to === precomputed?.toSnapshotId ? precomputed : null;
   const requestPath = comparable && !ready ? diffPath(game, from!, to!) : null;
   const diffReq = useDbResource(requestPath, (signal) => readPatchDiff(game, from!, to!, signal));
   const diff = ready ?? diffReq.data;
+  const latestSummary = snapshots[0] ? summaries?.[snapshots[0].snapshotId] ?? null : null;
 
   // 사용자가 직접 과거 버전 쌍을 선택해 비교 결과를 불러온 경우 1회 기록한다.
   useEffect(() => {
@@ -394,6 +495,44 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
     else p.delete(key);
     if (key !== "page") p.delete("page");
     navigate(dbPath(game, "history", undefined, p), true);
+  };
+
+  // 이전/이후 버전 쌍을 한 번에 갱신해 시간 역전·동일 버전 선택 상태를 방지한다.
+  const updatePair = (nextFrom: string, nextTo: string) => {
+    const p = new URLSearchParams(params);
+    if (nextFrom) p.set("from", nextFrom);
+    else p.delete("from");
+    if (nextTo) p.set("to", nextTo);
+    else p.delete("to");
+    p.delete("page");
+    navigate(dbPath(game, "history", undefined, p), true);
+  };
+
+  const handleVersionChange = (key: "from" | "to", nextVal: string) => {
+    const list = chronologicalSnaps;
+    if (key === "from") {
+      const fromIdx = list.findIndex((s) => s.snapshotId === nextVal);
+      const toIdx = list.findIndex((s) => s.snapshotId === to);
+      let nextTo = to ?? "";
+      if (fromIdx >= 0 && (toIdx <= fromIdx || !nextTo)) {
+        const candidate = list[Math.min(list.length - 1, fromIdx + 1)];
+        if (candidate && candidate.snapshotId !== nextVal) {
+          nextTo = candidate.snapshotId;
+        }
+      }
+      updatePair(nextVal, nextTo);
+      return;
+    }
+    const toIdx = list.findIndex((s) => s.snapshotId === nextVal);
+    const fromIdx = list.findIndex((s) => s.snapshotId === from);
+    let nextFrom = from ?? "";
+    if (toIdx >= 0 && (fromIdx < 0 || fromIdx >= toIdx || !nextFrom)) {
+      const candidate = list[Math.max(0, toIdx - 1)];
+      if (candidate && candidate.snapshotId !== nextVal) {
+        nextFrom = candidate.snapshotId;
+      }
+    }
+    updatePair(nextFrom, nextVal);
   };
 
   const link = (e: React.MouseEvent<HTMLAnchorElement>, url: string) => {
@@ -557,22 +696,21 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
     );
   };
 
+  const latestVer = snapshots[0] ? extractGameVersion(snapshots[0]) : "";
+
   return (
     <section className="db-history-page" aria-label={t("패치 이력", "Patch history")}>
-      <header className="db-page-title">
-        <div>
-          <small>POB DATABASE</small>
-          <h1>{t("패치 이력", "Patch history")}</h1>
-          <p>
-            {t(
-              "아이콘 카드에 마우스를 올리면 툴팁 안에서 제거(빗금)·상향·하향 내역을 바로 확인할 수 있습니다.",
-              "Hover any card to inspect removed (strikethrough), buffed, and nerfed stats directly inside the PoE tooltip.",
-            )}
-          </p>
-        </div>
-        <History aria-hidden="true" size={31} />
-      </header>
+      <DbTabHeader
+        game={game}
+        category="history"
+        version={latestVer || index?.treeVersion}
+        hint={compact ? undefined : t(
+          "아이콘 카드에 마우스를 올리면 툴팁 안에서 제거(빗금)·상향·하향 내역을 바로 확인할 수 있습니다.",
+          "Hover any card to inspect removed (strikethrough), buffed, and nerfed stats directly inside the PoE tooltip.",
+        )}
+      />
 
+      <div className="db-history-scroll">
       {archive.error != null ? (
         <ResourceError cause={archive.error} retry={archive.retry} />
       ) : !archive.data ? (
@@ -601,23 +739,35 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                       <small>{snapshots.length}</small>
                     </span>
                     <strong className="db-snapshots-latest">
-                      {t("최신", "Latest")}: {snapshots[0].label}
+                      {t("최신", "Latest")}: {formatCleanSnapshotLabel(snapshots[0], game, isKo, distinctSnaps.dedupedByGameVersion)}
                     </strong>
                     <span className="db-snapshots-date">{stamp(snapshots[0].capturedAt, isKo)}</span>
                     <span className="db-snapshots-pills" aria-hidden="true">
                       {snapshots.map((s) => (
                         <span key={s.snapshotId} className="db-snapshots-pill">
-                          {s.treeVersion.replaceAll("_", ".")}
+                          {extractGameVersion(s) || s.treeVersion.replaceAll("_", ".")}
                         </span>
                       ))}
                     </span>
                   </div>
                   <div className="db-snapshots-summary-right">
                     <span className="db-snapshots-counts">
-                      {t("장비", "Items")} {snapshots[0].counts.items.toLocaleString()} · {t("젬", "Gems")}{" "}
-                      {snapshots[0].counts.gems.toLocaleString()} · {t("패시브", "Passives")}{" "}
-                      {snapshots[0].counts.passives.toLocaleString()} · {t("룬·주얼", "Socketables")}{" "}
-                      {snapshots[0].counts.socketables.toLocaleString()}
+                      {latestSummary ? (
+                        <>
+                          {t("변경", "Changed")} {latestSummary.total.toLocaleString()}
+                          {isKo ? "건" : ""} · {t("장비", "Items")} {latestSummary.byCategory.items.toLocaleString()} ·{" "}
+                          {t("젬", "Gems")} {latestSummary.byCategory.gems.toLocaleString()} · {t("패시브", "Passives")}{" "}
+                          {latestSummary.byCategory.passives.toLocaleString()} · {t("룬·주얼", "Socketables")}{" "}
+                          {latestSummary.byCategory.socketables.toLocaleString()}
+                        </>
+                      ) : (
+                        <>
+                          {t("장비", "Items")} {snapshots[0].counts.items.toLocaleString()} · {t("젬", "Gems")}{" "}
+                          {snapshots[0].counts.gems.toLocaleString()} · {t("패시브", "Passives")}{" "}
+                          {snapshots[0].counts.passives.toLocaleString()} · {t("룬·주얼", "Socketables")}{" "}
+                          {snapshots[0].counts.socketables.toLocaleString()}
+                        </>
+                      )}
                     </span>
                     <span className="db-snapshots-toggle-label">
                       {snapshotsOpen ? t("접기", "Collapse") : t("자세히", "Expand")}
@@ -627,9 +777,23 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                 </button>
                 {snapshotsOpen && (
                   <div className="db-timeline">
-                    {snapshots.map((s) => (
-                      <SnapshotCard key={s.snapshotId} s={s} />
-                    ))}
+                    {snapshots.map((s) => {
+                      const summary = summaries?.[s.snapshotId] ?? null;
+                      const isActive = Boolean(
+                        summary && from === summary.fromSnapshotId && to === s.snapshotId,
+                      );
+                      return (
+                        <SnapshotCard
+                          key={s.snapshotId}
+                          s={s}
+                          game={game}
+                          deduped={distinctSnaps.dedupedByGameVersion}
+                          summary={summary}
+                          active={isActive}
+                          onSelectCompare={updatePair}
+                        />
+                      );
+                    })}
                   </div>
                 )}
                 {snapshots.length === 1 && (
@@ -647,12 +811,13 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
           {clientGemDiff && clientGemDiff.entries.length > 0 && (
             <section className="db-history-block">
               <h2>
-                {clientGemDiff.fromLabel} → {clientGemDiff.toLabel} <small>{clientGemDiff.entries.length}</small>
+                {formatCleanTransitionText(clientGemDiff.fromLabel, clientGemDiff.toLabel, isKo)}{" "}
+                <small>{clientGemDiff.entries.length}</small>
               </h2>
               <p>
                 {t(
-                  "로컬 PoE 2 1.0.0 클라이언트 GGPK에서 직접 추출해 0.5 기준(PoB 0.24.0)과 1:1 대조한 스킬·보조 젬 실측 수치 변경입니다.",
-                  "Observed skill & support gem numeric changes measured directly from local PoE 2 1.0.0 client GGPK against 0.5-era PoB 0.24.0.",
+                  "로컬 PoE 2 1.0.0 클라이언트 GGPK에서 직접 추출해 이전 0.5 버전과 1:1 대조한 스킬·보조 젬 실측 수치 변경입니다.",
+                  "Observed skill & support gem numeric changes measured directly from local PoE 2 1.0.0 client GGPK against 0.5.",
                 )}
               </p>
               <div className="db-history-filters">
@@ -661,17 +826,18 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                     aria-pressed={!clientDir}
                     onClick={() => { setClientDir(""); setClientPage(1); }}
                   >
-                    {t("전체", "All")} <b>{clientGemDiff.entries.length}</b>
+                    {t("전체", "All")} <b>{clientGemDiff.entries.length.toLocaleString()}</b>
                   </button>
                   {(["buff", "nerf", "adjusted", "added", "removed"] as const)
                     .filter((o) => (clientGemDiff.counts[o] ?? 0) > 0 || clientDir === o)
                     .map((o) => (
                     <button
                       key={o}
+                      className={`db-dir-chip dir-${o}`}
                       aria-pressed={clientDir === o}
                       onClick={() => { setClientDir(clientDir === o ? "" : o); setClientPage(1); }}
                     >
-                      {changeName(o, isKo)} <b>{clientGemDiff.counts[o]}</b>
+                      {changeName(o, isKo)} <b>{(clientGemDiff.counts[o] ?? 0).toLocaleString()}</b>
                     </button>
                   ))}
                 </div>
@@ -705,7 +871,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                     renderPatchCard(
                       e,
                       "client/" + e.id,
-                      `${clientGemDiff.fromLabel} → ${clientGemDiff.toLabel}`,
+                      formatCleanTransitionText(clientGemDiff.fromLabel, clientGemDiff.toLabel, isKo),
                       t("클라이언트 1.0 실측", "1.0 client GGPK"),
                       expandAllClient,
                     ),
@@ -749,21 +915,42 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                 {([
                   ["from", t("이전 버전", "From version"), from],
                   ["to", t("이후 버전", "To version"), to],
-                ] as const).map(([key, label, val]) => (
-                  <label key={key}>
-                    {label}
-                    <select value={val ?? ""} onChange={(e) => update(key, e.target.value)}>
-                      {!snapshots.some((s) => s.snapshotId === val) && (
-                        <option value={val ?? ""}>{t("버전 선택", "Select version")}</option>
-                      )}
-                      {snapshots.map((s) => (
-                        <option key={s.snapshotId} value={s.snapshotId}>
-                          {s.label} · {stamp(s.capturedAt, isKo)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ))}
+                ] as const).map(([key, label, val]) => {
+                  const selectedRaw = rawSnapshots.find((s) => s.snapshotId === val);
+                  const inDistinct = snapshots.some((s) => s.snapshotId === val);
+                  const oldestId = chronologicalSnaps[0]?.snapshotId;
+                  const newestId = chronologicalSnaps[chronologicalSnaps.length - 1]?.snapshotId;
+                  return (
+                    <label key={key}>
+                      {label}
+                      <select
+                        value={val ?? ""}
+                        onChange={(e) => handleVersionChange(key, e.target.value)}
+                      >
+                        {!inDistinct && (
+                          <option value={val ?? ""}>
+                            {selectedRaw
+                              ? `${formatCleanSnapshotLabel(selectedRaw, game, isKo, false)} · ${stamp(selectedRaw.capturedAt, isKo)}`
+                              : t("버전 선택", "Select version")}
+                          </option>
+                        )}
+                        {snapshots.map((s) => (
+                          <option
+                            key={s.snapshotId}
+                            value={s.snapshotId}
+                            disabled={
+                              (key === "from" && s.snapshotId === newestId) ||
+                              (key === "to" && s.snapshotId === oldestId)
+                            }
+                          >
+                            {formatCleanSnapshotLabel(s, game, isKo, distinctSnaps.dedupedByGameVersion)} ·{" "}
+                            {stamp(s.capturedAt, isKo)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  );
+                })}
               </div>
               {!comparable ? (
                 <p role="status">
@@ -779,25 +966,26 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                     <div className="db-chips" aria-label={t("카테고리 분류", "Category filter")}>
                       <button aria-pressed={!catFilter} onClick={() => update("cat", "")}>
                         {t("전체 카테고리", "All categories")}{" "}
-                        <b>{Array.from(catCounts.values()).reduce((s, n) => s + n, 0)}</b>
+                        <b>{Array.from(catCounts.values()).reduce((s, n) => s + n, 0).toLocaleString()}</b>
                       </button>
                       {categories.map((c) => (
                         <button key={c} aria-pressed={catFilter === c} onClick={() => update("cat", catFilter === c ? "" : c)}>
-                          {sectionTitles[c][isKo ? 0 : 1]} <b>{catCounts.get(c) ?? 0}</b>
+                          {sectionTitles[c][isKo ? 0 : 1]} <b>{(catCounts.get(c) ?? 0).toLocaleString()}</b>
                         </button>
                       ))}
                     </div>
                     <div className="db-chips" aria-label={t("변경 분류", "Change filter")}>
                       <button aria-pressed={!direction} onClick={() => update("direction", "")}>
-                        {t("전체", "All")} <b>{Array.from(dirCounts.values()).reduce((s, n) => s + n, 0)}</b>
+                        {t("전체", "All")} <b>{Array.from(dirCounts.values()).reduce((s, n) => s + n, 0).toLocaleString()}</b>
                       </button>
                       {order.map((o) => (
                         <button
                           key={o}
+                          className={`db-dir-chip dir-${o}`}
                           aria-pressed={direction === o}
                           onClick={() => update("direction", direction === o ? "" : o)}
                         >
-                          {changeName(o, isKo)} <b>{dirCounts.get(o) ?? 0}</b>
+                          {changeName(o, isKo)} <b>{(dirCounts.get(o) ?? 0).toLocaleString()}</b>
                         </button>
                       ))}
                     </div>
@@ -829,7 +1017,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                       renderPatchCard(
                         e,
                         e.category + "/" + e.id,
-                        `${diff.fromLabel} → ${diff.toLabel}`,
+                        formatCleanTransitionText(diff.fromLabel, diff.toLabel, isKo, b?.capturedAt),
                         sectionTitles[e.category][isKo ? 0 : 1],
                         expandAllDiff,
                       ),
@@ -868,7 +1056,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
           {legacy.length > 0 && (
             <section className="db-history-block">
               <h2>
-                {t("장비 변경 이력 (PoB 레거시)", "Item change history (PoB legacy)")} <small>{legacy.length}</small>
+                {t("장비 변경 이력 (레거시)", "Item change history (Legacy)")} <small>{legacy.length}</small>
               </h2>
               <p>
                 {t(
@@ -898,6 +1086,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
           )}
         </>
       )}
+      </div>
 
       {hover.preview && (
         <DbPatchHoverTooltip

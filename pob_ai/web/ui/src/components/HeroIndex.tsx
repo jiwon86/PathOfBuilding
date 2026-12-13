@@ -25,10 +25,12 @@ import {
   type BuildInputKind,
 } from "../buildInput";
 import {
+  getClassAccentRgb,
   getClassEmblem,
   getClassFallbackKo,
   sortClassesClockwise,
 } from "../classEmblems";
+import { ClassMenuRail } from "./ClassMenuRail";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import {
@@ -473,7 +475,6 @@ export const HeroIndex: React.FC<Props> = ({
             (() => {
               const startGame = openStartGame;
               const classList = startGame === "poe2" ? sortedPoe2Classes : sortedPoe1Classes;
-              const isPortrait = startGame === "poe1";
               return (
                 <div id="poe-start-classes" className="poe2-start-classes">
                   <div className="poe2-start-classes-head">
@@ -489,52 +490,37 @@ export const HeroIndex: React.FC<Props> = ({
                           )}
                     </span>
                   </div>
-                  <div
-                    className="poe2-start-class-grid"
-                    style={
-                      {
-                        "--poe2-class-cols": Math.max(1, Math.ceil(classList.length / 2)),
-                      } as React.CSSProperties
+                  <ClassMenuRail
+                    layout="inline"
+                    rows={2}
+                    firstRowCount={startGame === "poe2" ? 6 : undefined}
+                    ariaLabel={
+                      startGame === "poe2"
+                        ? t("PoE 2 시작 캐릭터 선택", "Choose PoE 2 starting class")
+                        : t("PoE 1 시작 캐릭터 선택", "Choose PoE 1 starting class")
                     }
-                  >
-                    {classList.map((c) => {
+                    items={classList.map((c) => {
                       const isStarting =
                         startingBlankClass?.game === startGame &&
                         startingBlankClass?.className === c.name &&
                         (loadingMode === "blank-poe1" || loadingMode === "blank-poe2");
-                      const iconUrl = getClassEmblem(startGame, c.name);
                       const translated = translateClass(startGame, c.name).text;
                       const label =
                         isKo && translated === c.name
                           ? getClassFallbackKo(c.name)
                           : translated;
-                      return (
-                        <button
-                          key={`${startGame}:${c.name}`}
-                          type="button"
-                          className="poe2-start-go"
-                          disabled={busy}
-                          onClick={() => void startBlankBuild(startGame, c.name)}
-                        >
-                          {isStarting ? (
-                            <Loader2 size={18} className="spin" />
-                          ) : iconUrl ? (
-                            <img
-                              src={iconUrl}
-                              alt=""
-                              className={`poe2-start-class-icon ${isPortrait ? "is-portrait" : ""}`}
-                              width={28}
-                              height={28}
-                              aria-hidden="true"
-                            />
-                          ) : (
-                            <Plus size={14} />
-                          )}
-                          <span>{label}</span>
-                        </button>
-                      );
+                      return {
+                        id: `${startGame}:${c.name}`,
+                        label,
+                        iconUrl: getClassEmblem(startGame, c.name),
+                        accentRgb: getClassAccentRgb(c.name),
+                        active: isStarting,
+                        loading: isStarting,
+                        disabled: busy,
+                        onClick: () => void startBlankBuild(startGame, c.name),
+                      };
                     })}
-                  </div>
+                  />
                 </div>
               );
             })()}

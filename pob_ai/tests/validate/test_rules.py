@@ -368,6 +368,28 @@ def test_cost_that_recovery_does_not_cover_is_a_caution(archer: dict[str, Any]) 
     assert len(found(judge(archer), "upkeep")) == 2
 
 
+def test_interval_changes_only_repeated_cost_and_never_hides_a_single_payment(
+    archer: dict[str, Any],
+) -> None:
+    archer["stats"].update(
+        LifeCost=427,
+        LifePerSecondCost=1283,
+        LifeUnreserved=400,
+        NetLifeRegen=110,
+        LifeLeechGainRate=0,
+    )
+    archer["warnings"] = [
+        "You do not have enough Life to use: " + archer["mainSkill"]["name"]
+    ]
+    assert "1283 life" in one(judge(archer), "upkeep").message
+    slower = judge(archer, effective_interval_sec=4)
+    assert not found(slower, "upkeep")
+    assert one(slower, "pob-warning").weight == ERROR
+    faster = judge(archer, effective_interval_sec=2)
+    assert "213.50 life" in one(faster, "upkeep").message
+    assert archer["stats"]["LifePerSecondCost"] == 1283
+
+
 def test_cost_is_set_against_what_is_left_after_the_build_damages_itself(
     archer: dict[str, Any],
 ) -> None:

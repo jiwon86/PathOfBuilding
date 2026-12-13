@@ -25,6 +25,7 @@ from pob_ai.web.build_db_bundle import (
     _evaluate_client_overlay_policy,
     _gem_tooltip_from_snapshot,
     _load_client_gem_diff,
+    _write_gzip_artifact,
     build_bundles,
     load_game_sections,
     write_game_bundle,
@@ -1111,6 +1112,130 @@ def test_bundle_history_summary_follows_the_archive(db_bundle_dir: Path) -> None
         )
 
 
+def _version_bundle(root: Path, *versions: str) -> list[str]:
+    """스냅샷마다 젬을 하나씩 추가해 비교 구간에 따라 건수가 달라지는 번들을 만든다."""
+    sections = GameSections(
+        game="poe1",
+        pob_version=_POB["pob_version"],
+        tree_version=_POB["tree_version"],
+        source_revision=_POB["source_revision"],
+        tree_stamp=[],
+        source_tag="pob",
+        overlays=[],
+        export_errors=[],
+        index={"items": [], "gems": [], "socketables": []},
+        details={"items": {}, "gems": {}, "socketables": {}},
+        tree_layout={"nodes": []},
+    )
+    archive = root / "archive"
+    for i, version in enumerate(versions, start=1):
+        sections.tree_version = version
+        name = f"gem{i}"
+        sections.index["gems"].append({"id": name, "name": name})
+        sections.details["gems"][name] = _gem_detail(name, "+10% to Damage", None)
+        capture_snapshot(
+            archive,
+            "poe1",
+            _current_content(sections),
+            captured_at=i,
+            pob_version=sections.pob_version,
+            tree_version=version,
+            source_revision=sections.source_revision,
+        )
+    manifest = write_game_bundle(sections, root, history_dir=archive)
+    return [meta["snapshotId"] for meta in manifest["history"]["snapshots"]]
+
+
+def _remove_history_summaries(root: Path) -> bytes:
+    """요약을 싣기 전 형식으로 이력과 매니페스트의 무결성 정보를 함께 바꾼다."""
+    path = root / "poe1" / "history.json.gz"
+    manifest_path = path.with_name("manifest.json")
+    manifest = json.loads(manifest_path.read_bytes())
+    history = json.loads(gzip.decompress(path.read_bytes()))
+    history.pop("snapshotChangeSummaries", None)
+    history.pop("defaultComparison", None)
+    manifest["files"]["history"] = _write_gzip_artifact(path, history)
+    manifest_path.write_bytes(json.dumps(manifest).encode())
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("versions", [(), ("3_30",)])
+def test_history_without_a_comparison_pair(
+    tmp_path: Path, versions: tuple[str, ...]
+) -> None:
+    _version_bundle(tmp_path, *versions)
+    history = json.loads(DbStore(tmp_path).get_history_blob("poe1").raw)
+    assert history["snapshotChangeSummaries"] == {}
+    assert history["defaultComparison"] is None
+
+
+def test_single_game_version_compares_each_revision(tmp_path: Path) -> None:
+    first, middle, latest = _version_bundle(tmp_path, "3_30", "3.30", "3_30")
+    history = json.loads(DbStore(tmp_path).get_history_blob("poe1").raw)
+    summaries = history["snapshotChangeSummaries"]
+    assert {key: value["fromSnapshotId"] for key, value in summaries.items()} == {
+        middle: first,
+        latest: middle,
+    }
+    assert history["defaultComparison"] == {
+        "fromSnapshotId": middle,
+        "toSnapshotId": latest,
+    }
+
+
+def test_history_compares_latest_snapshots_per_game_version(tmp_path: Path) -> None:
+    # 3.29가 먼저 등장해도 버전별 마지막 스냅샷의 캡처 시각으로 비교 순서를 정한다.
+    _, first, middle, previous, latest = _version_bundle(
+        tmp_path, "3.29", "3_28", "3_29", "3.30", "3_30"
+    )
+    store = _CountingStore(tmp_path)
+    blob = store.get_history_blob("poe1")
+    assert blob.gzipped == (tmp_path / "poe1" / "history.json.gz").read_bytes()
+    assert store.reads == {"history.json.gz": 1}
+    history = json.loads(blob.raw)
+    assert history["latestDiff"]["fromSnapshotId"] == previous
+    assert history["defaultComparison"] == {
+        "fromSnapshotId": middle,
+        "toSnapshotId": latest,
+    }
+    summaries = history["snapshotChangeSummaries"]
+    assert set(summaries) == {middle, latest}
+    assert summaries[middle]["fromSnapshotId"] == first
+    assert summaries[latest] == {
+        "fromSnapshotId": middle,
+        "fromGameVersion": "3.29",
+        "toGameVersion": "3.30",
+        "total": 2,
+        "byCategory": {"items": 0, "gems": 2, "passives": 0, "socketables": 0},
+        "byDirection": {"buff": 0, "nerf": 0, "adjusted": 0, "added": 2, "removed": 0},
+    }
+
+    _remove_history_summaries(tmp_path)
+    legacy = _CountingStore(tmp_path)
+    blobs = _together(4, lambda _: legacy.get_history_blob("poe1"))
+    restored = legacy.get_history_blob("poe1")
+    assert all(result == restored for result in blobs)
+    assert json.loads(restored.raw) == history
+    assert gzip.decompress(restored.gzipped) == restored.raw
+    assert restored.etag == sha256(restored.raw).hexdigest()[:24]
+    assert legacy.reads["history.json.gz"] == 1
+    for snapshot_id in (first, middle, latest):
+        assert legacy.reads[f"{snapshot_id}.json.gz"] == 1
+
+
+def test_legacy_history_keeps_original_payload_only_if_snapshot_missing(
+    tmp_path: Path,
+) -> None:
+    first, _, _ = _version_bundle(tmp_path, "3_28", "3_29", "3_30")
+    original = _remove_history_summaries(tmp_path)
+    snapshot = tmp_path / "poe1" / "history" / f"{first}.json.gz"
+    snapshot.unlink()
+    assert DbStore(tmp_path).get_history_blob("poe1").gzipped == original
+    snapshot.write_bytes(gzip.compress(b"{}"))
+    with pytest.raises(DbUnavailableError, match="무결성"):
+        DbStore(tmp_path).get_history_blob("poe1")
+
+
 def test_history_and_diff_endpoints_use_zero_workers(
     patched_bundle: dict[str, Any], tmp_path: Path
 ) -> None:
@@ -1142,6 +1267,20 @@ def test_history_and_diff_endpoints_use_zero_workers(
             "adjusted": 1,
             "added": 1,
             "removed": 1,
+        }
+        assert history["defaultComparison"] == {
+            "fromSnapshotId": from_id,
+            "toSnapshotId": to_id,
+        }
+        assert history["snapshotChangeSummaries"] == {
+            to_id: {
+                "fromSnapshotId": from_id,
+                "fromGameVersion": "3.30",
+                "toGameVersion": "3.30",
+                "total": 5,
+                "byCategory": {"items": 2, "gems": 1, "passives": 1, "socketables": 1},
+                "byDirection": latest["counts"],
+            }
         }
         by_direction = {e["direction"]: e for e in latest["entries"]}
         assert {

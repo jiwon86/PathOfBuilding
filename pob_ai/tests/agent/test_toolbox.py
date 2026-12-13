@@ -95,6 +95,63 @@ def test_goal_spec_starts_from_the_balanced_goal() -> None:
     assert dict(goal_from_spec({"maximize": {"Life": 1}}).maximize) == {"Life": 1}
 
 
+def test_use_interval_changes_only_default_sustain_floors() -> None:
+    stats = {
+        "CombinedDPS": 100,
+        "TotalEHP": 400,
+        "FireResist": 75,
+        "ColdResist": 75,
+        "LightningResist": 75,
+        "LifeCost": 427,
+        "LifePerSecondCost": 854,
+        "LifeRegenRecovery": 500,
+        "NetLifeRegen": 95,
+        "LifeLeechGainRate": 5,
+        "ManaCost": 20,
+        "ManaPerSecondCost": 40,
+        "ManaUnreserved": 18,
+        "EnergyShield": 80,
+        "ESCost": 80,
+        "ESPerSecondCost": 160,
+    }
+    goal = goal_from_spec({"use_interval_sec": 4})
+    assert goal == balanced_goal(use_interval_sec=4)
+    assert describe_goal(goal)["use_interval_sec"] == 4
+    assert "use_interval_sec" not in describe_goal(balanced_goal())
+    assert {"LifeCost", "Cooldown", "EffectiveCooldown"} <= set(goal.stats)
+    assert goal.required_stats == balanced_goal().required_stats
+    assert goal.objective(stats) == balanced_goal().objective(stats)
+    assert goal.shortfalls(stats) == {
+        "LifeRegenRecovery+LifeLeechGainRate": 6.75,
+        "ManaRegenRecovery+ManaLeechGainRate": 5,
+        "EnergyShieldRegenRecovery+EnergyShieldLeechGainRate": 20,
+        "ManaUnreserved": 2,
+    }
+    assert goal.fitness(stats) == pytest.approx(
+        2000 * 0.5 ** ((6.75 + 5 + 20) / 25 + 2 / 10)
+    )
+    slower = {**stats, "Cooldown": 8}
+    assert goal.guided_by({"Str": 1}).shortfalls(slower) == {
+        "ManaRegenRecovery+ManaLeechGainRate": 2.5,
+        "EnergyShieldRegenRecovery+EnergyShieldLeechGainRate": 10,
+        "ManaUnreserved": 2,
+    }
+    assert stats["LifePerSecondCost"] == 854
+
+    adjusted = goal_from_spec(
+        {"require": [{"stat": ["LifeRegenRecovery", "LifeLeechGainRate"], "min": 150}]},
+        default=goal,
+    )
+    assert adjusted.use_interval_sec == 4
+    assert adjusted.shortfalls(stats)["LifeRegenRecovery+LifeLeechGainRate"] == 50
+
+
+@pytest.mark.parametrize("interval", [0, -1, True, None, float("inf"), float("nan")])
+def test_invalid_use_interval_is_refused(interval: object) -> None:
+    with pytest.raises(ToolError, match="use_interval_sec"):
+        goal_from_spec({"use_interval_sec": interval})
+
+
 def test_goal_spec_adds_retunes_and_drops_requirements() -> None:
     goal = goal_from_spec(
         {

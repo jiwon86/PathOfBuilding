@@ -131,6 +131,15 @@ class BuildSessions:
                 return Engine(game=game)
         return self._engine_factory()
 
+    @contextmanager
+    def temporary_engine(self, game: GameSelection = "auto") -> Iterator[Engine]:
+        """재임포트 검증 등 일회성 작업용 독립 엔진을 생성하고 종료 시 정리한다."""
+        engine = self._new_engine(game)
+        try:
+            yield engine
+        finally:
+            engine.close()
+
     def names(self) -> list[str]:
         with self._registry_lock:
             return sorted(self._sessions)

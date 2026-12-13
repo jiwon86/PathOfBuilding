@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import replace
 from typing import Any
 
 from pob_ai.diagnose import diagnose
-from pob_ai.engine import EngineCommandError
+from pob_ai.engine import EngineCommandError, blocking_warnings
+from pob_ai.validate import CADENCE_STATS, describe, judge, passes, skill_cadence
 
 from ..builds import BuildSession
-from ..report import build_report, rounded
+from ..goalspec import USE_INTERVAL_PROPERTY, use_interval
+from ..report import build_report, rounded, skill_details
 from ..toolbox import Tool, ToolError
 from .common import (
     ALT_VARIANTS_PROPERTY,
@@ -30,6 +34,120 @@ _COMPARED = (
     "ManaRegenRecovery",
 )
 _MOST_STATS = 60
+_ROUNDTRIP_STATS = (
+    "CombinedDPS",
+    "TotalDPS",
+    "FullDPS",
+    "IgniteDPS",
+    "TotalDotDPS",
+    "AverageDamage",
+    "TotalEHP",
+    "Life",
+    "EnergyShield",
+    "Mana",
+    "ManaUnreserved",
+    "Spirit",
+    "SpiritUnreserved",
+)
+
+
+def _stats_match(original: Any, reloaded: Any) -> bool:
+    if original == reloaded:
+        return True
+    if not isinstance(original, (int, float)) or not isinstance(reloaded, (int, float)):
+        return False
+    if not (math.isfinite(original) and math.isfinite(reloaded)):
+        return math.isnan(original) and math.isnan(reloaded)
+    return math.isclose(original, reloaded, rel_tol=1e-3, abs_tol=0.5)
+
+
+def _verify_export_roundtrip(
+    context: Context, session: BuildSession, code: str
+) -> dict[str, Any]:
+    """내보낸 공유 코드를 새 엔진 세션에 재임포트해 수치·스킬 슬롯·검증 경고 일치 여부를 검증한다."""
+    orig_profile = describe(session.engine)
+    orig_findings = judge(orig_profile)
+    orig_skills = session.engine.get_skills()
+    # describe()는 profile.STATS만 수집하므로 AverageDamage·IgniteDPS·FullDPS까지 직접 평가해 비교한다.
+    orig_stats = session.engine.evaluate(list(_ROUNDTRIP_STATS))["stats"]
+    game = session.engine.game
+
+    with context.sessions.temporary_engine(game) as fresh:
+        fresh.import_code(code, session.name)
+        reloaded_profile = describe(fresh)
+        reloaded_findings = judge(reloaded_profile)
+        reloaded_skills = fresh.get_skills()
+        reloaded_stats = fresh.evaluate(list(_ROUNDTRIP_STATS))["stats"]
+
+    orig_passes = passes(orig_findings)
+    reloaded_passes = passes(reloaded_findings)
+    orig_used = orig_skills.get("usedSkillSlots")
+    reloaded_used = reloaded_skills.get("usedSkillSlots")
+    used_slots_match = orig_used == reloaded_used
+    orig_groups = len(orig_skills["groups"])
+    reloaded_groups = len(reloaded_skills["groups"])
+    groups_match = orig_groups == reloaded_groups
+
+    checked_stats: list[str] = []
+    stats_diff: dict[str, dict[str, Any]] = {}
+    for stat in _ROUNDTRIP_STATS:
+        if stat not in orig_stats and stat not in reloaded_stats:
+            continue
+        checked_stats.append(stat)
+        before_val = orig_stats.get(stat)
+        after_val = reloaded_stats.get(stat)
+        if not _stats_match(before_val, after_val):
+            stats_diff[stat] = {
+                "original": rounded(before_val),
+                "reloaded": rounded(after_val),
+            }
+
+    orig_blocking = set(blocking_warnings(orig_profile["warnings"]))
+    reloaded_blocking = set(blocking_warnings(reloaded_profile["warnings"]))
+    new_blocking = sorted(reloaded_blocking - orig_blocking)
+
+    orig_finding_keys = {(f.weight, f.rule, f.message) for f in orig_findings}
+    reloaded_finding_keys = {(f.weight, f.rule, f.message) for f in reloaded_findings}
+    new_findings = [
+        {"weight": w, "rule": r, "says": m}
+        for w, r, m in sorted(reloaded_finding_keys - orig_finding_keys)
+    ]
+    resolved_findings = [
+        {"weight": w, "rule": r, "says": m}
+        for w, r, m in sorted(orig_finding_keys - reloaded_finding_keys)
+    ]
+
+    verification: dict[str, Any] = {
+        "ok": (
+            orig_passes == reloaded_passes
+            and used_slots_match
+            and groups_match
+            and not stats_diff
+            and not new_blocking
+            and not new_findings
+            and not resolved_findings
+        ),
+        "originalPasses": orig_passes,
+        "reloadedPasses": reloaded_passes,
+        "groupCount": {
+            "original": orig_groups,
+            "reloaded": reloaded_groups,
+            "matches": groups_match,
+        },
+        "checkedStats": checked_stats,
+        "statsDiff": stats_diff,
+        "newBlockingWarnings": new_blocking,
+        "newFindings": new_findings,
+    }
+    if orig_used is not None or reloaded_used is not None:
+        verification["usedSkillSlots"] = {
+            "original": orig_used,
+            "reloaded": reloaded_used,
+            "matches": used_slots_match,
+        }
+    if resolved_findings:
+        verification["resolvedFindings"] = resolved_findings
+    return verification
 
 
 def _case(
@@ -126,22 +244,29 @@ def tools(context: Context) -> list[Tool]:
         return {"build": session.name, **result}
 
     def report(arguments: dict[str, Any]) -> dict[str, Any]:
-        return build_report(context.session(arguments))
+        return build_report(
+            context.session(arguments), use_interval_sec=use_interval(arguments)
+        )
 
     def get_stats(arguments: dict[str, Any]) -> dict[str, Any]:
         session = context.session(arguments)
         if ("names" in arguments) == ("query" in arguments):
             raise ToolError("get_stats: give either `names` or `query`")
-        reported = session.engine.evaluate("all")["stats"]
+        interval = use_interval(arguments)
+        evaluation = session.engine.evaluate("all")
+        reported = evaluation["stats"]
+        details = skill_details(session, interval, evaluation=evaluation)
         if "names" in arguments:
             names = arguments["names"]
             return {
+                **details,
                 "stats": {name: reported[name] for name in names if name in reported},
                 "notReported": [name for name in names if name not in reported],
             }
         wanted = arguments["query"].lower()
         matches = sorted(name for name in reported if wanted in name.lower())
         return {
+            **details,
             "total": len(matches),
             "stats": {name: reported[name] for name in matches[:_MOST_STATS]},
         }
@@ -149,14 +274,27 @@ def tools(context: Context) -> list[Tool]:
     def compare(arguments: dict[str, Any]) -> dict[str, Any]:
         session = context.session(arguments)
         goal = session.goal
+        interval = use_interval(arguments)
+        if goal is not None:
+            if interval is None:
+                interval = goal.use_interval_sec
+            else:
+                goal = replace(goal, use_interval_sec=interval)
         shown = list(arguments.get("stats", _COMPARED))
-        asked = sorted(set(shown) | set(goal.stats if goal else ()))
+        with_cadence = session.engine.game == "poe2" or interval is not None
+        asked = sorted(
+            set(shown).union(
+                goal.stats if goal else (), CADENCE_STATS if with_cadence else ()
+            )
+        )
         base = session.engine.evaluate(asked)["stats"]
 
         def outcome(stats: dict[str, Any]) -> dict[str, Any]:
             described: dict[str, Any] = {
                 "stats": {name: rounded(stats[name]) for name in shown if name in stats}
             }
+            if with_cadence:
+                described["cadence"] = skill_cadence(stats, interval)
             if goal is not None:
                 described["fitness"] = goal.fitness(stats)
                 missed = goal.shortfalls(stats)
@@ -198,6 +336,10 @@ def tools(context: Context) -> list[Tool]:
         }
         if arguments.get("include_code"):
             result["code"] = code
+        if arguments.get("verify_roundtrip"):
+            result["roundtripVerification"] = _verify_export_roundtrip(
+                context, session, code
+            )
         return result
 
     def list_builds(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -307,9 +449,12 @@ def tools(context: Context) -> list[Tool]:
                 "The whole build in one answer: skills, damage, defences, what the skill costs "
                 "against what recovers, attributes, every item with its modifiers, the passives "
                 "by kind, Path of Building's warnings, what it could not model, and how the build "
-                "stands against its goal. Read it as someone who has to play the character."
+                "stands against its goal. PoE2 skillCoverage separates measured outputs, "
+                "configuration assumptions and effects outside the calculation."
             ),
-            input_schema=schema({"build": BUILD_PROPERTY}),
+            input_schema=schema(
+                {"build": BUILD_PROPERTY, "use_interval_sec": USE_INTERVAL_PROPERTY}
+            ),
             handler=report,
             read_only=True,
         ),
@@ -318,11 +463,13 @@ def tools(context: Context) -> list[Tool]:
             description=(
                 "Calculated stats that the report does not show. Path of Building has several "
                 "hundred; `query` finds them by part of their name (e.g. Suppression, MaximumHit, "
-                "Recharge), `names` reads specific ones."
+                "Recharge), `names` reads specific ones. PoE2 also shows skillCoverage and "
+                "main-skill cadence separately from the native stats."
             ),
             input_schema=schema(
                 {
                     "build": BUILD_PROPERTY,
+                    "use_interval_sec": USE_INTERVAL_PROPERTY,
                     "names": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -346,6 +493,7 @@ def tools(context: Context) -> list[Tool]:
             input_schema=schema(
                 {
                     "build": BUILD_PROPERTY,
+                    "use_interval_sec": USE_INTERVAL_PROPERTY,
                     "changes": {
                         "type": "array",
                         "items": change_schema,
@@ -367,7 +515,9 @@ def tools(context: Context) -> list[Tool]:
             name="export_build",
             description=(
                 "Write the build as a Path of Building share code and as XML into the project's "
-                "output folder, and say where. The code opens with PoB's 'Import from code'."
+                "output folder, and say where. The code opens with PoB's 'Import from code'. "
+                "Pass verify_roundtrip=true to reload the exported code in a fresh engine and "
+                "verify stats, skill slots and validation findings match."
             ),
             input_schema=schema(
                 {
@@ -380,6 +530,10 @@ def tools(context: Context) -> list[Tool]:
                     "include_code": {
                         "type": "boolean",
                         "description": "Also return the code itself (about 8,000 characters). Default no.",
+                    },
+                    "verify_roundtrip": {
+                        "type": "boolean",
+                        "description": "Reload exported code in a clean engine and verify roundtrip integrity. Default false.",
                     },
                 }
             ),

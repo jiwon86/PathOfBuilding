@@ -550,7 +550,12 @@ export function translateFindingMessage(
     if (m) {
       const sharesKo = translateSharesText(m[2]);
       const owed = m[3] ? ` · 주요 영향 설정: ${translateSharesText(m[3])}` : "";
-      return `표준 비교 조건(${m[1]}) 적용 시 변화: ${sharesKo}${owed}`;
+      const condKo = m[1]
+        .replace(/nothing assumed in the configuration/gi, "전투 설정 가정 제외")
+        .replace(/no custom modifiers/gi, "커스텀 옵션 제외")
+        .replace(/Path of Building's own ways of counting/gi, "PoB 기본 산식 기준")
+        .replace(/nothing gained when hit counted into the hit pool/gi, "피격 시 회복 제외");
+      return `표준 비교 조건(${condKo}) 적용 시 변화: ${sharesKo}${owed}`;
     }
   }
 

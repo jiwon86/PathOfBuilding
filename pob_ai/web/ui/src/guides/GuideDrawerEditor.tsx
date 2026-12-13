@@ -262,12 +262,17 @@ export default function GuideDrawerEditor({
     const parent = drawerElRef.current?.parentElement;
     if (!parent) return;
     if (open) {
+      parent.dataset.drawerOffsetOwner = "guide";
       parent.style.setProperty("--guide-drawer-offset", `${drawerWidth}px`);
-    } else {
+    } else if (!parent.dataset.drawerOffsetOwner || parent.dataset.drawerOffsetOwner === "guide") {
       parent.style.removeProperty("--guide-drawer-offset");
+      delete parent.dataset.drawerOffsetOwner;
     }
     return () => {
-      parent.style.removeProperty("--guide-drawer-offset");
+      if (!parent.dataset.drawerOffsetOwner || parent.dataset.drawerOffsetOwner === "guide") {
+        parent.style.removeProperty("--guide-drawer-offset");
+        delete parent.dataset.drawerOffsetOwner;
+      }
     };
   }, [open, drawerWidth]);
   const activeFieldRef = useRef<ActiveFieldTarget>({ kind: "changes" });

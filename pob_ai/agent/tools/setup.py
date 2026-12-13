@@ -69,6 +69,26 @@ _OTHER_SKILLS = {
         required=["gems"],
     ),
 }
+_CRAFT_AFFIX = schema(
+    {
+        "mod": {"type": "string", "minLength": 1},
+        "range": {"type": "number", "minimum": 0, "maximum": 1},
+    },
+    required=["mod"],
+)
+_CRAFT_SPEC = schema(
+    {
+        "base": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "itemLevel": {"type": "integer", "minimum": 1, "maximum": 100},
+        "prefixes": {"type": "array", "items": _CRAFT_AFFIX},
+        "suffixes": {"type": "array", "items": _CRAFT_AFFIX},
+        "bench": _CRAFT_AFFIX,
+        "exarch": _CRAFT_AFFIX,
+        "eater": _CRAFT_AFFIX,
+    },
+    required=["base"],
+)
 _CONFIG = {
     "type": "object",
     "description": (
@@ -237,8 +257,11 @@ def tools(context: Context) -> list[Tool]:
     def equip_item(arguments: dict[str, Any]) -> dict[str, Any]:
         session = context.session(arguments)
         slot = arguments["slot"]
-        if ("unique" in arguments) == ("raw" in arguments):
-            raise ToolError("equip_item: give exactly one of `unique` and `raw`")
+        source_count = sum(key in arguments for key in ("unique", "raw", "craft"))
+        if source_count != 1:
+            raise ToolError(
+                "equip_item: give exactly one of `unique`, `raw` or `craft`"
+            )
         before = key_stats(session)
         equipped = session.engine.equip(
             slot,
@@ -248,8 +271,12 @@ def tools(context: Context) -> list[Tool]:
             variant=arguments.get("variant"),
             alt_variants=arguments.get("alt_variants"),
             variant_groups=arguments.get("variant_groups"),
+            craft=arguments.get("craft"),
+            without=arguments.get("without"),
+            unique_roll=arguments.get("unique_roll"),
             anoint=arguments.get("anoint"),
             runes=arguments.get("runes"),
+            rune_sockets=arguments.get("rune_sockets"),
             flask_active=arguments.get("flask_in_use"),
         )
         pinned = bool(arguments.get("pin", True))
@@ -276,11 +303,15 @@ def tools(context: Context) -> list[Tool]:
         for key in (
             "anoints",
             "runes",
+            "runeModifiers",
             "variant",
             "variantGroups",
             "changesPassiveTree",
         ):
             if detail.get(key):
+                result[key] = detail[key]
+        for key in ("runeSockets", "maxRuneSockets"):
+            if detail.get(key) is not None:
                 result[key] = detail[key]
         if detail["altVariantSlots"]:
             result.update(
@@ -308,6 +339,65 @@ def tools(context: Context) -> list[Tool]:
                 "The slot is not active: a jewel only counts once its socket is allocated."
             )
         return result
+
+    def patch_skill_gem(arguments: dict[str, Any]) -> dict[str, Any]:
+        """단일 스킬·보조 젬 슬롯을 제자리에서 추가·수정·토글·제거한다."""
+        session = context.session(arguments)
+        editable_keys = (
+            "name",
+            "level",
+            "quality",
+            "enabled",
+            "count",
+            "skill_part",
+            "support",
+        )
+        if not any(key in arguments for key in editable_keys):
+            raise ToolError(
+                "patch_skill_gem: give `name` or at least one field to edit"
+            )
+        before = key_stats(session)
+        skills = session.engine.patch_gem(
+            group=arguments["group"],
+            index=arguments["index"],
+            name=arguments["name"] if "name" in arguments else ...,
+            level=arguments.get("level"),
+            quality=arguments.get("quality"),
+            enabled=arguments.get("enabled"),
+            count=arguments.get("count"),
+            skill_part=arguments.get("skill_part"),
+            support=arguments.get("support"),
+        )
+        groups = skills["groups"]
+        group_index = arguments["group"]
+        result: dict[str, Any] = {
+            "group": groups[group_index - 1]
+            if 1 <= group_index <= len(groups)
+            else None,
+            "mainSocketGroup": skills["mainSocketGroup"],
+            "groupCount": len(groups),
+            "before": before,
+            "after": key_stats(session),
+        }
+        for key in ("usedSkillSlots", "skillSlots"):
+            if skills.get(key) is not None:
+                result[key] = skills[key]
+        return result
+
+    def set_skill_weapon_sets(arguments: dict[str, Any]) -> dict[str, Any]:
+        """PoE 2 스킬 그룹의 사용 무기 세트(1/2/3)를 설정한다."""
+        session = context.session(arguments)
+        before = key_stats(session)
+        skills = session.engine.set_group_weapon_sets(
+            arguments["group"], arguments["weapon_sets"]
+        )
+        group = skills["groups"][arguments["group"] - 1]
+        return {
+            "group": group,
+            "weaponSets": group.get("weaponSets"),
+            "before": before,
+            "after": key_stats(session),
+        }
 
     def unequip_item(arguments: dict[str, Any]) -> dict[str, Any]:
         session = context.session(arguments)
@@ -502,10 +592,9 @@ def tools(context: Context) -> list[Tool]:
         Tool(
             name="equip_item",
             description=(
-                "Put a specific item into a slot: a unique by title, or any item as text in the "
-                "format the game copies (Rarity, name, base, modifier lines). The slot is pinned, "
-                "so the searches leave it alone: equipment, flasks and jewels alike. The result "
-                "includes the item's measured passive grants and any changes to tree allocation."
+                "Equip a unique, raw item text, or structured rare craft in a slot. The slot is "
+                "pinned by default so searches keep it. Supports PoE2 runes/rune_sockets, "
+                "anoints, variants, unique_roll and omitting explicit lines (`without`)."
             ),
             input_schema=schema(
                 {
@@ -513,55 +602,135 @@ def tools(context: Context) -> list[Tool]:
                     "slot": {
                         "type": "string",
                         "description": (
-                            "Weapon 1, Weapon 2, Helmet, Body Armour, Gloves, Boots, Amulet, Ring 1, "
-                            "Ring 2, Belt, Flask 1 to Flask 5, or a jewel socket as list_slots "
-                            "names it (Jewel <id>)."
+                            "Weapon 1/2, Helmet, Body Armour, Gloves, Boots, Amulet, Ring 1/2, "
+                            "Belt, Flask 1-5, Charm 1-3, or a jewel socket (Jewel <id>)."
                         ),
                     },
-                    "unique": {"type": "string", "description": "Title of a unique."},
+                    "unique": {"type": "string", "description": "Unique title."},
                     "unique_base": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Exact base name when several items share a unique title.",
+                        "description": "Exact base name when a unique title has multiple bases.",
+                    },
+                    "unique_roll": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "description": "Explicit mod roll for a unique (0..1).",
+                    },
+                    "craft": {
+                        **_CRAFT_SPEC,
+                        "description": "Craft a rare/magic item from a base and affix mod IDs.",
+                    },
+                    "raw": {
+                        "type": "string",
+                        "description": "Game/PoB item text (include base implicits).",
+                    },
+                    "without": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1},
+                        "uniqueItems": True,
+                        "description": "1-based explicit mod indices to omit (raw/unique).",
                     },
                     "anoint": {
                         "type": "string",
-                        "description": "Oil-recipe notable to allocate on this amulet.",
+                        "description": "Notable to anoint/instill on this amulet.",
                     },
                     "runes": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
-                        "description": "PoE2 runes or soul cores to socket into this item.",
+                        "description": "PoE2 runes or soul cores in socket order ('None' for empty).",
+                    },
+                    "rune_sockets": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "PoE2 rune socket count (0 to maxRuneSockets).",
                     },
                     "alt_variants": ALT_VARIANTS_PROPERTY,
                     "variant_groups": {
                         "type": "object",
                         "propertyNames": {"pattern": "^[1-9][0-9]*$"},
                         "additionalProperties": {"type": "integer", "minimum": 1},
-                        "description": "Native variant group IDs mapped to selected option IDs.",
+                        "description": "Native variant group IDs to option IDs.",
                     },
                     "variant": {
                         "type": "string",
-                        "description": "Variant of that unique, if it has several.",
-                    },
-                    "raw": {
-                        "type": "string",
-                        "description": (
-                            "Item text. A base's implicit counts only when the text has it: a "
-                            "tincture without its implicit line does nothing."
-                        ),
+                        "description": "Primary variant name of the unique.",
                     },
                     "flask_in_use": {
                         "type": "boolean",
-                        "description": (
-                            "Set the flask or charm's active checkbox as part of equipping it."
-                        ),
+                        "description": "Set flask or charm active checkbox on equip.",
                     },
                     "pin": {"type": "boolean", "description": "Default true."},
                 },
                 required=["slot"],
             ),
             handler=equip_item,
+        ),
+        Tool(
+            name="patch_skill_gem",
+            description=(
+                "Edit, insert, toggle or remove one gem in a socket group without replacing all "
+                "skills. Supports PoE2 granted skills and granted meta skills (e.g. socketing a "
+                "compatible active mark into Called Shots with support=false)."
+            ),
+            input_schema=schema(
+                {
+                    "build": BUILD_PROPERTY,
+                    "group": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based socket group index (len+1 with index=1 adds a group).",
+                    },
+                    "index": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based gem slot in the group (len+1 appends).",
+                    },
+                    "name": {
+                        "anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}],
+                        "description": "Gem name to set, null to remove, omit to keep current gem.",
+                    },
+                    "level": {"type": "integer", "minimum": 1},
+                    "quality": {"type": "integer", "minimum": 0},
+                    "enabled": {"type": "boolean"},
+                    "count": {"type": "integer", "minimum": 1},
+                    "skill_part": {"type": "integer", "minimum": 1},
+                    "support": {
+                        "type": "boolean",
+                        "description": "Disambiguate support vs active gem (false for meta targets).",
+                    },
+                },
+                required=["group", "index"],
+            ),
+            handler=patch_skill_gem,
+        ),
+        Tool(
+            name="set_skill_weapon_sets",
+            description=(
+                "Assign a PoE2 skill socket group to specific unlocked weapon sets (e.g. [1], "
+                "[2], or [1, 2]) without rewriting all skills."
+            ),
+            input_schema=schema(
+                {
+                    "build": BUILD_PROPERTY,
+                    "group": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1-based socket group index.",
+                    },
+                    "weapon_sets": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1, "maximum": 3},
+                        "minItems": 1,
+                        "maxItems": 3,
+                        "uniqueItems": True,
+                        "description": "Distinct unlocked PoE2 weapon set numbers.",
+                    },
+                },
+                required=["group", "weapon_sets"],
+            ),
+            handler=set_skill_weapon_sets,
         ),
         Tool(
             name="unequip_item",

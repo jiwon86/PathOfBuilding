@@ -29,7 +29,7 @@ _LEVEL_VALUE = re.compile(
     re.I,
 )
 _WEAPON_VALUE = re.compile(
-    rf"(?:{_WEAPON_SET.pattern})\s*(?:을|를|to)?\s*{_VALUE}|"
+    rf"(?:{_WEAPON_SET.pattern})\s*(?:을|를|to)?\s*{_VALUE}(?:\s*번)?|"
     rf"{_VALUE}\s*(?:번\s*)?(?:무기\s*(?:세트|셋|스왑)|\bweapon\s*(?:set|swap)\b)",
     re.I,
 )
@@ -38,13 +38,23 @@ _MUTATION_TOPIC = re.compile(
     r"\b(?:change|switch|set|swap|raise|lower|clear|unassign|remove|pick|select)\b",
     re.I,
 )
-_REQUEST = re.compile(
-    r"(?:바꿔|맞춰|올려|내려)\s*(?:줘|주세[요여]|달라|줄래|주라|$)|"
-    r"(?:변경|전환|설정|전직|교체|해제|초기화)\s*(?:해|시켜)\s*(?:줘|주세[요여]|달라|줄래|주라|$)|"
-    r"(?:으로|로)\s*해\s*(?:줘|주세[요여]|달라|줄래|주라|$)|"
-    r"(?:^\s*(?:please\s+)?|\b(?:could|can|would)\s+you\s+|\bi\s+want\s+you\s+to\s+)"
-    r"(?:change|switch|set|swap|raise|lower|clear|unassign|remove|pick|select)\b",
+# A request must cover the whole utterance. Its remaining target must also
+# match one complete value, so extra clauses cannot authorize an edit.
+_EN_REQUEST = re.compile(
+    r"(?:(?:please|i\s+want\s+you\s+to)\s+)?"
+    r"(?:change|switch|set|swap|raise|lower|clear|unassign|remove|pick|select)\s+"
+    r"(?:to\s+)?(?:(?:my|the)\s+)?(?:character\s+)?(.+?)(?:\s+please)?[.!]?",
     re.I,
+)
+_KO_REQUEST = re.compile(
+    r"(?:내\s*)?(?:캐릭터(?:의)?\s*)?(.+?)\s*"
+    r"(?:(?:으로|로|을|를)?\s*(?:바꿔|맞춰|올려|내려|"
+    r"(?:변경|전환|설정|전직|교체|해제|초기화)\s*(?:해|시켜))|(?:으로|로)\s*해)"
+    r"(?:\s*(?:줘|주세[요여]|달라|주라))?[.!。]?"
+)
+_NAME_LABEL = rf"(?:{_ASCENDANCY.pattern}|{_BLOODLINE.pattern}|{_CLASS.pattern})"
+_NAME_CONTEXT = re.compile(
+    rf"^{_NAME_LABEL}\s*(?:을|를|to\b)?\s*|\s*(?:으로|로)\s*{_NAME_LABEL}$", re.I
 )
 _LIST_OR_HYPOTHETICAL = re.compile(
     r"추천|목록|리스트|비교|어떤|어때|뭐\s*(?:있|가|야)|바꾸면|바꿀까|할\s*수\s*있|"
@@ -92,6 +102,14 @@ _FOLLOWUPS = (
 
 def _text(lang: str, ko: str, en: str) -> str:
     return ko if lang == "ko" else en
+
+
+def _command_target(text: str) -> str:
+    if prefix := _GAME_NAME.match(text):
+        text = text[prefix.end() :]
+    text = " ".join(text.split())
+    request = _EN_REQUEST.fullmatch(text) or _KO_REQUEST.fullmatch(text)
+    return request[1] if request else ""
 
 
 def _response(
@@ -397,7 +415,7 @@ def _named_response(
         foreign_owners = [option for option in owners if option.game != engine.game]
         if foreign_owners and not local_owners:
             return _game_mismatch(engine, foreign_owners, lang, goal)
-        if len(local_owners) == 1 and (listing or not auto):
+        if len(local_owners) == 1 and listing:
             return _list_options(engine, catalogue, lang, goal, kind, local_owners[0])
 
     ascendancies = [option for option in local if option.kind == "ascendancy"]
@@ -445,7 +463,7 @@ def _named_response(
             ),
             [_option_card(option, lang, auto=auto)],
         )
-    if not auto and kind:
+    if listing and kind:
         return _list_options(engine, catalogue, lang, goal, kind)
     return _response(
         lang,
@@ -464,16 +482,18 @@ def character_response(
     lang: str,
     goal: str,
     lexicon: Callable[[], CharacterLexicon],
+    *,
+    allow_auto: bool = True,
 ) -> dict[str, Any] | None:
     """Return character action cards only when the prompt clearly addresses the character."""
     text = unicodedata.normalize("NFKC", prompt).strip()
     if _INDIRECT.search(text):
         return None
-    action = bool(_REQUEST.search(text))
+    target = _command_target(text)
+    action = bool(target)
     strong_topic = bool(_MUTATION_TOPIC.search(text))
     other_topic = bool(_OTHER_TOPICS.search(text))
-    listing = bool(_LIST_OR_HYPOTHETICAL.search(text))
-    auto = action and not listing
+    direct = action and not _LIST_OR_HYPOTHETICAL.search(text)
     weapon = bool(_WEAPON_SET.search(text))
     level = bool(_LEVEL.search(text)) and not _OTHER_LEVEL.search(text)
     bloodline = bool(_BLOODLINE.search(text))
@@ -487,7 +507,7 @@ def character_response(
         if (
             _OTHER_LEVEL.search(text)
             or other_topic
-            and not (auto and _JOIN.search(text))
+            and not (direct and _JOIN.search(text))
         ):
             return None
         if not (action or strong_topic or _BARE_NAME.fullmatch(text)):
@@ -513,7 +533,7 @@ def character_response(
         sum((weapon, level, named_subject)) > 1
         or bloodline
         and (ascendancy or base_class)
-        or auto
+        or direct
         and other_topic
         and _JOIN.search(text)
     ):
@@ -527,8 +547,7 @@ def character_response(
             ),
         )
     alternative = bool(_ALTERNATIVE.search(text))
-    if alternative:
-        auto = False
+    auto = allow_auto and direct and not alternative
     requested_games = {f"poe{number}" for number in _GAME_NAME.findall(text)}
     if len(requested_games) > 1:
         return _response(
@@ -550,7 +569,9 @@ def character_response(
             goal,
         )
     if weapon or level:
-        values = _matches(_WEAPON_VALUE if weapon else _LEVEL_VALUE, text)
+        pattern = _WEAPON_VALUE if weapon else _LEVEL_VALUE
+        values = _matches(pattern, text)
+        auto = auto and not _CLEAR.search(text) and bool(pattern.fullmatch(target))
         numbers = set(_ALL_VALUES.findall(_GAME_NAME.sub("", text)))
         if alternative or len(numbers) > 1:
             values = []
@@ -589,7 +610,8 @@ def character_response(
                     "Choose whether to clear the selection or name a new one.",
                 ),
             )
-        return _reset_response(lang, goal, kind, auto)
+        label = _BLOODLINE if kind == "bloodline" else _ASCENDANCY
+        return _reset_response(lang, goal, kind, auto and bool(label.fullmatch(target)))
     if (
         kind is None
         and all(option.kind == "class" and option.name == "Witch" for option in matches)
@@ -597,6 +619,18 @@ def character_response(
         and not re.match(r"위치(?:으)?로\s*(?:바꿔|변경|전환|해)", text)
     ):
         return None
+    auto = (
+        auto
+        and not _CLEAR.search(text)
+        and catalogue.is_name(_NAME_CONTEXT.sub("", target, count=1))
+    )
     return _named_response(
-        engine, catalogue, matches, lang, goal, kind=kind, auto=auto, listing=listing
+        engine,
+        catalogue,
+        matches,
+        lang,
+        goal,
+        kind=kind,
+        auto=auto,
+        listing=not direct or alternative,
     )

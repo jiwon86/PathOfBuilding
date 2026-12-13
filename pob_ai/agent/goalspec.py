@@ -8,12 +8,30 @@ requirements do not apply.
 from __future__ import annotations
 
 import difflib
+import sys
 from dataclasses import replace
 from typing import Any, Iterable, Mapping
 
 from pob_ai.search import Goal, Requirement, balanced_goal
 
 from .toolbox import ToolError
+
+USE_INTERVAL_PROPERTY = {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "description": "Seconds between main skill uses for average upkeep, bounded by cooldown. PoB stats stay unchanged.",
+}
+
+
+def use_interval(arguments: Mapping[str, Any]) -> float | None:
+    """Read an optional interval, including calls made directly from Python."""
+    if "use_interval_sec" not in arguments:
+        return None
+    value = arguments["use_interval_sec"]
+    if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+        raise ToolError("use_interval_sec must be a finite positive number of seconds")
+    return float(value)
+
 
 GOAL_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -29,6 +47,7 @@ GOAL_SCHEMA: dict[str, Any] = {
         }
     },
     "properties": {
+        "use_interval_sec": USE_INTERVAL_PROPERTY,
         "defence_weight": {
             "type": "number",
             "exclusiveMinimum": 0,
@@ -153,6 +172,8 @@ def goal_from_spec(
         maximize=maximize,
         requirements=tuple(requirements.values()),
         max_hit_weight=base.max_hit_weight,
+        use_interval_sec=use_interval(spec)
+        or (default.use_interval_sec if default is not None else None),
     )
 
 
@@ -161,6 +182,9 @@ def describe_goal(goal: Goal) -> dict[str, Any]:
     return {
         "maximize": dict(goal.maximize),
         **({"max_hit_weight": goal.max_hit_weight} if goal.max_hit_weight else {}),
+        **(
+            {"use_interval_sec": goal.use_interval_sec} if goal.use_interval_sec else {}
+        ),
         "require": [
             {
                 "label": requirement.label,

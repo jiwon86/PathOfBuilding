@@ -1,5 +1,4 @@
 import { useEffect, useMemo } from "react";
-import { Gem, History, Layers, Network, Shield, Wrench } from "lucide-react";
 import { usePoeKeywords } from "../components/PoeKeywords";
 import { useCompactWorkspace } from "../components/TabDetailSurface";
 import { useGameI18n } from "../gameI18n";
@@ -9,15 +8,15 @@ import type { GameId } from "../types";
 import type { DbBuildBridge } from "./buildBridge";
 import { indexPath, readIndex, useDbResource } from "./data";
 import { DbAffixesView } from "./DbAffixesView";
-import { DbCatalogue, sectionTitles } from "./DbCatalogue";
+import { DbCatalogue } from "./DbCatalogue";
+import { DbTabLayout, sectionTitles } from "./DbTabLayout";
 import { DbHistoryView } from "./DbHistoryView";
 import { ResourceError } from "./DbNotice";
 import { dbNeedsKoreanPack } from "./koreanPackNeed";
 import { clearActiveDbDetail, reportDbView } from "./metrics";
-import { dbCategories, dbPath, parseDbRoute } from "./route";
+import { dbPath, parseDbRoute } from "./route";
 import "./db.css";
 
-const icons = { items: Shield, gems: Gem, passives: Network, socketables: Layers, affixes: Wrench, history: History };
 interface Props {
   address: string;
   defaultGame: GameId;
@@ -69,28 +68,15 @@ export default function DbWorkspace({ address, defaultGame, navigate, bridge }: 
     {route.invalid ? <div className="db-notice" role="alert">
       {t("존재하지 않는 DB 주소입니다.", "Unknown DB address.")}{" "}
       <button onClick={() => navigate(dbPath(defaultGame, "items"), true)}>{t("DB 목록", "Browse DB")}</button>
-    </div> : <>
-      <div className="db-navigation">
-        <div className="db-game" role="group" aria-label={t("게임", "Game")}>
-          {(["poe2", "poe1"] as const).map(g => <button key={g} aria-pressed={g === game}
-            onClick={() => { if (g !== game) navigate(dbPath(g, category)); }}>{g === "poe1" ? "PoE 1" : "PoE 2"}</button>)}
-        </div>
-        <nav className="db-cats" aria-label={t("DB 분류", "DB categories")}>{dbCategories.map(c => {
-          const Icon = icons[c], url = dbPath(game, c);
-          return <a key={c} href={url} aria-current={c === category ? "page" : undefined} onClick={e => {
-            if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
-            e.preventDefault(); navigate(url);
-          }}><Icon size={16} aria-hidden="true"/>{sectionTitles[c][isKo ? 0 : 1]}</a>;
-        })}</nav>
-      </div>
+    </div> : <DbTabLayout game={game} category={category} navigate={navigate}>
       {category === "history" ? <>
         {index.error != null && <ResourceError cause={index.error} retry={index.retry}/>}
         <DbHistoryView game={game} index={index.data} params={params} compact={compact} bridge={bridge} navigate={navigate}/>
       </> : category === "affixes" ? (
-        <DbAffixesView key={game + "/affixes"} game={game} params={params} navigate={navigate}/>
+        <DbAffixesView key={game + "/affixes"} game={game} version={index.data?.treeVersion} params={params} navigate={navigate}/>
       ) : <DbCatalogue key={game + "/" + category} game={game} category={category} id={id} params={params}
         address={address} compact={compact} index={index.data} indexError={index.error} retryIndex={index.retry}
         bridge={bridge} navigate={navigate}/>}
-    </>}
+    </DbTabLayout>}
   </main>;
 }

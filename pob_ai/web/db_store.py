@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import gzip
 from hashlib import sha256
+from itertools import pairwise
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -17,7 +20,13 @@ import zlib
 
 from pob_ai.games import GameId
 
-from .db_diff import SnapshotMismatchError, build_patch_payload, diff_snapshots
+from .db_diff import (
+    CATEGORIES,
+    DIRECTIONS,
+    SnapshotMismatchError,
+    build_patch_payload,
+    diff_snapshots,
+)
 
 DbCategory = Literal["items", "gems", "socketables"]
 
@@ -35,6 +44,10 @@ _DETAILS_QUERY = "SELECT etag, gzipped FROM details WHERE category = ? AND id = 
 
 class DbUnavailableError(RuntimeError):
     """도감 정적 번들이 없거나 손상되어 응답할 수 없을 때 발생한다."""
+
+
+class _MissingDbFile(DbUnavailableError):
+    """파일 부재와 파일 손상을 구분한다."""
 
 
 class InvalidDbIdError(ValueError):
@@ -68,7 +81,7 @@ def read_verified_gzip(path: Path, meta: Any, *, what: str) -> tuple[bytes, byte
     번들 파일과 버전 스냅샷 파일이 같은 무결성 규칙(원문 기준 bytes·sha256)을 쓴다.
     """
     if not path.is_file():
-        raise DbUnavailableError(f"{what} 파일이 없습니다: {path.name}")
+        raise _MissingDbFile(f"{what} 파일이 없습니다: {path.name}")
     try:
         compressed = path.read_bytes()
         raw = gzip.decompress(compressed)
@@ -86,6 +99,60 @@ def read_verified_gzip(path: Path, meta: Any, *, what: str) -> tuple[bytes, byte
                 f"{what} 파일 무결성 검증에 실패했습니다: {path.name}"
             )
     return raw, compressed
+
+
+def build_snapshot_comparisons(
+    metas: Sequence[dict[str, Any]],
+    load_snapshot: Callable[[dict[str, Any]], dict[str, Any]],
+    *,
+    adjacent_entries: Mapping[tuple[str, str], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """게임 버전별 마지막 기록을 비교한다. 단일 버전이면 기록별로 비교한다."""
+    if len(metas) < 2:
+        return {"snapshotChangeSummaries": {}, "defaultComparison": None}
+    ordered = sorted(metas, key=lambda m: m.get("capturedAt") or 0)
+    versions = [meta["treeVersion"].replace("_", ".") for meta in ordered]
+    latest = {version: i for i, version in enumerate(versions)}
+    indices = sorted(latest.values()) if len(latest) > 1 else list(range(len(ordered)))
+    summaries: dict[str, dict[str, Any]] = {}
+    default = None
+    previous = None
+    for i, j in pairwise(indices):
+        from_id, to_id = ordered[i]["snapshotId"], ordered[j]["snapshotId"]
+        default = {"fromSnapshotId": from_id, "toSnapshotId": to_id}
+        category_counts = dict.fromkeys(CATEGORIES, 0)
+        summary = summaries[to_id] = {
+            "fromSnapshotId": from_id,
+            "fromGameVersion": versions[i],
+            "toGameVersion": versions[j],
+            "total": 0,
+            "byCategory": category_counts,
+            "byDirection": dict.fromkeys(DIRECTIONS, 0),
+        }
+        if adjacent_entries is not None and j == i + 1:
+            # 번들 빌드에서 이미 계산한 인접 쌍은 아래에서 항목별 이력을 세면 된다.
+            previous = None
+            continue
+        # 중간에 되돌린 변경은 제외해야 하므로 두 대표 스냅샷을 직접 비교한다.
+        if previous is None:
+            previous = load_snapshot(ordered[i])
+        current = load_snapshot(ordered[j])
+        diff = diff_snapshots(previous, current)
+        previous = current
+        for entry in diff["entries"]:
+            category_counts[entry["category"]] += 1
+        summary["total"] = len(diff["entries"])
+        summary["byDirection"] = diff["counts"]
+
+    if adjacent_entries is not None:
+        for (category, _), history in adjacent_entries.items():
+            for change in history:
+                target = summaries.get(change["toSnapshotId"])
+                if target and target["fromSnapshotId"] == change["fromSnapshotId"]:
+                    target["total"] += 1
+                    target["byCategory"][category] += 1
+                    target["byDirection"][change["direction"]] += 1
+    return {"snapshotChangeSummaries": summaries, "defaultComparison": default}
 
 
 def _has_manifest(directory: Path) -> bool:
@@ -415,11 +482,54 @@ class DbStore:
             cached = self._history_blobs.get(game)
             if cached is not None:
                 return cached
-        raw, compressed = self._read_gzip_file(game, "history", "history.json.gz")
-        blob = _encode_blob(raw, gzipped=compressed)
-        with self._lock:
-            self._history_blobs[game] = blob
+        with self._key_lock("history", game):
+            with self._lock:
+                cached = self._history_blobs.get(game)
+                if cached is not None:
+                    return cached
+            blob = self._load_history_blob(game)
+            with self._lock:
+                self._history_blobs[game] = blob
             return blob
+
+    def _load_history_blob(self, game: GameId) -> EncodedDbBlob:
+        raw, compressed = self._read_gzip_file(game, "history", "history.json.gz")
+        try:
+            history = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise DbUnavailableError(f"{game} DB 이력을 파싱하지 못했습니다") from exc
+        if not isinstance(history, dict):
+            raise DbUnavailableError(f"{game} DB 이력 형식이 올바르지 않습니다")
+        if "snapshotChangeSummaries" in history:
+            return _encode_blob(raw, gzipped=compressed)
+
+        # 구형 번들에서만 한 번 계산한다. 스냅샷 없는 요약 전용 번들은 원본을 유지한다.
+        metas = history.get("snapshots", [])
+        if not isinstance(metas, list) or not all(isinstance(m, dict) for m in metas):
+            raise DbUnavailableError(f"{game} DB 스냅샷 목록 형식이 올바르지 않습니다")
+        if len(metas) >= 2 and any(not meta.get("file") for meta in metas):
+            return _encode_blob(raw, gzipped=compressed)
+        if len(metas) >= 2 and any(
+            not isinstance(m.get("snapshotId"), str)
+            or not isinstance(m.get("treeVersion"), str)
+            or not isinstance(m.get("capturedAt", 0), int)
+            for m in metas
+        ):
+            raise DbUnavailableError(f"{game} DB 스냅샷 메타데이터가 올바르지 않습니다")
+        try:
+            with self._diff_lock:
+                comparison = build_snapshot_comparisons(
+                    metas, lambda meta: self._read_snapshot(game, meta)
+                )
+        except _MissingDbFile as exc:
+            logging.getLogger(__name__).warning(
+                "%s DB 이력의 버전별 집계 생략: %s", game, exc
+            )
+            return _encode_blob(raw, gzipped=compressed)
+        except SnapshotMismatchError as exc:
+            raise DbUnavailableError(str(exc)) from exc
+        history.update(comparison)
+        return _encode_blob(_json_bytes(history))
 
     def get_affixes_blob(self, game: GameId) -> EncodedDbBlob:
         """어픽스·크래프팅 풀(affixes.json.gz)의 압축 바이트와 ETag를 반환한다."""

@@ -1,31 +1,41 @@
-// 프레임리스 플로팅 씬(Sin) 스프라이트 컴패니언 & 뷰포트 자동 배치·말풍선 대화형 PoB 실측 어드바이저 위젯
+// 현대식 씬(Sin) PoB 실측 코파일럿 패널 · 3단계 표시 모드(숨김/컴팩트/동행) · 단일 카드 미리보기 · 계산 근거·사용 주기 위젯
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Compass,
   Crown,
+  Eye,
+  EyeOff,
   ExternalLink,
   Gem,
   GitBranch,
-  History,
+  Layers,
   Loader2,
+  Maximize2,
+  Minimize2,
+  MoreHorizontal,
   Move,
   RotateCcw,
   Send,
   ShieldAlert,
+  ShieldCheck,
+  Sliders,
   Sparkles,
+  Undo2,
   X,
 } from "lucide-react";
-import { api } from "../api";
-import sinIdleUrl from "../assets/sprites/sin/idle.webp";
-import sinRecommendUrl from "../assets/sprites/sin/recommend.webp";
-import sinThinkingUrl from "../assets/sprites/sin/thinking.webp";
-import sinWarningUrl from "../assets/sprites/sin/warning.webp";
+import { ApiError, api } from "../api";
+import sinPortraitSmUrl from "../assets/sprites/sin/portrait-sm.webp";
 import { useGameI18n } from "../gameI18n";
+import { useGuideDrawerWidth } from "../guides/drawerResize";
 import { useI18n } from "../i18n";
 import { PoeKeywordText, usePoeKeywords } from "./PoeKeywords";
 import type { WorkspaceTabId } from "../sessionStorage";
@@ -33,7 +43,11 @@ import type {
   BuildState,
   SinApplyPayload,
   SinAskResponse,
+  SinCadenceData,
+  SinCommandSpec,
+  SinCoverageData,
   SinMood,
+  SinPresenceMode,
   SinRecommendation,
   SinTreeOverlay,
   TreeLayout,
@@ -46,35 +60,70 @@ interface ChatMessage {
   id: string;
   role: "user" | "sin";
   text: string;
+  prompt?: string;
+  source?: "user" | "chip" | "slash";
   mood?: SinMood;
   intent?: string;
-  // 측정 당시 빌드 리비전 — 이후 어떤 경로로든 빌드가 바뀌면 이전 응답 카드를 재질문 필요 상태로 전환
-  measuredRev?: number;
+  // 서버가 측정 당시 반환한 history.revision (없으면 로컬 변경 카운터 사용)
+  measuredRevision?: number | null;
+  measuredLocalRev?: number;
+  referenceCardId?: string | null;
+  ambiguousCandidates?: Array<{ label: string; prompt: string }>;
   recommendations?: SinRecommendation[];
   followups?: string[];
   error?: boolean;
 }
 
+interface AppliedRecord {
+  afterRevision: number | null;
+  autoApplied?: boolean;
+}
+
 interface Props {
   state: BuildState;
   treeLayout: TreeLayout | null;
-  activeTab?: WorkspaceTabId;
-  advisorOpen: boolean;
+  activeTab: WorkspaceTabId;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  presence: SinPresenceMode;
+  onPresenceChange: (mode: SinPresenceMode) => void;
+  /** DB·가이드·다른 우측 드로어가 열려 있을 때 unmount하지 않고 시각적으로만 숨긴다 */
+  dockSuppressed: boolean;
   busy: boolean;
-  onApplyRecommendation: (payload: SinApplyPayload) => Promise<void>;
+  isSharedSession?: boolean;
+  onApplyRecommendation: (
+    payload: SinApplyPayload,
+    expectedRevision?: number,
+  ) => Promise<BuildState | null>;
+  onUndo?: () => Promise<void>;
   onBeforeAsk?: () => Promise<boolean>;
   onFocusTreeNodes: (nodeIds: number[]) => void;
   onUpdateSinOverlay?: (overlay: SinTreeOverlay | null) => void;
 }
 
-const SIN_SPRITE_BY_MOOD: Record<SinMood, string> = {
-  idle: sinIdleUrl,
-  thinking: sinThinkingUrl,
-  recommend: sinRecommendUrl,
-  warning: sinWarningUrl,
-};
+const SIN_POS_STORAGE_KEY = "pob_sin_anchor_v2";
 
-const SIN_POS_STORAGE_KEY = "pob_sin_anchor_v1";
+// 대형 동행 스프라이트(624~813 KB x 4)는 사용자가 '동행' 모드를 켰을 때만 지연 로드한다.
+let companionSpritePromise: Promise<Record<SinMood, string>> | null = null;
+function loadCompanionSprites(): Promise<Record<SinMood, string>> {
+  if (!companionSpritePromise) {
+    companionSpritePromise = Promise.all([
+      import("../assets/sprites/sin/idle.webp"),
+      import("../assets/sprites/sin/thinking.webp"),
+      import("../assets/sprites/sin/recommend.webp"),
+      import("../assets/sprites/sin/warning.webp"),
+    ]).then(([idle, thinking, recommend, warning]) => ({
+      idle: idle.default,
+      thinking: thinking.default,
+      recommend: recommend.default,
+      warning: warning.default,
+    }));
+  }
+  return companionSpritePromise;
+}
+
+// /api/sin/commands 응답을 game:lang 단위로 세션 내 캐시한다 (서버 단일 원본 유지).
+const commandsCache = new Map<string, SinCommandSpec[]>();
 
 interface SinAnchorPos {
   cx: number;
@@ -85,11 +134,11 @@ function clampSinAnchor(pos: SinAnchorPos, figW: number, figH: number): SinAncho
   if (typeof window === "undefined") return pos;
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const halfCore = Math.max(58, figW * 0.34);
-  const minCx = halfCore + 8;
-  const maxCx = Math.max(minCx, vw - halfCore - 8);
-  const minBottomY = Math.min(vh - 8, figH + 48);
-  const maxBottomY = Math.max(minBottomY, vh - 6);
+  const halfCore = Math.max(52, figW * 0.36);
+  const minCx = halfCore + 10;
+  const maxCx = Math.max(minCx, vw - halfCore - 10);
+  const minBottomY = Math.min(vh - 10, figH + 56);
+  const maxBottomY = Math.max(minBottomY, vh - 10);
   return {
     cx: Math.round(Math.max(minCx, Math.min(maxCx, pos.cx))),
     bottomY: Math.round(Math.max(minBottomY, Math.min(maxBottomY, pos.bottomY))),
@@ -119,8 +168,14 @@ function fmtNum(val: unknown): string {
   const n = Number(val ?? 0);
   if (!Number.isFinite(n) || n === 0) return "0";
   if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(n) >= 10_000) return `${(n / 1_000).toFixed(1)}K`;
   if (Math.abs(n) >= 1_000) return Math.round(n).toLocaleString();
   return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+function fmtSec(val?: number | null): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "-";
+  return `${val.toFixed(2).replace(/\.?0+$/, "")}s`;
 }
 
 function fmtDelta(val?: number | null): string | null {
@@ -129,17 +184,334 @@ function fmtDelta(val?: number | null): string | null {
   return `${val > 0 ? "+" : ""}${val.toFixed(1)}%`;
 }
 
-function recKey(msgId: string, idx: number, rec: SinRecommendation): string {
-  return `${msgId}:${idx}:${rec.kind}:${rec.nodeId ?? rec.title}`;
+function cardIdFor(msgId: string, idx: number, rec: SinRecommendation): string {
+  return rec.id || `${msgId}:${idx}:${rec.kind}:${rec.nodeId ?? rec.title}`;
 }
+
+/** 이미 서버에서 받은 cadenceData 수치로 슬라이더 이동 시 엔진 재호출 없이 즉시 재계산한다. */
+function previewCadenceAt(base: SinCadenceData, requestedSec: number): SinCadenceData {
+  const cooldown = Math.max(0, base.cooldownSec || 0);
+  const effective = Math.max(requestedSec, cooldown);
+  const resources: SinCadenceData["resources"] = {};
+  for (const [pool, info] of Object.entries(base.resources || {})) {
+    const avg =
+      info.costPerUse > 0 && effective > 0
+        ? info.costPerUse / effective
+        : (info.pobPerSecond ?? null);
+    resources[pool] = {
+      ...info,
+      averagePerSecond: avg,
+    };
+  }
+  let ignite = base.ignite;
+  if (ignite && !ignite.unmodelled && typeof ignite.durationSec === "number" && effective > 0) {
+    const maxUptime = Math.min(1, ignite.durationSec / effective);
+    const gapSec = Math.max(0, effective - ignite.durationSec);
+    const active = ignite.pobActiveStacks ?? 1;
+    const intervalDPS =
+      typeof ignite.pobDPS === "number" && active > 0
+        ? ignite.pobDPS * Math.min(1, maxUptime / active)
+        : ignite.intervalDPS;
+    ignite = {
+      ...ignite,
+      maxUptime,
+      gapSec,
+      intervalDPS,
+    };
+  }
+  let singleDot = base.singleDot;
+  if (singleDot && singleDot.durationSec > 0 && effective > 0) {
+    let dotInterval = effective;
+    const pct = singleDot.pobDurationUptimePct;
+    if (typeof pct === "number" && pct > 0 && pct < 100) {
+      dotInterval = Math.max(dotInterval, (singleDot.durationSec * 100) / pct);
+    }
+    const maxUptime = Math.min(1, singleDot.durationSec / dotInterval);
+    singleDot = {
+      ...singleDot,
+      applicationIntervalSec: dotInterval,
+      maxUptime,
+      gapSec: Math.max(0, dotInterval - singleDot.durationSec),
+      intervalDPS: singleDot.pobDPS * maxUptime,
+    };
+  }
+  return {
+    ...base,
+    requestedIntervalSec: requestedSec,
+    effectiveIntervalSec: effective,
+    costBasis: "perUse",
+    resources,
+    ignite,
+    singleDot,
+  };
+}
+
+/** 실전 사용 주기 카드 내부 인터랙티브 슬라이더 (드래그 중 엔진 호출 0) */
+const SinCadenceBlock: React.FC<{
+  data: SinCadenceData;
+  isKo: boolean;
+}> = ({ data, isKo }) => {
+  const initialSec = useMemo(() => {
+    const base = data.requestedIntervalSec ?? data.effectiveIntervalSec ?? data.cooldownSec;
+    if (base && base > 0) return Math.min(15, Math.max(0.5, Math.round(base * 2) / 2));
+    return 4;
+  }, [data.cooldownSec, data.effectiveIntervalSec, data.requestedIntervalSec]);
+
+  const [sliderSec, setSliderSec] = useState<number>(initialSec);
+  const [committedSec, setCommittedSec] = useState<number | null>(data.requestedIntervalSec);
+
+  useEffect(() => {
+    setSliderSec(initialSec);
+    setCommittedSec(data.requestedIntervalSec);
+  }, [initialSec, data.requestedIntervalSec]);
+
+  const activeData = useMemo(
+    () => (committedSec === null && data.requestedIntervalSec === null && sliderSec === initialSec
+      ? data
+      : previewCadenceAt(data, sliderSec)),
+    [committedSec, data, initialSec, sliderSec],
+  );
+
+  const resourceEntries = Object.entries(activeData.resources || {});
+  const clampedByCooldown =
+    activeData.cooldownSec > 0 &&
+    activeData.requestedIntervalSec !== null &&
+    activeData.cooldownSec > activeData.requestedIntervalSec + 1e-6;
+
+  return (
+    <div className="sin-cadence-box">
+      <div className="sin-cadence-slider-row">
+        <div className="sin-cadence-slider-head">
+          <span className="sin-cadence-label">
+            <Clock size={11} />
+            {isKo ? "실전 시전 주기" : "Cast Interval"}
+          </span>
+          <strong className="sin-tabular">
+            {fmtSec(sliderSec)}
+            {clampedByCooldown && (
+              <span className="sin-cadence-floor">
+                {" → "}
+                {isKo
+                  ? `쿨다운 하한 ${fmtSec(activeData.effectiveIntervalSec)}`
+                  : `CD floor ${fmtSec(activeData.effectiveIntervalSec)}`}
+              </span>
+            )}
+          </strong>
+        </div>
+        <input
+          type="range"
+          className="sin-cadence-range"
+          min={0.5}
+          max={15}
+          step={0.5}
+          value={sliderSec}
+          aria-label={isKo ? "실전 사용 주기(초)" : "Practical cast interval in seconds"}
+          onChange={(e) => setSliderSec(Number(e.target.value))}
+          onPointerUp={() => setCommittedSec(sliderSec)}
+          onKeyUp={() => setCommittedSec(sliderSec)}
+        />
+        <div className="sin-cadence-presets">
+          {[1, 2, 4, 8].map((sec) => (
+            <button
+              key={sec}
+              type="button"
+              className={`sin-cadence-preset ${Math.abs(sliderSec - sec) < 0.01 ? "active" : ""}`}
+              onClick={() => {
+                setSliderSec(sec);
+                setCommittedSec(sec);
+              }}
+            >
+              {sec}s
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {activeData.ignite && (
+        <div className="sin-cadence-uptime-card">
+          {activeData.ignite.unmodelled ? (
+            <span className="sin-cadence-note">{activeData.ignite.unmodelled}</span>
+          ) : (
+            <>
+              <div className="sin-cadence-uptime-top">
+                <span>{isKo ? "단일 점화 최대 유지율" : "Single Ignite Max Uptime"}</span>
+                <strong className="sin-tabular gold">
+                  {((activeData.ignite.maxUptime ?? 0) * 100).toFixed(1)}%
+                </strong>
+              </div>
+              <div className="sin-cadence-bar" aria-hidden="true">
+                <div
+                  className="sin-cadence-bar-fill"
+                  style={{ width: `${Math.min(100, (activeData.ignite.maxUptime ?? 0) * 100)}%` }}
+                />
+              </div>
+              <div className="sin-cadence-metrics-grid sin-tabular">
+                <span>
+                  {isKo ? "지속" : "Dur"} {fmtSec(activeData.ignite.durationSec)}
+                </span>
+                <span>
+                  {isKo ? "공백" : "Gap"} {fmtSec(activeData.ignite.gapSec)}
+                </span>
+                {typeof activeData.ignite.pobDPS === "number" && (
+                  <span>
+                    PoB {fmtNum(activeData.ignite.pobDPS)} →{" "}
+                    <strong>{fmtNum(activeData.ignite.intervalDPS)}</strong>
+                  </span>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {activeData.singleDot && (
+        <div className="sin-cadence-uptime-card">
+          <div className="sin-cadence-uptime-top">
+            <span>{isKo ? "단일 지속 피해 최대 유지율" : "Single DoT Max Uptime"}</span>
+            <strong className="sin-tabular gold">
+              {(activeData.singleDot.maxUptime * 100).toFixed(1)}%
+            </strong>
+          </div>
+          <div className="sin-cadence-bar" aria-hidden="true">
+            <div
+              className="sin-cadence-bar-fill"
+              style={{ width: `${Math.min(100, activeData.singleDot.maxUptime * 100)}%` }}
+            />
+          </div>
+          <div className="sin-cadence-metrics-grid sin-tabular">
+            <span>
+              {isKo ? "지속" : "Dur"} {fmtSec(activeData.singleDot.durationSec)}
+            </span>
+            <span>
+              {isKo ? "공백" : "Gap"} {fmtSec(activeData.singleDot.gapSec)}
+            </span>
+            <span>
+              PoB {fmtNum(activeData.singleDot.pobDPS)} →{" "}
+              <strong>{fmtNum(activeData.singleDot.intervalDPS)}</strong>
+            </span>
+          </div>
+        </div>
+      )}
+
+      {resourceEntries.length > 0 && (
+        <div className="sin-cadence-resources">
+          {resourceEntries.map(([pool, info]) => (
+            <div key={pool} className="sin-cadence-res-row sin-tabular">
+              <span className="sin-cadence-res-name">{pool}</span>
+              <span>
+                {isKo ? "1회" : "1x"} {fmtNum(info.costPerUse)}
+                {info.canPayOnce === false && (
+                  <em className="sin-cadence-warn">{isKo ? " (부족)" : " (short)"}</em>
+                )}
+              </span>
+              <span>
+                {isKo ? "평균" : "Avg"} <strong>{fmtNum(info.averagePerSecond)}/s</strong>
+              </span>
+              {typeof info.pobPerSecond === "number" && (
+                <span className="sin-cadence-pob">
+                  PoB {fmtNum(info.pobPerSecond)}/s
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="sin-cadence-scope">
+        {isKo
+          ? "주력 스킬 1회 시전 기준 · 다른 스킬 소모 제외 · PoB 원본 DPS 미변경"
+          : activeData.scope}
+      </div>
+    </div>
+  );
+};
+
+/** PoE 2 스킬별 계산 근거·전투 설정 가정·미모델링 출처 카드 블록 */
+const SinCoverageBlock: React.FC<{
+  data: SinCoverageData;
+  isKo: boolean;
+}> = ({ data, isKo }) => {
+  const rawAssumptions = Object.entries(data.assumedByConfig || {});
+  const questCount = rawAssumptions.filter(([k]) => k.startsWith("quest")).length;
+  const combatAssumptions = rawAssumptions.filter(([k]) => !k.startsWith("quest"));
+  return (
+    <div className="sin-coverage-box">
+      {data.computed.length > 0 && (
+        <div className="sin-coverage-section">
+          <div className="sin-coverage-heading">
+            {isKo ? "직접 계산된 수치" : "Measured Outputs"}
+          </div>
+          <div className="sin-coverage-metrics sin-tabular">
+            {data.computed.slice(0, 6).map((m) => (
+              <div key={m.metric} className="sin-coverage-metric-pill">
+                <span className="k">{m.metric}</span>
+                <strong className="v">{fmtNum(m.value)}</strong>
+                <span className="u">{m.unit}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(combatAssumptions.length > 0 || questCount > 0) && (
+        <div className="sin-coverage-section">
+          <div className="sin-coverage-heading">
+            {isKo ? "전투 설정 가정" : "Config Assumptions"}
+          </div>
+          <div className="sin-coverage-chips">
+            {combatAssumptions.slice(0, 8).map(([k, v]) => (
+              <span key={k} className="sin-coverage-chip">
+                {k}: {String(v)}
+              </span>
+            ))}
+            {questCount > 0 && (
+              <span className="sin-coverage-chip">
+                {isKo
+                  ? `퀘스트 보상 ${questCount}건 활성화`
+                  : `${questCount} quest boon(s) active`}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {data.unmodelled.length > 0 && (
+        <div className="sin-coverage-section">
+          <div className="sin-coverage-heading is-warn">
+            {isKo
+              ? `미반영 · 계산 한계 (${data.unmodelledCount ?? data.unmodelled.length}건)`
+              : `Unmodelled / Limits (${data.unmodelledCount ?? data.unmodelled.length})`}
+          </div>
+          <ul className="sin-coverage-gaps">
+            {data.unmodelled.slice(0, 5).map((g, i) => (
+              <li key={`${g.source}-${i}`}>
+                <span className="sin-gap-source">{g.source}</span>
+                <span className="sin-gap-text">{g.mechanic}</span>
+                {g.affectedMetrics.length > 0 && (
+                  <span className="sin-gap-metrics">{g.affectedMetrics.join(", ")}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const SinAdvisorWidget: React.FC<Props> = ({
   state,
   treeLayout,
-  activeTab = "tree",
-  advisorOpen,
+  activeTab,
+  open,
+  onOpenChange,
+  presence,
+  onPresenceChange,
+  dockSuppressed,
   busy,
+  isSharedSession = false,
   onApplyRecommendation,
+  onUndo,
   onBeforeAsk,
   onFocusTreeNodes,
   onUpdateSinOverlay,
@@ -148,27 +520,59 @@ export const SinAdvisorWidget: React.FC<Props> = ({
   const { translateClass, translateGem, translateNode } = useGameI18n();
   const { openKeyword } = usePoeKeywords();
 
-  const [open, setOpen] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
-  const [bubbleDismissed, setBubbleDismissed] = useState(false);
-  // 자유 드래그 위치 (null이면 기본 우측 하단 앵커 사용)
+  const [menuOpen, setMenuOpen] = useState(false);
   const [customPos, setCustomPos] = useState<SinAnchorPos | null>(() => loadSavedSinAnchor());
   const [isDragging, setIsDragging] = useState(false);
+  const [companionSprites, setCompanionSprites] = useState<Record<SinMood, string> | null>(null);
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== "undefined" ? window.innerWidth : 1440,
     h: typeof window !== "undefined" ? window.innerHeight : 900,
   }));
   const [focus, setFocus] = useState<SinFocus>("auto");
   const [input, setInput] = useState("");
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [commands, setCommands] = useState<SinCommandSpec[]>(
+    () => commandsCache.get(`${state.game}:${lang}`) ?? [],
+  );
+  const [commandsStatus, setCommandsStatus] = useState<"idle" | "loading" | "ready" | "error">(
+    () => (commandsCache.has(`${state.game}:${lang}`) ? "ready" : "idle"),
+  );
+  const [commandsReloadSeq, setCommandsReloadSeq] = useState(0);
   const [asking, setAsking] = useState(false);
   const [mood, setMood] = useState<SinMood>("idle");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [applyingKey, setApplyingKey] = useState<string | null>(null);
-  const [appliedKeys, setAppliedKeys] = useState<Record<string, boolean>>({});
-  const [buildRev, setBuildRev] = useState(0);
+  const [appliedMap, setAppliedMap] = useState<Record<string, AppliedRecord>>({});
+  const [undoingKey, setUndoingKey] = useState<string | null>(null);
+  const [expandedEvidence, setExpandedEvidence] = useState<Record<string, boolean>>({});
+  const [highlightedCardId, setHighlightedCardId] = useState<string | null>(null);
+  // 단일 카드 트리 미리보기: pinnedCardKey가 있으면 고정, 아니면 hoveredCardKey 1개만 표시
+  const [pinnedPreviewKey, setPinnedPreviewKey] = useState<string | null>(null);
+  const [hoveredPreviewKey, setHoveredPreviewKey] = useState<string | null>(null);
+  const [localBuildRev, setLocalBuildRev] = useState(0);
 
+  // 가이드 드로어와 동일한 우측 오버레이 너비 조절·넓게 보기 훅
+  const {
+    width: drawerWidth,
+    dragging: drawerDragging,
+    isWide: drawerWide,
+    toggleWide,
+    resetWidth,
+    handleResizePointerDown,
+  } = useGuideDrawerWidth({
+    storageKey: "pob_sin_drawer_width_v1",
+    defaultWidth: 420,
+    wideWidth: 720,
+    minWidth: 320,
+    wideThreshold: 580,
+  });
+
+  const panelElRef = useRef<HTMLElement>(null);
   const threadRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const cardElMapRef = useRef<Map<string, HTMLElement>>(new Map());
+  const activeAskAbortRef = useRef<AbortController | null>(null);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -179,21 +583,22 @@ export const SinAdvisorWidget: React.FC<Props> = ({
   } | null>(null);
   const suppressClickRef = useRef(false);
 
-  // 언마운트·세션 전환·수동 빌드 수정·진행 중 수동 PATCH 시 이전 비동기 응답 및 자동 적용을 막는 추적 ref
   const mountedRef = useRef(true);
   const sessionIdRef = useRef(state.sessionId);
   const busyRef = useRef(busy);
-  const buildRevRef = useRef(0);
+  const localRevRef = useRef(0);
   const lastStateRef = useRef(state);
   if (lastStateRef.current !== state) {
     lastStateRef.current = state;
-    buildRevRef.current += 1;
+    localRevRef.current += 1;
   }
   sessionIdRef.current = state.sessionId;
   busyRef.current = busy;
 
+  const currentServerRev = state.history?.revision ?? null;
+
   useEffect(() => {
-    setBuildRev(buildRevRef.current);
+    setLocalBuildRev(localRevRef.current);
   }, [state]);
 
   useEffect(() => {
@@ -204,9 +609,68 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     window.addEventListener("resize", onResize);
     return () => {
       mountedRef.current = false;
+      activeAskAbortRef.current?.abort();
       window.removeEventListener("resize", onResize);
     };
   }, []);
+
+  // 동행 모드 선택 시에만 대형 스프라이트(624~813KB) 지연 로드
+  useEffect(() => {
+    if (presence !== "companion" || companionSprites) return;
+    let active = true;
+    void loadCompanionSprites().then((loaded) => {
+      if (active) setCompanionSprites(loaded);
+    });
+    return () => {
+      active = false;
+    };
+  }, [presence, companionSprites]);
+
+  // 명령 카탈로그: 서버 단일 원본(/api/sin/commands)을 game:lang 단위로 1회 로드 (세션/엔진 불필요)
+  useEffect(() => {
+    const cacheKey = `${state.game}:${lang}`;
+    const cached = commandsCache.get(cacheKey);
+    if (cached) {
+      setCommands(cached);
+      setCommandsStatus("ready");
+      return;
+    }
+    setCommands([]);
+    if (!open) {
+      setCommandsStatus("idle");
+      return;
+    }
+    setCommandsStatus("loading");
+    const ctrl = new AbortController();
+    void api
+      .getSinCommands(state.game, lang, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        const list = Array.isArray(res.commands) ? res.commands : [];
+        commandsCache.set(cacheKey, list);
+        setCommands(list);
+        setCommandsStatus("ready");
+      })
+      .catch((err) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (!ctrl.signal.aborted) {
+          setCommandsStatus("error");
+        }
+      });
+    return () => ctrl.abort();
+  }, [state.game, lang, open, commandsReloadSeq]);
+
+  // 메뉴 외부 클릭 시 닫기
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [menuOpen]);
 
   const errorCount = useMemo(
     () => state.validation.findings.filter((f) => f.weight === "error").length,
@@ -217,7 +681,24 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     [state.validation.findings],
   );
 
-  // 트리 레이아웃 ID/이름 빠른 조회 인덱스 (노드·성유 한글명 및 위치 점프용)
+  // BuildState만으로 0ms 즉시 계산되는 빌드 펄스 요약 (엔진 호출 0)
+  const buildPulse = useMemo(() => {
+    const st = state.stats ?? {};
+    const hasFull = Number(st.FullDPS ?? 0) > 0;
+    const dps = hasFull ? st.FullDPS : st.CombinedDPS;
+    const dpsLabel = hasFull ? "Full DPS" : "DPS";
+    const ehp = st.TotalEHP;
+    const pts = state.tree.points;
+    const freePts = Math.max(0, (pts.available ?? 0) - (pts.used ?? 0));
+    const minEleRes = Math.min(
+      Number(st.FireResist ?? 75),
+      Number(st.ColdResist ?? 75),
+      Number(st.LightningResist ?? 75),
+    );
+    const lowRes = Number.isFinite(minEleRes) && minEleRes < 75;
+    return { dps, dpsLabel, ehp, freePts, lowRes };
+  }, [state.stats, state.tree.points]);
+
   const nodeLookups = useMemo(() => {
     const byId = new Map<number, TreeLayoutNode>();
     const byLowerName = new Map<string, TreeLayoutNode>();
@@ -232,83 +713,170 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     return { byId, byLowerName };
   }, [treeLayout]);
 
-  const starterPrompts = useMemo(
-    () =>
-      isKo
-        ? [
-            "화력 올릴 패시브 노드 추천해줘",
-            "주력 스킬 보조 젬 추천해줘",
-            "생존(EHP)·저항 약점 진단해줘",
-            state.game === "poe2" ? "포위 매커니즘 설명해줘" : "감전 매커니즘 설명해줘",
-          ]
-        : [
-            "Recommend passive nodes for more DPS",
-            "Recommend support gems for my main skill",
-            "Diagnose survivability (EHP) and resistance gaps",
-            state.game === "poe2" ? "Explain Surrounded mechanic" : "Explain Shock mechanic",
-          ],
-    [isKo, state.game],
-  );
+  // 현재 탭(activeTab)에 맞는 빠른 실행 칩 3개 (단일 카탈로그 기반, 클릭 시에만 분석 실행)
+  const tabQuickChips = useMemo(() => {
+    const matched = commands.filter((c) => c.tabs?.includes(activeTab));
+    const ordered = matched.length >= 2 ? matched : commands;
+    return ordered.slice(0, 3);
+  }, [commands, activeTab]);
 
-  const buildWelcomeMessage = (): ChatMessage => {
-    const stats = state.stats ?? {};
-    const dpsVal = Number(stats.FullDPS ?? 0) > 0 ? stats.FullDPS : stats.CombinedDPS;
-    const dpsLabel = Number(stats.FullDPS ?? 0) > 0 ? "Full DPS" : "Combined DPS";
-    const ehpVal = stats.TotalEHP;
+  // 슬래시(/) 자동완성 후보 필터
+  const slashMatches = useMemo(() => {
+    if (!input.startsWith("/")) return [];
+    const token = input.slice(1).split(/\s+/)[0].toLowerCase();
+    // 인자를 입력 중인 경우(공백 포함) 자동완성 목록을 닫아 입력을 방해하지 않음
+    if (input.includes(" ")) return [];
+    return commands.filter(
+      (c) =>
+        c.slash.toLowerCase().includes(token) ||
+        c.intent.toLowerCase().includes(token) ||
+        c.label.toLowerCase().includes(token),
+    );
+  }, [commands, input]);
 
-    const welcomeMood: SinMood = errorCount > 0 ? "warning" : "idle";
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashMatches.length, input]);
+
+  const buildWelcomeMessage = useCallback((): ChatMessage => {
     const text = isKo
       ? errorCount > 0
-        ? `추방자여, 현재 빌드(${dpsLabel} ${fmtNum(dpsVal)}, EHP(유효체력) ${fmtNum(ehpVal)})에 치명적 오류 ${errorCount}건이 보이오. 전직 변경이나 패시브·보조 젬·약점 진단 중 무엇을 살펴볼지 명하시오.`
-        : `추방자여, 내가 자네 곁에서 빌드를 살피고 있소. 전직·레벨 변경부터 패시브 노드·보조 젬·성유·약점 진단까지 무엇이든 말하시오.`
+        ? `빌드에서 오류 ${errorCount}건이 감지되었습니다. 아래 항목을 눌러 실측 근거를 확인하거나 '/'로 명령을 고르세요.`
+        : `현재 빌드의 근거를 실측해 보여드립니다. 아래 탭별 빠른 질문이나 '/' 명령으로 원하는 분석만 실행하세요.`
       : errorCount > 0
-        ? `Exile, I sense ${errorCount} critical issue(s) (${dpsLabel} ${fmtNum(dpsVal)}, EHP ${fmtNum(ehpVal)}). Command me to switch ascendancy, check nodes, supports, or diagnose weaknesses.`
-        : `Exile, I watch beside your build. Ask me to switch ascendancy or level, or measure passive nodes, supports, anoints, and weaknesses live in PoB.`;
+        ? `${errorCount} build error(s) detected. Pick an action below or type '/' to inspect measured evidence.`
+        : `Ready to measure your build on demand. Pick a quick action below or type '/' to run a targeted check.`;
 
     return {
       id: `welcome-${state.sessionId}`,
       role: "sin",
       text,
-      mood: welcomeMood,
-      measuredRev: buildRevRef.current,
-      followups: starterPrompts,
+      mood: errorCount > 0 ? "warning" : "idle",
+      measuredRevision: state.history?.revision ?? null,
+      measuredLocalRev: localRevRef.current,
     };
-  };
+  }, [errorCount, isKo, state.history?.revision, state.sessionId]);
 
-  // 세션(빌드)이 바뀌면 대화와 상태를 해당 빌드에 맞게 초기화
+  // 세션(빌드)이 바뀔 때만 대화 초기화 (가이드 드로어 개폐로 초기화되지 않음!)
   useEffect(() => {
-    const initial = buildWelcomeMessage();
-    setMessages([initial]);
+    activeAskAbortRef.current?.abort();
+    setAsking(false);
+    setMessages([buildWelcomeMessage()]);
     setMood(errorCount > 0 ? "warning" : "idle");
-    setAppliedKeys({});
-    setShowHistory(false);
-    setBubbleDismissed(false);
+    setAppliedMap({});
+    setExpandedEvidence({});
+    setPinnedPreviewKey(null);
+    setHoveredPreviewKey(null);
+    setHighlightedCardId(null);
+    setInput("");
+    onUpdateSinOverlay?.(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.sessionId]);
 
-  // 새 메시지 도착 또는 확장 시 최신 대화로 하단 스크롤 (이전 대화 펼침 시에는 맨 위로 올려 숨겼던 대화를 바로 보여줌)
+  // 숨김 모드로 전환 시 트리 미리보기 오버레이 즉시 해제
   useEffect(() => {
-    if (!open) return;
-    const el = threadRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-  }, [messages, asking, open]);
-
-  useEffect(() => {
-    if (!open || !showHistory) return;
-    const el = threadRef.current;
-    if (el) {
-      el.scrollTop = 0;
+    if (presence === "hidden" && !open) {
+      setPinnedPreviewKey(null);
+      setHoveredPreviewKey(null);
+      onUpdateSinOverlay?.(null);
     }
-  }, [showHistory, open]);
+  }, [presence, open, onUpdateSinOverlay]);
 
-  // 확장 시 프롬프트 입력창 포커스
+  // 모든 메시지의 카드 ID -> 추천 객체 맵 (단일 카드 미리보기 & 참조 카드 점프용)
+  const cardByKey = useMemo(() => {
+    const map = new Map<string, SinRecommendation>();
+    for (const msg of messages) {
+      if (!msg.recommendations) continue;
+      msg.recommendations.forEach((rec, idx) => {
+        map.set(cardIdFor(msg.id, idx, rec), rec);
+      });
+    }
+    return map;
+  }, [messages]);
+
+  // 단일 카드 미리보기만 PassiveTreeCanvas에 전달 (추가 Lua 호출 0)
+  const activePreviewKey = hoveredPreviewKey ?? pinnedPreviewKey;
   useEffect(() => {
-    if (open) {
+    if (!onUpdateSinOverlay) return;
+    if (!activePreviewKey) {
+      onUpdateSinOverlay(null);
+      return;
+    }
+    const rec = cardByKey.get(activePreviewKey);
+    if (!rec || rec.kind !== "node") {
+      onUpdateSinOverlay(null);
+      return;
+    }
+    const allIds: number[] = [];
+    if (rec.nodeId) allIds.push(rec.nodeId);
+    for (const pid of rec.pathIds ?? []) {
+      if (!allIds.includes(pid)) allIds.push(pid);
+    }
+    if (allIds.length === 0) {
+      onUpdateSinOverlay(null);
+      return;
+    }
+    const isRefund = rec.applyPayload?.type === "deallocate_node";
+    onUpdateSinOverlay({
+      addIds: isRefund ? [] : allIds,
+      refundIds: isRefund ? allIds : [],
+      rankedTargetIds: rec.nodeId ? [rec.nodeId] : [],
+      visible: true,
+    });
+  }, [activePreviewKey, cardByKey, onUpdateSinOverlay]);
+
+  // 새 메시지 도착 시 하단 스크롤
+  useEffect(() => {
+    if (!open || dockSuppressed) return;
+    const el = threadRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages, asking, open, dockSuppressed]);
+
+  const isMobile = viewport.w <= 860;
+
+  // 가이드 드로어와 동일하게 우측 오버레이 개방 시 워크스페이스 HUD 오프셋만 동기화 (PoB 크기는 고정)
+  useEffect(() => {
+    const parent = panelElRef.current?.parentElement;
+    if (!parent) return;
+    const activeDesktopDrawer = open && !dockSuppressed && !isMobile;
+    if (activeDesktopDrawer) {
+      parent.dataset.drawerOffsetOwner = "sin";
+      parent.style.setProperty("--guide-drawer-offset", `${drawerWidth}px`);
+    } else if (!parent.dataset.drawerOffsetOwner || parent.dataset.drawerOffsetOwner === "sin") {
+      parent.style.removeProperty("--guide-drawer-offset");
+      delete parent.dataset.drawerOffsetOwner;
+    }
+    return () => {
+      if (!parent.dataset.drawerOffsetOwner || parent.dataset.drawerOffsetOwner === "sin") {
+        parent.style.removeProperty("--guide-drawer-offset");
+        delete parent.dataset.drawerOffsetOwner;
+      }
+    };
+  }, [open, dockSuppressed, isMobile, drawerWidth]);
+
+  // 데스크톱 열림 시에만 입력창 포커스 (모바일은 키보드 자동 호출 금지!)
+  useEffect(() => {
+    if (open && !dockSuppressed && !isMobile) {
       const id = window.setTimeout(() => inputRef.current?.focus(), 60);
       return () => window.clearTimeout(id);
     }
-  }, [open]);
+  }, [open, dockSuppressed, isMobile]);
+
+  // Esc 키로 패널 닫기
+  useEffect(() => {
+    if (!open || dockSuppressed) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (menuOpen) {
+          setMenuOpen(false);
+        } else {
+          onOpenChange(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, dockSuppressed, menuOpen, onOpenChange]);
 
   const displayedMood: SinMood = asking
     ? "thinking"
@@ -316,54 +884,84 @@ export const SinAdvisorWidget: React.FC<Props> = ({
       ? "warning"
       : mood;
 
-  const dockHint = useMemo(() => {
-    if (errorCount > 0) {
-      return isKo
-        ? `빌드 오류 ${errorCount}건 감지 · 눌러서 확인`
-        : `${errorCount} build error(s) · click to inspect`;
+  // 직전 응답의 유효 카드(최대 12개)를 서버 참조 해석("2번은 왜?")용으로 추출
+  const collectPreviousCards = useCallback(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === "sin" && m.recommendations && m.recommendations.length > 0) {
+        return m.recommendations.slice(0, 12).map((rec, idx) => ({
+          id: cardIdFor(m.id, idx, rec),
+          kind: rec.kind,
+          title: rec.title,
+        }));
+      }
     }
-    if (cautionCount > 0) {
-      return isKo
-        ? `주의 ${cautionCount}건 · 말을 걸어 조언 구하기`
-        : `${cautionCount} caution(s) · click to ask Sin`;
-    }
-    return isKo
-      ? "전직·노드·보조 젬 조언이 필요하면 말을 거시오."
-      : "Speak if you seek build or ascendancy counsel.";
-  }, [errorCount, cautionCount, isKo]);
+    return [];
+  }, [messages]);
 
-  const handleAsk = async (promptText: string) => {
+  const focusReferencedCard = useCallback((cardId: string) => {
+    setExpandedEvidence((prev) => ({ ...prev, [cardId]: true }));
+    setHighlightedCardId(cardId);
+    const el = cardElMapRef.current.get(cardId);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    window.setTimeout(() => {
+      setHighlightedCardId((cur) => (cur === cardId ? null : cur));
+    }, 2400);
+  }, []);
+
+  const handleAsk = async (
+    promptText: string,
+    opts?: { source?: "user" | "chip" | "slash"; intervalSec?: number },
+  ) => {
     const clean = promptText.trim();
     if (!clean || asking) return;
-    if (!open) setOpen(true);
+    if (!open) onOpenChange(true);
 
     const reqSessionId = state.sessionId;
-    const reqBuildRev = buildRevRef.current;
+    const reqLocalRev = localRevRef.current;
+    const source = opts?.source ?? (clean.startsWith("/") ? "slash" : "user");
+    const previousCards = collectPreviousCards();
 
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       role: "user",
       text: clean,
+      source,
     };
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
     setAsking(true);
     setMood("thinking");
+    setPinnedPreviewKey(null);
+    setHoveredPreviewKey(null);
+
+    activeAskAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    activeAskAbortRef.current = ctrl;
 
     try {
       if (onBeforeAsk) {
         const synced = await onBeforeAsk();
         if (!synced || !mountedRef.current || sessionIdRef.current !== reqSessionId) {
           setAsking(false);
-          setMood("idle");
+          setMood(errorCount > 0 ? "warning" : "idle");
           return;
         }
       }
-      const res: SinAskResponse = await api.askSin(reqSessionId, {
-        prompt: clean,
-        lang,
-        focus,
-      });
+      const res: SinAskResponse = await api.askSin(
+        reqSessionId,
+        {
+          prompt: clean,
+          lang,
+          focus,
+          source,
+          ...(opts?.intervalSec !== undefined ? { intervalSec: opts.intervalSec } : {}),
+          ...(previousCards.length > 0 ? { previousCards } : {}),
+        },
+        ctrl.signal,
+      );
       if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
 
       const nextMood: SinMood =
@@ -372,37 +970,10 @@ export const SinAdvisorWidget: React.FC<Props> = ({
           : "idle";
       const sinMsgId = `s-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const recs = res.recommendations ?? [];
-
-      // 씬이 패시브 노드 추천을 반환하면 현재 노드는 유지한 채 추천 노드·경로를 트리에 자동으로 시안 겹쳐보기 표시
-      if (onUpdateSinOverlay) {
-        const addIds: number[] = [];
-        const refundIds: number[] = [];
-        const rankedTargetIds: number[] = [];
-        for (const r of recs) {
-          if (r.kind !== "node") continue;
-          const pType = r.applyPayload?.type;
-          const allIds: number[] = [];
-          if (r.nodeId) allIds.push(r.nodeId);
-          for (const pid of r.pathIds ?? []) {
-            if (!allIds.includes(pid)) allIds.push(pid);
-          }
-          if (r.nodeId && !rankedTargetIds.includes(r.nodeId)) {
-            rankedTargetIds.push(r.nodeId);
-          }
-          if (pType === "deallocate_node") {
-            for (const id of allIds) {
-              if (!refundIds.includes(id)) refundIds.push(id);
-            }
-          } else {
-            for (const id of allIds) {
-              if (!addIds.includes(id)) addIds.push(id);
-            }
-          }
-        }
-        if (addIds.length > 0 || refundIds.length > 0) {
-          onUpdateSinOverlay({ addIds, refundIds, rankedTargetIds, visible: true });
-        }
-      }
+      const measuredRevision =
+        typeof res.measuredRevision === "number"
+          ? res.measuredRevision
+          : (state.history?.revision ?? null);
 
       setMood(nextMood);
       setMessages((prev) => [
@@ -411,33 +982,61 @@ export const SinAdvisorWidget: React.FC<Props> = ({
           id: sinMsgId,
           role: "sin",
           text: res.reply,
+          prompt: clean,
+          source,
           mood: nextMood,
           intent: res.intent,
-          measuredRev: reqBuildRev,
+          measuredRevision,
+          measuredLocalRev: reqLocalRev,
+          referenceCardId: res.referenceCardId ?? null,
+          ambiguousCandidates: res.ambiguousCandidates ?? [],
           recommendations: recs,
           followups: res.followups ?? [],
         },
       ]);
 
-      // 사용자가 "젬링으로 어센던시 바꿔줘"처럼 명확한 변경 명령을 내렸고 대기 중 빌드가 수동 수정되지 않았을 때만 자동 적용
-      const autoIdx = recs.findIndex(
-        (r) => r.autoApply && r.canApply && r.applyPayload && r.applyPayload.type !== "open_tab",
-      );
+      // "2번은 왜?" 같은 직전 카드 참조 응답 시 해당 카드의 근거 펼치기 + 스크롤 강조
+      if (res.intent === "reference" && res.referenceCardId) {
+        focusReferencedCard(res.referenceCardId);
+      }
+
+      // 안전 규칙: 칩·슬래시·질문형은 자동 적용 금지. 명확한 단일 사용자 캐릭터 명령만 허용.
+      const autoIdx =
+        source === "user"
+          ? recs.findIndex(
+              (r) =>
+                r.autoApply &&
+                r.canApply &&
+                r.applyPayload &&
+                r.applyPayload.type !== "open_tab",
+            )
+          : -1;
       if (
         autoIdx >= 0 &&
         mountedRef.current &&
         !busyRef.current &&
         sessionIdRef.current === reqSessionId &&
-        buildRevRef.current === reqBuildRev
+        localRevRef.current === reqLocalRev
       ) {
         const target = recs[autoIdx];
-        const autoKey = recKey(sinMsgId, autoIdx, target);
+        const autoKey = cardIdFor(sinMsgId, autoIdx, target);
         setApplyingKey(autoKey);
         try {
-          await onApplyRecommendation(target.applyPayload!);
+          const appliedState = await onApplyRecommendation(
+            target.applyPayload!,
+            measuredRevision ?? undefined,
+          );
           if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
-          setAppliedKeys((prev) => ({ ...prev, [autoKey]: true }));
-          setMood("recommend");
+          if (appliedState) {
+            setAppliedMap((prev) => ({
+              ...prev,
+              [autoKey]: {
+                afterRevision: appliedState.history?.revision ?? null,
+                autoApplied: true,
+              },
+            }));
+            setMood("recommend");
+          }
         } catch (applyErr) {
           if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
           const errText = applyErr instanceof Error ? applyErr.message : String(applyErr);
@@ -450,8 +1049,8 @@ export const SinAdvisorWidget: React.FC<Props> = ({
               mood: "warning",
               error: true,
               text: isKo
-                ? `변경 적용 중 오류가 발생했소: ${errText}`
-                : `Failed to apply character change: ${errText}`,
+                ? `변경 적용에 실패했습니다: ${errText}`
+                : `Failed to apply change: ${errText}`,
             },
           ]);
         } finally {
@@ -461,6 +1060,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
         }
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
       if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
       const errText = err instanceof Error ? err.message : String(err);
       setMood("warning");
@@ -472,9 +1072,8 @@ export const SinAdvisorWidget: React.FC<Props> = ({
           mood: "warning",
           error: true,
           text: isKo
-            ? `엔진 측정 중 문제가 발생했소: ${errText}`
+            ? `엔진 측정 중 문제가 발생했습니다: ${errText}`
             : `PoB measurement failed: ${errText}`,
-          followups: starterPrompts.slice(0, 2),
         },
       ]);
     } finally {
@@ -484,22 +1083,46 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     }
   };
 
-  const handleApply = async (key: string, payload: SinApplyPayload) => {
+  const handleApply = async (
+    key: string,
+    payload: SinApplyPayload,
+    expectedRevision?: number | null,
+  ) => {
     if (payload.type === "open_tab") {
       await onApplyRecommendation(payload);
-      // 탭 이동 후 말풍선이 대상 탭의 체크박스·입력창을 가리지 않도록 자동으로 접음
-      setOpen(false);
-      setShowHistory(false);
+      if (isMobile) onOpenChange(false);
       return;
     }
     if (applyingKey || busy) return;
     setApplyingKey(key);
     try {
-      await onApplyRecommendation(payload);
-      setAppliedKeys((prev) => ({ ...prev, [key]: true }));
+      const nextState = await onApplyRecommendation(
+        payload,
+        expectedRevision ?? undefined,
+      );
+      if (!nextState) {
+        throw new Error(
+          t(
+            "변경이 반영되지 않았습니다. 빌드 동기화 상태를 확인 후 다시 시도하세요.",
+            "The change was not applied. Wait for pending edits and try again.",
+          ),
+        );
+      }
+      setAppliedMap((prev) => ({
+        ...prev,
+        [key]: { afterRevision: nextState.history?.revision ?? null },
+      }));
       setMood("recommend");
     } catch (err) {
-      const errText = err instanceof Error ? err.message : String(err);
+      const isConflict = err instanceof ApiError && err.status === 409;
+      const errText = isConflict
+        ? t(
+            "빌드가 그사이 변경되어 적용이 차단되었습니다. 최신 상태로 다시 측정해 주세요.",
+            "Build changed since this measurement (409). Re-run to get updated recommendations.",
+          )
+        : err instanceof Error
+          ? err.message
+          : String(err);
       setMood("warning");
       setMessages((prev) => [
         ...prev,
@@ -508,11 +1131,26 @@ export const SinAdvisorWidget: React.FC<Props> = ({
           role: "sin",
           mood: "warning",
           error: true,
-          text: isKo ? `적용에 실패했소: ${errText}` : `Failed to apply change: ${errText}`,
+          text: errText,
         },
       ]);
     } finally {
       setApplyingKey(null);
+    }
+  };
+
+  const handleUndoApplied = async (key: string) => {
+    if (!onUndo || undoingKey || busy) return;
+    setUndoingKey(key);
+    try {
+      await onUndo();
+      setAppliedMap((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    } finally {
+      setUndoingKey(null);
     }
   };
 
@@ -580,10 +1218,8 @@ export const SinAdvisorWidget: React.FC<Props> = ({
   const resolveHighlightIds = (rec: SinRecommendation): number[] => {
     const ids: number[] = [];
     if (rec.nodeId) ids.push(rec.nodeId);
-    if (rec.pathIds && rec.pathIds.length > 0) {
-      for (const pid of rec.pathIds) {
-        if (!ids.includes(pid)) ids.push(pid);
-      }
+    for (const pid of rec.pathIds ?? []) {
+      if (!ids.includes(pid)) ids.push(pid);
     }
     if (ids.length === 0 && rec.kind === "anoint") {
       const match = nodeLookups.byLowerName.get(rec.title.toLowerCase());
@@ -599,9 +1235,11 @@ export const SinAdvisorWidget: React.FC<Props> = ({
       case "deallocate_node":
         return t("노드 회수", "Refund");
       case "patch_gem":
-        return t("바로 장착", "Socket Gem");
+        return t("바로 장착", "Socket");
       case "equip_anoint":
-        return t("목걸이에 적용", "Anoint");
+        return t("성유 적용", "Anoint");
+      case "patch_config":
+        return t("설정 적용", "Apply Config");
       case "patch_character":
         return t("바로 변경", "Switch");
       case "open_tab":
@@ -614,146 +1252,46 @@ export const SinAdvisorWidget: React.FC<Props> = ({
       case "node":
         return t("패시브", "Node");
       case "support":
-        return t("보조 젬", "Support");
+        return t("젬", "Gem");
       case "anoint":
         return t("성유", "Anoint");
       case "character":
-        return t("전직·캐릭터", "Character");
+        return t("캐릭터", "Character");
       case "insight":
         return t("진단", "Diagnosis");
       case "mechanic":
-        return t("매커니즘", "Mechanic");
+        return t("메커니즘", "Mechanic");
+      case "coverage":
+        return t("계산 근거", "Coverage");
+      case "cadence":
+        return t("사용 주기", "Cadence");
     }
   };
 
-  // 기본 말풍선 모드에서는 가장 최근 1교환만 가볍게 띄우고, '이전 대화' 토글로 전체 기록을 펼침
-  const visibleMessages = useMemo(() => {
-    if (showHistory || messages.length <= 2) return messages;
-    const tail = messages.slice(-2);
-    if (tail[tail.length - 1]?.role === "user") return [tail[tail.length - 1]];
-    return tail;
-  }, [messages, showHistory]);
-
-  const hiddenCount = Math.max(0, messages.length - visibleMessages.length);
-
-  // 현재 씬 본체 크기 및 화면 앵커(발 중심 기준) 계산
-  const figW = open ? 286 : 210;
-  const figH = open ? 202 : 148;
-  // 우측 빌드 어드바이저 드로어가 열려 있을 때 실제 드로어 DOM 좌측 경계를 측정해 겹침 방지
-  const [drawerLeft, setDrawerLeft] = useState<number | null>(null);
-  useEffect(() => {
-    if (!advisorOpen) {
-      setDrawerLeft(null);
-      return;
+  const handleLocateOnTree = (key: string, ids: number[]) => {
+    setPinnedPreviewKey(key);
+    onFocusTreeNodes(ids);
+    if (isMobile) {
+      onOpenChange(false);
     }
-    const measure = () => {
-      const el = document.querySelector(".studio-advisor-drawer, .advisor-drawer");
-      if (el) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width > 0) {
-          setDrawerLeft(Math.round(rect.left));
-          return;
-        }
-      }
-      setDrawerLeft(Math.round(viewport.w - Math.min(460, viewport.w * 0.44)));
-    };
-    measure();
-    const timer = window.setTimeout(measure, 120);
-    window.addEventListener("resize", measure);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener("resize", measure);
-    };
-  }, [advisorOpen, viewport.w]);
+  };
 
-  const rightSafeEdge =
-    advisorOpen && drawerLeft !== null
-      ? Math.max(240, drawerLeft - 10)
-      : viewport.w - 10;
-
+  // 동행(companion) 모드 전용 드래그 핸들러
+  const figW = 168;
+  const figH = 120;
   const defaultAnchor: SinAnchorPos = useMemo(
     () =>
       clampSinAnchor(
-        {
-          cx: rightSafeEdge - figW / 2,
-          bottomY: viewport.h - 10,
-        },
+        { cx: viewport.w - figW / 2 - 14, bottomY: viewport.h - 14 },
         figW,
         figH,
       ),
-    [rightSafeEdge, viewport.h, figW, figH],
+    [viewport.w, viewport.h],
   );
-
   const activeAnchor = useMemo(
     () => (customPos ? clampSinAnchor(customPos, figW, figH) : defaultAnchor),
-    [customPos, defaultAnchor, figW, figH],
+    [customPos, defaultAnchor],
   );
-
-  // 말풍선 뷰포트 안전 배치 계산:
-  // 씬 본체가 중앙/상단/좁은 화면·드로어 개방 상태 어디에 있더라도 컨트롤·본문·입력 캡슐이 화면/사이드바/드로어에 겹치지 않도록 클램프
-  const speechBox = useMemo(() => {
-    const sidebarEl =
-      typeof document !== "undefined" ? document.querySelector(".sidebar") : null;
-    const sidebarRight =
-      sidebarEl && !customPos && advisorOpen
-        ? Math.round(sidebarEl.getBoundingClientRect().right)
-        : 0;
-    const padX = Math.max(12, sidebarRight > 0 && rightSafeEdge - sidebarRight >= 260 ? sidebarRight + 10 : 12);
-    const topSafe = viewport.h >= 640 ? 88 : 54; // 상단 헤더(44px) + 트리 상단 컨트롤(y44~84) 회피
-    const bottomSafe = 14;
-    const maxAvailWidth = Math.max(220, rightSafeEdge - padX);
-    const figGap = figW * 0.34;
-    const spaceLeft = activeAnchor.cx - figGap - padX;
-    const spaceRight = rightSafeEdge - (activeAnchor.cx + figGap);
-
-    const side: "left" | "right" =
-      spaceLeft >= 320 || spaceLeft >= spaceRight ? "left" : "right";
-    const chosenSpace = side === "left" ? spaceLeft : spaceRight;
-
-    const width = open
-      ? Math.round(Math.max(220, Math.min(404, maxAvailWidth, Math.max(220, chosenSpace))))
-      : Math.round(Math.max(210, Math.min(272, maxAvailWidth)));
-
-    let left =
-      side === "left"
-        ? Math.round(activeAnchor.cx - figGap - width)
-        : Math.round(activeAnchor.cx + figGap);
-    left = Math.max(padX, Math.min(Math.max(padX, rightSafeEdge - width), left));
-
-    // 수직 배치: 씬 위쪽 공간과 아래쪽 공간을 실측 비교해 더 넉넉한 쪽으로 펼치고, maxHeight를 뷰포트 안에 엄격 제한
-    // 기본 우하단일 때는 하단 중앙 트리 검색 독(약 62px)과 겹치지 않도록 축소 티저·확장 말풍선 모두 독 위로 살짝 띄움
-    const nearBottom = activeAnchor.bottomY >= viewport.h - 48;
-    const clearTreeDock = !customPos && nearBottom && viewport.w < 1560;
-    const desiredBottom = clearTreeDock
-      ? Math.min(viewport.h - 72, activeAnchor.bottomY - 12)
-      : Math.min(viewport.h - bottomSafe, activeAnchor.bottomY - 8);
-    const spaceUp = desiredBottom - topSafe;
-    const anchorTop = Math.max(topSafe, activeAnchor.bottomY - figH + 8);
-    const spaceDown = viewport.h - bottomSafe - anchorTop;
-
-    const vert: "up" | "down" = spaceUp >= 360 || spaceUp >= spaceDown ? "up" : "down";
-    const maxHeight =
-      vert === "up"
-        ? Math.max(220, Math.min(viewport.h - topSafe - bottomSafe, spaceUp))
-        : Math.max(220, Math.min(viewport.h - topSafe - bottomSafe, spaceDown));
-
-    const style: React.CSSProperties =
-      vert === "up"
-        ? {
-            left: `${left}px`,
-            bottom: `${Math.max(bottomSafe, viewport.h - desiredBottom)}px`,
-            width: `${width}px`,
-            maxHeight: `${Math.round(maxHeight)}px`,
-          }
-        : {
-            left: `${left}px`,
-            top: `${Math.round(anchorTop)}px`,
-            width: `${width}px`,
-            maxHeight: `${Math.round(maxHeight)}px`,
-          };
-
-    return { side, vert, style };
-  }, [activeAnchor, customPos, figH, figW, open, rightSafeEdge, viewport.h, viewport.w]);
 
   const handleFigurePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0) return;
@@ -768,7 +1306,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // 합성 이벤트 무시
+      // 무시
     }
   };
 
@@ -782,12 +1320,9 @@ export const SinAdvisorWidget: React.FC<Props> = ({
       setIsDragging(true);
     }
     if (d.moved) {
-      const next = clampSinAnchor(
-        { cx: d.origCx + dx, bottomY: d.origBottomY + dy },
-        figW,
-        figH,
+      setCustomPos(
+        clampSinAnchor({ cx: d.origCx + dx, bottomY: d.origBottomY + dy }, figW, figH),
       );
-      setCustomPos(next);
     }
   };
 
@@ -806,10 +1341,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
       suppressClickRef.current = true;
       setIsDragging(false);
       const finalPos = clampSinAnchor(
-        {
-          cx: d.origCx + (e.clientX - d.startX),
-          bottomY: d.origBottomY + (e.clientY - d.startY),
-        },
+        { cx: d.origCx + (e.clientX - d.startX), bottomY: d.origBottomY + (e.clientY - d.startY) },
         figW,
         figH,
       );
@@ -817,13 +1349,14 @@ export const SinAdvisorWidget: React.FC<Props> = ({
       try {
         window.localStorage.setItem(SIN_POS_STORAGE_KEY, JSON.stringify(finalPos));
       } catch {
-        // 저장 실패 무시
+        // 무시
       }
     }
   };
 
   const handleResetPosition = () => {
     setCustomPos(null);
+    setMenuOpen(false);
     try {
       window.localStorage.removeItem(SIN_POS_STORAGE_KEY);
     } catch {
@@ -831,621 +1364,894 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     }
   };
 
-  // [트리에서 보기] 클릭 시 강조 노드가 말풍선이나 티저에 가리지 않도록 둘 다 깔끔히 닫고 트리에 집중
-  const handleLocateOnTree = (ids: number[]) => {
-    onFocusTreeNodes(ids);
-    setOpen(false);
-    setBubbleDismissed(true);
+  const selectSlashCommand = (cmd: SinCommandSpec) => {
+    if (cmd.slash === "/cadence" || cmd.slash === "/mechanic" || cmd.slash === "/character") {
+      setInput(`${cmd.slash} `);
+      inputRef.current?.focus();
+    } else {
+      void handleAsk(cmd.slash, { source: "slash" });
+    }
   };
 
-  const isMobile = viewport.w <= 860;
+  if (dockSuppressed) {
+    return null;
+  }
 
-  // 모바일 열린 시트에서 Esc 키로 닫기
-  useEffect(() => {
-    if (!isMobile || !open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isMobile, open]);
-
-  const anchorStyle = {
-    left: `${activeAnchor.cx}px`,
-    top: `${activeAnchor.bottomY}px`,
-  } as React.CSSProperties;
+  const companionSpriteUrl = companionSprites?.[displayedMood] ?? sinPortraitSmUrl;
 
   return (
     <>
-      {/* 모바일(<=860px): 화면 가장자리를 가리지 않는 콤팩트 원형 씬 FAB */}
-      {isMobile ? (
-        !open && !advisorOpen ? (
-          <button
-            type="button"
-            className={`sin-mobile-fab mood-${displayedMood} ${activeTab === "tree" ? "above-tree-dock" : ""}`}
-            onClick={() => setOpen(true)}
-            aria-label={t("씬 (Sin) 조언 열기", "Open Sin Advisor")}
-            title={t("씬 (Sin)과 대화하기", "Speak with Sin")}
-          >
-            <img
-              src={SIN_SPRITE_BY_MOOD[displayedMood]}
-              alt="Sin"
-              className="sin-mobile-fab-img"
-              draggable={false}
-            />
-            {errorCount > 0 && (
-              <span
-                className="sin-error-badge"
-                title={t(`오류 ${errorCount}건`, `${errorCount} errors`)}
-              >
-                {errorCount}
-              </span>
-            )}
-          </button>
-        ) : null
-      ) : (
-        /* 데스크톱(>860px): 기존 사각형 프레임 없는 드래그 가능한 씬 본체 */
-        <div
-          className={`sin-companion-anchor ${open ? "is-open" : ""} ${isDragging ? "is-dragging" : ""}`}
-          style={anchorStyle}
+      {/* 1. 닫힘 상태 런처 — hidden 모드에서는 캔버스에 아무것도 띄우지 않음 */}
+      {!open && presence === "compact" && (
+        <button
+          type="button"
+          className={`sin-compact-orb mood-${displayedMood} ${isMobile && activeTab === "tree" ? "above-tree-dock" : ""}`}
+          onClick={() => onOpenChange(true)}
+          aria-label={t("씬 (Sin) 열기", "Open Sin Copilot")}
+          title={
+            errorCount > 0
+              ? t(`씬 (Sin) · 오류 ${errorCount}건 (Alt+S)`, `Sin · ${errorCount} error(s) (Alt+S)`)
+              : t("씬 (Sin) 빌드 어드바이저 열기 (Alt+S)", "Open Sin Build Advisor (Alt+S)")
+          }
         >
+          <img
+            src={sinPortraitSmUrl}
+            alt="Sin"
+            className="sin-compact-orb-img"
+            width={40}
+            height={40}
+            draggable={false}
+          />
+          {errorCount > 0 && (
+            <span className="sin-orb-badge" aria-label={t(`오류 ${errorCount}건`, `${errorCount} errors`)}>
+              {errorCount}
+            </span>
+          )}
+        </button>
+      )}
+
+      {!open && presence === "companion" && (
+        isMobile ? (
           <button
             type="button"
-            className={`sin-figure-btn ${open ? "is-expanded" : ""} ${isDragging ? "is-dragging" : ""} mood-${displayedMood}`}
-            onPointerDown={handleFigurePointerDown}
-            onPointerMove={handleFigurePointerMove}
-            onPointerUp={handleFigurePointerEnd}
-            onPointerCancel={handleFigurePointerEnd}
-            onClick={() => {
-              if (suppressClickRef.current) {
-                suppressClickRef.current = false;
-                return;
-              }
-              setOpen((v) => !v);
-            }}
-            title={
-              open
-                ? t("클릭: 말풍선 접기 · 드래그: 씬 이동", "Click: close dialogue · Drag: move Sin")
-                : t("클릭: 씬과 대화 · 드래그: 씬 이동", "Click: speak with Sin · Drag: move Sin")
-            }
+            className={`sin-compact-orb mood-${displayedMood} ${activeTab === "tree" ? "above-tree-dock" : ""}`}
+            onClick={() => onOpenChange(true)}
+            aria-label={t("씬 (Sin) 열기", "Open Sin Copilot")}
           >
-            <span className="sin-figure-aura" aria-hidden="true" />
             <img
-              src={SIN_SPRITE_BY_MOOD[displayedMood]}
+              src={sinPortraitSmUrl}
               alt="Sin"
-              className={`sin-figure-sprite mood-${displayedMood}`}
+              className="sin-compact-orb-img"
+              width={40}
+              height={40}
               draggable={false}
             />
-            {!open && (
+            {errorCount > 0 && <span className="sin-orb-badge">{errorCount}</span>}
+          </button>
+        ) : (
+          <div
+            className={`sin-companion-anchor ${isDragging ? "is-dragging" : ""}`}
+            style={{ left: `${activeAnchor.cx}px`, top: `${activeAnchor.bottomY}px` }}
+          >
+            <button
+              type="button"
+              className={`sin-figure-btn is-refined ${isDragging ? "is-dragging" : ""} mood-${displayedMood}`}
+              onPointerDown={handleFigurePointerDown}
+              onPointerMove={handleFigurePointerMove}
+              onPointerUp={handleFigurePointerEnd}
+              onPointerCancel={handleFigurePointerEnd}
+              onClick={() => {
+                if (suppressClickRef.current) {
+                  suppressClickRef.current = false;
+                  return;
+                }
+                onOpenChange(true);
+              }}
+              title={t(
+                "클릭: 씬 열기 · 드래그: 위치 이동 (Alt+S)",
+                "Click: open Sin · Drag: move (Alt+S)",
+              )}
+            >
+              <span className="sin-figure-aura" aria-hidden="true" />
+              <img
+                src={companionSpriteUrl}
+                alt="Sin"
+                className={`sin-figure-sprite mood-${displayedMood}`}
+                draggable={false}
+              />
               <span className="sin-figure-caption">
                 <Sparkles size={10} />
                 <span>{t("씬 (Sin)", "Sin")}</span>
               </span>
-            )}
-            {errorCount > 0 && !open && (
-              <span
-                className="sin-error-badge"
-                title={t(`오류 ${errorCount}건`, `${errorCount} errors`)}
-              >
-                {errorCount}
-              </span>
-            )}
-          </button>
-        </div>
+              {errorCount > 0 && <span className="sin-error-badge">{errorCount}</span>}
+            </button>
+          </div>
+        )
       )}
 
-      {/* 모바일 대화창 열림 시 바깥 탭 닫기용 백드롭 */}
-      {isMobile && open && (
-        <div
-          className="sin-mobile-backdrop"
-          onClick={() => setOpen(false)}
-          aria-hidden="true"
-        />
-      )}
-
-      {/* 유기적 말풍선 대화 컬럼 — 데스크톱은 뷰포트 클램프, 모바일은 풀폭 바텀 시트 */}
-      {(open || (!isMobile && !bubbleDismissed)) && (
-        <div
-          className={`sin-speech-viewport ${isMobile ? "is-mobile-sheet" : `side-${speechBox.side} vert-${speechBox.vert}`} ${isDragging ? "is-dragging" : ""}`}
-          style={isMobile ? undefined : speechBox.style}
+      {/* 2. 현대식 우측 코파일럿 드로어 (가이드 드로어와 동일한 우측 오버레이 · 좌측 경계 드래그 리사이즈 · 모바일 풀스크린) */}
+      {open && (
+        <aside
+          ref={panelElRef}
+          className={`sin-copilot-panel ${drawerDragging ? "is-resizing" : ""}`}
+          style={!isMobile ? { width: `${drawerWidth}px` } : undefined}
+          role="complementary"
+          aria-label={t("씬 (Sin) 빌드 코파일럿", "Sin Build Copilot")}
         >
-          {/* 데스크톱 축소 상태: 인사 말풍선 */}
-          {!isMobile && !open && !bubbleDismissed && (
+          {!isMobile && (
             <div
-              className={`sin-bubble sin-bubble-teaser side-${speechBox.side} mood-${displayedMood}`}
-            >
-              <button
-                type="button"
-                className="sin-teaser-open-btn"
-                onClick={() => setOpen(true)}
-              >
-                <span className="sin-bubble-speaker">{t("씬 (Sin)", "Sin")}</span>
-                <span className="sin-bubble-teaser-text">{dockHint}</span>
-              </button>
-              <button
-                type="button"
-                className="sin-mini-icon-btn sin-teaser-close-btn"
-                aria-label={t("말풍선 닫기", "Dismiss bubble")}
-                onClick={() => setBubbleDismissed(true)}
-              >
-                <X size={11} />
-              </button>
-            </div>
+              className="sin-drawer-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={t("씬 패널 너비 조절", "Resize Sin panel")}
+              title={t(
+                "좌우로 드래그해 크기 조절 (더블클릭: 기본 폭)",
+                "Drag to resize (double-click to reset)",
+              )}
+              onPointerDown={handleResizePointerDown}
+              onDoubleClick={resetWidth}
+            />
           )}
+          {/* 상단 헤더 */}
+          <header className="sin-cp-head">
+            <div className="sin-cp-brand">
+              <div className={`sin-cp-avatar mood-${displayedMood}`}>
+                <img src={sinPortraitSmUrl} alt="Sin" width={32} height={32} draggable={false} />
+              </div>
+              <div className="sin-cp-title-col">
+                <div className="sin-cp-title-row">
+                  <strong>{t("씬 (Sin)", "Sin")}</strong>
+                  <span className={`sin-status-pill mood-${displayedMood}`}>
+                    {asking
+                      ? t("실측 중", "Measuring")
+                      : errorCount > 0
+                        ? t(`오류 ${errorCount}건`, `${errorCount} errors`)
+                        : cautionCount > 0
+                          ? t(`주의 ${cautionCount}건`, `${cautionCount} cautions`)
+                          : t("정상", "Healthy")}
+                  </span>
+                </div>
+                <span className="sin-cp-sub">
+                  {state.game === "poe2" ? "PoE 2" : "PoE 1"} · {t("PoB 실측 근거 어드바이저", "PoB Evidence Advisor")}
+                </span>
+              </div>
+            </div>
 
-          {/* 확장 상태: 상단 컨트롤 + 스크롤 말풍선 스트림 + 하단 플로팅 프롬프트 캡슐 */}
-          {open && (
-            <div
-              className="sin-dialogue-stage"
-              role="region"
-              aria-label={t("씬 말풍선 대화", "Sin Dialogue")}
-            >
-              {/* 상단 미니 컨트롤 — 모바일은 씬 초상화 헤더 통합 */}
-              <div className="sin-floating-controls">
-                {isMobile && (
-                  <div className="sin-mobile-sheet-brand">
-                    <img
-                      src={SIN_SPRITE_BY_MOOD[displayedMood]}
-                      alt="Sin"
-                      className="sin-mobile-sheet-avatar"
-                    />
-                    <div className="sin-mobile-sheet-title">
-                      <strong>{t("씬 (Sin)", "Sin")}</strong>
-                      <span>{t("PoB 실측 조언", "PoB Advisor")}</span>
-                    </div>
+            <div className="sin-cp-head-actions">
+              {/* 명시적 더보기(⋯) 메뉴 — 숨김/컴팩트/동행 전환 (hover 전용 금지) */}
+              <div className="sin-cp-menu-wrap" ref={menuRef}>
+                <button
+                  type="button"
+                  className={`sin-cp-icon-btn ${menuOpen ? "active" : ""}`}
+                  aria-label={t("씬 표시 설정 및 메뉴", "Sin display & menu")}
+                  aria-expanded={menuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setMenuOpen((v) => !v)}
+                >
+                  <MoreHorizontal size={15} />
+                </button>
+                {menuOpen && (
+                  <div className="sin-cp-menu" role="menu">
+                    <div className="sin-cp-menu-label">{t("씬 표시 모드", "Sin Presence")}</div>
+                    {(
+                      [
+                        [
+                          "hidden",
+                          t("씬 숨기기 (상단 아이콘만)", "Hide Sin (Toolbar only)"),
+                          EyeOff,
+                        ],
+                        [
+                          "compact",
+                          t("컴팩트 오브 (기본)", "Compact Orb (Default)"),
+                          Eye,
+                        ],
+                        [
+                          "companion",
+                          t("동행 스프라이트", "Companion Sprite"),
+                          Sparkles,
+                        ],
+                      ] as Array<[SinPresenceMode, string, typeof Eye]>
+                    ).map(([mode, label, Icon]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={presence === mode}
+                        className={`sin-cp-menu-item ${presence === mode ? "active" : ""}`}
+                        onClick={() => {
+                          onPresenceChange(mode);
+                          setMenuOpen(false);
+                          if (mode === "hidden") {
+                            onOpenChange(false);
+                          }
+                        }}
+                      >
+                        <Icon size={13} />
+                        <span>{label}</span>
+                        {presence === mode && <Check size={12} className="sin-menu-check" />}
+                      </button>
+                    ))}
+
+                    <div className="sin-cp-menu-sep" />
+
+                    {presence === "companion" && customPos && !isMobile && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="sin-cp-menu-item"
+                        onClick={handleResetPosition}
+                      >
+                        <Move size={13} />
+                        <span>{t("씬 위치 초기화", "Reset Position")}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="sin-cp-menu-item"
+                      onClick={() => {
+                        setMessages([buildWelcomeMessage()]);
+                        setMood(errorCount > 0 ? "warning" : "idle");
+                        setAppliedMap({});
+                        setPinnedPreviewKey(null);
+                        setHoveredPreviewKey(null);
+                        onUpdateSinOverlay?.(null);
+                        setMenuOpen(false);
+                      }}
+                    >
+                      <RotateCcw size={13} />
+                      <span>{t("대화 초기화", "Reset Conversation")}</span>
+                    </button>
                   </div>
                 )}
-                <div className="sin-floating-controls-btns">
-                  {messages.length > 2 && (
-                    <button
-                      type="button"
-                      className={`sin-float-pill ${showHistory ? "active" : ""}`}
-                      onClick={() => setShowHistory((v) => !v)}
-                    >
-                      <History size={11} />
-                      <span>
-                        {showHistory
-                          ? t("최근만", "Latest")
-                          : t(`이전 +${hiddenCount}`, `History +${hiddenCount}`)}
-                      </span>
-                    </button>
-                  )}
-                  {!isMobile && customPos && (
-                    <button
-                      type="button"
-                      className="sin-float-pill"
-                      title={t("씬을 우측 하단 기본 위치로 되돌리기", "Reset Sin to default corner")}
-                      onClick={handleResetPosition}
-                    >
-                      <Move size={11} />
-                      <span>{t("위치 초기화", "Reset Pos")}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="sin-float-pill"
-                    title={t("대화 초기화", "Reset conversation")}
-                    onClick={() => {
-                      setMessages([buildWelcomeMessage()]);
-                      setMood(errorCount > 0 ? "warning" : "idle");
-                      setShowHistory(false);
-                      onUpdateSinOverlay?.(null);
-                    }}
-                  >
-                    <RotateCcw size={11} />
-                    <span>{t("초기화", "Reset")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="sin-float-pill"
-                    title={t("말풍선 접기", "Close dialogue")}
-                    onClick={() => setOpen(false)}
-                  >
-                    <X size={11} />
-                    <span>{t("접기", "Close")}</span>
-                  </button>
-                </div>
               </div>
 
-              {/* 말풍선 스레드 — 남은 높이에 맞춰 자동 스크롤 */}
-              <div className="sin-bubble-stream" ref={threadRef}>
-                {visibleMessages.map((msg, idx) => {
-                  const isLastVisible = idx === visibleMessages.length - 1;
-                  const isLatestSin = msg.role === "sin" && isLastVisible && !asking;
-                  // 해당 응답이 생성된 이후 빌드가 어떤 경로로든 수정되었으면 과거 적용 카드는 재질문 필요 처리
-                  const isMsgStale =
-                    msg.measuredRev !== undefined && msg.measuredRev !== buildRev;
+              {!isMobile && (
+                <button
+                  type="button"
+                  className="sin-cp-icon-btn"
+                  aria-label={drawerWide ? t("기본 폭으로", "Dock width") : t("넓게 보기", "Wide panel")}
+                  title={drawerWide ? t("기본 폭으로", "Dock width") : t("넓게 보기", "Wide panel")}
+                  onClick={toggleWide}
+                >
+                  {drawerWide ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+                </button>
+              )}
 
-                  if (msg.role === "user") {
-                    return (
-                      <div key={msg.id} className="sin-bubble-row is-user">
-                        <div className="sin-user-bubble">{msg.text}</div>
-                      </div>
-                    );
+              <button
+                type="button"
+                className="sin-cp-icon-btn"
+                aria-label={t("씬 패널 닫기", "Close Sin Panel")}
+                title={t("닫기 (Esc)", "Close (Esc)")}
+                onClick={() => onOpenChange(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+          </header>
+
+          {/* 빌드 펄스 바 — 이미 로드된 BuildState만 사용 (엔진 호출 0) */}
+          <div className="sin-pulse-strip sin-tabular" aria-label={t("현재 빌드 요약", "Current build pulse")}>
+            <div className="sin-pulse-cell">
+              <span className="k">{buildPulse.dpsLabel}</span>
+              <strong className="v gold">{fmtNum(buildPulse.dps)}</strong>
+            </div>
+            <div className="sin-pulse-cell">
+              <span className="k">EHP</span>
+              <strong className="v">{fmtNum(buildPulse.ehp)}</strong>
+            </div>
+            <div className="sin-pulse-cell">
+              <span className="k">{t("잔여 pt", "Free pt")}</span>
+              <strong className="v">{buildPulse.freePts}</strong>
+            </div>
+            <div className="sin-pulse-cell">
+              <span className="k">{t("저항", "Res")}</span>
+              <strong className={`v ${buildPulse.lowRes ? "warn" : "ok"}`}>
+                {buildPulse.lowRes ? t("부족", "Low") : t("충족", "Cap")}
+              </strong>
+            </div>
+          </div>
+
+          {/* 탭 문맥별 빠른 실행 칩 (서버 단일 원본 카탈로그 · 명시적 클릭 시에만 분석) */}
+          <div className="sin-quick-strip" role="group" aria-label={t("빠른 실측 명령", "Quick actions")}>
+            {commandsStatus === "loading" && tabQuickChips.length === 0 ? (
+              <span className="sin-quick-status">
+                <Loader2 size={11} className="spin" />
+                <span>{t("명령 목록 불러오는 중...", "Loading commands...")}</span>
+              </span>
+            ) : commandsStatus === "error" && tabQuickChips.length === 0 ? (
+              <span className="sin-quick-status is-err">
+                <span>{t("명령 목록을 불러오지 못했습니다.", "Could not load commands.")}</span>
+                <button
+                  type="button"
+                  className="sin-quick-retry"
+                  onClick={() => setCommandsReloadSeq((n) => n + 1)}
+                >
+                  {t("재시도", "Retry")}
+                </button>
+              </span>
+            ) : (
+              tabQuickChips.map((cmd) => (
+                <button
+                  key={cmd.slash}
+                  type="button"
+                  className="sin-quick-chip"
+                  disabled={asking}
+                  onClick={() =>
+                    void handleAsk(cmd.slash === "/cadence" ? "/cadence 4" : cmd.slash, {
+                      source: "chip",
+                    })
                   }
+                  title={cmd.example}
+                >
+                  <span className="sin-quick-slash">{cmd.slash}</span>
+                  <span>{cmd.label}</span>
+                </button>
+              ))
+            )}
+          </div>
 
-                  return (
-                    <div
-                      key={msg.id}
-                      className={`sin-bubble-row is-sin ${isLastVisible && !asking ? "has-tail" : ""}`}
-                    >
-                      <div
-                        className={`sin-bubble sin-reply-bubble mood-${msg.mood ?? "idle"} ${msg.error ? "is-error" : ""}`}
-                      >
-                        <div className="sin-bubble-head">
-                          <span className="sin-bubble-speaker">{t("씬 (Sin)", "Sin")}</span>
-                          <span className="sin-bubble-meta">
-                            {isMsgStale
-                              ? t("이전 빌드 기준", "Previous state")
-                              : `${state.game === "poe2" ? "PoE 2" : "PoE 1"} · ${t("PoB 실측", "PoB")}`}
-                          </span>
-                        </div>
+          {/* 대화 & 근거 카드 스트림 */}
+          <div className="sin-cp-stream" ref={threadRef}>
+            {messages.map((msg, idx) => {
+              const isLast = idx === messages.length - 1;
+              const isLatestSin = msg.role === "sin" && isLast && !asking;
+              const isStale =
+                msg.role === "sin" &&
+                ((msg.measuredRevision !== null &&
+                  msg.measuredRevision !== undefined &&
+                  currentServerRev !== null &&
+                  msg.measuredRevision !== currentServerRev) ||
+                  (msg.measuredRevision === null &&
+                    msg.measuredLocalRev !== undefined &&
+                    msg.measuredLocalRev !== localBuildRev));
 
-                        <div className="sin-bubble-body">
-                          {msg.text
-                            .replace(/\r\n/g, "\n")
-                            .split("\n")
-                            .map((line, lIdx) => (
-                              <React.Fragment key={lIdx}>
-                                {lIdx > 0 && <br />}
-                                <PoeKeywordText
-                                  game={state.game}
-                                  text={line}
-                                  useKo={isKo}
-                                  parseBrackets={msg.intent === "mechanic"}
-                                />
-                              </React.Fragment>
-                            ))}
-                        </div>
+              if (msg.role === "user") {
+                return (
+                  <div key={msg.id} className="sin-msg-user-row">
+                    <div className="sin-msg-user">{msg.text}</div>
+                  </div>
+                );
+              }
 
-                        {/* 말풍선 내부 실측 추천 카드 */}
-                        {msg.recommendations && msg.recommendations.length > 0 && (
-                          <div className="sin-rec-list">
-                            {msg.recommendations.map((rec, rIdx) => {
-                              const key = recKey(msg.id, rIdx, rec);
-                              const isApplied = Boolean(appliedKeys[key]);
-                              const isApplying = applyingKey === key;
-                              const { primary, secondary } = renderRecTitle(rec);
-                              const dpsStr = fmtDelta(rec.dpsDeltaPct);
-                              const ehpStr = fmtDelta(rec.ehpDeltaPct);
-                              const highlightIds = resolveHighlightIds(rec);
-                              const removeTr = rec.removeGem
-                                ? translateGem(state.game, rec.removeGem).text
-                                : null;
-
-                              // 포인트당 효율(1pt/2pt/3pt) 비교를 돕기 위해 다중 포인트 노드에 1pt당 DPS 힌트 표시
-                              const perPtHint =
-                                rec.kind === "node" &&
-                                typeof rec.points === "number" &&
-                                rec.points > 1 &&
-                                typeof rec.dpsDeltaPct === "number" &&
-                                rec.dpsDeltaPct > 0.1
-                                  ? t(
-                                      `1pt당 +${(rec.dpsDeltaPct / rec.points).toFixed(1)}%`,
-                                      `+${(rec.dpsDeltaPct / rec.points).toFixed(1)}%/pt`,
-                                    )
-                                  : null;
-
-                              return (
-                                <article
-                                  key={key}
-                                  className={`sin-rec-card kind-${rec.kind} ${rec.severity ? `sev-${rec.severity}` : ""} ${isApplied ? "is-applied" : ""} ${!isApplied && isMsgStale ? "is-stale" : ""}`}
-                                >
-                                  <div className="sin-rec-top">
-                                    <div className="sin-rec-icon-box">
-                                      {rec.iconUrl ? (
-                                        <img
-                                          src={rec.iconUrl}
-                                          alt=""
-                                          className="sin-rec-gem-icon"
-                                          loading="lazy"
-                                        />
-                                      ) : rec.kind === "node" ? (
-                                        <GitBranch size={14} />
-                                      ) : rec.kind === "support" ? (
-                                        <Gem size={14} />
-                                      ) : rec.kind === "anoint" ? (
-                                        <Sparkles size={14} />
-                                      ) : rec.kind === "character" ? (
-                                        <Crown size={14} />
-                                      ) : rec.kind === "mechanic" ? (
-                                        <BookOpen size={14} />
-                                      ) : rec.severity === "error" ? (
-                                        <ShieldAlert size={14} />
-                                      ) : (
-                                        <AlertTriangle size={14} />
-                                      )}
-                                    </div>
-
-                                    <div className="sin-rec-info">
-                                      <div className="sin-rec-title-line">
-                                        <span className={`sin-rec-kind-pill kind-${rec.kind}`}>
-                                          {kindLabel(rec.kind)}
-                                        </span>
-                                        <strong className="sin-rec-title">{primary}</strong>
-                                        {secondary && (
-                                          <span className="sin-rec-title-en">{secondary}</span>
-                                        )}
-                                        {isKo &&
-                                          rec.kind === "mechanic" &&
-                                          rec.definitionLang === "en" && (
-                                            <span className="poe-kw-en-badge">EN 원문</span>
-                                          )}
-                                        {typeof rec.points === "number" && rec.points > 0 && (
-                                          <span className="sin-rec-pts">{rec.points} pt</span>
-                                        )}
-                                      </div>
-
-                                      {removeTr && (
-                                        <div className="sin-rec-swap">
-                                          <span>{t("교체", "Swap")}:</span>
-                                          <span className="sin-rec-swap-old">{removeTr}</span>
-                                          <ArrowRight size={11} />
-                                          <span className="sin-rec-swap-new">{primary}</span>
-                                        </div>
-                                      )}
-
-                                      {rec.kind === "mechanic" && rec.subtitle ? (
-                                        <div className="sin-mech-def">
-                                          {rec.subtitle
-                                            .replace(/\r\n/g, "\n")
-                                            .split(/\n{2,}/)
-                                            .map((para) => para.trim())
-                                            .filter(Boolean)
-                                            .map((para, pIdx) => (
-                                              <p key={pIdx} className="sin-mech-para">
-                                                {para.split("\n").map((line, lIdx) => (
-                                                  <React.Fragment key={lIdx}>
-                                                    {lIdx > 0 && <br />}
-                                                    <PoeKeywordText
-                                                      game={state.game}
-                                                      text={line}
-                                                      useKo={isKo && rec.definitionLang !== "en"}
-                                                      parseBrackets
-                                                      excludeKeywordId={rec.keywordId}
-                                                    />
-                                                  </React.Fragment>
-                                                ))}
-                                              </p>
-                                            ))}
-                                        </div>
-                                      ) : (rec.subtitle || perPtHint) ? (
-                                        <div className="sin-rec-sub">
-                                          {rec.subtitle}
-                                          {rec.subtitle && perPtHint ? " · " : ""}
-                                          {perPtHint}
-                                        </div>
-                                      ) : null}
-
-                                      {rec.buildContext && (
-                                        <div className="sin-mech-build-ctx">
-                                          {rec.buildContext}
-                                        </div>
-                                      )}
-
-                                      {rec.relatedKeywords && rec.relatedKeywords.length > 0 && (
-                                        <div className="sin-mech-related-row">
-                                          <span className="sin-mech-related-label">
-                                            {t("연관:", "Related:")}
-                                          </span>
-                                          {rec.relatedKeywords.slice(0, 5).map((rel) => (
-                                            <button
-                                              key={rel.id}
-                                              type="button"
-                                              className="sin-mech-related-pill"
-                                              disabled={asking}
-                                              onClick={() =>
-                                                void handleAsk(
-                                                  isKo
-                                                    ? `${rel.id} 메커니즘 설명해줘`
-                                                    : `Explain ${rel.id}`,
-                                                )
-                                              }
-                                            >
-                                              {rel.label}
-                                            </button>
-                                          ))}
-                                        </div>
-                                      )}
-                                    </div>
-                                  </div>
-
-                                  <div className="sin-rec-foot">
-                                    <div className="sin-rec-deltas">
-                                      {dpsStr && (
-                                        <span
-                                          className={`sin-delta-pill ${(rec.dpsDeltaPct ?? 0) >= 0 ? "is-pos" : "is-neg"}`}
-                                        >
-                                          DPS {dpsStr}
-                                        </span>
-                                      )}
-                                      {ehpStr && (
-                                        <span
-                                          className={`sin-delta-pill is-ehp ${(rec.ehpDeltaPct ?? 0) >= 0 ? "is-pos" : "is-neg"}`}
-                                        >
-                                          {t("EHP(유효체력)", "EHP")} {ehpStr}
-                                        </span>
-                                      )}
-                                    </div>
-
-                                    <div className="sin-rec-actions">
-                                      {rec.kind === "mechanic" &&
-                                        state.game === "poe2" &&
-                                        rec.keywordId && (
-                                          <button
-                                            type="button"
-                                            className="sin-act-btn is-secondary"
-                                            data-kw-trigger="1"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              openKeyword(rec.keywordId!, e.currentTarget, {
-                                                forceEn: !isKo,
-                                                depth: -1,
-                                              });
-                                            }}
-                                          >
-                                            <BookOpen size={11} />
-                                            <span>{t("공식 팝업", "Glossary")}</span>
-                                          </button>
-                                        )}
-                                      {highlightIds.length > 0 && (
-                                        <button
-                                          type="button"
-                                          className="sin-act-btn is-secondary"
-                                          onClick={() => handleLocateOnTree(highlightIds)}
-                                        >
-                                          <Compass size={11} />
-                                          <span>{t("트리에서 보기", "Locate")}</span>
-                                        </button>
-                                      )}
-                                      {rec.applyPayload?.type === "open_tab" && (
-                                        <button
-                                          type="button"
-                                          className="sin-act-btn is-secondary"
-                                          onClick={() => void handleApply(key, rec.applyPayload!)}
-                                        >
-                                          <ExternalLink size={11} />
-                                          <span>{getApplyLabel(rec.applyPayload)}</span>
-                                        </button>
-                                      )}
-                                      {rec.canApply &&
-                                        rec.applyPayload &&
-                                        rec.applyPayload.type !== "open_tab" && (
-                                          <button
-                                            type="button"
-                                            className={`sin-act-btn ${isApplied ? "is-done" : "is-primary"}`}
-                                            disabled={
-                                              isApplying || busy || isApplied || isMsgStale
-                                            }
-                                            title={
-                                              !isApplied && isMsgStale
-                                                ? t(
-                                                    "이 추천 이후 빌드가 변경되었습니다. 새로 질문해 최신 실측 결과를 확인하세요.",
-                                                    "Build changed since this reply. Ask again for refreshed measurements.",
-                                                  )
-                                                : undefined
-                                            }
-                                            onClick={() =>
-                                              void handleApply(key, rec.applyPayload!)
-                                            }
-                                          >
-                                            {isApplying ? (
-                                              <Loader2 size={11} className="spin" />
-                                            ) : isApplied ? (
-                                              <Check size={11} />
-                                            ) : (
-                                              <Sparkles size={11} />
-                                            )}
-                                            <span>
-                                              {isApplied
-                                                ? rec.autoApply
-                                                  ? t("자동 적용됨", "Auto-applied")
-                                                  : t("적용됨", "Applied")
-                                                : isMsgStale
-                                                  ? t("재질문 필요", "Re-ask")
-                                                  : getApplyLabel(rec.applyPayload)}
-                                            </span>
-                                          </button>
-                                        )}
-                                    </div>
-                                  </div>
-                                </article>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      {/* 최신 말풍선 아래 가볍게 뜨는 후속 질문 칩 */}
-                      {isLatestSin && msg.followups && msg.followups.length > 0 && (
-                        <div className="sin-followups">
-                          {msg.followups.map((q) => (
-                            <button
-                              key={q}
-                              type="button"
-                              className="sin-chip"
-                              onClick={() => void handleAsk(q)}
-                            >
-                              {q}
-                            </button>
-                          ))}
-                        </div>
+              return (
+                <div key={msg.id} className="sin-msg-sin-row">
+                  <div className={`sin-msg-sin ${msg.error ? "is-error" : ""}`}>
+                    <div className="sin-msg-sin-meta">
+                      <span>{t("씬 (Sin)", "Sin")}</span>
+                      <span className={`sin-msg-rev ${isStale ? "is-stale" : ""}`}>
+                        {isStale ? t("빌드 변경됨", "Build changed") : t("PoB 실측", "PoB measured")}
+                      </span>
+                      {isStale && msg.prompt && (
+                        <button
+                          type="button"
+                          className="sin-reask-btn"
+                          disabled={asking}
+                          onClick={() => void handleAsk(msg.prompt!, { source: "chip" })}
+                        >
+                          <RotateCcw size={10} />
+                          <span>{t("재측정", "Re-run")}</span>
+                        </button>
                       )}
                     </div>
-                  );
-                })}
 
-                {asking && (
-                  <div className="sin-bubble-row is-sin has-tail">
-                    <div className="sin-bubble sin-reply-bubble sin-thinking-bubble mood-thinking">
-                      <Loader2 size={13} className="spin" />
-                      <span>
-                        {t("씬이 영혼의 저울로 실측하는 중...", "Sin is measuring in PoB...")}
-                      </span>
+                    <div className="sin-msg-body">
+                      {msg.text
+                        .replace(/\r\n/g, "\n")
+                        .split("\n")
+                        .map((line, lIdx) => (
+                          <React.Fragment key={lIdx}>
+                            {lIdx > 0 && <br />}
+                            <PoeKeywordText
+                              game={state.game}
+                              text={line}
+                              useKo={isKo}
+                              parseBrackets={msg.intent === "mechanic"}
+                            />
+                          </React.Fragment>
+                        ))}
                     </div>
+
+                    {/* 모호한 질문 시 최대 2개 명확화 후보 버튼 */}
+                    {msg.ambiguousCandidates && msg.ambiguousCandidates.length > 0 && (
+                      <div className="sin-ambiguous-row">
+                        {msg.ambiguousCandidates.slice(0, 2).map((cand) => (
+                          <button
+                            key={cand.prompt}
+                            type="button"
+                            className="sin-ambiguous-btn"
+                            disabled={asking}
+                            onClick={() => void handleAsk(cand.prompt, { source: "chip" })}
+                          >
+                            <span>{cand.label}</span>
+                            <ArrowRight size={11} />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* 구조화 4단 카드: 결론 → 전후 수치/위젯 → 근거 펼치기 → 미리보기·적용 */}
+                    {msg.recommendations && msg.recommendations.length > 0 && (
+                      <div className="sin-card-list">
+                        {msg.recommendations.map((rec, rIdx) => {
+                          const key = cardIdFor(msg.id, rIdx, rec);
+                          const applied = appliedMap[key];
+                          const isApplied = Boolean(applied);
+                          const canUndoCard =
+                            Boolean(onUndo) &&
+                            !isSharedSession &&
+                            isApplied &&
+                            applied.afterRevision !== null &&
+                            currentServerRev === applied.afterRevision;
+                          const isApplying = applyingKey === key;
+                          const isUndoing = undoingKey === key;
+                          const { primary, secondary } = renderRecTitle(rec);
+                          const dpsStr = fmtDelta(rec.dpsDeltaPct);
+                          const ehpStr = fmtDelta(rec.ehpDeltaPct);
+                          const highlightIds = resolveHighlightIds(rec);
+                          const isNodePreview = rec.kind === "node" && highlightIds.length > 0;
+                          const isPreviewActive = activePreviewKey === key;
+                          const removeTr = rec.removeGem
+                            ? translateGem(state.game, rec.removeGem).text
+                            : null;
+                          const hasEvidence = Boolean(
+                            rec.evidence &&
+                              ((rec.evidence.sources?.length ?? 0) > 0 ||
+                                (rec.evidence.assumptions?.length ?? 0) > 0 ||
+                                (rec.evidence.limitations?.length ?? 0) > 0),
+                          );
+                          const evidenceOpen = Boolean(expandedEvidence[key]);
+
+                          const perPtHint =
+                            rec.kind === "node" &&
+                            typeof rec.points === "number" &&
+                            rec.points > 1 &&
+                            typeof rec.dpsDeltaPct === "number" &&
+                            rec.dpsDeltaPct > 0.1
+                              ? t(
+                                  `1pt당 +${(rec.dpsDeltaPct / rec.points).toFixed(1)}%`,
+                                  `+${(rec.dpsDeltaPct / rec.points).toFixed(1)}%/pt`,
+                                )
+                              : null;
+
+                          return (
+                            <article
+                              key={key}
+                              ref={(el) => {
+                                if (el) cardElMapRef.current.set(key, el);
+                                else cardElMapRef.current.delete(key);
+                              }}
+                              className={`sin-card kind-${rec.kind} ${rec.severity ? `sev-${rec.severity}` : ""} ${isApplied ? "is-applied" : ""} ${!isApplied && isStale ? "is-stale" : ""} ${isPreviewActive ? "is-previewing" : ""} ${highlightedCardId === key ? "is-ref-flash" : ""}`}
+                              onMouseEnter={() => {
+                                if (isNodePreview) setHoveredPreviewKey(key);
+                              }}
+                              onMouseLeave={() => {
+                                if (hoveredPreviewKey === key) setHoveredPreviewKey(null);
+                              }}
+                              onFocus={() => {
+                                if (isNodePreview) setHoveredPreviewKey(key);
+                              }}
+                              onBlur={() => {
+                                if (hoveredPreviewKey === key) setHoveredPreviewKey(null);
+                              }}
+                            >
+                              {/* [1] 결론 헤더 */}
+                              <div className="sin-card-head">
+                                <div className="sin-card-icon">
+                                  {rec.iconUrl ? (
+                                    <img src={rec.iconUrl} alt="" loading="lazy" />
+                                  ) : rec.kind === "node" ? (
+                                    <GitBranch size={13} />
+                                  ) : rec.kind === "support" ? (
+                                    <Gem size={13} />
+                                  ) : rec.kind === "anoint" ? (
+                                    <Sparkles size={13} />
+                                  ) : rec.kind === "character" ? (
+                                    <Crown size={13} />
+                                  ) : rec.kind === "mechanic" ? (
+                                    <BookOpen size={13} />
+                                  ) : rec.kind === "coverage" ? (
+                                    <Layers size={13} />
+                                  ) : rec.kind === "cadence" ? (
+                                    <Clock size={13} />
+                                  ) : rec.severity === "error" ? (
+                                    <ShieldAlert size={13} />
+                                  ) : (
+                                    <AlertTriangle size={13} />
+                                  )}
+                                </div>
+                                <div className="sin-card-title-wrap">
+                                  <div className="sin-card-title-row">
+                                    <span className={`sin-kind-tag kind-${rec.kind}`}>
+                                      {kindLabel(rec.kind)}
+                                    </span>
+                                    <strong className="sin-card-title">{primary}</strong>
+                                    {typeof rec.points === "number" && rec.points > 0 && (
+                                      <span className="sin-pts-tag sin-tabular">{rec.points}pt</span>
+                                    )}
+                                  </div>
+                                  {secondary && <span className="sin-card-en">{secondary}</span>}
+                                </div>
+                              </div>
+
+                              {/* [2] 전/후 수치 · 교체 · 전용 위젯 */}
+                              {removeTr && (
+                                <div className="sin-card-swap">
+                                  <span className="old">{removeTr}</span>
+                                  <ArrowRight size={11} />
+                                  <span className="new">{primary}</span>
+                                </div>
+                              )}
+
+                              {(dpsStr || ehpStr || perPtHint) && (
+                                <div className="sin-card-deltas sin-tabular">
+                                  {dpsStr && (
+                                    <span className={`sin-metric-badge ${(rec.dpsDeltaPct ?? 0) >= 0 ? "is-pos" : "is-neg"}`}>
+                                      DPS {dpsStr}
+                                    </span>
+                                  )}
+                                  {ehpStr && (
+                                    <span className={`sin-metric-badge is-ehp ${(rec.ehpDeltaPct ?? 0) >= 0 ? "is-pos" : "is-neg"}`}>
+                                      EHP {ehpStr}
+                                    </span>
+                                  )}
+                                  {perPtHint && <span className="sin-metric-hint">{perPtHint}</span>}
+                                </div>
+                              )}
+
+                              {rec.kind === "mechanic" && rec.subtitle ? (
+                                <div className="sin-mech-def">
+                                  {rec.subtitle
+                                    .replace(/\r\n/g, "\n")
+                                    .split(/\n{2,}/)
+                                    .map((p) => p.trim())
+                                    .filter(Boolean)
+                                    .map((para, pIdx) => (
+                                      <p key={pIdx} className="sin-mech-para">
+                                        {para.split("\n").map((line, lIdx) => (
+                                          <React.Fragment key={lIdx}>
+                                            {lIdx > 0 && <br />}
+                                            <PoeKeywordText
+                                              game={state.game}
+                                              text={line}
+                                              useKo={isKo && rec.definitionLang !== "en"}
+                                              parseBrackets
+                                              excludeKeywordId={rec.keywordId}
+                                            />
+                                          </React.Fragment>
+                                        ))}
+                                      </p>
+                                    ))}
+                                </div>
+                              ) : rec.subtitle ? (
+                                <p className="sin-card-sub">{rec.subtitle}</p>
+                              ) : null}
+
+                              {rec.buildContext && (
+                                <div className="sin-mech-build-ctx">{rec.buildContext}</div>
+                              )}
+
+                              {rec.cadenceData && (
+                                <SinCadenceBlock data={rec.cadenceData} isKo={isKo} />
+                              )}
+
+                              {rec.coverageData && (
+                                <SinCoverageBlock data={rec.coverageData} isKo={isKo} />
+                              )}
+
+                              {rec.relatedKeywords && rec.relatedKeywords.length > 0 && (
+                                <div className="sin-mech-related-row">
+                                  {rec.relatedKeywords.slice(0, 4).map((rel) => (
+                                    <button
+                                      key={rel.id}
+                                      type="button"
+                                      className="sin-mech-related-pill"
+                                      disabled={asking}
+                                      onClick={() =>
+                                        void handleAsk(
+                                          isKo ? `${rel.id} 메커니즘 설명해줘` : `Explain ${rel.id}`,
+                                          { source: "chip" },
+                                        )
+                                      }
+                                    >
+                                      {rel.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* [3] 근거 펼치기 (출처·전제·한계) */}
+                              {hasEvidence && rec.evidence && (
+                                <div className="sin-evidence-wrap">
+                                  <button
+                                    type="button"
+                                    className="sin-evidence-toggle"
+                                    aria-expanded={evidenceOpen}
+                                    onClick={() =>
+                                      setExpandedEvidence((prev) => ({
+                                        ...prev,
+                                        [key]: !prev[key],
+                                      }))
+                                    }
+                                  >
+                                    <Activity size={11} />
+                                    <span>{t("근거 · 전제 · 한계", "Evidence & Limits")}</span>
+                                    {evidenceOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                                  </button>
+                                  {evidenceOpen && (
+                                    <div className="sin-evidence-body">
+                                      {rec.evidence.sources && rec.evidence.sources.length > 0 && (
+                                        <div>
+                                          <strong>{t("출처", "Sources")}:</strong>{" "}
+                                          {rec.evidence.sources.join(" · ")}
+                                        </div>
+                                      )}
+                                      {rec.evidence.assumptions &&
+                                        rec.evidence.assumptions.length > 0 && (
+                                          <div>
+                                            <strong>{t("전제", "Assumptions")}:</strong>{" "}
+                                            {rec.evidence.assumptions.join(" · ")}
+                                          </div>
+                                        )}
+                                      {rec.evidence.limitations &&
+                                        rec.evidence.limitations.length > 0 && (
+                                          <div className="is-limit">
+                                            <strong>{t("한계", "Limits")}:</strong>{" "}
+                                            {rec.evidence.limitations.join(" · ")}
+                                          </div>
+                                        )}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {/* [4] 액션 바 (미리보기 · 적용 · 최신 리비전 되돌리기) */}
+                              {(highlightIds.length > 0 ||
+                                rec.applyPayload ||
+                                (rec.kind === "mechanic" &&
+                                  state.game === "poe2" &&
+                                  rec.keywordId)) && (
+                                <div className="sin-card-actions">
+                                  {rec.kind === "mechanic" &&
+                                    state.game === "poe2" &&
+                                    rec.keywordId && (
+                                      <button
+                                        type="button"
+                                        className="sin-btn-ghost"
+                                        data-kw-trigger="1"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openKeyword(rec.keywordId!, e.currentTarget, {
+                                            forceEn: !isKo,
+                                            depth: -1,
+                                          });
+                                        }}
+                                      >
+                                        <BookOpen size={11} />
+                                        <span>{t("공식 팝업", "Glossary")}</span>
+                                      </button>
+                                    )}
+
+                                  {highlightIds.length > 0 && (
+                                    <button
+                                      type="button"
+                                      className={`sin-btn-ghost ${pinnedPreviewKey === key ? "active" : ""}`}
+                                      onClick={() => handleLocateOnTree(key, highlightIds)}
+                                    >
+                                      <Compass size={11} />
+                                      <span>{t("트리 보기", "Locate")}</span>
+                                    </button>
+                                  )}
+
+                                  {rec.applyPayload?.type === "open_tab" && (
+                                    <button
+                                      type="button"
+                                      className="sin-btn-ghost"
+                                      onClick={() =>
+                                        void handleApply(key, rec.applyPayload!, msg.measuredRevision)
+                                      }
+                                    >
+                                      <ExternalLink size={11} />
+                                      <span>{getApplyLabel(rec.applyPayload)}</span>
+                                    </button>
+                                  )}
+
+                                  {rec.canApply &&
+                                    rec.applyPayload &&
+                                    rec.applyPayload.type !== "open_tab" && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className={`sin-btn-primary ${isApplied ? "is-done" : ""}`}
+                                          disabled={isApplying || busy || isApplied || isStale}
+                                          onClick={() =>
+                                            void handleApply(
+                                              key,
+                                              rec.applyPayload!,
+                                              msg.measuredRevision,
+                                            )
+                                          }
+                                        >
+                                          {isApplying ? (
+                                            <Loader2 size={11} className="spin" />
+                                          ) : isApplied ? (
+                                            <Check size={11} />
+                                          ) : (
+                                            <Sparkles size={11} />
+                                          )}
+                                          <span>
+                                            {isApplied
+                                              ? applied.autoApplied
+                                                ? t("자동 적용됨", "Auto-applied")
+                                                : t("적용됨", "Applied")
+                                              : isStale
+                                                ? t("재측정 필요", "Stale")
+                                                : getApplyLabel(rec.applyPayload)}
+                                          </span>
+                                        </button>
+
+                                        {canUndoCard && (
+                                          <button
+                                            type="button"
+                                            className="sin-btn-ghost sin-btn-undo"
+                                            disabled={isUndoing || busy}
+                                            onClick={() => void handleUndoApplied(key)}
+                                          >
+                                            {isUndoing ? (
+                                              <Loader2 size={11} className="spin" />
+                                            ) : (
+                                              <Undo2 size={11} />
+                                            )}
+                                            <span>{t("되돌리기", "Undo")}</span>
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                </div>
+                              )}
+                            </article>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
 
-              {/* 하단 성향 마이크로 칩 + 둥근 프롬프트 입력 캡슐 (flex-shrink: 0으로 항상 가시) */}
-              <div className="sin-composer-float">
-                <div
-                  className="sin-focus-pills"
-                  role="group"
-                  aria-label={t("조언 성향", "Advice Focus")}
-                >
-                  {(
-                    [
-                      ["auto", t("자동", "Auto")],
-                      ["dps", t("화력", "DPS")],
-                      ["ehp", t("생존", "EHP")],
-                      ["sustain", t("유지력", "Sustain")],
-                    ] as Array<[SinFocus, string]>
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`sin-focus-pill ${focus === val ? "active" : ""}`}
-                      onClick={() => setFocus(val)}
-                      disabled={asking}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                  {/* 후속 추천 칩 (source: "chip" -> 절대 autoApply 되지 않음) */}
+                  {isLatestSin && msg.followups && msg.followups.length > 0 && (
+                    <div className="sin-followup-row">
+                      {msg.followups.map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          className="sin-followup-chip"
+                          disabled={asking}
+                          onClick={() => void handleAsk(q, { source: "chip" })}
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
+              );
+            })}
 
-                <form
-                  className="sin-prompt-capsule"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void handleAsk(input);
+            {asking && (
+              <div className="sin-msg-sin-row">
+                <div className="sin-thinking-row">
+                  <Loader2 size={13} className="spin" />
+                  <span>{t("PoB 엔진에서 실측하는 중...", "Measuring in PoB engine...")}</span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 하단 컴포저: 성향 칩 + 슬래시 자동완성 팝오버 + 입력창 */}
+          <div className="sin-cp-composer">
+            {slashMatches.length > 0 && (
+              <div className="sin-slash-menu" role="listbox" aria-label={t("슬래시 명령어", "Slash commands")}>
+                {slashMatches.map((cmd, idx) => (
+                  <button
+                    key={cmd.slash}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === slashIndex}
+                    className={`sin-slash-item ${idx === slashIndex ? "active" : ""}`}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      selectSlashCommand(cmd);
+                    }}
+                  >
+                    <span className="sin-slash-cmd">{cmd.slash}</span>
+                    <span className="sin-slash-label">{cmd.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="sin-focus-row" role="group" aria-label={t("조언 목표", "Advice Goal")}>
+              <Sliders size={11} className="sin-focus-ico" />
+              {(
+                [
+                  ["auto", t("자동", "Auto")],
+                  ["dps", t("화력", "DPS")],
+                  ["ehp", t("생존", "EHP")],
+                  ["sustain", t("유지력", "Sustain")],
+                ] as Array<[SinFocus, string]>
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  className={`sin-focus-btn ${focus === val ? "active" : ""}`}
+                  onClick={() => setFocus(val)}
+                  disabled={asking}
+                >
+                  {label}
+                </button>
+              ))}
+              {pinnedPreviewKey && (
+                <button
+                  type="button"
+                  className="sin-clear-preview-btn"
+                  onClick={() => {
+                    setPinnedPreviewKey(null);
+                    setHoveredPreviewKey(null);
                   }}
                 >
-                  <input
-                    ref={inputRef}
-                    type="text"
-                    className="sin-capsule-input"
-                    value={input}
-                    disabled={asking}
-                    placeholder={t(
-                      "씬에게 말 걸기... (예: 포위가 뭐야? / 보조 젬 추천 / 빌드 진단)",
-                      "Speak to Sin... (e.g. What is Surrounded? / recommend supports)",
-                    )}
-                    onChange={(e) => setInput(e.target.value)}
-                  />
-                  <button
-                    type="submit"
-                    className="sin-capsule-send"
-                    disabled={asking || !input.trim()}
-                    title={t("씬에게 말 걸기", "Send to Sin")}
-                  >
-                    {asking ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
-                  </button>
-                </form>
-              </div>
+                  <ShieldCheck size={11} />
+                  <span>{t("현재만", "Clear")}</span>
+                </button>
+              )}
             </div>
-          )}
-        </div>
+
+            <form
+              className="sin-input-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (slashMatches.length > 0 && input.startsWith("/") && !input.includes(" ")) {
+                  selectSlashCommand(slashMatches[slashIndex] ?? slashMatches[0]);
+                  return;
+                }
+                void handleAsk(input, { source: input.startsWith("/") ? "slash" : "user" });
+              }}
+            >
+              <input
+                ref={inputRef}
+                type="text"
+                className="sin-input-field"
+                value={input}
+                disabled={asking}
+                placeholder={t(
+                  "'/'로 명령 선택 또는 질문 입력 (예: 4초마다 쓰면?)",
+                  "Type '/' for commands or ask (e.g. /cadence 4)",
+                )}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (slashMatches.length === 0) return;
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashIndex((i) => (i + 1) % slashMatches.length);
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashIndex((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+                  } else if (e.key === "Tab") {
+                    e.preventDefault();
+                    selectSlashCommand(slashMatches[slashIndex] ?? slashMatches[0]);
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                className="sin-send-btn"
+                disabled={asking || !input.trim()}
+                aria-label={t("전송", "Send")}
+              >
+                {asking ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
+              </button>
+            </form>
+          </div>
+        </aside>
       )}
     </>
   );

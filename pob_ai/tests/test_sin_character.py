@@ -10,10 +10,12 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
-from pob_ai.engine import default_poe2_repo_root
+from pob_ai.engine import Engine, default_poe2_repo_root
 from pob_ai.web import create_app
 from pob_ai.web.item_assets import ItemAssets
 from pob_ai.web.localization import LocalizationCatalog
+from pob_ai.web.sin_character import character_response
+from pob_ai.web.sin_character_catalog import CharacterLexicon
 
 _HAS_POE2 = (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file()
 
@@ -89,6 +91,70 @@ def _apply(client: TestClient, session: str, command: dict[str, Any]) -> dict[st
     return changed.json()["summary"]
 
 
+def test_only_a_complete_direct_character_command_can_auto_apply(witch: Engine) -> None:
+    catalogue = CharacterLexicon({witch.game: witch.classes()})
+    for prompt in (
+        "레벨 94로 맞춰줘도 돼?",
+        "레벨 90으로 바꿔줘도 될까",
+        "레벨 95로 올려줄래",
+        "가능하면 레벨 95로 올려줘",
+        "레벨 95로 맞춰줘. 일단 적용은 보류해",
+        "레벨 95로 맞춰줘 그리고 결과를 알려줘",
+        "‘오컬티스트로 전직해줘’",
+        "예를 들어 오컬티스트로 전직해줘",
+        "전직 해제해줘도 괜찮아",
+        "Could you change class to Marauder?",
+        "Can you change class to Marauder",
+        "Change class to Marauder？",
+        "Change class to Marauder only if safe",
+        "Change class to Marauder but don't apply it",
+        "Do not change class to Marauder",
+        "Change class to Marauder and explain the result",
+        'Change class to "Marauder"',
+        "Set my character level to 95 for comparison",
+        "Clear my bloodline in a preview",
+    ):
+        result = character_response(witch, prompt, "ko", "dps", lambda: catalogue)
+        assert result is not None, prompt
+        assert not any(card.get("autoApply") for card in result["recommendations"]), (
+            prompt
+        )
+
+
+def test_explicit_commands_can_be_offered_for_manual_application(witch: Engine) -> None:
+    catalogue = CharacterLexicon({witch.game: witch.classes()})
+    for prompt in (
+        "레벨 95로 맞춰줘",
+        "Set my character level to 95",
+        "직업을 머라우더로 변경해 주세요!",
+        "Please change class to Marauder.",
+        "오컬티스트로 전직해줘",
+        "전직 해제해줘",
+        "Clear my bloodline",
+    ):
+        advice = character_response(witch, prompt, "ko", "dps", lambda: catalogue)
+        assert advice is not None
+        command = _auto_command(advice)
+        manual = character_response(
+            witch, prompt, "ko", "dps", lambda: catalogue, allow_auto=False
+        )
+        assert manual is not None
+        (card,) = manual["recommendations"]
+        assert card["canApply"] is True and card["autoApply"] is False
+        assert card["applyPayload"] == command
+
+    for allow_auto in (True, False):
+        unknown = character_response(
+            witch,
+            "Change class to Unknown",
+            "en",
+            "dps",
+            lambda: catalogue,
+            allow_auto=allow_auto,
+        )
+        assert unknown is not None and not unknown["recommendations"]
+
+
 @pytest.mark.skipif(not _HAS_POE2, reason="PoB2 checkout required")
 def test_gemling_request_is_read_only_then_changes_the_native_character(
     client: TestClient,
@@ -96,6 +162,10 @@ def test_gemling_request_is_read_only_then_changes_the_native_character(
     session = _start(client, "poe2", "Sorceress", "Stormweaver", "Spark")
     original = client.get(session + "/export").json()["xml"]
     command = _auto_command(_ask(client, session, "젬링으로 어센던시 바꿔달라"))
+    assert (
+        _auto_command(_ask(client, session, "젬링 군단병으로 어센던시 바꿔줘"))
+        == command
+    )
     assert command["className"] == "Mercenary"
     assert command["ascendancy"] == "Gemling Legionnaire"
     assert client.get(session + "/export").json()["xml"] == original
@@ -118,6 +188,9 @@ def test_gemling_request_is_read_only_then_changes_the_native_character(
     )
 
     weapon_set = _auto_command(_ask(client, session, "무기 세트 2로 바꿔줘"))
+    assert (
+        _auto_command(_ask(client, session, "무기 세트 2번으로 바꿔줘")) == weapon_set
+    )
     assert weapon_set["activeWeaponSet"] == 2
     assert _apply(client, session, weapon_set)["activeWeaponSet"] == 2
 

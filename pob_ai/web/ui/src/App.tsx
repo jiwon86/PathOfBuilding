@@ -18,6 +18,7 @@ import {
   ScrollText,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   X,
 } from "lucide-react";
 import {
@@ -83,6 +84,7 @@ import {
   type WorkspaceTabId,
 } from "./sessionStorage";
 import { lazyWithRecovery } from "./lazyWithRecovery";
+import sinPortraitSmUrl from "./assets/sprites/sin/portrait-sm.webp";
 import { translatePobWarning } from "./validationI18n";
 import type {
   AccountBuildEntry,
@@ -98,6 +100,7 @@ import type {
   PresetScope,
   ServerCapacity,
   SinApplyPayload,
+  SinPresenceMode,
   SinTreeOverlay,
   TreeLayout,
   TreeLayoutNode,
@@ -188,6 +191,20 @@ function isHeroWorkspaceTrigger(target: EventTarget | null): boolean {
       ".omnibox-input, .omnibox-submit, .omnibox-icon-btn, .ghost-action, .start-class-card, .build-entry-card",
     ),
   );
+}
+
+const SIN_PRESENCE_STORAGE_KEY = "pob_sin_presence_v1";
+
+function loadSavedSinPresence(): SinPresenceMode {
+  try {
+    const raw = window.localStorage.getItem(SIN_PRESENCE_STORAGE_KEY);
+    if (raw === "hidden" || raw === "compact" || raw === "companion") {
+      return raw;
+    }
+  } catch {
+    // 저장소 접근 불가 시 기본 컴팩트 모드 사용
+  }
+  return "compact";
 }
 
 function isAdminLocation(): boolean {
@@ -308,6 +325,8 @@ const MainApp: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [advisorOpen, setAdvisorOpen] = useState(false);
   const [guideDrawerOpen, setGuideDrawerOpen] = useState(false);
+  const [sinOpen, setSinOpen] = useState(false);
+  const [sinPresence, setSinPresence] = useState<SinPresenceMode>(() => loadSavedSinPresence());
   const [editingGuideId, setEditingGuideId] = useState<string | null>(null);
   const [pickNodeMode, setPickNodeMode] = useState(false);
   const [pickedNode, setPickedNode] = useState<{
@@ -804,6 +823,8 @@ const MainApp: React.FC = () => {
     setBannerError(null);
     setRecError(null);
     setActiveTab("tree");
+    setGuideDrawerOpen(false);
+    setSinOpen(false);
     setAdvisorOpen(true);
     setDiffVariant(null);
     try {
@@ -1596,6 +1617,7 @@ const MainApp: React.FC = () => {
     setAllocMode(0);
     setAdvisorOpen(false);
     setGuideDrawerOpen(false);
+    setSinOpen(false);
     setEditingGuideId(null);
     setPickNodeMode(false);
     setEditingName(false);
@@ -1619,9 +1641,94 @@ const MainApp: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileStatsOpen, mobileMenuOpen]);
 
+  const handleChangeSinPresence = (mode: SinPresenceMode) => {
+    setSinPresence(mode);
+    try {
+      window.localStorage.setItem(SIN_PRESENCE_STORAGE_KEY, mode);
+    } catch {
+      // 무시
+    }
+    if (mode === "hidden") {
+      setSinOverlay(null);
+    }
+  };
+
+  // 상단 전용 씬 버튼: 가이드 드로어와 동일하게 우측 오버레이 단일 슬롯을 전환한다.
+  const handleToggleSinPanel = (forceOpen?: boolean) => {
+    if (!state) return;
+    const nextOpen = forceOpen !== undefined ? forceOpen : !sinOpen;
+    if (nextOpen) {
+      closeMobileSheets();
+      setGuideDrawerOpen(false);
+      setPickNodeMode(false);
+      setAdvisorOpen(false);
+      if (typeof window !== "undefined" && window.innerWidth < 1560) {
+        setSidebarCollapsed(true);
+      }
+      void loadSinAdvisorWidget();
+    }
+    setSinOpen(nextOpen);
+  };
+
+  // 보조 단축키 Alt+S (입력창·IME·모달 개방 중에는 차단)
+  useEffect(() => {
+    if (!state || subAppOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.repeat || e.isComposing) return;
+      if (e.key.toLowerCase() !== "s") return;
+      if (
+        importModalMode ||
+        exportModal ||
+        editingName ||
+        feedbackModalKind ||
+        presetManagerScope ||
+        myBuildsOpen
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setSinOpen((prev) => {
+        const next = !prev;
+        if (next) {
+          closeMobileSheets();
+          setGuideDrawerOpen(false);
+          setPickNodeMode(false);
+          setAdvisorOpen(false);
+          if (typeof window !== "undefined" && window.innerWidth < 1560) {
+            setSidebarCollapsed(true);
+          }
+          void loadSinAdvisorWidget();
+        }
+        return next;
+      });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    state,
+    subAppOpen,
+    importModalMode,
+    exportModal,
+    editingName,
+    feedbackModalKind,
+    presetManagerScope,
+    myBuildsOpen,
+  ]);
+
   const handleAdvisorButtonClick = () => {
     if (!state) return;
     closeMobileSheets();
+    setSinOpen(false);
     if (activeTab !== "tree") {
       setActiveTab("tree");
       setGuideDrawerOpen(false);
@@ -1649,6 +1756,7 @@ const MainApp: React.FC = () => {
     if (nextOpen) {
       closeMobileSheets();
       setAdvisorOpen(false);
+      setSinOpen(false);
       if (typeof window !== "undefined" && window.innerWidth < 1560) {
         setSidebarCollapsed(true);
       }
@@ -1966,41 +2074,69 @@ const MainApp: React.FC = () => {
     return current;
   };
 
-  // 씬(Sin) 어드바이저 추천 카드 원클릭 적용 (노드 할당/회수 · 보조 젬 교체 · 성유 적용 · 캐릭터 변경 · 탭 이동)
-  const handleApplySinRecommendation = async (payload: SinApplyPayload) => {
-    if (!state) return;
+  // 씬(Sin) 어드바이저 추천 카드 원클릭 적용 (노드 할당/회수 · 젬 교체 · 성유 · 전투 설정 · 캐릭터 · 탭 이동)
+  const handleApplySinRecommendation = async (
+    payload: SinApplyPayload,
+    expectedRevision?: number,
+  ): Promise<BuildState | null> => {
+    if (!state) return null;
     if (payload.type === "open_tab") {
       selectWorkspaceTab(payload.tab);
-      return;
+      return state;
     }
     const targetSid = state.sessionId;
     setBusy(true);
     setBannerError(null);
     try {
-      if (!(await flushPendingTreeOps())) return;
-      if (activeSessionIdRef.current !== targetSid) return;
+      // 대기 중인 트리 편집 동기화가 실패하면 성공으로 오인하지 않고 명시적으로 예외를 발생시킨다.
+      if (!(await flushPendingTreeOps())) {
+        throw new Error(
+          t(
+            "대기 중인 패시브 트리 변경을 먼저 동기화하지 못했습니다. 잠시 후 다시 시도하세요.",
+            "Could not sync pending passive tree edits. Please try again shortly.",
+          ),
+        );
+      }
+      if (activeSessionIdRef.current !== targetSid) return null;
       let next: BuildState;
       switch (payload.type) {
         case "allocate_node":
-          next = await api.allocateNode(targetSid, payload.nodeId);
+          next = await api.allocateNode(
+            targetSid,
+            payload.nodeId,
+            expectedRevision !== undefined ? { expectedRevision } : undefined,
+          );
           if (activeSessionIdRef.current === targetSid || activeSessionIdRef.current === next.sessionId) {
             setSinHighlight({ ids: [payload.nodeId], seq: Date.now() });
           }
           break;
         case "deallocate_node":
-          next = await api.deallocateNode(targetSid, payload.nodeId);
+          next = await api.deallocateNode(
+            targetSid,
+            payload.nodeId,
+            expectedRevision !== undefined ? { expectedRevision } : undefined,
+          );
           break;
         case "patch_gem":
           next = await api.patchSkillGem(targetSid, {
             group: payload.group,
             index: payload.index,
             name: payload.name,
+            ...(payload.support !== undefined ? { support: payload.support } : {}),
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
           });
           break;
         case "equip_anoint":
           next = await api.equipItem(targetSid, {
             slot: payload.slot || "Amulet",
             anoint: payload.anoint,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+          });
+          break;
+        case "patch_config":
+          next = await api.updateConfig(targetSid, {
+            values: payload.values,
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
           });
           break;
         case "patch_character":
@@ -2012,12 +2148,15 @@ const MainApp: React.FC = () => {
             ...(payload.activeWeaponSet !== undefined
               ? { activeWeaponSet: payload.activeWeaponSet }
               : {}),
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
           });
           break;
       }
       if (activeSessionIdRef.current === targetSid || activeSessionIdRef.current === next.sessionId) {
         applyServerState(next);
+        return next;
       }
+      return null;
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2221,6 +2360,31 @@ const MainApp: React.FC = () => {
           </nav>
 
           <div className="topbar-right">
+            <button
+              type="button"
+              className={`btn btn-sm topbar-desktop-only topbar-sin-btn ${sinOpen ? "btn-gold-active" : ""} ${sinPresence === "hidden" && !sinOpen ? "is-quiet" : ""}`}
+              aria-pressed={sinOpen}
+              aria-label={t("씬 (Sin) 열기/닫기", "Toggle Sin Copilot")}
+              onClick={() => handleToggleSinPanel()}
+              title={
+                sinPresence === "hidden"
+                  ? t("씬 (Sin) 일시 열기 · 현재 숨김 모드 (Alt+S)", "Open Sin temporarily · Hidden mode (Alt+S)")
+                  : t("씬 (Sin) 빌드 근거 코파일럿 열기/닫기 (Alt+S)", "Toggle Sin Build Copilot (Alt+S)")
+              }
+            >
+              <img
+                src={sinPortraitSmUrl}
+                alt=""
+                className="topbar-sin-avatar"
+                width={16}
+                height={16}
+                draggable={false}
+              />
+              <span>{sinOpen ? t("씬 닫기", "Hide Sin") : t("씬", "Sin")}</span>
+              {sinPresence !== "hidden" && errorCount > 0 && !sinOpen && (
+                <span className="nav-dot dot-error" />
+              )}
+            </button>
             <button
               type="button"
               className={`btn btn-sm topbar-desktop-only topbar-guide-btn ${guideDrawerOpen ? "btn-gold-active" : ""}`}
@@ -3418,6 +3582,27 @@ const MainApp: React.FC = () => {
               />
             </Suspense>
           )}
+
+          {/* 씬(Sin) 코파일럿: .workspace 내부에 상시 마운트해 가이드/DB 전환 시에도 대화 수명을 보존한다 */}
+          <Suspense fallback={null}>
+            <SinAdvisorWidget
+              state={state}
+              treeLayout={effectiveTreeLayout}
+              activeTab={activeTab}
+              open={sinOpen}
+              onOpenChange={handleToggleSinPanel}
+              presence={sinPresence}
+              onPresenceChange={handleChangeSinPresence}
+              dockSuppressed={subAppOpen || guideDrawerOpen || (advisorOpen && activeTab === "tree")}
+              busy={busy}
+              isSharedSession={isSharedSession}
+              onApplyRecommendation={handleApplySinRecommendation}
+              onUndo={isSharedSession ? undefined : handleUndo}
+              onBeforeAsk={flushPendingTreeOps}
+              onFocusTreeNodes={handleFocusSinTreeNodes}
+              onUpdateSinOverlay={setSinOverlay}
+            />
+          </Suspense>
         </div>
       )}
 
@@ -3603,6 +3788,41 @@ const MainApp: React.FC = () => {
                   className="mobile-menu-action"
                   onClick={() => {
                     setMobileMenuOpen(false);
+                    handleToggleSinPanel(true);
+                  }}
+                >
+                  <img
+                    src={sinPortraitSmUrl}
+                    alt=""
+                    className="topbar-sin-avatar"
+                    width={16}
+                    height={16}
+                    draggable={false}
+                  />
+                  <span>
+                    {sinPresence === "hidden"
+                      ? t("씬 (Sin) 열기 · 현재 숨김", "Open Sin · Hidden")
+                      : t("씬 (Sin) 코파일럿 열기", "Open Sin Copilot")}
+                  </span>
+                </button>
+                {sinPresence === "hidden" && (
+                  <button
+                    type="button"
+                    className="mobile-menu-action"
+                    onClick={() => {
+                      handleChangeSinPresence("compact");
+                      setMobileMenuOpen(false);
+                    }}
+                  >
+                    <Sparkles size={16} />
+                    <span>{t("씬 버튼 다시 표시", "Restore Sin Button")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="mobile-menu-action"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
                     handleToggleGuideDrawer(true);
                   }}
                 >
@@ -3704,22 +3924,6 @@ const MainApp: React.FC = () => {
           </div>
         );
       })()}
-
-      {state && !subAppOpen && !guideDrawerOpen && (
-        <Suspense fallback={null}>
-          <SinAdvisorWidget
-            state={state}
-            treeLayout={effectiveTreeLayout}
-            activeTab={activeTab}
-            advisorOpen={advisorOpen && activeTab === "tree"}
-            busy={busy}
-            onApplyRecommendation={handleApplySinRecommendation}
-            onBeforeAsk={flushPendingTreeOps}
-            onFocusTreeNodes={handleFocusSinTreeNodes}
-            onUpdateSinOverlay={setSinOverlay}
-          />
-        </Suspense>
-      )}
 
       {importModalMode && (
         <Suspense fallback={null}>

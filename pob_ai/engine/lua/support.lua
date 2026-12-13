@@ -202,11 +202,36 @@ function support.resetItemSupportFlags()
 	end
 end
 
+-- PoE2 헤드리스는 GUI SkillsTab:Draw가 돌지 않아 GlobalGemAssignments.GemGroupCount가
+-- 로드 직후(CalcSetup이 fromItem/fromTree를 붙이기 전) 값으로 고정될 수 있다.
+-- 계산 전·후에 카운트를 동기화하고, 부여 스킬 판별 결과로 카운트가 바뀌었으면 경고까지 1회 재계산한다.
+local function syncPoE2GemCountAssignments()
+	if support.isPoE2 and build and build.skillsTab and build.skillsTab.UpdateGlobalGemCountAssignments then
+		build.skillsTab:UpdateGlobalGemCountAssignments()
+	end
+end
+
 --- Advance the engine by one frame and surface any error it caught while doing so.
 function support.runFrame()
+	if build and build.calcsTab and build.calcsTab.mainEnv then
+		syncPoE2GemCountAssignments()
+	end
 	support.resetItemSupportFlags()
 	runCallback("OnFrame")
 	support.checkEngineError()
+	if support.isPoE2 and build and build.calcsTab and build.calcsTab.mainOutput then
+		-- OnFrame 직후의 GemGroupCount가 방금 CalcPerform이 참조한 값이다.
+		-- Build:Init/CalcSetup이 fromItem·fromTree를 부여한 뒤 다시 집계한 값과 다르면 경고까지 1회 재계산한다.
+		local preSyncCount = type(GlobalGemAssignments) == "table" and GlobalGemAssignments["GemGroupCount"] or nil
+		syncPoE2GemCountAssignments()
+		local postSyncCount = type(GlobalGemAssignments) == "table" and GlobalGemAssignments["GemGroupCount"] or nil
+		if postSyncCount ~= preSyncCount then
+			build.buildFlag = true
+			support.resetItemSupportFlags()
+			runCallback("OnFrame")
+			support.checkEngineError()
+		end
+	end
 end
 
 --- 부여 스킬 그룹의 추가·제거로 순번이 바뀌어도 실제로 선택했던 그룹과 스킬을 추적한다.

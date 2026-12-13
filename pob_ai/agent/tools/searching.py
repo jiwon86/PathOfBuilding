@@ -411,6 +411,11 @@ def tools(context: Context) -> list[Tool]:
                     "goal": {
                         "maximize": dict(goal.maximize),
                         "max_hit_weight": goal.max_hit_weight,
+                        **(
+                            {"use_interval_sec": goal.use_interval_sec}
+                            if goal.use_interval_sec
+                            else {}
+                        ),
                         "without": missing,
                         "require": require,
                     },

@@ -126,6 +126,7 @@ from .session_store import (
 )
 from .sin_advisor import advise, read_question
 from .sin_character_catalog import CharacterLexicon
+from .sin_intents import command_catalogue
 from .tree_delta import node_delta
 
 DEFAULT_UI_DIST = Path(__file__).resolve().parent / "ui" / "dist"
@@ -2451,6 +2452,16 @@ def create_app(
         except DbUnavailableError as exc:
             return _error_response(str(exc), 503)
 
+    async def sin_commands_ep(request: Request) -> JSONResponse:
+        game = request.query_params.get("game", "poe1")
+        lang = request.query_params.get("lang", "ko")
+        if game not in ("poe1", "poe2") or lang not in ("ko", "en"):
+            return _error_response("game은 poe1 또는 poe2, lang은 ko 또는 en이어야 합니다")
+        return JSONResponse(
+            {"commands": command_catalogue(game, lang)},
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
     async def sin_ask_ep(request: Request) -> JSONResponse:
         received = bytearray()
         try:
@@ -2462,7 +2473,7 @@ def create_app(
         except (ValueError, RecursionError, ClientDisconnect):
             return _error_response("질문 요청은 JSON 객체여야 합니다")
         try:
-            prompt, lang, focus = read_question(body)
+            question = read_question(body)
         except WebInputError as exc:
             return _error_response(str(exc))
         try:
@@ -2495,9 +2506,7 @@ def create_app(
 
                 result = advise(
                     engine,
-                    prompt,
-                    lang,
-                    focus,
+                    **question,
                     character_lexicon=character_lexicon,
                     load_keywords=lambda: (
                         json.loads(bundle.body("poe2", "keywords"))
@@ -2505,10 +2514,15 @@ def create_app(
                         else keywords.get("poe2")
                     ),
                 )
+                result["measuredRevision"] = session.history.revision
             for card in result["recommendations"]:
                 if card["kind"] == "support":
                     card["iconUrl"] = artwork.gem_icon_url(
-                        session.game, {"name": card["title"], "support": True}
+                        session.game,
+                        {
+                            "name": card["title"],
+                            "support": card["applyPayload"].get("support", True),
+                        },
                     )
             return _clean_json(result)
 
@@ -2820,6 +2834,7 @@ def create_app(
         ),
         Route("/api/sessions/{sid}/diagnose", diagnose_ep, methods=["GET"]),
         Route("/api/sessions/{sid}/patch-impact", patch_impact_ep, methods=["GET"]),
+        Route("/api/sin/commands", sin_commands_ep, methods=["GET"]),
         Route("/api/sessions/{sid}/sin/ask", sin_ask_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/recommend", start_recommend_ep, methods=["POST"]),
         Route("/api/games/{game}/catalogue", get_catalogue_ep, methods=["GET"]),

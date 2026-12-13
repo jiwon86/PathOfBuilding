@@ -29,6 +29,18 @@ export interface DbSnapshotMeta {
   snapshotId: string; pobVersion: string; treeVersion: string; sourceRevision: string; capturedAt: number; label: string;
   counts: Record<DbCategory, number>;
 }
+export interface DbSnapshotChangeSummary {
+  fromSnapshotId: string;
+  fromGameVersion: string;
+  toGameVersion: string;
+  total: number;
+  byCategory: Record<DbCategory, number>;
+  byDirection: DiffCounts;
+}
+export interface DbDefaultComparison {
+  fromSnapshotId: string;
+  toSnapshotId: string;
+}
 export interface DbDiffEntry {
   category: DbCategory;
   id: string;
@@ -53,6 +65,8 @@ export interface DbPatchDiff {
 export interface DbHistory {
   schemaVersion: number; game: GameId; snapshots: DbSnapshotMeta[]; latestDiff?: DbPatchDiff | null;
   clientGemDiff?: DbPatchDiff | null;
+  snapshotChangeSummaries?: Record<string, DbSnapshotChangeSummary> | null;
+  defaultComparison?: DbDefaultComparison | null;
 }
 
 interface DbRow {

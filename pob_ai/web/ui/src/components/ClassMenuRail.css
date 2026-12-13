@@ -1,0 +1,202 @@
+/* 공용 원형 직업 초상화 메뉴 레일 (빌드 가이드 필터 레일 · 홈 빈 빌드 시작 메뉴 공용) */
+
+.class-menu-rail {
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.class-menu-rail.is-rail {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(13, 14, 20, 0.52);
+}
+
+.class-menu-rail.is-inline {
+  background: transparent;
+}
+
+.class-menu-inner {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.class-menu-rail.is-rail .class-menu-inner {
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+
+.class-menu-rail.is-rail .class-menu-inner::-webkit-scrollbar {
+  display: none;
+}
+
+.class-menu-rail.is-inline .class-menu-inner {
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px 6px;
+}
+
+.class-menu-rail.is-inline.is-multi-row .class-menu-inner {
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.class-menu-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: stretch;
+  gap: 2px 10px;
+}
+
+.class-menu-tab {
+  --class-accent: 214, 182, 124;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 50px;
+  padding: 0 11px;
+  border: 0;
+  background: transparent;
+  color: #b7afa2;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  scroll-snap-align: start;
+  cursor: pointer;
+  transition: color 140ms ease, opacity 140ms ease;
+}
+
+.class-menu-rail.is-inline .class-menu-tab {
+  height: 44px;
+  padding: 0 12px;
+}
+
+.class-menu-tab::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: rgb(var(--class-accent));
+  box-shadow: 0 0 10px rgba(var(--class-accent), 0.55);
+  opacity: 0;
+  transform: scaleX(0.65);
+  transition: opacity 140ms ease, transform 160ms ease;
+}
+
+.class-menu-tab:hover:not(:disabled) {
+  color: #f6efe2;
+  opacity: 1;
+}
+
+.class-menu-rail.is-inline .class-menu-tab:hover:not(:disabled)::after,
+.class-menu-tab.is-active::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+.class-menu-tab:focus-visible {
+  outline: 2px solid rgba(var(--class-accent), 0.85);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+.class-menu-tab:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.class-menu-tab.is-empty {
+  opacity: 0.46;
+}
+
+.class-menu-tab.is-empty:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.class-menu-tab.is-active {
+  color: #fae6b8;
+  opacity: 1;
+}
+
+.class-menu-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #0d0e14;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #f0d394;
+  transition: border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+}
+
+.class-menu-rail.is-inline .class-menu-avatar {
+  width: 26px;
+  height: 26px;
+}
+
+.class-menu-tab:hover:not(:disabled) .class-menu-avatar {
+  border-color: rgba(var(--class-accent), 0.78);
+  box-shadow: 0 0 0 2px rgba(var(--class-accent), 0.18);
+  transform: scale(1.06);
+}
+
+.class-menu-tab.is-active .class-menu-avatar {
+  border-color: rgb(var(--class-accent));
+  box-shadow: 0 0 0 2px rgba(var(--class-accent), 0.28);
+}
+
+.class-menu-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.class-menu-avatar.is-leading {
+  color: #f0d394;
+  background: rgba(214, 182, 124, 0.14);
+}
+
+.class-menu-count {
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #8f8679;
+}
+
+.class-menu-tab.is-active .class-menu-count {
+  color: #f6e0ae;
+}
+
+@media (max-width: 760px) {
+  .class-menu-tab,
+  .class-menu-rail.is-inline .class-menu-tab {
+    height: 42px;
+    padding: 0 9px;
+    font-size: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .class-menu-tab,
+  .class-menu-tab::after,
+  .class-menu-avatar {
+    transition: none;
+    animation: none;
+  }
+
+  .class-menu-tab:hover:not(:disabled) .class-menu-avatar {
+    transform: none;
+  }
+}

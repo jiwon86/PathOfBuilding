@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterator
 
 from pob_ai.engine import blocking_warnings
 
+from .cadence import average_skill_cost
 from .profile import LIKE_FOR_LIKE, MIND_OVER_MATTER, damage, damage_stat, share_lost
 
 ERROR, CAUTION, NOTE = "error", "caution", "note"
@@ -112,9 +113,20 @@ class Finding:
     message: str
 
 
-def judge(profile: dict[str, Any]) -> list[Finding]:
-    """Everything the rules find in a described build, errors first."""
-    findings = [finding for rule in _RULES for finding in rule(profile)]
+def judge(
+    profile: dict[str, Any], *, effective_interval_sec: float | None = None
+) -> list[Finding]:
+    """Judge the saved setup, optionally spacing out main-skill payments.
+
+    The live caller accounts for cooldown before passing an interval. Historical
+    profiles do not carry cooldowns and retain their original basis by default.
+    """
+    findings: list[Finding] = []
+    for rule in _RULES:
+        if rule is _upkeep:
+            findings.extend(_upkeep(profile, effective_interval_sec))
+        else:
+            findings.extend(rule(profile))
     order = {ERROR: 0, CAUTION: 1, NOTE: 2}
     return sorted(findings, key=lambda finding: order[finding.weight])
 
@@ -243,7 +255,10 @@ def _said_with_numbers(profile: dict[str, Any], warning: str) -> bool:
             return stats.get("SpiritUnreserved", 0) < 0
         if " lineage support gems allocated." in warning:
             exceeded = (profile.get("lineageLimits") or {}).get("exceeded") or ()
-            return any(f"You have too many {entry['name']} lineage support gems" in warning for entry in exceeded)
+            return any(
+                f"You have too many {entry['name']} lineage support gems" in warning
+                for entry in exceeded
+            )
     return False
 
 
@@ -335,13 +350,36 @@ def _returned(stats: dict[str, Any], gross: str, net: str, leech: str) -> float:
     return (stats[net] if net in stats else stats.get(gross, 0)) + stats.get(leech, 0)
 
 
-def _upkeep(profile: dict[str, Any]) -> Iterator[Finding]:
+def _upkeep(
+    profile: dict[str, Any], effective_interval_sec: float | None = None
+) -> Iterator[Finding]:
     stats = profile["stats"]
     for pool, cost, gross, net, leech in _RECOVERY:
-        spent = stats.get(cost, 0)
+        spent = (
+            stats.get(cost, 0)
+            if effective_interval_sec is None
+            else average_skill_cost(stats, cost, effective_interval_sec)
+        )
         recovered = _returned(stats, gross, net, leech)
         if spent > 0 and spent > recovered:
             after = " after what the build does to itself" if net in stats else ""
+            if (
+                effective_interval_sec is not None
+                and stats.get(cost.removesuffix("PerSecondCost") + "Cost", 0) > 0
+            ):
+                note = (
+                    " Defy II's conditional mana permission is outside this estimate."
+                    if pool == "mana" and profile["mainSkill"].get("defyManaException")
+                    else ""
+                )
+                yield Finding(
+                    "upkeep",
+                    CAUTION,
+                    f"One main-skill use every {effective_interval_sec:g} s costs "
+                    f"{spent:.2f} {pool} per second on average. Regeneration and leech "
+                    f"return {recovered:.2f}{after}.{note}",
+                )
+                continue
             if pool == "mana" and profile["mainSkill"].get("defyManaException"):
                 yield Finding(
                     "upkeep",

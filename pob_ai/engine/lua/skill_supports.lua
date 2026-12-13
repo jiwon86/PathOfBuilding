@@ -204,12 +204,15 @@ local function activeCanBeSupportedBy(candidate, supportEffects, player)
 end
 
 local function compatibleActivesForGroup(group, mainEnv, replaceIndex)
-	-- 아이템·패시브가 부여한 그룹(group.source)은 쓰기 경로(gems.lua)와 동일하게 보조 젬 전용으로 유지한다.
+	-- 부여 그룹(group.source)은 PoE2 메타 부여 스킬(예: Called Shots)의 2번 이상 슬롯에 한해
+	-- 메타 보조 효과가 실제로 허용하는 액티브 대상 스킬만 연결을 허용한다.
 	if group.source then
-		return false, support.array(), support.array()
+		if not isPoE2 or group.noSupports or replaceIndex == 1 then
+			return false, support.array(), support.array()
+		end
 	end
 	local metaEffects, metaNames, socketedActives, socketedSupports = groupActiveLinkContext(group, replaceIndex)
-	local accepts = #metaEffects > 0 or (not isPoE2)
+	local accepts = #metaEffects > 0 or (not isPoE2 and not group.source)
 	local entries = support.array()
 	if not accepts then
 		return false, metaNames, entries

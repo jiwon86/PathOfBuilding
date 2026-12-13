@@ -27,6 +27,7 @@ import {
   getFilterClassesForGame,
   resolveSkillElementTheme,
 } from "../classEmblems";
+import { ClassMenuRail } from "../components/ClassMenuRail";
 import { PoeBrandEmblem } from "../components/PoeIcons";
 import { dbPath } from "../db/route";
 import type { DbGemRow, DbItemRow } from "../db/types";
@@ -378,56 +379,38 @@ export default function GuideDirectoryPage({
         </div>
       </section>
 
-      {/* 2. 풀블리드 원형 직업 초상화 레일 (박스 없는 가로 한 줄 + 하단 골드 언더라인) */}
-      <section className="gd-class-rail" aria-label={t("직업별 필터", "Filter by class")}>
-        <div className="gd-container gd-class-rail-inner" role="group" aria-label={t("직업별 필터", "Filter by class")}>
-          <button
-            type="button"
-            className={`gd-class-tab is-all ${!classFilter ? "is-active" : ""}`}
-            aria-pressed={!classFilter}
-            onClick={() => updateParams({ className: null, ascendancy: null })}
-          >
-            <span className="gd-class-avatar is-all-avatar" aria-hidden="true">
-              <PoeBrandEmblem size={14} />
-            </span>
-            <span className="gd-class-tab-name">{t("전체", "All")}</span>
-            {!loading && totalFacetClasses > 0 && (
-              <span className="gd-tab-count">{totalFacetClasses}</span>
-            )}
-          </button>
-
-          {classFilterOptions.map((cls) => {
+      {/* 2. 풀블리드 원형 직업 초상화 레일 (공용 ClassMenuRail 컴포넌트) */}
+      <section aria-label={t("직업별 필터", "Filter by class")}>
+        <ClassMenuRail
+          layout="rail"
+          innerClassName="gd-container"
+          ariaLabel={t("직업별 필터", "Filter by class")}
+          leadingItem={{
+            label: t("전체", "All"),
+            icon: <PoeBrandEmblem size={14} />,
+            active: !classFilter,
+            count: !loading && totalFacetClasses > 0 ? totalFacetClasses : undefined,
+            onClick: () => updateParams({ className: null, ascendancy: null }),
+          }}
+          items={classFilterOptions.map((cls) => {
             const active = classFilter.toLowerCase() === cls.id.toLowerCase();
             const count = facets?.classes?.[cls.id] ?? 0;
-            const emblemUrl = getClassEmblem(activeGame, cls.id);
-            const label = resolveClassLabel(activeGame, cls.id);
-            const muted = Boolean(facets?.classes) && count === 0 && !active;
-
-            return (
-              <button
-                key={cls.id}
-                type="button"
-                className={`gd-class-tab ${active ? "is-active" : ""} ${muted ? "is-empty" : ""}`}
-                style={{ "--class-accent": cls.accentRgb } as React.CSSProperties}
-                aria-pressed={active}
-                onClick={() =>
-                  updateParams({
-                    className: active ? null : cls.id,
-                    ascendancy: null,
-                  })
-                }
-              >
-                {emblemUrl && (
-                  <span className="gd-class-avatar">
-                    <img src={emblemUrl} alt="" loading="lazy" decoding="async" />
-                  </span>
-                )}
-                <span className="gd-class-tab-name">{label}</span>
-                {count > 0 && <span className="gd-tab-count">{count}</span>}
-              </button>
-            );
+            return {
+              id: cls.id,
+              label: resolveClassLabel(activeGame, cls.id),
+              iconUrl: getClassEmblem(activeGame, cls.id),
+              accentRgb: cls.accentRgb,
+              active,
+              muted: Boolean(facets?.classes) && count === 0 && !active,
+              count: count > 0 ? count : undefined,
+              onClick: () =>
+                updateParams({
+                  className: active ? null : cls.id,
+                  ascendancy: null,
+                }),
+            };
           })}
-        </div>
+        />
       </section>
 
       {/* 4. 풀블리드 스티키 글래스 툴바 (스크롤 시 헤더 아래 고정: 검색 · 세부 필터 · 결과 수 · 정렬 · 보기 전환) */}

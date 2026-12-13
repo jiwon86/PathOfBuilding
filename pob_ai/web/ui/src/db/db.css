@@ -6,6 +6,8 @@
  * ============================================================================ */
 
 .db-workspace {
+  --db-max-width: 1680px;
+  --db-gutter: clamp(14px, 2.2vw, 28px);
   --db-bg: #0e0f13;
   --db-surface: #15161b;
   --db-card: #1a1b21;
@@ -34,7 +36,7 @@
 .db-pager,
 .db-detail-head,
 .db-results-head,
-.db-navigation,
+.db-navigation-inner,
 .db-catalog-heading,
 .db-search-bar,
 .db-card-head,
@@ -145,13 +147,31 @@
   outline-offset: -2px;
 }
 
-/* ── 2. 서브 내비게이션 (게임 전환 + 5대 분류 탭) ────────────────────────── */
+/* ── 2. 게임 전환과 모든 DB 탭이 공유하는 본문 폭 ────────────────────── */
+.db-navigation-inner,
+.db-tab-content {
+  width: 100%;
+  max-width: var(--db-max-width);
+  min-width: 0;
+  margin-inline: auto;
+}
+
+.db-tab-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
 .db-navigation {
-  gap: 18px;
-  padding: 0 clamp(12px, 2.5vw, 28px);
   background: rgba(17, 17, 22, 0.94);
   border-bottom: 1px solid var(--db-line);
   flex: none;
+}
+
+.db-navigation-inner {
+  gap: 18px;
+  padding-inline: var(--db-gutter);
 }
 
 .db-game {
@@ -253,7 +273,7 @@
 
 /* ── 4. 검색 & 카테고리별 시각적 칩 필터 영역 ───────────────────────────── */
 .db-controls {
-  padding: 14px clamp(14px, 2.2vw, 28px) 12px;
+  padding: 14px var(--db-gutter) 12px;
   background: linear-gradient(180deg, rgba(22, 22, 28, 0.86) 0%, rgba(16, 17, 22, 0.72) 100%);
   border-bottom: 1px solid rgba(132, 112, 78, 0.18);
   flex-shrink: 0;
@@ -262,7 +282,25 @@
 .db-catalog-heading {
   justify-content: space-between;
   gap: 10px;
+}
+
+.db-catalog-heading:not(:last-child) {
   margin-bottom: 10px;
+}
+
+.db-heading-main {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-width: 0;
+}
+
+.db-heading-hint {
+  margin: 0;
+  color: var(--db-dim);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .db-catalog-heading h1,
@@ -274,7 +312,9 @@
   color: #f0e7d6;
 }
 
-.db-catalog-heading span {
+.db-version-badge {
+  flex: none;
+  white-space: nowrap;
   font-size: 11.5px;
   color: var(--db-dim);
   padding: 2px 8px;
@@ -443,7 +483,7 @@
   justify-content: space-between;
   gap: 8px;
   min-height: 38px;
-  padding: 5px clamp(14px, 2.2vw, 28px);
+  padding: 5px var(--db-gutter);
   border-bottom: 1px solid var(--db-line);
   background: rgba(16, 16, 21, 0.9);
   font-size: 12px;
@@ -503,7 +543,7 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(265px, 100%), 1fr));
   gap: 10px;
-  padding: 14px clamp(14px, 2.2vw, 28px) 22px;
+  padding: 14px var(--db-gutter) 22px;
 }
 
 @media (min-width: 1360px) {
@@ -718,6 +758,14 @@
   text-align: left;
   border-bottom: 1px solid rgba(132, 112, 78, 0.14);
   overflow-wrap: anywhere;
+}
+
+.db-catalog-table :is(th, td):first-child {
+  padding-left: var(--db-gutter);
+}
+
+.db-catalog-table :is(th, td):last-child {
+  padding-right: var(--db-gutter);
 }
 
 .db-catalog-table tbody tr {
@@ -1205,17 +1253,24 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* ── 10. 패치 이력 탭 전용 레이아웃 ─────────────────────────────────────── */
+/* ── 10. 패치 이력 탭 레이아웃 (다른 DB 탭과 동일한 상단 헤더 바 + 전체 폭 본문) ─ */
 .db-history-page {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: 20px clamp(14px, 3vw, 40px) 40px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
-.db-history-page > * {
-  max-width: 1120px;
-  margin-inline: auto;
+.db-history-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px var(--db-gutter) 36px;
+}
+
+.db-history-scroll > .db-history-block:first-child {
+  margin-top: 0;
 }
 
 .db-page-title {
@@ -1362,9 +1417,37 @@
   border-radius: 6px;
   border: 1px solid rgba(168, 140, 92, 0.34);
   background: linear-gradient(180deg, #1b1c23 0%, #131419 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
 }
 
-.db-snapshot > div span {
+.db-snapshot.is-clickable {
+  cursor: pointer;
+}
+
+.db-snapshot.is-clickable:hover,
+.db-snapshot.is-clickable:focus-visible {
+  border-color: rgba(212, 181, 122, 0.72);
+  background: linear-gradient(180deg, #21232d 0%, #16171e 100%);
+  outline: none;
+}
+
+.db-snapshot.is-active {
+  border-color: rgba(226, 193, 126, 0.85);
+  box-shadow: 0 0 0 1px rgba(226, 193, 126, 0.22), inset 0 1px 0 rgba(255, 232, 180, 0.12);
+  background: linear-gradient(180deg, #24242f 0%, #16171f 100%);
+}
+
+.db-snapshot-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.db-snapshot-head > div span {
   font-size: 11px;
   color: var(--db-gold);
 }
@@ -1372,20 +1455,188 @@
 .db-snapshot strong {
   display: block;
   margin-top: 2px;
-  font-size: 14px;
+  font-size: 14.5px;
   color: #f2ead9;
 }
 
-.db-snapshot > p {
-  margin: 4px 0 10px;
+.db-snapshot-delta-pill,
+.db-snapshot-base-pill {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.db-snapshot-delta-pill {
+  border: 1px solid rgba(212, 177, 109, 0.48);
+  background: rgba(206, 168, 96, 0.14);
+  color: #f3d79b;
+}
+
+.db-snapshot-base-pill {
+  border: 1px solid rgba(145, 149, 165, 0.34);
+  background: rgba(145, 149, 165, 0.1);
+  color: #b7bcc8;
+}
+
+.db-snapshot-sub {
+  margin: 0;
   font-size: 11.5px;
+  color: var(--db-dim);
+}
+
+.db-snapshot-dirs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0 2px;
+}
+
+.db-snapshot-dir {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid rgba(148, 152, 168, 0.22);
+  background: rgba(255, 255, 255, 0.03);
+  color: #c7c1b4;
+}
+
+.db-snapshot-dir b {
+  font-weight: 700;
+}
+
+.db-snapshot-dir.dir-buff {
+  border-color: rgba(86, 196, 132, 0.32);
+  background: rgba(86, 196, 132, 0.08);
+  color: #8ee5b1;
+}
+
+.db-snapshot-dir.dir-nerf {
+  border-color: rgba(235, 108, 108, 0.34);
+  background: rgba(235, 108, 108, 0.08);
+  color: #f49b9b;
+}
+
+.db-snapshot-dir.dir-adjusted {
+  border-color: rgba(224, 180, 96, 0.32);
+  background: rgba(224, 180, 96, 0.08);
+  color: #efd08d;
+}
+
+.db-snapshot-dir.dir-added {
+  border-color: rgba(102, 178, 255, 0.32);
+  background: rgba(102, 178, 255, 0.08);
+  color: #99cbff;
+}
+
+.db-snapshot-dir.dir-removed {
+  border-color: rgba(182, 140, 140, 0.32);
+  background: rgba(182, 140, 140, 0.08);
+  color: #cfabab;
+}
+
+/* 패치 이력 변경 분류 칩 — 스냅샷 카드 방향 배지와 동일한 시맨틱 색상 통일 */
+.db-workspace .db-chips button.db-dir-chip {
+  font-variant-numeric: tabular-nums;
+}
+
+.db-workspace .db-chips button.db-dir-chip.dir-buff {
+  border-color: rgba(86, 196, 132, 0.36);
+  background: rgba(86, 196, 132, 0.09);
+  color: #8ee5b1;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-buff:hover:not(:disabled) {
+  border-color: rgba(86, 196, 132, 0.65);
+  background: rgba(86, 196, 132, 0.16);
+  color: #b7f2ce;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-buff[aria-pressed="true"] {
+  border-color: #56c484;
+  background: rgba(86, 196, 132, 0.24);
+  color: #d8fce6;
+  box-shadow: inset 0 1px 0 rgba(168, 245, 198, 0.22);
+}
+
+.db-workspace .db-chips button.db-dir-chip.dir-nerf {
+  border-color: rgba(235, 108, 108, 0.38);
+  background: rgba(235, 108, 108, 0.09);
+  color: #f49b9b;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-nerf:hover:not(:disabled) {
+  border-color: rgba(235, 108, 108, 0.68);
+  background: rgba(235, 108, 108, 0.17);
+  color: #ffc1c1;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-nerf[aria-pressed="true"] {
+  border-color: #eb6c6c;
+  background: rgba(235, 108, 108, 0.25);
+  color: #ffdede;
+  box-shadow: inset 0 1px 0 rgba(255, 186, 186, 0.22);
+}
+
+.db-workspace .db-chips button.db-dir-chip.dir-adjusted {
+  border-color: rgba(224, 180, 96, 0.36);
+  background: rgba(224, 180, 96, 0.09);
+  color: #efd08d;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-adjusted:hover:not(:disabled) {
+  border-color: rgba(224, 180, 96, 0.66);
+  background: rgba(224, 180, 96, 0.17);
+  color: #fae3b0;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-adjusted[aria-pressed="true"] {
+  border-color: #e0b460;
+  background: rgba(224, 180, 96, 0.25);
+  color: #fff2cf;
+  box-shadow: inset 0 1px 0 rgba(255, 232, 180, 0.22);
+}
+
+.db-workspace .db-chips button.db-dir-chip.dir-added {
+  border-color: rgba(102, 178, 255, 0.36);
+  background: rgba(102, 178, 255, 0.09);
+  color: #99cbff;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-added:hover:not(:disabled) {
+  border-color: rgba(102, 178, 255, 0.66);
+  background: rgba(102, 178, 255, 0.17);
+  color: #c2e0ff;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-added[aria-pressed="true"] {
+  border-color: #66b2ff;
+  background: rgba(102, 178, 255, 0.25);
+  color: #dff0ff;
+  box-shadow: inset 0 1px 0 rgba(186, 222, 255, 0.22);
+}
+
+.db-workspace .db-chips button.db-dir-chip.dir-removed {
+  border-color: rgba(182, 140, 140, 0.36);
+  background: rgba(182, 140, 140, 0.09);
+  color: #cfabab;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-removed:hover:not(:disabled) {
+  border-color: rgba(182, 140, 140, 0.65);
+  background: rgba(182, 140, 140, 0.17);
+  color: #e3c8c8;
+}
+.db-workspace .db-chips button.db-dir-chip.dir-removed[aria-pressed="true"] {
+  border-color: #c89898;
+  background: rgba(182, 140, 140, 0.25);
+  color: #f4e2e2;
+  box-shadow: inset 0 1px 0 rgba(238, 210, 210, 0.2);
 }
 
 .db-snapshot dl {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px 10px;
-  margin: 0;
+  margin: auto 0 0;
   padding-top: 8px;
   border-top: 1px solid rgba(132, 112, 78, 0.18);
 }
@@ -1497,6 +1748,7 @@
 /* 다크 테마 일관 스크롤바 및 한국어 어절 줄바꿈(모바일 표/배지 깨짐 방지) */
 .db-workspace,
 .db-history-page,
+.db-history-scroll,
 .db-scroll,
 .db-inspector,
 .db-facet-panel {
@@ -1881,12 +2133,11 @@
     font-size: 11px;
   }
 
-  .db-navigation {
-    display: flex;
+  .db-navigation-inner {
     flex-direction: column;
     align-items: stretch;
     gap: 4px;
-    padding: 6px 10px 0;
+    padding-top: 6px;
   }
 
   .db-game {
@@ -1901,10 +2152,10 @@
   }
 
   .db-controls {
-    padding: 10px 12px;
+    padding-block: 10px;
   }
 
-  .db-catalog-heading {
+  .db-catalog-heading:not(:last-child) {
     margin-bottom: 8px;
   }
 
@@ -1942,7 +2193,7 @@
   }
 
   .db-results-head {
-    padding: 6px 10px;
+    padding-block: 6px;
   }
 
   .db-view-tools {
@@ -1951,7 +2202,7 @@
 
   .db-grid {
     grid-template-columns: minmax(0, 1fr);
-    padding: 10px 10px 18px;
+    padding-block: 10px 18px;
     gap: 8px;
   }
 
@@ -1959,8 +2210,8 @@
     max-width: 80vw;
   }
 
-  .db-history-page {
-    padding: 14px 12px 28px;
+  .db-history-scroll {
+    padding-block: 12px 28px;
   }
 
   .db-snapshots-summary-bar {
@@ -2015,13 +2266,10 @@
   flex: none;
   background: #101117;
   border-bottom: 1px solid rgba(132, 112, 78, 0.24);
-  padding: 0 clamp(12px, 2vw, 24px);
+  padding-inline: var(--db-gutter);
 }
 
 .db-affix-subnav-inner {
-  max-width: 1240px;
-  width: 100%;
-  margin: 0 auto;
   display: flex;
   align-items: stretch;
   gap: 2px;
@@ -2077,13 +2325,10 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 10px clamp(12px, 2vw, 24px) 28px;
+  padding: 10px var(--db-gutter) 28px;
 }
 
 .db-affixes-container {
-  max-width: 1240px;
-  width: 100%;
-  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3233,10 +3478,6 @@
 }
 
 @media (max-width: 720px) {
-  .db-affix-subnav {
-    padding: 0 8px;
-  }
-
   .db-affix-subnav-tab {
     height: 34px;
     padding: 0 10px;
@@ -3244,7 +3485,7 @@
   }
 
   .db-affixes-scroll {
-    padding: 8px 8px 24px;
+    padding-block: 8px 24px;
   }
 
   .db-affixes-container {

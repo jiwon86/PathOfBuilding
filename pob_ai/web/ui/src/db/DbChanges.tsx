@@ -3,6 +3,7 @@ import { translateCostStringKo, useGameI18n, type TranslatedText } from "../game
 import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import { facetLabel } from "./rows";
+import { formatCleanTransitionText, stripPobVersion } from "./patchVersionLabels";
 import { splitInlineNumericDiff } from "./patchTooltipDiff";
 import type { ChangeDirection, DbDiffChange, DbHistoryEntry, DbHistoryMeta } from "./types";
 
@@ -45,6 +46,14 @@ const FIELD_LABELS_KO: Record<string, string> = {
   "properties.blockChance": "막기 확률",
   "properties.physicalMin": "최소 물리 피해",
   "properties.physicalMax": "최대 물리 피해",
+  "properties.fireMin": "최소 화염 피해",
+  "properties.fireMax": "최대 화염 피해",
+  "properties.coldMin": "최소 냉기 피해",
+  "properties.coldMax": "최대 냉기 피해",
+  "properties.lightningMin": "최소 번개 피해",
+  "properties.lightningMax": "최대 번개 피해",
+  "properties.chaosMin": "최소 카오스 피해",
+  "properties.chaosMax": "최대 카오스 피해",
   "properties.critChance": "치명타 확률",
   "properties.attackRate": "공격 속도",
   "properties.weaponRange": "무기 사거리",
@@ -97,6 +106,14 @@ const FIELD_LABELS_EN: Record<string, string> = {
   "properties.blockChance": "Block Chance",
   "properties.physicalMin": "Min Physical Damage",
   "properties.physicalMax": "Max Physical Damage",
+  "properties.fireMin": "Min Fire Damage",
+  "properties.fireMax": "Max Fire Damage",
+  "properties.coldMin": "Min Cold Damage",
+  "properties.coldMax": "Max Cold Damage",
+  "properties.lightningMin": "Min Lightning Damage",
+  "properties.lightningMax": "Max Lightning Damage",
+  "properties.chaosMin": "Min Chaos Damage",
+  "properties.chaosMax": "Max Chaos Damage",
   "properties.critChance": "Critical Chance",
   "properties.attackRate": "Attacks per Second",
   "properties.cost": "Cost",
@@ -599,6 +616,7 @@ export function EntryHistory({
   treeVersion?: string | null;
 }) {
   const { t, isKo } = useI18n();
+  const cleanLatestLabel = stripPobVersion(meta?.latestLabel) || meta?.latestLabel || "";
   return (
     <section className="db-entry-history">
       <header>
@@ -609,8 +627,8 @@ export function EntryHistory({
         <p className="db-history-empty-note">
           {meta?.snapshotCount
             ? t(
-                `기준 스냅샷 기록됨 (${meta.latestLabel}) — 다음 패치부터 너프·버프 변경 내역이 자동 추적됩니다.`,
-                `Baseline recorded (${meta.latestLabel}) — nerfs & buffs will be tracked automatically from the next patch.`,
+                `기준 스냅샷 기록됨 (${cleanLatestLabel}) — 다음 패치부터 너프·버프 변경 내역이 자동 추적됩니다.`,
+                `Baseline recorded (${cleanLatestLabel}) — nerfs & buffs will be tracked automatically from the next patch.`,
               )
             : t(
                 "이 항목에는 아직 기록된 변경 이력이 없습니다.",
@@ -618,29 +636,31 @@ export function EntryHistory({
               )}
         </p>
       ) : (
-        entries.map((e, i) => (
-          <details
-            className="db-entry-diff"
-            key={e.source + "/" + e.fromVersion + "/" + e.toVersion + "/" + i}
-            open={i === 0}
-          >
-            <summary>
-              <ChangeBadge direction={e.direction} />
-              <strong>
-                {formatVariantLabel(e.fromLabel || e.fromVersion, treeVersion, isKo)} →{" "}
-                {formatVariantLabel(e.toLabel || e.toVersion, treeVersion, isKo)}
-              </strong>
-              <small className="db-history-source">
-                {e.source === "pob_variant"
-                  ? t("PoB 레거시 이력", "PoB legacy history")
-                  : e.source === "client_ggpk"
-                    ? t("클라이언트 1.0 실측", "1.0 client GGPK")
-                    : t("패치 스냅샷", "Patch snapshot")}
-              </small>
-            </summary>
-            <DiffFields changes={e.changes} game={game} />
-          </details>
-        ))
+        entries.map((e, i) => {
+          const fromDisp = formatVariantLabel(stripPobVersion(e.fromLabel || e.fromVersion) || e.fromVersion, treeVersion, isKo);
+          const toDisp = formatVariantLabel(stripPobVersion(e.toLabel || e.toVersion) || e.toVersion, treeVersion, isKo);
+          const heading = formatCleanTransitionText(fromDisp, toDisp, isKo, e.capturedAt);
+          return (
+            <details
+              className="db-entry-diff"
+              key={e.source + "/" + e.fromVersion + "/" + e.toVersion + "/" + i}
+              open={i === 0}
+            >
+              <summary>
+                <ChangeBadge direction={e.direction} />
+                <strong>{heading}</strong>
+                <small className="db-history-source">
+                  {e.source === "pob_variant"
+                    ? t("레거시 이력", "Legacy history")
+                    : e.source === "client_ggpk"
+                      ? t("클라이언트 1.0 실측", "1.0 client GGPK")
+                      : t("패치 스냅샷", "Patch snapshot")}
+                </small>
+              </summary>
+              <DiffFields changes={e.changes} game={game} />
+            </details>
+          );
+        })
       )}
     </section>
   );

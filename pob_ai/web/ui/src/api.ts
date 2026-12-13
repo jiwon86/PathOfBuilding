@@ -39,7 +39,9 @@ import type {
   RecommendRequestOptions,
   SelectPresetRequest,
   ServerCapacity,
+  SinAskRequest,
   SinAskResponse,
+  SinCommandsResponse,
   SkillGemPatch,
   SlotBaseEntry,
   SlotRuneEntry,
@@ -549,15 +551,23 @@ export const api = {
       level?: number;
       activeWeaponSet?: WeaponSetNumber;
       allocateNodeId?: number;
+      expectedRevision?: number;
     },
   ) =>
-    mutateSession(sid, (effectiveSid) =>
-      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/character`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }),
-    ),
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const nextBody =
+        forkedBase && body.expectedRevision !== undefined
+          ? { ...body, expectedRevision: forkedBase.history?.revision ?? 0 }
+          : body;
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/character`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(nextBody),
+        },
+      );
+    }),
 
   selectPreset: (sid: string, body: SelectPresetRequest) =>
     mutateSession(sid, (effectiveSid) =>
@@ -592,24 +602,41 @@ export const api = {
       attribute?: string;
       attributeIndex?: number;
       weaponSet?: WeaponSetAllocMode;
+      expectedRevision?: number;
     },
   ) =>
-    mutateSession(sid, (effectiveSid) =>
-      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/tree/allocate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nodeId, ...(opts ?? {}) }),
-      }),
-    ),
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const nextOpts =
+        forkedBase && opts?.expectedRevision !== undefined
+          ? { ...opts, expectedRevision: forkedBase.history?.revision ?? 0 }
+          : (opts ?? {});
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/tree/allocate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ nodeId, ...nextOpts }),
+        },
+      );
+    }),
 
-  deallocateNode: (sid: string, nodeId: number) =>
-    mutateSession(sid, (effectiveSid) =>
-      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/tree/deallocate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nodeId }),
-      }),
-    ),
+  deallocateNode: (sid: string, nodeId: number, opts?: { expectedRevision?: number }) =>
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const expectedRevision =
+        forkedBase && opts?.expectedRevision !== undefined
+          ? (forkedBase.history?.revision ?? 0)
+          : opts?.expectedRevision;
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/tree/deallocate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            expectedRevision !== undefined ? { nodeId, expectedRevision } : { nodeId },
+          ),
+        },
+      );
+    }),
 
   batchTreeOps: (sid: string, body: TreeBatchRequest) =>
     mutateSession(sid, (effectiveSid, forkedBase) => {
@@ -654,14 +681,21 @@ export const api = {
       }),
     ),
 
-  patchSkillGem: (sid: string, body: SkillGemPatch) =>
-    mutateSession(sid, (effectiveSid) =>
-      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/skills/gem`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }),
-    ),
+  patchSkillGem: (sid: string, body: SkillGemPatch & { expectedRevision?: number }) =>
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const nextBody =
+        forkedBase && body.expectedRevision !== undefined
+          ? { ...body, expectedRevision: forkedBase.history?.revision ?? 0 }
+          : body;
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/skills/gem`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(nextBody),
+        },
+      );
+    }),
 
   setSkillGroupWeaponSets: (sid: string, group: number, weaponSets: WeaponSetNumber[]) =>
     mutateSession(sid, (effectiveSid) =>
@@ -745,15 +779,23 @@ export const api = {
       runes?: string[];
       runeSockets?: number;
       flaskActive?: boolean;
+      expectedRevision?: number;
     },
   ) =>
-    mutateSession(sid, (effectiveSid) =>
-      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/items/equip`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }),
-    ),
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const nextBody =
+        forkedBase && body.expectedRevision !== undefined
+          ? { ...body, expectedRevision: forkedBase.history?.revision ?? 0 }
+          : body;
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/items/equip`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(nextBody),
+        },
+      );
+    }),
 
   // 인게임 Ctrl+C 아이템 텍스트를 장착하지 않고 비교 (빌드는 바뀌지 않음)
   compareItem: (sid: string, body: ItemCompareRequest) =>
@@ -812,15 +854,23 @@ export const api = {
       customMods?: string;
       customModsBlocks?: CustomModBlock[];
       preset?: "honest" | "pinnacle" | "mapping" | "boss" | "uber" | "reset_combat" | "reset" | string;
+      expectedRevision?: number;
     },
   ) =>
-    mutateSession(sid, (effectiveSid) =>
-      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/config`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }),
-    ),
+    mutateSession(sid, (effectiveSid, forkedBase) => {
+      const nextBody =
+        forkedBase && body.expectedRevision !== undefined
+          ? { ...body, expectedRevision: forkedBase.history?.revision ?? 0 }
+          : body;
+      return requestJson<BuildState>(
+        `/api/sessions/${encodeURIComponent(effectiveSid)}/config`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(nextBody),
+        },
+      );
+    }),
 
   validateCustomMods: (
     sid: string,
@@ -899,18 +949,18 @@ export const api = {
       body: JSON.stringify({ game, texts }),
     }),
 
-  askSin: (
-    sid: string,
-    body: {
-      prompt: string;
-      lang?: "ko" | "en";
-      focus?: "auto" | "dps" | "ehp" | "balanced" | "sustain";
-    },
-  ) =>
-    requestJson<SinAskResponse>(`/api/sessions/${sid}/sin/ask`, {
+  getSinCommands: (game: GameId, lang: "ko" | "en", signal?: AbortSignal) =>
+    requestJson<SinCommandsResponse>(
+      `/api/sin/commands?game=${encodeURIComponent(game)}&lang=${encodeURIComponent(lang)}`,
+      { signal },
+    ),
+
+  askSin: (sid: string, body: SinAskRequest, signal?: AbortSignal) =>
+    requestJson<SinAskResponse>(`/api/sessions/${encodeURIComponent(sid)}/sin/ask`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal,
     }),
 
   submitFeedback: (body: FeedbackSubmitRequest) =>

@@ -7,6 +7,7 @@ from typing import Any
 
 from pob_ai.ladder import (
     Character,
+    Corpus,
     LadderError,
     described_characters,
     keep_character,
@@ -24,7 +25,8 @@ from pob_ai.validate import (
     similar,
 )
 
-from ..report import rounded
+from ..goalspec import USE_INTERVAL_PROPERTY, use_interval
+from ..report import rounded, skill_details
 from ..toolbox import Tool, ToolError
 from .common import BUILD_PROPERTY, Context, schema
 
@@ -109,10 +111,10 @@ def _summary(profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _kept(context: Context) -> list[Character]:
+def _kept(corpus: Corpus) -> list[Character]:
     """The real characters, refused when another version of the description made some."""
     try:
-        return described_characters(context.corpus)
+        return described_characters(corpus)
     except LadderError as error:
         raise ToolError(
             f"the kept real characters cannot be used: {error}; that is for the user to run"
@@ -122,24 +124,42 @@ def _kept(context: Context) -> list[Character]:
 def tools(context: Context) -> list[Tool]:
     def validate_build(arguments: dict[str, Any]) -> dict[str, Any]:
         session = context.session(arguments)
+        interval = use_interval(arguments)
         profile = describe(session.engine)
-        findings = judge(profile)
-        references = similar(profile, [kept.profile for kept in _kept(context)])
+        details = skill_details(session, interval, config=profile["config"])
+        cadence = details.get("cadence")
+        findings = judge(
+            profile,
+            effective_interval_sec=(
+                cadence["effectiveIntervalSec"]
+                if cadence and cadence["requestedIntervalSec"] is not None
+                else None
+            ),
+        )
+        # Select the game's corpus before validating description versions. A
+        # stale PoE1 index says nothing about the PoE2 characters in its subfolder.
+        corpus = context.corpus
+        if session.engine.game == "poe2" and corpus.game == "poe1":
+            corpus = Corpus(corpus.directory / "poe2", game="poe2")
+        references = similar(profile, [kept.profile for kept in _kept(corpus)])
         next_to: dict[str, Any]
         if references:
             comparison = compare(profile, references)
             findings = [*findings, *comparison_findings(comparison)]
             next_to = _next_to(comparison)
         else:
+            skill = profile["mainSkill"]["name"]
             next_to = {
                 "characters": 0,
                 "note": (
-                    f"No real character using {profile['mainSkill']['name']} has been "
-                    "imported; import_character brings one in."
+                    f"No PoE2 reference uses {skill}. Use the PoE2 ladder import with a character page and a build code."
+                    if session.engine.game == "poe2"
+                    else f"No real character using {skill} has been imported; import_character brings one in."
                 ),
             }
         return {
             "build": session.name,
+            **details,
             "canBePlayedAsCalculated": passes(findings),
             "findings": [
                 {
@@ -187,7 +207,7 @@ def tools(context: Context) -> list[Tool]:
             if key in arguments
         }
         found = []
-        for kept in _kept(context):
+        for kept in _kept(context.corpus):
             profile = kept.profile
             if (
                 "skill" in wanted
@@ -225,9 +245,13 @@ def tools(context: Context) -> list[Tool]:
                 "defect: a build can be made around a flask being up, and the note names the "
                 "flasks and what they say keeps them up. If real characters using the same main "
                 "skill have been imported, the build is also set next to them, as each is set up "
-                "and with nothing assumed in the configuration (the like-for-like comparison)."
+                "and with nothing assumed in the configuration (the like-for-like comparison). "
+                "An optional interval changes main-skill upkeep only. Other skills and "
+                "one-use costs remain separate. PoE2 skillCoverage shows calculation limits."
             ),
-            input_schema=schema({"build": BUILD_PROPERTY}),
+            input_schema=schema(
+                {"build": BUILD_PROPERTY, "use_interval_sec": USE_INTERVAL_PROPERTY}
+            ),
             handler=validate_build,
             read_only=True,
         ),

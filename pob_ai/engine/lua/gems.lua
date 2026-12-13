@@ -306,13 +306,86 @@ function M.change(spec, where, patch)
 	end
 	local old = socketGroup.gemList[index]
 	local oldEffect = socketedEffect(old)
-	local function requireEditableSupport(effect)
-		if not effect or not effect.support then
-			support.fail("invalid_argument", where .. ": only supports can change on the granted skill " .. socketGroup.source)
+	-- PoE2 패시브·장비가 부여한 메타 스킬(예: Tree:59913 Called Shots)은 내장 메타 보조 효과
+	-- (additionalGrantedEffects/grantedEffectList/secondaryGrantedEffect)가 허용하는 액티브 스킬 젬도
+	-- 2번 이후 슬롯에 소켓 연결·수정·해제할 수 있다.
+	local metaSupports = { }
+	if socketGroup.source and isPoE2 and not socketGroup.noSupports then
+		local rootGem = socketGroup.gemList[1]
+		local rootEffect = rootGem and socketedEffect(rootGem)
+		local seenMeta = { }
+		local function collectMeta(list)
+			if type(list) ~= "table" then return end
+			for _, extra in ipairs(list) do
+				if extra and extra ~= rootEffect and extra.support and not seenMeta[extra] then
+					seenMeta[extra] = true
+					metaSupports[#metaSupports + 1] = extra
+				end
+			end
+		end
+		if rootGem and rootGem.gemData then
+			collectMeta(rootGem.gemData.additionalGrantedEffects)
+			collectMeta(rootGem.gemData.grantedEffectList)
+			if rootGem.gemData.secondaryGrantedEffect then
+				collectMeta({ rootGem.gemData.secondaryGrantedEffect })
+			end
+		end
+		if rootEffect and rootEffect.additionalGrantedEffects then
+			collectMeta(rootEffect.additionalGrantedEffects)
 		end
 	end
+	local function metaAcceptsActive(gemData, effect)
+		if #metaSupports == 0 or not effect or effect.support then return false end
+		local player = build.calcsTab and build.calcsTab.mainEnv and build.calcsTab.mainEnv.player
+		local grantedList = (gemData and gemData.grantedEffectList) or { effect }
+		for _, activeEff in ipairs(grantedList) do
+			if activeEff and not activeEff.support then
+				local probeSkill = {
+					actor = player,
+					activeEffect = {
+						grantedEffect = activeEff,
+						gemData = gemData,
+						level = 1,
+						quality = 0,
+					},
+					skillTypes = activeEff.skillTypes or { },
+					skillFlags = { },
+				}
+				for _, supEffect in ipairs(metaSupports) do
+					if player and calcLib and calcLib.canGrantedEffectSupportActiveSkill then
+						if calcLib.canGrantedEffectSupportActiveSkill(supEffect, probeSkill) then
+							return true
+						end
+					elseif calcLib and calcLib.doesTypeExpressionMatch then
+						local excluded = supEffect.excludeSkillTypes and supEffect.excludeSkillTypes[1]
+							and calcLib.doesTypeExpressionMatch(supEffect.excludeSkillTypes, probeSkill.skillTypes)
+						local required = not (supEffect.requireSkillTypes and supEffect.requireSkillTypes[1])
+							or calcLib.doesTypeExpressionMatch(supEffect.requireSkillTypes, probeSkill.skillTypes)
+						if not excluded and required then
+							return true
+						end
+					end
+				end
+			end
+		end
+		return false
+	end
+	local function requireEditableGrantedSlot(gemData, effect, allowingExisting)
+		if effect and effect.support then return end
+		if allowingExisting and #metaSupports > 0 and gemData ~= nil then return end
+		if not allowingExisting and metaAcceptsActive(gemData, effect) then return end
+		if #metaSupports > 0 then
+			local label = (gemData and gemData.name) or (effect and effect.name) or "gem"
+			support.fail("invalid_argument", where .. ": granted meta skill " .. socketGroup.source
+				.. " only accepts supports or compatible meta target skills (rejected " .. label .. ")")
+		end
+		support.fail("invalid_argument", where .. ": only supports can change on the granted skill " .. socketGroup.source)
+	end
 	if socketGroup.source and (socketGroup.noSupports or index == 1 or old) then
-		requireEditableSupport(not socketGroup.noSupports and index > 1 and oldEffect)
+		if socketGroup.noSupports or index == 1 then
+			support.fail("invalid_argument", where .. ": only supports can change on the granted skill " .. socketGroup.source)
+		end
+		requireEditableGrantedSlot(old and old.gemData, oldEffect, true)
 	end
 	local instance, edits
 	if not removes then
@@ -337,8 +410,9 @@ function M.change(spec, where, patch)
 			edits = gemEdits(spec, old, where)
 		else
 			instance = M.instance(spec, where, preferSupport)
-			local effect = data.gems[instance.gemId].grantedEffect
-			if socketGroup.source then requireEditableSupport(effect) end
+			local newGemData = data.gems[instance.gemId]
+			local effect = newGemData.grantedEffect
+			if socketGroup.source then requireEditableGrantedSlot(newGemData, effect, false) end
 			if patch then requireLevel(effect, instance.level, where) end
 		end
 	end

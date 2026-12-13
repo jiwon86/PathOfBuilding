@@ -163,113 +163,7 @@
   filter: brightness(1.12);
 }
 
-/* ── 3. 풀블리드 원형 직업 초상화 레일 (각진 박스 없음 · 가로 한 줄 + 하단 인디케이터) ─ */
-.gd-class-rail {
-  width: 100%;
-  border-bottom: 1px solid var(--gd-hairline);
-  background: rgba(13, 14, 20, 0.52);
-  flex-shrink: 0;
-}
-
-.gd-class-rail-inner {
-  display: flex;
-  align-items: stretch;
-  gap: 4px;
-  overflow-x: auto;
-  scroll-snap-type: x proximity;
-  scrollbar-width: none;
-}
-
-.gd-class-rail-inner::-webkit-scrollbar {
-  display: none;
-}
-
-.gd-class-tab {
-  --class-accent: 214, 182, 124;
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 50px;
-  padding: 0 11px;
-  border: 0;
-  background: transparent;
-  color: #b7afa2;
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-  scroll-snap-align: start;
-  cursor: pointer;
-  transition: color 140ms ease, opacity 140ms ease;
-}
-
-.gd-class-tab:hover {
-  color: #f6efe2;
-  opacity: 1;
-}
-
-.gd-class-tab.is-empty {
-  opacity: 0.46;
-}
-
-.gd-class-tab.is-empty:hover {
-  opacity: 0.92;
-}
-
-.gd-class-tab.is-active {
-  color: #fae6b8;
-  opacity: 1;
-}
-
-.gd-class-tab.is-active::after {
-  content: "";
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: 0;
-  height: 2px;
-  border-radius: 2px 2px 0 0;
-  background: rgb(var(--class-accent));
-  box-shadow: 0 0 10px rgba(var(--class-accent), 0.55);
-}
-
-.gd-class-avatar {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: #0d0e14;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  transition: border-color 140ms ease, transform 140ms ease;
-}
-
-.gd-class-tab:hover .gd-class-avatar {
-  border-color: rgba(var(--class-accent), 0.72);
-  transform: scale(1.06);
-}
-
-.gd-class-tab.is-active .gd-class-avatar {
-  border-color: rgb(var(--class-accent));
-  box-shadow: 0 0 0 2px rgba(var(--class-accent), 0.25);
-}
-
-.gd-class-avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-
-.gd-class-avatar.is-all-avatar {
-  color: #f0d394;
-  background: rgba(214, 182, 124, 0.14);
-}
-
+/* ── 3. 세부 필터 카운트 (직업 레일 본체는 공용 ClassMenuRail.css가 담당) ── */
 .gd-tab-count {
   font-size: 11px;
   font-weight: 700;
@@ -277,7 +171,6 @@
   color: #8f8679;
 }
 
-.gd-class-tab.is-active .gd-tab-count,
 .gd-hairline-chip.is-active .gd-tab-count {
   color: #f6e0ae;
 }
@@ -1716,12 +1609,6 @@
     display: none;
   }
 
-  .gd-class-tab {
-    height: 44px;
-    padding: 0 9px;
-    font-size: 12px;
-  }
-
   .gd-toolbar-row {
     gap: 7px;
   }
@@ -1790,8 +1677,7 @@
   .gd-stage-asc-art,
   .gd-card-fx-svg,
   .gd-icon-tile,
-  .gd-skill-socket,
-  .gd-class-avatar {
+  .gd-skill-socket {
     transition: none;
     animation: none;
   }

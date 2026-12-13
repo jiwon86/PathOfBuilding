@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from pob_ai.validate import CADENCE_COST_STATS, average_skill_cost
+
 Stats = Mapping[str, float]
 _ELEMENTS = ("Fire", "Cold", "Lightning")
 _HIT_STATS = tuple(f"{kind}MaximumHitTaken" for kind in ("Physical", *_ELEMENTS))
@@ -99,6 +101,7 @@ class _SustainRequirement(Requirement):
     """Use PoB's recovery after the build's own damage over time, when it reports it."""
 
     net_recovery: str
+    per_second_cost: str
 
     def _available(self, stats: Stats) -> float:
         recovery, leech = self.stats
@@ -125,6 +128,7 @@ class Goal:
     maximize: Mapping[str, float]
     requirements: tuple[Requirement, ...] = ()
     max_hit_weight: float = 0.0
+    use_interval_sec: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.maximize:
@@ -133,11 +137,18 @@ class Goal:
             raise ValueError("the weights of the stats to maximise must be positive")
         if not math.isfinite(self.max_hit_weight) or self.max_hit_weight < 0:
             raise ValueError("max_hit_weight must be finite and nonnegative")
+        if self.use_interval_sec is not None and (
+            type(self.use_interval_sec) not in (int, float)
+            or not 0 < self.use_interval_sec <= sys.float_info.max
+        ):
+            raise ValueError("use_interval_sec must be finite and positive")
 
     @property
     def stats(self) -> list[str]:
         """Every stat the goal reads, for asking the engine for exactly these."""
         names = set(self.required_stats)
+        if self.use_interval_sec is not None:
+            names.update(CADENCE_COST_STATS)
         for requirement in self.requirements:
             if isinstance(requirement, _SustainRequirement):
                 names.add(requirement.net_recovery)
@@ -145,7 +156,7 @@ class Goal:
 
     @property
     def required_stats(self) -> list[str]:
-        """The stat names to validate for this goal, excluding conditional net recovery outputs."""
+        """The stat names to validate, excluding conditional recovery and cooldown outputs."""
         names = set(self.maximize)
         if self.max_hit_weight:
             names.update(_HIT_STATS)
@@ -183,11 +194,25 @@ class Goal:
             )
         return math.exp(min(log_score, math.log(sys.float_info.max)))
 
+    def _shortfall(self, requirement: Requirement, stats: Stats) -> float:
+        # Only a default sustain floor follows the main skill's cadence. Custom
+        # minimums, costs per use and the objective keep their original units.
+        if (
+            self.use_interval_sec is not None
+            and isinstance(requirement, _SustainRequirement)
+            and requirement.minimum == requirement.per_second_cost
+        ):
+            spent = average_skill_cost(
+                stats, requirement.per_second_cost, self.use_interval_sec
+            )
+            return max(0.0, spent - requirement._available(stats))
+        return requirement.shortfall(stats)
+
     def shortfalls(self, stats: Stats) -> dict[str, float]:
         """By how much each unmet requirement is missed, keyed by its label."""
         missed = {}
         for requirement in self.requirements:
-            shortfall = requirement.shortfall(stats)
+            shortfall = self._shortfall(requirement, stats)
             if shortfall > 0:
                 missed[requirement.label] = shortfall
         return missed
@@ -195,7 +220,7 @@ class Goal:
     def requirement_penalty(self, stats: Stats) -> float:
         """The fraction of the objective retained after all unmet requirements."""
         return math.prod(
-            0.5 ** (r.shortfall(stats) / r.tolerance) for r in self.requirements
+            0.5 ** (self._shortfall(r, stats) / r.tolerance) for r in self.requirements
         )
 
     def fitness(self, stats: Stats) -> float:
@@ -210,7 +235,13 @@ class Goal:
             raise ValueError(f"unknown stacking stats: {sorted(unknown)}")
         if any(not math.isfinite(w) or w <= 0 for w in axes.values()):
             raise ValueError("stacking weights must be finite and positive")
-        return _StackGoal(self.maximize, self.requirements, self.max_hit_weight, axes)
+        return _StackGoal(
+            self.maximize,
+            self.requirements,
+            self.max_hit_weight,
+            axes,
+            use_interval_sec=self.use_interval_sec,
+        )
 
 
 @dataclass(frozen=True)
@@ -244,6 +275,7 @@ def balanced_goal(
     min_ele_max_hit: float = 0.0,
     min_chaos_max_hit: float = 0.0,
     movement_weight: float = 0.0,
+    use_interval_sec: float | None = None,
 ) -> Goal:
     """Damage times a root of the effective hit pool, for a character that can be played.
 
@@ -252,7 +284,8 @@ def balanced_goal(
     energy shield for a use of the main skill, and regeneration and leech that cover skill costs
     and the build's own damage over time in mana, life and energy shield. This excludes energy
     shield recharge and one-off flask recovery. Regeneration from an active flask counts for as
-    long as PoB applies it, as with a life flask under Master Surgeon.
+    long as PoB applies it, as with a life flask under Master Surgeon. A use interval
+    changes only how much recovery the main skill requires on average.
     """
     floors = dict(maximum_hit_floors or {})
     limits = (min_phys_max_hit, min_ele_max_hit, min_chaos_max_hit, movement_weight)
@@ -288,6 +321,7 @@ def balanced_goal(
             f"{cost}PerSecondCost",
             tolerance=25,
             net_recovery=f"Net{pool}Regen",
+            per_second_cost=f"{cost}PerSecondCost",
         )
         for pool, cost in (("Mana", "Mana"), ("Life", "Life"), ("EnergyShield", "ES"))
     )
@@ -297,6 +331,7 @@ def balanced_goal(
     return Goal(
         maximize=maximize,
         max_hit_weight=max_hit_weight,
+        use_interval_sec=use_interval_sec,
         requirements=(
             *resistances,
             *attributes,

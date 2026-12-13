@@ -257,6 +257,11 @@ class CharacterLexicon:
             and (class_name is None or option.class_name == class_name)
         ]
 
+    def is_name(self, value: str) -> bool:
+        """Check whether the entire value is a known character name or alias."""
+        text = _normalized(value)
+        return any(pattern.fullmatch(text) for pattern, _ in self._patterns)
+
     def matches(self, prompt: str) -> list[CharacterOption]:
         text = _normalized(prompt)
         spans: dict[tuple[int, int], list[CharacterOption]] = defaultdict(list)

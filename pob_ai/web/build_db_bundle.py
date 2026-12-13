@@ -51,6 +51,7 @@ from .db_store import (
     LOCAL_DB_BUNDLE_DIR,
     SCHEMA_VERSION,
     VALID_DB_ID,
+    build_snapshot_comparisons,
     read_verified_gzip,
 )
 from .i18n_bundle import (
@@ -2467,8 +2468,12 @@ def write_game_bundle(
 
     metas = load_archive(history_dir, game) if history_dir is not None else []
     game_dir = out_dir / game
-    snapshot_history = build_snapshot_history(
-        history_dir / game if history_dir is not None else game_dir, game, metas
+    archive_dir = history_dir / game if history_dir is not None else game_dir
+    snapshot_history = build_snapshot_history(archive_dir, game, metas)
+    comparisons = build_snapshot_comparisons(
+        metas,
+        lambda meta: read_snapshot(archive_dir, meta, game),
+        adjacent_entries=snapshot_history.entries,
     )
     if history_dir is not None:
         _copy_snapshot_files(history_dir / game, game_dir / "history", metas)
@@ -2631,6 +2636,7 @@ def write_game_bundle(
         "schemaVersion": SCHEMA_VERSION,
         "game": game,
         "snapshots": metas,
+        **comparisons,
         "latestDiff": latest_diff,
         "clientGemDiff": client_gem_diff,
         "currentSnapshotId": current_snapshot_id,

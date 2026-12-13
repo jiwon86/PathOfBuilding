@@ -136,6 +136,7 @@ export function ShowcaseArtStage({
   assets,
   elementTheme,
   variant = "showcase",
+  portraitFocus = "default",
 }: {
   game: GameId;
   className?: string | null;
@@ -143,13 +144,17 @@ export function ShowcaseArtStage({
   assets?: TreeAssetManifest;
   elementTheme: SkillElementTheme;
   variant?: "showcase" | "drawer";
+  /** 계산 탭처럼 하단에 패널이 겹치는 넓은 히어로는 상반신·얼굴 초상화가 상단에 오도록 크롭한다 */
+  portraitFocus?: "default" | "upper";
 }) {
   const artKey = getAscendancyArtKey(game, ascendancy, className);
   const rect = artKey && assets ? assets.ascendancies?.[artKey] : undefined;
   const sheetUrl = rect && assets ? api.treeAssetSheetUrl(assets, rect.sheet) : null;
 
   const cropBox = rect
-    ? `${Math.round(rect.x + rect.w * 0.08)} ${Math.round(rect.y + rect.h * 0.04)} ${Math.round(rect.w * 0.84)} ${Math.round(rect.h * 0.84)}`
+    ? portraitFocus === "upper"
+      ? `${Math.round(rect.x + rect.w * 0.12)} ${Math.round(rect.y + rect.h * 0.25)} ${Math.round(rect.w * 0.76)} ${Math.round(rect.h * 0.48)}`
+      : `${Math.round(rect.x + rect.w * 0.08)} ${Math.round(rect.y + rect.h * 0.04)} ${Math.round(rect.w * 0.84)} ${Math.round(rect.h * 0.84)}`
     : null;
 
   return (
@@ -158,10 +163,10 @@ export function ShowcaseArtStage({
       <ElementalFxOverlay element={elementTheme.kind} />
       {sheetUrl && cropBox && (
         <svg
-          key={artKey || "none"}
+          key={`${artKey || "none"}:${portraitFocus}`}
           className="gd-stage-asc-art"
           viewBox={cropBox}
-          preserveAspectRatio="xMidYMid slice"
+          preserveAspectRatio={portraitFocus === "upper" ? "xMidYMin slice" : "xMidYMid slice"}
         >
           <image href={sheetUrl} />
         </svg>

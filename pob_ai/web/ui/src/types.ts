@@ -398,9 +398,9 @@ export interface BuildMeasurabilitySummary {
 export interface PatchImpactChange {
   field?: string;
   direction?: "buff" | "nerf" | "adjusted" | "added" | "removed" | string;
-  kind?: string;
-  before?: unknown;
-  after?: unknown;
+  kind?: "modified" | "added" | "removed" | string;
+  before?: string | number | null;
+  after?: string | number | null;
   numericDelta?: number | null;
   numericPct?: number | null;
   ko?: {
@@ -408,6 +408,8 @@ export interface PatchImpactChange {
     before?: string;
     after?: string;
     delta?: string;
+    hideRawDelta?: boolean;
+    source?: string;
   };
 }
 
@@ -430,25 +432,37 @@ export interface PatchImpactEntry {
   changes: PatchImpactChange[];
 }
 
+export interface PatchImpactSnapshot {
+  snapshotId: string;
+  label: string;
+  pobVersion?: string;
+  treeVersion?: string;
+  capturedAt?: number | null;
+  gameVersion?: string | null;
+  displayLabelKo?: string;
+  displayLabelEn?: string;
+}
+
 export interface PatchImpactReport {
   game: GameId;
   available: boolean;
   reason?: string;
-  snapshots: Array<{
-    snapshotId: string;
-    label: string;
-    pobVersion?: string;
-    treeVersion?: string;
-  }>;
+  snapshots: PatchImpactSnapshot[];
   transition: {
     fromSnapshotId?: string;
     toSnapshotId?: string;
     fromLabel?: string;
     toLabel?: string;
+    displayRangeKo?: string;
+    displayRangeEn?: string;
+    technicalRange?: string;
   } | null;
   clientGemTransition: {
     fromLabel?: string;
     toLabel?: string;
+    displayRangeKo?: string;
+    displayRangeEn?: string;
+    technicalRange?: string;
   } | null;
   counts: {
     buff: number;
@@ -1037,14 +1051,104 @@ export interface GameCatalogue {
   }>;
 }
 
-// SD 씬(Sin) 대화형 어드바이저 요청·응답 타입
+// 씬(Sin) 코파일럿 어드바이저 표시 모드 및 요청·응답 타입
 export type SinMood = "idle" | "thinking" | "recommend" | "warning";
+export type SinPresenceMode = "hidden" | "compact" | "companion";
+
+export interface SinCommandSpec {
+  slash: string;
+  intent: string;
+  label: string;
+  example: string;
+  tabs?: Array<"tree" | "skills" | "items" | "config" | "calcs">;
+}
+
+export interface SinCommandsResponse {
+  commands: SinCommandSpec[];
+}
+
+export interface SinEvidence {
+  sources?: string[];
+  assumptions?: string[];
+  limitations?: string[];
+}
+
+export interface SinCoverageMetric {
+  metric: string;
+  value: number;
+  unit: string;
+}
+
+export interface SinCoverageUnmodelled {
+  source: string;
+  mechanic: string;
+  affectedMetrics: string[];
+  slot?: string;
+  supported?: boolean;
+}
+
+export interface SinCoverageData {
+  skill: string;
+  main: boolean;
+  computed: SinCoverageMetric[];
+  assumedByConfig: Record<string, unknown>;
+  unmodelled: SinCoverageUnmodelled[];
+  unmodelledCount?: number;
+}
+
+export interface SinCadenceResource {
+  costPerUse: number;
+  maximum?: number | null;
+  available?: number | null;
+  canPayOnce?: boolean | null;
+  pobPerSecond?: number | null;
+  averagePerSecond?: number | null;
+}
+
+export interface SinCadenceIgnite {
+  durationSec?: number;
+  maxUptime?: number;
+  gapSec?: number;
+  pobDPS?: number;
+  pobActiveStacks?: number;
+  intervalDPS?: number;
+  unmodelled?: string;
+}
+
+export interface SinCadenceSingleDot {
+  durationSec: number;
+  applicationIntervalSec: number;
+  maxUptime: number;
+  gapSec: number;
+  pobDPS: number;
+  intervalDPS: number;
+  pobDurationUptimePct?: number;
+}
+
+export interface SinCadenceData {
+  requestedIntervalSec: number | null;
+  cooldownSec: number;
+  effectiveIntervalSec: number | null;
+  costBasis: string;
+  scope: string;
+  uptimeBasis?: string;
+  resources: Record<string, SinCadenceResource>;
+  ignite?: SinCadenceIgnite;
+  singleDot?: SinCadenceSingleDot;
+}
 
 export type SinApplyPayload =
   | { type: "allocate_node"; nodeId: number }
   | { type: "deallocate_node"; nodeId: number }
-  | { type: "patch_gem"; group: number; index: number; name?: string | null }
+  | {
+      type: "patch_gem";
+      group: number;
+      index: number;
+      name?: string | null;
+      support?: boolean;
+    }
   | { type: "equip_anoint"; slot: string; anoint: string }
+  | { type: "patch_config"; values: Record<string, unknown> }
   | {
       type: "patch_character";
       className?: string;
@@ -1056,7 +1160,16 @@ export type SinApplyPayload =
   | { type: "open_tab"; tab: "tree" | "skills" | "items" | "config" | "calcs" };
 
 export interface SinRecommendation {
-  kind: "node" | "support" | "anoint" | "character" | "insight" | "mechanic";
+  id?: string;
+  kind:
+    | "node"
+    | "support"
+    | "anoint"
+    | "character"
+    | "insight"
+    | "mechanic"
+    | "coverage"
+    | "cadence";
   title: string;
   titleEn?: string | null;
   keywordId?: string | null;
@@ -1075,6 +1188,9 @@ export interface SinRecommendation {
   canApply?: boolean;
   autoApply?: boolean;
   applyPayload?: SinApplyPayload | null;
+  evidence?: SinEvidence | null;
+  coverageData?: SinCoverageData | null;
+  cadenceData?: SinCadenceData | null;
 }
 
 export interface NodeStatDelta {
@@ -1126,6 +1242,15 @@ export interface GameKeywordsPack {
   keywords: Record<string, KeywordEntry>;
 }
 
+export interface SinAskRequest {
+  prompt: string;
+  lang?: "ko" | "en";
+  focus?: "auto" | "dps" | "ehp" | "balanced" | "sustain";
+  source?: "user" | "chip" | "slash";
+  intervalSec?: number;
+  previousCards?: Array<{ id: string; kind: string; title: string }>;
+}
+
 export interface SinAskResponse {
   intent:
     | "nodes"
@@ -1135,11 +1260,19 @@ export interface SinAskResponse {
     | "diagnose"
     | "overview"
     | "mechanic"
+    | "coverage"
+    | "cadence"
+    | "config"
+    | "meta"
+    | "reference"
     | "help"
     | string;
   goal: "dps" | "ehp" | "balanced" | "sustain" | string;
   mood: SinMood;
   reply: string;
+  measuredRevision?: number | null;
+  referenceCardId?: string | null;
+  ambiguousCandidates?: Array<{ label: string; prompt: string }>;
   summary?: {
     damageLabel?: string;
     damage?: number;

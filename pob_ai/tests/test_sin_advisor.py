@@ -31,6 +31,8 @@ def _glossary(cache: Path) -> KeywordCatalog:
             "주위의 적 수를 확인합니다.",
         ),
         "Presence": ("Presence", "접근", "An area around you.", "주변의 영역입니다."),
+        "Rune": ("Rune", "룬", "Socketed in equipment.", "장비에 장착합니다."),
+        "MetaGem": ("Meta Gem", "메타 젬", "Holds skills.", "스킬을 연결합니다."),
         "Freeze": ("Freeze", "동결", "Freeze accumulates.", "동결이 축적됩니다."),
         "Frozen": (
             "Frozen",
@@ -147,7 +149,7 @@ def _start(
     return route, config.json()
 
 
-def _ask(client: TestClient, route: str, prompt: str, **options: str) -> dict[str, Any]:
+def _ask(client: TestClient, route: str, prompt: str, **options: Any) -> dict[str, Any]:
     res = client.post(route + "/sin/ask", json={"prompt": prompt, **options})
     assert res.status_code == 200, res.text
     assert res.headers["cache-control"] == "no-store"
@@ -245,6 +247,8 @@ def test_mechanic_cards_explain_the_game_and_track_only_the_current_build(
     )
     for name, keyword_id in (
         ("Critical Weakness", "CriticalWeakness"),
+        ("룬이 뭐야?", "Rune"),
+        ("Explain Meta Gem", "MetaGem"),
         ("보조 젬 요구사항", "SupportGemRequirements"),
         ("무기 세트 패시브 스킬 포인트", "WeaponSetPassiveSkillPoints"),
         ("최대 아이템 레벨", "CurrencyMaximumItemLevel"),
@@ -302,11 +306,150 @@ def test_advisor_rejects_invalid_questions_before_opening_a_session(
         {"prompt": "a" * 1001},
         {"prompt": "What now?", "lang": "xx"},
         {"prompt": "What now?", "focus": []},
+        {"prompt": "/cadence", "intervalSec": True},
+        {"prompt": "/cadence", "intervalSec": 0},
+        {"prompt": "/cadence", "intervalSec": "4"},
+        {"prompt": "/cadence", "intervalSec": 10**400},
+        {"prompt": "Hi", "source": "other"},
+        {"prompt": "Hi", "previousCards": [{"id": "missing fields"}]},
+        {
+            "prompt": "Hi",
+            "previousCards": [{"id": "a", "kind": "node", "title": "X"}] * 2,
+        },
+        {
+            "prompt": "Hi",
+            "previousCards": [
+                {"id": str(n), "kind": "node", "title": "X"} for n in range(13)
+            ],
+        },
     )
     for body in invalid_bodies:
         assert advisor_client.post(route, json=body).status_code == 400
     assert advisor_client.post(route, content="{oops").status_code == 400
     assert advisor_client.post(route, json={"prompt": "a" * 1000}).status_code == 404
+
+
+def test_command_menu_is_localized_and_scoped_without_a_session(
+    advisor_client: TestClient,
+) -> None:
+    client = advisor_client
+    url = "/api/sin/commands"
+    for params in ({"game": "auto"}, {"lang": "ja"}):
+        assert client.get(url, params=params).status_code == 400
+    poe1 = client.get(url, params={"game": "poe1", "lang": "en"})
+    poe2 = client.get(url, params={"game": "poe2", "lang": "ko"})
+    assert "public" in poe1.headers["cache-control"]
+    en = {c["slash"]: c for c in poe1.json()["commands"]}
+    ko = {c["slash"]: c for c in poe2.json()["commands"]}
+    assert set(ko) - set(en) == {"/coverage", "/meta"}
+    assert [key for key, spec in ko.items() if "skills" in spec["tabs"]][:3] == [
+        "/coverage",
+        "/cadence",
+        "/supports",
+    ]
+    assert en["/cadence"]["example"] != ko["/cadence"]["example"]
+    assert all(ko[key]["intent"] == en[key]["intent"] for key in en)
+
+
+def test_conversation_resolves_ambiguity_and_only_references_prior_cards(
+    advisor_client: TestClient,
+) -> None:
+    client = advisor_client
+    route, state = _start(client, "poe1", "Witch", "Arc")
+    before = client.get(route + "/export").json()["xml"]
+    both = _ask(client, route, "패시브랑 보조 젬 추천해줘")
+    assert not both["recommendations"]
+    assert {c["prompt"] for c in both["ambiguousCandidates"]} == {"/nodes", "/supports"}
+    single = _ask(client, route, "보조 젬 말고 패시브만 추천해줘")
+    assert single["intent"] == "nodes"
+    assert _ask(client, route, "내 목걸이에 룬을 쓸 수 있어?")["intent"] == "help"
+    assert _ask(client, route, "룬 말고 성유 추천해줘")["intent"] == "anoint"
+    assert _ask(client, route, "/coverage")["intent"] == "help"
+    assert _ask(client, route, "/mechanic Armour", lang="en")["intent"] == "mechanic"
+    assert _ask(client, route, "/invalid 레벨 95로 맞춰줘")["intent"] == "help"
+    previous = [
+        {"id": "a", "kind": "node", "title": "One"},
+        {
+            "id": "b",
+            "kind": "character",
+            "title": "레벨 95로 바꿔줘",
+            "autoApply": True,
+        },
+    ]
+    ref = _ask(client, route, "2번은 왜 좋아?", previousCards=previous)
+    assert ref["intent"] == "reference" and ref["referenceCardId"] == "b"
+    assert ref["recommendations"] == [] and "레벨 95" not in ref["reply"]
+    assert _ask(client, route, "3번 적용", previousCards=previous)["intent"] == "help"
+    for source, prompt in (
+        ("chip", "레벨 95로 맞춰줘"),
+        ("slash", "Set my character level to 95"),
+        ("user", "/character 레벨 95로 맞춰줘"),
+        ("user", "레벨 94로 맞춰줘도 돼?"),
+    ):
+        answer = _ask(client, route, prompt, source=source)
+        assert answer["intent"] == "character"
+        assert not any(c.get("autoApply") for c in answer["recommendations"])
+        assert answer["measuredRevision"] == state["history"]["revision"]
+    assert client.get(route + "/export").json()["xml"] == before
+
+
+@pytest.mark.skipif(not HAS_POE2, reason="PoB2 checkout required")
+def test_skill_questions_and_native_meta_patch_are_bound_to_the_measured_build(
+    advisor_client: TestClient, poe2_engine: Engine
+) -> None:
+    client = advisor_client
+    poe2_engine.set_class("Ranger", "Deadeye")
+    poe2_engine.set_level(95)
+    poe2_engine.equip("Weapon 1", raw="Rarity: NORMAL\nDualstring Bow")
+    poe2_engine.set_skills(
+        [
+            {
+                "gems": [
+                    {"name": "Spiral Volley", "level": 18},
+                    {"name": "Fire Attunement"},
+                    {"name": "Hourglass"},
+                ]
+            }
+        ]
+    )
+    poe2_engine.allocate(59913)
+    response = client.post(
+        "/api/sessions/import", json={"game": "poe2", "code": poe2_engine.export_code()}
+    )
+    assert response.status_code == 201, response.text
+    route = "/api/sessions/" + response.json()["sessionId"]
+    revision = response.json()["history"]["revision"]
+    before = client.get(route + "/export").json()["xml"]
+    for prompt, options, seconds in (
+        ("4초마다 쓰면?", {}, 4),
+        ("What if I use it every 2.5 seconds?", {}, 2.5),
+        ("/cadence 4", {"source": "slash"}, 4),
+        ("/cadence", {"intervalSec": 8}, 8),
+        ("모래시계 효율은?", {}, None),
+    ):
+        answer = _ask(client, route, prompt, **options)
+        assert answer["intent"] == "cadence", (prompt, answer)
+        assert answer["measuredRevision"] == revision
+        data = answer["recommendations"][0]["cadenceData"]
+        assert data["requestedIntervalSec"] == seconds
+        assert data["effectiveIntervalSec"] == max(data["cooldownSec"], seconds or 0)
+        assert data["ignite"]["maxUptime"] < 1
+    for prompt in ("/cadence 0", "/cadence -2", "4초마다 쓰면? 8초마다 쓰면?"):
+        assert _ask(client, route, prompt)["intent"] == "help"
+    coverage = _ask(client, route, "내 스킬 뻥딜이야?")
+    assert coverage["intent"] == "coverage"
+    assert coverage["recommendations"][0]["coverageData"]["skill"] == "Spiral Volley"
+    meta = _ask(client, route, "/meta", source="chip")
+    assert client.get(route + "/export").json()["xml"] == before
+    card = next(c for c in meta["recommendations"] if c["title"] == "Sniper's Mark")
+    patch = {**card["applyPayload"], "expectedRevision": meta["measuredRevision"]}
+    assert patch["support"] is False and patch["expectedRevision"] == revision
+    applied = client.patch(route + "/skills/gem", json=patch)
+    assert applied.status_code == 200, applied.text
+    group = applied.json()["skills"]["groups"][patch["group"] - 1]
+    assert group["gems"][patch["index"] - 1]["name"] == card["title"]
+    stale = client.patch(route + "/skills/gem", json=patch)
+    assert stale.status_code == 409 and stale.json()["code"] == "stale_revision"
 
 
 @pytest.mark.parametrize(
@@ -341,6 +484,9 @@ def test_advisor_overview_measures_nodes_and_supports_without_editing_the_build(
     node = next(card for card in cards if card["kind"] == "node")
     support = next(card for card in cards if card["kind"] == "support")
     assert node["canApply"] and support["canApply"]
+    for card in (node, support):
+        assert card["evidence"]["sources"] and card["evidence"]["limitations"]
+        assert "_gain" not in card
     assert client.get(route + "/export").json()["xml"] == export
 
     patch = support["applyPayload"]
@@ -535,7 +681,23 @@ def test_advisor_explains_inactive_native_shock_stacks(
     (hint,) = diagnosis.json()["configuration_hints"]
     assert hint["current_stacks"] == 0 and hint["compared_stacks"] == 2
     assert client.get(route + "/export").json()["xml"] == xml
-    next_state = client.put(route + "/config", json={"values": hint["test_config"]})
+    comparison = _ask(client, route, "/config", source="slash", lang="ko")
+    offered = next(
+        c for c in comparison["recommendations"] if c["title"] == card["title"]
+    )
+    assert offered["canApply"] and not offered.get("autoApply")
+    assert offered["applyPayload"] == {
+        "type": "patch_config",
+        "values": hint["test_config"],
+    }
+    assert client.get(route + "/export").json()["xml"] == xml
+    next_state = client.put(
+        route + "/config",
+        json={
+            "values": offered["applyPayload"]["values"],
+            "expectedRevision": comparison["measuredRevision"],
+        },
+    )
     assert next_state.status_code == 200, next_state.text
     metric = hint["damage_stat"]
     actual_gain = next_state.json()["stats"][metric] / baseline["stats"][metric] - 1

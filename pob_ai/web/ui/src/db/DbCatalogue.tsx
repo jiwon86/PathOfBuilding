@@ -11,13 +11,13 @@ import { DbInspector } from "./DbInspector";
 import { ResourceError } from "./DbNotice";
 import { DbHoverTooltip, useDbHover } from "./DbHoverTooltip";
 import { ChangeBadge } from "./DbChanges";
+import { DbTabHeader, sectionTitles } from "./DbTabLayout";
 import { catalogueFacets, filterCatalogue, sortCatalogue, type FacetKey } from "./filters";
 import { buildRows, facetLabel, type DbListRow } from "./rows";
 import { dbPath } from "./route";
 import type { DbCategory, DbIndex } from "./types";
 
 const PAGE=48;
-export const sectionTitles={items:["장비","Items"],gems:["스킬 젬","Skill gems"],passives:["패시브","Passives"],socketables:["룬·주얼","Socketables"],affixes:["어픽스","Affixes"],history:["패치 이력","Patch history"]} as const;
 const icons={items:Shield,gems:Gem,passives:Network,socketables:Layers};
 const viewParams=(params:URLSearchParams)=>{
   const copy=new URLSearchParams(params);
@@ -125,8 +125,7 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
     {r.legacy&&<span className="db-badge change-legacy">{t("변경 이력","Change history")}</span>}</>;
   const visibleTags=useMemo(()=>category==="gems"?[...new Set(rows.flatMap(r=>r.tags))].sort():[],[category,rows]);
   return <div className="db-body"><section className="db-list-pane" aria-label={t("DB 목록","DB catalogue")}>
-    <div className="db-controls">
-      <div className="db-catalog-heading"><h1>{title}</h1><span>{game==="poe1"?"PoE 1":"PoE 2"} · {category==="passives"?tree.data?.treeVersion:index?.pobVersion}</span></div>
+    <DbTabHeader game={game} category={category} version={category==="passives"?tree.data?.treeVersion:index?.treeVersion}>
       <div className="db-search-bar"><label className="db-search"><Search size={16}/><input type="search" value={draft} aria-label={t("한글·영문 검색","Search Korean or English")}
         placeholder={t("이름·유형·효과로 검색","Search names, types and effects")} onCompositionStart={()=>{composing.current=true;}}
         onCompositionEnd={e=>{composing.current=false;setDraft(e.currentTarget.value);if(e.currentTarget.value!==q)update("q",e.currentTarget.value);}}
@@ -144,7 +143,7 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
               <option value="">{t("태그 더 보기","More tags")}</option>{visibleTags.map(v=><option key={v} value={v}>{facetLabel("tag",v,game,isKo)} ({count("tag",v)})</option>)}</select>}
           </div></div>)}
       </div>
-    </div>
+    </DbTabHeader>
     <div className="db-results-head"><span aria-live="polite">{loaded?filtered.length.toLocaleString()+" "+t("개","results"):"…"}</span>
       {(category==="items"||count("changed","1")>0)&&<button className="db-history-toggle" aria-pressed={params.get("changed")==="1"} onClick={()=>update("changed",params.has("changed")?"":"1")}>{t("변경 이력 있음","Has history")} <b>{count("changed","1")}</b></button>}
       {(activeFilterCount>0||q)&&<button className="db-reset" onClick={clearFilters}>{t("초기화","Reset")}</button>}

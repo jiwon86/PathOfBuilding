@@ -5,17 +5,21 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import math
 import re
-from typing import Any
+import sys
+from typing import Any, TypedDict
 
 from pob_ai.diagnose import combat_configuration_hints, probe_sensitivity
 from pob_ai.engine import Engine
 from pob_ai.validate import CAUTION, ERROR, Finding, describe, judge
 
+from . import sin_intents
 from .pobbin import WebInputError
 from .sin_anoints import anoint_recommendations
 from .sin_character import character_response
 from .sin_character_catalog import CharacterLexicon
+from .sin_evidence import cadence_response, coverage_response
 from .sin_mechanics import mechanic_response
+from .sin_meta import meta_response
 from .sin_metrics import advisor_damage_stat
 from .sin_supports import support_recommendations
 from .sin_tree import node_recommendations
@@ -24,24 +28,6 @@ _MAX_PROMPT = 1000
 _GOALS = ("auto", "dps", "ehp", "balanced", "sustain")
 _HANGUL = re.compile(r"[ㄱ-ㅎㅏ-ㅣ가-힣]")
 
-_INTENTS = {
-    "diagnose": r"진단|약점|문제|오류|경고|병목|왜\s*죽|분석|\b(?:diagnos\w*|audit|warnings?|errors?|weak\w*|fix|dying|die|one[\s-]?shot\w*|squishy)\b",
-    "anoint": r"성유|인챈트|목걸이|어노인트|인스틸|\b(?:anoint\w*|amulets?|instil\w*)\b",
-    "supports": r"보조|서포트|링크|(?<![가-힣])젬(?!링)|\b(?:supports?|gems?|links?)\b",
-    "nodes": r"노드|패시브|트리|포인트|찍|\b(?:nodes?|passives?|tree|points?)\b",
-}
-_BUILD_OVERVIEW = re.compile(
-    r"전체\s*(?:빌드|요약|평가)|요약해|빌드.{0,16}(?:어때|봐\s*줘|평가|요약|검토|추천)"
-    r"|전체적(?:으로)?.{0,12}(?:어때|어떠|평가|검토|추천)|^추천\s*해\s*줘[.!?]?$"
-    r"|(?:뭘|무엇을|어떻게|어디부터)\s*(?:먼저\s*)?(?:올|챙|개선|강화|바꾸)"
-    r"|(?:딜|화력|생존|방어|저항|마나|\behp\b).{0,12}"
-    r"(?:올리고\s*싶|챙기고\s*싶|높이고\s*싶|올려|챙겨|높여|어떻게)"
-    r"|\b(?:overview|summary|evaluate my build|review my build|how is my build|is my build (?:good|ok|okay|viable)|rate my build)\b"
-    r"|\b(?:more (?:damage|dps)|get more (?:damage|dps)|what should i (?:improve|upgrade|change|do)|help\s*(?:me\s*)?(?:with\s*)?(?:my\s*)?build)\b"
-    r"|\b(?:improve|upgrade|raise|boost|increase)\b.{0,32}"
-    r"\b(?:build|damage|dps|defen\w*|ehp|surviv\w*|sustain|first)\b",
-    re.I,
-)
 _UNSUPPORTED_LEVEL = re.compile(
     r"(?:젬|스킬|아이템|장비)\s*레벨|\b(?:gem|skill|item)\s+level\b", re.I
 )
@@ -55,14 +41,6 @@ _RECOMMENDERS = {
     "nodes": node_recommendations,
     "supports": support_recommendations,
     "anoint": anoint_recommendations,
-}
-_QUESTIONS = {
-    "character": ("전직 목록 보여줘", "Which ascendancies can I choose?"),
-    "nodes": ("어떤 패시브를 찍을까?", "Which passive nodes should I take?"),
-    "supports": ("주력 스킬에 맞는 보조 젬은?", "Which supports fit my main skill?"),
-    "anoint": ("목걸이에 어떤 성유를 쓸까?", "Which amulet anoint should I use?"),
-    "diagnose": ("이 빌드의 약점을 진단해 줘", "Diagnose my build's weaknesses"),
-    "overview": ("지금 무엇을 먼저 올릴까?", "What should I improve first?"),
 }
 _FINDINGS = {
     "skill": ("주력 스킬", "Main skill", "skills"),
@@ -160,7 +138,16 @@ _CONFIGURATION_CONDITIONS = {
 }
 
 
-def read_question(body: Any) -> tuple[str, str, str]:
+class _Question(TypedDict):
+    prompt: str
+    lang: str
+    focus: str
+    source: str
+    interval_sec: float | None
+    previous_ids: tuple[str, ...]
+
+
+def read_question(body: Any) -> _Question:
     """Validate the JSON input and resolve its output language."""
     if not isinstance(body, dict):
         raise WebInputError("질문 요청은 JSON 객체여야 합니다")
@@ -175,7 +162,41 @@ def read_question(body: Any) -> tuple[str, str, str]:
         raise WebInputError(
             "focus는 auto, dps, ehp, balanced, sustain 중 하나여야 합니다"
         )
-    return prompt.strip(), lang, focus
+    source = body.get("source", "user")
+    if source not in ("user", "chip", "slash"):
+        raise WebInputError("source는 user, chip, slash 중 하나여야 합니다")
+    interval = body.get("intervalSec")
+    if "intervalSec" in body and (
+        not isinstance(interval, (int, float))
+        or isinstance(interval, bool)
+        or not 0 < interval <= sys.float_info.max
+    ):
+        raise WebInputError("intervalSec는 유한한 양수여야 합니다")
+    previous = body.get("previousCards", [])
+    if not isinstance(previous, list) or len(previous) > 12:
+        raise WebInputError("previousCards에는 카드를 최대 12개까지 보낼 수 있습니다")
+    # References are opaque UI identifiers. Never accept actions, measurements or
+    # build state from a previous card as input to the engine.
+    ids: list[str] = []
+    for card in previous:
+        if not isinstance(card, dict) or not all(
+            isinstance(card.get(key), str) and card[key].strip()
+            for key in ("id", "kind", "title")
+        ):
+            raise WebInputError(
+                "이전 카드의 id, kind, title은 비어 있지 않은 문자열이어야 합니다"
+            )
+        if card["id"] in ids:
+            raise WebInputError("이전 카드의 id는 서로 달라야 합니다")
+        ids.append(card["id"])
+    return {
+        "prompt": prompt.strip(),
+        "lang": lang,
+        "focus": focus,
+        "source": source,
+        "interval_sec": interval,
+        "previous_ids": tuple(ids),
+    }
 
 
 def _goal(prompt: str, focus: str) -> str:
@@ -187,32 +208,52 @@ def _goal(prompt: str, focus: str) -> str:
     return goals[0] if len(goals) == 1 else "balanced"
 
 
-def _advice_intent(prompt: str) -> str:
-    return next(
-        (key for key, pattern in _INTENTS.items() if re.search(pattern, prompt, re.I)),
-        "overview" if _BUILD_OVERVIEW.search(prompt) else "help",
-    )
-
-
-def _help(goal: str, korean: bool) -> dict[str, Any]:
-    language_index = 0 if korean else 1
-    return {
+def _help(
+    goal: str, lang: str, *, message: str | None = None, options: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
         "intent": "help",
         "goal": goal,
         "mood": "idle",
-        "reply": (
-            "이 요청은 아직 처리할 수 없습니다. 직업·전직·레벨 변경, 패시브나 "
-            "보조 젬 추천, 목걸이 성유, 빌드 진단을 도와드릴 수 있어요. ‘감전이 뭐야?’처럼 메커니즘을 물어봐도 됩니다."
-            if korean
-            else "I couldn't match that request to a build action. Ask about changing your class, "
-            "ascendancy, or level, or about passives, support gems, anoints, and build diagnosis. "
-            "You can also ask how a mechanic works, such as ‘What is Shock?’"
+        "reply": message
+        or (
+            "어떤 부분을 살펴볼까요? 아래 질문을 고르거나 / 를 입력해 기능을 찾아보세요."
+            if lang == "ko"
+            else "What would you like to check? Pick a question or type / to see the available commands."
         ),
         "recommendations": [],
-        "followups": [
-            _QUESTIONS[key][language_index]
-            for key in ("character", "supports", "diagnose")
-        ],
+        "followups": sin_intents.examples(lang, "character", "supports", "diagnose"),
+    }
+    if options:
+        result["ambiguousCandidates"] = sin_intents.choices(lang, options)
+    return result
+
+
+def _reference(
+    number: int, previous_ids: tuple[str, ...], goal: str, lang: str
+) -> dict[str, Any]:
+    if not 1 <= number <= len(previous_ids):
+        return _help(
+            goal,
+            lang,
+            message=(
+                "직전 답변에서 해당 카드를 찾지 못했습니다. 카드 번호를 확인해 주세요."
+                if lang == "ko"
+                else "That card wasn't in the previous reply. Check the card number."
+            ),
+        )
+    return {
+        "intent": "reference",
+        "goal": goal,
+        "mood": "idle",
+        "reply": (
+            f"직전 답변의 {number}번 카드를 확인해 보세요. 빌드는 변경하지 않았습니다."
+            if lang == "ko"
+            else f"Review card {number} from the previous reply. Your build is unchanged."
+        ),
+        "referenceCardId": previous_ids[number - 1],
+        "recommendations": [],
+        "followups": sin_intents.examples(lang, "cadence", "config", "diagnose"),
     }
 
 
@@ -313,7 +354,9 @@ def _surrounded_detail(hint: dict[str, Any], korean: bool) -> str:
     return detail
 
 
-def _configuration_cards(engine: Engine, korean: bool) -> list[dict[str, Any]]:
+def _configuration_cards(
+    engine: Engine, korean: bool, *, offer_changes: bool = False
+) -> list[dict[str, Any]]:
     cards = []
     for hint in combat_configuration_hints(engine):
         kind = hint["kind"]
@@ -367,17 +410,53 @@ def _configuration_cards(engine: Engine, korean: bool) -> list[dict[str, Any]]:
             if korean:
                 detail = explanation
         damage, ehp = hint["damage_gain"], hint["ehp_gain"]
-        cards.append(
-            _insight(
-                title,
-                detail,
-                "info",
-                "config",
-                damage_pct=None if damage is None else 100 * damage,
-                ehp_pct=None if ehp is None else 100 * ehp,
-            )
+        card = _insight(
+            title,
+            detail,
+            "info",
+            "config",
+            damage_pct=None if damage is None else 100 * damage,
+            ehp_pct=None if ehp is None else 100 * ehp,
         )
+        if offer_changes:
+            # The exact patch that was measured, never a user-supplied config.
+            card["canApply"] = True
+            card["applyPayload"] = {
+                "type": "patch_config",
+                "values": hint["test_config"],
+            }
+            card["evidence"] = {
+                "sources": [hint["damage_stat"], "TotalEHP"],
+                "assumptions": [
+                    f"{key} = {value}" for key, value in hint["test_config"].items()
+                ],
+            }
+        cards.append(card)
     return cards
+
+
+def _configuration_response(engine: Engine, lang: str, goal: str) -> dict[str, Any]:
+    cards = _configuration_cards(engine, lang == "ko", offer_changes=True)
+    if cards:
+        reply = (
+            "각 조건을 현재 설정과 따로 비교했습니다. 실제 전투에서 성립하는 조건만 적용하세요."
+            if lang == "ko"
+            else "Each condition was measured separately. Apply only those you can sustain in combat."
+        )
+    else:
+        reply = (
+            "검사한 전투 조건 중 현재 계산을 바꾸는 추가 설정이 없습니다."
+            if lang == "ko"
+            else "None of the additional combat settings tested changed this calculation."
+        )
+    return {
+        "intent": "config",
+        "goal": goal,
+        "mood": "idle",
+        "reply": reply,
+        "recommendations": cards,
+        "followups": sin_intents.examples(lang, "diagnose", "cadence", "mechanic"),
+    }
 
 
 def _sensitivity_card(engine: Engine, goal: str, korean: bool) -> list[dict[str, Any]]:
@@ -472,39 +551,169 @@ def advise(
     lang: str,
     focus: str,
     *,
+    source: str = "user",
+    interval_sec: float | None = None,
+    previous_ids: tuple[str, ...] = (),
     character_lexicon: Callable[[], CharacterLexicon] | None = None,
     load_keywords: Callable[[], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read the current configuration and measure only the changes relevant to the question."""
-    goal = _goal(prompt, focus)
+    command, text = sin_intents.command_parts(prompt)
+    goal = _goal(text, focus)
     korean = lang == "ko"
-    equipment_level = bool(_UNSUPPORTED_LEVEL.search(prompt))
+    if command == "help":
+        return _help(goal, lang)
+    if command is None and (number := sin_intents.referenced_number(text)) is not None:
+        return _reference(number, previous_ids, goal, lang)
+    intents: tuple[str, ...]
+    if command:
+        intents = (command,)
+    elif interval_sec is not None:
+        intents = ("cadence",)
+    else:
+        intents = sin_intents.infer_intents(text)
+    intent = intents[0]
+    if not sin_intents.available(intent, engine.game):
+        return _help(
+            goal,
+            lang,
+            message=(
+                "이 기능은 PoE 2 빌드에서 사용할 수 있습니다. 현재 빌드는 PoE 1입니다."
+                if korean
+                else "This feature is for PoE 2 builds. Your current build is in PoE 1."
+            ),
+            options=("diagnose", "cadence"),
+        )
+    if intent == "coverage":
+        return coverage_response(engine, lang, goal)
+    if intent == "cadence":
+        return _usage_advice(
+            engine, lang, goal, text, interval_sec, slash=command is not None
+        )
+    if intent == "config":
+        return _configuration_response(engine, lang, goal)
+    if intent == "meta":
+        return meta_response(engine, lang, goal)
+    if intent == "runes":
+        return _help(
+            goal,
+            lang,
+            message=(
+                "씬은 아직 룬을 비교하지 않습니다. 장비 탭에서 해당 부위의 룬 소켓을 확인해 주세요."
+                if korean
+                else "Sin cannot compare runes yet. Check the item's rune sockets in Equipment."
+            )
+            if engine.game == "poe2"
+            else (
+                "PoE 2의 장비 룬은 현재 PoE 1 빌드에 적용되지 않습니다."
+                if korean
+                else "PoE 2 equipment runes do not apply to this PoE 1 build."
+            ),
+        )
+
+    if command in ("character", "mechanic") and not text:
+        text = sin_intents.examples(lang, command)[0]
+    equipment_level = bool(_UNSUPPORTED_LEVEL.search(text))
     character = None
-    if not equipment_level:
+    if not equipment_level and command in (None, "character"):
         character = character_response(
             engine,
-            prompt,
+            text,
             lang,
             goal,
             character_lexicon
             or (lambda: CharacterLexicon({engine.game: engine.classes()})),
+            allow_auto=source == "user" and command is None,
         )
+        if command == "character":
+            return character or _help(goal, lang)
         if character and any(
             card.get("autoApply") for card in character["recommendations"]
         ):
             return character
-    intent = _advice_intent(prompt)
-    mechanics = mechanic_response(
-        engine, prompt, lang, goal, "character" if character else intent, load_keywords
-    )
-    if mechanics is not None:
-        return mechanics
+    if command in (None, "mechanic"):
+        mechanics = mechanic_response(
+            engine,
+            text,
+            lang,
+            goal,
+            "character" if character else intent,
+            load_keywords,
+        )
+        if mechanics is not None:
+            return mechanics
     if equipment_level:
-        return _help(goal, korean)
+        return _help(goal, lang)
     if character is not None:
         return character
-    if intent == "help":
-        return _help(goal, korean)
+    if intent in ("help", "mechanic"):
+        return _help(goal, lang)
+    if len(intents) > 1:
+        return _help(
+            goal,
+            lang,
+            message=(
+                "어느 쪽부터 확인할까요? 선택한 항목만 계산합니다."
+                if korean
+                else "Which should I check first? I'll calculate only the selected option."
+            ),
+            options=intents,
+        )
+    return _build_advice(engine, intent, lang, goal)
+
+
+def _usage_advice(
+    engine: Engine,
+    lang: str,
+    goal: str,
+    text: str,
+    interval_sec: float | None,
+    *,
+    slash: bool,
+) -> dict[str, Any]:
+    if interval_sec is None:
+        try:
+            interval_sec = sin_intents.interval_from_text(text, slash=slash)
+        except ValueError:
+            return _help(
+                goal,
+                lang,
+                message=(
+                    "사용 간격을 양수 하나로 지정해 주세요. 예를 들어 /cadence 4는 4초마다 한 번입니다."
+                    if lang == "ko"
+                    else "Enter one positive interval in seconds. Try /cadence 4 for once every four seconds."
+                ),
+            )
+        if slash and text and interval_sec is None:
+            return _help(
+                goal,
+                lang,
+                message=(
+                    "사용 간격을 초 단위로 입력해 주세요. 예를 들어 /cadence 4로 비교할 수 있습니다."
+                    if lang == "ko"
+                    else "Enter the interval in seconds, for example /cadence 4."
+                ),
+            )
+    if sin_intents.mentions_hourglass(text):
+        if (
+            "Hourglass"
+            not in engine.get_skills(applied_supports=True)["appliedSupports"]
+        ):
+            return _help(
+                goal,
+                lang,
+                message=(
+                    "현재 주력 스킬에 모래시계가 적용되지 않았습니다. 젬을 연결한 뒤 사용 주기를 확인해 주세요."
+                    if lang == "ko"
+                    else "Hourglass is not active on your main skill. Link it before checking its timing."
+                ),
+                options=("cadence", "supports"),
+            )
+    return cadence_response(engine, lang, goal, interval_sec)
+
+
+def _build_advice(engine: Engine, intent: str, lang: str, goal: str) -> dict[str, Any]:
+    korean = lang == "ko"
     profile = describe(engine)
     findings = [
         finding for finding in judge(profile) if finding.weight in (ERROR, CAUTION)
@@ -562,8 +771,23 @@ def advise(
             " 목걸이 슬롯이 비어 있습니다." if korean else " Your amulet slot is empty."
         )
     for recommendation in recommendations:
-        recommendation.pop("_gain", None)
-    language_index = 0 if korean else 1
+        if recommendation.pop("_gain", None) is not None:
+            recommendation["evidence"] = {
+                "sources": ["Path of Building · what_if"],
+                "assumptions": [
+                    "현재 빌드와 전투 설정에서 이 카드의 변경만 적용해 비교했습니다."
+                    if korean
+                    else "Only this change was tested against the current build and combat settings."
+                ],
+                "limitations": [
+                    "다른 카드와 함께 적용할 때는 결과가 달라질 수 있습니다. 하나씩 적용하고 다시 비교하세요."
+                    if korean
+                    else "Changes can interact. Apply one and recalculate before choosing the next."
+                ],
+            }
+    other_intents = [
+        name for name in ("character", "nodes", "supports", "anoint") if name != intent
+    ]
     return {
         "intent": intent,
         "goal": goal,
@@ -571,7 +795,5 @@ def advise(
         "reply": reply,
         "summary": summary,
         "recommendations": recommendations,
-        "followups": [
-            pair[language_index] for key, pair in _QUESTIONS.items() if key != intent
-        ][:3],
+        "followups": sin_intents.examples(lang, *other_intents[:3]),
     }

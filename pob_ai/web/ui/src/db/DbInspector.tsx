@@ -1,5 +1,6 @@
 import { Fragment, useEffect } from "react";
 import { EntryHistory, formatVariantLabel } from "./DbChanges";
+import { stripPobVersion } from "./patchVersionLabels";
 import { ResourceError } from "./DbNotice";
 import { reportDbView } from "./metrics";
 import { useI18n } from "../i18n";
@@ -124,12 +125,12 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     if (verParam && !selectedVersion) return invalid("ver");
     const hasClientVersion = versions.some(v => v.source === "client_ggpk");
     const currentVersionLabel = hasClientVersion
-      ? (index?.pobVersion ? `PoE2 0.5 · PoB ${index.pobVersion}` : t("PoB 기준 (0.5)", "PoB baseline (0.5)"))
+      ? "PoE 2 0.5"
       : formatVariantLabel("Current", index?.treeVersion, isKo);
     const versionOptions: [string, string][] = [
-      ...versions.filter(v => v.source === "snapshot").map(v => [v.versionId, v.label] as [string, string]),
+      ...versions.filter(v => v.source === "snapshot").map(v => [v.versionId, stripPobVersion(v.label) || v.label] as [string, string]),
       ["", currentVersionLabel],
-      ...versions.filter(v => v.source === "client_ggpk").map(v => [v.versionId, v.label] as [string, string]),
+      ...versions.filter(v => v.source === "client_ggpk").map(v => [v.versionId, stripPobVersion(v.label) || v.label] as [string, string]),
     ];
 
     const availableLevels = selectedVersion ? selectedVersion.availableLevels : d.availableLevels;

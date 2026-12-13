@@ -192,16 +192,21 @@ export const TreeCompareStudio: React.FC<Props> = ({
             style={advisorOpen ? { right: "min(488px, 47vw)" } : undefined}
           >
             <div className="tree-diff-hud">
+              {(hasResult || hasSinOverlay) && (
+                <button
+                  type="button"
+                  className={`hud-chip ${!diffVariant && !(hasSinOverlay && sinOverlay?.visible) ? "active" : ""}`}
+                  onClick={() => {
+                    onSelectDiffVariant(null);
+                    onClearSinOverlay?.();
+                  }}
+                  title={t("추천·씬 비교 오버레이를 모두 끄고 현재 노드만 보기", "Hide all overlays and show current nodes only")}
+                >
+                  {t("현재만", "Current")}
+                </button>
+              )}
               {hasResult && recJob?.result && (
                 <>
-                  <button
-                    type="button"
-                    className={`hud-chip ${!diffVariant ? "active" : ""}`}
-                    onClick={() => onSelectDiffVariant(null)}
-                    title={t("추천 오버레이 없이 현재 노드만 보기", "Show current nodes only")}
-                  >
-                    {t("현재만", "Current")}
-                  </button>
                   {recJob.result.variants.map((v) => {
                     const badge =
                       recJob.result?.mode === "single" && recJob.result?.direction

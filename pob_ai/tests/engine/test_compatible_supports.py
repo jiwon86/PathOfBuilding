@@ -115,10 +115,10 @@ def test_poe2_support_picker_checks_families_and_named_lineage_limits(
     linked = engine.compatible_supports(1)
     by_name = {candidate["name"]: candidate for candidate in linked["supports"]}
     assert by_name["Rapid Casting II"]["reason"] == "already_socketed"
-    assert by_name["Rapid Casting III"]["reason"] == "same_family"
-    assert by_name["Rapid Casting III"]["gemFamily"] == ["RapidCasting"]
-    assert by_name["Rapid Casting III"]["tier"] == 5
-    for slot, name in [(2, "Rapid Casting III"), (3, "Rakiata's Flow")]:
+    assert by_name["Shifting Rapid Casting"]["reason"] == "same_family"
+    assert by_name["Shifting Rapid Casting"]["gemFamily"] == ["RapidCasting"]
+    assert by_name["Shifting Rapid Casting"]["tier"] == 5
+    for slot, name in [(2, "Shifting Rapid Casting"), (3, "Rakiata's Flow")]:
         replacement = engine.compatible_supports(1, replace_index=slot)
         assert next(
             candidate["compatible"]

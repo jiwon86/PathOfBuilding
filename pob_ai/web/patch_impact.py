@@ -7,34 +7,26 @@ PoB Lua 워커를 점유하지 않고, 이미 계산된 빌드 스냅숏(`BuildS
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta, timezone
 import json
+import re
 from typing import Any
 
 from pob_ai.games import GameId
 from pob_ai.measurability import summarize_build_measurability
 
+from .db_diff import entry_direction
 from .db_store import DbStore, DbUnavailableError, InvalidDbIdError
+
+_KST = timezone(timedelta(hours=9))
+_MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
 
 def _norm(text: Any) -> str:
     return (
         str(text).strip().casefold() if isinstance(text, str) and text.strip() else ""
     )
-
-
-def _polarity_from_changes(changes: list[dict[str, Any]], fallback: str) -> str:
-    dirs = {
-        str(c.get("direction") or "")
-        for c in changes
-        if isinstance(c, dict) and c.get("direction")
-    }
-    if not dirs:
-        return fallback
-    if dirs == {"buff"}:
-        return "buff"
-    if dirs == {"nerf"}:
-        return "nerf"
-    return "adjusted"
 
 
 def _filter_gem_changes(
@@ -46,10 +38,122 @@ def _filter_gem_changes(
     return [
         c
         for c in changes
-        if not (
-            isinstance(c, dict) and str(c.get("field") or "").startswith("altQuality.")
-        )
+        if str(c.get("field") or "").partition(".")[0]
+        not in ("altQuality", "altQualityStats")
     ]
+
+
+def _update_stamps(group: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """같은 트리 버전의 DB 기록일을 구분한다. 소급 자료의 시각은 PoB 커밋 시각이다."""
+    if len(group) == 1:
+        return [("", "")]
+    days: list[date | None] = [
+        datetime.fromtimestamp(s["capturedAt"], _KST).date()
+        if s["capturedAt"] is not None
+        else None
+        for s in group
+    ]
+    include_year = len({day.year for day in days if day}) > 1
+    counts = Counter(days)
+    stamps = []
+    for number, day in enumerate(days, 1):
+        if day is None:
+            stamps.append((f"{number}차", f"Update {number}"))
+            continue
+        ko = day.strftime("%Y.%m.%d" if include_year else "%m.%d")
+        en = f"{_MONTHS[day.month - 1]} {day.day}"
+        if include_year:
+            en += f", {day.year}"
+        if counts[day] > 1:
+            ko += f" · {number}차"
+            en += f" · Update {number}"
+        stamps.append((ko, en))
+    return stamps
+
+
+def _snapshot_labels(
+    game_name: str, history: dict[str, Any], diff: dict[str, Any] | None
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """옵션과 선택 구간이 같은 날짜와 회차를 쓰도록 전체 이력에서 한 번만 정한다."""
+    snapshots: list[dict[str, Any]] = []
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for meta in history.get("snapshots") or ():
+        if not isinstance(meta, dict):
+            continue
+        row = {
+            k: meta.get(k)
+            for k in ("snapshotId", "label", "pobVersion", "treeVersion", "capturedAt")
+        }
+        version = str(row["treeVersion"] or "").replace("_", ".")
+        row["gameVersion"] = version or None
+        snapshots.append(row)
+        groups[version].append(row)
+
+    stamps: dict[str, tuple[str, str]] = {}
+    for version, group in groups.items():
+        name = f"{game_name} {version}".rstrip()
+        for row, (ko, en) in zip(group, _update_stamps(group), strict=True):
+            stamps[row["snapshotId"]] = (ko, en)
+            if ko and row is snapshots[-1]:
+                ko += " · 최신"
+                en += " · Latest"
+            row["displayLabelKo"] = f"{name} ({ko})" if ko else name
+            row["displayLabelEn"] = f"{name} ({en})" if en else name
+
+    if diff is None:
+        return snapshots, None
+    transition = {
+        k: diff.get(k)
+        for k in ("fromSnapshotId", "toSnapshotId", "fromLabel", "toLabel")
+    }
+    by_id = {s["snapshotId"]: s for s in snapshots}
+    start = by_id.get(transition["fromSnapshotId"])
+    end = by_id.get(transition["toSnapshotId"])
+    if not start or not end:
+        # Older comparisons without matching snapshot IDs retain their original labels.
+        return snapshots, transition
+    transition["technicalRange"] = (
+        f"PoB {start['pobVersion']} → PoB {end['pobVersion']}"
+    )
+    version = start["gameVersion"]
+    if version and version == end["gameVersion"]:
+        a_ko, a_en = stamps[start["snapshotId"]]
+        b_ko, b_en = stamps[end["snapshotId"]]
+        latest = end is snapshots[-1] and start is snapshots[-2]
+        ko = "최근 업데이트" if latest else "업데이트"
+        en = "Latest Update" if latest else "Update"
+        transition["displayRangeKo"] = f"{game_name} {version} {ko} ({a_ko} → {b_ko})"
+        transition["displayRangeEn"] = f"{game_name} {version} {en} ({a_en} → {b_en})"
+    else:
+        for lang in ("Ko", "En"):
+            label = "displayLabel" + lang
+            transition["displayRange" + lang] = f"{start[label]} → {end[label]}"
+    return snapshots, transition
+
+
+def _client_transition(
+    game_name: str, diff: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if diff is None:
+        return None
+    policy = diff.get("overlayPolicy") or {}
+    version = policy.get("targetGameVersion")
+    if not version:
+        # Older bundles expose the target only in toLabel, e.g. PoE2 1.0.0 (클라이언트 실측).
+        match = re.match(
+            r"^(?:PoE\s*[12]\s+)?(\d+\.\d+(?:\.\d+)?[a-z]?)\b",
+            str(diff.get("toLabel") or ""),
+        )
+        version = match[1] if match else ""
+    if version.count(".") == 2:
+        version = version.removesuffix(".0")
+    name = f"{game_name} {version}".rstrip()
+    return {
+        "fromLabel": diff.get("fromLabel"),
+        "toLabel": diff.get("toLabel"),
+        "displayRangeKo": f"{name} 클라이언트 실측 반영",
+        "displayRangeEn": f"{name} Client Gem Verification",
+    }
 
 
 def _index_diff_entries(
@@ -88,6 +192,53 @@ def _index_diff_entries(
                 if key:
                     socketables_by_name.setdefault(key, []).append(entry)
     return items_by_name, gems_by_name, passives_by_id, socketables_by_name
+
+
+def _resolve_default_snapshot_diff(
+    game: GameId,
+    history: dict[str, Any],
+    db_store: DbStore,
+) -> dict[str, Any] | None:
+    """기본 패치 비교 시 동일 게임 버전 내 비교라면 직전 게임 버전과의 diff를 우선 사용한다."""
+    raw_latest = history.get("latestDiff")
+    snapshot_diff = raw_latest if isinstance(raw_latest, dict) else None
+    raw_snaps = [s for s in (history.get("snapshots") or ()) if isinstance(s, dict)]
+    if len(raw_snaps) < 2:
+        return snapshot_diff
+
+    by_id = {str(s.get("snapshotId") or ""): s for s in raw_snaps}
+    to_id = str(
+        (snapshot_diff.get("toSnapshotId") if snapshot_diff else None)
+        or raw_snaps[-1].get("snapshotId")
+        or ""
+    )
+    from_id = str(snapshot_diff.get("fromSnapshotId") or "") if snapshot_diff else ""
+    to_meta = by_id.get(to_id)
+    from_meta = by_id.get(from_id)
+    to_ver = str(to_meta.get("treeVersion") or "") if to_meta else ""
+    from_ver = str(from_meta.get("treeVersion") or "") if from_meta else ""
+
+    # 최신 비교가 같은 게임 버전(예: 1.0 → 1.0)이면 직전 다른 게임 버전(예: 0.5 → 1.0)과 비교한다.
+    if to_meta and to_ver and (not from_meta or from_ver == to_ver):
+        to_idx = next(
+            (i for i, s in enumerate(raw_snaps) if s.get("snapshotId") == to_id),
+            len(raw_snaps) - 1,
+        )
+        for prev in reversed(raw_snaps[:to_idx]):
+            prev_ver = str(prev.get("treeVersion") or "")
+            prev_id = str(prev.get("snapshotId") or "")
+            if prev_id and prev_ver and prev_ver != to_ver:
+                try:
+                    blob = db_store.get_diff_blob(game, prev_id, to_id)
+                except DbUnavailableError:
+                    break
+                if blob is not None:
+                    try:
+                        return json.loads(blob.raw)
+                    except ValueError:
+                        break
+                break
+    return snapshot_diff
 
 
 def _build_measurability(state: dict[str, Any]) -> dict[str, Any]:
@@ -144,17 +295,6 @@ def build_patch_impact(
             "measurability": measurability,
         }
 
-    snapshots = [
-        {
-            "snapshotId": s.get("snapshotId"),
-            "label": s.get("label"),
-            "pobVersion": s.get("pobVersion"),
-            "treeVersion": s.get("treeVersion"),
-        }
-        for s in (history.get("snapshots") or ())
-        if isinstance(s, dict)
-    ]
-
     snapshot_diff: dict[str, Any] | None = None
     client_gem_diff: dict[str, Any] | None = None
 
@@ -166,9 +306,7 @@ def build_patch_impact(
             )
         snapshot_diff = json.loads(blob.raw)
     else:
-        raw_latest = history.get("latestDiff")
-        if isinstance(raw_latest, dict):
-            snapshot_diff = raw_latest
+        snapshot_diff = _resolve_default_snapshot_diff(game, history, db_store)
         raw_client = history.get("clientGemDiff")
         if isinstance(raw_client, dict):
             client_gem_diff = raw_client
@@ -272,11 +410,7 @@ def build_patch_impact(
                     continue
                 seen_gem_keys.add(dedup_key)
                 direction = (
-                    _polarity_from_changes(
-                        filtered, str(entry.get("direction") or "adjusted")
-                    )
-                    if filtered
-                    else str(entry.get("direction") or "adjusted")
+                    entry_direction(filtered) or entry.get("direction") or "adjusted"
                 )
                 affected_gems.append(
                     {
@@ -348,24 +482,9 @@ def build_patch_impact(
         key=lambda r: (order.get(str(r["direction"]), 9), str(r.get("name") or ""))
     )
 
-    transition = (
-        {
-            "fromSnapshotId": snapshot_diff.get("fromSnapshotId"),
-            "toSnapshotId": snapshot_diff.get("toSnapshotId"),
-            "fromLabel": snapshot_diff.get("fromLabel"),
-            "toLabel": snapshot_diff.get("toLabel"),
-        }
-        if isinstance(snapshot_diff, dict)
-        else None
-    )
-    client_gem_transition = (
-        {
-            "fromLabel": client_gem_diff.get("fromLabel"),
-            "toLabel": client_gem_diff.get("toLabel"),
-        }
-        if isinstance(client_gem_diff, dict)
-        else None
-    )
+    game_name = "PoE 2" if game == "poe2" else "PoE 1"
+    snapshots, transition = _snapshot_labels(game_name, history, snapshot_diff)
+    client_gem_transition = _client_transition(game_name, client_gem_diff)
 
     return {
         "game": game,
