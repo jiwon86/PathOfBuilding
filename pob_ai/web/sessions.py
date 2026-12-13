@@ -869,20 +869,27 @@ class WebSessionManager:
             if session.engine is None:
                 version = str(session.summary_cache["treeVersion"])
                 observed = _observe_tree(session.game, version)
-                if (
-                    self._store is not None or session.verify_saved_stamp
-                ) and not observed.matches(session.saved_tree_stamp):
-                    raise HistoryConflict(
-                        "tree_data_changed",
-                        "저장된 빌드와 설치된 패시브 트리 데이터가 다릅니다",
-                    )
+                stamp_matched = observed.matches(session.saved_tree_stamp)
                 with self._acquire_engine(
                     session.game,
                     exclude_sid=session.session_id,
                     wait_for_worker=wait_for_worker,
                 ) as (engine, install):
-                    summary = engine.load_xml(session.xml, session.name)
+                    try:
+                        summary = engine.load_xml(session.xml, session.name)
+                    except EngineCommandError as exc:
+                        if not stamp_matched:
+                            raise HistoryConflict(
+                                "tree_data_changed",
+                                "저장된 빌드와 설치된 패시브 트리 데이터가 다릅니다",
+                            ) from exc
+                        raise
                     if summary["treeVersion"] != version:
+                        if not stamp_matched:
+                            raise HistoryConflict(
+                                "tree_data_changed",
+                                "저장된 빌드와 설치된 패시브 트리 데이터가 다릅니다",
+                            )
                         raise EngineError(
                             f"세션의 패시브 트리 버전 {version}을(를) 다시 열지 못했습니다"
                         )
@@ -1682,10 +1689,24 @@ class WebSessionManager:
                     version,
                     observed.content,
                 )
+                # 업스트림 PoB 업데이트 이후 콜드 복원된 빌드를 편집할 때는 직전 스냅샷을
+                # 편집 전 검증된 트리 지문(session.engine_tree_stamp)으로 기준화해 크로스 버전
+                # 프리셋 전환을 포함해 방금 수행한 편집의 실행 취소가 깨지지 않도록 한다.
+                prev_observed = (
+                    observed
+                    if previous.tree_version == version
+                    else _observe_tree(session.game, previous.tree_version)
+                )
+                previous_step = (
+                    replace(previous, stamp=session.engine_tree_stamp)
+                    if session.engine_tree_stamp is not None
+                    and not prev_observed.matches(previous.stamp)
+                    else previous
+                )
                 self._commit(
                     session,
                     build,
-                    session.history.record_edit(action, previous),
+                    session.history.record_edit(action, previous_step),
                     state,
                     observed,
                 )
@@ -2317,7 +2338,10 @@ class WebSessionManager:
             )
             if tree_ver and clean_live and not session.has_uncommitted_snapshot:
                 observed = _observe_tree(session.game, tree_ver)
-                if observed.matches(session.saved_tree_stamp):
+                if (
+                    session.engine is None
+                    or session.engine_tree_stamp == observed.content
+                ):
                     cache_key = (
                         session.session_id,
                         session.history.revision,
@@ -2329,7 +2353,7 @@ class WebSessionManager:
                         if cached is not None:
                             self._state_blob_cache.move_to_end(cache_key)
                             return cached
-                    # RAM 캐시 미스(예: 배포·재시작 직후) 시 SQLite 영속 캐시를 먼저 확인한다.
+                    # RAM 캐시 미스(예: 배포·재시작 직후) 시 현재 트리 지문(observed.content)이 일치하는 SQLite 캐시만 사용한다.
                     if self._store is not None:
                         storage_key = self._state_blob_storage_key(
                             session.game, tree_ver, observed.content, session.name
@@ -2367,7 +2391,7 @@ class WebSessionManager:
             )
             if tree_ver and clean_after and not session.has_uncommitted_snapshot:
                 observed = _observe_tree(session.game, tree_ver)
-                if observed.matches(session.saved_tree_stamp):
+                if session.engine_tree_stamp == observed.content:
                     self._store_state_blob_locked(
                         session, tree_ver, observed.content, blob
                     )

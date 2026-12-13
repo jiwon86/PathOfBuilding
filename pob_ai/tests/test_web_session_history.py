@@ -449,15 +449,28 @@ def test_history_conflict_preserves_saved_build_after_tree_files_change(
         route = f"{_SESSIONS}/{initial['sessionId']}"
         edited = _request(client, "PATCH", route + "/character", {"level": 31})
         saved = _request(client, "GET", route + "/export")
+        owner_cookies = dict(client.cookies)
         versions.write_text("-- updated version data", encoding="utf-8")
         conflict = _request(client, "POST", route + "/undo", status=409)
         assert conflict["code"] == "tree_data_changed"
         assert _request(client, "GET", route)["history"] == edited["history"]
-    with _client(tmp_path) as restored:
-        assert (
-            _request(restored, "GET", route, status=409)["code"] == "tree_data_changed"
-        )
+    with _client(tmp_path, cookies=owner_cookies) as restored:
+        # 서버 재시작 후 업스트림 트리 파일이 갱신돼도 XML이 정상 로드되면 기존 빌드는 그대로 열리고
+        # 이전 트리 시점의 undo만 409(tree_data_changed)로 차단한다.
+        reopened = _request(restored, "GET", route)
+        assert reopened["summary"]["level"] == 31
+        assert reopened["history"] == edited["history"]
         assert _request(restored, "GET", route + "/export") == saved
+        assert (
+            _request(restored, "POST", route + "/undo", status=409)["code"]
+            == "tree_data_changed"
+        )
+        # 재오픈 후 새 편집은 현재 트리 지문으로 정상 커밋되고, 방금 한 편집의 undo/redo도 동작한다.
+        post_upgrade = _request(restored, "PATCH", route + "/character", {"level": 32})
+        assert post_upgrade["summary"]["level"] == 32
+        undone = _request(restored, "POST", route + "/undo")
+        assert undone["summary"]["level"] == 31
+        assert _request(restored, "POST", route + "/redo")["summary"]["level"] == 32
 
 
 def _copy_installed_tree(destination: Path, version: str) -> None:
@@ -516,10 +529,15 @@ def test_persistent_history_survives_identical_tree_file_replacement(
         _request(client, "POST", _SESSIONS + "/new", {"level": 25}, status=201)
         with (relocated / file).open("ab") as tree:
             tree.write(b"\n-- changed tree content for the stale snapshot regression\n")
-        assert _request(client, "GET", route, status=409)["code"] == "tree_data_changed"
+        # 업스트림 트리 파일 갱신 후 콜드 복원 시 XML은 정상 로드되고, 이전 스탬프 undo만 차단한다.
+        assert _request(client, "GET", route)["summary"]["level"] == 31
+        assert (
+            _request(client, "POST", route + "/undo", status=409)["code"]
+            == "tree_data_changed"
+        )
 
     with _client(tmp_path) as client:
-        assert _request(client, "GET", route, status=409)["code"] == "tree_data_changed"
+        assert _request(client, "GET", route)["summary"]["level"] == 31
         assert _request(client, "GET", route + "/export") == export
 
 
@@ -574,9 +592,13 @@ def test_legacy_tree_stamps_migrate_on_history_save_from_original_install(
     store.save(row, expected_revision=row["revision"] - 1)
 
     root = relocated
-    with _client(tmp_path) as client:
-        assert _request(client, "GET", route, status=409)["code"] == "tree_data_changed"
+    with _client(tmp_path, cookies=owner_cookies) as client:
+        assert _request(client, "GET", route)["summary"]["level"] == 32
         assert _request(client, "GET", route + "/export") == exported
+        assert (
+            _request(client, "POST", route + "/undo", status=409)["code"]
+            == "tree_data_changed"
+        )
 
     root = original
     with _client(tmp_path, cookies=owner_cookies) as client:
