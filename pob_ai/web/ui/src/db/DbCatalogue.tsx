@@ -94,6 +94,9 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
   const selected=useMemo(()=>id?rows.find(r=>r.id===id || (category==="passives" && r.node && String(r.node.id)===id)):undefined,[rows,id,category]);
   const { lang } = useI18n();
   useEffect(()=>{
+    // 상세 URL(id 존재)인데 색인/트리가 아직 로딩 전이거나 미존재(404)인 경우
+    // 서버 SSR이 내려준 상세 canonical·title·noindex를 카테고리 목록 메타로 덮어쓰지 않는다.
+    if (id && !selected) return;
     const gKo = game === "poe2" ? "패스 오브 엑자일 2" : "패스 오브 엑자일 1";
     const gEn = game === "poe2" ? "Path of Exile 2" : "Path of Exile 1";
     const secLabel = sectionTitles[category][isKo ? 0 : 1];
@@ -117,7 +120,7 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
         lang,
       });
     }
-  },[game,category,selected,isKo,lang]);
+  },[game,category,id,selected,isKo,lang]);
   const count=(key:FacetKey,v:string)=>counts.get(key)?.get(v)??0;
   const sourceError=category==="passives"?tree.error:indexError, loaded=category==="passives"?!!tree.data:!!index;
   const title=sectionTitles[category][isKo?0:1];

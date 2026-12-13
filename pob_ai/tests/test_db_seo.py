@@ -102,7 +102,9 @@ def test_dynamic_sitemaps_and_robots_allow_db(tmp_path: Path) -> None:
         ]
         assert "https://pobagent.com/sitemaps/core.xml" in locs
         assert "https://pobagent.com/sitemaps/poe1-items.xml" in locs
-        assert "https://pobagent.com/sitemaps/guides.xml" in locs
+        # 공개 가이드가 0편이면 빈 <urlset> 오류를 막기 위해 guides.xml 샤드를 노출하지 않는다.
+        assert "https://pobagent.com/sitemaps/guides.xml" not in locs
+        assert client.get("/sitemaps/guides.xml").status_code == 404
 
         core = client.get("/sitemaps/core.xml")
         assert core.status_code == 200

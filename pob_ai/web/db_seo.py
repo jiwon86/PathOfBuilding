@@ -358,6 +358,15 @@ class DbSeoService:
         except DbUnavailableError:
             return f"{game}:err"
 
+    def _has_public_guides(self) -> bool:
+        if self._guides is None:
+            return False
+        try:
+            _, total = self._guides.list_public(sort="latest", page=1, page_size=1)
+            return total > 0
+        except Exception:
+            return False
+
     def available_shards(self) -> list[str]:
         shards = ["core"]
         for game in ("poe2", "poe1"):
@@ -370,7 +379,9 @@ class DbSeoService:
                         f"{game}-passives",
                     ]
                 )
-        if self._guides is not None:
+        # Sitemaps 규격상 빈 <urlset>은 Google Search Console 오류가 되므로
+        # 공개 가이드가 1편 이상 발행된 경우에만 guides 샤드를 노출한다.
+        if self._has_public_guides():
             shards.append("guides")
         return shards
 
@@ -441,6 +452,10 @@ class DbSeoService:
                     page += 1
             except Exception:
                 urls = []
+            if not urls:
+                with self._lock:
+                    self._sitemap_cache.pop(name, None)
+                return None
             xml = (
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"'
