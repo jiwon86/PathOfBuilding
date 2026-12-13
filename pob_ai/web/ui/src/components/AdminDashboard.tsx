@@ -1155,7 +1155,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             <strong className="admin-kpi-val">
               {fmtNum(sm?.todayUv)} <small>/ {fmtNum(sm?.todayPv)}</small>
             </strong>
-            <span className="admin-kpi-sub">UTC 오늘 누적 기준</span>
+            <span className="admin-kpi-sub">UTC 오늘 누적 · 검색 봇 제외</span>
           </div>
 
           <div className="admin-kpi-card">
@@ -1268,6 +1268,20 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               <code>{rt.poe2Revision.slice(0, 10)}</code>
             </div>
           )}
+          {overview?.bots && (
+            <div
+              className="admin-health-item"
+              title={`Googlebot·Bingbot·Yeti·AI 크롤러 등은 방문자·국가·모바일·DB 통계에서 자동 제외됩니다 (오늘 ${fmtNum(overview.bots.today)}건 · 7일 ${fmtNum(overview.bots.hits7d)}건)`}
+              style={{ cursor: "help" }}
+            >
+              <span>검색 봇 제외 (24h)</span>
+              <strong>{fmtNum(overview.bots.hits24h)}건</strong>
+              <span className="tone-muted">
+                페이지 {fmtNum(overview.bots.pageviews24h)} · DB{" "}
+                {fmtNum(overview.bots.dbViews24h + overview.bots.dbFetches24h)}
+              </span>
+            </div>
+          )}
         </section>
 
         {/* 3. 트래픽 추이 차트 + 기능별 사용량 */}
@@ -1335,8 +1349,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               <h3>국가별 접속 기록 (Cloudflare GeoIP)</h3>
               <span className="admin-db-since">
                 {countryFirstLabel
-                  ? `수집 시작: ${countryFirstLabel} · 최근 14일 보존`
-                  : "Cloudflare 경유 접속부터 자동 집계됩니다"}
+                  ? `수집 시작: ${countryFirstLabel} · 최근 14일 보존 · 봇 제외`
+                  : "Cloudflare 경유 접속부터 자동 집계됩니다 (봇 제외)"}
               </span>
             </div>
             <div className="admin-seg">

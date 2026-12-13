@@ -33,6 +33,7 @@ _HOUR = 3600
 _DAY = 24 * _HOUR
 _HISTORY_DAYS = 14
 _FEATURES = ("import", "new", "recommend", "sin_ask", "feedback", "share_restore")
+_BOT_KINDS = ("pageview", "db_view", "db_fetch")
 _COUNTRY_CODE = re.compile(r"^(?:[A-Z]{2}|T1)$")
 _COUNTRY_RANK_LIMIT = 30
 _COUNTRY_RECENT_LIMIT = 60
@@ -205,6 +206,40 @@ def _country_overview(
     }
 
 
+def _bot_overview(db: sqlite3.Connection, now: float, *, today: int) -> dict[str, int]:
+    """최근 7일 보존 구간 내 제외된 크롤러(봇) 요청 건수를 종류별로 집계한다."""
+    bounds = {
+        "now": now,
+        "today": today,
+        "day_ago": now - _DAY,
+        "week_ago": now - 7 * _DAY,
+    }
+    row = db.execute(
+        """
+        SELECT COUNT(*) FILTER (WHERE occurred_at >= :today) AS today,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago) AS hits24h,
+               COUNT(*) AS hits7d,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND kind = 'pageview')
+                   AS pageviews24h,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND kind = 'db_view')
+                   AS dbViews24h,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago AND kind = 'db_fetch')
+                   AS dbFetches24h
+        FROM bot_hits
+        WHERE occurred_at BETWEEN :week_ago AND :now
+        """,
+        bounds,
+    ).fetchone()
+    return {
+        "today": int(row["today"] or 0),
+        "hits24h": int(row["hits24h"] or 0),
+        "hits7d": int(row["hits7d"] or 0),
+        "pageviews24h": int(row["pageviews24h"] or 0),
+        "dbViews24h": int(row["dbViews24h"] or 0),
+        "dbFetches24h": int(row["dbFetches24h"] or 0),
+    }
+
+
 def _bucket_start(timestamp: float, period: int) -> int:
     return floor(timestamp) // period * period
 
@@ -223,6 +258,9 @@ def _rotate(db: sqlite3.Connection, day: int) -> int:
     db.execute("DELETE FROM daily_keys WHERE day < ?", (day - _DAY,))
     db.execute(
         "DELETE FROM events WHERE occurred_at < ?", (day - _HISTORY_DAYS * _DAY,)
+    )
+    db.execute(
+        "DELETE FROM bot_hits WHERE occurred_at < ?", (day - _HISTORY_DAYS * _DAY,)
     )
     prune_db_usage(db, day - _HISTORY_DAYS * _DAY)
     return day
@@ -327,6 +365,15 @@ class AnalyticsStore:
             )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS events_country_occurred ON events(country, occurred_at)"
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS bot_hits (
+                       occurred_at REAL NOT NULL,
+                       kind TEXT NOT NULL
+                   )"""
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS bot_hits_occurred ON bot_hits(occurred_at)"
             )
             initialize_db_usage_schema(db)
 
@@ -484,6 +531,24 @@ class AnalyticsStore:
                 status=status,
             )
 
+    def record_bot_hit(self, *, kind: str, now: float | None = None) -> None:
+        """인간 통계에서 제외된 검색·AI·미리보기 크롤러 요청 건수만 종류별로 분리 기록한다."""
+        if kind not in _BOT_KINDS:
+            raise ValueError("Unknown bot hit kind")
+        stamp = time.time() if now is None else now
+        day = _bucket_start(stamp, _DAY)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            latest = _rotate(db, day)
+            if day < latest - _HISTORY_DAYS * _DAY:
+                raise ValueError(
+                    "Observation falls outside the analytics retention window"
+                )
+            db.execute(
+                "INSERT INTO bot_hits (occurred_at, kind) VALUES (?, ?)",
+                (stamp, kind),
+            )
+
     def overview(
         self,
         now: float | None = None,
@@ -573,6 +638,7 @@ class AnalyticsStore:
                 db_label_resolver=db_label_resolver,
             )
             countries = _country_overview(db, stamp, today=today)
+            bots = _bot_overview(db, stamp, today=today)
         active = summary.pop("activeVisitors5m")
         mobile = summary.pop("mobileUv")
         summary["mobileRatioPct"] = (
@@ -589,4 +655,5 @@ class AnalyticsStore:
             ],
             "dbUsage": db_usage,
             "countries": countries,
+            "bots": bots,
         }

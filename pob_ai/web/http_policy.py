@@ -45,6 +45,34 @@ _PER_MINUTE = {
 }
 _HASHED_ASSET = re.compile(r"/assets/[^/]+-[A-Za-z0-9_-]{8,}\.[\w.]+$")
 _MOBILE_AGENT = re.compile(r"mobile|android|iphone|ipad|ipod|iemobile", re.I)
+# 검색 엔진·AI·SEO·SNS 미리보기·헤드리스·모니터링·CLI 크롤러 판별용 정규식.
+# 일반 브라우저(Chrome/Safari/Firefox/Whale), 인앱(KAKAOTALK/NAVER(inapp)), CUBOT 기기명 등은 제외한다.
+_BOT_AGENT = re.compile(
+    r"(?:"
+    r"googlebot|adsbot-google|mediapartners-google|apis-google|google-inspectiontool|"
+    r"googleother|google-extended|storebot-google|feedfetcher-google|duplexweb-google|"
+    r"google-read-aloud|chrome-lighthouse|"
+    r"bingbot|bingpreview|msnbot|adidxbot|\byeti\b|daumoa|naverbot|"
+    r"yandex(?:bot|images|mobilebot|video|media|news|metrika|renderresources|"
+    r"accessibilitybot|sitelinks|direct|favicons|calendar)|"
+    r"baiduspider|duckduckbot|applebot|slurp|sogou|seznambot|qwantify|mojeekbot|petalbot|"
+    r"gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|anthropic-ai|"
+    r"perplexitybot|perplexity-user|bytespider|ccbot|amazonbot|"
+    r"meta-externalagent|meta-externalfetcher|cohere-ai|diffbot|omgili|youbot|"
+    r"timpibot|imagesiftbot|friendlycrawler|iaskspider|"
+    r"ahrefsbot|semrushbot|dotbot|mj12bot|screaming frog|rogerbot|blexbot|"
+    r"dataforseobot|seobilitybot|serpstatbot|siteauditbot|barkrowler|"
+    r"archive\.org_bot|ia_archiver|"
+    r"discordbot|twitterbot|facebookexternalhit|facebot|slackbot|telegrambot|"
+    r"whatsapp|linkedinbot|pinterestbot|kakaotalk-scrap|line-poker|embedly|"
+    r"redditbot|skypeuripreview|vkshare|"
+    r"headlesschrome|phantomjs|playwright|puppeteer|lighthouse|pagespeed|gtmetrix|"
+    r"pingdom|uptimerobot|statuscake|betteruptime|newrelicpinger|site24x7|"
+    r"censysinspect|zgrab|python-requests|python-httpx|aiohttp|curl/|wget/|"
+    r"go-http-client|scrapy|node-fetch|undici"
+    r")",
+    re.I,
+)
 _COUNTRY_CODE = re.compile(r"^(?:[A-Z]{2}|T1)$")
 _DB_FETCH_PATH = (
     r"/api/db/(?P<game>poe1|poe2)/"
@@ -193,6 +221,18 @@ def is_mobile_request(request: Request) -> bool:
     return bool(_MOBILE_AGENT.search(request.headers.get("user-agent", "")))
 
 
+def is_bot_user_agent(user_agent: str | None) -> bool:
+    """알려진 검색·AI·SEO·SNS 미리보기·스크래퍼 크롤러 User-Agent 여부를 반환한다."""
+    if not isinstance(user_agent, str) or not user_agent.strip():
+        return False
+    return bool(_BOT_AGENT.search(user_agent))
+
+
+def is_bot_request(request: Request) -> bool:
+    """요청 헤더의 User-Agent가 크롤러/봇 패턴에 해당하는지 판별한다."""
+    return is_bot_user_agent(request.headers.get("user-agent", ""))
+
+
 class JsonBodyError(HTTPException):
     """A malformed or oversized JSON HTTP request."""
 
@@ -251,13 +291,18 @@ class UsageMetrics:
                 match = _DB_FETCH.fullmatch(scope["path"])
                 if match is not None:
                     try:
-                        await asyncio.to_thread(
-                            self.store.record_db_fetch,
-                            peer=self.limits.peer(request),
-                            game=match["game"],
-                            resource=match["collection"] or match["detail"],
-                            status=status,
-                        )
+                        if is_bot_request(request):
+                            await asyncio.to_thread(
+                                self.store.record_bot_hit, kind="db_fetch"
+                            )
+                        else:
+                            await asyncio.to_thread(
+                                self.store.record_db_fetch,
+                                peer=self.limits.peer(request),
+                                game=match["game"],
+                                resource=match["collection"] or match["detail"],
+                                status=status,
+                            )
                     except Exception:
                         # 집계 실패가 이미 전송된 DB 응답에 영향을 주지 않게 한다.
                         _LOG.exception("Could not persist DB fetch metrics")
@@ -273,12 +318,13 @@ class UsageMetrics:
                     and scope["method"] in {"PUT", "PATCH", "POST", "DELETE"}
                     and scope["path"].startswith("/api/sessions/")
                 )
+                bot = is_bot_request(request)
+                # 429·5xx는 크롤러 요청이라도 서버 장애·제한 지표로 유지하고,
+                # 정상 트래픽은 크롤러를 인간 통계(UV/PV/국가/모바일)에서 분리해 bot_hits에만 남긴다.
                 if (
-                    pageview
-                    or (success and feature)
-                    or edited
-                    or status == 429
+                    status == 429
                     or status >= 500
+                    or (not bot and (pageview or (success and feature) or edited))
                 ):
                     try:
                         await asyncio.to_thread(
@@ -301,6 +347,13 @@ class UsageMetrics:
                     except (sqlite3.Error, OSError):
                         # Telemetry failure must not change an already committed build operation.
                         _LOG.exception("Could not persist web usage metrics")
+                elif bot and pageview:
+                    try:
+                        await asyncio.to_thread(
+                            self.store.record_bot_hit, kind="pageview"
+                        )
+                    except (sqlite3.Error, OSError):
+                        _LOG.exception("Could not persist bot pageview metrics")
 
 
 # 번역 사전은 패치 배포 후 구버전 임시번역 체류를 줄이기 위해 stale-while-revalidate를 10분으로 제한한다.

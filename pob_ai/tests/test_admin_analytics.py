@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timezone
@@ -18,7 +19,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from pob_ai.web.admin_analytics import AnalyticsStore
-from pob_ai.web.http_policy import ClientLimits, UsageMetrics
+from pob_ai.web.http_policy import ClientLimits, UsageMetrics, is_bot_user_agent
 
 
 DAY = 86400
@@ -612,7 +613,9 @@ def test_country_analytics_tracks_windows_ranking_overseas_ratio_and_recent_log(
 
     # 잘못된 국가 코드는 거부한다.
     with pytest.raises(ValueError, match="Unknown analytics country"):
-        store.record(peer="bad", mobile=False, pageview=True, country="KOR", now=now - 10 * DAY)
+        store.record(
+            peer="bad", mobile=False, pageview=True, country="KOR", now=now - 10 * DAY
+        )
 
     # 10일 전(14일 범위) → 3일 전(7일 범위) → 24시간/오늘/5분 활성 순서로 기록
     store.record(
@@ -633,7 +636,9 @@ def test_country_analytics_tracks_windows_ranking_overseas_ratio_and_recent_log(
         now=now - 3 * DAY,
     )
     # XX(Cloudflare 미확인)은 None으로 정규화한다.
-    store.record(peer="unknown", mobile=False, pageview=True, country="XX", now=now - 500)
+    store.record(
+        peer="unknown", mobile=False, pageview=True, country="XX", now=now - 500
+    )
     store.record(
         peer="kr-1",
         mobile=False,
@@ -742,7 +747,9 @@ def test_usage_metrics_trusts_cf_ipcountry_only_from_trusted_proxy(
             Middleware(
                 UsageMetrics,
                 store=trusted_store,
-                limits=ClientLimits(public_mode=True, trusted_proxies=("127.0.0.1/32",)),
+                limits=ClientLimits(
+                    public_mode=True, trusted_proxies=("127.0.0.1/32",)
+                ),
             )
         ],
     )
@@ -753,3 +760,134 @@ def test_usage_metrics_trusts_cf_ipcountry_only_from_trusted_proxy(
     countries = trusted_store.overview()["countries"]
     assert [row["code"] for row in countries["ranking"]] == ["JP"]
     assert len(countries["recent"]) == 1 and countries["recent"][0]["country"] == "JP"
+
+
+def test_is_bot_user_agent_distinguishes_crawlers_from_real_browsers() -> None:
+    bot_agents = (
+        "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        "Mozilla/5.0 (compatible; Google-InspectionTool/1.0;)",
+        "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+        "Mozilla/5.0 (compatible; Yeti/1.1; +https://naver.me/spd)",
+        "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)",
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)",
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; ClaudeBot/1.0; +claudebot@anthropic.com)",
+        "Mozilla/5.0 (Linux; Android 5.0) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 (compatible; Bytespider; spider-feedback@bytedance.com)",
+        "Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)",
+        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+        "kakaotalk-scrap/1.0",
+        "curl/8.7.1",
+    )
+    for ua in bot_agents:
+        assert is_bot_user_agent(ua) is True, ua
+
+    real_agents = (
+        "",
+        None,
+        "testclient",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 NAVER(inapp; search; 2000; 12.11.0)",
+        "Mozilla/5.0 (Linux; Android 13; KAKAOTALK 24.9.1) AppleWebKit/537.36",
+        "Mozilla/5.0 (Linux; Android 12; CUBOT KINGKONG 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Whale/3.24.223.21 Chrome/120.0.0.0 Safari/537.36",
+    )
+    for ua in real_agents:
+        assert is_bot_user_agent(ua) is False, ua
+
+
+def test_bot_hits_excluded_from_human_metrics_and_counted_separately(
+    tmp_path: Path,
+) -> None:
+    store = AnalyticsStore(tmp_path)
+
+    async def page(request: Request) -> JSONResponse:
+        request.state.pageview = True
+        return JSONResponse({"ok": True})
+
+    async def db_fetch(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True})
+
+    async def boom(_request: Request) -> JSONResponse:
+        return JSONResponse({"error": "fail"}, status_code=500)
+
+    app = Starlette(
+        routes=[
+            Route("/", page),
+            Route("/api/db/poe2/items/rain-of-splinters", db_fetch),
+            Route("/boom", boom),
+        ],
+        middleware=[
+            Middleware(
+                UsageMetrics,
+                store=store,
+                limits=ClientLimits(
+                    public_mode=True, trusted_proxies=("127.0.0.1/32",)
+                ),
+            )
+        ],
+    )
+    googlebot_mobile_ua = (
+        "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 "
+        "(compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    )
+    human_desktop_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        # 봇의 페이지뷰·DB fetch는 인간 UV/PV/국가/모바일 통계에서 제외된다.
+        assert (
+            client.get(
+                "/", headers={"User-Agent": googlebot_mobile_ua, "CF-IPCountry": "US"}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                "/api/db/poe2/items/rain-of-splinters",
+                headers={"User-Agent": googlebot_mobile_ua, "CF-IPCountry": "US"},
+            ).status_code
+            == 200
+        )
+        # 봇 요청이라도 5xx/429 운영 오류는 계속 장애 카운트에 남는다.
+        assert (
+            client.get(
+                "/boom",
+                headers={"User-Agent": googlebot_mobile_ua, "CF-IPCountry": "US"},
+            ).status_code
+            == 500
+        )
+        # 실제 해외 유저 1명 (RU 데스크톱)
+        assert (
+            client.get(
+                "/", headers={"User-Agent": human_desktop_ua, "CF-IPCountry": "RU"}
+            ).status_code
+            == 200
+        )
+
+    overview = store.overview()
+    assert overview["activeVisitors5m"] == 1
+    assert overview["summary"]["todayUv"] == 1
+    assert overview["summary"]["todayPv"] == 1
+    assert overview["summary"]["mobileRatioPct"] == 0.0
+    assert overview["summary"]["errors5xx_24h"] == 1
+    assert overview["dbUsage"]["summary"]["fetches24h"] == 0
+    assert [row["code"] for row in overview["countries"]["ranking"]] == ["RU"]
+    assert overview["bots"] == {
+        "today": 2,
+        "hits24h": 2,
+        "hits7d": 2,
+        "pageviews24h": 1,
+        "dbViews24h": 0,
+        "dbFetches24h": 1,
+    }
+
+    with pytest.raises(ValueError, match="Unknown bot hit kind"):
+        store.record_bot_hit(kind="unknown")
+
+    # 14일 회전 후 bot_hits도 함께 정리된다.
+    expired = store.overview(time.time() + 15 * DAY)
+    assert expired["bots"]["hits7d"] == 0
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM bot_hits").fetchone() == (0,)

@@ -183,6 +183,47 @@ def test_db_views_validate_public_targets(tmp_path: Path, view_bundle: Path) -> 
         assert summary["poe1Views24h"] == 1 and summary["poe2Views24h"] == 5
 
 
+def test_bot_db_views_beacon_excluded_and_counted_separately(
+    tmp_path: Path, view_bundle: Path
+) -> None:
+    app = create_app(
+        session_store_dir=tmp_path, db_bundle_dir=view_bundle, public_mode=True
+    )
+    bot_ua = (
+        "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 "
+        "(compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    )
+    human_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    with TestClient(app, base_url=ORIGIN) as client:
+        assert (
+            client.post(
+                DB_VIEWS,
+                json={"section": "gems", "event": "detail", "id": "spark"},
+                headers={"Origin": ORIGIN, "User-Agent": bot_ua},
+            ).status_code
+            == 204
+        )
+        assert (
+            client.post(
+                DB_VIEWS,
+                json={"section": "gems", "event": "detail", "id": "spark"},
+                headers={"Origin": ORIGIN, "User-Agent": human_ua},
+            ).status_code
+            == 204
+        )
+        _grant_account_cookie(client, tmp_path)
+        overview = client.get(ADMIN + "/overview").raise_for_status().json()
+        assert overview["dbUsage"]["summary"]["views24h"] == 1
+        assert overview["dbUsage"]["summary"]["uv24h"] == 1
+        assert len(overview["dbUsage"]["topItems"]) == 1
+        assert overview["bots"]["dbViews24h"] == 1
+        assert overview["bots"]["hits24h"] == 1
+
+
 def test_db_view_body_and_origin_boundary(tmp_path: Path) -> None:
     app = create_app(session_store_dir=tmp_path, db_bundle_dir=tmp_path / "empty")
     with TestClient(app, base_url=ORIGIN) as client:

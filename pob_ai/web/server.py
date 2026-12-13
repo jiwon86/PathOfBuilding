@@ -72,6 +72,7 @@ from .http_policy import (
     JsonBodyError,
     PublicCacheHeaders,
     UsageMetrics,
+    is_bot_request,
     is_mobile_request,
     read_json_body,
     same_origin,
@@ -1024,15 +1025,18 @@ def create_app(
         ):
             return _error_response("유효하지 않은 DB 조회 항목입니다")
         try:
-            await asyncio.to_thread(
-                analytics.record_db_view,
-                peer=limits.peer(request),
-                mobile=is_mobile_request(request),
-                game=game,
-                section=section,
-                event=event,
-                item_id=item_id,
-            )
+            if is_bot_request(request):
+                await asyncio.to_thread(analytics.record_bot_hit, kind="db_view")
+            else:
+                await asyncio.to_thread(
+                    analytics.record_db_view,
+                    peer=limits.peer(request),
+                    mobile=is_mobile_request(request),
+                    game=game,
+                    section=section,
+                    event=event,
+                    item_id=item_id,
+                )
         except (OSError, sqlite3.Error):
             _LOG.exception("Could not persist a DB view event")
             return _error_response("DB 조회 통계를 저장할 수 없습니다", 503)

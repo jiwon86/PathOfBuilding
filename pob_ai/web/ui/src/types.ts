@@ -1361,6 +1361,15 @@ export interface AdminCountryUsage {
   recent: AdminCountryRecentRow[];
 }
 
+export interface AdminBotUsage {
+  today: number;
+  hits24h: number;
+  hits7d: number;
+  pageviews24h: number;
+  dbViews24h: number;
+  dbFetches24h: number;
+}
+
 export interface AdminOverview {
   realtime: {
     activeVisitors5m: number;
@@ -1410,6 +1419,7 @@ export interface AdminOverview {
   features: AdminFeatureUsage[];
   dbUsage?: AdminDbUsage;
   countries?: AdminCountryUsage;
+  bots?: AdminBotUsage;
   userCounts?: AdminUserSummary;
   feedbackCounts: {
     total: number;
