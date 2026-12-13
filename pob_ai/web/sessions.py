@@ -1791,7 +1791,18 @@ class WebSessionManager:
         expected_revision: int | None = None,
     ) -> dict[str, Any]:
         with self._edit_engine(session, expected_revision) as (engine, current, _):
-            target, history = session.history.move(direction, current)
+            current_observed = _observe_tree(session.game, current.tree_version)
+            if session.engine_tree_stamp != current_observed.content:
+                raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
+            # 업스트림 트리 갱신 뒤 콜드 복원된 현재 상태를 역방향 이력에 넣을 때는
+            # 검증 완료된 현재 엔진 지문으로 기준화해 직후 redo가 거짓 409로 막히지 않게 한다.
+            current_step = (
+                replace(current, stamp=session.engine_tree_stamp)
+                if session.engine_tree_stamp is not None
+                and not current_observed.matches(current.stamp)
+                else current
+            )
+            target, history = session.history.move(direction, current_step)
             observed = _observe_tree(session.game, target.tree_version)
             if not observed.matches(target.stamp):
                 raise HistoryConflict(

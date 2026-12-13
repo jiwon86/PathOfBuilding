@@ -2673,46 +2673,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.restore();
         }
 
-        // PoE2 특수·히든 노드 구분 링 + 확대 시 유형별 소형 라벨 (불길한 소켓/히든 성유/조건부 히든/오라클/무료)
-        if (!isAdded && !isRefunded) {
-          if (n.sinister && !isActive && !socketSlot?.active) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(sx, sy, r * frameMult + 2.5, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(251, 113, 133, 0.76)";
-            ctx.lineWidth = Math.max(1.3, r * 0.14);
-            ctx.setLineDash([3, 2]);
-            ctx.stroke();
-            ctx.restore();
-          } else if (n.isAnointOnly && !isActive) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(sx, sy, r * frameMult + 2.5, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(251, 191, 36, 0.76)";
-            ctx.lineWidth = Math.max(1.3, r * 0.14);
-            ctx.setLineDash([3, 2]);
-            ctx.stroke();
-            ctx.restore();
-          } else if (
-            passivePrerequisites(n).length &&
-            !passiveUnlockAscendancy(n) &&
-            !isPreview &&
-            !isAlloc
-          ) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(sx, sy, r * frameMult + 2, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(167, 139, 250, 0.7)";
-            ctx.lineWidth = Math.max(1.2, r * 0.12);
-            ctx.stroke();
-            ctx.restore();
-          }
-        }
-
         if (r >= 10 && n.type !== "ClassStart" && n.type !== "AscendClassStart") {
-          // 불길한 소켓은 호버 툴팁에서만 안내하고 캔버스 노드 하단 라벨은 생략해 트리 시인성을 유지한다.
+          // 불길한 소켓·히든 성유·무료 할당은 호버 툴팁에서만 안내하고 캔버스 테두리·하단 라벨은 생략해 트리 시인성을 유지한다.
           const specialBadges = getPassiveSpecialBadges(n, isKo, false).filter(
-            (b) => b.kind !== "sinister",
+            (b) => b.kind !== "sinister" && b.kind !== "anoint" && b.kind !== "free",
           );
           const showCanvasPill =
             specialBadges.length > 0 &&

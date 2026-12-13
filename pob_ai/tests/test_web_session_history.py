@@ -12,6 +12,8 @@ from starlette.testclient import TestClient
 
 from pob_ai.engine import (
     Engine,
+    EngineCommandError,
+    EngineError,
     decode_build,
     default_poe2_repo_root,
     default_repo_root,
@@ -684,3 +686,248 @@ def test_switch_to_another_ascendancy_and_allocate_is_one_edit(
         redone = _request(client, "POST", route + "/redo")
         assert redone["summary"]["ascendClassName"] == "Elementalist"
         assert redone["tree"]["allocatedIds"] == applied["tree"]["allocatedIds"]
+
+
+def _copy_poe2_tree(destination: Path, version: str) -> None:
+    paths = [Path("src/GameVersions.lua")]
+    paths.extend(
+        Path("src/TreeData") / version / name
+        for name in ("tree.lua", "tree.json", "sprites.lua")
+    )
+    for path in paths:
+        source = default_poe2_repo_root() / path
+        if source.exists():
+            target = destination / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            copy2(source, target)
+
+
+def _mixed_tree_xml(engine: Engine) -> str:
+    engine.set_class("Witch")
+    document = ET.fromstring(engine.save_xml())
+    tree = document.find("Tree")
+    old = ET.parse(default_repo_root() / "spec/TestBuilds/3.13/OccVortex.xml").find(
+        "Tree/Spec"
+    )
+    assert tree is not None and old is not None
+    sockets_el = old.find("Sockets")
+    assert sockets_el is not None
+    sockets_el.clear()
+    tree.append(old)
+    return ET.tostring(document, encoding="unicode")
+
+
+@pytest.mark.skipif(not _HAS_POE2, reason="PoE2 체크아웃이 필요합니다")
+def test_poe2_cold_reopen_and_edit_survive_upstream_tree_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PoB2 업스트림 업데이트(GameVersions·TreeData 해시 변경) 후 기존 저장 PoE2 빌드가 409 없이 복원·편집된다."""
+    from pob_ai.web import sessions
+
+    repo_copy = tmp_path / "poe2_repo"
+    _copy_poe2_tree(repo_copy, "1_0")
+    monkeypatch.setattr(sessions, "resolve_repo_root", lambda **_: repo_copy)
+
+    with _client(tmp_path) as client:
+        created = _request(
+            client,
+            "POST",
+            _SESSIONS + "/new",
+            {"game": "poe2", "className": "Ranger", "level": 90},
+            status=201,
+        )
+        sid = created["sessionId"]
+        route = f"{_SESSIONS}/{sid}"
+        edited = _request(client, "PATCH", route + "/character", {"level": 91})
+        exported = _request(client, "GET", route + "/export")
+        owner_cookies = dict(client.cookies)
+
+    store = SessionStore(tmp_path / "sessions")
+    row_before = store.get(sid)
+    assert row_before is not None
+    old_stamp = row_before["treeStamp"]
+
+    # 업스트림 PoB2 패치(0.24.0 → 0.25.0)처럼 GameVersions.lua와 TreeData/1_0/tree.lua 지문이 모두 바뀐 상황 재현
+    with (repo_copy / "src/GameVersions.lua").open("ab") as fh:
+        fh.write(b"\n-- simulated upstream PoB2 release\n")
+    with (repo_copy / "src/TreeData/1_0/tree.lua").open("ab") as fh:
+        fh.write(b"\n-- simulated 1_0 tree data refresh\n")
+
+    with _client(tmp_path, cookies=owner_cookies) as client:
+        reopened = _request(client, "GET", route)
+        assert reopened["summary"]["level"] == 91
+        assert reopened["summary"]["treeVersion"] == "1_0"
+        assert reopened["history"] == edited["history"]
+        assert _request(client, "GET", route + "/export") == exported
+        # 읽기 전용 GET은 저장된 원본 treeStamp를 훼손하지 않는다.
+        row_after_get = store.get(sid)
+        assert row_after_get is not None and row_after_get["treeStamp"] == old_stamp
+        # 업데이트 이전 시점 스냅샷으로의 undo는 여전히 409로 안전 차단한다.
+        assert (
+            _request(client, "POST", route + "/undo", status=409)["code"]
+            == "tree_data_changed"
+        )
+        # 업그레이드 후 새 편집·undo·redo는 현재 지문으로 정상 동작한다.
+        after_edit = _request(client, "PATCH", route + "/character", {"level": 92})
+        assert after_edit["summary"]["level"] == 92
+        assert _request(client, "POST", route + "/undo")["summary"]["level"] == 91
+        assert _request(client, "POST", route + "/redo")["summary"]["level"] == 92
+
+
+def test_cross_version_preset_and_inverse_undo_redo_after_tree_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: Engine
+) -> None:
+    """트리 갱신 직후 크로스 버전 프리셋 전환과 역방향 undo/redo가 모두 거짓 409 없이 동작한다."""
+    from pob_ai.web import sessions
+
+    latest = str(engine.info["latestTreeVersion"])
+    xml = _mixed_tree_xml(engine)
+    repo_copy = tmp_path / "poe1_repo"
+    _copy_installed_tree(repo_copy, latest)
+    _copy_installed_tree(repo_copy, "3_13")
+    monkeypatch.setattr(sessions, "resolve_repo_root", lambda **_: repo_copy)
+
+    # 케이스 A: latest(변경 대상) 상태에서 재시작 후 첫 편집이 3_13 프리셋 전환 → 직후 undo/redo 성공
+    with _client(tmp_path) as client:
+        imported = _request(
+            client, "POST", _SESSIONS + "/import", {"xml": xml}, status=201
+        )
+        sid_a = imported["sessionId"]
+        route_a = f"{_SESSIONS}/{sid_a}"
+        cookies_a = dict(client.cookies)
+
+    # 케이스 B: 3_13 → latest 전환 이력 저장 후 latest만 갱신 → 첫 undo(3_13) 및 직후 redo(latest) 모두 성공
+    with _client(tmp_path) as client:
+        imported_b = _request(
+            client, "POST", _SESSIONS + "/import", {"xml": xml}, status=201
+        )
+        sid_b = imported_b["sessionId"]
+        route_b = f"{_SESSIONS}/{sid_b}"
+        assert (
+            _request(client, "PATCH", route_b + "/preset", {"treeSpecId": 2})["tree"][
+                "treeVersion"
+            ]
+            == "3_13"
+        )
+        assert (
+            _request(client, "PATCH", route_b + "/preset", {"treeSpecId": 1})["tree"][
+                "treeVersion"
+            ]
+            == latest
+        )
+        cookies_b = dict(client.cookies)
+
+    # latest 트리 파일만 갱신하고 3_13과 GameVersions.lua는 그대로 유지
+    with (repo_copy / "src/TreeData" / latest / "tree.lua").open("ab") as fh:
+        fh.write(b"\n-- simulated latest tree hotfix\n")
+
+    with _client(tmp_path, cookies=cookies_a) as client:
+        assert _request(client, "GET", route_a)["tree"]["treeVersion"] == latest
+        assert (
+            _request(client, "PATCH", route_a + "/preset", {"treeSpecId": 2})["tree"][
+                "treeVersion"
+            ]
+            == "3_13"
+        )
+        assert _request(client, "POST", route_a + "/undo")["tree"]["treeVersion"] == latest
+        assert _request(client, "POST", route_a + "/redo")["tree"]["treeVersion"] == "3_13"
+
+    with _client(tmp_path, cookies=cookies_b) as client:
+        assert _request(client, "GET", route_b)["tree"]["treeVersion"] == latest
+        assert _request(client, "POST", route_b + "/undo")["tree"]["treeVersion"] == "3_13"
+        assert _request(client, "POST", route_b + "/redo")["tree"]["treeVersion"] == latest
+
+
+def test_state_blob_cache_does_not_store_mismatched_engine_output_on_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: Engine
+) -> None:
+    """라이브 엔진 지문(B)과 디스크 지문(A)이 어긋난 롤백 조회에서 B 결과가 A 캐시 키로 저장되지 않는다."""
+    from pob_ai.web import sessions
+
+    version = str(engine.info["latestTreeVersion"])
+    repo_copy = tmp_path / "repo"
+    _copy_installed_tree(repo_copy, version)
+    tree_file = repo_copy / "src/TreeData" / version / "tree.lua"
+    bytes_a = tree_file.read_bytes()
+    monkeypatch.setattr(sessions, "resolve_repo_root", lambda **_: repo_copy)
+
+    with _client(tmp_path) as client:
+        created = _request(
+            client, "POST", _SESSIONS + "/new", {"level": 40}, status=201
+        )
+        sid = created["sessionId"]
+        route = f"{_SESSIONS}/{sid}"
+        revision = created["history"]["revision"]
+        name = created["summary"]["name"]
+
+    store = SessionStore(tmp_path / "sessions")
+    stamp_a = sessions._observe_tree("poe1", version).content
+    key_a = sessions.WebSessionManager._state_blob_storage_key(
+        "poe1", version, stamp_a, name
+    )
+    # 디스크를 B로 변경 후 콜드 GET → 엔진은 B로 로드되고 상태 캐시도 B 키로 교체됨
+    tree_file.write_bytes(bytes_a + b"\n-- tree B\n")
+
+    with _client(tmp_path) as client:
+        assert _request(client, "GET", route)["summary"]["level"] == 40
+        stamp_b = sessions._observe_tree("poe1", version).content
+        key_b = sessions.WebSessionManager._state_blob_storage_key(
+            "poe1", version, stamp_b, name
+        )
+        assert store.get_state_blob(sid, revision=revision, cache_key=key_b) is not None
+        assert store.get_state_blob(sid, revision=revision, cache_key=key_a) is None
+
+        # 라이브 엔진은 B를 유지한 채 디스크 파일만 A로 롤백 후 GET → B 결과가 A 키에 오염되면 안 됨
+        tree_file.write_bytes(bytes_a)
+        assert _request(client, "GET", route)["summary"]["level"] == 40
+        assert store.get_state_blob(sid, revision=revision, cache_key=key_a) is None
+        assert store.get_state_blob(sid, revision=revision, cache_key=key_b) is not None
+
+
+def test_cold_reopen_distinguishes_xml_rejection_from_worker_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine: Engine
+) -> None:
+    """트리 변경 후 콜드 복원 시 XML 거절(EngineCommandError)만 409로 반환하고, 워커 오류(EngineError)는 tree_data_changed로 오분류하지 않는다."""
+    from pob_ai.web import sessions
+
+    version = str(engine.info["latestTreeVersion"])
+    repo_copy = tmp_path / "repo"
+    _copy_installed_tree(repo_copy, version)
+    monkeypatch.setattr(sessions, "resolve_repo_root", lambda **_: repo_copy)
+
+    with _client(tmp_path) as client:
+        created = _request(
+            client, "POST", _SESSIONS + "/new", {"level": 50}, status=201
+        )
+        sid = created["sessionId"]
+        route = f"{_SESSIONS}/{sid}"
+        exported = _request(client, "GET", route + "/export")
+
+    with (repo_copy / "src/GameVersions.lua").open("ab") as fh:
+        fh.write(b"\n-- simulated upgrade\n")
+
+    def fail_xml(_self: Engine, _xml: str, _name: str | None = None) -> dict[str, Any]:
+        raise EngineCommandError(
+            "load_xml_failed", "invalid tree node in upgraded schema"
+        )
+
+    def fail_worker(
+        _self: Engine, _xml: str, _name: str | None = None
+    ) -> dict[str, Any]:
+        raise EngineError("worker timed out")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Engine, "load_xml", fail_xml)
+        with _client(tmp_path) as client:
+            conflict = _request(client, "GET", route, status=409)
+            assert conflict["code"] == "tree_data_changed"
+            assert _request(client, "GET", route + "/export") == exported
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Engine, "load_xml", fail_worker)
+        with _client(tmp_path) as client:
+            response = client.get(route)
+            assert response.status_code != 409
+            body = response.json()
+            assert body.get("code") != "tree_data_changed"
+            assert "worker timed out" in body.get("error", "")
