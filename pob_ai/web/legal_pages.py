@@ -6,6 +6,8 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse
 from starlette.routing import Route
 
+CONTACT_EMAIL = "pobagent@gmail.com"
+
 _BASE_STYLE = """
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
@@ -97,7 +99,7 @@ def _render_page(*, title: str, active: str, body_html: str) -> HTMLResponse:
     {body_html}
     <footer>
       POB AGENT (<a href="https://pobagent.com">https://pobagent.com</a>) · Contact:
-      <a href="mailto:parkjack185@gmail.com">parkjack185@gmail.com</a><br />
+      <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a><br />
       This product isn't affiliated with or endorsed by Grinding Gear Games in any way.
     </footer>
   </div>
@@ -106,7 +108,7 @@ def _render_page(*, title: str, active: str, body_html: str) -> HTMLResponse:
     return HTMLResponse(html, headers={"Cache-Control": "public, max-age=3600"})
 
 
-_PRIVACY_BODY = """
+_PRIVACY_BODY = f"""
 <h1>개인정보처리방침 · Privacy Policy</h1>
 <div class="updated">시행일 / Effective Date: 2026-12-12 · 서비스 / Service: POB AGENT (https://pobagent.com)</div>
 
@@ -138,9 +140,9 @@ _PRIVACY_BODY = """
   <ul>
     <li>로그인 세션 쿠키는 최대 30일간 유지되며, <strong>로그아웃</strong> 시 서버 세션이 즉시 삭제됩니다.</li>
     <li>계정에 저장된 빌드는 사용자가 <strong>내 빌드</strong> 메뉴에서 언제든지 직접 삭제할 수 있습니다.</li>
-    <li>계정 및 연결된 모든 데이터의 완전 삭제를 원하시면 <a href="mailto:parkjack185@gmail.com">parkjack185@gmail.com</a>으로 요청해 주시면 지체 없이 파기합니다.</li>
+    <li>계정 및 연결된 모든 데이터의 완전 삭제를 원하시면 <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a>으로 요청해 주시면 지체 없이 파기합니다.</li>
   </ul>
-  <p><em>English Summary:</em> Login sessions expire after 30 days or immediately upon sign-out. You may delete any saved build at any time from "My Builds", or request full account deletion by emailing <a href="mailto:parkjack185@gmail.com">parkjack185@gmail.com</a>.</p>
+  <p><em>English Summary:</em> Login sessions expire after 30 days or immediately upon sign-out. You may delete any saved build at any time from "My Builds", or request full account deletion by emailing <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a>.</p>
 </section>
 
 <section>
@@ -151,11 +153,11 @@ _PRIVACY_BODY = """
 
 <section>
   <h2>5. 문의처 (Contact)</h2>
-  <p>개인정보 보호 관련 문의 또는 삭제 요청: <a href="mailto:parkjack185@gmail.com">parkjack185@gmail.com</a></p>
+  <p>개인정보 보호 관련 문의 또는 삭제 요청: <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a></p>
 </section>
 """
 
-_TERMS_BODY = """
+_TERMS_BODY = f"""
 <h1>이용약관 · Terms of Service</h1>
 <div class="updated">시행일 / Effective Date: 2026-12-12 · 서비스 / Service: POB AGENT (https://pobagent.com)</div>
 
@@ -187,7 +189,7 @@ _TERMS_BODY = """
 
 <section>
   <h2>5. 문의처 (Contact)</h2>
-  <p>서비스 관련 문의: <a href="mailto:parkjack185@gmail.com">parkjack185@gmail.com</a></p>
+  <p>서비스 관련 문의: <a href="mailto:{CONTACT_EMAIL}">{CONTACT_EMAIL}</a></p>
 </section>
 """
 

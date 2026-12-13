@@ -359,6 +359,7 @@ function resolveNodeFrame(
   manifest: TreeAssetManifest | null,
   active: boolean,
   canAlloc: boolean,
+  selectedAscendancy?: string | null,
 ): TreeSpriteRect | null {
   if (!manifest || node.type === "OnlyImage") return null;
   const pick = (group?: {
@@ -373,7 +374,25 @@ function resolveNodeFrame(
   };
 
   // Track A의 개별 노드 frameKey가 있으면 최우선 적용 (PoE2 전직·Oracle·특수 소켓 등)
-  const explicitKey = node.frameKey || node.frame;
+  const rawExplicitKey = node.frameKey || node.frame;
+  let explicitKey = rawExplicitKey;
+  // 브라우저·CDN stale-while-revalidate 캐시에 구버전 PoE2 tree-layout(frameKey)이 남아 있어도
+  // 원본 PoE2 원형 소켓(Sinister/Delirium/Lich/AbyssLich)으로 즉시 매핑한다.
+  if (rawExplicitKey === "BlightedNotableFrameAllocated" && node.type === "Socket") {
+    const targetKey = node.name === "Zarokh's Gift" ? "DeliriumSocket" : "SinisterSocket";
+    if (manifest.frames[targetKey]) explicitKey = targetKey;
+  } else if (
+    (rawExplicitKey === "JewelSocketAltActive" || rawExplicitKey === "LichSocket") &&
+    node.containsJewelSocket
+  ) {
+    const targetKey =
+      selectedAscendancy === "Abyssal Lich" && manifest.frames.AbyssLichSocket
+        ? "AbyssLichSocket"
+        : manifest.frames.LichSocket
+          ? "LichSocket"
+          : rawExplicitKey;
+    explicitKey = targetKey;
+  }
   if (explicitKey && manifest.frames[explicitKey]) {
     const custom = pick(manifest.frames[explicitKey]);
     if (custom) return custom;
@@ -2435,8 +2454,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         let drewFrame = false;
 
         const inRange = manifest && baseR * cam.zoom * ZOOM_IN_STEP >= NODE_SPRITE_MIN_RADIUS;
-        const iconRect = inRange ? resolveNodeIcon(effNode, manifest, isVisualActive, isCanAlloc) : null;
-        const frameRect = inRange ? resolveNodeFrame(effNode, manifest, isVisualActive, isCanAlloc) : null;
+        // 주얼 소켓은 원본 PoB와 동일하게 MasteryBlank 배경 원판을 생략하고 소켓 프레임만 렌더링한다
+        const iconRect =
+          inRange && !item.isSocket
+            ? resolveNodeIcon(effNode, manifest, isVisualActive, isCanAlloc)
+            : null;
+        const frameRect = inRange
+          ? resolveNodeFrame(effNode, manifest, isVisualActive, isCanAlloc, selectedAscendancy)
+          : null;
         if (r < NODE_SPRITE_MIN_RADIUS) {
           if (iconRect && !atlas?.images[iconRect.sheet]) upcomingSheets.add(iconRect.sheet);
           if (frameRect && !atlas?.images[frameRect.sheet]) upcomingSheets.add(frameRect.sheet);
@@ -2505,7 +2530,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           const jImg = equippedJewel.iconUrl
             ? ensureJewelImage(equippedJewel.iconUrl, triggerRedraw)
             : null;
-          const jR = Math.max(r * 0.92, 3.6);
+          // PoE2 원형 소켓은 8구슬·환영·리치 외곽 링이 가려지지 않도록 내부 홈(0.64r) 안에 주얼을 배치한다
+          const jR = Math.max(r * (isPoe2 ? 0.64 : 0.92), 3.6);
           ctx.save();
           ctx.beginPath();
           ctx.arc(sx, sy, jR, 0, Math.PI * 2);
@@ -2539,7 +2565,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ctx.strokeStyle = socketSlot?.active
             ? jewelRarityStroke(equippedJewel.rarity)
             : "rgba(148, 163, 184, 0.55)";
-          ctx.lineWidth = Math.max(1.8, r * 0.16);
+          ctx.lineWidth = Math.max(isPoe2 ? 1.4 : 1.8, r * (isPoe2 ? 0.11 : 0.16));
           ctx.stroke();
           ctx.restore();
           drewIcon = true;

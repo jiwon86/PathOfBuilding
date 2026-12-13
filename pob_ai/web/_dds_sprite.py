@@ -134,7 +134,7 @@ def _save_atomic(
 
 
 def write_sprite_sheet(source: Path, target: Path) -> None:
-    """Publish all base-level slices at their native pixel size in one PNG."""
+    """Publish all base-level slices at their native pixel size in one PNG or WebP."""
     array = _read_array(source)
     width, height = array.width, array.height
     columns = _columns(width)
@@ -147,7 +147,10 @@ def write_sprite_sheet(source: Path, target: Path) -> None:
         for index in range(1, array.slice_count + 1):
             with array.open_slice(index) as tile:
                 sheet.paste(tile, slice_origin(width, height, index))
-        _save_atomic(sheet, target, "PNG")
+        if target.suffix.lower() == ".webp":
+            _save_atomic(sheet, target, "WEBP", quality=92, method=6)
+        else:
+            _save_atomic(sheet, target, "PNG")
 
 
 def write_sprite_slice(source: Path, target: Path, index: int) -> None:

@@ -13,13 +13,30 @@ local wsPassives = require("pob_ai.weapon_set3_passives")
 local commands = { }
 
 -- Native overlay names follow PassiveTreeView's node type, special socket and bloodline rules.
-local function frameKey(tree, node, poe2)
+local function frameKey(tree, node, poe2, activeAscendancy)
 	if poe2 then
 		if node.type == "AscendClassStart" then
 			return tree.secondaryAscendNameMap and tree.secondaryAscendNameMap[node.ascendancyName]
 				and "AzmeriAscendClassStart" or node.type
 		end
-		if node.nodeOverlay then return node.nodeOverlay.alloc end
+		local overlay = node.nodeOverlay
+		if overlay then
+			-- PoE2 1.0 웹 익스포트(frame.webp)가 임시 PoE1 플레이스홀더로 묶은 특수 주얼 소켓을
+			-- 역병 노터블과 충돌하지 않도록 원본 PoE2 소켓 프레임 키로 분리한다.
+			if overlay.alloc == "BlightedNotableFrameAllocated" and node.type == "Socket" then
+				if node.iname and node.iname:match("^voices_jewel_slot") then
+					return "SinisterSocket"
+				end
+				return "DeliriumSocket"
+			end
+			if overlay.alloc == "JewelSocketAltActive" and node.containJewelSocket then
+				if node.ascendancyName == "Abyssal Lich" or activeAscendancy == "Abyssal Lich" then
+					return "AbyssLichSocket"
+				end
+				return "LichSocket"
+			end
+			return overlay.alloc
+		end
 		return node.containJewelSocket and "Socket" or node.type
 	end
 
@@ -282,7 +299,7 @@ commands["tree.layout"] = function(params)
 				-- 포인트 소모 없는 무료 노드 및 반경 미적용 불길한 주얼 소켓 메타데이터 노출
 				isFreeAllocate = (node.isFreeAllocate or (baseNode and baseNode.isFreeAllocate)) and true or nil,
 				sinister = (node.sinister or (baseNode and baseNode.sinister)) and true or nil,
-				frameKey = frameKey(spec.tree, node, poe2),
+				frameKey = frameKey(spec.tree, node, poe2, dynamic and spec.curAscendClassName or nil),
 			}
 			-- PoE2 오라클("The Unseen Path") 등 선행 해금 제약(unlockConstraint) 메타데이터 노출
 			local unlock = node.unlockConstraint or (baseNode and baseNode.unlockConstraint)

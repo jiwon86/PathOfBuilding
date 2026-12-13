@@ -114,6 +114,40 @@ _POE1_GROUP_BACKGROUNDS = (
     "GroupBackgroundLargeHalfAlt",
 )
 _POE2_CENTER_BACKGROUNDS = ("BGTree", "BGTreeActive")
+# PoE2 1.0 웹 익스포트(frame.webp)의 임시 PoE1 주얼 소켓(76x76)을 원본 PoE2 원형 소켓 아트워크로 보완한다.
+_POE2_WEB_PLACEHOLDER_SOCKET_MAX_WIDTH = 80
+_POE2_SOCKET_FALLBACK_OVERLAYS: dict[str, dict[str, str]] = {
+    "Socket": {
+        "alloc": "JewelFrameAllocated",
+        "unalloc": "JewelFrameUnallocated",
+        "path": "JewelFrameCanAllocate",
+    },
+    "SinisterSocket": {
+        "alloc": "art/textures/interface/2d/2dart/uiimages/ingame/delirium/voicesjewel/voicesjewelframe.dds",
+        "unalloc": "art/textures/interface/2d/2dart/uiimages/ingame/delirium/voicesjewel/voicesjewelframe.dds",
+        "path": "art/textures/interface/2d/2dart/uiimages/ingame/delirium/voicesjewel/voicesjewelframe.dds",
+    },
+    "DeliriumSocket": {
+        "alloc": "art/textures/interface/2d/2dart/uiimages/ingame/deliriumpassiveskillscreenjewelsocketactive.dds",
+        "unalloc": "art/textures/interface/2d/2dart/uiimages/ingame/deliriumpassiveskillscreenjewelsocketnormal.dds",
+        "path": "art/textures/interface/2d/2dart/uiimages/ingame/deliriumpassiveskillscreenjewelsocketcanallocate.dds",
+    },
+    "LichSocket": {
+        "alloc": "art/textures/interface/2d/2dart/uiimages/ingame/lichpassiveskillscreenjewelsocketactive.dds",
+        "unalloc": "art/textures/interface/2d/2dart/uiimages/ingame/lichpassiveskillscreenjewelsocketnormal.dds",
+        "path": "art/textures/interface/2d/2dart/uiimages/ingame/lichpassiveskillscreenjewelsocketcanallocate.dds",
+    },
+    "AbyssLichSocket": {
+        "alloc": "art/textures/interface/2d/2dart/uiimages/ingame/abyss/abysslichpassiveskillscreenjewelsocketactive.dds",
+        "unalloc": "art/textures/interface/2d/2dart/uiimages/ingame/abyss/abysslichpassiveskillscreenjewelsocketnormal.dds",
+        "path": "art/textures/interface/2d/2dart/uiimages/ingame/abyss/abysslichpassiveskillscreenjewelsocketcanallocate.dds",
+    },
+}
+_POE2_SOCKET_FALLBACK_NAMES: frozenset[str] = frozenset(
+    name
+    for overlay in _POE2_SOCKET_FALLBACK_OVERLAYS.values()
+    for name in overlay.values()
+)
 
 
 def _poe1(
@@ -294,6 +328,84 @@ def _read_poe2_oils_coords(meta_path: Path, dds_name: str) -> dict[str, int] | N
     for m in re.finditer(r"([A-Za-z0-9_]+)\s*=\s*(\d+)", block):
         coords[m.group(1)] = int(m.group(2))
     return coords or None
+
+
+def _needs_poe2_jewel_socket_fallback(data: dict[str, Any]) -> bool:
+    """PoE2 웹 익스포트(frame.webp)가 PoE1 플레이스홀더 주얼 프레임(<=80px)을 쓰는지 판별한다."""
+    sprite_coords = data.get("spriteCoords")
+    if not sprite_coords:
+        return False
+    # tree.lua 경로에서는 spriteCoords가 lupa LuaTable이므로 [] 인덱싱으로 접근한다.
+    frame_coords = sprite_coords["frame.webp"] if "frame.webp" in sprite_coords else None
+    if not frame_coords:
+        return False
+    jewel_alloc = (
+        frame_coords["JewelFrameAllocated"]
+        if "JewelFrameAllocated" in frame_coords
+        else None
+    )
+    if not jewel_alloc or "w" not in jewel_alloc:
+        return False
+    return int(jewel_alloc["w"]) <= _POE2_WEB_PLACEHOLDER_SOCKET_MAX_WIDTH
+
+
+def _read_poe2_dds_coords_map(meta_path: Path) -> dict[str, dict[str, Any]]:
+    """PoE2 형제 버전의 tree.json/tree.lua에서 ddsCoords 매핑을 읽어 반환한다."""
+    if meta_path.suffix == ".json":
+        parsed = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        raw = parsed.get("ddsCoords")
+        return raw if isinstance(raw, dict) else {}
+    tree = read_tree_table(meta_path)
+    raw = tree["ddsCoords"] if "ddsCoords" in tree else None
+    if not raw:
+        return {}
+    return {
+        str(sheet_name): {
+            str(asset): (
+                int(pos) if isinstance(pos, int) else [int(v) for v in pos.values()]
+            )
+            for asset, pos in coords.items()
+        }
+        for sheet_name, coords in raw.items()
+    }
+
+
+def _find_poe2_fallback_jewel_sockets(
+    directory: Path,
+) -> list[tuple[Path, str, dict[str, Any]]]:
+    """형제 최신 PoE2 트리 버전에서 원본 원형 주얼 소켓 DDS 시트와 좌표를 찾는다."""
+    parent = directory.parent
+    if not parent.is_dir():
+        return []
+    candidates = [
+        d
+        for d in parent.iterdir()
+        if d.is_dir() and d != directory and _VERSION.fullmatch(d.name)
+    ]
+    candidates.sort(key=_version_sort_key, reverse=True)
+    for sibling in candidates:
+        dds_files = sorted(sibling.glob("group-background_*_BC7.dds.zst"))
+        if not dds_files:
+            continue
+        meta = sibling / "tree.json"
+        if not meta.is_file():
+            meta = sibling / "tree.lua"
+        if not meta.is_file():
+            continue
+        dds_coords = _read_poe2_dds_coords_map(meta)
+        matched: list[tuple[Path, str, dict[str, Any]]] = []
+        has_primary_socket = False
+        for dds_path in dds_files:
+            coords = dds_coords.get(dds_path.name)
+            if not isinstance(coords, dict):
+                continue
+            if _POE2_SOCKET_FALLBACK_NAMES.intersection(coords):
+                matched.append((dds_path, dds_path.name, coords))
+                if "JewelFrameAllocated" in coords:
+                    has_primary_socket = True
+        if has_primary_socket and matched:
+            return matched
+    return []
 
 
 def _poe2_art_data(directory: Path) -> dict[str, Any]:
@@ -554,6 +666,70 @@ def _poe2(
         }
         for key, overlay in overlays.items()
     }
+    # PoE2 1.0 웹 익스포트(frame.webp)의 임시 PoE1 주얼 프레임을 형제 GGPK 버전의 원본 PoE2 원형 소켓으로 치환한다.
+    if _needs_poe2_jewel_socket_fallback(data):
+        socket_assets: dict[str, _Rect] = {}
+        for dds_path, dds_name, coords in _find_poe2_fallback_jewel_sockets(directory):
+            match = _DDS_SIZE.search(dds_name)
+            if not match:
+                continue
+            width, height = map(int, match.groups())
+            stem = dds_name.removesuffix(".dds.zst")
+            matched_assets = sorted(_POE2_SOCKET_FALLBACK_NAMES.intersection(coords))
+            if len(matched_assets) == 1:
+                asset = matched_assets[0]
+                position = coords[asset]
+                x, y, w, h, index = (
+                    (0, 0, width, height, position)
+                    if isinstance(position, int)
+                    else position
+                )
+                sheet_name = f"{stem}-{index}.webp"
+                sources[sheet_name] = _SheetSource(dds_path, slice_index=index)
+                socket_assets[asset] = {
+                    "sheet": sheet_name,
+                    "x": int(x),
+                    "y": int(y),
+                    "w": int(w),
+                    "h": int(h),
+                }
+            elif matched_assets:
+                sheet_name = f"{stem}.webp"
+                sources[sheet_name] = _SheetSource(dds_path)
+                for asset in matched_assets:
+                    position = coords[asset]
+                    x, y, w, h, index = (
+                        (0, 0, width, height, position)
+                        if isinstance(position, int)
+                        else position
+                    )
+                    left, top = slice_origin(width, height, int(index))
+                    socket_assets[asset] = {
+                        "sheet": sheet_name,
+                        "x": left + int(x),
+                        "y": top + int(y),
+                        "w": int(w),
+                        "h": int(h),
+                    }
+        for frame_key, overlay in _POE2_SOCKET_FALLBACK_OVERLAYS.items():
+            resolved = {
+                browser_state: socket_assets[native_name]
+                for native_state, browser_state in _FRAME_STATES.items()
+                if (native_name := overlay.get(native_state)) in socket_assets
+            }
+            if resolved:
+                frames[frame_key] = resolved
+        # 형제 트리 버전이 없는 격리 환경에서도 특수 소켓 frameKey가 항상 유효한 엔트리를 가리키도록 보장한다.
+        blighted_fallback = frames.get("BlightedNotableFrameAllocated") or frames.get(
+            "Socket", {}
+        )
+        alt_fallback = frames.get("JewelSocketAltActive") or frames.get("Socket", {})
+        if blighted_fallback:
+            frames.setdefault("SinisterSocket", blighted_fallback)
+            frames.setdefault("DeliriumSocket", blighted_fallback)
+        if alt_fallback:
+            frames.setdefault("LichSocket", alt_fallback)
+            frames.setdefault("AbyssLichSocket", alt_fallback)
     return icons, frames, portraits, backgrounds, oils, sources
 
 
@@ -579,6 +755,10 @@ def _input_stamps(game: GameId, directory: Path) -> dict[Path, str]:
         if not any(directory.glob("oils_*_RGBA.dds.zst")):
             if (fallback := _find_poe2_fallback_oils(directory)) is not None:
                 paths.append(fallback[0])
+        # 웹 익스포트(frame.webp) 트리에서 폴백 사용하는 형제 버전 원형 주얼 소켓 DDS도 변경 감지·토큰 대상에 포함한다.
+        if (directory / "frame.webp").is_file():
+            for dds_path, _, _ in _find_poe2_fallback_jewel_sockets(directory):
+                paths.append(dds_path)
     else:
         data_dir = directory.parent
         paths = [
