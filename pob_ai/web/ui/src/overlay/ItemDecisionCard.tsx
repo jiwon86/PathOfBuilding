@@ -678,16 +678,18 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   const showNormWarning = normalization != null && normalization.status !== "ok";
   const [normOpen, setNormOpen] = useState(true);
   const [guideDetailOpen, setGuideDetailOpen] = useState(false);
-  const [filterRatio, setFilterRatio] = useState<FilterMinRatio>(90);
+  const [filterRatio, setFilterRatio] = useState<FilterMinRatio>(
+    decision.initialFilterPlan.filterRatio,
+  );
   const [customMins, setCustomMins] = useState<Record<string, string>>({});
   const [corruptedFilter, setCorruptedFilter] = useState<CorruptedFilterMode>(
     parsed.corrupted ? "corrupted" : "uncorrupted",
   );
-  const [lockBase, setLockBase] = useState<boolean>(parsed.rarity !== "rare");
+  const [lockBase, setLockBase] = useState<boolean>(decision.initialFilterPlan.lockBase);
   const [onlineMode, setOnlineMode] = useState<TradeOnlineMode>(
     game === "poe2" ? "securable" : "online",
   );
-  const [lockIlvl, setLockIlvl] = useState(false);
+  const [lockIlvl, setLockIlvl] = useState(decision.initialFilterPlan.lockIlvl);
   const [minIlvlInput, setMinIlvlInput] = useState<string>(
     parsed.itemLevel != null ? String(parsed.itemLevel) : "",
   );
@@ -704,6 +706,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   }>({ loading: false, data: null, fingerprint: null });
   const liveTradeSeqRef = useRef(0);
   const autoSearchedRawRef = useRef<string | null>(null);
+  const lastResetRawRef = useRef<string | null>(null);
 
   useEffect(() => {
     setArtFailed(false);
@@ -716,26 +719,39 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     [decision.implicitRows, decision.modRows],
   );
 
-  // 아이템이 바뀔 때마다 기본 체크·비율·조건 상태를 초기화한다.
+  // 초기 추천 필터(스탯·옵션·비율·커스텀값) 적용 단일 함수 — 캡처 초기화와 '핵심만' 복원 공용
   const [checkedIds, setCheckedIds] = useState<Record<string, boolean>>({});
+  const applyRecommendedSelection = useCallback(
+    (plan: ItemDecisionReport["initialFilterPlan"]) => {
+      const nextMods: Record<string, boolean> = {};
+      for (const id of plan.checkedModIds) {
+        nextMods[id] = true;
+      }
+      const nextProps: Partial<Record<EquipmentFilterKey, boolean>> = {};
+      for (const key of plan.checkedPropKeys) {
+        nextProps[key as EquipmentFilterKey] = true;
+      }
+      setCheckedIds(nextMods);
+      setCheckedProps(nextProps);
+      setFilterRatio(plan.filterRatio);
+      setCustomMins({});
+      setCustomPropMins({});
+    },
+    [],
+  );
+
+  // 새 아이템 원문이 들어올 때만 전체 필터 상태를 초기화해 재렌더·시세 갱신 중 사용자 편집이 지워지지 않게 한다.
   useEffect(() => {
-    const initial: Record<string, boolean> = {};
-    for (const row of decision.implicitRows) {
-      if (row.defaultChecked) initial[row.id] = true;
-    }
-    for (const row of decision.modRows) {
-      if (row.defaultChecked) initial[row.id] = true;
-    }
-    setCheckedIds(initial);
-    setFilterRatio(parsed.rarity === "unique" ? 100 : 90);
-    setCustomMins({});
+    const resetKey = `${game}:${parsed.raw}`;
+    if (lastResetRawRef.current === resetKey) return;
+    lastResetRawRef.current = resetKey;
+    const plan = decision.initialFilterPlan;
+    applyRecommendedSelection(plan);
     setCorruptedFilter(parsed.corrupted ? "corrupted" : "uncorrupted");
-    setLockBase(parsed.rarity !== "rare");
+    setLockBase(plan.lockBase);
     setOnlineMode(game === "poe2" ? "securable" : "online");
-    setLockIlvl(decision.role === "crafting_base" && parsed.itemLevel != null);
+    setLockIlvl(plan.lockIlvl);
     setMinIlvlInput(parsed.itemLevel != null ? String(parsed.itemLevel) : "");
-    setCheckedProps({});
-    setCustomPropMins({});
     setCopiedKind(null);
     setTrendModalOpen(false);
     liveTradeSeqRef.current += 1;
@@ -745,12 +761,10 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   }, [
     game,
     parsed.raw,
-    parsed.rarity,
     parsed.corrupted,
     parsed.itemLevel,
-    decision.role,
-    decision.implicitRows,
-    decision.modRows,
+    decision.initialFilterPlan,
+    applyRecommendedSelection,
   ]);
 
   const displayName = parsed.name || parsed.baseType || t("알 수 없는 아이템", "Unknown item");
@@ -855,11 +869,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   };
 
   const selectCoreModsOnly = () => {
-    const next: Record<string, boolean> = {};
-    for (const row of allModRows) {
-      if (row.defaultChecked) next[row.id] = true;
-    }
-    setCheckedIds(next);
+    // 베이스·타락·거래 상태·직접 설정 iLvl은 유지하고 추천 옵션·스탯·비율만 복원한다.
+    applyRecommendedSelection(decision.initialFilterPlan);
   };
 
   const clearAllMods = () => {
@@ -1077,11 +1088,12 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
         },
       });
     }
-    // 물리+원소 등 2종 이상 피해가 합쳐진 무기에는 총 DPS 검색 행을 제공한다.
+    // 물리+원소·물리+카오스·원소+카오스 등 복합 피해 무기에는 총 DPS 검색 행을 제공한다.
     if (
       stats.dps != null &&
       !seenKeys.has("dps") &&
-      ((stats.pdps != null && stats.edps != null) ||
+      ((stats.pdps != null && stats.dps > stats.pdps + 0.5) ||
+        (stats.edps != null && stats.dps > stats.edps + 0.5) ||
         (stats.pdps == null && stats.edps == null))
     ) {
       seenKeys.add("dps");
@@ -1320,6 +1332,18 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   };
 
   const handleCopyFilters = () => {
+    const scopeTarget =
+      parsed.rarity === "rare" && !lockBase
+        ? parsed.itemClassRaw || copyNameTarget
+        : copyNameTarget;
+    const rarityPart =
+      parsed.rarity === "rare"
+        ? t("희귀", "Rare")
+        : parsed.rarity === "magic"
+          ? t("마법", "Magic")
+          : parsed.rarity === "normal"
+            ? t("일반", "Normal")
+            : null;
     const corruptionPart =
       showConditionControls && corruptedFilter !== "any"
         ? corruptedFilter === "corrupted"
@@ -1335,8 +1359,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
       })
       .filter((v): v is string => Boolean(v));
     const parts = [
-      copyNameTarget,
-      ...structuralLocks.map((r) => r.valueText).filter((v) => v !== copyNameTarget),
+      scopeTarget,
+      ...(rarityPart ? [rarityPart] : []),
       ...(corruptionPart ? [corruptionPart] : []),
       ...(lockIlvl && effectiveMinIlvl != null ? [`iLvl ≥ ${effectiveMinIlvl}`] : []),
       ...propDraftParts,
@@ -2061,11 +2085,11 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
               )}
             </div>
 
-            {allModRows.length > 0 && (
+            {(allModRows.length > 0 || checkedPropCount > 0 || equipmentPropRows.some((r) => r.spec?.scalable)) && (
               <div className="ov-form-row">
                 <span className="ov-form-label">{t("수치 완화", "Min Roll")}</span>
                 <div className="ov-form-control">
-                  {hasAnyAdjustableMod && (
+                  {(hasAnyAdjustableMod || equipmentPropRows.some((r) => r.spec?.scalable)) && (
                     <div
                       className="ov-seg"
                       role="group"

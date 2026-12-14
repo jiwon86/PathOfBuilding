@@ -84,6 +84,19 @@ export interface MarketVerdict {
   ilvlNoteEn: string | null;
 }
 
+export interface InitialTradeFilterPlan {
+  /** 초기 베이스 고정 여부 (모든 장비 기본 true; 화폐·젬은 false) */
+  lockBase: boolean;
+  /** 초기 iLvl 잠금 여부 (명확한 제작 베이스에만 true; 완성품·고유는 false) */
+  lockIlvl: boolean;
+  /** 초기 최소 수치 완화 비율 (고유 100%, 희귀·마법 90%) */
+  filterRatio: 100 | 90 | 80;
+  /** 초기 체크할 상단 장비 스탯 키 목록 (무기 DPS 자동 체크 없음) */
+  checkedPropKeys: string[];
+  /** 초기 체크할 모드 행 ID 목록 */
+  checkedModIds: string[];
+}
+
 export interface ItemDecisionReport {
   role: ItemRoleAxis;
   roleLabelKo: string;
@@ -111,6 +124,8 @@ export interface ItemDecisionReport {
   modRows: ModValuationRow[];
   /** 한눈에 보는 시세/처분 판정 요약 */
   marketVerdict: MarketVerdict;
+  /** 가치 판정과 분리된 초기 거래소 검색 필터 자동 추천 계획 */
+  initialFilterPlan: InitialTradeFilterPlan;
 }
 
 interface ModSignal {
@@ -208,6 +223,27 @@ const MOD_SIGNALS: ModSignal[] = [
     highValueThreshold: 120,
   },
   {
+    key: "extra_proj",
+    tagKo: "추가 투사체",
+    tagEn: "Extra Projectile",
+    re: /(?:additional (?:Arrow|Projectile)|추가 (?:화살|투사체)|투사체 \+\d+)/i,
+    highValueThreshold: 1,
+  },
+  {
+    key: "gain_as_extra",
+    tagKo: "추가 원소/카오스 피해 획득",
+    tagEn: "Gain as Extra Damage",
+    re: /(?:Gain \d+% of Damage as Extra (?:Fire|Cold|Lightning|Chaos|Physical) Damage|피해의 \d+%를 추가 (?:화염|냉기|번개|카오스|물리) 피해로 획득)/i,
+    highValueThreshold: 20,
+  },
+  {
+    key: "bow_crossbow_ele_pct",
+    tagKo: "공격 원소 피해 %",
+    tagEn: "% Ele Damage w/ Attacks",
+    re: /(?:\d+% increased Elemental Damage with Attacks|공격 스킬의 원소 피해 \d+% 증가)/i,
+    highValueThreshold: 50,
+  },
+  {
     key: "phys_pct",
     tagKo: "물리 피해 %",
     tagEn: "% Phys Damage",
@@ -218,7 +254,7 @@ const MOD_SIGNALS: ModSignal[] = [
     key: "spell_ele_pct",
     tagKo: "주문/원소 피해 %",
     tagEn: "Spell/Ele Damage",
-    re: /(?:\d+% increased (?:Spell|Lightning|Fire|Cold|Elemental) Damage|(?:주문|번개|화염|냉기|원소) 피해 \d+% 증가)/i,
+    re: /(?:\d+% increased (?:Spell|Lightning|Fire|Cold|Elemental|Chaos|Attack) Damage|(?:주문|번개|화염|냉기|원소|카오스|공격) 피해 \d+% 증가)/i,
     highValueThreshold: 60,
   },
   {
@@ -483,13 +519,238 @@ function buildImplicitValuationRows(parsed: ParsedClipboardItem): ModValuationRo
   });
 }
 
+const WEAPON_CATEGORIES = new Set([
+  "bow",
+  "crossbow",
+  "sword",
+  "axe",
+  "mace",
+  "spear",
+  "quarterstaff",
+  "flail",
+  "dagger",
+  "claw",
+  "talisman",
+  "wand",
+  "staff",
+  "sceptre",
+  "trap",
+]);
+
+const WEAPON_DAMAGE_SIGNAL_KEYS = new Set([
+  "skill_level",
+  "extra_proj",
+  "gain_as_extra",
+  "phys_pct",
+  "bow_crossbow_ele_pct",
+  "spell_ele_pct",
+  "flat_damage",
+  "cast_attack_speed",
+  "crit_chance",
+  "crit_multi",
+]);
+
+const ADDITIVE_PAIRED_SIGNAL_KEYS = new Set(["phys_pct"]);
+
+function scoreModForInitialFilter(
+  row: ModValuationRow,
+  parsed: ParsedClipboardItem,
+  isHighValue: boolean,
+): number {
+  const key = row.signalKey;
+  const isWeapon = WEAPON_CATEGORIES.has(parsed.category);
+  let base = 10;
+
+  if (key) {
+    if (isWeapon) {
+      if (key === "skill_level" || key === "extra_proj" || key === "gain_as_extra") {
+        base = 96;
+      } else if (parsed.category === "sceptre" && key === "spirit") {
+        base = 94;
+      } else if (key === "phys_pct" || key === "bow_crossbow_ele_pct" || key === "spell_ele_pct") {
+        base = 92;
+      } else if (key === "flat_damage") {
+        base = 88;
+      } else if (key === "cast_attack_speed" || key === "crit_chance" || key === "crit_multi") {
+        base = 84;
+      } else {
+        base = 42;
+      }
+    } else if (parsed.category === "boots") {
+      if (key === "move_speed") {
+        base = 100;
+      } else if (key === "life" || key === "es" || key === "spirit" || key === "armour_evasion_pct") {
+        base = 82;
+      } else {
+        base = 72;
+      }
+    } else if (key === "skill_level" || key === "extra_proj" || key === "spirit") {
+      base = 95;
+    } else if (key === "move_speed") {
+      base = 92;
+    } else if (
+      key === "life" ||
+      key === "es" ||
+      key === "gain_as_extra" ||
+      key === "bow_crossbow_ele_pct" ||
+      key === "flat_damage" ||
+      key === "crit_chance" ||
+      key === "crit_multi" ||
+      key === "cast_attack_speed" ||
+      key === "spell_ele_pct" ||
+      key === "phys_pct"
+    ) {
+      base = 84;
+    } else if (
+      key === "all_res" ||
+      key === "chaos_res" ||
+      key === "all_attributes" ||
+      key === "dual_attributes" ||
+      key === "item_rarity" ||
+      key === "armour_evasion_pct"
+    ) {
+      base = 76;
+    } else {
+      base = 70;
+    }
+  }
+
+  const highBonus = isHighValue ? 12 : 0;
+  const tierBonus = row.mod.tier != null ? Math.max(0, 12 - row.mod.tier) : 4;
+  const rollBonus = row.mod.rollPct != null ? row.mod.rollPct / 40 : 1;
+  return base + highBonus + tierBonus + rollBonus;
+}
+
+/**
+ * 가치 판정(marketVerdict)과 분리해 초기 거래소 검색에 자동 체크할 모드 ID를 산출한다.
+ * - 고유: 고급 복사 검증된 80% 이상 / MAX 가변 롤만 최대 2개 (없으면 0개로 고유 바닥가 확인)
+ * - 마법: 명시 옵션 1~2개 전부 선택 (티어 무관)
+ * - 희귀: 무기 피해 옵션 우선·티어 무관·최대 3개 논리 스탯(하이브리드 동종 합산 쌍 포함) 선택, 0개 선택 방지
+ */
+function selectInitialCheckedModIds(
+  parsed: ParsedClipboardItem,
+  modRows: ModValuationRow[],
+  highlightByMod: Map<ParsedModLine, ItemDecisionReport["highlights"][number]>,
+): string[] {
+  if (
+    parsed.unidentified ||
+    parsed.rarity === "unknown" ||
+    parsed.rarity === "currency" ||
+    parsed.rarity === "gem" ||
+    parsed.rarity === "normal" ||
+    modRows.length === 0
+  ) {
+    return [];
+  }
+
+  if (parsed.rarity === "unique") {
+    return modRows
+      .filter((r) => Boolean(r.numericSpec?.hasExactRange) && (r.mod.rollPct ?? 0) >= 80)
+      .sort((a, b) => (b.mod.rollPct ?? 0) - (a.mod.rollPct ?? 0))
+      .slice(0, 2)
+      .map((r) => r.id);
+  }
+
+  if (parsed.rarity === "magic") {
+    return modRows.slice(0, 2).map((r) => r.id);
+  }
+
+  // 희귀(Rare): 우선순위 정렬 후 최대 3개 논리 그룹(최대 4줄) 선택, 이미 핵심/피해 옵션이 있으면 잡옵으로 채우지 않음
+  const isWeapon = WEAPON_CATEGORIES.has(parsed.category);
+  const selectedIds: string[] = [];
+  const selectedSet = new Set<string>();
+  let logicalGroups = 0;
+
+  const trySelect = (row: ModValuationRow, maxGroups: number, maxRows: number) => {
+    if (selectedSet.has(row.id) || selectedIds.length >= maxRows) return;
+    const isPairedSibling =
+      row.signalKey != null &&
+      ADDITIVE_PAIRED_SIGNAL_KEYS.has(row.signalKey) &&
+      modRows.some((other) => selectedSet.has(other.id) && other.signalKey === row.signalKey);
+    if (!isPairedSibling && logicalGroups >= maxGroups) return;
+    selectedSet.add(row.id);
+    selectedIds.push(row.id);
+    if (!isPairedSibling) {
+      logicalGroups += 1;
+    }
+    // 하이브리드 물리 피해 % + 단독 물리 피해 %처럼 동종 가산형 피해 옵션이 함께 있으면 쌍으로 묶어 합산 검색한다.
+    if (row.signalKey && ADDITIVE_PAIRED_SIGNAL_KEYS.has(row.signalKey)) {
+      for (const sibling of modRows) {
+        if (
+          sibling.id !== row.id &&
+          !selectedSet.has(sibling.id) &&
+          sibling.signalKey === row.signalKey &&
+          selectedIds.length < maxRows
+        ) {
+          selectedSet.add(sibling.id);
+          selectedIds.push(sibling.id);
+        }
+      }
+    }
+  };
+
+  // 1순위: 분열(Fractured) 옵션은 제작·시세 기준점이므로 항상 우선 포함
+  for (const row of modRows) {
+    if (row.mod.isFractured) {
+      trySelect(row, 3, 4);
+    }
+  }
+
+  const remaining = modRows.filter((r) => !selectedSet.has(r.id));
+  const rankRows = (list: ModValuationRow[]) =>
+    list
+      .map((row, idx) => ({
+        row,
+        idx,
+        score: scoreModForInitialFilter(row, parsed, Boolean(highlightByMod.get(row.mod)?.isHighValue)),
+      }))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx)
+      .map((x) => x.row);
+
+  // 2순위: 무기는 피해·공격/시전 옵션 우선(저티어 포함), 그 외 부위는 유효 시그널 옵션 우선
+  const primaryPool = rankRows(
+    remaining.filter((r) => {
+      if (!r.signalKey) return false;
+      if (isWeapon) {
+        return (
+          WEAPON_DAMAGE_SIGNAL_KEYS.has(r.signalKey) ||
+          (parsed.category === "sceptre" && r.signalKey === "spirit")
+        );
+      }
+      return true;
+    }),
+  );
+  for (const row of primaryPool) {
+    trySelect(row, 3, 4);
+  }
+
+  // 3순위: 무기에 피해 옵션이 전혀 없을 때만 기타 유효 시그널(저항·능력치·희귀도 등) 최대 2개 선택
+  if (selectedIds.length === 0 && isWeapon) {
+    const secondaryPool = rankRows(remaining.filter((r) => r.signalKey != null));
+    for (const row of secondaryPool) {
+      trySelect(row, 2, 2);
+    }
+  }
+
+  // 4순위(폴백): 시그널 매칭 옵션이 전혀 없는 희귀도 0개 선택을 막기 위해 검색 가능한 수치 옵션 최대 2개 선택
+  if (selectedIds.length === 0) {
+    const fallbackPool = rankRows(
+      remaining.filter((r) => r.numericSpec != null || r.mod.numbers.length > 0),
+    );
+    for (const row of fallbackPool) {
+      trySelect(row, 2, 2);
+    }
+  }
+
+  return selectedIds;
+}
+
 function buildModValuationRows(
   parsed: ParsedClipboardItem,
   highlights: ItemDecisionReport["highlights"],
 ): ModValuationRow[] {
   const highlightByMod = new Map(highlights.map((h) => [h.mod, h]));
   const rows: ModValuationRow[] = [];
-  let autoCheckedCount = 0;
 
   for (let i = 0; i < parsed.explicitMods.length; i++) {
     const mod = parsed.explicitMods[i];
@@ -498,31 +759,18 @@ function buildModValuationRows(
     const hasVariableRoll = Boolean(valInfo.numericSpec?.hasExactRange);
 
     let valueTier: ModValueTier;
-    let defaultChecked = false;
-
     if (parsed.rarity === "unique") {
       if (hasVariableRoll && (mod.rollPct ?? 0) >= 80) {
         valueTier = "core";
-        defaultChecked = true;
       } else if (hasVariableRoll) {
         valueTier = "useful";
-        defaultChecked = (mod.rollPct ?? 0) >= 60;
       } else {
         valueTier = "secondary";
-        defaultChecked = false;
       }
     } else if (hl?.isHighValue || (mod.tier != null && mod.tier <= 2) || mod.isFractured) {
       valueTier = "core";
-      if (autoCheckedCount < 3) {
-        defaultChecked = true;
-        autoCheckedCount += 1;
-      }
     } else if (hl) {
       valueTier = mod.tier != null && mod.tier >= 6 ? "low" : "useful";
-      if (valueTier === "useful" && autoCheckedCount < 2) {
-        defaultChecked = true;
-        autoCheckedCount += 1;
-      }
     } else if (mod.tier != null && mod.tier >= 6) {
       valueTier = "low";
     } else {
@@ -536,12 +784,18 @@ function buildModValuationRows(
       tagKo: hl?.tagKo ?? null,
       tagEn: hl?.tagEn ?? null,
       valueTier,
-      defaultChecked,
+      defaultChecked: false,
       numericSpec: valInfo.numericSpec,
       primaryValue: valInfo.primaryValue,
       isRangeMod: valInfo.isRangeMod,
       unitSuffix: valInfo.unitSuffix,
     });
+  }
+
+  // 가치 등급(valueTier)과 분리해 초기 거래소 검색 선택(defaultChecked)을 일괄 적용한다.
+  const checkedSet = new Set(selectInitialCheckedModIds(parsed, rows, highlightByMod));
+  for (const row of rows) {
+    row.defaultChecked = checkedSet.has(row.id);
   }
 
   return rows;
@@ -573,6 +827,11 @@ export function evaluateItemDecision(
     uncertaintyNotesKo.push(`미해석 구간 ${parsed.unrecognizedSections.length}개가 있어 해당 효과는 판정에서 제외했습니다.`);
     uncertaintyNotesEn.push(`${parsed.unrecognizedSections.length} unrecognized section(s) excluded from evaluation.`);
   }
+
+  const defaultCheckedModIds = [
+    ...implicitRows.filter((r) => r.defaultChecked).map((r) => r.id),
+    ...modRows.filter((r) => r.defaultChecked).map((r) => r.id),
+  ];
 
   // 1) 화폐 · 룬 · 영혼핵 · 젬
   if (
@@ -616,6 +875,13 @@ export function evaluateItemDecision(
         headlineEn: "Standard fungible item. Trade directly using the league reference rate and recent volume.",
         ilvlNoteKo: ilvlNote.ko,
         ilvlNoteEn: ilvlNote.en,
+      },
+      initialFilterPlan: {
+        lockBase: false,
+        lockIlvl: false,
+        filterRatio: 100,
+        checkedPropKeys: [],
+        checkedModIds: [],
       },
     };
   }
@@ -715,6 +981,13 @@ export function evaluateItemDecision(
         ilvlNoteKo: ilvlNote.ko,
         ilvlNoteEn: ilvlNote.en,
       },
+      initialFilterPlan: {
+        lockBase: true,
+        lockIlvl: false,
+        filterRatio: 100,
+        checkedPropKeys: [],
+        checkedModIds: defaultCheckedModIds,
+      },
     };
   }
 
@@ -744,6 +1017,13 @@ export function evaluateItemDecision(
         headlineEn: "Identify the item first and copy with Ctrl+Alt+C to evaluate tiers and rolls.",
         ilvlNoteKo: ilvlNote.ko,
         ilvlNoteEn: ilvlNote.en,
+      },
+      initialFilterPlan: {
+        lockBase: true,
+        lockIlvl: false,
+        filterRatio: 90,
+        checkedPropKeys: [],
+        checkedModIds: [],
       },
     };
   }
@@ -806,15 +1086,15 @@ export function evaluateItemDecision(
   } else {
     lockedFilters.push({
       id: "category_base",
-      labelKo: isCraftingBase ? "베이스 유형 고정" : "장비 분류 고정",
-      labelEn: isCraftingBase ? "Lock Base Type" : "Lock Item Category",
-      valueText: isCraftingBase ? parsed.baseType : parsed.itemClassRaw || parsed.baseType,
+      labelKo: "베이스 유형 고정",
+      labelEn: "Lock Base Type",
+      valueText: parsed.baseType || parsed.itemClassRaw,
       reasonKo: isCraftingBase
         ? "제작용 베이스는 동일한 베이스·레벨 구간 매물과만 비교해야 정확합니다."
-        : "다른 장비 부위와 섞이지 않도록 장비 분류를 유지합니다.",
+        : "초기 검색은 동일한 베이스로 비교하고, 매물이 적을 때만 베이스 고정을 해제해 같은 부위 전체로 넓히세요.",
       reasonEn: isCraftingBase
         ? "Crafting bases must be compared within the same base and iLvl bracket."
-        : "Keep item category locked to compare like-for-like gear.",
+        : "Start with exact base locked; uncheck base lock only when listings are sparse.",
       priority: "critical",
     });
   }
@@ -1031,5 +1311,16 @@ export function evaluateItemDecision(
     implicitRows,
     modRows,
     marketVerdict,
+    initialFilterPlan: {
+      lockBase: true,
+      // 명확한 제작 베이스(고레벨 일반/마법, 분열 베이스)에만 iLvl을 초기 잠금하고 완성품 희귀는 OFF 유지
+      lockIlvl:
+        parsed.itemLevel != null &&
+        !parsed.corrupted &&
+        (isNormalCraftBase || isMagicCraftBase || isFracturedCraftBase),
+      filterRatio: 90,
+      checkedPropKeys: [],
+      checkedModIds: defaultCheckedModIds,
+    },
   };
 }

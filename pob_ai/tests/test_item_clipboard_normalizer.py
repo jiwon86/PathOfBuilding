@@ -961,6 +961,26 @@ def test_runemastered_unique_cannot_use_and_unscalable_suffix(
     assert en_norm["status"] == "ok"
     assert "Rarity: Rare\nFoe Core\nCumbrous Crossbow\n--------\nItem Level: 64" in en_norm["normalizedRaw"]
 
+    # 영문 마법 접두·접미어가 붙은 제목도 거래소 정규화 시 순수 영문 베이스(Montante)로 추출되어야 한다
+    en_magic = "\n".join(
+        [
+            "Item Class: Two Hand Swords",
+            "Rarity: Magic",
+            "Serrated Montante of the Brute",
+            "--------",
+            "Physical Damage: 107-160 (augmented)",
+            "Item Level: 57",
+            "--------",
+            "20% increased Area of Effect for Attacks (implicit)",
+            "--------",
+            "60% increased Physical Damage",
+        ]
+    )
+    en_magic_trade = normalizer.normalize_trade("poe2", en_magic)
+    assert en_magic_trade is not None
+    assert en_magic_trade["rarity"] == "magic"
+    assert en_magic_trade["baseTypeEn"] == "Montante"
+
 
 def test_official_stat_id_slot_without_index(tmp_path: Path) -> None:
     class BundleWithIds(I18nBundle):

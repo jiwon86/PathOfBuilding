@@ -863,3 +863,125 @@ test("룬숙련 고유(흐림노르의 찬가)의 변경 불가 접미사·룬 �
   assert.equal(cannotUseMagicSeparated.name, "톱니의 몬탄테");
   assert.equal(cannotUseMagicSeparated.baseType, "톱니의 몬탄테");
 });
+
+test("초기 거래소 검색 룰: 베이스 고정 기본 ON, 저티어 무기도 피해 옵션 자동 체크(주력 DPS 비활성), 고유 80% 이상 롤만 체크", () => {
+  // 1) 실물 스크린샷 사례: 적의 중심부 / 거추장스러운 석궁 (T6~T10 저티어 희귀 석궁)
+  const crossbow = parseItemClipboard(
+    [
+      "아이템 종류: 쇠뇌",
+      "아이템 희귀도: 희귀",
+      "아이템 착용 불가. 아이템 효과 미적용",
+      "--------",
+      "적의 중심부",
+      "거추장스러운 석궁",
+      "--------",
+      "물리 피해: 44-171 (augmented)",
+      "냉기 피해: 3-5 (cold)",
+      "치명타 명중 확률: 5.00%",
+      "초당 공격 횟수: 1.50",
+      "재장전 시간: 0.90",
+      "--------",
+      "요구 사항: 레벨 54, 127 힘 (unmet), 127 민첩 (unmet)",
+      "--------",
+      "아이템 레벨: 64",
+      "--------",
+      "{ 고정 속성 부여 }",
+      "쇠뇌 토템 수 제한 +1",
+      "--------",
+      '{ 접두어 속성 부여 "약한" (등급: 8) — 피해, 물리, 공격 }',
+      "물리 피해 19(15-19)% 증가",
+      "정확도 +17(16-20)",
+      '{ 접두어 속성 부여 "차가운" (등급: 10) — 피해, 원소, 냉기, 공격 }',
+      "냉기 피해 3(2-3)~5(4-6) 추가",
+      '{ 접두어 속성 부여 "사나운" (등급: 6) — 피해, 물리, 공격 }',
+      "물리 피해 71(65-84)% 증가",
+      '{ 접미어 속성 부여 "- 약탈" (등급: 5) — 생명력 }',
+      "처치한 적 하나당 생명력 24(19-28) 획득",
+      '{ 접미어 속성 부여 "- 흡수" (등급: 4) — 마나 }',
+      "처치한 적 하나당 마나 19(15-20) 획득",
+    ].join("\n"),
+  );
+  const xbowDecision = evaluateItemDecision(crossbow);
+  assert.equal(xbowDecision.initialFilterPlan.lockBase, true);
+  assert.equal(xbowDecision.initialFilterPlan.lockIlvl, false);
+  assert.deepEqual(xbowDecision.initialFilterPlan.checkedPropKeys, []);
+  assert.equal(xbowDecision.marketVerdict.grade, "budget");
+  const checkedTexts = xbowDecision.modRows
+    .filter((r) => r.defaultChecked)
+    .map((r) => r.mod.text);
+  assert.deepEqual(checkedTexts, [
+    "물리 피해 19% 증가",
+    "냉기 피해 3~5 추가",
+    "물리 피해 71% 증가",
+  ]);
+  assert.equal(xbowDecision.implicitRows[0].defaultChecked, false);
+
+  // 2) 저티어 마법 무기(톱니의 몬탄테 T7): 베이스 고정 + 명시 옵션 체크
+  const magicSword = parseItemClipboard(
+    [
+      "아이템 종류: 양손 검",
+      "아이템 희귀도: 마법",
+      "아이템 착용 불가. 아이템 효과 미적용",
+      "--------",
+      "톱니의 몬탄테",
+      "--------",
+      "물리 피해: 107-160 (augmented)",
+      "--------",
+      "아이템 레벨: 57",
+      "--------",
+      '{ 접두어 속성 부여 "톱니의" (등급: 7) — 피해, 물리, 공격 }',
+      "물리 피해 60(50-64)% 증가",
+    ].join("\n"),
+  );
+  const magicDecision = evaluateItemDecision(magicSword);
+  assert.equal(magicDecision.initialFilterPlan.lockBase, true);
+  assert.equal(magicDecision.initialFilterPlan.lockIlvl, false);
+  assert.equal(magicDecision.modRows[0].defaultChecked, true);
+
+  // 3) 고유 장비(흐림노르의 찬가): 80% 이상 가변 롤(85%)만 체크, 60% 중위 롤·불변 옵션 제외
+  const hrimnor = parseItemClipboard(
+    [
+      "아이템 종류: 양손 철퇴",
+      "아이템 희귀도: 고유",
+      "흐림노르의 찬가",
+      "룬숙련 참나무 대망치",
+      "--------",
+      "아이템 레벨: 73",
+      "--------",
+      "{ 고유 속성 부여 — 기절 }",
+      "유발하는 기절 축적 37(20-40)% 증가",
+      "{ 고유 속성 부여 — 피해, 물리, 공격 }",
+      "물리 피해 104(80-120)% 증가",
+      "{ 고유 속성 부여 — 능력치 }",
+      "힘 +10(10-15)",
+      "{ 고유 속성 부여 }",
+      "직접 사용하는 강타 스킬이 추가 여진 유발 — 변경이 불가능한 값",
+    ].join("\n"),
+  );
+  const hrimnorDecision = evaluateItemDecision(hrimnor);
+  assert.equal(hrimnorDecision.initialFilterPlan.lockBase, true);
+  assert.equal(hrimnorDecision.initialFilterPlan.filterRatio, 100);
+  assert.deepEqual(
+    hrimnorDecision.modRows.filter((r) => r.defaultChecked).map((r) => r.mod.text),
+    ["유발하는 기절 축적 37% 증가"],
+  );
+
+  // 4) 시그널 매칭이 전혀 없는 잡옵 희귀도 0개 선택 금지(폴백 2개)
+  const fallbackRare = parseItemClipboard(
+    [
+      "아이템 종류: 반지",
+      "아이템 희귀도: 희귀",
+      "소박한 고리",
+      "철제 반지",
+      "--------",
+      "아이템 레벨: 30",
+      "--------",
+      "정확도 +24",
+      "처치한 적 하나당 생명력 12 획득",
+      "처치한 적 하나당 마나 8 획득",
+    ].join("\n"),
+  );
+  const fbDecision = evaluateItemDecision(fallbackRare);
+  assert.equal(fbDecision.initialFilterPlan.lockBase, true);
+  assert.equal(fbDecision.initialFilterPlan.checkedModIds.length, 2);
+});

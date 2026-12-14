@@ -4,7 +4,7 @@
 // - 체크된 옵션·슬라이더 최소값·타락·iLvl·베이스/카테고리로 공식 거래소 검색(POST) + 상위 10건 실매물 조회(GET)
 // - 서버(pobagent.com)는 GGG 거래소 API를 호출하지 않고 한글 사전 정규화(/api/overlay/trade-normalize)만 보조
 
-use crate::api_client::{OverlayApiClient, TradeNormalizeResponse};
+use crate::api_client::{OverlayApiClient, TradeNormalizeLine, TradeNormalizeResponse};
 use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -79,14 +79,15 @@ pub struct TradeSearchOutcome {
 
 #[derive(Debug, Clone)]
 struct StatEntry {
-    id: String,
+    key: String,
     is_local: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct TradeStatIndex {
     /// `(scope, normalized_template_key) -> candidates`
-    by_scope_key: HashMap<(String, String), Vec<StatEntry>>,
+    by_scope_key: HashMap<(String, String), Vec<String>>,
+    by_id: HashMap<String, StatEntry>,
 }
 
 impl TradeStatIndex {
@@ -95,7 +96,7 @@ impl TradeStatIndex {
             .get("result")
             .and_then(|v| v.as_array())
             .ok_or("GGG 거래소 스탯 카탈로그 형식이 올바르지 않습니다.")?;
-        let mut by_scope_key: HashMap<(String, String), Vec<StatEntry>> = HashMap::new();
+        let mut index = Self::default();
         for grp in groups {
             let Some(scope) = grp.get("id").and_then(|v| v.as_str()) else {
                 continue;
@@ -115,19 +116,20 @@ impl TradeStatIndex {
                 if key.is_empty() {
                     continue;
                 }
-                by_scope_key
-                    .entry((scope_norm.clone(), key))
+                index
+                    .by_scope_key
+                    .entry((scope_norm.clone(), key.clone()))
                     .or_default()
-                    .push(StatEntry {
-                        id: id.to_string(),
-                        is_local,
-                    });
+                    .push(id.to_owned());
+                index
+                    .by_id
+                    .insert(id.to_owned(), StatEntry { key, is_local });
             }
         }
-        if by_scope_key.is_empty() {
+        if index.by_scope_key.is_empty() {
             return Err("GGG 거래소 스탯 카탈로그가 비어 있습니다.".into());
         }
-        Ok(Self { by_scope_key })
+        Ok(index)
     }
 
     pub fn resolve(
@@ -141,19 +143,22 @@ impl TradeStatIndex {
         if base_key.is_empty() {
             return None;
         }
-        let want_local = explicit_local || prefer_local;
+        let explicit_global = template_en
+            .trim_end()
+            .to_ascii_lowercase()
+            .ends_with("(global)");
+        let want_local = explicit_local || (prefer_local && !explicit_global);
 
-        // 검색할 스코프 우선순위:
-        // 분열(fractured)은 완성품 희귀 검색 시 일반 매물까지 포함하도록 explicit를 우선한다.
+        // 분열 등 원래 스코프의 카탈로그 항목을 먼저 사용한다.
         let scope_lower = scope.trim().to_ascii_lowercase();
-        let scopes: Vec<&str> = match scope_lower.as_str() {
-            "implicit" => vec!["implicit", "explicit"],
-            "enchant" => vec!["enchant", "implicit", "explicit"],
-            "rune" => vec!["rune", "explicit"],
-            "desecrated" => vec!["desecrated", "explicit"],
-            "crafted" => vec!["crafted", "explicit"],
-            "fractured" => vec!["explicit", "fractured"],
-            _ => vec!["explicit", "desecrated", "fractured", "implicit"],
+        let scopes: &[&str] = match scope_lower.as_str() {
+            "implicit" => &["implicit", "explicit"],
+            "enchant" => &["enchant", "implicit", "explicit"],
+            "rune" => &["rune", "explicit"],
+            "desecrated" => &["desecrated", "explicit"],
+            "crafted" => &["crafted", "explicit"],
+            "fractured" => &["fractured", "explicit"],
+            _ => &["explicit"],
         };
 
         // 키 후보: 기본 정규화 키 + 비무기 부위의 "adds # to # ... damage" ↔ "... to attacks" 보완
@@ -161,25 +166,25 @@ impl TradeStatIndex {
         if !is_weapon && base_key.starts_with("adds # to # ") && base_key.ends_with(" damage") {
             keys.push(format!("{base_key} to attacks"));
         }
-        if base_key.ends_with(" to attacks") {
-            let trimmed = base_key.trim_end_matches(" to attacks").to_string();
-            if !trimmed.is_empty() {
-                keys.push(trimmed);
-            }
-        }
-        // `+#` vs `#` 변형(혹시 기호 차이만 남은 경우)
-        if let Some(stripped) = base_key.strip_prefix("+#") {
-            keys.push(format!("#{stripped}"));
+        if !is_weapon
+            && base_key.starts_with("adds # to # ")
+            && base_key.ends_with(" damage to attacks")
+        {
+            keys.push(base_key.trim_end_matches(" to attacks").to_owned());
         }
 
         for sc in scopes {
             for k in &keys {
                 if let Some(candidates) = self.by_scope_key.get(&(sc.to_string(), k.clone())) {
-                    if let Some(found) = candidates.iter().find(|c| c.is_local == want_local) {
-                        return Some(found.id.clone());
+                    let mut preferred = candidates
+                        .iter()
+                        .filter(|id| self.by_id[*id].is_local == want_local);
+                    if let Some(found) = preferred.next() {
+                        return preferred.all(|id| id == found).then(|| found.clone());
                     }
-                    if let Some(first) = candidates.first() {
-                        return Some(first.id.clone());
+                    // 일부 무기 스탯은 카탈로그에 (Local) 표기가 없다.
+                    if !explicit_local && !explicit_global && candidates.len() == 1 {
+                        return Some(candidates[0].clone());
                     }
                 }
             }
@@ -209,28 +214,21 @@ pub fn normalize_stat_template(raw: &str) -> (String, bool) {
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
-        // `+#` 또는 `+12` 형태에서 `+` 제거
-        if ch == '+'
+        // 숫자 앞 부호만 제거한다. 10-20 및 #-#의 구분자는 아래에서 변환한다.
+        if (ch == '+' || (ch == '-' && !out.ends_with('#')))
             && i + 1 < chars.len()
             && (chars[i + 1] == '#' || chars[i + 1].is_ascii_digit())
         {
             i += 1;
             continue;
         }
-        if ch.is_ascii_digit()
-            || (ch == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
-        {
-            // 숫자(소수·콤마 포함) 덩어리를 `#` 하나로 축약
+        if ch.is_ascii_digit() {
+            i += 1;
             while i < chars.len()
                 && (chars[i].is_ascii_digit()
-                    || chars[i] == '.'
-                    || chars[i] == ','
-                    || (chars[i] == '-' && out.ends_with(' ')))
+                    || (matches!(chars[i], '.' | ',')
+                        && chars.get(i + 1).is_some_and(char::is_ascii_digit)))
             {
-                // 하이픈이 범위 구분자(예: 10-20)이면 멈춘다.
-                if chars[i] == '-' && i > 0 && chars[i - 1].is_ascii_digit() {
-                    break;
-                }
                 i += 1;
             }
             out.push('#');
@@ -250,6 +248,9 @@ pub fn normalize_stat_template(raw: &str) -> (String, bool) {
         .replace("#-#", "# to #")
         .replace("#–#", "# to #")
         .replace("#~#", "# to #")
+        .replace("# - #", "# to #")
+        .replace("# – #", "# to #")
+        .replace("# ~ #", "# to #")
         .trim()
         .to_string();
     (collapsed, is_local)
@@ -532,7 +533,285 @@ fn has_hangul(s: &str) -> bool {
 }
 
 fn clean_mod_match_key(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    // 고급 복사의 실제 수치와 일반 괄호는 보존하고, 바로 뒤의 롤 구간만 제거한다.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((before, after)) = rest.split_once('(') {
+        out.push_str(before);
+        if before.ends_with(|c: char| c.is_ascii_digit()) {
+            if let Some((range, tail)) = after.split_once(')') {
+                let unsigned = range.strip_prefix('-').unwrap_or(range);
+                if let Some((low, high)) = unsigned.split_once(['-', '–']) {
+                    if [low, high]
+                        .iter()
+                        .all(|v| v.replace(',', "").parse::<f64>().is_ok())
+                    {
+                        rest = tail;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push('(');
+        rest = after;
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn matching_line<'a>(
+    sel: &TradeModFilterInput,
+    lines: &'a [TradeNormalizeLine],
+) -> Option<&'a TradeNormalizeLine> {
+    let raw = sel.raw_line.split_whitespace().collect::<Vec<_>>();
+    let text = clean_mod_match_key(&sel.text);
+    let cleaned_raw = clean_mod_match_key(&sel.raw_line);
+    let mut best: Option<&TradeNormalizeLine> = None;
+    let mut best_score = 0;
+    for line in lines {
+        if line
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope != sel.scope)
+        {
+            continue;
+        }
+        let score = if !raw.is_empty() && line.original.split_whitespace().eq(raw.iter().copied()) {
+            2
+        } else {
+            let original = clean_mod_match_key(&line.original);
+            if original.is_empty() || (original != cleaned_raw && original != text) {
+                continue;
+            }
+            1
+        };
+        if score > best_score {
+            best = Some(line);
+            best_score = score;
+        } else if score == best_score
+            && best.is_some_and(|other| {
+                other.stat_id != line.stat_id
+                    || other.template_en != line.template_en
+                    || other.english != line.english
+            })
+        {
+            best = None;
+        }
+    }
+    best
+}
+
+fn additive_stat(key: &str) -> bool {
+    if let Some(damage) = key.strip_prefix("adds # to # ") {
+        let damage = damage.strip_suffix(" to attacks").unwrap_or(damage);
+        return matches!(
+            damage,
+            "physical damage" | "fire damage" | "cold damage" | "lightning damage" | "chaos damage"
+        );
+    }
+    matches!(
+        key,
+        "#% increased physical damage"
+            | "#% increased elemental damage"
+            | "#% increased spell damage"
+            | "#% increased fire damage"
+            | "#% increased cold damage"
+            | "#% increased lightning damage"
+            | "# to maximum life"
+            | "# to maximum mana"
+            | "# to armour"
+            | "# to evasion rating"
+            | "# to maximum energy shield"
+            | "# to energy shield"
+            | "#% to fire resistance"
+            | "#% to cold resistance"
+            | "#% to lightning resistance"
+            | "#% to chaos resistance"
+            | "#% to all elemental resistances"
+            | "# to strength"
+            | "# to dexterity"
+            | "# to intelligence"
+            | "# to all attributes"
+    )
+}
+
+struct MappedStat {
+    id: String,
+    additive: bool,
+    minima: HashMap<String, f64>,
+}
+
+impl MappedStat {
+    fn into_filter(self) -> Value {
+        let mut filter = json!({ "id": self.id });
+        if let Some(max) = self.minima.values().copied().reduce(f64::max) {
+            let min =
+                if self.additive && self.minima.len() > 1 && self.minima.values().all(|v| *v > 0.0)
+                {
+                    // UI에서 이미 비율을 적용한 하한이다. 소수 합산 오차만 제거한다.
+                    (self.minima.values().sum::<f64>() * 1_000_000.0).round() / 1_000_000.0
+                } else {
+                    max
+                };
+            filter["value"] = json!({ "min": min });
+        }
+        filter
+    }
+}
+
+fn build_stat_filters(
+    req: &TradeSearchRequest,
+    normalized: Option<&TradeNormalizeResponse>,
+    index: &TradeStatIndex,
+) -> (Vec<Value>, Vec<String>) {
+    let mut mapped: Vec<MappedStat> = Vec::new();
+    let mut unmapped = Vec::new();
+    for sel in &req.selected_mods {
+        let line = normalized.and_then(|n| matching_line(sel, &n.lines));
+        let template = line
+            .and_then(|l| {
+                l.template_en
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .or(l.english.as_deref())
+            })
+            .or_else(|| (!has_hangul(&sel.text)).then_some(sel.text.as_str()));
+        let official_id = line.and_then(|l| l.stat_id.as_ref()).filter(|id| {
+            id.split_once('.')
+                .is_some_and(|(scope, _)| scope == sel.scope)
+                && index.by_id.contains_key(*id)
+        });
+        let id = official_id.cloned().or_else(|| {
+            let tmpl = template?;
+            index.resolve(
+                tmpl,
+                &sel.scope,
+                should_prefer_local_stat(&req.category, tmpl),
+                is_weapon_category(&req.category),
+            )
+        });
+        let Some(id) = id else {
+            unmapped.push(sel.text.clone());
+            continue;
+        };
+        let entry = &index.by_id[&id];
+        // 스코프 보완으로 같은 ID에 도달한 경우나 범위/단일 값이 섞인 경우는 합치지 않는다.
+        let can_add = id
+            .split_once('.')
+            .is_some_and(|(scope, _)| scope == sel.scope)
+            && additive_stat(&entry.key)
+            && normalize_stat_template(&sel.text).0.matches('#').count()
+                == entry.key.matches('#').count()
+            && template.is_none_or(|t| {
+                let (key, local) = normalize_stat_template(t);
+                key == entry.key
+                    && (!local || entry.is_local)
+                    && !(entry.is_local && t.trim_end().to_ascii_lowercase().ends_with("(global)"))
+            });
+        let stat = match mapped.iter_mut().find(|stat| stat.id == id) {
+            Some(stat) => stat,
+            None => {
+                mapped.push(MappedStat {
+                    id,
+                    additive: can_add,
+                    minima: HashMap::new(),
+                });
+                mapped.last_mut().unwrap()
+            }
+        };
+        stat.additive &= can_add;
+        if let Some(min) = sel.min_value.filter(|v| v.is_finite()) {
+            let source = if sel.raw_line.trim().is_empty() {
+                &sel.text
+            } else {
+                &sel.raw_line
+            };
+            stat.minima
+                .entry(source.split_whitespace().collect::<Vec<_>>().join(" "))
+                .and_modify(|prev| *prev = prev.max(min))
+                .or_insert(min);
+        }
+    }
+    (
+        mapped.into_iter().map(MappedStat::into_filter).collect(),
+        unmapped,
+    )
+}
+
+fn needs_normalization(req: &TradeSearchRequest) -> bool {
+    req.rarity == "magic"
+        || has_hangul(&req.raw)
+        || req
+            .selected_mods
+            .iter()
+            .any(|m| has_hangul(&m.text) || has_hangul(&m.raw_line))
+}
+
+fn apply_item_filters(
+    req: &TradeSearchRequest,
+    normalized: Option<&TradeNormalizeResponse>,
+    query: &mut Map<String, Value>,
+    type_filters: &mut Map<String, Value>,
+) -> Result<(), &'static str> {
+    fn english(value: Option<&str>) -> Option<&str> {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !has_hangul(s))
+    }
+
+    let name = english(normalized.and_then(|n| n.name_en.as_deref()))
+        .or_else(|| english(req.name_hint.as_deref()));
+    let base = english(normalized.and_then(|n| n.base_type_en.as_deref())).or_else(|| {
+        // 마법 아이템의 제목은 접사를 포함한다. 희귀/고유는 제목만 복사된 경우를 제외한다.
+        let hint = english(req.base_hint.as_deref())?;
+        match req.rarity.as_str() {
+            "magic" => None,
+            "rare" | "unique" if Some(hint) == name => None,
+            _ => Some(hint),
+        }
+    });
+    if req.rarity == "currency" {
+        let kind = base
+            .or(name)
+            .ok_or("화폐 영문명을 매칭하지 못해 검색을 건너뛰었습니다.")?;
+        query.insert("type".into(), json!(kind));
+        return Ok(());
+    }
+    if req.lock_base && base.is_none() {
+        return Err(if req.rarity == "rare" {
+            "베이스 영문명을 매칭하지 못해 베이스 고정 검색을 건너뛰었습니다. '베이스 고정'을 해제해 같은 부위 전체로 검색해 보세요."
+        } else {
+            "베이스 영문명을 매칭하지 못해 베이스 고정 검색을 건너뛰었습니다. 아이템을 다시 복사해 주세요."
+        });
+    }
+    if req.rarity == "unique" {
+        let name = name.ok_or("고유 아이템 영문명을 매칭하지 못해 자동 검색을 건너뛰었습니다.")?;
+        query.insert("name".into(), json!(name));
+        if let Some(base) = base {
+            query.insert("type".into(), json!(base));
+        }
+        return Ok(());
+    }
+    // 영문 희귀 장비는 서버 사전을 거치지 않으므로 양손/한손 구분은 원문에서 가져온다.
+    let class = normalized
+        .and_then(|n| n.item_class_en.as_deref())
+        .or_else(|| req.raw.lines().next()?.strip_prefix("Item Class:"));
+    let category = map_trade_category(&req.game, &req.category, class);
+    if let Some(category) =
+        category.filter(|_| !req.lock_base && (req.rarity == "rare" || base.is_none()))
+    {
+        type_filters.insert("category".into(), json!({ "option": category }));
+    } else if let Some(base) = base {
+        query.insert("type".into(), json!(base));
+    } else {
+        return Err("장비 분류와 베이스 영문명을 매칭하지 못해 검색을 건너뛰었습니다.");
+    }
+    let rarity = match req.rarity.as_str() {
+        "rare" | "magic" | "normal" => req.rarity.as_str(),
+        _ => "nonunique",
+    };
+    type_filters.insert("rarity".into(), json!({ "option": rarity }));
+    Ok(())
 }
 
 pub struct TradeClient {
@@ -704,114 +983,14 @@ impl TradeClient {
             }
         }
 
-        let stat_index = match self.get_stat_index(&req.game).await {
-            Ok(idx) => idx,
-            Err(err) => {
-                return TradeSearchOutcome {
-                    ok: false,
-                    query_id: None,
-                    trade_url: None,
-                    total: 0,
-                    listings: Vec::new(),
-                    mapped_count: 0,
-                    unmapped_mods: Vec::new(),
-                    rate_limit_wait_secs: None,
-                    error: Some(err),
-                };
-            }
-        };
-
-        // 한글 원문이거나 영문 베이스/옵션 정규화가 필요하면 서버 사전 정규화(1ms, 비저장) 호출
-        let needs_norm = has_hangul(&req.raw)
-            || req
-                .selected_mods
-                .iter()
-                .any(|m| has_hangul(&m.text) || has_hangul(&m.raw_line));
-        let normalized = if needs_norm {
-            self.get_normalized(api, &req.game, &req.raw).await
+        let normalized = if needs_normalization(req) {
+            self.get_normalized(api, &req.game, &req.raw)
+                .await
+                .filter(|n| n.game == req.game)
         } else {
             None
         };
 
-        let name_en = normalized
-            .as_ref()
-            .and_then(|n| n.name_en.clone())
-            .or_else(|| {
-                req.name_hint
-                    .clone()
-                    .filter(|s| !s.trim().is_empty() && !has_hangul(s))
-            });
-        let base_en = normalized
-            .as_ref()
-            .and_then(|n| n.base_type_en.clone())
-            .or_else(|| {
-                req.base_hint
-                    .clone()
-                    .filter(|s| !s.trim().is_empty() && !has_hangul(s))
-            });
-
-        // 선택된 옵션을 GGG 공식 stat ID로 변환
-        let is_weapon = is_weapon_category(&req.category);
-        let mut stat_filters: Vec<Value> = Vec::new();
-        let mut unmapped_mods: Vec<String> = Vec::new();
-        let mut used_ids: Vec<String> = Vec::new();
-
-        for sel in &req.selected_mods {
-            let mut matched_template: Option<(String, String)> = None;
-            if let Some(ref norm) = normalized {
-                let raw_key = clean_mod_match_key(&sel.raw_line);
-                let text_key = clean_mod_match_key(&sel.text);
-                if let Some(found) = norm.lines.iter().find(|line| {
-                    let orig = clean_mod_match_key(&line.original);
-                    orig == raw_key
-                        || orig == text_key
-                        || orig.contains(&text_key)
-                        || text_key.contains(&orig)
-                }) {
-                    let tmpl = found
-                        .template_en
-                        .as_deref()
-                        .or(found.english.as_deref())
-                        .unwrap_or("")
-                        .trim();
-                    if !tmpl.is_empty() {
-                        matched_template = Some((
-                            tmpl.to_string(),
-                            found
-                                .scope
-                                .clone()
-                                .unwrap_or_else(|| sel.scope.clone()),
-                        ));
-                    }
-                }
-            }
-            if matched_template.is_none() && !has_hangul(&sel.text) {
-                matched_template = Some((sel.text.clone(), sel.scope.clone()));
-            }
-
-            let resolved_id = matched_template.and_then(|(tmpl, scope)| {
-                let prefer_local = should_prefer_local_stat(&req.category, &tmpl);
-                stat_index.resolve(&tmpl, &scope, prefer_local, is_weapon)
-            });
-
-            if let Some(stat_id) = resolved_id {
-                if !used_ids.contains(&stat_id) {
-                    used_ids.push(stat_id.clone());
-                    let mut filter_obj = Map::new();
-                    filter_obj.insert("id".into(), Value::String(stat_id));
-                    if let Some(min_v) = sel.min_value {
-                        if min_v.is_finite() {
-                            filter_obj.insert("value".into(), json!({ "min": min_v }));
-                        }
-                    }
-                    stat_filters.push(Value::Object(filter_obj));
-                }
-            } else {
-                unmapped_mods.push(sel.text.clone());
-            }
-        }
-
-        // GGG 공식 Trade Query JSON 조립
         let status_opt = match req.online_mode.as_str() {
             "securable" if req.game == "poe2" => "securable",
             "any" => "any",
@@ -823,63 +1002,30 @@ impl TradeClient {
         let mut type_filters = Map::new();
         let mut misc_filters = Map::new();
 
-        let item_class_en = normalized
-            .as_ref()
-            .and_then(|n| n.item_class_en.as_deref());
-
-        match req.rarity.as_str() {
-            "unique" => {
-                if let Some(ref n) = name_en {
-                    query.insert("name".into(), Value::String(n.clone()));
-                }
-                if let Some(ref b) = base_en {
-                    query.insert("type".into(), Value::String(b.clone()));
-                }
-                if name_en.is_none() && base_en.is_none() {
-                    return TradeSearchOutcome {
-                        ok: false,
-                        query_id: None,
-                        trade_url: None,
-                        total: 0,
-                        listings: Vec::new(),
-                        mapped_count: 0,
-                        unmapped_mods,
-                        rate_limit_wait_secs: None,
-                        error: Some(
-                            "고유 아이템 영문명을 매칭하지 못해 자동 검색을 건너뛰었습니다.".into(),
-                        ),
-                    };
-                }
-            }
-            "currency" => {
-                if let Some(ref b) = base_en.clone().or(name_en.clone()) {
-                    query.insert("type".into(), Value::String(b.clone()));
-                }
-            }
-            "normal" | "magic" => {
-                if let Some(ref b) = base_en {
-                    query.insert("type".into(), Value::String(b.clone()));
-                } else if let Some(cat) = map_trade_category(&req.game, &req.category, item_class_en)
-                {
-                    type_filters.insert("category".into(), json!({ "option": cat }));
-                }
-                type_filters.insert("rarity".into(), json!({ "option": req.rarity }));
-            }
-            _ => {
-                // 희귀 아이템: 기본은 같은 장비 분류 전체(`nonunique`), 사용자가 베이스 고정을 켜면 정확한 베이스 고정
-                if req.lock_base {
-                    if let Some(ref b) = base_en {
-                        query.insert("type".into(), Value::String(b.clone()));
-                    }
-                } else if let Some(cat) = map_trade_category(&req.game, &req.category, item_class_en)
-                {
-                    type_filters.insert("category".into(), json!({ "option": cat }));
-                } else if let Some(ref b) = base_en {
-                    query.insert("type".into(), Value::String(b.clone()));
-                }
-                type_filters.insert("rarity".into(), json!({ "option": "nonunique" }));
-            }
+        // 분류나 베이스가 없는 요청은 공식 거래소에 접근하기 전에 차단한다.
+        let failed = |error: String| TradeSearchOutcome {
+            ok: false,
+            query_id: None,
+            trade_url: None,
+            total: 0,
+            listings: Vec::new(),
+            mapped_count: 0,
+            unmapped_mods: Vec::new(),
+            rate_limit_wait_secs: None,
+            error: Some(error),
+        };
+        if let Err(error) =
+            apply_item_filters(req, normalized.as_ref(), &mut query, &mut type_filters)
+        {
+            return failed(error.into());
         }
+        let stat_index = match self.get_stat_index(&req.game).await {
+            Ok(index) => index,
+            Err(error) => return failed(error),
+        };
+        let (stat_filters, unmapped_mods) =
+            build_stat_filters(req, normalized.as_ref(), &stat_index);
+        let mapped_count = stat_filters.len();
 
         // PoE 2는 ilvl이 type_filters, PoE 1은 misc_filters에 위치한다.
         if let Some(min_ilvl) = req.min_ilvl {
@@ -965,7 +1111,7 @@ impl TradeClient {
                     trade_url: None,
                     total: 0,
                     listings: Vec::new(),
-                    mapped_count: used_ids.len(),
+                    mapped_count,
                     unmapped_mods,
                     rate_limit_wait_secs: None,
                     error: Some(format!("공식 거래소 검색 연결 실패: {err}")),
@@ -992,7 +1138,7 @@ impl TradeClient {
                 trade_url: None,
                 total: 0,
                 listings: Vec::new(),
-                mapped_count: used_ids.len(),
+                mapped_count,
                 unmapped_mods,
                 rate_limit_wait_secs: Some(wait_secs),
                 error: Some(format!(
@@ -1014,7 +1160,7 @@ impl TradeClient {
                 trade_url: None,
                 total: 0,
                 listings: Vec::new(),
-                mapped_count: used_ids.len(),
+                mapped_count,
                 unmapped_mods,
                 rate_limit_wait_secs: None,
                 error: Some(format!("거래소 검색 오류 (HTTP {status}): {msg}")),
@@ -1055,7 +1201,7 @@ impl TradeClient {
                 trade_url,
                 total,
                 listings: Vec::new(),
-                mapped_count: used_ids.len(),
+                mapped_count,
                 unmapped_mods,
                 rate_limit_wait_secs: None,
                 error: None,
@@ -1086,7 +1232,7 @@ impl TradeClient {
                     trade_url,
                     total,
                     listings: Vec::new(),
-                    mapped_count: used_ids.len(),
+                    mapped_count,
                     unmapped_mods,
                     rate_limit_wait_secs: None,
                     error: Some(format!("매물 상세 조회 실패(링크로 확인 가능): {err}")),
@@ -1177,7 +1323,7 @@ impl TradeClient {
             trade_url,
             total,
             listings,
-            mapped_count: used_ids.len(),
+            mapped_count,
             unmapped_mods,
             rate_limit_wait_secs: None,
             error: None,
@@ -1189,8 +1335,237 @@ impl TradeClient {
 mod tests {
     use super::*;
 
+    fn rare_request() -> TradeSearchRequest {
+        serde_json::from_value(json!({
+            "game": "poe2", "lang": "ko", "league": "Standard", "raw": "적의 중심부",
+            "rarity": "rare", "category": "crossbow", "nameHint": "적의 중심부",
+            "baseHint": "거추장스러운 석궁", "lockBase": true, "corrupted": "any",
+            "onlineMode": "online", "selectedMods": []
+        }))
+        .unwrap()
+    }
+
+    fn selected(text: &str, min: f64) -> TradeModFilterInput {
+        TradeModFilterInput {
+            raw_line: text.into(),
+            text: clean_mod_match_key(text),
+            scope: "explicit".into(),
+            min_value: Some(min),
+        }
+    }
+
+    #[test]
+    fn rare_crossbow_matches_exact_base_and_combines_distinct_physical_rolls() {
+        let mut req = rare_request();
+        let first = selected("물리 피해 19(15-24)% 증가", 18.0);
+        let cold = selected("냉기 피해 3(2-4)~5(5-6) 추가", 3.9);
+        let second = selected("물리 피해 71(65-84)% 증가", 70.0);
+        req.selected_mods = vec![first.clone(), cold, second, first];
+        let norm: TradeNormalizeResponse = serde_json::from_value(json!({
+            "game":"poe2", "baseTypeEn":"Cumbrous Crossbow", "lines":[
+                {"original":"물리 피해 19(15-24)% 증가", "templateEn":"#% increased Physical Damage", "scope":"explicit"},
+                {"original":"냉기 피해 3(2-4)~5(5-6) 추가", "templateEn":"Adds # to # Cold Damage", "scope":"explicit"},
+                {"original":"물리 피해 71(65-84)% 증가", "templateEn":"#% increased Physical Damage", "scope":"explicit"}
+            ]
+        })).unwrap();
+        let index = TradeStatIndex::from_ggg_json(&json!({"result":[{"id":"explicit","entries":[
+            {"id":"explicit.stat_1509134228","text":"#% increased Physical Damage"},
+            {"id":"explicit.stat_1037193709","text":"Adds # to # Cold Damage"}
+        ]}]}))
+        .unwrap();
+        let (mut query, mut types) = (Map::new(), Map::new());
+        apply_item_filters(&req, Some(&norm), &mut query, &mut types).unwrap();
+        assert_eq!(query["type"], "Cumbrous Crossbow");
+        assert_eq!(types["rarity"]["option"], "rare");
+        assert!(!types.contains_key("category"));
+        let (filters, missing) = build_stat_filters(&req, Some(&norm), &index);
+        assert!(missing.is_empty());
+        assert_eq!(
+            filters,
+            vec![
+                json!({"id":"explicit.stat_1509134228","value":{"min":88.0}}),
+                json!({"id":"explicit.stat_1037193709","value":{"min":3.9}}),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_base_never_sends_an_unconstrained_query() {
+        let mut req = rare_request();
+        let (mut query, mut types) = (Map::new(), Map::new());
+        let error = apply_item_filters(&req, None, &mut query, &mut types).unwrap_err();
+        assert!(error.contains("베이스 고정"));
+        req.name_hint = Some("Foe Core".into());
+        req.base_hint = req.name_hint.clone();
+        assert!(apply_item_filters(&req, None, &mut query, &mut types).is_err());
+        req.lock_base = false;
+        req.category = "unknown".into();
+        assert!(apply_item_filters(&req, None, &mut query, &mut types).is_err());
+        req.category = "crossbow".into();
+        apply_item_filters(&req, None, &mut query, &mut types).unwrap();
+        assert_eq!(types["category"]["option"], "weapon.crossbow");
+        assert_eq!(types["rarity"]["option"], "rare");
+        assert!(!query.contains_key("type"));
+    }
+
+    #[test]
+    fn unlocked_english_weapon_uses_the_matching_class_and_stays_rare() {
+        let mut req = rare_request();
+        req.game = "poe1".into();
+        req.raw = "Item Class: Two Hand Swords\nRarity: Rare\nFoe Core\nExquisite Blade".into();
+        req.base_hint = Some("Exquisite Blade".into());
+        req.category = "sword".into();
+        req.lock_base = false;
+        let (mut query, mut types) = (Map::new(), Map::new());
+        apply_item_filters(&req, None, &mut query, &mut types).unwrap();
+        assert_eq!(types["category"]["option"], "weapon.twosword");
+        assert_eq!(types["rarity"]["option"], "rare");
+        assert!(!query.contains_key("type"));
+    }
+
+    #[test]
+    fn magic_item_requires_the_normalized_base_even_in_english() {
+        let mut req = rare_request();
+        req.rarity = "magic".into();
+        req.category = "ring".into();
+        req.raw = "Rarity: Magic\nSanguine Ruby Ring of the Kiln".into();
+        req.base_hint = Some("Sanguine Ruby Ring of the Kiln".into());
+        req.name_hint = req.base_hint.clone();
+        assert!(needs_normalization(&req));
+        let (mut query, mut types) = (Map::new(), Map::new());
+        assert!(apply_item_filters(&req, None, &mut query, &mut types).is_err());
+        let norm = serde_json::from_value(json!({"game":"poe2","baseTypeEn":"Ruby Ring"})).unwrap();
+        apply_item_filters(&req, Some(&norm), &mut query, &mut types).unwrap();
+        assert_eq!(query["type"], "Ruby Ring");
+        assert_eq!(types["rarity"]["option"], "magic");
+    }
+
+    #[test]
+    fn exact_scope_and_valid_catalog_id_take_priority_over_similar_lines() {
+        let index = TradeStatIndex::from_ggg_json(&json!({"result":[
+            {"id":"explicit","entries":[
+                {"id":"explicit.life","text":"# to maximum Life"},
+                {"id":"explicit.attr1","text":"# to all Attributes"},
+                {"id":"explicit.attr2","text":"# to all Attributes"}
+            ]},
+            {"id":"fractured","entries":[{"id":"fractured.life","text":"# to maximum Life"}]}
+        ]}))
+        .unwrap();
+        let norm = serde_json::from_value(json!({"game":"poe2","lines":[
+            {"original":"생명력 최대치 +37 추가", "scope":"fractured", "templateEn":"wrong"},
+            {"original":"생명력 최대치 +37(30-39)", "scope":"explicit", "statId":"explicit.life"},
+            {"original":"생명력 최대치   +37(30-39)", "scope":"fractured","templateEn":"+# to maximum Life", "statId":"explicit.life"},
+            {"original":"모든 능력치 +10", "scope":"explicit","templateEn":"+# to all Attributes", "statId":"explicit.attr2"},
+            {"original":"모든 능력치 +11", "scope":"explicit","templateEn":"+# to all Attributes", "statId":"explicit.unknown"}
+        ]})).unwrap();
+        let mut req = rare_request();
+        let mut fractured = selected("생명력 최대치 +37", 36.0);
+        fractured.scope = "fractured".into();
+        req.selected_mods = vec![
+            fractured,
+            selected("모든 능력치 +10", 10.0),
+            selected("모든 능력치 +11", 11.0),
+            selected("생명력 최대치", 1.0),
+        ];
+        let (filters, missing) = build_stat_filters(&req, Some(&norm), &index);
+        assert_eq!(filters.len(), 2);
+        assert_eq!(filters[0]["id"], "fractured.life");
+        assert_eq!(filters[1]["id"], "explicit.attr2");
+        assert_eq!(missing, ["모든 능력치 +11", "생명력 최대치"]);
+    }
+
+    #[test]
+    fn only_positive_compatible_rolls_of_one_stat_can_be_added() {
+        let index = TradeStatIndex::from_ggg_json(&json!({"result":[{"id":"explicit","entries":[
+            {"id":"explicit.cold","text":"Adds # to # Cold Damage"},
+            {"id":"explicit.life","text":"# to maximum Life"},
+            {"id":"explicit.str","text":"# to Strength"},
+            {"id":"explicit.speed","text":"#% increased Attack Speed"},
+            {"id":"explicit.es","text":"# to maximum Energy Shield"},
+            {"id":"explicit.local_es","text":"# to maximum Energy Shield (Local)"}
+        ]}]}))
+        .unwrap();
+        let mut req = rare_request();
+        let mut other_scope = selected("+20 to Strength", 19.0);
+        other_scope.scope = "fractured".into();
+        let mut presence = selected("+5 to maximum Life", 0.0);
+        presence.min_value = None;
+        req.selected_mods = vec![
+            selected("Adds 1 to 3 Cold Damage", 1.1),
+            selected("Adds 2 to 4 Cold Damage", 2.2),
+            presence,
+            selected("-10 to maximum Life", -10.0),
+            selected("+35 to maximum Life", 33.0),
+            other_scope,
+            selected("+30 to Strength", 28.0),
+            selected("10% increased Attack Speed", 9.0),
+            selected("20% increased Attack Speed", 18.0),
+            selected("+10 to maximum Energy Shield (Local)", 10.0),
+            selected("+20 to maximum Energy Shield (Global)", 20.0),
+        ];
+        let (filters, missing) = build_stat_filters(&req, None, &index);
+        assert!(missing.is_empty());
+        assert_eq!(
+            filters,
+            vec![
+                json!({"id":"explicit.cold","value":{"min":3.3}}),
+                json!({"id":"explicit.life","value":{"min":33.0}}),
+                json!({"id":"explicit.str","value":{"min":28.0}}),
+                json!({"id":"explicit.speed","value":{"min":18.0}}),
+                json!({"id":"explicit.local_es","value":{"min":10.0}}),
+                json!({"id":"explicit.es","value":{"min":20.0}}),
+            ]
+        );
+    }
+
+    #[test]
+    fn incompatible_range_or_ambiguous_translation_is_never_added() {
+        let index = TradeStatIndex::from_ggg_json(&json!({"result":[{"id":"explicit","entries":[
+            {"id":"explicit.cold","text":"Adds # to # Cold Damage"}
+        ]}]}))
+        .unwrap();
+        let norm = serde_json::from_value(json!({"game":"poe2","lines":[
+            {"original":"냉기 피해 4 추가", "statId":"explicit.cold", "templateEn":"Adds # to # Cold Damage"},
+            {"original":"냉기 피해 6 추가", "templateEn":"Adds # to # Cold Damage"},
+            {"original":"냉기 피해 6 추가", "templateEn":"Adds # Cold Damage"}
+        ]})).unwrap();
+        let mut req = rare_request();
+        req.selected_mods = vec![
+            selected("Adds 3 to 7 Cold Damage", 5.0),
+            selected("냉기 피해 4 추가", 4.0),
+            selected("냉기 피해 6 추가", 6.0),
+        ];
+        let (filters, missing) = build_stat_filters(&req, Some(&norm), &index);
+        assert_eq!(
+            filters,
+            vec![json!({"id":"explicit.cold","value":{"min":5.0}})]
+        );
+        assert_eq!(missing, ["냉기 피해 6 추가"]);
+    }
+
     #[test]
     fn stat_template_normalizer_handles_signs_ranges_and_local_suffix() {
+        assert_eq!(
+            normalize_stat_template("-10% to Fire Resistance").0,
+            "#% to fire resistance"
+        );
+        assert_eq!(normalize_stat_template("-0.57 to Cost").0, "# to cost");
+        for range in [
+            "10-20",
+            "10–20",
+            "10~20",
+            "1,000.5 - 2,000",
+            "-10--4",
+            "#-#",
+        ] {
+            let text = format!("Adds {range} Cold Damage");
+            assert_eq!(normalize_stat_template(&text).0, "adds # to # cold damage");
+        }
+        assert_eq!(clean_mod_match_key("-4(-10--4) to Cost"), "-4 to Cost");
+        assert_eq!(
+            clean_mod_match_key("화염 피해 59(55-65)~97(90–110) 추가"),
+            "화염 피해 59~97 추가"
+        );
         assert_eq!(
             normalize_stat_template("+92 to maximum Life"),
             ("# to maximum life".into(), false)

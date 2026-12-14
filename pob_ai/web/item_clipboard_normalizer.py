@@ -445,6 +445,7 @@ class _Catalog:
             for name in (
                 entry.get("nameKo"),
                 item.name,
+                item.base if not item.unique_id else None,
                 data["items"].get(item.name),
             ):
                 if name:
@@ -585,8 +586,14 @@ class _Catalog:
             # "Ring" itself is also a DB base. An arbitrary title ending in
             # that word must not qualify as a magic item.
             stem, separator, suffix = title.partition(" - ")
-            if separator and ("Suffix", suffix) not in self.affixes:
-                return set()
+            if separator:
+                if ("Suffix", suffix) not in self.affixes:
+                    return set()
+            elif " of " in title:
+                # 영문 마법 접미어("Serrated Montante of the Brute" -> stem="Serrated Montante", suffix="of the Brute")
+                en_stem, _, en_suffix_tail = title.partition(" of ")
+                if ("Suffix", "of " + en_suffix_tail) in self.affixes:
+                    stem = en_stem
             names = {
                 n
                 for n in self.items
