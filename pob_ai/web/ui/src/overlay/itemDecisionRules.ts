@@ -510,7 +510,7 @@ function buildImplicitValuationRows(parsed: ParsedClipboardItem): ModValuationRo
       tagKo: hl?.tagKo ?? null,
       tagEn: hl?.tagEn ?? null,
       valueTier: hasVariableRoll && (mod.rollPct ?? 0) >= 85 ? "core" : hl ? "useful" : "secondary",
-      defaultChecked: false,
+      defaultChecked: parsed.rarity === "unique" && hasVariableRoll,
       numericSpec: valInfo.numericSpec,
       primaryValue: valInfo.primaryValue,
       isRangeMod: valInfo.isRangeMod,
@@ -644,10 +644,9 @@ function selectInitialCheckedModIds(
   }
 
   if (parsed.rarity === "unique") {
+    // 고유 장비는 옵션 구성이 동일하고 가변 롤 수치만 다르므로, 불변 고정 옵션을 제외한 가변 롤 옵션을 전부 기본 선택한다.
     return modRows
-      .filter((r) => Boolean(r.numericSpec?.hasExactRange) && (r.mod.rollPct ?? 0) >= 80)
-      .sort((a, b) => (b.mod.rollPct ?? 0) - (a.mod.rollPct ?? 0))
-      .slice(0, 2)
+      .filter((r) => Boolean(r.numericSpec?.hasExactRange))
       .map((r) => r.id);
   }
 
@@ -984,7 +983,7 @@ export function evaluateItemDecision(
       initialFilterPlan: {
         lockBase: true,
         lockIlvl: false,
-        filterRatio: 100,
+        filterRatio: 90,
         checkedPropKeys: [],
         checkedModIds: defaultCheckedModIds,
       },

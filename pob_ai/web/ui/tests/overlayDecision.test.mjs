@@ -938,7 +938,7 @@ test("초기 거래소 검색 룰: 베이스 고정 기본 ON, 저티어 무기�
   assert.equal(magicDecision.initialFilterPlan.lockIlvl, false);
   assert.equal(magicDecision.modRows[0].defaultChecked, true);
 
-  // 3) 고유 장비(흐림노르의 찬가): 80% 이상 가변 롤(85%)만 체크, 60% 중위 롤·불변 옵션 제외
+  // 3) 고유 장비(흐림노르의 찬가): 고정 속성 포함 가변 롤 전체 자동 체크 + 90% 완화, 불변 옵션(여진)만 제외
   const hrimnor = parseItemClipboard(
     [
       "아이템 종류: 양손 철퇴",
@@ -948,23 +948,37 @@ test("초기 거래소 검색 룰: 베이스 고정 기본 ON, 저티어 무기�
       "--------",
       "아이템 레벨: 73",
       "--------",
-      "{ 고유 속성 부여 — 기절 }",
+      "{ 고정 속성 부여 — 기절 }",
       "유발하는 기절 축적 37(20-40)% 증가",
+      "--------",
       "{ 고유 속성 부여 — 피해, 물리, 공격 }",
       "물리 피해 104(80-120)% 증가",
       "{ 고유 속성 부여 — 능력치 }",
       "힘 +10(10-15)",
+      "{ 고유 속성 부여 — 생명력 }",
+      "처치한 적 하나당 생명력 14(10-20) 획득",
       "{ 고유 속성 부여 }",
       "직접 사용하는 강타 스킬이 추가 여진 유발 — 변경이 불가능한 값",
     ].join("\n"),
   );
   const hrimnorDecision = evaluateItemDecision(hrimnor);
   assert.equal(hrimnorDecision.initialFilterPlan.lockBase, true);
-  assert.equal(hrimnorDecision.initialFilterPlan.filterRatio, 100);
+  assert.equal(hrimnorDecision.initialFilterPlan.filterRatio, 90);
+  assert.equal(hrimnorDecision.implicitRows[0].defaultChecked, true);
   assert.deepEqual(
     hrimnorDecision.modRows.filter((r) => r.defaultChecked).map((r) => r.mod.text),
-    ["유발하는 기절 축적 37% 증가"],
+    [
+      "물리 피해 104% 증가",
+      "힘 +10",
+      "처치한 적 하나당 생명력 14 획득",
+    ],
   );
+  assert.deepEqual(hrimnorDecision.initialFilterPlan.checkedModIds, [
+    "imp-0",
+    "exp-0",
+    "exp-1",
+    "exp-2",
+  ]);
 
   // 4) 시그널 매칭이 전혀 없는 잡옵 희귀도 0개 선택 금지(폴백 2개)
   const fallbackRare = parseItemClipboard(
