@@ -28,6 +28,26 @@ function M.offered(gemData)
 	return not effect.hideFromGemList and not effect.imbuedOnly
 end
 
+--- PoE 2 업스트림 데이터에서 Tier > 0인 정식 각인 스킬 젬(예: Living Bomb)에
+--- 잘못 남아 있는 fromItem 플래그를 부팅 시 제거해 목록·장착·검증 일관성을 맞춘다.
+function M.normalizeEngravableGems()
+	if not isPoE2 or type(data) ~= "table" or type(data.gems) ~= "table" then
+		return
+	end
+	for _, gemData in pairs(data.gems) do
+		local effect = gemData.grantedEffect
+		if effect
+			and not effect.support
+			and (gemData.Tier or 0) > 0
+			and gemData.tags
+			and gemData.tags.grants_active_skill
+			and effect.fromItem
+		then
+			effect.fromItem = nil
+		end
+	end
+end
+
 function M.typeName(id)
 	return typeNames[id] or support.fail("unsupported_modifier", "modifier has an unknown SkillType: " .. tostring(id))
 end

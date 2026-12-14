@@ -64,29 +64,21 @@ def test_defy_mana_exception_is_separate_from_nominal_upkeep(
     assert conditional.weight == CAUTION
     assert "Defy II" in conditional.message
     assert (
-        "Lightning Arrow" in conditional.message
-        and "Surrounded" in conditional.message
+        "Lightning Arrow" in conditional.message and "Surrounded" in conditional.message
     )
-    assert not any(
-        f.weight == ERROR and native_warning in f.message for f in findings
-    )
+    assert not any(f.weight == ERROR and native_warning in f.message for f in findings)
     assert any(
-        f.rule == "pob-warning"
-        and "enough Mana to use: Freezing Salvo" in f.message
+        f.rule == "pob-warning" and "enough Mana to use: Freezing Salvo" in f.message
         for f in findings
     )
-    assert any(
-        "dexterity" in f.message.lower() and f.weight == ERROR for f in findings
-    )
+    assert any("dexterity" in f.message.lower() and f.weight == ERROR for f in findings)
     (upkeep,) = [f for f in findings if f.rule == "upkeep" and "mana" in f.message]
     assert "per second" in upkeep.message and "PoB" in upkeep.message
 
     engine.set_config({"conditionSurrounded": False})
     off = describe(engine)
     assert profile["stats"]["CombinedDPS"] > off["stats"]["CombinedDPS"]
-    assert any(
-        f.weight == ERROR and native_warning in f.message for f in judge(off)
-    )
+    assert any(f.weight == ERROR and native_warning in f.message for f in judge(off))
     assert not any(f.rule == "conditional-mana-use" for f in judge(off))
 
     engine.set_config({"conditionSurrounded": True}, custom_mods="")
@@ -155,25 +147,29 @@ def test_poe2_validate_rules_end_to_end(poe2_engine: Engine) -> None:
             for fam in g["gemFamily"]:
                 by_family.setdefault(fam, []).append(g["name"])
     dup_pair = next(names[:2] for names in by_family.values() if len(names) >= 2)
-    lineage_gem = next(g["name"] for g in all_gems if g.get("support") and g.get("isLineage"))
+    lineage_gem = next(
+        g["name"] for g in all_gems if g.get("support") and g.get("isLineage")
+    )
 
     # 같은 스킬 그룹에 동일 계통 2개 + 두 스킬 그룹에 동일 Lineage 2회 장착
-    e.set_skills([
-        {
-            "gems": [
-                {"name": "Spark", "level": 20, "quality": 20},
-                {"name": dup_pair[0], "level": 1, "quality": 0},
-                {"name": dup_pair[1], "level": 1, "quality": 0},
-                {"name": lineage_gem, "level": 1, "quality": 0},
-            ]
-        },
-        {
-            "gems": [
-                {"name": "Arc", "level": 20, "quality": 20},
-                {"name": lineage_gem, "level": 1, "quality": 0},
-            ]
-        },
-    ])
+    e.set_skills(
+        [
+            {
+                "gems": [
+                    {"name": "Spark", "level": 20, "quality": 20},
+                    {"name": dup_pair[0], "level": 1, "quality": 0},
+                    {"name": dup_pair[1], "level": 1, "quality": 0},
+                    {"name": lineage_gem, "level": 1, "quality": 0},
+                ]
+            },
+            {
+                "gems": [
+                    {"name": "Arc", "level": 20, "quality": 20},
+                    {"name": lineage_gem, "level": 1, "quality": 0},
+                ]
+            },
+        ]
+    )
 
     # 양손 무기(Crossbow 또는 Staff) 착용 시 Weapon 2가 빈 슬롯으로 오탐되지 않는지 확인
     w1_bases = e.item_bases("Weapon 1")
@@ -191,8 +187,12 @@ def test_poe2_validate_rules_end_to_end(poe2_engine: Engine) -> None:
     # PoE2 Incursion Transcendent Limb 보조 슬롯(Arm 1/2, Leg 1/2)은 일반 누락 슬롯으로 오탐되면 안 됨
     assert not ({"Arm 1", "Arm 2", "Leg 1", "Leg 2"} & set(prof["emptySlots"]))
     assert prof.get("charms") and prof["charms"][0]["slot"] == "Charm 1"
-    assert prof.get("supportFamilyConflicts"), "동일 그룹 gemFamily 충돌이 기록되어야 합니다"
-    assert (prof.get("lineageLimits") or {}).get("exceeded"), "Lineage 상한 초과가 기록되어야 합니다"
+    assert prof.get("supportFamilyConflicts"), (
+        "동일 그룹 gemFamily 충돌이 기록되어야 합니다"
+    )
+    assert (prof.get("lineageLimits") or {}).get("exceeded"), (
+        "Lineage 상한 초과가 기록되어야 합니다"
+    )
 
     findings = judge(prof)
     rules_weights = {(f.rule, f.weight) for f in findings}
@@ -200,7 +200,8 @@ def test_poe2_validate_rules_end_to_end(poe2_engine: Engine) -> None:
     assert ("lineage-limit", ERROR) in rules_weights
     # PoB 원본 lineage 경고는 lineage-limit와 중복 제거되어야 함
     assert not any(
-        f.rule == "pob-warning" and "lineage support gems" in f.message for f in findings
+        f.rule == "pob-warning" and "lineage support gems" in f.message
+        for f in findings
     )
 
     # 3. 불법 수동 장착 부여 스킬(fromItem/fromTree) 및 캐릭터 레벨 초과 젬 레벨 진단 검증
@@ -210,10 +211,12 @@ def test_poe2_validate_rules_end_to_end(poe2_engine: Engine) -> None:
         if not g.get("support") and (g.get("fromItem") or g.get("fromTree"))
     )
     e.set_level(35)
-    e.set_skills([
-        {"gems": [{"name": "Spark", "level": 20, "quality": 0}]},
-        {"gems": [{"name": granted_only, "level": 1, "quality": 0}]},
-    ])
+    e.set_skills(
+        [
+            {"gems": [{"name": "Spark", "level": 20, "quality": 0}]},
+            {"gems": [{"name": granted_only, "level": 1, "quality": 0}]},
+        ]
+    )
     prof_audit = describe(e)
     f_audit = judge(prof_audit)
     audit_rules = {(f.rule, f.weight) for f in f_audit}
@@ -226,12 +229,18 @@ def test_poe2_validate_rules_end_to_end(poe2_engine: Engine) -> None:
         g["name"]
         for g in e.gems(types=True, requirements=True)
         if not g.get("support")
-        and any((r.get("spiritReservationFlat") or 0) >= 30 for r in g.get("requirements", ()))
+        and any(
+            (r.get("spiritReservationFlat") or 0) >= 30
+            for r in g.get("requirements", ())
+        )
     ]
     if len(spirit_gems) >= 4:
         e.set_skills(
             [{"gems": [{"name": "Spark", "level": 20, "quality": 20}]}]
-            + [{"gems": [{"name": name, "level": 1, "quality": 0}]} for name in spirit_gems[:5]]
+            + [
+                {"gems": [{"name": name, "level": 1, "quality": 0}]}
+                for name in spirit_gems[:5]
+            ]
         )
         prof_sp = describe(e)
         if prof_sp["stats"].get("SpiritUnreserved", 0) < 0:
@@ -385,3 +394,32 @@ def test_weapon_set_passives_past_their_points_are_an_error(
     assert finding.message == (
         f"Path of Building warns: You have allocated {over} too many weapon set 1 passives"
     )
+
+
+@pytest.mark.skipif(not HAS_POB2, reason="PoB2 checkout required")
+def test_poe2_engravable_tier_gems_are_not_hidden_by_from_item(
+    poe2_engine: Engine,
+) -> None:
+    """PoE 2에서 Tier > 0인 정식 각인 스킬 젬(예: Living Bomb)은 fromItem으로 숨겨지지 않고 장착 가능해야 한다."""
+    e = poe2_engine
+    e.new_build("Living Bomb engravable check")
+    e.set_level(90)
+    e.set_class("Sorceress", "Stormweaver")
+
+    all_gems = e.gems(types=True)
+    tier_actives = [
+        g for g in all_gems if not g.get("support") and (g.get("tier") or 0) > 0
+    ]
+    assert tier_actives
+    hidden = [g["name"] for g in tier_actives if g.get("fromItem") or g.get("fromTree")]
+    assert hidden == []
+
+    living_bomb = next((g for g in tier_actives if g["name"] == "Living Bomb"), None)
+    assert living_bomb is not None
+    assert living_bomb["tier"] == 3
+
+    for spec in ({"name": "Living Bomb"}, {"name": "Living Bomb", "level": 20}):
+        e.set_skills([{"gems": [spec]}])
+        prof = describe(e)
+        assert not prof.get("manualGrantedSkills")
+        assert not any(f.rule == "granted-skill" for f in judge(prof))
