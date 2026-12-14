@@ -1550,7 +1550,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     >
       {/* 좌측(오버레이는 하단): 인게임 PoE 툴팁 원형 그대로 + 아트워크 + 가변 롤 슬라이더/입력 + 최하단 서사 */}
       <div
-        className={`ov-poe-tt ${rarityTooltipClass(parsed.rarity)} ${parsed.corrupted ? "is-corrupted" : ""} ${showArtPane ? "has-art" : ""}`}
+        className={`ov-poe-tt ${rarityTooltipClass(parsed.rarity)} ${parsed.isRunic ? "is-runic" : ""} ${parsed.corrupted ? "is-corrupted" : ""} ${showArtPane ? "has-art" : ""}`}
       >
         <div className={showArtPane ? "ov-tt-split" : "ov-tt-main-col"}>
           {showArtPane && artUrl && (
@@ -1579,6 +1579,19 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
             </div>
 
             <div className="ov-tt-body">
+              {parsed.cannotUse && (
+                <>
+                  <div className="ov-tt-cannot-use">
+                    {t(
+                      "아이템 착용 불가. 아이템 효과 미적용",
+                      "You cannot use this item. Its stats will be ignored",
+                    )}
+                  </div>
+                  <div className="ov-tt-divider">
+                    <span className="ov-tt-divider-pip" />
+                  </div>
+                </>
+              )}
               <div className={`ov-tt-props ${showConditionControls && equipmentPropRows.some((r) => r.spec) ? "has-filters" : ""}`}>
                 {parsed.itemClassRaw && <div className="ov-tt-class">{parsed.itemClassRaw}</div>}
                 {equipmentPropRows.map((entry, idx) => {

@@ -155,6 +155,10 @@ export interface ParsedClipboardItem {
   corrupted: boolean;
   unidentified: boolean;
   mirrored: boolean;
+  /** 인게임에서 캐릭터 조건 미충족 등으로 착용 불가 상태인지 여부 */
+  cannotUse: boolean;
+  /** 룬숙련/룬벼림(Runemastered/Runeforged) 아이템 여부 */
+  isRunic: boolean;
   hasFractured: boolean;
   hasDesecrated: boolean;
   enchantMods: ParsedModLine[];
@@ -175,6 +179,9 @@ const SOCKETS_RE = /^(?:Sockets|홈|소켓)\s*:\s*(.+)$/i;
 const CORRUPTED_RE = /^(?:Corrupted|타락|두 번 타락)$/i;
 const UNIDENTIFIED_RE = /^(?:Unidentified|미확인)$/i;
 const MIRRORED_RE = /^(?:Mirrored|복제됨|복제)$/i;
+const CANNOT_USE_RE =
+  /^(?:아이템 착용 불가\. 아이템 효과 미적용|You cannot use this item\. Its stats will be ignored\.?)$/i;
+const RUNIC_BASE_RE = /^(?:룬숙련|룬벼림|Runemastered|Runeforged)\s+/i;
 
 // 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (영문 확정 + 한국어 실물 패턴; 분열/모독/제작 접두 포함)
 const ADV_HEADER_EN_RE =
@@ -388,6 +395,7 @@ function stripModTags(line: string): {
       /\s*\((?:implicit|enchant|rune|fractured|desecrated|crafted|augmented|unscalable|unmet|고정|고정됨|암시적|태생|인챈트|인챈트됨|룬|분열|분열됨|모독|모독됨|제작|제작됨|강화됨|미충족)\)/gi,
       "",
     )
+    .replace(/\s+[—-]\s+(?:변경이 불가능한 값|Unscalable Value)$/i, "")
     // 고급 복사 범위 표기 제거: (10-20), (1,000-1,500), (0.57-0.62), (-10--4), (-10–-4)
     .replace(/\(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[-–]-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\)/g, "")
     .replace(/\s{2,}/g, " ")
@@ -402,7 +410,11 @@ function isLikelyModLine(line: string): boolean {
   if (/^"[^"]+"$/.test(t)) return false;
   // 플레이버 텍스트나 설명 문단 제외: 숫자·퍼센트·기호(~ 포함) 또는 대표 PoE 모드 키워드가 있어야 모드 줄로 본다.
   if (/\d|%|\+|-|~|−/.test(t)) return true;
-  if (/(?:always|cannot|immune|unaffected|skills|grants|할 수 없|항상|면역|부여|적용|증가|감소|증폭|감폭)/i.test(t)) {
+  if (
+    /(?:always|cannot|immune|unaffected|skills|grants|trigger|cause|additional|할 수 없|항상|면역|부여|적용|증가|감소|증폭|감폭|유발|획득|스킬|변경이 불가능한 값|unscalable value)/i.test(
+      t,
+    )
+  ) {
     return true;
   }
   return false;
@@ -633,6 +645,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
   let corrupted = false;
   let unidentified = false;
   let mirrored = false;
+  let cannotUse = false;
   let hasFractured = false;
   let hasDesecrated = false;
   let copyKind: ClipboardCopyKind = "normal";
@@ -652,6 +665,10 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
       rarity = RARITY_MAP[rarityRaw.toLowerCase()] ?? RARITY_MAP[rarityRaw] ?? "unknown";
       continue;
     }
+    if (CANNOT_USE_RE.test(line)) {
+      cannotUse = true;
+      continue;
+    }
     if (!line.startsWith("{")) {
       titleLines.push(line);
     }
@@ -663,6 +680,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     name = titleLines[0] ?? "";
     baseType = titleLines[0] ?? "";
   }
+  const isRunic = RUNIC_BASE_RE.test(baseType) || RUNIC_BASE_RE.test(name);
 
   const category = classifyCategory(itemClassRaw, baseType, rarity);
   const properties: ParsedItemProperty[] = [];
@@ -726,6 +744,11 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         hasMetaInSection = true;
         continue;
       }
+      if (CANNOT_USE_RE.test(line)) {
+        cannotUse = true;
+        hasMetaInSection = true;
+        continue;
+      }
     }
 
     // 요구사항/기본 스탯/단일 메타 섹션은 모드에서 제외
@@ -736,7 +759,8 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         !SOCKETS_RE.test(l) &&
         !CORRUPTED_RE.test(l) &&
         !UNIDENTIFIED_RE.test(l) &&
-        !MIRRORED_RE.test(l),
+        !MIRRORED_RE.test(l) &&
+        !CANNOT_USE_RE.test(l),
     );
     if (nonMetaLines.length === 0) continue;
 
@@ -944,6 +968,8 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     corrupted,
     unidentified,
     mirrored,
+    cannotUse,
+    isRunic,
     hasFractured,
     hasDesecrated,
     enchantMods,

@@ -752,3 +752,61 @@ test("PoE 2 공식 한글 무기 분류(쇠뇌·부적·함정 도구)와 원소
   );
   assert.equal(trap.category, "trap");
 });
+
+test("룬숙련 고유(흐림노르의 찬가)의 변경 불가 접미사·룬 헤더 판별과 착용 불가 마법 무기(톱니의 몬탄테) 헤더 파싱을 정확히 처리한다", () => {
+  const runicUnique = parseItemClipboard(
+    [
+      "아이템 종류: 양손 철퇴",
+      "아이템 희귀도: 고유",
+      "흐림노르의 찬가",
+      "룬숙련 참나무 대망치",
+      "--------",
+      "퀄리티: +1% (augmented)",
+      "물리 피해: 198-365 (augmented)",
+      "치명타 명중 확률: 5.00%",
+      "초당 공격 횟수: 1.05",
+      "홈: S S",
+      "--------",
+      "요구 사항: 레벨 55, 233 힘",
+      "--------",
+      "아이템 레벨: 73",
+      "--------",
+      "직접 사용하는 강타 스킬이 추가 여진 유발 — 변경이 불가능한 값",
+    ].join("\n"),
+  );
+  assert.equal(runicUnique.isRunic, true);
+  assert.equal(runicUnique.cannotUse, false);
+  assert.equal(runicUnique.name, "흐림노르의 찬가");
+  assert.equal(runicUnique.baseType, "룬숙련 참나무 대망치");
+  assert.equal(
+    runicUnique.explicitMods[0].text,
+    "직접 사용하는 강타 스킬이 추가 여진 유발",
+  );
+
+  const cannotUseMagic = parseItemClipboard(
+    [
+      "아이템 종류: 양손 검",
+      "아이템 희귀도: 마법",
+      "아이템 착용 불가. 아이템 효과 미적용",
+      "톱니의 몬탄테",
+      "--------",
+      "물리 피해: 107-160 (augmented)",
+      "치명타 명중 확률: 6.50%",
+      "초당 공격 횟수: 1.15",
+      "--------",
+      "요구 사항: 레벨 56, 154 힘, 110 민첩",
+      "--------",
+      "아이템 레벨: 57",
+      "--------",
+      "공격 효과 범위 20% 증가 (implicit)",
+      "--------",
+      "물리 피해 60% 증가",
+    ].join("\n"),
+  );
+  assert.equal(cannotUseMagic.cannotUse, true);
+  assert.equal(cannotUseMagic.isRunic, false);
+  assert.equal(cannotUseMagic.name, "톱니의 몬탄테");
+  assert.equal(cannotUseMagic.baseType, "톱니의 몬탄테");
+  const decision = evaluateItemDecision(cannotUseMagic);
+  assert.equal(decision.roleLabelKo, "마법 장비");
+});

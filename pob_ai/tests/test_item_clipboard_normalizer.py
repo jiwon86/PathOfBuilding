@@ -836,6 +836,78 @@ def test_poe2_exceptional_keeps_the_rune_base(
         assert trade and trade["baseTypeEn"] == f"{en} Stocky Mitts"
 
 
+@_NEEDS_INDEX
+def test_runemastered_unique_cannot_use_and_unscalable_suffix(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    hrimnor = "\n".join(
+        [
+            "아이템 종류: 양손 철퇴",
+            "아이템 희귀도: 고유",
+            "흐림노르의 찬가",
+            "룬숙련 참나무 대망치",
+            "--------",
+            "퀄리티: +1% (augmented)",
+            "물리 피해: 198-365 (augmented)",
+            "치명타 명중 확률: 5.00%",
+            "초당 공격 횟수: 1.05",
+            "홈: S S",
+            "--------",
+            "요구 사항: 레벨 55, 233 힘",
+            "--------",
+            "아이템 레벨: 73",
+            "--------",
+            "유발하는 기절 축적 37% 증가 (implicit)",
+            "--------",
+            "물리 피해 104% 증가",
+            "힘 +10",
+            "처치한 적 하나당 생명력 14 획득",
+            "직접 사용하는 강타 스킬이 추가 여진 유발 — 변경이 불가능한 값",
+        ]
+    )
+    norm = normalizer.normalize("poe2", hrimnor)
+    assert norm["status"] == "ok", norm["unresolvedLines"]
+    assert "Hrimnor's Hymn\nRunemastered Oak Greathammer" in norm["normalizedRaw"]
+    assert "— Unscalable Value" in norm["normalizedRaw"]
+
+    trade = normalizer.normalize_trade("poe2", hrimnor)
+    assert trade is not None
+    assert trade["nameEn"] == "Hrimnor's Hymn"
+    assert trade["baseTypeEn"] == "Runemastered Oak Greathammer"
+    assert trade["unresolvedLines"] == []
+
+    # 착용 불가 경고 줄이 헤더에 끼어 있는 마법 양손 검(톱니의 몬탄테)
+    cannot_use_sword = "\n".join(
+        [
+            "아이템 종류: 양손 검",
+            "아이템 희귀도: 마법",
+            "아이템 착용 불가. 아이템 효과 미적용",
+            "톱니의 몬탄테",
+            "--------",
+            "물리 피해: 107-160 (augmented)",
+            "치명타 명중 확률: 6.50%",
+            "초당 공격 횟수: 1.15",
+            "--------",
+            "요구 사항: 레벨 56, 154 힘, 110 민첩",
+            "--------",
+            "아이템 레벨: 57",
+            "--------",
+            "공격 효과 범위 20% 증가 (implicit)",
+            "--------",
+            "물리 피해 60% 증가",
+        ]
+    )
+    sword_norm = normalizer.normalize("poe2", cannot_use_sword)
+    assert sword_norm["status"] == "ok", sword_norm["unresolvedLines"]
+    assert "Rarity: Magic\n" in sword_norm["normalizedRaw"]
+    assert "\nMontante\n" in sword_norm["normalizedRaw"]
+    assert "아이템 착용 불가" not in sword_norm["normalizedRaw"]
+    sword_trade = normalizer.normalize_trade("poe2", cannot_use_sword)
+    assert sword_trade is not None
+    assert sword_trade["baseTypeEn"] == "Montante"
+    assert sword_trade["unresolvedLines"] == []
+
+
 def test_official_stat_id_slot_without_index(tmp_path: Path) -> None:
     class BundleWithIds(I18nBundle):
         def body(self, game: GameId, kind: BundleKind) -> bytes:

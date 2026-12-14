@@ -113,6 +113,12 @@ _REQ_MARKERS = re.compile(
     rf"(?<=\d)(?:\s*(?:{_AUGMENTED.pattern}|\((?:unmet|미충족)\)))+(?=\s|$)"
 )
 _INLINE_REQUIREMENTS = re.compile(r"(?:요구 ?사항|Requires|Requirements):\s*(.+)")
+_CANNOT_USE = re.compile(
+    r"^(?:아이템 착용 불가\. 아이템 효과 미적용|You cannot use this item\. Its stats will be ignored\.?)$",
+    re.I,
+)
+_UNSCALABLE = re.compile(r"\s+[—-]\s+(?:변경이 불가능한 값|Unscalable Value)$", re.I)
+_RUNIC_BASE_PREFIXES = ("Runemastered ", "Runeforged ")
 _FLAGS = {"타락": "Corrupted", "복제": "Mirrored", "두 번 타락": "Twice Corrupted"}
 _MARKS = {
     "고정": "implicit",
@@ -719,7 +725,21 @@ class _KoreanItem:
             return _result("ko", self.lines)
         self.rarity = rarity
         self.lines[i] = _line(self.raw[i], "Rarity: " + rarity)
+        # 인게임에서 착용 불가 아이템을 복사하면 희귀도 직후·이름 주변에 빨간 경고 줄이 삽입된다.
+        # 제목/베이스 줄 인덱스를 밀리지 않게 여기서 건너뛰고 정규화 원문에서도 제외한다.
+        while indices and _CANNOT_USE.fullmatch(self.raw[indices[0]].strip()):
+            skip_idx = indices.pop(0)
+            self.lines[skip_idx] = _line(self.raw[skip_idx], "")
+        if len(indices) < 1 + int(named):
+            self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
+            return _result("ko", self.lines)
         title = indices.pop(0) if named else None
+        while indices and _CANNOT_USE.fullmatch(self.raw[indices[0]].strip()):
+            skip_idx = indices.pop(0)
+            self.lines[skip_idx] = _line(self.raw[skip_idx], "")
+        if not indices:
+            self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
+            return _result("ko", self.lines)
         base = indices.pop(0)
         self.bases = self.catalog.bases(
             self.raw[base].strip(), self.kind, rarity == "Magic"
@@ -850,8 +870,19 @@ class _KoreanItem:
                 return
             self.unique_name = translated
         else:
+            def _root_base(name_en: str) -> str:
+                for prefix in _RUNIC_BASE_PREFIXES:
+                    if name_en.startswith(prefix):
+                        return name_en[len(prefix) :]
+                return name_en
+
             bases = {b.base for b in self.bases}
-            options = {c for c in entries if c.unique_id and c.base in bases}
+            base_roots = {_root_base(b) for b in bases}
+            options = {
+                c
+                for c in entries
+                if c.unique_id and (c.base in bases or c.base in base_roots)
+            }
             if len(options) != 1:
                 self.hold(
                     title,
@@ -860,7 +891,11 @@ class _KoreanItem:
                 )
                 return
             self.unique = next(iter(options))
-            self.bases = {b for b in self.bases if b.base == self.unique.base}
+            self.bases = {
+                b
+                for b in self.bases
+                if b.base == self.unique.base or _root_base(b.base) == self.unique.base
+            }
             self.unique_name = self.unique.name
         self.lines[title] = _line(self.raw[title], self.unique_name)
 
@@ -918,6 +953,9 @@ class _KoreanItem:
         if text == "--------":
             self.close_section()
             self.lines[i] = _line(self.raw[i], text)
+            return
+        if _CANNOT_USE.fullmatch(text):
+            self.lines[i] = _line(self.raw[i], "")
             return
         if text in ("요구 사항:", "요구사항:", "Requirements:"):
             self.section = "requirements"
@@ -984,6 +1022,9 @@ class _KoreanItem:
             mark = self.catalog.marks.get(suffix[:-1], "")
             if mark:
                 text = effect.rstrip()
+        unscalable = bool(_UNSCALABLE.search(text))
+        if unscalable:
+            text = _UNSCALABLE.sub("", text).rstrip()
         if (
             not self.trade
             and "rune" in (mark, self.section)
@@ -1082,9 +1123,19 @@ class _KoreanItem:
                 ambiguous=bool(options),
             )
             return
-        self.record_effect(i, next(iter(options)), scope, mark)
+        self.record_effect(
+            i, next(iter(options)), scope, mark, unscalable=unscalable
+        )
 
-    def record_effect(self, i: int, stat: _Stat, scope: str, mark: str) -> None:
+    def record_effect(
+        self,
+        i: int,
+        stat: _Stat,
+        scope: str,
+        mark: str,
+        *,
+        unscalable: bool = False,
+    ) -> None:
         if stat.en.startswith("Bonded: ") and scope != "rune":
             self.hold(i, "결속 효과의 룬 표식을 확인할 수 없습니다")
             return
@@ -1118,6 +1169,8 @@ class _KoreanItem:
                 self.rune_lines[i] = rolled
         # PoB reconstructs socketed augments from their *current* values.
         value = rolled if scope == "rune" else stat.en
+        if unscalable and not self.trade:
+            value += " — Unscalable Value"
         normalized = value + (f" ({mark})" if mark else "")
         self.lines[i] = _line(self.raw[i], normalized, stat_id=stat.stat_id)
 

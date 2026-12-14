@@ -2152,10 +2152,14 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       );
     }
 
+    const isRunic = /^(?:Runemastered|Runeforged|룬숙련|룬벼림)\s+/i.test(
+      (baseName || name || "").trim(),
+    );
+
     return (
       <div
         ref={ref}
-        className={`poe-tooltip poe-tt-item poe-tt-${theme} ${activeArtUrl ? "has-item-art" : ""} ${item?.corrupted ? "is-corrupted" : ""} ${floating ? "is-floating" : ""}`}
+        className={`poe-tooltip poe-tt-item poe-tt-${theme} ${isRunic ? "is-runic" : ""} ${activeArtUrl ? "has-item-art" : ""} ${item?.corrupted ? "is-corrupted" : ""} ${floating ? "is-floating" : ""}`}
         style={style}
         role={floating ? "tooltip" : "group"}
         aria-label={useKo ? trName.text : name}

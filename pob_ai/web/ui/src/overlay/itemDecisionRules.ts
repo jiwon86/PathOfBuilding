@@ -993,16 +993,33 @@ export function evaluateItemDecision(
     };
   }
 
+  const nonCraftRoleKo =
+    parsed.rarity === "magic"
+      ? "마법 장비"
+      : parsed.rarity === "normal"
+        ? "일반 장비"
+        : "완성품 희귀";
+  const nonCraftRoleEn =
+    parsed.rarity === "magic"
+      ? "Magic Gear"
+      : parsed.rarity === "normal"
+        ? "Normal Gear"
+        : "Finished Rare";
+
   return {
     role,
-    roleLabelKo: isCraftingBase ? "제작용 베이스" : "완성품 희귀",
-    roleLabelEn: isCraftingBase ? "Crafting Base" : "Finished Rare",
+    roleLabelKo: isCraftingBase ? "제작용 베이스" : nonCraftRoleKo,
+    roleLabelEn: isCraftingBase ? "Crafting Base" : nonCraftRoleEn,
     summaryKo: isCraftingBase
       ? "완성품이 아닌 제작용 베이스 가격대입니다. 희귀도·베이스·핵심 옵션을 잠그지 않으면 헐값 매물과 섞입니다."
-      : "실착·판매용 완성품 희귀입니다. 핵심 1~2옵션과 미타락 여부를 잠근 뒤 시세를 확인하세요.",
+      : parsed.rarity === "magic"
+        ? "마법 등급 장비입니다. 핵심 옵션이 없다면 제작 베이스나 상점·분해 후보로 판단하세요."
+        : "실착·판매용 완성품 희귀입니다. 핵심 1~2옵션과 미타락 여부를 잠근 뒤 시세를 확인하세요.",
     summaryEn: isCraftingBase
       ? "Priced as a crafting base, not a finished rare. Lock rarity, base, and core mods to avoid underpricing."
-      : "Finished rare gear. Lock core 1–2 mods and corruption to check comparable market listings.",
+      : parsed.rarity === "magic"
+        ? "Magic gear. Unless it rolls a high-tier crafting mod, treat it as vendor or salvage fodder."
+        : "Finished rare gear. Lock core 1–2 mods and corruption to check comparable market listings.",
     lockedFilters,
     relaxSuggestion,
     inGameStepsKo,
