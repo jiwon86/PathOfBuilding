@@ -1071,6 +1071,61 @@ async fn overlay_lookup_economy(
 }
 
 #[tauri::command]
+async fn overlay_get_leagues(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    game: String,
+) -> Result<Value, String> {
+    ensure_overlay_window(&window)?;
+    state.api.get_economy_leagues(&game).await
+}
+
+#[tauri::command]
+async fn overlay_resolve_item_icon(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    game: String,
+    name: Option<String>,
+    base: Option<String>,
+    rarity: Option<String>,
+    kind: Option<String>,
+) -> Result<Option<String>, String> {
+    ensure_overlay_window(&window)?;
+    state
+        .api
+        .resolve_item_icon_data_uri(
+            &game,
+            name.as_deref(),
+            base.as_deref(),
+            rarity.as_deref(),
+            kind.as_deref(),
+        )
+        .await
+}
+
+/// 공식 PoE 거래소 도메인(`poe.game.daum.net`, `www.pathofexile.com`)의 `/trade*` 경로만 시스템 브라우저로 연다.
+#[tauri::command]
+async fn overlay_open_trade_url(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    let parsed = Url::parse(url.trim()).map_err(|_| "유효하지 않은 거래소 URL입니다.")?;
+    let host_ok = matches!(
+        parsed.host_str(),
+        Some("poe.game.daum.net") | Some("www.pathofexile.com") | Some("pathofexile.com")
+    );
+    let path_ok = parsed.path().starts_with("/trade");
+    if parsed.scheme() != "https" || !host_ok || !path_ok {
+        return Err("허용되지 않은 외부 링크입니다. 공식 PoE 거래소 URL만 열 수 있습니다.".into());
+    }
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| format!("거래소 브라우저 열기 실패: {e}"))
+}
+
+#[tauri::command]
 async fn overlay_compare_slots(
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
@@ -1676,6 +1731,9 @@ pub fn run() {
             overlay_set_hotkey,
             overlay_set_hotkey_recording,
             overlay_lookup_economy,
+            overlay_get_leagues,
+            overlay_resolve_item_icon,
+            overlay_open_trade_url,
             overlay_compare_slots,
             overlay_start_google_login,
             overlay_cancel_google_login,

@@ -123,6 +123,45 @@ select {
   gap: 5px;
 }
 
+.hud-seg {
+  display: inline-flex;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(200, 165, 103, 0.28);
+  background: rgba(10, 9, 13, 0.78);
+}
+
+.hud-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 11px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.hud-seg-btn:hover {
+  color: var(--text);
+}
+
+.hud-seg-btn.is-active {
+  background: rgba(200, 165, 103, 0.22);
+  color: var(--gold-bright);
+}
+
+.hud-seg-meta {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #f4df9a;
+  font-variant-numeric: tabular-nums;
+}
+
 .hud-btn {
   display: inline-flex;
   align-items: center;
@@ -217,11 +256,83 @@ select {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 10px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   user-select: text;
+}
+
+.hud-compare-view {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hud-compare-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hud-compare-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hud-compare-sub strong {
+  color: var(--gold-bright);
+}
+
+.hud-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.hud-stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 10px;
+  border-radius: 5px;
+  background: rgba(15, 14, 19, 0.9);
+  border: 1px solid rgba(200, 165, 103, 0.18);
+}
+
+.hud-stat-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.hud-stat-delta {
+  font-size: 15px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-stat-delta small {
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.hud-stat-delta.is-pos {
+  color: #7ee098;
+}
+
+.hud-stat-delta.is-neg {
+  color: #f08a8a;
+}
+
+.hud-stat-delta.is-zero {
+  color: #a9a295;
+}
+
+.hud-stat-range {
+  font-size: 11px;
+  color: #8f887a;
+  font-variant-numeric: tabular-nums;
 }
 
 .hud-pair-box,

@@ -19,9 +19,12 @@ import {
 import { evaluateItemDecision } from "../../web/ui/src/overlay/itemDecisionRules";
 import {
   ItemDecisionCard,
+  SlotImpactGrid,
+  fmtSlotDeltaLine,
   type EconomyCardState,
   type SlotComparisonCardState,
 } from "../../web/ui/src/overlay/ItemDecisionCard";
+import type { ItemCompareStats } from "../../web/ui/src/types";
 
 interface PairedBuildSummary {
   sessionId: string;
@@ -76,6 +79,46 @@ const SLOT_LABELS_KO: Record<string, string> = {
   "Weapon 1": "주무기",
   "Weapon 2": "보조장비",
 };
+
+const activeLeagueCache: Partial<Record<GameId, string>> = {};
+
+type OverlayViewMode = "price" | "compare";
+
+const COMPARE_STAT_CARDS: Array<{
+  key: keyof ItemCompareStats;
+  ko: string;
+  en: string;
+  kind: "big" | "int" | "res";
+  pct?: "dpsPct" | "ehpPct";
+}> = [
+  { key: "dps", ko: "DPS", en: "DPS", kind: "big", pct: "dpsPct" },
+  { key: "ehp", ko: "EHP", en: "EHP", kind: "big", pct: "ehpPct" },
+  { key: "life", ko: "생명력", en: "Life", kind: "int" },
+  { key: "es", ko: "에너지 보호막", en: "Energy Shield", kind: "int" },
+  { key: "fireRes", ko: "화염 저항", en: "Fire Res", kind: "res" },
+  { key: "coldRes", ko: "냉기 저항", en: "Cold Res", kind: "res" },
+  { key: "lightningRes", ko: "번개 저항", en: "Lightning Res", kind: "res" },
+  { key: "chaosRes", ko: "카오스 저항", en: "Chaos Res", kind: "res" },
+];
+
+function fmtStatValue(value: number, kind: "big" | "int" | "res"): string {
+  if (!Number.isFinite(value)) return "-";
+  if (kind === "res") return `${Math.round(value)}%`;
+  if (kind === "big") {
+    if (Math.abs(value) >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
+    if (Math.abs(value) < 100) return value.toFixed(1);
+  }
+  return Math.round(value).toLocaleString();
+}
+
+function resolveIconAssetKind(parsed: ParsedClipboardItem): string {
+  if (parsed.rarity === "gem" || parsed.category === "gem") return "gem";
+  if (parsed.category === "rune") return "rune";
+  if (parsed.category === "soul_core") return "soul_core";
+  if (parsed.rarity === "currency" || parsed.category === "currency") return "currency";
+  if (parsed.rarity === "unique") return "unique";
+  return "equipment";
+}
 
 function resolveEconomyKind(parsed: ParsedClipboardItem): "unique" | "exchange" | null {
   if (parsed.unidentified) return null;
@@ -205,14 +248,20 @@ export const OverlayApp: React.FC = () => {
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
 
   const [rawText, setRawText] = useState<string>("");
+  const [activeView, setActiveView] = useState<OverlayViewMode>("price");
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [elevationRequired, setElevationRequired] = useState<boolean>(false);
   const [restartingAdmin, setRestartingAdmin] = useState<boolean>(false);
+  const [artUrl, setArtUrl] = useState<string | null>(null);
+  const [activeLeague, setActiveLeague] = useState<string | null>(
+    () => activeLeagueCache["poe2"] ?? null,
+  );
   const [economyState, setEconomyState] = useState<EconomyCardState | null>(null);
   const [slotState, setSlotState] = useState<SlotComparisonCardState | null>(null);
   const [busyCompare, setBusyCompare] = useState(false);
 
   const seqRef = useRef(0);
+  const effectiveGame: GameId = conn.activeBuild?.game ?? game;
 
   const refreshState = useCallback(async () => {
     setRefreshingState(true);
@@ -238,6 +287,32 @@ export const OverlayApp: React.FC = () => {
     void refreshState();
   }, [refreshState]);
 
+  // 현재 게임의 활성 리그 조회(희귀·마법 공식 거래소 링크에 실제 리그명 반영)
+  useEffect(() => {
+    const cached = activeLeagueCache[effectiveGame];
+    if (cached) {
+      setActiveLeague(cached);
+      return;
+    }
+    let cancelled = false;
+    setActiveLeague(null);
+    void invoke<{ defaultLeague?: string | null }>("overlay_get_leagues", {
+      game: effectiveGame,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const league = res?.defaultLeague?.trim() || null;
+        if (league) activeLeagueCache[effectiveGame] = league;
+        setActiveLeague(league);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveLeague(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveGame]);
+
   const parsed = useMemo(
     () => (looksLikeItemClipboard(rawText) ? parseItemClipboard(rawText) : null),
     [rawText],
@@ -257,11 +332,30 @@ export const OverlayApp: React.FC = () => {
       const seq = ++seqRef.current;
       setCaptureNotice(null);
       setRawText(text);
-      // 시세 판단 우선: 새 아이템을 읽으면 이전 빌드 비교 결과를 비우고 시세만 즉시 조회한다.
+      // 시세 판단 우선: 새 아이템을 읽으면 시세 탭으로 즉시 전환하고 이전 비교 결과·이미지를 비운다.
+      setActiveView("price");
       setSlotState(null);
       setBusyCompare(false);
+      setArtUrl(null);
       const itemParsed = parseItemClipboard(text);
       const ecoKind = resolveEconomyKind(itemParsed);
+
+      // 아이템 아트워크(data URI) 비동기 조회 — CSP 완화 없이 Rust가 고정 오리진에서 직접 수신
+      void invoke<string | null>("overlay_resolve_item_icon", {
+        game: activeGame,
+        name: itemParsed.name || null,
+        base: itemParsed.baseType || null,
+        rarity: itemParsed.rarity,
+        kind: resolveIconAssetKind(itemParsed),
+      })
+        .then((uri) => {
+          if (seq !== seqRef.current) return;
+          setArtUrl(uri ?? null);
+        })
+        .catch(() => {
+          if (seq !== seqRef.current) return;
+          setArtUrl(null);
+        });
 
       // 공개 참고 시세(poe.ninja) 비동기 조회 — 한·영 모두 직접 조회
       if (ecoKind) {
@@ -507,6 +601,36 @@ export const OverlayApp: React.FC = () => {
     }
   };
 
+  const handleOpenCompareTab = useCallback(() => {
+    if (!parsed || isNonEquippable(parsed)) return;
+    setActiveView("compare");
+    if (conn.paired && conn.activeBuild && !slotState?.data && !busyCompare) {
+      void handleRunBuildCompare();
+    }
+  }, [parsed, conn.paired, conn.activeBuild, slotState?.data, busyCompare, handleRunBuildCompare]);
+
+  const handleOpenTradeUrl = useCallback((url: string) => {
+    void invoke("overlay_open_trade_url", { url }).catch((err) => {
+      setCaptureNotice(String(err));
+    });
+  }, []);
+
+  const equippable = Boolean(parsed && !isNonEquippable(parsed));
+  const activeSlotEntry = useMemo(() => {
+    const entries = slotState?.data?.results ?? [];
+    if (entries.length === 0) return null;
+    return entries.find((e) => e.slot === slotState?.activeSlot) ?? entries.find((e) => e.ok) ?? entries[0];
+  }, [slotState]);
+
+  const compareTabBadge = useMemo(() => {
+    if (!activeSlotEntry?.ok || !activeSlotEntry.delta) return null;
+    const dps = fmtSlotDeltaLine(activeSlotEntry.delta.dps, activeSlotEntry.delta.dpsPct);
+    const ehp = fmtSlotDeltaLine(activeSlotEntry.delta.ehp, activeSlotEntry.delta.ehpPct);
+    if (dps.tone !== "is-zero") return `DPS ${dps.text}`;
+    if (ehp.tone !== "is-zero") return `EHP ${ehp.text}`;
+    return isKo ? "변화 없음" : "No delta";
+  }, [activeSlotEntry, isKo]);
+
   const slotLabel = (slot: string) => (isKo ? SLOT_LABELS_KO[slot] ?? slot : slot);
 
   return (
@@ -516,6 +640,32 @@ export const OverlayApp: React.FC = () => {
           <span>POB AGENT</span>
           <span className="hud-pill">OVERLAY</span>
         </div>
+        {parsed && decision && (
+          <div className="hud-seg" role="tablist" aria-label={t("보기 전환", "View mode")}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === "price"}
+              className={`hud-seg-btn ${activeView === "price" ? "is-active" : ""}`}
+              onClick={() => setActiveView("price")}
+            >
+              {t("시세 판단", "Price Check")}
+            </button>
+            {equippable && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeView === "compare"}
+                className={`hud-seg-btn ${activeView === "compare" ? "is-active" : ""}`}
+                onClick={handleOpenCompareTab}
+              >
+                {busyCompare && <Loader2 size={11} className="spin" />}
+                <span>{t("내 빌드 비교", "Build Compare")}</span>
+                {compareTabBadge && <span className="hud-seg-meta">{compareTabBadge}</span>}
+              </button>
+            )}
+          </div>
+        )}
         <div className="hud-controls">
           <button
             type="button"
@@ -709,40 +859,137 @@ export const OverlayApp: React.FC = () => {
         {captureNotice && <div className="hud-notice">{captureNotice}</div>}
 
         {parsed && decision ? (
-          <>
+          activeView === "price" ? (
             <ItemDecisionCard
-              game={conn.activeBuild?.game ?? game}
+              game={effectiveGame}
               lang={lang}
               parsed={parsed}
               decision={decision}
+              artUrl={artUrl}
+              activeLeague={activeLeague}
               economy={economyState}
               slotComparison={slotState}
               slotLabel={slotLabel}
-              compact
+              hideSlotGrid
+              onOpenTradeUrl={handleOpenTradeUrl}
             />
-            {conn.paired && !isNonEquippable(parsed) && (
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {!conn.activeBuild
-                    ? t("상단에서 비교할 빌드를 먼저 선택하세요.", "Select a build above to compare.")
-                    : slotState?.data
-                      ? t("내 빌드 슬롯 비교가 표시되었습니다.", "Build slot comparison loaded.")
-                      : t("필요할 때만 내 빌드 장착 변화를 계산합니다.", "Compare with your build only when needed.")}
-                </span>
-                <button
-                  type="button"
-                  className="hud-btn hud-btn-gold"
-                  disabled={busyCompare || !conn.activeBuild}
-                  onClick={() => void handleRunBuildCompare()}
-                >
-                  {busyCompare && <Loader2 size={12} className="spin" />}
-                  {slotState?.data
-                    ? t("다시 비교", "Re-compare")
-                    : t("내 빌드와 비교", "Compare with Build")}
-                </button>
-              </div>
-            )}
-          </>
+          ) : (
+            <div className="hud-compare-view">
+              {!conn.paired ? (
+                <div className="hud-empty">
+                  <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
+                    {t("내 빌드와 비교하려면 로그인이 필요합니다", "Sign in to compare with your build")}
+                  </strong>
+                  <div style={{ fontSize: 11.5 }}>
+                    {t(
+                      "상단의 [Google로 로그인]을 누르면 저장된 빌드와 즉시 DPS·EHP·저항 변화를 계산합니다.",
+                      "Sign in with Google above to calculate DPS, EHP, and resistance deltas against your saved build.",
+                    )}
+                  </div>
+                </div>
+              ) : !conn.activeBuild ? (
+                <div className="hud-empty">
+                  <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
+                    {t("비교할 빌드를 선택해 주세요", "Select a build to compare")}
+                  </strong>
+                  <div style={{ fontSize: 11.5 }}>
+                    {t(
+                      "상단 드롭다운에서 비교 기준 빌드를 선택하면 즉시 계산할 수 있습니다.",
+                      "Choose a build from the top selector to run comparison.",
+                    )}
+                  </div>
+                </div>
+              ) : busyCompare ? (
+                <div className="hud-empty">
+                  <Loader2 size={18} className="spin" style={{ color: "var(--gold-bright)" }} />
+                  <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
+                    {t("PoB 엔진으로 슬롯 교체 영향 계산 중…", "Calculating slot impact with PoB…")}
+                  </strong>
+                </div>
+              ) : slotState?.data ? (
+                <>
+                  <div className="hud-compare-head">
+                    <span className="hud-compare-sub">
+                      {t("비교 기준 빌드:", "Target build:")}{" "}
+                      <strong>
+                        [{conn.activeBuild.game.toUpperCase()}] {conn.activeBuild.name}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="hud-btn hud-btn-gold"
+                      disabled={busyCompare}
+                      onClick={() => void handleRunBuildCompare()}
+                    >
+                      <RefreshCw size={11} />
+                      {t("다시 계산", "Recalculate")}
+                    </button>
+                  </div>
+                  <SlotImpactGrid
+                    lang={lang}
+                    entries={slotState.data.results}
+                    activeSlot={activeSlotEntry?.slot ?? null}
+                    onSelectSlot={(slot) =>
+                      setSlotState((prev) => (prev ? { ...prev, activeSlot: slot } : prev))
+                    }
+                    slotLabel={slotLabel}
+                  />
+                  {activeSlotEntry?.ok &&
+                    activeSlotEntry.before &&
+                    activeSlotEntry.after &&
+                    activeSlotEntry.delta && (
+                      <div className="hud-stat-grid">
+                        {COMPARE_STAT_CARDS.map((card) => {
+                          const beforeVal = activeSlotEntry.before![card.key];
+                          const afterVal = activeSlotEntry.after![card.key];
+                          const deltaVal = activeSlotEntry.delta![card.key];
+                          const pctVal = card.pct ? activeSlotEntry.delta![card.pct] : null;
+                          const step = card.kind === "big" && Math.abs(deltaVal) < 100 ? 0.1 : 1;
+                          const shown = Math.round(deltaVal / step) * step;
+                          const tone = shown > 0 ? "is-pos" : shown < 0 ? "is-neg" : "is-zero";
+                          const deltaText =
+                            shown === 0
+                              ? "0"
+                              : `${shown > 0 ? "+" : "-"}${fmtStatValue(Math.abs(shown), card.kind)}`;
+                          return (
+                            <div key={card.key} className="hud-stat-card">
+                              <span className="hud-stat-label">{isKo ? card.ko : card.en}</span>
+                              <span className={`hud-stat-delta ${tone}`}>
+                                {deltaText}
+                                {typeof pctVal === "number" && Number.isFinite(pctVal) && shown !== 0 && (
+                                  <small>
+                                    {" "}
+                                    ({pctVal >= 0 ? "+" : ""}
+                                    {pctVal.toFixed(1)}%)
+                                  </small>
+                                )}
+                              </span>
+                              <span className="hud-stat-range">
+                                {fmtStatValue(beforeVal, card.kind)} → {fmtStatValue(afterVal, card.kind)}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                </>
+              ) : (
+                <div className="hud-empty">
+                  <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
+                    {t("내 빌드 장착 비교 준비됨", "Ready to compare with your build")}
+                  </strong>
+                  <button
+                    type="button"
+                    className="hud-btn hud-btn-gold"
+                    disabled={busyCompare}
+                    onClick={() => void handleRunBuildCompare()}
+                  >
+                    {t("내 빌드와 비교 계산", "Run Build Comparison")}
+                  </button>
+                </div>
+              )}
+            </div>
+          )
         ) : (
           <div className="hud-empty">
             <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>

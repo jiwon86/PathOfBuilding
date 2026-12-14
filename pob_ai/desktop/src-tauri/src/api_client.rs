@@ -1,6 +1,8 @@
 // 고정 오리진 전용 Rust HTTP 클라이언트 (Origin/Sec-Fetch 헤더 없는 순수 네이티브 JSON 요청).
 // 장기 기기 Bearer 토큰은 Rust 내부 메모리·DPAPI에만 머물며 JS로 절대 전달되지 않는다.
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -465,5 +467,119 @@ impl OverlayApiClient {
         resp.json::<Value>()
             .await
             .map_err(|e| format!("참고 시세 파싱 실패: {e}"))
+    }
+
+    /// 현재 활성 리그 목록 조회 (희귀·마법 공식 거래소 링크에 실제 리그 반영).
+    pub async fn get_economy_leagues(&self, game: &str) -> Result<Value, String> {
+        if game != "poe1" && game != "poe2" {
+            return Err("허용되지 않은 게임 식별자입니다.".into());
+        }
+        let url = self.endpoint(&format!("/api/economy/{game}/leagues"))?;
+        let resp = self
+            .http
+            .get(url)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
+            .send()
+            .await
+            .map_err(|e| format!("활성 리그 조회 실패: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("활성 리그 조회 실패 (HTTP {})", resp.status()));
+        }
+        resp.json::<Value>()
+            .await
+            .map_err(|e| format!("활성 리그 파싱 실패: {e}"))
+    }
+
+    /// 고정 서버 ItemAssets에서 아이템 아트워크를 조회해 `data:image/*;base64,...` URI로 반환한다.
+    /// (로컬 오버레이 CSP의 `img-src 'self' data:` 및 `connect-src 'none'` 정책을 완화하지 않음)
+    pub async fn resolve_item_icon_data_uri(
+        &self,
+        game: &str,
+        name: Option<&str>,
+        base: Option<&str>,
+        rarity: Option<&str>,
+        kind: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if game != "poe1" && game != "poe2" {
+            return Err("허용되지 않은 게임 식별자입니다.".into());
+        }
+        let mut url = self.endpoint(&format!("/api/item-assets/{game}/resolve"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(v) = name.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("name", v);
+            }
+            if let Some(v) = base.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("base", v);
+            }
+            if let Some(v) = rarity.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("rarity", v);
+            }
+            if let Some(v) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("kind", v);
+            }
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
+            .send()
+            .await
+            .map_err(|e| format!("아이템 이미지 경로 조회 실패: {e}"))?;
+
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        let Some(icon_path) = body
+            .get("iconUrl")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+
+        let expected = Url::parse(&self.origin).map_err(|_| "유효하지 않은 API 오리진입니다.")?;
+        let img_url = expected
+            .join(icon_path)
+            .map_err(|_| "아이템 이미지 경로를 구성할 수 없습니다.")?;
+        if img_url.origin() != expected.origin() {
+            return Ok(None);
+        }
+
+        let img_resp = self
+            .http
+            .get(img_url)
+            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
+            .send()
+            .await
+            .map_err(|e| format!("아이템 이미지 다운로드 실패: {e}"))?;
+        if !img_resp.status().is_success() {
+            return Ok(None);
+        }
+        let content_type = img_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .map(str::trim)
+            .unwrap_or("image/webp")
+            .to_ascii_lowercase();
+        if !content_type.starts_with("image/") {
+            return Ok(None);
+        }
+        let bytes = img_resp
+            .bytes()
+            .await
+            .map_err(|e| format!("아이템 이미지 바이트 읽기 실패: {e}"))?;
+        if bytes.is_empty() || bytes.len() > 512 * 1024 {
+            return Ok(None);
+        }
+        let encoded = BASE64_STANDARD.encode(&bytes);
+        Ok(Some(format!("data:{content_type};base64,{encoded}")))
     }
 }

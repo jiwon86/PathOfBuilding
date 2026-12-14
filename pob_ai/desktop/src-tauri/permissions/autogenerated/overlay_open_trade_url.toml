@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-open-trade-url"
+description = "Enables the overlay_open_trade_url command without any pre-configured scope."
+commands.allow = ["overlay_open_trade_url"]
+
+[[permission]]
+identifier = "deny-overlay-open-trade-url"
+description = "Denies the overlay_open_trade_url command without any pre-configured scope."
+commands.deny = ["overlay_open_trade_url"]

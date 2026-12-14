@@ -588,10 +588,14 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     const firstNonMeta = nonMetaLines[0];
     if (!sectionHasAdvHeader && NON_MOD_SECTION_LINE_RE.test(firstNonMeta)) {
       if (/^(?:Requirements|요구 사항)/i.test(firstNonMeta)) {
-        const inlineReq = firstNonMeta.replace(/^(?:Requirements|요구 사항)\s*:\s*/i, "").trim();
+        const stripReqTags = (s: string) =>
+          s.replace(/\s*\((?:augmented|강화됨|unmet|미충족)\)/gi, "").trim();
+        const inlineReq = stripReqTags(
+          firstNonMeta.replace(/^(?:Requirements|요구 사항)\s*:\s*/i, ""),
+        );
         const extraReqs = nonMetaLines
           .slice(1)
-          .map((l) => l.replace(/\s*\((?:unmet|미충족)\)/gi, "").trim())
+          .map(stripReqTags)
           .filter(Boolean);
         const parts = [inlineReq, ...extraReqs].filter(Boolean);
         if (parts.length > 0) {
@@ -603,8 +607,10 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         for (const propLine of nonMetaLines) {
           const m = /^([^:]+):\s*(.+)$/.exec(propLine);
           if (!m) continue;
-          const augmented = /\((?:augmented|강화됨)\)/i.test(m[2]);
-          const cleanVal = m[2].replace(/\s*\((?:augmented|강화됨|unmet|미충족)\)/gi, "").trim();
+          const augmented = /\((?:augmented|강화됨|fire|cold|lightning|chaos)\)/i.test(m[2]);
+          const cleanVal = m[2]
+            .replace(/\s*\((?:augmented|강화됨|unmet|미충족|fire|cold|lightning|chaos)\)/gi, "")
+            .trim();
           if (cleanVal) {
             properties.push({ label: m[1].trim(), value: cleanVal, augmented });
           }
@@ -621,10 +627,16 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     const sectionTaggedRune = nonMetaLines.some((l) => /\((?:rune|룬)\)\s*$/i.test(l));
     const sectionTaggedImplicit = nonMetaLines.some((l) => /\((?:implicit|고정)\)\s*$/i.test(l));
 
-    // 고유 아이템의 명시 옵션 이후 문단: 최하단 서사(Flavour Text)로 수집한다(노트·사용 안내 제외).
-    const isInstructionOrNote = nonMetaLines.every((l) =>
-      /^(?:Note\s*:|참고\s*:|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭)/i.test(l),
+    // 고유 아이템의 명시 옵션 이후 문단: 최하단 서사(Flavour Text)로 수집한다(노트·사용 안내·메타 플래그 제외).
+    const isInstructionOrNote = nonMetaLines.every(
+      (l) =>
+        /^(?:Note\s*:|참고\s*:|장착 시|오른쪽 클릭|Right click|Place into|Shift\s*클릭|거래 불가|계정 귀속|분할됨|모독됨|Cannot be traded|Account-bound|Split|Unmodifiable|Desecrated)/i.test(
+          l,
+        ) || (l.startsWith("(") && l.endsWith(")")),
     );
+    if (isInstructionOrNote && !sectionHasAdvHeader) {
+      continue;
+    }
     if (
       !sectionHasAdvHeader &&
       !sectionTaggedEnchant &&

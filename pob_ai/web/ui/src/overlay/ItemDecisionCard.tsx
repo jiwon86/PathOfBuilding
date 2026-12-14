@@ -52,6 +52,8 @@ export interface ItemDecisionCardProps {
   slotLabel?: (slot: string) => string;
   compact?: boolean;
   hideSlotGrid?: boolean;
+  /** 데스크톱 Tauri 오버레이에서 시스템 브라우저로 공식 거래소 URL을 열 때 사용하는 선택 핸들러 */
+  onOpenTradeUrl?: (url: string) => void;
 }
 
 type CurrencyUnit = "divine" | "exalted" | "chaos";
@@ -513,6 +515,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   slotLabel,
   compact = false,
   hideSlotGrid = false,
+  onOpenTradeUrl,
 }) => {
   const isKo = lang === "ko";
   const t = (ko: string, en: string) => (isKo ? ko : en);
@@ -1440,6 +1443,14 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
               href={tradeUrl}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={
+                onOpenTradeUrl
+                  ? (e) => {
+                      e.preventDefault();
+                      onOpenTradeUrl(tradeUrl);
+                    }
+                  : undefined
+              }
             >
               {resolvedLeague
                 ? t(`공식 거래소 열기 (${resolvedLeague}) ↗`, `Open Trade (${resolvedLeague}) ↗`)
