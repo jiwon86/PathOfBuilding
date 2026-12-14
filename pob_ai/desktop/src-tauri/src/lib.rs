@@ -545,7 +545,7 @@ fn spawn_startup_splash(app: &AppHandle, hotkey_text: &str) {
         SPLASH_LABEL,
         WebviewUrl::App("splash.html".into()),
     )
-    .title("POB AGENT Overlay")
+    .title("POB AGENT")
     .inner_size(400.0, 246.0)
     .resizable(false)
     .decorations(false)
