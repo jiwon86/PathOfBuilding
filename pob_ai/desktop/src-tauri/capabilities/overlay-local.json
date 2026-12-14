@@ -14,6 +14,7 @@
     "allow-overlay-get-leagues",
     "allow-overlay-resolve-item-icon",
     "allow-overlay-open-trade-url",
+    "allow-overlay-trade-search",
     "allow-overlay-compare-slots",
     "allow-overlay-start-google-login",
     "allow-overlay-cancel-google-login",

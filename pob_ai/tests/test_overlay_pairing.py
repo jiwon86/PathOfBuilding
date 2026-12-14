@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
+import json
 from pathlib import Path
 import secrets
 import sqlite3
@@ -30,6 +31,11 @@ _FOREIGN = {"Origin": "https://other.example"}
 _PAIR = "/api/overlay/pairing"
 _ME = "/api/overlay/me"
 _COMPARE = "/api/overlay/compare-slots"
+_TRADE = "/api/overlay/trade-normalize"
+_TRADE_ITEM = {
+    "game": "poe2",
+    "raw": "아이템 종류: 반지\n희귀도: 희귀\n죽음의 매듭\n루비 반지\n--------\n생명력 최대치 +37",
+}
 _REVOKE = "/api/overlay/revoke"
 _DEVICES = "/api/me/overlay-devices"
 _ITEM = {"raw": "Rarity: RARE\nPrivate Band\nIron Ring\n+57 to maximum Life"}
@@ -170,6 +176,85 @@ def test_overlay_migration_preserves_device_and_web_oauth_state(tmp_path: Path) 
         index = db.execute("PRAGMA index_info(idx_overlay_device_user)")
         assert [row[2] for row in index] == ["user_id", "last_used_at"]
         assert db.execute("SELECT count(*) FROM overlay_devices").fetchone() == (0,)
+
+
+def test_guest_trade_normalization_is_native_and_size_limited(
+    client: TestClient,
+) -> None:
+    for headers in (_ORIGIN, {"Sec-Fetch-Site": "same-origin"}):
+        denied = client.post(_TRADE, headers=headers, json=_TRADE_ITEM)
+        assert denied.status_code == 403
+        assert denied.json()["code"] == "native_client_required"
+
+    headers = {"Content-Type": "application/json"}
+    payload = json.dumps(_TRADE_ITEM, ensure_ascii=False).encode().ljust(8192)
+    response = client.post(_TRADE, headers=headers, content=payload)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in response.headers and "죽음의 매듭" not in response.text
+    item = response.json()
+    assert item["game"] == "poe2" and item["rarity"] == "rare"
+    assert item["itemClassEn"] == "Rings" and item["nameEn"] is None
+    assert item["baseTypeEn"] == "Ruby Ring"
+    assert item["lines"] == [
+        {
+            "original": "생명력 최대치 +37",
+            "english": "+37 to maximum Life",
+            "templateEn": "+# to maximum Life",
+            "scope": "explicit",
+            "statId": None,
+        }
+    ]
+    oversized = client.post(_TRADE, headers=headers, content=payload + b" ")
+    assert oversized.status_code == 413
+    assert oversized.headers["cache-control"] == "no-store"
+
+
+def test_trade_normalization_rejects_bad_input(client: TestClient) -> None:
+    for body in (
+        {"raw": "missing game"},
+        {"game": "poe1"},
+        {**_TRADE_ITEM, "game": "poe3"},
+        {**_TRADE_ITEM, "raw": " \n"},
+        {**_TRADE_ITEM, "raw": ["invalid"]},
+        {**_TRADE_ITEM, "sessionId": "extra"},
+    ):
+        assert client.post(_TRADE, json=body).status_code == 400
+    malformed = client.post(
+        _TRADE,
+        headers={"Content-Type": "application/json"},
+        content=b'{"game":"poe1","raw":"\\ud800"}',
+    )
+    assert malformed.status_code == 400
+    unresolved = client.post(_TRADE, json={"game": "poe1", "raw": "private text"})
+    assert (
+        unresolved.status_code == 422 and unresolved.json()["code"] == "item_unresolved"
+    )
+    assert "private text" not in unresolved.text
+
+
+def test_trade_normalization_unavailable_dictionary(tmp_path: Path) -> None:
+    game_dir = tmp_path / "db" / "poe2"
+    game_dir.mkdir(parents=True)
+    (game_dir / "manifest.json").write_text("{}", encoding="utf-8")
+    app = create_app(
+        session_store_dir=tmp_path / "sessions", db_bundle_dir=game_dir.parent
+    )
+    with TestClient(app) as client:
+        result = client.post(_TRADE, json=_TRADE_ITEM)
+        assert result.status_code == 503
+        assert "죽음의 매듭" not in result.text and str(tmp_path) not in result.text
+
+
+def test_trade_normalization_is_rate_limited_per_ip(client: TestClient) -> None:
+    for _ in range(60):
+        assert client.post(_TRADE, json=_TRADE_ITEM).status_code == 200
+    limited = client.post(_TRADE, json=_TRADE_ITEM)
+    assert limited.status_code == 429 and int(limited.headers["retry-after"]) > 0
+    assert limited.json()["code"] == "trade_normalize_rate_limited"
+    assert client.post(_COMPARE, json=_ITEM).status_code == 401
+    with TestClient(client.app, client=("192.0.2.2", 4321)) as other:
+        assert other.post(_TRADE, json=_TRADE_ITEM).status_code == 200
 
 
 def test_browser_requests_cannot_start_pairing(client: TestClient) -> None:

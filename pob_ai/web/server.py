@@ -770,7 +770,6 @@ def create_app(
         on_login_claim=_claim_on_login,
         build_stats_fn=_user_build_stats,
     )
-    overlay = OverlayApi(auth, sessions, limits)
     jobs = RecommendJobManager(
         engine_factory=engine_factory,
         recommender=recommender,
@@ -789,6 +788,7 @@ def create_app(
     # Coalesce cold league requests before they occupy the shared thread pool.
     league_requests = {game: asyncio.Lock() for game in ("poe1", "poe2")}
     clipboard = ItemClipboardNormalizer(bundle, static_db)
+    overlay = OverlayApi(auth, sessions, limits, clipboard)
     dist = ui_dist_dir or DEFAULT_UI_DIST
 
     def _attach_owner_cookie(

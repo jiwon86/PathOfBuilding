@@ -91,6 +91,140 @@ def test_advanced_copy(normalizer: ItemClipboardNormalizer) -> None:
     assert normalizer.normalize("poe2", mismatch)["status"] == "blocked"
 
 
+_QUARTERSTAFF = """아이템 종류: 육척봉
+희귀도: 희귀
+고통 주문
+우아한 육척봉
+--------
+아이템 레벨: 81
+--------
+{ 분열된 접미어 속성 부여 "- 광휘" (등급: 1) — 공격 }
+정확도 +114
+시야 반경 10% 증가
+{ 모독된 접두어 속성 부여 }
+화염 피해 59(55-65)~97(90-110) 추가
+--------
+공격 속도 27% 증가"""
+
+
+@_NEEDS_INDEX
+def test_qualified_headers_keep_native_affix_and_scope(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    result = normalizer.normalize("poe2", _QUARTERSTAFF)
+    assert result["status"] == "ok"
+    assert (
+        '{ Fractured Suffix Modifier "of Radiance" (Tier: 1) }'
+        in result["normalizedRaw"]
+    )
+    assert (
+        "{ Desecrated Prefix Modifier }\nAdds 59(55-65) to 97(90-110) Fire Damage"
+        in result["normalizedRaw"]
+    )
+    wrong = _QUARTERSTAFF.replace("정확도 +114", "생명력 최대치 +114")
+    assert normalizer.normalize("poe2", wrong)["status"] == "blocked"
+    conflict = _QUARTERSTAFF.replace("정확도 +114", "정확도 +114 (모독됨)")
+    assert normalizer.normalize("poe2", conflict)["status"] == "blocked"
+    poe1 = _RARE + "\n{ 모독된 접미어 속성 부여 }\n정확도 +114"
+    assert normalizer.normalize("poe1", poe1)["status"] == "blocked"
+
+
+@_NEEDS_INDEX
+def test_trade_advanced_ko_and_en_have_same_filters(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    trade = normalizer.normalize_trade("poe2", _QUARTERSTAFF)
+    assert trade is not None
+    assert trade["game"] == "poe2" and trade["rarity"] == "rare"
+    assert trade["itemClassEn"] == "Quarterstaves" and trade["nameEn"] is None
+    assert trade["baseTypeEn"] == "Graceful Quarterstaff"
+    assert trade["unresolvedLines"] == []
+    assert [line["scope"] for line in trade["lines"]] == [
+        "fractured",
+        "fractured",
+        "desecrated",
+        "explicit",
+    ]
+    assert trade["lines"][2] == {
+        "original": "화염 피해 59(55-65)~97(90-110) 추가",
+        "english": "Adds 59 to 97 Fire Damage",
+        "templateEn": "Adds # to # Fire Damage",
+        "scope": "desecrated",
+        "statId": None,
+    }
+    english = normalizer.normalize("poe2", _QUARTERSTAFF)["normalizedRaw"]
+    native = normalizer.normalize_trade("poe2", english)
+    assert native is not None and not native["unresolvedLines"]
+    for actual, expected in zip(native["lines"], trade["lines"], strict=True):
+        assert {**actual, "original": expected["original"]} == expected
+
+
+@_NEEDS_INDEX
+def test_trade_scopes_do_not_change_simulation_safety(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = (
+        _RARE
+        + "\n화염 저항 +20% (룬)\n마나 최대치 +30 (인챈트)\n힘 10당 무기 피해 7% 증가\n미확인 속성 +33"
+    )
+    result = normalizer.normalize_trade("poe2", raw)
+    assert result is not None
+    assert result["unresolvedLines"] == ["미확인 속성 +33"]
+    assert [(line["templateEn"], line["scope"]) for line in result["lines"]] == [
+        ("+#% to Fire Resistance", "implicit"),
+        ("+# to maximum Life", "explicit"),
+        ("+#% to Cold Resistance", "explicit"),
+        ("+#% to Fire Resistance", "rune"),
+        ("+# to maximum Mana", "enchant"),
+        ("#% increased Weapon Damage per 10 Strength", "explicit"),
+    ]
+    assert normalizer.normalize("poe2", raw.split("\n미확인")[0])["status"] == "blocked"
+    unique = normalizer.normalize_trade(
+        "poe2", "희귀도: 고유\n영원한 응시\n담청색 목걸이\n--------\n마나 최대치 +48"
+    )
+    assert unique is not None and unique["nameEn"] == "The Everlasting Gaze"
+    assert unique["baseTypeEn"] == "Azure Amulet" and unique["itemClassEn"] == "Amulets"
+    assert (
+        normalizer.normalize_trade("poe2", _RARE.replace("루비 반지", "쌍보석 반지"))
+        is None
+    )
+    assert normalizer.normalize_trade("poe2", " ") is None
+
+
+def test_trade_poe1_rare_filters_and_uncertain_lines(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    trade = normalizer.normalize_trade("poe1", _RARE + "\n화염 저항 -25%")
+    assert trade is not None and trade["game"] == "poe1"
+    assert trade["baseTypeEn"] == "Ruby Ring" and trade["nameEn"] is None
+    assert trade["unresolvedLines"] == ["화염 저항 -25%"]
+    assert [line["english"] for line in trade["lines"]] == [
+        "+29% to Fire Resistance",
+        "+37 to maximum Life",
+        "+23% to Cold Resistance",
+    ]
+
+
+@_NEEDS_INDEX
+def test_trade_ordinary_marks_and_invalid_sections(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = _QUARTERSTAFF.split("{", 1)[0] + (
+        "화염 피해 59~97 추가 (분열됨)\n"
+        "1초마다 생명력의 1.5(1.1-1.9)% 재생 (제작됨)\n"
+        "{ 모독된 룬 속성 부여 }\n마나 최대치 +30\n"
+        "{ 룬 속성 부여 }\n냉기 저항 +14%"
+    )
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade is not None
+    assert trade["unresolvedLines"] == ["{ 모독된 룬 속성 부여 }", "마나 최대치 +30"]
+    assert [(line["english"], line["scope"]) for line in trade["lines"]] == [
+        ("Adds 59 to 97 Fire Damage", "fractured"),
+        ("Regenerate 1.5% of maximum Life per second", "crafted"),
+        ("+14% to Cold Resistance", "rune"),
+    ]
+
+
 def test_partial_only_for_unnecessary_metadata(
     normalizer: ItemClipboardNormalizer,
 ) -> None:
@@ -497,6 +631,8 @@ def test_official_stat_id_slot_without_index(tmp_path: Path) -> None:
     result = normalizer.normalize("poe2", _RARE)
     assert result["status"] == "ok"
     assert result["lines"][-2]["statId"] == "explicit.test_life"
+    trade = normalizer.normalize_trade("poe2", _RARE)
+    assert trade is not None and trade["lines"][-2]["statId"] == "explicit.test_life"
     assert (
         normalizer.normalize("poe2", _RARE + "\n시전 속도 14% 증가")["status"]
         == "blocked"
@@ -525,6 +661,13 @@ def test_real_engine_applies_ordinary_and_advanced_rolls(
         for raw, expected_fire, expected_cold in [
             (_RARE, 29, 23),
             (_ADVANCED, 52, 0),
+            (
+                _ADVANCED.replace("접두어", "모독된 접두어").replace(
+                    "접미어", "분열된 접미어"
+                ),
+                52,
+                0,
+            ),
             (unmet, 29, 23),
         ]:
             normalized = normalizer.normalize("poe2", raw)["normalizedRaw"]

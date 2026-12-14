@@ -36,6 +36,7 @@ fn main() {
             "overlay_get_leagues",
             "overlay_resolve_item_icon",
             "overlay_open_trade_url",
+            "overlay_trade_search",
             "overlay_compare_slots",
             "overlay_start_google_login",
             "overlay_cancel_google_login",

@@ -15,7 +15,10 @@ from starlette.routing import Route
 
 from .auth_api import GoogleAuthController, pkce_challenge
 from .auth_store import UserRecord
+from .db_store import DbUnavailableError
 from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
+from .i18n_bundle import I18nBundleError
+from .item_clipboard_normalizer import ItemClipboardNormalizer
 from .overlay_store import OverlayDevice, OverlayError, OverlayLogin
 from .sessions import WebSessionManager
 
@@ -67,14 +70,16 @@ def _text(value: Any, limit: int = 128) -> str:
     return value.strip()
 
 
-async def _body(request: Request, allowed: set[str]) -> dict[str, Any]:
+async def _body(
+    request: Request, allowed: set[str], *, limit: int = 2048
+) -> dict[str, Any]:
     if (
         request.headers.get("content-type", "").split(";")[0].strip().lower()
         != "application/json"
     ):
         raise _invalid()
     try:
-        body = await read_json_body(request, limit=2048)
+        body = await read_json_body(request, limit=limit)
     except JsonBodyError as exc:
         raise OverlayError(
             "invalid_request", str(exc.detail), exc.status_code
@@ -128,11 +133,38 @@ class OverlayApi:
         auth: GoogleAuthController,
         sessions: WebSessionManager,
         limits: ClientLimits,
+        clipboard: ItemClipboardNormalizer,
     ) -> None:
         self.auth = auth
         self.store = auth.store.overlay
         self.sessions = sessions
         self.limits = limits
+        self.clipboard = clipboard
+
+    async def trade_normalize(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "trade_normalize"):
+            return limited
+        _native(request)
+        body = await _body(request, {"game", "raw"}, limit=8192)
+        game, raw = body.get("game"), body.get("raw")
+        if (
+            game not in ("poe1", "poe2")
+            or not isinstance(raw, str)
+            or not raw.strip()
+            or re.search(r"[\ud800-\udfff]", raw)
+        ):
+            raise OverlayError(
+                "invalid_request", "게임과 아이템 원문을 확인해 주세요", 400
+            )
+        try:
+            item = await asyncio.to_thread(self.clipboard.normalize_trade, game, raw)
+        except (DbUnavailableError, I18nBundleError):
+            raise OverlayError(
+                "dictionary_unavailable", "아이템 사전을 불러올 수 없습니다", 503
+            ) from None
+        if item is None:
+            raise OverlayError("item_unresolved", "아이템을 식별할 수 없습니다", 422)
+        return _response(item)
 
     def _origin(self, request: Request) -> str:
         configured = self.auth.config.public_origin
@@ -455,6 +487,9 @@ class OverlayApi:
 
     def routes(self) -> list[Route]:
         return [
+            Route(
+                "/api/overlay/trade-normalize", self.trade_normalize, methods=["POST"]
+            ),
             Route("/api/overlay/auth/start", self.auth_start, methods=["GET"]),
             Route("/api/overlay/auth/exchange", self.auth_exchange, methods=["POST"]),
             Route("/api/auth/desktop/start", self.desktop_start, methods=["GET"]),

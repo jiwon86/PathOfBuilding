@@ -22,6 +22,8 @@ import {
   SlotImpactGrid,
   fmtSlotDeltaLine,
   type EconomyCardState,
+  type LiveTradeFilterPayload,
+  type LiveTradeResult,
   type SlotComparisonCardState,
 } from "../../web/ui/src/overlay/ItemDecisionCard";
 import type { ItemCompareStats } from "../../web/ui/src/types";
@@ -615,6 +617,12 @@ export const OverlayApp: React.FC = () => {
     });
   }, []);
 
+  const handleLiveTradeSearch = useCallback(
+    (payload: LiveTradeFilterPayload) =>
+      invoke<LiveTradeResult>("overlay_trade_search", { request: payload }),
+    [],
+  );
+
   const equippable = Boolean(parsed && !isNonEquippable(parsed));
   const activeSlotEntry = useMemo(() => {
     const entries = slotState?.data?.results ?? [];
@@ -872,6 +880,7 @@ export const OverlayApp: React.FC = () => {
               slotLabel={slotLabel}
               hideSlotGrid
               onOpenTradeUrl={handleOpenTradeUrl}
+              onLiveTradeSearch={handleLiveTradeSearch}
             />
           ) : (
             <div className="hud-compare-view">

@@ -629,4 +629,45 @@ test("Tauri 2 권한 정합성: build.rs에 등록된 모든 overlay_* 커맨드
   assert.equal(overlayUi.includes("1회 읽기"), false, "1회 읽기 버튼은 Ctrl+D 통합으로 제거되어야 한다");
   assert.ok(overlayUi.includes("GoogleGIcon"), "Google 로그인 버튼은 공식 Google G 아이콘을 사용해야 한다");
   assert.ok(overlayUi.includes("overlay_set_hotkey"), "사용자 지정 단축키 설정 커맨드가 연결되어 있어야 한다");
+  assert.ok(overlayUi.includes("overlay_trade_search"), "사용자 PC 직접 거래소 검색 커맨드가 연결되어 있어야 한다");
+});
+
+test("분열된 접미어 헤더({ 분열된 접미어 속성 부여 ... }) 및 속성 (fire)/(augmented) 꼬리표를 정확히 파싱한다", () => {
+  const sample = [
+    "아이템 종류: 육척봉",
+    "아이템 희귀도: 희귀",
+    "고통 주문",
+    "우아한 육척봉",
+    "--------",
+    "퀄리티: +20% (augmented)",
+    "물리 피해: 204-350 (augmented)",
+    "화염 피해: 59-97 (fire)",
+    "치명타 명중 확률: 12.00%",
+    "초당 공격 횟수: 1.35",
+    "--------",
+    "요구 사항: 레벨 58, 192 (augmented) 민첩, 77 (augmented) 지능",
+    "--------",
+    "홈: S S",
+    "--------",
+    "아이템 레벨: 62",
+    "--------",
+    '{ 접두어 속성 부여 "화염" (등급: 4) — 피해, 원소, 화염, 공격 }',
+    "화염 피해 59(51-64)~97(77-98) 추가",
+    '{ 분열된 접미어 속성 부여 "- 광휘" (등급: 1) — 공격 }',
+    "공격 속도 22(20-23)% 증가 (fractured)",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.unrecognizedSections.length, 0);
+  assert.equal(parsed.requirementsText, "레벨 58, 192 민첩, 77 지능");
+  assert.equal(
+    parsed.properties.find((p) => p.label === "화염 피해")?.value,
+    "59-97",
+  );
+  assert.equal(parsed.hasFractured, true);
+  assert.equal(parsed.explicitMods.length, 2);
+  assert.equal(parsed.explicitMods[1].affixSide, "suffix");
+  assert.equal(parsed.explicitMods[1].tier, 1);
+  assert.equal(parsed.explicitMods[1].isFractured, true);
+  assert.equal(parsed.explicitMods[1].text, "공격 속도 22% 증가");
 });

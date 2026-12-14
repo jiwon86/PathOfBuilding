@@ -91,6 +91,40 @@ pub enum PairingTokenPoll {
     Expired(String),
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct TradeNormalizeLine {
+    pub original: String,
+    #[serde(default)]
+    pub english: Option<String>,
+    #[serde(default)]
+    pub template_en: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub stat_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct TradeNormalizeResponse {
+    pub game: String,
+    #[serde(default)]
+    pub rarity: Option<String>,
+    #[serde(default)]
+    pub item_class_en: Option<String>,
+    #[serde(default)]
+    pub name_en: Option<String>,
+    #[serde(default)]
+    pub base_type_en: Option<String>,
+    #[serde(default)]
+    pub lines: Vec<TradeNormalizeLine>,
+    #[serde(default)]
+    pub unresolved_lines: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayCompareOutcome {
@@ -581,5 +615,34 @@ impl OverlayApiClient {
         }
         let encoded = BASE64_STANDARD.encode(&bytes);
         Ok(Some(format!("data:{content_type};base64,{encoded}")))
+    }
+
+    /// 한글 아이템 원문을 서버 로컬 사전(/api/overlay/trade-normalize)으로 영문 베이스·옵션 템플릿으로 정규화한다.
+    /// (비로그인 게스트 포함, PoB 워커 미사용·비저장)
+    pub async fn normalize_trade_item(
+        &self,
+        game: &str,
+        raw: &str,
+    ) -> Result<TradeNormalizeResponse, String> {
+        if game != "poe1" && game != "poe2" {
+            return Err("허용되지 않은 게임 식별자입니다.".into());
+        }
+        let url = self.endpoint("/api/overlay/trade-normalize")?;
+        let resp = self
+            .http
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
+            .json(&json!({ "game": game, "raw": raw }))
+            .send()
+            .await
+            .map_err(|e| format!("아이템 거래소 사전 정규화 실패: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("거래소 사전 정규화 오류 (HTTP {})", resp.status()));
+        }
+        resp.json::<TradeNormalizeResponse>()
+            .await
+            .map_err(|e| format!("거래소 사전 정규화 파싱 실패: {e}"))
     }
 }

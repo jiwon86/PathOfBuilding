@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import re
 from threading import Lock
@@ -118,7 +118,8 @@ _POE2_MARKS = {
     "desecrated": "desecrated",
 }
 _ADVANCED = re.compile(
-    r"\{\s*(접두어?|접미어?|Prefix|Suffix|고정|암시적|태생|Implicit|고유|Unique|룬|Rune)"
+    r"\{\s*(?:(분열된|모독된|Fractured|Desecrated)\s+)?"
+    r"(접두어?|접미어?|Prefix|Suffix|고정|암시적|태생|Implicit|고유|Unique|룬|Rune)"
     r'(?: 속성 부여| 속성| Modifier| 옵션)?(?: "([^"]+)")?'
     r'(?: \((?:등급|티어|Tier):\s*(\d+)\))?(?: [-—] ([^{}"]+)| *)\}'
 )
@@ -244,13 +245,14 @@ def _inline_requirements(value: str) -> dict[str, str] | None:
 class _Stat:
     en: str
     stat_id: str | None = None
+    template: str | None = field(default=None, compare=False)
 
 
-def _render(row: dict[str, str], numbers: list[str]) -> _Stat | None:
+def _render(row: dict[str, str], numbers: list[str], *, english: bool) -> _Stat | None:
     """Bind positional placeholders, retaining literal numbers and advanced rolls."""
     slots = [""] * row["en"].count("#")
     position = 0
-    tokens = list(_SLOT.finditer(row["ko"]))
+    tokens = list(_SLOT.finditer(row["en" if english else "ko"]))
     if len(tokens) != len(numbers):
         return None
     for token, number in zip(tokens, numbers):
@@ -282,6 +284,7 @@ def _render(row: dict[str, str], numbers: list[str]) -> _Stat | None:
     return _Stat(
         re.sub("#", lambda _: next(values), row["en"]),
         row.get("statId") or row.get("stat_id"),
+        row["en"],
     )
 
 
@@ -313,6 +316,8 @@ class _Catalog:
         data = json.loads(bundle.body(game, "ko"))
         self.exact: dict[str, set[_Stat]] = defaultdict(set)
         self.templates: dict[str, list[dict[str, str]]] = defaultdict(list)
+        self.english_exact = frozenset(data["exactStats"])
+        self.english_templates: dict[str, list[dict[str, str]]] = defaultdict(list)
         self.items: dict[str, set[_Item]] = defaultdict(set)
         self.unindexed_titles: dict[str, str | None] = {}
         self.affixes: dict[tuple[str, str], set[_Affix]] = defaultdict(set)
@@ -321,6 +326,7 @@ class _Catalog:
             self.exact[ko].add(_Stat(en))
         for row in data["statTemplates"]:
             self.templates[_SLOT.sub("#", row["ko"])].append(row)
+            self.english_templates[_SLOT.sub("#", row["en"])].append(row)
         self.has_index = db.has_game(game)
         if not self.has_index:
             for en, ko in data["items"].items():
@@ -410,34 +416,44 @@ class _Catalog:
             for line in item["explicits"]
         }
 
-    def stats(self, text: str) -> set[_Stat]:
+    def stats(self, text: str, *, english: bool = False) -> set[_Stat]:
         if "#" in text or "{" in text or "}" in text:
             return set()
-        candidates = set(self.exact.get(text, ()))
+        candidates: set[_Stat] = set()
+        templates = self.english_templates if english else self.templates
         numbers = _ROLL.findall(text)
-        for row in self.templates.get(_ROLL.sub("#", text), ()):
-            if match := _render(row, numbers):
+        for row in templates.get(_ROLL.sub("#", text), ()):
+            if match := _render(row, numbers, english=english):
                 candidates.add(match)
+        # Prefer a matching template over an identical fixed translation.
+        if english:
+            if text in self.english_exact:
+                candidates.add(_Stat(text))
+        else:
+            candidates.update(self.exact.get(text, ()))
         if not candidates and "-" in text:
-            candidates = self._signed_stats(text)
+            candidates = self._signed_stats(text, english=english)
         identified = {c.en for c in candidates if c.stat_id}
         return {c for c in candidates if c.stat_id or c.en not in identified}
 
-    def _signed_stats(self, text: str) -> set[_Stat]:
+    def _signed_stats(self, text: str, *, english: bool) -> set[_Stat]:
         # Try a signed roll only after literal "-#" and "#-#" templates.
         numbers = _SIGNED_ROLL.findall(text)
         if not any(n.startswith("-") for n in numbers):
             return set()
         key = _SIGNED_ROLL.sub("#", text)
-        rows = list(self.templates.get(key, ()))
+        templates = self.english_templates if english else self.templates
+        rows = list(templates.get(key, ()))
         # Some dictionaries store a signed modifier as +# in both languages.
         # Count that reading too, so "-25% to Fire Resistance" cannot silently
         # become the distinct "Fire Resistance is -25%" effect.
         if len(numbers) == 1:
-            for row in self.templates.get(key.replace("#", "+#"), ()):
-                if "+#" in row["ko"] and "+#" in row["en"]:
+            for row in templates.get(key.replace("#", "+#"), ()):
+                if (english or "+#" in row["ko"]) and "+#" in row["en"]:
                     rows.append({**row, "en": row["en"].replace("+#", "#")})
-        return {stat for row in rows if (stat := _render(row, numbers))}
+        return {
+            stat for row in rows if (stat := _render(row, numbers, english=english))
+        }
 
     def bases(self, title: str, kind: str, magic: bool) -> set[_Item]:
         names = {title}
@@ -509,9 +525,15 @@ def _result(
 
 
 class _KoreanItem:
-    def __init__(self, catalog: _Catalog, raw: list[str]) -> None:
+    def __init__(
+        self, catalog: _Catalog, raw: list[str], *, trade: bool = False
+    ) -> None:
         self.catalog = catalog
         self.raw = raw
+        self.trade = trade
+        self.trade_lines: list[dict[str, Any]] = []
+        self.class_label = ""
+        self.rarity = ""
         self.lines = [
             _line(s, None, "unknown", "해석할 수 없는 줄입니다")
             if s.strip()
@@ -522,6 +544,7 @@ class _KoreanItem:
         self.bases: set[_Item] = set()
         self.variants: set[_Item] = set()
         self.section = ""
+        self.affix_mark = ""
         self.requirements: dict[int, tuple[str, str]] = {}
         self.pending_header: int | None = None
         self.affixes: set[_Affix] = set()
@@ -559,10 +582,10 @@ class _KoreanItem:
                     "",
                 )
             if self.kind:
-                label = _SPECIAL_CLASSES.get(
+                self.class_label = _SPECIAL_CLASSES.get(
                     value, _CLASSES.get(self.kind, self.kind + "s")
                 )
-                self.lines[i] = _line(self.raw[i], "Item Class: " + label)
+                self.lines[i] = _line(self.raw[i], "Item Class: " + self.class_label)
             if not indices:
                 self.hold(i, "희귀도와 베이스가 없습니다")
                 return _result("ko", self.lines)
@@ -573,6 +596,7 @@ class _KoreanItem:
         if rarity not in _RARITIES.values() or len(indices) < 1 + int(named):
             self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
             return _result("ko", self.lines)
+        self.rarity = rarity
         self.lines[i] = _line(self.raw[i], "Rarity: " + rarity)
         title = indices.pop(0) if named else None
         base = indices.pop(0)
@@ -627,7 +651,8 @@ class _KoreanItem:
             )
         result = _result("ko", self.lines)
         if (
-            self.catalog.game == "poe2"
+            not self.trade
+            and self.catalog.game == "poe2"
             and self.requirements
             and result["normalizedRaw"]
         ):
@@ -722,6 +747,7 @@ class _KoreanItem:
             self.hold(self.pending_header, "고급 복사 표식 다음에 효과가 없습니다")
             self.pending_header = None
         self.section = ""
+        self.affix_mark = ""
         self.affixes.clear()
 
     def parse_line(self, i: int, text: str) -> None:
@@ -750,6 +776,11 @@ class _KoreanItem:
             return
         if text.endswith("}") and (match := _ADVANCED.fullmatch(text)):
             self.advanced(i, match)
+            return
+        if text.startswith("{"):
+            self.close_section()
+            self.section = "invalid"
+            self.hold(i, "고급 복사 표식을 확인할 수 없습니다")
             return
         if ":" in text:
             key, _, value = text.partition(":")
@@ -784,7 +815,7 @@ class _KoreanItem:
             else:
                 self.hold(i, "속성이나 홈의 형식이 잘못되었거나 중복되었습니다")
             return
-        if self.section == "requirements":
+        if self.section in ("requirements", "invalid"):
             return
         self.pending_header = None
         mark = ""
@@ -793,16 +824,28 @@ class _KoreanItem:
             mark = self.catalog.marks.get(suffix[:-1], "")
             if mark:
                 text = effect.rstrip()
-        if "rune" in (mark, self.section):
+        if not self.trade and "rune" in (mark, self.section):
             self.hold(i, "룬과 홈 효과의 중복 여부를 확인할 수 없습니다")
             return
-        if (mark == "implicit" and self.section in ("Prefix", "Suffix", "Unique")) or (
-            self.section == "implicit" and mark and mark != "implicit"
+        if (
+            (
+                mark in ("implicit", "rune")
+                and self.section in ("Prefix", "Suffix", "Unique")
+            )
+            or (self.section in ("implicit", "rune") and mark and mark != self.section)
+            or (self.affix_mark and mark and mark != self.affix_mark)
         ):
-            self.hold(i, "접사와 태생 옵션 표식이 충돌합니다")
+            self.hold(i, "접사와 옵션 표식이 충돌합니다")
             return
-        options = self.catalog.stats(text)
-        implicit = mark == "implicit" or self.section == "implicit"
+        scope = (
+            self.affix_mark
+            or mark
+            or (self.section if self.section in ("implicit", "rune") else "explicit")
+        )
+        options = self.catalog.stats(
+            text, english=self.trade and not _HANGUL.search(text)
+        )
+        implicit = scope == "implicit"
         if implicit and self.bases:
             matching = {
                 b
@@ -822,7 +865,11 @@ class _KoreanItem:
                 for c in options
                 if any(_signature(c.en) in a.stats for a in self.affixes)
             }
-        elif len(options) > 1 and self.kind and not implicit and not mark:
+        elif (
+            len(options) > 1
+            and self.kind
+            and scope in ("explicit", "fractured", "desecrated")
+        ):
             # Ordinary copies and unrecognized affix headers can still have one
             # verified explicit reading. Never override a matched tier above.
             if self.unique_stats is None and self.unique and self.unique.unique_id:
@@ -850,19 +897,34 @@ class _KoreanItem:
             )
             return
         stat = next(iter(options))
-        effect_key = (
-            "implicit" if implicit else "explicit",
-            stat.stat_id or _signature(stat.en),
-        )
-        if effect_key in self.seen:
-            self.hold(i, "동일 효과의 중복 여부를 확인할 수 없습니다", ambiguous=True)
-            return
-        self.seen.add(effect_key)
+        if self.trade:
+            # Keep literal numbers (e.g. "per 10 Strength") in the source
+            # template. Only the clipboard's advanced roll ranges are removed.
+            self.trade_lines.append(
+                {
+                    "original": self.raw[i],
+                    "english": re.sub(rf"(?<=\d){_RANGE}", "", stat.en),
+                    "templateEn": stat.template or stat.en,
+                    "scope": scope,
+                    "statId": stat.stat_id,
+                }
+            )
+        else:
+            effect_key = (
+                "implicit" if implicit else "explicit",
+                stat.stat_id or _signature(stat.en),
+            )
+            if effect_key in self.seen:
+                self.hold(
+                    i, "동일 효과의 중복 여부를 확인할 수 없습니다", ambiguous=True
+                )
+                return
+            self.seen.add(effect_key)
         normalized = stat.en + (f" ({mark})" if mark else "")
         self.lines[i] = _line(self.raw[i], normalized, stat_id=stat.stat_id)
 
     def advanced(self, i: int, match: re.Match[str]) -> None:
-        kind, name, tier, tags = match.groups()
+        qualifier, kind, name, tier, tags = match.groups()
         self.close_section()
         self.pending_header = i
         if kind in ("접두", "접두어", "Prefix"):
@@ -871,13 +933,26 @@ class _KoreanItem:
             self.section = "Suffix"
         elif kind in ("고유", "Unique"):
             if not self.unique_name or name or tier:
+                self.section = "invalid"
                 self.hold(i, "고유 속성 표식을 확인할 수 없습니다")
                 return
             self.section = "Unique"
         else:
             self.section = _MARKS[kind.lower()]
         heading = self.section.capitalize() + " Modifier"
-        if self.section == "rune":
+        if qualifier:
+            self.affix_mark = {"분열된": "fractured", "모독된": "desecrated"}.get(
+                qualifier, qualifier.lower()
+            )
+            if (
+                self.section not in ("Prefix", "Suffix")
+                or self.affix_mark not in self.catalog.marks
+            ):
+                self.section = "invalid"
+                self.hold(i, "게임 또는 접사에 맞지 않는 속성 표식입니다")
+                return
+            heading = self.affix_mark.capitalize() + " " + heading
+        if self.section == "rune" and not self.trade:
             self.hold(i, "룬과 홈 효과의 중복 여부를 확인할 수 없습니다")
             return
         if name:
@@ -935,10 +1010,35 @@ class ItemClipboardNormalizer:
         if not _HANGUL.search(raw):
             # Preserve native English PoB syntax, whitespace and line endings.
             return _result("en", [_line(s, s) for s in lines], raw)
+        return _KoreanItem(self._catalog(game), lines).parse()
+
+    def normalize_trade(self, game: GameId, raw: str) -> dict[str, Any] | None:
+        """Return only verified filters. An ambiguous base cannot anchor a search."""
+        if not raw.strip():
+            return None
+        item = _KoreanItem(self._catalog(game), raw.splitlines(), trade=True)
+        result = item.parse()
+        if len(item.bases) != 1 or (item.rarity == "Unique" and not item.unique_name):
+            return None
+        label = item.class_label
+        if not label and item.kind:
+            label = _CLASSES.get(item.kind, item.kind + "s")
+        return {
+            "game": game,
+            "rarity": item.rarity.lower(),
+            "itemClassEn": label or None,
+            "nameEn": item.unique_name
+            if item.unique_name and item.unique_name != "Unique Item"
+            else None,
+            "baseTypeEn": next(iter(item.bases)).base,
+            "lines": item.trade_lines,
+            "unresolvedLines": result["unresolvedLines"],
+        }
+
+    def _catalog(self, game: GameId) -> _Catalog:
         with self._lock:
             if game not in self._catalogs:
                 if self._i18n is None:
                     self._i18n = I18nBundle(DEFAULT_BUNDLE_DIR)
                 self._catalogs[game] = _Catalog(game, self._i18n, self._db)
-            catalog = self._catalogs[game]
-        return _KoreanItem(catalog, lines).parse()
+            return self._catalogs[game]

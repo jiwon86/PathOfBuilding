@@ -140,11 +140,11 @@ const CORRUPTED_RE = /^(?:Corrupted|타락|두 번 타락)$/i;
 const UNIDENTIFIED_RE = /^(?:Unidentified|미확인)$/i;
 const MIRRORED_RE = /^(?:Mirrored|복제됨|복제)$/i;
 
-// 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (영문 확정 + 한국어 실물/가설 패턴)
+// 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (영문 확정 + 한국어 실물 패턴; 분열/모독/제작 접두 포함)
 const ADV_HEADER_EN_RE =
-  /^\{\s*(Prefix|Suffix|Implicit|Enchant|Rune|Unique)\s+Modifier(?:\s+"([^"]+)")?(?:\s*\(Tier:\s*(\d+)\))?.*\}$/i;
+  /^\{\s*(?:(Fractured|Desecrated|Crafted)\s+)?(Prefix|Suffix|Implicit|Enchant|Rune|Unique)\s+Modifier(?:\s+"([^"]+)")?(?:\s*\(Tier:\s*(\d+)\))?.*\}$/i;
 const ADV_HEADER_KO_RE =
-  /^\{\s*(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?(?:\s+"([^"]+)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
+  /^\{\s*(?:(분열된|분열|모독된|모독|제작된|제작)\s+)?(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?(?:\s+"([^"]+)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
 
 const RARITY_MAP: Record<string, ClipboardRarity> = {
   normal: "normal",
@@ -262,12 +262,20 @@ function extractRollRanges(rawLine: string): { rolls: ModRollRange[]; rollPct: n
   return { rolls, rollPct: avg };
 }
 
-function parseAdvancedHeader(
-  line: string,
-): { side: AffixSide; name: string | null; tier: number | null } | null {
+interface ParsedAdvancedHeader {
+  side: AffixSide;
+  name: string | null;
+  tier: number | null;
+  isFractured: boolean;
+  isDesecrated: boolean;
+  isCrafted: boolean;
+}
+
+function parseAdvancedHeader(line: string): ParsedAdvancedHeader | null {
   const en = ADV_HEADER_EN_RE.exec(line);
   if (en) {
-    const rawKind = en[1].toLowerCase();
+    const rawQual = (en[1] ?? "").toLowerCase();
+    const rawKind = en[2].toLowerCase();
     const side: AffixSide =
       rawKind === "prefix"
         ? "prefix"
@@ -284,13 +292,17 @@ function parseAdvancedHeader(
                   : "unknown";
     return {
       side,
-      name: en[2]?.trim() || null,
-      tier: en[3] ? Number.parseInt(en[3], 10) : null,
+      name: en[3]?.trim() || null,
+      tier: en[4] ? Number.parseInt(en[4], 10) : null,
+      isFractured: rawQual === "fractured",
+      isDesecrated: rawQual === "desecrated",
+      isCrafted: rawQual === "crafted",
     };
   }
   const ko = ADV_HEADER_KO_RE.exec(line);
   if (ko) {
-    const rawKind = ko[1];
+    const rawQual = ko[1] ?? "";
+    const rawKind = ko[2];
     const side: AffixSide =
       rawKind === "접두어" || rawKind === "접두"
         ? "prefix"
@@ -307,8 +319,11 @@ function parseAdvancedHeader(
                   : "unknown";
     return {
       side,
-      name: ko[2]?.trim() || null,
-      tier: ko[3] ? Number.parseInt(ko[3], 10) : null,
+      name: ko[3]?.trim() || null,
+      tier: ko[4] ? Number.parseInt(ko[4], 10) : null,
+      isFractured: rawQual.startsWith("분열"),
+      isDesecrated: rawQual.startsWith("모독"),
+      isCrafted: rawQual.startsWith("제작"),
     };
   }
   return null;
@@ -667,7 +682,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
       continue;
     }
 
-    let currentHeader: { side: AffixSide; name: string | null; tier: number | null } | null = null;
+    let currentHeader: ParsedAdvancedHeader | null = null;
     const sectionMods: ParsedModLine[] = [];
 
     for (const line of nonMetaLines) {
@@ -681,6 +696,8 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
           advancedSuffixCount += 1;
           advancedExplicitHeaders += 1;
         }
+        if (adv.isFractured) hasFractured = true;
+        if (adv.isDesecrated) hasDesecrated = true;
         continue;
       }
       if (line.startsWith("(") && line.endsWith(")")) {
@@ -689,8 +706,11 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
       }
       const tags = stripModTags(line);
       if (!tags.clean) continue;
-      if (tags.isFractured) hasFractured = true;
-      if (tags.isDesecrated) hasDesecrated = true;
+      const lineFractured = tags.isFractured || Boolean(currentHeader?.isFractured);
+      const lineDesecrated = tags.isDesecrated || Boolean(currentHeader?.isDesecrated);
+      const lineCrafted = tags.isCrafted || Boolean(currentHeader?.isCrafted);
+      if (lineFractured) hasFractured = true;
+      if (lineDesecrated) hasDesecrated = true;
 
       const inferredSide: AffixSide =
         currentHeader?.side ??
@@ -713,9 +733,9 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         affixName: currentHeader?.name ?? null,
         tier: currentHeader?.tier ?? null,
         tierCertainty: currentHeader?.tier != null ? "confirmed" : "unknown",
-        isFractured: tags.isFractured,
-        isDesecrated: tags.isDesecrated,
-        isCrafted: tags.isCrafted,
+        isFractured: lineFractured,
+        isDesecrated: lineDesecrated,
+        isCrafted: lineCrafted,
         isImplicit: tags.isImplicit || inferredSide === "implicit",
         isEnchant: tags.isEnchant || inferredSide === "enchant",
         isRune: tags.isRune || inferredSide === "rune",

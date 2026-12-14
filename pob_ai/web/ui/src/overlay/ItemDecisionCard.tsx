@@ -1,8 +1,8 @@
 // 웹(pobagent.com) 시세 판단 모달과 Tauri 2 경량 오버레이 공용
 // 정통 인게임 PoE 툴팁 + 3단 헤어라인 시세·검색 초안 패널 (Three.js·패시브트리 등 무거운 모듈 의존 없음).
 
-import React, { useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronUp } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronUp, Loader2, RefreshCw } from "lucide-react";
 import divineOrbIcon from "../assets/currency/divine.webp";
 import chaosOrbIcon from "../assets/currency/chaos.webp";
 import exaltedOrbIcon from "../assets/currency/exalted.webp";
@@ -37,6 +37,52 @@ export interface SlotComparisonCardState {
 }
 
 export type CorruptedFilterMode = "uncorrupted" | "corrupted" | "any";
+export type TradeOnlineMode = "securable" | "online" | "any";
+
+export interface LiveTradeFilterPayload {
+  game: GameId;
+  lang: "ko" | "en";
+  league: string;
+  raw: string;
+  rarity: string;
+  category: string;
+  nameHint: string | null;
+  baseHint: string | null;
+  lockBase: boolean;
+  corrupted: CorruptedFilterMode;
+  minIlvl: number | null;
+  onlineMode: TradeOnlineMode;
+  selectedMods: Array<{
+    rawLine: string;
+    text: string;
+    scope: string;
+    minValue: number | null;
+  }>;
+}
+
+export interface LiveTradeListing {
+  priceAmount: number;
+  priceCurrency: string;
+  indexedAt?: string | null;
+  accountName?: string | null;
+  itemLevel?: number | null;
+  corrupted: boolean;
+  instantBuyout: boolean;
+  itemName?: string | null;
+  baseType?: string | null;
+}
+
+export interface LiveTradeResult {
+  ok: boolean;
+  queryId?: string | null;
+  tradeUrl?: string | null;
+  total: number;
+  listings: LiveTradeListing[];
+  mappedCount: number;
+  unmappedMods: string[];
+  rateLimitWaitSecs?: number | null;
+  error?: string | null;
+}
 
 export interface ItemDecisionCardProps {
   game?: GameId;
@@ -54,6 +100,8 @@ export interface ItemDecisionCardProps {
   hideSlotGrid?: boolean;
   /** 데스크톱 Tauri 오버레이에서 시스템 브라우저로 공식 거래소 URL을 열 때 사용하는 선택 핸들러 */
   onOpenTradeUrl?: (url: string) => void;
+  /** 데스크톱 Tauri 오버레이에서 사용자 PC가 직접 GGG 공식 거래소 실매물 10건을 검색할 때 전달 */
+  onLiveTradeSearch?: (payload: LiveTradeFilterPayload) => Promise<LiveTradeResult>;
 }
 
 type CurrencyUnit = "divine" | "exalted" | "chaos";
@@ -265,6 +313,50 @@ function describeMarketVerdict(
   };
 }
 
+function fmtRelativeIso(iso: string | null | undefined, isKo: boolean): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  return fmtRelativeUnix(Math.floor(ms / 1000), isKo) ?? "";
+}
+
+function resolveListingCurrencyUnit(raw: string): CurrencyUnit | null {
+  const low = raw.trim().toLowerCase();
+  if (low === "divine" || low === "div") return "divine";
+  if (low === "exalted" || low === "exalt" || low === "ex") return "exalted";
+  if (low === "chaos" || low === "c") return "chaos";
+  return null;
+}
+
+function formatMinorCurrencyLabel(raw: string, isKo: boolean): string {
+  const low = raw.trim().toLowerCase();
+  const map: Record<string, [string, string]> = {
+    alch: ["연금술", "Alch"],
+    regal: ["제왕", "Regal"],
+    vaal: ["바알", "Vaal"],
+    annul: ["소멸", "Annul"],
+    chance: ["기회", "Chance"],
+    mirror: ["거울", "Mirror"],
+    aug: ["확장", "Aug"],
+    transmute: ["변환", "Trans"],
+    artificer: ["장인", "Artif"],
+    gcp: ["세공사", "GCP"],
+  };
+  const hit = map[low];
+  if (hit) return isKo ? hit[0] : hit[1];
+  return raw;
+}
+
+function resolveModTradeScope(row: ModValuationRow): string {
+  if (row.mod.isRune) return "rune";
+  if (row.mod.isEnchant) return "enchant";
+  if (row.mod.isImplicit) return "implicit";
+  if (row.mod.isFractured) return "fractured";
+  if (row.mod.isDesecrated) return "desecrated";
+  if (row.mod.isCrafted) return "crafted";
+  return "explicit";
+}
+
 function fmtRelativeUnix(unixSec: number | null | undefined, isKo: boolean): string | null {
   if (typeof unixSec !== "number" || !Number.isFinite(unixSec) || unixSec <= 0) return null;
   const diffSec = Math.max(0, Math.floor(Date.now() / 1000 - unixSec));
@@ -313,7 +405,7 @@ function fmtRollRangeLabel(mod: ParsedModLine): string | null {
 
 /** 활성 리그가 있을 때만 리그 경로로 연결하고, 리그 미확인 시 Standard로 추측하지 않고 검색 루트를 연다. */
 function buildOfficialTradeUrl(game: GameId, isKo: boolean, league: string | null | undefined): string {
-  const host = isKo ? "https://poe.game.daum.net" : "https://www.pathofexile.com";
+  const host = isKo ? "https://kr.pathofexile.com" : "https://www.pathofexile.com";
   const trimmed = league?.trim() ?? "";
   if (game === "poe2") {
     return trimmed
@@ -516,6 +608,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   compact = false,
   hideSlotGrid = false,
   onOpenTradeUrl,
+  onLiveTradeSearch,
 }) => {
   const isKo = lang === "ko";
   const t = (ko: string, en: string) => (isKo ? ko : en);
@@ -531,6 +624,10 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   const [corruptedFilter, setCorruptedFilter] = useState<CorruptedFilterMode>(
     parsed.corrupted ? "corrupted" : "uncorrupted",
   );
+  const [lockBase, setLockBase] = useState<boolean>(parsed.rarity !== "rare");
+  const [onlineMode, setOnlineMode] = useState<TradeOnlineMode>(
+    game === "poe2" ? "securable" : "online",
+  );
   const [lockIlvl, setLockIlvl] = useState(false);
   const [minIlvlInput, setMinIlvlInput] = useState<string>(
     parsed.itemLevel != null ? String(parsed.itemLevel) : "",
@@ -538,6 +635,14 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   const [copiedKind, setCopiedKind] = useState<"name" | "filters" | null>(null);
   const [artFailed, setArtFailed] = useState(false);
   const [trendModalOpen, setTrendModalOpen] = useState(false);
+  const [readyForRaw, setReadyForRaw] = useState<string | null>(null);
+  const [liveTrade, setLiveTrade] = useState<{
+    loading: boolean;
+    data: LiveTradeResult | null;
+    fingerprint: string | null;
+  }>({ loading: false, data: null, fingerprint: null });
+  const liveTradeSeqRef = useRef(0);
+  const autoSearchedRawRef = useRef<string | null>(null);
 
   useEffect(() => {
     setArtFailed(false);
@@ -564,11 +669,18 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     setFilterRatio(parsed.rarity === "unique" ? 100 : 90);
     setCustomMins({});
     setCorruptedFilter(parsed.corrupted ? "corrupted" : "uncorrupted");
+    setLockBase(parsed.rarity !== "rare");
+    setOnlineMode(game === "poe2" ? "securable" : "online");
     setLockIlvl(decision.role === "crafting_base" && parsed.itemLevel != null);
     setMinIlvlInput(parsed.itemLevel != null ? String(parsed.itemLevel) : "");
     setCopiedKind(null);
     setTrendModalOpen(false);
+    liveTradeSeqRef.current += 1;
+    autoSearchedRawRef.current = null;
+    setLiveTrade({ loading: false, data: null, fingerprint: null });
+    setReadyForRaw(parsed.raw);
   }, [
+    game,
     parsed.raw,
     parsed.rarity,
     parsed.corrupted,
@@ -690,15 +802,119 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     setCheckedIds({});
   };
 
-  const getEffectiveMin = (row: ModValuationRow): string | null => {
-    const spec = row.numericSpec;
-    if (!spec) return null;
-    if (Object.prototype.hasOwnProperty.call(customMins, row.id)) {
-      const raw = customMins[row.id].trim();
-      return raw || null;
-    }
-    return String(calcMinSearchValue(spec, filterRatio));
-  };
+  const getEffectiveMin = useCallback(
+    (row: ModValuationRow): string | null => {
+      const spec = row.numericSpec;
+      if (!spec) return null;
+      if (Object.prototype.hasOwnProperty.call(customMins, row.id)) {
+        const raw = customMins[row.id].trim();
+        return raw || null;
+      }
+      return String(calcMinSearchValue(spec, filterRatio));
+    },
+    [customMins, filterRatio],
+  );
+
+  const resolvedLeague = economy?.data?.league?.trim() || activeLeague?.trim() || null;
+
+  const liveTradePayload = useMemo<LiveTradeFilterPayload | null>(() => {
+    if (!onLiveTradeSearch || !resolvedLeague || parsed.unidentified) return null;
+    const selectedMods = checkedModRows.map((row) => {
+      const minStr = getEffectiveMin(row);
+      const parsedMin = minStr != null ? Number.parseFloat(minStr) : Number.NaN;
+      return {
+        rawLine: row.mod.raw,
+        text: row.mod.text,
+        scope: resolveModTradeScope(row),
+        minValue: Number.isFinite(parsedMin) ? parsedMin : null,
+      };
+    });
+    return {
+      game,
+      lang,
+      league: resolvedLeague,
+      raw: parsed.raw,
+      rarity: parsed.rarity,
+      category: parsed.category,
+      nameHint: parsed.name || null,
+      baseHint: parsed.baseType || null,
+      lockBase,
+      corrupted: showConditionControls ? corruptedFilter : "any",
+      minIlvl: showConditionControls && lockIlvl && effectiveMinIlvl != null ? effectiveMinIlvl : null,
+      onlineMode,
+      selectedMods,
+    };
+  }, [
+    onLiveTradeSearch,
+    resolvedLeague,
+    parsed.unidentified,
+    parsed.raw,
+    parsed.rarity,
+    parsed.category,
+    parsed.name,
+    parsed.baseType,
+    checkedModRows,
+    getEffectiveMin,
+    game,
+    lang,
+    lockBase,
+    showConditionControls,
+    corruptedFilter,
+    lockIlvl,
+    effectiveMinIlvl,
+    onlineMode,
+  ]);
+
+  const liveTradeFingerprint = useMemo(
+    () => (liveTradePayload ? JSON.stringify(liveTradePayload) : null),
+    [liveTradePayload],
+  );
+
+  const runLiveTradeSearch = useCallback(
+    async (payloadOverride?: LiveTradeFilterPayload) => {
+      const target = payloadOverride ?? liveTradePayload;
+      if (!onLiveTradeSearch || !target) return;
+      const fp = JSON.stringify(target);
+      const seq = ++liveTradeSeqRef.current;
+      setLiveTrade((prev) => ({ ...prev, loading: true }));
+      try {
+        const res = await onLiveTradeSearch(target);
+        if (seq !== liveTradeSeqRef.current) return;
+        setLiveTrade({ loading: false, data: res, fingerprint: fp });
+      } catch (err) {
+        if (seq !== liveTradeSeqRef.current) return;
+        setLiveTrade({
+          loading: false,
+          data: {
+            ok: false,
+            total: 0,
+            listings: [],
+            mappedCount: 0,
+            unmappedMods: [],
+            error: String(err),
+          },
+          fingerprint: fp,
+        });
+      }
+    },
+    [onLiveTradeSearch, liveTradePayload],
+  );
+
+  // 데스크톱 오버레이에서 새 아이템 캡처 직후 1회 자동으로 실시간 매물 검색을 실행한다.
+  useEffect(() => {
+    if (!onLiveTradeSearch || !liveTradePayload) return;
+    if (readyForRaw !== parsed.raw) return;
+    if (autoSearchedRawRef.current === parsed.raw) return;
+    autoSearchedRawRef.current = parsed.raw;
+    void runLiveTradeSearch(liveTradePayload);
+  }, [onLiveTradeSearch, liveTradePayload, readyForRaw, parsed.raw, runLiveTradeSearch]);
+
+  const liveFiltersDirty = Boolean(
+    onLiveTradeSearch &&
+      liveTradeFingerprint &&
+      liveTrade.fingerprint &&
+      liveTradeFingerprint !== liveTrade.fingerprint,
+  );
 
   const formatCheckedModFilter = (row: ModValuationRow): string => {
     const label = cleanChipModLabel(row, isKo);
@@ -742,7 +958,6 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     void copyTextWithFeedback(parts.join(" | "), "filters");
   };
 
-  const resolvedLeague = economy?.data?.league || activeLeague || null;
   const tradeUrl = buildOfficialTradeUrl(game, isKo, resolvedLeague);
   const cap = parsed.affixCapacity;
 
@@ -1395,6 +1610,25 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                   </div>
                 </div>
 
+                {onLiveTradeSearch && parsed.rarity === "rare" && parsed.baseType && (
+                  <div className="ov-form-row">
+                    <label className="ov-form-check-label">
+                      <input
+                        type="checkbox"
+                        className="ov-mod-check"
+                        checked={lockBase}
+                        onChange={(e) => setLockBase(e.target.checked)}
+                      />
+                      <span className="ov-form-label">
+                        {t(`베이스 고정 (${parsed.baseType})`, `Exact base (${parsed.baseType})`)}
+                      </span>
+                    </label>
+                    <span className="ov-form-sub">
+                      {lockBase ? t("동일 베이스만", "Exact base") : t("같은 부위 전체", "All in class")}
+                    </span>
+                  </div>
+                )}
+
                 {/* 아이템 레벨 줄이 원문에 없는 예외 경우에만 우측 폴백 입력을 표시한다 */}
                 {parsed.itemLevel == null && (
                   <div className="ov-form-row">
@@ -1435,26 +1669,166 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
           </div>
         )}
 
-        {/* ③ 바로 실행 액션 + 접이식 가이드 */}
+        {/* ③ 데스크톱 실시간 거래소 실매물 10건 (사용자 PC 직접 조회) */}
+        {onLiveTradeSearch && !parsed.unidentified && (
+          <div className="ov-section ov-live-section" aria-label={t("실시간 거래소 매물", "Live Trade Listings")}>
+            <div className="ov-live-head">
+              <div className="ov-live-title-wrap">
+                <span className="ov-sec-title">{t("실시간 거래소 시세", "Live Trade Listings")}</span>
+                {liveTrade.data?.ok && (
+                  <span className="ov-live-count">
+                    {t(`총 ${liveTrade.data.total.toLocaleString()}건`, `${liveTrade.data.total.toLocaleString()} listed`)}
+                  </span>
+                )}
+              </div>
+              <div className="ov-live-controls">
+                <div className="ov-seg" role="group" aria-label={t("매물 거래 방식", "Listing status")}>
+                  {(game === "poe2"
+                    ? ([
+                        ["securable", t("즉시 구매", "Instant")],
+                        ["online", t("온라인", "Online")],
+                      ] as Array<[TradeOnlineMode, string]>)
+                    : ([
+                        ["online", t("온라인", "Online")],
+                        ["any", t("전체", "Any")],
+                      ] as Array<[TradeOnlineMode, string]>)
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`ov-seg-btn ${onlineMode === mode ? "is-active" : ""}`}
+                      aria-pressed={onlineMode === mode}
+                      onClick={() => {
+                        setOnlineMode(mode);
+                        if (liveTradePayload) {
+                          void runLiveTradeSearch({ ...liveTradePayload, onlineMode: mode });
+                        }
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className={`ov-btn ov-live-search-btn ${liveFiltersDirty ? "is-dirty" : ""}`}
+                  disabled={liveTrade.loading || !liveTradePayload}
+                  onClick={() => void runLiveTradeSearch()}
+                >
+                  {liveTrade.loading ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <RefreshCw size={11} />
+                  )}
+                  <span>
+                    {liveTrade.loading
+                      ? t("검색 중…", "Searching…")
+                      : liveFiltersDirty
+                        ? t("조건 반영 재검색", "Re-search")
+                        : t("재검색", "Refresh")}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {liveTrade.loading && !liveTrade.data && (
+              <div className="ov-live-status">
+                <Loader2 size={13} className="spin" />
+                <span>
+                  {t(
+                    "공식 거래소에서 현재 조건과 일치하는 최저가 매물을 조회 중입니다…",
+                    "Querying official trade listings matching your filters…",
+                  )}
+                </span>
+              </div>
+            )}
+
+            {liveTrade.data && !liveTrade.data.ok && liveTrade.data.error && (
+              <div className="ov-live-error">{liveTrade.data.error}</div>
+            )}
+
+            {liveTrade.data?.ok && liveTrade.data.listings.length > 0 && (
+              <div className="ov-live-list">
+                {liveTrade.data.listings.map((item, idx) => {
+                  const unit = resolveListingCurrencyUnit(item.priceCurrency);
+                  const relTime = fmtRelativeIso(item.indexedAt, isKo);
+                  return (
+                    <div key={`${idx}-${item.indexedAt ?? ""}-${item.priceAmount}`} className="ov-live-row">
+                      <div className="ov-live-price">
+                        {unit ? (
+                          <CurrencyAmount unit={unit} value={item.priceAmount} isKo={isKo} />
+                        ) : (
+                          <span className="ov-live-minor-quote">
+                            <span className="ov-orb-num">{fmtAmount(item.priceAmount)}</span>
+                            <span className="ov-live-minor-unit">
+                              {formatMinorCurrencyLabel(item.priceCurrency, isKo)}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="ov-live-meta">
+                        {item.itemLevel != null && (
+                          <span className="ov-live-ilvl">iLvl {item.itemLevel}</span>
+                        )}
+                        {item.corrupted && (
+                          <span className="ov-live-corrupt">{t("타락", "Corrupted")}</span>
+                        )}
+                        {item.instantBuyout && (
+                          <span className="ov-live-instant">{t("즉시", "Instant")}</span>
+                        )}
+                      </div>
+                      <span className="ov-live-age">{relTime || "-"}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {liveTrade.data?.ok && liveTrade.data.listings.length === 0 && !liveTrade.loading && (
+              <div className="ov-live-empty">
+                {t(
+                  "현재 체크된 조건에 일치하는 매물이 없습니다. 옵션 1개를 해제하거나 80%로 완화한 뒤 [조건 반영 재검색]을 눌러 보세요.",
+                  "No listings matched these filters. Uncheck 1 mod or relax to 80% and re-search.",
+                )}
+              </div>
+            )}
+
+            {liveTrade.data && liveTrade.data.unmappedMods.length > 0 && (
+              <div className="ov-live-footnote">
+                {t(
+                  `거래소 옵션 매칭 제외 ${liveTrade.data.unmappedMods.length}개: ${liveTrade.data.unmappedMods.join(", ")}`,
+                  `${liveTrade.data.unmappedMods.length} unmapped mod(s) skipped: ${liveTrade.data.unmappedMods.join(", ")}`,
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ④ 바로 실행 액션 + 접이식 가이드 */}
         <div className="ov-section ov-action-section">
           <div className="ov-primary-actions">
             <a
               className="ov-btn ov-btn-primary"
-              href={tradeUrl}
+              href={liveTrade.data?.tradeUrl || tradeUrl}
               target="_blank"
               rel="noopener noreferrer"
               onClick={
                 onOpenTradeUrl
                   ? (e) => {
                       e.preventDefault();
-                      onOpenTradeUrl(tradeUrl);
+                      onOpenTradeUrl(liveTrade.data?.tradeUrl || tradeUrl);
                     }
                   : undefined
               }
             >
-              {resolvedLeague
-                ? t(`공식 거래소 열기 (${resolvedLeague}) ↗`, `Open Trade (${resolvedLeague}) ↗`)
-                : t("공식 거래소 열기 ↗", "Open Official Trade ↗")}
+              {liveTrade.data?.tradeUrl
+                ? t(
+                    `공식 거래소에서 전체 보기 (${liveTrade.data.total.toLocaleString()}건) ↗`,
+                    `Open Filtered Trade (${liveTrade.data.total.toLocaleString()}) ↗`,
+                  )
+                : resolvedLeague
+                  ? t(`공식 거래소 열기 (${resolvedLeague}) ↗`, `Open Trade (${resolvedLeague}) ↗`)
+                  : t("공식 거래소 열기 ↗", "Open Official Trade ↗")}
             </a>
             <div className="ov-copy-actions">
               <button type="button" className="ov-btn" onClick={handleCopyName}>
@@ -1473,10 +1847,15 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
           </div>
 
           <div className="ov-action-hint">
-            {t(
-              "공식 거래소는 빈 검색창으로 열립니다. 위 버튼으로 이름·조건을 복사해 확인하세요.",
-              "Opens the official trade site directly — copy the name or filter draft above to search.",
-            )}
+            {liveTrade.data?.tradeUrl
+              ? t(
+                  "위 버튼을 누르면 체크한 조건과 최소 수치가 자동 적용된 공식 거래소 검색 결과로 바로 열립니다.",
+                  "Opens the official trade site with your checked filters and minimums pre-applied.",
+                )
+              : t(
+                  "공식 거래소는 빈 검색창으로 열립니다. 위 버튼으로 이름·조건을 복사해 확인하세요.",
+                  "Opens the official trade site directly — copy the name or filter draft above to search.",
+                )}
           </div>
 
           {(decision.relaxSuggestion || inGameSteps.length > 0) && (

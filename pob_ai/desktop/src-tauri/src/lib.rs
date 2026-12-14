@@ -8,6 +8,7 @@ mod api_client;
 mod hotkey;
 mod loopback_auth;
 mod security;
+mod trade_client;
 
 use api_client::{OverlayApiClient, OverlayCompareOutcome, PairedBuildSummary, PairingTokenPoll};
 use hotkey::{
@@ -28,6 +29,7 @@ use security::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use trade_client::{TradeClient, TradeSearchOutcome, TradeSearchRequest};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -72,6 +74,7 @@ struct PendingDesktopRedeem {
 
 pub struct AppState {
     api: OverlayApiClient,
+    trade: TradeClient,
     store: DeviceTokenStore,
     hotkey_store: HotkeySettingsStore,
     active_hotkey: StdMutex<(Shortcut, String)>,
@@ -1103,7 +1106,7 @@ async fn overlay_resolve_item_icon(
         .await
 }
 
-/// 공식 PoE 거래소 도메인(`poe.game.daum.net`, `www.pathofexile.com`)의 `/trade*` 경로만 시스템 브라우저로 연다.
+/// 공식 PoE 거래소 도메인(`kr.pathofexile.com`, `www.pathofexile.com`)의 `/trade*` 경로만 시스템 브라우저로 연다.
 #[tauri::command]
 async fn overlay_open_trade_url(
     app: AppHandle,
@@ -1114,7 +1117,7 @@ async fn overlay_open_trade_url(
     let parsed = Url::parse(url.trim()).map_err(|_| "유효하지 않은 거래소 URL입니다.")?;
     let host_ok = matches!(
         parsed.host_str(),
-        Some("poe.game.daum.net") | Some("www.pathofexile.com") | Some("pathofexile.com")
+        Some("kr.pathofexile.com") | Some("www.pathofexile.com") | Some("pathofexile.com")
     );
     let path_ok = parsed.path().starts_with("/trade");
     if parsed.scheme() != "https" || !host_ok || !path_ok {
@@ -1123,6 +1126,17 @@ async fn overlay_open_trade_url(
     app.opener()
         .open_url(parsed.as_str(), None::<&str>)
         .map_err(|e| format!("거래소 브라우저 열기 실패: {e}"))
+}
+
+/// 사용자 PC에서 직접 공식 PoE 거래소 API(search + fetch)를 호출해 상위 10건 실매물과 필터 적용 URL을 반환한다.
+#[tauri::command]
+async fn overlay_trade_search(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    request: TradeSearchRequest,
+) -> Result<TradeSearchOutcome, String> {
+    ensure_overlay_window(&window)?;
+    Ok(state.trade.search_live(&state.api, &request).await)
 }
 
 #[tauri::command]
@@ -1597,12 +1611,14 @@ pub fn run() {
     let origin_env = std::env::var("POB_AGENT_API_ORIGIN").ok();
     let api_origin = resolve_api_origin(origin_env.as_deref());
     let api = OverlayApiClient::new(api_origin.clone()).expect("failed to init overlay api client");
+    let trade = TradeClient::new().expect("failed to init local trade client");
     let store = DeviceTokenStore::default_store().expect("failed to init DPAPI token store");
     let hotkey_store = HotkeySettingsStore::default_store();
     let (initial_shortcut, initial_hotkey_text) = hotkey_store.load_hotkey();
 
     let shared_state = Arc::new(AppState {
         api,
+        trade,
         store,
         hotkey_store,
         active_hotkey: StdMutex::new((initial_shortcut, initial_hotkey_text.clone())),
@@ -1734,6 +1750,7 @@ pub fn run() {
             overlay_get_leagues,
             overlay_resolve_item_icon,
             overlay_open_trade_url,
+            overlay_trade_search,
             overlay_compare_slots,
             overlay_start_google_login,
             overlay_cancel_google_login,
