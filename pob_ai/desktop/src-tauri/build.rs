@@ -15,6 +15,7 @@ fn main() {
                 "overlay_switch_build",
                 "overlay_revoke_pairing",
                 "overlay_hide",
+                "overlay_restart_as_admin",
             ]),
         ),
     )

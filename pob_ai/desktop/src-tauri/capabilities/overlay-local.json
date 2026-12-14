@@ -18,6 +18,7 @@
     "allow-overlay-poll-pairing",
     "allow-overlay-switch-build",
     "allow-overlay-revoke-pairing",
-    "allow-overlay-hide"
+    "allow-overlay-hide",
+    "allow-overlay-restart-as-admin"
   ]
 }

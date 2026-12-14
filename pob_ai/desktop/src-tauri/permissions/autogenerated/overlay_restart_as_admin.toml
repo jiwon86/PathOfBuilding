@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-restart-as-admin"
+description = "Enables the overlay_restart_as_admin command without any pre-configured scope."
+commands.allow = ["overlay_restart_as_admin"]
+
+[[permission]]
+identifier = "deny-overlay-restart-as-admin"
+description = "Denies the overlay_restart_as_admin command without any pre-configured scope."
+commands.deny = ["overlay_restart_as_admin"]

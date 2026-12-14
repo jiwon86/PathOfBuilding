@@ -4,7 +4,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Keyboard, Loader2, LogOut, RefreshCw, X } from "lucide-react";
+import { Keyboard, Loader2, LogOut, RefreshCw, ShieldAlert, X } from "lucide-react";
 import type {
   ClipboardNormalizationReport,
   EconomyLookupResponse,
@@ -40,6 +40,8 @@ interface OverlayConnectionState {
   activeBuild?: PairedBuildSummary | null;
   builds: PairedBuildSummary[];
   statusError?: string | null;
+  isElevated?: boolean;
+  needsAdminForGame?: boolean;
 }
 
 interface GoogleAuthUpdatePayload {
@@ -51,6 +53,7 @@ interface GoogleAuthUpdatePayload {
 interface ClipboardCapturePayload {
   text?: string | null;
   rejectedReason?: string | null;
+  elevationRequired?: boolean;
 }
 
 interface OverlayCompareOutcome {
@@ -203,6 +206,8 @@ export const OverlayApp: React.FC = () => {
 
   const [rawText, setRawText] = useState<string>("");
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
+  const [elevationRequired, setElevationRequired] = useState<boolean>(false);
+  const [restartingAdmin, setRestartingAdmin] = useState<boolean>(false);
   const [economyState, setEconomyState] = useState<EconomyCardState | null>(null);
   const [slotState, setSlotState] = useState<SlotComparisonCardState | null>(null);
   const [busyCompare, setBusyCompare] = useState(false);
@@ -214,6 +219,11 @@ export const OverlayApp: React.FC = () => {
     try {
       const next = await invoke<OverlayConnectionState>("overlay_get_state");
       setConn(next);
+      if (next.isElevated) {
+        setElevationRequired(false);
+      } else if (next.needsAdminForGame) {
+        setElevationRequired(true);
+      }
       if (next.activeBuild?.game) {
         setGame(next.activeBuild.game);
       }
@@ -327,15 +337,21 @@ export const OverlayApp: React.FC = () => {
     }
   }, [rawText, parsed, conn.paired, conn.activeBuild, busyCompare, refreshState]);
 
-  // Rust 단축키(Ctrl+Shift+D)에서 지정된 overlay 창으로만 전송된 1회 클립보드 이벤트 수신
+  // Rust 단축키(기본 Ctrl+D)에서 지정된 overlay 창으로만 전송된 1회 클립보드 이벤트 수신
   useEffect(() => {
     const unlistenPromise = listen<ClipboardCapturePayload>("overlay-clipboard-item", (event) => {
       const payload = event.payload;
+      if (payload.elevationRequired) {
+        setElevationRequired(true);
+        setCaptureNotice(null);
+        return;
+      }
       if (payload.rejectedReason) {
         setCaptureNotice(payload.rejectedReason);
         return;
       }
       if (payload.text) {
+        setElevationRequired(false);
         void analyzeClipboardText(payload.text, conn.activeBuild?.game ?? game);
       }
     });
@@ -343,6 +359,17 @@ export const OverlayApp: React.FC = () => {
       void unlistenPromise.then((fn) => fn());
     };
   }, [analyzeClipboardText, conn.activeBuild?.game, game]);
+
+  const handleRestartAsAdmin = async () => {
+    setRestartingAdmin(true);
+    setCaptureNotice(null);
+    try {
+      await invoke("overlay_restart_as_admin");
+    } catch (err) {
+      setRestartingAdmin(false);
+      setCaptureNotice(String(err));
+    }
+  };
 
   // 단축키 변경 녹화 모드: ESC는 녹화 취소, 그 외 키 조합은 Rust 전역 단축키로 즉시 등록·저장
   const stopHotkeyRecording = useCallback(async () => {
@@ -654,6 +681,31 @@ export const OverlayApp: React.FC = () => {
 
         {authNotice && <div className="hud-notice">{authNotice}</div>}
         {conn.statusError && <div className="hud-notice">{conn.statusError}</div>}
+        {(elevationRequired || conn.needsAdminForGame) && !conn.isElevated && (
+          <div className="hud-admin-box" role="alert">
+            <div className="hud-admin-head">
+              <span className="hud-admin-title">
+                <ShieldAlert size={13} />
+                {t("관리자 권한 실행 필요 (카카오 PoE 호환)", "Administrator privileges required")}
+              </span>
+              <button
+                type="button"
+                className="hud-btn hud-btn-gold"
+                disabled={restartingAdmin}
+                onClick={() => void handleRestartAsAdmin()}
+              >
+                {restartingAdmin && <Loader2 size={11} className="spin" />}
+                {t("관리자 권한으로 다시 실행", "Restart as Admin")}
+              </button>
+            </div>
+            <div className="hud-admin-desc">
+              {t(
+                `Path of Exile이 관리자 권한으로 실행 중이라 Windows 보안 정책으로 ${conn.hotkey} 자동 복사가 차단되었습니다. 위 버튼을 눌러 한 번만 승인하면 ${conn.hotkey} 즉시 검색이 정상 작동합니다.`,
+                `Path of Exile is running as Administrator, so Windows UIPI blocks ${conn.hotkey} auto-copy. Restart elevated once to enable instant ${conn.hotkey} price checks.`,
+              )}
+            </div>
+          </div>
+        )}
         {captureNotice && <div className="hud-notice">{captureNotice}</div>}
 
         {parsed && decision ? (

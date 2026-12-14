@@ -207,18 +207,246 @@ pub fn parse_hotkey_string(raw: &str) -> Result<(Shortcut, String), String> {
 pub enum CopySynthResult {
     FreshCopy,
     Unchanged,
+    /// 대상 게임(예: 카카오 PathOfExile_KG)이 관리자 권한으로 실행 중이라 Windows UIPI가 입력 전송을 차단함
+    ElevationRequired,
 }
 
-/// Windows에서 현재 활성 창(PoE)에 Ctrl+Alt+C(미응답 시 Ctrl+C 폴백)를 1회 전송하고
-/// 클립보드 시퀀스 번호가 갱신될 때까지 대기한다.
-/// - 사용자가 누르고 있던 Shift/Win은 임시 해제해 잘못된 조합을 막는다.
-/// - 직접 누른 Alt/Ctrl만 정확히 키업해 키 걸림(stuck key)을 방지한다.
+#[cfg(windows)]
+pub fn is_current_process_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut out_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut out_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_current_process_elevated() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_pid_elevated_above_us(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if is_current_process_elevated() || pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+
+    unsafe {
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        let tok_ok = OpenProcessToken(proc_h, TOKEN_QUERY, &mut token);
+        if tok_ok == 0 {
+            let err = GetLastError();
+            CloseHandle(proc_h);
+            return err == ERROR_ACCESS_DENIED;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut out_len: u32 = 0;
+        let info_ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elev as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut out_len,
+        );
+        CloseHandle(token);
+        CloseHandle(proc_h);
+        info_ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+#[cfg(windows)]
+fn window_class_is_poe(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+    class_name == "POEWindowClass"
+}
+
+#[cfg(windows)]
+fn find_poe_window() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    let class_w: Vec<u16> = "POEWindowClass\0".encode_utf16().collect();
+    unsafe { FindWindowW(class_w.as_ptr(), std::ptr::null()) }
+}
+
+/// 현재 실행 중인 Path of Exile 1/2 창(`POEWindowClass`)이 관리자 권한으로 실행 중이고
+/// 본 오버레이는 일반 권한이라 UIPI 차단이 발생하는 상태인지 판별한다.
+#[cfg(windows)]
+pub fn is_poe_running_elevated() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    if is_current_process_elevated() {
+        return false;
+    }
+    let poe_hwnd = find_poe_window();
+    if poe_hwnd.is_null() {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(poe_hwnd, &mut pid);
+    }
+    is_pid_elevated_above_us(pid)
+}
+
+#[cfg(not(windows))]
+pub fn is_poe_running_elevated() -> bool {
+    false
+}
+
+/// 현재 포그라운드 창이 본 데스크톱 앱 프로세스 소속인지 확인한다.
+#[cfg(windows)]
+pub fn is_foreground_our_process() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_foreground_our_process() -> bool {
+    false
+}
+
+/// 마우스 커서 아래에 Path of Exile 창(`POEWindowClass`)이 있지만 포커스가 빠져 있다면
+/// 포그라운드로 전환해 연속 `Ctrl+D` 검색 시 게임이 복사 키를 정상 수신하도록 보장한다.
+#[cfg(windows)]
+pub fn focus_poe_window_under_cursor_if_needed() -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, GetForegroundWindow, SetForegroundWindow, WindowFromPoint,
+        GA_ROOT,
+    };
+
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return false;
+        }
+        let under = WindowFromPoint(pt);
+        if under.is_null() {
+            return false;
+        }
+        let root = GetAncestor(under, GA_ROOT);
+        let target = if root.is_null() { under } else { root };
+        if !window_class_is_poe(target) {
+            return false;
+        }
+        if GetForegroundWindow() == target {
+            return false;
+        }
+        SetForegroundWindow(target) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn focus_poe_window_under_cursor_if_needed() -> bool {
+    false
+}
+
+/// Windows 표준 UAC 승격 프롬프트(`ShellExecuteW("runas")`)로 현재 실행 파일을 관리자 권한으로 다시 실행한다.
+#[cfg(windows)]
+pub fn launch_self_as_admin() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("실행 파일 경로를 확인할 수 없습니다: {e}"))?;
+    let dir = exe.parent();
+
+    fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file_w = to_wide(exe.as_os_str());
+    let dir_w = dir.map(|d| to_wide(d.as_os_str()));
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file_w.as_ptr(),
+            std::ptr::null(),
+            dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) <= 32 {
+        return Err("관리자 권한 실행이 취소되었거나 시작할 수 없습니다.".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn launch_self_as_admin() -> Result<(), String> {
+    Err("관리자 권한 재실행은 Windows에서만 지원됩니다.".into())
+}
+
+/// Windows에서 현재 활성 창(PoE)에 하드웨어 스캔코드 포함 Ctrl+Alt+C(미응답 시 Ctrl+C 폴백)를
+/// 프레임 간격을 두고 전송한 뒤 클립보드 시퀀스 번호가 갱신될 때까지 대기한다.
+/// - 대상 창이 관리자 권한이고 본 앱이 일반 권한이면 UIPI 차단을 즉시 감지해 `ElevationRequired`를 반환한다.
+/// - 매 시도에서 Ctrl/Alt/C를 명시적으로 눌렀다 해제해 단축키 손을 떼는 순간의 Ctrl 탈락과 키 걸림을 모두 방지한다.
 #[cfg(windows)]
 pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        VK_C, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+        GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_C, VK_LCONTROL, VK_LMENU,
+        VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
     };
 
     fn is_down(vk: u16) -> bool {
@@ -226,13 +454,18 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
     }
 
     fn key_event(vk: u16, key_up: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        let mut flags = if key_up { KEYEVENTF_KEYUP } else { 0 };
+        if matches!(vk, VK_RCONTROL | VK_RMENU | VK_LWIN | VK_RWIN) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
-                    dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    wScan: scan,
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -240,74 +473,93 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
         }
     }
 
-    fn send_inputs(events: &[INPUT]) {
+    fn send_inputs(events: &[INPUT]) -> bool {
         if events.is_empty() {
-            return;
+            return true;
         }
-        unsafe {
+        let sent = unsafe {
             SendInput(
                 events.len() as u32,
                 events.as_ptr(),
                 std::mem::size_of::<INPUT>() as i32,
-            );
+            )
+        };
+        sent as usize == events.len()
+    }
+
+    // 0) 포그라운드 창(또는 PoE 창)이 관리자 권한인데 본 앱이 일반 권한이면 UIPI 차단을 즉시 안내한다.
+    if !is_current_process_elevated() {
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            let mut fg_pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(fg, &mut fg_pid);
+            }
+            if is_pid_elevated_above_us(fg_pid) {
+                return CopySynthResult::ElevationRequired;
+            }
         }
     }
 
-    fn send_copy_combo(with_alt: bool) {
-        let lctrl_held = is_down(VK_LCONTROL);
-        let rctrl_held = is_down(VK_RCONTROL);
-        let ctrl_held = lctrl_held || rctrl_held;
-        let lalt_held = is_down(VK_LMENU);
-        let ralt_held = is_down(VK_RMENU);
-        let alt_held = lalt_held || ralt_held;
-        let lshift_held = is_down(VK_LSHIFT);
-        let rshift_held = is_down(VK_RSHIFT);
-        let lwin_held = is_down(VK_LWIN);
-        let rwin_held = is_down(VK_RWIN);
-
-        let mut down_seq: Vec<INPUT> = Vec::with_capacity(8);
-        // 충돌 수식키(Shift/Win, 또는 Ctrl+C 폴백 시 Alt)를 먼저 해제한다.
-        if lshift_held {
-            down_seq.push(key_event(VK_LSHIFT, true));
+    fn send_copy_combo(with_alt: bool) -> bool {
+        // 1) 충돌 수식키(Shift/Win, 또는 Ctrl+C 폴백 시 Alt) 해제
+        let mut release_seq: Vec<INPUT> = Vec::with_capacity(6);
+        if is_down(VK_LSHIFT) {
+            release_seq.push(key_event(VK_LSHIFT, true));
         }
-        if rshift_held {
-            down_seq.push(key_event(VK_RSHIFT, true));
+        if is_down(VK_RSHIFT) {
+            release_seq.push(key_event(VK_RSHIFT, true));
         }
-        if lwin_held {
-            down_seq.push(key_event(VK_LWIN, true));
+        if is_down(VK_LWIN) {
+            release_seq.push(key_event(VK_LWIN, true));
         }
-        if rwin_held {
-            down_seq.push(key_event(VK_RWIN, true));
+        if is_down(VK_RWIN) {
+            release_seq.push(key_event(VK_RWIN, true));
         }
         if !with_alt {
-            if lalt_held {
-                down_seq.push(key_event(VK_LMENU, true));
+            if is_down(VK_LMENU) {
+                release_seq.push(key_event(VK_LMENU, true));
             }
-            if ralt_held {
-                down_seq.push(key_event(VK_RMENU, true));
+            if is_down(VK_RMENU) {
+                release_seq.push(key_event(VK_RMENU, true));
             }
         }
+        if !release_seq.is_empty() {
+            if !send_inputs(&release_seq) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
-        if !ctrl_held {
-            down_seq.push(key_event(VK_LCONTROL, false));
+        // 2) 수식키 → C 키를 PoE 게임 루프 프레임 간격으로 순차 입력한다.
+        // 사용자가 Ctrl+D에서 막 손을 떼는 순간에도 Ctrl이 누락되지 않도록 명시적으로 Ctrl을 누르고 마지막에 해제한다.
+        if !send_inputs(&[key_event(VK_LCONTROL, false)]) {
+            return false;
         }
-        if with_alt && !alt_held {
-            down_seq.push(key_event(VK_LMENU, false));
-        }
-        down_seq.push(key_event(VK_C, false));
-        send_inputs(&down_seq);
+        std::thread::sleep(Duration::from_millis(14));
 
-        std::thread::sleep(Duration::from_millis(18));
+        if with_alt {
+            if !send_inputs(&[key_event(VK_LMENU, false)]) {
+                let _ = send_inputs(&[key_event(VK_LCONTROL, true)]);
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(14));
+        }
 
-        let mut up_seq: Vec<INPUT> = Vec::with_capacity(4);
-        up_seq.push(key_event(VK_C, true));
-        if with_alt && !alt_held {
-            up_seq.push(key_event(VK_LMENU, true));
+        let c_down_ok = send_inputs(&[key_event(VK_C, false)]);
+        std::thread::sleep(Duration::from_millis(38));
+
+        // 3) 역순 해제(C -> Alt -> Ctrl)로 키 걸림(stuck key)을 원천 차단한다.
+        let _ = send_inputs(&[key_event(VK_C, true)]);
+        std::thread::sleep(Duration::from_millis(12));
+        let mut up_mods: Vec<INPUT> = Vec::with_capacity(2);
+        if with_alt {
+            up_mods.push(key_event(VK_LMENU, true));
         }
-        if !ctrl_held {
-            up_seq.push(key_event(VK_LCONTROL, true));
-        }
-        send_inputs(&up_seq);
+        up_mods.push(key_event(VK_LCONTROL, true));
+        let _ = send_inputs(&up_mods);
+
+        c_down_ok
     }
 
     fn wait_clipboard_change(seq_before: u32, timeout_ms: u64) -> bool {
@@ -316,7 +568,7 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
             let cur = unsafe { GetClipboardSequenceNumber() };
             if cur != seq_before {
                 // 게임이 클립보드 텍스트 커밋을 마칠 수 있게 아주 짧게 대기
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(18));
                 return true;
             }
             std::thread::sleep(Duration::from_millis(15));
@@ -325,20 +577,24 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
     }
 
     // 전역 단축키 트리거 직후 게임 입력 큐 안정화 대기
-    std::thread::sleep(Duration::from_millis(25));
+    std::thread::sleep(Duration::from_millis(40));
 
     // 1차 시도: Ctrl+Alt+C (가변 롤 구간·접두/접미 티어 포함 정밀 복사)
     let seq1 = unsafe { GetClipboardSequenceNumber() };
-    send_copy_combo(true);
-    if wait_clipboard_change(seq1, 210) {
+    let sent1 = send_copy_combo(true);
+    if wait_clipboard_change(seq1, 260) {
         return CopySynthResult::FreshCopy;
     }
 
     // 2차 폴백: Ctrl+C (일부 품목·환경 호환)
     let seq2 = unsafe { GetClipboardSequenceNumber() };
-    send_copy_combo(false);
-    if wait_clipboard_change(seq2, 165) {
+    let sent2 = send_copy_combo(false);
+    if wait_clipboard_change(seq2, 200) {
         return CopySynthResult::FreshCopy;
+    }
+
+    if (!sent1 || !sent2 || is_poe_running_elevated()) && !is_current_process_elevated() {
+        return CopySynthResult::ElevationRequired;
     }
 
     CopySynthResult::Unchanged

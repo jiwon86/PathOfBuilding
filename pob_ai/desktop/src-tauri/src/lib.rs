@@ -11,8 +11,9 @@ mod security;
 
 use api_client::{OverlayApiClient, OverlayCompareOutcome, PairedBuildSummary, PairingTokenPoll};
 use hotkey::{
-    parse_hotkey_string, synthesize_poe_copy_and_wait, CopySynthResult, HotkeySettingsStore,
-    DEFAULT_HOTKEY_TEXT,
+    focus_poe_window_under_cursor_if_needed, is_current_process_elevated,
+    is_foreground_our_process, is_poe_running_elevated, launch_self_as_admin, parse_hotkey_string,
+    synthesize_poe_copy_and_wait, CopySynthResult, HotkeySettingsStore, DEFAULT_HOTKEY_TEXT,
 };
 use loopback_auth::{
     bind_loopback_listener, build_desktop_redeem_cookie, build_desktop_web_login_url,
@@ -101,6 +102,8 @@ pub struct OverlayConnectionState {
     pub active_build: Option<PairedBuildSummary>,
     pub builds: Vec<PairedBuildSummary>,
     pub status_error: Option<String>,
+    pub is_elevated: bool,
+    pub needs_admin_for_game: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,6 +128,7 @@ pub struct PairingPollResult {
 pub struct ClipboardCapturePayload {
     pub text: Option<String>,
     pub rejected_reason: Option<String>,
+    pub elevation_required: bool,
 }
 
 /// 모든 로컬 커맨드는 반드시 로컬 번들 `overlay` 창에서만 호출할 수 있도록 강제 검증한다.
@@ -191,6 +195,8 @@ async fn fetch_connection_state(state: &AppState) -> OverlayConnectionState {
         active_build: None,
         builds: Vec::new(),
         status_error: None,
+        is_elevated: is_current_process_elevated(),
+        needs_admin_for_game: is_poe_running_elevated(),
     };
 
     let token = match state.store.load() {
@@ -489,11 +495,22 @@ fn capture_clipboard_after_synth(
     hotkey_text: &str,
     synth_res: CopySynthResult,
 ) -> ClipboardCapturePayload {
+    if synth_res == CopySynthResult::ElevationRequired {
+        return ClipboardCapturePayload {
+            text: None,
+            rejected_reason: Some(format!(
+                "Path of Exile이 관리자 권한으로 실행 중이라 {hotkey_text} 자동 복사가 Windows 보안(UIPI)에 의해 차단되었습니다."
+            )),
+            elevation_required: true,
+        };
+    }
+
     match app.clipboard().read_text() {
         Ok(raw) => match validate_poe_clipboard(&raw) {
             Ok(valid) => ClipboardCapturePayload {
                 text: Some(valid),
                 rejected_reason: None,
+                elevation_required: false,
             },
             Err(reason) => ClipboardCapturePayload {
                 text: None,
@@ -502,11 +519,13 @@ fn capture_clipboard_after_synth(
                 } else {
                     reason
                 }),
+                elevation_required: false,
             },
         },
         Err(err) => ClipboardCapturePayload {
             text: None,
             rejected_reason: Some(format!("클립보드 읽기 실패: {err}")),
+            elevation_required: false,
         },
     }
 }
@@ -916,6 +935,8 @@ async fn start_desktop_web_google_login(
                     active_build: exchanged.build,
                     builds: exchanged.builds,
                     status_error: None,
+                    is_elevated: is_current_process_elevated(),
+                    needs_admin_for_game: is_poe_running_elevated(),
                 };
                 let _ = app.emit_to(
                     OVERLAY_LABEL,
@@ -1213,6 +1234,8 @@ async fn overlay_start_google_login(
                                     active_build: exchanged.build,
                                     builds: exchanged.builds,
                                     status_error: None,
+                                    is_elevated: is_current_process_elevated(),
+                                    needs_admin_for_game: is_poe_running_elevated(),
                                 };
                                 write_html_result(
                                     &mut stream,
@@ -1443,6 +1466,8 @@ async fn overlay_switch_build(
         active_build: me.build,
         builds: me.builds,
         status_error: None,
+        is_elevated: is_current_process_elevated(),
+        needs_admin_for_game: is_poe_running_elevated(),
     })
 }
 
@@ -1487,6 +1512,29 @@ async fn overlay_hide(
     window
         .hide()
         .map_err(|e| format!("오버레이 숨김 실패: {e}"))
+}
+
+/// 카카오 등 관리자 권한 게임 클라이언트와 UIPI 권한 수준을 맞추기 위해
+/// Windows 표준 UAC 승격 프롬프트(`runas`)로 앱을 관리자 권한 재실행한다.
+#[tauri::command]
+async fn overlay_restart_as_admin(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    if is_current_process_elevated() {
+        return Ok(());
+    }
+    let (prev_shortcut, _) = current_hotkey_pair(&state);
+    // 새 관리자 인스턴스가 전역 단축키(Ctrl+D)를 충돌 없이 등록할 수 있도록 먼저 해제한다.
+    let _ = app.global_shortcut().unregister_all();
+    if let Err(err) = launch_self_as_admin() {
+        let _ = app.global_shortcut().register(prev_shortcut);
+        return Err(err);
+    }
+    app.exit(0);
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1542,6 +1590,23 @@ pub fn run() {
                     let app_clone = app.clone();
                     let state_done = state_for_shortcut.clone();
                     tauri::async_runtime::spawn_blocking(move || {
+                        // 오버레이가 이미 열려 포커스를 쥐고 있었다면 먼저 숨기고 커서 아래 PoE 창으로 포커스를 복구한다.
+                        let mut focus_switched = false;
+                        if is_foreground_our_process() {
+                            if let Some(ov) = app_clone.get_webview_window(OVERLAY_LABEL) {
+                                if ov.is_visible().unwrap_or(false) {
+                                    let _ = ov.hide();
+                                    focus_switched = true;
+                                }
+                            }
+                        }
+                        if focus_poe_window_under_cursor_if_needed() {
+                            focus_switched = true;
+                        }
+                        if focus_switched {
+                            std::thread::sleep(Duration::from_millis(55));
+                        }
+
                         // 포커스가 게임(PoE)에 남아 있는 상태에서 Ctrl+Alt+C(폴백 Ctrl+C) 자동 복사 후 오버레이 표시
                         let synth_res = synthesize_poe_copy_and_wait();
                         let payload =
@@ -1619,6 +1684,7 @@ pub fn run() {
             overlay_switch_build,
             overlay_revoke_pairing,
             overlay_hide,
+            overlay_restart_as_admin,
         ])
         .run(tauri::generate_context!())
         .expect("error while running POB AGENT Desktop");
