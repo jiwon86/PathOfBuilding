@@ -1,0 +1,775 @@
+// 웹(pobagent.com)과 Tauri 2 경량 오버레이에서 공용으로 사용하는
+// PoE 1 / PoE 2 한국어·영어 인게임 클립보드(Ctrl+C / Ctrl+Alt+C) 파서.
+// Three.js·패시브트리 등 무거운 의존성 없이 순수 TypeScript로만 동작한다.
+
+export type ClipboardLang = "ko" | "en";
+export type ClipboardCopyKind = "advanced" | "normal";
+export type ClipboardRarity =
+  | "normal"
+  | "magic"
+  | "rare"
+  | "unique"
+  | "currency"
+  | "gem"
+  | "unknown";
+
+export type CanonicalItemCategory =
+  | "ring"
+  | "amulet"
+  | "belt"
+  | "boots"
+  | "gloves"
+  | "helmet"
+  | "body_armour"
+  | "shield"
+  | "focus"
+  | "buckler"
+  | "quiver"
+  | "wand"
+  | "staff"
+  | "quarterstaff"
+  | "sceptre"
+  | "bow"
+  | "crossbow"
+  | "mace"
+  | "sword"
+  | "axe"
+  | "spear"
+  | "claw"
+  | "dagger"
+  | "flail"
+  | "jewel"
+  | "flask"
+  | "charm"
+  | "currency"
+  | "rune"
+  | "soul_core"
+  | "gem"
+  | "other";
+
+export type FieldCertainty = "confirmed" | "candidate" | "unknown";
+export type AffixSide = "prefix" | "suffix" | "implicit" | "enchant" | "rune" | "unique" | "unknown";
+
+export interface ModRollRange {
+  rolled: number;
+  min: number;
+  max: number;
+  /** 0..100 정규화 롤 완성도 (min === max이면 100) */
+  pct: number;
+}
+
+export interface ParsedModLine {
+  raw: string;
+  text: string;
+  numbers: number[];
+  /** 고급 복사(Ctrl+Alt+C)에서 추출된 가변 수치 구간 목록 (예: 143(120-160) -> 58%) */
+  rolls: ModRollRange[];
+  /** 이 옵션 줄의 평균 롤 완성도 (0..100, 구간 표기가 없으면 null) */
+  rollPct: number | null;
+  affixSide: AffixSide;
+  affixName: string | null;
+  tier: number | null;
+  tierCertainty: FieldCertainty;
+  isFractured: boolean;
+  isDesecrated: boolean;
+  isCrafted: boolean;
+  isImplicit: boolean;
+  isEnchant: boolean;
+  isRune: boolean;
+}
+
+export interface AffixCapacitySummary {
+  maxPrefixes: number | null;
+  maxSuffixes: number | null;
+  maxTotal: number | null;
+  usedPrefixes: number | null;
+  usedSuffixes: number | null;
+  openPrefixes: number | null;
+  openSuffixes: number | null;
+  certainty: FieldCertainty;
+  reasonKo: string | null;
+  reasonEn: string | null;
+}
+
+export interface ParsedItemProperty {
+  label: string;
+  value: string;
+  augmented: boolean;
+}
+
+export interface ParsedClipboardItem {
+  raw: string;
+  lang: ClipboardLang;
+  copyKind: ClipboardCopyKind;
+  itemClassRaw: string;
+  category: CanonicalItemCategory;
+  rarityRaw: string;
+  rarity: ClipboardRarity;
+  name: string;
+  baseType: string;
+  /** 방어도·회피·에너지 보호막·공격 속도 등 툴팁 상단 속성 줄 */
+  properties: ParsedItemProperty[];
+  /** 요구 사항 요약 (예: "레벨 58, 51 힘, 51 민첩") */
+  requirementsText: string | null;
+  /** 고유 아이템 최하단 서사(Flavour Text) */
+  flavourText: string | null;
+  itemLevel: number | null;
+  quality: number | null;
+  sockets: string | null;
+  corrupted: boolean;
+  unidentified: boolean;
+  mirrored: boolean;
+  hasFractured: boolean;
+  hasDesecrated: boolean;
+  enchantMods: ParsedModLine[];
+  runeMods: ParsedModLine[];
+  implicitMods: ParsedModLine[];
+  explicitMods: ParsedModLine[];
+  affixCapacity: AffixCapacitySummary;
+  unrecognizedSections: string[];
+}
+
+const MAX_CLIPBOARD_LENGTH = 24_000;
+
+const ITEM_CLASS_HEADER_RE = /^(?:Item Class|아이템 (?:종류|유형|클래스))\s*:\s*(.+)$/i;
+const RARITY_HEADER_RE = /^(?:Rarity|아이템 희귀도|희귀도|아이템 등급)\s*:\s*(.+)$/i;
+const ITEM_LEVEL_RE = /^(?:Item Level|아이템 레벨)\s*:\s*(\d+)/i;
+const QUALITY_RE = /^(?:Quality|퀄리티|품질)\s*:\s*\+?(\d+)%/i;
+const SOCKETS_RE = /^(?:Sockets|홈|소켓)\s*:\s*(.+)$/i;
+const CORRUPTED_RE = /^(?:Corrupted|타락|두 번 타락)$/i;
+const UNIDENTIFIED_RE = /^(?:Unidentified|미확인)$/i;
+const MIRRORED_RE = /^(?:Mirrored|복제됨|복제)$/i;
+
+// 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (영문 확정 + 한국어 실물/가설 패턴)
+const ADV_HEADER_EN_RE =
+  /^\{\s*(Prefix|Suffix|Implicit|Enchant|Rune|Unique)\s+Modifier(?:\s+"([^"]+)")?(?:\s*\(Tier:\s*(\d+)\))?.*\}$/i;
+const ADV_HEADER_KO_RE =
+  /^\{\s*(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?(?:\s+"([^"]+)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
+
+const RARITY_MAP: Record<string, ClipboardRarity> = {
+  normal: "normal",
+  일반: "normal",
+  magic: "magic",
+  마법: "magic",
+  rare: "rare",
+  희귀: "rare",
+  unique: "unique",
+  고유: "unique",
+  currency: "currency",
+  화폐: "currency",
+  gem: "gem",
+  젬: "gem",
+  "skill gem": "gem",
+  "스킬 젬": "gem",
+};
+
+const CATEGORY_PATTERNS: Array<[RegExp, CanonicalItemCategory]> = [
+  [/^(?:rings?|반지)$/i, "ring"],
+  [/^(?:amulets?|목걸이)$/i, "amulet"],
+  [/^(?:belts?|허리띠)$/i, "belt"],
+  [/^(?:boots?|장화)$/i, "boots"],
+  [/^(?:gloves?|장갑)$/i, "gloves"],
+  [/^(?:helmets?|투구)$/i, "helmet"],
+  [/^(?:body armours?|갑옷)$/i, "body_armour"],
+  [/^(?:shields?|방패)$/i, "shield"],
+  [/^(?:foci|focus|집중구)$/i, "focus"],
+  [/^(?:bucklers?|버클러)$/i, "buckler"],
+  [/^(?:quivers?|화살통)$/i, "quiver"],
+  [/^(?:wands?|마법봉)$/i, "wand"],
+  [/^(?:quarterstaves|quarterstaff|육척봉)$/i, "quarterstaff"],
+  [/^(?:staves|staff|지팡이)$/i, "staff"],
+  [/^(?:sceptres?|셉터)$/i, "sceptre"],
+  [/^(?:bows?|활)$/i, "bow"],
+  [/^(?:crossbows?|석궁)$/i, "crossbow"],
+  [/^(?:one hand maces?|two hand maces?|한손 철퇴|양손 철퇴|철퇴)$/i, "mace"],
+  [/^(?:one hand swords?|two hand swords?|thrusting one hand swords?|한손 검|양손 검|검)$/i, "sword"],
+  [/^(?:one hand axes?|two hand axes?|한손 도끼|양손 도끼|도끼)$/i, "axe"],
+  [/^(?:spears?|창)$/i, "spear"],
+  [/^(?:claws?|클로)$/i, "claw"],
+  [/^(?:daggers?|단검)$/i, "dagger"],
+  [/^(?:flails?|도리깨)$/i, "flail"],
+  [/^(?:jewels?|주얼)$/i, "jewel"],
+  [/^(?:life flasks?|mana flasks?|utility flasks?|flasks?|생명력 플라스크|마나 플라스크|특수 플라스크|플라스크)$/i, "flask"],
+  [/^(?:charms?|호신부)$/i, "charm"],
+  [/^(?:socketables?|runes?|룬|장착물)$/i, "rune"],
+  [/^(?:soul cores?|영혼 핵)$/i, "soul_core"],
+  [/^(?:stackable currency|currency|omens?|essences?|catalysts?|fragments?|화폐|중첩 가능 화폐|징조|에센스|기폭제|조각)$/i, "currency"],
+  [/^(?:skill gems?|support gems?|active skill gems?|스킬 젬|보조 젬)$/i, "gem"],
+];
+
+// 속성·요구치·안내 섹션 판별 정규식:
+// 주의! 반드시 콜론(:)을 요구해 '정신력 +45', '방어도 85% 증가', '에너지 보호막 85% 증가', '치명타 명중 확률 35% 증가' 같은 실제 옵션 줄을 오탐으로 버리지 않도록 한다.
+const NON_MOD_SECTION_LINE_RE =
+  /^(?:(?:Requirements|요구 사항|Level|레벨|Str|Dex|Int|힘|민첩|지능|Armour|방어도|Evasion Rating|회피(?: 수치)?|Energy Shield|에너지 보호막|Block Chance|Chance to Block|막기 확률|Physical Damage|물리 피해|Elemental Damage|원소 피해|Chaos Damage|카오스 피해|Critical (?:Hit|Strike) Chance|치명타(?: 명중)? 확률|Attacks per Second|초당 공격 횟수|공격 속도|Weapon Range|무기 범위|Reload Time|재장전 시간|Stack Size|중첩 개수|Quality|퀄리티|품질|Item Level|아이템 레벨|Sockets|홈|소켓|Charm Slots|호신부 슬롯|Spirit|정신력)\s*:|(?:Requires|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭))/i;
+
+/** 인게임 Ctrl+C / Ctrl+Alt+C로 복사한 PoE 한·영 아이템 텍스트인지 판별한다. */
+export function looksLikeItemClipboard(text: string): boolean {
+  if (!text || text.length > MAX_CLIPBOARD_LENGTH) return false;
+  return /^(?:Item Class|Rarity|아이템 (?:종류|유형|클래스|희귀도|등급)|희귀도)\s*:/m.test(text);
+}
+
+function classifyCategory(itemClassRaw: string, baseType: string, rarity: ClipboardRarity): CanonicalItemCategory {
+  const trimmed = itemClassRaw.trim();
+  for (const [re, cat] of CATEGORY_PATTERNS) {
+    if (re.test(trimmed)) return cat;
+  }
+  if (/영혼 핵|soul core/i.test(baseType)) return "soul_core";
+  if (/룬$|rune$/i.test(baseType)) return "rune";
+  if (/(?:징조|에센스|정제된|기폭제|조각|omen|essence|distilled|catalyst|breachstone)/i.test(baseType)) {
+    return "currency";
+  }
+  if (rarity === "currency") return "currency";
+  if (rarity === "gem") return "gem";
+  return "other";
+}
+
+function parseLocaleNumber(raw: string): number {
+  return Number.parseFloat(raw.replace(/,/g, ""));
+}
+
+function extractNumbers(line: string): number[] {
+  // 콤마 포함 정수(1,250), 소수(0.57), 부호 포함(-4, +92) 수치를 모두 안전하게 추출한다.
+  const matches = line.match(/[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/g);
+  if (!matches) return [];
+  return matches
+    .map(parseLocaleNumber)
+    .filter((n) => Number.isFinite(n));
+}
+
+const ROLL_RANGE_RE =
+  /(?:^|[^\d.])([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\((-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)[-–](-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\)/g;
+
+/** 고급 복사(Ctrl+Alt+C)의 rolled(min-max) 구간을 추출해 롤 완성도(0~100%)를 계산한다. */
+function extractRollRanges(rawLine: string): { rolls: ModRollRange[]; rollPct: number | null } {
+  const rolls: ModRollRange[] = [];
+  ROLL_RANGE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ROLL_RANGE_RE.exec(rawLine)) !== null) {
+    const rolled = parseLocaleNumber(m[1]);
+    const boundA = parseLocaleNumber(m[2]);
+    const boundB = parseLocaleNumber(m[3]);
+    if (!Number.isFinite(rolled) || !Number.isFinite(boundA) || !Number.isFinite(boundB)) continue;
+    const min = Math.min(boundA, boundB);
+    const max = Math.max(boundA, boundB);
+    const pct =
+      max === min
+        ? 100
+        : Math.max(0, Math.min(100, Math.round(((rolled - min) * 100) / (max - min))));
+    rolls.push({ rolled, min, max, pct });
+  }
+  if (rolls.length === 0) return { rolls, rollPct: null };
+  const avg = Math.round(rolls.reduce((sum, r) => sum + r.pct, 0) / rolls.length);
+  return { rolls, rollPct: avg };
+}
+
+function parseAdvancedHeader(
+  line: string,
+): { side: AffixSide; name: string | null; tier: number | null } | null {
+  const en = ADV_HEADER_EN_RE.exec(line);
+  if (en) {
+    const rawKind = en[1].toLowerCase();
+    const side: AffixSide =
+      rawKind === "prefix"
+        ? "prefix"
+        : rawKind === "suffix"
+          ? "suffix"
+          : rawKind === "implicit"
+            ? "implicit"
+            : rawKind === "enchant"
+              ? "enchant"
+              : rawKind === "rune"
+                ? "rune"
+                : rawKind === "unique"
+                  ? "unique"
+                  : "unknown";
+    return {
+      side,
+      name: en[2]?.trim() || null,
+      tier: en[3] ? Number.parseInt(en[3], 10) : null,
+    };
+  }
+  const ko = ADV_HEADER_KO_RE.exec(line);
+  if (ko) {
+    const rawKind = ko[1];
+    const side: AffixSide =
+      rawKind === "접두어" || rawKind === "접두"
+        ? "prefix"
+        : rawKind === "접미어" || rawKind === "접미"
+          ? "suffix"
+          : rawKind === "고정" || rawKind === "암시적" || rawKind === "태생"
+            ? "implicit"
+            : rawKind === "인챈트"
+              ? "enchant"
+              : rawKind === "룬"
+                ? "rune"
+                : rawKind === "고유"
+                  ? "unique"
+                  : "unknown";
+    return {
+      side,
+      name: ko[2]?.trim() || null,
+      tier: ko[3] ? Number.parseInt(ko[3], 10) : null,
+    };
+  }
+  return null;
+}
+
+function stripModTags(line: string): {
+  clean: string;
+  isImplicit: boolean;
+  isEnchant: boolean;
+  isRune: boolean;
+  isFractured: boolean;
+  isDesecrated: boolean;
+  isCrafted: boolean;
+} {
+  let clean = line.trim();
+  const isImplicit = /\((?:implicit|고정|고정됨|암시적|태생)\)\s*$/i.test(clean);
+  const isEnchant = /\((?:enchant|인챈트|인챈트됨)\)\s*$/i.test(clean);
+  const isRune = /\((?:rune|룬)\)\s*$/i.test(clean);
+  const isFractured = /\((?:fractured|분열|분열됨)\)/i.test(clean);
+  const isDesecrated = /\((?:desecrated|모독|모독됨)\)/i.test(clean);
+  const isCrafted = /\((?:crafted|제작|제작됨)\)/i.test(clean);
+  clean = clean
+    .replace(
+      /\s*\((?:implicit|enchant|rune|fractured|desecrated|crafted|augmented|unscalable|unmet|고정|고정됨|암시적|태생|인챈트|인챈트됨|룬|분열|분열됨|모독|모독됨|제작|제작됨|강화됨|미충족)\)/gi,
+      "",
+    )
+    // 고급 복사 범위 표기 제거: (10-20), (1,000-1,500), (0.57-0.62), (-10--4), (-10–-4)
+    .replace(/\(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[-–]-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\)/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return { clean, isImplicit, isEnchant, isRune, isFractured, isDesecrated, isCrafted };
+}
+
+function isLikelyModLine(line: string): boolean {
+  const t = line.trim();
+  if (!t || t.startsWith("{")) return false;
+  if (NON_MOD_SECTION_LINE_RE.test(t)) return false;
+  if (/^"[^"]+"$/.test(t)) return false;
+  // 플레이버 텍스트나 설명 문단 제외: 숫자·퍼센트·기호(~ 포함) 또는 대표 PoE 모드 키워드가 있어야 모드 줄로 본다.
+  if (/\d|%|\+|-|~|−/.test(t)) return true;
+  if (/(?:always|cannot|immune|unaffected|skills|grants|할 수 없|항상|면역|부여|적용|증가|감소|증폭|감폭)/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+function computeAffixCapacity(
+  rarity: ClipboardRarity,
+  category: CanonicalItemCategory,
+  copyKind: ClipboardCopyKind,
+  corrupted: boolean,
+  unidentified: boolean,
+  explicitMods: ParsedModLine[],
+  advancedPrefixCount: number,
+  advancedSuffixCount: number,
+  advancedHeaderKnown: boolean,
+): AffixCapacitySummary {
+  if (rarity === "unique" || rarity === "currency" || rarity === "gem" || rarity === "unknown") {
+    return {
+      maxPrefixes: null,
+      maxSuffixes: null,
+      maxTotal: null,
+      usedPrefixes: null,
+      usedSuffixes: null,
+      openPrefixes: null,
+      openSuffixes: null,
+      certainty: "unknown",
+      reasonKo: null,
+      reasonEn: null,
+    };
+  }
+  if (unidentified) {
+    return {
+      maxPrefixes: null,
+      maxSuffixes: null,
+      maxTotal: null,
+      usedPrefixes: null,
+      usedSuffixes: null,
+      openPrefixes: null,
+      openSuffixes: null,
+      certainty: "unknown",
+      reasonKo: "미확인 아이템은 옵션을 감정하기 전까지 접사 칸을 판정할 수 없습니다.",
+      reasonEn: "Unidentified item — identify it before assessing open affixes.",
+    };
+  }
+
+  // 마법(Magic)은 접두 1 + 접미 1 (총 2개 상한), 주얼 희귀는 2+2(총 4개), 일반 장비 희귀는 3+3(총 6개)
+  const isJewel = category === "jewel";
+  const maxPrefixes = rarity === "magic" ? 1 : isJewel ? 2 : 3;
+  const maxSuffixes = rarity === "magic" ? 1 : isJewel ? 2 : 3;
+  const maxTotal = maxPrefixes + maxSuffixes;
+
+  if (rarity === "normal" && explicitMods.length === 0) {
+    return {
+      maxPrefixes,
+      maxSuffixes,
+      maxTotal,
+      usedPrefixes: 0,
+      usedSuffixes: 0,
+      openPrefixes: corrupted ? 0 : maxPrefixes,
+      openSuffixes: corrupted ? 0 : maxSuffixes,
+      certainty: "confirmed",
+      reasonKo: corrupted ? "타락 상태로 추가 제작 불가" : "일반 베이스 (접사 0개 확정)",
+      reasonEn: corrupted ? "Corrupted — cannot add affixes" : "Normal base (0 affixes confirmed)",
+    };
+  }
+
+  if (copyKind === "advanced" && advancedHeaderKnown) {
+    const usedP = Math.min(maxPrefixes, advancedPrefixCount);
+    const usedS = Math.min(maxSuffixes, advancedSuffixCount);
+    return {
+      maxPrefixes,
+      maxSuffixes,
+      maxTotal,
+      usedPrefixes: usedP,
+      usedSuffixes: usedS,
+      openPrefixes: corrupted ? 0 : Math.max(0, maxPrefixes - usedP),
+      openSuffixes: corrupted ? 0 : Math.max(0, maxSuffixes - usedS),
+      certainty: "confirmed",
+      reasonKo: corrupted ? "타락 상태로 추가 제작 불가" : null,
+      reasonEn: corrupted ? "Corrupted — cannot add affixes" : null,
+    };
+  }
+
+  // 일반 복사(Ctrl+C)에서는 혼합 옵션(1접사 = 2줄) 때문에 줄 수로 접사 칸·티어를 추정하지 않고 '모름' 유지
+  return {
+    maxPrefixes,
+    maxSuffixes,
+    maxTotal,
+    usedPrefixes: null,
+    usedSuffixes: null,
+    openPrefixes: null,
+    openSuffixes: null,
+    certainty: "unknown",
+    reasonKo:
+      "일반 복사(Ctrl+C)로는 혼합 옵션(1접사 2줄)을 구분할 수 없어 빈 접사·티어가 '모름'으로 표시됩니다. 인게임에서 Ctrl+Alt+C로 복사하면 정확히 확정됩니다.",
+    reasonEn:
+      "Normal copy (Ctrl+C) cannot distinguish hybrid mods; open affixes and tiers stay 'Unknown'. Use Ctrl+Alt+C in game to confirm.",
+  };
+}
+
+/** 한국어·영어 PoE 1/2 클립보드 원문을 구조화 객체로 파싱한다. */
+export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
+  const normalized = rawInput.replace(/\r\n?/g, "\n").trim();
+  const sections = normalized
+    .split(/\n-{4,}\n/)
+    .map((sec) =>
+      sec
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
+    )
+    .filter((lines) => lines.length > 0);
+
+  const hasKoHeader = /^(?:아이템 (?:종류|유형|클래스|희귀도|등급|레벨)|희귀도)\s*:/m.test(normalized);
+  const lang: ClipboardLang = hasKoHeader || /[가-힣]/.test(normalized.slice(0, 160)) ? "ko" : "en";
+
+  let itemClassRaw = "";
+  let rarityRaw = "";
+  let rarity: ClipboardRarity = "unknown";
+  let name = "";
+  let baseType = "";
+  let itemLevel: number | null = null;
+  let quality: number | null = null;
+  let sockets: string | null = null;
+  let corrupted = false;
+  let unidentified = false;
+  let mirrored = false;
+  let hasFractured = false;
+  let hasDesecrated = false;
+  let copyKind: ClipboardCopyKind = "normal";
+
+  // 1) 헤더 섹션 파싱 (Item Class, Rarity, Name, BaseType)
+  const headerLines = sections[0] ?? [];
+  const titleLines: string[] = [];
+  for (const line of headerLines) {
+    const clsMatch = ITEM_CLASS_HEADER_RE.exec(line);
+    if (clsMatch) {
+      itemClassRaw = clsMatch[1].trim();
+      continue;
+    }
+    const rarMatch = RARITY_HEADER_RE.exec(line);
+    if (rarMatch) {
+      rarityRaw = rarMatch[1].trim();
+      rarity = RARITY_MAP[rarityRaw.toLowerCase()] ?? RARITY_MAP[rarityRaw] ?? "unknown";
+      continue;
+    }
+    if (!line.startsWith("{")) {
+      titleLines.push(line);
+    }
+  }
+  if (rarity === "rare" || rarity === "unique") {
+    name = titleLines[0] ?? "";
+    baseType = titleLines[1] ?? titleLines[0] ?? "";
+  } else {
+    name = titleLines[0] ?? "";
+    baseType = titleLines[0] ?? "";
+  }
+
+  const category = classifyCategory(itemClassRaw, baseType, rarity);
+  const properties: ParsedItemProperty[] = [];
+  let requirementsText: string | null = null;
+  let flavourText: string | null = null;
+  const enchantMods: ParsedModLine[] = [];
+  const runeMods: ParsedModLine[] = [];
+  const implicitMods: ParsedModLine[] = [];
+  const explicitMods: ParsedModLine[] = [];
+  const unrecognizedSections: string[] = [];
+
+  let seenItemLevel = false;
+  let seenExplicitSection = false;
+  let advancedPrefixCount = 0;
+  let advancedSuffixCount = 0;
+  let advancedExplicitHeaders = 0;
+  let explicitLinesWithoutHeader = 0;
+
+  // 2) 나머지 섹션 순회
+  for (let sIdx = 1; sIdx < sections.length; sIdx++) {
+    const lines = sections[sIdx];
+    let hasMetaInSection = false;
+    let sectionHasAdvHeader = false;
+
+    for (const line of lines) {
+      if (parseAdvancedHeader(line)) {
+        copyKind = "advanced";
+        sectionHasAdvHeader = true;
+      }
+      const ilvl = ITEM_LEVEL_RE.exec(line);
+      if (ilvl) {
+        itemLevel = Number.parseInt(ilvl[1], 10);
+        seenItemLevel = true;
+        hasMetaInSection = true;
+        continue;
+      }
+      const qual = QUALITY_RE.exec(line);
+      if (qual) {
+        quality = Number.parseInt(qual[1], 10);
+        hasMetaInSection = true;
+        continue;
+      }
+      const sock = SOCKETS_RE.exec(line);
+      if (sock) {
+        sockets = sock[1].trim();
+        hasMetaInSection = true;
+        continue;
+      }
+      if (CORRUPTED_RE.test(line)) {
+        corrupted = true;
+        hasMetaInSection = true;
+        continue;
+      }
+      if (UNIDENTIFIED_RE.test(line)) {
+        unidentified = true;
+        hasMetaInSection = true;
+        continue;
+      }
+      if (MIRRORED_RE.test(line)) {
+        mirrored = true;
+        hasMetaInSection = true;
+        continue;
+      }
+    }
+
+    // 요구사항/기본 스탯/단일 메타 섹션은 모드에서 제외
+    const nonMetaLines = lines.filter(
+      (l) =>
+        !ITEM_LEVEL_RE.test(l) &&
+        !QUALITY_RE.test(l) &&
+        !SOCKETS_RE.test(l) &&
+        !CORRUPTED_RE.test(l) &&
+        !UNIDENTIFIED_RE.test(l) &&
+        !MIRRORED_RE.test(l),
+    );
+    if (nonMetaLines.length === 0) continue;
+
+    // 요구 사항·기본 방어/공격 스탯 섹션: 툴팁 렌더링용 속성·요구 사항으로 수집한 뒤 모드 파싱에서 제외
+    const firstNonMeta = nonMetaLines[0];
+    if (!sectionHasAdvHeader && NON_MOD_SECTION_LINE_RE.test(firstNonMeta)) {
+      if (/^(?:Requirements|요구 사항)/i.test(firstNonMeta)) {
+        const inlineReq = firstNonMeta.replace(/^(?:Requirements|요구 사항)\s*:\s*/i, "").trim();
+        const extraReqs = nonMetaLines
+          .slice(1)
+          .map((l) => l.replace(/\s*\((?:unmet|미충족)\)/gi, "").trim())
+          .filter(Boolean);
+        const parts = [inlineReq, ...extraReqs].filter(Boolean);
+        if (parts.length > 0) {
+          requirementsText = parts.join(", ");
+        }
+        continue;
+      }
+      if (!seenItemLevel) {
+        for (const propLine of nonMetaLines) {
+          const m = /^([^:]+):\s*(.+)$/.exec(propLine);
+          if (!m) continue;
+          const augmented = /\((?:augmented|강화됨)\)/i.test(m[2]);
+          const cleanVal = m[2].replace(/\s*\((?:augmented|강화됨|unmet|미충족)\)/gi, "").trim();
+          if (cleanVal) {
+            properties.push({ label: m[1].trim(), value: cleanVal, augmented });
+          }
+        }
+        continue;
+      }
+    }
+    if (hasMetaInSection && !sectionHasAdvHeader && nonMetaLines.every((l) => NON_MOD_SECTION_LINE_RE.test(l))) {
+      continue;
+    }
+
+    // 명시적 태그가 붙은 섹션(인챈트 / 룬 / 고정 속성) 판별
+    const sectionTaggedEnchant = nonMetaLines.some((l) => /\((?:enchant|인챈트)\)\s*$/i.test(l));
+    const sectionTaggedRune = nonMetaLines.some((l) => /\((?:rune|룬)\)\s*$/i.test(l));
+    const sectionTaggedImplicit = nonMetaLines.some((l) => /\((?:implicit|고정)\)\s*$/i.test(l));
+
+    // 고유 아이템의 명시 옵션 이후 문단: 최하단 서사(Flavour Text)로 수집한다(노트·사용 안내 제외).
+    const isInstructionOrNote = nonMetaLines.every((l) =>
+      /^(?:Note\s*:|참고\s*:|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭)/i.test(l),
+    );
+    if (
+      !sectionHasAdvHeader &&
+      !sectionTaggedEnchant &&
+      !sectionTaggedRune &&
+      !sectionTaggedImplicit &&
+      seenExplicitSection &&
+      rarity === "unique" &&
+      !isInstructionOrNote
+    ) {
+      const joined = nonMetaLines.join("\n").trim();
+      if (joined) {
+        flavourText = flavourText ? `${flavourText}\n${joined}` : joined;
+      }
+      continue;
+    }
+
+    // 기타 비모드 안내 문단 제외
+    if (
+      !sectionHasAdvHeader &&
+      !sectionTaggedEnchant &&
+      !sectionTaggedRune &&
+      !sectionTaggedImplicit &&
+      !nonMetaLines.some((l) => isLikelyModLine(l))
+    ) {
+      if (seenExplicitSection && rarity !== "unique") {
+        unrecognizedSections.push(nonMetaLines.join(" / "));
+      }
+      continue;
+    }
+
+    let currentHeader: { side: AffixSide; name: string | null; tier: number | null } | null = null;
+    const sectionMods: ParsedModLine[] = [];
+
+    for (const line of nonMetaLines) {
+      const adv = parseAdvancedHeader(line);
+      if (adv) {
+        currentHeader = adv;
+        if (adv.side === "prefix") {
+          advancedPrefixCount += 1;
+          advancedExplicitHeaders += 1;
+        } else if (adv.side === "suffix") {
+          advancedSuffixCount += 1;
+          advancedExplicitHeaders += 1;
+        }
+        continue;
+      }
+      if (line.startsWith("(") && line.endsWith(")")) {
+        // 괄호 설명줄(예: "(이 장비의 방어도가 20% 증가합니다)")은 모드가 아닌 주석으로 무시
+        continue;
+      }
+      const tags = stripModTags(line);
+      if (!tags.clean) continue;
+      if (tags.isFractured) hasFractured = true;
+      if (tags.isDesecrated) hasDesecrated = true;
+
+      const inferredSide: AffixSide =
+        currentHeader?.side ??
+        (tags.isEnchant
+          ? "enchant"
+          : tags.isRune
+            ? "rune"
+            : tags.isImplicit
+              ? "implicit"
+              : "unknown");
+
+      const rollInfo = extractRollRanges(line);
+      const mod: ParsedModLine = {
+        raw: line,
+        text: tags.clean,
+        numbers: extractNumbers(tags.clean),
+        rolls: rollInfo.rolls,
+        rollPct: rollInfo.rollPct,
+        affixSide: inferredSide,
+        affixName: currentHeader?.name ?? null,
+        tier: currentHeader?.tier ?? null,
+        tierCertainty: currentHeader?.tier != null ? "confirmed" : "unknown",
+        isFractured: tags.isFractured,
+        isDesecrated: tags.isDesecrated,
+        isCrafted: tags.isCrafted,
+        isImplicit: tags.isImplicit || inferredSide === "implicit",
+        isEnchant: tags.isEnchant || inferredSide === "enchant",
+        isRune: tags.isRune || inferredSide === "rune",
+      };
+
+      if (mod.isEnchant) {
+        enchantMods.push(mod);
+      } else if (mod.isRune) {
+        runeMods.push(mod);
+      } else if (mod.isImplicit) {
+        implicitMods.push(mod);
+      } else {
+        if (!currentHeader) explicitLinesWithoutHeader += 1;
+        sectionMods.push(mod);
+      }
+    }
+
+    if (sectionMods.length > 0) {
+      explicitMods.push(...sectionMods);
+      seenExplicitSection = true;
+    }
+  }
+
+  const advancedHeaderKnown =
+    copyKind === "advanced" &&
+    explicitLinesWithoutHeader === 0 &&
+    (advancedExplicitHeaders > 0 || explicitMods.length === 0);
+
+  const affixCapacity = computeAffixCapacity(
+    rarity,
+    category,
+    copyKind,
+    corrupted,
+    unidentified,
+    explicitMods,
+    advancedPrefixCount,
+    advancedSuffixCount,
+    advancedHeaderKnown,
+  );
+
+  return {
+    raw: normalized,
+    lang,
+    copyKind,
+    itemClassRaw,
+    category,
+    rarityRaw,
+    rarity,
+    name,
+    baseType,
+    properties,
+    requirementsText,
+    flavourText,
+    itemLevel,
+    quality,
+    sockets,
+    corrupted,
+    unidentified,
+    mirrored,
+    hasFractured,
+    hasDesecrated,
+    enchantMods,
+    runeMods,
+    implicitMods,
+    explicitMods,
+    affixCapacity,
+    unrecognizedSections,
+  };
+}

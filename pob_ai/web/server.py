@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from html import escape
 import json
@@ -15,7 +17,15 @@ import re
 import secrets
 import sqlite3
 import threading
-from typing import Any, AsyncGenerator, AsyncIterator, Callable, Literal
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Literal,
+    TypeVar,
+    overload,
+)
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
@@ -63,12 +73,16 @@ from .config_i18n import config_translations
 from .config_korean_tooltip_templates import korean_config_tooltip
 from .db_seo import DbSeoService
 from .db_store import DbCategory, DbStore, DbUnavailableError, InvalidDbIdError
+from .economy_service import EconomyService
 from .feedback_api import feedback_route
 from .feedback import FeedbackStore
 from .guides_api import GuestOwnerCookies, GuidesController
 from .guides_store import GuidesStore
 from .http_policy import (
+    ECONOMY_LEAGUES_CACHE_CONTROL,
+    ITEM_ICON_LOOKUP_CACHE_CONTROL,
     ClientLimits,
+    ItemComparisonBudget,
     JsonBodyError,
     PublicCacheHeaders,
     UsageMetrics,
@@ -77,12 +91,14 @@ from .http_policy import (
     read_json_body,
     same_origin,
 )
+from .i18n_bundle import I18nBundle, I18nBundleError, canonical_item_name
 from .item_assets import (
     InvalidItemAssetPath,
     ItemAssetNotFound,
     ItemAssets,
     ItemAssetUnavailable,
 )
+from .item_clipboard_normalizer import ItemClipboardNormalizer
 from .jobs import (
     DEFAULT_RECOMMEND_MAX_CONCURRENT,
     DEFAULT_RECOMMEND_MAX_QUEUED,
@@ -100,6 +116,8 @@ from .localization_mt import (
     translate_texts,
 )
 from .patch_impact import build_patch_impact
+from .overlay_api import OverlayApi, OverlayGrant, overlay_error
+from .overlay_store import OverlayError
 from .pobbin import (
     WebInputError,
     WebInputTooLarge,
@@ -133,6 +151,7 @@ DEFAULT_UI_DIST = Path(__file__).resolve().parent / "ui" / "dist"
 _LOG = logging.getLogger(__name__)
 _MAX_TRANSLATION_BODY_BYTES = 24 * 1024
 _MAX_ADVISOR_BODY_BYTES = 16 * 1024
+_MAX_COMPARE_BODY_BYTES = 64 * 1024
 _MAX_IMPORT_BODY_BYTES = 20 * 1024 * 1024
 _SHARE_TAGS = re.compile(
     r"""<title\b[^>]*>.*?</title\s*>"""
@@ -143,6 +162,7 @@ _SHARE_TAGS = re.compile(
 _OWNER_COOKIE = "pob_session_owner"
 _OWNER_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _OWNER_COOKIE_MAX_AGE = 365 * 24 * 3600
+_ResponseT = TypeVar("_ResponseT", bound=Response)
 
 
 def _request_owner_token(request: Request) -> str | None:
@@ -347,6 +367,104 @@ async def _edit_body(request: Request) -> dict[str, Any]:
     return body
 
 
+@dataclass(frozen=True)
+class _ItemComparison:
+    raw: str
+    slots: list[str] | None
+    expected_revision: int | None = None
+    max_slots: int = 2
+    no_input_cache: bool = True
+
+
+def _validate_item_text(raw: str) -> None:
+    if "\x00" in raw:
+        raise WebInputError("게임에서 복사한 아이템 텍스트가 필요합니다")
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        raise WebInputError("아이템 텍스트는 UTF-8로 표현할 수 있어야 합니다") from None
+
+
+def _comparison_request(body: Any, *, multiple: bool) -> _ItemComparison:
+    if not isinstance(body, dict):
+        raise WebInputError("아이템 비교 요청은 JSON 객체여야 합니다")
+    raw = body.get("raw" if multiple else "itemText")
+    if not isinstance(raw, str) or not raw.strip():
+        raise WebInputError("게임에서 복사한 아이템 텍스트가 필요합니다")
+    _validate_item_text(raw)
+    if not multiple:
+        slot = body.get("slot")
+        if "slot" in body and (
+            not isinstance(slot, str) or not slot.strip() or not slot.isprintable()
+        ):
+            raise WebInputError("비교할 슬롯의 이름이 필요합니다")
+        return _ItemComparison(raw, [slot] if slot else None, max_slots=1)
+
+    if body.keys() - {"raw", "expectedRevision", "slots", "maxSlots", "noInputCache"}:
+        raise WebInputError("지원하지 않는 아이템 비교 요청 필드입니다")
+    revision = body.get("expectedRevision")
+    if "expectedRevision" in body and (type(revision) is not int or revision < 0):
+        raise WebInputError("expectedRevision은 0 이상의 정수여야 합니다")
+    maximum = body.get("maxSlots", 2)
+    if type(maximum) is not int or not 1 <= maximum <= 2:
+        raise WebInputError("maxSlots는 1 또는 2여야 합니다")
+    slots = body.get("slots")
+    if "slots" in body and (
+        not isinstance(slots, list)
+        or not 1 <= len(slots) <= maximum
+        or any(
+            not isinstance(s, str)
+            or not s.strip()
+            or len(s) > 64
+            or not s.isprintable()
+            for s in slots
+        )
+        or len(set(slots)) != len(slots)
+    ):
+        raise WebInputError(
+            "slots는 maxSlots 이내의 중복 없는 슬롯 이름 배열이어야 합니다"
+        )
+    no_cache = body.get("noInputCache", True)
+    if not isinstance(no_cache, bool):
+        raise WebInputError("noInputCache는 불리언이어야 합니다")
+    return _ItemComparison(raw, slots, revision, maximum, no_cache)
+
+
+def _normalization_error(normalization: dict[str, Any]) -> JSONResponse | None:
+    if normalization["normalizedRaw"] and normalization["status"] != "blocked":
+        return None
+    return JSONResponse(
+        {
+            "code": "item_normalization_blocked",
+            "error": "해석할 수 없는 아이템 정보가 있습니다",
+            "details": {"normalization": normalization},
+        },
+        status_code=400,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _mark_unsupported_lines(
+    normalization: dict[str, Any], unsupported: list[str]
+) -> None:
+    """A translated modifier can still be unsupported by the native parser."""
+    if not unsupported:
+        return
+    normalization["status"] = "partial"
+    unresolved = normalization["unresolvedLines"]
+    remaining = dict.fromkeys(unsupported)
+    for line in normalization["lines"]:
+        normalized = line["normalized"].strip()
+        # PoB strips the trailing source marker from the reported modifier.
+        name = normalized if normalized in remaining else normalized.rpartition(" (")[0]
+        if name in remaining:
+            del remaining[name]
+            line.update(status="unknown", reason="PoB가 이 효과를 계산하지 못했습니다")
+            unresolved.append(line["original"])
+    # Some derived lines (e.g. a flask buff) have no matching clipboard row.
+    unresolved.extend(remaining)
+
+
 # PoE 2 무기 세트 번호의 상한. 세트 III가 실제로 열렸는지는 실행 시점에 엔진이 판정한다.
 _MAX_WEAPON_SET = 3
 
@@ -513,6 +631,14 @@ def _installed_pob_version(root: Path) -> str | None:
     return version.get("number", "").strip() or None
 
 
+@overload
+def _parse_game(raw: Any, *, allow_auto: Literal[False] = False) -> GameId: ...
+
+
+@overload
+def _parse_game(raw: Any, *, allow_auto: bool) -> GameSelection: ...
+
+
 def _parse_game(raw: Any, *, allow_auto: bool = False) -> GameSelection:
     val = str(raw or ("auto" if allow_auto else "poe1")).lower()
     allowed = ("auto", "poe1", "poe2") if allow_auto else ("poe1", "poe2")
@@ -588,6 +714,7 @@ def create_app(
     inbox = FeedbackStore(data_dir)
     auth_store = AuthStore(data_dir)
     limits = ClientLimits(public_mode=public_mode, trusted_proxies=trusted_proxies)
+    comparisons = ItemComparisonBudget(worker_limit())
     artwork = item_assets if item_assets is not None else ItemAssets()
     static_db = db_store if db_store is not None else DbStore(bundle_dir=db_bundle_dir)
     effective_max_sessions = (
@@ -643,6 +770,7 @@ def create_app(
         on_login_claim=_claim_on_login,
         build_stats_fn=_user_build_stats,
     )
+    overlay = OverlayApi(auth, sessions, limits)
     jobs = RecommendJobManager(
         engine_factory=engine_factory,
         recommender=recommender,
@@ -656,14 +784,16 @@ def create_app(
     keywords = keywords if keywords is not None else KeywordCatalog()
     bundle = None
     if i18n_bundle_dir is not None:
-        from .i18n_bundle import I18nBundle
-
         bundle = I18nBundle(i18n_bundle_dir)
+    economy = EconomyService(bundle=bundle)
+    # Coalesce cold league requests before they occupy the shared thread pool.
+    league_requests = {game: asyncio.Lock() for game in ("poe1", "poe2")}
+    clipboard = ItemClipboardNormalizer(bundle, static_db)
     dist = ui_dist_dir or DEFAULT_UI_DIST
 
     def _attach_owner_cookie(
-        response: Response, request: Request, token: str
-    ) -> Response:
+        response: _ResponseT, request: Request, token: str
+    ) -> _ResponseT:
         response.set_cookie(
             _OWNER_COOKIE,
             token,
@@ -932,6 +1062,47 @@ def create_app(
         except (WebInputError, EngineError) as exc:
             return _exception_error_response(exc, 400)
 
+    async def economy_leagues_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "economy"):
+            return limited
+        if request.query_params:
+            return _error_response("리그 목록 조회에는 검색 조건을 사용할 수 없습니다")
+        try:
+            game = _parse_game(request.path_params["game"])
+        except WebInputError as exc:
+            return _error_response(str(exc))
+        async with league_requests[game]:
+            result = await asyncio.to_thread(economy.leagues, game)
+        return JSONResponse(
+            result, headers={"Cache-Control": ECONOMY_LEAGUES_CACHE_CONTROL}
+        )
+
+    async def economy_lookup_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "economy"):
+            return limited
+        query = request.query_params
+        fields = {"name", "base", "kind", "corrupted", "league", "variant"}
+        if set(query) - fields or len(query.multi_items()) != len(query):
+            return _error_response("시세 조회 필드가 중복되거나 지원되지 않습니다")
+        corrupted = query.get("corrupted", "false")
+        if corrupted not in ("true", "false"):
+            return _error_response("corrupted는 true 또는 false여야 합니다")
+        try:
+            game = _parse_game(request.path_params["game"])
+            result = await asyncio.to_thread(
+                economy.lookup,
+                game,
+                name=query.get("name", ""),
+                base=query.get("base"),
+                kind=query.get("kind", "unique"),
+                corrupted=corrupted == "true",
+                league=query.get("league"),
+                variant=query.get("variant"),
+            )
+        except ValueError as exc:
+            return _error_response(str(exc))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     async def get_db_index_ep(request: Request) -> Response:
         try:
             game = _parse_game(request.path_params["game"], allow_auto=False)
@@ -1145,7 +1316,7 @@ def create_app(
             manifest = await asyncio.to_thread(
                 get_tree_asset_manifest,
                 game,
-                tree_version,  # type: ignore[arg-type]
+                tree_version,
             )
             return JSONResponse(
                 _clean_json(manifest),
@@ -2123,6 +2294,76 @@ def create_app(
         except EngineError as exc:
             return _exception_error_response(exc, 400)
 
+    async def resolve_item_icon_ep(request: Request) -> JSONResponse:
+        try:
+            game = _parse_game(request.path_params["game"])
+        except WebInputError as exc:
+            return _error_response(str(exc))
+        query = request.query_params
+        fields = {"name", "base", "rarity", "kind"}
+        if set(query) - fields or len(query.multi_items()) != len(query):
+            return _error_response("아이콘 조회 필드가 중복되거나 지원되지 않습니다")
+        if any(len(v) > 128 or not v.isprintable() for v in query.values()):
+            return _error_response(
+                "아이콘 조회에는 128자 이내의 한 줄만 입력할 수 있습니다"
+            )
+        rarity = query.get("rarity", "").lower()
+        kind = query.get("kind", "").lower()
+
+        def resolve() -> str | None:
+            if rarity and rarity not in (
+                "normal",
+                "magic",
+                "rare",
+                "unique",
+                "currency",
+                "gem",
+            ):
+                return None
+            if kind and kind not in (
+                "unique",
+                "equipment",
+                "currency",
+                "rune",
+                "soul_core",
+                "gem",
+            ):
+                return None
+            base = canonical_item_name(game, query.get("base", ""), bundle)
+            # Rare titles are random and cannot identify the underlying artwork.
+            name = (
+                None
+                if rarity == "rare"
+                else canonical_item_name(game, query.get("name", ""), bundle)
+            )
+            if not (name or base):
+                return None
+            if kind == "gem" or rarity == "gem":
+                return artwork.gem_icon_url(game, {"name": name or base})
+            if kind in ("rune", "soul_core", "currency") or rarity == "currency":
+                if icon := artwork.rune_icon_url(game, name or base):
+                    return icon
+            # With only a name, ItemAssets can try the unique title before the base.
+            try_unique = kind == "unique" or not (kind or rarity)
+            return artwork.icon_url(
+                game,
+                {
+                    "name": name,
+                    "title": name,
+                    "baseName": base,
+                    "rarity": "UNIQUE" if try_unique else rarity.upper(),
+                },
+            )
+
+        try:
+            icon_url = await asyncio.to_thread(resolve)
+        except I18nBundleError:
+            return _error_response("한글 아이템 사전을 불러오지 못했습니다", 503)
+        return JSONResponse(
+            {"iconUrl": icon_url},
+            headers={"Cache-Control": ITEM_ICON_LOOKUP_CACHE_CONTROL},
+        )
+
     async def get_item_image_ep(request: Request) -> Response:
         game = request.path_params["game"]
         if game not in ("poe1", "poe2"):
@@ -2156,24 +2397,129 @@ def create_app(
             }
         }
 
-    async def compare_item_ep(request: Request) -> JSONResponse:
+    def _run_comparison(
+        request: Request,
+        spec: _ItemComparison,
+        *,
+        multiple: bool,
+        grant: OverlayGrant | None,
+    ) -> JSONResponse:
+        actor: str | None
+        if grant:
+            sid = grant.selected_session_id
+            actor = grant.device.user.user_id
+        else:
+            sid = request.path_params["sid"]
+            actor = _requester_user_id(request) or _hash_owner_token(
+                _request_owner_token(request)
+            )
+        with comparisons.admit(sid, limits.peer(request), actor) as admitted:
+            if not admitted:
+                return JSONResponse(
+                    {
+                        "code": "compare_busy",
+                        "error": "잠시 후 다시 비교해 주세요",
+                        "retryAfter": 1,
+                    },
+                    status_code=429,
+                    headers={"Retry-After": "1"},
+                )
+            session = sessions.get(sid)
+            if grant:
+                overlay.revalidate(grant)
+            normalization = clipboard.normalize(session.game, spec.raw)
+            if blocked := _normalization_error(normalization):
+                return blocked
+            normalized = normalization["normalizedRaw"]
+            if multiple:
+                result = sessions.compare_item_slots(
+                    session,
+                    normalized,
+                    expected_revision=spec.expected_revision,
+                    slots=spec.slots,
+                    max_slots=spec.max_slots,
+                    no_input_cache=spec.no_input_cache,
+                    revalidate=partial(overlay.revalidate, grant) if grant else None,
+                )
+                if grant:
+                    overlay.revalidate(grant)
+                _mark_unsupported_lines(
+                    normalization, result.pop("unsupportedLines", [])
+                )
+                result["normalization"] = normalization
+            else:
+                result = sessions.compare_item(
+                    session,
+                    normalized,
+                    spec.slots[0] if spec.slots else None,
+                    no_input_cache=True,
+                )
+                _mark_unsupported_lines(
+                    normalization, result["item"]["unsupportedLines"]
+                )
+                if normalization["status"] == "partial":
+                    result["normalization"] = normalization
+            return JSONResponse(result)
+
+    async def _compare_request(
+        request: Request, *, multiple: bool, delegated: bool = False
+    ) -> JSONResponse:
+        if limited := limits.check(request, "compare"):
+            return limited
         try:
-            body = await _edit_body(request)
-            raw = body.get("itemText")
-            slot = body.get("slot")
-            if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
-                raise WebInputError("게임에서 복사한 아이템 텍스트가 필요합니다")
-            if "slot" in body and (not isinstance(slot, str) or not slot.strip()):
-                raise WebInputError("비교할 슬롯의 이름이 필요합니다")
-            session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
-            result = await asyncio.to_thread(sessions.compare_item, session, raw, slot)
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+            grant = (
+                await asyncio.to_thread(overlay.authorize, request)
+                if delegated
+                else None
+            )
+            body = await read_json_body(request, limit=_MAX_COMPARE_BODY_BYTES)
+            spec = _comparison_request(body, multiple=multiple)
+            if delegated and (spec.slots is not None or not spec.no_input_cache):
+                raise WebInputError(
+                    "오버레이는 자동 슬롯 선택과 비저장 비교만 지원합니다"
+                )
+            response = await asyncio.to_thread(
+                _run_comparison, request, spec, multiple=multiple, grant=grant
+            )
         except KeyError as exc:
-            return _error_response(str(exc), 404)
+            if delegated:
+                raise OverlayError(
+                    "build_unavailable", "빌드를 사용할 수 없습니다", 403
+                ) from None
+            response = _error_response(str(exc), 404)
         except EngineCommandError as exc:
-            return _engine_error_response(exc)
+            response = (
+                _error_response("아이템을 비교할 수 없습니다", code=exc.code)
+                if delegated
+                else _engine_error_response(exc)
+            )
+        except (I18nBundleError, DbUnavailableError) as exc:
+            response = _error_response(
+                "아이템 사전을 불러올 수 없습니다" if delegated else str(exc), 503
+            )
+        except HistoryConflict as exc:
+            response = _error_response(str(exc), 409, code=exc.code)
         except (EngineError, ValueError) as exc:
-            return _exception_error_response(exc)
+            if (
+                delegated
+                and not isinstance(exc, WebInputError)
+                and not _is_worker_capacity_error(exc)
+            ):
+                raise OverlayError(
+                    "comparison_failed", "빌드를 비교할 수 없습니다", 400
+                ) from None
+            response = _exception_error_response(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def compare_item_ep(request: Request) -> JSONResponse:
+        return await _compare_request(request, multiple=False)
+
+    async def compare_slots_ep(request: Request) -> JSONResponse:
+        return await _compare_request(request, multiple=True)
+
+    async def overlay_compare_ep(request: Request) -> JSONResponse:
+        return await _compare_request(request, multiple=True, delegated=True)
 
     async def equip_item_ep(request: Request) -> JSONResponse:
         try:
@@ -2189,9 +2535,18 @@ def create_app(
                 type(rune_sockets) is not int or rune_sockets < 0
             ):
                 raise WebInputError("runeSockets는 0 이상의 정수여야 합니다")
+            submitted_raw = body.get("raw")
+            if isinstance(submitted_raw, str):
+                _validate_item_text(submitted_raw)
+                normalization = await asyncio.to_thread(
+                    clipboard.normalize, session.game, submitted_raw
+                )
+                if blocked := _normalization_error(normalization):
+                    return blocked
+                submitted_raw = normalization["normalizedRaw"]
 
             def apply(engine: Engine) -> dict[str, Any]:
-                raw = body.get("raw")
+                raw = submitted_raw
                 anoint = body.get("anoint")
                 if anoint is not None and all(
                     body.get(key) is None for key in ("raw", "unique", "craft")
@@ -2236,6 +2591,8 @@ def create_app(
             return _error_response(str(exc), 404)
         except EngineCommandError as exc:
             return _engine_error_response(exc)
+        except (I18nBundleError, DbUnavailableError) as exc:
+            return _error_response(str(exc), 503)
         except (EngineError, ValueError) as exc:
             return _exception_error_response(exc, 400)
 
@@ -2456,7 +2813,9 @@ def create_app(
         game = request.query_params.get("game", "poe1")
         lang = request.query_params.get("lang", "ko")
         if game not in ("poe1", "poe2") or lang not in ("ko", "en"):
-            return _error_response("game은 poe1 또는 poe2, lang은 ko 또는 en이어야 합니다")
+            return _error_response(
+                "game은 poe1 또는 poe2, lang은 ko 또는 en이어야 합니다"
+            )
         return JSONResponse(
             {"commands": command_catalogue(game, lang)},
             headers={"Cache-Control": "public, max-age=300"},
@@ -2744,6 +3103,8 @@ def create_app(
         *legal_routes(),
         feedback_route(inbox, limits),
         *auth.routes(),
+        *overlay.routes(),
+        Route("/api/overlay/compare-slots", overlay_compare_ep, methods=["POST"]),
         *guides.routes(),
         Route("/api/me/builds", list_my_builds_ep, methods=["GET"]),
         Route("/api/sessions", list_sessions_ep, methods=["GET"]),
@@ -2793,6 +3154,11 @@ def create_app(
             methods=["PATCH"],
         ),
         Route("/api/sessions/{sid}/items/compare", compare_item_ep, methods=["POST"]),
+        Route(
+            "/api/sessions/{sid}/items/compare-slots",
+            compare_slots_ep,
+            methods=["POST"],
+        ),
         Route("/api/sessions/{sid}/items/equip", equip_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/unequip", unequip_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/flask", set_flask_ep, methods=["POST"]),
@@ -2838,6 +3204,8 @@ def create_app(
         Route("/api/sessions/{sid}/sin/ask", sin_ask_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/recommend", start_recommend_ep, methods=["POST"]),
         Route("/api/games/{game}/catalogue", get_catalogue_ep, methods=["GET"]),
+        Route("/api/economy/{game}/leagues", economy_leagues_ep, methods=["GET"]),
+        Route("/api/economy/{game}/lookup", economy_lookup_ep, methods=["GET"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
         Route("/api/db/{game}/affixes", get_db_affixes_ep, methods=["GET"]),
         Route("/api/db/{game}/history", get_db_history_ep, methods=["GET"]),
@@ -2854,6 +3222,7 @@ def create_app(
         Route("/api/games/{game}/keywords", keywords_ep, methods=["GET"]),
         Route("/api/i18n/{game}/ko", korean_dictionary_ep, methods=["GET"]),
         Route("/api/i18n/translate", translate_ep, methods=["POST"]),
+        Route("/api/item-assets/{game}/resolve", resolve_item_icon_ep, methods=["GET"]),
         Route(
             "/api/item-assets/{game}/image/{rel_path:path}",
             get_item_image_ep,
@@ -2960,7 +3329,7 @@ def create_app(
             if request.method == "GET" and (not path or share or db_page or guide_page):
                 request.state.pageview = True
             raw_lang = (request.query_params.get("lang") or "").strip().lower()
-            page_lang = "ko" if raw_lang == "ko" else "en"
+            page_lang: Literal["ko", "en"] = "ko" if raw_lang == "ko" else "en"
             if share:
                 page = await asyncio.to_thread(
                     _share_page, dist / "index.html", sessions, path[2:]
@@ -3053,6 +3422,7 @@ def create_app(
         middleware=middleware,
         lifespan=lifespan,
         exception_handlers={
+            OverlayError: overlay_error,
             JsonBodyError: invalid_body,
             HistoryConflict: session_error,
             SessionConflict: session_error,

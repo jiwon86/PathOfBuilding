@@ -220,6 +220,7 @@ class Engine:
         assert self._process.stdout is not None
         for line in self._process.stdout:
             self._messages.put(line)
+            del line  # A preview can echo private item lines. Don't hold them until the next read.
         self._messages.put(None)
 
     def _pump_diagnostics(self) -> None:
@@ -342,6 +343,7 @@ class Engine:
             if (
                 command == "calc.what_if"
                 and self._accelerated
+                and params.get("noInputCache") is not True
                 and isinstance(params.get("cases"), list)
             ):
                 cases = params.pop("cases")
@@ -1239,13 +1241,19 @@ class Engine:
         """
         return self.call("items.get", slot=slot)
 
-    def preview_item(self, raw: str, slot: str | None = None) -> dict[str, Any]:
+    def preview_item(
+        self, raw: str, slot: str | None = None, *, no_input_cache: bool = False
+    ) -> dict[str, Any]:
         """Describe a pasted item and its replacement target without changing the build.
 
         Return the requested or first fitting active slot, all candidate slots, the
         two item summaries and whether other occupied slots depend on this one.
+        Set ``no_input_cache=True`` to keep new modifier lines out of PoB's parser cache.
         """
-        return self.call("items.preview", **_without_none(raw=raw, slot=slot))
+        return self.call(
+            "items.preview",
+            **_without_none(raw=raw, slot=slot, noInputCache=no_input_cache or None),
+        )
 
     def item_modifiers(self, item: Mapping[str, Any]) -> dict[str, Any]:
         """Inspect PoB's parsed modifiers, with one-based indices within each kind of line."""
@@ -1487,6 +1495,7 @@ class Engine:
         full_dps: bool = False,
         *,
         per_case_status: bool = False,
+        no_input_cache: bool = False,
     ) -> dict[str, Any]:
         """Evaluate hypothetical changes without applying them (see ``calc.what_if``).
 
@@ -1509,6 +1518,9 @@ class Engine:
         with the off hands as really making the change leaves them (what ``equip`` and
         ``deallocate`` report under ``displaced``).
 
+        Set ``no_input_cache=True`` for private inputs. This sends one serial batch to
+        the primary worker, bypassing the case, item and modifier-line caches.
+
         By default a rejected case raises ``EngineCommandError``. With ``per_case_status=True``
         each result echoes the case's string ``name`` (or ``None``) in input order. Successful
         cases return ``status="ok"`` and ``stats``. Case validation errors with code
@@ -1526,7 +1538,7 @@ class Engine:
             cases=list(cases),
             fullDps=full_dps,
             perCaseStatus=per_case_status,
-            **_without_none(stats=stats),
+            **_without_none(stats=stats, noInputCache=no_input_cache or None),
         )
 
     def diagnostics(self) -> dict[str, Any]:

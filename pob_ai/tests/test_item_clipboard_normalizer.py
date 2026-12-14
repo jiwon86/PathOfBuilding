@@ -1,0 +1,542 @@
+"""Constructed clipboard samples using the published Korean translations."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from pob_ai.engine import Engine, default_poe2_repo_root
+from pob_ai.games import GameId
+from pob_ai.web.db_store import DbStore
+from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR, BundleKind, I18nBundle
+from pob_ai.web.item_clipboard_normalizer import ItemClipboardNormalizer
+
+_RARE = """아이템 종류: 반지
+희귀도: 희귀
+죽음의 매듭
+루비 반지
+--------
+아이템 레벨: 83
+--------
+화염 저항 +29% (implicit)
+--------
+생명력 최대치 +37
+냉기 저항 +23%"""
+_ADVANCED = _RARE.replace(
+    "화염 저항 +29% (implicit)", "{ 고정 속성 }\n화염 저항 +29(20-30)%"
+).replace(
+    "생명력 최대치 +37\n냉기 저항 +23%",
+    '{ 접두어 속성 "혈액 과다의" (등급: 6) — 생명력 }\n생명력 최대치 +37(30-39)\n'
+    '{ 접미어 속성 "가마" (등급: 5) — 화염, 저항 }\n화염 저항 +23(21-25)%',
+)
+_NEEDS_INDEX = pytest.mark.skipif(
+    not DbStore().has_game("poe2"), reason="requires the published PoE2 DB bundle"
+)
+
+
+@pytest.fixture(scope="module")
+def normalizer() -> ItemClipboardNormalizer:
+    return ItemClipboardNormalizer(I18nBundle(DEFAULT_BUNDLE_DIR))
+
+
+def test_english_is_unchanged(normalizer: ItemClipboardNormalizer) -> None:
+    raw = "Rarity: RARE\r\nOld Band\r\nIron Ring\r\n+10 to maximum Life\r\n"
+    result = normalizer.normalize("poe2", raw)
+    assert result["detectedLang"] == "en"
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"] == raw
+    assert [line["original"] for line in result["lines"]] == raw.splitlines()
+    assert not result["unresolvedLines"]
+
+
+@pytest.mark.parametrize("game", ["poe1", "poe2"])
+def test_normal_copy(normalizer: ItemClipboardNormalizer, game: GameId) -> None:
+    raw = (
+        _RARE.replace(
+            "아이템 레벨:", "요구 사항:\n레벨: 48\n민첩: 23\n--------\n아이템 레벨:"
+        )
+        + "\n--------\n타락"
+    )
+    result = normalizer.normalize(game, raw)
+    assert result["detectedLang"] == "ko"
+    assert result["status"] == "ok"
+    requires = (
+        "Requires: Level 48, 23 Dex"
+        if game == "poe2"
+        else "Requirements:\nLevel: 48\nDex: 23"
+    )
+    assert result["normalizedRaw"] == (
+        "Item Class: Rings\nRarity: Rare\nRare Item\nRuby Ring\n--------\n"
+        f"{requires}\n--------\nItem Level: 83\n--------\n"
+        "+29% to Fire Resistance (implicit)\n--------\n+37 to maximum Life\n"
+        "+23% to Cold Resistance\n--------\nCorrupted"
+    )
+    assert [row["original"] for row in result["lines"]] == raw.splitlines()
+    assert all(row["statId"] is None for row in result["lines"])
+    assert not result["unresolvedLines"]
+
+
+@_NEEDS_INDEX
+def test_advanced_copy(normalizer: ItemClipboardNormalizer) -> None:
+    result = normalizer.normalize("poe2", _ADVANCED)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith(
+        "{ Implicit Modifier }\n+29(20-30)% to Fire Resistance\n--------\n"
+        '{ Prefix Modifier "Sanguine" (Tier: 6) }\n+37(30-39) to maximum Life\n'
+        '{ Suffix Modifier "of the Kiln" (Tier: 5) }\n+23(21-25)% to Fire Resistance'
+    )
+    mismatch = _ADVANCED.replace("생명력 최대치 +37(30-39)", "마나 최대치 +37(30-39)")
+    assert normalizer.normalize("poe2", mismatch)["status"] == "blocked"
+
+
+def test_partial_only_for_unnecessary_metadata(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    label = '{ 접두어 속성 "사전에 없는 접사" (등급: 4) }'
+    raw = _RARE.replace("생명력 최대치", label + "\n생명력 최대치")
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "partial"
+    assert result["unresolvedLines"] == [label]
+    assert "{ Prefix Modifier }\n+37 to maximum Life" in result["normalizedRaw"]
+    assert (
+        normalizer.normalize("poe2", raw + "\n알 수 없는 효과")["status"] == "blocked"
+    )
+    assert normalizer.normalize("poe2", _RARE + "\n" + label)["status"] == "blocked"
+
+
+@_NEEDS_INDEX
+def test_implicit_context_identifies_base_and_effect(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = _RARE.replace("루비 반지", "쌍보석 반지")
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "blocked"
+    assert result["lines"][3]["status"] == "ambiguous"
+    both = raw.replace("화염 저항 +29%", "화염 및 냉기 저항 +14%")
+    assert "Two-Stone Ring" in normalizer.normalize("poe2", both)["normalizedRaw"]
+    conflicting = both + "\n냉기 및 번개 저항 +16% (implicit)"
+    assert normalizer.normalize("poe2", conflicting)["status"] == "blocked"
+    iron = _RARE.replace("루비 반지", "철제 반지").replace(
+        "화염 저항 +29%", "공격 시 물리 피해 1~4 추가"
+    )
+    assert (
+        "Adds 1 to 4 Physical Damage to Attacks (implicit)"
+        in normalizer.normalize("poe2", iron)["normalizedRaw"]
+    )
+    explicit = normalizer.normalize("poe2", iron.replace(" (implicit)", ""))
+    assert (
+        explicit["lines"][7]["normalized"] == "Adds 1 to 4 Physical Damage to Attacks"
+    )
+
+
+@_NEEDS_INDEX
+def test_ordinary_copy_requires_one_matching_affix(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    cast = "시전 속도 14% 증가"
+    result = normalizer.normalize("poe2", _RARE + "\n" + cast)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith("\n14% increased Cast Speed")
+    for raw in (
+        _RARE + "\n" + cast + " (implicit)",
+        "희귀도: 희귀\n희귀 허리띠\n이중 허리띠\n--------\n" + cast,
+        "희귀도: 희귀\n희귀 석궁\n합금 석궁\n--------\n유탄 스킬의 재사용 횟수 +1회",
+        "희귀도: 고유\n죽음의 재촉\n에메랄드 반지\n--------\n화염 저항 25%",
+    ):
+        blocked = normalizer.normalize("poe2", raw)
+        assert blocked["normalizedRaw"] is None
+        assert blocked["lines"][-1]["status"] == "ambiguous"
+        assert blocked["unresolvedLines"] == [raw.splitlines()[-1]]
+
+
+@_NEEDS_INDEX
+def test_ordinary_unique_uses_its_own_explicit_effects(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    effect = "\n--------\n물리 공격 피해의 5%를 생명력으로 흡수"
+    ring = normalizer.normalize(
+        "poe2", "희귀도: 고유\n죽음의 재촉\n에메랄드 반지" + effect
+    )
+    bow = normalizer.normalize("poe2", "희귀도: 고유\n슬리버텅\n맹신자 활" + effect)
+    assert ring["normalizedRaw"].endswith(
+        "\nLeech 5% of Physical Attack Damage as Life"
+    )
+    assert bow["normalizedRaw"].endswith("\nLeeches 5% of Physical Damage as Life")
+    new_roll = "희귀도: 고유\n죽음의 재촉\n에메랄드 반지\n--------\n{ Unique Modifier }\n시전 속도 14% 증가"
+    assert normalizer.normalize("poe2", new_roll)["normalizedRaw"].endswith(
+        "\n14% increased Cast Speed"
+    )
+
+
+@_NEEDS_INDEX
+def test_new_unique_needs_a_verified_base_and_complete_effects(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = "아이템 종류: 갑옷\n희귀도: 고유\n사전에 없는 이름\n검투사 방어구\n--------\n{ 고유 속성 부여 }\n방어도 및 회피 143(120-160)% 증가"
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "partial"
+    assert result["unresolvedLines"] == ["사전에 없는 이름"]
+    assert "\nUnique Item\nGladiator Armour\n" in result["normalizedRaw"]
+    assert result["normalizedRaw"].endswith(
+        "\n143(120-160)% increased Armour and Evasion"
+    )
+    for invalid in (
+        raw.replace("검투사 방어구", "미지의 갑옷"),
+        raw.replace("검투사 방어구", "루비 반지"),
+        raw.replace("사전에 없는 이름", "영원한 응시"),
+        raw.replace("사전에 없는 이름", "요구 사항: 레벨 12"),
+        raw.replace("희귀도: 고유", "희귀도: 희귀"),
+        raw + "\n{ 고유 속성 부여 }",
+        raw + "\n{ 고유 속성 부여 }\n미지원 효과",
+        raw + "\n--------\n미지원 효과 42%",
+    ):
+        assert normalizer.normalize("poe2", invalid)["status"] == "blocked"
+    story = "검투사가 마지막으로 걸었던 길에는 아무도 없었다."
+    unknown = normalizer.normalize("poe2", raw + "\n--------\n" + story)
+    assert unknown["status"] == "partial"
+    assert unknown["unresolvedLines"] == ["사전에 없는 이름", story]
+    assert story not in unknown["normalizedRaw"]
+
+
+@_NEEDS_INDEX
+def test_unique_flavour_handling_is_limited_to_separate_trailing_prose(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    item = "희귀도: 고유\n영원한 응시\n담청색 목걸이\n--------\n{ 고유 속성 부여 }\n마나 최대치 +48"
+    flavour = "그들은 자신들이 믿는 것을 보았고,\n그들은 루나리스가 자신들을 버리지 않았다고 믿었다."
+    raw = item + "\n--------\n" + flavour
+    known = normalizer.normalize("poe2", raw)
+    assert known["status"] == "ok"
+    assert known["lines"][-1]["original"] == flavour.splitlines()[-1]
+    assert all(not line["normalized"] for line in known["lines"][-2:])
+    changed = raw.replace(
+        "그들은 자신들이 믿는 것을 보았고,", "새로운 이야기가 시작되었다."
+    )
+    result = normalizer.normalize("poe2", changed)
+    assert result["status"] == "partial"
+    assert "새로운 이야기가 시작되었다." in result["unresolvedLines"]
+    for unsafe in (
+        changed + "\n미확인 효과 4%",
+        item + "\n{ 고유 속성 부여 }\n미확인 효과입니다.",
+    ):
+        assert normalizer.normalize("poe2", unsafe)["status"] == "blocked"
+
+
+@_NEEDS_INDEX
+def test_unique_and_magic_titles(normalizer: ItemClipboardNormalizer) -> None:
+    unique = "아이템 종류: 목걸이\n희귀도: 고유\n영원한 응시\n담청색 목걸이\n--------\n마나 최대치 +48"
+    assert (
+        "The Everlasting Gaze\nAzure Amulet"
+        in normalizer.normalize("poe2", unique)["normalizedRaw"]
+    )
+    assert (
+        normalizer.normalize("poe2", unique.replace("담청색", "별의"))["normalizedRaw"]
+        is None
+    )
+    magic = "아이템 종류: 반지\n희귀도: 마법\n혈액 과다의 루비 반지 - 가마\n--------\n생명력 최대치 +37"
+    assert (
+        "Rarity: Magic\nRuby Ring"
+        in normalizer.normalize("poe2", magic)["normalizedRaw"]
+    )
+    invalid = magic.replace("혈액 과다의 루비 반지 - 가마", "미지의 반지")
+    assert normalizer.normalize("poe2", invalid)["status"] == "blocked"
+
+
+def test_placeholders_and_literal_numbers(normalizer: ItemClipboardNormalizer) -> None:
+    raw = (
+        _RARE + "\n연계 7 소모 후 연계 요구사항 3으로 초기화\n힘 10당 무기 피해 7% 증가"
+    )
+    result = normalizer.normalize("poe2", raw)
+    assert result["normalizedRaw"].endswith(
+        "Combo requirement resets to 3 after expending 7 Combo\n"
+        "7% increased Weapon Damage per 10 Strength"
+    )
+    assert (
+        normalizer.normalize("poe2", raw.replace("힘 10당", "힘 20당"))["status"]
+        == "blocked"
+    )
+
+
+@_NEEDS_INDEX
+def test_negative_unique_rolls(normalizer: ItemClipboardNormalizer) -> None:
+    astramentis = (
+        "아이템 종류: 목걸이\n희귀도: 고유\n별의 보석\n별의 목걸이\n--------\n"
+        "모든 능력치 +6 (implicit)\n--------\n모든 능력치 +95\n공격 명중 시 받는 물리 피해 -4"
+    )
+    result = normalizer.normalize("poe2", astramentis)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith(
+        "\n-4 Physical Damage taken from Attack Hits"
+    )
+    queen = "희귀도: 고유\n숲의 여왕\n밀수범 외투\n--------\n화염 저항 -12(-15--10)%"
+    assert normalizer.normalize("poe2", queen)["normalizedRaw"].endswith(
+        "\n-12(-15--10)% to Fire Resistance"
+    )
+
+
+@pytest.mark.parametrize("game", ["poe1", "poe2"])
+def test_signed_numbers_keep_literal_signs_and_separators(
+    normalizer: ItemClipboardNormalizer, game: GameId
+) -> None:
+    hit = "적중" if game == "poe1" else "명중"
+    signed = _RARE + f"\n공격 {hit} 시 받는 물리 피해 -4"
+    assert normalizer.normalize(game, signed)["normalizedRaw"].endswith(
+        "\n-4 Physical Damage taken from Attack Hits"
+    )
+    raw = (
+        _RARE
+        + "\n토템의 카오스 저항 -12%\n골렘이 주는 공격 물리 피해 2(1-3)-4(4-6) 추가"
+    )
+    assert normalizer.normalize(game, raw)["normalizedRaw"].endswith(
+        "Totems lose -12% to Chaos Resistance\nGolems have 2(1-3) to 4(4-6) Added Attack Physical Damage"
+    )
+    unresolved = normalizer.normalize(game, _RARE + "\n화염 저항 -25%")
+    assert unresolved["status"] == "blocked"
+    assert unresolved["lines"][-1]["status"] == "ambiguous"
+
+
+def test_unmet_markers_are_only_requirement_metadata(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = _RARE.replace(
+        "아이템 레벨:",
+        "요구 사항:\n레벨: 78 (미충족)\n힘: 40 (unmet)\n민첩: 22 (미충족)\n--------\n아이템 레벨:",
+    )
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert "Requires: Level 78, 40 Str, 22 Dex\n--------" in result["normalizedRaw"]
+    assert [r["normalized"] for r in result["lines"][6:9]] == [
+        "Level: 78",
+        "Str: 40",
+        "Dex: 22",
+    ]
+    assert (
+        "Requirements:\nLevel: 78\nStr: 40\nDex: 22\n--------"
+        in normalizer.normalize("poe1", raw)["normalizedRaw"]
+    )
+    assert (
+        normalizer.normalize("poe2", raw.replace("40 (unmet)", "40 (기타)"))["status"]
+        == "blocked"
+    )
+    assert (
+        normalizer.normalize("poe2", _RARE.replace("83", "83 (unmet)"))["status"]
+        == "blocked"
+    )
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [
+        "요구 사항: 레벨 78, 힘 40 (미충족), 지능 151",
+        "요구사항: 40 힘, 레벨 78, 151 (미충족) 지능",
+        "Requires: Level 78, 40 (unmet) Str, 151 Int",
+    ],
+)
+def test_inline_requirements(
+    normalizer: ItemClipboardNormalizer, requirements: str
+) -> None:
+    raw = _RARE.replace("아이템 레벨:", requirements + "\n--------\n아이템 레벨:")
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["lines"][5]["original"] == requirements
+    assert "Requires: Level 78, 40 Str, 151 Int\n--------" in result["normalizedRaw"]
+
+
+@_NEEDS_INDEX
+def test_unrecognized_advanced_metadata_still_requires_unique_evidence(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    header = '{ 접두어 속성 부여 "윤이 나는" (등급: 8) — 피해, 물리, 미등록 }'
+    effect = "공격 시 물리 피해 2(2-3)~4(4-6) 추가"
+    raw = _RARE + "\n" + header + "\n" + effect
+    named = normalizer.normalize("poe2", raw)
+    assert named["status"] == "ok"
+    assert '{ Prefix Modifier "Burnished" (Tier: 8) }' in named["normalizedRaw"]
+    assert (
+        normalizer.normalize("poe2", raw.replace(effect, "시전 속도 14% 증가"))[
+            "status"
+        ]
+        == "blocked"
+    )
+    unknown = raw.replace("윤이 나는", "미등록 접두어")
+    partial = normalizer.normalize("poe2", unknown)
+    assert partial["status"] == "partial"
+    assert partial["unresolvedLines"] == [unknown.splitlines()[-2]]
+    assert partial["normalizedRaw"].endswith(
+        "Adds 2(2-3) to 4(4-6) Physical Damage to Attacks"
+    )
+    ambiguous = normalizer.normalize("poe2", unknown.replace(effect, "화염 저항 25%"))
+    assert (
+        ambiguous["status"] == "blocked"
+        and ambiguous["lines"][-1]["status"] == "ambiguous"
+    )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("모독", "desecrated"),
+        ("모독됨", "desecrated"),
+        ("desecrated", "desecrated"),
+        ("분열됨", "fractured"),
+        ("제작됨", "crafted"),
+        ("고정됨", "implicit"),
+        ("인챈트됨", "enchant"),
+    ],
+)
+def test_poe2_clipboard_markers(
+    normalizer: ItemClipboardNormalizer, suffix: str, expected: str
+) -> None:
+    raw = _RARE.replace("(implicit)", f"({suffix})")
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["lines"][7]["normalized"] == f"+29% to Fire Resistance ({expected})"
+    if expected == "desecrated":
+        assert normalizer.normalize("poe1", raw)["status"] == "blocked"
+
+
+@_NEEDS_INDEX
+def test_quarterstaff_and_staff_use_separate_affixes(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = "아이템 종류: 육척봉\n희귀도: 희귀\n번개\n비호 육척봉\n--------\n공격 속도 27% 증가"
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].startswith("Item Class: Quarterstaves\n")
+    assert result["normalizedRaw"].endswith("\n27% increased Attack Speed")
+    inferred = raw.split("\n", 1)[1].replace("공격 속도 27% 증가", "화염 피해 2~5 추가")
+    assert normalizer.normalize("poe2", inferred)["normalizedRaw"].endswith(
+        "\nAdds 2 to 5 Fire Damage"
+    )
+    staff = raw.replace("육척봉", "지팡이").replace("비호", "잿빛")
+    assert normalizer.normalize("poe2", staff)["unresolvedLines"] == [
+        "공격 속도 27% 증가"
+    ]
+    assert (
+        normalizer.normalize("poe2", staff.replace("공격 속도 27%", "시전 속도 14%"))[
+            "status"
+        ]
+        == "ok"
+    )
+    assert (
+        normalizer.normalize("poe2", raw.replace("비호 육척봉", "잿빛 지팡이"))[
+            "status"
+        ]
+        == "blocked"
+    )
+
+
+@pytest.mark.skipif(
+    not DbStore().has_game("poe1"), reason="requires the published PoE1 DB bundle"
+)
+def test_poe1_quarterstaff_is_a_staff(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    for header in ("지팡이", "육척봉"):
+        raw = f"아이템 종류: {header}\n희귀도: 일반\n육척봉"
+        assert normalizer.normalize("poe1", raw)["normalizedRaw"] == (
+            "Item Class: Staves\nRarity: Normal\nQuarterstaff"
+        )
+
+
+@pytest.mark.parametrize(
+    ("text", "status"),
+    [
+        ("화염 저항 25%", "ambiguous"),
+        ("생명력 최대치 +35", "ambiguous"),
+        ("화염 저항 +20% (룬)", "unknown"),
+        ("화염 저항 +20% (미지정)", "unknown"),
+        ("공격 명중 시 받는 물리 피해 --4", "unknown"),
+        ("공격 명중 시 받는 물리 피해 +-4", "unknown"),
+        ("홈: S S\n홈: S S", "unknown"),
+        ("요구 사항: 레벨 12, 힘 40, 30 힘", "unknown"),
+        ("요구 사항: 레벨 12, 알 수 없음 23", "unknown"),
+        ("요구 사항: 레벨 12, 힘 -4", "unknown"),
+        ("요구 사항: 레벨 12, 힘 4 (기타)", "unknown"),
+        ("홈: R-G가", "unknown"),
+        ("미확인 속성 +23", "unknown"),
+        ("생명력 최대치 +#", "unknown"),
+        ("{ 접두어 속성 }", "unknown"),
+    ],
+)
+def test_untrusted_effects_block_comparison(
+    normalizer: ItemClipboardNormalizer, text: str, status: str
+) -> None:
+    result = normalizer.normalize("poe2", _RARE + "\n" + text)
+    assert result["status"] == "blocked"
+    assert result["normalizedRaw"] is None
+    assert result["lines"][-1]["status"] == status
+    assert result["lines"][-1]["reason"]
+    assert result["unresolvedLines"] == [text.splitlines()[-1]]
+
+
+def test_invalid_class_or_base(normalizer: ItemClipboardNormalizer) -> None:
+    for raw in (
+        _RARE.replace("종류: 반지", "종류: 목걸이"),
+        _RARE.replace("루비 반지", "미지의 반지"),
+        "희귀도: 희귀\n죽음의 매듭",
+        " ",
+    ):
+        assert normalizer.normalize("poe2", raw)["status"] == "blocked"
+
+
+def test_official_stat_id_slot_without_index(tmp_path: Path) -> None:
+    class BundleWithIds(I18nBundle):
+        def body(self, game: GameId, kind: BundleKind) -> bytes:
+            payload = json.loads(super().body(game, kind))
+            for row in payload["statTemplates"]:
+                if row["en"] == "+# to maximum Life":
+                    row["stat_id"] = "explicit.test_life"
+            return json.dumps(payload).encode()
+
+    normalizer = ItemClipboardNormalizer(
+        BundleWithIds(DEFAULT_BUNDLE_DIR), DbStore(tmp_path)
+    )
+    result = normalizer.normalize("poe2", _RARE)
+    assert result["status"] == "ok"
+    assert result["lines"][-2]["statId"] == "explicit.test_life"
+    assert (
+        normalizer.normalize("poe2", _RARE + "\n시전 속도 14% 증가")["status"]
+        == "blocked"
+    )
+    assert (
+        normalizer.normalize("poe2", _RARE.replace("루비 반지", "쌍보석 반지"))[
+            "status"
+        ]
+        == "blocked"
+    )
+
+
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="requires the native PoE2 checkout",
+)
+def test_real_engine_applies_ordinary_and_advanced_rolls(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        unmet = _RARE.replace(
+            "아이템 레벨:",
+            "요구 사항:\n레벨: 78 (미충족)\n힘: 40 (unmet)\n--------\n아이템 레벨:",
+        ).replace("+37", "+37 (모독됨)")
+        for raw, expected_fire, expected_cold in [
+            (_RARE, 29, 23),
+            (_ADVANCED, 52, 0),
+            (unmet, 29, 23),
+        ]:
+            normalized = normalizer.normalize("poe2", raw)["normalizedRaw"]
+            preview = engine.preview_item(normalized, "Ring 1")["item"]
+            assert preview["baseName"] == "Ruby Ring"
+            assert not preview["unsupportedLines"]
+            report = engine.what_if(
+                [{"item": {"slot": "Ring 1", "raw": normalized}}],
+                stats=("Life", "FireResist", "ColdResist"),
+            )
+            before = report["base"]["stats"]
+            after = report["results"][0]["stats"]
+            assert after["Life"] > before["Life"]
+            assert after["FireResist"] - before["FireResist"] == expected_fire
+            assert after["ColdResist"] - before["ColdResist"] == expected_cold

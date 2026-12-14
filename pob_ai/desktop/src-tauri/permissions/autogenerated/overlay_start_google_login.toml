@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-start-google-login"
+description = "Enables the overlay_start_google_login command without any pre-configured scope."
+commands.allow = ["overlay_start_google_login"]
+
+[[permission]]
+identifier = "deny-overlay-start-google-login"
+description = "Denies the overlay_start_google_login command without any pre-configured scope."
+commands.deny = ["overlay_start_google_login"]

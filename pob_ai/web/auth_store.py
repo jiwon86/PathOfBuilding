@@ -13,6 +13,7 @@ from threading import RLock
 import time
 from typing import Any
 
+from .overlay_store import OverlayLogin, OverlayStore
 from .sqlite_wal import enable_wal
 
 _BUSY_SECONDS = 30
@@ -135,6 +136,7 @@ class OAuthStateRecord:
     code_verifier: str
     nonce: str
     next_path: str
+    overlay: OverlayLogin | None = None
 
 
 class AuthStore:
@@ -143,6 +145,9 @@ class AuthStore:
     def __init__(self, directory: Path) -> None:
         self._path = directory / "users.sqlite3"
         self._writer_lock = RLock()
+        self.overlay = OverlayStore(
+            self._read, self._write, hash_secret, _user_record_from_row
+        )
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             self._path.touch(mode=0o600, exist_ok=False)
@@ -214,6 +219,21 @@ class AuthStore:
                 )
                 """
             )
+            state_cols = {
+                row["name"] for row in db.execute("PRAGMA table_info(oauth_states)")
+            }
+            for col_name, col_def in (
+                ("overlay_port", "INTEGER"),
+                ("overlay_client_state", "TEXT"),
+                ("overlay_code_challenge", "TEXT"),
+                ("overlay_device_name", "TEXT"),
+                ("overlay_app_version", "TEXT"),
+            ):
+                if col_name not in state_cols:
+                    db.execute(
+                        f"ALTER TABLE oauth_states ADD COLUMN {col_name} {col_def}"
+                    )
+            self.overlay.initialize(db)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -244,6 +264,7 @@ class AuthStore:
         code_verifier: str,
         nonce: str,
         next_path: str,
+        overlay: OverlayLogin | None = None,
         now: float | None = None,
     ) -> tuple[str, str]:
         """1회용 OAuth state와 브라우저 바인딩 쿠키 토큰을 생성해 저장한다."""
@@ -255,8 +276,10 @@ class AuthStore:
             db.execute(
                 """
                 INSERT INTO oauth_states
-                    (state_hash, cookie_hash, code_verifier, nonce, next_path, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (state_hash, cookie_hash, code_verifier, nonce, next_path, expires_at,
+                     overlay_port, overlay_client_state, overlay_code_challenge,
+                     overlay_device_name, overlay_app_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     hash_secret(state),
@@ -265,6 +288,11 @@ class AuthStore:
                     nonce,
                     next_path,
                     ts + OAUTH_STATE_LIFETIME_SECONDS,
+                    overlay.port if overlay else None,
+                    overlay.client_state if overlay else None,
+                    overlay.code_challenge if overlay else None,
+                    overlay.device_name if overlay else None,
+                    overlay.app_version if overlay else None,
                 ),
             )
         return state, cookie_token
@@ -273,7 +301,12 @@ class AuthStore:
         self, state: str, cookie_token: str, *, now: float | None = None
     ) -> OAuthStateRecord | None:
         """state와 바인딩 쿠키가 모두 일치하고 유효하면 1회성으로 소비해 반환한다."""
-        if not state or not cookie_token:
+        if (
+            not state
+            or not cookie_token
+            or not state.isascii()
+            or not cookie_token.isascii()
+        ):
             return None
         ts = time.time() if now is None else now
         state_hash = hash_secret(state)
@@ -283,17 +316,28 @@ class AuthStore:
                 """
                 DELETE FROM oauth_states
                 WHERE state_hash = ? AND cookie_hash = ? AND expires_at > ?
-                RETURNING code_verifier, nonce, next_path
+                RETURNING code_verifier, nonce, next_path, overlay_port, overlay_client_state,
+                          overlay_code_challenge, overlay_device_name, overlay_app_version
                 """,
                 (state_hash, cookie_hash, ts),
             ).fetchone()
             db.execute("DELETE FROM oauth_states WHERE expires_at <= ?", (ts,))
         if row is None:
             return None
+        overlay = None
+        if row["overlay_port"] is not None:
+            overlay = OverlayLogin(
+                port=row["overlay_port"],
+                client_state=row["overlay_client_state"],
+                code_challenge=row["overlay_code_challenge"],
+                device_name=row["overlay_device_name"],
+                app_version=row["overlay_app_version"],
+            )
         return OAuthStateRecord(
             code_verifier=row["code_verifier"],
             nonce=row["nonce"],
             next_path=row["next_path"],
+            overlay=overlay,
         )
 
     def upsert_google_user(
@@ -730,6 +774,7 @@ class AuthStore:
             if new_status == "suspended":
                 # 정지된 계정은 기존 모든 기기의 로그인 쿠키를 즉시 무효화한다.
                 db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+                self.overlay.revoke_all(db, user_id)
 
         return self.get_user(user_id, now=ts)
 

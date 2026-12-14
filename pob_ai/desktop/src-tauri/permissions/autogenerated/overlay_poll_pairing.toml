@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-poll-pairing"
+description = "Enables the overlay_poll_pairing command without any pre-configured scope."
+commands.allow = ["overlay_poll_pairing"]
+
+[[permission]]
+identifier = "deny-overlay-poll-pairing"
+description = "Denies the overlay_poll_pairing command without any pre-configured scope."
+commands.deny = ["overlay_poll_pairing"]

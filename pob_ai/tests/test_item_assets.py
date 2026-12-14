@@ -6,11 +6,15 @@ import json
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NoReturn
 from zipfile import ZIP_STORED, ZipFile
 
 import pytest
+from starlette.testclient import TestClient
 
 from pob_ai.games import GameId
+from pob_ai.web import create_app
+from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR
 from pob_ai.web.item_assets import (
     InvalidItemAssetPath,
     ItemAssetNotFound,
@@ -78,6 +82,104 @@ class _Source:
         )
         assert len(data) <= limit
         return data
+
+
+def test_public_icon_lookup_resolves_localized_items_without_a_build(
+    tmp_path: Path,
+) -> None:
+    def no_worker(game: str) -> NoReturn:
+        raise AssertionError(f"unexpected engine for {game}")
+
+    source = _Source()
+    source.uniques["daresso"] = _row(
+        "Daresso's Defiance", "Art/2DItems/Armours/DaressosDefiance.dds"
+    )
+    for name, path in (
+        ("Gladiator Armour", "Armours/GladiatorArmour"),
+        ("Iron Ring", "Rings/IronRing"),
+        ("Chaos Orb", "Currency/CurrencyRerollRare"),
+        ("Iron Rune", "Currency/Runes/EnhanceRune"),
+        ("Soul Core of Azcapa", "Currency/SoulCores/GreaterSoulCoreWealthRarity"),
+        ("Fireball", "Gems/Fireball"),
+        ("Barricade Tower Shield", "Shields/Tower04"),
+        ("Bulwark Tower Shield", "Shields/Tower06"),
+    ):
+        source.bases[name] = _row(name, f"Art/2DItems/{path}.dds")
+    app = create_app(
+        public_mode=True,
+        engine_factory=no_worker,
+        session_store_dir=tmp_path / "sessions",
+        item_assets=ItemAssets(tmp_path / "artwork", fetch_bytes=source.fetch),
+        i18n_bundle_dir=DEFAULT_BUNDLE_DIR,
+    )
+    with TestClient(app) as client:
+
+        def resolve(game: str = "poe2", **params: str) -> str | None:
+            response = client.get(f"/api/item-assets/{game}/resolve", params=params)
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "public, max-age=3600"
+            assert set(response.json()) == {"iconUrl"}
+            return response.json()["iconUrl"]
+
+        assert resolve() is None
+        assert not source.calls
+        prefix = "/api/item-assets/poe2/image/Art/2DItems/"
+        unique = resolve(name="다레소의 저항", base="검투사 방어구", rarity="unique")
+        assert unique == prefix + "Armours/DaressosDefiance.webp"
+        assert resolve(name="Daresso's Defiance", kind="unique") == unique
+        assert resolve(name="다레소의 저항") == unique
+        ring = resolve(
+            name="룬 문자 손아귀", base="철제 반지", rarity="rare", kind="equipment"
+        )
+        assert ring == prefix + "Rings/IronRing.webp"
+        assert resolve(name="방벽 거대 방패", base="철제 반지", rarity="unique") == ring
+        assert resolve(base="방벽 거대 방패") is None
+        assert resolve(name="알 수 없는 아이템") is None
+        assert resolve(name="Not in catalogue") is None
+        assert resolve(name="철제 반지", rarity="unknown") is None
+        assert resolve(name="철제 반지", kind="other") is None
+        assert (
+            resolve(name="카오스 오브", rarity="currency")
+            == prefix + "Currency/CurrencyRerollRare.webp"
+        )
+        assert (
+            resolve(name="철 룬", kind="rune")
+            == prefix + "Currency/Runes/EnhanceRune.webp"
+        )
+        assert (
+            resolve(name="아즈카파의 영혼 핵", kind="soul_core")
+            == prefix + "Currency/SoulCores/GreaterSoulCoreWealthRarity.webp"
+        )
+        assert resolve(name="화염구", kind="gem") == prefix + "Gems/Fireball.webp"
+        assert resolve("poe1", name="카오스 오브", kind="currency") == (
+            "/api/item-assets/poe1/image/Art/2DItems/Currency/CurrencyRerollRare.webp"
+        )
+        assert all(path.endswith(".json") for path in source.calls)
+        image = client.get(unique)
+        assert image.content == _WEBP
+        assert image.headers["cache-control"] == "public, max-age=604800"
+
+
+def test_icon_lookup_validates_query_before_catalogue_access(tmp_path: Path) -> None:
+    source = _Source()
+    app = create_app(
+        public_mode=True,
+        session_store_dir=tmp_path,
+        item_assets=ItemAssets(tmp_path, fetch_bytes=source.fetch),
+    )
+    with TestClient(app) as client:
+        for path in (
+            "poe3/resolve?name=Ring",
+            "poe2/resolve?name=Ring&name=Belt",
+            "poe2/resolve?name=Ring%0D%0A",
+            "poe2/resolve?base=%00Ring",
+            "poe2/resolve?base=" + "x" * 129,
+            "poe2/resolve?raw=clipboard",
+        ):
+            response = client.get("/api/item-assets/" + path)
+            assert response.status_code == 400, path
+            assert response.headers["cache-control"] == "no-store"
+        assert not source.calls
 
 
 def test_resolves_game_base_and_unique_art_without_guessing_ambiguous_names(

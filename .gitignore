@@ -63,5 +63,9 @@ pob_ai/corpus/
 pob_ai/web/ui/node_modules/
 pob_ai/web/ui/dist/
 pob_ai/web/ui/tsconfig.tsbuildinfo
+pob_ai/desktop/node_modules/
+pob_ai/desktop/dist/
+pob_ai/desktop/src-tauri/target/
+pob_ai/desktop/src-tauri/gen/
 *.ggpk
 *.ggpk.*

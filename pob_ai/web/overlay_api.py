@@ -1,0 +1,451 @@
+"""System-browser approval and narrowly scoped desktop access to account builds."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import hmac
+import re
+from typing import Any
+from urllib.parse import urlsplit
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from .auth_api import GoogleAuthController, pkce_challenge
+from .auth_store import UserRecord
+from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
+from .overlay_store import OverlayDevice, OverlayError, OverlayLogin
+from .sessions import WebSessionManager
+
+_SCOPE = "overlay:compare"
+_NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+_BEARER = re.compile(r"Bearer +([A-Za-z0-9_-]{43})", re.IGNORECASE | re.ASCII)
+_LOGIN_FIELDS = {
+    "port",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "device_name",
+    "app_version",
+}
+
+
+def _response(result: dict[str, Any], status: int = 200) -> JSONResponse:
+    return JSONResponse(result, status_code=status, headers=_NO_STORE)
+
+
+async def overlay_error(_request: Request, error: Exception) -> JSONResponse:
+    assert isinstance(error, OverlayError)
+    body: dict[str, Any] = {"code": error.code, "error": error.message}
+    headers = _NO_STORE.copy()
+    if error.retry_after is not None:
+        body["interval"] = error.retry_after
+        headers["Retry-After"] = str(error.retry_after)
+    if error.code == "invalid_token":
+        headers["WWW-Authenticate"] = 'Bearer error="invalid_token"'
+    return JSONResponse(body, status_code=error.status_code, headers=headers)
+
+
+def _invalid() -> OverlayError:
+    return OverlayError("invalid_request", "기기 연결 요청 형식이 잘못되었습니다", 400)
+
+
+def _unavailable_build() -> OverlayError:
+    return OverlayError("build_unavailable", "이 계정이 소유한 빌드가 필요합니다", 403)
+
+
+def _text(value: Any, limit: int = 128) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > limit
+        or not value.isprintable()
+    ):
+        raise _invalid()
+    return value.strip()
+
+
+async def _body(request: Request, allowed: set[str]) -> dict[str, Any]:
+    if (
+        request.headers.get("content-type", "").split(";")[0].strip().lower()
+        != "application/json"
+    ):
+        raise _invalid()
+    try:
+        body = await read_json_body(request, limit=2048)
+    except JsonBodyError as exc:
+        raise OverlayError(
+            "invalid_request", str(exc.detail), exc.status_code
+        ) from None
+    if not isinstance(body, dict) or body.keys() - allowed:
+        raise _invalid()
+    return body
+
+
+def _native(request: Request) -> None:
+    # These routes are called directly by the desktop HTTP client, never by a WebView.
+    if "origin" in request.headers or any(
+        k.startswith("sec-fetch-") for k in request.headers
+    ):
+        raise OverlayError(
+            "native_client_required", "데스크톱 앱에서 요청해 주세요", 403
+        )
+
+
+def _bearer(request: Request) -> str:
+    _native(request)
+    values = request.headers.getlist("authorization")
+    match = _BEARER.fullmatch(values[0]) if len(values) == 1 else None
+    if not match:
+        raise OverlayError("invalid_token", "기기 연결이 필요합니다", 401)
+    return match[1]
+
+
+def _build_handle(token: str, session_id: str) -> str:
+    # A web session ID would itself grant access to the full shared build and XML.
+    return hmac.digest(
+        token.encode("ascii"), session_id.encode("utf-8"), "sha256"
+    ).hex()
+
+
+@dataclass(frozen=True)
+class OverlayGrant:
+    device: OverlayDevice
+    token: str = field(repr=False)
+
+    @property
+    def selected_session_id(self) -> str:
+        if self.device.session_id is None:
+            raise _unavailable_build()
+        return self.device.session_id
+
+
+class OverlayApi:
+    def __init__(
+        self,
+        auth: GoogleAuthController,
+        sessions: WebSessionManager,
+        limits: ClientLimits,
+    ) -> None:
+        self.auth = auth
+        self.store = auth.store.overlay
+        self.sessions = sessions
+        self.limits = limits
+
+    def _origin(self, request: Request) -> str:
+        configured = self.auth.config.public_origin
+        if configured:
+            origin = urlsplit(configured)
+            if (
+                not origin.hostname
+                or origin.username is not None
+                or origin.path not in ("", "/")
+                or origin.query
+                or origin.fragment
+                or (
+                    origin.scheme != "https"
+                    and (
+                        self.auth.public_mode
+                        or origin.scheme != "http"
+                        or origin.hostname not in ("127.0.0.1", "localhost", "::1")
+                    )
+                )
+            ):
+                raise OverlayError(
+                    "invalid_origin", "승인 페이지 주소를 확인해 주세요", 503
+                )
+            return configured.rstrip("/")
+        if self.auth.public_mode:
+            return "https://pobagent.com"
+        # A Host header from an unauthenticated client cannot choose an external URL.
+        if request.url.hostname in ("127.0.0.1", "localhost", "::1"):
+            port = request.url.port
+            host = "[::1]" if request.url.hostname == "::1" else request.url.hostname
+            return f"{self.limits.scheme(request)}://{host}" + (
+                f":{port}" if port else ""
+            )
+        return "http://127.0.0.1:8765"
+
+    async def _browser_user(self, request: Request) -> UserRecord:
+        scheme = "https" if self.auth.public_mode else self.limits.scheme(request)
+        origins = request.headers.getlist("origin")
+        if (
+            not same_origin(request, scheme)
+            or len(origins) > 1
+            or (request.method not in ("GET", "HEAD") and not origins)
+        ):
+            raise OverlayError("invalid_origin", "동일한 출처에서 요청해 주세요", 403)
+        user = await self.auth.resolve_user(request)
+        if user is None or user.status != "active":
+            raise OverlayError("login_required", "Google 로그인이 필요합니다", 401)
+        return user
+
+    def _require_build(self, user_id: str, session_id: str) -> None:
+        if not self.sessions.owns_account_build(user_id, session_id):
+            raise _unavailable_build()
+
+    def _authenticate(self, request: Request) -> OverlayGrant:
+        token = _bearer(request)
+        return OverlayGrant(self.store.authenticate(token), token)
+
+    def authorize(self, request: Request) -> OverlayGrant:
+        grant = self._authenticate(request)
+        self._require_build(grant.device.user.user_id, grant.selected_session_id)
+        return grant
+
+    def revalidate(self, grant: OverlayGrant) -> None:
+        current = self.store.authenticate(grant.token, touch=False)
+        if current.session_id != grant.device.session_id:
+            raise OverlayError(
+                "build_changed", "기기에서 비교할 빌드가 변경되었습니다", 409
+            )
+        if current.session_id is not None:
+            self._require_build(current.user.user_id, current.session_id)
+
+    async def auth_start(self, request: Request) -> Response:
+        if limited := self.limits.check(request, "pair_start"):
+            return limited
+        # 시스템 브라우저의 직접 탐색만 허용하고 다른 사이트의 링크/하위 요청은 거부한다.
+        if (
+            request.method != "GET"
+            or request.headers.get("sec-fetch-site", "none") != "none"
+            or request.headers.get("sec-fetch-mode", "navigate") != "navigate"
+            or request.headers.get("sec-fetch-dest", "document") != "document"
+            or "origin" in request.headers
+        ):
+            raise OverlayError(
+                "invalid_origin", "데스크톱 앱에서 로그인을 시작해 주세요", 403
+            )
+        query = request.query_params
+        port = query.get("port", "")
+        state = query.get("state", "")
+        challenge = query.get("code_challenge", "")
+        if (
+            len(query.multi_items()) != len(query)
+            or set(query) - _LOGIN_FIELDS
+            or not re.fullmatch(r"[1-9][0-9]{3,4}", port)
+            or not 1024 <= int(port) <= 65535
+            or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", state)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge)
+            or query.get("code_challenge_method") != "S256"
+        ):
+            raise _invalid()
+        login = OverlayLogin(
+            port=int(port),
+            client_state=state,
+            code_challenge=challenge,
+            device_name=_text(query.get("device_name", "POB AGENT"), 64),
+            app_version=_text(query["app_version"], 32)
+            if "app_version" in query
+            else None,
+        )
+        return await self.auth.begin_google_login(request, overlay=login)
+
+    def _latest_build(self, user_id: str) -> str | None:
+        rows = self.sessions.list_user_builds(user_id)
+        return rows[0]["sessionId"] if rows else None
+
+    async def auth_exchange(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "pair_token"):
+            return limited
+        _native(request)
+        body = await _body(request, {"code", "codeVerifier"})
+        code, verifier = body.get("code"), body.get("codeVerifier")
+        if (
+            not isinstance(code, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{43}", code)
+            or not isinstance(verifier, str)
+            or not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier)
+        ):
+            raise _invalid()
+        token, device = await asyncio.to_thread(
+            self.store.exchange_auth_code,
+            code,
+            pkce_challenge(verifier),
+            self._latest_build,
+        )
+        view = await asyncio.to_thread(
+            self._device_view, OverlayGrant(device, token), include_builds=True
+        )
+        return _response({**view, "status": "approved", "deviceToken": token})
+
+    async def start(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "pair_start"):
+            return limited
+        _native(request)
+        origin = self._origin(request)
+        body = await _body(request, {"deviceName", "appVersion"})
+        name = _text(body.get("deviceName", "POB AGENT"), 64)
+        version = _text(body["appVersion"], 32) if "appVersion" in body else None
+        result = await asyncio.to_thread(self.store.start, name, version)
+        return _response({**result, "verificationUrl": origin + "/overlay/pair"})
+
+    async def info(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "pair_decision"):
+            return limited
+        user = await self._browser_user(request)
+        query = request.query_params
+        if len(query.multi_items()) != 1 or "code" not in query:
+            raise _invalid()
+        data = await asyncio.to_thread(self.store.info, _text(query["code"], 32))
+        builds = await asyncio.to_thread(self.sessions.list_user_builds, user.user_id)
+        return _response(
+            {**data, "scope": _SCOPE, "user": user.public_dict(), "builds": builds}
+        )
+
+    async def approve(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "pair_decision"):
+            return limited
+        user = await self._browser_user(request)
+        body = await _body(request, {"userCode", "sessionId", "decision"})
+        code = _text(body.get("userCode"), 32)
+        if body.get("decision") == "deny" and "sessionId" not in body:
+            sid = None
+        elif "decision" not in body:
+            sid = _text(body.get("sessionId"))
+            await asyncio.to_thread(self._require_build, user.user_id, sid)
+        else:
+            raise _invalid()
+        await asyncio.to_thread(self.store.decide, code, user.user_id, sid)
+        return _response({"status": "approved" if sid else "denied"})
+
+    def _device_view(
+        self, grant: OverlayGrant, *, include_builds: bool
+    ) -> dict[str, Any]:
+        device, token = grant.device, grant.token
+        rows = self.sessions.list_user_builds(device.user.user_id)
+        builds = [
+            {
+                "sessionId": _build_handle(token, row["sessionId"]),
+                "name": row["name"],
+                "game": row["game"],
+                "revision": row["revision"],
+                "treeVersion": row["summary"].get("treeVersion"),
+            }
+            for row in rows
+        ]
+        build = None
+        if device.session_id is not None:
+            selected = _build_handle(token, device.session_id)
+            build = next((b for b in builds if b["sessionId"] == selected), None)
+            if build is None:
+                raise _unavailable_build()
+        self.revalidate(grant)
+        result = {
+            "tokenId": device.token_id,
+            "deviceName": device.device_name,
+            "expiresAt": int(device.expires_at),
+            "scope": _SCOPE,
+            "user": {"name": device.user.display_name},
+            "build": build,
+        }
+        if include_builds:
+            result["builds"] = builds
+        return result
+
+    async def token(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "pair_token"):
+            return limited
+        _native(request)
+        body = await _body(request, {"deviceCode"})
+        code = _text(body.get("deviceCode"))
+        result = await asyncio.to_thread(self.store.exchange, code, self._require_build)
+        if result is None:
+            return _response({"status": "authorization_pending"}, 202)
+        token, device = result
+        view = await asyncio.to_thread(
+            self._device_view, OverlayGrant(device, token), include_builds=False
+        )
+        return _response({**view, "status": "approved", "deviceToken": token})
+
+    def _switch(self, grant: OverlayGrant, handle: str) -> OverlayGrant:
+        uid = grant.device.user.user_id
+        for row in self.sessions.list_user_builds(uid):
+            sid = row["sessionId"]
+            if _build_handle(grant.token, sid) == handle:
+                self._require_build(uid, sid)
+                device = self.store.switch(grant.token, sid)
+                return OverlayGrant(device, grant.token)
+        raise _unavailable_build()
+
+    async def me(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "overlay_device"):
+            return limited
+        grant = await asyncio.to_thread(self._authenticate, request)
+        if request.method == "PATCH":
+            if grant.device.session_id is not None:
+                await asyncio.to_thread(
+                    self._require_build,
+                    grant.device.user.user_id,
+                    grant.device.session_id,
+                )
+            body = await _body(request, {"sessionId"})
+            grant = await asyncio.to_thread(
+                self._switch, grant, _text(body.get("sessionId"))
+            )
+        return _response(
+            await asyncio.to_thread(self._device_view, grant, include_builds=True)
+        )
+
+    async def revoke(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "overlay_device"):
+            return limited
+        # A device can relinquish its own grant even after its target was deleted.
+        device = await asyncio.to_thread(
+            self.store.authenticate, _bearer(request), touch=False
+        )
+        await asyncio.to_thread(self.store.revoke, device.user.user_id, device.token_id)
+        return _response({"revoked": True})
+
+    def _devices(self, user_id: str) -> list[dict[str, Any]]:
+        rows = self.sessions.list_user_builds(user_id)
+        by_id = {row["sessionId"]: row for row in rows}
+        devices = []
+        for device in self.store.list_devices(user_id):
+            row = by_id.get(device.session_id)
+            devices.append(
+                {
+                    "tokenId": device.token_id,
+                    "deviceName": device.device_name,
+                    "sessionId": device.session_id if row else None,
+                    "buildName": row["name"] if row else None,
+                    "game": row["game"] if row else None,
+                    "createdAt": device.created_at,
+                    "lastUsedAt": device.last_used_at,
+                    "expiresAt": device.expires_at,
+                }
+            )
+        return devices
+
+    async def devices(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "overlay_device"):
+            return limited
+        user = await self._browser_user(request)
+        if request.method == "DELETE":
+            token_id = request.path_params.get("token_id")
+            revoked = await asyncio.to_thread(self.store.revoke, user.user_id, token_id)
+            if token_id is not None and not revoked:
+                raise OverlayError("device_not_found", "연결된 기기가 없습니다", 404)
+            return _response({"revoked": True})
+        return _response(
+            {"devices": await asyncio.to_thread(self._devices, user.user_id)}
+        )
+
+    def routes(self) -> list[Route]:
+        return [
+            Route("/api/overlay/auth/start", self.auth_start, methods=["GET"]),
+            Route("/api/overlay/auth/exchange", self.auth_exchange, methods=["POST"]),
+            Route("/api/overlay/pairing/start", self.start, methods=["POST"]),
+            Route("/api/overlay/pairing/info", self.info, methods=["GET"]),
+            Route("/api/overlay/pairing/approve", self.approve, methods=["POST"]),
+            Route("/api/overlay/pairing/token", self.token, methods=["POST"]),
+            Route("/api/overlay/me", self.me, methods=["GET"]),
+            Route("/api/overlay/me/build", self.me, methods=["PATCH"]),
+            Route("/api/overlay/revoke", self.revoke, methods=["POST"]),
+            Route("/api/me/overlay-devices", self.devices, methods=["GET", "DELETE"]),
+            Route(
+                "/api/me/overlay-devices/{token_id}", self.devices, methods=["DELETE"]
+            ),
+        ]

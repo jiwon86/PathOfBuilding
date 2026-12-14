@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 from pathlib import Path
 
@@ -11,6 +12,22 @@ import uvicorn
 from .jobs import DEFAULT_RECOMMEND_MAX_CONCURRENT, DEFAULT_RECOMMEND_MAX_QUEUED
 from .server import create_app
 from .session_store import DEFAULT_SESSION_DIR, DEFAULT_SESSION_STORE_LIMIT
+
+
+def _redact_pairing_query(record: logging.LogRecord) -> bool:
+    """Keep OAuth and pairing parameters out of local HTTP access logs."""
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5:
+        target = args[2]
+        if isinstance(target, str) and target.startswith(
+            (
+                "/api/overlay/pairing/info?",
+                "/api/overlay/auth/start?",
+                "/api/auth/google/callback?",
+            )
+        ):
+            record.args = (*args[:2], target.partition("?")[0], *args[3:])
+    return True
 
 
 def main() -> None:
@@ -87,10 +104,17 @@ def main() -> None:
         )
     except ValueError as exc:
         parser.error(str(exc))
+    if not args.public:
+        logging.getLogger("uvicorn.access").addFilter(_redact_pairing_query)
     # Let ClientLimits see the transport peer before it evaluates forwarding headers.
     uvicorn.run(
-        app, host=args.host, port=args.port, log_level="info", proxy_headers=False,
-        access_log=not args.public, timeout_graceful_shutdown=8,
+        app,
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        proxy_headers=False,
+        access_log=not args.public,
+        timeout_graceful_shutdown=8,
     )
 
 

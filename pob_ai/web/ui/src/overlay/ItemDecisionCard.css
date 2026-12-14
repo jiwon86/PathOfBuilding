@@ -1,0 +1,1863 @@
+/* 웹(pobagent.com) 시세 판단 모달과 Tauri 2 경량 오버레이 공용 스타일
+ * 좌측: 인게임 원본 PoE 아이템 툴팁 (아트워크 + 중앙 대칭 정렬 + 가변 롤 슬라이더/동일 규격 입력 + 서사)
+ * 우측: 중첩 박스·장식 칩 없는 3단 헤어라인 시세·검색 초안 패널 */
+
+.ov-studio {
+  display: grid;
+  grid-template-columns: minmax(340px, 1.06fr) minmax(300px, 0.94fr);
+  gap: 16px;
+  align-items: start;
+  color: var(--text, #e4dfd3);
+}
+
+.ov-studio.has-art {
+  grid-template-columns: minmax(460px, 1.24fr) minmax(320px, 0.84fr);
+}
+
+.ov-studio.is-compact {
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.ov-studio.is-compact .ov-market-panel {
+  order: -1;
+}
+
+@media (max-width: 860px) {
+  .ov-studio,
+  .ov-studio.has-art {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ============================================================
+   1. 인게임 원본 PoE 아이템 툴팁
+   ============================================================ */
+
+.ov-poe-tt {
+  --tt-border: #6b5638;
+  --tt-header-top: #372c1d;
+  --tt-header-bot: #1e1810;
+  --tt-title: #f1dfba;
+  --tt-sub: #b4a282;
+  --tt-divider: #7c643f;
+  width: 100%;
+  background: rgba(5, 5, 7, 0.96);
+  border: 1px solid var(--tt-border);
+  box-shadow:
+    0 12px 28px rgba(0, 0, 0, 0.72),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.9),
+    inset 0 0 0 2px rgba(200, 165, 103, 0.06);
+  color: #c8c8c8;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.42;
+}
+
+.ov-tt-unique {
+  --tt-border: #af6025;
+  --tt-header-top: #58260e;
+  --tt-header-bot: #2a1106;
+  --tt-title: #df823b;
+  --tt-sub: #c9773b;
+  --tt-divider: #964f1d;
+}
+
+.ov-tt-rare {
+  --tt-border: #9c863b;
+  --tt-header-top: #504316;
+  --tt-header-bot: #241e09;
+  --tt-title: #ffff77;
+  --tt-sub: #dede78;
+  --tt-divider: #8c7732;
+}
+
+.ov-tt-magic {
+  --tt-border: #4b6fb8;
+  --tt-header-top: #1c2e56;
+  --tt-header-bot: #0e172c;
+  --tt-title: #8888ff;
+  --tt-sub: #8888e0;
+  --tt-divider: #4665a4;
+}
+
+.ov-tt-currency {
+  --tt-border: #9b8052;
+  --tt-header-top: #463820;
+  --tt-header-bot: #201a0e;
+  --tt-title: #e6cb94;
+  --tt-sub: #b9a47c;
+  --tt-divider: #856d45;
+}
+
+.ov-tt-normal {
+  --tt-border: #66666a;
+  --tt-header-top: #343438;
+  --tt-header-bot: #1a1a1d;
+  --tt-title: #c8c8c8;
+  --tt-sub: #9e9ea3;
+  --tt-divider: #5e5e63;
+}
+
+.ov-tt-split {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+}
+
+.ov-tt-main-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ov-tt-art-pane {
+  position: relative;
+  width: 118px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 9px;
+  border-right: 1px solid rgba(152, 128, 86, 0.34);
+  background:
+    linear-gradient(rgba(195, 165, 108, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(195, 165, 108, 0.04) 1px, transparent 1px),
+    #07060a;
+  background-size: 24px 24px, 24px 24px, auto;
+}
+
+.ov-tt-art-pane.ov-art-unique {
+  border-right-color: rgba(175, 96, 37, 0.46);
+  background:
+    radial-gradient(circle at 50% 48%, rgba(175, 96, 37, 0.26), transparent 72%),
+    linear-gradient(rgba(195, 165, 108, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(195, 165, 108, 0.045) 1px, transparent 1px),
+    #07060a;
+  background-size: auto, 24px 24px, 24px 24px, auto;
+}
+
+.ov-tt-art-pane.ov-art-rare {
+  border-right-color: rgba(204, 182, 82, 0.42);
+  background:
+    radial-gradient(circle at 50% 48%, rgba(212, 188, 76, 0.2), transparent 72%),
+    linear-gradient(rgba(195, 165, 108, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(195, 165, 108, 0.045) 1px, transparent 1px),
+    #07060a;
+  background-size: auto, 24px 24px, 24px 24px, auto;
+}
+
+.ov-tt-art-pane.ov-art-magic {
+  border-right-color: rgba(116, 130, 240, 0.44);
+  background:
+    radial-gradient(circle at 50% 48%, rgba(116, 130, 240, 0.22), transparent 72%),
+    linear-gradient(rgba(130, 148, 220, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(130, 148, 220, 0.045) 1px, transparent 1px),
+    #07060a;
+  background-size: auto, 24px 24px, 24px 24px, auto;
+}
+
+.ov-poe-tt.is-corrupted .ov-tt-art-pane {
+  box-shadow: inset 0 0 22px rgba(205, 20, 20, 0.26);
+}
+
+.ov-tt-art-frame {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 98px;
+  min-height: 84px;
+}
+
+.ov-tt-art-img {
+  max-width: 96px;
+  max-height: 186px;
+  min-width: 52px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.85));
+}
+
+.ov-tt-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 46px;
+  padding: 9px 26px;
+  background: linear-gradient(180deg, var(--tt-header-top) 0%, var(--tt-header-bot) 100%);
+  border-bottom: 1px solid var(--tt-border);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.ov-tt-cap {
+  position: absolute;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  transform: translateY(-50%) rotate(45deg);
+  border: 1px solid var(--tt-border);
+  background: var(--tt-header-bot);
+  pointer-events: none;
+}
+
+.ov-tt-cap-l {
+  left: 10px;
+}
+
+.ov-tt-cap-r {
+  right: 10px;
+}
+
+.ov-tt-title-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.ov-tt-title {
+  font-family: var(--font-display, "Cinzel", Georgia, serif);
+  font-weight: 700;
+  font-size: 14.5px;
+  line-height: 1.25;
+  letter-spacing: 0.3px;
+  color: var(--tt-title);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+  word-break: keep-all;
+}
+
+.ov-tt-subtitle {
+  font-size: 11.5px;
+  line-height: 1.25;
+  color: var(--tt-sub);
+}
+
+.ov-tt-body {
+  padding: 11px 14px 13px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.ov-tt-props {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.ov-tt-meta-block {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.ov-tt-ilvl-row {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 3px 6px;
+}
+
+/* 툴팁 내 모든 숫자 입력(.ov-min-edit)의 좌우 X위치를 완벽히 단일 열로 통일하는 중앙 그리드 */
+.ov-tt-control-grid {
+  width: 100%;
+  max-width: 296px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 84px;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 아이템 레벨 줄: 좌우 대칭 84px 트랙으로 라벨은 툴팁 정중앙, 우측 ≥ 입력은 아래 옵션 입력과 동일 X열 유지 */
+.ov-tt-ilvl-grid {
+  width: 100%;
+  max-width: 296px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) 84px;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-tt-ilvl-spacer {
+  display: block;
+}
+
+.ov-tt-ilvl-label {
+  text-align: center;
+  white-space: nowrap;
+}
+
+.ov-studio.is-compact .ov-tt-ilvl-grid {
+  grid-template-columns: minmax(0, 1fr) 84px;
+  gap: 10px;
+}
+
+.ov-studio.is-compact .ov-tt-ilvl-spacer {
+  display: none;
+}
+
+.ov-studio.is-compact .ov-tt-ilvl-label {
+  text-align: right;
+}
+
+.ov-tt-class {
+  font-size: 12px;
+  color: #9e9a92;
+  margin-bottom: 1px;
+}
+
+.ov-tt-prop {
+  font-size: 12px;
+  line-height: 1.38;
+}
+
+.ov-tt-prop-k {
+  color: #8f8a81;
+}
+
+.ov-tt-prop-v {
+  color: #e6dfd2;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-tt-prop-v.is-aug {
+  color: #8888ff;
+}
+
+.ov-tt-divider {
+  position: relative;
+  width: 100%;
+  height: 1px;
+  margin: 9px 0;
+  background: linear-gradient(90deg, transparent 0%, var(--tt-divider) 20%, var(--tt-divider) 80%, transparent 100%);
+}
+
+.ov-tt-divider-pip {
+  display: block;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  background: var(--tt-divider);
+}
+
+.ov-tt-mod-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* 좌우 대칭 20px 트랙: 모든 옵션 줄이 헤더·속성·서사와 완벽히 같은 중앙 축을 유지 */
+.ov-tt-mod-row {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) 20px;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.ov-tt-mod-balance {
+  display: block;
+  width: 20px;
+}
+
+.ov-tt-mod-row:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.ov-tt-mod-row.is-checked {
+  background: rgba(200, 165, 103, 0.085);
+  border-color: rgba(200, 165, 103, 0.44);
+  box-shadow: inset 2px 0 0 rgba(230, 203, 148, 0.85);
+}
+
+.ov-tt-mod-row.tier-low:not(.is-checked) {
+  opacity: 0.72;
+}
+
+.ov-mod-check {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: #c8a567;
+  cursor: pointer;
+}
+
+.ov-tt-mod-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ov-tt-mod-text {
+  color: #8888ff;
+  font-size: 12.5px;
+  line-height: 1.38;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+
+.ov-tt-mod-row.is-checked .ov-tt-mod-text {
+  color: #b4c8ff;
+}
+
+.ov-tt-mod-text.is-fractured {
+  color: #c7b177;
+}
+
+.ov-tt-mod-text.is-desecrated {
+  color: #c99ae8;
+}
+
+.ov-tt-mod-text.is-crafted {
+  color: #b4b4ff;
+}
+
+.ov-tt-mod-text.is-enchant {
+  color: #b8daf2;
+}
+
+.ov-tt-mod-text.is-rune {
+  color: #e4c678;
+}
+
+.ov-tt-meta-txt {
+  margin-left: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #9e9588;
+}
+
+.ov-tt-meta-txt.side-prefix {
+  color: #8ab0f0;
+}
+
+.ov-tt-meta-txt.side-suffix {
+  color: #dbb572;
+}
+
+/* 롤 슬라이더: 고정 좌측 범위(52px) + 가변 트랙 + 고정 우측 % (34px)로 모든 슬라이더도 수직 정렬 */
+.ov-roll-slider-wrap {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) 34px;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ov-mod-range {
+  font-size: 10.5px;
+  color: #8f877b;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ov-roll-slider-trackbox {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  min-width: 56px;
+  height: 14px;
+}
+
+.ov-roll-actual-mark {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 1px;
+  background: rgba(255, 224, 135, 0.72);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.ov-roll-slider {
+  --fill-pct: 100%;
+  --slider-accent: #c8a567;
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 4px;
+  margin: 0;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--slider-accent) 0%,
+    var(--slider-accent) var(--fill-pct),
+    rgba(255, 255, 255, 0.14) var(--fill-pct),
+    rgba(255, 255, 255, 0.14) 100%
+  );
+  outline: none;
+  cursor: ew-resize;
+  position: relative;
+  z-index: 2;
+}
+
+.ov-roll-slider.is-active {
+  --slider-accent: #63cfc1;
+}
+
+.ov-roll-slider.is-max {
+  --slider-accent: #f0c969;
+}
+
+.ov-roll-slider.is-high {
+  --slider-accent: #74d39c;
+}
+
+.ov-roll-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #f6e2b3;
+  border: 1.5px solid #2b2113;
+  box-shadow: 0 0 0 1px rgba(230, 203, 148, 0.55), 0 1px 3px rgba(0, 0, 0, 0.8);
+  cursor: ew-resize;
+  transition: transform 0.1s;
+}
+
+.ov-roll-slider.is-active::-webkit-slider-thumb {
+  background: #a5f3e7;
+  border-color: #102a29;
+  box-shadow: 0 0 0 1px rgba(99, 207, 193, 0.65), 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.ov-roll-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.16);
+}
+
+.ov-roll-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.ov-roll-slider::-moz-range-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #f6e2b3;
+  border: 1.5px solid #2b2113;
+  cursor: ew-resize;
+}
+
+.ov-mod-pct {
+  min-width: 28px;
+  text-align: left;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #cfc6b6;
+}
+
+.ov-mod-pct.is-max {
+  color: #ffd875;
+}
+
+/* 모든 숫자 최소값 입력(옵션·iLvl 공통): 고정 84×26px 단일 규격으로 완전 통일 */
+.ov-min-edit {
+  box-sizing: border-box;
+  display: inline-grid;
+  grid-template-columns: 12px minmax(0, 1fr) 12px;
+  align-items: center;
+  width: 84px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.ov-min-edit.is-active {
+  background: rgba(16, 36, 36, 0.9);
+  border: 1px solid rgba(88, 212, 202, 0.54);
+  color: #9de8dc;
+}
+
+.ov-min-edit.is-idle {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: #9e9689;
+}
+
+.ov-min-edit.is-idle:hover,
+.ov-min-edit.is-idle:focus-within {
+  border-color: rgba(200, 165, 103, 0.5);
+  color: #e6d8bd;
+}
+
+.ov-min-op {
+  text-align: left;
+  opacity: 0.82;
+}
+
+.ov-min-input {
+  width: 100%;
+  min-width: 0;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.ov-min-edit.is-active .ov-min-input {
+  color: #e6fffa;
+}
+
+.ov-min-input::-webkit-outer-spin-button,
+.ov-min-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.ov-min-unit {
+  text-align: right;
+  font-size: 10.5px;
+  opacity: 0.8;
+}
+
+.ov-tt-flags {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.ov-tt-flag {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ov-tt-flag.is-red {
+  color: #d24848;
+}
+
+.ov-tt-flag.is-blue {
+  color: #8888ff;
+}
+
+.ov-tt-flavour {
+  color: #c88a4b;
+  font-size: 11.5px;
+  font-style: italic;
+  line-height: 1.52;
+  white-space: pre-line;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+  text-align: center;
+  padding: 0 8px;
+}
+
+/* ============================================================
+   2. 우측: 중첩 박스 없는 정갈한 3단 헤어라인 시세·검색 초안 패널
+   ============================================================ */
+
+.ov-market-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 4px;
+}
+
+.ov-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 0;
+  border-bottom: 1px solid rgba(200, 165, 103, 0.16);
+}
+
+.ov-section:first-child {
+  padding-top: 2px;
+}
+
+.ov-section:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.ov-section-kicker {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ov-kicker-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.45px;
+  color: var(--gold, #c8a567);
+}
+
+.ov-kicker-status {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #e6cb94;
+}
+
+.ov-kicker-status.grade-high {
+  color: #8ee4db;
+}
+
+.ov-kicker-status.grade-vendor,
+.ov-kicker-status.grade-budget {
+  color: #a9a194;
+}
+
+/* 대형 시세 숫자 + 화폐 오브 + 인라인 스파크라인 */
+.ov-price-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.ov-orb-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.ov-orb-quote {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-orb-quote.is-primary .ov-orb-num {
+  font-size: 24px;
+  font-weight: 800;
+  color: #fbf0d0;
+  line-height: 1;
+  letter-spacing: -0.3px;
+}
+
+.ov-orb-quote.is-secondary .ov-orb-num {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #bdb4a6;
+}
+
+.ov-orb-icon {
+  display: block;
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  flex-shrink: 0;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
+}
+
+.ov-orb-sep {
+  font-size: 11.5px;
+  color: #7c7569;
+}
+
+.ov-trend-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-trend-trigger {
+  padding: 3px 6px;
+  margin: -3px -6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.ov-trend-trigger:hover,
+.ov-trend-trigger:focus-visible {
+  background: rgba(200, 165, 103, 0.1);
+  border-color: rgba(200, 165, 103, 0.36);
+  outline: none;
+}
+
+.ov-trend-days {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #9e9588;
+}
+
+.ov-trend-trigger:hover .ov-trend-days {
+  color: #e6cb94;
+}
+
+.ov-trend-inline.is-up {
+  color: #7ee098;
+}
+
+.ov-trend-inline.is-down {
+  color: #f39393;
+}
+
+.ov-trend-inline.is-flat {
+  color: #c8bfa9;
+}
+
+.ov-sparkline {
+  display: block;
+  flex-shrink: 0;
+}
+
+.ov-trend-val {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ov-meta-caption {
+  font-size: 11.5px;
+  color: var(--text-muted, #988f80);
+  line-height: 1.4;
+}
+
+.ov-muted-line {
+  font-size: 12px;
+  color: var(--text-muted, #988f80);
+  line-height: 1.45;
+}
+
+/* 저표본·지연 경고만 절제된 배지로 강조 */
+.ov-warn-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ov-warn-tag {
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #f3c46b;
+  background: rgba(212, 155, 56, 0.14);
+  border: 1px solid rgba(212, 155, 56, 0.42);
+}
+
+.ov-warn-text {
+  font-size: 11px;
+  color: #e6c27e;
+}
+
+/* PoE 1 변형·링크 후보 1줄 비교 */
+.ov-variants-line {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ov-variants-k {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #9e9588;
+}
+
+.ov-variants-items {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.ov-variant-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ov-variant-lbl {
+  font-size: 11px;
+  color: #b7afa0;
+}
+
+/* 가변 롤 인라인 요약 */
+.ov-roll-inline-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ov-roll-inline-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.ov-roll-inline-k {
+  color: var(--text-muted, #988f80);
+}
+
+.ov-roll-inline-v {
+  color: var(--text, #e4dfd3);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-max-accent {
+  color: #f3cc73;
+  font-weight: 700;
+}
+
+.ov-roll-track {
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.ov-roll-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8b7247 0%, #c8a567 100%);
+}
+
+.ov-roll-fill.is-high {
+  background: linear-gradient(90deg, #4db89f 0%, #7ee098 100%);
+}
+
+.ov-verdict-line {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #dcd3c2;
+}
+
+/* 희귀·마법 가치 진단 블록 */
+.ov-rare-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ov-rare-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ov-rare-role {
+  font-size: 16px;
+  font-weight: 800;
+  color: #f5e4bc;
+}
+
+.ov-rare-note {
+  font-size: 11px;
+  color: var(--text-muted, #988f80);
+}
+
+.ov-rare-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ov-slot-pips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.ov-pip-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ov-pip-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  color: #cfc6b6;
+  margin-right: 1px;
+}
+
+.ov-pip {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.ov-pip.is-used-p {
+  background: #77a8f2;
+  border-color: #9ec0ff;
+}
+
+.ov-pip.is-used-s {
+  background: #d8a556;
+  border-color: #f0ca86;
+}
+
+.ov-pip.is-open {
+  background: rgba(110, 196, 126, 0.14);
+  border: 1px dashed rgba(110, 196, 126, 0.65);
+}
+
+/* ② 검색 조건 초안 단일 폼 행 */
+.ov-form-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 28px;
+}
+
+.ov-form-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cfc7b8;
+  white-space: nowrap;
+}
+
+.ov-form-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.ov-form-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ov-seg {
+  display: inline-flex;
+  border-radius: 3px;
+  overflow: hidden;
+  border: 1px solid rgba(200, 165, 103, 0.28);
+  background: rgba(10, 9, 13, 0.72);
+}
+
+.ov-seg-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted, #988f80);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.ov-seg-btn:hover {
+  color: var(--text, #e4dfd3);
+}
+
+.ov-seg-btn.is-active {
+  background: rgba(200, 165, 103, 0.24);
+  color: #fae6b6;
+}
+
+/* PoE 인게임 타락(Corrupted) 고유 크림슨 레드 */
+.ov-seg-btn.is-corrupt {
+  color: #db6868;
+}
+
+.ov-seg-btn.is-corrupt:hover {
+  color: #f58c8c;
+  background: rgba(196, 46, 46, 0.12);
+}
+
+.ov-seg-btn.is-corrupt.is-active {
+  background: rgba(196, 46, 46, 0.28);
+  color: #ff8c8c;
+  box-shadow: inset 0 0 0 1px rgba(226, 86, 86, 0.56);
+}
+
+.ov-link-btn {
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: #a99f8e;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ov-link-btn:hover {
+  color: var(--gold-bright, #e6cb94);
+}
+
+/* ③ 실행 액션 */
+.ov-primary-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ov-copy-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.ov-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e2dacd;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.ov-btn:hover {
+  border-color: rgba(200, 165, 103, 0.54);
+  background: rgba(200, 165, 103, 0.12);
+  color: #faf0d4;
+}
+
+.ov-btn.ov-btn-primary {
+  height: 35px;
+  border-color: rgba(212, 174, 102, 0.62);
+  background: linear-gradient(180deg, rgba(200, 165, 103, 0.26) 0%, rgba(146, 112, 54, 0.22) 100%);
+  color: #fbf0d0;
+  font-weight: 700;
+}
+
+.ov-btn.ov-btn-primary:hover {
+  border-color: rgba(235, 204, 140, 0.85);
+  background: linear-gradient(180deg, rgba(214, 178, 112, 0.34) 0%, rgba(160, 124, 62, 0.28) 100%);
+}
+
+.ov-action-hint {
+  font-size: 11px;
+  color: #8f877b;
+  line-height: 1.4;
+}
+
+.ov-guide-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ov-guide-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: #9e9688;
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ov-guide-toggle:hover {
+  color: var(--gold-bright, #e6cb94);
+}
+
+.ov-guide-detail {
+  padding-top: 6px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ov-summary {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #cfc7b8;
+}
+
+.ov-steps {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #c5beb0;
+  line-height: 1.45;
+}
+
+/* 다중 슬롯 비파괴 비교 요약 그리드 */
+.ov-slots-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ov-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  color: var(--gold, #c8a567);
+}
+
+.ov-slots-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.ov-slot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: rgba(16, 15, 20, 0.92);
+  border: 1px solid var(--border, #2a2520);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+
+.ov-slot-card:hover:not(:disabled) {
+  border-color: rgba(200, 165, 103, 0.56);
+  background: rgba(26, 24, 31, 0.94);
+}
+
+.ov-slot-card.is-active {
+  border-color: var(--gold, #c8a567);
+  background: rgba(200, 165, 103, 0.09);
+  box-shadow: inset 0 0 0 1px rgba(200, 165, 103, 0.28);
+}
+
+.ov-slot-card:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.ov-slot-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ov-slot-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--gold-bright, #e6cb94);
+}
+
+.ov-slot-cur {
+  font-size: 11px;
+  color: var(--text-muted, #988f80);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 170px;
+}
+
+.ov-slot-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ov-slot-metric {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.28);
+}
+
+.ov-slot-metric-k {
+  font-size: 10.5px;
+  color: var(--text-muted, #988f80);
+}
+
+.ov-slot-metric-v {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-slot-metric-v.is-pos {
+  color: #7ee098;
+}
+
+.ov-slot-metric-v.is-neg {
+  color: #f08484;
+}
+
+.ov-slot-metric-v.is-zero {
+  color: #b7afa0;
+}
+
+.ov-slot-res-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ov-res-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid transparent;
+}
+
+.ov-res-chip.is-short {
+  color: #ff9c9c;
+  background: rgba(217, 91, 91, 0.16);
+  border-color: rgba(217, 91, 91, 0.45);
+}
+
+.ov-res-chip.is-fixed {
+  color: #87e4a3;
+  background: rgba(110, 196, 126, 0.14);
+  border-color: rgba(110, 196, 126, 0.42);
+}
+
+.ov-res-chip.is-neutral {
+  color: #c5bdb0;
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.ov-slot-err {
+  font-size: 11.5px;
+  color: #f09595;
+}
+
+/* 불확실성 안내 */
+.ov-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 4px;
+  background: rgba(212, 155, 56, 0.06);
+  border-left: 2px solid rgba(212, 155, 56, 0.55);
+  font-size: 11px;
+  color: #e0c791;
+  line-height: 1.42;
+}
+
+.ov-note-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ov-note-dot {
+  color: var(--gold, #c8a567);
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+/* PoB 미반영·차단 안내 */
+.ov-norm {
+  margin-top: 8px;
+  border-radius: 4px;
+  background: rgba(10, 9, 13, 0.66);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+}
+
+.ov-norm.status-partial {
+  border-color: rgba(212, 155, 56, 0.45);
+}
+
+.ov-norm.status-blocked {
+  border-color: rgba(217, 91, 91, 0.56);
+}
+
+.ov-norm-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: transparent;
+  border: none;
+  color: var(--text, #e4dfd3);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ov-norm-toggle:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.ov-norm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 3px;
+}
+
+.ov-norm-badge.status-partial {
+  color: #f3c46b;
+  background: rgba(212, 155, 56, 0.16);
+}
+
+.ov-norm-badge.status-blocked {
+  color: #ff9c9c;
+  background: rgba(217, 91, 91, 0.18);
+}
+
+.ov-norm-body {
+  padding: 6px 10px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.ov-norm-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.ov-norm-body::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.ov-norm-body::-webkit-scrollbar-track {
+  background: rgba(10, 9, 13, 0.36);
+  border-radius: 999px;
+}
+
+.ov-norm-body::-webkit-scrollbar-thumb {
+  background: rgba(196, 160, 98, 0.34);
+  border-radius: 999px;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .ov-norm-body {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(196, 160, 98, 0.36) rgba(10, 9, 13, 0.45);
+  }
+}
+
+.ov-norm-line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 3px 0;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.05);
+}
+
+.ov-norm-line:last-child {
+  border-bottom: none;
+}
+
+.ov-norm-line-status {
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  height: fit-content;
+}
+
+.ov-norm-line-status.st-ok {
+  color: #83dfa2;
+  background: rgba(110, 196, 126, 0.12);
+}
+
+.ov-norm-line-status.st-ambiguous {
+  color: #f3c46b;
+  background: rgba(212, 155, 56, 0.16);
+}
+
+.ov-norm-line-status.st-unknown {
+  color: #ff9c9c;
+  background: rgba(217, 91, 91, 0.16);
+}
+
+.ov-norm-line-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.ov-norm-orig {
+  color: #d6cfc2;
+}
+
+.ov-norm-reason {
+  color: #e6b87a;
+  font-size: 10.5px;
+}
+
+.ov-rule-reason {
+  font-size: 11px;
+  color: var(--text-muted, #988f80);
+  line-height: 1.4;
+}
+
+/* ============================================================
+   3. 일자별 시세 추이 확장 팝업 모달 (PriceTrendModal)
+   ============================================================ */
+
+.ov-trend-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(4, 4, 7, 0.72);
+  backdrop-filter: blur(2px);
+}
+
+.ov-trend-modal {
+  width: min(590px, 100%);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px 14px;
+  border-radius: 6px;
+  background: #121116;
+  border: 1px solid rgba(200, 165, 103, 0.36);
+  box-shadow:
+    0 20px 48px rgba(0, 0, 0, 0.78),
+    inset 0 1px 0 rgba(230, 203, 148, 0.1);
+  color: var(--text, #e4dfd3);
+  overflow: hidden;
+}
+
+.ov-trend-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(200, 165, 103, 0.16);
+}
+
+.ov-trend-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ov-trend-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #f4dfae;
+  line-height: 1.25;
+}
+
+.ov-trend-sub {
+  font-size: 11.5px;
+  color: var(--text-muted, #988f80);
+  word-break: keep-all;
+}
+
+.ov-trend-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.ov-trend-unit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+}
+
+.ov-trend-unit-icon {
+  display: block;
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+.ov-trend-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.03);
+  color: #b7afa0;
+  cursor: pointer;
+  transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+
+.ov-trend-close:hover {
+  border-color: rgba(200, 165, 103, 0.5);
+  background: rgba(200, 165, 103, 0.12);
+  color: #f5e5bd;
+}
+
+.ov-trend-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+@media (max-width: 500px) {
+  .ov-trend-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.ov-trend-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ov-trend-kpi-k {
+  font-size: 10.5px;
+  color: var(--text-muted, #988f80);
+  white-space: nowrap;
+}
+
+.ov-trend-kpi-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 14px;
+  font-weight: 700;
+  color: #f2e8d2;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-trend-kpi-v.is-up,
+.ov-trend-readout .is-up,
+.ov-trend-table .is-up {
+  color: #7ee098;
+}
+
+.ov-trend-kpi-v.is-down,
+.ov-trend-readout .is-down,
+.ov-trend-table .is-down {
+  color: #f39393;
+}
+
+.ov-trend-kpi-v.is-flat,
+.ov-trend-readout .is-flat,
+.ov-trend-table .is-flat {
+  color: #b7afa0;
+}
+
+.ov-trend-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-trend-readout-date {
+  font-weight: 700;
+  color: #e6cb94;
+}
+
+.ov-trend-readout-price {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #fbf0d0;
+}
+
+.ov-trend-readout-deltas {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ov-trend-dot {
+  color: #6b6459;
+}
+
+.ov-trend-chart-wrap {
+  width: 100%;
+  background: rgba(6, 6, 9, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+  padding: 6px 6px 2px;
+  box-sizing: border-box;
+}
+
+.ov-trend-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.ov-trend-axis-txt {
+  font-size: 10.5px;
+  fill: #8f877b;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-trend-axis-txt.is-active {
+  fill: #f5dfab;
+  font-weight: 700;
+}
+
+.ov-trend-table-wrap {
+  max-height: 204px;
+  overflow-y: auto;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ov-trend-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-trend-table th {
+  position: sticky;
+  top: 0;
+  background: #121116;
+  padding: 6px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #988f80;
+  text-align: left;
+  border-bottom: 1px solid rgba(200, 165, 103, 0.16);
+}
+
+.ov-trend-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  color: #dcd4c6;
+}
+
+.ov-trend-table tbody tr {
+  cursor: pointer;
+  transition: background 0.1s;
+}
+
+.ov-trend-table tbody tr:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.ov-trend-table tbody tr.is-active {
+  background: rgba(200, 165, 103, 0.12);
+}
+
+.ov-trend-table .is-num {
+  text-align: right;
+}
+
+.ov-trend-td-date {
+  font-weight: 600;
+  color: #e6dfd2;
+  margin-right: 6px;
+}
+
+.ov-trend-td-rel {
+  font-size: 11px;
+  color: #8f877b;
+}
+
+.ov-trend-td-price {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  font-weight: 600;
+  color: #f3e8d0;
+}
+
+.ov-trend-footnote {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #857e72;
+  word-break: keep-all;
+}

@@ -1,0 +1,625 @@
+// PoE 1/2 한·영 클립보드 파서, 2축 의사결정 엔진, 경량 오버레이 모듈 격리 단위 테스트
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { looksLikeItemClipboard, parseItemClipboard } from "../src/overlay/itemClipboardParser.ts";
+import { evaluateItemDecision } from "../src/overlay/itemDecisionRules.ts";
+import { buildDailyTrendSeries } from "../src/overlay/priceTrendMath.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+test("looksLikeItemClipboard: 한·영 아이템 텍스트만 인식하고 일반 문장은 거부한다", () => {
+  assert.equal(looksLikeItemClipboard("Item Class: Rings\nRarity: Rare\nTest Ring\nRuby Ring"), true);
+  assert.equal(looksLikeItemClipboard("아이템 종류: 반지\n아이템 희귀도: 희귀\n폭풍 고리\n루비 반지"), true);
+  assert.equal(looksLikeItemClipboard("그냥 일반 채팅 문장입니다."), false);
+  assert.equal(looksLikeItemClipboard(""), false);
+});
+
+test("한글 PoE 2 마법 +5 번개 마법봉(Ctrl+C 일반 복사): 제작용 베이스 분리 + 마법 잠금 + 빈 접사는 정직하게 '모름'", () => {
+  const sample = [
+    "아이템 종류: 마법봉",
+    "아이템 희귀도: 마법",
+    "번개 마법봉",
+    "--------",
+    "요구 사항:",
+    "레벨: 78",
+    "지능: 151",
+    "--------",
+    "아이템 레벨: 82",
+    "--------",
+    "모든 번개 주문 스킬의 레벨 +5",
+    "시전 속도 19% 증가",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.lang, "ko");
+  assert.equal(parsed.copyKind, "normal");
+  assert.equal(parsed.rarity, "magic");
+  assert.equal(parsed.category, "wand");
+  assert.equal(parsed.itemLevel, 82);
+  // 마법은 접두 1 + 접미 1(최대 2) 상한이지만 일반 복사에서는 빈 접사를 추정하지 않고 unknown 유지
+  assert.equal(parsed.affixCapacity.maxPrefixes, 1);
+  assert.equal(parsed.affixCapacity.maxSuffixes, 1);
+  assert.equal(parsed.affixCapacity.maxTotal, 2);
+  assert.equal(parsed.affixCapacity.certainty, "unknown");
+  assert.equal(parsed.affixCapacity.openPrefixes, null);
+
+  const decision = evaluateItemDecision(parsed);
+  assert.equal(decision.role, "crafting_base");
+  assert.ok(
+    decision.lockedFilters.some((f) => f.id === "rarity_magic"),
+    "마법 베이스 검색 시 희귀 매물 혼입을 막는 마법 희귀도 잠금이 있어야 한다",
+  );
+  assert.ok(
+    decision.uncertaintyNotesKo.some((n) => n.includes("Ctrl+Alt+C")),
+    "일반 복사에서는 Ctrl+Alt+C 안내가 포함되어야 한다",
+  );
+});
+
+test("영문 고급 복사(Ctrl+Alt+C) 희귀 반지: 빈 접사 확정 + 내 빌드 잠금 저항(화염)은 절대 완화하지 않음", () => {
+  const sample = [
+    "Item Class: Rings",
+    "Rarity: Rare",
+    "Storm Spiral",
+    "Ruby Ring",
+    "--------",
+    "Item Level: 81",
+    "--------",
+    '{ Implicit Modifier "Ruby" }',
+    "+28% to Fire Resistance (implicit)",
+    "--------",
+    '{ Prefix Modifier "Hale" (Tier: 2) }',
+    "+96 to maximum Life",
+    '{ Suffix Modifier "of the Magma" (Tier: 1) }',
+    "+44% to Fire Resistance",
+    '{ Suffix Modifier "of the Tempest" (Tier: 2) }',
+    "+36% to Lightning Resistance",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.lang, "en");
+  assert.equal(parsed.copyKind, "advanced");
+  assert.equal(parsed.rarity, "rare");
+  assert.equal(parsed.category, "ring");
+  assert.equal(parsed.affixCapacity.certainty, "confirmed");
+  assert.equal(parsed.affixCapacity.usedPrefixes, 1);
+  assert.equal(parsed.affixCapacity.usedSuffixes, 2);
+  assert.equal(parsed.affixCapacity.openPrefixes, 2);
+  assert.equal(parsed.affixCapacity.openSuffixes, 1);
+  assert.equal(parsed.implicitMods.length, 1);
+  assert.equal(parsed.explicitMods.length, 3);
+  assert.equal(parsed.explicitMods[1].tier, 1);
+
+  // 화염 저항이 내 빌드에서 잠겨 있으면 화염 대신 잠기지 않은 번개 저항만 완화 후보로 제시해야 한다.
+  const decisionLockedFire = evaluateItemDecision(parsed, { lockedResistances: ["fire"] });
+  assert.equal(decisionLockedFire.role, "crafting_base");
+  assert.ok(decisionLockedFire.relaxSuggestion?.labelEn.includes("Lightning Res"));
+  assert.ok(!decisionLockedFire.relaxSuggestion?.labelEn.includes("Fire Res"));
+
+  // 화염·번개 모두 잠겨 있으면 원소 저항 합산 완화 제안을 하지 않고 3순위 옵션 완화로 전환해야 한다.
+  const decisionLockedBoth = evaluateItemDecision(parsed, { lockedResistances: ["fire", "lightning"] });
+  assert.ok(!decisionLockedBoth.relaxSuggestion?.labelEn.includes("pseudo total elemental res"));
+});
+
+test("한글 고유 장비(타락 vs 미타락): unique_reference 역할 + 타락 고정 필터 반영", () => {
+  const sample = [
+    "아이템 종류: 허리띠",
+    "아이템 희귀도: 고유",
+    "헤드헌터",
+    "무거운 허리띠",
+    "--------",
+    "아이템 레벨: 84",
+    "--------",
+    "힘 +35 (고정)",
+    "--------",
+    "최대 생명력 +52",
+    "타락",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.rarity, "unique");
+  assert.equal(parsed.name, "헤드헌터");
+  assert.equal(parsed.baseType, "무거운 허리띠");
+  assert.equal(parsed.corrupted, true);
+
+  const decision = evaluateItemDecision(parsed);
+  assert.equal(decision.role, "unique_reference");
+  const corruptedLock = decision.lockedFilters.find((f) => f.id === "corrupted");
+  assert.ok(corruptedLock);
+  assert.equal(corruptedLock.valueText, "타락");
+});
+
+test("한글 화폐 / 영혼 핵: exchange_currency 역할 분류", () => {
+  const sample = [
+    "아이템 종류: 중첩 가능 화폐",
+    "아이템 희귀도: 화폐",
+    "신성한 오브",
+    "--------",
+    "중첩 개수: 1/20",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.rarity, "currency");
+  assert.equal(parsed.category, "currency");
+  const decision = evaluateItemDecision(parsed);
+  assert.equal(decision.role, "exchange_currency");
+});
+
+test("미확인 아이템: 판정 보류(uncertain) 및 빈 접사 unknown 유지", () => {
+  const sample = [
+    "아이템 종류: 반지",
+    "아이템 희귀도: 희귀",
+    "자수정 반지",
+    "--------",
+    "아이템 레벨: 80",
+    "--------",
+    "미확인",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.unidentified, true);
+  assert.equal(parsed.affixCapacity.certainty, "unknown");
+  const decision = evaluateItemDecision(parsed);
+  assert.equal(decision.role, "uncertain");
+});
+
+test("PoE 2 공식 한국어 문구(희귀도:/아이템 희귀도:, 생명력 최대치 +92, 모든 번개 주문 스킬 레벨 +5, 치명타 명중 확률)를 정확히 인식한다", () => {
+  const sample = [
+    "아이템 종류: 반지",
+    "희귀도: 희귀",
+    "폭풍의 고리",
+    "루비 반지",
+    "--------",
+    "아이템 레벨: 81",
+    "--------",
+    "화염 저항 +25% (고정)",
+    "--------",
+    "생명력 최대치 +92",
+    "치명타 명중 확률 35% 증가",
+    "화염 저항 +38%",
+  ].join("\n");
+
+  assert.equal(looksLikeItemClipboard(sample), true);
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.rarity, "rare");
+  assert.equal(parsed.name, "폭풍의 고리");
+  assert.equal(parsed.baseType, "루비 반지");
+
+  const decision = evaluateItemDecision(parsed, { lockedResistances: ["fire"] });
+  assert.equal(decision.role, "finished_rare");
+  assert.ok(decision.highlights.some((h) => h.key === "life" && h.isHighValue));
+  assert.ok(decision.highlights.some((h) => h.key === "crit_chance" && h.isHighValue));
+
+  const wandSample = [
+    "아이템 종류: 마법봉",
+    "아이템 희귀도: 마법",
+    "번개 마법봉",
+    "--------",
+    "아이템 레벨: 82",
+    "--------",
+    "모든 번개 주문 스킬 레벨 +5",
+  ].join("\n");
+  const wandDecision = evaluateItemDecision(parseItemClipboard(wandSample));
+  assert.equal(wandDecision.role, "crafting_base");
+  assert.ok(wandDecision.highlights.some((h) => h.key === "skill_level" && h.isHighValue));
+});
+
+test("실제 PoE 2 한국어 클라이언트 Ctrl+Alt+C 실물 복사(룬 문자 손아귀 / 철제 반지)를 100% 정확히 파싱한다", () => {
+  const realSample = [
+    "아이템 종류: 반지",
+    "아이템 희귀도: 희귀",
+    "룬 문자 손아귀",
+    "철제 반지",
+    "--------",
+    "요구 사항: 레벨 12",
+    "--------",
+    "아이템 레벨: 17",
+    "--------",
+    "{ 고정 속성 부여 — 피해, 물리, 공격 }",
+    "공격 시 물리 피해 1~4 추가",
+    "--------",
+    '{ 접두어 속성 부여 "윤이 나는" (등급: 8) — 피해, 물리, 공격 }',
+    "공격 시 물리 피해 2(2-3)~4(4-6) 추가",
+    '{ 접두어 속성 부여 "타닥대는" (등급: 7) — 피해, 원소, 번개, 공격 }',
+    "공격 시 번개 피해 1~21(16-22) 추가",
+    '{ 접두어 속성 부여 "충전된" (등급: 6) — 피해, 원소, 번개 }',
+    "번개 피해 9(8-12)% 증가",
+    '{ 접미어 속성 부여 "- 흡수" (등급: 6) — 마나 }',
+    "처치한 적 하나당 마나 2(2-3) 획득",
+    '{ 접미어 속성 부여 "- 새끼용" (등급: 8) — 원소, 화염, 저항 }',
+    "화염 저항 +8(6-10)%",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(realSample);
+  assert.equal(parsed.lang, "ko");
+  assert.equal(parsed.copyKind, "advanced");
+  assert.equal(parsed.name, "룬 문자 손아귀");
+  assert.equal(parsed.baseType, "철제 반지");
+  assert.equal(parsed.itemLevel, 17);
+  assert.equal(parsed.implicitMods.length, 1);
+  assert.equal(parsed.implicitMods[0].text, "공격 시 물리 피해 1~4 추가");
+  assert.equal(parsed.explicitMods.length, 5);
+  assert.equal(parsed.explicitMods[0].text, "공격 시 물리 피해 2~4 추가");
+  assert.equal(parsed.explicitMods[0].tier, 8);
+  assert.equal(parsed.explicitMods[1].text, "공격 시 번개 피해 1~21 추가");
+  assert.equal(parsed.explicitMods[2].text, "번개 피해 9% 증가");
+  assert.equal(parsed.affixCapacity.certainty, "confirmed");
+  assert.equal(parsed.affixCapacity.usedPrefixes, 3);
+  assert.equal(parsed.affixCapacity.usedSuffixes, 2);
+  assert.equal(parsed.affixCapacity.openPrefixes, 0);
+  assert.equal(parsed.affixCapacity.openSuffixes, 1);
+});
+
+test("실제 PoE 2 한국어 고유 갑옷 Ctrl+Alt+C 실물 복사(다레소의 저항 / 검투사 방어구)와 플레이버 텍스트를 정상 파싱한다", () => {
+  const realUnique = [
+    "아이템 종류: 갑옷",
+    "아이템 희귀도: 고유",
+    "다레소의 저항",
+    "검투사 방어구",
+    "--------",
+    "방어도: 595 (augmented)",
+    "회피: 542 (augmented)",
+    "--------",
+    "요구 사항: 레벨 58, 51 힘, 51 민첩",
+    "--------",
+    "아이템 레벨: 70",
+    "--------",
+    "{ 고정 속성 부여 }",
+    "적에게 명중당할 시 영광 1 생성",
+    "--------",
+    "{ 고유 속성 부여 — 방어도, 회피 }",
+    "방어도 및 회피 143(120-160)% 증가",
+    "{ 고유 속성 부여 — 능력치 }",
+    "힘 및 민첩 +20(10-20)",
+    "{ 고유 속성 부여 }",
+    "격분 충전을 소모할 때마다 다레소의 춤 1 획득",
+    "{ 고유 속성 부여 }",
+    "명중으로 피해를 받을 때 다레소의 춤 1 상실",
+    "{ 고유 속성 부여 }",
+    "원소 피해 명중을 튕겨낼 확률 5%당 해당 원소 피해에 적용되는 방어도의 비율 +5%",
+    "--------",
+    "다레소는 박자에 맞춰 움직이며 바르쿨의 분노를 피했다. 바르쿨은 도끼를",
+    "휘두르고 또 휘두르며 맹목적으로 전진하다 다레소의 함정에 빠졌다.",
+    "바르쿨은 투기장의 여느 야수들처럼 다레소에게 배가 갈렸고, 손에서 도끼를 떨어뜨렸다.",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(realUnique);
+  assert.equal(parsed.rarity, "unique");
+  assert.equal(parsed.name, "다레소의 저항");
+  assert.equal(parsed.baseType, "검투사 방어구");
+  assert.equal(parsed.copyKind, "advanced");
+  assert.equal(parsed.itemLevel, 70);
+  assert.equal(parsed.implicitMods.length, 1);
+  assert.equal(parsed.explicitMods.length, 5);
+  assert.equal(parsed.properties.length, 2);
+  assert.equal(parsed.properties[0].label, "방어도");
+  assert.equal(parsed.properties[0].value, "595");
+  assert.equal(parsed.properties[0].augmented, true);
+  assert.equal(parsed.requirementsText, "레벨 58, 51 힘, 51 민첩");
+  assert.ok(parsed.flavourText && parsed.flavourText.includes("다레소는 박자에 맞춰 움직이며"));
+  assert.equal(parsed.unrecognizedSections.length, 0);
+  // 가변 수치 구간(143/120-160 -> 58%, 20/10-20 -> 100% MAX) 롤 완성도 계산 검증
+  assert.equal(parsed.explicitMods[0].rollPct, 58);
+  assert.equal(parsed.explicitMods[1].rollPct, 100);
+  const decision = evaluateItemDecision(parsed);
+  assert.equal(decision.role, "unique_reference");
+  assert.equal(decision.rollSummary.overallPct, 79);
+  assert.equal(decision.rollSummary.perfectCount, 1);
+  assert.equal(decision.implicitRows.length, 1);
+  assert.equal(decision.modRows.length, 5);
+  assert.equal(decision.modRows[1].valueTier, "core");
+  assert.equal(decision.modRows[1].defaultChecked, true);
+
+  // 불변 고정값(영광 1 생성, 다레소의 춤 1 획득/상실, 5%당 +5%)에는 수치 조절 스펙(슬라이더·입력)이 절대 생기면 안 된다.
+  assert.equal(decision.implicitRows[0].numericSpec, null, "고정 속성 '영광 1 생성'은 불변값이므로 조절 불가여야 한다");
+  assert.equal(decision.modRows[2].numericSpec, null, "다레소의 춤 1 획득은 불변값이므로 조절 불가여야 한다");
+  assert.equal(decision.modRows[3].numericSpec, null, "다레소의 춤 1 상실은 불변값이므로 조절 불가여야 한다");
+  assert.equal(decision.modRows[4].numericSpec, null, "5%당 +5% 고유 고정 효과는 조절 불가여야 한다");
+
+  // 가변 롤이 있는 두 줄만 정확한 수치 스펙을 가진다.
+  assert.deepEqual(decision.modRows[0].numericSpec, {
+    value: 143,
+    min: 120,
+    max: 160,
+    step: 1,
+    decimals: 0,
+    unitSuffix: "%",
+    hasExactRange: true,
+  });
+  assert.deepEqual(decision.modRows[1].numericSpec, {
+    value: 20,
+    min: 10,
+    max: 20,
+    step: 1,
+    decimals: 0,
+    unitSuffix: "",
+    hasExactRange: true,
+  });
+});
+
+test("정규식 엣지케이스: 속성명과 동일한 단어로 시작하는 명시 옵션·태그·음수/소수/콤마/범위를 누락 없이 파싱한다", () => {
+  const sample = [
+    "아이템 종류: 갑옷",
+    "아이템 희귀도: 희귀",
+    "천둥의 외투",
+    "끔찍한 로브",
+    "--------",
+    "에너지 보호막: 316 (강화됨)",
+    "--------",
+    "요구 사항:",
+    "레벨: 78",
+    "지능: 151 (미충족)",
+    "--------",
+    "아이템 레벨: 82",
+    "--------",
+    "방어도 85% 증가 (분열됨)",
+    "에너지 보호막 85% 증가 (모독됨)",
+    "정신력 +45",
+    "공격 명중 시 받는 물리 피해 -4(-10--4)",
+    "공격 시 물리 피해 12~24 추가",
+    "플라스크가 초당 0.57(0.57-0.62) 충전 획득",
+    "명중률 +1,250",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.explicitMods.length, 7, "방어도/에너지 보호막/정신력 등으로 시작하는 명시 옵션이 속성 정규식에 오탐으로 잘리면 안 된다");
+  assert.equal(parsed.hasFractured, true);
+  assert.equal(parsed.hasDesecrated, true);
+  assert.equal(parsed.explicitMods[0].text, "방어도 85% 증가");
+  assert.equal(parsed.explicitMods[1].text, "에너지 보호막 85% 증가");
+  assert.equal(parsed.explicitMods[2].text, "정신력 +45");
+  assert.equal(parsed.explicitMods[3].text, "공격 명중 시 받는 물리 피해 -4");
+  assert.deepEqual(parsed.explicitMods[3].numbers, [-4]);
+  assert.deepEqual(parsed.explicitMods[4].numbers, [12, 24]);
+  assert.deepEqual(parsed.explicitMods[5].numbers, [0.57]);
+  assert.deepEqual(parsed.explicitMods[6].numbers, [1250]);
+
+  const decision = evaluateItemDecision(parsed);
+  assert.equal(decision.role, "crafting_base", "분열 미타락 장비는 제작용 베이스로 분류되어야 한다");
+  assert.ok(decision.highlights.some((h) => h.key === "spirit" && h.isHighValue));
+  assert.ok(decision.highlights.some((h) => h.key === "es" && h.isHighValue));
+  assert.ok(decision.highlights.some((h) => h.key === "flat_damage"));
+});
+
+test("툴팁 옵션 Diff 시각 구분 불변량: 신규(NEW)와 기존 수치 상승(+N)은 서로 다른 색상 규칙을 유지한다", () => {
+  const css = fs.readFileSync(path.resolve(__dirname, "../src/styles.css"), "utf8");
+  const addedMatch = /\.poe-tt-mod\.is-diff-added\s*\{[^}]*color:\s*([^;]+);/.exec(css);
+  const upgradedMatch = /\.poe-tt-mod\.is-diff-upgraded\s*\{[^}]*color:\s*([^;]+);/.exec(css);
+  assert.ok(addedMatch && upgradedMatch, "is-diff-added와 is-diff-upgraded 각각 독립 색상 선언이 있어야 한다");
+  assert.notEqual(
+    addedMatch[1].trim().toLowerCase(),
+    upgradedMatch[1].trim().toLowerCase(),
+    "신규(NEW)와 수치 상승(+N)이 같은 색으로 뭉개지면 안 된다",
+  );
+  assert.ok(css.includes(".poe-tt-mod.is-diff-added .poe-tt-diff-badge"));
+  assert.ok(css.includes(".poe-tt-mod.is-diff-upgraded .poe-tt-diff-badge"));
+});
+
+test("경량 오버레이 번들 불변량: src/overlay/* 는 Three.js·PassiveTree·DbWorkspace 등 무거운 모듈을 import하지 않는다", () => {
+  const overlayDir = path.resolve(__dirname, "../src/overlay");
+  const files = fs.readdirSync(overlayDir).filter((f) => /\.(ts|tsx)$/.test(f));
+  assert.ok(files.length >= 3);
+  const forbidden = /(?:from\s+["']three["']|PassiveTree|DbWorkspace|GuideEditor|SinAdvisor)/;
+  for (const file of files) {
+    const src = fs.readFileSync(path.join(overlayDir, file), "utf8");
+    assert.equal(forbidden.test(src), false, `${file} must stay lightweight without heavy web modules`);
+  }
+});
+
+test("아이템 의사결정 카드·스크롤바 시각 불변량: 실제 화폐 오브 이미지 사용, AI 장식 아이콘 금지, 다크 브론즈 스크롤바 적용", () => {
+  const cardSrc = fs.readFileSync(path.resolve(__dirname, "../src/overlay/ItemDecisionCard.tsx"), "utf8");
+  const modalSrc = fs.readFileSync(path.resolve(__dirname, "../src/components/ItemCompareModal.tsx"), "utf8");
+  const css = fs.readFileSync(path.resolve(__dirname, "../src/styles.css"), "utf8");
+
+  // 실제 화폐 오브 이미지(디바인·카오스·엑잘티드) 연결 및 파일 실존 + 크기 통일 확인
+  for (const orb of ["divine.webp", "chaos.webp", "exalted.webp"]) {
+    assert.ok(cardSrc.includes(orb), `ItemDecisionCard.tsx must import ${orb}`);
+    const orbPath = path.resolve(__dirname, "../src/assets/currency", orb);
+    assert.ok(fs.existsSync(orbPath) && fs.statSync(orbPath).size > 500, `${orb} asset must exist`);
+  }
+  assert.ok(
+    cardSrc.includes("width={24}") && cardSrc.includes("height={24}"),
+    "Currency orb icons must use a unified 24x24 size",
+  );
+
+  // AI 느낌의 장식용 루시드 아이콘 재유입 차단
+  const forbiddenIcons = /\b(Sparkles|Coins|ShieldAlert|HelpCircle|SlidersHorizontal|ClipboardPaste)\b/;
+  assert.equal(forbiddenIcons.test(cardSrc), false, "ItemDecisionCard.tsx must not use decorative AI-style icons");
+  assert.equal(forbiddenIcons.test(modalSrc), false, "ItemCompareModal.tsx must not use decorative AI-style icons");
+
+  // 전역 다크 color-scheme 및 커스텀 다크 브론즈 스크롤바 유지
+  assert.ok(css.includes("color-scheme: dark;"), "styles.css must set color-scheme: dark");
+  assert.ok(css.includes("*::-webkit-scrollbar-thumb"), "styles.css must style custom webkit scrollbar thumb");
+  assert.ok(css.includes("@supports not selector(::-webkit-scrollbar)"), "Firefox scrollbar fallback must not override Blink webkit scrollbar");
+
+  // 시세 판단 기본 + 온디맨드 비교 + 롤 슬라이더·직접 입력 동시 지원 불변량
+  assert.ok(
+    modalSrc.includes('useState<ModalView>("price")'),
+    "ItemCompareModal must open in price-check view by default",
+  );
+  assert.ok(
+    cardSrc.includes('type="range"') && cardSrc.includes('type="number"'),
+    "ItemDecisionCard must provide both roll slider (range) and direct numeric input (number)",
+  );
+  // 툴팁 중앙 대칭 정렬 + 단일 규격 84×26px 숫자 입력 + 단일 헤더 모달 + 타락/iLvl 필터 불변량
+  const cardCss = fs.readFileSync(path.resolve(__dirname, "../src/overlay/ItemDecisionCard.css"), "utf8");
+  assert.ok(
+    cardCss.includes("grid-template-columns: 20px minmax(0, 1fr) 20px"),
+    "Tooltip mod rows must use a symmetric 20px-1fr-20px grid so centered text aligns with header/properties",
+  );
+  assert.ok(
+    cardCss.includes("width: 84px;") && cardCss.includes("height: 26px;"),
+    "All numeric min inputs (.ov-min-edit) must share a unified 84x26px box size",
+  );
+  assert.ok(
+    cardSrc.includes("ov-tt-ilvl-row") &&
+      cardSrc.includes("ov-tt-control-grid") &&
+      cardSrc.includes("ov-min-edit") &&
+      cardSrc.includes("is-corrupt") &&
+      cardSrc.includes("ov-trend-trigger") &&
+      cardSrc.includes("PriceTrendModal"),
+    "ItemDecisionCard must align tooltip inputs in ov-tt-control-grid, style Corrupted in red, and open PriceTrendModal",
+  );
+  assert.equal(cardSrc.includes("만땅"), false, "ItemDecisionCard must use MAX consistently instead of 만땅");
+  assert.equal(cardSrc.includes("poe.ninja"), false, "ItemDecisionCard must not surface poe.ninja branding in user copy");
+  assert.ok(
+    !modalSrc.includes("item-cmp-rawbar") && modalSrc.includes("item-cmp-seg"),
+    "ItemCompareModal must consolidate mode switching into the single modal header without redundant rawbar",
+  );
+});
+
+test("일자별 시세 추이 역산(buildDailyTrendSeries): 2일(리그 초반)·7일(PoE 1) 가격 역산과 전일 대비 비율 계산을 정확히 검증한다", () => {
+  // 2026-12-14 09:00 KST (= 2026-12-14T00:00:00Z) 기준
+  const anchorSec = Date.UTC(2026, 11, 14, 0, 0, 0) / 1000;
+
+  // PoE 2 다레소의 저항 (2일치: [0, 13.8], 현재 7.97 Ex)
+  const daresso = buildDailyTrendSeries([0, 13.8], 7.97, anchorSec, 13.8);
+  assert.ok(daresso);
+  assert.equal(daresso.points.length, 2);
+  assert.equal(daresso.hasEstimatedPrices, true);
+  assert.equal(daresso.points[0].daysAgo, 1);
+  assert.equal(daresso.points[1].daysAgo, 0);
+  assert.ok(Math.abs((daresso.points[0].estimatedPrice ?? 0) - 7.0035) < 0.01);
+  assert.equal(daresso.points[1].estimatedPrice, 7.97);
+  assert.equal(daresso.points[0].pctFromPrev, null);
+  assert.ok(Math.abs((daresso.points[1].pctFromPrev ?? 0) - 13.8) < 0.01);
+
+  // PoE 1 Mageblood (7일치: [0, 9.15, 15.23, 21.61, 31.89, 22.27, 21.55], 현재 320 Div)
+  const mb = buildDailyTrendSeries([0, 9.15, 15.23, 21.61, 31.89, 22.27, 21.55], 320, anchorSec, 21.55);
+  assert.ok(mb);
+  assert.equal(mb.points.length, 7);
+  assert.equal(mb.maxPointIndex, 4, "5일차(+31.89%)가 기간 최고점이어야 한다");
+  assert.equal(mb.minPointIndex, 0, "기준일(0%)이 기간 최저점이어야 한다");
+  assert.ok(Math.abs((mb.points[0].estimatedPrice ?? 0) - 263.266) < 0.05);
+  assert.ok(Math.abs((mb.points[4].estimatedPrice ?? 0) - 347.22) < 0.1);
+  // 2일차 -> 3일차 전일 대비 변동률은 단순 차감(6.08%)이 아니라 실제 비율(1.1523/1.0915 - 1 ≈ +5.57%)이어야 한다.
+  assert.ok(Math.abs((mb.points[2].pctFromPrev ?? 0) - 5.57) < 0.05);
+
+  // 극단적 폭락(-100% 이하)에서는 NaN/Infinity 없이 추정 가격만 null로 안전 처리한다.
+  const crashed = buildDailyTrendSeries([0, -100], 1, anchorSec, -100);
+  assert.ok(crashed);
+  assert.equal(crashed.hasEstimatedPrices, false);
+  assert.equal(crashed.points[0].estimatedPrice, null);
+});
+
+test("수치 스펙(numericSpec) 경계 검증: 음수 부호·소수 정밀도 보존, 한쪽 고정 혼합 범위 및 일반 복사 고유는 슬라이더 차단", () => {
+  const advancedEdge = [
+    "아이템 종류: 반지",
+    "아이템 희귀도: 희귀",
+    "검증 고리",
+    "철제 반지",
+    "--------",
+    "아이템 레벨: 82",
+    "--------",
+    '{ 접두어 속성 부여 "A" (등급: 3) }',
+    "공격 명중 시 받는 물리 피해 -4(-10--4)",
+    '{ 접두어 속성 부여 "B" (등급: 2) }',
+    "플라스크가 초당 0.57(0.57-0.62) 충전 획득",
+    '{ 접두어 속성 부여 "C" (등급: 7) }',
+    "공격 시 번개 피해 1~21(16-22) 추가",
+    '{ 접두어 속성 부여 "D" (등급: 8) }',
+    "공격 시 물리 피해 2(2-3)~4(4-6) 추가",
+  ].join("\n");
+
+  const edgeDecision = evaluateItemDecision(parseItemClipboard(advancedEdge));
+  assert.deepEqual(edgeDecision.modRows[0].numericSpec, {
+    value: -4,
+    min: -10,
+    max: -4,
+    step: 1,
+    decimals: 0,
+    unitSuffix: "",
+    hasExactRange: true,
+  });
+  assert.deepEqual(edgeDecision.modRows[1].numericSpec, {
+    value: 0.57,
+    min: 0.57,
+    max: 0.62,
+    step: 0.01,
+    decimals: 2,
+    unitSuffix: "",
+    hasExactRange: true,
+  });
+  assert.equal(
+    edgeDecision.modRows[2].numericSpec,
+    null,
+    "한쪽만 가변인 혼합 범위(1~21(16-22))는 단일 최소값 입력이 왜곡되므로 체크박스만 허용한다",
+  );
+  assert.deepEqual(edgeDecision.modRows[3].numericSpec, {
+    value: 3,
+    min: 3,
+    max: 4.5,
+    step: 0.5,
+    decimals: 1,
+    unitSuffix: "",
+    hasExactRange: true,
+  });
+
+  // 일반 복사(Ctrl+C) 고유 장비는 가변/불변 판별이 불가하므로 슬라이더·입력 생성 금지
+  const normalUnique = [
+    "아이템 종류: 갑옷",
+    "아이템 희귀도: 고유",
+    "다레소의 저항",
+    "검투사 방어구",
+    "--------",
+    "아이템 레벨: 70",
+    "--------",
+    "적에게 명중당할 시 영광 1 생성 (고정)",
+    "--------",
+    "방어도 및 회피 143% 증가",
+    "격분 충전을 소모할 때마다 다레소의 춤 1 획득",
+  ].join("\n");
+  const uniqueNormDecision = evaluateItemDecision(parseItemClipboard(normalUnique));
+  assert.equal(uniqueNormDecision.implicitRows[0].numericSpec, null);
+  assert.equal(uniqueNormDecision.modRows[0].numericSpec, null);
+  assert.equal(uniqueNormDecision.modRows[1].numericSpec, null);
+});
+
+test("저등급 초반 희귀(룬 문자 손아귀 iLvl 17, T6~T8)는 초반 육성용(vendor) 판정과 롤 %를 반환한다", () => {
+  const sample = [
+    "아이템 종류: 반지",
+    "아이템 희귀도: 희귀",
+    "룬 문자 손아귀",
+    "철제 반지",
+    "--------",
+    "요구 사항: 레벨 12",
+    "--------",
+    "아이템 레벨: 17",
+    "--------",
+    '{ 접두어 속성 부여 "윤이 나는" (등급: 8) — 피해, 물리, 공격 }',
+    "공격 시 물리 피해 2(2-3)~4(4-6) 추가",
+    '{ 접두어 속성 부여 "타닥대는" (등급: 7) — 피해, 원소, 번개, 공격 }',
+    "공격 시 번개 피해 1~21(16-22) 추가",
+    '{ 접미어 속성 부여 "- 새끼용" (등급: 8) — 원소, 화염, 저항 }',
+    "화염 저항 +8(6-10)%",
+  ].join("\n");
+
+  const parsed = parseItemClipboard(sample);
+  assert.equal(parsed.explicitMods[0].rollPct, 0);
+  assert.equal(parsed.explicitMods[1].rollPct, 83);
+  assert.equal(parsed.explicitMods[2].rollPct, 50);
+  const decision = evaluateItemDecision(parsed);
+  assert.equal(decision.marketVerdict.grade, "vendor");
+});
+
+test("Tauri 2 권한 정합성: build.rs에 등록된 모든 overlay_* 커맨드가 overlay-local.json에 허용되고 windows는 overlay만 포함한다", () => {
+  const buildRs = fs.readFileSync(path.resolve(__dirname, "../../../desktop/src-tauri/build.rs"), "utf8");
+  const capJson = JSON.parse(
+    fs.readFileSync(
+      path.resolve(__dirname, "../../../desktop/src-tauri/capabilities/overlay-local.json"),
+      "utf8",
+    ),
+  );
+  assert.deepEqual(capJson.windows, ["overlay"], "원격 main 창에는 권한이 부여되면 안 된다");
+  const cmdMatches = Array.from(buildRs.matchAll(/"(overlay_[a-z0-9_]+)"/g), (m) => m[1]);
+  assert.ok(cmdMatches.length >= 9, "build.rs에 overlay_* 커맨드가 선언되어 있어야 한다");
+  for (const cmd of cmdMatches) {
+    const perm = `allow-${cmd.replaceAll("_", "-")}`;
+    assert.ok(
+      capJson.permissions.includes(perm),
+      `overlay-local.json에 ${cmd} 커맨드 권한(${perm})이 누락되었습니다`,
+    );
+  }
+});

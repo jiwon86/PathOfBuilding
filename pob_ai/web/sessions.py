@@ -27,6 +27,7 @@ from pob_ai.engine import (
     EngineError,
     EngineStartupError,
     blocking_warnings,
+    case_refusal,
     default_poe2_repo_root,
     resolve_repo_root,
     worker_limit,
@@ -69,6 +70,12 @@ _ITEM_STATS = {
     "lightningRes": "LightningResist",
     "chaosRes": "ChaosResist",
 }
+_RESIST_ELEMENTS = ("Fire", "Cold", "Lightning", "Chaos")
+_SLOT_STATS = (
+    *_ITEM_STATS.values(),
+    *(f"Missing{element}Resist" for element in _RESIST_ELEMENTS),
+    *(f"{element}ResistOverCap" for element in _RESIST_ELEMENTS),
+)
 
 
 _MAX_STATE_BLOB_CACHE = 128
@@ -158,6 +165,22 @@ def _item_stats(stats: dict[str, Any]) -> dict[str, float]:
     return values
 
 
+def _resist_gap(stats: dict[str, Any]) -> dict[str, dict[str, float | None]]:
+    def metric(native: str) -> float | None:
+        value = stats.get(native)
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return None
+        return value if math.isfinite(value) else None
+
+    return {
+        element.lower(): {
+            "missing": metric(f"Missing{element}Resist"),
+            "overCap": metric(f"{element}ResistOverCap"),
+        }
+        for element in _RESIST_ELEMENTS
+    }
+
+
 def _item_delta(
     before: dict[str, float], after: dict[str, float]
 ) -> dict[str, float | None]:
@@ -182,6 +205,58 @@ def _needs_equipped_item(preview: dict[str, Any]) -> bool:
         )
         for entry in (preview["item"], preview["currentItem"])
     )
+
+
+def _item_identity(item: dict[str, Any]) -> dict[str, str]:
+    return {
+        "name": item.get("title") or item["name"],
+        "base": item["baseName"],
+        "rarity": item["rarity"],
+    }
+
+
+def _slot_result(
+    preview: dict[str, Any],
+    base: dict[str, Any],
+    measured: dict[str, Any],
+    changed: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    before, after = _item_stats(base), _item_stats(measured)
+    current = preview["currentItem"]
+    return {
+        "slot": preview["slot"],
+        "ok": True,
+        "errorCode": None,
+        "errorMessage": None,
+        "before": before,
+        "after": after,
+        "delta": _item_delta(before, after),
+        "resistGap": {"before": _resist_gap(base), "after": _resist_gap(measured)},
+        "displaced": changed["displaced"] if changed else [],
+        "item": _item_identity((changed or preview)["item"]),
+        "currentItem": _item_identity(current) if current else None,
+    }
+
+
+def _slot_error(slot: str, code: str) -> dict[str, Any]:
+    # Native parser errors may quote clipboard text.
+    message = {
+        "invalid_slot": "이 아이템을 장착할 수 있는 활성 슬롯이 아닙니다.",
+        "invalid_item": "아이템 정보를 해석할 수 없습니다.",
+    }[code]
+    return {
+        "slot": slot,
+        "ok": False,
+        "errorCode": code,
+        "errorMessage": message,
+        "before": None,
+        "after": None,
+        "delta": None,
+        "resistGap": None,
+        "displaced": [],
+        "item": None,
+        "currentItem": None,
+    }
 
 
 def has_poe2_checkout() -> bool:
@@ -336,6 +411,27 @@ class WebSession:
                 self.summary_cache["treeVersion"],
                 self.saved_tree_stamp,
             )
+
+
+@dataclass(frozen=True)
+class _ItemSnapshot:
+    """The original build to reload for each replacement that needs a real equip."""
+
+    game: GameId
+    xml: str
+    name: str
+    stamp: _TreeStamp | None
+
+    @classmethod
+    def capture(cls, session: WebSession, engine: Engine) -> _ItemSnapshot:
+        return cls(
+            session.game, engine.save_xml(), session.name, session.engine_tree_stamp
+        )
+
+    def restore(self, engine: Engine) -> None:
+        loaded = engine.load_xml(self.xml, self.name)
+        if _tree_data_stamp(self.game, loaded["treeVersion"]) != self.stamp:
+            raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
 
 
 class _NewBuild(TypedDict):
@@ -860,12 +956,27 @@ class WebSessionManager:
 
     @contextmanager
     def use_engine(
-        self, session: WebSession, *, wait_for_worker: bool = True
+        self,
+        session: WebSession,
+        *,
+        wait_for_worker: bool = True,
+        expected_revision: int | None = None,
+        revalidate: Callable[[], None] | None = None,
     ) -> Iterator[Engine]:
         """세션 락을 보유한 채 활성 엔진을 보장하고 반환한다(패시베이션 시 자동 복원)."""
         with self._engine_use_lock(session):
             if session.closed:
                 raise KeyError(f"세션을 찾을 수 없습니다: {session.session_id}")
+            if revalidate:
+                revalidate()
+            if expected_revision is not None:
+                if type(expected_revision) is not int or expected_revision < 0:
+                    raise ValueError("expectedRevision은 0 이상의 정수여야 합니다")
+                if expected_revision != session.history.revision:
+                    raise HistoryConflict(
+                        "stale_revision",
+                        "다른 편집이 먼저 적용됐습니다. 최신 빌드를 다시 불러오세요",
+                    )
             if session.engine is None:
                 version = str(session.summary_cache["treeVersion"])
                 observed = _observe_tree(session.game, version)
@@ -875,6 +986,8 @@ class WebSessionManager:
                     exclude_sid=session.session_id,
                     wait_for_worker=wait_for_worker,
                 ) as (engine, install):
+                    if revalidate:
+                        revalidate()
                     try:
                         summary = engine.load_xml(session.xml, session.name)
                     except EngineCommandError as exc:
@@ -1255,6 +1368,15 @@ class WebSessionManager:
             return self._store.ownership(session_id)
         return False, None, None
 
+    def owns_account_build(self, user_id: str, session_id: str) -> bool:
+        """Verify persisted ownership even when another server deleted a cached build."""
+        exists, _, owner = (
+            self._store.ownership(session_id)
+            if self._store is not None
+            else self.get_ownership(session_id)
+        )
+        return exists and bool(user_id) and owner == user_id
+
     def user_build_limit(self) -> int:
         """계정당 저장 가능한 빌드 수 상한을 반환한다."""
         return (
@@ -1563,15 +1685,7 @@ class WebSessionManager:
         action: str | None = None,
     ) -> Iterator[tuple[Engine, BuildSnapshot, str]]:
         """Keep a composite change, its response and the durable write under one lock."""
-        with self.use_engine(session) as engine:
-            if expected_revision is not None:
-                if type(expected_revision) is not int or expected_revision < 0:
-                    raise ValueError("expectedRevision은 0 이상의 정수여야 합니다")
-                if expected_revision != session.history.revision:
-                    raise HistoryConflict(
-                        "stale_revision",
-                        "다른 편집이 먼저 적용됐습니다. 최신 빌드를 다시 불러오세요",
-                    )
+        with self.use_engine(session, expected_revision=expected_revision) as engine:
             previous = session.checkpoint()
             if action == "tree.batch" and session.engine_tree_stamp != _tree_data_stamp(
                 session.game, previous.tree_version
@@ -2041,7 +2155,7 @@ class WebSessionManager:
                 stamp = _initial_tree_stamp(game, version, versions_stamp)
                 engine.new_build("prewarm")
                 if not cat_ready:
-                    cat_data = {
+                    cat_data: dict[str, Any] = {
                         "game": engine.game,
                         "info": engine.info,
                         "classes": engine.classes(),
@@ -2168,13 +2282,28 @@ class WebSessionManager:
                     if flavour_ko:
                         item["flavourTextKo"] = flavour_ko
 
+    @contextmanager
+    def _comparison_worker(self, session: WebSession) -> Iterator[Engine]:
+        # Never hold a visitor's lock while waiting for an independent worker.
+        deadline = time.monotonic() + self._admission_timeout
+        self.release_worker_slot(reserve=1, exclude_sid=session.session_id)
+        with Engine.worker_admission(deadline, wait=True):
+            worker = self._engine_factory(session.game)
+        with worker:
+            yield worker
+
     def compare_item(
-        self, session: WebSession, raw: str, slot: str | None = None
+        self,
+        session: WebSession,
+        raw: str,
+        slot: str | None = None,
+        *,
+        no_input_cache: bool = False,
     ) -> dict[str, Any]:
         """Measure an item on one build revision without equipping it on the live session."""
         stats = tuple(_ITEM_STATS.values())
         with self.use_engine(session) as engine:
-            parsed = engine.preview_item(raw, slot)
+            parsed = engine.preview_item(raw, slot, no_input_cache=no_input_cache)
             selected = parsed["slot"]
             item = parsed["item"]
             current = parsed["currentItem"]
@@ -2182,14 +2311,15 @@ class WebSessionManager:
             if not _needs_equipped_item(parsed):
                 try:
                     comparison = engine.what_if(
-                        [{"item": {"slot": selected, "raw": raw}}], stats=stats
+                        [{"item": {"slot": selected, "raw": raw}}],
+                        stats=stats,
+                        no_input_cache=no_input_cache,
                     )
                 except EngineCommandError as exc:
                     if exc.code != "unsupported_what_if":
                         raise
             if comparison is None:
-                xml, name = engine.save_xml(), session.name
-                stamp = session.engine_tree_stamp
+                snapshot = _ItemSnapshot.capture(session, engine)
                 before = _item_stats(engine.evaluate(stats)["stats"])
             else:
                 before = _item_stats(comparison["base"]["stats"])
@@ -2197,12 +2327,8 @@ class WebSessionManager:
 
         displaced: list[str] = []
         if comparison is None:
-            # Never hold a visitor's lock while waiting for an independent worker.
-            self.release_worker_slot(reserve=1, exclude_sid=session.session_id)
-            with self._engine_factory(session.game) as preview:
-                loaded = preview.load_xml(xml, name)
-                if _tree_data_stamp(session.game, loaded["treeVersion"]) != stamp:
-                    raise HistoryConflict("tree_data_changed", _TREE_CHANGED)
+            with self._comparison_worker(session) as preview:
+                snapshot.restore(preview)
                 changed = preview.equip(selected, raw=raw)
                 item = changed["item"]
                 item.pop("id", None)  # The temporary worker's ID is not a live item.
@@ -2223,6 +2349,129 @@ class WebSessionManager:
                 "displaced": displaced,
             }
         )
+
+    def compare_item_slots(
+        self,
+        session: WebSession,
+        raw: str,
+        *,
+        expected_revision: int | None = None,
+        slots: list[str] | None = None,
+        max_slots: int = 2,
+        no_input_cache: bool = True,
+        revalidate: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Measure independent replacements of a normalized item on one revision."""
+        if type(max_slots) is not int or not 1 <= max_slots <= 2:
+            raise ValueError("maxSlots는 1 또는 2여야 합니다")
+        if slots is not None and not 1 <= len(set(slots)) == len(slots) <= max_slots:
+            raise ValueError(
+                "slots는 maxSlots 이내의 중복 없는 슬롯 이름 배열이어야 합니다"
+            )
+
+        previews: dict[str, dict[str, Any]] = {}
+        rows: dict[str, dict[str, Any]] = {}
+        candidates: list[str] = []
+        with self.use_engine(
+            session, expected_revision=expected_revision, revalidate=revalidate
+        ) as engine:
+            revision = session.history.revision
+            version = session.summary_cache["treeVersion"]
+            if slots is None:
+                first = engine.preview_item(raw, no_input_cache=no_input_cache)
+                candidates = first["candidateSlots"]
+                previews[first["slot"]] = first
+                slots = (
+                    candidates[:max_slots]
+                    if first["item"]["type"] == "Ring"
+                    else [first["slot"]]
+                )
+            for slot in slots:
+                if slot in previews:
+                    continue
+                try:
+                    parsed = engine.preview_item(
+                        raw, slot, no_input_cache=no_input_cache
+                    )
+                except EngineCommandError as exc:
+                    if exc.code not in {"invalid_slot", "invalid_item"}:
+                        raise
+                    rows[slot] = _slot_error(slot, exc.code)
+                    if not candidates and isinstance(exc.details, dict):
+                        candidates = exc.details.get("candidateSlots", [])
+                else:
+                    previews[slot] = parsed
+                    candidates = parsed["candidateSlots"]
+
+            simulated: list[str] = []
+            fallback: list[str] = []
+            for slot, parsed in previews.items():
+                if _needs_equipped_item(parsed):
+                    fallback.append(slot)
+                else:
+                    simulated.append(slot)
+            if simulated:
+                if revalidate:
+                    revalidate()
+                comparison = engine.what_if(
+                    [{"item": {"slot": slot, "raw": raw}} for slot in simulated],
+                    stats=_SLOT_STATS,
+                    per_case_status=True,
+                    no_input_cache=no_input_cache,
+                )
+                base = comparison["base"]["stats"]
+                for slot, result in zip(simulated, comparison["results"], strict=True):
+                    refusal = case_refusal(
+                        result,
+                        expected={
+                            "invalid_slot",
+                            "invalid_item",
+                            "unsupported_what_if",
+                        },
+                    )
+                    if refusal is None:
+                        rows[slot] = _slot_result(previews[slot], base, result["stats"])
+                    elif result["code"] == "unsupported_what_if":
+                        fallback.append(slot)
+                    else:
+                        rows[slot] = _slot_error(slot, result["code"])
+            if fallback:
+                snapshot = _ItemSnapshot.capture(session, engine)
+                if not simulated:
+                    base = engine.evaluate(_SLOT_STATS)["stats"]
+
+        if fallback:
+            if revalidate:
+                revalidate()
+            with self._comparison_worker(session) as worker:
+                for slot in fallback:
+                    if revalidate:
+                        revalidate()
+                    snapshot.restore(worker)
+                    try:
+                        changed = worker.equip(slot, raw=raw)
+                    except EngineCommandError as exc:
+                        if exc.code not in {"invalid_slot", "invalid_item"}:
+                            raise
+                        rows[slot] = _slot_error(slot, exc.code)
+                    else:
+                        after = worker.evaluate(_SLOT_STATS)["stats"]
+                        rows[slot] = _slot_result(previews[slot], base, after, changed)
+        response = {
+            "game": session.game,
+            "revision": revision,
+            "treeVersion": version,
+            "candidateSlots": candidates,
+            "results": [rows[slot] for slot in slots],
+        }
+        unsupported = dict.fromkeys(
+            line
+            for parsed in previews.values()
+            for line in parsed["item"]["unsupportedLines"]
+        )
+        if unsupported:
+            response["unsupportedLines"] = list(unsupported)
+        return _clean_json(response)
 
     def slot_detail(self, session: WebSession, slot: str) -> dict[str, Any]:
         """Read the equipped item and its socketable choices from one build state."""

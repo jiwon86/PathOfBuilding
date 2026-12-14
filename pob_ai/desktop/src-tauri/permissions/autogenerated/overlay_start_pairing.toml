@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-start-pairing"
+description = "Enables the overlay_start_pairing command without any pre-configured scope."
+commands.allow = ["overlay_start_pairing"]
+
+[[permission]]
+identifier = "deny-overlay-start-pairing"
+description = "Denies the overlay_start_pairing command without any pre-configured scope."
+commands.deny = ["overlay_start_pairing"]

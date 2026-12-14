@@ -114,6 +114,11 @@ const AdminDashboard = lazyWithRecovery(() =>
   import("./components/AdminDashboard").then((mod) => ({ default: mod.AdminDashboard })),
 );
 
+// 데스크톱 오버레이 기기 페어링 승인 화면도 /overlay/pair 진입 시에만 지연 로드
+const OverlayPairPage = lazyWithRecovery(() =>
+  import("./overlay/OverlayPairPage").then((mod) => ({ default: mod.OverlayPairPage })),
+);
+
 const DbWorkspace = lazyWithRecovery(() => import("./db/DbWorkspace"));
 const GuideDirectoryPage = lazyWithRecovery(() => import("./guides/GuideDirectoryPage"));
 const GuideReaderPage = lazyWithRecovery(() => import("./guides/GuideReaderPage"));
@@ -213,6 +218,12 @@ function isAdminLocation(): boolean {
   return p === "/admin" || p.startsWith("/admin/");
 }
 
+function isOverlayPairLocation(): boolean {
+  if (typeof window === "undefined") return false;
+  const p = window.location.pathname;
+  return p === "/overlay/pair" || p.startsWith("/overlay/pair/");
+}
+
 type TabId = WorkspaceTabId;
 
 function isEditableEventTarget(target: EventTarget | null): boolean {
@@ -247,12 +258,29 @@ function pctBar(unreserved: unknown, total: unknown): number {
 
 export const App: React.FC = () => {
   const [adminRoute, setAdminRoute] = useState<boolean>(() => isAdminLocation());
+  const [overlayPairRoute, setOverlayPairRoute] = useState<boolean>(() => isOverlayPairLocation());
 
   useEffect(() => {
-    const onPop = () => setAdminRoute(isAdminLocation());
+    const onPop = () => {
+      setAdminRoute(isAdminLocation());
+      setOverlayPairRoute(isOverlayPairLocation());
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+
+  if (overlayPairRoute) {
+    return (
+      <Suspense fallback={<div className="route-loading-fallback" role="status"><Loader2 size={20} className="spin" /><span>기기 연결 화면을 여는 중…</span></div>}>
+        <OverlayPairPage
+          onExit={() => {
+            window.history.pushState(null, "", "/");
+            setOverlayPairRoute(false);
+          }}
+        />
+      </Suspense>
+    );
+  }
 
   if (adminRoute) {
     return (
@@ -1984,7 +2012,7 @@ const MainApp: React.FC = () => {
     const path = location.pathname + location.search;
     setAddress(path);
     closeKeywordPopups();
-    if (isDbPath(location.pathname) || isGuidesPath(location.pathname) || isAdminLocation()) return;
+    if (isDbPath(location.pathname) || isGuidesPath(location.pathname) || isAdminLocation() || isOverlayPairLocation()) return;
     const sid = parseSessionIdFromLocation();
     if (sid && sid !== latestStateRef.current?.sessionId) {
       setRestoringKind("session");

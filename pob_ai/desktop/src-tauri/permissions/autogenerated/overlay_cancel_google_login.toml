@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-cancel-google-login"
+description = "Enables the overlay_cancel_google_login command without any pre-configured scope."
+commands.allow = ["overlay_cancel_google_login"]
+
+[[permission]]
+identifier = "deny-overlay-cancel-google-login"
+description = "Denies the overlay_cancel_google_login command without any pre-configured scope."
+commands.deny = ["overlay_cancel_google_login"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-compare-slots"
+description = "Enables the overlay_compare_slots command without any pre-configured scope."
+commands.allow = ["overlay_compare_slots"]
+
+[[permission]]
+identifier = "deny-overlay-compare-slots"
+description = "Denies the overlay_compare_slots command without any pre-configured scope."
+commands.deny = ["overlay_compare_slots"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-lookup-economy"
+description = "Enables the overlay_lookup_economy command without any pre-configured scope."
+commands.allow = ["overlay_lookup_economy"]
+
+[[permission]]
+identifier = "deny-overlay-lookup-economy"
+description = "Denies the overlay_lookup_economy command without any pre-configured scope."
+commands.deny = ["overlay_lookup_economy"]

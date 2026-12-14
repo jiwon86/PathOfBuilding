@@ -1,18 +1,41 @@
-// 인게임 Ctrl+C 아이템 텍스트를 붙여넣어, 장착하기 전에 DPS·EHP·생명력·에너지 보호막·저항 변화를 비교하는 모달
+// 인게임 Ctrl+C / Ctrl+Alt+C 한·영 아이템 텍스트의 시세·가치 판단을 최우선으로 제공하고,
+// 유저가 필요할 때 [내 빌드 장착 비교]를 클릭한 경우에만 PoB 슬롯 비교·툴팁 Diff·장착 기능을 실행하는 모달.
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, ArrowRight, ClipboardPaste, Loader2, X } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronUp, Loader2, X } from "lucide-react";
 import { ApiError, api, formatApiError } from "../api";
 import { useI18n } from "../i18n";
-import type { BuildState, GameId, ItemCompareResponse, ItemCompareStats, ItemSummary } from "../types";
+import type {
+  BuildState,
+  ClipboardNormalizationReport,
+  EconomyLookupKind,
+  EconomyLookupResponse,
+  GameId,
+  ItemCompareResponse,
+  ItemCompareSlotsResponse,
+  ItemCompareStats,
+  ItemSummary,
+} from "../types";
+import {
+  looksLikeItemClipboard,
+  parseItemClipboard,
+  type ParsedClipboardItem,
+} from "../overlay/itemClipboardParser";
+import { evaluateItemDecision, type ResistElement } from "../overlay/itemDecisionRules";
+import {
+  ItemDecisionCard,
+  SlotImpactGrid,
+  fmtSlotDeltaLine,
+  type EconomyCardState,
+} from "../overlay/ItemDecisionCard";
 import { diffItemMods, type ItemModDiff } from "./itemModDiff";
 import { PoeItemTooltip, type PlayerRequirementContext } from "./PoeTooltip";
 import { SlotSilhouette } from "./SlotSilhouette";
 
-/** 인게임 Ctrl+C 아이템 텍스트는 "Item Class:" 또는 "Rarity:" 줄을 가진다. */
+/** 인게임 Ctrl+C / Ctrl+Alt+C 한·영 아이템 텍스트인지 판별한다. */
 export function looksLikeItemText(text: string): boolean {
-  return /^(?:Item Class|Rarity):/m.test(text);
+  return looksLikeItemClipboard(text);
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -22,7 +45,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return target.isContentEditable || Boolean(target.closest("[contenteditable='true']"));
 }
 
-// 다른 모달(가져오기·내보내기·피드백)이 떠 있으면 붙여넣기는 그 모달의 몫이다. 이 비교 모달 자신은 예외.
+// 다른 모달(가져오기·내보내기·피드백)이 떠 있으면 붙여넣기는 그 모달의 몫이다. 이 모달 자신은 예외.
 function anotherModalIsOpen(): boolean {
   return Array.from(document.querySelectorAll(".modal-backdrop")).some(
     (backdrop) => !backdrop.querySelector(".item-cmp-card"),
@@ -50,6 +73,7 @@ export function useItemTextPaste(onItemText: (text: string) => void, enabled = t
 }
 
 type StatKind = "big" | "int" | "res";
+type ModalView = "price" | "compare";
 
 interface StatCard {
   key: keyof ItemCompareStats;
@@ -81,8 +105,6 @@ function fmtStatValue(value: number, kind: StatKind): string {
   return Math.round(value).toLocaleString();
 }
 
-// 보이는 단위로 반올림한 변화량으로 색을 정한다: 0은 중립, 양수 초록, 음수 빨강.
-// pct는 서버가 계산한 퍼센트 값이다(5.3 = +5.3%, 기준값이 0이면 null).
 function fmtStatDelta(
   delta: number,
   kind: StatKind,
@@ -101,7 +123,6 @@ function fmtStatDelta(
 
 interface CompareError {
   message: string;
-  /** PoB가 계산하지 못하는 아이템 줄 (unsupported_modifier) */
   lines: string[];
 }
 
@@ -109,9 +130,41 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
 
-// 비교 API 고유의 오류 코드는 서버 문구가 한 언어뿐이라 여기서 두 언어로 바꾼다. 나머지는 공통 처리.
+function extractNormalizationFromError(err: unknown): ClipboardNormalizationReport | null {
+  if (!(err instanceof ApiError)) return null;
+  const norm = err.details?.normalization;
+  if (!norm || typeof norm !== "object") return null;
+  const rec = norm as Record<string, unknown>;
+  if (rec.status !== "ok" && rec.status !== "partial" && rec.status !== "blocked") return null;
+  return {
+    detectedLang: rec.detectedLang === "ko" ? "ko" : "en",
+    usedStatBridge: typeof rec.usedStatBridge === "boolean" ? rec.usedStatBridge : undefined,
+    status: rec.status,
+    normalizedRaw: typeof rec.normalizedRaw === "string" ? rec.normalizedRaw : null,
+    lines: Array.isArray(rec.lines) ? (rec.lines as ClipboardNormalizationReport["lines"]) : [],
+    unresolvedLines: stringList(rec.unresolvedLines),
+  };
+}
+
 function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => string): CompareError {
   if (err instanceof ApiError) {
+    if (err.code === "item_normalization_blocked") {
+      const norm = extractNormalizationFromError(err);
+      return {
+        message: isKo
+          ? "일부 한글 옵션이 모호하거나 사전에 없어 추측 계산을 중단했습니다. 아래 미반영 옵션을 확인하거나 인게임에서 Ctrl+Alt+C로 복사해 보세요."
+          : "Some Korean item lines are ambiguous or unsupported, so calculation was stopped instead of guessing.",
+        lines: norm?.unresolvedLines ?? [],
+      };
+    }
+    if (err.status === 409) {
+      return {
+        message: isKo
+          ? "빌드가 방금 변경되어 비교 기준이 어긋났습니다. 다시 비교를 실행해 주세요."
+          : "The build changed while comparing. Run compare again against the latest build.",
+        lines: [],
+      };
+    }
     if (err.code === "unsupported_modifier") {
       return {
         message: isKo
@@ -123,8 +176,8 @@ function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => 
     if (err.code === "invalid_item") {
       return {
         message: isKo
-          ? "PoB가 이 아이템의 베이스를 알아보지 못했습니다. 인게임에서 Ctrl+C로 복사한 영문 아이템 텍스트인지 확인해 주세요."
-          : "Path of Building does not recognise this item's base. Check that it is the item text copied in game with Ctrl+C.",
+          ? "PoB가 이 아이템의 베이스를 알아보지 못했습니다. 인게임에서 Ctrl+C 또는 Ctrl+Alt+C로 복사한 한글·영문 텍스트인지 확인해 주세요."
+          : "Path of Building does not recognise this item's base. Check that it is copied in game with Ctrl+C or Ctrl+Alt+C.",
         lines: [],
       };
     }
@@ -145,7 +198,34 @@ function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => 
   return { message: formatApiError(err, isKo), lines: [] };
 }
 
-// 장비 탭과 같은 PoE 툴팁(아이템 아트·프레임·번역·소켓·룬·옵션·키워드 밑줄)으로 한 쪽 아이템을 그린다.
+/** 화폐·룬·영혼핵·젬·미확인 아이템은 장비 슬롯 비교 대상이 아니다. */
+function isNonEquippableItem(parsed: ParsedClipboardItem | null): boolean {
+  if (!parsed) return true;
+  if (parsed.unidentified) return true;
+  if (parsed.rarity === "currency" || parsed.rarity === "gem") return true;
+  return (
+    parsed.category === "currency" ||
+    parsed.category === "rune" ||
+    parsed.category === "soul_core" ||
+    parsed.category === "gem"
+  );
+}
+
+/** poe.ninja 참고 시세 조회가 유효한 품목인지 판별한다(고유 장비 또는 화폐·징조·에센스·룬·영혼핵 등 교환 품목). */
+function resolveEconomyQueryKind(parsed: ParsedClipboardItem | null): EconomyLookupKind | null {
+  if (!parsed || parsed.unidentified) return null;
+  if (parsed.rarity === "unique") return "unique";
+  if (
+    parsed.rarity === "currency" ||
+    parsed.category === "currency" ||
+    parsed.category === "rune" ||
+    parsed.category === "soul_core"
+  ) {
+    return "exchange";
+  }
+  return null;
+}
+
 const CompareItemColumn: React.FC<{
   game: GameId;
   label: string;
@@ -177,13 +257,15 @@ const CompareItemColumn: React.FC<{
   );
 };
 
+// 게임별 현재 활성 리그 캐시(실패 시 null은 캐시하지 않아 다음 열기에서 재시도 가능)
+const activeLeagueCache: Partial<Record<GameId, string>> = {};
+
 interface Props {
   state: BuildState;
   busy: boolean;
-  /** 모달 밖에서 붙여넣은 텍스트. seq가 바뀔 때마다 새 붙여넣기로 보고 바로 비교한다(빈 텍스트면 입력만 기다림). */
+  /** 모달 밖에서 붙여넣은 텍스트. seq가 바뀔 때마다 새 아이템으로 보고 시세 판단을 즉시 연다. */
   pasted: { text: string; seq: number };
   slotLabel: (slot: string) => string;
-  /** 요구 레벨·능력치 충족 여부를 툴팁에 표시하기 위한 캐릭터 정보 */
   playerContext: PlayerRequirementContext;
   prepareBuild?: (expectedRevision?: number) => Promise<BuildState>;
   onEquipped: (next: BuildState) => void;
@@ -200,64 +282,333 @@ export const ItemCompareModal: React.FC<Props> = ({
   onEquipped,
   onClose,
 }) => {
-  const { isKo, t } = useI18n();
+  const { lang, isKo, t } = useI18n();
   const [text, setText] = useState(pasted.text);
+  const [activeView, setActiveView] = useState<ModalView>("price");
+  const [rawEditorOpen, setRawEditorOpen] = useState(!looksLikeItemClipboard(pasted.text));
+
+  // 온디맨드 내 빌드 비교 결과 상태 (유저가 [내 빌드 장착 비교]를 클릭할 때만 채워진다)
   const [result, setResult] = useState<ItemCompareResponse | null>(null);
-  const modDiff = useMemo(
-    () => result ? diffItemMods(result.currentItem, result.item) : undefined,
-    [result],
-  );
+  const [slotsResult, setSlotsResult] = useState<ItemCompareSlotsResponse | null>(null);
+  const [blockedNorm, setBlockedNorm] = useState<ClipboardNormalizationReport | null>(null);
+  const [verifiedEquipRaw, setVerifiedEquipRaw] = useState<string | null>(null);
   const [comparedText, setComparedText] = useState<string | null>(null);
-  // 비교할 때의 빌드 리비전. 모달이 열린 채 Ctrl+Z/Ctrl+Y로 빌드가 바뀌면 결과를 낡은 것으로 본다.
   const [comparedRevision, setComparedRevision] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [equipping, setEquipping] = useState(false);
-  // 받은 오류를 그대로 두고 그릴 때 문구로 바꾼다(언어를 바꾸면 문구도 따라 바뀜).
   const [error, setError] = useState<{ cause: unknown } | null>(null);
+  const [normOpen, setNormOpen] = useState(true);
+
+  const [economyState, setEconomyState] = useState<EconomyCardState | null>(null);
+  const [artUrl, setArtUrl] = useState<string | null>(null);
+  const [activeLeague, setActiveLeague] = useState<string | null>(
+    () => activeLeagueCache[state.game] ?? null,
+  );
+
   const requestSeq = useRef(0);
+  const economySeq = useRef(0);
+  const iconSeq = useRef(0);
   const handledPaste = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const revision = state.history?.revision ?? null;
 
-  // 늦게 도착한 이전 요청의 응답은 버린다(슬롯 칩을 연달아 누르거나 새로 붙여넣은 경우).
-  const compare = useCallback(
-    async (itemText: string, slot?: string) => {
+  // 1) 클라이언트 즉시 파싱 (< 1ms) — 시세 판단 화면은 서버 대기 없이 즉시 열린다.
+  const parsed = useMemo(
+    () => (looksLikeItemClipboard(text) ? parseItemClipboard(text) : null),
+    [text],
+  );
+  const equippable = Boolean(parsed && !isNonEquippableItem(parsed));
+
+  const lockedResistances = useMemo<ResistElement[]>(() => {
+    const locked = new Set<ResistElement>();
+    const s = state.stats ?? {};
+    if (Number(s.FireResist ?? 75) < 75) locked.add("fire");
+    if (Number(s.ColdResist ?? 75) < 75) locked.add("cold");
+    if (Number(s.LightningResist ?? 75) < 75) locked.add("lightning");
+    if (Number(s.ChaosResist ?? 75) < 75) locked.add("chaos");
+    const activeEntry = slotsResult?.results.find((r) => r.slot === result?.slot) ?? slotsResult?.results[0];
+    const afterGap = activeEntry?.resistGap?.after;
+    if (afterGap) {
+      if ((afterGap.fire?.missing ?? 0) > 0) locked.add("fire");
+      if ((afterGap.cold?.missing ?? 0) > 0) locked.add("cold");
+      if ((afterGap.lightning?.missing ?? 0) > 0) locked.add("lightning");
+      if ((afterGap.chaos?.missing ?? 0) > 0) locked.add("chaos");
+    }
+    return Array.from(locked);
+  }, [state.stats, slotsResult, result?.slot]);
+
+  const decision = useMemo(
+    () => (parsed ? evaluateItemDecision(parsed, { lockedResistances }) : null),
+    [parsed, lockedResistances],
+  );
+
+  const modDiff = useMemo(
+    () => (result ? diffItemMods(result.currentItem, result.item) : undefined),
+    [result],
+  );
+
+  // 현재 게임의 활성 리그명 조회 (희귀·마법 거래소 링크가 Standard로 폴백되지 않도록 정직하게 연결)
+  useEffect(() => {
+    const cached = activeLeagueCache[state.game];
+    if (cached) {
+      setActiveLeague(cached);
+      return;
+    }
+    setActiveLeague(null);
+    const ctrl = new AbortController();
+    void api
+      .economyLeagues(state.game, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        const league = res.defaultLeague?.trim() || null;
+        if (league) activeLeagueCache[state.game] = league;
+        setActiveLeague(league);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setActiveLeague(null);
+      });
+    return () => ctrl.abort();
+  }, [state.game]);
+
+  // poe.ninja 공개 참고 시세 비동기 조회 (원본 아이템 상태 기준으로 정직하게 조회; 검색 필터와 분리)
+  const fetchEconomy = useCallback(
+    async (
+      itemParsed: ParsedClipboardItem,
+      override?: { name?: string | null; base?: string | null },
+    ): Promise<EconomyLookupResponse | null> => {
+      const kind = resolveEconomyQueryKind(itemParsed);
+      if (!kind) {
+        economySeq.current += 1;
+        setEconomyState(null);
+        return null;
+      }
+      const queryName = (override?.name || itemParsed.name || itemParsed.baseType).trim();
+      if (!queryName) {
+        economySeq.current += 1;
+        setEconomyState(null);
+        return null;
+      }
+      // 한글 고유는 EconomyService._canonical이 이름으로 바로 매칭하므로 불필요한 한글 base 오탐을 피한다.
+      const queryBase =
+        kind === "unique"
+          ? override?.base?.trim() ||
+            (itemParsed.lang === "en" && itemParsed.baseType && itemParsed.baseType !== queryName
+              ? itemParsed.baseType.trim()
+              : undefined)
+          : undefined;
+      const effectiveCorrupted = kind === "unique" ? itemParsed.corrupted : undefined;
+      const seq = ++economySeq.current;
+      setEconomyState({ loading: true, data: null, error: null });
+      try {
+        const data = await api.lookupEconomy(state.game, {
+          name: queryName,
+          kind,
+          base: queryBase,
+          corrupted: effectiveCorrupted,
+        });
+        if (seq !== economySeq.current) return null;
+        setEconomyState({ loading: false, data, error: null });
+        return data;
+      } catch (err) {
+        if (seq !== economySeq.current) return null;
+        setEconomyState({ loading: false, data: null, error: formatApiError(err, isKo) });
+        return null;
+      }
+    },
+    [state.game, isKo],
+  );
+
+  // PoB 엔진 호출 없이 로컬 ItemAssets에서 아이템 아트워크 URL 즉시 조회
+  const fetchItemIcon = useCallback(
+    async (itemParsed: ParsedClipboardItem) => {
+      const seq = ++iconSeq.current;
+      const kind =
+        itemParsed.rarity === "gem" || itemParsed.category === "gem"
+          ? "gem"
+          : itemParsed.category === "rune"
+            ? "rune"
+            : itemParsed.category === "soul_core"
+              ? "soul_core"
+              : itemParsed.rarity === "currency" || itemParsed.category === "currency"
+                ? "currency"
+                : itemParsed.rarity === "unique"
+                  ? "unique"
+                  : "equipment";
+      try {
+        const res = await api.resolveItemIcon(state.game, {
+          name: itemParsed.name || undefined,
+          base: itemParsed.baseType || undefined,
+          rarity: itemParsed.rarity,
+          kind,
+        });
+        if (seq !== iconSeq.current) return;
+        setArtUrl(res.iconUrl ?? null);
+      } catch {
+        if (seq !== iconSeq.current) return;
+        setArtUrl(null);
+      }
+    },
+    [state.game],
+  );
+
+  // 새 아이템 진입 시: 시세 판단을 기본으로 즉시 열고, 이전 비교 결과는 비워 둔다(비교는 클릭 시 온디맨드 실행).
+  const startPriceCheck = useCallback(
+    (itemText: string) => {
+      const trimmed = itemText.trim();
+      setText(itemText);
+      requestSeq.current += 1;
+      setLoading(false);
+      setError(null);
+      setResult(null);
+      setSlotsResult(null);
+      setBlockedNorm(null);
+      setVerifiedEquipRaw(null);
+      setComparedText(null);
+      setComparedRevision(null);
+      setActiveView("price");
+
+      if (!trimmed || !looksLikeItemClipboard(trimmed)) {
+        economySeq.current += 1;
+        iconSeq.current += 1;
+        setEconomyState(null);
+        setArtUrl(null);
+        setRawEditorOpen(true);
+        return;
+      }
+
+      setRawEditorOpen(false);
+      setArtUrl(null);
+      const itemParsed = parseItemClipboard(trimmed);
+      void fetchEconomy(itemParsed);
+      void fetchItemIcon(itemParsed);
+    },
+    [fetchEconomy, fetchItemIcon],
+  );
+
+  // 온디맨드 내 빌드 비교: 유저가 [내 빌드 장착 비교] 탭/버튼을 클릭할 때만 호출한다.
+  const runBuildCompare = useCallback(
+    async (itemText: string, slot?: string, keepSlotsSnapshot = false) => {
       if (!itemText.trim()) return;
+      const itemParsed = looksLikeItemClipboard(itemText) ? parseItemClipboard(itemText) : null;
+      if (isNonEquippableItem(itemParsed)) return;
       const seq = ++requestSeq.current;
+
       setLoading(true);
       setError(null);
+      if (!keepSlotsSnapshot) {
+        setBlockedNorm(null);
+      }
+
       try {
         const prepared = prepareBuild ? await prepareBuild() : null;
         const atRevision = prepared?.history?.revision ?? revision;
         if (seq !== requestSeq.current) return;
-        const res = await api.compareItem(state.sessionId, slot ? { itemText, slot } : { itemText });
+
+        if (slot && keepSlotsSnapshot) {
+          const rawForSingle = verifiedEquipRaw || itemText;
+          const res = await api.compareItem(state.sessionId, { itemText: rawForSingle, slot });
+          if (seq !== requestSeq.current) return;
+          setResult(res);
+          setVerifiedEquipRaw(res.item.rawText || rawForSingle);
+          setComparedText(itemText);
+          setComparedRevision(atRevision);
+          return;
+        }
+
+        const slotsRes = await api.compareItemSlots(state.sessionId, {
+          raw: itemText,
+          expectedRevision: atRevision ?? undefined,
+          ...(slot ? { slots: [slot] } : { maxSlots: 2 }),
+          noInputCache: true,
+        });
         if (seq !== requestSeq.current) return;
-        setResult(res);
+        setSlotsResult(slotsRes);
+        setBlockedNorm(null);
+
+        const okEntries = slotsRes.results.filter((entry) => entry.ok);
+        // 한글 고유 시세가 아직 비어 있다면 서버가 확정한 영문 이름/베이스로 보강한다.
+        if (
+          itemParsed &&
+          itemParsed.lang === "ko" &&
+          resolveEconomyQueryKind(itemParsed) === "unique" &&
+          !economyState?.data?.available
+        ) {
+          const matchedItem = okEntries[0]?.item ?? slotsRes.results[0]?.item;
+          if (matchedItem?.name) {
+            void fetchEconomy(itemParsed, {
+              name: matchedItem.name,
+              base: matchedItem.base ?? null,
+            });
+          }
+        }
+
+        const verifiedRaw = slotsRes.normalization?.normalizedRaw?.trim() || itemText;
+        setVerifiedEquipRaw(verifiedRaw);
+
+        if (okEntries.length === 0) {
+          setResult(null);
+          setComparedText(itemText);
+          setComparedRevision(slotsRes.revision ?? atRevision);
+          const firstErr = slotsRes.results[0];
+          setError({
+            cause: new ApiError(
+              firstErr?.errorMessage || "장착 가능한 활성 슬롯이 없습니다.",
+              400,
+              firstErr?.errorCode ?? "invalid_slot",
+              { candidateSlots: slotsRes.candidateSlots },
+            ),
+          });
+          return;
+        }
+
+        const chosenEntry = slot
+          ? (okEntries.find((e) => e.slot === slot) ?? okEntries[0])
+          : okEntries.reduce((best, cur) =>
+              (cur.delta?.dps ?? Number.NEGATIVE_INFINITY) >
+              (best.delta?.dps ?? Number.NEGATIVE_INFINITY)
+                ? cur
+                : best,
+            );
+
+        const singleRes = await api.compareItem(state.sessionId, {
+          itemText: verifiedRaw,
+          slot: chosenEntry.slot,
+        });
+        if (seq !== requestSeq.current) return;
+        setResult(singleRes);
+        setVerifiedEquipRaw(singleRes.item.rawText || verifiedRaw);
         setComparedText(itemText);
-        setComparedRevision(atRevision);
+        setComparedRevision(slotsRes.revision ?? atRevision);
       } catch (err) {
         if (seq !== requestSeq.current) return;
+        const normFromErr = extractNormalizationFromError(err);
+        if (normFromErr) {
+          setBlockedNorm(normFromErr);
+          setSlotsResult(null);
+        }
         setResult(null);
         setComparedText(null);
+        setVerifiedEquipRaw(null);
         setError({ cause: err });
       } finally {
         if (seq === requestSeq.current) setLoading(false);
       }
     },
-    [state.sessionId, revision, prepareBuild],
+    [state.sessionId, revision, prepareBuild, fetchEconomy, verifiedEquipRaw, economyState?.data?.available],
   );
 
+  // 모달이 열린 상태에서도 새 Ctrl+V 시세 조회가 바로 동작하도록 처리한다.
   useEffect(() => {
     if (handledPaste.current === pasted.seq) return;
     handledPaste.current = pasted.seq;
     if (!pasted.text) {
+      setRawEditorOpen(true);
       textareaRef.current?.focus();
       return;
     }
-    setText(pasted.text);
-    void compare(pasted.text);
-  }, [pasted.seq, pasted.text, compare]);
+    startPriceCheck(pasted.text);
+  }, [pasted.seq, pasted.text, startPriceCheck]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -267,26 +618,49 @@ export const ItemCompareModal: React.FC<Props> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose, equipping]);
 
-  const textChanged = result !== null && comparedText !== text;
-  const buildChanged = result !== null && comparedRevision !== revision;
+  const textChanged = (result !== null || slotsResult !== null) && comparedText !== text;
+  const buildChanged = (result !== null || slotsResult !== null) && comparedRevision !== revision;
   const stale = textChanged || buildChanged;
+
+  const handleOpenCompareView = () => {
+    if (!equippable) return;
+    setActiveView("compare");
+    const needsCompute = !result || stale;
+    if (needsCompute && !loading) {
+      void runBuildCompare(text);
+    }
+  };
 
   const handleTextareaPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const pastedText = e.clipboardData.getData("text/plain");
     if (!looksLikeItemText(pastedText)) return;
     e.preventDefault();
-    setText(pastedText);
-    void compare(pastedText);
+    startPriceCheck(pastedText);
   };
 
-  // 비교에 쓴 원문(서버가 rawText로 그대로 돌려줌)을 비교한 슬롯에 장착한다.
+  const handleSelectSlot = useCallback(
+    (slot: string) => {
+      if (loading || textChanged || !comparedText) return;
+      if (slot === result?.slot && !buildChanged) return;
+      const keepSnapshot = Boolean(slotsResult && !buildChanged);
+      void runBuildCompare(comparedText, slot, keepSnapshot);
+    },
+    [loading, textChanged, comparedText, result?.slot, buildChanged, slotsResult, runBuildCompare],
+  );
+
   const handleEquip = async () => {
-    if (!result || stale || equipping || busy) return;
+    if (!result || stale || equipping || busy || blockedNorm) return;
+    const equipRaw = result.item.rawText || verifiedEquipRaw;
+    if (!equipRaw) return;
     setEquipping(true);
     setError(null);
     try {
       if (prepareBuild) await prepareBuild(comparedRevision ?? undefined);
-      const next = await api.equipItem(state.sessionId, { slot: result.slot, raw: result.item.rawText });
+      const next = await api.equipItem(state.sessionId, {
+        slot: result.slot,
+        raw: equipRaw,
+        expectedRevision: comparedRevision ?? undefined,
+      });
       onEquipped(next);
       onClose();
     } catch (err) {
@@ -295,8 +669,43 @@ export const ItemCompareModal: React.FC<Props> = ({
     }
   };
 
+  const candidateSlots = result?.candidateSlots ?? slotsResult?.candidateSlots ?? [];
   const displacedList = result ? result.displaced.map(slotLabel).join(", ") : "";
   const errorView = error ? compareError(error.cause, isKo, slotLabel) : null;
+
+  const displayPastedItem = useMemo(() => {
+    if (!result) return null;
+    if (
+      parsed?.name &&
+      (result.item.name === "Rare Item" || result.item.title === "Rare Item") &&
+      parsed.name !== parsed.baseType
+    ) {
+      return {
+        ...result.item,
+        name: parsed.name,
+        title: parsed.name,
+      };
+    }
+    return result.item;
+  }, [result, parsed]);
+
+  const hasMultiSlotTopBar = Boolean(result && slotsResult && slotsResult.results.length > 1);
+  const compareNorm: ClipboardNormalizationReport | null =
+    slotsResult?.normalization ?? blockedNorm ?? null;
+  const issueNormLines = useMemo(
+    () => (compareNorm?.lines ?? []).filter((line) => line.status !== "ok"),
+    [compareNorm],
+  );
+
+  // 비교 탭 버튼에 표시할 1줄 요약 배지(이미 계산된 경우에만 노출)
+  const compareTabBadge = useMemo(() => {
+    if (!result || stale) return null;
+    const dps = fmtSlotDeltaLine(result.delta.dps, result.delta.dpsPct);
+    const ehp = fmtSlotDeltaLine(result.delta.ehp, result.delta.ehpPct);
+    if (dps.tone !== "is-zero") return `DPS ${dps.text}`;
+    if (ehp.tone !== "is-zero") return `EHP ${ehp.text}`;
+    return t("변화 없음", "No delta");
+  }, [result, stale, t]);
 
   return createPortal(
     <div
@@ -314,170 +723,329 @@ export const ItemCompareModal: React.FC<Props> = ({
       >
         <div className="item-cmp-head">
           <strong id="item-cmp-title" className="item-cmp-title">
-            <ClipboardPaste size={15} />
-            {t("아이템 복붙 비교", "Paste & Compare")}
+            {t("아이템 시세 판단", "Item Price Check")}
           </strong>
-          <button
-            type="button"
-            className="drawer-close-btn"
-            disabled={equipping}
-            onClick={onClose}
-            aria-label={t("닫기", "Close")}
-            title={t("닫기 (Esc)", "Close (Esc)")}
-          >
-            <X size={16} />
-          </button>
-        </div>
-        <div className="item-cmp-body">
-          <p className="item-cmp-hint">
-            {t(
-              "인게임에서 아이템에 마우스를 올리고 Ctrl+C로 복사한 뒤 여기에 붙여넣으면, 장착하기 전 변화를 바로 비교합니다.",
-              "Copy an item in game with Ctrl+C and paste it here to see what it changes before you equip it.",
+          <div className="item-cmp-head-controls">
+            {parsed && decision && (
+              <div className="item-cmp-seg" role="tablist" aria-label={t("보기 전환", "View mode")}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeView === "price"}
+                  className={`item-cmp-seg-btn ${activeView === "price" ? "is-active" : ""}`}
+                  onClick={() => setActiveView("price")}
+                >
+                  {t("시세 판단", "Price Check")}
+                </button>
+                {equippable && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeView === "compare"}
+                    className={`item-cmp-seg-btn ${activeView === "compare" ? "is-active" : ""}`}
+                    onClick={handleOpenCompareView}
+                  >
+                    {loading && <Loader2 size={12} className="spin" />}
+                    <span>{t("내 빌드 비교", "Build Compare")}</span>
+                    {compareTabBadge && <span className="item-cmp-seg-meta">{compareTabBadge}</span>}
+                  </button>
+                )}
+              </div>
             )}
-          </p>
-          <textarea
-            ref={textareaRef}
-            className="textarea-field item-cmp-input"
-            value={text}
-            spellCheck={false}
-            placeholder={"Item Class: Rings\nRarity: Rare\n..."}
-            aria-label={t("아이템 텍스트", "Item text")}
-            onChange={(e) => setText(e.target.value)}
-            onPaste={handleTextareaPaste}
-          />
-          <div className="item-cmp-actions">
+            {parsed && (
+              <button
+                type="button"
+                className="item-cmp-paste-btn"
+                onClick={() => {
+                  setRawEditorOpen((prev) => {
+                    const next = !prev;
+                    if (next) window.setTimeout(() => textareaRef.current?.select(), 0);
+                    return next;
+                  });
+                }}
+              >
+                {rawEditorOpen ? t("원문 접기", "Hide Raw") : t("다른 아이템", "Paste New")}
+              </button>
+            )}
             <button
               type="button"
-              className="btn btn-sm"
-              disabled={loading || !text.trim()}
-              onClick={() => void compare(text, result && !textChanged ? result.slot : undefined)}
+              className="drawer-close-btn"
+              disabled={equipping}
+              onClick={onClose}
+              aria-label={t("닫기", "Close")}
+              title={t("닫기 (Esc)", "Close (Esc)")}
             >
-              {loading && <Loader2 size={14} className="spin" />}
-              {t("비교", "Compare")}
+              <X size={16} />
             </button>
           </div>
+        </div>
 
-          {errorView && (
-            <div className="error-banner item-cmp-error" role="alert">
-              <span>{errorView.message}</span>
-              {errorView.lines.length > 0 && (
-                <ul className="item-cmp-error-lines">
-                  {errorView.lines.map((line, i) => (
-                    <li key={`${i}-${line}`}>{line}</li>
-                  ))}
-                </ul>
-              )}
+        <div className="item-cmp-body">
+          {/* 원문 붙여넣기 에디터: 미파싱 상태이거나 상단 [다른 아이템]을 눌렀을 때만 노출 */}
+          {(!parsed || rawEditorOpen) && (
+            <div className="item-cmp-editor">
+              <p className="item-cmp-hint">
+                {t(
+                  "인게임에서 아이템 위에 마우스를 올리고 Ctrl+Alt+C(권장) 또는 Ctrl+C로 복사해 붙여넣으면 시세·롤·거래소 필터를 즉시 분석합니다. 내 빌드 비교는 필요할 때만 눌러 실행합니다.",
+                  "Copy any Korean or English item with Ctrl+Alt+C (recommended) or Ctrl+C to check league price, roll quality, and trade filters instantly. Build comparison runs only on demand.",
+                )}
+              </p>
+              <textarea
+                ref={textareaRef}
+                className="textarea-field item-cmp-input"
+                value={text}
+                spellCheck={false}
+                placeholder={
+                  isKo
+                    ? "아이템 종류: 갑옷\n아이템 희귀도: 고유\n...\n(Ctrl+Alt+C로 복사하면 롤 완성도와 빈 접사·티어까지 정확히 분석합니다)"
+                    : "Item Class: Body Armours\nRarity: Unique\n..."
+                }
+                aria-label={t("아이템 텍스트", "Item text")}
+                onChange={(e) => setText(e.target.value)}
+                onPaste={handleTextareaPaste}
+              />
+              <div className="item-cmp-actions">
+                {parsed && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setRawEditorOpen(false)}
+                  >
+                    {t("취소", "Cancel")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-gold"
+                  disabled={!text.trim()}
+                  onClick={() => startPriceCheck(text)}
+                >
+                  {t("시세 · 가치 분석", "Check Price")}
+                </button>
+              </div>
             </div>
           )}
-          {loading && !result && (
-            <div className="item-cmp-loading">
-              <Loader2 size={16} className="spin" />
-              {t("비교 중…", "Comparing…")}
-            </div>
+
+          {/* 뷰 1 (기본): 시세 · 가치 판단 전용 화면 */}
+          {activeView === "price" && parsed && decision && (
+            <ItemDecisionCard
+              game={state.game}
+              lang={lang}
+              parsed={parsed}
+              decision={decision}
+              artUrl={artUrl ?? result?.item.iconUrl ?? null}
+              activeLeague={activeLeague}
+              economy={economyState}
+              hideSlotGrid
+            />
           )}
 
-          {result && (
-            <div className={`item-cmp-result ${stale || loading ? "is-stale" : ""}`}>
-              {result.candidateSlots.length > 1 && (
-                <div className="item-cmp-slots" role="group" aria-label={t("비교할 슬롯", "Slot to compare")}>
-                  {result.candidateSlots.map((slot) => (
-                    <button
-                      key={slot}
-                      type="button"
-                      className={`item-cmp-slot-chip ${slot === result.slot ? "active" : ""}`}
-                      aria-pressed={slot === result.slot}
-                      disabled={loading || textChanged}
-                      title={slot}
-                      onClick={() => {
-                        if ((slot !== result.slot || buildChanged) && comparedText) void compare(comparedText, slot);
-                      }}
-                    >
-                      {slotLabel(slot)}
-                    </button>
-                  ))}
+          {/* 뷰 2 (온디맨드): 내 빌드 장착 비교 화면 — 유저가 클릭했을 때만 계산·노출 */}
+          {activeView === "compare" && equippable && (
+            <div className="item-cmp-compare-pane">
+              {errorView && (
+                <div className="error-banner item-cmp-error" role="alert">
+                  <span>{errorView.message}</span>
+                  {errorView.lines.length > 0 && (
+                    <ul className="item-cmp-error-lines">
+                      {errorView.lines.map((line, i) => (
+                        <li key={`${i}-${line}`}>{line}</li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               )}
 
-              <div className="item-cmp-grid">
-                {STAT_CARDS.map((card) => {
-                  const delta = fmtStatDelta(
-                    result.delta[card.key],
-                    card.kind,
-                    card.pct ? result.delta[card.pct] : null,
-                  );
-                  return (
-                    <div key={card.key} className={`item-cmp-stat ${card.tone ? `is-${card.tone}` : ""}`}>
-                      <span className="item-cmp-stat-label">{isKo ? card.ko : card.en}</span>
-                      <strong className={`item-cmp-stat-delta ${delta.tone}`}>
-                        {delta.text}
-                        {delta.pct && <span className="item-cmp-stat-pct">{delta.pct}</span>}
-                      </strong>
-                      <span className="item-cmp-stat-range">
-                        {fmtStatValue(result.before[card.key], card.kind)} →{" "}
-                        {fmtStatValue(result.after[card.key], card.kind)}
+              {loading && !result && (
+                <div className="item-cmp-loading">
+                  <Loader2 size={16} className="spin" />
+                  {t("내 빌드 기준 장착 비교 계산 중…", "Calculating build slot comparison…")}
+                </div>
+              )}
+
+              {result && displayPastedItem && (
+                <div className={`item-cmp-result ${stale || loading ? "is-stale" : ""}`}>
+                  {hasMultiSlotTopBar && slotsResult ? (
+                    <SlotImpactGrid
+                      lang={lang}
+                      entries={slotsResult.results}
+                      activeSlot={result.slot}
+                      onSelectSlot={handleSelectSlot}
+                      slotLabel={slotLabel}
+                      title={t(
+                        `비교 슬롯 선택 (${slotsResult.results.length}개 슬롯 동시 계산됨)`,
+                        `Select Slot (${slotsResult.results.length} slots compared)`,
+                      )}
+                    />
+                  ) : (
+                    candidateSlots.length > 1 && (
+                      <div className="item-cmp-slots" role="group" aria-label={t("비교할 슬롯", "Slot to compare")}>
+                        {candidateSlots.map((slot) => (
+                          <button
+                            key={slot}
+                            type="button"
+                            className={`item-cmp-slot-chip ${slot === result.slot ? "active" : ""}`}
+                            aria-pressed={slot === result.slot}
+                            disabled={loading || textChanged}
+                            title={slot}
+                            onClick={() => handleSelectSlot(slot)}
+                          >
+                            {slotLabel(slot)}
+                          </button>
+                        ))}
+                      </div>
+                    )
+                  )}
+
+                  <div className="item-cmp-items">
+                    <CompareItemColumn
+                      game={state.game}
+                      label={`${t("현재 장착", "Equipped")} · ${slotLabel(result.slot)}`}
+                      slotName={result.slot}
+                      item={result.currentItem}
+                      modDiff={modDiff?.current}
+                      playerContext={playerContext}
+                    />
+                    <ArrowRight className="item-cmp-arrow" size={18} aria-hidden="true" />
+                    <CompareItemColumn
+                      game={state.game}
+                      label={t("붙여넣은 아이템", "Pasted item")}
+                      slotName={result.slot}
+                      item={displayPastedItem}
+                      modDiff={modDiff?.pasted}
+                      playerContext={playerContext}
+                    />
+                  </div>
+
+                  <div className="item-cmp-grid">
+                    {STAT_CARDS.map((card) => {
+                      const delta = fmtStatDelta(
+                        result.delta[card.key],
+                        card.kind,
+                        card.pct ? result.delta[card.pct] : null,
+                      );
+                      return (
+                        <div key={card.key} className={`item-cmp-stat ${card.tone ? `is-${card.tone}` : ""}`}>
+                          <span className="item-cmp-stat-label">{isKo ? card.ko : card.en}</span>
+                          <strong className={`item-cmp-stat-delta ${delta.tone}`}>
+                            {delta.text}
+                            {delta.pct && <span className="item-cmp-stat-pct">{delta.pct}</span>}
+                          </strong>
+                          <span className="item-cmp-stat-range">
+                            {fmtStatValue(result.before[card.key], card.kind)} →{" "}
+                            {fmtStatValue(result.after[card.key], card.kind)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {result.displaced.length > 0 && (
+                    <div className="item-cmp-warning" role="note">
+                      <span>
+                        {t(
+                          `장착하면 ${displacedList} 슬롯의 장비가 해제됩니다.`,
+                          `Equipping this also empties ${displacedList}.`,
+                        )}
                       </span>
                     </div>
-                  );
-                })}
-              </div>
-
-              {result.displaced.length > 0 && (
-                <div className="item-cmp-warning" role="note">
-                  <AlertTriangle size={14} />
-                  <span>
-                    {t(
-                      `장착하면 ${displacedList} 슬롯의 장비가 해제됩니다.`,
-                      `Equipping this also empties ${displacedList}.`,
-                    )}
-                  </span>
+                  )}
+                  {stale && (
+                    <p className="item-cmp-stale">
+                      {textChanged
+                        ? t("텍스트가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The text changed. Compare again before equipping.")
+                        : t("빌드가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The build changed. Compare again before equipping.")}
+                    </p>
+                  )}
                 </div>
               )}
-              {stale && (
-                <p className="item-cmp-stale">
-                  {textChanged
-                    ? t("텍스트가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The text changed. Compare again before equipping.")
-                    : t("빌드가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The build changed. Compare again before equipping.")}
-                </p>
-              )}
 
-              <div className="item-cmp-items">
-                <CompareItemColumn
-                  game={state.game}
-                  label={`${t("현재 장착", "Equipped")} · ${slotLabel(result.slot)}`}
-                  slotName={result.slot}
-                  item={result.currentItem}
-                  modDiff={modDiff?.current}
-                  playerContext={playerContext}
-                />
-                <ArrowRight className="item-cmp-arrow" size={18} aria-hidden="true" />
-                <CompareItemColumn
-                  game={state.game}
-                  label={t("붙여넣은 아이템", "Pasted item")}
-                  slotName={result.slot}
-                  item={result.item}
-                  modDiff={modDiff?.pasted}
-                  playerContext={playerContext}
-                />
-              </div>
+              {/* 비교 실행 시 PoB가 미반영/차단한 줄이 있을 때만 깔끔히 안내 */}
+              {compareNorm && compareNorm.status !== "ok" && (
+                <div className={`ov-norm status-${compareNorm.status}`}>
+                  <button
+                    type="button"
+                    className="ov-norm-toggle"
+                    aria-expanded={normOpen}
+                    onClick={() => setNormOpen((v) => !v)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      {compareNorm.status === "partial"
+                        ? t("PoB 미반영 옵션 안내", "Unmodelled PoB Lines")
+                        : t("해석 확인 필요", "Normalization Blocked")}
+                      <span className={`ov-norm-badge status-${compareNorm.status}`}>
+                        {compareNorm.status === "partial"
+                          ? t(
+                              `${compareNorm.unresolvedLines.length}줄 미반영`,
+                              `${compareNorm.unresolvedLines.length} unmodelled`,
+                            )
+                          : t("추측 계산 중단", "Blocked")}
+                      </span>
+                    </span>
+                    {normOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </button>
+                  {normOpen && (
+                    <div className="ov-norm-body">
+                      {compareNorm.status === "partial" && (
+                        <div className="ov-norm-reason" style={{ marginBottom: 4 }}>
+                          {t(
+                            "아래 고유/특수 옵션은 현재 PoB 엔진이 계산하지 않아 수치 변화에서 제외되었습니다.",
+                            "These special mods are not currently modelled by PoB and are excluded from stat deltas.",
+                          )}
+                        </div>
+                      )}
+                      {issueNormLines.length > 0 ? (
+                        issueNormLines.map((line, i) => (
+                          <div key={`${i}-${line.original}`} className="ov-norm-line">
+                            <span className={`ov-norm-line-status st-${line.status}`}>
+                              {line.status === "ambiguous"
+                                ? t("모호", "ambiguous")
+                                : t("미계산", "unmodelled")}
+                            </span>
+                            <div className="ov-norm-line-text">
+                              <span className="ov-norm-orig">{line.original}</span>
+                              {line.reason && <span className="ov-norm-reason">{line.reason}</span>}
+                            </div>
+                          </div>
+                        ))
+                      ) : (
+                        <div className="ov-rule-reason">
+                          {compareNorm.unresolvedLines.join(" / ") ||
+                            t("상세 줄 정보가 없습니다.", "No line details available.")}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
 
-        <div className="item-cmp-foot">
-          <button type="button" className="btn btn-sm" disabled={equipping} onClick={onClose}>
-            {t("닫기", "Close")}
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-gold"
-            disabled={!result || stale || loading || equipping || busy}
-            onClick={() => void handleEquip()}
-          >
-            {equipping && <Loader2 size={14} className="spin" />}
-            {t("이 슬롯에 장착", "Equip to this slot")}
-            {result ? ` · ${slotLabel(result.slot)}` : ""}
-          </button>
-        </div>
+        {activeView === "compare" && equippable && (
+          <div className="item-cmp-foot">
+            <div className="item-cmp-foot-left">
+              <button type="button" className="btn btn-sm" onClick={() => setActiveView("price")}>
+                {t("← 시세 판단으로", "← Back to Price Check")}
+              </button>
+            </div>
+            <div className="item-cmp-foot-right">
+              <button type="button" className="btn btn-sm" disabled={equipping} onClick={onClose}>
+                {t("닫기", "Close")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-gold"
+                disabled={!result || stale || loading || equipping || busy || Boolean(blockedNorm)}
+                onClick={() => void handleEquip()}
+              >
+                {equipping && <Loader2 size={14} className="spin" />}
+                {t("이 슬롯에 장착", "Equip to this slot")}
+                {result ? ` · ${slotLabel(result.slot)}` : ""}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>,
     document.body,

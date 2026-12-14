@@ -1,0 +1,266 @@
+/* Tauri 2 경량 로컬 오버레이 HUD 스타일 (옵시디언·브론즈 테마, 무거운 외부 에셋 0) */
+
+:root {
+  color-scheme: dark;
+  --bg: #09080c;
+  --panel: #111015;
+  --panel-alt: #16151b;
+  --border: #2a2520;
+  --border-strong: #534330;
+  --text: #e6e0d4;
+  --text-muted: #988f80;
+  --gold: #c8a567;
+  --gold-bright: #ecd29b;
+  --magic: #8888ff;
+  --rare: #ffff77;
+  --unique: #d9823b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+*::-webkit-scrollbar-track {
+  background: rgba(10, 9, 13, 0.36);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(196, 160, 98, 0.32);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(218, 182, 114, 0.56);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(196, 160, 98, 0.36) rgba(10, 9, 13, 0.45);
+  }
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  color: var(--text);
+  font-family: "Pretendard", "Malgun Gothic", "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  user-select: none;
+}
+
+button,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+.hud-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: linear-gradient(180deg, rgba(16, 15, 20, 0.97) 0%, rgba(10, 9, 13, 0.98) 100%);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  overflow: hidden;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
+}
+
+.hud-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: linear-gradient(180deg, #1b1820 0%, #111015 100%);
+  border-bottom: 1px solid rgba(200, 165, 103, 0.28);
+  cursor: move;
+  flex-shrink: 0;
+}
+
+.hud-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 800;
+  font-size: 12.5px;
+  letter-spacing: 0.6px;
+  color: var(--gold-bright);
+}
+
+.hud-pill {
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #f3d796;
+  background: rgba(200, 165, 103, 0.16);
+  border: 1px solid rgba(200, 165, 103, 0.45);
+}
+
+.hud-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: #17151c;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hud-btn:hover:not(:disabled) {
+  border-color: var(--gold);
+  background: #23202a;
+}
+
+.hud-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hud-btn-gold {
+  background: linear-gradient(180deg, #6e4e21 0%, #4b3314 100%);
+  border-color: #b89152;
+  color: #f9eed7;
+}
+
+.hud-btn-icon {
+  padding: 4px;
+}
+
+.hud-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 7px 10px;
+  background: rgba(12, 11, 16, 0.9);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.hud-select {
+  background: #0b0a0e;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  color: var(--text);
+  max-width: 240px;
+}
+
+.hud-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  user-select: text;
+}
+
+.hud-pair-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 5px;
+  background: rgba(200, 165, 103, 0.08);
+  border: 1px solid rgba(200, 165, 103, 0.42);
+}
+
+.hud-pair-code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 3px;
+  color: var(--gold-bright);
+}
+
+.hud-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  border: 1px dashed var(--border-strong);
+  border-radius: 5px;
+  background: rgba(12, 11, 16, 0.55);
+}
+
+.hud-empty kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: #1b1922;
+  border: 1px solid var(--border-strong);
+  color: var(--gold-bright);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+}
+
+.hud-notice {
+  padding: 7px 10px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  background: rgba(217, 91, 91, 0.12);
+  border: 1px solid rgba(217, 91, 91, 0.42);
+  color: #f3a1a1;
+}
+
+.hud-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #0c0b0f;
+  border-top: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.spin {
+  animation: hud-spin 0.85s linear infinite;
+}
+
+@keyframes hud-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

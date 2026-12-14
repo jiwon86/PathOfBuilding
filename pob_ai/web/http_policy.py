@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from ipaddress import (
     IPv4Address,
     IPv4Network,
@@ -39,6 +41,12 @@ _PER_MINUTE = {
     "feedback": 5,
     "guide_like": 20,
     "db_view": 120,
+    "compare": 60,
+    "economy": 120,
+    "pair_start": 10,
+    "pair_decision": 30,
+    "pair_token": 120,
+    "overlay_device": 120,
     "import": 10,
     "new": 10,
     "recommend": 6,
@@ -129,6 +137,38 @@ class _Window:
             return 0
 
 
+class ItemComparisonBudget:
+    """Share one bounded, non-queuing admission pool across item comparison routes."""
+
+    def __init__(self, capacity: int) -> None:
+        self._capacity = capacity
+        self._active: dict[str, tuple[str, str | None]] = {}
+        self._lock = Lock()
+
+    @contextmanager
+    def admit(self, sid: str, peer: str, actor: str | None) -> Iterator[bool]:
+        # At most one job per build and identified caller, two per network peer.
+        # Hold this reservation on the worker thread even if HTTP is cancelled.
+        with self._lock:
+            accepted = (
+                len(self._active) < self._capacity
+                and sid not in self._active
+                and sum(ip == peer for ip, _ in self._active.values()) < 2
+                and (
+                    actor is None
+                    or all(user != actor for _, user in self._active.values())
+                )
+            )
+            if accepted:
+                self._active[sid] = peer, actor
+        try:
+            yield accepted
+        finally:
+            if accepted:
+                with self._lock:
+                    del self._active[sid]
+
+
 class ClientLimits:
     def __init__(self, *, public_mode: bool, trusted_proxies: tuple[str, ...]) -> None:
         self.proxies = _proxy_networks(trusted_proxies)
@@ -184,7 +224,21 @@ class ClientLimits:
         return code
 
     def check(self, request: Request, action: str) -> JSONResponse | None:
-        if action not in ("admin_login", "feedback", "db_view") and not self.enabled:
+        if (
+            action
+            not in (
+                "admin_login",
+                "feedback",
+                "db_view",
+                "compare",
+                "economy",
+                "pair_start",
+                "pair_decision",
+                "pair_token",
+                "overlay_device",
+            )
+            and not self.enabled
+        ):
             return None
         seconds = self.windows[action].retry_after(self.peer(request))
         if not seconds:
@@ -369,6 +423,8 @@ _PUBLIC_CACHEABLE_API = re.compile(
 # 공개 가이드도 내릴 수 있으므로 공유 캐시와 재검증 없는 재사용은 허용하지 않는다.
 _GUIDE_LAYOUT_API = re.compile(r"/api/guides/[^/]+/tree-layout/[^/]+")
 GUIDE_LAYOUT_CACHE_CONTROL = "private, no-cache"
+ITEM_ICON_LOOKUP_CACHE_CONTROL = "public, max-age=3600"
+ECONOMY_LEAGUES_CACHE_CONTROL = "public, max-age=300"
 
 
 class PublicCacheHeaders:
@@ -403,8 +459,17 @@ class PublicCacheHeaders:
                         or path.startswith("/api/tree-assets/")
                     ):
                         policy = "public, max-age=86400"
+                    elif path in (
+                        "/api/economy/poe1/leagues",
+                        "/api/economy/poe2/leagues",
+                    ):
+                        policy = ECONOMY_LEAGUES_CACHE_CONTROL
                     elif path.startswith("/api/item-assets/"):
-                        policy = "public, max-age=604800"
+                        policy = (
+                            ITEM_ICON_LOOKUP_CACHE_CONTROL
+                            if path.endswith("/resolve")
+                            else "public, max-age=604800"
+                        )
                     elif (
                         _GUIDE_LAYOUT_API.fullmatch(path)
                         and headers.get("etag")

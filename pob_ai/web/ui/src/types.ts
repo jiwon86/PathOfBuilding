@@ -357,6 +357,23 @@ export interface ItemCompareStats {
   chaosRes: number;
 }
 
+export interface ClipboardNormalizationLine {
+  original: string;
+  normalized: string | null;
+  statId?: string | null;
+  status: "ok" | "unknown" | "ambiguous";
+  reason?: string | null;
+}
+
+export interface ClipboardNormalizationReport {
+  detectedLang: "ko" | "en";
+  usedStatBridge?: boolean;
+  status: "ok" | "partial" | "blocked";
+  normalizedRaw?: string | null;
+  lines: ClipboardNormalizationLine[];
+  unresolvedLines: string[];
+}
+
 export interface ItemCompareResponse {
   slot: string;
   candidateSlots: string[];
@@ -369,6 +386,149 @@ export interface ItemCompareResponse {
   delta: ItemCompareStats & { dpsPct: number | null; ehpPct: number | null };
   /** 이 아이템을 장착하면 비워지는 다른 슬롯 */
   displaced: string[];
+  /** 한국어 클립보드 입력 시 서버가 수행한 한→영 정규화 감사 정보 */
+  normalization?: ClipboardNormalizationReport | null;
+}
+
+/** 다중 슬롯 비파괴 비교용 저항 부족/초과 요약 (`POST /api/sessions/{sid}/items/compare-slots`) */
+export interface ResistGapMetric {
+  missing: number | null;
+  overCap: number | null;
+}
+
+export interface ResistGapSnapshot {
+  fire: ResistGapMetric;
+  cold: ResistGapMetric;
+  lightning: ResistGapMetric;
+  chaos: ResistGapMetric;
+}
+
+export interface ResistGapSummary {
+  before: ResistGapSnapshot;
+  after: ResistGapSnapshot;
+}
+
+export interface SlotCompareMinimalItem {
+  name: string;
+  base?: string | null;
+  rarity?: string | null;
+}
+
+export interface SlotCompareEntry {
+  slot: string;
+  ok: boolean;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  before: ItemCompareStats | null;
+  after: ItemCompareStats | null;
+  delta: (ItemCompareStats & { dpsPct: number | null; ehpPct: number | null }) | null;
+  resistGap: ResistGapSummary | null;
+  displaced: string[];
+  item: SlotCompareMinimalItem | null;
+  currentItem: SlotCompareMinimalItem | null;
+}
+
+export interface ItemCompareSlotsRequest {
+  raw: string;
+  expectedRevision?: number;
+  slots?: string[];
+  maxSlots?: number;
+  noInputCache?: boolean;
+}
+
+export interface ItemCompareSlotsResponse {
+  revision: number;
+  game: GameId;
+  treeVersion?: string | null;
+  normalization: ClipboardNormalizationReport;
+  candidateSlots: string[];
+  results: SlotCompareEntry[];
+}
+
+/** 합법 공개 리그 참고 시세 조회 (`GET /api/economy/{game}/lookup`, poe.ninja 기반) */
+export type EconomyLookupKind = "unique" | "exchange";
+
+export interface EconomyLookupItem {
+  name: string;
+  baseType?: string | null;
+  variant?: string | null;
+  links?: number | null;
+  corrupted?: boolean | null;
+  kind: EconomyLookupKind;
+  divineValue: number | null;
+  exaltedValue?: number | null;
+  chaosValue: number | null;
+  /** 고유(unique) 전용 매물 수 — 교환 품목 거래량과 혼동하지 않는다 */
+  listingCount: number | null;
+  /** 화폐·룬·영혼핵 등 교환(exchange) 품목 전용 거래액 지표(기준 화폐 환산) */
+  volumePrimaryValue: number | null;
+  lowSample: boolean;
+  /** 최근 7일 시세 변동률(%) — poe.ninja sparkline.totalChange */
+  priceChange7d?: number | null;
+  /** 최근 7일 상대 시세 추이 포인트 배열 */
+  sparkline?: number[] | null;
+}
+
+export interface EconomyVariantQuote {
+  variant?: string | null;
+  links?: number | null;
+  corrupted?: boolean | null;
+  divineValue: number | null;
+  exaltedValue?: number | null;
+  chaosValue: number | null;
+  listingCount: number | null;
+  lowSample: boolean;
+}
+
+export interface EconomyLookupResponse {
+  available: boolean;
+  source: string;
+  game: GameId;
+  league: string | null;
+  /** Unix 초 단위 시각 */
+  checkedAt: number | null;
+  /** Unix 초 단위 시각 */
+  sourceUpdatedAt: number | null;
+  stale: boolean;
+  warning?: string | null;
+  item: EconomyLookupItem | null;
+  /** 동일 고유명의 변형(variant)·링크(5L/6L 등)별 참고 시세 후보 */
+  variants?: EconomyVariantQuote[];
+}
+
+export interface EconomyLeaguesResponse {
+  game: GameId;
+  defaultLeague: string | null;
+  leagues: string[];
+}
+
+/** 시스템 브라우저 기반 Tauri 2 오버레이 기기 페어링 승인 및 연결 기기 관리 DTO */
+export interface OverlayPairingInfoResponse {
+  userCode: string;
+  deviceName: string;
+  status: "pending" | "approved" | "denied" | "expired" | "consumed" | string;
+  expiresAt: number;
+  user: AuthUser;
+  builds: AccountBuildEntry[];
+}
+
+export interface OverlayPairingApproveResponse {
+  status: "approved" | "denied";
+}
+
+export interface OverlayDeviceRecord {
+  tokenId: string;
+  deviceName: string;
+  sessionId: string | null;
+  buildName?: string | null;
+  game?: GameId | null;
+  createdAt: number;
+  lastUsedAt?: number | null;
+  expiresAt: number;
+}
+
+export interface OverlayDevicesListResponse {
+  devices: OverlayDeviceRecord[];
 }
 
 export interface SessionHistoryInfo {

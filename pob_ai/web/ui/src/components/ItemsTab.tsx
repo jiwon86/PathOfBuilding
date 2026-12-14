@@ -1175,12 +1175,12 @@ export const ItemsTab: React.FC<Props> = ({
               className="btn btn-sm item-cmp-open-btn"
               onClick={() => openItemCompare("")}
               title={t(
-                "인게임 Ctrl+C 아이템을 붙여넣어 장착 전 변화를 비교합니다 (장비 탭에서 바로 Ctrl+V도 됩니다)",
-                "Paste an in-game Ctrl+C item to compare it before equipping (or just press Ctrl+V on this tab)",
+                "인게임 Ctrl+Alt+C / Ctrl+C 아이템을 붙여넣어 시세·롤을 판단하고 필요 시 내 빌드와 비교합니다 (장비 탭에서 바로 Ctrl+V 가능)",
+                "Paste an in-game item to check price & rolls and optionally compare with your build (or press Ctrl+V on this tab)",
               )}
             >
               <ClipboardPaste size={14} />
-              <span>{t("아이템 복붙 비교", "Paste & Compare")}</span>
+              <span>{t("시세 판단 · 비교", "Price Check · Compare")}</span>
             </button>
             )}
             <PresetControls scope="item" presets={state.presets} busy={Boolean(busy)}
@@ -2326,8 +2326,8 @@ export const ItemsTab: React.FC<Props> = ({
                 className="textarea-field"
                 style={{ minHeight: 140 }}
                 placeholder={t(
-                  "인게임에서 아이템 위에 마우스를 올리고 Ctrl+C로 복사한 텍스트를 붙여넣으세요...",
-                  "Paste in-game Ctrl+C item text here (Rarity: RARE ...)",
+                  "인게임에서 아이템 위에 마우스를 올리고 Ctrl+C 또는 Ctrl+Alt+C(한글·영문 지원)로 복사한 텍스트를 붙여넣으세요...",
+                  "Paste in-game Ctrl+C or Ctrl+Alt+C item text (Korean & English supported)...",
                 )}
                 value={rawPaste}
                 onChange={(e) => setRawPaste(e.target.value)}

@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from hashlib import sha256
+import logging
 from pathlib import Path
+import sqlite3
+from threading import Barrier
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from httpx import Cookies, Response
 import pytest
+from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from pob_ai.engine import Engine
 from pob_ai.web import create_app
+from pob_ai.web.__main__ import _redact_pairing_query
 from pob_ai.web.auth_api import GoogleIdentity, GoogleOAuthConfig
 from pob_ai.web.auth_store import AuthStore
 from pob_ai.web.session_store import SessionStore, UserBuildLimitExceeded
@@ -215,7 +223,7 @@ def test_google_oauth_unconfigured_fallback(tmp_path: Path) -> None:
         assert "mailto:pobagent@gmail.com" in terms.text
 
 
-def test_google_oauth_login_cross_device_edit_logout_and_claim(tmp_path: Path) -> None:
+def _google_app(tmp_path: Path, captured: dict[str, Any]) -> Starlette:
     identities = {
         "code-alice": GoogleIdentity(
             sub="sub-alice",
@@ -229,7 +237,6 @@ def test_google_oauth_login_cross_device_edit_logout_and_claim(tmp_path: Path) -
             name="Bob",
         ),
     }
-    captured: dict[str, Any] = {}
 
     async def fake_exchange(
         code: str, code_verifier: str, redirect_uri: str, expected_nonce: str
@@ -245,15 +252,275 @@ def test_google_oauth_login_cross_device_edit_logout_and_claim(tmp_path: Path) -
         public_origin="https://pobagent.com",
     )
 
-    def make_app():
-        return create_app(
-            session_store_dir=tmp_path / "sessions",
-            session_store_limit=2,
-            user_build_limit=2,
-            engine_factory=lambda game: Engine(game=game, workers=1),
-            google_oauth=oauth_cfg,
-            google_exchange_fn=fake_exchange,
+    return create_app(
+        session_store_dir=tmp_path / "sessions",
+        session_store_limit=2,
+        user_build_limit=2,
+        engine_factory=lambda game: Engine(game=game, workers=1),
+        google_oauth=oauth_cfg,
+        google_exchange_fn=fake_exchange,
+    )
+
+
+_START = "/api/overlay/auth/start"
+_CALLBACK = "/api/auth/google/callback"
+_EXCHANGE = "/api/overlay/auth/exchange"
+_ME = "/api/overlay/me"
+_DEVICES = "/api/me/overlay-devices"
+_VERIFIER = "desktop-._~" * 5
+_PARAMS = {
+    "state": "desktop-state_" * 3,
+    "port": "54321",
+    "device_name": "POB AGENT",
+    "app_version": "1.0",
+    "code_challenge": base64.urlsafe_b64encode(sha256(_VERIFIER.encode()).digest())
+    .decode()
+    .rstrip("="),
+    "code_challenge_method": "S256",
+}
+
+
+def _start_overlay(client: TestClient) -> str:
+    response = client.get(_START, params=_PARAMS, follow_redirects=False)
+    assert response.status_code == 302
+    assert response.headers["referrer-policy"] == "no-referrer"
+    loc = urlparse(response.headers["location"])
+    assert loc.netloc == "accounts.google.com"
+    qs = parse_qs(loc.query)
+    assert qs["redirect_uri"] == ["https://pobagent.com" + _CALLBACK]
+    assert qs["prompt"] == ["select_account"]
+    assert qs["state"][0] != _PARAMS["state"]
+    assert qs["code_challenge"][0] != _PARAMS["code_challenge"]
+    return qs["state"][0]
+
+
+def _loopback(response: Response) -> dict[str, list[str]]:
+    assert response.status_code == 302
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    loc = urlparse(response.headers["location"])
+    assert (loc.scheme, loc.netloc, loc.path) == (
+        "http",
+        "127.0.0.1:54321",
+        "/callback",
+    )
+    qs = parse_qs(loc.query)
+    assert qs.pop("state") == [_PARAMS["state"]]
+    return qs
+
+
+def _overlay_code(client: TestClient) -> dict[str, str]:
+    state = _start_overlay(client)
+    cb = client.get(
+        _CALLBACK, params={"state": state, "code": "code-alice"}, follow_redirects=False
+    )
+    qs = _loopback(cb)
+    assert list(qs) == ["code"] and len(qs["code"][0]) == 43
+    return {"code": qs["code"][0], "codeVerifier": _VERIFIER}
+
+
+def test_overlay_start_validates_destination_even_if_disabled(tmp_path: Path) -> None:
+    with TestClient(
+        create_app(session_store_dir=tmp_path, google_oauth=GoogleOAuthConfig())
+    ) as client:
+        for changed in (
+            {"port": "1023"},
+            {"port": "65536"},
+            {"port": "9999@other.example"},
+            {"state": "short"},
+            {"state": "가" * 40},
+            {"code_challenge": "x" * 42},
+            {"code_challenge_method": "plain"},
+            {"redirect_uri": "https://other.example"},
+            {"device_name": "bad\nname"},
+            {"app_version": "v" * 33},
+        ):
+            bad = client.get(
+                _START, params={**_PARAMS, **changed}, follow_redirects=False
+            )
+            assert bad.status_code == 400 and "location" not in bad.headers
+        assert (
+            client.get(_START, params=_PARAMS, follow_redirects=False).status_code
+            == 429
         )
+
+
+def test_overlay_start_requires_direct_navigation_and_one_port(tmp_path: Path) -> None:
+    with TestClient(
+        create_app(session_store_dir=tmp_path, google_oauth=GoogleOAuthConfig())
+    ) as client:
+        duplicate = client.get(
+            _START, params=[*_PARAMS.items(), ("port", "9999")], follow_redirects=False
+        )
+        assert duplicate.status_code == 400
+        foreign = client.get(
+            _START,
+            params=_PARAMS,
+            headers={"Sec-Fetch-Site": "cross-site"},
+            follow_redirects=False,
+        )
+        assert foreign.status_code == 403
+        result = client.get(_START, params=_PARAMS, follow_redirects=False)
+        assert _loopback(result) == {"error": ["oauth_not_configured"]}
+
+
+def test_overlay_callback_requires_browser_binding_even_for_cancel(
+    tmp_path: Path,
+) -> None:
+    captured: dict[str, Any] = {}
+    with TestClient(_google_app(tmp_path, captured), follow_redirects=False) as client:
+        state = _start_overlay(client)
+        params = {"state": state, "error": "access_denied"}
+        with TestClient(_google_app(tmp_path, {}), follow_redirects=False) as other:
+            for invalid in (
+                params,
+                {"state": state, "code": "code-alice"},
+                {"state": "한글"},
+            ):
+                assert (
+                    other.get(_CALLBACK, params=invalid).headers["location"]
+                    == "/?auth_error=invalid_state"
+                )
+        # 원래 domain/path를 유지해야 재전송 후 쿠키가 실제 브라우저처럼 삭제된다.
+        cookies = Cookies(client.cookies)
+        assert _loopback(client.get(_CALLBACK, params=params)) == {
+            "error": ["cancelled"]
+        }
+        client.cookies.update(cookies)
+        replay = client.get(_CALLBACK, params={"state": state, "code": "code-alice"})
+        assert replay.headers["location"] == "/?auth_error=invalid_state"
+        assert not captured
+        state = _start_overlay(client)
+        failed = client.get(_CALLBACK, params={"state": state, "code": "invalid"})
+        assert _loopback(failed) == {"error": ["oauth_failed"]}
+
+
+def test_overlay_login_without_build_then_select_first_owned_build(
+    tmp_path: Path,
+) -> None:
+    with TestClient(_google_app(tmp_path, {})) as client:
+        guest = client.post("/api/sessions/new", json={"game": "poe1", "name": "Guest"})
+        assert guest.status_code == 201
+        response = client.post(_EXCHANGE, json=_overlay_code(client))
+        assert response.status_code == 200
+        grant = response.json()
+        assert grant["status"] == "approved" and grant["scope"] == "overlay:compare"
+        assert grant["user"] == {"name": "Alice"} and grant["deviceName"] == "POB AGENT"
+        assert isinstance(grant["expiresAt"], int)
+        assert grant["build"] is None and grant["builds"] == []
+        assert client.get("/api/auth/me").json()["user"] is None
+        auth = {"Authorization": f"Bearer {grant['deviceToken']}"}
+        assert client.get(_ME, headers=auth).json()["build"] is None
+        denied = client.post("/api/overlay/compare-slots", headers=auth, json={})
+        assert (
+            denied.status_code == 403 and denied.json()["code"] == "build_unavailable"
+        )
+        _do_google_login(client, code="code-alice")
+        assert client.get(_DEVICES).json()["devices"][0]["sessionId"] is None
+        view = client.get(_ME, headers=auth).json()
+        assert view["build"] is None and len(view["builds"]) == 1
+        handle = view["builds"][0]["sessionId"]
+        assert handle != guest.json()["sessionId"]
+        selected = client.patch(
+            _ME + "/build", headers=auth, json={"sessionId": handle}
+        )
+        assert selected.json()["build"]["sessionId"] == handle
+        assert client.post("/api/overlay/revoke", headers=auth).status_code == 200
+        assert client.get(_ME, headers=auth).status_code == 401
+
+
+def test_overlay_pkce_one_exchange_selects_latest_without_switching_web_user(
+    tmp_path: Path,
+) -> None:
+    with TestClient(_google_app(tmp_path, {})) as client:
+        _do_google_login(client, code="code-alice")
+        for name in ("First", "Latest"):
+            res = client.post("/api/sessions/new", json={"game": "poe1", "name": name})
+            assert res.status_code == 201
+        _do_google_login(client, code="code-bob")
+        body = _overlay_code(client)
+        assert client.get("/api/auth/me").json()["user"]["name"] == "Bob"
+        with closing(sqlite3.connect(tmp_path / "sessions/users.sqlite3")) as db:
+            (record,) = db.execute("SELECT * FROM overlay_auth_codes").fetchall()
+            assert body["code"] not in repr(record)
+            assert sha256(body["code"].encode()).hexdigest() in record
+        browser = client.post(
+            _EXCHANGE, json=body, headers={"Origin": "http://testserver"}
+        )
+        assert browser.status_code == 403
+        malformed = client.post(_EXCHANGE, json={**body, "codeVerifier": "!" * 50})
+        assert (
+            malformed.status_code == 400
+            and malformed.json()["code"] == "invalid_request"
+        )
+        wrong = client.post(_EXCHANGE, json={**body, "codeVerifier": "a" * 43})
+        assert wrong.status_code == 400 and wrong.json()["code"] == "invalid_grant"
+        ready = Barrier(2)
+
+        def exchange(app: TestClient) -> Response:
+            ready.wait(timeout=5)
+            return app.post(_EXCHANGE, json=body)
+
+        with (
+            TestClient(_google_app(tmp_path, {})) as other,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            ok, replay = sorted(
+                pool.map(exchange, [client, other]), key=lambda r: r.status_code
+            )
+        assert ok.status_code == 200 and ok.headers["cache-control"] == "no-store"
+        assert replay.status_code == 400 and replay.json()["code"] == "invalid_grant"
+        grant = ok.json()
+        assert grant["user"] == {"name": "Alice"}
+        assert (
+            grant["build"] == grant["builds"][0] and grant["build"]["name"] == "Latest"
+        )
+        assert len(grant["builds"]) == 2 and res.json()["sessionId"] not in ok.text
+        assert client.get(_DEVICES).json()["devices"] == []
+
+
+def test_overlay_pending_grant_expiry_revocation_and_suspension(tmp_path: Path) -> None:
+    with TestClient(_google_app(tmp_path, {})) as client:
+        _do_google_login(client, code="code-alice")
+        expired = _overlay_code(client)
+        with closing(sqlite3.connect(tmp_path / "sessions/users.sqlite3")) as db, db:
+            db.execute("UPDATE overlay_auth_codes SET expires_at = 0")
+        assert client.post(_EXCHANGE, json=expired).json()["code"] == "invalid_grant"
+        revoked = _overlay_code(client)
+        assert (
+            client.delete(_DEVICES, headers={"Origin": "http://testserver"}).status_code
+            == 200
+        )
+        assert client.post(_EXCHANGE, json=revoked).json()["code"] == "invalid_grant"
+        pending = _overlay_code(client)
+        store = AuthStore(tmp_path / "sessions")
+        uid = client.get("/api/auth/me").json()["user"]["id"]
+        store.admin_update_user(uid, status="suspended")
+        state = _start_overlay(client)
+        cb = client.get(
+            _CALLBACK,
+            params={"state": state, "code": "code-alice"},
+            follow_redirects=False,
+        )
+        assert _loopback(cb) == {"error": ["suspended"]}
+        store.admin_update_user(uid, status="active")
+        assert client.post(_EXCHANGE, json=pending).json()["code"] == "invalid_grant"
+
+
+def test_overlay_access_log_omits_oauth_queries() -> None:
+    for path in (_START, _CALLBACK, "/api/overlay/pairing/info"):
+        args = ("client", "GET", path + "?code=private&state=private", "1.1", 302)
+        record = logging.LogRecord(
+            "uvicorn.access", logging.INFO, "", 0, "%s %s %s %s %s", args, None
+        )
+        assert _redact_pairing_query(record) and "private" not in record.getMessage()
+
+
+def test_google_oauth_login_cross_device_edit_logout_and_claim(tmp_path: Path) -> None:
+    captured: dict[str, Any] = {}
+
+    def make_app() -> Starlette:
+        return _google_app(tmp_path, captured)
 
     with TestClient(make_app()) as alice_pc1:
         # 1) 로그인 전 게스트로 빌드 생성

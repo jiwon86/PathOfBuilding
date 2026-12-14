@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from decimal import Decimal, InvalidOperation
 import json
+import math
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -35,9 +36,10 @@ _FIELDS = (
     "corrupted",
     "chaosValue",
     "divineValue",
+    "exaltedValue",
     "count",
+    "listingCount",
 )
-_OVERVIEW = "https://poe.ninja/poe1/api/economy/stash/current/item/overview"
 _POE2_STASH = (
     "UniqueWeapons",
     "UniqueArmours",
@@ -46,38 +48,100 @@ _POE2_STASH = (
     "UniqueCharms",
     "UniqueJewels",
 )
-_POE2_EXCHANGE = ("Runes", "SoulCores", "Idols", "LineageSupportGems")
+_POE2_EXCHANGE = ("Currency", "Runes", "SoulCores", "Idols", "LineageSupportGems")
+# These additional materials are for reference only, outside build price snapshots.
+_POE2_EXCHANGE_LOOKUP = (
+    *_POE2_EXCHANGE,
+    "Fragments",
+    "Essences",
+    "Ritual",
+    "Delirium",
+    "Breach",
+    "Expedition",
+)
 _USER_AGENT = "pob-ai (public economy snapshots; https://github.com/jiwon86/AI_POB)"
 
 
-def _poe2_rows(category: str, data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Normalize the documented stash and exchange overviews to divine quotes."""
+def _trend_number(value: object) -> float | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _price_trend(line: dict[str, Any]) -> tuple[float | None, list[float] | None]:
+    trend = line.get("sparkLine")
+    if not isinstance(trend, dict):
+        trend = line.get("sparkline")
+    if not isinstance(trend, dict):
+        return None, None
+    points = []
+    data = trend.get("data")
+    if isinstance(data, list):
+        for value in data:
+            if (point := _trend_number(value)) is not None:
+                points.append(point)
+                if len(points) == 14:
+                    break
+    return _trend_number(trend.get("totalChange")), points if len(points) >= 2 else None
+
+
+def _primary_rows(category: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """PoE2 stash and both games' exchange prices are in the league's primary currency."""
     lines = data["lines"]
     if not isinstance(lines, list):
         raise ValueError("invalid overview lines")
     if not lines:
         return []
     core = data["core"]
-    rate = (
-        Decimal(1)
-        if core["primary"] == "divine"
-        else Decimal(str(core["rates"]["divine"]))
-    )
-    if not rate.is_finite() or rate <= 0:
-        raise ValueError("invalid divine conversion rate")
-    exchange = category in _POE2_EXCHANGE
-    names = {item["id"]: item["name"] for item in data["items"]} if exchange else {}
+    primary = core["primary"]
+    rates = core.get("rates", {})
+    if not isinstance(rates, dict):
+        raise ValueError("invalid exchange rates")
+
+    def rate(currency: str) -> Decimal | None:
+        if primary == currency:
+            return Decimal(1)
+        raw = rates.get(currency)
+        if raw is None:
+            return None
+        factor = Decimal(str(raw))
+        if not factor.is_finite() or factor <= 0:
+            raise ValueError(f"invalid {currency} conversion rate")
+        return factor
+
+    divine, chaos, exalted = rate("divine"), rate("chaos"), rate("exalted")
+    if divine is None:
+        raise ValueError("missing divine conversion rate")
+    exchange = category in _POE2_EXCHANGE_LOOKUP
+    names = {}
+    if exchange:
+        items = data["items"] if "items" in data else core["items"]
+        names = {item["id"]: item["name"] for item in items}
     rows = []
     for line in lines:
-        value = line["primaryValue"]
+        raw = line["primaryValue"]
+        value = Decimal(str(raw)) if raw is not None else None
         rows.append(
             {
                 "name": names[line["id"]] if exchange else line["name"],
-                "divineValue": str(Decimal(str(value)) * rate)
-                if value is not None
+                "baseType": line.get("baseType"),
+                "divineValue": str(value * divine) if value is not None else None,
+                "chaosValue": str(value * chaos)
+                if value is not None and chaos is not None
+                else None,
+                "exaltedValue": str(value * exalted)
+                if value is not None and exalted is not None
                 else None,
                 "variant": line.get("variant"),
-                "corrupted": line.get("corrupted", False),
+                "corrupted": line.get("corrupted"),
+                "listingCount": None if exchange else line.get("listingCount"),
+                "volumePrimaryValue": line.get("volumePrimaryValue")
+                if exchange
+                else None,
             }
         )
     return rows
@@ -124,6 +188,9 @@ class PriceTable:
                         raise ValueError("invalid divineValue")
                     corrupted = bool(row.get("corrupted"))
                     variant = row.get("variant") or ""
+                    if category == "Currency":
+                        # Currency rows are kept for reference, never priced as equipment.
+                        continue
                     if category in ("Runes", "SoulCores", "Idols"):
                         self._runes[name] = price
                     elif category == "LineageSupportGems":
@@ -230,36 +297,71 @@ class PriceTable:
         finally:
             temporary.unlink(missing_ok=True)
 
+    @staticmethod
+    def overview_categories(game: GameId, kind: str) -> tuple[str, ...]:
+        """Documented categories for a unique-item or exchange reference lookup."""
+        if kind == "exchange":
+            return ("Currency",) if game == "poe1" else _POE2_EXCHANGE_LOOKUP
+        if kind == "unique":
+            return (
+                tuple(c for c in CATEGORIES if c.startswith("Unique"))
+                if game == "poe1"
+                else _POE2_STASH
+            )
+        raise ValueError("unknown economy lookup kind")
+
+    @staticmethod
+    def overview_path(game: GameId, league: str, category: str) -> str:
+        endpoint = (
+            "exchange/current/overview"
+            if category in _POE2_EXCHANGE_LOOKUP
+            else "stash/current/item/overview"
+        )
+        query = urlencode({"league": league, "type": category})
+        return f"/{game}/api/economy/{endpoint}?{query}"
+
+    @staticmethod
+    def overview_rows(
+        game: GameId,
+        category: str,
+        data: dict[str, Any],
+        *,
+        include_trends: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return each observation before the build budget's variant/price preference."""
+        lines = data["lines"]
+        if game == "poe2" or category == "Currency":
+            rows = _primary_rows(category, data)
+        else:
+            if not isinstance(lines, list) or not all(
+                isinstance(r, dict) for r in lines
+            ):
+                raise ValueError("invalid item overview rows")
+            rows = [{k: line.get(k) for k in _FIELDS} for line in lines]
+        if include_trends:
+            for row, line in zip(rows, lines, strict=True):
+                row["priceChange7d"], row["sparkline"] = _price_trend(line)
+        return rows
+
     @classmethod
     def fetch(cls, league: str, *, game: GameId = "poe1") -> PriceTable:
+        if game not in PROFILES:
+            raise LadderError("invalid economy game")
         categories = {}
         for category in (
             CATEGORIES if game == "poe1" else (*_POE2_STASH, *_POE2_EXCHANGE)
         ):
-            endpoint = _OVERVIEW
-            if game == "poe2":
-                kind = (
-                    "exchange/current/overview"
-                    if category in _POE2_EXCHANGE
-                    else "stash/current/item/overview"
-                )
-                endpoint = f"https://poe.ninja/poe2/api/economy/{kind}"
             request = Request(
-                endpoint + "?" + urlencode({"league": league, "type": category}),
+                "https://poe.ninja" + cls.overview_path(game, league, category),
                 headers={"User-Agent": _USER_AGENT},
             )
             try:
                 with urlopen(request, timeout=30) as response:
                     data = json.load(response)
-                if game == "poe2":
-                    categories[category] = _poe2_rows(category, data)
-                    continue
-                rows = data["lines"]
-                if not isinstance(rows, list) or not rows:
+                rows = cls.overview_rows(game, category, data)
+                if game == "poe1" and not rows:
                     raise ValueError("no item overview rows")
-                categories[category] = [
-                    {k: row.get(k) for k in _FIELDS} for row in rows
-                ]
+                categories[category] = rows
             except (
                 URLError,
                 OSError,

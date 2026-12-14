@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+from functools import lru_cache
 from io import BytesIO
 import json
 import re
@@ -17,6 +18,7 @@ from typing import Any, Literal
 from pob_ai.engine import Engine, EngineError
 from pob_ai.games import GameId
 
+from ._source_names import unique_pairs
 from .config_i18n import config_translations
 from .keywords import KeywordCatalog, KeywordsUnavailableError
 from .localization import (
@@ -32,6 +34,7 @@ _FORMAT = 1
 _GAMES: tuple[GameId, ...] = ("poe1", "poe2")
 _KINDS: tuple[BundleKind, ...] = ("ko", "keywords", "config-i18n")
 _MAX_DICTIONARY = 32 * 1024 * 1024
+_HANGUL = re.compile("[가-힣ㄱ-ㅎㅏ-ㅣ]")
 _NEUTRAL_CHOICE = re.compile(r"[+-]?\d+(?:\.\d+)?%")
 _FORBIDDEN_JEWELS = ("Forbidden Flame", "Forbidden Flesh")
 _FORBIDDEN_NAME_KO = re.compile(
@@ -74,6 +77,7 @@ class I18nBundle:
             self._gzip_payloads: dict[tuple[GameId, BundleKind], bytes] = {}
             self._fingerprints: dict[tuple[GameId, BundleKind], str] = {}
             self._class_names: dict[GameId, dict[str, str]] = {}
+            self._item_names: dict[GameId, dict[str, str]] = {}
             for game in _GAMES:
                 record = manifest["games"][game]
                 tree = record["treeVersion"]
@@ -83,7 +87,9 @@ class I18nBundle:
                     filename = _bundle_filename(game, kind)
                     file = record["dictionaries"][kind]
                     compressed = (directory / filename).read_bytes()
-                    with gzip.GzipFile(fileobj=BytesIO(compressed), mode="rb") as source:
+                    with gzip.GzipFile(
+                        fileobj=BytesIO(compressed), mode="rb"
+                    ) as source:
                         contents = source.read(_MAX_DICTIONARY + 1)
                     fingerprint = _sha256(contents)
                     if (
@@ -115,6 +121,7 @@ class I18nBundle:
                         fingerprint = config_fingerprint
                     elif kind == "ko":
                         classes = data.get("classes")
+                        name_maps = (data["items"], data["gems"])
                         if (
                             data.get("lang") != "ko"
                             or not isinstance(data.get("nodesById"), dict)
@@ -123,11 +130,24 @@ class I18nBundle:
                             or not all(
                                 isinstance(label, str) for label in classes.values()
                             )
+                            or any(
+                                not isinstance(names, dict)
+                                or not all(
+                                    isinstance(label, str) for label in names.values()
+                                )
+                                for names in name_maps
+                            )
                         ):
                             raise I18nBundleError(
                                 f"Invalid Korean dictionary: {filename}"
                             )
                         self._class_names[game] = character_names(data)
+                        # Omit homonyms even if only one candidate has a price or artwork.
+                        self._item_names[game] = unique_pairs(
+                            (label.casefold(), english.casefold())
+                            for names in name_maps
+                            for english, label in names.items()
+                        )
                     elif not isinstance(data.get("keywords"), dict):
                         raise I18nBundleError(f"Invalid keyword dictionary: {filename}")
                     if any(
@@ -167,6 +187,23 @@ class I18nBundle:
     def class_names(self, game: GameId) -> dict[str, str]:
         """Official labels used by the editor and character advisor."""
         return self._class_names[game].copy()
+
+
+@lru_cache(maxsize=1)
+def _default_item_names() -> dict[GameId, dict[str, str]]:
+    # Apps using live translations need only the small reverse index from disk.
+    return I18nBundle(DEFAULT_BUNDLE_DIR)._item_names
+
+
+def canonical_item_name(
+    game: GameId, value: str, bundle: I18nBundle | None
+) -> str | None:
+    """Return a case-insensitive English key only when the Korean label is unique."""
+    key = value.strip().casefold()
+    if not _HANGUL.search(key):
+        return key or None
+    names = bundle._item_names if bundle is not None else _default_item_names()
+    return names[game].get(key)
 
 
 def _config_coverage(

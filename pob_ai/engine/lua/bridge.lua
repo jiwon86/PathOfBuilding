@@ -37,11 +37,29 @@ local function run(request)
 	elseif type(params) ~= "table" then
 		return failure(request.id, { code = "bad_request", message = "'params' must be a JSON object" })
 	end
+	local privateCache, console
 	local ok, result = xpcall(function()
+		if (request.command == "items.preview" or request.command == "calc.what_if")
+			and support.optional(params, "noInputCache", "boolean", false) then
+			-- Both ModParsers capture this table locally. They only write missing lines,
+			-- then read them back. Redirect those inserts for this command alone.
+			local cache, temporary = modLib.parseModCache, { }
+			assert(getmetatable(cache) == nil, "unexpected PoB modifier cache metatable")
+			privateCache = setmetatable(cache, { __index = temporary, __newindex = temporary })
+			-- Item.lua prints the raw line for malformed variant groups. Keep it out
+			-- of the worker's diagnostics without changing the command's error response.
+			console = print
+			print = function() console("Private comparison diagnostic redacted") end
+			if request.command == "calc.what_if" then params.accelerate = false end
+		end
 		local value = handler(params)
 		support.checkEngineError()
 		return value
 	end, describeError)
+	if privateCache then
+		print = console
+		setmetatable(privateCache, nil)
+	end
 	if not ok then
 		-- A prompt left behind by the failed command must not be blamed on the next one.
 		launch.promptMsg = nil

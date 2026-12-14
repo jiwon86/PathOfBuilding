@@ -20,6 +20,8 @@ import type {
   CustomModBlock,
   CustomModLineError,
   DualWieldMeta,
+  EconomyLookupKind,
+  EconomyLookupResponse,
   FeedbackReceipt,
   FeedbackSubmitRequest,
   GameCatalogue,
@@ -30,10 +32,15 @@ import type {
   GemTooltipData,
   ItemCompareRequest,
   ItemCompareResponse,
+  ItemCompareSlotsRequest,
+  ItemCompareSlotsResponse,
   ItemSummary,
   ManagePresetRequest,
   MyBuildsResponse,
   NodeDeltaResponse,
+  OverlayDevicesListResponse,
+  OverlayPairingApproveResponse,
+  OverlayPairingInfoResponse,
   PatchImpactReport,
   RecommendJobSnapshot,
   RecommendRequestOptions,
@@ -157,6 +164,16 @@ export function formatApiError(err: unknown, isKo: boolean): string {
       return isKo
         ? err.message
         : "You have reached your account build storage limit. Please delete an unused build and try again.";
+    }
+    if (err.code === "item_normalization_blocked") {
+      const norm = err.details?.normalization as { unresolvedLines?: unknown } | undefined;
+      const unresolved = Array.isArray(norm?.unresolvedLines)
+        ? norm.unresolvedLines.filter((v): v is string => typeof v === "string").slice(0, 3)
+        : [];
+      const suffix = unresolved.length > 0 ? ` (${unresolved.join(", ")})` : "";
+      return isKo
+        ? `일부 한글 옵션을 정확히 해석하지 못해 장착을 중단했습니다${suffix}. 인게임에서 Ctrl+Alt+C로 복사해 다시 시도해 주세요.`
+        : `Some Korean item lines could not be normalized safely${suffix}. Try copying with Ctrl+Alt+C in game.`;
     }
     if (err.code === "auth_required" || err.status === 401) {
       return isKo ? "Google 로그인이 필요합니다." : "Please sign in with Google first.";
@@ -805,6 +822,73 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  // 다중 슬롯 비파괴 비교 + 한국어 클립보드 한→영 정규화 감사 (반지 최대 2슬롯 등)
+  compareItemSlots: (sid: string, body: ItemCompareSlotsRequest, signal?: AbortSignal) =>
+    requestJson<ItemCompareSlotsResponse>(
+      `/api/sessions/${encodeURIComponent(sid)}/items/compare-slots`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal,
+      },
+    ),
+
+  // 합법 공개 리그 참고 시세 조회 (poe.ninja 단일 백엔드 어댑터, 구조화 쿼리만 사용)
+  lookupEconomy: (
+    game: GameId,
+    params: {
+      name: string;
+      kind: EconomyLookupKind;
+      base?: string;
+      league?: string;
+      variant?: string;
+      corrupted?: boolean;
+    },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    qs.set("name", params.name);
+    qs.set("kind", params.kind);
+    if (params.base) qs.set("base", params.base);
+    if (params.league) qs.set("league", params.league);
+    if (params.variant) qs.set("variant", params.variant);
+    if (typeof params.corrupted === "boolean") qs.set("corrupted", params.corrupted ? "true" : "false");
+    return requestJson<EconomyLookupResponse>(
+      `/api/economy/${encodeURIComponent(game)}/lookup?${qs.toString()}`,
+      { signal },
+    );
+  },
+
+  // 현재 활성 리그 목록 조회 (희귀·마법 아이템에서도 Standard 폴백 대신 실제 리그 거래소 연결)
+  economyLeagues: (game: GameId, signal?: AbortSignal) =>
+    requestJson<{ game: GameId; defaultLeague: string | null; leagues: string[] }>(
+      `/api/economy/${encodeURIComponent(game)}/leagues`,
+      { signal },
+    ),
+
+  // PoB 엔진 호출 없이 클립보드 아이템명·베이스만으로 로컬 아이템 아트워크 URL 즉시 조회
+  resolveItemIcon: (
+    game: GameId,
+    params: {
+      name?: string;
+      base?: string;
+      rarity?: string;
+      kind?: string;
+    },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.name) qs.set("name", params.name);
+    if (params.base) qs.set("base", params.base);
+    if (params.rarity) qs.set("rarity", params.rarity);
+    if (params.kind) qs.set("kind", params.kind);
+    return requestJson<{ iconUrl: string | null }>(
+      `/api/item-assets/${encodeURIComponent(game)}/resolve?${qs.toString()}`,
+      { signal },
+    );
+  },
+
   unequipItem: (sid: string, slot: string) =>
     mutateSession(sid, (effectiveSid) =>
       requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/items/unequip`, {
@@ -968,6 +1052,36 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+    }),
+
+  // 시스템 브라우저 기반 오버레이 기기 페어링 승인 & 연결 기기 관리 (Google 로그인 쿠키 + 동일 출처)
+  overlayPairingInfo: (code: string) =>
+    requestJson<OverlayPairingInfoResponse>(
+      `/api/overlay/pairing/info?code=${encodeURIComponent(code.trim().toUpperCase())}`,
+      { cache: "no-store" },
+    ),
+
+  overlayPairingApprove: (
+    body: { userCode: string; sessionId: string } | { userCode: string; decision: "deny" },
+  ) =>
+    requestJson<OverlayPairingApproveResponse>("/api/overlay/pairing/approve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  myOverlayDevices: () =>
+    requestJson<OverlayDevicesListResponse>("/api/me/overlay-devices", { cache: "no-store" }),
+
+  revokeOverlayDevice: (tokenId: string) =>
+    requestJson<{ revoked: boolean }>(
+      `/api/me/overlay-devices/${encodeURIComponent(tokenId)}`,
+      { method: "DELETE" },
+    ),
+
+  revokeAllOverlayDevices: () =>
+    requestJson<{ revoked: boolean; count?: number }>("/api/me/overlay-devices", {
+      method: "DELETE",
     }),
 
   // 운영자 전용 관리자 API (Google 계정 HttpOnly 세션 쿠키 인증)

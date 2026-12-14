@@ -24,14 +24,17 @@ from .auth_store import (
     AUTH_SESSION_LIFETIME_SECONDS,
     OAUTH_STATE_LIFETIME_SECONDS,
     AuthStore,
+    OAuthStateRecord,
     UserRecord,
 )
 from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
+from .overlay_store import OverlayLogin
 
 _LOG = logging.getLogger(__name__)
 
 AUTH_COOKIE_NAME = "pob_user_session"
 _OAUTH_STATE_COOKIE = "pob_oauth_state"
+_OAUTH_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -68,7 +71,7 @@ class GoogleOAuthConfig:
 GoogleExchangeFn = Callable[[str, str, str, str], Awaitable[GoogleIdentity]]
 
 
-def _pkce_challenge(verifier: str) -> str:
+def pkce_challenge(verifier: str) -> str:
     digest = sha256(verifier.encode("ascii")).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
@@ -93,6 +96,23 @@ def _safe_next_path(raw: str | None) -> str:
 def _redirect_with_error(next_path: str, code: str) -> str:
     sep = "&" if "?" in next_path else "?"
     return f"{next_path}{sep}{urlencode({'auth_error': code})}"
+
+
+def _loopback_url(login: OverlayLogin, **result: str) -> str:
+    query = urlencode({**result, "state": login.client_state})
+    return f"http://127.0.0.1:{login.port}/callback?{query}"
+
+
+def _finish_oauth(url: str) -> RedirectResponse:
+    response = RedirectResponse(url, status_code=302, headers=_OAUTH_HEADERS)
+    response.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
+    return response
+
+
+def _oauth_error(error: str, saved: OAuthStateRecord | None = None) -> RedirectResponse:
+    if saved and saved.overlay:
+        return _finish_oauth(_loopback_url(saved.overlay, error=error))
+    return _finish_oauth(_redirect_with_error(saved.next_path if saved else "/", error))
 
 
 def _decode_jwt_payload_unverified(id_token: str) -> dict[str, Any]:
@@ -246,11 +266,21 @@ class GoogleAuthController:
     async def google_start_ep(self, request: Request) -> Response:
         if limited := self.limits.check(request, "auth"):
             return limited
-        next_path = _safe_next_path(request.query_params.get("next"))
+        return await self.begin_google_login(request)
+
+    async def begin_google_login(
+        self, request: Request, *, overlay: OverlayLogin | None = None
+    ) -> Response:
+        next_path = (
+            "/" if overlay else _safe_next_path(request.query_params.get("next"))
+        )
         if not self.config.enabled:
-            return RedirectResponse(
-                _redirect_with_error(next_path, "not_configured"), status_code=302
+            target = (
+                _loopback_url(overlay, error="oauth_not_configured")
+                if overlay
+                else _redirect_with_error(next_path, "not_configured")
             )
+            return RedirectResponse(target, status_code=302, headers=_OAUTH_HEADERS)
 
         code_verifier = secrets.token_urlsafe(48)
         nonce = secrets.token_urlsafe(24)
@@ -259,6 +289,7 @@ class GoogleAuthController:
             code_verifier=code_verifier,
             nonce=nonce,
             next_path=next_path,
+            overlay=overlay,
         )
         params = urlencode(
             {
@@ -268,12 +299,14 @@ class GoogleAuthController:
                 "scope": "openid email profile",
                 "state": state,
                 "nonce": nonce,
-                "code_challenge": _pkce_challenge(code_verifier),
+                "code_challenge": pkce_challenge(code_verifier),
                 "code_challenge_method": "S256",
                 "prompt": "select_account",
             }
         )
-        response = RedirectResponse(f"{_GOOGLE_AUTH_URL}?{params}", status_code=302)
+        response = RedirectResponse(
+            f"{_GOOGLE_AUTH_URL}?{params}", status_code=302, headers=_OAUTH_HEADERS
+        )
         response.set_cookie(
             _OAUTH_STATE_COOKIE,
             state_cookie,
@@ -283,38 +316,37 @@ class GoogleAuthController:
             samesite="lax",
             secure=self._cookie_secure(request),
         )
-        response.headers["Cache-Control"] = "no-store"
         return response
 
     async def google_callback_ep(self, request: Request) -> Response:
         if limited := self.limits.check(request, "auth"):
             return limited
         state_cookie = request.cookies.get(_OAUTH_STATE_COOKIE, "")
-        error_param = request.query_params.get("error")
-        if error_param:
-            code = "cancelled" if error_param == "access_denied" else "oauth_failed"
-            resp = RedirectResponse(_redirect_with_error("/", code), status_code=302)
-            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
-            return resp
-
-        state_param = request.query_params.get("state", "")
-        auth_code = request.query_params.get("code", "")
-        if not self.config.enabled or not state_param or not auth_code:
-            resp = RedirectResponse(
-                _redirect_with_error("/", "invalid_state"), status_code=302
-            )
-            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
-            return resp
+        query = request.query_params
+        state_param = query.get("state", "")
+        if (
+            not self.config.enabled
+            or len(query.getlist("state")) != 1
+            or not _TOKEN_RE.fullmatch(state_param)
+            or not _TOKEN_RE.fullmatch(state_cookie)
+        ):
+            return _oauth_error("invalid_state")
 
         saved_state = await asyncio.to_thread(
             self.store.consume_oauth_state, state_param, state_cookie
         )
         if saved_state is None:
-            resp = RedirectResponse(
-                _redirect_with_error("/", "invalid_state"), status_code=302
+            return _oauth_error("invalid_state")
+        if "error" in query:
+            cancelled = (
+                query.getlist("error") == ["access_denied"] and "code" not in query
             )
-            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
-            return resp
+            return _oauth_error(
+                "cancelled" if cancelled else "oauth_failed", saved_state
+            )
+        auth_code = query.get("code", "")
+        if not auth_code or len(query.getlist("code")) != 1:
+            return _oauth_error("oauth_failed", saved_state)
 
         redirect_uri = self._callback_uri(request)
         try:
@@ -334,13 +366,8 @@ class GoogleAuthController:
                     saved_state.nonce,
                 )
         except Exception as exc:
-            _LOG.warning("Google OAuth 로그인 실패: %s", exc)
-            resp = RedirectResponse(
-                _redirect_with_error(saved_state.next_path, "oauth_failed"),
-                status_code=302,
-            )
-            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
-            return resp
+            _LOG.warning("Google OAuth 로그인 실패 (%s)", type(exc).__name__)
+            return _oauth_error("oauth_failed", saved_state)
 
         user = await asyncio.to_thread(
             self.store.upsert_google_user,
@@ -350,13 +377,15 @@ class GoogleAuthController:
             avatar_url=identity.avatar_url,
         )
         if user.status != "active":
-            resp = RedirectResponse(
-                _redirect_with_error(saved_state.next_path, "suspended"),
-                status_code=302,
+            return _oauth_error("suspended", saved_state)
+        # 기기 위임은 기존 브라우저 계정이나 게스트 빌드의 소유권을 바꾸지 않는다.
+        if saved_state.overlay is not None:
+            code = await asyncio.to_thread(
+                self.store.overlay.issue_auth_code, user.user_id, saved_state.overlay
             )
-            resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
-            resp.headers["Cache-Control"] = "no-store"
-            return resp
+            if code is None:
+                return _oauth_error("suspended", saved_state)
+            return _finish_oauth(_loopback_url(saved_state.overlay, code=code))
         session_token = await asyncio.to_thread(self.store.create_session, user.user_id)
 
         if self._on_login_claim is not None:
@@ -365,8 +394,7 @@ class GoogleAuthController:
             except Exception as exc:
                 _LOG.warning("게스트 빌드 자동 편입 실패 (로그인은 유지): %s", exc)
 
-        resp = RedirectResponse(saved_state.next_path, status_code=302)
-        resp.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
+        resp = _finish_oauth(saved_state.next_path)
         resp.set_cookie(
             AUTH_COOKIE_NAME,
             session_token,
@@ -376,7 +404,6 @@ class GoogleAuthController:
             samesite="lax",
             secure=self._cookie_secure(request),
         )
-        resp.headers["Cache-Control"] = "no-store"
         return resp
 
     async def update_profile_ep(self, request: Request) -> JSONResponse:

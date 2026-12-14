@@ -96,6 +96,13 @@ def test_public_poe2_price_categories_and_conversion(
         core = {"primary": "exalted", "rates": {"divine": 0.01}}
         if "/exchange/" in url.path:
             assert url.path == "/poe2/api/economy/exchange/current/overview"
+            assert category in {
+                "Currency",
+                "Runes",
+                "SoulCores",
+                "Idols",
+                "LineageSupportGems",
+            }
             names = {"Runes": "Iron Rune", "LineageSupportGems": "Rakiata's Flow"}
             rows = [{"id": "key", "primaryValue": 20}] if category in names else []
             body = {
@@ -107,7 +114,13 @@ def test_public_poe2_price_categories_and_conversion(
             assert url.path == "/poe2/api/economy/stash/current/item/overview"
             body = {
                 "core": {"primary": "divine"},
-                "lines": [{"name": "Threaded Light", "primaryValue": 3.5}]
+                "lines": [
+                    {
+                        "name": "Threaded Light",
+                        "primaryValue": 3.5,
+                        "sparkLine": {"totalChange": 10, "data": [0, 10]},
+                    }
+                ]
                 if category == "UniqueArmours"
                 else [],
             }
@@ -116,6 +129,10 @@ def test_public_poe2_price_categories_and_conversion(
     monkeypatch.setattr(economy, "urlopen", response)
     path = tmp_path / "prices.json"
     assert ladder(["--game", "poe2", "prices", "Sample", "--out", str(path)]) == 0
+    [armour] = json.loads(path.read_text(encoding="utf-8"))["categories"][
+        "UniqueArmours"
+    ]
+    assert not {"priceChange7d", "sparkline", "sparkLine"}.intersection(armour)
     table = PriceTable.load(path)
     assert table.game == "poe2"
     assert table.unique("Threaded Light") == Decimal("3.5")

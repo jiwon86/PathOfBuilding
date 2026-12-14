@@ -1,0 +1,229 @@
+/* 시스템 브라우저용 POB AGENT 데스크톱 오버레이 기기 페어링 승인 · 기기 관리 화면 */
+
+.ovp-page {
+  min-height: 100vh;
+  background: radial-gradient(circle at 50% 0%, rgba(200, 165, 103, 0.08), transparent 45%), var(--bg, #08080a);
+  color: var(--text, #e4dfd3);
+  display: flex;
+  flex-direction: column;
+}
+
+.ovp-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  background: linear-gradient(180deg, #151317 0%, #0d0c0f 100%);
+  border-bottom: 1px solid var(--border-strong, #4e402f);
+}
+
+.ovp-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: none;
+  color: var(--gold-bright, #e6cb94);
+  font-family: var(--font-display, Georgia, serif);
+  font-weight: 700;
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.ovp-main {
+  width: min(680px, 100%);
+  margin: 28px auto 48px;
+  padding: 0 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.ovp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #16151a 0%, #100f13 100%);
+  border: 1px solid var(--border-strong, #4e402f);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+}
+
+.ovp-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 17px;
+  color: var(--gold-bright, #e6cb94);
+}
+
+.ovp-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted, #988f80);
+  line-height: 1.55;
+}
+
+.ovp-code-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.ovp-code-input {
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+  text-align: center;
+  padding: 10px 12px;
+  border-radius: 4px;
+  background: #0a090c;
+  border: 1px solid var(--border-strong, #4e402f);
+  color: var(--gold-bright, #e6cb94);
+}
+
+.ovp-code-input:focus {
+  outline: none;
+  border-color: var(--gold, #c8a567);
+}
+
+.ovp-meta-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 4px;
+  background: rgba(8, 8, 10, 0.7);
+  border: 1px solid rgba(200, 165, 103, 0.25);
+}
+
+.ovp-meta-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+
+.ovp-meta-k {
+  color: var(--text-muted, #988f80);
+}
+
+.ovp-meta-v {
+  font-weight: 600;
+  color: var(--text, #e4dfd3);
+}
+
+.ovp-builds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.ovp-build-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 4px;
+  background: rgba(16, 15, 20, 0.9);
+  border: 1px solid var(--border, #2a2520);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.ovp-build-opt:hover {
+  border-color: rgba(200, 165, 103, 0.52);
+}
+
+.ovp-build-opt.is-selected {
+  border-color: var(--gold, #c8a567);
+  background: rgba(200, 165, 103, 0.1);
+}
+
+.ovp-build-title {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--text, #e4dfd3);
+}
+
+.ovp-build-sub {
+  font-size: 11.5px;
+  color: var(--text-muted, #988f80);
+}
+
+.ovp-policy {
+  padding: 9px 12px;
+  border-radius: 4px;
+  background: rgba(200, 165, 103, 0.08);
+  border: 1px solid rgba(200, 165, 103, 0.28);
+  font-size: 12px;
+  line-height: 1.5;
+  color: #dfd4bd;
+}
+
+.ovp-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ovp-status-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 4px;
+  font-size: 12.5px;
+}
+
+.ovp-status-banner.is-ok {
+  background: rgba(110, 196, 126, 0.12);
+  border: 1px solid rgba(110, 196, 126, 0.42);
+  color: #93e5ad;
+}
+
+.ovp-status-banner.is-err {
+  background: rgba(217, 91, 91, 0.12);
+  border: 1px solid rgba(217, 91, 91, 0.45);
+  color: #f3a1a1;
+}
+
+.ovp-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 4px;
+  background: rgba(10, 9, 13, 0.72);
+  border: 1px solid var(--border, #2a2520);
+}
+
+.ovp-device-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ovp-device-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text, #e4dfd3);
+}
+
+.ovp-device-sub {
+  font-size: 11.5px;
+  color: var(--text-muted, #988f80);
+}

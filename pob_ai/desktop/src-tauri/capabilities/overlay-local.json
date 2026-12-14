@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay-local",
+  "description": "로컬 번들 전용 overlay 창에만 최소 권한을 허용한다 (원격 main 창 capability = 0).",
+  "windows": ["overlay"],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-hide",
+    "core:window:allow-start-dragging",
+    "allow-overlay-get-state",
+    "allow-overlay-read-clipboard-once",
+    "allow-overlay-lookup-economy",
+    "allow-overlay-compare-slots",
+    "allow-overlay-start-google-login",
+    "allow-overlay-cancel-google-login",
+    "allow-overlay-start-pairing",
+    "allow-overlay-poll-pairing",
+    "allow-overlay-switch-build",
+    "allow-overlay-revoke-pairing",
+    "allow-overlay-hide"
+  ]
+}
