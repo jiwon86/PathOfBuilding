@@ -249,6 +249,48 @@
   gap: 2px;
 }
 
+.ov-tt-props.has-filters {
+  align-items: stretch;
+  gap: 2px;
+}
+
+.ov-tt-prop-row {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 2px 6px;
+}
+
+/* 상단 기본 스탯(퀄리티·물리/원소/총 DPS·치명·공속·방어·홈) 필터 그리드:
+ * 우측 84px 입력이 아래 아이템 레벨·옵션 입력과 정확히 같은 X열을 유지한다. */
+.ov-tt-prop-filter-grid {
+  width: 100%;
+  max-width: 296px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 84px;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-tt-prop-label-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0 4px;
+  text-align: center;
+  min-width: 0;
+}
+
+.ov-tt-prop-sub {
+  margin-left: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #e6c67c;
+  white-space: nowrap;
+}
+
 .ov-tt-meta-block {
   display: flex;
   flex-direction: column;

@@ -45,6 +45,8 @@ pub struct TradeSearchRequest {
     pub min_ilvl: Option<u32>,
     pub online_mode: String,
     pub selected_mods: Vec<TradeModFilterInput>,
+    #[serde(default)]
+    pub equipment_filters: HashMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -330,6 +332,84 @@ impl RateLimitState {
         if !parsed_rules.is_empty() {
             self.rules = parsed_rules;
         }
+    }
+}
+
+/// 아이템 유형별 기본 스탯 필터(`quality`, `dps`, `pdps`, `edps`, `crit`, `aps`, `ar`, `ev`, `es`, `block`, `spirit`, `sockets`, `links`)를
+/// PoE 2(`equipment_filters` / `type_filters`) 및 PoE 1(`weapon_filters` / `armour_filters` / `socket_filters` / `misc_filters`) 스키마에 맞게 배치한다.
+fn apply_equipment_filters(
+    game: &str,
+    equipment_filters: &HashMap<String, f64>,
+    type_filters: &mut Map<String, Value>,
+    misc_filters: &mut Map<String, Value>,
+    filters_root: &mut Map<String, Value>,
+) {
+    let mut equip_map = Map::new();
+    let mut weapon_map = Map::new();
+    let mut armour_map = Map::new();
+    let mut socket_map = Map::new();
+
+    for (raw_key, &val) in equipment_filters {
+        if !val.is_finite() || val <= 0.0 {
+            continue;
+        }
+        let min_obj = json!({ "min": val });
+        if game == "poe2" {
+            match raw_key.as_str() {
+                "quality" => {
+                    type_filters.insert("quality".into(), min_obj);
+                }
+                "dps" | "pdps" | "edps" | "damage" | "crit" | "aps" | "ar" | "ev" | "es"
+                | "block" | "spirit" => {
+                    equip_map.insert(raw_key.clone(), min_obj);
+                }
+                "sockets" => {
+                    equip_map.insert("rune_sockets".into(), min_obj);
+                }
+                _ => {}
+            }
+        } else {
+            match raw_key.as_str() {
+                "quality" => {
+                    misc_filters.insert("quality".into(), min_obj);
+                }
+                "dps" | "pdps" | "edps" | "damage" | "crit" | "aps" => {
+                    weapon_map.insert(raw_key.clone(), min_obj);
+                }
+                "ar" | "ev" | "es" | "block" => {
+                    armour_map.insert(raw_key.clone(), min_obj);
+                }
+                "sockets" | "links" => {
+                    socket_map.insert(raw_key.clone(), min_obj);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !equip_map.is_empty() {
+        filters_root.insert(
+            "equipment_filters".into(),
+            json!({ "filters": Value::Object(equip_map) }),
+        );
+    }
+    if !weapon_map.is_empty() {
+        filters_root.insert(
+            "weapon_filters".into(),
+            json!({ "filters": Value::Object(weapon_map) }),
+        );
+    }
+    if !armour_map.is_empty() {
+        filters_root.insert(
+            "armour_filters".into(),
+            json!({ "filters": Value::Object(armour_map) }),
+        );
+    }
+    if !socket_map.is_empty() {
+        filters_root.insert(
+            "socket_filters".into(),
+            json!({ "filters": Value::Object(socket_map) }),
+        );
     }
 }
 
@@ -819,6 +899,13 @@ impl TradeClient {
         }
 
         let mut filters_root = Map::new();
+        apply_equipment_filters(
+            &req.game,
+            &req.equipment_filters,
+            &mut type_filters,
+            &mut misc_filters,
+            &mut filters_root,
+        );
         if !type_filters.is_empty() {
             filters_root.insert(
                 "type_filters".into(),
@@ -1174,5 +1261,45 @@ mod tests {
         h2.insert("x-rate-limit-ip-state", "1:10:0".parse().unwrap());
         st2.update_from_headers(&h2, StatusCode::OK);
         assert!(st2.check_wait_secs().is_none());
+    }
+
+    #[test]
+    fn equipment_filters_map_to_poe2_and_poe1_schemas_correctly() {
+        let mut eq = HashMap::new();
+        eq.insert("quality".into(), 20.0);
+        eq.insert("pdps".into(), 336.0);
+        eq.insert("edps".into(), 94.0);
+        eq.insert("crit".into(), 12.0);
+        eq.insert("aps".into(), 1.35);
+        eq.insert("sockets".into(), 2.0);
+        eq.insert("ar".into(), 500.0);
+        eq.insert("spirit".into(), 90.0);
+        eq.insert("links".into(), 6.0);
+
+        // PoE 2: quality -> type_filters, 무기/방어/정신력/룬 홈 -> equipment_filters
+        let mut t2 = Map::new();
+        let mut m2 = Map::new();
+        let mut r2 = Map::new();
+        apply_equipment_filters("poe2", &eq, &mut t2, &mut m2, &mut r2);
+        assert_eq!(t2["quality"]["min"], json!(20.0));
+        let ef = &r2["equipment_filters"]["filters"];
+        assert_eq!(ef["pdps"]["min"], json!(336.0));
+        assert_eq!(ef["edps"]["min"], json!(94.0));
+        assert_eq!(ef["crit"]["min"], json!(12.0));
+        assert_eq!(ef["aps"]["min"], json!(1.35));
+        assert_eq!(ef["rune_sockets"]["min"], json!(2.0));
+        assert_eq!(ef["ar"]["min"], json!(500.0));
+        assert_eq!(ef["spirit"]["min"], json!(90.0));
+
+        // PoE 1: quality -> misc_filters, 무기 -> weapon_filters, 방어 -> armour_filters, 소켓/링크 -> socket_filters
+        let mut t1 = Map::new();
+        let mut m1 = Map::new();
+        let mut r1 = Map::new();
+        apply_equipment_filters("poe1", &eq, &mut t1, &mut m1, &mut r1);
+        assert_eq!(m1["quality"]["min"], json!(20.0));
+        assert_eq!(r1["weapon_filters"]["filters"]["pdps"]["min"], json!(336.0));
+        assert_eq!(r1["armour_filters"]["filters"]["ar"]["min"], json!(500.0));
+        assert_eq!(r1["socket_filters"]["filters"]["sockets"]["min"], json!(2.0));
+        assert_eq!(r1["socket_filters"]["filters"]["links"]["min"], json!(6.0));
     }
 }

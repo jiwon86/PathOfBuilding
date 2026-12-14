@@ -16,7 +16,13 @@ import type {
   ResistGapSummary,
   SlotCompareEntry,
 } from "../types";
-import type { ClipboardRarity, ParsedClipboardItem, ParsedModLine } from "./itemClipboardParser";
+import type {
+  ClipboardRarity,
+  EquipmentFilterKey,
+  ParsedClipboardItem,
+  ParsedItemProperty,
+  ParsedModLine,
+} from "./itemClipboardParser";
 import type { ItemDecisionReport, ModNumericSpec, ModValuationRow } from "./itemDecisionRules";
 import { PriceTrendModal } from "./PriceTrendModal";
 import "./ItemDecisionCard.css";
@@ -58,6 +64,7 @@ export interface LiveTradeFilterPayload {
     scope: string;
     minValue: number | null;
   }>;
+  equipmentFilters?: Partial<Record<EquipmentFilterKey, number>>;
 }
 
 export interface LiveTradeListing {
@@ -347,6 +354,58 @@ function formatMinorCurrencyLabel(raw: string, isKo: boolean): string {
   return raw;
 }
 
+interface EquipmentPropFilterSpec {
+  key: EquipmentFilterKey;
+  label: string;
+  valueText: string;
+  augmented?: boolean;
+  subTag?: string;
+  numericValue: number;
+  step: number;
+  decimals: number;
+  unitSuffix: string;
+  /** true이면 수치 완화(90%/80%) 프리셋이 최소값에 반영된다(DPS·방어·정신력). */
+  scalable: boolean;
+  copyLabelKo: string;
+  copyLabelEn: string;
+}
+
+function classifyPropertyFilterKey(
+  prop: ParsedItemProperty,
+  stats: ParsedClipboardItem["equipmentStats"],
+  singleElemLine: boolean,
+): EquipmentFilterKey | null {
+  const k = prop.label.trim().toLowerCase();
+  if (/^(?:physical damage|물리 피해)$/.test(k)) {
+    return stats.pdps != null ? "pdps" : stats.avgDamage != null ? "damage" : null;
+  }
+  if (/^(?:elemental damage|원소 피해|fire damage|화염 피해|cold damage|냉기 피해|lightning damage|번개 피해)$/.test(k)) {
+    return singleElemLine && stats.edps != null ? "edps" : null;
+  }
+  if (/^(?:critical (?:hit|strike) chance|치명타(?: 명중)? 확률)$/.test(k) && stats.crit != null) {
+    return "crit";
+  }
+  if (/^(?:attacks per second|초당 공격 횟수|공격 속도)$/.test(k) && stats.aps != null) {
+    return "aps";
+  }
+  if (/^(?:armour|방어도)$/.test(k) && stats.armour != null) {
+    return "ar";
+  }
+  if (/^(?:evasion rating|회피(?: 수치)?)$/.test(k) && stats.evasion != null) {
+    return "ev";
+  }
+  if (/^(?:energy shield|에너지 보호막)$/.test(k) && stats.energyShield != null) {
+    return "es";
+  }
+  if (/^(?:block chance|chance to block|막기 확률)$/.test(k) && stats.block != null) {
+    return "block";
+  }
+  if (/^(?:spirit|정신력)$/.test(k) && stats.spirit != null) {
+    return "spirit";
+  }
+  return null;
+}
+
 function resolveModTradeScope(row: ModValuationRow): string {
   if (row.mod.isRune) return "rune";
   if (row.mod.isEnchant) return "enchant";
@@ -632,6 +691,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   const [minIlvlInput, setMinIlvlInput] = useState<string>(
     parsed.itemLevel != null ? String(parsed.itemLevel) : "",
   );
+  const [checkedProps, setCheckedProps] = useState<Partial<Record<EquipmentFilterKey, boolean>>>({});
+  const [customPropMins, setCustomPropMins] = useState<Partial<Record<EquipmentFilterKey, string>>>({});
   const [copiedKind, setCopiedKind] = useState<"name" | "filters" | null>(null);
   const [artFailed, setArtFailed] = useState(false);
   const [trendModalOpen, setTrendModalOpen] = useState(false);
@@ -673,6 +734,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     setOnlineMode(game === "poe2" ? "securable" : "online");
     setLockIlvl(decision.role === "crafting_base" && parsed.itemLevel != null);
     setMinIlvlInput(parsed.itemLevel != null ? String(parsed.itemLevel) : "");
+    setCheckedProps({});
+    setCustomPropMins({});
     setCopiedKind(null);
     setTrendModalOpen(false);
     liveTradeSeqRef.current += 1;
@@ -788,6 +851,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   const applyRatioPreset = (ratio: FilterMinRatio) => {
     setFilterRatio(ratio);
     setCustomMins({});
+    setCustomPropMins({});
   };
 
   const selectCoreModsOnly = () => {
@@ -800,7 +864,325 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
 
   const clearAllMods = () => {
     setCheckedIds({});
+    setCheckedProps({});
+    setLockIlvl(false);
   };
+
+  // 아이템 유형에 실제로 존재하는 상단 기본 스탯(퀄리티·물리/원소/총 DPS·치명·공속·방어도·회피·ES·막기·정신력·홈)을
+  // 툴팁 내 검색 가능 필터 행으로 구성한다.
+  const equipmentPropRows = useMemo<Array<{ spec: EquipmentPropFilterSpec | null; plain?: ParsedItemProperty }>>(() => {
+    const stats = parsed.equipmentStats;
+    const rows: Array<{ spec: EquipmentPropFilterSpec | null; plain?: ParsedItemProperty }> = [];
+    const seenKeys = new Set<EquipmentFilterKey>();
+
+    if (parsed.quality != null && parsed.quality > 0) {
+      seenKeys.add("quality");
+      rows.push({
+        spec: {
+          key: "quality",
+          label: isKo ? "퀄리티" : "Quality",
+          valueText: `+${parsed.quality}%`,
+          augmented: true,
+          numericValue: parsed.quality,
+          step: 1,
+          decimals: 0,
+          unitSuffix: "%",
+          scalable: false,
+          copyLabelKo: "퀄리티",
+          copyLabelEn: "Quality",
+        },
+      });
+    }
+
+    const elemPropCount = parsed.properties.filter((p) =>
+      /^(?:elemental damage|원소 피해|fire damage|화염 피해|cold damage|냉기 피해|lightning damage|번개 피해)$/i.test(
+        p.label.trim(),
+      ),
+    ).length;
+    const singleElemLine = elemPropCount === 1;
+
+    let lastDamageInsertIdx = -1;
+    for (const prop of parsed.properties) {
+      const fk = classifyPropertyFilterKey(prop, stats, singleElemLine);
+      const isDamageLine =
+        /^(?:physical damage|물리 피해|elemental damage|원소 피해|fire damage|화염 피해|cold damage|냉기 피해|lightning damage|번개 피해|chaos damage|카오스 피해)$/i.test(
+          prop.label.trim(),
+        );
+      if (fk && !seenKeys.has(fk)) {
+        seenKeys.add(fk);
+        let spec: EquipmentPropFilterSpec | null = null;
+        if (fk === "pdps" && stats.pdps != null) {
+          spec = {
+            key: "pdps",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            subTag: `pDPS ${Math.round(stats.pdps)}`,
+            numericValue: Math.round(stats.pdps),
+            step: 1,
+            decimals: 0,
+            unitSuffix: "",
+            scalable: true,
+            copyLabelKo: "물리 DPS",
+            copyLabelEn: "pDPS",
+          };
+        } else if (fk === "damage" && stats.avgDamage != null) {
+          spec = {
+            key: "damage",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            numericValue: Math.round(stats.avgDamage),
+            step: 1,
+            decimals: 0,
+            unitSuffix: "",
+            scalable: true,
+            copyLabelKo: "평균 피해",
+            copyLabelEn: "Avg Damage",
+          };
+        } else if (fk === "edps" && stats.edps != null) {
+          spec = {
+            key: "edps",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            subTag: `eDPS ${Math.round(stats.edps)}`,
+            numericValue: Math.round(stats.edps),
+            step: 1,
+            decimals: 0,
+            unitSuffix: "",
+            scalable: true,
+            copyLabelKo: "원소 DPS",
+            copyLabelEn: "eDPS",
+          };
+        } else if (fk === "crit" && stats.crit != null) {
+          spec = {
+            key: "crit",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            numericValue: stats.crit,
+            step: 0.1,
+            decimals: 2,
+            unitSuffix: "%",
+            scalable: false,
+            copyLabelKo: "치명타 확률",
+            copyLabelEn: "Crit",
+          };
+        } else if (fk === "aps" && stats.aps != null) {
+          spec = {
+            key: "aps",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            numericValue: stats.aps,
+            step: 0.05,
+            decimals: 2,
+            unitSuffix: "",
+            scalable: false,
+            copyLabelKo: "공격 속도",
+            copyLabelEn: "APS",
+          };
+        } else if (fk === "ar" && stats.armour != null) {
+          spec = {
+            key: "ar",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            numericValue: stats.armour,
+            step: 1,
+            decimals: 0,
+            unitSuffix: "",
+            scalable: true,
+            copyLabelKo: "방어도",
+            copyLabelEn: "Armour",
+          };
+        } else if (fk === "ev" && stats.evasion != null) {
+          spec = {
+            key: "ev",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            numericValue: stats.evasion,
+            step: 1,
+            decimals: 0,
+            unitSuffix: "",
+            scalable: true,
+            copyLabelKo: "회피",
+            copyLabelEn: "Evasion",
+          };
+        } else if (fk === "es" && stats.energyShield != null) {
+          spec = {
+            key: "es",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            numericValue: stats.energyShield,
+            step: 1,
+            decimals: 0,
+            unitSuffix: "",
+            scalable: true,
+            copyLabelKo: "에너지 보호막",
+            copyLabelEn: "ES",
+          };
+        } else if (fk === "block" && stats.block != null) {
+          spec = {
+            key: "block",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            numericValue: stats.block,
+            step: 1,
+            decimals: 0,
+            unitSuffix: "%",
+            scalable: false,
+            copyLabelKo: "막기 확률",
+            copyLabelEn: "Block",
+          };
+        } else if (fk === "spirit" && stats.spirit != null) {
+          spec = {
+            key: "spirit",
+            label: prop.label,
+            valueText: prop.value,
+            augmented: prop.augmented,
+            numericValue: stats.spirit,
+            step: 1,
+            decimals: 0,
+            unitSuffix: "",
+            scalable: true,
+            copyLabelKo: "정신력",
+            copyLabelEn: "Spirit",
+          };
+        }
+        if (spec) {
+          rows.push({ spec });
+          if (isDamageLine) lastDamageInsertIdx = rows.length;
+          continue;
+        }
+      }
+      rows.push({ spec: null, plain: prop });
+      if (isDamageLine) lastDamageInsertIdx = rows.length;
+    }
+
+    // 복합 원소 피해(화염+냉기 등)가 2줄 이상이면 원소 DPS 합산 행을 피해 줄 바로 아래에 추가한다.
+    const extraWeaponRows: Array<{ spec: EquipmentPropFilterSpec | null }> = [];
+    if (elemPropCount >= 2 && stats.edps != null && !seenKeys.has("edps")) {
+      seenKeys.add("edps");
+      extraWeaponRows.push({
+        spec: {
+          key: "edps",
+          label: isKo ? "원소 DPS" : "Elemental DPS",
+          valueText: `${stats.edps.toFixed(1)}`,
+          augmented: true,
+          numericValue: Math.round(stats.edps),
+          step: 1,
+          decimals: 0,
+          unitSuffix: "",
+          scalable: true,
+          copyLabelKo: "원소 DPS",
+          copyLabelEn: "eDPS",
+        },
+      });
+    }
+    // 물리+원소 등 2종 이상 피해가 합쳐진 무기에는 총 DPS 검색 행을 제공한다.
+    if (
+      stats.dps != null &&
+      !seenKeys.has("dps") &&
+      ((stats.pdps != null && stats.edps != null) ||
+        (stats.pdps == null && stats.edps == null))
+    ) {
+      seenKeys.add("dps");
+      extraWeaponRows.push({
+        spec: {
+          key: "dps",
+          label: isKo ? "총 DPS" : "Total DPS",
+          valueText: `${stats.dps.toFixed(1)}`,
+          augmented: true,
+          numericValue: Math.round(stats.dps),
+          step: 1,
+          decimals: 0,
+          unitSuffix: "",
+          scalable: true,
+          copyLabelKo: "총 DPS",
+          copyLabelEn: "DPS",
+        },
+      });
+    }
+    if (extraWeaponRows.length > 0) {
+      const insertAt = lastDamageInsertIdx >= 0 ? lastDamageInsertIdx : rows.length;
+      rows.splice(insertAt, 0, ...extraWeaponRows);
+    }
+
+    if (parsed.sockets && stats.socketCount != null && !seenKeys.has("sockets")) {
+      seenKeys.add("sockets");
+      rows.push({
+        spec: {
+          key: "sockets",
+          label: isKo ? "홈" : "Sockets",
+          valueText: parsed.sockets,
+          subTag: isKo ? `${stats.socketCount}칸` : `${stats.socketCount}S`,
+          numericValue: stats.socketCount,
+          step: 1,
+          decimals: 0,
+          unitSuffix: "",
+          scalable: false,
+          copyLabelKo: game === "poe2" ? "룬 홈" : "홈",
+          copyLabelEn: "Sockets",
+        },
+      });
+    }
+    if (game === "poe1" && stats.maxLinks != null && stats.maxLinks >= 5 && !seenKeys.has("links")) {
+      seenKeys.add("links");
+      rows.push({
+        spec: {
+          key: "links",
+          label: isKo ? "연결" : "Links",
+          valueText: `${stats.maxLinks}L`,
+          augmented: true,
+          numericValue: stats.maxLinks,
+          step: 1,
+          decimals: 0,
+          unitSuffix: "L",
+          scalable: false,
+          copyLabelKo: "연결",
+          copyLabelEn: "Links",
+        },
+      });
+    }
+
+    return rows;
+  }, [parsed.quality, parsed.properties, parsed.equipmentStats, parsed.sockets, isKo, game]);
+
+  const getEffectivePropMin = useCallback(
+    (spec: EquipmentPropFilterSpec): string => {
+      const custom = customPropMins[spec.key];
+      if (custom !== undefined) {
+        return custom;
+      }
+      if (spec.scalable && filterRatio !== 100) {
+        const scaled = (spec.numericValue * filterRatio) / 100;
+        return String(spec.decimals > 0 ? roundTo(scaled, spec.decimals) : Math.floor(scaled));
+      }
+      return String(spec.numericValue);
+    },
+    [customPropMins, filterRatio],
+  );
+
+  const activeEquipmentFilters = useMemo<Partial<Record<EquipmentFilterKey, number>>>(() => {
+    const out: Partial<Record<EquipmentFilterKey, number>> = {};
+    if (!showConditionControls) return out;
+    for (const row of equipmentPropRows) {
+      if (!row.spec || !checkedProps[row.spec.key]) continue;
+      const rawStr = getEffectivePropMin(row.spec).trim();
+      const num = Number.parseFloat(rawStr);
+      if (Number.isFinite(num) && num > 0) {
+        out[row.spec.key] = num;
+      }
+    }
+    return out;
+  }, [showConditionControls, equipmentPropRows, checkedProps, getEffectivePropMin]);
+
+  const checkedPropCount = Object.keys(activeEquipmentFilters).length;
 
   const getEffectiveMin = useCallback(
     (row: ModValuationRow): string | null => {
@@ -843,6 +1225,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
       minIlvl: showConditionControls && lockIlvl && effectiveMinIlvl != null ? effectiveMinIlvl : null,
       onlineMode,
       selectedMods,
+      equipmentFilters: activeEquipmentFilters,
     };
   }, [
     onLiveTradeSearch,
@@ -863,6 +1246,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     lockIlvl,
     effectiveMinIlvl,
     onlineMode,
+    activeEquipmentFilters,
   ]);
 
   const liveTradeFingerprint = useMemo(
@@ -948,11 +1332,20 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
           ? t("타락", "Corrupted")
           : t("미타락", "Uncorrupted")
         : null;
+    const propDraftParts = equipmentPropRows
+      .filter((r): r is { spec: EquipmentPropFilterSpec } => Boolean(r.spec && checkedProps[r.spec.key]))
+      .map((r) => {
+        const val = getEffectivePropMin(r.spec).trim();
+        const label = isKo ? r.spec.copyLabelKo : r.spec.copyLabelEn;
+        return val ? `${label} ≥ ${val}${r.spec.unitSuffix}` : null;
+      })
+      .filter((v): v is string => Boolean(v));
     const parts = [
       copyNameTarget,
       ...structuralLocks.map((r) => r.valueText).filter((v) => v !== copyNameTarget),
       ...(corruptionPart ? [corruptionPart] : []),
       ...(lockIlvl && effectiveMinIlvl != null ? [`iLvl ≥ ${effectiveMinIlvl}`] : []),
+      ...propDraftParts,
       ...checkedModRows.map(formatCheckedModFilter),
     ];
     void copyTextWithFeedback(parts.join(" | "), "filters");
@@ -1192,26 +1585,87 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
             </div>
 
             <div className="ov-tt-body">
-              <div className="ov-tt-props">
+              <div className={`ov-tt-props ${showConditionControls && equipmentPropRows.some((r) => r.spec) ? "has-filters" : ""}`}>
                 {parsed.itemClassRaw && <div className="ov-tt-class">{parsed.itemClassRaw}</div>}
-                {parsed.quality != null && (
-                  <div className="ov-tt-prop">
-                    <span className="ov-tt-prop-k">{t("퀄리티", "Quality")}:</span>{" "}
-                    <span className="ov-tt-prop-v is-aug">+{parsed.quality}%</span>
-                  </div>
-                )}
-                {parsed.properties.map((prop, idx) => (
-                  <div key={`${idx}-${prop.label}`} className="ov-tt-prop">
-                    <span className="ov-tt-prop-k">{prop.label}:</span>{" "}
-                    <span className={`ov-tt-prop-v ${prop.augmented ? "is-aug" : ""}`}>{prop.value}</span>
-                  </div>
-                ))}
-                {parsed.sockets && (
-                  <div className="ov-tt-prop">
-                    <span className="ov-tt-prop-k">{t("홈", "Sockets")}:</span>{" "}
-                    <span className="ov-tt-prop-v">{parsed.sockets}</span>
-                  </div>
-                )}
+                {equipmentPropRows.map((entry, idx) => {
+                  if (!entry.spec || !showConditionControls) {
+                    const label = entry.spec?.label ?? entry.plain?.label ?? "";
+                    const valText = entry.spec?.valueText ?? entry.plain?.value ?? "";
+                    const aug = entry.spec?.augmented ?? entry.plain?.augmented ?? false;
+                    return (
+                      <div key={`plain-${idx}-${label}`} className="ov-tt-prop">
+                        <span className="ov-tt-prop-k">{label}:</span>{" "}
+                        <span className={`ov-tt-prop-v ${aug ? "is-aug" : ""}`}>{valText}</span>
+                      </div>
+                    );
+                  }
+                  const spec = entry.spec;
+                  const checked = Boolean(checkedProps[spec.key]);
+                  const minVal = getEffectivePropMin(spec);
+                  const toggleProp = () =>
+                    setCheckedProps((prev) => ({ ...prev, [spec.key]: !prev[spec.key] }));
+                  return (
+                    <div
+                      key={`prop-${spec.key}`}
+                      className={`ov-tt-mod-row ov-tt-prop-row ${checked ? "is-checked" : ""}`}
+                      onClick={toggleProp}
+                      role="checkbox"
+                      aria-checked={checked}
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === " " || e.key === "Enter") {
+                          e.preventDefault();
+                          toggleProp();
+                        }
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        className="ov-mod-check"
+                        checked={checked}
+                        tabIndex={-1}
+                        aria-label={`${spec.label} ${t("검색 조건 포함", "filter")}`}
+                        onChange={() => {}}
+                      />
+                      <div className="ov-tt-prop-filter-grid">
+                        <span className="ov-tt-prop ov-tt-prop-label-wrap">
+                          <span className="ov-tt-prop-k">{spec.label}:</span>{" "}
+                          <span className={`ov-tt-prop-v ${spec.augmented ? "is-aug" : ""}`}>
+                            {spec.valueText}
+                          </span>
+                          {spec.subTag && <span className="ov-tt-prop-sub">{spec.subTag}</span>}
+                        </span>
+                        <label
+                          className={`ov-min-edit ${checked ? "is-active" : "is-idle"}`}
+                          onClick={(e) => e.stopPropagation()}
+                          title={t(`${spec.copyLabelKo} 최소 검색값`, `Minimum ${spec.copyLabelEn}`)}
+                        >
+                          <span className="ov-min-op">≥</span>
+                          <input
+                            type="number"
+                            className="ov-min-input"
+                            min={0}
+                            step={spec.step}
+                            value={minVal}
+                            placeholder={String(spec.numericValue)}
+                            aria-label={`${spec.label} ${t("최소 검색값", "min value")}`}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setCustomPropMins((prev) => ({ ...prev, [spec.key]: nextVal }));
+                              if (!checked && nextVal.trim() !== "") {
+                                setCheckedProps((prev) => ({ ...prev, [spec.key]: true }));
+                              }
+                            }}
+                          />
+                          <span className="ov-min-unit" aria-hidden={!spec.unitSuffix}>
+                            {spec.unitSuffix}
+                          </span>
+                        </label>
+                      </div>
+                      <span className="ov-tt-mod-balance" aria-hidden="true" />
+                    </div>
+                  );
+                })}
               </div>
 
               {(parsed.itemLevel != null || parsed.requirementsText) && (
@@ -1541,9 +1995,17 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
               <span className="ov-kicker-label">
                 {t("거래소 검색 조건", "Trade Filter Draft")}
               </span>
-              {allModRows.length > 0 && (
+              {(checkedPropCount > 0 || allModRows.length > 0) && (
                 <span className="ov-meta-caption">
-                  {t(`옵션 ${checkedModRows.length}/${allModRows.length} 선택`, `${checkedModRows.length}/${allModRows.length} selected`)}
+                  {checkedPropCount > 0
+                    ? t(
+                        `스탯 ${checkedPropCount} · 옵션 ${checkedModRows.length}/${allModRows.length} 선택`,
+                        `${checkedPropCount} stats · ${checkedModRows.length}/${allModRows.length} mods`,
+                      )
+                    : t(
+                        `옵션 ${checkedModRows.length}/${allModRows.length} 선택`,
+                        `${checkedModRows.length}/${allModRows.length} selected`,
+                      )}
                 </span>
               )}
             </div>

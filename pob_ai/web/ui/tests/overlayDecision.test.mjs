@@ -670,4 +670,15 @@ test("분열된 접미어 헤더({ 분열된 접미어 속성 부여 ... }) 및 
   assert.equal(parsed.explicitMods[1].tier, 1);
   assert.equal(parsed.explicitMods[1].isFractured, true);
   assert.equal(parsed.explicitMods[1].text, "공격 속도 22% 증가");
+
+  // 아이템 유형별 기본 스탯(pDPS/eDPS/총 DPS/치명/공속/룬 홈) 계산 검증
+  assert.equal(parsed.quality, 20);
+  assert.equal(parsed.equipmentStats.pdps, 374);
+  assert.equal(parsed.equipmentStats.edps, 105.3);
+  assert.equal(parsed.equipmentStats.dps, 479.3);
+  assert.equal(parsed.equipmentStats.crit, 12);
+  assert.equal(parsed.equipmentStats.aps, 1.35);
+  assert.equal(parsed.equipmentStats.socketCount, 2);
+  assert.equal(parsed.equipmentStats.maxLinks, null);
+  assert.equal(parsed.equipmentStats.armour, null);
 });

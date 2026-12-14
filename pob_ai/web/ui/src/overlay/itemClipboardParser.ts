@@ -97,6 +97,38 @@ export interface ParsedItemProperty {
   augmented: boolean;
 }
 
+export type EquipmentFilterKey =
+  | "quality"
+  | "dps"
+  | "pdps"
+  | "edps"
+  | "damage"
+  | "crit"
+  | "aps"
+  | "ar"
+  | "ev"
+  | "es"
+  | "block"
+  | "spirit"
+  | "sockets"
+  | "links";
+
+export interface ParsedEquipmentStats {
+  dps: number | null;
+  pdps: number | null;
+  edps: number | null;
+  avgDamage: number | null;
+  crit: number | null;
+  aps: number | null;
+  armour: number | null;
+  evasion: number | null;
+  energyShield: number | null;
+  block: number | null;
+  spirit: number | null;
+  socketCount: number | null;
+  maxLinks: number | null;
+}
+
 export interface ParsedClipboardItem {
   raw: string;
   lang: ClipboardLang;
@@ -109,6 +141,8 @@ export interface ParsedClipboardItem {
   baseType: string;
   /** 방어도·회피·에너지 보호막·공격 속도 등 툴팁 상단 속성 줄 */
   properties: ParsedItemProperty[];
+  /** 아이템 유형별 거래소 필터용 구조화 스탯(DPS·방어·치명·공속·정신력·소켓) */
+  equipmentStats: ParsedEquipmentStats;
   /** 요구 사항 요약 (예: "레벨 58, 51 힘, 51 민첩") */
   requirementsText: string | null;
   /** 고유 아이템 최하단 서사(Flavour Text) */
@@ -200,7 +234,7 @@ const CATEGORY_PATTERNS: Array<[RegExp, CanonicalItemCategory]> = [
 // 속성·요구치·안내 섹션 판별 정규식:
 // 주의! 반드시 콜론(:)을 요구해 '정신력 +45', '방어도 85% 증가', '에너지 보호막 85% 증가', '치명타 명중 확률 35% 증가' 같은 실제 옵션 줄을 오탐으로 버리지 않도록 한다.
 const NON_MOD_SECTION_LINE_RE =
-  /^(?:(?:Requirements|요구 사항|Level|레벨|Str|Dex|Int|힘|민첩|지능|Armour|방어도|Evasion Rating|회피(?: 수치)?|Energy Shield|에너지 보호막|Block Chance|Chance to Block|막기 확률|Physical Damage|물리 피해|Elemental Damage|원소 피해|Chaos Damage|카오스 피해|Critical (?:Hit|Strike) Chance|치명타(?: 명중)? 확률|Attacks per Second|초당 공격 횟수|공격 속도|Weapon Range|무기 범위|Reload Time|재장전 시간|Stack Size|중첩 개수|Quality|퀄리티|품질|Item Level|아이템 레벨|Sockets|홈|소켓|Charm Slots|호신부 슬롯|Spirit|정신력)\s*:|(?:Requires|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭))/i;
+  /^(?:(?:Requirements|요구 사항|Level|레벨|Str|Dex|Int|힘|민첩|지능|Armour|방어도|Evasion Rating|회피(?: 수치)?|Energy Shield|에너지 보호막|Block Chance|Chance to Block|막기 확률|Physical Damage|물리 피해|Elemental Damage|원소 피해|Fire Damage|화염 피해|Cold Damage|냉기 피해|Lightning Damage|번개 피해|Chaos Damage|카오스 피해|Critical (?:Hit|Strike) Chance|치명타(?: 명중)? 확률|Attacks per Second|초당 공격 횟수|공격 속도|Weapon Range|무기 범위|Reload Time|재장전 시간|Stack Size|중첩 개수|Quality|퀄리티|품질|Item Level|아이템 레벨|Sockets|홈|소켓|Charm Slots|호신부 슬롯|Spirit|정신력)\s*:|(?:Requires|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭))/i;
 
 /** 인게임 Ctrl+C / Ctrl+Alt+C로 복사한 PoE 한·영 아이템 텍스트인지 판별한다. */
 export function looksLikeItemClipboard(text: string): boolean {
@@ -462,6 +496,109 @@ function computeAffixCapacity(
       "일반 복사(Ctrl+C)로는 혼합 옵션(1접사 2줄)을 구분할 수 없어 빈 접사·티어가 '모름'으로 표시됩니다. 인게임에서 Ctrl+Alt+C로 복사하면 정확히 확정됩니다.",
     reasonEn:
       "Normal copy (Ctrl+C) cannot distinguish hybrid mods; open affixes and tiers stay 'Unknown'. Use Ctrl+Alt+C in game to confirm.",
+  };
+}
+
+function extractDamageRangeAverage(val: string): number | null {
+  const ranges = Array.from(val.matchAll(/(\d+(?:,\d{3})*(?:\.\d+)?)\s*[-–~]\s*(\d+(?:,\d{3})*(?:\.\d+)?)/g));
+  if (ranges.length === 0) return null;
+  let totalAvg = 0;
+  for (const m of ranges) {
+    const a = parseLocaleNumber(m[1]);
+    const b = parseLocaleNumber(m[2]);
+    if (Number.isFinite(a) && Number.isFinite(b)) {
+      totalAvg += (a + b) / 2;
+    }
+  }
+  return totalAvg > 0 ? totalAvg : null;
+}
+
+function parseFirstPositiveNum(val: string): number | null {
+  const m = /(\d+(?:,\d{3})*(?:\.\d+)?)/.exec(val);
+  if (!m) return null;
+  const n = parseLocaleNumber(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function computeEquipmentStats(
+  properties: ParsedItemProperty[],
+  sockets: string | null,
+): ParsedEquipmentStats {
+  let physAvg = 0;
+  let elemAvg = 0;
+  let chaosAvg = 0;
+  let crit: number | null = null;
+  let aps: number | null = null;
+  let armour: number | null = null;
+  let evasion: number | null = null;
+  let energyShield: number | null = null;
+  let block: number | null = null;
+  let spirit: number | null = null;
+
+  for (const prop of properties) {
+    const k = prop.label.trim().toLowerCase();
+    const v = prop.value;
+    if (/^(?:physical damage|물리 피해)$/.test(k)) {
+      physAvg += extractDamageRangeAverage(v) ?? 0;
+    } else if (/^(?:elemental damage|원소 피해|fire damage|화염 피해|cold damage|냉기 피해|lightning damage|번개 피해)$/.test(k)) {
+      elemAvg += extractDamageRangeAverage(v) ?? 0;
+    } else if (/^(?:chaos damage|카오스 피해)$/.test(k)) {
+      chaosAvg += extractDamageRangeAverage(v) ?? 0;
+    } else if (/^(?:critical (?:hit|strike) chance|치명타(?: 명중)? 확률)$/.test(k)) {
+      crit = parseFirstPositiveNum(v);
+    } else if (/^(?:attacks per second|초당 공격 횟수|공격 속도)$/.test(k)) {
+      aps = parseFirstPositiveNum(v);
+    } else if (/^(?:armour|방어도)$/.test(k)) {
+      armour = parseFirstPositiveNum(v);
+    } else if (/^(?:evasion rating|회피(?: 수치)?)$/.test(k)) {
+      evasion = parseFirstPositiveNum(v);
+    } else if (/^(?:energy shield|에너지 보호막)$/.test(k)) {
+      energyShield = parseFirstPositiveNum(v);
+    } else if (/^(?:block chance|chance to block|막기 확률)$/.test(k)) {
+      block = parseFirstPositiveNum(v);
+    } else if (/^(?:spirit|정신력)$/.test(k)) {
+      spirit = parseFirstPositiveNum(v);
+    }
+  }
+
+  const totalAvg = physAvg + elemAvg + chaosAvg;
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+  const pdps = aps != null && physAvg > 0 ? round1(physAvg * aps) : null;
+  const edps = aps != null && elemAvg > 0 ? round1(elemAvg * aps) : null;
+  const dps = aps != null && totalAvg > 0 ? round1(totalAvg * aps) : null;
+  const avgDamage = totalAvg > 0 ? round1(totalAvg) : null;
+
+  let socketCount: number | null = null;
+  let maxLinks: number | null = null;
+  if (sockets && sockets.trim()) {
+    const groups = sockets.trim().split(/\s+/).filter(Boolean);
+    let totalSocks = 0;
+    let bestLink = 0;
+    for (const g of groups) {
+      const tokens = g.split("-").filter((tok) => /^[RGBWASD]$/i.test(tok));
+      totalSocks += tokens.length;
+      if (g.includes("-") && tokens.length > bestLink) {
+        bestLink = tokens.length;
+      }
+    }
+    if (totalSocks > 0) socketCount = totalSocks;
+    if (bestLink >= 2) maxLinks = bestLink;
+  }
+
+  return {
+    dps,
+    pdps,
+    edps,
+    avgDamage,
+    crit,
+    aps,
+    armour,
+    evasion,
+    energyShield,
+    block,
+    spirit,
+    socketCount,
+    maxLinks,
   };
 }
 
@@ -776,6 +913,8 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     advancedHeaderKnown,
   );
 
+  const equipmentStats = computeEquipmentStats(properties, sockets);
+
   return {
     raw: normalized,
     lang,
@@ -787,6 +926,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     name,
     baseType,
     properties,
+    equipmentStats,
     requirementsText,
     flavourText,
     itemLevel,
