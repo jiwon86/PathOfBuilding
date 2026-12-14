@@ -406,7 +406,7 @@ class UsageMetrics:
                                 request.state, "analytics_translate_busy", False
                             ),
                         )
-                    except (sqlite3.Error, OSError):
+                    except (sqlite3.Error, OSError, ValueError):
                         # Telemetry failure must not change an already committed build operation.
                         _LOG.exception("Could not persist web usage metrics")
                 elif bot and pageview:

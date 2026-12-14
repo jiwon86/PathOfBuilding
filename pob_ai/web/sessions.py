@@ -2811,8 +2811,8 @@ class WebSessionManager:
             session = self._sessions.get(session_id)
         if session is not None:
             with session.lock:
-                if not session.closed and session.saved_xml:
-                    return session.saved_xml
+                if not session.closed and isinstance(session.xml, str) and session.xml:
+                    return session.xml
         if self._store is not None:
             blob = self._store.load_snapshot_bytes(session_id)
             if blob:
@@ -2823,7 +2823,7 @@ class WebSessionManager:
                     xml_text = obj.get("xml") if isinstance(obj, dict) else None
                     if isinstance(xml_text, str):
                         return xml_text
-                except (ValueError, UnicodeDecodeError):
+                except (zlib.error, ValueError, UnicodeDecodeError):
                     return None
         return None
 
@@ -2845,34 +2845,54 @@ class WebSessionManager:
                 fetch_snapshot=store.load_snapshot_bytes,
             )
 
-        # 저장소 없이 메모리 모드(테스트 등)로 동작할 때는 메모리에 남아 있는 세션을 스캔한다.
+        # 저장소 없이 메모리 모드(테스트 등)로 동작할 때는 워커를 기동하지 않고
+        # 이미 캐시된 현재 revision·트리·이름 일치 _state_blob_cache 항목만 스캔한다.
         import zlib
 
         with self._lock:
             sessions = list(self._sessions.values())
+            cached_blobs = list(self._state_blob_cache.items())
         mem_rows: list[dict[str, Any]] = []
         mem_snapshots: dict[str, bytes] = {}
-        for s in sorted(
-            sessions, key=lambda item: item.history.updated_at, reverse=True
-        ):
+        for s in sorted(sessions, key=lambda item: item.updated_at, reverse=True):
             with s.lock:
                 if s.closed or (game_filter and s.game != game_filter):
                     continue
-                if s.state_blob is None:
+                tree_ver = str(s.summary_cache.get("treeVersion") or "")
+                expected_stamp = s.engine_tree_stamp
+                if expected_stamp is None and tree_ver:
+                    observed = _observe_tree(s.game, tree_ver)
+                    if observed.matches(s.saved_tree_stamp):
+                        expected_stamp = observed.content
+                blob: _EncodedBlob | None = None
+                for key, cand in reversed(cached_blobs):
+                    sid_k, rev_k, stamp_k, name_k = key
+                    if (
+                        sid_k == s.session_id
+                        and rev_k == s.history.revision
+                        and name_k == s.name
+                        and (expected_stamp is None or stamp_k == expected_stamp)
+                    ):
+                        blob = cand
+                        break
+                if blob is None:
                     continue
                 mem_rows.append(
                     {
                         "session_id": s.session_id,
                         "game": s.game,
-                        "created_at": s.history.created_at,
-                        "updated_at": s.history.updated_at,
-                        "summary": s.saved_summary,
-                        "state_gzip": s.state_blob.gzipped,
+                        "created_at": s.created_at,
+                        "updated_at": s.updated_at,
+                        "summary": dict(s.summary_cache),
+                        "state_gzip": blob.gzipped,
                     }
                 )
-                if isinstance(s.saved_xml, str):
+                if isinstance(s.xml, str) and s.xml:
                     mem_snapshots[s.session_id] = zlib.compress(
-                        json.dumps({"xml": s.saved_xml}).encode("utf-8"), 1
+                        json.dumps(
+                            {"xml": s.xml, "history": s.history.record()}
+                        ).encode("utf-8"),
+                        1,
                     )
                 if len(mem_rows) >= bounded_limit:
                     break

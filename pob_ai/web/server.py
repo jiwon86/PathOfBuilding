@@ -607,7 +607,93 @@ def _server_busy_response(retry_after: int = 10) -> JSONResponse:
     )
 
 
-def _exception_error_response(exc: Exception, status_code: int = 400) -> JSONResponse:
+def _classify_safe_exception(exc: Exception) -> tuple[str, str, str]:
+    """예외 원문을 그대로 노출하지 않고 허용된 안전 오류 분류(category, code, 고정 설명)로 변환한다."""
+    if _is_worker_capacity_error(exc):
+        return (
+            "capacity_busy",
+            "server_busy",
+            "일시적으로 작업 워커가 모두 사용 중입니다",
+        )
+    if isinstance(exc, EngineCommandError):
+        low = (exc.message or "").lower()
+        if "not an engravable skill gem" in low:
+            return ("client_error", "not_engravable", "각인할 수 없는 스킬 젬 선택")
+        if "requires a higher character level" in low:
+            return (
+                "client_error",
+                "level_too_low",
+                "캐릭터 레벨 부족으로 젬 각인 불가",
+            )
+        if "unknown socket group" in low:
+            return (
+                "client_error",
+                "unknown_socket_group",
+                "존재하지 않는 스킬 그룹 인덱스",
+            )
+        if "locked weapon set" in low:
+            return (
+                "client_error",
+                "locked_weapon_set",
+                "잠긴 무기 세트에 배정된 스킬 그룹",
+            )
+        if "fixed weapon set assignment" in low:
+            return (
+                "client_error",
+                "fixed_weapon_set",
+                "출처가 고정한 스킬 그룹의 무기 세트 변경 불가",
+            )
+        if "only supports can change on the granted skill" in low:
+            return (
+                "client_error",
+                "granted_skill_immutable",
+                "부여 스킬은 보조 젬만 편집 가능",
+            )
+        if "only accepts supports or compatible meta target skills" in low:
+            return (
+                "client_error",
+                "meta_skill_incompatible",
+                "메타 스킬에 호환되지 않는 젬",
+            )
+        if "imbued support" in low:
+            return (
+                "client_error",
+                "imbued_only_support",
+                "내장 전용 보조 젬 장착 불가",
+            )
+        if exc.code == "unknown_gem":
+            return ("client_error", "unknown_gem", "알 수 없는 젬 이름")
+        return ("client_error", exc.code or "engine_error", "엔진 명령 검증 실패")
+    if isinstance(exc, WebInputError):
+        return ("client_error", "invalid_input", "잘못된 요청 입력")
+    if isinstance(exc, ValueError):
+        return ("client_error", "invalid_value", "입력 형식이 올바르지 않습니다")
+    return ("client_error", "engine_error", "엔진 처리 요청 오류")
+
+
+def _exception_error_response(
+    exc: Exception,
+    status_code: int = 400,
+    *,
+    request: Request | None = None,
+    game: str | None = None,
+    feature: str | None = None,
+    session_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> JSONResponse:
+    if request is not None and getattr(request.state, "error_log", None) is None:
+        category, code, message = _classify_safe_exception(exc)
+        _set_error_log(
+            request,
+            category=category,
+            level="warn",
+            code=code,
+            message=message,
+            game=game,
+            feature=feature,
+            session_id=session_id,
+            detail=detail,
+        )
     if _is_worker_capacity_error(exc):
         return _server_busy_response()
     return _error_response(str(exc), status_code)
@@ -2259,11 +2345,17 @@ def create_app(
             return _exception_error_response(exc, 400)
 
     async def update_skills_ep(request: Request) -> JSONResponse:
+        session: WebSession | None = None
+        safe_detail: dict[str, Any] = {"op": "skills.update"}
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             if denied := _require_session_owner(request, session):
                 return denied
             body = await _edit_body(request)
+            if isinstance(body.get("groups"), list):
+                safe_detail["groupCount"] = len(body["groups"])
+            if isinstance(body.get("mainSocketGroup"), int):
+                safe_detail["mainSocketGroup"] = body["mainSocketGroup"]
 
             def apply(engine: Engine) -> None:
                 if "groups" in body:
@@ -2282,7 +2374,14 @@ def create_app(
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
-            return _exception_error_response(exc, 400)
+            return _exception_error_response(
+                exc,
+                400,
+                request=request,
+                game=session.game if session is not None else None,
+                session_id=request.path_params.get("sid"),
+                detail=safe_detail,
+            )
 
     async def gem_tooltip_ep(request: Request) -> JSONResponse:
         try:
@@ -2348,11 +2447,17 @@ def create_app(
             return _exception_error_response(exc, 400)
 
     async def patch_gem_ep(request: Request) -> JSONResponse:
+        session: WebSession | None = None
+        safe_detail: dict[str, Any] = {"op": "skills.gem"}
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             if denied := _require_session_owner(request, session):
                 return denied
             body = await _edit_body(request)
+            if isinstance(body.get("group"), int):
+                safe_detail["group"] = body["group"]
+            if isinstance(body.get("index"), int):
+                safe_detail["index"] = body["index"]
             if not {"group", "index"} <= body.keys():
                 raise WebInputError("젬 편집 요청에는 group과 index가 필요합니다")
 
@@ -2383,13 +2488,25 @@ def create_app(
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
-            return _exception_error_response(exc, 400)
+            return _exception_error_response(
+                exc,
+                400,
+                request=request,
+                game=session.game if session is not None else None,
+                session_id=request.path_params.get("sid"),
+                detail=safe_detail,
+            )
 
     async def set_group_weapon_sets_ep(request: Request) -> JSONResponse:
         """PoE 2 스킬 그룹 하나를 무기 세트에 지정한다.
 
         PoE 1, 열리지 않은 세트 III, 장비가 정한 지정은 엔진이 거절한다(400).
         """
+        session: WebSession | None = None
+        safe_detail: dict[str, Any] = {
+            "op": "skills.weaponSets",
+            "group": request.path_params.get("group"),
+        }
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             if denied := _require_session_owner(request, session):
@@ -2413,7 +2530,14 @@ def create_app(
         except KeyError as exc:
             return _error_response(str(exc), 404)
         except (EngineError, ValueError) as exc:
-            return _exception_error_response(exc, 400)
+            return _exception_error_response(
+                exc,
+                400,
+                request=request,
+                game=session.game if session is not None else None,
+                session_id=request.path_params.get("sid"),
+                detail=safe_detail,
+            )
 
     async def get_slot_detail_ep(request: Request) -> JSONResponse:
         try:
@@ -2665,6 +2789,11 @@ def create_app(
     ) -> JSONResponse:
         if limited := limits.check(request, "compare"):
             return limited
+        compare_feature = (
+            "overlay_compare"
+            if delegated
+            else ("item_compare_slots" if multiple else "item_compare")
+        )
         try:
             grant = (
                 await asyncio.to_thread(overlay.authorize, request)
@@ -2698,9 +2827,7 @@ def create_app(
                 level="warn",
                 code=exc.code,
                 message=exc.message,
-                feature="overlay_compare"
-                if delegated
-                else ("item_compare_slots" if multiple else "item_compare"),
+                feature=compare_feature,
                 session_id=None if delegated else request.path_params.get("sid"),
                 detail=exc.details if isinstance(exc.details, dict) else None,
             )
@@ -2716,7 +2843,7 @@ def create_app(
                 level="error",
                 code=type(exc).__name__,
                 message=str(exc),
-                feature="overlay_compare" if delegated else "item_compare",
+                feature=compare_feature,
             )
             response = _error_response(
                 "아이템 사전을 불러올 수 없습니다" if delegated else str(exc), 503
@@ -2728,7 +2855,7 @@ def create_app(
                 level="warn",
                 code=exc.code,
                 message=str(exc),
-                feature="item_compare",
+                feature=compare_feature,
             )
             response = _error_response(str(exc), 409, code=exc.code)
         except (EngineError, ValueError) as exc:
@@ -2739,9 +2866,7 @@ def create_app(
                 level="warn",
                 code="server_busy" if is_busy else type(exc).__name__,
                 message=str(exc),
-                feature="overlay_compare"
-                if delegated
-                else ("item_compare_slots" if multiple else "item_compare"),
+                feature=compare_feature,
                 session_id=None if delegated else request.path_params.get("sid"),
             )
             if (

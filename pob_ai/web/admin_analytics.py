@@ -39,7 +39,17 @@ from .sqlite_wal import enable_wal
 _HOUR = 3600
 _DAY = 24 * _HOUR
 _HISTORY_DAYS = 14
-_FEATURES = ("import", "new", "recommend", "sin_ask", "feedback", "share_restore")
+_FEATURES = (
+    "import",
+    "new",
+    "recommend",
+    "sin_ask",
+    "feedback",
+    "share_restore",
+    "item_compare",
+    "item_compare_slots",
+    "overlay_compare",
+)
 _BOT_KINDS = ("pageview", "db_view", "db_fetch")
 _COUNTRY_CODE = re.compile(r"^(?:[A-Z]{2}|T1)$")
 _COUNTRY_RANK_LIMIT = 30

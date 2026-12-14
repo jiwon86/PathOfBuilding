@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api, formatApiError } from "../api";
-import { toWritablePayload, withActiveGroup } from "../skillGroups";
+import { canAddActiveGem, newSkillGroupPatch, skillGroupReplacement } from "../skillGroups";
 import { useGemCompatibility } from "./useGemCompatibility";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
@@ -44,7 +44,7 @@ interface Props {
   state: BuildState;
   catalogue: GameCatalogue | null;
   busy: boolean;
-  onUpdateSkills: (groups: unknown[], mainSocketGroup?: number) => void;
+  onUpdateSkills: (body: Parameters<typeof api.updateSkills>[1]) => void;
   onPatchGem: (body: SkillGemPatch) => void;
   onSetGroupWeaponSets?: (group: number, weaponSets: WeaponSetNumber[]) => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
@@ -468,8 +468,17 @@ export const SkillsTab: React.FC<Props> = ({
   const compatData = compat.result?.status === "ready" ? compat.result.data : undefined;
   const compatReason = compatData?.reason;
   const compatLoading = pickGroupIdx !== null && !compat.result;
+  const activeGems = useMemo(() => (catalogue?.gems ?? []).filter(
+    (gem) => canAddActiveGem(gem, state.game, state.summary.level),
+  ), [catalogue, state.game, state.summary.level]);
+  const activeLinks = useMemo(() => {
+    const links = compatData?.compatibleActives ?? [];
+    if (!links.length || state.game === "poe1") return links;
+    const names = new Set(activeGems.map((gem) => gem.name));
+    return links.filter((gem) => names.has(gem.name));
+  }, [compatData, activeGems, state.game]);
   const defaultToActives = compatReason === "no_active_skill" && !compatData?.supports.length &&
-    Boolean(compatData?.compatibleActives?.some((gem) => gem.compatible));
+    activeLinks.some((gem) => gem.compatible);
   const supportLane = compatData?.acceptsActiveGems !== true ||
     (linkKind === "auto" ? !defaultToActives : linkKind === "support");
   const manualCatalogue = !compatibleOnly && supportLane &&
@@ -610,15 +619,14 @@ export const SkillsTab: React.FC<Props> = ({
     const target = groups.find((g) => g.index === groupIndex);
     if (!target || target.source) return;
     const next = groups.map((g) => (g.index === groupIndex ? updater(g) : g));
-    onUpdateSkills(toWritablePayload(next), state.skills.mainSocketGroup);
+    onUpdateSkills(skillGroupReplacement(next, state.skills.mainSocketGroup));
   };
 
   const handleAddNewGroup = (gemName: string) => {
     if (readOnly) return;
-    const nextPayload = withActiveGroup(groups, gemName);
     setHoverGem(null);
     setDrawer(null);
-    onUpdateSkills(nextPayload, groups.length === 0 ? 1 : state.skills.mainSocketGroup);
+    onPatchGem(newSkillGroupPatch(groups, gemName));
   };
 
   const handleDeleteGroup = (target: SkillGroup) => {
@@ -627,7 +635,7 @@ export const SkillsTab: React.FC<Props> = ({
     if (drawer && "groupIndex" in drawer && drawer.groupIndex === target.index) {
       setDrawer(null);
     }
-    onUpdateSkills(toWritablePayload(remaining), 1);
+    onUpdateSkills(skillGroupReplacement(remaining, 1));
   };
 
   const openPickSupport = (groupIndex: number, replaceIndex?: number) => {
@@ -675,7 +683,7 @@ export const SkillsTab: React.FC<Props> = ({
     const source: LinkCandidate[] = manualCatalogue
       ? (catalogue?.gems ?? []).filter((g) => g.support && !g.fromItem && !g.fromTree)
           .map((g) => ({ ...g, compatible: null }))
-      : (supportLane ? compatData?.supports : compatData?.compatibleActives) ?? [];
+      : (supportLane ? compatData?.supports ?? [] : activeLinks);
     const q = searchQuery.trim().toLowerCase();
     return source.filter((gem) => {
       if (compatibleOnly && gem.compatible !== true) return false;
@@ -686,15 +694,14 @@ export const SkillsTab: React.FC<Props> = ({
         (isKo && translateGem(state.game, gem.name).text.toLowerCase().includes(q)) ||
         Boolean(gem.tags?.some((tag) => tag.toLowerCase().includes(q)));
     });
-  }, [manualCatalogue, catalogue, supportLane, compatData, searchQuery, compatibleOnly,
+  }, [manualCatalogue, catalogue, supportLane, compatData, activeLinks, searchQuery, compatibleOnly,
       attrFilter, gemCatalogueMap.colorMap, isKo, translateGem, state.game]);
 
   // 드로어: 액티브 스킬 후보 목록 필터링
   const filteredActiveSkills = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return (catalogue?.gems ?? [])
+    return activeGems
       .filter((g) => {
-        if (g.support || g.fromItem || g.fromTree) return false;
         if (attrFilter !== "all" && attrFilter !== "lineage") {
           const col = inferGemColor(g.color, g.name, gemCatalogueMap.colorMap);
           if (col !== attrFilter) return false;
@@ -721,7 +728,7 @@ export const SkillsTab: React.FC<Props> = ({
         return false;
       })
       .slice(0, 80);
-  }, [catalogue, searchQuery, attrFilter, skillCategory, gemCatalogueMap.colorMap, isKo, state.game, translateGem]);
+  }, [activeGems, searchQuery, attrFilter, skillCategory, gemCatalogueMap.colorMap, isKo, state.game, translateGem]);
 
   // 스킬 바 1줄 요약 메타데이터 (태그 + 비용/점유 + 시전시간)
   const activeBadge = (gem: GemEntry) => {
@@ -800,6 +807,7 @@ export const SkillsTab: React.FC<Props> = ({
         setDrawer(null);
       }
     } else if (drawer?.kind === "add-skill") {
+      if (busy || !filteredActiveSkills.some((gem) => gem.name === name)) return;
       if (drawer.replaceGroupIndex) {
         onPatchGem({ group: drawer.replaceGroupIndex, index: 1, name, support: false, quality: 0, enabled: true });
         setDrawer({ kind: "inspect", groupIndex: drawer.replaceGroupIndex, gemIdx: 0 });
@@ -936,7 +944,7 @@ export const SkillsTab: React.FC<Props> = ({
                               ? t("현재 주력 스킬", "Current Main Skill")
                               : t("주력 스킬로 지정", "Set as Main Skill")
                         }
-                        onClick={() => !readOnly && onUpdateSkills(toWritablePayload(groups), grp.index)}
+                        onClick={() => !readOnly && onUpdateSkills({ mainSocketGroup: grp.index })}
                       >
                         <Star size={13} fill={isMain ? "currentColor" : "none"} />
                       </button>
@@ -1295,7 +1303,7 @@ export const SkillsTab: React.FC<Props> = ({
                             className={`drawer-filter-chip ${supportLane === (kind === "support") ? "is-active" : ""}`}
                             onClick={() => { setLinkKind(kind); setCompatibleOnly(true); setAttrFilter("all"); setRowLimit(80); }}>
                             {kind === "support" ? t("보조 젬", "Support gems") : t("연결 스킬 (징표·저주·액티브)", "Linked skills (marks, curses, actives)")}
-                            {kind === "active" && <span className="link-count">{compatData.compatibleActives?.filter((gem) => gem.compatible).length ?? 0}</span>}
+                            {kind === "active" && <span className="link-count">{activeLinks.filter((gem) => gem.compatible).length}</span>}
                           </button>
                         ))}
                       </div>
@@ -1699,7 +1707,7 @@ export const SkillsTab: React.FC<Props> = ({
                                   : undefined
                               }
                               onClick={() =>
-                                onUpdateSkills(toWritablePayload(groups), inspectedGroup.index)
+                                onUpdateSkills({ mainSocketGroup: inspectedGroup.index })
                               }
                             >
                               <Star size={12} /> {t("주력 스킬 지정", "Set Main")}

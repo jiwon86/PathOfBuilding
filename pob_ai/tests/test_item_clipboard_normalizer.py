@@ -105,6 +105,10 @@ _QUARTERSTAFF = """아이템 종류: 육척봉
 화염 피해 59(55-65)~97(90-110) 추가
 --------
 공격 속도 27% 증가"""
+_CRAFTED_QUARTERSTAFF = _QUARTERSTAFF.split("{", 1)[0] + (
+    '{ 제작된 접두어 속성 부여 "번뜩이는" (등급: 5) — 피해, 물리, 공격 }\n'
+    "물리 피해 17(13-20)~30(23-34) 추가"
+)
 
 
 def test_game_specific_clipboard_properties(
@@ -316,6 +320,39 @@ def test_qualified_headers_keep_native_affix_and_scope(
 
 
 @_NEEDS_INDEX
+def test_crafted_header_keeps_native_rolls_and_trade_scope(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = _CRAFTED_QUARTERSTAFF
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith(
+        '{ Crafted Prefix Modifier "Gleaming" (Tier: 5) }\n'
+        "Adds 17(13-20) to 30(23-34) Physical Damage"
+    )
+    for text in (raw, result["normalizedRaw"]):
+        trade = normalizer.normalize_trade("poe2", text)
+        assert trade is not None and not trade["unresolvedLines"]
+        assert trade["lines"] == [
+            {
+                "original": text.splitlines()[-1],
+                "english": "Adds 17 to 30 Physical Damage",
+                "templateEn": "Adds # to # Physical Damage",
+                "scope": "crafted",
+                "statId": None,
+            }
+        ]
+    for invalid in (
+        raw + " (분열됨)",
+        raw.replace("제작된 접두어", "제작된 고정"),
+        raw.replace("물리 피해", "화염 피해"),
+    ):
+        assert normalizer.normalize("poe2", invalid)["status"] == "blocked"
+        trade = normalizer.normalize_trade("poe2", invalid)
+        assert trade is not None and not trade["lines"] and trade["unresolvedLines"]
+
+
+@_NEEDS_INDEX
 def test_trade_advanced_ko_and_en_have_same_filters(
     normalizer: ItemClipboardNormalizer,
 ) -> None:
@@ -469,6 +506,69 @@ def test_ordinary_copy_requires_one_matching_affix(
         assert blocked["normalizedRaw"] is None
         assert blocked["lines"][-1]["status"] == "ambiguous"
         assert blocked["unresolvedLines"] == [raw.splitlines()[-1]]
+
+
+@_NEEDS_INDEX
+@pytest.mark.parametrize(
+    ("base", "header", "roll", "value"),
+    [
+        ("호박 목걸이", "", "22", "22"),
+        (
+            "포대 활",
+            '{ 접미어 속성 부여 "- 재난" (등급: 4) — 공격, 치명타 }\n',
+            "29(27-36)",
+            "29",
+        ),
+    ],
+)
+def test_poe2_short_critical_chance_uses_item_and_affix_context(
+    normalizer: ItemClipboardNormalizer, base: str, header: str, roll: str, value: str
+) -> None:
+    effect = f"치명타 확률 {roll}% 증가"
+    raw = f"희귀도: 희귀\n죽음의 매듭\n{base}\n--------\n{header}{effect}"
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith(f"\n{roll}% increased Critical Hit Chance")
+    assert result["lines"][-1]["original"] == effect
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade is not None and not trade["unresolvedLines"]
+    assert trade["lines"] == [
+        {
+            "original": effect,
+            "english": f"{value}% increased Critical Hit Chance",
+            "templateEn": "#% increased Critical Hit Chance",
+            "scope": "explicit",
+            "statId": None,
+        }
+    ]
+
+
+@_NEEDS_INDEX
+def test_poe2_short_critical_chance_still_requires_one_matching_effect(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    belt = "희귀도: 희귀\n희귀 허리띠\n이중 허리띠\n--------\n치명타 확률 22% 증가"
+    ambiguous = normalizer.normalize("poe2", belt)
+    assert ambiguous["status"] == "blocked"
+    assert ambiguous["lines"][-1]["status"] == "ambiguous"
+    trade = normalizer.normalize_trade("poe2", belt)
+    assert trade is not None and not trade["lines"]
+    assert trade["unresolvedLines"] == ["치명타 확률 22% 증가"]
+    mismatch = _ADVANCED.replace("화염 저항 +23(21-25)%", "치명타 확률 22% 증가")
+    assert normalizer.normalize("poe2", mismatch)["status"] == "blocked"
+    flat = normalizer.normalize("poe2", _RARE + "\n치명타 확률 +2%")
+    assert flat["normalizedRaw"].endswith("\n+2% to Critical Hit Chance")
+
+
+@pytest.mark.skipif(
+    not DbStore().has_game("poe1"), reason="requires the published PoE1 DB bundle"
+)
+def test_poe1_critical_chance_keeps_strike_wording(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = "희귀도: 희귀\n희귀 활\n합성궁\n--------\n치명타 확률 29% 증가"
+    result = normalizer.normalize("poe1", raw)
+    assert result["normalizedRaw"].endswith("\n29% increased Critical Strike Chance")
 
 
 @_NEEDS_INDEX
@@ -777,6 +877,7 @@ def test_poe1_quarterstaff_is_a_staff(
         ("요구 사항: 레벨 12, 힘 4 (기타)", "unknown"),
         ("홈: R-G가", "unknown"),
         ("미확인 속성 +23", "unknown"),
+        ("치명타 확률 +22% 증가", "unknown"),
         ("생명력 최대치 +#", "unknown"),
         ("{ 접두어 속성 }", "unknown"),
     ],
@@ -1049,3 +1150,36 @@ def test_real_engine_applies_ordinary_and_advanced_rolls(
             assert after["Life"] > before["Life"]
             assert after["FireResist"] - before["FireResist"] == expected_fire
             assert after["ColdResist"] - before["ColdResist"] == expected_cold
+
+
+@_NEEDS_INDEX
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="requires the native PoE2 checkout",
+)
+def test_crafted_physical_damage_survives_native_xml_round_trip(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = normalizer.normalize("poe2", _CRAFTED_QUARTERSTAFF)["normalizedRaw"]
+    slot = "Weapon 1"
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        engine.set_level(90)
+        engine.set_class("Monk")
+        engine.set_skills([{"gems": [{"name": "Ice Strike", "level": 10}]}])
+        base = engine.equip(slot, raw=raw.split("{", 1)[0])["item"]["properties"]
+        report = engine.what_if(
+            [{"item": {"slot": slot, "raw": raw}}], stats=["CombinedDPS"]
+        )
+        predicted = report["results"][0]["stats"]["CombinedDPS"]
+        assert predicted > report["base"]["stats"]["CombinedDPS"]
+        item = engine.equip(slot, raw=raw)["item"]
+        assert not item["unsupportedLines"]
+        assert item["properties"]["physicalMin"] == base["physicalMin"] + 17
+        assert item["properties"]["physicalMax"] == base["physicalMax"] + 30
+        assert engine.evaluate(["CombinedDPS"])["stats"]["CombinedDPS"] == predicted
+        engine.load_xml(engine.save_xml())
+        restored = engine.get_item(slot)["item"]
+        assert "{crafted}" in restored["raw"]
+        assert restored["explicits"] == ["Adds 17 to 30 Physical Damage"]
+        assert engine.evaluate(["CombinedDPS"])["stats"]["CombinedDPS"] == predicted

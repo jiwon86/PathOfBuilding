@@ -1,7 +1,14 @@
-import type { SkillGroup } from "./types";
+import type { GameCatalogue, GameId, SkillGemPatch, SkillGroup } from "./types";
 
-export const toWritablePayload = (nextGroups: SkillGroup[]) =>
-  nextGroups
+export function canAddActiveGem(gem: GameCatalogue["gems"][number], game: GameId, characterLevel: number) {
+  if (gem.support || gem.fromItem || gem.fromTree) return false;
+  return game === "poe1" || (
+    (gem.tier ?? 0) > 0 && gem.minEngraveLevel != null && characterLevel >= gem.minEngraveLevel
+  );
+}
+
+export function skillGroupReplacement(nextGroups: SkillGroup[], mainSocketGroup: number) {
+  const groups = nextGroups
     .filter((g) => !g.source)
     .map((g) => ({
       label: g.label,
@@ -19,10 +26,13 @@ export const toWritablePayload = (nextGroups: SkillGroup[]) =>
         ...(m.skillPart ? { skillPart: m.skillPart } : {}),
       })),
     }));
+  return groups.length ? { groups, mainSocketGroup } : { groups };
+}
 
-export function withActiveGroup(groups: SkillGroup[], name: string, level?: number, quality = 0) {
-  return [...toWritablePayload(groups), {
-    label: "", enabled: true, includeInFullDPS: false, mainActiveSkill: 1,
-    gems: [{ name, support: false, ...(level === undefined ? {} : { level }), quality, enabled: true, count: 1 }],
-  }];
+export function newSkillGroupPatch(groups: SkillGroup[], name: string, level?: number, quality = 0): SkillGemPatch {
+  // 부여 그룹도 엔진의 그룹 번호에 포함된다. 스킬 탭은 레벨 선택을 엔진의 자동 각인에 맡긴다.
+  return {
+    group: groups.length + 1, index: 1, name, support: false,
+    ...(level === undefined ? {} : { level }), quality, enabled: true,
+  };
 }

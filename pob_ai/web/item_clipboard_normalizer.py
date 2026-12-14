@@ -145,7 +145,7 @@ _POE2_MARKS = {
     "desecrated": "desecrated",
 }
 _ADVANCED = re.compile(
-    r"\{\s*(?:(분열된|모독된|Fractured|Desecrated)\s+)?"
+    r"\{\s*(?:(분열된|모독된|제작된|Fractured|Desecrated|Crafted)\s+)?"
     r"(접두어?|접미어?|Prefix|Suffix|고정|암시적|태생|Implicit|고유|Unique|룬|Rune)"
     r'(?: 속성 부여| 속성| Modifier| 옵션)?(?: "([^"]+)")?'
     r'(?: \((?:등급|티어|Tier):\s*(\d+)\))?(?: [-—] ([^{}"]+)| *)\}'
@@ -517,7 +517,8 @@ class _Catalog:
         candidates: set[_Stat] = set()
         templates = self.english_templates if english else self.templates
         numbers = _ROLL.findall(text)
-        for row in templates.get(_ROLL.sub("#", text), ()):
+        key = _ROLL.sub("#", text)
+        for row in templates.get(key, ()):
             if match := _render(row, numbers, english=english):
                 candidates.add(match)
         # Prefer a matching template over an identical fixed translation.
@@ -528,6 +529,15 @@ class _Catalog:
             candidates.update(self.exact.get(text, ()))
         if not candidates and "-" in text:
             candidates = self._signed_stats(text, english=english)
+        if (
+            not candidates
+            and self.game == "poe2"
+            and not english
+            and key == "치명타 확률 #% 증가"
+        ):
+            # The clipboard can omit 명중. Keep both the ordinary and "Grants"
+            # readings until the item type or affix identifies the effect.
+            return self.stats(f"치명타 명중 확률 {numbers[0]}% 증가")
         bonded = "Bonded: " if english else "결속됨: "
         if (
             self.game == "poe2"
@@ -1204,9 +1214,11 @@ class _KoreanItem:
             self.section = _MARKS[kind.lower()]
         heading = self.section.capitalize() + " Modifier"
         if qualifier:
-            self.affix_mark = {"분열된": "fractured", "모독된": "desecrated"}.get(
-                qualifier, qualifier.lower()
-            )
+            self.affix_mark = {
+                "분열된": "fractured",
+                "모독된": "desecrated",
+                "제작된": "crafted",
+            }.get(qualifier, qualifier.lower())
             if (
                 self.section not in ("Prefix", "Suffix")
                 or self.affix_mark not in self.catalog.marks

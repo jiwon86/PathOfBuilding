@@ -59,7 +59,8 @@ _SENSITIVE_DETAIL_KEYS = frozenset(
 
 # 경로 내 동적 식별자 치환 규칙 (프라이버시 및 내부 ID 마스킹)
 _PATH_SANITIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^(/api/sessions/)[^/]+(/.*)?$"), r"\1:sid\2"),
+    # 정적 엔드포인트(/api/sessions/import, /api/sessions/new)는 그대로 두고 실제 세션 ID만 마스킹한다.
+    (re.compile(r"^(/api/sessions/)(?!(?:import|new)$)[^/]+(/.*)?$"), r"\1:sid\2"),
     (
         re.compile(r"^(/api/db/(?:poe1|poe2)/(?:items|gems|socketables)/)[^/]+$"),
         r"\1:id",
@@ -526,17 +527,17 @@ def _short_item_header(raw_text: str) -> str:
 
 def _parse_xml_items_summary(
     xml_text: str | None,
-) -> tuple[int, dict[str, str], bool]:
-    """XML에서 전체 아이템 수, 활성 ItemSet의 슬롯별 아이템 헤더, 캐릭터 가져오기 여부를 추출한다."""
+) -> tuple[int, dict[str, str], bool, bool]:
+    """XML에서 전체 아이템 수, 활성 ItemSet의 슬롯별 아이템 헤더, 캐릭터 가져오기 여부, 파싱 성공 여부를 추출한다."""
     if not isinstance(xml_text, str) or not xml_text.strip():
-        return 0, {}, False
+        return 0, {}, False, False
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
-        return 0, {}, False
+        return 0, {}, False, False
     items_el = root.find("Items")
     if items_el is None:
-        return 0, {}, False
+        return 0, {}, False, False
     all_items = items_el.findall("Item")
     has_uid = any("Unique ID:" in (it.text or "") for it in all_items)
     item_map = {
@@ -560,7 +561,7 @@ def _parse_xml_items_summary(
             iid = sl.attrib.get("itemId", "0")
             if sname and iid and iid != "0" and iid in item_map:
                 slot_headers[sname] = item_map[iid]
-    return len(all_items), slot_headers, has_uid
+    return len(all_items), slot_headers, has_uid, True
 
 
 def _extract_skill_groups(state: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -611,8 +612,12 @@ def detect_import_anomalies(
         if item_map is not None and slot.get("kind") != "jewel":
             equipped_count += 1
 
-    raw_count, raw_slot_headers, raw_has_uid = _parse_xml_items_summary(raw_xml)
-    saved_count, _, saved_has_uid = _parse_xml_items_summary(saved_xml)
+    raw_count, raw_slot_headers, raw_has_uid, raw_parsed_ok = _parse_xml_items_summary(
+        raw_xml
+    )
+    saved_count, _, saved_has_uid, saved_parsed_ok = _parse_xml_items_summary(
+        saved_xml
+    )
     from_char_import = raw_has_uid or saved_has_uid
 
     summary = state.get("summary")
@@ -643,16 +648,25 @@ def detect_import_anomalies(
     anomalies: list[dict[str, Any]] = []
 
     # 1) 원본 XML에 존재하던 슬롯 아이템 또는 아이템 개수가 로드 과정에서 드랍된 경우
+    # saved_xml이 없거나 파싱 불가한 경우(0건 환산)에는 개수 비교로 오탐하지 않는다.
     dropped_items: list[dict[str, str]] = []
     for sname, header in raw_slot_headers.items():
         if sname in slot_items and slot_items[sname] is None:
             dropped_items.append({"slot": sname, "item": header})
-    if dropped_items or (raw_count > 0 and saved_count < raw_count):
+    count_dropped = (
+        raw_parsed_ok and saved_parsed_ok and raw_count > 0 and saved_count < raw_count
+    )
+    if dropped_items or count_dropped:
+        drop_n = (
+            max(len(dropped_items), raw_count - saved_count)
+            if count_dropped
+            else len(dropped_items)
+        )
         anomalies.append(
             {
                 "code": "xml_item_dropped",
                 "message": (
-                    f"XML 로드 중 아이템 {max(len(dropped_items), raw_count - saved_count)}개 누락/미인식"
+                    f"XML 로드 중 아이템 {drop_n}개 누락/미인식"
                     + (
                         f" ({', '.join(d['slot'] for d in dropped_items[:3])})"
                         if dropped_items
@@ -664,7 +678,7 @@ def detect_import_anomalies(
                     "ascendancy": asc_name,
                     "level": level,
                     "rawItemCount": raw_count,
-                    "savedItemCount": saved_count,
+                    "savedItemCount": saved_count if saved_parsed_ok else None,
                     "droppedItems": dropped_items[:6],
                     "fromCharImport": from_char_import,
                     "sourceProvider": source_provider,
@@ -782,12 +796,39 @@ def _xml_weapon_set(xml_text: str) -> str | None:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return None
-    iset = root.find(".//Items/ItemSet")
+    items_el = root.find("Items")
+    if items_el is None:
+        return None
+    active_set_id = items_el.attrib.get("activeItemSet") or "1"
+    iset = next(
+        (
+            cand
+            for cand in items_el.findall("ItemSet")
+            if cand.attrib.get("id") == active_set_id
+        ),
+        items_el.find("ItemSet"),
+    )
     if iset is None:
         return None
-    return iset.attrib.get("weaponSet") or (
-        "2" if iset.attrib.get("useSecondWeaponSet") == "true" else "1"
+    explicit_ws = (
+        iset.attrib.get("weaponSet")
+        or iset.attrib.get("activeWeaponSet")
+        or items_el.attrib.get("weaponSet")
+        or items_el.attrib.get("activeWeaponSet")
     )
+    if explicit_ws in ("1", "2", "3"):
+        return explicit_ws
+    if (
+        iset.attrib.get("useThirdWeaponSet") == "true"
+        or items_el.attrib.get("useThirdWeaponSet") == "true"
+    ):
+        return "3"
+    if (
+        iset.attrib.get("useSecondWeaponSet") == "true"
+        or items_el.attrib.get("useSecondWeaponSet") == "true"
+    ):
+        return "2"
+    return "1"
 
 
 def snapshot_forensics(blob: bytes | None) -> tuple[bool, int]:
@@ -908,7 +949,8 @@ def audit_session_rows_for_anomalies(
                     if names:
                         weapon1_skills.append(", ".join(names[:3]))
 
-        if "Weapon 1" in slot_items and slot_items["Weapon 1"] is None:
+        weapon1_empty = "Weapon 1" in slot_items and slot_items["Weapon 1"] is None
+        if weapon1_empty:
             weapon1_empty_count += 1
             class_empty[class_key] += 1
             if weapon1_skills:
@@ -941,7 +983,8 @@ def audit_session_rows_for_anomalies(
         from_char_import, weapon_switches = (
             snapshot_forensics(fetch_snapshot(sid)) if sid else (False, 0)
         )
-        if weapon_switches >= 3:
+        # 주무기가 실제로 비어 있는 상태에서만 무기세트 반복 전환 이상으로 분류한다(주 스킬 비활성 단독 오분류 방지).
+        if weapon1_empty and weapon_switches >= 3:
             anomaly_codes.append("weapon_swap_empty_weapon1")
 
         summary_parts: list[str] = []
@@ -953,7 +996,7 @@ def audit_session_rows_for_anomalies(
             summary_parts.append(f"주무기 비어 있음 (장비 {equipped_count}칸)")
         if disabled_skill:
             summary_parts.append(f"스킬 비활성 ({disabled_skill})")
-        if weapon_switches >= 3:
+        if weapon1_empty and weapon_switches >= 3:
             summary_parts.append(f"무기세트 {weapon_switches}회 반복 전환")
 
         if len(anomaly_items) < 60:

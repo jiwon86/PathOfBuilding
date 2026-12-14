@@ -3483,7 +3483,7 @@ const MainApp: React.FC = () => {
                       busy={busy}
                       onSelectPreset={handleSelectPreset}
                       onOpenPresetManager={openPresetManager}
-                      onUpdateSkills={(groups, mainGroup) => {
+                      onUpdateSkills={(body) => {
                         const targetSid = state.sessionId;
                         configReqSeqRef.current += 1;
                         setBusy(true);
@@ -3492,10 +3492,7 @@ const MainApp: React.FC = () => {
                           try {
                             if (!(await flushPendingTreeOps())) return;
                             if (activeSessionIdRef.current !== targetSid) return;
-                            const next = await api.updateSkills(targetSid, {
-                              groups,
-                              mainSocketGroup: mainGroup,
-                            });
+                            const next = await api.updateSkills(targetSid, body);
                             if (activeSessionIdRef.current === targetSid) applyServerState(next);
                           } catch (e) {
                             if (activeSessionIdRef.current === targetSid) {

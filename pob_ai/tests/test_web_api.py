@@ -1716,6 +1716,60 @@ def test_skill_drawer_edits_supports_of_a_poe2_granted_skill(
         assert protected.status_code == 400
 
 
+@pytest.mark.skipif(not HAS_POE2, reason="PoB2 체크아웃이 필요합니다")
+def test_poe2_skill_selection_and_append_preserve_granted_links_and_weapon_sets(
+    tmp_path: Path, item_artwork: ItemAssets
+) -> None:
+    app = create_app(session_store_dir=tmp_path / "sessions", item_assets=item_artwork)
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/sessions/new",
+            json={
+                "game": "poe2",
+                "className": "Sorceress",
+                "level": 90,
+                "mainSkill": {"gems": [{"name": "Spark"}]},
+            },
+        )
+        assert created.status_code == 201, created.text
+        route = f"/api/sessions/{created.json()['sessionId']}"
+
+        def edit(method: str, path: str, **body: Any) -> dict[str, Any]:
+            response = client.request(method, route + path, json=body)
+            assert response.status_code == 200, response.text
+            return response.json()["skills"]
+
+        empty = edit("PUT", "/skills", groups=[])
+        assert empty["groups"] == []
+        edit("PATCH", "/skills/gem", group=1, index=1, name="Spark", support=False)
+        edit("PATCH", "/skills/1/weapon-sets", weaponSets=[1])
+        equipped = edit(
+            "POST", "/items/equip", slot="Weapon 1 Swap", unique="Taryn's Shiver"
+        )
+        granted = next(g for g in equipped["groups"] if g.get("source"))
+        index = granted["index"]
+        edit("PATCH", "/skills/gem", group=index, index=2, name="Rapid Casting II")
+        selected = edit("PUT", "/skills", mainSocketGroup=index)
+        added = edit(
+            "PATCH",
+            "/skills/gem",
+            group=len(selected["groups"]) + 1,
+            index=1,
+            name="Arc",
+            support=False,
+        )
+        assert added["groups"][-1]["gems"][0]["name"] == "Arc"
+        for skills in (selected, added):
+            assert skills["mainSocketGroup"] == index
+            assert skills["groups"][0]["weaponSets"]["effective"] == [1]
+            main = skills["groups"][index - 1]
+            assert main["weaponSets"]["effective"] == [2]
+            assert [gem["name"] for gem in main["gems"]] == [
+                "Freezing Shards",
+                "Rapid Casting II",
+            ]
+
+
 def test_poe1_full_web_pob_flow_and_recommend(item_artwork: ItemAssets) -> None:
     """PoE1 빌드 임포트 → 트리 레이아웃 → 편집 → 진단 → 내보내기 → 3안 추천/SSE → 버전 열기."""
     if not POE1_SAMPLE.is_file():

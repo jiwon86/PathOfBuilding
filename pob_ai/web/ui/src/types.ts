@@ -1195,6 +1195,7 @@ export interface GameCatalogue {
     fromItem?: boolean;
     fromTree?: boolean;
     tier?: number;
+    minEngraveLevel?: number;
   }>;
   uniques: Array<{
     title: string;

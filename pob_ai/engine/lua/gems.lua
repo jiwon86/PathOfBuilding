@@ -113,6 +113,27 @@ function M.find(name, preferSupport, explicitSupport)
 	return gemData
 end
 
+-- PoE2 engraving starts at the gem's tier. Return the lowest character requirement
+-- and, when a character level is supplied, the highest gem level it can use.
+local function engravingLevels(gemData, characterLevel)
+	local effect, tier = gemData.grantedEffect, gemData.Tier or 0
+	if tier <= 0 or effect.support or effect.fromItem or effect.fromTree then
+		return nil
+	end
+	local minimum, available
+	for level = tier, gemData.naturalMaxLevel do
+		local row = effect.levels[level]
+		local required = row and row.levelRequirement
+		if required then
+			minimum = minimum and math.min(minimum, required) or required
+			if characterLevel and required <= characterLevel then
+				available = level
+			end
+		end
+	end
+	return minimum, available
+end
+
 --- A gem instance for a socket group from {name, level?, quality?, enabled?, count?, support?}. `where` names
 --- the place in error messages. SkillsTab:ProcessSocketGroup has to run on the group afterwards.
 function M.instance(spec, where, preferSupport)
@@ -133,16 +154,10 @@ function M.instance(spec, where, preferSupport)
 	end
 	local level = support.optional(spec, "level", "number")
 	if not level and isPoE2 and not gemData.grantedEffect.support then
-		local tier = gemData.Tier or 0
-		if tier == 0 or gemData.grantedEffect.fromItem or gemData.grantedEffect.fromTree then
+		local minimum
+		minimum, level = engravingLevels(gemData, build.characterLevel)
+		if not minimum then
 			support.fail("invalid_argument", where .. ": " .. gemData.name .. " is not an engravable skill gem")
-		end
-		for candidate = gemData.naturalMaxLevel, tier, -1 do
-			local levelData = gemData.grantedEffect.levels[candidate]
-			if levelData and levelData.levelRequirement and levelData.levelRequirement <= build.characterLevel then
-				level = candidate
-				break
-			end
 		end
 		if not level then
 			support.fail("invalid_argument", where .. ": " .. gemData.name .. " requires a higher character level")
@@ -612,6 +627,7 @@ function M.describe(gemData, withTypes, withLevels)
 	if withTypes then
 		if isPoE2 then
 			entry.tier = gemData.Tier
+			entry.minEngraveLevel = engravingLevels(gemData)
 			entry.fromItem = grantedEffect.fromItem or nil
 			entry.fromTree = grantedEffect.fromTree or nil
 		end

@@ -734,6 +734,9 @@ def test_pageviews_session_operations_and_bounded_edits(
             "sin_ask": 1,
             "feedback": 0,
             "recommend": 2,
+            "item_compare": 0,
+            "item_compare_slots": 0,
+            "overlay_compare": 0,
         }
         release.set()
         client.get(f"/api/jobs/{submitted.json()['jobId']}/stream").raise_for_status()

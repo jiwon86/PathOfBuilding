@@ -129,6 +129,9 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         {"name": "sin_ask", "count24h": 1, "count7d": 1},
         {"name": "feedback", "count24h": 0, "count7d": 1},
         {"name": "share_restore", "count24h": 1, "count7d": 1},
+        {"name": "item_compare", "count24h": 0, "count7d": 0},
+        {"name": "item_compare_slots", "count24h": 0, "count7d": 0},
+        {"name": "overlay_compare", "count24h": 0, "count7d": 0},
     ]
 
 

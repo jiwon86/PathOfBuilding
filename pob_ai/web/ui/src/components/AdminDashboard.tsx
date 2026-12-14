@@ -65,6 +65,9 @@ const FEATURE_LABELS: Record<string, string> = {
   sin_ask: "씬(Sin) 조언 질문",
   share_restore: "공유 링크 복원 (#pob=)",
   feedback: "버그 제보 · 건의 접수",
+  item_compare: "아이템 단일 비교",
+  item_compare_slots: "아이템 슬롯 비교",
+  overlay_compare: "오버레이 빌드 비교",
 };
 
 const COUNTRY_ACTION_LABELS: Record<string, string> = {
@@ -76,6 +79,9 @@ const COUNTRY_ACTION_LABELS: Record<string, string> = {
   sin_ask: "씬 질문",
   share_restore: "공유 링크 복원",
   feedback: "버그·건의 접수",
+  item_compare: "아이템 비교",
+  item_compare_slots: "아이템 슬롯 비교",
+  overlay_compare: "오버레이 비교",
 };
 
 const regionDisplayNamesKo: Intl.DisplayNames | null = (() => {

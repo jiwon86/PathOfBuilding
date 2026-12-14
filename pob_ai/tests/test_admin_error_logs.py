@@ -11,7 +11,6 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 import zlib
 
-import pytest
 from starlette.testclient import TestClient
 
 from pob_ai.engine import Engine
@@ -23,6 +22,7 @@ from pob_ai.web.admin_error_logs import (
     detect_import_anomalies,
     sanitize_detail,
     sanitize_log_path,
+    snapshot_forensics,
 )
 from pob_ai.web.auth_api import GoogleIdentity, GoogleOAuthConfig
 from pob_ai.web.session_store import SessionStore
@@ -598,3 +598,155 @@ Armour: 10
         with closing(sqlite3.connect(db_path)) as db:
             cnt = db.execute("SELECT COUNT(*) FROM error_logs").fetchone()[0]
             assert cnt >= 4
+
+
+def test_p0_regressions_compare_analytics_saved_xml_path_and_multi_itemset(
+    tmp_path: Path,
+) -> None:
+    """운영 로그에서 포착된 1·2·5번 결함 회귀 검증:
+    - /api/sessions/import·new 정적 경로 보존 vs /api/sessions/importXYZ 마스킹
+    - saved_xml 미확보/파싱 실패 시 xml_item_dropped 오탐 금지
+    - 다중 ItemSet의 활성 세트 무기 전환 추적 및 main_skill_disabled 단독 오분류 방지
+    - /items/compare·compare-slots 성공 시 ValueError 미발생 및 /skills 400 안전 사유 기록
+    - 메모리 모드 audit_recent_session_anomalies 정상 동작
+    """
+    from pob_ai.web.sessions import WebSessionManager
+
+    # 1) 정적 경로 보존 및 유사 세션 ID 마스킹
+    assert sanitize_log_path("/api/sessions/import") == "/api/sessions/import"
+    assert sanitize_log_path("/api/sessions/new") == "/api/sessions/new"
+    assert sanitize_log_path("/api/sessions/importXYZ") == "/api/sessions/:sid"
+    assert sanitize_log_path("/api/sessions/import/extra") == "/api/sessions/:sid/extra"
+
+    # 2) saved_xml 미확보(None) 또는 손상 XML일 때 xml_item_dropped 오탐 금지
+    raw_xml = (
+        "<PathOfBuilding><Items activeItemSet='1'>"
+        "<Item id='1'>Rarity: Rare\nTest Ring\nRuby Ring</Item>"
+        "<ItemSet id='1'><Slot name='Ring 1' itemId='1'/></ItemSet>"
+        "</Items></PathOfBuilding>"
+    )
+    ok_state = {
+        "summary": {"className": "Ranger", "ascendClassName": "None", "level": 90},
+        "slots": [{"name": "Ring 1", "kind": "equipment", "item": {"baseName": "Ruby Ring"}}],
+    }
+    assert detect_import_anomalies(raw_xml=raw_xml, saved_xml=None, state=ok_state) == []
+    assert detect_import_anomalies(raw_xml=raw_xml, saved_xml="<broken", state=ok_state) == []
+
+    # 3) 다중 ItemSet 활성 세트(activeItemSet="2") 무기 세트 전환 집계 검증
+    def _multi_xml(active_set: str, ws1: str, ws2: str) -> str:
+        return (
+            f"<PathOfBuilding><Items activeItemSet='{active_set}'>"
+            f"<ItemSet id='1' weaponSet='{ws1}'/>"
+            f"<ItemSet id='2' weaponSet='{ws2}'/>"
+            "</Items></PathOfBuilding>"
+        )
+
+    snap_blob = zlib.compress(
+        json.dumps(
+            {
+                "xml": _multi_xml("2", "1", "2"),
+                "history": {
+                    "past": [
+                        {"action": "character.patch", "xml": _multi_xml("2", "1", "1")},
+                        {"action": "character.patch", "xml": _multi_xml("2", "1", "2")},
+                        {"action": "character.patch", "xml": _multi_xml("2", "1", "1")},
+                    ]
+                },
+            }
+        ).encode("utf-8")
+    )
+    _, switches = snapshot_forensics(snap_blob)
+    assert switches == 3
+
+    # 4) 주무기가 장착된 상태에서 main_skill_disabled 단독이면 weapon_swap_empty_weapon1 오분류 금지
+    state_with_weapon = {
+        "summary": {"className": "Duelist", "ascendClassName": "Knight", "level": 90},
+        "slots": [
+            {"name": "Weapon 1", "kind": "equipment", "item": {"baseName": "Montante"}},
+            {"name": "Body Armour", "kind": "equipment", "item": {"baseName": "A"}},
+            {"name": "Helmet", "kind": "equipment", "item": {"baseName": "B"}},
+            {"name": "Gloves", "kind": "equipment", "item": {"baseName": "C"}},
+            {"name": "Boots", "kind": "equipment", "item": {"baseName": "D"}},
+        ],
+        "mainSkill": {"name": "Arc", "disabled": True, "disableReason": "Not enough Mana"},
+    }
+    audit = audit_session_rows_for_anomalies(
+        [
+            {
+                "session_id": "s-disabled-only",
+                "game": "poe2",
+                "created_at": 1700000000.0,
+                "updated_at": 1700000100.0,
+                "summary": state_with_weapon["summary"],
+                "state_gzip": gzip.compress(json.dumps(state_with_weapon).encode("utf-8")),
+            }
+        ],
+        fetch_snapshot=lambda _sid: snap_blob,
+    )
+    assert audit["anomalyCount"] == 1
+    assert audit["items"][0]["anomalyCodes"] == ["main_skill_disabled"]
+
+    # 5) 실제 웹 앱에서 /items/compare-slots 200 정상 집계(ASGI 예외 없음) + /skills 400 안전 코드 기록 + 메모리 감사
+    identities = {
+        "code-admin": GoogleIdentity(
+            sub="google-admin",
+            email=OWNER_EMAIL,
+            name="Admin",
+        ),
+    }
+    app = _make_oauth_app(tmp_path / "live_app", identities)
+    with TestClient(app, base_url=ORIGIN, raise_server_exceptions=True) as client:
+        _oauth_login(client, code="code-admin", next_path="/admin/errors")
+        created = client.post("/api/sessions/new", json={"game": "poe2"})
+        assert created.status_code == 201
+        sid = created.json()["sessionId"]
+
+        # compare-slots 정상 호출 시 Unknown analytics feature ValueError 없이 200 반환
+        ring_raw = (
+            "Item Class: Rings\nRarity: Rare\nTest Band\nRuby Ring\n"
+            "--------\nItem Level: 75\n--------\n+25% to Fire Resistance (implicit)\n"
+            "--------\n+70 to maximum Life"
+        )
+        cmp_res = client.post(
+            f"/api/sessions/{sid}/items/compare-slots",
+            json={"raw": ring_raw, "noInputCache": True},
+        )
+        assert cmp_res.status_code == 200, cmp_res.text
+
+        # /skills에 존재하지 않는 mainSocketGroup 전달 시 안전 에러 코드(unknown_socket_group) 기록
+        bad_sk = client.put(
+            f"/api/sessions/{sid}/skills",
+            json={"mainSocketGroup": 99},
+        )
+        assert bad_sk.status_code == 400
+
+        ov = client.get(ADMIN + "/overview").raise_for_status().json()
+        feat_map = {f["name"]: f["count24h"] for f in ov["features"]}
+        assert feat_map["item_compare_slots"] >= 1
+
+        err_feed = client.get(
+            ADMIN + "/errors", params={"category": "client_error", "hours": 24}
+        ).raise_for_status().json()
+        sk_errs = [
+            r for r in err_feed["items"] if r["path"] == "/api/sessions/:sid/skills"
+        ]
+        assert sk_errs, err_feed["items"]
+        assert sk_errs[0]["code"] == "unknown_socket_group"
+
+    # 6) 저장소 없는 메모리 모드 WebSessionManager에서 get_session_xml_if_loaded·audit_recent_session_anomalies 검증
+    mem_mgr = WebSessionManager(max_sessions=1, session_store=None)
+    try:
+        st = mem_mgr.create_new_state(
+            game="poe2",
+            class_name="Ranger",
+            ascendancy="None",
+            level=90,
+            name="메모리 테스트",
+        )
+        msid = st["sessionId"]
+        xml_loaded = mem_mgr.get_session_xml_if_loaded(msid)
+        assert isinstance(xml_loaded, str) and "<PathOfBuilding" in xml_loaded
+        mem_audit = mem_mgr.audit_recent_session_anomalies(game="poe2", limit=20)
+        assert mem_audit["scanned"] >= 1
+    finally:
+        mem_mgr.close()

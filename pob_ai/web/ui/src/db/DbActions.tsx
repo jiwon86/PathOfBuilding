@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, formatApiError } from "../api";
 import { useI18n } from "../i18n";
 import { equipmentSlotLabel } from "../equipmentSlots";
-import { withActiveGroup } from "../skillGroups";
+import { newSkillGroupPatch } from "../skillGroups";
 import { isPassiveUnlocked } from "../passiveNodeUnlock";
 import { ItemCompareModal } from "../components/ItemCompareModal";
 import { useGemCompatibility } from "../components/useGemCompatibility";
@@ -89,11 +89,11 @@ function GemActions({ gem, bridge, onDone }: { gem: Extract<ActionTarget, {type:
     setSaving(true); setError(undefined);
     try {
       const current = await bridge.prepare(state.history?.revision);
-      const next = asGroup
-        ? await api.updateSkills(current.sessionId, { groups: withActiveGroup(current.skills.groups, gem.name, gem.level, gem.quality),
-          mainSocketGroup: current.skills.groups.length ? current.skills.mainSocketGroup : 1 })
-        : await api.patchSkillGem(current.sessionId, { group: group!.index, index: group!.gems.length + 1, name: gem.name,
-          support: gem.support, level: gem.level, quality: gem.quality });
+      const patch = asGroup
+        ? newSkillGroupPatch(current.skills.groups, gem.name, gem.level, gem.quality)
+        : { group: group!.index, index: group!.gems.length + 1, name: gem.name,
+          support: gem.support, level: gem.level, quality: gem.quality };
+      const next = await api.patchSkillGem(current.sessionId, { ...patch, expectedRevision: current.history?.revision });
       bridge.apply(next); setChoosing(false); onDone(t("스킬에 추가했습니다.", "Added to skills."));
     } catch (cause) { setError(cause); } finally { setSaving(false); }
   };

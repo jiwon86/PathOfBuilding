@@ -51,9 +51,10 @@ def linked(engine: Engine) -> list[str]:
 def test_gem_database_tells_supports_from_skills(engine: Engine) -> None:
     gems = engine.gems()
     assert len(gems) == engine.info["counts"]["gems"] or len(gems) > 500
-    supports, skills = engine.gems(support=True), engine.gems(support=False)
+    supports, skills = engine.gems(support=True), engine.gems(support=False, types=True)
     assert len(supports) + len(skills) == len(gems)
     assert len(supports) > 150 and all(gem["support"] for gem in supports)
+    assert all("minEngraveLevel" not in gem for gem in skills)
 
     by_name = {gem["name"]: gem for gem in gems}
     penetration = by_name["Lightning Penetration"]
@@ -77,6 +78,36 @@ def test_gem_database_tells_supports_from_skills(engine: Engine) -> None:
         "int",
         "int",
     ]
+
+
+def test_poe2_engraving_requirements_match_automatic_gem_levels(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Sorceress")
+    engine.set_level(13)
+    catalogue = engine.gems(types=True)
+    arc = next(g for g in catalogue if g["name"] == "Arc" and g["tier"] > 0)
+    spark = next(g for g in catalogue if g["name"] == "Spark" and g["tier"] > 0)
+    assert (arc["levelReq"], arc["tier"], arc["minEngraveLevel"]) == (0, 5, 14)
+    assert spark["minEngraveLevel"] == 0
+    assert all(
+        "minEngraveLevel" not in gem
+        for gem in catalogue
+        if gem["support"] or gem.get("fromItem") or gem.get("fromTree")
+    )
+    # Not every unflagged skill in the native catalogue can be engraved.
+    anchor = next(g for g in catalogue if g["name"] == "Anchor Drop")
+    assert anchor["tier"] == 0 and "minEngraveLevel" not in anchor
+    with pytest.raises(EngineCommandError, match="not an engravable skill gem"):
+        engine.set_skills([{"gems": [{"name": anchor["name"]}]}])
+    with pytest.raises(EngineCommandError, match="requires a higher character level"):
+        engine.patch_gem(1, 1, "Arc", support=False)
+    explicit = engine.set_skills([{"gems": [{"name": "Arc", "level": 1}]}])
+    assert explicit["groups"][0]["gems"][0]["level"] == 1
+    engine.set_level(arc["minEngraveLevel"])
+    automatic = engine.set_skills([{"gems": [{"name": "Arc"}]}])
+    assert automatic["groups"][0]["gems"][0]["level"] == arc["tier"]
 
 
 #: The 3.30 supports a skill gem can only be imbued with (PoB marks them imbuedOnly).

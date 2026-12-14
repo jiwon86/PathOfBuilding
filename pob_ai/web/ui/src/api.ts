@@ -446,7 +446,8 @@ export const api = {
     }>("/api/sessions"),
 
   catalogue: (game: GameId) =>
-    readCatalogue(`/api/games/${game}/catalogue`),
+    // PoE 2 각인 레벨을 포함하지 않는 이전 캐시와 구분한다.
+    readCatalogue(`/api/games/${game}/catalogue${game === "poe2" ? "?v=2" : ""}`),
 
   importBuild: (
     payload: {
