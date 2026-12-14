@@ -185,8 +185,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 46px;
-  padding: 9px 26px;
+  min-height: 42px;
+  padding: 7px 24px;
   background: linear-gradient(180deg, var(--tt-header-top) 0%, var(--tt-header-bot) 100%);
   border-bottom: 1px solid var(--tt-border);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
@@ -236,7 +236,7 @@
 }
 
 .ov-tt-body {
-  padding: 11px 14px 13px;
+  padding: 7px 12px 11px;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -246,18 +246,66 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
 }
 
 .ov-tt-props.has-filters {
   align-items: stretch;
-  gap: 2px;
+  gap: 0;
 }
 
-.ov-tt-prop-row {
+/* .ov-tt-mod-row보다 높은 명시도(0,2,0)로 인게임 툴팁 상단 밀도(줄당 18px)를 정확히 유지한다. */
+.ov-tt-mod-row.ov-tt-prop-row {
   width: 100%;
   box-sizing: border-box;
+  padding: 0 6px;
+  min-height: 18px;
+  gap: 4px;
+  border-radius: 2px;
+}
+
+.ov-tt-mod-row.ov-tt-prop-row.is-checked {
   padding: 2px 6px;
+  margin: 1px 0;
+  min-height: 24px;
+}
+
+/* 평상시에는 체크박스를 거의 숨겨 인게임 PoE 툴팁 인상을 유지하고,
+ * 상단 영역·개별 줄에 마우스를 올리거나 선택했을 때 선명하게 드러낸다. */
+.ov-mod-check.ov-prop-check {
+  width: 12px;
+  height: 12px;
+  opacity: 0.12;
+  transition: opacity 0.12s ease;
+}
+
+.ov-tt-props:hover .ov-mod-check.ov-prop-check,
+.ov-tt-meta-block:hover .ov-mod-check.ov-prop-check {
+  opacity: 0.5;
+}
+
+.ov-tt-prop-row:hover .ov-mod-check.ov-prop-check,
+.ov-tt-ilvl-row:hover .ov-mod-check.ov-prop-check,
+.ov-tt-prop-row.is-checked .ov-mod-check.ov-prop-check,
+.ov-tt-ilvl-row.is-checked .ov-mod-check.ov-prop-check,
+.ov-mod-check.ov-prop-check:focus-visible {
+  opacity: 1;
+}
+
+.ov-tt-prop-plain-center {
+  text-align: center;
+  line-height: 1.32;
+  white-space: nowrap;
+}
+
+/* 선택된 상단 스탯 전용 콤팩트 입력(높이 21px): 툴팁 세로 밀도를 해치지 않으면서 X열 정렬 유지 */
+.ov-min-edit.is-compact {
+  height: 21px;
+  padding: 0 6px;
+}
+
+.ov-min-edit.is-compact .ov-min-input {
+  font-size: 11px;
 }
 
 /* 상단 기본 스탯(퀄리티·물리/원소/총 DPS·치명·공속·방어·홈) 필터 그리드:
@@ -284,10 +332,10 @@
 }
 
 .ov-tt-prop-sub {
-  margin-left: 3px;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: #e6c67c;
+  margin-left: 5px;
+  font-size: 10px;
+  font-weight: 500;
+  color: #9e9176;
   white-space: nowrap;
 }
 
@@ -295,13 +343,22 @@
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 4px;
+  gap: 0;
 }
 
-.ov-tt-ilvl-row {
+.ov-tt-mod-row.ov-tt-ilvl-row {
   width: 100%;
   box-sizing: border-box;
-  padding: 3px 6px;
+  padding: 0 6px;
+  min-height: 18px;
+  gap: 4px;
+  border-radius: 2px;
+}
+
+.ov-tt-mod-row.ov-tt-ilvl-row.is-checked {
+  padding: 2px 6px;
+  margin-top: 1px;
+  min-height: 24px;
 }
 
 /* 툴팁 내 모든 숫자 입력(.ov-min-edit)의 좌우 X위치를 완벽히 단일 열로 통일하는 중앙 그리드 */
@@ -352,13 +409,16 @@
 
 .ov-tt-class {
   font-size: 12px;
+  line-height: 1.3;
   color: #9e9a92;
   margin-bottom: 1px;
+  text-align: center;
 }
 
 .ov-tt-prop {
   font-size: 12px;
-  line-height: 1.38;
+  line-height: 1.32;
+  text-align: center;
 }
 
 .ov-tt-prop-k {
@@ -379,7 +439,7 @@
   position: relative;
   width: 100%;
   height: 1px;
-  margin: 9px 0;
+  margin: 6px 0;
   background: linear-gradient(90deg, transparent 0%, var(--tt-divider) 20%, var(--tt-divider) 80%, transparent 100%);
 }
 

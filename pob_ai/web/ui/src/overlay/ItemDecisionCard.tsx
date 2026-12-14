@@ -901,13 +901,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     ).length;
     const singleElemLine = elemPropCount === 1;
 
-    let lastDamageInsertIdx = -1;
     for (const prop of parsed.properties) {
       const fk = classifyPropertyFilterKey(prop, stats, singleElemLine);
-      const isDamageLine =
-        /^(?:physical damage|물리 피해|elemental damage|원소 피해|fire damage|화염 피해|cold damage|냉기 피해|lightning damage|번개 피해|chaos damage|카오스 피해)$/i.test(
-          prop.label.trim(),
-        );
       if (fk && !seenKeys.has(fk)) {
         seenKeys.add(fk);
         let spec: EquipmentPropFilterSpec | null = null;
@@ -1056,15 +1051,13 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
         }
         if (spec) {
           rows.push({ spec });
-          if (isDamageLine) lastDamageInsertIdx = rows.length;
           continue;
         }
       }
       rows.push({ spec: null, plain: prop });
-      if (isDamageLine) lastDamageInsertIdx = rows.length;
     }
 
-    // 복합 원소 피해(화염+냉기 등)가 2줄 이상이면 원소 DPS 합산 행을 피해 줄 바로 아래에 추가한다.
+    // 복합 원소 피해(화염+냉기 등)가 2줄 이상이면 원소 DPS 합산 행을 준비해 하단에 배치한다.
     const extraWeaponRows: Array<{ spec: EquipmentPropFilterSpec | null }> = [];
     if (elemPropCount >= 2 && stats.edps != null && !seenKeys.has("edps")) {
       seenKeys.add("edps");
@@ -1108,11 +1101,6 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
         },
       });
     }
-    if (extraWeaponRows.length > 0) {
-      const insertAt = lastDamageInsertIdx >= 0 ? lastDamageInsertIdx : rows.length;
-      rows.splice(insertAt, 0, ...extraWeaponRows);
-    }
-
     if (parsed.sockets && stats.socketCount != null && !seenKeys.has("sockets")) {
       seenKeys.add("sockets");
       rows.push({
@@ -1148,6 +1136,12 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
           copyLabelEn: "Links",
         },
       });
+    }
+
+    // 인게임 기본 속성 순서(퀄리티→피해→치명→공속→홈)를 그대로 유지한 뒤,
+    // 계산된 합산 DPS 행은 상단 블록 맨 아래에 배치한다.
+    if (extraWeaponRows.length > 0) {
+      rows.push(...extraWeaponRows);
     }
 
     return rows;
@@ -1621,47 +1615,54 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                     >
                       <input
                         type="checkbox"
-                        className="ov-mod-check"
+                        className="ov-mod-check ov-prop-check"
                         checked={checked}
                         tabIndex={-1}
                         aria-label={`${spec.label} ${t("검색 조건 포함", "filter")}`}
                         onChange={() => {}}
                       />
-                      <div className="ov-tt-prop-filter-grid">
-                        <span className="ov-tt-prop ov-tt-prop-label-wrap">
+                      {checked ? (
+                        <div className="ov-tt-prop-filter-grid">
+                          <span className="ov-tt-prop ov-tt-prop-label-wrap">
+                            <span className="ov-tt-prop-k">{spec.label}:</span>{" "}
+                            <span className={`ov-tt-prop-v ${spec.augmented ? "is-aug" : ""}`}>
+                              {spec.valueText}
+                            </span>
+                            {spec.subTag && <span className="ov-tt-prop-sub">{spec.subTag}</span>}
+                          </span>
+                          <label
+                            className="ov-min-edit is-active is-compact"
+                            onClick={(e) => e.stopPropagation()}
+                            title={t(`${spec.copyLabelKo} 최소 검색값`, `Minimum ${spec.copyLabelEn}`)}
+                          >
+                            <span className="ov-min-op">≥</span>
+                            <input
+                              type="number"
+                              className="ov-min-input"
+                              min={0}
+                              step={spec.step}
+                              value={minVal}
+                              placeholder={String(spec.numericValue)}
+                              aria-label={`${spec.label} ${t("최소 검색값", "min value")}`}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setCustomPropMins((prev) => ({ ...prev, [spec.key]: nextVal }));
+                              }}
+                            />
+                            <span className="ov-min-unit" aria-hidden={!spec.unitSuffix}>
+                              {spec.unitSuffix}
+                            </span>
+                          </label>
+                        </div>
+                      ) : (
+                        <div className="ov-tt-prop ov-tt-prop-plain-center">
                           <span className="ov-tt-prop-k">{spec.label}:</span>{" "}
                           <span className={`ov-tt-prop-v ${spec.augmented ? "is-aug" : ""}`}>
                             {spec.valueText}
                           </span>
                           {spec.subTag && <span className="ov-tt-prop-sub">{spec.subTag}</span>}
-                        </span>
-                        <label
-                          className={`ov-min-edit ${checked ? "is-active" : "is-idle"}`}
-                          onClick={(e) => e.stopPropagation()}
-                          title={t(`${spec.copyLabelKo} 최소 검색값`, `Minimum ${spec.copyLabelEn}`)}
-                        >
-                          <span className="ov-min-op">≥</span>
-                          <input
-                            type="number"
-                            className="ov-min-input"
-                            min={0}
-                            step={spec.step}
-                            value={minVal}
-                            placeholder={String(spec.numericValue)}
-                            aria-label={`${spec.label} ${t("최소 검색값", "min value")}`}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setCustomPropMins((prev) => ({ ...prev, [spec.key]: nextVal }));
-                              if (!checked && nextVal.trim() !== "") {
-                                setCheckedProps((prev) => ({ ...prev, [spec.key]: true }));
-                              }
-                            }}
-                          />
-                          <span className="ov-min-unit" aria-hidden={!spec.unitSuffix}>
-                            {spec.unitSuffix}
-                          </span>
-                        </label>
-                      </div>
+                        </div>
+                      )}
                       <span className="ov-tt-mod-balance" aria-hidden="true" />
                     </div>
                   );
@@ -1688,41 +1689,48 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                         >
                           <input
                             type="checkbox"
-                            className="ov-mod-check"
+                            className="ov-mod-check ov-prop-check"
                             checked={lockIlvl}
                             onClick={(e) => e.stopPropagation()}
                             onChange={(e) => setLockIlvl(e.target.checked)}
                             aria-label={t("아이템 레벨 검색 조건 포함", "Include Item Level in search")}
                           />
-                          <div className="ov-tt-ilvl-grid">
-                            <span className="ov-tt-ilvl-spacer" aria-hidden="true" />
-                            <span className="ov-tt-prop ov-tt-ilvl-label">
+                          {lockIlvl ? (
+                            <div className="ov-tt-ilvl-grid">
+                              <span className="ov-tt-ilvl-spacer" aria-hidden="true" />
+                              <span className="ov-tt-prop ov-tt-ilvl-label">
+                                <span className="ov-tt-prop-k">{t("아이템 레벨", "Item Level")}:</span>{" "}
+                                <span className="ov-tt-prop-v">{parsed.itemLevel}</span>
+                              </span>
+                              <label
+                                className="ov-min-edit is-active is-compact"
+                                onClick={(e) => e.stopPropagation()}
+                                title={t("검색 최소 아이템 레벨", "Minimum item level")}
+                              >
+                                <span className="ov-min-op">≥</span>
+                                <input
+                                  type="number"
+                                  className="ov-min-input"
+                                  min={1}
+                                  max={100}
+                                  step={1}
+                                  value={minIlvlInput}
+                                  placeholder={String(parsed.itemLevel)}
+                                  aria-label={t("최소 아이템 레벨", "Minimum item level")}
+                                  onChange={(e) => {
+                                    setMinIlvlInput(e.target.value);
+                                    if (e.target.value.trim() !== "") setLockIlvl(true);
+                                  }}
+                                />
+                                <span className="ov-min-unit" aria-hidden="true" />
+                              </label>
+                            </div>
+                          ) : (
+                            <div className="ov-tt-prop ov-tt-prop-plain-center">
                               <span className="ov-tt-prop-k">{t("아이템 레벨", "Item Level")}:</span>{" "}
                               <span className="ov-tt-prop-v">{parsed.itemLevel}</span>
-                            </span>
-                            <label
-                              className={`ov-min-edit ${lockIlvl ? "is-active" : "is-idle"}`}
-                              onClick={(e) => e.stopPropagation()}
-                              title={t("검색 최소 아이템 레벨", "Minimum item level")}
-                            >
-                              <span className="ov-min-op">≥</span>
-                              <input
-                                type="number"
-                                className="ov-min-input"
-                                min={1}
-                                max={100}
-                                step={1}
-                                value={minIlvlInput}
-                                placeholder={String(parsed.itemLevel)}
-                                aria-label={t("최소 아이템 레벨", "Minimum item level")}
-                                onChange={(e) => {
-                                  setMinIlvlInput(e.target.value);
-                                  if (e.target.value.trim() !== "") setLockIlvl(true);
-                                }}
-                              />
-                              <span className="ov-min-unit" aria-hidden="true" />
-                            </label>
-                          </div>
+                            </div>
+                          )}
                           <span className="ov-tt-mod-balance" aria-hidden="true" />
                         </div>
                       ) : (
