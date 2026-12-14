@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
@@ -40,6 +40,7 @@ from pob_ai.validate import describe, judge
 from .combat_presets import CONFIG_PRESETS
 from .db_store import DbStore
 from .item_assets import ItemAssets
+from .item_clipboard_normalizer import verify_clipboard_runes
 from .item_flavour import lookup_unique_flavour
 from .session_history import (
     BuildSnapshot,
@@ -2299,6 +2300,7 @@ class WebSessionManager:
         slot: str | None = None,
         *,
         no_input_cache: bool = False,
+        rune_lines: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Measure an item on one build revision without equipping it on the live session."""
         stats = tuple(_ITEM_STATS.values())
@@ -2306,6 +2308,7 @@ class WebSessionManager:
             parsed = engine.preview_item(raw, slot, no_input_cache=no_input_cache)
             selected = parsed["slot"]
             item = parsed["item"]
+            verify_clipboard_runes(rune_lines, item)
             current = parsed["currentItem"]
             comparison = None
             if not _needs_equipped_item(parsed):
@@ -2359,6 +2362,7 @@ class WebSessionManager:
         slots: list[str] | None = None,
         max_slots: int = 2,
         no_input_cache: bool = True,
+        rune_lines: Sequence[str] = (),
         revalidate: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Measure independent replacements of a normalized item on one revision."""
@@ -2406,6 +2410,7 @@ class WebSessionManager:
             simulated: list[str] = []
             fallback: list[str] = []
             for slot, parsed in previews.items():
+                verify_clipboard_runes(rune_lines, parsed["item"])
                 if _needs_equipped_item(parsed):
                     fallback.append(slot)
                 else:

@@ -668,6 +668,8 @@ class GameSections:
     details: dict[str, dict[str, dict[str, Any]]]
     tree_layout: dict[str, Any]
     affixes: dict[str, Any] | None = None
+    # 클립보드 식별용으로만 사용한다. PoE1과 기존 번들에는 없는 별도 목록이다.
+    hidden_bases: list[dict[str, Any]] | None = None
 
 
 _AFFIX_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
@@ -1637,6 +1639,7 @@ def export_game_sections(
         },
         tree_layout=dict(tree_layout),
         affixes=affixes_section,
+        hidden_bases=exported_items["hiddenBases"] if game == "poe2" else None,
     )
 
 
@@ -1687,6 +1690,7 @@ def load_game_sections(bundle_dir: Path, game: GameId) -> GameSections:
         details=details,
         tree_layout=read("treeLayout", "tree-layout.json.gz"),
         affixes=read("affixes", "affixes.json.gz") if "affixes" in files else None,
+        hidden_bases=index.get("hiddenBases"),
     )
 
 
@@ -2622,6 +2626,8 @@ def write_game_bundle(
         "gems": index["gems"],
         "socketables": index["socketables"],
     }
+    if sections.hidden_bases is not None:
+        index_payload["hiddenBases"] = sections.hidden_bases
     if metas:
         latest = metas[-1]
         index_payload["historyMeta"] = {

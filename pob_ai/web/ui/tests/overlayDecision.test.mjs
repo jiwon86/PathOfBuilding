@@ -682,3 +682,73 @@ test("분열된 접미어 헤더({ 분열된 접미어 속성 부여 ... }) 및 
   assert.equal(parsed.equipmentStats.maxLinks, null);
   assert.equal(parsed.equipmentStats.armour, null);
 });
+
+test("PoE 2 공식 한글 무기 분류(쇠뇌·부적·함정 도구)와 원소 태그·스킬 부여·룬 줄을 정확히 분류한다", () => {
+  const crossbow = parseItemClipboard(
+    [
+      "아이템 종류: 쇠뇌",
+      "아이템 희귀도: 희귀",
+      "폭풍 쇠뇌",
+      "팽팽한 석궁",
+      "--------",
+      "물리 피해: 40-80 (증가)",
+      "원소 피해: 24-48 (화염), 15-30 (냉기)",
+      "치명타 명중 확률: 5.00%",
+      "초당 공격 횟수: 1.60",
+      "재장전 시간: 0.75",
+      "홈: S S",
+      "--------",
+      "요구사항: 레벨 45, 50 (증가) 힘, 50 민첩",
+      "--------",
+      "아이템 레벨: 70",
+      "--------",
+      "물리 피해 20% 증가 (룬)",
+      "--------",
+      "볼트 속도 25% 증가 (고정)",
+      "--------",
+      "물리 피해 110% 증가",
+    ].join("\n"),
+  );
+  assert.equal(crossbow.category, "crossbow");
+  assert.equal(crossbow.requirementsText, "레벨 45, 50 힘, 50 민첩");
+  assert.equal(crossbow.properties.find((p) => p.label === "원소 피해")?.value, "24-48, 15-30");
+  assert.equal(crossbow.properties.find((p) => p.label === "원소 피해")?.augmented, true);
+  assert.equal(crossbow.runeMods.length, 1);
+  assert.equal(crossbow.runeMods[0].isRune, true);
+  assert.equal(crossbow.implicitMods.length, 1);
+  assert.equal(crossbow.explicitMods.length, 1);
+
+  const talisman = parseItemClipboard(
+    [
+      "아이템 종류: 부적",
+      "아이템 희귀도: 희귀",
+      "야수의 이빨",
+      "재껍질 부적",
+      "--------",
+      "물리 피해: 60-110",
+      "치명타 명중 확률: 8.00%",
+      "초당 공격 횟수: 1.30",
+      "--------",
+      "아이템 레벨: 78",
+      "--------",
+      "스킬 부여: 18레벨 시체 불덩이",
+      "--------",
+      "공격 속도 18% 증가",
+    ].join("\n"),
+  );
+  assert.equal(talisman.category, "talisman");
+  assert.equal(talisman.implicitMods.length, 1);
+  assert.equal(talisman.implicitMods[0].text, "스킬 부여: 18레벨 시체 불덩이");
+  assert.equal(talisman.explicitMods.length, 1);
+
+  const trap = parseItemClipboard(
+    [
+      "아이템 종류: 함정 도구",
+      "아이템 희귀도: 일반",
+      "항아리 덫",
+      "--------",
+      "아이템 레벨: 65",
+    ].join("\n"),
+  );
+  assert.equal(trap.category, "trap");
+});

@@ -450,6 +450,7 @@ pub fn map_trade_category(
         "crossbow" if game == "poe2" => Some("weapon.crossbow"),
         "spear" if game == "poe2" => Some("weapon.spear"),
         "flail" if game == "poe2" => Some("weapon.flail"),
+        "talisman" if game == "poe2" => Some("weapon.talisman"),
         "claw" => Some("weapon.claw"),
         "dagger" => Some("weapon.dagger"),
         "jewel" => Some("jewel"),
@@ -477,6 +478,8 @@ fn is_weapon_category(category: &str) -> bool {
             | "claw"
             | "dagger"
             | "flail"
+            | "talisman"
+            | "trap"
     )
 }
 
@@ -1301,5 +1304,19 @@ mod tests {
         assert_eq!(r1["armour_filters"]["filters"]["ar"]["min"], json!(500.0));
         assert_eq!(r1["socket_filters"]["filters"]["sockets"]["min"], json!(2.0));
         assert_eq!(r1["socket_filters"]["filters"]["links"]["min"], json!(6.0));
+    }
+
+    #[test]
+    fn poe2_talisman_and_crossbow_categories_map_as_weapons() {
+        assert_eq!(
+            map_trade_category("poe2", "talisman", None),
+            Some("weapon.talisman")
+        );
+        assert_eq!(
+            map_trade_category("poe2", "crossbow", None),
+            Some("weapon.crossbow")
+        );
+        assert!(is_weapon_category("talisman"));
+        assert!(is_weapon_category("trap"));
     }
 }

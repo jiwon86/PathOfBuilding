@@ -1743,6 +1743,36 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                 </>
               )}
 
+              {parsed.enchantMods.length > 0 && (
+                <>
+                  <div className="ov-tt-divider">
+                    <span className="ov-tt-divider-pip" />
+                  </div>
+                  <div className="ov-tt-mod-group">
+                    {parsed.enchantMods.map((mod, idx) => (
+                      <div key={`enchant-${idx}`} className="ov-tt-prop ov-tt-prop-plain-center">
+                        <span className="ov-tt-mod-text is-enchant">{mod.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {parsed.runeMods.length > 0 && (
+                <>
+                  <div className="ov-tt-divider">
+                    <span className="ov-tt-divider-pip" />
+                  </div>
+                  <div className="ov-tt-mod-group">
+                    {parsed.runeMods.map((mod, idx) => (
+                      <div key={`rune-${idx}`} className="ov-tt-prop ov-tt-prop-plain-center">
+                        <span className="ov-tt-mod-text is-rune">{mod.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+
               {decision.implicitRows.length > 0 && (
                 <>
                   <div className="ov-tt-divider">

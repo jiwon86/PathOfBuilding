@@ -38,6 +38,8 @@ export type CanonicalItemCategory =
   | "claw"
   | "dagger"
   | "flail"
+  | "talisman"
+  | "trap"
   | "jewel"
   | "flask"
   | "charm"
@@ -211,10 +213,10 @@ const CATEGORY_PATTERNS: Array<[RegExp, CanonicalItemCategory]> = [
   [/^(?:quivers?|화살통)$/i, "quiver"],
   [/^(?:wands?|마법봉)$/i, "wand"],
   [/^(?:quarterstaves|quarterstaff|육척봉)$/i, "quarterstaff"],
-  [/^(?:staves|staff|지팡이)$/i, "staff"],
+  [/^(?:staves|staff|warstaves|warstaff|지팡이)$/i, "staff"],
   [/^(?:sceptres?|셉터)$/i, "sceptre"],
   [/^(?:bows?|활)$/i, "bow"],
-  [/^(?:crossbows?|석궁)$/i, "crossbow"],
+  [/^(?:crossbows?|석궁|쇠뇌)$/i, "crossbow"],
   [/^(?:one hand maces?|two hand maces?|한손 철퇴|양손 철퇴|철퇴)$/i, "mace"],
   [/^(?:one hand swords?|two hand swords?|thrusting one hand swords?|한손 검|양손 검|검)$/i, "sword"],
   [/^(?:one hand axes?|two hand axes?|한손 도끼|양손 도끼|도끼)$/i, "axe"],
@@ -222,6 +224,8 @@ const CATEGORY_PATTERNS: Array<[RegExp, CanonicalItemCategory]> = [
   [/^(?:claws?|클로)$/i, "claw"],
   [/^(?:daggers?|단검)$/i, "dagger"],
   [/^(?:flails?|도리깨)$/i, "flail"],
+  [/^(?:talismans?|부적)$/i, "talisman"],
+  [/^(?:traps?|trap tools?|덫|함정 도구)$/i, "trap"],
   [/^(?:jewels?|주얼)$/i, "jewel"],
   [/^(?:life flasks?|mana flasks?|utility flasks?|flasks?|생명력 플라스크|마나 플라스크|특수 플라스크|플라스크)$/i, "flask"],
   [/^(?:charms?|호신부)$/i, "charm"],
@@ -234,7 +238,7 @@ const CATEGORY_PATTERNS: Array<[RegExp, CanonicalItemCategory]> = [
 // 속성·요구치·안내 섹션 판별 정규식:
 // 주의! 반드시 콜론(:)을 요구해 '정신력 +45', '방어도 85% 증가', '에너지 보호막 85% 증가', '치명타 명중 확률 35% 증가' 같은 실제 옵션 줄을 오탐으로 버리지 않도록 한다.
 const NON_MOD_SECTION_LINE_RE =
-  /^(?:(?:Requirements|요구 사항|Level|레벨|Str|Dex|Int|힘|민첩|지능|Armour|방어도|Evasion Rating|회피(?: 수치)?|Energy Shield|에너지 보호막|Block Chance|Chance to Block|막기 확률|Physical Damage|물리 피해|Elemental Damage|원소 피해|Fire Damage|화염 피해|Cold Damage|냉기 피해|Lightning Damage|번개 피해|Chaos Damage|카오스 피해|Critical (?:Hit|Strike) Chance|치명타(?: 명중)? 확률|Attacks per Second|초당 공격 횟수|공격 속도|Weapon Range|무기 범위|Reload Time|재장전 시간|Stack Size|중첩 개수|Quality|퀄리티|품질|Item Level|아이템 레벨|Sockets|홈|소켓|Charm Slots|호신부 슬롯|Spirit|정신력)\s*:|(?:Requires|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭))/i;
+  /^(?:(?:Requirements|요구 ?사항|Level|레벨|Str|Dex|Int|힘|민첩|지능|Armour|방어도|Evasion Rating|회피(?: 수치)?|Energy Shield|에너지 보호막|Runic Ward|Ward|룬 수호|수호|Block Chance|Chance to Block|막기 확률|Physical Damage|물리 피해|Elemental Damage|원소 피해|Fire Damage|화염 피해|Cold Damage|냉기 피해|Lightning Damage|번개 피해|Chaos Damage|카오스 피해|Critical (?:Hit|Strike) Chance|치명타(?: 명중)? 확률|Attacks per Second|초당 공격 횟수|공격 속도|Weapon Range|무기 (?:범위|사거리)|Reload Time|재장전 시간|Stack Size|중첩 개수|Quality|퀄리티|품질|Item Level|아이템 레벨|Sockets|홈|소켓|Charm Slots|호신부 슬롯|Spirit|정신력)\s*:|(?:Requires|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭))/i;
 
 /** 인게임 Ctrl+C / Ctrl+Alt+C로 복사한 PoE 한·영 아이템 텍스트인지 판별한다. */
 export function looksLikeItemClipboard(text: string): boolean {
@@ -739,11 +743,11 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     // 요구 사항·기본 방어/공격 스탯 섹션: 툴팁 렌더링용 속성·요구 사항으로 수집한 뒤 모드 파싱에서 제외
     const firstNonMeta = nonMetaLines[0];
     if (!sectionHasAdvHeader && NON_MOD_SECTION_LINE_RE.test(firstNonMeta)) {
-      if (/^(?:Requirements|요구 사항)/i.test(firstNonMeta)) {
+      if (/^(?:Requirements|요구 ?사항)/i.test(firstNonMeta)) {
         const stripReqTags = (s: string) =>
-          s.replace(/\s*\((?:augmented|강화됨|unmet|미충족)\)/gi, "").trim();
+          s.replace(/\s*\((?:augmented|증가|강화됨|unmet|미충족)\)/gi, "").trim();
         const inlineReq = stripReqTags(
-          firstNonMeta.replace(/^(?:Requirements|요구 사항)\s*:\s*/i, ""),
+          firstNonMeta.replace(/^(?:Requirements|요구 ?사항)\s*:\s*/i, ""),
         );
         const extraReqs = nonMetaLines
           .slice(1)
@@ -759,9 +763,9 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         for (const propLine of nonMetaLines) {
           const m = /^([^:]+):\s*(.+)$/.exec(propLine);
           if (!m) continue;
-          const augmented = /\((?:augmented|강화됨|fire|cold|lightning|chaos)\)/i.test(m[2]);
+          const augmented = /\((?:augmented|증가|강화됨|fire|cold|lightning|chaos|화염|냉기|번개|카오스)\)/i.test(m[2]);
           const cleanVal = m[2]
-            .replace(/\s*\((?:augmented|강화됨|unmet|미충족|fire|cold|lightning|chaos)\)/gi, "")
+            .replace(/\s*\((?:augmented|증가|강화됨|unmet|미충족|fire|cold|lightning|chaos|화염|냉기|번개|카오스)\)/gi, "")
             .trim();
           if (cleanVal) {
             properties.push({ label: m[1].trim(), value: cleanVal, augmented });
@@ -849,13 +853,18 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
       if (lineFractured) hasFractured = true;
       if (lineDesecrated) hasDesecrated = true;
 
+      const isGrantedSkill =
+        !currentHeader &&
+        !tags.isEnchant &&
+        !tags.isRune &&
+        /^(?:Grants Skill|스킬 부여)\s*:/i.test(tags.clean);
       const inferredSide: AffixSide =
         currentHeader?.side ??
         (tags.isEnchant
           ? "enchant"
           : tags.isRune
             ? "rune"
-            : tags.isImplicit
+            : tags.isImplicit || isGrantedSkill
               ? "implicit"
               : "unknown");
 

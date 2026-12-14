@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Iterable
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import chain
 import json
 import re
 from threading import Lock
@@ -15,6 +16,7 @@ from pob_ai.games import GameId
 from .db_store import DbStore, DbUnavailableError
 from .i18n_bundle import DEFAULT_BUNDLE_DIR, I18nBundle
 from .item_flavour import lookup_unique_flavour
+from .pobbin import WebInputError
 
 _HANGUL = re.compile("[가-힣ㄱ-ㅎㅏ-ㅣ]")
 _CLASS = re.compile(r"(?:아이템 (?:종류|유형|클래스)|Item Class):\s*(.+)")
@@ -54,6 +56,7 @@ _TYPES = {
     "도리깨": "Flail",
     "버클러": "Shield",
     "덫": "Trap",
+    "함정 도구": "Trap",
     "플라스크": "Flask",
     "생명력 플라스크": "Flask",
     "마나 플라스크": "Flask",
@@ -84,13 +87,31 @@ _PROPERTIES = {
     "공격 속도": "Attacks per Second",
     "초당 공격 횟수": "Attacks per Second",
     "치명타 확률": "Critical Strike Chance",
+    "치명타 명중 확률": "Critical Strike Chance",
+    "무기 사거리": "Weapon Range",
+    "무기 범위": "Weapon Range",
+    "수호": "Ward",
     "막기 확률": "Chance to Block",
     "홈": "Sockets",
     "소켓": "Sockets",
     "정신력": "Spirit",
 }
+_POE2_PROPERTIES = {
+    **_PROPERTIES,
+    "치명타 명중 확률": "Critical Hit Chance",
+    "치명타 확률": "Critical Hit Chance",
+    "화염 피해": "Fire Damage",
+    "냉기 피해": "Cold Damage",
+    "번개 피해": "Lightning Damage",
+    "재장전 시간": "Reload Time",
+    "호신부 슬롯": "Charm Slots",
+    "룬 수호": "Runic Ward",
+}
 _REQUIREMENTS = {"레벨": "Level", "힘": "Str", "민첩": "Dex", "지능": "Int"}
-_UNMET = re.compile(r"\s*\((?:unmet|미충족)\)$")
+_AUGMENTED = re.compile(r"\((?:augmented|증가|강화됨)\)")
+_REQ_MARKERS = re.compile(
+    rf"(?<=\d)(?:\s*(?:{_AUGMENTED.pattern}|\((?:unmet|미충족)\)))+(?=\s|$)"
+)
 _INLINE_REQUIREMENTS = re.compile(r"(?:요구 ?사항|Requires|Requirements):\s*(.+)")
 _FLAGS = {"타락": "Corrupted", "복제": "Mirrored", "두 번 타락": "Twice Corrupted"}
 _MARKS = {
@@ -196,6 +217,42 @@ _ROLL = re.compile(rf"{_NUM}(?:{_RANGE})?")
 _SIGNED_ROLL = re.compile(rf"(?:(?<![0-9.+-])-)?{_ROLL.pattern}")
 _SLOT = re.compile(rf"\{{([0-9]+)\}}|#|{_NUM}")
 _SIGNATURE = re.compile(rf"{_RANGE}|{_ROLL.pattern}")
+_ELEMENTS = {"화염": "fire", "냉기": "cold", "번개": "lightning"}
+_DAMAGE_COMPONENT = re.compile(
+    rf"({_NUM})(?:\s*[-~]\s*({_NUM}))?(?:\s*\((fire|cold|lightning|화염|냉기|번개)\))?"
+)
+
+
+def _property_value(label: str, raw: str) -> str | None:
+    if label == "Sockets":
+        return raw if re.fullmatch(r"[RGBWAS](?:[- ][RGBWAS])*", raw) else None
+    if label == "Item Level" or label in _REQUIREMENTS.values():
+        return raw if re.fullmatch("[0-9]+", raw) else None
+    value = _AUGMENTED.sub("(augmented)", raw)
+    suffix = " (augmented)" if value.endswith(" (augmented)") else ""
+    value = value.removesuffix(suffix)
+    if label == "Reload Time":
+        match = re.fullmatch(rf"({_NUM})\s*(초|s)?", value)
+        return match[1] + ("s" if match[2] else "") + suffix if match else None
+    if label == "Weapon Range":
+        match = re.fullmatch(rf"({_NUM})\s*(m|미터|metres)?", value)
+        return match[1] + (" metres" if match[2] else "") + suffix if match else None
+    if label.endswith(" Damage"):
+        parts: list[str] = []
+        for part in value.split(","):
+            match = _DAMAGE_COMPONENT.fullmatch(part.strip())
+            if not match or (parts and label != "Elemental Damage"):
+                return None
+            low, high, element = match.groups()
+            damage = low + ("-" + high if high else "")
+            if element:
+                element = _ELEMENTS.get(element, element)
+                if label not in ("Elemental Damage", element.title() + " Damage"):
+                    return None
+                damage += f" ({element})"
+            parts.append(damage)
+        return ", ".join(parts) + suffix
+    return value + suffix if re.fullmatch(rf"\+?{_NUM}%?", value) else None
 
 
 def _signature(english: str) -> str:
@@ -216,15 +273,8 @@ def _inline_requirements(value: str) -> dict[str, str] | None:
     fields: dict[str, str] = {}
     for part in value.split(","):
         # Clients use both "힘 40 (미충족)" and "40 (unmet) Str".
-        plain, count = _UNMET.subn("", part.strip())
-        tokens = plain.split()
-        if (
-            not count
-            and len(tokens) == 3
-            and tokens[0].isdigit()
-            and _UNMET.fullmatch(tokens[1])
-        ):
-            tokens.pop(1)
+        plain = re.sub(r"\s*\((?:unmet|미충족)\)$", "", part.strip())
+        tokens = _REQ_MARKERS.sub("", plain).split()
         if len(tokens) != 2:
             return None
         key, number = tokens
@@ -295,6 +345,8 @@ class _Item:
     kind: str
     implicits: frozenset[str] = frozenset()
     unique_id: str | None = None
+    req_level: int = 0
+    base_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,12 +365,15 @@ class _Catalog:
         self._db = db
         self.types = _TYPES if game == "poe2" else {**_TYPES, "육척봉": "Staff"}
         self.marks = _POE2_MARKS if game == "poe2" else _MARKS
+        self.properties = _POE2_PROPERTIES if game == "poe2" else _PROPERTIES
         data = json.loads(bundle.body(game, "ko"))
         self.exact: dict[str, set[_Stat]] = defaultdict(set)
         self.templates: dict[str, list[dict[str, str]]] = defaultdict(list)
         self.english_exact = frozenset(data["exactStats"])
         self.english_templates: dict[str, list[dict[str, str]]] = defaultdict(list)
         self.items: dict[str, set[_Item]] = defaultdict(set)
+        self.base_skills: dict[str, set[_Stat]] = defaultdict(set)
+        self.rune_stats: set[str] = set()
         self.unindexed_titles: dict[str, str | None] = {}
         self.affixes: dict[tuple[str, str], set[_Affix]] = defaultdict(set)
         self.explicit_by_kind: dict[str, set[str]] = defaultdict(set)
@@ -347,7 +402,10 @@ class _Catalog:
             raise DbUnavailableError(
                 "아이템 도감과 번역 사전의 버전이 일치하지 않습니다"
             )
-        for entry in index["items"]:
+        # Older bundles have no hiddenBases. Never promote a translated title
+        # to a base without a matching definition from the native game.
+        hidden = index.get("hiddenBases", ()) if game == "poe2" else ()
+        for entry in chain(index["items"], hidden):
             kind = entry["itemType"].replace("Handed ", "Hand ")
             # PoE2 groups both weapons under Staff in the base index, but the
             # affix weights distinguish them. PoE1 has a Staff named Quarterstaff.
@@ -358,20 +416,39 @@ class _Catalog:
             ):
                 kind = "Quarterstaff"
             item = _Item(
-                entry["name"],
+                entry.get("name", entry["baseName"]),
                 entry["baseName"],
                 kind,
                 frozenset(_signature(s) for s in entry.get("summaryLines", ())),
-                entry["id"] if entry["kind"] == "unique" else None,
+                entry["id"] if entry.get("kind") == "unique" else None,
+                entry.get("reqLevel", 0) if game == "poe2" else 0,
+                entry.get("id") if entry.get("kind") == "base" else None,
             )
+            if game == "poe2" and not item.unique_id:
+                # A grant (e.g. Shrapnel Trap) may appear only in the native
+                # base and gem dictionaries. Restrict it to that base below.
+                for line in entry.get("summaryLines", ()):
+                    if (
+                        line.startswith("Grants Skill: ")
+                        and line not in self.english_exact
+                    ):
+                        ko = data["gems"].get(line.removeprefix("Grants Skill: "))
+                        if ko:
+                            self.base_skills["스킬 부여: " + ko].add(_Stat(line))
+                            self.base_skills[line].add(_Stat(line))
             for name in (
                 entry.get("nameKo"),
-                entry["name"],
+                item.name,
                 data["items"].get(item.name),
             ):
                 if name:
                     self.items[name].add(item)
         if game == "poe2":
+            self.rune_stats = {
+                _signature(row["summaryLine"])
+                for row in index["socketables"]
+                if row.get("summaryLine")
+            }
             # Client translations can precede native unique definitions. These
             # are display names only, never evidence for a base or effect.
             for en, ko in data["items"].items():
@@ -416,9 +493,20 @@ class _Catalog:
             for line in item["explicits"]
         }
 
+    def item_detail(self, item: _Item) -> dict[str, Any] | None:
+        key = item.base_id or item.unique_id
+        if key is None:
+            return None
+        blob = self._db.get_detail_blob(self.game, "items", key)
+        if blob is None:
+            raise DbUnavailableError("베이스의 상세 정보를 확인할 수 없습니다")
+        return json.loads(blob.raw)["item"]
+
     def stats(self, text: str, *, english: bool = False) -> set[_Stat]:
         if "#" in text or "{" in text or "}" in text:
             return set()
+        if self.game == "poe2" and text.startswith("스킬 부여: 레벨 "):
+            text = re.sub(r"^스킬 부여: 레벨 ([0-9]+) ", r"스킬 부여: \1레벨 ", text)
         candidates: set[_Stat] = set()
         templates = self.english_templates if english else self.templates
         numbers = _ROLL.findall(text)
@@ -433,6 +521,27 @@ class _Catalog:
             candidates.update(self.exact.get(text, ()))
         if not candidates and "-" in text:
             candidates = self._signed_stats(text, english=english)
+        bonded = "Bonded: " if english else "결속됨: "
+        if (
+            self.game == "poe2"
+            and not candidates
+            and text.startswith(bonded)
+            and "+" in text
+            and text.count(":") == 1
+        ):
+            # Some Bonded templates omit the sign that the game displays.
+            # Require both the signed regular stat and its published Bonded form.
+            for stat in self.stats(text.removeprefix(bonded), english=english):
+                if stat.template and "+#" in stat.template:
+                    template = "Bonded: " + stat.template
+                    unsigned = template.replace("+#", "#")
+                    if any(
+                        row["en"] == unsigned
+                        for row in self.english_templates.get(
+                            _SLOT.sub("#", unsigned), ()
+                        )
+                    ):
+                        candidates.add(_Stat("Bonded: " + stat.en, template=template))
         identified = {c.en for c in candidates if c.stat_id}
         return {c for c in candidates if c.stat_id or c.en not in identified}
 
@@ -546,6 +655,10 @@ class _KoreanItem:
         self.section = ""
         self.affix_mark = ""
         self.requirements: dict[int, tuple[str, str]] = {}
+        self.reported: dict[str, str] = {}
+        self.adjusted_requirements = False
+        self.socket_count = 0
+        self.rune_lines: dict[int, str] = {}
         self.pending_header: int | None = None
         self.affixes: set[_Affix] = set()
         self.unique: _Item | None = None
@@ -641,8 +754,24 @@ class _KoreanItem:
             if after_unique and self.flavour_tail(indices[pos + 1 :]):
                 break
         self.close_section()
+        if (
+            self.catalog.game == "poe2"
+            and len(self.bases) > 1
+            and all(
+                line["status"] == "ok" for i, line in enumerate(self.lines) if i != base
+            )
+        ):
+            self.resolve_requirements()
         if len(self.bases) == 1:
-            self.lines[base] = _line(self.raw[base], next(iter(self.bases)).base)
+            chosen = next(iter(self.bases))
+            self.lines[base] = _line(self.raw[base], chosen.base)
+            if self.rune_lines:
+                detail = self.catalog.item_detail(self.unique or chosen)
+                if detail is not None and self.socket_count > detail.get(
+                    "maxRuneSockets", 0
+                ):
+                    for index in self.rune_lines:
+                        self.hold(index, "아이템의 룬 홈 개수를 확인할 수 없습니다")
         else:
             self.hold(
                 base,
@@ -650,6 +779,8 @@ class _KoreanItem:
                 ambiguous=bool(self.bases),
             )
         result = _result("ko", self.lines)
+        if self.rune_lines and result["normalizedRaw"]:
+            result["runeLines"] = list(self.rune_lines.values())
         if (
             not self.trade
             and self.catalog.game == "poe2"
@@ -658,6 +789,31 @@ class _KoreanItem:
         ):
             result["normalizedRaw"] = self.poe2_item_text()
         return result
+
+    def resolve_requirements(self) -> None:
+        # Mods can raise the reported level. The item level is unrelated.
+        # Prefer matching attributes when a lower-level base has been upgraded.
+        level = self.reported.get("Level")
+        if not level or self.adjusted_requirements or len(level) > 3:
+            return
+        eligible = {b for b in self.bases if b.req_level <= int(level)}
+        attributes = {k.lower(): v for k, v in self.reported.items() if k != "Level"}
+        if attributes:
+            matching = set()
+            for base in eligible:
+                detail = self.catalog.item_detail(base)
+                if detail is None:
+                    return
+                if all(
+                    str(detail["requirements"].get(k)) == v
+                    for k, v in attributes.items()
+                ):
+                    matching.add(base)
+            eligible = matching
+        if len(eligible) > 1:
+            eligible = {b for b in eligible if b.req_level == int(level)}
+        if len(eligible) == 1:
+            self.bases = eligible
 
     def identify_unique(self, title: int, name: str) -> None:
         entries = self.catalog.items.get(name, ())
@@ -769,6 +925,9 @@ class _KoreanItem:
                 self.hold(i, "요구 사항의 형식이 잘못되었거나 중복되었습니다")
                 return
             self.seen.update(("property", label) for label in requirements)
+            self.reported.update(requirements)
+            if _AUGMENTED.search(inline[1]):
+                self.adjusted_requirements = True
             self.lines[i] = _line(self.raw[i], _requires_text(requirements.items()))
             return
         if text in _FLAGS or text in _FLAGS.values():
@@ -782,35 +941,25 @@ class _KoreanItem:
             self.section = "invalid"
             self.hold(i, "고급 복사 표식을 확인할 수 없습니다")
             return
-        if ":" in text:
-            key, _, value = text.partition(":")
-            fields = _REQUIREMENTS if self.section == "requirements" else _PROPERTIES
+        key, colon, raw_value = text.partition(":")
+        fields = (
+            _REQUIREMENTS if self.section == "requirements" else self.catalog.properties
+        )
+        if colon and (key in fields or key in fields.values()):
             label = fields.get(key, key)
-            requirement = (
-                self.section == "requirements" and label in _REQUIREMENTS.values()
-            )
-            value = (
-                value.strip()
-                .replace("(증가)", "(augmented)")
-                .replace("(강화됨)", "(augmented)")
-            )
-            if requirement:
-                value = _UNMET.sub("", value)
-            if label == "Sockets":
-                valid = re.fullmatch(r"[RGBWAS](?:[- ][RGBWAS])*", value)
-            elif label == "Item Level" or label in _REQUIREMENTS.values():
-                valid = re.fullmatch("[0-9]+", value)
-            elif label in fields.values():
-                valid = re.fullmatch(
-                    rf"\+?{_NUM}%?(?:[-~, ]+{_NUM})*(?: \(augmented\))?", value
-                )
-                value = value.replace("~", "-")
-            else:
-                return
-            if valid and ("property", label) not in self.seen:
+            raw_value = raw_value.strip()
+            if self.section == "requirements":
+                if _AUGMENTED.search(raw_value):
+                    self.adjusted_requirements = True
+                raw_value = _REQ_MARKERS.sub("", raw_value)
+            value = _property_value(label, raw_value)
+            if value is not None and ("property", label) not in self.seen:
                 self.seen.add(("property", label))
-                if requirement:
+                if self.section == "requirements":
                     self.requirements[i] = (label, value)
+                    self.reported[label] = value
+                elif label == "Sockets" and re.fullmatch(r"S(?:[- ]S)*", value):
+                    self.socket_count = value.count("S")
                 self.lines[i] = _line(self.raw[i], label + ": " + value)
             else:
                 self.hold(i, "속성이나 홈의 형식이 잘못되었거나 중복되었습니다")
@@ -818,14 +967,21 @@ class _KoreanItem:
         if self.section in ("requirements", "invalid"):
             return
         self.pending_header = None
+        self.parse_effect(i, text)
+
+    def parse_effect(self, i: int, text: str) -> None:
         mark = ""
         if text.endswith(")"):
             effect, _, suffix = text.rpartition("(")
             mark = self.catalog.marks.get(suffix[:-1], "")
             if mark:
                 text = effect.rstrip()
-        if not self.trade and "rune" in (mark, self.section):
-            self.hold(i, "룬과 홈 효과의 중복 여부를 확인할 수 없습니다")
+        if (
+            not self.trade
+            and "rune" in (mark, self.section)
+            and (self.catalog.game != "poe2" or not self.socket_count)
+        ):
+            self.hold(i, "룬 효과를 적용할 홈을 확인할 수 없습니다")
             return
         if (
             (
@@ -845,6 +1001,24 @@ class _KoreanItem:
         options = self.catalog.stats(
             text, english=self.trade and not _HANGUL.search(text)
         )
+        if not options and text in self.catalog.base_skills:
+            options = {
+                c
+                for c in self.catalog.base_skills[text]
+                if any(_signature(c.en) in b.implicits for b in self.variants)
+            }
+        if (
+            scope == "explicit"
+            and not self.section
+            and self.catalog.game == "poe2"
+            and any(
+                c.en.startswith("Grants Skill: ")
+                and any(_signature(c.en) in b.implicits for b in self.variants)
+                for c in options
+            )
+        ):
+            # The client omits the implicit marker on base-granted skills.
+            scope = "implicit"
         implicit = scope == "implicit"
         if implicit and self.bases:
             matching = {
@@ -865,6 +1039,10 @@ class _KoreanItem:
                 for c in options
                 if any(_signature(c.en) in a.stats for a in self.affixes)
             }
+        elif scope == "rune" and len(options) > 1:
+            known = {c for c in options if _signature(c.en) in self.catalog.rune_stats}
+            if len(known) == 1:
+                options = known
         elif (
             len(options) > 1
             and self.kind
@@ -896,14 +1074,22 @@ class _KoreanItem:
                 ambiguous=bool(options),
             )
             return
-        stat = next(iter(options))
+        self.record_effect(i, next(iter(options)), scope, mark)
+
+    def record_effect(self, i: int, stat: _Stat, scope: str, mark: str) -> None:
+        if stat.en.startswith("Bonded: ") and scope != "rune":
+            self.hold(i, "결속 효과의 룬 표식을 확인할 수 없습니다")
+            return
+        if "level requirement" in stat.en.casefold():
+            self.adjusted_requirements = True
+        rolled = re.sub(rf"(?<=\d){_RANGE}", "", stat.en)
         if self.trade:
             # Keep literal numbers (e.g. "per 10 Strength") in the source
             # template. Only the clipboard's advanced roll ranges are removed.
             self.trade_lines.append(
                 {
                     "original": self.raw[i],
-                    "english": re.sub(rf"(?<=\d){_RANGE}", "", stat.en),
+                    "english": rolled,
                     "templateEn": stat.template or stat.en,
                     "scope": scope,
                     "statId": stat.stat_id,
@@ -911,7 +1097,7 @@ class _KoreanItem:
             )
         else:
             effect_key = (
-                "implicit" if implicit else "explicit",
+                scope if scope in ("implicit", "rune", "enchant") else "explicit",
                 stat.stat_id or _signature(stat.en),
             )
             if effect_key in self.seen:
@@ -920,7 +1106,11 @@ class _KoreanItem:
                 )
                 return
             self.seen.add(effect_key)
-        normalized = stat.en + (f" ({mark})" if mark else "")
+            if scope == "rune":
+                self.rune_lines[i] = rolled
+        # PoB reconstructs socketed augments from their *current* values.
+        value = rolled if scope == "rune" else stat.en
+        normalized = value + (f" ({mark})" if mark else "")
         self.lines[i] = _line(self.raw[i], normalized, stat_id=stat.stat_id)
 
     def advanced(self, i: int, match: re.Match[str]) -> None:
@@ -952,8 +1142,8 @@ class _KoreanItem:
                 self.hold(i, "게임 또는 접사에 맞지 않는 속성 표식입니다")
                 return
             heading = self.affix_mark.capitalize() + " " + heading
-        if self.section == "rune" and not self.trade:
-            self.hold(i, "룬과 홈 효과의 중복 여부를 확인할 수 없습니다")
+        if self.section == "rune" and not self.trade and self.catalog.game != "poe2":
+            self.hold(i, "이 게임의 룬 효과는 지원하지 않습니다")
             return
         if name:
             labels = (
@@ -990,6 +1180,21 @@ class _KoreanItem:
         if tier:
             heading += f" (Tier: {tier})"
         self.lines[i] = _line(self.raw[i], "{ " + heading + " }")
+
+
+def verify_clipboard_runes(expected: Sequence[str], item: dict[str, Any]) -> None:
+    """PoB can rebuild just part of a copied rune group without reporting it."""
+    if not expected:
+        return
+    copied = Counter(expected)
+    rebuilt = Counter(item.get("runeModifiers", ()))
+    # A recovered rune may add Bonded display lines omitted by the clipboard.
+    if (
+        not any(r and r != "None" for r in item.get("runes", ()))
+        or copied - rebuilt
+        or any(not line.startswith("Bonded: ") for line in rebuilt - copied)
+    ):
+        raise WebInputError("복사한 룬 효과가 PoB에서 복원한 효과와 일치하지 않습니다")
 
 
 class ItemClipboardNormalizer:

@@ -28,6 +28,35 @@ _KOREAN_RING = (
     "아이템 레벨: 83\n--------\n화염 저항 +25% (implicit)\n--------\n"
     "생명력 최대치 +37\n냉기 저항 +23%"
 )
+_KOREAN_RUNE_BOOTS = """아이템 종류: 장화
+아이템 희귀도: 희귀
+죽음의 매듭
+철제 각반
+--------
+홈: S
+--------
+아이템 레벨: 83
+--------
+화염 저항 +14% (룬)
+--------
+화염 저항 +23%"""
+_KOREAN_QUARTERSTAFF = """아이템 종류: 육척봉
+아이템 희귀도: 희귀
+고통 주문
+우아한 육척봉
+--------
+퀄리티: +20% (augmented)
+물리 피해: 204-350 (augmented)
+화염 피해: 59-97 (fire)
+치명타 명중 확률: 12.00%
+초당 공격 횟수: 1.35
+홈: S S
+--------
+요구 사항: 레벨 58, 192 (augmented) 민첩, 77 (augmented) 지능
+--------
+아이템 레벨: 62
+--------
+연계를 총 10 소모한 후 순풍 1 획득 (implicit)"""
 _ADVANCED_IRON_RING = """아이템 종류: 반지
 아이템 희귀도: 희귀
 룬 문자 손아귀
@@ -267,6 +296,110 @@ def test_both_routes_normalize_korean_and_reject_unresolved_stats(
             assert error["details"]["normalization"]["unresolvedLines"] == [
                 "미확인 효과 99%"
             ]
+
+
+@_REQUIRES_POE2
+@pytest.mark.skipif(
+    not DbStore().has_game("poe2"), reason="requires the published PoE2 DB bundle"
+)
+def test_korean_runes_match_comparisons_and_survive_equip(tmp_path: Path) -> None:
+    app = create_app(session_store_dir=tmp_path, item_assets=_artwork(tmp_path))
+    with TestClient(app) as client:
+        session = client.post("/api/sessions/new", json={"game": "poe2"}).json()
+        route = f"/api/sessions/{session['sessionId']}"
+        items = route + "/items/"
+        rune = "화염 저항 +14% (룬)"
+        bonded = _KOREAN_RUNE_BOOTS.replace(
+            rune,
+            rune + "\n결속됨: 생명력 최대치 +20 (룬)\n결속됨: 마나 최대치 +20 (룬)",
+        )
+        advanced = _KOREAN_RUNE_BOOTS.replace(rune, "{ 룬 속성 부여 }\n화염 저항 +14%")
+        for raw in (_KOREAN_RUNE_BOOTS, advanced, bonded):
+            single = client.post(items + "compare", json={"itemText": raw})
+            assert single.status_code == 200, single.text
+            item = single.json()["item"]
+            assert item["runes"] == ["Desert Rune"]
+            assert item["explicits"] == ["+23% to Fire Resistance"]
+            assert not item["unsupportedLines"]
+            multi = client.post(items + "compare-slots", json={"raw": raw})
+            assert multi.status_code == 200, multi.text
+            report = multi.json()
+            assert report["normalization"]["status"] == "ok"
+            assert "runeLines" not in report["normalization"]
+            (row,) = report["results"]
+            assert row["ok"] and row["slot"] == "Boots"
+            assert row["delta"] == single.json()["delta"]
+            assert row["delta"]["fireRes"] == 37
+            assert row["delta"]["life"] == 0
+
+        equipped = client.post(items + "equip", json={"slot": "Boots", "raw": bonded})
+        assert equipped.status_code == 200, equipped.text
+        state = equipped.json()
+        boots = next(s["item"] for s in state["slots"] if s["name"] == "Boots")
+        assert boots["runes"] == ["Desert Rune"]
+        assert state["stats"]["FireResist"] - session["stats"]["FireResist"] == 37
+        xml = client.get(route + "/export").json()["xml"]
+        # Native parsing can silently ignore an unmatched or conflicting rune.
+        for invalid in (
+            _KOREAN_RUNE_BOOTS.replace("+14%", "+21%"),
+            bonded.replace("생명력 최대치 +20", "생명력 최대치 +25"),
+            _KOREAN_RUNE_BOOTS.replace("홈: S", "홈: S S").replace(
+                rune, rune + "\n냉기 저항 +23% (룬)"
+            ),
+        ):
+            for endpoint, payload in (
+                ("compare", {"itemText": invalid}),
+                ("compare-slots", {"raw": invalid, "slots": ["Boots"]}),
+                ("equip", {"slot": "Boots", "raw": invalid}),
+            ):
+                rejected = client.post(items + endpoint, json=payload)
+                assert rejected.status_code == 400, rejected.text
+                assert "룬" in rejected.json()["error"]
+        current = client.get(route).json()
+        assert current["history"] == state["history"]
+        assert current["slots"] == state["slots"]
+        assert client.get(route + "/export").json()["xml"] == xml
+
+
+@_REQUIRES_POE2
+@pytest.mark.skipif(
+    not DbStore().has_game("poe2"), reason="requires the published PoE2 DB bundle"
+)
+def test_korean_quarterstaff_on_both_comparison_routes_and_equip(
+    tmp_path: Path,
+) -> None:
+    app = create_app(session_store_dir=tmp_path, item_assets=_artwork(tmp_path))
+    with TestClient(app) as client:
+        session = client.post("/api/sessions/new", json={"game": "poe2"}).json()
+        items = f"/api/sessions/{session['sessionId']}/items/"
+        single = client.post(items + "compare", json={"itemText": _KOREAN_QUARTERSTAFF})
+        assert single.status_code == 200, single.text
+        item = single.json()["item"]
+        assert item["base"] == "Graceful Quarterstaff"
+        assert item["runeSockets"] == 2 and item["itemLevel"] == 62
+        tailwind = "Gain 1 Tailwind after expending a total of 10 Combo"
+        assert item["implicits"] == [tailwind]
+        assert tailwind in item["unsupportedLines"]
+        multi = client.post(items + "compare-slots", json={"raw": _KOREAN_QUARTERSTAFF})
+        assert multi.status_code == 200, multi.text
+        report = multi.json()
+        assert report["normalization"] == single.json()["normalization"]
+        assert report["normalization"]["status"] == "partial"
+        assert (
+            _KOREAN_QUARTERSTAFF.splitlines()[-1]
+            in report["normalization"]["unresolvedLines"]
+        )
+        assert report["normalization"]["normalizedRaw"] == item["rawText"]
+        (row,) = report["results"]
+        assert row["ok"] and row["delta"] == single.json()["delta"]
+        equipped = client.post(
+            items + "equip", json={"slot": row["slot"], "raw": _KOREAN_QUARTERSTAFF}
+        )
+        assert equipped.status_code == 200, equipped.text
+        staff = next(
+            s["item"] for s in equipped.json()["slots"] if s["name"] == row["slot"]
+        )
+        assert staff["baseName"] == item["base"] and staff["runeSockets"] == 2
 
 
 @_REQUIRES_POE2

@@ -23,6 +23,7 @@ from pob_ai.web.db_store import (
     DbUnavailableError,
     InvalidDbIdError,
 )
+from pob_ai.web.item_clipboard_normalizer import ItemClipboardNormalizer
 from pob_ai.web.server import create_app
 from pob_ai.web.sessions import has_poe2_checkout
 
@@ -175,6 +176,7 @@ def test_db_disambiguation_flavour_and_rune_normalization(db_bundle_dir: Path) -
     store = DbStore(db_bundle_dir)
 
     poe1_idx = json.loads(store.get_index_blob("poe1").raw)
+    assert "hiddenBases" not in poe1_idx
     gs_ids = [
         r["id"]
         for r in poe1_idx["items"]
@@ -226,6 +228,47 @@ def test_db_disambiguation_flavour_and_rune_normalization(db_bundle_dir: Path) -
             line.startswith("Bonded: ")
             for line in adept["runeBySlot"]["wand"]["lines"]
         )
+
+
+@pytest.mark.skipif(not has_poe2_checkout(), reason="PoB2 checkout required")
+def test_poe2_hidden_bases_survive_bundle_rebuild_outside_items(tmp_path: Path) -> None:
+    """숨김 베이스의 동명 변형을 보존하고 공개 목록과 상세에서는 제외한다."""
+    build_bundles(tmp_path, games=["poe2"], include_icons=False, history_dir=None)
+    build_bundles(tmp_path, games=["poe2"], from_bundle=tmp_path, history_dir=None)
+    store = DbStore(tmp_path)
+    index = json.loads(store.get_index_blob("poe2").raw)
+    hidden = index["hiddenBases"]
+    assert {
+        "baseName": "Veridical Chain",
+        "itemType": "Amulet",
+        "reqLevel": 18,
+        "summaryLines": ["+(30-40) to maximum Runic Ward"],
+    } in hidden
+    # The first two lines are identical for every variant of this belt.
+    belts = [r for r in hidden if r["baseName"] == "Runemastered Heavy Belt"]
+    assert len({r["summaryLines"][2] for r in belts}) == 4
+    gloves = next(r for r in hidden if r["baseName"] == "Runeforged Fists of Stone")
+    assert "Has +1 to maximum Runic Ward per 2 player levels" in gloves["summaryLines"]
+    assert not any(
+        r["kind"] == "base" and r["baseName"] == "Veridical Chain"
+        for r in index["items"]
+    )
+    assert store.get_detail_blob("poe2", "items", "base--veridical-chain") is None
+
+    normalizer = ItemClipboardNormalizer(db_store=store)
+    staff = normalizer.normalize_trade(
+        "poe2", "아이템 종류: 육척봉\n희귀도: 일반\n수호하는 육척봉"
+    )
+    assert staff is not None
+    assert staff["baseTypeEn"] == "Warding Quarterstaff"
+    assert staff["itemClassEn"] == "Quarterstaves"
+    sceptre = normalizer.normalize_trade(
+        "poe2",
+        "아이템 종류: 셉터\n희귀도: 일반\n성소 셉터\n--------\n스킬 부여: 10레벨 부정함",
+    )
+    assert sceptre is not None
+    assert sceptre["baseTypeEn"] == "Shrine Sceptre"
+    assert sceptre["itemClassEn"] == "Sceptres"
 
 
 def test_db_error_responses_and_missing_bundle(

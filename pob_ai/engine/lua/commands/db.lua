@@ -138,6 +138,34 @@ local function buildNormalBaseItem(listedName, base)
 	return info
 end
 
+-- PoB2의 itemBaseLists에는 고유 전용 베이스가 빠진다. 클립보드 식별용으로만
+-- 원본 ID 순서로 수집하며, 동명 변형을 구분하는 마지막 고정 속성까지 보존한다.
+local function hiddenBaseIndex()
+	local ids = { }
+	for id, base in pairs(data.itemBases) do
+		if base.hidden then
+			ids[#ids + 1] = id
+		end
+	end
+	table.sort(ids)
+	local rows = support.array()
+	for _, id in ipairs(ids) do
+		local base = data.itemBases[id]
+		local lines = support.array()
+		for line in (base.implicit or ""):gmatch("[^\n]+") do
+			-- Item:ParseRaw와 마찬가지로 {unscalable} 등의 내부 태그는 제외한다.
+			lines[#lines + 1] = line:gsub("%b{}", "")
+		end
+		rows[#rows + 1] = support.object({
+			baseName = crafting.itemBaseName(id, base),
+			itemType = base.type,
+			reqLevel = (base.req and base.req.level) or 0,
+			summaryLines = lines,
+		})
+	end
+	return rows
+end
+
 --- PoB 유니크 및 베이스 장비 전체 스냅샷을 결정적 순서로 추출한다.
 commands["db.export_items"] = function()
 	support.requireBuild()
@@ -216,6 +244,7 @@ commands["db.export_items"] = function()
 	return support.object({
 		uniques = uniques,
 		bases = bases,
+		hiddenBases = isPoE2 and hiddenBaseIndex() or nil,
 		errors = errors,
 	})
 end

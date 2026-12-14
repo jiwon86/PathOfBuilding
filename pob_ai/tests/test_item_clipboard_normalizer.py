@@ -107,6 +107,192 @@ _QUARTERSTAFF = """아이템 종류: 육척봉
 공격 속도 27% 증가"""
 
 
+def test_game_specific_clipboard_properties(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = _RARE + ("\n치명타 확률: 7.5% (증가)\n무기 사거리: 1.4미터\n수호: 33")
+    assert normalizer.normalize("poe1", raw)["normalizedRaw"].endswith(
+        "Critical Strike Chance: 7.5% (augmented)\nWeapon Range: 1.4 metres\nWard: 33"
+    )
+    extra = (
+        "\n원소 피해: 24~48 (화염), 15-30 (cold), 2-55 (번개) (증가)"
+        "\n냉기 피해: 5-31 (냉기)\n번개 피해: 1-7 (lightning)"
+        "\n재장전 시간: 0.85초 (강화됨)\n호신부 슬롯: 2\n룬 수호: 51"
+    )
+    assert normalizer.normalize("poe2", raw + extra)["normalizedRaw"].endswith(
+        "Critical Hit Chance: 7.5% (augmented)\nWeapon Range: 1.4 metres\nWard: 33\n"
+        "Elemental Damage: 24-48 (fire), 15-30 (cold), 2-55 (lightning) (augmented)\n"
+        "Cold Damage: 5-31 (cold)\nLightning Damage: 1-7 (lightning)\n"
+        "Reload Time: 0.85s (augmented)\nCharm Slots: 2\nRunic Ward: 51"
+    )
+    assert normalizer.normalize("poe1", _RARE + extra)["status"] == "blocked"
+    for invalid in (
+        "화염 피해: 9-12 (cold)",
+        "냉기 피해: 2-3 (기타)",
+        "재장전 시간: 2ms",
+        "무기 범위: 2 (unmet)",
+        "치명타 명중 확률: 7%\n치명타 확률: 6%",
+        "알 수 없는 속성: 25",
+        "아이템 레벨: 60 (augmented)",
+    ):
+        assert (
+            normalizer.normalize("poe2", _RARE + "\n" + invalid)["status"] == "blocked"
+        )
+
+
+def test_augmented_requirements(normalizer: ItemClipboardNormalizer) -> None:
+    for section in (
+        "요구 사항: 레벨 58, 192 (augmented) (unmet) 민첩, 77 (증가) 지능",
+        "요구 사항:\n레벨: 58\n민첩: 192 (강화됨) (미충족)\n지능: 77 (augmented)",
+    ):
+        item = normalizer.normalize("poe2", _RARE + "\n--------\n" + section)
+        assert item["normalizedRaw"].endswith("Requires: Level 58, 192 Dex, 77 Int")
+
+
+@_NEEDS_INDEX
+def test_granted_skill_disambiguates_only_matching_bases(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    base = "아이템 종류: 셉터\n희귀도: 일반\n성소 셉터\n--------\n아이템 레벨: 60\n--------\n"
+    for skill in (
+        "스킬 부여: 10레벨 얼음의 순수함",
+        "스킬 부여: 레벨 10 얼음의 순수함",
+    ):
+        raw = base + skill + "\n--------\n스킬 부여: 10레벨 화염구\n지능 +30"
+        result = normalizer.normalize("poe2", raw)
+        assert "Shrine Sceptre\n" in result["normalizedRaw"]
+        assert result["normalizedRaw"].endswith(
+            "Grants Skill: Level 10 Purity of Ice\n--------\nGrants Skill: Level 10 Fireball\n+30 to Intelligence"
+        )
+        trade = normalizer.normalize_trade("poe2", raw)
+        assert trade and [line["scope"] for line in trade["lines"]] == [
+            "implicit",
+            "explicit",
+            "explicit",
+        ]
+    for invalid in (
+        "스킬 부여: 10레벨 미등록",
+        "스킬 부여: 10레벨 얼음의 순수함\n스킬 부여: 12레벨 불의 순수함",
+    ):
+        assert normalizer.normalize_trade("poe2", base + invalid) is None
+    trap = normalizer.normalize_trade(
+        "poe2",
+        "아이템 종류: 함정 도구\n희귀도: 일반\n항아리 덫\n--------\n스킬 부여: 파편 덫",
+    )
+    assert trap and trap["itemClassEn"] == "Traps" and not trap["unresolvedLines"]
+    assert trap["lines"][0]["english"] == "Grants Skill: Shrapnel Trap"
+    assert trap["lines"][0]["scope"] == "implicit"
+
+
+@_NEEDS_INDEX
+def test_base_requirements_need_positive_evidence(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = (
+        "아이템 종류: 쇠뇌\n희귀도: 희귀\n희망\n팽팽한 석궁\n--------\n요구 사항: 레벨 "
+    )
+    for requires, expected in [
+        ("5", "Tense Crossbow"),
+        ("20", "Tense Crossbow"),
+        ("45", "Taut Crossbow"),
+        ("60, 45 힘, 45 민첩", "Taut Crossbow"),
+        ("45, 9 힘, 9 민첩", "Tense Crossbow"),
+    ]:
+        result = normalizer.normalize("poe2", raw + requires)
+        assert result["status"] == "ok" and result["lines"][3]["normalized"] == expected
+    for requires in (
+        "3",
+        "60",
+        "5 (augmented)",
+        "45, 45 힘, 9 민첩",
+        "5\n레벨 요구사항 감소 +40",
+        "5\n미지의 효과",
+    ):
+        assert normalizer.normalize_trade("poe2", raw + requires) is None
+    assert (
+        normalizer.normalize_trade(
+            "poe2", raw.replace("요구 사항: 레벨 ", "아이템 레벨: ") + "45"
+        )
+        is None
+    )
+    shield = normalizer.normalize_trade(
+        "poe2",
+        "희귀도: 일반\n방벽 거대 방패\n--------\n요구 사항:\n레벨: 16\n--------\n스킬 부여: 방패 올리기",
+    )
+    assert shield and shield["baseTypeEn"] == "Barricade Tower Shield"
+    assert shield["lines"][0]["english"] == "Grants Skill: Raise Shield"
+
+
+@_NEEDS_INDEX
+def test_augments_require_sockets_and_independent_scopes(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = (
+        _QUARTERSTAFF.split("{", 1)[0]
+        + "홈: S S\n--------\n물리 피해 20% 증가 (룬)\n결속됨: 완전히 파괴된 방어구의 효과 20% 증가 (룬)\n--------\n물리 피해 25% 증가"
+    )
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["runeLines"] == [
+        "20% increased Physical Damage",
+        "Bonded: 20% increased effect of Fully Broken Armour",
+    ]
+    assert (
+        normalizer.normalize("poe2", raw.replace("홈: S S", "홈: R-G"))["status"]
+        == "blocked"
+    )
+    assert (
+        normalizer.normalize("poe2", raw + "\n물리 피해 20% 증가 (룬)")["status"]
+        == "blocked"
+    )
+    assert (
+        normalizer.normalize("poe2", _RARE + "\n홈: S\n화염 저항 +14% (룬)")["status"]
+        == "blocked"
+    )
+    assert (
+        normalizer.normalize("poe1", _RARE + "\n홈: S\n화염 저항 +14% (룬)")["status"]
+        == "blocked"
+    )
+
+
+@_NEEDS_INDEX
+def test_multiple_rune_rolls_and_bonded_stats(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = (
+        "아이템 종류: 활\n희귀도: 희귀\n고통 주문\n전쟁광 활\n--------\n홈: S S S\n"
+        "--------\n아이템 레벨: 81\n--------\n냉기 피해 9~15 추가 (룬)\n"
+        "물리 공격 피해의 5%를 생명력으로 흡수 (룬)\n"
+        "결속됨: 최대 생명력 5% 증가 (룬)\n결속됨: 동결 축적 30% 증가 (룬)"
+    )
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["runeLines"] == [
+        "Adds 9 to 15 Cold Damage",
+        "Leeches 5% of Physical Damage as Life",
+        "Bonded: 5% increased maximum Life",
+        "Bonded: 30% increased Freeze Buildup",
+    ]
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and [s["english"] for s in trade["lines"]] == result["runeLines"]
+
+
+@_NEEDS_INDEX
+def test_rune_rolls_preserve_current_values_for_native_recovery(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = (
+        "아이템 종류: 장화\n희귀도: 희귀\n희망\n철제 각반\n--------\n홈: S\n"
+        "--------\n아이템 레벨: 83\n--------\n{ 룬 속성 부여 }\n"
+        "화염 저항 +14(13-15)%\n결속됨: 생명력 최대치 +20"
+    )
+    normalized = normalizer.normalize("poe2", raw)["normalizedRaw"]
+    trade = normalizer.normalize_trade("poe2", normalized)
+    assert trade and not trade["unresolvedLines"]
+    assert normalized.endswith("+14% to Fire Resistance\nBonded: +20 to maximum Life")
+    assert [s["scope"] for s in trade["lines"]] == ["rune", "rune"]
+
+
 @_NEEDS_INDEX
 def test_qualified_headers_keep_native_affix_and_scope(
     normalizer: ItemClipboardNormalizer,

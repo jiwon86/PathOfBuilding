@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -98,7 +99,7 @@ from .item_assets import (
     ItemAssets,
     ItemAssetUnavailable,
 )
-from .item_clipboard_normalizer import ItemClipboardNormalizer
+from .item_clipboard_normalizer import ItemClipboardNormalizer, verify_clipboard_runes
 from .jobs import (
     DEFAULT_RECOMMEND_MAX_CONCURRENT,
     DEFAULT_RECOMMEND_MAX_QUEUED,
@@ -2428,6 +2429,7 @@ def create_app(
             if grant:
                 overlay.revalidate(grant)
             normalization = clipboard.normalize(session.game, spec.raw)
+            rune_lines = normalization.pop("runeLines", ())
             if blocked := _normalization_error(normalization):
                 return blocked
             normalized = normalization["normalizedRaw"]
@@ -2439,6 +2441,7 @@ def create_app(
                     slots=spec.slots,
                     max_slots=spec.max_slots,
                     no_input_cache=spec.no_input_cache,
+                    rune_lines=rune_lines,
                     revalidate=partial(overlay.revalidate, grant) if grant else None,
                 )
                 if grant:
@@ -2453,6 +2456,7 @@ def create_app(
                     normalized,
                     spec.slots[0] if spec.slots else None,
                     no_input_cache=True,
+                    rune_lines=rune_lines,
                 )
                 _mark_unsupported_lines(
                     normalization, result["item"]["unsupportedLines"]
@@ -2536,17 +2540,22 @@ def create_app(
             ):
                 raise WebInputError("runeSockets는 0 이상의 정수여야 합니다")
             submitted_raw = body.get("raw")
+            rune_lines: Sequence[str] = ()
             if isinstance(submitted_raw, str):
                 _validate_item_text(submitted_raw)
                 normalization = await asyncio.to_thread(
                     clipboard.normalize, session.game, submitted_raw
                 )
+                rune_lines = normalization.pop("runeLines", ())
                 if blocked := _normalization_error(normalization):
                     return blocked
                 submitted_raw = normalization["normalizedRaw"]
 
             def apply(engine: Engine) -> dict[str, Any]:
                 raw = submitted_raw
+                if raw is not None and rune_lines:
+                    preview = engine.preview_item(raw, slot, no_input_cache=True)
+                    verify_clipboard_runes(rune_lines, preview["item"])
                 anoint = body.get("anoint")
                 if anoint is not None and all(
                     body.get(key) is None for key in ("raw", "unique", "craft")
