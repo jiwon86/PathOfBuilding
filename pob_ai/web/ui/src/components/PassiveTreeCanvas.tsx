@@ -17,6 +17,7 @@ import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { isPassiveUnlocked, passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
 import { indexPassiveNodes, matchPassiveNodes } from "./passiveTreeSearch";
+import { resolveTreeAscendancies } from "./passiveTreeAscendancy";
 import { PresetControls } from "./PresetControls";
 import { formatHistoryAction } from "../sessionStorage";
 import poe2MainCircleBonusesUrl from "../assets/sprites/poe2-main-circle-bonuses.webp";
@@ -833,6 +834,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     );
   };
 
+  const activeAsc = useMemo(
+    () => resolveTreeAscendancies(layout, selectedClass, selectedAscendancy, secondaryAscendancy),
+    [layout, selectedClass, selectedAscendancy, secondaryAscendancy],
+  );
+
   // 현재 선택된 주/보조 전직의 포인트 상한(8/8) 초과 여부 계산 (최단 경로 비용 포함)
   const checkAscendancyCap = (
     node: TreeLayoutNode,
@@ -841,13 +847,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       return null;
     }
     if (allocSet.has(node.id) || node.isFreeAllocate) return null;
-    const isSecondary =
-      Boolean(secondaryAscendancy) && node.ascendancy === secondaryAscendancy;
-    const ascBg = layout?.ascendancies?.find((a) => a.name === selectedAscendancy);
-    const isPrimary =
-      node.ascendancy === selectedAscendancy ||
-      (Boolean(ascBg?.replace) && node.ascendancy === ascBg?.replace);
-    if (!isPrimary && !isSecondary) return null;
+    const isSecondary = activeAsc.isSecondary(node.ascendancy);
+    if (!activeAsc.isPrimary(node.ascendancy) && !isSecondary) return null;
 
     const ascUsed = treePoints?.ascendancyUsed ?? 0;
     const ascAvail = treePoints?.ascendancyAvailable ?? 8;
@@ -1162,6 +1163,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       !sessionId ||
       !layout ||
       node.type === "ClassStart" ||
+      node.isAscendancyStart ||
       node.type === "AscendClassStart" ||
       node.type === "OnlyImage" ||
       (node.type === "Mastery" && !allocSet.has(node.id))
@@ -1171,11 +1173,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       return;
     }
     // 비활성 타 전직 노드는 클릭 시 전직 전환이므로 할당 변화량 조회 생략
-    if (
-      node.ascendancy &&
-      node.ascendancy !== selectedAscendancy &&
-      node.ascendancy !== secondaryAscendancy
-    ) {
+    if (activeAsc.isOther(node.ascendancy)) {
       setHoveredDelta(null);
       setDeltaLoading(false);
       return;
@@ -1259,8 +1257,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     layout?.game,
     allocMode,
     allocSet,
-    selectedAscendancy,
-    secondaryAscendancy,
+    activeAsc,
     visible,
     canEdit,
     hoverDeltaEnabled,
@@ -1292,10 +1289,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const ascBg = layout.ascendancies?.find((a) => a.name === selectedAscendancy);
     if (!ascBg) return null;
     // 대체 전직(예: Abyssal Lich -> Lich)은 원본 전직 노드를 공유
-    let srcNodes = layout.nodes.filter((n) => n.ascendancy === selectedAscendancy);
-    if (srcNodes.length === 0 && ascBg.replace) {
-      srcNodes = layout.nodes.filter((n) => n.ascendancy === ascBg.replace);
-    }
+    const srcNodes = layout.nodes.filter((n) => activeAsc.isPrimary(n.ascendancy));
     if (srcNodes.length === 0) return null;
     const dx = cp.x - ascBg.x;
     const dy = cp.y - ascBg.y;
@@ -1307,7 +1301,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const byId = new Map<number, TreeLayoutNode>();
     for (const pn of projectedNodes) byId.set(pn.id, pn);
     return { dx, dy, nodes: projectedNodes, byId };
-  }, [layout, selectedClass, selectedAscendancy]);
+  }, [layout, selectedClass, selectedAscendancy, activeAsc]);
 
   // 현재 할당 모드에서 바로 연결·할당 가능한 인접 미할당 노드 계산 (PoE2 타 무기 세트 경로·전직 포인트 상한 제외)
   const canAllocSet = useMemo(() => {
@@ -1330,7 +1324,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         if (isPoe2Ws && nbNode && isWeaponSetForbidden(nbNode)) continue;
         if (nbNode?.ascendancy && !nbNode.isFreeAllocate) {
           if (ascUsed >= ascAvail) continue;
-          if (secondaryAscendancy && nbNode.ascendancy === secondaryAscendancy && secUsed >= secAvail) {
+          if (activeAsc.isSecondary(nbNode.ascendancy) && secUsed >= secAvail) {
             continue;
           }
         }
@@ -1338,7 +1332,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       }
     }
     return s;
-  }, [layout, allocSet, allocMode, weaponSets, nodeMap, treePoints, secondaryAscendancy, lockedNodeIds]);
+  }, [layout, allocSet, allocMode, weaponSets, nodeMap, treePoints, activeAsc, lockedNodeIds]);
 
   // 사전/직업별 노드 텍스트는 유휴 시 한 번만 만들고 검색어·할당 상태는 색인을 그대로 재사용한다.
   const getSearchIndex = useMemo(() => {
@@ -1857,7 +1851,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         // 다른 직업의 초상화는 사용자가 트리를 탐색해 그 영역을 보거나 전직을 살펴볼 때 불러온다.
         if (layout.game === "poe2" && selectedClass && bg.className !== selectedClass && !classPortraitAssets.has(bg.asset) &&
           !browsingTreeRef.current && hovered?.node.ascendancy !== bg.name &&
-          bg.name !== selectedAscendancy && bg.name !== secondaryAscendancy) continue;
+          activeAsc.isOther(bg.name)) continue;
         const spr = manifest.ascendancies[bg.asset];
         if (!spr || spr.w <= 0 || spr.h <= 0) continue;
         const img = sheetImage(spr.sheet);
@@ -1865,8 +1859,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
         const isSelected =
           bg.kind === "classCenter" ||
-          (Boolean(selectedAscendancy) && bg.name === selectedAscendancy) ||
-          (Boolean(secondaryAscendancy) && bg.name === secondaryAscendancy);
+          activeAsc.isPrimary(bg.name) ||
+          activeAsc.isSecondary(bg.name);
 
         ctx.globalAlpha = isSelected ? 1 : dimAlpha;
         ctx.drawImage(img, spr.x, spr.y, spr.w, spr.h, sx - dw / 2, sy - dh / 2, dw, dh);
@@ -2099,11 +2093,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           continue;
         }
 
-        if (
-          e.ascendancy &&
-          e.ascendancy !== selectedAscendancy &&
-          e.ascendancy !== secondaryAscendancy
-        ) {
+        if (activeAsc.isOther(e.ascendancy)) {
           bucketInactiveAsc.push(e);
         } else if (e.ascendancy) {
           bucketAsc.push(e);
@@ -2940,7 +2930,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     atlas,
     selectedClass,
     selectedAscendancy,
-    secondaryAscendancy,
+    activeAsc,
     isKo,
     questPlacements,
     effectiveConfigValues,
@@ -3165,27 +3155,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const currentClassObj = classList.find((c) => c.name === selectedClass) ?? classList[0];
   const currentAscOptions = currentClassObj?.ascendancies ?? [];
 
-  // 노드 어센던시 이름으로부터 소속 직업 또는 블러드라인을 역조회 (트리 직접 클릭 전환용)
-  const resolveAscendancyPatch = (
-    ascName: string,
-  ): { className?: string; ascendancy?: string; bloodline?: string } | null => {
-    const sec = secondaryAscList.find(
-      (s) => s.name === ascName || s.internalName === ascName,
-    );
-    if (sec) {
-      return { bloodline: sec.name };
-    }
-    for (const cls of classList) {
-      const match = cls.ascendancies.find(
-        (a) => a.name === ascName || a.internalName === ascName,
-      );
-      if (match) {
-        return { className: cls.name, ascendancy: match.name };
-      }
-    }
-    return null;
-  };
-
   // 데스크톱 클릭 및 모바일 노드 인스펙트 카드의 [할당/해제] 공통 실행기
   const executeNodeAction = (node: TreeLayoutNode, fromTouchSheet = false) => {
     if (!canEdit || busy || lockedNodeIds.has(node.id)) return;
@@ -3193,27 +3162,17 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       setAttrPicker(null);
       return;
     }
-    const nodeAsc = node.ascendancy;
-    const isOtherAscendancy =
-      Boolean(nodeAsc) &&
-      nodeAsc !== selectedAscendancy &&
-      nodeAsc !== secondaryAscendancy;
-    if (isOtherAscendancy && nodeAsc && onChangeCharacter) {
-      const patch = resolveAscendancyPatch(nodeAsc);
-      if (patch) {
-        setAttrPicker(null);
-        if (fromTouchSheet) {
-          setMobilePinned(false);
-          setHovered(null);
-        }
-        onChangeCharacter(
-          patch,
-          node.type !== "AscendClassStart" ? node.id : undefined,
-        );
-        return;
+    const change = activeAsc.changeFor(node);
+    if (change && onChangeCharacter) {
+      setAttrPicker(null);
+      if (fromTouchSheet) {
+        setMobilePinned(false);
+        setHovered(null);
       }
+      onChangeCharacter(change.patch, change.allocate);
+      return;
     }
-    if (node.type === "AscendClassStart") return;
+    if (node.isAscendancyStart || node.type === "AscendClassStart") return;
 
     // 데스크톱에서 PoE2 스탯 선택 노드 클릭 시 인라인 3택 팝오버 표시 (모바일 시트는 하단 버튼에서 직접 선택)
     if (!fromTouchSheet && layout?.game === "poe2" && node.isAttribute) {
@@ -3654,16 +3613,19 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       )
     : null;
   const hoverNodeForHint = hovered?.node;
+  const switchPatch = hoverNodeForHint &&
+    activeAsc.changeFor(nodeMap.get(hoverNodeForHint.id) ?? hoverNodeForHint)?.patch;
+  const switchName = switchPatch?.bloodline ?? switchPatch?.ascendancy;
+  const switchLabel = switchPatch?.bloodline
+    ? t("혈통 변경", "Switch Bloodline")
+    : t("전직 변경", "Switch Ascendancy");
   const canPreviewHoveredNode = Boolean(
     hoverNodeForHint &&
       hoverNodeForHint.type !== "ClassStart" &&
+      !hoverNodeForHint.isAscendancyStart &&
       hoverNodeForHint.type !== "AscendClassStart" &&
       hoverNodeForHint.type !== "OnlyImage" &&
-      !(
-        hoverNodeForHint.ascendancy &&
-        hoverNodeForHint.ascendancy !== selectedAscendancy &&
-        hoverNodeForHint.ascendancy !== secondaryAscendancy
-      ),
+      !activeAsc.isOther(hoverNodeForHint.ascendancy),
   );
   const deltaHint = !canEdit || !canPreviewHoveredNode
     ? null
@@ -3735,8 +3697,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     allocSet,
     addedSet,
     refundedSet,
-    selectedAscendancy,
-    secondaryAscendancy,
+    activeAsc,
   ]);
 
   return (
@@ -4049,7 +4010,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                     fitNodes(centerAscProjection.nodes);
                     return;
                   }
-                  const ascNodes = layout.nodes.filter((n) => n.ascendancy === selectedAscendancy);
+                  const ascNodes = layout.nodes.filter((n) => activeAsc.isPrimary(n.ascendancy));
                   if (ascNodes.length > 0) {
                     fitNodes(ascNodes);
                     return;
@@ -4349,12 +4310,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         "현재 할당 유지 중 · 회수 제안 노드",
                         "Currently allocated · suggested refund",
                       )
-                    : hovered.node.ascendancy &&
-                        hovered.node.ascendancy !== selectedAscendancy &&
-                        hovered.node.ascendancy !== secondaryAscendancy
+                    : switchName
                       ? t(
-                          `클릭하여 ${translateClass(layout.game, hovered.node.ascendancy).text} 전직으로 변경`,
-                          `Click to switch ascendancy to ${hovered.node.ascendancy}`,
+                          `클릭하여 ${switchLabel} · ${translateClass(layout.game, switchName).text}`,
+                          `Click to switch to ${switchName}`,
                         )
                       : layout.game === "poe2" && hovered.node.isAttribute
                         ? allocSet.has(hovered.node.id)
@@ -4783,11 +4742,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             .filter((req): req is TreeLayoutNode => Boolean(req))
             .map((req) => ({ node: req, allocated: allocSet.has(req.id) }));
           const pinUnlocks = unlockDependentsByReq.get(pinNode.id);
-          const nodeAsc = pinNode.ascendancy;
-          const isOtherAsc =
-            Boolean(nodeAsc) &&
-            nodeAsc !== selectedAscendancy &&
-            nodeAsc !== secondaryAscendancy;
           const ascCap = canEdit && !isAlloc ? checkAscendancyCap(pinNode) : null;
           const isAttrNode = layout.game === "poe2" && Boolean(pinNode.isAttribute);
           const attrOpts = pinNode.attributeOptions ?? [
@@ -4805,13 +4759,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             ? t("노드 해제하기", "Refund Node")
             : t("노드 할당하기", "Allocate Node");
           let primaryBtnTone: "gold" | "danger" = isAlloc ? "danger" : "gold";
-          let primaryDisabled = busy || pinNode.type === "AscendClassStart";
+          let primaryDisabled = busy || !!pinNode.isAscendancyStart || pinNode.type === "AscendClassStart";
 
-          if (isOtherAsc && nodeAsc) {
-            primaryBtnLabel = t(
-              `전직 변경: ${translateClass(layout.game, nodeAsc).text}`,
-              `Switch Ascendancy: ${nodeAsc}`,
-            );
+          if (switchName) {
+            primaryBtnLabel = `${switchLabel}: ${isKo ? translateClass(layout.game, switchName).text : switchName}`;
             primaryBtnTone = "gold";
             primaryDisabled = busy || !onChangeCharacter;
           } else if (ascCap?.exceeded) {

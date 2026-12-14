@@ -12,6 +12,7 @@ from hashlib import sha256
 from html import escape
 import json
 import logging
+import mimetypes
 import os
 from pathlib import Path
 import re
@@ -27,7 +28,7 @@ from typing import (
     TypeVar,
     overload,
 )
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 from starlette.applications import Starlette
@@ -124,6 +125,7 @@ from .pobbin import (
     WebInputError,
     WebInputTooLarge,
     decode_pob_input,
+    external_build_provider,
     fetch_pobbin_code,
     is_poe2_build_planner_json,
     parse_poe2_build_planner_json,
@@ -151,6 +153,8 @@ from .tree_delta import node_delta
 
 DEFAULT_UI_DIST = Path(__file__).resolve().parent / "ui" / "dist"
 _LOG = logging.getLogger(__name__)
+# 최소 리눅스 컨테이너에 /etc/mime.types가 없어도 .webp 정적 에셋이 올바른 Content-Type으로 서빙되도록 등록한다.
+mimetypes.add_type("image/webp", ".webp")
 _MAX_TRANSLATION_BODY_BYTES = 24 * 1024
 _MAX_ADVISOR_BODY_BYTES = 16 * 1024
 _MAX_COMPARE_BODY_BYTES = 64 * 1024
@@ -444,6 +448,23 @@ def _normalization_error(normalization: dict[str, Any]) -> JSONResponse | None:
         status_code=400,
         headers={"Cache-Control": "no-store"},
     )
+
+
+def _normalization_log_detail(
+    normalization: dict[str, Any], *, slot: str | None = None
+) -> dict[str, Any]:
+    # 헤더가 빠지면 미해석 줄에 클립보드 전체와 Unique ID까지 포함될 수 있다.
+    # 줄별 원문은 요청자에게만 반환하고, 오버레이는 슬롯도 기록하지 않는다.
+    detail = {
+        "detectedLang": normalization["detectedLang"],
+        "status": normalization["status"],
+        "unresolvedCount": len(normalization["unresolvedLines"]),
+    }
+    if reason := normalization.get("reasonCode"):
+        detail["reasonCode"] = reason
+    if slot:
+        detail["slot"] = slot
+    return detail
 
 
 def _mark_unsupported_lines(
@@ -1599,7 +1620,7 @@ def create_app(
                 url = body.get("url")
 
             if url and not raw_text:
-                source_provider = urlsplit(url.strip()).hostname
+                source_provider = external_build_provider(url)
                 raw_text = await fetch_pobbin_code(url)
             if not raw_text:
                 raise WebInputError(
@@ -1697,7 +1718,7 @@ def create_app(
                 category="client_error",
                 level="warn",
                 code="user_build_limit_reached",
-                message=str(exc),
+                message="사용자 빌드 저장 한도에 도달했습니다",
                 feature="import",
                 detail={"sourceProvider": source_provider} if source_provider else None,
             )
@@ -1708,7 +1729,7 @@ def create_app(
                 category="client_error",
                 level="warn",
                 code="import_too_large",
-                message=str(exc),
+                message="가져오기 용량 한도를 초과했습니다",
                 feature="import",
                 detail={"sourceProvider": source_provider} if source_provider else None,
             )
@@ -1719,20 +1740,25 @@ def create_app(
                 category="client_error",
                 level="warn",
                 code="multipart_invalid",
-                message=exc.message,
+                message="가져오기 파일 요청 형식이 올바르지 않습니다",
                 feature="import",
             )
             return _error_response(exc.message, 400)
         except (WebInputError, EngineError, KeyError, ValueError) as exc:
-            is_busy = _is_worker_capacity_error(exc)
+            category, code, message = _classify_safe_exception(exc)
+            # 기존 가져오기 오류 집계 키는 유지하되, 예외 원문은 응답에만 사용한다.
+            if category != "capacity_busy":
+                code = (
+                    exc.code
+                    if isinstance(exc, EngineCommandError)
+                    else type(exc).__name__
+                )
             _set_error_log(
                 request,
-                category="capacity_busy" if is_busy else "client_error",
+                category=category,
                 level="warn",
-                code="server_busy"
-                if is_busy
-                else (exc.code if isinstance(exc, EngineCommandError) else type(exc).__name__),
-                message=str(exc),
+                code=code,
+                message=message,
                 feature="import",
                 detail={"sourceProvider": source_provider} if source_provider else None,
             )
@@ -2768,24 +2794,6 @@ def create_app(
             normalization = clipboard.normalize(session.game, spec.raw)
             rune_lines = normalization.pop("runeLines", ())
             if blocked := _normalization_error(normalization):
-                if grant:
-                    # 위임 오버레이 비저장 계약: 클립보드 원문 줄·슬롯·세션 ID를 영구 로그에 남기지 않는다.
-                    norm_detail: dict[str, Any] = {
-                        "detectedLang": normalization.get("detectedLang"),
-                        "status": normalization.get("status"),
-                        "unresolvedCount": len(
-                            normalization.get("unresolvedLines") or []
-                        ),
-                    }
-                else:
-                    norm_detail = {
-                        "detectedLang": normalization.get("detectedLang"),
-                        "status": normalization.get("status"),
-                        "unresolvedLines": (
-                            normalization.get("unresolvedLines") or []
-                        )[:8],
-                        "slot": spec.slots[0] if spec.slots else None,
-                    }
                 _set_error_log(
                     request,
                     category="item_error",
@@ -2797,7 +2805,10 @@ def create_app(
                     if grant
                     else ("item_compare_slots" if multiple else "item_compare"),
                     session_id=None if grant else sid,
-                    detail=norm_detail,
+                    detail=_normalization_log_detail(
+                        normalization,
+                        slot=spec.slots[0] if not grant and spec.slots else None,
+                    ),
                 )
                 return blocked
             request.state.usage_event = (
@@ -3004,14 +3015,7 @@ def create_app(
                         game=session.game,
                         feature="item_equip",
                         session_id=session.session_id,
-                        detail={
-                            "detectedLang": normalization.get("detectedLang"),
-                            "status": normalization.get("status"),
-                            "unresolvedLines": (
-                                normalization.get("unresolvedLines") or []
-                            )[:8],
-                            "slot": slot,
-                        },
+                        detail=_normalization_log_detail(normalization, slot=slot),
                     )
                     return blocked
                 submitted_raw = normalization["normalizedRaw"]

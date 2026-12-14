@@ -95,6 +95,23 @@ export function isServerBusyError(err: unknown): err is ApiError {
 }
 
 // 429(요청 과다·대기열 만석) / 503(동시 접속자 포화) / 502·504 지연 등을 사용자 친화적으로 안내
+export function formatItemNormalizationReason(
+  reasonCode: unknown,
+  isKo: boolean,
+): string | null {
+  if (reasonCode === "partial_item_copy") {
+    return isKo
+      ? "아이템 정보 일부만 복사된 것 같습니다. 게임에서 아이템에 마우스를 올리고 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요."
+      : "Only part of the item tooltip appears to have been copied. Hover over the item in game and press Ctrl+C or Ctrl+Alt+C to copy the full item.";
+  }
+  if (reasonCode === "single_mod_line") {
+    return isKo
+      ? "옵션 한 줄만으로는 장착할 수 없습니다. 게임에서 Ctrl+C 또는 Ctrl+Alt+C로 아이템 전체를 복사해 붙여넣어 주세요."
+      : "A single modifier line cannot be equipped. Copy the full item in game with Ctrl+C or Ctrl+Alt+C.";
+  }
+  return null;
+}
+
 export function formatApiError(err: unknown, isKo: boolean): string {
   if (err instanceof ApiError) {
     const waitSec =
@@ -170,7 +187,11 @@ export function formatApiError(err: unknown, isKo: boolean): string {
         : "You have reached your account build storage limit. Please delete an unused build and try again.";
     }
     if (err.code === "item_normalization_blocked") {
-      const norm = err.details?.normalization as { unresolvedLines?: unknown } | undefined;
+      const norm = err.details?.normalization as
+        | { unresolvedLines?: unknown; reasonCode?: unknown }
+        | undefined;
+      const reasonGuidance = formatItemNormalizationReason(norm?.reasonCode, isKo);
+      if (reasonGuidance) return reasonGuidance;
       const unresolved = Array.isArray(norm?.unresolvedLines)
         ? norm.unresolvedLines.filter((v): v is string => typeof v === "string").slice(0, 3)
         : [];

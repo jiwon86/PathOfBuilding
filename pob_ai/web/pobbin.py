@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 import zlib
 
 import httpx
@@ -15,6 +15,20 @@ from pob_ai.games import GameId, GameSelection
 
 # SSRF 방지를 위해 공개 PoB 공유 사이트의 표준 엔드포인트만 허용한다.
 _ALLOWED_POBBIN_HOSTS = frozenset({"pobb.in", "www.pobb.in"})
+_EXTERNAL_BUILD_HOSTS = frozenset(
+    {
+        "pobb.in",
+        "maxroll.gg",
+        "mobalytics.gg",
+        "poe.ninja",
+        "poe2.ninja",
+        "pob.codes",
+        "poe2db.tw",
+        "poedb.tw",
+        "pastebin.com",
+        "rentry.co",
+    }
+)
 _ALLOWED_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 _POBBIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _PASTEBIN_ID_RE = re.compile(r"^[A-Za-z0-9]{4,32}$")
@@ -57,27 +71,43 @@ def parse_pobbin_id(url: str) -> str:
     return build_id
 
 
-def resolve_external_build_url(url: str) -> tuple[str, str]:
-    """허용된 외부 PoB 공유 URL을 검증하고 (제공자, raw 다운로드 URL)을 반환한다."""
+def _external_build_address(url: str) -> tuple[str, str]:
     cleaned = url.strip()
     if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
         raise WebInputError("외부 빌드 URL 형식이 올바르지 않습니다")
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise WebInputError("외부 빌드 URL 형식이 올바르지 않습니다") from exc
     if parsed.scheme not in ("http", "https"):
         raise WebInputError("외부 빌드 URL은 http 또는 https 형식이어야 합니다")
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or parsed.port is not None
-    ):
+    if "@" in parsed.netloc or ":" in parsed.netloc:
         raise WebInputError("포트나 인증 정보가 포함된 URL은 허용되지 않습니다")
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host not in _EXTERNAL_BUILD_HOSTS:
+        raise WebInputError(
+            "지원하는 외부 URL은 pobb.in, maxroll.gg(/poe2/pob, /poe/pob), poe.ninja, pob.codes, poe2db.tw, poedb.tw, pastebin.com, rentry.co 입니다."
+        )
+    return host, parsed.path
 
-    host = (parsed.hostname or "").lower()
-    segments = [seg for seg in parsed.path.split("/") if seg]
+
+def external_build_provider(url: str) -> str | None:
+    """잘못된 공유 경로도 입력 주소 대신 허용된 제공자 이름만 기록한다."""
+    try:
+        host, _ = _external_build_address(url)
+    except WebInputError:
+        return None
+    return "poe.ninja" if host == "poe2.ninja" else host
+
+
+def resolve_external_build_url(url: str) -> tuple[str, str]:
+    """허용된 외부 PoB 공유 URL을 검증하고 (제공자, raw 다운로드 URL)을 반환한다."""
+    host, path = _external_build_address(url)
+    segments = [seg for seg in path.split("/") if seg]
     if any(seg in (".", "..") or "\\" in seg or "\x00" in seg for seg in segments):
         raise WebInputError("유효하지 않은 URL 경로입니다")
 
-    if host in _ALLOWED_POBBIN_HOSTS:
+    if host == "pobb.in":
         if len(segments) >= 2 and segments[0].lower() == "pob":
             bid = _validate_build_id(
                 segments[1], pattern=_POBBIN_ID_RE, provider="pobb.in"
@@ -90,7 +120,7 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
             raise WebInputError("pobb.in URL에 빌드 ID가 없습니다")
         return "pobb.in", f"https://pobb.in/{bid}/raw"
 
-    if host in ("maxroll.gg", "www.maxroll.gg"):
+    if host == "maxroll.gg":
         if (
             len(segments) >= 3
             and segments[0] in ("poe2", "poe")
@@ -112,33 +142,40 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
             "Maxroll 링크는 https://maxroll.gg/poe2/pob/... 또는 https://maxroll.gg/poe/pob/... 형식이어야 합니다."
         )
 
-    if host in ("mobalytics.gg", "www.mobalytics.gg"):
+    if host == "mobalytics.gg":
         raise WebInputError(
             "Mobalytics 가이드 URL은 독자 포맷이라 직접 열 수 없습니다. "
             "가이드 내 pobb.in/PoB 코드를 붙여넣거나 'Download Build File (.build)' 파일을 첨부해 주세요."
         )
 
-    if host in ("poe.ninja", "www.poe.ninja", "poe2.ninja", "www.poe2.ninja"):
-        # poe2.ninja/pob/<id>, poe.ninja/poe2/pob/<id>, poe.ninja/poe1/pob/<id>, poe.ninja/pob/<id>
+    if host in ("poe.ninja", "poe2.ninja"):
+        game_seg = "poe2" if host == "poe2.ninja" else "poe1"
+        if segments and segments[0] in ("poe1", "poe2"):
+            game_seg = segments.pop(0)
+        if segments[:1] == ["builds"]:
+            if len(segments) == 5 and segments[2] == "character":
+                raise WebInputError(
+                    "poe.ninja 캐릭터 주소입니다. 해당 페이지에서 PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요."
+                )
+            raise WebInputError(
+                "poe.ninja 빌드 목록 주소입니다. 원하는 캐릭터 페이지에서 PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요."
+            )
+        # Only a single share ID may follow /pob/ or /pob/raw/. In particular,
+        # /pob/raw/overview/code is a character export, not a share named overview.
+        if segments[:2] == ["pob", "raw"]:
+            segments.pop(1)
         if (
-            len(segments) >= 3
-            and segments[0] in ("poe1", "poe2")
-            and segments[1] == "pob"
+            "//" in path
+            or len(segments) != 2
+            or segments[0] != "pob"
+            or not _ALLOWED_ID_RE.fullmatch(segments[1])
         ):
-            game_seg = segments[0]
-            raw_idx = 3 if (len(segments) >= 4 and segments[2] == "raw") else 2
-            bid = _validate_build_id(segments[raw_idx], provider="poe.ninja")
-            return "poe.ninja", f"https://poe.ninja/{game_seg}/pob/raw/{bid}"
-        if len(segments) >= 2 and segments[0] == "pob":
-            raw_idx = 2 if (len(segments) >= 3 and segments[1] == "raw") else 1
-            bid = _validate_build_id(segments[raw_idx], provider="poe.ninja")
-            game_seg = "poe2" if "poe2.ninja" in host else "poe1"
-            return "poe.ninja", f"https://poe.ninja/{game_seg}/pob/raw/{bid}"
-        raise WebInputError(
-            "poe.ninja 링크는 .../poe2/pob/<ID> 또는 .../poe1/pob/<ID> 형식이어야 합니다."
-        )
+            raise WebInputError(
+                "poe.ninja 링크는 .../poe2/pob/<ID> 또는 .../poe1/pob/<ID> 형식이어야 합니다."
+            )
+        return "poe.ninja", f"https://poe.ninja/{game_seg}/pob/raw/{segments[1]}"
 
-    if host in ("pob.codes", "www.pob.codes"):
+    if host == "pob.codes":
         if len(segments) >= 2 and segments[0] == "b":
             bid = _validate_build_id(segments[1], provider="pob.codes")
             return "pob.codes", f"https://api.pob.codes/{bid}/raw"
@@ -146,7 +183,7 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
             "pob.codes 링크는 https://pob.codes/b/<ID> 형식이어야 합니다."
         )
 
-    if host in ("poe2db.tw", "www.poe2db.tw"):
+    if host == "poe2db.tw":
         if len(segments) >= 2 and segments[0] == "pob":
             bid = _validate_build_id(segments[1], provider="poe2db.tw")
             return "poe2db.tw", f"https://poe2db.tw/pob/{bid}/raw"
@@ -154,7 +191,7 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
             "poe2db.tw 링크는 https://poe2db.tw/pob/<ID> 형식이어야 합니다."
         )
 
-    if host in ("poedb.tw", "www.poedb.tw"):
+    if host == "poedb.tw":
         if len(segments) >= 2 and segments[0] == "pob":
             bid = _validate_build_id(segments[1], provider="poedb.tw")
             return "poedb.tw", f"https://poedb.tw/pob/{bid}/raw"
@@ -162,7 +199,7 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
             "poedb.tw 링크는 https://poedb.tw/pob/<ID> 형식이어야 합니다."
         )
 
-    if host in ("pastebin.com", "www.pastebin.com"):
+    if host == "pastebin.com":
         if len(segments) >= 2 and segments[0] == "raw":
             bid = _validate_build_id(
                 segments[1], pattern=_PASTEBIN_ID_RE, provider="pastebin.com"
@@ -177,7 +214,7 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
             )
         return "pastebin.com", f"https://pastebin.com/raw/{bid}"
 
-    if host in ("rentry.co", "www.rentry.co"):
+    if host == "rentry.co":
         if len(segments) >= 2 and segments[0] == "paste":
             bid = _validate_build_id(segments[1], provider="rentry.co")
         elif len(segments) == 1:
@@ -186,9 +223,7 @@ def resolve_external_build_url(url: str) -> tuple[str, str]:
             raise WebInputError("유효한 Rentry 링크(https://rentry.co/<ID>)가 아닙니다")
         return "rentry.co", f"https://rentry.co/paste/{bid}/raw"
 
-    raise WebInputError(
-        "지원하는 외부 URL은 pobb.in, maxroll.gg(/poe2/pob, /poe/pob), poe.ninja, pob.codes, poe2db.tw, poedb.tw, pastebin.com, rentry.co 입니다."
-    )
+    raise WebInputError("지원되지 않는 외부 빌드 URL입니다")
 
 
 def _decode_fetched_payload(raw_bytes: bytes, encoding: str, provider: str) -> str:

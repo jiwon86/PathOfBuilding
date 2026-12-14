@@ -2,9 +2,9 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ClipboardPaste, Crosshair, Hammer, Loader2, Search, Shield, Swords, Trash2, X } from "lucide-react";
+import { Check, ClipboardPaste, Copy, Crosshair, Hammer, Loader2, Search, Shield, Swords, Trash2, X } from "lucide-react";
 import { equipmentSlotLabel } from "../equipmentSlots";
-import { api } from "../api";
+import { api, formatApiError } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { PresetControls } from "./PresetControls";
@@ -305,6 +305,8 @@ export const ItemsTab: React.FC<Props> = ({
   const [offhandFilter, setOffhandFilter] = useState<"all" | "weapon" | "offhand">("all");
   const [pendingUnique, setPendingUnique] = useState<ItemSummary | null>(null);
   const [loadingUniqueKey, setLoadingUniqueKey] = useState<string | null>(null);
+  const [copiedRaw, setCopiedRaw] = useState(false);
+  const copiedRawTimerRef = useRef<number | null>(null);
   const [rawPaste, setRawPaste] = useState("");
   const [targetRuneSockets, setTargetRuneSockets] = useState(0);
   const [runeSelection, setRuneSelection] = useState<string[]>([]);
@@ -625,7 +627,21 @@ export const ItemsTab: React.FC<Props> = ({
     setActiveRuneSlotIdx(0);
     setPendingUnique(null);
     setLoadingUniqueKey(null);
+    setCopiedRaw(false);
+    if (copiedRawTimerRef.current !== null) {
+      window.clearTimeout(copiedRawTimerRef.current);
+      copiedRawTimerRef.current = null;
+    }
   }, [state.sessionId, selectedSlot]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedRawTimerRef.current !== null) {
+        window.clearTimeout(copiedRawTimerRef.current);
+        copiedRawTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -704,6 +720,14 @@ export const ItemsTab: React.FC<Props> = ({
   const mergedSelectedItem: ItemSummary | null = currentSlotEntry?.item
     ? { ...currentSlotEntry.item, ...(detailItem ?? {}) }
     : detailItem;
+  // 최신 slotDetail이 현재 슬롯과 일치하고 영문 PoB 원문이 있을 때만 명시적 복사 버튼을 활성화한다.
+  const copyableItemRaw =
+    currentSlotEntry?.item &&
+    detail?.name === selectedSlot &&
+    typeof detailItem?.raw === "string" &&
+    detailItem.raw.trim().length > 0
+      ? detailItem.raw
+      : null;
   const activeSlotMeta: SlotMeta | null = slotMetaState ?? currentSlotEntry?.slotMeta ?? null;
   const isOffhandWeaponSlot = isOffHandWeaponSlot(selectedSlot);
 
@@ -937,7 +961,38 @@ export const ItemsTab: React.FC<Props> = ({
       const next = await fn();
       onRefreshState(next);
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onError(formatApiError(err, isKo));
+    }
+  };
+
+  const handleCopyItemRaw = async () => {
+    if (!copyableItemRaw) return;
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      onError(
+        t(
+          "브라우저 클립보드 복사를 사용할 수 없습니다.",
+          "Clipboard copy is unavailable in this browser.",
+        ),
+      );
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(copyableItemRaw);
+      setCopiedRaw(true);
+      if (copiedRawTimerRef.current !== null) {
+        window.clearTimeout(copiedRawTimerRef.current);
+      }
+      copiedRawTimerRef.current = window.setTimeout(() => {
+        setCopiedRaw(false);
+        copiedRawTimerRef.current = null;
+      }, 1800);
+    } catch {
+      onError(
+        t(
+          "클립보드에 복사하지 못했습니다. 브라우저 권한을 확인해 주세요.",
+          "Could not copy to clipboard. Check browser clipboard permissions.",
+        ),
+      );
     }
   };
 
@@ -1747,6 +1802,22 @@ export const ItemsTab: React.FC<Props> = ({
                 title={t("패시브 트리에서 이 주얼 소켓 위치 보기", "View this jewel socket on the passive tree")}
               >
                 <Crosshair size={12} /> {t("트리에서 보기", "Show on Tree")}
+              </button>
+            )}
+            {copyableItemRaw && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleCopyItemRaw()}
+                title={t(
+                  "이 슬롯의 PoB 영문 원문 텍스트를 클립보드에 복사합니다",
+                  "Copy this slot's raw English PoB item text to the clipboard",
+                )}
+              >
+                {copiedRaw ? <Check size={12} /> : <Copy size={12} />}{" "}
+                {copiedRaw
+                  ? t("복사됨", "Copied")
+                  : t("PoB 영문 원문 복사", "Copy PoB Raw")}
               </button>
             )}
             {!readOnly && currentSlotEntry?.item && (

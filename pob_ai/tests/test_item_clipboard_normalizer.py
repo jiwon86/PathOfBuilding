@@ -138,6 +138,9 @@ def test_game_specific_clipboard_properties(
     for invalid in (
         "화염 피해: 9-12 (cold)",
         "냉기 피해: 2-3 (기타)",
+        "원소 피해: 1-4 (fire), 28-64 (chaos)",
+        "냉기 피해: 28-64 (카오스)",
+        "카오스 피해: 28-64 (cold)",
         "재장전 시간: 2ms",
         "무기 범위: 2 (unmet)",
         "치명타 명중 확률: 7%\n치명타 확률: 6%",
@@ -147,6 +150,25 @@ def test_game_specific_clipboard_properties(
         assert (
             normalizer.normalize("poe2", _RARE + "\n" + invalid)["status"] == "blocked"
         )
+
+
+@_NEEDS_INDEX
+def test_poe2_chaos_damage_is_a_weapon_property(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    bow = "아이템 종류: 활\n희귀도: 고유\n전도성 균열\n광신도 활\n--------\n"
+    for damage in ("28-64 (chaos)", "28~64 (카오스)"):
+        raw = bow + f"카오스 피해: {damage}\n--------\n아이템 레벨: 83"
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "ok"
+        assert "Chaos Damage: 28-64 (chaos)" in result["normalizedRaw"].splitlines()
+        trade = normalizer.normalize_trade("poe2", raw)
+        assert trade and not trade["unresolvedLines"] and not trade["lines"]
+    item = poe2_engine.preview_item(result["normalizedRaw"], "Weapon 1")["item"]
+    assert item["title"] == "Voltaxic Rift"
+    assert not item["unsupportedLines"]
+    poe1 = normalizer.normalize("poe1", _RARE + "\n카오스 피해: 28-64 (chaos)")
+    assert poe1["status"] == "blocked"
 
 
 def test_augmented_requirements(normalizer: ItemClipboardNormalizer) -> None:
@@ -708,6 +730,127 @@ def test_ordinary_unique_uses_its_own_explicit_effects(
     )
 
 
+# Constructed rolls on a known title/base pair, not Blackgleam's native modifiers.
+_MANA_QUIVER = """아이템 종류: 화살통
+희귀도: 고유
+검은 섬광
+불 화살통
+--------
+아이템 레벨: 81
+--------
+스킬 부여: 12레벨 마나 폭풍 (최대 레벨 18)
+--------
+{ 고유 속성 부여 }
+물리 공격 피해의 8.9(8-10)%를 마나로 흡수
+--------
+활 장착 시에만 장착할 수 있습니다."""
+
+
+@_NEEDS_INDEX
+@pytest.mark.parametrize(
+    "raw",
+    [
+        _MANA_QUIVER,
+        _MANA_QUIVER.replace("최대 레벨", "Max Level").replace(
+            "활 장착 시에만 장착할 수 있습니다.",
+            "Can only be equipped if you are wielding a Bow.",
+        ),
+    ],
+    ids=["ko", "mixed"],
+)
+def test_poe2_quiver_skill_cap_and_footer(
+    normalizer: ItemClipboardNormalizer, raw: str
+) -> None:
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert [row["original"] for row in result["lines"]] == raw.splitlines()
+    assert not result["lines"][-1]["normalized"]
+    assert "Grants Skill: Level 18 Mana Tempest\n" in result["normalizedRaw"]
+    assert "Leeches 8.9(8-10)% of Physical Damage as Mana" in result["normalizedRaw"]
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and not trade["unresolvedLines"]
+    assert trade["lines"][0]["original"] == raw.splitlines()[7]
+    assert trade["lines"][1]["english"] == "Leeches 8.9% of Physical Damage as Mana"
+    assert [(line["templateEn"], line["statId"]) for line in trade["lines"]] == [
+        ("Grants Skill: Level # Mana Tempest", None),
+        ("Leeches #% of Physical Damage as Mana", None),
+    ]
+
+
+def test_poe2_native_capped_grant_preserves_other_english_lines(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = (
+        "Item Class: Quivers\r\nRarity: Unique\r\nBlackgleam\r\nFire Quiver\r\n--------\r\n"
+        "Grants Skill: Level 12 Mana Tempest (Max Level 18)\r\n--------\r\n"
+        "Leeches 8.9(8-10)% of Physical Damage as Mana\r\n--------\r\n"
+        "Can only be equipped if you are wielding a Bow.\r\n"
+    )
+    result = normalizer.normalize("poe2", raw)
+    assert result["normalizedRaw"] == raw.replace(
+        "Level 12 Mana Tempest (Max Level 18)", "Level 18 Mana Tempest"
+    )
+    assert [line["original"] for line in result["lines"]] == raw.splitlines()
+    assert normalizer.normalize("poe1", raw)["normalizedRaw"] == raw
+
+
+@_NEEDS_INDEX
+def test_poe2_quiver_does_not_guess_unknown_skills_or_leech_filters(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    for invalid in (
+        _MANA_QUIVER.replace("마나 폭풍", "미등록 스킬"),
+        _MANA_QUIVER.replace("최대 레벨 18", "최대 레벨 11"),
+        _MANA_QUIVER.replace("최대 레벨 18", "최대 레벨 21"),
+        _MANA_QUIVER.replace("최대 레벨 18", "최대 레벨 99999"),
+        _MANA_QUIVER.replace("최대 레벨 18", "최대 레벨 18, 피해 +5%"),
+        _RARE + "\n--------\n활 장착 시에만 장착할 수 있습니다.",
+    ):
+        assert normalizer.normalize("poe2", invalid)["status"] == "blocked"
+    for item, roll in (
+        ("희귀도: 고유\n검은 섬광\n불 화살통", "8.9"),
+        ("희귀도: 고유\n검은 섬광\n불 화살통", "8.9(8-11)"),
+        ("희귀도: 고유\n검은 섬광\n불 화살통", "11(8-10)"),
+        ("희귀도: 희귀\n미늘\n불 화살통", "8.9(8-10)"),
+        ("희귀도: 고유\n영원한 응시\n담청색 목걸이", "8.9(8-10)"),
+    ):
+        effect = f"물리 공격 피해의 {roll}%를 마나로 흡수"
+        trade = normalizer.normalize_trade("poe2", item + "\n--------\n" + effect)
+        assert trade and trade["unresolvedLines"] == [effect]
+        assert not trade["lines"]
+
+
+@_NEEDS_INDEX
+def test_poe2_quiver_native_skill_and_leech_roll(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    raw = normalizer.normalize("poe2", _MANA_QUIVER)["normalizedRaw"]
+    assert raw
+    poe2_engine.set_level(90)
+    poe2_engine.equip("Weapon 1", raw="Rarity: NORMAL\nCrude Bow")
+    item = poe2_engine.equip("Weapon 2", raw=raw)["item"]
+    assert not item["unsupportedLines"]
+    # The same quiver grants a lower level until the wearer has enough Intelligence.
+    for bonus, expected in ((80, 12), (150, 18)):
+        ring = (
+            f"Rarity: RARE\nScholar\nRuby Ring\nImplicits: 0\n+{bonus} to Intelligence"
+        )
+        poe2_engine.equip("Ring 1", raw=ring)
+        assert [
+            (gem["name"], gem["level"])
+            for group in poe2_engine.get_skills()["groups"]
+            for gem in group["gems"]
+            if gem.get("sourceSlot") == "Weapon 2"
+        ] == [("Mana Tempest", expected)]
+    equipped = poe2_engine.get_item("Weapon 2")["item"]["raw"]
+    assert [
+        mod["value"]
+        for line in poe2_engine.item_modifiers({"raw": equipped})["lines"]
+        for mod in line["modifiers"]
+        if mod["name"] == "PhysicalDamageManaLeech"
+    ] == pytest.approx([8.9])
+
+
 @_NEEDS_INDEX
 def test_new_unique_needs_a_verified_base_and_complete_effects(
     normalizer: ItemClipboardNormalizer,
@@ -1024,6 +1167,53 @@ def test_invalid_class_or_base(normalizer: ItemClipboardNormalizer) -> None:
         assert normalizer.normalize("poe2", raw)["status"] == "blocked"
 
 
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        (
+            "Sample Ring\n루비 반지\n반지\n아이템 레벨: 44\n요구 사항: 레벨 30\n"
+            "화염 저항 +28%\n공격 시 물리 피해 7~18 추가\n생명력 최대치 +70",
+            "partial_item_copy",
+        ),
+        (
+            "샘플 망치\n거대한 대망치\n양손 철퇴\n물리 피해: 438-582\n냉기 피해: 38-49\n"
+            "치명타 명중 확률: 5.00%\n초당 공격 횟수: 0.94\n아이템 레벨: 81",
+            "partial_item_copy",
+        ),
+        ("모든 주문 스킬 레벨 +3", "single_mod_line"),
+        ("\r\n  모든 주문 스킬 레벨+3  \r\n", "single_mod_line"),
+    ],
+    ids=["ring", "hammer", "mod", "compact-mod"],
+)
+def test_headerless_copy_reason_preserves_blocked_input(
+    normalizer: ItemClipboardNormalizer, raw: str, reason: str
+) -> None:
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "blocked" and result["normalizedRaw"] is None
+    assert result["reasonCode"] == reason
+    assert [line["original"] for line in result["lines"]] == raw.splitlines()
+    assert result["unresolvedLines"] == [s for s in raw.splitlines() if s.strip()]
+    first = next(line for line in result["lines"] if line["original"].strip())
+    assert first["reason"] == "희귀도 또는 베이스를 확인할 수 없습니다"
+    assert normalizer.normalize_trade("poe2", raw) is None
+
+
+def test_headerless_copy_reason_requires_item_or_effect_evidence(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    for raw in (
+        "미등록 옵션 +3",
+        "아이템 레벨: 44",
+        "모든 주문 스킬 레벨 +3\n생명력 최대치 +70",
+        "샘플\n루비 반지\n반지\n참고 내용",
+        "샘플\n참고 내용\n추가 내용\n아이템 레벨: 44",
+        _RARE + "\n미등록 옵션 +3",
+        _RARE.replace("--------\n", ""),
+        "Rarity: RARE\nSample Ring\nRuby Ring\n+25 to maximum Life",
+    ):
+        assert "reasonCode" not in normalizer.normalize("poe2", raw)
+
+
 def test_poe2_exceptional_prefix_on_a_verified_base(
     normalizer: ItemClipboardNormalizer,
 ) -> None:
@@ -1181,7 +1371,10 @@ def test_runemastered_unique_cannot_use_and_unscalable_suffix(
     )
     en_norm = normalizer.normalize("poe2", cannot_use_en)
     assert en_norm["status"] == "ok"
-    assert "Rarity: Rare\nFoe Core\nCumbrous Crossbow\n--------\nItem Level: 64" in en_norm["normalizedRaw"]
+    assert (
+        "Rarity: Rare\nFoe Core\nCumbrous Crossbow\n--------\nItem Level: 64"
+        in en_norm["normalizedRaw"]
+    )
 
     # 영문 마법 접두·접미어가 붙은 제목도 거래소 정규화 시 순수 영문 베이스(Montante)로 추출되어야 한다
     en_magic = "\n".join(
@@ -1332,3 +1525,116 @@ def test_native_enchanted_weapon_with_stash_price_and_desecrated_suffix(
         assert item["properties"]["fireMax"] == 26
         assert "{desecrated}" in item["raw"]
         assert "{enchant}" in item["raw"]
+
+
+_JEWEL_SOCKET_HINT = (
+    "패시브 스킬 트리에서 포인트를 할당한 주얼 슬롯에 장착하십시오. "
+    "우클릭하면 슬롯에서 제거됩니다."
+)
+_DESECRATION_FOOTER = "4회 훼손할 수 있습니다.\n훼손하면 아이템이 불안정해집니다."
+_UNDYING_HATE = f"""아이템 종류: 주얼
+희귀도: 고유
+죽지 않는 증오
+무궁한 주얼
+--------
+중복 사용 제한: 1 역사적인 순간
+적용 반경: 매우 넓은 반경
+--------
+아이템 레벨: 82
+--------
+{{ 타락 향상 — 능력치 }}
+힘 +4(4-6)
+--------
+{{ 고유 속성 부여 }}
+아마나무에게 바치는 영혼 3200(100-8000)개를 더럽힌 것을 찬미함
+반경 내 패시브 스킬이 심연의 존재들에게 정복됨
+역사적인 순간
+--------
+{_JEWEL_SOCKET_HINT}
+--------
+타락
+--------
+{_DESECRATION_FOOTER}"""
+
+
+@_NEEDS_INDEX
+def test_poe2_timeless_jewel_properties_and_trade_filters(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    result = normalizer.normalize("poe2", _UNDYING_HATE)
+    assert result["status"] == "ok"
+    assert not result["unresolvedLines"]
+    lines = {row["original"]: row["normalized"] for row in result["lines"]}
+    assert lines["중복 사용 제한: 1 역사적인 순간"] == "Limited to: 1 Historic"
+    assert lines["적용 반경: 매우 넓은 반경"] == "Radius: Very Large"
+    assert lines["{ 타락 향상 — 능력치 }"] == "{ Corruption Enhancement }"
+    assert lines["힘 +4(4-6)"] == "+4(4-6) to Strength"
+    for hint in (_JEWEL_SOCKET_HINT, *_DESECRATION_FOOTER.splitlines()):
+        assert lines[hint] == ""
+
+    trade = normalizer.normalize_trade("poe2", _UNDYING_HATE)
+    assert trade and not trade["unresolvedLines"]
+    assert [(row["scope"], row["english"]) for row in trade["lines"]] == [
+        ("enchant", "+4 to Strength"),
+        ("explicit", "Glorifying the defilement of 3200 souls in tribute to Amanamu"),
+        ("explicit", "Passives in radius are Conquered by the Abyssals"),
+        ("explicit", "Historic"),
+    ]
+    # The English compound modifier differs from the clipboard warning.
+    english = result["normalizedRaw"].replace(
+        "\nHistoric\n", "\nDesecration makes this item unstable\nHistoric\n"
+    )
+    english += (
+        "\nPlace into an allocated Jewel Socket on the Passive Skill Tree. "
+        "Right click to remove from the Socket.\nCan be Desecrated 4 times."
+    )
+    native = normalizer.normalize_trade("poe2", english)
+    assert native and not native["unresolvedLines"]
+    assert native["lines"][0]["scope"] == "enchant"
+    assert native["lines"][-2]["english"] == "Desecration makes this item unstable"
+
+
+@_NEEDS_INDEX
+def test_poe2_timeless_jewel_rejects_unverified_lines(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    for original, unknown in (
+        ("적용 반경: 매우 넓은 반경", "적용 반경: 미확인 반경"),
+        ("중복 사용 제한: 1 역사적인 순간", "중복 사용 제한: 1 미확인"),
+        ("힘 +4(4-6)", "힘 +4(4-6) (implicit)"),
+        ("힘 +4(4-6)", "미확인 효과 +4(4-6)"),
+        ("4회 훼손할 수 있습니다.", "4회 훼손할 수 있습니다. 미확인 효과 +7"),
+    ):
+        raw = _UNDYING_HATE.replace(original, unknown)
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "blocked"
+        assert result["normalizedRaw"] is None
+        assert unknown in result["unresolvedLines"]
+        trade = normalizer.normalize_trade("poe2", raw)
+        assert trade and unknown in trade["unresolvedLines"]
+
+
+@_NEEDS_INDEX
+def test_poe2_timeless_jewel_corruption_roll_applies_in_allocated_socket(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Sorceress")
+    engine.set_level(90)
+    engine.allocate(15438)
+    slot = "Jewel 15438"
+    strength = []
+    for roll in (4, 6):
+        raw = _UNDYING_HATE.replace("힘 +4", f"힘 +{roll}")
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "ok"
+        engine.equip(slot, raw=result["normalizedRaw"])
+        item = engine.get_item(slot)["item"]
+        assert item["title"] == "Undying Hate"
+        assert item["corrupted"] and not item["unsupportedLines"]
+        assert item["jewelRadius"]["active"]
+        assert "Radius: Very Large" in item["raw"].splitlines()
+        assert "Limited to: 1" in item["raw"].splitlines()
+        assert item["enchantModifiers"] == ["+(4-6) to Strength"]
+        strength.append(engine.evaluate(["Str"])["stats"]["Str"])
+    assert strength[1] - strength[0] == 2

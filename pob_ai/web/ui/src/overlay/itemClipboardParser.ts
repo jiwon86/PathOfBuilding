@@ -84,6 +84,9 @@ export interface ParsedModLine {
   isImplicit: boolean;
   isEnchant: boolean;
   isRune: boolean;
+  /** 스킬 부여 줄에서 현재 표시 레벨(캐릭터 제한 적용)과 아이템 본래 최대 레벨을 분리 보존한다. */
+  grantedSkillLevel?: number | null;
+  grantedSkillMaxLevel?: number | null;
 }
 
 export interface AffixCapacitySummary {
@@ -193,11 +196,11 @@ const MIRRORED_RE = /^(?:Mirrored|복제됨|복제)$/i;
 const CANNOT_USE_RE =
   /^(?:아이템 착용 불가\.?\s*아이템 효과 미적용\.?|You cannot use this item\.?\s*Its stats will be ignored\.?)$/i;
 
-// 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (분열/훼손/모독/제작 접두 포함)
+// 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (분열/훼손/모독/제작 접두 및 PoE 2 타락 향상 포함)
 const ADV_HEADER_EN_RE =
-  /^\{\s*(?:(Fractured|Desecrated|Crafted)\s+)?(Prefix|Suffix|Implicit|Enchant|Rune|Unique)\s+Modifier(?:\s+"([^"]+)")?(?:\s*\(Tier:\s*(\d+)\))?.*\}$/i;
+  /^\{\s*(?:(?:(Fractured|Desecrated|Crafted)\s+)?(Prefix|Suffix|Implicit|Enchant|Rune|Unique)\s+Modifier|(Corruption Enhancement))(?:\s+"([^"]+)")?(?:\s*\(Tier:\s*(\d+)\))?.*\}$/i;
 const ADV_HEADER_KO_RE =
-  /^\{\s*(?:(분열된?|(?:모독|훼손)[된됨]?|제작된?)\s+)?(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?(?:\s+"([^"]+)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
+  /^\{\s*(?:(?:(분열된?|(?:모독|훼손)[된됨]?|제작된?)\s+)?(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?|(타락 향상))(?:\s+"([^"]+)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
 
 const RARITY_MAP: Record<string, ClipboardRarity> = {
   normal: "normal",
@@ -252,10 +255,42 @@ const CATEGORY_PATTERNS: Array<[RegExp, CanonicalItemCategory]> = [
   [/^(?:skill gems?|support gems?|active skill gems?|스킬 젬|보조 젬)$/i, "gem"],
 ];
 
+// 주얼 전용 메타 속성(아이템 레벨 전후 어느 위치에 와도 속성 영역으로 분류한다)
+const JEWEL_META_PROP_RE = /^(?:Limited to|중복 사용 제한|Radius|적용 반경)\s*:\s*(.+)$/i;
+
+// 착용 안내·제한·1.0 훼손 경고 등 비모드 안내 문구 (접두 일치와 완전 일치를 분리해 긴 안내문 누락 방지)
+const INSTRUCTION_PREFIX_RE =
+  /^(?:장착 시|오른쪽 클릭|Right click|Place into|Shift\s*클릭|거래 불가|계정 귀속|분할됨|Cannot be traded|Account-bound|Split|Unmodifiable)/i;
+const INSTRUCTION_EXACT_RE =
+  /^(?:활 장착 시에만 장착할 수 있습니다\.?|Can only be equipped if you are wielding a Bow\.?|패시브 스킬 트리에서 포인트를 할당한 주얼 슬롯에 장착하십시오(?:\.\s*우클릭하면 슬롯에서 제거됩니다\.?)?|\d+회\s*훼손할 수 있습니다\.?|훼손하면 아이템이 불안정해집니다\.?|Can be Desecrated \d+ times?\.?)$/i;
+
+function isInstructionLine(line: string): boolean {
+  return INSTRUCTION_PREFIX_RE.test(line) || INSTRUCTION_EXACT_RE.test(line);
+}
+
+const GRANTED_SKILL_LEVEL_KO_RE = /^스킬 부여\s*:\s*(?:레벨\s*(\d+)|(\d+)\s*레벨)\s+.+?(?:\s*\((?:최대 레벨|Max Level)\s*(\d+)\))?$/i;
+const GRANTED_SKILL_LEVEL_EN_RE = /^Grants Skill\s*:\s*Level\s*(\d+)\s+.+?(?:\s*\((?:최대 레벨|Max Level)\s*(\d+)\))?$/i;
+
+function parseGrantedSkillLevels(text: string): { level: number; maxLevel: number | null } | null {
+  const ko = GRANTED_SKILL_LEVEL_KO_RE.exec(text);
+  if (ko) {
+    const level = Number.parseInt(ko[1] ?? ko[2], 10);
+    const maxLevel = ko[3] ? Number.parseInt(ko[3], 10) : null;
+    return Number.isFinite(level) ? { level, maxLevel: maxLevel && Number.isFinite(maxLevel) ? maxLevel : null } : null;
+  }
+  const en = GRANTED_SKILL_LEVEL_EN_RE.exec(text);
+  if (en) {
+    const level = Number.parseInt(en[1], 10);
+    const maxLevel = en[2] ? Number.parseInt(en[2], 10) : null;
+    return Number.isFinite(level) ? { level, maxLevel: maxLevel && Number.isFinite(maxLevel) ? maxLevel : null } : null;
+  }
+  return null;
+}
+
 // 속성·요구치·안내 섹션 판별 정규식:
 // 주의! 반드시 콜론(:)을 요구해 '정신력 +45', '방어도 85% 증가', '에너지 보호막 85% 증가', '치명타 명중 확률 35% 증가' 같은 실제 옵션 줄을 오탐으로 버리지 않도록 한다.
 const NON_MOD_SECTION_LINE_RE =
-  /^(?:(?:Requirements|요구 ?사항|Level|레벨|Str|Dex|Int|힘|민첩|지능|Armour|방어도|Evasion Rating|회피(?: 수치)?|Energy Shield|에너지 보호막|Runic Ward|Ward|룬 수호|수호|Block Chance|Chance to Block|막기 확률|Physical Damage|물리 피해|Elemental Damage|원소 피해|Fire Damage|화염 피해|Cold Damage|냉기 피해|Lightning Damage|번개 피해|Chaos Damage|카오스 피해|Critical (?:Hit|Strike) Chance|치명타(?: 명중)? 확률|Attacks per Second|초당 공격 횟수|공격 속도|Weapon Range|무기 (?:범위|사거리)|Reload Time|재장전 시간|Stack Size|중첩 개수|Quality|퀄리티|품질|Item Level|아이템 레벨|Sockets|홈|소켓|Charm Slots|호신부 슬롯|Spirit|정신력)\s*:|(?:Requires|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭))/i;
+  /^(?:(?:Requirements|요구 ?사항|Level|레벨|Str|Dex|Int|힘|민첩|지능|Armour|방어도|Evasion Rating|회피(?: 수치)?|Energy Shield|에너지 보호막|Runic Ward|Ward|룬 수호|수호|Block Chance|Chance to Block|막기 확률|Physical Damage|물리 피해|Elemental Damage|원소 피해|Fire Damage|화염 피해|Cold Damage|냉기 피해|Lightning Damage|번개 피해|Chaos Damage|카오스 피해|Critical (?:Hit|Strike) Chance|치명타(?: 명중)? 확률|Attacks per Second|초당 공격 횟수|공격 속도|Weapon Range|무기 (?:범위|사거리)|Reload Time|재장전 시간|Stack Size|중첩 개수|Quality|퀄리티|품질|Item Level|아이템 레벨|Sockets|홈|소켓|Charm Slots|호신부 슬롯|Spirit|정신력|Limited to|중복 사용 제한|Radius|적용 반경)\s*:|(?:Requires|장착 시|오른쪽 클릭|Right click|Place into|Shift 클릭))/i;
 
 /** 인게임 Ctrl+C / Ctrl+Alt+C로 복사한 PoE 한·영 아이템 텍스트인지 판별한다. */
 export function looksLikeItemClipboard(text: string): boolean {
@@ -329,8 +364,18 @@ interface ParsedAdvancedHeader {
 function parseAdvancedHeader(line: string): ParsedAdvancedHeader | null {
   const en = ADV_HEADER_EN_RE.exec(line);
   if (en) {
+    if (en[3]) {
+      return {
+        side: "enchant",
+        name: en[4]?.trim() || null,
+        tier: en[5] ? Number.parseInt(en[5], 10) : null,
+        isFractured: false,
+        isDesecrated: false,
+        isCrafted: false,
+      };
+    }
     const rawQual = (en[1] ?? "").toLowerCase();
-    const rawKind = en[2].toLowerCase();
+    const rawKind = (en[2] ?? "").toLowerCase();
     const side: AffixSide =
       rawKind === "prefix"
         ? "prefix"
@@ -347,8 +392,8 @@ function parseAdvancedHeader(line: string): ParsedAdvancedHeader | null {
                   : "unknown";
     return {
       side,
-      name: en[3]?.trim() || null,
-      tier: en[4] ? Number.parseInt(en[4], 10) : null,
+      name: en[4]?.trim() || null,
+      tier: en[5] ? Number.parseInt(en[5], 10) : null,
       isFractured: rawQual === "fractured",
       isDesecrated: rawQual === "desecrated",
       isCrafted: rawQual === "crafted",
@@ -356,8 +401,18 @@ function parseAdvancedHeader(line: string): ParsedAdvancedHeader | null {
   }
   const ko = ADV_HEADER_KO_RE.exec(line);
   if (ko) {
+    if (ko[3]) {
+      return {
+        side: "enchant",
+        name: ko[4]?.trim() || null,
+        tier: ko[5] ? Number.parseInt(ko[5], 10) : null,
+        isFractured: false,
+        isDesecrated: false,
+        isCrafted: false,
+      };
+    }
     const rawQual = ko[1] ?? "";
-    const rawKind = ko[2];
+    const rawKind = ko[2] ?? "";
     const side: AffixSide =
       rawKind === "접두어" || rawKind === "접두"
         ? "prefix"
@@ -374,8 +429,8 @@ function parseAdvancedHeader(line: string): ParsedAdvancedHeader | null {
                   : "unknown";
     return {
       side,
-      name: ko[3]?.trim() || null,
-      tier: ko[4] ? Number.parseInt(ko[4], 10) : null,
+      name: ko[4]?.trim() || null,
+      tier: ko[5] ? Number.parseInt(ko[5], 10) : null,
       isFractured: rawQual.startsWith("분열"),
       isDesecrated: rawQual.startsWith("모독") || rawQual.startsWith("훼손"),
       isCrafted: rawQual.startsWith("제작"),
@@ -416,7 +471,7 @@ function stripModTags(line: string): {
 function isLikelyModLine(line: string): boolean {
   const t = line.trim();
   if (!t || t.startsWith("{")) return false;
-  if (NON_MOD_SECTION_LINE_RE.test(t)) return false;
+  if (NON_MOD_SECTION_LINE_RE.test(t) || isInstructionLine(t)) return false;
   if (/^"[^"]+"$/.test(t)) return false;
   // 플레이버 텍스트나 설명 문단 제외: 숫자·퍼센트·기호(~ 포함) 또는 대표 PoE 모드 키워드가 있어야 모드 줄로 본다.
   if (/\d|%|\+|-|~|−/.test(t)) return true;
@@ -834,7 +889,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         }
         continue;
       }
-      if (!seenItemLevel) {
+      if (!seenItemLevel || nonMetaLines.every((l) => JEWEL_META_PROP_RE.test(l))) {
         for (const propLine of nonMetaLines) {
           const m = /^([^:]+):\s*(.+)$/.exec(propLine);
           if (!m) continue;
@@ -860,10 +915,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
 
     // 고유 아이템의 명시 옵션 이후 문단: 최하단 서사(Flavour Text)로 수집한다(노트·사용 안내·메타 플래그 제외).
     const isInstructionOrNote = nonMetaLines.every(
-      (l) =>
-        /^(?:장착 시|오른쪽 클릭|Right click|Place into|Shift\s*클릭|거래 불가|계정 귀속|분할됨|Cannot be traded|Account-bound|Split|Unmodifiable)/i.test(
-          l,
-        ) || (l.startsWith("(") && l.endsWith(")")),
+      (l) => isInstructionLine(l) || (l.startsWith("(") && l.endsWith(")")),
     );
     if (isInstructionOrNote && !sectionHasAdvHeader) {
       continue;
@@ -944,6 +996,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
               : "unknown");
 
       const rollInfo = extractRollRanges(line);
+      const grantedLevels = isGrantedSkill ? parseGrantedSkillLevels(tags.clean) : null;
       const mod: ParsedModLine = {
         raw: line,
         text: tags.clean,
@@ -960,6 +1013,12 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         isImplicit: tags.isImplicit || inferredSide === "implicit",
         isEnchant: tags.isEnchant || inferredSide === "enchant",
         isRune: tags.isRune || inferredSide === "rune",
+        ...(grantedLevels
+          ? {
+              grantedSkillLevel: grantedLevels.level,
+              grantedSkillMaxLevel: grantedLevels.maxLevel,
+            }
+          : {}),
       };
 
       if (mod.isEnchant) {

@@ -4,7 +4,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, ChevronDown, ChevronUp, Loader2, X } from "lucide-react";
-import { ApiError, api, formatApiError } from "../api";
+import { ApiError, api, formatApiError, formatItemNormalizationReason } from "../api";
 import { useI18n } from "../i18n";
 import type {
   BuildState,
@@ -150,10 +150,14 @@ function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => 
   if (err instanceof ApiError) {
     if (err.code === "item_normalization_blocked") {
       const norm = extractNormalizationFromError(err);
+      const rawNorm = err.details?.normalization as { reasonCode?: unknown } | undefined;
+      const reasonGuidance = formatItemNormalizationReason(rawNorm?.reasonCode, isKo);
       return {
-        message: isKo
-          ? "일부 한글 옵션이 모호하거나 사전에 없어 추측 계산을 중단했습니다. 아래 미반영 옵션을 확인하거나 인게임에서 Ctrl+Alt+C로 복사해 보세요."
-          : "Some Korean item lines are ambiguous or unsupported, so calculation was stopped instead of guessing.",
+        message:
+          reasonGuidance ??
+          (isKo
+            ? "일부 한글 옵션이 모호하거나 사전에 없어 추측 계산을 중단했습니다. 아래 미반영 옵션을 확인하거나 인게임에서 Ctrl+Alt+C로 복사해 보세요."
+            : "Some Korean item lines are ambiguous or unsupported, so calculation was stopped instead of guessing."),
         lines: norm?.unresolvedLines ?? [],
       };
     }

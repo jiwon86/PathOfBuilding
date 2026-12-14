@@ -194,7 +194,7 @@ export const HeroIndex: React.FC<Props> = ({
     setLoadingMode(autoRecommend ? "recommend" : "open");
     setError(null);
     try {
-      const payload = resolveBuildImportPayload(trimmed, { game: "auto" });
+      const payload = resolveBuildImportPayload(trimmed, { game: "auto", isKo });
       const next = await api.importBuild(payload);
       onLoaded(next, autoRecommend);
     } catch (err) {

@@ -2,7 +2,7 @@
 
 import React, { useRef, useState } from "react";
 import { FileUp, Link2, Sparkles, Upload } from "lucide-react";
-import { api } from "../api";
+import { api, formatApiError } from "../api";
 import { useI18n } from "../i18n";
 import { BUILD_FILE_ACCEPT, resolveBuildImportPayload } from "../buildInput";
 import type { BuildState, GameId, GameSelection } from "../types";
@@ -48,7 +48,7 @@ export const ImportPanel: React.FC<Props> = ({
       const state = await api.importFile(file, game, buildName.trim() || undefined);
       onLoaded(state, autoRecommend);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, isKo));
     } finally {
       setLoading(false);
     }
@@ -71,6 +71,7 @@ export const ImportPanel: React.FC<Props> = ({
             game,
             name: buildName,
             mode: "code",
+            isKo,
           }),
         );
         onLoaded(state, autoRecommend);
@@ -89,6 +90,7 @@ export const ImportPanel: React.FC<Props> = ({
             game,
             name: buildName,
             mode: "url",
+            isKo,
           }),
         );
         onLoaded(state, autoRecommend);
@@ -107,7 +109,7 @@ export const ImportPanel: React.FC<Props> = ({
         onLoaded(state, false);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, isKo));
     } finally {
       setLoading(false);
     }

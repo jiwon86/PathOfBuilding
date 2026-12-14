@@ -427,6 +427,8 @@ class UsageMetrics:
                 is_api_path = path_str.startswith("/api/")
                 excluded = (
                     (status < 500 and unhandled_exc is None and not is_api_path)
+                    # 호버 취소 등 클라이언트가 응답 전 연결을 끊어 의도적으로 반환한 499는 에러 로그에서 제외한다.
+                    or (status == 499 and unhandled_exc is None)
                     or (path_str.startswith("/api/admin/") and status in (401, 403))
                     or (path_str == "/api/auth/me" and status == 401)
                 )

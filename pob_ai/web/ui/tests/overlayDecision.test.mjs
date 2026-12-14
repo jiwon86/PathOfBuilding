@@ -1114,3 +1114,138 @@ test("초기 거래소 검색 룰: 베이스 고정 기본 ON, 저티어 무기�
   assert.equal(fbDecision.initialFilterPlan.lockBase, true);
   assert.equal(fbDecision.initialFilterPlan.checkedModIds.length, 2);
 });
+
+test("PoE 2 카오스 무기·화살통·무궁한 주얼(A-1/A-2/A-3): 속성·타락 향상 인챈트·안내문 회귀 검증", () => {
+  // A-1: 카오스 피해 (chaos) 태그가 속성·DPS로 정상 파싱되고 미해석 구간을 남기지 않는다.
+  const chaosBow = parseItemClipboard(
+    [
+      "아이템 종류: 활",
+      "아이템 희귀도: 희귀",
+      "공허의 활",
+      "광신자 활",
+      "--------",
+      "카오스 피해: 28-64 (chaos)",
+      "치명타 명중 확률: 5.00%",
+      "초당 공격 횟수: 1.20",
+      "--------",
+      "아이템 레벨: 80",
+      "--------",
+      '{ 접두어 속성 부여 "공허의" (등급: 3) — 피해, 카오스, 공격 }',
+      "공격 시 카오스 피해 12(10-14)~28(24-30) 추가",
+    ].join("\n"),
+  );
+  assert.equal(chaosBow.properties[0]?.label, "카오스 피해");
+  assert.equal(chaosBow.properties[0]?.value, "28-64");
+  assert.equal(chaosBow.properties[0]?.augmented, true);
+  assert.equal(chaosBow.equipmentStats.avgDamage, 46);
+  assert.equal(chaosBow.equipmentStats.dps, 55.2);
+  assert.deepEqual(chaosBow.unrecognizedSections, []);
+
+  // A-2: 화살통 (최대 레벨 N) 스킬 부여, 소수 마나 흡수 롤, 활 장착 안내문 제외
+  const quiver = parseItemClipboard(
+    [
+      "아이템 종류: 화살통",
+      "아이템 희귀도: 희귀",
+      "폭풍의 화살통",
+      "관통 화살통",
+      "--------",
+      "요구 사항: 레벨 64",
+      "--------",
+      "아이템 레벨: 81",
+      "--------",
+      "스킬 부여: 12레벨 마나 폭풍 (최대 레벨 18)",
+      "--------",
+      '{ 접미어 속성 부여 "- 흡수" (등급: 2) — 마나 }',
+      "물리 공격 피해의 8.9(8-10)%를 마나로 흡수",
+      "--------",
+      "활 장착 시에만 장착할 수 있습니다.",
+    ].join("\n"),
+  );
+  assert.equal(quiver.category, "quiver");
+  assert.equal(quiver.implicitMods.length, 1);
+  assert.equal(quiver.implicitMods[0].text, "스킬 부여: 12레벨 마나 폭풍 (최대 레벨 18)");
+  assert.equal(quiver.implicitMods[0].grantedSkillLevel, 12);
+  assert.equal(quiver.implicitMods[0].grantedSkillMaxLevel, 18);
+  assert.equal(quiver.explicitMods.length, 1);
+  assert.equal(quiver.explicitMods[0].text, "물리 공격 피해의 8.9%를 마나로 흡수");
+  assert.deepEqual(quiver.explicitMods[0].rolls, [{ rolled: 8.9, min: 8, max: 10, pct: 45 }]);
+  assert.deepEqual(quiver.unrecognizedSections, []);
+
+  // A-3: 무궁한 주얼 — 아이템 레벨 뒤에 중복 사용 제한·적용 반경 + 타락 향상 + 장착/훼손 안내문이 와도 정확히 분류
+  const timelessKo = parseItemClipboard(
+    [
+      "아이템 종류: 주얼",
+      "아이템 희귀도: 고유",
+      "죽지 않는 증오",
+      "무궁한 주얼",
+      "--------",
+      "아이템 레벨: 79",
+      "--------",
+      "중복 사용 제한: 1 역사적인 순간",
+      "적용 반경: 매우 넓은 반경",
+      "--------",
+      "{ 타락 향상 — 능력치 }",
+      "힘 +4(4-6)",
+      "--------",
+      "{ 고유 속성 부여 }",
+      "바알의 영광을 기리며 4,210명을 제물로 바침",
+      "--------",
+      "그들의 증오는 세월이 흘러도 식지 않았다.",
+      "--------",
+      "패시브 스킬 트리에서 포인트를 할당한 주얼 슬롯에 장착하십시오. 우클릭하면 슬롯에서 제거됩니다.",
+      "--------",
+      "4회 훼손할 수 있습니다.",
+      "훼손하면 아이템이 불안정해집니다.",
+      "--------",
+      "타락",
+    ].join("\n"),
+  );
+  assert.equal(timelessKo.category, "jewel");
+  assert.equal(timelessKo.rarity, "unique");
+  assert.equal(timelessKo.corrupted, true);
+  assert.deepEqual(
+    timelessKo.properties.map((p) => `${p.label}: ${p.value}`),
+    ["중복 사용 제한: 1 역사적인 순간", "적용 반경: 매우 넓은 반경"],
+  );
+  assert.equal(timelessKo.enchantMods.length, 1);
+  assert.equal(timelessKo.enchantMods[0].text, "힘 +4");
+  assert.deepEqual(timelessKo.enchantMods[0].rolls, [{ rolled: 4, min: 4, max: 6, pct: 0 }]);
+  assert.equal(timelessKo.explicitMods.length, 1);
+  assert.equal(timelessKo.explicitMods[0].text, "바알의 영광을 기리며 4,210명을 제물로 바침");
+  assert.equal(timelessKo.flavourText, "그들의 증오는 세월이 흘러도 식지 않았다.");
+  assert.deepEqual(timelessKo.unrecognizedSections, []);
+
+  // A-3 영문 변형: 긴 prefix 안내문(Place into ...)과 복합 스탯(Desecration makes this item unstable) 보존 검증
+  const timelessEn = parseItemClipboard(
+    [
+      "Item Class: Jewels",
+      "Rarity: Unique",
+      "Undying Hate",
+      "Timeless Jewel",
+      "--------",
+      "Limited to: 1 Historic",
+      "Radius: Very Large",
+      "--------",
+      "Item Level: 79",
+      "--------",
+      "{ Corruption Enhancement — Attribute }",
+      "+6(4-6) to Strength",
+      "--------",
+      "{ Unique Modifier }",
+      "Glorifying the defilement of 4,210 souls in tribute to Amanamu",
+      "Passives in radius are Conquered by the Abyssals",
+      "Desecration makes this item unstable",
+      "--------",
+      "Place into an allocated Jewel Socket on the Passive Skill Tree. Right click to remove from the Socket.",
+      "--------",
+      "Can be Desecrated 4 times.",
+    ].join("\n"),
+  );
+  assert.equal(timelessEn.enchantMods.length, 1);
+  assert.equal(timelessEn.enchantMods[0].text, "+6 to Strength");
+  assert.deepEqual(timelessEn.enchantMods[0].rolls, [{ rolled: 6, min: 4, max: 6, pct: 100 }]);
+  assert.equal(timelessEn.explicitMods.length, 3);
+  assert.equal(timelessEn.explicitMods[2].text, "Desecration makes this item unstable");
+  assert.equal(timelessEn.flavourText, null);
+  assert.deepEqual(timelessEn.unrecognizedSections, []);
+});

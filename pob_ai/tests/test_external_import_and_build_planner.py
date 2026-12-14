@@ -21,7 +21,11 @@ from pob_ai.web import (
     parse_poe2_build_planner_json,
     resolve_external_build_url,
 )
-from pob_ai.web.pobbin import _MAX_FETCH_BYTES, WebInputTooLarge
+from pob_ai.web.pobbin import (
+    _MAX_FETCH_BYTES,
+    WebInputTooLarge,
+    external_build_provider,
+)
 
 HAS_POE2 = (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file()
 
@@ -76,6 +80,7 @@ def test_resolve_external_build_url_supported_hosts_and_ssrf_guards() -> None:
     ]
     for url, expected in cases:
         assert resolve_external_build_url(url) == expected
+        assert external_build_provider(url) == expected[0]
 
     # Maxroll 자체 플래너 및 Mobalytics 가이드는 .build/PoB 코드 안내 메시지와 함께 차단
     with pytest.raises(WebInputError, match="Build Planner|\\.build"):
@@ -98,6 +103,75 @@ def test_resolve_external_build_url_supported_hosts_and_ssrf_guards() -> None:
     ]:
         with pytest.raises(WebInputError):
             resolve_external_build_url(bad)
+
+
+def test_poe_ninja_share_paths_and_aliases() -> None:
+    for link, game in (
+        ("https://poe.ninja/pob/abc_123", "poe1"),
+        ("http://www.poe2.ninja/pob/raw/abc_123/", "poe2"),
+        ("https://www.poe.ninja/poe2/pob/raw/abc_123?view=tree#stats", "poe2"),
+        ("https://poe2.ninja/poe1/pob/abc_123", "poe1"),
+    ):
+        assert resolve_external_build_url(link) == (
+            "poe.ninja",
+            f"https://poe.ninja/{game}/pob/raw/abc_123",
+        )
+
+
+def test_external_build_provider_never_returns_untrusted_authorities() -> None:
+    assert (
+        external_build_provider("https://WWW.POE2.NINJA/builds/league") == "poe.ninja"
+    )
+    for url in (
+        "poe.ninja/pob/123",
+        "//poe.ninja/pob/123",
+        "file://poe.ninja/pob/123",
+        "https://poe.ninja.invalid/pob/123",
+        "https://example@poe.ninja/pob/123",
+        "https://poe.ninja:bad/pob/123",
+        "https://[invalid/pob/123",
+    ):
+        assert external_build_provider(url) is None
+        with pytest.raises(WebInputError):
+            resolve_external_build_url(url)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/pob/raw",
+        "/poe2/pob/raw/",
+        "/poe1/pob/raw/overview/code?type=exp",
+        "/poe2/pob/abc123/extra",
+        "/poe2/pob//abc123",
+        "/pob/abc123;param",
+        "/pob/raw/abc%2F123",
+    ],
+)
+def test_poe_ninja_rejects_incomplete_or_malformed_shares(path: str) -> None:
+    with pytest.raises(WebInputError):
+        resolve_external_build_url("https://poe.ninja" + path)
+
+
+@pytest.mark.parametrize(
+    ("url", "page"),
+    [
+        (
+            "https://poe.ninja/poe2/builds/league/character/Example%230001/Spark",
+            "캐릭터",
+        ),
+        ("https://www.poe.ninja/poe1/builds/league/character/Example/Arrow/", "캐릭터"),
+        ("https://poe2.ninja/builds/league?class=Witch", "빌드 목록"),
+    ],
+)
+def test_poe_ninja_pages_explain_how_to_export(url: str, page: str) -> None:
+    assert external_build_provider(url) == "poe.ninja"
+    with pytest.raises(WebInputError) as error:
+        resolve_external_build_url(url)
+    message = str(error.value)
+    assert f"poe.ninja {page} 주소입니다." in message
+    assert "PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요." in message
+    assert "Example" not in message
 
 
 def test_fetch_external_build_code_handles_json_wrapped_and_gzip(

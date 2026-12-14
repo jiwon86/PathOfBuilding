@@ -924,3 +924,139 @@ def test_batch2_rolling_chart_forensics_corrupt_gzip_overlay_privacy_and_busy_50
         assert busy_rows, feed["items"]
         assert busy_rows[0]["code"] == "server_busy"
         assert busy_rows[0]["game"] == "poe2"
+
+
+def test_http_499_excluded_from_error_logs_and_webp_content_type(
+    tmp_path: Path,
+) -> None:
+    """호버 취소 499는 에러 로그에서 제외되고, /assets/*.webp는 image/webp로 서빙되어야 한다."""
+    from starlette.applications import Starlette
+    from starlette.responses import Response
+    from starlette.routing import Route
+
+    from pob_ai.web.http_policy import ClientLimits, UsageMetrics
+
+    store = AnalyticsStore(tmp_path / "analytics")
+
+    async def disconnected_499(_request: Any) -> Response:
+        return Response(status_code=499)
+
+    async def real_400(_request: Any) -> Response:
+        return Response(status_code=400)
+
+    inner = Starlette(
+        routes=[
+            Route("/api/sessions/abc123/tree/node-delta", disconnected_499),
+            Route("/api/sessions/abc123/character", real_400),
+        ]
+    )
+    wrapped = UsageMetrics(
+        inner,
+        store=store,
+        limits=ClientLimits(public_mode=False, trusted_proxies=()),
+    )
+    with TestClient(wrapped) as client:
+        assert client.get("/api/sessions/abc123/tree/node-delta").status_code == 499
+        assert client.get("/api/sessions/abc123/character").status_code == 400
+
+    feed = store.query_error_logs(hours=24, limit=20)
+    assert all(item["statusCode"] != 499 for item in feed["items"]), feed["items"]
+    assert any(
+        item["statusCode"] == 400 and item["path"] == "/api/sessions/:sid/character"
+        for item in feed["items"]
+    ), feed["items"]
+
+    # 최소 리눅스 컨테이너 환경에서도 /assets/*.webp의 Content-Type이 image/webp인지 확인한다.
+    import mimetypes
+
+    assert mimetypes.types_map.get(".webp") == "image/webp"
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<!doctype html><html></html>", encoding="utf-8")
+    (assets_dir / "sample-header.webp").write_bytes(b"RIFF\x0c\x00\x00\x00WEBP")
+    app = create_app(
+        session_store_dir=tmp_path / "sessions",
+        ui_dist_dir=dist_dir,
+        engine_factory=lambda game: Engine(game=game, workers=1),
+    )
+    with TestClient(app) as client:
+        res = client.get("/assets/sample-header.webp")
+        assert res.status_code == 200
+        assert res.headers["content-type"].startswith("image/webp"), res.headers
+
+
+def test_blocked_item_pastes_return_reasons_without_logging_clipboard(
+    tmp_path: Path,
+) -> None:
+    sessions = tmp_path / "sessions"
+    app = create_app(
+        session_store_dir=sessions,
+        engine_factory=lambda game: Engine(game=game, workers=1),
+    )
+    partial = (
+        "PrivateClipboardRing\n루비 반지\n반지\n아이템 레벨: 44\n"
+        "Unique ID: PrivateItemIdentifier\n화염 저항 +28%"
+    )
+    stat = "모든 주문 스킬 레벨 +3"
+    with TestClient(app, base_url=ORIGIN) as client:
+        created = client.post("/api/sessions/new", json={"game": "poe2"})
+        assert created.status_code == 201
+        sid = created.json()["sessionId"]
+        for action, payload, reason in (
+            ("equip", {"slot": "Ring 1", "raw": partial}, "partial_item_copy"),
+            ("compare-slots", {"raw": stat}, "single_mod_line"),
+        ):
+            response = client.post(f"/api/sessions/{sid}/items/{action}", json=payload)
+            assert response.status_code == 400
+            body = response.json()
+            assert body["code"] == "item_normalization_blocked"
+            normalization = body["details"]["normalization"]
+            assert normalization["reasonCode"] == reason
+            assert normalization["unresolvedLines"] == payload["raw"].splitlines()
+
+    with closing(sqlite3.connect(sessions / "analytics.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT feature, message, detail_json FROM error_logs "
+            "WHERE code = 'item_normalization_blocked' ORDER BY id"
+        ).fetchall()
+    assert [row[0] for row in rows] == ["item_equip", "item_compare_slots"]
+    for (_, message, detail_json), reason, count in zip(
+        rows,
+        ("partial_item_copy", "single_mod_line"),
+        (len(partial.splitlines()), 1),
+        strict=True,
+    ):
+        detail = json.loads(detail_json or "{}")
+        assert detail["reasonCode"] == reason
+        assert detail["unresolvedCount"] == count
+        assert "unresolvedLines" not in detail
+        for marker in ("PrivateClipboardRing", "PrivateItemIdentifier", stat):
+            assert marker not in message and marker not in str(detail)
+
+
+def test_invalid_import_logs_keep_only_approved_provider(tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    app = create_app(session_store_dir=sessions)
+    with TestClient(app, base_url=ORIGIN) as client:
+        for url in (
+            "https://poe.ninja/poe2/builds/league/character/priv-account/priv-name?x=priv-query",
+            "https://priv-host.invalid/pob/priv-id",
+            "https://pobb.in/priv-invalid-id!",
+        ):
+            response = client.post("/api/sessions/import", json={"url": url})
+            assert response.status_code == 400
+
+    with closing(sqlite3.connect(sessions / "analytics.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT message, detail_json FROM error_logs WHERE feature = 'import' ORDER BY id"
+        ).fetchall()
+    assert len(rows) == 3
+    assert [json.loads(row[1] or "{}").get("sourceProvider") for row in rows] == [
+        "poe.ninja",
+        None,
+        "pobb.in",
+    ]
+    for message, detail_json in rows:
+        assert "priv-" not in message
+        assert "priv-" not in (detail_json or "")

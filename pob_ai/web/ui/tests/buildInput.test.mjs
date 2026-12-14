@@ -1,0 +1,174 @@
+// PoB 공유코드·외부 공유 URL·XML·.build·아이템 클립보드 입력 판별 및 B-1 오류 사유 포맷 회귀 테스트
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  BuildInputError,
+  detectBuildInputKind,
+  detectExternalUrlBadge,
+  resolveBuildImportPayload,
+} from "../src/buildInput.ts";
+import { ApiError, formatApiError, formatItemNormalizationReason } from "../src/api.ts";
+
+test("resolveBuildImportPayload: #pob/#build 해시, XML, .build JSON 우선권을 유지한다", () => {
+  const hashCode = "eNrtW2tv2zYQ_SuG-1234567890ABCDEF";
+  assert.deepEqual(
+    resolveBuildImportPayload(`https://pobagent.com/#pob=${hashCode}`, { mode: "code" }),
+    { code: hashCode, game: "auto" },
+  );
+  assert.deepEqual(
+    resolveBuildImportPayload(`https://pobagent.com/#build=${hashCode}`, { mode: "url" }),
+    { code: hashCode, game: "auto" },
+  );
+  assert.equal(detectBuildInputKind(`https://pobagent.com/#pob=${hashCode}`), "share-url");
+
+  // 내부 노트에 URL·해시가 포함된 XML 및 .build JSON이 code/문장+URL로 오탐되지 않아야 한다.
+  const xmlWithUrl = `<PathOfBuilding>\n  <Notes>참고: https://pobb.in/abc1234</Notes>\n</PathOfBuilding>`;
+  assert.deepEqual(resolveBuildImportPayload(xmlWithUrl, { mode: "code" }), {
+    xml: xmlWithUrl,
+    game: "auto",
+  });
+  const xmlWithHash = `<PathOfBuilding><Notes>https://a.invalid/#pob=abc123456789012345</Notes></PathOfBuilding>`;
+  assert.equal(detectBuildInputKind(xmlWithHash), "xml");
+  assert.deepEqual(resolveBuildImportPayload(xmlWithHash, { mode: "code" }), {
+    xml: xmlWithHash,
+    game: "auto",
+  });
+  const buildJsonWithLink = JSON.stringify({
+    name: "Test",
+    link: "https://poe.ninja/poe2/builds/test",
+    passives: [1, 2],
+  });
+  assert.deepEqual(resolveBuildImportPayload(buildJsonWithLink, { mode: "code" }), {
+    xml: buildJsonWithLink,
+    game: "auto",
+  });
+});
+
+test("resolveBuildImportPayload: 코드 탭의 승인 URL과 스킴 생략 단일 링크를 URL 임포트로 라우팅한다", () => {
+  assert.deepEqual(
+    resolveBuildImportPayload("https://pobb.in/AbCd1234", { mode: "code", game: "poe2" }),
+    { url: "https://pobb.in/AbCd1234", game: "poe2" },
+  );
+  assert.deepEqual(
+    resolveBuildImportPayload("pobb.in/AbCd1234", { mode: "code" }),
+    { url: "https://pobb.in/AbCd1234", game: "auto" },
+  );
+  assert.deepEqual(
+    resolveBuildImportPayload("www.poe.ninja/poe2/pob/abc1234", { mode: "auto" }),
+    { url: "https://www.poe.ninja/poe2/pob/abc1234", game: "auto" },
+  );
+  // 승인 호스트의 캐릭터/루트 URL도 미지원 호스트가 아닌 url 경로로 보내 서버의 제공자별 안내를 받는다.
+  assert.deepEqual(
+    resolveBuildImportPayload("https://poe.ninja/poe2/builds/test/character/acct/hero", { mode: "code" }),
+    { url: "https://poe.ninja/poe2/builds/test/character/acct/hero", game: "auto" },
+  );
+  assert.deepEqual(
+    resolveBuildImportPayload("https://poe.ninja", { mode: "auto" }),
+    { url: "https://poe.ninja", game: "auto" },
+  );
+  assert.equal(detectBuildInputKind("pobb.in/AbCd1234"), "url");
+  assert.equal(detectExternalUrlBadge("poe.ninja/poe2/pob/abc1234"), "poe.ninja");
+  assert.equal(detectExternalUrlBadge("pobb.in/AbCd1234"), "pobb.in");
+});
+
+test("resolveBuildImportPayload: 문장+링크·복수 링크·아이템 클립보드·미지원 호스트는 요청 전 안내한다", () => {
+  assert.throws(
+    () =>
+      resolveBuildImportPayload("이 빌드 봐주세요 https://pobb.in/AbCd1234", {
+        mode: "auto",
+        isKo: true,
+      }),
+    (err) => err instanceof BuildInputError && err.code === "multiple_or_prose_url",
+  );
+  assert.throws(
+    () =>
+      resolveBuildImportPayload("https://pobb.in/AbCd1234\nhttps://pobb.in/EfGh5678", {
+        mode: "url",
+        isKo: false,
+      }),
+    (err) => err instanceof BuildInputError && err.code === "multiple_or_prose_url",
+  );
+  assert.throws(
+    () =>
+      resolveBuildImportPayload("https://pobb.in/abc1234,https://pobb.in/efgh5678", {
+        mode: "auto",
+        isKo: true,
+      }),
+    (err) => err instanceof BuildInputError && err.code === "multiple_or_prose_url",
+  );
+  assert.throws(
+    () =>
+      resolveBuildImportPayload("링크:https://pobb.in/abc1234", {
+        mode: "auto",
+        isKo: true,
+      }),
+    (err) => err instanceof BuildInputError && err.code === "multiple_or_prose_url",
+  );
+  assert.throws(
+    () =>
+      resolveBuildImportPayload("https://a.invalid/#build=1234567890abcdef https://pobb.in/abcdefgh", {
+        mode: "auto",
+        isKo: true,
+      }),
+    (err) => err instanceof BuildInputError && err.code === "multiple_or_prose_url",
+  );
+  assert.throws(
+    () =>
+      resolveBuildImportPayload(
+        "아이템 종류: 반지\n아이템 희귀도: 희귀\n폭풍의 고리\n루비 반지",
+        { mode: "code", isKo: true },
+      ),
+    (err) => err instanceof BuildInputError && err.code === "item_clipboard" && err.message.includes("장비"),
+  );
+  assert.throws(
+    () =>
+      resolveBuildImportPayload("https://www.pathofexile.com/account/view-profile/foo", {
+        mode: "auto",
+        isKo: true,
+      }),
+    (err) => err instanceof BuildInputError && err.code === "unsupported_url",
+  );
+  assert.throws(
+    () => resolveBuildImportPayload("eNrtRawCodeOnly", { mode: "url", isKo: true }),
+    (err) => err instanceof BuildInputError && err.code === "url_required",
+  );
+  // 일반 PoB 공유코드는 코드 탭/자동 모드에서 그대로 code 필드로 통과한다.
+  assert.deepEqual(
+    resolveBuildImportPayload("eNrtRawCodeOnly1234567890", { mode: "code" }),
+    { code: "eNrtRawCodeOnly1234567890", game: "auto" },
+  );
+});
+
+test("formatApiError / formatItemNormalizationReason: B-1 reasonCode 한·영 안내와 기존 폴백을 구분한다", () => {
+  const partialErr = new ApiError("blocked", 400, "item_normalization_blocked", {
+    normalization: {
+      status: "blocked",
+      reasonCode: "partial_item_copy",
+      unresolvedLines: ["Dread Knot", "루비 반지"],
+    },
+  });
+  const partialKo = formatApiError(partialErr, true);
+  assert.match(partialKo, /일부만 복사/);
+  assert.match(partialKo, /Ctrl\+C/);
+  assert.match(formatApiError(partialErr, false), /Ctrl\+C/);
+
+  const singleErr = new ApiError("blocked", 400, "item_normalization_blocked", {
+    normalization: {
+      status: "blocked",
+      reasonCode: "single_mod_line",
+      unresolvedLines: ["모든 주문 스킬 레벨 +3"],
+    },
+  });
+  assert.match(formatApiError(singleErr, true), /옵션 한 줄만으로는 장착할 수 없습니다/);
+  assert.match(formatApiError(singleErr, false), /single modifier line/i);
+
+  // reasonCode가 없는 기존 차단 오류는 미해결 줄 요약을 유지한다.
+  assert.equal(formatItemNormalizationReason(undefined, true), null);
+  const genericErr = new ApiError("blocked", 400, "item_normalization_blocked", {
+    normalization: {
+      status: "blocked",
+      unresolvedLines: ["알 수 없는 줄"],
+    },
+  });
+  assert.match(formatApiError(genericErr, true), /알 수 없는 줄/);
+});

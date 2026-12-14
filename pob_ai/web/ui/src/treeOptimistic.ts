@@ -21,7 +21,7 @@ import type {
   WeaponSetAllocMode,
   WeaponSetNumber,
 } from "./types";
-import { isPassiveUnlocked } from "./passiveNodeUnlock";
+import { isPassiveUnlocked } from "./passiveNodeUnlock.ts";
 
 export type WeaponSetMode = WeaponSetAllocMode;
 /** PoE 2 마스터 앳 암즈 '다재다능한 대가(Manifold Master)' 노드 ID */
@@ -34,7 +34,7 @@ type AttributeChoice = NonNullable<TreeState["attributeChoices"]>[string];
 export interface TreeGraph {
   readonly nodes: ReadonlyMap<number, TreeLayoutNode>;
   readonly links: ReadonlyMap<number, readonly number[]>;
-  /** Bloodline (secondary ascendancy) names: their nodes take ascendancy and bloodline points. */
+  /** Bloodline names and internal IDs. Their nodes take both ascendancy and bloodline points. */
   readonly secondaryAscendancies: ReadonlySet<string>;
 }
 
@@ -114,6 +114,10 @@ export function buildTreeGraph(layout: TreeLayout): TreeGraph {
   const links = new Map<number, readonly number[]>();
   for (const [id, set] of sets) links.set(id, [...set].sort((a, b) => a - b));
   const secondaryAscendancies = new Set<string>();
+  for (const asc of layout.characterClasses?.secondaryAscendancies ?? []) {
+    secondaryAscendancies.add(asc.internalName);
+    secondaryAscendancies.add(asc.name);
+  }
   for (const asc of layout.ascendancies ?? []) {
     if (asc.isSecondary) secondaryAscendancies.add(asc.name);
   }
@@ -172,6 +176,8 @@ export function predictionFromState(
 // Working copy of a prediction while one click is applied.
 
 class Work {
+  readonly graph: TreeGraph;
+  readonly items: TreeItemEffects;
   readonly allocated: Set<number>;
   readonly weaponSets: Map<number, WeaponSetNumber>;
   readonly attributeChoices: Record<string, AttributeChoice>;
@@ -180,11 +186,9 @@ class Work {
   readonly uncertain: Set<number>;
   readonly held: ReadonlySet<number>;
 
-  constructor(
-    readonly graph: TreeGraph,
-    readonly items: TreeItemEffects,
-    from: TreePrediction,
-  ) {
+  constructor(graph: TreeGraph, items: TreeItemEffects, from: TreePrediction) {
+    this.graph = graph;
+    this.items = items;
     this.allocated = new Set(from.allocated);
     this.weaponSets = new Map(from.weaponSets);
     this.attributeChoices = { ...from.attributeChoices };
@@ -630,8 +634,8 @@ function nodePoints(graph: TreeGraph, items: TreeItemEffects, id: number, mode: 
   const countsForPoints = !isStart(node) && !node.isFreeAllocate && !items.grantedNodeIds.has(id);
   if (countsForPoints) {
     if (node.ascendancy) {
+      counts.ascendancy = 1;
       if (graph.secondaryAscendancies.has(node.ascendancy)) counts.secondary = 1;
-      else counts.ascendancy = 1;
     } else {
       counts.used = 1;
     }

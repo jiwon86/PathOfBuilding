@@ -106,6 +106,8 @@ _POE2_PROPERTIES = {
     "재장전 시간": "Reload Time",
     "호신부 슬롯": "Charm Slots",
     "룬 수호": "Runic Ward",
+    "중복 사용 제한": "Limited to",
+    "적용 반경": "Radius",
 }
 _REQUIREMENTS = {"레벨": "Level", "힘": "Str", "민첩": "Dex", "지능": "Int"}
 _AUGMENTED = re.compile(r"\((?:augmented|증가|강화됨)\)")
@@ -116,6 +118,29 @@ _INLINE_REQUIREMENTS = re.compile(r"(?:요구 ?사항|Requires|Requirements):\s*
 _CANNOT_USE = re.compile(
     r"^(?:아이템 착용 불가\.?\s*아이템 효과 미적용\.?|You cannot use this item\.?\s*Its stats will be ignored\.?)$",
     re.I,
+)
+_POE2_QUIVER_HINT = re.compile(
+    r"(?:활 장착 시에만 장착할 수 있습니다|Can only be equipped if you are wielding a Bow)\.?"
+)
+_POE2_JEWEL_HINT = re.compile(
+    r"패시브 스킬 트리에서 포인트를 할당한 주얼 슬롯에 장착하십시오\."
+    r"(?: 우클릭하면 슬롯에서 제거됩니다\.)?"
+    r"|Place into an allocated Jewel Socket on the Passive Skill Tree\."
+    r"(?: Right click to remove from the Socket\.)?"
+)
+_POE2_DESECRATION_HINT = re.compile(
+    r"(?:[0-9]+회 훼손할 수 있습니다|훼손하면 아이템이 불안정해집니다|Can be Desecrated [0-9]+ times?)\."
+)
+_POE2_CORRUPTION = re.compile(
+    r'\{\s*(?:타락 향상|Corruption Enhancement)(?:\s+[-—]\s+[^{}"]+)?\s*\}'
+)
+_POE2_CAPPED_GRANT = re.compile(
+    r"(스킬 부여: |Grants Skill: Level )([1-9][0-9]?)((?:레벨)? [^()]+) "
+    r"\((?:최대 레벨|Max Level) ([1-9][0-9]?)\)"
+)
+_POE2_LOCAL_MANA_LEECH = "Leeches #% of Physical Damage as Mana"
+_POE2_QUIVER_MANA_ROLL = re.compile(
+    r"물리 공격 피해의 (?:[89](?:\.[0-9]+)?|10(?:\.0+)?)\(8-10\)%를 마나로 흡수"
 )
 _UNSCALABLE = re.compile(r"\s+[—-]\s+(?:변경이 불가능한 값|Unscalable Value)$", re.I)
 # Public stash prices are metadata only in their own final clipboard section.
@@ -240,13 +265,33 @@ _ROLL = re.compile(rf"{_NUM}(?:{_RANGE})?")
 _SIGNED_ROLL = re.compile(rf"(?:(?<![0-9.+-])-)?{_ROLL.pattern}")
 _SLOT = re.compile(rf"\{{([0-9]+)\}}|#|{_NUM}")
 _SIGNATURE = re.compile(rf"{_RANGE}|{_ROLL.pattern}")
-_ELEMENTS = {"화염": "fire", "냉기": "cold", "번개": "lightning"}
+_DAMAGE_TYPES = {"화염": "fire", "냉기": "cold", "번개": "lightning", "카오스": "chaos"}
 _DAMAGE_COMPONENT = re.compile(
-    rf"({_NUM})(?:\s*[-~]\s*({_NUM}))?(?:\s*\((fire|cold|lightning|화염|냉기|번개)\))?"
+    rf"({_NUM})(?:\s*[-~]\s*({_NUM}))?(?:\s*\((fire|cold|lightning|chaos|화염|냉기|번개|카오스)\))?"
 )
 
 
-def _property_value(label: str, raw: str) -> str | None:
+def _capped_grant(text: str) -> str | None:
+    # CalcSetup derives the effective level from the item's source level
+    # and the wearer. PoB2's item grants span levels 1–20.
+    match = _POE2_CAPPED_GRANT.fullmatch(text)
+    if not match:
+        return None
+    prefix, current, skill, maximum = match.groups()
+    if not int(current) <= int(maximum) <= 20:
+        return None
+    return prefix + maximum + skill
+
+
+def _property_value(label: str, raw: str, *, game: GameId, kind: str) -> str | None:
+    if label in ("Limited to", "Radius") and kind != "Jewel":
+        return None
+    if label == "Limited to":
+        if raw in ("1 역사적인 순간", "1 Historic"):
+            return "1 Historic"
+        return raw if re.fullmatch("[1-9][0-9]?", raw) else None
+    if label == "Radius":
+        return "Very Large" if raw in ("매우 넓은 반경", "Very Large") else None
     if label == "Sockets":
         return raw if re.fullmatch(r"[RGBWAS](?:[- ][RGBWAS])*", raw) else None
     if label == "Item Level" or label in _REQUIREMENTS.values():
@@ -269,8 +314,11 @@ def _property_value(label: str, raw: str) -> str | None:
             low, high, element = match.groups()
             damage = low + ("-" + high if high else "")
             if element:
-                element = _ELEMENTS.get(element, element)
-                if label not in ("Elemental Damage", element.title() + " Damage"):
+                element = _DAMAGE_TYPES.get(element, element)
+                if element == "chaos":
+                    if game != "poe2" or label != "Chaos Damage":
+                        return None
+                elif label not in ("Elemental Damage", element.title() + " Damage"):
                     return None
                 damage += f" ({element})"
             parts.append(damage)
@@ -538,6 +586,9 @@ class _Catalog:
             return set()
         if self.game == "poe2" and text.startswith("스킬 부여: 레벨 "):
             text = re.sub(r"^스킬 부여: 레벨 ([0-9]+) ", r"스킬 부여: \1레벨 ", text)
+        if self.game == "poe2" and (grant := _capped_grant(text)):
+            text = grant
+            english = text.startswith("Grants Skill:")
         candidates: set[_Stat] = set()
         templates = self.english_templates if english else self.templates
         numbers = _ROLL.findall(text)
@@ -734,6 +785,32 @@ class _KoreanItem:
             self.raw[i], normalized, "ambiguous" if ambiguous else "unknown", reason
         )
 
+    def _headerless_reason(self, first: int, rest: list[int]) -> str | None:
+        """Explain incomplete copies without turning them into item input."""
+        text = self.raw[first].strip()
+        if not rest:
+            # A copied stat may lack the space before a signed value.
+            effect = re.sub(r"(?<=[가-힣])(?=[+-][0-9])", " ", text)
+            if _ROLL.search(effect) and self.catalog.stats(effect):
+                return "single_mod_line"
+            return None
+        # Pasted tooltip fragments can list title, base and class on separate
+        # lines. Require an item property too, not just a missing separator.
+        if len(rest) < 3 or ":" in text:
+            return None
+        base = self.raw[rest[0]].strip()
+        kind = self.catalog.types.get(self.raw[rest[1]].strip())
+        if not kind or base not in self.catalog.items:
+            return None
+        for i in rest[2:]:
+            key, _, value = self.raw[i].strip().partition(":")
+            label = self.catalog.properties.get(key)
+            if label and _property_value(
+                label, value.strip(), game=self.catalog.game, kind=kind
+            ):
+                return "partial_item_copy"
+        return None
+
     def parse(self) -> dict[str, Any]:
         indices = [i for i, s in enumerate(self.raw) if s.strip()]
         i = indices.pop(0)
@@ -763,7 +840,11 @@ class _KoreanItem:
         named = rarity in ("Rare", "Unique")
         if rarity not in _RARITIES.values() or len(indices) < 1 + int(named):
             self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
-            return _result("ko", self.lines)
+            result = _result("ko", self.lines)
+            if not header and not match and not self.trade:
+                if reason := self._headerless_reason(i, indices):
+                    result["reasonCode"] = reason
+            return result
         self.rarity = rarity
         self.lines[i] = _line(self.raw[i], "Rarity: " + rarity)
         # 인게임에서 착용 불가 아이템을 복사하면 희귀도 직후에 경고 줄과 구분선(`--------`)이
@@ -916,6 +997,7 @@ class _KoreanItem:
                 return
             self.unique_name = translated
         else:
+
             def _root_base(name_en: str) -> str:
                 for prefix in _RUNIC_BASE_PREFIXES:
                     if name_en.startswith(prefix):
@@ -945,12 +1027,28 @@ class _KoreanItem:
             self.unique_name = self.unique.name
         self.lines[title] = _line(self.raw[title], self.unique_name)
 
+    def is_item_hint(self, text: str) -> bool:
+        # Keep the original line in diagnostics. These exact instructions are
+        # neither modifiers nor evidence of Corrupted / Desecrated state.
+        if self.catalog.game != "poe2":
+            return False
+        if self.kind == "Quiver":
+            return bool(_POE2_QUIVER_HINT.fullmatch(text))
+        if self.kind == "Jewel":
+            return bool(_POE2_JEWEL_HINT.fullmatch(text)) or (
+                bool(_POE2_DESECRATION_HINT.fullmatch(text))
+                and any(b.base == "Timeless Jewel" for b in self.bases)
+            )
+        return False
+
     def flavour_tail(self, indices: list[int]) -> bool:
         """Only the final, separated prose after completed unique modifiers."""
         if not indices:
             return False
         texts = [self.raw[i].strip() for i in indices]
-        if any(t in _FLAGS or t in _FLAGS.values() for t in texts):
+        if any(
+            t in _FLAGS or t in _FLAGS.values() or self.is_item_hint(t) for t in texts
+        ):
             return False
         flavour = lookup_unique_flavour(
             self.catalog.game, {"rarity": "Unique", "title": self.unique_name}
@@ -1000,7 +1098,7 @@ class _KoreanItem:
             self.close_section()
             self.lines[i] = _line(self.raw[i], text)
             return
-        if _CANNOT_USE.fullmatch(text):
+        if _CANNOT_USE.fullmatch(text) or self.is_item_hint(text):
             self.lines[i] = _line(self.raw[i], "")
             return
         if text in ("요구 사항:", "요구사항:", "Requirements:"):
@@ -1030,6 +1128,15 @@ class _KoreanItem:
             return
         if text.startswith("{"):
             self.close_section()
+            if (
+                self.catalog.game == "poe2"
+                and self.kind == "Jewel"
+                and _POE2_CORRUPTION.fullmatch(text)
+            ):
+                self.section = "enchant"
+                self.pending_header = i
+                self.lines[i] = _line(self.raw[i], "{ Corruption Enhancement }")
+                return
             self.section = "invalid"
             self.hold(i, "고급 복사 표식을 확인할 수 없습니다")
             return
@@ -1044,7 +1151,9 @@ class _KoreanItem:
                 if _AUGMENTED.search(raw_value):
                     self.adjusted_requirements = True
                 raw_value = _REQ_MARKERS.sub("", raw_value)
-            value = _property_value(label, raw_value)
+            value = _property_value(
+                label, raw_value, game=self.catalog.game, kind=self.kind
+            )
             if value is not None and ("property", label) not in self.seen:
                 self.seen.add(("property", label))
                 if self.section == "requirements":
@@ -1078,21 +1187,20 @@ class _KoreanItem:
         ):
             self.hold(i, "룬 효과를 적용할 홈을 확인할 수 없습니다")
             return
+        section_scope = (
+            self.section if self.section in ("implicit", "rune", "enchant") else ""
+        )
         if (
             (
                 mark in ("implicit", "rune")
                 and self.section in ("Prefix", "Suffix", "Unique")
             )
-            or (self.section in ("implicit", "rune") and mark and mark != self.section)
+            or (section_scope and mark and mark != section_scope)
             or (self.affix_mark and mark and mark != self.affix_mark)
         ):
             self.hold(i, "접사와 옵션 표식이 충돌합니다")
             return
-        scope = (
-            self.affix_mark
-            or mark
-            or (self.section if self.section in ("implicit", "rune") else "explicit")
-        )
+        scope = self.affix_mark or mark or section_scope or "explicit"
         options = self.catalog.stats(
             text, english=self.trade and not _HANGUL.search(text)
         )
@@ -1178,6 +1286,22 @@ class _KoreanItem:
                 allowed = {c for c in options if _signature(c.en) in self.type_stats}
             if len(allowed) == 1:
                 options = allowed
+            elif (
+                self.catalog.game == "poe2"
+                and self.kind == "Quiver"
+                and self.unique_name
+                and scope == "explicit"
+                and self.section in ("", "Unique")
+                and _POE2_QUIVER_MANA_ROLL.fullmatch(text)
+                and {c.template for c in options}
+                == {
+                    "Leech #% of Physical Attack Damage as Mana",
+                    _POE2_LOCAL_MANA_LEECH,
+                }
+            ):
+                # Only UniqueManaLeechLocal2/3 in ModItemExclusive.lua have
+                # this interval. The two templates have different trade IDs.
+                options = {c for c in options if c.template == _POE2_LOCAL_MANA_LEECH}
         if len(options) != 1:
             self.hold(
                 i,
@@ -1356,13 +1480,14 @@ class ItemClipboardNormalizer:
             )
         if not _HANGUL.search(raw):
             # 영문 PoE 2 착용 불가 경고 줄 + 직후 구분선(`--------`)만 있을 때 PoB 엔진이 이름으로 오인하지 않도록 제거한다.
-            if any(_CANNOT_USE.fullmatch(s.strip()) for s in lines[:6]):
+            has_warning = any(_CANNOT_USE.fullmatch(s.strip()) for s in lines[:6])
+            if has_warning or (game == "poe2" and "(Max Level " in raw):
                 cleaned_lines: list[dict[str, Any]] = []
                 out_raw: list[str] = []
                 skip_next_sep = False
-                for s in lines:
+                for s, original in zip(lines, raw.splitlines(keepends=True)):
                     st = s.strip()
-                    if _CANNOT_USE.fullmatch(st):
+                    if has_warning and _CANNOT_USE.fullmatch(st):
                         cleaned_lines.append(_line(s, ""))
                         skip_next_sep = True
                         continue
@@ -1372,9 +1497,11 @@ class ItemClipboardNormalizer:
                         continue
                     if st:
                         skip_next_sep = False
-                    cleaned_lines.append(_line(s, s))
-                    out_raw.append(s)
-                return _result("en", cleaned_lines, "\n".join(out_raw))
+                    grant = _capped_grant(st) if game == "poe2" else None
+                    normalized = s.replace(st, grant, 1) if grant else s
+                    cleaned_lines.append(_line(s, normalized))
+                    out_raw.append(normalized + original[len(s) :])
+                return _result("en", cleaned_lines, "".join(out_raw))
             # Preserve native English PoB syntax, whitespace and line endings.
             return _result("en", [_line(s, s) for s in lines], raw)
         return _KoreanItem(self._catalog(game), lines).parse()
