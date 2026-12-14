@@ -907,6 +907,60 @@ def test_runemastered_unique_cannot_use_and_unscalable_suffix(
     assert sword_trade["baseTypeEn"] == "Montante"
     assert sword_trade["unresolvedLines"] == []
 
+    # 실물 PoE 2 착용 불가 클립보드 포맷: 희귀도 + 경고 줄 뒤 `--------` 구분선이 오고 다음 섹션에 이름·베이스가 위치
+    cannot_use_crossbow = "\n".join(
+        [
+            "아이템 종류: 쇠뇌",
+            "아이템 희귀도: 희귀",
+            "아이템 착용 불가. 아이템 효과 미적용",
+            "--------",
+            "적의 중심부",
+            "거추장스러운 석궁",
+            "--------",
+            "물리 피해: 44-171 (augmented)",
+            "냉기 피해: 3-5 (cold)",
+            "치명타 명중 확률: 5.00%",
+            "초당 공격 횟수: 1.50",
+            "재장전 시간: 0.90",
+            "--------",
+            "요구 사항: 레벨 54, 127 힘 (unmet), 127 민첩 (unmet)",
+            "--------",
+            "아이템 레벨: 64",
+            "--------",
+            "쇠뇌 토템 수 제한 +1 (implicit)",
+            "--------",
+            "냉기 피해 3~5 추가",
+            "물리 피해 71% 증가",
+        ]
+    )
+    xbow_norm = normalizer.normalize("poe2", cannot_use_crossbow)
+    assert xbow_norm["status"] == "ok", xbow_norm["unresolvedLines"]
+    assert "Rarity: Rare\n" in xbow_norm["normalizedRaw"]
+    assert "\nRare Item\nCumbrous Crossbow\n--------\n" in xbow_norm["normalizedRaw"]
+    assert "아이템 착용 불가" not in xbow_norm["normalizedRaw"]
+    xbow_trade = normalizer.normalize_trade("poe2", cannot_use_crossbow)
+    assert xbow_trade is not None
+    assert xbow_trade["rarity"] == "rare"
+    assert xbow_trade["baseTypeEn"] == "Cumbrous Crossbow"
+    assert xbow_trade["unresolvedLines"] == []
+
+    # 영문 착용 불가 PoE 2 포맷도 경고 줄과 직후 구분선을 정리해 PoB2가 이름·베이스를 정상 인식해야 한다
+    cannot_use_en = "\n".join(
+        [
+            "Item Class: Crossbows",
+            "Rarity: Rare",
+            "You cannot use this item. Its stats will be ignored",
+            "--------",
+            "Foe Core",
+            "Cumbrous Crossbow",
+            "--------",
+            "Item Level: 64",
+        ]
+    )
+    en_norm = normalizer.normalize("poe2", cannot_use_en)
+    assert en_norm["status"] == "ok"
+    assert "Rarity: Rare\nFoe Core\nCumbrous Crossbow\n--------\nItem Level: 64" in en_norm["normalizedRaw"]
+
 
 def test_official_stat_id_slot_without_index(tmp_path: Path) -> None:
     class BundleWithIds(I18nBundle):

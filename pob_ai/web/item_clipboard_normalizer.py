@@ -114,7 +114,7 @@ _REQ_MARKERS = re.compile(
 )
 _INLINE_REQUIREMENTS = re.compile(r"(?:요구 ?사항|Requires|Requirements):\s*(.+)")
 _CANNOT_USE = re.compile(
-    r"^(?:아이템 착용 불가\. 아이템 효과 미적용|You cannot use this item\. Its stats will be ignored\.?)$",
+    r"^(?:아이템 착용 불가\.?\s*아이템 효과 미적용\.?|You cannot use this item\.?\s*Its stats will be ignored\.?)$",
     re.I,
 )
 _UNSCALABLE = re.compile(r"\s+[—-]\s+(?:변경이 불가능한 값|Unscalable Value)$", re.I)
@@ -725,11 +725,16 @@ class _KoreanItem:
             return _result("ko", self.lines)
         self.rarity = rarity
         self.lines[i] = _line(self.raw[i], "Rarity: " + rarity)
-        # 인게임에서 착용 불가 아이템을 복사하면 희귀도 직후·이름 주변에 빨간 경고 줄이 삽입된다.
-        # 제목/베이스 줄 인덱스를 밀리지 않게 여기서 건너뛰고 정규화 원문에서도 제외한다.
-        while indices and _CANNOT_USE.fullmatch(self.raw[indices[0]].strip()):
-            skip_idx = indices.pop(0)
-            self.lines[skip_idx] = _line(self.raw[skip_idx], "")
+        # 인게임에서 착용 불가 아이템을 복사하면 희귀도 직후에 경고 줄과 구분선(`--------`)이
+        # 먼저 나오고 그 다음 섹션에 아이템 이름·베이스가 위치한다.
+        # 제목/베이스 줄 인덱스가 밀리지 않도록 경고 줄과 직후 구분선을 함께 건너뛴다.
+        while indices:
+            head = self.raw[indices[0]].strip()
+            if _CANNOT_USE.fullmatch(head) or re.fullmatch(r"-{4,}", head):
+                skip_idx = indices.pop(0)
+                self.lines[skip_idx] = _line(self.raw[skip_idx], "")
+                continue
+            break
         if len(indices) < 1 + int(named):
             self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
             return _result("ko", self.lines)
@@ -1274,6 +1279,26 @@ class ItemClipboardNormalizer:
                 "unknown", [_line(s, None, "unknown", "빈 입력입니다") for s in lines]
             )
         if not _HANGUL.search(raw):
+            # 영문 PoE 2 착용 불가 경고 줄 + 직후 구분선(`--------`)만 있을 때 PoB 엔진이 이름으로 오인하지 않도록 제거한다.
+            if any(_CANNOT_USE.fullmatch(s.strip()) for s in lines[:6]):
+                cleaned_lines: list[dict[str, Any]] = []
+                out_raw: list[str] = []
+                skip_next_sep = False
+                for s in lines:
+                    st = s.strip()
+                    if _CANNOT_USE.fullmatch(st):
+                        cleaned_lines.append(_line(s, ""))
+                        skip_next_sep = True
+                        continue
+                    if skip_next_sep and re.fullmatch(r"-{4,}", st):
+                        cleaned_lines.append(_line(s, ""))
+                        skip_next_sep = False
+                        continue
+                    if st:
+                        skip_next_sep = False
+                    cleaned_lines.append(_line(s, s))
+                    out_raw.append(s)
+                return _result("en", cleaned_lines, "\n".join(out_raw))
             # Preserve native English PoB syntax, whitespace and line endings.
             return _result("en", [_line(s, s) for s in lines], raw)
         return _KoreanItem(self._catalog(game), lines).parse()

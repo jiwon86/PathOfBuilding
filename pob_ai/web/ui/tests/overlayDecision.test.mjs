@@ -809,4 +809,57 @@ test("룬숙련 고유(흐림노르의 찬가)의 변경 불가 접미사·룬 �
   assert.equal(cannotUseMagic.baseType, "톱니의 몬탄테");
   const decision = evaluateItemDecision(cannotUseMagic);
   assert.equal(decision.roleLabelKo, "마법 장비");
+
+  // 실물 PoE 2 착용 불가 포맷: 경고 줄 직후 `--------` 구분선이 오고 다음 섹션에 이름·베이스가 위치
+  const cannotUseRareSeparated = parseItemClipboard(
+    [
+      "아이템 종류: 쇠뇌",
+      "아이템 희귀도: 희귀",
+      "아이템 착용 불가. 아이템 효과 미적용",
+      "--------",
+      "적의 중심부",
+      "거추장스러운 석궁",
+      "--------",
+      "물리 피해: 44-171 (augmented)",
+      "냉기 피해: 3-5 (cold)",
+      "치명타 명중 확률: 5.00%",
+      "초당 공격 횟수: 1.50",
+      "재장전 시간: 0.90",
+      "--------",
+      "요구 사항: 레벨 54, 127 힘 (unmet), 127 민첩 (unmet)",
+      "--------",
+      "아이템 레벨: 64",
+      "--------",
+      "{ 고정 속성 부여 }",
+      "쇠뇌 토템 수 제한 +1",
+      "--------",
+      '{ 접두어 속성 부여 "톱니의" (등급: 6) — 피해, 물리, 공격 }',
+      "물리 피해 71(65-84)% 증가",
+    ].join("\n"),
+  );
+  assert.equal(cannotUseRareSeparated.cannotUse, true);
+  assert.equal(cannotUseRareSeparated.rarity, "rare");
+  assert.equal(cannotUseRareSeparated.category, "crossbow");
+  assert.equal(cannotUseRareSeparated.name, "적의 중심부");
+  assert.equal(cannotUseRareSeparated.baseType, "거추장스러운 석궁");
+  assert.equal(cannotUseRareSeparated.itemLevel, 64);
+  assert.equal(cannotUseRareSeparated.implicitMods.length, 1);
+  assert.equal(cannotUseRareSeparated.explicitMods.length, 1);
+
+  const cannotUseMagicSeparated = parseItemClipboard(
+    [
+      "아이템 종류: 양손 검",
+      "아이템 희귀도: 마법",
+      "아이템 착용 불가. 아이템 효과 미적용",
+      "--------",
+      "톱니의 몬탄테",
+      "--------",
+      "물리 피해: 107-160 (augmented)",
+      "--------",
+      "아이템 레벨: 57",
+    ].join("\n"),
+  );
+  assert.equal(cannotUseMagicSeparated.cannotUse, true);
+  assert.equal(cannotUseMagicSeparated.name, "톱니의 몬탄테");
+  assert.equal(cannotUseMagicSeparated.baseType, "톱니의 몬탄테");
 });

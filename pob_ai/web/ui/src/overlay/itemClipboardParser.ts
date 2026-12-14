@@ -180,7 +180,7 @@ const CORRUPTED_RE = /^(?:Corrupted|타락|두 번 타락)$/i;
 const UNIDENTIFIED_RE = /^(?:Unidentified|미확인)$/i;
 const MIRRORED_RE = /^(?:Mirrored|복제됨|복제)$/i;
 const CANNOT_USE_RE =
-  /^(?:아이템 착용 불가\. 아이템 효과 미적용|You cannot use this item\. Its stats will be ignored\.?)$/i;
+  /^(?:아이템 착용 불가\.?\s*아이템 효과 미적용\.?|You cannot use this item\.?\s*Its stats will be ignored\.?)$/i;
 const RUNIC_BASE_RE = /^(?:룬숙련|룬벼림|Runemastered|Runeforged)\s+/i;
 
 // 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (영문 확정 + 한국어 실물 패턴; 분열/모독/제작 접두 포함)
@@ -620,7 +620,7 @@ function computeEquipmentStats(
 
 /** 한국어·영어 PoE 1/2 클립보드 원문을 구조화 객체로 파싱한다. */
 export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
-  const normalized = rawInput.replace(/\r\n?/g, "\n").trim();
+  const normalized = rawInput.replace(/\u200b/g, "").replace(/\r\n?/g, "\n").trim();
   const sections = normalized
     .split(/\n-{4,}\n/)
     .map((sec) =>
@@ -651,28 +651,53 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
   let copyKind: ClipboardCopyKind = "normal";
 
   // 1) 헤더 섹션 파싱 (Item Class, Rarity, Name, BaseType)
-  const headerLines = sections[0] ?? [];
+  // PoE 2 착용 불가 아이템은 희귀도 직후 경고 줄과 구분선(`--------`)이 먼저 오고,
+  // 실제 아이템 이름·베이스가 다음 섹션(sections[1])에 위치한다.
+  let bodyStartIdx = 0;
   const titleLines: string[] = [];
-  for (const line of headerLines) {
-    const clsMatch = ITEM_CLASS_HEADER_RE.exec(line);
-    if (clsMatch) {
-      itemClassRaw = clsMatch[1].trim();
-      continue;
+  while (bodyStartIdx < sections.length) {
+    const sec = sections[bodyStartIdx];
+    if (bodyStartIdx > 0) {
+      if (titleLines.length > 0) break;
+      if (sec.every((l) => CANNOT_USE_RE.test(l))) {
+        cannotUse = true;
+        bodyStartIdx += 1;
+        continue;
+      }
+      const looksLikePropsOrMeta = sec.some(
+        (l) =>
+          NON_MOD_SECTION_LINE_RE.test(l) ||
+          ITEM_LEVEL_RE.test(l) ||
+          QUALITY_RE.test(l) ||
+          SOCKETS_RE.test(l) ||
+          l.startsWith("{"),
+      );
+      if (looksLikePropsOrMeta) break;
     }
-    const rarMatch = RARITY_HEADER_RE.exec(line);
-    if (rarMatch) {
-      rarityRaw = rarMatch[1].trim();
-      rarity = RARITY_MAP[rarityRaw.toLowerCase()] ?? RARITY_MAP[rarityRaw] ?? "unknown";
-      continue;
+    for (const line of sec) {
+      const clsMatch = ITEM_CLASS_HEADER_RE.exec(line);
+      if (clsMatch) {
+        itemClassRaw = clsMatch[1].trim();
+        continue;
+      }
+      const rarMatch = RARITY_HEADER_RE.exec(line);
+      if (rarMatch) {
+        rarityRaw = rarMatch[1].trim();
+        rarity = RARITY_MAP[rarityRaw.toLowerCase()] ?? RARITY_MAP[rarityRaw] ?? "unknown";
+        continue;
+      }
+      if (CANNOT_USE_RE.test(line)) {
+        cannotUse = true;
+        continue;
+      }
+      if (!line.startsWith("{")) {
+        titleLines.push(line);
+      }
     }
-    if (CANNOT_USE_RE.test(line)) {
-      cannotUse = true;
-      continue;
-    }
-    if (!line.startsWith("{")) {
-      titleLines.push(line);
-    }
+    bodyStartIdx += 1;
+    if (titleLines.length > 0) break;
   }
+
   if (rarity === "rare" || rarity === "unique") {
     name = titleLines[0] ?? "";
     baseType = titleLines[1] ?? titleLines[0] ?? "";
@@ -700,7 +725,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
   let explicitLinesWithoutHeader = 0;
 
   // 2) 나머지 섹션 순회
-  for (let sIdx = 1; sIdx < sections.length; sIdx++) {
+  for (let sIdx = bodyStartIdx; sIdx < sections.length; sIdx++) {
     const lines = sections[sIdx];
     let hasMetaInSection = false;
     let sectionHasAdvHeader = false;
