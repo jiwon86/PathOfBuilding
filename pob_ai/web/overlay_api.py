@@ -205,6 +205,12 @@ class OverlayApi:
             self._require_build(current.user.user_id, current.session_id)
 
     async def auth_start(self, request: Request) -> Response:
+        return await self._start_login(request, desktop_web=False)
+
+    async def desktop_start(self, request: Request) -> Response:
+        return await self._start_login(request, desktop_web=True)
+
+    async def _start_login(self, request: Request, *, desktop_web: bool) -> Response:
         if limited := self.limits.check(request, "pair_start"):
             return limited
         # 시스템 브라우저의 직접 탐색만 허용하고 다른 사이트의 링크/하위 요청은 거부한다.
@@ -240,6 +246,7 @@ class OverlayApi:
             app_version=_text(query["app_version"], 32)
             if "app_version" in query
             else None,
+            desktop_web=desktop_web,
         )
         return await self.auth.begin_google_login(request, overlay=login)
 
@@ -248,6 +255,14 @@ class OverlayApi:
         return rows[0]["sessionId"] if rows else None
 
     async def auth_exchange(self, request: Request) -> JSONResponse:
+        return await self._exchange_login(request, desktop_web=False)
+
+    async def desktop_exchange(self, request: Request) -> JSONResponse:
+        return await self._exchange_login(request, desktop_web=True)
+
+    async def _exchange_login(
+        self, request: Request, *, desktop_web: bool
+    ) -> JSONResponse:
         if limited := self.limits.check(request, "pair_token"):
             return limited
         _native(request)
@@ -260,15 +275,20 @@ class OverlayApi:
             or not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier)
         ):
             raise _invalid()
-        token, device = await asyncio.to_thread(
-            self.store.exchange_auth_code,
-            code,
-            pkce_challenge(verifier),
-            self._latest_build,
-        )
+        challenge = pkce_challenge(verifier)
+        if desktop_web:
+            token, device, ticket = await asyncio.to_thread(
+                self.store.exchange_desktop_code, code, challenge, self._latest_build
+            )
+        else:
+            token, device = await asyncio.to_thread(
+                self.store.exchange_auth_code, code, challenge, self._latest_build
+            )
         view = await asyncio.to_thread(
             self._device_view, OverlayGrant(device, token), include_builds=True
         )
+        if desktop_web:
+            view["webRedeemTicket"] = ticket
         return _response({**view, "status": "approved", "deviceToken": token})
 
     async def start(self, request: Request) -> JSONResponse:
@@ -437,6 +457,10 @@ class OverlayApi:
         return [
             Route("/api/overlay/auth/start", self.auth_start, methods=["GET"]),
             Route("/api/overlay/auth/exchange", self.auth_exchange, methods=["POST"]),
+            Route("/api/auth/desktop/start", self.desktop_start, methods=["GET"]),
+            Route(
+                "/api/auth/desktop/exchange", self.desktop_exchange, methods=["POST"]
+            ),
             Route("/api/overlay/pairing/start", self.start, methods=["POST"]),
             Route("/api/overlay/pairing/info", self.info, methods=["GET"]),
             Route("/api/overlay/pairing/approve", self.approve, methods=["POST"]),

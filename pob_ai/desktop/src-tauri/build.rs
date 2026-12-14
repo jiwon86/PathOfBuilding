@@ -4,7 +4,8 @@ fn main() {
         tauri_build::Attributes::new().app_manifest(
             tauri_build::AppManifest::new().commands(&[
                 "overlay_get_state",
-                "overlay_read_clipboard_once",
+                "overlay_set_hotkey",
+                "overlay_set_hotkey_recording",
                 "overlay_lookup_economy",
                 "overlay_compare_slots",
                 "overlay_start_google_login",

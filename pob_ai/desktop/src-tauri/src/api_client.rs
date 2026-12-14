@@ -64,6 +64,22 @@ pub struct AuthExchangeApiResponse {
     pub builds: Vec<PairedBuildSummary>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct DesktopAuthExchangeApiResponse {
+    pub status: String,
+    pub device_token: String,
+    pub web_redeem_ticket: String,
+    pub token_id: String,
+    pub device_name: String,
+    pub expires_at: i64,
+    pub user: DeviceUser,
+    pub build: Option<PairedBuildSummary>,
+    #[serde(default)]
+    pub builds: Vec<PairedBuildSummary>,
+}
+
 #[derive(Debug, Clone)]
 pub enum PairingTokenPoll {
     Pending,
@@ -146,6 +162,46 @@ impl OverlayApiClient {
         resp.json::<AuthExchangeApiResponse>()
             .await
             .map_err(|e| format!("로그인 응답 파싱 실패: {e}"))
+    }
+
+    /// 앱 웹 창(`main`) + 오버레이 통합 로그인 코드를 기기 토큰 + 1회용 30초 웹 세션 티켓으로 교환한다.
+    pub async fn exchange_desktop_auth_code(
+        &self,
+        code: &str,
+        code_verifier: &str,
+    ) -> Result<DesktopAuthExchangeApiResponse, String> {
+        let url = self.endpoint("/api/auth/desktop/exchange")?;
+        let resp = self
+            .http
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
+            .json(&json!({
+                "code": code,
+                "codeVerifier": code_verifier,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("앱 로그인 교환 요청 실패: {e}"))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            let err_code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            let msg = body
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("앱 로그인 코드 검증에 실패했습니다.");
+            if err_code == "invalid_grant" {
+                return Err(format!("로그인 코드가 만료되었거나 유효하지 않습니다: {msg}"));
+            }
+            return Err(format!("앱 로그인 완료 실패 (HTTP {status}): {msg}"));
+        }
+
+        resp.json::<DesktopAuthExchangeApiResponse>()
+            .await
+            .map_err(|e| format!("앱 로그인 응답 파싱 실패: {e}"))
     }
 
     pub async fn start_pairing(&self, device_name: &str) -> Result<PairingStartApiResponse, String> {

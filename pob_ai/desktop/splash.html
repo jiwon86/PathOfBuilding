@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>POB AGENT Overlay</title>
+  </head>
+  <body>
+    <div id="splash-card" class="splash-card" aria-label="POB AGENT Overlay 시작 중">
+      <img id="splash-art" class="splash-art" alt="" draggable="false" />
+      <div class="splash-vignette" aria-hidden="true"></div>
+      <div class="splash-sheen" aria-hidden="true"></div>
+      <div class="splash-content">
+        <div class="splash-brand-row">
+          <span class="splash-title">POB AGENT</span>
+          <span class="splash-pill">OVERLAY</span>
+        </div>
+        <div class="splash-sub">
+          인게임에서 <kbd id="splash-hotkey">Ctrl+D</kbd> 로 시세·롤 즉시 확인
+        </div>
+        <div class="splash-bar-track" aria-hidden="true">
+          <div class="splash-bar-fill"></div>
+        </div>
+        <div class="splash-status">시스템 트레이에서 대기 준비 완료</div>
+      </div>
+    </div>
+    <script type="module" src="/src/splash.ts"></script>
+  </body>
+</html>

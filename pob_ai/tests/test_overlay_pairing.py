@@ -22,6 +22,7 @@ from pob_ai.games import GameId
 from pob_ai.web import create_app
 from pob_ai.web.auth_api import AUTH_COOKIE_NAME, GoogleOAuthConfig
 from pob_ai.web.auth_store import AuthStore
+from pob_ai.web.overlay_store import OverlayError
 
 pytestmark = pytest.mark.web
 _ORIGIN = {"Origin": "http://testserver"}
@@ -447,3 +448,62 @@ def test_revoking_a_device_during_worker_start_blocks_comparison(
         finally:
             resume.set()
         assert comparison.result(timeout=15).status_code == 401
+
+
+def test_desktop_migration_keeps_old_google_grants_overlay_only(tmp_path: Path) -> None:
+    state, cookie, app_state, challenge, code = (
+        secrets.token_urlsafe(32) for _ in range(5)
+    )
+    expires = time.time() + 60
+    with closing(sqlite3.connect(tmp_path / "users.sqlite3")) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE users (
+                user_id TEXT PRIMARY KEY NOT NULL, google_sub TEXT UNIQUE NOT NULL,
+                email TEXT NOT NULL, display_name TEXT NOT NULL, avatar_url TEXT,
+                created_at REAL NOT NULL, last_login_at REAL NOT NULL
+            );
+            INSERT INTO users VALUES ('alice', 'sub-a', 'a@example.com', 'Alice', NULL, 1, 1);
+            CREATE TABLE oauth_states (
+                state_hash TEXT PRIMARY KEY NOT NULL, cookie_hash TEXT NOT NULL,
+                code_verifier TEXT NOT NULL, nonce TEXT NOT NULL, next_path TEXT NOT NULL,
+                expires_at REAL NOT NULL, overlay_port INTEGER, overlay_client_state TEXT,
+                overlay_code_challenge TEXT, overlay_device_name TEXT, overlay_app_version TEXT
+            );
+            CREATE TABLE overlay_auth_codes (
+                code_hash TEXT PRIMARY KEY NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                code_challenge TEXT NOT NULL, device_name TEXT NOT NULL, app_version TEXT,
+                expires_at REAL NOT NULL
+            );
+            """
+        )
+        db.execute(
+            """INSERT INTO oauth_states VALUES
+               (?, ?, 'verifier', 'nonce', '/', ?, 54321, ?, ?, 'Laptop', '1.0')""",
+            (
+                sha256(state.encode()).hexdigest(),
+                sha256(cookie.encode()).hexdigest(),
+                expires,
+                app_state,
+                challenge,
+            ),
+        )
+        db.execute(
+            "INSERT INTO overlay_auth_codes VALUES (?, 'alice', ?, 'Laptop', '1.0', ?)",
+            (sha256(code.encode()).hexdigest(), challenge, expires),
+        )
+
+    AuthStore(tmp_path)
+    store = AuthStore(tmp_path)
+    saved = store.consume_oauth_state(state, cookie)
+    assert saved is not None and saved.overlay is not None
+    assert saved.overlay.port == 54321 and saved.overlay.code_challenge == challenge
+    assert saved.overlay.client_state == app_state
+    assert saved.overlay.desktop_web is False
+    with pytest.raises(OverlayError) as denied:
+        store.overlay.exchange_desktop_code(code, challenge, lambda _: None)
+    assert denied.value.code == "invalid_grant"
+    token, device = store.overlay.exchange_auth_code(code, challenge, lambda _: None)
+    assert device.user.user_id == "alice" and device.device_name == "Laptop"
+    assert store.overlay.authenticate(token, touch=False) == device

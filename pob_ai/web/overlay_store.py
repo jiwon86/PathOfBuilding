@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 _PAIR_SECONDS = 600
 _AUTH_CODE_SECONDS = 60
+_CONSENT_SECONDS = 180
+_WEB_TICKET_SECONDS = 30
 _TOKEN_SECONDS = 30 * 24 * 3600
 _POLL_SECONDS = 5
 _CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -45,6 +47,7 @@ class OverlayLogin:
     code_challenge: str
     device_name: str
     app_version: str | None
+    desktop_web: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,29 @@ class OverlayStore:
             )
             """
         )
+        if not any(
+            col["name"] == "desktop_web"
+            for col in db.execute("PRAGMA table_info(overlay_auth_codes)")
+        ):
+            # 배포 직전에 발급된 코드에 웹 로그인 권한을 부여하지 않는다.
+            db.execute(
+                "ALTER TABLE overlay_auth_codes ADD COLUMN desktop_web INTEGER NOT NULL DEFAULT 0"
+            )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS desktop_consents (
+                confirmation_hash TEXT PRIMARY KEY NOT NULL,
+                cookie_hash TEXT NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                port INTEGER NOT NULL,
+                client_state TEXT NOT NULL,
+                code_challenge TEXT NOT NULL,
+                device_name TEXT NOT NULL,
+                app_version TEXT,
+                expires_at REAL NOT NULL
+            )
+            """
+        )
         # 기존 기기는 선택한 빌드를 유지한다. 신규 Google 로그인만 미선택을 허용한다.
         migrate = any(
             col["name"] == "session_id" and col["notnull"]
@@ -165,6 +191,15 @@ class OverlayStore:
             db.execute("DROP TABLE overlay_devices_old")
         db.execute(
             "CREATE INDEX IF NOT EXISTS idx_overlay_device_user ON overlay_devices(user_id, last_used_at DESC)"
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS desktop_web_tickets (
+                ticket_hash TEXT PRIMARY KEY NOT NULL,
+                token_id TEXT NOT NULL UNIQUE REFERENCES overlay_devices(token_id) ON DELETE CASCADE,
+                expires_at REAL NOT NULL
+            )
+            """
         )
 
     def start(self, device_name: str, app_version: str | None) -> dict[str, Any]:
@@ -306,36 +341,121 @@ class OverlayStore:
                 raise _expired_code()
             return self._issue_device(db, user_id, row["device_name"], session_id, now)
 
-    def issue_auth_code(self, user_id: str, login: OverlayLogin) -> str | None:
-        code = secrets.token_urlsafe(32)
+    def begin_consent(
+        self, user_id: str, login: OverlayLogin, cookie: str
+    ) -> str | None:
+        if not login.desktop_web:
+            raise _invalid_grant()
+        confirmation = secrets.token_urlsafe(32)
         with self._write() as db:
             now = time.time()
-            db.execute("DELETE FROM overlay_auth_codes WHERE expires_at <= ?", (now,))
+            db.execute("DELETE FROM desktop_consents WHERE expires_at <= ?", (now,))
             issued = db.execute(
                 """
-                INSERT INTO overlay_auth_codes
-                    (code_hash, user_id, code_challenge, device_name, app_version, expires_at)
-                SELECT ?, user_id, ?, ?, ?, ? FROM users WHERE user_id = ? AND status = 'active'
+                INSERT INTO desktop_consents
+                    (confirmation_hash, cookie_hash, user_id, port, client_state, code_challenge,
+                     device_name, app_version, expires_at)
+                SELECT ?, ?, user_id, ?, ?, ?, ?, ?, ? FROM users WHERE user_id = ? AND status = 'active'
                 """,
                 (
-                    self._hash(code),
+                    self._hash(confirmation),
+                    self._hash(cookie),
+                    login.port,
+                    login.client_state,
                     login.code_challenge,
                     login.device_name,
                     login.app_version,
-                    now + _AUTH_CODE_SECONDS,
+                    now + _CONSENT_SECONDS,
                     user_id,
                 ),
             )
-            return code if issued.rowcount else None
+            return confirmation if issued.rowcount else None
+
+    def decide_consent(
+        self, confirmation: str, cookie: str, *, approve: bool
+    ) -> tuple[OverlayLogin, str | None] | None:
+        with self._write() as db:
+            row = db.execute(
+                """
+                DELETE FROM desktop_consents
+                WHERE confirmation_hash = ? AND cookie_hash = ? AND expires_at > ?
+                RETURNING *
+                """,
+                (self._hash(confirmation), self._hash(cookie), time.time()),
+            ).fetchone()
+            if row is None:
+                return None
+            login = OverlayLogin(
+                port=row["port"],
+                client_state=row["client_state"],
+                code_challenge=row["code_challenge"],
+                device_name=row["device_name"],
+                app_version=row["app_version"],
+                desktop_web=True,
+            )
+            code = self._insert_code(db, row["user_id"], login) if approve else None
+            return login, code
+
+    def issue_auth_code(self, user_id: str, login: OverlayLogin) -> str | None:
+        if login.desktop_web:
+            raise _invalid_grant()
+        with self._write() as db:
+            return self._insert_code(db, user_id, login)
+
+    def _insert_code(
+        self, db: sqlite3.Connection, user_id: str, login: OverlayLogin
+    ) -> str | None:
+        code = secrets.token_urlsafe(32)
+        now = time.time()
+        db.execute("DELETE FROM overlay_auth_codes WHERE expires_at <= ?", (now,))
+        issued = db.execute(
+            """
+            INSERT INTO overlay_auth_codes
+                (code_hash, user_id, code_challenge, device_name, app_version, expires_at, desktop_web)
+            SELECT ?, user_id, ?, ?, ?, ?, ? FROM users WHERE user_id = ? AND status = 'active'
+            """,
+            (
+                self._hash(code),
+                login.code_challenge,
+                login.device_name,
+                login.app_version,
+                now + _AUTH_CODE_SECONDS,
+                login.desktop_web,
+                user_id,
+            ),
+        )
+        return code if issued.rowcount else None
 
     def exchange_auth_code(
         self, code: str, challenge: str, select_build: Callable[[str], str | None]
     ) -> tuple[str, OverlayDevice]:
+        token, device, _ = self._exchange_code(
+            code, challenge, select_build, desktop_web=False
+        )
+        return token, device
+
+    def exchange_desktop_code(
+        self, code: str, challenge: str, select_build: Callable[[str], str | None]
+    ) -> tuple[str, OverlayDevice, str]:
+        token, device, ticket = self._exchange_code(
+            code, challenge, select_build, desktop_web=True
+        )
+        assert ticket is not None
+        return token, device, ticket
+
+    def _exchange_code(
+        self,
+        code: str,
+        challenge: str,
+        select_build: Callable[[str], str | None],
+        *,
+        desktop_web: bool,
+    ) -> tuple[str, OverlayDevice, str | None]:
         digest = self._hash(code)
         with self._read() as db:
             row = db.execute(
-                "SELECT * FROM overlay_auth_codes WHERE code_hash = ? AND expires_at > ?",
-                (digest, time.time()),
+                "SELECT * FROM overlay_auth_codes WHERE code_hash = ? AND desktop_web = ? AND expires_at > ?",
+                (digest, desktop_web, time.time()),
             ).fetchone()
         if row is None or not hmac.compare_digest(row["code_challenge"], challenge):
             raise _invalid_grant()
@@ -348,13 +468,56 @@ class OverlayStore:
             consumed = db.execute(
                 """
                 DELETE FROM overlay_auth_codes
-                WHERE code_hash = ? AND user_id = ? AND code_challenge = ? AND expires_at > ?
+                WHERE code_hash = ? AND user_id = ? AND code_challenge = ? AND desktop_web = ? AND expires_at > ?
                 """,
-                (digest, user_id, challenge, now),
+                (digest, user_id, challenge, desktop_web, now),
             )
             if not consumed.rowcount:
                 raise _invalid_grant()
-            return self._issue_device(db, user_id, row["device_name"], session_id, now)
+            token, device = self._issue_device(
+                db, user_id, row["device_name"], session_id, now
+            )
+            ticket = None
+            if desktop_web:
+                ticket = secrets.token_urlsafe(32)
+                db.execute(
+                    "DELETE FROM desktop_web_tickets WHERE expires_at <= ?", (now,)
+                )
+                db.execute(
+                    "INSERT INTO desktop_web_tickets (ticket_hash, token_id, expires_at) VALUES (?, ?, ?)",
+                    (self._hash(ticket), device.token_id, now + _WEB_TICKET_SECONDS),
+                )
+            return token, device, ticket
+
+    def consume_web_ticket(
+        self, db: sqlite3.Connection, ticket: str, now: float
+    ) -> str | None:
+        """웹 세션 발급과 같은 트랜잭션에서 유효한 기기의 티켓을 소진한다."""
+        row = db.execute(
+            """
+            DELETE FROM desktop_web_tickets WHERE ticket_hash = ? AND expires_at > ?
+            RETURNING token_id
+            """,
+            (self._hash(ticket), now),
+        ).fetchone()
+        if row is None:
+            return None
+        device = db.execute(
+            _DEVICE_QUERY + " AND d.token_id = ?", (now, row["token_id"])
+        ).fetchone()
+        return device["user_id"] if device else None
+
+    @staticmethod
+    def revoke_pending_web(db: sqlite3.Connection, user_id: str) -> None:
+        db.execute("DELETE FROM desktop_consents WHERE user_id = ?", (user_id,))
+        db.execute(
+            "DELETE FROM overlay_auth_codes WHERE user_id = ? AND desktop_web = 1",
+            (user_id,),
+        )
+        db.execute(
+            "DELETE FROM desktop_web_tickets WHERE token_id IN (SELECT token_id FROM overlay_devices WHERE user_id = ?)",
+            (user_id,),
+        )
 
     def _issue_device(
         self,
@@ -440,6 +603,9 @@ class OverlayStore:
 
     @staticmethod
     def revoke_all(db: sqlite3.Connection, user_id: str) -> bool:
+        consents = db.execute(
+            "DELETE FROM desktop_consents WHERE user_id = ?", (user_id,)
+        )
         codes = db.execute(
             "DELETE FROM overlay_auth_codes WHERE user_id = ?", (user_id,)
         )
@@ -450,7 +616,9 @@ class OverlayStore:
         devices = db.execute(
             "DELETE FROM overlay_devices WHERE user_id = ?", (user_id,)
         )
-        return bool(codes.rowcount or pairings.rowcount or devices.rowcount)
+        return bool(
+            consents.rowcount or codes.rowcount or pairings.rowcount or devices.rowcount
+        )
 
     def revoke(self, user_id: str, token_id: str | None = None) -> bool:
         with self._write() as db:

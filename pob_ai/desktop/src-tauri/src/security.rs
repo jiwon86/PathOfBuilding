@@ -330,6 +330,14 @@ mod tests {
         ));
         assert!(!is_allowed_main_webview_url(
             origin,
+            &Url::parse("https://pobagent.com/api/auth/desktop/start?port=54321").unwrap()
+        ));
+        assert!(!is_allowed_main_webview_url(
+            origin,
+            &Url::parse("https://pobagent.com/api/auth/desktop/redeem").unwrap()
+        ));
+        assert!(!is_allowed_main_webview_url(
+            origin,
             &Url::parse("https://pobagent.com/api/overlay/auth/start?port=54321").unwrap()
         ));
         assert!(!is_allowed_main_webview_url(

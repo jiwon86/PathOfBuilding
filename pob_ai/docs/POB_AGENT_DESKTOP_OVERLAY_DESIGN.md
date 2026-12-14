@@ -46,10 +46,12 @@ flowchart LR
   subgraph UserPC["사용자 PC (Tauri 2 · Windows)"]
     Rust["Rust 코어 (단일 네트워크·보안 주체)<br/>트레이 · 수동 단축키 · 1회 클립보드 읽기<br/>크기 제한 · 비아이템 폐기 · OS 보안 저장소(DPAPI)<br/>고정 HTTPS 요청 (원격 CORS 완화 금지)"]
     Overlay["로컬 번들 전용 오버레이 창 (label: overlay)<br/>최소 허용 커맨드만 바인딩 · Three.js/트리 미로드<br/>TS 공용 파서 · 비교 조건 카드 · 후보 3개 고정"]
-    MainWin["선택적 메인 창 (label: main · remote capability 0)<br/>1차: 공개 탐색 전용 (인증·로그인은 시스템 브라우저)"]
-    Browser["시스템 기본 브라우저<br/>Google OAuth 로그인 · 기기 페어링 승인<br/>인증 필요한 풀 워크스페이스 편집·저장"]
+    MainWin["메인 웹 창 (label: main · remote capability 0)<br/>승인 후 독립적인 웹 세션 사용"]
+    Browser["시스템 기본 브라우저<br/>Google 계정 선택 · 데스크톱 연결 승인"]
     Rust -- "지정 창(overlay)에만 최소 DTO 전달" --> Overlay
-    Rust -. "RFC 8628형 1회 승인 · 시스템 브라우저 열기" .-> Browser
+    Rust -. "시스템 브라우저 열기" .-> Browser
+    Browser -. "루프백으로 일회용 코드 전달" .-> Rust
+    Rust -. "메인 창 로그인에 한해 30초짜리 티켓 쿠키 설정" .-> MainWin
   end
 
   subgraph Server["OCI 오사카 운영 서버 (pobagent.com)"]
@@ -63,7 +65,8 @@ flowchart LR
   Rust -- "1) 구조화 ID 기반 시세 조회 (GET)" --> Econ
   Rust -- "2) 명시적 비교 요청 (POST · 제한 액세스 자격)" --> Guard
   Guard --> Norm --> Engine
-  Browser -- "표준 웹 OAuth·세션 쿠키" --> Guard
+  Browser -- "Google OAuth 및 사용자 동의" --> Guard
+  MainWin -- "티켓을 웹 세션 쿠키로 교환" --> Guard
 ```
 
 ### 자산 보호의 정직한 경계
@@ -75,11 +78,11 @@ flowchart LR
 ## 3. Tauri 2 창 격리 & Google OAuth 보안 설계 (릴리스 차단 이슈 해결)
 
 ### Google OAuth 금지 정책 대응 (임베디드 WebView2 로그인 금지)
-- Google OAuth 정책은 앱이 제어하는 임베디드 브라우저(WebView2 등) 내 로그인을 금지하며, 현 `pob_ai/web/auth_api.py:246–316`은 브라우저별 `state` 쿠키를 검증한다. 또한 WebView2 프로필과 사용자 시스템 브라우저 간 쿠키 공유를 전제할 수 없다.
+- [Google OAuth 정책](https://developers.google.com/identity/protocols/oauth2/policies#browsers)에 따라 Google 인증은 시스템 브라우저에서 수행한다. 서버가 브라우저별 `state` 쿠키를 검증한다. WebView2와 시스템 브라우저는 각각의 웹 세션을 유지한다.
 - **확정 구조:**
   1. 오버레이는 시스템 기본 브라우저에서 Google 계정을 선택하고 로컬 앱으로 돌아온다. 기존 기기 코드 방식도 시스템 브라우저를 사용한다.
-  2. **1차 `main` WebView 창은 공개 탐색(DB·가이드·비로그인 체험) 전용**으로 두고, 인증이 필요한 풀 워크스페이스 편집/저장은 시스템 브라우저로 연다.
-  3. **비교 위임 토큰으로 원격 `main` 웹의 전체 세션 권한을 열지 않는다.** 완전 로그인 데스크톱 래퍼는 별도 사용자 동의·1회 세션 인계·로그아웃 연동 검증을 후속 마일스톤으로 분리한다.
+  2. 메인 창에서 로그인을 시작하면 시스템 브라우저가 계정과 권한을 표시한다. 사용자가 승인하면 앱의 웹 창과 오버레이를 해당 계정에 연결한다. 이 과정에서 외부 브라우저의 로그인 상태나 게스트 빌드 소유권을 바꾸지 않는다.
+  3. 오버레이 전용 기기 토큰과 코드에는 웹 로그인 권한이 없다. 서버는 최초 요청부터 교환까지 두 종류의 코드를 구분한다.
 
 ### Tauri 2 Capability & IPC 최소 권한 원칙
 - **오버레이 창(`overlay`)은 원격 URL(`/overlay`)이 아니라 로컬 번들 전용 엔트리로 고정**한다.
@@ -143,6 +146,11 @@ flowchart LR
   1. Rust가 임시 루프백 포트를 열고 요청마다 새로운 state와 PKCE 검증값을 생성한다. 시스템 브라우저에서 `GET /api/overlay/auth/start`를 열 때 포트, 앱 state, S256 챌린지와 방식, 일반 기기 이름, 앱 버전을 전달한다. 검증값 원문은 Rust에 보관한다.
   2. 서버가 별도의 Google state와 PKCE를 생성하고 계정 선택을 요청한다. 기존 `/api/auth/google/callback`에서 브라우저 쿠키와 일회용 state를 확인한 후 `http://127.0.0.1:{port}/callback`으로 앱 state와 60초 유효한 일회용 교환 코드 또는 오류를 돌려보낸다. 웹 로그인 세션과 게스트 빌드 소유권은 유지한다.
   3. Rust가 앱 state를 확인한 후 `POST /api/overlay/auth/exchange`에 코드와 검증값을 보낸다. 서버는 검증에 성공하면 코드를 한 번만 소비하고 `overlay:compare` 권한의 기기 토큰을 발급한다. 기본 선택은 계정에서 최근 수정한 빌드다. 저장한 빌드가 없으면 로그인과 기기 조회는 가능하고, 소유 빌드를 선택할 때까지 비교는 `403 build_unavailable`로 거부한다.
+- **메인 창에서 시작하는 로그인**
+  1. Rust가 시스템 브라우저로 `GET /api/auth/desktop/start`를 연다. 루프백과 PKCE 파라미터는 오버레이와 같다. 돌아갈 경로는 앱에 보관한다.
+  2. Google 인증 후 서버는 계정의 전체 웹 권한과 HUD의 비교 권한을 표시한다. `POST /api/auth/desktop/confirm`에서 동일 출처, 쿠키, 일회용 동의 값을 확인한다. 승인하면 60초짜리 코드를 루프백으로 전송하고, 거절하면 취소 결과만 전달한다.
+  3. Rust가 `POST /api/auth/desktop/exchange`에 코드와 검증값을 보내 기기 토큰과 일회용 `webRedeemTicket`을 받는다. [URL 기록 노출](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.3)을 피하기 위해 티켓은 메인 창의 `pob_desktop_redeem` 쿠키에만 설정한다. 유효 시간은 30초이고 경로는 `/api/auth/desktop/redeem`이다.
+  4. 메인 창이 쿼리 없이 이 경로로 이동하면 서버는 기기와 계정이 유효한지 확인하고 티켓 소진과 웹 세션 생성을 같은 트랜잭션으로 처리한다. 티켓 쿠키를 지우고 성공하면 `pob_user_session` 쿠키와 함께 `/`로, 실패하면 `/?auth_error=invalid_state`로 보낸다. 웹 로그아웃은 해당 창의 웹 세션을 종료한다. 오버레이는 기기 관리에서 별도로 해지한다.
 - **기존 기기 코드 페어링**은 `RFC 8628` 방식의 별도 승인 절차를 유지한다.
   1. Rust가 페어링 시작 요청 → 서버가 **비공개 기기 검증값**과 **화면 표시용 단기 코드**를 분리 발급.
   2. 시스템 브라우저에서 사용자가 로그인된 계정·기기 코드·대상 빌드·`overlay:compare` 권한을 확인하고 **동일 출처 CSRF 검증 승인**.
@@ -174,5 +182,5 @@ flowchart LR
 ### 후속 마일스톤 (1차 통과 후 검토)
 - 후보 매물 3개 로컬 핀 고정 + 호가/보완 비용 비교
 - `Weapon 2`(보조손)·양손/무기 세트 교체·능력치 요구치 역산
-- `main` WebView 인증 세션 1회 인계(별도 동의·로그아웃 검증 포함)
+- Windows 설치본에서 계정 전환, 메인 창 로그인과 로그아웃, 오버레이 기기 해지 동작 검증
 - 설치 바이너리 코드 서명 + Tauri 업데이트 서명 기반 공개 릴리스

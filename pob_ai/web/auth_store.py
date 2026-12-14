@@ -228,6 +228,7 @@ class AuthStore:
                 ("overlay_code_challenge", "TEXT"),
                 ("overlay_device_name", "TEXT"),
                 ("overlay_app_version", "TEXT"),
+                ("desktop_web", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in state_cols:
                     db.execute(
@@ -278,8 +279,8 @@ class AuthStore:
                 INSERT INTO oauth_states
                     (state_hash, cookie_hash, code_verifier, nonce, next_path, expires_at,
                      overlay_port, overlay_client_state, overlay_code_challenge,
-                     overlay_device_name, overlay_app_version)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     overlay_device_name, overlay_app_version, desktop_web)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     hash_secret(state),
@@ -293,6 +294,7 @@ class AuthStore:
                     overlay.code_challenge if overlay else None,
                     overlay.device_name if overlay else None,
                     overlay.app_version if overlay else None,
+                    overlay.desktop_web if overlay else False,
                 ),
             )
         return state, cookie_token
@@ -317,7 +319,7 @@ class AuthStore:
                 DELETE FROM oauth_states
                 WHERE state_hash = ? AND cookie_hash = ? AND expires_at > ?
                 RETURNING code_verifier, nonce, next_path, overlay_port, overlay_client_state,
-                          overlay_code_challenge, overlay_device_name, overlay_app_version
+                          overlay_code_challenge, overlay_device_name, overlay_app_version, desktop_web
                 """,
                 (state_hash, cookie_hash, ts),
             ).fetchone()
@@ -332,6 +334,7 @@ class AuthStore:
                 code_challenge=row["overlay_code_challenge"],
                 device_name=row["overlay_device_name"],
                 app_version=row["overlay_app_version"],
+                desktop_web=bool(row["desktop_web"]),
             )
         return OAuthStateRecord(
             code_verifier=row["code_verifier"],
@@ -428,30 +431,42 @@ class AuthStore:
     def create_session(self, user_id: str, *, now: float | None = None) -> str:
         """새 로그인 세션 토큰을 발급하고 해시만 저장한다."""
         ts = time.time() if now is None else now
+        with self._write() as db:
+            return self._create_session(db, user_id, ts)
+
+    def redeem_desktop_ticket(self, ticket: str) -> str | None:
+        with self._write() as db:
+            now = time.time()
+            user_id = self.overlay.consume_web_ticket(db, ticket, now)
+            if user_id is None:
+                return None
+            return self._create_session(db, user_id, now)
+
+    @staticmethod
+    def _create_session(db: sqlite3.Connection, user_id: str, ts: float) -> str:
         token = secrets.token_urlsafe(32)
         token_hash = hash_secret(token)
-        with self._write() as db:
-            db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (ts,))
-            db.execute(
-                """
-                INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at, last_seen_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (token_hash, user_id, ts, ts + AUTH_SESSION_LIFETIME_SECONDS, ts),
+        db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (ts,))
+        db.execute(
+            """
+            INSERT INTO auth_sessions (token_hash, user_id, created_at, expires_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (token_hash, user_id, ts, ts + AUTH_SESSION_LIFETIME_SECONDS, ts),
+        )
+        # 계정당 오래된 기기 세션을 정리해 테이블 비대화를 막는다.
+        db.execute(
+            """
+            DELETE FROM auth_sessions
+            WHERE user_id = ? AND token_hash IN (
+                SELECT token_hash FROM auth_sessions
+                WHERE user_id = ?
+                ORDER BY last_seen_at DESC
+                LIMIT -1 OFFSET ?
             )
-            # 계정당 오래된 기기 세션을 정리해 테이블 비대화를 막는다.
-            db.execute(
-                """
-                DELETE FROM auth_sessions
-                WHERE user_id = ? AND token_hash IN (
-                    SELECT token_hash FROM auth_sessions
-                    WHERE user_id = ?
-                    ORDER BY last_seen_at DESC
-                    LIMIT -1 OFFSET ?
-                )
-                """,
-                (user_id, user_id, _MAX_SESSIONS_PER_USER),
-            )
+            """,
+            (user_id, user_id, _MAX_SESSIONS_PER_USER),
+        )
         return token
 
     def get_user_by_token(
@@ -786,6 +801,7 @@ class AuthStore:
             ).fetchone()
             if exists is None:
                 return False, 0
+            self.overlay.revoke_pending_web(db, user_id)
             deleted = db.execute(
                 "DELETE FROM auth_sessions WHERE user_id = ?", (user_id,)
             ).rowcount

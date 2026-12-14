@@ -1,17 +1,25 @@
 // POB AGENT Desktop & Overlay Tauri 2 런타임 코어:
-// - 시스템 트레이 + 수동 전역 단축키(Ctrl+Shift+D) 1회 클립보드 읽기
+// - 시작 시 중앙 POB AGENT 썸네일 스플래시 애니메이션 후 시스템 트레이로 자동 이동
+// - 사용자 커스텀 전역 단축키(기본 Ctrl+D): 게임 포커스 상태에서 Ctrl+Alt+C(폴백 Ctrl+C) 자동 복사 후 파싱·표시
 // - 지정 창("overlay") 전용 emit_to 전달 및 매 커맨드 호출 창 라벨 검증
-// - 원격 공개 탐색 창("main")은 capability 0 + 내비게이션 가드(인증/외부 URL 차단)
+// - 원격 앱 창("main")은 capability 0 + 내비게이션 가드(시스템 브라우저 RFC 8252 OAuth + 1회용 HttpOnly 쿠키 세션 승계)
 
 mod api_client;
+mod hotkey;
 mod loopback_auth;
 mod security;
 
 use api_client::{OverlayApiClient, OverlayCompareOutcome, PairedBuildSummary, PairingTokenPoll};
+use hotkey::{
+    parse_hotkey_string, synthesize_poe_copy_and_wait, CopySynthResult, HotkeySettingsStore,
+    DEFAULT_HOTKEY_TEXT,
+};
 use loopback_auth::{
-    bind_loopback_listener, build_google_login_url, describe_callback_error, generate_pkce_session,
-    parse_callback_request, read_http_head, write_html_result, write_plain_status,
-    LoopbackCallback, LoopbackParseOutcome, LOOPBACK_TIMEOUT_SECS, MAX_STRAY_REQUESTS,
+    bind_loopback_listener, build_desktop_redeem_cookie, build_desktop_web_login_url,
+    build_google_login_url, describe_callback_error, generate_pkce_session, parse_callback_request,
+    read_http_head, sanitize_safe_return_path, write_html_result, write_plain_status,
+    LoopbackCallback, LoopbackParseOutcome, DESKTOP_REDEEM_PATH, LOOPBACK_TIMEOUT_SECS,
+    MAX_STRAY_REQUESTS,
 };
 use security::{
     build_verified_pairing_url, is_allowed_main_webview_url, resolve_api_origin,
@@ -19,31 +27,59 @@ use security::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::webview::PageLoadEvent;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{oneshot, Mutex};
 use url::Url;
 
 const OVERLAY_LABEL: &str = "overlay";
+const SPLASH_LABEL: &str = "splash";
 const MAIN_LABEL: &str = "main";
-const DEFAULT_HOTKEY_TEXT: &str = "Ctrl+Shift+D";
+const TRAY_ID: &str = "pob-agent-tray";
 
 struct PendingPairing {
     device_code: String,
     user_code: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopRedeemStage {
+    /// 1회용 `/api/auth/desktop/redeem` 내비게이션 시작 대기
+    Armed,
+    /// `/api/auth/desktop/redeem` 요청이 통과되어 서버 302 리다이렉트(`/` 또는 `/?auth_error=...`)를 대기 중
+    Redeeming,
+    /// 서버 302가 정확한 `/` (쿼리 없음)로 이동한 것이 `on_navigation`/`Started`에서 확인됨
+    RedirectedHome,
+}
+
+struct PendingDesktopRedeem {
+    stage: DesktopRedeemStage,
+    return_path: Option<String>,
+    completion_tx: Option<oneshot::Sender<Result<Option<String>, String>>>,
+}
+
 pub struct AppState {
     api: OverlayApiClient,
     store: DeviceTokenStore,
+    hotkey_store: HotkeySettingsStore,
+    active_hotkey: StdMutex<(Shortcut, String)>,
+    hotkey_paused: AtomicBool,
+    capture_in_flight: AtomicBool,
+    tray_show_item: StdMutex<Option<MenuItem<tauri::Wry>>>,
     pending_pairing: Mutex<Option<PendingPairing>>,
     pending_google_login: Mutex<Option<oneshot::Sender<()>>>,
+    pending_desktop_redeem: StdMutex<Option<PendingDesktopRedeem>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,10 +154,37 @@ fn default_device_name() -> String {
     format!("POB AGENT Overlay ({host})")
 }
 
+fn current_hotkey_text(state: &AppState) -> String {
+    state
+        .active_hotkey
+        .lock()
+        .map(|g| g.1.clone())
+        .unwrap_or_else(|_| DEFAULT_HOTKEY_TEXT.to_string())
+}
+
+fn current_hotkey_pair(state: &AppState) -> (Shortcut, String) {
+    state
+        .active_hotkey
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| parse_hotkey_string(DEFAULT_HOTKEY_TEXT).expect("default hotkey"))
+}
+
+fn sync_tray_hotkey_labels(app: &AppHandle, state: &AppState, hotkey_text: &str) {
+    if let Ok(guard) = state.tray_show_item.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(format!("오버레이 열기 ({hotkey_text})"));
+        }
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(format!("POB AGENT Overlay ({hotkey_text})")));
+    }
+}
+
 async fn fetch_connection_state(state: &AppState) -> OverlayConnectionState {
     let base = OverlayConnectionState {
         api_origin: state.api.origin().to_string(),
-        hotkey: DEFAULT_HOTKEY_TEXT.to_string(),
+        hotkey: current_hotkey_text(state),
         paired: false,
         user_name: None,
         device_name: None,
@@ -183,7 +246,249 @@ fn show_overlay_window(app: &AppHandle) {
     }
 }
 
-fn capture_clipboard_once(app: &AppHandle) -> ClipboardCapturePayload {
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(MAIN_LABEL) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn check_auth_error_query(url: &Url) -> Option<String> {
+    for (k, v) in url.query_pairs() {
+        if k == "auth_error" {
+            return Some(v.into_owned());
+        }
+    }
+    None
+}
+
+fn describe_redeem_error(err_code: &str) -> String {
+    match err_code {
+        "invalid_state" => {
+            "앱 세션 교환 티켓이 만료되었거나 유효하지 않습니다. 다시 로그인해 주세요.".into()
+        }
+        "suspended" => "정지된 계정이라 POB AGENT 앱에 로그인할 수 없습니다.".into(),
+        other => format!("앱 세션 연결 중 오류가 발생했습니다 ({other})."),
+    }
+}
+
+fn disarm_pending_desktop_redeem(
+    pending_slot: &StdMutex<Option<PendingDesktopRedeem>>,
+    err_message: Option<String>,
+) {
+    let taken = pending_slot.lock().ok().and_then(|mut g| g.take());
+    if let (Some(pending), Some(msg)) = (taken, err_message) {
+        if let Some(tx) = pending.completion_tx {
+            let _ = tx.send(Err(msg));
+        }
+    }
+}
+
+/// `on_navigation` 단계에서 데스크톱 세션 교환(`Armed -> Redeeming -> RedirectedHome`) 전이를 처리한다.
+/// - `Some(allow)`: 내비게이션 허용 여부를 즉시 확정
+/// - `None`: 현재 내비게이션이 redeem 전이와 무관하므로 일반 가드 로직으로 계속 진행
+fn handle_redeem_navigation(
+    pending_slot: &StdMutex<Option<PendingDesktopRedeem>>,
+    guard_origin: &str,
+    next_url: &Url,
+) -> Option<bool> {
+    let same_origin = next_url.origin().ascii_serialization() == guard_origin;
+    let mut notify_err: Option<(Option<oneshot::Sender<Result<Option<String>, String>>>, String)> =
+        None;
+    let decision;
+
+    {
+        let Ok(mut guard) = pending_slot.lock() else {
+            return None;
+        };
+        let Some(stage) = guard.as_ref().map(|p| p.stage) else {
+            return None;
+        };
+
+        match stage {
+            DesktopRedeemStage::Armed => {
+                if same_origin
+                    && next_url.path() == DESKTOP_REDEEM_PATH
+                    && next_url.query().is_none()
+                    && next_url.fragment().is_none()
+                {
+                    if let Some(pending) = guard.as_mut() {
+                        pending.stage = DesktopRedeemStage::Redeeming;
+                    }
+                    decision = Some(true);
+                } else {
+                    decision = None;
+                }
+            }
+            DesktopRedeemStage::Redeeming => {
+                if !same_origin {
+                    let pending = guard.take().expect("checked above");
+                    notify_err = Some((
+                        pending.completion_tx,
+                        "앱 세션 교환 리다이렉트가 허용되지 않은 출처로 이동해 차단했습니다."
+                            .into(),
+                    ));
+                    decision = Some(false);
+                } else if next_url.path() == "/" {
+                    // UI(App.tsx)가 마운트 직후 `auth_error` 쿼리를 replaceState로 제거하므로,
+                    // 문서 로드 이전(`on_navigation`)에 `auth_error`를 즉시 실패로 확정해야 한다.
+                    if let Some(err_code) = check_auth_error_query(next_url) {
+                        let pending = guard.take().expect("checked above");
+                        notify_err = Some((pending.completion_tx, describe_redeem_error(&err_code)));
+                        decision = Some(true);
+                    } else if next_url.query().is_none() && next_url.fragment().is_none() {
+                        if let Some(pending) = guard.as_mut() {
+                            pending.stage = DesktopRedeemStage::RedirectedHome;
+                        }
+                        decision = Some(true);
+                    } else {
+                        let pending = guard.take().expect("checked above");
+                        notify_err = Some((
+                            pending.completion_tx,
+                            "앱 세션 교환 후 예상하지 못한 경로로 이동했습니다.".into(),
+                        ));
+                        decision = Some(true);
+                    }
+                } else if !is_allowed_main_webview_url(guard_origin, next_url) {
+                    let pending = guard.take().expect("checked above");
+                    notify_err = Some((
+                        pending.completion_tx,
+                        "앱 세션 교환 리다이렉트가 허용되지 않은 경로로 이동해 차단했습니다."
+                            .into(),
+                    ));
+                    decision = Some(false);
+                } else {
+                    decision = None;
+                }
+            }
+            DesktopRedeemStage::RedirectedHome => {
+                if same_origin && next_url.path() == "/" {
+                    if let Some(err_code) = check_auth_error_query(next_url) {
+                        let pending = guard.take().expect("checked above");
+                        notify_err = Some((pending.completion_tx, describe_redeem_error(&err_code)));
+                    }
+                }
+                decision = None;
+            }
+        }
+    }
+
+    if let Some((Some(tx), msg)) = notify_err {
+        let _ = tx.send(Err(msg));
+    }
+    decision
+}
+
+/// `on_page_load(Started / Finished)`에서 데스크톱 세션 교환 완료·실패를 엄격히 판정한다.
+/// 임의 동일 오리진 `Finished`를 성공으로 보지 않고, 정확한 `/` 이동(`RedirectedHome`) 후에만 완료한다.
+fn handle_redeem_page_load(
+    pending_slot: &StdMutex<Option<PendingDesktopRedeem>>,
+    load_origin: &str,
+    event: PageLoadEvent,
+    loaded_url: &Url,
+) {
+    if loaded_url.origin().ascii_serialization() != load_origin {
+        return;
+    }
+
+    let completion: Option<(
+        Option<oneshot::Sender<Result<Option<String>, String>>>,
+        Result<Option<String>, String>,
+    )> = {
+        let Ok(mut guard) = pending_slot.lock() else {
+            return;
+        };
+        let Some(stage) = guard.as_ref().map(|p| p.stage) else {
+            return;
+        };
+
+        match (stage, event) {
+            (DesktopRedeemStage::Armed, _) => None,
+            (DesktopRedeemStage::Redeeming, PageLoadEvent::Started) => {
+                if loaded_url.path() == "/" {
+                    if let Some(err_code) = check_auth_error_query(loaded_url) {
+                        let pending = guard.take().expect("checked above");
+                        Some((pending.completion_tx, Err(describe_redeem_error(&err_code))))
+                    } else if loaded_url.query().is_none() && loaded_url.fragment().is_none() {
+                        if let Some(pending) = guard.as_mut() {
+                            pending.stage = DesktopRedeemStage::RedirectedHome;
+                        }
+                        None
+                    } else {
+                        let pending = guard.take().expect("checked above");
+                        Some((
+                            pending.completion_tx,
+                            Err("앱 세션 교환 후 예상하지 못한 경로로 이동했습니다.".into()),
+                        ))
+                    }
+                } else {
+                    None
+                }
+            }
+            (DesktopRedeemStage::Redeeming, PageLoadEvent::Finished) => {
+                if loaded_url.path() == DESKTOP_REDEEM_PATH {
+                    let pending = guard.take().expect("checked above");
+                    Some((
+                        pending.completion_tx,
+                        Err("서버에서 앱 세션 쿠키를 발급하지 못했습니다. 다시 시도해 주세요.".into()),
+                    ))
+                } else if loaded_url.path() == "/" {
+                    if let Some(err_code) = check_auth_error_query(loaded_url) {
+                        let pending = guard.take().expect("checked above");
+                        Some((pending.completion_tx, Err(describe_redeem_error(&err_code))))
+                    } else {
+                        // `Redeeming -> RedirectedHome`을 거치지 않은 이전 페이지의 잔여 `Finished`는 무시한다.
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            (DesktopRedeemStage::RedirectedHome, PageLoadEvent::Started) => {
+                if loaded_url.path() == "/" {
+                    if let Some(err_code) = check_auth_error_query(loaded_url) {
+                        let pending = guard.take().expect("checked above");
+                        return {
+                            drop(guard);
+                            if let Some(tx) = pending.completion_tx {
+                                let _ = tx.send(Err(describe_redeem_error(&err_code)));
+                            }
+                        };
+                    }
+                }
+                None
+            }
+            (DesktopRedeemStage::RedirectedHome, PageLoadEvent::Finished) => {
+                if loaded_url.path() == "/" {
+                    let pending = guard.take().expect("checked above");
+                    if let Some(err_code) = check_auth_error_query(loaded_url) {
+                        Some((pending.completion_tx, Err(describe_redeem_error(&err_code))))
+                    } else if loaded_url.query().is_none() {
+                        Some((pending.completion_tx, Ok(pending.return_path)))
+                    } else {
+                        Some((
+                            pending.completion_tx,
+                            Err("앱 세션 교환 후 예상하지 못한 경로로 이동했습니다.".into()),
+                        ))
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    };
+
+    if let Some((Some(tx), outcome)) = completion {
+        let _ = tx.send(outcome);
+    }
+}
+
+fn capture_clipboard_after_synth(
+    app: &AppHandle,
+    hotkey_text: &str,
+    synth_res: CopySynthResult,
+) -> ClipboardCapturePayload {
     match app.clipboard().read_text() {
         Ok(raw) => match validate_poe_clipboard(&raw) {
             Ok(valid) => ClipboardCapturePayload {
@@ -192,7 +497,11 @@ fn capture_clipboard_once(app: &AppHandle) -> ClipboardCapturePayload {
             },
             Err(reason) => ClipboardCapturePayload {
                 text: None,
-                rejected_reason: Some(reason),
+                rejected_reason: Some(if synth_res == CopySynthResult::Unchanged {
+                    format!("게임에서 아이템 위에 마우스를 올린 상태에서 {hotkey_text}를 눌러 주세요.")
+                } else {
+                    reason
+                }),
             },
         },
         Err(err) => ClipboardCapturePayload {
@@ -202,39 +511,464 @@ fn capture_clipboard_once(app: &AppHandle) -> ClipboardCapturePayload {
     }
 }
 
-/// 원격 공개 탐색 전용 `main` 창을 연다(remote capability 0 + OAuth/외부 도메인 내비게이션 차단).
-fn open_public_main_window(app: &AppHandle, api_origin: &str) {
+/// 앱 시작 시 화면 중앙에 POB AGENT 썸네일 스플래시를 띄운 뒤 시스템 트레이 방향(우측 하단)으로
+/// 부드럽게 이동하며 사라지게 한다.
+fn spawn_startup_splash(app: &AppHandle, hotkey_text: &str) {
+    let init_script = format!(
+        "window.__POB_SPLASH_HOTKEY__ = {};",
+        serde_json::to_string(hotkey_text).unwrap_or_else(|_| "\"Ctrl+D\"".into())
+    );
+    let win = match WebviewWindowBuilder::new(
+        app,
+        SPLASH_LABEL,
+        WebviewUrl::App("splash.html".into()),
+    )
+    .title("POB AGENT Overlay")
+    .inner_size(400.0, 246.0)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .center()
+    .initialization_script(&init_script)
+    .build()
+    {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // 중앙 썸네일 인트로 및 진행 바 연출 대기
+        tokio::time::sleep(Duration::from_millis(1550)).await;
+
+        let Some(splash) = app_clone.get_webview_window(SPLASH_LABEL) else {
+            return;
+        };
+
+        // 화면 중앙 → 우측 하단 시스템 트레이 방향으로 60fps 부드럽게 글라이드
+        if let (Ok(start_pos), Ok(win_size), Ok(Some(monitor))) = (
+            splash.outer_position(),
+            splash.outer_size(),
+            splash.current_monitor(),
+        ) {
+            let mon_pos = monitor.position();
+            let mon_size = monitor.size();
+            let target_x = mon_pos.x + mon_size.width as i32 - win_size.width as i32 - 20;
+            let target_y = mon_pos.y + mon_size.height as i32 - win_size.height as i32 - 42;
+            let dx = (target_x - start_pos.x) as f64;
+            let dy = (target_y - start_pos.y) as f64;
+
+            let steps = 26u32;
+            for step in 1..=steps {
+                let p = step as f64 / steps as f64;
+                // ease-in-out cubic
+                let ease = if p < 0.5 {
+                    4.0 * p * p * p
+                } else {
+                    1.0 - (-2.0 * p + 2.0).powi(3) / 2.0
+                };
+                let nx = start_pos.x + (dx * ease).round() as i32;
+                let ny = start_pos.y + (dy * ease).round() as i32;
+                if splash.set_position(PhysicalPosition::new(nx, ny)).is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(420)).await;
+        }
+
+        let _ = splash.close();
+        drop(win);
+    });
+}
+
+/// POB AGENT 앱 창(`main`)을 연다.
+/// - remote capability 0 유지(IPC 비노출)
+/// - Google 로그인(`/api/auth/google/start`) 클릭 시 시스템 브라우저 RFC 8252 + PKCE 루프백으로 전환해
+///   세션을 `main` WebView2(`HttpOnly` 쿠키)와 오버레이(DPAPI)에 동시 연결한다.
+fn open_public_main_window(app: &AppHandle, state: &Arc<AppState>) -> Option<WebviewWindow> {
     if let Some(win) = app.get_webview_window(MAIN_LABEL) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
-        return;
+        return Some(win);
     }
-    let Ok(url) = Url::parse(api_origin) else {
-        return;
-    };
-    let guard_origin = api_origin.to_string();
+    let api_origin = state.api.origin().to_string();
+    let url = Url::parse(&api_origin).ok()?;
+    let guard_origin = api_origin.clone();
+    let load_origin = api_origin;
     let app_for_nav = app.clone();
-    let _ = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(url))
-        .title("POB AGENT — Public Web Explorer")
+    let state_for_nav = state.clone();
+    let state_for_load = state.clone();
+
+    WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(url))
+        .title("POB AGENT")
         .inner_size(1280.0, 820.0)
         .on_navigation(move |next_url| {
-            if is_allowed_main_webview_url(&guard_origin, next_url) {
-                true
-            } else {
-                // 인증(/api/auth/, /overlay/pair) 또는 검증된 외부 이동은 임베디드 WebView2를 차단하고 시스템 브라우저를 유도한다.
-                if next_url.origin().ascii_serialization() == guard_origin
-                    && (next_url.path().starts_with("/api/auth/")
-                        || next_url.path().starts_with("/overlay/pair"))
-                {
-                    let _ = app_for_nav
-                        .opener()
-                        .open_url(next_url.as_str(), None::<&str>);
-                }
-                false
+            // 1) 진행 중인 1회용 데스크톱 세션 교환(`Armed -> Redeeming -> RedirectedHome`) 전이를 우선 판정한다.
+            if let Some(allow) =
+                handle_redeem_navigation(&state_for_nav.pending_desktop_redeem, &guard_origin, next_url)
+            {
+                return allow;
             }
+
+            let same_origin = next_url.origin().ascii_serialization() == guard_origin;
+
+            // 2) 앱 내 Google 로그인 클릭(`/api/auth/google/start`)은 임베디드 WebView2에서 차단하고
+            //    시스템 브라우저 루프백 OAuth + 세션 승계 플로우로 자동 전환한다.
+            if same_origin && next_url.path() == "/api/auth/google/start" {
+                let raw_next = next_url
+                    .query_pairs()
+                    .find(|(k, _)| k == "next")
+                    .map(|(_, v)| v.into_owned());
+                let return_path = sanitize_safe_return_path(raw_next.as_deref());
+                let app_spawn = app_for_nav.clone();
+                let state_spawn = state_for_nav.clone();
+                tauri::async_runtime::spawn(async move {
+                    start_desktop_web_google_login(app_spawn, state_spawn, return_path).await;
+                });
+                return false;
+            }
+
+            // 3) 일반 허용 경로(동일 오리진의 비인증 웹 경로)
+            if is_allowed_main_webview_url(&guard_origin, next_url) {
+                return true;
+            }
+
+            // 4) 기기 페어링 페이지(`/overlay/pair`)만 외부 시스템 브라우저로 유도하고 나머지는 차단한다.
+            if same_origin && next_url.path().starts_with("/overlay/pair") {
+                let _ = app_for_nav
+                    .opener()
+                    .open_url(next_url.as_str(), None::<&str>);
+            }
+            false
         })
-        .build();
+        .on_page_load(move |_window, payload| {
+            handle_redeem_page_load(
+                &state_for_load.pending_desktop_redeem,
+                &load_origin,
+                payload.event(),
+                payload.url(),
+            );
+        })
+        .build()
+        .ok()
+}
+
+/// POB AGENT 앱 창(`main`)용 시스템 브라우저 Google OAuth(RFC 8252 루프백 + PKCE S256) 로그인을 수행하고,
+/// 1회용 `HttpOnly` 쿠키(`/api/auth/desktop/redeem`)로 앱 세션과 오버레이 기기 토큰을 동시 연결한다.
+async fn start_desktop_web_google_login(
+    app: AppHandle,
+    state: Arc<AppState>,
+    return_path: Option<String>,
+) {
+    // 기존 진행 중 로그인 리스너 및 미완료 redeem 상태를 먼저 정리한다.
+    {
+        let mut guard = state.pending_google_login.lock().await;
+        if let Some(prev) = guard.take() {
+            let _ = prev.send(());
+        }
+    }
+    disarm_pending_desktop_redeem(
+        &state.pending_desktop_redeem,
+        Some("새 로그인 요청으로 이전 시도를 취소했습니다.".into()),
+    );
+
+    let Ok(session) = generate_pkce_session() else {
+        return;
+    };
+    let Ok((listener, port)) = bind_loopback_listener().await else {
+        return;
+    };
+    let Ok(login_url) = build_desktop_web_login_url(
+        state.api.origin(),
+        port,
+        &session,
+        env!("CARGO_PKG_VERSION"),
+    ) else {
+        return;
+    };
+
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    {
+        let mut guard = state.pending_google_login.lock().await;
+        *guard = Some(cancel_tx);
+    }
+
+    // 시스템 기본 브라우저에서만 Google 계정 선택 및 앱 연결 동의를 수행한다.
+    if app.opener().open_url(&login_url, None::<&str>).is_err() {
+        let mut guard = state.pending_google_login.lock().await;
+        *guard = None;
+        return;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(LOOPBACK_TIMEOUT_SECS);
+    let mut stray_count = 0usize;
+
+    loop {
+        let accept_res = tokio::select! {
+            _ = &mut cancel_rx => {
+                return;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let mut guard = state.pending_google_login.lock().await;
+                *guard = None;
+                return;
+            }
+            res = listener.accept() => res,
+        };
+
+        let Ok((mut stream, _peer)) = accept_res else {
+            continue;
+        };
+
+        let Ok(raw_head) = read_http_head(&mut stream).await else {
+            write_plain_status(&mut stream, 400, "Bad Request").await;
+            stray_count += 1;
+            if stray_count >= MAX_STRAY_REQUESTS {
+                break;
+            }
+            continue;
+        };
+
+        match parse_callback_request(&raw_head, port, &session.state) {
+            LoopbackParseOutcome::Ignore { status, reason } => {
+                write_plain_status(&mut stream, status, reason).await;
+                stray_count += 1;
+                if stray_count >= MAX_STRAY_REQUESTS {
+                    break;
+                }
+                continue;
+            }
+            LoopbackParseOutcome::Matched(LoopbackCallback::Error(err_code)) => {
+                let msg = describe_callback_error(&err_code);
+                let is_cancel = err_code == "cancelled";
+                write_html_result(
+                    &mut stream,
+                    200,
+                    "OK",
+                    if is_cancel {
+                        "Google 로그인 취소"
+                    } else {
+                        "POB AGENT 앱 로그인을 완료할 수 없습니다"
+                    },
+                    &msg,
+                    false,
+                )
+                .await;
+                let mut guard = state.pending_google_login.lock().await;
+                *guard = None;
+                show_main_window(&app);
+                return;
+            }
+            LoopbackParseOutcome::Matched(LoopbackCallback::Code(code)) => {
+                // 1) 서버에서 인가 코드 + PKCE 검증 후 기기 토큰 + 1회용 30초 웹 세션 티켓 발급
+                let exchanged = match state
+                    .api
+                    .exchange_desktop_auth_code(&code, &session.code_verifier)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(exchange_err) => {
+                        write_html_result(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "Google 로그인 검증 실패",
+                            &exchange_err,
+                            false,
+                        )
+                        .await;
+                        let mut guard = state.pending_google_login.lock().await;
+                        *guard = None;
+                        show_main_window(&app);
+                        return;
+                    }
+                };
+
+                // 2) 1회용 HttpOnly 쿠키 및 정확한 /api/auth/desktop/redeem URL 검증
+                let (redeem_cookie, redeem_url) = match build_desktop_redeem_cookie(
+                    state.api.origin(),
+                    &exchanged.web_redeem_ticket,
+                ) {
+                    Ok(v) => v,
+                    Err(cookie_err) => {
+                        write_html_result(
+                            &mut stream,
+                            500,
+                            "Internal Server Error",
+                            "앱 세션 티켓 검증 실패",
+                            &cookie_err,
+                            false,
+                        )
+                        .await;
+                        let mut guard = state.pending_google_login.lock().await;
+                        *guard = None;
+                        return;
+                    }
+                };
+
+                // 3) 오버레이 기기 토큰도 Windows DPAPI로 동시 저장(앱 + 오버레이 1회 로그인)
+                if let Err(dpapi_err) = state.store.save(&exchanged.device_token) {
+                    write_html_result(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        "기기 인증 저장 실패",
+                        &dpapi_err,
+                        false,
+                    )
+                    .await;
+                    let mut guard = state.pending_google_login.lock().await;
+                    *guard = None;
+                    return;
+                }
+
+                // 4) `main` 창 확보(닫혔다면 재오픈) 후 쿠키 주입 + `/api/auth/desktop/redeem` 1회 실행
+                let main_existed = app.get_webview_window(MAIN_LABEL).is_some();
+                let Some(main_win) = open_public_main_window(&app, &state) else {
+                    write_html_result(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        "POB AGENT 앱 창을 열 수 없습니다",
+                        "앱 창을 초기화하지 못했습니다. 트레이에서 POB AGENT 앱을 다시 열어 시도해 주세요.",
+                        false,
+                    )
+                    .await;
+                    let mut guard = state.pending_google_login.lock().await;
+                    *guard = None;
+                    return;
+                };
+                if !main_existed {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+
+                let (redeem_tx, redeem_rx) = oneshot::channel::<Result<Option<String>, String>>();
+                {
+                    if let Ok(mut guard) = state.pending_desktop_redeem.lock() {
+                        *guard = Some(PendingDesktopRedeem {
+                            stage: DesktopRedeemStage::Armed,
+                            return_path: return_path.clone(),
+                            completion_tx: Some(redeem_tx),
+                        });
+                    }
+                }
+
+                if let Err(err) = main_win.set_cookie(redeem_cookie) {
+                    disarm_pending_desktop_redeem(&state.pending_desktop_redeem, None);
+                    write_html_result(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        "앱 세션 쿠키 주입 실패",
+                        &format!("WebView2 쿠키 설정 실패: {err}"),
+                        false,
+                    )
+                    .await;
+                    let mut guard = state.pending_google_login.lock().await;
+                    *guard = None;
+                    return;
+                }
+
+                if let Err(err) = main_win.navigate(redeem_url) {
+                    disarm_pending_desktop_redeem(&state.pending_desktop_redeem, None);
+                    write_html_result(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        "앱 세션 전환 실패",
+                        &format!("앱 세션 교환 페이지 이동 실패: {err}"),
+                        false,
+                    )
+                    .await;
+                    let mut guard = state.pending_google_login.lock().await;
+                    *guard = None;
+                    return;
+                }
+
+                // 5) 실제 서버 302 리다이렉트(`/` 완료 및 `auth_error` 없음) 확인 후에만 성공 응답을 반환한다.
+                let redeem_result =
+                    match tokio::time::timeout(Duration::from_secs(12), redeem_rx).await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(_)) => Err("앱 세션 교환이 중단되었습니다. 다시 시도해 주세요.".into()),
+                        Err(_) => {
+                            disarm_pending_desktop_redeem(&state.pending_desktop_redeem, None);
+                            Err("앱 세션 적용 확인 시간이 초과되었습니다. 앱 창에서 로그인 상태를 확인해 주세요.".into())
+                        }
+                    };
+
+                let mut guard = state.pending_google_login.lock().await;
+                *guard = None;
+                drop(guard);
+
+                // 오버레이 창도 새 기기 토큰으로 즉시 동기화한다.
+                let conn_state = OverlayConnectionState {
+                    api_origin: state.api.origin().to_string(),
+                    hotkey: current_hotkey_text(&state),
+                    paired: true,
+                    user_name: Some(exchanged.user.name),
+                    device_name: Some(exchanged.device_name),
+                    active_build: exchanged.build,
+                    builds: exchanged.builds,
+                    status_error: None,
+                };
+                let _ = app.emit_to(
+                    OVERLAY_LABEL,
+                    "overlay-auth-updated",
+                    GoogleAuthUpdatePayload {
+                        status: "approved".into(),
+                        message: None,
+                        state: Some(conn_state),
+                    },
+                );
+
+                match redeem_result {
+                    Ok(safe_return) => {
+                        if let Some(rel_path) = safe_return {
+                            if let Ok(base) = Url::parse(state.api.origin()) {
+                                if let Ok(target) = base.join(&rel_path) {
+                                    if is_allowed_main_webview_url(state.api.origin(), &target) {
+                                        let _ = main_win.navigate(target);
+                                    }
+                                }
+                            }
+                        }
+                        write_html_result(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "POB AGENT 앱 로그인 완료",
+                            "Google 계정이 POB AGENT 앱과 오버레이에 모두 연결되었습니다. 이제 이 탭을 닫고 앱으로 돌아가세요.",
+                            true,
+                        )
+                        .await;
+                        show_main_window(&app);
+                    }
+                    Err(redeem_err) => {
+                        write_html_result(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "POB AGENT 앱 세션 연결 실패",
+                            &redeem_err,
+                            false,
+                        )
+                        .await;
+                        show_main_window(&app);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    let mut guard = state.pending_google_login.lock().await;
+    *guard = None;
 }
 
 #[tauri::command]
@@ -247,12 +981,55 @@ async fn overlay_get_state(
 }
 
 #[tauri::command]
-async fn overlay_read_clipboard_once(
+async fn overlay_set_hotkey(
     app: AppHandle,
     window: WebviewWindow,
-) -> Result<ClipboardCapturePayload, String> {
+    state: State<'_, Arc<AppState>>,
+    hotkey: String,
+) -> Result<OverlayConnectionState, String> {
     ensure_overlay_window(&window)?;
-    Ok(capture_clipboard_once(&app))
+    let (new_shortcut, normalized) = parse_hotkey_string(&hotkey)?;
+    let (prev_shortcut, _) = current_hotkey_pair(&state);
+
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    if let Err(err) = gs.register(new_shortcut) {
+        // 새 단축키 등록 실패 시 기존 단축키를 즉시 복구한다.
+        let _ = gs.register(prev_shortcut);
+        state.hotkey_paused.store(false, Ordering::SeqCst);
+        return Err(format!("단축키({normalized})를 등록할 수 없습니다. 다른 프로그램이 사용 중일 수 있습니다: {err}"));
+    }
+
+    state.hotkey_store.save_hotkey(&normalized)?;
+    if let Ok(mut guard) = state.active_hotkey.lock() {
+        *guard = (new_shortcut, normalized.clone());
+    }
+    state.hotkey_paused.store(false, Ordering::SeqCst);
+    sync_tray_hotkey_labels(&app, &state, &normalized);
+
+    Ok(fetch_connection_state(&state).await)
+}
+
+#[tauri::command]
+async fn overlay_set_hotkey_recording(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    recording: bool,
+) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    let gs = app.global_shortcut();
+    if recording {
+        state.hotkey_paused.store(true, Ordering::SeqCst);
+        let _ = gs.unregister_all();
+    } else {
+        state.hotkey_paused.store(false, Ordering::SeqCst);
+        let (shortcut, _) = current_hotkey_pair(&state);
+        if !gs.is_registered(shortcut) {
+            let _ = gs.register(shortcut);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -429,7 +1206,7 @@ async fn overlay_start_google_login(
                             Ok(()) => {
                                 let conn_state = OverlayConnectionState {
                                     api_origin: state_clone.api.origin().to_string(),
-                                    hotkey: DEFAULT_HOTKEY_TEXT.to_string(),
+                                    hotkey: current_hotkey_text(&state_clone),
                                     paired: true,
                                     user_name: Some(exchanged.user.name),
                                     device_name: Some(exchanged.device_name),
@@ -659,7 +1436,7 @@ async fn overlay_switch_build(
     let me = state.api.switch_build(&token, &session_id).await?;
     Ok(OverlayConnectionState {
         api_origin: state.api.origin().to_string(),
-        hotkey: DEFAULT_HOTKEY_TEXT.to_string(),
+        hotkey: current_hotkey_text(&state),
         paired: true,
         user_name: Some(me.user.name),
         device_name: Some(me.device_name),
@@ -693,8 +1470,20 @@ async fn overlay_revoke_pairing(
 }
 
 #[tauri::command]
-async fn overlay_hide(window: WebviewWindow) -> Result<(), String> {
+async fn overlay_hide(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
     ensure_overlay_window(&window)?;
+    // 단축키 녹화 중 창을 숨기더라도 전역 단축키가 반드시 복구되도록 보장한다.
+    if state.hotkey_paused.swap(false, Ordering::SeqCst) {
+        let (shortcut, _) = current_hotkey_pair(&state);
+        let gs = app.global_shortcut();
+        if !gs.is_registered(shortcut) {
+            let _ = gs.register(shortcut);
+        }
+    }
     window
         .hide()
         .map_err(|e| format!("오버레이 숨김 실패: {e}"))
@@ -706,15 +1495,24 @@ pub fn run() {
     let api_origin = resolve_api_origin(origin_env.as_deref());
     let api = OverlayApiClient::new(api_origin.clone()).expect("failed to init overlay api client");
     let store = DeviceTokenStore::default_store().expect("failed to init DPAPI token store");
+    let hotkey_store = HotkeySettingsStore::default_store();
+    let (initial_shortcut, initial_hotkey_text) = hotkey_store.load_hotkey();
+
     let shared_state = Arc::new(AppState {
         api,
         store,
+        hotkey_store,
+        active_hotkey: StdMutex::new((initial_shortcut, initial_hotkey_text.clone())),
+        hotkey_paused: AtomicBool::new(false),
+        capture_in_flight: AtomicBool::new(false),
+        tray_show_item: StdMutex::new(None),
         pending_pairing: Mutex::new(None),
         pending_google_login: Mutex::new(None),
+        pending_desktop_redeem: StdMutex::new(None),
     });
 
-    let hotkey = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
-    let tray_origin = api_origin.clone();
+    let state_for_shortcut = shared_state.clone();
+    let state_for_setup = shared_state.clone();
 
     tauri::Builder::default()
         .manage(shared_state)
@@ -723,36 +1521,67 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
-                    if shortcut == &hotkey && event.state() == ShortcutState::Pressed {
-                        // 수동 단축키 1회 입력 시 클립보드를 1회만 읽고 지정된 overlay 창에만 최소 payload를 전달한다.
-                        let payload = capture_clipboard_once(app);
-                        show_overlay_window(app);
-                        let _ = app.emit_to(OVERLAY_LABEL, "overlay-clipboard-item", payload);
+                    if event.state() != ShortcutState::Pressed {
+                        return;
                     }
+                    if state_for_shortcut.hotkey_paused.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let (active_sc, active_text) = current_hotkey_pair(&state_for_shortcut);
+                    if shortcut != &active_sc {
+                        return;
+                    }
+                    if state_for_shortcut
+                        .capture_in_flight
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        return;
+                    }
+
+                    let app_clone = app.clone();
+                    let state_done = state_for_shortcut.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        // 포커스가 게임(PoE)에 남아 있는 상태에서 Ctrl+Alt+C(폴백 Ctrl+C) 자동 복사 후 오버레이 표시
+                        let synth_res = synthesize_poe_copy_and_wait();
+                        let payload =
+                            capture_clipboard_after_synth(&app_clone, &active_text, synth_res);
+                        state_done.capture_in_flight.store(false, Ordering::SeqCst);
+                        show_overlay_window(&app_clone);
+                        let _ = app_clone.emit_to(OVERLAY_LABEL, "overlay-clipboard-item", payload);
+                    });
                 })
                 .build(),
         )
         .setup(move |app| {
-            // 전역 단축키 등록 (Ctrl+Shift+D)
-            let _ = app.global_shortcut().register(hotkey);
+            // 전역 단축키 등록 (기본 Ctrl+D, 사용자 설정 유지)
+            let _ = app.global_shortcut().register(initial_shortcut);
 
             // 시스템 트레이 메뉴 구성
-            let show_overlay = MenuItemBuilder::with_id("show_overlay", "오버레이 열기 (Ctrl+Shift+D)")
-                .build(app)?;
-            let open_web = MenuItemBuilder::with_id("open_web", "POB AGENT 웹 보기 (공개 탐색)")
+            let show_overlay = MenuItemBuilder::with_id(
+                "show_overlay",
+                format!("오버레이 열기 ({initial_hotkey_text})"),
+            )
+            .build(app)?;
+            if let Ok(mut guard) = state_for_setup.tray_show_item.lock() {
+                *guard = Some(show_overlay.clone());
+            }
+            let open_web = MenuItemBuilder::with_id("open_web", "POB AGENT 앱 열기")
                 .build(app)?;
             let quit = MenuItemBuilder::with_id("quit", "종료").build(app)?;
             let menu = MenuBuilder::new(app)
                 .items(&[&show_overlay, &open_web, &quit])
                 .build()?;
 
-            let menu_origin = tray_origin.clone();
-            let mut tray_builder = TrayIconBuilder::with_id("pob-agent-tray")
+            let state_for_menu = state_for_setup.clone();
+            let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .menu(&menu)
-                .tooltip("POB AGENT Overlay (Ctrl+Shift+D)")
+                .tooltip(format!("POB AGENT Overlay ({initial_hotkey_text})"))
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show_overlay" => show_overlay_window(app),
-                    "open_web" => open_public_main_window(app, &menu_origin),
+                    "open_web" => {
+                        let _ = open_public_main_window(app, &state_for_menu);
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -772,11 +1601,15 @@ pub fn run() {
             }
             tray_builder.build(app)?;
 
+            // 시작 썸네일 스플래시(화면 중앙 → 트레이로 이동) 실행
+            spawn_startup_splash(app.handle(), &initial_hotkey_text);
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             overlay_get_state,
-            overlay_read_clipboard_once,
+            overlay_set_hotkey,
+            overlay_set_hotkey_recording,
             overlay_lookup_economy,
             overlay_compare_slots,
             overlay_start_google_login,
@@ -789,4 +1622,99 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running POB AGENT Desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arm_slot(
+        return_path: Option<&str>,
+    ) -> (
+        StdMutex<Option<PendingDesktopRedeem>>,
+        oneshot::Receiver<Result<Option<String>, String>>,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        let slot = StdMutex::new(Some(PendingDesktopRedeem {
+            stage: DesktopRedeemStage::Armed,
+            return_path: return_path.map(ToString::to_string),
+            completion_tx: Some(tx),
+        }));
+        (slot, rx)
+    }
+
+    #[test]
+    fn redeem_state_machine_requires_exact_home_redirect_and_ignores_stale_loads() {
+        let origin = "https://pobagent.com";
+        let (slot, mut rx) = arm_slot(Some("/b/abc123"));
+
+        // 1) 쿼리(?ticket=...)가 붙은 redeem URL은 Armed 상태에서도 허용하지 않는다.
+        let bad_redeem = Url::parse("https://pobagent.com/api/auth/desktop/redeem?ticket=123").unwrap();
+        assert_eq!(handle_redeem_navigation(&slot, origin, &bad_redeem), None);
+
+        // 2) 정확한 /api/auth/desktop/redeem 1회 허용 -> Redeeming 전이
+        let redeem_url = Url::parse("https://pobagent.com/api/auth/desktop/redeem").unwrap();
+        assert_eq!(handle_redeem_navigation(&slot, origin, &redeem_url), Some(true));
+        // 재진입(두 번째 호출)은 차단
+        assert_eq!(handle_redeem_navigation(&slot, origin, &redeem_url), Some(false));
+
+        // 3) 새 슬롯으로 정상 302 흐름 검증: 잔여 Finished(/b/old, /)는 RedirectedHome 이전이므로 무시
+        let (slot, mut rx2) = arm_slot(Some("/b/abc123"));
+        assert_eq!(handle_redeem_navigation(&slot, origin, &redeem_url), Some(true));
+        handle_redeem_page_load(
+            &slot,
+            origin,
+            PageLoadEvent::Finished,
+            &Url::parse("https://pobagent.com/b/old").unwrap(),
+        );
+        handle_redeem_page_load(
+            &slot,
+            origin,
+            PageLoadEvent::Finished,
+            &Url::parse("https://pobagent.com/").unwrap(),
+        );
+        assert!(rx2.try_recv().is_err());
+
+        // 4) 서버 302 -> 정확한 `/` 도착(on_navigation) 후 PageLoadEvent::Finished에서 성공 완료
+        let home_url = Url::parse("https://pobagent.com/").unwrap();
+        assert_eq!(handle_redeem_navigation(&slot, origin, &home_url), Some(true));
+        assert!(rx2.try_recv().is_err());
+        handle_redeem_page_load(&slot, origin, PageLoadEvent::Finished, &home_url);
+        assert_eq!(rx2.try_recv().unwrap(), Ok(Some("/b/abc123".into())));
+        assert!(rx.try_recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn redeem_fails_immediately_on_auth_error_before_spa_strips_query() {
+        let origin = "https://pobagent.com";
+        let (slot, mut rx) = arm_slot(None);
+        let redeem_url = Url::parse("https://pobagent.com/api/auth/desktop/redeem").unwrap();
+        assert_eq!(handle_redeem_navigation(&slot, origin, &redeem_url), Some(true));
+
+        // 서버가 /?auth_error=invalid_state 로 리다이렉트하면 App.tsx가 쿼리를 지우기 전 on_navigation에서 즉시 실패 처리
+        let err_url = Url::parse("https://pobagent.com/?auth_error=invalid_state").unwrap();
+        assert_eq!(handle_redeem_navigation(&slot, origin, &err_url), Some(true));
+        let res = rx.try_recv().unwrap();
+        assert!(res.is_err());
+
+        // 이후 App.tsx가 replaceState("/") 후 Finished를 발생시켜도 이미 실패로 확정되어 있다.
+        handle_redeem_page_load(
+            &slot,
+            origin,
+            PageLoadEvent::Finished,
+            &Url::parse("https://pobagent.com/").unwrap(),
+        );
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn redeem_fails_when_server_does_not_redirect_away_from_redeem_path() {
+        let origin = "https://pobagent.com";
+        let (slot, mut rx) = arm_slot(None);
+        let redeem_url = Url::parse("https://pobagent.com/api/auth/desktop/redeem").unwrap();
+        assert_eq!(handle_redeem_navigation(&slot, origin, &redeem_url), Some(true));
+
+        handle_redeem_page_load(&slot, origin, PageLoadEvent::Finished, &redeem_url);
+        assert!(rx.try_recv().unwrap().is_err());
+    }
 }

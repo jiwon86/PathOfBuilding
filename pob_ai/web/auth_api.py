@@ -13,10 +13,10 @@ import os
 import re
 import secrets
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
 import httpx
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
@@ -27,6 +27,7 @@ from .auth_store import (
     OAuthStateRecord,
     UserRecord,
 )
+from .desktop_consent import desktop_consent_page
 from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
 from .overlay_store import OverlayLogin
 
@@ -34,6 +35,8 @@ _LOG = logging.getLogger(__name__)
 
 AUTH_COOKIE_NAME = "pob_user_session"
 _OAUTH_STATE_COOKIE = "pob_oauth_state"
+_DESKTOP_TICKET_COOKIE = "pob_desktop_redeem"
+_DESKTOP_REDEEM = "/api/auth/desktop/redeem"
 _OAUTH_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -103,8 +106,8 @@ def _loopback_url(login: OverlayLogin, **result: str) -> str:
     return f"http://127.0.0.1:{login.port}/callback?{query}"
 
 
-def _finish_oauth(url: str) -> RedirectResponse:
-    response = RedirectResponse(url, status_code=302, headers=_OAUTH_HEADERS)
+def _finish_oauth(url: str, *, status_code: int = 302) -> RedirectResponse:
+    response = RedirectResponse(url, status_code=status_code, headers=_OAUTH_HEADERS)
     response.delete_cookie(_OAUTH_STATE_COOKIE, path="/api/auth")
     return response
 
@@ -113,6 +116,34 @@ def _oauth_error(error: str, saved: OAuthStateRecord | None = None) -> RedirectR
     if saved and saved.overlay:
         return _finish_oauth(_loopback_url(saved.overlay, error=error))
     return _finish_oauth(_redirect_with_error(saved.next_path if saved else "/", error))
+
+
+async def _consent_form(request: Request) -> tuple[str, bool] | None:
+    if (
+        request.headers.get("content-type", "").split(";")[0].strip().lower()
+        != "application/x-www-form-urlencoded"
+    ):
+        return None
+    content = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(content) + len(chunk) > 256:
+                return None
+            content.extend(chunk)
+        fields = parse_qs(
+            content.decode("ascii"), strict_parsing=True, max_num_fields=2
+        )
+    except (ValueError, ClientDisconnect):
+        return None
+    confirmation = fields.get("confirmation", [])
+    decision = fields.get("decision")
+    if (
+        len(confirmation) != 1
+        or not re.fullmatch(r"[A-Za-z0-9_-]{43}", confirmation[0])
+        or decision not in (["approve"], ["deny"])
+    ):
+        return None
+    return confirmation[0], decision == ["approve"]
 
 
 def _decode_jwt_payload_unverified(id_token: str) -> dict[str, Any]:
@@ -380,6 +411,21 @@ class GoogleAuthController:
             return _oauth_error("suspended", saved_state)
         # 기기 위임은 기존 브라우저 계정이나 게스트 빌드의 소유권을 바꾸지 않는다.
         if saved_state.overlay is not None:
+            if saved_state.overlay.desktop_web:
+                confirmation = await asyncio.to_thread(
+                    self.store.overlay.begin_consent,
+                    user.user_id,
+                    saved_state.overlay,
+                    state_cookie,
+                )
+                if confirmation is None:
+                    return _oauth_error("suspended", saved_state)
+                return desktop_consent_page(
+                    email=user.email,
+                    is_admin=user.is_admin,
+                    confirmation=confirmation,
+                    port=saved_state.overlay.port,
+                )
             code = await asyncio.to_thread(
                 self.store.overlay.issue_auth_code, user.user_id, saved_state.overlay
             )
@@ -395,6 +441,12 @@ class GoogleAuthController:
                 _LOG.warning("게스트 빌드 자동 편입 실패 (로그인은 유지): %s", exc)
 
         resp = _finish_oauth(saved_state.next_path)
+        self._set_session_cookie(request, resp, session_token)
+        return resp
+
+    def _set_session_cookie(
+        self, request: Request, resp: Response, session_token: str
+    ) -> None:
         resp.set_cookie(
             AUTH_COOKIE_NAME,
             session_token,
@@ -404,6 +456,72 @@ class GoogleAuthController:
             samesite="lax",
             secure=self._cookie_secure(request),
         )
+
+    async def desktop_confirm_ep(self, request: Request) -> Response:
+        if limited := self.limits.check(request, "auth"):
+            return limited
+        cookie = request.cookies.get(_OAUTH_STATE_COOKIE, "")
+        scheme = "https" if self.public_mode else self.limits.scheme(request)
+        if (
+            not self.config.enabled
+            or len(request.headers.getlist("origin")) != 1
+            or not same_origin(request, scheme)
+            or not _TOKEN_RE.fullmatch(cookie)
+        ):
+            return Response(status_code=403, headers=_OAUTH_HEADERS)
+        form = await _consent_form(request)
+        if form is None:
+            return Response(status_code=400, headers=_OAUTH_HEADERS)
+        confirmation, approve = form
+        decision = await asyncio.to_thread(
+            self.store.overlay.decide_consent, confirmation, cookie, approve=approve
+        )
+        if decision is None:
+            return Response(status_code=403, headers=_OAUTH_HEADERS)
+        login, code = decision
+        target = (
+            _loopback_url(login, code=code)
+            if code is not None
+            else _loopback_url(login, error="suspended" if approve else "cancelled")
+        )
+        return _finish_oauth(target, status_code=303)
+
+    async def desktop_redeem_ep(self, request: Request) -> Response:
+        if limited := self.limits.check(request, "auth"):
+            return limited
+        # Rust가 메인 WebView에만 짧게 설정한 경로 한정 쿠키로 세션을 인계한다.
+        # 링크에 담긴 티켓, 프리페치, 하위 리소스 요청은 세션을 만들 수 없다.
+        ticket = request.cookies.get(_DESKTOP_TICKET_COOKIE, "")
+        scheme = "https" if self.public_mode else self.limits.scheme(request)
+        session_token = None
+        if (
+            self.config.enabled
+            and request.method == "GET"
+            and not request.scope["query_string"]
+            and same_origin(request, scheme)
+            and request.headers.get("sec-fetch-mode", "navigate") == "navigate"
+            and request.headers.get("sec-fetch-dest", "document") == "document"
+            and "purpose" not in request.headers
+            and "sec-purpose" not in request.headers
+            and re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket)
+        ):
+            session_token = await asyncio.to_thread(
+                self.store.redeem_desktop_ticket, ticket
+            )
+        resp = RedirectResponse(
+            "/" if session_token else _redirect_with_error("/", "invalid_state"),
+            status_code=302,
+            headers=_OAUTH_HEADERS,
+        )
+        resp.delete_cookie(
+            _DESKTOP_TICKET_COOKIE,
+            path=_DESKTOP_REDEEM,
+            secure=self._cookie_secure(request),
+            httponly=True,
+            samesite="lax",
+        )
+        if session_token:
+            self._set_session_cookie(request, resp, session_token)
         return resp
 
     async def update_profile_ep(self, request: Request) -> JSONResponse:
@@ -456,6 +574,10 @@ class GoogleAuthController:
             Route("/api/auth/me", self.me_ep, methods=["GET"]),
             Route("/api/auth/profile", self.update_profile_ep, methods=["PATCH"]),
             Route("/api/auth/google/start", self.google_start_ep, methods=["GET"]),
+            Route(
+                "/api/auth/desktop/confirm", self.desktop_confirm_ep, methods=["POST"]
+            ),
+            Route(_DESKTOP_REDEEM, self.desktop_redeem_ep, methods=["GET"]),
             Route(
                 "/api/auth/google/callback", self.google_callback_ep, methods=["GET"]
             ),

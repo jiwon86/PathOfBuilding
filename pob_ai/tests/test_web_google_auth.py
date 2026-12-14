@@ -8,6 +8,7 @@ from contextlib import closing
 from hashlib import sha256
 import logging
 from pathlib import Path
+import re
 import sqlite3
 from threading import Barrier
 from typing import Any
@@ -280,8 +281,8 @@ _PARAMS = {
 }
 
 
-def _start_overlay(client: TestClient) -> str:
-    response = client.get(_START, params=_PARAMS, follow_redirects=False)
+def _start_overlay(client: TestClient, path: str = _START) -> str:
+    response = client.get(path, params=_PARAMS, follow_redirects=False)
     assert response.status_code == 302
     assert response.headers["referrer-policy"] == "no-referrer"
     loc = urlparse(response.headers["location"])
@@ -294,8 +295,8 @@ def _start_overlay(client: TestClient) -> str:
     return qs["state"][0]
 
 
-def _loopback(response: Response) -> dict[str, list[str]]:
-    assert response.status_code == 302
+def _loopback(response: Response, status: int = 302) -> dict[str, list[str]]:
+    assert response.status_code == status
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["referrer-policy"] == "no-referrer"
     loc = urlparse(response.headers["location"])
@@ -508,12 +509,215 @@ def test_overlay_pending_grant_expiry_revocation_and_suspension(tmp_path: Path) 
 
 
 def test_overlay_access_log_omits_oauth_queries() -> None:
-    for path in (_START, _CALLBACK, "/api/overlay/pairing/info"):
+    for path in (
+        _START,
+        _CALLBACK,
+        "/api/overlay/pairing/info",
+        _DESKTOP + "/start",
+        _REDEEM,
+    ):
         args = ("client", "GET", path + "?code=private&state=private", "1.1", 302)
         record = logging.LogRecord(
             "uvicorn.access", logging.INFO, "", 0, "%s %s %s %s %s", args, None
         )
         assert _redact_pairing_query(record) and "private" not in record.getMessage()
+
+
+_DESKTOP = "/api/auth/desktop"
+_CONFIRM = _DESKTOP + "/confirm"
+_DESKTOP_EXCHANGE = _DESKTOP + "/exchange"
+_REDEEM = _DESKTOP + "/redeem"
+_TICKET = "pob_desktop_redeem"
+_SITE = "https://pobagent.com"
+_ORIGIN = {"Origin": _SITE}
+
+
+def _confirmation(client: TestClient) -> dict[str, str]:
+    state = _start_overlay(client, _DESKTOP + "/start")
+    prompt = client.get(
+        _CALLBACK, params={"state": state, "code": "code-alice"}, follow_redirects=False
+    )
+    assert prompt.status_code == 200 and "alice@example.com" in prompt.text
+    assert prompt.headers["cache-control"] == "no-store"
+    assert "frame-ancestors 'none'" in prompt.headers["content-security-policy"]
+    assert prompt.headers["referrer-policy"] == "origin"
+    assert "pob_user_session" not in prompt.headers.get("set-cookie", "")
+    field = re.search(r'name="confirmation" value="([A-Za-z0-9_-]{43})"', prompt.text)
+    assert field
+    return {"confirmation": field[1], "decision": "approve"}
+
+
+def _desktop_code(client: TestClient) -> dict[str, str]:
+    form = _confirmation(client)
+    cb = client.post(_CONFIRM, data=form, headers=_ORIGIN, follow_redirects=False)
+    qs = _loopback(cb, 303)
+    assert list(qs) == ["code"]
+    return {"code": qs["code"][0], "codeVerifier": _VERIFIER}
+
+
+def _redeem(client: TestClient, ticket: str) -> Response:
+    client.cookies.set(_TICKET, ticket, path=_REDEEM, domain="pobagent.com")
+    return client.get(
+        _REDEEM,
+        follow_redirects=False,
+        headers={
+            "Sec-Fetch-Site": "none",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Dest": "document",
+        },
+    )
+
+
+def test_desktop_consent_is_one_use_and_bound_to_browser_and_origin(
+    tmp_path: Path,
+) -> None:
+    with TestClient(
+        _google_app(tmp_path, {}), base_url=_SITE, follow_redirects=False
+    ) as browser:
+        form = _confirmation(browser)
+        with TestClient(
+            _google_app(tmp_path, {}), base_url=_SITE, follow_redirects=False
+        ) as other:
+            other_response = other.post(_CONFIRM, data=form, headers=_ORIGIN)
+            assert other_response.status_code == 403
+        for headers in ({}, {"Origin": "https://other.example"}, {"Origin": "null"}):
+            assert browser.post(_CONFIRM, data=form, headers=headers).status_code == 403
+        repeated = {**form, "decision": ["deny", "approve"]}
+        assert browser.post(_CONFIRM, data=repeated, headers=_ORIGIN).status_code == 400
+        old = Cookies(browser.cookies)
+        cancel = browser.post(
+            _CONFIRM, data={**form, "decision": "deny"}, headers=_ORIGIN
+        )
+        assert _loopback(cancel, 303) == {"error": ["cancelled"]}
+        browser.cookies.update(old)
+        assert browser.post(_CONFIRM, data=form, headers=_ORIGIN).status_code == 403
+        assert browser.get("/api/auth/me").json()["user"] is None
+        with closing(sqlite3.connect(tmp_path / "sessions/users.sqlite3")) as db:
+            assert db.execute("SELECT count(*) FROM overlay_auth_codes").fetchone() == (
+                0,
+            )
+
+
+def test_desktop_grant_cannot_be_exchanged_across_scopes(tmp_path: Path) -> None:
+    with TestClient(_google_app(tmp_path, {}), base_url=_SITE) as client:
+        for field in ({"mode": "desktop_web"}, {"next": "//example.com"}):
+            assert (
+                client.get(
+                    _DESKTOP + "/start",
+                    params={**_PARAMS, **field},
+                    follow_redirects=False,
+                ).status_code
+                == 400
+            )
+        regular = _overlay_code(client)
+        assert (
+            client.post(_DESKTOP_EXCHANGE, json=regular).json()["code"]
+            == "invalid_grant"
+        )
+        normal = client.post(_EXCHANGE, json=regular)
+        assert normal.status_code == 200 and "webRedeemTicket" not in normal.json()
+        desktop = _desktop_code(client)
+        assert client.post(_EXCHANGE, json=desktop).json()["code"] == "invalid_grant"
+        assert (
+            client.post(_DESKTOP_EXCHANGE, json=desktop, headers=_ORIGIN).status_code
+            == 403
+        )
+        wrong = client.post(
+            _DESKTOP_EXCHANGE, json={**desktop, "codeVerifier": "a" * 43}
+        )
+        assert wrong.json()["code"] == "invalid_grant"
+        issued = client.post(_DESKTOP_EXCHANGE, json=desktop)
+        assert (
+            issued.status_code == 200 and issued.headers["cache-control"] == "no-store"
+        )
+        assert (
+            client.post(_DESKTOP_EXCHANGE, json=desktop).json()["code"]
+            == "invalid_grant"
+        )
+        assert (
+            _redeem(client, normal.json()["deviceToken"]).headers["location"]
+            == "/?auth_error=invalid_state"
+        )
+
+
+def test_desktop_webview_and_hud_login_are_separate_from_chrome(tmp_path: Path) -> None:
+    with (
+        TestClient(_google_app(tmp_path, {}), base_url=_SITE) as chrome,
+        TestClient(_google_app(tmp_path, {}), base_url=_SITE) as main,
+    ):
+        _do_google_login(chrome, code="code-bob")
+        grant = chrome.post(_DESKTOP_EXCHANGE, json=_desktop_code(chrome)).json()
+        ticket = grant["webRedeemTicket"]
+        assert len(ticket) == 43 and ticket != grant["deviceToken"]
+        assert grant["user"] == {"name": "Alice"} and grant["build"] is None
+        assert chrome.get("/api/auth/me").json()["user"]["name"] == "Bob"
+        with closing(sqlite3.connect(tmp_path / "sessions/users.sqlite3")) as db:
+            (record,) = db.execute("SELECT * FROM desktop_web_tickets").fetchall()
+            assert (
+                ticket not in repr(record)
+                and sha256(ticket.encode()).hexdigest() in record
+            )
+        url = main.get(_REDEEM, params={"ticket": ticket}, follow_redirects=False)
+        assert url.headers["location"] == "/?auth_error=invalid_state"
+        assert main.get("/api/auth/me").json()["user"] is None
+        redeemed = _redeem(main, ticket)
+        assert redeemed.status_code == 302 and redeemed.headers["location"] == "/"
+        assert redeemed.headers["cache-control"] == "no-store"
+        assert redeemed.headers["referrer-policy"] == "no-referrer"
+        assert _TICKET not in main.cookies
+        cookie = next(
+            v
+            for v in redeemed.headers.get_list("set-cookie")
+            if v.startswith("pob_user_session=")
+        )
+        assert all(
+            k in cookie for k in ("HttpOnly", "Secure", "SameSite=lax", "Path=/api")
+        )
+        assert main.get("/api/auth/me").json()["user"]["name"] == "Alice"
+        assert main.get(_DEVICES).json()["devices"][0]["tokenId"] == grant["tokenId"]
+        assert main.post("/api/auth/logout", headers=_ORIGIN).status_code == 200
+        assert _redeem(main, ticket).headers["location"] == "/?auth_error=invalid_state"
+        assert main.get("/api/auth/me").json()["user"] is None
+        auth = {"Authorization": f"Bearer {grant['deviceToken']}"}
+        assert main.get(_ME, headers=auth).status_code == 200
+        assert chrome.get("/api/auth/me").json()["user"]["name"] == "Bob"
+
+
+def test_desktop_ticket_revocation_expiry_and_race(tmp_path: Path) -> None:
+    with (
+        TestClient(_google_app(tmp_path, {}), base_url=_SITE) as a,
+        TestClient(_google_app(tmp_path, {}), base_url=_SITE) as b,
+    ):
+
+        def grant() -> dict[str, Any]:
+            return a.post(_DESKTOP_EXCHANGE, json=_desktop_code(a)).json()
+
+        denied = "/?auth_error=invalid_state"
+        device = grant()
+        auth = {"Authorization": f"Bearer {device['deviceToken']}"}
+        assert a.post("/api/overlay/revoke", headers=auth).status_code == 200
+        assert _redeem(b, device["webRedeemTicket"]).headers["location"] == denied
+        expired = grant()["webRedeemTicket"]
+        with closing(sqlite3.connect(tmp_path / "sessions/users.sqlite3")) as db, db:
+            db.execute("UPDATE desktop_web_tickets SET expires_at = 0")
+        assert _redeem(b, expired).headers["location"] == denied
+        pending = grant()["webRedeemTicket"]
+        _do_google_login(a, code="code-alice")
+        uid = a.get("/api/auth/me").json()["user"]["id"]
+        store = AuthStore(tmp_path / "sessions")
+        store.revoke_user_sessions(uid)
+        assert _redeem(b, pending).headers["location"] == denied
+        ticket = grant()["webRedeemTicket"]
+        ready = Barrier(2)
+
+        def redeem(client: TestClient) -> str:
+            ready.wait(timeout=5)
+            return _redeem(client, ticket).headers["location"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sorted(pool.map(redeem, [a, b])) == ["/", denied]
+        with closing(sqlite3.connect(tmp_path / "sessions/users.sqlite3")) as db:
+            assert db.execute("SELECT COUNT(*) FROM auth_sessions").fetchone() == (1,)
 
 
 def test_google_oauth_login_cross_device_edit_logout_and_claim(tmp_path: Path) -> None:

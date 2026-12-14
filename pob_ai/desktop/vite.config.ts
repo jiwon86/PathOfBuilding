@@ -18,5 +18,11 @@ export default defineConfig({
     outDir: "dist",
     target: "es2022",
     sourcemap: false,
+    rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, "index.html"),
+        splash: path.resolve(__dirname, "splash.html"),
+      },
+    },
   },
 });

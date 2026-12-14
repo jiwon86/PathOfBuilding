@@ -24,6 +24,7 @@ def _redact_pairing_query(record: logging.LogRecord) -> bool:
                 "/api/overlay/pairing/info?",
                 "/api/overlay/auth/start?",
                 "/api/auth/google/callback?",
+                "/api/auth/desktop/",
             )
         ):
             record.args = (*args[:2], target.partition("?")[0], *args[3:])

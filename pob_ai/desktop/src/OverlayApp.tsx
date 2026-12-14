@@ -4,7 +4,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Clipboard, Loader2, LogIn, LogOut, RefreshCw, X } from "lucide-react";
+import { Keyboard, Loader2, LogOut, RefreshCw, X } from "lucide-react";
 import type {
   ClipboardNormalizationReport,
   EconomyLookupResponse,
@@ -88,6 +88,89 @@ function resolveEconomyKind(parsed: ParsedClipboardItem): "unique" | "exchange" 
   return null;
 }
 
+/** Google 공식 4색 G 마크 SVG */
+const GoogleGIcon: React.FC = () => (
+  <svg
+    width="14"
+    height="14"
+    viewBox="0 0 18 18"
+    aria-hidden="true"
+    style={{ display: "block", flexShrink: 0 }}
+  >
+    <path
+      fill="#4285F4"
+      d="M17.64 9.205c0-.639-.057-1.252-.164-1.841H9v3.481h4.844a4.14 4.14 0 0 1-1.796 2.716v2.259h2.908c1.702-1.567 2.684-3.875 2.684-6.615z"
+    />
+    <path
+      fill="#34A853"
+      d="M9 18c2.43 0 4.467-.806 5.956-2.18l-2.908-2.259c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332A8.997 8.997 0 0 0 9 18z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M3.964 10.71A5.41 5.41 0 0 1 3.682 9c0-.593.102-1.17.282-1.71V4.958H.957A8.996 8.996 0 0 0 0 9c0 1.452.348 2.827.957 4.042l3.007-2.332z"
+    />
+    <path
+      fill="#EA4335"
+      d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0A8.997 8.997 0 0 0 .957 4.958L3.964 7.29C4.672 5.163 6.656 3.58 9 3.58z"
+    />
+  </svg>
+);
+
+const MODIFIER_CODES = new Set([
+  "ControlLeft",
+  "ControlRight",
+  "AltLeft",
+  "AltRight",
+  "ShiftLeft",
+  "ShiftRight",
+  "MetaLeft",
+  "MetaRight",
+]);
+
+/** KeyboardEvent를 Rust overlay_set_hotkey가 이해하는 정규 단축키 문자열로 변환한다. */
+function keyboardEventToHotkey(e: KeyboardEvent): string | null {
+  if (MODIFIER_CODES.has(e.code)) return null;
+  if (e.metaKey) return "Meta+Unsupported";
+
+  let keyPart: string | null = null;
+  if (/^Key[A-Z]$/.test(e.code)) {
+    keyPart = e.code.slice(3);
+  } else if (/^Digit[0-9]$/.test(e.code)) {
+    keyPart = e.code.slice(5);
+  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
+    keyPart = e.code;
+  } else if (
+    [
+      "Space",
+      "Backquote",
+      "Minus",
+      "Equal",
+      "BracketLeft",
+      "BracketRight",
+      "Semicolon",
+      "Quote",
+      "Comma",
+      "Period",
+      "Slash",
+      "Insert",
+      "Home",
+      "End",
+      "PageUp",
+      "PageDown",
+    ].includes(e.code)
+  ) {
+    keyPart = e.code;
+  }
+  if (!keyPart) return null;
+
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("Ctrl");
+  if (e.altKey) parts.push("Alt");
+  if (e.shiftKey) parts.push("Shift");
+  parts.push(keyPart);
+  return parts.join("+");
+}
+
 function isNonEquippable(parsed: ParsedClipboardItem): boolean {
   return (
     parsed.unidentified ||
@@ -108,13 +191,15 @@ export const OverlayApp: React.FC = () => {
   const [game, setGame] = useState<GameId>("poe2");
   const [conn, setConn] = useState<OverlayConnectionState>({
     apiOrigin: "https://pobagent.com",
-    hotkey: "Ctrl+Shift+D",
+    hotkey: "Ctrl+D",
     paired: false,
     builds: [],
   });
   const [authInFlight, setAuthInFlight] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [refreshingState, setRefreshingState] = useState(false);
+  const [hotkeyRecording, setHotkeyRecording] = useState(false);
+  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
 
   const [rawText, setRawText] = useState<string>("");
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
@@ -259,16 +344,68 @@ export const OverlayApp: React.FC = () => {
     };
   }, [analyzeClipboardText, conn.activeBuild?.game, game]);
 
-  // ESC 키로 즉시 오버레이 숨김
+  // 단축키 변경 녹화 모드: ESC는 녹화 취소, 그 외 키 조합은 Rust 전역 단축키로 즉시 등록·저장
+  const stopHotkeyRecording = useCallback(async () => {
+    setHotkeyRecording(false);
+    setHotkeyError(null);
+    try {
+      await invoke("overlay_set_hotkey_recording", { recording: false });
+    } catch {
+      // 이미 복구됨
+    }
+  }, []);
+
+  const toggleHotkeyRecording = async () => {
+    if (hotkeyRecording) {
+      await stopHotkeyRecording();
+      return;
+    }
+    setHotkeyError(null);
+    setHotkeyRecording(true);
+    try {
+      await invoke("overlay_set_hotkey_recording", { recording: true });
+    } catch (err) {
+      setHotkeyRecording(false);
+      setHotkeyError(String(err));
+    }
+  };
+
+  const applyHotkeyString = useCallback(async (hotkeyStr: string) => {
+    setHotkeyError(null);
+    try {
+      const next = await invoke<OverlayConnectionState>("overlay_set_hotkey", {
+        hotkey: hotkeyStr,
+      });
+      setConn(next);
+      setHotkeyRecording(false);
+    } catch (err) {
+      setHotkeyError(String(err));
+    }
+  }, []);
+
+  // ESC 키 처리: 단축키 녹화 중이면 녹화만 취소, 평소에는 오버레이 숨김
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (hotkeyRecording) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === "Escape") {
+          void stopHotkeyRecording();
+          return;
+        }
+        const combo = keyboardEventToHotkey(e);
+        if (combo) {
+          void applyHotkeyString(combo);
+        }
+        return;
+      }
       if (e.key === "Escape") {
         void invoke("overlay_hide");
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [hotkeyRecording, stopHotkeyRecording, applyHotkeyString]);
 
   // Rust 루프백 Google OAuth 완료/취소/오류 이벤트 수신
   useEffect(() => {
@@ -343,21 +480,6 @@ export const OverlayApp: React.FC = () => {
     }
   };
 
-  const handleManualRead = async () => {
-    try {
-      const payload = await invoke<ClipboardCapturePayload>("overlay_read_clipboard_once");
-      if (payload.rejectedReason) {
-        setCaptureNotice(payload.rejectedReason);
-        return;
-      }
-      if (payload.text) {
-        void analyzeClipboardText(payload.text, conn.activeBuild?.game ?? game);
-      }
-    } catch (err) {
-      setCaptureNotice(String(err));
-    }
-  };
-
   const slotLabel = (slot: string) => (isKo ? SLOT_LABELS_KO[slot] ?? slot : slot);
 
   return (
@@ -370,19 +492,21 @@ export const OverlayApp: React.FC = () => {
         <div className="hud-controls">
           <button
             type="button"
+            className={`hud-btn hud-hotkey-btn ${hotkeyRecording ? "is-recording" : ""}`}
+            onClick={() => void toggleHotkeyRecording()}
+            title={t("단축키 변경 (클릭 후 원하는 키 조합 입력)", "Change hotkey")}
+          >
+            <Keyboard size={12} />
+            <kbd className="hud-hotkey-kbd">
+              {hotkeyRecording ? t("키 입력 중…", "Press key…") : conn.hotkey}
+            </kbd>
+          </button>
+          <button
+            type="button"
             className="hud-btn"
             onClick={() => setLang((prev) => (prev === "ko" ? "en" : "ko"))}
           >
             {isKo ? "KOR" : "ENG"}
-          </button>
-          <button
-            type="button"
-            className="hud-btn hud-btn-gold"
-            onClick={() => void handleManualRead()}
-            title={t("클립보드에서 PoE 아이템 1회 읽기", "Read PoE item from clipboard once")}
-          >
-            <Clipboard size={12} />
-            {t("1회 읽기", "Read")}
           </button>
           <button
             type="button"
@@ -460,18 +584,50 @@ export const OverlayApp: React.FC = () => {
             </div>
             <button
               type="button"
-              className="hud-btn hud-btn-gold"
+              className="hud-btn hud-btn-google"
               disabled={authInFlight}
               onClick={() => void handleStartGoogleLogin()}
             >
-              {authInFlight ? <Loader2 size={11} className="spin" /> : <LogIn size={11} />}
-              {t("Google로 로그인", "Sign in with Google")}
+              {authInFlight ? <Loader2 size={13} className="spin" /> : <GoogleGIcon />}
+              <span>{t("Google로 로그인", "Sign in with Google")}</span>
             </button>
           </>
         )}
       </div>
 
       <main className="hud-body">
+        {hotkeyRecording && (
+          <div className="hud-hotkey-box" role="status">
+            <div className="hud-hotkey-row">
+              <span className="hud-hotkey-title">
+                {t("새 단축키 조합을 눌러 주세요", "Press your new hotkey combination")}
+              </span>
+              <div className="hud-hotkey-actions">
+                <button
+                  type="button"
+                  className="hud-btn"
+                  onClick={() => void applyHotkeyString("Ctrl+D")}
+                >
+                  {t("기본값 (Ctrl+D)", "Default (Ctrl+D)")}
+                </button>
+                <button
+                  type="button"
+                  className="hud-btn"
+                  onClick={() => void stopHotkeyRecording()}
+                >
+                  {t("취소", "Cancel")}
+                </button>
+              </div>
+            </div>
+            <div className="hud-hotkey-hint">
+              {t(
+                "예: Ctrl+D, Alt+D, Ctrl+Shift+D, F2 (Esc로 취소 · 설정은 자동 저장됩니다)",
+                "e.g. Ctrl+D, Alt+D, Ctrl+Shift+D, F2 (Esc to cancel · saved automatically)",
+              )}
+            </div>
+            {hotkeyError && <div className="hud-notice">{hotkeyError}</div>}
+          </div>
+        )}
         {authInFlight && (
           <div className="hud-pair-box" role="status">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -538,23 +694,29 @@ export const OverlayApp: React.FC = () => {
         ) : (
           <div className="hud-empty">
             <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
-              {t("인게임 아이템 판정 대기 중", "Ready for item check")}
+              {t("인게임 아이템 시세 확인 대기 중", "Ready for price check")}
             </strong>
             <div>
-              {t("1) 게임에서 아이템에 마우스를 올리고 ", "1) Hover an item in game and press ")}
-              <kbd>Ctrl+C</kbd> / <kbd>Ctrl+Alt+C</kbd>
-            </div>
-            <div>
-              {t("2) 단축키 ", "2) Press ")}
+              {t("게임에서 아이템 위에 마우스를 올리고 ", "Hover an item in game and press ")}
               <kbd>{conn.hotkey}</kbd>
-              {t(" 또는 상단 [1회 읽기] 클릭", " or click [Read] above")}
+            </div>
+            <div style={{ fontSize: 11.5 }}>
+              {t(
+                "내부에서 자동으로 아이템을 복사·파싱해 시세와 가변 롤을 즉시 표시합니다.",
+                "Automatically copies and parses the hovered item to show price & roll quality.",
+              )}
             </div>
           </div>
         )}
       </main>
 
       <footer className="hud-foot">
-        <span>{t("수동 복사 + 수동 단축키 1회 · 게임 입력 전송 0", "Manual copy + 1 manual hotkey · 0 game input")}</span>
+        <span>
+          {t(
+            `${conn.hotkey} 시세 확인 · 상단 단축키 클릭 시 변경 · 숨기기 Esc`,
+            `${conn.hotkey} price check · Click hotkey above to customize · Esc to hide`,
+          )}
+        </span>
         <span>{conn.apiOrigin.replace(/^https?:\/\//, "")}</span>
       </footer>
     </div>

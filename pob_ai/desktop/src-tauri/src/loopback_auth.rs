@@ -15,6 +15,9 @@ use tokio::net::{TcpListener, TcpStream};
 use url::Url;
 
 pub const GENERIC_OVERLAY_DEVICE_NAME: &str = "POB AGENT Overlay";
+pub const GENERIC_DESKTOP_DEVICE_NAME: &str = "POB AGENT Desktop";
+pub const DESKTOP_REDEEM_COOKIE_NAME: &str = "pob_desktop_redeem";
+pub const DESKTOP_REDEEM_PATH: &str = "/api/auth/desktop/redeem";
 pub const LOOPBACK_TIMEOUT_SECS: u64 = 180;
 pub const MAX_STRAY_REQUESTS: usize = 24;
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
@@ -76,12 +79,48 @@ pub fn build_google_login_url(
     session: &PkceAuthSession,
     app_version: &str,
 ) -> Result<String, String> {
+    build_loopback_start_url(
+        api_origin,
+        "/api/overlay/auth/start",
+        GENERIC_OVERLAY_DEVICE_NAME,
+        port,
+        session,
+        app_version,
+    )
+}
+
+/// 앱 웹 창(`main`) + 오버레이 통합 로그인용 `/api/auth/desktop/start` URL을 생성한다.
+/// 복귀 경로(next)는 URL에 싣지 않고 Rust 메모리에만 안전하게 보관한다.
+pub fn build_desktop_web_login_url(
+    api_origin: &str,
+    port: u16,
+    session: &PkceAuthSession,
+    app_version: &str,
+) -> Result<String, String> {
+    build_loopback_start_url(
+        api_origin,
+        "/api/auth/desktop/start",
+        GENERIC_DESKTOP_DEVICE_NAME,
+        port,
+        session,
+        app_version,
+    )
+}
+
+fn build_loopback_start_url(
+    api_origin: &str,
+    start_path: &str,
+    device_name: &str,
+    port: u16,
+    session: &PkceAuthSession,
+    app_version: &str,
+) -> Result<String, String> {
     if port < 1024 {
         return Err("허용되지 않은 루프백 포트 범위입니다.".into());
     }
     let expected = Url::parse(api_origin).map_err(|_| "유효하지 않은 API 오리진입니다.")?;
     let mut target = expected
-        .join("/api/overlay/auth/start")
+        .join(start_path)
         .map_err(|_| "로그인 시작 경로를 구성할 수 없습니다.")?;
     if target.origin() != expected.origin() {
         return Err("로그인 URL 오리진이 고정 서버와 일치하지 않아 차단했습니다.".into());
@@ -93,10 +132,71 @@ pub fn build_google_login_url(
         pairs.append_pair("code_challenge", &session.code_challenge);
         pairs.append_pair("code_challenge_method", "S256");
         // 브라우저 기록 노출 방지를 위해 PC명 대신 일반 앱 이름만 전달한다.
-        pairs.append_pair("device_name", GENERIC_OVERLAY_DEVICE_NAME);
+        pairs.append_pair("device_name", device_name);
         pairs.append_pair("app_version", app_version);
     }
     Ok(target.to_string())
+}
+
+/// `main` 웹 창 로그인 후 돌아갈 안전한 상대 경로만 선별한다(오픈 리다이렉트·/api/ 경로 차단).
+pub fn sanitize_safe_return_path(raw: Option<&str>) -> Option<String> {
+    let path = raw?.trim();
+    if path.is_empty()
+        || path == "/"
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.starts_with("/\\")
+        || path.starts_with("/api/")
+        || path.starts_with("/overlay/pair")
+        || path.contains('\r')
+        || path.contains('\n')
+        || path.len() > 256
+    {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+/// 1회용 30초 `pob_desktop_redeem` HttpOnly 쿠키와 정확한 `/api/auth/desktop/redeem` URL을 생성한다.
+/// URL에 `?ticket=`을 절대 싣지 않으며, `main` WebView2 쿠키 저장소에만 직접 주입한다.
+pub fn build_desktop_redeem_cookie(
+    api_origin: &str,
+    ticket: &str,
+) -> Result<(tauri::webview::cookie::Cookie<'static>, Url), String> {
+    if !is_valid_code_token(ticket) {
+        return Err("서버가 반환한 데스크톱 세션 티켓 형식이 올바르지 않습니다.".into());
+    }
+    let expected = Url::parse(api_origin).map_err(|_| "유효하지 않은 API 오리진입니다.")?;
+    let host = expected
+        .host_str()
+        .filter(|h| !h.is_empty() && !h.starts_with('.') && !h.contains(':'))
+        .ok_or("유효한 API 호스트를 확인할 수 없습니다.")?
+        .to_string();
+    let redeem_url = expected
+        .join(DESKTOP_REDEEM_PATH)
+        .map_err(|_| "세션 교환 경로를 구성할 수 없습니다.")?;
+    if redeem_url.origin() != expected.origin()
+        || redeem_url.path() != DESKTOP_REDEEM_PATH
+        || redeem_url.query().is_some()
+        || redeem_url.fragment().is_some()
+    {
+        return Err("세션 교환 URL 검증에 실패했습니다.".into());
+    }
+
+    let secure = expected.scheme() == "https";
+    let cookie = tauri::webview::cookie::Cookie::build((
+        DESKTOP_REDEEM_COOKIE_NAME,
+        ticket.to_string(),
+    ))
+    .domain(host)
+    .path(DESKTOP_REDEEM_PATH)
+    .http_only(true)
+    .same_site(tauri::webview::cookie::SameSite::Lax)
+    .secure(secure)
+    .max_age(tauri::webview::cookie::time::Duration::seconds(30))
+    .build();
+
+    Ok((cookie, redeem_url))
 }
 
 pub async fn bind_loopback_listener() -> Result<(TcpListener, u16), String> {
@@ -387,6 +487,44 @@ mod tests {
             pairs.get("device_name").map(String::as_str),
             Some(GENERIC_OVERLAY_DEVICE_NAME)
         );
+    }
+
+    #[test]
+    fn desktop_web_login_url_and_redeem_cookie_match_security_contract() {
+        let s = generate_pkce_session().unwrap();
+        let url_str =
+            build_desktop_web_login_url("https://pobagent.com", 54321, &s, "0.1.0").unwrap();
+        let url = Url::parse(&url_str).unwrap();
+        assert_eq!(url.path(), "/api/auth/desktop/start");
+        let pairs: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("device_name").map(String::as_str), Some(GENERIC_DESKTOP_DEVICE_NAME));
+        assert!(!pairs.contains_key("next"));
+        assert!(!pairs.contains_key("mode"));
+
+        let ticket = "T".repeat(43);
+        let (cookie, redeem_url) = build_desktop_redeem_cookie("https://pobagent.com", &ticket).unwrap();
+        assert_eq!(cookie.name(), DESKTOP_REDEEM_COOKIE_NAME);
+        assert_eq!(cookie.value(), ticket);
+        assert_eq!(cookie.domain(), Some("pobagent.com"));
+        assert_eq!(cookie.path(), Some(DESKTOP_REDEEM_PATH));
+        assert_eq!(cookie.http_only(), Some(true));
+        assert_eq!(cookie.secure(), Some(true));
+        assert_eq!(cookie.same_site(), Some(tauri::webview::cookie::SameSite::Lax));
+        assert_eq!(
+            cookie.max_age(),
+            Some(tauri::webview::cookie::time::Duration::seconds(30))
+        );
+        assert_eq!(redeem_url.as_str(), "https://pobagent.com/api/auth/desktop/redeem");
+        assert!(build_desktop_redeem_cookie("https://pobagent.com", "short").is_err());
+
+        let (local_cookie, _) = build_desktop_redeem_cookie("http://127.0.0.1:8765", &ticket).unwrap();
+        assert_eq!(local_cookie.domain(), Some("127.0.0.1"));
+        assert_eq!(local_cookie.secure(), Some(false));
+
+        assert_eq!(sanitize_safe_return_path(Some("/b/abc123")), Some("/b/abc123".into()));
+        assert_eq!(sanitize_safe_return_path(Some("/")), None);
+        assert_eq!(sanitize_safe_return_path(Some("//evil.com")), None);
+        assert_eq!(sanitize_safe_return_path(Some("/api/auth/desktop/redeem")), None);
     }
 
     #[test]

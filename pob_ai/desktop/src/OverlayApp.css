@@ -153,6 +153,40 @@ select {
   color: #f9eed7;
 }
 
+.hud-btn-google {
+  gap: 6px;
+  padding: 4px 10px;
+  background: #1b1921;
+  border-color: rgba(208, 174, 108, 0.52);
+  color: #f4ece0;
+}
+
+.hud-btn-google:hover:not(:disabled) {
+  background: #25222d;
+  border-color: var(--gold-bright);
+  color: #ffffff;
+}
+
+.hud-hotkey-btn {
+  gap: 5px;
+  padding: 3px 8px;
+  background: rgba(200, 165, 103, 0.08);
+  border-color: rgba(200, 165, 103, 0.36);
+}
+
+.hud-hotkey-btn.is-recording {
+  background: rgba(200, 165, 103, 0.24);
+  border-color: var(--gold-bright);
+  color: var(--gold-bright);
+}
+
+.hud-hotkey-kbd {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--gold-bright);
+}
+
 .hud-btn-icon {
   padding: 4px;
 }
@@ -190,7 +224,8 @@ select {
   user-select: text;
 }
 
-.hud-pair-box {
+.hud-pair-box,
+.hud-hotkey-box {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -198,6 +233,31 @@ select {
   border-radius: 5px;
   background: rgba(200, 165, 103, 0.08);
   border: 1px solid rgba(200, 165, 103, 0.42);
+}
+
+.hud-hotkey-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hud-hotkey-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--gold-bright);
+}
+
+.hud-hotkey-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hud-hotkey-hint {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .hud-pair-code {

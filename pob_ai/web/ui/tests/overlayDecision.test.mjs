@@ -622,4 +622,11 @@ test("Tauri 2 권한 정합성: build.rs에 등록된 모든 overlay_* 커맨드
       `overlay-local.json에 ${cmd} 커맨드 권한(${perm})이 누락되었습니다`,
     );
   }
+  const overlayUi = fs.readFileSync(
+    path.resolve(__dirname, "../../../desktop/src/OverlayApp.tsx"),
+    "utf8",
+  );
+  assert.equal(overlayUi.includes("1회 읽기"), false, "1회 읽기 버튼은 Ctrl+D 통합으로 제거되어야 한다");
+  assert.ok(overlayUi.includes("GoogleGIcon"), "Google 로그인 버튼은 공식 Google G 아이콘을 사용해야 한다");
+  assert.ok(overlayUi.includes("overlay_set_hotkey"), "사용자 지정 단축키 설정 커맨드가 연결되어 있어야 한다");
 });
