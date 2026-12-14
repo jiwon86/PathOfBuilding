@@ -1,0 +1,396 @@
+{
+  "schemaVersion": 1,
+  "poe2": {
+    "headers": {
+      "normal": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 3920
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 8062
+        }
+      },
+      "magic": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 5058
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 10534
+        }
+      },
+      "rare": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 6818
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 14894
+        }
+      },
+      "unique": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 6694
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 13862
+        }
+      },
+      "foil": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 8276
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 15904
+        }
+      },
+      "gem": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 5428
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 11192
+        }
+      },
+      "currency": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 5306
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 10558
+        }
+      },
+      "quest": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 5540
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 10958
+        }
+      },
+      "runic-normal": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 6070
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 11230
+        }
+      },
+      "runic-magic": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 6720
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 12866
+        }
+      },
+      "runic-rare": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 7368
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 14424
+        }
+      },
+      "runic-unique": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 8054
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 15630
+        }
+      },
+      "runic-foil": {
+        "single": {
+          "height": 74,
+          "sideWidth": 71,
+          "middleWidth": 79,
+          "rightWidth": 71,
+          "bytes": 8406
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 104,
+          "middleWidth": 112,
+          "rightWidth": 104,
+          "bytes": 16520
+        }
+      }
+    },
+    "separators": {
+      "normal": {
+        "width": 488,
+        "height": 6,
+        "bytes": 982
+      },
+      "magic": {
+        "width": 488,
+        "height": 6,
+        "bytes": 1138
+      },
+      "rare": {
+        "width": 490,
+        "height": 6,
+        "bytes": 1090
+      },
+      "unique": {
+        "width": 492,
+        "height": 6,
+        "bytes": 1206
+      },
+      "foil": {
+        "width": 492,
+        "height": 8,
+        "bytes": 1428
+      },
+      "gem": {
+        "width": 488,
+        "height": 6,
+        "bytes": 1048
+      },
+      "currency": {
+        "width": 488,
+        "height": 8,
+        "bytes": 1004
+      },
+      "quest": {
+        "width": 488,
+        "height": 6,
+        "bytes": 1100
+      }
+    }
+  },
+  "poe1": {
+    "headers": {
+      "normal": {
+        "single": {
+          "height": 74,
+          "sideWidth": 63,
+          "middleWidth": 63,
+          "rightWidth": 63,
+          "bytes": 3260
+        }
+      },
+      "magic": {
+        "single": {
+          "height": 74,
+          "sideWidth": 63,
+          "middleWidth": 63,
+          "rightWidth": 63,
+          "bytes": 3794
+        }
+      },
+      "rare": {
+        "single": {
+          "height": 74,
+          "sideWidth": 63,
+          "middleWidth": 63,
+          "rightWidth": 63,
+          "bytes": 4488
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 96,
+          "middleWidth": 96,
+          "rightWidth": 96,
+          "bytes": 9726
+        }
+      },
+      "unique": {
+        "single": {
+          "height": 74,
+          "sideWidth": 63,
+          "middleWidth": 63,
+          "rightWidth": 63,
+          "bytes": 4108
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 96,
+          "middleWidth": 96,
+          "rightWidth": 96,
+          "bytes": 8688
+        }
+      },
+      "foil": {
+        "single": {
+          "height": 74,
+          "sideWidth": 63,
+          "middleWidth": 63,
+          "rightWidth": 63,
+          "bytes": 5954
+        },
+        "double": {
+          "height": 119,
+          "sideWidth": 96,
+          "middleWidth": 96,
+          "rightWidth": 96,
+          "bytes": 10008
+        }
+      },
+      "gem": {
+        "single": {
+          "height": 74,
+          "sideWidth": 63,
+          "middleWidth": 63,
+          "rightWidth": 63,
+          "bytes": 4284
+        }
+      },
+      "currency": {
+        "single": {
+          "height": 74,
+          "sideWidth": 63,
+          "middleWidth": 63,
+          "rightWidth": 63,
+          "bytes": 4728
+        }
+      },
+      "quest": {
+        "single": {
+          "height": 74,
+          "sideWidth": 63,
+          "middleWidth": 63,
+          "rightWidth": 63,
+          "bytes": 4352
+        }
+      }
+    },
+    "separators": {
+      "normal": {
+        "width": 484,
+        "height": 8,
+        "bytes": 1132
+      },
+      "magic": {
+        "width": 488,
+        "height": 8,
+        "bytes": 1086
+      },
+      "rare": {
+        "width": 488,
+        "height": 8,
+        "bytes": 1230
+      },
+      "unique": {
+        "width": 484,
+        "height": 8,
+        "bytes": 1276
+      },
+      "foil": {
+        "width": 488,
+        "height": 8,
+        "bytes": 1438
+      },
+      "gem": {
+        "width": 490,
+        "height": 8,
+        "bytes": 1112
+      },
+      "currency": {
+        "width": 488,
+        "height": 8,
+        "bytes": 1164
+      },
+      "quest": {
+        "width": 488,
+        "height": 8,
+        "bytes": 1078
+      }
+    }
+  }
+}

@@ -2,6 +2,12 @@
 // PoE 1 / PoE 2 한국어·영어 인게임 클립보드(Ctrl+C / Ctrl+Alt+C) 파서.
 // Three.js·패시브트리 등 무거운 의존성 없이 순수 TypeScript로만 동작한다.
 
+import {
+  isRunicEquipmentBase,
+  resolveTooltipHeaderKind,
+  type TooltipHeaderKind,
+} from "../tooltip/runicEquipment.ts";
+
 export type ClipboardLang = "ko" | "en";
 export type ClipboardCopyKind = "advanced" | "normal";
 export type ClipboardRarity =
@@ -141,6 +147,9 @@ export interface ParsedClipboardItem {
   rarity: ClipboardRarity;
   name: string;
   baseType: string;
+  /** 표시 전용. 검색과 가격 판정에서는 원래 rarity, category, baseType을 사용한다. */
+  headerKind: TooltipHeaderKind;
+  headerSubtitle: string | null;
   /** 방어도·회피·에너지 보호막·공격 속도 등 툴팁 상단 속성 줄 */
   properties: ParsedItemProperty[];
   /** 아이템 유형별 거래소 필터용 구조화 스탯(DPS·방어·치명·공속·정신력·소켓) */
@@ -157,7 +166,7 @@ export interface ParsedClipboardItem {
   mirrored: boolean;
   /** 인게임에서 캐릭터 조건 미충족 등으로 착용 불가 상태인지 여부 */
   cannotUse: boolean;
-  /** 룬숙련/룬벼림(Runemastered/Runeforged) 아이템 여부 */
+  /** 룬 장비 베이스 여부 */
   isRunic: boolean;
   hasFractured: boolean;
   hasDesecrated: boolean;
@@ -183,7 +192,6 @@ const UNIDENTIFIED_RE = /^(?:Unidentified|미확인)$/i;
 const MIRRORED_RE = /^(?:Mirrored|복제됨|복제)$/i;
 const CANNOT_USE_RE =
   /^(?:아이템 착용 불가\.?\s*아이템 효과 미적용\.?|You cannot use this item\.?\s*Its stats will be ignored\.?)$/i;
-const RUNIC_BASE_RE = /^(?:룬숙련|룬벼림|Runemastered|Runeforged)\s+/i;
 
 // 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (분열/훼손/모독/제작 접두 포함)
 const ADV_HEADER_EN_RE =
@@ -639,8 +647,6 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
   let itemClassRaw = "";
   let rarityRaw = "";
   let rarity: ClipboardRarity = "unknown";
-  let name = "";
-  let baseType = "";
   let itemLevel: number | null = null;
   let quality: number | null = null;
   let sockets: string | null = null;
@@ -700,16 +706,27 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     if (titleLines.length > 0) break;
   }
 
-  if (rarity === "rare" || rarity === "unique") {
-    name = titleLines[0] ?? "";
-    baseType = titleLines[1] ?? titleLines[0] ?? "";
-  } else {
-    name = titleLines[0] ?? "";
-    baseType = titleLines[0] ?? "";
-  }
-  const isRunic = RUNIC_BASE_RE.test(baseType) || RUNIC_BASE_RE.test(name);
-
+  const name = titleLines[0] ?? "";
+  const baseType = rarity === "rare" || rarity === "unique" ? titleLines[1] ?? name : name;
   const category = classifyCategory(itemClassRaw, baseType, rarity);
+
+  // 거래 분류에 없는 아이템도 클립보드가 명시한 헤더와 두 번째 줄을 보존한다.
+  const labels = [itemClassRaw, rarityRaw];
+  const isLineage = labels.some((label) => /^(?:lineage support gems?|혈통 보조 젬)$/i.test(label));
+  const headerKind = resolveTooltipHeaderKind({
+    rarity: /^(?:foil|relic|foil unique|unique \(foil\)|포일|유물)$/i.test(rarityRaw) ? "foil" : rarity,
+    category,
+    isGem: category === "gem" || isLineage,
+    isLineage,
+    isQuest: labels.some((label) => /^(?:quest(?: items?)?|퀘스트(?: 아이템)?)$/i.test(label)),
+    isCurrency: labels.some((label) => /^(?:divination cards?|점술 카드)$/i.test(label)),
+  });
+  const headerBase = headerKind === "foil" ? titleLines[1] ?? name : baseType;
+  const headerSubtitle = headerBase !== name ? headerBase : null;
+  const isRunic =
+    headerKind !== "currency" && headerKind !== "gem" && headerKind !== "quest" &&
+    isRunicEquipmentBase(headerBase);
+
   const properties: ParsedItemProperty[] = [];
   let requirementsText: string | null = null;
   let flavourText: string | null = null;
@@ -992,6 +1009,8 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     rarity,
     name,
     baseType,
+    headerKind,
+    headerSubtitle,
     properties,
     equipmentStats,
     requirementsText,

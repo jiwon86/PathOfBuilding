@@ -6,6 +6,8 @@ import { ChevronDown, ChevronUp, Loader2, RefreshCw } from "lucide-react";
 import divineOrbIcon from "../assets/currency/divine.webp";
 import chaosOrbIcon from "../assets/currency/chaos.webp";
 import exaltedOrbIcon from "../assets/currency/exalted.webp";
+import { ItemTooltipHeader, ItemTooltipSeparator } from "../tooltip/ItemTooltipHeader";
+import { resolveTooltipHeaderAssets } from "../tooltip/tooltipHeaderAssets";
 import type {
   ClipboardNormalizationReport,
   EconomyLookupItem,
@@ -17,7 +19,6 @@ import type {
   SlotCompareEntry,
 } from "../types";
 import type {
-  ClipboardRarity,
   EquipmentFilterKey,
   ParsedClipboardItem,
   ParsedItemProperty,
@@ -218,22 +219,6 @@ const MiniSparkline: React.FC<{ points: number[]; trend: "up" | "down" | "flat" 
     </svg>
   );
 };
-
-function rarityTooltipClass(rarity: ClipboardRarity): string {
-  switch (rarity) {
-    case "unique":
-      return "ov-tt-unique";
-    case "rare":
-      return "ov-tt-rare";
-    case "magic":
-      return "ov-tt-magic";
-    case "currency":
-    case "gem":
-      return "ov-tt-currency";
-    default:
-      return "ov-tt-normal";
-  }
-}
 
 function describeMarketVerdict(
   item: EconomyLookupItem,
@@ -768,7 +753,12 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   ]);
 
   const displayName = parsed.name || parsed.baseType || t("알 수 없는 아이템", "Unknown item");
-  const showBaseSub = Boolean(parsed.baseType && parsed.baseType !== parsed.name);
+  const isRunic = game === "poe2" && parsed.isRunic;
+  const { borderColor } = resolveTooltipHeaderAssets(game, parsed.headerKind, {
+    lines: parsed.headerSubtitle ? "double" : "single",
+    runic: isRunic,
+  });
+  const separator = <ItemTooltipSeparator game={game} kind={parsed.headerKind} />;
   const copyNameTarget =
     parsed.rarity === "rare" ? parsed.baseType || displayName : displayName;
 
@@ -1574,7 +1564,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     >
       {/* 좌측(오버레이는 하단): 인게임 PoE 툴팁 원형 그대로 + 아트워크 + 가변 롤 슬라이더/입력 + 최하단 서사 */}
       <div
-        className={`ov-poe-tt ${rarityTooltipClass(parsed.rarity)} ${parsed.isRunic ? "is-runic" : ""} ${parsed.corrupted ? "is-corrupted" : ""} ${showArtPane ? "has-art" : ""}`}
+        className={`ov-poe-tt ${isRunic ? "is-runic" : ""} ${parsed.corrupted ? "is-corrupted" : ""} ${showArtPane ? "has-art" : ""}`}
+        style={{ borderColor }}
       >
         <div className={showArtPane ? "ov-tt-split" : "ov-tt-main-col"}>
           {showArtPane && artUrl && (
@@ -1593,14 +1584,13 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
           )}
 
           <div className="ov-tt-main-col">
-            <div className="ov-tt-header">
-              <span className="ov-tt-cap ov-tt-cap-l" aria-hidden="true" />
-              <span className="ov-tt-cap ov-tt-cap-r" aria-hidden="true" />
-              <div className="ov-tt-title-block">
-                <div className="ov-tt-title">{displayName}</div>
-                {showBaseSub && <div className="ov-tt-subtitle">{parsed.baseType}</div>}
-              </div>
-            </div>
+            <ItemTooltipHeader
+              game={game}
+              kind={parsed.headerKind}
+              runic={isRunic}
+              title={displayName}
+              subtitle={parsed.headerSubtitle}
+            />
 
             <div className="ov-tt-body">
               {parsed.cannotUse && (
@@ -1611,9 +1601,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                       "You cannot use this item. Its stats will be ignored",
                     )}
                   </div>
-                  <div className="ov-tt-divider">
-                    <span className="ov-tt-divider-pip" />
-                  </div>
+                  {separator}
                 </>
               )}
               <div className={`ov-tt-props ${showConditionControls && equipmentPropRows.some((r) => r.spec) ? "has-filters" : ""}`}>
@@ -1708,9 +1696,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
 
               {(parsed.itemLevel != null || parsed.requirementsText) && (
                 <>
-                  <div className="ov-tt-divider">
-                    <span className="ov-tt-divider-pip" />
-                  </div>
+                  {separator}
                   <div className="ov-tt-meta-block">
                     {parsed.requirementsText && (
                       <div className="ov-tt-prop">
@@ -1782,9 +1768,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
 
               {parsed.enchantMods.length > 0 && (
                 <>
-                  <div className="ov-tt-divider">
-                    <span className="ov-tt-divider-pip" />
-                  </div>
+                  {separator}
                   <div className="ov-tt-mod-group">
                     {parsed.enchantMods.map((mod, idx) => (
                       <div key={`enchant-${idx}`} className="ov-tt-prop ov-tt-prop-plain-center">
@@ -1797,9 +1781,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
 
               {parsed.runeMods.length > 0 && (
                 <>
-                  <div className="ov-tt-divider">
-                    <span className="ov-tt-divider-pip" />
-                  </div>
+                  {separator}
                   <div className="ov-tt-mod-group">
                     {parsed.runeMods.map((mod, idx) => (
                       <div key={`rune-${idx}`} className="ov-tt-prop ov-tt-prop-plain-center">
@@ -1812,9 +1794,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
 
               {decision.implicitRows.length > 0 && (
                 <>
-                  <div className="ov-tt-divider">
-                    <span className="ov-tt-divider-pip" />
-                  </div>
+                  {separator}
                   <div className="ov-tt-mod-group">
                     {decision.implicitRows.map(renderTooltipModRow)}
                   </div>
@@ -1823,9 +1803,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
 
               {decision.modRows.length > 0 && (
                 <>
-                  <div className="ov-tt-divider">
-                    <span className="ov-tt-divider-pip" />
-                  </div>
+                  {separator}
                   <div className="ov-tt-mod-group">
                     {decision.modRows.map(renderTooltipModRow)}
                   </div>
@@ -1834,9 +1812,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
 
               {(parsed.corrupted || parsed.unidentified || parsed.mirrored) && (
                 <>
-                  <div className="ov-tt-divider">
-                    <span className="ov-tt-divider-pip" />
-                  </div>
+                  {separator}
                   <div className="ov-tt-flags">
                     {parsed.unidentified && <span className="ov-tt-flag is-red">{t("미확인", "Unidentified")}</span>}
                     {parsed.corrupted && <span className="ov-tt-flag is-red">{t("타락", "Corrupted")}</span>}
@@ -1847,9 +1823,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
 
               {parsed.flavourText && (
                 <>
-                  <div className="ov-tt-divider">
-                    <span className="ov-tt-divider-pip" />
-                  </div>
+                  {separator}
                   <div className="ov-tt-flavour">{parsed.flavourText}</div>
                 </>
               )}

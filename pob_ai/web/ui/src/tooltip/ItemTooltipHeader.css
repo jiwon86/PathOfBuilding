@@ -1,0 +1,78 @@
+.item-tooltip-header {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  /* A wrapped title needs more clearance from the top and bottom ornaments. */
+  padding: clamp(10px, 26px - 5%, 16px) min(var(--header-side), 20%);
+  line-height: 18px;
+  text-align: center;
+  text-shadow: 0 1px 3px #000, 0 0 4px #000;
+  white-space: normal;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+/* Let the text set the height. The artwork scales with it, independently of the card width. */
+.item-tooltip-header-art {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  container-type: size;
+}
+
+.item-tooltip-header-art::before,
+.item-tooltip-header-art::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  --cap: min(20%, calc(100cqh * var(--header-cap-ratio)));
+}
+
+/* Paint the repeating strip one pixel under each end to cover fractional device pixels. */
+.item-tooltip-header-art::before {
+  inset-inline: calc(var(--cap) - 1px);
+  background: var(--header-middle) repeat-x left center / calc(100cqh * var(--header-tile-ratio)) 100%;
+}
+
+.item-tooltip-header-art::after {
+  background-image: var(--header-left), var(--header-right);
+  background-position: left center, right center;
+  background-repeat: no-repeat;
+  background-size: var(--cap) 100%;
+}
+
+.item-tooltip-header[data-kind="foil"]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(112deg, transparent 20%, #73ffe413 36%, #fff2ae1c 45%, #d692ff12 52%, transparent 75%);
+}
+
+.item-tooltip-header-title {
+  font-family: var(--font-display, "Palatino Linotype", Georgia, serif);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+}
+
+.item-tooltip-header-subtitle {
+  font-size: 12px;
+  line-height: 14px;
+  color: var(--header-subtitle);
+}
+
+.item-tooltip-separator {
+  flex: none;
+  width: 100%;
+  height: 4px;
+  margin: 6px auto;
+  background: center / 100% 100% no-repeat;
+}

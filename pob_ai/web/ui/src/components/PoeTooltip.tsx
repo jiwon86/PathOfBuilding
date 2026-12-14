@@ -5,6 +5,13 @@ import { Languages, Loader2 } from "lucide-react";
 import { translateCostStringKo, useGameI18n, type TranslatedText } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
+import {
+  CurrencyTooltipHeader,
+  ItemTooltipHeader,
+  ItemTooltipSeparator,
+  NormalItemTooltipHeader,
+} from "../tooltip/ItemTooltipHeader";
+import { isRunicEquipmentBase, resolveTooltipHeaderKind } from "../tooltip/runicEquipment";
 import type {
   GameId,
   GemSocketColor,
@@ -1119,6 +1126,12 @@ function translateRuneLimit(rawLimit: string, isKo: boolean): string {
   return rawLimit;
 }
 
+function itemTooltipLabel(original: string, translation: TranslatedText, useKo: boolean) {
+  if (!useKo) return original;
+  if (translation.origin !== "mt") return translation.text;
+  return <>{translation.text}<span className="poe-tt-mt-tag">임시</span></>;
+}
+
 export interface PoeRuneTooltipProps {
   floating?: boolean;
   game: GameId;
@@ -1173,6 +1186,7 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
 
     const isFilled = Boolean(name && name !== "None");
     if (!isFilled) {
+      const subtitle = slotLabel && typeof socketIndex === "number" ? `${slotLabel} · #${socketIndex + 1}` : slotLabel;
       return (
         <div
           ref={ref}
@@ -1182,24 +1196,16 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
           onMouseEnter={onMouseEnter}
           onMouseLeave={onMouseLeave}
         >
-          <div className="poe-rune-tt-head is-empty">
-            <span className="poe-rune-tt-orb" aria-hidden="true">
-              <span className="poe2-rune-socket-pit" />
-            </span>
-            <div className="poe-rune-tt-titles">
-              <div className="poe-rune-tt-name">
-                {isKo ? "빈 룬 소켓" : "Empty Rune Socket"}
-              </div>
-              {slotLabel && (
-                <div className="poe-rune-tt-sub">
-                  {slotLabel}
-                  {typeof socketIndex === "number" ? ` · #${socketIndex + 1}` : ""}
-                </div>
-              )}
-            </div>
-          </div>
+          <NormalItemTooltipHeader
+            game={game}
+            title={isKo ? "빈 룬 소켓" : "Empty Rune Socket"}
+            subtitle={subtitle}
+          />
           <div className="poe-rune-tt-body">
-            <div className="poe-rune-tt-note">
+            <div className="poe-rune-tt-info poe-rune-tt-note">
+              <span className="poe-rune-tt-orb is-empty" aria-hidden="true">
+                <span className="poe2-rune-socket-pit" />
+              </span>
               {isKo
                 ? "슬롯을 클릭해 룬 또는 영혼 핵을 장착할 수 있습니다."
                 : "Click this slot to socket a Rune or Soul Core."}
@@ -1211,12 +1217,12 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
 
     const rawName = name!;
     const trName = translateItemName(game, rawName);
-    const title = isKo ? trName.text : rawName;
     const subEn = isKo && trName.text !== rawName ? rawName : null;
     const rawLines = meta && meta.lines.length > 0 ? meta.lines : fallbackLines;
     const translatedLines = translateItemModLines(rawLines, game, translateStatLine);
     const levelReq = meta?.levelReq ?? 0;
     const levelShort = playerLevel !== undefined && levelReq > 0 && playerLevel < levelReq;
+    const separator = <ItemTooltipSeparator game={game} kind="currency" />;
 
     return (
       <div
@@ -1227,38 +1233,35 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
         onMouseEnter={onMouseEnter}
         onMouseLeave={onMouseLeave}
       >
-        <div className="poe-rune-tt-head">
-          <span className="poe-rune-tt-orb" aria-hidden="true">
-            {resolvedIcon ? (
-              <img
-                src={resolvedIcon}
-                alt=""
-                decoding="async"
-                draggable={false}
-                onError={() => setImgFailed(true)}
-              />
-            ) : (
-              <span className="poe2-rune-socket-glyph" />
-            )}
-          </span>
-          <div className="poe-rune-tt-titles">
-            <div className="poe-rune-tt-name">{title}</div>
-            {subEn && <div className="poe-rune-tt-sub">{subEn}</div>}
+        <CurrencyTooltipHeader game={game} title={itemTooltipLabel(rawName, trName, isKo)} />
+        <div className="poe-rune-tt-body">
+          <div className="poe-rune-tt-info">
+            <span className="poe-rune-tt-orb" aria-hidden="true">
+              {resolvedIcon ? (
+                <img
+                  src={resolvedIcon}
+                  alt=""
+                  decoding="async"
+                  draggable={false}
+                  onError={() => setImgFailed(true)}
+                />
+              ) : (
+                <span className="poe2-rune-socket-glyph" />
+              )}
+            </span>
+            {subEn && <span className="poe-rune-tt-sub">{subEn}</span>}
             <span className="poe-rune-tt-type">{translateRuneType(meta?.type, isKo)}</span>
           </div>
-        </div>
-
-        <div className="poe-rune-tt-body">
           {patchBanner && (
             <>
               <PatchBannerStrip banner={patchBanner} useKo={isKo} />
-              <PoeDivider tone="gold" />
+              {separator}
             </>
           )}
           {propertyDiffs && propertyDiffs.length > 0 && (
             <>
               <PatchPropertyDiffs diffs={propertyDiffs} useKo={isKo} />
-              <PoeDivider tone="gold" />
+              {separator}
             </>
           )}
           {(slotLabel || levelReq > 0) && (
@@ -1280,7 +1283,7 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
 
           {lineDiffs && lineDiffs.length > 0 ? (
             <>
-              {(slotLabel || levelReq > 0) && <PoeDivider tone="gold" />}
+              {(slotLabel || levelReq > 0) && separator}
               <div className="poe-rune-tt-lines">
                 {lineDiffs.map((ld, idx) => {
                   const sourceEn = cleanPoBModTags(ld.text);
@@ -1306,7 +1309,7 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
             </>
           ) : translatedLines.length > 0 ? (
             <>
-              {(slotLabel || levelReq > 0) && <PoeDivider tone="gold" />}
+              {(slotLabel || levelReq > 0) && separator}
               <div className="poe-rune-tt-lines">
                 {translatedLines.map((itemLine, idx) => (
                   <div key={idx} className="poe-rune-tt-mod">
@@ -1333,7 +1336,7 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
 
           {(meta?.limit || meta?.isSocketBound) && (
             <>
-              <PoeDivider tone="gold" />
+              {separator}
               {meta?.limit && (
                 <div className="poe-rune-tt-limit">{translateRuneLimit(meta.limit, isKo)}</div>
               )}
@@ -1586,23 +1589,16 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       setFallbackFailed(false);
     }, [name, baseName, game, primaryArtUrl, fallbackArtUrl]);
 
-    const rar = rarity.toUpperCase();
-    const theme =
-      rar === "UNIQUE"
-        ? "unique"
-        : rar === "RELIC"
-          ? "relic"
-          : rar === "RARE"
-            ? "rare"
-            : rar === "MAGIC"
-              ? "magic"
-              : "item-normal";
-    const showBase = Boolean(baseName && baseName !== name && !name.includes(baseName));
+    const headerKind = resolveTooltipHeaderKind({ rarity, category: item?.type });
+    const theme = headerKind === "foil" ? "relic" : headerKind === "normal" ? "item-normal" : headerKind;
     const useKo = isKo && !showOriginal;
 
     const flavour = useFlavourText(game, useKo, item?.flavourText, item?.flavourTextKo);
     const trName = translateItemName(game, name);
     const trBase = baseName ? translateItemName(game, baseName) : null;
+    const subtitle = baseName && trBase && !name.includes(baseName)
+      ? itemTooltipLabel(baseName, trBase, useKo)
+      : undefined;
     const trRunes = runes.map((r) => translateItemName(game, r));
 
     const enchantLines = translateItemModLines(lines.enchantModifiers, game, translateStatLine, {
@@ -1661,7 +1657,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
 
     const untranslated = [...flavour.untranslated];
     if (isKo) {
-      if (rar !== "RARE" && trName.origin === "en" && /[a-zA-Z]/.test(trName.original)) {
+      if (headerKind !== "rare" && trName.origin === "en" && /[a-zA-Z]/.test(trName.original)) {
         untranslated.push(trName.original);
       }
       if (trBase && trBase.origin === "en" && /[a-zA-Z]/.test(trBase.original)) {
@@ -2152,9 +2148,14 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       );
     }
 
-    const isRunic = /^(?:Runemastered|Runeforged|룬숙련|룬벼림)\s+/i.test(
-      (baseName || name || "").trim(),
-    );
+    const equipmentBase = baseName || (headerKind === "normal" || headerKind === "magic" ? name : null);
+    const isRunic =
+      game === "poe2" &&
+      headerKind !== "currency" &&
+      headerKind !== "quest" &&
+      headerKind !== "gem" &&
+      isRunicEquipmentBase(equipmentBase);
+    const separator = <ItemTooltipSeparator game={game} kind={headerKind} />;
 
     return (
       <div
@@ -2197,48 +2198,39 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
 
         {/* 우측 정통 PoE 아이템 헤더·능력치·모드 본문 */}
         <div className="poe-tt-main-col">
-          <div className="poe-tt-header">
-            <span className="poe-tt-cap poe-tt-cap-l" aria-hidden="true" />
-            <div className="poe-tt-title-block">
-              <div className="poe-tt-title">
-                {useKo ? trName.text : name}
-                {useKo && trName.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-              </div>
-              {showBase && baseName && (
-                <div className="poe-tt-subtitle">
-                  {useKo && trBase ? trBase.text : baseName}
-                  {useKo && trBase?.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-                </div>
-              )}
-            </div>
-            <span className="poe-tt-cap poe-tt-cap-r" aria-hidden="true" />
-          </div>
+          <ItemTooltipHeader
+            game={game}
+            kind={headerKind}
+            runic={isRunic}
+            title={itemTooltipLabel(name, trName, useKo)}
+            subtitle={subtitle}
+          />
 
           <div className="poe-tt-body">
             {sections.map((sec, idx) => (
               <React.Fragment key={idx}>
-                {idx > 0 && <PoeDivider tone={theme} />}
+                {idx > 0 && separator}
                 {sec}
               </React.Fragment>
             ))}
 
             {flavour.lines.length > 0 && (
               <>
-                <PoeDivider tone={theme} />
+                {separator}
                 <FlavourText lines={flavour.lines} />
               </>
             )}
 
             {footerSlot && (
               <>
-                <PoeDivider tone={theme} />
+                {separator}
                 <div className="poe-tt-footer-slot">{footerSlot}</div>
               </>
             )}
 
             {isKo && (
               <>
-                <PoeDivider tone={theme} />
+                {separator}
                 <div className="poe-tt-actions">
                   <button
                     type="button"
@@ -2516,7 +2508,8 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
     const color: GemSocketColor = tooltip.color ?? "white";
     const isLineage = Boolean(tooltip.isLineage);
     const isSupport = Boolean(tooltip.support);
-    const theme = isLineage ? "unique" : "gem";
+    const theme = resolveTooltipHeaderKind({ isGem: true, isLineage });
+    const separator = <ItemTooltipSeparator game={game} kind={theme} />;
 
     const translateGemHeading = (label: string): TranslatedText => {
       const gem = translateGem(game, label);
@@ -3225,17 +3218,12 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
 
         {/* 우측 정통 PoE 젬 헤더·속성·설명·레벨별 효과 본문 */}
         <div className="poe-tt-main-col">
-          <div className="poe-tt-header">
-            <span className="poe-tt-cap poe-tt-cap-l" aria-hidden="true" />
-            <div className="poe-tt-title-block">
-              <div className="poe-tt-title">
-                {useKo ? trName.text : tooltip.name}
-                {useKo && trName.origin === "mt" && <span className="poe-tt-mt-tag">임시</span>}
-              </div>
-              <div className="poe-tt-subtitle">{gemTypeText}</div>
-            </div>
-            <span className="poe-tt-cap poe-tt-cap-r" aria-hidden="true" />
-          </div>
+          <ItemTooltipHeader
+            game={game}
+            kind={theme}
+            title={itemTooltipLabel(tooltip.name, trName, useKo)}
+            subtitle={gemTypeText}
+          />
 
           <div className="poe-tt-body">
             {loading && primarySections.length === 0 ? (
@@ -3248,13 +3236,13 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                 {patchBanner && (
                   <>
                     <PatchBannerStrip banner={patchBanner} useKo={useKo} />
-                    <PoeDivider tone={theme} />
+                    {separator}
                   </>
                 )}
                 {propertyDiffs && propertyDiffs.length > 0 && (
                   <>
                     <PatchPropertyDiffs diffs={propertyDiffs} useKo={useKo} />
-                    <PoeDivider tone={theme} />
+                    {separator}
                   </>
                 )}
                 {remainingPatchLines.length > 0 && (
@@ -3286,19 +3274,19 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                         );
                       })}
                     </div>
-                    <PoeDivider tone={theme} />
+                    {separator}
                   </>
                 )}
                 {primarySections.map((sec, idx) => (
                   <React.Fragment key={idx}>
-                    {idx > 0 && <PoeDivider tone={theme} />}
+                    {idx > 0 && separator}
                     {sec}
                   </React.Fragment>
                 ))}
 
                 {tooltip.secondary && secondarySections.length > 0 && (
                   <>
-                    <PoeDivider tone={theme} />
+                    {separator}
                     <div className="poe-tt-gem-secondary-title">
                       {useKo
                         ? translateGemHeading(tooltip.secondary.name).text
@@ -3306,7 +3294,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
                     </div>
                     {secondarySections.map((sec, idx) => (
                       <React.Fragment key={`sec-${idx}`}>
-                        {idx > 0 && <PoeDivider tone={theme} />}
+                        {idx > 0 && separator}
                         {sec}
                       </React.Fragment>
                     ))}
@@ -3315,7 +3303,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
 
                 {tooltip.corrupted && (
                   <>
-                    <PoeDivider tone={theme} />
+                    {separator}
                     <div className="poe-tt-flags">
                       <div className="poe-tt-flag-corrupted">{useKo ? "타락" : "Corrupted"}</div>
                     </div>
@@ -3324,7 +3312,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
 
                 {tooltip.flavourText && tooltip.flavourText.length > 0 && (
                   <>
-                    <PoeDivider tone={theme} />
+                    {separator}
                     <FlavourText lines={tooltip.flavourText} />
                   </>
                 )}
@@ -3333,7 +3321,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
 
             {isKo && (
               <>
-                <PoeDivider tone={theme} />
+                {separator}
                 <div className="poe-tt-actions">
                   <button
                     type="button"

@@ -831,6 +831,43 @@ test("PoE 2 공식 한글 무기 분류(쇠뇌·부적·함정 도구)와 원소
   assert.equal(trap.category, "trap");
 });
 
+test("룬 장비 헤더는 화폐나 고유 아이템 이름이 아닌 장비 베이스를 기준으로 결정한다", () => {
+  const alloy = parseItemClipboard("아이템 종류: 중첩 가능 화폐\n아이템 희귀도: 화폐\n룬 아버지의 합금");
+  const eye = parseItemClipboard("아이템 종류: 방패\n아이템 희귀도: 고유\n룬 아버지의 눈\n덕망 있는 방어자");
+  const namedRing = parseItemClipboard("Item Class: Rings\nRarity: Rare\nRuneforged Eye\nRuby Ring");
+  assert.equal(alloy.isRunic, false);
+  assert.equal(eye.isRunic, false);
+  assert.equal(namedRing.isRunic, false);
+});
+
+test("룬 장비 헤더는 한영 접두사가 붙은 베이스와 룬 아버지의 갑옷에 적용된다", () => {
+  const gloves = parseItemClipboard("아이템 종류: 장갑\n희귀도: 희귀\n강철 손아귀\n특출난 룬벼림 다부진 미트");
+  const ring = parseItemClipboard("Item Class: Rings\nRarity: Magic\nSanguine Runeforged Ruby Ring of the Kiln");
+  const armour = parseItemClipboard("아이템 종류: 갑옷\n희귀도: 일반\n룬 아버지의 탐욕스러운 사슬옷");
+  assert.equal(gloves.isRunic, true);
+  assert.equal(ring.isRunic, true);
+  assert.equal(armour.isRunic, true);
+});
+
+test("클립보드 헤더는 젬·화폐·퀘스트·점술 카드·포일을 구분하되 거래용 분류와 베이스를 보존한다", () => {
+  const gem = parseItemClipboard("아이템 종류: 스킬 젬\n희귀도: 젬\n화염구");
+  const rune = parseItemClipboard("Item Class: Socketables\nRarity: Normal\nIron Rune");
+  const core = parseItemClipboard("아이템 종류: 영혼 핵\n희귀도: 일반\n아즈카파의 영혼 핵");
+  const quest = parseItemClipboard("아이템 종류: 퀘스트 아이템\n희귀도: 일반\n약품 상자");
+  const card = parseItemClipboard("Item Class: Divination Cards\nRarity: Divination Card\nThe Doctor");
+  const foil = parseItemClipboard("Item Class: Belts\nRarity: Relic\nHeadhunter\nLeather Belt");
+  assert.equal(gem.headerKind, "gem");
+  assert.equal(rune.headerKind, "currency");
+  assert.equal(core.headerKind, "currency");
+  assert.equal(quest.headerKind, "quest");
+  assert.equal(card.headerKind, "currency");
+  assert.equal(card.category, "other");
+  assert.equal(foil.headerKind, "foil");
+  assert.equal(foil.headerSubtitle, "Leather Belt");
+  assert.equal(foil.rarity, "unknown");
+  assert.equal(foil.baseType, "Headhunter");
+});
+
 test("룬숙련 고유(흐림노르의 찬가)의 변경 불가 접미사·룬 헤더 판별과 착용 불가 마법 무기(톱니의 몬탄테) 헤더 파싱을 정확히 처리한다", () => {
   const runicUnique = parseItemClipboard(
     [

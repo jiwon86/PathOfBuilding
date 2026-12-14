@@ -35,15 +35,9 @@
    ============================================================ */
 
 .ov-poe-tt {
-  --tt-border: #6b5638;
-  --tt-header-top: #372c1d;
-  --tt-header-bot: #1e1810;
-  --tt-title: #f1dfba;
-  --tt-sub: #b4a282;
-  --tt-divider: #7c643f;
   width: 100%;
   background: rgba(5, 5, 7, 0.96);
-  border: 1px solid var(--tt-border);
+  border: 1px solid;
   box-shadow:
     0 12px 28px rgba(0, 0, 0, 0.72),
     inset 0 0 0 1px rgba(0, 0, 0, 0.9),
@@ -52,51 +46,6 @@
   text-align: center;
   font-size: 12.5px;
   line-height: 1.42;
-}
-
-.ov-tt-unique {
-  --tt-border: #af6025;
-  --tt-header-top: #58260e;
-  --tt-header-bot: #2a1106;
-  --tt-title: #df823b;
-  --tt-sub: #c9773b;
-  --tt-divider: #964f1d;
-}
-
-.ov-tt-rare {
-  --tt-border: #9c863b;
-  --tt-header-top: #504316;
-  --tt-header-bot: #241e09;
-  --tt-title: #ffff77;
-  --tt-sub: #dede78;
-  --tt-divider: #8c7732;
-}
-
-.ov-tt-magic {
-  --tt-border: #4b6fb8;
-  --tt-header-top: #1c2e56;
-  --tt-header-bot: #0e172c;
-  --tt-title: #8888ff;
-  --tt-sub: #8888e0;
-  --tt-divider: #4665a4;
-}
-
-.ov-tt-currency {
-  --tt-border: #9b8052;
-  --tt-header-top: #463820;
-  --tt-header-bot: #201a0e;
-  --tt-title: #e6cb94;
-  --tt-sub: #b9a47c;
-  --tt-divider: #856d45;
-}
-
-.ov-tt-normal {
-  --tt-border: #66666a;
-  --tt-header-top: #343438;
-  --tt-header-bot: #1a1a1d;
-  --tt-title: #c8c8c8;
-  --tt-sub: #9e9ea3;
-  --tt-divider: #5e5e63;
 }
 
 .ov-tt-split {
@@ -180,80 +129,12 @@
   filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.85));
 }
 
-.ov-tt-header {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 42px;
-  padding: 7px 24px;
-  background: linear-gradient(180deg, var(--tt-header-top) 0%, var(--tt-header-bot) 100%);
-  border-bottom: 1px solid var(--tt-border);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-}
-
-.ov-tt-cap {
-  position: absolute;
-  top: 50%;
-  width: 6px;
-  height: 6px;
-  transform: translateY(-50%) rotate(45deg);
-  border: 1px solid var(--tt-border);
-  background: var(--tt-header-bot);
-  pointer-events: none;
-}
-
-.ov-tt-cap-l {
-  left: 10px;
-}
-
-.ov-tt-cap-r {
-  right: 10px;
-}
-
-/* 룬숙련·룬벼림(Runemastered/Runeforged) 아이템 전용 인게임 PoE 2 푸른 룬 각인 툴팁 헤더 */
+/* PoE 2 룬 장비 테두리와 아트워크 */
 .ov-poe-tt.is-runic {
-  border-color: rgba(74, 158, 255, 0.72);
   box-shadow:
     0 18px 40px rgba(0, 0, 0, 0.78),
     0 0 0 1px rgba(82, 174, 255, 0.22),
     inset 0 0 0 1px rgba(120, 200, 255, 0.14);
-}
-
-.ov-poe-tt.is-runic .ov-tt-header {
-  background:
-    radial-gradient(ellipse at 50% 50%, rgba(56, 154, 255, 0.24), rgba(6, 12, 24, 0.94) 72%),
-    linear-gradient(180deg, #0d1d38 0%, #070e1d 52%, #0b1830 100%);
-  border-bottom: 1px solid rgba(90, 182, 255, 0.8);
-  box-shadow:
-    inset 0 1px 0 rgba(168, 226, 255, 0.5),
-    inset 0 -1px 0 rgba(88, 178, 255, 0.36),
-    inset 30px 0 24px -12px rgba(72, 168, 255, 0.56),
-    inset -30px 0 24px -12px rgba(72, 168, 255, 0.56);
-  padding-left: 34px;
-  padding-right: 34px;
-}
-
-.ov-poe-tt.is-runic .ov-tt-cap {
-  width: 22px;
-  height: 32px;
-  transform: translateY(-50%);
-  border: none;
-  background-color: transparent;
-  background-repeat: no-repeat;
-  background-position: center;
-  background-size: contain;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%23bce7ff'/%3E%3Cstop offset='50%25' stop-color='%2356b4ff'/%3E%3Cstop offset='100%25' stop-color='%232e76d6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M3 2 L14 2 L10 7 L17 16 L10 25 L14 30 L3 30 L7 23 L3 16 L7 9 Z' fill='none' stroke='url(%23g)' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M10 10 L14 16 L10 22 L6 16 Z' fill='%238fd4ff' fill-opacity='0.35' stroke='%23bce7ff' stroke-width='1.1'/%3E%3Ccircle cx='10' cy='16' r='1.7' fill='%23e8f8ff'/%3E%3C/svg%3E");
-  filter: drop-shadow(0 0 5px rgba(84, 184, 255, 0.85));
-}
-
-.ov-poe-tt.is-runic .ov-tt-cap-l {
-  left: 6px;
-}
-
-.ov-poe-tt.is-runic .ov-tt-cap-r {
-  right: 6px;
-  transform: translateY(-50%) scaleX(-1);
 }
 
 .ov-poe-tt.is-runic .ov-tt-art-pane {
@@ -268,30 +149,6 @@
   line-height: 1.35;
   text-align: center;
   padding: 1px 4px;
-}
-
-.ov-tt-title-block {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-}
-
-.ov-tt-title {
-  font-family: var(--font-display, "Cinzel", Georgia, serif);
-  font-weight: 700;
-  font-size: 14.5px;
-  line-height: 1.25;
-  letter-spacing: 0.3px;
-  color: var(--tt-title);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
-  word-break: keep-all;
-}
-
-.ov-tt-subtitle {
-  font-size: 11.5px;
-  line-height: 1.25;
-  color: var(--tt-sub);
 }
 
 .ov-tt-body {
@@ -492,25 +349,6 @@
 
 .ov-tt-prop-v.is-aug {
   color: #8888ff;
-}
-
-.ov-tt-divider {
-  position: relative;
-  width: 100%;
-  height: 1px;
-  margin: 6px 0;
-  background: linear-gradient(90deg, transparent 0%, var(--tt-divider) 20%, var(--tt-divider) 80%, transparent 100%);
-}
-
-.ov-tt-divider-pip {
-  display: block;
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 5px;
-  height: 5px;
-  transform: translate(-50%, -50%) rotate(45deg);
-  background: var(--tt-divider);
 }
 
 .ov-tt-mod-group {
