@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from xml.etree import ElementTree
 
 import pytest
 
@@ -132,6 +133,55 @@ def test_patch_edits_supports_on_a_poe2_granted_skill(poe2_engine: Engine) -> No
     assert [gem["name"] for gem in result["groups"][index - 1]["gems"]] == [
         "Freezing Shards"
     ]
+
+
+def test_patch_repairs_a_removed_support_on_an_imported_granted_skill(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Sorceress")
+    engine.set_level(90)
+    engine.equip("Weapon 1", unique="Taryn's Shiver")
+    root = ElementTree.fromstring(engine.save_xml())
+    skill = root.find("./Skills/SkillSet/Skill[@slot='Weapon 1'][@source]")
+    assert skill is not None
+    # Native PoB2 v0.25 export. v0.26 no longer has this support.
+    skill.append(
+        ElementTree.fromstring(
+            '<Gem count="1" enableGlobal1="true" enableGlobal2="true" enabled="true" '
+            'gemId="Metadata/Items/Gem/SupportGemCatharsis" level="1" nameSpec="Catharsis" '
+            'quality="6" skillId="SupportCatharsisPlayer" variantId="CatharsisSupport"/>'
+        )
+    )
+    xml = ElementTree.tostring(root, encoding="unicode")
+    engine.load_xml(xml)
+    group = next(g for g in engine.get_skills()["groups"] if g.get("source"))
+    index = group["index"]
+    assert "Catharsis" in group["gems"][1]["error"]
+
+    before = engine.save_xml()
+    with pytest.raises(EngineCommandError, match="only supports"):
+        engine.patch_gem(index, 2, quality=10)
+    with pytest.raises(EngineCommandError, match="only supports"):
+        engine.patch_gem(index, 2, "Spark")
+    socket = {"group": index, "index": 2}
+    previews = engine.what_if(
+        [{"gem": socket}, {"gem": {**socket, "name": None}}],
+        stats=["CombinedDPS"],
+    )["results"]
+    assert previews[0]["stats"] == previews[1]["stats"]
+    assert engine.save_xml() == before
+
+    replaced = engine.patch_gem(index, 2, "Rapid Casting II")
+    assert replaced["groups"][index - 1]["gems"][1]["name"] == "Rapid Casting II"
+    assert (
+        "Rapid Casting II"
+        in engine.get_skills(applied_supports=True)["appliedSupports"]
+    )
+    engine.load_xml(xml)
+    removed = engine.change_gem(index, 2, None)
+    assert removed["groups"][index - 1]["gems"] == [group["gems"][0]]
+    assert engine.evaluate(["CombinedDPS"])["stats"] == previews[0]["stats"]
 
 
 @pytest.mark.skipif(

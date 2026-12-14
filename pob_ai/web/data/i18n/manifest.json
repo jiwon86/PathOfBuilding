@@ -73,20 +73,20 @@
     "poe2": {
       "dictionaries": {
         "config-i18n": {
-          "bytes": 101493,
+          "bytes": 101777,
           "coverage": {
-            "labels": 579,
-            "labelsKo": 579,
+            "labels": 580,
+            "labelsKo": 580,
             "neutralChoices": 5,
-            "staticTooltips": 269,
-            "staticTooltipsKo": 269,
-            "subSections": 92,
-            "subSectionsKo": 92,
+            "staticTooltips": 270,
+            "staticTooltipsKo": 270,
+            "subSections": 93,
+            "subSectionsKo": 93,
             "textChoices": 133,
             "textChoicesKo": 133
           },
-          "fingerprint": "59b5aaedfe115952836b0b67b7cee4b8d09eeb9df70dce994242014ffc98546f",
-          "sha256": "b637ddac2db804269ae17cf08f46315de2f55440c1b27de1e77f272e37f78972",
+          "fingerprint": "66b6fa6d88064bc46788d65f2521a6bb3e3dcd459a14e862f4d45e6716c51467",
+          "sha256": "977ef73f1201da1631915c9af07df9c18e9ec6119a1493e07f9beb8dd6660ed1",
           "sources": [
             "pob-native-options",
             "pob-ai-authored-config-ko",

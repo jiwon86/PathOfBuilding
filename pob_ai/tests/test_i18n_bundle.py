@@ -75,6 +75,8 @@ def test_bundled_endpoints_have_stable_game_specific_offline_payloads(
                             payload["nodeNames"]["Invoker"]
                             == payload["classes"]["Invoker"]
                         )
+                        assert payload["gems"]["Moonbeams"] == "달의 광선"
+                        assert payload["gems"]["Toxic Pustules"] == "독성 농포"
                 elif kind == "keywords":
                     assert len(payload["keywords"]) == entry["coverage"]["keywords"]
                     assert bool(payload["keywords"]) is (game == "poe2")
@@ -85,6 +87,12 @@ def test_bundled_endpoints_have_stable_game_specific_offline_payloads(
                         == entry["coverage"]["subSectionsKo"]
                         > 0
                     )
+                    if game == "poe2":
+                        options = payload["options"].values()
+                        labels = sum(bool(o.get("label")) for o in options)
+                        tooltips = sum(bool(o.get("tooltip")) for o in options)
+                        assert labels == entry["coverage"]["labels"]
+                        assert tooltips == entry["coverage"]["staticTooltips"]
 
 
 def test_bundle_rejects_a_mismatched_dictionary(tmp_path: Path) -> None:

@@ -237,6 +237,9 @@ end
 
 --- Include passives granted or refunded by the change and other slots that lost their old item.
 local function changedSlot(slot, allocatedBefore, selectedBefore)
+	if build.itemsTab.unresolvedRuneItems and not slot.nodeId then
+		build.itemsTab.activeItemSet[slot.slotName].unresolvedRuneItem = nil
+	end
 	local entry = describeSlot(slot)
 	entry.allocatedNodeIds, entry.deallocated = allocation.changesSince(build.spec, allocatedBefore)
 	entry.displaced = support.displacedSlots(selectedBefore, slot.slotName)

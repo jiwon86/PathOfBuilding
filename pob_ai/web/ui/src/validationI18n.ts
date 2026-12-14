@@ -191,6 +191,11 @@ export function translatePobWarning(
     return `무기 세트 ${m[2]}에 추가 포인트 소모 없이 ${m[1]}pt를 더 배분할 수 있습니다.`;
   }
 
+  m = w.match(/^(.+?) has an unknown rune base\. The item is saved but excluded from calculations\.$/);
+  if (m) {
+    return `${translateSlotName(m[1])} 슬롯의 룬 장비 베이스를 인식할 수 없어 아이템 원본은 저장하고 계산에서 제외했습니다.`;
+  }
+
   // 스킬 사용 자원 부족
   m = w.match(/^You do not have enough (.+?)(%?) to use:\s*(.+)$/);
   if (m) {

@@ -211,7 +211,7 @@ end
 
 function M.passiveLines(node, calc)
 	local lines = support.array()
-	for index, text in ipairs(node.sd or { }) do
+	for index, text in ipairs(passives.modifierLines(node)) do
 		local parsed = node.mods and node.mods[index]
 		if parsed and parsed.combined then
 			if #lines > 0 then lines[#lines].line = lines[#lines].line .. " " .. text end

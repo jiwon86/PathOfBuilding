@@ -802,6 +802,40 @@ def test_invalid_class_or_base(normalizer: ItemClipboardNormalizer) -> None:
         assert normalizer.normalize("poe2", raw)["status"] == "blocked"
 
 
+def test_poe2_exceptional_prefix_on_a_verified_base(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    expected = normalizer.normalize("poe2", _RARE)["normalizedRaw"]
+    for prefix in ("특출난", "Exceptional"):
+        copied = _RARE.replace("루비 반지", f"{prefix} 루비 반지")
+        result = normalizer.normalize("poe2", copied)
+        assert result["normalizedRaw"] == expected
+        assert result["lines"][3]["original"] == f"{prefix} 루비 반지"
+        trade = normalizer.normalize_trade("poe2", copied)
+        assert trade and trade["baseTypeEn"] == "Ruby Ring"
+        assert normalizer.normalize("poe1", copied)["status"] == "blocked"
+    for base in (
+        "특출난 미지의 반지",
+        "특출난 특출난 루비 반지",
+        "특출난 룬벼림 루비 반지",
+    ):
+        copied = _RARE.replace("루비 반지", base)
+        assert normalizer.normalize("poe2", copied)["status"] == "blocked"
+        assert normalizer.normalize_trade("poe2", copied) is None
+
+
+@_NEEDS_INDEX
+def test_poe2_exceptional_keeps_the_rune_base(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    for ko, en in (("룬벼림", "Runeforged"), ("룬숙련", "Runemastered")):
+        copied = (
+            f"아이템 종류: 장갑\n희귀도: 희귀\n강철 손아귀\n특출난 {ko} 다부진 미트"
+        )
+        trade = normalizer.normalize_trade("poe2", copied)
+        assert trade and trade["baseTypeEn"] == f"{en} Stocky Mitts"
+
+
 def test_official_stat_id_slot_without_index(tmp_path: Path) -> None:
     class BundleWithIds(I18nBundle):
         def body(self, game: GameId, kind: BundleKind) -> bytes:

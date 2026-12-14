@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: pob_ai/web/Dockerfile
       args:
-        POE2_REVISION: "${POE2_REVISION:-7567f615ecad84b2826537bbe2435cc93b764fa3}"
+        POE2_REVISION: "${POE2_REVISION:-3d6df1a6600976d50131baa5698e606f31e51db5}"
     environment:
       POB_SESSION_STORE_LIMIT: "${POB_SESSION_STORE_LIMIT:-500}"
       # Both native trees are baked into the read-only image. A new image starts a new cache.

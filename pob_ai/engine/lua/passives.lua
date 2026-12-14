@@ -332,12 +332,22 @@ local function copyLines(lines)
 	return copy
 end
 
+--- PoB2's ProcessNode appends every variant to an unselected node's display text for search.
+--- ReplaceNode gives a selected option its own sd and mods, without the display-only suffix.
+function M.modifierLines(node)
+	if node.isMultipleChoiceVariant then
+		local firstChoice = node.mods[#node.stats + 1]
+		if firstChoice and firstChoice.isVariantName then return node.stats end
+	end
+	return node.sd or { }
+end
+
 --- Stat lines of the node that PoB could not (fully) turn into modifiers. This reads the node's current
 --- modifiers; PoB's own `unknown`/`extra` flags are set once and go stale when a mastery effect is
 --- selected or a timeless jewel replaces the node.
 function M.unsupportedLines(node)
 	local lines = support.array()
-	for index, line in ipairs(node.sd or { }) do
+	for index, line in ipairs(M.modifierLines(node)) do
 		local parsed = node.mods and node.mods[index]
 		if isStatLine(line) and parsed and not parsed.combined and (not parsed.list or parsed.extra) then
 			lines[#lines + 1] = line

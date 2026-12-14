@@ -6,6 +6,7 @@ PoB2 keys its bases by GGG's base type id and lets bases a user can pick share a
 from __future__ import annotations
 
 from typing import Any
+from xml.etree import ElementTree
 
 import pytest
 
@@ -79,6 +80,105 @@ def test_poe2_a_shared_name_alone_is_refused_with_the_names_to_choose_from(
     for ring in bases_named(poe2, "Ring 1", SHARED):
         assert ring["name"] in refused.value.message
     assert "item" not in poe2.get_item("Ring 1")
+
+
+@needs_pob2
+def test_poe2_exceptional_base_survives_native_xml_and_preview(poe2: Engine) -> None:
+    raw = (
+        "Rarity: RARE\nIron Grasp\nStocky Mitts\nQuality: 24\n"
+        "Sockets: S S\nImplicits: 0\n+32 to maximum Life"
+    )
+    poe2.equip("Gloves", raw=raw)
+    expected = poe2.get_item("Gloves")["item"]
+    assert expected["quality"] == 24 and expected["runeSockets"] == 2
+    xml = poe2.save_xml().replace("Stocky Mitts", "Exceptional Stocky Mitts")
+    poe2.load_xml(xml)
+    assert poe2.get_item("Gloves")["item"]["raw"] == expected["raw"]
+    saved = poe2.save_xml()
+    assert "Exceptional Stocky Mitts" not in saved
+    poe2.load_xml(saved)
+    assert poe2.get_item("Gloves")["item"]["raw"] == expected["raw"]
+    copied = "Item Class: Gloves\n" + raw.replace(
+        "Stocky Mitts", "Exceptional Stocky Mitts"
+    )
+    preview = poe2.preview_item(copied, "Gloves")["item"]
+    for field in ("baseName", "quality", "runeSockets", "explicits"):
+        assert preview[field] == expected[field]
+
+
+@needs_pob2
+def test_poe2_exceptional_requires_the_entire_native_base(poe2: Engine) -> None:
+    for prefix in ("Runeforged", "Runemastered"):
+        base = f"{prefix} Stocky Mitts"
+        raw = f"Rarity: RARE\nExceptional Grasp\nExceptional {base}"
+        preview = poe2.preview_item(raw, "Gloves")["item"]
+        assert preview["baseName"] == base
+        assert preview["title"] == "Exceptional Grasp"
+        with pytest.raises(EngineCommandError) as refused:
+            poe2.preview_item(raw.replace("Stocky Mitts", "Ruby Ring"), "Ring 1")
+        assert refused.value.code == "invalid_item"
+
+
+@needs_pob2
+@pytest.mark.parametrize(
+    ("raw", "base"),
+    [
+        ("Rarity: NORMAL\nRuneforged Ruby Ring", "Runeforged Stocky Mitts"),
+        (
+            "Rarity: NORMAL\nExceptional Runemastered Ruby Ring",
+            "Runemastered Stocky Mitts",
+        ),
+        (
+            "Rarity: MAGIC\nSanguine Runeforged Ruby Ring of the Kiln",
+            "Runeforged Stocky Mitts",
+        ),
+    ],
+)
+def test_poe2_unknown_rune_base_must_not_become_its_ordinary_base(
+    poe2: Engine, raw: str, base: str
+) -> None:
+    with pytest.raises(EngineCommandError) as refused:
+        poe2.preview_item(raw)
+    assert refused.value.code == "invalid_item"
+    valid = raw.replace("Ruby Ring", "Stocky Mitts")
+    preview = poe2.preview_item(valid, "Gloves")["item"]
+    assert preview["baseName"] == base
+
+
+@needs_pob2
+@pytest.mark.parametrize("prefix", ["Runeforged", "Exceptional Runemastered"])
+def test_poe2_unknown_rune_item_is_kept_out_of_calculations_but_saved(
+    poe2: Engine, prefix: str
+) -> None:
+    raw = "Rarity: RARE\nLost Coil\nRuby Ring\nImplicits: 0\n+42 to Strength"
+    before = poe2.evaluate(["Str"])["stats"]["Str"]
+    poe2.equip("Ring 1", raw=raw)
+    xml = poe2.save_xml().replace("Ruby Ring", f"{prefix} Ruby Ring")
+    poe2.load_xml(xml)
+    assert "item" not in poe2.get_item("Ring 1")
+    assert poe2.evaluate(["Str"])["stats"]["Str"] == before
+    assert f"{prefix} Ruby Ring" in poe2.save_xml()
+    assert any("Ring 1" in line for line in poe2.evaluate()["warnings"])
+
+    # PoB can reuse the missing item's original id when another slot is edited.
+    poe2.equip("Ring 2", raw=raw)
+    poe2.import_code(poe2.export_code())
+    saved = ElementTree.fromstring(poe2.save_xml())
+    items = {item.attrib["id"]: item.text or "" for item in saved.findall("Items/Item")}
+    slots = {
+        s.attrib["name"]: s.attrib["itemId"]
+        for s in saved.findall("Items/ItemSet/Slot")
+    }
+    assert len(items) == 2
+    assert f"{prefix} Ruby Ring" in items[slots["Ring 1"]]
+    assert "+42 to Strength" in items[slots["Ring 1"]]
+    assert "item" not in poe2.get_item("Ring 1")
+    assert poe2.get_item("Ring 2")["item"]["baseName"] == "Ruby Ring"
+    poe2.equip("Ring 1", raw=raw)
+    poe2.unequip("Ring 1")
+    poe2.load_xml(poe2.save_xml())
+    assert not any("Ring 1" in line for line in poe2.evaluate()["warnings"])
+    assert f"{prefix} Ruby Ring" in poe2.save_xml()
 
 
 def test_poe1_bases_keep_the_names_pob_keys_them_by(engine: Engine) -> None:

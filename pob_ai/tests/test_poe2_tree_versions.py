@@ -97,6 +97,37 @@ def test_release_traveller_only_offers_options_in_its_own_tree(
         engine.allocate(722, attribute="Damage")
 
 
+@pytest.mark.parametrize("version", ["0_1", "0_2", "0_3", "0_4", "0_5"])
+def test_archived_share_code_keeps_tree_and_loadout(
+    poe2_engine: Engine, version: str
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Ranger", "Pathfinder")
+    engine.set_level(85)
+    engine.equip(
+        "Amulet",
+        raw="Rarity: RARE\nElder Torc\nAmber Amulet\n--------\n+23 to Strength",
+    )
+    engine.set_skills([{"gems": [{"name": "Spark", "level": 10, "quality": 15}]}])
+    source = engine.save_xml().replace('treeVersion="1_0"', f'treeVersion="{version}"')
+    assert engine.load_xml(source)["treeVersion"] == version
+    engine.allocate(1140, attribute="Strength")
+    stats = engine.evaluate(["Str", "CombinedDPS"])["stats"]
+    code = engine.export_code()
+
+    engine.new_build()
+    restored = engine.import_code(code)
+    assert restored["treeVersion"] == version
+    assert restored["ascendClassName"] == "Pathfinder"
+    nodes = {n["id"]: n["name"] for n in engine.nodes(allocated=True)}
+    assert nodes[1140] == "Strength"
+    amulet = next(s for s in engine.item_slots() if s["name"] == "Amulet")
+    assert amulet["item"]["explicits"] == ["+23 to Strength"]
+    gem = engine.get_skills()["groups"][0]["gems"][0]
+    assert (gem["name"], gem["level"], gem["quality"]) == ("Spark", 10, 15)
+    assert engine.evaluate(["Str", "CombinedDPS"])["stats"] == stats
+
+
 @pytest.fixture
 def native_choices(poe2_engine: Engine) -> Engine:
     if poe2_engine.info["pobVersion"] == "0.24.0":
@@ -144,6 +175,30 @@ def test_archived_traveller_unlocks_and_refunds_choices(
     current = next(n for n in dynamic if n["id"] == travel)
     assert len(current["attributeOptions"]) == 3
     assert current["name"] == "Attribute"
+
+
+def test_variant_descriptions_do_not_count_as_modifiers(native_choices: Engine) -> None:
+    engine = native_choices
+    engine.set_class("Duelist", "Knight")
+    crusade = 52121
+    node = next(n for n in engine.nodes(ascendancy="Knight") if n["id"] == crusade)
+    common = "Skills which require Glory generate 3 Glory every 2 seconds"
+    assert node["unsupportedLines"] == [common]
+    entry = next(
+        source
+        for source in engine.modifier_catalogue()["sources"]
+        if source.get("nodeId") == crusade
+    )
+    assert [line["line"] for line in entry["lines"]] == [common]
+
+    option = node["variantOptions"][0]
+    engine.allocate(crusade, variant_effect=option["effectId"])
+    chosen = next(
+        n
+        for n in engine.nodes(allocated=True, refund_metadata=True)
+        if n["id"] == crusade
+    )
+    assert [line["line"] for line in chosen["modifiers"]] == option["stats"]
 
 
 def test_variant_branch_selection_refund_and_restore(native_choices: Engine) -> None:

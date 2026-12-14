@@ -565,6 +565,14 @@ class _Catalog:
         }
 
     def bases(self, title: str, kind: str, magic: bool) -> set[_Item]:
+        # Exceptional describes the item. Keep real names (including
+        # Runeforged and Runemastered) intact for the usual base checks.
+        if (
+            self.game == "poe2"
+            and title not in self.items
+            and title.startswith(("특출난 ", "Exceptional "))
+        ):
+            title = title.partition(" ")[2]
         names = {title}
         if magic and title not in self.items:
             # Magic names contain both the generated affix name and the base.

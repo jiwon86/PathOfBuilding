@@ -186,7 +186,8 @@ def test_tree_refunds_keep_passives_in_the_inactive_weapon_set(caster: Engine) -
 def test_support_families_and_lineage_limits_follow_the_character(
     caster: Engine,
 ) -> None:
-    ordinary, lineage = "Rapid Casting II", "Rakiata's Flow"
+    # Both spells hit, so the extra chaos damage is useful without a temporary buff.
+    ordinary, lineage = "Rapid Casting II", "Esh's Radiance"
 
     def skills() -> None:
         caster.set_skills(
@@ -233,7 +234,7 @@ def test_skills_have_five_supports_independent_of_equipment(caster: Engine) -> N
         "Rapid Casting I",
         "Controlled Destruction",
         "Considered Casting",
-        "Projectile Acceleration I",
+        "Projectile Acceleration",
         "Pierce I",
     ]
     caster.set_skills(

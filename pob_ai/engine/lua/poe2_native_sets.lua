@@ -1,5 +1,5 @@
 -- PoB2 v0.25의 슬롯과 계산 환경을 사용하고 앱의 잠금·이전 XML 계약만 연결한다.
-return function(patch)
+return function(patch, read)
 	local items = "Classes/ItemsTab.lua"
 	patch(items, [=[local function loadWeaponSet(attrib)
 	return tonumber(attrib.weaponSet) or attrib.useSecondWeaponSet == "true" and 2 or 1
@@ -26,10 +26,11 @@ function ItemsTabClass:ReconcileWeaponSet3()
 end]=])
 
 	local setup = "Modules/CalcSetup.lua"
-	-- 1.0은 보조 장비 제약이 없는 기본 공격을 Unarmed 대신 Any에 기록한다.
-	-- 쌍수 등 개별 조합을 우선하고, 조합이 없을 때만 기본값을 사용한다.
-	patch(setup, "local defaultGems = skillsForMainHand and skillsForMainHand[getCharacterMeleeSkillClass(offItem)]",
-		"local defaultGems = skillsForMainHand and (skillsForMainHand[getCharacterMeleeSkillClass(offItem)] or skillsForMainHand.Any)")
+	-- v0.26부터 ItemTools의 getDefaultSkills가 조합별 기본 공격과 Any를 직접 처리한다.
+	if not read(setup):find("itemLib.getDefaultSkills(mainItem, offItem)", 1, true) then
+		patch(setup, "local defaultGems = skillsForMainHand and skillsForMainHand[getCharacterMeleeSkillClass(offItem)]",
+			"local defaultGems = skillsForMainHand and (skillsForMainHand[getCharacterMeleeSkillClass(offItem)] or skillsForMainHand.Any)")
+	end
 	-- 미리보기에서는 변경 후보 노드 기준으로만 잠금을 판정한다.
 	patch(setup, "m_max(build.itemsTab:GetWeaponSetCount(env.modDB), build.itemsTab:GetWeaponSetCount(nodesModsList))",
 		"env.weaponSetCount")

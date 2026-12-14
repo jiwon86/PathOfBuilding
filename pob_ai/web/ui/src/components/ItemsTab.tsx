@@ -1029,6 +1029,17 @@ export const ItemsTab: React.FC<Props> = ({
   const weapon2Name = OFF_HAND_SLOTS[effectiveViewingWs];
   const ring3Slot = slotMap.get("Ring 3");
   const showRing3 = Boolean(ring3Slot && (ring3Slot.active || ring3Slot.item));
+  const showEmptyMainHandHint = useMemo(() => {
+    if (readOnly || state.game !== "poe2") return false;
+    if (slotMap.get(weapon1Name)?.item) return false;
+    let equippedNonMain = 0;
+    for (const s of state.slots) {
+      if (s.item && s.name !== weapon1Name && s.kind !== "flask" && s.kind !== "charm") {
+        equippedNonMain += 1;
+      }
+    }
+    return equippedNonMain >= 3;
+  }, [readOnly, state.game, state.slots, slotMap, weapon1Name]);
 
   const selectSlot = (slot: string) => {
     cancelSlotPreview();
@@ -1219,6 +1230,29 @@ export const ItemsTab: React.FC<Props> = ({
             </div>
           </div>
         </div>
+
+        {showEmptyMainHandHint && (
+          <div className="paperdoll-weapon-hint" role="note">
+            <span>
+              {t(
+                "주무기 슬롯이 비어 있습니다. 외부 가져오기에서 일부 1.0 신규 무기가 누락됐거나 미장착 상태라면, 인게임에서 무기를 복사(Ctrl+C)해 직접 붙여넣을 수 있습니다.",
+                "Main hand slot is empty. If an external import omitted a 1.0 weapon or it is unequipped, you can copy it in-game (Ctrl+C) and paste it directly.",
+              )}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm paperdoll-weapon-hint-btn"
+              disabled={busy}
+              onClick={() => {
+                selectSlot(weapon1Name);
+                setEquipTab("paste");
+              }}
+            >
+              <ClipboardPaste size={12} />
+              <span>{t("주무기 붙여넣기", "Paste Weapon")}</span>
+            </button>
+          </div>
+        )}
 
         {/* 정통 PoE 페이퍼돌 그리드 */}
         <div className="paperdoll-grid">

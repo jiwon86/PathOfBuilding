@@ -48,6 +48,13 @@ local function warnings()
 	for _, line in pairs(build.controls.warnings.lines) do
 		lines[#lines + 1] = StripEscapes(tostring(line))
 	end
+	if build.itemsTab.unresolvedRuneItems then
+		for name, slot in pairs(build.itemsTab.activeItemSet) do
+			if type(slot) == "table" and slot.unresolvedRuneItem and slot.selItemId == 0 then
+				lines[#lines + 1] = name .. " has an unknown rune base. The item is saved but excluded from calculations."
+			end
+		end
+	end
 	table.sort(lines)
 	return lines
 end

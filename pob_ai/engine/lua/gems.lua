@@ -86,14 +86,13 @@ function M.find(name, preferSupport, explicitSupport)
 	else
 		firstId, secondId = exactId, supportId
 	end
-	local gemData
-	for _, id in ipairs({ firstId, secondId }) do
+	-- The preferred name can be missing. Still use PoB's other indexed
+	-- match before scanning display names shared by item-only effects.
+	local function indexedGem(id)
 		local cand = id and data.gems[id]
-		if matchesKind(cand) then
-			gemData = cand
-			break
-		end
+		if matchesKind(cand) then return cand end
 	end
+	local gemData = indexedGem(firstId) or indexedGem(secondId)
 	-- PoB2 renames its generic Spectre and Companion entries after building the native name index.
 	if not gemData then
 		for _, candidate in pairs(data.gems) do
@@ -401,11 +400,16 @@ function M.change(spec, where, patch)
 		end
 		support.fail("invalid_argument", where .. ": only supports can change on the granted skill " .. socketGroup.source)
 	end
-	if socketGroup.source and (socketGroup.noSupports or index == 1 or old) then
+	if socketGroup.source then
 		if socketGroup.noSupports or index == 1 then
 			support.fail("invalid_argument", where .. ": only supports can change on the granted skill " .. socketGroup.source)
 		end
-		requireEditableGrantedSlot(old and old.gemData, oldEffect, true)
+		-- A removed gem (e.g. Catharsis in PoB2 v0.26) has no effect to
+		-- classify. Only removal or a validated replacement can repair it.
+		local repair = old and old.errMsg and not oldEffect and (removes or name ~= nil)
+		if old and not repair then
+			requireEditableGrantedSlot(old.gemData, oldEffect, true)
+		end
 	end
 	local instance, edits
 	if not removes then

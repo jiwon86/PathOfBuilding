@@ -104,7 +104,7 @@ function M.boot(headless)
 		and read("Classes/PassiveSpec.lua"):find("weaponSet3Used", 1, true)
 		and read("Modules/CalcSetup.lua"):find("env.weaponSetEnvs", 1, true)
 	if nativeSets then
-		require("pob_ai.poe2_native_sets")(patch)
+		require("pob_ai.poe2_native_sets")(patch, read)
 	else
 		require("pob_ai.poe2_weapon_set3_items")(patch)
 	end
