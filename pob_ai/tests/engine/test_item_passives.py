@@ -81,6 +81,54 @@ def test_jewel_radius_is_available_as_geometry_without_granting_passives(
 
 
 @_POE2
+@pytest.mark.parametrize(
+    ("unique", "variant", "keystone"),
+    [
+        ("Heroic Tragedy", "Vorana", "Black Scythe Training"),
+        ("Undying Hate", "Amanamu", "Sacrifice of Flesh"),
+    ],
+)
+def test_poe2_timeless_jewel_tree_view_preserves_conversion_on_reload(
+    poe2_engine: Engine, unique: str, variant: str, keystone: str
+) -> None:
+    engine = poe2_engine
+    engine.set_class("Sorceress")
+    engine.set_level(90)
+    # On the 1_0 tree this socket reaches Chaos Inoculation.
+    socket, chaos_inoculation = 47055, 56349
+    slot = f"Jewel {socket}"
+    engine.allocate(socket)
+    engine.allocate(chaos_inoculation)
+    assert engine.evaluate(["Life"])["stats"]["Life"] == 1
+    original = engine.save_xml()
+    assert 'viewMode="TREE"' in original
+
+    # The Items tab runs the native conversion without drawing a jewel ring.
+    engine.load_xml(original.replace('viewMode="TREE"', 'viewMode="ITEMS"'))
+    engine.equip(slot, unique=unique, variant=variant)
+    assert 'viewMode="ITEMS"' in engine.save_xml()
+    expected = engine.evaluate(["Life", "Mana"])["stats"]
+    assert expected["Life"] > 1
+
+    def check_tree() -> None:
+        item = engine.get_item(slot)["item"]
+        assert (item["title"], item["variant"]) == (unique, variant)
+        assert item["jewelRadius"]["active"]
+        node = next(
+            n for n in engine.nodes(types=["Keystone"]) if n["id"] == chaos_inoculation
+        )
+        assert node["allocated"] and node["name"] == keystone
+        assert engine.evaluate(["Life", "Mana"])["stats"] == expected
+        assert 'viewMode="TREE"' in engine.save_xml()
+
+    engine.load_xml(original)
+    engine.equip(slot, unique=unique, variant=variant)
+    check_tree()
+    engine.load_xml(engine.save_xml())
+    check_tree()
+
+
+@_POE2
 def test_poe2_direct_jewel_grants_track_socket_and_item_changes(
     poe2_engine: Engine,
 ) -> None:

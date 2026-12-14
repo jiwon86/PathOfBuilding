@@ -118,6 +118,19 @@ _CANNOT_USE = re.compile(
     re.I,
 )
 _UNSCALABLE = re.compile(r"\s+[—-]\s+(?:변경이 불가능한 값|Unscalable Value)$", re.I)
+# Public stash prices are metadata only in their own final clipboard section.
+_PRICE_SECTION = re.compile(
+    r"\r?\n--------\r?\n(?:메모|Note):[ \t]*~(?:b/o|price)[ \t]+"
+    r"[0-9]+(?:\.[0-9]+|/[1-9][0-9]*)?[ \t]+[A-Za-z][A-Za-z0-9-]*[ \t]*"
+    r"(?:\r?\n[ \t]*)*\Z"
+)
+# PoB2 TradeSiteStats.lua has these three weapon enchant templates. The
+# dictionary also lists two differently worded effects for each Korean line.
+_POE2_ELEMENTAL_ENCHANTS = {
+    "Adds # to # Fire Damage",
+    "Adds # to # Cold Damage",
+    "Adds # to # Lightning Damage",
+}
 _RUNIC_BASE_PREFIXES = ("Runemastered ", "Runeforged ")
 _FLAGS = {"타락": "Corrupted", "복제": "Mirrored", "두 번 타락": "Twice Corrupted"}
 _MARKS = {
@@ -142,10 +155,14 @@ _POE2_MARKS = {
     **_MARKS,
     "모독": "desecrated",
     "모독됨": "desecrated",
+    "모독된": "desecrated",
+    "훼손": "desecrated",
+    "훼손됨": "desecrated",
+    "훼손된": "desecrated",
     "desecrated": "desecrated",
 }
 _ADVANCED = re.compile(
-    r"\{\s*(?:(분열된|모독된|제작된|Fractured|Desecrated|Crafted)\s+)?"
+    r"\{\s*(?:(분열된|모독[된됨]?|훼손[된됨]?|제작된|Fractured|Desecrated|Crafted)\s+)?"
     r"(접두어?|접미어?|Prefix|Suffix|고정|암시적|태생|Implicit|고유|Unique|룬|Rune)"
     r'(?: 속성 부여| 속성| Modifier| 옵션)?(?: "([^"]+)")?'
     r'(?: \((?:등급|티어|Tier):\s*(\d+)\))?(?: [-—] ([^{}"]+)| *)\}'
@@ -382,6 +399,8 @@ class _Catalog:
         self.rune_stats: set[str] = set()
         self.unindexed_titles: dict[str, str | None] = {}
         self.affixes: dict[tuple[str, str], set[_Affix]] = defaultdict(set)
+        self.desecrated_affixes: dict[tuple[str, str], set[_Affix]] = defaultdict(set)
+        self.weapon_types: set[str] = set()
         self.explicit_by_kind: dict[str, set[str]] = defaultdict(set)
         for en, ko in data["exactStats"].items():
             self.exact[ko].add(_Stat(en))
@@ -421,6 +440,8 @@ class _Catalog:
                 and entry["baseName"].endswith(" Quarterstaff")
             ):
                 kind = "Quarterstaff"
+            if entry.get("slotGroup") == "weapon":
+                self.weapon_types.add(kind)
             item = _Item(
                 entry.get("name", entry["baseName"]),
                 entry["baseName"],
@@ -464,7 +485,11 @@ class _Catalog:
                         None if ko in self.unindexed_titles else en
                     )
         for family in affixes["families"]:
-            if family["pool"] != "item":
+            if family["pool"] == "item":
+                names = self.affixes
+            elif game == "poe2" and family["pool"] == "desecrated":
+                names = self.desecrated_affixes
+            else:
                 continue
             for tier in family["tiers"]:
                 weights = tier.get("weights", family["weights"])
@@ -478,13 +503,12 @@ class _Catalog:
                     frozenset(_signature(s) for s in tier["stats"]),
                     frozenset(family["tags"]),
                 )
-                for kind in affix.types:
-                    self.explicit_by_kind[kind].update(affix.stats)
+                if family["pool"] == "item":
+                    for kind in affix.types:
+                        self.explicit_by_kind[kind].update(affix.stats)
                 for label in (tier["affix"], tier.get("affixKo")):
                     if label:
-                        self.affixes[family["type"], label.removeprefix("- ")].add(
-                            affix
-                        )
+                        names[family["type"], label.removeprefix("- ")].add(affix)
 
     def unique_explicits(self, unique_id: str, base: str) -> set[str]:
         # Index summaries are truncated and can also contain implicit effects.
@@ -1115,9 +1139,27 @@ class _KoreanItem:
             if len(known) == 1:
                 options = known
         elif (
+            scope == "enchant"
+            and len(options) > 1
+            and self.catalog.game == "poe2"
+            and self.kind in self.catalog.weapon_types
+            and self.type_stats
+        ):
+            known = {
+                c
+                for c in options
+                if c.template in _POE2_ELEMENTAL_ENCHANTS
+                and _signature(c.en) in self.type_stats
+            }
+            if len(known) == 1:
+                options = known
+        elif (
             len(options) > 1
             and self.kind
-            and scope in ("explicit", "fractured", "desecrated")
+            and (
+                scope in ("explicit", "fractured", "desecrated")
+                or (scope == "crafted" and self.catalog.game == "poe2")
+            )
         ):
             # Ordinary copies and unrecognized affix headers can still have one
             # verified explicit reading. Never override a matched tier above.
@@ -1145,9 +1187,13 @@ class _KoreanItem:
                 ambiguous=bool(options),
             )
             return
-        self.record_effect(
-            i, next(iter(options)), scope, mark, unscalable=unscalable
-        )
+        stat = next(iter(options))
+        if self.affixes and self.affix_mark == "desecrated":
+            # Several distinct Abyss modifiers share a name and tags. All
+            # lines under one header must still belong to the same modifier.
+            signature = _signature(stat.en)
+            self.affixes = {a for a in self.affixes if signature in a.stats}
+        self.record_effect(i, stat, scope, mark, unscalable=unscalable)
 
     def record_effect(
         self,
@@ -1214,15 +1260,10 @@ class _KoreanItem:
             self.section = _MARKS[kind.lower()]
         heading = self.section.capitalize() + " Modifier"
         if qualifier:
-            self.affix_mark = {
-                "분열된": "fractured",
-                "모독된": "desecrated",
-                "제작된": "crafted",
-            }.get(qualifier, qualifier.lower())
-            if (
-                self.section not in ("Prefix", "Suffix")
-                or self.affix_mark not in self.catalog.marks
-            ):
+            self.affix_mark = self.catalog.marks.get(
+                qualifier.removesuffix("된").lower(), ""
+            )
+            if self.section not in ("Prefix", "Suffix") or not self.affix_mark:
                 self.section = "invalid"
                 self.hold(i, "게임 또는 접사에 맞지 않는 속성 표식입니다")
                 return
@@ -1236,12 +1277,18 @@ class _KoreanItem:
                 if tags
                 else set()
             )
+            key = (self.section, name.removeprefix("- "))
+            # A desecrated header may refer to an ordinary affix. Only consult
+            # the dedicated pool under that marker, never for magic names or
+            # ordinary type-based disambiguation.
+            pool = self.catalog.affixes
+            if (
+                self.affix_mark == "desecrated"
+                and key in self.catalog.desecrated_affixes
+            ):
+                pool = self.catalog.desecrated_affixes
             named = {
-                a
-                for a in self.catalog.affixes.get(
-                    (self.section, name.removeprefix("- ")), ()
-                )
-                if not self.kind or self.kind in a.types
+                a for a in pool.get(key, ()) if not self.kind or self.kind in a.types
             }
             if self.kind and len({a.name for a in named}) == 1:
                 # An untranslated tag is safe to omit only if name and type
@@ -1292,6 +1339,16 @@ class ItemClipboardNormalizer:
         self._catalogs: dict[GameId, _Catalog] = {}
 
     def normalize(self, game: GameId, raw: str) -> dict[str, Any]:
+        price = _PRICE_SECTION.search(raw)
+        if not price:
+            return self._normalize_item(game, raw)
+        result = self._normalize_item(game, raw[: price.start()])
+        result["lines"].extend(
+            _line(s, "") for s in price[0].lstrip("\r\n").splitlines()
+        )
+        return result
+
+    def _normalize_item(self, game: GameId, raw: str) -> dict[str, Any]:
         lines = raw.splitlines()
         if not raw.strip():
             return _result(
@@ -1324,6 +1381,7 @@ class ItemClipboardNormalizer:
 
     def normalize_trade(self, game: GameId, raw: str) -> dict[str, Any] | None:
         """Return only verified filters. An ambiguous base cannot anchor a search."""
+        raw = _PRICE_SECTION.sub("", raw)
         if not raw.strip():
             return None
         item = _KoreanItem(self._catalog(game), raw.splitlines(), trade=True)

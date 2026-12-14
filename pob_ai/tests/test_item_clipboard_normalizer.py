@@ -109,6 +109,11 @@ _CRAFTED_QUARTERSTAFF = _QUARTERSTAFF.split("{", 1)[0] + (
     '{ 제작된 접두어 속성 부여 "번뜩이는" (등급: 5) — 피해, 물리, 공격 }\n'
     "물리 피해 17(13-20)~30(23-34) 추가"
 )
+_DESECRATED_STAFF = _QUARTERSTAFF.split("{", 1)[0] + (
+    '{ 훼손된 접미어 속성 부여 "- 울라만" — 자원, 생명력 }\n'
+    "스킬의 마나 소모의 16(15-20)%가 생명력 소모로 전환"
+)
+_ENCHANTED_STAFF = _QUARTERSTAFF.split("{", 1)[0] + "화염 피해 15~26 추가 (enchant)"
 
 
 def test_game_specific_clipboard_properties(
@@ -350,6 +355,119 @@ def test_crafted_header_keeps_native_rolls_and_trade_scope(
         assert normalizer.normalize("poe2", invalid)["status"] == "blocked"
         trade = normalizer.normalize_trade("poe2", invalid)
         assert trade is not None and not trade["lines"] and trade["unresolvedLines"]
+
+
+@_NEEDS_INDEX
+def test_desecrated_affixes_use_their_own_names_and_effects(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    prefix = _QUARTERSTAFF.split("{", 1)[0] + (
+        '{ 훼손된 접두어 속성 부여 "아마나무의" — 원소, 화염, 상태 이상 }\n'
+        "화염 피해 89(86-99)% 증가\n점화 강도 18(14-23)% 증가"
+    )
+    for raw, heading, count in (
+        (prefix, """{ Desecrated Prefix Modifier "Amanamu's" }""", 2),
+        (_DESECRATED_STAFF, '{ Desecrated Suffix Modifier "of Ulaman" }', 1),
+    ):
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "ok" and heading in result["normalizedRaw"]
+        for label in ("훼손", "훼손됨", "모독된"):
+            alias = normalizer.normalize("poe2", raw.replace("훼손된", label))
+            assert alias["normalizedRaw"] == result["normalizedRaw"]
+        for text in (raw, result["normalizedRaw"]):
+            trade = normalizer.normalize_trade("poe2", text)
+            assert trade is not None and not trade["unresolvedLines"]
+            assert [line["scope"] for line in trade["lines"]] == ["desecrated"] * count
+    for bad in (
+        _DESECRATED_STAFF + " (제작됨)",
+        _DESECRATED_STAFF.replace("- 울라만", "- 아마나무"),
+        _DESECRATED_STAFF.replace("접미어", "고정"),
+    ):
+        assert normalizer.normalize("poe2", bad)["status"] == "blocked"
+        trade = normalizer.normalize_trade("poe2", bad)
+        assert trade is not None and not trade["lines"]
+    other = "연계 10 이상 소진 시 생명력 최대치의 8(6-12)% 회복"
+    mixed = _DESECRATED_STAFF + "\n" + other
+    assert normalizer.normalize("poe2", mixed)["status"] == "blocked"
+    trade = normalizer.normalize_trade("poe2", mixed)
+    assert trade and trade["unresolvedLines"] == [other]
+    ordinary = normalizer.normalize("poe2", _DESECRATED_STAFF.replace("훼손된 ", ""))
+    assert ordinary["status"] == "partial"
+    assert "{ Suffix Modifier }" in ordinary["normalizedRaw"]
+
+
+@_NEEDS_INDEX
+def test_ordinary_crafted_mods_require_a_unique_type_match(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = "희귀도: 희귀\n희귀 활\n포대 활\n--------\n치명타 확률 32% 증가 (제작됨)"
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith(
+        "32% increased Critical Hit Chance (crafted)"
+    )
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade is not None and trade["lines"][0]["scope"] == "crafted"
+    belt = normalizer.normalize("poe2", raw.replace("포대 활", "이중 허리띠"))
+    assert belt["status"] == "blocked" and belt["lines"][-1]["status"] == "ambiguous"
+
+
+@_NEEDS_INDEX
+def test_elemental_weapon_enchant_does_not_resolve_other_ambiguous_effects(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    for ko, en in (("화염", "Fire"), ("냉기", "Cold"), ("번개", "Lightning")):
+        raw = _ENCHANTED_STAFF.replace("화염", ko)
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "ok"
+        assert result["normalizedRaw"].endswith(f"Adds 15 to 26 {en} Damage (enchant)")
+        trade = normalizer.normalize_trade("poe2", raw)
+        assert trade and not trade["unresolvedLines"]
+        assert trade["lines"][0]["templateEn"] == f"Adds # to # {en} Damage"
+        assert trade["lines"][0]["scope"] == "enchant"
+        assert trade["lines"][0]["statId"] is None
+    for bad in (
+        _RARE + "\n화염 피해 15~26 추가 (enchant)",
+        _ENCHANTED_STAFF.replace("화염 피해 15~26 추가", "공격 속도 21% 증가"),
+    ):
+        result = normalizer.normalize("poe2", bad)
+        assert result["status"] == "blocked"
+        trade = normalizer.normalize_trade("poe2", bad)
+        assert trade is not None and trade["unresolvedLines"] == [bad.splitlines()[-1]]
+
+
+def test_only_a_final_standalone_stash_price_section_is_omitted(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    en = normalizer.normalize("poe2", _RARE)["normalizedRaw"].replace("\n", "\r\n")
+    for item, footer in (
+        (_RARE, "\n--------\n메모: ~b/o 9 divine"),
+        (en, "\r\n--------\r\nNote: ~price 1/2 chaos\r\n"),
+        (en, "\n--------\n메모: ~price 2.5 divine"),
+    ):
+        result = normalizer.normalize("poe2", item + footer)
+        assert result["status"] == "ok"
+        assert (
+            result["normalizedRaw"]
+            == normalizer.normalize("poe2", item)["normalizedRaw"]
+        )
+        assert [line["original"] for line in result["lines"]] == (
+            item + footer
+        ).splitlines()
+        trade = normalizer.normalize_trade("poe2", item + footer)
+        assert trade == normalizer.normalize_trade("poe2", item)
+    price = "메모: ~b/o 9 divine"
+    for invalid in (
+        _RARE + "\n" + price,
+        _RARE + "\n--------\n" + price + "\n--------\n힘 +12",
+        _RARE + "\n--------\n" + price + "\n미확인 효과 +9",
+        _RARE + "\n--------\n" + price + " 미확인 효과 +9",
+        _RARE + "\n미확인 효과 +9\n--------\n" + price,
+        _RARE + "\n--------\nNote: arbitrary text",
+    ):
+        assert normalizer.normalize("poe2", invalid)["status"] == "blocked"
+        trade = normalizer.normalize_trade("poe2", invalid)
+        assert trade and trade["unresolvedLines"]
 
 
 @_NEEDS_INDEX
@@ -799,6 +917,9 @@ def test_unrecognized_advanced_metadata_still_requires_unique_evidence(
     [
         ("모독", "desecrated"),
         ("모독됨", "desecrated"),
+        ("훼손", "desecrated"),
+        ("훼손됨", "desecrated"),
+        ("훼손된", "desecrated"),
         ("desecrated", "desecrated"),
         ("분열됨", "fractured"),
         ("제작됨", "crafted"),
@@ -1183,3 +1304,31 @@ def test_crafted_physical_damage_survives_native_xml_round_trip(
         assert "{crafted}" in restored["raw"]
         assert restored["explicits"] == ["Adds 17 to 30 Physical Damage"]
         assert engine.evaluate(["CombinedDPS"])["stats"]["CombinedDPS"] == predicted
+
+
+@_NEEDS_INDEX
+@pytest.mark.skipif(
+    not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
+    reason="requires the native PoE2 checkout",
+)
+def test_native_enchanted_weapon_with_stash_price_and_desecrated_suffix(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = (
+        _ENCHANTED_STAFF
+        + "\n--------\n{"
+        + _DESECRATED_STAFF.split("{", 1)[1]
+        + "\n--------\n메모: ~b/o 9 divine"
+    )
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    with Engine(game="poe2", workers=1) as engine:
+        engine.new_build()
+        engine.equip("Weapon 1", raw=result["normalizedRaw"])
+        engine.load_xml(engine.save_xml())
+        item = engine.get_item("Weapon 1")["item"]
+        assert not item["unsupportedLines"]
+        assert item["properties"]["fireMin"] == 15
+        assert item["properties"]["fireMax"] == 26
+        assert "{desecrated}" in item["raw"]
+        assert "{enchant}" in item["raw"]

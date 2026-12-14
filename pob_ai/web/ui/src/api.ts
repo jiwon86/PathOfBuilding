@@ -380,6 +380,21 @@ async function mutateSession<T extends BuildState>(
   }
 }
 
+function editSkills<T extends { expectedRevision?: number }>(
+  sid: string, method: "PUT" | "PATCH", suffix: string, body: T,
+) {
+  return mutateSession(sid, (effectiveSid, forkedBase) => {
+    const nextBody = forkedBase && body.expectedRevision !== undefined
+      ? { ...body, expectedRevision: forkedBase.history?.revision ?? 0 }
+      : body;
+    return requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/skills${suffix}`, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(nextBody),
+    });
+  });
+}
+
 // 공개 게임 데이터만 페이지 수명 동안 재사용한다. 실패는 다음 요청에서 다시 읽을 수 있다.
 function publicGameResource<T>() {
   const entries = new Map<string, { promise: Promise<T>; refreshing: boolean }>();
@@ -693,43 +708,14 @@ export const api = {
 
   updateSkills: (
     sid: string,
-    body: { groups?: unknown[]; mainSocketGroup?: number },
-  ) =>
-    mutateSession(sid, (effectiveSid) =>
-      requestJson<BuildState>(`/api/sessions/${encodeURIComponent(effectiveSid)}/skills`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }),
-    ),
+    body: { groups?: unknown[]; mainSocketGroup?: number; expectedRevision?: number },
+  ) => editSkills(sid, "PUT", "", body),
 
   patchSkillGem: (sid: string, body: SkillGemPatch & { expectedRevision?: number }) =>
-    mutateSession(sid, (effectiveSid, forkedBase) => {
-      const nextBody =
-        forkedBase && body.expectedRevision !== undefined
-          ? { ...body, expectedRevision: forkedBase.history?.revision ?? 0 }
-          : body;
-      return requestJson<BuildState>(
-        `/api/sessions/${encodeURIComponent(effectiveSid)}/skills/gem`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(nextBody),
-        },
-      );
-    }),
+    editSkills(sid, "PATCH", "/gem", body),
 
-  setSkillGroupWeaponSets: (sid: string, group: number, weaponSets: WeaponSetNumber[]) =>
-    mutateSession(sid, (effectiveSid) =>
-      requestJson<BuildState>(
-        `/api/sessions/${encodeURIComponent(effectiveSid)}/skills/${group}/weapon-sets`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ weaponSets }),
-        },
-      ),
-    ),
+  setSkillGroupWeaponSets: (sid: string, group: number, weaponSets: WeaponSetNumber[], expectedRevision?: number) =>
+    editSkills(sid, "PATCH", `/${group}/weapon-sets`, { weaponSets, expectedRevision }),
 
   compatibleSupports: (sid: string, group: number, replaceIndex?: number, signal?: AbortSignal) => {
     const qs = new URLSearchParams();

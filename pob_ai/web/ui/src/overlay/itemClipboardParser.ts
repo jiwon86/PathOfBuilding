@@ -177,17 +177,19 @@ const ITEM_LEVEL_RE = /^(?:Item Level|아이템 레벨)\s*:\s*(\d+)/i;
 const QUALITY_RE = /^(?:Quality|퀄리티|품질)\s*:\s*\+?(\d+)%/i;
 const SOCKETS_RE = /^(?:Sockets|홈|소켓)\s*:\s*(.+)$/i;
 const CORRUPTED_RE = /^(?:Corrupted|타락|두 번 타락)$/i;
+const DESECRATED_RE = /^(?:Desecrated|모독됨|훼손됨)$/i;
+const NOTE_RE = /^(?:Note|참고|메모)\s*:/i;
 const UNIDENTIFIED_RE = /^(?:Unidentified|미확인)$/i;
 const MIRRORED_RE = /^(?:Mirrored|복제됨|복제)$/i;
 const CANNOT_USE_RE =
   /^(?:아이템 착용 불가\.?\s*아이템 효과 미적용\.?|You cannot use this item\.?\s*Its stats will be ignored\.?)$/i;
 const RUNIC_BASE_RE = /^(?:룬숙련|룬벼림|Runemastered|Runeforged)\s+/i;
 
-// 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (영문 확정 + 한국어 실물 패턴; 분열/모독/제작 접두 포함)
+// 고급 복사(Ctrl+Alt+C) 속성 헤더 패턴 (분열/훼손/모독/제작 접두 포함)
 const ADV_HEADER_EN_RE =
   /^\{\s*(?:(Fractured|Desecrated|Crafted)\s+)?(Prefix|Suffix|Implicit|Enchant|Rune|Unique)\s+Modifier(?:\s+"([^"]+)")?(?:\s*\(Tier:\s*(\d+)\))?.*\}$/i;
 const ADV_HEADER_KO_RE =
-  /^\{\s*(?:(분열된|분열|모독된|모독|제작된|제작)\s+)?(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?(?:\s+"([^"]+)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
+  /^\{\s*(?:(분열된?|(?:모독|훼손)[된됨]?|제작된?)\s+)?(접두어?|접미어?|고정|암시적|태생|인챈트|룬|고유)\s*(?:속성 부여|속성|모드|옵션)?(?:\s+"([^"]+)")?(?:\s*\((?:등급|티어|Tier)\s*:\s*(\d+)\))?.*\}$/i;
 
 const RARITY_MAP: Record<string, ClipboardRarity> = {
   normal: "normal",
@@ -367,7 +369,7 @@ function parseAdvancedHeader(line: string): ParsedAdvancedHeader | null {
       name: ko[3]?.trim() || null,
       tier: ko[4] ? Number.parseInt(ko[4], 10) : null,
       isFractured: rawQual.startsWith("분열"),
-      isDesecrated: rawQual.startsWith("모독"),
+      isDesecrated: rawQual.startsWith("모독") || rawQual.startsWith("훼손"),
       isCrafted: rawQual.startsWith("제작"),
     };
   }
@@ -388,11 +390,11 @@ function stripModTags(line: string): {
   const isEnchant = /\((?:enchant|인챈트|인챈트됨)\)\s*$/i.test(clean);
   const isRune = /\((?:rune|룬)\)\s*$/i.test(clean);
   const isFractured = /\((?:fractured|분열|분열됨)\)/i.test(clean);
-  const isDesecrated = /\((?:desecrated|모독|모독됨)\)/i.test(clean);
+  const isDesecrated = /\((?:desecrated|(?:모독|훼손)[된됨]?)\)/i.test(clean);
   const isCrafted = /\((?:crafted|제작|제작됨)\)/i.test(clean);
   clean = clean
     .replace(
-      /\s*\((?:implicit|enchant|rune|fractured|desecrated|crafted|augmented|unscalable|unmet|고정|고정됨|암시적|태생|인챈트|인챈트됨|룬|분열|분열됨|모독|모독됨|제작|제작됨|강화됨|미충족)\)/gi,
+      /\s*\((?:implicit|enchant|rune|fractured|desecrated|crafted|augmented|unscalable|unmet|고정|고정됨|암시적|태생|인챈트|인챈트됨|룬|분열|분열됨|(?:모독|훼손)[된됨]?|제작|제작됨|강화됨|미충족)\)/gi,
       "",
     )
     .replace(/\s+[—-]\s+(?:변경이 불가능한 값|Unscalable Value)$/i, "")
@@ -759,6 +761,11 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         hasMetaInSection = true;
         continue;
       }
+      if (DESECRATED_RE.test(line)) {
+        hasDesecrated = true;
+        hasMetaInSection = true;
+        continue;
+      }
       if (UNIDENTIFIED_RE.test(line)) {
         unidentified = true;
         hasMetaInSection = true;
@@ -783,6 +790,8 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
         !QUALITY_RE.test(l) &&
         !SOCKETS_RE.test(l) &&
         !CORRUPTED_RE.test(l) &&
+        !DESECRATED_RE.test(l) &&
+        !NOTE_RE.test(l) &&
         !UNIDENTIFIED_RE.test(l) &&
         !MIRRORED_RE.test(l) &&
         !CANNOT_USE_RE.test(l),
@@ -835,7 +844,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     // 고유 아이템의 명시 옵션 이후 문단: 최하단 서사(Flavour Text)로 수집한다(노트·사용 안내·메타 플래그 제외).
     const isInstructionOrNote = nonMetaLines.every(
       (l) =>
-        /^(?:Note\s*:|참고\s*:|장착 시|오른쪽 클릭|Right click|Place into|Shift\s*클릭|거래 불가|계정 귀속|분할됨|모독됨|Cannot be traded|Account-bound|Split|Unmodifiable|Desecrated)/i.test(
+        /^(?:장착 시|오른쪽 클릭|Right click|Place into|Shift\s*클릭|거래 불가|계정 귀속|분할됨|Cannot be traded|Account-bound|Split|Unmodifiable)/i.test(
           l,
         ) || (l.startsWith("(") && l.endsWith(")")),
     );

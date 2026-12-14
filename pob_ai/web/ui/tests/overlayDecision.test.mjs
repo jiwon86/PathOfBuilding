@@ -252,6 +252,84 @@ test("실제 PoE 2 한국어 클라이언트 Ctrl+Alt+C 실물 복사(룬 문자
   assert.equal(parsed.affixCapacity.openSuffixes, 1);
 });
 
+const rareQuarterstaffHeader = [
+  "아이템 종류: 육척봉",
+  "아이템 희귀도: 희귀",
+  "고통 주문",
+  "우아한 육척봉",
+  "--------",
+  "아이템 레벨: 81",
+  "--------",
+];
+
+test("PoE 2 고급 복사는 훼손된 접미어를 따로 세고 고정 속성과 화염 인챈트를 유지한다", () => {
+  const sample = [
+    ...rareQuarterstaffHeader,
+    "화염 피해 15~26 추가 (enchant)",
+    "--------",
+    "{ 고정 속성 부여 — 피해, 물리, 공격 }",
+    "공격 시 물리 피해 1~4 추가",
+    "--------",
+    '{ 접두어 속성 부여 "번뜩이는" (등급: 5) — 피해, 물리, 공격 }',
+    "물리 피해 17(13-20)~30(23-34) 추가",
+    '{ 훼손된 접미어 속성 부여 "- 울라만" — 자원, 생명력 }',
+    "스킬의 마나 소모의 16(15-20)%가 생명력 소모로 전환",
+    '{ 접미어 속성 부여 "- 광휘" (등급: 1) — 공격 }',
+    "정확도 +114",
+    "시야 반경 10% 증가",
+    "--------",
+    "메모: ~b/o 9 divine",
+  ].join("\n");
+
+  for (const qualifier of ["훼손된", "훼손", "훼손됨", "모독된"]) {
+    const parsed = parseItemClipboard(sample.replace("훼손된", qualifier));
+    assert.equal(parsed.hasDesecrated, true, qualifier);
+    assert.deepEqual(parsed.enchantMods.map((m) => m.text), ["화염 피해 15~26 추가"]);
+    assert.deepEqual(parsed.implicitMods.map((m) => m.text), ["공격 시 물리 피해 1~4 추가"]);
+    assert.deepEqual(parsed.explicitMods.map((m) => [m.text, m.affixSide, m.isDesecrated]), [
+      ["물리 피해 17~30 추가", "prefix", false],
+      ["스킬의 마나 소모의 16%가 생명력 소모로 전환", "suffix", true],
+      ["정확도 +114", "suffix", false],
+      ["시야 반경 10% 증가", "suffix", false],
+    ]);
+    assert.equal(parsed.explicitMods[1].affixName, "- 울라만");
+    assert.equal(parsed.explicitMods[1].tier, null);
+    assert.equal(parsed.explicitMods[2].tier, 1);
+    assert.equal(parsed.affixCapacity.certainty, "confirmed");
+    assert.equal(parsed.affixCapacity.usedPrefixes, 1);
+    assert.equal(parsed.affixCapacity.usedSuffixes, 2);
+    assert.equal(parsed.affixCapacity.openSuffixes, 1);
+    assert.deepEqual(parsed.unrecognizedSections, []);
+  }
+});
+
+test("PoE 2 일반 복사는 훼손·모독 태그만 제거하고 해당 줄에 표시한다", () => {
+  for (const tag of ["훼손된", "훼손", "훼손됨", "모독", "모독됨", "desecrated"]) {
+    const parsed = parseItemClipboard([
+      ...rareQuarterstaffHeader,
+      `치명타 확률 22% 증가 (${tag})`,
+      "냉기 저항 +23%",
+    ].join("\n"));
+    assert.equal(parsed.hasDesecrated, true, tag);
+    assert.deepEqual(parsed.explicitMods.map((m) => [m.text, m.isDesecrated]), [
+      ["치명타 확률 22% 증가", true],
+      ["냉기 저항 +23%", false],
+    ]);
+  }
+});
+
+test("별도 훼손됨은 아이템에만 표시하고 한·영 보관함 가격 메모는 옵션에서 제외한다", () => {
+  for (const lines of [
+    ["메모: ~b/o 9 divine", "--------", "훼손됨"],
+    ["--------", "훼손됨", "--------", "Note: ~price 9 divine"],
+  ]) {
+    const parsed = parseItemClipboard([...rareQuarterstaffHeader, "공격 속도 27% 증가", ...lines].join("\n"));
+    assert.equal(parsed.hasDesecrated, true);
+    assert.deepEqual(parsed.explicitMods.map((m) => [m.text, m.isDesecrated]), [["공격 속도 27% 증가", false]]);
+    assert.deepEqual(parsed.unrecognizedSections, []);
+  }
+});
+
 test("실제 PoE 2 한국어 고유 갑옷 Ctrl+Alt+C 실물 복사(다레소의 저항 / 검투사 방어구)와 플레이버 텍스트를 정상 파싱한다", () => {
   const realUnique = [
     "아이템 종류: 갑옷",

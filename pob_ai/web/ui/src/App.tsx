@@ -28,6 +28,7 @@ import {
   formatApiError,
   getSessionScope,
   isSessionShared,
+  resolveActiveSessionId,
   setSessionForkListener,
   type SessionScope,
 } from "./api";
@@ -1474,6 +1475,53 @@ const MainApp: React.FC = () => {
     }
   };
 
+  const reportEditError = async (sourceSid: string, err: unknown) => {
+    // 복사 직후에는 렌더링보다 먼저 최신 상태의 세션 ID가 바뀐다.
+    const targetSid = resolveActiveSessionId(sourceSid);
+    if (latestStateRef.current?.sessionId !== targetSid) return;
+    let detail = formatApiError(err, isKo);
+    if (err instanceof ApiError && err.status === 409 && (err.code === "stale_revision" || err.code === "history_conflict")) {
+      // 순번이 달라진 그룹에 편집을 재시도하지 않고 최신 상태를 보여준다.
+      try {
+        const fresh = await api.getSession(targetSid);
+        if (latestStateRef.current?.sessionId !== targetSid) return;
+        applyServerState(fresh);
+        detail = t("다른 변경이 먼저 저장됐습니다. 최신 목록을 확인하고 다시 시도해 주세요.",
+          "Another change was saved first. Review the updated list and try again.");
+      } catch (refreshError) {
+        detail += " " + t("최신 목록을 불러오지 못했습니다.", "The list could not be refreshed.") + " " + formatApiError(refreshError, isKo);
+      }
+    }
+    if (latestStateRef.current?.sessionId === targetSid) setBannerError(detail);
+  };
+
+  const runSkillChange = async (request: (sid: string, revision: number) => Promise<BuildState>) => {
+    if (!state || busy) return;
+    const targetSid = state.sessionId;
+    // 트리 저장으로 부여 그룹의 순번이 바뀔 수 있으므로 클릭한 화면의 리비전을 유지한다.
+    const revision = state.history?.revision;
+    configReqSeqRef.current += 1;
+    setBusy(true);
+    setBannerError(null);
+    try {
+      if (!(await flushPendingTreeOps()) || activeSessionIdRef.current !== targetSid) return;
+      const current = latestStateRef.current;
+      if (current?.sessionId !== targetSid || revision === undefined || current.history?.revision !== revision) {
+        setBannerError(t("빌드가 변경되었습니다. 스킬 목록을 다시 확인해 주세요.",
+          "The build changed. Review the updated skills before editing."));
+        return;
+      }
+      const next = await request(targetSid, revision);
+      if (activeSessionIdRef.current === targetSid || activeSessionIdRef.current === next.sessionId) {
+        applyServerState(next);
+      }
+    } catch (err) {
+      await reportEditError(targetSid, err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // 트리 변경을 먼저 저장한 뒤 서버가 확인한 최종 리비전에서 프리셋을 편집한다.
   const runPresetChange = async (
     request: (sid: string, revision?: number) => Promise<BuildState>,
@@ -1501,21 +1549,7 @@ const MainApp: React.FC = () => {
       showToast(message(next), "ok");
       return true;
     } catch (err) {
-      if (activeSessionIdRef.current !== targetSid) return false;
-      let detail = formatApiError(err, isKo);
-      if (err instanceof ApiError && err.status === 409 && (err.code === "stale_revision" || err.code === "history_conflict")) {
-        // 충돌한 편집은 재시도하지 않고 최신 목록을 보여준다. 입력 중인 이름은 모달에 남긴다.
-        try {
-          const fresh = await api.getSession(targetSid);
-          if (activeSessionIdRef.current !== targetSid) return false;
-          applyServerState(fresh);
-          detail = t("다른 변경이 먼저 저장됐습니다. 최신 목록을 확인하고 다시 시도해 주세요.",
-            "Another change was saved first. Review the updated list and try again.");
-        } catch (refreshError) {
-          detail += " " + t("최신 목록을 불러오지 못했습니다.", "The list could not be refreshed.") + " " + formatApiError(refreshError, isKo);
-        }
-      }
-      if (activeSessionIdRef.current === targetSid) setBannerError(detail);
+      await reportEditError(targetSid, err);
       return false;
     } finally {
       presetRequestPending.current = false;
@@ -3483,71 +3517,12 @@ const MainApp: React.FC = () => {
                       busy={busy}
                       onSelectPreset={handleSelectPreset}
                       onOpenPresetManager={openPresetManager}
-                      onUpdateSkills={(body) => {
-                        const targetSid = state.sessionId;
-                        configReqSeqRef.current += 1;
-                        setBusy(true);
-                        setBannerError(null);
-                        void (async () => {
-                          try {
-                            if (!(await flushPendingTreeOps())) return;
-                            if (activeSessionIdRef.current !== targetSid) return;
-                            const next = await api.updateSkills(targetSid, body);
-                            if (activeSessionIdRef.current === targetSid) applyServerState(next);
-                          } catch (e) {
-                            if (activeSessionIdRef.current === targetSid) {
-                              setBannerError(formatApiError(e, isKo));
-                            }
-                          } finally {
-                            setBusy(false);
-                          }
-                        })();
-                      }}
-                      onPatchGem={(body) => {
-                        const targetSid = state.sessionId;
-                        configReqSeqRef.current += 1;
-                        setBusy(true);
-                        setBannerError(null);
-                        void (async () => {
-                          try {
-                            if (!(await flushPendingTreeOps())) return;
-                            if (activeSessionIdRef.current !== targetSid) return;
-                            const next = await api.patchSkillGem(targetSid, body);
-                            if (activeSessionIdRef.current === targetSid) applyServerState(next);
-                          } catch (e) {
-                            if (activeSessionIdRef.current === targetSid) {
-                              setBannerError(formatApiError(e, isKo));
-                            }
-                          } finally {
-                            setBusy(false);
-                          }
-                        })();
-                      }}
-                      onSetGroupWeaponSets={(group, weaponSets) => {
-                        const targetSid = state.sessionId;
-                        configReqSeqRef.current += 1;
-                        setBusy(true);
-                        setBannerError(null);
-                        void (async () => {
-                          try {
-                            if (!(await flushPendingTreeOps())) return;
-                            if (activeSessionIdRef.current !== targetSid) return;
-                            const next = await api.setSkillGroupWeaponSets(targetSid, group, weaponSets);
-                            if (
-                              activeSessionIdRef.current === targetSid ||
-                              activeSessionIdRef.current === next.sessionId
-                            ) {
-                              applyServerState(next);
-                            }
-                          } catch (e) {
-                            if (activeSessionIdRef.current === targetSid) {
-                              setBannerError(formatApiError(e, isKo));
-                            }
-                          } finally {
-                            setBusy(false);
-                          }
-                        })();
-                      }}
+                      onUpdateSkills={(body) => void runSkillChange((sid, expectedRevision) =>
+                        api.updateSkills(sid, { ...body, expectedRevision }))}
+                      onPatchGem={(body) => void runSkillChange((sid, expectedRevision) =>
+                        api.patchSkillGem(sid, { ...body, expectedRevision }))}
+                      onSetGroupWeaponSets={(group, weaponSets) => void runSkillChange((sid, expectedRevision) =>
+                        api.setSkillGroupWeaponSets(sid, group, weaponSets, expectedRevision))}
                     />
                   )}
 

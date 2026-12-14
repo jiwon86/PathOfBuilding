@@ -2860,10 +2860,14 @@ class WebSessionManager:
                     continue
                 tree_ver = str(s.summary_cache.get("treeVersion") or "")
                 expected_stamp = s.engine_tree_stamp
-                if expected_stamp is None and tree_ver:
-                    observed = _observe_tree(s.game, tree_ver)
-                    if observed.matches(s.saved_tree_stamp):
+                if expected_stamp is None:
+                    if tree_ver:
+                        observed = _observe_tree(s.game, tree_ver)
+                        if not observed.matches(s.saved_tree_stamp):
+                            continue
                         expected_stamp = observed.content
+                    else:
+                        expected_stamp = s.saved_tree_stamp
                 blob: _EncodedBlob | None = None
                 for key, cand in reversed(cached_blobs):
                     sid_k, rev_k, stamp_k, name_k = key
@@ -2871,7 +2875,7 @@ class WebSessionManager:
                         sid_k == s.session_id
                         and rev_k == s.history.revision
                         and name_k == s.name
-                        and (expected_stamp is None or stamp_k == expected_stamp)
+                        and stamp_k == expected_stamp
                     ):
                         blob = cand
                         break

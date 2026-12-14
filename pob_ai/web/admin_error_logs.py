@@ -395,9 +395,10 @@ def query_error_logs(
         base_params,
     ).fetchall()
 
-    bucket_hours = min(hours, 48)
+    chart_window_start = max(window_start, now - min(hours, 48) * _HOUR)
     end_bucket = (floor(now) // _HOUR) * _HOUR
-    start_bucket = end_bucket - (bucket_hours - 1) * _HOUR
+    # 이동 기간(window_start)의 첫 부분 시간까지 포함해 요약 건수와 차트 합계가 어긋나지 않게 한다.
+    start_bucket = (floor(chart_window_start) // _HOUR) * _HOUR
     hourly_rows = db.execute(
         f"""SELECT CAST(occurred_at / :hour AS INTEGER) * :hour AS bucket,
                    COUNT(*) FILTER (WHERE level = 'error') AS errors,
@@ -406,7 +407,7 @@ def query_error_logs(
             FROM error_logs
             WHERE {base_sql} AND occurred_at >= :chart_start
             GROUP BY bucket""",
-        {**base_params, "hour": _HOUR, "chart_start": start_bucket},
+        {**base_params, "hour": _HOUR, "chart_start": chart_window_start},
     ).fetchall()
     hourly_map = {
         int(row["bucket"]): {
@@ -837,7 +838,7 @@ def snapshot_forensics(blob: bytes | None) -> tuple[bool, int]:
         return False, 0
     try:
         obj = json.loads(zlib.decompress(blob).decode("utf-8"))
-    except (zlib.error, UnicodeDecodeError, ValueError):
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError, ValueError):
         return False, 0
     xml_text = obj.get("xml") if isinstance(obj, dict) else None
     from_char_import = isinstance(xml_text, str) and "Unique ID:" in xml_text
@@ -845,18 +846,26 @@ def snapshot_forensics(blob: bytes | None) -> tuple[bool, int]:
     past = history.get("past") if isinstance(history, dict) else None
     switches = 0
     if isinstance(past, list):
-        seq: list[str] = []
-        for entry in past:
-            if isinstance(entry, dict) and entry.get("action") == "character.patch":
-                ws = _xml_weapon_set(entry.get("xml", ""))
-                if ws is not None:
-                    seq.append(ws)
-        if isinstance(xml_text, str):
-            cur_ws = _xml_weapon_set(xml_text)
-            if cur_ws is not None and seq:
-                seq.append(cur_ws)
-        for prev, curr in zip(seq, seq[1:]):
-            if prev != curr:
+        # history.past[idx]는 해당 action 적용 직전 XML이므로, 바로 다음 스텝(없으면 현재 XML)과 비교해
+        # 중간 preset 전환 등이 character.patch 전환으로 오합산되지 않게 한다.
+        for idx, entry in enumerate(past):
+            if not (isinstance(entry, dict) and entry.get("action") == "character.patch"):
+                continue
+            before_xml = entry.get("xml")
+            if not isinstance(before_xml, str):
+                continue
+            after_xml: Any = None
+            if idx + 1 < len(past):
+                nxt = past[idx + 1]
+                if isinstance(nxt, dict):
+                    after_xml = nxt.get("xml")
+            else:
+                after_xml = xml_text
+            if not isinstance(after_xml, str):
+                continue
+            ws_before = _xml_weapon_set(before_xml)
+            ws_after = _xml_weapon_set(after_xml)
+            if ws_before is not None and ws_after is not None and ws_before != ws_after:
                 switches += 1
     return from_char_import, switches
 
@@ -870,6 +879,9 @@ def audit_session_rows_for_anomalies(
     """최근 저장된 세션의 state_gzip·snapshot을 스캔해 주무기 누락·스킬 비활성 집계를 만든다."""
     stamp = time.time() if now is None else now
     scanned = 0
+    analyzed = 0
+    missing_state_count = 0
+    corrupt_state_count = 0
     with_equipment = 0
     anomaly_count = 0
     weapon1_empty_count = 0
@@ -882,16 +894,21 @@ def audit_session_rows_for_anomalies(
         scanned += 1
         st_gz = row.get("state_gzip")
         if not st_gz:
+            missing_state_count += 1
             continue
         try:
             state = json.loads(gzip.decompress(bytes(st_gz)).decode("utf-8"))
-        except (OSError, zlib.error, UnicodeDecodeError, ValueError):
+        except (OSError, EOFError, zlib.error, UnicodeDecodeError, ValueError):
+            corrupt_state_count += 1
             continue
         if not isinstance(state, dict):
+            corrupt_state_count += 1
             continue
         slots = state.get("slots")
         if not isinstance(slots, list):
+            corrupt_state_count += 1
             continue
+        analyzed += 1
 
         slot_items: dict[str, Mapping[str, Any] | None] = {}
         equipped_count = 0
@@ -1037,6 +1054,9 @@ def audit_session_rows_for_anomalies(
     return {
         "scannedAt": _iso_utc(stamp),
         "scanned": scanned,
+        "analyzed": analyzed,
+        "missingStateCount": missing_state_count,
+        "corruptStateCount": corrupt_state_count,
         "withEquipment": with_equipment,
         "anomalyCount": anomaly_count,
         "weapon1EmptyCount": weapon1_empty_count,

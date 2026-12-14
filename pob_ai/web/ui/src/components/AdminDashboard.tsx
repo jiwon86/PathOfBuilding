@@ -25,6 +25,7 @@ import {
   Users,
 } from "lucide-react";
 import { ApiError, api } from "../api";
+import { formatAdminChartReadout, formatAdminChartTick } from "../adminChartTime";
 import { BRAND_NAME } from "../brand";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type {
@@ -274,15 +275,8 @@ const TrafficSvgChart: React.FC<{
   const step = innerW / points.length;
   const barW = Math.max(4, Math.min(22, step * 0.64));
 
-  const labelFor = (p: AdminTrafficPoint) => {
-    const raw = mode === "hourly" ? p.hour ?? "" : p.date ?? "";
-    if (mode === "hourly") {
-      // YYYY-MM-DD HH -> HH시
-      const m = raw.match(/(\d{2})(?::00)?$/);
-      return m ? `${m[1]}h` : raw.slice(-5);
-    }
-    return raw.slice(5); // MM-DD
-  };
+  const labelFor = (p: AdminTrafficPoint) =>
+    formatAdminChartTick(mode === "hourly" ? p.hour : p.date, mode);
 
   const selected = activeIdx !== null ? points[activeIdx] : points[points.length - 1];
 
@@ -290,7 +284,12 @@ const TrafficSvgChart: React.FC<{
     <div className="admin-chart-wrap">
       {selected && (
         <div className="admin-chart-readout">
-          <span className="admin-chart-ts">{selected.hour ?? selected.date}</span>
+          <span className="admin-chart-ts">
+            {formatAdminChartReadout(
+              mode === "hourly" ? selected.hour : selected.date,
+              mode,
+            )}
+          </span>
           <span className="tone-gold">UV {fmtNum(selected.uv)}</span>
           <span className="tone-info">PV {fmtNum(selected.pv)}</span>
           <span className="tone-good">추천 {fmtNum(selected.recommends)}</span>
@@ -418,14 +417,8 @@ const DbUsageSvgChart: React.FC<{
   const step = innerW / points.length;
   const barW = Math.max(4, Math.min(22, step * 0.64));
 
-  const labelFor = (p: AdminDbTrafficPoint) => {
-    const raw = mode === "hourly" ? p.hour ?? "" : p.date ?? "";
-    if (mode === "hourly") {
-      const m = raw.match(/(\d{2})(?::00(?::00)?Z?)?$/);
-      return m ? `${m[1]}h` : raw.slice(-5);
-    }
-    return raw.slice(5);
-  };
+  const labelFor = (p: AdminDbTrafficPoint) =>
+    formatAdminChartTick(mode === "hourly" ? p.hour : p.date, mode);
 
   const selected = activeIdx !== null ? points[activeIdx] : points[points.length - 1];
 
@@ -433,7 +426,12 @@ const DbUsageSvgChart: React.FC<{
     <div className="admin-chart-wrap">
       {selected && (
         <div className="admin-chart-readout">
-          <span className="admin-chart-ts">{selected.hour ?? selected.date}</span>
+          <span className="admin-chart-ts">
+            {formatAdminChartReadout(
+              mode === "hourly" ? selected.hour : selected.date,
+              mode,
+            )}
+          </span>
           <span className="tone-info">조회 {fmtNum(selected.views)}</span>
           <span className="tone-gold">UV {fmtNum(selected.uv)}</span>
           <span className="tone-good">상세 {fmtNum(selected.detail)}</span>

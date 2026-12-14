@@ -186,7 +186,15 @@ def test_error_log_store_query_counts_and_privacy(tmp_path: Path) -> None:
     assert res_all["summary"]["serverErrors"] == 1
     assert res_all["summary"]["importAnomalies"] == 1
     assert res_all["summary"]["itemErrors"] == 1
-    assert len(res_all["summary"]["hourly"]) == 24
+    # 기준 시각이 정시가 아니므로 이동 24시간 창이 걸치는 첫 부분 시간 버킷까지 포함된다.
+    assert len(res_all["summary"]["hourly"]) == 25
+    assert (
+        sum(
+            p["errors"] + p["warnings"] + p["anomalies"]
+            for p in res_all["summary"]["hourly"]
+        )
+        == 3
+    )
     assert res_all["total"] == 3
     # 최신순 정렬 + 경로 마스킹 검증
     assert res_all["items"][0]["code"] == "item_normalization_blocked"
@@ -750,3 +758,169 @@ def test_p0_regressions_compare_analytics_saved_xml_path_and_multi_itemset(
         assert mem_audit["scanned"] >= 1
     finally:
         mem_mgr.close()
+
+
+def test_batch2_rolling_chart_forensics_corrupt_gzip_overlay_privacy_and_busy_503(
+    tmp_path: Path,
+) -> None:
+    """2차 감사 회귀 검증:
+    - 이동 기간(hours=1) 첫 부분 시간 버킷 포함(요약=1, 그래프 합계=1)
+    - snapshot_forensics 중간 preset 전환 미오합산 및 이력 xml:null 방어
+    - audit_session_rows_for_anomalies 잘린 gzip(EOFError)·누락 캐시·손상 구분
+    - 위임 오버레이(/api/overlay/compare-slots) 비저장 계약: 클립보드 원문 DB 저장 금지
+    - 워커 혼잡 503(tree-layout)이 server_error가 아닌 capacity_busy/server_busy로 기록
+    """
+    from pob_ai.engine import EngineStartupError
+    from pob_ai.web.sessions import WebSessionManager
+
+    # 1) 이동 1시간 창: 13:34 기준 12:54 이벤트가 요약(1)과 시간대별 그래프(합계 1)에 모두 반영
+    store = AnalyticsStore(tmp_path / "rolling")
+    t_13_34 = 1_780_011_240.0  # % 3600 == 2040 (:34:00)
+    t_12_54 = t_13_34 - 40 * 60
+    store.record_error_log(
+        level="warn",
+        category="client_error",
+        code="test_warn",
+        status_code=400,
+        method="POST",
+        path="/api/sessions/import",
+        message="경고",
+        now=t_12_54,
+    )
+    q1 = store.query_error_logs(hours=1, now=t_13_34)
+    assert q1["summary"]["total"] == 1
+    assert (
+        sum(
+            pt["errors"] + pt["warnings"] + pt["anomalies"]
+            for pt in q1["summary"]["hourly"]
+        )
+        == 1
+    )
+
+    # 2) snapshot_forensics: 중간 preset.select 변경을 character.patch로 오합산하지 않으며 xml:null 방어
+    ws1 = '<PathOfBuilding><Items activeItemSet="1"><ItemSet id="1" weaponSet="1"/></Items></PathOfBuilding>'
+    ws2 = '<PathOfBuilding><Items activeItemSet="1"><ItemSet id="1" weaponSet="2"/></Items></PathOfBuilding>'
+    preset_blob = zlib.compress(
+        json.dumps(
+            {
+                "xml": ws2,
+                "history": {
+                    "past": [
+                        {"action": "character.patch", "xml": ws1},
+                        {"action": "preset.select", "xml": ws1},
+                        {"action": "character.patch", "xml": None},
+                        {"action": "character.patch", "xml": ws2},
+                    ]
+                },
+            }
+        ).encode("utf-8")
+    )
+    _, preset_switches = snapshot_forensics(preset_blob)
+    assert preset_switches == 0
+
+    # 3) audit_session_rows_for_anomalies: 잘린 gzip(EOFError), 누락(None), 비정상 JSON 구분
+    valid_gz = gzip.compress(json.dumps(_sample_state(weapon1=None)).encode("utf-8"))
+    truncated_gz = valid_gz[:14]  # zlib/gzip EOFError 유발
+    audit = audit_session_rows_for_anomalies(
+        [
+            {"session_id": "s-ok", "game": "poe2", "state_gzip": valid_gz},
+            {"session_id": "s-none", "game": "poe2", "state_gzip": None},
+            {"session_id": "s-eof", "game": "poe2", "state_gzip": truncated_gz},
+            {
+                "session_id": "s-badjson",
+                "game": "poe2",
+                "state_gzip": gzip.compress(b"[]"),
+            },
+        ],
+        fetch_snapshot=lambda _sid: None,
+    )
+    assert audit["scanned"] == 4
+    assert audit["analyzed"] == 1
+    assert audit["missingStateCount"] == 1
+    assert audit["corruptStateCount"] == 2
+
+    # 4) 위임 오버레이 비저장 계약 + tree-layout 워커 혼잡 503 capacity_busy 분류
+    identities = {
+        "code-admin": GoogleIdentity(
+            sub="google-admin",
+            email=OWNER_EMAIL,
+            name="Admin",
+        ),
+    }
+    app = _make_oauth_app(tmp_path / "privacy_app", identities)
+    with TestClient(app, base_url=ORIGIN, raise_server_exceptions=True) as client:
+        _oauth_login(client, code="code-admin", next_path="/admin/errors")
+        created = client.post("/api/sessions/new", json={"game": "poe2"})
+        assert created.status_code == 201
+        sid = created.json()["sessionId"]
+
+        # 페어링 후 위임 오버레이 compare-slots에 미지원 원문 마커 전송
+        pair = client.post(
+            "/api/overlay/pairing/start",
+            json={"deviceName": "TestPC", "appVersion": "0.1.0"},
+        ).raise_for_status().json()
+        client.post(
+            "/api/overlay/pairing/approve",
+            headers={"Origin": ORIGIN},
+            json={"userCode": pair["userCode"], "sessionId": sid},
+        ).raise_for_status()
+        grant = client.post(
+            "/api/overlay/pairing/token",
+            json={"deviceCode": pair["deviceCode"]},
+        ).raise_for_status().json()
+
+        secret_marker = "SECRET_OVERLAY_CLIPBOARD_MARKER_999"
+        bad_raw = (
+            "아이템 종류: 반지\n아이템 희귀도: 희귀\n비밀 반지\n루비 반지\n"
+            f"--------\n아이템 레벨: 75\n--------\n{secret_marker}"
+        )
+        ov_res = client.post(
+            "/api/overlay/compare-slots",
+            headers={"Authorization": f"Bearer {grant['deviceToken']}"},
+            json={"raw": bad_raw, "noInputCache": True},
+        )
+        assert ov_res.status_code == 400
+
+        # DB error_logs 원시 행을 직접 조회해 비밀 마커·unresolvedLines·session_id가 전혀 저장되지 않았는지 확인
+        db_path = tmp_path / "privacy_app" / "sessions" / "analytics.sqlite3"
+        with closing(sqlite3.connect(db_path)) as db:
+            db.row_factory = sqlite3.Row
+            rows = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM error_logs WHERE feature = 'overlay_compare'"
+                ).fetchall()
+            ]
+        assert len(rows) == 1, rows
+        row = rows[0]
+        assert row["code"] == "item_normalization_blocked"
+        assert row["session_id"] is None
+        assert secret_marker not in (row["message"] or "")
+        assert secret_marker not in (row["detail_json"] or "")
+        detail = json.loads(row["detail_json"] or "{}")
+        assert "unresolvedLines" not in detail
+        assert detail.get("unresolvedCount", 0) >= 1
+
+        # tree-layout에서 워커 혼잡(EngineStartupError) 시 503이 capacity_busy/server_busy로 기록되는지 검증
+        orig = WebSessionManager.get_session_tree_layout_blob
+
+        def _raise_busy(*_args: Any, **_kwargs: Any) -> Any:
+            raise EngineStartupError("All worker slots are in use")
+
+        WebSessionManager.get_session_tree_layout_blob = _raise_busy  # type: ignore[assignment]
+        try:
+            busy_res = client.get(f"/api/sessions/{sid}/tree-layout")
+            assert busy_res.status_code == 503
+            assert busy_res.headers.get("retry-after") == "10"
+        finally:
+            WebSessionManager.get_session_tree_layout_blob = orig  # type: ignore[assignment]
+
+        feed = client.get(
+            ADMIN + "/errors", params={"category": "capacity_busy", "hours": 24}
+        ).raise_for_status().json()
+        busy_rows = [
+            r for r in feed["items"] if r["path"] == "/api/sessions/:sid/tree-layout"
+        ]
+        assert busy_rows, feed["items"]
+        assert busy_rows[0]["code"] == "server_busy"
+        assert busy_rows[0]["game"] == "poe2"

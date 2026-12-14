@@ -12,10 +12,34 @@ local function completeNodes(nodes)
 	end
 end
 
+-- PoB2 v0.26.0's 1_0 tree lacks the Kalguuran and Abyss jewel ring sprites.
+-- Guard only those draws in drawJewelRadius, keeping native lookups and calculations.
+local function loadTreeView(path)
+	local file = assert(io.open(path, "rb"))
+	local source = file:read("*a")
+	file:close()
+	source = source:gsub("\r\n", "\n")
+	local draw1 = "self:DrawImageRotated(circle1.handle, scrX, scrY, outerSize * 2, outerSize * 2, -0.7, circle1)"
+	local draw2 = "self:DrawImageRotated(circle2.handle, scrX, scrY, outerSize * 2, outerSize * 2, 0.7, circle2)"
+	local indent = "\n\t\t\t"
+	local anchor = draw1 .. indent .. draw2
+	local first, last = source:find(anchor, 1, true)
+	if not first or source:find(anchor, first + 1, true) then
+		error("PoE 2 jewel ring patch anchor mismatch: " .. path, 0)
+	end
+	local guard = 'if tree.treeVersion ~= "' .. version .. '" or '
+	local draws = guard .. "circle1 ~= nil then " .. draw1 .. " end" .. indent
+		.. guard .. "circle2 ~= nil then " .. draw2 .. " end"
+	return assert(loadstring(source:sub(1, first - 1) .. draws .. source:sub(last + 1), "@" .. path))
+end
+
 function M.boot(headless)
 	local nativeLoadfile = loadfile
 	local treePath = "TreeData/" .. version .. "/tree.lua"
 	loadfile = function(path, ...)
+		if path == "Classes/PassiveTreeView.lua" and latestTreeVersion == version then
+			return loadTreeView(path)
+		end
 		local chunk, err = nativeLoadfile(path, ...)
 		if not chunk then return chunk, err end
 		if path == treePath and latestTreeVersion == version then
