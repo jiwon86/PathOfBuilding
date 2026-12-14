@@ -89,6 +89,10 @@ _DB_FETCH_PATH = (
     r"|(?P<detail>items|gems|socketables)/[a-z0-9][a-z0-9._-]{0,120})"
 )
 _DB_FETCH = re.compile(_DB_FETCH_PATH)
+_PATH_GAME_RE = re.compile(
+    r"^/api/(?:db|games|i18n|economy|item-assets|tree-assets)/(poe1|poe2)(?:/|$)"
+)
+_PATH_SID_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{4,80})(?:/|$)")
 _Address = IPv4Address | IPv6Address
 _Network = IPv4Network | IPv6Network
 
@@ -329,6 +333,7 @@ class UsageMetrics:
             return
         request = Request(scope)
         status = None
+        unhandled_exc: Exception | None = None
 
         async def observe(message: Message) -> None:
             nonlocal status
@@ -338,7 +343,8 @@ class UsageMetrics:
 
         try:
             await self.app(scope, receive, observe)
-        except Exception:
+        except Exception as exc:
+            unhandled_exc = exc
             if status is None:
                 status = 500
             raise
@@ -410,6 +416,98 @@ class UsageMetrics:
                         )
                     except (sqlite3.Error, OSError):
                         _LOG.exception("Could not persist bot pageview metrics")
+
+            # 실시간 에러 로그 기록 (본 응답·집계에 영향을 주지 않게 완전히 격리)
+            if (
+                status is not None
+                and (status >= 400 or unhandled_exc is not None)
+                and not getattr(request.state, "skip_error_log", False)
+            ):
+                path_str = str(scope.get("path", "") or "")
+                is_api_path = path_str.startswith("/api/")
+                excluded = (
+                    (status < 500 and unhandled_exc is None and not is_api_path)
+                    or (path_str.startswith("/api/admin/") and status in (401, 403))
+                    or (path_str == "/api/auth/me" and status == 401)
+                )
+                if not excluded:
+                    err_meta = getattr(request.state, "error_log", None)
+                    meta = err_meta if isinstance(err_meta, dict) else {}
+                    hover_busy = bool(
+                        getattr(request.state, "analytics_hover_busy", False)
+                    )
+                    translate_busy = bool(
+                        getattr(request.state, "analytics_translate_busy", False)
+                    )
+                    status_eff = 500 if status is None else int(status)
+                    if unhandled_exc is not None:
+                        level = "error"
+                        category = "server_error"
+                        code = meta.get("code") or type(unhandled_exc).__name__
+                        message = (
+                            meta.get("message")
+                            or str(unhandled_exc)
+                            or type(unhandled_exc).__name__
+                        )
+                    elif status_eff == 429:
+                        level = meta.get("level") or "warn"
+                        category = meta.get("category") or "capacity_busy"
+                        code = meta.get("code") or "rate_limited"
+                        message = meta.get("message") or "요청 한도 초과 (429)"
+                    elif status_eff == 503 and (
+                        hover_busy
+                        or translate_busy
+                        or meta.get("category") == "capacity_busy"
+                    ):
+                        level = meta.get("level") or "warn"
+                        category = "capacity_busy"
+                        code = meta.get("code") or (
+                            "hover_busy" if hover_busy else "translate_busy"
+                        )
+                        message = meta.get("message") or "일시적 계산/번역 혼잡 (503)"
+                    elif status_eff >= 500:
+                        level = meta.get("level") or "error"
+                        category = meta.get("category") or "server_error"
+                        code = meta.get("code") or f"http_{status_eff}"
+                        message = meta.get("message") or f"HTTP {status_eff} 서버 오류"
+                    else:
+                        level = meta.get("level") or "warn"
+                        category = meta.get("category") or "client_error"
+                        code = meta.get("code") or f"http_{status_eff}"
+                        message = meta.get("message") or f"HTTP {status_eff} 요청 오류"
+
+                    usage_feature, usage_game = getattr(
+                        request.state, "usage_event", (None, None)
+                    )
+                    inferred_game = None
+                    if game_match := _PATH_GAME_RE.match(path_str):
+                        inferred_game = game_match.group(1)
+                    inferred_sid = None
+                    if sid_match := _PATH_SID_RE.match(path_str):
+                        cand_sid = sid_match.group(1)
+                        if cand_sid not in ("import", "new"):
+                            inferred_sid = cand_sid
+                    try:
+                        await asyncio.to_thread(
+                            self.store.record_error_log,
+                            level=level,
+                            category=category,
+                            code=code,
+                            status_code=status_eff,
+                            method=scope.get("method"),
+                            path=path_str,
+                            game=meta.get("game") or usage_game or inferred_game,
+                            feature=meta.get("feature") or usage_feature,
+                            country=self.limits.country(request),
+                            mobile=is_mobile_request(request),
+                            session_id=meta.get("session_id") or inferred_sid,
+                            message=message,
+                            detail=meta.get("detail")
+                            if isinstance(meta.get("detail"), dict)
+                            else None,
+                        )
+                    except (sqlite3.Error, OSError, ValueError):
+                        _LOG.exception("Could not persist web error log")
 
 
 # 번역 사전은 패치 배포 후 구버전 임시번역 체류를 줄이기 위해 stale-while-revalidate를 10분으로 제한한다.

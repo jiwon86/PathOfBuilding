@@ -1714,6 +1714,7 @@ export interface AdminOverview {
   countries?: AdminCountryUsage;
   bots?: AdminBotUsage;
   userCounts?: AdminUserSummary;
+  errorLogCounts?: AdminErrorLogCounts;
   feedbackCounts: {
     total: number;
     open: number;
@@ -1820,4 +1821,101 @@ export interface ServerCapacity {
   workersLimit: number;
   workersWaiting: number;
   workersFull: boolean;
+}
+
+// 관리자 에러·이상 로그 탭(/admin/errors) API 계약
+export type AdminErrorLevel = "error" | "warn";
+export type AdminErrorCategory =
+  | "server_error"
+  | "capacity_busy"
+  | "client_error"
+  | "item_error"
+  | "import_anomaly";
+
+export interface AdminErrorLogCounts {
+  total24h: number;
+  serverErrors24h: number;
+  itemErrors24h: number;
+  importAnomalies24h: number;
+  clientErrors24h: number;
+  capacityBusy24h: number;
+}
+
+export interface AdminErrorLogRow {
+  id: number;
+  occurredAt: string | null;
+  level: AdminErrorLevel;
+  category: AdminErrorCategory;
+  code: string | null;
+  statusCode: number | null;
+  method: string | null;
+  path: string | null;
+  game: GameId | null;
+  feature: string | null;
+  country: string | null;
+  mobile: boolean;
+  sessionId: string | null;
+  message: string;
+  detail: Record<string, unknown> | null;
+}
+
+export interface AdminErrorLogsSummary {
+  windowHours: number;
+  total: number;
+  serverErrors: number;
+  clientErrors: number;
+  itemErrors: number;
+  importAnomalies: number;
+  capacityBusy: number;
+  topCodes: Array<{ code: string; count: number }>;
+  hourly: Array<{
+    hour: string;
+    errors: number;
+    warnings: number;
+    anomalies: number;
+  }>;
+}
+
+export interface AdminErrorLogsResponse {
+  summary: AdminErrorLogsSummary;
+  items: AdminErrorLogRow[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AdminSessionAnomalyClassStat {
+  characterClass: string;
+  emptyCount: number;
+  totalCount: number;
+  ratioPct: number;
+}
+
+export interface AdminSessionAnomalyRow {
+  sessionId: string;
+  game: GameId;
+  createdAt: string | null;
+  updatedAt: string | null;
+  className: string;
+  ascendancy: string;
+  level: number | null;
+  anomalyCodes: string[];
+  summaryText: string;
+  weapon2: string | null;
+  otherWeapons: Record<string, string | null>;
+  weapon1Skills: string[];
+  disabledSkill: string | null;
+  fromCharImport: boolean;
+  weaponSetSwitches: number;
+}
+
+export interface AdminSessionAnomaliesResponse {
+  scannedAt: string | null;
+  scanned: number;
+  withEquipment: number;
+  anomalyCount: number;
+  weapon1EmptyCount: number;
+  mainSkillDisabledCount: number;
+  byClass: AdminSessionAnomalyClassStat[];
+  items: AdminSessionAnomalyRow[];
 }

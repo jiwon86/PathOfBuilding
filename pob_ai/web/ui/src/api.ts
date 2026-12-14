@@ -2,10 +2,14 @@
 
 import type {
   AdminAuthStatus,
+  AdminErrorCategory,
+  AdminErrorLevel,
+  AdminErrorLogsResponse,
   AdminFeedbackDetail,
   AdminFeedbackRow,
   AdminFeedbackStatus,
   AdminOverview,
+  AdminSessionAnomaliesResponse,
   AdminUserDetail,
   AdminUserDetailResponse,
   AdminUserPatchPayload,
@@ -1199,4 +1203,39 @@ export const api = {
         credentials: "same-origin",
       },
     ),
+
+  adminErrorLogs: (params?: {
+    category?: "all" | AdminErrorCategory;
+    level?: "all" | AdminErrorLevel;
+    game?: "all" | GameId;
+    hours?: number;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.category && params.category !== "all") qs.set("category", params.category);
+    if (params?.level && params.level !== "all") qs.set("level", params.level);
+    if (params?.game && params.game !== "all") qs.set("game", params.game);
+    if (params?.hours) qs.set("hours", String(params.hours));
+    if (params?.q?.trim()) qs.set("q", params.q.trim());
+    if (params?.limit) qs.set("limit", String(params.limit));
+    if (params?.offset) qs.set("offset", String(params.offset));
+    const q = qs.toString();
+    return requestJson<AdminErrorLogsResponse>(
+      `/api/admin/errors${q ? `?${q}` : ""}`,
+      { credentials: "same-origin", cache: "no-store" },
+    );
+  },
+
+  adminSessionAnomalies: (params?: { game?: "all" | GameId; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.game) qs.set("game", params.game);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return requestJson<AdminSessionAnomaliesResponse>(
+      `/api/admin/errors/session-anomalies${q ? `?${q}` : ""}`,
+      { credentials: "same-origin", cache: "no-store" },
+    );
+  },
 };

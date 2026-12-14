@@ -1,0 +1,600 @@
+"""관리자 실시간 에러 로그(/api/admin/errors) 및 저장 빌드 이상 스캔(/api/admin/errors/session-anomalies) 검증."""
+
+from __future__ import annotations
+
+from contextlib import closing
+import gzip
+import json
+from pathlib import Path
+import sqlite3
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+import zlib
+
+import pytest
+from starlette.testclient import TestClient
+
+from pob_ai.engine import Engine
+from pob_ai.web import create_app
+from pob_ai.web.admin_analytics import AnalyticsStore
+from pob_ai.web.admin_error_logs import (
+    EmptyWeaponSwapTracker,
+    audit_session_rows_for_anomalies,
+    detect_import_anomalies,
+    sanitize_detail,
+    sanitize_log_path,
+)
+from pob_ai.web.auth_api import GoogleIdentity, GoogleOAuthConfig
+from pob_ai.web.session_store import SessionStore
+
+ADMIN = "/api/admin"
+ORIGIN = "https://testserver"
+OWNER_EMAIL = "parkjack185@gmail.com"
+
+
+def _oauth_login(client: TestClient, *, code: str, next_path: str = "/admin") -> str:
+    start = client.get(
+        "/api/auth/google/start", params={"next": next_path}, follow_redirects=False
+    )
+    assert start.status_code == 302, start.text
+    qs = parse_qs(urlparse(start.headers["location"]).query)
+    cb = client.get(
+        "/api/auth/google/callback",
+        params={"state": qs["state"][0], "code": code},
+        follow_redirects=False,
+    )
+    assert cb.status_code == 302, cb.text
+    return cb.headers["location"]
+
+
+def _make_oauth_app(tmp_path: Path, identities: dict[str, GoogleIdentity]) -> Any:
+    async def fake_exchange(
+        code: str, _verifier: str, _redirect: str, _nonce: str
+    ) -> GoogleIdentity:
+        return identities[code]
+
+    return create_app(
+        session_store_dir=tmp_path / "sessions",
+        engine_factory=lambda game: Engine(game=game, workers=1),
+        google_oauth=GoogleOAuthConfig(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            public_origin=ORIGIN,
+        ),
+        google_exchange_fn=fake_exchange,
+    )
+
+
+def _sample_state(
+    *,
+    class_name: str = "Mercenary",
+    ascendancy: str = "Witchhunter",
+    level: int = 88,
+    equipped_names: tuple[str, ...] = ("Helmet", "Body Armour", "Gloves", "Boots", "Belt"),
+    weapon1: dict[str, Any] | None = None,
+    weapon2: dict[str, Any] | None = None,
+    weapon1_gems: list[dict[str, Any]] | None = None,
+    main_skill: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """이상 감지 단위·감사 테스트용 최소 BuildState 스냅샷을 구성한다."""
+    slots: list[dict[str, Any]] = [
+        {"name": "Weapon 1", "kind": "weapon", "item": weapon1},
+        {"name": "Weapon 2", "kind": "weapon", "item": weapon2},
+    ]
+    for sname in equipped_names:
+        slots.append(
+            {
+                "name": sname,
+                "kind": "armour",
+                "item": {"name": f"Test {sname}", "baseName": sname, "type": sname},
+            }
+        )
+    groups: list[dict[str, Any]] = []
+    if weapon1_gems is not None:
+        groups.append({"slot": "Weapon 1", "enabled": True, "gems": weapon1_gems})
+    return {
+        "summary": {
+            "className": class_name,
+            "ascendClassName": ascendancy,
+            "level": level,
+        },
+        "slots": slots,
+        "skills": {"groups": groups},
+        "mainSkill": main_skill or {"name": "Explosive Shot", "disabled": False},
+    }
+
+
+def test_error_log_store_query_counts_and_privacy(tmp_path: Path) -> None:
+    store = AnalyticsStore(tmp_path)
+    base = 1_780_000_000.0
+
+    # 15일 전 로그는 새 날짜 기록 시 자동 정리되어야 한다.
+    store.record_error_log(
+        level="error",
+        category="server_error",
+        code="stale_err",
+        status_code=500,
+        method="GET",
+        path="/api/old",
+        message="오래된 오류",
+        now=base - 15 * 86400,
+    )
+    store.record_error_log(
+        level="error",
+        category="server_error",
+        code="worker_crash",
+        status_code=500,
+        method="POST",
+        path="/api/sessions/abc12345/items?secret=raw-query-marker",
+        game="poe2",
+        feature="item_equip",
+        country="KR",
+        mobile=True,
+        session_id="abc12345",
+        message="LuaJIT 엔진 비정상 종료",
+        detail={
+            "slot": "Weapon 1",
+            "ip": "203.0.113.44",
+            "email": "leak@example.com",
+            "cookie": "sid=secret-cookie-marker",
+            "token": "secret-bearer-marker",
+            "xml": "<PathOfBuilding>secret-xml-marker</PathOfBuilding>",
+            "raw": "secret-raw-item-marker",
+        },
+        now=base - 300,
+    )
+    store.record_error_log(
+        level="warn",
+        category="import_anomaly",
+        code="weapon1_missing_with_offhand",
+        status_code=201,
+        method="POST",
+        path="/api/sessions/import",
+        game="poe2",
+        feature="import",
+        country="KR",
+        session_id="sess9999",
+        message="주무기(Weapon 1) 누락 — 보조무기만 장착",
+        detail={"className": "Witch", "equippedCount": 7},
+        now=base - 120,
+    )
+    store.record_error_log(
+        level="warn",
+        category="item_error",
+        code="item_normalization_blocked",
+        status_code=400,
+        method="POST",
+        path="/api/sessions/sess9999/items",
+        game="poe1",
+        feature="item_equip",
+        message="해석할 수 없는 아이템 정보가 있습니다",
+        now=base - 60,
+    )
+
+    counts = store.error_log_counts_24h(now=base)
+    assert counts == {
+        "total24h": 3,
+        "serverErrors24h": 1,
+        "itemErrors24h": 1,
+        "importAnomalies24h": 1,
+        "clientErrors24h": 0,
+        "capacityBusy24h": 0,
+    }
+
+    res_all = store.query_error_logs(hours=24, now=base)
+    assert res_all["summary"]["total"] == 3
+    assert res_all["summary"]["serverErrors"] == 1
+    assert res_all["summary"]["importAnomalies"] == 1
+    assert res_all["summary"]["itemErrors"] == 1
+    assert len(res_all["summary"]["hourly"]) == 24
+    assert res_all["total"] == 3
+    # 최신순 정렬 + 경로 마스킹 검증
+    assert res_all["items"][0]["code"] == "item_normalization_blocked"
+    assert res_all["items"][0]["path"] == "/api/sessions/:sid/items"
+    crash_row = res_all["items"][2]
+    assert crash_row["path"] == "/api/sessions/:sid/items"
+    assert crash_row["detail"] == {"slot": "Weapon 1"}
+
+    res_poe2_anom = store.query_error_logs(
+        category="import_anomaly", game="poe2", q="주무기", hours=24, now=base
+    )
+    assert res_poe2_anom["total"] == 1
+    assert res_poe2_anom["items"][0]["sessionId"] == "sess9999"
+
+    # 오래된(15일 전) 로그는 정리되어 전체 336h 조회에도 포함되지 않아야 한다.
+    res_336 = store.query_error_logs(hours=336, now=base)
+    assert res_336["total"] == 3
+
+    # SQLite 파일 및 WAL에 민감 원시 문자열이 남아 있지 않은지 검사
+    for path in tmp_path.glob("analytics.sqlite3*"):
+        persisted = path.read_bytes()
+        for marker in (
+            "raw-query-marker",
+            "203.0.113.44",
+            "leak@example.com",
+            "secret-cookie-marker",
+            "secret-bearer-marker",
+            "secret-xml-marker",
+            "secret-raw-item-marker",
+        ):
+            assert marker.encode() not in persisted, path.name
+
+
+def test_sanitize_helpers_mask_ids_and_drop_secrets() -> None:
+    assert (
+        sanitize_log_path("/api/sessions/deadbeef123/passive?token=abc")
+        == "/api/sessions/:sid/passive"
+    )
+    assert (
+        sanitize_log_path("/api/admin/users/u123/builds/s456?x=1")
+        == "/api/admin/users/:id/builds/:sid"
+    )
+    assert (
+        sanitize_log_path("/api/db/poe2/items/base--twin-bow?lang=ko")
+        == "/api/db/poe2/items/:id"
+    )
+
+    encoded = sanitize_detail(
+        {
+            "authorization": "Bearer xyz",
+            "peer": "1.2.3.4",
+            "slot": "Weapon 1",
+            "longList": list(range(30)),
+        }
+    )
+    assert encoded is not None
+    parsed = json.loads(encoded)
+    assert "authorization" not in parsed
+    assert "peer" not in parsed
+    assert parsed["slot"] == "Weapon 1"
+    assert len(parsed["longList"]) == 12
+
+
+def test_detect_import_anomalies_and_swap_tracker() -> None:
+    raw_xml = """<PathOfBuilding>
+      <Items activeItemSet="1">
+        <Item id="1">Rarity: UNIQUE
+Test Bow
+Unique ID: 999</Item>
+        <Item id="2">Rarity: RARE
+Test Quiver</Item>
+        <ItemSet id="1">
+          <Slot name="Weapon 1" itemId="1"/>
+          <Slot name="Weapon 2" itemId="2"/>
+        </ItemSet>
+      </Items>
+    </PathOfBuilding>"""
+    saved_xml = """<PathOfBuilding>
+      <Items activeItemSet="1">
+        <Item id="2">Rarity: RARE
+Test Quiver</Item>
+        <ItemSet id="1">
+          <Slot name="Weapon 2" itemId="2"/>
+        </ItemSet>
+      </Items>
+    </PathOfBuilding>"""
+
+    state_dropped_and_disabled = _sample_state(
+        class_name="Ranger",
+        ascendancy="Deadeye",
+        weapon1=None,
+        weapon2={"name": "Quiver", "baseName": "Volant Quiver", "type": "Quiver"},
+        weapon1_gems=[{"name": "Lightning Arrow"}],
+        main_skill={
+            "name": "Lightning Arrow",
+            "disabled": True,
+            "disableReason": "No matching weapon equipped",
+        },
+    )
+    found = detect_import_anomalies(
+        raw_xml=raw_xml,
+        saved_xml=saved_xml,
+        state=state_dropped_and_disabled,
+        source_provider="poe.ninja",
+    )
+    codes = {row["code"]: row for row in found}
+    assert "xml_item_dropped" in codes
+    assert codes["xml_item_dropped"]["detail"]["fromCharImport"] is True
+    assert "weapon1_missing_with_skill" in codes
+    assert "main_skill_disabled" in codes
+
+    # 스킬 없이 보조무기만 있을 때는 weapon1_missing_with_offhand 반환
+    only_offhand = detect_import_anomalies(
+        raw_xml=None,
+        saved_xml=None,
+        state=_sample_state(
+            weapon1=None,
+            weapon2={"name": "Shield", "baseName": "Tower Shield", "type": "Shield"},
+        ),
+    )
+    assert [row["code"] for row in only_offhand] == ["weapon1_missing_with_offhand"]
+
+    # 무기도 보조무기도 스킬도 없지만 장비 5칸 이상 장착 시 weapon1_missing_all_empty
+    all_empty = detect_import_anomalies(
+        raw_xml=None,
+        saved_xml=None,
+        state=_sample_state(weapon1=None, weapon2=None),
+    )
+    assert [row["code"] for row in all_empty] == ["weapon1_missing_all_empty"]
+
+    # 주무기가 정상 장착된 빌드는 이상 0건
+    normal = detect_import_anomalies(
+        raw_xml=None,
+        saved_xml=None,
+        state=_sample_state(
+            weapon1={"name": "Solar Spear", "baseName": "Winged Spear", "type": "Spear"}
+        ),
+    )
+    assert normal == []
+
+    # 10분 내 3회 무기 세트 전환 시 최초 1회(3)만 감지
+    tracker = EmptyWeaponSwapTracker(window_sec=600.0)
+    assert tracker.record_toggle("sess-a", now=100.0) is None
+    assert tracker.record_toggle("sess-a", now=120.0) is None
+    assert tracker.record_toggle("sess-a", now=140.0) == 3
+    assert tracker.record_toggle("sess-a", now=150.0) is None
+    # 윈도우 만료 후에는 다시 3회 누적 시 재감지
+    assert tracker.record_toggle("sess-a", now=800.0) is None
+    assert tracker.record_toggle("sess-a", now=810.0) is None
+    assert tracker.record_toggle("sess-a", now=820.0) == 3
+
+
+def test_audit_session_rows_and_snapshot_forensics() -> None:
+    empty_state = _sample_state(
+        class_name="Huntress",
+        ascendancy="Amazon",
+        level=91,
+        weapon1=None,
+        weapon2={"name": "Broadhead Quiver", "baseName": "Quiver", "type": "Quiver"},
+        weapon1_gems=[{"name": "Lightning Spear"}],
+    )
+    ok_state = _sample_state(
+        class_name="Huntress",
+        ascendancy="Amazon",
+        level=92,
+        weapon1={"name": "Good Spear", "baseName": "Spear", "type": "Spear"},
+    )
+
+    xml_ws1 = '<PathOfBuilding><Items><Item id="1">Unique ID: 1</Item><ItemSet id="1" weaponSet="1"/></Items></PathOfBuilding>'
+    xml_ws2 = '<PathOfBuilding><Items><Item id="1">Unique ID: 1</Item><ItemSet id="1" weaponSet="2"/></Items></PathOfBuilding>'
+    snap_payload = {
+        "xml": xml_ws2,
+        "history": {
+            "past": [
+                {"action": "character.patch", "xml": xml_ws1},
+                {"action": "character.patch", "xml": xml_ws2},
+                {"action": "character.patch", "xml": xml_ws1},
+            ]
+        },
+    }
+    snap_bytes = zlib.compress(json.dumps(snap_payload).encode("utf-8"), 1)
+
+    rows = [
+        {
+            "session_id": "bad12345",
+            "game": "poe2",
+            "created_at": 1000.0,
+            "updated_at": 1060.0,
+            "summary": "{}",
+            "state_gzip": gzip.compress(json.dumps(empty_state).encode("utf-8")),
+        },
+        {
+            "session_id": "good1234",
+            "game": "poe2",
+            "created_at": 1000.0,
+            "updated_at": 1050.0,
+            "summary": "{}",
+            "state_gzip": gzip.compress(json.dumps(ok_state).encode("utf-8")),
+        },
+    ]
+
+    report = audit_session_rows_for_anomalies(
+        rows,
+        fetch_snapshot=lambda sid: snap_bytes if sid == "bad12345" else None,
+        now=2000.0,
+    )
+    assert report["scanned"] == 2
+    assert report["withEquipment"] == 2
+    assert report["anomalyCount"] == 1
+    assert report["weapon1EmptyCount"] == 1
+    assert report["byClass"] == [
+        {
+            "characterClass": "Huntress/Amazon",
+            "emptyCount": 1,
+            "totalCount": 2,
+            "ratioPct": 50.0,
+        }
+    ]
+    item = report["items"][0]
+    assert item["sessionId"] == "bad12345"
+    assert item["fromCharImport"] is True
+    assert item["weaponSetSwitches"] == 3
+    assert "weapon1_missing_with_skill" in item["anomalyCodes"]
+    assert "weapon_swap_empty_weapon1" in item["anomalyCodes"]
+
+
+def test_admin_errors_http_auth_live_capture_and_session_anomalies(
+    tmp_path: Path,
+) -> None:
+    identities = {
+        "code-admin": GoogleIdentity(
+            sub="google-admin",
+            email=OWNER_EMAIL,
+            name="Admin",
+        ),
+        "code-user": GoogleIdentity(
+            sub="google-user",
+            email="player@example.com",
+            name="Player",
+        ),
+    }
+    app = _make_oauth_app(tmp_path, identities)
+    store = SessionStore(tmp_path / "sessions")
+
+    with TestClient(app, base_url=ORIGIN) as admin_client, TestClient(
+        app, base_url=ORIGIN
+    ) as user_client:
+        # 1) 비로그인 401 & 일반 사용자 403 차단 확인
+        assert admin_client.get(ADMIN + "/errors").status_code == 401
+        assert admin_client.get(ADMIN + "/errors/session-anomalies").status_code == 401
+
+        _oauth_login(user_client, code="code-user", next_path="/")
+        assert user_client.get(ADMIN + "/errors").status_code == 403
+        assert user_client.get(ADMIN + "/errors/session-anomalies").status_code == 403
+
+        # 2) 관리자 로그인 직후 초기 상태 확인 (앞서 발생한 /admin/* 401/403은 기록되지 않음)
+        _oauth_login(admin_client, code="code-admin", next_path="/admin/errors")
+        anon = TestClient(app, base_url=ORIGIN)
+        assert anon.get("/api/auth/me").status_code == 200
+
+        ov = admin_client.get(ADMIN + "/overview").raise_for_status().json()
+        assert "errorLogCounts" in ov
+        assert ov["errorLogCounts"]["total24h"] == 0
+        assert admin_client.get(ADMIN + "/errors").json()["total"] == 0
+
+        # 잘못된 쿼리 파라미터 400 차단 및 클라이언트 오류 수집 확인
+        assert admin_client.get(ADMIN + "/errors", params={"hours": "999"}).status_code == 400
+        assert (
+            admin_client.get(
+                ADMIN + "/errors/session-anomalies", params={"game": "poe3"}
+            ).status_code
+            == 400
+        )
+
+        # 3) 실제 API 클라이언트 오류(400/404) 및 아이템 복붙 차단 오류 수집 확인
+        bad_json = user_client.post(
+            "/api/sessions/new",
+            content=b"{broken",
+            headers={"Content-Type": "application/json"},
+        )
+        assert bad_json.status_code == 400
+
+        missing_sess = user_client.get("/api/sessions/doesnotexist")
+        assert missing_sess.status_code == 404
+
+        created = user_client.post("/api/sessions/new", json={"game": "poe2"})
+        assert created.status_code == 201
+        sid = created.json()["sessionId"]
+
+        # 잘못된 JSON 바디(슬롯 누락)로 장착 요청 시 client_error 수집 확인
+        bad_equip = user_client.post(f"/api/sessions/{sid}/items/equip", json={"raw": ""})
+        assert bad_equip.status_code == 400
+
+        # 주무기 없이 화살통을 보조무기 슬롯에 장착 시도 시 item_error(invalid_slot) 수집 확인
+        bad_slot = user_client.post(
+            f"/api/sessions/{sid}/items/equip",
+            json={
+                "slot": "Weapon 2",
+                "raw": "Item Class: Quivers\nRarity: Normal\nBroadhead Quiver\n",
+            },
+        )
+        assert bad_slot.status_code == 400
+
+        err_feed = admin_client.get(ADMIN + "/errors", params={"hours": 24}).json()
+        assert err_feed["total"] >= 4
+        codes = {row["code"] for row in err_feed["items"]}
+        assert "invalid_json_body" in codes
+        assert "http_404" in codes
+        assert "equip_failed" in codes
+        assert "invalid_slot" in codes
+        item_errs = admin_client.get(
+            ADMIN + "/errors", params={"category": "item_error", "hours": 24}
+        ).json()
+        assert any(row["code"] == "invalid_slot" for row in item_errs["items"])
+
+        # 4) 저장소 기반 실시간 세션 이상 스캔(/api/admin/errors/session-anomalies) 확인
+        bad_state = _sample_state(
+            class_name="Mercenary",
+            ascendancy="Witchhunter",
+            level=85,
+            weapon1=None,
+            weapon2={"name": "Shield", "baseName": "Tower Shield", "type": "Shield"},
+            weapon1_gems=[{"name": "Explosive Shot"}],
+        )
+        anomaly_sid = "anomalybuild01"
+        xml1 = '<PathOfBuilding><Items><Item id="1">Unique ID: 7</Item><ItemSet id="1" weaponSet="1"/></Items></PathOfBuilding>'
+        xml2 = '<PathOfBuilding><Items><Item id="1">Unique ID: 7</Item><ItemSet id="1" weaponSet="2"/></Items></PathOfBuilding>'
+        store.save(
+            {
+                "sessionId": anomaly_sid,
+                "revision": 1,
+                "name": "Missing Weapon Build",
+                "game": "poe2",
+                "summary": bad_state["summary"],
+                "createdAt": 1_780_000_000.0,
+                "updatedAt": 1_780_000_100.0,
+                "xml": xml2,
+                "history": {
+                    "past": [
+                        {"action": "character.patch", "xml": xml1},
+                        {"action": "character.patch", "xml": xml2},
+                        {"action": "character.patch", "xml": xml1},
+                    ]
+                },
+            },
+            expected_revision=None,
+        )
+        assert store.put_state_blob(
+            anomaly_sid,
+            revision=1,
+            cache_key="test",
+            etag='"test"',
+            gzipped=gzip.compress(json.dumps(bad_state).encode("utf-8")),
+        )
+
+        scan = (
+            admin_client.get(
+                ADMIN + "/errors/session-anomalies", params={"game": "poe2", "limit": 50}
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert scan["anomalyCount"] >= 1
+        assert scan["weapon1EmptyCount"] >= 1
+        matched = next(
+            (row for row in scan["items"] if row["sessionId"] == anomaly_sid), None
+        )
+        assert matched is not None
+        assert "weapon1_missing_with_skill" in matched["anomalyCodes"]
+        assert matched["weaponSetSwitches"] == 3
+        assert matched["fromCharImport"] is True
+
+        # 5) 실제 Engine으로 Weapon 2(보조무기: 방패) 장착 후 무기 세트 3회 반복 전환 시 weapon_swap_empty_weapon1 로깅 검증
+        shield_raw = """Item Class: Shields
+Rarity: Normal
+Splintered Tower Shield
+--------
+Armour: 10
+"""
+        equip_q = user_client.post(
+            f"/api/sessions/{sid}/items/equip",
+            json={"slot": "Weapon 2", "raw": shield_raw},
+        )
+        assert equip_q.status_code == 200, equip_q.text
+
+        for ws in (2, 1, 2):
+            sw = user_client.patch(
+                f"/api/sessions/{sid}/character", json={"activeWeaponSet": ws}
+            )
+            assert sw.status_code == 200, sw.text
+
+        anom_feed = (
+            admin_client.get(
+                ADMIN + "/errors",
+                params={"category": "import_anomaly", "hours": 24},
+            )
+            .raise_for_status()
+            .json()
+        )
+        swap_rows = [
+            row for row in anom_feed["items"] if row["code"] == "weapon_swap_empty_weapon1"
+        ]
+        assert len(swap_rows) == 1
+        assert swap_rows[0]["sessionId"] == sid
+        assert swap_rows[0]["detail"]["toggles"] == 3
+
+        # 6) analytics.sqlite3* 내 원시 세션 이상 정보 및 민감 헤더 누출 재확인
+        db_path = tmp_path / "sessions" / "analytics.sqlite3"
+        with closing(sqlite3.connect(db_path)) as db:
+            cnt = db.execute("SELECT COUNT(*) FROM error_logs").fetchone()[0]
+            assert cnt >= 4

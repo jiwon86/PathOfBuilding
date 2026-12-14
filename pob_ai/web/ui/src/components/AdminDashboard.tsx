@@ -30,6 +30,7 @@ import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type {
   AdminAuthStatus,
   AdminDbTrafficPoint,
+  AdminErrorLogCounts,
   AdminFeedbackDetail,
   AdminFeedbackRow,
   AdminFeedbackStatus,
@@ -37,6 +38,7 @@ import type {
   AdminTrafficPoint,
   AdminUserSummary,
 } from "../types";
+import { AdminErrorsPanel } from "./AdminErrorsPanel";
 import { AdminUsersPanel } from "./AdminUsersPanel";
 import { BetaBadge } from "./BrandPrimitives";
 import { PoeBrandEmblem } from "./PoeIcons";
@@ -46,12 +48,14 @@ interface Props {
   onExitAdmin: () => void;
 }
 
-type AdminPage = "overview" | "users";
+type AdminPage = "overview" | "users" | "errors";
 
 function readAdminPageFromLocation(): AdminPage {
   if (typeof window === "undefined") return "overview";
   const p = window.location.pathname;
-  return p === "/admin/users" || p.startsWith("/admin/users/") ? "users" : "overview";
+  if (p === "/admin/users" || p.startsWith("/admin/users/")) return "users";
+  if (p === "/admin/errors" || p.startsWith("/admin/errors/")) return "errors";
+  return "overview";
 }
 
 const FEATURE_LABELS: Record<string, string> = {
@@ -546,6 +550,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const [activePage, setActivePage] = useState<AdminPage>(() => readAdminPageFromLocation());
   const [usersSummary, setUsersSummary] = useState<AdminUserSummary | null>(null);
   const [usersRefreshSeq, setUsersRefreshSeq] = useState(0);
+  const [errorsSummary, setErrorsSummary] = useState<AdminErrorLogCounts | null>(null);
+  const [errorsRefreshSeq, setErrorsRefreshSeq] = useState(0);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loadingData, setLoadingData] = useState(false);
   const [dataErr, setDataErr] = useState<string | null>(null);
@@ -616,7 +622,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const navigateAdminPage = useCallback((next: AdminPage) => {
     setActivePage(next);
     setDataErr(null);
-    const targetPath = next === "users" ? "/admin/users" : "/admin";
+    const targetPath =
+      next === "users" ? "/admin/users" : next === "errors" ? "/admin/errors" : "/admin";
     if (window.location.pathname !== targetPath) {
       window.history.pushState(null, "", targetPath);
     }
@@ -664,6 +671,9 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
         if (ov.userCounts) {
           setUsersSummary(ov.userCounts);
         }
+        if (ov.errorLogCounts) {
+          setErrorsSummary(ov.errorLogCounts);
+        }
         setFeedbackRows(fb.items);
         setLastRefreshedAt(Date.now());
       } catch (err) {
@@ -696,6 +706,9 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
       if (activePage === "users") {
         setDataErr(null);
         setUsersRefreshSeq((seq) => seq + 1);
+      } else if (activePage === "errors") {
+        setDataErr(null);
+        setErrorsRefreshSeq((seq) => seq + 1);
       } else {
         void loadDashboard(silent);
       }
@@ -712,7 +725,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
     return () => window.clearInterval(timer);
   }, [auth?.authenticated, autoRefresh, handleRefreshNow]);
 
-  const adminNextPath = activePage === "users" ? "/admin/users" : "/admin";
+  const adminNextPath =
+    activePage === "users" ? "/admin/users" : activePage === "errors" ? "/admin/errors" : "/admin";
 
   const handleGoogleLogin = useCallback(() => {
     setLoginErr(null);
@@ -747,6 +761,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
       setFeedbackRows([]);
       setSelectedFeedback(null);
       setUsersSummary(null);
+      setErrorsSummary(null);
     }
   };
 
@@ -768,6 +783,12 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
   const handleUsersSummaryChange = useCallback((nextSummary: AdminUserSummary) => {
     setUsersSummary(nextSummary);
+    setLastRefreshedAt(Date.now());
+  }, []);
+
+  // AdminErrorsPanel에서 집계된 최근 24시간 에러·이상 건수를 상단 탭 배지에 반영한다.
+  const handleErrorsSummaryChange = useCallback((nextCounts: AdminErrorLogCounts) => {
+    setErrorsSummary(nextCounts);
     setLastRefreshedAt(Date.now());
   }, []);
 
@@ -972,6 +993,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const workerParts = rt ? workerBreakdown(rt) : "";
   const sm = overview?.summary;
   const fc = overview?.feedbackCounts;
+  const ec = errorsSummary ?? overview?.errorLogCounts;
+  const ecWarnings = ec ? ec.importAnomalies24h + ec.itemErrors24h : 0;
   const mobilePct = Math.max(0, Math.min(100, Math.round(sm?.mobileRatioPct ?? 0)));
   // 이전 서버의 5xx 집계에는 혼잡 응답이 포함될 수 있어 집계 범위를 함께 표시한다.
   const failed5xx = sm?.failed5xx_24h;
@@ -1114,6 +1137,23 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               </span>
             )}
           </button>
+          <button
+            type="button"
+            className={`admin-nav-tab ${activePage === "errors" ? "active" : ""}`}
+            onClick={() => navigateAdminPage("errors")}
+          >
+            <AlertTriangle size={14} />
+            <span>에러 로그</span>
+            {ec && ec.serverErrors24h > 0 && (
+              <span className="admin-nav-pill is-err">5xx {fmtNum(ec.serverErrors24h)}</span>
+            )}
+            {ec && ecWarnings > 0 && (
+              <span className="admin-nav-pill is-warn">이상 {fmtNum(ecWarnings)}</span>
+            )}
+            {ec && ec.serverErrors24h === 0 && ecWarnings === 0 && ec.total24h > 0 && (
+              <span className="admin-nav-pill">{fmtNum(ec.total24h)}</span>
+            )}
+          </button>
         </div>
       </nav>
 
@@ -1133,6 +1173,14 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             onForbidden={handleUsersForbidden}
             onError={showDataError}
             onSummaryChange={handleUsersSummaryChange}
+          />
+        ) : activePage === "errors" ? (
+          <AdminErrorsPanel
+            refreshSeq={errorsRefreshSeq}
+            onUnauthorized={handleUsersUnauthorized}
+            onForbidden={handleUsersForbidden}
+            onError={showDataError}
+            onSummaryChange={handleErrorsSummaryChange}
           />
         ) : (
           <>

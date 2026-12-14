@@ -155,6 +155,12 @@ class AdminApi:
                     self.delete_user_build,
                     methods=["DELETE"],
                 ),
+                Route(f"{_ADMIN_PREFIX}/errors", self.list_error_logs, methods=["GET"]),
+                Route(
+                    f"{_ADMIN_PREFIX}/errors/session-anomalies",
+                    self.session_anomalies,
+                    methods=["GET"],
+                ),
             ]
         )
 
@@ -254,6 +260,7 @@ class AdminApi:
                 "realtime": realtime,
                 **metrics,
                 "feedbackCounts": self.inbox.counts(),
+                "errorLogCounts": self.analytics.error_log_counts_24h(),
             }
             if self.auth_store is not None:
                 result["userCounts"] = {
@@ -533,3 +540,65 @@ class AdminApi:
                 {"error": "해당 사용자의 빌드를 찾을 수 없습니다"}, status_code=404
             )
         return JSONResponse({"deleted": True, "sessionId": sid})
+
+    async def list_error_logs(self, request: Request) -> Response:
+        """실시간 에러·이상 로그 목록과 기간별 요약 통계를 반환한다."""
+        query = request.query_params
+        try:
+            hours = int(query.get("hours", "24"))
+            limit = int(query.get("limit", "50"))
+            offset = int(query.get("offset", "0"))
+        except ValueError:
+            return JSONResponse(
+                {"error": "에러 로그 조회 기간·limit·offset 형식이 올바르지 않습니다"},
+                status_code=400,
+            )
+        if offset < 0 or limit < 1:
+            return JSONResponse(
+                {"error": "limit은 1 이상, offset은 0 이상이어야 합니다"},
+                status_code=400,
+            )
+        category = query.get("category", "all")
+        level = query.get("level", "all")
+        game = query.get("game", "all")
+        q = query.get("q", "")
+        try:
+            payload = await asyncio.to_thread(
+                self.analytics.query_error_logs,
+                category=category,
+                level=level,
+                game=game,
+                hours=hours,
+                q=q,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(payload)
+
+    async def session_anomalies(self, request: Request) -> Response:
+        """최근 저장된 빌드들의 주무기 누락·스킬 비활성 이상을 실시간 스캔한다."""
+        query = request.query_params
+        try:
+            limit = int(query.get("limit", "200"))
+        except ValueError:
+            return JSONResponse(
+                {"error": "빌드 스캔 limit 형식이 올바르지 않습니다"},
+                status_code=400,
+            )
+        if limit < 1:
+            return JSONResponse(
+                {"error": "빌드 스캔 limit은 1 이상이어야 합니다"},
+                status_code=400,
+            )
+        game = query.get("game", "poe2")
+        try:
+            payload = await asyncio.to_thread(
+                self.sessions.audit_recent_session_anomalies,
+                game=game,
+                limit=limit,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(payload)

@@ -37,6 +37,7 @@ from pob_ai.games import GameId
 from pob_ai.measurability import summarize_build_measurability
 from pob_ai.validate import describe, judge
 
+from .admin_error_logs import audit_session_rows_for_anomalies
 from .combat_presets import CONFIG_PRESETS
 from .db_store import DbStore
 from .item_assets import ItemAssets
@@ -2803,3 +2804,79 @@ class WebSessionManager:
                     else None
                 )
         return _clean_json(state)
+
+    def get_session_xml_if_loaded(self, session_id: str) -> str | None:
+        """현재 메모리에 적재된 세션의 최신 저장 XML을 디스크 재조회 없이 반환한다."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+        if session is not None:
+            with session.lock:
+                if not session.closed and session.saved_xml:
+                    return session.saved_xml
+        if self._store is not None:
+            blob = self._store.load_snapshot_bytes(session_id)
+            if blob:
+                try:
+                    import zlib
+
+                    obj = json.loads(zlib.decompress(blob).decode("utf-8"))
+                    xml_text = obj.get("xml") if isinstance(obj, dict) else None
+                    if isinstance(xml_text, str):
+                        return xml_text
+                except (ValueError, UnicodeDecodeError):
+                    return None
+        return None
+
+    def audit_recent_session_anomalies(
+        self, *, game: str = "poe2", limit: int = 200
+    ) -> dict[str, Any]:
+        """최근 저장된 빌드들의 무기 누락·주 스킬 비활성·무기세트 전환 이상을 감사한다."""
+        if game not in ("all", "poe1", "poe2"):
+            raise ValueError("지원하지 않는 게임 필터입니다")
+        bounded_limit = max(20, min(300, int(limit)))
+        game_filter = None if game == "all" else game
+        if self._store is not None:
+            rows = self._store.recent_sessions_for_audit(
+                game=game_filter, limit=bounded_limit
+            )
+            store = self._store
+            return audit_session_rows_for_anomalies(
+                rows,
+                fetch_snapshot=store.load_snapshot_bytes,
+            )
+
+        # 저장소 없이 메모리 모드(테스트 등)로 동작할 때는 메모리에 남아 있는 세션을 스캔한다.
+        import zlib
+
+        with self._lock:
+            sessions = list(self._sessions.values())
+        mem_rows: list[dict[str, Any]] = []
+        mem_snapshots: dict[str, bytes] = {}
+        for s in sorted(
+            sessions, key=lambda item: item.history.updated_at, reverse=True
+        ):
+            with s.lock:
+                if s.closed or (game_filter and s.game != game_filter):
+                    continue
+                if s.state_blob is None:
+                    continue
+                mem_rows.append(
+                    {
+                        "session_id": s.session_id,
+                        "game": s.game,
+                        "created_at": s.history.created_at,
+                        "updated_at": s.history.updated_at,
+                        "summary": s.saved_summary,
+                        "state_gzip": s.state_blob.gzipped,
+                    }
+                )
+                if isinstance(s.saved_xml, str):
+                    mem_snapshots[s.session_id] = zlib.compress(
+                        json.dumps({"xml": s.saved_xml}).encode("utf-8"), 1
+                    )
+                if len(mem_rows) >= bounded_limit:
+                    break
+        return audit_session_rows_for_anomalies(
+            mem_rows,
+            fetch_snapshot=mem_snapshots.get,
+        )

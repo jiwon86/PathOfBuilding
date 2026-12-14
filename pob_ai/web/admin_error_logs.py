@@ -1,0 +1,1003 @@
+"""운영자 대시보드(/admin/errors) 전용 에러·이상 로그 저장소 및 빌드 이상 감지 유틸리티."""
+
+from __future__ import annotations
+
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterable, Mapping
+from datetime import datetime, timezone
+import gzip
+import json
+from math import floor
+import re
+import sqlite3
+from threading import Lock
+import time
+from typing import Any
+from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
+import zlib
+
+
+ERROR_LEVELS = ("error", "warn")
+ERROR_CATEGORIES = (
+    "server_error",
+    "capacity_busy",
+    "client_error",
+    "item_error",
+    "import_anomaly",
+)
+ALLOWED_WINDOWS_HOURS = (1, 6, 24, 72, 168, 336)
+_HOUR = 3600
+_MAX_ERROR_LOG_ROWS = 10_000
+_MAX_DETAIL_BYTES = 4096
+_MAX_MESSAGE_LEN = 300
+_MAX_PATH_LEN = 180
+_MAX_CODE_LEN = 80
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
+_SAFE_CODE_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+
+# 민감정보·원시 빌드 데이터 유출 방지를 위한 키 차단 목록(소문자 비교)
+_SENSITIVE_DETAIL_KEYS = frozenset(
+    {
+        "token",
+        "cookie",
+        "authorization",
+        "email",
+        "ip",
+        "peer",
+        "password",
+        "secret",
+        "raw",
+        "xml",
+        "code",
+        "ownerhash",
+        "owneruserid",
+        "referer",
+        "useragent",
+    }
+)
+
+# 경로 내 동적 식별자 치환 규칙 (프라이버시 및 내부 ID 마스킹)
+_PATH_SANITIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(/api/sessions/)[^/]+(/.*)?$"), r"\1:sid\2"),
+    (
+        re.compile(r"^(/api/db/(?:poe1|poe2)/(?:items|gems|socketables)/)[^/]+$"),
+        r"\1:id",
+    ),
+    (re.compile(r"^(/api/guides/)[^/]+(/.*)?$"), r"\1:id\2"),
+    (re.compile(r"^(/api/jobs/)[^/]+(/.*)?$"), r"\1:id\2"),
+    (re.compile(r"^(/api/admin/users/)[^/]+(/builds/)[^/]+$"), r"\1:id\2:sid"),
+    (re.compile(r"^(/api/admin/users/)[^/]+(/.*)?$"), r"\1:id\2"),
+    (re.compile(r"^(/api/admin/feedback/)[^/]+$"), r"\1:id"),
+    (re.compile(r"^(/b/)[^/]+$"), r"\1:id"),
+    (re.compile(r"^(/g/)[^/]+$"), r"\1:id"),
+)
+
+
+def _iso_utc(timestamp: float | None) -> str | None:
+    if timestamp is None:
+        return None
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def _collapse_text(raw: str | None, *, max_len: int) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = " ".join(raw.replace("\x00", " ").split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(0, max_len - 1)] + "…"
+
+
+def sanitize_log_path(raw_path: str | None) -> str | None:
+    """쿼리스트링을 제거하고 동적 식별자를 마스킹해 안전한 API 경로만 반환한다."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    path = urlsplit(raw_path.strip()).path
+    if not path:
+        return None
+    for pattern, replacement in _PATH_SANITIZERS:
+        if pattern.match(path):
+            path = pattern.sub(replacement, path)
+            break
+    cleaned = _collapse_text(path, max_len=_MAX_PATH_LEN)
+    return cleaned or None
+
+
+def sanitize_session_id(sid: str | None) -> str | None:
+    """유효한 세션 ID 형식만 허용하고 잘못된 값은 버린다."""
+    if not isinstance(sid, str):
+        return None
+    trimmed = sid.strip()
+    return trimmed if _SESSION_ID_RE.fullmatch(trimmed) else None
+
+
+def sanitize_code(code: str | None) -> str | None:
+    """에러·이상 코드 문자열을 고정 길이의 안전한 ASCII 토큰으로 정규화한다."""
+    if not isinstance(code, str) or not code.strip():
+        return None
+    cleaned = _SAFE_CODE_RE.sub("_", code.strip())[:_MAX_CODE_LEN]
+    return cleaned or None
+
+
+def sanitize_message(message: str | None) -> str:
+    """로그 요약 메시지를 제어문자 제거 및 길이 상한 내로 정제한다."""
+    cleaned = _collapse_text(message, max_len=_MAX_MESSAGE_LEN)
+    return cleaned or "오류 상세 메시지 없음"
+
+
+def _sanitize_detail_value(value: Any, *, depth: int = 0) -> Any:
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if value == value and abs(value) != float("inf") else None
+    if isinstance(value, str):
+        return _collapse_text(value, max_len=240)
+    if depth >= 3:
+        return _collapse_text(str(value), max_len=120)
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_detail_value(item, depth=depth + 1)
+            for item in list(value)[:12]
+        ]
+    if isinstance(value, Mapping):
+        sanitized: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 24:
+                break
+            key = _collapse_text(str(k), max_len=64)
+            if not key:
+                continue
+            normalized_key = key.lower().replace("_", "").replace("-", "")
+            if normalized_key in _SENSITIVE_DETAIL_KEYS:
+                continue
+            sanitized[key] = _sanitize_detail_value(v, depth=depth + 1)
+        return sanitized
+    return _collapse_text(str(value), max_len=240)
+
+
+def sanitize_detail(detail: Mapping[str, Any] | None) -> str | None:
+    """상세 JSON에서 민감 키를 제외하고 4KB 상한 내 직렬화 문자열을 반환한다."""
+    if not isinstance(detail, Mapping) or not detail:
+        return None
+    cleaned = _sanitize_detail_value(detail)
+    if not isinstance(cleaned, dict) or not cleaned:
+        return None
+    encoded = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) <= _MAX_DETAIL_BYTES:
+        return encoded
+    # 4KB를 초과하면 뒤쪽 키부터 줄여 안전하게 상한을 맞춘다.
+    trimmed: dict[str, Any] = {}
+    for key, val in cleaned.items():
+        candidate = {**trimmed, key: val}
+        raw = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+        if len(raw.encode("utf-8")) > _MAX_DETAIL_BYTES:
+            break
+        trimmed = candidate
+    if not trimmed:
+        return json.dumps(
+            {"truncated": True}, ensure_ascii=False, separators=(",", ":")
+        )
+    return json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+
+
+def initialize_error_logs_schema(db: sqlite3.Connection) -> None:
+    """실시간 에러·이상 로그 테이블 및 조회 인덱스를 생성한다."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS error_logs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               occurred_at REAL NOT NULL,
+               level TEXT NOT NULL CHECK (level IN ('error', 'warn')),
+               category TEXT NOT NULL,
+               code TEXT,
+               status_code INTEGER,
+               method TEXT,
+               path TEXT,
+               game TEXT,
+               feature TEXT,
+               country TEXT,
+               mobile INTEGER NOT NULL DEFAULT 0,
+               session_id TEXT,
+               message TEXT NOT NULL,
+               detail_json TEXT
+           )"""
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS error_logs_occurred ON error_logs(occurred_at DESC)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS error_logs_cat_occurred ON error_logs(category, occurred_at DESC)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS error_logs_level_occurred ON error_logs(level, occurred_at DESC)"
+    )
+
+
+def prune_error_logs(db: sqlite3.Connection, cutoff: float) -> None:
+    """보관 기간을 초과하거나 최대 행 상한을 넘긴 에러 로그를 정리한다."""
+    db.execute("DELETE FROM error_logs WHERE occurred_at < ?", (cutoff,))
+    db.execute(
+        """DELETE FROM error_logs
+           WHERE id < COALESCE(
+               (SELECT id FROM error_logs ORDER BY id DESC LIMIT 1 OFFSET ?),
+               -1
+           )""",
+        (_MAX_ERROR_LOG_ROWS - 1,),
+    )
+
+
+def insert_error_log(
+    db: sqlite3.Connection,
+    *,
+    stamp: float,
+    level: str,
+    category: str,
+    code: str | None = None,
+    status_code: int | None = None,
+    method: str | None = None,
+    path: str | None = None,
+    game: str | None = None,
+    feature: str | None = None,
+    country: str | None = None,
+    mobile: bool = False,
+    session_id: str | None = None,
+    message: str | None = None,
+    detail: Mapping[str, Any] | None = None,
+) -> None:
+    """정제된 실시간 에러·이상 로그 1건을 기록하고 최대 행 수를 유지한다."""
+    if level not in ERROR_LEVELS:
+        raise ValueError("Unknown error log level")
+    if category not in ERROR_CATEGORIES:
+        raise ValueError("Unknown error log category")
+    if game is not None and game not in ("poe1", "poe2"):
+        game = None
+    cleaned_method = (
+        method.strip().upper()[:12]
+        if isinstance(method, str) and method.strip()
+        else None
+    )
+    cleaned_feature = (
+        _SAFE_CODE_RE.sub("_", feature.strip())[:48]
+        if isinstance(feature, str) and feature.strip()
+        else None
+    )
+    cleaned_country = (
+        country.strip().upper()
+        if isinstance(country, str) and re.fullmatch(r"(?:[A-Z]{2}|T1)", country.strip().upper())
+        else None
+    )
+    db.execute(
+        """INSERT INTO error_logs (
+               occurred_at, level, category, code, status_code, method, path,
+               game, feature, country, mobile, session_id, message, detail_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            stamp,
+            level,
+            category,
+            sanitize_code(code),
+            int(status_code) if status_code is not None else None,
+            cleaned_method,
+            sanitize_log_path(path),
+            game,
+            cleaned_feature,
+            cleaned_country,
+            int(bool(mobile)),
+            sanitize_session_id(session_id),
+            sanitize_message(message),
+            sanitize_detail(detail),
+        ),
+    )
+    db.execute(
+        """DELETE FROM error_logs
+           WHERE id < COALESCE(
+               (SELECT id FROM error_logs ORDER BY id DESC LIMIT 1 OFFSET ?),
+               -1
+           )""",
+        (_MAX_ERROR_LOG_ROWS - 1,),
+    )
+
+
+def query_error_log_counts_24h(
+    db: sqlite3.Connection, now: float
+) -> dict[str, int]:
+    """관리자 상단 탭 배지 표시용 최근 24시간 에러·이상 건수를 반환한다."""
+    row = db.execute(
+        """SELECT COUNT(*) AS total24h,
+                  COUNT(*) FILTER (WHERE category = 'server_error') AS serverErrors24h,
+                  COUNT(*) FILTER (WHERE category = 'item_error') AS itemErrors24h,
+                  COUNT(*) FILTER (WHERE category = 'import_anomaly') AS importAnomalies24h,
+                  COUNT(*) FILTER (WHERE category = 'client_error') AS clientErrors24h,
+                  COUNT(*) FILTER (WHERE category = 'capacity_busy') AS capacityBusy24h
+           FROM error_logs
+           WHERE occurred_at BETWEEN ? AND ?""",
+        (now - 24 * _HOUR, now),
+    ).fetchone()
+    if row is None:
+        return {
+            "total24h": 0,
+            "serverErrors24h": 0,
+            "itemErrors24h": 0,
+            "importAnomalies24h": 0,
+            "clientErrors24h": 0,
+            "capacityBusy24h": 0,
+        }
+    return {
+        "total24h": int(row["total24h"] or 0),
+        "serverErrors24h": int(row["serverErrors24h"] or 0),
+        "itemErrors24h": int(row["itemErrors24h"] or 0),
+        "importAnomalies24h": int(row["importAnomalies24h"] or 0),
+        "clientErrors24h": int(row["clientErrors24h"] or 0),
+        "capacityBusy24h": int(row["capacityBusy24h"] or 0),
+    }
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def query_error_logs(
+    db: sqlite3.Connection,
+    now: float,
+    *,
+    category: str = "all",
+    level: str = "all",
+    game: str = "all",
+    hours: int = 24,
+    q: str = "",
+    limit: int = 50,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """실시간 에러·이상 로그의 기간별 요약·시간대 추이·필터 목록을 조회한다."""
+    if category not in ("all", *ERROR_CATEGORIES):
+        raise ValueError("지원하지 않는 에러 카테고리 필터입니다")
+    if level not in ("all", *ERROR_LEVELS):
+        raise ValueError("지원하지 않는 심각도 필터입니다")
+    if game not in ("all", "poe1", "poe2"):
+        raise ValueError("지원하지 않는 게임 필터입니다")
+    if hours not in ALLOWED_WINDOWS_HOURS:
+        raise ValueError("지원하지 않는 조회 기간(hours)입니다")
+
+    bounded_limit = max(1, min(200, int(limit)))
+    bounded_offset = max(0, int(offset))
+    window_start = now - hours * _HOUR
+
+    # 상단 요약·시간대별 차트·빈발 코드는 기간 및 게임 필터 기준으로 집계한다.
+    base_where = ["occurred_at BETWEEN :start AND :now"]
+    base_params: dict[str, Any] = {"start": window_start, "now": now}
+    if game != "all":
+        base_where.append("game = :game")
+        base_params["game"] = game
+    base_sql = " AND ".join(base_where)
+
+    sum_row = db.execute(
+        f"""SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE category = 'server_error') AS serverErrors,
+                   COUNT(*) FILTER (WHERE category = 'client_error') AS clientErrors,
+                   COUNT(*) FILTER (WHERE category = 'item_error') AS itemErrors,
+                   COUNT(*) FILTER (WHERE category = 'import_anomaly') AS importAnomalies,
+                   COUNT(*) FILTER (WHERE category = 'capacity_busy') AS capacityBusy
+            FROM error_logs
+            WHERE {base_sql}""",
+        base_params,
+    ).fetchone()
+
+    top_rows = db.execute(
+        f"""SELECT COALESCE(code, '(none)') AS code, COUNT(*) AS cnt
+            FROM error_logs
+            WHERE {base_sql}
+            GROUP BY COALESCE(code, '(none)')
+            ORDER BY cnt DESC, code ASC
+            LIMIT 8""",
+        base_params,
+    ).fetchall()
+
+    bucket_hours = min(hours, 48)
+    end_bucket = (floor(now) // _HOUR) * _HOUR
+    start_bucket = end_bucket - (bucket_hours - 1) * _HOUR
+    hourly_rows = db.execute(
+        f"""SELECT CAST(occurred_at / :hour AS INTEGER) * :hour AS bucket,
+                   COUNT(*) FILTER (WHERE level = 'error') AS errors,
+                   COUNT(*) FILTER (WHERE level = 'warn' AND category != 'import_anomaly') AS warnings,
+                   COUNT(*) FILTER (WHERE category = 'import_anomaly') AS anomalies
+            FROM error_logs
+            WHERE {base_sql} AND occurred_at >= :chart_start
+            GROUP BY bucket""",
+        {**base_params, "hour": _HOUR, "chart_start": start_bucket},
+    ).fetchall()
+    hourly_map = {
+        int(row["bucket"]): {
+            "errors": int(row["errors"] or 0),
+            "warnings": int(row["warnings"] or 0),
+            "anomalies": int(row["anomalies"] or 0),
+        }
+        for row in hourly_rows
+    }
+    hourly = [
+        {
+            "hour": _iso_utc(bucket),
+            **hourly_map.get(bucket, {"errors": 0, "warnings": 0, "anomalies": 0}),
+        }
+        for bucket in range(start_bucket, end_bucket + 1, _HOUR)
+    ]
+
+    # 목록 조회는 카테고리·심각도·검색어 필터까지 적용한다.
+    list_where = list(base_where)
+    list_params = dict(base_params)
+    if category != "all":
+        list_where.append("category = :category")
+        list_params["category"] = category
+    if level != "all":
+        list_where.append("level = :level")
+        list_params["level"] = level
+    search = q.strip()
+    if search:
+        list_params["q"] = f"%{_escape_like(search.lower())}%"
+        list_where.append(
+            "("
+            "LOWER(COALESCE(code, '')) LIKE :q ESCAPE '\\' OR "
+            "LOWER(message) LIKE :q ESCAPE '\\' OR "
+            "LOWER(COALESCE(path, '')) LIKE :q ESCAPE '\\' OR "
+            "LOWER(COALESCE(session_id, '')) LIKE :q ESCAPE '\\' OR "
+            "LOWER(COALESCE(detail_json, '')) LIKE :q ESCAPE '\\'"
+            ")"
+        )
+    list_sql = " AND ".join(list_where)
+
+    filtered_total = int(
+        db.execute(
+            f"SELECT COUNT(*) FROM error_logs WHERE {list_sql}", list_params
+        ).fetchone()[0]
+    )
+    rows = db.execute(
+        f"""SELECT id, occurred_at, level, category, code, status_code, method, path,
+                   game, feature, country, mobile, session_id, message, detail_json
+            FROM error_logs
+            WHERE {list_sql}
+            ORDER BY occurred_at DESC, id DESC
+            LIMIT :limit OFFSET :offset""",
+        {**list_params, "limit": bounded_limit, "offset": bounded_offset},
+    ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        detail_obj: dict[str, Any] | None = None
+        if row["detail_json"]:
+            try:
+                parsed = json.loads(row["detail_json"])
+                if isinstance(parsed, dict):
+                    detail_obj = parsed
+            except ValueError:
+                detail_obj = None
+        items.append(
+            {
+                "id": int(row["id"]),
+                "occurredAt": _iso_utc(row["occurred_at"]),
+                "level": row["level"],
+                "category": row["category"],
+                "code": row["code"],
+                "statusCode": row["status_code"],
+                "method": row["method"],
+                "path": row["path"],
+                "game": row["game"],
+                "feature": row["feature"],
+                "country": row["country"],
+                "mobile": bool(row["mobile"]),
+                "sessionId": row["session_id"],
+                "message": row["message"],
+                "detail": detail_obj,
+            }
+        )
+
+    return {
+        "summary": {
+            "windowHours": hours,
+            "total": int(sum_row["total"] or 0) if sum_row else 0,
+            "serverErrors": int(sum_row["serverErrors"] or 0) if sum_row else 0,
+            "clientErrors": int(sum_row["clientErrors"] or 0) if sum_row else 0,
+            "itemErrors": int(sum_row["itemErrors"] or 0) if sum_row else 0,
+            "importAnomalies": int(sum_row["importAnomalies"] or 0) if sum_row else 0,
+            "capacityBusy": int(sum_row["capacityBusy"] or 0) if sum_row else 0,
+            "topCodes": [
+                {"code": row["code"], "count": int(row["cnt"])} for row in top_rows
+            ],
+            "hourly": hourly,
+        },
+        "items": items,
+        "total": filtered_total,
+        "limit": bounded_limit,
+        "offset": bounded_offset,
+    }
+
+
+def _short_item_header(raw_text: str) -> str:
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    head: list[str] = []
+    for line in lines[:4]:
+        if line.startswith("Unique ID:"):
+            continue
+        head.append(line)
+        if len(head) >= 3:
+            break
+    return " | ".join(head) or "(item)"
+
+
+def _parse_xml_items_summary(
+    xml_text: str | None,
+) -> tuple[int, dict[str, str], bool]:
+    """XML에서 전체 아이템 수, 활성 ItemSet의 슬롯별 아이템 헤더, 캐릭터 가져오기 여부를 추출한다."""
+    if not isinstance(xml_text, str) or not xml_text.strip():
+        return 0, {}, False
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return 0, {}, False
+    items_el = root.find("Items")
+    if items_el is None:
+        return 0, {}, False
+    all_items = items_el.findall("Item")
+    has_uid = any("Unique ID:" in (it.text or "") for it in all_items)
+    item_map = {
+        str(it.attrib.get("id")): _short_item_header(it.text or "")
+        for it in all_items
+        if it.attrib.get("id")
+    }
+    active_set_id = items_el.attrib.get("activeItemSet") or "1"
+    active_set = next(
+        (
+            iset
+            for iset in items_el.findall("ItemSet")
+            if iset.attrib.get("id") == active_set_id
+        ),
+        items_el.find("ItemSet"),
+    )
+    slot_headers: dict[str, str] = {}
+    if active_set is not None:
+        for sl in active_set.findall("Slot"):
+            sname = sl.attrib.get("name", "")
+            iid = sl.attrib.get("itemId", "0")
+            if sname and iid and iid != "0" and iid in item_map:
+                slot_headers[sname] = item_map[iid]
+    return len(all_items), slot_headers, has_uid
+
+
+def _extract_skill_groups(state: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    skills = state.get("skills")
+    if isinstance(skills, Mapping):
+        groups = skills.get("groups")
+        return list(groups) if isinstance(groups, list) else []
+    if isinstance(skills, list):
+        return list(skills)
+    return []
+
+
+def _format_slot_item_label(item: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(item, Mapping):
+        return None
+    name = item.get("name") or item.get("title") or item.get("baseName")
+    base = item.get("baseName")
+    item_type = item.get("type")
+    parts = [str(p) for p in (name, base) if p]
+    deduped = list(dict.fromkeys(parts))
+    label = " / ".join(deduped) if deduped else "(item)"
+    if item_type:
+        return f"{label} [{item_type}]"
+    return label
+
+
+def detect_import_anomalies(
+    *,
+    raw_xml: str | None,
+    saved_xml: str | None,
+    state: Mapping[str, Any],
+    source_provider: str | None = None,
+) -> list[dict[str, Any]]:
+    """빌드 가져오기 직후 아이템 드랍·주무기 누락·주 스킬 비활성 이상 여부를 판별한다."""
+    slots = state.get("slots")
+    if not isinstance(slots, list):
+        return []
+    slot_items: dict[str, Mapping[str, Any] | None] = {}
+    equipped_count = 0
+    for slot in slots:
+        if not isinstance(slot, Mapping):
+            continue
+        name = str(slot.get("name") or "")
+        item = slot.get("item")
+        item_map = item if isinstance(item, Mapping) else None
+        if name:
+            slot_items[name] = item_map
+        if item_map is not None and slot.get("kind") != "jewel":
+            equipped_count += 1
+
+    raw_count, raw_slot_headers, raw_has_uid = _parse_xml_items_summary(raw_xml)
+    saved_count, _, saved_has_uid = _parse_xml_items_summary(saved_xml)
+    from_char_import = raw_has_uid or saved_has_uid
+
+    summary = state.get("summary")
+    summary_map = summary if isinstance(summary, Mapping) else {}
+    class_name = str(summary_map.get("className") or "")
+    asc_name = str(summary_map.get("ascendClassName") or "None")
+    level = summary_map.get("level")
+
+    weapon2_label = _format_slot_item_label(slot_items.get("Weapon 2"))
+    other_weapons = {
+        sname: _format_slot_item_label(slot_items.get(sname))
+        for sname in ("Weapon 1 Swap", "Weapon 2 Swap", "Weapon 1 Set 3", "Weapon 2 Set 3")
+        if slot_items.get(sname) is not None
+    }
+    weapon1_skills: list[str] = []
+    for group in _extract_skill_groups(state):
+        if group.get("slot") == "Weapon 1" and group.get("enabled") is not False:
+            gems = group.get("gems")
+            if isinstance(gems, list):
+                names = [
+                    str(g.get("name"))
+                    for g in gems
+                    if isinstance(g, Mapping) and g.get("name")
+                ]
+                if names:
+                    weapon1_skills.append(", ".join(names[:3]))
+
+    anomalies: list[dict[str, Any]] = []
+
+    # 1) 원본 XML에 존재하던 슬롯 아이템 또는 아이템 개수가 로드 과정에서 드랍된 경우
+    dropped_items: list[dict[str, str]] = []
+    for sname, header in raw_slot_headers.items():
+        if sname in slot_items and slot_items[sname] is None:
+            dropped_items.append({"slot": sname, "item": header})
+    if dropped_items or (raw_count > 0 and saved_count < raw_count):
+        anomalies.append(
+            {
+                "code": "xml_item_dropped",
+                "message": (
+                    f"XML 로드 중 아이템 {max(len(dropped_items), raw_count - saved_count)}개 누락/미인식"
+                    + (
+                        f" ({', '.join(d['slot'] for d in dropped_items[:3])})"
+                        if dropped_items
+                        else ""
+                    )
+                ),
+                "detail": {
+                    "className": class_name,
+                    "ascendancy": asc_name,
+                    "level": level,
+                    "rawItemCount": raw_count,
+                    "savedItemCount": saved_count,
+                    "droppedItems": dropped_items[:6],
+                    "fromCharImport": from_char_import,
+                    "sourceProvider": source_provider,
+                },
+            }
+        )
+
+    # 2) 장비 5개 이상 보유 빌드에서 주무기(Weapon 1)만 비어 있는 경우
+    if equipped_count >= 5 and "Weapon 1" in slot_items and slot_items["Weapon 1"] is None:
+        if weapon1_skills:
+            w1_code = "weapon1_missing_with_skill"
+            w1_msg = (
+                f"주무기(Weapon 1) 누락 — 스킬({weapon1_skills[0]})은 존재 "
+                f"[{class_name}/{asc_name}]"
+            )
+        elif weapon2_label:
+            w1_code = "weapon1_missing_with_offhand"
+            w1_msg = (
+                f"주무기(Weapon 1) 누락 — 보조무기({weapon2_label})만 장착 "
+                f"[{class_name}/{asc_name}]"
+            )
+        else:
+            w1_code = "weapon1_missing_all_empty"
+            w1_msg = (
+                f"주무기(Weapon 1) 누락 — 장비 {equipped_count}칸 장착 중 주무기 비어 있음 "
+                f"[{class_name}/{asc_name}]"
+            )
+        anomalies.append(
+            {
+                "code": w1_code,
+                "message": w1_msg,
+                "detail": {
+                    "className": class_name,
+                    "ascendancy": asc_name,
+                    "level": level,
+                    "equippedCount": equipped_count,
+                    "weapon2": weapon2_label,
+                    "otherWeapons": other_weapons,
+                    "weapon1Skills": weapon1_skills[:4],
+                    "fromCharImport": from_char_import,
+                    "sourceProvider": source_provider,
+                },
+            }
+        )
+
+    # 3) 장비가 갖춰진 빌드의 주 스킬이 무기 미장착·요구치 등 사유로 비활성화된 경우
+    main_skill = state.get("mainSkill")
+    if (
+        equipped_count >= 5
+        and isinstance(main_skill, Mapping)
+        and main_skill.get("disabled") is True
+        and isinstance(main_skill.get("disableReason"), str)
+        and main_skill.get("disableReason", "").strip()
+    ):
+        sk_name = str(main_skill.get("name") or "(Unknown)")
+        reason = str(main_skill.get("disableReason")).strip()
+        anomalies.append(
+            {
+                "code": "main_skill_disabled",
+                "message": f"주 스킬 비활성화: {sk_name} ({reason})",
+                "detail": {
+                    "className": class_name,
+                    "ascendancy": asc_name,
+                    "level": level,
+                    "skillName": sk_name,
+                    "disableReason": reason,
+                    "weapon1Empty": slot_items.get("Weapon 1") is None,
+                    "fromCharImport": from_char_import,
+                    "sourceProvider": source_provider,
+                },
+            }
+        )
+
+    return anomalies
+
+
+class EmptyWeaponSwapTracker:
+    """주무기가 빈 상태에서 10분 내 무기 세트를 반복 전환(3회+)하는 사용자를 경량 감지한다."""
+
+    def __init__(self, *, window_sec: float = 600.0, max_sessions: int = 512) -> None:
+        self._window_sec = window_sec
+        self._max_sessions = max_sessions
+        self._lock = Lock()
+        self._entries: OrderedDict[str, tuple[list[float], float | None]] = (
+            OrderedDict()
+        )
+
+    def record_toggle(
+        self, session_id: str, now: float | None = None
+    ) -> int | None:
+        """전환 시각을 기록하고 현재 윈도우에서 3회 도달 시 최초 1회 횟수(3)를 반환한다."""
+        if not session_id:
+            return None
+        stamp = time.time() if now is None else now
+        cutoff = stamp - self._window_sec
+        with self._lock:
+            times, last_alerted = self._entries.get(session_id, ([], None))
+            times = [t for t in times if t >= cutoff]
+            times.append(stamp)
+            if last_alerted is not None and last_alerted < cutoff:
+                last_alerted = None
+            emit = None
+            if len(times) >= 3 and last_alerted is None:
+                last_alerted = stamp
+                emit = len(times)
+            self._entries[session_id] = (times, last_alerted)
+            self._entries.move_to_end(session_id)
+            while len(self._entries) > self._max_sessions:
+                self._entries.popitem(last=False)
+            return emit
+
+
+def _xml_weapon_set(xml_text: str) -> str | None:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    iset = root.find(".//Items/ItemSet")
+    if iset is None:
+        return None
+    return iset.attrib.get("weaponSet") or (
+        "2" if iset.attrib.get("useSecondWeaponSet") == "true" else "1"
+    )
+
+
+def snapshot_forensics(blob: bytes | None) -> tuple[bool, int]:
+    """이상 세션의 snapshot에서 캐릭터 가져오기 여부와 무기 세트 반복 전환 횟수를 추출한다."""
+    if not blob:
+        return False, 0
+    try:
+        obj = json.loads(zlib.decompress(blob).decode("utf-8"))
+    except (zlib.error, UnicodeDecodeError, ValueError):
+        return False, 0
+    xml_text = obj.get("xml") if isinstance(obj, dict) else None
+    from_char_import = isinstance(xml_text, str) and "Unique ID:" in xml_text
+    history = obj.get("history") if isinstance(obj, dict) else None
+    past = history.get("past") if isinstance(history, dict) else None
+    switches = 0
+    if isinstance(past, list):
+        seq: list[str] = []
+        for entry in past:
+            if isinstance(entry, dict) and entry.get("action") == "character.patch":
+                ws = _xml_weapon_set(entry.get("xml", ""))
+                if ws is not None:
+                    seq.append(ws)
+        if isinstance(xml_text, str):
+            cur_ws = _xml_weapon_set(xml_text)
+            if cur_ws is not None and seq:
+                seq.append(cur_ws)
+        for prev, curr in zip(seq, seq[1:]):
+            if prev != curr:
+                switches += 1
+    return from_char_import, switches
+
+
+def audit_session_rows_for_anomalies(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    fetch_snapshot: Callable[[str], bytes | None],
+    now: float | None = None,
+) -> dict[str, Any]:
+    """최근 저장된 세션의 state_gzip·snapshot을 스캔해 주무기 누락·스킬 비활성 집계를 만든다."""
+    stamp = time.time() if now is None else now
+    scanned = 0
+    with_equipment = 0
+    anomaly_count = 0
+    weapon1_empty_count = 0
+    main_skill_disabled_count = 0
+    class_totals: Counter[str] = Counter()
+    class_empty: Counter[str] = Counter()
+    anomaly_items: list[dict[str, Any]] = []
+
+    for row in rows:
+        scanned += 1
+        st_gz = row.get("state_gzip")
+        if not st_gz:
+            continue
+        try:
+            state = json.loads(gzip.decompress(bytes(st_gz)).decode("utf-8"))
+        except (OSError, zlib.error, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        slots = state.get("slots")
+        if not isinstance(slots, list):
+            continue
+
+        slot_items: dict[str, Mapping[str, Any] | None] = {}
+        equipped_count = 0
+        for slot in slots:
+            if not isinstance(slot, Mapping):
+                continue
+            sname = str(slot.get("name") or "")
+            item = slot.get("item")
+            item_map = item if isinstance(item, Mapping) else None
+            if sname:
+                slot_items[sname] = item_map
+            if item_map is not None and slot.get("kind") != "jewel":
+                equipped_count += 1
+
+        if equipped_count < 5:
+            continue
+        with_equipment += 1
+
+        summary_map = state.get("summary")
+        if not isinstance(summary_map, Mapping):
+            raw_sum = row.get("summary")
+            summary_map = json.loads(raw_sum) if isinstance(raw_sum, str) else {}
+        class_name = str(summary_map.get("className") or "Unknown")
+        asc_name = str(summary_map.get("ascendClassName") or "None")
+        level = summary_map.get("level")
+        class_key = (
+            f"{class_name}/{asc_name}"
+            if asc_name and asc_name != "None"
+            else class_name
+        )
+        class_totals[class_key] += 1
+
+        anomaly_codes: list[str] = []
+        weapon2_label = _format_slot_item_label(slot_items.get("Weapon 2"))
+        other_weapons = {
+            sname: _format_slot_item_label(slot_items.get(sname))
+            for sname in (
+                "Weapon 1 Swap",
+                "Weapon 2 Swap",
+                "Weapon 1 Set 3",
+                "Weapon 2 Set 3",
+            )
+            if slot_items.get(sname) is not None
+        }
+        weapon1_skills: list[str] = []
+        for group in _extract_skill_groups(state):
+            if group.get("slot") == "Weapon 1" and group.get("enabled") is not False:
+                gems = group.get("gems")
+                if isinstance(gems, list):
+                    names = [
+                        str(g.get("name"))
+                        for g in gems
+                        if isinstance(g, Mapping) and g.get("name")
+                    ]
+                    if names:
+                        weapon1_skills.append(", ".join(names[:3]))
+
+        if "Weapon 1" in slot_items and slot_items["Weapon 1"] is None:
+            weapon1_empty_count += 1
+            class_empty[class_key] += 1
+            if weapon1_skills:
+                anomaly_codes.append("weapon1_missing_with_skill")
+            elif weapon2_label:
+                anomaly_codes.append("weapon1_missing_with_offhand")
+            else:
+                anomaly_codes.append("weapon1_missing_all_empty")
+
+        main_skill = state.get("mainSkill")
+        disabled_skill: str | None = None
+        if (
+            isinstance(main_skill, Mapping)
+            and main_skill.get("disabled") is True
+            and isinstance(main_skill.get("disableReason"), str)
+            and main_skill.get("disableReason", "").strip()
+        ):
+            main_skill_disabled_count += 1
+            anomaly_codes.append("main_skill_disabled")
+            disabled_skill = (
+                f"{main_skill.get('name') or '(Unknown)'}: "
+                f"{str(main_skill.get('disableReason')).strip()}"
+            )
+
+        if not anomaly_codes:
+            continue
+
+        anomaly_count += 1
+        sid = str(row.get("session_id") or "")
+        from_char_import, weapon_switches = (
+            snapshot_forensics(fetch_snapshot(sid)) if sid else (False, 0)
+        )
+        if weapon_switches >= 3:
+            anomaly_codes.append("weapon_swap_empty_weapon1")
+
+        summary_parts: list[str] = []
+        if "weapon1_missing_with_skill" in anomaly_codes:
+            summary_parts.append(f"주무기 비어 있음 (스킬: {weapon1_skills[0]})")
+        elif "weapon1_missing_with_offhand" in anomaly_codes:
+            summary_parts.append(f"주무기 비어 있음 (보조무기: {weapon2_label})")
+        elif "weapon1_missing_all_empty" in anomaly_codes:
+            summary_parts.append(f"주무기 비어 있음 (장비 {equipped_count}칸)")
+        if disabled_skill:
+            summary_parts.append(f"스킬 비활성 ({disabled_skill})")
+        if weapon_switches >= 3:
+            summary_parts.append(f"무기세트 {weapon_switches}회 반복 전환")
+
+        if len(anomaly_items) < 60:
+            anomaly_items.append(
+                {
+                    "sessionId": sid,
+                    "game": row.get("game"),
+                    "createdAt": _iso_utc(row.get("created_at")),
+                    "updatedAt": _iso_utc(row.get("updated_at")),
+                    "className": class_name,
+                    "ascendancy": asc_name,
+                    "level": level,
+                    "anomalyCodes": anomaly_codes,
+                    "summaryText": " · ".join(summary_parts),
+                    "weapon2": weapon2_label,
+                    "otherWeapons": other_weapons,
+                    "weapon1Skills": weapon1_skills[:4],
+                    "disabledSkill": disabled_skill,
+                    "fromCharImport": from_char_import,
+                    "weaponSetSwitches": weapon_switches,
+                }
+            )
+
+    by_class = sorted(
+        (
+            {
+                "characterClass": cls_key,
+                "emptyCount": int(cnt),
+                "totalCount": int(class_totals[cls_key]),
+                "ratioPct": round(100 * cnt / class_totals[cls_key], 1),
+            }
+            for cls_key, cnt in class_empty.items()
+            if class_totals[cls_key] > 0
+        ),
+        key=lambda item: (-item["emptyCount"], -item["ratioPct"], item["characterClass"]),
+    )[:15]
+
+    return {
+        "scannedAt": _iso_utc(stamp),
+        "scanned": scanned,
+        "withEquipment": with_equipment,
+        "anomalyCount": anomaly_count,
+        "weapon1EmptyCount": weapon1_empty_count,
+        "mainSkillDisabledCount": main_skill_disabled_count,
+        "byClass": by_class,
+        "items": anomaly_items,
+    }

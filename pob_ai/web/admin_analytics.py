@@ -26,6 +26,13 @@ from .admin_db_usage import (
     validate_db_fetch_args,
     validate_db_view_args,
 )
+from .admin_error_logs import (
+    initialize_error_logs_schema,
+    insert_error_log,
+    prune_error_logs,
+    query_error_log_counts_24h,
+    query_error_logs as run_error_logs_query,
+)
 from .sqlite_wal import enable_wal
 
 
@@ -263,6 +270,7 @@ def _rotate(db: sqlite3.Connection, day: int) -> int:
         "DELETE FROM bot_hits WHERE occurred_at < ?", (day - _HISTORY_DAYS * _DAY,)
     )
     prune_db_usage(db, day - _HISTORY_DAYS * _DAY)
+    prune_error_logs(db, day - _HISTORY_DAYS * _DAY)
     return day
 
 
@@ -376,6 +384,7 @@ class AnalyticsStore:
                 "CREATE INDEX IF NOT EXISTS bot_hits_occurred ON bot_hits(occurred_at)"
             )
             initialize_db_usage_schema(db)
+            initialize_error_logs_schema(db)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -547,6 +556,93 @@ class AnalyticsStore:
             db.execute(
                 "INSERT INTO bot_hits (occurred_at, kind) VALUES (?, ?)",
                 (stamp, kind),
+            )
+
+    def record_error_log(
+        self,
+        *,
+        level: str,
+        category: str,
+        message: str,
+        code: str | None = None,
+        status_code: int | None = None,
+        method: str | None = None,
+        path: str | None = None,
+        game: str | None = None,
+        feature: str | None = None,
+        country: str | None = None,
+        mobile: bool = False,
+        session_id: str | None = None,
+        detail: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> None:
+        """실시간 API 에러·아이템 차단·빌드 이상 이벤트를 정제된 형태로 저장한다."""
+        stamp = time.time() if now is None else now
+        day = _bucket_start(stamp, _DAY)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            latest = _rotate(db, day)
+            if day < latest - _HISTORY_DAYS * _DAY:
+                raise ValueError(
+                    "Observation falls outside the analytics retention window"
+                )
+            insert_error_log(
+                db,
+                stamp=stamp,
+                level=level,
+                category=category,
+                code=code,
+                status_code=status_code,
+                method=method,
+                path=path,
+                game=game,
+                feature=feature,
+                country=country,
+                mobile=mobile,
+                session_id=session_id,
+                message=message,
+                detail=detail,
+            )
+
+    def error_log_counts_24h(self, now: float | None = None) -> dict[str, int]:
+        """관리자 탭 배지 표시에 쓸 최근 24시간 에러·이상 건수를 반환한다."""
+        stamp = time.time() if now is None else now
+        with self._connection() as db:
+            db.execute("BEGIN")
+            return query_error_log_counts_24h(db, stamp)
+
+    def query_error_logs(
+        self,
+        *,
+        category: str = "all",
+        level: str = "all",
+        game: str = "all",
+        hours: int = 24,
+        q: str = "",
+        limit: int = 50,
+        offset: int = 0,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """관리자 에러 로그 탭의 필터링된 목록과 요약 통계를 조회한다."""
+        stamp = time.time() if now is None else now
+        today = _bucket_start(stamp, _DAY)
+        with self._connection() as db:
+            latest = _latest_day(db)
+            if latest is not None and latest < today:
+                db.execute("BEGIN IMMEDIATE")
+                _rotate(db, today)
+                db.commit()
+            db.execute("BEGIN")
+            return run_error_logs_query(
+                db,
+                stamp,
+                category=category,
+                level=level,
+                game=game,
+                hours=hours,
+                q=q,
+                limit=limit,
+                offset=offset,
             )
 
     def overview(

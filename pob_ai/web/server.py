@@ -27,7 +27,7 @@ from typing import (
     TypeVar,
     overload,
 )
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import xml.etree.ElementTree as ET
 
 from starlette.applications import Starlette
@@ -68,6 +68,7 @@ from pob_ai.ladder.errors import LadderError
 from .combat_presets import combat_preset
 from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
+from .admin_error_logs import EmptyWeaponSwapTracker, detect_import_anomalies
 from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
 from .auth_store import AuthStore, UserRecord
 from .config_i18n import config_translations
@@ -621,6 +622,35 @@ def _engine_error_response(
     return JSONResponse(body, status_code=status_code)
 
 
+def _set_error_log(
+    request: Request,
+    *,
+    code: str | None,
+    message: str,
+    category: str | None = None,
+    level: str | None = None,
+    game: str | None = None,
+    feature: str | None = None,
+    session_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """UsageMetrics 미들웨어가 에러 로그를 구조화해 저장할 수 있도록 요청 상태에 메타를 남긴다."""
+    meta: dict[str, Any] = {"code": code, "message": message}
+    if category is not None:
+        meta["category"] = category
+    if level is not None:
+        meta["level"] = level
+    if game is not None:
+        meta["game"] = game
+    if feature is not None:
+        meta["feature"] = feature
+    if session_id is not None:
+        meta["session_id"] = session_id
+    if detail is not None:
+        meta["detail"] = detail
+    request.state.error_log = meta
+
+
 def _installed_pob_version(root: Path) -> str | None:
     try:
         manifest = ET.parse(root / "manifest.xml").getroot()
@@ -716,6 +746,7 @@ def create_app(
     auth_store = AuthStore(data_dir)
     limits = ClientLimits(public_mode=public_mode, trusted_proxies=trusted_proxies)
     comparisons = ItemComparisonBudget(worker_limit())
+    empty_weapon_swap_tracker = EmptyWeaponSwapTracker()
     artwork = item_assets if item_assets is not None else ItemAssets()
     static_db = db_store if db_store is not None else DbStore(bundle_dir=db_bundle_dir)
     effective_max_sessions = (
@@ -1381,6 +1412,8 @@ def create_app(
             content_type = request.headers.get("content-type", "")
             raw_text: str | None = None
             url: str | None = None
+            source_provider: str | None = None
+            xml_text: str | None = None
             game_hint: GameSelection = "auto"
             build_name = "Imported Build"
             chunks = _import_body_chunks(request)
@@ -1451,6 +1484,7 @@ def create_app(
                 url = body.get("url")
 
             if url and not raw_text:
+                source_provider = urlsplit(url.strip()).hostname
                 raw_text = await fetch_pobbin_code(url)
             if not raw_text:
                 raise WebInputError(
@@ -1498,6 +1532,40 @@ def create_app(
                 else "import"
             )
             request.state.usage_event = (feature, detected_game)
+            # 가져오기 직후 아이템 드랍·주무기 누락·스킬 비활성 이상 여부를 조용히 감지해 기록한다.
+            try:
+                sid = state.get("sessionId")
+                saved_xml = (
+                    await asyncio.to_thread(sessions.get_session_xml_if_loaded, sid)
+                    if isinstance(sid, str)
+                    else None
+                )
+                anomalies = await asyncio.to_thread(
+                    detect_import_anomalies,
+                    raw_xml=xml_text,
+                    saved_xml=saved_xml,
+                    state=state,
+                    source_provider=source_provider,
+                )
+                for anomaly in anomalies:
+                    await asyncio.to_thread(
+                        analytics.record_error_log,
+                        level="warn",
+                        category="import_anomaly",
+                        code=anomaly["code"],
+                        status_code=201,
+                        method="POST",
+                        path="/api/sessions/import",
+                        game=detected_game,
+                        feature=feature,
+                        country=limits.country(request),
+                        mobile=is_mobile_request(request),
+                        session_id=sid if isinstance(sid, str) else None,
+                        message=anomaly["message"],
+                        detail=anomaly.get("detail"),
+                    )
+            except Exception:
+                _LOG.exception("Could not persist import anomaly log")
             response = JSONResponse(
                 state,
                 status_code=201,
@@ -1509,12 +1577,50 @@ def create_app(
             )
             return _attach_owner_cookie(response, request, owner_token)
         except UserBuildLimitExceeded as exc:
+            _set_error_log(
+                request,
+                category="client_error",
+                level="warn",
+                code="user_build_limit_reached",
+                message=str(exc),
+                feature="import",
+                detail={"sourceProvider": source_provider} if source_provider else None,
+            )
             return _build_limit_response(exc)
         except (_ImportBodyTooLarge, WebInputTooLarge) as exc:
+            _set_error_log(
+                request,
+                category="client_error",
+                level="warn",
+                code="import_too_large",
+                message=str(exc),
+                feature="import",
+                detail={"sourceProvider": source_provider} if source_provider else None,
+            )
             return _error_response(str(exc), 413)
         except MultiPartException as exc:
+            _set_error_log(
+                request,
+                category="client_error",
+                level="warn",
+                code="multipart_invalid",
+                message=exc.message,
+                feature="import",
+            )
             return _error_response(exc.message, 400)
         except (WebInputError, EngineError, KeyError, ValueError) as exc:
+            is_busy = _is_worker_capacity_error(exc)
+            _set_error_log(
+                request,
+                category="capacity_busy" if is_busy else "client_error",
+                level="warn",
+                code="server_busy"
+                if is_busy
+                else (exc.code if isinstance(exc, EngineCommandError) else type(exc).__name__),
+                message=str(exc),
+                feature="import",
+                detail={"sourceProvider": source_provider} if source_provider else None,
+            )
             return _exception_error_response(exc, 400)
 
     async def new_session_ep(request: Request) -> JSONResponse:
@@ -1839,6 +1945,69 @@ def create_app(
                 apply,
                 body.get("expectedRevision"),
             )
+            if active_weapon_set is not None:
+                try:
+                    slots = state.get("slots") if isinstance(state, dict) else None
+                    if isinstance(slots, list):
+                        w1 = next(
+                            (
+                                s
+                                for s in slots
+                                if isinstance(s, dict) and s.get("name") == "Weapon 1"
+                            ),
+                            None,
+                        )
+                        equipped_cnt = sum(
+                            1
+                            for s in slots
+                            if isinstance(s, dict)
+                            and s.get("item") is not None
+                            and s.get("kind") != "jewel"
+                        )
+                        has_other_w = any(
+                            isinstance(s, dict)
+                            and str(s.get("name", "")).startswith("Weapon")
+                            and s.get("item") is not None
+                            for s in slots
+                        )
+                        if (
+                            w1 is not None
+                            and w1.get("item") is None
+                            and (equipped_cnt >= 5 or has_other_w)
+                        ):
+                            toggles = empty_weapon_swap_tracker.record_toggle(
+                                session.session_id
+                            )
+                            if toggles is not None:
+                                summary_map = (
+                                    state.get("summary")
+                                    if isinstance(state.get("summary"), dict)
+                                    else {}
+                                )
+                                await asyncio.to_thread(
+                                    analytics.record_error_log,
+                                    level="warn",
+                                    category="import_anomaly",
+                                    code="weapon_swap_empty_weapon1",
+                                    status_code=200,
+                                    method="PATCH",
+                                    path="/api/sessions/:sid/character",
+                                    game=session.game,
+                                    feature="weapon_set_toggle",
+                                    country=limits.country(request),
+                                    mobile=is_mobile_request(request),
+                                    session_id=session.session_id,
+                                    message="주무기(Weapon 1)가 빈 상태에서 무기 세트 반복 전환 감지",
+                                    detail={
+                                        "toggles": toggles,
+                                        "activeWeaponSet": active_weapon_set,
+                                        "equippedCount": equipped_cnt,
+                                        "className": summary_map.get("className"),
+                                        "ascendancy": summary_map.get("ascendClassName"),
+                                    },
+                                )
+                except Exception:
+                    _LOG.exception("Could not record empty weapon swap anomaly")
             return JSONResponse(state)
         except KeyError as exc:
             return _error_response(str(exc), 404)
@@ -2431,7 +2600,33 @@ def create_app(
             normalization = clipboard.normalize(session.game, spec.raw)
             rune_lines = normalization.pop("runeLines", ())
             if blocked := _normalization_error(normalization):
+                _set_error_log(
+                    request,
+                    category="item_error",
+                    level="warn",
+                    code="item_normalization_blocked",
+                    message="해석할 수 없는 아이템 정보가 있습니다",
+                    game=session.game,
+                    feature="overlay_compare"
+                    if grant
+                    else ("item_compare_slots" if multiple else "item_compare"),
+                    session_id=None if grant else sid,
+                    detail={
+                        "detectedLang": normalization.get("detectedLang"),
+                        "status": normalization.get("status"),
+                        "unresolvedLines": (
+                            normalization.get("unresolvedLines") or []
+                        )[:8],
+                        "slot": spec.slots[0] if spec.slots else None,
+                    },
+                )
                 return blocked
+            request.state.usage_event = (
+                "overlay_compare"
+                if grant
+                else ("item_compare_slots" if multiple else "item_compare"),
+                session.game,
+            )
             normalized = normalization["normalizedRaw"]
             if multiple:
                 result = sessions.compare_item_slots(
@@ -2492,22 +2687,67 @@ def create_app(
                 ) from None
             response = _error_response(str(exc), 404)
         except EngineCommandError as exc:
+            is_item_err = exc.code in (
+                "invalid_item",
+                "invalid_slot",
+                "unsupported_modifier",
+            )
+            _set_error_log(
+                request,
+                category="item_error" if is_item_err else "client_error",
+                level="warn",
+                code=exc.code,
+                message=exc.message,
+                feature="overlay_compare"
+                if delegated
+                else ("item_compare_slots" if multiple else "item_compare"),
+                session_id=None if delegated else request.path_params.get("sid"),
+                detail=exc.details if isinstance(exc.details, dict) else None,
+            )
             response = (
                 _error_response("아이템을 비교할 수 없습니다", code=exc.code)
                 if delegated
                 else _engine_error_response(exc)
             )
         except (I18nBundleError, DbUnavailableError) as exc:
+            _set_error_log(
+                request,
+                category="server_error",
+                level="error",
+                code=type(exc).__name__,
+                message=str(exc),
+                feature="overlay_compare" if delegated else "item_compare",
+            )
             response = _error_response(
                 "아이템 사전을 불러올 수 없습니다" if delegated else str(exc), 503
             )
         except HistoryConflict as exc:
+            _set_error_log(
+                request,
+                category="client_error",
+                level="warn",
+                code=exc.code,
+                message=str(exc),
+                feature="item_compare",
+            )
             response = _error_response(str(exc), 409, code=exc.code)
         except (EngineError, ValueError) as exc:
+            is_busy = _is_worker_capacity_error(exc)
+            _set_error_log(
+                request,
+                category="capacity_busy" if is_busy else "client_error",
+                level="warn",
+                code="server_busy" if is_busy else type(exc).__name__,
+                message=str(exc),
+                feature="overlay_compare"
+                if delegated
+                else ("item_compare_slots" if multiple else "item_compare"),
+                session_id=None if delegated else request.path_params.get("sid"),
+            )
             if (
                 delegated
                 and not isinstance(exc, WebInputError)
-                and not _is_worker_capacity_error(exc)
+                and not is_busy
             ):
                 raise OverlayError(
                     "comparison_failed", "빌드를 비교할 수 없습니다", 400
@@ -2526,6 +2766,7 @@ def create_app(
         return await _compare_request(request, multiple=True, delegated=True)
 
     async def equip_item_ep(request: Request) -> JSONResponse:
+        session: WebSession | None = None
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             if denied := _require_session_owner(request, session):
@@ -2548,6 +2789,24 @@ def create_app(
                 )
                 rune_lines = normalization.pop("runeLines", ())
                 if blocked := _normalization_error(normalization):
+                    _set_error_log(
+                        request,
+                        category="item_error",
+                        level="warn",
+                        code="item_normalization_blocked",
+                        message="해석할 수 없는 아이템 정보가 있습니다",
+                        game=session.game,
+                        feature="item_equip",
+                        session_id=session.session_id,
+                        detail={
+                            "detectedLang": normalization.get("detectedLang"),
+                            "status": normalization.get("status"),
+                            "unresolvedLines": (
+                                normalization.get("unresolvedLines") or []
+                            )[:8],
+                            "slot": slot,
+                        },
+                    )
                     return blocked
                 submitted_raw = normalization["normalizedRaw"]
 
@@ -2597,12 +2856,55 @@ def create_app(
             )
             return JSONResponse(state)
         except KeyError as exc:
+            _set_error_log(
+                request,
+                category="client_error",
+                level="warn",
+                code="session_not_found",
+                message=str(exc),
+                feature="item_equip",
+            )
             return _error_response(str(exc), 404)
         except EngineCommandError as exc:
+            is_item_err = exc.code in (
+                "invalid_item",
+                "invalid_slot",
+                "unsupported_modifier",
+            )
+            _set_error_log(
+                request,
+                category="item_error" if is_item_err else "client_error",
+                level="warn",
+                code=exc.code,
+                message=exc.message,
+                game=session.game if session is not None else None,
+                feature="item_equip",
+                session_id=request.path_params.get("sid"),
+                detail=exc.details if isinstance(exc.details, dict) else None,
+            )
             return _engine_error_response(exc)
         except (I18nBundleError, DbUnavailableError) as exc:
+            _set_error_log(
+                request,
+                category="server_error",
+                level="error",
+                code=type(exc).__name__,
+                message=str(exc),
+                feature="item_equip",
+            )
             return _error_response(str(exc), 503)
         except (EngineError, ValueError) as exc:
+            is_busy = _is_worker_capacity_error(exc)
+            _set_error_log(
+                request,
+                category="capacity_busy" if is_busy else "client_error",
+                level="warn",
+                code="server_busy" if is_busy else "equip_failed",
+                message=str(exc),
+                game=session.game if session is not None else None,
+                feature="item_equip",
+                session_id=request.path_params.get("sid"),
+            )
             return _exception_error_response(exc, 400)
 
     async def unequip_item_ep(request: Request) -> JSONResponse:
@@ -3400,17 +3702,31 @@ def create_app(
         middleware.insert(0, Middleware(PublicCacheHeaders))
     middleware.insert(0, Middleware(UsageMetrics, store=analytics, limits=limits))
 
-    async def public_server_error(_request: Request, _exc: Exception) -> JSONResponse:
+    async def public_server_error(request: Request, exc: Exception) -> JSONResponse:
         # Starlette emits unexpected errors outside the user middleware stack.
+        _set_error_log(
+            request,
+            category="server_error",
+            level="error",
+            code=type(exc).__name__,
+            message=str(exc) or "서버에서 요청을 처리하지 못했습니다",
+        )
         return JSONResponse(
             {"error": "서버에서 요청을 처리하지 못했습니다"},
             status_code=500,
             headers={"Cache-Control": "no-store"},
         )
 
-    async def session_error(_request: Request, exc: Exception) -> JSONResponse:
+    async def session_error(request: Request, exc: Exception) -> JSONResponse:
         if isinstance(exc, sqlite3.Error):
             _LOG.exception("Web session storage operation failed")
+            _set_error_log(
+                request,
+                category="server_error",
+                level="error",
+                code="session_store_unavailable",
+                message=str(exc) or "빌드 저장소를 사용할 수 없습니다",
+            )
             return JSONResponse(
                 {
                     "code": "session_store_unavailable",
@@ -3419,10 +3735,24 @@ def create_app(
                 status_code=503,
             )
         code = exc.code if isinstance(exc, HistoryConflict) else "session_conflict"
+        _set_error_log(
+            request,
+            category="client_error",
+            level="warn",
+            code=code,
+            message=str(exc),
+        )
         return JSONResponse({"code": code, "error": str(exc)}, status_code=409)
 
-    async def invalid_body(_request: Request, exc: Exception) -> JSONResponse:
+    async def invalid_body(request: Request, exc: Exception) -> JSONResponse:
         if isinstance(exc, JsonBodyError):
+            _set_error_log(
+                request,
+                category="client_error",
+                level="warn",
+                code="invalid_json_body",
+                message=str(exc.detail),
+            )
             return _error_response(str(exc.detail), exc.status_code)
         raise exc
 

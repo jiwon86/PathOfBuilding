@@ -518,3 +518,42 @@ class SessionStore:
                 (user_id, sid),
             )
             return "claimed"
+
+    def recent_sessions_for_audit(
+        self, *, game: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """최근 저장된 세션의 상태 캐시와 메타데이터만 읽기 전용으로 조회한다."""
+        bounded = max(1, min(300, int(limit)))
+        where = "WHERE game = ?" if game in ("poe1", "poe2") else ""
+        params: tuple[Any, ...] = (
+            (game, bounded) if game in ("poe1", "poe2") else (bounded,)
+        )
+        with self._read() as db:
+            rows = db.execute(
+                f"SELECT session_id, game, created_at, updated_at, summary, state_gzip "
+                f"FROM sessions {where} ORDER BY updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [
+            {
+                "session_id": row["session_id"],
+                "game": row["game"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "summary": row["summary"],
+                "state_gzip": bytes(row["state_gzip"])
+                if row["state_gzip"] is not None
+                else None,
+            }
+            for row in rows
+        ]
+
+    def load_snapshot_bytes(self, sid: str) -> bytes | None:
+        """이상이 감지된 세션에 한해 압축된 snapshot BLOB을 읽기 전용으로 조회한다."""
+        with self._read() as db:
+            row = db.execute(
+                "SELECT snapshot FROM sessions WHERE session_id = ?", (sid,)
+            ).fetchone()
+        if row is None or row["snapshot"] is None:
+            return None
+        return bytes(row["snapshot"])
