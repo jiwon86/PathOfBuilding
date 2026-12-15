@@ -32,7 +32,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { ApiError, api } from "../api";
+import { ApiError, api, formatApiError } from "../api";
 import sinPortraitSmUrl from "../assets/sprites/sin/portrait-sm.webp";
 import { useGameI18n } from "../gameI18n";
 import { useGuideDrawerWidth } from "../guides/drawerResize";
@@ -1062,7 +1062,7 @@ export const SinAdvisorWidget: React.FC<Props> = ({
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
       if (!mountedRef.current || sessionIdRef.current !== reqSessionId) return;
-      const errText = err instanceof Error ? err.message : String(err);
+      const errText = formatApiError(err, isKo);
       setMood("warning");
       setMessages((prev) => [
         ...prev,

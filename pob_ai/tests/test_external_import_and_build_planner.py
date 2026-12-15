@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,14 +13,18 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
-from pob_ai.engine import Engine, default_poe2_repo_root
+from pob_ai.engine import Engine, default_poe2_repo_root, encode_build
+from pob_ai.tests.ladder_site import LadderSite
 from pob_ai.web import (
     WebInputError,
     create_app,
+    decode_pob_input,
     fetch_pobbin_code,
     is_poe2_build_planner_json,
     parse_poe2_build_planner_json,
+    pobbin,
     resolve_external_build_url,
+    server,
 )
 from pob_ai.web.pobbin import (
     _MAX_FETCH_BYTES,
@@ -28,6 +33,22 @@ from pob_ai.web.pobbin import (
 )
 
 HAS_POE2 = (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file()
+
+
+def test_public_input_error_params_exclude_raw_details() -> None:
+    error = WebInputError(
+        "잘못된 입력입니다",
+        params={
+            "url": "https://private.example",
+            "provider": "private.example",
+            "upstreamStatus": "private-response",
+            "kind": "private-kind",
+            "expected": "private-game",
+            "detected": "poe2",
+        },
+    )
+    assert (error.code, error.status_code) == ("invalid_input", 400)
+    assert error.params == {"detected": "poe2"}
 
 
 def test_resolve_external_build_url_supported_hosts_and_ssrf_guards() -> None:
@@ -83,12 +104,18 @@ def test_resolve_external_build_url_supported_hosts_and_ssrf_guards() -> None:
         assert external_build_provider(url) == expected[0]
 
     # Maxroll 자체 플래너 및 Mobalytics 가이드는 .build/PoB 코드 안내 메시지와 함께 차단
-    with pytest.raises(WebInputError, match="Build Planner|\\.build"):
-        resolve_external_build_url("https://maxroll.gg/poe2/planner/6p120abc")
-    with pytest.raises(WebInputError, match="\\.build"):
-        resolve_external_build_url(
-            "https://mobalytics.gg/poe-2/builds/spark-stormweaver"
+    for provider, path in (
+        ("maxroll.gg", "poe2/planner/6p120abc"),
+        ("maxroll.gg", "poe/build-guides/Example"),
+        ("mobalytics.gg", "poe-2/builds/spark-stormweaver"),
+    ):
+        with pytest.raises(WebInputError, match=r"\.build") as error:
+            resolve_external_build_url(f"https://{provider}/{path}")
+        assert (error.value.code, error.value.status_code) == (
+            "unsupported_guide_url",
+            400,
         )
+        assert error.value.params == {"provider": provider}
 
     # SSRF / 사설망 / 포트 / 경로 순회 차단
     for bad in [
@@ -132,8 +159,35 @@ def test_external_build_provider_never_returns_untrusted_authorities() -> None:
         "https://[invalid/pob/123",
     ):
         assert external_build_provider(url) is None
-        with pytest.raises(WebInputError):
+        with pytest.raises(WebInputError) as error:
             resolve_external_build_url(url)
+        assert (error.value.code, error.value.status_code) == (
+            "unsupported_url_host",
+            400,
+        )
+        assert error.value.params == {}
+        assert url not in error.value.public_message
+
+
+@pytest.mark.parametrize(
+    ("provider", "path"),
+    [
+        ("pobb.in", "private-id!"),
+        ("maxroll.gg", "poe/pob/private-id!"),
+        ("pob.codes", "b/private-id!"),
+        ("poe2db.tw", "pob/private-id!"),
+        ("poedb.tw", "private-id"),
+        ("pastebin.com", "private-id!"),
+        ("rentry.co", "paste/private-id!"),
+    ],
+)
+def test_invalid_url_discloses_only_provider_and_kind(provider: str, path: str) -> None:
+    with pytest.raises(WebInputError) as error:
+        resolve_external_build_url(f"https://{provider}/{path}?private-query")
+    assert (error.value.code, error.value.status_code) == ("invalid_provider_url", 400)
+    assert error.value.params == {"provider": provider, "kind": "format"}
+    assert "private-" not in str(error.value)
+    assert "private-" not in error.value.public_message
 
 
 @pytest.mark.parametrize(
@@ -149,8 +203,10 @@ def test_external_build_provider_never_returns_untrusted_authorities() -> None:
     ],
 )
 def test_poe_ninja_rejects_incomplete_or_malformed_shares(path: str) -> None:
-    with pytest.raises(WebInputError):
+    with pytest.raises(WebInputError) as error:
         resolve_external_build_url("https://poe.ninja" + path)
+    assert error.value.code == "invalid_provider_url"
+    assert error.value.params == {"provider": "poe.ninja", "kind": "format"}
 
 
 @pytest.mark.parametrize(
@@ -168,10 +224,48 @@ def test_poe_ninja_pages_explain_how_to_export(url: str, page: str) -> None:
     assert external_build_provider(url) == "poe.ninja"
     with pytest.raises(WebInputError) as error:
         resolve_external_build_url(url)
+    assert (error.value.code, error.value.status_code) == ("invalid_provider_url", 400)
+    assert error.value.params == {
+        "provider": "poe.ninja",
+        "kind": "character" if page == "캐릭터" else "list",
+    }
     message = str(error.value)
     assert f"poe.ninja {page} 주소입니다." in message
     assert "PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요." in message
     assert "Example" not in message
+
+
+def test_fetch_failure_exposes_provider_and_http_status_only(
+    monkeypatch: pytest.MonkeyPatch, ladder_site: LadderSite, tmp_path: Path
+) -> None:
+    # Exercise HTTPX against the local site after validating the real share URL.
+    def local_address(url: str) -> tuple[str, str]:
+        provider, raw_url = resolve_external_build_url(url)
+        assert raw_url.startswith("https://poe.ninja/")
+        return provider, ladder_site.url + raw_url.removeprefix("https://poe.ninja")
+
+    monkeypatch.setattr(pobbin, "resolve_external_build_url", local_address)
+    url = "https://poe2.ninja/pob/private-share"
+    with TestClient(create_app(session_store_dir=tmp_path)) as client:
+        failure = client.post("/api/sessions/import", json={"url": url})
+        assert failure.status_code == 502
+        assert failure.json()["code"] == "upstream_fetch_failed"
+        assert failure.json()["params"] == {
+            "provider": "poe.ninja",
+            "upstreamStatus": 404,
+        }
+        assert "private-share" not in failure.text
+        assert ladder_site.requests[-1].path == "/poe2/pob/raw/private-share"
+
+        monkeypatch.setattr(
+            server, "fetch_pobbin_code", partial(fetch_pobbin_code, timeout=0)
+        )
+        timeout = client.post("/api/sessions/import", json={"url": url})
+        assert timeout.status_code == 504
+        assert timeout.json()["code"] == "upstream_fetch_failed"
+        assert timeout.json()["params"] == {"provider": "poe.ninja"}
+        assert "private-share" not in timeout.text
+        assert failure.json()["traceId"] != timeout.json()["traceId"]
 
 
 def test_fetch_external_build_code_handles_json_wrapped_and_gzip(
@@ -223,6 +317,25 @@ def test_fetch_external_build_code_handles_json_wrapped_and_gzip(
     with pytest.raises(WebInputTooLarge):
         asyncio.run(fetch_pobbin_code("https://pobb.in/AbCd1234"))
 
+    for body, encoding in (
+        (payload[:-4], "gzip"),
+        (b"secret", "private-encoding"),
+        (b"\xff", "identity"),
+        (b'{"private-field":', "identity"),
+        (b"", "identity"),
+    ):
+        monkeypatch.setattr(
+            httpx, "AsyncClient", make_client_cls(body, encoding=encoding)
+        )
+        with pytest.raises(WebInputError) as error:
+            asyncio.run(fetch_pobbin_code("https://pobb.in/private-id"))
+        assert (error.value.code, error.value.status_code) == (
+            "upstream_fetch_failed",
+            502,
+        )
+        assert error.value.params == {"provider": "pobb.in"}
+        assert "private-" not in error.value.public_message
+
 
 def test_parse_poe2_build_planner_json_validation() -> None:
     sample = json.dumps(
@@ -238,10 +351,44 @@ def test_parse_poe2_build_planner_json_validation() -> None:
     parsed = parse_poe2_build_planner_json(sample)
     assert parsed["name"] == "Spark Test"
 
-    with pytest.raises(WebInputError):
-        parse_poe2_build_planner_json('{"name": "OnlyName"}')
-    with pytest.raises(WebInputError):
-        parse_poe2_build_planner_json('{"passives": "not-a-list"}')
+    for text in ("{", '{"name": "OnlyName"}', '{"passives": "not-a-list"}'):
+        with pytest.raises(WebInputError) as error:
+            parse_poe2_build_planner_json(text)
+        assert (error.value.code, error.value.status_code) == (
+            "invalid_build_file",
+            400,
+        )
+
+
+def test_decode_input_reports_safe_file_code_and_game_errors() -> None:
+    xml = "<PathOfBuilding><Build/></PathOfBuilding>"
+    code = encode_build(xml)
+    assert decode_pob_input(code) == ("poe1", xml)
+    for value in ("private-code!", code[:-8]):
+        with pytest.raises(WebInputError, match="공유 코드") as invalid:
+            decode_pob_input(value)
+        assert (invalid.value.code, invalid.value.status_code) == (
+            "invalid_share_code",
+            400,
+        )
+        assert value not in invalid.value.public_message
+    for value in (
+        "<private-xml>",
+        '<PathOfBuilding><Build targetVersion="1.0private-version"/></PathOfBuilding>',
+        '{"private-field":',
+        "\ud800",
+    ):
+        with pytest.raises(WebInputError) as invalid:
+            decode_pob_input(value)
+        assert (invalid.value.code, invalid.value.status_code) == (
+            "invalid_build_file",
+            400,
+        )
+        assert "private-" not in invalid.value.public_message
+    with pytest.raises(WebInputError) as mismatch:
+        decode_pob_input(code, game="poe2")
+    assert (mismatch.value.code, mismatch.value.status_code) == ("game_mismatch", 400)
+    assert mismatch.value.params == {"expected": "poe2", "detected": "poe1"}
 
 
 @pytest.mark.skipif(not HAS_POE2, reason="PoE 2 checkout is not installed")

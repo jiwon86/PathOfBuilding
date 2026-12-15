@@ -75,6 +75,8 @@ export class ApiError extends Error {
   retryAfter?: number;
   details?: Record<string, unknown>;
   capacity?: Partial<ServerCapacity>;
+  params?: Record<string, unknown>;
+  traceId?: string;
 
   constructor(
     message: string,
@@ -83,6 +85,8 @@ export class ApiError extends Error {
     details?: Record<string, unknown>,
     retryAfter?: number,
     capacity?: Partial<ServerCapacity>,
+    params?: Record<string, unknown>,
+    traceId?: string,
   ) {
     super(message);
     this.name = "ApiError";
@@ -91,12 +95,34 @@ export class ApiError extends Error {
     this.details = details;
     this.retryAfter = retryAfter;
     this.capacity = capacity;
+    this.params = params;
+    this.traceId = traceId;
   }
 }
 
 /** 계산 슬롯이 모두 사용 중이라 거절된 요청(503 server_busy): 실패가 아니라 Retry-After만큼 기다릴 대상 */
 export function isServerBusyError(err: unknown): err is ApiError {
   return err instanceof ApiError && err.status === 503 && err.code === "server_busy";
+}
+
+/** 버그 제보 컨텍스트에 첨부할 안전한 오류 식별자만 추출한다(클립보드 원문·민감 본문 제외). */
+export function formatErrorDiagnostic(err: unknown): string | null {
+  if (err instanceof ApiError) {
+    const parts = [`HTTP ${err.status}`];
+    if (err.code) parts.push(`code=${err.code}`);
+    if (err.traceId) parts.push(`trace=${err.traceId}`);
+    const norm = err.details?.normalization as
+      | { blockCategory?: unknown; copyMode?: unknown; reasonCode?: unknown }
+      | undefined;
+    if (typeof norm?.blockCategory === "string") parts.push(`block=${norm.blockCategory}`);
+    else if (typeof norm?.reasonCode === "string") parts.push(`reason=${norm.reasonCode}`);
+    if (typeof norm?.copyMode === "string") parts.push(`copy=${norm.copyMode}`);
+    return parts.join(" ");
+  }
+  if (err instanceof Error) {
+    return `${err.name || "Error"}`;
+  }
+  return null;
 }
 
 // 429(요청 과다·대기열 만석) / 503(동시 접속자 포화) / 502·504 지연 등을 사용자 친화적으로 안내
@@ -117,12 +143,173 @@ export function formatItemNormalizationReason(
   return null;
 }
 
+export interface FormattedItemNormalizationError {
+  message: string;
+  lines: string[];
+}
+
+/** 아이템 클립보드 차단 사유를 복사 방식(copyMode)·차단 분류(blockCategory)에 맞춰 정확히 안내한다. */
+export function formatItemNormalizationError(
+  rawNorm: unknown,
+  isKo: boolean,
+  context: "equip" | "compare" = "equip",
+): FormattedItemNormalizationError {
+  const norm =
+    rawNorm && typeof rawNorm === "object"
+      ? (rawNorm as {
+          unresolvedLines?: unknown;
+          reasonCode?: unknown;
+          blockCategory?: unknown;
+          copyMode?: unknown;
+        })
+      : undefined;
+  const lines = Array.isArray(norm?.unresolvedLines)
+    ? norm.unresolvedLines.filter((v): v is string => typeof v === "string")
+    : [];
+  const reasonGuidance = formatItemNormalizationReason(
+    norm?.reasonCode ?? norm?.blockCategory,
+    isKo,
+  );
+  if (reasonGuidance) {
+    return { message: reasonGuidance, lines };
+  }
+
+  const category = typeof norm?.blockCategory === "string" ? norm.blockCategory : null;
+  const copyMode =
+    norm?.copyMode === "advanced" || norm?.copyMode === "basic" ? norm.copyMode : null;
+  const actionKo = context === "compare" ? "비교를 중단했습니다" : "장착을 중단했습니다";
+  const actionEn = context === "compare" ? "comparison was stopped" : "equipping was stopped";
+
+  if (category === "header_missing") {
+    return {
+      message: isKo
+        ? "아이템 종류와 희귀도 헤더가 빠져 있습니다. 게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요."
+        : "The item class and rarity header is missing. Hover over the item in game and copy the full tooltip with Ctrl+C or Ctrl+Alt+C.",
+      lines,
+    };
+  }
+  if (category === "unrecognized_base") {
+    return {
+      message: isKo
+        ? `이 아이템의 베이스 이름을 PoB 데이터에서 찾지 못해 ${actionKo}. 신규 패치 아이템이거나 인게임 복사가 일부 잘렸을 수 있습니다.`
+        : `Could not match this item's base type in Path of Building, so ${actionEn}. It may be a new patch item or a truncated copy.`,
+      lines,
+    };
+  }
+  if (category === "rune_conflict") {
+    return {
+      message: isKo
+        ? `홈에 장착된 룬·영혼핵 효과와 기본 옵션의 중복 여부를 확정할 수 없어 ${actionKo}.`
+        : `Socketed rune or soul core effects could not be disambiguated safely, so ${actionEn}.`,
+      lines,
+    };
+  }
+  if (category === "ambiguous_mod") {
+    const tipKo =
+      copyMode === "advanced"
+        ? "같은 한글 문구가 여러 효과에 해당해 추측 적용을 막았습니다. 기본 복사(Ctrl+C)로 다시 시도하거나 아래 옵션을 확인해 주세요."
+        : "같은 한글 문구가 여러 효과에 해당해 추측 적용을 막았습니다. 인게임에서 Ctrl+Alt+C로 복사해 다시 시도해 주세요.";
+    const tipEn =
+      copyMode === "advanced"
+        ? "One or more Korean lines match multiple modifiers and cannot be guessed safely. Try a basic Ctrl+C copy or review the lines below."
+        : "One or more Korean lines match multiple modifiers and cannot be guessed safely. Try copying with Ctrl+Alt+C in game.";
+    return { message: isKo ? tipKo : tipEn, lines };
+  }
+
+  // 이미 고급 복사(Ctrl+Alt+C)를 쓴 사용자에게 다시 Ctrl+Alt+C를 권하는 모순된 안내를 방지한다.
+  if (copyMode === "advanced") {
+    return {
+      message: isKo
+        ? `고급 복사(Ctrl+Alt+C) 중 일부 한글 옵션을 정확히 해석하지 못해 ${actionKo}. 기본 복사(Ctrl+C)로 다시 시도하거나 아래 미반영 옵션을 확인해 주세요.`
+        : `Some lines from the advanced copy (Ctrl+Alt+C) could not be normalized safely, so ${actionEn}. Try a basic Ctrl+C copy or check the lines below.`,
+      lines,
+    };
+  }
+  return {
+    message: isKo
+      ? `일부 한글 옵션을 정확히 해석하지 못해 ${actionKo}. 인게임에서 Ctrl+Alt+C로 복사해 다시 시도해 주세요.`
+      : `Some Korean item lines could not be normalized safely, so ${actionEn}. Try copying with Ctrl+Alt+C in game.`,
+    lines,
+  };
+}
+
+function traceSuffix(traceId: string | undefined, isKo: boolean): string {
+  if (!traceId) return "";
+  return isKo ? ` (추적 ID: ${traceId})` : ` (Ref: ${traceId})`;
+}
+
+function strParam(params: Record<string, unknown> | undefined, key: string): string {
+  const val = params?.[key];
+  return typeof val === "string" && val.trim() ? val.trim() : "";
+}
+
+function numParam(params: Record<string, unknown> | undefined, key: string): number | null {
+  const val = params?.[key];
+  return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+const RAW_INTERNAL_ERROR_RE =
+  /(Classes\/[\w/.-]+\.lua|In 'OnFrame':|stack traceback:|attempt to (?:index|call|perform)|Traceback \(most recent call last\))/i;
+
+function formatProviderUrlError(
+  provider: string,
+  kind: string,
+  isKo: boolean,
+): string {
+  if (provider === "poe.ninja") {
+    if (kind === "character") {
+      return isKo
+        ? "poe.ninja 캐릭터 페이지 주소는 직접 열 수 없습니다. 해당 페이지에서 PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요."
+        : "poe.ninja character page URLs cannot be imported directly. Copy the PoB share link or export code from that page instead.";
+    }
+    if (kind === "list") {
+      return isKo
+        ? "poe.ninja 빌드 목록 주소입니다. 원하는 캐릭터 페이지에서 PoB 공유 링크 또는 내보내기 코드를 복사해 붙여넣어 주세요."
+        : "That is a poe.ninja build list URL. Open a character page and copy its PoB share link or export code.";
+    }
+    return isKo
+      ? "poe.ninja 링크는 .../poe2/pob/<ID> 또는 .../poe1/pob/<ID> 형식이어야 합니다."
+      : "poe.ninja links must be in .../poe2/pob/<ID> or .../poe1/pob/<ID> format.";
+  }
+  if (provider === "pobb.in") {
+    return isKo
+      ? "pobb.in 링크 형식이 올바르지 않습니다. https://pobb.in/<ID> 형식으로 붙여넣어 주세요."
+      : "Invalid pobb.in link. Please paste a link like https://pobb.in/<ID>.";
+  }
+  if (provider === "poe2db.tw" || provider === "poedb.tw") {
+    return isKo
+      ? `${provider} 링크는 https://${provider}/pob/<ID> 형식이어야 합니다.`
+      : `${provider} links must be in https://${provider}/pob/<ID> format.`;
+  }
+  if (provider === "pob.codes") {
+    return isKo
+      ? "pob.codes 링크는 https://pob.codes/b/<ID> 형식이어야 합니다."
+      : "pob.codes links must be in https://pob.codes/b/<ID> format.";
+  }
+  if (provider === "maxroll.gg") {
+    return isKo
+      ? "Maxroll 링크는 https://maxroll.gg/poe2/pob/... 또는 https://maxroll.gg/poe/pob/... 형식이어야 합니다."
+      : "Maxroll links must be in https://maxroll.gg/poe2/pob/... or https://maxroll.gg/poe/pob/... format.";
+  }
+  if (provider) {
+    return isKo
+      ? `${provider} 링크 형식이 올바르지 않습니다. 공개된 PoB 공유 링크나 코드를 붙여넣어 주세요.`
+      : `Invalid ${provider} link format. Please paste a valid public PoB share link or export code.`;
+  }
+  return isKo
+    ? "외부 빌드 링크 형식이 올바르지 않습니다. 공개된 PoB 공유 링크나 코드를 확인해 주세요."
+    : "Invalid external build URL format. Please check the public PoB share link or code.";
+}
+
 export function formatApiError(err: unknown, isKo: boolean): string {
   if (err instanceof ApiError) {
     const waitSec =
       typeof err.retryAfter === "number" && Number.isFinite(err.retryAfter) && err.retryAfter > 0
         ? Math.ceil(err.retryAfter)
         : null;
+    const ref = traceSuffix(err.traceId, isKo);
+
+    // 1) 명시적 code 우선 분기 (HTTP 상태 코드만으로 서로 다른 장애를 뭉개지 않는다)
     if (err.code === "recommend_queue_full") {
       const cap = err.capacity;
       const capText =
@@ -139,7 +326,22 @@ export function formatApiError(err: unknown, isKo: boolean): string {
           ? `Build recommendation capacity is currently full${capText}. Please try again in ~${waitSec}s. (Tree, gear, and skill editing remain available.)`
           : `Build recommendation capacity is currently full${capText}. Please try again shortly. (Tree, gear, and skill editing remain available.)`;
     }
-    if (err.code === "server_busy" || err.status === 503) {
+    if (err.code === "session_store_unavailable") {
+      return isKo
+        ? `빌드 저장소에 일시적으로 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.${ref}`
+        : `Build storage is temporarily unavailable. Please try again shortly.${ref}`;
+    }
+    if (err.code === "item_dictionary_unavailable") {
+      return isKo
+        ? `아이템 번역 사전을 일시적으로 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.${ref}`
+        : `Item localization dictionary is temporarily unavailable. Please try again shortly.${ref}`;
+    }
+    if (err.code === "server_error") {
+      return isKo
+        ? `서버에서 요청을 처리하지 못했습니다. 잠시 후 다시 시도하거나 이 오류를 제보해 주세요.${ref}`
+        : `Server error while processing your request. Please try again or report this issue.${ref}`;
+    }
+    if (err.code === "server_busy") {
       return isKo
         ? waitSec
           ? `현재 PoB 계산 요청이 순간 몰려 잠시 대기 중입니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
@@ -147,6 +349,11 @@ export function formatApiError(err: unknown, isKo: boolean): string {
         : waitSec
           ? `PoB calculation slots are momentarily busy due to high traffic. Please try again in ~${waitSec}s.`
           : "PoB calculation slots are momentarily busy due to high traffic. Please try again shortly.";
+    }
+    if (err.code === "invalid_json_response") {
+      return isKo
+        ? "서버가 예상하지 못한 응답 형식(HTML 등)을 반환했습니다. 잠시 후 새로고침해 다시 시도해 주세요."
+        : "The server returned an unexpected non-JSON response. Please refresh and try again shortly.";
     }
     if (err.code === "account_suspended") {
       return isKo
@@ -162,6 +369,16 @@ export function formatApiError(err: unknown, isKo: boolean): string {
       return isKo
         ? "공유된 원본 빌드는 바로 캡처할 수 없습니다. 먼저 [내 빌드로 복제]한 뒤 스냅샷을 캡처해 주세요."
         : "Cannot capture a shared source build directly. Fork your own copy first, then capture.";
+    }
+    if (err.code === "session_read_only") {
+      return isKo
+        ? "공유된 원본 빌드는 직접 수정할 수 없습니다. 복사본으로 복제해 편집해 주세요."
+        : "Shared source builds are read-only. Fork a personal copy to edit.";
+    }
+    if (err.code === "origin_forbidden") {
+      return isKo
+        ? "보안 검증(요청 출처)이 통과하지 않아 요청이 차단되었습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요."
+        : "Request blocked by origin security check. Please refresh the page and try again.";
     }
     if (err.code === "guide_limit_reached") {
       return isKo
@@ -181,41 +398,125 @@ export function formatApiError(err: unknown, isKo: boolean): string {
         ? "빌드 스냅샷 크기가 제한을 초과했습니다."
         : "Captured build snapshot exceeds the maximum allowed size.";
     }
-    if (err.code === "session_read_only" || err.status === 403) {
-      return isKo
-        ? "공유된 원본 빌드는 직접 수정할 수 없습니다. 복사본으로 복제해 편집해 주세요."
-        : "Shared source builds are read-only. Fork a personal copy to edit.";
-    }
     if (err.code === "user_build_limit_reached") {
       return isKo
         ? err.message
         : "You have reached your account build storage limit. Please delete an unused build and try again.";
     }
     if (err.code === "item_normalization_blocked") {
-      const norm = err.details?.normalization as
-        | { unresolvedLines?: unknown; reasonCode?: unknown }
-        | undefined;
-      const reasonGuidance = formatItemNormalizationReason(norm?.reasonCode, isKo);
-      if (reasonGuidance) return reasonGuidance;
-      const unresolved = Array.isArray(norm?.unresolvedLines)
-        ? norm.unresolvedLines.filter((v): v is string => typeof v === "string").slice(0, 3)
-        : [];
-      const suffix = unresolved.length > 0 ? ` (${unresolved.join(", ")})` : "";
+      const formatted = formatItemNormalizationError(err.details?.normalization, isKo, "equip");
+      const preview = formatted.lines.slice(0, 3);
+      const suffix = preview.length > 0 ? ` (${preview.join(", ")})` : "";
+      return `${formatted.message}${suffix}`;
+    }
+    if (err.code === "invalid_item_base" || err.code === "invalid_item") {
       return isKo
-        ? `일부 한글 옵션을 정확히 해석하지 못해 장착을 중단했습니다${suffix}. 인게임에서 Ctrl+Alt+C로 복사해 다시 시도해 주세요.`
-        : `Some Korean item lines could not be normalized safely${suffix}. Try copying with Ctrl+Alt+C in game.`;
+        ? "PoB가 이 아이템의 베이스를 인식하지 못했습니다. 인게임에서 아이템 전체를 Ctrl+C 또는 Ctrl+Alt+C로 복사했는지 확인해 주세요."
+        : "Path of Building does not recognise this item's base type. Check that you copied the full item in game with Ctrl+C or Ctrl+Alt+C.";
+    }
+    if (err.code === "invalid_share_code") {
+      return isKo
+        ? "유효한 PoB 공유 코드가 아닙니다. 코드 앞뒤가 잘리지 않았는지 확인하고 전체를 다시 복사해 붙여넣어 주세요."
+        : "Invalid PoB share code. Please make sure the full code was copied without missing characters.";
+    }
+    if (err.code === "unsupported_url_host") {
+      return isKo
+        ? "지원하지 않는 외부 URL입니다. pobb.in, poe.ninja(/pob), maxroll.gg(/pob), poe2db.tw(/pob), pob.codes, pastebin.com, rentry.co 링크나 PoB 공유 코드를 붙여넣어 주세요."
+        : "Unsupported external URL. Please paste a pobb.in, poe.ninja (/pob), maxroll.gg (/pob), poe2db.tw (/pob), pob.codes, pastebin.com, rentry.co link, or a PoB share code.";
+    }
+    if (err.code === "unsupported_guide_url") {
+      const provider = strParam(err.params, "provider");
+      if (provider === "maxroll.gg") {
+        return isKo
+          ? "Maxroll 플래너/가이드 웹 주소는 직접 가져올 수 없습니다. Maxroll 페이지에서 PoB 코드를 복사하거나 'Export Build Planner (.build)' 파일을 내려받아 첨부해 주세요."
+          : "Maxroll planner/guide web URLs cannot be imported directly. Copy the PoB code from Maxroll or attach an exported '.build' file.";
+      }
+      if (provider === "mobalytics.gg") {
+        return isKo
+          ? "Mobalytics 가이드 URL은 독자 포맷이라 직접 열 수 없습니다. 가이드 내 pobb.in/PoB 코드를 붙여넣거나 'Download Build File (.build)' 파일을 첨부해 주세요."
+          : "Mobalytics guide URLs use a proprietary format and cannot be imported directly. Paste the PoB/pobb.in code or attach a '.build' file.";
+      }
+      return isKo
+        ? `${provider || "해당 사이트"} 가이드 주소는 직접 가져올 수 없습니다. 페이지 내 PoB 공유 코드나 .build 파일을 사용해 주세요.`
+        : `${provider || "This site"}'s guide URL cannot be imported directly. Please use a PoB share code or '.build' file instead.`;
+    }
+    if (err.code === "invalid_provider_url") {
+      return formatProviderUrlError(
+        strParam(err.params, "provider"),
+        strParam(err.params, "kind"),
+        isKo,
+      );
+    }
+    if (err.code === "upstream_fetch_failed") {
+      const provider = strParam(err.params, "provider") || (isKo ? "외부 사이트" : "external host");
+      const upStatus = numParam(err.params, "upstreamStatus");
+      if (upStatus !== null) {
+        return isKo
+          ? `${provider}에서 빌드를 가져오지 못했습니다 (HTTP ${upStatus}). 공개된 링크인지 확인하거나 잠시 후 다시 시도해 주세요.${ref}`
+          : `Failed to fetch build from ${provider} (HTTP ${upStatus}). Verify the link is public or try again shortly.${ref}`;
+      }
+      return isKo
+        ? `${provider} 응답이 지연되거나 연결할 수 없어 빌드를 가져오지 못했습니다. 잠시 후 다시 시도하거나 PoB 코드를 직접 붙여넣어 주세요.${ref}`
+        : `Could not reach ${provider} to fetch the build. Try again shortly or paste the PoB export code directly.${ref}`;
+    }
+    if (err.code === "invalid_build_file") {
+      return isKo
+        ? "유효한 .build 또는 PoB XML 파일이 아닙니다. 파일이 손상되지 않았는지 확인하고 다시 첨부해 주세요."
+        : "Invalid '.build' or PoB XML file. Please verify the file is intact and try attaching it again.";
+    }
+    if (err.code === "import_too_large" || err.status === 413) {
+      return isKo
+        ? "빌드 코드 또는 파일 크기가 허용 한도를 초과했습니다."
+        : "The build code or file exceeds the maximum allowed size.";
+    }
+    if (err.code === "game_mismatch") {
+      const expected = strParam(err.params, "expected").toUpperCase();
+      const detected = strParam(err.params, "detected").toUpperCase();
+      if (expected && detected) {
+        return isKo
+          ? `선택한 게임(${expected})과 입력한 빌드의 게임(${detected})이 서로 다릅니다. 게임 선택을 [자동] 또는 ${detected}로 바꿔 다시 시도해 주세요.`
+          : `Selected game (${expected}) does not match the build's game (${detected}). Switch game selection to Auto or ${detected} and try again.`;
+      }
+      return isKo
+        ? "선택한 게임과 입력한 빌드의 게임이 일치하지 않습니다. 게임 선택을 [자동]으로 바꿔 다시 시도해 주세요."
+        : "The selected game does not match the imported build. Switch to Auto detection and try again.";
+    }
+    if (err.code === "build_load_failed") {
+      if (err.status >= 500) {
+        return isKo
+          ? `빌드를 계산 엔진에 불러오는 중 내부 오류가 발생했습니다. 잠시 후 다시 시도하거나 이 오류를 제보해 주세요.${ref}`
+          : `An internal engine error occurred while loading this build. Please try again or report this issue.${ref}`;
+      }
+      return isKo
+        ? `빌드 데이터 형식이 현재 PoB 버전과 맞지 않아 불러오지 못했습니다. 최신 PoB에서 다시 내보낸 코드인지 확인해 주세요.${ref}`
+        : `This build data could not be loaded by the current PoB engine. Check that it was exported from a compatible PoB version.${ref}`;
+    }
+    if (err.code === "engine_internal_error" || err.code === "internal") {
+      return isKo
+        ? `PoB 계산 엔진 처리 중 내부 오류가 발생했습니다. 잠시 후 다시 시도하거나 이 오류를 제보해 주세요.${ref}`
+        : `An internal PoB engine error occurred. Please try again shortly or report this issue.${ref}`;
+    }
+    if (err.code === "session_not_found") {
+      return isKo
+        ? "빌드 세션을 찾을 수 없거나 만료되었습니다."
+        : "Build session not found or expired.";
+    }
+    if (err.code === "invalid_input") {
+      // 한국어 모드에서는 룬 검증·시세 입력 등 서버가 제공한 안전한 한국어 상세 안내를 그대로 보존한다.
+      if (
+        isKo &&
+        err.message &&
+        /[가-힣]/.test(err.message) &&
+        !RAW_INTERNAL_ERROR_RE.test(err.message)
+      ) {
+        return err.message;
+      }
+      return isKo
+        ? "입력 형식이 올바르지 않습니다. 입력 내용을 확인하고 다시 시도해 주세요."
+        : "Invalid request input. Please check your input and try again.";
     }
     if (err.code === "auth_required" || err.status === 401) {
       return isKo ? "Google 로그인이 필요합니다." : "Please sign in with Google first.";
-    }
-    if (err.status === 429) {
-      return isKo
-        ? waitSec
-          ? `짧은 시간에 요청이 많아 잠시 제한되었습니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
-          : "짧은 시간에 요청이 많아 잠시 제한되었습니다. 잠시 후 다시 시도해 주세요."
-        : waitSec
-          ? `Too many requests in a short time. Please try again in ~${waitSec}s.`
-          : "Too many requests in a short time. Please try again shortly.";
     }
     if (
       err.code === "recommend_job_not_found" ||
@@ -227,14 +528,66 @@ export function formatApiError(err: unknown, isKo: boolean): string {
         ? "이전 빌드 추천 작업이 만료되었거나 서버 업데이트로 초기화되었습니다. 추천을 다시 실행해 주세요."
         : "This build recommendation job expired or was reset by a server update. Please run the recommendation again.";
     }
+
+    // 2) HTTP 상태 코드 일반 폴백 (code가 없는 경우에만 적용)
+    if (err.status === 403) {
+      return isKo
+        ? "이 요청을 수행할 권한이 없습니다. 페이지를 새로고침하거나 로그인 상태를 확인해 주세요."
+        : "You do not have permission to perform this action. Please refresh or check your sign-in status.";
+    }
+    if (err.status === 429) {
+      return isKo
+        ? waitSec
+          ? `짧은 시간에 요청이 많아 잠시 제한되었습니다. 약 ${waitSec}초 후 다시 시도해 주세요.`
+          : "짧은 시간에 요청이 많아 잠시 제한되었습니다. 잠시 후 다시 시도해 주세요."
+        : waitSec
+          ? `Too many requests in a short time. Please try again in ~${waitSec}s.`
+          : "Too many requests in a short time. Please try again shortly.";
+    }
+    if (err.status === 503) {
+      return isKo
+        ? waitSec
+          ? `서버가 일시적으로 혼잡합니다. 약 ${waitSec}초 후 다시 시도해 주세요.${ref}`
+          : `서버가 일시적으로 혼잡합니다. 잠시 후 다시 시도해 주세요.${ref}`
+        : waitSec
+          ? `The server is temporarily busy. Please try again in ~${waitSec}s.${ref}`
+          : `The server is temporarily busy. Please try again shortly.${ref}`;
+    }
     if (err.status === 502 || err.status === 504) {
       return isKo
-        ? "서버 응답이 지연되고 있습니다. 접속자가 몰린 상태일 수 있으니 잠시 후 다시 시도해 주세요."
-        : "The server took too long to respond. Please try again shortly.";
+        ? `서버 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요.${ref}`
+        : `The server took too long to respond. Please try again shortly.${ref}`;
+    }
+    if (err.status >= 500) {
+      return isKo
+        ? `서버에서 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.${ref}`
+        : `Server error while processing your request. Please try again shortly.${ref}`;
+    }
+
+    // 3) 원시 내부 오류·영문/한국어 혼재 메시지 방어 필터
+    const msg = err.message || "";
+    if (RAW_INTERNAL_ERROR_RE.test(msg)) {
+      return isKo
+        ? `빌드 처리 중 내부 엔진 오류가 발생했습니다. 잠시 후 다시 시도하거나 오류를 제보해 주세요.${ref}`
+        : `An internal engine error occurred while processing the build. Please try again or report this issue.${ref}`;
+    }
+    if (/invalid PoB share code|incomplete or trailing data in PoB share code/i.test(msg)) {
+      return isKo
+        ? "유효한 PoB 공유 코드가 아닙니다. 코드 전체가 올바르게 복사되었는지 확인해 주세요."
+        : "Invalid PoB share code. Please verify that the complete share code was copied.";
+    }
+    if (/Path of Building does not recognise the base type/i.test(msg)) {
+      return isKo
+        ? "PoB가 이 아이템의 베이스를 인식하지 못했습니다. 인게임에서 아이템 전체를 복사했는지 확인해 주세요."
+        : "Path of Building does not recognise this item's base type.";
+    }
+    if (/interactive worker slots are in use/i.test(msg)) {
+      return isKo
+        ? "현재 PoB 계산 요청이 몰려 잠시 대기 중입니다. 잠시 후 다시 시도해 주세요."
+        : "PoB calculation slots are momentarily busy. Please try again shortly.";
     }
     if (!isKo) {
       // ENG 모드에서 서버 기본 한국어 오류 문구가 그대로 노출되지 않도록 주요 안내를 영어로 변환
-      const msg = err.message;
       if (msg.includes("pobb.in 뿐입니다")) {
         return "Only pobb.in URLs are supported right now. Please paste a pobb.in link, PoB share code, or XML file.";
       }
@@ -245,19 +598,31 @@ export function formatApiError(err: unknown, isKo: boolean): string {
         return "Build session not found or expired.";
       }
       if (msg.includes("서버에서 요청을 처리하지 못했습니다")) {
-        return "Server error while processing your request. Please try again.";
+        return `Server error while processing your request. Please try again.${ref}`;
       }
       if (msg.includes("빌드 저장소를 사용할 수 없습니다")) {
-        return "Build storage is temporarily unavailable. Please try again shortly.";
+        return `Build storage is temporarily unavailable. Please try again shortly.${ref}`;
       }
       const httpMatch = /^요청 실패 \(HTTP (\d+)\)$/.exec(msg);
       if (httpMatch) {
-        return `Request failed (HTTP ${httpMatch[1]}).`;
+        return `Request failed (HTTP ${httpMatch[1]}).${ref}`;
       }
+      // 남은 미매핑 한국어 메시지가 ENG 모드에 그대로 새는 것을 방지한다.
+      if (/[가-힣]/.test(msg)) {
+        return `Request failed (HTTP ${err.status}). Please check your input and try again.${ref}`;
+      }
+    }
+    return ref && !msg.includes(err.traceId ?? "") ? `${msg}${ref}` : msg;
+  }
+  if (err instanceof Error) {
+    if (RAW_INTERNAL_ERROR_RE.test(err.message)) {
+      return isKo
+        ? "요청 처리 중 예기치 않은 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+        : "An unexpected error occurred while processing your request. Please try again.";
     }
     return err.message;
   }
-  return err instanceof Error ? err.message : String(err);
+  return String(err);
 }
 
 export type SessionAccess = "owner" | "shared";
@@ -266,6 +631,7 @@ export type SessionForkListener = (
   sourceSid: string,
   forked: BuildState,
   applied?: BuildState,
+  editFailed?: boolean,
 ) => void;
 
 const sessionAccessMap = new Map<string, SessionAccess>();
@@ -322,8 +688,8 @@ function recordSessionAccess(res: Response, data: unknown): void {
 
 export async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, { credentials: "same-origin", ...init });
-  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     const headerRetry = Number(res.headers.get("Retry-After") ?? "");
     const bodyRetry =
       typeof data.retryAfter === "number"
@@ -337,7 +703,9 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
         ? headerRetry
         : undefined;
     throw new ApiError(
-      data.error || `요청 실패 (HTTP ${res.status})`,
+      typeof data.error === "string" && data.error.trim()
+        ? data.error
+        : `요청 실패 (HTTP ${res.status})`,
       res.status,
       typeof data.code === "string" ? data.code : undefined,
       data.details && typeof data.details === "object"
@@ -347,6 +715,24 @@ export async function requestJson<T>(url: string, init?: RequestInit): Promise<T
       data.capacity && typeof data.capacity === "object"
         ? (data.capacity as Partial<ServerCapacity>)
         : undefined,
+      data.params && typeof data.params === "object"
+        ? (data.params as Record<string, unknown>)
+        : undefined,
+      typeof data.traceId === "string" && data.traceId.trim() ? data.traceId.trim() : undefined,
+    );
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  let data: unknown;
+  try {
+    // 200 OK여도 프록시 HTML 오류 페이지 등 비JSON 본문을 빈 객체 성공으로 오인하지 않는다.
+    data = await res.json();
+  } catch {
+    throw new ApiError(
+      "서버가 예상하지 못한 응답 형식(HTML 등)을 반환했습니다.",
+      res.status,
+      "invalid_json_response",
     );
   }
   recordSessionAccess(res, data);
@@ -379,10 +765,10 @@ async function mutateSession<T extends BuildState>(
     const forked = await requestFork(effectiveSid);
     try {
       const result = await run(forked.sessionId, forked);
-      sessionForkListener?.(effectiveSid, forked, result);
+      sessionForkListener?.(effectiveSid, forked, result, false);
       return result;
     } catch (err) {
-      sessionForkListener?.(effectiveSid, forked);
+      sessionForkListener?.(effectiveSid, forked, undefined, true);
       throw err;
     }
   }
@@ -395,10 +781,10 @@ async function mutateSession<T extends BuildState>(
       const forked = await requestFork(effectiveSid);
       try {
         const result = await run(forked.sessionId, forked);
-        sessionForkListener?.(effectiveSid, forked, result);
+        sessionForkListener?.(effectiveSid, forked, result, false);
         return result;
       } catch (retryErr) {
-        sessionForkListener?.(effectiveSid, forked);
+        sessionForkListener?.(effectiveSid, forked, undefined, true);
         throw retryErr;
       }
     }

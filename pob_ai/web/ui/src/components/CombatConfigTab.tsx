@@ -25,7 +25,7 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
-import { ApiError, api } from "../api";
+import { ApiError, api, formatApiError } from "../api";
 import { TabDetailSurface, useCompactWorkspace } from "./TabDetailSurface";
 import {
   QUEST_REWARDS_SECTION,
@@ -402,7 +402,7 @@ const ConfigOptionTooltipPopover: React.FC<{
         setMtError(t("번역 결과를 가져오지 못했습니다.", "Translation unavailable."));
       }
     } catch (e) {
-      setMtError(e instanceof Error ? e.message : String(e));
+      setMtError(formatApiError(e, isKo));
     } finally {
       setMtLoading(false);
     }
@@ -1014,7 +1014,7 @@ export const CombatConfigTab: React.FC<Props> = ({
           {
             blockIndex: 0,
             lineNumber: 1,
-            text: err instanceof Error ? err.message : String(err),
+            text: formatApiError(err, isKo),
           },
         ]);
       }
@@ -1045,7 +1045,7 @@ export const CombatConfigTab: React.FC<Props> = ({
           {
             blockIndex: 0,
             lineNumber: 1,
-            text: err instanceof Error ? err.message : String(err),
+            text: formatApiError(err, isKo),
           },
         ]);
       }

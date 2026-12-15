@@ -11,9 +11,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 import zlib
 
+import pytest
 from starlette.testclient import TestClient
 
 from pob_ai.engine import Engine
+from pob_ai.engine.errors import EngineCommandError, EngineStartupError
 from pob_ai.web import create_app
 from pob_ai.web.admin_analytics import AnalyticsStore
 from pob_ai.web.admin_error_logs import (
@@ -25,7 +27,9 @@ from pob_ai.web.admin_error_logs import (
     snapshot_forensics,
 )
 from pob_ai.web.auth_api import GoogleIdentity, GoogleOAuthConfig
+from pob_ai.web.item_clipboard_normalizer import NORMALIZER_RELEASE
 from pob_ai.web.session_store import SessionStore
+from pob_ai.web.sessions import WebSessionManager
 
 ADMIN = "/api/admin"
 ORIGIN = "https://testserver"
@@ -179,6 +183,7 @@ def test_error_log_store_query_counts_and_privacy(tmp_path: Path) -> None:
         "importAnomalies24h": 1,
         "clientErrors24h": 0,
         "capacityBusy24h": 0,
+        "botProbes24h": 0,
     }
 
     res_all = store.query_error_logs(hours=24, now=base)
@@ -479,6 +484,14 @@ def test_admin_errors_http_auth_live_capture_and_session_anomalies(
 
         missing_sess = user_client.get("/api/sessions/doesnotexist")
         assert missing_sess.status_code == 404
+        assert missing_sess.json()["code"] == "session_not_found"
+        assert "doesnotexist" not in missing_sess.text
+        forbidden = user_client.post(
+            "/api/sessions/doesnotexist/claim",
+            headers={"Origin": "https://another.invalid"},
+        )
+        assert forbidden.status_code == 403
+        assert forbidden.json()["code"] == "origin_forbidden"
 
         created = user_client.post("/api/sessions/new", json={"game": "poe2"})
         assert created.status_code == 201
@@ -1006,6 +1019,7 @@ def test_blocked_item_pastes_return_reasons_without_logging_clipboard(
         for action, payload, reason in (
             ("equip", {"slot": "Ring 1", "raw": partial}, "partial_item_copy"),
             ("compare-slots", {"raw": stat}, "single_mod_line"),
+            ("equip", {"slot": "PrivateSlot", "raw": stat}, "single_mod_line"),
         ):
             response = client.post(f"/api/sessions/{sid}/items/{action}", json=payload)
             assert response.status_code == 400
@@ -1013,6 +1027,8 @@ def test_blocked_item_pastes_return_reasons_without_logging_clipboard(
             assert body["code"] == "item_normalization_blocked"
             normalization = body["details"]["normalization"]
             assert normalization["reasonCode"] == reason
+            assert normalization["blockCategory"] == reason
+            assert normalization["copyMode"] == "basic"
             assert normalization["unresolvedLines"] == payload["raw"].splitlines()
 
     with closing(sqlite3.connect(sessions / "analytics.sqlite3")) as db:
@@ -1020,18 +1036,32 @@ def test_blocked_item_pastes_return_reasons_without_logging_clipboard(
             "SELECT feature, message, detail_json FROM error_logs "
             "WHERE code = 'item_normalization_blocked' ORDER BY id"
         ).fetchall()
-    assert [row[0] for row in rows] == ["item_equip", "item_compare_slots"]
+    assert [row[0] for row in rows] == [
+        "item_equip",
+        "item_compare_slots",
+        "item_equip",
+    ]
+    assert json.loads(rows[0][2])["slot"] == "Ring 1"
+    assert "slot" not in json.loads(rows[2][2])
     for (_, message, detail_json), reason, count in zip(
         rows,
-        ("partial_item_copy", "single_mod_line"),
-        (len(partial.splitlines()), 1),
+        ("partial_item_copy", "single_mod_line", "single_mod_line"),
+        (len(partial.splitlines()), 1, 1),
         strict=True,
     ):
         detail = json.loads(detail_json or "{}")
         assert detail["reasonCode"] == reason
+        assert detail["blockCategory"] == reason
+        assert detail["copyMode"] == "basic"
+        assert detail["release"] == NORMALIZER_RELEASE
         assert detail["unresolvedCount"] == count
         assert "unresolvedLines" not in detail
-        for marker in ("PrivateClipboardRing", "PrivateItemIdentifier", stat):
+        for marker in (
+            "PrivateClipboardRing",
+            "PrivateItemIdentifier",
+            "PrivateSlot",
+            stat,
+        ):
             assert marker not in message and marker not in str(detail)
 
 
@@ -1039,13 +1069,18 @@ def test_invalid_import_logs_keep_only_approved_provider(tmp_path: Path) -> None
     sessions = tmp_path / "sessions"
     app = create_app(session_store_dir=sessions)
     with TestClient(app, base_url=ORIGIN) as client:
-        for url in (
-            "https://poe.ninja/poe2/builds/league/character/priv-account/priv-name?x=priv-query",
-            "https://priv-host.invalid/pob/priv-id",
-            "https://pobb.in/priv-invalid-id!",
+        for url, code in (
+            (
+                "https://poe.ninja/poe2/builds/league/character/priv-account/priv-name?x=priv-query",
+                "invalid_provider_url",
+            ),
+            ("https://priv-host.invalid/pob/priv-id", "unsupported_url_host"),
+            ("https://pobb.in/priv-invalid-id!", "invalid_provider_url"),
         ):
             response = client.post("/api/sessions/import", json={"url": url})
             assert response.status_code == 400
+            assert response.json()["code"] == code
+            assert "priv-" not in response.text
 
     with closing(sqlite3.connect(sessions / "analytics.sqlite3")) as db:
         rows = db.execute(
@@ -1060,3 +1095,111 @@ def test_invalid_import_logs_keep_only_approved_provider(tmp_path: Path) -> None
     for message, detail_json in rows:
         assert "priv-" not in message
         assert "priv-" not in (detail_json or "")
+
+
+@pytest.mark.parametrize(
+    ("failure", "status", "code"),
+    [
+        (
+            EngineCommandError("internal", "PrivateEngine", {"path": "PrivateDump"}),
+            500,
+            "engine_internal_error",
+        ),
+        (EngineStartupError("PrivateEngine"), 500, "engine_internal_error"),
+        (
+            EngineCommandError(
+                "build_load_failed",
+                "In 'OnFrame': PrivateTree.lua:1305: attempt to index local 'circle1' (a nil value)",
+            ),
+            500,
+            "build_load_failed",
+        ),
+        (
+            EngineCommandError(
+                "build_load_failed", "the build targets game version PrivateVersion"
+            ),
+            400,
+            "build_load_failed",
+        ),
+        (sqlite3.OperationalError("PrivateDatabase"), 503, "session_store_unavailable"),
+        (RuntimeError("PrivateException"), 500, "server_error"),
+    ],
+)
+def test_import_errors_keep_diagnostics_private_and_correlate_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception,
+    status: int,
+    code: str,
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise failure
+
+    monkeypatch.setattr(WebSessionManager, "create_state_from_xml", fail)
+    app = create_app(session_store_dir=tmp_path, public_mode=True)
+    with TestClient(app, base_url=ORIGIN, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/sessions/import",
+            json={"xml": "<PathOfBuilding><Build/></PathOfBuilding>"},
+        )
+    assert response.status_code == status, response.text
+    body = response.json()
+    assert body["code"] == code and body["error"]
+    assert response.headers["cache-control"] == "no-store"
+    assert "Private" not in response.text and "details" not in body
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        (row,) = db.execute(
+            "SELECT category, code, message, detail_json FROM error_logs"
+        ).fetchall()
+    assert "Private" not in str(row)
+    if status >= 500:
+        assert row[0] == "server_error"
+        assert body["traceId"] and body["traceId"] == json.loads(row[3])["traceId"]
+    else:
+        assert row[0] == "client_error"
+        assert "traceId" not in body
+
+
+def test_item_base_rejection_and_tree_engine_failure_are_distinct(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(
+        session_store_dir=tmp_path,
+        engine_factory=lambda game: Engine(game=game, workers=1),
+    )
+    with TestClient(app, base_url=ORIGIN) as client:
+        created = client.post("/api/sessions/new", json={"game": "poe2"})
+        assert created.status_code == 201
+        url = f"/api/sessions/{created.json()['sessionId']}"
+        rejected = client.post(
+            url + "/items/compare-slots", json={"raw": "Rarity: NORMAL\nNo Such Helmet"}
+        )
+        assert rejected.status_code == 400
+        assert rejected.json()["code"] == "invalid_item_base"
+        assert "does not recognise" not in rejected.text
+
+        def fail(*args: Any, **kwargs: Any) -> None:
+            raise EngineCommandError(
+                "engine_error",
+                "PrivateTreeFailure",
+                {"opIndex": 1, "path": "PrivatePath"},
+            )
+
+        monkeypatch.setattr(WebSessionManager, "edit", fail)
+        failed = client.post(
+            url + "/tree/batch",
+            json={"expectedRevision": 0, "ops": [{"action": "allocate", "nodeId": 1}]},
+        )
+        assert failed.status_code == 500
+        assert failed.json()["code"] == "engine_internal_error"
+        assert "details" not in failed.json() and "Private" not in failed.text
+
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        item, tree = db.execute(
+            "SELECT category, code, message, detail_json FROM error_logs ORDER BY id"
+        ).fetchall()
+    assert item[:2] == ("item_error", "invalid_item_base")
+    assert "No Such Helmet" not in str(item)
+    assert tree[:2] == ("server_error", "engine_internal_error")
+    assert json.loads(tree[3])["traceId"] == failed.json()["traceId"]
+    assert "Private" not in str(tree)

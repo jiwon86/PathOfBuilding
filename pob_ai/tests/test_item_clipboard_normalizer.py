@@ -62,6 +62,7 @@ def test_normal_copy(normalizer: ItemClipboardNormalizer, game: GameId) -> None:
     result = normalizer.normalize(game, raw)
     assert result["detectedLang"] == "ko"
     assert result["status"] == "ok"
+    assert "copyMode" not in result and "blockCategory" not in result
     requires = (
         "Requires: Level 48, 23 Dex"
         if game == "poe2"
@@ -720,6 +721,7 @@ def test_ordinary_copy_requires_one_matching_affix(
     ("base", "header", "roll", "value"),
     [
         ("호박 목걸이", "", "22", "22"),
+        ("호박 목걸이", "", "22(20-24)", "22"),
         (
             "포대 활",
             '{ 접미어 속성 부여 "- 재난" (등급: 4) — 공격, 치명타 }\n',
@@ -1207,6 +1209,7 @@ def test_unrecognized_advanced_metadata_still_requires_unique_evidence(
     unknown = raw.replace("윤이 나는", "미등록 접두어")
     partial = normalizer.normalize("poe2", unknown)
     assert partial["status"] == "partial"
+    assert "copyMode" not in partial and "blockCategory" not in partial
     assert partial["unresolvedLines"] == [unknown.splitlines()[-2]]
     assert partial["normalizedRaw"].endswith(
         "Adds 2(2-3) to 4(4-6) Physical Damage to Attacks"
@@ -1216,6 +1219,8 @@ def test_unrecognized_advanced_metadata_still_requires_unique_evidence(
         ambiguous["status"] == "blocked"
         and ambiguous["lines"][-1]["status"] == "ambiguous"
     )
+    assert ambiguous["blockCategory"] == "ambiguous_mod"
+    assert ambiguous["copyMode"] == "advanced"
 
 
 @pytest.mark.parametrize(
@@ -1331,6 +1336,43 @@ def test_invalid_class_or_base(normalizer: ItemClipboardNormalizer) -> None:
 
 
 @pytest.mark.parametrize(
+    ("raw", "category", "mode"),
+    [
+        ("희귀도: 희귀\n죽음의 매듭", "header_missing", "basic"),
+        ("미등록 옵션 +3", "header_missing", "basic"),
+        (
+            _RARE.replace("루비 반지", "미지의 반지") + "\n미확인 효과 +2",
+            "unrecognized_base",
+            "basic",
+        ),
+        (_RARE + "\n화염 저항 25%", "ambiguous_mod", "basic"),
+        (_RARE + "\n미확인 효과 15~26 (enchant)", "unrecognized_mod", "basic"),
+        (_RARE + "\n미확인 효과 8.9(8-10)%", "unrecognized_mod", "advanced"),
+        (_RARE + "\n{ 접두어 속성 }\n미확인 효과 +5", "unrecognized_mod", "advanced"),
+        (_RARE + "\n카오스 피해: 28-64 (cold)", "unrecognized_property", "basic"),
+        (_RARE + "\n알 수 없는 속성: 25", "unrecognized_property", "basic"),
+        (_RARE + "\n화염 저항 +20% (룬)", "rune_conflict", "basic"),
+        (_RARE + "\n{ Rune Modifier }\n화염 저항 +20%", "rune_conflict", "advanced"),
+        (" ", "other", "basic"),
+        (
+            "You cannot use this item. Its stats will be ignored.",
+            "header_missing",
+            "basic",
+        ),
+    ],
+)
+def test_blocked_copy_diagnostics(
+    normalizer: ItemClipboardNormalizer, raw: str, category: str, mode: str
+) -> None:
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "blocked" and result["normalizedRaw"] is None
+    assert result["blockCategory"] == category
+    assert result["copyMode"] == mode
+    assert "reasonCode" not in result
+    assert [line["original"] for line in result["lines"]] == raw.splitlines()
+
+
+@pytest.mark.parametrize(
     ("raw", "reason"),
     [
         (
@@ -1354,6 +1396,8 @@ def test_headerless_copy_reason_preserves_blocked_input(
     result = normalizer.normalize("poe2", raw)
     assert result["status"] == "blocked" and result["normalizedRaw"] is None
     assert result["reasonCode"] == reason
+    assert result["blockCategory"] == reason
+    assert result["copyMode"] == "basic"
     assert [line["original"] for line in result["lines"]] == raw.splitlines()
     assert result["unresolvedLines"] == [s for s in raw.splitlines() if s.strip()]
     first = next(line for line in result["lines"] if line["original"].strip())

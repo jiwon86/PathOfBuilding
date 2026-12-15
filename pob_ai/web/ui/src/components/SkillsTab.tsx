@@ -606,7 +606,7 @@ export const SkillsTab: React.FC<Props> = ({
         setHoverGem((prev) => prev?.key === cacheKey ? { ...prev, ...entry, loading: false } : prev);
       }).catch((err) => {
         if (!controller.signal.aborted) setHoverGem((prev) => prev?.key === cacheKey
-          ? { ...prev, loading: false, previewError: err instanceof Error ? err.message : String(err) } : prev);
+          ? { ...prev, loading: false, previewError: formatApiError(err, isKo) } : prev);
       }).finally(() => { if (previewRequest.current === request) previewRequest.current = null; });
     };
     // 터치 상세는 즉시 연다. 마우스로 목록을 훑을 때는 160ms 머문 후보만 서버에 요청한다.

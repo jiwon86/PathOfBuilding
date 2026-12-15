@@ -12,7 +12,7 @@ import {
   Lock,
   ShieldAlert,
 } from "lucide-react";
-import { api } from "../api";
+import { api, formatApiError } from "../api";
 import calcsAuditBgUrl from "../assets/calcs/calcs-audit-bg.webp";
 import calcsHeroBgUrl from "../assets/calcs/calcs-hero-bg.webp";
 import {
@@ -309,7 +309,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState; readOnly?: boolean 
       })
       .catch((e: unknown) => {
         if (ac.signal.aborted) return;
-        setImpactErr(e instanceof Error ? e.message : String(e));
+        setImpactErr(formatApiError(e, isKo));
         setImpactLoading(false);
       });
     return () => ac.abort();
@@ -414,7 +414,7 @@ export const CalcsDiagnoseTab: React.FC<{ state: BuildState; readOnly?: boolean 
     try {
       setDiag(await api.diagnose(state.sessionId));
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(formatApiError(e, isKo));
     } finally {
       setLoading(false);
     }

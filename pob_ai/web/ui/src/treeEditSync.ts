@@ -43,6 +43,7 @@ interface TreeEditSyncParams {
   isKo: boolean;
   onServerState: (next: BuildState) => void;
   onError: (msg: string | null) => void;
+  onReloadFailed?: (sessionId: string, err: unknown) => void;
   onSingleToggle: (
     node: TreeLayoutNode,
     currentlyAllocated: boolean,
@@ -64,6 +65,8 @@ interface TreeEditSync {
   resetTreeSync: () => void;
   /** 공유 세션이 첫 편집 시 복사본으로 전환되면 기존 세션 ID를 새 세션 ID로 인계한다. */
   adoptForkedSession: (fromSid: string, toSid: string) => void;
+  /** 동기화 불일치·저장 미확정 상태에서 서버 최신 빌드를 수동으로 다시 불러온다. */
+  reloadFromServer: () => Promise<boolean>;
 }
 
 interface Click {
@@ -99,6 +102,7 @@ interface Host {
   isKo(): boolean;
   applyServerState(next: BuildState): void;
   reportError(msg: string | null): void;
+  reportReloadFailed?(sessionId: string, err: unknown): void;
   singleToggle(node: TreeLayoutNode, currentlyAllocated: boolean, opts?: TreeToggleOptions): Promise<void>;
   changed(): void;
 }
@@ -506,9 +510,47 @@ class TreeSyncController {
           this.host.applyServerState(fresh);
           this.host.changed();
         })
-        .catch(() => {
-          // The banner already says the clicks were not saved; the next edit re-checks the revision.
+        .catch((reloadErr) => {
+          if (generation !== this.generation || sessionId !== this.sessionId) return;
+          const reloadDetail = formatApiError(reloadErr, isKo);
+          this.host.reportError(
+            isKo
+              ? `최신 빌드 상태를 다시 불러오지 못해 현재 화면의 저장 여부가 확정되지 않았습니다: ${reloadDetail}`
+              : `Could not reload the latest build state, so changes on screen remain unconfirmed: ${reloadDetail}`,
+          );
+          this.host.reportReloadFailed?.(sessionId, reloadErr);
         });
+    }
+  }
+
+  /** 서버 최신 빌드 상태를 수동으로 다시 읽어 동기화한다. */
+  async reloadFromServer(): Promise<boolean> {
+    const sessionId = this.sessionId;
+    const generation = this.generation;
+    if (!sessionId) return false;
+    const isKo = this.host.isKo();
+    try {
+      const fresh = await api.getSession(sessionId);
+      if (generation !== this.generation || fresh.sessionId !== this.sessionId) return false;
+      this.queued = [];
+      this.deferred = [];
+      this.cache = null;
+      this.base = fresh;
+      this.host.applyServerState(fresh);
+      this.host.reportError(null);
+      this.host.changed();
+      return true;
+    } catch (err) {
+      if (generation === this.generation && sessionId === this.sessionId) {
+        const detail = formatApiError(err, isKo);
+        this.host.reportError(
+          isKo
+            ? `최신 빌드 상태를 다시 불러오지 못했습니다: ${detail}`
+            : `Failed to reload the latest build state: ${detail}`,
+        );
+        this.host.reportReloadFailed?.(sessionId, err);
+      }
+      return false;
     }
   }
 
@@ -740,6 +782,7 @@ export function useTreeEditSync(params: TreeEditSyncParams): TreeEditSync {
       isKo: () => paramsRef.current.isKo,
       applyServerState: (next) => paramsRef.current.onServerState(next),
       reportError: (msg) => paramsRef.current.onError(msg),
+      reportReloadFailed: (sid, err) => paramsRef.current.onReloadFailed?.(sid, err),
       singleToggle: (node, currentlyAllocated, opts) =>
         paramsRef.current.onSingleToggle(node, currentlyAllocated, opts),
       changed: () => setVersion((v) => v + 1),
@@ -784,6 +827,7 @@ export function useTreeEditSync(params: TreeEditSyncParams): TreeEditSync {
     (fromSid: string, toSid: string) => controller.adoptForkedSession(fromSid, toSid),
     [controller],
   );
+  const reloadFromServer = useCallback(() => controller.reloadFromServer(), [controller]);
 
   return {
     effectiveState,
@@ -792,5 +836,6 @@ export function useTreeEditSync(params: TreeEditSyncParams): TreeEditSync {
     flushPendingTreeOps,
     resetTreeSync,
     adoptForkedSession,
+    reloadFromServer,
   };
 }

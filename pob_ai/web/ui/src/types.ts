@@ -369,6 +369,9 @@ export interface ClipboardNormalizationReport {
   detectedLang: "ko" | "en";
   usedStatBridge?: boolean;
   status: "ok" | "partial" | "blocked";
+  copyMode?: "advanced" | "basic";
+  blockCategory?: string;
+  reasonCode?: string;
   normalizedRaw?: string | null;
   lines: ClipboardNormalizationLine[];
   unresolvedLines: string[];
@@ -1878,7 +1881,8 @@ export type AdminErrorCategory =
   | "capacity_busy"
   | "client_error"
   | "item_error"
-  | "import_anomaly";
+  | "import_anomaly"
+  | "bot_probe";
 
 export interface AdminErrorLogCounts {
   total24h: number;
@@ -1887,6 +1891,7 @@ export interface AdminErrorLogCounts {
   importAnomalies24h: number;
   clientErrors24h: number;
   capacityBusy24h: number;
+  botProbes24h?: number;
 }
 
 export interface AdminErrorLogRow {
@@ -1915,6 +1920,7 @@ export interface AdminErrorLogsSummary {
   itemErrors: number;
   importAnomalies: number;
   capacityBusy: number;
+  botProbes?: number;
   topCodes: Array<{ code: string; count: number }>;
   hourly: Array<{
     hour: string;

@@ -4,7 +4,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, ChevronDown, ChevronUp, Loader2, X } from "lucide-react";
-import { ApiError, api, formatApiError, formatItemNormalizationReason } from "../api";
+import {
+  ApiError,
+  api,
+  formatApiError,
+  formatItemNormalizationError,
+} from "../api";
 import { useI18n } from "../i18n";
 import type {
   BuildState,
@@ -145,6 +150,10 @@ function extractNormalizationFromError(err: unknown): ClipboardNormalizationRepo
     detectedLang: rec.detectedLang === "ko" ? "ko" : "en",
     usedStatBridge: typeof rec.usedStatBridge === "boolean" ? rec.usedStatBridge : undefined,
     status: rec.status,
+    copyMode:
+      rec.copyMode === "advanced" || rec.copyMode === "basic" ? rec.copyMode : undefined,
+    blockCategory: typeof rec.blockCategory === "string" ? rec.blockCategory : undefined,
+    reasonCode: typeof rec.reasonCode === "string" ? rec.reasonCode : undefined,
     normalizedRaw: typeof rec.normalizedRaw === "string" ? rec.normalizedRaw : null,
     lines: Array.isArray(rec.lines) ? (rec.lines as ClipboardNormalizationReport["lines"]) : [],
     unresolvedLines: stringList(rec.unresolvedLines),
@@ -154,17 +163,7 @@ function extractNormalizationFromError(err: unknown): ClipboardNormalizationRepo
 function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => string): CompareError {
   if (err instanceof ApiError) {
     if (err.code === "item_normalization_blocked") {
-      const norm = extractNormalizationFromError(err);
-      const rawNorm = err.details?.normalization as { reasonCode?: unknown } | undefined;
-      const reasonGuidance = formatItemNormalizationReason(rawNorm?.reasonCode, isKo);
-      return {
-        message:
-          reasonGuidance ??
-          (isKo
-            ? "일부 한글 옵션이 모호하거나 사전에 없어 추측 계산을 중단했습니다. 아래 미반영 옵션을 확인하거나 인게임에서 Ctrl+Alt+C로 복사해 보세요."
-            : "Some Korean item lines are ambiguous or unsupported, so calculation was stopped instead of guessing."),
-        lines: norm?.unresolvedLines ?? [],
-      };
+      return formatItemNormalizationError(err.details?.normalization, isKo, "compare");
     }
     if (err.status === 409) {
       return {
@@ -182,7 +181,7 @@ function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => 
         lines: stringList(err.details?.unsupportedLines),
       };
     }
-    if (err.code === "invalid_item") {
+    if (err.code === "invalid_item_base" || err.code === "invalid_item") {
       return {
         message: isKo
           ? "PoB가 이 아이템의 베이스를 알아보지 못했습니다. 인게임에서 Ctrl+C 또는 Ctrl+Alt+C로 복사한 한글·영문 텍스트인지 확인해 주세요."
@@ -301,6 +300,7 @@ export const ItemCompareModal: React.FC<Props> = ({
   const [result, setResult] = useState<ItemCompareResponse | null>(null);
   const [slotsResult, setSlotsResult] = useState<ItemCompareSlotsResponse | null>(null);
   const [blockedNorm, setBlockedNorm] = useState<ClipboardNormalizationReport | null>(null);
+  const [editorInvalidKind, setEditorInvalidKind] = useState<"single_mod" | "partial" | null>(null);
   const [verifiedEquipRaw, setVerifiedEquipRaw] = useState<string | null>(null);
   const [comparedText, setComparedText] = useState<string | null>(null);
   const [comparedRevision, setComparedRevision] = useState<number | null>(null);
@@ -506,9 +506,19 @@ export const ItemCompareModal: React.FC<Props> = ({
         setEconomyState(null);
         setArtUrl(null);
         setRawEditorOpen(true);
+        if (trimmed) {
+          const nonEmptyLines = trimmed
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0 && !/^-+$/.test(line));
+          setEditorInvalidKind(nonEmptyLines.length <= 1 ? "single_mod" : "partial");
+        } else {
+          setEditorInvalidKind(null);
+        }
         return;
       }
 
+      setEditorInvalidKind(null);
       setRawEditorOpen(false);
       setArtUrl(null);
       const itemParsed = parseItemClipboard(trimmed);
@@ -833,9 +843,27 @@ export const ItemCompareModal: React.FC<Props> = ({
                     : "Item Class: Body Armours\nRarity: Unique\n..."
                 }
                 aria-label={t("아이템 텍스트", "Item text")}
-                onChange={(e) => setText(e.target.value)}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  if (editorInvalidKind) setEditorInvalidKind(null);
+                }}
                 onPaste={handleTextareaPaste}
               />
+              {editorInvalidKind && (
+                <div className="error-banner item-cmp-error" role="alert">
+                  <span>
+                    {editorInvalidKind === "single_mod"
+                      ? t(
+                          "옵션 한 줄만으로는 시세 판단이나 장비 비교를 할 수 없습니다. 인게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 붙여넣어 주세요.",
+                          "A single modifier line cannot be price-checked or compared. Hover over the item in game and press Ctrl+C or Ctrl+Alt+C to copy the full item.",
+                        )
+                      : t(
+                          "아이템 종류·희귀도 헤더가 빠져 있어 인게임 전체 복사로 인식하지 못했습니다. 게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요.",
+                          "The item class and rarity header is missing. Hover over the item in game and copy the full tooltip with Ctrl+C or Ctrl+Alt+C.",
+                        )}
+                  </span>
+                </div>
+              )}
               <div className="item-cmp-actions">
                 {parsed && (
                   <button

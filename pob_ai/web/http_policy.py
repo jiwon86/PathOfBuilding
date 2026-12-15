@@ -23,6 +23,7 @@ from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
@@ -94,6 +95,7 @@ _PATH_GAME_RE = re.compile(
     r"^/api/(?:db|games|i18n|economy|item-assets|tree-assets)/(poe1|poe2)(?:/|$)"
 )
 _PATH_SID_RE = re.compile(r"^/api/sessions/([A-Za-z0-9_-]{4,80})(?:/|$)")
+_PROBE_PATHS = frozenset({"/api/models", "/api/pricing"})
 _Address = IPv4Address | IPv6Address
 _Network = IPv4Network | IPv6Network
 
@@ -323,6 +325,15 @@ async def read_json_body(
         raise JsonBodyError(400, "올바른 UTF-8 JSON 본문이 필요합니다") from None
 
 
+def get_error_trace_id(request: Request) -> str:
+    """Share a server-generated error identifier with the outer 500 handler."""
+    trace_id: str | None = getattr(request.state, "trace_id", None)
+    if not trace_id:
+        trace_id = uuid4().hex
+        request.state.trace_id = trace_id
+    return trace_id
+
+
 class UsageMetrics:
     """Observe completed requests without retaining headers, URLs or build identifiers."""
 
@@ -444,15 +455,13 @@ class UsageMetrics:
                         getattr(request.state, "analytics_translate_busy", False)
                     )
                     status_eff = 500 if status is None else int(status)
+                    detail = meta.get("detail")
                     if unhandled_exc is not None:
                         level = "error"
                         category = "server_error"
                         code = meta.get("code") or type(unhandled_exc).__name__
-                        message = (
-                            meta.get("message")
-                            or str(unhandled_exc)
-                            or type(unhandled_exc).__name__
-                        )
+                        message = "서버에서 요청을 처리하지 못했습니다"
+                        detail = {"traceId": get_error_trace_id(request)}
                     elif status_eff == 429:
                         level = meta.get("level") or "warn"
                         category = meta.get("category") or "capacity_busy"
@@ -474,6 +483,18 @@ class UsageMetrics:
                         category = meta.get("category") or "server_error"
                         code = meta.get("code") or f"http_{status_eff}"
                         message = meta.get("message") or f"HTTP {status_eff} 서버 오류"
+                    elif (
+                        status_eff == 404
+                        and path_str in _PROBE_PATHS
+                        and (
+                            scope.get("endpoint") is None
+                            or getattr(request.state, "unknown_api_route", False)
+                        )
+                    ):
+                        level = "warn"
+                        category = "bot_probe"
+                        code = "bot_probe"
+                        message = "등록되지 않은 API 경로 탐색 (404)"
                     else:
                         level = meta.get("level") or "warn"
                         category = meta.get("category") or "client_error"
@@ -506,9 +527,7 @@ class UsageMetrics:
                             mobile=is_mobile_request(request),
                             session_id=meta.get("session_id") or inferred_sid,
                             message=message,
-                            detail=meta.get("detail")
-                            if isinstance(meta.get("detail"), dict)
-                            else None,
+                            detail=detail if isinstance(detail, dict) else None,
                         )
                     except (sqlite3.Error, OSError, ValueError):
                         _LOG.exception("Could not persist web error log")

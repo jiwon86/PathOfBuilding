@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from hashlib import sha256
 from itertools import chain
 import json
+from pathlib import Path
 import re
 from threading import Lock
 from typing import Any
@@ -17,6 +19,8 @@ from .db_store import DbStore, DbUnavailableError
 from .i18n_bundle import DEFAULT_BUNDLE_DIR, I18nBundle
 from .item_flavour import lookup_unique_flavour
 from .pobbin import WebInputError
+
+NORMALIZER_RELEASE = "norm-" + sha256(Path(__file__).read_bytes()).hexdigest()[:12]
 
 _HANGUL = re.compile("[가-힣ㄱ-ㅎㅏ-ㅣ]")
 _CLASS = re.compile(r"(?:아이템 (?:종류|유형|클래스)|Item Class):\s*(.+)")
@@ -274,6 +278,7 @@ _TAGS = {
 _KNOWN_TAGS = frozenset(_TAGS.values())
 _NUM = r"[0-9]+(?:\.[0-9]+)?"
 _RANGE = rf"\(-?{_NUM}--?{_NUM}\)"
+_INLINE_RANGE = re.compile(rf"(?<=\d){_RANGE}")
 _ROLL = re.compile(rf"{_NUM}(?:{_RANGE})?")
 _SIGNED_ROLL = re.compile(rf"(?:(?<![0-9.+-])-)?{_ROLL.pattern}")
 _SLOT = re.compile(rf"\{{([0-9]+)\}}|#|{_NUM}")
@@ -786,11 +791,15 @@ def _line(
 
 
 def _result(
-    lang: str, lines: list[dict[str, Any]], raw: str | None = None
+    lang: str,
+    lines: list[dict[str, Any]],
+    raw: str | None = None,
+    *,
+    block_category: str = "other",
 ) -> dict[str, Any]:
     unresolved = [line["original"] for line in lines if line["status"] != "ok"]
     blocked = not lines or any(line["normalized"] is None for line in lines)
-    return {
+    result = {
         "detectedLang": lang,
         "status": "blocked" if blocked else "partial" if unresolved else "ok",
         "normalizedRaw": None
@@ -799,6 +808,17 @@ def _result(
         "lines": lines,
         "unresolvedLines": unresolved,
     }
+    if blocked:
+        # Include untouched lines when parsing stopped at the item header.
+        advanced = any(
+            _INLINE_RANGE.search(text)
+            or _ADVANCED.fullmatch(text)
+            or _POE2_CORRUPTION.fullmatch(text)
+            for text in (line["original"].strip() for line in lines)
+        )
+        result["copyMode"] = "advanced" if advanced else "basic"
+        result["blockCategory"] = block_category
+    return result
 
 
 class _KoreanItem:
@@ -811,6 +831,7 @@ class _KoreanItem:
         self.trade_lines: list[dict[str, Any]] = []
         self.class_label = ""
         self.rarity = ""
+        self.block_category = "other"
         self.lines = [
             _line(s, None, "unknown", "해석할 수 없는 줄입니다")
             if s.strip()
@@ -845,7 +866,10 @@ class _KoreanItem:
         *,
         ambiguous: bool = False,
         normalized: str | None = None,
+        category: str = "other",
     ) -> None:
+        if normalized is None and self.block_category == "other":
+            self.block_category = category
         self.lines[i] = _line(
             self.raw[i], normalized, "ambiguous" if ambiguous else "unknown", reason
         )
@@ -896,19 +920,21 @@ class _KoreanItem:
                     value, _CLASSES.get(self.kind, self.kind + "s")
                 )
                 self.lines[i] = _line(self.raw[i], "Item Class: " + self.class_label)
+            else:
+                self.block_category = "unrecognized_base"
             if not indices:
                 self.hold(i, "희귀도와 베이스가 없습니다")
-                return _result("ko", self.lines)
+                return _result("ko", self.lines, block_category="header_missing")
             i = indices.pop(0)
         match = _RARITY.fullmatch(self.raw[i].strip())
         rarity = _RARITIES.get(match[1], match[1].title()) if match else ""
         named = rarity in ("Rare", "Unique")
         if rarity not in _RARITIES.values() or len(indices) < 1 + int(named):
             self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
-            result = _result("ko", self.lines)
+            result = _result("ko", self.lines, block_category="header_missing")
             if not header and not match and not self.trade:
                 if reason := self._headerless_reason(i, indices):
-                    result["reasonCode"] = reason
+                    result["reasonCode"] = result["blockCategory"] = reason
             return result
         self.rarity = rarity
         self.lines[i] = _line(self.raw[i], "Rarity: " + rarity)
@@ -924,14 +950,14 @@ class _KoreanItem:
             break
         if len(indices) < 1 + int(named):
             self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
-            return _result("ko", self.lines)
+            return _result("ko", self.lines, block_category="header_missing")
         title = indices.pop(0) if named else None
         while indices and _CANNOT_USE.fullmatch(self.raw[indices[0]].strip()):
             skip_idx = indices.pop(0)
             self.lines[skip_idx] = _line(self.raw[skip_idx], "")
         if not indices:
             self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
-            return _result("ko", self.lines)
+            return _result("ko", self.lines, block_category="header_missing")
         base = indices.pop(0)
         self.bases = self.catalog.bases(
             self.raw[base].strip(), self.kind, rarity == "Magic"
@@ -953,6 +979,8 @@ class _KoreanItem:
                 )
             elif rarity == "Unique":
                 self.identify_unique(title, name)
+            if self.lines[title]["normalized"] is None:
+                self.block_category = "unrecognized_base"
         if self.bases and not self.kind:
             types = {b.kind for b in self.bases}
             if len(types) == 1:
@@ -1001,14 +1029,20 @@ class _KoreanItem:
                     "maxRuneSockets", 0
                 ):
                     for index in self.rune_lines:
-                        self.hold(index, "아이템의 룬 홈 개수를 확인할 수 없습니다")
+                        self.hold(
+                            index,
+                            "아이템의 룬 홈 개수를 확인할 수 없습니다",
+                            category="rune_conflict",
+                        )
         else:
+            # Without a verified base the modifier pool may itself be ambiguous.
+            self.block_category = "unrecognized_base"
             self.hold(
                 base,
                 "아이템 종류와 태생 옵션으로 베이스를 확정할 수 없습니다",
                 ambiguous=bool(self.bases),
             )
-        result = _result("ko", self.lines)
+        result = _result("ko", self.lines, block_category=self.block_category)
         if self.rune_lines and result["normalizedRaw"]:
             result["runeLines"] = list(self.rune_lines.values())
         if (
@@ -1187,7 +1221,11 @@ class _KoreanItem:
             if not requirements or any(
                 ("property", label) in self.seen for label in requirements
             ):
-                self.hold(i, "요구 사항의 형식이 잘못되었거나 중복되었습니다")
+                self.hold(
+                    i,
+                    "요구 사항의 형식이 잘못되었거나 중복되었습니다",
+                    category="unrecognized_property",
+                )
                 return
             self.seen.update(("property", label) for label in requirements)
             self.reported.update(requirements)
@@ -1241,9 +1279,16 @@ class _KoreanItem:
                     self.socket_count = value.count("S")
                 self.lines[i] = _line(self.raw[i], label + ": " + value)
             else:
-                self.hold(i, "속성이나 홈의 형식이 잘못되었거나 중복되었습니다")
+                self.hold(
+                    i,
+                    "속성이나 홈의 형식이 잘못되었거나 중복되었습니다",
+                    category="unrecognized_property",
+                )
             return
-        if self.section in ("requirements", "invalid"):
+        if self.section == "requirements":
+            self.hold(i, "해석할 수 없는 줄입니다", category="unrecognized_property")
+            return
+        if self.section == "invalid":
             return
         self.pending_header = None
         self.parse_effect(i, text)
@@ -1263,7 +1308,9 @@ class _KoreanItem:
             and "rune" in (mark, self.section)
             and (self.catalog.game != "poe2" or not self.socket_count)
         ):
-            self.hold(i, "룬 효과를 적용할 홈을 확인할 수 없습니다")
+            self.hold(
+                i, "룬 효과를 적용할 홈을 확인할 수 없습니다", category="rune_conflict"
+            )
             return
         section_scope = (
             self.section if self.section in ("implicit", "rune", "enchant") else ""
@@ -1276,7 +1323,13 @@ class _KoreanItem:
             or (section_scope and mark and mark != section_scope)
             or (self.affix_mark and mark and mark != self.affix_mark)
         ):
-            self.hold(i, "접사와 옵션 표식이 충돌합니다")
+            self.hold(
+                i,
+                "접사와 옵션 표식이 충돌합니다",
+                category="rune_conflict"
+                if "rune" in (mark, self.section)
+                else "unrecognized_mod",
+            )
             return
         scope = self.affix_mark or mark or section_scope or "explicit"
         options = self.catalog.stats(
@@ -1382,12 +1435,23 @@ class _KoreanItem:
                 # this interval. The two templates have different trade IDs.
                 options = {c for c in options if c.template == _POE2_LOCAL_MANA_LEECH}
         if len(options) != 1:
+            category = "ambiguous_mod" if options else "unrecognized_mod"
+            if (
+                not options
+                and not self.section
+                and ":" in text
+                and not text.startswith(
+                    ("스킬 부여:", "Grants Skill:", "결속됨:", "Bonded:")
+                )
+            ):
+                category = "unrecognized_property"
             self.hold(
                 i,
                 "영문 효과 후보가 여러 개입니다"
                 if options
                 else "효과를 확인할 수 없습니다",
                 ambiguous=bool(options),
+                category=category,
             )
             return
         stat = next(iter(options))
@@ -1407,11 +1471,13 @@ class _KoreanItem:
         unscalable: bool = False,
     ) -> None:
         if stat.en.startswith("Bonded: ") and scope != "rune":
-            self.hold(i, "결속 효과의 룬 표식을 확인할 수 없습니다")
+            self.hold(
+                i, "결속 효과의 룬 표식을 확인할 수 없습니다", category="rune_conflict"
+            )
             return
         if "level requirement" in stat.en.casefold():
             self.adjusted_requirements = True
-        rolled = re.sub(rf"(?<=\d){_RANGE}", "", stat.en)
+        rolled = _INLINE_RANGE.sub("", stat.en)
         if self.trade:
             # Keep literal numbers (e.g. "per 10 Strength") in the source
             # template. Only the clipboard's advanced roll ranges are removed.
@@ -1431,7 +1497,10 @@ class _KoreanItem:
             )
             if effect_key in self.seen:
                 self.hold(
-                    i, "동일 효과의 중복 여부를 확인할 수 없습니다", ambiguous=True
+                    i,
+                    "동일 효과의 중복 여부를 확인할 수 없습니다",
+                    ambiguous=True,
+                    category="rune_conflict" if scope == "rune" else "ambiguous_mod",
                 )
                 return
             self.seen.add(effect_key)
@@ -1471,7 +1540,9 @@ class _KoreanItem:
                 return
             heading = self.affix_mark.capitalize() + " " + heading
         if self.section == "rune" and not self.trade and self.catalog.game != "poe2":
-            self.hold(i, "이 게임의 룬 효과는 지원하지 않습니다")
+            self.hold(
+                i, "이 게임의 룬 효과는 지원하지 않습니다", category="rune_conflict"
+            )
             return
         if name:
             labels = (
@@ -1686,6 +1757,15 @@ class ItemClipboardNormalizer:
                     normalized = s.replace(st, grant, 1) if grant else s
                     cleaned_lines.append(_line(s, normalized))
                     out_raw.append(normalized + original[len(s) :])
+                if not any(line.strip() for line in out_raw):
+                    return _result(
+                        "en",
+                        [
+                            _line(s, None, "unknown", "희귀도와 베이스가 없습니다")
+                            for s in lines
+                        ],
+                        block_category="header_missing",
+                    )
                 return _result("en", cleaned_lines, "".join(out_raw))
             # Preserve native English PoB syntax, whitespace and line endings.
             return _result("en", [_line(s, s) for s in lines], raw)

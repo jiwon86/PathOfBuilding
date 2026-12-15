@@ -358,7 +358,7 @@ export const ItemsTab: React.FC<Props> = ({
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
-        onError(err instanceof Error ? err.message : String(err));
+        onError(formatApiError(err, isKo));
       })
       .finally(() => {
         if (!controller.signal.aborted) setCharRuneLoading(false);
@@ -708,7 +708,7 @@ export const ItemsTab: React.FC<Props> = ({
             : [],
         );
       })
-      .catch((err) => { if (!signal.aborted) onError(err instanceof Error ? err.message : String(err)); });
+      .catch((err) => { if (!signal.aborted) onError(formatApiError(err, isKo)); });
     return () => { controller.abort(); ++candidateRequest.current; };
   }, [state.sessionId, selectedSlot, detailSignature, inspectSlot, onError]);
 
@@ -729,7 +729,7 @@ export const ItemsTab: React.FC<Props> = ({
       if (!dynamicSlot) slotCatalogues.set(key, { bases, uniques });
       setSlotUniques(uniques);
       setSlotBases(bases);
-    }).catch((err) => { if (!controller.signal.aborted) onError(err instanceof Error ? err.message : String(err)); });
+    }).catch((err) => { if (!controller.signal.aborted) onError(formatApiError(err, isKo)); });
     return () => controller.abort();
   }, [state.game, state.sessionId, selectedSlot, dynamicSlot, eligibilityRevision, inspectSlot, onError]);
 
@@ -1035,7 +1035,7 @@ export const ItemsTab: React.FC<Props> = ({
       if (request !== candidateRequest.current) return;
       uniqueItem = res.item;
     } catch (err) {
-      if (request === candidateRequest.current) onError(err instanceof Error ? err.message : String(err));
+      if (request === candidateRequest.current) onError(formatApiError(err, isKo));
       return;
     } finally {
       if (request === candidateRequest.current) setLoadingUniqueKey(null);

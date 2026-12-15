@@ -50,6 +50,7 @@ const CATEGORY_META: Record<
   item_error: { label: "아이템·복붙 차단", shortLabel: "아이템 오류", tone: "is-warn" },
   client_error: { label: "API 요청 오류 (4xx)", shortLabel: "요청 오류", tone: "is-client" },
   capacity_busy: { label: "혼잡·한도 제한 (503/429)", shortLabel: "혼잡·제한", tone: "is-busy" },
+  bot_probe: { label: "봇 스캔 (404)", shortLabel: "봇 스캔", tone: "is-client" },
 };
 
 const ANOMALY_CODE_LABELS: Record<string, string> = {

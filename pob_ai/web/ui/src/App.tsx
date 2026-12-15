@@ -26,6 +26,7 @@ import {
   api,
   clearSessionAccessCache,
   formatApiError,
+  formatErrorDiagnostic,
   getSessionScope,
   isSessionShared,
   resolveActiveSessionId,
@@ -387,10 +388,16 @@ const MainApp: React.FC = () => {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [accountBuilds, setAccountBuilds] = useState<AccountBuildEntry[]>([]);
   const [accountBuildsLoading, setAccountBuildsLoading] = useState(false);
+  const [accountBuildsError, setAccountBuildsError] = useState<string | null>(null);
   const [myGuides, setMyGuides] = useState<MyGuideSummary[]>([]);
   const [myGuidesLoading, setMyGuidesLoading] = useState(false);
+  const [myGuidesError, setMyGuidesError] = useState<string | null>(null);
   const [myBuildsOpen, setMyBuildsOpen] = useState(false);
-  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [bannerError, setBannerErrorState] = useState<string | null>(null);
+  const [bannerRetryAction, setBannerRetryAction] = useState<{
+    label: string;
+    run: () => void;
+  } | null>(null);
   const [recentErrors, setRecentErrors] = useState<string[]>([]);
   const [presetManagerScope, setPresetManagerScope] = useState<PresetScope | null>(null);
   const presetRequestPending = useRef(false);
@@ -450,9 +457,9 @@ const MainApp: React.FC = () => {
     }, 2400);
   };
 
-  // 버그 제보 컨텍스트 첨부용 최근 클라이언트 오류 링 버퍼 (최대 5건)
-  const recordClientError = (msg: string) => {
-    const cleaned = msg.trim();
+  // 버그 제보 컨텍스트 첨부용 최근 클라이언트 오류 링 버퍼 (공개 코드·상태·추적 ID만 보관, 원문·클립보드 줄 제외)
+  const recordClientError = (diag: string | null) => {
+    const cleaned = (diag ?? "").trim();
     if (!cleaned) return;
     setRecentErrors((prev) => {
       if (prev[prev.length - 1] === cleaned) return prev;
@@ -460,18 +467,24 @@ const MainApp: React.FC = () => {
     });
   };
 
-  useEffect(() => {
-    if (bannerError) recordClientError(bannerError);
-  }, [bannerError]);
+  const setBannerError = (
+    msg: string | null,
+    opts?: { retry?: { label: string; run: () => void } | null; cause?: unknown },
+  ) => {
+    setBannerErrorState(msg);
+    setBannerRetryAction(msg ? (opts?.retry ?? null) : null);
+    if (msg && opts?.cause !== undefined) {
+      recordClientError(formatErrorDiagnostic(opts.cause));
+    }
+  };
 
   useEffect(() => {
     const onWinError = (ev: ErrorEvent) => {
-      if (ev.message) recordClientError(ev.message);
+      const name = ev.error instanceof Error ? ev.error.name : "WindowError";
+      recordClientError(`runtime:${name}`);
     };
     const onUnhandledRejection = (ev: PromiseRejectionEvent) => {
-      const reason = ev.reason;
-      const text = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
-      if (text) recordClientError(text);
+      recordClientError(formatErrorDiagnostic(ev.reason) ?? "runtime:UnhandledRejection");
     };
     window.addEventListener("error", onWinError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
@@ -494,6 +507,7 @@ const MainApp: React.FC = () => {
 
   const refreshAccountBuilds = async () => {
     setAccountBuildsLoading(true);
+    setAccountBuildsError(null);
     try {
       const res = await api.myBuilds();
       setAccountBuilds(res.builds);
@@ -504,6 +518,9 @@ const MainApp: React.FC = () => {
       if (err instanceof ApiError && err.status === 401) {
         setAccountBuilds([]);
         setAuth((prev) => (prev ? { ...prev, user: null, buildCount: 0 } : prev));
+      } else {
+        setAccountBuildsError(formatApiError(err, isKo));
+        recordClientError(formatErrorDiagnostic(err));
       }
     } finally {
       setAccountBuildsLoading(false);
@@ -512,12 +529,16 @@ const MainApp: React.FC = () => {
 
   const refreshMyGuides = async () => {
     setMyGuidesLoading(true);
+    setMyGuidesError(null);
     try {
       const res = await guideApi.listMine();
       setMyGuides(res.items);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setMyGuides([]);
+      } else {
+        setMyGuidesError(formatApiError(err, isKo));
+        recordClientError(formatErrorDiagnostic(err));
       }
     } finally {
       setMyGuidesLoading(false);
@@ -820,12 +841,20 @@ const MainApp: React.FC = () => {
     flushPendingTreeOps,
     resetTreeSync,
     adoptForkedSession,
+    reloadFromServer: reloadTreeFromServer,
   } = useTreeEditSync({
     state,
     layout: effectiveTreeLayout,
     isKo,
     onServerState: applyServerState,
-    onError: setBannerError,
+    onError: (msg) => setBannerError(msg),
+    onReloadFailed: (_sid, err) => {
+      recordClientError(formatErrorDiagnostic(err));
+      setBannerRetryAction({
+        label: isKo ? "최신 빌드 다시 불러오기" : "Reload build",
+        run: () => void reloadTreeFromServer(),
+      });
+    },
     onSingleToggle: handleSingleToggleNode,
   });
 
@@ -940,17 +969,35 @@ const MainApp: React.FC = () => {
         replaceSessionId,
       ),
     );
-    if (autoRecommend) {
-      void handleStartRecommend({ mode: "single", direction: "balanced" }, next);
-    } else if (next.importNotice?.kind === "poe2_build_planner") {
+    if (next.importNotice?.kind === "poe2_build_planner") {
       const r = next.importNotice;
+      const skippedPartsKo: string[] = [];
+      const skippedPartsEn: string[] = [];
+      if (r.skippedPassives > 0) {
+        skippedPartsKo.push(`패시브 ${r.skippedPassives}개 미적용`);
+        skippedPartsEn.push(`${r.skippedPassives} passives skipped`);
+      }
+      if (r.skippedSkills > 0) {
+        skippedPartsKo.push(`스킬 ${r.skippedSkills}개 미적용`);
+        skippedPartsEn.push(`${r.skippedSkills} skills skipped`);
+      }
+      if (r.rareSlotNotes > 0) {
+        skippedPartsKo.push(`희귀 장비 ${r.rareSlotNotes}슬롯 메모 보존`);
+        skippedPartsEn.push(`${r.rareSlotNotes} non-unique slots saved as notes`);
+      }
+      const extraKo = skippedPartsKo.length > 0 ? ` · ${skippedPartsKo.join(", ")}` : "";
+      const extraEn = skippedPartsEn.length > 0 ? ` (${skippedPartsEn.join(", ")})` : "";
+      const hasSkipped = r.skippedPassives > 0 || r.skippedSkills > 0;
       showToast(
         t(
-          `.build 불러오기 완료 (패시브 ${r.allocatedPassives}개 · 스킬 ${r.importedSkills}개 · 고유장비 ${r.equippedUniques}개${r.rareSlotNotes > 0 ? ` · 희귀 장비 ${r.rareSlotNotes}슬롯은 메모/노트에 보존` : ""})`,
-          `Imported .build (passives ${r.allocatedPassives}, skills ${r.importedSkills}, uniques ${r.equippedUniques}${r.rareSlotNotes > 0 ? `, ${r.rareSlotNotes} non-unique slot notes saved` : ""})`,
+          `.build 불러오기 완료 (패시브 ${r.allocatedPassives}개 · 스킬 ${r.importedSkills}개 · 고유장비 ${r.equippedUniques}개${extraKo})`,
+          `Imported .build (passives ${r.allocatedPassives}, skills ${r.importedSkills}, uniques ${r.equippedUniques})${extraEn}`,
         ),
-        "ok",
+        hasSkipped ? "info" : "ok",
       );
+    }
+    if (autoRecommend) {
+      void handleStartRecommend({ mode: "single", direction: "balanced" }, next);
     }
   };
 
@@ -1023,16 +1070,26 @@ const MainApp: React.FC = () => {
       handleLoaded(next, false, "tree", code);
       showToast(t("공유 링크에서 빌드를 불러왔습니다", "Loaded build from share link"), "ok");
     } catch (err) {
-      if (!activeSessionIdRef.current) {
+      const isTransient =
+        !(err instanceof ApiError) ||
+        err.status === 429 ||
+        err.status === 502 ||
+        err.status === 503 ||
+        err.status === 504 ||
+        err.status >= 500;
+      // 429/5xx·네트워크 일시 장애 때는 #pob= 해시를 지우지 않고 재시도 경로를 유지한다.
+      if (!activeSessionIdRef.current && !isTransient) {
         syncBrowserUrlForSession(null);
       }
-      setBannerError(
-        err instanceof ApiError
-          ? formatApiError(err, isKo)
-          : err instanceof Error
-            ? err.message
-            : t("공유 링크를 불러오지 못했습니다.", "Failed to load build from share link."),
-      );
+      setBannerError(formatApiError(err, isKo), {
+        cause: err,
+        retry: isTransient
+          ? {
+              label: t("공유 링크 다시 불러오기", "Retry share link"),
+              run: () => void bootImportShareCode(code, false),
+            }
+          : null,
+      });
     } finally {
       if (isInitialMount) {
         setRestoringKind(null);
@@ -1109,7 +1166,7 @@ const MainApp: React.FC = () => {
 
   // 공유된 원본 빌드를 처음 수정할 때 백엔드 /fork 응답에 맞춰 UI 세션과 URL을 복사본으로 즉시 전환한다
   useEffect(() => {
-    setSessionForkListener((sourceSid, forked, applied) => {
+    setSessionForkListener((sourceSid, forked, applied, editFailed) => {
       if (
         activeSessionIdRef.current !== sourceSid &&
         activeSessionIdRef.current !== forked.sessionId
@@ -1142,13 +1199,23 @@ const MainApp: React.FC = () => {
           sourceSid,
         ),
       );
-      showToast(
-        t(
-          "공유된 빌드를 나만의 복사본으로 복제해 수정했습니다 (원본 보호)",
-          "Copied shared build into your own session (original stays untouched)",
-        ),
-        "ok",
-      );
+      if (editFailed) {
+        showToast(
+          t(
+            "공유 빌드를 내 복사본으로 복제했으나, 방금 수정은 적용되지 않았습니다.",
+            "Copied shared build into your own session, but the edit was not applied.",
+          ),
+          "info",
+        );
+      } else {
+        showToast(
+          t(
+            "공유된 빌드를 나만의 복사본으로 복제해 수정했습니다 (원본 보호)",
+            "Copied shared build into your own session (original stays untouched)",
+          ),
+          "ok",
+        );
+      }
     });
     return () => setSessionForkListener(null);
     // 최신 state·콜백을 ref/클로저로 참조하며 리스너는 한 번만 등록
@@ -2053,7 +2120,23 @@ const MainApp: React.FC = () => {
       setRestoringKind("session");
       const stillHere = () => parseSessionIdFromLocation() === sid;
       void restoreSessionById(sid, findRecentBuild(sid), false, false, stillHere).catch((err: unknown) => {
-        setBannerError(err instanceof Error ? err.message : String(err));
+        if (!stillHere()) return;
+        const isNotFound = err instanceof ApiError && err.status === 404;
+        if (isNotFound) {
+          // 사라진 세션 URL과 이전 빌드가 혼재하지 않도록 현재 활성 세션(또는 홈) URL로 맞춘다.
+          const currentSid = latestStateRef.current?.sessionId ?? null;
+          syncBrowserUrlForSession(currentSid);
+          setAddress(window.location.pathname + window.location.search);
+        }
+        setBannerError(formatApiError(err, isKo), {
+          cause: err,
+          retry: isNotFound
+            ? null
+            : {
+                label: t("다시 불러오기", "Retry"),
+                run: () => changeLocation(),
+              },
+        });
       }).finally(() => { if (stillHere()) setRestoringKind(null); });
     } else if (!sid && location.pathname === "/" && latestStateRef.current && !location.hash) {
       handleGoHome();
@@ -2092,16 +2175,32 @@ const MainApp: React.FC = () => {
         setAddress(`/b/${encodeURIComponent(guide.sourceSessionId)}`);
         handleToggleGuideDrawer(true, guide.guideId);
         return;
-      } catch {
-        // 원본 세션이 만료된 경우 공략 상세에서 편집/복제로 연결
+      } catch (err) {
+        // 429/503·네트워크 일시 장애를 삼키고 다른 빌드로 편집기를 열면 오캡처 위험이 있으므로 즉시 중단·재시도 안내
+        const isNotFound = err instanceof ApiError && err.status === 404;
+        if (!isNotFound) {
+          setBannerError(formatApiError(err, isKo), {
+            cause: err,
+            retry: {
+              label: t("가이드 원본 다시 불러오기", "Retry loading guide build"),
+              run: () => void handleEditMyGuide(guide),
+            },
+          });
+          return;
+        }
+        // 원본 세션이 만료된 경우 다른 빌드로 임의 연결하지 않고 공략 상세 페이지에서 명시적으로 복제·편집하게 안내한다.
+        showToast(
+          t(
+            "원본 빌드 세션이 만료되어 공략 상세로 이동했습니다. 공략에서 복제해 이어서 편집할 수 있습니다.",
+            "Original build session expired. Opened guide page so you can fork and continue editing safely.",
+          ),
+          "info",
+        );
+        navigateDb(guideDetailPath(guide.guideId));
+        return;
       } finally {
         setBusy(false);
       }
-    }
-    if (state && state.game === guide.game) {
-      if (subAppOpen) exitDb();
-      handleToggleGuideDrawer(true, guide.guideId);
-      return;
     }
     navigateDb(guideDetailPath(guide.guideId));
   };
@@ -2222,8 +2321,7 @@ const MainApp: React.FC = () => {
       return null;
     } catch (err) {
       if (activeSessionIdRef.current === targetSid) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setBannerError(msg);
+        setBannerError(formatApiError(err, isKo), { cause: err });
       }
       throw err;
     } finally {
@@ -2750,9 +2848,18 @@ const MainApp: React.FC = () => {
         )}
 
       {bannerError && (
-        <div className="workspace-error-strip">
+        <div className="workspace-error-strip" role="alert">
           <span>{bannerError}</span>
           <div className="workspace-error-actions">
+            {bannerRetryAction && (
+              <button
+                type="button"
+                className="workspace-error-report"
+                onClick={bannerRetryAction.run}
+              >
+                {bannerRetryAction.label}
+              </button>
+            )}
             <button
               type="button"
               className="workspace-error-report"
@@ -4112,6 +4219,8 @@ const MainApp: React.FC = () => {
           guides={myGuides}
           loading={accountBuildsLoading}
           guidesLoading={myGuidesLoading}
+          buildsError={accountBuildsError}
+          guidesError={myGuidesError}
           busy={busy}
           currentSessionId={state?.sessionId ?? null}
           onClose={() => setMyBuildsOpen(false)}

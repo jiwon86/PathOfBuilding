@@ -23,6 +23,7 @@ ERROR_CATEGORIES = (
     "server_error",
     "capacity_busy",
     "client_error",
+    "bot_probe",
     "item_error",
     "import_anomaly",
 )
@@ -311,6 +312,7 @@ def query_error_log_counts_24h(
                   COUNT(*) FILTER (WHERE category = 'item_error') AS itemErrors24h,
                   COUNT(*) FILTER (WHERE category = 'import_anomaly') AS importAnomalies24h,
                   COUNT(*) FILTER (WHERE category = 'client_error') AS clientErrors24h,
+                  COUNT(*) FILTER (WHERE category = 'bot_probe') AS botProbes24h,
                   COUNT(*) FILTER (WHERE category = 'capacity_busy') AS capacityBusy24h
            FROM error_logs
            WHERE occurred_at BETWEEN ? AND ?""",
@@ -323,6 +325,7 @@ def query_error_log_counts_24h(
             "itemErrors24h": 0,
             "importAnomalies24h": 0,
             "clientErrors24h": 0,
+            "botProbes24h": 0,
             "capacityBusy24h": 0,
         }
     return {
@@ -331,6 +334,7 @@ def query_error_log_counts_24h(
         "itemErrors24h": int(row["itemErrors24h"] or 0),
         "importAnomalies24h": int(row["importAnomalies24h"] or 0),
         "clientErrors24h": int(row["clientErrors24h"] or 0),
+        "botProbes24h": int(row["botProbes24h"] or 0),
         "capacityBusy24h": int(row["capacityBusy24h"] or 0),
     }
 
@@ -377,6 +381,7 @@ def query_error_logs(
         f"""SELECT COUNT(*) AS total,
                    COUNT(*) FILTER (WHERE category = 'server_error') AS serverErrors,
                    COUNT(*) FILTER (WHERE category = 'client_error') AS clientErrors,
+                   COUNT(*) FILTER (WHERE category = 'bot_probe') AS botProbes,
                    COUNT(*) FILTER (WHERE category = 'item_error') AS itemErrors,
                    COUNT(*) FILTER (WHERE category = 'import_anomaly') AS importAnomalies,
                    COUNT(*) FILTER (WHERE category = 'capacity_busy') AS capacityBusy
@@ -499,6 +504,7 @@ def query_error_logs(
             "total": int(sum_row["total"] or 0) if sum_row else 0,
             "serverErrors": int(sum_row["serverErrors"] or 0) if sum_row else 0,
             "clientErrors": int(sum_row["clientErrors"] or 0) if sum_row else 0,
+            "botProbes": int(sum_row["botProbes"] or 0) if sum_row else 0,
             "itemErrors": int(sum_row["itemErrors"] or 0) if sum_row else 0,
             "importAnomalies": int(sum_row["importAnomalies"] or 0) if sum_row else 0,
             "capacityBusy": int(sum_row["capacityBusy"] or 0) if sum_row else 0,

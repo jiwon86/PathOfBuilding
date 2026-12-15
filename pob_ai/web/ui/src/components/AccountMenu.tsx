@@ -127,6 +127,8 @@ export interface MyBuildsDrawerProps {
   guides?: MyGuideSummary[];
   loading: boolean;
   guidesLoading?: boolean;
+  buildsError?: string | null;
+  guidesError?: string | null;
   busy: boolean;
   currentSessionId?: string | null;
   onClose: () => void;
@@ -148,6 +150,8 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   guides = [],
   loading,
   guidesLoading = false,
+  buildsError = null,
+  guidesError = null,
   busy,
   currentSessionId = null,
   onClose,
@@ -489,6 +493,20 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                 <Loader2 size={20} className="spin" color="var(--gold)" />
                 <span>{t("내 가이드를 불러오는 중...", "Loading your guides...")}</span>
               </div>
+            ) : guidesError && guides.length === 0 ? (
+              <div className="mybuilds-empty" role="alert">
+                <strong>{t("내 가이드 목록을 불러오지 못했습니다", "Could not load your guides")}</strong>
+                <span>{guidesError}</span>
+                {onRefreshGuides && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-gold"
+                    onClick={onRefreshGuides}
+                  >
+                    {t("다시 시도", "Retry")}
+                  </button>
+                )}
+              </div>
             ) : filteredGuides.length === 0 ? (
               <div className="mybuilds-empty">
                 <ScrollText size={22} color="var(--text-muted)" />
@@ -622,6 +640,14 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
             <div className="mybuilds-empty">
               <Loader2 size={20} className="spin" color="var(--gold)" />
               <span>{t("저장된 빌드를 불러오는 중...", "Loading your saved builds...")}</span>
+            </div>
+          ) : buildsError && builds.length === 0 ? (
+            <div className="mybuilds-empty" role="alert">
+              <strong>{t("저장된 빌드 목록을 불러오지 못했습니다", "Could not load saved builds")}</strong>
+              <span>{buildsError}</span>
+              <button type="button" className="btn btn-sm btn-gold" onClick={onRefresh}>
+                {t("다시 시도", "Retry")}
+              </button>
             </div>
           ) : filtered.length === 0 ? (
             <div className="mybuilds-empty">

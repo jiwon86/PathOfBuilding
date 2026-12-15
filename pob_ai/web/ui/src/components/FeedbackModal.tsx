@@ -185,7 +185,7 @@ export const FeedbackModal: React.FC<Props> = ({
             }
             ctx.shareCode = exp.code;
           } catch (expErr) {
-            const expMsg = expErr instanceof Error ? expErr.message : String(expErr);
+            const expMsg = formatApiError(expErr, isKo);
             setError(
               t(
                 `현재 빌드 공유코드를 첨부하지 못했습니다 (${expMsg}). 다시 시도하거나 빌드 첨부 체크를 해제한 뒤 제출해 주세요.`,
