@@ -1,0 +1,15 @@
+Item Class: Bows
+Rarity: Rare
+Rare Item
+Shortbow
+--------
+Physical Damage: 9-17
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.10
+--------
+Requires: Level 16, 30 Dex
+--------
+Item Level: 82
+--------
+18% increased Projectile Speed
++21 to Dexterity

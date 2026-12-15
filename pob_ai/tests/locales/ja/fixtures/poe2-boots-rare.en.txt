@@ -1,0 +1,14 @@
+Item Class: Boots
+Rarity: Rare
+Rare Item
+Frayed Shoes
+--------
+Quality: +20% (augmented)
+Energy Shield: 40 (augmented)
+--------
+Requires: Level 30
+--------
+Item Level: 82
+--------
+25% increased Movement Speed
++33% to Lightning Resistance

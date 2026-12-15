@@ -40,7 +40,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
   onOpenMyBuilds,
   onOpenFeedback,
 }) => {
-  const { t } = useI18n();
+  const { tKey } = useI18n();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   // 탭 전환 시 열려 있던 모바일 드로어를 자동으로 닫는다.
@@ -76,22 +76,22 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
                 onGoPlanner();
               }
             }}
-            title={t("메인 검색 화면으로 돌아가기", "Back to home")}
+            title={tKey("nav.home.title", "Back to home")}
           >
             <PoeBrandEmblem size={19} className="index-brand-emblem" />
             <span className="index-brand-wordmark">{BRAND_NAME}</span>
             <BetaBadge compact />
           </button>
 
-          <nav className="site-primary-nav" aria-label={t("주 메뉴", "Primary navigation")}>
+          <nav className="site-primary-nav" aria-label={tKey("nav.primary.aria", "Primary navigation")}>
             <button
               type="button"
               className={`site-nav-item ${activeSection === "home" ? "is-active" : ""}`}
               aria-current={activeSection === "home" ? "page" : undefined}
               title={
                 hasReturn
-                  ? t("열려 있는 PoB 빌드로 돌아가기", "Return to active PoB build")
-                  : t("PoB 빌드 플래너", "PoB Build Planner")
+                  ? tKey("nav.planner.returnTitle", "Return to active PoB build")
+                  : tKey("nav.planner.title", "PoB Build Planner")
               }
               onClick={() => {
                 setMobileMenuOpen(false);
@@ -106,7 +106,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
               aria-current={activeSection === "guides" ? "page" : undefined}
               onClick={(e) => handleLinkClick(guidesHref, e)}
             >
-              <span>{t("빌드 가이드", "Build Guides")}</span>
+              <span>{tKey("nav.guides", "Build Guides")}</span>
             </a>
             <a
               href={dbHref}
@@ -114,7 +114,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
               aria-current={activeSection === "db" ? "page" : undefined}
               onClick={(e) => handleLinkClick(dbHref, e)}
             >
-              <span>DB</span>
+              <span>{tKey("nav.db", "DB")}</span>
             </a>
           </nav>
         </div>
@@ -122,7 +122,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
         <div className="site-header-right">
           <div
             className="index-engine-group site-engine-status"
-            title={t("PoB 엔진 연결 상태", "PoB engine status")}
+            title={tKey("nav.engineStatus.title", "PoB engine status")}
           >
             <span className={`index-engine-pill ${gamesAvailable.poe1 ? "on" : ""}`}>
               <i /> PoE 1
@@ -147,7 +147,11 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             type="button"
             className="site-mobile-menu-btn"
             aria-expanded={mobileMenuOpen}
-            aria-label={mobileMenuOpen ? t("메뉴 닫기", "Close menu") : t("메뉴 열기", "Open menu")}
+            aria-label={
+              mobileMenuOpen
+                ? tKey("nav.mobileMenu.close", "Close menu")
+                : tKey("nav.mobileMenu.open", "Open menu")
+            }
             onClick={() => setMobileMenuOpen((open) => !open)}
           >
             {mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}
@@ -156,7 +160,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
       </div>
 
       {mobileMenuOpen && (
-        <div className="site-mobile-drawer" role="region" aria-label={t("모바일 메뉴", "Mobile menu")}>
+        <div className="site-mobile-drawer" role="region" aria-label={tKey("nav.mobileMenu.aria", "Mobile menu")}>
           <button
             type="button"
             className={`site-mobile-link ${activeSection === "home" ? "is-active" : ""}`}
@@ -174,7 +178,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             aria-current={activeSection === "guides" ? "page" : undefined}
             onClick={(e) => handleLinkClick(guidesHref, e)}
           >
-            {t("빌드 가이드", "Build Guides")}
+            {tKey("nav.guides", "Build Guides")}
           </a>
           <a
             href={dbHref}
@@ -182,7 +186,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             aria-current={activeSection === "db" ? "page" : undefined}
             onClick={(e) => handleLinkClick(dbHref, e)}
           >
-            DB
+            {tKey("nav.db", "DB")}
           </a>
           <button
             type="button"
@@ -192,7 +196,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
               onOpenFeedback("bug");
             }}
           >
-            {t("버그 제보 · 기능 건의", "Report Bug & Feedback")}
+            {tKey("nav.feedback", "Report Bug & Feedback")}
           </button>
         </div>
       )}

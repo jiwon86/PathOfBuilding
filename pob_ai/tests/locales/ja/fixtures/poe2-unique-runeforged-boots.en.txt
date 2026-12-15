@@ -1,0 +1,10 @@
+Item Class: Boots
+Rarity: Unique
+Thunderstep
+Runeforged Studded Boots
+Base Type Id: Metadata/Items/Armours/Boots/FourBootsDex4CruelVerisium
+--------
+Item Level: 80
+--------
+20% increased Movement Speed
++40% to Lightning Resistance

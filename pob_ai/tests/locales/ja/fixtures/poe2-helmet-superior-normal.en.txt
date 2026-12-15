@@ -1,0 +1,8 @@
+Item Class: Helmets
+Rarity: Normal
+Superior Brimmed Helm
+--------
+Quality: +20% (augmented)
+Armour: 30 (augmented)
+--------
+Item Level: 10

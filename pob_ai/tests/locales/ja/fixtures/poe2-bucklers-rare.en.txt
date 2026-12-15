@@ -1,0 +1,13 @@
+Item Class: Bucklers
+Rarity: Rare
+Rare Item
+Wooden Buckler
+--------
+Block chance: 20%
+--------
+Requires: Level 22
+--------
+Item Level: 82
+--------
++40 to maximum Life
++11% to Chaos Resistance

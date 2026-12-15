@@ -1,0 +1,13 @@
+Item Class: Tower Shields
+Rarity: Rare
+Rare Item
+Painted Tower Shield
+--------
+Block chance: 26%
+--------
+Requires: Level 22
+--------
+Item Level: 82
+--------
++40 to maximum Life
++11% to Chaos Resistance

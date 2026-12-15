@@ -4,7 +4,7 @@ import { api } from "../api";
 import { PobLoadMask } from "../components/PobLoadMask";
 import { useI18n } from "../i18n";
 import { useGameI18n } from "../gameI18n";
-import { applyDocumentSeo } from "../seoMeta";
+import { applyDocumentSeo, isValidJaSeoText } from "../seoMeta";
 import type { GameId, TreeAssetManifest } from "../types";
 import type { DbBuildBridge } from "./buildBridge";
 import { useDbResource, useDbTree } from "./data";
@@ -12,8 +12,8 @@ import { DbInspector } from "./DbInspector";
 import { ResourceError } from "./DbNotice";
 import { DbHoverTooltip, useDbHover } from "./DbHoverTooltip";
 import { ChangeBadge } from "./DbChanges";
-import { DbTabHeader, sectionTitles } from "./DbTabLayout";
-import { catalogueFacets, filterCatalogue, sortCatalogue, type FacetKey } from "./filters";
+import { DbTabHeader, sectionTitleKeys, sectionTitles } from "./DbTabLayout";
+import { catalogueFacets, facetTitle, filterCatalogue, sortCatalogue, type FacetKey } from "./filters";
 import { buildRows, facetLabel, type DbListRow } from "./rows";
 import { dbPath } from "./route";
 import type { DbCategory, DbIndex } from "./types";
@@ -36,15 +36,17 @@ function Art({row,category,assets}:{row:DbListRow;category:DbCategory;assets?:Tr
 interface Props {game:GameId;category:DbCategory;id?:string;params:URLSearchParams;address:string;compact:boolean;
   index?:DbIndex;indexError?:unknown;retryIndex:()=>void;bridge:DbBuildBridge;navigate:(url:string,replace?:boolean)=>void}
 export function DbCatalogue({game,category,id,params,address,compact,index,indexError,retryIndex,bridge,navigate}:Props) {
-  const {isKo,t}=useI18n(),{packs,translateNode,translateStatLine}=useGameI18n();
+  const {isKo,lang,tKey}=useI18n(),{packs,translateNode,translateStatLine}=useGameI18n();
+  const isJaPoe2 = lang === "ja" && game === "poe2";
+  const useLocalizedStats = isKo || isJaPoe2;
   const version=category==="passives" ? id?.match(/^([^:]+):\d+$/)?.[1] ?? params.get("v") ?? undefined : undefined;
   const tree=useDbTree(game,version,category==="passives");
   const atlas=useDbResource<TreeAssetManifest>(tree.data && category==="passives"?[game,tree.data.treeVersion].join("/"):null,()=>api.treeAssetsManifest(game,tree.data!.treeVersion));
-  const rows=useMemo(()=>buildRows(category,index,tree.data,packs[game],translateNode),[category,index,tree.data,packs,game,translateNode]);
+  const rows=useMemo(()=>buildRows(category,index,tree.data,packs[game],translateNode,lang),[category,index,tree.data,packs,game,translateNode,lang]);
   const facets=useMemo(()=>catalogueFacets(category,game,rows,params),[category,game,rows,params]);
-  const {filtered,counts}=useMemo(()=>filterCatalogue(rows,params),[rows,params]);
+  const {filtered,counts}=useMemo(()=>filterCatalogue(rows,params,lang),[rows,params,lang]);
   const sort=params.get("sort")??"", table=params.get("view")==="table";
-  const sorted=useMemo(()=>sortCatalogue(filtered,sort,isKo),[filtered,sort,isKo]);
+  const sorted=useMemo(()=>sortCatalogue(filtered,sort,isJaPoe2 ? "ja" : isKo),[filtered,sort,isJaPoe2,isKo]);
   const pages=Math.max(1,Math.ceil(sorted.length/PAGE));
   const page=Math.max(1,Math.min(pages,Number.parseInt(params.get("page")??"1",10)||1));
   const visible=sorted.slice((page-1)*PAGE,page*PAGE);
@@ -89,97 +91,142 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
     const p=new URLSearchParams(params);if(value)p.set(key,value);else p.delete(key);navigate(dbPath(game,category,id,p),true);
   };
   const close=()=>{hover.clear();navigate(dbPath(game,category,undefined,viewParams(params)),true);};
-  const name=(r:DbListRow)=>(isKo&&r.ko)||r.name;
-  const subtype=(r:DbListRow)=>(isKo&&r.subKo)||r.sub||"";
-  const secondary=(r:DbListRow)=>isKo&&r.ko&&r.ko!==r.name?r.name:subtype(r);
+  const name=(r:DbListRow)=>(isJaPoe2&&r.localized)||(isKo&&r.ko)||r.name;
+  const subtype=(r:DbListRow)=>(isJaPoe2&&r.subLocalized)||(isKo&&r.subKo)||r.sub||"";
+  const secondary=(r:DbListRow)=>isJaPoe2&&r.localized&&r.localized!==r.name?r.name:isKo&&r.ko&&r.ko!==r.name?r.name:subtype(r);
   const selected=useMemo(()=>id?rows.find(r=>r.id===id || (category==="passives" && r.node && String(r.node.id)===id)):undefined,[rows,id,category]);
-  const { lang } = useI18n();
+  const jaPackReady = packs[game]?.lang === "ja";
   useEffect(()=>{
-    // 상세 URL(id 존재)인데 색인/트리가 아직 로딩 전이거나 미존재(404)인 경우
-    // 서버 SSR이 내려준 상세 canonical·title·noindex를 카테고리 목록 메타로 덮어쓰지 않는다.
-    if (id && !selected) return;
+    // 상세 URL(id 존재)인데 색인/트리가 아직 로딩 전이거나 미존재(404)인 경우,
+    // 또는 PoE 2 일본어 사전 로딩 전에는 서버 SSR이 내려준 상세 canonical·title·hreflang을 덮어쓰지 않는다.
+    if (id && (!selected || (isJaPoe2 && !jaPackReady))) return;
     const gKo = game === "poe2" ? "패스 오브 엑자일 2" : "패스 오브 엑자일 1";
     const gEn = game === "poe2" ? "Path of Exile 2" : "Path of Exile 1";
-    const secLabel = sectionTitles[category][isKo ? 0 : 1];
+    const secLabel = tKey(sectionTitleKeys[category], sectionTitles[category][1]);
+    const rawPath = address.split("?")[0].replace(/\/+$/, "") || "/";
     if (selected) {
       const dispKo = selected.ko && selected.ko !== selected.name ? `${selected.ko} (${selected.name})` : selected.name;
-      const dispEn = selected.ko && selected.ko !== selected.name ? `${selected.name} (${selected.ko})` : selected.name;
+      const dispJa = selected.localized && selected.localized !== selected.name ? `${selected.localized} (${selected.name})` : selected.name;
+      const dispEn = lang === "en" && selected.ko && selected.ko !== selected.name ? `${selected.name} (${selected.ko})` : selected.name;
       const seoId = category === "passives" && selected.node ? String(selected.node.id) : selected.id;
+      // PoE 2에서 실제 일본어 번역명(일본어 문자 포함·영문과 상이·미치환 토큰 없음)이 존재하는 상세 항목에만 한정 SEO 대상에 ja를 포함한다.
+      const hasJaDetail = game === "poe2" && isJaPoe2 && isValidJaSeoText(selected.localized, selected.name);
+      const availableSeoLocales = hasJaDetail ? (["en", "ko", "ja"] as const) : (["en", "ko"] as const);
+      // EN/KO 뷰에서는 일본어 사전을 추가 요청하지 않으므로 동일 경로 초기 SSR이 내려준 hreflang="ja"를 유지한다.
+      const preserveExistingLocales = game === "poe2" && !isJaPoe2 ? (["ja"] as const) : undefined;
+      const jaDescLines = isJaPoe2 && hasJaDetail
+        ? selected.lines
+            .slice(0, 3)
+            .map((line) => translateStatLine(game, line))
+            .filter((tr) => tr.origin === "official" && isValidJaSeoText(tr.text, tr.original))
+            .map((tr) => tr.text)
+        : [];
+      const jaDetailDesc =
+        jaDescLines.length > 0
+          ? `${gEn}の${secLabel}「${dispJa}」— ${jaDescLines.join(" · ")}`
+          : `${gEn}の${secLabel}「${dispJa}」の性能と効果を確認できます。`;
       applyDocumentSeo({
-        title: isKo ? `${dispKo} — ${gKo} ${secLabel} DB | POB AGENT` : `${dispEn} — ${gEn} ${secLabel} | POB AGENT DB`,
-        description: selected.lines.slice(0, 3).join(" · ") || `${dispEn} (${gEn})`,
+        title: isKo
+          ? `${dispKo} — ${gKo} ${secLabel} DB | POB AGENT`
+          : isJaPoe2
+            ? hasJaDetail
+              ? `${dispJa} — ${gEn} ${secLabel} DB | POB AGENT`
+              : `${selected.name} — ${gEn} ${secLabel} | POB AGENT DB`
+            : `${dispEn} — ${gEn} ${secLabel} | POB AGENT DB`,
+        description: isJaPoe2
+          ? hasJaDetail
+            ? jaDetailDesc
+            : `${selected.name} (${gEn})`
+          : selected.lines.slice(0, 3).join(" · ") || `${dispEn} (${gEn})`,
         canonicalPath: `/db/${game}/${category}/${encodeURIComponent(seoId)}`,
         lang,
+        availableSeoLocales,
+        preserveExistingLocales,
       });
     } else {
+      // /db 및 /db/poe2 단축 경로는 SSR(db_seo.py)과 동일하게 EN/KO 기본만 유지하고, 명시적 PoE 2 카테고리 경로만 JA 한정 SEO를 허용한다.
+      const isRootDb = rawPath === "/db";
+      const isExplicitPoe2Category = rawPath === `/db/poe2/${category}`;
+      const availableSeoLocales = isExplicitPoe2Category ? (["en", "ko", "ja"] as const) : (["en", "ko"] as const);
       applyDocumentSeo({
-        title: isKo ? `${gKo} ${secLabel} DB | POB AGENT` : `${gEn} ${secLabel} Database | POB AGENT`,
+        title: isKo
+          ? `${gKo} ${secLabel} DB | POB AGENT`
+          : isJaPoe2 && isExplicitPoe2Category
+            ? `${gEn} ${secLabel} DB | POB AGENT`
+            : `${gEn} ${secLabel} Database | POB AGENT`,
         description: isKo
-          ? `${gKo} ${secLabel} 한글·영문 통합 도감 — 능력치, 요구 조건, 패치 변경 이력 검색.`
-          : `${gEn} ${secLabel} database with stats, requirements, Korean/English names, and patch history.`,
-        canonicalPath: `/db/${game}/${category}`,
+          ? `${gKo} ${secLabel} 한글·영문 통합 DB — 능력치, 요구 조건, 패치 변경 이력 검색.`
+          : isJaPoe2 && isExplicitPoe2Category
+            ? `${gEn} ${secLabel} データベース — ステータス・装備条件・パッチ履歴を検索。`
+            : `${gEn} ${secLabel} database with stats, requirements, Korean/English names, and patch history.`,
+        canonicalPath: isRootDb ? "/db" : `/db/${game}/${category}`,
         lang,
+        availableSeoLocales,
       });
     }
-  },[game,category,id,selected,isKo,lang]);
+  },[address,game,category,id,selected,isKo,isJaPoe2,jaPackReady,lang,tKey,translateStatLine]);
   const count=(key:FacetKey,v:string)=>counts.get(key)?.get(v)??0;
   const sourceError=category==="passives"?tree.error:indexError, loaded=category==="passives"?!!tree.data:!!index;
-  const title=sectionTitles[category][isKo?0:1];
+  const title=tKey(sectionTitleKeys[category], sectionTitles[category][1]);
+  const facetLang = isJaPoe2 ? "ja" : isKo ? "ko" : "en";
+  // ja.ui ON · ja.db OFF 조합에서 한국어 팩의 classes가 일본어 패싯으로 새지 않도록 팩 언어를 일치시킨다.
+  const activePackClasses =
+    packs[game]?.lang === (isJaPoe2 ? "ja" : "ko") ? packs[game]?.classes : undefined;
   const cardBadges=(r:DbListRow)=><>{r.latest&&<ChangeBadge direction={r.latest}/>}
-    {r.legacy&&<span className="db-badge change-legacy">{t("변경 이력","Change history")}</span>}</>;
+    {r.legacy&&<span className="db-badge change-legacy">{tKey("db.badge.changeHistory","Change history")}</span>}</>;
   const visibleTags=useMemo(()=>category==="gems"?[...new Set(rows.flatMap(r=>r.tags))].sort():[],[category,rows]);
-  return <div className="db-body"><section className="db-list-pane" aria-label={t("DB 목록","DB catalogue")}>
+  return <div className="db-body"><section className="db-list-pane" aria-label={tKey("db.catalogue.aria","DB catalogue")}>
     <DbTabHeader game={game} category={category} version={category==="passives"?tree.data?.treeVersion:index?.treeVersion}>
-      <div className="db-search-bar"><label className="db-search"><Search size={16}/><input type="search" value={draft} aria-label={t("한글·영문 검색","Search Korean or English")}
-        placeholder={t("이름·유형·효과로 검색","Search names, types and effects")} onCompositionStart={()=>{composing.current=true;}}
+      <div className="db-search-bar"><label className="db-search"><Search size={16}/><input type="search" value={draft} aria-label={tKey("db.search.aria","Search database")}
+        placeholder={tKey("db.search.placeholder","Search names, types and effects")} onCompositionStart={()=>{composing.current=true;}}
         onCompositionEnd={e=>{composing.current=false;setDraft(e.currentTarget.value);if(e.currentTarget.value!==q)update("q",e.currentTarget.value);}}
         onChange={e=>{setDraft(e.target.value);if(!composing.current&&e.target.value!==q)update("q",e.target.value);}}/></label>
-        <button className="db-filter-toggle" aria-expanded={filtersOpen} onClick={()=>setFiltersOpen(!filtersOpen)}><Filter size={15}/>{t("필터","Filters")}{activeFilterCount? " "+activeFilterCount:""}</button></div>
+        <button className="db-filter-toggle" aria-expanded={filtersOpen} onClick={()=>setFiltersOpen(!filtersOpen)}><Filter size={15}/>{tKey("db.filters","Filters")}{activeFilterCount? " "+activeFilterCount:""}</button></div>
       <div className={"db-facet-panel"+(filtersOpen?" expanded":"")}>
-        {facets.map(f=>f.select?<label className="db-facet-select" key={f.key}>{isKo?f.ko:f.en}
-          <select value={params.get(f.key)??""} onChange={e=>update(f.key,e.target.value)}><option value="">{t("전체","All")} ({count(f.key,"")})</option>
-            {f.options.map(v=><option key={v} value={v}>{facetLabel(f.key,v,game,isKo,packs[game]?.classes)} ({count(f.key,v)})</option>)}</select></label>:
-          <div className="db-facet" key={f.key} role="group" aria-label={isKo?f.ko:f.en}><strong>{isKo?f.ko:f.en}</strong><div className="db-chips">
+        {facets.map(f=>f.select?<label className="db-facet-select" key={f.key}>{facetTitle(f,facetLang)}
+          <select value={params.get(f.key)??""} onChange={e=>update(f.key,e.target.value)}><option value="">{tKey("common.all","All")} ({count(f.key,"")})</option>
+            {f.options.map(v=><option key={v} value={v}>{facetLabel(f.key,v,game,facetLang,activePackClasses)} ({count(f.key,v)})</option>)}</select></label>:
+          <div className="db-facet" key={f.key} role="group" aria-label={facetTitle(f,facetLang)}><strong>{facetTitle(f,facetLang)}</strong><div className="db-chips">
             {["",...f.options].map(v=><button key={v} className={"db-chip"+(f.key==="color"?" color-"+v:"")} aria-pressed={(params.get(f.key)??"")===v}
               disabled={!!v && loaded && count(f.key,v)===0 && params.get(f.key)!==v} onClick={()=>update(f.key,params.get(f.key)===v?"":v)}>
-              {v?facetLabel(f.key,v,game,isKo,packs[game]?.classes):t("전체","All")} <b>{count(f.key,v).toLocaleString()}</b></button>)}
-            {f.key==="tag"&&<select aria-label={t("전체 태그","All tags")} value={params.get("tag")??""} onChange={e=>update("tag",e.target.value)}>
-              <option value="">{t("태그 더 보기","More tags")}</option>{visibleTags.map(v=><option key={v} value={v}>{facetLabel("tag",v,game,isKo)} ({count("tag",v)})</option>)}</select>}
+              {v?facetLabel(f.key,v,game,facetLang,activePackClasses):tKey("common.all","All")} <b>{count(f.key,v).toLocaleString()}</b></button>)}
+            {f.key==="tag"&&<select aria-label={tKey("db.allTags","All tags")} value={params.get("tag")??""} onChange={e=>update("tag",e.target.value)}>
+              <option value="">{tKey("db.moreTags","More tags")}</option>{visibleTags.map(v=><option key={v} value={v}>{facetLabel("tag",v,game,facetLang)} ({count("tag",v)})</option>)}</select>}
           </div></div>)}
       </div>
     </DbTabHeader>
-    <div className="db-results-head"><span aria-live="polite">{loaded?filtered.length.toLocaleString()+" "+t("개","results"):"…"}</span>
-      {(category==="items"||count("changed","1")>0)&&<button className="db-history-toggle" aria-pressed={params.get("changed")==="1"} onClick={()=>update("changed",params.has("changed")?"":"1")}>{t("변경 이력 있음","Has history")} <b>{count("changed","1")}</b></button>}
-      {(activeFilterCount>0||q)&&<button className="db-reset" onClick={clearFilters}>{t("초기화","Reset")}</button>}
-      <div className="db-view-tools"><select aria-label={t("정렬","Sort")} value={sort} onChange={e=>update("sort",e.target.value)}>
-        <option value="">{t("기본순","Default order")}</option>{category!=="passives"&&<><option value="level-asc">{t("요구 레벨 ↑","Required level ↑")}</option><option value="level-desc">{t("요구 레벨 ↓","Required level ↓")}</option></>}
-        <option value="name">{t("이름순","Name")}</option>{category!=="passives"&&<option value="change">{t("변경됨 우선","Changed first")}</option>}</select>
-        <button aria-label={t("그리드","Grid")} aria-pressed={!table} onClick={()=>update("view","")}><Grid2X2 size={16}/></button>
-        <button aria-label={t("표","Table")} aria-pressed={table} onClick={()=>update("view","table")}><Table2 size={16}/></button></div>
+    <div className="db-results-head"><span aria-live="polite">{loaded?filtered.length.toLocaleString()+" "+tKey("db.results.unit","results"):"…"}</span>
+      {(category==="items"||count("changed","1")>0)&&<button className="db-history-toggle" aria-pressed={params.get("changed")==="1"} onClick={()=>update("changed",params.has("changed")?"":"1")}>{tKey("db.hasHistory","Has history")} <b>{count("changed","1")}</b></button>}
+      {(activeFilterCount>0||q)&&<button className="db-reset" onClick={clearFilters}>{tKey("common.reset","Reset")}</button>}
+      <div className="db-view-tools"><select aria-label={tKey("db.sort.aria","Sort")} value={sort} onChange={e=>update("sort",e.target.value)}>
+        <option value="">{tKey("db.sort.default","Default order")}</option>{category!=="passives"&&<><option value="level-asc">{tKey("db.sort.levelAsc","Required level ↑")}</option><option value="level-desc">{tKey("db.sort.levelDesc","Required level ↓")}</option></>}
+        <option value="name">{tKey("db.sort.name","Name")}</option>{category!=="passives"&&<option value="change">{tKey("db.sort.change","Changed first")}</option>}</select>
+        <button aria-label={tKey("db.view.grid","Grid")} aria-pressed={!table} onClick={()=>update("view","")}><Grid2X2 size={16}/></button>
+        <button aria-label={tKey("db.view.table","Table")} aria-pressed={table} onClick={()=>update("view","table")}><Table2 size={16}/></button></div>
     </div>
     <div className="db-results" ref={list} onScroll={hover.clear}>
-      {sourceError!=null?<ResourceError cause={sourceError} retry={category==="passives"?tree.retry:retryIndex}/>:!loaded?<PobLoadMask variant="section" label={t("DB 목록을 불러오는 중…","Loading DB entries…")}/>:
-       !visible.length?<div className="db-notice">{t("조건에 맞는 항목이 없습니다.","No entries match these filters.")} <button onClick={clearFilters}>{t("필터 초기화","Reset filters")}</button></div>:
-       table ? <table className="db-catalog-table"><thead><tr><th>{t("이름","Name")}</th><th>{t("유형","Type")}</th><th>{t("요구 Lv","Req. Lv")}</th><th>{t("이력","History")}</th></tr></thead>
+      {sourceError!=null?<ResourceError cause={sourceError} retry={category==="passives"?tree.retry:retryIndex}/>:!loaded?<PobLoadMask variant="section" label={tKey("db.loadingList","Loading DB entries…")}/>:
+       !visible.length?<div className="db-notice">{tKey("db.empty","No entries match these filters.")} <button onClick={clearFilters}>{tKey("db.resetFilters","Reset filters")}</button></div>:
+       table ? <table className="db-catalog-table"><thead><tr><th>{tKey("db.table.name","Name")}</th><th>{tKey("db.table.type","Type")}</th><th>{tKey("db.table.reqLv","Req. Lv")}</th><th>{tKey("db.table.history","History")}</th></tr></thead>
         <tbody>{visible.map(r=><tr key={r.id} {...pointerProps(r)} className={id===r.id?"selected":""} onClick={e=>{if(!(e.target as Element).closest("a")&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)select(r);}}>
           <td><a className="db-table-entry" {...linkProps(r)}><Art row={r} category={category} assets={atlas.data}/><span><strong>{name(r)}</strong><small>{secondary(r)}</small></span></a></td>
-          <td>{facetLabel("kind",r.type??r.kind,game,isKo)}</td><td>{r.level??"—"}</td><td>{cardBadges(r)}</td></tr>)}</tbody></table>:
+          <td>{facetLabel("kind",r.type??r.kind,game,facetLang)}</td><td>{r.level??"—"}</td><td>{cardBadges(r)}</td></tr>)}</tbody></table>:
        <div className="db-grid">{visible.map(r=><a key={r.id} className={"db-card kind-"+r.kind.toLowerCase()} {...linkProps(r)} {...pointerProps(r)}>
           <div className="db-card-head"><Art row={r} category={category} assets={atlas.data}/><span className="db-card-names"><strong>{name(r)}</strong>{secondary(r)&&<small>{secondary(r)}</small>}</span></div>
-          <div className="db-card-meta"><span>{(category==="items" && subtype(r)) || facetLabel("kind",r.kind,game,isKo)}</span>{r.level!=null&&<span>Lv. {r.level}</span>}</div>
-          {r.lines.length>0&&<div className="db-card-summary">{r.lines.slice(0,2).map((s,i)=><p key={i}>{isKo?translateStatLine(game,s).text:s}</p>)}</div>}
+          <div className="db-card-meta"><span>{(category==="items" && subtype(r)) || facetLabel("kind",r.kind,game,facetLang)}</span>{r.level!=null&&<span>Lv. {r.level}</span>}</div>
+          {r.lines.length>0&&<div className="db-card-summary">{r.lines.slice(0,2).map((s,i)=><p key={i}>{useLocalizedStats?translateStatLine(game,s).text:s}</p>)}</div>}
           {(r.latest||r.legacy)&&<div className="db-card-badges">{cardBadges(r)}</div>}</a>)}</div>}
     </div>
     <div className="db-pager"><small>{loaded&&sorted.length>0?(page-1)*PAGE+1+"–"+Math.min(page*PAGE,sorted.length)+" / "+sorted.length.toLocaleString():""}</small>
-      <button disabled={page<=1} aria-label={t("이전 페이지","Previous page")} onClick={()=>update("page",String(page-1))}><ChevronLeft size={16}/></button>
-      <label><select aria-label={t("페이지","Page")} value={page} onChange={e=>update("page",e.target.value)}>{Array.from({length:pages},(_,i)=><option key={i+1} value={i+1}>{i+1} / {pages}</option>)}</select></label>
-      <button disabled={page>=pages} aria-label={t("다음 페이지","Next page")} onClick={()=>update("page",String(page+1))}><ChevronRight size={16}/></button></div>
+      <button disabled={page<=1} aria-label={tKey("db.pager.prev","Previous page")} onClick={()=>update("page",String(page-1))}><ChevronLeft size={16}/></button>
+      <label><select aria-label={tKey("db.pager.page","Page")} value={page} onChange={e=>update("page",e.target.value)}>{Array.from({length:pages},(_,i)=><option key={i+1} value={i+1}>{i+1} / {pages}</option>)}</select></label>
+      <button disabled={page>=pages} aria-label={tKey("db.pager.next","Next page")} onClick={()=>update("page",String(page+1))}><ChevronRight size={16}/></button></div>
   </section>
-  {id && <section className="db-detail-pane" aria-label={t("상세 정보","Entry details")} key={id}>
+  {id && <section className="db-detail-pane" aria-label={tKey("db.detail.aria","Entry details")} key={id}>
     <header className="db-detail-head"><div><small>{game==="poe1"?"PoE 1":"PoE 2"} · {title}</small><h2>{selected?name(selected):title}</h2></div>
-      <button aria-label={t("목록으로","Back to list")} onClick={close}><X size={16}/><span>{t("닫기","Close")}</span></button></header>
+      <button aria-label={tKey("db.detail.back","Back to list")} onClick={close}><X size={16}/><span>{tKey("common.close","Close")}</span></button></header>
     {category==="passives" && tree.error!=null ? <ResourceError cause={tree.error} retry={tree.retry}/> :
-      category==="passives" && !tree.data?<PobLoadMask variant="compact" label={t("패시브 트리를 불러오는 중…","Loading passive tree…")}/>:
+      category==="passives" && !tree.data?<PobLoadMask variant="compact" label={tKey("db.loadingTree","Loading passive tree…")}/>:
       <DbInspector game={game} category={category} id={id} pinned params={params} index={index} tree={tree.data} assets={atlas.data}
         assetError={atlas.error} retryAssets={atlas.retry} bridge={bridge} setOption={setOption}/>}
   </section>}

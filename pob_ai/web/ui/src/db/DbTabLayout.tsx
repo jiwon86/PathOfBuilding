@@ -15,6 +15,15 @@ export const sectionTitles = {
   history: ["패치 이력", "Patch history"],
 } as const satisfies Record<DbSection, readonly [string, string]>;
 
+export const sectionTitleKeys = {
+  items: "db.section.items",
+  gems: "db.section.gems",
+  passives: "db.section.passives",
+  socketables: "db.section.socketables",
+  affixes: "db.section.affixes",
+  history: "db.section.history",
+} as const satisfies Record<DbSection, string>;
+
 const icons = {
   items: Shield,
   gems: Gem,
@@ -27,31 +36,35 @@ const icons = {
 interface LayoutProps {
   game: GameId;
   category: DbSection;
+  /** 현재 URL에 명시된 lang 쿼리 파라미터(게임·분류 전환 시 언어 파라미터 유실 방지). */
+  langParam?: string;
   navigate: (url: string) => void;
   children: ReactNode;
 }
 
-export function DbTabLayout({ game, category, navigate, children }: LayoutProps) {
-  const { t, isKo } = useI18n();
+export function DbTabLayout({ game, category, langParam, navigate, children }: LayoutProps) {
+  const { lang, tKey } = useI18n();
+  // URL에 lang 파라미터가 있었더라도 언어 전환기로 EN으로 바꾼 뒤에는 이전 ?lang=ko를 되살리지 않는다.
+  const tabParams = langParam && lang !== "en" ? new URLSearchParams({ lang }) : undefined;
   return (
     <>
       <div className="db-navigation">
         <div className="db-navigation-inner">
-          <div className="db-game" role="group" aria-label={t("게임", "Game")}>
+          <div className="db-game" role="group" aria-label={tKey("db.game.aria", "Game")}>
             {(["poe2", "poe1"] as const).map(g => (
               <button
                 key={g}
                 aria-pressed={g === game}
-                onClick={() => { if (g !== game) navigate(dbPath(g, category)); }}
+                onClick={() => { if (g !== game) navigate(dbPath(g, category, undefined, tabParams)); }}
               >
                 {formatGameTitle(g)}
               </button>
             ))}
           </div>
-          <nav className="db-cats" aria-label={t("DB 분류", "DB categories")}>
+          <nav className="db-cats" aria-label={tKey("db.categories.aria", "DB categories")}>
             {dbCategories.map(section => {
               const Icon = icons[section];
-              const url = dbPath(game, section);
+              const url = dbPath(game, section, undefined, tabParams);
               return (
                 <a
                   key={section}
@@ -64,7 +77,7 @@ export function DbTabLayout({ game, category, navigate, children }: LayoutProps)
                   }}
                 >
                   <Icon size={16} aria-hidden="true" />
-                  {sectionTitles[section][isKo ? 0 : 1]}
+                  {tKey(sectionTitleKeys[section], sectionTitles[section][1])}
                 </a>
               );
             })}
@@ -85,13 +98,13 @@ interface HeaderProps {
 }
 
 export function DbTabHeader({ game, category, version, hint, children }: HeaderProps) {
-  const { isKo } = useI18n();
+  const { tKey } = useI18n();
   const patch = extractGameVersion({ treeVersion: version });
   return (
     <header className="db-controls">
       <div className="db-catalog-heading">
         <div className="db-heading-main">
-          <h1>{sectionTitles[category][isKo ? 0 : 1]}</h1>
+          <h1>{tKey(sectionTitleKeys[category], sectionTitles[category][1])}</h1>
           {hint && <p className="db-heading-hint">{hint}</p>}
         </div>
         <span className="db-version-badge">{formatGameTitle(game)}{patch && ` · ${patch}`}</span>

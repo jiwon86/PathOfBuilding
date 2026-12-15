@@ -1,0 +1,13 @@
+Item Class: Sceptres
+Rarity: Rare
+Rare Item
+Stoic Sceptre
+--------
+Spirit: 100
+--------
+Requires: Level 30, 40 Int
+--------
+Item Level: 82
+--------
++30 to Spirit
++41 to maximum Mana

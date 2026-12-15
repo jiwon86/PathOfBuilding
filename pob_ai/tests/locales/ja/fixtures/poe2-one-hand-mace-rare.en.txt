@@ -1,0 +1,16 @@
+Item Class: One Hand Maces
+Rarity: Rare
+Rare Item
+Slim Mace
+--------
+Physical Damage: 18-37 (augmented)
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.55 (augmented)
+--------
+Requires: Level 28, 50 Str
+--------
+Item Level: 82
+--------
+89% increased Physical Damage
+Adds 4 to 9 Physical Damage
+8% increased Attack Speed

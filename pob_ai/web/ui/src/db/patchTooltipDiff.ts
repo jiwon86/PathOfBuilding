@@ -536,7 +536,7 @@ export function buildGemPatchTooltip(
   for (const ch of clientByKey.values()) {
     const isAltClient = ch.field.startsWith("altQuality.");
 
-    if (isAltClient && (ch.ko?.before || ch.ko?.after)) {
+    if (isAltClient && isKo && (ch.ko?.before || ch.ko?.after)) {
       // 젬링 추가 퀄리티 변경은 여러 줄이 있어도 모두 누적해 한 줄 인라인 수치 빗금으로 표시한다.
       const cleanField = ch.ko.field?.replace(/^젬링 추가 퀄리티\s*\([^)]*\)\s*·\s*/, "");
       const beforeSentence = ch.ko.before
@@ -566,7 +566,7 @@ export function buildGemPatchTooltip(
       continue;
     }
 
-    if (ch.ko?.before || ch.ko?.after) {
+    if (isKo && (ch.ko?.before || ch.ko?.after)) {
       const labelPrefix = ch.ko.field && ch.ko.field !== "효과 수치" ? `${ch.ko.field}: ` : "";
       const beforeLine = ch.ko.before ? labelPrefix + ch.ko.before : undefined;
       const afterLine = ch.ko.after ? labelPrefix + ch.ko.after : undefined;

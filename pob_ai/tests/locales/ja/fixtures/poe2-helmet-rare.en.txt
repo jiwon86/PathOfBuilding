@@ -1,0 +1,14 @@
+Item Class: Helmets
+Rarity: Rare
+Rare Item
+Brimmed Helm
+--------
+Armour: 152
+--------
+Requires: Level 33, 30 Str
+--------
+Item Level: 82
+--------
++40 to Armour
++48 to maximum Life
++31% to Fire Resistance

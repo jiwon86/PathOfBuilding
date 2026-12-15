@@ -1,0 +1,11 @@
+Item Class: Rings
+Rarity: Rare
+Rare Item
+Ruby Ring
+--------
+Requires: Level 48
+--------
+Item Level: 70
+--------
++30 to maximum Life
+--------

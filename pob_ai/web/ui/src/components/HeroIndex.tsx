@@ -124,7 +124,7 @@ export const HeroIndex: React.FC<Props> = ({
   onRemoveRecent,
   onOpenFeedback,
 }) => {
-  const { isKo, t } = useI18n();
+  const { isKo, lang, t, tKey } = useI18n();
   const { translateClass, ensurePack } = useGameI18n();
   const reducedMotion = useSyncExternalStore(
     subscribeMotionPreference,
@@ -197,7 +197,9 @@ export const HeroIndex: React.FC<Props> = ({
     clearNewBuildHighlight();
     setOpenStartGame((prev) => {
       const next = prev === game ? null : game;
-      if (next && isKo) void ensurePack(next);
+      if (next && (isKo || (lang === "ja" && next === "poe2"))) {
+        void ensurePack(next, false, lang === "ja" && next === "poe2" ? "ja" : "ko");
+      }
       return next;
     });
     setError(null);
@@ -380,8 +382,8 @@ export const HeroIndex: React.FC<Props> = ({
               }}
               onFocus={() => setOmniboxFocused(true)}
               onBlur={() => setOmniboxFocused(false)}
-              placeholder={t(
-                "PoB 공유코드 · pobb.in / Maxroll / poe.ninja 링크 · XML · .build 붙여넣기 (PoE 1 · 2)",
+              placeholder={tKey(
+                "hero.placeholder",
                 "Paste PoB code, pobb.in / Maxroll / poe.ninja URL, XML, or .build JSON (PoE1/2)",
               )}
               aria-label={t(
@@ -410,7 +412,7 @@ export const HeroIndex: React.FC<Props> = ({
               <button
                 type="button"
                 className="omnibox-icon-btn"
-                title={t("입력 지우기", "Clear input")}
+                title={tKey("hero.clearInput", "Clear input")}
                 onClick={() => {
                   setQuery("");
                   setError(null);
@@ -446,11 +448,11 @@ export const HeroIndex: React.FC<Props> = ({
             <button type="submit" className="omnibox-submit" disabled={busy}>
               {loadingMode === "open" || loadingMode === "recommend" ? (
                 <>
-                  <Loader2 size={14} className="spin" /> {t("여는 중...", "Opening...")}
+                  <Loader2 size={14} className="spin" /> {tKey("hero.opening", "Opening...")}
                 </>
               ) : (
                 <>
-                  <span>{t("빌드 열기", "Open Build")}</span>
+                  <span>{tKey("hero.openBuild", "Open Build")}</span>
                   <ArrowRight size={14} />
                 </>
               )}
@@ -466,7 +468,7 @@ export const HeroIndex: React.FC<Props> = ({
               onClick={() => fileRef.current?.click()}
             >
               <Paperclip size={13} />
-              <span>{t(".xml / .txt / .build 첨부", "Attach .xml / .txt / .build")}</span>
+              <span>{tKey("hero.attachFile", "Attach .xml / .txt / .build")}</span>
             </button>
 
             <button
@@ -482,7 +484,7 @@ export const HeroIndex: React.FC<Props> = ({
               ) : (
                 <Plus size={13} />
               )}
-              <span>{t("PoE 1 새 빌드", "New PoE 1 Build")}</span>
+              <span>{tKey("hero.newPoe1Build", "New PoE 1 Build")}</span>
             </button>
 
             {gamesAvailable.poe2 && (
@@ -499,7 +501,7 @@ export const HeroIndex: React.FC<Props> = ({
                 ) : (
                   <Plus size={13} />
                 )}
-                <span>{t("PoE 2 새 빌드", "New PoE 2 Build")}</span>
+                <span>{tKey("hero.newPoe2Build", "New PoE 2 Build")}</span>
               </button>
             )}
           </div>
@@ -639,7 +641,7 @@ export const HeroIndex: React.FC<Props> = ({
               <div className="index-recent-head">
                 <span className="index-recent-title">
                   <Clock size={12} />
-                  {t("최근 작업한 빌드", "Recent Builds")}
+                  {tKey("hero.recentBuilds", "Recent Builds")}
                 </span>
                 <span className="index-recent-hint">
                   {t("클릭 시 이전 세션 또는 로컬 백업에서 바로 이어서 열립니다", "Click to resume session or restore from local backup")}

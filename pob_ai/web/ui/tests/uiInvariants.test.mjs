@@ -90,8 +90,8 @@ test("글로벌 주 메뉴(POB · 빌드 가이드 · DB)는 모두 동일한 �
   const navMatches = siteHeaderTsx.match(/className=\{`site-nav-item\b/g) ?? [];
   assert.equal(navMatches.length, 3, "주 메뉴는 POB · 빌드 가이드 · DB 3개 항목이어야 합니다.");
   assert.match(siteHeaderTsx, /<span>\{plannerLabel\}<\/span>/);
-  assert.match(siteHeaderTsx, /<span>\{t\("빌드 가이드", "Build Guides"\)\}<\/span>/);
-  assert.match(siteHeaderTsx, /<span>DB<\/span>/);
+  assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.guides", "Build Guides"\)\}<\/span>/);
+  assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.db", "DB"\)\}<\/span>/);
 
   const baseNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item") && !s.includes(":hover") && !s.includes(".is-db") && !s.includes(".is-active") && !s.includes(":focus-visible") && !s.includes("> span"));
   const dbNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item.is-db") && !s.includes(":hover") && !s.includes("::before"));

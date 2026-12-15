@@ -4,6 +4,8 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { PoeAstrolabeLangIcon } from "./components/PoeIcons";
+import { EN_COMMON_MESSAGES } from "./locales/en/common";
+import { KO_COMMON_MESSAGES } from "./locales/ko/common";
 import {
   loadUiCatalog,
   resolveKeyedMessage,
@@ -71,21 +73,35 @@ function readInitialLang(): Lang {
   return resolved.lang;
 }
 
+// 기본 GA 언어(en·ko)는 첫 페인트 영문 깜빡임(FOUC)과 청크 실패 회귀를 막기 위해 즉시 시드하고,
+// 확장 언어(ja 등)만 loadUiCatalog로 지연 로딩한다.
+const INITIAL_CATALOGS: Partial<Record<LocaleId, UiMessageCatalog>> = {
+  en: EN_COMMON_MESSAGES,
+  ko: KO_COMMON_MESSAGES,
+};
+const INITIAL_CATALOG_STATUS: Partial<Record<LocaleId, "ready" | "failed">> = {
+  en: "ready",
+  ko: "ready",
+};
+
 const I18nContext = createContext<I18nContextValue>({
   lang: "ko",
   localeSpec: LOCALE_SPECS.ko,
   isKo: true,
-  catalogReady: false,
+  catalogReady: true,
   setLang: () => {},
   t: (ko) => ko,
-  tKey: (_key, fallbackEn, vars) => resolveKeyedMessage("en", undefined, _key, fallbackEn, vars),
+  tKey: (key, fallbackEn, vars) =>
+    resolveKeyedMessage("ko", KO_COMMON_MESSAGES, key, fallbackEn, vars),
   getMissingUiKeys: () => [],
 });
 
 export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [lang, setLangState] = useState<Lang>(readInitialLang);
-  const [catalogs, setCatalogs] = useState<Partial<Record<LocaleId, UiMessageCatalog>>>({});
-  const [catalogStatus, setCatalogStatus] = useState<Partial<Record<LocaleId, "ready" | "failed">>>({});
+  const [catalogs, setCatalogs] =
+    useState<Partial<Record<LocaleId, UiMessageCatalog>>>(INITIAL_CATALOGS);
+  const [catalogStatus, setCatalogStatus] =
+    useState<Partial<Record<LocaleId, "ready" | "failed">>>(INITIAL_CATALOG_STATUS);
   const missingKeysByLocaleRef = useRef<Map<LocaleId, Set<string>>>(new Map());
 
   const setLang = useCallback((next: Lang) => {

@@ -1,11 +1,14 @@
-"""PoE 1 · PoE 2 정적 도감(DB) 및 공개 가이드의 해외(ENG)·국내(KOR) 검색엔진 최적화(SSR SEO + 동적 사이트맵)."""
+"""PoE 1 · PoE 2 정적 DB 및 공개 가이드의 다국어 SSR과 동적 사이트맵."""
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
+from functools import cached_property
 from hashlib import sha256
 from html import escape
 import json
+import logging
 from pathlib import Path
 import re
 import threading
@@ -25,10 +28,20 @@ from .db_store import (
     InvalidDbIdError,
 )
 from .guides_store import GuidesStore
-from .i18n_bundle import DEFAULT_BUNDLE_DIR, I18nBundle, I18nBundleError
+from .i18n_bundle import (
+    DEFAULT_BUNDLE_DIR,
+    I18nBundle,
+    I18nBundleError,
+    default_locale_dictionary,
+)
+from .locales.registry import is_capability_enabled
 from .localization import LocalizationCatalog
 
-LangCode = Literal["en", "ko"]
+LangCode = Literal["en", "ko", "ja"]
+_LANGS: tuple[LangCode, ...] = ("en", "ko", "ja")
+_GAMES: tuple[GameId, ...] = ("poe2", "poe1")
+_LOCALES = {"en": "en_US", "ko": "ko_KR", "ja": "ja_JP"}
+_LANG_LABELS = {"en": "English", "ko": "한국어", "ja": "日本語"}
 
 _PUBLIC_ORIGIN = "https://pobagent.com"
 _HEAD_SEO_RE = re.compile(
@@ -44,6 +57,8 @@ _HIGH_VALUE_PASSIVE_TYPES = frozenset(
     {"Keystone", "Notable", "Mastery", "AscendancyNotable"}
 )
 _INDEXED_CATEGORIES: tuple[DbCategory, ...] = ("items", "gems", "socketables")
+_JA_CATEGORIES = (*_INDEXED_CATEGORIES, "passives")
+_JA_SCRIPT = re.compile("[ぁ-ゖァ-ヺ一-鿿々]")
 _MAX_COLLECTION_LINKS = 60
 _MAX_DESCRIPTION_CHARS = 158
 _GUIDES_SITEMAP_TTL_SEC = 60.0
@@ -62,24 +77,32 @@ _SECTION_META: dict[str, dict[str, str]] = {
     "items": {
         "ko": "장비",
         "en": "Items & Uniques",
+        "ja": "装備とユニークアイテム",
+        "desc_ja": "ユニークアイテムとベースアイテムの性能、必要レベル、バリエーション、変更履歴を確認できます。",
         "desc_ko": "유니크 장비와 베이스 아이템의 능력치·요구 레벨·변형·패치 이력을 한국어와 영어로 검색하세요.",
         "desc_en": "Browse unique items and base equipment with stats, level requirements, variants, and patch history.",
     },
     "gems": {
         "ko": "스킬 젬",
         "en": "Skill & Support Gems",
+        "ja": "スキルジェムとサポートジェム",
+        "desc_ja": "ジェムのレベルごとのダメージ、消費コスト、品質による効果、タグを確認できます。",
         "desc_ko": "액티브 스킬 젬과 보조 젬의 레벨별 피해·마나 소모·품질 효과·태그를 한국어와 영어로 확인하세요.",
         "desc_en": "Browse active and support gems with level scaling, resource cost, quality bonuses, and tags.",
     },
     "passives": {
         "ko": "패시브 노드",
         "en": "Passive Skill Tree Nodes",
+        "ja": "パッシブスキルツリー",
+        "desc_ja": "キーストーンや重要なパッシブスキル、アセンダンシーの効果とツリー上の位置を調べられます。",
         "desc_ko": "키스톤·주요 패시브(노터블)·숙련·전직 노드의 상세 효과와 트리 위치를 검색하세요.",
         "desc_en": "Explore keystones, notables, masteries, and ascendancy passives from the passive skill tree.",
     },
     "socketables": {
         "ko": "룬·주얼",
         "en": "Runes, Soul Cores & Jewels",
+        "ja": "ルーン・ソウルコア・ジュエル",
+        "desc_ja": "ルーン、ソウルコア、偶像、ジュエルの効果を装備部位ごとに比較できます。",
         "desc_ko": "장착 슬롯별 룬·영혼 핵·우상·유니크 주얼 옵션을 한눈에 비교하세요.",
         "desc_en": "Browse runes, soul cores, idols, and jewels with slot-specific socket effects.",
     },
@@ -114,6 +137,51 @@ _KIND_LABELS: dict[str, tuple[str, str]] = {
 }
 
 
+_JA_KIND_LABELS = {
+    "unique": "ユニークアイテム",
+    "base": "ベースアイテム",
+    "active": "スキルジェム",
+    "support": "サポートジェム",
+    "rune": "ルーン",
+    "soul_core": "ソウルコア",
+    "idol": "偶像",
+    "jewel": "ジュエル",
+    "Keystone": "キーストーン",
+    "Notable": "重要なパッシブスキル",
+    "Mastery": "マスタリー",
+    "AscendancyNotable": "アセンダンシーパッシブ",
+}
+
+
+@dataclass(frozen=True)
+class _JapaneseDb:
+    """같은 PoE 2 스냅샷에서 SSR과 사이트맵이 공유하는 번역 판정."""
+
+    fingerprint: str
+    data: dict[str, Any]
+
+    def name(self, category: str, row: dict[str, Any]) -> str | None:
+        english = str(row.get("name") or "").strip()
+        if not english:
+            return None
+        if category == "passives":
+            node_id = str(row.get("variantId") or row["id"])
+            node = self.data["nodesById"].get(node_id)
+            label = (
+                node["name"]
+                if node and node["en"].strip() == english
+                else self.data["nodeNames"].get(english)
+            )
+        else:
+            # 젬과 아이템 사전에 같은 영문으로 다른 이름이 있다(Idle Hands 등).
+            names = self.data["gems" if category == "gems" else "items"]
+            label = names.get(english)
+        if not label or label.strip() == english or not _JA_SCRIPT.search(label):
+            return None
+        # Soul Crystal: {0} 등 치환되지 않은 템플릿은 완성된 번역명이 아니다.
+        return None if "{" in label or "}" in label else label.strip()
+
+
 @dataclass(frozen=True)
 class CachedXmlPayload:
     """ETag와 사전 직렬화된 XML 바이트를 보관하는 사이트맵 캐시 항목."""
@@ -131,28 +199,44 @@ def _compact_text(text: str, limit: int = _MAX_DESCRIPTION_CHARS) -> str:
     return clean[: limit - 1].rstrip() + "…"
 
 
+def _display_name(english: str, local: str | None, lang: LangCode) -> str:
+    if not local or local == english:
+        return english
+    return f"{english} ({local})" if lang == "en" else f"{local} ({english})"
+
+
+def _lang_path(path: str, lang: LangCode) -> str:
+    if lang == "en":
+        return path
+    sep = "&" if "?" in path else "?"
+    return f"{path}{sep}lang={lang}"
+
+
 def _absolute_url(origin: str, path: str, lang: LangCode) -> str:
-    base = origin.rstrip("/")
     clean_path = path if path.startswith("/") else f"/{path}"
-    if lang == "ko":
-        sep = "&" if "?" in clean_path else "?"
-        return f"{base}{clean_path}{sep}lang=ko"
-    return f"{base}{clean_path}"
+    return origin.rstrip("/") + _lang_path(clean_path, lang)
 
 
-def _xml_url_entry(origin: str, path: str, *, changefreq: str, priority: str) -> str:
-    en_url = escape(_absolute_url(origin, path, "en"))
-    ko_url = escape(_absolute_url(origin, path, "ko"))
+def _xml_url_entry(
+    origin: str,
+    path: str,
+    langs: tuple[LangCode, ...],
+    *,
+    changefreq: str,
+    priority: str,
+) -> str:
+    urls = {code: escape(_absolute_url(origin, path, code)) for code in langs}
     alt_links = (
-        f'<xhtml:link rel="alternate" hreflang="en" href="{en_url}"/>'
-        f'<xhtml:link rel="alternate" hreflang="ko" href="{ko_url}"/>'
-        f'<xhtml:link rel="alternate" hreflang="x-default" href="{en_url}"/>'
+        "".join(
+            f'<xhtml:link rel="alternate" hreflang="{code}" href="{url}"/>'
+            for code, url in urls.items()
+        )
+        + f'<xhtml:link rel="alternate" hreflang="x-default" href="{urls["en"]}"/>'
     )
-    return (
-        f"<url><loc>{en_url}</loc>{alt_links}"
+    return "".join(
+        f"<url><loc>{url}</loc>{alt_links}"
         f"<changefreq>{changefreq}</changefreq><priority>{priority}</priority></url>"
-        f"<url><loc>{ko_url}</loc>{alt_links}"
-        f"<changefreq>{changefreq}</changefreq><priority>{priority}</priority></url>"
+        for url in urls.values()
     )
 
 
@@ -169,7 +253,7 @@ def _html_escape_attr(value: str) -> str:
 
 
 class DbSeoService:
-    """정적 DB 번들·로컬 한국어 사전·공개 가이드를 조합해 SSR 메타/본문 및 분할 사이트맵을 생성한다."""
+    """정적 DB 번들·언어별 사전·공개 가이드로 SSR과 분할 사이트맵을 생성한다."""
 
     def __init__(
         self,
@@ -179,12 +263,24 @@ class DbSeoService:
         localization: LocalizationCatalog | None = None,
         guides_store: GuidesStore | None = None,
         public_origin: str = _PUBLIC_ORIGIN,
+        seo_locales: Collection[str] | None = None,
     ) -> None:
         self._db = db_store
         self._bundle = i18n_bundle
         self._localization = localization
         self._guides = guides_store
         self._origin = public_origin.rstrip("/")
+        self._langs = tuple(
+            code
+            for code in _LANGS
+            if code == "en"
+            or (
+                is_capability_enabled(code, "seo")
+                if seo_locales is None
+                else code in seo_locales
+            )
+        )
+        self._base_langs = tuple(code for code in self._langs if code != "ja")
         self._lock = threading.RLock()
         self._ko_cache: dict[GameId, dict[str, Any]] = {}
         self._tree_index_cache: dict[
@@ -192,6 +288,33 @@ class DbSeoService:
         ] = {}
         self._sitemap_cache: dict[str, CachedXmlPayload] = {}
         self._default_bundle_attempted = False
+
+    def resolve_lang(self, raw_lang: str | None) -> LangCode:
+        """공개 언어를 확인한다. 페이지별 번역 유무는 DB 행을 읽은 뒤 판정한다."""
+        value = (raw_lang or "").strip().lower()
+        return next((code for code in self._langs if code == value), "en")
+
+    @cached_property
+    def _japanese(self) -> _JapaneseDb | None:
+        if "ja" not in self._langs or not self._db.has_game("poe2"):
+            return None
+        try:
+            payload = (
+                self._bundle.dictionary("poe2", "ja")
+                if self._bundle is not None
+                else default_locale_dictionary("poe2", "ja")
+            )
+            payload.for_tree(self._db.manifest("poe2")["treeVersion"])
+        except (KeyError, I18nBundleError) as exc:
+            # 선택 번들이 없거나 트리와 맞지 않으면 일본어 URL을 광고하지 않는다.
+            logging.getLogger(__name__).warning(
+                "PoE 2 Japanese SEO unavailable: %s", exc
+            )
+            return None
+        return _JapaneseDb(payload.fingerprint, json.loads(payload.raw))
+
+    def _page_langs(self, has_ja: bool) -> tuple[LangCode, ...]:
+        return self._langs if has_ja else self._base_langs
 
     def _get_ko_dict(self, game: GameId) -> dict[str, Any]:
         """Lua/네트워크 호출 없이 번들 또는 로컬 스냅샷에서 한국어 사전을 로드·캐시한다."""
@@ -369,7 +492,7 @@ class DbSeoService:
 
     def available_shards(self) -> list[str]:
         shards = ["core"]
-        for game in ("poe2", "poe1"):
+        for game in _GAMES:
             if self._db.has_game(game):
                 shards.extend(
                     [
@@ -389,9 +512,7 @@ class DbSeoService:
         """분할 사이트맵 목록을 담은 `<sitemapindex>` XML과 ETag를 반환한다."""
         shards = self.available_shards()
         fp = (
-            "|".join(self._game_fingerprint(g) for g in ("poe2", "poe1"))
-            + "|"
-            + ",".join(shards)
+            "|".join(self._game_fingerprint(g) for g in _GAMES) + "|" + ",".join(shards)
         )
         with self._lock:
             cached = self._sitemap_cache.get("__index__")
@@ -443,6 +564,7 @@ class DbSeoService:
                             _xml_url_entry(
                                 self._origin,
                                 f"/g/{quote(rec.guide_id, safe='')}",
+                                self._base_langs,
                                 changefreq="weekly",
                                 priority="0.8",
                             )
@@ -471,24 +593,38 @@ class DbSeoService:
             return xml, etag
 
         if name == "core":
-            fp = "|".join(self._game_fingerprint(g) for g in ("poe2", "poe1"))
+            fp = "|".join(self._game_fingerprint(g) for g in _GAMES)
+            ja = self._japanese
+            if ja:
+                fp += "|ja:" + ja.fingerprint
             with self._lock:
                 cached = self._sitemap_cache.get(name)
                 if cached is not None and cached.fingerprint == fp:
                     return cached.body, cached.etag
-            core_paths: list[tuple[str, str, str]] = [
-                ("/", "daily", "1.0"),
-                ("/db", "weekly", "0.9"),
-                ("/guides", "daily", "0.9"),
+            core_paths: list[tuple[str, str, str, bool]] = [
+                ("/", "daily", "1.0", False),
+                ("/db", "weekly", "0.9", False),
+                ("/guides", "daily", "0.9", False),
             ]
-            for game in ("poe2", "poe1"):
-                if not self._db.has_game(game):
+            for core_game in _GAMES:
+                if not self._db.has_game(core_game):
                     continue
                 for cat in _VALID_CATEGORIES:
-                    core_paths.append((f"/db/{game}/{cat}", "weekly", "0.85"))
+                    has_ja = (
+                        core_game == "poe2" and cat in _JA_CATEGORIES and ja is not None
+                    )
+                    core_paths.append(
+                        (f"/db/{core_game}/{cat}", "weekly", "0.85", has_ja)
+                    )
             body_urls = [
-                _xml_url_entry(self._origin, path, changefreq=freq, priority=prio)
-                for path, freq, prio in core_paths
+                _xml_url_entry(
+                    self._origin,
+                    path,
+                    self._page_langs(has_ja),
+                    changefreq=freq,
+                    priority=prio,
+                )
+                for path, freq, prio, has_ja in core_paths
             ]
             xml = (
                 '<?xml version="1.0" encoding="UTF-8"?>'
@@ -510,6 +646,9 @@ class DbSeoService:
             return None
 
         fp = self._game_fingerprint(game)
+        ja = self._japanese if game == "poe2" else None
+        if ja:
+            fp += "|ja:" + ja.fingerprint
         with self._lock:
             cached = self._sitemap_cache.get(name)
             if cached is not None and cached.fingerprint == fp:
@@ -529,6 +668,7 @@ class DbSeoService:
                     _xml_url_entry(
                         self._origin,
                         f"/db/{game}/{category}/{quote(item_id, safe='')}",
+                        self._page_langs(bool(ja and ja.name(category, row))),
                         changefreq="weekly",
                         priority="0.7",
                     )
@@ -553,6 +693,7 @@ class DbSeoService:
                             _xml_url_entry(
                                 self._origin,
                                 f"/db/{game}/passives/{node_id}",
+                                self._page_langs(bool(ja and ja.name(category, node))),
                                 changefreq="monthly",
                                 priority="0.65",
                             )
@@ -584,7 +725,7 @@ class DbSeoService:
         title: str,
         description: str,
         canonical_path: str,
-        hreflang_path: str | None = None,
+        langs: tuple[LangCode, ...] | None = None,
         og_type: str = "website",
         og_image: str | None = None,
         noindex: bool = False,
@@ -602,29 +743,27 @@ class DbSeoService:
                 headers={"Cache-Control": cache_control},
             )
 
-        canonical_url = _absolute_url(self._origin, canonical_path, "en")
-        if lang == "ko" and not noindex:
-            canonical_url = _absolute_url(self._origin, canonical_path, "ko")
-        alt_base = hreflang_path if hreflang_path is not None else canonical_path
-        en_url = _absolute_url(self._origin, alt_base, "en")
-        ko_url = _absolute_url(self._origin, alt_base, "ko")
+        langs = langs or self._base_langs
+        urls = {
+            code: _html_escape_attr(_absolute_url(self._origin, canonical_path, code))
+            for code in langs
+        }
 
         safe_title = escape(title)
         safe_desc = _html_escape_attr(_compact_text(description))
-        safe_canon = _html_escape_attr(canonical_url)
-        safe_en = _html_escape_attr(en_url)
-        safe_ko = _html_escape_attr(ko_url)
+        safe_canon = urls["en" if noindex else lang]
         safe_img = _html_escape_attr(og_image or f"{self._origin}/og-card.png")
-
-        locale = "ko_KR" if lang == "ko" else "en_US"
-        alt_locale = "en_US" if lang == "ko" else "ko_KR"
 
         head_tags = [
             f"<title>{safe_title}</title>\n",
             f'<meta name="description" content="{safe_desc}" />\n',
             f'<meta property="og:type" content="{escape(og_type)}" />\n',
-            f'<meta property="og:locale" content="{locale}" />\n',
-            f'<meta property="og:locale:alternate" content="{alt_locale}" />\n',
+            f'<meta property="og:locale" content="{_LOCALES[lang]}" />\n',
+            *(
+                f'<meta property="og:locale:alternate" content="{_LOCALES[code]}" />\n'
+                for code in langs
+                if code != lang
+            ),
             f'<meta property="og:title" content="{safe_title}" />\n',
             f'<meta property="og:description" content="{safe_desc}" />\n',
             f'<meta property="og:url" content="{safe_canon}" />\n',
@@ -639,9 +778,11 @@ class DbSeoService:
             head_tags.extend(
                 [
                     f'<link rel="canonical" href="{safe_canon}" />\n',
-                    f'<link rel="alternate" hreflang="en" href="{safe_en}" />\n',
-                    f'<link rel="alternate" hreflang="ko" href="{safe_ko}" />\n',
-                    f'<link rel="alternate" hreflang="x-default" href="{safe_en}" />\n',
+                    *(
+                        f'<link rel="alternate" hreflang="{code}" href="{url}" />\n'
+                        for code, url in urls.items()
+                    ),
+                    f'<link rel="alternate" hreflang="x-default" href="{urls["en"]}" />\n',
                 ]
             )
         if json_lds:
@@ -681,19 +822,18 @@ class DbSeoService:
             ],
         }
 
-    def _lang_switch_links(self, path: str, lang: LangCode) -> str:
-        en_href = escape(path)
-        ko_href = escape(f"{path}?lang=ko")
-        return (
-            '<nav aria-label="Language">'
-            f'<a href="{en_href}" hreflang="en">English</a> · '
-            f'<a href="{ko_href}" hreflang="ko">한국어</a>'
-            "</nav>"
+    def _lang_switch_links(self, path: str, langs: tuple[LangCode, ...]) -> str:
+        links = " · ".join(
+            f'<a href="{escape(_lang_path(path, code))}" hreflang="{code}">{_LANG_LABELS[code]}</a>'
+            for code in langs
         )
+        return f'<nav aria-label="Language">{links}</nav>'
 
     def _render_not_found(
         self, index_html: Path, path: str, lang: LangCode
     ) -> HTMLResponse:
+        if lang == "ja":
+            lang = "en"
         title = (
             "DB 항목을 찾을 수 없습니다 | POB AGENT"
             if lang == "ko"
@@ -729,7 +869,11 @@ class DbSeoService:
         category: str,
         lang: LangCode,
         is_root_db: bool = False,
+        ja: _JapaneseDb | None = None,
     ) -> HTMLResponse:
+        langs = self._page_langs(ja is not None)
+        if lang not in langs:
+            lang = "en"
         game_en, game_ko = _GAME_LABELS[game]
         sec = _SECTION_META[category]
         if is_root_db:
@@ -742,38 +886,50 @@ class DbSeoService:
                 desc = "Complete Path of Exile 2 and PoE 1 database powered by native PoB game data: uniques, skill gems, passive tree nodes, runes, affixes, and patch diffs."
         else:
             canon = f"/db/{game}/{category}"
-            if lang == "ko":
+            if lang == "ja":
+                title = f"{game_en} {sec['ja']} DB | POB AGENT"
+                desc = f"{game_en}の{sec['ja']}。{sec['desc_ja']}"
+            elif lang == "ko":
                 title = f"{game_ko} {sec['ko']} DB ({sec['en']}) | POB AGENT"
                 desc = f"{game_ko} {sec['ko']} 도감 — {sec['desc_ko']}"
             else:
                 title = f"{game_en} {sec['en']} Database ({sec['ko']}) | POB AGENT"
                 desc = f"{game_en} {sec['en']} — {sec['desc_en']}"
 
-        nav_links = [
-            f'<a href="/db/{g}/{c}">{escape(_GAME_LABELS[g][1 if lang == "ko" else 0])} {escape(_SECTION_META[c]["ko" if lang == "ko" else "en"])}</a>'
-            for g in ("poe2", "poe1")
-            if self._db.has_game(g)
-            for c in _VALID_CATEGORIES
-        ]
+        if lang == "ja":
+            nav_links = [
+                f'<a href="/db/poe2/{c}?lang=ja">{escape(_SECTION_META[c]["ja"])}</a>'
+                for c in _JA_CATEGORIES
+            ]
+        else:
+            nav_links = [
+                f'<a href="/db/{g}/{c}">{escape(_GAME_LABELS[g][1 if lang == "ko" else 0])} {escape(_SECTION_META[c][lang])}</a>'
+                for g in _GAMES
+                if self._db.has_game(g)
+                for c in _VALID_CATEGORIES
+            ]
 
         sample_links: list[str] = []
         if category in _INDEXED_CATEGORIES and self._db.has_game(game):
             cat_typed: DbCategory = category  # type: ignore[assignment]
-            rows = self._index_list(game, cat_typed)[:_MAX_COLLECTION_LINKS]
+            rows = self._index_list(game, cat_typed)
             for row in rows:
+                if len(sample_links) >= _MAX_COLLECTION_LINKS:
+                    break
                 item_id = row.get("id")
                 if not isinstance(item_id, str):
                     continue
                 en_n = str(row.get("name") or item_id)
-                ko_n = str(row.get("nameKo") or "")
-                label = (
-                    f"{ko_n} ({en_n})"
-                    if (lang == "ko" and ko_n and ko_n != en_n)
-                    else (f"{en_n} ({ko_n})" if ko_n and ko_n != en_n else en_n)
+                if lang == "ja" and ja:
+                    local = ja.name(category, row)
+                    if not local:
+                        continue
+                else:
+                    local = str(row.get("nameKo") or "")
+                label = _display_name(en_n, local, lang)
+                href = _lang_path(
+                    f"/db/{game}/{category}/{quote(item_id, safe='')}", lang
                 )
-                href = f"/db/{game}/{category}/{quote(item_id, safe='')}"
-                if lang == "ko":
-                    href += "?lang=ko"
                 sample_links.append(
                     f'<li><a href="{escape(href)}">{escape(label)}</a></li>'
                 )
@@ -793,34 +949,32 @@ class DbSeoService:
                         or node_type not in _HIGH_VALUE_PASSIVE_TYPES
                     ):
                         continue
-                    ko_n, _, _ = self._passive_ko(game, node)
-                    label = (
-                        f"{ko_n} ({node_name})"
-                        if (lang == "ko" and ko_n and ko_n != node_name)
-                        else (
-                            f"{node_name} ({ko_n})"
-                            if ko_n and ko_n != node_name
-                            else node_name
-                        )
-                    )
-                    href = f"/db/{game}/passives/{node_id}"
-                    if lang == "ko":
-                        href += "?lang=ko"
+                    if lang == "ja" and ja:
+                        local = ja.name(category, node)
+                        if not local:
+                            continue
+                    else:
+                        local, _, _ = self._passive_ko(game, node)
+                    label = _display_name(node_name, local, lang)
+                    href = _lang_path(f"/db/{game}/passives/{node_id}", lang)
                     sample_links.append(
                         f'<li><a href="{escape(href)}">{escape(label)}</a></li>'
                     )
                     count += 1
 
+        nav_label = "DBのカテゴリー" if lang == "ja" else "Database sections"
         body = (
             f"<h1>{escape(title)}</h1>"
             f"<p>{escape(desc)}</p>"
-            + self._lang_switch_links(canon, lang)
-            + f'<nav aria-label="Database sections">{" · ".join(nav_links)}</nav>'
+            + self._lang_switch_links(canon, langs)
+            + f'<nav aria-label="{nav_label}">{" · ".join(nav_links)}</nav>'
             + (f"<ul>{''.join(sample_links)}</ul>" if sample_links else "")
         )
         crumbs = [("POB AGENT", "/"), ("DB", "/db")]
         if not is_root_db:
-            crumbs.append((sec["ko" if lang == "ko" else "en"], canon))
+            crumbs.append(
+                (sec[lang], _lang_path(canon, "ja") if lang == "ja" else canon)
+            )
         json_lds = [
             {
                 "@context": "https://schema.org",
@@ -828,6 +982,7 @@ class DbSeoService:
                 "name": title,
                 "description": desc,
                 "url": _absolute_url(self._origin, canon, lang),
+                **({"inLanguage": "ja"} if lang == "ja" else {}),
             },
             self._breadcrumb(crumbs),
         ]
@@ -837,6 +992,7 @@ class DbSeoService:
             title=title,
             description=desc,
             canonical_path=canon,
+            langs=langs,
             json_lds=json_lds,
             semantic_body_html=body,
         )
@@ -859,7 +1015,13 @@ class DbSeoService:
 
         game_en, game_ko = _GAME_LABELS[game]
         en_name = str(row.get("name") or detail.get("name") or item_id)
-        ko_name = str(row.get("nameKo") or "")
+        ja = self._japanese if game == "poe2" else None
+        ja_name = ja.name(category, row) if ja else None
+        langs = self._page_langs(ja_name is not None)
+        if lang not in langs:
+            lang = "en"
+        local_name = ja_name if lang == "ja" else str(row.get("nameKo") or "")
+        disp_name = _display_name(en_name, local_name, lang)
         base_en = str(row.get("baseName") or "")
         base_ko = str(row.get("baseNameKo") or "")
         kind_key = str(
@@ -875,10 +1037,10 @@ class DbSeoService:
         kind_ko, kind_en = _KIND_LABELS.get(kind_key, ("", ""))
 
         stat_lines: list[str] = []
+        item_obj = detail.get("item")
+        if not isinstance(item_obj, dict):
+            item_obj = {}
         if category == "items":
-            item_obj = (
-                detail.get("item") if isinstance(detail.get("item"), dict) else {}
-            )
             for key in ("implicits", "explicits", "enchantModifiers"):
                 vals = item_obj.get(key)
                 if isinstance(vals, list):
@@ -890,9 +1052,9 @@ class DbSeoService:
                     if isinstance(s, str)
                 ]
         elif category == "gems":
-            tip = (
-                detail.get("tooltip") if isinstance(detail.get("tooltip"), dict) else {}
-            )
+            tip = detail.get("tooltip")
+            if not isinstance(tip, dict):
+                tip = {}
             tip_desc = tip.get("description")
             if isinstance(tip_desc, str) and tip_desc:
                 stat_lines.append(tip_desc)
@@ -913,9 +1075,6 @@ class DbSeoService:
                         )
                         if lines_joined:
                             stat_lines.append(f"[{slot_key}] {lines_joined}")
-            item_obj = (
-                detail.get("item") if isinstance(detail.get("item"), dict) else {}
-            )
             if not stat_lines and isinstance(item_obj.get("explicits"), list):
                 stat_lines.extend(
                     str(v) for v in item_obj["explicits"] if isinstance(v, str)
@@ -923,10 +1082,18 @@ class DbSeoService:
             if not stat_lines and isinstance(row.get("summaryLine"), str):
                 stat_lines.append(row["summaryLine"])
 
-        if lang == "ko":
-            disp_name = (
-                f"{ko_name} ({en_name})" if ko_name and ko_name != en_name else en_name
-            )
+        if lang == "ja" and ja:
+            kind = _JA_KIND_LABELS.get(kind_key, _SECTION_META[category]["ja"])
+            title = f"{disp_name} — {game_en} {kind} DB | POB AGENT"
+            rendered_lines = [ja.data["exactStats"].get(s, s) for s in stat_lines[:12]]
+            desc = f"{game_en}の{kind}「{disp_name}」の性能と効果を確認できます。"
+            if base_en and base_en != en_name:
+                desc += (
+                    f"ベースアイテムは{ja.data['items'].get(base_en, base_en)}です。"
+                )
+            if row.get("reqLevel"):
+                desc += f"必要レベルは{row['reqLevel']}です。"
+        elif lang == "ko":
             title = f"{disp_name} — {game_ko} {kind_ko or _SECTION_META[category]['ko']} DB | POB AGENT"
             rendered_lines = [self._translate_stat(game, s) for s in stat_lines[:12]]
             base_part = f"{base_ko or base_en} · " if (base_ko or base_en) else ""
@@ -937,9 +1104,6 @@ class DbSeoService:
                 else f"{disp_name} ({game_ko}) 상세 능력치, 장착 조건 및 변경 이력."
             )
         else:
-            disp_name = (
-                f"{en_name} ({ko_name})" if ko_name and ko_name != en_name else en_name
-            )
             title = f"{disp_name} — {game_en} {kind_en or _SECTION_META[category]['en']} | POB AGENT DB"
             rendered_lines = stat_lines[:12]
             base_part = f"{base_en} · " if base_en else ""
@@ -958,47 +1122,18 @@ class DbSeoService:
             else None
         )
 
-        li_html = "".join(f"<li>{escape(line)}</li>" for line in rendered_lines)
-        body = (
-            f"<h1>{escape(disp_name)}</h1>"
-            f"<p>{escape(desc)}</p>"
-            + self._lang_switch_links(canon, lang)
-            + (f"<ul>{li_html}</ul>" if li_html else "")
-            + f'<p><a href="/db/{game}/{category}">{escape(_SECTION_META[category]["ko" if lang == "ko" else "en"])}</a></p>'
-        )
-        json_lds = [
-            {
-                "@context": "https://schema.org",
-                "@type": "DefinedTerm",
-                "name": ko_name if (lang == "ko" and ko_name) else en_name,
-                "alternateName": en_name
-                if (lang == "ko" and ko_name and ko_name != en_name)
-                else (ko_name or None),
-                "description": _compact_text(desc),
-                "url": _absolute_url(self._origin, canon, lang),
-            },
-            self._breadcrumb(
-                [
-                    ("POB AGENT", "/"),
-                    ("DB", "/db"),
-                    (
-                        _SECTION_META[category]["ko" if lang == "ko" else "en"],
-                        f"/db/{game}/{category}",
-                    ),
-                    (ko_name if (lang == "ko" and ko_name) else en_name, canon),
-                ]
-            ),
-        ]
-        return self._inject_html(
+        return self._render_term(
             index_html,
+            category=category,
+            canon=canon,
             lang=lang,
+            langs=langs,
+            en_name=en_name,
+            local_name=local_name,
             title=title,
-            description=desc,
-            canonical_path=canon,
-            og_type="article",
+            desc=desc,
+            lines=rendered_lines,
             og_image=og_img,
-            json_lds=json_lds,
-            semantic_body_html=body,
         )
 
     def _render_passive_detail(
@@ -1032,15 +1167,30 @@ class DbSeoService:
 
         game_en, game_ko = _GAME_LABELS[game]
         en_name = str(node.get("name") or f"Node #{nid}")
-        ko_name, asc_ko, ko_stats = self._passive_ko(game, node)
+        ja = self._japanese if game == "poe2" else None
+        ja_name = ja.name("passives", node) if ja else None
+        langs = self._page_langs(ja_name is not None)
+        if lang not in langs:
+            lang = "en"
+        if lang == "ja":
+            local_name, asc_ko, ko_stats = ja_name, None, None
+        else:
+            local_name, asc_ko, ko_stats = self._passive_ko(game, node)
+        disp_name = _display_name(en_name, local_name, lang)
         node_type = str(node.get("type") or "Normal")
         kind_ko, kind_en = _KIND_LABELS.get(node_type, ("패시브", "Passive"))
         raw_stats = [str(s) for s in (node.get("stats") or []) if isinstance(s, str)]
 
-        if lang == "ko":
-            disp_name = (
-                f"{ko_name} ({en_name})" if ko_name and ko_name != en_name else en_name
-            )
+        if lang == "ja" and ja:
+            kind = _JA_KIND_LABELS.get(node_type, "パッシブスキル")
+            asc = node.get("ascendancy")
+            asc_part = f"{ja.data['classes'].get(asc, asc)}の" if asc else ""
+            rendered_stats = [ja.data["exactStats"].get(s, s) for s in raw_stats]
+            title = f"{disp_name} — {game_en} {kind} DB | POB AGENT"
+            desc = f"{game_en}の{asc_part}{kind}「{disp_name}」の効果とパッシブツリー上の位置を確認できます。"
+            if rendered_stats and _JA_SCRIPT.search(rendered_stats[0]):
+                desc += rendered_stats[0]
+        elif lang == "ko":
             asc_part = (
                 f"{asc_ko} · "
                 if asc_ko
@@ -1058,9 +1208,6 @@ class DbSeoService:
                 else f"{disp_name} ({game_ko}) 패시브 노드 효과."
             )
         else:
-            disp_name = (
-                f"{en_name} ({ko_name})" if ko_name and ko_name != en_name else en_name
-            )
             asc_part = f"{node.get('ascendancy')} · " if node.get("ascendancy") else ""
             rendered_stats = raw_stats
             title = f"{disp_name} — {game_en} {kind_en} Passive | POB AGENT DB"
@@ -1072,44 +1219,76 @@ class DbSeoService:
 
         # 버전 프리픽스가 붙은 주소라도 현재 트리 노드의 영구 정규 URL은 /db/{game}/passives/{nid}
         canon = f"/db/{game}/passives/{nid}"
-        li_html = "".join(f"<li>{escape(s)}</li>" for s in rendered_stats[:12])
+        return self._render_term(
+            index_html,
+            category="passives",
+            canon=canon,
+            lang=lang,
+            langs=langs,
+            en_name=en_name,
+            local_name=local_name,
+            title=title,
+            desc=desc,
+            lines=rendered_stats,
+        )
+
+    def _render_term(
+        self,
+        index_html: Path,
+        *,
+        category: str,
+        canon: str,
+        lang: LangCode,
+        langs: tuple[LangCode, ...],
+        en_name: str,
+        local_name: str | None,
+        title: str,
+        desc: str,
+        lines: list[str],
+        og_image: str | None = None,
+    ) -> HTMLResponse:
+        disp_name = _display_name(en_name, local_name, lang)
+        name = local_name if lang != "en" and local_name else en_name
+        section = _SECTION_META[category][lang]
+        # 기존 영어·한국어의 DB 링크와 이동 경로는 그대로 유지한다.
+        link_lang: LangCode = "ja" if lang == "ja" else "en"
+        section_path = _lang_path(canon.rsplit("/", 1)[0], link_lang)
+        li_html = "".join(f"<li>{escape(s)}</li>" for s in lines[:12])
         body = (
             f"<h1>{escape(disp_name)}</h1>"
             f"<p>{escape(desc)}</p>"
-            + self._lang_switch_links(canon, lang)
+            + self._lang_switch_links(canon, langs)
             + (f"<ul>{li_html}</ul>" if li_html else "")
-            + f'<p><a href="/db/{game}/passives">{escape(_SECTION_META["passives"]["ko" if lang == "ko" else "en"])}</a></p>'
+            + f'<p><a href="{escape(section_path)}">{escape(section)}</a></p>'
         )
         json_lds = [
             {
                 "@context": "https://schema.org",
                 "@type": "DefinedTerm",
-                "name": ko_name if (lang == "ko" and ko_name) else en_name,
-                "alternateName": en_name
-                if (lang == "ko" and ko_name and ko_name != en_name)
-                else (ko_name or None),
+                "name": name,
+                "alternateName": en_name if name != en_name else (local_name or None),
                 "description": _compact_text(desc),
                 "url": _absolute_url(self._origin, canon, lang),
+                **({"inLanguage": "ja"} if lang == "ja" else {}),
             },
             self._breadcrumb(
                 [
                     ("POB AGENT", "/"),
                     ("DB", "/db"),
-                    (
-                        _SECTION_META["passives"]["ko" if lang == "ko" else "en"],
-                        f"/db/{game}/passives",
-                    ),
-                    (ko_name if (lang == "ko" and ko_name) else en_name, canon),
+                    (section, section_path),
+                    (name, _lang_path(canon, link_lang)),
                 ]
             ),
         ]
         return self._inject_html(
             index_html,
             lang=lang,
+            langs=langs,
             title=title,
             description=desc,
             canonical_path=canon,
             og_type="article",
+            og_image=og_image,
             json_lds=json_lds,
             semantic_body_html=body,
         )
@@ -1132,7 +1311,7 @@ class DbSeoService:
                 )
                 for rec in records:
                     meta = rec.published_meta or {}
-                    g_title = str(meta.get("title") or rec.title or rec.guide_id)
+                    g_title = str(meta.get("title") or rec.guide_id)
                     href = f"/g/{quote(rec.guide_id, safe='')}"
                     if lang == "ko":
                         href += "?lang=ko"
@@ -1145,7 +1324,7 @@ class DbSeoService:
         body = (
             f"<h1>{escape(title)}</h1>"
             f"<p>{escape(desc)}</p>"
-            + self._lang_switch_links("/guides", lang)
+            + self._lang_switch_links("/guides", self._base_langs)
             + (f"<ul>{''.join(guide_links)}</ul>" if guide_links else "")
         )
         json_lds = [
@@ -1170,6 +1349,8 @@ class DbSeoService:
 
     def render_home_page(self, index_html: Path, lang: LangCode) -> HTMLResponse:
         """홈(/)의 lang · hreflang · WebApplication JSON-LD를 보강해 반환한다."""
+        if lang not in self._base_langs:
+            lang = "en"
         raw_html = index_html.read_text(encoding="utf-8")
         if "</head>" not in raw_html:
             return HTMLResponse(raw_html, headers={"Cache-Control": "no-store"})
@@ -1185,7 +1366,7 @@ class DbSeoService:
                 "@type": "WebSite",
                 "name": "POB AGENT",
                 "url": f"{self._origin}/",
-                "inLanguage": ["en", "ko"],
+                "inLanguage": self._base_langs,
             },
             {
                 "@context": "https://schema.org",
@@ -1212,8 +1393,11 @@ class DbSeoService:
     ) -> HTMLResponse | None:
         """DB(/db...) 또는 가이드 목록(/guides) 경로에 대한 SSR SEO HTML을 반환한다."""
         clean = path.rstrip("/") or "/"
+        lang = self.resolve_lang(lang)
         if clean == "/guides":
-            return self._render_guides_directory_page(index_html, lang)
+            return self._render_guides_directory_page(
+                index_html, "en" if lang == "ja" else lang
+            )
 
         if clean == "/db":
             default_game: GameId = "poe2" if self._db.has_game("poe2") else "poe1"
@@ -1236,9 +1420,14 @@ class DbSeoService:
         if category not in _VALID_CATEGORIES or len(parts) > 3:
             return self._render_not_found(index_html, clean, lang)
 
-        if len(parts) == 2 or (len(parts) == 1):
+        if len(parts) <= 2:
+            ja = (
+                self._japanese
+                if game == "poe2" and len(parts) == 2 and category in _JA_CATEGORIES
+                else None
+            )
             return self._render_db_category_page(
-                index_html, game=game, category=category, lang=lang
+                index_html, game=game, category=category, lang=lang, ja=ja
             )
 
         item_id = parts[2]

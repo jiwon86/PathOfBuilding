@@ -1,0 +1,14 @@
+Item Class: Gloves
+Rarity: Rare
+Rare Item
+Rope Cuffs
+--------
+Energy Shield: 31
+--------
+Requires: Level 24
+--------
+Item Level: 82
+--------
+7% increased Attack Speed
++84 to Accuracy Rating
++26% to Cold Resistance

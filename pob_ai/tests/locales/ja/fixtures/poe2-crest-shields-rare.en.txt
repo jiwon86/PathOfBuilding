@@ -1,0 +1,13 @@
+Item Class: Crest Shields
+Rarity: Rare
+Rare Item
+Sigil Crest Shield
+--------
+Block chance: 25%
+--------
+Requires: Level 22
+--------
+Item Level: 82
+--------
++40 to maximum Life
++11% to Chaos Resistance

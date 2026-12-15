@@ -1,0 +1,14 @@
+Item Class: Body Armours
+Rarity: Rare
+Rare Item
+Feathered Robe
+--------
+Energy Shield: 120
+--------
+Requires: Level 36, 51 Int
+--------
+Item Level: 82
+--------
++44 to maximum Energy Shield
+38% increased Energy Shield
++22 to Intelligence

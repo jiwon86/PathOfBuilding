@@ -1,0 +1,14 @@
+Item Class: Foci
+Rarity: Rare
+Rare Item
+Woven Focus
+--------
+Energy Shield: 45
+--------
+Requires: Level 30
+--------
+Item Level: 82
+--------
+41% increased Spell Damage
+12% increased Cast Speed
++55 to maximum Mana

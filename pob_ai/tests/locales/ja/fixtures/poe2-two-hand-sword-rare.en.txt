@@ -1,0 +1,15 @@
+Item Class: Two Hand Swords
+Rarity: Rare
+Rare Item
+Bastard Sword
+--------
+Physical Damage: 22-45
+Critical Hit Chance: 5.00%
+Attacks per Second: 1.20
+--------
+Requires: Level 20, 26 Str, 26 Dex
+--------
+Item Level: 82
+--------
++17 to Strength
++60 to Accuracy Rating

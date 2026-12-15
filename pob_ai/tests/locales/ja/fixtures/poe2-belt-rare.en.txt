@@ -1,0 +1,14 @@
+Item Class: Belts
+Rarity: Rare
+Rare Item
+Wide Belt
+--------
+Charm Slots: 2
+--------
+Requires: Level 40
+--------
+Item Level: 82
+--------
++55 to maximum Life
++120 to Stun Threshold
+12% increased Charm Effect Duration

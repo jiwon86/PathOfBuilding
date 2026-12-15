@@ -1,0 +1,14 @@
+Item Class: Body Armours
+Rarity: Rare
+Rare Item
+Ascetic Garb
+Base Type Id: Metadata/Items/Armours/BodyArmours/FourBodyDexInt8
+--------
+Evasion Rating: 197
+Energy Shield: 63
+--------
+Requires: Level 65
+--------
+Item Level: 83
+--------
++30 to maximum Life

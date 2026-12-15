@@ -1,0 +1,380 @@
+{
+  "folder": "fixtures",
+  "samples": [
+    {
+      "id": "poe2-ring-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-ring-rare.txt",
+      "english": "poe2-ring-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "반지: 암묵 1, 명시 2"
+    },
+    {
+      "id": "poe2-amulet-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-amulet-rare.txt",
+      "english": "poe2-amulet-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "목걸이"
+    },
+    {
+      "id": "poe2-belt-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-belt-rare.txt",
+      "english": "poe2-belt-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "허리띠: 부적 칸 속성"
+    },
+    {
+      "id": "poe2-helmet-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-helmet-rare.txt",
+      "english": "poe2-helmet-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "투구: 방어도, 레벨·힘 요구치"
+    },
+    {
+      "id": "poe2-body-armour-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-body-armour-rare.txt",
+      "english": "poe2-body-armour-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "갑옷: 에너지 보호막"
+    },
+    {
+      "id": "poe2-gloves-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-gloves-rare.txt",
+      "english": "poe2-gloves-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "장갑"
+    },
+    {
+      "id": "poe2-boots-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-boots-rare.txt",
+      "english": "poe2-boots-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "장화: 품질 (augmented)"
+    },
+    {
+      "id": "poe2-one-hand-mace-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-one-hand-mace-rare.txt",
+      "english": "poe2-one-hand-mace-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "한손 무기: 피해·치명·공속"
+    },
+    {
+      "id": "poe2-two-hand-sword-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-two-hand-sword-rare.txt",
+      "english": "poe2-two-hand-sword-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "양손 무기"
+    },
+    {
+      "id": "poe2-bow-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-bow-rare.txt",
+      "english": "poe2-bow-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "활"
+    },
+    {
+      "id": "poe2-focus-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-focus-rare.txt",
+      "english": "poe2-focus-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "집중구"
+    },
+    {
+      "id": "poe2-quiver-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-quiver-rare.txt",
+      "english": "poe2-quiver-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "화살통: 안내 문구는 빠진다"
+    },
+    {
+      "id": "poe2-sceptre-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-sceptre-rare.txt",
+      "english": "poe2-sceptre-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "셉터: 정신력 속성"
+    },
+    {
+      "id": "poe2-crest-shields-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-crest-shields-rare.txt",
+      "english": "poe2-crest-shields-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "방패류: Sigil Crest Shield"
+    },
+    {
+      "id": "poe2-tower-shields-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-tower-shields-rare.txt",
+      "english": "poe2-tower-shields-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "방패류: Painted Tower Shield"
+    },
+    {
+      "id": "poe2-bucklers-rare",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-bucklers-rare.txt",
+      "english": "poe2-bucklers-rare.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "방패류: Wooden Buckler"
+    },
+    {
+      "id": "poe2-ring-corrupted",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-ring-corrupted.txt",
+      "english": "poe2-ring-corrupted.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "타락 표시"
+    },
+    {
+      "id": "poe2-ring-cannot-use",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-ring-cannot-use.txt",
+      "english": "poe2-ring-cannot-use.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "착용 불가 경고"
+    },
+    {
+      "id": "poe2-ring-advanced",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-ring-advanced.txt",
+      "english": "poe2-ring-advanced.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "고급 복사: 접사 이름·등급·굴림 범위"
+    },
+    {
+      "id": "poe2-boots-runes-bonded",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-boots-runes-bonded.txt",
+      "english": "poe2-boots-runes-bonded.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "룬 소켓, 룬 줄, 絆 결속 효과"
+    },
+    {
+      "id": "poe2-helmet-superior-normal",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-helmet-superior-normal.txt",
+      "english": "poe2-helmet-superior-normal.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "일반 아이템의 상급 접두어"
+    },
+    {
+      "id": "poe2-body-armour-shared-english-name",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-body-armour-shared-english-name.txt",
+      "english": "poe2-body-armour-shared-english-name.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "영문 동명 베이스(Ascetic Garb 51)는 PoB ID를 함께 넘긴다"
+    },
+    {
+      "id": "poe2-body-armour-shared-japanese-name",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-body-armour-shared-japanese-name.txt",
+      "english": "poe2-body-armour-shared-japanese-name.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "note": "일본어 동명(禁欲の衣: Ascetic 45 / Austere 80)은 요구 레벨로 가른다"
+    },
+    {
+      "id": "poe2-body-armour-shared-name-augmented",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-body-armour-shared-name-augmented.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "blocked",
+        "blockCategory": "unrecognized_base"
+      },
+      "note": "요구 레벨이 바뀌었으면(augmented) 가르지 않고 막는다"
+    },
+    {
+      "id": "poe2-unique-amulet",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-unique-amulet.txt",
+      "english": "poe2-unique-amulet.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "requiresDb": true,
+      "note": "고유: 고유가 쓰는 베이스(DB 실측 Lapis Amulet)"
+    },
+    {
+      "id": "poe2-unique-runeforged-boots",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-unique-runeforged-boots.txt",
+      "english": "poe2-unique-runeforged-boots.en.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "ok"
+      },
+      "requiresDb": true,
+      "note": "룬포지 베이스 변형(DB 원문 3=FourBootsDex4CruelVerisium)"
+    },
+    {
+      "id": "poe2-unique-wrong-base",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-unique-wrong-base.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "blocked",
+        "blockCategory": "unrecognized_base"
+      },
+      "requiresDb": true,
+      "note": "고유가 쓰지 않는 베이스(54레벨 Studded Boots)는 막는다"
+    },
+    {
+      "id": "poe2-korean-element-tag",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-korean-element-tag.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "blocked",
+        "blockCategory": "unrecognized_property"
+      },
+      "note": "한국어 원소 표기는 일본어 복사본이 아니다"
+    },
+    {
+      "id": "poe2-ring-magic",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-ring-magic.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "blocked",
+        "blockCategory": "unrecognized_base"
+      },
+      "note": "마법 아이템 이름은 접사 이름과 베이스를 가를 수 없어 막는다"
+    },
+    {
+      "id": "poe2-ring-note-inside",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-ring-note-inside.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "blocked",
+        "blockCategory": "other"
+      },
+      "note": "가격 메모가 아이템 중간에 있으면 막는다"
+    },
+    {
+      "id": "poe1-ring-rare",
+      "game": "poe1",
+      "source": "constructed",
+      "clipboard": "poe1-ring-rare.txt",
+      "expect": {
+        "detectedLang": "ja",
+        "status": "blocked",
+        "blockCategory": "unsupported_language"
+      },
+      "note": "PoE 1 일본어 문법은 아직 없다"
+    }
+  ]
+}

@@ -1,0 +1,280 @@
+"""PoE 2 DB 일본어 SEO의 공개 범위와 실제 번역·사이트맵 일치 여부."""
+
+from __future__ import annotations
+
+from html import escape
+import json
+from pathlib import Path
+import re
+import shutil
+from typing import Any
+from xml.etree import ElementTree as ET
+
+import pytest
+
+from pob_ai.games import GameId
+from pob_ai.web.db_seo import DbSeoService
+from pob_ai.web.db_store import DbStore
+from pob_ai.web.guides_store import GuidesStore, empty_guide_document
+from pob_ai.web.i18n_bundle import (
+    DEFAULT_BUNDLE_DIR,
+    BundleKind,
+    DictionaryPayload,
+    I18nBundle,
+)
+
+from .test_db_seo import _ensure_bundle
+from .test_i18n_bundle import _write_ja
+
+_INDEX = Path(__file__).resolve().parents[1] / "web" / "ui" / "index.html"
+_ORIGIN = "https://pobagent.com"
+_CATEGORIES = ("items", "gems", "passives", "socketables")
+_LOCALES = {"en", "ko", "ja"}
+
+
+@pytest.fixture(scope="module")
+def db(tmp_path_factory: pytest.TempPathFactory) -> DbStore:
+    store = DbStore(_ensure_bundle(tmp_path_factory.mktemp("seo")))
+    if not store.has_game("poe2"):
+        pytest.skip("PoE 2 DB bundle or PathOfBuilding-PoE2 checkout required")
+    return store
+
+
+@pytest.fixture(scope="module")
+def bundle() -> I18nBundle:
+    return I18nBundle(DEFAULT_BUNDLE_DIR)
+
+
+@pytest.fixture(scope="module")
+def japanese(bundle: I18nBundle) -> dict[str, Any]:
+    return json.loads(bundle.body("poe2", "ja"))
+
+
+@pytest.fixture(scope="module")
+def seo(db: DbStore, bundle: I18nBundle) -> DbSeoService:
+    return DbSeoService(db, i18n_bundle=bundle, seo_locales=_LOCALES)
+
+
+def _render(seo: DbSeoService, path: str, raw: str, status: int = 200) -> str:
+    lang = seo.resolve_lang(raw)
+    page = (
+        seo.render_home_page(_INDEX, lang)
+        if path == "/"
+        else seo.render_page(_INDEX, path, lang)
+    )
+    assert page is not None and page.status_code == status
+    return bytes(page.body).decode()
+
+
+def _alternates(url: str) -> dict[str, str]:
+    return {"en": url, "ko": url + "?lang=ko", "ja": url + "?lang=ja", "x-default": url}
+
+
+def _japanese_urls(seo: DbSeoService, shard: str) -> set[str]:
+    """일본어 대체 링크가 있는 모든 URL에서 상호 참조를 확인한다."""
+    result = seo.render_sitemap_shard(shard)
+    assert result is not None
+    entries = {
+        entry.findtext("{*}loc"): {
+            link.attrib["hreflang"]: link.attrib["href"]
+            for link in entry.findall("{http://www.w3.org/1999/xhtml}link")
+        }
+        for entry in ET.fromstring(result[0])
+    }
+    urls = set()
+    for loc, links in entries.items():
+        assert loc
+        if "ja" in links or loc.endswith("?lang=ja"):
+            url = loc.partition("?")[0]
+            expected = _alternates(url)
+            assert links == expected
+            assert all(entries.get(target) == expected for target in expected.values())
+            urls.add(url)
+    return urls
+
+
+def test_japanese_seo_requires_opt_in(db: DbStore, seo: DbSeoService) -> None:
+    class NoJapaneseReads(I18nBundle):
+        def dictionary(self, game: GameId, kind: BundleKind) -> DictionaryPayload:
+            assert kind != "ja"
+            return super().dictionary(game, kind)
+
+    guarded = NoJapaneseReads(DEFAULT_BUNDLE_DIR)
+    default = DbSeoService(db, i18n_bundle=guarded)
+    assert default.resolve_lang("ja") == "en"
+    assert seo.resolve_lang(" JA ") == "ja"
+    for service in (default, seo):
+        assert service.resolve_lang(" KO ") == "ko"
+        assert service.resolve_lang("unknown") == "en"
+    page = _render(default, "/db/poe2/items", "ja")
+    assert "?lang=ja" not in page and "ja_JP" not in page
+    assert not _japanese_urls(default, "core")
+    assert not _japanese_urls(default, "poe2-items")
+    # PoE 1에는 일본어를 켜도 사전 접근이나 사이트맵 변경이 없다.
+    enabled = DbSeoService(db, i18n_bundle=guarded, seo_locales=_LOCALES)
+    for category in _CATEGORIES:
+        shard = f"poe1-{category}"
+        assert enabled.render_sitemap_shard(shard) == default.render_sitemap_shard(
+            shard
+        )
+    assert _render(enabled, "/db/poe1/passives", "ja") == _render(
+        default, "/db/poe1/passives", "en"
+    )
+
+
+def _localized_body(seo: DbSeoService, path: str, kind: str) -> str:
+    links = _alternates(_ORIGIN + path)
+    pages = {lang: _render(seo, path, lang).partition("</head>") for lang in _LOCALES}
+    for lang, (head, _, body) in pages.items():
+        assert f'<html lang="{lang}">' in head
+        assert f'<link rel="canonical" href="{links[lang]}"' in head
+        assert f'property="og:url" content="{links[lang]}"' in head
+        for code, url in links.items():
+            assert f'rel="alternate" hreflang="{code}" href="{url}"' in head
+        assert f'href="{path}?lang=ja"' in body
+    head, _, body = pages["ja"]
+    assert 'property="og:locale" content="ja_JP"' in head
+    scripts = re.findall(r'<script type="application/ld\+json">(.*?)</script>', head)
+    data = {item["@type"]: item for item in map(json.loads, scripts)}
+    page = data[kind]
+    assert page["url"] == links["ja"] and page["inLanguage"] == "ja"
+    assert re.search("[ぁ-んァ-ン一-龥]", page["description"])
+    assert f'name="description" content="{escape(page["description"])}"' in head
+    assert f"<title>{escape(page['name'])}" in head
+    assert f"<h1>{escape(page['name'])}" in body
+    crumbs = data["BreadcrumbList"]["itemListElement"]
+    assert [item["item"] for item in crumbs[:2]] == [_ORIGIN + "/", _ORIGIN + "/db"]
+    assert crumbs[-1]["item"] == links["ja"]
+    return body
+
+
+@pytest.mark.parametrize("category", _CATEGORIES)
+def test_translated_lists_details_and_shards(
+    db: DbStore, japanese: dict[str, Any], seo: DbSeoService, category: str
+) -> None:
+    path = f"/db/poe2/{category}"
+    urls = _japanese_urls(seo, f"poe2-{category}")
+    if category == "passives":
+        tree = db.get_tree_layout_data("poe2")
+        assert tree is not None
+        tree_version, layout = tree
+        rows = [
+            node
+            for node in layout["nodes"]
+            if node["type"] in {"Keystone", "Notable", "Mastery", "AscendancyNotable"}
+        ]
+        assert urls <= {_ORIGIN + path + "/" + str(row["id"]) for row in rows}
+        names = japanese["nodeNames"]
+        row = next(
+            r
+            for r in rows
+            if r["name"] in names
+            and r.get("stats")
+            and r["stats"][0] in japanese["exactStats"]
+        )
+    else:
+        rows = json.loads(db.get_index_blob("poe2").raw)[category]
+        names = japanese["gems" if category == "gems" else "items"]
+        # 같은 영문 이름이 다른 사전에만 있거나 치환 토큰이 남은 항목은 제외한다.
+        assert urls == {
+            f"{_ORIGIN}{path}/{r['id']}"
+            for r in rows
+            if (label := names.get(r["name"]))
+            and label != r["name"]
+            and "{" not in label
+        }
+        row = next(r for r in rows if r["name"] in names)
+    name = escape(names[row["name"]])
+    detail = f"{path}/{row['id']}"
+    assert _ORIGIN + detail in urls
+    listing = _localized_body(seo, path, "CollectionPage")
+    assert f'href="{detail}?lang=ja">{name}' in listing
+    body = _localized_body(seo, detail, "DefinedTerm")
+    assert f"<h1>{name}" in body
+    assert f'href="{path}?lang=ja"' in body
+    if category == "passives":
+        assert escape(japanese["exactStats"][row["stats"][0]]) in body
+        versioned = f"{path}/{tree_version}:{row['id']}"
+        assert _render(seo, versioned, "ja") == _render(seo, detail, "ja")
+
+
+def test_japanese_scope_and_missing_pages(seo: DbSeoService) -> None:
+    assert _japanese_urls(seo, "core") == {
+        f"{_ORIGIN}/db/poe2/{category}" for category in _CATEGORIES
+    }
+    assert not _japanese_urls(seo, "poe1-items")
+    for path in (
+        "/",
+        "/guides",
+        "/db",
+        "/db/poe2",
+        "/db/poe1/items",
+        "/db/poe2/affixes",
+        "/db/poe2/history",
+    ):
+        page = _render(seo, path, "ja")
+        assert page == _render(seo, path, "en")
+        assert "?lang=ja" not in page and "ja_JP" not in page
+    for path in (
+        "/db/poe2/unknown",
+        "/db/poe2/items/no-such-item",
+        "/db/poe2/passives/0_0:1",
+    ):
+        missing = _render(seo, path, "ja", 404)
+        assert 'content="noindex, follow"' in missing
+        assert 'rel="canonical"' not in missing and "?lang=ja" not in missing
+
+
+def test_guides_keep_their_existing_locales(db: DbStore, tmp_path: Path) -> None:
+    store = GuidesStore(tmp_path)
+    record = store.create_guide(
+        author_user_id="author",
+        game="poe2",
+        source_session_id=None,
+        document=empty_guide_document(title="Test guide"),
+        stage_xml={},
+    )
+    store.publish(record.guide_id, visibility="public", check=lambda _: None)
+    service = DbSeoService(db, guides_store=store, seo_locales=_LOCALES)
+    path = f"/g/{record.guide_id}"
+    listing = _render(service, "/guides", "ja")
+    assert f'href="{path}"' in listing and "?lang=ja" not in listing
+    # 가이드 상세 렌더는 GuidesApi 소유다.
+    assert service.render_page(_INDEX, path, "ja") is None
+    assert not _japanese_urls(service, "guides")
+
+
+def test_missing_unchanged_and_unexpanded_names_are_not_indexed(
+    db: DbStore, japanese: dict[str, Any], tmp_path: Path
+) -> None:
+    rows = json.loads(db.get_index_blob("poe2").raw)["items"]
+    names = japanese["items"]
+    valid, unchanged, template, missing = list(
+        dict.fromkeys(r["name"] for r in rows if r["name"] in names)
+    )[:4]
+    directory = shutil.copytree(DEFAULT_BUNDLE_DIR, tmp_path / "bundle")
+    _write_ja(
+        directory,
+        items={valid: names[valid], unchanged: unchanged, template: "装備 {0}"},
+    )
+    service = DbSeoService(db, i18n_bundle=I18nBundle(directory), seo_locales=_LOCALES)
+    assert _japanese_urls(service, "poe2-items") == {
+        f"{_ORIGIN}/db/poe2/items/{r['id']}" for r in rows if r["name"] == valid
+    }
+    for name in (unchanged, template, missing):
+        item_id = next(r["id"] for r in rows if r["name"] == name)
+        path = f"/db/poe2/items/{item_id}"
+        page = _render(service, path, "ja")
+        assert page == _render(service, path, "en")
+        assert f'rel="canonical" href="{_ORIGIN}{path}"' in page
+        assert "?lang=ja" not in page and "ja_JP" not in page
+
+
+def test_stale_dictionary_disables_japanese_urls(db: DbStore, tmp_path: Path) -> None:
+    directory = shutil.copytree(DEFAULT_BUNDLE_DIR, tmp_path / "bundle")
+    _write_ja(directory, treeVersion="0_1")
+    service = DbSeoService(db, i18n_bundle=I18nBundle(directory), seo_locales=_LOCALES)
+    assert not _japanese_urls(service, "core")
+    assert _render(service, "/db/poe2/items", "ja") == _render(
+        service, "/db/poe2/items", "en"
+    )

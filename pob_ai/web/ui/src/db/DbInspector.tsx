@@ -21,7 +21,7 @@ function defaultVariantOf(item: ItemSummary, variants: NonNullable<DbItemDetail[
 }
 
 function ScalingTable({ rows, level }: { rows: DbGemLevel[]; level: number }) {
-  const { t } = useI18n();
+  const { t, tKey } = useI18n();
   const columns: [keyof DbGemLevel, string, string?][] = [
     ["level", t("젬 레벨", "Gem level")], ["reqLevel", t("요구 레벨", "Required level")], ["reqStr", t("힘", "Str")],
     ["reqDex", t("민첩", "Dex")], ["reqInt", t("지능", "Int")], ["cost", t("소모", "Cost")], ["reservation", t("점유", "Reservation")],
@@ -31,7 +31,7 @@ function ScalingTable({ rows, level }: { rows: DbGemLevel[]; level: number }) {
     ["additionalReservation", t("추가 정신력 점유", "Additional spirit reservation")], ["critChance", t("치명타 확률", "Critical chance"), "%"], ["cooldown", t("재사용 대기시간", "Cooldown"), "s"], ["primaryStats", t("효과", "Effects")],
   ];
   const visible = columns.filter(([key]) => rows.some(row => Array.isArray(row[key]) ? (row[key] as string[]).length > 0 : row[key] != null));
-  return <details className="db-scaling"><summary>{t("레벨별 수치", "Stats by level")} <small>{rows.length}</small></summary>
+  return <details className="db-scaling"><summary>{tKey("db.scalingByLevel", "Stats by level")} <small>{rows.length}</small></summary>
     <div className="db-table-scroll" tabIndex={0}><table><thead><tr>{visible.map(([key, label]) => <th key={key}>{label}</th>)}</tr></thead>
       <tbody>{rows.map(row => <tr key={row.level} className={row.level === level ? "current" : ""}>{visible.map(([key, ,unit]) => {
         const value = row[key];
@@ -46,7 +46,7 @@ interface Props {
   tree?: TreeLayout; bridge: DbBuildBridge; setOption: (key: string, value: string) => void;
 }
 export function DbInspector({ game, category, id, pinned, params, index, tree, assets, assetError, retryAssets, bridge, setOption }: Props) {
-  const { t, isKo } = useI18n();
+  const { t, tKey, isKo, lang } = useI18n();
   const request = useDbDetail(game, category, id);
   const passiveNode =
     category === "passives" && tree
@@ -77,11 +77,11 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
   const invalid = (key: string) => <div className="db-notice" role="alert">{t("이 데이터에 없는 옵션입니다.", "This option is not available for this entry.")} <button onClick={() => setOption(key, "")}>{t("기본값 보기", "Show default")}</button></div>;
   const actions = (target: ActionTarget, selection: string) => pinned ? <DbActions key={[game, category, id, selection].join("/")}
     game={game} version={category === "passives" ? tree?.treeVersion : index?.treeVersion ?? undefined} target={target} bridge={bridge} index={index} /> :
-    <p className="db-muted">{t("목록에서 선택하면 빌드와 연결할 수 있습니다.", "Select this entry to use it with a build.")}</p>;
+    <p className="db-muted">{tKey("db.selectToUse", "Select this entry to use it with a build.")}</p>;
   if (category === "passives") {
     if (!tree) return null;
     const node = passiveNode;
-    if (!node) return <p className="db-notice" role="alert">{t("이 트리 버전에서 노드를 찾을 수 없습니다.", "Node not found in this tree version.")}</p>;
+    if (!node) return <p className="db-notice" role="alert">{tKey("db.nodeNotFound", "Node not found in this tree version.")}</p>;
     const allocated = bridge.state?.game === game && bridge.state.summary.treeVersion === tree.treeVersion ? new Set(bridge.state.tree.allocatedIds) : null;
     const prerequisites = passivePrerequisites(node);
     const unlocks = tree.nodes.filter(n => passivePrerequisites(n).includes(node.id));
@@ -97,7 +97,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     </>;
   }
   if (request.error != null) return <ResourceError cause={request.error} retry={request.retry} />;
-  if (!request.data) return <PobLoadMask variant="compact" label={t("상세 정보를 불러오는 중…", "Loading entry…")} />;
+  if (!request.data) return <PobLoadMask variant="compact" label={tKey("db.loadingEntry", "Loading entry…")} />;
   const detail = request.data;
   if (detail.category === "items") {
     const d = detail.value;
@@ -109,7 +109,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     const activeVariant = variant ?? defaultVariant;
     const item = activeVariant?.item ?? d.item;
     return <>{variants.length > 0 && activeVariant && <div className="db-options">{pick(
-      t("변형", "Variant"),
+      tKey("db.variant", "Variant"),
       "variant",
       activeVariant.index,
       variants.map(v => [v.index, formatVariantLabel(v.label, index?.treeVersion, isKo)] as [number, string]),
@@ -188,8 +188,9 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
   if (opts.has("slot") && !slots.includes(slot)) return invalid("slot");
   const meta = d.runeBySlot?.[slot];
   if (!meta) return <p role="alert">{t("적용 부위별 원본 데이터가 없습니다.", "No source data is available for this slot.")}</p>;
-  return <><div className="db-options">{pick(t("적용 부위", "Applies to"), "slot", slot, slots.map(s => [s, facetLabel("slot", s, game, isKo)]))}</div>
+  const facetLang = lang === "ja" && game === "poe2" ? "ja" : isKo ? "ko" : "en";
+  return <><div className="db-options">{pick(t("적용 부위", "Applies to"), "slot", slot, slots.map(s => [s, facetLabel("slot", s, game, facetLang)]))}</div>
     <div className="db-tooltip"><PoeRuneTooltip floating={false} game={game} name={d.name} meta={meta} iconUrl={d.iconUrl}
-      slotLabel={facetLabel("slot", slot, game, isKo)} playerLevel={player?.level} /></div>
+      slotLabel={facetLabel("slot", slot, game, facetLang)} playerLevel={player?.level} /></div>
     {actions({ type: "rune", slot }, slot)}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} /></>;
 }

@@ -1,0 +1,9 @@
+Item Class: Amulets
+Rarity: Unique
+Stone of Lazhwar
+Lapis Amulet
+--------
+Item Level: 80
+--------
++40 to maximum Mana
+10% increased Cast Speed

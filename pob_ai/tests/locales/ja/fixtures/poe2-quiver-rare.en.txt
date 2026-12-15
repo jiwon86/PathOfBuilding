@@ -1,0 +1,12 @@
+Item Class: Quivers
+Rarity: Rare
+Rare Item
+Fire Quiver
+--------
+Requires: Level 26
+--------
+Item Level: 82
+--------
+22% increased Projectile Speed
++18 to Dexterity
+--------

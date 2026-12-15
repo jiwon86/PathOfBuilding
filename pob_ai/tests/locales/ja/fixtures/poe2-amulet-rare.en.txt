@@ -1,0 +1,12 @@
+Item Class: Amulets
+Rarity: Rare
+Rare Item
+Amber Amulet
+--------
+Requires: Level 52
+--------
+Item Level: 82
+--------
++61 to maximum Life
++9% to all Elemental Resistances
+14% increased Rarity of Items found

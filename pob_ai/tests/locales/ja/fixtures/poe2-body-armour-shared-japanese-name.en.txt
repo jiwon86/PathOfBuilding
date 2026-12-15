@@ -1,0 +1,6 @@
+Item Class: Body Armours
+Rarity: Normal
+Ascetic Garb
+Base Type Id: Metadata/Items/Armours/BodyArmours/FourBodyDexInt1Cruel
+--------
+Requires: Level 50

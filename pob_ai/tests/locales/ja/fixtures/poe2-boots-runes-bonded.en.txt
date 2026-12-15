@@ -1,0 +1,13 @@
+Item Class: Boots
+Rarity: Rare
+Rare Item
+Iron Greaves
+--------
+Sockets: S
+--------
+Item Level: 83
+--------
++14% to Fire Resistance (rune)
+Bonded: +20 to maximum Life (rune)
+--------
++23% to Fire Resistance
