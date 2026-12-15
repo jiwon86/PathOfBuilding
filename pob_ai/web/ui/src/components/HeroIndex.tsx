@@ -193,6 +193,17 @@ export const HeroIndex: React.FC<Props> = ({
 
   useEffect(() => clearNewBuildHighlight, []);
 
+  // 언어 전환 시 이미 열려 있는 PoE 2 클래스 선택기나 최근/계정 PoE 2 빌드의 직업명도 즉시 일본어 사전으로 반영한다.
+  useEffect(() => {
+    const hasPoe2Cards =
+      openStartGame === "poe2" ||
+      recentBuilds.some((b) => b.game === "poe2") ||
+      accountBuilds.some((b) => b.game === "poe2");
+    if (!hasPoe2Cards) return;
+    if (isKo) void ensurePack("poe2", false, "ko");
+    else if (lang === "ja") void ensurePack("poe2", false, "ja");
+  }, [isKo, lang, openStartGame, recentBuilds, accountBuilds, ensurePack]);
+
   const toggleBlankClasses = (game: GameId) => {
     clearNewBuildHighlight();
     setOpenStartGame((prev) => {
@@ -217,8 +228,8 @@ export const HeroIndex: React.FC<Props> = ({
     if (!trimmed) {
       triggerNewBuildHighlight();
       setError(
-        t(
-          "PoB 공유코드·외부 링크·파일을 입력하거나, 아래의 PoE 1 / PoE 2 새 빌드 버튼으로 바로 시작해 보세요.",
+        tKey(
+          "hero.emptyError",
           "Paste a PoB code, link, or file — or click New PoE 1 / PoE 2 Build below to start fresh.",
         ),
       );
@@ -228,7 +239,7 @@ export const HeroIndex: React.FC<Props> = ({
     setLoadingMode(autoRecommend ? "recommend" : "open");
     setError(null);
     try {
-      const payload = resolveBuildImportPayload(trimmed, { game: "auto", isKo });
+      const payload = resolveBuildImportPayload(trimmed, { game: "auto", isKo, lang });
       const next = await api.importBuild(payload);
       onLoaded(next, autoRecommend);
     } catch (err) {
@@ -278,7 +289,7 @@ export const HeroIndex: React.FC<Props> = ({
         className,
         ascendancy: "None",
         level: 90,
-        name: isKo ? "새 빌드" : "New Build",
+        name: tKey("hero.newBuildName", "New Build"),
       });
       onLoaded(next, false);
     } catch (err) {
@@ -339,19 +350,14 @@ export const HeroIndex: React.FC<Props> = ({
         </div>
 
         <p className="index-subtitle">
-          {isKo ? (
-            <>
-              PoB 공유코드나 <code>pobb.in</code> 링크만 넣으세요. 설치 없이 웹에서 패시브 트리·장비를
-              한글로 확인하고, <strong>실제 PoB 1 · 2 엔진 계산</strong>으로 딜·생존 개선안을 바로
-              찾아줍니다.
-            </>
-          ) : (
-            <>
-              Just paste a PoB share code or <code>pobb.in</code> link. View and edit your passive
-              tree and gear right in the browser — and find DPS &amp; survivability upgrades powered
-              by the <strong>real PoB 1 &amp; 2 engine</strong>.
-            </>
+          {tKey("hero.subtitle.prefix", "Just paste a PoB share code or ")}
+          <code>pobb.in</code>
+          {tKey(
+            "hero.subtitle.mid",
+            " link. View and edit your passive tree and gear right in the browser — and find DPS & survivability upgrades powered by the ",
           )}
+          <strong>{tKey("hero.subtitle.engine", "real PoB 1 & 2 engine")}</strong>
+          {tKey("hero.subtitle.suffix", ".")}
         </p>
 
         {/* 메인 검색창(Omnibox) */}
@@ -386,8 +392,8 @@ export const HeroIndex: React.FC<Props> = ({
                 "hero.placeholder",
                 "Paste PoB code, pobb.in / Maxroll / poe.ninja URL, XML, or .build JSON (PoE1/2)",
               )}
-              aria-label={t(
-                "PoB 공유코드, 외부 공유 링크, XML 또는 .build 입력 (PoE1 OR PoE2 지원)",
+              aria-label={tKey(
+                "hero.inputAria",
                 "Paste PoB code, external share URL, XML, or .build JSON (PoE1 OR PoE2 supported)",
               )}
             />
@@ -397,14 +403,14 @@ export const HeroIndex: React.FC<Props> = ({
                 className={`omnibox-kind kind-${detected === "share-url" ? "url" : detected === "build" ? "xml" : detected}`}
               >
                 {detected === "share-url"
-                  ? t("공유 링크", "Share URL")
+                  ? tKey("hero.badge.shareUrl", "Share URL")
                   : detected === "url"
                     ? detectExternalUrlBadge(query)
                     : detected === "xml"
                       ? "XML"
                       : detected === "build"
                         ? ".build"
-                        : t("PoB 코드", "PoB Code")}
+                        : tKey("hero.badge.pobCode", "PoB Code")}
               </span>
             )}
 
@@ -439,7 +445,7 @@ export const HeroIndex: React.FC<Props> = ({
               type="button"
               className="omnibox-icon-btn"
               disabled={busy}
-              title={t(".xml / .txt / .build 파일 첨부", "Attach .xml / .txt / .build file")}
+              title={tKey("hero.attachTitle", "Attach .xml / .txt / .build file")}
               onClick={() => fileRef.current?.click()}
             >
               <Paperclip size={16} />
@@ -516,12 +522,12 @@ export const HeroIndex: React.FC<Props> = ({
                   <div className="poe2-start-classes-head">
                     <span>
                       {startGame === "poe2"
-                        ? t(
-                            "시작할 PoE 2 캐릭터를 선택하세요 (전직은 빌드 진입 후 트리에서 선택)",
+                        ? tKey(
+                            "hero.pickPoe2Class",
                             "Pick a PoE 2 character to start (choose ascendancy inside the build)",
                           )
-                        : t(
-                            "시작할 PoE 1 캐릭터를 선택하세요 (전직은 빌드 진입 후 트리에서 선택)",
+                        : tKey(
+                            "hero.pickPoe1Class",
                             "Pick a PoE 1 character to start (choose ascendancy inside the build)",
                           )}
                     </span>
@@ -532,8 +538,8 @@ export const HeroIndex: React.FC<Props> = ({
                     firstRowCount={startGame === "poe2" ? 6 : undefined}
                     ariaLabel={
                       startGame === "poe2"
-                        ? t("PoE 2 시작 캐릭터 선택", "Choose PoE 2 starting class")
-                        : t("PoE 1 시작 캐릭터 선택", "Choose PoE 1 starting class")
+                        ? tKey("hero.pickPoe2ClassAria", "Choose PoE 2 starting class")
+                        : tKey("hero.pickPoe1ClassAria", "Choose PoE 1 starting class")
                     }
                     items={classList.map((c) => {
                       const isStarting =
@@ -573,15 +579,15 @@ export const HeroIndex: React.FC<Props> = ({
           {auth?.user && accountBuilds.length > 0 && onOpenAccountBuild && (
             <section
               className="index-recent-strip index-account-strip"
-              aria-label={t("내 계정 빌드", "My Saved Builds")}
+              aria-label={tKey("hero.myBuilds", "My Saved Builds")}
             >
               <div className="index-recent-head">
                 <span className="index-recent-title">
                   <Cloud size={12} color="var(--gold)" />
-                  {t(
-                    `내 계정 빌드 (${accountBuilds.length}/${auth.buildLimit})`,
-                    `My Account Builds (${accountBuilds.length}/${auth.buildLimit})`,
-                  )}
+                  {tKey("hero.myAccountBuildsCount", "My Account Builds ({count}/{limit})", {
+                    count: accountBuilds.length,
+                    limit: auth.buildLimit,
+                  })}
                 </span>
               </div>
               <div className="index-recent-grid">
@@ -605,7 +611,9 @@ export const HeroIndex: React.FC<Props> = ({
                       variant="account"
                       isLoading={isItemBusy}
                       disabled={busy}
-                      title={t(`${entry.name} 이어서 편집`, `Continue editing ${entry.name}`)}
+                      title={tKey("hero.continueEditing", "Continue editing {name}", {
+                        name: entry.name,
+                      })}
                       onOpen={async () => {
                         setLoadingMode("recent");
                         setLoadingRecentSid(entry.sessionId);
@@ -636,7 +644,7 @@ export const HeroIndex: React.FC<Props> = ({
             return (
             <section
               className="index-recent-strip"
-              aria-label={t("최근 작업한 빌드", "Recent Builds")}
+              aria-label={tKey("hero.recentBuilds", "Recent Builds")}
             >
               <div className="index-recent-head">
                 <span className="index-recent-title">
@@ -644,7 +652,7 @@ export const HeroIndex: React.FC<Props> = ({
                   {tKey("hero.recentBuilds", "Recent Builds")}
                 </span>
                 <span className="index-recent-hint">
-                  {t("클릭 시 이전 세션 또는 로컬 백업에서 바로 이어서 열립니다", "Click to resume session or restore from local backup")}
+                  {tKey("hero.recentHint", "Click to resume session or restore from local backup")}
                 </span>
               </div>
               <div className="index-recent-grid">
@@ -669,7 +677,7 @@ export const HeroIndex: React.FC<Props> = ({
                       variant="recent"
                       isLoading={isItemBusy}
                       disabled={busy}
-                      title={t(`${entry.name} 이어서 열기`, `Resume ${entry.name}`)}
+                      title={tKey("hero.resumeBuild", "Resume {name}", { name: entry.name })}
                       onOpen={() => void handleResumeRecentClick(entry)}
                       onRemove={() => onRemoveRecent(entry.sessionId)}
                     />
@@ -686,7 +694,7 @@ export const HeroIndex: React.FC<Props> = ({
       {(pobVersions?.poe1 || pobVersions?.poe2) && (
         <div
           className="index-pob-version"
-          aria-label={t("원본 PoB 엔진 버전", "Path of Building Engine Versions")}
+          aria-label={tKey("hero.engineVersionsAria", "Path of Building Engine Versions")}
         >
           {[
             pobVersions?.poe1 ? `PoB 1 v${pobVersions.poe1}` : null,
@@ -699,8 +707,8 @@ export const HeroIndex: React.FC<Props> = ({
 
       <footer className="index-footer">
         <span>
-          {t(
-            "로컬 Path of Building 1 & 2 실측 계산 엔진 기반 · 공유코드 / XML / .build / pobb.in · Maxroll · poe.ninja 자동 판별",
+          {tKey(
+            "hero.footerEngine",
             "Powered by native Path of Building 1 & 2 engines · Auto-detects Share Code / XML / .build / pobb.in / Maxroll / poe.ninja",
           )}
         </span>
@@ -713,17 +721,17 @@ export const HeroIndex: React.FC<Props> = ({
               onClick={() => onOpenFeedback("bug")}
             >
               <PoeFeedbackScrollIcon size={13} />
-              <span>{t("버그 제보 · 건의", "Feedback & Bug Report")}</span>
+              <span>{tKey("nav.feedback", "Report Bug & Feedback")}</span>
             </button>
           </>
         )}
         <span className="index-footer-dot" aria-hidden="true">·</span>
         <a className="index-footer-feedback" href="/privacy">
-          {t("개인정보처리방침", "Privacy Policy")}
+          {tKey("hero.privacy", "Privacy Policy")}
         </a>
         <span className="index-footer-dot" aria-hidden="true">·</span>
         <a className="index-footer-feedback" href="/terms">
-          {t("이용약관", "Terms")}
+          {tKey("hero.terms", "Terms")}
         </a>
         {/* GGG 공식 제3자 앱 면책 문구 (최하단 소형 표기) */}
         <GggDisclaimer className="index-ggg-disclaimer" />
@@ -734,11 +742,11 @@ export const HeroIndex: React.FC<Props> = ({
           <div className="index-drop-box">
             <FileCode2 size={32} color="#c8a567" />
             <strong>
-              {t("여기에 PoB .xml / .txt / .build 파일을 놓으세요", "Drop your PoB .xml / .txt / .build file here")}
+              {tKey("hero.dropTitle", "Drop your PoB .xml / .txt / .build file here")}
             </strong>
             <span>
-              {t(
-                "PoE 1 / PoE 2 자동 판별 후 빌드를 바로 엽니다",
+              {tKey(
+                "hero.dropSubtitle",
                 "Automatically detects PoE 1 / PoE 2 and opens the build",
               )}
             </span>

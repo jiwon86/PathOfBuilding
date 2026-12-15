@@ -57,7 +57,8 @@ export const PassiveChoicePanel: React.FC<PassiveChoicePanelProps> = ({
   onClose,
   variant = "desktop",
 }) => {
-  const { isKo, t } = useI18n();
+  const { lang, isKo, t } = useI18n();
+  const useLocalizedPack = isKo || (lang === "ja" && game === "poe2");
   const { translateGem, translateNode, translateNodeById, translateStatLine } = useGameI18n();
   const [, setSkillsReadyTick] = useState(0);
 
@@ -107,7 +108,7 @@ export const PassiveChoicePanel: React.FC<PassiveChoicePanelProps> = ({
 
   if (!isVariantMode && !isMasteryMode) return null;
 
-  const nodeTitle = isKo ? translateNode(game, node).name.text : node.name;
+  const nodeTitle = useLocalizedPack ? translateNode(game, node).name.text : node.name;
   const { shared, uniqueByEffect } = isVariantMode
     ? splitSharedVariantStats(variantOpts)
     : { shared: [] as string[], uniqueByEffect: new Map<number, string[]>() };
@@ -120,12 +121,12 @@ export const PassiveChoicePanel: React.FC<PassiveChoicePanelProps> = ({
   const getVariantLabel = (optId: number, optName: string, idx: number) =>
     allSameName
       ? `${t("선택지", "Option")} ${idx + 1}`
-      : isKo
+      : useLocalizedPack
         ? translateNodeById(game, optId, optName).text
         : optName;
 
   const renderTranslatedLine = (rawLine: string, key: React.Key, compact = false) => {
-    const tr = isKo ? translateStatLine(game, rawLine) : null;
+    const tr = useLocalizedPack ? translateStatLine(game, rawLine) : null;
     return (
       <div key={key} className="poe-choice-stat-item">
         <StatLineContent
@@ -217,7 +218,7 @@ export const PassiveChoicePanel: React.FC<PassiveChoicePanelProps> = ({
                 )}
                 <div className="poe-choice-btn-stats">
                   {eff.stats.map((ln, idx) => (
-                    <div key={idx}>{isKo ? translateStatLine(game, ln).text : ln}</div>
+                    <div key={idx}>{useLocalizedPack ? translateStatLine(game, ln).text : ln}</div>
                   ))}
                 </div>
               </button>
@@ -393,7 +394,7 @@ export const PassiveChoicePanel: React.FC<PassiveChoicePanelProps> = ({
                           )}
                           <div className="poe-choice-btn-stats">
                             {eff.stats.map((ln, idx) => (
-                              <div key={idx}>{isKo ? translateStatLine(game, ln).text : ln}</div>
+                              <div key={idx}>{useLocalizedPack ? translateStatLine(game, ln).text : ln}</div>
                             ))}
                           </div>
                         </button>
@@ -440,7 +441,7 @@ export const PassiveChoicePanel: React.FC<PassiveChoicePanelProps> = ({
                 {extractedSkills.length > 1 && (
                   <div className="poe-choice-skill-tabs" role="tablist">
                     {extractedSkills.map((sk, idx) => {
-                      const trSk = isKo ? translateGem(game, sk.parsed.skillNameEn) : null;
+                      const trSk = useLocalizedPack ? translateGem(game, sk.parsed.skillNameEn) : null;
                       const tabName =
                         trSk?.origin === "official"
                           ? trSk.text

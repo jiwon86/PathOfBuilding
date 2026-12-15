@@ -265,6 +265,7 @@ export const ItemsTab: React.FC<Props> = ({
   onError,
 }) => {
   const { lang, isKo, t } = useI18n();
+  const useLocalizedPack = isKo || (lang === "ja" && state.game === "poe2");
   const { translateItemName, translateStatLine } = useGameI18n();
   const compact = useCompactWorkspace();
   const compactTooltip = useCompactTooltipSheet();
@@ -877,7 +878,7 @@ export const ItemsTab: React.FC<Props> = ({
     return availableRunes.runes.filter((r) => {
       if (r.name.toLowerCase().includes(q) || r.type.toLowerCase().includes(q)) return true;
       if (r.lines.some((l) => l.toLowerCase().includes(q))) return true;
-      if (isKo) {
+      if (useLocalizedPack) {
         if (translateItemName(state.game, r.name).text.toLowerCase().includes(q)) return true;
         if (r.lines.some((l) => translateStatLine(state.game, l).text.toLowerCase().includes(q))) {
           return true;
@@ -885,7 +886,7 @@ export const ItemsTab: React.FC<Props> = ({
       }
       return false;
     });
-  }, [availableRunes.runes, runeQuery, isKo, state.game, translateItemName, translateStatLine]);
+  }, [availableRunes.runes, runeQuery, useLocalizedPack, state.game, translateItemName, translateStatLine]);
 
   const handleSetTargetRuneSockets = (count: number) => {
     const clamped = Math.max(0, Math.min(maxRuneSockets, count));
@@ -938,7 +939,7 @@ export const ItemsTab: React.FC<Props> = ({
         ) {
           return true;
         }
-        if (isKo) {
+        if (useLocalizedPack) {
           return (
             translateItemName(state.game, u.title).text.toLowerCase().includes(q) ||
             translateItemName(state.game, u.baseName).text.toLowerCase().includes(q)
@@ -947,7 +948,7 @@ export const ItemsTab: React.FC<Props> = ({
         return false;
       })
       .slice(0, 40);
-  }, [slotUniques, uniqueQuery, isOffhandWeaponSlot, offhandFilter, isKo, state.game, translateItemName]);
+  }, [slotUniques, uniqueQuery, isOffhandWeaponSlot, offhandFilter, useLocalizedPack, state.game, translateItemName]);
 
   const filteredBases = useMemo(() => {
     const q = baseQuery.trim().toLowerCase();
@@ -963,15 +964,18 @@ export const ItemsTab: React.FC<Props> = ({
         ) {
           return true;
         }
+        if (useLocalizedPack) {
+          const localizedName = translateItemName(state.game, displayBase).text.toLowerCase();
+          if (localizedName.includes(q)) return true;
+        }
         if (isKo) {
-          const koName = translateItemName(state.game, displayBase).text.toLowerCase();
           const koType = (ITEM_TYPE_SHORT_KO[b.type] ?? "").toLowerCase();
-          if (koName.includes(q) || koType.includes(q)) return true;
+          if (koType.includes(q)) return true;
         }
         return false;
       })
       .slice(0, 50);
-  }, [slotBases, baseQuery, isOffhandWeaponSlot, offhandFilter, isKo, state.game, translateItemName]);
+  }, [slotBases, baseQuery, isOffhandWeaponSlot, offhandFilter, isKo, useLocalizedPack, state.game, translateItemName]);
 
   const runAction = async (fn: () => Promise<BuildState>) => {
     try {
@@ -1647,7 +1651,7 @@ export const ItemsTab: React.FC<Props> = ({
                     </div>
                     {firstLine && (
                       <div className="char-rune-preview">
-                        {isKo ? translateStatLine(state.game, firstLine).text : firstLine}
+                        {useLocalizedPack ? translateStatLine(state.game, firstLine).text : firstLine}
                       </div>
                     )}
                   </button>
@@ -1667,8 +1671,8 @@ export const ItemsTab: React.FC<Props> = ({
                 const koName = translateItemName(state.game, choice.name).text.toLowerCase();
                 if (choice.name.toLowerCase().includes(q) || koName.includes(q)) return true;
                 return choice.lines.some((ln) => {
-                  const koLn = isKo ? translateStatLine(state.game, ln).text.toLowerCase() : "";
-                  return ln.toLowerCase().includes(q) || koLn.includes(q);
+                  const localizedLn = useLocalizedPack ? translateStatLine(state.game, ln).text.toLowerCase() : "";
+                  return ln.toLowerCase().includes(q) || localizedLn.includes(q);
                 });
               });
               return (
@@ -1758,7 +1762,7 @@ export const ItemsTab: React.FC<Props> = ({
                             <span className="char-rune-choice-body">
                               <span className="char-rune-choice-name">
                                 {translateItemName(state.game, choice.name).text}
-                                {isKo &&
+                                {useLocalizedPack &&
                                   translateItemName(state.game, choice.name).text !== choice.name && (
                                     <small> · {choice.name}</small>
                                   )}
@@ -1768,7 +1772,7 @@ export const ItemsTab: React.FC<Props> = ({
                                   .filter((ln) => !ln.startsWith("Bonded:"))
                                   .slice(0, 2)
                                   .map((ln) =>
-                                    isKo ? translateStatLine(state.game, ln).text : ln,
+                                    useLocalizedPack ? translateStatLine(state.game, ln).text : ln,
                                   )
                                   .join(" · ")}
                               </span>

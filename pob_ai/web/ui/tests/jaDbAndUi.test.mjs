@@ -99,7 +99,7 @@ test("en/ko/ja 핵심 UI 카탈로그는 100% 동일한 키 집합을 가지며 
   const koKeys = Object.keys(KO_COMMON_MESSAGES).sort();
   const jaKeys = Object.keys(JA_COMMON_MESSAGES).sort();
 
-  assert.ok(enKeys.length >= 190, `Expected >= 190 common UI keys, got ${enKeys.length}`);
+  assert.ok(enKeys.length >= 290, `Expected >= 290 common UI keys, got ${enKeys.length}`);
   assert.deepEqual(koKeys, enKeys, "KO_COMMON_MESSAGES keyset mismatch");
   assert.deepEqual(jaKeys, enKeys, "JA_COMMON_MESSAGES keyset mismatch");
 
@@ -120,6 +120,9 @@ test("en/ko/ja 핵심 UI 카탈로그는 100% 동일한 키 집합을 가지며 
 
   // 핵심 퍼널 컴포넌트가 참조하는 모든 tKey("...") 키가 카탈로그에 실제 등록돼 있는지 정적 검증한다.
   const funnelFiles = [
+    "src/App.tsx",
+    "src/components/HeroIndex.tsx",
+    "src/components/AccountMenu.tsx",
     "src/components/SiteHeader.tsx",
     "src/components/ImportModal.tsx",
     "src/components/ItemCompareModal.tsx",
@@ -579,4 +582,8 @@ test("equipmentSlotLabel·changeName·formatVariantLabel은 boolean 하위 호�
   // DbActions.tsx는 packs[game]을 쓰기 전에 pack.lang === lang을 검증해 KO→JA 전환 시 한국어 캐시 누수를 막는다.
   const dbActionsSrc = fs.readFileSync(path.join(UI_ROOT, "src/db/DbActions.tsx"), "utf8");
   assert.match(dbActionsSrc, /rawPack\.lang\s*===\s*lang/);
+
+  // App.tsx는 PoE 2 빌드 워크스페이스 진입 시 JA 공식 사전(poe2-ja)을 자동 로드해야 한다.
+  const appSrc = fs.readFileSync(path.join(UI_ROOT, "src/App.tsx"), "utf8");
+  assert.match(appSrc, /lang === "ja" && studioGame === "poe2"\)\s*void ensurePack\(studioGame, false, "ja"\)/);
 });

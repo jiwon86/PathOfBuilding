@@ -302,7 +302,7 @@ export const App: React.FC = () => {
 };
 
 const MainApp: React.FC = () => {
-  const { lang, isKo, t } = useI18n();
+  const { lang, isKo, t, tKey } = useI18n();
   const {
     packs,
     loadingGame,
@@ -617,8 +617,10 @@ const MainApp: React.FC = () => {
 
   const studioGame = state?.game;
   useEffect(() => {
-    if (isKo && studioGame) void ensurePack(studioGame);
-  }, [isKo, studioGame, ensurePack]);
+    if (!studioGame) return;
+    if (isKo) void ensurePack(studioGame, false, "ko");
+    else if (lang === "ja" && studioGame === "poe2") void ensurePack(studioGame, false, "ja");
+  }, [isKo, lang, studioGame, ensurePack]);
 
   // 세션 복구 또는 워크스페이스 진입 시 트리 청크를 즉시 프리로드하고, 유휴 시간에 보조 탭·어드바이저를 예열한다.
   useEffect(() => {
@@ -2455,7 +2457,7 @@ const MainApp: React.FC = () => {
               <button
                 type="button"
                 className="topbar-build-name"
-                title={t("클릭하여 빌드 이름 변경", "Click to rename build")}
+                title={tKey("ws.renameBuild", "Click to rename build")}
                 onClick={() => {
                   setNameDraft(state.summary.name);
                   setEditingName(true);
@@ -2469,7 +2471,7 @@ const MainApp: React.FC = () => {
               onSelect={handleSelectPreset} onManage={openPresetManager} />
           </div>
 
-          <nav className="topbar-nav" aria-label={t("워크스페이스 탭", "Workspace Tabs")}>
+          <nav className="topbar-nav" aria-label={tKey("ws.tabsAria", "Workspace Tabs")}>
             <button
               type="button"
               className={`nav-tab ${activeTab === "tree" ? "active" : ""}`}
@@ -2478,7 +2480,7 @@ const MainApp: React.FC = () => {
               onFocus={() => preloadWorkspaceTab("tree")}
             >
               <PoePassiveTreeIcon size={15} />
-              <span>{t("패시브 트리", "Tree")}</span>
+              <span>{tKey("ws.tab.tree", "Tree")}</span>
               {diffVariant && <span className="nav-dot dot-good" title={`Diff: ${diffVariant.id}`} />}
             </button>
             <button
@@ -2489,7 +2491,7 @@ const MainApp: React.FC = () => {
               onFocus={() => preloadWorkspaceTab("skills")}
             >
               <PoeSkillGemIcon size={15} />
-              <span>{t("스킬 · 젬", "Skills")}</span>
+              <span>{tKey("ws.tab.skills", "Skills")}</span>
             </button>
             <button
               type="button"
@@ -2499,7 +2501,7 @@ const MainApp: React.FC = () => {
               onFocus={() => preloadWorkspaceTab("items")}
             >
               <PoeGearShieldIcon size={15} />
-              <span>{t("장비 · 룬", "Items")}</span>
+              <span>{tKey("ws.tab.items", "Items")}</span>
             </button>
             <button
               type="button"
@@ -2509,7 +2511,7 @@ const MainApp: React.FC = () => {
               onFocus={() => preloadWorkspaceTab("config")}
             >
               <PoeCombatSwordsIcon size={15} />
-              <span>{t("전투 설정", "Config")}</span>
+              <span>{tKey("ws.tab.config", "Config")}</span>
               {configOverrideCount > 0 && (
                 <span className="nav-count">{configOverrideCount}</span>
               )}
@@ -2522,7 +2524,7 @@ const MainApp: React.FC = () => {
               onFocus={() => preloadWorkspaceTab("calcs")}
             >
               <PoeCalcsScaleIcon size={15} />
-              <span>{t("계산 · 진단", "Calcs")}</span>
+              <span>{tKey("ws.tab.calcs", "Calcs")}</span>
               {errorCount > 0 ? (
                 <span className="nav-dot dot-error" />
               ) : cautionCount > 0 ? (
@@ -2536,7 +2538,7 @@ const MainApp: React.FC = () => {
               type="button"
               className={`btn btn-sm topbar-desktop-only topbar-sin-btn ${sinOpen ? "btn-gold-active" : ""} ${sinPresence === "hidden" && !sinOpen ? "is-quiet" : ""}`}
               aria-pressed={sinOpen}
-              aria-label={t("씬 (Sin) 열기/닫기", "Toggle Sin Copilot")}
+              aria-label={tKey("ws.sinToggleAria", "Toggle Sin Copilot")}
               onClick={() => handleToggleSinPanel()}
               title={
                 sinPresence === "hidden"
@@ -2552,7 +2554,7 @@ const MainApp: React.FC = () => {
                 height={16}
                 draggable={false}
               />
-              <span>{sinOpen ? t("씬 닫기", "Hide Sin") : t("씬", "Sin")}</span>
+              <span>{sinOpen ? tKey("ws.sinHide", "Hide Sin") : tKey("ws.sin", "Sin")}</span>
               {sinPresence !== "hidden" && errorCount > 0 && !sinOpen && (
                 <span className="nav-dot dot-error" />
               )}
@@ -2567,7 +2569,11 @@ const MainApp: React.FC = () => {
               )}
             >
               <ScrollText size={14} />
-              <span>{guideDrawerOpen ? t("가이드 닫기", "Hide Guide") : t("가이드 쓰기", "Write Guide")}</span>
+              <span>
+                {guideDrawerOpen
+                  ? tKey("ws.hideGuide", "Hide Guide")
+                  : tKey("ws.writeGuide", "Write Guide")}
+              </span>
             </button>
             <button
               type="button"
@@ -2585,14 +2591,14 @@ const MainApp: React.FC = () => {
               )}
               <span>
                 {recJob?.status === "queued" && recJob.queuePosition && recJob.queuePosition > 0
-                  ? t(`대기 #${recJob.queuePosition}...`, `Queue #${recJob.queuePosition}...`)
+                  ? tKey("ws.queuePosition", "Queue #{pos}...", { pos: recJob.queuePosition })
                   : recRunning
-                    ? t("분석 중...", "Analyzing...")
+                    ? tKey("ws.analyzing", "Analyzing...")
                     : advisorOpen && activeTab === "tree"
-                      ? t("추천 닫기", "Hide Advisor")
+                      ? tKey("ws.hideAdvisor", "Hide Advisor")
                       : recReady
-                        ? t("추천 보기", "View Advisor")
-                        : t("빌드 추천", "Advise Build")}
+                        ? tKey("ws.viewAdvisor", "View Advisor")
+                        : tKey("ws.adviseBuild", "Advise Build")}
               </span>
               {recReady && !advisorOpen && <span className="nav-dot dot-good" />}
             </button>
@@ -2611,18 +2617,18 @@ const MainApp: React.FC = () => {
                 <div
                   className="topbar-icon-group topbar-desktop-only"
                   role="group"
-                  aria-label={t("편집 기록", "Edit History")}
+                  aria-label={tKey("ws.editHistoryAria", "Edit History")}
                 >
                   <button
                     type="button"
                     className="topbar-icon-btn"
                     disabled={!canUndo}
                     onClick={() => void handleUndo()}
-                    aria-label={t("실행 취소", "Undo")}
+                    aria-label={tKey("ws.undo", "Undo")}
                     title={
                       undoLabel
-                        ? t(`실행 취소: ${undoLabel} (Ctrl+Z)`, `Undo: ${undoLabel} (Ctrl+Z)`)
-                        : t("실행 취소 (Ctrl+Z)", "Undo (Ctrl+Z)")
+                        ? `${tKey("ws.undo", "Undo")}: ${undoLabel} (Ctrl+Z)`
+                        : `${tKey("ws.undo", "Undo")} (Ctrl+Z)`
                     }
                   >
                     <PoeUndoRuneIcon size={15} />
@@ -2632,11 +2638,11 @@ const MainApp: React.FC = () => {
                     className="topbar-icon-btn"
                     disabled={!canRedo}
                     onClick={() => void handleRedo()}
-                    aria-label={t("다시 실행", "Redo")}
+                    aria-label={tKey("ws.redo", "Redo")}
                     title={
                       redoLabel
-                        ? t(`다시 실행: ${redoLabel} (Ctrl+Y)`, `Redo: ${redoLabel} (Ctrl+Y)`)
-                        : t("다시 실행 (Ctrl+Y)", "Redo (Ctrl+Y)")
+                        ? `${tKey("ws.redo", "Redo")}: ${redoLabel} (Ctrl+Y)`
+                        : `${tKey("ws.redo", "Redo")} (Ctrl+Y)`
                     }
                   >
                     <PoeRedoRuneIcon size={15} />
@@ -2651,11 +2657,11 @@ const MainApp: React.FC = () => {
                 className={`topbar-icon-btn topbar-mobile-keep ${copiedShareLink ? "is-copied" : ""}`}
                 onClick={() => void handleCopyShareLink()}
                 disabled={busy}
-                aria-label={t("웹 공유 링크 복사", "Copy Web Share Link")}
+                aria-label={tKey("ws.copyShareLink", "Copy Web Share Link")}
                 title={
                   copiedShareLink
-                    ? t("공유 링크 복사 완료", "Share link copied")
-                    : t("웹 공유 링크 복사 (#pob=...)", "Copy web share link (#pob=...)")
+                    ? tKey("ws.shareLinkCopied", "Share link copied")
+                    : `${tKey("ws.copyShareLink", "Copy Web Share Link")} (#pob=...)`
                 }
               >
                 {copiedShareLink ? <Check size={14} /> : <PoeWaystoneLinkIcon size={15} />}
@@ -2664,7 +2670,7 @@ const MainApp: React.FC = () => {
                 type="button"
                 className="topbar-icon-btn topbar-desktop-only"
                 onClick={() => setImportModalMode("code")}
-                title={t("PoB 공유코드 / XML 가져오기", "Import PoB Code / XML")}
+                title={tKey("ws.importCodeXml", "Import PoB Code / XML")}
               >
                 <PoeScrollImportIcon size={15} />
               </button>
@@ -2673,20 +2679,22 @@ const MainApp: React.FC = () => {
                 className="topbar-icon-btn topbar-desktop-only"
                 onClick={() => void handleExport()}
                 disabled={busy}
-                title={t("공유코드 / XML 내보내기", "Export Code / XML")}
+                title={tKey("ws.exportCodeXml", "Export Code / XML")}
               >
                 <PoeScrollExportIcon size={15} />
               </button>
-              {isKo && (
+              {(isKo || (lang === "ja" && state.game === "poe2")) && (
                 <button
                   type="button"
                   className="topbar-icon-btn topbar-desktop-only"
                   disabled={Boolean(loadingGame[state.game])}
-                  onClick={() => void ensurePack(state.game, true)}
+                  onClick={() =>
+                    void ensurePack(state.game, true, lang === "ja" && state.game === "poe2" ? "ja" : "ko")
+                  }
                   title={
                     packs[state.game]?.sources?.length
-                      ? `공식 한국어 사전 동기화됨 (${packs[state.game]!.sources.join(", ")}) — 클릭 시 재동기화`
-                      : "공식 한국어 사전 동기화"
+                      ? `${tKey("ws.syncDictTitle", "Sync official localization dictionary")} (${packs[state.game]!.sources.join(", ")})`
+                      : tKey("ws.syncDictTitle", "Sync official localization dictionary")
                   }
                 >
                   <PoeSyncRuneIcon
@@ -2699,7 +2707,7 @@ const MainApp: React.FC = () => {
             <button
               type="button"
               className={`topbar-icon-btn topbar-mobile-more ${mobileMenuOpen ? "is-active" : ""}`}
-              aria-label={t("더보기 메뉴 열기", "Open more menu")}
+              aria-label={tKey("ws.openMoreMenu", "Open more menu")}
               aria-expanded={mobileMenuOpen}
               onClick={() => {
                 setMobileStatsOpen(false);
@@ -2776,12 +2784,12 @@ const MainApp: React.FC = () => {
         <div className="workspace-shared-strip" role="status">
           <span>
             {auth?.user
-              ? t(
-                  "공유된 빌드를 보고 있습니다. 수정하면 내 계정의 복사본으로 자동 저장되며 원본은 변경되지 않습니다.",
+              ? tKey(
+                  "ws.sharedBannerAccount",
                   "Viewing a shared build. Any edit automatically saves a copy to your account without changing the original.",
                 )
-              : t(
-                  "공유된 빌드를 보고 있습니다. 수정하면 나만의 복사본이 자동으로 생성되며 원본은 변경되지 않습니다.",
+              : tKey(
+                  "ws.sharedBannerGuest",
                   "Viewing a shared build. Any edit creates your own copy and leaves the original untouched.",
                 )}
           </span>
@@ -2794,8 +2802,8 @@ const MainApp: React.FC = () => {
             {forkingBuild ? <Loader2 size={12} className="spin" /> : null}
             <span>
               {auth?.user
-                ? t("내 계정에 복제", "Fork to My Account")
-                : t("내 빌드로 복제", "Fork My Copy")}
+                ? tKey("ws.forkToAccount", "Fork to My Account")
+                : tKey("ws.forkMyCopy", "Fork My Copy")}
             </span>
           </button>
         </div>
@@ -2804,8 +2812,8 @@ const MainApp: React.FC = () => {
       {state && !subAppOpen && !isSharedSession && auth?.user && sessionScope === "guest" && (
         <div className="workspace-claim-strip" role="status">
           <span>
-            {t(
-              "이 빌드는 현재 브라우저에만 임시 저장되어 있습니다. 계정에 저장하면 PC·모바일 어디서든 이어서 편집할 수 있습니다.",
+            {tKey(
+              "ws.claimBanner",
               "This build is stored only in this browser. Save it to your account to keep editing from any device.",
             )}
           </span>
@@ -2816,7 +2824,7 @@ const MainApp: React.FC = () => {
             onClick={() => void handleClaimCurrentBuild()}
           >
             {claimingBuild ? <Loader2 size={12} className="spin" /> : <Cloud size={12} />}
-            <span>{t("내 Google 계정에 저장", "Save to My Account")}</span>
+            <span>{tKey("ws.claimToAccount", "Save to My Account")}</span>
           </button>
         </div>
       )}
@@ -2876,7 +2884,7 @@ const MainApp: React.FC = () => {
               className="workspace-error-report"
               onClick={() => setFeedbackModalKind("bug")}
             >
-              {t("이 오류 제보", "Report issue")}
+              {tKey("ws.reportIssue", "Report issue")}
             </button>
             <button
               type="button"
@@ -2896,7 +2904,7 @@ const MainApp: React.FC = () => {
         </div>
       )}
 
-      {dbOpen && <Suspense fallback={<PobLoadMask variant="fullscreen" label={t("DB를 여는 중…", "Opening DB…")} />}>
+      {dbOpen && <Suspense fallback={<PobLoadMask variant="fullscreen" label={tKey("ws.openingDb", "Opening DB…")} />}>
         <DbWorkspace address={address} defaultGame={state?.game ?? "poe2"} navigate={navigateDb}
           onExit={exitDb} hasReturn={Boolean(state || history.state?.dbReturnSid)} bridge={{
             state, prepare: prepareDbBuild,
@@ -2919,7 +2927,7 @@ const MainApp: React.FC = () => {
           }} />
       </Suspense>}
       {guidesOpen && guideRoute && (
-        <Suspense fallback={<PobLoadMask variant="fullscreen" label={t("가이드를 여는 중…", "Opening guides…")} />}>
+        <Suspense fallback={<PobLoadMask variant="fullscreen" label={tKey("ws.openingGuides", "Opening guides…")} />}>
           {guideRoute.kind === "list" ? (
             <GuideDirectoryPage
               params={guideRoute.params}
@@ -3127,16 +3135,16 @@ const MainApp: React.FC = () => {
                     type="button"
                     className={`sheet-health-strip ${errorCount > 0 ? "is-err" : cautionCount > 0 ? "is-warn" : "is-ok"}`}
                     onClick={() => selectWorkspaceTab("calcs")}
-                    title={t("클릭하여 상세 진단 보기", "Click to view validation & diagnosis")}
+                    title={tKey("ws.clickDiagnosisTitle", "Click to view validation & diagnosis")}
                   >
                     {errorCount > 0 ? <ShieldAlert size={12} /> : <ShieldCheck size={12} />}
                     <span>
                       {errorCount === 0 && cautionCount === 0
-                        ? t("검증 정상 · 플레이 가능", "Valid · Playable as calculated")
-                        : t(
-                            `오류 ${errorCount}건 · 주의 ${cautionCount}건`,
-                            `${errorCount} errors · ${cautionCount} cautions`,
-                          )}
+                        ? tKey("ws.validPlayable", "Valid · Playable as calculated")
+                        : tKey("ws.errorsCautions", "{errors} errors · {cautions} cautions", {
+                            errors: errorCount,
+                            cautions: cautionCount,
+                          })}
                     </span>
                   </button>
                 </div>
@@ -3161,7 +3169,9 @@ const MainApp: React.FC = () => {
                               .map((e) => `• [${e.source}] ${e.line}`),
                           ].join("\n")}
                         >
-                          {t(`미반영 ${unmodelledLineCount}줄`, `${unmodelledLineCount} unmod.`)}
+                          {tKey("ws.unmodelledCount", "{count} unmod.", {
+                            count: unmodelledLineCount,
+                          })}
                         </button>
                       )}
                       {unmodelledLineCount === 0 && measurabilityStatus === "verified" && (
@@ -3169,7 +3179,7 @@ const MainApp: React.FC = () => {
                           className="meas-chip is-verified"
                           title={t("골든 코퍼스 인게임 실측과 일치 검증됨", "Verified against Golden Corpus in-game observations")}
                         >
-                          {t("검증됨", "Verified")}
+                          {tKey("ws.verified", "Verified")}
                         </span>
                       )}
                       {measurabilityStatus === "diverged" && (
@@ -3179,7 +3189,7 @@ const MainApp: React.FC = () => {
                           onClick={() => selectWorkspaceTab("calcs")}
                           title={t("인게임 실측과 차이가 확인된 메커니즘이 포함되었습니다.", "Includes a mechanic with known divergence from in-game observations.")}
                         >
-                          {t("실측 차이", "Diverged")}
+                          {tKey("ws.diverged", "Diverged")}
                         </button>
                       )}
                     </div>
@@ -3187,22 +3197,24 @@ const MainApp: React.FC = () => {
                     <span className="sheet-hero-sub" title={state.mainSkill.name}>
                       {state.mainSkill.name
                         ? translateGem(state.game, state.mainSkill.name).text
-                        : t("스킬 미지정", "No main skill")}
+                        : tKey("ws.noMainSkill", "No main skill")}
                     </span>
                   </div>
                   <div className="sheet-hero-tile">
                     <span className="sheet-hero-label">Total EHP</span>
                     <strong className="sheet-hero-val is-good">{fmtStat(stats.TotalEHP)}</strong>
-                    <span className="sheet-hero-sub">{t("(유효체력)", "(Effective HP)")}</span>
+                    <span className="sheet-hero-sub">{tKey("ws.effectiveHp", "(Effective HP)")}</span>
                   </div>
                 </div>
 
                 {/* 자원 게이지 (Life / ES / Mana / Spirit) */}
                 <div className="sheet-section">
-                  <div className="sheet-section-title">{t("자원 풀", "Resource Pools")}</div>
+                  <div className="sheet-section-title">
+                    {tKey("ws.section.resources", "Resource Pools")}
+                  </div>
                   <div className="res-gauge">
                     <div className="res-gauge-head">
-                      <span className="k">{t("생명력", "Life")}</span>
+                      <span className="k">{tKey("compare.stat.life", "Life")}</span>
                       <span className="v" style={{ color: "var(--life)" }}>
                         {fmtInt(stats.LifeUnreserved)} / {fmtInt(stats.Life)}
                       </span>
@@ -3218,7 +3230,7 @@ const MainApp: React.FC = () => {
                   {Number(stats.EnergyShield ?? 0) > 0 && (
                     <div className="res-gauge">
                       <div className="res-gauge-head">
-                        <span className="k">{t("에너지 보호막", "Energy Shield")}</span>
+                        <span className="k">{tKey("compare.stat.es", "Energy Shield")}</span>
                         <span className="v" style={{ color: "var(--es)" }}>
                           {fmtInt(stats.EnergyShield)}
                         </span>
@@ -3231,7 +3243,7 @@ const MainApp: React.FC = () => {
 
                   <div className="res-gauge">
                     <div className="res-gauge-head">
-                      <span className="k">{t("마나", "Mana")}</span>
+                      <span className="k">{tKey("ws.stat.mana", "Mana")}</span>
                       <span className="v" style={{ color: "var(--mana)" }}>
                         {fmtInt(stats.ManaUnreserved)} / {fmtInt(stats.Mana)}
                       </span>
@@ -3247,7 +3259,7 @@ const MainApp: React.FC = () => {
                   {state.profile.hasSpirit && (
                     <div className="res-gauge">
                       <div className="res-gauge-head">
-                        <span className="k">{t("정신력 (Spirit)", "Spirit")}</span>
+                        <span className="k">{tKey("ws.stat.spirit", "Spirit")}</span>
                         <span className="v" style={{ color: "var(--spirit)" }}>
                           {fmtInt(stats.SpiritUnreserved)} / {fmtInt(stats.Spirit)}
                         </span>
@@ -3268,7 +3280,7 @@ const MainApp: React.FC = () => {
                     className={`sheet-attr-chip tone-str ${reqStr > 0 && strVal < reqStr ? "is-short" : ""}`}
                     title={reqStr > 0 ? `Req Str: ${reqStr}` : "Strength"}
                   >
-                    <span className="k">{t("힘", "STR")}</span>
+                    <span className="k">{tKey("ws.stat.str", "STR")}</span>
                     <strong className="v">{fmtInt(strVal)}</strong>
                     {reqStr > 0 && strVal < reqStr && (
                       <span className="req-warn">/{fmtInt(reqStr)}</span>
@@ -3278,7 +3290,7 @@ const MainApp: React.FC = () => {
                     className={`sheet-attr-chip tone-dex ${reqDex > 0 && dexVal < reqDex ? "is-short" : ""}`}
                     title={reqDex > 0 ? `Req Dex: ${reqDex}` : "Dexterity"}
                   >
-                    <span className="k">{t("민첩", "DEX")}</span>
+                    <span className="k">{tKey("ws.stat.dex", "DEX")}</span>
                     <strong className="v">{fmtInt(dexVal)}</strong>
                     {reqDex > 0 && dexVal < reqDex && (
                       <span className="req-warn">/{fmtInt(reqDex)}</span>
@@ -3288,7 +3300,7 @@ const MainApp: React.FC = () => {
                     className={`sheet-attr-chip tone-int ${reqInt > 0 && intVal < reqInt ? "is-short" : ""}`}
                     title={reqInt > 0 ? `Req Int: ${reqInt}` : "Intelligence"}
                   >
-                    <span className="k">{t("지능", "INT")}</span>
+                    <span className="k">{tKey("ws.stat.int", "INT")}</span>
                     <strong className="v">{fmtInt(intVal)}</strong>
                     {reqInt > 0 && intVal < reqInt && (
                       <span className="req-warn">/{fmtInt(reqInt)}</span>
@@ -3298,67 +3310,69 @@ const MainApp: React.FC = () => {
 
                 {/* 저항 & 전투 요약 */}
                 <div className="sheet-section">
-                  <div className="sheet-section-title">{t("저항 & 전투 수치", "Resists & Combat")}</div>
+                  <div className="sheet-section-title">
+                    {tKey("ws.section.resistsCombat", "Resists & Combat")}
+                  </div>
                   <div className="resist-bar">
                     <div
                       className={`resist-chip ${fireRes < 75 ? "is-uncapped" : ""}`}
                       style={{ color: "var(--fire)" }}
-                      title={t("화염 저항", "Fire Resist")}
+                      title={tKey("compare.stat.fireRes", "Fire Res")}
                     >
                       {Math.round(fireRes)}%
                     </div>
                     <div
                       className={`resist-chip ${coldRes < 75 ? "is-uncapped" : ""}`}
                       style={{ color: "var(--cold)" }}
-                      title={t("냉기 저항", "Cold Resist")}
+                      title={tKey("compare.stat.coldRes", "Cold Res")}
                     >
                       {Math.round(coldRes)}%
                     </div>
                     <div
                       className={`resist-chip ${lightRes < 75 ? "is-uncapped" : ""}`}
                       style={{ color: "var(--lightning)" }}
-                      title={t("번개 저항", "Lightning Resist")}
+                      title={tKey("compare.stat.lightningRes", "Lightning Res")}
                     >
                       {Math.round(lightRes)}%
                     </div>
                     <div
                       className={`resist-chip ${chaosRes < 0 ? "is-uncapped" : ""}`}
                       style={{ color: "var(--chaos)" }}
-                      title={t("카오스 저항", "Chaos Resist")}
+                      title={tKey("compare.stat.chaosRes", "Chaos Res")}
                     >
                       {Math.round(chaosRes)}%
                     </div>
                   </div>
                   <div className="sheet-mini-grid">
                     <div className="sheet-mini-row">
-                      <span className="k">{t("속도", "Rate")}</span>
+                      <span className="k">{tKey("ws.stat.rate", "Rate")}</span>
                       <span className="v">{fmtStat(stats.Speed)}/s</span>
                     </div>
                     <div className="sheet-mini-row">
-                      <span className="k">{t("치명타", "Crit")}</span>
+                      <span className="k">{tKey("ws.stat.crit", "Crit")}</span>
                       <span className="v">{fmtStat(stats.CritChance)}%</span>
                     </div>
                     <div className="sheet-mini-row">
-                      <span className="k">{t("물리 Max", "Phys Max")}</span>
+                      <span className="k">{tKey("ws.stat.physMax", "Phys Max")}</span>
                       <span className="v">{fmtStat(stats.PhysicalMaximumHitTaken)}</span>
                     </div>
                     <div className="sheet-mini-row">
-                      <span className="k">{t("원소 Max", "Ele Max")}</span>
+                      <span className="k">{tKey("ws.stat.eleMax", "Ele Max")}</span>
                       <span className="v">{fmtStat(eleMaxHit)}</span>
                     </div>
                     <div className="sheet-mini-row">
-                      <span className="k">{t("카오스 Max", "Chaos")}</span>
+                      <span className="k">{tKey("ws.stat.chaosMax", "Chaos")}</span>
                       <span className="v">{fmtStat(stats.ChaosMaximumHitTaken)}</span>
                     </div>
                     {Number(stats.Armour ?? 0) > 0 && (
                       <div className="sheet-mini-row">
-                        <span className="k">{t("방어도", "Armour")}</span>
+                        <span className="k">{tKey("ws.stat.armour", "Armour")}</span>
                         <span className="v">{fmtStat(stats.Armour)}</span>
                       </div>
                     )}
                     {Number(stats.Evasion ?? 0) > 0 && (
                       <div className="sheet-mini-row">
-                        <span className="k">{t("회피", "Evasion")}</span>
+                        <span className="k">{tKey("ws.stat.evasion", "Evasion")}</span>
                         <span className="v">{fmtStat(stats.Evasion)}</span>
                       </div>
                     )}
@@ -3367,7 +3381,9 @@ const MainApp: React.FC = () => {
 
                 {/* 패시브 & PoE2 무기 세트 포인트 */}
                 <div className="sheet-section">
-                  <div className="sheet-section-title">{t("패시브 포인트", "Passive Points")}</div>
+                  <div className="sheet-section-title">
+                    {tKey("ws.section.passives", "Passive Points")}
+                  </div>
                   <div
                     className="stat-row"
                     title={
@@ -3379,7 +3395,7 @@ const MainApp: React.FC = () => {
                         : undefined
                     }
                   >
-                    <span className="k">{t("총 패시브 / 전직", "Total / Asc.")}</span>
+                    <span className="k">{tKey("ws.passivesTotalAsc", "Total / Asc.")}</span>
                     <span className="v">
                       {state.tree.points.used}/{state.tree.points.available} ·{" "}
                       {state.tree.points.ascendancyUsed}/{state.tree.points.ascendancyAvailable}
@@ -3424,7 +3440,7 @@ const MainApp: React.FC = () => {
                       return (
                         <div className="sidebar-ws-box">
                           <div className="stat-row" style={{ marginBottom: 5 }}>
-                            <span className="k">{t("공용 패시브", "Main Passives")}</span>
+                            <span className="k">{tKey("ws.passivesMain", "Main Passives")}</span>
                             <span className="v">{normalUsed}</span>
                           </div>
                           <div className="sidebar-ws-row">
@@ -3441,7 +3457,7 @@ const MainApp: React.FC = () => {
                                 "Activate Weapon Set I & switch tree to Weapon Set I mode",
                               )}
                             >
-                              <span>{t("무기 I", "Set I")}</span>
+                              <span>{tKey("ws.weaponSet1", "Set I")}</span>
                               <strong>
                                 {ws1}/{wsMax}
                               </strong>
@@ -3459,7 +3475,7 @@ const MainApp: React.FC = () => {
                                 "Activate Weapon Set II & switch tree to Weapon Set II mode",
                               )}
                             >
-                              <span>{t("무기 II", "Set II")}</span>
+                              <span>{tKey("ws.weaponSet2", "Set II")}</span>
                               <strong>
                                 {ws2}/{wsMax}
                               </strong>
@@ -3478,7 +3494,7 @@ const MainApp: React.FC = () => {
                                   "Activate Weapon Set III & switch tree to Weapon Set III mode",
                                 )}
                               >
-                                <span>{t("무기 III", "Set III")}</span>
+                                <span>{tKey("ws.weaponSet3", "Set III")}</span>
                                 <strong>
                                   {ws3}/{wsMax}
                                 </strong>
@@ -3490,10 +3506,10 @@ const MainApp: React.FC = () => {
                               {spareSets
                                 .map(({ setNum, spare }) => {
                                   const roman = setNum === 1 ? "I" : setNum === 2 ? "II" : "III";
-                                  return t(
-                                    `무기 ${roman} +${spare}pt 무료 배분 가능`,
-                                    `Set ${roman} +${spare} free`,
-                                  );
+                                  return tKey("ws.weaponSetFree", "Set {roman} +{spare} free", {
+                                    roman,
+                                    spare,
+                                  });
                                 })
                                 .join(" · ")}
                             </div>
@@ -3555,7 +3571,7 @@ const MainApp: React.FC = () => {
                   fallback={
                     <PobLoadMask
                       variant="section"
-                      label={t("패시브 트리 스튜디오 준비 중…", "Preparing Passive Tree Studio…")}
+                      label={tKey("ws.preparingTree", "Preparing Passive Tree Studio…")}
                     />
                   }
                 >
@@ -3725,7 +3741,7 @@ const MainApp: React.FC = () => {
       {state && !subAppOpen && (
         <nav
           className="mobile-bottom-nav"
-          aria-label={t("모바일 워크스페이스 탭", "Mobile Workspace Tabs")}
+          aria-label={tKey("ws.mobileTabsAria", "Mobile Workspace Tabs")}
         >
           <button
             type="button"
@@ -3736,7 +3752,7 @@ const MainApp: React.FC = () => {
               <PoePassiveTreeIcon size={18} />
               {diffVariant && <span className="mobile-tab-dot dot-good" />}
             </span>
-            <span>{t("트리", "Tree")}</span>
+            <span>{tKey("ws.tabShort.tree", "Tree")}</span>
           </button>
           <button
             type="button"
@@ -3746,7 +3762,7 @@ const MainApp: React.FC = () => {
             <span className="mobile-tab-icon">
               <PoeSkillGemIcon size={18} />
             </span>
-            <span>{t("스킬", "Skills")}</span>
+            <span>{tKey("ws.tabShort.skills", "Skills")}</span>
           </button>
           <button
             type="button"
@@ -3756,7 +3772,7 @@ const MainApp: React.FC = () => {
             <span className="mobile-tab-icon">
               <PoeGearShieldIcon size={18} />
             </span>
-            <span>{t("장비", "Items")}</span>
+            <span>{tKey("ws.tabShort.items", "Items")}</span>
           </button>
           <button
             type="button"
@@ -3769,7 +3785,7 @@ const MainApp: React.FC = () => {
                 <span className="mobile-tab-badge">{configOverrideCount}</span>
               )}
             </span>
-            <span>{t("설정", "Config")}</span>
+            <span>{tKey("ws.tabShort.config", "Config")}</span>
           </button>
           <button
             type="button"
@@ -3784,7 +3800,7 @@ const MainApp: React.FC = () => {
                 <span className="mobile-tab-dot dot-warn" />
               ) : null}
             </span>
-            <span>{t("진단", "Calcs")}</span>
+            <span>{tKey("ws.tabShort.calcs", "Calcs")}</span>
           </button>
         </nav>
       )}
@@ -3994,21 +4010,27 @@ const MainApp: React.FC = () => {
                   <PoeScrollExportIcon size={16} />
                   <span>{t("공유코드 / XML 내보내기", "Export Code / XML")}</span>
                 </button>
-                {isKo && (
+                {(isKo || (lang === "ja" && state.game === "poe2")) && (
                   <button
                     type="button"
                     className="mobile-menu-action"
                     disabled={Boolean(loadingGame[state.game])}
                     onClick={() => {
                       setMobileMenuOpen(false);
-                      void ensurePack(state.game, true);
+                      void ensurePack(
+                        state.game,
+                        true,
+                        lang === "ja" && state.game === "poe2" ? "ja" : "ko",
+                      );
                     }}
                   >
                     <PoeSyncRuneIcon
                       size={16}
                       className={loadingGame[state.game] ? "spin" : undefined}
                     />
-                    <span>{t("공식 한국어 사전 재동기화", "Resync Korean Dictionary")}</span>
+                    <span>
+                      {tKey("ws.syncDictTitle", "Sync official localization dictionary")}
+                    </span>
                   </button>
                 )}
                 <button

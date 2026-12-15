@@ -584,7 +584,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   onUpdateConfig,
   busy = false,
 }) => {
-  const { isKo, t } = useI18n();
+  const { lang, isKo, t } = useI18n();
+  const useLocalizedPack = isKo || (lang === "ja" && layout?.game === "poe2");
   const canEdit = !readOnly && !pickNodeMode && !!onToggleNode;
   const { packs, translateClass, translateItemName, translateNode } =
     useGameI18n();
@@ -1406,18 +1407,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   // 사전/직업별 노드 텍스트는 유휴 시 한 번만 만들고 검색어·할당 상태는 색인을 그대로 재사용한다.
   const getSearchIndex = useMemo(() => {
     let index: ReturnType<typeof indexPassiveNodes> | undefined;
-    return () => index ??= layout ? indexPassiveNodes(layout, isKo, translateNode) : [];
-  }, [layout, isKo, translateNode]);
+    return () => index ??= layout ? indexPassiveNodes(layout, useLocalizedPack, translateNode) : [];
+  }, [layout, useLocalizedPack, translateNode]);
   const currentPack = layout && packs[layout.game];
   useEffect(() => {
-    if (!visible || !layout || (isKo && !currentPack)) return;
+    if (!visible || !layout || (useLocalizedPack && !currentPack)) return;
     if (typeof window.requestIdleCallback === "function") {
       const id = window.requestIdleCallback(getSearchIndex);
       return () => window.cancelIdleCallback(id);
     }
     const id = window.setTimeout(getSearchIndex, 0);
     return () => window.clearTimeout(id);
-  }, [getSearchIndex, visible, layout, isKo, currentPack]);
+  }, [getSearchIndex, visible, layout, useLocalizedPack, currentPack]);
   const matchedSet = useMemo(() => search.trim()
     ? matchPassiveNodes(getSearchIndex(), search, lockedNodeIds) : new Set<number>(),
     [getSearchIndex, search, lockedNodeIds]);
@@ -4971,7 +4972,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               "Select Warband in Lessons in War",
             );
           } else if (switchName) {
-            primaryBtnLabel = `${switchLabel}: ${isKo ? translateClass(layout.game, switchName).text : switchName}`;
+            primaryBtnLabel = `${switchLabel}: ${useLocalizedPack ? translateClass(layout.game, switchName).text : switchName}`;
             primaryBtnTone = "gold";
             primaryDisabled = busy || !onChangeCharacter;
           } else if (ascCap?.exceeded) {

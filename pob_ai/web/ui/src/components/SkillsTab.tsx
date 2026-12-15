@@ -302,7 +302,8 @@ export const SkillsTab: React.FC<Props> = ({
   onSelectPreset,
   onOpenPresetManager,
 }) => {
-  const { isKo, t } = useI18n();
+  const { lang, isKo, t } = useI18n();
+  const useLocalizedPack = isKo || (lang === "ja" && state.game === "poe2");
   const { translateGem } = useGameI18n();
   const compact = useCompactWorkspace();
   const [candidateName, setCandidateName] = useState<string | null>(null);
@@ -691,11 +692,11 @@ export const SkillsTab: React.FC<Props> = ({
       if (attrFilter !== "all" && attrFilter !== "lineage" &&
           inferGemColor(gem.color, gem.name, gemCatalogueMap.colorMap) !== attrFilter) return false;
       return !q || gem.name.toLowerCase().includes(q) ||
-        (isKo && translateGem(state.game, gem.name).text.toLowerCase().includes(q)) ||
+        (useLocalizedPack && translateGem(state.game, gem.name).text.toLowerCase().includes(q)) ||
         Boolean(gem.tags?.some((tag) => tag.toLowerCase().includes(q)));
     });
   }, [manualCatalogue, catalogue, supportLane, compatData, activeLinks, searchQuery, compatibleOnly,
-      attrFilter, gemCatalogueMap.colorMap, isKo, translateGem, state.game]);
+      attrFilter, gemCatalogueMap.colorMap, useLocalizedPack, translateGem, state.game]);
 
   // 드로어: 액티브 스킬 후보 목록 필터링
   const filteredActiveSkills = useMemo(() => {
@@ -724,11 +725,11 @@ export const SkillsTab: React.FC<Props> = ({
         }
         if (!q) return true;
         if (g.name.toLowerCase().includes(q)) return true;
-        if (isKo && translateGem(state.game, g.name).text.toLowerCase().includes(q)) return true;
+        if (useLocalizedPack && translateGem(state.game, g.name).text.toLowerCase().includes(q)) return true;
         return false;
       })
       .slice(0, 80);
-  }, [activeGems, searchQuery, attrFilter, skillCategory, gemCatalogueMap.colorMap, isKo, state.game, translateGem]);
+  }, [activeGems, searchQuery, attrFilter, skillCategory, gemCatalogueMap.colorMap, useLocalizedPack, state.game, translateGem]);
 
   // 스킬 바 1줄 요약 메타데이터 (태그 + 비용/점유 + 시전시간)
   const activeBadge = (gem: GemEntry) => {
@@ -1428,7 +1429,7 @@ export const SkillsTab: React.FC<Props> = ({
                               <span className={`drawer-gem-name color-${col}`}>
                                 {translateGem(state.game, sup.name).text}
                               </span>
-                              {isKo && translateGem(state.game, sup.name).text !== sup.name && (
+                              {useLocalizedPack && translateGem(state.game, sup.name).text !== sup.name && (
                                 <span className="drawer-gem-en">{sup.name}</span>
                               )}
                             </div>
@@ -1864,7 +1865,7 @@ export const SkillsTab: React.FC<Props> = ({
                               <span className={`drawer-gem-name color-${col}`}>
                                 {translateGem(state.game, g.name).text}
                               </span>
-                              {isKo && translateGem(state.game, g.name).text !== g.name && (
+                              {useLocalizedPack && translateGem(state.game, g.name).text !== g.name && (
                                 <span className="drawer-gem-en">{g.name}</span>
                               )}
                             </div>

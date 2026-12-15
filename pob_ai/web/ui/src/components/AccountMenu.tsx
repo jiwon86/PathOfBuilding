@@ -66,7 +66,7 @@ export const AccountControl: React.FC<AccountControlProps> = ({
   compact = false,
   onOpenBuilds,
 }) => {
-  const { t } = useI18n();
+  const { tKey } = useI18n();
   if (!auth || (!auth.enabled && !auth.user)) return null;
 
   if (!auth.user) {
@@ -76,13 +76,17 @@ export const AccountControl: React.FC<AccountControlProps> = ({
       <a
         href={api.googleLoginUrl(nextPath)}
         className={`account-login-btn ${compact ? "is-compact" : ""}`}
-        title={t(
-          "Google 계정으로 로그인해 내 빌드를 저장하고 어디서든 이어서 편집하세요",
+        title={tKey(
+          "account.signInTitle",
           "Sign in with Google to save and edit your builds across devices",
         )}
       >
         <GoogleGIcon size={14} />
-        <span>{compact ? t("로그인", "Sign in") : t("Google 로그인", "Sign in with Google")}</span>
+        <span>
+          {compact
+            ? tKey("account.signIn", "Sign in")
+            : tKey("account.signInGoogle", "Sign in with Google")}
+        </span>
       </a>
     );
   }
@@ -95,10 +99,11 @@ export const AccountControl: React.FC<AccountControlProps> = ({
       type="button"
       className={`account-user-btn ${compact ? "is-compact" : ""}`}
       onClick={onOpenBuilds}
-      title={t(
-        `${auth.user.name} · 내 계정 빌드 (${count}/${auth.buildLimit}) 열기`,
-        `${auth.user.name} · Open My Builds (${count}/${auth.buildLimit})`,
-      )}
+      title={tKey("account.openMyBuildsTitle", "{name} · Open My Builds ({count}/{limit})", {
+        name: auth.user.name,
+        count,
+        limit: auth.buildLimit,
+      })}
     >
       {auth.user.avatarUrl ? (
         <img
@@ -113,7 +118,7 @@ export const AccountControl: React.FC<AccountControlProps> = ({
         </span>
       )}
       <span className="account-user-label">
-        {compact ? t("내 빌드", "My Builds") : auth.user.name}
+        {compact ? tKey("account.myBuilds", "My Builds") : auth.user.name}
       </span>
       <span className="account-build-pill">{count}</span>
     </button>
