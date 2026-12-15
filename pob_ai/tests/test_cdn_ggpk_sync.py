@@ -188,46 +188,199 @@ assert.equal(calls, 4);
     assert not list(tmp_path.rglob("*.tmp"))
 
 
-def test_node_cdn_retries_transient_bundle_404_with_revalidation_headers(
+def test_node_cdn_retries_only_transient_failures_with_safe_diagnostics(
     tmp_path: Path,
 ) -> None:
-    # 번들의 일시적 404는 캐시 재검증 헤더로 재시도해 복구하고, 인덱스의 404는 즉시 실패해야 한다.
+    # Keep the loader, headers, retry decisions and disk writes real. Only
+    # replace the clock and remote responses, so tests never call the CDN.
     script = r"""
 import assert from 'node:assert/strict';
-import { CdnBundleLoader } from './pob_ai/scripts/ggpk/lib.mjs';
+import { syncBuiltinESMExports } from 'node:module';
+import timers from 'node:timers/promises';
+const delays = [];
+timers.setTimeout = async ms => { delays.push(ms); };
+syncBuiltinESMExports();
+const { CdnBundleLoader, CdnTransportError } = await import('./pob_ai/scripts/ggpk/lib.mjs');
 const [root, dir] = process.argv.slice(1);
-const seen = [];
+let calls = 0;
+let respond;
 globalThis.fetch = async (url, options) => {
-  seen.push({ url, headers: options.headers });
-  if (url.endsWith('_.index.bin')) {
-    return new Response('not found', { status: 404 });
-  }
-  if (seen.filter((entry) => entry.url === url).length === 1) {
-    return new Response('edge 404', { status: 404 });
-  }
-  return new Response('bundle-ok', { status: 200 });
+  assert.deepEqual(options.headers, {'Accept-Encoding': 'identity'});
+  assert.equal(options.redirect, 'error');
+  calls++;
+  return respond();
 };
 const loader = await CdnBundleLoader.open(root, dir);
+const missing = () => new Response('edge 404', {status: 404, headers: {
+  'Content-Length':'8', 'Age':'21', 'Cache-Control':'max-age=60', 'Retry-After':'1',
+  'X-Cache':'TCP_MISS from internal.test', 'X-Cache-Remote':'TCP_HIT from internal.test',
+  'Set-Cookie':'unused=value'
+}});
 try {
-  await assert.rejects(loader.fetchFile('_.index.bin'), /HTTP 404/);
-  assert.equal(seen.length, 1);
+  respond = missing;
+  await assert.rejects(loader.fetchFile('_.index.bin'), e => !(e instanceof CdnTransportError));
+  assert.equal(calls, 1);
+  respond = () => { respond = () => new Response('bundle-ok'); return missing(); };
   const bytes = await loader.fetchFile('Folders/data/29/balance.datc64.bundle.bin');
   assert.equal(bytes.toString(), 'bundle-ok');
-  assert.equal(seen.length, 3);
-  assert.equal(seen[1].headers['Cache-Control'], undefined);
-  assert.equal(seen[2].headers['Cache-Control'], 'no-cache');
-  assert.equal(seen[2].headers.Pragma, 'no-cache');
-  assert.equal(seen[2].headers.Connection, 'close');
+  assert.equal(calls, 3);
+  assert.deepEqual(delays.splice(0), [2000]);
+  assert.equal(loader.retryEvents.length, 1);
+  assert.match(loader.retryEvents[0], /balance\.datc64\.bundle\.bin.*404/);
+  respond = missing;
+  await assert.rejects(loader.fetchFile('missing.bundle.bin'), CdnTransportError);
+  assert.deepEqual(delays.splice(0), [2000, 8000, 20000, 35000]);
+  respond = () => { throw new TypeError('fetch failed', {cause: {code: 'ECONNRESET'}}); };
+  await assert.rejects(loader.fetchFile('reset.bundle.bin'), CdnTransportError);
+  assert.equal(delays.splice(0).length, 4);
+  respond = () => { throw new TypeError('fetch failed', {cause: {code: 'CERT_HAS_EXPIRED'}}); };
+  await assert.rejects(loader.fetchFile('tls.bundle.bin'), e => !(e instanceof CdnTransportError));
+  respond = () => new Response('denied', {status: 403});
+  await assert.rejects(loader.fetchFile('denied.bundle.bin'), e => !(e instanceof CdnTransportError));
+  assert.deepEqual(delays, []);
 } finally {
   await loader.close();
 }
 """
-    subprocess.run(
+    result = subprocess.run(
         ["node", "--input-type=module", "-e", script, POE2_ROOT, str(tmp_path)],
         cwd=i18n.REPO_ROOT,
-        check=True,
+        capture_output=True,
+        text=True,
         timeout=30,
     )
+    assert result.returncode == 0, result.stderr
+    assert "internal.test" not in result.stderr and "unused=value" not in result.stderr
+    events = [
+        json.loads(line[4:])
+        for line in result.stderr.splitlines()
+        if line.startswith("CDN {")
+    ]
+    failed = [row for row in events if row["file"] == "missing.bundle.bin"]
+    assert len(failed) == 5
+    last = failed[-1]
+    assert last["utc"].endswith("Z") and last["status"] == 404 and last["bytes"] == 8
+    assert last["age"] == 21 and last["retryAfter"] == "1"
+    assert last["cacheControl"] == "max-age=60"
+    assert last["xCache"] == "TCP_MISS" and last["xCacheRemote"] == "TCP_HIT"
+    assert not list(tmp_path.rglob("missing.bundle.bin"))
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+@pytest.mark.parametrize(
+    ("code", "diagnostic", "expected"),
+    [
+        (3, "CDN_TRANSPORT: CDN transport failed after 5 attempts", 3),
+        (3, "Node runtime failure", 1),
+        (2, "SCHEMA_MISMATCH: table", 1),
+        (1, "CDN_TRANSPORT: not a retry signal on its own", 1),
+    ],
+)
+def test_only_confirmed_cdn_failures_propagate_through_both_clis(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: int,
+    diagnostic: str,
+    expected: int,
+) -> None:
+    # Supply a failing extractor process at the Node/Python boundary, with no npm install.
+    script = tmp_path / "extract.mjs"
+    script.write_text(
+        f"console.error({json.dumps(diagnostic)}); process.exitCode={code};",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(i18n, "EXTRACTOR_SCRIPT", script)
+    monkeypatch.setattr(i18n, "ensure_extractor_runtime", lambda directory: directory)
+    runtime.write_json(tmp_path / "schema.min.json", {"tables": []})
+    args = [
+        "sync",
+        "--game",
+        "poe2",
+        "--from-cdn",
+        "--cdn-version",
+        "1.0.0.4",
+        "--runtime-dir",
+        str(tmp_path),
+        "--json",
+    ]
+    assert (
+        i18n.main(
+            [*args, "--strict-schema", "--schema", str(tmp_path / "schema.min.json")]
+        )
+        == expected
+    )
+    capsys.readouterr()
+    # Do not contact the schema provider in the schema-mismatch case.
+    monkeypatch.setattr(
+        i18n,
+        "ensure_schema_file",
+        lambda *a, **kw: (tmp_path / "schema.min.json", True),
+    )
+    assert sync_client_data.main([*args, "--targets", "i18n"]) == expected
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "error" and report["error"]["stage"] == "i18n"
+    assert diagnostic in report["error"]["message"]
+    assert (report["error"].get("kind") == "cdn_transport") == (expected == 3)
+
+
+def test_poe2_download_failure_leaves_poe1_release_files_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flavour = tmp_path / "unique_flavour.json.gz"
+    runtime.write_json(
+        flavour, {"poe1": {"Ring": {"en": ["Example"]}}, "poe2": {}}, compressed=True
+    )
+    original = flavour.read_bytes()
+    monkeypatch.setattr(
+        i18n, "resolve_live_cdn", lambda game: runtime.cdn_version_url(game, "1.2.3")
+    )
+
+    def extract(game, archive, runtime_dir, raw_out, **options):
+        if game == "poe2":
+            raise i18n.CdnTransportError("interrupted")
+        runtime.write_json(
+            raw_out,
+            {
+                "meta": {
+                    "game": game,
+                    "format": "cdn",
+                    "cdnVersion": "1.2.3",
+                    "cdnUrl": options["cdn_url"],
+                    "indexSha256": "a" * 64,
+                },
+                "items": {"Ring": "반지"},
+                "flavourPairs": [["Example", "보기"]],
+            },
+        )
+        return {}
+
+    monkeypatch.setattr(i18n, "run_ggpk_extract", extract)
+    monkeypatch.setattr(
+        i18n.LocalizationCatalog, "get", lambda *a, **kw: pytest.fail("early refresh")
+    )
+    args = sync_client_data.build_parser().parse_args(
+        [
+            "sync",
+            "--game",
+            "all",
+            "--from-cdn",
+            "--targets",
+            "i18n",
+            "--runtime-dir",
+            str(tmp_path / "runtime"),
+            "--flavour-bundle",
+            str(flavour),
+            "--bundle-dir",
+            str(tmp_path / "release"),
+            "--cache-dir",
+            str(tmp_path / "localization"),
+        ]
+    )
+    result = sync_client_data.run(args)
+    assert result["error"]["kind"] == "cdn_transport"
+    assert flavour.read_bytes() == original
+    assert not (tmp_path / "release").exists()
 
 
 def test_scoped_export_needs_only_one_cache_and_retains_unmodified_bytes(

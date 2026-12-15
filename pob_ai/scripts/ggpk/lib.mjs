@@ -166,54 +166,121 @@ export class DiskBundleLoader extends BundleLoader {
 // URL 정규화 전에 검사한다. URL 파서가 '..' 또는 인코딩된 경로를 지우기 전이어야 한다.
 const CDN_ROOT = /^https:\/\/(patch-poe2\.poecdn\.com|patch\.poecdn\.com|poe\.gdn\.gamecdn\.net\/live\/patch)\/(\d+(?:\.\d+){2,6})\/?$/;
 const MAX_BUNDLE_BYTES = 256 * 1024 * 1024; // PoE 2 인덱스만 약 142 MB
-// Akamai 에지의 네거티브 404 캐시(최대 ~60초)와 일시적 5xx를 넘길 수 있도록 제한된 백오프를 둔다.
 const CDN_RETRY_DELAYS_MS = [2_000, 8_000, 20_000, 35_000];
 const CDN_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 function isRetryableCdnStatus(status, url) {
   if (CDN_RETRYABLE_STATUSES.has(status)) return true;
-  // 인덱스에 명시된 동일 버전 번들이 CDN 에지에서 일시적으로 404를 반환한다.
+  // 인덱스에 명시된 번들에서만 동일한 URL의 404 이후 정상 응답을 확인했다.
   return status === 404 && url.endsWith('.bundle.bin');
 }
 
-async function downloadBundle(url) {
-  const request = (retrying) => fetch(url, {
-    redirect: 'error',
-    signal: AbortSignal.timeout(300_000),
-    headers: retrying
-      ? {
-        'Accept-Encoding': 'identity',
-        'Cache-Control': 'no-cache',
-        Pragma: 'no-cache',
-        Connection: 'close',
-      }
-      : { 'Accept-Encoding': 'identity' },
-  });
-  let response = await request(false);
-  for (const wait of CDN_RETRY_DELAYS_MS) {
-    if (!isRetryableCdnStatus(response.status, url)) break;
-    await response.body?.cancel();
-    console.warn(`CDN HTTP ${response.status}, retrying after ${wait} ms: ${url}`);
-    await delay(wait);
-    response = await request(true);
+const CDN_NETWORK_ERRORS = new Set([
+  'EAI_AGAIN', 'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT',
+  'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH',
+]);
+
+export class CdnTransportError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'CdnTransportError';
   }
-  const length = Number(response.headers.get('content-length'));
-  if (response.status !== 200 || !response.body || length > MAX_BUNDLE_BYTES) {
+}
+
+function numericHeader(value) {
+  return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+}
+
+// 원본 헤더와 에지 호스트명은 기록하지 않고 공개 캐시 지시자와 TCP_* 토큰만 남긴다.
+function cacheDiagnostics(headers) {
+  const tcp = key => headers?.get(key)?.match(/\bTCP_[A-Z0-9_]+\b/g)?.join(', ') || null;
+  const directives = headers?.get('cache-control')?.split(',').map(s => s.trim()).filter(s =>
+    /^(?:public|private|no-cache|no-store|no-transform|must-revalidate|proxy-revalidate|immutable|(?:s-maxage|max-age|stale-if-error|stale-while-revalidate)=\d+)$/i.test(s));
+  const retry = headers?.get('retry-after');
+  const date = Date.parse(retry);
+  return {
+    age: numericHeader(headers?.get('age')),
+    cacheControl: directives?.join(', ') || null,
+    retryAfter: numericHeader(retry) !== null || (Number.isFinite(date) && new Date(date).toUTCString() === retry)
+      ? retry : null,
+    xCache: tcp('x-cache'),
+    xCacheRemote: tcp('x-cache-remote'),
+  };
+}
+
+function requestFailure(error, signal) {
+  const code = error.cause?.code ?? error.code;
+  if (signal.aborted || error.name === 'TimeoutError') return { reason: 'TimeoutError', retryable: true };
+  if (CDN_NETWORK_ERRORS.has(code)) return { reason: code, retryable: true };
+  return { reason: 'CDN request failed' };
+}
+
+async function readCdnAttempt(url, info) {
+  const signal = AbortSignal.timeout(300_000);
+  let response;
+  try {
+    response = await fetch(url, {
+      redirect: 'error',
+      signal,
+      headers: { 'Accept-Encoding': 'identity' },
+    });
+  } catch (error) {
+    return requestFailure(error, signal);
+  }
+  const length = numericHeader(response.headers.get('content-length'));
+  info.status = response.status;
+  info.bytes = length;
+  info.headers = response.headers;
+  if (length > MAX_BUNDLE_BYTES || response.status !== 200 || !response.body) {
     await response.body?.cancel();
-    throw new Error(`Invalid CDN response (HTTP ${response.status}, ${length} bytes): ${url}`);
+    if (length > MAX_BUNDLE_BYTES) return { reason: 'Oversized CDN bundle' };
+    if (response.status === 200) return { reason: 'Empty CDN bundle' };
+    return { reason: `HTTP ${response.status}`, retryable: isRetryableCdnStatus(response.status, url) };
   }
   const chunks = [];
-  let size = 0;
-  for await (const chunk of response.body) {
-    size += chunk.length;
-    if (size > MAX_BUNDLE_BYTES) throw new Error('Oversized CDN bundle: ' + url);
-    chunks.push(chunk);
+  info.bytes = 0;
+  try {
+    for await (const chunk of response.body) {
+      info.bytes += chunk.length;
+      if (info.bytes > MAX_BUNDLE_BYTES) return { reason: 'Oversized CDN bundle' };
+      chunks.push(chunk);
+    }
+  } catch (error) {
+    return requestFailure(error, signal);
   }
-  if (!size || (length && length !== size)) throw new Error('Incomplete CDN bundle: ' + url);
-  return Buffer.concat(chunks, size);
+  if (length !== null && info.bytes < length) return { reason: 'Incomplete CDN bundle', retryable: true };
+  if (!info.bytes || (length !== null && info.bytes !== length)) return { reason: 'Invalid CDN bundle length' };
+  return { data: Buffer.concat(chunks, info.bytes) };
+}
+
+async function downloadBundle(url, file, retryEvents) {
+  let last;
+  for (let attempt = 1; ; attempt++) {
+    const info = { status: null, bytes: null };
+    const { data, reason, retryable } = await readCdnAttempt(url, info);
+    if (data) {
+      if (last) retryEvents.push(`CDN retry recovered: ${file} (retries=${attempt - 1}, last=${last})`);
+      return data;
+    }
+    const retryMs = retryable ? CDN_RETRY_DELAYS_MS[attempt - 1] ?? null : null;
+    console.warn('CDN ' + JSON.stringify({
+      utc: new Date().toISOString(), file, attempt, status: info.status, bytes: info.bytes,
+      ...cacheDiagnostics(info.headers), reason, retryMs,
+    }));
+    if (!retryable) throw new Error(`${reason}: ${file}`);
+    if (retryMs === null) {
+      throw new CdnTransportError(`CDN transport failed after ${attempt} attempts: ${file} (${reason})`);
+    }
+    last = reason;
+    await delay(retryMs);
+  }
 }
 
 export class CdnBundleLoader extends BundleLoader {
+  retryEvents = [];
+
   constructor(baseUrl, cacheDir) {
     super();
     const match = CDN_ROOT.exec(baseUrl);
@@ -241,12 +308,13 @@ export class CdnBundleLoader extends BundleLoader {
       throw new Error('Invalid CDN bundle path');
     }
     const url = this.cdnUrl + 'Bundles2/' + name;
-    const bytes = this.cacheDir ? await this.#cachedBundle(name, url) : await downloadBundle(url);
+    const download = () => downloadBundle(url, name, this.retryEvents);
+    const bytes = this.cacheDir ? await this.#cachedBundle(name, download) : await download();
     if (index) this.indexSha256 = createHash('sha256').update(bytes).digest('hex');
     return bytes;
   }
 
-  async #cachedBundle(name, url) {
+  async #cachedBundle(name, download) {
     // 인덱스에 든 경로로 캐시 하위 디렉터리를 따라가지 않는다.
     const target = path.join(this.cacheDir, name.replaceAll('/', '@'));
     try {
@@ -258,7 +326,7 @@ export class CdnBundleLoader extends BundleLoader {
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
-    const bytes = await downloadBundle(url);
+    const bytes = await download();
     const temporary = path.join(this.cacheDir, randomUUID() + '.tmp');
     try {
       await fs.writeFile(temporary, bytes, { flag: 'wx' });

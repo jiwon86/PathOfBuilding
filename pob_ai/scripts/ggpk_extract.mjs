@@ -2,8 +2,8 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
-  buildHeaders, CdnBundleLoader, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, parseCsdBlocks,
-  readDatTable, SchemaMismatchError,
+  buildHeaders, CdnBundleLoader, CdnTransportError, DiskBundleLoader, GgpkBundleLoader,
+  loadDatRuntime, parseCsdBlocks, readDatTable, SchemaMismatchError,
 } from './ggpk/lib.mjs';
 
 const BOOLEAN_FLAGS = new Set(['allow-trailing-columns']);
@@ -503,6 +503,7 @@ try {
     }
   }
 
+  if (cdn) warnings.push(...cdn.retryEvents);
   const outPayload = {
     meta: {
       game,
@@ -551,12 +552,16 @@ try {
     }),
   );
 } catch (err) {
-  if (err instanceof SchemaMismatchError) {
+  if (err instanceof CdnTransportError) {
+    console.error('CDN_TRANSPORT: ' + err.message);
+    process.exitCode = 3;
+  } else if (err instanceof SchemaMismatchError) {
     console.error(err.message);
-    process.exit(2);
+    process.exitCode = 2;
+  } else {
+    console.error(err?.stack || String(err));
+    process.exitCode = 1;
   }
-  console.error(err?.stack || String(err));
-  process.exit(1);
 } finally {
   await rawLoader.close();
 }

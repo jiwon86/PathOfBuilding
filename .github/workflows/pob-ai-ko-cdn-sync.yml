@@ -84,17 +84,213 @@ jobs:
           } | docker buildx build -f - --target cdn-inputs \
             --output "type=local,dest=$RUNNER_TEMP/engine" .
 
+      - name: Resolve verified CDN cache keys
+        id: cdn_cache
+        if: github.ref == 'refs/heads/dev'
+        run: |
+          PYTHONPATH=. python - <<'PY'
+          from hashlib import sha256
+          import os
+          import re
+          from urllib.parse import urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          from pob_ai.scripts.ggpk_runtime import resolve_live_cdn
+
+
+          class _NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+
+          strong_etag = re.compile(r'^"[^"\r\n]+"$')
+          safe_subdir = re.compile(r'^[a-z0-9.-]+-\d+(?:\.\d+){2,6}$')
+          selected = ('poe1', 'poe2') if os.environ['GAME'] == 'all' else (os.environ['GAME'],)
+          opener = build_opener(_NoRedirect)
+          out_path = os.environ['GITHUB_OUTPUT']
+
+          for game in selected:
+              try:
+                  cdn_url = resolve_live_cdn(game)
+                  req = Request(
+                      cdn_url + 'Bundles2/_.index.bin',
+                      method='HEAD',
+                      headers={'User-Agent': 'PoB-AI-CDN-Sync/1.0'},
+                  )
+                  with opener.open(req, timeout=15) as resp:
+                      etag = (resp.headers.get('ETag') or '').strip()
+                  if not strong_etag.fullmatch(etag):
+                      print(f'::notice::{game} _.index.bin has no strong ETag; skipping CDN cache.')
+                      continue
+                  host = (urlsplit(cdn_url).hostname or '').lower()
+                  version = cdn_url.rstrip('/').rsplit('/', 1)[-1]
+                  subdir = f'{host}-{version}'
+                  if not safe_subdir.fullmatch(subdir):
+                      continue
+                  etag_hash = sha256(f'{cdn_url}\n{etag}'.encode('utf-8')).hexdigest()[:16]
+                  key = f'ko-cdn-v1-{game}-{subdir}-{etag_hash}'
+                  with open(out_path, 'a', encoding='utf-8') as out:
+                      out.write(f'{game}_key={key}\n')
+                      out.write(f'{game}_dir={subdir}\n')
+                      out.write(f'{game}_url={cdn_url}\n')
+                      out.write(f'{game}_etag_hash={etag_hash}\n')
+                  print(f'Resolved {game} CDN cache key: {key}')
+              except Exception as exc:
+                  print(f'::notice::{game} CDN cache pre-probe skipped ({exc}); continuing with normal GET.')
+          PY
+
+      - name: Restore PoE 1 CDN bundle cache
+        id: restore_poe1
+        if: github.ref == 'refs/heads/dev' && steps.cdn_cache.outputs.poe1_key != ''
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/cdn-cache/${{ steps.cdn_cache.outputs.poe1_dir }}
+          key: ${{ steps.cdn_cache.outputs.poe1_key }}
+
+      - name: Restore PoE 2 CDN bundle cache
+        id: restore_poe2
+        if: github.ref == 'refs/heads/dev' && steps.cdn_cache.outputs.poe2_key != ''
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/cdn-cache/${{ steps.cdn_cache.outputs.poe2_dir }}
+          key: ${{ steps.cdn_cache.outputs.poe2_key }}
+
       - name: Extract and validate the Korean release files
+        id: extract
         env:
           POB2_REPO_ROOT: ${{ runner.temp }}/engine/poe2
           LUA_CPATH: "${{ runner.temp }}/engine/lib/lua/5.1/?.so;;"
+          CDN_CACHE_DIR: ${{ runner.temp }}/cdn-cache
+          POE1_PROBED_URL: ${{ steps.cdn_cache.outputs.poe1_url }}
+          POE1_PROBED_DIR: ${{ steps.cdn_cache.outputs.poe1_dir }}
+          POE1_PROBED_ETAG_HASH: ${{ steps.cdn_cache.outputs.poe1_etag_hash }}
+          POE2_PROBED_URL: ${{ steps.cdn_cache.outputs.poe2_url }}
+          POE2_PROBED_DIR: ${{ steps.cdn_cache.outputs.poe2_dir }}
+          POE2_PROBED_ETAG_HASH: ${{ steps.cdn_cache.outputs.poe2_etag_hash }}
         run: |
           export LD_LIBRARY_PATH="$RUNNER_TEMP/engine/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           test -s "$POB2_REPO_ROOT/src/HeadlessWrapper.lua"
+          result_file="$RUNNER_TEMP/sync-result.json"
+
           # The sync command runs the localization and test_i18n_bundle.py gates.
-          python pob_ai/scripts/sync_client_data.py sync --game "$GAME" --targets i18n --from-cdn --json
+          # Only a confirmed CDN transport failure (exit 3 + error.kind=cdn_transport) gets one delayed resume.
+          rc=0
+          if python pob_ai/scripts/sync_client_data.py sync \
+            --game "$GAME" --targets i18n --from-cdn --cdn-cache-dir "$CDN_CACHE_DIR" --json > "$result_file"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          cat "$result_file"
+
+          if [[ "$rc" -eq 3 ]] && python - "$result_file" <<'PY'
+          import json, sys
+          try:
+              with open(sys.argv[1], encoding='utf-8') as f:
+                  data = json.load(f)
+          except Exception:
+              raise SystemExit(1)
+          raise SystemExit(0 if data.get('error', {}).get('kind') == 'cdn_transport' else 1)
+          PY
+          then
+            echo "::warning::Confirmed CDN transport failure (exit 3); waiting 60s before one retry with run-local CDN cache."
+            sleep 60
+            rc=0
+            if python pob_ai/scripts/sync_client_data.py sync \
+              --game "$GAME" --targets i18n --from-cdn --cdn-cache-dir "$CDN_CACHE_DIR" --json > "$result_file"; then
+              rc=0
+            else
+              rc=$?
+            fi
+            cat "$result_file"
+            if [[ "$rc" -ne 0 ]]; then
+              exit "$rc"
+            fi
+          elif [[ "$rc" -ne 0 ]]; then
+            exit "$rc"
+          fi
+
           python -m pytest -q pob_ai/tests/test_cdn_ggpk_sync.py \
             pob_ai/tests/test_ggpk_mining.py pob_ai/tests/test_sync_client_gems.py
+
+          # Verify each game's extracted CDN URL, index SHA-256, and live strong ETag before allowing cache save.
+          python - "$result_file" <<'PY'
+          from hashlib import file_digest, sha256
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+          class _NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+
+          strong_etag = re.compile(r'^"[^"\r\n]+"$')
+          opener = build_opener(_NoRedirect)
+
+          with open(sys.argv[1], encoding='utf-8') as f:
+              report = json.load(f)
+          coverage = report.get('results', {}).get('i18n', {}).get('coverage', {})
+          cache_root = Path(os.environ['CDN_CACHE_DIR'])
+          out_path = os.environ['GITHUB_OUTPUT']
+
+          for game in ('poe1', 'poe2'):
+              probed_url = os.environ.get(f'{game.upper()}_PROBED_URL', '')
+              probed_dir = os.environ.get(f'{game.upper()}_PROBED_DIR', '')
+              probed_hash = os.environ.get(f'{game.upper()}_PROBED_ETAG_HASH', '')
+              if not probed_url or not probed_dir or not probed_hash:
+                  continue
+              fp = coverage.get(game, {}).get('clientFingerprint') or {}
+              if fp.get('format') != 'cdn' or fp.get('cdnUrl') != probed_url:
+                  print(f'::notice::{game} extracted CDN URL differs from pre-probe; skipping cache save.')
+                  continue
+              index_file = cache_root / probed_dir / '_.index.bin'
+              if not index_file.is_file():
+                  continue
+              with index_file.open('rb') as stream:
+                  actual_sha = file_digest(stream, 'sha256').hexdigest()
+              if actual_sha != fp.get('indexSha256'):
+                  print(f'::notice::{game} cached _.index.bin SHA-256 mismatch; skipping cache save.')
+                  continue
+              try:
+                  req = Request(
+                      probed_url + 'Bundles2/_.index.bin',
+                      method='HEAD',
+                      headers={'User-Agent': 'PoB-AI-CDN-Sync/1.0'},
+                  )
+                  with opener.open(req, timeout=15) as resp:
+                      etag = (resp.headers.get('ETag') or '').strip()
+                  if not strong_etag.fullmatch(etag):
+                      print(f'::notice::{game} post-check has no strong ETag; skipping cache save.')
+                      continue
+                  current_hash = sha256(f'{probed_url}\n{etag}'.encode('utf-8')).hexdigest()[:16]
+                  if current_hash != probed_hash:
+                      print(f'::notice::{game} _.index.bin ETag changed during run; skipping cache save.')
+                      continue
+              except Exception as exc:
+                  print(f'::notice::{game} post-check HEAD failed ({exc}); skipping cache save.')
+                  continue
+              with open(out_path, 'a', encoding='utf-8') as out:
+                  out.write(f'save_{game}=true\n')
+          PY
+
+      - name: Save PoE 1 CDN bundle cache
+        if: github.ref == 'refs/heads/dev' && steps.cdn_cache.outputs.poe1_key != '' && steps.restore_poe1.outputs.cache-hit != 'true' && steps.extract.outputs.save_poe1 == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/cdn-cache/${{ steps.cdn_cache.outputs.poe1_dir }}
+          key: ${{ steps.cdn_cache.outputs.poe1_key }}
+
+      - name: Save PoE 2 CDN bundle cache
+        if: github.ref == 'refs/heads/dev' && steps.cdn_cache.outputs.poe2_key != '' && steps.restore_poe2.outputs.cache-hit != 'true' && steps.extract.outputs.save_poe2 == 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/cdn-cache/${{ steps.cdn_cache.outputs.poe2_dir }}
+          key: ${{ steps.cdn_cache.outputs.poe2_key }}
 
       - name: Check for a new release diff
         id: diff

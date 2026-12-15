@@ -79,6 +79,7 @@ from pob_ai.web.localization_sources import _indexed_stat_pair  # noqa: E402
 from pob_ai.web.localization_templates import valid_stat_template  # noqa: E402
 
 EXTRACTOR_SCRIPT = Path(__file__).resolve().with_name("ggpk_extract.mjs")
+CDN_TRANSPORT_EXIT_CODE = 3
 _FINGERPRINT_FILE = "client_fingerprint.json"
 _CLIENT_TAG = re.compile(rb"\btags/(\d+\.\d+\.\d+[a-z]?\d*)\b")
 _INDEX_HASH_SCRIPT = """
@@ -170,6 +171,10 @@ def ensure_extractor_runtime(
     return _ensure_extractor_runtime(runtime_dir, reinstall=reinstall)
 
 
+class CdnTransportError(ClientI18nError):
+    """The CDN loader exhausted its retries for a transient download failure."""
+
+
 def run_ggpk_extract(
     game: GameId,
     archive: Path | None,
@@ -231,6 +236,10 @@ def run_ggpk_extract(
             capture_output=True,
         )
         if proc.returncode == 0:
+            if cdn_url:
+                for diagnostic in proc.stderr.splitlines():
+                    if diagnostic.startswith("CDN {"):
+                        _log(diagnostic)
             summary: dict[str, Any] = {}
             for line in reversed(proc.stdout.splitlines()):
                 line = line.strip()
@@ -251,6 +260,16 @@ def run_ggpk_extract(
             }
 
         stderr_text = (proc.stderr or proc.stdout or "").strip()
+        # A process exit code alone cannot distinguish a transfer from a Node
+        # runtime failure. Only the CDN loader issues this explicit diagnostic.
+        if (
+            cdn_url
+            and proc.returncode == CDN_TRANSPORT_EXIT_CODE
+            and any(
+                line.startswith("CDN_TRANSPORT: ") for line in proc.stderr.splitlines()
+            )
+        ):
+            raise CdnTransportError(f"{game} CDN 전송 실패:\n{stderr_text}")
         if proc.returncode == 2:
             if not downloaded_now and schema_override is None:
                 _log(
@@ -1551,7 +1570,10 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
                 **written,
             }
 
-        # 플레이버 번들 보강 (raw_<game>.json이 디스크에 있으면 반영)
+    # Finish all downloads before updating shared release data. A retry for
+    # the second game must start with the original flavour bundle.
+    for game in games:
+        raw_out = raw_dir / f"raw_{game}.json"
         if args.skip_flavour:
             flavour_results[game] = {"skipped": True, "reason": "--skip-flavour"}
         elif raw_out.is_file():
@@ -1571,7 +1593,7 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
 
         # 캐시 강제 갱신
         _log(f"[캐시] {game} 한국어 사전 캐시 갱신 중...")
-        with _cdn_dictionary(game, client_root if cdn_url else None):
+        with _cdn_dictionary(game, raw_dir / game if args.from_cdn else None):
             loc_data = loc_catalog.get(game, refresh=True)
             refresh_entry: dict[str, Any] = {
                 "sources": loc_data["sources"],
@@ -1580,7 +1602,7 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
             if game == "poe2":
                 _log("[캐시] PoE2 키워드 캐시 갱신 중...")
                 kw_data = kw_catalog.get("poe2", refresh=True)
-                if cdn_url and (
+                if args.from_cdn and (
                     kw_data.get("stale")
                     or "local-extract-csd" not in kw_data["sources"]
                 ):
@@ -1871,7 +1893,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(f"알 수 없는 명령입니다: {args.command}")
     except ClientI18nError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
-        return 1
+        return CDN_TRANSPORT_EXIT_CODE if isinstance(exc, CdnTransportError) else 1
     return 0
 
 

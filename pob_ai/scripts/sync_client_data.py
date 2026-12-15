@@ -279,6 +279,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         report["status"] = "error"
         report["error"] = {"stage": stage, "message": str(error)}
+        if isinstance(error, sync_client_i18n.CdnTransportError):
+            report["error"]["kind"] = "cdn_transport"
     return report
 
 
@@ -318,6 +320,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
     else:
         _print_human(report)
+    if report.get("error", {}).get("kind") == "cdn_transport":
+        return sync_client_i18n.CDN_TRANSPORT_EXIT_CODE
     return int(report["status"] == "error")
 
 
