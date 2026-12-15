@@ -61,6 +61,7 @@ from pob_ai.scripts.ggpk_runtime import (  # noqa: E402
     validate_cdn_url,
     write_json,
 )
+from pob_ai.web._source_names import ascii_aliases  # noqa: E402
 from pob_ai.web.config_i18n import config_translations  # noqa: E402
 from pob_ai.web.i18n_bundle import (  # noqa: E402
     DEFAULT_BUNDLE_DIR,
@@ -402,15 +403,16 @@ def _add_poe2_passive_stat_aliases(stats: dict[str, str], *, korean: bool) -> No
         )
 
 
-def _add_poe2_gem_name_aliases(gems: dict[str, str]) -> None:
+def _add_poe2_gem_name_aliases(gems: dict[str, str], *, japanese: bool) -> None:
     # PoB's generic labels identify the same gems as the client's instance names.
     for pob_name, client_name in (
         ("Summon Spectre", "Spectre: {0}"),
         ("Tamed Companion", "Companion: {0}"),
     ):
         native_name = gems.get(client_name, "")
-        if native_name.endswith(": {0}"):
-            gems.setdefault(pob_name, native_name.removesuffix(": {0}"))
+        suffix = "：{0}" if japanese and native_name.endswith("：{0}") else ": {0}"
+        if native_name.endswith(suffix):
+            gems.setdefault(pob_name, native_name.removesuffix(suffix))
     # PoB 1.0 labels for TriggeredMoonbeamFromPowerChargePlayer and
     # TriggeredToxicPustuleOnPoisonPlayer. "Toxic Pustule" is a different skill.
     for pob_name, client_name in (
@@ -419,6 +421,23 @@ def _add_poe2_gem_name_aliases(gems: dict[str, str]) -> None:
     ):
         if translated := gems.get(client_name):
             gems.setdefault(pob_name, translated)
+
+
+def _add_poe2_ja_item_aliases(
+    items: dict[str, str], unique_words: Iterable[Mapping[str, Any]]
+) -> None:
+    items.update(ascii_aliases(items))
+    # PoB helmet.lua spells Brynden without the r. Only accept the exact live
+    # stash name (also used by RuneOlrothsLegacyHornsofBynden), never a Text/Text2
+    # rename such as Kingsguard and The Biting Gale, which have distinct DB rows.
+    client, pob = "Horns of Brynden", "Horns of Bynden"
+    live = {
+        (row["en"], row["ja"])
+        for row in unique_words
+        if row["inStash"] and row["en"] in (client, pob)
+    }
+    if client in items and live == {(client, items[client])}:
+        items.setdefault(pob, items[client])
 
 
 def _check_no_korean_text(raw: Mapping[str, Any], locale: str) -> None:
@@ -526,8 +545,14 @@ def compile_game_dictionary(
     add_exact_lines(raw.get("flavourPairs", ()))
 
     gems_map = _clean_string_map(raw.get("gems", {}))
+    items_map = _clean_string_map(raw.get("items", {}))
     if game == "poe2":
-        _add_poe2_gem_name_aliases(gems_map)
+        if locale == "ja":
+            gems_map.update(ascii_aliases(gems_map))
+            _add_poe2_ja_item_aliases(
+                items_map, raw.get("clipboard", {}).get("uniqueWords", ())
+            )
+        _add_poe2_gem_name_aliases(gems_map, japanese=locale == "ja")
         # PoE2 등급제 보조 젬(I/II/III)의 기본명 및 1등급 별칭 보완
         for en_g, text_g in list(gems_map.items()):
             m_en, m_text = _TIER_RE.search(en_g), _TIER_RE.search(text_g)
@@ -558,7 +583,7 @@ def compile_game_dictionary(
         "nodeNames": _clean_string_map(raw.get("nodeNames", {})),
         "classes": _clean_string_map(raw.get("classes", {})),
         "gems": gems_map,
-        "items": _clean_string_map(raw.get("items", {})),
+        "items": items_map,
         "exactStats": exact_stats,
         "statTemplates": stat_templates,
     }

@@ -1,6 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { alignLocaleColumns, clipboardTables, matchVariants, translationVariants } from '../scripts/ggpk/i18n.mjs';
+import { alignLocaleColumns, clipboardTables, matchVariants, restoreJapaneseBaseNames, translationVariants } from '../scripts/ggpk/i18n.mjs';
+
+test('Japanese base names resolve cross-table collisions without picking between native homonyms', () => {
+  const base = (id, en, ja, itemClass = null) => ({ id: 'Metadata/Items/' + id, en, ja, itemClass });
+  const baseCandidates = [
+    base('Gem/SkillGemArchmage', 'Archmage', 'アーチメイジ'),
+    base('Gems/SkillGemArchmage2', 'Archmage', 'アーチメイジ'),
+    base('Gems/SkillGemWitheringPresence', 'Withering Presence', '衰弱'),
+    base('Gems/UniqueSkillGemWitheringPresence2', 'Withering Presence', '衰弱のオーラ'),
+    base('Gems/SkillGemOther', 'Other', '他'),
+    base('SoulCores/UlamansGaze', "Ulaman's Gaze", 'ウラマンの凝視', 'Augment'),
+    base('SoulCores/Live', 'Live', 'コア', 'Augment'),
+    base('SoulCores/MissingClass', 'MissingClass', '別物'),
+    base('Armours/Test', 'Test', '装備'),
+  ];
+  const uniqueWords = [
+    { en: "Ulaman's Gaze", ja: 'ウルマンの凝視', inStash: false },
+    { en: 'Live', ja: '固有', inStash: true },
+  ];
+  const gems = { Other: '既存' };
+  const items = {};
+  restoreJapaneseBaseNames({ baseCandidates, uniqueWords }, gems, items);
+  assert.deepEqual(gems, { Archmage: 'アーチメイジ', Other: '既存' });
+  assert.deepEqual(items, { "Ulaman's Gaze": 'ウラマンの凝視' });
+});
 
 test('DAT names follow IDs, not the order of translated rows', () => {
   const local = { Id: ['b', 'a'], Name: ['乙', '甲'], Optional: [] };

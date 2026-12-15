@@ -24,6 +24,7 @@ const POE2_JA_BUNDLE_PATH = path.resolve(__dirname, "../../data/i18n/poe2-ja.jso
 
 let server;
 let buildRows;
+let resolveJaDbItemName;
 let facetLabel;
 let catalogueFacets;
 let facetTitle;
@@ -55,6 +56,7 @@ before(async () => {
   const filtersMod = await server.ssrLoadModule("/src/db/filters.ts");
   const patchDiffMod = await server.ssrLoadModule("/src/db/patchTooltipDiff.ts");
   buildRows = rowsMod.buildRows;
+  resolveJaDbItemName = rowsMod.resolveJaDbItemName;
   facetLabel = rowsMod.facetLabel;
   catalogueFacets = filtersMod.catalogueFacets;
   facetTitle = filtersMod.facetTitle;
@@ -214,12 +216,49 @@ test("실제 poe2-ja.json.gz 기반 DB 아이템·젬·소켓 장착물·패시�
   assert.deepEqual(filterCatalogue(itemRowsJa, new URLSearchParams("q=루비"), "ja").filtered, []);
   assert.deepEqual(filterCatalogue(itemRowsJa, new URLSearchParams("q=베이스"), "ja").filtered, []);
 
+  // 일본어 사전 로딩 전(pack=undefined)에도 PoE 2 ja 모드는 영문/일본어 패싯 기반 jaSearchText를 생성해 한글 검색을 차단한다
+  const itemRowsJaBeforePack = buildRows("items", mockIndex, undefined, undefined, noopTranslateNode, "ja");
+  assert.equal(typeof itemRowsJaBeforePack[0].jaSearchText, "string");
+  assert.deepEqual(filterCatalogue(itemRowsJaBeforePack, new URLSearchParams("q=루비"), "ja").filtered, []);
+  assert.deepEqual(
+    filterCatalogue(itemRowsJaBeforePack, new URLSearchParams("q=ruby ring"), "ja").filtered.map((r) => r.id),
+    ["base--ruby-ring"],
+  );
+
   // Intl.Collator("ja") 기반 이름 정렬
   const sortedJa = sortCatalogue(itemRowsJa, "name", "ja");
   const expectedOrder = [...itemRowsJa]
     .sort((a, b) => new Intl.Collator("ja", { numeric: true, sensitivity: "base" }).compare(a.localized, b.localized))
     .map((r) => r.id);
   assert.deepEqual(sortedJa.map((r) => r.id), expectedOrder);
+
+  // 동명 베이스 접미어 규칙(db_seo.py 합의 계약):
+  // items[name] 정확 일치 우선, 미존재 시 kind==="base" + /^ \(.+\)$/ 접미어 + 유효 items[baseName] 조합(unique 미적용).
+  assert.equal(
+    resolveJaDbItemName({ "Ruby Ring": "ルビーの指輪" }, "Ruby Ring (Level 45)", "base", "Ruby Ring"),
+    "ルビーの指輪 (Level 45)",
+  );
+  assert.equal(
+    resolveJaDbItemName({ "Ruby Ring": "ルビーの指輪" }, "Ruby Ring (#1)", "base", "Ruby Ring"),
+    "ルビーの指輪 (#1)",
+  );
+  assert.equal(
+    resolveJaDbItemName(
+      { "Ruby Ring (Level 45)": "上質ルビーの指輪", "Ruby Ring": "ルビーの指輪" },
+      "Ruby Ring (Level 45)",
+      "base",
+      "Ruby Ring",
+    ),
+    "上質ルビーの指輪",
+  );
+  assert.equal(
+    resolveJaDbItemName({ "Ruby Ring": "ルビーの指輪" }, "Ruby Ring (Level 45)", "unique", "Ruby Ring"),
+    null,
+  );
+  assert.equal(
+    resolveJaDbItemName({ "Soul Crystal": "ソウルクリスタル: {0}" }, "Soul Crystal (Level 45)", "base", "Soul Crystal"),
+    null,
+  );
 
   // 2) 젬: 카타카나 ↔ 히라가나 검색(すぱーく → スパーク) 및 일본어 태그 라벨
   const gemRowsJa = buildRows("gems", mockIndex, undefined, poe2JaPack, noopTranslateNode, "ja");

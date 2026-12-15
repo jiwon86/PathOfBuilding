@@ -42,9 +42,34 @@
 - 두 범위의 번역 공백. 영문 하나에 일본어가 여럿인 이름(웹 사전이 하나를 고를 수 없다)은
   따로 센다.
 
-## 실물 표본 더하기
+## 실물 표본 더하기 (2-pass 수집기 CLI)
 
-방법은 상위 `README.md`. 실물은 `fixtures/manifest.json`에 구성 표본과 함께
-`"source": "ingame"`으로 넣고 기대를 `ok`(영문 대응문) 또는 명시 차단으로 적는다.
-상위 `manifest.json`(레지스트리 정책 폴더)에 두면 게이트가 세지 못하므로 테스트가 막는다.
-더하면 `test_no_ingame_samples_are_counted_yet`을 함께 고친다.
+실물 표본 100쌍은 `pob_ai/scripts/collect_ja_ingame_samples.py`로 게임 언어 전환 **1회**만으로 수집할 수 있다:
+
+```powershell
+# 0) 현재 수집 현황 및 부족한 부위 확인
+python pob_ai/scripts/collect_ja_ingame_samples.py --status
+
+# 1) Pass 1: PoE 2를 일본어(日本語)로 두고 보관함·장비 아이템마다 Ctrl+C / Ctrl+Alt+C 복사
+python pob_ai/scripts/collect_ja_ingame_samples.py --phase ja
+
+# 2) PoE 2 게임 설정에서 언어를 English로 1회 전환
+
+# 3) Pass 2: 안내되는 순서대로 같은 아이템을 같은 모드(Ctrl+C / Ctrl+Alt+C)로 복사해 자동 짝짓기·등록
+python pob_ai/scripts/collect_ja_ingame_samples.py --phase en
+```
+
+파일 1쌍 직접 등록(`--import-pair ja.txt en.txt`)과 차단 기대 실물 등록(`--import-blocked ja.txt --expect-blocked unrecognized_base`)도 지원한다.
+
+### 정답 대응문(`.en.txt`) 결정 규칙 및 무결성 원칙
+
+수집기의 `format_en_reference`는 **절대 `ItemClipboardNormalizer` 출력을 정답으로 복사하지 않는다.**
+실제 영문 클라이언트 복사 원문에 아래 문서화된 정적 규칙만 적용한다:
+
+1. 말미 개인 보관함 메모(`Note:` / `メモ:` / `メモ：`) 제거 (중간 메모 차단 표본은 `メモ: redacted`로 마스킹).
+2. `Rarity:` 직후 `--------` + 착용 불가 경고(`You cannot use this item...`) 블록 제거, 본문 안내 문구(착용 불가·화살통·주얼) 제거.
+3. `Rarity: Rare`의 무작위 희귀 이름 줄을 `Rare Item`으로 치환.
+4. `Rarity: Unique`의 정적 `unique_flavour` 사전(`lookup_unique_flavour`)과 완전 일치하는 말미 플레이버 텍스트 제거.
+5. **영문 동명 베이스 `Base Type Id:` 부여**: PoB에 동일 영문 이름 베이스가 2개 이상(`levelReq != None`)일 때, 실제 영문 클라이언트 복사에는 `Base Type Id:` 줄이 없으므로 정적 `poe2-ja-clipboard.json.gz` `baseCandidates`에서 일본어 베이스명(+요구 레벨)으로 유일하게 확정되는 경우에 한해 베이스 줄 바로 아래에 `Base Type Id: <id>` 1줄을 추가한다.
+6. **차이(diff) 처리 원칙**: 등록 직후 `harness.judge` 채점에서 `exact`가 아닌 표본이 나오더라도 **`.en.txt`를 정규화기 출력 쪽으로 고치거나 diff 표본을 삭제하지 않는다(선택 편향 금지).** 정규화기 결함을 수정하거나 위 기준 규칙을 검토한다.
+7. 실물은 `fixtures/manifest.json`에 `"source": "ingame"`으로 넣는다(상위 `ja/manifest.json`에 두면 게이트가 막는다). 실물을 추가하면 `test_release_gate.py`의 `test_no_ingame_samples_are_counted_yet`을 함께 갱신한다.

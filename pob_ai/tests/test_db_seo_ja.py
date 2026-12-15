@@ -176,13 +176,24 @@ def test_translated_lists_details_and_shards(
         rows = json.loads(db.get_index_blob("poe2").raw)[category]
         names = japanese["gems" if category == "gems" else "items"]
         # 같은 영문 이름이 다른 사전에만 있거나 치환 토큰이 남은 항목은 제외한다.
-        assert urls == {
+        expected = {
             f"{_ORIGIN}{path}/{r['id']}"
             for r in rows
             if (label := names.get(r["name"]))
             and label != r["name"]
             and "{" not in label
         }
+        if category == "items":
+            expected.update(
+                f"{_ORIGIN}{path}/{r['id']}"
+                for r in rows
+                if r["kind"] == "base"
+                and r["name"] not in names
+                and r["baseName"] in names
+                and r["name"].startswith(r["baseName"] + " (")
+                and r["name"].endswith(")")
+            )
+        assert urls == expected
         row = next(r for r in rows if r["name"] in names)
     name = escape(names[row["name"]])
     detail = f"{path}/{row['id']}"
@@ -196,6 +207,91 @@ def test_translated_lists_details_and_shards(
         assert escape(japanese["exactStats"][row["stats"][0]]) in body
         versioned = f"{path}/{tree_version}:{row['id']}"
         assert _render(seo, versioned, "ja") == _render(seo, detail, "ja")
+
+
+def test_japanese_stat_templates_on_db_details(
+    db: DbStore, seo: DbSeoService, japanese: dict[str, Any]
+) -> None:
+    ring = "/db/poe2/items/base--ruby-ring"
+    assert "<li>火耐性 +(20-30)%</li>" in _render(seo, ring, "ja")
+    assert "<li>+(20-30)% to Fire Resistance</li>" in _render(seo, ring, "en")
+    rune = _render(seo, "/db/poe2/socketables/rune--adept-rune", "ja")
+    assert "<li>[caster] 器用さ +9</li>" in rune
+    assert "[armour] 器用さ +9 / Bonded: +20 to maximum Life" in rune
+
+    tree = db.get_tree_layout_data("poe2")
+    assert tree is not None
+    node = next(
+        r
+        for r in tree[1]["nodes"]
+        if r["name"] in japanese["nodeNames"]
+        and "3% increased Movement Speed" in r.get("stats", [])
+    )
+    passive = _render(seo, f"/db/poe2/passives/{node['id']}", "ja")
+    assert "<li>移動スピードが3%増加する</li>" in passive
+
+
+def test_japanese_stat_templates_preserve_exact_and_uncertain_lines(
+    db: DbStore, tmp_path: Path
+) -> None:
+    directory = shutil.copytree(DEFAULT_BUNDLE_DIR, tmp_path / "bundle")
+    _write_ja(
+        directory,
+        items={"Abyssus": "アビサス"},
+        exactStats={"(200-300)% increased Armour": "アーマー増加 (200-300)%"},
+        statTemplates=[
+            {"en": "#% increased Armour", "text": "アーマー +#%"},
+            {"en": "#% increased Critical Hit Chance", "text": "クリティカル率 {1}%"},
+            {"en": "+# to all Attributes", "text": "全能力 +#"},
+            {"en": "+# to all Attributes", "text": "全属性 +#"},
+            {
+                "en": "Every Rage also grants # to # Added Physical Damage to Melee Attacks",
+                "text": "憤怒ごとの近接追加物理ダメージの最大値 {1}、最小値 {0}",
+            },
+        ],
+    )
+    service = DbSeoService(db, i18n_bundle=I18nBundle(directory), seo_locales=_LOCALES)
+    page = _render(service, "/db/poe2/items/abyssus", "ja")
+    assert "<li>アーマー増加 (200-300)%</li>" in page
+    assert "<li>(30-40)% increased Critical Hit Chance</li>" in page
+    assert "<li>+(10-20) to all Attributes</li>" in page
+    assert "<li>憤怒ごとの近接追加物理ダメージの最大値 3、最小値 1</li>" in page
+
+
+def test_only_base_variants_inherit_a_translated_base_name(
+    db: DbStore, tmp_path: Path
+) -> None:
+    rows = json.loads(db.get_index_blob("poe2").raw)["items"]
+    directory = shutil.copytree(DEFAULT_BUNDLE_DIR, tmp_path / "bundle")
+    _write_ja(
+        directory,
+        items={
+            "Golden Bracers": "黄金のブレーサー",
+            "Golden Bracers (Level 1)": "レベル一の腕当て",
+            "Prospero's Coin": "プロスペロのコイン",
+            "Ascetic Garb": "衣 {0}",
+            "Full Plate": "フルプレート",
+        },
+    )
+    service = DbSeoService(db, i18n_bundle=I18nBundle(directory), seo_locales=_LOCALES)
+    urls = _japanese_urls(service, "poe2-items")
+    for name, label in (
+        (
+            "Golden Bracers (+(20-30) to maximum Life)",
+            "黄金のブレーサー (+(20-30) to maximum Life)",
+        ),
+        ("Golden Bracers (Level 1)", "レベル一の腕当て"),
+        ("Prospero's Coin (#1)", "プロスペロのコイン (#1)"),
+        ("Ascetic Garb (Level 45)", None),
+        ("Kingsguard", None),
+    ):
+        row = next(r for r in rows if r["name"] == name)
+        path = f"/db/poe2/items/{row['id']}"
+        assert (_ORIGIN + path in urls) == (label is not None)
+        if label:
+            assert f"<h1>{label} (" in _localized_body(service, path, "DefinedTerm")
+        else:
+            assert _render(service, path, "ja") == _render(service, path, "en")
 
 
 def test_japanese_scope_and_missing_pages(seo: DbSeoService) -> None:

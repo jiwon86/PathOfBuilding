@@ -53,15 +53,15 @@ _HANGUL = re.compile("[가-힣ㄱ-ㅎㅏ-ㅣ]")
 RELEASE_MIN_INGAME = 100
 # ja 사전이 쓸 수 있는 원천: GGG 클라이언트 데이터와 PoB 베이스 정의(ID·요구 레벨).
 _JA_SOURCES = {"ggg-cdn", "pob2"}
-# 측정값(2026-12-15) 바로 아래의 회귀 하한. 공백이 메워지면 올린다.
+# 측정값(2026-12-15, ja 번들 1.0.0.4) 바로 아래의 회귀 하한. 공백이 메워지면 올린다.
 _COVERAGE_FLOOR = {
-    ("dictionary", "items"): 0.99,
-    ("dictionary", "socketables"): 0.99,
-    ("dictionary", "gems"): 0.94,
+    ("dictionary", "items"): 0.994,
+    ("dictionary", "socketables"): 1.0,
+    ("dictionary", "gems"): 0.997,
     ("dictionary", "passives"): 1.0,
-    ("indexed", "items"): 0.97,
-    ("indexed", "socketables"): 0.99,
-    ("indexed", "gems"): 0.94,
+    ("indexed", "items"): 0.991,
+    ("indexed", "socketables"): 1.0,
+    ("indexed", "gems"): 0.997,
     ("indexed", "passives"): 1.0,
 }
 
@@ -444,6 +444,32 @@ def _translated(english: str, label: str | None) -> bool:
     )
 
 
+# DB 인덱스가 동명 베이스를 "Golden Blade (#1)"처럼 접미어로 구분한 행.
+_BASE_SUFFIX = re.compile(r" \(.+\)")
+
+
+def _item_label(items: Mapping[str, str], row: Mapping[str, Any]) -> str | None:
+    """아이템 페이지 이름(SSR·SPA와 같은 규칙).
+
+    사전에 행 이름이 있으면 그것을 쓴다. 없을 때만, 접미어로 구분된 베이스 행이고 베이스 이름의
+    번역이 유효하면 그 번역에 원래 접미어를 붙인다. 고유 아이템은 넓히지 않는다.
+    """
+    name = str(row["name"])
+    if items.get(name):
+        return items[name]
+    base = str(row.get("baseName") or "")
+    suffix = name[len(base) :]
+    if not (
+        row.get("kind") == "base"
+        and base
+        and name.startswith(base)
+        and _BASE_SUFFIX.fullmatch(suffix)
+    ):
+        return None
+    label = items.get(base)
+    return f"{label.strip()}{suffix}" if label and _translated(base, label) else None
+
+
 def _passive_label(body: Mapping[str, Any], node: Mapping[str, Any]) -> str | None:
     """노드 ID(변형 노드면 variantId)로 찾되 영문이 같을 때만 쓰고, 아니면 영문 이름으로 찾는다."""
     english = str(node.get("name") or "").strip()
@@ -514,6 +540,12 @@ def _db_coverage(
     for row in clipboard["baseCandidates"]:
         japanese[row["en"]].add(row["ja"])
     shared = {en for en, names in japanese.items() if len(names) > 1}
+    # 동명 베이스를 접미어로 나눈 행은 그 베이스와 같은 이유로 공백이다.
+    shared |= {
+        row["name"]
+        for row in index["items"]
+        if row.get("kind") == "base" and row.get("baseName") in shared
+    }
     items, gems = body["items"], body["gems"]
 
     def by_name(table: Mapping[str, str], names: Iterable[str]) -> list[Any]:
@@ -538,7 +570,10 @@ def _db_coverage(
             "passives": passives,
         },
         "indexed": {
-            "items": by_page(items, index["items"]),
+            "items": [
+                (row["id"], row["name"], _item_label(items, row))
+                for row in index["items"]
+            ],
             "socketables": by_page(items, index["socketables"]),
             "gems": by_page(gems, index["gems"]),
             "passives": [
@@ -613,13 +648,16 @@ def _sitemap_pages(seo: DbSeoService, shard: str) -> tuple[set[str], set[str]]:
 def test_the_gate_and_the_ssr_translate_the_same_pages(
     bundle: I18nBundle, coverage: dict[str, dict[str, Coverage]]
 ) -> None:
-    """게이트의 번역 판정이 SSR이 일본어로 색인하는 페이지와 같다."""
+    """게이트가 센 색인 페이지와 번역 판정이 SSR 사이트맵과 하나도 다르지 않다."""
     seo = DbSeoService(DbStore(), i18n_bundle=bundle, seo_locales={"ja"})
     for name, shard in _SHARDS.items():
         pages, japanese = _sitemap_pages(seo, shard)
         measured = coverage["indexed"][name]
-        assert pages and pages <= measured.keys, name
-        assert japanese == measured.translated_keys & pages, name
+        assert pages == measured.keys, (name, len(pages ^ measured.keys))
+        assert japanese == measured.translated_keys, (
+            name,
+            len(japanese ^ measured.translated_keys),
+        )
 
 
 # --- 출시 잠금 --------------------------------------------------------------

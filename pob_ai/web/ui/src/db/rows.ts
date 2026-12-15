@@ -2,6 +2,7 @@ import type { GameId, GameLocalizationPack, TreeLayout, TreeLayoutNode } from ".
 import type { TranslatedNodeResult } from "../gameI18n";
 import type { LocaleId } from "../locales/registry.ts";
 import { normalizeJaSearchKey } from "../locales/ja/search.ts";
+import { isValidJaSeoText } from "../seoMeta.ts";
 import { indexPassiveNodes } from "../components/passiveTreeSearch";
 import { passiveAnointMaterial } from "../passiveAnoint";
 import { passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
@@ -137,6 +138,31 @@ function buildJaSearchText(parts: Array<string | null | undefined>): string {
     .join(" ");
 }
 
+const BASE_SUFFIX_RE = /^ \(.+\)$/;
+
+/**
+ * PoE 2 DB 아이템(items)의 일본어 표시명을 서버 SSR(db_seo.py)·게이트와 동일한 규칙으로 해석한다.
+ * 1) `items[name]` 정확 일치 우선
+ * 2) 키가 없고 `kind === "base"`이며 `name`이 `baseName + " (...)"` 형태일 때,
+ *    `items[baseName]` 자체가 유효한 JA 번역이면 `<jaBase><suffix>`를 조합한다(unique에는 미적용).
+ */
+export function resolveJaDbItemName(
+  items: Readonly<Record<string, string>> | undefined,
+  name: string,
+  kind: string,
+  baseName?: string | null,
+): string | null {
+  if (!items) return null;
+  const exact = items[name];
+  if (exact) return exact;
+  if (kind !== "base" || !baseName || !name.startsWith(baseName)) return null;
+  const suffix = name.slice(baseName.length);
+  if (!BASE_SUFFIX_RE.test(suffix)) return null;
+  const baseJa = items[baseName];
+  if (!isValidJaSeoText(baseJa, baseName)) return null;
+  return `${baseJa.trim()}${suffix}`;
+}
+
 type NodeLookup = (game: GameId, node: TreeLayoutNode) => TranslatedNodeResult;
 export function buildRows(
   category: DbCategory,
@@ -177,7 +203,7 @@ export function buildRows(
         : undefined;
       const groups = [node.type, node.ascendancy && "ascendancy", node.isAnointOnly && "anoint", node.sinister && "sinister",
         (passivePrerequisites(node).length || passiveUnlockAscendancy(node) || node.isAnointOnly) && "hidden"].filter((g): g is string => typeof g === "string" && Boolean(g));
-      const jaSearchText = jaPack
+      const jaSearchText = isJaPoe2
         ? buildJaSearchText([
             localized,
             ascJa,
@@ -185,6 +211,7 @@ export function buildRows(
             node.name,
             String(node.id),
             ...groups.map((k) => japanese[k.toLowerCase()] ?? k),
+            ...groups,
           ])
         : undefined;
       rows.push({
@@ -217,7 +244,7 @@ export function buildRows(
   if (!index) return [];
   let rows: Omit<DbListRow, "text">[];
   if (category === "items") rows = index.items.map(r => {
-    const localized = jaPack ? (jaPack.items?.[r.name] ?? null) : undefined;
+    const localized = jaPack ? resolveJaDbItemName(jaPack.items, r.name, r.kind, r.baseName) : undefined;
     const subLocalized = jaPack && r.baseName ? (jaPack.items?.[r.baseName] ?? null) : undefined;
     return {
       id: r.id, name: r.name, ko: r.nameKo, sub: r.baseName, subKo: r.baseNameKo,
@@ -256,13 +283,13 @@ export function buildRows(
     };
   });
   return rows.map(r => {
-    const jaSearchText = jaPack
+    const jaSearchText = isJaPoe2
       ? buildJaSearchText([
           r.localized,
           r.subLocalized,
           r.name,
           r.sub,
-          ...r.lines.map((line) => jaPack.exactStats?.[line] ?? line),
+          ...r.lines.map((line) => jaPack?.exactStats?.[line] ?? line),
           ...r.tags.map((tag) => category === "gems" ? facetLabel("tag", tag, index.game, "ja") : japanese[norm(tag)]),
           ...r.tags,
           ...[...r.groups, ...r.slots].map((k) => japanese[norm(k)]),

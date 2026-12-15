@@ -90,6 +90,32 @@ export function clipboardTables(bases, classes, words, stash, mods, cleanText) {
   return { itemClasses, baseCandidates, uniqueWords, affixNames };
 }
 
+// PoE 2 gem tooltips name the gem base, not a same-name skill or effect.
+// Soul cores likewise use the augment name unless a live unique shares it.
+export function restoreJapaneseBaseNames({ baseCandidates, uniqueWords }, gems, items) {
+  const live = new Set(uniqueWords.filter(row => row.inStash).map(row => row.en));
+  const gemNames = new Map();
+  const coreNames = new Map();
+  for (const { id, en, ja, itemClass } of baseCandidates) {
+    let names;
+    if (/^Metadata\/Items\/(?:Gems?|SkillGems|SupportGems)\//.test(id)) {
+      names = gemNames;
+    } else if (id.startsWith('Metadata/Items/SoulCores/') && itemClass === 'Augment' && !live.has(en)) {
+      names = coreNames;
+    } else {
+      continue;
+    }
+    // Multiple IDs may agree. Never choose one of several native spellings.
+    if (!names.has(en)) names.set(en, ja);
+    else if (names.get(en) !== ja) names.set(en, null);
+  }
+  for (const [candidates, target] of [[gemNames, gems], [coreNames, items]]) {
+    for (const [en, ja] of candidates) {
+      if (ja && ja !== en && /[ぁ-ゖァ-ヺ一-鿿々]/u.test(ja) && !(en in target)) target[en] = ja;
+    }
+  }
+}
+
 export function translationVariants(rows, statCount, game) {
   return rows.filter(row => !/\btable_only\b/.test(row.prefix)).map(row => {
     const conditions = row.prefix.split(/\s+/).slice(0, statCount).join(' ');

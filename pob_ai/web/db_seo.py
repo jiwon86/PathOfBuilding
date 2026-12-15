@@ -36,6 +36,7 @@ from .i18n_bundle import (
 )
 from .locales.registry import is_capability_enabled
 from .localization import LocalizationCatalog
+from .localization_templates import INDEXED_SLOT, valid_stat_template
 
 LangCode = Literal["en", "ko", "ja"]
 _LANGS: tuple[LangCode, ...] = ("en", "ko", "ja")
@@ -59,6 +60,8 @@ _HIGH_VALUE_PASSIVE_TYPES = frozenset(
 _INDEXED_CATEGORIES: tuple[DbCategory, ...] = ("items", "gems", "socketables")
 _JA_CATEGORIES = (*_INDEXED_CATEGORIES, "passives")
 _JA_SCRIPT = re.compile("[ぁ-ゖァ-ヺ一-鿿々]")
+_STAT_NUMBER = r"[0-9]+(?:\.[0-9]+)?"
+_STAT_VALUE = re.compile(rf"\([+-]?{_STAT_NUMBER}-[+-]?{_STAT_NUMBER}\)|{_STAT_NUMBER}")
 _MAX_COLLECTION_LINKS = 60
 _MAX_DESCRIPTION_CHARS = 158
 _GUIDES_SITEMAP_TTL_SEC = 60.0
@@ -160,10 +163,41 @@ class _JapaneseDb:
     fingerprint: str
     data: dict[str, Any]
 
+    @cached_property
+    def _stat_templates(self) -> dict[str, str]:
+        # 상세 스탯을 처음 요청할 때만 색인한다. 같은 원문의 번역이 여럿이면 쓰지 않는다.
+        templates: dict[str, str] = {}
+        for row in self.data["statTemplates"]:
+            en, text = row["en"], row["text"]
+            if templates.setdefault(en, text) != text:
+                templates[en] = ""
+        return templates
+
+    def stat(self, line: str) -> str:
+        if exact := self.data["exactStats"].get(line):
+            return str(exact)
+        # +(20-30)%는 +#% 한 칸이다. 부호와 나머지 문구는 영문 틀과 같아야 한다.
+        values = _STAT_VALUE.findall(line)
+        if not values or "#" in line:
+            return line
+        key = _STAT_VALUE.sub("#", line)
+        text = self._stat_templates.get(key)
+        if (
+            not text
+            or not _JA_SCRIPT.search(text)
+            or not valid_stat_template(key, text)
+        ):
+            return line
+        if "{" in text:
+            return INDEXED_SLOT.sub(lambda m: values[int(m[1])], text)
+        captures = iter(values)
+        return re.sub("#", lambda _: next(captures), text)
+
     def name(self, category: str, row: dict[str, Any]) -> str | None:
         english = str(row.get("name") or "").strip()
         if not english:
             return None
+        suffix = ""
         if category == "passives":
             node_id = str(row.get("variantId") or row["id"])
             node = self.data["nodesById"].get(node_id)
@@ -176,10 +210,19 @@ class _JapaneseDb:
             # 젬과 아이템 사전에 같은 영문으로 다른 이름이 있다(Idle Hands 등).
             names = self.data["gems" if category == "gems" else "items"]
             label = names.get(english)
+            # DB가 동명 베이스를 구분하려고 붙인 레벨·옵션·번호는 보존한다.
+            # 고유 아이템의 baseName은 그 고유 아이템 자체의 이름이 아니다.
+            if label is None and category == "items" and row.get("kind") == "base":
+                base = str(row.get("baseName") or "").strip()
+                if base and english.startswith(base):
+                    suffix = english[len(base) :]
+                    if re.fullmatch(r" \(.+\)", suffix):
+                        english, label = base, names.get(base)
         if not label or label.strip() == english or not _JA_SCRIPT.search(label):
             return None
         # Soul Crystal: {0} 등 치환되지 않은 템플릿은 완성된 번역명이 아니다.
-        return None if "{" in label or "}" in label else label.strip()
+        name = label.strip() + suffix
+        return None if "{" in name or "}" in name else name
 
 
 @dataclass(frozen=True)
@@ -1037,6 +1080,7 @@ class DbSeoService:
         kind_ko, kind_en = _KIND_LABELS.get(kind_key, ("", ""))
 
         stat_lines: list[str] = []
+        rendered_slots = False
         item_obj = detail.get("item")
         if not isinstance(item_obj, dict):
             item_obj = {}
@@ -1070,11 +1114,15 @@ class DbSeoService:
                     if isinstance(slot_info, dict) and isinstance(
                         slot_info.get("lines"), list
                     ):
+                        # 표시용 슬롯 이름과 구분자를 붙이기 전에 원문 한 줄씩 대조한다.
                         lines_joined = " / ".join(
-                            str(x) for x in slot_info["lines"] if isinstance(x, str)
+                            ja.stat(x) if lang == "ja" and ja else x
+                            for x in slot_info["lines"]
+                            if isinstance(x, str)
                         )
                         if lines_joined:
                             stat_lines.append(f"[{slot_key}] {lines_joined}")
+                rendered_slots = bool(stat_lines)
             if not stat_lines and isinstance(item_obj.get("explicits"), list):
                 stat_lines.extend(
                     str(v) for v in item_obj["explicits"] if isinstance(v, str)
@@ -1085,7 +1133,9 @@ class DbSeoService:
         if lang == "ja" and ja:
             kind = _JA_KIND_LABELS.get(kind_key, _SECTION_META[category]["ja"])
             title = f"{disp_name} — {game_en} {kind} DB | POB AGENT"
-            rendered_lines = [ja.data["exactStats"].get(s, s) for s in stat_lines[:12]]
+            rendered_lines = (
+                stat_lines if rendered_slots else [ja.stat(s) for s in stat_lines[:12]]
+            )
             desc = f"{game_en}の{kind}「{disp_name}」の性能と効果を確認できます。"
             if base_en and base_en != en_name:
                 desc += (
@@ -1185,7 +1235,7 @@ class DbSeoService:
             kind = _JA_KIND_LABELS.get(node_type, "パッシブスキル")
             asc = node.get("ascendancy")
             asc_part = f"{ja.data['classes'].get(asc, asc)}の" if asc else ""
-            rendered_stats = [ja.data["exactStats"].get(s, s) for s in raw_stats]
+            rendered_stats = [ja.stat(s) for s in raw_stats]
             title = f"{disp_name} — {game_en} {kind} DB | POB AGENT"
             desc = f"{game_en}の{asc_part}{kind}「{disp_name}」の効果とパッシブツリー上の位置を確認できます。"
             if rendered_stats and _JA_SCRIPT.search(rendered_stats[0]):

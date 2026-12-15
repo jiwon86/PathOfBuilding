@@ -6,7 +6,9 @@ import {
   loadDatRuntime, parseCsdBlocks, readDatTable, SchemaMismatchError,
 } from './ggpk/lib.mjs';
 
-import { alignLocaleColumns, clipboardTables, matchVariants, translationVariants } from './ggpk/i18n.mjs';
+import {
+  alignLocaleColumns, clipboardTables, matchVariants, restoreJapaneseBaseNames, translationVariants,
+} from './ggpk/i18n.mjs';
 
 const BOOLEAN_FLAGS = new Set(['allow-trailing-columns']);
 
@@ -376,6 +378,8 @@ try {
         }
       }
     }
+
+    if (game === 'poe2' && code === 'ja') restoreJapaneseBaseNames(clipboard, gems, items);
 
     // 5. FlavourText & KeywordPopups
     {

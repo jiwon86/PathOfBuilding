@@ -64,6 +64,50 @@ def test_compile_game_dictionary_rejects_korean_leakage(
         sci.compile_game_dictionary({section: entries}, "poe1", "ja")
 
 
+def test_japanese_poe2_names_only_use_verified_client_aliases() -> None:
+    raw = {
+        "gems": {
+            "Companion: {0}": "コンパニオン：{0}",
+            "Soul Crystal: {0}": "ソウルクリスタル: {0}",
+            "Oisín's Oath": "オシーンの誓い",
+            "Mórrigan's Insight": "モリガンの洞察",
+            "Árc": "アーク",
+            "Àrc": "別のアーク",
+        },
+        "items": {
+            "Mjölner": "ミョルナー",
+            "Legacy of Mjölner": "ミョルナーの遺産",
+            "Horns of Brynden": "ブリンデンの角笛",
+            "The Biting Gale": "凍てつく旋風",
+        },
+    }
+    ja = sci.compile_game_dictionary(raw, "poe2", "ja")
+    assert ja["gems"]["Tamed Companion"] == "コンパニオン"
+    assert ja["gems"]["Oisin's Oath"] == "オシーンの誓い"
+    assert ja["gems"]["Morrigan's Insight"] == "モリガンの洞察"
+    assert "Arc" not in ja["gems"]
+    assert "Soul Crystal" not in ja["gems"]
+    assert ja["items"]["Mjolner"] == "ミョルナー"
+    assert ja["items"]["Legacy of Mjolner"] == "ミョルナーの遺産"
+    assert "Horns of Bynden" not in ja["items"]
+    assert "Kingsguard" not in ja["items"]
+
+    stash = {"en": "Horns of Brynden", "ja": "ブリンデンの角笛", "inStash": True}
+    source = dict(raw, clipboard={"uniqueWords": [stash]})
+    verified = sci.compile_game_dictionary(source, "poe2", "ja")
+    assert verified["items"]["Horns of Bynden"] == stash["ja"]
+    direct = dict(
+        source, items={**raw["items"], "Mjolner": "直接", "Horns of Bynden": "直接"}
+    )
+    items = sci.compile_game_dictionary(direct, "poe2", "ja")["items"]
+    assert items["Mjolner"] == items["Horns of Bynden"] == "直接"
+    for other in (
+        sci.compile_game_dictionary(source, "poe1", "ja"),
+        sci.compile_game_dictionary(source, "poe2", "ko"),
+    ):
+        assert other["items"] == raw["items"] and other["gems"] == raw["gems"]
+
+
 def test_compile_raw_extraction_majority_vote_exact_lines_and_tier_aliases() -> None:
     raw = {
         "nodesById": {
