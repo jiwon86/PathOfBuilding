@@ -1,4 +1,4 @@
-"""Authenticated operator endpoints for aggregate usage and the feedback inbox."""
+"""Authenticated operator endpoints for usage, update checks and the feedback inbox."""
 
 from __future__ import annotations
 
@@ -22,6 +22,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from pob_ai.engine import default_poe2_repo_root
 from .admin_analytics import AnalyticsStore
+from .admin_update_watch import (
+    RemoteUpdateMonitor,
+    WatchBusy,
+    WatchCooldown,
+    declared_poe2_revision,
+)
 from .auth_api import GoogleAuthController
 from .auth_store import _UNSET, AuthStore, UserRecord
 from .feedback import FeedbackStore
@@ -86,8 +92,7 @@ def _rss_mb() -> float | None:
 
 
 def _poe2_revision() -> str | None:
-    declared = os.environ.get("POE2_REVISION", "")
-    if re.fullmatch("[0-9a-f]{40}", declared):
+    if declared := declared_poe2_revision():
         return declared
     checkout = default_poe2_repo_root()
     if (checkout / ".git").exists():
@@ -117,6 +122,7 @@ class AdminApi:
         limits: ClientLimits,
         auth: GoogleAuthController,
         public: bool,
+        update_watch: RemoteUpdateMonitor,
         db_store: DbStore | None = None,
     ):
         self.app = app
@@ -125,6 +131,7 @@ class AdminApi:
         self.limits, self.public = limits, public
         self.auth = auth
         self.auth_store = auth.store
+        self.update_watch = update_watch
         self.db_store = db_store
         self.started = time.monotonic()
         self.revision = _poe2_revision()
@@ -133,6 +140,16 @@ class AdminApi:
                 Route(f"{_ADMIN_PREFIX}/logout", self.logout, methods=["POST"]),
                 Route(f"{_ADMIN_PREFIX}/me", self.me, methods=["GET"]),
                 Route(f"{_ADMIN_PREFIX}/overview", self.overview, methods=["GET"]),
+                Route(
+                    f"{_ADMIN_PREFIX}/update-watch",
+                    self.get_update_watch,
+                    methods=["GET"],
+                ),
+                Route(
+                    f"{_ADMIN_PREFIX}/update-watch/check",
+                    self.check_updates,
+                    methods=["POST"],
+                ),
                 Route(f"{_ADMIN_PREFIX}/feedback", self.list_feedback, methods=["GET"]),
                 Route(
                     f"{_ADMIN_PREFIX}/feedback/{{id}}",
@@ -261,6 +278,7 @@ class AdminApi:
                 **metrics,
                 "feedbackCounts": self.inbox.counts(),
                 "errorLogCounts": self.analytics.error_log_counts_24h(),
+                "updateWatchSummary": self.update_watch.summary(),
             }
             if self.auth_store is not None:
                 result["userCounts"] = {
@@ -270,6 +288,24 @@ class AdminApi:
             return result
 
         return JSONResponse(await asyncio.to_thread(read))
+
+    async def get_update_watch(self, _request: Request) -> Response:
+        return JSONResponse(await asyncio.to_thread(self.update_watch.snapshot))
+
+    async def check_updates(self, _request: Request) -> Response:
+        try:
+            result = await asyncio.to_thread(self.update_watch.check)
+        except WatchBusy:
+            return JSONResponse(
+                {"error": "이미 업데이트를 점검하고 있습니다"}, status_code=409
+            )
+        except WatchCooldown as exc:
+            return JSONResponse(
+                {"error": f"{exc.retry_after}초 후에 다시 점검할 수 있습니다"},
+                status_code=429,
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+        return JSONResponse(result)
 
     async def list_feedback(self, request: Request) -> Response:
         query = request.query_params

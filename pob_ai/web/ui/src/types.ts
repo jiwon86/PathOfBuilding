@@ -1762,6 +1762,7 @@ export interface AdminOverview {
   bots?: AdminBotUsage;
   userCounts?: AdminUserSummary;
   errorLogCounts?: AdminErrorLogCounts;
+  updateWatchSummary?: AdminUpdateWatchSummary;
   feedbackCounts: {
     total: number;
     open: number;
@@ -1965,4 +1966,129 @@ export interface AdminSessionAnomaliesResponse {
   mainSkillDisabledCount: number;
   byClass: AdminSessionAnomalyClassStat[];
   items: AdminSessionAnomalyRow[];
+}
+
+export type AdminUpdateWatchStatus = "ok" | "attention" | "error" | "never_run";
+
+export type AdminUpdateWatchAlertKind =
+  | "pob_release"
+  | "pob_commit"
+  | "patch_note"
+  | "cdn_patch"
+  | "missing_uniques"
+  | "overlay_retire"
+  | "db_health"
+  | "source_error";
+
+export type AdminUpdateWatchSeverity = "info" | "warn" | "error";
+
+export interface AdminUpdateWatchSummary {
+  status: AdminUpdateWatchStatus;
+  attentionCount: number;
+  newAlertCount: number;
+  lastCheckedAt: string | null;
+  checking: boolean;
+}
+
+export interface AdminUpdateWatchAlert {
+  id: string;
+  game: GameId;
+  kind: AdminUpdateWatchAlertKind;
+  severity: AdminUpdateWatchSeverity;
+  isNew: boolean;
+  title: string;
+  detail: string;
+  url: string | null;
+}
+
+export interface AdminUpdateWatchEvent {
+  detectedAt: string;
+  game: GameId;
+  kind: string;
+  severity: AdminUpdateWatchSeverity;
+  title: string;
+  detail: string;
+  url: string | null;
+}
+
+export interface AdminUpdateWatchPatchNote {
+  id: string;
+  title: string;
+  url: string;
+}
+
+export interface AdminUpdateWatchGame {
+  game: GameId;
+  deployedPobVersion: string | null;
+  deployedTreeVersion: string | null;
+  deployedRevision: string | null;
+  upstream: {
+    repo: string;
+    latestReleaseTag: string | null;
+    latestReleaseUrl: string | null;
+    latestReleaseAt: string | null;
+    devSha: string | null;
+    devCommittedAt: string | null;
+    devMessage: string | null;
+    updateAvailable: boolean;
+    error: string | null;
+  };
+  cdnPatch: {
+    version: string | null;
+    url: string | null;
+    error: string | null;
+  };
+  patchNotes: AdminUpdateWatchPatchNote[];
+  patchNotesError: string | null;
+  remoteUniques: {
+    dbUniqueCount: number;
+    tradeUniqueCount: number | null;
+    tradeMissingCount: number;
+    tradeMissingSample: Array<{ name: string; baseType: string; category: string }>;
+    tradeError: string | null;
+    repoeUniqueCount: number | null;
+    repoeMissingCount: number;
+    repoeMissingSample: Array<{ name: string; itemClass: string }>;
+    repoeError: string | null;
+  };
+  overlay: {
+    count: number;
+    retiredCandidates: string[];
+  };
+  health: {
+    items: number;
+    gems: number;
+    socketables: number;
+    iconMissing: number;
+    iconBlank: number;
+    exportErrors: number;
+    i18nItems: number;
+    i18nGems: number;
+    flavourTotal: number;
+    flavourWithKo: number;
+  };
+}
+
+export interface AdminUpdateWatchResponse {
+  status: AdminUpdateWatchStatus;
+  checking: boolean;
+  schedulerEnabled: boolean;
+  intervalSec: number;
+  cooldownRemainingSec: number;
+  webhookConfigured: boolean;
+  lastCheckedAt: string | null;
+  nextCheckAt: string | null;
+  lastError: string | null;
+  summary: AdminUpdateWatchSummary;
+  games: {
+    poe1: AdminUpdateWatchGame;
+    poe2: AdminUpdateWatchGame;
+  };
+  alerts: AdminUpdateWatchAlert[];
+  recentEvents: AdminUpdateWatchEvent[];
+  recommendedCommands: {
+    i18nSync: string;
+    dbRebuild: string;
+    iconCheck: string;
+  };
 }

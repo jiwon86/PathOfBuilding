@@ -11,6 +11,7 @@ import type {
   AdminFeedbackStatus,
   AdminOverview,
   AdminSessionAnomaliesResponse,
+  AdminUpdateWatchResponse,
   AdminUserDetail,
   AdminUserDetailResponse,
   AdminUserPatchPayload,
@@ -1294,4 +1295,17 @@ export const api = {
       { credentials: "same-origin", cache: "no-store" },
     );
   },
+
+  adminUpdateWatch: () =>
+    requestJson<AdminUpdateWatchResponse>("/api/admin/update-watch", {
+      credentials: "same-origin",
+      cache: "no-store",
+    }),
+
+  adminUpdateWatchCheck: () =>
+    requestJson<AdminUpdateWatchResponse>("/api/admin/update-watch/check", {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+    }),
 };

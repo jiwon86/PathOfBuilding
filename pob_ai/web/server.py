@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
@@ -70,6 +70,7 @@ from .combat_presets import combat_preset
 from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
 from .admin_error_logs import EmptyWeaponSwapTracker, detect_import_anomalies
+from .admin_update_watch import RemoteUpdateMonitor
 from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
 from .auth_store import AuthStore, UserRecord
 from .config_i18n import config_translations
@@ -930,6 +931,12 @@ def create_app(
     empty_weapon_swap_tracker = EmptyWeaponSwapTracker()
     artwork = item_assets if item_assets is not None else ItemAssets()
     static_db = db_store if db_store is not None else DbStore(bundle_dir=db_bundle_dir)
+    update_watch = RemoteUpdateMonitor(
+        data_dir=data_dir,
+        db_store=static_db,
+        public_mode=public_mode,
+        i18n_bundle_dir=i18n_bundle_dir,
+    )
     effective_max_sessions = (
         max(3, worker_limit()) if max_sessions is None else max_sessions
     )
@@ -1105,14 +1112,14 @@ def create_app(
             threading.Thread(
                 target=_run_prewarm, name="pob-web-prewarm", daemon=True
             ).start()
-        try:
+        async with AsyncExitStack() as shutdown:
+            # 종료 시 점검기부터 정리하고, 공용 스레드풀은 마지막까지 유지한다.
+            shutdown.callback(io_pool.shutdown, wait=False)
+            shutdown.push_async_callback(asyncio.to_thread, sessions.close)
+            shutdown.push_async_callback(asyncio.to_thread, jobs.close)
+            shutdown.push_async_callback(asyncio.to_thread, update_watch.stop)
+            update_watch.start()
             yield
-        finally:
-            try:
-                await asyncio.to_thread(jobs.close)
-            finally:
-                await asyncio.to_thread(sessions.close)
-            io_pool.shutdown(wait=False)
 
     def health(_request: Request) -> JSONResponse:
         rec_cap = jobs.capacity()
@@ -2202,7 +2209,9 @@ def create_app(
                                         "activeWeaponSet": active_weapon_set,
                                         "equippedCount": equipped_cnt,
                                         "className": summary_map.get("className"),
-                                        "ascendancy": summary_map.get("ascendClassName"),
+                                        "ascendancy": summary_map.get(
+                                            "ascendClassName"
+                                        ),
                                     },
                                 )
                 except Exception:
@@ -3018,11 +3027,7 @@ def create_app(
                     feature=compare_feature,
                     session_id=request.path_params.get("sid"),
                 )
-            if (
-                delegated
-                and not isinstance(exc, WebInputError)
-                and not is_busy
-            ):
+            if delegated and not isinstance(exc, WebInputError) and not is_busy:
                 raise OverlayError(
                     "comparison_failed", "빌드를 비교할 수 없습니다", 400
                 ) from None
@@ -4025,6 +4030,7 @@ def create_app(
             AdminApi,
             analytics=analytics,
             db_store=static_db,
+            update_watch=update_watch,
             auth=auth,
             inbox=inbox,
             sessions=sessions,

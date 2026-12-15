@@ -2090,6 +2090,583 @@
   color: var(--text-muted);
 }
 
+/* ── 원격 패치·데이터 감시 패널 (/admin/updates) ───────────────────────────── */
+.admin-watch-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.admin-watch-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 36px 20px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.admin-watch-hero {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.admin-watch-hero-left {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 420px;
+}
+
+.admin-watch-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.admin-watch-title-row h2 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--text);
+}
+
+.admin-watch-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.admin-watch-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.admin-watch-meta-row > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.admin-watch-meta-row strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.admin-watch-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.admin-watch-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(200, 165, 103, 0.36);
+  background: rgba(200, 165, 103, 0.12);
+  color: #f4e2b8;
+  font-size: 12.5px;
+}
+
+.admin-watch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+.admin-watch-pill.is-ok {
+  border-color: rgba(74, 222, 128, 0.38);
+  background: rgba(22, 101, 52, 0.28);
+  color: #bbf7d0;
+}
+
+.admin-watch-pill.is-warn {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(120, 83, 9, 0.32);
+  color: #fde68a;
+}
+
+.admin-watch-pill.is-err {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(127, 29, 29, 0.34);
+  color: #fecaca;
+}
+
+.admin-watch-pill.is-info {
+  border-color: rgba(96, 165, 250, 0.4);
+  background: rgba(30, 58, 138, 0.28);
+  color: #bfdbfe;
+}
+
+.admin-watch-pill.is-idle {
+  border-color: rgba(148, 163, 184, 0.35);
+  background: rgba(51, 65, 85, 0.25);
+  color: #cbd5e1;
+}
+
+.admin-watch-game-tag {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  letter-spacing: 0.04em;
+}
+
+.admin-watch-game-tag.is-poe2 {
+  background: rgba(200, 165, 103, 0.18);
+  border: 1px solid rgba(200, 165, 103, 0.45);
+  color: var(--gold);
+}
+
+.admin-watch-game-tag.is-poe1 {
+  background: rgba(148, 163, 184, 0.16);
+  border: 1px solid rgba(148, 163, 184, 0.36);
+  color: #e2e8f0;
+}
+
+.admin-watch-new-tag {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(234, 179, 8, 0.26);
+  border: 1px solid rgba(250, 204, 21, 0.65);
+  color: #fef08a;
+}
+
+.admin-watch-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.admin-watch-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px dashed rgba(200, 165, 103, 0.18);
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.admin-watch-alert-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.admin-watch-alert-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(200, 165, 103, 0.2);
+  background: rgba(255, 255, 255, 0.025);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.admin-watch-alert-item.is-warn {
+  border-color: rgba(251, 191, 36, 0.32);
+  background: rgba(120, 83, 9, 0.14);
+}
+
+.admin-watch-alert-item.is-err {
+  border-color: rgba(248, 113, 113, 0.36);
+  background: rgba(127, 29, 29, 0.18);
+}
+
+.admin-watch-alert-item.is-new {
+  box-shadow: inset 3px 0 0 rgba(250, 204, 21, 0.85);
+}
+
+.admin-watch-alert-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.admin-watch-alert-title {
+  color: var(--text);
+}
+
+.admin-watch-alert-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.admin-watch-ext {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--gold);
+  text-decoration: none;
+}
+
+.admin-watch-ext:hover {
+  text-decoration: underline;
+}
+
+.admin-watch-game-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.admin-watch-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.admin-watch-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(200, 165, 103, 0.12);
+}
+
+.admin-watch-section:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+
+.admin-watch-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gold);
+}
+
+.admin-watch-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.admin-watch-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  min-width: 0;
+}
+
+.admin-watch-kv span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.admin-watch-kv strong {
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-watch-kv strong a {
+  color: var(--gold);
+  text-decoration: none;
+}
+
+.admin-watch-kv strong a:hover {
+  text-decoration: underline;
+}
+
+.admin-watch-kv small {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.admin-watch-commit-msg {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.admin-watch-inline-err {
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(127, 29, 29, 0.24);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  color: #fecaca;
+  font-size: 11.5px;
+}
+
+.admin-watch-stat-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.admin-watch-mini-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.admin-watch-mini-stat span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.admin-watch-mini-stat strong {
+  font-size: 15px;
+  color: var(--text);
+}
+
+.admin-watch-mini-stat small {
+  font-size: 11px;
+}
+
+.admin-watch-details {
+  border-radius: 8px;
+  border: 1px solid rgba(200, 165, 103, 0.2);
+  background: rgba(0, 0, 0, 0.22);
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.admin-watch-details summary {
+  cursor: pointer;
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.admin-watch-sample-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.admin-watch-sample-list li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  padding: 3px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.admin-watch-sample-list li:last-child {
+  border-bottom: none;
+}
+
+.admin-watch-sample-list li span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.admin-watch-health-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.admin-watch-chip {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: var(--text);
+}
+
+.admin-watch-chip.is-ok {
+  border-color: rgba(74, 222, 128, 0.26);
+  color: #bbf7d0;
+}
+
+.admin-watch-chip.is-warn {
+  border-color: rgba(251, 191, 36, 0.42);
+  color: #fde68a;
+}
+
+.admin-watch-chip.is-err {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+
+.admin-watch-chip.is-info {
+  border-color: rgba(96, 165, 250, 0.4);
+  color: #bfdbfe;
+}
+
+.admin-watch-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.admin-watch-notes-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.admin-watch-notes-list li a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.admin-watch-notes-list li a:hover {
+  border-color: rgba(200, 165, 103, 0.35);
+  color: var(--gold);
+}
+
+.admin-watch-events-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.admin-watch-events-list li {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.admin-watch-event-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.admin-watch-events-list li strong {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.admin-watch-events-list li p {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.admin-watch-cmd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.admin-watch-cmd-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(200, 165, 103, 0.16);
+}
+
+.admin-watch-cmd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.admin-watch-cmd-item code {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+  color: #e2e8f0;
+  word-break: break-all;
+  line-height: 1.45;
+}
+
+.admin-mono {
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+@media (max-width: 860px) {
+  .admin-watch-kv-grid,
+  .admin-watch-stat-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 860px) {
   .admin-main {
     padding: 10px;
