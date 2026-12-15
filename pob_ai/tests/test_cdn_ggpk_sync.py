@@ -229,10 +229,10 @@ try {
   assert.match(loader.retryEvents[0], /balance\.datc64\.bundle\.bin.*404/);
   respond = missing;
   await assert.rejects(loader.fetchFile('missing.bundle.bin'), CdnTransportError);
-  assert.deepEqual(delays.splice(0), [2000, 8000, 20000, 35000]);
+  assert.deepEqual(delays.splice(0), [2000, 8000, 20000, 35000, 60000, 60000]);
   respond = () => { throw new TypeError('fetch failed', {cause: {code: 'ECONNRESET'}}); };
   await assert.rejects(loader.fetchFile('reset.bundle.bin'), CdnTransportError);
-  assert.equal(delays.splice(0).length, 4);
+  assert.equal(delays.splice(0).length, 6);
   respond = () => { throw new TypeError('fetch failed', {cause: {code: 'CERT_HAS_EXPIRED'}}); };
   await assert.rejects(loader.fetchFile('tls.bundle.bin'), e => !(e instanceof CdnTransportError));
   respond = () => new Response('denied', {status: 403});
@@ -240,6 +240,32 @@ try {
   assert.deepEqual(delays, []);
 } finally {
   await loader.close();
+}
+
+// A fresh extraction gets 600 s shared by all files, including recovered requests.
+const shared = await CdnBundleLoader.open(root, dir);
+async function recover(file, failures) {
+  respond = () => failures-- > 0 ? missing() : new Response('ok');
+  assert.equal((await shared.fetchFile(file)).toString(), 'ok');
+}
+try {
+  await recover('Folders/data/C5/balance.datc64.bundle.bin', 6);
+  await recover('Folders/data/7E/statdescriptions.bundle.bin', 6);
+  await recover('third.bundle.bin', 5);
+  await recover('fourth.bundle.bin', 4);
+  assert.equal(delays.reduce((a, b) => a + b, 0), 560000);
+  delays.length = 0;
+  respond = () => new Response('busy', {status: 503});
+  await assert.rejects(shared.fetchFile('limited.bundle.bin'), CdnTransportError);
+  // The next 35 s delay cannot fit. The remaining 10 s are still usable.
+  assert.deepEqual(delays.splice(0), [2000, 8000, 20000]);
+  await recover('last.bundle.bin', 2);
+  assert.deepEqual(delays.splice(0), [2000, 8000]);
+  respond = missing;
+  await assert.rejects(shared.fetchFile('exhausted.bundle.bin'), CdnTransportError);
+  assert.deepEqual(delays, []);
+} finally {
+  await shared.close();
 }
 """
     result = subprocess.run(
@@ -257,12 +283,16 @@ try {
         if line.startswith("CDN {")
     ]
     failed = [row for row in events if row["file"] == "missing.bundle.bin"]
-    assert len(failed) == 5
+    assert len(failed) == 7
     last = failed[-1]
     assert last["utc"].endswith("Z") and last["status"] == 404 and last["bytes"] == 8
     assert last["age"] == 21 and last["retryAfter"] == "1"
     assert last["cacheControl"] == "max-age=60"
     assert last["xCache"] == "TCP_MISS" and last["xCacheRemote"] == "TCP_HIT"
+    limited = [row for row in events if row["file"] == "limited.bundle.bin"]
+    assert [row["retryMs"] for row in limited] == [2000, 8000, 20000, None]
+    assert events[-1]["file"] == "exhausted.bundle.bin"
+    assert events[-1]["attempt"] == 1 and events[-1]["retryMs"] is None
     assert not list(tmp_path.rglob("missing.bundle.bin"))
     assert not list(tmp_path.rglob("*.tmp"))
 
@@ -270,7 +300,7 @@ try {
 @pytest.mark.parametrize(
     ("code", "diagnostic", "expected"),
     [
-        (3, "CDN_TRANSPORT: CDN transport failed after 5 attempts", 3),
+        (3, "CDN_TRANSPORT: CDN transport failed after 7 attempts", 3),
         (3, "Node runtime failure", 1),
         (2, "SCHEMA_MISMATCH: table", 1),
         (1, "CDN_TRANSPORT: not a retry signal on its own", 1),

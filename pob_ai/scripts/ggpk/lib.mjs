@@ -166,7 +166,8 @@ export class DiskBundleLoader extends BundleLoader {
 // URL 정규화 전에 검사한다. URL 파서가 '..' 또는 인코딩된 경로를 지우기 전이어야 한다.
 const CDN_ROOT = /^https:\/\/(patch-poe2\.poecdn\.com|patch\.poecdn\.com|poe\.gdn\.gamecdn\.net\/live\/patch)\/(\d+(?:\.\d+){2,6})\/?$/;
 const MAX_BUNDLE_BYTES = 256 * 1024 * 1024; // PoE 2 인덱스만 약 142 MB
-const CDN_RETRY_DELAYS_MS = [2_000, 8_000, 20_000, 35_000];
+const CDN_RETRY_DELAYS_MS = [2_000, 8_000, 20_000, 35_000, 60_000, 60_000];
+const MAX_TOTAL_RETRY_MS = 600_000;
 const CDN_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 function isRetryableCdnStatus(status, url) {
@@ -255,30 +256,9 @@ async function readCdnAttempt(url, info) {
   return { data: Buffer.concat(chunks, info.bytes) };
 }
 
-async function downloadBundle(url, file, retryEvents) {
-  let last;
-  for (let attempt = 1; ; attempt++) {
-    const info = { status: null, bytes: null };
-    const { data, reason, retryable } = await readCdnAttempt(url, info);
-    if (data) {
-      if (last) retryEvents.push(`CDN retry recovered: ${file} (retries=${attempt - 1}, last=${last})`);
-      return data;
-    }
-    const retryMs = retryable ? CDN_RETRY_DELAYS_MS[attempt - 1] ?? null : null;
-    console.warn('CDN ' + JSON.stringify({
-      utc: new Date().toISOString(), file, attempt, status: info.status, bytes: info.bytes,
-      ...cacheDiagnostics(info.headers), reason, retryMs,
-    }));
-    if (!retryable) throw new Error(`${reason}: ${file}`);
-    if (retryMs === null) {
-      throw new CdnTransportError(`CDN transport failed after ${attempt} attempts: ${file} (${reason})`);
-    }
-    last = reason;
-    await delay(retryMs);
-  }
-}
-
 export class CdnBundleLoader extends BundleLoader {
+  // 한 추출에서 모든 파일의 재시도 대기 시간을 합산한다. 전송 시간은 제외한다.
+  #remainingRetryMs = MAX_TOTAL_RETRY_MS;
   retryEvents = [];
 
   constructor(baseUrl, cacheDir) {
@@ -308,10 +288,39 @@ export class CdnBundleLoader extends BundleLoader {
       throw new Error('Invalid CDN bundle path');
     }
     const url = this.cdnUrl + 'Bundles2/' + name;
-    const download = () => downloadBundle(url, name, this.retryEvents);
+    const download = () => this.#downloadBundle(url, name);
     const bytes = this.cacheDir ? await this.#cachedBundle(name, download) : await download();
     if (index) this.indexSha256 = createHash('sha256').update(bytes).digest('hex');
     return bytes;
+  }
+
+  async #downloadBundle(url, file) {
+    let last;
+    for (let attempt = 1; ; attempt++) {
+      const info = { status: null, bytes: null };
+      const { data, reason, retryable } = await readCdnAttempt(url, info);
+      if (data) {
+        if (last) this.retryEvents.push(`CDN retry recovered: ${file} (retries=${attempt - 1}, last=${last})`);
+        return data;
+      }
+      const nextMs = retryable ? CDN_RETRY_DELAYS_MS[attempt - 1] ?? null : null;
+      const overBudget = nextMs !== null && nextMs > this.#remainingRetryMs;
+      const retryMs = overBudget ? null : nextMs;
+      console.warn('CDN ' + JSON.stringify({
+        utc: new Date().toISOString(), file, attempt, status: info.status, bytes: info.bytes,
+        ...cacheDiagnostics(info.headers), reason, retryMs,
+      }));
+      if (!retryable) throw new Error(`${reason}: ${file}`);
+      if (overBudget) {
+        throw new CdnTransportError(`CDN retry wait limit reached: ${file} (${reason})`);
+      }
+      if (retryMs === null) {
+        throw new CdnTransportError(`CDN transport failed after ${attempt} attempts: ${file} (${reason})`);
+      }
+      this.#remainingRetryMs -= retryMs;
+      last = reason;
+      await delay(retryMs);
+    }
   }
 
   async #cachedBundle(name, download) {
