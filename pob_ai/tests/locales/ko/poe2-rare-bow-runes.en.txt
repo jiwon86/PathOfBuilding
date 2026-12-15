@@ -1,0 +1,13 @@
+Item Class: Bows
+Rarity: Rare
+Rare Item
+Warmonger Bow
+--------
+Sockets: S S S
+--------
+Item Level: 81
+--------
+Adds 9 to 15 Cold Damage (rune)
+Leeches 5% of Physical Damage as Life (rune)
+Bonded: 5% increased maximum Life (rune)
+Bonded: 30% increased Freeze Buildup (rune)

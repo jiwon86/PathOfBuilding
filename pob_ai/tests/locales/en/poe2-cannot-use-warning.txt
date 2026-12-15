@@ -1,0 +1,8 @@
+You cannot use this item. Its stats will be ignored
+--------
+Item Class: Rings
+Rarity: Rare
+Death Knot
+Ruby Ring
+--------
++37 to maximum Life

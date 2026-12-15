@@ -1,7 +1,7 @@
 // PoE1 · PoE2 공식 한국어 사전 자동 동기화 + O(1) 스탯 템플릿 치환 + 임시 기계번역 캐시 컨텍스트
 
 import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
-import { api } from "./api";
+import { api, formatApiError } from "./api";
 import {
   applyKoreanTemplate,
   cleanStatForLookup,
@@ -12,7 +12,15 @@ import {
   stripTrailingDot,
   type CompiledPack,
 } from "./gameI18nTables";
-import { useI18n } from "./i18n";
+import { useI18n, type LocaleId } from "./i18n";
+import {
+  PackRequestSequenceGuard,
+  canLoadGamePackLocale,
+  gamePackCacheKey,
+  isValidGamePackForSlot,
+  resolvePackLocale,
+  type GamePackCacheKey,
+} from "./locales/gamePackCache";
 import type { GameId, GameLocalizationPack, TreeLayoutNode } from "./types";
 
 export type TranslationOrigin = "official" | "mt" | "en";
@@ -73,7 +81,7 @@ interface GameI18nContextValue {
   packs: Partial<Record<GameId, GameLocalizationPack>>;
   loadingGame: Partial<Record<GameId, boolean>>;
   errorGame: Partial<Record<GameId, string | null>>;
-  ensurePack: (game: GameId, refresh?: boolean) => Promise<void>;
+  ensurePack: (game: GameId, refresh?: boolean, targetLocale?: LocaleId) => Promise<void>;
   translateClass: (game: GameId, name?: string | null) => TranslatedText;
   translateGem: (game: GameId, name: string) => TranslatedText;
   translateItemName: (game: GameId, name: string) => TranslatedText;
@@ -120,55 +128,108 @@ const GameI18nContext = createContext<GameI18nContextValue>({
 });
 
 export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { isKo } = useI18n();
-  // 새 사전 응답만 컴파일한다. 다른 게임의 사전 도착이나 언어 전환으로 재컴파일하지 않는다.
-  const installed = useRef<Partial<Record<GameId, CompiledPack>>>({});
-  const [compiled, setCompiled] = useState(installed.current);
-  const packs = useMemo(() => ({ poe1: compiled.poe1?.pack, poe2: compiled.poe2?.pack }), [compiled]);
-  const [loadingGame, setLoadingGame] = useState<Partial<Record<GameId, boolean>>>({});
-  const [errorGame, setErrorGame] = useState<Partial<Record<GameId, string | null>>>({});
+  const { lang, isKo } = useI18n();
+  const activePackLocale = resolvePackLocale(lang);
+  // `${game}:${locale}` 단위로 컴파일된 사전을 격리 캐시해 언어 전환 시 교차 오염을 차단한다.
+  const installed = useRef<Partial<Record<GamePackCacheKey, CompiledPack>>>({});
+  const [compiledByKey, setCompiledByKey] = useState<Partial<Record<GamePackCacheKey, CompiledPack>>>(
+    installed.current,
+  );
+  const [loadingByKey, setLoadingByKey] = useState<Partial<Record<GamePackCacheKey, boolean>>>({});
+  // 원본 오류 객체를 보관하고 표시 시점의 현재 언어로 포맷해 요청 도중 언어 전환 시 잔여 영문/한글 오류를 막는다.
+  const [errorCauseByKey, setErrorCauseByKey] = useState<Partial<Record<GamePackCacheKey, unknown>>>({});
   const [mtMap, setMtMap] = useState<Record<string, string>>({});
   const mtMapRef = useRef<Record<string, string>>({});
   mtMapRef.current = mtMap;
   const mtInflightRef = useRef<Map<string, Promise<{ ok: boolean; error?: string }>>>(new Map());
-  const inflightRef = useRef<Partial<Record<GameId, Promise<void>>>>({});
+  const inflightRef = useRef<Map<GamePackCacheKey, Promise<void>>>(new Map());
+  const seqGuardRef = useRef(new PackRequestSequenceGuard());
+
+  // 활성 언어 슬롯의 팩·로딩·오류만 기존 GameId 뷰로 투영한다.
+  const compiled = useMemo<Partial<Record<GameId, CompiledPack>>>(
+    () => ({
+      poe1: compiledByKey[gamePackCacheKey("poe1", activePackLocale)],
+      poe2: compiledByKey[gamePackCacheKey("poe2", activePackLocale)],
+    }),
+    [compiledByKey, activePackLocale],
+  );
+  const packs = useMemo(
+    () => ({ poe1: compiled.poe1?.pack, poe2: compiled.poe2?.pack }),
+    [compiled],
+  );
+  const loadingGame = useMemo<Partial<Record<GameId, boolean>>>(
+    () => ({
+      poe1: Boolean(loadingByKey[gamePackCacheKey("poe1", activePackLocale)]),
+      poe2: Boolean(loadingByKey[gamePackCacheKey("poe2", activePackLocale)]),
+    }),
+    [loadingByKey, activePackLocale],
+  );
+  const errorGame = useMemo<Partial<Record<GameId, string | null>>>(() => {
+    const formatSlotError = (cause: unknown): string | null => {
+      if (cause == null) return null;
+      if (cause === "invalid_pack_format") {
+        return isKo
+          ? "언어 사전 응답 형식을 확인할 수 없습니다."
+          : "Could not verify the localization pack response.";
+      }
+      return formatApiError(cause, isKo);
+    };
+    return {
+      poe1: formatSlotError(errorCauseByKey[gamePackCacheKey("poe1", activePackLocale)]),
+      poe2: formatSlotError(errorCauseByKey[gamePackCacheKey("poe2", activePackLocale)]),
+    };
+  }, [errorCauseByKey, activePackLocale, isKo]);
 
   const ensurePack = useCallback(
-    async (game: GameId, refresh = false) => {
-      if (inflightRef.current[game]) return inflightRef.current[game];
-      if (!refresh && installed.current[game]) return;
-      setLoadingGame((prev) => ({ ...prev, [game]: true }));
-      setErrorGame((prev) => ({ ...prev, [game]: null }));
+    async (game: GameId, refresh = false, targetLocale?: LocaleId) => {
+      const packLocale = resolvePackLocale(lang, targetLocale);
+      if (!canLoadGamePackLocale(packLocale)) return;
+      const cacheKey = gamePackCacheKey(game, packLocale);
+      if (!refresh) {
+        const pending = inflightRef.current.get(cacheKey);
+        if (pending) return pending;
+        if (installed.current[cacheKey]) return;
+      }
+      const reqSeq = seqGuardRef.current.begin(cacheKey);
+      setLoadingByKey((prev) => ({ ...prev, [cacheKey]: true }));
+      setErrorCauseByKey((prev) => ({ ...prev, [cacheKey]: null }));
       const req = api
-        .localizationPack(game, refresh)
+        .localizationPack(game, refresh, packLocale)
         .then((pack) => {
-          if (pack.game !== game || pack.lang !== "ko" || !Array.isArray(pack.sources)) {
-            throw new Error("한국어 사전 응답을 확인할 수 없습니다.");
+          if (!seqGuardRef.current.isLatest(cacheKey, reqSeq)) return;
+          if (!isValidGamePackForSlot(pack, game, packLocale)) {
+            setErrorCauseByKey((prev) => ({ ...prev, [cacheKey]: "invalid_pack_format" }));
+            return;
           }
-          installed.current = { ...installed.current, [game]: compilePack(pack) };
-          setCompiled(installed.current);
+          installed.current = { ...installed.current, [cacheKey]: compilePack(pack) };
+          setCompiledByKey(installed.current);
         })
         .catch((err) => {
-          setErrorGame((prev) => ({
+          if (!seqGuardRef.current.isLatest(cacheKey, reqSeq)) return;
+          setErrorCauseByKey((prev) => ({
             ...prev,
-            [game]: err instanceof Error ? err.message : String(err),
+            [cacheKey]: err,
           }));
         })
         .finally(() => {
-          setLoadingGame((prev) => ({ ...prev, [game]: false }));
-          delete inflightRef.current[game];
+          if (seqGuardRef.current.isLatest(cacheKey, reqSeq)) {
+            setLoadingByKey((prev) => ({ ...prev, [cacheKey]: false }));
+            if (inflightRef.current.get(cacheKey) === req) {
+              inflightRef.current.delete(cacheKey);
+            }
+          }
         });
-      inflightRef.current[game] = req;
+      inflightRef.current.set(cacheKey, req);
       return req;
     },
-    [],
+    [lang],
   );
 
   const lookupMt = useCallback(
     (game: GameId, original: string): string | undefined => {
-      return mtMap[`${game}:${original}`];
+      return mtMap[`${game}:${activePackLocale}:${original}`];
     },
-    [mtMap],
+    [mtMap, activePackLocale],
   );
 
   const translateClass = useCallback(
@@ -501,18 +562,26 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const requestTempTranslate = useCallback(
     async (game: GameId, texts: string[]): Promise<{ ok: boolean; error?: string }> => {
-      if (!installed.current[game] || inflightRef.current[game]) {
+      // 임시 기계번역 엔드포인트는 현재 한국어 전용이다.
+      if (lang !== "ko") {
+        return {
+          ok: false,
+          error: "Temporary machine translation is currently available for Korean only.",
+        };
+      }
+      const cacheKey = gamePackCacheKey(game, "ko");
+      if (!installed.current[cacheKey] || inflightRef.current.has(cacheKey)) {
         return { ok: false, error: "공식 번역이 로드된 뒤 다시 시도해 주세요." };
       }
       const unique = Array.from(
         new Set(
           texts
             .map((s) => s.trim())
-            .filter((s) => s.length > 0 && !mtMapRef.current[`${game}:${s}`]),
+            .filter((s) => s.length > 0 && !mtMapRef.current[`${game}:ko:${s}`]),
         ),
       ).sort();
       if (unique.length === 0) return { ok: true };
-      const reqKey = `${game}\u0000${unique.join("\u0000")}`;
+      const reqKey = `${game}:ko\u0000${unique.join("\u0000")}`;
       const existing = mtInflightRef.current.get(reqKey);
       if (existing) return existing;
 
@@ -523,7 +592,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           setMtMap((prev) => {
             const next = { ...prev };
             for (const [en, ko] of Object.entries(res.translations ?? {})) {
-              if (en && ko) next[`${game}:${en}`] = ko;
+              if (en && ko) next[`${game}:ko:${en}`] = ko;
             }
             mtMapRef.current = next;
             return next;
@@ -532,7 +601,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         } catch (err) {
           return {
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: formatApiError(err, true),
           };
         } finally {
           mtInflightRef.current.delete(reqKey);
@@ -541,7 +610,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       mtInflightRef.current.set(reqKey, run);
       return run;
     },
-    [],
+    [lang],
   );
 
   const value: GameI18nContextValue = {

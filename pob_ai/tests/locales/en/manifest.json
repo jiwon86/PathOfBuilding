@@ -1,0 +1,49 @@
+{
+  "folder": "en",
+  "samples": [
+    {
+      "id": "poe2-pob-rare-ring",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-pob-rare-ring.txt",
+      "english": "poe2-pob-rare-ring.en.txt",
+      "expect": {
+        "detectedLang": "en",
+        "status": "ok"
+      }
+    },
+    {
+      "id": "poe2-rare-ring",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-rare-ring.txt",
+      "english": "poe2-rare-ring.en.txt",
+      "expect": {
+        "detectedLang": "en",
+        "status": "ok"
+      }
+    },
+    {
+      "id": "poe2-cannot-use-warning",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-cannot-use-warning.txt",
+      "english": "poe2-cannot-use-warning.en.txt",
+      "expect": {
+        "detectedLang": "en",
+        "status": "ok"
+      }
+    },
+    {
+      "id": "poe1-unique-diacritic",
+      "game": "poe1",
+      "source": "constructed",
+      "clipboard": "poe1-unique-diacritic.txt",
+      "english": "poe1-unique-diacritic.en.txt",
+      "expect": {
+        "detectedLang": "en",
+        "status": "ok"
+      }
+    }
+  ]
+}

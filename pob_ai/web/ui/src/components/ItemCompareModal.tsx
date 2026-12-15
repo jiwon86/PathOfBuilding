@@ -11,6 +11,11 @@ import {
   formatItemNormalizationError,
 } from "../api";
 import { useI18n } from "../i18n";
+import {
+  detectUnsupportedClipboardLocale,
+  normalizeLocaleCode,
+  type LocaleId,
+} from "../locales/registry";
 import type {
   BuildState,
   ClipboardNormalizationReport,
@@ -146,8 +151,10 @@ function extractNormalizationFromError(err: unknown): ClipboardNormalizationRepo
   if (!norm || typeof norm !== "object") return null;
   const rec = norm as Record<string, unknown>;
   if (rec.status !== "ok" && rec.status !== "partial" && rec.status !== "blocked") return null;
+  const detectedRaw = typeof rec.detectedLang === "string" ? rec.detectedLang.trim() : "";
+  const detectedLang = detectedRaw ? (normalizeLocaleCode(detectedRaw) ?? "unknown") : "unknown";
   return {
-    detectedLang: rec.detectedLang === "ko" ? "ko" : "en",
+    detectedLang,
     usedStatBridge: typeof rec.usedStatBridge === "boolean" ? rec.usedStatBridge : undefined,
     status: rec.status,
     copyMode:
@@ -300,7 +307,11 @@ export const ItemCompareModal: React.FC<Props> = ({
   const [result, setResult] = useState<ItemCompareResponse | null>(null);
   const [slotsResult, setSlotsResult] = useState<ItemCompareSlotsResponse | null>(null);
   const [blockedNorm, setBlockedNorm] = useState<ClipboardNormalizationReport | null>(null);
-  const [editorInvalidKind, setEditorInvalidKind] = useState<"single_mod" | "partial" | null>(null);
+  const [editorInvalidKind, setEditorInvalidKind] = useState<
+    | { kind: "single_mod" | "partial" }
+    | { kind: "unsupported_language"; detectedLang: LocaleId | "unknown" }
+    | null
+  >(null);
   const [verifiedEquipRaw, setVerifiedEquipRaw] = useState<string | null>(null);
   const [comparedText, setComparedText] = useState<string | null>(null);
   const [comparedRevision, setComparedRevision] = useState<number | null>(null);
@@ -507,11 +518,16 @@ export const ItemCompareModal: React.FC<Props> = ({
         setArtUrl(null);
         setRawEditorOpen(true);
         if (trimmed) {
-          const nonEmptyLines = trimmed
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter((line) => line.length > 0 && !/^-+$/.test(line));
-          setEditorInvalidKind(nonEmptyLines.length <= 1 ? "single_mod" : "partial");
+          const unsupportedLang = detectUnsupportedClipboardLocale(trimmed);
+          if (unsupportedLang) {
+            setEditorInvalidKind({ kind: "unsupported_language", detectedLang: unsupportedLang });
+          } else {
+            const nonEmptyLines = trimmed
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0 && !/^-+$/.test(line));
+            setEditorInvalidKind({ kind: nonEmptyLines.length <= 1 ? "single_mod" : "partial" });
+          }
         } else {
           setEditorInvalidKind(null);
         }
@@ -852,15 +868,24 @@ export const ItemCompareModal: React.FC<Props> = ({
               {editorInvalidKind && (
                 <div className="error-banner item-cmp-error" role="alert">
                   <span>
-                    {editorInvalidKind === "single_mod"
-                      ? t(
-                          "옵션 한 줄만으로는 시세 판단이나 장비 비교를 할 수 없습니다. 인게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 붙여넣어 주세요.",
-                          "A single modifier line cannot be price-checked or compared. Hover over the item in game and press Ctrl+C or Ctrl+Alt+C to copy the full item.",
-                        )
-                      : t(
-                          "아이템 종류·희귀도 헤더가 빠져 있어 인게임 전체 복사로 인식하지 못했습니다. 게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요.",
-                          "The item class and rarity header is missing. Hover over the item in game and copy the full tooltip with Ctrl+C or Ctrl+Alt+C.",
-                        )}
+                    {editorInvalidKind.kind === "unsupported_language"
+                      ? formatItemNormalizationError(
+                          {
+                            blockCategory: "unsupported_language",
+                            detectedLang: editorInvalidKind.detectedLang,
+                          },
+                          isKo,
+                          "compare",
+                        ).message
+                      : editorInvalidKind.kind === "single_mod"
+                        ? t(
+                            "옵션 한 줄만으로는 시세 판단이나 장비 비교를 할 수 없습니다. 인게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 붙여넣어 주세요.",
+                            "A single modifier line cannot be price-checked or compared. Hover over the item in game and press Ctrl+C or Ctrl+Alt+C to copy the full item.",
+                          )
+                        : t(
+                            "아이템 종류·희귀도 헤더가 빠져 있어 인게임 전체 복사로 인식하지 못했습니다. 게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요.",
+                            "The item class and rarity header is missing. Hover over the item in game and copy the full tooltip with Ctrl+C or Ctrl+Alt+C.",
+                          )}
                   </span>
                 </div>
               )}
@@ -890,7 +915,7 @@ export const ItemCompareModal: React.FC<Props> = ({
           {activeView === "price" && parsed && decision && (
             <ItemDecisionCard
               game={state.game}
-              lang={lang}
+              lang={isKo ? "ko" : "en"}
               parsed={parsed}
               decision={decision}
               artUrl={artUrl ?? result?.item.iconUrl ?? null}
@@ -928,7 +953,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                 <div className={`item-cmp-result ${stale || loading ? "is-stale" : ""}`}>
                   {hasMultiSlotTopBar && slotsResult ? (
                     <SlotImpactGrid
-                      lang={lang}
+                      lang={isKo ? "ko" : "en"}
                       entries={slotsResult.results}
                       activeSlot={result.slot}
                       onSelectSlot={handleSelectSlot}

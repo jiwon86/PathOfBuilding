@@ -18,11 +18,50 @@ from pob_ai.games import GameId
 from .db_store import DbStore, DbUnavailableError
 from .i18n_bundle import DEFAULT_BUNDLE_DIR, I18nBundle
 from .item_flavour import lookup_unique_flavour
+from .locales.registry import (
+    REGISTERED_LOCALES,
+    UNREGISTERED_CLIPBOARD_HEADERS,
+    get_language_pack,
+    is_capability_enabled,
+)
 from .pobbin import WebInputError
 
 NORMALIZER_RELEASE = "norm-" + sha256(Path(__file__).read_bytes()).hexdigest()[:12]
 
 _HANGUL = re.compile("[가-힣ㄱ-ㅎㅏ-ㅣ]")
+# 이 모듈이 문법을 가진 클립보드 언어. 레지스트리가 다른 언어의 클립보드를
+# 열려면 그 언어의 문법을 먼저 여기에 더해야 한다.
+CLIPBOARD_GRAMMARS = frozenset({"en", "ko"})
+
+
+def _header_languages() -> dict[str, str]:
+    """공식 클래스·희귀도 라벨 → 언어 코드. 등록되지 않은 클라이언트 언어는 unknown이다.
+
+    라벨(ClientStrings의 ItemDisplayStringClass·Rarity)은 언어팩 레지스트리가 소유한다.
+    한 라벨이 두 언어를 가리키면 판별이 모호하므로 시작할 때 실패한다.
+    """
+    sources = [
+        *(
+            (code, get_language_pack(code).CLIPBOARD_HEADERS)
+            for code in REGISTERED_LOCALES
+        ),
+        *(("unknown", headers) for headers in UNREGISTERED_CLIPBOARD_HEADERS.values()),
+    ]
+    languages: dict[str, str] = {}
+    for code, headers in sources:
+        for label in headers:
+            if languages.setdefault(label, code) != code:
+                raise ValueError(f"클립보드 헤더 {label!r}가 여러 언어에 있습니다")
+    return languages
+
+
+# 헤더가 없는 부분 복사는 문자 체계로 가른다.
+_HEADER_LANGUAGES = _header_languages()
+# 클라이언트 보안 검사와 같은 범위: 착용 불가 경고·구분선 뒤의 헤더까지 본다.
+_HEADER_SCAN_LINES = 6
+_HEADER_LABEL = re.compile(r"([^:：]{1,40})[:：]")
+_KANA = re.compile("[ぁ-ゖァ-ヺｦ-ﾝ]")
+_CYRILLIC = re.compile("[Ѐ-ԯ]")
 _CLASS = re.compile(r"(?:아이템 (?:종류|유형|클래스)|Item Class):\s*(.+)")
 _RARITY = re.compile(r"(?:아이템 희귀도|희귀도|아이템 등급|Rarity):\s*(.+)")
 _RARITIES = {"일반": "Normal", "마법": "Magic", "희귀": "Rare", "고유": "Unique"}
@@ -819,6 +858,69 @@ def _result(
         result["copyMode"] = "advanced" if advanced else "basic"
         result["blockCategory"] = block_category
     return result
+
+
+def _header_language(lines: Sequence[str]) -> str | None:
+    """앞쪽 줄의 공식 클래스·희귀도 라벨이 가리키는 언어.
+
+    영문 라벨이 먼저 나와도 범위 안의 비영문 라벨이 이긴다.
+    """
+    filled = (s.strip() for s in lines if s.strip())
+    found: list[str] = []
+    for _, text in zip(range(_HEADER_SCAN_LINES), filled):
+        if label := _HEADER_LABEL.match(text):
+            if code := _HEADER_LANGUAGES.get(label[1].strip()):
+                found.append(code)
+    return next((c for c in found if c != "en"), found[0] if found else None)
+
+
+def _is_latin(char: str) -> bool:
+    # 영문 고유 이름의 발음 구별 기호(Mjölner 등)는 라틴 문자로 둔다.
+    return char < "ɐ" or "Ḁ" <= char <= "ỿ"
+
+
+def _foreign_script(raw: str) -> str | None:
+    """영문 클라이언트가 쓰지 않는 문자 체계를 언어 코드로 돌려준다."""
+    if raw.isascii():
+        return None
+    if _KANA.search(raw):
+        return "ja"
+    if _CYRILLIC.search(raw):
+        return "ru"
+    # 한자만으로는 일본어와 중국어를 가를 수 없고, 그 밖의 문자는 등록된 언어가 아니다.
+    if any(c.isalpha() and not _is_latin(c) for c in raw):
+        return "unknown"
+    return None
+
+
+def detect_clipboard_language(raw: str) -> str:
+    """게임 클라이언트 언어: "en", "ko", "ja", "zh-tw", "ru" 또는 "unknown".
+
+    영문이 아닌 공식 헤더가 가장 강한 근거다(한글 메모가 섞여도 그 언어다).
+    영문 헤더는 한국어 문법도 받아들이므로 언어를 정하지 않는다. 그다음 한글이
+    한 글자라도 있으면 한국어 문법이 해석하고, 해석하지 못한 줄은 그 안에서
+    차단한다. 영문은 다른 언어의 헤더도 문자 체계도 없을 때만이다.
+    """
+    if not raw.strip():
+        return "unknown"
+    header = _header_language(raw.splitlines())
+    if header is not None and header != "en":
+        return header
+    if _HANGUL.search(raw):
+        return "ko"
+    return _foreign_script(raw) or "en"
+
+
+def _unsupported_language(lang: str, lines: Sequence[str]) -> dict[str, Any]:
+    reason = "지원하지 않는 게임 언어입니다"
+    return _result(
+        lang,
+        [
+            _line(s, None, "unknown", reason) if s.strip() else _line(s, "")
+            for s in lines
+        ],
+        block_category="unsupported_language",
+    )
 
 
 class _KoreanItem:
@@ -1734,42 +1836,48 @@ class ItemClipboardNormalizer:
             return _result(
                 "unknown", [_line(s, None, "unknown", "빈 입력입니다") for s in lines]
             )
-        if not _HANGUL.search(raw):
-            # 영문 PoE 2 착용 불가 경고 줄 + 직후 구분선(`--------`)만 있을 때 PoB 엔진이 이름으로 오인하지 않도록 제거한다.
-            has_warning = any(_CANNOT_USE.fullmatch(s.strip()) for s in lines[:6])
-            if has_warning or (game == "poe2" and "(Max Level " in raw):
-                cleaned_lines: list[dict[str, Any]] = []
-                out_raw: list[str] = []
-                skip_next_sep = False
-                for s, original in zip(lines, raw.splitlines(keepends=True)):
-                    st = s.strip()
-                    if has_warning and _CANNOT_USE.fullmatch(st):
-                        cleaned_lines.append(_line(s, ""))
-                        skip_next_sep = True
-                        continue
-                    if skip_next_sep and re.fullmatch(r"-{4,}", st):
-                        cleaned_lines.append(_line(s, ""))
-                        skip_next_sep = False
-                        continue
-                    if st:
-                        skip_next_sep = False
-                    grant = _capped_grant(st) if game == "poe2" else None
-                    normalized = s.replace(st, grant, 1) if grant else s
-                    cleaned_lines.append(_line(s, normalized))
-                    out_raw.append(normalized + original[len(s) :])
-                if not any(line.strip() for line in out_raw):
-                    return _result(
-                        "en",
-                        [
-                            _line(s, None, "unknown", "희귀도와 베이스가 없습니다")
-                            for s in lines
-                        ],
-                        block_category="header_missing",
-                    )
-                return _result("en", cleaned_lines, "".join(out_raw))
-            # Preserve native English PoB syntax, whitespace and line endings.
-            return _result("en", [_line(s, s) for s in lines], raw)
-        return _KoreanItem(self._catalog(game), lines).parse()
+        lang = detect_clipboard_language(raw)
+        if not is_capability_enabled(lang, "clipboard"):
+            return _unsupported_language(lang, lines)
+        if lang not in CLIPBOARD_GRAMMARS:
+            # 레지스트리가 연 언어라도 문법이 없으면 영문으로 넘기지 않는다.
+            raise LookupError(f"{lang} 클립보드 문법이 없습니다")
+        if lang == "ko":
+            return _KoreanItem(self._catalog(game), lines).parse()
+        # 영문 PoE 2 착용 불가 경고 줄 + 직후 구분선(`--------`)만 있을 때 PoB 엔진이 이름으로 오인하지 않도록 제거한다.
+        has_warning = any(_CANNOT_USE.fullmatch(s.strip()) for s in lines[:6])
+        if has_warning or (game == "poe2" and "(Max Level " in raw):
+            cleaned_lines: list[dict[str, Any]] = []
+            out_raw: list[str] = []
+            skip_next_sep = False
+            for s, original in zip(lines, raw.splitlines(keepends=True)):
+                st = s.strip()
+                if has_warning and _CANNOT_USE.fullmatch(st):
+                    cleaned_lines.append(_line(s, ""))
+                    skip_next_sep = True
+                    continue
+                if skip_next_sep and re.fullmatch(r"-{4,}", st):
+                    cleaned_lines.append(_line(s, ""))
+                    skip_next_sep = False
+                    continue
+                if st:
+                    skip_next_sep = False
+                grant = _capped_grant(st) if game == "poe2" else None
+                normalized = s.replace(st, grant, 1) if grant else s
+                cleaned_lines.append(_line(s, normalized))
+                out_raw.append(normalized + original[len(s) :])
+            if not any(line.strip() for line in out_raw):
+                return _result(
+                    "en",
+                    [
+                        _line(s, None, "unknown", "희귀도와 베이스가 없습니다")
+                        for s in lines
+                    ],
+                    block_category="header_missing",
+                )
+            return _result("en", cleaned_lines, "".join(out_raw))
+        # Preserve native English PoB syntax, whitespace and line endings.
+        return _result("en", [_line(s, s) for s in lines], raw)
 
     def normalize_affix_item(self, game: GameId, raw: str) -> AffixItem | None:
         """Resolve ordinary PoE2 rare affixes for subsequent engine validation."""

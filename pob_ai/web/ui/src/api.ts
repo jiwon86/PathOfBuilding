@@ -1,5 +1,6 @@
 // 백엔드 Starlette REST + SSE API 클라이언트
 
+import { formatDetectedLocaleName, type LocaleId } from "./locales/registry.ts";
 import type { CraftCandidatesResponse } from "./overlay/craftUpside";
 import type {
   AdminAuthStatus,
@@ -157,6 +158,7 @@ export function formatItemNormalizationError(
   const norm =
     rawNorm && typeof rawNorm === "object"
       ? (rawNorm as {
+          detectedLang?: unknown;
           unresolvedLines?: unknown;
           reasonCode?: unknown;
           blockCategory?: unknown;
@@ -180,6 +182,19 @@ export function formatItemNormalizationError(
   const actionKo = context === "compare" ? "비교를 중단했습니다" : "장착을 중단했습니다";
   const actionEn = context === "compare" ? "comparison was stopped" : "equipping was stopped";
 
+  if (category === "unsupported_language") {
+    const langLabel = formatDetectedLocaleName(norm?.detectedLang, isKo);
+    return {
+      message: isKo
+        ? langLabel
+          ? `${langLabel} 게임 클라이언트에서 복사한 아이템은 아직 지원하지 않아 ${actionKo}. 현재는 한국어·영어 클라이언트 복사본만 지원합니다.`
+          : `현재 지원하지 않는 언어의 게임 클라이언트에서 복사한 아이템이라 ${actionKo}. 현재는 한국어·영어 클라이언트 복사본만 지원합니다.`
+        : langLabel
+          ? `Items copied from the ${langLabel} game client are not supported yet, so ${actionEn}. Currently only Korean and English client copies are supported.`
+          : `Items copied from an unsupported game client language cannot be parsed yet, so ${actionEn}. Currently only Korean and English client copies are supported.`,
+      lines,
+    };
+  }
   if (category === "header_missing") {
     return {
       message: isKo
@@ -1464,9 +1479,9 @@ export const api = {
       body: JSON.stringify({ variantId, name }),
     }),
 
-  localizationPack: (game: GameId, refresh = false) =>
+  localizationPack: (game: GameId, refresh = false, locale: LocaleId = "ko") =>
     requestJson<GameLocalizationPack>(
-      `/api/i18n/${encodeURIComponent(game)}/ko${refresh ? "?refresh=1" : ""}`,
+      `/api/i18n/${encodeURIComponent(game)}/${encodeURIComponent(locale)}${refresh ? "?refresh=1" : ""}`,
       { cache: refresh ? "reload" : "no-cache" },
     ),
 
@@ -1480,11 +1495,13 @@ export const api = {
       body: JSON.stringify({ game, texts }),
     }),
 
-  getSinCommands: (game: GameId, lang: "ko" | "en", signal?: AbortSignal) =>
-    requestJson<SinCommandsResponse>(
-      `/api/sin/commands?game=${encodeURIComponent(game)}&lang=${encodeURIComponent(lang)}`,
+  getSinCommands: (game: GameId, lang: LocaleId, signal?: AbortSignal) => {
+    const apiLang = lang === "ko" ? "ko" : "en";
+    return requestJson<SinCommandsResponse>(
+      `/api/sin/commands?game=${encodeURIComponent(game)}&lang=${encodeURIComponent(apiLang)}`,
       { signal },
-    ),
+    );
+  },
 
   askSin: (sid: string, body: SinAskRequest, signal?: AbortSignal) =>
     requestJson<SinAskResponse>(`/api/sessions/${encodeURIComponent(sid)}/sin/ask`, {

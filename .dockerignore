@@ -33,6 +33,9 @@ pob_ai/**
 !pob_ai/web/
 pob_ai/web/**
 !pob_ai/web/*.py
+!pob_ai/web/locales/
+pob_ai/web/locales/**
+!pob_ai/web/locales/**/*.py
 !pob_ai/web/requirements.txt
 !pob_ai/web/data/
 pob_ai/web/data/**

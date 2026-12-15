@@ -1,0 +1,111 @@
+{
+  "folder": "ko",
+  "samples": [
+    {
+      "id": "poe2-rare-ring-normal",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-rare-ring-normal.txt",
+      "english": "poe2-rare-ring-normal.en.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "ok"
+      }
+    },
+    {
+      "id": "poe1-rare-ring-normal",
+      "game": "poe1",
+      "source": "constructed",
+      "clipboard": "poe1-rare-ring-normal.txt",
+      "english": "poe1-rare-ring-normal.en.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "ok"
+      }
+    },
+    {
+      "id": "poe2-rare-ring-advanced",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-rare-ring-advanced.txt",
+      "english": "poe2-rare-ring-advanced.en.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "ok"
+      },
+      "requiresDb": true
+    },
+    {
+      "id": "poe2-unique-amulet",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-unique-amulet.txt",
+      "english": "poe2-unique-amulet.en.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "ok"
+      },
+      "requiresDb": true
+    },
+    {
+      "id": "poe2-magic-ring",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-magic-ring.txt",
+      "english": "poe2-magic-ring.en.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "ok"
+      },
+      "requiresDb": true
+    },
+    {
+      "id": "poe2-rare-bow-runes",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-rare-bow-runes.txt",
+      "english": "poe2-rare-bow-runes.en.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "ok"
+      },
+      "requiresDb": true
+    },
+    {
+      "id": "poe1-normal-quarterstaff",
+      "game": "poe1",
+      "source": "constructed",
+      "clipboard": "poe1-normal-quarterstaff.txt",
+      "english": "poe1-normal-quarterstaff.en.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "ok"
+      },
+      "requiresDb": true
+    },
+    {
+      "id": "poe2-single-mod-line",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-single-mod-line.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "blocked",
+        "blockCategory": "single_mod_line",
+        "reasonCode": "single_mod_line"
+      }
+    },
+    {
+      "id": "poe2-partial-ring",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-partial-ring.txt",
+      "expect": {
+        "detectedLang": "ko",
+        "status": "blocked",
+        "blockCategory": "partial_item_copy",
+        "reasonCode": "partial_item_copy"
+      }
+    }
+  ]
+}

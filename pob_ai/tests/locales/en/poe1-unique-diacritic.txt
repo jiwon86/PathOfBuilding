@@ -1,0 +1,6 @@
+Item Class: One Hand Maces
+Rarity: Unique
+Mjölner
+Gavel
+--------
+Item Level: 80

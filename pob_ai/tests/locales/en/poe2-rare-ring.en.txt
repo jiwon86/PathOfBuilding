@@ -1,0 +1,9 @@
+Item Class: Rings
+Rarity: Rare
+Death Knot
+Ruby Ring
+--------
+Item Level: 83
+--------
++37 to maximum Life
++23% to Cold Resistance

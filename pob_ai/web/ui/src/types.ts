@@ -1,5 +1,7 @@
 // 웹 PoB 프론트엔드 공용 타입 정의 (백엔드 Starlette API & Codex Track A 계약 정합)
 
+import type { LocaleId } from "./locales/registry";
+
 export type GameId = "poe1" | "poe2";
 export type GameSelection = "auto" | GameId;
 
@@ -365,8 +367,10 @@ export interface ClipboardNormalizationLine {
   reason?: string | null;
 }
 
+export type DetectedClipboardLang = LocaleId | "unknown";
+
 export interface ClipboardNormalizationReport {
-  detectedLang: "ko" | "en";
+  detectedLang: DetectedClipboardLang;
   usedStatBridge?: boolean;
   status: "ok" | "partial" | "blocked";
   copyMode?: "advanced" | "basic";
@@ -1205,7 +1209,7 @@ export interface RecommendJobSnapshot {
 
 export interface GameLocalizationPack {
   game: GameId;
-  lang: "ko";
+  lang: LocaleId;
   updatedAt: number;
   sources: string[];
   unavailableSources?: string[];
@@ -1453,7 +1457,7 @@ export interface GameKeywordsPack {
 
 export interface SinAskRequest {
   prompt: string;
-  lang?: "ko" | "en";
+  lang?: LocaleId;
   focus?: "auto" | "dps" | "ehp" | "balanced" | "sustain";
   source?: "user" | "chip" | "slash";
   intervalSec?: number;
@@ -1505,7 +1509,7 @@ export interface FeedbackContextPayload {
   level?: number;
   treeVersion?: string;
   activeTab?: string;
-  lang?: "ko" | "en";
+  lang?: LocaleId;
   urlPath?: string;
   viewport?: string;
   userAgent?: string;

@@ -1,5 +1,6 @@
 // SPA 라우트 전환 시 <title> · <meta description> · canonical · hreflang 태그를 서버 SSR과 일치하도록 동기화한다.
 
+import { isLocaleCapabilityEnabled, listEnabledLocales } from "./locales/registry";
 import type { Lang } from "./i18n";
 
 const PUBLIC_ORIGIN = "https://pobagent.com";
@@ -40,8 +41,11 @@ export function applyDocumentSeo({ title, description, canonicalPath, lang }: Do
   const cleanPath = canonicalPath.startsWith("/") ? canonicalPath : `/${canonicalPath}`;
   const enUrl = `${PUBLIC_ORIGIN}${cleanPath}`;
   const sep = cleanPath.includes("?") ? "&" : "?";
-  const koUrl = `${PUBLIC_ORIGIN}${cleanPath}${sep}lang=ko`;
-  const canonicalUrl = lang === "ko" ? koUrl : enUrl;
+  const seoLocales = listEnabledLocales("seo");
+  const canonicalUrl =
+    lang !== "en" && isLocaleCapabilityEnabled(lang, "seo")
+      ? `${PUBLIC_ORIGIN}${cleanPath}${sep}lang=${encodeURIComponent(lang)}`
+      : enUrl;
 
   document.title = title;
   upsertMeta("name", "description", description);
@@ -51,7 +55,12 @@ export function applyDocumentSeo({ title, description, canonicalPath, lang }: Do
   upsertMeta("name", "twitter:title", title);
   upsertMeta("name", "twitter:description", description);
   upsertLink("canonical", canonicalUrl);
-  upsertLink("alternate", enUrl, "en");
-  upsertLink("alternate", koUrl, "ko");
+  for (const spec of seoLocales) {
+    const href =
+      spec.code === "en"
+        ? enUrl
+        : `${PUBLIC_ORIGIN}${cleanPath}${sep}lang=${encodeURIComponent(spec.code)}`;
+    upsertLink("alternate", href, spec.bcp47);
+  }
   upsertLink("alternate", enUrl, "x-default");
 }

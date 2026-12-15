@@ -1,0 +1,38 @@
+{
+  "folder": "ru",
+  "samples": [
+    {
+      "id": "poe2-rare-ring-headers",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-rare-ring-headers.txt",
+      "expect": {
+        "detectedLang": "ru",
+        "status": "blocked",
+        "blockCategory": "unsupported_language"
+      }
+    },
+    {
+      "id": "poe1-rare-ring-headers",
+      "game": "poe1",
+      "source": "constructed",
+      "clipboard": "poe1-rare-ring-headers.txt",
+      "expect": {
+        "detectedLang": "ru",
+        "status": "blocked",
+        "blockCategory": "unsupported_language"
+      }
+    },
+    {
+      "id": "poe2-headerless-properties",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-headerless-properties.txt",
+      "expect": {
+        "detectedLang": "ru",
+        "status": "blocked",
+        "blockCategory": "unsupported_language"
+      }
+    }
+  ]
+}

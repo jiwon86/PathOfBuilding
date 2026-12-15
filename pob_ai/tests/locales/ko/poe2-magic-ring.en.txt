@@ -1,0 +1,5 @@
+Item Class: Rings
+Rarity: Magic
+Ruby Ring
+--------
++37 to maximum Life

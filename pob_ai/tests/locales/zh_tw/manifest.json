@@ -1,0 +1,49 @@
+{
+  "folder": "zh_tw",
+  "samples": [
+    {
+      "id": "poe2-rare-ring-headers",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-rare-ring-headers.txt",
+      "expect": {
+        "detectedLang": "zh-tw",
+        "status": "blocked",
+        "blockCategory": "unsupported_language"
+      }
+    },
+    {
+      "id": "poe1-rare-ring-headers",
+      "game": "poe1",
+      "source": "constructed",
+      "clipboard": "poe1-rare-ring-headers.txt",
+      "expect": {
+        "detectedLang": "zh-tw",
+        "status": "blocked",
+        "blockCategory": "unsupported_language"
+      }
+    },
+    {
+      "id": "poe2-rarity-header-first",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-rarity-header-first.txt",
+      "expect": {
+        "detectedLang": "zh-tw",
+        "status": "blocked",
+        "blockCategory": "unsupported_language"
+      }
+    },
+    {
+      "id": "poe2-headerless-han-only",
+      "game": "poe2",
+      "source": "constructed",
+      "clipboard": "poe2-headerless-han-only.txt",
+      "expect": {
+        "detectedLang": "unknown",
+        "status": "blocked",
+        "blockCategory": "unsupported_language"
+      }
+    }
+  ]
+}

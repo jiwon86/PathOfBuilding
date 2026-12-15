@@ -1,0 +1,15 @@
+Item Class: Rings
+Rarity: Rare
+Rare Item
+Ruby Ring
+--------
+Requires: Level 48, 23 Dex
+--------
+Item Level: 83
+--------
++29% to Fire Resistance (implicit)
+--------
++37 to maximum Life
++23% to Cold Resistance
+--------
+Corrupted

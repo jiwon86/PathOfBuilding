@@ -1,0 +1,6 @@
+Item Class: Amulets
+Rarity: Unique
+The Everlasting Gaze
+Azure Amulet
+--------
++48 to maximum Mana

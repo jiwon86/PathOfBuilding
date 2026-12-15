@@ -1,0 +1,3 @@
+Item Class: Staves
+Rarity: Normal
+Quarterstaff

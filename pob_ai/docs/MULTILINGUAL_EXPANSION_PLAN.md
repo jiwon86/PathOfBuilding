@@ -35,9 +35,42 @@ GGG 공식 라이브 CDN(`poe1 3.30.0.9.2`, `poe2 1.0.0.4`)의 `_.index.bin`, `.
 
 ---
 
-## 3. 영역별 아키텍처 설계 및 필수 선행 과제
+## 3. 모듈형 언어팩 아키텍처 (모노레포 스타일 격리)
 
-### 3.1 GGG CDN 다국어 추출 및 번들 (`ggpk_extract.mjs`, `lib.mjs`, `sync_client_i18n.py`, `i18n_bundle.py`)
+단일 저장소(Python + React/Vite + Rust Tauri + 단일 Docker 배포)의 빌드·배포 단순성을 유지하면서, 물리적 멀티-패키지 모노레포의 핵심 장점(**언어별 완전 격리 · 독립 테스트 · 독립 출시 · 타 언어 회귀 차단**)을 얻기 위해 **모듈형 언어팩 플러그인 구조**를 채택한다.
+
+```text
+pob_ai/
+├─ web/
+│  ├─ locales/                  # 백엔드 언어팩 (언어 간 상호 import 금지)
+│  │  ├─ registry.py            # 지원 언어 메타 + 기능별 플래그(db/clipboard/ui/seo/overlay)
+│  │  ├─ base.py                # LanguagePack 프로토콜(클립보드 문법, 검색 정규화, 라벨)
+│  │  ├─ ko/                    # 한국어 팩 (기존 규칙·프로필 소유)
+│  │  ├─ ja/                    # 일본어 팩 (독립 추가·검증·출시)
+│  │  └─ zh_tw/                 # 번체 팩 (독립 추가·검증·출시)
+│  ├─ data/i18n/                # 언어별 데이터 번들 분리 (manifest + <lang>/)
+│  └─ ui/src/locales/           # 프론트엔드 언어팩 (Vite 동적 import 지연 로딩 → 미선택 언어 0KB)
+│     ├─ registry.ts
+│     ├─ en/
+│     ├─ ko/
+│     └─ ja/
+└─ tests/locales/               # 언어별 독립 테스트 & 실물 클립보드 표본 100건+
+   ├─ ko/
+   ├─ ja/
+   └─ zh_tw/
+```
+
+### 격리 및 승격 규칙
+1. **레지스트리 계약 전용 참조**: 공통 코어는 `if lang == "ja"` 같은 언어 하드코딩 대신 `locales/registry`와 `LanguagePack` 계약만 참조한다.
+2. **언어 간 상호 import 금지**: `locales/<A>`가 `locales/<B>`를 직접 import하지 못하도록 경계 테스트(`test_locale_architecture.py`, `localeArchitecture.test.mjs`)로 상시 강제한다.
+3. **언어 × 기능별 피처 플래그**: 각 언어는 `maturity`(`ga` | `beta` | `internal`)와 기능별 플래그(`db`, `clipboard`, `ui`, `seo`, `overlay`)를 독립 제어해 동일 `dev` 브랜치에서 단계적 공개가 가능하다.
+4. **향후 멀티-패키지 승격**: 추후 독립 번역 저장소·외부 SDK·독립 배포 단위가 필요해지면 `locales/<lang>/` 폴더를 그대로 `packages/locale-<lang>`으로 승격한다.
+
+---
+
+## 4. 영역별 아키텍처 설계 및 필수 선행 과제
+
+### 4.1 GGG CDN 다국어 추출 및 번들 (`ggpk_extract.mjs`, `lib.mjs`, `sync_client_i18n.py`, `i18n_bundle.py`)
 - **현황 실측**:
   - PoE 1/2 모두 `Korean`, `Japanese`, `Traditional Chinese`, `Russian` 등 9~10개 공식 언어의 `datc64`를 탑재하며 `.csd`는 단일 파일 내 `lang "..."` 블록으로 전 언어를 포함한다.
   - PoE 2 `BaseItemTypes` 영문 유효 5,500행은 `ja`·`zh-TW` 모두 ID 100% 일치(`5,339` / `5,410`행 현지화).
@@ -53,7 +86,7 @@ GGG 공식 라이브 CDN(`poe1 3.30.0.9.2`, `poe2 1.0.0.4`)의 `_.index.bin`, `.
      - **한국어 전용 외부 사전(`west-duo/poe-game-data`, `poe.kakaogames.com`, MT 캐시)은 공용 다국어 경로로 섞지 않는다.**
   6. **원자적 발행**: 공통 원본 실패 시 발행 중지, locale별 staging → 버전·해시·필드 대조 → 검증된 `manifest`만 원자 발행(일부 실패 명시, 구버전 혼합 금지).
 
-### 3.2 인게임 `Ctrl+C` 클립보드 정규화 및 비교 (`item_clipboard_normalizer.py`, `itemClipboardParser.ts`, `security.rs`)
+### 4.2 인게임 `Ctrl+C` 클립보드 정규화 및 비교 (`item_clipboard_normalizer.py`, `itemClipboardParser.ts`, `security.rs`)
 - **데이터 주도 라벨 추출**: 양 게임 `ClientStrings.datc64`에서 `ItemDisplayStringClass`, `ItemDisplayStringRarity`, `ItemDisplayStringQuality`, `ItemDisplayWeaponPhysicalDamage`, `ItemPopupCorrupted` 등을 ID로 선별해 언어별 기본 헤더/속성 라벨을 생성한다.
 - **명시적 `game × locale` 문법 계층**: PoE 2 링크 문법(`[Physical|물리]`), 구두점(전각 콜론 `：` 등), 음수/소수/범위 표기, 고급 복사(`Ctrl+Alt+C`) 접사 블록, 마법 아이템 접두/접미 이름 분리는 라벨 추출만으로 해결되지 않으므로 언어별 문법 모듈로 명시한다.
 - **필수 수정 사항 (숨은 버그/함정)**:
@@ -62,7 +95,7 @@ GGG 공식 라이브 CDN(`poe1 3.30.0.9.2`, `poe2 1.0.0.4`)의 `_.index.bin`, `.
   3. **책임 경계 유지**: Rust `security.rs`의 24KB·앞 6줄 검사 + 생성 헤더 유지, 공용 TS `itemClipboardParser.ts`는 즉시 미리보기, 서버 `item_clipboard_normalizer.py`가 최종 정규화·차단의 단일 진실 공급원(SoT)을 담당한다(원문 영구 저장 없음).
   4. **거래소 연동 분리**: 현재 배포 사전의 `statTemplates`에는 거래 `statId`가 0건이므로, 데스크톱/웹 시세 검색(`trade_client.rs`)은 GGG 공식 개발자 문서(`/developer/docs`, `/developer/docs/data`)의 API·재배포·수동 입력당 1회 클립보드 규칙을 확인한 뒤 별도 마일스톤으로 분리한다.
 
-### 3.3 통합 DB & SEO (`build_db_bundle.py`, `db_store.py`, `db_seo.py`, `seoMeta.ts`)
+### 4.3 통합 DB & SEO (`build_db_bundle.py`, `db_store.py`, `db_seo.py`, `seoMeta.ts`)
 - **DB 번들 설계**:
   - 실측 기준 현재 `index.json.gz`(PoE 1 `257 KB`, PoE 2 `266 KB`)에서 KO 인라인 필드는 약 `62 KB` / `57 KB` 수준이므로 **1차 파일럿에서는 기존 KO 인라인 호환을 유지**한다(기존 EN 모드 KO 검색, 가이드·패치 이력·접사 기능 보존).
   - 신규 언어(`ja` 등)는 **영문 정규 코어를 공유하되 별도 언어별 이름·검색 색인 + 요청 단위 상세 번역 오버레이**로 분리한다.
@@ -73,7 +106,7 @@ GGG 공식 라이브 CDN(`poe1 3.30.0.9.2`, `poe2 1.0.0.4`)의 `_.index.bin`, `.
   - **1차 파일럿**: 기존 경로에 `?lang=ja`로 확장하되, SSR/SPA/내부 링크/뒤로가기/캐시 언어를 완전 일치시키고 **실제 번역이 존재하는 페이지만** `self-canonical`, 상호 `hreflang`, `x-default`, OG/JSON-LD를 출력한다(번역 누락 페이지 색인 0건).
   - **대규모 SEO 확장 시 검토**: Google은 지역·언어 구분용 쿼리 파라미터를 비권장하므로, 본격 색인 확장 전에 `/ja/db/...` 경로 전환 여부를 라우팅·가이드 링크·301 리다이렉트·중복 URL 색인 차단까지 한 번에 설계해 결정한다.
 
-### 3.4 프론트엔드 UI i18n 마이그레이션 (`i18n.tsx`, `gameI18n.tsx`)
+### 4.4 프론트엔드 UI i18n 마이그레이션 (`i18n.tsx`, `gameI18n.tsx`)
 - **TS AST 실측 현황**:
   - 전체 125개 TS/TSX 파일 중 **45개 파일에서 `t()` 2,195회 호출**
   - 정적 `(ko, en)` 쌍: `1,978`회 (**고유 `1,671`쌍**) / 템플릿 리터럴: `207`회 / 동적·스프레드: `10`회
@@ -87,19 +120,19 @@ GGG 공식 라이브 CDN(`poe1 3.30.0.9.2`, `poe2 1.0.0.4`)의 `_.index.bin`, `.
 
 ---
 
-## 4. 단계별 실행 로드맵 및 예상 공수
+## 5. 단계별 실행 로드맵 및 예상 공수
 
 > 전제: 개발자 1명 + 원어민 QA 협업 기준 (전체 UI 완전 번역·실거래 마켓 승인/통합·`ru` 확장은 별도 트랙)
 
 | 단계 | 예상 공수 | 핵심 산출물 |
 | :--- | :---: | :--- |
-| **Phase 0: 공통 기반** | **5~8인일** | ① `ja`/`zh-TW` 실물 인게임 일반·고급 복사 표본 확보(게임·언어별 100건+)<br>② GGG 공식 개발자 문서 기준 API·재배포·클립보드 규칙 확인<br>③ 공통 `locale` 모델, `ClientStrings` 라벨 추출기, 언어별 `manifest`·차등 검증 게이트 구축<br>④ `item_clipboard_normalizer.py` 비한글=영문 가정 제거 |
-| **Phase 1: `ja` PoE 2 웹 MVP** | **15~25인일** | ① PoE 2 `ja` CDN 추출·불변 캐시·번들 자동화<br>② PoE 2 `ja` 웹 DB 검색(가나·전각 정규화)·상세 오버레이<br>③ PoE 2 `ja` 일반 장비 `Ctrl+C` 빌드 비교<br>④ 핵심 화면 UI `ja` 카탈로그(지연 로드) + 한정 SEO(`?lang=ja`) |
-| **Phase 2: `ja` 확장 + `zh-TW` 파일럿** | **15~30인일** | ① PoE 1 `ja` 동등화 + 고급 복사(`Ctrl+Alt+C`) + 데스크톱 오버레이 검증<br>② `zh-TW` PoE 2 제한 파일럿(번체 폰트·행간, 검색 간체 별칭 보조)<br>③ 2개 언어 운영 데이터 기반 `/lang/db/...` 경로 전환 및 KO 인라인 정리 여부 판단 |
+| **Phase 0: 공통 기반 · 언어팩 격리** | **5~8인일** | ① 백엔드·프론트엔드 `locales/registry` + `LanguagePack` 계약 + 언어×기능 피처플래그 + 경계 강제 테스트<br>② `ClientStrings` 공식 클립보드 라벨 다국어 추출기(`en`/`ko`/`ja`/`zh-TW`/`ru`)<br>③ `item_clipboard_normalizer.py` 비한글=영문 통과 제거(미지원 언어 명시 차단) + 언어별 픽스처 검증 하네스(`tests/locales/`)<br>④ 프론트엔드 `tKey()` 의미키·지연 로드 기반 + `gameI18n.tsx` `${game}:${lang}` 캐시 격리<br>⑤ `ja`/`zh-TW` 실물 인게임 일반·고급 복사 표본(게임·언어별 100건+) 확보 및 GGG API·클립보드 규칙 확인 |
+| **Phase 1: `ja` PoE 2 웹 MVP** | **15~25인일** | ① `locales/ja/` 팩 + PoE 2 `ja` CDN 추출·불변 캐시·번들 자동화<br>② PoE 2 `ja` 웹 DB 검색(가나·전각 정규화)·상세 오버레이<br>③ PoE 2 `ja` 일반 장비 `Ctrl+C` 빌드 비교<br>④ 핵심 화면 UI `ja` 카탈로그(지연 로드) + 한정 SEO(`?lang=ja`) |
+| **Phase 2: `ja` 확장 + `zh-TW` 파일럿** | **15~30인일** | ① PoE 1 `ja` 동등화 + 고급 복사(`Ctrl+Alt+C`) + 데스크톱 오버레이 검증<br>② `locales/zh_tw/` 팩 PoE 2 제한 파일럿(번체 폰트·행간, 검색 간체 별칭 보조)<br>③ 2개 언어 운영 데이터 기반 `/lang/db/...` 경로 전환 및 KO 인라인 정리 여부 판단 |
 
 ---
 
-## 5. 출시 품질 게이트 (Release Criteria)
+## 6. 출시 품질 게이트 (Release Criteria)
 
 아래 기준을 모두 충족하기 전에는 해당 언어를 일반 공개(SEO 색인 포함)하지 않는다.
 

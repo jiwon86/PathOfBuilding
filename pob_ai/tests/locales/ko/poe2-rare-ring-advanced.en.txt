@@ -1,0 +1,14 @@
+Item Class: Rings
+Rarity: Rare
+Rare Item
+Ruby Ring
+--------
+Item Level: 83
+--------
+{ Implicit Modifier }
++29(20-30)% to Fire Resistance
+--------
+{ Prefix Modifier "Sanguine" (Tier: 6) }
++37(30-39) to maximum Life
+{ Suffix Modifier "of the Kiln" (Tier: 5) }
++23(21-25)% to Fire Resistance
