@@ -16,6 +16,10 @@ DEFAULT_I18N_CACHE = Path(__file__).resolve().parents[1] / "out" / "i18n"
 PARTIAL_FRESH_SECONDS = 15 * 60
 _FRESH_SECONDS = 24 * 60 * 60
 _MAX_SOURCE_BYTES = 24 * 1024 * 1024
+# 외부 정적 소스(GitHub Pages/raw 등)의 일시적 지연·5xx만 제한된 횟수로 재시도한다.
+_FETCH_TIMEOUT_SECONDS = 20
+_FETCH_RETRY_DELAYS = (1.0, 3.0)
+_FETCH_RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _JSON_ORIGINS = {
     "www.pathofexile.com": "/api/",
     "poe.kakaogames.com": "/api/",
@@ -39,14 +43,26 @@ def _fetch(url: str, accept: str) -> bytes:
         },
     )
     host = urlsplit(url).netloc
-    try:
-        with build_opener(_NoRedirect).open(request, timeout=12) as response:
-            data = response.read(_MAX_SOURCE_BYTES + 1)
-    except HTTPError as exc:
-        exc.close()
-        raise ValueError(f"{host} responded with HTTP {exc.code}") from exc
-    except (URLError, OSError, HTTPException) as exc:
-        raise ValueError(f"Could not read {host}") from exc
+    delays = (*_FETCH_RETRY_DELAYS, None)
+    for wait in delays:
+        try:
+            with build_opener(_NoRedirect).open(
+                request, timeout=_FETCH_TIMEOUT_SECONDS
+            ) as response:
+                data = response.read(_MAX_SOURCE_BYTES + 1)
+            break
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if wait is not None and code in _FETCH_RETRYABLE_STATUSES:
+                time.sleep(wait)
+                continue
+            raise ValueError(f"{host} responded with HTTP {code}") from exc
+        except (URLError, OSError, HTTPException) as exc:
+            if wait is not None:
+                time.sleep(wait)
+                continue
+            raise ValueError(f"Could not read {host}") from exc
     if len(data) > _MAX_SOURCE_BYTES:
         raise ValueError(f"Response from {host} is too large")
     return data

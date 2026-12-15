@@ -12,6 +12,7 @@ import pytest
 
 from pob_ai.scripts import ggpk_runtime as runtime
 from pob_ai.scripts import sync_client_data, sync_client_i18n as i18n
+from pob_ai.web import localization_io
 from pob_ai.web.i18n_bundle import (
     DEFAULT_BUNDLE_DIR,
     I18nBundle,
@@ -275,3 +276,70 @@ def test_scoped_export_refuses_lost_keyword_links_before_publication(
     with pytest.raises(I18nBundleError, match="autoMatch"):
         export_bundle(cache, tmp_path / "output", selected_games=["poe2"])
     assert not (tmp_path / "output").exists()
+
+
+def test_localization_fetch_retries_transient_errors_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from io import BytesIO
+    from urllib.error import HTTPError, URLError
+
+    class _FakeResponse:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self, _limit: int = -1) -> bytes:
+            return self._body
+
+        def __enter__(self) -> "_FakeResponse":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(localization_io.time, "sleep", sleeps.append)
+
+    attempts = {"count": 0}
+
+    class _TransientOpener:
+        def open(self, _req: object, timeout: int = 0) -> _FakeResponse:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise URLError("temporary reset")
+            if attempts["count"] == 2:
+                raise HTTPError(
+                    "https://repoe-fork.github.io/uniques.min.json",
+                    503,
+                    "Service Unavailable",
+                    None,
+                    BytesIO(b""),
+                )
+            return _FakeResponse(b'{"ok":true}')
+
+    monkeypatch.setattr(localization_io, "build_opener", lambda *_a: _TransientOpener())
+    assert localization_io.fetch_json(
+        "https://repoe-fork.github.io/uniques.min.json"
+    ) == {"ok": True}
+    assert attempts["count"] == 3
+    assert sleeps == list(localization_io._FETCH_RETRY_DELAYS)
+
+    sleeps.clear()
+    not_found_calls = {"count": 0}
+
+    class _NotFoundOpener:
+        def open(self, _req: object, timeout: int = 0) -> _FakeResponse:
+            not_found_calls["count"] += 1
+            raise HTTPError(
+                "https://repoe-fork.github.io/missing.min.json",
+                404,
+                "Not Found",
+                None,
+                BytesIO(b""),
+            )
+
+    monkeypatch.setattr(localization_io, "build_opener", lambda *_a: _NotFoundOpener())
+    with pytest.raises(ValueError, match="HTTP 404"):
+        localization_io.fetch_json("https://repoe-fork.github.io/missing.min.json")
+    assert not_found_calls["count"] == 1
+    assert sleeps == []
