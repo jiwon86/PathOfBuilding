@@ -2294,28 +2294,64 @@ class WebSessionManager:
         with worker:
             yield worker
 
+    def craft_affixes(
+        self,
+        session: WebSession,
+        slot: str,
+        craft: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """List the remaining affixes and the rolled tooltip for this slot."""
+        with self.use_engine(session, expected_revision=expected_revision) as engine:
+            revision = session.history.revision
+            pool = engine.affixes(craft, slot=slot)
+        self.add_item_icons(session.game, (pool["item"],))
+        return _clean_json(
+            {
+                "slot": slot,
+                "revision": revision,
+                "prefixes": pool["prefixes"],
+                "suffixes": pool["suffixes"],
+                "affixes": pool["affixes"],
+                "item": pool["item"],
+            }
+        )
+
     def compare_item(
         self,
         session: WebSession,
-        raw: str,
+        raw: str | None = None,
         slot: str | None = None,
         *,
+        craft: dict[str, Any] | None = None,
+        expected_revision: int | None = None,
         no_input_cache: bool = False,
         rune_lines: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Measure an item on one build revision without equipping it on the live session."""
         stats = tuple(_ITEM_STATS.values())
-        with self.use_engine(session) as engine:
-            parsed = engine.preview_item(raw, slot, no_input_cache=no_input_cache)
+        with self.use_engine(session, expected_revision=expected_revision) as engine:
+            revision = session.history.revision
+            if raw is not None and craft is None:
+                parsed = engine.preview_item(raw, slot, no_input_cache=no_input_cache)
+                verify_clipboard_runes(rune_lines, parsed["item"])
+                spec: dict[str, Any] = {"raw": raw}
+            elif craft is not None and raw is None and slot and not rune_lines:
+                parsed = engine.preview_craft(craft, slot)
+                spec = {"craft": craft}
+            else:
+                raise ValueError(
+                    "아이템 원문 또는 제작할 슬롯과 제작 정보가 필요합니다"
+                )
             selected = parsed["slot"]
             item = parsed["item"]
-            verify_clipboard_runes(rune_lines, item)
             current = parsed["currentItem"]
             comparison = None
             if not _needs_equipped_item(parsed):
                 try:
                     comparison = engine.what_if(
-                        [{"item": {"slot": selected, "raw": raw}}],
+                        [{"item": {"slot": selected, **spec}}],
                         stats=stats,
                         no_input_cache=no_input_cache,
                     )
@@ -2333,26 +2369,29 @@ class WebSessionManager:
         if comparison is None:
             with self._comparison_worker(session) as preview:
                 snapshot.restore(preview)
-                changed = preview.equip(selected, raw=raw)
+                changed = preview.equip(selected, **spec)
                 item = changed["item"]
                 item.pop("id", None)  # The temporary worker's ID is not a live item.
                 displaced = changed["displaced"]
                 after = _item_stats(preview.evaluate(stats)["stats"])
         self.add_item_icons(session.game, (item, current) if current else (item,))
-        return _clean_json(
-            {
-                "slot": selected,
-                "candidateSlots": parsed["candidateSlots"],
-                "item": _comparison_item(item, raw),
-                "currentItem": _comparison_item(current, current["raw"])
-                if current
-                else None,
-                "before": before,
-                "after": after,
-                "delta": _item_delta(before, after),
-                "displaced": displaced,
-            }
-        )
+        result: dict[str, Any] = {
+            "slot": selected,
+            "item": item,
+            "currentItem": current,
+            "before": before,
+            "after": after,
+            "delta": _item_delta(before, after),
+            "displaced": displaced,
+        }
+        if raw is None:
+            result["revision"] = revision
+        else:
+            result["candidateSlots"] = parsed["candidateSlots"]
+            result["item"] = _comparison_item(item, raw)
+            if current:
+                result["currentItem"] = _comparison_item(current, current["raw"])
+        return _clean_json(result)
 
     def compare_item_slots(
         self,

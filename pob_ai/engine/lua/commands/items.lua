@@ -199,13 +199,8 @@ commands["items.get"] = function(params)
 	return support.object(entry)
 end
 
---- Follow ItemsTab:IsItemValidForSlot and the equipped tooltip's slot number without adding the item.
-commands["items.preview"] = function(params)
-	local itemsTab = support.requireBuild().itemsTab
-	local item = itemspec.createForEquip({ raw = support.required(params, "raw", "string") })
-	local requested = support.optional(params, "slot", "string")
-	if requested and itemsTab.slots[requested] and itemsTab.slots[requested].weaponSet == 3 then requireSlot(requested) end
-	local slots = describeSlots(itemsTab)
+--- Clipboard comparisons offer active slots and the explicitly requested unlocked third set.
+local function pasteTarget(itemsTab, slots, item, requested)
 	local candidates, selected = support.array(), nil
 	for _, entry in ipairs(slots) do
 		local explicitlySelectedThird = requested == entry.name and entry.weaponSet == 3 and entry.available
@@ -218,10 +213,39 @@ commands["items.preview"] = function(params)
 	if not selected then
 		support.fail("invalid_slot", "Choose an active slot that accepts this item", { candidateSlots = candidates })
 	end
-	local slot = itemsTab.slots[selected.name]
 	if selected.item then
+		local slot = itemsTab.slots[selected.name]
 		selected.item.raw = itemspec.raw(itemsTab.items[slot.selItemId])
 	end
+	return selected, candidates
+end
+
+local function itemForSlot(itemsTab, slotName, params)
+	local item = itemspec.createForEquip(params)
+	if not itemsTab:IsItemValidForSlot(item, slotName) then
+		support.fail("invalid_slot", "a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
+	end
+	return item
+end
+
+--- Follow ItemsTab:IsItemValidForSlot and the equipped tooltip's slot number without adding the item.
+commands["items.preview"] = function(params)
+	local itemsTab = support.requireBuild().itemsTab
+	local item, selected, candidates, slots
+	if support.optional(params, "craft", "table") then
+		-- A craft targets an explicit equip slot, even on an inactive weapon set.
+		local slot = requireSlot(support.required(params, "slot", "string"))
+		item = itemForSlot(itemsTab, slot.slotName, params)
+		slots = describeSlots(itemsTab)
+		selected = describeSlot(slot)
+	else
+		item = itemspec.createForEquip({ raw = support.required(params, "raw", "string") })
+		local requested = support.optional(params, "slot", "string")
+		if requested and itemsTab.slots[requested] and itemsTab.slots[requested].weaponSet == 3 then requireSlot(requested) end
+		slots = describeSlots(itemsTab)
+		selected, candidates = pasteTarget(itemsTab, slots, item, requested)
+	end
+	local slot = itemsTab.slots[selected.name]
 	local hasDependents = false
 	for _, entry in ipairs(slots) do
 		if entry.item and (entry.parent == selected.name or (entry.slotMeta and entry.slotMeta.mainHandSlot == selected.name)) then
@@ -262,10 +286,7 @@ commands["items.equip"] = function(params)
 	if flaskActive ~= nil and not slot.controls.activate then
 		support.fail("invalid_argument", "'" .. slotName .. "' does not support flask activation")
 	end
-	local item = itemspec.createForEquip(params)
-	if not itemsTab:IsItemValidForSlot(item, slotName) then
-		support.fail("invalid_slot", "a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
-	end
+	local item = itemForSlot(itemsTab, slotName, params)
 
 	local allocatedBefore, selectedBefore = allocation.allocatedSet(build.spec), support.itemSelections()
 	local previousId = slot.selItemId

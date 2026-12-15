@@ -1,11 +1,11 @@
--- pob_ai engine bridge: rare items, and magic flasks, made from a base and affixes.
+-- pob_ai engine bridge: normal, magic and rare items made from a base and affixes.
 --
 -- This follows PoB's own "Craft item" dialog (makeItem in ItemsTab:CraftItem) and the affix dropdowns
 -- of its item editor (ItemsTab:UpdateAffixControl), so an item made here is one a user could have
 -- made by hand in the app. A craft spec is
---   { "base": "<base name as craft.bases lists it>", "name": "<title>"?,
+--   { "base": "<base name as craft.bases lists it>", "rarity": "NORMAL"|"MAGIC"|"RARE"?, "name": "<rare title>"?,
 --     "prefixes": [ { "mod": "<mod id>", "range": 0..1 }? ... ], "suffixes": [ ... ] }
--- A flask is made magic, as the dialog makes it: one prefix, one suffix, and no name of its own.
+-- Omitting rarity selects the highest rarity the base supports, as in the dialog.
 local support = require("pob_ai.support")
 local configspec = require("pob_ai.configspec")
 local passives = require("pob_ai.passives")
@@ -40,9 +40,14 @@ local function isCraftable(base)
 	return not base.hidden and not base.tincture and not (base.type == "Jewel" and base.subType == "Charm")
 end
 
---- The rarity the dialog gives an item of the base: flasks and PoE2 charms cannot be rare.
-local function rarityOf(base)
-	return (base.flask or base.charm or base.type == "Charm") and "MAGIC" or "RARE"
+-- ItemsTab:CraftItem's makeItem caps the selected rarity for these bases.
+local NORMAL_ONLY = support.array({ "NORMAL" })
+local UP_TO_MAGIC = support.array({ "NORMAL", "MAGIC" })
+local UP_TO_RARE = support.array({ "NORMAL", "MAGIC", "RARE" })
+local function allowedRarities(base)
+	if base.type == "Viscera" or base.type == "Transcendent Limb" then return NORMAL_ONLY end
+	if base.flask or base.charm or base.type == "Charm" or base.type == "Prospero's Coin" then return UP_TO_MAGIC end
+	return UP_TO_RARE
 end
 
 -- The bases the craft dialog offers (Data.lua itemBaseLists), by the name it lists each under, which a
@@ -78,7 +83,7 @@ function M.offered()
 end
 M.itemBaseName = itemBaseName
 
---- The name craft.bases lists the base under, or nil when no rare (or magic flask) is made of it here.
+--- The name craft.bases lists the base under, or nil for a base not made here.
 function M.listedName(base)
 	local name = base and catalogue().nameOf[base]
 	return name and isCraftable(base) and name or nil
@@ -96,26 +101,38 @@ local function refuseBase(name)
 		table.sort(listed)
 		support.fail("invalid_item", "'" .. name .. "' is the name of " .. #listed .. " bases; give the one to make as craft.bases lists it: " .. table.concat(listed, "; "))
 	end
-	support.fail("invalid_item", "Path of Building has no base named '" .. tostring(name) .. "' that a rare can be made from")
+	support.fail("invalid_item", "Path of Building has no craftable base named '" .. tostring(name) .. "'")
 end
 
--- The craft dialog emits the same starting item for every unnamed craft of a base.
+-- The craft dialog emits the same starting item for every unnamed craft of a base and rarity.
 -- Retain the text only. Parse a fresh native Item for every candidate.
-local blankText = { }
---- An empty rare (or magic flask) of the base listed as `name`, carrying the base's implicits.
-local function blank(name, title)
+local blankText = { NORMAL = { }, MAGIC = { }, RARE = { } }
+--- An empty item of the base listed as `name`, carrying the base's implicits.
+local function blank(name, title, rarity)
 	local base = catalogue().byName[name]
 	if not base or not isCraftable(base) then
 		refuseBase(name)
 	end
 	local baseName = itemBaseName(name, base)
-	local rarity = rarityOf(base)
-	if rarity == "MAGIC" and title then
-		support.fail("invalid_argument", name .. " is made magic, and a magic item has no name of its own")
+	local allowed = allowedRarities(base)
+	rarity = rarity or allowed[#allowed]
+	if not blankText[rarity] then
+		support.fail("invalid_argument", "rarity must be NORMAL, MAGIC or RARE")
+	end
+	if not isValueInArray(allowed, rarity) then
+		support.fail("invalid_item", name .. " cannot be made " .. rarity)
+	end
+	if title then
+		if rarity ~= "RARE" then
+			support.fail("invalid_argument", "only a rare item can have a name of its own")
+		end
+		if not title:match("%S") or title:match("%c") then
+			support.fail("invalid_argument", "name must be nonblank and contain no control characters")
+		end
 	end
 	local item = new("Item"):Item()
-	if not title and blankText[name] then
-		item:ParseRaw(blankText[name])
+	if not title and blankText[rarity][name] then
+		item:ParseRaw(blankText[rarity][name])
 		return item
 	end
 	item.name = baseName
@@ -130,7 +147,7 @@ local function blank(name, title)
 	item.explicitModLines = { }
 	item.crucibleModLines = { }
 	item.quality = not NO_QUALITY[base.type] and 0 or nil
-	item.crafted = true
+	item.crafted = rarity ~= "NORMAL"
 	item.rarity = rarity
 	item.title = rarity == "RARE" and (title or "New Item") or nil
 	if base.implicit then
@@ -144,14 +161,16 @@ local function blank(name, title)
 	item:NormaliseQuality()
 	local raw = item:BuildRaw()
 	item:ParseRaw(raw)
-	if not item.crafted or not item.affixes then
+	if rarity ~= "NORMAL" and (not item.crafted or not item.affixes) then
 		support.fail("invalid_item", "Path of Building has no affixes for " .. name)
 	end
-	if not title then blankText[name] = raw end
+	if not title then blankText[rarity][name] = raw end
 	return item
 end
 
 local function limit(item, field)
+	-- Normal items can still have implicit changes to a side's limit (e.g. Helical Ring).
+	if item.rarity == "NORMAL" then return 0 end
 	return item[field].limit or (item.affixLimit / 2)
 end
 
@@ -302,14 +321,18 @@ local function addLines(lines, mod, entry, flag)
 	end
 end
 
+local function levelAllows(item, mod)
+	return not item.itemLevel or mod.level <= item.itemLevel
+end
+
 local function benchFits(item, mod, spec, exclude)
-	if not mod or item.rarity ~= "RARE" or not mod.types[item.type] or exclude[mod.group] then return false end
+	if not mod or item.rarity ~= "RARE" or not levelAllows(item, mod) or not mod.types[item.type] or exclude[mod.group] then return false end
 	local field = mod.type == "Prefix" and "prefixes" or "suffixes"
 	return #(spec[field] or { }) < limit(item, field) and supported(mod)
 end
 
 local function eldritchFits(item, mod, kind)
-	return mod and mod.type:lower() == kind and item.rarity == "RARE" and eldritchBases[item.type]
+	return mod and mod.type:lower() == kind and item.rarity == "RARE" and levelAllows(item, mod) and eldritchBases[item.type]
 		and not (item.corrupted or item.mirrored) and item:GetModSpawnWeight(mod) > 0 and supported(mod)
 end
 
@@ -320,7 +343,6 @@ local function flaskEnchants(item)
 end
 
 local function enhancements(item, spec, entries)
-	local itemLevel = support.optional(spec, "itemLevel", "number", 100)
 	local changed = false
 	if spec.enchant then
 		local orb = support.required(spec.enchant, "orb", "string")
@@ -341,8 +363,8 @@ local function enhancements(item, spec, entries)
 	end
 	if spec.bench then
 		local id = support.required(spec.bench, "mod", "string")
-		local mod = data.masterMods[tonumber(id)]
-		if not benchFits(item, mod, spec, context(entries)) or mod.level > itemLevel then
+		local mod = data.masterMods and data.masterMods[tonumber(id)]
+		if not benchFits(item, mod, spec, context(entries)) then
 			support.fail("invalid_item", "unavailable bench craft " .. id .. " on " .. item.baseName)
 		end
 		addLines(item.explicitModLines, mod, spec.bench, "crafted")
@@ -356,8 +378,8 @@ local function enhancements(item, spec, entries)
 			local entry = spec[kind]
 			if entry then
 				local id = support.required(entry, "mod", "string")
-				local mod = data.itemMods.Eldritch[id]
-				if not eldritchFits(item, mod, kind) or mod.level > itemLevel then
+				local mod = data.itemMods.Eldritch and data.itemMods.Eldritch[id]
+				if not eldritchFits(item, mod, kind) then
 					support.fail("invalid_item", "unavailable " .. kind .. " implicit " .. id .. " on " .. item.baseName)
 				end
 				addLines(item.implicitModLines, mod, entry, kind)
@@ -374,7 +396,8 @@ function M.create(spec)
 	if type(spec) ~= "table" then
 		support.fail("invalid_argument", "'craft' must be an object with a 'base'")
 	end
-	local item = blank(support.required(spec, "base", "string"), support.optional(spec, "name", "string"))
+	local item = blank(support.required(spec, "base", "string"), support.optional(spec, "name", "string"),
+		support.optional(spec, "rarity", "string"))
 	if spec.cluster then setCluster(item, spec.cluster) end
 	local itemLevel = support.optional(spec, "itemLevel", "number")
 	if itemLevel then
@@ -390,6 +413,9 @@ function M.create(spec)
 	end
 	for _, kind in ipairs(AFFIX_LISTS) do
 		local requested = support.list(spec, kind.field, true) or { }
+		if (getmetatable(requested) or { }).__jsontype == "object" then
+			support.fail("invalid_argument", kind.field .. " must be an array")
+		end
 		if #requested > limit(item, kind.field) then
 			support.fail("invalid_item", item.baseName .. " takes at most " .. limit(item, kind.field) .. " " .. kind.field)
 		end
@@ -402,7 +428,7 @@ function M.create(spec)
 			if not mod or mod.type ~= kind.type then
 				support.fail("invalid_item", "'" .. modId .. "' is not a " .. kind.type:lower() .. " of " .. item.baseName)
 			end
-			if itemLevel and mod.level > itemLevel then
+			if not levelAllows(item, mod) then
 				support.fail("invalid_item", modId .. " exceeds itemLevel")
 			end
 			local range = support.optional(entry, "range", "number", 0.5)
@@ -423,7 +449,11 @@ function M.create(spec)
 			support.fail("invalid_item", "affix '" .. entry.modId .. "' cannot roll on " .. item.baseName)
 		end
 	end
-	item:Craft()
+	if item.rarity == "NORMAL" then
+		if itemLevel then item:BuildAndParseRaw() end
+	else
+		item:Craft()
+	end
 	enhancements(item, spec, entries)
 	return item
 end
@@ -470,10 +500,12 @@ function M.available(item, spec, bench, eldritchTier)
 	end
 
 	local affixes = support.array()
-	for _, entry in ipairs(affixCatalogue(item.affixes)) do
-		local mod = item.affixes[entry.id]
-		if (open[mod.type] or 0) > 0 and not (mod.group and excludeGroups[mod.group]) and canRoll(item, mod, extraTags) then
-			affixes[#affixes + 1] = entry
+	if open.Prefix > 0 or open.Suffix > 0 then
+		for _, entry in ipairs(affixCatalogue(item.affixes)) do
+			local mod = item.affixes[entry.id]
+			if open[mod.type] > 0 and levelAllows(item, mod) and not (mod.group and excludeGroups[mod.group]) and canRoll(item, mod, extraTags) then
+				affixes[#affixes + 1] = entry
+			end
 		end
 	end
 	counts.affixes = affixes
@@ -504,7 +536,7 @@ function M.available(item, spec, bench, eldritchTier)
 	return counts
 end
 
---- The bases an item for the slot can be made from: rares, and magic flasks for a flask slot.
+--- The bases that fit this slot, with the default and allowed rarities for each.
 function M.bases(slotName)
 	local bases = support.array()
 	for name, base in pairs(catalogue().byName) do
@@ -512,6 +544,7 @@ function M.bases(slotName)
 		-- IsItemValidForSlot reads no more of an item than this (PoB2 flask slot checks baseName).
 		local probe = { type = base.type, base = base, baseName = baseName, clusterJewel = data.clusterJewels and data.clusterJewels.jewels[baseName] }
 		if isCraftable(base) and build.itemsTab:IsItemValidForSlot(probe, slotName) then
+			local allowed = allowedRarities(base)
 			local implicit = support.array()
 			local scalesAffixes
 			for line in (base.implicit or ""):gmatch("[^\n]+") do
@@ -527,7 +560,8 @@ function M.bases(slotName)
 				weaponForm = M.weaponForm(base),
 				runeSockets = M.runeSockets(base),
 				subType = base.subType,
-				rarity = rarityOf(base),
+				rarity = allowed[#allowed],
+				allowedRarities = allowed,
 				implicit = implicit,
 				scalesAffixes = scalesAffixes,
 				utilityFlask = base.tags and base.tags.utility_flask or nil,

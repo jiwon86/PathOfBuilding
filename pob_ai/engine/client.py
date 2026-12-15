@@ -1222,7 +1222,7 @@ class Engine:
         """All item slots (equipment, flasks, jewel sockets) with what they hold.
 
         An item's ``baseName`` is the base name it carries; ``craftBase`` names its base as
-        ``item_bases`` lists it, for a craft spec, and is ``None`` when no rare is made of it.
+        ``item_bases`` lists it for crafting, and is ``None`` for bases that cannot be crafted.
 
         The off-hand slots (``Weapon 2``, ``Weapon 2 Swap``) carry ``slotMeta``: ``mainHandSlot``,
         ``allowedItemTypes`` (what PoB accepts there next to the main hand now), ``canDualWield``
@@ -1255,6 +1255,16 @@ class Engine:
             **_without_none(raw=raw, slot=slot, noInputCache=no_input_cache or None),
         )
 
+    def preview_craft(self, craft: Mapping[str, Any], slot: str) -> dict[str, Any]:
+        """Describe a craft and the item it would replace without changing the build.
+
+        Use the same explicit slot as equip, including an inactive weapon set.
+        Return both tooltips without raw text and flag occupied dependent slots.
+        """
+        return self.call(
+            "items.preview", craft=dict(craft), slot=slot, noInputCache=True
+        )
+
     def item_modifiers(self, item: Mapping[str, Any]) -> dict[str, Any]:
         """Inspect PoB's parsed modifiers, with one-based indices within each kind of line."""
         return self.call("items.modifiers", **dict(item))
@@ -1283,8 +1293,10 @@ class Engine:
         ``alt_variants`` names successive alternate selections after ``variant``. Unspecified
         alternate slots keep the selection in the provided item.
 
-        A craft spec makes a rare: ``{"base": name, "prefixes": [{"mod": id, "range": 0..1}],
-        "suffixes": [...]}`` (see ``item_bases`` and ``affixes``). For raw and unique items,
+        A craft spec takes a ``base`` from ``item_bases`` and optional ``rarity``, ``itemLevel``
+        (1–100), ``prefixes`` and ``suffixes``. Each affix has a ``mod`` ID from ``affixes`` and
+        an optional ``range`` from 0 to 1. Only rares accept a custom ``name``.
+        For raw and unique items,
         ``without`` omits explicit lines by their one-based indices from ``item_modifiers``.
         The result includes newly allocated passive IDs in ``allocatedNodeIds``, refunded
         passive IDs in ``deallocated``, and other slots that lost their item in ``displaced``.
@@ -1337,7 +1349,10 @@ class Engine:
         )
 
     def item_bases(self, slot: str) -> list[dict[str, Any]]:
-        """The item bases a rare for the slot can be made from, with implicits and requirements.
+        """Craftable bases for the slot, with implicits and requirements.
+
+        ``allowedRarities`` lists the supported rarities in ascending order. Omitting
+        ``rarity`` in a craft spec selects the base's default ``rarity``.
 
         ``name`` is what a craft spec's ``base`` takes: the name PoB's craft dialog lists the
         base under. PoE2 lists a base name that several bases share with what sets each apart,
@@ -1373,19 +1388,21 @@ class Engine:
         self,
         craft: Mapping[str, Any],
         *,
+        slot: str | None = None,
         bench: bool = False,
         eldritch_tier: int | None = None,
     ) -> dict[str, Any]:
-        """The affixes a crafted rare can still take.
+        """The affixes a crafted item can still take at its rarity and item level.
 
         ``affixes`` lists them (tiers of one modifier share a ``family``; a higher ``level`` is a
         higher tier), ``prefixes`` and ``suffixes`` say how many slots the item has and uses, and
-        ``item`` describes the item as it stands.
+        ``item`` describes the item as it stands. Supply ``slot`` to validate the fit
+        and include that slot's tooltip fields.
         """
         return self.call(
             "craft.affixes",
             craft=dict(craft),
-            **_without_none(bench=bench or None, eldritchTier=eldritch_tier),
+            **_without_none(slot=slot, bench=bench or None, eldritchTier=eldritch_tier),
         )
 
     def affix_pools(

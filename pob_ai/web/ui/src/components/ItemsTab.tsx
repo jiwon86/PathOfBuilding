@@ -31,6 +31,8 @@ import {
   type Poe2RuneSocketSlot,
 } from "./PoeTooltip";
 import { ItemCompareModal, useItemTextPaste } from "./ItemCompareModal";
+import { ItemCraftWorkbench } from "./ItemCraftWorkbench";
+import { resolveInitialRarity } from "./craftWorkbenchHelpers";
 import { SlotSilhouette } from "./SlotSilhouette";
 import { TabDetailSurface, useCompactTooltipSheet, useCompactWorkspace } from "./TabDetailSurface";
 import {
@@ -302,6 +304,12 @@ export const ItemsTab: React.FC<Props> = ({
   const [uniqueQuery, setUniqueQuery] = useState("");
   const [baseQuery, setBaseQuery] = useState("");
   const [baseRarity, setBaseRarity] = useState<"NORMAL" | "MAGIC" | "RARE">("RARE");
+  // 작업대 대상 베이스를 (sessionId, slot)에 동기 바인딩해 슬롯 전환 직후 구 베이스로 잘못 요청되는 레이스를 차단한다.
+  const [craftingTarget, setCraftingTarget] = useState<{
+    sessionId: string;
+    slot: string;
+    base: SlotBaseEntry;
+  } | null>(null);
   const [offhandFilter, setOffhandFilter] = useState<"all" | "weapon" | "offhand">("all");
   const [pendingUnique, setPendingUnique] = useState<ItemSummary | null>(null);
   const [loadingUniqueKey, setLoadingUniqueKey] = useState<string | null>(null);
@@ -615,6 +623,12 @@ export const ItemsTab: React.FC<Props> = ({
   );
 
   const currentSlotEntry = slotMap.get(selectedSlot);
+  const craftingBase =
+    craftingTarget &&
+    craftingTarget.sessionId === state.sessionId &&
+    craftingTarget.slot === selectedSlot
+      ? craftingTarget.base
+      : null;
   const dynamicSlot = /^Weapon 2(?: Swap| Set 3)?$/.test(selectedSlot) || /Jewel Socket/.test(selectedSlot) ||
     currentSlotEntry?.kind === "jewel" || currentSlotEntry?.kind === "abyssal";
   const eligibilityRevision = dynamicSlot ? state.history?.revision ?? JSON.stringify(state.slots) : null;
@@ -623,9 +637,12 @@ export const ItemsTab: React.FC<Props> = ({
   // 슬롯 또는 세션이 바뀔 때만 검색/필터 상태 초기화 (장비·룬 장착 후 필터 유지)
   useEffect(() => {
     setOffhandFilter("all");
+    setBaseQuery("");
+    setUniqueQuery("");
     setRuneQuery("");
     setActiveRuneSlotIdx(0);
     setPendingUnique(null);
+    setCraftingTarget(null);
     setLoadingUniqueKey(null);
     setCopiedRaw(false);
     if (copiedRawTimerRef.current !== null) {
@@ -2184,7 +2201,10 @@ export const ItemsTab: React.FC<Props> = ({
             <button
               type="button"
               className={`equip-sub-tab ${equipTab === "unique" ? "active" : ""}`}
-              onClick={() => setEquipTab("unique")}
+              onClick={() => {
+                setCraftingTarget(null);
+                setEquipTab("unique");
+              }}
             >
               <Search size={12} /> {t("유니크 검색", "Uniques")}
             </button>
@@ -2193,19 +2213,22 @@ export const ItemsTab: React.FC<Props> = ({
               className={`equip-sub-tab ${equipTab === "base" ? "active" : ""}`}
               onClick={() => setEquipTab("base")}
             >
-              <Hammer size={12} /> {t("베이스 무기/장비", "Base Gear")}
+              <Hammer size={12} /> {t("베이스 제작", "Craft Base")}
             </button>
             <button
               type="button"
               className={`equip-sub-tab ${equipTab === "paste" ? "active" : ""}`}
-              onClick={() => setEquipTab("paste")}
+              onClick={() => {
+                setCraftingTarget(null);
+                setEquipTab("paste");
+              }}
             >
               <ClipboardPaste size={12} /> {t("Ctrl+C 붙여넣기", "Paste Ctrl+C")}
             </button>
           </div>
 
           {/* 보조무기 슬롯 전용 카테고리 필터 (전체 / 쌍수 무기 / 방패·집중구·셉터·화살통) */}
-          {isOffhandWeaponSlot && equipTab !== "paste" && (
+          {isOffhandWeaponSlot && equipTab !== "paste" && !(equipTab === "base" && craftingBase) && (
             <div
               className="offhand-cat-filter"
               role="group"
@@ -2336,7 +2359,37 @@ export const ItemsTab: React.FC<Props> = ({
               )}
             </div>
           ) : equipTab === "base" ? (
+            craftingBase ? (
+              <ItemCraftWorkbench
+                key={`${state.sessionId}:${selectedSlot}:${craftingBase.name}`}
+                state={state}
+                slotName={selectedSlot}
+                slotLabel={slotLabel(selectedSlot)}
+                base={craftingBase}
+                initialRarity={resolveInitialRarity(craftingBase, baseRarity)}
+                playerContext={playerContext}
+                busy={busy}
+                onBack={() => setCraftingTarget(null)}
+                onEquip={async (craft, expectedRevision) => {
+                  await runAction(async () => {
+                    const next = await api.equipItem(state.sessionId, {
+                      slot: selectedSlot,
+                      craft,
+                      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+                    });
+                    setCraftingTarget(null);
+                    return next;
+                  });
+                }}
+              />
+            ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="base-craft-hint">
+                {t(
+                  "베이스를 클릭해 한국어 옵션·티어·롤을 조합해 미리보기 후 장착하거나, 우측 버튼으로 빈 베이스를 바로 장착하세요.",
+                  "Click a base to open the crafting workbench with affixes, rolls, and DPS/EHP preview, or use Quick Equip for a blank item.",
+                )}
+              </div>
               <div className="base-equip-controls">
                 <input
                   className="input-field"
@@ -2345,7 +2398,7 @@ export const ItemsTab: React.FC<Props> = ({
                   value={baseQuery}
                   onChange={(e) => setBaseQuery(e.target.value)}
                 />
-                <div className="base-rarity-seg" role="group" aria-label={t("장착 희귀도", "Equip rarity")}>
+                <div className="base-rarity-seg" role="group" aria-label={t("제작 시작 희귀도", "Starting craft rarity")}>
                   {(["NORMAL", "MAGIC", "RARE"] as const).map((rar) => (
                     <button
                       key={rar}
@@ -2379,52 +2432,78 @@ export const ItemsTab: React.FC<Props> = ({
                     const renderedName = isKo
                       ? `${translateItemName(state.game, displayBase).text}${suffix ? ` ${suffix}` : ""}`
                       : b.name;
+                    const effectiveRarity = resolveInitialRarity(b, baseRarity);
                     return (
-                      <button
-                        type="button"
+                      <div
                         key={`${b.type}:${b.name}`}
-                        className="unique-result-row"
-                        disabled={busy}
-                        onClick={() =>
-                          void runAction(() =>
-                            api.equipItem(state.sessionId, {
-                              slot: selectedSlot,
-                              craft: { base: b.name, rarity: baseRarity },
-                            }),
-                          )
-                        }
+                        className="unique-result-row base-craft-row"
                       >
-                        <span className="unique-row-left">
-                          <span className="unique-thumb-box">
-                            {bIcon ? (
-                              <img
-                                src={bIcon}
-                                alt=""
-                                loading="lazy"
-                                onError={() => markBrokenIcon(bIcon)}
-                              />
-                            ) : (
-                              <SlotSilhouette
-                                game={state.game}
-                                slotName={selectedSlot}
-                                className="unique-thumb-sil"
-                              />
-                            )}
+                        <button
+                          type="button"
+                          className="base-craft-main"
+                          disabled={busy}
+                          onClick={() =>
+                            setCraftingTarget({
+                              sessionId: state.sessionId,
+                              slot: selectedSlot,
+                              base: b,
+                            })
+                          }
+                        >
+                          <span className="unique-row-left">
+                            <span className="unique-thumb-box">
+                              {bIcon ? (
+                                <img
+                                  src={bIcon}
+                                  alt=""
+                                  loading="lazy"
+                                  onError={() => markBrokenIcon(bIcon)}
+                                />
+                              ) : (
+                                <SlotSilhouette
+                                  game={state.game}
+                                  slotName={selectedSlot}
+                                  className="unique-thumb-sil"
+                                />
+                              )}
+                            </span>
+                            <span className={`rarity-${effectiveRarity}`} style={{ fontWeight: 700 }}>
+                              {renderedName}
+                            </span>
                           </span>
-                          <span className={`rarity-${baseRarity}`} style={{ fontWeight: 700 }}>
-                            {renderedName}
+                          <span className="base-row-type">
+                            {koType}
+                            {b.levelReq ? ` · Lv.${b.levelReq}` : ""}
                           </span>
+                        </button>
+                        <span className="base-craft-actions">
+                          <button
+                            type="button"
+                            className="base-quick-equip-btn"
+                            disabled={busy}
+                            title={t("옵션 없이 빈 베이스 바로 장착", "Quick-equip blank base")}
+                            onClick={() =>
+                              void runAction(() =>
+                                api.equipItem(state.sessionId, {
+                                  slot: selectedSlot,
+                                  craft: { base: b.name, rarity: effectiveRarity },
+                                  ...(state.history?.revision !== undefined
+                                    ? { expectedRevision: state.history.revision }
+                                    : {}),
+                                }),
+                              )
+                            }
+                          >
+                            {t("빈 장착", "Quick")}
+                          </button>
                         </span>
-                        <span className="base-row-type">
-                          {koType}
-                          {b.levelReq ? ` · Lv.${b.levelReq}` : ""}
-                        </span>
-                      </button>
+                      </div>
                     );
                   })
                 )}
               </div>
             </div>
+            )
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <textarea

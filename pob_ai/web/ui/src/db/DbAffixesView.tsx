@@ -18,6 +18,7 @@ import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import { affixesPath, readAffixes, useDbResource } from "./data";
+import { AFFIX_TAG_KO_MAP, FEATURED_AFFIX_TAGS } from "./affixTags";
 import { ResourceError } from "./DbNotice";
 import { DbTabHeader } from "./DbTabLayout";
 import { dbPath } from "./route";
@@ -254,99 +255,8 @@ const POOL_LABELS: Record<DbAffixPool, [string, string]> = {
   charm: ["부적", "Charm"],
 };
 
-const FEATURED_TAGS: ReadonlyArray<{ key: string; ko: string; en: string }> = [
-  { key: "life", ko: "생명력", en: "Life" },
-  { key: "mana", ko: "마나", en: "Mana" },
-  { key: "defences", ko: "방어", en: "Defences" },
-  { key: "resistance", ko: "저항", en: "Resistance" },
-  { key: "attribute", ko: "속성", en: "Attribute" },
-  { key: "damage", ko: "피해", en: "Damage" },
-  { key: "attack", ko: "공격", en: "Attack" },
-  { key: "caster", ko: "시전", en: "Caster" },
-  { key: "speed", ko: "속도", en: "Speed" },
-  { key: "critical", ko: "치명타", en: "Critical" },
-  { key: "physical", ko: "물리", en: "Physical" },
-  { key: "elemental", ko: "원소", en: "Elemental" },
-  { key: "fire", ko: "화염", en: "Fire" },
-  { key: "cold", ko: "냉기", en: "Cold" },
-  { key: "lightning", ko: "번개", en: "Lightning" },
-  { key: "chaos", ko: "카오스", en: "Chaos" },
-  { key: "minion", ko: "소환수", en: "Minion" },
-  { key: "ailment", ko: "상태이상", en: "Ailment" },
-  { key: "gem", ko: "젬 레벨", en: "Gem" },
-  { key: "block", ko: "막기", en: "Block" },
-];
-
-// 펼침 상세 메타 바에서 원문 태그가 그대로 노출되지 않도록 보조 한국어 매핑 보강
-const EXTRA_TAG_KO: Record<string, string> = {
-  resource: "자원",
-  weapon: "무기",
-  armour: "방어구",
-  jewellery: "장신구",
-  caster_damage: "시전 피해",
-  attack_damage: "공격 피해",
-  elemental_damage: "원소 피해",
-  physical_damage: "물리 피해",
-  chaos_damage: "카오스 피해",
-  fire_damage: "화염 피해",
-  cold_damage: "냉기 피해",
-  lightning_damage: "번개 피해",
-  damage_over_time: "지속 피해",
-  dot: "지속 피해",
-  critical_strike: "치명타",
-  bleed: "출혈",
-  poison: "중독",
-  ignite: "점화",
-  freeze: "동결",
-  chill: "냉각",
-  shock: "감전",
-  stun: "기절",
-  curse: "저주",
-  aura: "오라",
-  spirit: "정신력",
-  accuracy: "명중",
-  evasion: "회피",
-  energy_shield: "에너지 보호막",
-  thorns: "가시",
-  projectile: "투사체",
-  area: "범위",
-  duration: "지속시간",
-  leech: "흡수",
-  regen: "재생",
-  life_regen: "생명력 재생",
-  mana_regen: "마나 재생",
-  movement: "이동",
-  rarity: "희귀도",
-  socket: "소켓",
-  charge: "충전",
-  frenzy: "격분",
-  power: "권능",
-  endurance: "인내",
-  totem: "토템",
-  trap: "함정",
-  mine: "지뢰",
-  brand: "낙인",
-  warcry: "함성",
-  guard: "방어 스킬",
-  herald: "전령",
-  mark: "징표",
-  companion: "동료",
-  presence: "존재감",
-  flask: "플라스크",
-  charm: "부적",
-  skill: "스킬",
-  drop: "드랍",
-  desecrated: "심연 모독",
-  abyss: "심연",
-  eldritch: "섬뜩한",
-  influence: "영향력",
-  veiled: "장막",
-};
-
-const TAG_KO_MAP: Record<string, string> = {
-  ...EXTRA_TAG_KO,
-  ...Object.fromEntries(FEATURED_TAGS.map((item) => [item.key, item.ko])),
-};
+const FEATURED_TAGS = FEATURED_AFFIX_TAGS;
+const TAG_KO_MAP = AFFIX_TAG_KO_MAP;
 
 const ILVL_PRESETS = [0, 50, 65, 75, 81, 82, 84, 86] as const;
 const MAX_PIN_PER_SIDE = 3;

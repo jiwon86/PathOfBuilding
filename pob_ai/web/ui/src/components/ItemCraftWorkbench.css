@@ -1,0 +1,748 @@
+/* 한국어 정식 장비 제작 작업대(ItemCraftWorkbench) — 다크 브론즈 PoE 스타일 */
+
+.craft-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.craft-wb-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.craft-wb-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.craft-wb-slot {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.craft-wb-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 13, 11, 0.72);
+  border: 1px solid rgba(196, 159, 98, 0.22);
+}
+
+.craft-control-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.craft-name-block {
+  flex: 1 1 180px;
+  min-width: 160px;
+}
+
+.craft-control-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.craft-ilvl-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.craft-ilvl-input {
+  width: 66px;
+  padding: 4px 7px;
+  font-size: 12px;
+  text-align: center;
+}
+
+.craft-ilvl-presets {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.craft-preset-btn {
+  padding: 3px 7px;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid rgba(196, 159, 98, 0.26);
+  background: rgba(24, 20, 16, 0.85);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.craft-preset-btn:hover,
+.craft-preset-btn.is-active {
+  border-color: rgba(212, 175, 108, 0.7);
+  color: #f3dfb8;
+  background: rgba(180, 136, 62, 0.2);
+}
+
+.craft-tooltip-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.craft-tooltip-updating {
+  opacity: 0.72;
+  transition: opacity 0.14s ease;
+}
+
+.craft-selected-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.craft-slot-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(14, 12, 10, 0.78);
+  border: 1px solid rgba(196, 159, 98, 0.2);
+}
+
+.craft-slot-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+}
+
+.craft-side-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.craft-side-pill.is-prefix {
+  background: rgba(88, 146, 214, 0.18);
+  color: #8cc4ff;
+  border: 1px solid rgba(114, 172, 238, 0.35);
+}
+
+.craft-side-pill.is-suffix {
+  background: rgba(196, 146, 72, 0.18);
+  color: #f0c982;
+  border: 1px solid rgba(214, 169, 92, 0.35);
+}
+
+.craft-slot-count {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-slot-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 6px 4px;
+}
+
+.craft-selected-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: rgba(25, 22, 18, 0.92);
+  border: 1px solid rgba(196, 159, 98, 0.24);
+}
+
+.craft-selected-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.craft-selected-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.craft-selected-line {
+  font-size: 12px;
+  line-height: 1.35;
+  color: #9bb8ff;
+}
+
+.craft-selected-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  flex-wrap: wrap;
+}
+
+.craft-ilvl-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(196, 159, 98, 0.16);
+  color: #e6c68a;
+  border: 1px solid rgba(196, 159, 98, 0.3);
+}
+
+.craft-affix-name {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.craft-selected-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.craft-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 6px;
+  font-size: 11px;
+  border-radius: 4px;
+  border: 1px solid rgba(196, 159, 98, 0.3);
+  background: rgba(28, 24, 19, 0.9);
+  color: #e6d7bd;
+  cursor: pointer;
+}
+
+.craft-mini-btn:hover,
+.craft-mini-btn.is-active {
+  border-color: rgba(224, 184, 108, 0.72);
+  background: rgba(180, 136, 62, 0.22);
+}
+
+.craft-mini-btn.is-danger:hover {
+  border-color: rgba(226, 102, 92, 0.72);
+  color: #ff9c94;
+  background: rgba(168, 42, 34, 0.22);
+}
+
+.craft-roll-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.craft-roll-label,
+.craft-roll-pct {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-roll-pct {
+  width: 34px;
+  text-align: right;
+  color: #e8cfa0;
+}
+
+.craft-roll-row input[type="range"] {
+  flex: 1;
+  accent-color: #d4aa62;
+  cursor: pointer;
+}
+
+.craft-tier-swap-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  border-radius: 6px;
+  background: rgba(12, 10, 9, 0.92);
+  border: 1px solid rgba(214, 175, 102, 0.35);
+}
+
+.craft-tier-swap-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #e4c68e;
+}
+
+.craft-tier-swap-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 150px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(196, 159, 98, 0.45) rgba(18, 15, 12, 0.6);
+}
+
+.craft-tier-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  text-align: left;
+  border-radius: 4px;
+  border: 1px solid rgba(196, 159, 98, 0.16);
+  background: rgba(24, 21, 17, 0.85);
+  color: #d7deee;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.craft-tier-opt:hover:not(:disabled) {
+  border-color: rgba(214, 175, 102, 0.55);
+  background: rgba(180, 136, 62, 0.16);
+}
+
+.craft-tier-opt.is-current {
+  border-color: rgba(214, 175, 102, 0.65);
+  background: rgba(180, 136, 62, 0.22);
+  cursor: default;
+}
+
+.craft-tier-opt-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.craft-picker-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px;
+  border-radius: 8px;
+  background: rgba(14, 12, 10, 0.8);
+  border: 1px solid rgba(196, 159, 98, 0.24);
+}
+
+.craft-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.craft-picker-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.craft-side-tab {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 6px;
+  border: 1px solid rgba(196, 159, 98, 0.26);
+  background: rgba(24, 20, 16, 0.85);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.craft-side-tab.is-active {
+  border-color: rgba(214, 175, 102, 0.72);
+  color: #f4dfba;
+  background: rgba(180, 136, 62, 0.22);
+}
+
+.craft-search-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.craft-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.craft-search-input {
+  width: 100%;
+  padding-left: 28px;
+  padding-right: 26px;
+  font-size: 12px;
+}
+
+.craft-clear-btn {
+  position: absolute;
+  right: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px;
+}
+
+.craft-tag-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.craft-tag-chip {
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(196, 159, 98, 0.22);
+  background: rgba(24, 20, 16, 0.85);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.craft-tag-chip:hover,
+.craft-tag-chip.is-active {
+  border-color: rgba(214, 175, 102, 0.7);
+  color: #f3dfb8;
+  background: rgba(180, 136, 62, 0.22);
+}
+
+.craft-family-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 270px;
+  overflow-y: auto;
+  padding-right: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(196, 159, 98, 0.45) rgba(18, 15, 12, 0.6);
+}
+
+.craft-family-row {
+  display: flex;
+  flex-direction: column;
+  border-radius: 6px;
+  border: 1px solid rgba(196, 159, 98, 0.16);
+  background: rgba(22, 19, 16, 0.88);
+}
+
+.craft-family-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.craft-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  border: 1px solid rgba(196, 159, 98, 0.2);
+  background: rgba(16, 14, 12, 0.8);
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.craft-expand-spacer {
+  width: 20px;
+  flex-shrink: 0;
+}
+
+.craft-family-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.craft-family-headline {
+  font-size: 12px;
+  line-height: 1.32;
+  color: #e6dfd2;
+}
+
+.craft-family-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.craft-tier-count {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.craft-inline-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #b7aa94;
+}
+
+.craft-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 5px;
+  border: 1px solid rgba(214, 175, 102, 0.5);
+  background: rgba(180, 136, 62, 0.18);
+  color: #f3dfb8;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.craft-add-btn:hover:not(:disabled) {
+  background: rgba(180, 136, 62, 0.32);
+}
+
+.craft-family-tiers {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0 8px 7px 32px;
+}
+
+.craft-tier-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  text-align: left;
+  border-radius: 4px;
+  border: 1px solid rgba(196, 159, 98, 0.14);
+  background: rgba(14, 12, 10, 0.85);
+  color: #c9d4e8;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.craft-tier-item:hover:not(:disabled) {
+  border-color: rgba(214, 175, 102, 0.52);
+  background: rgba(180, 136, 62, 0.16);
+}
+
+.craft-tier-item-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.craft-preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: rgba(16, 14, 11, 0.9);
+  border: 1px solid rgba(214, 175, 102, 0.42);
+}
+
+.craft-preview-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #f2ddb6;
+}
+
+.craft-preview-note {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.craft-delta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 6px;
+}
+
+.craft-delta-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 7px;
+  border-radius: 6px;
+  background: rgba(26, 22, 18, 0.88);
+  border: 1px solid rgba(196, 159, 98, 0.18);
+}
+
+.craft-delta-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.craft-delta-val {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-delta-cell.is-pos .craft-delta-val {
+  color: #7ee08f;
+}
+
+.craft-delta-cell.is-neg .craft-delta-val {
+  color: #f0847d;
+}
+
+.craft-delta-cell.is-flat .craft-delta-val {
+  color: #c5baa6;
+}
+
+.craft-delta-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-warn-box {
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  background: rgba(202, 138, 42, 0.14);
+  border: 1px solid rgba(214, 162, 68, 0.42);
+  color: #f3d28f;
+}
+
+.craft-inline-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
+.craft-inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  background: rgba(176, 48, 40, 0.16);
+  border: 1px solid rgba(218, 86, 78, 0.45);
+  color: #ffada7;
+}
+
+.craft-retry-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 173, 167, 0.45);
+  background: rgba(176, 48, 40, 0.28);
+  color: #ffe3e0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.craft-retry-btn:hover:not(:disabled) {
+  background: rgba(176, 48, 40, 0.46);
+}
+
+.craft-roll-hint {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.craft-load-more-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 4px 2px;
+}
+
+.craft-wb-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 베이스 목록 → 작업대 진입 행 레이아웃 */
+.base-craft-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.base-craft-row {
+  padding: 0;
+  gap: 4px;
+}
+
+.base-craft-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.base-craft-main:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.base-craft-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 6px;
+  flex-shrink: 0;
+}
+
+.base-quick-equip-btn {
+  padding: 3px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 3px;
+  border: 1px solid rgba(196, 159, 98, 0.28);
+  background: rgba(24, 21, 18, 0.9);
+  color: #cbbda6;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.base-quick-equip-btn:hover:not(:disabled) {
+  border-color: var(--gold);
+  color: #f3e0bc;
+  background: rgba(180, 136, 62, 0.2);
+}
+
+.base-quick-equip-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

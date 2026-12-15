@@ -21,6 +21,9 @@ import type {
   CharacterRunesState,
   CompatibleSupportsResponse,
   ConfigLocalizationPack,
+  CraftAffixesResponse,
+  CraftPreviewResponse,
+  CraftSpec,
   CustomModBlock,
   CustomModLineError,
   DualWieldMeta,
@@ -800,7 +803,7 @@ export const api = {
       unique?: string;
       baseName?: string;
       raw?: string;
-      craft?: { base: string; rarity?: string; prefixes?: unknown[]; suffixes?: unknown[] };
+      craft?: CraftSpec;
       variant?: string;
       altVariants?: string[];
       variantGroups?: Record<string, number>;
@@ -825,6 +828,38 @@ export const api = {
         },
       );
     }),
+
+  // 정식 장비 제작: 현재 슬롯·베이스·희귀도·iLvl·선택 접사 기준 합법 접사 풀과 실시간 제작 툴팁 조회 (세션 무변경)
+  craftAffixes: (
+    sid: string,
+    body: { slot: string; craft: CraftSpec; expectedRevision?: number },
+    signal?: AbortSignal,
+  ) =>
+    requestJson<CraftAffixesResponse>(
+      `/api/sessions/${encodeURIComponent(sid)}/items/craft/affixes`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal,
+      },
+    ),
+
+  // 정식 장비 제작 미리보기: 실제 장착 없이 동일 craft 스펙의 DPS·EHP·저항 변화량 계산 (세션 무변경)
+  craftPreview: (
+    sid: string,
+    body: { slot: string; craft: CraftSpec; expectedRevision?: number },
+    signal?: AbortSignal,
+  ) =>
+    requestJson<CraftPreviewResponse>(
+      `/api/sessions/${encodeURIComponent(sid)}/items/craft/preview`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal,
+      },
+    ),
 
   // 인게임 Ctrl+C 아이템 텍스트를 장착하지 않고 비교 (빌드는 바뀌지 않음)
   compareItem: (sid: string, body: ItemCompareRequest) =>

@@ -436,6 +436,57 @@ def _comparison_request(body: Any, *, multiple: bool) -> _ItemComparison:
     return _ItemComparison(raw, slots, revision, maximum, no_cache)
 
 
+def _validate_craft(craft: Any, *, workbench: bool) -> None:
+    """Validate the wire format. PoB decides which affixes fit the actual item."""
+    fields = {"base", "rarity", "itemLevel", "name", "prefixes", "suffixes"}
+    if not workbench:
+        # The existing equip API also accepts native enhancements and cluster enchants.
+        fields.update(("cluster", "bench", "exarch", "eater", "enchant"))
+    if not isinstance(craft, dict) or craft.keys() - fields:
+        raise WebInputError("지원하지 않는 아이템 제작 형식입니다")
+    for key in ("base", "name", "rarity"):
+        if key != "base" and key not in craft:
+            continue
+        value = craft.get(key)
+        if not isinstance(value, str) or not value.strip() or not value.isprintable():
+            raise WebInputError(f"유효한 제작 {key} 값이 필요합니다")
+    if "itemLevel" in craft and type(craft["itemLevel"]) is not int:
+        raise WebInputError("itemLevel은 정수여야 합니다")
+    for side in ("prefixes", "suffixes"):
+        entries = craft.get(side, [])
+        if not isinstance(entries, list):
+            raise WebInputError(f"{side}는 접사 배열이어야 합니다")
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.keys() - {"mod", "range"}:
+                raise WebInputError("접사에는 mod와 range만 지정할 수 있습니다")
+            mod = entry.get("mod")
+            if not isinstance(mod, str) or not mod.strip() or not mod.isprintable():
+                raise WebInputError("접사 ID가 필요합니다")
+            if "range" in entry:
+                roll = entry["range"]
+                if type(roll) not in (int, float) or not 0 <= roll <= 1:
+                    raise WebInputError("접사 range는 0부터 1 사이의 수여야 합니다")
+
+
+def _craft_request(body: Any) -> tuple[str, dict[str, Any], int | None]:
+    if not isinstance(body, dict) or body.keys() - {
+        "slot",
+        "craft",
+        "expectedRevision",
+    }:
+        raise WebInputError(
+            "제작 요청에는 슬롯과 제작 정보, 빌드 버전만 지정할 수 있습니다"
+        )
+    slot = body.get("slot")
+    if not isinstance(slot, str) or not slot.strip() or not slot.isprintable():
+        raise WebInputError("제작할 슬롯의 이름이 필요합니다")
+    revision = body.get("expectedRevision")
+    if "expectedRevision" in body and (type(revision) is not int or revision < 0):
+        raise WebInputError("expectedRevision은 0 이상의 정수여야 합니다")
+    _validate_craft(body.get("craft"), workbench=True)
+    return slot, body["craft"], revision
+
+
 def _normalization_error(normalization: dict[str, Any]) -> JSONResponse | None:
     if normalization["normalizedRaw"] and normalization["status"] != "blocked":
         return None
@@ -2761,6 +2812,22 @@ def create_app(
             }
         }
 
+    def _comparison_actor(request: Request) -> str | None:
+        return _requester_user_id(request) or _hash_owner_token(
+            _request_owner_token(request)
+        )
+
+    def _comparison_busy() -> JSONResponse:
+        return JSONResponse(
+            {
+                "code": "compare_busy",
+                "error": "잠시 후 다시 비교해 주세요",
+                "retryAfter": 1,
+            },
+            status_code=429,
+            headers={"Retry-After": "1"},
+        )
+
     def _run_comparison(
         request: Request,
         spec: _ItemComparison,
@@ -2774,20 +2841,10 @@ def create_app(
             actor = grant.device.user.user_id
         else:
             sid = request.path_params["sid"]
-            actor = _requester_user_id(request) or _hash_owner_token(
-                _request_owner_token(request)
-            )
+            actor = _comparison_actor(request)
         with comparisons.admit(sid, limits.peer(request), actor) as admitted:
             if not admitted:
-                return JSONResponse(
-                    {
-                        "code": "compare_busy",
-                        "error": "잠시 후 다시 비교해 주세요",
-                        "retryAfter": 1,
-                    },
-                    status_code=429,
-                    headers={"Retry-After": "1"},
-                )
+                return _comparison_busy()
             session = sessions.get(sid)
             if grant:
                 overlay.revalidate(grant)
@@ -2982,13 +3039,80 @@ def create_app(
     async def overlay_compare_ep(request: Request) -> JSONResponse:
         return await _compare_request(request, multiple=True, delegated=True)
 
+    async def _craft_read(request: Request, *, preview: bool) -> JSONResponse:
+        if limited := limits.check(request, "compare"):
+            return limited
+        sid = request.path_params["sid"]
+        feature = "item_craft_preview" if preview else "item_craft_affixes"
+
+        def read() -> JSONResponse:
+            # Keep admission on the worker thread, even when the HTTP client cancels.
+            with comparisons.admit(
+                sid, limits.peer(request), _comparison_actor(request)
+            ) as admitted:
+                if not admitted:
+                    return _comparison_busy()
+                session = sessions.get(sid)
+                if preview:
+                    result = sessions.compare_item(
+                        session,
+                        slot=slot,
+                        craft=craft,
+                        expected_revision=revision,
+                        no_input_cache=True,
+                    )
+                else:
+                    result = sessions.craft_affixes(
+                        session, slot, craft, expected_revision=revision
+                    )
+                return JSONResponse(result)
+
+        try:
+            body = await read_json_body(request, limit=_MAX_COMPARE_BODY_BYTES)
+            slot, craft, revision = _craft_request(body)
+            response = await asyncio.to_thread(read)
+        except JsonBodyError as exc:
+            response = _error_response(
+                str(exc.detail), exc.status_code, code="invalid_json_body"
+            )
+        except WebInputError as exc:
+            response = _error_response(str(exc), code="invalid_argument")
+        except KeyError:
+            response = _error_response(
+                "세션을 찾을 수 없습니다", 404, code="session_not_found"
+            )
+        except EngineCommandError as exc:
+            _set_error_log(
+                request,
+                category="item_error",
+                level="warn",
+                code=exc.code,
+                message="아이템 제작 정보를 확인할 수 없습니다",
+                feature=feature,
+            )
+            response = _engine_error_response(exc)
+        except (EngineError, ValueError) as exc:
+            response = _exception_error_response(exc, request=request, feature=feature)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def craft_affixes_ep(request: Request) -> JSONResponse:
+        return await _craft_read(request, preview=False)
+
+    async def craft_preview_ep(request: Request) -> JSONResponse:
+        return await _craft_read(request, preview=True)
+
     async def equip_item_ep(request: Request) -> JSONResponse:
         session: WebSession | None = None
+        is_craft = False
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
             if denied := _require_session_owner(request, session):
                 return denied
             body = await _edit_body(request)
+            is_craft = body.get("craft") is not None
+            if is_craft:
+                _validate_craft(body["craft"], workbench=False)
             if not isinstance(body.get("slot"), str):
                 raise WebInputError("장착할 슬롯의 이름이 필요합니다")
             slot = body["slot"]
@@ -3086,11 +3210,13 @@ def create_app(
                 category="item_error" if is_item_err else "client_error",
                 level="warn",
                 code=exc.code,
-                message=exc.message,
+                message="제작 아이템을 장착할 수 없습니다" if is_craft else exc.message,
                 game=session.game if session is not None else None,
                 feature="item_equip",
                 session_id=request.path_params.get("sid"),
-                detail=exc.details if isinstance(exc.details, dict) else None,
+                detail=exc.details
+                if not is_craft and isinstance(exc.details, dict)
+                else None,
             )
             return _engine_error_response(exc)
         except (I18nBundleError, DbUnavailableError) as exc:
@@ -3110,11 +3236,13 @@ def create_app(
                 category="capacity_busy" if is_busy else "client_error",
                 level="warn",
                 code="server_busy" if is_busy else "equip_failed",
-                message=str(exc),
+                message="제작 아이템을 장착할 수 없습니다" if is_craft else str(exc),
                 game=session.game if session is not None else None,
                 feature="item_equip",
                 session_id=request.path_params.get("sid"),
             )
+            if is_craft and isinstance(exc, WebInputError):
+                return _error_response(str(exc), code="invalid_argument")
             return _exception_error_response(exc, 400, request=request)
 
     async def unequip_item_ep(request: Request) -> JSONResponse:
@@ -3680,6 +3808,16 @@ def create_app(
             compare_slots_ep,
             methods=["POST"],
         ),
+        Route(
+            "/api/sessions/{sid}/items/craft/affixes",
+            craft_affixes_ep,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/sessions/{sid}/items/craft/preview",
+            craft_preview_ep,
+            methods=["POST"],
+        ),
         Route("/api/sessions/{sid}/items/equip", equip_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/unequip", unequip_item_ep, methods=["POST"]),
         Route("/api/sessions/{sid}/items/flask", set_flask_ep, methods=["POST"]),
@@ -3952,7 +4090,11 @@ def create_app(
             code=code,
             message=str(exc),
         )
-        return JSONResponse({"code": code, "error": str(exc)}, status_code=409)
+        return JSONResponse(
+            {"code": code, "error": str(exc)},
+            status_code=409,
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def invalid_body(request: Request, exc: Exception) -> JSONResponse:
         if isinstance(exc, JsonBodyError):

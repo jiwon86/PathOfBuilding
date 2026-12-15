@@ -1,5 +1,5 @@
 -- pob_ai engine bridge commands: craft.*
--- What rare items can be made of: bases for a slot and the affixes a crafted item can still take.
+-- Bases for a slot and the affixes a crafted item can still take.
 -- The items themselves are given to items.equip and calc.what_if as { "craft": {...} }.
 local support = require("pob_ai.support")
 local itemspec = require("pob_ai.itemspec")
@@ -12,7 +12,7 @@ commands["craft.cluster_options"] = function(params)
 	return crafting.clusterOptions(support.required(params, "base", "string"))
 end
 
---- The item bases a rare for `slot` can be made from, with their implicits and requirements.
+--- Craftable bases for `slot`, with their allowed rarities, implicits and requirements.
 commands["craft.bases"] = function(params)
 	support.requireBuild()
 	local slot = itemspec.slot(support.required(params, "slot", "string"))
@@ -21,14 +21,19 @@ end
 
 --- The affixes that `craft` (see crafting.lua) can still take, and how many slots are open.
 commands["craft.affixes"] = function(params)
-	support.requireBuild()
+	local itemsTab = support.requireBuild().itemsTab
+	local slotName = support.optional(params, "slot", "string")
+	local slot = slotName and itemspec.slot(slotName)
 	local item = crafting.create(params.craft)
+	if slot and not itemsTab:IsItemValidForSlot(item, slotName) then
+		support.fail("invalid_slot", "a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
+	end
 	local tier = support.optional(params, "eldritchTier", "number")
 	if tier and (tier < 1 or tier > 6 or tier % 1 ~= 0) then
 		support.fail("invalid_argument", "eldritchTier must be a whole number from 1 to 6")
 	end
 	local available = crafting.available(item, params.craft, support.optional(params, "bench", "boolean", false), tier)
-	available.item = itemspec.describe(item)
+	available.item = itemspec.describe(item, slot and (slot.slotNum or 1))
 	return available
 end
 

@@ -390,6 +390,51 @@ export interface ItemCompareResponse {
   normalization?: ClipboardNormalizationReport | null;
 }
 
+export type CraftRarity = "NORMAL" | "MAGIC" | "RARE";
+
+export interface CraftAffixEntry {
+  mod: string;
+  range?: number;
+}
+
+export interface CraftSpec {
+  base: string;
+  rarity?: CraftRarity;
+  itemLevel?: number;
+  name?: string;
+  prefixes?: CraftAffixEntry[];
+  suffixes?: CraftAffixEntry[];
+}
+
+export interface CraftAffixOption {
+  id: string;
+  type: "Prefix" | "Suffix";
+  group?: string | null;
+  family: string;
+  level: number;
+  lines: string[];
+}
+
+export interface CraftAffixesResponse {
+  slot: string;
+  revision: number;
+  prefixes: { limit: number; used: number };
+  suffixes: { limit: number; used: number };
+  affixes: CraftAffixOption[];
+  item: ItemSummary;
+}
+
+export interface CraftPreviewResponse {
+  slot: string;
+  revision: number;
+  item: ItemSummary;
+  currentItem: ItemSummary | null;
+  before: ItemCompareStats;
+  after: ItemCompareStats;
+  delta: ItemCompareStats & { dpsPct: number | null; ehpPct: number | null };
+  displaced: string[];
+}
+
 /** 다중 슬롯 비파괴 비교용 저항 부족/초과 요약 (`POST /api/sessions/{sid}/items/compare-slots`) */
 export interface ResistGapMetric {
   missing: number | null;
@@ -1499,6 +1544,7 @@ export interface SlotBaseEntry {
   baseName?: string;
   type: string;
   rarity?: string;
+  allowedRarities?: CraftRarity[];
   weaponForm?: string | null;
   implicit?: string[];
   levelReq?: number;
