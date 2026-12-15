@@ -328,7 +328,8 @@
   }
 
   /* ── 2. 워크스페이스 상단바 (단일 46px 슬림 행, 오버플로 0) ─────────────── */
-  .topbar-unified {
+  .topbar-unified,
+  .topbar-unified.is-subbar {
     height: 46px;
     min-height: 46px;
     padding: 0 8px;

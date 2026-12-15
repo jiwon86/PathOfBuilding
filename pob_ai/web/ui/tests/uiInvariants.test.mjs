@@ -11,6 +11,7 @@ const UI_ROOT = path.resolve(__dirname, "..");
 const indexHtml = readFileSync(path.join(UI_ROOT, "index.html"), "utf8");
 const siteHeaderTsx = readFileSync(path.join(UI_ROOT, "src/components/SiteHeader.tsx"), "utf8");
 const stylesCss = readFileSync(path.join(UI_ROOT, "src/styles.css"), "utf8");
+const mobileShellCss = readFileSync(path.join(UI_ROOT, "src/mobile-shell.css"), "utf8");
 const presetManagerCss = readFileSync(
   path.join(UI_ROOT, "src/components/preset-manager.css"),
   "utf8",
@@ -68,6 +69,7 @@ function getDecl(body, prop) {
 }
 
 const styleRules = parseCssRules(stylesCss);
+const mobileRules = parseCssRules(mobileShellCss);
 const presetRules = parseCssRules(presetManagerCss);
 
 function findDesktopRule(rules, selectorTest) {
@@ -157,4 +159,40 @@ test("패시브 트리 HUD 컨트롤(직업/전직/Lv./레벨/+ 트리)은 26px 
   assert.equal(getDecl(presetBtn.body, "padding"), "0 8px");
   assert.equal(getDecl(presetSpan.body, "align-items"), "center");
   assert.equal(getDecl(presetSpan.body, "line-height"), "1");
+});
+
+test("좁은 화면(<=1160px)에서 워크스페이스 서브바(.topbar-unified.is-subbar)는 2줄 줄바꿈 시 height: auto를 보장해 하단 HUD와 겹치지 않는다", () => {
+  const wideMedia = styleRules.filter(
+    (r) => r.media === "@media (max-width: 1520px)" && r.selector.includes(".topbar-unified"),
+  );
+  const compactMedia = styleRules.filter(
+    (r) =>
+      r.media === "@media (max-width: 1160px)" &&
+      r.selector.includes(".topbar-unified.is-subbar"),
+  );
+  assert.ok(wideMedia.length > 0, "@media (max-width: 1520px) .topbar-unified 규칙이 존재해야 합니다.");
+  assert.ok(
+    compactMedia.length > 0,
+    "@media (max-width: 1160px) .topbar-unified.is-subbar 규칙이 존재해야 합니다.",
+  );
+  const lastWide = wideMedia[wideMedia.length - 1];
+  const lastCompact = compactMedia[compactMedia.length - 1];
+  assert.ok(
+    lastCompact.index > lastWide.index,
+    "@media (max-width: 1160px) 규칙은 @media (max-width: 1520px) 뒤에 선언되어 덮어쓰임을 방지해야 합니다.",
+  );
+  assert.equal(getDecl(lastCompact.body, "height"), "auto");
+  assert.equal(getDecl(lastCompact.body, "flex-wrap"), "wrap");
+
+  const mobileSubbar = mobileRules.filter(
+    (r) =>
+      r.media === "@media (max-width: 860px)" &&
+      r.selector.includes(".topbar-unified.is-subbar"),
+  );
+  assert.ok(
+    mobileSubbar.length > 0,
+    "mobile-shell.css @media (max-width: 860px)에서도 .topbar-unified.is-subbar를 단일 행으로 복원해야 합니다.",
+  );
+  assert.equal(getDecl(mobileSubbar[mobileSubbar.length - 1].body, "flex-wrap"), "nowrap");
+  assert.equal(getDecl(mobileSubbar[mobileSubbar.length - 1].body, "height"), "46px");
 });

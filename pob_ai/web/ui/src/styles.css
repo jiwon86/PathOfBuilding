@@ -7280,32 +7280,7 @@ table.cmp-table th {
   color: var(--text);
 }
 
-@media (max-width: 1080px) {
-  .topbar-unified {
-    height: auto;
-    flex-wrap: wrap;
-    gap: 4px 8px;
-    padding: 4px 10px 0;
-  }
-  .topbar-left {
-    flex: 1 1 auto;
-  }
-  .topbar-right {
-    flex: 0 0 auto;
-    min-width: 0;
-  }
-  .topbar-nav {
-    order: 3;
-    width: 100%;
-    justify-content: safe center;
-    overflow-x: auto;
-    height: 34px;
-    border-top: 1px solid var(--border);
-  }
-  .app-toast {
-    top: 84px;
-  }
-}
+/* 반응형 상단 워크스페이스 2줄 줄바꿈 규칙은 하단 @media (max-width: 1520px)/(max-width: 1320px) 뒤에 단일 배치한다. */
 
 
 /* ============================================================
@@ -13263,13 +13238,34 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
     font-size: 10.5px;
   }
 }
-@media (max-width: 1080px) {
+/* [UI INVARIANT] 1160px 이하(일본어 등 긴 탭 포함)에서 .topbar-unified.is-subbar가 2줄로 줄바꿈될 때
+   고정 height: 38px가 유지되어 하단 트리 HUD와 겹치지 않도록 동일/상위 선택자(.is-subbar)로 height: auto를 보장한다. */
+@media (max-width: 1160px) {
+  .topbar-unified,
+  .topbar-unified.is-subbar {
+    height: auto;
+    min-height: 38px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding: 5px 10px 0;
+  }
   .topbar-left {
     flex: 1 1 auto;
   }
   .topbar-right {
     flex: 0 0 auto;
     min-width: 0;
+  }
+  .topbar-nav {
+    order: 3;
+    width: 100%;
+    justify-content: safe center;
+    overflow-x: auto;
+    height: 34px;
+    border-top: 1px solid var(--border);
+  }
+  .app-toast {
+    top: 84px;
   }
 }
 .tree-hud-bottom {
