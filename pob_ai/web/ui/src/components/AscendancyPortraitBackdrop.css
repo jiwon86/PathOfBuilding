@@ -1,0 +1,89 @@
+/* 공식 4K 직업·어센던시 초상화 실루엣 배경 레이어 (카드·드로어 공용) */
+
+.asc-portrait-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 0;
+  border-radius: inherit;
+}
+
+.asc-portrait-backdrop-glow {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    ellipse 52% 110% at 88% 50%,
+    rgba(var(--asc-accent-rgb, 200, 165, 103), 0.24),
+    transparent 68%
+  );
+}
+
+/* 카드 높이에 맞춘 182:142 비율로 초상화 전체(얼굴·어깨)를 잘림 없이 우측에 배치한다. */
+.asc-portrait-backdrop-art {
+  position: absolute;
+  top: 0;
+  right: 0;
+  height: 100%;
+  width: auto;
+  aspect-ratio: 182 / 142;
+  transform-origin: right center;
+  opacity: 0.58;
+  filter: grayscale(0.18) contrast(1.08) brightness(0.9) saturate(1.06);
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(0, 0, 0, 0.42) 24%,
+    rgba(0, 0, 0, 0.96) 58%,
+    rgba(0, 0, 0, 0.9) 100%
+  );
+  mask-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(0, 0, 0, 0.42) 24%,
+    rgba(0, 0, 0, 0.96) 58%,
+    rgba(0, 0, 0, 0.9) 100%
+  );
+  transition: opacity 0.22s ease, transform 0.28s ease;
+  animation: ascPortraitFadeIn 0.22s ease-out both;
+}
+
+.asc-portrait-backdrop.is-compact .asc-portrait-backdrop-art {
+  opacity: 0.48;
+}
+
+.asc-portrait-backdrop-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(
+      90deg,
+      rgba(15, 14, 18, 0.94) 0%,
+      rgba(15, 14, 18, 0.8) 56%,
+      rgba(15, 14, 18, 0.22) 82%,
+      rgba(15, 14, 18, 0.1) 100%
+    ),
+    linear-gradient(180deg, rgba(15, 14, 18, 0.04) 48%, rgba(15, 14, 18, 0.46) 100%);
+}
+
+.index-recent-card:hover .asc-portrait-backdrop-art,
+.mybuilds-item:hover .asc-portrait-backdrop-art {
+  opacity: 0.8;
+  transform: scale(1.04);
+}
+
+@keyframes ascPortraitFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 0.58;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .asc-portrait-backdrop-art {
+    animation: none;
+    transition: none;
+  }
+}

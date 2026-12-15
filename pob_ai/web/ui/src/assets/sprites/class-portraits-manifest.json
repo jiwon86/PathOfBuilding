@@ -1,0 +1,272 @@
+{
+  "cellWidth": 182,
+  "cellHeight": 142,
+  "poe1": {
+    "Witch": [
+      0,
+      0
+    ],
+    "Ranger": [
+      182,
+      0
+    ],
+    "Shadow": [
+      364,
+      0
+    ],
+    "Marauder": [
+      546,
+      0
+    ],
+    "Duelist": [
+      728,
+      0
+    ],
+    "Templar": [
+      910,
+      0
+    ],
+    "Scion": [
+      0,
+      142
+    ],
+    "Elementalist": [
+      182,
+      142
+    ],
+    "Necromancer": [
+      364,
+      142
+    ],
+    "Occultist": [
+      546,
+      142
+    ],
+    "Deadeye": [
+      728,
+      142
+    ],
+    "Pathfinder": [
+      910,
+      142
+    ],
+    "Warden": [
+      0,
+      284
+    ],
+    "Assassin": [
+      182,
+      284
+    ],
+    "Saboteur": [
+      364,
+      284
+    ],
+    "Trickster": [
+      546,
+      284
+    ],
+    "Berserker": [
+      728,
+      284
+    ],
+    "Chieftain": [
+      910,
+      284
+    ],
+    "Juggernaut": [
+      0,
+      426
+    ],
+    "Champion": [
+      182,
+      426
+    ],
+    "Gladiator": [
+      364,
+      426
+    ],
+    "Slayer": [
+      546,
+      426
+    ],
+    "Guardian": [
+      728,
+      426
+    ],
+    "Hierophant": [
+      910,
+      426
+    ],
+    "Inquisitor": [
+      0,
+      568
+    ],
+    "Ascendant": [
+      182,
+      568
+    ],
+    "Reliquarian": [
+      364,
+      568
+    ],
+    "Luminary": [
+      546,
+      568
+    ]
+  },
+  "poe2": {
+    "Witch": [
+      0,
+      0
+    ],
+    "Sorceress": [
+      182,
+      0
+    ],
+    "Ranger": [
+      364,
+      0
+    ],
+    "Huntress": [
+      546,
+      0
+    ],
+    "Shadow": [
+      728,
+      0
+    ],
+    "Monk": [
+      910,
+      0
+    ],
+    "Duelist": [
+      0,
+      142
+    ],
+    "Mercenary": [
+      182,
+      142
+    ],
+    "Warrior": [
+      364,
+      142
+    ],
+    "Templar": [
+      546,
+      142
+    ],
+    "Druid": [
+      728,
+      142
+    ],
+    "Infernalist": [
+      910,
+      142
+    ],
+    "Blood Mage": [
+      0,
+      284
+    ],
+    "Lich": [
+      182,
+      284
+    ],
+    "Abyssal Lich": [
+      364,
+      284
+    ],
+    "Stormweaver": [
+      546,
+      284
+    ],
+    "Chronomancer": [
+      728,
+      284
+    ],
+    "Disciple of Varashta": [
+      910,
+      284
+    ],
+    "Deadeye": [
+      0,
+      426
+    ],
+    "Pathfinder": [
+      182,
+      426
+    ],
+    "Amazon": [
+      364,
+      426
+    ],
+    "Spirit Walker": [
+      546,
+      426
+    ],
+    "Ritualist": [
+      728,
+      426
+    ],
+    "Assassin": [
+      910,
+      426
+    ],
+    "Infiltrator": [
+      0,
+      568
+    ],
+    "Martial Artist": [
+      182,
+      568
+    ],
+    "Invoker": [
+      364,
+      568
+    ],
+    "Acolyte of Chayula": [
+      546,
+      568
+    ],
+    "Master at Arms": [
+      728,
+      568
+    ],
+    "Knight": [
+      910,
+      568
+    ],
+    "Tactician": [
+      0,
+      710
+    ],
+    "Witchhunter": [
+      182,
+      710
+    ],
+    "Gemling Legionnaire": [
+      364,
+      710
+    ],
+    "Titan": [
+      546,
+      710
+    ],
+    "Warbringer": [
+      728,
+      710
+    ],
+    "Smith of Kitava": [
+      910,
+      710
+    ],
+    "Oracle": [
+      0,
+      852
+    ],
+    "Shaman": [
+      182,
+      852
+    ]
+  }
+}

@@ -146,9 +146,12 @@ export const HeroIndex: React.FC<Props> = ({
   const [dragging, setDragging] = useState(false);
   const [loadingMode, setLoadingMode] = useState<LoadingMode>(null);
   const [loadingRecentSid, setLoadingRecentSid] = useState<string | null>(null);
+  const [highlightNewBuild, setHighlightNewBuild] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const highlightRafRef = useRef<number | null>(null);
 
   const detected = useMemo(() => detectBuildInputKind(query), [query]);
   const busy = loadingMode !== null;
@@ -163,7 +166,35 @@ export const HeroIndex: React.FC<Props> = ({
     [poe2Classes],
   );
 
+  const clearNewBuildHighlight = () => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    if (highlightRafRef.current !== null) {
+      window.cancelAnimationFrame(highlightRafRef.current);
+      highlightRafRef.current = null;
+    }
+    setHighlightNewBuild(false);
+  };
+
+  // URL/코드 미입력 상태에서 '빌드 열기'를 누르면 하단 새 빌드 버튼이 눈에 띄게 강조되도록 펄스 하이라이트를 재생한다.
+  const triggerNewBuildHighlight = () => {
+    clearNewBuildHighlight();
+    highlightRafRef.current = window.requestAnimationFrame(() => {
+      highlightRafRef.current = null;
+      setHighlightNewBuild(true);
+      highlightTimerRef.current = window.setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightNewBuild(false);
+      }, 2600);
+    });
+  };
+
+  useEffect(() => clearNewBuildHighlight, []);
+
   const toggleBlankClasses = (game: GameId) => {
+    clearNewBuildHighlight();
     setOpenStartGame((prev) => {
       const next = prev === game ? null : game;
       if (next && isKo) void ensurePack(next);
@@ -182,10 +213,11 @@ export const HeroIndex: React.FC<Props> = ({
   const submitQuery = async (autoRecommend: boolean) => {
     const trimmed = query.trim();
     if (!trimmed) {
+      triggerNewBuildHighlight();
       setError(
         t(
-          "PoB 공유코드, pobb.in / Maxroll / poe.ninja 링크, XML 또는 .build 파일을 입력·첨부해 주세요.",
-          "Paste a PoB share code, pobb.in / Maxroll / poe.ninja URL, XML, or attach a .build / .xml / .txt file.",
+          "PoB 공유코드·외부 링크·파일을 입력하거나, 아래의 PoE 1 / PoE 2 새 빌드 버튼으로 바로 시작해 보세요.",
+          "Paste a PoB code, link, or file — or click New PoE 1 / PoE 2 Build below to start fresh.",
         ),
       );
       inputRef.current?.focus();
@@ -220,6 +252,7 @@ export const HeroIndex: React.FC<Props> = ({
   };
 
   const submitFile = async (file: File, autoRecommend = true) => {
+    clearNewBuildHighlight();
     setLoadingMode(autoRecommend ? "recommend" : "open");
     setError(null);
     try {
@@ -342,6 +375,7 @@ export const HeroIndex: React.FC<Props> = ({
               autoComplete="off"
               onChange={(e) => {
                 setQuery(e.target.value);
+                clearNewBuildHighlight();
                 if (error) setError(null);
               }}
               onFocus={() => setOmniboxFocused(true)}
@@ -437,7 +471,7 @@ export const HeroIndex: React.FC<Props> = ({
 
             <button
               type="button"
-              className={`ghost-action ${openStartGame === "poe1" ? "is-active" : ""}`}
+              className={`ghost-action ${openStartGame === "poe1" ? "is-active" : ""} ${highlightNewBuild ? "is-new-build-highlight" : ""}`}
               disabled={busy || !gamesAvailable.poe1}
               aria-expanded={openStartGame === "poe1"}
               aria-controls="poe-start-classes"
@@ -448,13 +482,13 @@ export const HeroIndex: React.FC<Props> = ({
               ) : (
                 <Plus size={13} />
               )}
-              <span>{t("PoE 1 빈 빌드", "Blank PoE 1")}</span>
+              <span>{t("PoE 1 새 빌드", "New PoE 1 Build")}</span>
             </button>
 
             {gamesAvailable.poe2 && (
               <button
                 type="button"
-                className={`ghost-action ${openStartGame === "poe2" ? "is-active" : ""}`}
+                className={`ghost-action ${openStartGame === "poe2" ? "is-active" : ""} ${highlightNewBuild ? "is-new-build-highlight" : ""}`}
                 disabled={busy}
                 aria-expanded={openStartGame === "poe2"}
                 aria-controls="poe-start-classes"
@@ -465,7 +499,7 @@ export const HeroIndex: React.FC<Props> = ({
                 ) : (
                   <Plus size={13} />
                 )}
-                <span>{t("PoE 2 빈 빌드", "Blank PoE 2")}</span>
+                <span>{t("PoE 2 새 빌드", "New PoE 2 Build")}</span>
               </button>
             )}
           </div>
@@ -562,6 +596,8 @@ export const HeroIndex: React.FC<Props> = ({
                       game={entry.game}
                       name={entry.name}
                       level={entry.summary?.level ?? 90}
+                      className={entry.summary?.className}
+                      ascendancy={entry.summary?.ascendClassName}
                       roleLabel={roleLabel}
                       updatedAtMs={entry.updatedAt * 1000}
                       variant="account"
@@ -624,6 +660,8 @@ export const HeroIndex: React.FC<Props> = ({
                       game={entry.game}
                       name={entry.name}
                       level={entry.level}
+                      className={entry.className}
+                      ascendancy={entry.ascendancy}
                       roleLabel={roleLabel}
                       updatedAtMs={entry.updatedAt}
                       variant="recent"

@@ -22,6 +22,7 @@ import type { MyGuideSummary } from "../guides/types";
 import { useI18n } from "../i18n";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type { AccountBuildEntry, AuthStatus, GameId } from "../types";
+import { AscendancyPortraitBackdrop } from "./AscendancyPortraitBackdrop";
 import { GameBadge } from "./BrandPrimitives";
 
 export const GoogleGIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
@@ -517,6 +518,12 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                       : t("초안", "Draft");
                 return (
                   <div key={g.guideId} className="mybuilds-item">
+                    <AscendancyPortraitBackdrop
+                      game={g.game}
+                      className={g.className}
+                      ascendancy={g.ascendancy}
+                      variant="compact"
+                    />
                     <button
                       type="button"
                       className="mybuilds-item-main"
@@ -651,6 +658,12 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                   key={entry.sessionId}
                   className={`mybuilds-item ${isCurrent ? "is-current" : ""}`}
                 >
+                  <AscendancyPortraitBackdrop
+                    game={entry.game}
+                    className={entry.summary?.className}
+                    ascendancy={entry.summary?.ascendClassName}
+                    variant="compact"
+                  />
                   <button
                     type="button"
                     className="mybuilds-item-main"

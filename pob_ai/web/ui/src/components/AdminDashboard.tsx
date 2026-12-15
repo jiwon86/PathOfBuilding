@@ -66,7 +66,7 @@ function readAdminPageFromLocation(): AdminPage {
 
 const FEATURE_LABELS: Record<string, string> = {
   import: "빌드 가져오기 (코드·URL·XML)",
-  new: "빈 빌드 시작",
+  new: "새 빌드 시작",
   recommend: "빌드 추천 실행",
   sin_ask: "씬(Sin) 조언 질문",
   share_restore: "공유 링크 복원 (#pob=)",
@@ -80,7 +80,7 @@ const COUNTRY_ACTION_LABELS: Record<string, string> = {
   pageview: "페이지 방문",
   edit: "빌드 편집",
   import: "빌드 가져오기",
-  new: "빈 빌드 시작",
+  new: "새 빌드 시작",
   recommend: "빌드 추천",
   sin_ask: "씬 질문",
   share_restore: "공유 링크 복원",

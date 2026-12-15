@@ -5,12 +5,15 @@ import { Loader2, X } from "lucide-react";
 import { useI18n } from "../i18n";
 import { formatRelativeTime } from "../sessionStorage";
 import type { GameId } from "../types";
+import { AscendancyPortraitBackdrop } from "./AscendancyPortraitBackdrop";
 import { GameBadge } from "./BrandPrimitives";
 
 export interface BuildEntryCardProps {
   game: GameId;
   name: string;
   level: number;
+  className?: string | null;
+  ascendancy?: string | null;
   roleLabel?: string;
   updatedAtMs: number;
   variant?: "account" | "recent";
@@ -25,6 +28,8 @@ export const BuildEntryCard: React.FC<BuildEntryCardProps> = ({
   game,
   name,
   level,
+  className = null,
+  ascendancy = null,
   roleLabel = "",
   updatedAtMs,
   variant = "recent",
@@ -39,6 +44,12 @@ export const BuildEntryCard: React.FC<BuildEntryCardProps> = ({
     <div
       className={`index-recent-card${variant === "account" ? " is-account" : ""}${isLoading ? " is-loading" : ""}`}
     >
+      <AscendancyPortraitBackdrop
+        game={game}
+        className={className}
+        ascendancy={ascendancy}
+        variant="card"
+      />
       <button
         type="button"
         className="index-recent-main"

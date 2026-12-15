@@ -2875,6 +2875,36 @@ table.cmp-table th {
   color: #f4ece0;
 }
 
+/* URL·코드 미입력 상태로 '빌드 열기' 제출 시 하단 새 빌드 버튼 강조 펄스 */
+.ghost-action.is-new-build-highlight {
+  border-color: #e4be78;
+  background: linear-gradient(135deg, rgba(200, 165, 103, 0.24), rgba(32, 25, 16, 0.96));
+  color: #fff2d4;
+  box-shadow: 0 0 0 1px rgba(228, 190, 120, 0.45), 0 0 18px rgba(200, 165, 103, 0.36);
+  animation: newBuildHighlightPulse 1.15s ease-in-out 2;
+}
+
+@keyframes newBuildHighlightPulse {
+  0% {
+    transform: translateY(0) scale(1);
+    box-shadow: 0 0 0 0 rgba(228, 190, 120, 0.72), 0 0 12px rgba(200, 165, 103, 0.32);
+  }
+  45% {
+    transform: translateY(-1px) scale(1.03);
+    box-shadow: 0 0 0 6px rgba(228, 190, 120, 0), 0 0 22px rgba(228, 190, 120, 0.56);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+    box-shadow: 0 0 0 0 rgba(228, 190, 120, 0), 0 0 16px rgba(200, 165, 103, 0.32);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ghost-action.is-new-build-highlight {
+    animation: none;
+  }
+}
+
 .index-footer {
   position: relative;
   z-index: 2;
@@ -10189,6 +10219,8 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 }
 
 .index-recent-main {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -10247,11 +10279,13 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 .index-recent-meta span:last-child {
   flex-shrink: 0;
   font-size: 10.5px;
-  color: #7c7468;
+  color: #9c9486;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92);
 }
 
 .index-recent-remove {
   position: absolute;
+  z-index: 2;
   top: 5px;
   right: 5px;
   display: inline-flex;
@@ -13210,6 +13244,8 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 }
 
 .mybuilds-item {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: stretch;
   gap: 6px;
@@ -13231,6 +13267,8 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 }
 
 .mybuilds-item-main {
+  position: relative;
+  z-index: 1;
   flex: 1;
   min-width: 0;
   background: none;
@@ -13274,6 +13312,8 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 }
 
 .mybuilds-item-actions {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 4px;
