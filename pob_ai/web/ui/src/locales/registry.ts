@@ -55,10 +55,11 @@ export const LOCALE_SPECS: Readonly<Record<LocaleId, LocaleSpec>> = {
     label: "Japanese",
     nativeLabel: "日本語",
     shortLabel: "JPN",
-    maturity: "internal",
+    maturity: "beta",
     numberLocale: "ja-JP",
     tradeHost: "jp.pathofexile.com",
-    capabilities: { db: false, clipboard: false, ui: false, seo: false, overlay: false },
+    // 1단계(Soft Launch): PoE 2 공식 일본어 DB·핵심 UI·한정 SEO 활성화(클립보드·오버레이는 2/3단계 잠금 유지).
+    capabilities: { db: true, clipboard: false, ui: true, seo: true, overlay: false },
   },
   "zh-tw": {
     code: "zh-tw",

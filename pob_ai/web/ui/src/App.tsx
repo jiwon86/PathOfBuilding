@@ -335,10 +335,14 @@ const MainApp: React.FC = () => {
     applyDocumentSeo({
       title: isKo
         ? "POB AGENT (BETA) — PoE 1 & PoE 2 한글 웹 PoB · 빌드 분석 · 통합 DB"
-        : "POB AGENT (BETA) — Is Your Build Good? (PoE1 & PoE2)",
+        : lang === "ja"
+          ? "POB AGENT (BETA) — PoE 1 & PoE 2 日本語対応Web版PoB・ビルド分析・公式DB"
+          : "POB AGENT (BETA) — Is Your Build Good? (PoE1 & PoE2)",
       description: isKo
         ? "설치 없는 웹/모바일 Path of Building 1 & 2 — PoB 공유코드·pobb.in·Maxroll·인게임 .build 지원, 한글 패시브·장비·스킬 통합 DB 및 업그레이드 추천."
-        : "No-install Web Path of Building for PoE 1 & 2 powered by the real upstream PoB engine — passive tree diff, gear/runes, item & gem DB, and upgrade recommendations.",
+        : lang === "ja"
+          ? "インストール不要のWeb/モバイル版Path of Building — PoB共有コード・pobb.in・Maxroll・.build対応、PoE2公式日本語DB（装備・スキルジェム・パッシブ）をブラウザですぐ利用できます。"
+          : "No-install Web Path of Building for PoE 1 & 2 powered by the real upstream PoB engine — passive tree diff, gear/runes, item & gem DB, and upgrade recommendations.",
       canonicalPath: "/",
       lang,
     });

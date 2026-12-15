@@ -93,33 +93,85 @@ def _japanese_urls(seo: DbSeoService, shard: str) -> set[str]:
     return urls
 
 
-def test_japanese_seo_requires_opt_in(db: DbStore, seo: DbSeoService) -> None:
+def test_japanese_seo_respects_locale_opt_in_and_default_stage1_beta(
+    db: DbStore, seo: DbSeoService
+) -> None:
     class NoJapaneseReads(I18nBundle):
         def dictionary(self, game: GameId, kind: BundleKind) -> DictionaryPayload:
             assert kind != "ja"
             return super().dictionary(game, kind)
 
     guarded = NoJapaneseReads(DEFAULT_BUNDLE_DIR)
-    default = DbSeoService(db, i18n_bundle=guarded)
-    assert default.resolve_lang("ja") == "en"
+    # 1) seo_locales에서 ja를 명시 비활성화하면 일본어 사전 접근 및 URL 발행이 0건이어야 한다.
+    disabled = DbSeoService(db, i18n_bundle=guarded, seo_locales={"en", "ko"})
+    assert disabled.resolve_lang("ja") == "en"
     assert seo.resolve_lang(" JA ") == "ja"
-    for service in (default, seo):
+    for service in (disabled, seo):
         assert service.resolve_lang(" KO ") == "ko"
         assert service.resolve_lang("unknown") == "en"
-    page = _render(default, "/db/poe2/items", "ja")
+    page = _render(disabled, "/db/poe2/items", "ja")
     assert "?lang=ja" not in page and "ja_JP" not in page
-    assert not _japanese_urls(default, "core")
-    assert not _japanese_urls(default, "poe2-items")
-    # PoE 1에는 일본어를 켜도 사전 접근이나 사이트맵 변경이 없다.
+    assert not _japanese_urls(disabled, "core")
+    assert not _japanese_urls(disabled, "poe2-items")
+
+    # 2) Stage 1 Beta 기본 레지스트리(ja.seo=True)에서는 기본 DbSeoService가 PoE 2 한정 일본어 SEO를 활성화한다.
+    default_live = DbSeoService(db, i18n_bundle=I18nBundle(DEFAULT_BUNDLE_DIR))
+    assert default_live.resolve_lang("ja") == "ja"
+    assert f"{_ORIGIN}/db/poe2/items" in _japanese_urls(default_live, "core")
+    assert _japanese_urls(default_live, "poe2-items")
+
+    # 3) PoE 1에는 일본어를 켜도 사전 접근이나 사이트맵 변경이 없다.
     enabled = DbSeoService(db, i18n_bundle=guarded, seo_locales=_LOCALES)
     for category in _CATEGORIES:
         shard = f"poe1-{category}"
-        assert enabled.render_sitemap_shard(shard) == default.render_sitemap_shard(
+        assert enabled.render_sitemap_shard(shard) == disabled.render_sitemap_shard(
             shard
         )
     assert _render(enabled, "/db/poe1/passives", "ja") == _render(
-        default, "/db/poe1/passives", "en"
+        disabled, "/db/poe1/passives", "en"
     )
+
+
+def test_server_spa_route_wires_db_seo_resolve_lang_for_japanese(
+    db: DbStore, tmp_path: Path
+) -> None:
+    """실제 Starlette spa_index 라우트가 ?lang=ja를 db_seo.resolve_lang으로 전달해 SSR한다."""
+    from starlette.testclient import TestClient
+
+    from pob_ai.web.server import create_app
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text(_INDEX.read_text(encoding="utf-8"), encoding="utf-8")
+    app = create_app(
+        public_mode=True,
+        ui_dist_dir=dist,
+        session_store_dir=tmp_path / "sessions",
+        db_bundle_dir=db.bundle_dir,
+        i18n_bundle_dir=DEFAULT_BUNDLE_DIR,
+    )
+    with TestClient(app) as client:
+        res_list = client.get("/db/poe2/items?lang=ja")
+        assert res_list.status_code == 200
+        assert '<html lang="ja">' in res_list.text
+        assert 'rel="canonical" href="https://pobagent.com/db/poe2/items?lang=ja"' in res_list.text
+        assert 'property="og:locale" content="ja_JP"' in res_list.text
+
+        res_item = client.get("/db/poe2/items/base--ruby-ring?lang=ja")
+        assert res_item.status_code == 200
+        assert "ルビーの指輪" in res_item.text
+        assert 'rel="canonical" href="https://pobagent.com/db/poe2/items/base--ruby-ring?lang=ja"' in res_item.text
+
+        # PoE 1 / 홈 / 가이드는 ?lang=ja 요청이어도 영문 정규 URL을 유지한다.
+        res_poe1 = client.get("/db/poe1/items?lang=ja")
+        assert res_poe1.status_code == 200
+        assert 'rel="canonical" href="https://pobagent.com/db/poe1/items"' in res_poe1.text
+        assert "?lang=ja" not in res_poe1.text
+
+        res_core = client.get("/sitemaps/core.xml")
+        assert res_core.status_code == 200
+        assert "https://pobagent.com/db/poe2/items?lang=ja" in res_core.text
+        assert 'hreflang="ja"' in res_core.text
 
 
 def _localized_body(seo: DbSeoService, path: str, kind: str) -> str:

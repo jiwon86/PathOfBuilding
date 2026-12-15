@@ -32,6 +32,7 @@ import { PoeBrandEmblem } from "../components/PoeIcons";
 import { dbPath } from "../db/route";
 import type { DbGemRow, DbItemRow } from "../db/types";
 import { useI18n } from "../i18n";
+import { applyDocumentSeo } from "../seoMeta";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type { AuthStatus, GameId } from "../types";
 import {
@@ -114,7 +115,7 @@ export default function GuideDirectoryPage({
   onExit,
   onStartWriteFromCurrentBuild,
 }: GuideDirectoryPageProps) {
-  const { isKo, t } = useI18n();
+  const { isKo, lang, t } = useI18n();
 
   const rawGame = params.get("game");
   const activeGame: GameId = rawGame === "poe1" ? "poe1" : rawGame === "poe2" ? "poe2" : defaultGame;
@@ -140,6 +141,24 @@ export default function GuideDirectoryPage({
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [copiedGuideId, setCopiedGuideId] = useState<string | null>(null);
+
+  // /guides 진입 시 canonical·hreflang을 서버 SSR(EN/KO 한정)과 동기화해 이전 DB 경로의 hreflang="ja" 잔류를 막는다.
+  useEffect(() => {
+    applyDocumentSeo({
+      title: isKo
+        ? "PoE 1 & PoE 2 빌드 가이드 — POB AGENT"
+        : lang === "ja"
+          ? "PoE 1 & PoE 2 ビルドガイド — POB AGENT"
+          : "PoE 1 & PoE 2 Build Guides — POB AGENT",
+      description: isKo
+        ? "패스 오브 엑자일 1·2 실전 빌드 가이드 — 단계별 패시브 트리, 스킬 젬, 장비 구성을 브라우저에서 바로 확인하세요."
+        : lang === "ja"
+          ? "Path of Exile 1・2 ビルドガイド — 段階別パッシブツリー・スキルジェム・装備構成をブラウザですぐ確認できます。"
+          : "Path of Exile 1 & 2 build guides with stage-by-stage passive trees, skill gems, and gear setups in the browser.",
+      canonicalPath: "/guides",
+      lang,
+    });
+  }, [isKo, lang]);
 
   useEffect(() => {
     setSearchDraft(urlQuery);

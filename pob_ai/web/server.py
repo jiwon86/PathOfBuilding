@@ -4005,8 +4005,7 @@ def create_app(
             guide_page = path == "guides" or path.startswith("guides/") or guide_detail
             if request.method == "GET" and (not path or share or db_page or guide_page):
                 request.state.pageview = True
-            raw_lang = (request.query_params.get("lang") or "").strip().lower()
-            page_lang: Literal["ko", "en"] = "ko" if raw_lang == "ko" else "en"
+            page_lang = db_seo.resolve_lang(request.query_params.get("lang"))
             if share:
                 page = await asyncio.to_thread(
                     _share_page, dist / "index.html", sessions, path[2:]

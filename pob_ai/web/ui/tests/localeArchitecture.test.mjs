@@ -31,19 +31,28 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LOCALES_ROOT = path.resolve(__dirname, "../src/locales");
 
-test("Phase 0 언어팩 레지스트리는 en/ko만 GA 공개하고 ja/zh-tw/ru는 모든 기능이 internal(false)이다", () => {
+test("언어팩 레지스트리는 en/ko GA, ja Stage 1 Beta(db·ui·seo 활성 / clipboard·overlay 잠금), zh-tw/ru internal 정책을 지킨다", () => {
   assert.deepEqual(LOCALE_ORDER, ["en", "ko", "ja", "zh-tw", "ru"]);
   const enabledUi = listEnabledLocales("ui").map((s) => s.code);
   const enabledSeo = listEnabledLocales("seo").map((s) => s.code);
   const enabledDb = listEnabledLocales("db").map((s) => s.code);
   const enabledClipboard = listEnabledLocales("clipboard").map((s) => s.code);
+  const enabledOverlay = listEnabledLocales("overlay").map((s) => s.code);
 
-  assert.deepEqual(enabledUi, ["en", "ko"]);
-  assert.deepEqual(enabledSeo, ["en", "ko"]);
-  assert.deepEqual(enabledDb, ["en", "ko"]);
+  assert.deepEqual(enabledUi, ["en", "ko", "ja"]);
+  assert.deepEqual(enabledSeo, ["en", "ko", "ja"]);
+  assert.deepEqual(enabledDb, ["en", "ko", "ja"]);
   assert.deepEqual(enabledClipboard, ["en", "ko"]);
+  assert.deepEqual(enabledOverlay, ["en", "ko"]);
 
-  for (const code of ["ja", "zh-tw", "ru"]) {
+  assert.equal(LOCALE_SPECS.ja.maturity, "beta");
+  assert.equal(isLocaleCapabilityEnabled("ja", "db"), true);
+  assert.equal(isLocaleCapabilityEnabled("ja", "ui"), true);
+  assert.equal(isLocaleCapabilityEnabled("ja", "seo"), true);
+  assert.equal(isLocaleCapabilityEnabled("ja", "clipboard"), false);
+  assert.equal(isLocaleCapabilityEnabled("ja", "overlay"), false);
+
+  for (const code of ["zh-tw", "ru"]) {
     const spec = LOCALE_SPECS[code];
     assert.equal(spec.maturity, "internal");
     for (const cap of ["db", "clipboard", "ui", "seo", "overlay"]) {
@@ -78,9 +87,23 @@ test("parseCanonicalLocaleCode와 normalizeLocaleCode는 엄격한 정규 코드
 });
 
 test("resolveInitialUiLocale은 URL·저장값은 정규 코드만 허용하고 비활성(internal) 언어를 절대 선택하지 않는다", () => {
-  // 쿼리·저장값·브라우저 모두 미공개 언어(ja/zh-tw/ru)여도 Phase 0에서는 en으로 안전 폴백한다.
-  assert.deepEqual(resolveInitialUiLocale("?lang=ja", "zh-tw", ["ru-RU", "ja-JP"]), {
+  // 미공개 언어(zh-tw/ru)는 쿼리·저장값·브라우저 모두 en으로 안전 폴백한다.
+  assert.deepEqual(resolveInitialUiLocale("?lang=zh-tw", "ru", ["ru-RU", "zh-TW"]), {
     lang: "en",
+    persistFromQuery: false,
+  });
+  // Stage 1 Beta(ja.ui=true): ?lang=ja 쿼리와 ja-JP 브라우저는 ja를 선택한다.
+  assert.deepEqual(resolveInitialUiLocale("?lang=ja", "en", ["en-US"]), {
+    lang: "ja",
+    persistFromQuery: true,
+  });
+  assert.deepEqual(resolveInitialUiLocale("", null, ["ja-JP", "ko-KR"]), {
+    lang: "ja",
+    persistFromQuery: false,
+  });
+  // 비활성 ru를 건너뛰고 활성 차순위 ko를 선택한다.
+  assert.deepEqual(resolveInitialUiLocale("", null, ["ru-RU", "ko-KR"]), {
+    lang: "ko",
     persistFromQuery: false,
   });
   // SSR 계약 일치: ?lang=ko-KR이나 ?lang=ko_anything은 URL에서 정규 코드로 취급·저장하지 않는다.
@@ -90,11 +113,6 @@ test("resolveInitialUiLocale은 URL·저장값은 정규 코드만 허용하고 
   });
   assert.deepEqual(resolveInitialUiLocale("?lang=ko_anything", null, ["en-US"]), {
     lang: "en",
-    persistFromQuery: false,
-  });
-  // 브라우저 선호 목록에 [ja-JP, ko-KR]이 오면 비활성 ja를 건너뛰고 활성 차순위 ko를 선택한다.
-  assert.deepEqual(resolveInitialUiLocale("", null, ["ja-JP", "ko-KR"]), {
-    lang: "ko",
     persistFromQuery: false,
   });
   // [en-US, ko-KR]은 최우선 활성 언어인 en을 유지한다.
@@ -165,7 +183,7 @@ test("게임 사전 팩 캐시는 game:locale 단위로 격리되고 단조 시�
 
   assert.equal(canLoadGamePackLocale("ko"), true);
   assert.equal(canLoadGamePackLocale("en"), false);
-  assert.equal(canLoadGamePackLocale("ja"), false);
+  assert.equal(canLoadGamePackLocale("ja"), true);
   assert.equal(canLoadGamePackLocale("zh-tw"), false);
   assert.equal(canLoadGamePackLocale("ru"), false);
 

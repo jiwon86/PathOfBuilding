@@ -388,22 +388,26 @@ test("isValidJaSeoText와 computeDocumentSeoLinks는 서버 SSR(db_seo.py) 한�
   assert.equal(isValidJaSeoText("[Fire|火] ダメージ", "Fire Damage"), false);
   assert.equal(isValidJaSeoText("スパーク", "スパーク"), false);
 
-  // 1) 기본 레지스트리(ja.seo === false): ?lang=ja 요청이어도 EN canonical 유지, hreflang="ja" 미출력 및 stale 제거 목록 포함
-  const defaultRes = computeDocumentSeoLinks("/db/poe2/items/base--ruby-ring", "ja", ["en", "ko", "ja"]);
-  assert.equal(defaultRes.canonicalUrl, "https://pobagent.com/db/poe2/items/base--ruby-ring");
+  // 1) ja.seo 비활성 강제 시: ?lang=ja 요청이어도 EN canonical 유지, hreflang="ja" 미출력 및 stale 제거 목록 포함
+  const disabledRes = computeDocumentSeoLinks(
+    "/db/poe2/items/base--ruby-ring",
+    "ja",
+    ["en", "ko", "ja"],
+    ["en", "ko"],
+  );
+  assert.equal(disabledRes.canonicalUrl, "https://pobagent.com/db/poe2/items/base--ruby-ring");
   assert.deepEqual(
-    defaultRes.alternates.map((a) => a.hreflang),
+    disabledRes.alternates.map((a) => a.hreflang),
     ["en", "ko", "x-default"],
   );
-  assert.ok(defaultRes.staleHreflangs.includes("ja"));
+  assert.ok(disabledRes.staleHreflangs.includes("ja"));
 
-  // 2) ja SEO 활성화 시 번역된 PoE 2 상세 페이지는 자기 canonical(?lang=ja) + 상호 hreflang="ja" 발행
+  // 2) Stage 1 Beta 기본 레지스트리(ja.seo === true): 번역된 PoE 2 상세 페이지는 자기 canonical(?lang=ja) + 상호 hreflang="ja" 발행
   const jaEnabled = ["en", "ko", "ja"];
   const translatedRes = computeDocumentSeoLinks(
     "/db/poe2/items/base--ruby-ring",
     "ja",
     ["en", "ko", "ja"],
-    jaEnabled,
   );
   assert.equal(translatedRes.canonicalUrl, "https://pobagent.com/db/poe2/items/base--ruby-ring?lang=ja");
   assert.deepEqual(

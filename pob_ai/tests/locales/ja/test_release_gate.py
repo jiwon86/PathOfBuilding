@@ -13,7 +13,7 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -674,10 +674,13 @@ def _release_blockers(coverage: Mapping[str, Mapping[str, Coverage]]) -> list[st
     return blockers
 
 
-def _locked() -> bool:
+def _clipboard_locked() -> bool:
+    """실물 EN/JA 100쌍 게이트 통과 전에는 클립보드·오버레이와 GA 승격을 반드시 잠근다."""
     spec = get_locale_spec("ja")
-    return spec.maturity == "internal" and not any(
-        getattr(spec.capabilities, flag.name) for flag in fields(spec.capabilities)
+    return (
+        spec.maturity != "ga"
+        and not spec.capabilities.clipboard
+        and not spec.capabilities.overlay
     )
 
 
@@ -686,7 +689,11 @@ def test_ja_stays_locked_until_the_release_gate_passes(
     coverage: dict[str, dict[str, Coverage]],
 ) -> None:
     blockers = _release_blockers(coverage)
+    real_blockers = _real_gate(_fixtures(), "poe2").blockers("poe2")
     short = _real_gate(_fixtures(), "poe2").pairs < RELEASE_MIN_INGAME
     assert any(b.startswith("ingame poe2 pairs") for b in blockers) == short
-    # 막는 항목이 하나라도 있으면 ja는 internal이고 기능 플래그는 모두 꺼져 있어야 한다.
-    assert not blockers or _locked(), blockers
+    # 1단계(beta)에서 db/ui/seo를 한정 공개하더라도, 실물 클립보드 게이트 미충족 동안
+    # clipboard·overlay는 반드시 False이고 maturity는 ga로 승격될 수 없다.
+    assert not real_blockers or _clipboard_locked(), real_blockers
+    # 전체 게이트(실물 100쌍 + DB 공백 0) 미충족 시 maturity는 ga가 될 수 없다.
+    assert not blockers or get_locale_spec("ja").maturity != "ga", blockers

@@ -52,6 +52,7 @@ import {
 import { lazyWithRecovery } from "../lazyWithRecovery";
 import { ResourceError } from "../db/DbNotice";
 import { useI18n } from "../i18n";
+import { applyDocumentSeo } from "../seoMeta";
 import { copyTextToClipboard, formatRelativeTime, type WorkspaceTabId } from "../sessionStorage";
 import type { AuthStatus, GameId, GemEntry, SkillGroup, SlotEntry } from "../types";
 import { guideApi, type GuideDetailResponse } from "./api";
@@ -149,7 +150,7 @@ export default function GuideReaderPage({
   onOpenForkedSession,
   onEditGuide,
 }: GuideReaderPageProps) {
-  const { isKo, t } = useI18n();
+  const { isKo, lang, t } = useI18n();
   const [detail, setDetail] = useState<GuideDetailResponse | null>(null);
   // 상세 응답으로 현재 guideId의 게임이 확정되기 전에는 사전·키워드·에셋 요청을 보류한다.
   const resolvedGame: GameId | null =
@@ -244,6 +245,31 @@ export default function GuideReaderPage({
   const guide = detail?.guide.guideId === guideId ? detail.guide : null;
   const doc = guide?.document ?? null;
   const stages: GuideStage[] = doc?.stages ?? [];
+
+  // 가이드 상세(/g/<id>)는 단일 정규 URL 정책(guides_api.py)을 따르며 이전 경로의 hreflang="ja" 잔류를 제거한다.
+  useEffect(() => {
+    const title = guide?.title
+      ? `${guide.title} — POB AGENT`
+      : isKo
+        ? "빌드 가이드 — POB AGENT"
+        : lang === "ja"
+          ? "ビルドガイド — POB AGENT"
+          : "Build Guide — POB AGENT";
+    const description =
+      guide?.subtitle?.trim() ||
+      (isKo
+        ? "PoB 기반 단계별 패시브 트리·스킬 젬·장비 빌드 가이드"
+        : lang === "ja"
+          ? "PoBベースの段階別パッシブツリー・スキルジェム・装備ビルドガイド"
+          : "Interactive PoB-backed build guide with stage-by-stage tree, gems, and gear.");
+    applyDocumentSeo({
+      title,
+      description,
+      canonicalPath: `/g/${guideId}`,
+      lang,
+      availableSeoLocales: ["en"],
+    });
+  }, [guideId, guide?.title, guide?.subtitle, isKo, lang]);
 
   const activeStageIndex = useMemo(() => {
     if (stages.length === 0) return -1;
