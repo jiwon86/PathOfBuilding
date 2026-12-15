@@ -34,15 +34,15 @@
             "keywords": 0,
             "termsKo": 0
           },
-          "sha256": "21a68b21ff1e898e8568c36e85c0501d9e281ee223827a2f3ef01069a6ff893a",
+          "sha256": "070d466a0c31c2157a4a7dc9fcfdaf99714daeee2e4a51ac5da4a7e0d524b269",
           "sources": [],
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 6931689,
+          "bytes": 6932490,
           "coverage": {
             "classes": 28,
-            "exactStats": 26346,
+            "exactStats": 26351,
             "gems": 1177,
             "items": 6415,
             "nativeTreeNamesMatched": 2870,
@@ -53,10 +53,10 @@
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 7,
             "nodesById": 3057,
-            "statTemplates": 20441,
+            "statTemplates": 20445,
             "supportNamesAddedFromSource": 260
           },
-          "sha256": "a2ffed503bf89be49857e5d37798d047d2545351057a1729b76cd4adf0fb9568",
+          "sha256": "f016763f4f307ae8575e75877296ccdec5537a9c36772cc1f8412358eee334f8",
           "sourceCacheFingerprintSha256": "7f4996eaa9099a75d7d8018a5673617019786df4a6873945da4ba3c31e1d2ac3",
           "sourceCacheFormat": 3,
           "sources": [
@@ -119,12 +119,12 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 9092064,
+          "bytes": 9111159,
           "coverage": {
             "classes": 39,
-            "exactStats": 32626,
+            "exactStats": 32750,
             "gems": 1919,
-            "items": 6899,
+            "items": 6900,
             "nativeTreeNamesMatched": 5420,
             "nativeTreeNodeIdsInSource": 5420,
             "nativeTreeNodeIdsNameMatched": 5420,
@@ -133,11 +133,11 @@
             "nodeNamesAddedFromClasses": 0,
             "nodeNamesAddedFromForbiddenJewels": 0,
             "nodesById": 9519,
-            "statTemplates": 25348,
+            "statTemplates": 25401,
             "supportNamesAddedFromSource": 0
           },
-          "sha256": "0bb904d6e4e9311adb6432e2d7305ac6daf7464f2453650db0b3214f5386a073",
-          "sourceCacheFingerprintSha256": "7384fafab7cd5f37a43c67e6e88399ad6c9297a9d46b63e0050e905650b50197",
+          "sha256": "7687f39b43244e09d013fc5744175a4e26bd7d13d1e725ce5e30753b8bd12418",
+          "sourceCacheFingerprintSha256": "f21d820f1bfa8eb2d965d83fd93e0168de626852ecf4bb9771e164c8f496e69d",
           "sourceCacheFormat": 3,
           "sources": [
             "local-extract",

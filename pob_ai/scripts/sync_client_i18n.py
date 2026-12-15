@@ -21,7 +21,7 @@ import argparse
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 import gzip
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
@@ -75,6 +75,19 @@ from pob_ai.web.localization_sources import _indexed_stat_pair  # noqa: E402
 from pob_ai.web.localization_templates import valid_stat_template  # noqa: E402
 
 EXTRACTOR_SCRIPT = Path(__file__).resolve().with_name("ggpk_extract.mjs")
+_FINGERPRINT_FILE = "client_fingerprint.json"
+_CLIENT_TAG = re.compile(rb"\btags/(\d+\.\d+\.\d+[a-z]?\d*)\b")
+_INDEX_HASH_SCRIPT = """
+import { createHash } from 'node:crypto';
+import { GgpkBundleLoader } from './pob_ai/scripts/ggpk/lib.mjs';
+const loader = await GgpkBundleLoader.open(process.argv[1]);
+try {
+  const index = await loader.fetchFile('_.index.bin');
+  console.log(createHash('sha256').update(index).digest('hex'));
+} finally {
+  await loader.close();
+}
+"""
 DEFAULT_FLAVOUR_BUNDLE = (
     REPO_ROOT / "pob_ai" / "web" / "data" / "unique_flavour.json.gz"
 )
@@ -503,11 +516,146 @@ def compile_raw_extraction(
     return ko_payload, kw_payload
 
 
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as data:
+        return file_digest(data, "sha256").hexdigest()
+
+
+def _index_digest(archive: Path) -> tuple[str | None, str | None]:
+    """Read only Bundles2/_.index.bin. A check never bootstraps the extractor."""
+    if archive.name.casefold() == "_.index.bin":
+        return _file_digest(archive), None
+    node = shutil.which("node")
+    if node is None:
+        return None, "node_unavailable"
+    try:
+        result = subprocess.run(
+            [
+                node,
+                "--input-type=module",
+                "-e",
+                _INDEX_HASH_SCRIPT,
+                str(archive.resolve()),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "index_timeout"
+    digest = result.stdout.strip()
+    if result.returncode or not re.fullmatch("[0-9a-f]{64}", digest):
+        return None, "index_read_failed"
+    return digest, None
+
+
+def _latest_client_tag(root: Path) -> str | None:
+    # Retain only the patch tag, never the launch arguments or other log data.
+    log = root / "logs" / "LatestClient.txt"
+    tag = None
+    if log.is_file():
+        with log.open("rb") as lines:
+            for line in lines:
+                if match := _CLIENT_TAG.search(line):
+                    tag = match[1].decode("ascii")
+    return tag
+
+
+def client_fingerprint(
+    game: GameId, archive: Path
+) -> tuple[dict[str, Any], str | None]:
+    """Return patch signals and any reason that the bundle index was unavailable."""
+    root = _resolve_client_root(LocalInputs(game, archive, None))
+    assert root is not None
+    stat = archive.stat()
+    cache = root / "HashCache.dat"
+    cache_stat = cache.stat() if cache.is_file() else None
+    tag = _latest_client_tag(root)
+    digest, warning = _index_digest(archive)
+    return {
+        "format": "bundles2" if archive.name.casefold() == "_.index.bin" else "ggpk",
+        "archiveSize": stat.st_size,
+        "archiveMtimeNs": stat.st_mtime_ns,
+        "latestClient": tag,
+        "hashCacheSize": cache_stat.st_size if cache_stat else None,
+        "hashCacheMtimeNs": cache_stat.st_mtime_ns if cache_stat else None,
+        "indexSha256": digest,
+    }, warning
+
+
+def client_export_status(
+    game: GameId, *, inputs: LocalInputs | None = None
+) -> dict[str, Any]:
+    """Inspect the installed client and the last successful export without writes."""
+    local = inputs or discover_local_inputs(game)
+    root = _resolve_client_root(local)
+    archive = local.archive
+    export = local.export
+    keywords = (
+        root / "pob-ai-i18n" / "keywords_ko.json" if root and game == "poe2" else None
+    )
+    present = bool(export and export.is_file())
+    kw_present = bool(keywords and keywords.is_file())
+    status: dict[str, Any] = {
+        "archivePresent": False,
+        "exportPresent": present,
+        "exportStale": False,
+        "keywordsExportPresent": kw_present if game == "poe2" else None,
+        "keywordsExportStale": False if game == "poe2" else None,
+        "clientFingerprint": None,
+        "fingerprintStatus": "missing_archive",
+    }
+    if archive is None or root is None or not archive.is_file():
+        return status
+
+    fingerprint, warning = client_fingerprint(game, archive)
+    status.update(archivePresent=True, clientFingerprint=fingerprint)
+    if warning:
+        status["fingerprintWarning"] = warning
+    receipt = root / "pob-ai-i18n" / _FINGERPRINT_FILE
+    saved = read_json(receipt) if receipt.is_file() else None
+    if saved is not None and (
+        not isinstance(saved, dict)
+        or saved.get("game") != game
+        or not isinstance(saved.get("clientFingerprint"), dict)
+        or not isinstance(saved.get("exports"), dict)
+    ):
+        raise ClientI18nError(f"로컬 추출 기록 형식이 올바르지 않습니다: {receipt}")
+
+    def stale(path: Path | None) -> bool:
+        if not path or not path.is_file() or not saved or warning:
+            return True
+        return (
+            path.stat().st_mtime_ns < fingerprint["archiveMtimeNs"]
+            or saved["clientFingerprint"] != fingerprint
+            or saved["exports"].get(path.name) != _file_digest(path)
+        )
+
+    status["exportStale"] = stale(export)
+    if game == "poe2":
+        status["keywordsExportStale"] = stale(keywords)
+    if not present or (game == "poe2" and not kw_present):
+        state = "missing_export"
+    elif not saved or warning:
+        state = "unverified"
+    elif status["exportStale"] or status["keywordsExportStale"]:
+        state = "changed"
+    else:
+        state = "current"
+    status["fingerprintStatus"] = state
+    return status
+
+
 def write_local_exports(
     client_root: Path,
     game: GameId,
     ko_payload: Mapping[str, Any],
     kw_payload: Mapping[str, Any] | None,
+    *,
+    client_fingerprint: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """<client_root>/pob-ai-i18n/ 아래에 ko.json 및 선택적 keywords_ko.json을 원자적으로 저장한다."""
     export_dir = client_root / "pob-ai-i18n"
@@ -518,6 +666,7 @@ def write_local_exports(
         )
     ko_path = export_dir / "ko.json"
     _atomic_write_bytes(ko_path, ko_bytes)
+    digests = {ko_path.name: sha256(ko_bytes).hexdigest()}
 
     result: dict[str, Any] = {
         "koPath": str(ko_path),
@@ -536,9 +685,17 @@ def write_local_exports(
         kw_bytes = _json_compact_bytes(kw_payload)
         kw_path = export_dir / "keywords_ko.json"
         _atomic_write_bytes(kw_path, kw_bytes)
+        digests[kw_path.name] = sha256(kw_bytes).hexdigest()
         result["keywordsPath"] = str(kw_path)
         result["keywordsBytes"] = len(kw_bytes)
         result["counts"]["keywords"] = len(kw_payload["keywords"])
+    if client_fingerprint is not None:
+        # Record only files written by this extraction. An older keywords file
+        # left by a previous run cannot acquire the new client's fingerprint.
+        write_json(
+            export_dir / _FINGERPRINT_FILE,
+            {"game": game, "clientFingerprint": client_fingerprint, "exports": digests},
+        )
     return result
 
 
@@ -1022,42 +1179,17 @@ def audit_coverage(
 
     for game in games:
         local_inputs = discover_local_inputs(game)
-        client_root = _resolve_client_root(local_inputs)
-        archive_stat = (
-            local_inputs.archive.stat()
-            if local_inputs.archive and local_inputs.archive.is_file()
-            else None
-        )
-        export_stat = (
-            local_inputs.export.stat()
-            if local_inputs.export and local_inputs.export.is_file()
-            else None
-        )
-        kw_path = (
-            (client_root / "pob-ai-i18n" / "keywords_ko.json")
-            if client_root and game == "poe2"
-            else None
-        )
-        kw_stat = kw_path.stat() if kw_path and kw_path.is_file() else None
-
-        export_stale = bool(
-            archive_stat
-            and (
-                export_stat is None
-                or export_stat.st_mtime_ns < archive_stat.st_mtime_ns
-            )
-        )
-        kw_stale = bool(
-            game == "poe2"
-            and archive_stat
-            and (kw_stat is None or kw_stat.st_mtime_ns < archive_stat.st_mtime_ns)
-        )
-        if export_stale or kw_stale:
+        status = client_export_status(game, inputs=local_inputs)
+        if status["exportStale"] or status["keywordsExportStale"]:
             actions.append(
                 {
                     "game": game,
                     "type": "extract_required",
-                    "reason": "클라이언트 아카이브가 로컬 추출 파일보다 최신입니다.",
+                    "reason": {
+                        "missing_export": "로컬 추출 파일이 누락됐습니다.",
+                        "unverified": "현재 클라이언트에서 추출된 사전인지 확인할 수 없습니다.",
+                        "changed": "클라이언트 또는 로컬 사전이 추출 기록과 다릅니다.",
+                    }[status["fingerprintStatus"]],
                 }
             )
 
@@ -1147,11 +1279,7 @@ def audit_coverage(
 
         manifest_game = (manifest.get("games") or {}).get(game, {})
         report_games[game] = {
-            "archivePresent": archive_stat is not None,
-            "exportPresent": export_stat is not None,
-            "exportStale": export_stale,
-            "keywordsExportPresent": kw_stat is not None if game == "poe2" else None,
-            "keywordsExportStale": kw_stale if game == "poe2" else None,
+            **status,
             "manifestTreeVersion": manifest_game.get("treeVersion"),
             "manifestDictionaries": manifest_game.get("dictionaries"),
             "flavour": {
@@ -1243,52 +1371,20 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
         raw_out = runtime_dir / f"raw_{game}.json"
 
         archive = local_inputs.archive
-        archive_stat = archive.stat() if archive and archive.is_file() else None
-        export_stat = (
-            local_inputs.export.stat()
-            if local_inputs.export and local_inputs.export.is_file()
-            else None
+        status = (
+            {} if args.skip_extract else client_export_status(game, inputs=local_inputs)
         )
-        kw_path = (
-            (client_root / "pob-ai-i18n" / "keywords_ko.json")
-            if client_root and game == "poe2"
-            else None
-        )
-        kw_stat = kw_path.stat() if kw_path and kw_path.is_file() else None
-
-        needs_extract = args.force_extract or (
-            archive_stat is not None
-            and (
-                export_stat is None
-                or export_stat.st_mtime_ns < archive_stat.st_mtime_ns
-                or (
-                    game == "poe2"
-                    and (
-                        kw_stat is None
-                        or kw_stat.st_mtime_ns < archive_stat.st_mtime_ns
-                    )
-                )
-            )
-        )
-
         if args.skip_extract:
             extract_results[game] = {"skipped": True, "reason": "--skip-extract"}
-        elif archive_stat is None:
+        elif archive is None or client_root is None or not status["archivePresent"]:
             raise ClientI18nError(
                 f"{game} 클라이언트 아카이브(Content.ggpk 또는 Bundles2/_.index.bin)를 찾을 수 없습니다. "
                 f"{game.upper()}_CLIENT_DIR 환경변수를 설정하거나 --skip-extract를 사용하세요."
             )
-        elif not needs_extract:
-            _log(
-                f"[스킵] {game} 로컬 사전이 클라이언트 아카이브보다 최신이므로 GGPK 추출을 생략합니다 (--force-extract로 강제 가능)."
-            )
+        elif not args.force_extract and status["fingerprintStatus"] == "current":
+            _log(f"[스킵] {game} 로컬 사전과 클라이언트 추출 기록이 일치합니다.")
             extract_results[game] = {"skipped": True, "reason": "up-to-date"}
         else:
-            if client_root is None:
-                raise ClientI18nError(
-                    f"{game} 클라이언트 루트 디렉터리를 해석할 수 없습니다."
-                )
-            assert archive is not None
             extract_info = run_ggpk_extract(
                 game,
                 archive,
@@ -1300,7 +1396,18 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
             )
             raw_payload = read_json(raw_out)
             ko_payload, kw_payload = compile_raw_extraction(raw_payload, game)
-            written = write_local_exports(client_root, game, ko_payload, kw_payload)
+            fingerprint, warning = client_fingerprint(game, archive)
+            if warning or fingerprint != status["clientFingerprint"]:
+                raise ClientI18nError(
+                    f"{game} 추출 중 클라이언트가 변경됐거나 인덱스를 확인할 수 없습니다."
+                )
+            written = write_local_exports(
+                client_root,
+                game,
+                ko_payload,
+                kw_payload,
+                client_fingerprint=fingerprint,
+            )
             extract_results[game] = {
                 "skipped": False,
                 "meta": extract_info.get("meta"),
@@ -1434,6 +1541,12 @@ def _print_check_human(report: Mapping[str, Any]) -> None:
             f"로컬 ko.json: {'있음' if info['exportPresent'] else '없음'} "
             f"(stale={info['exportStale']})"
         )
+        if fingerprint := info["clientFingerprint"]:
+            print(
+                f"  패치 {fingerprint['latestClient'] or '미확인'} · "
+                f"인덱스 SHA-256 {fingerprint['indexSha256'] or info['fingerprintWarning']} · "
+                f"추출 기록 {info['fingerprintStatus']}"
+            )
         if game == "poe2":
             print(
                 f"  로컬 keywords_ko.json: {'있음' if info['keywordsExportPresent'] else '없음'} "

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from hashlib import file_digest
 import json
 from pathlib import Path
 import subprocess
@@ -22,11 +23,15 @@ from pob_ai.scripts.ggpk_runtime import (  # noqa: E402
     GgpkRuntimeError,
     discover_client_archive,
     discover_client_inputs,
+    read_json,
+    write_json,
 )
 
 Target = Literal["i18n", "gems"]
 TARGETS: tuple[Target, ...] = ("i18n", "gems")
 GAMES: tuple[GameId, ...] = ("poe1", "poe2")
+_GEM_CACHE = "raw_poe2_gems.json"
+_GEM_RECEIPT = "raw_poe2_gems.fingerprint.json"
 
 
 def _parse_targets(value: str) -> tuple[Target, ...]:
@@ -98,6 +103,32 @@ def _run_i18n(args: argparse.Namespace, games: Sequence[GameId]) -> dict[str, An
     )
 
 
+def _gem_cache_status(runtime_dir: Path, fingerprint: dict[str, Any]) -> str:
+    # The i18n stage can complete separately or before a failed gem sync.
+    # Its extraction record cannot establish which client produced the gems.
+    cache = runtime_dir / _GEM_CACHE
+    if not cache.is_file():
+        return "missing_export"
+    receipt = runtime_dir / _GEM_RECEIPT
+    if not receipt.is_file():
+        newest = max(
+            fingerprint["archiveMtimeNs"], fingerprint["hashCacheMtimeNs"] or 0
+        )
+        return "changed" if cache.stat().st_mtime_ns < newest else "unverified"
+    saved = read_json(receipt)
+    if not isinstance(saved, dict) or not isinstance(
+        saved.get("clientFingerprint"), dict
+    ):
+        raise GgpkRuntimeError(f"젬 추출 기록 형식이 올바르지 않습니다: {receipt}")
+    if not fingerprint["indexSha256"]:
+        return "unverified"
+    if saved["clientFingerprint"] != fingerprint:
+        return "changed"
+    with cache.open("rb") as stream:
+        digest = file_digest(stream, "sha256").hexdigest()
+    return "current" if digest == saved.get("clientExtractionSha256") else "changed"
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     games = tuple(game for game in GAMES if args.game in (game, "all"))
     runtime_dir = args.runtime_dir.expanduser().resolve()
@@ -156,28 +187,72 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                         "PoE 2 클라이언트 아카이브를 찾을 수 없습니다. "
                         "POE2_CLIENT_DIR 환경변수에 설치 폴더를 지정하세요."
                     )
+                if "i18n" in args.targets:
+                    key = "coverage" if args.command == "sync" else "games"
+                    status = report["results"]["i18n"][key]["poe2"]
+                    fingerprint = status["clientFingerprint"]
+                    warning = status.get("fingerprintWarning")
+                    if not fingerprint:
+                        raise GgpkRuntimeError(
+                            "PoE 2 클라이언트 아카이브가 사라졌습니다."
+                        )
+                else:
+                    fingerprint, warning = sync_client_i18n.client_fingerprint(
+                        "poe2", archive
+                    )
+                cache_status = _gem_cache_status(runtime_dir, fingerprint)
                 if args.command == "sync":
                     result = sync_client_gems.sync_client_gems(
                         game="poe2",
                         archive=archive,
                         runtime_dir=runtime_dir,
-                        force_extract=args.force_extract,
+                        force_extract=args.force_extract or cache_status != "current",
                         baseline=gem_baseline,
                     )
-                else:
+                elif cache_status == "current":
                     result = sync_client_gems.check_client_gems(
                         game="poe2", archive=archive, runtime_dir=runtime_dir
+                    )
+                else:
+                    # The legacy check can reuse a second cache based on GGPK
+                    # mtime alone. Read this client in a temporary directory.
+                    raw, digest = sync_client_gems._client_raw(
+                        archive, runtime_dir, setup=False, force_extract=True
+                    )
+                    result = sync_client_gems._audit_client(
+                        raw, digest, sync_client_gems.default_poe2_repo_root()
                     )
                 client_only = result.get("clientOnlyGems")
                 if not isinstance(client_only, list):
                     raise GgpkRuntimeError(
                         "젬 마이닝 결과에 클라이언트 전용 목록이 없습니다."
                     )
+                if args.command == "sync" and not warning:
+                    current, issue = sync_client_i18n.client_fingerprint(
+                        "poe2", archive
+                    )
+                    if issue or current != fingerprint:
+                        raise GgpkRuntimeError(
+                            "젬 추출 중 클라이언트 상태가 변경됐습니다."
+                        )
+                    write_json(
+                        runtime_dir / _GEM_RECEIPT,
+                        {
+                            "clientFingerprint": fingerprint,
+                            "clientExtractionSha256": result["clientExtractionSha256"],
+                        },
+                    )
+                    cache_status = "current"
                 gems["poe2"] = {
                     key: value
                     for key, value in result.items()
                     if key != "clientOnlyGems"
                 }
+                gems["poe2"].update(
+                    clientFingerprint=fingerprint, cacheStatus=cache_status
+                )
+                if warning:
+                    gems["poe2"]["fingerprintWarning"] = warning
                 report["clientOnlyGems"] = client_only
                 report["clientOnlyGemsCount"] = len(client_only)
             report["results"]["gems"] = gems
@@ -201,6 +276,10 @@ def _print_human(report: dict[str, Any]) -> None:
     for game, result in report["results"].get("gems", {}).items():
         if result.get("status") == "unsupported":
             print(f"{game} — {result['reason']}")
+        if result.get("cacheStatus") in ("changed", "unverified", "missing_export"):
+            print(
+                f"{game} 젬 캐시 {result['cacheStatus']} · 클라이언트에서 직접 추출해 검사했습니다."
+            )
         if verification := result.get("overlayVerification"):
             print(
                 f"{game} 1.0 이력 검증 · 젬 {verification['verifiedGemCount']}개 · "

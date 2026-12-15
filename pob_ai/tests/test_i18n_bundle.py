@@ -76,7 +76,7 @@ def test_bundled_endpoints_have_stable_game_specific_offline_payloads(
                             == payload["classes"]["Invoker"]
                         )
                         assert payload["gems"]["Moonbeams"] == "달의 광선"
-                        assert payload["gems"]["Toxic Pustules"] == "독성 농포"
+                        assert payload["gems"]["Toxic Pustules"] == "맹독성 농포"
                 elif kind == "keywords":
                     assert len(payload["keywords"]) == entry["coverage"]["keywords"]
                     assert bool(payload["keywords"]) is (game == "poe2")
