@@ -31,9 +31,9 @@
   left: 8px;
   right: 8px;
   bottom: 62px;
-  width: min(calc(100% - 16px), 400px);
+  width: min(calc(100% - 16px), 420px);
   margin-inline: auto;
-  max-height: min(52vh, 400px);
+  max-height: min(56vh, 430px);
   z-index: 58;
   background: rgba(11, 10, 15, 0.97);
   border: 1px solid rgba(200, 165, 103, 0.48);
@@ -41,6 +41,11 @@
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72);
   overflow: hidden;
   backdrop-filter: blur(10px);
+}
+
+.tree-mobile-inspect-sheet.is-choice-mode,
+.tree-mobile-inspect-sheet.is-skill-detail {
+  max-height: min(68vh, 540px);
 }
 
 .tree-mobile-inspect-head {
@@ -51,6 +56,47 @@
   border-bottom: 1px solid rgba(200, 165, 103, 0.22);
   background: rgba(20, 17, 25, 0.92);
   flex-shrink: 0;
+}
+
+.tree-mobile-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(200, 165, 103, 0.36);
+  background: rgba(200, 165, 103, 0.12);
+  color: var(--gold-bright);
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.tree-mobile-choice-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 6px 8px;
+  background: rgba(14, 12, 19, 0.96);
+  border-bottom: 1px solid rgba(200, 165, 103, 0.2);
+  flex-shrink: 0;
+}
+
+.tree-mobile-choice-tab {
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(200, 165, 103, 0.22);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tree-mobile-choice-tab.is-active {
+  border-color: rgba(212, 174, 96, 0.72);
+  background: rgba(196, 154, 72, 0.16);
+  color: var(--gold-bright);
 }
 
 .tree-mobile-inspect-eyebrow {

@@ -786,6 +786,8 @@ export interface BuildState {
     weaponSets?: Record<string, WeaponSetNumber>;
     dormantWeaponSets?: Record<string, WeaponSetNumber>;
     attributeChoices?: Record<string, { name: string; icon?: string | null; stats?: string[] }>;
+    /** PoE2 선택형 전직 노드(isMultipleChoiceVariant)에서 현재 선택된 효과 ID와 표시 정보 */
+    variantChoices?: Record<string, TreeVariantChoice>;
     activeWeaponSet?: WeaponSetNumber;
     weaponSetCount?: 2 | 3;
     hasDynamicNodes: boolean;
@@ -814,6 +816,7 @@ export interface TreeBatchOp {
   attributeIndex?: number;
   weaponSet?: WeaponSetAllocMode;
   masteryEffect?: number;
+  variantEffect?: number;
 }
 
 export interface TreeBatchRequest {
@@ -973,6 +976,25 @@ export interface TreeSwitchableOption {
   stats: string[];
 }
 
+export interface TreeVariantOption {
+  effectId: number;
+  name: string;
+  icon?: string | null;
+  stats: string[];
+}
+
+export interface TreeVariantChoice {
+  effectId: number;
+  name: string;
+  icon?: string | null;
+  stats?: string[];
+}
+
+export interface TreeMasteryEffectOption {
+  id: number;
+  stats: string[];
+}
+
 export interface TreeLayoutNode {
   id: number;
   x: number;
@@ -997,6 +1019,16 @@ export interface TreeLayoutNode {
   variantId?: number;
   /** PoE2 직업·전직별 분기 시작/어센던시 노드 변형 테이블 (키: className 또는 ascendancyName) */
   switchableOptions?: Record<string, TreeSwitchableOption>;
+  /** PoE2 1.0 선택형 전직 노드(isMultipleChoiceVariant)의 선택지 목록 및 활성 effectId */
+  variantOptions?: TreeVariantOption[];
+  variantEffect?: number;
+  /** 선행 선택형 전직 노드의 선택 결과에 따라 표시·할당이 제한되는 조건부 노드 */
+  variantRequirement?: { nodeId: number; effectId?: number };
+  /** PoE2/PoE1 다중 선택(무료 옵션 포함) 노드 및 선택 옵션 여부 */
+  isMultipleChoice?: boolean;
+  isMultipleChoiceOption?: boolean;
+  /** PoE1 숙련 노드의 선택 가능한 숙련 효과 목록 */
+  masteryEffects?: TreeMasteryEffectOption[];
   containsJewelSocket?: boolean;
   frameKey?: string | null;
   frame?: string | null;

@@ -32,6 +32,8 @@ function realPoe2Pack() {
       { en: "+# to maximum  Life", ko: "나중에 나온 같은 문장은 무시된다" },
       { en: "#% increased Weapon Damage per 10 Strength", ko: "힘 10당 무기 피해 #% 증가" },
       { en: "-# to Stun Threshold per 10 maximum Runic Ward", ko: "룬 수호 최대치 10당 기절 한계치 -#" },
+      { en: "• +# to maximum Runic Ward per 5 Armour and Evasion on Equipped Body Armour", ko: "• 장착한 갑옷의 방어도 및 회피 5당 룬 수호 최대치 +#" },
+      { en: "• Chosen Skill has #% increased Runic Ward Cost Efficiency and no Reservation", ko: "• 선택한 스킬의 룬 수호 소모 효율 #% 증가, 선택한 스킬로 인한 점유 없음" },
     ],
   };
 }
@@ -106,4 +108,29 @@ test("stat tables translate real lines through exact, signed, unsigned and fixed
   const [stunEntry] = literalTemplates.get(stun.unsignedSkeleton);
   const stunParams = stunEntry.paramIndices.map((index) => stun.numbers[index]);
   assert.equal(applyKoreanTemplate(stunEntry.text, stunParams), "룬 수호 최대치 10당 기절 한계치 -30");
+});
+
+test("leading bullet stat templates match PoB plain lines while preserving non-bullet entries", () => {
+  const pack = realPoe2Pack();
+  pack.exactStats["• Fork an additional time"] = "• 1회 추가로 갈라짐";
+  pack.exactStats["Custom Plain"] = "일반 우선 문구";
+  pack.exactStats["• Custom Plain"] = "• 불릿 나중 문구";
+  const { exactStats, literalTemplates, statSkeletonsUnsigned } = compilePack(pack).statTables();
+
+  assert.equal(exactStats.get("fork an additional time"), "1회 추가로 갈라짐");
+  assert.equal(exactStats.get("custom plain"), "일반 우선 문구");
+
+  const runic = extractSkeleton("+1 to maximum Runic Ward per 5 Armour and Evasion on Equipped Body Armour");
+  const [runicEntry] = literalTemplates.get(runic.unsignedSkeleton);
+  const runicParams = runicEntry.paramIndices.map((index) => runic.numbers[index]);
+  assert.equal(
+    applyKoreanTemplate(runicEntry.text, runicParams),
+    "장착한 갑옷의 방어도 및 회피 5당 룬 수호 최대치 +1",
+  );
+
+  const chosen = extractSkeleton("Chosen Skill has 100% increased Runic Ward Cost Efficiency and no Reservation");
+  assert.equal(
+    applyKoreanTemplate(statSkeletonsUnsigned.get(chosen.unsignedSkeleton), chosen.numbers),
+    "선택한 스킬의 룬 수호 소모 효율 100% 증가, 선택한 스킬로 인한 점유 없음",
+  );
 });

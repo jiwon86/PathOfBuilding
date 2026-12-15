@@ -83,6 +83,7 @@ def node_delta(
     attribute: str | None = None,
     weapon_set: int | None = None,
     mastery_effect: int | None = None,
+    variant_effect: int | None = None,
 ) -> dict[str, Any]:
     with sessions.use_engine(session, wait_for_worker=False) as engine:
         planned = engine.prepare_node_delta(
@@ -91,6 +92,7 @@ def node_delta(
             attribute=attribute,
             weapon_set=weapon_set,
             mastery_effect=mastery_effect,
+            variant_effect=variant_effect,
             wait_for_worker=False,
         )
     preview = planned() if callable(planned) else planned

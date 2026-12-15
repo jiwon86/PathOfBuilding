@@ -48,7 +48,13 @@ interface Props {
   onToggleNode: (
     node: TreeLayoutNode,
     currentlyAllocated: boolean,
-    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: WeaponSetAllocMode },
+    opts?: {
+      attribute?: string;
+      attributeIndex?: number;
+      weaponSet?: WeaponSetAllocMode;
+      masteryEffect?: number;
+      variantEffect?: number;
+    },
   ) => void;
   onOpenItemSlot?: (slotName: string) => void;
   onChangeCharacter: (
@@ -153,6 +159,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
           weaponSets={state.tree.weaponSets}
           dormantWeaponSets={state.tree.dormantWeaponSets}
           attributeChoices={state.tree.attributeChoices}
+          variantChoices={state.tree.variantChoices}
+          masterySelections={state.tree.masterySelections}
           activeWeaponSet={state.summary.activeWeaponSet ?? state.tree.activeWeaponSet}
           weaponSetCount={state.summary.weaponSetCount ?? state.tree.weaponSetCount}
           allocMode={allocMode}

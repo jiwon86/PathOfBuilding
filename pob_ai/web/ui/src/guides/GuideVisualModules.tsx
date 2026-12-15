@@ -391,7 +391,8 @@ export function AscendancyKeystoneStrip({
   ) => {
     const resolved = stageNode(rawNode, activeSnapshot);
     const modified = activeSnapshot.tree.modifiedNodes?.[rawNode.id];
-    const choice = activeSnapshot.tree.attributeChoices?.[rawNode.id];
+    const variantChoice = activeSnapshot.tree.variantChoices?.[rawNode.id];
+    const choice = variantChoice ?? activeSnapshot.tree.attributeChoices?.[rawNode.id];
     const displayNode: TreeLayoutNode = {
       ...resolved,
       name: modified?.name ?? choice?.name ?? resolved.name,
@@ -399,6 +400,7 @@ export function AscendancyKeystoneStrip({
       icon: choice?.icon ?? resolved.icon,
       activeIcon: choice?.icon ?? resolved.activeIcon,
       inactiveIcon: choice?.icon ?? resolved.inactiveIcon,
+      variantEffect: variantChoice?.effectId ?? resolved.variantEffect,
     };
     const label = translateNode(game, displayNode).name.text;
     const iconSize = category === "notable" ? 22 : 28;

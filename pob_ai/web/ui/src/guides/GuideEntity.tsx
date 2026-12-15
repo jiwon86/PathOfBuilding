@@ -325,12 +325,14 @@ export function GuidePassiveChip({ game, nodeId, version, guideId, snapshot, tre
     if (!found) return;
     if (!snapshot) return found;
     const base = stageNode(found, snapshot);
-    const choice = snapshot.tree.attributeChoices?.[nodeId];
+    const variantChoice = snapshot.tree.variantChoices?.[nodeId];
+    const choice = variantChoice ?? snapshot.tree.attributeChoices?.[nodeId];
     return {
       ...base,
       name: modified?.name ?? choice?.name ?? base.name,
       stats: modified?.stats ?? choice?.stats ?? base.stats,
       icon: choice?.icon ?? base.icon,
+      variantEffect: variantChoice?.effectId ?? base.variantEffect,
     };
   }, [snapshot, tree.data, nodeId, modified]);
   const label = t("패시브", "Passive") + " #" + nodeId;

@@ -666,7 +666,13 @@ def _tree_batch_body(body: Any) -> tuple[int, list[dict[str, Any]]]:
         allowed = {"action", "nodeId"}
         if action == "allocate":
             allowed.update(
-                ("attribute", "attributeIndex", "weaponSet", "masteryEffect")
+                (
+                    "attribute",
+                    "attributeIndex",
+                    "weaponSet",
+                    "masteryEffect",
+                    "variantEffect",
+                )
             )
         if set(op) - allowed:
             raise EngineCommandError(
@@ -683,6 +689,7 @@ def _tree_batch_body(body: Any) -> tuple[int, list[dict[str, Any]]]:
             ("attributeIndex", 1, 3),
             ("weaponSet", 0, _MAX_WEAPON_SET),
             ("masteryEffect", 0, None),
+            ("variantEffect", 0, None),
         ):
             if field in op:
                 value = op[field]
@@ -1445,10 +1452,13 @@ def create_app(
             return _error_response(str(exc))
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
-    async def get_db_index_ep(request: Request) -> Response:
+    async def _db_game_blob_response(
+        request: Request,
+        loader: Any,
+    ) -> Response:
         try:
             game = _parse_game(request.path_params["game"], allow_auto=False)
-            blob = await asyncio.to_thread(static_db.get_index_blob, game)  # type: ignore[arg-type]
+            blob = await asyncio.to_thread(loader, game)
             return _encoded_json_response(
                 request,
                 raw=blob.raw,
@@ -1460,6 +1470,12 @@ def create_app(
             return _error_response(str(exc), 400)
         except DbUnavailableError as exc:
             return _error_response(str(exc), 503)
+
+    async def get_db_index_ep(request: Request) -> Response:
+        return await _db_game_blob_response(request, static_db.get_index_blob)
+
+    async def get_db_skills_lookup_ep(request: Request) -> Response:
+        return await _db_game_blob_response(request, static_db.get_skills_lookup_blob)
 
     async def _db_detail_response(request: Request, category: DbCategory) -> Response:
         try:
@@ -2461,6 +2477,8 @@ def create_app(
                 raise WebInputError("weaponSet은 0, 1, 2, 3 중 하나여야 합니다")
             raw_effect = query.get("masteryEffect")
             mastery_effect = int(raw_effect) if raw_effect is not None else None
+            raw_variant = query.get("variantEffect")
+            variant_effect = int(raw_variant) if raw_variant is not None else None
 
             if await request.is_disconnected():
                 return Response(status_code=499)
@@ -2472,6 +2490,7 @@ def create_app(
                 attribute=attribute,
                 weapon_set=int(raw_mode) if raw_mode is not None else None,
                 mastery_effect=mastery_effect,
+                variant_effect=variant_effect,
             )
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except (EngineError, ValueError) as exc:
@@ -2492,7 +2511,16 @@ def create_app(
             def apply(engine: Engine) -> None:
                 engine.allocate(
                     int(body["nodeId"]),
-                    mastery_effect=body.get("masteryEffect"),
+                    mastery_effect=(
+                        int(body["masteryEffect"])
+                        if body.get("masteryEffect") is not None
+                        else None
+                    ),
+                    variant_effect=(
+                        int(body["variantEffect"])
+                        if body.get("variantEffect") is not None
+                        else None
+                    ),
                     attribute=body.get("attribute"),
                     attribute_index=(
                         int(body["attributeIndex"])
@@ -3854,6 +3882,7 @@ def create_app(
         Route("/api/economy/{game}/leagues", economy_leagues_ep, methods=["GET"]),
         Route("/api/economy/{game}/lookup", economy_lookup_ep, methods=["GET"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
+        Route("/api/db/{game}/skills-lookup", get_db_skills_lookup_ep, methods=["GET"]),
         Route("/api/db/{game}/affixes", get_db_affixes_ep, methods=["GET"]),
         Route("/api/db/{game}/history", get_db_history_ep, methods=["GET"]),
         Route("/api/db/{game}/diff", get_db_diff_ep, methods=["GET"]),

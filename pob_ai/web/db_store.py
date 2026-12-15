@@ -34,6 +34,7 @@ DEFAULT_DB_BUNDLE_DIR = Path(__file__).resolve().parent / "data" / "db"
 LOCAL_DB_BUNDLE_DIR = Path(__file__).resolve().parents[1] / "out" / "db"
 
 SCHEMA_VERSION = 1
+TREE_LAYOUT_SCHEMA_VERSION = 2
 VALID_DB_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,120}$")
 _VALID_CATEGORIES: frozenset[str] = frozenset({"items", "gems", "socketables"})
 _MAX_DETAIL_BLOB_CACHE = 512
@@ -183,6 +184,7 @@ class DbStore:
         self._lock = threading.RLock()
         self._manifests: dict[GameId, dict[str, Any]] = {}
         self._index_blobs: dict[GameId, EncodedDbBlob] = {}
+        self._skills_lookup_blobs: dict[GameId, EncodedDbBlob] = {}
         self._index_row_cache: dict[
             GameId, tuple[str, dict[tuple[str, str], dict[str, Any]]]
         ] = {}
@@ -265,6 +267,53 @@ class DbStore:
         with self._lock:
             self._index_blobs[game] = blob
             return blob
+
+    def get_skills_lookup_blob(self, game: GameId) -> EncodedDbBlob:
+        """패시브·아이템의 Grants Skill 칩 표기 및 호버 상세 조회용 경량 스킬 사전 블롭을 반환한다."""
+        with self._lock:
+            cached = self._skills_lookup_blobs.get(game)
+            if cached is not None:
+                return cached
+        with self._key_lock("skillsLookup", game):
+            with self._lock:
+                cached = self._skills_lookup_blobs.get(game)
+                if cached is not None:
+                    return cached
+            index_blob = self.get_index_blob(game)
+            try:
+                parsed = json.loads(index_blob.raw)
+            except (ValueError, RecursionError) as exc:
+                raise DbUnavailableError(
+                    f"{game} DB 인덱스 JSON을 파싱하지 못했습니다"
+                ) from exc
+            gems = parsed.get("gems") if isinstance(parsed, dict) else None
+            skills: dict[str, dict[str, Any]] = {}
+            if isinstance(gems, list):
+                for gem in gems:
+                    if not isinstance(gem, dict):
+                        continue
+                    name = gem.get("name")
+                    gid = gem.get("id")
+                    if not isinstance(name, str) or not isinstance(gid, str):
+                        continue
+                    key = name.strip().lower()
+                    if not key or key in skills:
+                        continue
+                    skills[key] = {
+                        "id": gid,
+                        "name": name,
+                        "iconUrl": gem.get("iconUrl"),
+                        "color": gem.get("color"),
+                    }
+            payload = {
+                "schemaVersion": SCHEMA_VERSION,
+                "game": game,
+                "skills": skills,
+            }
+            blob = _encode_blob(_json_bytes(payload))
+            with self._lock:
+                self._skills_lookup_blobs[game] = blob
+                return blob
 
     def _key_lock(self, *key: str) -> threading.Lock:
         with self._lock:
@@ -408,8 +457,9 @@ class DbStore:
         *,
         expected_version: str | None = None,
         expected_stamp: tuple[str | None, ...] | None = None,
+        expected_schema: int | None = None,
     ) -> tuple[str, EncodedDbBlob] | None:
-        """설치된 트리 버전·스탬프와 일치할 때만 사전 빌드된 정적 트리 레이아웃을 반환한다."""
+        """설치된 트리 버전·스탬프·레이아웃 스키마와 일치할 때만 사전 빌드된 정적 트리 레이아웃을 반환한다."""
         if not self.has_game(game):
             return None
         try:
@@ -419,6 +469,8 @@ class DbStore:
         tree_version = manifest.get("treeVersion")
         tree_stamp = manifest.get("treeStamp")
         if not isinstance(tree_version, str) or not tree_version:
+            return None
+        if expected_schema is not None and manifest.get("treeLayoutSchema") != expected_schema:
             return None
         if expected_version is not None and tree_version != expected_version:
             return None
@@ -446,10 +498,14 @@ class DbStore:
         *,
         expected_version: str | None = None,
         expected_stamp: tuple[str | None, ...] | None = None,
+        expected_schema: int | None = None,
     ) -> tuple[str, dict[str, Any]] | None:
         """사전 빌드된 정적 트리 레이아웃을 파이썬 dict로 반환한다."""
         found = self.get_tree_layout_blob(
-            game, expected_version=expected_version, expected_stamp=expected_stamp
+            game,
+            expected_version=expected_version,
+            expected_stamp=expected_stamp,
+            expected_schema=expected_schema,
         )
         if found is None:
             return None

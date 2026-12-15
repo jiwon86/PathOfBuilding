@@ -669,8 +669,9 @@ const MainApp: React.FC = () => {
     state.presets?.activeTreeSpecId, activeClassName, activeAscendancy, state.summary.secondaryAscendClassName,
     state.slots.filter((s) => s.kind === "jewel" && s.item).map((s) => [s.name, s.active, s.item]),
     state.tree.allocatedIds.filter((id) => id >= 0x10000),
+    state.tree.variantChoices,
   ]) : "", [dynamicTree, state?.presets?.activeTreeSpecId, activeClassName, activeAscendancy,
-    state?.summary.secondaryAscendClassName, state?.slots, state?.tree.allocatedIds]);
+    state?.summary.secondaryAscendClassName, state?.slots, state?.tree.allocatedIds, state?.tree.variantChoices]);
   const layoutKey = JSON.stringify([studioSession, studioGame, activeTreeVersion, dynamicKey]);
   const treeLayout = loadedTree?.key === layoutKey ? loadedTree.layout : null;
   useEffect(() => {
@@ -782,7 +783,13 @@ const MainApp: React.FC = () => {
   const handleSingleToggleNode = async (
     node: TreeLayoutNode,
     currentlyAllocated: boolean,
-    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: WeaponSetAllocMode },
+    opts?: {
+      attribute?: string;
+      attributeIndex?: number;
+      weaponSet?: WeaponSetAllocMode;
+      masteryEffect?: number;
+      variantEffect?: number;
+    },
   ) => {
     const cur = latestStateRef.current;
     if (!cur) return;

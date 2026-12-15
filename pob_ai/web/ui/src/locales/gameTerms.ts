@@ -133,6 +133,11 @@ export function formatGrantsSkill(
   return null;
 }
 
+export function formatGrantsItem(itemText: string, locale: LocaleId): string | null {
+  if (locale === "ko") return `아이템 부여: ${itemText}`;
+  return null;
+}
+
 export function formatBonded(effectText: string, locale: LocaleId): string | null {
   if (locale === "ko") return `결속됨: ${effectText}`;
   // PoE2 1.0.0.4 공식 ClientStrings(ItemDisplayShamanOnly): "[ShamanOnlyMods|絆]" (JA 원문 콜론 없음)

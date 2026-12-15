@@ -127,6 +127,7 @@ export function GuideStageViewer({ guideId, stageId, snapshot, previousSnapshot,
             level={snapshot.level} treePoints={tree.points} weaponSets={tree.weaponSets}
             dormantWeaponSets={tree.dormantWeaponSets} activeWeaponSet={tree.activeWeaponSet}
             weaponSetCount={tree.weaponSetCount} attributeChoices={tree.attributeChoices}
+            variantChoices={tree.variantChoices} masterySelections={tree.masterySelections}
             modifiedNodeOverrides={tree.modifiedNodes} sinOverlay={overlay} sinHighlight={highlight} />
         </div>
       )}

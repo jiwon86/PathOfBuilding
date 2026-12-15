@@ -29,6 +29,7 @@ const MANIFOLD_MASTER_NODE_ID = 50042;
 
 type TreeState = BuildState["tree"];
 type AttributeChoice = NonNullable<TreeState["attributeChoices"]>[string];
+type VariantChoice = NonNullable<TreeState["variantChoices"]>[string];
 
 /** The passive graph of one tree layout. It does not change while a session keeps its tree. */
 export interface TreeGraph {
@@ -52,6 +53,7 @@ export interface TreePrediction {
   /** Weapon set of each node allocated to one (PoB allocMode 1, 2, or 3); others are normal. */
   readonly weaponSets: ReadonlyMap<number, WeaponSetNumber>;
   readonly attributeChoices: Readonly<Record<string, AttributeChoice>>;
+  readonly variantChoices: Readonly<Record<string, VariantChoice>>;
   readonly masterySelections: Readonly<Record<string, number>>;
   /** PoB's spec.attributeIndex: the attribute that path attribute nodes take (null = Strength). */
   readonly attributeIndex: number | null;
@@ -69,6 +71,7 @@ export type UnpredictableReason =
   | "unknown_node"
   | "start_node"
   | "mastery"
+  | "variant"
   | "granted_node"
   | "not_allocated"
   | "already_allocated"
@@ -150,6 +153,7 @@ function treeFromState(tree: TreeState, attributeIndex: number | null): TreePred
     allocated: new Set(tree.allocatedIds),
     weaponSets,
     attributeChoices: { ...(tree.attributeChoices ?? {}) },
+    variantChoices: { ...(tree.variantChoices ?? {}) },
     masterySelections: { ...(tree.masterySelections ?? {}) },
     attributeIndex,
     uncertain: new Set<number>(),
@@ -181,6 +185,7 @@ class Work {
   readonly allocated: Set<number>;
   readonly weaponSets: Map<number, WeaponSetNumber>;
   readonly attributeChoices: Record<string, AttributeChoice>;
+  readonly variantChoices: Record<string, VariantChoice>;
   readonly masterySelections: Record<string, number>;
   attributeIndex: number | null;
   readonly uncertain: Set<number>;
@@ -192,6 +197,7 @@ class Work {
     this.allocated = new Set(from.allocated);
     this.weaponSets = new Map(from.weaponSets);
     this.attributeChoices = { ...from.attributeChoices };
+    this.variantChoices = { ...from.variantChoices };
     this.masterySelections = { ...from.masterySelections };
     this.attributeIndex = from.attributeIndex;
     this.uncertain = new Set(from.uncertain);
@@ -248,6 +254,7 @@ class Work {
     this.allocated.delete(id);
     this.weaponSets.delete(id);
     delete this.attributeChoices[String(id)];
+    delete this.variantChoices[String(id)];
     delete this.masterySelections[String(id)];
   }
 
@@ -267,6 +274,7 @@ class Work {
       allocated: this.allocated,
       weaponSets: this.weaponSets,
       attributeChoices: this.attributeChoices,
+      variantChoices: this.variantChoices,
       masterySelections: this.masterySelections,
       attributeIndex: this.attributeIndex,
       uncertain: this.uncertain,
@@ -631,7 +639,8 @@ function nodePoints(graph: TreeGraph, items: TreeItemEffects, id: number, mode: 
   const counts: PointCounts = { used: 0, ascendancy: 0, secondary: 0, sockets: 0, ws1: 0, ws2: 0, ws3: 0 };
   const node = graph.nodes.get(id);
   if (!node) return counts;
-  const countsForPoints = !isStart(node) && !node.isFreeAllocate && !items.grantedNodeIds.has(id);
+  const countsForPoints =
+    !isStart(node) && !node.isFreeAllocate && !node.isMultipleChoiceOption && !items.grantedNodeIds.has(id);
   if (countsForPoints) {
     if (node.ascendancy) {
       counts.ascendancy = 1;
@@ -736,7 +745,14 @@ function ascendancyCostFits(
   let secondary = 0;
   for (const id of path) {
     const node = graph.nodes.get(id);
-    if (!node?.ascendancy || node.isFreeAllocate || before.allocated.has(id) || items.grantedNodeIds.has(id)) continue;
+    if (
+      !node?.ascendancy ||
+      node.isFreeAllocate ||
+      node.isMultipleChoiceOption ||
+      before.allocated.has(id) ||
+      items.grantedNodeIds.has(id)
+    )
+      continue;
     ascendancy += 1;
     if (graph.secondaryAscendancies.has(node.ascendancy)) secondary += 1;
   }
@@ -785,6 +801,16 @@ export function predictOp(
   if (!node) return { ok: false, reason: "unknown_node" };
   if (isStart(node)) return { ok: false, reason: "start_node" };
   if (node.type === "Mastery" || op.masteryEffect !== undefined) return { ok: false, reason: "mastery" };
+  // 선택형 전직 노드(isMultipleChoiceVariant), 조건부 하위 노드, 다중 선택 무료 옵션은 서버 단일 트랜잭션에 위임한다.
+  if (
+    node.variantOptions?.length ||
+    op.variantEffect !== undefined ||
+    node.variantRequirement ||
+    node.isMultipleChoice ||
+    node.isMultipleChoiceOption
+  ) {
+    return { ok: false, reason: "variant" };
+  }
   // 다재다능한 대가(#50042) 및 무료 무기 숙련 노드는 무기 세트 3 해금·세트당 1개 제약을 서버가 직접 확정한다.
   if (node.id === MANIFOLD_MASTER_NODE_ID || (node.isFreeAllocate && node.ascendancy === "Master at Arms")) {
     return { ok: false, reason: "weapon_set_switch" };
@@ -795,6 +821,12 @@ export function predictOp(
   if (op.action === "deallocate") {
     if (!work.isAllocated(node.id)) return { ok: false, reason: "not_allocated" };
     if (items.grantedNodeIds.has(node.id)) return { ok: false, reason: "granted_node" };
+    // 선행 선택형 노드 해제 시 조건부 하위 노드 연쇄 회수를 서버에 위임한다.
+    for (const candidate of graph.nodes.values()) {
+      if (candidate.variantRequirement?.nodeId === node.id) {
+        return { ok: false, reason: "variant" };
+      }
+    }
     work.remove(node.id);
     const removed = pruneUnconnected(work);
     // Which nodes lose their connection depends on the paths before it.
@@ -863,6 +895,7 @@ export function stateWithPrediction(
       masterySelections: { ...prediction.masterySelections },
       weaponSets,
       attributeChoices: { ...prediction.attributeChoices },
+      variantChoices: { ...prediction.variantChoices },
       points: predictPoints(graph, items, state.tree, prediction),
     },
   };

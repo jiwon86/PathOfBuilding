@@ -1111,6 +1111,7 @@ export const api = {
     nodeId: number,
     opts?: {
       masteryEffect?: number;
+      variantEffect?: number;
       attribute?: string;
       attributeIndex?: number;
       weaponSet?: WeaponSetAllocMode;
@@ -1168,13 +1169,21 @@ export const api = {
   treeNodeDelta: (
     sid: string,
     nodeId: number,
-    opts?: { attribute?: string; weaponSet?: WeaponSetAllocMode; signal?: AbortSignal },
+    opts?: {
+      attribute?: string;
+      weaponSet?: WeaponSetAllocMode;
+      masteryEffect?: number;
+      variantEffect?: number;
+      signal?: AbortSignal;
+    },
   ) => {
     const qs = new URLSearchParams({ nodeId: String(nodeId) });
     if (opts?.attribute) qs.set("attribute", opts.attribute);
     if (opts?.weaponSet !== undefined && opts.weaponSet > 0) {
       qs.set("weaponSet", String(opts.weaponSet));
     }
+    if (opts?.masteryEffect !== undefined) qs.set("masteryEffect", String(opts.masteryEffect));
+    if (opts?.variantEffect !== undefined) qs.set("variantEffect", String(opts.variantEffect));
     return requestJson<NodeDeltaResponse>(
       `/api/sessions/${sid}/tree/node-delta?${qs.toString()}`,
       opts?.signal ? { signal: opts.signal } : undefined,

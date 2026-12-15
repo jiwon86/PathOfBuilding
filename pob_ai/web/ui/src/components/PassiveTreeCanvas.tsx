@@ -2,6 +2,7 @@
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   Calculator,
   Compass,
   HelpCircle,
@@ -15,7 +16,20 @@ import {
 import { api, isServerBusyError } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
-import { isPassiveUnlocked, passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
+import {
+  isPassiveUnlocked,
+  isVariantPlaceholder,
+  isVariantRequirementVisible,
+  passivePrerequisites,
+  passiveUnlockAscendancy,
+} from "../passiveNodeUnlock";
+import {
+  GrantedSkillChipModeProvider,
+  GrantedSkillDetailCard,
+  useGrantedSkillTooltip,
+  type SkillInspectPayload,
+} from "./GrantedSkillTooltipContext";
+import { PassiveChoicePanel } from "./PassiveChoicePanel";
 import { indexPassiveNodes, matchPassiveNodes } from "./passiveTreeSearch";
 import { resolveTreeAscendancies } from "./passiveTreeAscendancy";
 import { PresetControls } from "./PresetControls";
@@ -58,6 +72,7 @@ import type {
   TreeLayoutNode,
   TreeSpriteRect,
   TreeSyncStatus,
+  TreeVariantChoice,
   VariantResult,
   WeaponSetAllocMode,
   WeaponSetNumber,
@@ -168,6 +183,8 @@ interface Props {
   weaponSets?: Record<string, WeaponSetNumber>;
   dormantWeaponSets?: Record<string, WeaponSetNumber>;
   attributeChoices?: Record<string, { name: string; icon?: string | null; stats?: string[] }>;
+  variantChoices?: Record<string, TreeVariantChoice>;
+  masterySelections?: Record<string, number>;
   activeWeaponSet?: WeaponSetNumber;
   weaponSetCount?: 2 | 3;
   allocMode?: WeaponSetAllocMode;
@@ -186,7 +203,13 @@ interface Props {
   onToggleNode?: (
     node: TreeLayoutNode,
     currentlyAllocated: boolean,
-    opts?: { attribute?: string; attributeIndex?: number; weaponSet?: WeaponSetAllocMode },
+    opts?: {
+      attribute?: string;
+      attributeIndex?: number;
+      weaponSet?: WeaponSetAllocMode;
+      masteryEffect?: number;
+      variantEffect?: number;
+    },
   ) => void;
   onOpenItemSlot?: (slotName: string) => void;
   onChangeCharacter?: (
@@ -530,6 +553,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   weaponSets,
   dormantWeaponSets,
   attributeChoices,
+  variantChoices,
+  masterySelections,
   activeWeaponSet = 1,
   weaponSetCount,
   allocMode: controlledAllocMode,
@@ -561,8 +586,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 }) => {
   const { isKo, t } = useI18n();
   const canEdit = !readOnly && !pickNodeMode && !!onToggleNode;
-  const { packs, translateClass, translateItemName, translateNode } = useGameI18n();
+  const { packs, translateClass, translateItemName, translateNode } =
+    useGameI18n();
   const { hasOpenPopups, hasOpenPopupsRef } = usePoeKeywords();
+  const { closeSkillHoverImmediate } = useGrantedSkillTooltip();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
@@ -606,6 +633,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     node: TreeLayoutNode;
     left: number;
     top: number;
+  } | null>(null);
+  const [choicePicker, setChoicePicker] = useState<{
+    node: TreeLayoutNode;
   } | null>(null);
   // PoE2 중앙 어센던시 링 테두리 퀘스트 보상 메달 호버·선택 팝오버·낙관적 반영 상태
   const [hoveredQuest, setHoveredQuest] = useState<{
@@ -702,6 +732,16 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const [mobilePinned, setMobilePinned] = useState(false);
   const mobilePinnedRef = useRef(false);
   mobilePinnedRef.current = mobilePinned;
+  const [mobileChoiceTab, setMobileChoiceTab] = useState<"choices" | "info">("choices");
+  const [mobileInspectedSkill, setMobileInspectedSkill] =
+    useState<SkillInspectPayload | null>(null);
+
+  useEffect(() => {
+    setMobileInspectedSkill(null);
+    if (mobilePinned && hovered) {
+      setMobileChoiceTab(allocSet.has(hovered.node.id) ? "info" : "choices");
+    }
+  }, [mobilePinned, hovered?.node.id]);
 
   useEffect(() => {
     if (!mobilePinned) return;
@@ -749,10 +789,11 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (!attrPicker && !questPicker) return;
+    if (!attrPicker && !choicePicker && !questPicker) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         setAttrPicker(null);
+        setChoicePicker(null);
         setQuestPicker(null);
         return;
       }
@@ -775,7 +816,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [attrPicker, questPicker, canEdit, onUpdateConfig, busy, effectiveConfigValues]);
+  }, [attrPicker, choicePicker, questPicker, canEdit, onUpdateConfig, busy, effectiveConfigValues]);
 
   const showModeNotice = (msg: string) => {
     setModeNotice(msg);
@@ -784,16 +825,33 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }, 2600);
   };
 
-  // 선택한 능력치 위에 주얼 등으로 바뀐 실제 할당 노드의 문구를 적용한다.
+  // 선택한 능력치·변형·숙련 효과 및 주얼 등으로 바뀐 실제 할당 노드의 문구를 적용한다.
   const resolveEffectiveNode = (node: TreeLayoutNode): TreeLayoutNode => {
-    const chosen = attributeChoices?.[String(node.id)];
+    const attrChosen = attributeChoices?.[String(node.id)];
+    const varChosen = variantChoices?.[String(node.id)];
     const modified = modifiedNodeOverrides?.[node.id];
-    if (!chosen && !modified) return node;
+    const masteryEffId =
+      layout?.game === "poe1" && node.type === "Mastery"
+        ? masterySelections?.[String(node.id)]
+        : undefined;
+    const masteryStats =
+      masteryEffId !== undefined
+        ? node.masteryEffects?.find((opt) => opt.id === masteryEffId)?.stats
+        : undefined;
+    if (!attrChosen && !varChosen && !modified && !masteryStats) return node;
+    const nextIcon = varChosen?.icon ?? attrChosen?.icon ?? node.icon;
     return {
       ...node,
-      name: modified?.name ?? (chosen?.name || node.name),
-      icon: chosen?.icon || node.icon,
-      stats: modified?.stats ?? (chosen?.stats?.length ? chosen.stats : node.stats),
+      name: modified?.name ?? varChosen?.name ?? attrChosen?.name ?? node.name,
+      icon: nextIcon,
+      activeIcon: varChosen?.icon ? nextIcon : node.activeIcon,
+      inactiveIcon: varChosen?.icon ? nextIcon : node.inactiveIcon,
+      stats:
+        modified?.stats ??
+        masteryStats ??
+        (varChosen?.stats?.length ? varChosen.stats : undefined) ??
+        (attrChosen?.stats?.length ? attrChosen.stats : node.stats),
+      variantEffect: varChosen?.effectId ?? node.variantEffect,
     };
   };
 
@@ -847,7 +905,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (!node.ascendancy || node.isAscendancyStart || node.type === "AscendClassStart") {
       return null;
     }
-    if (allocSet.has(node.id) || node.isFreeAllocate) return null;
+    if (allocSet.has(node.id) || node.isFreeAllocate || node.isMultipleChoiceOption) return null;
     const isSecondary = activeAsc.isSecondary(node.ascendancy);
     if (!activeAsc.isPrimary(node.ascendancy) && !isSecondary) return null;
 
@@ -856,8 +914,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const secUsed = treePoints?.secondaryAscendancyUsed ?? 0;
     const secAvail = treePoints?.secondaryAscendancyAvailable ?? 8;
 
-    // 동일 전직 서브그래프 내 최단 미할당 경로 0-1 BFS로 필요 전직 포인트 계산 (무료 할당 노드는 0pt)
-    let cost = node.isFreeAllocate ? 0 : 1;
+    // 동일 전직 서브그래프 내 최단 미할당 경로 0-1 BFS로 필요 전직 포인트 계산 (무료 할당·다중 선택 옵션은 0pt)
+    let cost = node.isFreeAllocate || node.isMultipleChoiceOption ? 0 : 1;
     if (layout) {
       const dist = new Map<number, number>();
       const deque: number[] = [];
@@ -880,7 +938,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         for (const nbId of curNode.linked) {
           const nb = nodeMap.get(nbId);
           if (!nb || nb.ascendancy !== node.ascendancy || lockedNodeIds.has(nbId)) continue;
-          const stepCost = allocSet.has(nbId) || nb.isFreeAllocate ? 0 : 1;
+          const stepCost = allocSet.has(nbId) || nb.isFreeAllocate || nb.isMultipleChoiceOption ? 0 : 1;
           const nextDist = curDist + stepCost;
           const prevDist = dist.get(nbId);
           if (prevDist === undefined || nextDist < prevDist) {
@@ -1071,6 +1129,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
   // PoE2 조건부 히든 노드 역인덱스: 선행 노드 ID -> 해당 선행 노드에 의존하는 히든 노드 목록
   const constrainedNodes = useMemo(() => layout?.nodes.filter((n) => passivePrerequisites(n).length) ?? [], [layout]);
+  const variantReqNodes = useMemo(() => layout?.nodes.filter((n) => Boolean(n.variantRequirement)) ?? [], [layout]);
   const unlockDependentsByReq = useMemo(() => {
     const map = new Map<number, TreeLayoutNode[]>();
     for (const n of constrainedNodes) {
@@ -1087,10 +1146,16 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   }, [constrainedNodes]);
 
   // 검색·선택·할당은 실제 트리만 본다. 선행 노드에 올린 포인터는 그리기에만 영향을 준다.
-  const lockedNodeIds = useMemo(
-    () => new Set(constrainedNodes.filter((node) => !isPassiveUnlocked(node, allocSet)).map((node) => node.id)),
-    [constrainedNodes, allocSet],
-  );
+  const lockedNodeIds = useMemo(() => {
+    const out = new Set<number>();
+    for (const node of constrainedNodes) {
+      if (!isPassiveUnlocked(node, allocSet)) out.add(node.id);
+    }
+    for (const node of variantReqNodes) {
+      if (!isVariantRequirementVisible(node, allocSet, variantChoices)) out.add(node.id);
+    }
+    return out;
+  }, [constrainedNodes, variantReqNodes, allocSet, variantChoices]);
   const unlockPreviewIds = useMemo(() => {
     const out = new Set<number>();
     if (hoveredPrerequisite === null || lockedNodeIds.has(hoveredPrerequisite)) return out;
@@ -1100,7 +1165,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return out;
   }, [hoveredPrerequisite, lockedNodeIds, unlockDependentsByReq]);
 
-  // 보고 있던 노드가 요구 노드 해제·실행 취소로 다시 숨으면 툴팁도 닫는다
+  // 보고 있던 노드가 요구 노드 해제·실행 취소로 다시 숨으면 툴팁·선택 팝오버도 닫는다
   useLayoutEffect(() => {
     const pending = pendingHoverRef.current;
     if (pending && lockedNodeIds.has(pending.node.id)) cancelPendingHover();
@@ -1108,7 +1173,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       dismissTreeHover();
     }
     if (attrPicker && lockedNodeIds.has(attrPicker.node.id)) setAttrPicker(null);
-  }, [hovered, attrPicker, lockedNodeIds]);
+    if (choicePicker && lockedNodeIds.has(choicePicker.node.id)) setChoicePicker(null);
+  }, [hovered, attrPicker, choicePicker, lockedNodeIds]);
 
   // 씬(Sin) 추천 목표 노드의 순위 배지(#1, #2, #3) 매핑
   const sinRankMap = useMemo(() => {
@@ -1167,6 +1233,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       node.isAscendancyStart ||
       node.type === "AscendClassStart" ||
       node.type === "OnlyImage" ||
+      isVariantPlaceholder(node) ||
       (node.type === "Mastery" && !allocSet.has(node.id))
     ) {
       setHoveredDelta(null);
@@ -1322,8 +1389,9 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       for (const nb of n.linked) {
         if (allocSet.has(nb) || lockedNodeIds.has(nb)) continue;
         const nbNode = nodeMap.get(nb);
+        if (nbNode && isVariantPlaceholder(nbNode)) continue;
         if (isPoe2Ws && nbNode && isWeaponSetForbidden(nbNode)) continue;
-        if (nbNode?.ascendancy && !nbNode.isFreeAllocate) {
+        if (nbNode?.ascendancy && !nbNode.isFreeAllocate && !nbNode.isMultipleChoiceOption) {
           if (ascUsed >= ascAvail) continue;
           if (activeAsc.isSecondary(nbNode.ascendancy) && secUsed >= secAvail) {
             continue;
@@ -2429,7 +2497,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
 
         // 충분히 확대된 경우 공식 GGG 아이콘 + 프레임 스프라이트 렌더링
         // 단계 비교에서 추가·회수된 노드는 프레임·아이콘 자체를 녹색/시안/적색으로 직접 착색한다
-        const effNode = isAlloc && n.isAttribute ? resolveEffectiveNode(n) : n;
+        const effNode =
+          isAlloc && (n.isAttribute || Boolean(n.variantOptions?.length))
+            ? resolveEffectiveNode(n)
+            : n;
         const nodeWs = isAlloc ? getNodeWeaponSet(n.id) : 0;
         const isVisualActive = isActive || isRefunded;
         const spriteFilter = isPreview
@@ -2917,6 +2988,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     hoveredAllocatableSet,
     weaponSets,
     attributeChoices,
+    variantChoices,
+    masterySelections,
     addedSet,
     refundedSet,
     canAllocSet,
@@ -2989,6 +3062,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const left = Math.round(Math.max(12, Math.min(rawLeft, wrapW - popW - 12)));
     const top = Math.round(Math.max(12, Math.min(nodeSy - popH / 2, wrapH - popH - 12)));
     setAttrPicker(null);
+    setChoicePicker(null);
     setHoveredQuest(null);
     setQuestPicker({ placement, left, top });
   };
@@ -3087,6 +3161,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       mobilePinnedRef.current = false;
       setMobilePinned(false);
     }
+    closeSkillHoverImmediate();
   };
 
   // 커서가 노드 위에서 HOVER_DWELL_MS 동안 멈춰야 툴팁을 띄운다 (훑고 지나가거나 스크롤 이동 중 팝업 차단)
@@ -3109,6 +3184,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (visible) return;
     dismissTreeHover();
     setAttrPicker(null);
+    setChoicePicker(null);
     setQuestPicker(null);
   }, [visible]);
 
@@ -3161,11 +3237,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (!canEdit || busy || lockedNodeIds.has(node.id)) return;
     if (node.type === "ClassStart" || node.type === "OnlyImage") {
       setAttrPicker(null);
+      setChoicePicker(null);
       return;
     }
     const change = activeAsc.changeFor(node);
     if (change && onChangeCharacter) {
       setAttrPicker(null);
+      setChoicePicker(null);
       if (fromTouchSheet) {
         setMobilePinned(false);
         setHovered(null);
@@ -3174,6 +3252,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       return;
     }
     if (node.isAscendancyStart || node.type === "AscendClassStart") return;
+    if (isVariantPlaceholder(node)) {
+      showModeNotice(
+        t(
+          "전쟁의 교훈에서 군벌을 선택하면 해당 군벌 패시브로 전환됩니다.",
+          "Select a Warband in Lessons in War to unlock these passives.",
+        ),
+      );
+      return;
+    }
 
     // 데스크톱에서 PoE2 스탯 선택 노드 클릭 시 인라인 3택 팝오버 표시 (모바일 시트는 하단 버튼에서 직접 선택)
     if (!fromTouchSheet && layout?.game === "poe2" && node.isAttribute) {
@@ -3191,6 +3278,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       const top = Math.round(
         Math.max(10, Math.min(nodeSy - popH / 2, wrapH - popH - 10)),
       );
+      setChoicePicker(null);
+      setQuestPicker(null);
       setAttrPicker({ node, left, top });
       return;
     }
@@ -3214,6 +3303,20 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         return;
       }
     }
+
+    // PoE2 선택형 전직 노드(isMultipleChoiceVariant) 및 PoE1 숙련(Mastery) 클릭 시 2단 선택·프리뷰 패널 표시
+    const hasVariantChoices = Boolean(node.variantOptions?.length);
+    const hasMasteryChoices =
+      layout?.game === "poe1" && node.type === "Mastery" && Boolean(node.masteryEffects?.length);
+    if (!fromTouchSheet && (hasVariantChoices || hasMasteryChoices)) {
+      closeSkillHoverImmediate();
+      dismissTreeHover();
+      setQuestPicker(null);
+      setChoicePicker({ node });
+      return;
+    }
+
+    setChoicePicker(null);
     if (layout?.game === "poe2") {
       const nodeWs = getNodeWeaponSet(node.id);
       const isDormantNode = dormantNodeIds.has(node.id);
@@ -3297,6 +3400,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     dragRef.current.moved = true;
     dismissTreeHover();
     if (attrPicker) setAttrPicker(null);
+    if (choicePicker) setChoicePicker(null);
     if (questPicker) setQuestPicker(null);
   };
 
@@ -3340,6 +3444,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           dismissTreeHover();
           dragRef.current.moved = true;
           if (attrPicker) setAttrPicker(null);
+          if (choicePicker) setChoicePicker(null);
           if (questPicker) setQuestPicker(null);
         }
         camRef.current.x -= dx / camRef.current.zoom;
@@ -3453,6 +3558,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         dragRef.current.moved = true;
         dismissTreeHover();
         if (attrPicker) setAttrPicker(null);
+        if (choicePicker) setChoicePicker(null);
         if (questPicker) setQuestPicker(null);
       }
       if (dragRef.current.moved) {
@@ -3469,6 +3575,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const inspectOrPick = (hit: HoverTarget) => {
     clearHideTimer();
     setAttrPicker(null);
+    setChoicePicker(null);
     if (pickNodeMode) {
       dismissTreeHover();
       onPickNode?.(allocSet.has(hit.node.id) ? resolveEffectiveNode(hit.node) : hit.node);
@@ -3494,6 +3601,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const questHit = findQuestMedallionAt(e.clientX, e.clientY, useTouchSheet);
         if (questHit) {
           setAttrPicker(null);
+          setChoicePicker(null);
           if (mobilePinnedRef.current) {
             setMobilePinned(false);
             setHovered(null);
@@ -3525,6 +3633,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const hit = findNearestNode(e.clientX, e.clientY, useTouchSheet);
         if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
           setAttrPicker(null);
+          setChoicePicker(null);
           if (mobilePinnedRef.current) {
             setMobilePinned(false);
             setHovered(null);
@@ -3578,6 +3687,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         const hit = findNearestNode(e.clientX, e.clientY, true);
         if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
           setAttrPicker(null);
+          setChoicePicker(null);
           setMobilePinned(false);
           setHovered(null);
           return;
@@ -3599,7 +3709,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
   };
 
-  const hasAttrPicker = Boolean(attrPicker);
+  const hasAttrPicker = Boolean(attrPicker || choicePicker);
   const inspectionStatus = (nodeId: number) => {
     if (pickNodeMode) return t("공략에 이 노드 삽입", "Insert this passive in the guide");
     if (addedSet.has(nodeId)) return t("이 단계에서 추가", "Added this stage");
@@ -3626,6 +3736,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       !hoverNodeForHint.isAscendancyStart &&
       hoverNodeForHint.type !== "AscendClassStart" &&
       hoverNodeForHint.type !== "OnlyImage" &&
+      !isVariantPlaceholder(nodeMap.get(hoverNodeForHint.id) ?? hoverNodeForHint) &&
       !activeAsc.isOther(hoverNodeForHint.ascendancy),
   );
   const deltaHint = !canEdit || !canPreviewHoveredNode
@@ -3700,6 +3811,16 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     refundedSet,
     activeAsc,
   ]);
+
+  const resolveUsedMasteryEffects = (targetNodeId: number): ReadonlySet<number> => {
+    const used = new Set<number>();
+    if (masterySelections) {
+      for (const [nidStr, effId] of Object.entries(masterySelections)) {
+        if (Number(nidStr) !== targetNodeId) used.add(effId);
+      }
+    }
+    return used;
+  };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, position: "relative" }}>
@@ -4193,7 +4314,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           />
         )}
         {/* 데스크톱 플로팅 노드 툴팁 (모바일 고정 인스펙트 모드에서는 아래 전용 바텀 카드 사용) */}
-        {hovered && layout && !attrPicker && !mobilePinned && (() => {
+        {hovered && layout && !attrPicker && !choicePicker && !mobilePinned && (() => {
           // 장착된 주얼이 있는 주얼 소켓 호버 시 정통 PoE 아이템 툴팁 + [장비 탭에서 주얼 편집] 버튼 표시
           const hovJewelSlot = jewelSlotByNodeId.get(hovered.node.id);
           if (hovJewelSlot?.item) {
@@ -4317,6 +4438,33 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                           `클릭하여 ${switchLabel} · ${translateClass(layout.game, switchName).text}`,
                           `Click to switch to ${switchName}`,
                         )
+                      : isVariantPlaceholder(hovNode)
+                        ? t(
+                            "선행 선택 필요 (전쟁의 교훈에서 군벌 선택 시 해금)",
+                            "Requires choice (select a Warband in Lessons in War to unlock)",
+                          )
+                      : hovNode.variantOptions?.length
+                        ? allocSet.has(hovered.node.id)
+                          ? t(
+                              "할당됨 (클릭하여 선택지 변경 / 해제)",
+                              "Allocated (click to change option or refund)",
+                            )
+                          : t(
+                              "미할당 (클릭하여 선택지 고르기)",
+                              "Unallocated (click to pick an option)",
+                            )
+                      : layout.game === "poe1" &&
+                          hovNode.type === "Mastery" &&
+                          hovNode.masteryEffects?.length
+                        ? allocSet.has(hovered.node.id)
+                          ? t(
+                              "할당됨 (클릭하여 숙련 효과 변경 / 해제)",
+                              "Allocated (click to change mastery effect or refund)",
+                            )
+                          : t(
+                              "미할당 (클릭하여 숙련 효과 선택)",
+                              "Unallocated (click to pick a mastery effect)",
+                            )
                       : layout.game === "poe2" && hovered.node.isAttribute
                         ? allocSet.has(hovered.node.id)
                           ? `${wsPrefix}${t("할당됨 (클릭하여 힘·민·지 변경 / 무기 세트 전환 / 해제)", "Allocated (click to change Str/Dex/Int, switch set, or refund)")}`
@@ -4380,7 +4528,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         })()}
 
         {/* PoE2 중앙 어센던시 링 퀘스트 보상 메달 호버 툴팁 (인게임 원형 테두리 스타일) */}
-        {hoveredQuest && layout?.game === "poe2" && !questPicker && !attrPicker && !mobilePinned && (() => {
+        {hoveredQuest && layout?.game === "poe2" && !questPicker && !attrPicker && !choicePicker && !mobilePinned && (() => {
           const med = hoveredQuest.placement.medallion;
           const qState = resolveQuestMedallionState(med, effectiveConfigValues);
           const wrap = wrapRef.current;
@@ -4731,7 +4879,41 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           );
         })()}
 
-        {/* 모바일/터치 전용 노드 인스펙트 바텀 카드 (탭 시 스탯·실시간 델타 확인 후 명시적 할당/해제) */}
+        {/* PoE2 선택형 전직 노드(variantOptions) 및 PoE1 숙련(masteryEffects) 일체형 2단 선택·프리뷰 패널 */}
+        {canEdit && choicePicker && layout && (() => {
+          const targetNode = nodeMap.get(choicePicker.node.id) ?? choicePicker.node;
+          const isAlloc = allocSet.has(targetNode.id);
+          const curVariantId = isAlloc
+            ? (variantChoices?.[String(targetNode.id)]?.effectId ?? targetNode.variantEffect)
+            : undefined;
+          const curMasteryId = isAlloc ? masterySelections?.[String(targetNode.id)] : undefined;
+          return (
+            <PassiveChoicePanel
+              game={layout.game}
+              node={targetNode}
+              isAllocated={isAlloc}
+              currentVariantId={curVariantId}
+              currentMasteryEffectId={curMasteryId}
+              usedMasteryEffects={resolveUsedMasteryEffects(targetNode.id)}
+              busy={busy}
+              onSelectVariant={(effectId) => {
+                setChoicePicker(null);
+                onToggleNode?.(targetNode, false, { variantEffect: effectId });
+              }}
+              onSelectMastery={(effectId) => {
+                setChoicePicker(null);
+                onToggleNode?.(targetNode, false, { masteryEffect: effectId });
+              }}
+              onRefund={() => {
+                setChoicePicker(null);
+                onToggleNode?.(targetNode, true);
+              }}
+              onClose={() => setChoicePicker(null)}
+            />
+          );
+        })()}
+
+        {/* 모바일/터치 전용 노드 인스펙트 바텀 카드 (탭 분리 · 인라인 스킬 상세 전환으로 겹침 방지) */}
         {hovered && layout && mobilePinned && (() => {
           const pinNode = nodeMap.get(hovered.node.id) ?? hovered.node;
           const isAlloc = allocSet.has(pinNode.id);
@@ -4746,6 +4928,21 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           const pinUnlocks = unlockDependentsByReq.get(pinNode.id);
           const ascCap = canEdit && !isAlloc ? checkAscendancyCap(pinNode) : null;
           const isAttrNode = layout.game === "poe2" && Boolean(pinNode.isAttribute);
+          const hasChoicePicker =
+            !isAttrNode &&
+            !switchName &&
+            !ascCap?.exceeded &&
+            (Boolean(pinNode.variantOptions?.length) ||
+              (layout.game === "poe1" &&
+                pinNode.type === "Mastery" &&
+                Boolean(pinNode.masteryEffects?.length)));
+          const showMobileChoiceTabs = canEdit && hasChoicePicker;
+          const choiceCount =
+            pinNode.variantOptions?.length || pinNode.masteryEffects?.length || 0;
+          const curVariantId = isAlloc
+            ? (variantChoices?.[String(pinNode.id)]?.effectId ?? pinNode.variantEffect)
+            : undefined;
+          const curMasteryId = isAlloc ? masterySelections?.[String(pinNode.id)] : undefined;
           const attrOpts = pinNode.attributeOptions ?? [
             { index: 1, name: "Strength", stats: ["+5 to Strength"] },
             { index: 2, name: "Dexterity", stats: ["+5 to Dexterity"] },
@@ -4753,6 +4950,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           ];
           const curAttrChoice = attributeChoices?.[String(pinNode.id)]?.name;
           const closeInspect = () => {
+            setMobileInspectedSkill(null);
             setMobilePinned(false);
             setHovered(null);
           };
@@ -4761,9 +4959,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             ? t("노드 해제하기", "Refund Node")
             : t("노드 할당하기", "Allocate Node");
           let primaryBtnTone: "gold" | "danger" = isAlloc ? "danger" : "gold";
-          let primaryDisabled = busy || !!pinNode.isAscendancyStart || pinNode.type === "AscendClassStart";
+          let primaryDisabled =
+            busy ||
+            !!pinNode.isAscendancyStart ||
+            pinNode.type === "AscendClassStart" ||
+            isVariantPlaceholder(pinNode);
 
-          if (switchName) {
+          if (isVariantPlaceholder(pinNode)) {
+            primaryBtnLabel = t(
+              "전쟁의 교훈에서 군벌 선택 필요",
+              "Select Warband in Lessons in War",
+            );
+          } else if (switchName) {
             primaryBtnLabel = `${switchLabel}: ${isKo ? translateClass(layout.game, switchName).text : switchName}`;
             primaryBtnTone = "gold";
             primaryDisabled = busy || !onChangeCharacter;
@@ -4782,143 +4989,240 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           }
 
           return (
-            <div
-              className="tree-mobile-inspect-sheet"
-              role="dialog"
-              aria-label={t("노드 상세 및 할당", "Passive Node Inspector")}
-              onPointerDown={(ev) => ev.stopPropagation()}
-              onMouseDown={(ev) => ev.stopPropagation()}
+            <GrantedSkillChipModeProvider
+              mode="inline"
+              onInspect={(payload) => setMobileInspectedSkill(payload)}
             >
-              <div className="tree-mobile-inspect-head">
-                <span className="tree-mobile-inspect-eyebrow">
-                  {pinJewelSlot?.item
-                    ? t("장착된 주얼 소켓", "Socketed Jewel")
-                    : isAlloc
-                      ? t("할당된 패시브", "Allocated Passive")
-                      : t("미할당 패시브", "Unallocated Passive")}
-                </span>
-                <button
-                  type="button"
-                  className="tree-mobile-inspect-close"
-                  aria-label={t("닫기", "Close")}
-                  onClick={closeInspect}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-
-              <div className="tree-mobile-inspect-body">
-                {pinJewelSlot?.item ? (
-                  <PoeItemTooltip
-                    game={layout.game}
-                    item={pinJewelSlot.item}
-                    slotName={pinJewelSlot.name}
-                    slotInactive={!pinJewelSlot.active}
-                  />
-                ) : (
-                  <PoePassiveTooltip
-                    game={layout.game}
-                    node={pinEff}
-                    lineDiffs={modifiedNodeOverrides?.[pinNode.id]?.stats?.map(text => ({ text }))}
-                    assets={tooltipAssets}
-                    unlockPrereqs={pinPrereqs}
-                    unlocksHiddenNodes={pinUnlocks}
-                    nodeDelta={hoveredDelta}
-                    deltaLoading={deltaLoading}
-                    deltaNotice={deltaNotice}
-                    deltaHint={deltaHint}
-                    statusKind={
-                      addedSet.has(pinNode.id)
-                        ? "added"
-                        : refundedSet.has(pinNode.id)
-                          ? "refunded"
-                          : isAlloc || Boolean(grantedSources)
-                            ? "allocated"
-                            : "unallocated"
-                    }
-                    statusText={
-                      !canEdit ? inspectionStatus(pinNode.id)
-                      : isAlloc
-                        ? t("현재 할당됨", "Allocated")
-                        : t("미할당 · 아래 버튼으로 할당", "Unallocated · Tap below to allocate")
-                    }
-                  />
-                )}
-              </div>
-
-              {canEdit && <div className="tree-mobile-inspect-actions">
-                {isAttrNode ? (
-                  <div className="tree-mobile-attr-row">
-                    {attrOpts.map((opt) => {
-                      const isCur = isAlloc && curAttrChoice === opt.name;
-                      const shortKo =
-                        opt.name === "Strength"
-                          ? "힘 +5"
-                          : opt.name === "Dexterity"
-                            ? "민첩 +5"
-                            : "지능 +5";
-                      const tone =
-                        opt.name === "Strength"
-                          ? "str"
-                          : opt.name === "Dexterity"
-                            ? "dex"
-                            : "int";
-                      return (
-                        <button
-                          key={opt.index}
-                          type="button"
-                          disabled={busy}
-                          className={`poe-attr-btn tone-${tone} ${isCur ? "is-current" : ""}`}
-                          onClick={() =>
-                            onToggleNode(pinNode, false, {
-                              attributeIndex: opt.index,
-                              attribute: opt.name,
-                              weaponSet: isAlloc ? pinWs : allocMode,
-                            })
-                          }
-                        >
-                          <span>{isKo ? shortKo : opt.name}</span>
-                        </button>
-                      );
-                    })}
-                    {isAlloc && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        className="btn btn-sm tree-mobile-refund-btn"
-                        onClick={() => onToggleNode(pinNode, true)}
-                      >
-                        {t("해제", "Refund")}
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <div className="tree-mobile-btn-row">
-                    {pinJewelSlot?.item && onOpenItemSlot && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => {
-                          closeInspect();
-                          onOpenItemSlot(pinJewelSlot.name);
-                        }}
-                      >
-                        {t("주얼 편집", "Edit Jewel")}
-                      </button>
-                    )}
+              <div
+                className={`tree-mobile-inspect-sheet ${mobileInspectedSkill ? "is-skill-detail" : showMobileChoiceTabs ? "is-choice-mode" : ""}`}
+                role="dialog"
+                aria-label={t("노드 상세 및 할당", "Passive Node Inspector")}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                onMouseDown={(ev) => ev.stopPropagation()}
+              >
+                <div className="tree-mobile-inspect-head">
+                  {mobileInspectedSkill ? (
                     <button
                       type="button"
-                      disabled={primaryDisabled}
-                      className={`btn btn-sm ${primaryBtnTone === "gold" ? "btn-gold" : "tree-mobile-refund-btn"}`}
-                      style={{ flex: 1 }}
-                      onClick={() => executeNodeAction(pinNode, true)}
+                      className="tree-mobile-back-btn"
+                      onClick={() => setMobileInspectedSkill(null)}
                     >
-                      {primaryBtnLabel}
+                      <ArrowLeft size={14} />
+                      <span>{t("돌아가기", "Back")}</span>
+                    </button>
+                  ) : (
+                    <span className="tree-mobile-inspect-eyebrow">
+                      {pinJewelSlot?.item
+                        ? t("장착된 주얼 소켓", "Socketed Jewel")
+                        : isAlloc
+                          ? t("할당된 패시브", "Allocated Passive")
+                          : t("미할당 패시브", "Unallocated Passive")}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="tree-mobile-inspect-close"
+                    aria-label={t("닫기", "Close")}
+                    onClick={closeInspect}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+
+                {!mobileInspectedSkill && showMobileChoiceTabs && (
+                  <div className="tree-mobile-choice-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mobileChoiceTab === "choices"}
+                      className={`tree-mobile-choice-tab ${mobileChoiceTab === "choices" ? "is-active" : ""}`}
+                      onClick={() => setMobileChoiceTab("choices")}
+                    >
+                      {t(`선택지 고르기 (${choiceCount})`, `Choices (${choiceCount})`)}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mobileChoiceTab === "info"}
+                      className={`tree-mobile-choice-tab ${mobileChoiceTab === "info" ? "is-active" : ""}`}
+                      onClick={() => setMobileChoiceTab("info")}
+                    >
+                      {t("노드 상세", "Node Details")}
                     </button>
                   </div>
                 )}
-              </div>}
-            </div>
+
+                <div className="tree-mobile-inspect-body">
+                  {mobileInspectedSkill ? (
+                    <GrantedSkillDetailCard
+                      game={mobileInspectedSkill.game}
+                      skillId={mobileInspectedSkill.skillId}
+                      skillNameEn={mobileInspectedSkill.skillNameEn}
+                      iconUrl={mobileInspectedSkill.iconUrl}
+                      floating={false}
+                      compact
+                    />
+                  ) : showMobileChoiceTabs && mobileChoiceTab === "choices" ? (
+                    <div className="tree-mobile-choice-list">
+                      <PassiveChoicePanel
+                        game={layout.game}
+                        node={pinNode}
+                        isAllocated={isAlloc}
+                        currentVariantId={curVariantId}
+                        currentMasteryEffectId={curMasteryId}
+                        usedMasteryEffects={resolveUsedMasteryEffects(pinNode.id)}
+                        busy={busy}
+                        variant="mobile-list"
+                        onSelectVariant={(effectId) =>
+                          onToggleNode?.(pinNode, false, { variantEffect: effectId })
+                        }
+                        onSelectMastery={(effectId) =>
+                          onToggleNode?.(pinNode, false, { masteryEffect: effectId })
+                        }
+                        onRefund={() => onToggleNode?.(pinNode, true)}
+                        onClose={closeInspect}
+                      />
+                    </div>
+                  ) : pinJewelSlot?.item ? (
+                    <PoeItemTooltip
+                      game={layout.game}
+                      item={pinJewelSlot.item}
+                      slotName={pinJewelSlot.name}
+                      slotInactive={!pinJewelSlot.active}
+                    />
+                  ) : (
+                    <PoePassiveTooltip
+                      game={layout.game}
+                      node={pinEff}
+                      lineDiffs={modifiedNodeOverrides?.[pinNode.id]?.stats?.map(text => ({ text }))}
+                      assets={tooltipAssets}
+                      unlockPrereqs={pinPrereqs}
+                      unlocksHiddenNodes={pinUnlocks}
+                      nodeDelta={hoveredDelta}
+                      deltaLoading={deltaLoading}
+                      deltaNotice={deltaNotice}
+                      deltaHint={deltaHint}
+                      statusKind={
+                        addedSet.has(pinNode.id)
+                          ? "added"
+                          : refundedSet.has(pinNode.id)
+                            ? "refunded"
+                            : isAlloc || Boolean(grantedSources)
+                              ? "allocated"
+                              : "unallocated"
+                      }
+                      statusText={
+                        !canEdit ? inspectionStatus(pinNode.id)
+                        : isAlloc
+                          ? t("현재 할당됨", "Allocated")
+                          : t("미할당 · 아래 버튼으로 할당", "Unallocated · Tap below to allocate")
+                      }
+                    />
+                  )}
+                </div>
+
+                {canEdit &&
+                  !mobileInspectedSkill &&
+                  !(showMobileChoiceTabs && mobileChoiceTab === "choices") && (
+                    <div className="tree-mobile-inspect-actions">
+                      {isAttrNode ? (
+                        <div className="tree-mobile-attr-row">
+                          {attrOpts.map((opt) => {
+                            const isCur = isAlloc && curAttrChoice === opt.name;
+                            const shortKo =
+                              opt.name === "Strength"
+                                ? "힘 +5"
+                                : opt.name === "Dexterity"
+                                  ? "민첩 +5"
+                                  : "지능 +5";
+                            const tone =
+                              opt.name === "Strength"
+                                ? "str"
+                                : opt.name === "Dexterity"
+                                  ? "dex"
+                                  : "int";
+                            return (
+                              <button
+                                key={opt.index}
+                                type="button"
+                                disabled={busy}
+                                className={`poe-attr-btn tone-${tone} ${isCur ? "is-current" : ""}`}
+                                onClick={() =>
+                                  onToggleNode(pinNode, false, {
+                                    attributeIndex: opt.index,
+                                    attribute: opt.name,
+                                    weaponSet: isAlloc ? pinWs : allocMode,
+                                  })
+                                }
+                              >
+                                <span>{isKo ? shortKo : opt.name}</span>
+                              </button>
+                            );
+                          })}
+                          {isAlloc && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              className="btn btn-sm tree-mobile-refund-btn"
+                              onClick={() => onToggleNode(pinNode, true)}
+                            >
+                              {t("해제", "Refund")}
+                            </button>
+                          )}
+                        </div>
+                      ) : showMobileChoiceTabs ? (
+                        <div className="tree-mobile-btn-row">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            className="btn btn-sm btn-gold"
+                            style={{ flex: 1 }}
+                            onClick={() => setMobileChoiceTab("choices")}
+                          >
+                            {isAlloc
+                              ? t("선택지 변경하기", "Change Option")
+                              : t("선택지 고르기", "Choose Option")}
+                          </button>
+                          {isAlloc && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              className="btn btn-sm tree-mobile-refund-btn"
+                              onClick={() => onToggleNode(pinNode, true)}
+                            >
+                              {t("해제", "Refund")}
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="tree-mobile-btn-row">
+                          {pinJewelSlot?.item && onOpenItemSlot && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => {
+                                closeInspect();
+                                onOpenItemSlot(pinJewelSlot.name);
+                              }}
+                            >
+                              {t("주얼 편집", "Edit Jewel")}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={primaryDisabled}
+                            className={`btn btn-sm ${primaryBtnTone === "gold" ? "btn-gold" : "tree-mobile-refund-btn"}`}
+                            style={{ flex: 1 }}
+                            onClick={() => executeNodeAction(pinNode, true)}
+                          >
+                            {primaryBtnLabel}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+              </div>
+            </GrantedSkillChipModeProvider>
           );
         })()}
 

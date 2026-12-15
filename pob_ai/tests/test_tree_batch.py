@@ -248,3 +248,20 @@ def test_batch_ascendancy_cap_includes_earlier_clicks(engine: Engine) -> None:
         "nodeId": over_cap,
     }
     assert _state(engine) == before
+
+
+def test_batch_switches_poe2_variant_and_refunds_dependent(poe2_engine: Engine) -> None:
+    poe2_engine.set_class("Duelist", "Master at Arms")
+    poe2_engine.set_level(90)
+    applied = poe2_engine.apply_tree_batch(
+        [
+            {"action": "allocate", "nodeId": 635, "variantEffect": 20051},
+            {"action": "allocate", "nodeId": 2349},
+            {"action": "allocate", "nodeId": 635, "variantEffect": 19007},
+        ]
+    )
+    assert 635 in set(applied["allocated"])
+    allocated_nodes = {n["id"]: n for n in poe2_engine.nodes(allocated=True)}
+    assert 635 in allocated_nodes and 2349 not in allocated_nodes
+    node635 = allocated_nodes[635]
+    assert node635["variantEffect"] == 19007 and node635["name"] == "Redblade"

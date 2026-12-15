@@ -1342,6 +1342,599 @@ textarea {
   background: rgba(160, 34, 34, 0.35);
 }
 
+/* PoE2 선택형 전직 노드(variantOptions) · PoE1 숙련(masteryEffects) 인라인 선택 팝오버 */
+.poe-choice-picker {
+  width: 304px;
+  max-height: 370px;
+  overflow-y: auto;
+}
+
+.poe-choice-close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+}
+
+.poe-choice-close:hover {
+  color: var(--gold-bright);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.poe-choice-shared {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #a9b4d0;
+  background: rgba(28, 32, 46, 0.55);
+  border: 1px solid rgba(138, 108, 62, 0.25);
+  border-radius: 2px;
+  padding: 6px 8px;
+}
+
+.poe-choice-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 2px;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid #8a6c3e;
+  background: #141318;
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.poe-choice-btn:hover:not(:disabled),
+.poe-choice-btn.is-current {
+  background: #221d18;
+  border-color: var(--gold);
+  border-left-color: var(--gold-bright);
+}
+
+.poe-choice-btn:disabled:not(.is-current) {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.poe-choice-btn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--gold-bright);
+}
+
+.poe-choice-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background: rgba(196, 154, 72, 0.18);
+  border: 1px solid rgba(196, 154, 72, 0.55);
+  color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+.poe-choice-badge.is-used {
+  background: rgba(120, 120, 130, 0.18);
+  border-color: rgba(140, 140, 155, 0.45);
+  color: var(--text-muted);
+}
+
+.poe-choice-badge.is-action {
+  background: rgba(196, 154, 72, 0.08);
+  border-color: rgba(196, 154, 72, 0.35);
+  color: #d6ba7c;
+}
+
+.poe-choice-badge.is-preview {
+  background: rgba(72, 138, 196, 0.14);
+  border-color: rgba(96, 165, 250, 0.42);
+  color: #93c5fd;
+}
+
+.poe-choice-btn-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1.38;
+  color: #b7c2df;
+}
+
+.poe-choice-btn.is-previewing {
+  background: #201b15;
+  border-color: rgba(212, 174, 96, 0.82);
+  border-left-color: var(--gold-bright);
+  box-shadow: inset 0 0 0 1px rgba(212, 174, 96, 0.16);
+}
+
+.poe-choice-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid #8a6c3e;
+  background: #141318;
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.poe-choice-card:hover:not(.is-disabled),
+.poe-choice-card.is-current {
+  background: #221d18;
+  border-color: var(--gold);
+  border-left-color: var(--gold-bright);
+}
+
+.poe-choice-card.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* 일체형 2단 선택·프리뷰 패널 (좌: 선택지 / 우: 호버·선택 중인 옵션 & 부여 스킬 상세) */
+.poe-choice-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 41;
+  background: rgba(4, 4, 8, 0.52);
+  backdrop-filter: blur(1.5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 54px 14px 68px;
+}
+
+.poe-choice-panel {
+  width: min(740px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: rgba(9, 8, 12, 0.985);
+  border: 1px solid #8a6c3e;
+  box-shadow:
+    0 20px 56px rgba(0, 0, 0, 0.92),
+    inset 0 0 0 1px rgba(200, 165, 103, 0.12);
+  overflow: hidden;
+}
+
+.poe-choice-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: linear-gradient(180deg, rgba(58, 44, 24, 0.72) 0%, rgba(22, 18, 14, 0.96) 100%);
+  border-bottom: 1px solid rgba(138, 108, 62, 0.55);
+  flex-shrink: 0;
+}
+
+.poe-choice-panel-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.poe-choice-panel-title {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--gold-bright);
+  letter-spacing: 0.3px;
+}
+
+.poe-choice-panel-sub {
+  font-size: 11px;
+  color: #b7a582;
+}
+
+.poe-choice-panel-body {
+  display: grid;
+  grid-template-columns: minmax(248px, 286px) minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+}
+
+.poe-choice-list-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-right: 1px solid rgba(138, 108, 62, 0.35);
+  background: rgba(11, 10, 15, 0.92);
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.poe-choice-preview-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  min-height: 0;
+  background: radial-gradient(ellipse at 50% 0%, rgba(56, 42, 22, 0.16) 0%, transparent 60%), #08070b;
+}
+
+.poe-choice-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(138, 108, 62, 0.3);
+}
+
+.poe-choice-preview-title {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 700;
+  color: #f4d898;
+}
+
+.poe-choice-preview-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 2px;
+  background: rgba(18, 18, 26, 0.72);
+  border: 1px solid rgba(138, 108, 62, 0.28);
+  font-size: 12.5px;
+  line-height: 1.44;
+  color: #8f9eff;
+  text-align: center;
+}
+
+.poe-choice-preview-skills {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.poe-choice-skill-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.poe-choice-skill-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 3px;
+  border: 1px solid rgba(138, 108, 62, 0.42);
+  background: rgba(16, 15, 22, 0.9);
+  color: #d7c7a5;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.poe-choice-skill-tab.is-active {
+  border-color: var(--gold-bright);
+  background: rgba(54, 42, 22, 0.85);
+  color: #ffe2a8;
+}
+
+.poe-choice-skill-tab-img {
+  width: 16px;
+  height: 16px;
+  object-fit: cover;
+  border-radius: 2px;
+}
+
+.poe-choice-skill-card .poe-tooltip.poe-tt-item.is-compact-gem {
+  width: 100%;
+  max-width: none;
+  box-shadow: none;
+}
+
+.poe-choice-preview-flavour {
+  padding: 8px 10px;
+  border-top: 1px solid rgba(138, 108, 62, 0.25);
+  font-size: 12px;
+  font-style: italic;
+  line-height: 1.45;
+  color: #b58d58;
+  text-align: center;
+}
+
+.poe-choice-preview-foot {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid rgba(138, 108, 62, 0.2);
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+@media (max-width: 780px) {
+  .poe-choice-backdrop {
+    padding: 48px 10px 60px;
+  }
+
+  .poe-choice-panel-body {
+    grid-template-columns: 1fr;
+  }
+
+  .poe-choice-list-col {
+    max-height: 210px;
+    border-right: none;
+    border-bottom: 1px solid rgba(138, 108, 62, 0.35);
+  }
+}
+
+.tree-mobile-choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* 패시브·선택 팝오버·아이템 툴팁 내 인게임 스타일 부여 스킬(Grants Skill) 칩 및 호버 상세 포탈 */
+.poe-granted-skill-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  line-height: 1.35;
+}
+
+.poe-granted-skill-row.is-compact {
+  justify-content: flex-start;
+  gap: 4px;
+}
+
+.poe-granted-skill-prefix {
+  color: #8f9bb8;
+}
+
+.poe-granted-skill-lvl {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 2px;
+  background: rgba(196, 154, 72, 0.14);
+  border: 1px solid rgba(196, 154, 72, 0.42);
+  color: #e6c885;
+}
+
+.poe-granted-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 3px;
+  border-radius: 3px;
+  background: rgba(14, 13, 18, 0.92);
+  border: 1px solid rgba(198, 164, 92, 0.48);
+  box-shadow: inset 0 0 8px rgba(0, 0, 0, 0.65);
+  transition: border-color 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
+}
+
+.poe-granted-skill-row.is-compact .poe-granted-skill-chip {
+  padding: 1px 6px 1px 2px;
+  gap: 4px;
+}
+
+.poe-granted-skill-chip.is-inspectable {
+  cursor: help;
+}
+
+.poe-granted-skill-chip.is-tap-inspect {
+  cursor: pointer;
+}
+
+.poe-granted-skill-tap-arrow {
+  font-size: 13px;
+  line-height: 1;
+  color: #d6b267;
+  margin-left: 1px;
+}
+
+.poe-granted-skill-chip.is-inspectable:hover {
+  background: rgba(34, 27, 19, 0.96);
+  border-color: rgba(235, 196, 114, 0.9);
+  box-shadow: 0 0 10px rgba(212, 174, 96, 0.28);
+}
+
+.poe-granted-skill-chip.tone-red {
+  border-color: rgba(210, 86, 86, 0.62);
+}
+
+.poe-granted-skill-chip.tone-green {
+  border-color: rgba(88, 184, 110, 0.62);
+}
+
+.poe-granted-skill-chip.tone-blue {
+  border-color: rgba(96, 156, 224, 0.65);
+}
+
+.poe-granted-skill-icon-frame {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 2px;
+  background: radial-gradient(circle at center, rgba(36, 30, 24, 0.95) 0%, #09080c 100%);
+  border: 1px solid rgba(198, 164, 92, 0.55);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.poe-granted-skill-row.is-compact .poe-granted-skill-icon-frame {
+  width: 18px;
+  height: 18px;
+}
+
+.poe-granted-skill-icon-frame.is-fallback {
+  font-size: 10px;
+  color: #d6b267;
+}
+
+.poe-granted-skill-icon {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.poe-granted-skill-name {
+  font-weight: 700;
+  color: #f3d79b;
+}
+
+.poe-granted-skill-chip.is-inspectable .poe-granted-skill-name {
+  text-decoration: underline dotted rgba(235, 196, 114, 0.55);
+  text-underline-offset: 2px;
+}
+
+/* 미할당 선택형 전직 노드(isMultipleChoiceVariant) 공용 옵션 프리뷰 카드 */
+.poe-tt-variant-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(182, 152, 92, 0.25);
+}
+
+.poe-tt-variant-opt {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 7px;
+  border-radius: 2px;
+  background: rgba(16, 15, 22, 0.65);
+  border: 1px solid rgba(138, 108, 62, 0.28);
+}
+
+.poe-tt-variant-opt-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #e6c885;
+  text-align: center;
+}
+
+.poe-tt-variant-opt-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.poe-granted-skill-portal {
+  position: fixed;
+  z-index: 65;
+  width: min(348px, calc(100vw - 20px));
+  max-height: min(76vh, 620px);
+  overflow-y: auto;
+  pointer-events: auto;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.92);
+}
+
+.poe-tooltip.poe-tt-item.is-compact-gem {
+  width: 100%;
+  min-width: 0;
+  max-width: 348px;
+  box-sizing: border-box;
+}
+
+.poe-tooltip.poe-tt-item.is-compact-gem.is-floating {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  max-height: none;
+  overflow-y: visible;
+}
+
+.poe-tooltip.poe-tt-item.is-compact-gem .poe-tt-body {
+  padding: 8px 12px 10px;
+}
+
+.poe-tt-gem-compact-strip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 2px 0 4px;
+}
+
+.poe-tt-gem-compact-frame {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: 1px solid rgba(152, 128, 86, 0.45);
+  background: rgba(12, 11, 16, 0.95);
+}
+
+.poe-tt-gem-compact-frame.gem-tone-str {
+  border-color: rgba(212, 72, 72, 0.6);
+  background: radial-gradient(circle, rgba(212, 56, 56, 0.24), #09080c);
+}
+
+.poe-tt-gem-compact-frame.gem-tone-dex {
+  border-color: rgba(72, 184, 96, 0.6);
+  background: radial-gradient(circle, rgba(56, 184, 86, 0.24), #09080c);
+}
+
+.poe-tt-gem-compact-frame.gem-tone-int {
+  border-color: rgba(84, 148, 242, 0.62);
+  background: radial-gradient(circle, rgba(68, 134, 232, 0.24), #09080c);
+}
+
+.poe-tt-gem-compact-frame.gem-tone-lineage {
+  border-color: rgba(195, 114, 48, 0.68);
+  background: radial-gradient(circle, rgba(190, 108, 42, 0.28), #09080c);
+}
+
+.poe-tt-gem-compact-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.poe-tt-gem-compact-frame .poe-tt-gem-fallback-svg {
+  width: 22px;
+  height: 22px;
+}
+
+.poe-granted-skill-fallback {
+  padding: 8px 12px;
+  border-radius: 3px;
+  background: rgba(8, 8, 12, 0.97);
+  border: 1px solid rgba(196, 154, 72, 0.65);
+  color: #d6c5a0;
+  font-size: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.85);
+}
+
+.poe-granted-skill-fallback.is-error {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
 /* PoE2 중앙 어센던시 링 퀘스트 보상 메달 인게임 프레임 툴팁 · 선택 팝오버 */
 .poe-quest-tooltip,
 .poe-quest-picker {

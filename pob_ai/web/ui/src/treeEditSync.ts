@@ -35,6 +35,8 @@ export interface TreeToggleOptions {
   attribute?: string;
   attributeIndex?: number;
   weaponSet?: 0 | 1 | 2 | 3;
+  masteryEffect?: number;
+  variantEffect?: number;
 }
 
 interface TreeEditSyncParams {
@@ -135,6 +137,8 @@ function opForClick(click: Click): TreeBatchOp {
   if (click.opts?.attribute !== undefined) op.attribute = click.opts.attribute;
   if (click.opts?.attributeIndex !== undefined) op.attributeIndex = click.opts.attributeIndex;
   if (click.opts?.weaponSet !== undefined) op.weaponSet = click.opts.weaponSet;
+  if (click.opts?.masteryEffect !== undefined) op.masteryEffect = click.opts.masteryEffect;
+  if (click.opts?.variantEffect !== undefined) op.variantEffect = click.opts.variantEffect;
   return op;
 }
 
@@ -151,7 +155,13 @@ function alreadySatisfied(
     return !allocated;
   }
   if (!allocated) return false;
-  if (op.attribute !== undefined || op.attributeIndex !== undefined || op.masteryEffect !== undefined) return false;
+  if (
+    op.attribute !== undefined ||
+    op.attributeIndex !== undefined ||
+    op.masteryEffect !== undefined ||
+    op.variantEffect !== undefined
+  )
+    return false;
   return op.weaponSet === undefined || (prediction.weaponSets.get(op.nodeId) ?? 0) === op.weaponSet;
 }
 

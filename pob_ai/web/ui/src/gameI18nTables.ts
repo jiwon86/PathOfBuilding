@@ -41,6 +41,8 @@ export const POB_TAG_RE = /\{[^}]+\}/g;
 const BRACKET_RE = /\[([^\]]+)\]/g;
 const TRAILING_MOD_TAG_RE =
   /\s*\((crafted|fractured|enchant|implicit|scourge|desecrated)\)\s*$/i;
+// PoE2 승천 선택지 등 불릿(`• `)이 붙은 공식 스탯과 PoB 원문을 공통 매칭하기 위한 접두사 정규식
+const LEADING_BULLET_RE = /^•\s*/;
 // 앞뒤 공백, 보통 공백이 아닌 공백 문자(탭·줄바꿈·NBSP 등), 연속 공백 중 하나라도 있으면 다듬어야 한다.
 const IRREGULAR_WHITESPACE_RE = /^\s|\s$|[^\S ]| {2}/;
 
@@ -178,16 +180,23 @@ function buildStatTables(pack: GameLocalizationPack): StatTables {
     const nodot = key.slice(0, -1);
     if (!exactStats.has(nodot)) exactStats.set(nodot, exactStats.get(key) as string);
   }
+  // `• ` 불릿으로 시작하는 공식 문구는 불릿이 없는 PoB 원문으로도 찾을 수 있게 보조 등록한다(기존 키 우선).
+  const bulletExactPairs: Array<[string, string]> = [];
+  for (const [key, val] of exactStats.entries()) {
+    if (!LEADING_BULLET_RE.test(key)) continue;
+    const strippedKey = key.replace(LEADING_BULLET_RE, "").trim();
+    const strippedVal = val.replace(LEADING_BULLET_RE, "").trim();
+    if (strippedKey && strippedVal) bulletExactPairs.push([strippedKey, strippedVal]);
+  }
+  for (const [strippedKey, strippedVal] of bulletExactPairs) {
+    registerInMap(exactStats, strippedKey, strippedVal);
+  }
 
   const statSkeletonsExact = new Map<string, string>();
   const statSkeletonsUnsigned = new Map<string, string>();
   const literalTemplates = new Map<string, LiteralTemplateEntry[]>();
 
-  for (const tpl of pack.statTemplates ?? []) {
-    // 비한국어 팩(ja 등)은 tpl.text만 허용해 한국어 전용 tpl.ko 필드의 클라이언트 경계 누수를 차단한다.
-    const localized = pack.lang === "ko" ? (tpl.text ?? tpl.ko) : tpl.text;
-    if (!tpl.en || !localized) continue;
-    const cleaned = cleanTemplateText(tpl.en);
+  const registerTemplateEntry = (cleaned: string, localized: string) => {
     const literals: Array<{ index: number; value: string }> = [];
     const paramIndices: number[] = [];
     let tokIdx = 0;
@@ -207,7 +216,7 @@ function buildStatTables(pack: GameLocalizationPack): StatTables {
 
     if (paramIndices.length === 0) {
       registerInMap(exactStats, normalizeKey(cleaned), localized);
-      continue;
+      return;
     }
 
     if (literals.length > 0) {
@@ -218,6 +227,23 @@ function buildStatTables(pack: GameLocalizationPack): StatTables {
       registerInMap(statSkeletonsExact, exact, localized);
       registerInMap(statSkeletonsUnsigned, unsigned, localized);
     }
+  };
+
+  const bulletTemplatePairs: Array<[string, string]> = [];
+  for (const tpl of pack.statTemplates ?? []) {
+    // 비한국어 팩(ja 등)은 tpl.text만 허용해 한국어 전용 tpl.ko 필드의 클라이언트 경계 누수를 차단한다.
+    const localized = pack.lang === "ko" ? (tpl.text ?? tpl.ko) : tpl.text;
+    if (!tpl.en || !localized) continue;
+    const cleaned = cleanTemplateText(tpl.en);
+    registerTemplateEntry(cleaned, localized);
+    if (LEADING_BULLET_RE.test(cleaned)) {
+      const strippedEn = cleaned.replace(LEADING_BULLET_RE, "").trim();
+      const strippedLoc = localized.replace(LEADING_BULLET_RE, "").trim();
+      if (strippedEn && strippedLoc) bulletTemplatePairs.push([strippedEn, strippedLoc]);
+    }
+  }
+  for (const [strippedEn, strippedLoc] of bulletTemplatePairs) {
+    registerTemplateEntry(strippedEn, strippedLoc);
   }
 
   return { exactStats, statSkeletonsExact, statSkeletonsUnsigned, literalTemplates };

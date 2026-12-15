@@ -1058,6 +1058,8 @@ export default function GuideReaderPage({
                     activeWeaponSet={activeSnapshot.tree.activeWeaponSet}
                     weaponSetCount={activeSnapshot.tree.weaponSetCount}
                     attributeChoices={activeSnapshot.tree.attributeChoices}
+                    variantChoices={activeSnapshot.tree.variantChoices}
+                    masterySelections={activeSnapshot.tree.masterySelections}
                     modifiedNodeOverrides={activeSnapshot.tree.modifiedNodes}
                     sinOverlay={diffOverlay}
                     sinHighlight={treeHighlight}

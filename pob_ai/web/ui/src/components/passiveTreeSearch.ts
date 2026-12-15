@@ -21,6 +21,36 @@ export function indexPassiveNodes(
       fields.push(key, material.en, material.fullEn, material.ko, material.fullKo);
     }
     for (const badge of getPassiveSpecialBadges(node, false, false)) fields.push(badge.label);
+    if (node.variantOptions?.length) {
+      for (const opt of node.variantOptions) {
+        fields.push(opt.name, ...opt.stats);
+        if (isKo) {
+          const trOpt = translate(layout.game, {
+            ...node,
+            id: opt.effectId,
+            variantEffect: opt.effectId,
+            name: opt.name,
+            stats: opt.stats,
+            variantOptions: undefined,
+          });
+          fields.push(trOpt.name.text, ...trOpt.stats.map((stat) => stat.text));
+        }
+      }
+    }
+    if (node.masteryEffects?.length) {
+      for (const eff of node.masteryEffects) {
+        fields.push(...eff.stats);
+        if (isKo) {
+          const trEff = translate(layout.game, {
+            ...node,
+            id: -1,
+            name: "",
+            stats: eff.stats,
+          });
+          fields.push(...trEff.stats.map((stat) => stat.text));
+        }
+      }
+    }
     if (isKo) {
       for (const badge of getPassiveSpecialBadges(node, true, false)) fields.push(badge.label);
       const translated = translate(layout.game, node);

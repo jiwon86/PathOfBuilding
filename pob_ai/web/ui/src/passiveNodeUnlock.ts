@@ -15,3 +15,22 @@ export function passiveUnlockAscendancy(node: TreeLayoutNode): string | undefine
 export function isPassiveUnlocked(node: TreeLayoutNode, allocated: ReadonlySet<number>): boolean {
   return passivePrerequisites(node).every((id) => allocated.has(id));
 }
+
+// 선행 선택 노드가 아직 미할당일 때만 보이는 예고 플레이스홀더(예: Warband: Introduction 등)
+export function isVariantPlaceholder(node: TreeLayoutNode): boolean {
+  return Boolean(node.variantRequirement && node.variantRequirement.effectId == null);
+}
+
+// PoB2 PassiveSpec:IsNodeVariantVisible과 동일한 조건부 전직 분기 가시성 판정
+export function isVariantRequirementVisible(
+  node: TreeLayoutNode,
+  allocated: ReadonlySet<number>,
+  variantChoices?: Readonly<Record<string, { effectId?: number }>>,
+): boolean {
+  const req = node.variantRequirement;
+  if (!req) return true;
+  const activeEffect = allocated.has(req.nodeId)
+    ? (variantChoices?.[String(req.nodeId)]?.effectId ?? null)
+    : null;
+  return (req.effectId ?? null) === activeEffect;
+}

@@ -2501,6 +2501,7 @@ interface GemTooltipProps {
   iconUrl?: string | null;
   playerContext?: PlayerRequirementContext;
   floating?: boolean;
+  compact?: boolean;
   loading?: boolean;
   /** 패치 이력 비교 호버 시 버전 배너·속성 디프·추가 빗금/변경 스탯 줄 */
   patchBanner?: TooltipPatchBanner;
@@ -2519,6 +2520,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
       iconUrl,
       playerContext,
       floating = false,
+      compact = false,
       loading = false,
       patchBanner,
       propertyDiffs,
@@ -3225,11 +3227,27 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
     const primarySections = buildGemSections(tooltip, true);
     const remainingPatchLines = (patchStatLines ?? []).filter((_, idx) => !inlinedPatchIndices.has(idx));
     const secondarySections = tooltip.secondary ? buildGemSections(tooltip.secondary, false) : [];
+    const gemTone = isLineage ? "lineage" : color;
+    const gemBadgeLabel = isLineage
+      ? useKo
+        ? "혈통 보조"
+        : "Lineage"
+      : tooltip.vaal
+        ? useKo
+          ? "바알 젬"
+          : "Vaal"
+        : isSupport
+          ? useKo
+            ? "보조 젬"
+            : "Support"
+          : useKo
+            ? "스킬 젬"
+            : "Skill";
 
     return (
       <div
         ref={ref}
-        className={`poe-tooltip poe-tt-item poe-tt-${theme} has-item-art ${tooltip.corrupted ? "is-corrupted" : ""} ${floating ? "is-floating" : ""}`}
+        className={`poe-tooltip poe-tt-item poe-tt-${theme} ${compact ? "is-compact-gem" : "has-item-art"} ${tooltip.corrupted ? "is-corrupted" : ""} ${floating ? "is-floating" : ""}`}
         style={style}
         role={floating ? "tooltip" : "group"}
         aria-label={useLocalized ? trName.text : tooltip.name}
@@ -3237,42 +3255,30 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
         onMouseEnter={onMouseEnter}
         onMouseLeave={onMouseLeave}
       >
-        {/* 좌측 통합 젬 아트워크 쇼케이스 (속성색 방사형 광원 + 공식 젬 WebP) */}
-        <div
-          className={`poe-tt-art-pane poe-tt-art-gem gem-tone-${isLineage ? "lineage" : color}`}
-        >
-          <div className="poe-tt-art-frame poe-tt-gem-frame">
-            {iconUrl && !imgFailed ? (
-              <img
-                src={iconUrl}
-                alt={useLocalized ? trName.text : tooltip.name}
-                className="poe-tt-gem-art-img"
-                decoding="async"
-                draggable={false}
-                onError={() => setImgFailed(true)}
-              />
-            ) : (
-              <GemCrystalFallback color={color} support={isSupport} />
-            )}
+        {/* 좌측 통합 젬 아트워크 쇼케이스 (컴팩트 모드에서는 본문 상단 1줄 스트립으로 대체) */}
+        {!compact && (
+          <div
+            className={`poe-tt-art-pane poe-tt-art-gem gem-tone-${gemTone}`}
+          >
+            <div className="poe-tt-art-frame poe-tt-gem-frame">
+              {iconUrl && !imgFailed ? (
+                <img
+                  src={iconUrl}
+                  alt={useLocalized ? trName.text : tooltip.name}
+                  className="poe-tt-gem-art-img"
+                  decoding="async"
+                  draggable={false}
+                  onError={() => setImgFailed(true)}
+                />
+              ) : (
+                <GemCrystalFallback color={color} support={isSupport} />
+              )}
+            </div>
+            <span className={`poe-tt-gem-badge color-${gemTone}`}>
+              {gemBadgeLabel}
+            </span>
           </div>
-          <span className={`poe-tt-gem-badge color-${isLineage ? "lineage" : color}`}>
-            {isLineage
-              ? useKo
-                ? "혈통 보조"
-                : "Lineage"
-              : tooltip.vaal
-                ? useKo
-                  ? "바알 젬"
-                  : "Vaal"
-                : isSupport
-                  ? useKo
-                    ? "보조 젬"
-                    : "Support"
-                  : useKo
-                    ? "스킬 젬"
-                    : "Skill"}
-          </span>
-        </div>
+        )}
 
         {/* 우측 정통 PoE 젬 헤더·속성·설명·레벨별 효과 본문 */}
         <div className="poe-tt-main-col">
@@ -3284,6 +3290,28 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
           />
 
           <div className="poe-tt-body">
+            {compact && (
+              <>
+                <div className="poe-tt-gem-compact-strip">
+                  <span className={`poe-tt-gem-compact-frame gem-tone-${gemTone}`}>
+                    {iconUrl && !imgFailed ? (
+                      <img
+                        src={iconUrl}
+                        alt={useLocalized ? trName.text : tooltip.name}
+                        className="poe-tt-gem-compact-img"
+                        decoding="async"
+                        draggable={false}
+                        onError={() => setImgFailed(true)}
+                      />
+                    ) : (
+                      <GemCrystalFallback color={color} support={isSupport} />
+                    )}
+                  </span>
+                  <span className={`poe-tt-gem-badge color-${gemTone}`}>{gemBadgeLabel}</span>
+                </div>
+                {separator}
+              </>
+            )}
             {loading && primarySections.length === 0 ? (
               <div className="poe-tt-reminder" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}>
                 <Loader2 size={12} className="spin" />

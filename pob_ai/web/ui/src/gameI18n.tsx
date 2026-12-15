@@ -25,6 +25,7 @@ import {
   formatAllocatesNode,
   formatBonded,
   formatFromNothing,
+  formatGrantsItem,
   formatGrantsSkill,
   formatSuperiorBase,
   translateCostString,
@@ -80,6 +81,7 @@ interface GameI18nContextValue {
   translateGem: (game: GameId, name: string) => TranslatedText;
   translateItemName: (game: GameId, name: string) => TranslatedText;
   translateNodeName: (game: GameId, name: string) => TranslatedText;
+  translateNodeById: (game: GameId, id: number | undefined, fallbackName: string) => TranslatedText;
   translateStatLine: (game: GameId, line: string) => TranslatedText;
   translateFlavourLine: (game: GameId, line: string) => TranslatedText;
   translateNode: (game: GameId, node: TreeLayoutNode) => TranslatedNodeResult;
@@ -104,6 +106,7 @@ const GameI18nContext = createContext<GameI18nContextValue>({
   translateGem: (_g, name) => EMPTY_TEXT(name),
   translateItemName: (_g, name) => EMPTY_TEXT(name),
   translateNodeName: (_g, name) => EMPTY_TEXT(name),
+  translateNodeById: (_g, _id, fallbackName) => EMPTY_TEXT(fallbackName),
   translateStatLine: (_g, line) => EMPTY_TEXT(line),
   translateFlavourLine: (_g, line) => EMPTY_TEXT(line),
   translateNode: (_g, node) => ({
@@ -322,6 +325,27 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [compiled, canTranslatePack, lookupMt],
   );
 
+  const translateNodeById = useCallback(
+    (game: GameId, id: number | undefined, fallbackName: string): TranslatedText => {
+      const trimmed = (fallbackName || "").trim();
+      if (!canTranslatePack || !trimmed) return EMPTY_TEXT(trimmed);
+      const c = compiled[game];
+      if (c) {
+        const rawById = id !== undefined ? c.nodesById[String(id)] : undefined;
+        const byId =
+          rawById && (!rawById.en || normalizeKey(rawById.en) === normalizeKey(trimmed))
+            ? rawById
+            : undefined;
+        const hit = byId?.name ?? c.nodeNames.get(normalizeKey(trimmed));
+        if (hit) return { text: hit, original: trimmed, origin: "official" };
+      }
+      const mt = lookupMt(game, trimmed);
+      if (mt) return { text: mt, original: trimmed, origin: "mt" };
+      return EMPTY_TEXT(trimmed);
+    },
+    [compiled, canTranslatePack, lookupMt],
+  );
+
   const translateFlavourLine = useCallback(
     (game: GameId, line: string): TranslatedText => {
       const trimmed = line.trim();
@@ -440,6 +464,24 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             }
           }
         }
+        // 'Grants Item:' 문구는 공식 아이템·노드명 사전을 조회해 한국어 표기로 변환한다
+        const grantItemMatch = clean.match(/^Grants Item:\s*(.+)$/i);
+        if (grantItemMatch) {
+          const itemName = grantItemMatch[1].trim();
+          const itemKey = normalizeKey(itemName);
+          const localizedItem =
+            c.items.get(itemKey) ?? c.gems.get(itemKey) ?? c.nodeNames.get(itemKey);
+          if (localizedItem) {
+            const formatted = formatGrantsItem(localizedItem, lang);
+            if (formatted) {
+              return {
+                text: `${formatted}${suffixLocalized}`,
+                original: orig,
+                origin: "official",
+              };
+            }
+          }
+        }
       }
       // 전체 문장의 공식 번역을 우선하고, 없으면 결속 효과의 본문을 사전에서 찾는다.
       const bonded = orig.match(/^Bonded:\s*(.+)$/is);
@@ -480,9 +522,16 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
 
       const c = compiled[game];
-      // PoE2 직업·전직별 분기 노드(isSwitchable)는 변형 고유 ID(variantId)를 우선 확인한 뒤 슬롯 ID로 폴백한다
-      const variantById =
+      // PoE2 선택형 전직 노드(isMultipleChoiceVariant)의 선택된 effectId와 분기 노드(isSwitchable) variantId를 우선 조회한다
+      const variantEffectById =
+        typeof node.variantEffect === "number" ? c?.nodesById[String(node.variantEffect)] : undefined;
+      const switchById =
         typeof node.variantId === "number" ? c?.nodesById[String(node.variantId)] : undefined;
+      const variantById =
+        variantEffectById &&
+        (!variantEffectById.en || normalizeKey(variantEffectById.en) === normalizeKey(origName))
+          ? variantEffectById
+          : switchById;
       const rawById =
         variantById && (!variantById.en || normalizeKey(variantById.en) === normalizeKey(origName))
           ? variantById
@@ -519,11 +568,30 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           isReminder: koLine.isReminder,
         }));
       } else {
+        // 미할당 선택형 노드의 stats에 섞여 들어오는 선택지 이름(예: Redblade/Mutewind/Brinerot)을 공식 노드명으로 치환한다
+        const variantOptionNameMap = new Map<string, string>();
+        if (c && node.variantOptions?.length) {
+          for (const opt of node.variantOptions) {
+            const k = normalizeKey(opt.name);
+            if (!k || variantOptionNameMap.has(k)) continue;
+            const rawOpt = c.nodesById[String(opt.effectId)];
+            const optById =
+              rawOpt && (!rawOpt.en || normalizeKey(rawOpt.en) === k) ? rawOpt : undefined;
+            const locName = optById?.name ?? c.nodeNames.get(k);
+            if (locName) variantOptionNameMap.set(k, locName);
+          }
+        }
         statsRes = [];
         let idx = 0;
         while (idx < rawLines.length) {
           const line = rawLines[idx];
-          const tr = translateStatLine(game, line.text);
+          let tr = translateStatLine(game, line.text);
+          if (tr.origin !== "official" && variantOptionNameMap.size > 0) {
+            const optName = variantOptionNameMap.get(normalizeKey(line.text));
+            if (optName) {
+              tr = { text: optName, original: line.text, origin: "official" };
+            }
+          }
           if (tr.origin !== "official" && !line.isReminder) {
             let merged = false;
             // PoB2 노드 설명이 긴 한 문장을 2~3줄로 래핑해 저장한 경우 통합 문장이 공식 사전에 정확히 일치할 때만 병합
@@ -632,6 +700,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     translateGem,
     translateItemName,
     translateNodeName,
+    translateNodeById,
     translateStatLine,
     translateFlavourLine,
     translateNode,

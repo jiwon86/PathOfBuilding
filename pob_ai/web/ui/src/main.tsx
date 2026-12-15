@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { App } from "./App";
 import { dismissBootMask } from "./bootMask";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
+import { GrantedSkillTooltipProvider } from "./components/GrantedSkillTooltipContext";
 import { PoeKeywordProvider } from "./components/PoeKeywords";
 import { GameI18nProvider } from "./gameI18n";
 import { I18nProvider } from "./i18n";
@@ -31,9 +32,11 @@ try {
         <I18nProvider>
           <GameI18nProvider>
             <PoeKeywordProvider>
-              <BootMaskHost>
-                <App />
-              </BootMaskHost>
+              <GrantedSkillTooltipProvider>
+                <BootMaskHost>
+                  <App />
+                </BootMaskHost>
+              </GrantedSkillTooltipProvider>
             </PoeKeywordProvider>
           </GameI18nProvider>
         </I18nProvider>

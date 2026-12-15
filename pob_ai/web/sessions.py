@@ -39,7 +39,7 @@ from pob_ai.validate import describe, judge
 
 from .admin_error_logs import audit_session_rows_for_anomalies
 from .combat_presets import CONFIG_PRESETS
-from .db_store import DbStore
+from .db_store import DbStore, TREE_LAYOUT_SCHEMA_VERSION
 from .item_assets import ItemAssets
 from .item_clipboard_normalizer import verify_clipboard_runes
 from .item_flavour import lookup_unique_flavour
@@ -2030,7 +2030,10 @@ class WebSessionManager:
         except EngineError:
             return None
         found = self._db_store.get_tree_layout_blob(
-            game, expected_version=bundled_ver, expected_stamp=stamp
+            game,
+            expected_version=bundled_ver,
+            expected_stamp=stamp,
+            expected_schema=TREE_LAYOUT_SCHEMA_VERSION,
         )
         if found is None:
             return None
@@ -2772,6 +2775,16 @@ class WebSessionManager:
             for n in alloc_nodes
             if n.get("isAttribute")
         }
+        variant_choices = {
+            str(n["id"]): {
+                "effectId": int(n["variantEffect"]),
+                "name": n["name"],
+                "icon": n.get("icon"),
+                "stats": list(n.get("stats") or ()),
+            }
+            for n in alloc_nodes
+            if n.get("variantEffect") is not None
+        }
         has_dynamic = bool(summary.get("hasDynamicNodes")) or any(
             nid >= 0x10000 for nid in allocated_ids
         )
@@ -2829,6 +2842,7 @@ class WebSessionManager:
                 "weaponSets": weapon_sets,
                 **weapon_set_state,
                 "attributeChoices": attribute_choices,
+                "variantChoices": variant_choices,
                 "activeWeaponSet": summary.get("activeWeaponSet", 1),
                 "hasDynamicNodes": has_dynamic,
                 "points": summary.get("points", {}),

@@ -296,8 +296,10 @@ commands["tree.layout"] = function(params)
 				isAscendancyStart = node.type == "AscendClassStart",
 				isAttribute = node.isAttribute and true or nil,
 				containsJewelSocket = node.containJewelSocket or nil,
-				-- 포인트 소모 없는 무료 노드 및 반경 미적용 불길한 주얼 소켓 메타데이터 노출
+				-- 포인트 소모 없는 무료 노드 및 반경 미적용 불길한 주얼 소켓·다중 선택 노드 메타데이터 노출
 				isFreeAllocate = (node.isFreeAllocate or (baseNode and baseNode.isFreeAllocate)) and true or nil,
+				isMultipleChoice = (node.isMultipleChoice or (baseNode and baseNode.isMultipleChoice)) and true or nil,
+				isMultipleChoiceOption = (node.isMultipleChoiceOption or (baseNode and baseNode.isMultipleChoiceOption)) and true or nil,
 				sinister = (node.sinister or (baseNode and baseNode.sinister)) and true or nil,
 				frameKey = frameKey(spec.tree, node, poe2, dynamic and spec.curAscendClassName or nil),
 			}
@@ -352,6 +354,25 @@ commands["tree.layout"] = function(params)
 				end
 			end
 			passives.describeVariant(spec, node, entry, dynamic)
+			if not poe2 and node.type == "Mastery" and type(node.masteryEffects) == "table" and #node.masteryEffects > 0 then
+				-- PoE1 숙련 노드의 선택 가능한 효과 목록을 정적·동적 레이아웃에 노출해 웹 선택 UI에서 직접 선택할 수 있게 한다.
+				local mOpts = support.array()
+				for _, option in ipairs(node.masteryEffects) do
+					local eff = spec.tree.masteryEffects and spec.tree.masteryEffects[option.effect]
+					if eff then
+						local lines = support.array()
+						for _, ln in ipairs(eff.sd or { }) do
+							if type(ln) == "string" and ln:match("%S") then
+								lines[#lines + 1] = ln
+							end
+						end
+						mOpts[#mOpts + 1] = { id = option.effect, stats = lines }
+					end
+				end
+				if #mOpts > 0 then
+					entry.masteryEffects = mOpts
+				end
+			end
 			if node.isAttribute and node.options then
 				local opts = support.array()
 				for optIdx, opt in ipairs(node.options) do

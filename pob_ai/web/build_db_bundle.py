@@ -50,6 +50,7 @@ from .db_history import (
 from .db_store import (
     LOCAL_DB_BUNDLE_DIR,
     SCHEMA_VERSION,
+    TREE_LAYOUT_SCHEMA_VERSION,
     VALID_DB_ID,
     build_snapshot_comparisons,
     read_verified_gzip,
@@ -2696,6 +2697,7 @@ def write_game_bundle(
 
     manifest = {
         "schemaVersion": SCHEMA_VERSION,
+        "treeLayoutSchema": TREE_LAYOUT_SCHEMA_VERSION,
         "game": game,
         "source": sections.source_tag,
         "pobVersion": sections.pob_version,

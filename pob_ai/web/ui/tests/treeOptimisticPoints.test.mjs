@@ -7,6 +7,7 @@ import {
   predictPoints,
   readTreeItemEffects,
 } from "../src/treeOptimistic.ts";
+import { isVariantPlaceholder, isVariantRequirementVisible } from "../src/passiveNodeUnlock.ts";
 
 const bloodline = { name: "Chaos Bloodline", internalName: "Trialmaster" };
 const items = readTreeItemEffects([]);
@@ -86,4 +87,49 @@ test("an ordinary ascendancy node only consumes the primary pool", () => {
   const added = predictClick(graph, server, 6);
   assert.equal(added.ok, true);
   assert.deepEqual(predictPoints(graph, items, server, added.prediction), { ...server.points, ascendancyUsed: 5 });
+});
+
+test("variant nodes and multiple-choice options delegate to server, charge 0pt, and filter visibility", () => {
+  const nodes = [
+    { id: 100, type: "AscendClassStart", ascendancy: "Master at Arms", linked: [635, 34566] },
+    {
+      id: 635,
+      type: "Notable",
+      ascendancy: "Master at Arms",
+      linked: [2714, 15234, 26959],
+      variantOptions: [
+        { effectId: 19007, name: "Redblade", stats: ["Grants Skill: Forge of the Molten One"] },
+        { effectId: 19993, name: "Mutewind", stats: ["Grants Skill: Tempest of the Snowy Peaks"] },
+      ],
+    },
+    { id: 2714, type: "Normal", ascendancy: "Master at Arms", linked: [], variantRequirement: { nodeId: 635 } },
+    { id: 15234, type: "Notable", ascendancy: "Master at Arms", linked: [], variantRequirement: { nodeId: 635, effectId: 19007 } },
+    { id: 26959, type: "Notable", ascendancy: "Master at Arms", linked: [], variantRequirement: { nodeId: 635, effectId: 19993 } },
+    { id: 34566, type: "Normal", ascendancy: "Master at Arms", isMultipleChoice: true, linked: [37] },
+    { id: 37, type: "Notable", ascendancy: "Master at Arms", isMultipleChoiceOption: true, linked: [] },
+  ];
+  const graph = buildTreeGraph({ nodes });
+  const server = {
+    allocatedIds: [100, 34566, 37],
+    points: { used: 0, ascendancyUsed: 1, ascendancyAvailable: 8 },
+  };
+  const before = predictionFromState(graph, items, server);
+  // isMultipleChoiceOption(37)과 변형 노드(635)는 서버 단일 트랜잭션으로 위임한다
+  assert.deepEqual(predictClick(graph, server, 635, "allocate", before), { ok: false, reason: "variant" });
+  assert.deepEqual(predictClick(graph, server, 37, "deallocate", before), { ok: false, reason: "variant" });
+
+  // 미할당 시 플레이스홀더(2714)만 보이고 선택 분기(15234, 26959)는 숨겨진다
+  assert.equal(isVariantPlaceholder(nodes[2]), true);
+  assert.equal(isVariantPlaceholder(nodes[3]), false);
+  const unalloc = new Set([100]);
+  assert.equal(isVariantRequirementVisible(nodes[2], unalloc, {}), true);
+  assert.equal(isVariantRequirementVisible(nodes[3], unalloc, {}), false);
+  assert.equal(isVariantRequirementVisible(nodes[4], unalloc, {}), false);
+
+  // 19007 선택 후에는 15234만 보이고 2714·26959는 숨겨진다
+  const alloc = new Set([100, 635]);
+  const choices = { "635": { effectId: 19007, name: "Redblade" } };
+  assert.equal(isVariantRequirementVisible(nodes[2], alloc, choices), false);
+  assert.equal(isVariantRequirementVisible(nodes[3], alloc, choices), true);
+  assert.equal(isVariantRequirementVisible(nodes[4], alloc, choices), false);
 });

@@ -53,6 +53,7 @@ interface PoeKeywordContextValue {
   index: CompiledKeywordIndex | null;
   hasOpenPopups: boolean;
   hasOpenPopupsRef: React.MutableRefObject<boolean>;
+  setExternalHoverOpen: (open: boolean) => void;
   activeIds: Set<string>;
   ensureKeywords: (game: GameId) => void;
   openKeyword: (
@@ -523,10 +524,11 @@ export const PoeKeywordProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const compact = useCompactTooltipSheet();
   const [pack, setPack] = useState<GameKeywordsPack | null>(null);
   const [stack, setStack] = useState<PopupStackItem[]>([]);
+  const [externalHoverOpen, setExternalHoverOpen] = useState(false);
   const fetchedRef = useRef<Set<GameId>>(new Set());
   const hasOpenPopupsRef = useRef(false);
 
-  const hasOpenPopups = stack.length > 0;
+  const hasOpenPopups = stack.length > 0 || externalHoverOpen;
   hasOpenPopupsRef.current = hasOpenPopups;
 
   const ensureKeywords = useCallback((game: GameId) => {
@@ -627,6 +629,7 @@ export const PoeKeywordProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       index,
       hasOpenPopups,
       hasOpenPopupsRef,
+      setExternalHoverOpen,
       activeIds,
       ensureKeywords,
       openKeyword,

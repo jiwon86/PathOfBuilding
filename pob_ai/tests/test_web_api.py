@@ -373,6 +373,9 @@ def test_tree_batch_rejects_bad_inputs_before_opening_a_session(tmp_path: Path) 
             {"action": "allocate", "nodeId": False},
             {**op, "weaponSet": 4},
             {**op, "masteryEffect": None},
+            {**op, "variantEffect": -1},
+            {**op, "variantEffect": "bad"},
+            {**op, "action": "deallocate", "variantEffect": 1},
             {**op, "attributeIndex": 0},
             {**op, "attribute": "Life"},
             {**op, "action": "deallocate", "attribute": "Str"},
@@ -2095,3 +2098,127 @@ def test_poe2_multipart_upload_tree_runes_and_diagnose(
         assert "core_locks" in diag
         assert diag["branch_audit"]["tested"] >= 10
         assert json.dumps(diag)
+
+
+@pytest.mark.skipif(not HAS_POE2, reason="PathOfBuilding-PoE2 체크아웃이 필요합니다")
+def test_poe2_variant_allocate_switch_delta_and_layout_metadata(
+    tmp_path: Path,
+    item_artwork: ItemAssets,
+) -> None:
+    """PoE2 선택형 전직(variantEffect) 할당·전환·연쇄 회수·델타와 PoE1/2 레이아웃 메타데이터를 검증한다."""
+    with TestClient(
+        create_app(
+            session_store_dir=tmp_path,
+            item_assets=item_artwork,
+        )
+    ) as client:
+        created = client.post(
+            "/api/sessions/new",
+            json={
+                "game": "poe2",
+                "className": "Duelist",
+                "ascendancy": "Master at Arms",
+                "level": 90,
+            },
+        )
+        assert created.status_code == 201, created.text
+        state = created.json()
+        sid = state["sessionId"]
+
+        layout_res = client.get(f"/api/sessions/{sid}/tree-layout")
+        assert layout_res.status_code == 200, layout_res.text
+        nodes_by_id = {n["id"]: n for n in layout_res.json()["nodes"]}
+        assert nodes_by_id[34566].get("isMultipleChoice") is True
+        for opt_id in (37, 1718, 49874):
+            assert nodes_by_id[opt_id].get("isMultipleChoiceOption") is True
+
+        # node-delta가 variantEffect를 전달해 시뮬레이션하는지 확인
+        delta_res = client.get(
+            f"/api/sessions/{sid}/tree/node-delta?nodeId=60287&variantEffect=37397"
+        )
+        assert delta_res.status_code == 200, delta_res.text
+        assert delta_res.json()["nodeId"] == 60287
+
+        # 635(Lessons in War) -> Brinerot(20051) 선택 할당
+        alloc_res = client.post(
+            f"/api/sessions/{sid}/tree/allocate",
+            json={"nodeId": 635, "variantEffect": 20051},
+        )
+        assert alloc_res.status_code == 200, alloc_res.text
+        alloc_state = alloc_res.json()
+        assert alloc_state["tree"]["variantChoices"]["635"]["effectId"] == 20051
+        assert alloc_state["tree"]["variantChoices"]["635"]["name"] == "Brinerot"
+
+        # Brinerot 조건부 하위 노드(2349 Deadly Current) 할당 후 Redblade(19007)로 전환 시 자동 회수 검증
+        dep_res = client.post(
+            f"/api/sessions/{sid}/tree/allocate",
+            json={"nodeId": 2349},
+        )
+        assert dep_res.status_code == 200, dep_res.text
+        assert 2349 in dep_res.json()["tree"]["allocatedIds"]
+
+        switch_res = client.post(
+            f"/api/sessions/{sid}/tree/allocate",
+            json={"nodeId": 635, "variantEffect": 19007},
+        )
+        assert switch_res.status_code == 200, switch_res.text
+        switched = switch_res.json()
+        assert switched["tree"]["variantChoices"]["635"]["effectId"] == 19007
+        assert switched["tree"]["variantChoices"]["635"]["name"] == "Redblade"
+        assert 2349 not in switched["tree"]["allocatedIds"]
+
+        # batch 엔드포인트도 variantEffect 전환을 정상 처리해야 한다
+        batch_res = client.post(
+            f"/api/sessions/{sid}/tree/batch",
+            json={
+                "expectedRevision": switched["history"]["revision"],
+                "ops": [{"action": "allocate", "nodeId": 635, "variantEffect": 19993}],
+            },
+        )
+        assert batch_res.status_code == 200, batch_res.text
+        batched = batch_res.json()
+        assert batched["tree"]["variantChoices"]["635"]["effectId"] == 19993
+        assert batched["tree"]["variantChoices"]["635"]["name"] == "Mutewind"
+
+        # PoE1 정적 레이아웃에 숙련 효과 목록(masteryEffects)이 노출되는지 확인
+        poe1_created = client.post("/api/sessions/new", json={"game": "poe1"})
+        assert poe1_created.status_code == 201, poe1_created.text
+        poe1_sid = poe1_created.json()["sessionId"]
+        poe1_layout = client.get(f"/api/sessions/{poe1_sid}/tree-layout").json()
+        masteries = [n for n in poe1_layout["nodes"] if n["type"] == "Mastery"]
+        assert masteries and any(len(m.get("masteryEffects") or []) > 0 for m in masteries)
+
+
+def test_db_skills_lookup_returns_granted_skill_icons_and_etag(tmp_path: Path) -> None:
+    """초경량 /api/db/{game}/skills-lookup이 부여 스킬 아이콘·ID·ETag 304를 반환한다."""
+    from pob_ai.web.db_store import DbStore
+
+    store = DbStore()
+    if not store.has_game("poe2"):
+        pytest.skip("PoE2 DB 번들이 필요합니다")
+
+    with TestClient(
+        create_app(
+            session_store_dir=tmp_path,
+            db_store=store,
+        )
+    ) as client:
+        res = client.get("/api/db/poe2/skills-lookup")
+        assert res.status_code == 200, res.text
+        etag = res.headers.get("etag")
+        assert etag
+        not_mod = client.get(
+            "/api/db/poe2/skills-lookup", headers={"If-None-Match": etag}
+        )
+        assert not_mod.status_code == 304
+
+        payload = res.json()
+        assert payload["game"] == "poe2"
+        skills = payload["skills"]
+        molten = skills["forge of the molten one"]
+        assert molten["id"] == "forge-of-the-molten-one"
+        assert molten["iconUrl"]
+
+        gem_res = client.get(f"/api/db/poe2/gems/{molten['id']}")
+        assert gem_res.status_code == 200, gem_res.text
+        assert gem_res.json()["tooltip"]["name"] == "Forge of the Molten One"
