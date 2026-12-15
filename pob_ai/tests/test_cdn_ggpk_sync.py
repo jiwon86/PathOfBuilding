@@ -187,6 +187,48 @@ assert.equal(calls, 4);
     assert not list(tmp_path.rglob("*.tmp"))
 
 
+def test_node_cdn_retries_transient_bundle_404_with_revalidation_headers(
+    tmp_path: Path,
+) -> None:
+    # 번들의 일시적 404는 캐시 재검증 헤더로 재시도해 복구하고, 인덱스의 404는 즉시 실패해야 한다.
+    script = r"""
+import assert from 'node:assert/strict';
+import { CdnBundleLoader } from './pob_ai/scripts/ggpk/lib.mjs';
+const [root, dir] = process.argv.slice(1);
+const seen = [];
+globalThis.fetch = async (url, options) => {
+  seen.push({ url, headers: options.headers });
+  if (url.endsWith('_.index.bin')) {
+    return new Response('not found', { status: 404 });
+  }
+  if (seen.filter((entry) => entry.url === url).length === 1) {
+    return new Response('edge 404', { status: 404 });
+  }
+  return new Response('bundle-ok', { status: 200 });
+};
+const loader = await CdnBundleLoader.open(root, dir);
+try {
+  await assert.rejects(loader.fetchFile('_.index.bin'), /HTTP 404/);
+  assert.equal(seen.length, 1);
+  const bytes = await loader.fetchFile('Folders/data/29/balance.datc64.bundle.bin');
+  assert.equal(bytes.toString(), 'bundle-ok');
+  assert.equal(seen.length, 3);
+  assert.equal(seen[1].headers['Cache-Control'], undefined);
+  assert.equal(seen[2].headers['Cache-Control'], 'no-cache');
+  assert.equal(seen[2].headers.Pragma, 'no-cache');
+  assert.equal(seen[2].headers.Connection, 'close');
+} finally {
+  await loader.close();
+}
+"""
+    subprocess.run(
+        ["node", "--input-type=module", "-e", script, POE2_ROOT, str(tmp_path)],
+        cwd=i18n.REPO_ROOT,
+        check=True,
+        timeout=30,
+    )
+
+
 def test_scoped_export_needs_only_one_cache_and_retains_unmodified_bytes(
     tmp_path: Path,
 ) -> None:

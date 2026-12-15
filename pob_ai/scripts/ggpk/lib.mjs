@@ -166,21 +166,36 @@ export class DiskBundleLoader extends BundleLoader {
 // URL 정규화 전에 검사한다. URL 파서가 '..' 또는 인코딩된 경로를 지우기 전이어야 한다.
 const CDN_ROOT = /^https:\/\/(patch-poe2\.poecdn\.com|patch\.poecdn\.com|poe\.gdn\.gamecdn\.net\/live\/patch)\/(\d+(?:\.\d+){2,6})\/?$/;
 const MAX_BUNDLE_BYTES = 256 * 1024 * 1024; // PoE 2 인덱스만 약 142 MB
+// Akamai 에지의 네거티브 404 캐시(최대 ~60초)와 일시적 5xx를 넘길 수 있도록 제한된 백오프를 둔다.
+const CDN_RETRY_DELAYS_MS = [2_000, 8_000, 20_000, 35_000];
+const CDN_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+function isRetryableCdnStatus(status, url) {
+  if (CDN_RETRYABLE_STATUSES.has(status)) return true;
+  // 인덱스에 명시된 동일 버전 번들이 CDN 에지에서 일시적으로 404를 반환한다.
+  return status === 404 && url.endsWith('.bundle.bin');
+}
 
 async function downloadBundle(url) {
-  const request = () => fetch(url, {
+  const request = (retrying) => fetch(url, {
     redirect: 'error',
     signal: AbortSignal.timeout(300_000),
-    headers: { 'Accept-Encoding': 'identity' },
+    headers: retrying
+      ? {
+        'Accept-Encoding': 'identity',
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+        Connection: 'close',
+      }
+      : { 'Accept-Encoding': 'identity' },
   });
-  let response = await request();
-  // 인덱스에 명시된 동일 버전 번들이 CDN에서 일시적으로 404를 반환한다.
-  for (const wait of [2_000, 10_000]) {
-    if (response.status !== 404 || !url.endsWith('.bundle.bin')) break;
+  let response = await request(false);
+  for (const wait of CDN_RETRY_DELAYS_MS) {
+    if (!isRetryableCdnStatus(response.status, url)) break;
     await response.body?.cancel();
-    console.warn(`CDN 404, retrying after ${wait} ms: ${url}`);
+    console.warn(`CDN HTTP ${response.status}, retrying after ${wait} ms: ${url}`);
     await delay(wait);
-    response = await request();
+    response = await request(true);
   }
   const length = Number(response.headers.get('content-length'));
   if (response.status !== 200 || !response.body || length > MAX_BUNDLE_BYTES) {
