@@ -1,19 +1,20 @@
 import { useEffect, useRef } from "react";
 import { translateCostStringKo, useGameI18n, type TranslatedText } from "../gameI18n";
 import { useI18n } from "../i18n";
+import type { LocaleId } from "../locales/registry.ts";
 import type { GameId } from "../types";
 import { facetLabel } from "./rows";
 import { formatCleanTransitionText, stripPobVersion } from "./patchVersionLabels";
 import { splitInlineNumericDiff } from "./patchTooltipDiff";
 import type { ChangeDirection, DbDiffChange, DbHistoryEntry, DbHistoryMeta } from "./types";
 
-const names = {
-  buff: ["상향", "Buff"],
-  nerf: ["하향", "Nerf"],
-  adjusted: ["조정", "Adjusted"],
-  added: ["신규", "Added"],
-  removed: ["삭제", "Removed"],
-} as const;
+const names: Record<ChangeDirection, { ko: string; en: string; ja: string }> = {
+  buff: { ko: "상향", en: "Buff", ja: "上方修正" },
+  nerf: { ko: "하향", en: "Nerf", ja: "下方修正" },
+  adjusted: { ko: "조정", en: "Adjusted", ja: "調整" },
+  added: { ko: "신규", en: "Added", ja: "追加" },
+  removed: { ko: "삭제", en: "Removed", ja: "削除" },
+};
 
 const FIELD_LABELS_KO: Record<string, string> = {
   implicits: "고정 속성",
@@ -389,13 +390,17 @@ function localizeHistoryText(
   return { text: lines.join(" "), missing, temporary };
 }
 
-export function changeName(direction: ChangeDirection, ko: boolean) {
-  return names[direction][ko ? 0 : 1];
+export function changeName(direction: ChangeDirection, langOrIsKo: boolean | LocaleId) {
+  const uiLang: LocaleId =
+    typeof langOrIsKo === "boolean" ? (langOrIsKo ? "ko" : "en") : langOrIsKo;
+  if (uiLang === "ko") return names[direction].ko;
+  if (uiLang === "ja") return names[direction].ja;
+  return names[direction].en;
 }
 
 export function ChangeBadge({ direction }: { direction: ChangeDirection }) {
-  const { isKo } = useI18n();
-  return <span className={"db-badge change-" + direction}>{changeName(direction, isKo)}</span>;
+  const { lang } = useI18n();
+  return <span className={"db-badge change-" + direction}>{changeName(direction, lang)}</span>;
 }
 
 export function DiffFields({ changes, game }: { changes: DbDiffChange[]; game?: GameId }) {
@@ -589,16 +594,18 @@ export function formatGameVersion(treeVersion?: string | null): string | null {
 export function formatVariantLabel(
   label: string,
   treeVersion: string | null | undefined,
-  isKo: boolean,
+  langOrIsKo: boolean | LocaleId,
 ): string {
+  const uiLang: LocaleId =
+    typeof langOrIsKo === "boolean" ? (langOrIsKo ? "ko" : "en") : langOrIsKo;
   const trimmed = label.trim();
   const ver = formatGameVersion(treeVersion);
+  const head = uiLang === "ko" ? "현재" : uiLang === "ja" ? "現在" : "Current";
   if (/^current$/i.test(trimmed)) {
-    const head = isKo ? "현재" : "Current";
     return ver ? `${head} (${ver})` : head;
   }
   if (/\bcurrent\b/i.test(trimmed)) {
-    const tag = ver ? (isKo ? `현재 ${ver}` : `Current ${ver}`) : (isKo ? "현재" : "Current");
+    const tag = ver ? `${head} ${ver}` : head;
     return trimmed.replace(/\bCurrent\b/gi, tag);
   }
   return label;
@@ -615,31 +622,29 @@ export function EntryHistory({
   game?: GameId;
   treeVersion?: string | null;
 }) {
-  const { t, isKo } = useI18n();
+  const { tKey, isKo, lang } = useI18n();
   const cleanLatestLabel = stripPobVersion(meta?.latestLabel) || meta?.latestLabel || "";
   return (
     <section className="db-entry-history">
       <header>
-        <h3>{t("버전 변경 이력", "Version history")}</h3>
+        <h3>{tKey("db.history.title", "Version history")}</h3>
         {entries?.length ? <span className="db-history-count">{entries.length}</span> : null}
       </header>
       {!entries?.length ? (
         <p className="db-history-empty-note">
           {meta?.snapshotCount
-            ? t(
-                `기준 스냅샷 기록됨 (${cleanLatestLabel}) — 다음 패치부터 너프·버프 변경 내역이 자동 추적됩니다.`,
-                `Baseline recorded (${cleanLatestLabel}) — nerfs & buffs will be tracked automatically from the next patch.`,
+            ? tKey(
+                "db.history.baselineRecorded",
+                "Baseline recorded ({label}) — nerfs & buffs will be tracked automatically from the next patch.",
+                { label: cleanLatestLabel },
               )
-            : t(
-                "이 항목에는 아직 기록된 변경 이력이 없습니다.",
-                "No changes have been recorded for this entry yet.",
-              )}
+            : tKey("db.history.empty", "No changes have been recorded for this entry yet.")}
         </p>
       ) : (
         entries.map((e, i) => {
-          const fromDisp = formatVariantLabel(stripPobVersion(e.fromLabel || e.fromVersion) || e.fromVersion, treeVersion, isKo);
-          const toDisp = formatVariantLabel(stripPobVersion(e.toLabel || e.toVersion) || e.toVersion, treeVersion, isKo);
-          const heading = formatCleanTransitionText(fromDisp, toDisp, isKo, e.capturedAt);
+          const fromDisp = formatVariantLabel(stripPobVersion(e.fromLabel || e.fromVersion) || e.fromVersion, treeVersion, lang);
+          const toDisp = formatVariantLabel(stripPobVersion(e.toLabel || e.toVersion) || e.toVersion, treeVersion, lang);
+          const heading = formatCleanTransitionText(fromDisp, toDisp, lang, e.capturedAt);
           return (
             <details
               className="db-entry-diff"
@@ -651,10 +656,10 @@ export function EntryHistory({
                 <strong>{heading}</strong>
                 <small className="db-history-source">
                   {e.source === "pob_variant"
-                    ? t("레거시 이력", "Legacy history")
+                    ? tKey("db.history.sourceLegacy", "Legacy history")
                     : e.source === "client_ggpk"
-                      ? t("클라이언트 1.0 실측", "1.0 client GGPK")
-                      : t("패치 스냅샷", "Patch snapshot")}
+                      ? tKey("db.history.sourceClient", "1.0 client GGPK")
+                      : tKey("db.history.sourceSnapshot", "Patch snapshot")}
                 </small>
               </summary>
               <DiffFields changes={e.changes} game={game} />

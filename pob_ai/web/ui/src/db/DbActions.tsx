@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, formatApiError } from "../api";
+import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { equipmentSlotLabel } from "../equipmentSlots";
 import { newSkillGroupPatch } from "../skillGroups";
@@ -24,7 +25,7 @@ export function requirementContext(state: BuildState) {
 type Bridge = DbBuildBridge & { state: BuildState };
 
 function EquipPicker({ raw, bridge, onDone }: { raw: string; bridge: Bridge; onDone: () => void }) {
-  const { isKo, t } = useI18n();
+  const { isKo, lang, tKey } = useI18n();
   const [slot, setSlot] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>();
@@ -35,7 +36,7 @@ function EquipPicker({ raw, bridge, onDone }: { raw: string; bridge: Bridge; onD
     return { result, revision: current.history?.revision };
   });
   const preview = snapshot.data;
-  const label = (s: string) => equipmentSlotLabel(s, isKo);
+  const label = (s: string) => equipmentSlotLabel(s, lang);
   const equip = async () => {
     if (!preview || saving) return;
     setSaving(true); setError(undefined);
@@ -46,22 +47,22 @@ function EquipPicker({ raw, bridge, onDone }: { raw: string; bridge: Bridge; onD
     } catch (cause) { setError(cause); } finally { setSaving(false); }
   };
   return <div className="db-action-form">
-    {snapshot.loading && <span role="status">{t("장착 가능 슬롯 확인 중…", "Checking equipment slots…")}</span>}
-    {snapshot.error != null && <p role="alert">{formatApiError(snapshot.error, isKo)} <button onClick={snapshot.retry}>{t("재시도", "Retry")}</button></p>}
+    {snapshot.loading && <span role="status">{tKey("db.actions.checkingSlots", "Checking equipment slots…")}</span>}
+    {snapshot.error != null && <p role="alert">{formatApiError(snapshot.error, isKo)} <button onClick={snapshot.retry}>{tKey("common.retry", "Retry")}</button></p>}
     {preview && <>
-      <label>{t("장착 슬롯", "Equipment slot")} <select value={preview.result.slot} disabled={saving} onChange={e => setSlot(e.target.value)}>
+      <label>{tKey("db.actions.equipSlot", "Equipment slot")} <select value={preview.result.slot} disabled={saving} onChange={e => setSlot(e.target.value)}>
         {preview.result.candidateSlots.map(s => <option key={s} value={s}>{label(s)}</option>)}</select></label>
-      <p>{preview.result.currentItem ? t("교체할 장비", "Replace") + " · " + preview.result.currentItem.name : t("비어 있는 슬롯입니다.", "This slot is empty.")}</p>
-      {preview.result.displaced.length > 0 && <p>{t("함께 비워지는 슬롯", "Also unequips")} · {preview.result.displaced.map(label).join(", ")}</p>}
+      <p>{preview.result.currentItem ? tKey("db.actions.replace", "Replace") + " · " + preview.result.currentItem.name : tKey("db.actions.emptySlot", "This slot is empty.")}</p>
+      {preview.result.displaced.length > 0 && <p>{tKey("db.actions.alsoUnequips", "Also unequips")} · {preview.result.displaced.map(label).join(", ")}</p>}
       <button disabled={saving} onClick={() => void equip()}>{preview.result.currentItem || preview.result.displaced.length
-        ? t("교체하고 장착", "Confirm replacement") : t("장착 확인", "Confirm equip")}</button>
+        ? tKey("db.actions.confirmReplace", "Confirm replacement") : tKey("db.actions.confirmEquip", "Confirm equip")}</button>
     </>}
     {error != null && <p role="alert">{formatApiError(error, isKo)}</p>}
   </div>;
 }
 
-function GemActions({ gem, bridge, onDone }: { gem: Extract<ActionTarget, {type: "gem"}>; bridge: Bridge; onDone: (text: string) => void }) {
-  const { isKo, t } = useI18n();
+function GemActions({ gem, bridge, onDone }: { gem: Extract<ActionTarget, {type: "gem"}>; bridge: Bridge; onDone: (notice: "added_to_skills") => void }) {
+  const { isKo, tKey } = useI18n();
   const [groupId, setGroupId] = useState<number | null>(null);
   const [choosing, setChoosing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -94,42 +95,47 @@ function GemActions({ gem, bridge, onDone }: { gem: Extract<ActionTarget, {type:
         : { group: group!.index, index: group!.gems.length + 1, name: gem.name,
           support: gem.support, level: gem.level, quality: gem.quality };
       const next = await api.patchSkillGem(current.sessionId, { ...patch, expectedRevision: current.history?.revision });
-      bridge.apply(next); setChoosing(false); onDone(t("스킬에 추가했습니다.", "Added to skills."));
+      bridge.apply(next); setChoosing(false); onDone("added_to_skills");
     } catch (cause) { setError(cause); } finally { setSaving(false); }
   };
   if (gem.clientOnly) {
     return (
       <p>
-        {t(
-          "PoE 2 1.0.0 클라이언트 실측 신규 젬으로, PoB 계산 엔진 지원 전까지 빌드에 직접 장착할 수 없습니다.",
+        {tKey(
+          "db.actions.clientOnlyGemAction",
           "This PoE 2 1.0.0 client-extracted gem cannot be added to a build until PoB calculation engine support lands.",
         )}
       </p>
     );
   }
-  if (gem.restricted) return <p>{t("아이템이나 패시브에서 부여되는 스킬입니다.", "This skill is granted by an item or passive.")}</p>;
+  if (gem.restricted) return <p>{tKey("db.actions.grantedSkill", "This skill is granted by an item or passive.")}</p>;
   return <>
     {!gem.support && <button disabled={saving || (state.skills.skillSlots != null && (state.skills.usedSkillSlots ?? 0) >= state.skills.skillSlots)}
-      onClick={() => void add(true)}>{t("새 스킬 그룹에 추가", "Add as a new skill group")}</button>}
+      onClick={() => void add(true)}>{tKey("db.actions.addNewSkillGroup", "Add as a new skill group")}</button>}
     <button disabled={saving} onClick={() => { setChoosing(!choosing); setGroupId(null); setError(undefined); }}>
-      {gem.support ? t("보조할 스킬 선택", "Choose a skill to support") : t("기존 그룹에 연결", "Link to an existing group")}</button>
+      {gem.support ? tKey("db.actions.chooseSkillToSupport", "Choose a skill to support") : tKey("db.actions.linkExistingGroup", "Link to an existing group")}</button>
     {choosing && <div className="db-action-form">
-      <label>{t("스킬 그룹", "Skill group")} <select value={group?.index ?? ""} disabled={saving} onChange={e => void chooseGroup(Number(e.target.value) || null)}>
-        <option value="">{t("그룹 선택", "Select a group")}</option>{groups.map(g => <option key={g.index} value={g.index}>{g.index} · {g.label || g.gems.find(m => !m.support)?.name}</option>)}</select></label>
-      {!groups.length && <p>{t("연결할 수 있는 빈 소켓이 없습니다.", "There are no open sockets in an editable group.")}</p>}
-      {group && !compatibility.result && <span role="status">{t("호환성 확인 중…", "Checking compatibility…")}</span>}
-      {data && !compatible && <p>{t("선택한 그룹과 호환되지 않습니다.", "This gem is incompatible with the selected group.")}</p>}
-      {compatibility.result?.status === "failed" && <p role="alert">{formatApiError(compatibility.result.error, isKo)} <button onClick={compatibility.retry}>{t("재시도", "Retry")}</button></p>}
-      <button disabled={saving || !compatible} onClick={() => void add(false)}>{t("이 그룹에 연결", "Link to this group")}</button>
+      <label>{tKey("db.actions.skillGroup", "Skill group")} <select value={group?.index ?? ""} disabled={saving} onChange={e => void chooseGroup(Number(e.target.value) || null)}>
+        <option value="">{tKey("db.actions.selectGroup", "Select a group")}</option>{groups.map(g => <option key={g.index} value={g.index}>{g.index} · {g.label || g.gems.find(m => !m.support)?.name}</option>)}</select></label>
+      {!groups.length && <p>{tKey("db.actions.noOpenSockets", "There are no open sockets in an editable group.")}</p>}
+      {group && !compatibility.result && <span role="status">{tKey("db.actions.checkingCompatibility", "Checking compatibility…")}</span>}
+      {data && !compatible && <p>{tKey("db.actions.incompatibleGem", "This gem is incompatible with the selected group.")}</p>}
+      {compatibility.result?.status === "failed" && <p role="alert">{formatApiError(compatibility.result.error, isKo)} <button onClick={compatibility.retry}>{tKey("common.retry", "Retry")}</button></p>}
+      <button disabled={saving || !compatible} onClick={() => void add(false)}>{tKey("db.actions.linkToGroup", "Link to this group")}</button>
     </div>}
     {error != null && <p role="alert">{formatApiError(error, isKo)}</p>}
   </>;
 }
 
 function NewBuildForm({ game, target, index, bridge }: { game: GameId; target: ActionTarget; index?: DbIndex; bridge: DbBuildBridge }) {
-  const { t, isKo } = useI18n();
+  const { tKey, isKo, lang } = useI18n();
+  const { packs } = useGameI18n();
+  const rawPack = packs[game];
+  // 언어 전환 직후 이전 언어(예: ko) 캐시 팩이 다른 언어(ja) UI에 노출되지 않도록 팩 언어를 확인한다.
+  const activePack = rawPack && rawPack.lang === lang ? rawPack : undefined;
+  const useLocalizedPack = isKo || (lang === "ja" && game === "poe2");
   const tree = useDbTree(game, undefined, true);
-  const [className, setClass] = useState("");
+  const [className, setClassName] = useState("");
   const [level, setLevel] = useState(1);
   const [primary, setPrimary] = useState("");
   const [busy, setBusy] = useState(false);
@@ -148,14 +154,14 @@ function NewBuildForm({ game, target, index, bridge }: { game: GameId; target: A
     } catch (cause) { setError(cause); } finally { setBusy(false); }
   };
   return <form className="db-action-form" onSubmit={e => { e.preventDefault(); void create(); }}>
-    <label>{t("직업", "Class")} <select required value={className} onChange={e => setClass(e.target.value)} disabled={busy}>
-      <option value="">{t("선택", "Select")}</option>{tree.data?.characterClasses.classes.map(c => <option key={c.name}>{c.name}</option>)}</select></label>
-    {tree.error != null && <p role="alert">{formatApiError(tree.error, isKo)} <button type="button" onClick={tree.retry}>{t("재시도", "Retry")}</button></p>}
-    <label>{t("캐릭터 레벨", "Character level")} <input type="number" min={1} max={100} required value={level || ""} disabled={busy} onChange={e => setLevel(Number(e.target.value))} /></label>
-    {needsSkill && <><label>{t("주력 액티브 젬", "Primary active gem")} <select required value={primary} disabled={busy} onChange={e => setPrimary(e.target.value)}>
-      <option value="">{t("선택", "Select")}</option>{index?.gems.filter(g => !g.support && !g.fromItem && !g.fromTree && !g.clientOnly).map(g => <option key={g.id} value={g.name}>{(isKo && g.nameKo) || g.name}</option>)}</select></label>
-      <p>{t("생성 후 그룹 호환성을 확인하고 보조 젬을 연결하세요.", "After creation, check group compatibility and link the support gem.")}</p></>}
-    <button disabled={busy || !className || (needsSkill && !primary)}>{t("빌드 생성", "Create build")}</button>
+    <label>{tKey("db.actions.class", "Class")} <select required value={className} onChange={e => setClassName(e.target.value)} disabled={busy}>
+      <option value="">{tKey("db.actions.select", "Select")}</option>{tree.data?.characterClasses.classes.map(c => <option key={c.name} value={c.name}>{(useLocalizedPack && activePack?.classes?.[c.name]) || c.name}</option>)}</select></label>
+    {tree.error != null && <p role="alert">{formatApiError(tree.error, isKo)} <button type="button" onClick={tree.retry}>{tKey("common.retry", "Retry")}</button></p>}
+    <label>{tKey("db.actions.characterLevel", "Character level")} <input type="number" min={1} max={100} required value={level || ""} disabled={busy} onChange={e => setLevel(Number(e.target.value))} /></label>
+    {needsSkill && <><label>{tKey("db.actions.primaryActiveGem", "Primary active gem")} <select required value={primary} disabled={busy} onChange={e => setPrimary(e.target.value)}>
+      <option value="">{tKey("db.actions.select", "Select")}</option>{index?.gems.filter(g => !g.support && !g.fromItem && !g.fromTree && !g.clientOnly).map(g => <option key={g.id} value={g.name}>{(isKo && g.nameKo) || (lang === "ja" && game === "poe2" && activePack?.gems?.[g.name]) || g.name}</option>)}</select></label>
+      <p>{tKey("db.actions.supportAfterCreateHint", "After creation, check group compatibility and link the support gem.")}</p></>}
+    <button disabled={busy || !className || (needsSkill && !primary)}>{tKey("db.actions.createBuild", "Create build")}</button>
     {error != null && <p role="alert">{formatApiError(error, isKo)}</p>}
   </form>;
 }
@@ -170,9 +176,9 @@ function runeSlotMatches(slot: string, category: string) {
 }
 
 export function DbActions({ game, target, version, index, bridge }: { game: GameId; target: ActionTarget; version?: string; index?: DbIndex; bridge: DbBuildBridge }) {
-  const { isKo, t } = useI18n();
+  const { isKo, lang, tKey } = useI18n();
   const [mode, setMode] = useState<"new" | "compare" | "equip" | null>(null);
-  const [message, setMessage] = useState("");
+  const [notice, setNotice] = useState<"equipped" | "added_to_skills" | null>(null);
   const [error, setError] = useState<unknown>();
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
@@ -184,32 +190,38 @@ export function DbActions({ game, target, version, index, bridge }: { game: Game
     try { await bridge.prepare(); if (active.current) action(); } catch (cause) { setError(cause); }
   };
   const locked = target.type === "passive" && state && !isPassiveUnlocked(target.node, new Set(state.tree.allocatedIds));
-  return <section className="db-actions" aria-label={t("빌드 연동", "Build actions")}>
-    <h3>{t("빌드 연동", "Build actions")}</h3>
-    {mismatch ? <p>{t("현재 빌드와 게임 또는 트리 버전이 다릅니다.", "The game or tree version differs from your build.")}</p> :
-      !state ? target.type === "gem" && target.clientOnly ? <p>{t("PoE 2 1.0.0 클라이언트 실측 신규 젬으로, PoB 계산 엔진 지원 전까지 DB 조회 전용입니다.", "Client-extracted PoE 2 1.0.0 gem (DB reference only until PoB engine support lands).")}</p> : target.type === "gem" && target.restricted ? <p>{t("아이템이나 패시브에서 부여되는 스킬입니다.", "Granted by an item or passive.")}</p> : <>
-        <button onClick={() => setMode("new")}>{t("이 항목으로 새 빌드 시작", "Start a build with this entry")}</button>
+  const noticeText =
+    notice === "equipped"
+      ? tKey("db.actions.equipped", "Item equipped.")
+      : notice === "added_to_skills"
+        ? tKey("db.actions.addedToSkills", "Added to skills.")
+        : "";
+  return <section className="db-actions" aria-label={tKey("db.actions.title", "Build actions")}>
+    <h3>{tKey("db.actions.title", "Build actions")}</h3>
+    {mismatch ? <p>{tKey("db.actions.mismatch", "The game or tree version differs from your build.")}</p> :
+      !state ? target.type === "gem" && target.clientOnly ? <p>{tKey("db.actions.clientOnlyGemSummary", "Client-extracted PoE 2 1.0.0 gem (DB reference only until PoB engine support lands).")}</p> : target.type === "gem" && target.restricted ? <p>{tKey("db.actions.grantedSkill", "This skill is granted by an item or passive.")}</p> : <>
+        <button onClick={() => setMode("new")}>{tKey("db.actions.startBuildWithEntry", "Start a build with this entry")}</button>
         {mode === "new" && <NewBuildForm game={game} target={target} index={index} bridge={bridge} />}</> :
       <>
         <small>{state.summary.name} · {state.summary.className} · Lv. {state.summary.level}</small>
-        {mode === "new" && <p role="status">{t("빌드가 생성되었습니다.", "Build created.")}</p>}
+        {mode === "new" && <p role="status">{tKey("db.actions.buildCreated", "Build created.")}</p>}
         {item && (item.raw ? <>
-          <button onClick={() => { setMode("compare"); setMessage(""); }}>{t("내 빌드에 비교", "Compare with my build")}</button>
-          <button onClick={() => { setMode(mode === "equip" ? null : "equip"); setMessage(""); }}>{t("바로 장착", "Equip to a slot")}</button>
-          {mode === "equip" && <EquipPicker raw={item.raw} bridge={live!} onDone={() => { setMode(null); setMessage(t("장착했습니다.", "Item equipped.")); }} />}
+          <button onClick={() => { setMode("compare"); setNotice(null); }}>{tKey("db.actions.compareWithBuild", "Compare with my build")}</button>
+          <button onClick={() => { setMode(mode === "equip" ? null : "equip"); setNotice(null); }}>{tKey("db.actions.equipNow", "Equip to a slot")}</button>
+          {mode === "equip" && <EquipPicker raw={item.raw} bridge={live!} onDone={() => { setMode(null); setNotice("equipped"); }} />}
           {mode === "compare" && <ItemCompareModal state={state} busy={false} pasted={{ seq: 1, text: item.raw }}
-            slotLabel={s => equipmentSlotLabel(s, isKo)} playerContext={requirementContext(state)} prepareBuild={bridge.prepare}
-            onEquipped={next => { bridge.apply(next); setMode(null); setMessage(t("장착했습니다.", "Item equipped.")); }} onClose={() => setMode(null)} />}
-        </> : <p>{t("장착에 필요한 원본 아이템 텍스트가 없습니다.", "The source item text required for equipping is unavailable.")}</p>)}
-        {target.type === "gem" && <GemActions gem={target} bridge={live!} onDone={setMessage} />}
+            slotLabel={s => equipmentSlotLabel(s, lang)} playerContext={requirementContext(state)} prepareBuild={bridge.prepare}
+            onEquipped={next => { bridge.apply(next); setMode(null); setNotice("equipped"); }} onClose={() => setMode(null)} />}
+        </> : <p>{tKey("db.actions.noRawText", "The source item text required for equipping is unavailable.")}</p>)}
+        {target.type === "gem" && <GemActions gem={target} bridge={live!} onDone={setNotice} />}
         {target.type === "passive" && <>
-          <button disabled={Boolean(locked || target.node.isAnointOnly)} onClick={() => void focus(() => bridge.focusPassive(target.node.id))}>{t("패시브 트리에서 위치 보기", "Locate on passive tree")}</button>
-          {(locked || target.node.isAnointOnly) && <p>{target.node.isAnointOnly ? t("트리에 표시되지 않는 주입 전용 패시브입니다.", "This anoint-only passive has no visible tree location.") : t("현재 빌드에서는 선행 패시브가 잠겨 있습니다.", "Prerequisite passives are locked in this build.")}</p>}
+          <button disabled={Boolean(locked || target.node.isAnointOnly)} onClick={() => void focus(() => bridge.focusPassive(target.node.id))}>{tKey("db.actions.locatePassive", "Locate on passive tree")}</button>
+          {(locked || target.node.isAnointOnly) && <p>{target.node.isAnointOnly ? tKey("db.actions.anointOnlyPassive", "This anoint-only passive has no visible tree location.") : tKey("db.actions.lockedPassive", "Prerequisite passives are locked in this build.")}</p>}
         </>}
-        {target.type === "rune" && <><button onClick={() => void focus(() => bridge.editSlot())}>{t("장비 탭에서 소켓 보기", "Inspect equipment sockets")}</button><p>{t("장비에서 소켓과 적용 효과를 확인하세요.", "Inspect the equipment socket before applying this augment.")}</p>
+        {target.type === "rune" && <><button onClick={() => void focus(() => bridge.editSlot())}>{tKey("db.actions.inspectSockets", "Inspect equipment sockets")}</button><p>{tKey("db.actions.inspectSocketsHint", "Inspect the equipment socket before applying this augment.")}</p>
           {state.slots.filter(s => s.kind === "equipment" && runeSlotMatches(s.name, target.slot)).map(s => <button key={s.name}
-            onClick={() => void focus(() => bridge.editSlot(s.name))}>{equipmentSlotLabel(s.name, isKo)}</button>)}</>}
+            onClick={() => void focus(() => bridge.editSlot(s.name))}>{equipmentSlotLabel(s.name, lang)}</button>)}</>}
       </>}
-    {message && <p role="status">{message}</p>}{error != null && <p role="alert">{formatApiError(error, isKo)}</p>}
+    {noticeText && <p role="status">{noticeText}</p>}{error != null && <p role="alert">{formatApiError(error, isKo)}</p>}
   </section>;
 }

@@ -6,7 +6,10 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { createServer } from "vite";
 import { dbNeedsKoreanPack, dbNeedsLocalePack } from "../src/db/koreanPackNeed.ts";
+import { formatCleanTransitionText } from "../src/db/patchVersionLabels.ts";
 import { dbCategories } from "../src/db/route.ts";
+import { BuildInputError, resolveBuildImportPayload } from "../src/buildInput.ts";
+import { equipmentSlotLabel } from "../src/equipmentSlots.ts";
 import { loadUiCatalog } from "../src/locales/catalog.ts";
 import { EN_COMMON_MESSAGES } from "../src/locales/en/common.ts";
 import { JA_COMMON_MESSAGES } from "../src/locales/ja/common.ts";
@@ -31,6 +34,8 @@ let facetTitle;
 let filterCatalogue;
 let sortCatalogue;
 let buildGemPatchTooltip;
+let changeName;
+let formatVariantLabel;
 let poe2JaPack;
 let stubbedWindow = false;
 
@@ -55,6 +60,7 @@ before(async () => {
   const rowsMod = await server.ssrLoadModule("/src/db/rows.ts");
   const filtersMod = await server.ssrLoadModule("/src/db/filters.ts");
   const patchDiffMod = await server.ssrLoadModule("/src/db/patchTooltipDiff.ts");
+  const changesMod = await server.ssrLoadModule("/src/db/DbChanges.tsx");
   buildRows = rowsMod.buildRows;
   resolveJaDbItemName = rowsMod.resolveJaDbItemName;
   facetLabel = rowsMod.facetLabel;
@@ -63,6 +69,8 @@ before(async () => {
   filterCatalogue = filtersMod.filterCatalogue;
   sortCatalogue = filtersMod.sortCatalogue;
   buildGemPatchTooltip = patchDiffMod.buildGemPatchTooltip;
+  changeName = changesMod.changeName;
+  formatVariantLabel = changesMod.formatVariantLabel;
 });
 
 after(async () => {
@@ -91,17 +99,43 @@ test("en/ko/ja 핵심 UI 카탈로그는 100% 동일한 키 집합을 가지며 
   const koKeys = Object.keys(KO_COMMON_MESSAGES).sort();
   const jaKeys = Object.keys(JA_COMMON_MESSAGES).sort();
 
-  assert.ok(enKeys.length >= 60, `Expected >= 60 common UI keys, got ${enKeys.length}`);
+  assert.ok(enKeys.length >= 190, `Expected >= 190 common UI keys, got ${enKeys.length}`);
   assert.deepEqual(koKeys, enKeys, "KO_COMMON_MESSAGES keyset mismatch");
   assert.deepEqual(jaKeys, enKeys, "JA_COMMON_MESSAGES keyset mismatch");
 
+  const extractPlaceholders = (s) => [...s.matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1]).sort();
   for (const key of enKeys) {
     assert.ok(EN_COMMON_MESSAGES[key].trim().length > 0, `Empty en value: ${key}`);
     assert.ok(KO_COMMON_MESSAGES[key].trim().length > 0, `Empty ko value: ${key}`);
     assert.ok(JA_COMMON_MESSAGES[key].trim().length > 0, `Empty ja value: ${key}`);
-    // EN/JA UI 카탈로그에는 한국어 문자열이 절대 누수되면 안 된다.
+    // EN/JA UI 카탈로그에는 한국어 문자열이 절대 누수되면 안 되며, KO에서는 '도감' 표현을 쓰지 않는다.
     assert.equal(/[가-힣]/.test(EN_COMMON_MESSAGES[key]), false, `Hangul leaked in en/${key}`);
     assert.equal(/[가-힣]/.test(JA_COMMON_MESSAGES[key]), false, `Hangul leaked in ja/${key}`);
+    assert.equal(KO_COMMON_MESSAGES[key].includes("도감"), false, `Forbidden '도감' in ko/${key}`);
+    // 변수 보간 플레이스홀더({label}, {slots}, {count} 등)는 en/ko/ja 3개 언어에서 정확히 일치해야 한다.
+    const enVars = extractPlaceholders(EN_COMMON_MESSAGES[key]);
+    assert.deepEqual(extractPlaceholders(KO_COMMON_MESSAGES[key]), enVars, `Placeholder mismatch in ko/${key}`);
+    assert.deepEqual(extractPlaceholders(JA_COMMON_MESSAGES[key]), enVars, `Placeholder mismatch in ja/${key}`);
+  }
+
+  // 핵심 퍼널 컴포넌트가 참조하는 모든 tKey("...") 키가 카탈로그에 실제 등록돼 있는지 정적 검증한다.
+  const funnelFiles = [
+    "src/components/SiteHeader.tsx",
+    "src/components/ImportModal.tsx",
+    "src/components/ItemCompareModal.tsx",
+    "src/db/DbCatalogue.tsx",
+    "src/db/DbWorkspace.tsx",
+    "src/db/DbInspector.tsx",
+    "src/db/DbActions.tsx",
+    "src/db/DbChanges.tsx",
+    "src/db/DbNotice.tsx",
+  ];
+  const enKeySet = new Set(enKeys);
+  for (const rel of funnelFiles) {
+    const src = fs.readFileSync(path.join(UI_ROOT, rel), "utf8");
+    for (const m of src.matchAll(/\btKey\(\s*["']([^"']+)["']/g)) {
+      assert.ok(enKeySet.has(m[1]), `Missing UI catalog key '${m[1]}' referenced in ${rel}`);
+    }
   }
 
   const loadedJa = await loadUiCatalog("ja");
@@ -483,4 +517,62 @@ test("buildGemPatchTooltip은 비한국어(isKo=false) 모드에서 ch.ko 한국
 test("DbCatalogue와 사용자 노출 UI 텍스트에는 '도감' 대신 'DB'를 사용한다", () => {
   const catalogueSrc = fs.readFileSync(path.join(UI_ROOT, "src/db/DbCatalogue.tsx"), "utf8");
   assert.equal(catalogueSrc.includes("도감"), false, "DbCatalogue.tsx must use 'DB', never '도감'");
+});
+
+test("equipmentSlotLabel·changeName·formatVariantLabel은 boolean 하위 호환과 EN/KO/JA 다국어 출력을 모두 보장한다", () => {
+  // boolean 하위 호환
+  assert.equal(equipmentSlotLabel("Body Armour", true), "갑옷");
+  assert.equal(equipmentSlotLabel("Body Armour", false), "Body Armour");
+  assert.equal(equipmentSlotLabel("Flask 1", true), "플라스크 1");
+
+  // LocaleId 확장 (ja 공식 PoE 2 장비 슬롯 용어 + 한국어 누수 0건)
+  const jaSlots = [
+    ["Weapon 1", "メイン武器 I"],
+    ["Weapon 2 Swap", "サブ武器 II"],
+    ["Helmet", "兜"],
+    ["Body Armour", "鎧"],
+    ["Ring 1", "指輪 1"],
+    ["Flask 1", "フラスコ 1"],
+    ["Charm 2", "チャーム 2"],
+    ["Jewel 3", "ジュエルソケット 3"],
+    ["Abyssal Socket", "アビスソケット"],
+    ["Belt Abyssal Socket 1", "ベルト アビスソケット 1"],
+    ["Body Armour Abyssal Socket 2", "鎧 アビスソケット 2"],
+  ];
+  assert.equal(equipmentSlotLabel("Belt Abyssal Socket 1", true), "허리띠 심연 소켓 1");
+  for (const [enSlot, expectedJa] of jaSlots) {
+    const out = equipmentSlotLabel(enSlot, "ja");
+    assert.equal(out, expectedJa, `equipmentSlotLabel(${enSlot}, "ja")`);
+    assert.equal(/[가-힣]/.test(out), false, `Hangul leaked in JA slot ${enSlot}: ${out}`);
+    assert.equal(equipmentSlotLabel(enSlot, "en"), enSlot);
+    assert.equal(equipmentSlotLabel(enSlot, "zh-tw"), enSlot);
+  }
+
+  // changeName / formatVariantLabel / formatCleanTransitionText EN/KO/JA
+  assert.equal(changeName("buff", true), "상향");
+  assert.equal(changeName("buff", false), "Buff");
+  assert.equal(changeName("buff", "ja"), "上方修正");
+  assert.equal(changeName("nerf", "ja"), "下方修正");
+  assert.equal(formatVariantLabel("Current", "1_0", true), "현재 (1.0)");
+  assert.equal(formatVariantLabel("Current", "1_0", false), "Current (1.0)");
+  assert.equal(formatVariantLabel("Current", "1_0", "ja"), "現在 (1.0)");
+  assert.equal(formatVariantLabel("Current Variant", "1_0", "ja"), "現在 1.0 Variant");
+  assert.equal(formatCleanTransitionText("PoE 2 1.0", "PoE 2 1.0", "ja"), "PoE 2 1.0 最新アップデート");
+  assert.equal(formatCleanTransitionText("PoE 2 1.0", "PoE 2 1.0", "ko"), "PoE 2 1.0 최근 업데이트");
+  assert.equal(formatCleanTransitionText("PoE 2 1.0", "PoE 2 1.0", "en"), "PoE 2 1.0 Latest Update");
+  assert.match(formatCleanTransitionText("PoE 2 1.0", "PoE 2 1.0", "ja", 1765700000), /アップデート\)$/);
+
+  // buildInput.ts: 일본어 아이템 클립보드 헤더 감지 및 일본어 오류 메시지
+  assert.throws(
+    () => resolveBuildImportPayload("アイテムクラス: 指輪\nレアリティ: レア\nルビーの指輪", { mode: "code", lang: "ja" }),
+    (err) => err instanceof BuildInputError && err.code === "item_clipboard" && !/[가-힣]/.test(err.message) && /装備/.test(err.message),
+  );
+  assert.throws(
+    () => resolveBuildImportPayload("https://example.com/build", { mode: "url", lang: "ja" }),
+    (err) => err instanceof BuildInputError && err.code === "unsupported_url" && !/[가-힣]/.test(err.message) && /未対応/.test(err.message),
+  );
+
+  // DbActions.tsx는 packs[game]을 쓰기 전에 pack.lang === lang을 검증해 KO→JA 전환 시 한국어 캐시 누수를 막는다.
+  const dbActionsSrc = fs.readFileSync(path.join(UI_ROOT, "src/db/DbActions.tsx"), "utf8");
+  assert.match(dbActionsSrc, /rawPack\.lang\s*===\s*lang/);
 });

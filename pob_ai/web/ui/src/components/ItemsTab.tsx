@@ -264,7 +264,7 @@ export const ItemsTab: React.FC<Props> = ({
   onOpenPresetManager,
   onError,
 }) => {
-  const { isKo, t } = useI18n();
+  const { lang, isKo, t } = useI18n();
   const { translateItemName, translateStatLine } = useGameI18n();
   const compact = useCompactWorkspace();
   const compactTooltip = useCompactTooltipSheet();
@@ -1014,12 +1014,13 @@ export const ItemsTab: React.FC<Props> = ({
   };
 
   const slotLabel = (slotName: string) => {
-    if (!isKo) return slotName;
+    if (lang !== "ko" && lang !== "ja") return slotName;
     if (slotName.startsWith("Jewel ")) {
       const idx = jewelSlots.findIndex((s) => s.name === slotName);
-      return idx >= 0 ? `주얼 소켓 #${idx + 1}` : slotName.replace(/^Jewel /, "주얼 소켓 ");
+      const jewelPrefix = lang === "ja" ? "ジュエルソケット" : "주얼 소켓";
+      return idx >= 0 ? `${jewelPrefix} #${idx + 1}` : slotName.replace(/^Jewel /, `${jewelPrefix} `);
     }
-    return equipmentSlotLabel(slotName, true);
+    return equipmentSlotLabel(slotName, lang);
   };
 
   // 유니크 검색 목록에서 항목 클릭 시 (title+baseName 쌍으로 Grand Spectrum 3종 구분) 변형 여부 조회

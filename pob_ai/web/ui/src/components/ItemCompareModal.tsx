@@ -92,22 +92,22 @@ type ModalView = "price" | "compare";
 
 interface StatCard {
   key: keyof ItemCompareStats;
-  ko: string;
-  en: string;
+  labelKey?: string;
+  fallback: string;
   kind: StatKind;
   pct?: "dpsPct" | "ehpPct";
   tone?: "life" | "es" | "fire" | "cold" | "lightning" | "chaos";
 }
 
 const STAT_CARDS: StatCard[] = [
-  { key: "dps", ko: "DPS", en: "DPS", kind: "big", pct: "dpsPct" },
-  { key: "ehp", ko: "EHP", en: "EHP", kind: "big", pct: "ehpPct" },
-  { key: "life", ko: "생명력", en: "Life", kind: "int", tone: "life" },
-  { key: "es", ko: "에너지 보호막", en: "Energy Shield", kind: "int", tone: "es" },
-  { key: "fireRes", ko: "화염 저항", en: "Fire Res", kind: "res", tone: "fire" },
-  { key: "coldRes", ko: "냉기 저항", en: "Cold Res", kind: "res", tone: "cold" },
-  { key: "lightningRes", ko: "번개 저항", en: "Lightning Res", kind: "res", tone: "lightning" },
-  { key: "chaosRes", ko: "카오스 저항", en: "Chaos Res", kind: "res", tone: "chaos" },
+  { key: "dps", fallback: "DPS", kind: "big", pct: "dpsPct" },
+  { key: "ehp", fallback: "EHP", kind: "big", pct: "ehpPct" },
+  { key: "life", labelKey: "compare.stat.life", fallback: "Life", kind: "int", tone: "life" },
+  { key: "es", labelKey: "compare.stat.es", fallback: "Energy Shield", kind: "int", tone: "es" },
+  { key: "fireRes", labelKey: "compare.stat.fireRes", fallback: "Fire Res", kind: "res", tone: "fire" },
+  { key: "coldRes", labelKey: "compare.stat.coldRes", fallback: "Cold Res", kind: "res", tone: "cold" },
+  { key: "lightningRes", labelKey: "compare.stat.lightningRes", fallback: "Lightning Res", kind: "res", tone: "lightning" },
+  { key: "chaosRes", labelKey: "compare.stat.chaosRes", fallback: "Chaos Res", kind: "res", tone: "chaos" },
 ];
 
 function fmtStatValue(value: number, kind: StatKind): string {
@@ -167,32 +167,43 @@ function extractNormalizationFromError(err: unknown): ClipboardNormalizationRepo
   };
 }
 
-function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => string): CompareError {
+type TKeyFn = (key: string, fallbackEn: string, vars?: Record<string, string | number>) => string;
+
+function compareError(
+  err: unknown,
+  lang: LocaleId,
+  tKey: TKeyFn,
+  slotLabel: (slot: string) => string,
+): CompareError {
+  const isKo = lang === "ko";
   if (err instanceof ApiError) {
     if (err.code === "item_normalization_blocked") {
-      return formatItemNormalizationError(err.details?.normalization, isKo, "compare");
+      return formatItemNormalizationError(err.details?.normalization, lang, "compare");
     }
     if (err.status === 409) {
       return {
-        message: isKo
-          ? "빌드가 방금 변경되어 비교 기준이 어긋났습니다. 다시 비교를 실행해 주세요."
-          : "The build changed while comparing. Run compare again against the latest build.",
+        message: tKey(
+          "compare.error.conflict409",
+          "The build changed while comparing. Run compare again against the latest build.",
+        ),
         lines: [],
       };
     }
     if (err.code === "unsupported_modifier") {
       return {
-        message: isKo
-          ? "PoB가 계산할 수 없는 옵션이 있어 비교할 수 없습니다:"
-          : "This item has lines Path of Building cannot calculate, so it cannot be compared:",
+        message: tKey(
+          "compare.error.unsupportedMod",
+          "This item has lines Path of Building cannot calculate, so it cannot be compared:",
+        ),
         lines: stringList(err.details?.unsupportedLines),
       };
     }
     if (err.code === "invalid_item_base" || err.code === "invalid_item") {
       return {
-        message: isKo
-          ? "PoB가 이 아이템의 베이스를 알아보지 못했습니다. 인게임에서 Ctrl+C 또는 Ctrl+Alt+C로 복사한 한글·영문 텍스트인지 확인해 주세요."
-          : "Path of Building does not recognise this item's base. Check that it is copied in game with Ctrl+C or Ctrl+Alt+C.",
+        message: tKey(
+          "compare.error.invalidBase",
+          "Path of Building does not recognise this item's base. Check that it is copied in game with Ctrl+C or Ctrl+Alt+C.",
+        ),
         lines: [],
       };
     }
@@ -200,12 +211,15 @@ function compareError(err: unknown, isKo: boolean, slotLabel: (slot: string) => 
       const slots = stringList(err.details?.candidateSlots).map(slotLabel).join(", ");
       return {
         message: slots
-          ? isKo
-            ? `그 슬롯에는 장착할 수 없습니다. 장착 가능한 슬롯: ${slots}`
-            : `It cannot go in that slot. Slots that fit: ${slots}`
-          : isKo
-            ? "지금 빌드에는 이 아이템을 장착할 수 있는 활성 슬롯이 없습니다."
-            : "No active slot in this build can hold this item.",
+          ? tKey(
+              "compare.error.invalidSlotWithCandidates",
+              "It cannot go in that slot. Slots that fit: {slots}",
+              { slots },
+            )
+          : tKey(
+              "compare.error.noActiveSlot",
+              "No active slot in this build can hold this item.",
+            ),
         lines: [],
       };
     }
@@ -249,7 +263,7 @@ const CompareItemColumn: React.FC<{
   modDiff?: ItemModDiff;
   playerContext: PlayerRequirementContext;
 }> = ({ game, label, slotName, item, modDiff, playerContext }) => {
-  const { t } = useI18n();
+  const { tKey } = useI18n();
   return (
     <div className="item-cmp-col">
       <span className="item-cmp-col-label">{label}</span>
@@ -260,12 +274,12 @@ const CompareItemColumn: React.FC<{
           modDiff={modDiff}
           slotName={slotName}
           playerContext={playerContext}
-          runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
+          runeLabel={tKey("compare.socketedRunes", "Socketed Runes / Soul Cores")}
         />
       ) : (
         <div className="empty-slot-placeholder item-cmp-empty">
           <SlotSilhouette game={game} slotName={slotName} className="empty-slot-art" />
-          <div>{t("이 슬롯은 비어 있습니다.", "This slot is empty.")}</div>
+          <div>{tKey("db.actions.emptySlot", "This slot is empty.")}</div>
         </div>
       )}
     </div>
@@ -298,7 +312,7 @@ export const ItemCompareModal: React.FC<Props> = ({
   onEquipped,
   onClose,
 }) => {
-  const { lang, isKo, t } = useI18n();
+  const { lang, isKo, tKey } = useI18n();
   const [text, setText] = useState(pasted.text);
   const [activeView, setActiveView] = useState<ModalView>("price");
   const [rawEditorOpen, setRawEditorOpen] = useState(!looksLikeItemClipboard(pasted.text));
@@ -611,7 +625,8 @@ export const ItemCompareModal: React.FC<Props> = ({
           const firstErr = slotsRes.results[0];
           setError({
             cause: new ApiError(
-              firstErr?.errorMessage || "장착 가능한 활성 슬롯이 없습니다.",
+              firstErr?.errorMessage ||
+                tKey("compare.error.noActiveSlot", "No active slot in this build can hold this item."),
               400,
               firstErr?.errorCode ?? "invalid_slot",
               { candidateSlots: slotsRes.candidateSlots },
@@ -653,7 +668,7 @@ export const ItemCompareModal: React.FC<Props> = ({
         if (seq === requestSeq.current) setLoading(false);
       }
     },
-    [state.sessionId, revision, prepareBuild, fetchEconomy, verifiedEquipRaw, economyState?.data?.available],
+    [state.sessionId, revision, prepareBuild, fetchEconomy, verifiedEquipRaw, economyState?.data?.available, tKey],
   );
 
   // 모달이 열린 상태에서도 새 Ctrl+V 시세 조회가 바로 동작하도록 처리한다.
@@ -729,7 +744,7 @@ export const ItemCompareModal: React.FC<Props> = ({
 
   const candidateSlots = result?.candidateSlots ?? slotsResult?.candidateSlots ?? [];
   const displacedList = result ? result.displaced.map(slotLabel).join(", ") : "";
-  const errorView = error ? compareError(error.cause, isKo, slotLabel) : null;
+  const errorView = error ? compareError(error.cause, lang, tKey, slotLabel) : null;
 
   const displayPastedItem = useMemo(() => {
     if (!result) return null;
@@ -762,8 +777,8 @@ export const ItemCompareModal: React.FC<Props> = ({
     const ehp = fmtSlotDeltaLine(result.delta.ehp, result.delta.ehpPct);
     if (dps.tone !== "is-zero") return `DPS ${dps.text}`;
     if (ehp.tone !== "is-zero") return `EHP ${ehp.text}`;
-    return t("변화 없음", "No delta");
-  }, [result, stale, t]);
+    return tKey("compare.noDelta", "No delta");
+  }, [result, stale, tKey]);
 
   return createPortal(
     <div
@@ -781,11 +796,11 @@ export const ItemCompareModal: React.FC<Props> = ({
       >
         <div className="item-cmp-head">
           <strong id="item-cmp-title" className="item-cmp-title">
-            {t("아이템 시세 판단", "Item Price Check")}
+            {tKey("compare.title", "Item Price Check")}
           </strong>
           <div className="item-cmp-head-controls">
             {parsed && decision && (
-              <div className="item-cmp-seg" role="tablist" aria-label={t("보기 전환", "View mode")}>
+              <div className="item-cmp-seg" role="tablist" aria-label={tKey("compare.viewMode.aria", "View mode")}>
                 <button
                   type="button"
                   role="tab"
@@ -793,7 +808,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                   className={`item-cmp-seg-btn ${activeView === "price" ? "is-active" : ""}`}
                   onClick={() => setActiveView("price")}
                 >
-                  {t("시세 판단", "Price Check")}
+                  {tKey("compare.tab.price", "Price Check")}
                 </button>
                 {equippable && (
                   <button
@@ -804,7 +819,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                     onClick={handleOpenCompareView}
                   >
                     {loading && <Loader2 size={12} className="spin" />}
-                    <span>{t("내 빌드 비교", "Build Compare")}</span>
+                    <span>{tKey("compare.tab.build", "Build Compare")}</span>
                     {compareTabBadge && <span className="item-cmp-seg-meta">{compareTabBadge}</span>}
                   </button>
                 )}
@@ -822,7 +837,9 @@ export const ItemCompareModal: React.FC<Props> = ({
                   });
                 }}
               >
-                {rawEditorOpen ? t("원문 접기", "Hide Raw") : t("다른 아이템", "Paste New")}
+                {rawEditorOpen
+                  ? tKey("compare.hideRaw", "Hide Raw")
+                  : tKey("compare.pasteNew", "Paste New")}
               </button>
             )}
             <button
@@ -830,8 +847,8 @@ export const ItemCompareModal: React.FC<Props> = ({
               className="drawer-close-btn"
               disabled={equipping}
               onClick={onClose}
-              aria-label={t("닫기", "Close")}
-              title={t("닫기 (Esc)", "Close (Esc)")}
+              aria-label={tKey("common.close", "Close")}
+              title={tKey("compare.closeTitle", "Close (Esc)")}
             >
               <X size={16} />
             </button>
@@ -843,9 +860,9 @@ export const ItemCompareModal: React.FC<Props> = ({
           {(!parsed || rawEditorOpen) && (
             <div className="item-cmp-editor">
               <p className="item-cmp-hint">
-                {t(
-                  "인게임에서 아이템 위에 마우스를 올리고 Ctrl+Alt+C(권장) 또는 Ctrl+C로 복사해 붙여넣으면 시세·롤·거래소 필터를 즉시 분석합니다. 내 빌드 비교는 필요할 때만 눌러 실행합니다.",
-                  "Copy any Korean or English item with Ctrl+Alt+C (recommended) or Ctrl+C to check league price, roll quality, and trade filters instantly. Build comparison runs only on demand.",
+                {tKey(
+                  "compare.hint",
+                  "Copy an in-game item with Ctrl+Alt+C (recommended) or Ctrl+C to check league price, roll quality, and trade filters instantly. Build comparison runs only on demand.",
                 )}
               </p>
               <textarea
@@ -853,12 +870,11 @@ export const ItemCompareModal: React.FC<Props> = ({
                 className="textarea-field item-cmp-input"
                 value={text}
                 spellCheck={false}
-                placeholder={
-                  isKo
-                    ? "아이템 종류: 갑옷\n아이템 희귀도: 고유\n...\n(Ctrl+Alt+C로 복사하면 롤 완성도와 빈 접사·티어까지 정확히 분석합니다)"
-                    : "Item Class: Body Armours\nRarity: Unique\n..."
-                }
-                aria-label={t("아이템 텍스트", "Item text")}
+                placeholder={tKey(
+                  "compare.placeholder",
+                  "Item Class: Body Armours\nRarity: Unique\n...",
+                )}
+                aria-label={tKey("compare.inputAria", "Item text")}
                 onChange={(e) => {
                   setText(e.target.value);
                   if (editorInvalidKind) setEditorInvalidKind(null);
@@ -874,16 +890,16 @@ export const ItemCompareModal: React.FC<Props> = ({
                             blockCategory: "unsupported_language",
                             detectedLang: editorInvalidKind.detectedLang,
                           },
-                          isKo,
+                          lang,
                           "compare",
                         ).message
                       : editorInvalidKind.kind === "single_mod"
-                        ? t(
-                            "옵션 한 줄만으로는 시세 판단이나 장비 비교를 할 수 없습니다. 인게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 붙여넣어 주세요.",
+                        ? tKey(
+                            "compare.error.singleMod",
                             "A single modifier line cannot be price-checked or compared. Hover over the item in game and press Ctrl+C or Ctrl+Alt+C to copy the full item.",
                           )
-                        : t(
-                            "아이템 종류·희귀도 헤더가 빠져 있어 인게임 전체 복사로 인식하지 못했습니다. 게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요.",
+                        : tKey(
+                            "compare.error.partialHeader",
                             "The item class and rarity header is missing. Hover over the item in game and copy the full tooltip with Ctrl+C or Ctrl+Alt+C.",
                           )}
                   </span>
@@ -896,7 +912,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                     className="btn btn-sm"
                     onClick={() => setRawEditorOpen(false)}
                   >
-                    {t("취소", "Cancel")}
+                    {tKey("common.cancel", "Cancel")}
                   </button>
                 )}
                 <button
@@ -905,7 +921,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                   disabled={!text.trim()}
                   onClick={() => startPriceCheck(text)}
                 >
-                  {t("시세 · 가치 분석", "Check Price")}
+                  {tKey("compare.checkPrice", "Check Price")}
                 </button>
               </div>
             </div>
@@ -945,7 +961,7 @@ export const ItemCompareModal: React.FC<Props> = ({
               {loading && !result && (
                 <div className="item-cmp-loading">
                   <Loader2 size={16} className="spin" />
-                  {t("내 빌드 기준 장착 비교 계산 중…", "Calculating build slot comparison…")}
+                  {tKey("compare.calculating", "Calculating build slot comparison…")}
                 </div>
               )}
 
@@ -958,14 +974,15 @@ export const ItemCompareModal: React.FC<Props> = ({
                       activeSlot={result.slot}
                       onSelectSlot={handleSelectSlot}
                       slotLabel={slotLabel}
-                      title={t(
-                        `비교 슬롯 선택 (${slotsResult.results.length}개 슬롯 동시 계산됨)`,
-                        `Select Slot (${slotsResult.results.length} slots compared)`,
+                      title={tKey(
+                        "compare.selectSlotTitle",
+                        "Select Slot ({count} slots compared)",
+                        { count: slotsResult.results.length },
                       )}
                     />
                   ) : (
                     candidateSlots.length > 1 && (
-                      <div className="item-cmp-slots" role="group" aria-label={t("비교할 슬롯", "Slot to compare")}>
+                      <div className="item-cmp-slots" role="group" aria-label={tKey("compare.slotGroupAria", "Slot to compare")}>
                         {candidateSlots.map((slot) => (
                           <button
                             key={slot}
@@ -986,7 +1003,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                   <div className="item-cmp-items">
                     <CompareItemColumn
                       game={state.game}
-                      label={`${t("현재 장착", "Equipped")} · ${slotLabel(result.slot)}`}
+                      label={`${tKey("compare.equippedLabel", "Equipped")} · ${slotLabel(result.slot)}`}
                       slotName={result.slot}
                       item={result.currentItem}
                       modDiff={modDiff?.current}
@@ -995,7 +1012,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                     <ArrowRight className="item-cmp-arrow" size={18} aria-hidden="true" />
                     <CompareItemColumn
                       game={state.game}
-                      label={t("붙여넣은 아이템", "Pasted item")}
+                      label={tKey("compare.pastedItemLabel", "Pasted item")}
                       slotName={result.slot}
                       item={displayPastedItem}
                       modDiff={modDiff?.pasted}
@@ -1012,7 +1029,9 @@ export const ItemCompareModal: React.FC<Props> = ({
                       );
                       return (
                         <div key={card.key} className={`item-cmp-stat ${card.tone ? `is-${card.tone}` : ""}`}>
-                          <span className="item-cmp-stat-label">{isKo ? card.ko : card.en}</span>
+                          <span className="item-cmp-stat-label">
+                            {card.labelKey ? tKey(card.labelKey, card.fallback) : card.fallback}
+                          </span>
                           <strong className={`item-cmp-stat-delta ${delta.tone}`}>
                             {delta.text}
                             {delta.pct && <span className="item-cmp-stat-pct">{delta.pct}</span>}
@@ -1029,9 +1048,10 @@ export const ItemCompareModal: React.FC<Props> = ({
                   {result.displaced.length > 0 && (
                     <div className="item-cmp-warning" role="note">
                       <span>
-                        {t(
-                          `장착하면 ${displacedList} 슬롯의 장비가 해제됩니다.`,
-                          `Equipping this also empties ${displacedList}.`,
+                        {tKey(
+                          "compare.displacedWarning",
+                          "Equipping this also empties {slots}.",
+                          { slots: displacedList },
                         )}
                       </span>
                     </div>
@@ -1039,8 +1059,8 @@ export const ItemCompareModal: React.FC<Props> = ({
                   {stale && (
                     <p className="item-cmp-stale">
                       {textChanged
-                        ? t("텍스트가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The text changed. Compare again before equipping.")
-                        : t("빌드가 바뀌었습니다. 다시 비교한 뒤 장착하세요.", "The build changed. Compare again before equipping.")}
+                        ? tKey("compare.staleTextChanged", "The text changed. Compare again before equipping.")
+                        : tKey("compare.staleBuildChanged", "The build changed. Compare again before equipping.")}
                     </p>
                   )}
                 </div>
@@ -1057,15 +1077,14 @@ export const ItemCompareModal: React.FC<Props> = ({
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       {compareNorm.status === "partial"
-                        ? t("PoB 미반영 옵션 안내", "Unmodelled PoB Lines")
-                        : t("해석 확인 필요", "Normalization Blocked")}
+                        ? tKey("compare.norm.partialTitle", "Unmodelled PoB Lines")
+                        : tKey("compare.norm.blockedTitle", "Normalization Blocked")}
                       <span className={`ov-norm-badge status-${compareNorm.status}`}>
                         {compareNorm.status === "partial"
-                          ? t(
-                              `${compareNorm.unresolvedLines.length}줄 미반영`,
-                              `${compareNorm.unresolvedLines.length} unmodelled`,
-                            )
-                          : t("추측 계산 중단", "Blocked")}
+                          ? tKey("compare.norm.partialBadge", "{count} unmodelled", {
+                              count: compareNorm.unresolvedLines.length,
+                            })
+                          : tKey("compare.norm.blockedBadge", "Blocked")}
                       </span>
                     </span>
                     {normOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
@@ -1074,8 +1093,8 @@ export const ItemCompareModal: React.FC<Props> = ({
                     <div className="ov-norm-body">
                       {compareNorm.status === "partial" && (
                         <div className="ov-norm-reason" style={{ marginBottom: 4 }}>
-                          {t(
-                            "아래 고유/특수 옵션은 현재 PoB 엔진이 계산하지 않아 수치 변화에서 제외되었습니다.",
+                          {tKey(
+                            "compare.norm.partialDesc",
                             "These special mods are not currently modelled by PoB and are excluded from stat deltas.",
                           )}
                         </div>
@@ -1085,8 +1104,8 @@ export const ItemCompareModal: React.FC<Props> = ({
                           <div key={`${i}-${line.original}`} className="ov-norm-line">
                             <span className={`ov-norm-line-status st-${line.status}`}>
                               {line.status === "ambiguous"
-                                ? t("모호", "ambiguous")
-                                : t("미계산", "unmodelled")}
+                                ? tKey("compare.norm.statusAmbiguous", "ambiguous")
+                                : tKey("compare.norm.statusUnmodelled", "unmodelled")}
                             </span>
                             <div className="ov-norm-line-text">
                               <span className="ov-norm-orig">{line.original}</span>
@@ -1097,7 +1116,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                       ) : (
                         <div className="ov-rule-reason">
                           {compareNorm.unresolvedLines.join(" / ") ||
-                            t("상세 줄 정보가 없습니다.", "No line details available.")}
+                            tKey("compare.norm.noDetails", "No line details available.")}
                         </div>
                       )}
                     </div>
@@ -1112,12 +1131,12 @@ export const ItemCompareModal: React.FC<Props> = ({
           <div className="item-cmp-foot">
             <div className="item-cmp-foot-left">
               <button type="button" className="btn btn-sm" onClick={() => setActiveView("price")}>
-                {t("← 시세 판단으로", "← Back to Price Check")}
+                {tKey("compare.backToPrice", "← Back to Price Check")}
               </button>
             </div>
             <div className="item-cmp-foot-right">
               <button type="button" className="btn btn-sm" disabled={equipping} onClick={onClose}>
-                {t("닫기", "Close")}
+                {tKey("common.close", "Close")}
               </button>
               <button
                 type="button"
@@ -1126,7 +1145,7 @@ export const ItemCompareModal: React.FC<Props> = ({
                 onClick={() => void handleEquip()}
               >
                 {equipping && <Loader2 size={14} className="spin" />}
-                {t("이 슬롯에 장착", "Equip to this slot")}
+                {tKey("compare.equipToSlot", "Equip to this slot")}
                 {result ? ` · ${slotLabel(result.slot)}` : ""}
               </button>
             </div>

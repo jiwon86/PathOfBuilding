@@ -8,8 +8,10 @@ from collections.abc import Sequence
 from hashlib import file_digest
 import json
 from pathlib import Path
+from shutil import copyfile
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -26,8 +28,15 @@ from pob_ai.scripts.ggpk_runtime import (  # noqa: E402
     read_json,
     write_json,
 )
-from pob_ai.scripts.sync_locale_bundle import sync_locale_bundle  # noqa: E402
-from pob_ai.web.i18n_bundle import CDN_LOCALES, DEFAULT_BUNDLE_DIR  # noqa: E402
+from pob_ai.scripts.sync_locale_bundle import (  # noqa: E402
+    install_release,
+    sync_locale_bundle,
+)
+from pob_ai.web.i18n_bundle import (  # noqa: E402
+    CDN_LOCALES,
+    DEFAULT_BUNDLE_DIR,
+    I18nBundle,
+)
 
 Target = Literal["i18n", "gems"]
 TARGETS: tuple[Target, ...] = ("i18n", "gems")
@@ -74,9 +83,9 @@ def build_parser() -> argparse.ArgumentParser:
             sync_client_i18n.add_cdn_options(subparser)
             subparser.add_argument(
                 "--locale",
-                choices=("ko", *CDN_LOCALES),
+                choices=("ko", *CDN_LOCALES, "ko,ja"),
                 default="ko",
-                help="게임 사전 언어 (기본 ko, 그 외 --targets i18n --from-cdn 필요)",
+                help="게임 사전 언어 (기본 ko, ko,ja는 같은 CDN 인덱스에서 함께 갱신)",
             )
             subparser.epilog = (
                 "PoE 2 젬 동기화에 필요한 0.5 PoB 기준 번들은 "
@@ -88,6 +97,56 @@ def build_parser() -> argparse.ArgumentParser:
                 help="기존 추출 결과가 최신이어도 선택한 데이터를 다시 추출",
             )
     return parser
+
+
+def _sync_joint_release(
+    options: argparse.Namespace, games: Sequence[GameId]
+) -> dict[str, Any]:
+    """Stage both dictionaries and flavour before replacing any release file."""
+    bundle = options.bundle_dir.expanduser().resolve()
+    flavour = options.flavour_bundle.expanduser().resolve()
+    baseline = (
+        bundle if bundle.exists() and any(bundle.iterdir()) else DEFAULT_BUNDLE_DIR
+    )
+    with TemporaryDirectory() as directory:
+        staged = Path(directory) / "i18n"
+        staged.mkdir()
+        for pattern in ("manifest.json", "manifest-ja.json", "poe[12]-*.json.gz"):
+            for path in baseline.glob(pattern):
+                copyfile(path, staged / path.name)
+        staged_flavour = Path(directory) / "unique_flavour.json.gz"
+        if flavour.is_file():
+            copyfile(flavour, staged_flavour)
+
+        # A tree update makes the old JA files stale. Verify after both manifests
+        # are ready, and leave the operator's translation cache in audit mode.
+        options.bundle_dir = staged
+        options.flavour_bundle = staged_flavour
+        options.keep_mt = True
+        options.skip_verify = True
+        release = sync_client_i18n.run_sync(options, companion="ja")
+        release["ja"] = sync_locale_bundle(
+            games,
+            "ja",
+            runtime_dir=options.runtime_dir.expanduser().resolve(),
+            bundle_dir=staged,
+            cdn_version=options.cdn_version,
+            cdn_cache_dir=options.cdn_cache_dir,
+            extracted_sources={
+                game: release["coverage"][game]["clientFingerprint"] for game in games
+            },
+        )
+        validated = I18nBundle(staged)
+        for game in GAMES:
+            validated.dictionary(game, "ja")
+        validated.clipboard_dictionary("poe2", "ja")
+        files = [(path, bundle / path.name) for path in staged.glob("*.json.gz")]
+        files.append((staged_flavour, flavour))
+        for name in ("manifest.json", "manifest-ja.json"):
+            files.append((staged / name, bundle / name))
+        with install_release(files):
+            release["verify"] = sync_client_i18n.run_verify_tests()
+        return release
 
 
 def _run_i18n(args: argparse.Namespace, games: Sequence[GameId]) -> dict[str, Any]:
@@ -106,6 +165,8 @@ def _run_i18n(args: argparse.Namespace, games: Sequence[GameId]) -> dict[str, An
                 argv.extend(("--" + option.replace("_", "-"), str(value)))
     options = sync_client_i18n.build_parser().parse_args(argv)
     if args.command == "sync":
+        if args.locale == "ko,ja":
+            return _sync_joint_release(options, games)
         return sync_client_i18n.run_sync(options)
     return sync_client_i18n.audit_coverage(
         games,
@@ -167,7 +228,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 )
             report["archives"] = {}
             stage = "i18n"
-            if args.locale != "ko":
+            if args.locale in CDN_LOCALES:
                 if args.cache_dir or args.flavour_bundle:
                     raise GgpkRuntimeError(
                         "한국어 캐시·플레이버 옵션은 ko만 지원합니다."

@@ -1,6 +1,7 @@
 // 패치 이력·스냅샷·빌드 영향 리포트에서 내부 PoB/트리 버전을 숨기고
 // 게임 패치 버전 중심으로 정규화·중복 제거하는 공용 유틸
 
+import type { LocaleId } from "../locales/registry.ts";
 import type { GameId } from "../types";
 
 export interface VersionedSnapshotLike {
@@ -116,17 +117,23 @@ export function formatCleanSnapshotLabel(
 export function formatCleanTransitionText(
   fromLabel: string,
   toLabel: string,
-  isKo: boolean,
+  langOrIsKo: boolean | LocaleId,
   capturedAt?: number | null,
 ): string {
+  const uiLang: LocaleId =
+    typeof langOrIsKo === "boolean" ? (langOrIsKo ? "ko" : "en") : langOrIsKo;
   const left = stripPobVersion(fromLabel);
   const right = stripPobVersion(toLabel);
   if (left && right && left === right) {
     const shortDate = formatShortKstDate(capturedAt);
     if (shortDate) {
-      return isKo ? `${right} (${shortDate} 업데이트)` : `${right} (${shortDate} update)`;
+      if (uiLang === "ko") return `${right} (${shortDate} 업데이트)`;
+      if (uiLang === "ja") return `${right} (${shortDate} アップデート)`;
+      return `${right} (${shortDate} update)`;
     }
-    return isKo ? `${right} 최근 업데이트` : `${right} Latest Update`;
+    if (uiLang === "ko") return `${right} 최근 업데이트`;
+    if (uiLang === "ja") return `${right} 最新アップデート`;
+    return `${right} Latest Update`;
   }
   if (left && right) return `${left} → ${right}`;
   return right || left;

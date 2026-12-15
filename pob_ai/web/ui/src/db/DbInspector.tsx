@@ -21,14 +21,25 @@ function defaultVariantOf(item: ItemSummary, variants: NonNullable<DbItemDetail[
 }
 
 function ScalingTable({ rows, level }: { rows: DbGemLevel[]; level: number }) {
-  const { t, tKey } = useI18n();
+  const { tKey } = useI18n();
   const columns: [keyof DbGemLevel, string, string?][] = [
-    ["level", t("젬 레벨", "Gem level")], ["reqLevel", t("요구 레벨", "Required level")], ["reqStr", t("힘", "Str")],
-    ["reqDex", t("민첩", "Dex")], ["reqInt", t("지능", "Int")], ["cost", t("소모", "Cost")], ["reservation", t("점유", "Reservation")],
-    ["attackDamagePct", t("공격 피해", "Attack damage"), "%"], ["damageEffectiveness", t("추가 피해 효율", "Damage effectiveness"), "%"],
-    ["attackSpeedPct", t("공격 속도", "Attack speed"), "%"], ["castTime", t("시전 시간", "Cast time"), "s"],
-    ["costMultiplier", t("소모 배율", "Cost multiplier"), "%"], ["reservationMultiplier", t("점유 배율", "Reservation multiplier"), "%"],
-    ["additionalReservation", t("추가 정신력 점유", "Additional spirit reservation")], ["critChance", t("치명타 확률", "Critical chance"), "%"], ["cooldown", t("재사용 대기시간", "Cooldown"), "s"], ["primaryStats", t("효과", "Effects")],
+    ["level", tKey("db.scaling.gemLevel", "Gem level")],
+    ["reqLevel", tKey("db.scaling.reqLevel", "Required level")],
+    ["reqStr", tKey("db.scaling.str", "Str")],
+    ["reqDex", tKey("db.scaling.dex", "Dex")],
+    ["reqInt", tKey("db.scaling.int", "Int")],
+    ["cost", tKey("db.scaling.cost", "Cost")],
+    ["reservation", tKey("db.scaling.reservation", "Reservation")],
+    ["attackDamagePct", tKey("db.scaling.attackDamage", "Attack damage"), "%"],
+    ["damageEffectiveness", tKey("db.scaling.damageEffectiveness", "Damage effectiveness"), "%"],
+    ["attackSpeedPct", tKey("db.scaling.attackSpeed", "Attack speed"), "%"],
+    ["castTime", tKey("db.scaling.castTime", "Cast time"), "s"],
+    ["costMultiplier", tKey("db.scaling.costMultiplier", "Cost multiplier"), "%"],
+    ["reservationMultiplier", tKey("db.scaling.reservationMultiplier", "Reservation multiplier"), "%"],
+    ["additionalReservation", tKey("db.scaling.additionalSpiritReservation", "Additional spirit reservation")],
+    ["critChance", tKey("db.scaling.critChance", "Critical chance"), "%"],
+    ["cooldown", tKey("db.scaling.cooldown", "Cooldown"), "s"],
+    ["primaryStats", tKey("db.scaling.effects", "Effects")],
   ];
   const visible = columns.filter(([key]) => rows.some(row => Array.isArray(row[key]) ? (row[key] as string[]).length > 0 : row[key] != null));
   return <details className="db-scaling"><summary>{tKey("db.scalingByLevel", "Stats by level")} <small>{rows.length}</small></summary>
@@ -46,7 +57,7 @@ interface Props {
   tree?: TreeLayout; bridge: DbBuildBridge; setOption: (key: string, value: string) => void;
 }
 export function DbInspector({ game, category, id, pinned, params, index, tree, assets, assetError, retryAssets, bridge, setOption }: Props) {
-  const { t, tKey, isKo, lang } = useI18n();
+  const { tKey, isKo, lang } = useI18n();
   const request = useDbDetail(game, category, id);
   const passiveNode =
     category === "passives" && tree
@@ -74,7 +85,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     <label>{label}<select aria-label={label} value={String(value)} disabled={!pinned}
       onChange={e => (onSelect ? onSelect(e.target.value) : setOption(key, e.target.value))}>
       {options.map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select></label>;
-  const invalid = (key: string) => <div className="db-notice" role="alert">{t("이 데이터에 없는 옵션입니다.", "This option is not available for this entry.")} <button onClick={() => setOption(key, "")}>{t("기본값 보기", "Show default")}</button></div>;
+  const invalid = (key: string) => <div className="db-notice" role="alert">{tKey("db.inspector.invalidOption", "This option is not available for this entry.")} <button onClick={() => setOption(key, "")}>{tKey("db.inspector.showDefault", "Show default")}</button></div>;
   const actions = (target: ActionTarget, selection: string) => pinned ? <DbActions key={[game, category, id, selection].join("/")}
     game={game} version={category === "passives" ? tree?.treeVersion : index?.treeVersion ?? undefined} target={target} bridge={bridge} index={index} /> :
     <p className="db-muted">{tKey("db.selectToUse", "Select this entry to use it with a build.")}</p>;
@@ -89,7 +100,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     return <>
       <div className="db-tooltip"><PoePassiveTooltip game={game} node={node} assets={assets}
         statusKind={allocated ? (isAllocated ? "allocated" : "unallocated") : undefined}
-        statusText={allocated ? (isAllocated ? t("할당됨", "Allocated") : t("미할당", "Unallocated")) : undefined}
+        statusText={allocated ? (isAllocated ? tKey("db.inspector.allocated", "Allocated") : tKey("db.inspector.unallocated", "Unallocated")) : undefined}
         unlockPrereqs={tree.nodes.filter(n => prerequisites.includes(n.id)).map(n => ({ node: n, allocated: Boolean(allocated?.has(n.id)) }))}
         unlocksHiddenNodes={unlocks} /></div>
       {assetError != null && <ResourceError cause={assetError} retry={retryAssets} />}
@@ -112,7 +123,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
       tKey("db.variant", "Variant"),
       "variant",
       activeVariant.index,
-      variants.map(v => [v.index, formatVariantLabel(v.label, index?.treeVersion, isKo)] as [number, string]),
+      variants.map(v => [v.index, formatVariantLabel(v.label, index?.treeVersion, lang)] as [number, string]),
       next => setOption("variant", defaultVariant && next === String(defaultVariant.index) ? "" : next),
     )}</div>}
       <div className="db-tooltip"><PoeItemTooltip game={game} item={item} playerContext={player} floating={false} /></div>
@@ -127,7 +138,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     const hasClientVersion = versions.some(v => v.source === "client_ggpk");
     const currentVersionLabel = hasClientVersion
       ? "PoE 2 0.5"
-      : formatVariantLabel("Current", index?.treeVersion, isKo);
+      : formatVariantLabel("Current", index?.treeVersion, lang);
     const versionOptions: [string, string][] = [
       ...versions.filter(v => v.source === "snapshot").map(v => [v.versionId, stripPobVersion(v.label) || v.label] as [string, string]),
       ["", currentVersionLabel],
@@ -155,26 +166,32 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
       d.clientOnly || row?.clientOnly || (d.datamined && d.datamined.isNewInClient === true),
     );
     return <><div className="db-options">
-      {versions.length > 0 && pick(t("버전", "Version"), "ver", selectedVersion?.versionId ?? "", versionOptions)}
-      {pick(t("젬 레벨", "Gem level"), "lv", level, availableLevels.map(l => [l, String(l)]))}
-      {!selectedVersion && qualities.length > 1 && pick(t("퀄리티", "Quality"), "qual", quality, qualities.map(q => [q, q + "%"]))}
+      {versions.length > 0 && pick(tKey("db.inspector.version", "Version"), "ver", selectedVersion?.versionId ?? "", versionOptions)}
+      {pick(tKey("db.scaling.gemLevel", "Gem level"), "lv", level, availableLevels.map(l => [l, String(l)]))}
+      {!selectedVersion && qualities.length > 1 && pick(tKey("db.inspector.quality", "Quality"), "qual", quality, qualities.map(q => [q, q + "%"]))}
     </div>
       {isClientOnlyGem && !selectedVersion && <p className="db-version-note">
-        {t(
-          "PoE 2 1.0.0 클라이언트 GGPK에서 실측 추출된 신규 젬입니다. PoB 계산 엔진 반영 전까지 DB 조회 전용으로 제공됩니다.",
+        {tKey(
+          "db.inspector.clientOnlyGemNote",
           "New gem extracted directly from PoE 2 1.0.0 client GGPK. Available in DB reference view until PoB calculation engine support lands.",
         )}
       </p>}
       {selectedVersion && <p className="db-version-note">{selectedVersion.source === "client_ggpk"
         ? (selectedVersion.partialClientNote
-          ? t("PoE 2 1.0.0 클라이언트 실측 속성·요구치가 반영된 툴팁입니다. 세부 스탯 변동은 아래 변경 이력을 참고하세요.",
-              "Tooltip reflects measured PoE 2 1.0.0 client properties & requirements; see Version history below for detailed stat changes.")
-          : t("PoE 2 1.0.0 클라이언트 GGPK 실측 수치가 반영된 툴팁입니다.",
-              "Tooltip reflects measured PoE 2 1.0.0 client GGPK values."))
-        : t("과거 패치 스냅샷 기록입니다 (Lv.1 · Lv.20 · 최대 레벨 기준).",
-            "Historical patch snapshot (recorded at Lv.1, Lv.20 & max level).")}</p>}
+          ? tKey(
+              "db.inspector.clientPartialNote",
+              "Tooltip reflects measured PoE 2 1.0.0 client properties & requirements; see Version history below for detailed stat changes.",
+            )
+          : tKey(
+              "db.inspector.clientFullNote",
+              "Tooltip reflects measured PoE 2 1.0.0 client GGPK values.",
+            ))
+        : tKey(
+            "db.inspector.snapshotNote",
+            "Historical patch snapshot (recorded at Lv.1, Lv.20 & max level).",
+          )}</p>}
       {tooltip ? <div className="db-tooltip"><PoeGemTooltip game={game} tooltip={tooltip} iconUrl={d.iconUrl} playerContext={player} floating={false} /></div> :
-        <p role="alert">{t("이 조합의 원본 툴팁이 없습니다.", "No source tooltip is available for this combination.")}</p>}
+        <p role="alert">{tKey("db.inspector.noSourceTooltip", "No source tooltip is available for this combination.")}</p>}
       {!selectedVersion && d.levelTable.length > 0 && <ScalingTable rows={d.levelTable} level={level} />}
       {!selectedVersion && tooltip && actions({ type: "gem", name: d.name, support: d.support, level, quality, restricted: Boolean(d.fromItem || d.fromTree || row?.fromItem || row?.fromTree), clientOnly: isClientOnlyGem }, level + "/" + quality)}
       <EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} />
@@ -187,9 +204,9 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
   const slot = opts.get("slot") ?? slots[0];
   if (opts.has("slot") && !slots.includes(slot)) return invalid("slot");
   const meta = d.runeBySlot?.[slot];
-  if (!meta) return <p role="alert">{t("적용 부위별 원본 데이터가 없습니다.", "No source data is available for this slot.")}</p>;
+  if (!meta) return <p role="alert">{tKey("db.inspector.noSlotData", "No source data is available for this slot.")}</p>;
   const facetLang = lang === "ja" && game === "poe2" ? "ja" : isKo ? "ko" : "en";
-  return <><div className="db-options">{pick(t("적용 부위", "Applies to"), "slot", slot, slots.map(s => [s, facetLabel("slot", s, game, facetLang)]))}</div>
+  return <><div className="db-options">{pick(tKey("db.inspector.appliesTo", "Applies to"), "slot", slot, slots.map(s => [s, facetLabel("slot", s, game, facetLang)]))}</div>
     <div className="db-tooltip"><PoeRuneTooltip floating={false} game={game} name={d.name} meta={meta} iconUrl={d.iconUrl}
       slotLabel={facetLabel("slot", slot, game, facetLang)} playerLevel={player?.level} /></div>
     {actions({ type: "rune", slot }, slot)}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} /></>;

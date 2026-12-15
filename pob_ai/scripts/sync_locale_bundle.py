@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import ExitStack
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 import gzip
 from hashlib import sha256
 import json
@@ -199,6 +199,25 @@ def _compile_clipboard(
     }
 
 
+@contextmanager
+def install_release(files: Iterable[tuple[Path, Path]]) -> Iterator[None]:
+    """Install payloads before manifests and roll back failed writes or verification."""
+    with ExitStack() as rollback:
+        for staged, dest in files:
+            contents = staged.read_bytes()
+            before = dest.read_bytes() if dest.exists() else None
+            if before == contents:
+                continue
+            # Moving a staged file can retain TemporaryDirectory's owner-only ACL.
+            atomic_write(dest, contents)
+            if before is None:
+                rollback.callback(dest.unlink)
+            else:
+                rollback.callback(atomic_write, dest, before)
+        yield
+        rollback.pop_all()
+
+
 def sync_locale_bundle(
     games: Sequence[GameId],
     locale: CDNLocale,
@@ -207,6 +226,7 @@ def sync_locale_bundle(
     bundle_dir: Path,
     cdn_version: str | None,
     cdn_cache_dir: Path | None,
+    extracted_sources: Mapping[GameId, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate the entire sidecar, including unselected games, before publishing."""
     if locale not in CDN_LOCALES:
@@ -242,11 +262,13 @@ def sync_locale_bundle(
                     name = f"{game}-ja-clipboard.json.gz"
                     (staged / name).write_bytes((bundle_dir / name).read_bytes())
         for game in games:
-            url = (
-                cdn_version_url(game, cdn_version)
-                if cdn_version is not None
-                else resolve_live_cdn(game)
-            )
+            source = extracted_sources[game] if extracted_sources is not None else None
+            if source is not None:
+                url = source["cdnUrl"]
+            elif cdn_version is not None:
+                url = cdn_version_url(game, cdn_version)
+            else:
+                url = resolve_live_cdn(game)
             tree = trees[game]
             patch = url.rstrip("/").rsplit("/", 1)[-1]
             if "_".join(patch.split(".")[:2]) != tree:
@@ -254,16 +276,22 @@ def sync_locale_bundle(
                     f"{game}: CDN {patch} does not match tree {tree}"
                 )
             raw_path = work / f"raw_{game}_{locale}.json"
-            run_ggpk_extract(
-                game,
-                None,
-                runtime_dir,
-                raw_path,
-                locales=(locale,),
-                cdn_url=url,
-                cdn_cache=cache,
-            )
+            if source is None:
+                run_ggpk_extract(
+                    game,
+                    None,
+                    runtime_dir,
+                    raw_path,
+                    locales=(locale,),
+                    cdn_url=url,
+                    cdn_cache=cache,
+                )
             raw = read_json(raw_path)["locales"][locale]
+            if (
+                source is not None
+                and raw["meta"]["indexSha256"] != source["indexSha256"]
+            ):
+                raise GgpkRuntimeError(f"{game}/{locale}: CDN index mismatch")
             contents, record = _compile(
                 raw, game, locale, url, tree, previous.get(game)
             )
@@ -280,20 +308,7 @@ def sync_locale_bundle(
         manifest = {"format": 1, "games": records}
         write_json(staged / sidecar, manifest, indent=2, sort_keys=True, newline=True)
         load_locale_bundle(staged, locale, trees=trees)
-        # Publish the manifest last. Restore the previous payloads if a later
-        # write fails (e.g. a Windows reader has locked the manifest).
-        with ExitStack() as rollback:
-            for name in [*publish, sidecar]:
-                dest = bundle_dir / name
-                contents = (staged / name).read_bytes()
-                before = dest.read_bytes() if dest.exists() else None
-                if before == contents:
-                    continue
-                # Moving the staged file would retain TemporaryDirectory's owner-only ACL.
-                atomic_write(dest, contents)
-                if before is None:
-                    rollback.callback(dest.unlink)
-                else:
-                    rollback.callback(atomic_write, dest, before)
-            rollback.pop_all()
-    return manifest
+        with install_release(
+            (staged / name, bundle_dir / name) for name in [*publish, sidecar]
+        ):
+            return manifest

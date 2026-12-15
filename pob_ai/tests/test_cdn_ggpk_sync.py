@@ -12,6 +12,7 @@ import pytest
 
 from pob_ai.scripts import ggpk_runtime as runtime
 from pob_ai.scripts import sync_client_data, sync_client_i18n as i18n
+from pob_ai.scripts.sync_locale_bundle import install_release
 from pob_ai.web import localization_io
 from pob_ai.web.i18n_bundle import (
     DEFAULT_BUNDLE_DIR,
@@ -354,8 +355,17 @@ def test_only_confirmed_cdn_failures_propagate_through_both_clis(
     assert (report["error"].get("kind") == "cdn_transport") == (expected == 3)
 
 
-def test_poe2_download_failure_leaves_poe1_release_files_untouched(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("locale", "mismatch"),
+    [
+        ("ko", None),
+        ("ko,ja", None),
+        ("ko,ja", "indexSha256"),
+        ("ko,ja", "schemaVersion"),
+    ],
+)
+def test_cdn_failure_leaves_release_files_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, locale: str, mismatch: str | None
 ) -> None:
     flavour = tmp_path / "unique_flavour.json.gz"
     runtime.write_json(
@@ -366,23 +376,35 @@ def test_poe2_download_failure_leaves_poe1_release_files_untouched(
         i18n, "resolve_live_cdn", lambda game: runtime.cdn_version_url(game, "1.2.3")
     )
 
+    calls = []
+
     def extract(game, archive, runtime_dir, raw_out, **options):
+        calls.append(game)
+        assert options["cdn_cache"] == tmp_path / "shared"
+        assert options["locales"] == (("ko", "ja") if locale == "ko,ja" else ())
         if game == "poe2":
             raise i18n.CdnTransportError("interrupted")
-        runtime.write_json(
-            raw_out,
-            {
-                "meta": {
-                    "game": game,
-                    "format": "cdn",
-                    "cdnVersion": "1.2.3",
-                    "cdnUrl": options["cdn_url"],
-                    "indexSha256": "a" * 64,
-                },
-                "items": {"Ring": "반지"},
-                "flavourPairs": [["Example", "보기"]],
-            },
-        )
+        meta = {
+            "game": game,
+            "format": "cdn",
+            "cdnVersion": "1.2.3",
+            "cdnUrl": options["cdn_url"],
+            "indexSha256": "a" * 64,
+            "schemaVersion": 7,
+        }
+        ko = {
+            "meta": meta,
+            "items": {"Ring": "반지"},
+            "flavourPairs": [["Example", "보기"]],
+        }
+        if locale == "ko,ja":
+            ja = {"meta": dict(meta, lang="ja")}
+            ko["meta"] = dict(meta, lang="ko")
+            if mismatch:
+                ja["meta"][mismatch] = "b" * 64 if mismatch == "indexSha256" else 8
+            runtime.write_json(raw_out, {"meta": meta, "locales": {"ko": ko, "ja": ja}})
+        else:
+            runtime.write_json(raw_out, ko)
         return {}
 
     monkeypatch.setattr(i18n, "run_ggpk_extract", extract)
@@ -395,6 +417,10 @@ def test_poe2_download_failure_leaves_poe1_release_files_untouched(
             "--game",
             "all",
             "--from-cdn",
+            "--locale",
+            locale,
+            "--cdn-cache-dir",
+            str(tmp_path / "shared"),
             "--targets",
             "i18n",
             "--runtime-dir",
@@ -408,9 +434,40 @@ def test_poe2_download_failure_leaves_poe1_release_files_untouched(
         ]
     )
     result = sync_client_data.run(args)
-    assert result["error"]["kind"] == "cdn_transport"
+    if mismatch:
+        assert calls == ["poe1"]
+        assert "source mismatch" in result["error"]["message"]
+        assert "kind" not in result["error"]
+    else:
+        assert calls == ["poe1", "poe2"]
+        assert result["error"]["kind"] == "cdn_transport"
     assert flavour.read_bytes() == original
     assert not (tmp_path / "release").exists()
+
+
+def test_failed_verification_restores_both_manifests_and_flavour(
+    tmp_path: Path,
+) -> None:
+    files = []
+    for name in (
+        "poe2-ko.json.gz",
+        "poe2-ja.json.gz",
+        "unique_flavour.json.gz",
+        "manifest.json",
+        "manifest-ja.json",
+    ):
+        staged, dest = tmp_path / ("new-" + name), tmp_path / name
+        staged.write_bytes(b"new")
+        if name != "manifest-ja.json":
+            dest.write_bytes(b"previous")
+        files.append((staged, dest))
+
+    with pytest.raises(RuntimeError, match="release gate"):
+        with install_release(files):
+            assert all(dest.read_bytes() == b"new" for _, dest in files)
+            raise RuntimeError("release gate")
+    assert not (tmp_path / "manifest-ja.json").exists()
+    assert all(dest.read_bytes() == b"previous" for _, dest in files[:-1])
 
 
 def test_scoped_export_needs_only_one_cache_and_retains_unmodified_bytes(

@@ -64,6 +64,7 @@ from pob_ai.scripts.ggpk_runtime import (  # noqa: E402
 from pob_ai.web._source_names import ascii_aliases  # noqa: E402
 from pob_ai.web.config_i18n import config_translations  # noqa: E402
 from pob_ai.web.i18n_bundle import (  # noqa: E402
+    CDNLocale,
     DEFAULT_BUNDLE_DIR,
     export_bundle,
 )
@@ -1451,7 +1452,7 @@ def audit_coverage(
     }
 
 
-def _run_verify_tests(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+def run_verify_tests(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     existing = [rel for rel in DEFAULT_VERIFY_TESTS if (repo_root / rel).is_file()]
     if not existing:
         raise ClientI18nError("검증용 pytest 대상 파일을 하나도 찾을 수 없습니다.")
@@ -1532,7 +1533,32 @@ def _cdn_fingerprint(game: GameId, url: str, raw: Mapping[str, Any]) -> dict[str
     return {key: meta[key] for key in ("format", "cdnVersion", "cdnUrl", "indexSha256")}
 
 
-def run_sync(args: argparse.Namespace) -> dict[str, Any]:
+def _split_cdn_payload(
+    game: GameId, url: str, companion: CDNLocale, output: Path, ko_path: Path
+) -> dict[str, Any]:
+    """Preserve the raw inputs used by the KO audits and the sidecar compiler."""
+    payload = read_json(output)
+    dictionaries = payload.get("locales", {})
+    ko = dictionaries.get("ko", {})
+    other = dictionaries.get(companion, {})
+    schema = ko.get("meta", {}).get("schemaVersion")
+    if (
+        ko.get("meta", {}).get("lang") != "ko"
+        or other.get("meta", {}).get("lang") != companion
+        or not isinstance(schema, int)
+        or other["meta"].get("schemaVersion") != schema
+        or _cdn_fingerprint(game, url, ko) != _cdn_fingerprint(game, url, other)
+    ):
+        raise ClientI18nError(f"{game}: ko/{companion} CDN source mismatch")
+    write_json(ko_path, ko)
+    del dictionaries["ko"]
+    write_json(output, payload)
+    return ko
+
+
+def run_sync(
+    args: argparse.Namespace, *, companion: CDNLocale | None = None
+) -> dict[str, Any]:
     """추출 · 컴파일 · 플레이버 · 캐시 · 번들 · MT 정리 · 검증까지 일괄 실행한다."""
     games = _expand_games(args.game)
     runtime_dir = args.runtime_dir.expanduser().resolve()
@@ -1540,6 +1566,8 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
     cdn_urls = {}
     cdn_fingerprints: dict[GameId, dict[str, Any]] = {}
     cdn_cache = None
+    if companion and not args.from_cdn:
+        raise ClientI18nError("Joint dictionary extraction requires --from-cdn")
     if args.from_cdn:
         if args.skip_extract:
             raise ClientI18nError(
@@ -1606,18 +1634,25 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
             _log(f"[스킵] {game} 로컬 사전과 클라이언트 추출 기록이 일치합니다.")
             extract_results[game] = {"skipped": True, "reason": "up-to-date"}
         else:
+            # A joint CDN release uses one loader, index and schema for both languages.
+            output = raw_dir / f"raw_{game}_{companion}.json" if companion else raw_out
             extract_info = run_ggpk_extract(
                 game,
                 archive,
                 runtime_dir,
-                raw_out,
+                output,
                 refresh_schema=args.refresh_schema,
                 schema_override=schema_override,
                 strict_schema=args.strict_schema,
                 cdn_url=cdn_url,
                 cdn_cache=cdn_cache,
+                locales=("ko", companion) if companion else (),
             )
-            raw_payload = read_json(raw_out)
+            raw_payload = (
+                _split_cdn_payload(game, cdn_url, companion, output, raw_out)
+                if companion and cdn_url
+                else read_json(output)
+            )
             ko_payload, kw_payload = compile_raw_extraction(raw_payload, game)
             if cdn_url:
                 if game == "poe2":
@@ -1765,7 +1800,7 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
 
     verify_result: dict[str, Any] | None = None
     if not args.skip_verify:
-        verify_result = _run_verify_tests(REPO_ROOT)
+        verify_result = run_verify_tests(REPO_ROOT)
 
     return {
         "ok": True,

@@ -22,7 +22,7 @@ export const ImportPanel: React.FC<Props> = ({
   inline = false,
   initialMode = "code",
 }) => {
-  const { isKo, t } = useI18n();
+  const { lang, isKo, tKey } = useI18n();
   const [mode, setMode] = useState<"code" | "url" | "file" | "new">(initialMode);
   const [game, setGame] = useState<GameSelection>("auto");
   const [codeText, setCodeText] = useState("");
@@ -63,7 +63,7 @@ export const ImportPanel: React.FC<Props> = ({
         const trimmed = codeText.trim();
         if (!trimmed) {
           throw new Error(
-            t("PoB 공유코드, XML 또는 .build JSON을 붙여넣으세요.", "Paste a PoB share code, XML, or .build JSON."),
+            tKey("import.emptyCodeError", "Paste a PoB share code, XML, or .build JSON."),
           );
         }
         const state = await api.importBuild(
@@ -72,6 +72,7 @@ export const ImportPanel: React.FC<Props> = ({
             name: buildName,
             mode: "code",
             isKo,
+            lang,
           }),
         );
         onLoaded(state, autoRecommend);
@@ -79,8 +80,8 @@ export const ImportPanel: React.FC<Props> = ({
         const trimmedUrl = urlText.trim();
         if (!trimmedUrl) {
           throw new Error(
-            t(
-              "pobb.in, Maxroll(/poe2/pob), poe.ninja, pob.codes 또는 웹 공유 링크를 입력하세요.",
+            tKey(
+              "import.emptyUrlError",
               "Enter a pobb.in, Maxroll (/poe2/pob), poe.ninja, pob.codes, or share URL.",
             ),
           );
@@ -91,6 +92,7 @@ export const ImportPanel: React.FC<Props> = ({
             name: buildName,
             mode: "url",
             isKo,
+            lang,
           }),
         );
         onLoaded(state, autoRecommend);
@@ -119,14 +121,11 @@ export const ImportPanel: React.FC<Props> = ({
     <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <div style={{ fontWeight: 700, fontSize: 16, color: "var(--gold)" }}>
-          {t(
-            "PoB 빌드 첨부 / 가져오기 (PoE 1 & PoE 2 자동 판별)",
-            "Import PoB Build (Auto PoE 1 & PoE 2)",
-          )}
+          {tKey("import.title", "Import PoB Build (Auto PoE 1 & PoE 2)")}
         </div>
         {onClose && (
           <button type="button" className="btn btn-sm" onClick={onClose}>
-            {t("닫기", "Close")}
+            {tKey("common.close", "Close")}
           </button>
         )}
       </div>
@@ -137,28 +136,28 @@ export const ImportPanel: React.FC<Props> = ({
           className={`btn btn-sm ${mode === "code" ? "btn-gold" : ""}`}
           onClick={() => setMode("code")}
         >
-          <Upload size={14} /> {t("공유코드 / XML", "Share Code / XML")}
+          <Upload size={14} /> {tKey("import.mode.code", "Share Code / XML")}
         </button>
         <button
           type="button"
           className={`btn btn-sm ${mode === "url" ? "btn-gold" : ""}`}
           onClick={() => setMode("url")}
         >
-          <Link2 size={14} /> {t("외부 공유 URL", "External URL")}
+          <Link2 size={14} /> {tKey("import.mode.url", "External URL")}
         </button>
         <button
           type="button"
           className={`btn btn-sm ${mode === "file" ? "btn-gold" : ""}`}
           onClick={() => setMode("file")}
         >
-          <FileUp size={14} /> {t(".xml / .txt / .build 첨부", "Attach .xml / .txt / .build")}
+          <FileUp size={14} /> {tKey("hero.attachFile", "Attach .xml / .txt / .build")}
         </button>
         <button
           type="button"
           className={`btn btn-sm ${mode === "new" ? "btn-gold" : ""}`}
           onClick={() => setMode("new")}
         >
-          <Sparkles size={14} /> {t("새 빌드 시작", "New Build")}
+          <Sparkles size={14} /> {tKey("import.mode.new", "New Build")}
         </button>
       </div>
 
@@ -166,7 +165,7 @@ export const ImportPanel: React.FC<Props> = ({
         <div className="grid-2">
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              {t("게임 판별", "Game Detection")}
+              {tKey("import.gameDetection", "Game Detection")}
             </span>
             <select
               className="select-field"
@@ -174,7 +173,7 @@ export const ImportPanel: React.FC<Props> = ({
               onChange={(e) => setGame(e.target.value as GameSelection)}
             >
               <option value="auto">
-                {t("자동 판별 (XML 루트 태그 기준)", "Auto-detect (by XML root tag)")}
+                {tKey("import.gameAuto", "Auto-detect (by XML root tag)")}
               </option>
               <option value="poe1">Path of Exile 1</option>
               {gamesAvailable.poe2 && <option value="poe2">Path of Exile 2</option>}
@@ -182,11 +181,11 @@ export const ImportPanel: React.FC<Props> = ({
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              {t("빌드 이름 (선택)", "Build Name (Optional)")}
+              {tKey("import.buildNameOptional", "Build Name (Optional)")}
             </span>
             <input
               className="input-field"
-              placeholder={t("예: 내 스파크 스톰위버", "e.g. My Spark Stormweaver")}
+              placeholder={tKey("import.buildNameExample", "e.g. My Spark Stormweaver")}
               value={buildName}
               onChange={(e) => setBuildName(e.target.value)}
             />
@@ -197,8 +196,8 @@ export const ImportPanel: React.FC<Props> = ({
       {mode === "code" && (
         <textarea
           className="textarea-field"
-          placeholder={t(
-            "PoB 공유코드(eNr...), XML 또는 PoE 2 인게임 .build JSON을 여기에 붙여넣으세요...",
+          placeholder={tKey(
+            "import.codePlaceholder",
             "Paste PoB share code (eNr...), raw XML, or PoE 2 .build JSON here...",
           )}
           value={codeText}
@@ -233,19 +232,14 @@ export const ImportPanel: React.FC<Props> = ({
         >
           <FileUp size={28} style={{ color: "var(--gold)", marginBottom: 6 }} />
           <div style={{ fontWeight: 600 }}>
-            {isKo ? (
-              <>
-                여기에 PoB <code>.xml</code>, <code>.txt</code> 또는 인게임 <code>.build</code> 파일을 드래그하거나 클릭해 선택하세요
-              </>
-            ) : (
-              <>
-                Drag &amp; drop or click to choose a PoB <code>.xml</code>, <code>.txt</code>, or <code>.build</code> file
-              </>
+            {tKey(
+              "import.dropzoneTitle",
+              "Drag & drop or click to choose a PoB .xml, .txt, or .build file",
             )}
           </div>
           <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 4 }}>
-            {t(
-              "PoE 1 (<PathOfBuilding>), PoE 2 (<PathOfBuilding2>) 및 PoE 2 인게임 .build JSON을 자동으로 판별합니다.",
+            {tKey(
+              "import.dropzoneHint",
               "Automatically detects PoE 1 (<PathOfBuilding>), PoE 2 (<PathOfBuilding2>), and PoE 2 in-game .build JSON.",
             )}
           </div>
@@ -265,7 +259,7 @@ export const ImportPanel: React.FC<Props> = ({
       {mode === "new" && (
         <div className="grid-2">
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("게임", "Game")}</span>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{tKey("db.game.aria", "Game")}</span>
             <select
               className="select-field"
               value={newGame}
@@ -288,7 +282,7 @@ export const ImportPanel: React.FC<Props> = ({
             </select>
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("레벨", "Level")}</span>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{tKey("import.level", "Level")}</span>
             <input
               type="number"
               min={1}
@@ -299,7 +293,7 @@ export const ImportPanel: React.FC<Props> = ({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("직업", "Class")}</span>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{tKey("db.actions.class", "Class")}</span>
             <input
               className="input-field"
               value={newClass}
@@ -307,7 +301,7 @@ export const ImportPanel: React.FC<Props> = ({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("전직", "Ascendancy")}</span>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{tKey("import.ascendancy", "Ascendancy")}</span>
             <input
               className="input-field"
               value={newAsc}
@@ -316,7 +310,7 @@ export const ImportPanel: React.FC<Props> = ({
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              {t("주력 스킬 젬", "Main Skill Gem")}
+              {tKey("import.mainSkillGem", "Main Skill Gem")}
             </span>
             <input
               className="input-field"
@@ -326,11 +320,11 @@ export const ImportPanel: React.FC<Props> = ({
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-              {t("빌드 이름", "Build Name")}
+              {tKey("import.buildName", "Build Name")}
             </span>
             <input
               className="input-field"
-              placeholder={t("선택 입력", "Optional")}
+              placeholder={tKey("import.optional", "Optional")}
               value={buildName}
               onChange={(e) => setBuildName(e.target.value)}
             />
@@ -346,15 +340,14 @@ export const ImportPanel: React.FC<Props> = ({
             onChange={(e) => setAutoRecommend(e.target.checked)}
           />
           <span style={{ fontSize: 12.5 }}>
-            {isKo ? (
-              <>
-                가져오기 직후 <strong>PoB 실측 핵심 1안 추천 · 방향성 분석</strong> 자동 실행
-              </>
-            ) : (
-              <>
-                Automatically run <strong>fast PoB-measured 1-variant upgrade &amp; directions</strong> after import
-              </>
-            )}
+            {tKey("import.autoRecommendPrefix", "Automatically run ")}
+            <strong>
+              {tKey(
+                "import.autoRecommendStrong",
+                "fast PoB-measured 1-variant upgrade & directions",
+              )}
+            </strong>
+            {tKey("import.autoRecommendSuffix", " after import")}
           </span>
         </label>
       )}
@@ -365,10 +358,10 @@ export const ImportPanel: React.FC<Props> = ({
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
           <button type="submit" className="btn btn-gold" disabled={loading}>
             {loading
-              ? t("불러오는 중...", "Loading...")
+              ? tKey("common.loading", "Loading…")
               : mode === "new"
-                ? t("새 빌드 생성", "Create Build")
-                : t("PoB 불러오기", "Import PoB")}
+                ? tKey("import.submitNew", "Create Build")
+                : tKey("import.submitImport", "Import PoB")}
           </button>
         </div>
       )}
