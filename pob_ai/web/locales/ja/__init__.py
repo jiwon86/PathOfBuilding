@@ -1,6 +1,8 @@
 """Japanese language pack."""
 
-from ..base import LocaleCapabilities, LocaleSpec, basic_search_key
+from ..base import LocaleCapabilities, LocaleSpec
+from .clipboard import POE2_CLIPBOARD_LABELS
+from .search import normalize_search
 
 SPEC = LocaleSpec(
     code="ja",
@@ -10,4 +12,4 @@ SPEC = LocaleSpec(
     capabilities=LocaleCapabilities(),
 )
 CLIPBOARD_HEADERS = ("アイテムクラス", "レアリティ")
-normalize_search = basic_search_key
+__all__ = ["CLIPBOARD_HEADERS", "POE2_CLIPBOARD_LABELS", "SPEC", "normalize_search"]

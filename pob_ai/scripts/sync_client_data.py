@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""로컬 PoE 클라이언트 데이터의 한국어 번들과 젬 오버레이를 점검하거나 동기화한다."""
+"""PoE 클라이언트 사전과 젬 오버레이를 점검하거나 동기화한다."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ from pob_ai.scripts.ggpk_runtime import (  # noqa: E402
     read_json,
     write_json,
 )
+from pob_ai.scripts.sync_locale_bundle import sync_locale_bundle  # noqa: E402
+from pob_ai.web.i18n_bundle import CDN_LOCALES, DEFAULT_BUNDLE_DIR  # noqa: E402
 
 Target = Literal["i18n", "gems"]
 TARGETS: tuple[Target, ...] = ("i18n", "gems")
@@ -50,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     for command, help_text in (
         ("check", "아카이브, 사전 및 PoB와 클라이언트 젬 차이 점검"),
-        ("sync", "한국어 번들과 젬 오버레이의 순차 동기화"),
+        ("sync", "게임 사전 번들과 젬 오버레이 동기화"),
     ):
         subparser = commands.add_parser(command, help=help_text)
         subparser.add_argument("--game", choices=(*GAMES, "all"), default="poe2")
@@ -62,9 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
             help="쉼표로 나눈 대상 목록 (기본값: i18n,gems)",
         )
         subparser.add_argument("--runtime-dir", type=Path, default=DEFAULT_RUNTIME_DIR)
-        subparser.add_argument(
-            "--bundle-dir", type=Path, help="i18n용 한국어 번들 경로"
-        )
+        subparser.add_argument("--bundle-dir", type=Path, help="i18n 사전 번들 경로")
         subparser.add_argument(
             "--flavour-bundle", type=Path, help="i18n용 플레이버 번들 경로"
         )
@@ -72,6 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("--json", action="store_true", help="JSON 리포트 출력")
         if command == "sync":
             sync_client_i18n.add_cdn_options(subparser)
+            subparser.add_argument(
+                "--locale",
+                choices=("ko", *CDN_LOCALES),
+                default="ko",
+                help="게임 사전 언어 (기본 ko, 그 외 --targets i18n --from-cdn 필요)",
+            )
             subparser.epilog = (
                 "PoE 2 젬 동기화에 필요한 0.5 PoB 기준 번들은 "
                 "POB_GEM_BASELINE_DIR 환경변수로 지정할 수 있습니다."
@@ -151,6 +157,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     try:
         if args.command == "sync" and (
             args.from_cdn
+            or args.locale != "ko"
             or args.cdn_version is not None
             or args.cdn_cache_dir is not None
         ):
@@ -160,6 +167,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 )
             report["archives"] = {}
             stage = "i18n"
+            if args.locale != "ko":
+                if args.cache_dir or args.flavour_bundle:
+                    raise GgpkRuntimeError(
+                        "한국어 캐시·플레이버 옵션은 ko만 지원합니다."
+                    )
+                report["results"]["i18n"] = sync_locale_bundle(
+                    games,
+                    args.locale,
+                    runtime_dir=runtime_dir,
+                    bundle_dir=args.bundle_dir or DEFAULT_BUNDLE_DIR,
+                    cdn_version=args.cdn_version,
+                    cdn_cache_dir=args.cdn_cache_dir,
+                )
+                return report
             report["results"]["i18n"] = _run_i18n(args, games)
             return report
         if games == ("poe1",) and args.targets == ("gems",):

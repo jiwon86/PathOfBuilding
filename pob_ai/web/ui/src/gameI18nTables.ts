@@ -1,14 +1,16 @@
-// 공식 한국어 사전 응답(/api/i18n/<game>/ko)을 조회 표로 바꾸는 순수 모듈.
+// 공식 게임 언어 사전 응답(/api/i18n/<game>/<lang>)을 조회 표로 바꾸는 순수 모듈.
 // 이름 표(패시브·직업·젬·아이템)는 사전을 설치할 때 만든다.
 // 능력치 표(exactStats·statTemplates, 사전의 약 90%)는 처음 능력치를 번역할 때 한 번 만든다.
 // 영어 화면과 이름만 쓰는 화면은 능력치 표를 만들지 않는다.
 
+import { formatModTagSuffix } from "./locales/gameTerms.ts";
+import type { LocaleId } from "./locales/registry.ts";
 import type { GameLocalizationPack } from "./types";
 
 export interface LiteralTemplateEntry {
   literals: Array<{ index: number; value: string }>;
   paramIndices: number[];
-  ko: string;
+  text: string;
 }
 
 export interface StatTables {
@@ -42,15 +44,6 @@ const TRAILING_MOD_TAG_RE =
 // 앞뒤 공백, 보통 공백이 아닌 공백 문자(탭·줄바꿈·NBSP 등), 연속 공백 중 하나라도 있으면 다듬어야 한다.
 const IRREGULAR_WHITESPACE_RE = /^\s|\s$|[^\S ]| {2}/;
 
-const MOD_TAG_KO: Record<string, string> = {
-  crafted: "(제작)",
-  fractured: "(분열)",
-  enchant: "(인챈트)",
-  implicit: "(고정)",
-  scourge: "(스컬지)",
-  desecrated: "(모독)",
-};
-
 // 앞뒤 공백을 지우고 공백을 한 칸으로 줄인 뒤 소문자로 바꾼다.
 // 사전 키 대부분은 공백이 이미 한 칸씩이라 소문자 변환만 하면 같은 결과가 나온다.
 export function normalizeKey(text: string): string {
@@ -63,19 +56,22 @@ export function stripTrailingDot(key: string): string {
   return key.endsWith(".") ? key.slice(0, -1) : key;
 }
 
-export function cleanStatForLookup(raw: string): { clean: string; suffix: string; suffixKo: string } {
+export function cleanStatForLookup(
+  raw: string,
+  locale: LocaleId = "ko",
+): { clean: string; suffix: string; suffixLocalized: string; suffixKo: string } {
   let s = raw.replace(POB_TAG_RE, "").trim();
   let suffix = "";
-  let suffixKo = "";
+  let suffixLocalized = "";
   const m = s.match(TRAILING_MOD_TAG_RE);
   if (m) {
-    suffix = ` ${m[0].trim()}`;
-    const tagKey = m[1].toLowerCase();
-    suffixKo = ` ${MOD_TAG_KO[tagKey] ?? m[0].trim()}`;
+    const rawTag = m[0].trim();
+    suffix = ` ${rawTag}`;
+    suffixLocalized = formatModTagSuffix(m[1], rawTag, locale);
     s = s.slice(0, m.index).trim();
   }
   s = s.replace(BRACKET_RE, "$1").replace(/\s+/g, " ").trim();
-  return { clean: s, suffix, suffixKo };
+  return { clean: s, suffix, suffixLocalized, suffixKo: suffixLocalized };
 }
 
 // 영문 실측 문장을 '#' 스켈레톤으로 정규화하고 추출된 수치(롤 범위 포함)를 반환
@@ -110,10 +106,10 @@ function formatSignedNumber(tplSign: string, rawNum: string): string {
   return rawNum;
 }
 
-// 한국어 템플릿의 순차 '#' 및 인덱스 '{0}', '{1}' 자리에 원본 수치를 부호 중복 없이 재삽입
-export function applyKoreanTemplate(koTemplate: string, numbers: string[]): string {
+// 다국어 템플릿의 순차 '#' 및 인덱스 '{0}', '{1}' 자리에 원본 수치를 부호 중복 없이 재삽입
+export function applyLocalizedTemplate(template: string, numbers: string[]): string {
   let seqIdx = 0;
-  return koTemplate.replace(
+  return template.replace(
     /([+-]?)(?:\{(\d+)\}|#)/g,
     (match, tplSign: string, explicitIdx?: string) => {
       const idx = explicitIdx !== undefined ? Number(explicitIdx) : seqIdx++;
@@ -123,6 +119,9 @@ export function applyKoreanTemplate(koTemplate: string, numbers: string[]): stri
     },
   );
 }
+
+/** 하위 호환 별칭 */
+export const applyKoreanTemplate = applyLocalizedTemplate;
 
 // 영문 키를 정규화한 표. 정규화 결과가 같은 키가 여러 개면 뒤의 값이 남는다.
 function toLowerMap(obj?: Record<string, string>): Map<string, string> {
@@ -185,7 +184,9 @@ function buildStatTables(pack: GameLocalizationPack): StatTables {
   const literalTemplates = new Map<string, LiteralTemplateEntry[]>();
 
   for (const tpl of pack.statTemplates ?? []) {
-    if (!tpl.en || !tpl.ko) continue;
+    // 비한국어 팩(ja 등)은 tpl.text만 허용해 한국어 전용 tpl.ko 필드의 클라이언트 경계 누수를 차단한다.
+    const localized = pack.lang === "ko" ? (tpl.text ?? tpl.ko) : tpl.text;
+    if (!tpl.en || !localized) continue;
     const cleaned = cleanTemplateText(tpl.en);
     const literals: Array<{ index: number; value: string }> = [];
     const paramIndices: number[] = [];
@@ -205,17 +206,17 @@ function buildStatTables(pack: GameLocalizationPack): StatTables {
       .toLowerCase();
 
     if (paramIndices.length === 0) {
-      registerInMap(exactStats, normalizeKey(cleaned), tpl.ko);
+      registerInMap(exactStats, normalizeKey(cleaned), localized);
       continue;
     }
 
     if (literals.length > 0) {
-      registerLiteral(literalTemplates, allNum, { literals, paramIndices, ko: tpl.ko });
+      registerLiteral(literalTemplates, allNum, { literals, paramIndices, text: localized });
     } else {
       const exact = (cleaned.includes("{") ? cleaned.replace(/\{\d+\}/g, "#") : cleaned).toLowerCase();
       const unsigned = exact.replace(/[+-]#/g, "#");
-      registerInMap(statSkeletonsExact, exact, tpl.ko);
-      registerInMap(statSkeletonsUnsigned, unsigned, tpl.ko);
+      registerInMap(statSkeletonsExact, exact, localized);
+      registerInMap(statSkeletonsUnsigned, unsigned, localized);
     }
   }
 

@@ -166,11 +166,16 @@ export function resolveInitialUiLocale(
   return { lang: "en", persistFromQuery: false };
 }
 
-/** 감지된 클립보드 언어 코드를 사용자 안내용 이름(한국어/영어)으로 반환한다. */
-export function formatDetectedLocaleName(code: unknown, isKo: boolean): string | null {
+/** 감지된 클립보드 언어 코드를 사용자 안내용 이름(한국어/일본어/영어)으로 반환한다. */
+export function formatDetectedLocaleName(
+  code: unknown,
+  langOrIsKo: boolean | LocaleId,
+): string | null {
   const normalized = typeof code === "string" ? normalizeLocaleCode(code) : null;
   if (!normalized) return null;
-  if (isKo) {
+  const uiLang: LocaleId =
+    typeof langOrIsKo === "boolean" ? (langOrIsKo ? "ko" : "en") : langOrIsKo;
+  if (uiLang === "ko") {
     switch (normalized) {
       case "en":
         return "영어";
@@ -182,6 +187,20 @@ export function formatDetectedLocaleName(code: unknown, isKo: boolean): string |
         return "중국어 번체";
       case "ru":
         return "러시아어";
+    }
+  }
+  if (uiLang === "ja") {
+    switch (normalized) {
+      case "en":
+        return "英語";
+      case "ko":
+        return "韓国語";
+      case "ja":
+        return "日本語";
+      case "zh-tw":
+        return "繁体字中国語";
+      case "ru":
+        return "ロシア語";
     }
   }
   return LOCALE_SPECS[normalized].label;

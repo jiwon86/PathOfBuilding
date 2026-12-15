@@ -1207,6 +1207,14 @@ export interface RecommendJobSnapshot {
   error: string | null;
 }
 
+export interface GameStatTemplateEntry {
+  en: string;
+  /** 기존 ko 번들 하위 호환 필드 */
+  ko?: string;
+  /** 다국어(ja 등) 공용 번역 템플릿 필드 */
+  text?: string;
+}
+
 export interface GameLocalizationPack {
   game: GameId;
   lang: LocaleId;
@@ -1218,7 +1226,7 @@ export interface GameLocalizationPack {
   classes?: Record<string, string>;
   gems?: Record<string, string>;
   items?: Record<string, string>;
-  statTemplates?: Array<{ en: string; ko: string }>;
+  statTemplates?: GameStatTemplateEntry[];
   exactStats?: Record<string, string>;
   config?: ConfigLocalizationPack;
 }

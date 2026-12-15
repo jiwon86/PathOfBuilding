@@ -12,7 +12,7 @@ from typing import Any
 from pob_ai.games import GameId
 
 from ._source_names import unique_pairs as _unique_pairs
-from .localization_templates import INDEXED_SLOT, valid_stat_template
+from .localization_templates import INDEXED_SLOT, indexed_stat_pair
 
 _TRADE_EN = "https://www.pathofexile.com"
 _TRADE_KO = "https://poe.kakaogames.com"
@@ -297,24 +297,7 @@ def _repoe_indexed_text(text: str, slots: Any) -> str | None:
 
 
 def _indexed_stat_pair(en: str, ko: str) -> tuple[str, str] | None:
-    """Express the Korean slots in terms of English left-to-right captures."""
-    if not en or not _HANGUL.search(ko) or "#" in en or "#" in ko:
-        return None
-    order_en = INDEXED_SLOT.findall(en)
-    order_ko = INDEXED_SLOT.findall(ko)
-    positions = {index: pos for pos, index in enumerate(order_en)}
-    if len(positions) != len(order_en) or sorted(order_en) != sorted(order_ko):
-        return None
-    source = INDEXED_SLOT.sub("#", en)
-    if not positions:
-        if any(char in source or char in ko for char in "{}"):
-            return None
-        return source, ko
-    if order_en == order_ko:
-        target = INDEXED_SLOT.sub("#", ko)
-    else:
-        target = INDEXED_SLOT.sub(lambda match: f"{{{positions[match[1]]}}}", ko)
-    return (source, target) if valid_stat_template(source, target) else None
+    return indexed_stat_pair(en, ko) if _HANGUL.search(ko) else None
 
 
 def _indexed_stat_dictionary(pairs: Iterable[tuple[str, str]]) -> dict[str, str]:

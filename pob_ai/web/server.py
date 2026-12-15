@@ -96,7 +96,15 @@ from .http_policy import (
     read_json_body,
     same_origin,
 )
-from .i18n_bundle import I18nBundle, I18nBundleError, canonical_item_name
+from .i18n_bundle import (
+    CDNLocale,
+    I18nBundle,
+    I18nBundleError,
+    StaleDictionaryError,
+    canonical_item_name,
+    default_locale_dictionary,
+    is_cdn_locale,
+)
 from .item_assets import (
     InvalidItemAssetPath,
     ItemAssetNotFound,
@@ -1243,8 +1251,7 @@ def create_app(
 
     async def game_dictionary(
         request: Request,
-        catalog: KeywordCatalog | LocalizationCatalog,
-        kind: Literal["ko", "keywords"],
+        kind: Literal["ko", "keywords"] | CDNLocale,
     ) -> Response:
         game = request.path_params["game"]
         if game not in ("poe1", "poe2"):
@@ -1252,14 +1259,30 @@ def create_app(
         refresh = request.query_params.get("refresh", "0")
         if refresh not in ("0", "1"):
             return _error_response("refresh는 0 또는 1이어야 합니다")
-        if bundle is not None:
+        try:
+            if bundle is not None:
+                payload = bundle.dictionary(game, kind)
+            elif is_cdn_locale(kind):
+                payload = await asyncio.to_thread(default_locale_dictionary, game, kind)
+            else:
+                payload = None
+        except KeyError:
+            return _error_response("해당 게임의 언어 사전이 없습니다", 404)
+        except StaleDictionaryError:
+            return _error_response(
+                "현재 게임 버전의 사전이 준비되지 않았습니다",
+                503,
+                code="i18n_tree_mismatch",
+            )
+        if payload is not None:
             return _encoded_json_response(
                 request,
-                raw=bundle.body(game, kind),
-                gzipped=bundle.body_gzip(game, kind),
-                etag=bundle.fingerprint(game, kind),
+                raw=payload.raw,
+                gzipped=payload.gzipped,
+                etag=payload.fingerprint,
                 cache_control="public, max-age=300, stale-while-revalidate=600",
             )
+        catalog = localization if kind == "ko" else keywords
         try:
             dictionary = await asyncio.to_thread(
                 catalog.get, game, refresh=refresh == "1"
@@ -1268,11 +1291,14 @@ def create_app(
             return _error_response(str(exc), 502)
         return JSONResponse(dictionary, headers={"Cache-Control": "no-store"})
 
-    async def korean_dictionary_ep(request: Request) -> Response:
-        return await game_dictionary(request, localization, "ko")
+    async def locale_dictionary_ep(request: Request) -> Response:
+        lang = request.path_params["lang"]
+        if lang != "ko" and not is_cdn_locale(lang):
+            return _error_response("지원하지 않는 사전 언어입니다", 404)
+        return await game_dictionary(request, lang)
 
     async def keywords_ep(request: Request) -> Response:
-        return await game_dictionary(request, keywords, "keywords")
+        return await game_dictionary(request, "keywords")
 
     async def config_i18n_ep(request: Request) -> Response:
         game = request.path_params["game"]
@@ -3841,7 +3867,7 @@ def create_app(
         ),
         Route("/api/games/{game}/config-i18n", config_i18n_ep, methods=["GET"]),
         Route("/api/games/{game}/keywords", keywords_ep, methods=["GET"]),
-        Route("/api/i18n/{game}/ko", korean_dictionary_ep, methods=["GET"]),
+        Route("/api/i18n/{game}/{lang}", locale_dictionary_ep, methods=["GET"]),
         Route("/api/i18n/translate", translate_ep, methods=["POST"]),
         Route("/api/item-assets/{game}/resolve", resolve_item_icon_ep, methods=["GET"]),
         Route(

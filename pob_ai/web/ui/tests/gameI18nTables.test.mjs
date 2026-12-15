@@ -100,10 +100,10 @@ test("stat tables translate real lines through exact, signed, unsigned and fixed
   assert.equal(others.length, 0);
   assert.deepEqual(entry.literals, [{ index: 1, value: "10" }]);
   const params = entry.paramIndices.map((index) => perStrength.numbers[index]);
-  assert.equal(applyKoreanTemplate(entry.ko, params), "힘 10당 무기 피해 12% 증가");
+  assert.equal(applyKoreanTemplate(entry.text, params), "힘 10당 무기 피해 12% 증가");
 
   const stun = extractSkeleton("-30 to Stun Threshold per 10 maximum Runic Ward");
   const [stunEntry] = literalTemplates.get(stun.unsignedSkeleton);
   const stunParams = stunEntry.paramIndices.map((index) => stun.numbers[index]);
-  assert.equal(applyKoreanTemplate(stunEntry.ko, stunParams), "룬 수호 최대치 10당 기절 한계치 -30");
+  assert.equal(applyKoreanTemplate(stunEntry.text, stunParams), "룬 수호 최대치 10당 기절 한계치 -30");
 });

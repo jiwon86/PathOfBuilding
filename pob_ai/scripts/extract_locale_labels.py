@@ -10,6 +10,7 @@ python pob_ai/scripts/extract_locale_labels.py --game poe2 --cdn-version 1.0.0.4
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 from pathlib import Path
 import re
@@ -72,6 +73,29 @@ LABEL_IDS = (
 _LINK = re.compile(r"\[([^\[\]|]+)(?:\|([^\[\]|]+))?\]")
 
 
+def _clipboard_labels(game: GameId, code: str) -> Mapping[str, str]:
+    """PoE 2 문법에 쓰이는 라벨은 정리된 표시문 대신 원문과 대조한다."""
+    if game != "poe2":
+        return {}
+    return getattr(get_language_pack(code), "POE2_CLIPBOARD_LABELS", {})
+
+
+def _check_clipboard_labels(
+    code: str, rows: list[list[str]], expected: Mapping[str, str]
+) -> None:
+    seen: set[str] = set()
+    for key, raw in rows:
+        if key not in expected:
+            continue
+        if key in seen or raw != expected[key]:
+            raise ValueError(f"{code}: conflicting clipboard ClientStrings ID {key}")
+        seen.add(key)
+    if missing := expected.keys() - seen:
+        raise ValueError(
+            f"{code}: missing clipboard ClientStrings IDs {sorted(missing)}"
+        )
+
+
 def _labels(code: str, rows: list[list[str]]) -> dict[str, dict[str, str]]:
     ids: tuple[str, ...]
     if code in UNREGISTERED_CLIPBOARD_HEADERS:
@@ -115,6 +139,7 @@ def build_label_bundle(
     locales = {}
     for code in REGISTERED_LOCALES:
         table = tables[code]
+        _check_clipboard_labels(code, table["rows"], _clipboard_labels(game, code))
         locales[code] = {
             "file": table["file"],
             "labels": _labels(code, table["rows"]),
@@ -141,6 +166,9 @@ def extract_locale_labels(
     schema_path, _ = ggpk_runtime.ensure_schema_file(
         runtime_dir, schema_override=schema
     )
+    ids = set(LABEL_IDS)
+    for code in REGISTERED_LOCALES:
+        ids.update(_clipboard_labels(game, code))
     request = {
         "game": game,
         "runtimeDir": str(runtime_dir),
@@ -151,7 +179,7 @@ def extract_locale_labels(
             **{code: resolve_dat_folder(code) for code in REGISTERED_LOCALES},
             **_HEADER_ONLY_FOLDERS,
         },
-        "ids": LABEL_IDS,
+        "ids": sorted(ids),
     }
     result = subprocess.run(
         ["node", str(_READER)],

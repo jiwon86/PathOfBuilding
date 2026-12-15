@@ -1,4 +1,4 @@
-"""Export and serve immutable Korean dictionaries from published source snapshots."""
+"""Validate and serve immutable dictionaries from published source snapshots."""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ from io import BytesIO
 import json
 import re
 import zlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard, get_args
 
 from pob_ai.engine import Engine, EngineError
 from pob_ai.games import GameId
@@ -21,6 +22,7 @@ from pob_ai.games import GameId
 from ._source_names import unique_pairs
 from .config_i18n import config_translations
 from .keywords import KeywordCatalog, KeywordsUnavailableError
+from .locales.registry import REGISTERED_LOCALES
 from .localization import (
     LocalizationCatalog,
     LocalizationUnavailableError,
@@ -28,7 +30,9 @@ from .localization import (
 )
 from .localization_io import DEFAULT_I18N_CACHE
 
-BundleKind = Literal["ko", "keywords", "config-i18n"]
+CDNLocale = Literal["ja"]
+CDN_LOCALES: tuple[CDNLocale, ...] = get_args(CDNLocale)
+BundleKind = Literal["ko", "keywords", "config-i18n"] | CDNLocale
 DEFAULT_BUNDLE_DIR = Path(__file__).resolve().parent / "data" / "i18n"
 _FORMAT = 1
 _GAMES: tuple[GameId, ...] = ("poe1", "poe2")
@@ -44,6 +48,14 @@ _FORBIDDEN_NAME_KO = re.compile(
 
 class I18nBundleError(ValueError):
     """The bundled dictionaries are missing, incompatible, or corrupted."""
+
+
+class StaleDictionaryError(I18nBundleError):
+    """A valid locale release targets an earlier or later game tree."""
+
+
+def is_cdn_locale(lang: str) -> TypeGuard[CDNLocale]:
+    return lang in CDN_LOCALES and lang in REGISTERED_LOCALES
 
 
 def _json_bytes(data: Any) -> bytes:
@@ -65,6 +77,163 @@ def _valid_tree_version(tree: Any) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class DictionaryPayload:
+    raw: bytes
+    gzipped: bytes
+    fingerprint: str
+    tree_version: str
+
+    def for_tree(self, tree: str) -> DictionaryPayload:
+        if self.tree_version != tree:
+            raise StaleDictionaryError(f"Dictionary tree {self.tree_version} != {tree}")
+        return self
+
+
+def _read_dictionary(
+    directory: Path, game: GameId, kind: BundleKind, record: dict[str, Any]
+) -> tuple[DictionaryPayload, dict[str, Any]]:
+    filename = _bundle_filename(game, kind)
+    file = record["dictionaries"][kind]
+    compressed = (directory / filename).read_bytes()
+    with gzip.GzipFile(fileobj=BytesIO(compressed), mode="rb") as source:
+        contents = source.read(_MAX_DICTIONARY + 1)
+    fingerprint = _sha256(contents)
+    if (
+        len(contents) > _MAX_DICTIONARY
+        or file["sha256"] != fingerprint
+        or file["bytes"] != len(contents)
+    ):
+        raise I18nBundleError(f"Invalid dictionary contents: {filename}")
+    data = json.loads(contents)
+    if not isinstance(data, dict) or (
+        data.get("game"),
+        data.get("treeVersion"),
+    ) != (game, record["treeVersion"]):
+        raise I18nBundleError(f"Invalid dictionary game or tree: {filename}")
+    if any(
+        data.get(field) != file[field] for field in ("sources", "unavailableSources")
+    ):
+        raise I18nBundleError(f"Invalid source metadata: {filename}")
+    if kind == "config-i18n":
+        config_fingerprint = data.get("fingerprint")
+        if (
+            not isinstance(config_fingerprint, str)
+            or file["fingerprint"] != config_fingerprint
+            or not isinstance(data.get("options"), dict)
+        ):
+            raise I18nBundleError(f"Invalid configuration dictionary: {filename}")
+        fingerprint = config_fingerprint
+    return DictionaryPayload(
+        contents, compressed, fingerprint, record["treeVersion"]
+    ), data
+
+
+def _valid_locale_data(data: dict[str, Any], lang: CDNLocale) -> bool:
+    nodes = data.get("nodesById")
+    templates = data.get("statTemplates")
+    return (
+        data.get("lang") == lang
+        and data.get("sources") == ["ggg-cdn"]
+        and data.get("unavailableSources") == []
+        and isinstance(data.get("updatedAt"), int)
+        and all(
+            isinstance(data.get(key), dict)
+            and all(isinstance(label, str) for label in data[key].values())
+            for key in ("nodeNames", "classes", "items", "gems", "exactStats")
+        )
+        and isinstance(nodes, dict)
+        and all(
+            isinstance(node, dict)
+            and isinstance(node.get("en"), str)
+            and isinstance(node.get("name"), str)
+            for node in nodes.values()
+        )
+        and isinstance(templates, list)
+        and all(
+            isinstance(row, dict)
+            and isinstance(row.get("en"), str)
+            and isinstance(row.get("text"), str)
+            and "ko" not in row
+            for row in templates
+        )
+    )
+
+
+_LOAD_ERRORS = (
+    OSError,
+    EOFError,
+    KeyError,
+    ValueError,
+    TypeError,
+    RecursionError,
+    zlib.error,
+)
+
+
+def load_locale_bundle(
+    directory: Path,
+    lang: CDNLocale,
+    *,
+    trees: Mapping[GameId, str] | None = None,
+) -> dict[GameId, DictionaryPayload]:
+    """Validate a staged locale release or check it against the installed game trees."""
+    if not is_cdn_locale(lang):
+        raise I18nBundleError(f"Unknown dictionary locale: {lang}")
+    path = directory / f"manifest-{lang}.json"
+    try:
+        manifest = json.loads(path.read_bytes())
+        if not isinstance(manifest, dict) or manifest.get("format") != _FORMAT:
+            raise I18nBundleError(f"Unsupported i18n bundle manifest: {path.name}")
+        games = manifest["games"]
+        if not isinstance(games, dict) or not games or games.keys() - set(_GAMES):
+            raise I18nBundleError(f"Invalid games in {path.name}")
+        result = {}
+        for game in _GAMES:
+            if game not in games:
+                continue
+            record = games[game]
+            tree = record["treeVersion"]
+            filename = _bundle_filename(game, lang)
+            if not _valid_tree_version(tree) or (
+                trees is not None and trees[game] != tree
+            ):
+                raise I18nBundleError(f"Invalid tree version for {filename}")
+            payload, data = _read_dictionary(directory, game, lang, record)
+            if not _valid_locale_data(data, lang):
+                raise I18nBundleError(f"Invalid locale dictionary: {filename}")
+            result[game] = payload
+        return result
+    except I18nBundleError:
+        raise
+    except _LOAD_ERRORS as exc:
+        raise I18nBundleError(f"Unable to load {path}: {exc}") from exc
+
+
+@lru_cache(maxsize=len(CDN_LOCALES))
+def _default_locale_bundle(
+    lang: CDNLocale,
+) -> tuple[dict[GameId, str], dict[GameId, DictionaryPayload]]:
+    """Live Korean catalog mode needs only the shipped CDN dictionaries."""
+    if not (DEFAULT_BUNDLE_DIR / f"manifest-{lang}.json").exists():
+        return {}, {}
+    path = DEFAULT_BUNDLE_DIR / "manifest.json"
+    try:
+        manifest = json.loads(path.read_bytes())
+        if not isinstance(manifest, dict) or manifest.get("format") != _FORMAT:
+            raise I18nBundleError("Unsupported i18n bundle manifest")
+        games = manifest["games"]
+        trees = {game: games[game]["treeVersion"] for game in _GAMES}
+    except _LOAD_ERRORS as exc:
+        raise I18nBundleError(f"Unable to load {path}: {exc}") from exc
+    return trees, load_locale_bundle(DEFAULT_BUNDLE_DIR, lang)
+
+
+def default_locale_dictionary(game: GameId, lang: CDNLocale) -> DictionaryPayload:
+    trees, dictionaries = _default_locale_bundle(lang)
+    return dictionaries[game].for_tree(trees[game])
+
+
 class I18nBundle:
     """One validated release snapshot, independent of game data and upstream sources."""
 
@@ -73,53 +242,20 @@ class I18nBundle:
             manifest = json.loads((directory / "manifest.json").read_bytes())
             if not isinstance(manifest, dict) or manifest.get("format") != _FORMAT:
                 raise I18nBundleError("Unsupported i18n bundle manifest")
-            self._payloads: dict[tuple[GameId, BundleKind], bytes] = {}
-            self._gzip_payloads: dict[tuple[GameId, BundleKind], bytes] = {}
-            self._fingerprints: dict[tuple[GameId, BundleKind], str] = {}
+            self._dictionaries: dict[tuple[GameId, BundleKind], DictionaryPayload] = {}
             self._class_names: dict[GameId, dict[str, str]] = {}
             self._item_names: dict[GameId, dict[str, str]] = {}
+            self._trees: dict[GameId, str] = {}
             for game in _GAMES:
                 record = manifest["games"][game]
                 tree = record["treeVersion"]
                 if not _valid_tree_version(tree):
                     raise I18nBundleError(f"Invalid tree version for {game}")
+                self._trees[game] = tree
                 for kind in _KINDS:
                     filename = _bundle_filename(game, kind)
-                    file = record["dictionaries"][kind]
-                    compressed = (directory / filename).read_bytes()
-                    with gzip.GzipFile(
-                        fileobj=BytesIO(compressed), mode="rb"
-                    ) as source:
-                        contents = source.read(_MAX_DICTIONARY + 1)
-                    fingerprint = _sha256(contents)
-                    if (
-                        len(contents) > _MAX_DICTIONARY
-                        or file["sha256"] != fingerprint
-                        or file["bytes"] != len(contents)
-                    ):
-                        raise I18nBundleError(
-                            f"Invalid dictionary contents: {filename}"
-                        )
-                    data = json.loads(contents)
-                    if not isinstance(data, dict) or (
-                        data.get("game"),
-                        data.get("treeVersion"),
-                    ) != (game, tree):
-                        raise I18nBundleError(
-                            f"Invalid dictionary game or tree: {filename}"
-                        )
-                    if kind == "config-i18n":
-                        config_fingerprint = data.get("fingerprint")
-                        if (
-                            not isinstance(config_fingerprint, str)
-                            or file["fingerprint"] != config_fingerprint
-                            or not isinstance(data.get("options"), dict)
-                        ):
-                            raise I18nBundleError(
-                                f"Invalid configuration dictionary: {filename}"
-                            )
-                        fingerprint = config_fingerprint
-                    elif kind == "ko":
+                    payload, data = _read_dictionary(directory, game, kind, record)
+                    if kind == "ko":
                         classes = data.get("classes")
                         name_maps = (data["items"], data["gems"])
                         if (
@@ -148,41 +284,37 @@ class I18nBundle:
                             for names in name_maps
                             for english, label in names.items()
                         )
-                    elif not isinstance(data.get("keywords"), dict):
-                        raise I18nBundleError(f"Invalid keyword dictionary: {filename}")
-                    if any(
-                        data.get(field) != file[field]
-                        for field in ("sources", "unavailableSources")
+                    elif kind == "keywords" and not isinstance(
+                        data.get("keywords"), dict
                     ):
-                        raise I18nBundleError(f"Invalid source metadata: {filename}")
-                    self._payloads[game, kind] = contents
-                    self._gzip_payloads[game, kind] = compressed
-                    self._fingerprints[game, kind] = fingerprint
+                        raise I18nBundleError(f"Invalid keyword dictionary: {filename}")
+                    self._dictionaries[game, kind] = payload
+            for lang in CDN_LOCALES:
+                if (directory / f"manifest-{lang}.json").exists():
+                    # KO refreshes may advance the tree before a CDN locale is rebuilt.
+                    # Validate the artifacts now and reject stale trees only on access.
+                    for game, payload in load_locale_bundle(directory, lang).items():
+                        self._dictionaries[game, lang] = payload
         except I18nBundleError:
             raise
-        except (
-            OSError,
-            EOFError,
-            KeyError,
-            ValueError,
-            TypeError,
-            RecursionError,
-            zlib.error,
-        ) as exc:
+        except _LOAD_ERRORS as exc:
             raise I18nBundleError(
                 f"Unable to load i18n bundle at {directory}: {exc}"
             ) from exc
 
+    def dictionary(self, game: GameId, kind: BundleKind) -> DictionaryPayload:
+        return self._dictionaries[game, kind].for_tree(self._trees[game])
+
     def body(self, game: GameId, kind: BundleKind) -> bytes:
         """Return pre-serialized JSON, avoiding large per-request encodes."""
-        return self._payloads[game, kind]
+        return self.dictionary(game, kind).raw
 
     def body_gzip(self, game: GameId, kind: BundleKind) -> bytes:
         """디스크에 사전 압축된 gzip 바이트를 그대로 반환해 런타임 압축 비용을 제거한다."""
-        return self._gzip_payloads[game, kind]
+        return self.dictionary(game, kind).gzipped
 
     def fingerprint(self, game: GameId, kind: BundleKind) -> str:
-        return self._fingerprints[game, kind]
+        return self.dictionary(game, kind).fingerprint
 
     def class_names(self, game: GameId) -> dict[str, str]:
         """Official labels used by the editor and character advisor."""

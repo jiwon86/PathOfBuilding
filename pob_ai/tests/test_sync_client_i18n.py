@@ -15,6 +15,55 @@ from pob_ai.scripts import ggpk_runtime
 from pob_ai.scripts import sync_client_i18n as sci
 
 
+def test_compile_game_dictionary_uses_only_the_requested_client_text() -> None:
+    raw = {
+        "nodesById": {"42": {"en": "Fire", "name": "火"}},
+        "nodeNames": {"Fire": "火"},
+        "classes": {"Witch": "ウィッチ"},
+        "items": {"Ruby Ring": "ルビーの指輪"},
+        "gems": {"Moonbeam": "月光", "Example II": "例 II"},
+        "statPairs": [
+            ["Gain +{3} Life per {1} Mana", "マナ{1}ごとにライフ+{3}"],
+            ["Cannot Ignite\n+{0} to Life", "発火できない\nライフ+{0}"],
+            ["Adds {0} to {1} Damage", "{0}のダメージを追加"],
+        ],
+        "exactPairs": [["Cost\nMana", "コスト\nマナ"]],
+        "flavourPairs": [["Shadow", "影"]],
+        "keywords": {"Old": {"termKo": "별도 한국어 키워드"}},
+    }
+    result = sci.compile_game_dictionary(raw, "poe2", "ja")
+    assert result["lang"] == "ja" and result["game"] == "poe2"
+    for field in ("nodesById", "nodeNames", "classes", "items"):
+        assert result[field] == raw[field]
+    assert result["gems"]["Moonbeams"] == "月光"
+    assert result["gems"]["Example I"] == "例 I"
+    assert result["exactStats"]["Cannot Ignite"] == "発火できない"
+    assert result["exactStats"]["Cost"] == "コスト"
+    assert result["exactStats"]["Shadow"] == "影"
+    assert "keywords" not in result
+    assert result["statTemplates"] == [
+        {"en": "Gain +# Life per # Mana", "text": "マナ{1}ごとにライフ+{0}"},
+        {"en": "Cannot Ignite\n+# to Life", "text": "発火できない\nライフ+#"},
+        {"en": "+# to Life", "text": "ライフ+#"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "section, entries",
+    [
+        ("nodesById", {"42": {"en": "Fire", "name": "화염"}}),
+        ("items", {"Ruby Ring": "루비 반지"}),
+        ("statPairs", [["Gain {0} Life", "ライフ{0} 획득"]]),
+        ("flavourPairs", [["Shadow", "그림자"]]),
+    ],
+)
+def test_compile_game_dictionary_rejects_korean_leakage(
+    section: str, entries: Any
+) -> None:
+    with pytest.raises(sci.ClientI18nError, match=section):
+        sci.compile_game_dictionary({section: entries}, "poe1", "ja")
+
+
 def test_compile_raw_extraction_majority_vote_exact_lines_and_tier_aliases() -> None:
     raw = {
         "nodesById": {

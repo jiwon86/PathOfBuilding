@@ -535,7 +535,7 @@ class UsageMetrics:
 
 # 번역 사전은 패치 배포 후 구버전 임시번역 체류를 줄이기 위해 stale-while-revalidate를 10분으로 제한한다.
 _PUBLIC_I18N_API = re.compile(
-    r"/api/(?:i18n/(?:poe1|poe2)/ko"
+    r"/api/(?:i18n/(?:poe1|poe2)/(?:ko|ja)"
     r"|games/(?:poe1|poe2)/(?:config-i18n|keywords))"
 )
 # ETag 지문이 있는 공개 정적 카탈로그·트리 레이아웃·DB만 24시간 stale-while-revalidate를 허용한다.

@@ -1,4 +1,4 @@
-"""The shipped Korean release files work without game installations or upstream services."""
+"""Shipped dictionaries work without game installations or upstream services."""
 
 from __future__ import annotations
 
@@ -14,7 +14,12 @@ from starlette.testclient import TestClient
 
 from pob_ai.engine import default_poe2_repo_root
 from pob_ai.web import create_app, keywords, localization
-from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR, I18nBundleError
+from pob_ai.web.i18n_bundle import (
+    DEFAULT_BUNDLE_DIR,
+    I18nBundle,
+    I18nBundleError,
+    load_locale_bundle,
+)
 from pob_ai.web.localization_io import publish_snapshot
 
 
@@ -100,6 +105,130 @@ def test_bundle_rejects_a_mismatched_dictionary(tmp_path: Path) -> None:
     (copied / "poe2-keywords.json.gz").write_bytes(gzip.compress(b"{}"))
     with pytest.raises(I18nBundleError, match="poe2-keywords"):
         create_app(i18n_bundle_dir=copied)
+
+
+def test_shipped_japanese_dictionary_works_with_live_korean_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(localization.LocalizationCatalog, "get", _unavailable)
+    with TestClient(create_app(engine_factory=_unavailable)) as client:
+        response = client.get("/api/i18n/poe2/ja?refresh=1")
+        response.raise_for_status()
+        data = response.json()
+        assert (data["game"], data["lang"]) == ("poe2", "ja")
+        assert data["sources"] == ["ggg-cdn"]
+        assert data["items"] and data["gems"] and data["nodesById"]
+        assert data["statTemplates"] and all(
+            "text" in row and "ko" not in row for row in data["statTemplates"]
+        )
+        assert response.content == gzip.decompress(
+            (DEFAULT_BUNDLE_DIR / "poe2-ja.json.gz").read_bytes()
+        )
+
+
+def _write_ja(directory: Path, **fields: Any) -> bytes:
+    tree = json.loads((directory / "manifest.json").read_bytes())["games"]["poe2"][
+        "treeVersion"
+    ]
+    data = {
+        "game": "poe2",
+        "lang": "ja",
+        "treeVersion": tree,
+        "sources": ["ggg-cdn"],
+        "unavailableSources": [],
+        "updatedAt": 1,
+        "nodesById": {"1": {"en": "Life", "name": "ライフ"}},
+        "nodeNames": {"Life": "ライフ"},
+        "classes": {"Witch": "ウィッチ"},
+        "gems": {"Arc": "アーク"},
+        "items": {"Ruby Ring": "ルビーの指輪"},
+        "exactStats": {"Life": "ライフ"},
+        "statTemplates": [{"en": "+# to Life", "text": "ライフ +#"}],
+        **fields,
+    }
+    raw = json.dumps(data, ensure_ascii=False).encode()
+    (directory / "poe2-ja.json.gz").write_bytes(gzip.compress(raw, mtime=0))
+    entry = {
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "sources": data["sources"],
+        "unavailableSources": data["unavailableSources"],
+    }
+    record = {"treeVersion": data["treeVersion"], "dictionaries": {"ja": entry}}
+    (directory / "manifest-ja.json").write_text(
+        json.dumps({"format": 1, "games": {"poe2": record}}), encoding="utf-8"
+    )
+    return raw
+
+
+def test_public_locale_api_is_scoped_to_published_dictionaries(tmp_path: Path) -> None:
+    directory = shutil.copytree(DEFAULT_BUNDLE_DIR, tmp_path / "bundle")
+    raw = _write_ja(directory)
+    app = create_app(
+        public_mode=True,
+        session_store_dir=tmp_path / "sessions",
+        engine_factory=_unavailable,
+        i18n_bundle_dir=directory,
+    )
+    with TestClient(app) as client:
+        path = "/api/i18n/poe2/ja"
+        response = client.get(path, headers={"Accept-Encoding": "gzip"})
+        assert response.status_code == 200
+        assert response.content == raw
+        assert response.headers["content-encoding"] == "gzip"
+        assert response.headers["cache-control"] == (
+            "public, max-age=300, stale-while-revalidate=600"
+        )
+        etag = response.headers["etag"]
+        assert etag == f'"{hashlib.sha256(raw).hexdigest()}"'
+        cached = client.get(path, headers={"If-None-Match": etag})
+        assert cached.status_code == 304 and cached.content == b""
+        assert client.get(path + "?refresh=-1").status_code == 400
+        assert client.get("/api/i18n/bad/ja").status_code == 400
+        for suffix in ("poe1/ja", "poe2/keywords", "poe2/config-i18n", "poe2/fr"):
+            missing = client.get(f"/api/i18n/{suffix}")
+            assert missing.status_code == 404
+            assert missing.headers["cache-control"] == "no-store"
+
+    (directory / "manifest-ja.json").unlink()
+    with TestClient(create_app(i18n_bundle_dir=directory)) as client:
+        assert client.get(path).status_code == 404
+        assert client.get("/api/i18n/poe2/ko").json()["lang"] == "ko"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"lang": "ko"},
+        {"game": "poe1"},
+        {"treeVersion": "bad"},
+        {"sources": ["mt_cache_ko"]},
+        {"statTemplates": [{"en": "# to Life", "ko": "생명력 #"}]},
+    ],
+)
+def test_rejects_invalid_locale_even_with_matching_digest(
+    tmp_path: Path, fields: dict[str, Any]
+) -> None:
+    directory = shutil.copytree(DEFAULT_BUNDLE_DIR, tmp_path / "bundle")
+    _write_ja(directory, **fields)
+    with pytest.raises(I18nBundleError, match="poe2-ja"):
+        I18nBundle(directory)
+
+
+def test_stale_locale_is_rejected_without_breaking_korean(tmp_path: Path) -> None:
+    directory = shutil.copytree(DEFAULT_BUNDLE_DIR, tmp_path / "bundle")
+    _write_ja(directory, treeVersion="0_1")
+    with pytest.raises(I18nBundleError, match="poe2-ja"):
+        load_locale_bundle(directory, "ja", trees={"poe2": "1_0"})
+    with TestClient(create_app(i18n_bundle_dir=directory)) as client:
+        stale = client.get("/api/i18n/poe2/ja")
+        assert stale.status_code == 503
+        assert stale.json()["code"] == "i18n_tree_mismatch"
+        assert stale.headers["cache-control"] == "no-store"
+        assert client.get("/api/i18n/poe2/ko").json()["lang"] == "ko"
+    (directory / "poe2-ja.json.gz").write_bytes(gzip.compress(b"{}"))
+    with pytest.raises(I18nBundleError, match="poe2-ja"):
+        I18nBundle(directory)
 
 
 def test_export_reads_only_unambiguous_native_names_from_a_cached_source(

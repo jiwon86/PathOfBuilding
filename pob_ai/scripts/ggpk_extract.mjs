@@ -1,10 +1,12 @@
-// PoE1 / PoE2 Content.ggpk, Steam Bundles2, GGG CDN 한국어·영문 데이터 일괄 추출기
+// PoE1 / PoE2 Content.ggpk, Steam Bundles2, GGG CDN 다국어 데이터 일괄 추출기
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   buildHeaders, CdnBundleLoader, CdnTransportError, DiskBundleLoader, GgpkBundleLoader,
   loadDatRuntime, parseCsdBlocks, readDatTable, SchemaMismatchError,
 } from './ggpk/lib.mjs';
+
+import { alignLocaleColumns, matchVariants, translationVariants } from './ggpk/i18n.mjs';
 
 const BOOLEAN_FLAGS = new Set(['allow-trailing-columns']);
 
@@ -88,6 +90,7 @@ function tableHeaders(name, datFile, columns) {
 }
 
 const hasKo = (s) => typeof s === 'string' && /[가-힣]/.test(s);
+const hasLocalizedText = (s) => typeof s === 'string' && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Cyrillic}]/u.test(s);
 const cleanText = (s) => {
   if (typeof s !== 'string') return '';
   return s
@@ -118,281 +121,291 @@ const rawLoader = cdn ?? (archivePath.toLowerCase().endsWith('.ggpk')
   ? await GgpkBundleLoader.open(archivePath)
   : await DiskBundleLoader.open(archivePath));
 
-const warnings = [];
-const tableCounts = {};
+// The no-flag output remains the original Korean client-source snapshot.
+const locales = args.locales
+  ? JSON.parse(args.locales)
+  : [{ code: 'ko', datFolder: 'Korean', csdLang: 'Korean' }];
 
 try {
   const loader = await FileLoader.create(rawLoader);
+  const englishTables = new Map();
+  const nativeSkillStatPaths = new Set();
 
-  async function readPairedColumns(table, cols, { required = true } = {}) {
-    const english = await readDatTable(loader, dat, game, table);
-    const korean = await readDatTable(loader, dat, game, table, 'Korean');
-    if (!english || !korean) {
-      if (required) {
-        throw new Error(
-          `필수 테이블을 찾을 수 없습니다: ${table} (en=${Boolean(english)}, ko=${Boolean(korean)})`,
-        );
-      }
-      warnings.push(`선택 테이블 누락으로 건너뜀: ${table}`);
-      return null;
-    }
-
-    const enDat = english.dat;
-    const koDat = korean.dat;
-    let enMeta;
-    let koMeta;
-    try {
-      enMeta = tableHeaders(table, enDat, cols);
-      koMeta = tableHeaders(table, koDat, cols);
-    } catch (err) {
-      if (err instanceof SchemaMismatchError && !required) {
-        warnings.push(`선택 테이블 스키마 불일치로 건너뜀: ${err.message}`);
-        return null;
-      }
-      throw err;
-    }
-
-    const enHdrs = enMeta.headers;
-    const koHdrs = koMeta.headers;
-    const hasTrailing = enMeta.trailingExtension || koMeta.trailingExtension;
-    if (hasTrailing) {
-      warnings.push(
-        `후행 컬럼 확장 감지(${table}: schema=${enMeta.schemaLength}, actual=${enDat.rowLength}) — 읽는 컬럼 무결성 검증 후 진행`,
-      );
-    }
-
-    const n = Math.min(enDat.rowCount, koDat.rowCount);
-    tableCounts[table] = n;
-    const en = {};
-    const ko = {};
-    for (const col of cols) {
-      const eh = enHdrs.get(col);
-      const kh = koHdrs.get(col);
-      if (!eh || !kh) {
-        warnings.push(`컬럼 누락(${table}.${col})으로 빈 값 처리`);
-        en[col] = [];
-        ko[col] = [];
+  async function readColumns(table, columns, folder) {
+    const found = await readDatTable(loader, dat, game, table, folder);
+    if (!found) return null;
+    const { headers, schemaLength, trailingExtension } = tableHeaders(table, found.dat, columns);
+    const { rowLength, rowCount } = found.dat;
+    const values = {};
+    for (const column of columns) {
+      const header = headers.get(column);
+      if (!header) {
+        values[column] = [];
         continue;
       }
       try {
-        en[col] = readColumn(eh, enDat);
-        ko[col] = readColumn(kh, koDat);
+        values[column] = readColumn(header, found.dat);
       } catch (err) {
         throw new SchemaMismatchError(
-          'SCHEMA_MISMATCH',
-          table,
-          enMeta.schemaLength,
-          enDat.rowLength,
-          `readColumn(${col}):${err?.message || err}`,
+          'SCHEMA_MISMATCH', table, schemaLength, rowLength,
+          `readColumn(${column}):${err?.message || err}`,
         );
       }
     }
+    return { values, schemaLength, rowLength, rowCount, trailingExtension };
+  }
 
-    if (hasTrailing) {
-      // 후행 확장 테이블은 실제 읽은 텍스트 컬럼에 제어문자 깨짐이 없고 유효 한글이 최소 1건 이상 존재하는지 검증
-      const textCols = cols.filter((c) => TEXT_COLUMNS.has(c));
-      if (textCols.length > 0 && n > 0) {
-        let validKoCount = 0;
-        let badControlSamples = 0;
-        for (const col of textCols) {
-          let checked = 0;
-          for (let i = 0; i < n; i++) {
-            const ev = en[col][i];
-            const kv = ko[col][i];
-            if (typeof ev === 'string' && ev.trim()) {
-              if (checked < 50 && BAD_CONTROL_RE.test(ev)) badControlSamples++;
-              checked++;
+  async function extractTables({ code, datFolder, csdLang }) {
+    const legacy = code === 'ko';
+    const hasText = legacy ? hasKo : hasLocalizedText;
+    const tableCounts = {};
+    const warnings = [];
+    async function readPairedColumns(table, columns, { required = true } = {}) {
+      const cols = table === 'Words' || columns.includes('Id') ? columns : ['Id', ...columns];
+      let source;
+      let target;
+      try {
+        if (!englishTables.has(table)) {
+          englishTables.set(table, await readColumns(table, cols, ''));
+        }
+        source = englishTables.get(table);
+        target = await readColumns(table, cols, datFolder);
+      } catch (err) {
+        if (err instanceof SchemaMismatchError && !required) {
+          warnings.push(`선택 테이블 스키마 불일치로 건너뜀: ${err.message}`);
+          return null;
+        }
+        throw err;
+      }
+      if (!source || !target) {
+        if (required) {
+          throw new Error(`필수 테이블을 찾을 수 없습니다: ${table} (en=${Boolean(source)}, ${code}=${Boolean(target)})`);
+        }
+        warnings.push(`선택 테이블 누락으로 건너뜀: ${table}`);
+        return null;
+      }
+      const en = source.values;
+      const local = target.values;
+      const n = source.rowCount;
+      alignLocaleColumns(table, en, local, n);
+      for (const column of cols) {
+        if (n && !en[column].length) warnings.push(`컬럼 누락(${table}.${column})으로 빈 값 처리`);
+      }
+      if (table === 'PassiveSkills' && en.PassiveSkillGraphId.some((gid, i) => gid !== local.PassiveSkillGraphId[i])) {
+        throw new Error(`${table}: PassiveSkillGraphId mismatch for ${code}`);
+      }
+      tableCounts[table] = n;
+      if (source.trailingExtension || target.trailingExtension) {
+        const { schemaLength, rowLength } = source;
+        warnings.push(`후행 컬럼 확장 감지(${table}: schema=${schemaLength}, actual=${rowLength}) — 읽는 컬럼 무결성 검증 후 진행`);
+        const textCols = cols.filter(c => TEXT_COLUMNS.has(c));
+        if (textCols.length && n > 0) {
+          let valid = 0;
+          for (const col of textCols) {
+            for (const values of [en[col], local[col]]) {
+              if (values.some(value => typeof value === 'string' && BAD_CONTROL_RE.test(value))) {
+                throw new SchemaMismatchError('SCHEMA_MISMATCH', table, schemaLength, rowLength, 'bad text: ' + col);
+              }
             }
-            if (typeof kv === 'string' && kv.trim()) {
-              if (checked < 50 && BAD_CONTROL_RE.test(kv)) badControlSamples++;
-              if (hasKo(kv) && !BAD_CONTROL_RE.test(kv)) validKoCount++;
-            }
+            valid += local[col].filter(hasText).length;
+          }
+          if (!valid) throw new SchemaMismatchError('SCHEMA_MISMATCH', table, schemaLength, rowLength, 'no localized text');
+        }
+      }
+      return { count: n, en, local };
+    }
+
+    const nodesById = {};
+    const nodeNames = {};
+    const classes = {};
+    const gems = {};
+    const items = {};
+    const exactPairs = [];
+    const statPairs = [];
+    const keywordStats = [];
+    const flavourPairs = [];
+    const keywords = {};
+    const conflictingNames = new Map();
+
+    const addPair = (map, enRaw, localRaw) => {
+      const en = cleanText(enRaw);
+      const translated = cleanText(localRaw);
+      if (!en || !translated || en === translated || !hasText(translated)) return;
+      if (legacy) {
+        if (!(en in map)) map[en] = translated;
+        return;
+      }
+      // A flat dictionary cannot represent multiple translations of one English name.
+      if (conflictingNames.get(map)?.has(en)) return;
+      if (Object.hasOwn(map, en) && map[en] !== translated) {
+        if (!conflictingNames.has(map)) conflictingNames.set(map, new Set());
+        conflictingNames.get(map).add(en);
+        delete map[en];
+      } else {
+        map[en] = translated;
+      }
+    };
+
+    // 1. PassiveSkills
+    {
+      const ps = await readPairedColumns('PassiveSkills', [
+        'PassiveSkillGraphId',
+        'Name',
+        'FlavourText',
+      ]);
+      for (let i = 0; i < ps.count; i++) {
+        const gid = ps.en.PassiveSkillGraphId[i];
+        const en = cleanText(ps.en.Name[i]);
+        const translated = cleanText(ps.local.Name[i]);
+        if (en && translated && hasText(translated)) {
+          if (gid > 0 && gid < 65536) {
+            nodesById[String(gid)] = { name: translated, en };
+          }
+          addPair(nodeNames, en, translated);
+        }
+        const flEn = cleanText(ps.en.FlavourText[i]);
+        const flLocal = cleanText(ps.local.FlavourText[i]);
+        if (flEn && flLocal && hasText(flLocal)) {
+          flavourPairs.push([flEn, flLocal]);
+        }
+      }
+      // 패시브 포인트·무기 세트 포인트 부여 문구는 .csd가 아닌 ClientStrings에 수록되어 있어 함께 추출한다.
+      const cs = await readPairedColumns('ClientStrings', ['Id', 'Text'], { required: false });
+      if (cs) {
+        for (let i = 0; i < cs.count; i++) {
+          const id = String(cs.en.Id[i] || '').trim();
+          if (!id.startsWith('PassiveNodeGrants')) continue;
+          const enNorm = normalizeCsdPlaceholders(cs.en.Text[i]);
+          const localNorm = normalizeCsdPlaceholders(cs.local.Text[i]);
+          if (enNorm && localNorm && enNorm !== localNorm && hasText(localNorm)) {
+            statPairs.push([enNorm, localNorm]);
           }
         }
-        if (badControlSamples > 0 || validKoCount === 0) {
-          throw new SchemaMismatchError(
-            'SCHEMA_MISMATCH',
-            table,
-            enMeta.schemaLength,
-            enDat.rowLength,
-            `sanity_failed(validKo=${validKoCount},badCtrl=${badControlSamples})`,
-          );
+      }
+    }
+
+    // 2. Characters & Ascendancy
+    for (const tbl of ['Characters', 'Ascendancy']) {
+      const cols = tbl === 'Ascendancy' ? ['Name', 'FlavourText'] : ['Name'];
+      const data = await readPairedColumns(tbl, cols);
+      for (let i = 0; i < data.count; i++) {
+        addPair(classes, data.en.Name[i], data.local.Name[i]);
+        if (tbl === 'Ascendancy') {
+          const flEn = cleanText(data.en.FlavourText[i]);
+          const flLocal = cleanText(data.local.FlavourText[i]);
+          if (flEn && flLocal && hasText(flLocal)) flavourPairs.push([flEn, flLocal]);
         }
       }
     }
 
-    return { count: n, en, ko };
-  }
-
-  const nodesById = {};
-  const nodeNames = {};
-  const classes = {};
-  const gems = {};
-  const items = {};
-  const exactPairs = [];
-  const statPairs = [];
-  const keywordStats = [];
-  const flavourPairs = [];
-  const keywords = {};
-  const nativeSkillStatPaths = new Set();
-
-  const addPair = (map, enRaw, koRaw) => {
-    const en = cleanText(enRaw);
-    const ko = cleanText(koRaw);
-    if (en && ko && en !== ko && hasKo(ko) && !(en in map)) {
-      map[en] = ko;
-    }
-  };
-
-  // 1. PassiveSkills
-  {
-    const ps = await readPairedColumns('PassiveSkills', [
-      'PassiveSkillGraphId',
-      'Name',
-      'FlavourText',
-    ]);
-    for (let i = 0; i < ps.count; i++) {
-      const gid = ps.en.PassiveSkillGraphId[i];
-      const en = cleanText(ps.en.Name[i]);
-      const ko = cleanText(ps.ko.Name[i]);
-      if (en && ko && hasKo(ko)) {
-        if (gid > 0 && gid < 65536) {
-          nodesById[String(gid)] = { name: ko, en };
-        }
-        if (en !== ko && !(en in nodeNames)) {
-          nodeNames[en] = ko;
+    // 3. BaseItemTypes, ItemClasses, Words
+    {
+      const bit = await readPairedColumns('BaseItemTypes', ['Id', 'Name']);
+      for (let i = 0; i < bit.count; i++) {
+        const en = cleanText(bit.en.Name[i]);
+        const translated = cleanText(bit.local.Name[i]);
+        if (!en || !translated || !hasText(translated)) continue;
+        const bid = String(bit.en.Id[i] || '');
+        if (
+          bid.includes('/SkillGems/') ||
+          bid.includes('/SupportGems/') ||
+          bid.includes('/Gems/') ||
+          bid.includes('/Gem/')
+        ) {
+          addPair(gems, en, translated);
+        } else {
+          addPair(items, en, translated);
         }
       }
-      const flEn = cleanText(ps.en.FlavourText[i]);
-      const flKo = cleanText(ps.ko.FlavourText[i]);
-      if (flEn && flKo && hasKo(flKo)) {
-        flavourPairs.push([flEn, flKo]);
+      const ic = await readPairedColumns('ItemClasses', ['Name']);
+      for (let i = 0; i < ic.count; i++) addPair(items, ic.en.Name[i], ic.local.Name[i]);
+      const words = await readPairedColumns('Words', ['Wordlist', 'Text', 'Text2']);
+      for (let i = 0; i < words.count; i++) {
+        addPair(items, words.en.Text[i], words.local.Text[i]);
+        if (words.en.Text2[i]) addPair(items, words.en.Text2[i], words.local.Text2[i]);
       }
     }
-    // 패시브 포인트·무기 세트 포인트 부여 문구는 .csd가 아닌 ClientStrings에 수록되어 있어 함께 추출한다.
-    const cs = await readPairedColumns('ClientStrings', ['Id', 'Text'], { required: false });
-    if (cs) {
-      for (let i = 0; i < cs.count; i++) {
-        const id = String(cs.en.Id[i] || '').trim();
-        if (!id.startsWith('PassiveNodeGrants')) continue;
-        const enNorm = normalizeCsdPlaceholders(cs.en.Text[i]);
-        const koNorm = normalizeCsdPlaceholders(cs.ko.Text[i]);
-        if (enNorm && koNorm && enNorm !== koNorm && hasKo(koNorm)) {
-          statPairs.push([enNorm, koNorm]);
+
+    // 4. ActiveSkills, GemEffects, GrantedEffectLabels
+    {
+      const asCols = ['Id', 'DisplayedName', 'Description', 'ShortDescription'];
+      if (game === 'poe2') asCols.push('StatDescription');
+      const as = await readPairedColumns('ActiveSkills', asCols);
+      for (let i = 0; i < as.count; i++) {
+        const statPath = as.en.StatDescription?.[i];
+        if (typeof statPath === 'string' && /^data\/statdescriptions\/.+\.(?:csd|txt)$/i.test(statPath)) {
+          nativeSkillStatPaths.add(statPath.toLowerCase());
         }
+        addPair(gems, as.en.DisplayedName[i], as.local.DisplayedName[i]);
+        const dEn = cleanText(as.en.Description[i]);
+        const dLocal = cleanText(as.local.Description[i]);
+        if (dEn && dLocal && hasText(dLocal)) exactPairs.push([dEn, dLocal]);
+        const sEn = cleanText(as.en.ShortDescription[i]);
+        const sLocal = cleanText(as.local.ShortDescription[i]);
+        if (sEn && sLocal && hasText(sLocal)) exactPairs.push([sEn, sLocal]);
       }
-    }
-  }
-
-  // 2. Characters & Ascendancy
-  for (const tbl of ['Characters', 'Ascendancy']) {
-    const cols = tbl === 'Ascendancy' ? ['Name', 'FlavourText'] : ['Name'];
-    const data = await readPairedColumns(tbl, cols);
-    for (let i = 0; i < data.count; i++) {
-      addPair(classes, data.en.Name[i], data.ko.Name[i]);
-      if (tbl === 'Ascendancy') {
-        const flEn = cleanText(data.en.FlavourText[i]);
-        const flKo = cleanText(data.ko.FlavourText[i]);
-        if (flEn && flKo && hasKo(flKo)) flavourPairs.push([flEn, flKo]);
+      const ge = await readPairedColumns('GemEffects', ['Name', 'SupportText', 'SupportName']);
+      for (let i = 0; i < ge.count; i++) {
+        addPair(gems, ge.en.Name[i], ge.local.Name[i]);
+        addPair(gems, ge.en.SupportName[i], ge.local.SupportName[i]);
+        const stEn = cleanText(ge.en.SupportText[i]);
+        const stLocal = cleanText(ge.local.SupportText[i]);
+        if (stEn && stLocal && hasText(stLocal)) exactPairs.push([stEn, stLocal]);
       }
-    }
-  }
-
-  // 3. BaseItemTypes, ItemClasses, Words
-  {
-    const bit = await readPairedColumns('BaseItemTypes', ['Id', 'Name']);
-    for (let i = 0; i < bit.count; i++) {
-      const en = cleanText(bit.en.Name[i]);
-      const ko = cleanText(bit.ko.Name[i]);
-      if (!en || !ko || !hasKo(ko)) continue;
-      const bid = String(bit.en.Id[i] || '');
-      if (
-        bid.includes('/SkillGems/') ||
-        bid.includes('/SupportGems/') ||
-        bid.includes('/Gems/') ||
-        bid.includes('/Gem/')
-      ) {
-        addPair(gems, en, ko);
-      } else {
-        addPair(items, en, ko);
-      }
-    }
-    const ic = await readPairedColumns('ItemClasses', ['Name']);
-    for (let i = 0; i < ic.count; i++) addPair(items, ic.en.Name[i], ic.ko.Name[i]);
-    const words = await readPairedColumns('Words', ['Wordlist', 'Text', 'Text2']);
-    for (let i = 0; i < words.count; i++) {
-      addPair(items, words.en.Text[i], words.ko.Text[i]);
-      if (words.en.Text2[i]) addPair(items, words.en.Text2[i], words.ko.Text2[i]);
-    }
-  }
-
-  // 4. ActiveSkills, GemEffects, GrantedEffectLabels
-  {
-    const asCols = ['Id', 'DisplayedName', 'Description', 'ShortDescription'];
-    if (game === 'poe2') asCols.push('StatDescription');
-    const as = await readPairedColumns('ActiveSkills', asCols);
-    for (let i = 0; i < as.count; i++) {
-      const statPath = as.en.StatDescription?.[i];
-      if (typeof statPath === 'string' && /^data\/statdescriptions\/.+\.(?:csd|txt)$/i.test(statPath)) {
-        nativeSkillStatPaths.add(statPath.toLowerCase());
-      }
-      addPair(gems, as.en.DisplayedName[i], as.ko.DisplayedName[i]);
-      const dEn = cleanText(as.en.Description[i]);
-      const dKo = cleanText(as.ko.Description[i]);
-      if (dEn && dKo && hasKo(dKo)) exactPairs.push([dEn, dKo]);
-      const sEn = cleanText(as.en.ShortDescription[i]);
-      const sKo = cleanText(as.ko.ShortDescription[i]);
-      if (sEn && sKo && hasKo(sKo)) exactPairs.push([sEn, sKo]);
-    }
-    const ge = await readPairedColumns('GemEffects', ['Name', 'SupportText', 'SupportName']);
-    for (let i = 0; i < ge.count; i++) {
-      addPair(gems, ge.en.Name[i], ge.ko.Name[i]);
-      addPair(gems, ge.en.SupportName[i], ge.ko.SupportName[i]);
-      const stEn = cleanText(ge.en.SupportText[i]);
-      const stKo = cleanText(ge.ko.SupportText[i]);
-      if (stEn && stKo && hasKo(stKo)) exactPairs.push([stEn, stKo]);
-    }
-    const gel = await readPairedColumns('GrantedEffectLabels', ['Text'], { required: false });
-    if (gel) {
-      for (let i = 0; i < gel.count; i++) {
-        const lEn = cleanText(gel.en.Text[i]);
-        const lKo = cleanText(gel.ko.Text[i]);
-        if (lEn && lKo && hasKo(lKo)) exactPairs.push([lEn, lKo]);
-      }
-    }
-  }
-
-  // 5. FlavourText & KeywordPopups
-  {
-    const fl = await readPairedColumns('FlavourText', ['Text']);
-    for (let i = 0; i < fl.count; i++) {
-      const en = cleanText(fl.en.Text[i]);
-      const ko = cleanText(fl.ko.Text[i]);
-      if (en && ko && hasKo(ko)) flavourPairs.push([en, ko]);
-    }
-    const kp = await readPairedColumns(
-      'KeywordPopups',
-      ['Id', 'Term', 'Definition'],
-      { required: false },
-    );
-    if (kp) {
-      for (let i = 0; i < kp.count; i++) {
-        const id = String(kp.en.Id[i] || '').trim();
-        const termEn = cleanText(kp.en.Term[i]);
-        const termKo = cleanText(kp.ko.Term[i]);
-        const defEn = cleanText(kp.en.Definition[i]);
-        const defKo = cleanText(kp.ko.Definition[i]);
-        if (id && termEn && defEn && (hasKo(termKo) || hasKo(defKo))) {
-          keywords[id] = {
-            termEn,
-            termKo: hasKo(termKo) ? termKo : '',
-            definitionEn: defEn,
-            definitionKo: hasKo(defKo) ? defKo : '',
-          };
+      const gel = await readPairedColumns('GrantedEffectLabels', ['Text'], { required: false });
+      if (gel) {
+        for (let i = 0; i < gel.count; i++) {
+          const lEn = cleanText(gel.en.Text[i]);
+          const lLocal = cleanText(gel.local.Text[i]);
+          if (lEn && lLocal && hasText(lLocal)) exactPairs.push([lEn, lLocal]);
         }
       }
     }
+
+    // 5. FlavourText & KeywordPopups
+    {
+      const fl = await readPairedColumns('FlavourText', ['Text']);
+      for (let i = 0; i < fl.count; i++) {
+        const en = cleanText(fl.en.Text[i]);
+        const translated = cleanText(fl.local.Text[i]);
+        if (en && translated && hasText(translated)) flavourPairs.push([en, translated]);
+      }
+    }
+    if (legacy) {
+      const kp = await readPairedColumns(
+        'KeywordPopups',
+        ['Id', 'Term', 'Definition'],
+        { required: false },
+      );
+      if (kp) {
+        for (let i = 0; i < kp.count; i++) {
+          const id = String(kp.en.Id[i] || '').trim();
+          const termEn = cleanText(kp.en.Term[i]);
+          const termLocal = cleanText(kp.local.Term[i]);
+          const defEn = cleanText(kp.en.Definition[i]);
+          const defLocal = cleanText(kp.local.Definition[i]);
+          if (id && termEn && defEn && (hasText(termLocal) || hasText(defLocal))) {
+            keywords[id] = {
+              termEn,
+              termKo: hasText(termLocal) ? termLocal : '',
+              definitionEn: defEn,
+              definitionKo: hasText(defLocal) ? defLocal : '',
+            };
+          }
+        }
+      }
+    }
+
+    return {
+      code, csdLang, legacy, hasText, tableCounts, warnings, csdBlocks: 0, statMetadata: [],
+      nodesById, nodeNames, classes, gems, items, exactPairs, statPairs, keywordStats,
+      flavourPairs, keywords,
+    };
   }
+
+  const dictionaries = [];
+  for (const locale of locales) dictionaries.push(await extractTables(locale));
+  englishTables.clear();
 
   // 6. StatDescriptions (.csd / .txt) 재귀 탐색 및 파싱
   const indexBin = await rawLoader.fetchFile('_.index.bin');
@@ -451,106 +464,80 @@ try {
     return pa !== pb ? pa - pb : a.localeCompare(b);
   });
 
-  function translationVariants(rows, statCount) {
-    return rows.filter(row => !/\btable_only\b/.test(row.prefix)).map(row => {
-      const conditions = row.prefix.split(/\s+/).slice(0, statCount).join(' ');
-      const negate = /\bnegate\b/.test(row.suffix) ? 1 : 0;
-      return {
-        cond: `${conditions}|neg=${negate}`,
-        gemQuality: game === 'poe2' && /\bgem_quality\b/.test(row.prefix),
-        text: row.text.replace(/\\\\/g, '\\'),
-      };
-    });
-  }
-
-  let csdBlocks = 0;
   for (const statPath of allStatFiles) {
     const raw = await loader.tryGetFileContents(statPath);
     if (!raw) continue;
     for (const block of parseCsdBlocks(raw)) {
-      // cleanText strips [id|label]. Preserve the official links for the
-      // existing PoE 2 tooltip alias matcher before normalizing the strings.
-      if (cdn && game === 'poe2' && isPriorityFile(statPath)) {
-        const linked = rows => rows.filter(row => row.text.includes('[')).map(row => ({ string: row.text }));
-        const English = linked(block.english);
-        const Korean = linked(block.translations.get('Korean') ?? []);
-        if (English.length || Korean.length) keywordStats.push({ ids: block.statIds, English, Korean });
-      }
-      const enVariants = translationVariants(block.english, block.statCount);
-      const koVariants = translationVariants(block.translations.get('Korean') ?? [], block.statCount);
-      if (!enVariants.length || !koVariants.length) continue;
-      csdBlocks++;
-      const koByCond = new Map();
-      const koByQualityCond = new Map();
-      for (const kv of koVariants) {
-        const previous = koByCond.get(kv.cond);
-        if (previous === undefined) koByCond.set(kv.cond, kv.text);
-        else if (previous !== kv.text) koByCond.set(kv.cond, null);
-        const key = `${kv.cond}|quality=${kv.gemQuality}`;
-        if (!koByQualityCond.has(key)) koByQualityCond.set(key, kv.text);
-      }
-      for (const ev of enVariants) {
-        const qualityKey = `${ev.cond}|quality=${ev.gemQuality}`;
-        // 언어별로 gem_quality 표기가 다를 때 수치 조건의 대응 문구가 하나면 사용한다.
-        const kText = koByQualityCond.get(qualityKey) ?? koByCond.get(ev.cond);
-        if (!kText) continue;
-        const enNorm = normalizeCsdPlaceholders(ev.text);
-        const koNorm = normalizeCsdPlaceholders(kText);
-        if (enNorm && koNorm && enNorm !== koNorm && hasKo(koNorm)) {
-          statPairs.push([enNorm, koNorm]);
+      const english = translationVariants(block.english, block.statCount, game);
+      for (const dict of dictionaries) {
+        const rows = block.translations.get(dict.csdLang) ?? [];
+        if (dict.legacy && cdn && game === 'poe2' && isPriorityFile(statPath)) {
+          const linked = entries => entries.filter(row => row.text.includes('[')).map(row => ({ string: row.text }));
+          const English = linked(block.english);
+          const Korean = linked(rows);
+          if (English.length || Korean.length) dict.keywordStats.push({ ids: block.statIds, English, Korean });
+        }
+        const translated = translationVariants(rows, block.statCount, game);
+        if (!english.length || !translated.length) continue;
+        dict.csdBlocks++;
+        for (const [source, target] of matchVariants(english, translated, dict.legacy)) {
+          const en = normalizeCsdPlaceholders(source.text);
+          const text = normalizeCsdPlaceholders(target.text);
+          if (!en || !text || en === text || !dict.hasText(text)) continue;
+          if (!dict.legacy) {
+            // Keep the exact CSD formatting, signs and conversion instructions in
+            // the raw extraction for auditing, never in the served dictionary.
+            dict.statMetadata.push({
+              pair: dict.statPairs.length, file: statPath, ids: block.statIds, source, target,
+            });
+          }
+          dict.statPairs.push([en, text]);
         }
       }
     }
   }
 
-  if (cdn) warnings.push(...cdn.retryEvents);
-  const outPayload = {
-    meta: {
-      game,
-      ...(cdn ? {
-        format: 'cdn',
-        cdnUrl: cdn.cdnUrl,
-        cdnVersion: cdn.cdnVersion,
-        indexSha256: cdn.indexSha256,
-      } : { archive: archivePath }),
-      schemaVersion: schema.version,
-      csdFiles: allStatFiles.length,
-      csdBlocks,
-      tableCounts,
-    },
-    warnings,
-    nodesById,
-    nodeNames,
-    classes,
-    gems,
-    items,
-    exactPairs,
-    statPairs,
-    ...(cdn && game === 'poe2' ? { keywordStats } : {}),
-    flavourPairs,
-    keywords,
+  const meta = {
+    game,
+    ...(cdn ? {
+      format: 'cdn', cdnUrl: cdn.cdnUrl, cdnVersion: cdn.cdnVersion, indexSha256: cdn.indexSha256,
+    } : { archive: archivePath }),
+    schemaVersion: schema.version,
+    csdFiles: allStatFiles.length,
   };
+  const payloads = {};
+  const totals = {};
+  for (const dict of dictionaries) {
+    if (cdn) dict.warnings.push(...cdn.retryEvents);
+    const {
+      code, legacy, csdBlocks, tableCounts, nodesById, nodeNames, classes, gems,
+      items, exactPairs, statPairs, keywordStats, flavourPairs, keywords, statMetadata,
+    } = dict;
+    payloads[code] = {
+      meta: { ...meta, csdBlocks, tableCounts, ...(args.locales ? { lang: code } : {}) },
+      warnings: dict.warnings, nodesById, nodeNames, classes, gems, items, exactPairs, statPairs,
+      ...(legacy && cdn && game === 'poe2' ? { keywordStats } : {}),
+      flavourPairs,
+      ...(legacy ? { keywords } : { statMetadata }),
+    };
+    totals[code] = {
+      nodesById: Object.keys(nodesById).length,
+      nodeNames: Object.keys(nodeNames).length,
+      classes: Object.keys(classes).length,
+      gems: Object.keys(gems).length,
+      items: Object.keys(items).length,
+      exactPairs: exactPairs.length,
+      statPairs: statPairs.length,
+      flavourPairs: flavourPairs.length,
+      keywords: Object.keys(keywords).length,
+    };
+  }
+  const outPayload = args.locales ? { meta, locales: payloads } : payloads.ko;
+  const counts = args.locales ? totals : totals.ko;
+  const warnings = [...new Set(dictionaries.flatMap(dict => dict.warnings))];
   await fs.mkdir(path.dirname(outPath), { recursive: true });
   await fs.writeFile(outPath, JSON.stringify(outPayload), 'utf8');
-  console.log(
-    JSON.stringify({
-      ok: true,
-      outPath,
-      meta: outPayload.meta,
-      counts: {
-        nodesById: Object.keys(nodesById).length,
-        nodeNames: Object.keys(nodeNames).length,
-        classes: Object.keys(classes).length,
-        gems: Object.keys(gems).length,
-        items: Object.keys(items).length,
-        exactPairs: exactPairs.length,
-        statPairs: statPairs.length,
-        flavourPairs: flavourPairs.length,
-        keywords: Object.keys(keywords).length,
-      },
-      warnings,
-    }),
-  );
+  console.log(JSON.stringify({ ok: true, outPath, meta: outPayload.meta, counts, warnings }));
 } catch (err) {
   if (err instanceof CdnTransportError) {
     console.error('CDN_TRANSPORT: ' + err.message);

@@ -37,10 +37,17 @@ test("403 및 503 상태 코드는 명시적 code를 우선해 서로 다른 장
   assert.match(storeEn, /Build storage/i);
   assert.doesNotMatch(storeEn, /[가-힣]/);
 
-  // 503 item_dictionary_unavailable도 계산 혼잡과 구분되어야 한다.
+  // 503 item_dictionary_unavailable과 i18n_tree_mismatch도 계산 혼잡과 구분되어야 한다.
   const dictKo = formatApiError(new ApiError("dict down", 503, "item_dictionary_unavailable"), true);
   assert.match(dictKo, /번역 사전/);
   assert.doesNotMatch(dictKo, /PoB 계산 요청/);
+
+  const treeMismatchKo = formatApiError(new ApiError("stale", 503, "i18n_tree_mismatch"), true);
+  assert.match(treeMismatchKo, /패치 버전/);
+  assert.doesNotMatch(treeMismatchKo, /PoB 계산 요청/);
+  const treeMismatchEn = formatApiError(new ApiError("stale", 503, "i18n_tree_mismatch"), false);
+  assert.match(treeMismatchEn, /game patch/i);
+  assert.doesNotMatch(treeMismatchEn, /[가-힣]/);
 
   // 400 invalid_input은 KO에서 안전한 한국어 상세 설명(룬 검증 등)을 보존하고 EN에서는 누수하지 않는다.
   const detailKo = formatApiError(new ApiError("선택한 룬이 이 슬롯과 호환되지 않습니다", 400, "invalid_input"), true);

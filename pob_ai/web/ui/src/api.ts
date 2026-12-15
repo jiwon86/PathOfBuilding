@@ -127,19 +127,32 @@ export function formatErrorDiagnostic(err: unknown): string | null {
 }
 
 // 429(요청 과다·대기열 만석) / 503(동시 접속자 포화) / 502·504 지연 등을 사용자 친화적으로 안내
+function resolveUiLang(langOrIsKo: boolean | LocaleId): LocaleId {
+  return typeof langOrIsKo === "boolean" ? (langOrIsKo ? "ko" : "en") : langOrIsKo;
+}
+
 export function formatItemNormalizationReason(
   reasonCode: unknown,
-  isKo: boolean,
+  langOrIsKo: boolean | LocaleId,
 ): string | null {
+  const uiLang = resolveUiLang(langOrIsKo);
   if (reasonCode === "partial_item_copy") {
-    return isKo
-      ? "아이템 정보 일부만 복사된 것 같습니다. 게임에서 아이템에 마우스를 올리고 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요."
-      : "Only part of the item tooltip appears to have been copied. Hover over the item in game and press Ctrl+C or Ctrl+Alt+C to copy the full item.";
+    if (uiLang === "ko") {
+      return "아이템 정보 일부만 복사된 것 같습니다. 게임에서 아이템에 마우스를 올리고 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요.";
+    }
+    if (uiLang === "ja") {
+      return "アイテム情報の一部のみがコピーされたようです。ゲーム内でアイテムにカーソルを合わせ、Ctrl+C または Ctrl+Alt+C で全体をコピーしてください。";
+    }
+    return "Only part of the item tooltip appears to have been copied. Hover over the item in game and press Ctrl+C or Ctrl+Alt+C to copy the full item.";
   }
   if (reasonCode === "single_mod_line") {
-    return isKo
-      ? "옵션 한 줄만으로는 장착할 수 없습니다. 게임에서 Ctrl+C 또는 Ctrl+Alt+C로 아이템 전체를 복사해 붙여넣어 주세요."
-      : "A single modifier line cannot be equipped. Copy the full item in game with Ctrl+C or Ctrl+Alt+C.";
+    if (uiLang === "ko") {
+      return "옵션 한 줄만으로는 장착할 수 없습니다. 게임에서 Ctrl+C 또는 Ctrl+Alt+C로 아이템 전체를 복사해 붙여넣어 주세요.";
+    }
+    if (uiLang === "ja") {
+      return "モッド1行のみでは装備できません。ゲーム内で Ctrl+C または Ctrl+Alt+C を使ってアイテム全体をコピーしてください。";
+    }
+    return "A single modifier line cannot be equipped. Copy the full item in game with Ctrl+C or Ctrl+Alt+C.";
   }
   return null;
 }
@@ -152,9 +165,12 @@ export interface FormattedItemNormalizationError {
 /** 아이템 클립보드 차단 사유를 복사 방식(copyMode)·차단 분류(blockCategory)에 맞춰 정확히 안내한다. */
 export function formatItemNormalizationError(
   rawNorm: unknown,
-  isKo: boolean,
+  langOrIsKo: boolean | LocaleId,
   context: "equip" | "compare" = "equip",
 ): FormattedItemNormalizationError {
+  const uiLang = resolveUiLang(langOrIsKo);
+  const isKo = uiLang === "ko";
+  const isJa = uiLang === "ja";
   const norm =
     rawNorm && typeof rawNorm === "object"
       ? (rawNorm as {
@@ -170,7 +186,7 @@ export function formatItemNormalizationError(
     : [];
   const reasonGuidance = formatItemNormalizationReason(
     norm?.reasonCode ?? norm?.blockCategory,
-    isKo,
+    uiLang,
   );
   if (reasonGuidance) {
     return { message: reasonGuidance, lines };
@@ -180,18 +196,31 @@ export function formatItemNormalizationError(
   const copyMode =
     norm?.copyMode === "advanced" || norm?.copyMode === "basic" ? norm.copyMode : null;
   const actionKo = context === "compare" ? "비교를 중단했습니다" : "장착을 중단했습니다";
+  const actionJa = context === "compare" ? "比較を中止しました" : "装備を中止しました";
   const actionEn = context === "compare" ? "comparison was stopped" : "equipping was stopped";
 
   if (category === "unsupported_language") {
-    const langLabel = formatDetectedLocaleName(norm?.detectedLang, isKo);
-    return {
-      message: isKo
-        ? langLabel
+    const langLabel = formatDetectedLocaleName(norm?.detectedLang, uiLang);
+    if (isKo) {
+      return {
+        message: langLabel
           ? `${langLabel} 게임 클라이언트에서 복사한 아이템은 아직 지원하지 않아 ${actionKo}. 현재는 한국어·영어 클라이언트 복사본만 지원합니다.`
-          : `현재 지원하지 않는 언어의 게임 클라이언트에서 복사한 아이템이라 ${actionKo}. 현재는 한국어·영어 클라이언트 복사본만 지원합니다.`
-        : langLabel
-          ? `Items copied from the ${langLabel} game client are not supported yet, so ${actionEn}. Currently only Korean and English client copies are supported.`
-          : `Items copied from an unsupported game client language cannot be parsed yet, so ${actionEn}. Currently only Korean and English client copies are supported.`,
+          : `현재 지원하지 않는 언어의 게임 클라이언트에서 복사한 아이템이라 ${actionKo}. 현재는 한국어·영어 클라이언트 복사본만 지원합니다.`,
+        lines,
+      };
+    }
+    if (isJa) {
+      return {
+        message: langLabel
+          ? `${langLabel}ゲームクライアントからコピーしたアイテムにはまだ対応していないため${actionJa}。現在は韓国語・英語クライアントのコピーに対応しています。`
+          : `未対応の言語のゲームクライアントからコピーしたアイテムのため${actionJa}。現在は韓国語・英語クライアントのコピーに対応しています。`,
+        lines,
+      };
+    }
+    return {
+      message: langLabel
+        ? `Items copied from the ${langLabel} game client are not supported yet, so ${actionEn}. Currently only Korean and English client copies are supported.`
+        : `Items copied from an unsupported game client language cannot be parsed yet, so ${actionEn}. Currently only Korean and English client copies are supported.`,
       lines,
     };
   }
@@ -199,7 +228,9 @@ export function formatItemNormalizationError(
     return {
       message: isKo
         ? "아이템 종류와 희귀도 헤더가 빠져 있습니다. 게임에서 아이템 위에 마우스를 올린 채 Ctrl+C 또는 Ctrl+Alt+C로 전체를 복사해 주세요."
-        : "The item class and rarity header is missing. Hover over the item in game and copy the full tooltip with Ctrl+C or Ctrl+Alt+C.",
+        : isJa
+          ? "アイテムクラスとレアリティのヘッダーが不足しています。ゲーム内でアイテムにカーソルを合わせ、Ctrl+C または Ctrl+Alt+C で全体をコピーしてください。"
+          : "The item class and rarity header is missing. Hover over the item in game and copy the full tooltip with Ctrl+C or Ctrl+Alt+C.",
       lines,
     };
   }
@@ -207,7 +238,9 @@ export function formatItemNormalizationError(
     return {
       message: isKo
         ? `이 아이템의 베이스 이름을 PoB 데이터에서 찾지 못해 ${actionKo}. 신규 패치 아이템이거나 인게임 복사가 일부 잘렸을 수 있습니다.`
-        : `Could not match this item's base type in Path of Building, so ${actionEn}. It may be a new patch item or a truncated copy.`,
+        : isJa
+          ? `このアイテムのベース名を PoB データで特定できなかったため${actionJa}。新パッチのアイテムか、コピーが途中で切れている可能性があります。`
+          : `Could not match this item's base type in Path of Building, so ${actionEn}. It may be a new patch item or a truncated copy.`,
       lines,
     };
   }
@@ -215,7 +248,9 @@ export function formatItemNormalizationError(
     return {
       message: isKo
         ? `홈에 장착된 룬·영혼핵 효과와 기본 옵션의 중복 여부를 확정할 수 없어 ${actionKo}.`
-        : `Socketed rune or soul core effects could not be disambiguated safely, so ${actionEn}.`,
+        : isJa
+          ? `ソケットに装着されたルーン・ソウルコアの効果と通常モッドの重複を確定できないため${actionJa}。`
+          : `Socketed rune or soul core effects could not be disambiguated safely, so ${actionEn}.`,
       lines,
     };
   }
@@ -224,11 +259,15 @@ export function formatItemNormalizationError(
       copyMode === "advanced"
         ? "같은 한글 문구가 여러 효과에 해당해 추측 적용을 막았습니다. 기본 복사(Ctrl+C)로 다시 시도하거나 아래 옵션을 확인해 주세요."
         : "같은 한글 문구가 여러 효과에 해당해 추측 적용을 막았습니다. 인게임에서 Ctrl+Alt+C로 복사해 다시 시도해 주세요.";
+    const tipJa =
+      copyMode === "advanced"
+        ? "複数のモッド候補に一致する行があるため推測適用を止めました。通常コピー(Ctrl+C)で再試行するか、下の行をご確認ください。"
+        : "複数のモッド候補に一致する行があるため推測適用を止めました。ゲーム内で Ctrl+Alt+C を使ってコピーし再試行してください。";
     const tipEn =
       copyMode === "advanced"
-        ? "One or more Korean lines match multiple modifiers and cannot be guessed safely. Try a basic Ctrl+C copy or review the lines below."
-        : "One or more Korean lines match multiple modifiers and cannot be guessed safely. Try copying with Ctrl+Alt+C in game.";
-    return { message: isKo ? tipKo : tipEn, lines };
+        ? "One or more localized lines match multiple modifiers and cannot be guessed safely. Try a basic Ctrl+C copy or review the lines below."
+        : "One or more localized lines match multiple modifiers and cannot be guessed safely. Try copying with Ctrl+Alt+C in game.";
+    return { message: isKo ? tipKo : isJa ? tipJa : tipEn, lines };
   }
 
   // 이미 고급 복사(Ctrl+Alt+C)를 쓴 사용자에게 다시 Ctrl+Alt+C를 권하는 모순된 안내를 방지한다.
@@ -236,14 +275,18 @@ export function formatItemNormalizationError(
     return {
       message: isKo
         ? `고급 복사(Ctrl+Alt+C) 중 일부 한글 옵션을 정확히 해석하지 못해 ${actionKo}. 기본 복사(Ctrl+C)로 다시 시도하거나 아래 미반영 옵션을 확인해 주세요.`
-        : `Some lines from the advanced copy (Ctrl+Alt+C) could not be normalized safely, so ${actionEn}. Try a basic Ctrl+C copy or check the lines below.`,
+        : isJa
+          ? `詳細コピー(Ctrl+Alt+C)内の一部モッドを正確に解釈できなかったため${actionJa}。通常コピー(Ctrl+C)で再試行するか、下の未反映行をご確認ください。`
+          : `Some lines from the advanced copy (Ctrl+Alt+C) could not be normalized safely, so ${actionEn}. Try a basic Ctrl+C copy or check the lines below.`,
       lines,
     };
   }
   return {
     message: isKo
       ? `일부 한글 옵션을 정확히 해석하지 못해 ${actionKo}. 인게임에서 Ctrl+Alt+C로 복사해 다시 시도해 주세요.`
-      : `Some Korean item lines could not be normalized safely, so ${actionEn}. Try copying with Ctrl+Alt+C in game.`,
+      : isJa
+        ? `一部のモッドを正確に解釈できなかったため${actionJa}。ゲーム内で Ctrl+Alt+C でコピーして再試行してください。`
+        : `Some localized item lines could not be normalized safely, so ${actionEn}. Try copying with Ctrl+Alt+C in game.`,
     lines,
   };
 }
@@ -350,6 +393,11 @@ export function formatApiError(err: unknown, isKo: boolean): string {
       return isKo
         ? `아이템 번역 사전을 일시적으로 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.${ref}`
         : `Item localization dictionary is temporarily unavailable. Please try again shortly.${ref}`;
+    }
+    if (err.code === "i18n_tree_mismatch") {
+      return isKo
+        ? `현재 게임 패치 버전에 맞는 번역 사전이 아직 준비되지 않았습니다. 잠시 후 다시 시도해 주세요.${ref}`
+        : `The localization dictionary for the current game patch is not ready yet. Please try again shortly.${ref}`;
     }
     if (err.code === "server_error") {
       return isKo

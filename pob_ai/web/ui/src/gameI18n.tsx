@@ -1,9 +1,9 @@
-// PoE1 · PoE2 공식 한국어 사전 자동 동기화 + O(1) 스탯 템플릿 치환 + 임시 기계번역 캐시 컨텍스트
+// PoE1 · PoE2 공식 다국어 사전 자동 동기화 + O(1) 스탯 템플릿 치환 + 한국어 임시 기계번역 캐시 컨텍스트
 
 import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 import { api, formatApiError } from "./api";
 import {
-  applyKoreanTemplate,
+  applyLocalizedTemplate,
   cleanStatForLookup,
   compilePack,
   extractSkeleton,
@@ -21,28 +21,22 @@ import {
   resolvePackLocale,
   type GamePackCacheKey,
 } from "./locales/gamePackCache";
+import {
+  formatAllocatesNode,
+  formatBonded,
+  formatFromNothing,
+  formatGrantsSkill,
+  formatSuperiorBase,
+  translateCostString,
+} from "./locales/gameTerms";
 import type { GameId, GameLocalizationPack, TreeLayoutNode } from "./types";
 
 export type TranslationOrigin = "official" | "mt" | "en";
 
+export { translateCostString };
+
 export function translateCostStringKo(raw: string): string {
-  return raw
-    .split(",")
-    .map((part) => {
-      const value = part.trim();
-      const perSecond = / per second$/i.test(value);
-      const translated = value
-        .replace(/ per second$/i, "")
-        .replace(/\bMana\b/g, "마나")
-        .replace(/\bLife\b/g, "생명력")
-        .replace(/\bSpirit\b/g, "정신력")
-        .replace(/\bRage\b/g, "격노")
-        .replace(/\bEnergy Shield\b/g, "에너지 보호막")
-        .replace(/\bRunic Ward\b/g, "룬 수호")
-        .replace(/\bSouls?\b/g, "영혼");
-      return perSecond ? `초당 ${translated}` : translated;
-    })
-    .join(", ");
+  return translateCostString(raw, "ko");
 }
 
 export interface TranslatedText {
@@ -130,6 +124,8 @@ const GameI18nContext = createContext<GameI18nContextValue>({
 export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { lang, isKo } = useI18n();
   const activePackLocale = resolvePackLocale(lang);
+  // 현재 UI 언어가 비영문이며 db 기능이 활성화된 경우에만 사전 번역 결과를 렌더링한다.
+  const canTranslatePack = canLoadGamePackLocale(lang);
   // `${game}:${locale}` 단위로 컴파일된 사전을 격리 캐시해 언어 전환 시 교차 오염을 차단한다.
   const installed = useRef<Partial<Record<GamePackCacheKey, CompiledPack>>>({});
   const [compiledByKey, setCompiledByKey] = useState<Partial<Record<GamePackCacheKey, CompiledPack>>>(
@@ -227,15 +223,17 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const lookupMt = useCallback(
     (game: GameId, original: string): string | undefined => {
-      return mtMap[`${game}:${activePackLocale}:${original}`];
+      // 임시 기계번역 캐시는 한국어 전용이며 다른 언어(ja 등)로 누수되지 않는다.
+      if (!isKo) return undefined;
+      return mtMap[`${game}:ko:${original}`];
     },
-    [mtMap, activePackLocale],
+    [mtMap, isKo],
   );
 
   const translateClass = useCallback(
     (game: GameId, name?: string | null): TranslatedText => {
       const orig = name ?? "";
-      if (!isKo || !orig || orig === "None") return EMPTY_TEXT(orig);
+      if (!canTranslatePack || !orig || orig === "None") return EMPTY_TEXT(orig);
       const c = compiled[game];
       const hit = c?.classes.get(normalizeKey(orig));
       if (hit) return { text: hit, original: orig, origin: "official" };
@@ -243,12 +241,12 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (mt) return { text: mt, original: orig, origin: "mt" };
       return EMPTY_TEXT(orig);
     },
-    [compiled, isKo, lookupMt],
+    [compiled, canTranslatePack, lookupMt],
   );
 
   const translateGem = useCallback(
     (game: GameId, name: string): TranslatedText => {
-      if (!isKo || !name) return EMPTY_TEXT(name);
+      if (!canTranslatePack || !name) return EMPTY_TEXT(name);
       const c = compiled[game];
       const key = normalizeKey(name);
       const supportKey = key.endsWith(" support") ? null : `${key} support`;
@@ -262,12 +260,12 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (mt) return { text: mt, original: name, origin: "mt" };
       return EMPTY_TEXT(name);
     },
-    [compiled, isKo, lookupMt],
+    [compiled, canTranslatePack, lookupMt],
   );
 
   const translateItemName = useCallback(
     (game: GameId, name: string): TranslatedText => {
-      if (!isKo || !name) return EMPTY_TEXT(name);
+      if (!canTranslatePack || !name) return EMPTY_TEXT(name);
       const c = compiled[game];
       if (c) {
         const key = normalizeKey(name);
@@ -278,7 +276,8 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const baseOnly = name.slice(9).trim();
           const baseHit = c.items.get(normalizeKey(baseOnly));
           if (baseHit) {
-            return { text: `상급 ${baseHit}`, original: name, origin: "official" };
+            const formatted = formatSuperiorBase(baseHit, lang);
+            if (formatted) return { text: formatted, original: name, origin: "official" };
           }
         }
         // "UniqueTitle, BaseName" 쉼표 결합 표기 분할 매칭
@@ -304,13 +303,13 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (mt) return { text: mt, original: name, origin: "mt" };
       return EMPTY_TEXT(name);
     },
-    [compiled, isKo, lookupMt],
+    [compiled, canTranslatePack, lang, lookupMt],
   );
 
   const translateNodeName = useCallback(
     (game: GameId, name: string): TranslatedText => {
       const trimmed = (name || "").trim();
-      if (!isKo || !trimmed) return EMPTY_TEXT(trimmed);
+      if (!canTranslatePack || !trimmed) return EMPTY_TEXT(trimmed);
       const c = compiled[game];
       if (c) {
         const hit = c.nodeNames.get(normalizeKey(trimmed));
@@ -320,13 +319,13 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (mt) return { text: mt, original: trimmed, origin: "mt" };
       return EMPTY_TEXT(trimmed);
     },
-    [compiled, isKo, lookupMt],
+    [compiled, canTranslatePack, lookupMt],
   );
 
   const translateFlavourLine = useCallback(
     (game: GameId, line: string): TranslatedText => {
       const trimmed = line.trim();
-      if (!isKo || !trimmed) return EMPTY_TEXT(line);
+      if (!canTranslatePack || !trimmed) return EMPTY_TEXT(line);
       const c = compiled[game];
       if (c) {
         // 공식 플레이버 텍스트가 exactStats에 수록된 경우 임시 번역보다 우선 반환한다
@@ -338,15 +337,15 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const mt = lookupMt(game, trimmed);
       return mt ? { text: mt, original: line, origin: "mt" } : EMPTY_TEXT(line);
     },
-    [compiled, isKo, lookupMt],
+    [compiled, canTranslatePack, lookupMt],
   );
 
   const translateStatLine = useCallback(
     function translateStatLine(game: GameId, line: string): TranslatedText {
       const orig = line.replace(POB_TAG_RE, "").trim();
-      if (!isKo || !orig) return EMPTY_TEXT(orig);
+      if (!canTranslatePack || !orig) return EMPTY_TEXT(orig);
       const c = compiled[game];
-      const { clean, suffixKo } = cleanStatForLookup(line);
+      const { clean, suffixLocalized } = cleanStatForLookup(line, lang);
       if (c && clean) {
         // 능력치 표는 이 줄에서 처음 필요할 때 만들어진다.
         const { exactStats, statSkeletonsExact, statSkeletonsUnsigned, literalTemplates } =
@@ -355,7 +354,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         const exact =
           exactStats.get(lowerClean) ?? exactStats.get(stripTrailingDot(lowerClean));
         if (exact) {
-          return { text: `${exact}${suffixKo}`, original: orig, origin: "official" };
+          return { text: `${exact}${suffixLocalized}`, original: orig, origin: "official" };
         }
         const { exactSkeleton, unsignedSkeleton, numbers } = extractSkeleton(clean);
         const tpl =
@@ -365,7 +364,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           statSkeletonsUnsigned.get(stripTrailingDot(unsignedSkeleton));
         if (tpl) {
           return {
-            text: `${applyKoreanTemplate(tpl, numbers)}${suffixKo}`,
+            text: `${applyLocalizedTemplate(tpl, numbers)}${suffixLocalized}`,
             original: orig,
             origin: "official",
           };
@@ -384,7 +383,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             if (matched) {
               const paramNumbers = entry.paramIndices.map((pi) => numbers[pi] ?? "#");
               return {
-                text: `${applyKoreanTemplate(entry.ko, paramNumbers)}${suffixKo}`,
+                text: `${applyLocalizedTemplate(entry.text, paramNumbers)}${suffixLocalized}`,
                 original: orig,
                 origin: "official",
               };
@@ -394,13 +393,16 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         // 'Allocates <Notable>' 성유/과대망상 인챈트 및 무로부터(From Nothing) 반경 문구 공식 노드명 치환
         const allocMatch = clean.match(/^Allocates\s+(.+)$/i);
         if (allocMatch) {
-          const koNode = c.nodeNames.get(normalizeKey(allocMatch[1]));
-          if (koNode) {
-            return {
-              text: `${koNode} 할당${suffixKo}`,
-              original: orig,
-              origin: "official",
-            };
+          const localizedNode = c.nodeNames.get(normalizeKey(allocMatch[1]));
+          if (localizedNode) {
+            const formatted = formatAllocatesNode(localizedNode, lang);
+            if (formatted) {
+              return {
+                text: `${formatted}${suffixLocalized}`,
+                original: orig,
+                origin: "official",
+              };
+            }
           }
         }
         const fromNothingMatch = clean.match(
@@ -408,12 +410,15 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         );
         if (fromNothingMatch) {
           const ks = fromNothingMatch[1].trim();
-          const koKs = c.nodeNames.get(normalizeKey(ks)) ?? ks;
-          return {
-            text: `${koKs} 반경 내 패시브 스킬을 트리에 연결하지 않고 할당 가능${suffixKo}`,
-            original: orig,
-            origin: "official",
-          };
+          const localizedKs = c.nodeNames.get(normalizeKey(ks)) ?? ks;
+          const formatted = formatFromNothing(localizedKs, lang);
+          if (formatted) {
+            return {
+              text: `${formatted}${suffixLocalized}`,
+              original: orig,
+              origin: "official",
+            };
+          }
         }
         // PoE2 1.0.0 공식 ClientStrings(ItemDisplayGrantedSkill) 형식에 맞춰 'Grants Skill:' 문구를 공식 번역한다
         const grantMatch = clean.match(
@@ -423,14 +428,16 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           const levelPart = grantMatch[1];
           const skillName = grantMatch[2].trim();
           const skillKey = normalizeKey(skillName);
-          const koSkill = c.gems.get(skillKey) ?? c.items.get(skillKey);
-          if (koSkill) {
-            const levelText = levelPart ? `${levelPart}레벨 ` : "";
-            return {
-              text: `스킬 부여: ${levelText}${koSkill}${suffixKo}`,
-              original: orig,
-              origin: "official",
-            };
+          const localizedSkill = c.gems.get(skillKey) ?? c.items.get(skillKey);
+          if (localizedSkill) {
+            const formatted = formatGrantsSkill(levelPart, localizedSkill, lang);
+            if (formatted) {
+              return {
+                text: `${formatted}${suffixLocalized}`,
+                original: orig,
+                origin: "official",
+              };
+            }
           }
         }
       }
@@ -439,21 +446,24 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (bonded) {
         const effect = translateStatLine(game, bonded[1]);
         if (effect.origin === "official") {
-          return { text: `결속됨: ${effect.text}`, original: orig, origin: "official" };
+          const formatted = formatBonded(effect.text, lang);
+          if (formatted) {
+            return { text: formatted, original: orig, origin: "official" };
+          }
         }
       }
       const mt = lookupMt(game, orig);
       if (mt) return { text: mt, original: orig, origin: "mt" };
       return EMPTY_TEXT(orig);
     },
-    [compiled, isKo, lookupMt],
+    [compiled, canTranslatePack, lang, lookupMt],
   );
 
   const translateNode = useCallback(
     (game: GameId, node: TreeLayoutNode): TranslatedNodeResult => {
       const origName = node.name || `Node #${node.id}`;
       const rawLines = splitPassiveStatLines(node.stats);
-      if (!isKo) {
+      if (!canTranslatePack) {
         return {
           name: EMPTY_TEXT(origName),
           ascendancy: node.ascendancy ? EMPTY_TEXT(node.ascendancy) : undefined,
@@ -557,7 +567,7 @@ export const GameI18nProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         hasMt,
       };
     },
-    [compiled, isKo, lookupMt, translateClass, translateStatLine],
+    [compiled, canTranslatePack, lookupMt, translateClass, translateStatLine],
   );
 
   const requestTempTranslate = useCallback(

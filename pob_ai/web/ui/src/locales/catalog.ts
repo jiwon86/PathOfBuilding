@@ -26,7 +26,10 @@ export async function loadUiCatalog(locale: LocaleId): Promise<UiMessageCatalog>
         const mod = await import("./ko/common.ts");
         return mod.KO_COMMON_MESSAGES;
       }
-      case "ja":
+      case "ja": {
+        const mod = await import("./ja/common.ts");
+        return mod.JA_COMMON_MESSAGES;
+      }
       case "zh-tw":
       case "ru":
         return {};

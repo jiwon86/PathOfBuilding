@@ -128,6 +128,9 @@ def client_strings() -> dict[str, Any]:
             texts["ItemDisplayWeaponPhysicalDamage"] = "[Physical|물리] 피해"
         if code == "en":
             texts["Quality"] = "[Quality]"
+        texts.update(
+            getattr(registry.get_language_pack(code), "POE2_CLIPBOARD_LABELS", {})
+        )
         rows = [[key, text] for key, text in texts.items()]
         if code != "en":
             rows.reverse()
@@ -170,6 +173,37 @@ def test_changed_detection_header_stops_publication(
         build_label_bundle("poe1", "3.30.0.9.2", client_strings)
 
 
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "markup", "space"])
+def test_poe2_clipboard_labels_are_checked_verbatim_without_expanding_exports(
+    client_strings: dict[str, Any], monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    key = "ItemDisplayArmourWard"
+    raw = "[Ward|ルーンワード]"
+    monkeypatch.setattr(
+        registry.get_language_pack("ja"),
+        "POE2_CLIPBOARD_LABELS",
+        {key: raw},
+        raising=False,
+    )
+    table = client_strings["tables"]["ja"]
+    rows = [row for row in table["rows"] if row[0] != key]
+    table["rows"] = rows
+    rows.append([key, raw])
+    bundle = build_label_bundle("poe2", "1.0.0.4", client_strings)
+    assert key not in bundle["locales"]["ja"]["labels"]
+    if problem == "missing":
+        rows.pop()
+    elif problem == "duplicate":
+        rows.append([key, raw])
+    elif problem == "space":
+        rows[-1][1] += " "
+    else:
+        rows[-1][1] = "ルーンワード"
+    with pytest.raises(ValueError, match=key):
+        build_label_bundle("poe2", "1.0.0.4", client_strings)
+    build_label_bundle("poe1", "3.30.0.9.2", client_strings)
+
+
 @pytest.mark.parametrize("code", ["ja", "de"])
 @pytest.mark.parametrize(
     "problem", ["duplicate", "missing", "broken", "wrong_locale", "absent"]
@@ -179,12 +213,13 @@ def test_invalid_locale_stops_label_publication(
 ) -> None:
     tables = client_strings["tables"]
     rows = tables[code]["rows"]
+    header = next(row for row in rows if row[0] == "ItemDisplayStringRarity")
     if problem == "duplicate":
-        rows.append(rows[0])
+        rows.append(header.copy())
     elif problem == "missing":
-        rows.pop()
+        rows.remove(header)
     elif problem == "broken":
-        rows[0][1] = "[Unclosed"
+        header[1] = "[Unclosed"
     elif problem == "wrong_locale":
         tables[code] = tables["en"]
     else:

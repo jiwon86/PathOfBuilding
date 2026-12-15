@@ -43,6 +43,7 @@ pob_ai/web/data/**
 !pob_ai/web/data/i18n/
 pob_ai/web/data/i18n/**
 !pob_ai/web/data/i18n/manifest.json
+!pob_ai/web/data/i18n/manifest-ja.json
 !pob_ai/web/data/i18n/*.json.gz
 !pob_ai/web/data/db_history/
 !pob_ai/web/data/db_history/**

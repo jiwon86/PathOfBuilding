@@ -68,6 +68,7 @@ from pob_ai.web.i18n_bundle import (  # noqa: E402
 )
 from pob_ai.web.item_flavour import _load_bundle as _load_flavour_bundle  # noqa: E402
 from pob_ai.web.keywords import KeywordCatalog  # noqa: E402
+from pob_ai.web.locales.registry import get_locale_spec  # noqa: E402
 from pob_ai.web.localization import LocalizationCatalog  # noqa: E402
 from pob_ai.web.localization_io import DEFAULT_I18N_CACHE  # noqa: E402
 from pob_ai.web.localization_local import (  # noqa: E402
@@ -75,8 +76,10 @@ from pob_ai.web.localization_local import (  # noqa: E402
     LocalInputs as LocalInputs,
     _dictionary_data,
 )
-from pob_ai.web.localization_sources import _indexed_stat_pair  # noqa: E402
-from pob_ai.web.localization_templates import valid_stat_template  # noqa: E402
+from pob_ai.web.localization_templates import (  # noqa: E402
+    indexed_stat_pair,
+    valid_stat_template,
+)
 
 EXTRACTOR_SCRIPT = Path(__file__).resolve().with_name("ggpk_extract.mjs")
 CDN_TRANSPORT_EXIT_CODE = 3
@@ -186,6 +189,7 @@ def run_ggpk_extract(
     strict_schema: bool = False,
     cdn_url: str | None = None,
     cdn_cache: Path | None = None,
+    locales: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Node GGPK 추출기를 실행하며, 스키마 불일치(exit=2) 시 최신 스키마 갱신 및 후행 확장 안전 재시도를 수행한다."""
     if shutil.which("node") is None:
@@ -203,6 +207,23 @@ def run_ggpk_extract(
         if resolved_archive is None:
             raise ClientI18nError(f"{game} 클라이언트 아카이브가 없습니다.")
         source = ["--archive", str(resolved_archive)]
+
+    if locales:
+        profiles = []
+        seen: set[str] = set()
+        for code in locales:
+            spec = get_locale_spec(code)
+            if spec.code in seen or not spec.dat_folder or not spec.csd_lang:
+                raise ClientI18nError(f"Invalid extraction locale: {code}")
+            seen.add(spec.code)
+            profiles.append(
+                {
+                    "code": spec.code,
+                    "datFolder": spec.dat_folder,
+                    "csdLang": spec.csd_lang,
+                }
+            )
+        source.extend(["--locales", json.dumps(profiles)])
 
     ensure_extractor_runtime(runtime_dir)
     schema_path, downloaded_now = ensure_schema_file(
@@ -317,14 +338,14 @@ def _clean_string_map(src: Mapping[str, Any]) -> dict[str, str]:
     return out
 
 
-def _add_poe2_gem_stat_aliases(stats: dict[str, str]) -> None:
+def _add_poe2_gem_stat_aliases(stats: dict[str, str], *, korean: bool) -> None:
     """Adapt official client templates to the equivalent PoB tooltip wording."""
     retreat = (
         "Supported Skills deal #% more Projectile Damage if you have Damaged "
         "an Enemy with a Melee Hit in the past 8 seconds"
     )
     retreat_ko = stats.get(retreat, "")
-    if retreat_ko.count("지난 8초") == 1 and retreat_ko.count("#") == 1:
+    if korean and retreat_ko.count("지난 8초") == 1 and retreat_ko.count("#") == 1:
         # PoB spells the same window with "last" and Retreat III has a 2s window.
         # Korean puts that second numeric slot before the damage percent.
         alias = retreat.replace("the past 8 seconds", "the last # seconds")
@@ -333,30 +354,33 @@ def _add_poe2_gem_stat_aliases(stats: dict[str, str]) -> None:
             stats.setdefault(alias, translated)
 
     timing = "Skills have a #% longer Perfect Timing window"
-    if timing_ko := stats.get(timing):
-        stats.setdefault("#% longer Perfect Timing window", timing_ko)
+    if timing_text := stats.get(timing):
+        stats.setdefault("#% longer Perfect Timing window", timing_text)
 
     shockwave = "Shockwave radius is # metres"
     ground = "Shocked Ground radius is # metres"
-    if (shockwave_ko := stats.get(shockwave)) and (ground_ko := stats.get(ground)):
+    if (wave_text := stats.get(shockwave)) and (ground_text := stats.get(ground)):
         combined = f"{shockwave}\n{ground}"
-        translated = f"{shockwave_ko}\n{ground_ko}"
+        translated = f"{wave_text}\n{ground_text}"
         if valid_stat_template(combined, translated):
             stats.setdefault(combined, translated)
 
 
-def _add_poe2_passive_stat_aliases(stats: dict[str, str]) -> None:
+def _add_poe2_passive_stat_aliases(stats: dict[str, str], *, korean: bool) -> None:
     """PoE2 1.0 패시브 트리의 원문 오타 및 한국어 .csd 100% 분기 누락을 공식 문구로 보정한다."""
     # PoB 1.0 프리뷰 트리 JSON의 GGG 오타('within the its radius')를 공식 정상 문구와 연결한다.
     brinerot_canonical = (
         "Conduit of the Stormy Seas also Triggers Brinerot Arc "
         "when you use a Strike within its radius"
     )
-    if brinerot_ko := stats.get(brinerot_canonical):
+    if brinerot_text := stats.get(brinerot_canonical):
         stats.setdefault(
             brinerot_canonical.replace("within its radius", "within the its radius"),
-            brinerot_ko,
+            brinerot_text,
         )
+
+    if not korean:
+        return
 
     # GGG 1.0.0 한국어 stat_descriptions.csd에 100% 확정 분기가 빠진 균열 파생 문구를
     # 동일 클라이언트 passive_skill_stat_descriptions.csd의 공식 항목에서 보완한다.
@@ -397,10 +421,38 @@ def _add_poe2_gem_name_aliases(gems: dict[str, str]) -> None:
             gems.setdefault(pob_name, translated)
 
 
-def compile_raw_extraction(
-    raw: Mapping[str, Any], game: GameId
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """원시 추출 JSON을 ko.json 규격(및 PoE2 keywords_ko.json)으로 컴파일하고 스키마 검증한다."""
+def _check_no_korean_text(raw: Mapping[str, Any], locale: str) -> None:
+    """다수결이나 별칭 처리 전에 사전에 쓰는 원문·번역 열의 언어 혼입을 차단한다."""
+
+    def check(section: str, texts: Iterable[str]) -> None:
+        if any(_HANGUL_RE.search(text) for text in texts):
+            raise ClientI18nError(f"{locale}: 한국어가 섞인 클라이언트 사전: {section}")
+
+    for section in ("nodeNames", "classes", "gems", "items"):
+        values = raw.get(section, {})
+        check(section, values.keys())
+        check(section, values.values())
+    for node in raw.get("nodesById", {}).values():
+        check("nodesById", (node["en"], node["name"]))
+    for section in ("statPairs", "exactPairs", "flavourPairs"):
+        check(section, (text for row in raw.get(section, ()) for text in row[:2]))
+
+
+def compile_game_dictionary(
+    raw: Mapping[str, Any], game: GameId, locale: str
+) -> dict[str, Any]:
+    """공식 클라이언트의 한 언어에서 추출한 데이터만으로 게임 사전을 만든다."""
+    korean = locale == "ko"
+    if not korean:
+        _check_no_korean_text(raw, locale)
+    template_field = "ko" if korean else "text"
+
+    def translated(en: str, text: str) -> bool:
+        return bool(_HANGUL_RE.search(text)) if korean else en != text
+
+    def stat_pair(en: str, text: str) -> tuple[str, str] | None:
+        return indexed_stat_pair(en, text) if translated(en, text) else None
+
     full_counts: dict[str, Counter[str]] = defaultdict(Counter)
     full_first: dict[str, str] = {}
     frag_counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -409,20 +461,20 @@ def compile_raw_extraction(
     for row in raw.get("statPairs", ()):
         if not isinstance(row, (list, tuple)) or len(row) < 2:
             continue
-        en_raw, ko_raw = str(row[0] or ""), str(row[1] or "")
-        if not en_raw or not ko_raw:
+        en_raw, text_raw = str(row[0] or ""), str(row[1] or "")
+        if not en_raw or not text_raw:
             continue
-        if pair := _indexed_stat_pair(en_raw, ko_raw):
-            e_norm, k_norm = pair
-            full_counts[e_norm][k_norm] += 1
-            full_first.setdefault(e_norm, k_norm)
-        en_lines, ko_lines = en_raw.splitlines(), ko_raw.splitlines()
-        if len(en_lines) == len(ko_lines) and len(en_lines) > 1:
-            for left, right in zip(en_lines, ko_lines):
-                if fpair := _indexed_stat_pair(left.strip(), right.strip()):
-                    fe, fk = fpair
-                    frag_counts[fe][fk] += 1
-                    frag_first.setdefault(fe, fk)
+        if pair := stat_pair(en_raw, text_raw):
+            e_norm, target = pair
+            full_counts[e_norm][target] += 1
+            full_first.setdefault(e_norm, target)
+        en_lines, text_lines = en_raw.splitlines(), text_raw.splitlines()
+        if len(en_lines) == len(text_lines) and len(en_lines) > 1:
+            for left, right in zip(en_lines, text_lines):
+                if fpair := stat_pair(left.strip(), right.strip()):
+                    source, target = fpair
+                    frag_counts[source][target] += 1
+                    frag_first.setdefault(source, target)
 
     compiled_stats: dict[str, str] = {
         e_norm: _pick_best_variant(counts, full_first[e_norm])
@@ -433,48 +485,42 @@ def compile_raw_extraction(
             compiled_stats[fe] = _pick_best_variant(counts, frag_first[fe])
 
     if game == "poe2":
-        _add_poe2_gem_stat_aliases(compiled_stats)
-        _add_poe2_passive_stat_aliases(compiled_stats)
+        _add_poe2_gem_stat_aliases(compiled_stats, korean=korean)
+        _add_poe2_passive_stat_aliases(compiled_stats, korean=korean)
 
     exact_stats: dict[str, str] = {}
     stat_templates: list[dict[str, str]] = []
-    for en, ko in compiled_stats.items():
-        en_s, ko_s = en.strip(), ko.strip()
-        if not en_s or not ko_s:
+    for en, text in compiled_stats.items():
+        en_s, text_s = en.strip(), text.strip()
+        if not en_s or not text_s:
             continue
         if "#" in en_s:
-            if valid_stat_template(en_s, ko_s):
-                stat_templates.append({"en": en_s, "ko": ko_s})
-        elif (
-            "{" not in en_s
-            and "}" not in en_s
-            and "#" not in ko_s
-            and "{" not in ko_s
-            and "}" not in ko_s
-        ):
-            exact_stats.setdefault(en_s, ko_s)
+            if valid_stat_template(en_s, text_s):
+                stat_templates.append({"en": en_s, template_field: text_s})
+        elif not any(c in en_s or c in text_s for c in "#{}"):
+            exact_stats.setdefault(en_s, text_s)
 
     def add_exact_lines(source_pairs: Iterable[Any]) -> None:
         for pair_row in source_pairs:
             if not isinstance(pair_row, (list, tuple)) or len(pair_row) < 2:
                 continue
             en_s = str(pair_row[0] or "").strip()
-            ko_s = str(pair_row[1] or "").strip()
-            if not en_s or not ko_s:
+            text_s = str(pair_row[1] or "").strip()
+            if not en_s or not text_s:
                 continue
             if "#" not in en_s and "{" not in en_s and "}" not in en_s:
-                exact_stats.setdefault(en_s, ko_s)
+                exact_stats.setdefault(en_s, text_s)
             en_lines = [ln.strip() for ln in en_s.splitlines() if ln.strip()]
-            ko_lines = [ln.strip() for ln in ko_s.splitlines() if ln.strip()]
-            if len(en_lines) == len(ko_lines) and len(en_lines) > 1:
-                for l_en, l_ko in zip(en_lines, ko_lines):
+            text_lines = [ln.strip() for ln in text_s.splitlines() if ln.strip()]
+            if len(en_lines) == len(text_lines) and len(en_lines) > 1:
+                for l_en, l_text in zip(en_lines, text_lines):
                     if (
                         "#" not in l_en
                         and "{" not in l_en
                         and "}" not in l_en
-                        and _HANGUL_RE.search(l_ko)
+                        and translated(l_en, l_text)
                     ):
-                        exact_stats.setdefault(l_en, l_ko)
+                        exact_stats.setdefault(l_en, l_text)
 
     add_exact_lines(raw.get("exactPairs", ()))
     add_exact_lines(raw.get("flavourPairs", ()))
@@ -483,14 +529,15 @@ def compile_raw_extraction(
     if game == "poe2":
         _add_poe2_gem_name_aliases(gems_map)
         # PoE2 등급제 보조 젬(I/II/III)의 기본명 및 1등급 별칭 보완
-        for en_g, ko_g in list(gems_map.items()):
-            if m_en := _TIER_RE.search(en_g):
-                if (m_ko := _TIER_RE.search(ko_g)) and m_en.group(1) == m_ko.group(1):
-                    base_en = en_g[: m_en.start()].strip()
-                    base_ko = ko_g[: m_ko.start()].strip()
-                    if base_en and base_ko:
-                        gems_map.setdefault(base_en, base_ko)
-                        gems_map.setdefault(f"{base_en} I", f"{base_ko} I")
+        for en_g, text_g in list(gems_map.items()):
+            m_en, m_text = _TIER_RE.search(en_g), _TIER_RE.search(text_g)
+            if not m_en or not m_text or m_en.group(1) != m_text.group(1):
+                continue
+            base_en = en_g[: m_en.start()].strip()
+            base_text = text_g[: m_text.start()].strip()
+            if base_en and base_text:
+                gems_map.setdefault(base_en, base_text)
+                gems_map.setdefault(f"{base_en} I", f"{base_text} I")
 
     nodes_by_id: dict[str, dict[str, str]] = {}
     for k, v in (raw.get("nodesById") or {}).items():
@@ -504,9 +551,9 @@ def compile_raw_extraction(
                     entry["en"] = en
                 nodes_by_id[ks] = entry
 
-    ko_payload: dict[str, Any] = {
+    return {
         "game": game,
-        "lang": "ko",
+        "lang": locale,
         "nodesById": nodes_by_id,
         "nodeNames": _clean_string_map(raw.get("nodeNames", {})),
         "classes": _clean_string_map(raw.get("classes", {})),
@@ -515,6 +562,13 @@ def compile_raw_extraction(
         "exactStats": exact_stats,
         "statTemplates": stat_templates,
     }
+
+
+def compile_raw_extraction(
+    raw: Mapping[str, Any], game: GameId
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """원시 추출 JSON을 ko.json 규격(및 PoE2 keywords_ko.json)으로 컴파일하고 스키마 검증한다."""
+    ko_payload = compile_game_dictionary(raw, game, "ko")
 
     # 웹 서버의 로컬 사전 로더와 동일한 스키마 검증 통과 필수
     _dictionary_data(ko_payload, game)

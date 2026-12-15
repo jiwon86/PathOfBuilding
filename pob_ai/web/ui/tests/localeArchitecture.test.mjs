@@ -113,9 +113,11 @@ test("UI 카탈로그 지연 로딩과 resolveKeyedMessage는 로드 중 누락�
   const enCat = await loadUiCatalog("en");
   const koCat = await loadUiCatalog("ko");
   const jaCat = await loadUiCatalog("ja");
+  const ruCat = await loadUiCatalog("ru");
 
   assert.deepEqual(Object.keys(koCat).sort(), Object.keys(enCat).sort());
-  assert.deepEqual(jaCat, {});
+  assert.deepEqual(Object.keys(jaCat).sort(), Object.keys(enCat).sort());
+  assert.deepEqual(ruCat, {});
 
   assert.equal(interpolateMessage("Wait {sec}s ({code})", { sec: 5, code: "503" }), "Wait 5s (503)");
 

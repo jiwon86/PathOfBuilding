@@ -1,0 +1,63 @@
+{
+  "format": 1,
+  "games": {
+    "poe1": {
+      "dictionaries": {
+        "ja": {
+          "bytes": 5634761,
+          "cdnVersion": "3.30.0.9.2",
+          "coverage": {
+            "classes": 28,
+            "exactStats": 14183,
+            "gems": 1225,
+            "items": 7789,
+            "nodeNames": 3193,
+            "nodesById": 6433,
+            "statTemplates": 14877
+          },
+          "excludedMalformedLinks": {
+            "exactStats": 1,
+            "statTemplates": 0
+          },
+          "indexSha256": "acba52398aed46282a643b6478a3d74cc82d52de31330ca78ee89dae3997a61e",
+          "schemaVersion": 7,
+          "sha256": "f8ae46f57c83b2fdfd4a9c10b2bbfc54b19035feaefa5ef0713dd1ed20ffeb59",
+          "sources": [
+            "ggg-cdn"
+          ],
+          "unavailableSources": []
+        }
+      },
+      "treeVersion": "3_30"
+    },
+    "poe2": {
+      "dictionaries": {
+        "ja": {
+          "bytes": 7346249,
+          "cdnVersion": "1.0.0.4",
+          "coverage": {
+            "classes": 39,
+            "exactStats": 17170,
+            "gems": 1758,
+            "items": 6705,
+            "nodeNames": 3317,
+            "nodesById": 9693,
+            "statTemplates": 20992
+          },
+          "excludedMalformedLinks": {
+            "exactStats": 6,
+            "statTemplates": 3
+          },
+          "indexSha256": "5d467c0d5931f7c1703657437953725f7f6ec0f40a424e2b371f60562202c7a4",
+          "schemaVersion": 7,
+          "sha256": "8da42988aa3ecb1d7f754e4922578517578df3eeba6982fee8d1b0921944c639",
+          "sources": [
+            "ggg-cdn"
+          ],
+          "unavailableSources": []
+        }
+      },
+      "treeVersion": "1_0"
+    }
+  }
+}
