@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Filter, Gem, Grid2X2, Layers, Network, Search, Shield, Table2, X } from "lucide-react";
 import { api } from "../api";
+import { PobLoadMask } from "../components/PobLoadMask";
 import { useI18n } from "../i18n";
 import { useGameI18n } from "../gameI18n";
 import { applyDocumentSeo } from "../seoMeta";
@@ -157,7 +158,7 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
         <button aria-label={t("표","Table")} aria-pressed={table} onClick={()=>update("view","table")}><Table2 size={16}/></button></div>
     </div>
     <div className="db-results" ref={list} onScroll={hover.clear}>
-      {sourceError!=null?<ResourceError cause={sourceError} retry={category==="passives"?tree.retry:retryIndex}/>:!loaded?<p className="db-notice" role="status">{t("목록 로딩 중…","Loading entries…")}</p>:
+      {sourceError!=null?<ResourceError cause={sourceError} retry={category==="passives"?tree.retry:retryIndex}/>:!loaded?<PobLoadMask variant="section" label={t("DB 목록을 불러오는 중…","Loading DB entries…")}/>:
        !visible.length?<div className="db-notice">{t("조건에 맞는 항목이 없습니다.","No entries match these filters.")} <button onClick={clearFilters}>{t("필터 초기화","Reset filters")}</button></div>:
        table ? <table className="db-catalog-table"><thead><tr><th>{t("이름","Name")}</th><th>{t("유형","Type")}</th><th>{t("요구 Lv","Req. Lv")}</th><th>{t("이력","History")}</th></tr></thead>
         <tbody>{visible.map(r=><tr key={r.id} {...pointerProps(r)} className={id===r.id?"selected":""} onClick={e=>{if(!(e.target as Element).closest("a")&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey)select(r);}}>
@@ -178,7 +179,7 @@ export function DbCatalogue({game,category,id,params,address,compact,index,index
     <header className="db-detail-head"><div><small>{game==="poe1"?"PoE 1":"PoE 2"} · {title}</small><h2>{selected?name(selected):title}</h2></div>
       <button aria-label={t("목록으로","Back to list")} onClick={close}><X size={16}/><span>{t("닫기","Close")}</span></button></header>
     {category==="passives" && tree.error!=null ? <ResourceError cause={tree.error} retry={tree.retry}/> :
-      category==="passives" && !tree.data?<p role="status">{t("트리 로딩 중…","Loading tree…")}</p>:
+      category==="passives" && !tree.data?<PobLoadMask variant="compact" label={t("패시브 트리를 불러오는 중…","Loading passive tree…")}/>:
       <DbInspector game={game} category={category} id={id} pinned params={params} index={index} tree={tree.data} assets={atlas.data}
         assetError={atlas.error} retryAssets={atlas.retry} bridge={bridge} setOption={setOption}/>}
   </section>}

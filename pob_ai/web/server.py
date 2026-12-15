@@ -1001,7 +1001,7 @@ def create_app(
     # Coalesce cold league requests before they occupy the shared thread pool.
     league_requests = {game: asyncio.Lock() for game in ("poe1", "poe2")}
     clipboard = ItemClipboardNormalizer(bundle, static_db)
-    overlay = OverlayApi(auth, sessions, limits, clipboard)
+    overlay = OverlayApi(auth, sessions, limits, clipboard, comparisons)
     dist = ui_dist_dir or DEFAULT_UI_DIST
 
     def _attach_owner_cookie(

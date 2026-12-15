@@ -15,6 +15,7 @@ import {
   Shield,
 } from "lucide-react";
 import { api } from "../api";
+import { PobLoadMask } from "../components/PobLoadMask";
 import { translateCostStringKo, useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import type { GameId, TreeAssetManifest, TreeLayoutNode } from "../types";
@@ -714,7 +715,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
       {archive.error != null ? (
         <ResourceError cause={archive.error} retry={archive.retry} />
       ) : !archive.data ? (
-        <p role="status">{t("버전 기록 로딩 중…", "Loading version history…")}</p>
+        <PobLoadMask variant="section" label={t("패치 변경 이력을 불러오는 중…", "Loading patch history…")} />
       ) : (
         <>
           <section className="db-history-block db-snapshots-block">

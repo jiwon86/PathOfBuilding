@@ -2,6 +2,11 @@
 // PoE 2 인게임 내장 마켓(Shift+Alt+클릭) 잠금/완화 비교 조건 가이드 엔진.
 
 import type { ParsedClipboardItem, ParsedModLine } from "./itemClipboardParser";
+import {
+  evaluateCoreModRelativeStrength,
+  type OverlayAffixIndex,
+  type RelativeTierBracket,
+} from "./overlayAffixIndex.ts";
 
 export type ItemRoleAxis =
   | "unique_reference"
@@ -58,10 +63,14 @@ export interface ModNumericSpec {
 export interface ModValuationRow {
   id: string;
   mod: ParsedModLine;
+  /** 고급 복사에서 동일 `{ ... }` 접사 헤더에 속한 줄들을 하나로 묶는 식별자 */
+  headerId: string | null;
   signalKey: string | null;
   tagKo: string | null;
   tagEn: string | null;
   valueTier: ModValueTier;
+  /** 부위 기준 DB 어픽스 상대 강도 구간 (확정 불가·하이브리드·고유·일반 모호 시 null) */
+  relativeBracket: RelativeTierBracket | null;
   /** 거래소 필터 기본 체크 여부 */
   defaultChecked: boolean;
   /** 조절 가능한 가변 수치 스펙 (고정·불변 옵션이나 복합 모호 수치는 null -> 체크박스만 제공) */
@@ -305,21 +314,56 @@ const MOD_SIGNALS: ModSignal[] = [
   },
 ];
 
-function detectHighlights(mods: ParsedModLine[]) {
-  const out: ItemDecisionReport["highlights"] = [];
+function countLinesPerHeader(mods: readonly ParsedModLine[]): Map<string, number> {
+  const counts = new Map<string, number>();
   for (const mod of mods) {
+    if (!mod.headerId) continue;
+    counts.set(mod.headerId, (counts.get(mod.headerId) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function detectHighlights(
+  mods: ParsedModLine[],
+  parsed: ParsedClipboardItem,
+  affixIndex?: OverlayAffixIndex | null,
+): Array<
+  ItemDecisionReport["highlights"][number] & {
+    relativeBracket: RelativeTierBracket | null;
+  }
+> {
+  const headerCounts = countLinesPerHeader(mods);
+  const out: Array<
+    ItemDecisionReport["highlights"][number] & {
+      relativeBracket: RelativeTierBracket | null;
+    }
+  > = [];
+  for (const mod of mods) {
+    const isMultiLineAffix = Boolean(mod.headerId && (headerCounts.get(mod.headerId) ?? 0) > 1);
     for (const sig of MOD_SIGNALS) {
       if (!sig.re.test(mod.text)) continue;
       const topNum = mod.numbers.length > 0 ? Math.max(...mod.numbers.map((n) => Math.abs(n))) : 0;
       const isTierHigh = mod.tier != null && mod.tier <= 2;
-      const isHighValue =
-        isTierHigh || (sig.highValueThreshold != null ? topNum >= sig.highValueThreshold : false);
+      const relativeBracket =
+        parsed.rarity !== "unique"
+          ? evaluateCoreModRelativeStrength(affixIndex, {
+              category: parsed.category,
+              itemClassRaw: parsed.itemClassRaw,
+              signalKey: sig.key,
+              mod,
+              isMultiLineAffix,
+            })
+          : null;
+      const isHighValue = relativeBracket
+        ? relativeBracket.isTopBracket || (isTierHigh && !relativeBracket.isLowBracket)
+        : isTierHigh || (sig.highValueThreshold != null ? topNum >= sig.highValueThreshold : false);
       out.push({
         mod,
         tagKo: sig.tagKo,
         tagEn: sig.tagEn,
         key: sig.key,
         isHighValue,
+        relativeBracket,
       });
       break;
     }
@@ -497,7 +541,7 @@ function extractModNumericSpec(
 }
 
 function buildImplicitValuationRows(parsed: ParsedClipboardItem): ModValuationRow[] {
-  const highlights = detectHighlights(parsed.implicitMods);
+  const highlights = detectHighlights(parsed.implicitMods, parsed, null);
   const highlightByMod = new Map(highlights.map((h) => [h.mod, h]));
   return parsed.implicitMods.map((mod, i) => {
     const hl = highlightByMod.get(mod) ?? null;
@@ -506,10 +550,12 @@ function buildImplicitValuationRows(parsed: ParsedClipboardItem): ModValuationRo
     return {
       id: `imp-${i}`,
       mod,
+      headerId: mod.headerId,
       signalKey: hl?.key ?? null,
       tagKo: hl?.tagKo ?? null,
       tagEn: hl?.tagEn ?? null,
       valueTier: hasVariableRoll && (mod.rollPct ?? 0) >= 85 ? "core" : hl ? "useful" : "secondary",
+      relativeBracket: null,
       defaultChecked: parsed.rarity === "unique" && hasVariableRoll,
       numericSpec: valInfo.numericSpec,
       primaryValue: valInfo.primaryValue,
@@ -616,16 +662,23 @@ function scoreModForInitialFilter(
   }
 
   const highBonus = isHighValue ? 12 : 0;
+  const bracketBonus = row.relativeBracket
+    ? row.relativeBracket.isTopBracket
+      ? 8
+      : row.relativeBracket.isLowBracket
+        ? -8
+        : 0
+    : 0;
   const tierBonus = row.mod.tier != null ? Math.max(0, 12 - row.mod.tier) : 4;
   const rollBonus = row.mod.rollPct != null ? row.mod.rollPct / 40 : 1;
-  return base + highBonus + tierBonus + rollBonus;
+  return base + highBonus + bracketBonus + tierBonus + rollBonus;
 }
 
 /**
  * 가치 판정(marketVerdict)과 분리해 초기 거래소 검색에 자동 체크할 모드 ID를 산출한다.
- * - 고유: 고급 복사 검증된 80% 이상 / MAX 가변 롤만 최대 2개 (없으면 0개로 고유 바닥가 확인)
- * - 마법: 명시 옵션 1~2개 전부 선택 (티어 무관)
- * - 희귀: 무기 피해 옵션 우선·티어 무관·최대 3개 논리 스탯(하이브리드 동종 합산 쌍 포함) 선택, 0개 선택 방지
+ * - 고유: 고급 복사 검증된 가변 롤 전체 선택
+ * - 마법: 접사 헤더(Affix) 단위 최대 2개 선택(2줄 하이브리드 접두어 + 1줄 접미어일 때 접미어가 탈락하지 않음)
+ * - 희귀: 접사 헤더 단위 예산(최대 3개 논리 접사, 동종 물리% 합산 쌍 포함)으로 점수·선택하고 거래 필터는 효과 줄별로 반환
  */
 function selectInitialCheckedModIds(
   parsed: ParsedClipboardItem,
@@ -651,25 +704,41 @@ function selectInitialCheckedModIds(
   }
 
   if (parsed.rarity === "magic") {
-    return modRows.slice(0, 2).map((r) => r.id);
+    // 마법 장비는 최대 2개 접사(접두 1 + 접미 1)이므로 줄 수가 아니라 접사 헤더(headerId) 단위로 2개를 포함한다.
+    const selectedIds: string[] = [];
+    const seenUnits = new Set<string>();
+    for (const row of modRows) {
+      const unitKey = row.headerId ?? row.id;
+      if (!seenUnits.has(unitKey)) {
+        if (seenUnits.size >= 2) continue;
+        seenUnits.add(unitKey);
+      }
+      selectedIds.push(row.id);
+    }
+    return selectedIds;
   }
 
-  // 희귀(Rare): 우선순위 정렬 후 최대 3개 논리 그룹(최대 4줄) 선택, 이미 핵심/피해 옵션이 있으면 잡옵으로 채우지 않음
+  // 희귀(Rare): 우선순위 정렬 후 최대 3개 논리 접사 단위(동종 가산 쌍 포함 최대 4줄) 선택
   const isWeapon = WEAPON_CATEGORIES.has(parsed.category);
   const selectedIds: string[] = [];
   const selectedSet = new Set<string>();
+  const selectedHeaderIds = new Set<string>();
   let logicalGroups = 0;
 
   const trySelect = (row: ModValuationRow, maxGroups: number, maxRows: number) => {
     if (selectedSet.has(row.id) || selectedIds.length >= maxRows) return;
+    // 같은 하이브리드 접사 헤더의 두 번째 줄이나 동종 가산 쌍은 추가 논리 접사 예산을 소모하지 않는다.
+    const sameSelectedHeader = Boolean(row.headerId && selectedHeaderIds.has(row.headerId));
     const isPairedSibling =
       row.signalKey != null &&
       ADDITIVE_PAIRED_SIGNAL_KEYS.has(row.signalKey) &&
       modRows.some((other) => selectedSet.has(other.id) && other.signalKey === row.signalKey);
-    if (!isPairedSibling && logicalGroups >= maxGroups) return;
+    const consumesBudget = !sameSelectedHeader && !isPairedSibling;
+    if (consumesBudget && logicalGroups >= maxGroups) return;
     selectedSet.add(row.id);
     selectedIds.push(row.id);
-    if (!isPairedSibling) {
+    if (row.headerId) selectedHeaderIds.add(row.headerId);
+    if (consumesBudget) {
       logicalGroups += 1;
     }
     // 하이브리드 물리 피해 % + 단독 물리 피해 %처럼 동종 가산형 피해 옵션이 함께 있으면 쌍으로 묶어 합산 검색한다.
@@ -683,6 +752,7 @@ function selectInitialCheckedModIds(
         ) {
           selectedSet.add(sibling.id);
           selectedIds.push(sibling.id);
+          if (sibling.headerId) selectedHeaderIds.add(sibling.headerId);
         }
       }
     }
@@ -746,7 +816,11 @@ function selectInitialCheckedModIds(
 
 function buildModValuationRows(
   parsed: ParsedClipboardItem,
-  highlights: ItemDecisionReport["highlights"],
+  highlights: Array<
+    ItemDecisionReport["highlights"][number] & {
+      relativeBracket: RelativeTierBracket | null;
+    }
+  >,
 ): ModValuationRow[] {
   const highlightByMod = new Map(highlights.map((h) => [h.mod, h]));
   const rows: ModValuationRow[] = [];
@@ -754,6 +828,7 @@ function buildModValuationRows(
   for (let i = 0; i < parsed.explicitMods.length; i++) {
     const mod = parsed.explicitMods[i];
     const hl = highlightByMod.get(mod) ?? null;
+    const relativeBracket = hl?.relativeBracket ?? null;
     const valInfo = extractModNumericSpec(mod, parsed);
     const hasVariableRoll = Boolean(valInfo.numericSpec?.hasExactRange);
 
@@ -768,6 +843,8 @@ function buildModValuationRows(
       }
     } else if (hl?.isHighValue || (mod.tier != null && mod.tier <= 2) || mod.isFractured) {
       valueTier = "core";
+    } else if (relativeBracket?.isLowBracket) {
+      valueTier = "low";
     } else if (hl) {
       valueTier = mod.tier != null && mod.tier >= 6 ? "low" : "useful";
     } else if (mod.tier != null && mod.tier >= 6) {
@@ -779,10 +856,12 @@ function buildModValuationRows(
     rows.push({
       id: `exp-${i}`,
       mod,
+      headerId: mod.headerId,
       signalKey: hl?.key ?? null,
       tagKo: hl?.tagKo ?? null,
       tagEn: hl?.tagEn ?? null,
       valueTier,
+      relativeBracket,
       defaultChecked: false,
       numericSpec: valInfo.numericSpec,
       primaryValue: valInfo.primaryValue,
@@ -806,10 +885,13 @@ function buildModValuationRows(
  */
 export function evaluateItemDecision(
   parsed: ParsedClipboardItem,
-  opts?: { lockedResistances?: ResistElement[] },
+  opts?: {
+    lockedResistances?: ResistElement[];
+    affixIndex?: OverlayAffixIndex | null;
+  },
 ): ItemDecisionReport {
   const lockedResSet = new Set<ResistElement>(opts?.lockedResistances ?? []);
-  const highlights = detectHighlights(parsed.explicitMods);
+  const highlights = detectHighlights(parsed.explicitMods, parsed, opts?.affixIndex);
   const highValueHighlights = highlights.filter((h) => h.isHighValue);
   const rollSummary = summarizeRolls(parsed);
   const implicitRows = buildImplicitValuationRows(parsed);
@@ -1124,8 +1206,17 @@ export function evaluateItemDecision(
     priority: "high",
   });
 
-  // 잠금 3: 핵심 고가치 옵션 최대 2개 잠금
-  const topLockedMods = (highValueHighlights.length > 0 ? highValueHighlights : highlights).slice(0, 2);
+  // 잠금 3: 핵심 고가치 옵션 최대 2개 잠금 (동일 하이브리드 접사 헤더는 1건으로 중복 제거)
+  const lockPool = highValueHighlights.length > 0 ? highValueHighlights : highlights;
+  const topLockedMods: typeof lockPool = [];
+  const seenLockHeaders = new Set<string>();
+  for (const h of lockPool) {
+    const unitKey = h.mod.headerId ?? h.mod.raw;
+    if (seenLockHeaders.has(unitKey)) continue;
+    seenLockHeaders.add(unitKey);
+    topLockedMods.push(h);
+    if (topLockedMods.length >= 2) break;
+  }
   for (const h of topLockedMods) {
     lockedFilters.push({
       id: `mod_${h.key}`,
@@ -1203,9 +1294,17 @@ export function evaluateItemDecision(
       : "If 0 listings appear, step down only the minimum item level bracket.",
   ];
 
-  // 5) 희귀·마법·일반 아이템의 시세/처분 판정 등급 산출
-  const coreRowCount = modRows.filter((r) => r.valueTier === "core").length;
-  const usefulRowCount = modRows.filter((r) => r.valueTier === "core" || r.valueTier === "useful").length;
+  // 5) 희귀·마법·일반 아이템의 시세/처분 판정 등급 산출 (다중 줄 하이브리드 접사는 1개 접사로 집계)
+  const coreUnitKeys = new Set(
+    modRows.filter((r) => r.valueTier === "core").map((r) => r.headerId ?? r.id),
+  );
+  const usefulUnitKeys = new Set(
+    modRows
+      .filter((r) => r.valueTier === "core" || r.valueTier === "useful")
+      .map((r) => r.headerId ?? r.id),
+  );
+  const coreRowCount = coreUnitKeys.size;
+  const usefulRowCount = usefulUnitKeys.size;
   const confirmedTiers = parsed.explicitMods.map((m) => m.tier).filter((n): n is number => n != null);
   const allLowTier = confirmedTiers.length >= 2 && confirmedTiers.every((t) => t >= 6);
   const lowLevelItem = parsed.itemLevel != null && parsed.itemLevel < 55;

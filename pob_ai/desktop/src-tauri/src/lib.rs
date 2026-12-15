@@ -29,7 +29,6 @@ use security::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use trade_client::{TradeClient, TradeSearchOutcome, TradeSearchRequest};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -44,6 +43,8 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{oneshot, Mutex};
+use trade_client::craft::{CraftUpsideOutcome, CraftUpsideRequest};
+use trade_client::{TradeClient, TradeSearchOutcome, TradeSearchRequest};
 use url::Url;
 
 const OVERLAY_LABEL: &str = "overlay";
@@ -1065,11 +1066,19 @@ async fn overlay_lookup_economy(
     kind: String,
     base: Option<String>,
     corrupted: Option<bool>,
+    league: Option<String>,
 ) -> Result<Value, String> {
     ensure_overlay_window(&window)?;
     state
         .api
-        .lookup_economy(&game, &name, &kind, base.as_deref(), corrupted)
+        .lookup_economy(
+            &game,
+            &name,
+            &kind,
+            base.as_deref(),
+            corrupted,
+            league.as_deref(),
+        )
         .await
 }
 
@@ -1081,6 +1090,16 @@ async fn overlay_get_leagues(
 ) -> Result<Value, String> {
     ensure_overlay_window(&window)?;
     state.api.get_economy_leagues(&game).await
+}
+
+#[tauri::command]
+async fn overlay_get_db_affixes(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    game: String,
+) -> Result<Value, String> {
+    ensure_overlay_window(&window)?;
+    state.api.get_db_affixes(&game).await
 }
 
 #[tauri::command]
@@ -1137,6 +1156,33 @@ async fn overlay_trade_search(
 ) -> Result<TradeSearchOutcome, String> {
     ensure_overlay_window(&window)?;
     Ok(state.trade.search_live(&state.api, &request).await)
+}
+
+#[tauri::command]
+async fn overlay_get_craft_candidates(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    game: String,
+    league: String,
+    raw: String,
+    lang: String,
+) -> Result<Value, String> {
+    ensure_overlay_window(&window)?;
+    let raw = validate_poe_clipboard(&raw)?;
+    state
+        .trade
+        .get_craft_candidates(&state.api, &game, &league, &raw, &lang)
+        .await
+}
+
+#[tauri::command]
+async fn overlay_search_trade_craft_upside(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    request: CraftUpsideRequest,
+) -> Result<CraftUpsideOutcome, String> {
+    ensure_overlay_window(&window)?;
+    Ok(state.trade.search_trade_craft_upside(&request).await)
 }
 
 #[tauri::command]
@@ -1748,9 +1794,12 @@ pub fn run() {
             overlay_set_hotkey_recording,
             overlay_lookup_economy,
             overlay_get_leagues,
+            overlay_get_db_affixes,
             overlay_resolve_item_icon,
             overlay_open_trade_url,
             overlay_trade_search,
+            overlay_get_craft_candidates,
+            overlay_search_trade_craft_upside,
             overlay_compare_slots,
             overlay_start_google_login,
             overlay_cancel_google_login,

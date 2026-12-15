@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useGameI18n } from "../gameI18n";
+import { PobLoadMask } from "../components/PobLoadMask";
 import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import { affixesPath, readAffixes, useDbResource } from "./data";
@@ -867,9 +868,10 @@ export function DbAffixesView({ game, version, params, navigate }: Props) {
           {resource.error != null ? (
             <ResourceError cause={resource.error} retry={resource.retry} />
           ) : (
-            <div className="db-notice" role="status">
-              {t("어픽스 크래프팅 데이터를 불러오는 중...", "Loading affix crafting data...")}
-            </div>
+            <PobLoadMask
+              variant="section"
+              label={t("어픽스 크래프팅 데이터를 불러오는 중…", "Loading affix crafting data…")}
+            />
           )}
         </div>
       </section>

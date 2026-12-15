@@ -13,12 +13,21 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from pob_ai.engine import EngineError
+
 from .auth_api import GoogleAuthController, pkce_challenge
 from .auth_store import UserRecord
 from .db_store import DbUnavailableError
-from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
+from .http_policy import (
+    ClientLimits,
+    ItemComparisonBudget,
+    JsonBodyError,
+    read_json_body,
+    same_origin,
+)
 from .i18n_bundle import I18nBundleError
 from .item_clipboard_normalizer import ItemClipboardNormalizer
+from .overlay_craft_upside import craft_candidates, unsupported_result
 from .overlay_store import OverlayDevice, OverlayError, OverlayLogin
 from .sessions import WebSessionManager
 
@@ -134,12 +143,14 @@ class OverlayApi:
         sessions: WebSessionManager,
         limits: ClientLimits,
         clipboard: ItemClipboardNormalizer,
+        comparisons: ItemComparisonBudget,
     ) -> None:
         self.auth = auth
         self.store = auth.store.overlay
         self.sessions = sessions
         self.limits = limits
         self.clipboard = clipboard
+        self.comparisons = comparisons
 
     async def trade_normalize(self, request: Request) -> JSONResponse:
         if limited := self.limits.check(request, "trade_normalize"):
@@ -165,6 +176,76 @@ class OverlayApi:
         if item is None:
             raise OverlayError("item_unresolved", "아이템을 식별할 수 없습니다", 422)
         return _response(item)
+
+    async def craft_candidates(self, request: Request) -> JSONResponse:
+        _native(request)
+        return await self._run_craft_candidates(request)
+
+    async def web_craft_candidates(self, request: Request) -> JSONResponse:
+        # 웹 브라우저 모달 전용 동출처 읽기 전용 경로(네이티브 /api/overlay/craft-candidates 보안 경계 유지)
+        scheme = "https" if self.auth.public_mode else self.limits.scheme(request)
+        origins = request.headers.getlist("origin")
+        if not same_origin(request, scheme) or len(origins) != 1:
+            raise OverlayError("invalid_origin", "동일한 출처에서 요청해 주세요", 403)
+        return await self._run_craft_candidates(request)
+
+    async def _run_craft_candidates(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "craft_candidates"):
+            return limited
+        body = await _body(request, {"game", "league", "raw", "lang"}, limit=8192)
+        game, raw, lang = body.get("game"), body.get("raw"), body.get("lang")
+        league = _text(body.get("league"))
+        if (
+            game not in ("poe1", "poe2")
+            or lang not in ("ko", "en")
+            or not isinstance(raw, str)
+            or not raw.strip()
+            or re.search(r"[\ud800-\udfff]", raw)
+        ):
+            raise OverlayError(
+                "invalid_request", "아이템과 리그 정보를 확인해 주세요", 400
+            )
+        if game != "poe2":
+            return _response(
+                unsupported_result(
+                    game,
+                    league,
+                    "현재 PoE 2 장비만 지원합니다."
+                    if lang == "ko"
+                    else "Only PoE 2 equipment is supported.",
+                )
+            )
+        peer = self.limits.peer(request)
+
+        def read() -> dict[str, Any]:
+            # Keep the reservation until the worker finishes, even on disconnect.
+            with self.comparisons.admit(f"craft:{peer}", peer, None) as admitted:
+                if not admitted:
+                    raise OverlayError("server_busy", "다른 비교가 진행 중입니다", 503)
+                item = self.clipboard.normalize_affix_item(game, raw)
+                if item is None:
+                    return unsupported_result(
+                        game,
+                        league,
+                        "고급 복사한 희귀 장비의 기존 접사를 확인할 수 없습니다."
+                        if lang == "ko"
+                        else "Cannot verify the rare item's advanced modifier details.",
+                    )
+                with self.sessions.standalone_craft_engine("poe2") as engine:
+                    return craft_candidates(
+                        game=game, league=league, lang=lang, item=item, engine=engine
+                    )
+
+        try:
+            return _response(await asyncio.to_thread(read))
+        except (DbUnavailableError, I18nBundleError) as exc:
+            raise OverlayError(
+                "dictionary_unavailable", "아이템 사전을 불러올 수 없습니다", 503
+            ) from exc
+        except EngineError as exc:
+            raise OverlayError(
+                "engine_unavailable", "접사 후보를 확인할 수 없습니다", 503
+            ) from exc
 
     def _origin(self, request: Request) -> str:
         configured = self.auth.config.public_origin
@@ -487,6 +568,14 @@ class OverlayApi:
 
     def routes(self) -> list[Route]:
         return [
+            Route(
+                "/api/overlay/craft-candidates", self.craft_candidates, methods=["POST"]
+            ),
+            Route(
+                "/api/items/craft-candidates",
+                self.web_craft_candidates,
+                methods=["POST"],
+            ),
             Route(
                 "/api/overlay/trade-normalize", self.trade_normalize, methods=["POST"]
             ),

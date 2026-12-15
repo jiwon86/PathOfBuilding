@@ -24,6 +24,11 @@ import {
 } from "../overlay/itemClipboardParser";
 import { evaluateItemDecision, type ResistElement } from "../overlay/itemDecisionRules";
 import {
+  buildOverlayAffixIndex,
+  type OverlayAffixIndex,
+} from "../overlay/overlayAffixIndex";
+import { readAffixes } from "../db/data";
+import {
   ItemDecisionCard,
   SlotImpactGrid,
   fmtSlotDeltaLine,
@@ -261,8 +266,9 @@ const CompareItemColumn: React.FC<{
   );
 };
 
-// 게임별 현재 활성 리그 캐시(실패 시 null은 캐시하지 않아 다음 열기에서 재시도 가능)
+// 게임별 현재 활성 리그 및 DB 어픽스 인덱스 캐시(실패 시 null은 캐시하지 않아 다음 열기에서 재시도 가능)
 const activeLeagueCache: Partial<Record<GameId, string>> = {};
+const webAffixIndexCache: Partial<Record<GameId, OverlayAffixIndex>> = {};
 
 interface Props {
   state: BuildState;
@@ -308,6 +314,9 @@ export const ItemCompareModal: React.FC<Props> = ({
   const [activeLeague, setActiveLeague] = useState<string | null>(
     () => activeLeagueCache[state.game] ?? null,
   );
+  const [capturedAffixIndex, setCapturedAffixIndex] = useState<OverlayAffixIndex | null>(
+    () => webAffixIndexCache[state.game] ?? null,
+  );
 
   const requestSeq = useRef(0);
   const economySeq = useRef(0);
@@ -343,8 +352,8 @@ export const ItemCompareModal: React.FC<Props> = ({
   }, [state.stats, slotsResult, result?.slot]);
 
   const decision = useMemo(
-    () => (parsed ? evaluateItemDecision(parsed, { lockedResistances }) : null),
-    [parsed, lockedResistances],
+    () => (parsed ? evaluateItemDecision(parsed, { lockedResistances, affixIndex: capturedAffixIndex }) : null),
+    [parsed, lockedResistances, capturedAffixIndex],
   );
 
   const modDiff = useMemo(
@@ -371,6 +380,24 @@ export const ItemCompareModal: React.FC<Props> = ({
       })
       .catch(() => {
         if (!ctrl.signal.aborted) setActiveLeague(null);
+      });
+    return () => ctrl.abort();
+  }, [state.game]);
+
+  // 웹 모달에서도 DB 어픽스(40~66KB)를 백그라운드 사전 캐시해 다음 붙여넣기부터 부위별 상대 강도 판정을 활성화한다.
+  useEffect(() => {
+    if (webAffixIndexCache[state.game]) return;
+    const ctrl = new AbortController();
+    void readAffixes(state.game, ctrl.signal)
+      .then((data) => {
+        if (ctrl.signal.aborted) return;
+        const built = buildOverlayAffixIndex(data);
+        if (built && built.game === state.game) {
+          webAffixIndexCache[state.game] = built;
+        }
+      })
+      .catch(() => {
+        // 사전 캐시 실패 시 기본 규칙으로 안전 폴백
       });
     return () => ctrl.abort();
   }, [state.game]);
@@ -460,6 +487,7 @@ export const ItemCompareModal: React.FC<Props> = ({
   const startPriceCheck = useCallback(
     (itemText: string) => {
       const trimmed = itemText.trim();
+      setCapturedAffixIndex(webAffixIndexCache[state.game] ?? null);
       setText(itemText);
       requestSeq.current += 1;
       setLoading(false);
@@ -487,7 +515,7 @@ export const ItemCompareModal: React.FC<Props> = ({
       void fetchEconomy(itemParsed);
       void fetchItemIcon(itemParsed);
     },
-    [fetchEconomy, fetchItemIcon],
+    [state.game, fetchEconomy, fetchItemIcon],
   );
 
   // 온디맨드 내 빌드 비교: 유저가 [내 빌드 장착 비교] 탭/버튼을 클릭할 때만 호출한다.
@@ -841,6 +869,7 @@ export const ItemCompareModal: React.FC<Props> = ({
               activeLeague={activeLeague}
               economy={economyState}
               hideSlotGrid
+              onLoadCraftCandidates={api.getCraftCandidates}
             />
           )}
 

@@ -42,9 +42,224 @@
       href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css"
       rel="stylesheet"
     />
+    <style id="pob-boot-style">
+      #pob-boot-mask {
+        display: none;
+      }
+      html.pob-js-boot {
+        background: #070709;
+      }
+      html.pob-js-boot #pob-boot-mask {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 28px 20px;
+        background:
+          radial-gradient(ellipse 64% 48% at 50% 42%, rgba(188, 142, 68, 0.13), rgba(13, 12, 17, 0.96) 56%, #070709 100%),
+          #070709;
+        color: #ece3d2;
+        font-family: "Pretendard", "Malgun Gothic", "Segoe UI", system-ui, sans-serif;
+        user-select: none;
+        opacity: 1;
+        transition: opacity 0.2s ease-out;
+      }
+      html.pob-js-boot-exit #pob-boot-mask {
+        opacity: 0;
+        pointer-events: none;
+      }
+      .pbm-inner {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        text-align: center;
+      }
+      .pbm-stage {
+        position: relative;
+        width: 126px;
+        height: 126px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .pbm-aura {
+        position: absolute;
+        inset: -16px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(226, 178, 92, 0.28) 0%, rgba(190, 140, 56, 0.12) 44%, transparent 72%);
+        animation: pbm-aura 2.6s ease-in-out infinite;
+      }
+      .pbm-ring-outer {
+        position: absolute;
+        inset: 0;
+        border-radius: 50%;
+        border: 1px dashed rgba(212, 174, 102, 0.34);
+        animation: pbm-cw 18s linear infinite;
+      }
+      .pbm-ring-arc {
+        position: absolute;
+        inset: 5px;
+        border-radius: 50%;
+        border: 2px solid rgba(208, 168, 94, 0.14);
+        border-top-color: #f3d796;
+        border-right-color: rgba(232, 192, 112, 0.56);
+        box-shadow: 0 0 14px rgba(232, 186, 94, 0.24);
+        animation: pbm-ccw 1.65s cubic-bezier(0.45, 0.12, 0.55, 0.88) infinite;
+      }
+      .pbm-medallion {
+        position: relative;
+        width: 102px;
+        height: 102px;
+        border-radius: 50%;
+        overflow: hidden;
+        background: #08070b;
+        border: 1px solid rgba(218, 178, 104, 0.54);
+        box-shadow:
+          0 12px 30px rgba(0, 0, 0, 0.82),
+          inset 0 0 18px rgba(0, 0, 0, 0.72),
+          inset 0 1px 0 rgba(250, 228, 176, 0.26);
+      }
+      .pbm-emblem {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: center;
+        transform: scale(1.06);
+        animation: pbm-breathe 3.2s ease-in-out infinite;
+      }
+      .pbm-sheen {
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(
+          118deg,
+          transparent 28%,
+          rgba(246, 218, 152, 0.14) 46%,
+          rgba(255, 240, 198, 0.34) 50%,
+          rgba(246, 218, 152, 0.12) 54%,
+          transparent 72%
+        );
+        transform: translateX(-130%);
+        animation: pbm-sheen 2.4s ease-in-out infinite;
+      }
+      .pbm-brand {
+        font-family: "Cinzel", "Times New Roman", Georgia, serif;
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: 0.24em;
+        text-indent: 0.24em;
+        color: #f4dfb0;
+        text-shadow: 0 2px 12px rgba(212, 166, 74, 0.34);
+      }
+      .pbm-track {
+        position: relative;
+        width: 196px;
+        height: 2.5px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+        overflow: hidden;
+      }
+      .pbm-bar {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 44%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, transparent 0%, #c89c4e 25%, #fae4af 55%, #c89c4e 85%, transparent 100%);
+        animation: pbm-bar 1.45s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+      }
+      @keyframes pbm-aura {
+        0%, 100% { opacity: 0.72; transform: scale(0.95); }
+        50% { opacity: 1; transform: scale(1.06); }
+      }
+      @keyframes pbm-cw {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      @keyframes pbm-ccw {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(-360deg); }
+      }
+      @keyframes pbm-breathe {
+        0%, 100% { transform: scale(1.05); }
+        50% { transform: scale(1.1); }
+      }
+      @keyframes pbm-sheen {
+        0%, 22% { transform: translateX(-130%); }
+        66%, 100% { transform: translateX(130%); }
+      }
+      @keyframes pbm-bar {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(250%); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .pbm-aura, .pbm-ring-outer, .pbm-ring-arc, .pbm-emblem, .pbm-sheen, .pbm-bar {
+          animation: none;
+        }
+        .pbm-bar {
+          width: 60%;
+          left: 20%;
+          transform: none;
+        }
+      }
+    </style>
+    <script>
+      (function () {
+        var doc = document.documentElement;
+        doc.classList.add("pob-js-boot");
+        var done = false;
+        var timer = 0;
+        function cleanup() {
+          doc.classList.remove("pob-js-boot", "pob-js-boot-exit");
+          var mask = document.getElementById("pob-boot-mask");
+          if (mask && mask.parentNode) mask.parentNode.removeChild(mask);
+          var style = document.getElementById("pob-boot-style");
+          if (style && style.parentNode) style.parentNode.removeChild(style);
+        }
+        function hide(instant) {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          window.removeEventListener("error", onErr);
+          window.removeEventListener("unhandledrejection", onErr);
+          if (instant) {
+            cleanup();
+            return;
+          }
+          doc.classList.add("pob-js-boot-exit");
+          setTimeout(cleanup, 220);
+        }
+        function onErr() {
+          hide(true);
+        }
+        window.__pobDismissBootMask = hide;
+        window.addEventListener("error", onErr);
+        window.addEventListener("unhandledrejection", onErr);
+        timer = setTimeout(function () {
+          hide(true);
+        }, 6000);
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
+    <div id="pob-boot-mask" aria-hidden="true">
+      <div class="pbm-inner">
+        <div class="pbm-stage">
+          <span class="pbm-aura"></span>
+          <span class="pbm-ring-outer"></span>
+          <span class="pbm-ring-arc"></span>
+          <div class="pbm-medallion">
+            <img src="/src/assets/brand/pob-emblem.webp" alt="" class="pbm-emblem" draggable="false" />
+            <span class="pbm-sheen"></span>
+          </div>
+        </div>
+        <div class="pbm-brand">POB AGENT</div>
+        <div class="pbm-track"><span class="pbm-bar"></span></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

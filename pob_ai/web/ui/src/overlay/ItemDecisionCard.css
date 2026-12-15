@@ -1,6 +1,6 @@
 /* 웹(pobagent.com) 시세 판단 모달과 Tauri 2 경량 오버레이 공용 스타일
  * 좌측: 인게임 원본 PoE 아이템 툴팁 (아트워크 + 중앙 대칭 정렬 + 가변 롤 슬라이더/동일 규격 입력 + 서사)
- * 우측: 중첩 박스·장식 칩 없는 3단 헤어라인 시세·검색 초안 패널 */
+ * 우측: 시세 및 거래소 검색 조건 패널 */
 
 .ov-studio {
   display: grid;
@@ -11,7 +11,7 @@
 }
 
 .ov-studio.has-art {
-  grid-template-columns: minmax(460px, 1.24fr) minmax(320px, 0.84fr);
+  grid-template-columns: minmax(480px, 1.26fr) minmax(320px, 0.84fr);
 }
 
 .ov-studio.is-compact {
@@ -27,6 +27,11 @@
   .ov-studio,
   .ov-studio.has-art {
     grid-template-columns: 1fr;
+  }
+
+  /* 좁은 데스크톱 창에서도 실시간 매물을 툴팁보다 먼저 보여 준다. */
+  .ov-studio.has-live-trade .ov-market-panel {
+    order: -1;
   }
 }
 
@@ -372,9 +377,123 @@
   transition: background 0.12s, border-color 0.12s;
 }
 
+/* 티어 전용 컬럼: 체크박스(20px) 바로 우측에 고정 58px 티어 열을 배치해 세로 스캔성을 높인다 */
+.ov-tt-mod-row.has-tier-col {
+  grid-template-columns: 20px 58px minmax(0, 1fr);
+}
+
+.ov-tt-mod-row.has-tier-col .ov-tt-control-grid {
+  max-width: 304px;
+  gap: 8px;
+}
+
+.ov-tt-mod-row.has-tier-col .ov-roll-slider-wrap {
+  grid-template-columns: minmax(56px, auto) minmax(42px, 1fr) 30px;
+  gap: 5px;
+}
+
 .ov-tt-mod-balance {
   display: block;
   width: 20px;
+}
+
+/* 체크박스 바로 우측 고정 티어 컬럼 */
+.ov-tt-tier-col {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 58px;
+  min-width: 58px;
+  flex-shrink: 0;
+}
+
+.ov-tt-tier-col.is-empty {
+  visibility: hidden;
+}
+
+.ov-tt-tier-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 2px 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(158, 149, 136, 0.24);
+  background: rgba(158, 149, 136, 0.08);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  color: #b7afa0;
+}
+
+.ov-tt-tier-badge.side-prefix {
+  color: #8ab0f0;
+  background: rgba(110, 152, 232, 0.1);
+  border-color: rgba(110, 152, 232, 0.24);
+}
+
+.ov-tt-tier-badge.side-suffix {
+  color: #dbb572;
+  background: rgba(219, 181, 114, 0.1);
+  border-color: rgba(219, 181, 114, 0.24);
+}
+
+.ov-tt-tier-badge.is-fractured {
+  color: #d9c082;
+  background: rgba(199, 177, 119, 0.13);
+  border-color: rgba(199, 177, 119, 0.34);
+}
+
+.ov-tt-tier-badge.is-fractured-explicit {
+  color: #9ec0f6;
+  background: rgba(110, 152, 232, 0.14);
+  border-color: rgba(199, 177, 119, 0.44);
+  border-style: dashed;
+}
+
+.ov-tt-tier-badge.is-toggleable {
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.ov-tt-tier-badge.is-toggleable:hover {
+  filter: brightness(1.14);
+}
+
+.ov-tt-tier-badge.is-desecrated {
+  color: #cfa4eb;
+  background: rgba(186, 134, 224, 0.13);
+  border-color: rgba(186, 134, 224, 0.32);
+}
+
+.ov-tt-tier-badge.is-crafted {
+  color: #b4b4ff;
+  background: rgba(155, 160, 245, 0.1);
+  border-color: rgba(155, 160, 245, 0.24);
+}
+
+.ov-tt-tier-side {
+  opacity: 0.9;
+}
+
+.ov-tt-tier-num {
+  font-weight: 700;
+}
+
+.ov-tt-tier-num.is-t1 {
+  color: #f7df9d;
+  font-weight: 800;
+}
+
+.ov-tt-tier-num.is-t2 {
+  color: #ebd8b4;
+  font-weight: 700;
 }
 
 .ov-tt-mod-row:hover {
@@ -437,21 +556,6 @@
 
 .ov-tt-mod-text.is-rune {
   color: #e4c678;
-}
-
-.ov-tt-meta-txt {
-  margin-left: 6px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #9e9588;
-}
-
-.ov-tt-meta-txt.side-prefix {
-  color: #8ab0f0;
-}
-
-.ov-tt-meta-txt.side-suffix {
-  color: #dbb572;
 }
 
 /* 롤 슬라이더: 복합 범위(51–64 ~ 77–98)도 겹치지 않도록 최소 78px 확보 + 가변 트랙 + 고정 우측 % (34px) */
@@ -679,7 +783,7 @@
 }
 
 /* ============================================================
-   2. 우측: 중첩 박스 없는 정갈한 3단 헤어라인 시세·검색 초안 패널
+   2. 우측 시세 및 거래소 검색 조건 패널
    ============================================================ */
 
 .ov-market-panel {
@@ -1259,6 +1363,45 @@
   color: #f3a1a1;
 }
 
+.ov-live-unmapped-banner,
+.ov-live-blocked-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: rgba(206, 146, 52, 0.13);
+  border: 1px solid rgba(218, 165, 76, 0.44);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ov-live-unmapped-head {
+  font-weight: 700;
+  color: #f2cf8c;
+}
+
+.ov-live-unmapped-list {
+  color: #d6c5a3;
+  word-break: keep-all;
+}
+
+.ov-live-broad-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  border-color: rgba(218, 165, 76, 0.52);
+  background: rgba(186, 134, 48, 0.2);
+  color: #f7dfaf;
+}
+
+.ov-live-broad-btn:hover:not(:disabled) {
+  background: rgba(186, 134, 48, 0.34);
+  border-color: #dfba70;
+}
+
 .ov-live-list {
   display: flex;
   flex-direction: column;
@@ -1353,6 +1496,689 @@
   font-size: 10.5px;
   line-height: 1.4;
   color: #8f8679;
+}
+
+/* 빈 접사 크래프팅 도박 잠재력 카드 (엑잘 슬램 오라 + 3단 KPI 그리드) */
+.ov-craft-section {
+  padding-top: 10px;
+}
+
+.ov-craft-card {
+  border-radius: 5px;
+  border: 1px solid rgba(212, 166, 74, 0.38);
+  background:
+    radial-gradient(circle at 0% 0%, rgba(218, 164, 58, 0.14), transparent 58%),
+    linear-gradient(180deg, rgba(28, 22, 14, 0.72), rgba(12, 11, 16, 0.94));
+  box-shadow: inset 0 1px 0 rgba(242, 209, 134, 0.12);
+  overflow: hidden;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+
+.ov-craft-card:hover {
+  border-color: rgba(232, 188, 96, 0.56);
+}
+
+.ov-craft-card.is-open {
+  border-color: rgba(226, 181, 88, 0.52);
+  box-shadow:
+    inset 0 1px 0 rgba(242, 209, 134, 0.16),
+    0 6px 20px rgba(0, 0, 0, 0.36);
+}
+
+.ov-craft-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 11px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ov-craft-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.ov-craft-hero-orb {
+  display: block;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  object-fit: contain;
+  filter: drop-shadow(0 0 8px rgba(232, 184, 78, 0.42));
+}
+
+.ov-craft-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ov-craft-title {
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: #f6df9f;
+  line-height: 1.25;
+}
+
+.ov-craft-subtitle {
+  font-size: 10.5px;
+  color: #b7ac99;
+  line-height: 1.32;
+  word-break: keep-all;
+}
+
+.ov-craft-banner-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ov-craft-open-pill {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(212, 166, 74, 0.14);
+  border: 1px solid rgba(212, 166, 74, 0.32);
+  font-size: 10px;
+  font-weight: 700;
+  color: #ebd08c;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-craft-cta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #f2d99b;
+  white-space: nowrap;
+}
+
+.ov-craft-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 11px 10px;
+  border-top: 1px solid rgba(212, 166, 74, 0.18);
+  padding-top: 9px;
+}
+
+.ov-craft-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+.ov-craft-summary-left {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ov-craft-synergy-pill {
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  border: 1px solid rgba(200, 165, 103, 0.3);
+  background: rgba(200, 165, 103, 0.1);
+  color: #e6cb94;
+  white-space: nowrap;
+}
+
+.ov-craft-synergy-pill.syn-caster {
+  border-color: rgba(114, 158, 240, 0.36);
+  background: rgba(114, 158, 240, 0.12);
+  color: #a9c8f8;
+}
+
+.ov-craft-synergy-pill.syn-attack {
+  border-color: rgba(232, 146, 98, 0.38);
+  background: rgba(232, 146, 98, 0.12);
+  color: #f3bc9b;
+}
+
+.ov-craft-synergy-pill.syn-minion {
+  border-color: rgba(176, 134, 232, 0.38);
+  background: rgba(176, 134, 232, 0.12);
+  color: #d6b6f6;
+}
+
+.ov-craft-scan-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: rgba(10, 10, 14, 0.62);
+  border: 1px solid rgba(212, 166, 74, 0.22);
+}
+
+.ov-craft-scan-info {
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.ov-craft-scan-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: #b4ab9a;
+  word-break: keep-all;
+}
+
+.ov-craft-scan-status.is-live {
+  color: #f4dfae;
+  font-weight: 600;
+}
+
+.ov-craft-scan-status.is-done {
+  color: #8ce2a4;
+  font-weight: 600;
+}
+
+.ov-craft-scan-status.is-warn {
+  color: #f0ca7a;
+}
+
+.ov-craft-scan-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11px;
+  font-weight: 700;
+  border-color: rgba(226, 181, 88, 0.56);
+  background: linear-gradient(180deg, rgba(218, 170, 72, 0.24), rgba(164, 120, 40, 0.18));
+  color: #fae6b0;
+  white-space: nowrap;
+}
+
+.ov-craft-scan-btn:hover:not(:disabled) {
+  border-color: rgba(246, 206, 118, 0.8);
+  background: linear-gradient(180deg, rgba(232, 184, 84, 0.32), rgba(182, 134, 46, 0.24));
+}
+
+.ov-craft-scan-btn.is-stop {
+  border-color: rgba(224, 104, 104, 0.55);
+  background: rgba(208, 78, 78, 0.16);
+  color: #f7b0b0;
+}
+
+.ov-craft-verified-meta {
+  font-size: 11px;
+  color: #a89f8f;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-craft-cost-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 3px;
+  background: rgba(8, 8, 12, 0.72);
+  border: 1px solid rgba(212, 166, 74, 0.28);
+  font-size: 11px;
+  color: #f0dfb5;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-craft-cost-k {
+  color: #9f9686;
+  font-weight: 600;
+}
+
+.ov-craft-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 7px 9px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  font-size: 11px;
+  line-height: 1.42;
+  color: #c2b9a8;
+  word-break: keep-all;
+}
+
+.ov-craft-note.is-warn {
+  background: rgba(212, 155, 56, 0.11);
+  border-color: rgba(212, 155, 56, 0.36);
+  color: #f0ca7a;
+}
+
+.ov-craft-note.is-error {
+  background: rgba(208, 78, 78, 0.12);
+  border-color: rgba(208, 78, 78, 0.36);
+  color: #f3a1a1;
+}
+
+.ov-craft-fix-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 10.5px;
+  border-color: rgba(232, 184, 78, 0.45);
+  color: #f4dfae;
+  white-space: nowrap;
+}
+
+.ov-craft-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ov-craft-item {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: 4px;
+  background: rgba(9, 9, 13, 0.86);
+  border: 1px solid rgba(200, 165, 103, 0.22);
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.ov-craft-item:hover {
+  border-color: rgba(222, 182, 98, 0.4);
+}
+
+.ov-craft-item.is-hit-pos {
+  border-color: rgba(102, 206, 136, 0.42);
+}
+
+.ov-craft-item.is-hit-neg {
+  border-color: rgba(226, 114, 114, 0.38);
+}
+
+.ov-craft-item.is-top-winner {
+  border-color: rgba(240, 198, 104, 0.64);
+  background:
+    linear-gradient(135deg, rgba(64, 48, 18, 0.32), rgba(10, 10, 14, 0.92));
+  box-shadow: inset 2px 0 0 rgba(244, 208, 116, 0.9);
+}
+
+.ov-craft-winner-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(232, 186, 82, 0.2);
+  border: 1px solid rgba(242, 200, 102, 0.52);
+  color: #fce5a4;
+  font-size: 9.5px;
+  font-weight: 800;
+  vertical-align: 1px;
+}
+
+.ov-craft-rank-tag {
+  display: inline-block;
+  margin-left: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #9e9688;
+}
+
+.ov-craft-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ov-craft-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.03);
+  color: #a89f8f;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ov-craft-remove-btn:hover {
+  border-color: rgba(226, 114, 114, 0.48);
+  color: #f3a1a1;
+}
+
+.ov-craft-picker-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.ov-craft-picker-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: #cbb584;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ov-craft-picker-toggle:hover {
+  color: #f6df9f;
+}
+
+.ov-craft-picker-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 126px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 4px;
+  background: rgba(8, 8, 12, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ov-craft-pick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.035);
+  color: #dfd7c8;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.ov-craft-pick-chip:hover {
+  border-color: rgba(226, 181, 88, 0.54);
+  background: rgba(212, 166, 74, 0.14);
+  color: #f9ebc4;
+}
+
+.ov-craft-pick-side {
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-craft-pick-chip.side-prefix .ov-craft-pick-side {
+  color: #8ab0f0;
+}
+
+.ov-craft-pick-chip.side-suffix .ov-craft-pick-side {
+  color: #dbb572;
+}
+
+.ov-craft-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ov-craft-item-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-craft-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.ov-craft-side-tag {
+  flex-shrink: 0;
+  min-width: 48px;
+  text-align: center;
+  padding: 2px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid transparent;
+}
+
+.ov-craft-side-tag.side-prefix {
+  color: #8ab0f0;
+  background: rgba(110, 152, 232, 0.12);
+  border-color: rgba(110, 152, 232, 0.28);
+}
+
+.ov-craft-side-tag.side-suffix {
+  color: #dbb572;
+  background: rgba(219, 181, 114, 0.12);
+  border-color: rgba(219, 181, 114, 0.28);
+}
+
+.ov-craft-side-tag.is-t1 {
+  color: #f7df9d;
+  box-shadow: inset 0 0 0 1px rgba(247, 223, 157, 0.2);
+}
+
+.ov-craft-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #ece4d5;
+  word-break: keep-all;
+}
+
+.ov-craft-range {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #9ec0f6;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ov-craft-item-sub {
+  font-size: 10px;
+  color: #8f8778;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-craft-compare-btn {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+  font-weight: 700;
+  gap: 4px;
+  border-color: rgba(216, 174, 86, 0.46);
+  background: rgba(212, 166, 74, 0.12);
+  color: #f4dfae;
+}
+
+.ov-craft-compare-btn:hover:not(:disabled) {
+  border-color: rgba(240, 198, 108, 0.72);
+  background: rgba(218, 170, 72, 0.22);
+  color: #fff2cc;
+}
+
+.ov-craft-compare-btn.is-copy {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.04);
+  color: #dcd3c2;
+  font-weight: 600;
+}
+
+.ov-craft-result {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ov-craft-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 520px) {
+  .ov-craft-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ov-craft-kpi-k {
+    min-height: 0;
+  }
+}
+
+.ov-craft-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ov-craft-kpi.is-net {
+  background: rgba(200, 165, 103, 0.07);
+  border-color: rgba(200, 165, 103, 0.28);
+}
+
+.ov-craft-kpi.is-net.is-pos {
+  background: rgba(74, 178, 108, 0.11);
+  border-color: rgba(114, 214, 146, 0.42);
+}
+
+.ov-craft-kpi.is-net.is-neg {
+  background: rgba(204, 82, 82, 0.11);
+  border-color: rgba(232, 122, 122, 0.4);
+}
+
+.ov-craft-kpi-k {
+  font-size: 10px;
+  font-weight: 600;
+  color: #a69d8e;
+  line-height: 1.25;
+  min-height: 25px;
+  word-break: keep-all;
+}
+
+.ov-craft-kpi-v {
+  display: flex;
+  align-items: center;
+  min-height: 22px;
+}
+
+.ov-craft-kpi-sub {
+  font-size: 10px;
+  color: #8c8476;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  word-break: keep-all;
+}
+
+.ov-craft-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 14px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: #e6dfd2;
+}
+
+.ov-craft-val.is-pos {
+  color: #7ee098;
+}
+
+.ov-craft-val.is-neg {
+  color: #f08484;
+}
+
+.ov-craft-val.is-zero {
+  color: #b7afa0;
+}
+
+.ov-craft-val.is-cost {
+  color: #ebdcb8;
+}
+
+.ov-craft-orb {
+  display: block;
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+
+.ov-craft-result-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.ov-craft-trade-link {
+  font-size: 11px;
+  font-weight: 700;
+  color: #e3c888;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.ov-craft-trade-link:hover {
+  text-decoration: underline;
+  color: #f9e6b2;
+}
+
+.ov-craft-web-hint {
+  padding: 5px 8px;
+  border-radius: 3px;
+  background: rgba(110, 152, 232, 0.08);
+  border: 1px solid rgba(110, 152, 232, 0.22);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #b7cdf2;
+  word-break: keep-all;
+}
+
+.ov-craft-disclaimer {
+  font-size: 10px;
+  line-height: 1.4;
+  color: #867e70;
+  word-break: keep-all;
 }
 
 .ov-guide-wrap {

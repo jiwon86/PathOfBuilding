@@ -19,6 +19,7 @@ import { isPassiveUnlocked, passivePrerequisites, passiveUnlockAscendancy } from
 import { indexPassiveNodes, matchPassiveNodes } from "./passiveTreeSearch";
 import { resolveTreeAscendancies } from "./passiveTreeAscendancy";
 import { PresetControls } from "./PresetControls";
+import { PobLoadMask } from "./PobLoadMask";
 import { formatHistoryAction } from "../sessionStorage";
 import poe2MainCircleBonusesUrl from "../assets/sprites/poe2-main-circle-bonuses.webp";
 import poe2QuestMedallionsUrl from "../assets/sprites/poe2-quest-medallions.webp";
@@ -4162,9 +4163,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         </div>
 
         {!layout ? (
-          <div style={{ padding: 32, color: "var(--text-muted)" }}>
-            {t("패시브 트리 좌표를 불러오는 중...", "Loading passive tree coordinates...")}
-          </div>
+          <PobLoadMask
+            variant="section"
+            label={t("패시브 트리 좌표를 불러오는 중…", "Loading passive tree coordinates…")}
+          />
         ) : (
           <canvas
             ref={canvasRef}

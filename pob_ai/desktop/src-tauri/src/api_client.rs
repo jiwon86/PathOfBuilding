@@ -1,6 +1,8 @@
 // 고정 오리진 전용 Rust HTTP 클라이언트 (Origin/Sec-Fetch 헤더 없는 순수 네이티브 JSON 요청).
 // 장기 기기 Bearer 토큰은 Rust 내부 메모리·DPAPI에만 머물며 JS로 절대 전달되지 않는다.
 
+mod affixes;
+
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
@@ -138,6 +140,7 @@ pub struct OverlayCompareOutcome {
 pub struct OverlayApiClient {
     origin: String,
     http: Client,
+    affixes: affixes::AffixCache,
 }
 
 impl OverlayApiClient {
@@ -148,7 +151,11 @@ impl OverlayApiClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("HTTP 클라이언트 초기화 실패: {e}"))?;
-        Ok(Self { origin, http })
+        Ok(Self {
+            affixes: affixes::AffixCache::new(&origin),
+            origin,
+            http,
+        })
     }
 
     pub fn origin(&self) -> &str {
@@ -465,6 +472,7 @@ impl OverlayApiClient {
         kind: &str,
         base: Option<&str>,
         corrupted: Option<bool>,
+        league: Option<&str>,
     ) -> Result<Value, String> {
         if game != "poe1" && game != "poe2" {
             return Err("허용되지 않은 게임 식별자입니다.".into());
@@ -477,6 +485,9 @@ impl OverlayApiClient {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("name", name);
             pairs.append_pair("kind", kind);
+            if let Some(league) = league {
+                pairs.append_pair("league", league);
+            }
             if let Some(b) = base {
                 if !b.trim().is_empty() {
                     pairs.append_pair("base", b.trim());
@@ -615,6 +626,41 @@ impl OverlayApiClient {
         }
         let encoded = BASE64_STANDARD.encode(&bytes);
         Ok(Some(format!("data:{content_type};base64,{encoded}")))
+    }
+
+    pub async fn fetch_craft_candidates(
+        &self,
+        game: &str,
+        league: &str,
+        raw: &str,
+        lang: &str,
+    ) -> Result<Value, String> {
+        let url = self.endpoint("/api/overlay/craft-candidates")?;
+        let response = self
+            .http
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
+            .json(&json!({ "game": game, "league": league, "raw": raw, "lang": lang }))
+            .send()
+            .await
+            .map_err(|e| format!("접사 후보 조회 실패: {e}"))?;
+        if !response.status().is_success() {
+            let retry = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                .map(|seconds| format!(" {seconds}초 후 다시 시도해 주세요."))
+                .unwrap_or_default();
+            return Err(format!(
+                "접사 후보 조회 오류 (HTTP {}){retry}",
+                response.status()
+            ));
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| format!("접사 후보 응답 오류: {e}"))
     }
 
     /// 한글 아이템 원문을 서버 로컬 사전(/api/overlay/trade-normalize)으로 영문 베이스·옵션 템플릿으로 정규화한다.

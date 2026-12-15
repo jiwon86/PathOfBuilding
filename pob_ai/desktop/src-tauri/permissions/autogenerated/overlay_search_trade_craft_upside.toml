@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-search-trade-craft-upside"
+description = "Enables the overlay_search_trade_craft_upside command without any pre-configured scope."
+commands.allow = ["overlay_search_trade_craft_upside"]
+
+[[permission]]
+identifier = "deny-overlay-search-trade-craft-upside"
+description = "Denies the overlay_search_trade_craft_upside command without any pre-configured scope."
+commands.deny = ["overlay_search_trade_craft_upside"]

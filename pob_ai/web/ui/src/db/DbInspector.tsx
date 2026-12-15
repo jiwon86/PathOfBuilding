@@ -4,6 +4,7 @@ import { stripPobVersion } from "./patchVersionLabels";
 import { ResourceError } from "./DbNotice";
 import { reportDbView } from "./metrics";
 import { useI18n } from "../i18n";
+import { PobLoadMask } from "../components/PobLoadMask";
 import { PoeGemTooltip, PoeItemTooltip, PoePassiveTooltip, PoeRuneTooltip } from "../components/PoeTooltip";
 import { passivePrerequisites } from "../passiveNodeUnlock";
 import type { GameId, ItemSummary, TreeAssetManifest, TreeLayout } from "../types";
@@ -96,7 +97,7 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
     </>;
   }
   if (request.error != null) return <ResourceError cause={request.error} retry={request.retry} />;
-  if (!request.data) return <p className="db-notice" role="status">{t("상세 정보 로딩 중…", "Loading entry…")}</p>;
+  if (!request.data) return <PobLoadMask variant="compact" label={t("상세 정보를 불러오는 중…", "Loading entry…")} />;
   const detail = request.data;
   if (detail.category === "items") {
     const d = detail.value;

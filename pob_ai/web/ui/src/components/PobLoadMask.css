@@ -1,0 +1,306 @@
+/* POB AGENT 엠블럼 썸네일 기반 로드마스크 — 엔트리 번들에 포함되어 라우트/탭 전환 시 FOUC 없이 즉시 표시 */
+
+.pob-loadmask {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 20px;
+  color: #ece3d2;
+  user-select: none;
+  overflow: hidden;
+  animation: pob-mask-fade-in 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pob-loadmask.is-fullscreen {
+  min-height: 100vh;
+  background:
+    radial-gradient(ellipse 64% 48% at 50% 42%, rgba(188, 142, 68, 0.13), rgba(13, 12, 17, 0.96) 56%, #070709 100%),
+    #070709;
+}
+
+.pob-loadmask.is-section {
+  flex: 1 1 auto;
+  min-height: 320px;
+  background:
+    radial-gradient(ellipse 58% 52% at 50% 44%, rgba(184, 138, 64, 0.09), transparent 68%);
+}
+
+.pob-loadmask.is-compact {
+  min-height: 176px;
+  padding: 20px 16px;
+}
+
+.pob-loadmask-inner {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  max-width: 420px;
+  text-align: center;
+}
+
+.pob-loadmask.is-compact .pob-loadmask-inner {
+  gap: 10px;
+}
+
+.pob-loadmask-stage {
+  position: relative;
+  width: 126px;
+  height: 126px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pob-loadmask.is-section .pob-loadmask-stage {
+  width: 102px;
+  height: 102px;
+}
+
+.pob-loadmask.is-compact .pob-loadmask-stage {
+  width: 74px;
+  height: 74px;
+}
+
+.pob-loadmask-aura {
+  position: absolute;
+  inset: -16px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(226, 178, 92, 0.28) 0%,
+    rgba(190, 140, 56, 0.12) 44%,
+    transparent 72%
+  );
+  animation: pob-mask-aura-pulse 2.6s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.pob-loadmask-ring-outer {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1px dashed rgba(212, 174, 102, 0.34);
+  animation: pob-mask-spin-cw 18s linear infinite;
+  pointer-events: none;
+}
+
+.pob-loadmask-ring-arc {
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  border: 2px solid rgba(208, 168, 94, 0.14);
+  border-top-color: #f3d796;
+  border-right-color: rgba(232, 192, 112, 0.56);
+  box-shadow: 0 0 14px rgba(232, 186, 94, 0.24);
+  animation: pob-mask-spin-ccw 1.65s cubic-bezier(0.45, 0.12, 0.55, 0.88) infinite;
+  pointer-events: none;
+}
+
+.pob-loadmask-medallion {
+  position: relative;
+  width: 102px;
+  height: 102px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: #08070b;
+  border: 1px solid rgba(218, 178, 104, 0.54);
+  box-shadow:
+    0 12px 30px rgba(0, 0, 0, 0.82),
+    inset 0 0 18px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(250, 228, 176, 0.26);
+}
+
+.pob-loadmask.is-section .pob-loadmask-medallion {
+  width: 82px;
+  height: 82px;
+}
+
+.pob-loadmask.is-compact .pob-loadmask-medallion {
+  width: 58px;
+  height: 58px;
+}
+
+.pob-loadmask-emblem {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  transform: scale(1.06);
+  animation: pob-mask-emblem-breathe 3.2s ease-in-out infinite;
+}
+
+.pob-loadmask-sheen {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    118deg,
+    transparent 28%,
+    rgba(246, 218, 152, 0.14) 46%,
+    rgba(255, 240, 198, 0.34) 50%,
+    rgba(246, 218, 152, 0.12) 54%,
+    transparent 72%
+  );
+  transform: translateX(-130%);
+  animation: pob-mask-sheen 2.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.pob-loadmask-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+
+.pob-loadmask-brand {
+  font-family: "Cinzel", "Times New Roman", Georgia, serif;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.24em;
+  text-indent: 0.24em;
+  color: #f4dfb0;
+  text-shadow: 0 2px 12px rgba(212, 166, 74, 0.34);
+}
+
+.pob-loadmask.is-section .pob-loadmask-brand {
+  font-size: 14px;
+}
+
+.pob-loadmask-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #dfd5c2;
+  letter-spacing: -0.01em;
+  line-height: 1.45;
+  word-break: keep-all;
+}
+
+.pob-loadmask.is-compact .pob-loadmask-label {
+  font-size: 12px;
+}
+
+.pob-loadmask-detail {
+  font-size: 11.5px;
+  color: #9e9585;
+  line-height: 1.5;
+  word-break: keep-all;
+}
+
+.pob-loadmask-track {
+  position: relative;
+  width: 196px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.pob-loadmask.is-section .pob-loadmask-track {
+  width: 164px;
+}
+
+.pob-loadmask.is-compact .pob-loadmask-track {
+  width: 120px;
+}
+
+.pob-loadmask-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 44%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent 0%, #c89c4e 25%, #fae4af 55%, #c89c4e 85%, transparent 100%);
+  animation: pob-mask-bar-sweep 1.45s cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+}
+
+@keyframes pob-mask-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pob-mask-aura-pulse {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes pob-mask-spin-cw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pob-mask-spin-ccw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(-360deg);
+  }
+}
+
+@keyframes pob-mask-emblem-breathe {
+  0%,
+  100% {
+    transform: scale(1.05);
+  }
+  50% {
+    transform: scale(1.1);
+  }
+}
+
+@keyframes pob-mask-sheen {
+  0%,
+  22% {
+    transform: translateX(-130%);
+  }
+  66%,
+  100% {
+    transform: translateX(130%);
+  }
+}
+
+@keyframes pob-mask-bar-sweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pob-loadmask,
+  .pob-loadmask-aura,
+  .pob-loadmask-ring-outer,
+  .pob-loadmask-ring-arc,
+  .pob-loadmask-emblem,
+  .pob-loadmask-sheen,
+  .pob-loadmask-bar {
+    animation: none;
+  }
+
+  .pob-loadmask-bar {
+    width: 60%;
+    left: 20%;
+    transform: none;
+  }
+}

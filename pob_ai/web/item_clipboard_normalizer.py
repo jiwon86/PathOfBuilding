@@ -73,6 +73,19 @@ _SPECIAL_CLASSES = {
     "생명력 플라스크": "Life Flasks",
     "마나 플라스크": "Mana Flasks",
 }
+_CLASS_ALIASES = {en: ko for ko, en in _SPECIAL_CLASSES.items()}
+_AFFIX_POOLS = {"Flask": "flask", "Charm": "charm", "Jewel": "jewel"}
+# The index calls even Abyss, Cluster, Time-Lost and Timeless bases Jewel.
+# db.export_affixes uses the same three defence codes for ordinary
+# attribute jewels in both games.
+_JEWEL_COLOURS = {
+    "Crimson Jewel": "ruby",
+    "Viridian Jewel": "emerald",
+    "Cobalt Jewel": "sapphire",
+    "Ruby": "ruby",
+    "Emerald": "emerald",
+    "Sapphire": "sapphire",
+}
 _PROPERTIES = {
     "아이템 레벨": "Item Level",
     "퀄리티": "Quality",
@@ -326,8 +339,9 @@ def _property_value(label: str, raw: str, *, game: GameId, kind: str) -> str | N
     return value + suffix if re.fullmatch(rf"\+?{_NUM}%?", value) else None
 
 
-def _signature(english: str) -> str:
-    return _SIGNATURE.sub("#", english).casefold()
+def _signature(english: str, *, exact_case: bool = False) -> str:
+    signature = _SIGNATURE.sub("#", english)
+    return signature if exact_case else signature.casefold()
 
 
 def _requires_text(fields: Iterable[tuple[str, str]]) -> str:
@@ -419,13 +433,45 @@ class _Item:
     req_level: int = 0
     base_id: str | None = field(default=None, compare=False)
 
+    @property
+    def affix_kind(self) -> str:
+        if self.kind in _AFFIX_POOLS and not self.base_id:
+            # Hidden unique-only bases have no ordinary affix profile.
+            return ""
+        if self.kind == "Jewel":
+            return _JEWEL_COLOURS.get(self.base, "")
+        return self.kind
+
 
 @dataclass(frozen=True, slots=True)
 class _Affix:
+    mod_id: str
     name: str
-    types: frozenset[str]
     stats: frozenset[str]
     tags: frozenset[str]
+    exact_case: bool
+
+    def matches(self, english: str) -> bool:
+        return _signature(english, exact_case=self.exact_case) in self.stats
+
+
+def _affix_kinds(family: dict[str, Any], tier: dict[str, Any]) -> Iterable[str]:
+    pool = family["pool"]
+    for item_type, weight in tier.get("weights", family["weights"]).items():
+        if weight <= 0:
+            continue
+        kind = item_type.replace("Handed ", "Hand ")
+        if kind == "Trap Tool":
+            kind = "Trap"
+        if pool != "desecrated" and pool != _AFFIX_POOLS.get(kind, "item"):
+            continue
+        if pool == "jewel":
+            allowed = tier.get("defences", family.get("defences"))
+            for colour in set(_JEWEL_COLOURS.values()):
+                if not allowed or colour in allowed:
+                    yield colour
+        else:
+            yield kind
 
 
 class _Catalog:
@@ -443,11 +489,15 @@ class _Catalog:
         self.english_exact = frozenset(data["exactStats"])
         self.english_templates: dict[str, list[dict[str, str]]] = defaultdict(list)
         self.items: dict[str, set[_Item]] = defaultdict(set)
+        self.item_name_lengths: frozenset[int] = frozenset()
         self.base_skills: dict[str, set[_Stat]] = defaultdict(set)
         self.rune_stats: set[str] = set()
         self.unindexed_titles: dict[str, str | None] = {}
-        self.affixes: dict[tuple[str, str], set[_Affix]] = defaultdict(set)
-        self.desecrated_affixes: dict[tuple[str, str], set[_Affix]] = defaultdict(set)
+        self.affixes: dict[tuple[str, str, str], set[_Affix]] = defaultdict(set)
+        self.magic_suffixes: set[str] = {""}
+        self.desecrated_affixes: dict[tuple[str, str, str], set[_Affix]] = defaultdict(
+            set
+        )
         self.weapon_types: set[str] = set()
         self.explicit_by_kind: dict[str, set[str]] = defaultdict(set)
         for en, ko in data["exactStats"].items():
@@ -519,6 +569,7 @@ class _Catalog:
             ):
                 if name:
                     self.items[name].add(item)
+        self.item_name_lengths = frozenset(map(len, self.items))
         if game == "poe2":
             self.rune_stats = {
                 _signature(row["summaryLine"])
@@ -533,30 +584,34 @@ class _Catalog:
                         None if ko in self.unindexed_titles else en
                     )
         for family in affixes["families"]:
-            if family["pool"] == "item":
+            pool = family["pool"]
+            if pool == "item" or pool in _AFFIX_POOLS.values():
                 names = self.affixes
-            elif game == "poe2" and family["pool"] == "desecrated":
+            elif game == "poe2" and pool == "desecrated":
                 names = self.desecrated_affixes
             else:
                 continue
+            # The localized copy can have two English readings differing only
+            # in case (e.g. "charge" and "Charge"). Use the pool's spelling.
+            exact_case = pool in _AFFIX_POOLS.values()
             for tier in family["tiers"]:
-                weights = tier.get("weights", family["weights"])
+                labels = [s for s in (tier["affix"], tier.get("affixKo")) if s]
+                if pool != "desecrated" and family["type"] == "Suffix":
+                    self.magic_suffixes.update(" " + s for s in labels)
                 affix = _Affix(
+                    tier["id"],
                     tier["affix"],
                     frozenset(
-                        k.replace("Handed ", "Hand ")
-                        for k, v in weights.items()
-                        if v > 0
+                        _signature(s, exact_case=exact_case) for s in tier["stats"]
                     ),
-                    frozenset(_signature(s) for s in tier["stats"]),
                     frozenset(family["tags"]),
+                    exact_case,
                 )
-                if family["pool"] == "item":
-                    for kind in affix.types:
+                for kind in _affix_kinds(family, tier):
+                    if pool != "desecrated":
                         self.explicit_by_kind[kind].update(affix.stats)
-                for label in (tier["affix"], tier.get("affixKo")):
-                    if label:
-                        names[family["type"], label.removeprefix("- ")].add(affix)
+                    for label in labels:
+                        names[kind, family["type"], label.removeprefix("- ")].add(affix)
 
     def unique_explicits(self, unique_id: str, base: str) -> set[str]:
         # Index summaries are truncated and can also contain implicit effects.
@@ -656,6 +711,33 @@ class _Catalog:
             stat for row in rows if (stat := _render(row, numbers, english=english))
         }
 
+    def _magic_bases(self, title: str) -> set[_Item]:
+        # "of" can belong to a base (Fists of Stone), and some suffixes
+        # don't start with "of". Split only at published label boundaries.
+        candidates: set[_Item] = set()
+        for ending in self.magic_suffixes:
+            if title.endswith(ending):
+                stem = title.removesuffix(ending)
+                suffix = ending.removeprefix(" ").removeprefix("- ")
+                candidates.update(self._magic_stem(stem, suffix))
+        return candidates
+
+    def _magic_stem(self, stem: str, suffix: str) -> Iterable[_Item]:
+        # A class header is optional. Check both generated names against
+        # the same candidate base, including its pool and positive weights.
+        # Probe only possible base boundaries, not the entire item catalog.
+        for size in self.item_name_lengths:
+            start = len(stem) - size
+            if start < 0 or (start and stem[start - 1] != " "):
+                continue
+            prefix = stem[: start - 1] if start else ""
+            for item in self.items.get(stem[start:], ()):
+                if prefix and (item.affix_kind, "Prefix", prefix) not in self.affixes:
+                    continue
+                if suffix and (item.affix_kind, "Suffix", suffix) not in self.affixes:
+                    continue
+                yield item
+
     def bases(self, title: str, kind: str, magic: bool) -> set[_Item]:
         # Exceptional describes the item. Keep real names (including
         # Runeforged and Runemastered) intact for the usual base checks.
@@ -665,30 +747,10 @@ class _Catalog:
             and title.startswith(("특출난 ", "Exceptional "))
         ):
             title = title.partition(" ")[2]
-        names = {title}
         if magic and title not in self.items:
-            # Magic names contain both the generated affix name and the base.
-            # "Ring" itself is also a DB base. An arbitrary title ending in
-            # that word must not qualify as a magic item.
-            stem, separator, suffix = title.partition(" - ")
-            if separator:
-                if ("Suffix", suffix) not in self.affixes:
-                    return set()
-            elif " of " in title:
-                # 영문 마법 접미어("Serrated Montante of the Brute" -> stem="Serrated Montante", suffix="of the Brute")
-                en_stem, _, en_suffix_tail = title.partition(" of ")
-                if ("Suffix", "of " + en_suffix_tail) in self.affixes:
-                    stem = en_stem
-            names = {
-                n
-                for n in self.items
-                if stem == n
-                or (
-                    stem.endswith(" " + n)
-                    and ("Prefix", stem.removesuffix(" " + n)) in self.affixes
-                )
-            }
-        candidates = {item for n in names for item in self.items.get(n, ())}
+            candidates = self._magic_bases(title)
+        else:
+            candidates = self.items.get(title, set())
         if self.has_index:
             return {
                 c
@@ -756,8 +818,11 @@ class _KoreanItem:
             for s in raw
         ]
         self.kind = ""
+        self.affix_kind = ""
         self.bases: set[_Item] = set()
         self.variants: set[_Item] = set()
+        self.item_level = ""
+        self.flagged = False
         self.section = ""
         self.affix_mark = ""
         self.requirements: dict[int, tuple[str, str]] = {}
@@ -815,7 +880,7 @@ class _KoreanItem:
         indices = [i for i, s in enumerate(self.raw) if s.strip()]
         i = indices.pop(0)
         if header := _CLASS.fullmatch(self.raw[i].strip()):
-            value = header[1]
+            value = _CLASS_ALIASES.get(header[1], header[1])
             self.kind = self.catalog.types.get(value, "")
             if not self.kind:
                 self.kind = next(
@@ -871,6 +936,13 @@ class _KoreanItem:
         self.bases = self.catalog.bases(
             self.raw[base].strip(), self.kind, rarity == "Magic"
         )
+        if self.class_label in ("Life Flasks", "Mana Flasks"):
+            self.bases = {
+                b
+                for b in self.bases
+                if b.base.endswith(" " + self.class_label.removesuffix("s"))
+                or (b.base == "Anemic Flask" and self.class_label == "Mana Flasks")
+            }
         if title is not None:
             name = self.raw[title].strip()
             if rarity == "Rare" and not re.search(r"[:{}]|--------", name):
@@ -885,11 +957,14 @@ class _KoreanItem:
             types = {b.kind for b in self.bases}
             if len(types) == 1:
                 self.kind = next(iter(types))
+        affix_kinds = {b.affix_kind for b in self.bases}
+        if len(affix_kinds) == 1:
+            self.affix_kind = next(iter(affix_kinds))
         if self.bases and (
             rarity in ("Rare", "Magic")
             or (self.unique_name and self.catalog.game == "poe2")
         ):
-            self.type_stats = self.catalog.explicit_by_kind.get(self.kind)
+            self.type_stats = self.catalog.explicit_by_kind.get(self.affix_kind)
         self.variants = self.bases
         last_separator = (
             next(
@@ -1121,6 +1196,7 @@ class _KoreanItem:
             self.lines[i] = _line(self.raw[i], _requires_text(requirements.items()))
             return
         if text in _FLAGS or text in _FLAGS.values():
+            self.flagged = True
             self.lines[i] = _line(self.raw[i], _FLAGS.get(text, text))
             return
         if text.endswith("}") and (match := _ADVANCED.fullmatch(text)):
@@ -1159,6 +1235,8 @@ class _KoreanItem:
                 if self.section == "requirements":
                     self.requirements[i] = (label, value)
                     self.reported[label] = value
+                elif label == "Item Level":
+                    self.item_level = value
                 elif label == "Sockets" and re.fullmatch(r"S(?:[- ]S)*", value):
                     self.socket_count = value.count("S")
                 self.lines[i] = _line(self.raw[i], label + ": " + value)
@@ -1237,11 +1315,7 @@ class _KoreanItem:
                     if any(_signature(c.en) in b.implicits for b in self.bases)
                 }
         if self.affixes:
-            options = {
-                c
-                for c in options
-                if any(_signature(c.en) in a.stats for a in self.affixes)
-            }
+            options = {c for c in options if any(a.matches(c.en) for a in self.affixes)}
         elif scope == "rune" and len(options) > 1:
             known = {c for c in options if _signature(c.en) in self.catalog.rune_stats}
             if len(known) == 1:
@@ -1283,7 +1357,12 @@ class _KoreanItem:
                 if self.unique_stats and _signature(c.en) in self.unique_stats
             }
             if not allowed and self.type_stats:
-                allowed = {c for c in options if _signature(c.en) in self.type_stats}
+                allowed = {
+                    c
+                    for c in options
+                    if _signature(c.en, exact_case=self.kind in _AFFIX_POOLS)
+                    in self.type_stats
+                }
             if len(allowed) == 1:
                 options = allowed
             elif (
@@ -1315,8 +1394,7 @@ class _KoreanItem:
         if self.affixes and self.affix_mark == "desecrated":
             # Several distinct Abyss modifiers share a name and tags. All
             # lines under one header must still belong to the same modifier.
-            signature = _signature(stat.en)
-            self.affixes = {a for a in self.affixes if signature in a.stats}
+            self.affixes = {a for a in self.affixes if a.matches(stat.en)}
         self.record_effect(i, stat, scope, mark, unscalable=unscalable)
 
     def record_effect(
@@ -1401,19 +1479,17 @@ class _KoreanItem:
                 if tags
                 else set()
             )
-            key = (self.section, name.removeprefix("- "))
+            label = name.removeprefix("- ")
             # A desecrated header may refer to an ordinary affix. Only consult
             # the dedicated pool under that marker, never for magic names or
             # ordinary type-based disambiguation.
-            pool = self.catalog.affixes
-            if (
-                self.affix_mark == "desecrated"
-                and key in self.catalog.desecrated_affixes
-            ):
-                pool = self.catalog.desecrated_affixes
-            named = {
-                a for a in pool.get(key, ()) if not self.kind or self.kind in a.types
-            }
+            named = self.catalog.affixes.get(
+                (self.affix_kind, self.section, label), set()
+            )
+            if self.affix_mark == "desecrated":
+                named = self.catalog.desecrated_affixes.get(
+                    (self.kind, self.section, label), named
+                )
             if self.kind and len({a.name for a in named}) == 1:
                 # An untranslated tag is safe to omit only if name and type
                 # already identify the affix. Known tags still constrain it.
@@ -1422,7 +1498,7 @@ class _KoreanItem:
             names = {a.name for a in self.affixes}
             if len(names) != 1:
                 if not self.affixes:
-                    self.affixes = named
+                    self.affixes = named.copy()
                 # Unknown affix labels are only metadata. Keep the section and
                 # independently require every following effect to resolve.
                 self.hold(
@@ -1436,6 +1512,115 @@ class _KoreanItem:
         if tier:
             heading += f" (Tier: {tier})"
         self.lines[i] = _line(self.raw[i], "{ " + heading + " }")
+
+
+@dataclass(frozen=True, slots=True)
+class ClipboardAffix:
+    """One advanced header with its complete rolls and candidate DB mod IDs."""
+
+    side: str
+    name: str
+    tier: int | None
+    lines: tuple[str, ...]
+    mod_ids: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class AffixItem:
+    base_type_en: str
+    kind: str
+    item_level: int
+    affixes: tuple[ClipboardAffix, ...]
+    implicit_lines: tuple[str, ...]
+
+
+class _AffixItemParser(_KoreanItem):
+    """Keep header grouping while resolving both languages with the trade dictionary."""
+
+    def __init__(self, catalog: _Catalog, raw: list[str]) -> None:
+        super().__init__(catalog, raw, trade=True)
+        self.groups: list[ClipboardAffix] = []
+        self.implicit_lines: list[str] = []
+        self.group_lines: list[str] = []
+        self.tier: int | None = None
+
+    def advanced(self, i: int, match: re.Match[str]) -> None:
+        super().advanced(i, match)
+        tier = match[4]
+        if tier and not re.fullmatch("[1-9][0-9]{0,2}", tier):
+            self.hold(i, "접사 등급을 확인할 수 없습니다")
+            return
+        self.tier = int(tier) if tier else None
+
+    def record_effect(
+        self,
+        i: int,
+        stat: _Stat,
+        scope: str,
+        mark: str,
+        *,
+        unscalable: bool = False,
+    ) -> None:
+        super().record_effect(i, stat, scope, mark, unscalable=unscalable)
+        if unscalable or scope not in ("implicit", "explicit"):
+            self.hold(i, "일반 접사만 판정할 수 있습니다")
+        elif scope == "implicit":
+            self.implicit_lines.append(stat.en)
+        elif self.section in ("Prefix", "Suffix") and self.affixes:
+            self.group_lines.append(stat.en)
+        else:
+            self.hold(i, "각 접사의 이름과 위치가 있는 고급 복사가 필요합니다")
+
+    def close_section(self) -> None:
+        if self.group_lines:
+            # Every effect must come from the same tier. A partial hybrid or
+            # duplicated effect must not masquerade as a complete modifier.
+            signatures = {_signature(line) for line in self.group_lines}
+            ids = frozenset(
+                a.mod_id
+                for a in self.affixes
+                if len(self.group_lines) == len(a.stats) and a.stats == signatures
+            )
+            self.groups.append(
+                ClipboardAffix(
+                    self.section,
+                    next(iter(self.affixes)).name,
+                    self.tier,
+                    tuple(self.group_lines),
+                    ids,
+                )
+            )
+            self.group_lines.clear()
+        super().close_section()
+
+    def read(self) -> AffixItem | None:
+        result = self.parse()
+        if (
+            result["status"] != "ok"
+            or self.rarity != "Rare"
+            or self.flagged
+            or len(self.bases) != 1
+            or self.kind in _AFFIX_POOLS
+            or not self.item_level
+            or len(self.item_level) > 3
+            or not 1 <= int(self.item_level) <= 100
+            or not self.groups
+            or any(
+                not group.mod_ids or group.side not in ("Prefix", "Suffix")
+                for group in self.groups
+            )
+        ):
+            return None
+        base = next(iter(self.bases))
+        if not base.base_id:
+            return None
+        return AffixItem(
+            base.base,
+            base.kind,
+            int(self.item_level),
+            tuple(self.groups),
+            tuple(self.implicit_lines),
+        )
 
 
 def verify_clipboard_runes(expected: Sequence[str], item: dict[str, Any]) -> None:
@@ -1505,6 +1690,16 @@ class ItemClipboardNormalizer:
             # Preserve native English PoB syntax, whitespace and line endings.
             return _result("en", [_line(s, s) for s in lines], raw)
         return _KoreanItem(self._catalog(game), lines).parse()
+
+    def normalize_affix_item(self, game: GameId, raw: str) -> AffixItem | None:
+        """Resolve ordinary PoE2 rare affixes for subsequent engine validation."""
+        raw = _PRICE_SECTION.sub("", raw)
+        if game != "poe2" or not raw.strip():
+            return None
+        catalog = self._catalog(game)
+        if not catalog.has_index:
+            raise DbUnavailableError("접사를 확인하려면 아이템 DB가 필요합니다")
+        return _AffixItemParser(catalog, raw.splitlines()).read()
 
     def normalize_trade(self, game: GameId, raw: str) -> dict[str, Any] | None:
         """Return only verified filters. An ambiguous base cannot anchor a search."""

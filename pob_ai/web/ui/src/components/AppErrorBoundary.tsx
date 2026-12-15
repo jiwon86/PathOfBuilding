@@ -1,6 +1,8 @@
 // 최상위 React ErrorBoundary — 청크 불일치나 예기치 않은 렌더 오류 시 빈 검정 화면 대신 복구 UI를 표시한다.
 
 import React from "react";
+import { dismissBootMask } from "../bootMask";
+import { PobLoadMask } from "./PobLoadMask";
 import {
   clearChunkReloadGuard,
   isChunkLoadError,
@@ -47,6 +49,7 @@ export class AppErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: Error): void {
+    dismissBootMask(true);
     if (isChunkLoadError(error) && triggerChunkReloadOnce()) {
       this.setState({ reloading: true });
       return;
@@ -74,16 +77,15 @@ export class AppErrorBoundary extends React.Component<
 
     if (reloading) {
       return (
-        <div className="app-error-boundary" role="status" aria-live="polite">
-          <div className="app-error-card">
-            <h1>{isKo ? "최신 버전으로 전환하는 중..." : "Updating to the latest version..."}</h1>
-            <p>
-              {isKo
-                ? "새로 배포된 화면 리소스를 불러오고 있습니다. 잠시만 기다려 주세요."
-                : "Loading the newly deployed bundle. Please wait a moment."}
-            </p>
-          </div>
-        </div>
+        <PobLoadMask
+          variant="fullscreen"
+          label={isKo ? "최신 버전으로 전환하는 중…" : "Updating to the latest version…"}
+          detail={
+            isKo
+              ? "새로 배포된 화면 리소스를 불러오고 있습니다. 잠시만 기다려 주세요."
+              : "Loading the newly deployed bundle. Please wait a moment."
+          }
+        />
       );
     }
 

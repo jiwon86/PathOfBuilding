@@ -74,6 +74,10 @@ export interface ParsedModLine {
   rolls: ModRollRange[];
   /** 이 옵션 줄의 평균 롤 완성도 (0..100, 구간 표기가 없으면 null) */
   rollPct: number | null;
+  /** 고급 복사에서 같은 `{ ... }` 접사 헤더에 속한 줄들을 하나로 묶는 식별자 (일반 복사는 null) */
+  headerId: string | null;
+  /** 정규화된 클립보드 원문 내 줄 순번(0-based) */
+  sourceLineIndex: number;
   affixSide: AffixSide;
   affixName: string | null;
   tier: number | null;
@@ -797,6 +801,8 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
   let advancedSuffixCount = 0;
   let advancedExplicitHeaders = 0;
   let explicitLinesWithoutHeader = 0;
+  let nextHeaderSeq = 0;
+  let modLineSeq = 0;
 
   // 2) 나머지 섹션 순회
   for (let sIdx = bodyStartIdx; sIdx < sections.length; sIdx++) {
@@ -951,12 +957,14 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
     }
 
     let currentHeader: ParsedAdvancedHeader | null = null;
+    let currentHeaderId: string | null = null;
     const sectionMods: ParsedModLine[] = [];
 
     for (const line of nonMetaLines) {
       const adv = parseAdvancedHeader(line);
       if (adv) {
         currentHeader = adv;
+        currentHeaderId = `hdr-${++nextHeaderSeq}`;
         if (adv.side === "prefix") {
           advancedPrefixCount += 1;
           advancedExplicitHeaders += 1;
@@ -997,12 +1005,15 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
 
       const rollInfo = extractRollRanges(line);
       const grantedLevels = isGrantedSkill ? parseGrantedSkillLevels(tags.clean) : null;
+      const lineIdx = modLineSeq++;
       const mod: ParsedModLine = {
         raw: line,
         text: tags.clean,
         numbers: extractNumbers(tags.clean),
         rolls: rollInfo.rolls,
         rollPct: rollInfo.rollPct,
+        headerId: currentHeaderId,
+        sourceLineIndex: lineIdx,
         affixSide: inferredSide,
         affixName: currentHeader?.name ?? null,
         tier: currentHeader?.tier ?? null,

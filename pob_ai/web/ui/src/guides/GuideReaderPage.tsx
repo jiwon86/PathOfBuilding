@@ -33,6 +33,7 @@ import {
   X,
 } from "lucide-react";
 import { formatApiError } from "../api";
+import { PobLoadMask } from "../components/PobLoadMask";
 import { GameBadge, GggDisclaimer } from "../components/BrandPrimitives";
 import {
   getClassAccentRgb,
@@ -458,12 +459,10 @@ export default function GuideReaderPage({
   if (loading) {
     return (
       <div className="gd-reader-root">
-        <div className="session-restoring-screen">
-          <div className="session-restoring-card">
-            <Loader2 size={24} className="spin" color="var(--gold)" />
-            <strong>{t("가이드와 빌드 스냅샷을 불러오는 중...", "Loading build guide...")}</strong>
-          </div>
-        </div>
+        <PobLoadMask
+          variant="fullscreen"
+          label={t("가이드와 빌드 스냅샷을 불러오는 중…", "Loading build guide…")}
+        />
       </div>
     );
   }
@@ -1036,10 +1035,10 @@ export default function GuideReaderPage({
                   </div>
                 )}
                 {treeResource.loading && !effectiveLayout && (
-                  <div className="gd-loading-box" style={{ margin: 24 }}>
-                    <Loader2 size={20} className="spin" />
-                    <span>{t("패시브 트리 불러오는 중...", "Loading passive tree...")}</span>
-                  </div>
+                  <PobLoadMask
+                    variant="section"
+                    label={t("패시브 트리 불러오는 중…", "Loading passive tree…")}
+                  />
                 )}
                 {effectiveLayout && (
                   <PassiveTreeCanvas
@@ -1110,10 +1109,10 @@ export default function GuideReaderPage({
                 <div className="tab-body">
                   <Suspense
                     fallback={
-                      <div className="gd-loading-box" style={{ margin: 24 }} role="status">
-                        <Loader2 size={20} className="spin" />
-                        <span>{t("탭 화면을 불러오는 중...", "Loading tab...")}</span>
-                      </div>
+                      <PobLoadMask
+                        variant="section"
+                        label={t("탭 화면을 불러오는 중…", "Loading tab…")}
+                      />
                     }
                   >
                     {activeTab === "skills" && (

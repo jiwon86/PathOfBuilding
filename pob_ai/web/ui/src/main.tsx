@@ -1,6 +1,7 @@
-import React from "react";
+import React, { useEffect } from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./App";
+import { dismissBootMask } from "./bootMask";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { PoeKeywordProvider } from "./components/PoeKeywords";
 import { GameI18nProvider } from "./gameI18n";
@@ -12,16 +13,34 @@ import "./mobile-tabs.css";
 
 installVitePreloadRecovery();
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <AppErrorBoundary>
-      <I18nProvider>
-        <GameI18nProvider>
-          <PoeKeywordProvider>
-            <App />
-          </PoeKeywordProvider>
-        </GameI18nProvider>
-      </I18nProvider>
-    </AppErrorBoundary>
-  </React.StrictMode>,
-);
+// 첫 React 커밋 직후 초기 HTML 부팅 마스크(#pob-boot-mask)를 부드럽게 해제한다.
+const BootMaskHost: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      dismissBootMask(false);
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
+  return <>{children}</>;
+};
+
+try {
+  ReactDOM.createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <AppErrorBoundary>
+        <I18nProvider>
+          <GameI18nProvider>
+            <PoeKeywordProvider>
+              <BootMaskHost>
+                <App />
+              </BootMaskHost>
+            </PoeKeywordProvider>
+          </GameI18nProvider>
+        </I18nProvider>
+      </AppErrorBoundary>
+    </React.StrictMode>,
+  );
+} catch (err) {
+  dismissBootMask(true);
+  throw err;
+}

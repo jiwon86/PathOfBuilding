@@ -34,6 +34,7 @@ import {
 } from "./api";
 import { AccountControl, MyBuildsDrawer } from "./components/AccountMenu";
 import { BRAND_NAME } from "./brand";
+import { PobLoadMask } from "./components/PobLoadMask";
 import { SiteHeader } from "./components/SiteHeader";
 import { isDbPath, removeBuildParams } from "./db/route";
 import { guideApi } from "./guides/api";
@@ -272,7 +273,7 @@ export const App: React.FC = () => {
 
   if (overlayPairRoute) {
     return (
-      <Suspense fallback={<div className="route-loading-fallback" role="status"><Loader2 size={20} className="spin" /><span>기기 연결 화면을 여는 중…</span></div>}>
+      <Suspense fallback={<PobLoadMask variant="fullscreen" label="기기 연결 화면을 여는 중…" />}>
         <OverlayPairPage
           onExit={() => {
             window.history.pushState(null, "", "/");
@@ -285,7 +286,7 @@ export const App: React.FC = () => {
 
   if (adminRoute) {
     return (
-      <Suspense fallback={<div className="route-loading-fallback" role="status"><Loader2 size={20} className="spin" /><span>관리자 화면을 여는 중…</span></div>}>
+      <Suspense fallback={<PobLoadMask variant="fullscreen" label="관리자 화면을 여는 중…" />}>
         <AdminDashboard
           onExitAdmin={() => {
             window.history.pushState(null, "", "/");
@@ -2777,7 +2778,7 @@ const MainApp: React.FC = () => {
         </div>
       )}
 
-      {dbOpen && <Suspense fallback={<div className="route-loading-fallback" role="status"><Loader2 size={20} className="spin" /><span>{t("DB를 여는 중…", "Opening DB…")}</span></div>}>
+      {dbOpen && <Suspense fallback={<PobLoadMask variant="fullscreen" label={t("DB를 여는 중…", "Opening DB…")} />}>
         <DbWorkspace address={address} defaultGame={state?.game ?? "poe2"} navigate={navigateDb}
           onExit={exitDb} hasReturn={Boolean(state || history.state?.dbReturnSid)} bridge={{
             state, prepare: prepareDbBuild,
@@ -2800,7 +2801,7 @@ const MainApp: React.FC = () => {
           }} />
       </Suspense>}
       {guidesOpen && guideRoute && (
-        <Suspense fallback={<div className="route-loading-fallback" role="status"><Loader2 size={20} className="spin" /><span>{t("가이드를 여는 중…", "Opening guides…")}</span></div>}>
+        <Suspense fallback={<PobLoadMask variant="fullscreen" label={t("가이드를 여는 중…", "Opening guides…")} />}>
           {guideRoute.kind === "list" ? (
             <GuideDirectoryPage
               params={guideRoute.params}
@@ -2870,22 +2871,18 @@ const MainApp: React.FC = () => {
       )}
       {!state ? (
         subAppOpen ? null : restoringKind ? (
-          <div className="session-restoring-screen">
-            <div className="session-restoring-card">
-              <Loader2 size={24} className="spin" color="var(--gold)" />
-              <strong>
-                {restoringKind === "share"
-                  ? t("공유 링크에서 빌드를 불러오는 중...", "Loading build from share link...")
-                  : t("이전 작업 세션을 복구하는 중...", "Restoring previous session...")}
-              </strong>
-              <span>
-                {t(
-                  "실제 PoB 엔진으로 패시브 · 장비 · 전투 수치를 복원하고 있습니다.",
-                  "Rehydrating passives, gear, and combat stats in the native PoB engine.",
-                )}
-              </span>
-            </div>
-          </div>
+          <PobLoadMask
+            variant="fullscreen"
+            label={
+              restoringKind === "share"
+                ? t("공유 링크에서 빌드를 불러오는 중…", "Loading build from share link…")
+                : t("이전 작업 세션을 복구하는 중…", "Restoring previous session…")
+            }
+            detail={t(
+              "실제 PoB 엔진으로 패시브 · 장비 · 전투 수치를 복원하고 있습니다.",
+              "Rehydrating passives, gear, and combat stats in the native PoB engine.",
+            )}
+          />
         ) : (
           <div
             style={{ display: "contents" }}
@@ -3438,10 +3435,10 @@ const MainApp: React.FC = () => {
               ) : (
                 <Suspense
                   fallback={
-                    <div className="route-loading-fallback" role="status">
-                      <Loader2 size={20} className="spin" />
-                      <span>{t("패시브 트리 스튜디오 준비 중...", "Preparing Passive Tree Studio...")}</span>
-                    </div>
+                    <PobLoadMask
+                      variant="section"
+                      label={t("패시브 트리 스튜디오 준비 중…", "Preparing Passive Tree Studio…")}
+                    />
                   }
                 >
                   <TreeCompareStudio key={state.sessionId} visible={treeVisible}
@@ -3503,10 +3500,10 @@ const MainApp: React.FC = () => {
               <div className="tab-body">
                 <Suspense
                   fallback={
-                    <div className="route-loading-fallback" role="status">
-                      <Loader2 size={20} className="spin" />
-                      <span>{t("탭 화면을 불러오는 중...", "Loading workspace tab...")}</span>
-                    </div>
+                    <PobLoadMask
+                      variant="section"
+                      label={t("탭 화면을 불러오는 중…", "Loading workspace tab…")}
+                    />
                   }
                 >
                   {activeTab === "skills" && (

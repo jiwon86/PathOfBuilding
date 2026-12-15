@@ -27,6 +27,7 @@ import {
 import { ApiError, api } from "../api";
 import { formatAdminChartReadout, formatAdminChartTick } from "../adminChartTime";
 import { BRAND_NAME } from "../brand";
+import { PobLoadMask } from "./PobLoadMask";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type {
   AdminAuthStatus,
@@ -886,11 +887,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   // ── 초기 인증 상태 확인 중 ─────────────────────────────────────────────
   if (!auth) {
     return (
-      <div className="admin-shell admin-center">
-        <div className="admin-auth-card">
-          <Loader2 size={24} className="spin" color="var(--gold)" />
-          <span>관리자 세션 확인 중...</span>
-        </div>
+      <div className="admin-shell">
+        <PobLoadMask variant="fullscreen" label="관리자 세션을 확인하는 중…" />
       </div>
     );
   }
@@ -1913,9 +1911,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
             <div className="admin-fb-detail">
               {loadingDetail ? (
-                <div className="admin-empty-box">
-                  <Loader2 size={18} className="spin" /> 불러오는 중...
-                </div>
+                <PobLoadMask variant="compact" label="제보 상세를 불러오는 중…" />
               ) : !selectedFeedback ? (
                 <div className="admin-empty-box">
                   좌측 목록에서 제보 항목을 선택하면 상세 본문과 첨부된 PoB 공유코드를 확인할 수

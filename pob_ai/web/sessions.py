@@ -2285,6 +2285,16 @@ class WebSessionManager:
                         item["flavourTextKo"] = flavour_ko
 
     @contextmanager
+    def standalone_craft_engine(self, game: GameId) -> Iterator[Engine]:
+        """Borrow a clean worker for clipboard crafting without creating a web session."""
+        with self._acquire_engine(game) as (engine, install):
+            engine.disable_diagnostic_tail()
+            engine.new_build()
+            yield engine
+            # On errors _acquire_engine closes the worker instead of pooling it.
+            self._recycle_or_close_engine(game, engine, install)
+
+    @contextmanager
     def _comparison_worker(self, session: WebSession) -> Iterator[Engine]:
         # Never hold a visitor's lock while waiting for an independent worker.
         deadline = time.monotonic() + self._admission_timeout

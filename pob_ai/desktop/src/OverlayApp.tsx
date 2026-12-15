@@ -18,6 +18,11 @@ import {
 } from "../../web/ui/src/overlay/itemClipboardParser";
 import { evaluateItemDecision } from "../../web/ui/src/overlay/itemDecisionRules";
 import {
+  buildOverlayAffixIndex,
+  type OverlayAffixIndex,
+  type OverlayDbAffixesPayload,
+} from "../../web/ui/src/overlay/overlayAffixIndex";
+import {
   ItemDecisionCard,
   SlotImpactGrid,
   fmtSlotDeltaLine,
@@ -26,6 +31,11 @@ import {
   type LiveTradeResult,
   type SlotComparisonCardState,
 } from "../../web/ui/src/overlay/ItemDecisionCard";
+import type {
+  CraftCandidatesResponse,
+  CraftUpsideCompareOutcome,
+  CraftUpsideCompareRequest,
+} from "../../web/ui/src/overlay/craftUpside";
 import type { ItemCompareStats } from "../../web/ui/src/types";
 
 interface PairedBuildSummary {
@@ -83,6 +93,48 @@ const SLOT_LABELS_KO: Record<string, string> = {
 };
 
 const activeLeagueCache: Partial<Record<GameId, string>> = {};
+const AFFIX_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
+const AFFIX_RETRY_COOLDOWN_MS = 60 * 1000;
+const affixIndexCache: Partial<Record<GameId, { index: OverlayAffixIndex; fetchedAt: number }>> = {};
+const affixFetchInFlight: Partial<Record<GameId, boolean>> = {};
+const affixLastErrorAt: Partial<Record<GameId, number>> = {};
+
+function getCachedAffixIndex(targetGame: GameId): OverlayAffixIndex | null {
+  const cached = affixIndexCache[targetGame];
+  if (!cached) return null;
+  if (Date.now() - cached.fetchedAt >= AFFIX_INDEX_TTL_MS) {
+    delete affixIndexCache[targetGame];
+    return null;
+  }
+  return cached.index;
+}
+
+function prefetchAffixIndexIfStale(targetGame: GameId): void {
+  const now = Date.now();
+  const cached = affixIndexCache[targetGame];
+  if (cached && now - cached.fetchedAt < AFFIX_INDEX_TTL_MS) return;
+  if (affixFetchInFlight[targetGame]) return;
+  const lastErr = affixLastErrorAt[targetGame] ?? 0;
+  if (lastErr && now - lastErr < AFFIX_RETRY_COOLDOWN_MS) return;
+
+  affixFetchInFlight[targetGame] = true;
+  void invoke<OverlayDbAffixesPayload>("overlay_get_db_affixes", {
+    game: targetGame,
+  })
+    .then((payload) => {
+      const built = buildOverlayAffixIndex(payload);
+      if (built && built.game === targetGame) {
+        affixIndexCache[targetGame] = { index: built, fetchedAt: Date.now() };
+        delete affixLastErrorAt[targetGame];
+      }
+    })
+    .catch(() => {
+      affixLastErrorAt[targetGame] = Date.now();
+    })
+    .finally(() => {
+      affixFetchInFlight[targetGame] = false;
+    });
+}
 
 type OverlayViewMode = "price" | "compare";
 
@@ -261,6 +313,8 @@ export const OverlayApp: React.FC = () => {
   const [economyState, setEconomyState] = useState<EconomyCardState | null>(null);
   const [slotState, setSlotState] = useState<SlotComparisonCardState | null>(null);
   const [busyCompare, setBusyCompare] = useState(false);
+  // 캡처 시점의 사전 캐시 DB 어픽스 인덱스 스냅샷(뒤늦은 로드로 초기 필터 덮어쓰기·2회 자동 검색 방지)
+  const [capturedAffixIndex, setCapturedAffixIndex] = useState<OverlayAffixIndex | null>(null);
 
   const seqRef = useRef(0);
   const effectiveGame: GameId = conn.activeBuild?.game ?? game;
@@ -315,11 +369,19 @@ export const OverlayApp: React.FC = () => {
     };
   }, [effectiveGame]);
 
+  // CSP(connect-src 'none')를 유지한 채 Rust 고정 오리진 24h 로컬 캐시에서 DB 어픽스 인덱스를 사전 준비한다.
+  useEffect(() => {
+    prefetchAffixIndexIfStale(effectiveGame);
+  }, [effectiveGame]);
+
   const parsed = useMemo(
     () => (looksLikeItemClipboard(rawText) ? parseItemClipboard(rawText) : null),
     [rawText],
   );
-  const decision = useMemo(() => (parsed ? evaluateItemDecision(parsed) : null), [parsed]);
+  const decision = useMemo(
+    () => (parsed ? evaluateItemDecision(parsed, { affixIndex: capturedAffixIndex }) : null),
+    [parsed, capturedAffixIndex],
+  );
 
   const analyzeClipboardText = useCallback(
     async (text: string, activeGame: GameId) => {
@@ -333,6 +395,9 @@ export const OverlayApp: React.FC = () => {
       }
       const seq = ++seqRef.current;
       setCaptureNotice(null);
+      // 현재 캡처는 준비된 스냅샷만 즉시 사용하고, 만료·이전 실패 시에는 백그라운드에서 다음 캡처용으로 갱신한다.
+      setCapturedAffixIndex(getCachedAffixIndex(activeGame));
+      prefetchAffixIndexIfStale(activeGame);
       setRawText(text);
       // 시세 판단 우선: 새 아이템을 읽으면 시세 탭으로 즉시 전환하고 이전 비교 결과·이미지를 비운다.
       setActiveView("price");
@@ -373,6 +438,7 @@ export const OverlayApp: React.FC = () => {
           kind: ecoKind,
           base: queryBase ?? null,
           corrupted: ecoKind === "unique" ? itemParsed.corrupted : null,
+          league: activeLeagueCache[activeGame] ?? activeLeague ?? null,
         })
           .then((data) => {
             if (seq !== seqRef.current) return;
@@ -386,7 +452,7 @@ export const OverlayApp: React.FC = () => {
         setEconomyState(null);
       }
     },
-    [isKo],
+    [isKo, activeLeague],
   );
 
   // 온디맨드 내 빌드 비교 — 유저가 [내 빌드와 비교] 버튼을 클릭할 때만 실행한다.
@@ -620,6 +686,18 @@ export const OverlayApp: React.FC = () => {
   const handleLiveTradeSearch = useCallback(
     (payload: LiveTradeFilterPayload) =>
       invoke<LiveTradeResult>("overlay_trade_search", { request: payload }),
+    [],
+  );
+
+  const handleLoadCraftCandidates = useCallback(
+    (params: { game: GameId; league: string; raw: string; lang: "ko" | "en" }) =>
+      invoke<CraftCandidatesResponse>("overlay_get_craft_candidates", params),
+    [],
+  );
+
+  const handleCompareCraftCandidate = useCallback(
+    (request: CraftUpsideCompareRequest<LiveTradeFilterPayload>) =>
+      invoke<CraftUpsideCompareOutcome>("overlay_search_trade_craft_upside", { request }),
     [],
   );
 
@@ -881,6 +959,8 @@ export const OverlayApp: React.FC = () => {
               hideSlotGrid
               onOpenTradeUrl={handleOpenTradeUrl}
               onLiveTradeSearch={handleLiveTradeSearch}
+              onLoadCraftCandidates={handleLoadCraftCandidates}
+              onCompareCraftCandidate={handleCompareCraftCandidate}
             />
           ) : (
             <div className="hud-compare-view">

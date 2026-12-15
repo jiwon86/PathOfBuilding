@@ -4,8 +4,22 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
 import { looksLikeItemClipboard, parseItemClipboard } from "../src/overlay/itemClipboardParser.ts";
 import { evaluateItemDecision } from "../src/overlay/itemDecisionRules.ts";
+import {
+  buildOverlayAffixIndex,
+  evaluateCoreModRelativeStrength,
+} from "../src/overlay/overlayAffixIndex.ts";
+import {
+  computeCraftPriceDelta,
+  evaluateCraftCompareBaseline,
+  extractUniqueSellerFloorSample,
+  rankComparedCraftCandidates,
+} from "../src/overlay/craftUpside.ts";
 import { buildDailyTrendSeries } from "../src/overlay/priceTrendMath.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -58,27 +72,67 @@ test("한글 PoE 2 마법 +5 번개 마법봉(Ctrl+C 일반 복사): 제작용 �
   );
 });
 
-test("영문 고급 복사(Ctrl+Alt+C) 희귀 반지: 빈 접사 확정 + 내 빌드 잠금 저항(화염)은 절대 완화하지 않음", () => {
-  const sample = [
-    "Item Class: Rings",
-    "Rarity: Rare",
-    "Storm Spiral",
-    "Ruby Ring",
-    "--------",
-    "Item Level: 81",
-    "--------",
-    '{ Implicit Modifier "Ruby" }',
-    "+28% to Fire Resistance (implicit)",
-    "--------",
-    '{ Prefix Modifier "Hale" (Tier: 2) }',
-    "+96 to maximum Life",
-    '{ Suffix Modifier "of the Magma" (Tier: 1) }',
-    "+44% to Fire Resistance",
-    '{ Suffix Modifier "of the Tempest" (Tier: 2) }',
-    "+36% to Lightning Resistance",
-  ].join("\n");
+const advancedRareRing = [
+  "Item Class: Rings",
+  "Rarity: Rare",
+  "Storm Spiral",
+  "Ruby Ring",
+  "--------",
+  "Item Level: 81",
+  "--------",
+  '{ Implicit Modifier "Ruby" }',
+  "+28% to Fire Resistance (implicit)",
+  "--------",
+  '{ Prefix Modifier "Hale" (Tier: 2) }',
+  "+96 to maximum Life",
+  '{ Suffix Modifier "of the Magma" (Tier: 1) }',
+  "+44% to Fire Resistance",
+  '{ Suffix Modifier "of the Tempest" (Tier: 2) }',
+  "+36% to Lightning Resistance",
+].join("\n");
 
-  const parsed = parseItemClipboard(sample);
+test("시세 패널은 감정된 데스크톱 장비에서만 실시간 매물을 맨 위에 표시한다", async (t) => {
+  const server = await createServer({
+    root: path.resolve(__dirname, ".."),
+    configFile: false,
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  t.after(() => server.close());
+  const { ItemDecisionCard } = await server.ssrLoadModule("/src/overlay/ItemDecisionCard.tsx");
+  const desktop = { onLiveTradeSearch: assert.fail };
+  const unique = "Item Class: Belts\nRarity: Unique\nHeadhunter\nHeavy Belt\n--------\nItem Level: 84";
+  function sections(raw, props = {}) {
+    const parsed = parseItemClipboard(raw);
+    const html = renderToStaticMarkup(createElement(ItemDecisionCard, {
+      game: "poe2", lang: "en", parsed, decision: evaluateItemDecision(parsed),
+      activeLeague: "Standard", onLoadCraftCandidates: assert.fail, ...props,
+    }));
+    const panel = html.split('class="ov-market-panel">')[1];
+    assert.ok(panel);
+    if (props.onLiveTradeSearch && !parsed.unidentified) {
+      assert.match(panel.slice(0, 80), /^<div class="ov-section ov-live-section"/);
+    }
+    return panel.match(/ov-live-section|Trade Filter Draft|ov-craft-section|League Reference|Valuation|ov-action-section/g);
+  }
+  assert.deepEqual(sections(advancedRareRing, desktop), [
+    "ov-live-section", "Trade Filter Draft", "ov-craft-section", "Valuation", "ov-action-section",
+  ]);
+  assert.deepEqual(sections(advancedRareRing), [
+    "Valuation", "Trade Filter Draft", "ov-craft-section", "ov-action-section",
+  ]);
+  const economy = { loading: true, data: null };
+  assert.deepEqual(sections(unique, { ...desktop, economy }), [
+    "ov-live-section", "Trade Filter Draft", "League Reference", "ov-action-section",
+  ]);
+  assert.deepEqual(sections(unique, { economy }), ["League Reference", "Trade Filter Draft", "ov-action-section"]);
+  assert.deepEqual(sections(unique + "\n--------\nUnidentified", { ...desktop, economy }), [
+    "League Reference", "Trade Filter Draft", "ov-action-section",
+  ]);
+});
+
+test("영문 고급 복사(Ctrl+Alt+C) 희귀 반지: 빈 접사 확정 + 내 빌드 잠금 저항(화염)은 절대 완화하지 않음", () => {
+  const parsed = parseItemClipboard(advancedRareRing);
   assert.equal(parsed.lang, "en");
   assert.equal(parsed.copyKind, "advanced");
   assert.equal(parsed.rarity, "rare");
@@ -526,6 +580,19 @@ test("아이템 의사결정 카드·스크롤바 시각 불변량: 실제 화�
   assert.ok(
     cardCss.includes("grid-template-columns: 20px minmax(0, 1fr) 20px"),
     "Tooltip mod rows must use a symmetric 20px-1fr-20px grid so centered text aligns with header/properties",
+  );
+  assert.ok(
+    cardCss.includes(".ov-tt-mod-row.has-tier-col") &&
+      cardCss.includes("grid-template-columns: 20px 58px minmax(0, 1fr)"),
+    "Tooltip mod rows with tiers must render a dedicated tier column immediately to the right of the checkbox",
+  );
+  assert.ok(
+    cardSrc.includes("ov-tt-tier-col") &&
+      cardSrc.includes("ov-tt-tier-badge") &&
+      !cardSrc.includes("ov-tt-meta-txt") &&
+      cardSrc.indexOf('className="ov-mod-check"') < cardSrc.indexOf("ov-tt-tier-col") &&
+      cardSrc.indexOf("ov-tt-tier-col") < cardSrc.indexOf('className="ov-tt-mod-center"'),
+    "Tier badge must sit in its dedicated column right after the checkbox, not inline to the right of mod text",
   );
   assert.ok(
     cardCss.includes("width: 84px;") && cardCss.includes("height: 26px;"),
@@ -1248,4 +1315,613 @@ test("PoE 2 카오스 무기·화살통·무궁한 주얼(A-1/A-2/A-3): 속성·
   assert.equal(timelessEn.explicitMods[2].text, "Desecration makes this item unstable");
   assert.equal(timelessEn.flavourText, null);
   assert.deepEqual(timelessEn.unrecognizedSections, []);
+});
+
+test("접사 헤더(headerId) 단위 판정: 2줄 하이브리드 마법 접두어가 접미어를 탈락시키지 않고, 희귀 T1 하이브리드 1개가 핵심 2개로 과대평가되지 않는다", () => {
+  // 1) 마법 2줄 하이브리드 접두어 + 1줄 접미어: 3줄 모두 선택되어야 함(기존 slice(0, 2) 접미어 탈락 버그 회귀)
+  const magicHybrid = parseItemClipboard(
+    [
+      "아이템 종류: 양손 검",
+      "아이템 희귀도: 마법",
+      "아이템 레벨: 78",
+      "--------",
+      '{ 접두어 속성 부여 "군주의" (등급: 2) — 피해, 물리, 공격 }',
+      "물리 피해 68(65-74)% 증가",
+      "정확도 +155(150-174)",
+      '{ 접미어 속성 부여 "- 경축" (등급: 1) — 공격, 속도 }',
+      "공격 속도 24(23-25)% 증가",
+    ].join("\n"),
+  );
+  assert.equal(magicHybrid.explicitMods.length, 3);
+  assert.ok(magicHybrid.explicitMods[0].headerId);
+  assert.equal(magicHybrid.explicitMods[0].headerId, magicHybrid.explicitMods[1].headerId);
+  assert.notEqual(magicHybrid.explicitMods[0].headerId, magicHybrid.explicitMods[2].headerId);
+  const magicDecision = evaluateItemDecision(magicHybrid);
+  assert.deepEqual(
+    magicDecision.modRows.filter((r) => r.defaultChecked).map((r) => r.mod.text),
+    ["물리 피해 68% 증가", "정확도 +155", "공격 속도 24% 증가"],
+  );
+
+  // 2) 완성품 희귀(5접사: 빈 접사 1개 -> 제작 베이스 아님)에 T1 2줄 하이브리드 접두어 1개 + 저티어 잡옵 4개:
+  //    핵심 접사 1개(2개가 아님)로 집계되어 finished_rare에서 high로 과대평가되지 않는다.
+  const rareSingleHybrid = parseItemClipboard(
+    [
+      "아이템 종류: 양손 검",
+      "아이템 희귀도: 희귀",
+      "무명 검",
+      "몬탄테",
+      "--------",
+      "아이템 레벨: 82",
+      "--------",
+      '{ 접두어 속성 부여 "독재자의" (등급: 1) — 피해, 물리, 공격 }',
+      "물리 피해 76(75-79)% 증가",
+      "정확도 +180(175-200)",
+      '{ 접두어 속성 부여 "약한" (등급: 8) — 공격 }',
+      "정확도 +24(20-30)",
+      '{ 접미어 속성 부여 "- 약탈" (등급: 7) — 생명력 }',
+      "처치한 적 하나당 생명력 12(10-15) 획득",
+      '{ 접미어 속성 부여 "- 흡수" (등급: 7) — 마나 }',
+      "처치한 적 하나당 마나 8(6-10) 획득",
+      '{ 접미어 속성 부여 "- 경감" (등급: 7) }',
+      "적 기절 한계치 10(8-12)% 감소",
+    ].join("\n"),
+  );
+  const rareDecision = evaluateItemDecision(rareSingleHybrid);
+  assert.equal(rareDecision.role, "finished_rare");
+  assert.notEqual(
+    rareDecision.marketVerdict.grade,
+    "high",
+    "T1 2줄 하이브리드 접사 1개만으로 핵심 2줄(high)로 과대평가되면 안 된다",
+  );
+});
+
+test("DB 어픽스 부위별 상대 강도(overlayAffixIndex): PoE 1 +85 생명력은 반지 최상위권(2/8) vs 갑옷 중위권(7/13), PoE 2 일반 복사 희귀도 17%는 단정 금지", () => {
+  const poe1Path = path.resolve(__dirname, "../../../out/db/poe1/affixes.json.gz");
+  const poe2Path = path.resolve(__dirname, "../../../out/db/poe2/affixes.json.gz");
+  assert.ok(fs.existsSync(poe1Path) && fs.existsSync(poe2Path), "로컬 DB affixes.json.gz 번들이 필요합니다");
+
+  const poe1Idx = buildOverlayAffixIndex(JSON.parse(zlib.gunzipSync(fs.readFileSync(poe1Path)).toString("utf8")));
+  const poe2Idx = buildOverlayAffixIndex(JSON.parse(zlib.gunzipSync(fs.readFileSync(poe2Path)).toString("utf8")));
+  assert.ok(poe1Idx && poe2Idx);
+
+  const poe1Ring = parseItemClipboard(
+    [
+      "Item Class: Rings",
+      "Rarity: Rare",
+      "Blood Band",
+      "Ruby Ring",
+      "--------",
+      "Item Level: 84",
+      "--------",
+      "+85 to maximum Life",
+    ].join("\n"),
+  );
+  const poe1Armour = parseItemClipboard(
+    [
+      "Item Class: Body Armours",
+      "Rarity: Rare",
+      "Blood Plate",
+      "Astral Plate",
+      "--------",
+      "Item Level: 84",
+      "--------",
+      "+85 to maximum Life",
+    ].join("\n"),
+  );
+  const poe1ArmourLow = parseItemClipboard(
+    [
+      "Item Class: Body Armours",
+      "Rarity: Rare",
+      "Weak Plate",
+      "Astral Plate",
+      "--------",
+      "Item Level: 84",
+      "--------",
+      "+35 to maximum Life",
+    ].join("\n"),
+  );
+
+  const ringDec = evaluateItemDecision(poe1Ring, { affixIndex: poe1Idx });
+  const armourDec = evaluateItemDecision(poe1Armour, { affixIndex: poe1Idx });
+  const armourLowDec = evaluateItemDecision(poe1ArmourLow, { affixIndex: poe1Idx });
+
+  assert.equal(ringDec.modRows[0].relativeBracket?.rank, 2);
+  assert.equal(ringDec.modRows[0].relativeBracket?.total, 8);
+  assert.equal(ringDec.modRows[0].relativeBracket?.isTopBracket, true);
+  assert.equal(ringDec.modRows[0].valueTier, "core");
+
+  assert.equal(armourDec.modRows[0].relativeBracket?.rank, 7);
+  assert.equal(armourDec.modRows[0].relativeBracket?.total, 13);
+  assert.equal(armourDec.modRows[0].relativeBracket?.isTopBracket, false);
+  assert.equal(armourDec.modRows[0].valueTier, "useful");
+
+  assert.equal(armourLowDec.modRows[0].relativeBracket?.isLowBracket, true);
+  assert.equal(armourLowDec.modRows[0].valueTier, "low");
+
+  // PoE 2 일반 복사 반지 희귀도 17%는 접두(16-19)와 접미(15-18)가 겹치므로 단정하지 않고 null 폴백 + unknown 유지
+  const poe2NormalRarity = parseItemClipboard(
+    [
+      "아이템 종류: 반지",
+      "아이템 희귀도: 희귀",
+      "행운의 고리",
+      "루비 반지",
+      "--------",
+      "아이템 레벨: 82",
+      "--------",
+      "발견하는 아이템 희귀도 17% 증가",
+    ].join("\n"),
+  );
+  assert.equal(poe2NormalRarity.affixCapacity.certainty, "unknown");
+  const poe2NormDec = evaluateItemDecision(poe2NormalRarity, { affixIndex: poe2Idx });
+  assert.equal(poe2NormDec.modRows[0].relativeBracket, null);
+
+  // 고급 복사로 접두 확정 시에는 정확히 최상위(1/3)로 판별
+  const poe2AdvRarity = parseItemClipboard(
+    [
+      "아이템 종류: 반지",
+      "아이템 희귀도: 희귀",
+      "행운의 고리",
+      "루비 반지",
+      "--------",
+      "아이템 레벨: 82",
+      "--------",
+      '{ 접두어 속성 부여 "용의" (등급: 1) — 희귀도 }',
+      "발견하는 아이템 희귀도 17(16-19)% 증가",
+    ].join("\n"),
+  );
+  const relAdv = evaluateCoreModRelativeStrength(poe2Idx, {
+    category: poe2AdvRarity.category,
+    itemClassRaw: poe2AdvRarity.itemClassRaw,
+    signalKey: "item_rarity",
+    mod: poe2AdvRarity.explicitMods[0],
+    isMultiLineAffix: false,
+  });
+  assert.equal(relAdv?.rank, 1);
+  assert.equal(relAdv?.total, 3);
+  assert.equal(relAdv?.isTopBracket, true);
+});
+
+test("미매핑 보호 및 DB 사전 캐시 UI 불변량: 매물 상단 경고·전부 미매핑 보류·overlay_get_db_affixes 연결", () => {
+  const cardSrc = fs.readFileSync(path.resolve(__dirname, "../src/overlay/ItemDecisionCard.tsx"), "utf8");
+  const overlaySrc = fs.readFileSync(path.resolve(__dirname, "../../../desktop/src/OverlayApp.tsx"), "utf8");
+
+  assert.ok(cardSrc.includes("blockedAllUnmapped"), "전부 미매핑 보류 카드가 있어야 한다");
+  assert.ok(cardSrc.includes("allowUnmappedBroadSearch: true"), "명시적 넓은 검색 재시도 경로가 있어야 한다");
+  const bannerIdx = cardSrc.indexOf("ov-live-unmapped-banner");
+  const listIdx = cardSrc.indexOf("ov-live-list");
+  assert.ok(bannerIdx > 0 && listIdx > bannerIdx, "미매핑 경고 배너는 매물 목록 상단에 표시되어야 한다");
+  assert.ok(overlaySrc.includes("overlay_get_db_affixes"), "오버레이 앱이 CSP 안전한 Rust IPC로 DB 어픽스를 사전 캐시해야 한다");
+});
+
+test("빈 접사 크래프팅 호가 차이(computeCraftPriceDelta): 판매자 중복 제거·5명 중앙값·음수 차감 보존·보류 경계 검증", () => {
+  const mkListings = (entries) =>
+    entries.map(([accountName, priceAmount, priceCurrency]) => ({
+      accountName,
+      priceAmount,
+      priceCurrency,
+      corrupted: false,
+      instantBuyout: true,
+    }));
+
+  const baseListings = mkListings([
+    ["sellerD", 10, "exalted"],
+    ["sellerA", 5, "exalted"],
+    ["sellerE", 12, "exalted"],
+    ["sellerA", 3, "exalted"], // 같은 판매자 더 저렴한 매물 -> 3으로 1건 축약
+    ["sellerB", 6, "exalted"],
+    ["sellerZ", 40, "exalted"], // 비정렬 고가 매물 -> 가격 오름차순 상위 5명에서 제외되어야 함
+    ["sellerC", 8, "exalted"],
+    ["", 1, "exalted"], // 판매자 계정 누락 -> 제외
+    ["sellerF", 0, "exalted"], // 비양수 호가 -> 제외
+  ]);
+  const sample = extractUniqueSellerFloorSample(baseListings);
+  assert.equal(sample.sellerCount, 6);
+  assert.equal(sample.mixedCurrency, false);
+  assert.deepEqual(
+    sample.topFive.map((q) => q.amount),
+    [3, 6, 8, 10, 12],
+  );
+
+  const baseResult = {
+    ok: true,
+    listings: baseListings,
+    unmappedMods: [],
+    blockedAllUnmapped: false,
+    queryFingerprint: "fp-base-01",
+    checkedAtUnix: 1700000100,
+  };
+  const targetListings = mkListings([
+    ["t1", 15, "exalted"],
+    ["t2", 18, "exalted"],
+    ["t3", 20, "exalted"],
+    ["t4", 24, "exalted"],
+    ["t5", 30, "exalted"],
+  ]);
+  const cost = {
+    methodLabelKo: "엑잘티드 오브 1개",
+    methodLabelEn: "1x Exalted Orb",
+    currency: "exalted",
+    amount: 1,
+    league: "Conquerors of Wraeclast",
+    stale: false,
+  };
+
+  // 기준 5명 [3, 6, 8, 10, 12] -> 중앙값 8; 목표 [15, 18, 20, 24, 30] -> 중앙값 20; Δ=+12, 차감 후=+11
+  const okDelta = computeCraftPriceDelta({
+    baseResult,
+    compareOutcome: {
+      ok: true,
+      candidateId: "p-life-t1",
+      baseFingerprint: "fp-base-01",
+      resolvedStatId: "explicit.stat_life",
+      queryId: "q1",
+      tradeUrl: "https://example.invalid/q1",
+      total: 40,
+      listings: targetListings,
+      checkedAtUnix: 1700000110,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: "Conquerors of Wraeclast",
+    materialCost: cost,
+  });
+  assert.equal(okDelta.status, "ready");
+  assert.equal(okDelta.baseMedian, 8);
+  assert.equal(okDelta.targetMedian, 20);
+  assert.equal(okDelta.delta, 12);
+  assert.equal(okDelta.materialCostAmount, 1);
+  assert.equal(okDelta.netAfterCost, 11);
+
+  // 음수 차감값도 숨기지 않고 그대로 보존한다 (Δ=+0.5, 비용=1 -> net=-0.5)
+  const negDelta = computeCraftPriceDelta({
+    baseResult,
+    compareOutcome: {
+      ok: true,
+      candidateId: "p-small",
+      baseFingerprint: "fp-base-01",
+      resolvedStatId: "explicit.stat_life",
+      queryId: "q2",
+      tradeUrl: null,
+      total: 10,
+      listings: mkListings([
+        ["t1", 7, "exalted"],
+        ["t2", 8, "exalted"],
+        ["t3", 8.5, "exalted"],
+        ["t4", 9, "exalted"],
+        ["t5", 10, "exalted"],
+      ]),
+      checkedAtUnix: 1700000112,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: "Conquerors of Wraeclast",
+    materialCost: cost,
+  });
+  assert.equal(negDelta.status, "ready");
+  assert.equal(negDelta.delta, 0.5);
+  assert.equal(negDelta.netAfterCost, -0.5);
+
+  // 매물 통화(divine) != 재료비 통화(exalted) -> 호가 차이는 표시하되 환산 없는 비용 차감은 보류
+  const divBase = {
+    ...baseResult,
+    listings: mkListings([
+      ["a1", 2, "divine"],
+      ["a2", 3, "divine"],
+      ["a3", 4, "divine"],
+      ["a4", 5, "divine"],
+      ["a5", 6, "divine"],
+    ]),
+  };
+  const divDelta = computeCraftPriceDelta({
+    baseResult: divBase,
+    compareOutcome: {
+      ok: true,
+      candidateId: "p-div",
+      baseFingerprint: "fp-base-01",
+      resolvedStatId: "explicit.stat_life",
+      queryId: "q3",
+      tradeUrl: null,
+      total: 12,
+      listings: mkListings([
+        ["b1", 5, "divine"],
+        ["b2", 6, "divine"],
+        ["b3", 7, "divine"],
+        ["b4", 8, "divine"],
+        ["b5", 9, "divine"],
+      ]),
+      checkedAtUnix: 1700000115,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: "Conquerors of Wraeclast",
+    materialCost: cost,
+  });
+  assert.equal(divDelta.status, "ready");
+  assert.equal(divDelta.delta, 3);
+  assert.equal(divDelta.netAfterCost, null);
+  assert.ok(divDelta.costDeductionHeldReasonKo);
+
+  // 표본 부족 (<5명) 보류
+  const lowSample = computeCraftPriceDelta({
+    baseResult,
+    compareOutcome: {
+      ok: true,
+      candidateId: "p-low",
+      baseFingerprint: "fp-base-01",
+      resolvedStatId: "explicit.stat_life",
+      queryId: "q4",
+      tradeUrl: null,
+      total: 4,
+      listings: mkListings([
+        ["b1", 10, "exalted"],
+        ["b2", 12, "exalted"],
+        ["b3", 14, "exalted"],
+        ["b4", 16, "exalted"],
+      ]),
+      checkedAtUnix: 1700000116,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: "Conquerors of Wraeclast",
+    materialCost: cost,
+  });
+  assert.equal(lowSample.status, "insufficient_sample");
+  assert.equal(lowSample.delta, null);
+
+  // 혼합 통화 보류
+  const mixed = computeCraftPriceDelta({
+    baseResult,
+    compareOutcome: {
+      ok: true,
+      candidateId: "p-mix",
+      baseFingerprint: "fp-base-01",
+      resolvedStatId: "explicit.stat_life",
+      queryId: "q5",
+      tradeUrl: null,
+      total: 5,
+      listings: mkListings([
+        ["b1", 10, "exalted"],
+        ["b2", 12, "exalted"],
+        ["b3", 14, "exalted"],
+        ["b4", 1, "divine"],
+        ["b5", 2, "divine"],
+      ]),
+      checkedAtUnix: 1700000117,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: "Conquerors of Wraeclast",
+    materialCost: cost,
+  });
+  assert.equal(mixed.status, "mixed_currency");
+
+  // 지문 불일치 보류
+  const fpMismatch = computeCraftPriceDelta({
+    baseResult,
+    compareOutcome: {
+      ok: true,
+      candidateId: "p-stale",
+      baseFingerprint: "fp-old",
+      resolvedStatId: "explicit.stat_life",
+      queryId: "q6",
+      tradeUrl: null,
+      total: 20,
+      listings: targetListings,
+      checkedAtUnix: 1700000118,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: "Conquerors of Wraeclast",
+    materialCost: cost,
+  });
+  assert.equal(fpMismatch.status, "stale_or_changed");
+
+  // 기준 검색 조건 준비 상태 검증 (120초 경과·베이스 미고정·타락·옵션 0개·기준 0매물·미매핑 차단)
+  const freshCtx = {
+    lockBase: true,
+    corrupted: "uncorrupted",
+    league: "Conquerors of Wraeclast",
+    selectedModCount: 2,
+  };
+  assert.equal(
+    evaluateCraftCompareBaseline({
+      baseLoading: false,
+      liveFiltersDirty: false,
+      baseResult,
+      filterContext: freshCtx,
+      nowUnix: 1700000190,
+    }).ready,
+    true,
+  );
+  assert.equal(
+    evaluateCraftCompareBaseline({
+      baseLoading: false,
+      liveFiltersDirty: false,
+      baseResult,
+      filterContext: { ...freshCtx, selectedModCount: 0 },
+      nowUnix: 1700000150,
+    }).ready,
+    false,
+  );
+  assert.equal(
+    evaluateCraftCompareBaseline({
+      baseLoading: false,
+      liveFiltersDirty: false,
+      baseResult: { ...baseResult, listings: [], total: 0 },
+      filterContext: freshCtx,
+      nowUnix: 1700000150,
+    }).ready,
+    false,
+  );
+  assert.equal(
+    evaluateCraftCompareBaseline({
+      baseLoading: false,
+      liveFiltersDirty: false,
+      baseResult,
+      filterContext: freshCtx,
+      nowUnix: 1700000250,
+    }).ready,
+    false,
+  );
+  assert.equal(
+    evaluateCraftCompareBaseline({
+      baseLoading: false,
+      liveFiltersDirty: false,
+      baseResult,
+      filterContext: { ...freshCtx, lockBase: false },
+      nowUnix: 1700000150,
+    }).ready,
+    false,
+  );
+  assert.equal(
+    evaluateCraftCompareBaseline({
+      baseLoading: false,
+      liveFiltersDirty: false,
+      baseResult: { ...baseResult, unmappedMods: ["알 수 없는 옵션"] },
+      filterContext: freshCtx,
+      nowUnix: 1700000150,
+    }).ready,
+    false,
+  );
+});
+
+test("분열→일반 검색 전환 및 크래프팅 호가 비교 UI·IPC 불변량", () => {
+  const cardSrc = fs.readFileSync(path.resolve(__dirname, "../src/overlay/ItemDecisionCard.tsx"), "utf8");
+  const overlaySrc = fs.readFileSync(path.resolve(__dirname, "../../../desktop/src/OverlayApp.tsx"), "utf8");
+
+  // 분열 옵션 일반 검색 전환 UI 및 searchScope 계약
+  assert.ok(cardSrc.includes("fracturedAsExplicit"));
+  assert.ok(cardSrc.includes('searchScope?: "explicit"'));
+  assert.ok(cardSrc.includes("분열 고정") && cardSrc.includes("일반 옵션"));
+  assert.ok(cardSrc.includes("is-fractured-explicit"));
+
+  // 크래프팅 호가 비교 정직 명칭 및 허위 확률/EV 금지
+  assert.ok(cardSrc.includes("목표 충족 매물의 호가 차이"));
+  assert.ok(cardSrc.includes("1회 재료비"));
+  assert.ok(cardSrc.includes("적중 가정 · 비용 차감 후 차이"));
+  assert.equal(cardSrc.includes("기대값"), false);
+  assert.equal(cardSrc.includes("수익률"), false);
+
+  // Desktop IPC 연결 및 league 전달 보강
+  assert.ok(overlaySrc.includes("overlay_get_craft_candidates"));
+  assert.ok(overlaySrc.includes("overlay_search_trade_craft_upside"));
+  assert.ok(overlaySrc.includes("league: activeLeagueCache[activeGame]"));
+
+  // MVP 개선(시너지 배지·상위 3개 순차 스캔·중단·다른 합법 옵션 피커·펼침 시 1순위 1회 자동 확인) 불변량
+  assert.ok(cardSrc.includes("엑잘 한 번 질러볼까?"));
+  assert.ok(cardSrc.includes("최고가 스캔") && cardSrc.includes("스캔 중단"));
+  assert.ok(cardSrc.includes("다른 합법 옵션 고르기"));
+  assert.ok(cardSrc.includes("최고가 후보 1위") && cardSrc.includes("조회한 후보 중 1위"));
+  assert.ok(
+    cardSrc.includes("craftExpandSeq") && cardSrc.includes("autoComparedExpandSeqRef"),
+    "크래프팅 카드 펼침별 1순위 1회 자동 조회 선점 가드가 있어야 한다",
+  );
+  assert.ok(
+    cardSrc.includes("window.clearTimeout(timerId)"),
+    "닫힘·캡처·필터·재검색 시 자동 비교 1.2초 대기 예약을 폐기해야 한다",
+  );
+  assert.ok(
+    cardSrc.includes("시너지 1순위 1회 자동 확인"),
+    "데스크톱 펼침 안내 문구에 시너지 1순위 1회 자동 확인 동작이 명시되어야 한다",
+  );
+});
+
+test("빈 접사 호가 비교 자동 순위 정렬(rankComparedCraftCandidates): 동일 통화·지문만 정렬, 혼합 통화·비양수 1위 보류", () => {
+  const mkCand = (id, labelKo) => ({
+    id,
+    side: "suffix",
+    group: id,
+    tier: 1,
+    tierCount: 6,
+    labelKo,
+    labelEn: id,
+    templateEn: "+#%",
+    scope: "explicit",
+    minValue: 20,
+    maxValue: 25,
+    unitSuffix: "%",
+    requiredLevel: 80,
+    statId: null,
+  });
+  const mkSummary = (status, delta, currency, netAfterCost = delta != null ? delta - 1 : null) => ({
+    status,
+    currency,
+    baseMedian: 10,
+    targetMedian: delta != null ? 10 + delta : null,
+    delta,
+    materialCostAmount: 1,
+    materialCostCurrency: currency,
+    netAfterCost,
+    costDeductionHeldReasonKo: null,
+    costDeductionHeldReasonEn: null,
+    baseSellerCount: 5,
+    targetSellerCount: 5,
+    baseCheckedAtUnix: 1700000100,
+    targetCheckedAtUnix: 1700000105,
+    holdReasonKo: null,
+    holdReasonEn: null,
+  });
+
+  const cands = [mkCand("a", "A"), mkCand("b", "B"), mkCand("c", "C")];
+
+  // 동일 지문·동일 통화 3건 -> Δ 내림차순 정렬 (b: +18 > c: +5 > a: +2), 1위 b
+  const ranked = rankComparedCraftCandidates({
+    candidates: cands,
+    summariesById: {
+      a: mkSummary("ready", 2, "exalted"),
+      b: mkSummary("ready", 18, "exalted"),
+      c: mkSummary("ready", 5, "exalted"),
+    },
+    expectedBaseFingerprint: "fp-1",
+    fingerprintsById: { a: "fp-1", b: "fp-1", c: "fp-1" },
+  });
+  assert.equal(ranked.canRank, true);
+  assert.equal(ranked.rankedCount, 3);
+  assert.equal(ranked.topCandidateId, "b");
+  assert.deepEqual(
+    ranked.orderedCandidates.map((c) => c.id),
+    ["b", "c", "a"],
+  );
+  assert.equal(ranked.rankById.b, 1);
+
+  // 모든 Δ가 0 이하이면 순위는 매기되 '최고가 후보 1위'(topCandidateId)는 표시하지 않는다.
+  const allNonPos = rankComparedCraftCandidates({
+    candidates: cands,
+    summariesById: {
+      a: mkSummary("ready", -2, "exalted"),
+      b: mkSummary("ready", 0, "exalted"),
+    },
+    expectedBaseFingerprint: "fp-1",
+    fingerprintsById: { a: "fp-1", b: "fp-1" },
+  });
+  assert.equal(allNonPos.canRank, true);
+  assert.equal(allNonPos.topCandidateId, null);
+
+  // 통화가 다르면(exalted vs divine) 자동 정렬 보류
+  const mixed = rankComparedCraftCandidates({
+    candidates: cands,
+    summariesById: {
+      a: mkSummary("ready", 15, "exalted"),
+      b: mkSummary("ready", 2, "divine"),
+    },
+    expectedBaseFingerprint: "fp-1",
+    fingerprintsById: { a: "fp-1", b: "fp-1" },
+  });
+  assert.equal(mixed.canRank, false);
+  assert.equal(mixed.mixedCurrencyHold, true);
+  assert.equal(mixed.topCandidateId, null);
+
+  // 다른 지문 응답은 순위 산정에서 제외 -> 유효 1건뿐이므로 정렬 보류
+  const stale = rankComparedCraftCandidates({
+    candidates: cands,
+    summariesById: {
+      a: mkSummary("ready", 15, "exalted"),
+      b: mkSummary("ready", 30, "exalted"),
+    },
+    expectedBaseFingerprint: "fp-2",
+    fingerprintsById: { a: "fp-2", b: "fp-old" },
+  });
+  assert.equal(stale.canRank, false);
+  assert.equal(stale.rankedCount, 1);
+  assert.equal(stale.topCandidateId, null);
 });

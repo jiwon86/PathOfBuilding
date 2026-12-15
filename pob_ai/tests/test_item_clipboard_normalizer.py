@@ -9,7 +9,7 @@ import pytest
 
 from pob_ai.engine import Engine, default_poe2_repo_root
 from pob_ai.games import GameId
-from pob_ai.web.db_store import DbStore
+from pob_ai.web.db_store import DbStore, DbUnavailableError
 from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR, BundleKind, I18nBundle
 from pob_ai.web.item_clipboard_normalizer import ItemClipboardNormalizer
 
@@ -89,6 +89,73 @@ def test_advanced_copy(normalizer: ItemClipboardNormalizer) -> None:
     )
     mismatch = _ADVANCED.replace("생명력 최대치 +37(30-39)", "마나 최대치 +37(30-39)")
     assert normalizer.normalize("poe2", mismatch)["status"] == "blocked"
+
+
+_HYBRID = (
+    '\n{ 접미어 속성 부여 "- 난로" — 자원, 마나 }\n'
+    "마나 재생 속도 20(18-22)% 증가\n시야 반경 15% 증가"
+)
+
+
+@_NEEDS_INDEX
+def test_affix_item_groups_verified_english_and_korean_rolls(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = _ADVANCED + _HYBRID
+    item = normalizer.normalize_affix_item(
+        "poe2", raw + "\n--------\n메모: ~price 3 chaos"
+    )
+    assert item is not None
+    native = normalizer.normalize("poe2", raw)["normalizedRaw"]
+    assert normalizer.normalize_affix_item("poe2", native) == item
+    assert (item.base_type_en, item.kind, item.item_level) == ("Ruby Ring", "Ring", 83)
+    assert item.implicit_lines == ("+29(20-30)% to Fire Resistance",)
+    assert [(a.side, a.name, a.tier, a.mod_ids) for a in item.affixes] == [
+        ("Prefix", "Sanguine", 6, {"IncreasedLife3"}),
+        ("Suffix", "of the Kiln", 5, {"FireResist4"}),
+        ("Suffix", "of the Hearth", None, {"LightRadiusAndManaRegeneration3"}),
+    ]
+    assert item.affixes[0].lines == ("+37(30-39) to maximum Life",)
+    assert item.affixes[2].lines == (
+        "20(18-22)% increased Mana Regeneration Rate",
+        "15% increased Light Radius",
+    )
+
+
+@_NEEDS_INDEX
+def test_affix_item_rejects_incomplete_or_special_copies(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    assert normalizer.normalize_affix_item("poe1", _ADVANCED) is None
+    for raw in (
+        "",
+        _RARE,
+        _ADVANCED.replace("희귀도: 희귀", "희귀도: 고유"),
+        _ADVANCED.replace("루비 반지", "쌍보석 반지"),
+        _ADVANCED.replace("아이템 레벨: 83", ""),
+        _ADVANCED.replace("아이템 레벨: 83", "아이템 레벨: 101"),
+        _ADVANCED.replace("혈액 과다의", "알 수 없는 접사"),
+        _ADVANCED.replace("— 생명력", "— 마나"),
+        _ADVANCED.replace("등급: 6", "등급: 0"),
+        _ADVANCED.replace("접두어", "분열된 접두어"),
+        _ADVANCED.replace("접두어", "제작된 접두어"),
+        _ADVANCED.replace("접두어", "훼손된 접두어"),
+        _ADVANCED + " (crafted)",
+        _ADVANCED + "\n--------\n타락",
+        _ADVANCED + "\n--------\nMirrored",
+        _ADVANCED + "\n--------\nUnidentified",
+        _ADVANCED + "\n--------\n마나 최대치 +20",
+        _ADVANCED + "\n--------\n마나 최대치 +20 (룬)",
+        _ADVANCED + _HYBRID.rsplit("\n", 1)[0],
+        _ADVANCED + _HYBRID + "\n시야 반경 15% 증가",
+    ):
+        assert normalizer.normalize_affix_item("poe2", raw) is None, raw
+
+
+def test_affix_item_requires_the_static_mod_catalog(tmp_path: Path) -> None:
+    normalizer = ItemClipboardNormalizer(db_store=DbStore(tmp_path))
+    with pytest.raises(DbUnavailableError):
+        normalizer.normalize_affix_item("poe2", _ADVANCED)
 
 
 _QUARTERSTAFF = """아이템 종류: 육척봉
@@ -923,6 +990,102 @@ def test_unique_and_magic_titles(normalizer: ItemClipboardNormalizer) -> None:
     )
     invalid = magic.replace("혈액 과다의 루비 반지 - 가마", "미지의 반지")
     assert normalizer.normalize("poe2", invalid)["status"] == "blocked"
+
+
+@pytest.mark.skipif(
+    not DbStore().has_game("poe1"), reason="requires the published PoE1 DB bundle"
+)
+@pytest.mark.parametrize(
+    ("item_class", "base", "suffix", "wrong_base"),
+    [
+        ("Life Flasks", "Colossal Life Flask", "of Sealing", "Colossal Mana Flask"),
+        ("Jewels", "Viridian Jewel", "of Deadliness", "Cobalt Jewel"),
+        ("Jewels", "Cobalt Jewel", "of Enchanting", "Viridian Jewel"),
+    ],
+)
+def test_poe1_magic_flask_and_jewel_titles(
+    normalizer: ItemClipboardNormalizer,
+    item_class: str,
+    base: str,
+    suffix: str,
+    wrong_base: str,
+) -> None:
+    raw = f"Item Class: {item_class}\nRarity: Magic\n{base} {suffix}"
+    trade = normalizer.normalize_trade("poe1", raw)
+    assert trade and not trade["unresolvedLines"]
+    assert trade["itemClassEn"] == item_class
+    assert trade["baseTypeEn"] == base
+    assert trade["rarity"] == "magic"
+    assert normalizer.normalize_trade("poe1", raw.replace(base, wrong_base)) is None
+
+
+@_NEEDS_INDEX
+@pytest.mark.parametrize(
+    ("title", "base", "roll"),
+    [
+        ("초대형 생명력 플라스크 - 위생병", "Colossal Life Flask", 23),
+        ("자수정 호신부 - 외과의사", "Amethyst Charm", 33),
+    ],
+)
+def test_poe2_magic_flask_and_charm_charge_rolls(
+    normalizer: ItemClipboardNormalizer, title: str, base: str, roll: int
+) -> None:
+    raw = f"희귀도: 마법\n{title}\n--------\n적 처치 시 {roll}%의 확률로 충전 획득"
+    # The dictionary also has "Charge". The native modifier spells it "charge".
+    effect = f"{roll}% Chance to gain a charge when you kill an enemy"
+    result = normalizer.normalize("poe2", raw)
+    assert result["normalizedRaw"] == f"Rarity: Magic\n{base}\n--------\n{effect}"
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and not trade["unresolvedLines"]
+    assert trade["baseTypeEn"] == base
+    assert [line["english"] for line in trade["lines"]] == [effect]
+
+
+@_NEEDS_INDEX
+def test_poe2_magic_affixes_must_match_the_base(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = "Rarity: Magic\nAmethyst Charm of the Surgeon"
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and trade["baseTypeEn"] == "Amethyst Charm"
+    for title in (
+        "Ruby Ring of the Surgeon",
+        "Amethyst Charm of the Kiln",
+        "혈액 과다의 초대형 생명력 플라스크 - 위생병",
+        "상록의 루비 반지 - 가마",
+        "Time-Lost Sapphire of Enchanting",
+    ):
+        assert normalizer.normalize_trade("poe2", f"Rarity: Magic\n{title}") is None
+
+
+@_NEEDS_INDEX
+def test_poe2_charm_advanced_affix_constrains_the_effect(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    header = '{ 접미어 속성 부여 "- 외과의사" (등급: 1) — 플라스크 }'
+    raw = f"아이템 종류: 호신부\n희귀도: 마법\n자수정 호신부\n--------\n{header}\n"
+    effect = "적 처치 시 33(31-35)%의 확률로 충전 획득"
+    result = normalizer.normalize("poe2", raw + effect)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith(
+        '{ Suffix Modifier "of the Surgeon" (Tier: 1) }\n'
+        "33(31-35)% Chance to gain a charge when you kill an enemy"
+    )
+    wrong = "사용 시 생명력 300(285-350) 회복"
+    mismatch = normalizer.normalize("poe2", raw + wrong)
+    assert mismatch["status"] == "blocked"
+    assert mismatch["unresolvedLines"] == [wrong]
+
+
+@_NEEDS_INDEX
+def test_poe2_jewel_narrows_an_ambiguous_cast_speed_roll(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = "희귀도: 희귀\n별의 고리\n사파이어\n--------\n시전 속도 3% 증가"
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and not trade["unresolvedLines"]
+    assert trade["baseTypeEn"] == "Sapphire"
+    assert [line["english"] for line in trade["lines"]] == ["3% increased Cast Speed"]
 
 
 def test_placeholders_and_literal_numbers(normalizer: ItemClipboardNormalizer) -> None:

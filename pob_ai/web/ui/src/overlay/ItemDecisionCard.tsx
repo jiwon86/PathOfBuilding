@@ -1,5 +1,5 @@
 // 웹(pobagent.com) 시세 판단 모달과 Tauri 2 경량 오버레이 공용
-// 정통 인게임 PoE 툴팁 + 3단 헤어라인 시세·검색 초안 패널 (Three.js·패시브트리 등 무거운 모듈 의존 없음).
+// 인게임 PoE 툴팁 + 시세 및 거래소 검색 조건 패널 (Three.js·패시브트리 등 무거운 모듈 의존 없음).
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Loader2, RefreshCw } from "lucide-react";
@@ -25,6 +25,18 @@ import type {
   ParsedModLine,
 } from "./itemClipboardParser";
 import type { ItemDecisionReport, ModNumericSpec, ModValuationRow } from "./itemDecisionRules";
+import {
+  CRAFT_COMPARISON_CACHE_MAX_AGE_SECS,
+  CRAFT_SCAN_LIVE_INTERVAL_MS,
+  computeCraftPriceDelta,
+  evaluateCraftCompareBaseline,
+  rankComparedCraftCandidates,
+  type CraftCandidate,
+  type CraftCandidatesResponse,
+  type CraftPriceDeltaSummary,
+  type CraftUpsideCompareOutcome,
+  type CraftUpsideCompareRequest,
+} from "./craftUpside";
 import { PriceTrendModal } from "./PriceTrendModal";
 import "./ItemDecisionCard.css";
 
@@ -63,9 +75,13 @@ export interface LiveTradeFilterPayload {
     rawLine: string;
     text: string;
     scope: string;
+    /** 분열 옵션을 일반(explicit) 옵션으로 검색할 때만 명시적으로 "explicit"를 전달한다. */
+    searchScope?: "explicit";
     minValue: number | null;
   }>;
   equipmentFilters?: Partial<Record<EquipmentFilterKey, number>>;
+  /** 선택한 옵션이 전부 매칭 실패했을 때 사용자가 명시적으로 넓은 검색을 승인한 경우에만 true */
+  allowUnmappedBroadSearch?: boolean;
 }
 
 export interface LiveTradeListing {
@@ -87,7 +103,15 @@ export interface LiveTradeResult {
   total: number;
   listings: LiveTradeListing[];
   mappedCount: number;
+  /** 요청된 선택 옵션 줄 수 */
+  selectedModCount?: number;
+  /** 공식 거래소 사전에 매칭된 요청 줄 수 (합산 전) */
+  matchedModCount?: number;
+  /** 선택한 옵션이 모두 매칭 실패해 자동 넓은 검색을 보류한 상태 */
+  blockedAllUnmapped?: boolean;
   unmappedMods: string[];
+  queryFingerprint?: string | null;
+  checkedAtUnix?: number | null;
   rateLimitWaitSecs?: number | null;
   error?: string | null;
 }
@@ -110,6 +134,17 @@ export interface ItemDecisionCardProps {
   onOpenTradeUrl?: (url: string) => void;
   /** 데스크톱 Tauri 오버레이에서 사용자 PC가 직접 GGG 공식 거래소 실매물 10건을 검색할 때 전달 */
   onLiveTradeSearch?: (payload: LiveTradeFilterPayload) => Promise<LiveTradeResult>;
+  /** 데스크톱 오버레이에서 빈 접사 크래프팅 합법 후보를 온디맨드 1회 검증할 때 전달 */
+  onLoadCraftCandidates?: (params: {
+    game: GameId;
+    league: string;
+    raw: string;
+    lang: "ko" | "en";
+  }) => Promise<CraftCandidatesResponse>;
+  /** 데스크톱 오버레이에서 선택한 후보 1개에 대해 기준+1 explicit 비교 검색을 단 1회 실행할 때 전달 */
+  onCompareCraftCandidate?: (
+    request: CraftUpsideCompareRequest<LiveTradeFilterPayload>,
+  ) => Promise<CraftUpsideCompareOutcome>;
 }
 
 type CurrencyUnit = "divine" | "exalted" | "chaos";
@@ -126,6 +161,13 @@ function fmtAmount(val: number): string {
   if (val >= 10) return val.toFixed(1);
   if (val > 0 && val < 0.01) return "<0.01";
   return val.toFixed(2);
+}
+
+/** 크래프팅 재료비·호가 차이 표기: 정수(1, 12)는 소수점 없이 간결하게, 소수는 불필요한 끝자리 0을 제거한다. */
+function fmtCraftAmount(val: number): string {
+  if (Math.abs(val) >= 100) return Math.round(val).toLocaleString();
+  if (Number.isInteger(val)) return val.toLocaleString();
+  return Number(val.toFixed(2)).toString();
 }
 
 const CurrencyAmount: React.FC<{
@@ -653,6 +695,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   hideSlotGrid = false,
   onOpenTradeUrl,
   onLiveTradeSearch,
+  onLoadCraftCandidates,
+  onCompareCraftCandidate,
 }) => {
   const isKo = lang === "ko";
   const t = (ko: string, en: string) => (isKo ? ko : en);
@@ -680,7 +724,8 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   );
   const [checkedProps, setCheckedProps] = useState<Partial<Record<EquipmentFilterKey, boolean>>>({});
   const [customPropMins, setCustomPropMins] = useState<Partial<Record<EquipmentFilterKey, string>>>({});
-  const [copiedKind, setCopiedKind] = useState<"name" | "filters" | null>(null);
+  const [fracturedAsExplicit, setFracturedAsExplicit] = useState<Record<string, boolean>>({});
+  const [copiedKind, setCopiedKind] = useState<string | null>(null);
   const [artFailed, setArtFailed] = useState(false);
   const [trendModalOpen, setTrendModalOpen] = useState(false);
   const [readyForRaw, setReadyForRaw] = useState<string | null>(null);
@@ -689,7 +734,51 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     data: LiveTradeResult | null;
     fingerprint: string | null;
   }>({ loading: false, data: null, fingerprint: null });
+  const [craftOpen, setCraftOpen] = useState(false);
+  const [craftExpandSeq, setCraftExpandSeq] = useState(0);
+  const [craftCandidates, setCraftCandidates] = useState<{
+    loading: boolean;
+    data: CraftCandidatesResponse | null;
+    error: string | null;
+    key: string | null;
+  }>({ loading: false, data: null, error: null, key: null });
+  const [craftCompareById, setCraftCompareById] = useState<
+    Record<
+      string,
+      {
+        loading: boolean;
+        outcome: CraftUpsideCompareOutcome | null;
+        error: string | null;
+        fingerprint: string | null;
+      }
+    >
+  >({});
+  const [extraCraftCandidateIds, setExtraCraftCandidateIds] = useState<string[]>([]);
+  const [craftPickerOpen, setCraftPickerOpen] = useState(false);
+  const [craftScan, setCraftScan] = useState<{
+    running: boolean;
+    current: number;
+    total: number;
+    stopReasonKo: string | null;
+    stopReasonEn: string | null;
+    completedAllTop: boolean;
+  }>({
+    running: false,
+    current: 0,
+    total: 0,
+    stopReasonKo: null,
+    stopReasonEn: null,
+    completedAllTop: false,
+  });
   const liveTradeSeqRef = useRef(0);
+  const craftCandidatesSeqRef = useRef(0);
+  const craftCompareSeqRef = useRef(0);
+  const craftCompareBusyRef = useRef(false);
+  const craftScanAbortRef = useRef(false);
+  const craftExpandSeqRef = useRef(0);
+  const autoComparedExpandSeqRef = useRef(0);
+  /** 개별 비교·스캔 재시작을 통틀어 마지막 비캐시 실조회 종료 시각을 추적해 1.2초 간격을 유지한다. */
+  const lastLiveCraftFetchEndMsRef = useRef(0);
   const autoSearchedRawRef = useRef<string | null>(null);
   const lastResetRawRef = useRef<string | null>(null);
 
@@ -737,11 +826,32 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     setOnlineMode(game === "poe2" ? "securable" : "online");
     setLockIlvl(plan.lockIlvl);
     setMinIlvlInput(parsed.itemLevel != null ? String(parsed.itemLevel) : "");
+    setFracturedAsExplicit({});
     setCopiedKind(null);
     setTrendModalOpen(false);
     liveTradeSeqRef.current += 1;
+    craftCandidatesSeqRef.current += 1;
+    craftCompareSeqRef.current += 1;
+    craftCompareBusyRef.current = false;
+    craftScanAbortRef.current = true;
+    craftExpandSeqRef.current = 0;
+    autoComparedExpandSeqRef.current = 0;
     autoSearchedRawRef.current = null;
     setLiveTrade({ loading: false, data: null, fingerprint: null });
+    setCraftOpen(false);
+    setCraftExpandSeq(0);
+    setCraftCandidates({ loading: false, data: null, error: null, key: null });
+    setCraftCompareById({});
+    setExtraCraftCandidateIds([]);
+    setCraftPickerOpen(false);
+    setCraftScan({
+      running: false,
+      current: 0,
+      total: 0,
+      stopReasonKo: null,
+      stopReasonEn: null,
+      completedAllTop: false,
+    });
     setReadyForRaw(parsed.raw);
   }, [
     game,
@@ -805,6 +915,39 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     () => allModRows.filter((row) => Boolean(checkedIds[row.id])),
     [allModRows, checkedIds],
   );
+
+  const fracturedModRows = useMemo(
+    () => allModRows.filter((row) => row.mod.isFractured),
+    [allModRows],
+  );
+  const allFracturedAsExplicit =
+    fracturedModRows.length > 0 &&
+    fracturedModRows.every((row) => Boolean(fracturedAsExplicit[row.id]));
+  const anyFracturedAsExplicit = fracturedModRows.some((row) =>
+    Boolean(fracturedAsExplicit[row.id]),
+  );
+
+  const setAllFracturedMode = useCallback(
+    (asExplicit: boolean) => {
+      if (!asExplicit) {
+        setFracturedAsExplicit({});
+        return;
+      }
+      const next: Record<string, boolean> = {};
+      for (const row of fracturedModRows) {
+        next[row.id] = true;
+      }
+      setFracturedAsExplicit(next);
+    },
+    [fracturedModRows],
+  );
+
+  const toggleSingleFracturedMode = useCallback((rowId: string) => {
+    setFracturedAsExplicit((prev) => ({
+      ...prev,
+      [rowId]: !prev[rowId],
+    }));
+  }, []);
 
   const hasAnyAdjustableMod = useMemo(
     () => allModRows.some((row) => row.numericSpec != null),
@@ -1200,10 +1343,14 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     const selectedMods = checkedModRows.map((row) => {
       const minStr = getEffectiveMin(row);
       const parsedMin = minStr != null ? Number.parseFloat(minStr) : Number.NaN;
+      const scope = resolveModTradeScope(row);
+      const searchScope =
+        row.mod.isFractured && fracturedAsExplicit[row.id] ? ("explicit" as const) : undefined;
       return {
         rawLine: row.mod.raw,
         text: row.mod.text,
-        scope: resolveModTradeScope(row),
+        scope,
+        ...(searchScope ? { searchScope } : {}),
         minValue: Number.isFinite(parsedMin) ? parsedMin : null,
       };
     });
@@ -1233,6 +1380,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     parsed.name,
     parsed.baseType,
     checkedModRows,
+    fracturedAsExplicit,
     getEffectiveMin,
     game,
     lang,
@@ -1254,8 +1402,26 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     async (payloadOverride?: LiveTradeFilterPayload) => {
       const target = payloadOverride ?? liveTradePayload;
       if (!onLiveTradeSearch || !target) return;
-      const fp = JSON.stringify(target);
+      // 넓은 검색 재시도 후에도 조건 변경 여부(liveFiltersDirty)가 왜곡되지 않도록 기본 페이로드 기준 지문을 저장한다.
+      const baseForFp = target.allowUnmappedBroadSearch
+        ? { ...target, allowUnmappedBroadSearch: undefined }
+        : target;
+      const fp = JSON.stringify(baseForFp);
       const seq = ++liveTradeSeqRef.current;
+      // 동일 지문 재검색 포함, 기준 검색이 새로 시작되면 이전 크래프팅 비교 결과 및 진행 중 스캔을 즉시 무효화한다.
+      craftCompareSeqRef.current += 1;
+      craftCompareBusyRef.current = false;
+      craftScanAbortRef.current = true;
+      autoComparedExpandSeqRef.current = craftExpandSeqRef.current;
+      setCraftCompareById({});
+      setCraftScan({
+        running: false,
+        current: 0,
+        total: 0,
+        stopReasonKo: null,
+        stopReasonEn: null,
+        completedAllTop: false,
+      });
       setLiveTrade((prev) => ({ ...prev, loading: true }));
       try {
         const res = await onLiveTradeSearch(target);
@@ -1270,6 +1436,9 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
             total: 0,
             listings: [],
             mappedCount: 0,
+            selectedModCount: target.selectedMods.length,
+            matchedModCount: 0,
+            blockedAllUnmapped: false,
             unmappedMods: [],
             error: String(err),
           },
@@ -1296,16 +1465,631 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
       liveTradeFingerprint !== liveTrade.fingerprint,
   );
 
+  // 기준 검색 조건이나 기준 검색 응답(동일 지문 재조회 포함)이 바뀌면 이전 크래프팅 비교 결과를 즉시 무효화한다.
+  useEffect(() => {
+    craftCompareSeqRef.current += 1;
+    craftCompareBusyRef.current = false;
+    craftScanAbortRef.current = true;
+    setCraftCompareById({});
+    setCraftScan({
+      running: false,
+      current: 0,
+      total: 0,
+      stopReasonKo: null,
+      stopReasonEn: null,
+      completedAllTop: false,
+    });
+  }, [liveTradeFingerprint, liveTrade.data]);
+
+  // 사용자가 검색 조건을 변경하면 현재 펼침의 미실행 자동 비교 예약을 폐기한다.
+  useEffect(() => {
+    autoComparedExpandSeqRef.current = craftExpandSeqRef.current;
+  }, [liveTradeFingerprint]);
+
+  // 게임·리그·언어·원문이 바뀌면 이전 후보 검증 결과를 즉시 무효화해 다른 리그 후보가 남지 않게 한다.
+  const craftContextKey = resolvedLeague ? `${game}:${resolvedLeague}:${lang}:${parsed.raw}` : null;
+  useEffect(() => {
+    craftCandidatesSeqRef.current += 1;
+    craftCompareSeqRef.current += 1;
+    craftCompareBusyRef.current = false;
+    craftScanAbortRef.current = true;
+    craftExpandSeqRef.current = 0;
+    autoComparedExpandSeqRef.current = 0;
+    setCraftCandidates({ loading: false, data: null, error: null, key: null });
+    setCraftCompareById({});
+    setExtraCraftCandidateIds([]);
+    setCraftPickerOpen(false);
+    setCraftScan({
+      running: false,
+      current: 0,
+      total: 0,
+      stopReasonKo: null,
+      stopReasonEn: null,
+      completedAllTop: false,
+    });
+    setCraftOpen(false);
+    setCraftExpandSeq(0);
+  }, [craftContextKey]);
+
+  const anyCraftCompareLoading = useMemo(
+    () => craftScan.running || Object.values(craftCompareById).some((entry) => entry.loading),
+    [craftScan.running, craftCompareById],
+  );
+
+  // PoB 엔진이 승인한 전체 합법 후보(candidates + allCandidates) 풀을 통합 관리한다.
+  const allVerifiedCraftCandidates = useMemo<CraftCandidate[]>(() => {
+    const data = craftCandidates.data;
+    if (!data?.eligible) return [];
+    const seen = new Set<string>();
+    const out: CraftCandidate[] = [];
+    for (const c of [...data.candidates, ...(data.allCandidates ?? [])]) {
+      if (!seen.has(c.id)) {
+        seen.add(c.id);
+        out.push(c);
+      }
+    }
+    return out;
+  }, [craftCandidates.data]);
+
+  const displayedCraftCandidates = useMemo<CraftCandidate[]>(() => {
+    const data = craftCandidates.data;
+    if (!data?.eligible) return [];
+    const top = data.candidates;
+    const topIds = new Set(top.map((c) => c.id));
+    const extras = extraCraftCandidateIds
+      .filter((id) => !topIds.has(id))
+      .map((id) => allVerifiedCraftCandidates.find((c) => c.id === id))
+      .filter((c): c is CraftCandidate => Boolean(c));
+    return [...top, ...extras];
+  }, [craftCandidates.data, extraCraftCandidateIds, allVerifiedCraftCandidates]);
+
+  const remainingCraftCandidates = useMemo<CraftCandidate[]>(() => {
+    const shownIds = new Set(displayedCraftCandidates.map((c) => c.id));
+    return allVerifiedCraftCandidates.filter((c) => !shownIds.has(c.id));
+  }, [allVerifiedCraftCandidates, displayedCraftCandidates]);
+
+  const craftDeltaSummariesById = useMemo<Record<string, CraftPriceDeltaSummary | null>>(() => {
+    const out: Record<string, CraftPriceDeltaSummary | null> = {};
+    if (!liveTrade.data || !resolvedLeague) return out;
+    for (const cand of displayedCraftCandidates) {
+      const st = craftCompareById[cand.id];
+      if (st?.outcome) {
+        out[cand.id] = computeCraftPriceDelta({
+          baseResult: liveTrade.data,
+          compareOutcome: st.outcome,
+          activeLeague: resolvedLeague,
+          materialCost: craftCandidates.data?.materialCost ?? null,
+        });
+      }
+    }
+    return out;
+  }, [displayedCraftCandidates, craftCompareById, liveTrade.data, resolvedLeague, craftCandidates.data?.materialCost]);
+
+  const craftRanking = useMemo(() => {
+    const fpById: Record<string, string | null> = {};
+    for (const cand of displayedCraftCandidates) {
+      fpById[cand.id] = craftCompareById[cand.id]?.outcome?.baseFingerprint ?? null;
+    }
+    return rankComparedCraftCandidates({
+      candidates: displayedCraftCandidates,
+      summariesById: craftDeltaSummariesById,
+      expectedBaseFingerprint: liveTrade.data?.queryFingerprint ?? null,
+      fingerprintsById: fpById,
+    });
+  }, [displayedCraftCandidates, craftDeltaSummariesById, craftCompareById, liveTrade.data?.queryFingerprint]);
+
+  const canCompareCraftLive = Boolean(onLiveTradeSearch && onCompareCraftCandidate);
+
+  const showCraftUpsideSection = Boolean(
+    onLoadCraftCandidates &&
+      resolvedLeague &&
+      game === "poe2" &&
+      !parsed.unidentified &&
+      parsed.rarity === "rare" &&
+      !parsed.corrupted &&
+      !parsed.mirrored &&
+      !parsed.hasFractured &&
+      !parsed.hasDesecrated &&
+      (parsed.category === "ring" ||
+        parsed.category === "amulet" ||
+        parsed.category === "belt") &&
+      parsed.affixCapacity.certainty === "confirmed" &&
+      ((parsed.affixCapacity.openPrefixes ?? 0) > 0 || (parsed.affixCapacity.openSuffixes ?? 0) > 0),
+  );
+
+  const craftBaselineReadiness = useMemo(
+    () =>
+      evaluateCraftCompareBaseline({
+        baseLoading: liveTrade.loading,
+        liveFiltersDirty,
+        baseResult: liveTrade.data,
+        filterContext: liveTradePayload
+          ? {
+              lockBase: liveTradePayload.lockBase,
+              corrupted: liveTradePayload.corrupted,
+              league: liveTradePayload.league,
+              selectedModCount: liveTradePayload.selectedMods.length,
+            }
+          : null,
+      }),
+    [liveTrade.loading, liveTrade.data, liveFiltersDirty, liveTradePayload],
+  );
+
+  const loadCraftCandidates = useCallback(async () => {
+    if (!onLoadCraftCandidates || !resolvedLeague) return;
+    const key = `${game}:${resolvedLeague}:${lang}:${parsed.raw}`;
+    const seq = ++craftCandidatesSeqRef.current;
+    setCraftCandidates({ loading: true, data: null, error: null, key });
+    try {
+      const res = await onLoadCraftCandidates({
+        game,
+        league: resolvedLeague,
+        raw: parsed.raw,
+        lang,
+      });
+      if (seq !== craftCandidatesSeqRef.current) return;
+      setCraftCandidates({ loading: false, data: res, error: null, key });
+    } catch (err) {
+      if (seq !== craftCandidatesSeqRef.current) return;
+      setCraftCandidates({
+        loading: false,
+        data: null,
+        error: String(err),
+        key,
+      });
+    }
+  }, [onLoadCraftCandidates, game, resolvedLeague, lang, parsed.raw]);
+
+  const handleToggleCraftOpen = useCallback(() => {
+    const next = !craftOpen;
+    setCraftOpen(next);
+    if (next) {
+      const nextSeq = craftExpandSeqRef.current + 1;
+      craftExpandSeqRef.current = nextSeq;
+      setCraftExpandSeq(nextSeq);
+      if (resolvedLeague && craftContextKey) {
+        if (
+          !craftCandidates.loading &&
+          (craftCandidates.key !== craftContextKey || craftCandidates.error)
+        ) {
+          void loadCraftCandidates();
+        }
+      }
+    } else {
+      // 카드를 닫으면 이번 펼침의 미실행 자동 비교 예약을 즉시 폐기한다.
+      autoComparedExpandSeqRef.current = craftExpandSeqRef.current;
+    }
+  }, [
+    craftOpen,
+    resolvedLeague,
+    craftContextKey,
+    craftCandidates.loading,
+    craftCandidates.key,
+    craftCandidates.error,
+    loadCraftCandidates,
+  ]);
+
+  const handleCompareCraftCandidate = useCallback(
+    async (candidate: CraftCandidate) => {
+      if (!onCompareCraftCandidate || !liveTradePayload || !liveTrade.data) return;
+      if (craftCompareBusyRef.current || anyCraftCompareLoading) return;
+      if (craftCandidates.key !== craftContextKey) return;
+      const verified = allVerifiedCraftCandidates.find((c) => c.id === candidate.id);
+      if (!verified) return;
+      const readiness = evaluateCraftCompareBaseline({
+        baseLoading: liveTrade.loading,
+        liveFiltersDirty,
+        baseResult: liveTrade.data,
+        filterContext: {
+          lockBase: liveTradePayload.lockBase,
+          corrupted: liveTradePayload.corrupted,
+          league: liveTradePayload.league,
+          selectedModCount: liveTradePayload.selectedMods.length,
+        },
+      });
+      if (!readiness.ready) return;
+
+      craftCompareBusyRef.current = true;
+      autoComparedExpandSeqRef.current = craftExpandSeqRef.current;
+      const seq = ++craftCompareSeqRef.current;
+      const expectedFp = readiness.queryFingerprint;
+      setCraftCompareById((prev) => ({
+        ...prev,
+        [candidate.id]: {
+          loading: true,
+          outcome: prev[candidate.id]?.outcome ?? null,
+          error: null,
+          fingerprint: expectedFp,
+        },
+      }));
+      try {
+        const outcome = await onCompareCraftCandidate({
+          baseRequest: liveTradePayload,
+          expectedBaseFingerprint: expectedFp,
+          candidate: {
+            id: verified.id,
+            templateEn: verified.templateEn,
+            scope: "explicit",
+            minValue: verified.minValue,
+            statId: verified.statId,
+          },
+        });
+        if (seq !== craftCompareSeqRef.current) return;
+        if (!outcome.cached) {
+          lastLiveCraftFetchEndMsRef.current = Date.now();
+        }
+        setCraftCompareById((prev) => ({
+          ...prev,
+          [candidate.id]: {
+            loading: false,
+            outcome,
+            error: null,
+            fingerprint: outcome.baseFingerprint ?? expectedFp,
+          },
+        }));
+      } catch (err) {
+        if (seq !== craftCompareSeqRef.current) return;
+        lastLiveCraftFetchEndMsRef.current = Date.now();
+        setCraftCompareById((prev) => ({
+          ...prev,
+          [candidate.id]: {
+            loading: false,
+            outcome: null,
+            error: String(err),
+            fingerprint: expectedFp,
+          },
+        }));
+      } finally {
+        if (seq === craftCompareSeqRef.current) {
+          craftCompareBusyRef.current = false;
+        }
+      }
+    },
+    [
+      onCompareCraftCandidate,
+      liveTradePayload,
+      liveTrade.data,
+      liveTrade.loading,
+      liveFiltersDirty,
+      anyCraftCompareLoading,
+      craftCandidates.key,
+      allVerifiedCraftCandidates,
+      craftContextKey,
+    ],
+  );
+
+  const handleAbortCraftScan = useCallback(() => {
+    craftScanAbortRef.current = true;
+  }, []);
+
+  /**
+   * 사용자가 직접 클릭했을 때만 추천 상위 3개 후보를 마지막 실조회 시각 기준 1.2초 간격으로 순차 조회한다.
+   * 429·오류·기준 120초 만료·필터 변경·사용자 중단 시 즉시 멈추고 이미 조회된 결과만 표시한다.
+   */
+  const handleScanTopCraftCandidates = useCallback(async () => {
+    if (!onCompareCraftCandidate || !liveTradePayload || !liveTrade.data) return;
+    if (craftCompareBusyRef.current || anyCraftCompareLoading) return;
+    if (craftCandidates.key !== craftContextKey) return;
+    const targets = (craftCandidates.data?.candidates ?? []).slice(0, 3);
+    if (targets.length < 2) return;
+
+    const initReadiness = evaluateCraftCompareBaseline({
+      baseLoading: liveTrade.loading,
+      liveFiltersDirty,
+      baseResult: liveTrade.data,
+      filterContext: {
+        lockBase: liveTradePayload.lockBase,
+        corrupted: liveTradePayload.corrupted,
+        league: liveTradePayload.league,
+        selectedModCount: liveTradePayload.selectedMods.length,
+      },
+    });
+    if (!initReadiness.ready) return;
+
+    craftCompareBusyRef.current = true;
+    craftScanAbortRef.current = false;
+    autoComparedExpandSeqRef.current = craftExpandSeqRef.current;
+    const seq = ++craftCompareSeqRef.current;
+    const expectedFp = initReadiness.queryFingerprint;
+    let stoppedKo: string | null = null;
+    let stoppedEn: string | null = null;
+    let completed = 0;
+
+    setCraftScan({
+      running: true,
+      current: 0,
+      total: targets.length,
+      stopReasonKo: null,
+      stopReasonEn: null,
+      completedAllTop: false,
+    });
+
+    try {
+      for (let idx = 0; idx < targets.length; idx += 1) {
+        const cand = targets[idx];
+        if (craftScanAbortRef.current || seq !== craftCompareSeqRef.current) {
+          stoppedKo = "사용자 요청으로 스캔을 중단했습니다.";
+          stoppedEn = "Scan cancelled by user.";
+          break;
+        }
+        // 매 후보 실행 전 기준 시세 120초 유효성을 다시 확인한다.
+        const stepReadiness = evaluateCraftCompareBaseline({
+          baseLoading: false,
+          liveFiltersDirty: false,
+          baseResult: liveTrade.data,
+          filterContext: {
+            lockBase: liveTradePayload.lockBase,
+            corrupted: liveTradePayload.corrupted,
+            league: liveTradePayload.league,
+            selectedModCount: liveTradePayload.selectedMods.length,
+          },
+        });
+        if (!stepReadiness.ready || stepReadiness.queryFingerprint !== expectedFp) {
+          stoppedKo = stepReadiness.ready
+            ? "기준 검색 조건이 바뀌어 스캔을 중단했습니다."
+            : stepReadiness.reasonKo;
+          stoppedEn = stepReadiness.ready
+            ? "Baseline changed; scan stopped."
+            : stepReadiness.reasonEn;
+          break;
+        }
+
+        // 동일 지문 + Rust 60초 캐시 수명 이내의 정상 조회 결과만 중복 호출 없이 재사용한다.
+        const prevEntry = craftCompareById[cand.id];
+        const nowSec = Math.floor(Date.now() / 1000);
+        const prevCheckedAt = prevEntry?.outcome?.checkedAtUnix;
+        const prevFresh =
+          typeof prevCheckedAt === "number" &&
+          Number.isFinite(prevCheckedAt) &&
+          nowSec - prevCheckedAt < CRAFT_COMPARISON_CACHE_MAX_AGE_SECS;
+        if (
+          prevEntry?.outcome?.ok &&
+          prevEntry.outcome.baseFingerprint === expectedFp &&
+          prevFresh
+        ) {
+          completed += 1;
+          setCraftScan((prev) => ({ ...prev, current: completed }));
+          continue;
+        }
+
+        // 직전 개별 클릭·이전 스캔을 포함한 마지막 실조회(비캐시) 종료 시각 기준 1.2초 안전 간격을 유지한다.
+        if (lastLiveCraftFetchEndMsRef.current > 0) {
+          const waitMs =
+            CRAFT_SCAN_LIVE_INTERVAL_MS - (Date.now() - lastLiveCraftFetchEndMsRef.current);
+          if (waitMs > 0) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, waitMs));
+          }
+          if (craftScanAbortRef.current || seq !== craftCompareSeqRef.current) {
+            stoppedKo = "사용자 요청으로 스캔을 중단했습니다.";
+            stoppedEn = "Scan cancelled by user.";
+            break;
+          }
+          // 대기 직후에도 기준 시세 120초 만료 여부를 다시 확인한다.
+          const postWaitReadiness = evaluateCraftCompareBaseline({
+            baseLoading: false,
+            liveFiltersDirty: false,
+            baseResult: liveTrade.data,
+            filterContext: {
+              lockBase: liveTradePayload.lockBase,
+              corrupted: liveTradePayload.corrupted,
+              league: liveTradePayload.league,
+              selectedModCount: liveTradePayload.selectedMods.length,
+            },
+          });
+          if (!postWaitReadiness.ready || postWaitReadiness.queryFingerprint !== expectedFp) {
+            stoppedKo = postWaitReadiness.ready
+              ? "기준 검색 조건이 바뀌어 스캔을 중단했습니다."
+              : postWaitReadiness.reasonKo;
+            stoppedEn = postWaitReadiness.ready
+              ? "Baseline changed; scan stopped."
+              : postWaitReadiness.reasonEn;
+            break;
+          }
+        }
+
+        setCraftScan((prev) => ({ ...prev, current: idx + 1 }));
+        setCraftCompareById((prev) => ({
+          ...prev,
+          [cand.id]: {
+            loading: true,
+            outcome: prev[cand.id]?.outcome ?? null,
+            error: null,
+            fingerprint: expectedFp,
+          },
+        }));
+
+        try {
+          const outcome = await onCompareCraftCandidate({
+            baseRequest: liveTradePayload,
+            expectedBaseFingerprint: expectedFp,
+            candidate: {
+              id: cand.id,
+              templateEn: cand.templateEn,
+              scope: "explicit",
+              minValue: cand.minValue,
+              statId: cand.statId,
+            },
+          });
+          if (seq !== craftCompareSeqRef.current) return;
+          setCraftCompareById((prev) => ({
+            ...prev,
+            [cand.id]: {
+              loading: false,
+              outcome,
+              error: null,
+              fingerprint: outcome.baseFingerprint ?? expectedFp,
+            },
+          }));
+          if (!outcome.cached) {
+            lastLiveCraftFetchEndMsRef.current = Date.now();
+          }
+          if (!outcome.ok) {
+            stoppedKo =
+              outcome.rateLimitWaitSecs != null
+                ? `거래소 요청 한도 보호를 위해 스캔을 중단했습니다 (${outcome.rateLimitWaitSecs}초 대기 필요).`
+                : outcome.error || "조회 오류가 발생해 스캔을 중단했습니다.";
+            stoppedEn =
+              outcome.rateLimitWaitSecs != null
+                ? `Scan paused for trade rate limit (${outcome.rateLimitWaitSecs}s wait).`
+                : outcome.error || "Scan stopped due to lookup error.";
+            break;
+          }
+          completed += 1;
+        } catch (err) {
+          if (seq !== craftCompareSeqRef.current) return;
+          lastLiveCraftFetchEndMsRef.current = Date.now();
+          setCraftCompareById((prev) => ({
+            ...prev,
+            [cand.id]: {
+              loading: false,
+              outcome: null,
+              error: String(err),
+              fingerprint: expectedFp,
+            },
+          }));
+          stoppedKo = `조회 오류로 스캔을 중단했습니다: ${String(err)}`;
+          stoppedEn = `Scan stopped due to error: ${String(err)}`;
+          break;
+        }
+      }
+    } finally {
+      if (seq === craftCompareSeqRef.current) {
+        craftCompareBusyRef.current = false;
+        setCraftScan({
+          running: false,
+          current: completed,
+          total: targets.length,
+          stopReasonKo: stoppedKo,
+          stopReasonEn: stoppedEn,
+          completedAllTop: stoppedKo == null && completed === targets.length,
+        });
+      }
+    }
+  }, [
+    onCompareCraftCandidate,
+    liveTradePayload,
+    liveTrade.data,
+    liveTrade.loading,
+    liveFiltersDirty,
+    anyCraftCompareLoading,
+    craftCandidates.key,
+    craftCandidates.data,
+    craftContextKey,
+    craftCompareById,
+  ]);
+
+  // 데스크톱 오버레이에서 사용자가 크래프팅 카드를 펼쳤을 때 시너지 1순위 후보의
+  // 실시간 호가 차이를 1회 자동 조회한다 (Ctrl+D 직후 0회 유지 · 펼침당 최대 1회 · 1.2초 안전 간격 준수).
+  useEffect(() => {
+    if (!canCompareCraftLive || !craftOpen || craftExpandSeq <= 0) return;
+    if (autoComparedExpandSeqRef.current === craftExpandSeq) return;
+    if (craftCandidates.key !== craftContextKey || craftCandidates.loading) return;
+    const topCandidate = craftCandidates.data?.eligible
+      ? (craftCandidates.data.candidates[0] ?? null)
+      : null;
+    if (!topCandidate) return;
+    if (!craftBaselineReadiness.ready) return;
+    if (anyCraftCompareLoading || craftCompareBusyRef.current) return;
+    if (!liveTradePayload || !liveTrade.data) return;
+
+    // 동일 지문 + 60초 로컬 캐시 수명 이내의 결과가 이미 있으면 추가 호출 없이 선점 처리한다.
+    const prevEntry = craftCompareById[topCandidate.id];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const prevCheckedAt = prevEntry?.outcome?.checkedAtUnix;
+    const prevFresh =
+      typeof prevCheckedAt === "number" &&
+      Number.isFinite(prevCheckedAt) &&
+      nowSec - prevCheckedAt < CRAFT_COMPARISON_CACHE_MAX_AGE_SECS;
+    if (
+      prevEntry?.outcome?.ok &&
+      prevEntry.outcome.baseFingerprint === craftBaselineReadiness.queryFingerprint &&
+      prevFresh
+    ) {
+      autoComparedExpandSeqRef.current = craftExpandSeq;
+      return;
+    }
+
+    let cancelled = false;
+    let timerId: number | null = null;
+    const expectedFp = craftBaselineReadiness.queryFingerprint;
+
+    const runAutoCompare = () => {
+      if (cancelled) return;
+      if (autoComparedExpandSeqRef.current === craftExpandSeq) return;
+      if (craftCompareBusyRef.current) return;
+      // 1.2초 안전 대기 직후에도 기준 시세 120초 유효성과 동일 지문을 다시 확인한다.
+      const freshReadiness = evaluateCraftCompareBaseline({
+        baseLoading: liveTrade.loading,
+        liveFiltersDirty,
+        baseResult: liveTrade.data,
+        filterContext: {
+          lockBase: liveTradePayload.lockBase,
+          corrupted: liveTradePayload.corrupted,
+          league: liveTradePayload.league,
+          selectedModCount: liveTradePayload.selectedMods.length,
+        },
+      });
+      if (!freshReadiness.ready || freshReadiness.queryFingerprint !== expectedFp) {
+        autoComparedExpandSeqRef.current = craftExpandSeq;
+        return;
+      }
+      // 호출 직전에만 이번 펼침의 1회 자동 조회를 선점해 오류·429·보류 시 재시도 루프를 차단한다.
+      autoComparedExpandSeqRef.current = craftExpandSeq;
+      void handleCompareCraftCandidate(topCandidate);
+    };
+
+    const waitMs =
+      lastLiveCraftFetchEndMsRef.current > 0
+        ? Math.max(0, CRAFT_SCAN_LIVE_INTERVAL_MS - (Date.now() - lastLiveCraftFetchEndMsRef.current))
+        : 0;
+
+    if (waitMs > 0) {
+      timerId = window.setTimeout(runAutoCompare, waitMs);
+    } else {
+      runAutoCompare();
+    }
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [
+    canCompareCraftLive,
+    craftOpen,
+    craftExpandSeq,
+    craftCandidates.key,
+    craftCandidates.loading,
+    craftCandidates.data,
+    craftContextKey,
+    craftBaselineReadiness,
+    anyCraftCompareLoading,
+    liveTradePayload,
+    liveTrade.data,
+    liveTrade.loading,
+    liveFiltersDirty,
+    craftCompareById,
+    handleCompareCraftCandidate,
+  ]);
+
   const formatCheckedModFilter = (row: ModValuationRow): string => {
     const label = cleanChipModLabel(row, isKo);
     const minStr = getEffectiveMin(row);
-    if (minStr != null && row.numericSpec) {
-      return `${label} ≥ ${minStr}${row.numericSpec.unitSuffix}`;
+    const baseText =
+      minStr != null && row.numericSpec
+        ? `${label} ≥ ${minStr}${row.numericSpec.unitSuffix}`
+        : row.mod.text;
+    if (row.mod.isFractured) {
+      const modeTag = fracturedAsExplicit[row.id]
+        ? t("일반", "Explicit")
+        : t("분열", "Fractured");
+      return `${baseText} (${modeTag})`;
     }
-    return row.mod.text;
+    return baseText;
   };
 
-  const copyTextWithFeedback = async (value: string, kind: "name" | "filters") => {
+  const copyTextWithFeedback = async (value: string, kind: string) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKind(kind);
@@ -1321,7 +2105,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     void copyTextWithFeedback(copyNameTarget, "name");
   };
 
-  const handleCopyFilters = () => {
+  const buildFilterDraftParts = () => {
     const scopeTarget =
       parsed.rarity === "rare" && !lockBase
         ? parsed.itemClassRaw || copyNameTarget
@@ -1348,7 +2132,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
         return val ? `${label} ≥ ${val}${r.spec.unitSuffix}` : null;
       })
       .filter((v): v is string => Boolean(v));
-    const parts = [
+    return [
       scopeTarget,
       ...(rarityPart ? [rarityPart] : []),
       ...(corruptionPart ? [corruptionPart] : []),
@@ -1356,7 +2140,16 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
       ...propDraftParts,
       ...checkedModRows.map(formatCheckedModFilter),
     ];
-    void copyTextWithFeedback(parts.join(" | "), "filters");
+  };
+
+  const handleCopyFilters = () => {
+    void copyTextWithFeedback(buildFilterDraftParts().join(" | "), "filters");
+  };
+
+  const handleCopyCandidateDraft = (cand: CraftCandidate) => {
+    const candLabel = isKo ? cand.labelKo : cand.labelEn;
+    const candFilter = `${candLabel} ≥ ${cand.minValue}${cand.unitSuffix}`;
+    void copyTextWithFeedback([...buildFilterDraftParts(), candFilter].join(" | "), `craft:${cand.id}`);
   };
 
   const tradeUrl = buildOfficialTradeUrl(game, isKo, resolvedLeague);
@@ -1397,29 +2190,73 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     return parts.join(" · ");
   }, [ecoItem, resolvedLeague, economy?.data?.sourceUpdatedAt, economy?.data?.checkedAt, isKo, t]);
 
-  const renderTooltipModRow = (row: ModValuationRow) => {
+  const getModTierBadge = (row: ModValuationRow) => {
+    const mod = row.mod;
+    const isFracAsExplicit = Boolean(mod.isFractured && fracturedAsExplicit[row.id]);
+    const sideLabel = mod.isFractured
+      ? isFracAsExplicit
+        ? t("일반", "Exp")
+        : t("분열", "Frac")
+      : mod.isDesecrated
+        ? t("모독", "Desec")
+        : mod.isCrafted
+          ? t("제작", "Craft")
+          : mod.affixSide === "prefix"
+            ? t("접두", "P")
+            : mod.affixSide === "suffix"
+              ? t("접미", "S")
+              : null;
+    const tierLabel = mod.tier != null ? `T${mod.tier}` : null;
+    if (!sideLabel && !tierLabel) return null;
+    const toneClass = mod.isFractured
+      ? isFracAsExplicit
+        ? "is-fractured-explicit"
+        : "is-fractured"
+      : mod.isDesecrated
+        ? "is-desecrated"
+        : mod.isCrafted
+          ? "is-crafted"
+          : mod.affixSide === "prefix"
+            ? "side-prefix"
+            : mod.affixSide === "suffix"
+              ? "side-suffix"
+              : "side-neutral";
+    const rankClass =
+      mod.tier === 1 ? "is-t1" : mod.tier === 2 ? "is-t2" : "";
+    const parts = [sideLabel, tierLabel].filter(Boolean).join(" ");
+    const baseTip = mod.affixName ? `${parts} · ${mod.affixName}` : parts;
+    const tooltip = mod.isFractured
+      ? isFracAsExplicit
+        ? t(
+            `${baseTip} · 일반(Explicit) 옵션으로 검색 중 (클릭하여 분열 고정 전환)`,
+            `${baseTip} · Searching as regular Explicit (click to switch to Fractured)`,
+          )
+        : t(
+            `${baseTip} · 분열(Fractured) 고정 검색 중 (클릭하여 일반 옵션 검색 전환)`,
+            `${baseTip} · Searching as Fractured (click to switch to regular Explicit)`,
+          )
+      : baseTip;
+    return {
+      sideLabel,
+      tierLabel,
+      toneClass,
+      rankClass,
+      tooltip,
+      canToggleFractured: Boolean(mod.isFractured && showConditionControls),
+      isFracAsExplicit,
+    };
+  };
+
+  const implicitHasTierCol = decision.implicitRows.some((row) => getModTierBadge(row) !== null);
+  const explicitHasTierCol = decision.modRows.some((row) => getModTierBadge(row) !== null);
+
+  const renderTooltipModRow = (row: ModValuationRow, showTierCol: boolean) => {
     const checked = Boolean(checkedIds[row.id]);
     const spec = row.numericSpec;
     const hasExactRange = Boolean(spec?.hasExactRange);
     const showNumericControls = Boolean(spec && (hasExactRange || checked));
     const rangeLabel = fmtRollRangeLabel(row.mod);
-
-    // 툴팁 안에서는 꼭 필요한 접두/접미·티어만 절제된 평문으로 표기('[고유]' 테두리 박스 제거)
-    const subtlePrefixTag = row.mod.isFractured
-      ? t("분열", "Frac")
-      : row.mod.isDesecrated
-        ? t("모독", "Desec")
-        : row.mod.affixSide === "prefix"
-          ? row.mod.tier != null
-            ? `${t("접두", "P")} T${row.mod.tier}`
-            : t("접두", "P")
-          : row.mod.affixSide === "suffix"
-            ? row.mod.tier != null
-              ? `${t("접미", "S")} T${row.mod.tier}`
-              : t("접미", "S")
-            : row.mod.tier != null
-              ? `T${row.mod.tier}`
-              : null;
+    const tierBadge = getModTierBadge(row);
 
     const showSubRow = Boolean(showNumericControls);
 
@@ -1459,7 +2296,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
     return (
       <div
         key={row.id}
-        className={`ov-tt-mod-row ${checked ? "is-checked" : ""} tier-${row.valueTier}`}
+        className={`ov-tt-mod-row ${showTierCol ? "has-tier-col" : ""} ${checked ? "is-checked" : ""} tier-${row.valueTier}`}
         onClick={() => toggleModRow(row.id)}
         role="checkbox"
         aria-checked={checked}
@@ -1479,13 +2316,52 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
           aria-label={row.mod.text}
           onChange={() => {}}
         />
+        {showTierCol && (
+          <span
+            className={`ov-tt-tier-col ${tierBadge ? "" : "is-empty"}`}
+            aria-hidden={!tierBadge}
+          >
+            {tierBadge &&
+              (tierBadge.canToggleFractured ? (
+                <button
+                  type="button"
+                  className={`ov-tt-tier-badge is-toggleable ${tierBadge.toneClass}`}
+                  title={tierBadge.tooltip}
+                  aria-pressed={tierBadge.isFracAsExplicit}
+                  aria-label={tierBadge.tooltip}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSingleFracturedMode(row.id);
+                  }}
+                >
+                  {tierBadge.sideLabel && (
+                    <span className="ov-tt-tier-side">{tierBadge.sideLabel}</span>
+                  )}
+                  {tierBadge.tierLabel && (
+                    <span className={`ov-tt-tier-num ${tierBadge.rankClass}`}>
+                      {tierBadge.tierLabel}
+                    </span>
+                  )}
+                </button>
+              ) : (
+                <span
+                  className={`ov-tt-tier-badge ${tierBadge.toneClass}`}
+                  title={tierBadge.tooltip}
+                >
+                  {tierBadge.sideLabel && (
+                    <span className="ov-tt-tier-side">{tierBadge.sideLabel}</span>
+                  )}
+                  {tierBadge.tierLabel && (
+                    <span className={`ov-tt-tier-num ${tierBadge.rankClass}`}>
+                      {tierBadge.tierLabel}
+                    </span>
+                  )}
+                </span>
+              ))}
+          </span>
+        )}
         <div className="ov-tt-mod-center">
-          <div className={`ov-tt-mod-text ${modToneClass}`}>
-            {row.mod.text}
-            {subtlePrefixTag && (
-              <span className={`ov-tt-meta-txt side-${row.mod.affixSide}`}>{subtlePrefixTag}</span>
-            )}
-          </div>
+          <div className={`ov-tt-mod-text ${modToneClass}`}>{row.mod.text}</div>
           {showSubRow && spec && (
             <div
               className="ov-tt-control-grid"
@@ -1552,14 +2428,219 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
             </div>
           )}
         </div>
-        <span className="ov-tt-mod-balance" aria-hidden="true" />
+        {!showTierCol && <span className="ov-tt-mod-balance" aria-hidden="true" />}
       </div>
     );
   };
 
+  const showLiveTrade = Boolean(onLiveTradeSearch && !parsed.unidentified);
+  const valuationSection = (
+    <div className="ov-section">
+      <div className="ov-section-kicker">
+        <span className="ov-kicker-label">
+          {showEconomy ? t("리그 기준 시세", "League Reference") : t("가치 진단", "Valuation")}
+        </span>
+        <span className={`ov-kicker-status grade-${decision.marketVerdict.grade}`}>
+          {statusText}
+        </span>
+      </div>
+
+      {showEconomy ? (
+        <>
+          {economy?.loading ? (
+            <div className="ov-muted-line">
+              {t("리그 시세 조회 중…", "Looking up league price…")}
+            </div>
+          ) : ecoItem ? (
+            <>
+              <div className="ov-price-row">
+                {currencyQuotes.length > 0 ? (
+                  <div className="ov-orb-row">
+                    {currencyQuotes.map((q, idx) => (
+                      <React.Fragment key={q.unit}>
+                        {idx > 0 && <span className="ov-orb-sep">≈</span>}
+                        <CurrencyAmount unit={q.unit} value={q.value} isKo={isKo} primary={idx === 0} />
+                      </React.Fragment>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="ov-muted-line">{t("가격 미표기", "N/A")}</span>
+                )}
+                {(change7d != null || sparkPoints.length >= 2) &&
+                  (sparkPoints.length >= 2 ? (
+                    <button
+                      type="button"
+                      className={`ov-trend-inline ov-trend-trigger is-${sparkTrend}`}
+                      onClick={() => setTrendModalOpen(true)}
+                      title={t(
+                        `클릭하여 최근 ${sparkPoints.length}일 일자별 시세 추이 보기`,
+                        `Click to inspect ${sparkPoints.length}-day daily price trend`,
+                      )}
+                      aria-label={t(
+                        `최근 ${sparkPoints.length}일 일자별 시세 추이 열기`,
+                        `Open ${sparkPoints.length}-day price trend modal`,
+                      )}
+                    >
+                      <MiniSparkline points={sparkPoints} trend={sparkTrend} />
+                      {change7d != null && (
+                        <span className="ov-trend-val">
+                          {change7d > 0 ? `+${change7d.toFixed(1)}%` : `${change7d.toFixed(1)}%`}
+                        </span>
+                      )}
+                      <span className="ov-trend-days">
+                        {isKo ? `${sparkPoints.length}일` : `${sparkPoints.length}d`}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className={`ov-trend-inline is-${sparkTrend}`}>
+                      {change7d != null && (
+                        <span className="ov-trend-val">
+                          {change7d > 0 ? `+${change7d.toFixed(1)}%` : `${change7d.toFixed(1)}%`}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+              </div>
+
+              {economyMetaLine && <div className="ov-meta-caption">{economyMetaLine}</div>}
+
+              {(ecoItem.lowSample || economy?.data?.stale || economy?.data?.warning) && (
+                <div className="ov-warn-row">
+                  {ecoItem.lowSample && <span className="ov-warn-tag">{t("표본 적음", "Low sample")}</span>}
+                  {economy?.data?.stale && <span className="ov-warn-tag">{t("캐시 지연", "Stale")}</span>}
+                  {economy?.data?.warning && (
+                    <span className="ov-warn-text">{economy.data.warning}</span>
+                  )}
+                </div>
+              )}
+
+              {/* PoE 1 등 링크·변형별 시세 후보가 여러 개일 때 간결하게 비교 표시 */}
+              {variantQuotes.length > 1 && (
+                <div className="ov-variants-line">
+                  <span className="ov-variants-k">{t("변형·링크 참고", "Variants")}</span>
+                  <div className="ov-variants-items">
+                    {variantQuotes.slice(0, 5).map((v, idx) => {
+                      const top = buildCurrencyQuotes(v)[0];
+                      if (!top) return null;
+                      return (
+                        <span key={idx} className="ov-variant-entry">
+                          <span className="ov-variant-lbl">{fmtVariantLabel(v, isKo)}</span>
+                          <CurrencyAmount unit={top.unit} value={top.value} isKo={isKo} />
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="ov-muted-line">
+              {economy?.error
+                ? t(`시세 조회 실패: ${economy.error}`, `Lookup failed: ${economy.error}`)
+                : economy?.data?.warning ||
+                  t(
+                    "현재 리그 기준 시세에 없는 품목입니다. 거래소에서 직접 매물을 확인하세요.",
+                    "No league reference entry. Check listings directly on the trade site.",
+                  )}
+            </div>
+          )}
+
+          {/* 가변 롤 완성도 인라인 요약 */}
+          {parsed.rarity === "unique" && decision.rollSummary.overallPct != null && (
+            <div className="ov-roll-inline-summary">
+              <div className="ov-roll-inline-top">
+                <span className="ov-roll-inline-k">
+                  {t("가변 롤 평균", "Variable Rolls")}
+                </span>
+                <span className="ov-roll-inline-v">
+                  <strong>{decision.rollSummary.overallPct}%</strong>
+                  {decision.rollSummary.perfectCount > 0 && (
+                    <span className="ov-max-accent">
+                      {" · "}
+                      {t(`MAX ${decision.rollSummary.perfectCount}개`, `${decision.rollSummary.perfectCount} MAX`)}
+                    </span>
+                  )}
+                </span>
+              </div>
+              <div className="ov-roll-track">
+                <span
+                  className={`ov-roll-fill ${decision.rollSummary.overallPct >= 80 ? "is-high" : ""}`}
+                  style={{ width: `${decision.rollSummary.overallPct}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          <p className="ov-verdict-line">{verdictHeadline}</p>
+        </>
+      ) : (
+        <>
+          <div className="ov-rare-summary">
+            <div className="ov-rare-headline">
+              <span className="ov-rare-role">
+                {isKo ? decision.roleLabelKo : decision.roleLabelEn}
+              </span>
+              <span className="ov-rare-note">
+                {t("완성품 정가 없음 · 옵션 조합 비교", "No fixed price · Compare mods")}
+              </span>
+            </div>
+
+            <div className="ov-rare-facts">
+              {cap.certainty === "confirmed" &&
+              cap.maxPrefixes != null &&
+              cap.maxSuffixes != null &&
+              cap.usedPrefixes != null &&
+              cap.usedSuffixes != null ? (
+                <div className="ov-slot-pips-row">
+                  <span className="ov-pip-group">
+                    <span className="ov-pip-lbl">{t("접두", "P")}</span>
+                    {Array.from({ length: cap.maxPrefixes }).map((_, idx) => (
+                      <span
+                        key={`p-${idx}`}
+                        className={`ov-pip ${idx < (cap.usedPrefixes ?? 0) ? "is-used-p" : "is-open"}`}
+                      />
+                    ))}
+                  </span>
+                  <span className="ov-pip-group">
+                    <span className="ov-pip-lbl">{t("접미", "S")}</span>
+                    {Array.from({ length: cap.maxSuffixes }).map((_, idx) => (
+                      <span
+                        key={`s-${idx}`}
+                        className={`ov-pip ${idx < (cap.usedSuffixes ?? 0) ? "is-used-s" : "is-open"}`}
+                      />
+                    ))}
+                  </span>
+                  <span className="ov-meta-caption">
+                    {parsed.corrupted
+                      ? t("타락 (제작 불가)", "Corrupted")
+                      : isKo
+                        ? `빈 접두 ${cap.openPrefixes} · 빈 접미 ${cap.openSuffixes}`
+                        : `${cap.openPrefixes}P / ${cap.openSuffixes}S open`}
+                  </span>
+                </div>
+              ) : (
+                <div className="ov-meta-caption">
+                  {t("일반 복사 · Ctrl+Alt+C 복사 시 접사 칸·티어 확정", "Use Ctrl+Alt+C to confirm affix slots & tiers")}
+                </div>
+              )}
+
+              {(isKo ? decision.marketVerdict.ilvlNoteKo : decision.marketVerdict.ilvlNoteEn) && (
+                <div className="ov-meta-caption">
+                  {isKo ? decision.marketVerdict.ilvlNoteKo : decision.marketVerdict.ilvlNoteEn}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <p className="ov-verdict-line">{verdictHeadline}</p>
+        </>
+      )}
+    </div>
+  );
+
   return (
     <section
-      className={`ov-studio ${compact ? "is-compact" : ""} ${showArtPane ? "has-art" : ""}`}
+      className={`ov-studio ${showLiveTrade ? "has-live-trade" : ""} ${compact ? "is-compact" : ""} ${showArtPane ? "has-art" : ""}`}
       aria-label={t("아이템 시세 판단 요약", "Item price check summary")}
     >
       {/* 좌측(오버레이는 하단): 인게임 PoE 툴팁 원형 그대로 + 아트워크 + 가변 롤 슬라이더/입력 + 최하단 서사 */}
@@ -1796,7 +2877,9 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                 <>
                   {separator}
                   <div className="ov-tt-mod-group">
-                    {decision.implicitRows.map(renderTooltipModRow)}
+                    {decision.implicitRows.map((row) =>
+                      renderTooltipModRow(row, implicitHasTierCol),
+                    )}
                   </div>
                 </>
               )}
@@ -1805,7 +2888,9 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                 <>
                   {separator}
                   <div className="ov-tt-mod-group">
-                    {decision.modRows.map(renderTooltipModRow)}
+                    {decision.modRows.map((row) =>
+                      renderTooltipModRow(row, explicitHasTierCol),
+                    )}
                   </div>
                 </>
               )}
@@ -1832,212 +2917,187 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
         </div>
       </div>
 
-      {/* 우측(오버레이는 상단): 중첩 박스 없는 정갈한 3단 헤어라인 시세·검색 초안 패널 */}
+      {/* 실시간 매물이 있으면 기준 시세와 가치 진단을 검색 도구 아래에 둔다. */}
       <div className="ov-market-panel">
-        {/* ① 기준 시세 · 추세 · 롤 요약 */}
-        <div className="ov-section">
-          <div className="ov-section-kicker">
-            <span className="ov-kicker-label">
-              {showEconomy ? t("리그 기준 시세", "League Reference") : t("가치 진단", "Valuation")}
-            </span>
-            <span className={`ov-kicker-status grade-${decision.marketVerdict.grade}`}>
-              {statusText}
-            </span>
-          </div>
-
-          {showEconomy ? (
-            <>
-              {economy?.loading ? (
-                <div className="ov-muted-line">
-                  {t("리그 시세 조회 중…", "Looking up league price…")}
-                </div>
-              ) : ecoItem ? (
-                <>
-                  <div className="ov-price-row">
-                    {currencyQuotes.length > 0 ? (
-                      <div className="ov-orb-row">
-                        {currencyQuotes.map((q, idx) => (
-                          <React.Fragment key={q.unit}>
-                            {idx > 0 && <span className="ov-orb-sep">≈</span>}
-                            <CurrencyAmount unit={q.unit} value={q.value} isKo={isKo} primary={idx === 0} />
-                          </React.Fragment>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="ov-muted-line">{t("가격 미표기", "N/A")}</span>
-                    )}
-                    {(change7d != null || sparkPoints.length >= 2) &&
-                      (sparkPoints.length >= 2 ? (
-                        <button
-                          type="button"
-                          className={`ov-trend-inline ov-trend-trigger is-${sparkTrend}`}
-                          onClick={() => setTrendModalOpen(true)}
-                          title={t(
-                            `클릭하여 최근 ${sparkPoints.length}일 일자별 시세 추이 보기`,
-                            `Click to inspect ${sparkPoints.length}-day daily price trend`,
-                          )}
-                          aria-label={t(
-                            `최근 ${sparkPoints.length}일 일자별 시세 추이 열기`,
-                            `Open ${sparkPoints.length}-day price trend modal`,
-                          )}
-                        >
-                          <MiniSparkline points={sparkPoints} trend={sparkTrend} />
-                          {change7d != null && (
-                            <span className="ov-trend-val">
-                              {change7d > 0 ? `+${change7d.toFixed(1)}%` : `${change7d.toFixed(1)}%`}
-                            </span>
-                          )}
-                          <span className="ov-trend-days">
-                            {isKo ? `${sparkPoints.length}일` : `${sparkPoints.length}d`}
-                          </span>
-                        </button>
-                      ) : (
-                        <div className={`ov-trend-inline is-${sparkTrend}`}>
-                          {change7d != null && (
-                            <span className="ov-trend-val">
-                              {change7d > 0 ? `+${change7d.toFixed(1)}%` : `${change7d.toFixed(1)}%`}
-                            </span>
-                          )}
-                        </div>
-                      ))}
-                  </div>
-
-                  {economyMetaLine && <div className="ov-meta-caption">{economyMetaLine}</div>}
-
-                  {(ecoItem.lowSample || economy?.data?.stale || economy?.data?.warning) && (
-                    <div className="ov-warn-row">
-                      {ecoItem.lowSample && <span className="ov-warn-tag">{t("표본 적음", "Low sample")}</span>}
-                      {economy?.data?.stale && <span className="ov-warn-tag">{t("캐시 지연", "Stale")}</span>}
-                      {economy?.data?.warning && (
-                        <span className="ov-warn-text">{economy.data.warning}</span>
-                      )}
-                    </div>
-                  )}
-
-                  {/* PoE 1 등 링크·변형별 시세 후보가 여러 개일 때 간결하게 비교 표시 */}
-                  {variantQuotes.length > 1 && (
-                    <div className="ov-variants-line">
-                      <span className="ov-variants-k">{t("변형·링크 참고", "Variants")}</span>
-                      <div className="ov-variants-items">
-                        {variantQuotes.slice(0, 5).map((v, idx) => {
-                          const top = buildCurrencyQuotes(v)[0];
-                          if (!top) return null;
-                          return (
-                            <span key={idx} className="ov-variant-entry">
-                              <span className="ov-variant-lbl">{fmtVariantLabel(v, isKo)}</span>
-                              <CurrencyAmount unit={top.unit} value={top.value} isKo={isKo} />
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="ov-muted-line">
-                  {economy?.error
-                    ? t(`시세 조회 실패: ${economy.error}`, `Lookup failed: ${economy.error}`)
-                    : economy?.data?.warning ||
-                      t(
-                        "현재 리그 기준 시세에 없는 품목입니다. 거래소에서 직접 매물을 확인하세요.",
-                        "No league reference entry. Check listings directly on the trade site.",
-                      )}
-                </div>
-              )}
-
-              {/* 가변 롤 완성도 인라인 요약 */}
-              {parsed.rarity === "unique" && decision.rollSummary.overallPct != null && (
-                <div className="ov-roll-inline-summary">
-                  <div className="ov-roll-inline-top">
-                    <span className="ov-roll-inline-k">
-                      {t("가변 롤 평균", "Variable Rolls")}
-                    </span>
-                    <span className="ov-roll-inline-v">
-                      <strong>{decision.rollSummary.overallPct}%</strong>
-                      {decision.rollSummary.perfectCount > 0 && (
-                        <span className="ov-max-accent">
-                          {" · "}
-                          {t(`MAX ${decision.rollSummary.perfectCount}개`, `${decision.rollSummary.perfectCount} MAX`)}
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                  <div className="ov-roll-track">
-                    <span
-                      className={`ov-roll-fill ${decision.rollSummary.overallPct >= 80 ? "is-high" : ""}`}
-                      style={{ width: `${decision.rollSummary.overallPct}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              <p className="ov-verdict-line">{verdictHeadline}</p>
-            </>
-          ) : (
-            <>
-              <div className="ov-rare-summary">
-                <div className="ov-rare-headline">
-                  <span className="ov-rare-role">
-                    {isKo ? decision.roleLabelKo : decision.roleLabelEn}
+        {showLiveTrade ? (
+          <div className="ov-section ov-live-section" aria-label={t("실시간 거래소 매물", "Live Trade Listings")}>
+            <div className="ov-live-head">
+              <div className="ov-live-title-wrap">
+                <span className="ov-sec-title">{t("실시간 거래소 시세", "Live Trade Listings")}</span>
+                {liveTrade.data?.ok && (
+                  <span className="ov-live-count">
+                    {t(`총 ${liveTrade.data.total.toLocaleString()}건`, `${liveTrade.data.total.toLocaleString()} listed`)}
                   </span>
-                  <span className="ov-rare-note">
-                    {t("완성품 정가 없음 · 옵션 조합 비교", "No fixed price · Compare mods")}
-                  </span>
+                )}
+              </div>
+              <div className="ov-live-controls">
+                <div className="ov-seg" role="group" aria-label={t("매물 거래 방식", "Listing status")}>
+                  {(game === "poe2"
+                    ? ([
+                        ["securable", t("즉시 구매", "Instant")],
+                        ["online", t("온라인", "Online")],
+                      ] as Array<[TradeOnlineMode, string]>)
+                    : ([
+                        ["online", t("온라인", "Online")],
+                        ["any", t("전체", "Any")],
+                      ] as Array<[TradeOnlineMode, string]>)
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`ov-seg-btn ${onlineMode === mode ? "is-active" : ""}`}
+                      aria-pressed={onlineMode === mode}
+                      onClick={() => {
+                        setOnlineMode(mode);
+                        if (liveTradePayload) {
+                          void runLiveTradeSearch({ ...liveTradePayload, onlineMode: mode });
+                        }
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
                 </div>
-
-                <div className="ov-rare-facts">
-                  {cap.certainty === "confirmed" &&
-                  cap.maxPrefixes != null &&
-                  cap.maxSuffixes != null &&
-                  cap.usedPrefixes != null &&
-                  cap.usedSuffixes != null ? (
-                    <div className="ov-slot-pips-row">
-                      <span className="ov-pip-group">
-                        <span className="ov-pip-lbl">{t("접두", "P")}</span>
-                        {Array.from({ length: cap.maxPrefixes }).map((_, idx) => (
-                          <span
-                            key={`p-${idx}`}
-                            className={`ov-pip ${idx < (cap.usedPrefixes ?? 0) ? "is-used-p" : "is-open"}`}
-                          />
-                        ))}
-                      </span>
-                      <span className="ov-pip-group">
-                        <span className="ov-pip-lbl">{t("접미", "S")}</span>
-                        {Array.from({ length: cap.maxSuffixes }).map((_, idx) => (
-                          <span
-                            key={`s-${idx}`}
-                            className={`ov-pip ${idx < (cap.usedSuffixes ?? 0) ? "is-used-s" : "is-open"}`}
-                          />
-                        ))}
-                      </span>
-                      <span className="ov-meta-caption">
-                        {parsed.corrupted
-                          ? t("타락 (제작 불가)", "Corrupted")
-                          : isKo
-                            ? `빈 접두 ${cap.openPrefixes} · 빈 접미 ${cap.openSuffixes}`
-                            : `${cap.openPrefixes}P / ${cap.openSuffixes}S open`}
-                      </span>
-                    </div>
+                <button
+                  type="button"
+                  className={`ov-btn ov-live-search-btn ${liveFiltersDirty ? "is-dirty" : ""}`}
+                  disabled={liveTrade.loading || !liveTradePayload}
+                  onClick={() => void runLiveTradeSearch()}
+                >
+                  {liveTrade.loading ? (
+                    <Loader2 size={12} className="spin" />
                   ) : (
-                    <div className="ov-meta-caption">
-                      {t("일반 복사 · Ctrl+Alt+C 복사 시 접사 칸·티어 확정", "Use Ctrl+Alt+C to confirm affix slots & tiers")}
-                    </div>
+                    <RefreshCw size={11} />
                   )}
+                  <span>
+                    {liveTrade.loading
+                      ? t("검색 중…", "Searching…")
+                      : liveFiltersDirty
+                        ? t("조건 반영 재검색", "Re-search")
+                        : t("재검색", "Refresh")}
+                  </span>
+                </button>
+              </div>
+            </div>
 
-                  {(isKo ? decision.marketVerdict.ilvlNoteKo : decision.marketVerdict.ilvlNoteEn) && (
-                    <div className="ov-meta-caption">
-                      {isKo ? decision.marketVerdict.ilvlNoteKo : decision.marketVerdict.ilvlNoteEn}
-                    </div>
+            {liveTrade.loading && !liveTrade.data && (
+              <div className="ov-live-status">
+                <Loader2 size={13} className="spin" />
+                <span>
+                  {t(
+                    "공식 거래소에서 현재 조건과 일치하는 최저가 매물을 조회 중입니다…",
+                    "Querying official trade listings matching your filters…",
                   )}
+                </span>
+              </div>
+            )}
+
+            {liveTrade.data?.blockedAllUnmapped && (
+              <div className="ov-live-blocked-box" role="alert">
+                <div className="ov-live-unmapped-head">
+                  {t(
+                    `선택한 옵션 ${liveTrade.data.selectedModCount ?? liveTrade.data.unmappedMods.length}개가 모두 공식 거래소 사전에 매칭되지 않아 검색을 보류했습니다.`,
+                    `All ${liveTrade.data.selectedModCount ?? liveTrade.data.unmappedMods.length} selected mod(s) failed trade mapping — search paused to avoid misleading floor prices.`,
+                  )}
+                </div>
+                {liveTrade.data.unmappedMods.length > 0 && (
+                  <div className="ov-live-unmapped-list">
+                    {liveTrade.data.unmappedMods.join(" · ")}
+                  </div>
+                )}
+                {liveTradePayload && (
+                  <button
+                    type="button"
+                    className="ov-btn ov-live-broad-btn"
+                    disabled={liveTrade.loading}
+                    onClick={() =>
+                      void runLiveTradeSearch({
+                        ...liveTradePayload,
+                        allowUnmappedBroadSearch: true,
+                      })
+                    }
+                  >
+                    {t("옵션 제외하고 넓은 검색 실행", "Run Broad Search Without Mods")}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {liveTrade.data &&
+              !liveTrade.data.ok &&
+              !liveTrade.data.blockedAllUnmapped &&
+              liveTrade.data.error && (
+                <div className="ov-live-error">{liveTrade.data.error}</div>
+              )}
+
+            {liveTrade.data?.ok && liveTrade.data.unmappedMods.length > 0 && (
+              <div className="ov-live-unmapped-banner" role="status">
+                <div className="ov-live-unmapped-head">
+                  {liveTrade.data.matchedModCount === 0
+                    ? t(
+                        `선택한 옵션 ${liveTrade.data.selectedModCount ?? liveTrade.data.unmappedMods.length}개 제외 · 넓은 조건으로 검색된 매물입니다`,
+                        `${liveTrade.data.selectedModCount ?? liveTrade.data.unmappedMods.length} selected mod(s) excluded — showing broad search listings`,
+                      )
+                    : t(
+                        `선택한 옵션 ${liveTrade.data.selectedModCount ?? liveTrade.data.unmappedMods.length + (liveTrade.data.matchedModCount ?? liveTrade.data.mappedCount)}개 중 ${liveTrade.data.unmappedMods.length}개 제외됨 — 아래 매물은 제외된 옵션 없이 검색된 결과입니다`,
+                        `${liveTrade.data.unmappedMods.length} of ${liveTrade.data.selectedModCount ?? liveTrade.data.unmappedMods.length + (liveTrade.data.matchedModCount ?? liveTrade.data.mappedCount)} selected mod(s) skipped — listings below exclude those filters`,
+                      )}
+                </div>
+                <div className="ov-live-unmapped-list">
+                  {liveTrade.data.unmappedMods.join(" · ")}
                 </div>
               </div>
+            )}
 
-              <p className="ov-verdict-line">{verdictHeadline}</p>
-            </>
-          )}
-        </div>
+            {liveTrade.data?.ok && liveTrade.data.listings.length > 0 && (
+              <div className="ov-live-list">
+                {liveTrade.data.listings.map((item, idx) => {
+                  const unit = resolveListingCurrencyUnit(item.priceCurrency);
+                  const relTime = fmtRelativeIso(item.indexedAt, isKo);
+                  return (
+                    <div key={`${idx}-${item.indexedAt ?? ""}-${item.priceAmount}`} className="ov-live-row">
+                      <div className="ov-live-price">
+                        {unit ? (
+                          <CurrencyAmount unit={unit} value={item.priceAmount} isKo={isKo} />
+                        ) : (
+                          <span className="ov-live-minor-quote">
+                            <span className="ov-orb-num">{fmtAmount(item.priceAmount)}</span>
+                            <span className="ov-live-minor-unit">
+                              {formatMinorCurrencyLabel(item.priceCurrency, isKo)}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="ov-live-meta">
+                        {item.itemLevel != null && (
+                          <span className="ov-live-ilvl">iLvl {item.itemLevel}</span>
+                        )}
+                        {item.corrupted && (
+                          <span className="ov-live-corrupt">{t("타락", "Corrupted")}</span>
+                        )}
+                        {item.instantBuyout && (
+                          <span className="ov-live-instant">{t("즉시", "Instant")}</span>
+                        )}
+                      </div>
+                      <span className="ov-live-age">{relTime || "-"}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
-        {/* ② 거래소 검색 조건 초안 (단일 폼, 툴팁 선택과 연동, 원본 참고 시세와 분리) */}
+            {liveTrade.data?.ok && liveTrade.data.listings.length === 0 && !liveTrade.loading && (
+              <div className="ov-live-empty">
+                {t(
+                  "현재 체크된 조건에 일치하는 매물이 없습니다. 옵션 1개를 해제하거나 80%로 완화한 뒤 [조건 반영 재검색]을 눌러 보세요.",
+                  "No listings matched these filters. Uncheck 1 mod or relax to 80% and re-search.",
+                )}
+              </div>
+            )}
+          </div>
+        ) : valuationSection}
+
+        {/* 툴팁 선택과 연동되는 거래소 검색 조건 */}
         {(showConditionControls || allModRows.length > 0) && (
           <div className="ov-section">
             <div className="ov-section-kicker">
@@ -2121,6 +3181,34 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                   </div>
                 </div>
 
+                {fracturedModRows.length > 0 && (
+                  <div className="ov-form-row">
+                    <span className="ov-form-label">{t("분열 옵션", "Fractured")}</span>
+                    <div
+                      className="ov-seg"
+                      role="group"
+                      aria-label={t("분열 옵션 검색 방식", "Fractured mod search scope")}
+                    >
+                      <button
+                        type="button"
+                        className={`ov-seg-btn ${!anyFracturedAsExplicit ? "is-active" : ""}`}
+                        aria-pressed={!anyFracturedAsExplicit}
+                        onClick={() => setAllFracturedMode(false)}
+                      >
+                        {t("분열 고정", "Fractured")}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ov-seg-btn ${allFracturedAsExplicit ? "is-active" : ""}`}
+                        aria-pressed={allFracturedAsExplicit}
+                        onClick={() => setAllFracturedMode(true)}
+                      >
+                        {t("일반 옵션", "As Explicit")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {onLiveTradeSearch && parsed.rarity === "rare" && parsed.baseType && (
                   <div className="ov-form-row">
                     <label className="ov-form-check-label">
@@ -2180,142 +3268,698 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
           </div>
         )}
 
-        {/* ③ 데스크톱 실시간 거래소 실매물 10건 (사용자 PC 직접 조회) */}
-        {onLiveTradeSearch && !parsed.unidentified && (
-          <div className="ov-section ov-live-section" aria-label={t("실시간 거래소 매물", "Live Trade Listings")}>
-            <div className="ov-live-head">
-              <div className="ov-live-title-wrap">
-                <span className="ov-sec-title">{t("실시간 거래소 시세", "Live Trade Listings")}</span>
-                {liveTrade.data?.ok && (
-                  <span className="ov-live-count">
-                    {t(`총 ${liveTrade.data.total.toLocaleString()}건`, `${liveTrade.data.total.toLocaleString()} listed`)}
-                  </span>
-                )}
-              </div>
-              <div className="ov-live-controls">
-                <div className="ov-seg" role="group" aria-label={t("매물 거래 방식", "Listing status")}>
-                  {(game === "poe2"
-                    ? ([
-                        ["securable", t("즉시 구매", "Instant")],
-                        ["online", t("온라인", "Online")],
-                      ] as Array<[TradeOnlineMode, string]>)
-                    : ([
-                        ["online", t("온라인", "Online")],
-                        ["any", t("전체", "Any")],
-                      ] as Array<[TradeOnlineMode, string]>)
-                  ).map(([mode, label]) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className={`ov-seg-btn ${onlineMode === mode ? "is-active" : ""}`}
-                      aria-pressed={onlineMode === mode}
-                      onClick={() => {
-                        setOnlineMode(mode);
-                        if (liveTradePayload) {
-                          void runLiveTradeSearch({ ...liveTradePayload, onlineMode: mode });
-                        }
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
+        {/* 빈 접사 크래프팅 호가 비교 */}
+        {showCraftUpsideSection && (
+          <div
+            className={`ov-section ov-craft-section ${craftOpen ? "is-open" : ""}`}
+            aria-label={t("엑잘 슬램 크래프팅 호가 비교", "Exalt slam craft comparison")}
+          >
+            <div className={`ov-craft-card ${craftOpen ? "is-open" : ""}`}>
+              <button
+                type="button"
+                className="ov-craft-banner"
+                aria-expanded={craftOpen}
+                onClick={handleToggleCraftOpen}
+              >
+                <div className="ov-craft-banner-left">
+                  <img
+                    src={exaltedOrbIcon}
+                    alt={t("엑잘티드 오브", "Exalted Orb")}
+                    width={24}
+                    height={24}
+                    className="ov-craft-hero-orb"
+                    decoding="async"
+                  />
+                  <div className="ov-craft-head-copy">
+                    <span className="ov-craft-title">
+                      {t("엑잘 한 번 질러볼까?", "Feeling Lucky? Slam Check")}
+                    </span>
+                    <span className="ov-craft-subtitle">
+                      {craftOpen
+                        ? canCompareCraftLive
+                          ? t(
+                              "시너지 1순위 1회 자동 확인 · 나머지는 클릭 시 조회",
+                              "Auto-checks #1 synergy gap once · queries others on click",
+                            )
+                          : t(
+                              "PoB 엔진 합법 후보 검증 완료 · 데스크톱 오버레이에서 실시간 이득 확인",
+                              "PoB-verified legal targets · live listing gap runs in desktop overlay",
+                            )
+                        : t(
+                            "빈 칸이 남았습니다 — 1티어 적중 시 호가가 얼마나 뛸지 확인",
+                            "Open slots left — see how far listings jump if a top tier hits",
+                          )}
+                    </span>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  className={`ov-btn ov-live-search-btn ${liveFiltersDirty ? "is-dirty" : ""}`}
-                  disabled={liveTrade.loading || !liveTradePayload}
-                  onClick={() => void runLiveTradeSearch()}
-                >
-                  {liveTrade.loading ? (
-                    <Loader2 size={12} className="spin" />
-                  ) : (
-                    <RefreshCw size={11} />
-                  )}
-                  <span>
-                    {liveTrade.loading
-                      ? t("검색 중…", "Searching…")
-                      : liveFiltersDirty
-                        ? t("조건 반영 재검색", "Re-search")
-                        : t("재검색", "Refresh")}
+                <div className="ov-craft-banner-right">
+                  <span className="ov-craft-open-pill">
+                    {isKo
+                      ? `빈 접두 ${cap.openPrefixes ?? 0} · 빈 접미 ${cap.openSuffixes ?? 0}`
+                      : `${cap.openPrefixes ?? 0}P / ${cap.openSuffixes ?? 0}S`}
                   </span>
-                </button>
-              </div>
-            </div>
+                  <span className="ov-craft-cta-chip">
+                    <span>
+                      {craftOpen
+                        ? t("접기", "Hide")
+                        : t("대박 후보 보기", "See Rolls")}
+                    </span>
+                    {craftOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </span>
+                </div>
+              </button>
 
-            {liveTrade.loading && !liveTrade.data && (
-              <div className="ov-live-status">
-                <Loader2 size={13} className="spin" />
-                <span>
-                  {t(
-                    "공식 거래소에서 현재 조건과 일치하는 최저가 매물을 조회 중입니다…",
-                    "Querying official trade listings matching your filters…",
-                  )}
-                </span>
-              </div>
-            )}
-
-            {liveTrade.data && !liveTrade.data.ok && liveTrade.data.error && (
-              <div className="ov-live-error">{liveTrade.data.error}</div>
-            )}
-
-            {liveTrade.data?.ok && liveTrade.data.listings.length > 0 && (
-              <div className="ov-live-list">
-                {liveTrade.data.listings.map((item, idx) => {
-                  const unit = resolveListingCurrencyUnit(item.priceCurrency);
-                  const relTime = fmtRelativeIso(item.indexedAt, isKo);
-                  return (
-                    <div key={`${idx}-${item.indexedAt ?? ""}-${item.priceAmount}`} className="ov-live-row">
-                      <div className="ov-live-price">
-                        {unit ? (
-                          <CurrencyAmount unit={unit} value={item.priceAmount} isKo={isKo} />
-                        ) : (
-                          <span className="ov-live-minor-quote">
-                            <span className="ov-orb-num">{fmtAmount(item.priceAmount)}</span>
-                            <span className="ov-live-minor-unit">
-                              {formatMinorCurrencyLabel(item.priceCurrency, isKo)}
-                            </span>
-                          </span>
+              {craftOpen && (
+                <div className="ov-craft-body">
+                  {craftCandidates.loading && (
+                    <div className="ov-live-status">
+                      <Loader2 size={13} className="spin" />
+                      <span>
+                        {t(
+                          "현재 베이스·iLvl 기준으로 붙을 수 있는 상위 옵션을 검증 중입니다…",
+                          "Checking legal top-tier open-affix targets for this base and iLvl…",
                         )}
-                      </div>
-                      <div className="ov-live-meta">
-                        {item.itemLevel != null && (
-                          <span className="ov-live-ilvl">iLvl {item.itemLevel}</span>
-                        )}
-                        {item.corrupted && (
-                          <span className="ov-live-corrupt">{t("타락", "Corrupted")}</span>
-                        )}
-                        {item.instantBuyout && (
-                          <span className="ov-live-instant">{t("즉시", "Instant")}</span>
-                        )}
-                      </div>
-                      <span className="ov-live-age">{relTime || "-"}</span>
+                      </span>
                     </div>
-                  );
-                })}
-              </div>
-            )}
+                  )}
 
-            {liveTrade.data?.ok && liveTrade.data.listings.length === 0 && !liveTrade.loading && (
-              <div className="ov-live-empty">
-                {t(
-                  "현재 체크된 조건에 일치하는 매물이 없습니다. 옵션 1개를 해제하거나 80%로 완화한 뒤 [조건 반영 재검색]을 눌러 보세요.",
-                  "No listings matched these filters. Uncheck 1 mod or relax to 80% and re-search.",
-                )}
-              </div>
-            )}
+                  {craftCandidates.error && !craftCandidates.loading && (
+                    <div className="ov-craft-note is-error">
+                      <span>
+                        {t(
+                          `후보 검증 요청에 실패했습니다: ${craftCandidates.error}`,
+                          `Candidate check failed: ${craftCandidates.error}`,
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        className="ov-link-btn"
+                        onClick={() => void loadCraftCandidates()}
+                      >
+                        {t("다시 시도", "Retry")}
+                      </button>
+                    </div>
+                  )}
 
-            {liveTrade.data && liveTrade.data.unmappedMods.length > 0 && (
-              <div className="ov-live-footnote">
-                {t(
-                  `거래소 옵션 매칭 제외 ${liveTrade.data.unmappedMods.length}개: ${liveTrade.data.unmappedMods.join(", ")}`,
-                  `${liveTrade.data.unmappedMods.length} unmapped mod(s) skipped: ${liveTrade.data.unmappedMods.join(", ")}`,
-                )}
-              </div>
-            )}
+                  {craftCandidates.data && !craftCandidates.loading && (
+                    <>
+                      {!craftCandidates.data.eligible ? (
+                        <div className="ov-craft-note">
+                          {craftCandidates.data.unsupportedReason ||
+                            t(
+                              "현재 아이템 상태는 빈 접사 검증 미지원 대상입니다.",
+                              "This item state is not supported for open-affix verification.",
+                            )}
+                        </div>
+                      ) : (
+                        <>
+                          <div className="ov-craft-summary-bar">
+                            <div className="ov-craft-summary-left">
+                              <span className="ov-craft-verified-meta">
+                                {isKo
+                                  ? `PoB 검증 · 접두 ${craftCandidates.data.prefixUsed ?? "?"}/${craftCandidates.data.prefixLimit ?? "?"} · 접미 ${craftCandidates.data.suffixUsed ?? "?"}/${craftCandidates.data.suffixLimit ?? "?"}`
+                                  : `PoB Verified · P ${craftCandidates.data.prefixUsed ?? "?"}/${craftCandidates.data.prefixLimit ?? "?"} · S ${craftCandidates.data.suffixUsed ?? "?"}/${craftCandidates.data.suffixLimit ?? "?"}`}
+                              </span>
+                              {(isKo
+                                ? craftCandidates.data.synergyLabelKo
+                                : craftCandidates.data.synergyLabelEn) && (
+                                <span
+                                  className={`ov-craft-synergy-pill syn-${craftCandidates.data.synergyTag ?? "defence"}`}
+                                  title={t(
+                                    "현재 붙은 명시 접사 성향에 따른 추천 순서입니다(시세 예측 아님)",
+                                    "Recommended order based on existing explicit affix synergy (not a price forecast)",
+                                  )}
+                                >
+                                  {isKo
+                                    ? craftCandidates.data.synergyLabelKo
+                                    : craftCandidates.data.synergyLabelEn}
+                                </span>
+                              )}
+                            </div>
+                            {craftCandidates.data.materialCost && (
+                              <span className="ov-craft-cost-pill">
+                                <span className="ov-craft-cost-k">
+                                  {t("1회 재료비", "1x Cost")}
+                                </span>
+                                <img
+                                  src={exaltedOrbIcon}
+                                  alt={t("엑잘티드 오브", "Exalted Orb")}
+                                  width={18}
+                                  height={18}
+                                  className="ov-craft-orb"
+                                  decoding="async"
+                                />
+                                <strong>{fmtCraftAmount(craftCandidates.data.materialCost.amount)}</strong>
+                              </span>
+                            )}
+                          </div>
+
+                          {canCompareCraftLive && craftCandidates.data.candidates.length >= 2 && (
+                            <div className="ov-craft-scan-bar">
+                              <div className="ov-craft-scan-info">
+                                {craftScan.running ? (
+                                  <span className="ov-craft-scan-status is-live">
+                                    <Loader2 size={11} className="spin" />
+                                    {t(
+                                      `안전 간격으로 상위 ${craftScan.total}개 순차 조회 중 (${craftScan.current}/${craftScan.total})…`,
+                                      `Scanning top ${craftScan.total} safely (${craftScan.current}/${craftScan.total})…`,
+                                    )}
+                                  </span>
+                                ) : craftRanking.canRank ? (
+                                  <span className="ov-craft-scan-status is-done">
+                                    {craftScan.completedAllTop &&
+                                    craftRanking.rankedCount >=
+                                      Math.min(3, craftCandidates.data.candidates.length)
+                                      ? t(
+                                          `상위 ${craftRanking.rankedCount}개 비교 완료 · 호가 차이 순 자동 정렬`,
+                                          `Top ${craftRanking.rankedCount} compared · sorted by listing gap`,
+                                        )
+                                      : t(
+                                          `조회한 후보 중 ${craftRanking.rankedCount}개 기준 호가 차이 순 정렬`,
+                                          `Ranked among ${craftRanking.rankedCount} checked candidates`,
+                                        )}
+                                  </span>
+                                ) : craftRanking.mixedCurrencyHold ? (
+                                  <span className="ov-craft-scan-status is-warn">
+                                    {t(
+                                      "후보별 매물 통화가 달라 자동 순위 정렬을 보류했습니다.",
+                                      "Auto-ranking held because candidate listings use mixed currencies.",
+                                    )}
+                                  </span>
+                                ) : (
+                                  <span className="ov-craft-scan-status">
+                                    {craftCompareById[craftCandidates.data.candidates[0]?.id ?? ""]
+                                      ?.outcome?.ok
+                                      ? t(
+                                          "1순위 호가 확인 완료 · 남은 상위 후보까지 순차 조회해 최고가 순으로 정렬합니다.",
+                                          "#1 gap checked · scan remaining top picks to rank highest upside.",
+                                        )
+                                      : t(
+                                          "상위 3개를 1.2초 안전 간격으로 순차 조회해 최고가 후보를 정렬합니다.",
+                                          "Sequentially checks top 3 with 1.2s safe spacing to rank highest gap.",
+                                        )}
+                                  </span>
+                                )}
+                              </div>
+                              {craftScan.running ? (
+                                <button
+                                  type="button"
+                                  className="ov-btn ov-craft-scan-btn is-stop"
+                                  onClick={handleAbortCraftScan}
+                                >
+                                  {t("스캔 중단", "Stop Scan")}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="ov-btn ov-craft-scan-btn"
+                                  disabled={!craftBaselineReadiness.ready || anyCraftCompareLoading}
+                                  onClick={() => void handleScanTopCraftCandidates()}
+                                >
+                                  {t(
+                                    `상위 ${Math.min(3, craftCandidates.data.candidates.length)}개 최고가 스캔`,
+                                    `Scan Top ${Math.min(3, craftCandidates.data.candidates.length)}`,
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {craftScan.stopReasonKo && !craftScan.running && (
+                            <div className="ov-craft-note is-warn">
+                              <span>
+                                {isKo ? craftScan.stopReasonKo : craftScan.stopReasonEn}
+                              </span>
+                            </div>
+                          )}
+
+                          {canCompareCraftLive && !craftBaselineReadiness.ready && (
+                            <div className="ov-craft-note is-warn">
+                              <span>
+                                {isKo
+                                  ? craftBaselineReadiness.reasonKo
+                                  : craftBaselineReadiness.reasonEn}
+                              </span>
+                              {craftBaselineReadiness.reasonCode === "base_not_locked" &&
+                                liveTradePayload && (
+                                  <button
+                                    type="button"
+                                    className="ov-btn ov-craft-fix-btn"
+                                    onClick={() => {
+                                      setLockBase(true);
+                                      void runLiveTradeSearch({
+                                        ...liveTradePayload,
+                                        lockBase: true,
+                                      });
+                                    }}
+                                  >
+                                    {t("베이스 고정 켜고 재검색", "Lock Base & Refresh")}
+                                  </button>
+                                )}
+                              {craftBaselineReadiness.reasonCode === "not_uncorrupted" &&
+                                liveTradePayload && (
+                                  <button
+                                    type="button"
+                                    className="ov-btn ov-craft-fix-btn"
+                                    onClick={() => {
+                                      setCorruptedFilter("uncorrupted");
+                                      void runLiveTradeSearch({
+                                        ...liveTradePayload,
+                                        corrupted: "uncorrupted",
+                                      });
+                                    }}
+                                  >
+                                    {t("미타락으로 재검색", "Search Clean")}
+                                  </button>
+                                )}
+                              {(craftBaselineReadiness.reasonCode === "filters_dirty" ||
+                                craftBaselineReadiness.reasonCode === "baseline_stale" ||
+                                craftBaselineReadiness.reasonCode === "missing_fingerprint") &&
+                                liveTradePayload && (
+                                  <button
+                                    type="button"
+                                    className="ov-btn ov-craft-fix-btn"
+                                    onClick={() => void runLiveTradeSearch()}
+                                  >
+                                    {t("기준 시세 갱신", "Refresh Base")}
+                                  </button>
+                                )}
+                            </div>
+                          )}
+
+                          {craftRanking.orderedCandidates.length === 0 ? (
+                            <div className="ov-craft-note">
+                              {t(
+                                "비교 가능한 단일 수치 상위 후보 옵션이 없습니다.",
+                                "No verified single-value comparison candidates available.",
+                              )}
+                            </div>
+                          ) : (
+                            <div className="ov-craft-list">
+                              {craftRanking.orderedCandidates.map((cand) => {
+                                const state = craftCompareById[cand.id];
+                                const deltaSummary = craftDeltaSummariesById[cand.id] ?? null;
+                                const isTopWinner = craftRanking.topCandidateId === cand.id;
+                                const rankNum = craftRanking.rankById[cand.id] ?? null;
+                                const isExtraPinned = extraCraftCandidateIds.includes(cand.id);
+                                const isFullTopCompared =
+                                  craftScan.completedAllTop &&
+                                  craftRanking.rankedCount >=
+                                    Math.min(3, craftCandidates.data?.candidates.length ?? 0);
+                                const renderSignedQuote = (val: number, cur: string) => {
+                                  const unit = resolveListingCurrencyUnit(cur);
+                                  const sign = val > 0 ? "+" : val < 0 ? "-" : "";
+                                  const absStr = fmtCraftAmount(Math.abs(val));
+                                  const tone =
+                                    val > 0 ? "is-pos" : val < 0 ? "is-neg" : "is-zero";
+                                  return (
+                                    <span className={`ov-craft-val ${tone}`}>
+                                      <span>
+                                        {sign}
+                                        {absStr}
+                                      </span>
+                                      {unit ? (
+                                        <img
+                                          src={CURRENCY_META[unit].icon}
+                                          alt={isKo ? CURRENCY_META[unit].ko : CURRENCY_META[unit].en}
+                                          width={18}
+                                          height={18}
+                                          className="ov-craft-orb"
+                                          decoding="async"
+                                        />
+                                      ) : (
+                                        <span className="ov-live-minor-unit">
+                                          {formatMinorCurrencyLabel(cur, isKo)}
+                                        </span>
+                                      )}
+                                    </span>
+                                  );
+                                };
+
+                                return (
+                                  <div
+                                    key={cand.id}
+                                    className={`ov-craft-item ${
+                                      isTopWinner
+                                        ? "is-top-winner"
+                                        : deltaSummary?.status === "ready" &&
+                                            deltaSummary.netAfterCost != null
+                                          ? deltaSummary.netAfterCost > 0
+                                            ? "is-hit-pos"
+                                            : deltaSummary.netAfterCost < 0
+                                              ? "is-hit-neg"
+                                              : ""
+                                          : ""
+                                    }`}
+                                  >
+                                    <div className="ov-craft-item-head">
+                                      <div className="ov-craft-item-info">
+                                        <span
+                                          className={`ov-craft-side-tag ${cand.side === "prefix" ? "side-prefix" : "side-suffix"} ${cand.tier === 1 ? "is-t1" : ""}`}
+                                        >
+                                          {cand.side === "prefix" ? t("접두", "P") : t("접미", "S")} T
+                                          {cand.tier}
+                                        </span>
+                                        <div className="ov-craft-item-text">
+                                          <span className="ov-craft-label">
+                                            {isKo ? cand.labelKo : cand.labelEn}{" "}
+                                            <span className="ov-craft-range">
+                                              {cand.minValue}
+                                              {cand.maxValue > cand.minValue
+                                                ? `–${cand.maxValue}`
+                                                : ""}
+                                              {cand.unitSuffix}
+                                            </span>
+                                            {isTopWinner ? (
+                                              <span className="ov-craft-winner-badge">
+                                                {isFullTopCompared
+                                                  ? t("최고가 후보 1위", "Top Gap #1")
+                                                  : t("조회한 후보 중 1위", "#1 Checked")}
+                                              </span>
+                                            ) : rankNum != null ? (
+                                              <span className="ov-craft-rank-tag">#{rankNum}</span>
+                                            ) : null}
+                                          </span>
+                                          <span className="ov-craft-item-sub">
+                                            {isKo
+                                              ? `요구 iLvl ${cand.requiredLevel}+ · 전체 ${cand.tierCount}티어 중 T${cand.tier}`
+                                              : `Req iLvl ${cand.requiredLevel}+ · T${cand.tier} of ${cand.tierCount}`}
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <div className="ov-craft-item-actions">
+                                        {canCompareCraftLive ? (
+                                          <button
+                                            type="button"
+                                            className="ov-btn ov-craft-compare-btn"
+                                            disabled={
+                                              !craftBaselineReadiness.ready || anyCraftCompareLoading
+                                            }
+                                            onClick={() => void handleCompareCraftCandidate(cand)}
+                                          >
+                                            {state?.loading ? (
+                                              <Loader2 size={11} className="spin" />
+                                            ) : null}
+                                            <span>
+                                              {state?.loading
+                                                ? t("조회 중…", "Checking…")
+                                                : state?.outcome
+                                                  ? t("다시 확인", "Re-check")
+                                                  : t("적중 시 호가 확인", "Check Slam Gap")}
+                                            </span>
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            className="ov-btn ov-craft-compare-btn is-copy"
+                                            onClick={() => handleCopyCandidateDraft(cand)}
+                                          >
+                                            <span>
+                                              {copiedKind === `craft:${cand.id}`
+                                                ? t("복사됨", "Copied")
+                                                : t("+옵션 조건 복사", "Copy +Mod")}
+                                            </span>
+                                          </button>
+                                        )}
+                                        {isExtraPinned && (
+                                          <button
+                                            type="button"
+                                            className="ov-craft-remove-btn"
+                                            aria-label={t("추가 후보 제거", "Remove added candidate")}
+                                            title={t("목록에서 제거", "Remove")}
+                                            onClick={() =>
+                                              setExtraCraftCandidateIds((prev) =>
+                                                prev.filter((id) => id !== cand.id),
+                                              )
+                                            }
+                                          >
+                                            ×
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    {state?.loading && (
+                                      <div className="ov-live-status">
+                                        <Loader2 size={12} className="spin" />
+                                        <span>
+                                          {t(
+                                            "적중 시 목표 매물 호가 차이를 실시간 거래소에서 조회 중입니다…",
+                                            "Checking live trade listing gap if this mod hits…",
+                                          )}
+                                        </span>
+                                      </div>
+                                    )}
+
+                                    {state?.error && !state.loading && (
+                                      <div className="ov-craft-note is-error">{state.error}</div>
+                                    )}
+
+                                    {deltaSummary && !state?.loading && (
+                                      <div className="ov-craft-result">
+                                        {deltaSummary.status === "ready" &&
+                                        deltaSummary.currency &&
+                                        deltaSummary.delta != null &&
+                                        deltaSummary.baseMedian != null &&
+                                        deltaSummary.targetMedian != null ? (
+                                          <div className="ov-craft-kpi-grid">
+                                            <div className="ov-craft-kpi">
+                                              <span className="ov-craft-kpi-k">
+                                                {t("목표 충족 매물의 호가 차이", "Target listing gap")}
+                                              </span>
+                                              <div className="ov-craft-kpi-v">
+                                                {renderSignedQuote(
+                                                  deltaSummary.delta,
+                                                  deltaSummary.currency,
+                                                )}
+                                              </div>
+                                              <span className="ov-craft-kpi-sub">
+                                                {t(
+                                                  `기준 ${fmtCraftAmount(deltaSummary.baseMedian)} → 목표 ${fmtCraftAmount(deltaSummary.targetMedian)}`,
+                                                  `Base ${fmtCraftAmount(deltaSummary.baseMedian)} → ${fmtCraftAmount(deltaSummary.targetMedian)}`,
+                                                )}
+                                              </span>
+                                            </div>
+
+                                            <div className="ov-craft-kpi">
+                                              <span className="ov-craft-kpi-k">
+                                                {t("1회 재료비", "1x Material cost")}
+                                              </span>
+                                              <div className="ov-craft-kpi-v">
+                                                {deltaSummary.materialCostAmount != null &&
+                                                deltaSummary.materialCostCurrency ? (
+                                                  <span className="ov-craft-val is-cost">
+                                                    <span>
+                                                      {fmtCraftAmount(deltaSummary.materialCostAmount)}
+                                                    </span>
+                                                    {(() => {
+                                                      const u = resolveListingCurrencyUnit(
+                                                        deltaSummary.materialCostCurrency,
+                                                      );
+                                                      return u ? (
+                                                        <img
+                                                          src={CURRENCY_META[u].icon}
+                                                          alt={
+                                                            isKo
+                                                              ? CURRENCY_META[u].ko
+                                                              : CURRENCY_META[u].en
+                                                          }
+                                                          width={18}
+                                                          height={18}
+                                                          className="ov-craft-orb"
+                                                          decoding="async"
+                                                        />
+                                                      ) : (
+                                                        <span className="ov-live-minor-unit">
+                                                          {formatMinorCurrencyLabel(
+                                                            deltaSummary.materialCostCurrency,
+                                                            isKo,
+                                                          )}
+                                                        </span>
+                                                      );
+                                                    })()}
+                                                  </span>
+                                                ) : (
+                                                  <span className="ov-craft-val is-zero">—</span>
+                                                )}
+                                              </div>
+                                              <span className="ov-craft-kpi-sub">
+                                                {craftCandidates.data?.materialCost
+                                                  ? isKo
+                                                    ? craftCandidates.data.materialCost.methodLabelKo
+                                                    : craftCandidates.data.materialCost.methodLabelEn
+                                                  : t("원가 미확인", "Cost N/A")}
+                                              </span>
+                                            </div>
+
+                                            <div
+                                              className={`ov-craft-kpi is-net ${
+                                                deltaSummary.netAfterCost != null
+                                                  ? deltaSummary.netAfterCost > 0
+                                                    ? "is-pos"
+                                                    : deltaSummary.netAfterCost < 0
+                                                      ? "is-neg"
+                                                      : ""
+                                                  : ""
+                                              }`}
+                                            >
+                                              <span className="ov-craft-kpi-k">
+                                                {t(
+                                                  "적중 가정 · 비용 차감 후 차이",
+                                                  "If hit · after 1x cost",
+                                                )}
+                                              </span>
+                                              <div className="ov-craft-kpi-v">
+                                                {deltaSummary.netAfterCost != null ? (
+                                                  renderSignedQuote(
+                                                    deltaSummary.netAfterCost,
+                                                    deltaSummary.currency,
+                                                  )
+                                                ) : (
+                                                  <span className="ov-craft-val is-zero">
+                                                    {t("차감 보류", "Held")}
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <span className="ov-craft-kpi-sub">
+                                                {deltaSummary.netAfterCost != null
+                                                  ? t("저가 5명 중앙값", "5-seller median")
+                                                  : isKo
+                                                    ? deltaSummary.costDeductionHeldReasonKo || ""
+                                                    : deltaSummary.costDeductionHeldReasonEn || ""}
+                                              </span>
+                                            </div>
+                                          </div>
+                                        ) : (
+                                          <div className="ov-craft-note is-warn">
+                                            {isKo
+                                              ? deltaSummary.holdReasonKo
+                                              : deltaSummary.holdReasonEn}
+                                          </div>
+                                        )}
+
+                                        <div className="ov-craft-result-foot">
+                                          <span className="ov-meta-caption">
+                                            {isKo
+                                              ? `표본: 기준 ${deltaSummary.baseSellerCount}명 · 목표 ${deltaSummary.targetSellerCount}명`
+                                              : `Sample: base ${deltaSummary.baseSellerCount} · target ${deltaSummary.targetSellerCount}`}
+                                            {deltaSummary.targetCheckedAtUnix
+                                              ? ` · ${fmtRelativeUnix(deltaSummary.targetCheckedAtUnix, isKo) ?? ""}`
+                                              : ""}
+                                          </span>
+                                          {state.outcome?.tradeUrl && (
+                                            <a
+                                              className="ov-craft-trade-link"
+                                              href={state.outcome.tradeUrl}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              onClick={
+                                                onOpenTradeUrl
+                                                  ? (e) => {
+                                                      e.preventDefault();
+                                                      onOpenTradeUrl(state.outcome!.tradeUrl!);
+                                                    }
+                                                  : undefined
+                                              }
+                                            >
+                                              {t(
+                                                `목표 매물 (${state.outcome.total.toLocaleString()}건) ↗`,
+                                                `Target (${state.outcome.total.toLocaleString()}) ↗`,
+                                              )}
+                                            </a>
+                                          )}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {remainingCraftCandidates.length > 0 && (
+                            <div className="ov-craft-picker-wrap">
+                              <button
+                                type="button"
+                                className="ov-craft-picker-toggle"
+                                aria-expanded={craftPickerOpen}
+                                onClick={() => setCraftPickerOpen((v) => !v)}
+                              >
+                                {craftPickerOpen ? (
+                                  <ChevronUp size={12} />
+                                ) : (
+                                  <ChevronDown size={12} />
+                                )}
+                                <span>
+                                  {craftPickerOpen
+                                    ? t("다른 합법 옵션 접기", "Hide other legal mods")
+                                    : t(
+                                        `다른 합법 옵션 고르기 (${remainingCraftCandidates.length}개)`,
+                                        `Pick other legal mods (${remainingCraftCandidates.length})`,
+                                      )}
+                                </span>
+                              </button>
+                              {craftPickerOpen && (
+                                <div className="ov-craft-picker-chips">
+                                  {remainingCraftCandidates.map((cand) => (
+                                    <button
+                                      key={cand.id}
+                                      type="button"
+                                      className={`ov-craft-pick-chip ${cand.side === "prefix" ? "side-prefix" : "side-suffix"}`}
+                                      onClick={() =>
+                                        setExtraCraftCandidateIds((prev) =>
+                                          prev.includes(cand.id) ? prev : [...prev, cand.id],
+                                        )
+                                      }
+                                      title={t(
+                                        "클릭하여 비교 목록에 추가",
+                                        "Click to add to comparison list",
+                                      )}
+                                    >
+                                      <span className="ov-craft-pick-side">
+                                        {cand.side === "prefix" ? t("접두", "P") : t("접미", "S")} T
+                                        {cand.tier}
+                                      </span>
+                                      <span>
+                                        {isKo ? cand.labelKo : cand.labelEn} {cand.minValue}
+                                        {cand.maxValue > cand.minValue ? `–${cand.maxValue}` : ""}
+                                        {cand.unitSuffix}
+                                      </span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {!canCompareCraftLive && (
+                            <div className="ov-craft-web-hint">
+                              {t(
+                                "실시간 거래소 호가 차이(적중 시 이득)는 사용자 PC에서 공식 거래소를 조회하는 데스크톱 오버레이에서 자동 확인됩니다.",
+                                "Live trade listing gap (gain on hit) is automatically checked in the desktop overlay from your PC.",
+                              )}
+                            </div>
+                          )}
+
+                          <div className="ov-craft-disclaimer">
+                            {t(
+                              "적중을 가정한 동일 조건 호가 차이입니다. 실제 적중·판매가는 보장되지 않으며 클릭한 후보만 1회 조회합니다.",
+                              "Shows listing price gap assuming the target hits. Does not guarantee hits or sale price; queries once per click.",
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         )}
 
-        {/* ④ 바로 실행 액션 + 접이식 가이드 */}
+        {showLiveTrade && valuationSection}
+
+        {/* 바로 실행 액션 + 접이식 가이드 */}
         <div className="ov-section ov-action-section">
           <div className="ov-primary-actions">
             <a

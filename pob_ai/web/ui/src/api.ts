@@ -1,5 +1,6 @@
 // 백엔드 Starlette REST + SSE API 클라이언트
 
+import type { CraftCandidatesResponse } from "./overlay/craftUpside";
 import type {
   AdminAuthStatus,
   AdminErrorCategory,
@@ -935,6 +936,18 @@ export const api = {
       { signal },
     );
   },
+
+  // 빈 접사 크래프팅 합법 후보 온디맨드 1회 검증 (웹 모달 동출처 읽기 전용 경로)
+  getCraftCandidates: (
+    params: { game: GameId; league: string; raw: string; lang: "ko" | "en" },
+    signal?: AbortSignal,
+  ) =>
+    requestJson<CraftCandidatesResponse>("/api/items/craft-candidates", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal,
+    }),
 
   unequipItem: (sid: string, slot: string) =>
     mutateSession(sid, (effectiveSid) =>

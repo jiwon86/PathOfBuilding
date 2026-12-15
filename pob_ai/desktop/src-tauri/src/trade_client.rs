@@ -4,12 +4,15 @@
 // - 체크된 옵션·슬라이더 최소값·타락·iLvl·베이스/카테고리로 공식 거래소 검색(POST) + 상위 10건 실매물 조회(GET)
 // - 서버(pobagent.com)는 GGG 거래소 API를 호출하지 않고 한글 사전 정규화(/api/overlay/trade-normalize)만 보조
 
+pub mod craft;
+
 use crate::api_client::{OverlayApiClient, TradeNormalizeLine, TradeNormalizeResponse};
 use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,16 +23,19 @@ const TRADE_USER_AGENT: &str = "OAuth pobagent-desktop/0.1.0 (contact: pobagent@
 const STATS_CACHE_TTL_SECS: u64 = 24 * 3600;
 const MAX_FETCH_LISTINGS: usize = 10;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeModFilterInput {
     pub raw_line: String,
     pub text: String,
     pub scope: String,
+    /// 원문의 scope는 정규화에 유지하고 분열 옵션만 일반 옵션으로 검색할 수 있다.
+    #[serde(default)]
+    pub search_scope: Option<String>,
     pub min_value: Option<f64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeSearchRequest {
     pub game: String,
@@ -45,6 +51,8 @@ pub struct TradeSearchRequest {
     pub min_ilvl: Option<u32>,
     pub online_mode: String,
     pub selected_mods: Vec<TradeModFilterInput>,
+    #[serde(default)]
+    pub allow_unmapped_broad_search: bool,
     #[serde(default)]
     pub equipment_filters: HashMap<String, f64>,
 }
@@ -67,20 +75,117 @@ pub struct TradeListingItem {
 #[serde(rename_all = "camelCase")]
 pub struct TradeSearchOutcome {
     pub ok: bool,
+    pub query_fingerprint: Option<String>,
+    pub checked_at_unix: Option<u64>,
     pub query_id: Option<String>,
     pub trade_url: Option<String>,
     pub total: u64,
     pub listings: Vec<TradeListingItem>,
+    pub selected_mod_count: usize,
+    pub matched_mod_count: usize,
+    /// 같은 스탯 ID를 합친 후 거래소에 적용할 필터 수.
     pub mapped_count: usize,
     pub unmapped_mods: Vec<String>,
+    pub blocked_all_unmapped: bool,
     pub rate_limit_wait_secs: Option<u64>,
     pub error: Option<String>,
+}
+
+impl TradeSearchOutcome {
+    fn for_request(req: &TradeSearchRequest) -> Self {
+        Self {
+            ok: false,
+            query_fingerprint: None,
+            checked_at_unix: None,
+            query_id: None,
+            trade_url: None,
+            total: 0,
+            listings: Vec::new(),
+            selected_mod_count: req.selected_mods.len(),
+            matched_mod_count: 0,
+            mapped_count: 0,
+            unmapped_mods: Vec::new(),
+            blocked_all_unmapped: false,
+            rate_limit_wait_secs: None,
+            error: None,
+        }
+    }
+
+    fn fail(mut self, failure: TradeFailure) -> Self {
+        self.ok = false;
+        self.error = Some(failure.message);
+        self.rate_limit_wait_secs = failure.wait_secs;
+        self
+    }
+}
+
+#[derive(Debug)]
+struct TradeFailure {
+    message: String,
+    wait_secs: Option<u64>,
+}
+
+impl From<String> for TradeFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            wait_secs: None,
+        }
+    }
+}
+
+impl From<&str> for TradeFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PreparedSearch {
+    body: Value,
+    stat_index: Arc<TradeStatIndex>,
+    normalized: Option<TradeNormalizeResponse>,
+    outcome: TradeSearchOutcome,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock predates the Unix epoch")
+        .as_secs()
+}
+
+fn query_fingerprint(req: &TradeSearchRequest, body: &Value) -> String {
+    // 원문이나 UI 언어와 무관하게 거래소에 실제 적용되는 조건만 식별한다.
+    let mut wire = json!({"game":req.game, "league":req.league.trim(), "body":body});
+    wire.sort_all_objects();
+    // The order of the merged AND filters is irrelevant to a price comparison.
+    if let Some(filters) = wire
+        .pointer_mut("/body/query/stats/0/filters")
+        .and_then(Value::as_array_mut)
+    {
+        filters.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    }
+    format!("{:x}", Sha256::digest(wire.to_string().as_bytes()))
 }
 
 #[derive(Debug, Clone)]
 struct StatEntry {
     key: String,
     is_local: bool,
+}
+
+impl StatEntry {
+    fn matches_template(&self, template: &str) -> bool {
+        let (key, local) = normalize_stat_template(template);
+        key == self.key
+            && (!local || self.is_local)
+            && !(self.is_local
+                && template
+                    .trim_end()
+                    .to_ascii_lowercase()
+                    .ends_with("(global)"))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -113,7 +218,7 @@ impl TradeStatIndex {
                     continue;
                 };
                 let (key, is_local) = normalize_stat_template(text);
-                if key.is_empty() {
+                if key.is_empty() || !id.split_once('.').is_some_and(|(sc, _)| sc == scope_norm) {
                     continue;
                 }
                 index
@@ -157,7 +262,7 @@ impl TradeStatIndex {
             "rune" => &["rune", "explicit"],
             "desecrated" => &["desecrated", "explicit"],
             "crafted" => &["crafted", "explicit"],
-            "fractured" => &["fractured", "explicit"],
+            "fractured" => &["fractured"],
             _ => &["explicit"],
         };
 
@@ -256,84 +361,130 @@ pub fn normalize_stat_template(raw: &str) -> (String, bool) {
     (collapsed, is_local)
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TradeEndpoint {
+    Stats,
+    Search,
+    Fetch,
+}
+
 #[derive(Debug, Default)]
 struct RateLimitState {
-    blocked_until: Option<Instant>,
-    /// `(window_secs, limit, current_hits, updated_at)`
-    rules: Vec<(u64, u32, u32, Instant)>,
+    // 서로 다른 정책의 예산은 독립적으로 유지한다. 정책이 아직 없을 때는 보수적으로 모두 확인한다.
+    policies: HashMap<TradeEndpoint, String>,
+    cooldowns: HashMap<String, (Instant, u64)>,
 }
 
 impl RateLimitState {
-    fn check_wait_secs(&self) -> Option<u64> {
-        let now = Instant::now();
-        if let Some(until) = self.blocked_until {
-            if until > now {
-                return Some((until - now).as_secs().max(1));
-            }
-        }
-        for &(period, max_hits, cur_hits, updated) in &self.rules {
-            let elapsed = now.saturating_duration_since(updated).as_secs();
-            if elapsed < period && max_hits > 0 && cur_hits >= max_hits {
-                let rem = (period - elapsed).max(1);
-                return Some(rem);
-            }
-        }
-        None
+    fn check_wait_secs(&self, endpoint: TradeEndpoint) -> Option<u64> {
+        let policy = self.policies.get(&endpoint);
+        self.cooldowns
+            .iter()
+            .filter(|(name, _)| name.is_empty() || policy.is_none_or(|known| known == *name))
+            .map(|(_, (start, secs))| secs.saturating_sub(start.elapsed().as_secs()))
+            .filter(|&secs| secs > 0)
+            .max()
     }
 
-    fn update_from_headers(&mut self, headers: &HeaderMap, status: StatusCode) {
-        let now = Instant::now();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = headers
-                .get("retry-after")
+    fn check(&self, endpoint: TradeEndpoint) -> Result<(), TradeFailure> {
+        if let Some(secs) = self.check_wait_secs(endpoint) {
+            return Err(TradeFailure {
+                message: format!(
+                    "거래소 요청 제한을 보호 중입니다. {secs}초 후 다시 검색해 주세요."
+                ),
+                wait_secs: Some(secs),
+            });
+        }
+        Ok(())
+    }
+
+    fn update_from_headers(
+        &mut self,
+        endpoint: TradeEndpoint,
+        headers: &HeaderMap,
+        status: StatusCode,
+    ) {
+        let value = |key: &str| {
+            headers
+                .get(key)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(15)
-                .clamp(2, 120);
-            self.blocked_until = Some(now + Duration::from_secs(retry_after));
+                .unwrap_or("")
+                .trim()
+        };
+        let policy = value("x-rate-limit-policy");
+        if !policy.is_empty() {
+            self.policies.insert(endpoint, policy.to_owned());
         }
 
-        let limits_str = headers
-            .get("x-rate-limit-ip")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let state_str = headers
-            .get("x-rate-limit-ip-state")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if limits_str.is_empty() || state_str.is_empty() {
-            return;
+        let mut wait = value("retry-after").parse::<u64>().unwrap_or(0);
+        if status == StatusCode::TOO_MANY_REQUESTS && wait == 0 {
+            wait = 15;
         }
-
-        let mut parsed_rules = Vec::new();
-        for (lim_part, st_part) in limits_str.split(',').zip(state_str.split(',')) {
-            let l: Vec<u64> = lim_part
-                .split(':')
-                .filter_map(|p| p.trim().parse::<u64>().ok())
-                .collect();
-            let s: Vec<u64> = st_part
-                .split(':')
-                .filter_map(|p| p.trim().parse::<u64>().ok())
-                .collect();
-            if l.len() >= 3 && s.len() >= 3 {
-                let max_hits = l[0] as u32;
-                let period = l[1];
-                let cur_hits = s[0] as u32;
-                let active_penalty = s[2];
-                if active_penalty > 0 {
-                    let until = now + Duration::from_secs(active_penalty.min(180));
-                    self.blocked_until = Some(match self.blocked_until {
-                        Some(prev) if prev > until => prev,
-                        _ => until,
-                    });
+        let rules = value("x-rate-limit-rules");
+        let rules = if rules.is_empty() {
+            "ip,account"
+        } else {
+            rules
+        };
+        for rule in rules.split(',') {
+            let key = format!("x-rate-limit-{}", rule.trim().to_ascii_lowercase());
+            let limit = value(&key);
+            let state = value(&format!("{key}-state"));
+            for (limits, current) in limit.split(',').zip(state.split(',')) {
+                let (Some([max, period, _]), Some([hits, window, penalty])) =
+                    (parse_rate_rule(limits), parse_rate_rule(current))
+                else {
+                    continue;
+                };
+                wait = wait.max(penalty);
+                if max > 0 && period == window && hits >= max {
+                    wait = wait.max(period);
                 }
-                parsed_rules.push((period, max_hits, cur_hits, now));
             }
         }
-        if !parsed_rules.is_empty() {
-            self.rules = parsed_rules;
+        if wait > 0 {
+            let policy = self.policies.get(&endpoint).cloned().unwrap_or_default();
+            let previous = self
+                .cooldowns
+                .get(&policy)
+                .map(|(start, secs)| secs.saturating_sub(start.elapsed().as_secs()))
+                .unwrap_or(0);
+            self.cooldowns
+                .insert(policy, (Instant::now(), previous.max(wait)));
         }
     }
+}
+
+fn parse_rate_rule(raw: &str) -> Option<[u64; 3]> {
+    let mut parts = raw.split(':');
+    let numbers = [
+        parts.next()?.trim().parse().ok()?,
+        parts.next()?.trim().parse().ok()?,
+        parts.next()?.trim().parse().ok()?,
+    ];
+    parts.next().is_none().then_some(numbers)
+}
+
+fn trade_response(
+    stage: &str,
+    status: StatusCode,
+    parsed: Option<Value>,
+    wait_secs: Option<u64>,
+) -> Result<Value, TradeFailure> {
+    if !status.is_success() {
+        let message = parsed
+            .as_ref()
+            .and_then(|body| body["error"]["message"].as_str())
+            .unwrap_or("거래소 요청이 거부되었습니다.");
+        let wait = wait_secs
+            .map(|secs| format!(" {secs}초 후 다시 시도해 주세요."))
+            .unwrap_or_default();
+        return Err(TradeFailure {
+            message: format!("{stage} 오류 (HTTP {status}): {message}{wait}"),
+            wait_secs,
+        });
+    }
+    parsed.ok_or_else(|| format!("{stage} 응답 형식이 올바르지 않습니다.").into())
 }
 
 /// 아이템 유형별 기본 스탯 필터(`quality`, `dps`, `pdps`, `edps`, `crit`, `aps`, `ar`, `ev`, `es`, `block`, `spirit`, `sockets`, `links`)를
@@ -638,7 +789,7 @@ fn additive_stat(key: &str) -> bool {
 struct MappedStat {
     id: String,
     additive: bool,
-    minima: HashMap<String, f64>,
+    minima: BTreeMap<String, f64>,
 }
 
 impl MappedStat {
@@ -659,62 +810,101 @@ impl MappedStat {
     }
 }
 
+impl TradeModFilterInput {
+    fn effective_scope(&self) -> Option<&str> {
+        match self.search_scope.as_deref() {
+            None => Some(&self.scope),
+            Some(scope) if scope == self.scope => Some(scope),
+            Some("explicit") if self.scope == "fractured" => Some("explicit"),
+            _ => None,
+        }
+    }
+}
+
+fn resolve_mod<'a>(
+    req: &TradeSearchRequest,
+    sel: &'a TradeModFilterInput,
+    normalized: Option<&'a TradeNormalizeResponse>,
+    index: &TradeStatIndex,
+) -> Option<(String, Option<&'a str>)> {
+    let scope = sel.effective_scope()?;
+    // 정규화 사전은 검색 범위와 무관하게 원문의 분열 표기를 유지한다.
+    let line = normalized.and_then(|n| matching_line(sel, &n.lines));
+    let template = line
+        .and_then(|l| {
+            l.template_en
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .or(l.english.as_deref())
+        })
+        .or_else(|| (!has_hangul(&sel.text)).then_some(sel.text.as_str()));
+    let official_id = line.and_then(|l| l.stat_id.as_deref());
+    if scope == sel.scope {
+        if let Some(id) = official_id.filter(|id| {
+            id.split_once('.').is_some_and(|(sc, _)| sc == scope) && index.by_id.contains_key(*id)
+        }) {
+            return Some((id.to_owned(), template));
+        }
+    } else if let Some(id) = official_id.filter(|id| id.starts_with("fractured.")) {
+        // 동일 접미사만으로 변환하지 않는다. 양쪽 사전에 같은 효과와 적용 부위가 있어야 한다.
+        if let Some(source) = index.by_id.get(id) {
+            if template.is_some_and(|text| !source.matches_template(text)) {
+                return None;
+            }
+            let counterpart = id.replacen("fractured.", "explicit.", 1);
+            let same_effect =
+                |entry: &StatEntry| entry.key == source.key && entry.is_local == source.is_local;
+            if index.by_id.get(&counterpart).is_some_and(same_effect) {
+                return Some((counterpart, template));
+            }
+            let resolved = index.resolve(
+                template?,
+                scope,
+                source.is_local,
+                is_weapon_category(&req.category),
+            )?;
+            return same_effect(&index.by_id[&resolved]).then_some((resolved, template));
+        }
+    }
+    let text = template?;
+    let id = index.resolve(
+        text,
+        scope,
+        should_prefer_local_stat(&req.category, text),
+        is_weapon_category(&req.category),
+    )?;
+    Some((id, template))
+}
+
 fn build_stat_filters(
     req: &TradeSearchRequest,
     normalized: Option<&TradeNormalizeResponse>,
     index: &TradeStatIndex,
-) -> (Vec<Value>, Vec<String>) {
+) -> (Vec<Value>, TradeSearchOutcome) {
     let mut mapped: Vec<MappedStat> = Vec::new();
-    let mut unmapped = Vec::new();
+    let mut outcome = TradeSearchOutcome::for_request(req);
     for sel in &req.selected_mods {
-        let line = normalized.and_then(|n| matching_line(sel, &n.lines));
-        let template = line
-            .and_then(|l| {
-                l.template_en
-                    .as_deref()
-                    .filter(|t| !t.trim().is_empty())
-                    .or(l.english.as_deref())
-            })
-            .or_else(|| (!has_hangul(&sel.text)).then_some(sel.text.as_str()));
-        let official_id = line.and_then(|l| l.stat_id.as_ref()).filter(|id| {
-            id.split_once('.')
-                .is_some_and(|(scope, _)| scope == sel.scope)
-                && index.by_id.contains_key(*id)
-        });
-        let id = official_id.cloned().or_else(|| {
-            let tmpl = template?;
-            index.resolve(
-                tmpl,
-                &sel.scope,
-                should_prefer_local_stat(&req.category, tmpl),
-                is_weapon_category(&req.category),
-            )
-        });
-        let Some(id) = id else {
-            unmapped.push(sel.text.clone());
+        let Some((id, template)) = resolve_mod(req, sel, normalized, index) else {
+            outcome.unmapped_mods.push(sel.text.clone());
             continue;
         };
+        outcome.matched_mod_count += 1;
         let entry = &index.by_id[&id];
         // 스코프 보완으로 같은 ID에 도달한 경우나 범위/단일 값이 섞인 경우는 합치지 않는다.
         let can_add = id
             .split_once('.')
-            .is_some_and(|(scope, _)| scope == sel.scope)
+            .is_some_and(|(scope, _)| Some(scope) == sel.effective_scope())
             && additive_stat(&entry.key)
             && normalize_stat_template(&sel.text).0.matches('#').count()
                 == entry.key.matches('#').count()
-            && template.is_none_or(|t| {
-                let (key, local) = normalize_stat_template(t);
-                key == entry.key
-                    && (!local || entry.is_local)
-                    && !(entry.is_local && t.trim_end().to_ascii_lowercase().ends_with("(global)"))
-            });
+            && template.is_none_or(|t| entry.matches_template(t));
         let stat = match mapped.iter_mut().find(|stat| stat.id == id) {
             Some(stat) => stat,
             None => {
                 mapped.push(MappedStat {
                     id,
                     additive: can_add,
-                    minima: HashMap::new(),
+                    minima: BTreeMap::new(),
                 });
                 mapped.last_mut().unwrap()
             }
@@ -732,10 +922,15 @@ fn build_stat_filters(
                 .or_insert(min);
         }
     }
-    (
-        mapped.into_iter().map(MappedStat::into_filter).collect(),
-        unmapped,
-    )
+    let stat_filters: Vec<_> = mapped.into_iter().map(MappedStat::into_filter).collect();
+    outcome.mapped_count = stat_filters.len();
+    if !req.selected_mods.is_empty() && stat_filters.is_empty() && !req.allow_unmapped_broad_search
+    {
+        outcome.blocked_all_unmapped = true;
+        outcome.error =
+            Some("선택한 옵션을 하나도 매칭하지 못해 거래소 검색을 중단했습니다.".into());
+    }
+    (stat_filters, outcome)
 }
 
 fn needs_normalization(req: &TradeSearchRequest) -> bool {
@@ -815,6 +1010,7 @@ fn apply_item_filters(
 }
 
 pub struct TradeClient {
+    craft: craft::CraftCache,
     http: Client,
     cache_dir: PathBuf,
     stats_cache: Mutex<HashMap<String, Arc<TradeStatIndex>>>,
@@ -835,6 +1031,7 @@ impl TradeClient {
             .unwrap_or_else(std::env::temp_dir);
         let cache_dir = base.join("POB AGENT Overlay");
         Ok(Self {
+            craft: craft::CraftCache::default(),
             http,
             cache_dir,
             stats_cache: Mutex::new(HashMap::new()),
@@ -843,12 +1040,10 @@ impl TradeClient {
         })
     }
 
-    async fn get_stat_index(&self, game: &str) -> Result<Arc<TradeStatIndex>, String> {
-        {
-            let guard = self.stats_cache.lock().await;
-            if let Some(existing) = guard.get(game) {
-                return Ok(existing.clone());
-            }
+    async fn get_stat_index(&self, game: &str) -> Result<Arc<TradeStatIndex>, TradeFailure> {
+        let mut cache = self.stats_cache.lock().await;
+        if let Some(existing) = cache.get(game) {
+            return Ok(existing.clone());
         }
 
         let cache_file = self.cache_dir.join(format!("trade-stats-{game}.json"));
@@ -862,8 +1057,7 @@ impl TradeClient {
                         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                             if let Ok(idx) = TradeStatIndex::from_ggg_json(&val) {
                                 let arc = Arc::new(idx);
-                                let mut guard = self.stats_cache.lock().await;
-                                guard.insert(game.to_string(), arc.clone());
+                                cache.insert(game.to_string(), arc.clone());
                                 return Ok(arc);
                             }
                         }
@@ -877,6 +1071,8 @@ impl TradeClient {
         } else {
             "https://www.pathofexile.com/api/trade/data/stats"
         };
+        let mut limits = self.rate_limit.lock().await;
+        limits.check(TradeEndpoint::Stats)?;
         let resp = self
             .http
             .get(stats_url)
@@ -885,26 +1081,25 @@ impl TradeClient {
             .send()
             .await
             .map_err(|e| format!("공식 거래소 옵션 사전 다운로드 실패: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "공식 거래소 옵션 사전 조회 실패 (HTTP {})",
-                resp.status()
-            ));
-        }
+        let status = resp.status();
+        limits.update_from_headers(TradeEndpoint::Stats, resp.headers(), status);
+        let wait = limits.check_wait_secs(TradeEndpoint::Stats);
         let raw_text = resp
             .text()
             .await
             .map_err(|e| format!("옵션 사전 읽기 실패: {e}"))?;
-        let val: Value =
-            serde_json::from_str(&raw_text).map_err(|e| format!("옵션 사전 파싱 실패: {e}"))?;
+        drop(limits);
+        let val = trade_response(
+            "거래소 옵션 사전 조회",
+            status,
+            serde_json::from_str(&raw_text).ok(),
+            wait,
+        )?;
         let idx = TradeStatIndex::from_ggg_json(&val)?;
         let _ = fs::create_dir_all(&self.cache_dir);
         let _ = fs::write(&cache_file, raw_text.as_bytes());
         let arc = Arc::new(idx);
-        {
-            let mut guard = self.stats_cache.lock().await;
-            guard.insert(game.to_string(), arc.clone());
-        }
+        cache.insert(game.to_string(), arc.clone());
         Ok(arc)
     }
 
@@ -935,52 +1130,38 @@ impl TradeClient {
         api: &OverlayApiClient,
         req: &TradeSearchRequest,
     ) -> TradeSearchOutcome {
-        if req.game != "poe1" && req.game != "poe2" {
-            return TradeSearchOutcome {
-                ok: false,
-                query_id: None,
-                trade_url: None,
-                total: 0,
-                listings: Vec::new(),
-                mapped_count: 0,
-                unmapped_mods: Vec::new(),
-                rate_limit_wait_secs: None,
-                error: Some("허용되지 않은 게임 식별자입니다.".into()),
-            };
-        }
-        let league = req.league.trim();
-        if league.is_empty() {
-            return TradeSearchOutcome {
-                ok: false,
-                query_id: None,
-                trade_url: None,
-                total: 0,
-                listings: Vec::new(),
-                mapped_count: 0,
-                unmapped_mods: Vec::new(),
-                rate_limit_wait_secs: None,
-                error: Some("활성 리그 정보를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".into()),
-            };
-        }
+        // Replace the baseline in request order, even if normalization is slow.
+        let mut baseline = self.craft.baseline.lock().await;
+        *baseline = None;
+        let prepared = match self.prepare_search(api, req).await {
+            Ok(prepared) => prepared,
+            Err(outcome) => return outcome,
+        };
+        let outcome = self.execute_search(req, &prepared).await;
+        *baseline = craft::Baseline::from_search(req, prepared, &outcome);
+        outcome
+    }
 
-        // 사전 레이트리밋 보호 검사
+    async fn prepare_search(
+        &self,
+        api: &OverlayApiClient,
+        req: &TradeSearchRequest,
+    ) -> Result<PreparedSearch, TradeSearchOutcome> {
+        let failed = |error: TradeFailure| TradeSearchOutcome::for_request(req).fail(error);
+        if req.game != "poe1" && req.game != "poe2" {
+            return Err(failed("허용되지 않은 게임 식별자입니다.".into()));
+        }
+        if req.league.trim().is_empty() {
+            return Err(failed(
+                "활성 리그 정보를 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".into(),
+            ));
+        }
+        if req
+            .selected_mods
+            .iter()
+            .any(|sel| sel.effective_scope().is_none())
         {
-            let rl = self.rate_limit.lock().await;
-            if let Some(wait_secs) = rl.check_wait_secs() {
-                return TradeSearchOutcome {
-                    ok: false,
-                    query_id: None,
-                    trade_url: None,
-                    total: 0,
-                    listings: Vec::new(),
-                    mapped_count: 0,
-                    unmapped_mods: Vec::new(),
-                    rate_limit_wait_secs: Some(wait_secs),
-                    error: Some(format!(
-                        "거래소 요청 제한을 보호 중입니다. {wait_secs}초 후 다시 검색해 주세요."
-                    )),
-                };
-            }
+            return Err(failed("허용되지 않은 옵션 검색 범위입니다.".into()));
         }
 
         let normalized = if needs_normalization(req) {
@@ -1003,29 +1184,13 @@ impl TradeClient {
         let mut misc_filters = Map::new();
 
         // 분류나 베이스가 없는 요청은 공식 거래소에 접근하기 전에 차단한다.
-        let failed = |error: String| TradeSearchOutcome {
-            ok: false,
-            query_id: None,
-            trade_url: None,
-            total: 0,
-            listings: Vec::new(),
-            mapped_count: 0,
-            unmapped_mods: Vec::new(),
-            rate_limit_wait_secs: None,
-            error: Some(error),
-        };
-        if let Err(error) =
-            apply_item_filters(req, normalized.as_ref(), &mut query, &mut type_filters)
-        {
-            return failed(error.into());
+        apply_item_filters(req, normalized.as_ref(), &mut query, &mut type_filters)
+            .map_err(|message| failed(message.into()))?;
+        let stat_index = self.get_stat_index(&req.game).await.map_err(failed)?;
+        let (stat_filters, mut outcome) = build_stat_filters(req, normalized.as_ref(), &stat_index);
+        if outcome.blocked_all_unmapped {
+            return Err(outcome);
         }
-        let stat_index = match self.get_stat_index(&req.game).await {
-            Ok(index) => index,
-            Err(error) => return failed(error),
-        };
-        let (stat_filters, unmapped_mods) =
-            build_stat_filters(req, normalized.as_ref(), &stat_index);
-        let mapped_count = stat_filters.len();
 
         // PoE 2는 ilvl이 type_filters, PoE 1은 misc_filters에 위치한다.
         if let Some(min_ilvl) = req.min_ilvl {
@@ -1076,273 +1241,231 @@ impl TradeClient {
             json!([{ "type": "and", "filters": stat_filters }]),
         );
 
-        let body_json = json!({
+        let body = json!({
             "query": Value::Object(query),
             "sort": { "price": "asc" }
         });
+        outcome.query_fingerprint = Some(query_fingerprint(req, &body));
+        Ok(PreparedSearch {
+            body,
+            stat_index,
+            normalized,
+            outcome,
+        })
+    }
 
+    async fn execute_search(
+        &self,
+        req: &TradeSearchRequest,
+        prepared: &PreparedSearch,
+    ) -> TradeSearchOutcome {
+        let mut outcome = prepared.outcome.clone();
+        if let Err(failure) = self
+            .search_and_fetch(req, &prepared.body, &mut outcome)
+            .await
+        {
+            return outcome.fail(failure);
+        }
+        outcome.ok = true;
+        outcome.checked_at_unix = Some(unix_now());
+        outcome
+    }
+
+    async fn search_and_fetch(
+        &self,
+        req: &TradeSearchRequest,
+        body: &Value,
+        outcome: &mut TradeSearchOutcome,
+    ) -> Result<(), TradeFailure> {
         let host = if req.lang == "ko" {
             "kr.pathofexile.com"
         } else {
             "www.pathofexile.com"
         };
-        let encoded_league = percent_encode_segment(league);
+        let encoded_league = percent_encode_segment(req.league.trim());
         let search_url = if req.game == "poe2" {
             format!("https://{host}/api/trade2/search/poe2/{encoded_league}")
         } else {
             format!("https://{host}/api/trade/search/{encoded_league}")
         };
 
-        let resp = match self
+        // 일반 검색과 비교 검색은 같은 예산을 쓴다. 요청 사이에 다른 호출이 끼어들지 않게 한다.
+        let mut limits = self.rate_limit.lock().await;
+        limits.check(TradeEndpoint::Search)?;
+        limits.check(TradeEndpoint::Fetch)?;
+        let resp = self
             .http
             .post(&search_url)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
             .header(USER_AGENT, TRADE_USER_AGENT)
-            .json(&body_json)
+            .json(body)
             .send()
             .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                return TradeSearchOutcome {
-                    ok: false,
-                    query_id: None,
-                    trade_url: None,
-                    total: 0,
-                    listings: Vec::new(),
-                    mapped_count,
-                    unmapped_mods,
-                    rate_limit_wait_secs: None,
-                    error: Some(format!("공식 거래소 검색 연결 실패: {err}")),
-                };
-            }
-        };
-
+            .map_err(|e| format!("공식 거래소 검색 연결 실패: {e}"))?;
         let status = resp.status();
-        {
-            let mut rl = self.rate_limit.lock().await;
-            rl.update_from_headers(resp.headers(), status);
-        }
-
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let wait_secs = self
-                .rate_limit
-                .lock()
-                .await
-                .check_wait_secs()
-                .unwrap_or(15);
-            return TradeSearchOutcome {
-                ok: false,
-                query_id: None,
-                trade_url: None,
-                total: 0,
-                listings: Vec::new(),
-                mapped_count,
-                unmapped_mods,
-                rate_limit_wait_secs: Some(wait_secs),
-                error: Some(format!(
-                    "공식 거래소 요청 한도에 도달했습니다. {wait_secs}초 후 다시 시도해 주세요."
-                )),
-            };
-        }
-
-        let search_body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            let msg = search_body
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("거래소 검색 요청이 거부되었습니다.");
-            return TradeSearchOutcome {
-                ok: false,
-                query_id: None,
-                trade_url: None,
-                total: 0,
-                listings: Vec::new(),
-                mapped_count,
-                unmapped_mods,
-                rate_limit_wait_secs: None,
-                error: Some(format!("거래소 검색 오류 (HTTP {status}): {msg}")),
-            };
-        }
-
-        let query_id = search_body
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let total = search_body
-            .get("total")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let ids: Vec<String> = search_body
-            .get("result")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToString::to_string))
-                    .take(MAX_FETCH_LISTINGS)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let trade_url = query_id.as_ref().map(|qid| {
-            if req.game == "poe2" {
-                format!("https://{host}/trade2/search/poe2/{encoded_league}/{qid}")
-            } else {
-                format!("https://{host}/trade/search/{encoded_league}/{qid}")
-            }
-        });
-
-        if ids.is_empty() {
-            return TradeSearchOutcome {
-                ok: true,
-                query_id,
-                trade_url,
-                total,
-                listings: Vec::new(),
-                mapped_count,
-                unmapped_mods,
-                rate_limit_wait_secs: None,
-                error: None,
-            };
-        }
-
-        let joined_ids = ids.join(",");
-        let qid_param = query_id.as_deref().unwrap_or("");
-        let fetch_url = if req.game == "poe2" {
-            format!("https://{host}/api/trade2/fetch/{joined_ids}?query={qid_param}&realm=poe2")
+        limits.update_from_headers(TradeEndpoint::Search, resp.headers(), status);
+        let search = trade_response(
+            "거래소 검색",
+            status,
+            resp.json().await.ok(),
+            limits.check_wait_secs(TradeEndpoint::Search),
+        )?;
+        let (qid, total, ids) = search_results(&search)?;
+        outcome.query_id = Some(qid.to_string());
+        outcome.total = total;
+        outcome.trade_url = Some(if req.game == "poe2" {
+            format!("https://{host}/trade2/search/poe2/{encoded_league}/{qid}")
         } else {
-            format!("https://{host}/api/trade/fetch/{joined_ids}?query={qid_param}")
-        };
+            format!("https://{host}/trade/search/{encoded_league}/{qid}")
+        });
+        if ids.is_empty() {
+            return Ok(());
+        }
 
-        let fetch_resp = match self
+        // 검색 응답이 공유 정책의 마지막 할당량을 소진했을 수도 있다.
+        limits.check(TradeEndpoint::Fetch)?;
+        let joined_ids = ids.join(",");
+        let fetch_url = if req.game == "poe2" {
+            format!("https://{host}/api/trade2/fetch/{joined_ids}?query={qid}&realm=poe2")
+        } else {
+            format!("https://{host}/api/trade/fetch/{joined_ids}?query={qid}")
+        };
+        let resp = self
             .http
             .get(&fetch_url)
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, TRADE_USER_AGENT)
             .send()
             .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                return TradeSearchOutcome {
-                    ok: true,
-                    query_id,
-                    trade_url,
-                    total,
-                    listings: Vec::new(),
-                    mapped_count,
-                    unmapped_mods,
-                    rate_limit_wait_secs: None,
-                    error: Some(format!("매물 상세 조회 실패(링크로 확인 가능): {err}")),
-                };
-            }
-        };
-
-        let fetch_status = fetch_resp.status();
-        {
-            let mut rl = self.rate_limit.lock().await;
-            rl.update_from_headers(fetch_resp.headers(), fetch_status);
-        }
-
-        let fetch_body: Value = fetch_resp.json().await.unwrap_or_else(|_| json!({}));
-        let mut listings = Vec::new();
-        if fetch_status.is_success() {
-            if let Some(arr) = fetch_body.get("result").and_then(|v| v.as_array()) {
-                for entry in arr {
-                    let Some(listing) = entry.get("listing") else {
-                        continue;
-                    };
-                    let Some(price) = listing.get("price") else {
-                        continue;
-                    };
-                    let Some(amount) = price.get("amount").and_then(|v| v.as_f64()) else {
-                        continue;
-                    };
-                    let Some(currency) = price.get("currency").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let item = entry.get("item");
-                    let indexed_at = listing
-                        .get("indexed")
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string);
-                    let account_name = listing
-                        .get("account")
-                        .and_then(|a| a.get("name"))
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string);
-                    let instant_buyout = listing.get("fee").is_some()
-                        || listing
-                            .get("method")
-                            .and_then(|v| v.as_str())
-                            .map(|m| m.eq_ignore_ascii_case("instant"))
-                            .unwrap_or(false)
-                        || status_opt == "securable";
-                    let item_level = item
-                        .and_then(|it| it.get("ilvl"))
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as u32);
-                    let corrupted = item
-                        .and_then(|it| it.get("corrupted"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let item_name = item
-                        .and_then(|it| it.get("name"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    let base_type = item
-                        .and_then(|it| it.get("baseType").or_else(|| it.get("typeLine")))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-
-                    listings.push(TradeListingItem {
-                        price_amount: amount,
-                        price_currency: currency.to_string(),
-                        indexed_at,
-                        account_name,
-                        item_level,
-                        corrupted,
-                        instant_buyout,
-                        item_name,
-                        base_type,
-                    });
-                }
-            }
-        }
-
-        // 캐시 타임스탬프 unused 경고 방지용 유틸(테스트 호환)
-        let _ = UNIX_EPOCH;
-
-        TradeSearchOutcome {
-            ok: true,
-            query_id,
-            trade_url,
-            total,
-            listings,
-            mapped_count,
-            unmapped_mods,
-            rate_limit_wait_secs: None,
-            error: None,
-        }
+            .map_err(|e| format!("매물 상세 조회 실패(링크로 확인 가능): {e}"))?;
+        let status = resp.status();
+        limits.update_from_headers(TradeEndpoint::Fetch, resp.headers(), status);
+        let fetch = trade_response(
+            "매물 상세 조회",
+            status,
+            resp.json().await.ok(),
+            limits.check_wait_secs(TradeEndpoint::Fetch),
+        )?;
+        outcome.listings =
+            parse_listings(&fetch, body["query"]["status"]["option"] == "securable")?;
+        Ok(())
     }
+}
+
+fn search_results(search: &Value) -> Result<(&str, u64, Vec<&str>), TradeFailure> {
+    let invalid = "거래소 검색 결과 형식이 올바르지 않습니다.";
+    let id = search["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or(invalid)?;
+    let total = search["total"].as_u64().ok_or(invalid)?;
+    let ids = search["result"]
+        .as_array()
+        .ok_or(invalid)?
+        .iter()
+        .take(MAX_FETCH_LISTINGS)
+        .map(|value| value.as_str().filter(|id| !id.is_empty()).ok_or(invalid))
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.is_empty() != (total == 0) {
+        return Err(invalid.into());
+    }
+    Ok((id, total, ids))
+}
+
+fn parse_listings(fetch: &Value, securable: bool) -> Result<Vec<TradeListingItem>, TradeFailure> {
+    let mut listings = Vec::new();
+    let results = fetch["result"]
+        .as_array()
+        .ok_or("매물 상세 조회 결과 형식이 올바르지 않습니다.")?;
+    for entry in results {
+        let Some(listing) = entry.get("listing") else {
+            continue;
+        };
+        let Some(price) = listing.get("price") else {
+            continue;
+        };
+        let Some(amount) = price.get("amount").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let Some(currency) = price.get("currency").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !amount.is_finite() || amount <= 0.0 || currency.trim().is_empty() {
+            continue;
+        }
+        let item = entry.get("item");
+        let indexed_at = listing
+            .get("indexed")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let account_name = listing
+            .get("account")
+            .and_then(|a| a.get("name"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let instant_buyout = listing.get("fee").is_some()
+            || listing
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(|m| m.eq_ignore_ascii_case("instant"))
+                .unwrap_or(false)
+            || securable;
+        let item_level = item
+            .and_then(|it| it.get("ilvl"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32);
+        let corrupted = item
+            .and_then(|it| it.get("corrupted"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let item_name = item
+            .and_then(|it| it.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let base_type = item
+            .and_then(|it| it.get("baseType").or_else(|| it.get("typeLine")))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        listings.push(TradeListingItem {
+            price_amount: amount,
+            price_currency: currency.to_string(),
+            indexed_at,
+            account_name,
+            item_level,
+            corrupted,
+            instant_buyout,
+            item_name,
+            base_type,
+        });
+    }
+    if listings.is_empty() {
+        return Err(
+            "검색 결과에서 가격을 확인할 수 있는 매물이 없습니다. 거래소 링크에서 확인해 주세요."
+                .into(),
+        );
+    }
+    Ok(listings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rare_request() -> TradeSearchRequest {
-        serde_json::from_value(json!({
+    fn rare_request_json() -> Value {
+        json!({
             "game": "poe2", "lang": "ko", "league": "Standard", "raw": "적의 중심부",
             "rarity": "rare", "category": "crossbow", "nameHint": "적의 중심부",
             "baseHint": "거추장스러운 석궁", "lockBase": true, "corrupted": "any",
             "onlineMode": "online", "selectedMods": []
-        }))
-        .unwrap()
+        })
+    }
+
+    fn rare_request() -> TradeSearchRequest {
+        serde_json::from_value(rare_request_json()).unwrap()
     }
 
     fn selected(text: &str, min: f64) -> TradeModFilterInput {
@@ -1350,8 +1473,69 @@ mod tests {
             raw_line: text.into(),
             text: clean_mod_match_key(text),
             scope: "explicit".into(),
+            search_scope: None,
             min_value: Some(min),
         }
+    }
+
+    #[test]
+    fn all_unmapped_requires_explicit_broad_search_permission() {
+        let index = TradeStatIndex::from_ggg_json(&json!({"result":[{"id":"explicit","entries":[
+            {"id":"explicit.life","text":"# to maximum Life"}
+        ]}]}))
+        .unwrap();
+        let mut request = rare_request_json();
+        request["selectedMods"] = json!([
+            {"rawLine":"Unknown mod +8", "text":"Unknown mod +8", "scope":"explicit"}
+        ]);
+        let req = serde_json::from_value(request.clone()).unwrap();
+        let (filters, blocked) = build_stat_filters(&req, None, &index);
+        assert!(filters.is_empty());
+        let wire = serde_json::to_value(blocked).unwrap();
+        assert_eq!(wire["ok"], false);
+        assert_eq!(wire["blockedAllUnmapped"], true);
+        assert_eq!(wire["selectedModCount"], 1);
+        assert_eq!(wire["matchedModCount"], 0);
+        assert_eq!(wire["mappedCount"], 0);
+        assert_eq!(wire["unmappedMods"], json!(["Unknown mod +8"]));
+        assert!(wire["error"].is_string());
+        assert!(wire["tradeUrl"].is_null());
+        assert!(wire["queryId"].is_null());
+
+        request["allowUnmappedBroadSearch"] = json!(true);
+        let req = serde_json::from_value(request).unwrap();
+        let (filters, allowed) = build_stat_filters(&req, None, &index);
+        assert!(filters.is_empty());
+        assert!(!allowed.blocked_all_unmapped);
+        assert!(allowed.error.is_none());
+        assert_eq!(allowed.unmapped_mods, ["Unknown mod +8"]);
+        assert_eq!(allowed.matched_mod_count, 0);
+    }
+
+    #[test]
+    fn empty_selection_allows_search_without_stat_filters() {
+        let (filters, outcome) =
+            build_stat_filters(&rare_request(), None, &TradeStatIndex::default());
+        assert!(filters.is_empty());
+        assert!(!outcome.blocked_all_unmapped);
+        assert_eq!(outcome.selected_mod_count, 0);
+        assert_eq!(outcome.matched_mod_count, 0);
+        assert_eq!(outcome.mapped_count, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn validation_failure_keeps_selection_count_without_claiming_a_mapping_failure() {
+        let mut req = rare_request();
+        req.league.clear();
+        req.selected_mods = vec![selected("+30 to Strength", 29.0)];
+        let client = TradeClient::new().unwrap();
+        let api = OverlayApiClient::new("http://127.0.0.1".into()).unwrap();
+        let outcome = client.search_live(&api, &req).await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.selected_mod_count, 1);
+        assert_eq!(outcome.matched_mod_count, 0);
+        assert!(outcome.unmapped_mods.is_empty());
+        assert!(!outcome.blocked_all_unmapped);
     }
 
     #[test]
@@ -1378,8 +1562,11 @@ mod tests {
         assert_eq!(query["type"], "Cumbrous Crossbow");
         assert_eq!(types["rarity"]["option"], "rare");
         assert!(!types.contains_key("category"));
-        let (filters, missing) = build_stat_filters(&req, Some(&norm), &index);
-        assert!(missing.is_empty());
+        let (filters, outcome) = build_stat_filters(&req, Some(&norm), &index);
+        assert!(outcome.unmapped_mods.is_empty());
+        assert_eq!(outcome.selected_mod_count, 4);
+        assert_eq!(outcome.matched_mod_count, 4);
+        assert_eq!(outcome.mapped_count, 2);
         assert_eq!(
             filters,
             vec![
@@ -1467,11 +1654,161 @@ mod tests {
             selected("모든 능력치 +11", 11.0),
             selected("생명력 최대치", 1.0),
         ];
-        let (filters, missing) = build_stat_filters(&req, Some(&norm), &index);
+        let (filters, outcome) = build_stat_filters(&req, Some(&norm), &index);
         assert_eq!(filters.len(), 2);
         assert_eq!(filters[0]["id"], "fractured.life");
         assert_eq!(filters[1]["id"], "explicit.attr2");
-        assert_eq!(missing, ["모든 능력치 +11", "생명력 최대치"]);
+        assert_eq!(outcome.unmapped_mods, ["모든 능력치 +11", "생명력 최대치"]);
+    }
+
+    #[test]
+    fn fractured_scope_is_strict_until_explicit_search_is_selected() {
+        let index = TradeStatIndex::from_ggg_json(&json!({"result":[
+            {"id":"fractured","entries":[{"id":"fractured.life","text":"# to maximum Life"}]},
+            {"id":"explicit","entries":[
+                {"id":"explicit.life","text":"# to maximum Life"},
+                {"id":"explicit.str","text":"# to Strength"}
+            ]}
+        ]}))
+        .unwrap();
+        let norm = serde_json::from_value(json!({"game":"poe2","lines":[
+            {"original":"생명력 최대치 +37", "scope":"fractured",
+             "templateEn":"+# to maximum Life", "statId":"fractured.life"},
+            {"original":"생명력 최대치 +37", "scope":"explicit",
+             "templateEn":"+# to Strength", "statId":"explicit.str"}
+        ]}))
+        .unwrap();
+        let mut wire = rare_request_json();
+        wire["selectedMods"] = json!([
+            {"rawLine":"생명력 최대치 +37","text":"생명력 최대치 +37","scope":"fractured","minValue":36},
+            {"rawLine":"+10 to maximum Life","text":"+10 to maximum Life",
+             "scope":"explicit","minValue":9}
+        ]);
+        let req = serde_json::from_value(wire.clone()).unwrap();
+        let (filters, _) = build_stat_filters(&req, Some(&norm), &index);
+        assert_eq!(filters[0]["id"], "fractured.life");
+        assert_eq!(filters[1]["id"], "explicit.life");
+
+        wire["selectedMods"][0]["searchScope"] = json!("explicit");
+        let req = serde_json::from_value(wire).unwrap();
+        let (filters, outcome) = build_stat_filters(&req, Some(&norm), &index);
+        assert_eq!(
+            filters,
+            [json!({"id":"explicit.life","value":{"min":45.0}})]
+        );
+        assert_eq!(outcome.matched_mod_count, 2);
+        assert_eq!(outcome.mapped_count, 1);
+
+        let mut req = rare_request();
+        let mut fractured = selected("+10 to Strength", 9.0);
+        fractured.scope = "fractured".into();
+        req.selected_mods.push(fractured);
+        let (filters, outcome) = build_stat_filters(&req, None, &index);
+        assert!(filters.is_empty());
+        assert!(outcome.blocked_all_unmapped);
+        req.selected_mods[0].search_scope = Some("explicit".into());
+        assert_eq!(
+            build_stat_filters(&req, None, &index).0[0]["id"],
+            "explicit.str"
+        );
+    }
+
+    #[test]
+    fn fractured_counterpart_must_match_effect_and_locality() {
+        let index = TradeStatIndex::from_ggg_json(&json!({"result":[
+            {"id":"fractured","entries":[
+                {"id":"fractured.speed","text":"#% increased Attack Speed (Local)"},
+                {"id":"fractured.life","text":"# to maximum Life"}
+            ]},
+            {"id":"explicit","entries":[
+                {"id":"explicit.speed","text":"#% increased Attack Speed"},
+                {"id":"explicit.life","text":"# to maximum Mana"},
+                {"id":"explicit.other","text":"# to maximum Life"}
+            ]}
+        ]}))
+        .unwrap();
+        let norm = serde_json::from_value(json!({"game":"poe2","lines":[
+            {"original":"공격 속도 12% 증가","scope":"fractured",
+             "templateEn":"#% increased Attack Speed","statId":"fractured.speed"},
+            {"original":"생명력 최대치 +37","scope":"fractured",
+             "templateEn":"+# to maximum Life","statId":"fractured.life"}
+        ]}))
+        .unwrap();
+        let mut req = rare_request();
+        req.selected_mods = vec![
+            selected("공격 속도 12% 증가", 11.0),
+            selected("생명력 최대치 +37", 36.0),
+        ];
+        for sel in &mut req.selected_mods {
+            sel.scope = "fractured".into();
+            sel.search_scope = Some("explicit".into());
+        }
+        let (filters, outcome) = build_stat_filters(&req, Some(&norm), &index);
+        assert_eq!(
+            filters,
+            [json!({"id":"explicit.other","value":{"min":36.0}})]
+        );
+        assert_eq!(outcome.unmapped_mods, ["공격 속도 12% 증가"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepared_query_identifies_resolved_filters_and_never_issues_blocked_search() {
+        let client = TradeClient::new().unwrap();
+        let api = OverlayApiClient::new("http://127.0.0.1".into()).unwrap();
+        let mut req = rare_request();
+        req.raw = "Item Class: Crossbows\nRarity: Rare\nFoe Core\nCumbrous Crossbow".into();
+        req.base_hint = Some("Cumbrous Crossbow".into());
+        req.selected_mods = vec![
+            selected("+37 to maximum Life", 35.0),
+            selected("+20 to Strength", 19.0),
+        ];
+        let index = TradeStatIndex::from_ggg_json(&json!({"result":[
+            {"id":"explicit","entries":[{"id":"explicit.life","text":"# to maximum Life"},
+                                         {"id":"explicit.str","text":"# to Strength"}]}
+        ]}))
+        .unwrap();
+        client
+            .stats_cache
+            .lock()
+            .await
+            .insert(req.game.clone(), Arc::new(index));
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "360".parse().unwrap());
+        client.rate_limit.lock().await.update_from_headers(
+            TradeEndpoint::Fetch,
+            &headers,
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+
+        let prepared = client.prepare_search(&api, &req).await.unwrap();
+        let key = prepared.outcome.query_fingerprint.as_ref().unwrap();
+        assert_eq!(key.len(), 64);
+        req.selected_mods.reverse();
+        let reversed = client.prepare_search(&api, &req).await.unwrap();
+        assert_ne!(prepared.body, reversed.body);
+        assert_eq!(
+            prepared.outcome.query_fingerprint,
+            reversed.outcome.query_fingerprint
+        );
+        req.selected_mods.reverse();
+        req.lang = "en".into();
+        assert_eq!(key, &query_fingerprint(&req, &prepared.body));
+        req.league = "Hardcore".into();
+        assert_ne!(key, &query_fingerprint(&req, &prepared.body));
+        req.league = "Standard".into();
+        req.selected_mods[0].min_value = Some(36.0);
+        let changed = client.prepare_search(&api, &req).await.unwrap();
+        assert_ne!(
+            prepared.outcome.query_fingerprint,
+            changed.outcome.query_fingerprint
+        );
+        let outcome = client.execute_search(&req, &changed).await;
+        assert!(!outcome.ok);
+        assert!(outcome.checked_at_unix.is_none());
+        assert!(outcome.rate_limit_wait_secs.is_some_and(|wait| wait > 120));
+        assert!(outcome.query_id.is_none());
+        req.selected_mods[0].search_scope = Some("fractured".into());
+        assert!(client.prepare_search(&api, &req).await.is_err());
     }
 
     #[test]
@@ -1487,7 +1824,7 @@ mod tests {
         .unwrap();
         let mut req = rare_request();
         let mut other_scope = selected("+20 to Strength", 19.0);
-        other_scope.scope = "fractured".into();
+        other_scope.scope = "crafted".into();
         let mut presence = selected("+5 to maximum Life", 0.0);
         presence.min_value = None;
         req.selected_mods = vec![
@@ -1503,8 +1840,8 @@ mod tests {
             selected("+10 to maximum Energy Shield (Local)", 10.0),
             selected("+20 to maximum Energy Shield (Global)", 20.0),
         ];
-        let (filters, missing) = build_stat_filters(&req, None, &index);
-        assert!(missing.is_empty());
+        let (filters, outcome) = build_stat_filters(&req, None, &index);
+        assert!(outcome.unmapped_mods.is_empty());
         assert_eq!(
             filters,
             vec![
@@ -1535,12 +1872,16 @@ mod tests {
             selected("냉기 피해 4 추가", 4.0),
             selected("냉기 피해 6 추가", 6.0),
         ];
-        let (filters, missing) = build_stat_filters(&req, Some(&norm), &index);
+        let (filters, outcome) = build_stat_filters(&req, Some(&norm), &index);
         assert_eq!(
             filters,
             vec![json!({"id":"explicit.cold","value":{"min":5.0}})]
         );
-        assert_eq!(missing, ["냉기 피해 6 추가"]);
+        assert_eq!(outcome.unmapped_mods, ["냉기 피해 6 추가"]);
+        assert!(!outcome.blocked_all_unmapped);
+        assert_eq!(outcome.selected_mod_count, 3);
+        assert_eq!(outcome.matched_mod_count, 2);
+        assert_eq!(outcome.mapped_count, 1);
     }
 
     #[test]
@@ -1630,15 +1971,87 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-rate-limit-ip", "5:10:60,15:60:300".parse().unwrap());
         headers.insert("x-rate-limit-ip-state", "5:10:0,5:60:0".parse().unwrap());
-        st.update_from_headers(&headers, StatusCode::OK);
-        assert!(st.check_wait_secs().is_some());
+        st.update_from_headers(TradeEndpoint::Search, &headers, StatusCode::OK);
+        assert!(st.check_wait_secs(TradeEndpoint::Search).is_some());
 
         let mut st2 = RateLimitState::default();
         let mut h2 = HeaderMap::new();
         h2.insert("x-rate-limit-ip", "5:10:60".parse().unwrap());
         h2.insert("x-rate-limit-ip-state", "1:10:0".parse().unwrap());
-        st2.update_from_headers(&h2, StatusCode::OK);
-        assert!(st2.check_wait_secs().is_none());
+        st2.update_from_headers(TradeEndpoint::Search, &h2, StatusCode::OK);
+        assert!(st2.check_wait_secs(TradeEndpoint::Search).is_none());
+    }
+
+    #[test]
+    fn search_and_fetch_share_only_their_own_policy_and_respect_long_penalties() {
+        let mut limits = RateLimitState::default();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-rate-limit-policy", "trade-fetch".parse().unwrap());
+        limits.update_from_headers(TradeEndpoint::Fetch, &headers, StatusCode::OK);
+        headers.insert("x-rate-limit-policy", "trade-search".parse().unwrap());
+        headers.insert("x-rate-limit-rules", "Ip, Account".parse().unwrap());
+        headers.insert("x-rate-limit-ip", "5:10:60,15:60:300".parse().unwrap());
+        headers.insert("x-rate-limit-ip-state", "5:10:0,15:60:0".parse().unwrap());
+        headers.insert("x-rate-limit-account", "5:10:300".parse().unwrap());
+        headers.insert("x-rate-limit-account-state", "3:10:300".parse().unwrap());
+        limits.update_from_headers(TradeEndpoint::Search, &headers, StatusCode::OK);
+        assert!(limits
+            .check_wait_secs(TradeEndpoint::Search)
+            .is_some_and(|wait| wait > 180));
+        assert!(limits.check(TradeEndpoint::Fetch).is_ok());
+        // 이미 같은 정책으로 분류된 호출에는 다음 요청 직전에도 같은 한도가 적용된다.
+        let mut shared = HeaderMap::new();
+        shared.insert("x-rate-limit-policy", "trade-search".parse().unwrap());
+        limits.update_from_headers(TradeEndpoint::Fetch, &shared, StatusCode::OK);
+        assert!(limits.check(TradeEndpoint::Fetch).is_err());
+    }
+
+    #[test]
+    fn fetch_failure_keeps_search_link_and_does_not_become_a_zero_result() {
+        let mut outcome = TradeSearchOutcome::for_request(&rare_request());
+        outcome.total = 21;
+        outcome.trade_url =
+            Some("https://www.pathofexile.com/trade2/search/poe2/Standard/abc".into());
+        for (status, wait) in [
+            (StatusCode::TOO_MANY_REQUESTS, Some(420)),
+            (StatusCode::BAD_GATEWAY, None),
+            (StatusCode::OK, None),
+        ] {
+            let failure = trade_response("매물 상세 조회", status, None, wait).unwrap_err();
+            let failed = outcome.clone().fail(failure);
+            assert!(!failed.ok);
+            assert_eq!(failed.total, 21);
+            assert_eq!(failed.trade_url, outcome.trade_url);
+            assert_eq!(failed.rate_limit_wait_secs, wait);
+            assert!(failed.error.unwrap().contains("매물 상세 조회"));
+        }
+        assert!(parse_listings(&json!({}), false).is_err());
+        assert!(parse_listings(&json!({"result":[]}), false).is_err());
+        assert!(parse_listings(&json!({"result":[{"listing":{}}]}), false).is_err());
+        let valid = json!({"result":[
+            {"listing":{"price":{"amount":1.5,"currency":"divine"},"account":{"name":"vendor"}}}
+        ]});
+        let listings = parse_listings(&valid, true).unwrap();
+        assert_eq!(listings[0].price_amount, 1.5);
+        assert_eq!(listings[0].account_name.as_deref(), Some("vendor"));
+        assert!(listings[0].instant_buyout);
+    }
+
+    #[test]
+    fn only_valid_empty_search_skips_fetch_and_nonempty_fetch_is_bounded() {
+        assert!(search_results(&json!({"id":"abc","result":[],"total":0}))
+            .unwrap()
+            .2
+            .is_empty());
+        assert!(search_results(&json!({"id":"abc","result":[],"total":3})).is_err());
+        assert!(search_results(&json!({"id":"abc","result":[]})).is_err());
+        let search = json!({
+            "id":"abc", "total":11, "result":["a","b","c","d","e","f","g","h","i","j","k"]
+        });
+        let (_, total, ids) = search_results(&search).unwrap();
+        assert_eq!(total, 11);
+        assert_eq!(ids.len(), 10);
+        assert_eq!(ids.last(), Some(&"j"));
     }
 
     #[test]
