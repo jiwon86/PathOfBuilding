@@ -4,10 +4,10 @@
     "poe1": {
       "dictionaries": {
         "config-i18n": {
-          "bytes": 116088,
+          "bytes": 116194,
           "coverage": {
             "labels": 594,
-            "labelsKo": 591,
+            "labelsKo": 592,
             "neutralChoices": 9,
             "staticTooltips": 291,
             "staticTooltipsKo": 290,
@@ -16,11 +16,12 @@
             "textChoices": 257,
             "textChoicesKo": 257
           },
-          "fingerprint": "96a9aff8d52f63187a1981cb2b8e16e564662c8b9f5076f89744b1a539402161",
-          "sha256": "65baba536f15d0a8c2b91df221a4eb3947b2346f9ddddb7264532e5139f33e0d",
+          "fingerprint": "4d0dfcc2841fd241f9ee10fc7550a984791c9293330b2cb5448e04e28762a798",
+          "sha256": "fec3bc68bee4a9badd5895448396020152402ac64a687cfd5e054f770c4abbd7",
           "sources": [
             "pob-native-options",
             "pob-ai-authored-config-ko",
+            "local-extract",
             "kakao-trade",
             "repoe-korean",
             "poe-game-data-ko"
@@ -39,27 +40,28 @@
           "unavailableSources": []
         },
         "ko": {
-          "bytes": 6932490,
+          "bytes": 8521152,
           "coverage": {
             "classes": 28,
-            "exactStats": 26351,
-            "gems": 1177,
-            "items": 6415,
+            "exactStats": 34454,
+            "gems": 1500,
+            "items": 9089,
             "nativeTreeNamesMatched": 2870,
-            "nativeTreeNodeIdsInSource": 2863,
-            "nativeTreeNodeIdsNameMatched": 2863,
+            "nativeTreeNodeIdsInSource": 2870,
+            "nativeTreeNodeIdsNameMatched": 2870,
             "nativeTreeNodes": 2872,
-            "nodeNames": 1546,
+            "nodeNames": 3246,
             "nodeNamesAddedFromClasses": 0,
-            "nodeNamesAddedFromForbiddenJewels": 7,
-            "nodesById": 3057,
-            "statTemplates": 20445,
-            "supportNamesAddedFromSource": 260
+            "nodeNamesAddedFromForbiddenJewels": 0,
+            "nodesById": 6427,
+            "statTemplates": 20527,
+            "supportNamesAddedFromSource": 252
           },
-          "sha256": "f016763f4f307ae8575e75877296ccdec5537a9c36772cc1f8412358eee334f8",
-          "sourceCacheFingerprintSha256": "7f4996eaa9099a75d7d8018a5673617019786df4a6873945da4ba3c31e1d2ac3",
+          "sha256": "40350842b0cc75113b53d4d8706101e722969ad972394c5f0813b45eaa1e8c0f",
+          "sourceCacheFingerprintSha256": "6aa7fb782a63671f14a7c4897ba21f6aec51a7ffec050782e78216b73d474742",
           "sourceCacheFormat": 3,
           "sources": [
+            "local-extract",
             "kakao-trade",
             "repoe-korean",
             "poe-game-data-ko"
@@ -73,7 +75,7 @@
     "poe2": {
       "dictionaries": {
         "config-i18n": {
-          "bytes": 101777,
+          "bytes": 101771,
           "coverage": {
             "labels": 580,
             "labelsKo": 580,
@@ -85,8 +87,8 @@
             "textChoices": 133,
             "textChoicesKo": 133
           },
-          "fingerprint": "66b6fa6d88064bc46788d65f2521a6bb3e3dcd459a14e862f4d45e6716c51467",
-          "sha256": "977ef73f1201da1631915c9af07df9c18e9ec6119a1493e07f9beb8dd6660ed1",
+          "fingerprint": "89b2a3d0dd9fa21b047578f15c5218d09f3b371167c86caee8b459501b293077",
+          "sha256": "3eb3a813d162eb682f399d92c192a22db03cdb94063f79f7c2b774094464018c",
           "sources": [
             "pob-native-options",
             "pob-ai-authored-config-ko",
@@ -95,25 +97,25 @@
             "poe-game-data-ko",
             "repoe-keywords",
             "poe2db-ko-keywords",
-            "repoe-stat-translations",
+            "local-extract-csd",
             "local-extract-keywords"
           ],
           "unavailableSources": []
         },
         "keywords": {
-          "bytes": 636374,
+          "bytes": 641163,
           "coverage": {
             "definitionsKo": 905,
-            "keywords": 917,
-            "termsKo": 908
+            "keywords": 910,
+            "termsKo": 907
           },
-          "sha256": "457e3af191af7bfb56a724e19ee25ff2634236689374cd2d3b4b19ed973cfaf7",
-          "sourceCacheFingerprintSha256": "6da39961f7e8cca6881b75d8a17dac316a63512c6c9971d7960cca1078de8b69",
+          "sha256": "a32732274daead1d577933011be29e6346e7d6b76189dcd0d633a60618b2287e",
+          "sourceCacheFingerprintSha256": "43d0aee2034f40ff8913893070a7e766d7431c405023fa0d92e4323dca07b8aa",
           "sourceCacheFormat": 5,
           "sources": [
             "repoe-keywords",
             "poe2db-ko-keywords",
-            "repoe-stat-translations",
+            "local-extract-csd",
             "local-extract-keywords"
           ],
           "unavailableSources": []
@@ -136,8 +138,8 @@
             "statTemplates": 25401,
             "supportNamesAddedFromSource": 0
           },
-          "sha256": "7687f39b43244e09d013fc5744175a4e26bd7d13d1e725ce5e30753b8bd12418",
-          "sourceCacheFingerprintSha256": "f21d820f1bfa8eb2d965d83fd93e0168de626852ecf4bb9771e164c8f496e69d",
+          "sha256": "eb246ecfebdee035a7240e4d5ae2b58c95e0191538495c74f44fcbab0bddf272",
+          "sourceCacheFingerprintSha256": "788d2e040dcf7fba08cbba46375aa9544fc1da3fb82e4f911a22202d9e0e3918",
           "sourceCacheFormat": 3,
           "sources": [
             "local-extract",
