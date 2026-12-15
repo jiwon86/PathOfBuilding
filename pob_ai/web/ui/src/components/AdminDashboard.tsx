@@ -578,6 +578,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   // overview 상태를 useEffect 의존성에 넣지 않고 최초 동기화 여부와 최신 요청 순번만 추적해 무한 루프를 막는다.
   const hasLoadedOverviewRef = useRef(false);
   const overviewReqSeqRef = useRef(0);
+  const subnavInnerRef = useRef<HTMLDivElement | null>(null);
 
   // Google OAuth 리다이렉트 복귀 시 ?auth_error=... 안내를 읽어 표시하고 URL 쿼리를 정리한다.
   useEffect(() => {
@@ -629,6 +630,14 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+
+  // 모바일 가로 스크롤 탭 바에서 현재 활성 탭이 화면 밖으로 잘리지 않게 자동 중앙 정렬한다.
+  useEffect(() => {
+    const container = subnavInnerRef.current;
+    if (!container) return;
+    const activeTab = container.querySelector<HTMLElement>(".admin-nav-tab.active");
+    activeTab?.scrollIntoView({ inline: "center", block: "nearest", behavior: "auto" });
+  }, [activePage, auth?.authenticated]);
 
   const navigateAdminPage = useCallback((next: AdminPage) => {
     setActivePage(next);
@@ -1097,121 +1106,163 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
   return (
     <div className="admin-shell">
-      <header className="admin-header">
-        <div className="admin-header-left">
-          <PoeBrandEmblem size={18} />
-          <strong>{BRAND_NAME}</strong>
-          <span className="admin-badge">OPS ADMIN</span>
-          {auth.user?.email && (
-            <span className="admin-account-chip" title={auth.user.email}>
-              {auth.user.email}
-            </span>
-          )}
-          {lastRefreshedAt && (
-            <span className="admin-updated-at">
-              갱신: {new Date(lastRefreshedAt).toLocaleTimeString()}
-            </span>
-          )}
-        </div>
-        <div className="admin-header-actions">
-          <label className="admin-auto-toggle">
-            <input
-              type="checkbox"
-              checked={autoRefresh}
-              onChange={(e) => setAutoRefresh(e.target.checked)}
-            />
-            <span>30초 자동갱신</span>
-          </label>
-          <button
-            type="button"
-            className="btn btn-sm"
-            disabled={loadingData}
-            onClick={() => handleRefreshNow(false)}
-          >
-            <RefreshCw size={13} className={loadingData ? "spin" : undefined} />
-            <span>새로고침</span>
-          </button>
-          <button type="button" className="btn btn-sm" onClick={onExitAdmin}>
-            <ArrowLeft size={13} />
-            <span>서비스</span>
-          </button>
-          <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleLogout()}>
-            <LogOut size={13} />
-            <span>로그아웃</span>
-          </button>
-        </div>
-      </header>
+      <div className="admin-topbar">
+        <header className="admin-header">
+          <div className="admin-header-left">
+            <div className="admin-brand-group">
+              <PoeBrandEmblem size={18} />
+              <strong className="admin-brand-title">{BRAND_NAME}</strong>
+              <span className="admin-badge">
+                <span className="admin-badge-full">OPS ADMIN</span>
+                <span className="admin-badge-short" aria-hidden="true">ADMIN</span>
+              </span>
+            </div>
+            <div className="admin-header-meta">
+              {auth.user?.email && (
+                <span className="admin-account-chip" title={auth.user.email}>
+                  {auth.user.email}
+                </span>
+              )}
+              {lastRefreshedAt && (
+                <span className="admin-updated-at">
+                  갱신: {new Date(lastRefreshedAt).toLocaleTimeString("ko-KR", { hour12: false })}
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="admin-header-actions">
+            <label
+              className={`admin-auto-toggle ${autoRefresh ? "is-on" : ""}`}
+              title="30초마다 자동으로 새로고침"
+            >
+              <input
+                type="checkbox"
+                checked={autoRefresh}
+                onChange={(e) => setAutoRefresh(e.target.checked)}
+              />
+              <span className="admin-auto-dot" aria-hidden="true" />
+              <span className="admin-auto-label-full">30초 자동갱신</span>
+              <span className="admin-auto-label-short">30s</span>
+            </label>
+            <button
+              type="button"
+              className="btn btn-sm admin-action-btn"
+              disabled={loadingData}
+              onClick={() => handleRefreshNow(false)}
+              title="지금 새로고침"
+              aria-label="새로고침"
+            >
+              <RefreshCw size={13} className={loadingData ? "spin" : undefined} />
+              <span className="admin-action-label">새로고침</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm admin-action-btn"
+              onClick={onExitAdmin}
+              title="POB AGENT 서비스로 돌아가기"
+              aria-label="서비스로 이동"
+            >
+              <ArrowLeft size={13} />
+              <span className="admin-action-label">서비스</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-danger admin-action-btn"
+              onClick={() => void handleLogout()}
+              title="관리자 로그아웃"
+              aria-label="로그아웃"
+            >
+              <LogOut size={13} />
+              <span className="admin-action-label">로그아웃</span>
+            </button>
+          </div>
+        </header>
 
-      <nav className="admin-subnav" aria-label="관리자 메뉴">
-        <div className="admin-subnav-inner">
-          <button
-            type="button"
-            className={`admin-nav-tab ${activePage === "overview" ? "active" : ""}`}
-            onClick={() => navigateAdminPage("overview")}
-          >
-            <Activity size={14} />
-            <span>운영 현황</span>
-            {fc && fc.open > 0 && <span className="admin-nav-pill is-warn">{fmtNum(fc.open)}</span>}
-          </button>
-          <button
-            type="button"
-            className={`admin-nav-tab ${activePage === "users" ? "active" : ""}`}
-            onClick={() => navigateAdminPage("users")}
-          >
-            <Users size={14} />
-            <span>유저 관리</span>
-            {(usersSummary ?? overview?.userCounts) && (
-              <span className="admin-nav-pill">
-                {fmtNum((usersSummary ?? overview?.userCounts)?.total)}명
-              </span>
-            )}
-            {((usersSummary ?? overview?.userCounts)?.suspended ?? 0) > 0 && (
-              <span className="admin-nav-pill is-err">
-                정지 {fmtNum((usersSummary ?? overview?.userCounts)?.suspended)}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`admin-nav-tab ${activePage === "errors" ? "active" : ""}`}
-            onClick={() => navigateAdminPage("errors")}
-          >
-            <AlertTriangle size={14} />
-            <span>에러 로그</span>
-            {ec && ec.serverErrors24h > 0 && (
-              <span className="admin-nav-pill is-err">5xx {fmtNum(ec.serverErrors24h)}</span>
-            )}
-            {ec && ecWarnings > 0 && (
-              <span className="admin-nav-pill is-warn">이상 {fmtNum(ecWarnings)}</span>
-            )}
-            {ec && ec.serverErrors24h === 0 && ecWarnings === 0 && ec.total24h > 0 && (
-              <span className="admin-nav-pill">{fmtNum(ec.total24h)}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`admin-nav-tab ${activePage === "updates" ? "active" : ""}`}
-            onClick={() => navigateAdminPage("updates")}
-          >
-            <Radar size={14} />
-            <span>패치·데이터 감시</span>
-            {uw && uw.newAlertCount > 0 && (
-              <span className="admin-nav-pill is-warn">신규 {fmtNum(uw.newAlertCount)}</span>
-            )}
-            {uw && uw.newAlertCount === 0 && uw.status === "error" && (
-              <span className="admin-nav-pill is-err">오류</span>
-            )}
-            {uw && uw.newAlertCount === 0 && uw.status === "attention" && uw.attentionCount > 0 && (
-              <span className="admin-nav-pill is-warn">확인 {fmtNum(uw.attentionCount)}</span>
-            )}
-            {uw && uw.status === "ok" && (
-              <span className="admin-nav-pill">정상</span>
-            )}
-          </button>
-        </div>
-      </nav>
+        <nav className="admin-subnav" aria-label="관리자 메뉴">
+          <div className="admin-subnav-inner" ref={subnavInnerRef}>
+            <button
+              type="button"
+              className={`admin-nav-tab ${activePage === "overview" ? "active" : ""}`}
+              onClick={() => navigateAdminPage("overview")}
+            >
+              <Activity size={14} />
+              <span>운영 현황</span>
+              {fc && fc.open > 0 && <span className="admin-nav-pill is-warn">{fmtNum(fc.open)}</span>}
+            </button>
+            <button
+              type="button"
+              className={`admin-nav-tab ${activePage === "users" ? "active" : ""}`}
+              onClick={() => navigateAdminPage("users")}
+            >
+              <Users size={14} />
+              <span>유저 관리</span>
+              {(usersSummary ?? overview?.userCounts) && (
+                <span className="admin-nav-pill">
+                  {fmtNum((usersSummary ?? overview?.userCounts)?.total)}명
+                </span>
+              )}
+              {((usersSummary ?? overview?.userCounts)?.suspended ?? 0) > 0 && (
+                <span className="admin-nav-pill is-err">
+                  정지 {fmtNum((usersSummary ?? overview?.userCounts)?.suspended)}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`admin-nav-tab ${activePage === "errors" ? "active" : ""}`}
+              onClick={() => navigateAdminPage("errors")}
+            >
+              <AlertTriangle size={14} />
+              <span>에러 로그</span>
+              {ec && ec.serverErrors24h > 0 && (
+                <span className="admin-nav-pill is-err">5xx {fmtNum(ec.serverErrors24h)}</span>
+              )}
+              {ec && ecWarnings > 0 && (
+                <span className="admin-nav-pill is-warn">이상 {fmtNum(ecWarnings)}</span>
+              )}
+              {ec && ec.serverErrors24h === 0 && ecWarnings === 0 && ec.total24h > 0 && (
+                <span className="admin-nav-pill">{fmtNum(ec.total24h)}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`admin-nav-tab ${activePage === "updates" ? "active" : ""}`}
+              onClick={() => navigateAdminPage("updates")}
+            >
+              <Radar size={14} />
+              <span>패치·데이터 감시</span>
+              {uw && uw.newAlertCount > 0 && (
+                <span className="admin-nav-pill is-warn">신규 {fmtNum(uw.newAlertCount)}</span>
+              )}
+              {uw && uw.newAlertCount === 0 && uw.status === "error" && (
+                <span className="admin-nav-pill is-err">오류</span>
+              )}
+              {uw && uw.newAlertCount === 0 && uw.status === "attention" && uw.attentionCount > 0 && (
+                <span className="admin-nav-pill is-warn">확인 {fmtNum(uw.attentionCount)}</span>
+              )}
+              {uw && uw.status === "ok" && (
+                <span className="admin-nav-pill is-ok">정상</span>
+              )}
+            </button>
+          </div>
+        </nav>
+      </div>
 
       <main className="admin-main">
+        {(auth.user?.email || lastRefreshedAt) && (
+          <div className="admin-mobile-meta">
+            {auth.user?.email && (
+              <span className="admin-mobile-meta-email" title={auth.user.email}>
+                {auth.user.email}
+              </span>
+            )}
+            {lastRefreshedAt && (
+              <span className="admin-mobile-meta-time">
+                갱신 {new Date(lastRefreshedAt).toLocaleTimeString("ko-KR", { hour12: false })}
+              </span>
+            )}
+          </div>
+        )}
         {dataErr && (
           <div className="admin-err-banner">
             <AlertTriangle size={15} />

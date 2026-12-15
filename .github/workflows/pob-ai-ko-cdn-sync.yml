@@ -1,0 +1,172 @@
+name: Sync Korean client data from GGG CDN
+
+on:
+  schedule:
+    - cron: "15 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      game:
+        description: Game to refresh
+        type: choice
+        options: [all, poe2, poe1]
+        default: all
+        required: true
+      dry_run:
+        description: Verify only (publishing requires a run from dev)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pob-ai-ko-cdn-sync
+  cancel-in-progress: false
+
+env:
+  GAME: ${{ inputs.game || 'all' }}
+  BRANCH: auto/ko-cdn-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+      pending: ${{ steps.previous.outputs.pending }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Preserve the other game's pending changes
+        id: previous
+        if: github.ref == 'refs/heads/dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pending=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=dev -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" \
+            --jq '.[0].head.sha // empty')
+          if [[ -z "$pending" ]]; then exit 0; fi
+          git -c credential.helper='!gh auth git-credential' fetch --depth=2 origin "refs/heads/$BRANCH"
+          test "$(git rev-parse FETCH_HEAD)" = "$pending"
+          echo "pending=$pending" >> "$GITHUB_OUTPUT"
+          files=(pob_ai/web/data/i18n pob_ai/web/data/unique_flavour.json.gz)
+          if git diff --quiet "$pending^" HEAD -- "${files[@]}"; then
+            git restore --source="$pending" --worktree -- "${files[@]}"
+            git diff --exit-code --diff-filter=DT -- "${files[@]}"
+          elif [[ "$GAME" != all ]]; then
+            echo "::error::The base bundles changed. Refresh both games before a partial update."
+            exit 1
+          fi
+
+      - name: Install the web dependencies and native engine inputs
+        run: |
+          python -m pip install -r pob_ai/web/requirements.txt 'pytest>=9'
+          # Export the production PoB2 revision and patched LuaJIT without building the web image.
+          {
+            cat pob_ai/web/Dockerfile
+            printf '\n'
+            cat <<'EOF'
+          FROM scratch AS cdn-inputs
+          COPY --from=poe2-source /poe2/ /poe2/
+          COPY --from=luajit-build /native/usr/local/lib/ /lib/
+          EOF
+          } | docker buildx build -f - --target cdn-inputs \
+            --output "type=local,dest=$RUNNER_TEMP/engine" .
+
+      - name: Extract and validate the Korean release files
+        env:
+          POB2_REPO_ROOT: ${{ runner.temp }}/engine/poe2
+          LUA_CPATH: "${{ runner.temp }}/engine/lib/lua/5.1/?.so;;"
+        run: |
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/engine/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          test -s "$POB2_REPO_ROOT/src/HeadlessWrapper.lua"
+          # The sync command runs the localization and test_i18n_bundle.py gates.
+          python pob_ai/scripts/sync_client_data.py sync --game "$GAME" --targets i18n --from-cdn --json
+          python -m pytest -q pob_ai/tests/test_cdn_ggpk_sync.py \
+            pob_ai/tests/test_ggpk_mining.py pob_ai/tests/test_sync_client_gems.py
+
+      - name: Check for a new release diff
+        id: diff
+        env:
+          PENDING: ${{ steps.previous.outputs.pending }}
+        run: |
+          files=(pob_ai/web/data/i18n pob_ai/web/data/unique_flavour.json.gz)
+          git diff --stat HEAD -- "${files[@]}"
+          if git diff --quiet HEAD -- "${files[@]}"; then
+            if [[ -n "$PENDING" ]] && ! git diff --quiet "$PENDING" -- "${files[@]}"; then
+              echo "::warning::The refreshed data matches dev. Review the open sync PR before merging its older data."
+            fi
+            exit 0
+          fi
+          if [[ -n "$PENDING" ]] && git diff --quiet "$PENDING" -- "${files[@]}"; then exit 0; fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/dev' && !inputs.dry_run && steps.diff.outputs.changed == 'true'
+        with:
+          name: ko-release
+          path: |
+            pob_ai/web/data/i18n/manifest.json
+            pob_ai/web/data/i18n/*.json.gz
+            pob_ai/web/data/unique_flavour.json.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: sync
+    if: github.ref == 'refs/heads/dev' && !inputs.dry_run && needs.sync.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ko-release
+          path: ${{ runner.temp }}/ko-release
+      - name: Update the automation branch and draft PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PENDING: ${{ needs.sync.outputs.pending }}
+        run: |
+          set -eo pipefail
+          cd pob_ai/web/data
+          for file in i18n/manifest.json i18n/poe{1,2}-{ko,keywords,config-i18n}.json.gz unique_flavour.json.gz; do
+            install -m 0644 "$RUNNER_TEMP/ko-release/$file" "$file"
+            git add -- "$file"
+          done
+          if git diff --cached --quiet; then exit 0; fi
+          test "$(git ls-remote origin refs/heads/dev | cut -f1)" = "$GITHUB_SHA"
+
+          # Keep the previous bot tip as a parent so pushes are fast-forward only.
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          title='Refresh Korean dictionaries and unique flavour from GGG CDN'
+          tip=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          if [[ -n "$PENDING" ]]; then test "$tip" = "$PENDING"; fi
+          parents=(-p HEAD)
+          if [[ -n "$tip" ]]; then
+            git fetch --depth=1 origin "refs/heads/$BRANCH"
+            test "$(git rev-parse FETCH_HEAD)" = "$tip"
+            test "$(git log -1 --format='%ae %s' "$tip")" = "$(git config user.email) $title"
+            parents+=(-p "$tip")
+          fi
+          commit=$(git commit-tree "$(git write-tree)" "${parents[@]}" -m "$title")
+          git push origin "$commit:refs/heads/$BRANCH"
+          if [[ -z "$PENDING" ]]; then
+            gh pr create --draft --base dev --head "$BRANCH" --title "$title" \
+              --body "Review the validated Korean client data from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          fi

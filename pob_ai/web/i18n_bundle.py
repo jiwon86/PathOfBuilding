@@ -329,27 +329,52 @@ def _node_names(
     return {**names, "nodeNames": node_names}, coverage
 
 
-def export_bundle(cache_dir: Path, output_dir: Path) -> dict[str, Any]:
-    """Use published caches and the installed native option catalogue. Do not refresh sources."""
+def export_bundle(
+    cache_dir: Path,
+    output_dir: Path,
+    *,
+    selected_games: Sequence[GameId] | None = None,
+) -> dict[str, Any]:
+    """Export published caches. For a scoped update keep the other validated game intact."""
+    selected = _GAMES if selected_games is None else tuple(selected_games)
+    if not selected or not set(selected).issubset(_GAMES):
+        raise I18nBundleError("Invalid game selection for i18n export")
+    previous = None
+    previous_games: dict[str, Any] = {}
+    if selected_games is not None:
+        # A new output directory inherits the checked-in release. An incomplete
+        # destination must fail validation instead of silently being replaced.
+        baseline = (
+            output_dir
+            if output_dir.exists() and any(output_dir.iterdir())
+            else DEFAULT_BUNDLE_DIR
+        )
+        previous = I18nBundle(baseline)
+        previous_games = json.loads((baseline / "manifest.json").read_bytes())["games"]
     localized = LocalizationCatalog(cache_dir)
-    keyword_snapshot = KeywordCatalog(cache_dir).read_cached_snapshot()
     games: dict[str, Any] = {}
     artifacts: dict[str, bytes] = {}
     for game in _GAMES:
+        if game not in selected:
+            assert previous is not None
+            games[game] = previous_games[game]
+            for kind in _KINDS:
+                artifacts[_bundle_filename(game, kind)] = previous.body_gzip(game, kind)
+            continue
         source = localized.read_cached_snapshot(game)
         names = source["data"]
         # Keep the existing empty PoE1 keyword response.
-        mechanics = (
-            keyword_snapshot["data"]
-            if game == "poe2"
-            else {
+        if game == "poe2":
+            keyword_snapshot = KeywordCatalog(cache_dir).read_cached_snapshot()
+            mechanics = keyword_snapshot["data"]
+        else:
+            mechanics = {
                 "game": game,
                 "updatedAt": names["updatedAt"],
                 "sources": [],
                 "unavailableSources": [],
                 "keywords": {},
             }
-        )
         with Engine(game=game, workers=1) as engine:
             engine.new_build("Korean dictionary export")
             layout = engine.tree_layout()
@@ -422,7 +447,44 @@ def export_bundle(cache_dir: Path, output_dir: Path) -> dict[str, Any]:
         }
         files = {}
         for kind, (data, coverage) in records.items():
-            contents = _json_bytes({**data, "game": game, "treeVersion": tree})
+            payload = {**data, "game": game, "treeVersion": tree}
+            if previous is not None:
+                # Scheduled refreshes change the local cache mtime and updatedAt
+                # even when no published translations or coverage have changed.
+                old = json.loads(previous.body(game, kind))
+                entry = previous_games[game]["dictionaries"][kind]
+                missing = set(data["unavailableSources"]) - set(
+                    entry["unavailableSources"]
+                )
+                if missing:
+                    raise I18nBundleError(
+                        f"{game} {kind} source unavailable: {', '.join(sorted(missing))}"
+                    )
+                if kind == "keywords" and game == "poe2":
+                    # Ignore retired terms, but prevent an empty or incomplete
+                    # stat source from disabling tooltip links across the game.
+                    current = data["keywords"]
+                    retained = sum(
+                        bool(row.get("autoMatch"))
+                        for key, row in old["keywords"].items()
+                        if key in current
+                    )
+                    matched = sum(
+                        bool(row.get("autoMatch")) for row in current.values()
+                    )
+                    if matched < retained:
+                        raise I18nBundleError(
+                            f"PoE 2 keyword autoMatch coverage decreased ({retained} to {matched})"
+                        )
+                if "updatedAt" in payload:
+                    old["updatedAt"] = payload["updatedAt"]
+                if old == payload and entry.get("coverage") == coverage:
+                    files[kind] = entry
+                    artifacts[_bundle_filename(game, kind)] = previous.body_gzip(
+                        game, kind
+                    )
+                    continue
+            contents = _json_bytes(payload)
             if len(contents) > _MAX_DICTIONARY:
                 raise I18nBundleError(f"Dictionary is too large: {game} {kind}")
             artifacts[_bundle_filename(game, kind)] = gzip.compress(contents, mtime=0)
@@ -460,7 +522,14 @@ def export_bundle(cache_dir: Path, output_dir: Path) -> dict[str, Any]:
         )
         I18nBundle(staged)
         for filename in (*artifacts, "manifest.json"):
-            (staged / filename).replace(output_dir / filename)
+            destination = output_dir / filename
+            if (
+                previous is not None
+                and destination.is_file()
+                and destination.read_bytes() == (staged / filename).read_bytes()
+            ):
+                continue
+            (staged / filename).replace(destination)
     return manifest
 
 

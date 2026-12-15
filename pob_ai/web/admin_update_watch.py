@@ -38,6 +38,7 @@ _GGG = "https://www.pathofexile.com"
 _OVERLAY = Path(__file__).resolve().parents[1] / "engine/lua/poe2_1_0_uniques.lua"
 _COMMANDS = {
     "i18nSync": "python pob_ai/scripts/sync_client_data.py sync --game poe2 --targets i18n --force-extract",
+    "i18nSyncCdn": "python pob_ai/scripts/sync_client_data.py sync --game poe2 --targets i18n --from-cdn",
     "dbRebuild": "python -m pob_ai.web.build_db_bundle --out pob_ai/out/db --games poe2 --capture-history --fail-on-missing-icons",
     "iconCheck": "python -m pob_ai.scripts.sync_client_icons --game poe2 --bundle-dir pob_ai/out/db --check",
 }
@@ -66,6 +67,15 @@ def declared_poe2_revision() -> str | None:
     """The Docker image pins its source before removing Git."""
     value = os.getenv("POE2_REVISION", "").strip()
     return value if re.fullmatch("[0-9a-f]{40}", value) else None
+
+
+def _empty_exclusions() -> dict:
+    return {
+        "tradeExcludedCount": 0,
+        "tradeExcludedSample": [],
+        "repoeExcludedCount": 0,
+        "repoeExcludedSample": [],
+    }
 
 
 def _empty_game(game: str) -> dict:
@@ -98,6 +108,7 @@ def _empty_game(game: str) -> dict:
             "repoeMissingCount": 0,
             "repoeMissingSample": [],
             "repoeError": None,
+            **_empty_exclusions(),
         },
         "overlay": {"count": 0, "retiredCandidates": []},
         "health": dict.fromkeys(
@@ -182,7 +193,7 @@ def _patch_notes(game: str) -> list[dict]:
     return list(notes.values())
 
 
-def _cdn_patch() -> dict:
+def _poe1_cdn_patch() -> dict:
     prefix = "https://poe.gdn.gamecdn.net/live/patch/"
     data = b""
     deadline = time.monotonic() + 5
@@ -200,6 +211,23 @@ def _cdn_patch() -> dict:
                 if match:
                     return {"version": match[1], "url": match[0]}
     raise ValueError("CDN 패치 주소를 확인할 수 없습니다.")
+
+
+def _poe2_cdn_patch() -> dict:
+    prefix = "https://patch-poe2.poecdn.com/"
+    version = r"[0-9]{1,6}(?:\.[0-9]{1,6}){2,6}"
+    try:
+        url = _get("ggpk.exposed", "/version?poe=2").decode("ascii").strip()
+        match = re.fullmatch(re.escape(prefix) + f"({version})/", url)
+        if not match:
+            raise ValueError("PoE 2 CDN 패치 주소 오류")
+        return {"version": match[1], "url": url}
+    except (OSError, HTTPException, ValueError):
+        # The mirror supplies only a version. Never fetch a URL from either response.
+        tag = _get("repoe-fork.github.io", "/poe2/version.txt").decode("ascii").strip()
+        if not re.fullmatch(version, tag):
+            raise ValueError("PoE 2 CDN 패치 버전 오류")
+        return {"version": tag, "url": f"{prefix}{tag}/"}
 
 
 def _global(address: str) -> bool:
@@ -320,6 +348,31 @@ def _key(name: str, game: str) -> str:
     )
     text = "".join(c for c in text if not unicodedata.combining(c))
     return _ALIASES.get(text, text) if game == "poe2" else text
+
+
+def _exclusion_reason(game: str, source: str, name: str) -> str | None:
+    if game == "poe1":
+        if name.startswith("demigod's ") or name == "talisman of the victor":
+            return "레이스 보상"
+        if name in {"angler's plait", "the wellhook"}:
+            return "낚시 이스터에그"
+        if name in {"broadstroke", "deshret's vise", "hellbringer", "tipua kaikohuru"}:
+            return "레거시·미출시"
+    elif name == "demigod's virtue":
+        return "레이스 보상"
+    elif name == "the dancing dervish":
+        return "PoE 1 레거시·미드랍"
+    # A first appearance on the official trade site warrants a new review.
+    elif source == "repoe" and name in {
+        "echo of kalandra",
+        "gatecrasher",
+        "graveturn bell",
+        "requiem",
+        "silver wolves heirloom",
+        "zalatl's ire",
+    }:
+        return "미공개·미드랍"
+    return None
 
 
 def _trade(game: str) -> tuple[int, dict]:
@@ -447,8 +500,10 @@ def _remote_sources() -> dict:
                 "notes": pool.submit(_patch_notes, game),
                 "trade": pool.submit(_trade, game),
                 "repoe": pool.submit(_repoe, game),
+                "cdn": pool.submit(
+                    _poe1_cdn_patch if game == "poe1" else _poe2_cdn_patch
+                ),
             }
-        tasks["poe1"]["cdn"] = pool.submit(_cdn_patch)
         results = {}
         for game, sources in tasks.items():
             results[game] = {}
@@ -663,20 +718,19 @@ class _GameAudit:
         else:
             self.failed.append("notes")
             self.row["patchNotesError"] = "패치 노트를 읽지 못했습니다."
-        if self.game == "poe1":
-            if cdn := sources["cdn"]:
-                self.row["cdnPatch"].update(cdn)
-                if self.observe("cdn", [cdn["version"]]):
-                    self.alert(
-                        "cdn_patch",
-                        True,
-                        "PoE 1 라이브 패치 변경",
-                        cdn["version"],
-                        severity="info",
-                        url=cdn["url"],
-                    )
-            else:
-                self.row["cdnPatch"]["error"] = "패치 CDN을 확인할 수 없습니다."
+        if cdn := sources["cdn"]:
+            self.row["cdnPatch"].update(cdn)
+            if self.observe("cdn", [cdn["version"]]):
+                self.alert(
+                    "cdn_patch",
+                    True,
+                    f"PoE {self.game[-1]} 라이브 패치 변경",
+                    cdn["version"],
+                    severity="info",
+                    url=cdn["url"],
+                )
+        else:
+            self.row["cdnPatch"]["error"] = "패치 CDN을 확인할 수 없습니다."
 
     def compare(self, sources: dict, known: set[str] | None):
         remote = self.row["remoteUniques"]
@@ -690,7 +744,16 @@ class _GameAudit:
             if known is None:
                 remote[key + "Error"] = "배포 DB가 없어 대조할 수 없습니다."
                 continue
-            missing = sorted(items.keys() - known)
+            missing = []
+            excluded = []
+            for name in sorted(items.keys() - known):
+                reason = _exclusion_reason(self.game, key, name)
+                if reason:
+                    excluded.append({**items[name], "reason": reason})
+                else:
+                    missing.append(name)
+            remote[key + "ExcludedCount"] = len(excluded)
+            remote[key + "ExcludedSample"] = excluded
             new = self.observe(key, missing)
             sample = [items[k] for k in (new or missing)[:12]]
             remote[key + "MissingCount"] = len(missing)
@@ -782,6 +845,11 @@ def _load(path: Path) -> dict:
         raise ValueError("상태 파일 형식 오류")
     for game in _REPOS:
         row = saved["games"][game]
+        # Keep the previous comparison baseline when upgrading a pre-exclusion snapshot.
+        remote = row["remoteUniques"]
+        exclusions = _empty_exclusions()
+        if exclusions.keys().isdisjoint(remote):
+            remote.update(exclusions)
         for key, default in _empty_game(game).items():
             if key not in row or (
                 isinstance(default, dict) and row[key].keys() != default.keys()

@@ -42,6 +42,7 @@ _BASE = "repoe-keywords"
 _KOREAN = "poe2db-ko-keywords"
 _STATS = "repoe-stat-translations"
 _LOCAL_KEYWORDS = "local-extract-keywords"
+_LOCAL_STATS = "local-extract-csd"
 _MAX_KEYWORDS_BYTES = 16 * 1024 * 1024
 _STAT_FILES = (
     "stat_descriptions",
@@ -145,7 +146,7 @@ def _keywords_fingerprint(
 
 def _load_local_keywords(
     local_inputs: LocalInputs, keywords_path: Path | None
-) -> dict[str, KeywordDefinition] | None:
+) -> tuple[dict[str, KeywordDefinition], list[dict[str, Any]] | None] | None:
     """클라이언트 아카이브보다 최신이며 스키마가 유효한 로컬 키워드 사전을 읽는다."""
     if keywords_path is None:
         return None
@@ -204,7 +205,10 @@ def _load_local_keywords(
                 else ""
             ),
         }
-    return parsed or None
+    stats = payload.get("keywordStats")
+    if "keywordStats" in payload and not has_stat_keyword_rows(stats):
+        raise KeywordsUnavailableError("추출된 CSD 키워드 링크를 읽을 수 없습니다.")
+    return (parsed, stats) if parsed else None
 
 
 def _merge_local_keywords(
@@ -270,7 +274,9 @@ class KeywordCatalog:
         return add_korean(rows, self._fetch_html(en), self._fetch_html(ko))
 
     def _refresh(
-        self, local_keywords: dict[str, KeywordDefinition] | None = None
+        self,
+        local_keywords: dict[str, KeywordDefinition] | None = None,
+        client_stats: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         definitions = parse_repoe_keywords(
             self._fetch_json(f"{_REPOE}/keywords.min.json")
@@ -284,7 +290,7 @@ class KeywordCatalog:
                 name: pool.submit(
                     self._fetch_json, f"{_REPOE}/stat_translations/{name}.min.json"
                 )
-                for name in _STAT_FILES
+                for name in (_STAT_FILES if client_stats is None else ())
             }
             try:
                 definitions = localized.result()
@@ -301,7 +307,10 @@ class KeywordCatalog:
                 except (ValueError, OSError):
                     pass
                 unavailable.append(f"{_STATS}/{name}")
-        if stat_payloads:
+        if client_stats is not None:
+            stat_payloads.append(client_stats)
+            sources.append(_LOCAL_STATS)
+        elif stat_payloads:
             sources.append(_STATS)
         if _merge_local_keywords(definitions, local_keywords):
             sources.append(_LOCAL_KEYWORDS)
@@ -345,9 +354,11 @@ class KeywordCatalog:
                 and is_fresh(old)
             ):
                 return old
-            local_keywords = _load_local_keywords(local_inputs, keywords_path)
+            local_keywords, client_stats = _load_local_keywords(
+                local_inputs, keywords_path
+            ) or (None, None)
             try:
-                data = self._refresh(local_keywords)
+                data = self._refresh(local_keywords, client_stats)
             except (ValueError, OSError) as exc:
                 if old is None:
                     raise KeywordsUnavailableError(

@@ -71,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("--cache-dir", type=Path, help="i18n용 한국어 캐시 경로")
         subparser.add_argument("--json", action="store_true", help="JSON 리포트 출력")
         if command == "sync":
+            sync_client_i18n.add_cdn_options(subparser)
             subparser.epilog = (
                 "PoE 2 젬 동기화에 필요한 0.5 PoB 기준 번들은 "
                 "POB_GEM_BASELINE_DIR 환경변수로 지정할 수 있습니다."
@@ -89,8 +90,14 @@ def _run_i18n(args: argparse.Namespace, games: Sequence[GameId]) -> dict[str, An
         value = getattr(args, option)
         if value is not None:
             argv.extend(("--" + option.replace("_", "-"), str(value)))
-    if args.command == "sync" and args.force_extract:
-        argv.append("--force-extract")
+    if args.command == "sync":
+        if args.force_extract:
+            argv.append("--force-extract")
+        if args.from_cdn:
+            argv.append("--from-cdn")
+        for option in ("cdn_version", "cdn_cache_dir"):
+            if (value := getattr(args, option)) is not None:
+                argv.extend(("--" + option.replace("_", "-"), str(value)))
     options = sync_client_i18n.build_parser().parse_args(argv)
     if args.command == "sync":
         return sync_client_i18n.run_sync(options)
@@ -142,6 +149,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     stage = "preflight"
     try:
+        if args.command == "sync" and (
+            args.from_cdn
+            or args.cdn_version is not None
+            or args.cdn_cache_dir is not None
+        ):
+            if not args.from_cdn or args.targets != ("i18n",):
+                raise GgpkRuntimeError(
+                    "CDN 동기화는 --targets i18n --from-cdn으로 실행하세요."
+                )
+            report["archives"] = {}
+            stage = "i18n"
+            report["results"]["i18n"] = _run_i18n(args, games)
+            return report
         if games == ("poe1",) and args.targets == ("gems",):
             raise GgpkRuntimeError(
                 "PoE 1 젬 마이닝은 지원하지 않습니다. --targets i18n을 사용하세요."

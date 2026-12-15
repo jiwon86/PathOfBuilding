@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 import gzip
 from hashlib import file_digest, sha256
 import json
@@ -48,6 +49,7 @@ from pob_ai.scripts.ggpk_runtime import (  # noqa: E402
     GgpkRuntimeError as ClientI18nError,
     SCHEMA_URL as SCHEMA_URL,
     atomic_write as _atomic_write_bytes,
+    cdn_version_url,
     discover_client_archive,
     discover_client_inputs as discover_local_inputs,
     ensure_extractor_runtime as _ensure_extractor_runtime,
@@ -55,6 +57,8 @@ from pob_ai.scripts.ggpk_runtime import (  # noqa: E402
     json_bytes as _json_compact_bytes,
     read_json,
     resolve_client_root as _resolve_client_root,
+    resolve_live_cdn,
+    validate_cdn_url,
     write_json,
 )
 from pob_ai.web.config_i18n import config_translations  # noqa: E402
@@ -168,21 +172,32 @@ def ensure_extractor_runtime(
 
 def run_ggpk_extract(
     game: GameId,
-    archive: Path,
+    archive: Path | None,
     runtime_dir: Path,
     raw_out: Path,
     *,
     refresh_schema: bool = False,
     schema_override: Path | None = None,
     strict_schema: bool = False,
+    cdn_url: str | None = None,
+    cdn_cache: Path | None = None,
 ) -> dict[str, Any]:
     """Node GGPK 추출기를 실행하며, 스키마 불일치(exit=2) 시 최신 스키마 갱신 및 후행 확장 안전 재시도를 수행한다."""
     if shutil.which("node") is None:
         raise ClientI18nError(
             "'node' 실행 파일을 찾을 수 없습니다. Node.js(>=20)가 설치되어 있어야 합니다."
         )
-    resolved_archive = discover_client_archive(game, archive)
-    assert resolved_archive is not None
+    if cdn_url is not None:
+        if archive is not None:
+            raise ClientI18nError("CDN과 로컬 아카이브를 동시에 지정할 수 없습니다.")
+        source = ["--cdn-url", validate_cdn_url(game, cdn_url)]
+        if cdn_cache is not None:
+            source.extend(["--cdn-cache", str(cdn_cache)])
+    else:
+        resolved_archive = discover_client_archive(game, archive)
+        if resolved_archive is None:
+            raise ClientI18nError(f"{game} 클라이언트 아카이브가 없습니다.")
+        source = ["--archive", str(resolved_archive)]
 
     ensure_extractor_runtime(runtime_dir)
     schema_path, downloaded_now = ensure_schema_file(
@@ -196,8 +211,7 @@ def run_ggpk_extract(
             str(EXTRACTOR_SCRIPT),
             "--game",
             game,
-            "--archive",
-            str(resolved_archive),
+            *source,
             "--schema",
             str(schema_path),
             "--runtime-dir",
@@ -207,7 +221,7 @@ def run_ggpk_extract(
         ]
         if allow_trailing:
             cmd.append("--allow-trailing-columns")
-        _log(f"[추출] {game} 클라이언트 데이터 추출 중 ({resolved_archive})...")
+        _log(f"[추출] {game} 클라이언트 데이터 추출 중 ({source[1]})...")
         proc = subprocess.run(
             cmd,
             cwd=str(REPO_ROOT),
@@ -587,9 +601,12 @@ def client_fingerprint(
 
 
 def client_export_status(
-    game: GameId, *, inputs: LocalInputs | None = None
+    game: GameId,
+    *,
+    inputs: LocalInputs | None = None,
+    cdn_fingerprint: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inspect the installed client and the last successful export without writes."""
+    """Check the current source and file digests against the last successful export."""
     local = inputs or discover_local_inputs(game)
     root = _resolve_client_root(local)
     archive = local.archive
@@ -608,11 +625,16 @@ def client_export_status(
         "clientFingerprint": None,
         "fingerprintStatus": "missing_archive",
     }
-    if archive is None or root is None or not archive.is_file():
+    if root is None:
         return status
-
-    fingerprint, warning = client_fingerprint(game, archive)
-    status.update(archivePresent=True, clientFingerprint=fingerprint)
+    if cdn_fingerprint is not None:
+        fingerprint, warning = cdn_fingerprint, None
+    elif archive is not None and archive.is_file():
+        fingerprint, warning = client_fingerprint(game, archive)
+        status["archivePresent"] = True
+    else:
+        return status
+    status["clientFingerprint"] = fingerprint
     if warning:
         status["fingerprintWarning"] = warning
     receipt = root / "pob-ai-i18n" / _FINGERPRINT_FILE
@@ -629,7 +651,10 @@ def client_export_status(
         if not path or not path.is_file() or not saved or warning:
             return True
         return (
-            path.stat().st_mtime_ns < fingerprint["archiveMtimeNs"]
+            (
+                cdn_fingerprint is None
+                and path.stat().st_mtime_ns < fingerprint["archiveMtimeNs"]
+            )
             or saved["clientFingerprint"] != fingerprint
             or saved["exports"].get(path.name) != _file_digest(path)
         )
@@ -828,7 +853,10 @@ def update_unique_flavour_bundle(
             f"unique_flavour.json.gz 갱신 중 상대 게임({other_game}) 데이터 변형이 감지되었습니다."
         )
 
-    bundle_bytes = write_json(bundle_path, bundle, sort_keys=True, compressed=True)
+    if filled_existing or added_new or not bundle_path.is_file():
+        bundle_bytes = write_json(bundle_path, bundle, sort_keys=True, compressed=True)
+    else:
+        bundle_bytes = bundle_path.stat().st_size
     _load_flavour_bundle.cache_clear()
 
     after_ko = sum(
@@ -1152,6 +1180,7 @@ def audit_coverage(
     bundle_dir: Path = DEFAULT_BUNDLE_DIR,
     flavour_path: Path = DEFAULT_FLAVOUR_BUNDLE,
     cache_dir: Path = DEFAULT_I18N_CACHE,
+    cdn_fingerprints: Mapping[GameId, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """게임별 클라이언트 최신성 · 번들 커버리지 · Config/Flavour/MT 누락 항목을 종합 점검한다."""
     manifest_path = bundle_dir / "manifest.json"
@@ -1178,8 +1207,17 @@ def audit_coverage(
     actions: list[dict[str, Any]] = []
 
     for game in games:
-        local_inputs = discover_local_inputs(game)
-        status = client_export_status(game, inputs=local_inputs)
+        if cdn_fingerprints is not None:
+            export_dir = runtime_dir / game / "pob-ai-i18n"
+            local_inputs = LocalInputs(game, None, export_dir / "ko.json")
+            status = client_export_status(
+                game, inputs=local_inputs, cdn_fingerprint=cdn_fingerprints[game]
+            )
+            if status["fingerprintStatus"] != "current":
+                raise ClientI18nError(f"{game} CDN 추출 결과가 저장된 기록과 다릅니다.")
+        else:
+            local_inputs = discover_local_inputs(game)
+            status = client_export_status(game, inputs=local_inputs)
         if status["exportStale"] or status["keywordsExportStale"]:
             actions.append(
                 {
@@ -1344,10 +1382,82 @@ def _run_verify_tests(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     return {"files": existing, "summary": summary_line}
 
 
+def add_cdn_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--from-cdn",
+        action="store_true",
+        help="설치본 대신 GGG 패치 CDN에서 한국어 데이터 추출",
+    )
+    parser.add_argument(
+        "--cdn-version", help="자동 버전 조회 대신 지정한 패치 버전 사용 (단일 게임)"
+    )
+    parser.add_argument(
+        "--cdn-cache-dir", type=Path, help="버전별 인덱스와 번들 다운로드 캐시"
+    )
+
+
+@contextmanager
+def _cdn_dictionary(game: GameId, root: Path | None) -> Iterator[None]:
+    """CLI에서 카탈로그가 이번 추출 파일만 읽도록 하고 원래 설치본 설정을 복원한다."""
+    if root is None:
+        yield
+        return
+    overrides = {
+        f"{game.upper()}_CLIENT_DIR": str(root),
+        f"{game.upper()}_KO_DICTIONARY": str(root / "pob-ai-i18n" / "ko.json"),
+    }
+    original = {key: os.environ.get(key) for key in overrides}
+    try:
+        os.environ.update(overrides)
+        yield
+    finally:
+        for key, value in original.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _cdn_fingerprint(game: GameId, url: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    meta = raw.get("meta")
+    if (
+        not isinstance(meta, dict)
+        or meta.get("game") != game
+        or meta.get("format") != "cdn"
+        or meta.get("cdnUrl") != url
+        or meta.get("cdnVersion") != url.rstrip("/").rsplit("/", 1)[-1]
+        or not re.fullmatch("[0-9a-f]{64}", str(meta.get("indexSha256")))
+    ):
+        raise ClientI18nError(
+            f"{game} 추출 결과의 CDN 버전 또는 인덱스 해시가 올바르지 않습니다."
+        )
+    return {key: meta[key] for key in ("format", "cdnVersion", "cdnUrl", "indexSha256")}
+
+
 def run_sync(args: argparse.Namespace) -> dict[str, Any]:
     """추출 · 컴파일 · 플레이버 · 캐시 · 번들 · MT 정리 · 검증까지 일괄 실행한다."""
     games = _expand_games(args.game)
     runtime_dir = args.runtime_dir.expanduser().resolve()
+    raw_dir = runtime_dir / "cdn-i18n" if args.from_cdn else runtime_dir
+    cdn_urls = {}
+    cdn_fingerprints: dict[GameId, dict[str, Any]] = {}
+    cdn_cache = None
+    if args.from_cdn:
+        if args.skip_extract:
+            raise ClientI18nError(
+                "--from-cdn과 --skip-extract는 동시에 지정할 수 없습니다."
+            )
+        if args.cdn_version is not None and len(games) != 1:
+            raise ClientI18nError("--cdn-version은 단일 게임에만 지정할 수 있습니다.")
+        cdn_cache = (args.cdn_cache_dir or raw_dir / "cache").expanduser().resolve()
+        cdn_urls = {
+            g: cdn_version_url(g, args.cdn_version)
+            if args.cdn_version is not None
+            else resolve_live_cdn(g)
+            for g in games
+        }
+    elif args.cdn_version is not None or args.cdn_cache_dir is not None:
+        raise ClientI18nError("CDN 옵션은 --from-cdn과 함께 사용하세요.")
     bundle_dir = args.bundle_dir.expanduser().resolve()
     flavour_path = args.flavour_bundle.expanduser().resolve()
     cache_dir = args.cache_dir.expanduser().resolve()
@@ -1366,22 +1476,35 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
     kw_catalog = KeywordCatalog(cache_dir)
 
     for game in games:
-        local_inputs = discover_local_inputs(game)
-        client_root = _resolve_client_root(local_inputs)
-        raw_out = runtime_dir / f"raw_{game}.json"
-
-        archive = local_inputs.archive
-        status = (
-            {} if args.skip_extract else client_export_status(game, inputs=local_inputs)
-        )
+        raw_out = raw_dir / f"raw_{game}.json"
+        cdn_url = cdn_urls.get(game)
+        if cdn_url:
+            client_root = raw_dir / game
+            archive = None
+            status = {}
+        else:
+            local_inputs = discover_local_inputs(game)
+            client_root = _resolve_client_root(local_inputs)
+            archive = local_inputs.archive
+            status = (
+                {}
+                if args.skip_extract
+                else client_export_status(game, inputs=local_inputs)
+            )
         if args.skip_extract:
             extract_results[game] = {"skipped": True, "reason": "--skip-extract"}
-        elif archive is None or client_root is None or not status["archivePresent"]:
+        elif client_root is None or (
+            not cdn_url and (archive is None or not status["archivePresent"])
+        ):
             raise ClientI18nError(
                 f"{game} 클라이언트 아카이브(Content.ggpk 또는 Bundles2/_.index.bin)를 찾을 수 없습니다. "
                 f"{game.upper()}_CLIENT_DIR 환경변수를 설정하거나 --skip-extract를 사용하세요."
             )
-        elif not args.force_extract and status["fingerprintStatus"] == "current":
+        elif (
+            not cdn_url
+            and not args.force_extract
+            and status["fingerprintStatus"] == "current"
+        ):
             _log(f"[스킵] {game} 로컬 사전과 클라이언트 추출 기록이 일치합니다.")
             extract_results[game] = {"skipped": True, "reason": "up-to-date"}
         else:
@@ -1393,14 +1516,27 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
                 refresh_schema=args.refresh_schema,
                 schema_override=schema_override,
                 strict_schema=args.strict_schema,
+                cdn_url=cdn_url,
+                cdn_cache=cdn_cache,
             )
             raw_payload = read_json(raw_out)
             ko_payload, kw_payload = compile_raw_extraction(raw_payload, game)
-            fingerprint, warning = client_fingerprint(game, archive)
-            if warning or fingerprint != status["clientFingerprint"]:
-                raise ClientI18nError(
-                    f"{game} 추출 중 클라이언트가 변경됐거나 인덱스를 확인할 수 없습니다."
-                )
+            if cdn_url:
+                if game == "poe2":
+                    if not kw_payload or not raw_payload.get("keywordStats"):
+                        raise ClientI18nError(
+                            "PoE 2 CDN에서 한국어 키워드 또는 CSD 링크를 추출하지 못했습니다."
+                        )
+                    kw_payload["keywordStats"] = raw_payload["keywordStats"]
+                fingerprint = _cdn_fingerprint(game, cdn_url, raw_payload)
+                cdn_fingerprints[game] = fingerprint
+            else:
+                assert archive is not None
+                fingerprint, warning = client_fingerprint(game, archive)
+                if warning or fingerprint != status["clientFingerprint"]:
+                    raise ClientI18nError(
+                        f"{game} 추출 중 클라이언트가 변경됐거나 인덱스를 확인할 수 없습니다."
+                    )
             written = write_local_exports(
                 client_root,
                 game,
@@ -1435,23 +1571,35 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
 
         # 캐시 강제 갱신
         _log(f"[캐시] {game} 한국어 사전 캐시 갱신 중...")
-        loc_data = loc_catalog.get(game, refresh=True)
-        refresh_entry: dict[str, Any] = {
-            "sources": loc_data["sources"],
-            "unavailableSources": loc_data["unavailableSources"],
-        }
-        if game == "poe2":
-            _log("[캐시] PoE2 키워드 캐시 갱신 중...")
-            kw_data = kw_catalog.get("poe2", refresh=True)
-            refresh_entry["keywordSources"] = kw_data["sources"]
-            refresh_entry["keywordUnavailableSources"] = kw_data["unavailableSources"]
-            refresh_entry["keywordCount"] = len(kw_data["keywords"])
+        with _cdn_dictionary(game, client_root if cdn_url else None):
+            loc_data = loc_catalog.get(game, refresh=True)
+            refresh_entry: dict[str, Any] = {
+                "sources": loc_data["sources"],
+                "unavailableSources": loc_data["unavailableSources"],
+            }
+            if game == "poe2":
+                _log("[캐시] PoE2 키워드 캐시 갱신 중...")
+                kw_data = kw_catalog.get("poe2", refresh=True)
+                if cdn_url and (
+                    kw_data.get("stale")
+                    or "local-extract-csd" not in kw_data["sources"]
+                ):
+                    raise ClientI18nError(
+                        "PoE 2 CDN의 키워드와 CSD 링크가 반영되지 않았습니다."
+                    )
+                refresh_entry["keywordSources"] = kw_data["sources"]
+                refresh_entry["keywordUnavailableSources"] = kw_data[
+                    "unavailableSources"
+                ]
+                refresh_entry["keywordCount"] = len(kw_data["keywords"])
         refresh_results[game] = refresh_entry
 
     bundle_manifest: dict[str, Any] | None = None
     if not args.skip_bundle:
         _log("[번들] 정적 압축 i18n 번들 export 중...")
-        bundle_manifest = export_bundle(cache_dir, bundle_dir)
+        bundle_manifest = export_bundle(
+            cache_dir, bundle_dir, selected_games=games if args.from_cdn else None
+        )
 
     if args.build_db:
         _log("[DB] 정적 도감 번들(build_db_bundle) 재생성 중...")
@@ -1478,7 +1626,8 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
 
     coverage_after = audit_coverage(
         games,
-        runtime_dir=runtime_dir,
+        runtime_dir=raw_dir,
+        cdn_fingerprints=cdn_fingerprints if args.from_cdn else None,
         bundle_dir=bundle_dir,
         flavour_path=flavour_path,
         cache_dir=cache_dir,
@@ -1500,7 +1649,7 @@ def run_sync(args: argparse.Namespace) -> dict[str, Any]:
             game_dicts[g] = loc_catalog.read_cached_snapshot(g)["data"]
         except Exception:
             pass
-        if (rp := runtime_dir / f"raw_{g}.json").is_file():
+        if (rp := raw_dir / f"raw_{g}.json").is_file():
             raw_files[g] = rp
         lua_roots[g] = _lua_repo_root(g)
 
@@ -1637,6 +1786,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="클라이언트 GGPK 추출 + 플레이버 보강 + 번들 export + MT 정리 + 검증 일괄 실행",
     )
     add_common_paths(p_sync)
+    add_cdn_options(p_sync)
     p_sync.add_argument(
         "--force-extract",
         action="store_true",

@@ -207,6 +207,44 @@ def test_local_keywords_override_and_extend_repoe_and_ignore_stale_file(
     assert local_only_ko["keywords"]["Deflect"]["termKo"] == "굴절"
 
 
+def test_local_csd_links_supply_aliases_without_repoe_stat_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(tmp_path))
+    monkeypatch.setenv("POE2_KO_DICTIONARY", str(tmp_path / "ko.json"))
+    payload = {
+        "game": "poe2",
+        "lang": "ko",
+        "keywords": {
+            "Snare": {
+                "termEn": "Snare",
+                "termKo": "속박",
+                "definitionEn": "Stops enemies.",
+                "definitionKo": "적을 멈춥니다.",
+            }
+        },
+        "keywordStats": [
+            {
+                "ids": ["snare_on_hit"],
+                "English": [{"string": "Chance to [Snare]"}],
+                "Korean": [{"string": "명중 시 [Snare|속박 효과]"}],
+            }
+        ],
+    }
+    (tmp_path / "keywords_ko.json").write_text(json.dumps(payload), encoding="utf-8")
+    source = GlossarySource()
+    catalog = KeywordCatalog(
+        tmp_path / "cache", fetch_json=source.json, fetch_html=source.html
+    )
+    data = catalog.get("poe2", refresh=True)
+    assert "local-extract-csd" in data["sources"]
+    assert "repoe-stat-translations" not in data["sources"]
+    assert not any("stat_descriptions" in name for name in source.calls)
+    assert data["keywords"]["Snare"]["autoMatch"]
+    assert "속박 효과" in data["keywords"]["Snare"]["aliasesKo"]
+    assert catalog.read_cached_snapshot()["data"] == data
+
+
 def test_allowlist_limits_each_source_type_to_its_expected_urls() -> None:
     for url in (
         "http://poe2db.tw/kr/Keywords",

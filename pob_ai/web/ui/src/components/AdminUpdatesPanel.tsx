@@ -123,9 +123,9 @@ const GameWatchCard: React.FC<{ data: AdminUpdateWatchGame }> = ({ data }) => {
   const hasRetire = data.overlay.retiredCandidates.length > 0;
 
   return (
-    <article className="admin-card admin-watch-game-card">
-      <div className="admin-card-head">
-        <h3>
+    <article className="admin-panel admin-watch-game-card">
+      <div className="admin-panel-head">
+        <h3 className="admin-watch-h3">
           <span className={`admin-watch-game-tag ${isPoe2 ? "is-poe2" : "is-poe1"}`}>
             {data.game.toUpperCase()}
           </span>
@@ -159,8 +159,9 @@ const GameWatchCard: React.FC<{ data: AdminUpdateWatchGame }> = ({ data }) => {
               href={`https://github.com/${up.repo}`}
               target="_blank"
               rel="noreferrer"
+              title={up.repo}
             >
-              {up.repo}
+              <span>{up.repo.split("/").pop() ?? up.repo}</span>
               <ExternalLink size={11} />
             </a>
           )}
@@ -202,10 +203,8 @@ const GameWatchCard: React.FC<{ data: AdminUpdateWatchGame }> = ({ data }) => {
               {data.cdnPatch.error
                 ? data.cdnPatch.error
                 : data.cdnPatch.version
-                  ? "GGG 패치 서버 응답"
-                  : isPoe2
-                    ? "패치노트·거래소 기준 추적"
-                    : "미조회"}
+                  ? "GGG 패치 CDN 응답"
+                  : "미조회"}
             </small>
           </div>
         </div>
@@ -236,7 +235,9 @@ const GameWatchCard: React.FC<{ data: AdminUpdateWatchGame }> = ({ data }) => {
                 ? "조회 오류"
                 : ru.tradeMissingCount > 0
                   ? `미반영 ${fmtNum(ru.tradeMissingCount)}건`
-                  : "누락 없음"}
+                  : (ru.tradeExcludedCount ?? 0) > 0
+                    ? `누락 없음 (제외 ${fmtNum(ru.tradeExcludedCount)}건)`
+                    : "누락 없음"}
             </small>
           </div>
           <div className="admin-watch-mini-stat">
@@ -247,7 +248,9 @@ const GameWatchCard: React.FC<{ data: AdminUpdateWatchGame }> = ({ data }) => {
                 ? "조회 오류"
                 : ru.repoeMissingCount > 0
                   ? `미반영 ${fmtNum(ru.repoeMissingCount)}건`
-                  : "누락 없음"}
+                  : (ru.repoeExcludedCount ?? 0) > 0
+                    ? `누락 없음 (제외 ${fmtNum(ru.repoeExcludedCount)}건)`
+                    : "누락 없음"}
             </small>
           </div>
         </div>
@@ -291,6 +294,33 @@ const GameWatchCard: React.FC<{ data: AdminUpdateWatchGame }> = ({ data }) => {
                 <li key={`${item.itemClass}-${item.name}`}>
                   <strong>{item.name}</strong>
                   <span>{item.itemClass}</span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+
+        {((ru.tradeExcludedSample?.length ?? 0) > 0 || (ru.repoeExcludedSample?.length ?? 0) > 0) && (
+          <details className="admin-watch-details is-muted">
+            <summary>
+              알려진 제외 항목 — 거래소 {fmtNum(ru.tradeExcludedCount ?? 0)}건 · RePoE{" "}
+              {fmtNum(ru.repoeExcludedCount ?? 0)}건 (레이스 보상·미공개·레거시)
+            </summary>
+            <ul className="admin-watch-sample-list">
+              {(ru.tradeExcludedSample ?? []).map((item) => (
+                <li key={`tx-${item.name}`}>
+                  <strong>{item.name}</strong>
+                  <span>
+                    거래소 · {item.reason}
+                  </span>
+                </li>
+              ))}
+              {(ru.repoeExcludedSample ?? []).map((item) => (
+                <li key={`rx-${item.name}`}>
+                  <strong>{item.name}</strong>
+                  <span>
+                    RePoE · {item.reason}
+                  </span>
                 </li>
               ))}
             </ul>
@@ -528,7 +558,7 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
 
   if (loading && !data) {
     return (
-      <div className="admin-card admin-watch-loading">
+      <div className="admin-panel admin-watch-loading">
         <Loader2 size={18} className="spin" />
         <span>원격 패치·데이터 감시 상태를 불러오는 중…</span>
       </div>
@@ -542,7 +572,7 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
   return (
     <div className="admin-watch-root">
       {/* 1. 상단 제어·요약 바 */}
-      <section className="admin-card admin-watch-hero">
+      <section className="admin-panel admin-watch-hero">
         <div className="admin-watch-hero-left">
           <div className="admin-watch-title-row">
             <Radar size={18} className="tone-gold" />
@@ -628,9 +658,9 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
       )}
 
       {/* 2. 현재 확인 필요 / 신규 경보 목록 */}
-      <section className="admin-card">
-        <div className="admin-card-head">
-          <h3>
+      <section className="admin-panel">
+        <div className="admin-panel-head">
+          <h3 className="admin-watch-h3">
             <AlertTriangle size={15} />
             <span>
               현재 경보 · 확인 항목 ({fmtNum(sortedAlerts.length)}건)
@@ -702,9 +732,9 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
 
       {/* 4. 최근 감지 이력 + 로컬 GGPK 1회 반영 명령어 */}
       <section className="admin-grid-2">
-        <article className="admin-card">
-          <div className="admin-card-head">
-            <h3>
+        <article className="admin-panel">
+          <div className="admin-panel-head">
+            <h3 className="admin-watch-h3">
               <Clock size={15} />
               <span>최근 변경 감지 이력 ({fmtNum(data?.recentEvents?.length ?? 0)}건)</span>
             </h3>
@@ -748,23 +778,32 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
           )}
         </article>
 
-        <article className="admin-card">
-          <div className="admin-card-head">
-            <h3>
+        <article className="admin-panel">
+          <div className="admin-panel-head">
+            <h3 className="admin-watch-h3">
               <Terminal size={15} />
-              <span>새 패치 감지 시 로컬 GGPK 반영 명령어</span>
+              <span>한국어 사전 · DB 동기화 명령어</span>
             </h3>
           </div>
           <p className="admin-watch-subtitle">
-            평소에는 로컬 PC에 배치를 켜둘 필요 없이, 위 경보에 새 패치·고유가 떴을 때만 로컬 개발 환경에서 아래 순서대로 1회 실행합니다.
+            한국어 사전·서사는 GGG 패치 CDN(<code>--from-cdn</code>)으로 GGPK 없이 원격 자동/수동 추출할 수 있으며, 필요 시 로컬 GGPK 명령어도 함께 지원합니다.
           </p>
           {data?.recommendedCommands && (
             <div className="admin-watch-cmd-list">
               {(
                 [
-                  ["i18nSync", "1. 한국어 사전·서사 동기화", data.recommendedCommands.i18nSync],
-                  ["dbRebuild", "2. DB 번들 재빌드 · 이력 캡처", data.recommendedCommands.dbRebuild],
-                  ["iconCheck", "3. 아이콘 누락 전수 검증", data.recommendedCommands.iconCheck],
+                  ...(data.recommendedCommands.i18nSyncCdn
+                    ? ([
+                        [
+                          "i18nSyncCdn",
+                          "1. 원격 CDN 한국어 동기화 (GGPK 불필요 · 무인 지원)",
+                          data.recommendedCommands.i18nSyncCdn,
+                        ],
+                      ] as const)
+                    : []),
+                  ["i18nSync", "2. 로컬 GGPK 한국어·서사 동기화", data.recommendedCommands.i18nSync],
+                  ["dbRebuild", "3. DB 번들 재빌드 · 이력 캡처", data.recommendedCommands.dbRebuild],
+                  ["iconCheck", "4. 아이콘 누락 전수 검증", data.recommendedCommands.iconCheck],
                 ] as const
               ).map(([key, label, cmd]) => (
                 <div className="admin-watch-cmd-item" key={key}>

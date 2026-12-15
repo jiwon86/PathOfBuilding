@@ -2045,10 +2045,19 @@ export interface AdminUpdateWatchGame {
     tradeUniqueCount: number | null;
     tradeMissingCount: number;
     tradeMissingSample: Array<{ name: string; baseType: string; category: string }>;
+    tradeExcludedCount?: number;
+    tradeExcludedSample?: Array<{
+      name: string;
+      baseType: string;
+      category: string;
+      reason: string;
+    }>;
     tradeError: string | null;
     repoeUniqueCount: number | null;
     repoeMissingCount: number;
     repoeMissingSample: Array<{ name: string; itemClass: string }>;
+    repoeExcludedCount?: number;
+    repoeExcludedSample?: Array<{ name: string; itemClass: string; reason: string }>;
     repoeError: string | null;
   };
   overlay: {
@@ -2087,6 +2096,7 @@ export interface AdminUpdateWatchResponse {
   alerts: AdminUpdateWatchAlert[];
   recentEvents: AdminUpdateWatchEvent[];
   recommendedCommands: {
+    i18nSyncCdn?: string;
     i18nSync: string;
     dbRebuild: string;
     iconCheck: string;

@@ -1,6 +1,8 @@
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 export async function loadDatRuntime(runtimeDir, schemaPath) {
@@ -158,6 +160,98 @@ export class DiskBundleLoader extends BundleLoader {
 
   readFile(name) {
     return fs.readFile(path.join(this.directory, ...name.split('/')));
+  }
+}
+
+// URL 정규화 전에 검사한다. URL 파서가 '..' 또는 인코딩된 경로를 지우기 전이어야 한다.
+const CDN_ROOT = /^https:\/\/(patch-poe2\.poecdn\.com|patch\.poecdn\.com|poe\.gdn\.gamecdn\.net\/live\/patch)\/(\d+(?:\.\d+){2,6})\/?$/;
+const MAX_BUNDLE_BYTES = 256 * 1024 * 1024; // PoE 2 인덱스만 약 142 MB
+
+async function downloadBundle(url) {
+  const request = () => fetch(url, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(300_000),
+    headers: { 'Accept-Encoding': 'identity' },
+  });
+  let response = await request();
+  // 인덱스에 명시된 동일 버전 번들이 CDN에서 일시적으로 404를 반환한다.
+  for (const wait of [2_000, 10_000]) {
+    if (response.status !== 404 || !url.endsWith('.bundle.bin')) break;
+    await response.body?.cancel();
+    console.warn(`CDN 404, retrying after ${wait} ms: ${url}`);
+    await delay(wait);
+    response = await request();
+  }
+  const length = Number(response.headers.get('content-length'));
+  if (response.status !== 200 || !response.body || length > MAX_BUNDLE_BYTES) {
+    await response.body?.cancel();
+    throw new Error(`Invalid CDN response (HTTP ${response.status}, ${length} bytes): ${url}`);
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > MAX_BUNDLE_BYTES) throw new Error('Oversized CDN bundle: ' + url);
+    chunks.push(chunk);
+  }
+  if (!size || (length && length !== size)) throw new Error('Incomplete CDN bundle: ' + url);
+  return Buffer.concat(chunks, size);
+}
+
+export class CdnBundleLoader extends BundleLoader {
+  constructor(baseUrl, cacheDir) {
+    super();
+    const match = CDN_ROOT.exec(baseUrl);
+    if (!match) throw new Error('Invalid GGG CDN URL');
+    this.game = match[1] === 'patch-poe2.poecdn.com' ? 'poe2' : 'poe1';
+    this.cdnVersion = match[2];
+    this.cdnUrl = `https://${match[1]}/${this.cdnVersion}/`;
+    this.cacheDir = cacheDir
+      ? path.resolve(cacheDir, `${new URL(this.cdnUrl).hostname}-${this.cdnVersion}`)
+      : null;
+  }
+
+  static async open(baseUrl, cacheDir) {
+    const loader = new CdnBundleLoader(baseUrl, cacheDir);
+    if (loader.cacheDir) {
+      await fs.mkdir(loader.cacheDir, { recursive: true });
+      if (!(await fs.lstat(loader.cacheDir)).isDirectory()) throw new Error('Invalid CDN cache directory');
+    }
+    return loader;
+  }
+
+  async readFile(name) {
+    const index = name === '_.index.bin';
+    if (!index && (name.includes('..') || !/^(?:[\w -][\w .-]*\/)*[\w -][\w .-]*\.bundle\.bin$/.test(name))) {
+      throw new Error('Invalid CDN bundle path');
+    }
+    const url = this.cdnUrl + 'Bundles2/' + name;
+    const bytes = this.cacheDir ? await this.#cachedBundle(name, url) : await downloadBundle(url);
+    if (index) this.indexSha256 = createHash('sha256').update(bytes).digest('hex');
+    return bytes;
+  }
+
+  async #cachedBundle(name, url) {
+    // 인덱스에 든 경로로 캐시 하위 디렉터리를 따라가지 않는다.
+    const target = path.join(this.cacheDir, name.replaceAll('/', '@'));
+    try {
+      const stat = await fs.lstat(target);
+      if (!stat.isFile() || !stat.size || stat.size > MAX_BUNDLE_BYTES) {
+        throw new Error('Invalid cached CDN bundle: ' + target);
+      }
+      return await fs.readFile(target);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const bytes = await downloadBundle(url);
+    const temporary = path.join(this.cacheDir, randomUUID() + '.tmp');
+    try {
+      await fs.writeFile(temporary, bytes, { flag: 'wx' });
+      await fs.rename(temporary, target);
+    } finally {
+      await fs.rm(temporary, { force: true });
+    }
+    return bytes;
   }
 }
 

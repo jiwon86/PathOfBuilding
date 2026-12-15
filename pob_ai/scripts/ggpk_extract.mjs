@@ -1,8 +1,8 @@
-// PoE1 / PoE2 Standalone Content.ggpk 및 Steam Bundles2 한국어·영문 데이터 일괄 추출기
+// PoE1 / PoE2 Content.ggpk, Steam Bundles2, GGG CDN 한국어·영문 데이터 일괄 추출기
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
-  buildHeaders, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, parseCsdBlocks,
+  buildHeaders, CdnBundleLoader, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, parseCsdBlocks,
   readDatTable, SchemaMismatchError,
 } from './ggpk/lib.mjs';
 
@@ -20,13 +20,18 @@ function parseArgs(argv) {
     }
     const next = argv[i + 1];
     if (!next || next.startsWith('--')) {
-      args[key] = 'true';
-    } else {
-      args[key] = next;
-      i++;
+      throw new Error(`인자 값이 누락되었습니다: --${key}`);
     }
+    args[key] = next;
+    i++;
   }
-  const required = ['game', 'archive', 'schema', 'runtime-dir', 'out'];
+  if (Boolean(args.archive) === Boolean(args['cdn-url'])) {
+    throw new Error('--archive 또는 --cdn-url 중 하나만 지정해야 합니다.');
+  }
+  if (args['cdn-cache'] && !args['cdn-url']) {
+    throw new Error('--cdn-cache는 --cdn-url과 함께 사용해야 합니다.');
+  }
+  const required = ['game', 'schema', 'runtime-dir', 'out'];
   for (const key of required) {
     if (!args[key]) {
       throw new Error(`필수 인자가 누락되었습니다: --${key}`);
@@ -40,11 +45,15 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 const game = args.game;
-const archivePath = path.resolve(args.archive);
+const archivePath = args.archive ? path.resolve(args.archive) : null;
 const schemaPath = path.resolve(args.schema);
 const runtimeDir = path.resolve(args['runtime-dir']);
 const outPath = path.resolve(args.out);
 const allowTrailingColumns = args['allow-trailing-columns'] === 'true';
+const cdn = args['cdn-url'] ? await CdnBundleLoader.open(args['cdn-url'], args['cdn-cache']) : null;
+if (cdn && cdn.game !== game) {
+  throw new Error('--cdn-url과 --game의 게임이 일치하지 않습니다.');
+}
 
 const { bundles, dat, schemaModule, schema } = await loadDatRuntime(runtimeDir, schemaPath);
 const {
@@ -105,9 +114,9 @@ if (schema.version !== SCHEMA_VERSION) {
 }
 
 const validForBit = game === 'poe2' ? ValidFor.PoE2 : ValidFor.PoE1;
-const rawLoader = archivePath.toLowerCase().endsWith('.ggpk')
+const rawLoader = cdn ?? (archivePath.toLowerCase().endsWith('.ggpk')
   ? await GgpkBundleLoader.open(archivePath)
-  : await DiskBundleLoader.open(archivePath);
+  : await DiskBundleLoader.open(archivePath));
 
 const warnings = [];
 const tableCounts = {};
@@ -222,6 +231,7 @@ try {
   const items = {};
   const exactPairs = [];
   const statPairs = [];
+  const keywordStats = [];
   const flavourPairs = [];
   const keywords = {};
   const nativeSkillStatPaths = new Set();
@@ -458,6 +468,14 @@ try {
     const raw = await loader.tryGetFileContents(statPath);
     if (!raw) continue;
     for (const block of parseCsdBlocks(raw)) {
+      // cleanText strips [id|label]. Preserve the official links for the
+      // existing PoE 2 tooltip alias matcher before normalizing the strings.
+      if (cdn && game === 'poe2' && isPriorityFile(statPath)) {
+        const linked = rows => rows.filter(row => row.text.includes('[')).map(row => ({ string: row.text }));
+        const English = linked(block.english);
+        const Korean = linked(block.translations.get('Korean') ?? []);
+        if (English.length || Korean.length) keywordStats.push({ ids: block.statIds, English, Korean });
+      }
       const enVariants = translationVariants(block.english, block.statCount);
       const koVariants = translationVariants(block.translations.get('Korean') ?? [], block.statCount);
       if (!enVariants.length || !koVariants.length) continue;
@@ -488,7 +506,12 @@ try {
   const outPayload = {
     meta: {
       game,
-      archive: archivePath,
+      ...(cdn ? {
+        format: 'cdn',
+        cdnUrl: cdn.cdnUrl,
+        cdnVersion: cdn.cdnVersion,
+        indexSha256: cdn.indexSha256,
+      } : { archive: archivePath }),
       schemaVersion: schema.version,
       csdFiles: allStatFiles.length,
       csdBlocks,
@@ -502,6 +525,7 @@ try {
     items,
     exactPairs,
     statPairs,
+    ...(cdn && game === 'poe2' ? { keywordStats } : {}),
     flavourPairs,
     keywords,
   };

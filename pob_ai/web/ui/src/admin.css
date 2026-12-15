@@ -142,28 +142,55 @@
   font-size: 12.5px;
 }
 
-.admin-header {
+.admin-topbar {
   position: sticky;
   top: 0;
-  z-index: 20;
+  z-index: 25;
+  background: rgba(12, 11, 17, 0.96);
+  backdrop-filter: blur(10px);
+}
+
+.admin-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
   padding: 10px 16px;
-  background: rgba(12, 11, 17, 0.96);
-  border-bottom: 1px solid rgba(200, 165, 103, 0.28);
-  backdrop-filter: blur(8px);
+  border-bottom: 1px solid rgba(200, 165, 103, 0.24);
 }
 
 .admin-header-left {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
   min-width: 0;
+  flex: 1 1 auto;
   color: var(--gold);
+}
+
+.admin-brand-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.admin-brand-title {
+  font-family: "Cinzel", serif;
+  letter-spacing: 0.04em;
+  font-size: 14px;
+}
+
+.admin-badge-short {
+  display: none;
+}
+
+.admin-header-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .admin-account-chip {
@@ -182,22 +209,65 @@
 .admin-updated-at {
   font-size: 11px;
   color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .admin-header-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .admin-auto-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 12px;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 11.5px;
   color: var(--text-muted);
   cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.admin-auto-toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.admin-auto-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(148, 163, 184, 0.55);
+  flex-shrink: 0;
+}
+
+.admin-auto-toggle.is-on {
+  border-color: rgba(74, 222, 128, 0.35);
+  background: rgba(22, 101, 52, 0.22);
+  color: #bbf7d0;
+}
+
+.admin-auto-toggle.is-on .admin-auto-dot {
+  background: #4ade80;
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.75);
+}
+
+.admin-auto-label-short {
+  display: none;
+}
+
+.admin-mobile-meta {
+  display: none;
 }
 
 .admin-main {
@@ -873,7 +943,7 @@
 
 /* ── 관리자 페이지 상단 탭 네비게이션 및 유저 관리 패널 ──────────────────── */
 .admin-subnav {
-  background: rgba(14, 13, 20, 0.92);
+  background: rgba(14, 13, 20, 0.94);
   border-bottom: 1px solid rgba(200, 165, 103, 0.2);
 }
 
@@ -884,16 +954,26 @@
   padding: 0 16px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
   box-sizing: border-box;
+}
+
+.admin-subnav-inner::-webkit-scrollbar {
+  display: none;
 }
 
 .admin-nav-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 10px 14px;
+  gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 10px 13px;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -932,6 +1012,11 @@
 .admin-nav-pill.is-err {
   background: rgba(248, 113, 113, 0.18);
   color: #fecaca;
+}
+
+.admin-nav-pill.is-ok {
+  background: rgba(22, 101, 52, 0.3);
+  color: #bbf7d0;
 }
 
 .admin-ok-banner {
@@ -2108,11 +2193,19 @@
 }
 
 .admin-watch-hero {
-  display: flex;
+  flex-direction: row;
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
   flex-wrap: wrap;
+}
+
+.admin-watch-h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 14px;
 }
 
 .admin-watch-hero-left {
@@ -2367,6 +2460,7 @@
 .admin-watch-section-head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: 12px;
   font-weight: 600;
@@ -2480,6 +2574,16 @@
   cursor: pointer;
   color: #fde68a;
   font-weight: 600;
+}
+
+.admin-watch-details.is-muted {
+  border-color: rgba(148, 163, 184, 0.22);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.admin-watch-details.is-muted summary {
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
 .admin-watch-sample-list {
@@ -2661,23 +2765,111 @@
 }
 
 @media (max-width: 860px) {
+  .admin-header {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .admin-brand-title {
+    font-size: 13px;
+  }
+
+  .admin-badge {
+    font-size: 9.5px;
+    padding: 1px 6px;
+  }
+
+  .admin-badge-full {
+    display: none;
+  }
+
+  .admin-badge-short {
+    display: inline;
+  }
+
+  .admin-header-meta {
+    display: none;
+  }
+
+  .admin-header-actions {
+    gap: 5px;
+  }
+
+  .admin-auto-toggle {
+    padding: 5px 8px;
+    font-size: 11px;
+    min-height: 30px;
+  }
+
+  .admin-auto-label-full {
+    display: none;
+  }
+
+  .admin-auto-label-short {
+    display: inline;
+  }
+
+  .admin-action-btn {
+    padding: 0 !important;
+    width: 30px;
+    height: 30px;
+    justify-content: center;
+  }
+
+  .admin-action-label {
+    display: none;
+  }
+
+  .admin-subnav-inner {
+    padding: 0 8px;
+    gap: 2px;
+  }
+
+  .admin-nav-tab {
+    padding: 9px 10px;
+    font-size: 12px;
+    gap: 5px;
+  }
+
+  .admin-nav-pill {
+    font-size: 10px;
+    padding: 1px 5px;
+  }
+
+  .admin-mobile-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(200, 165, 103, 0.14);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .admin-mobile-meta-email {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+
+  .admin-mobile-meta-time {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
   .admin-watch-kv-grid,
   .admin-watch-stat-row {
     grid-template-columns: minmax(0, 1fr);
   }
-}
 
-@media (max-width: 860px) {
   .admin-main {
     padding: 10px;
-  }
-
-  .admin-account-chip {
-    max-width: 150px;
-  }
-
-  .admin-subnav-inner {
-    padding: 0 10px;
   }
 
   .admin-users-search input {

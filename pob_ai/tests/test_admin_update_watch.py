@@ -92,6 +92,10 @@ def sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         dev="a" * 40,
         note=100,
         cdn="3.30.0.1.2",
+        poe2_cdn="https://patch-poe2.poecdn.com/1.0.0.4/",
+        poe2_mirror="1.0.0.4",
+        poe1_trade=[_entry("Mjolner")],
+        repoe={"poe1": [], "poe2": []},
         down=False,
         trade=[
             _entry(name)
@@ -109,6 +113,14 @@ def sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     def get(host, path):
         sample.calls.append(path)
+        if host == "ggpk.exposed":
+            assert path == "/version?poe=2"
+            if sample.poe2_cdn is None:
+                raise TimeoutError
+            return sample.poe2_cdn.encode()
+        if host == "repoe-fork.github.io":
+            assert path == "/poe2/version.txt"
+            return sample.poe2_mirror.encode()
         if host == "api.github.com":
             if path.endswith("/releases/latest"):
                 return json.dumps(
@@ -134,10 +146,12 @@ def sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     def fetch(url):
         sample.calls.append(url)
         if "repoe" in url:
+            names = sample.repoe["poe2" if "/poe2/" in url else "poe1"]
             return {
                 "0": {"name": "Mjolner", "item_class": "Mace"},
                 "1": {"name": "Alt", "item_class": "Mace", "is_alternate_art": True},
                 "2": {"name": "Not equipment", "item_class": "HeistContract"},
+                **{name: {"name": name, "item_class": "Sword"} for name in names},
             }
         if "trade2" in url and sample.down:
             raise OSError("third party diagnostic must not be exposed")
@@ -145,7 +159,7 @@ def sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             "result": [
                 {
                     "id": "armour",
-                    "entries": sample.trade if "trade2" in url else [_entry("Mjolner")],
+                    "entries": sample.trade if "trade2" in url else sample.poe1_trade,
                 },
                 {"id": "map", "entries": [_entry("Map")]},
                 {"id": "relic", "entries": [_entry("Relic")]},
@@ -162,7 +176,7 @@ def sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     monkeypatch.setattr(watch, "_get", get)
     monkeypatch.setattr(watch, "fetch_json", fetch)
-    monkeypatch.setattr(watch, "_cdn_patch", cdn)
+    monkeypatch.setattr(watch, "_poe1_cdn_patch", cdn)
     monkeypatch.setattr(
         watch, "_notify", lambda target, payload: sample.sent.append(payload)
     )
@@ -173,6 +187,124 @@ def _monitor(path: Path, public=False):
     return watch.RemoteUpdateMonitor(
         data_dir=path, db_store=DbStore(bundle_dir=path / "db"), public_mode=public
     )
+
+
+def test_poe2_cdn_validated_mirror_and_delta_after_outage(
+    sources, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(watch, "_COOLDOWN", 0)
+    monitor = _monitor(tmp_path)
+    first = monitor.check()
+    assert first["games"]["poe2"]["cdnPatch"] == {
+        "version": "1.0.0.4",
+        "url": sources.poe2_cdn,
+        "error": None,
+    }
+    assert "/poe2/version.txt" not in sources.calls
+    assert first["recommendedCommands"]["i18nSyncCdn"] == (
+        "python pob_ai/scripts/sync_client_data.py sync --game poe2 --targets i18n --from-cdn"
+    )
+    sources.poe2_cdn = "https://patch-poe2.poecdn.com.example.org/2.0.0.1/"
+    mirror = monitor.check()
+    assert "/poe2/version.txt" in sources.calls
+    assert mirror["games"]["poe2"]["cdnPatch"] == first["games"]["poe2"]["cdnPatch"]
+    assert not mirror["alerts"]
+    sources.poe2_cdn = None
+    sources.poe2_mirror = "1.0.0.5/../../admin"
+    failed = monitor.check()
+    cdn = failed["games"]["poe2"]["cdnPatch"]
+    assert cdn["error"] and cdn["version"] is None and cdn["url"] is None
+    assert not failed["alerts"]
+    sources.poe2_mirror = "1.0.0.5\n"
+    changed = _monitor(tmp_path).check()
+    assert changed["games"]["poe2"]["cdnPatch"] == {
+        "version": "1.0.0.5",
+        "url": "https://patch-poe2.poecdn.com/1.0.0.5/",
+        "error": None,
+    }
+    [alert] = changed["alerts"]
+    assert alert["game"] == "poe2" and alert["kind"] == "cdn_patch" and alert["isNew"]
+    sources.poe2_cdn = "https://patch-poe2.poecdn.com/1.0.0.5/"
+    assert not _monitor(tmp_path).check()["alerts"]
+
+
+def test_known_exclusions_preserve_new_mismatches_and_saved_baseline(
+    sources, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(watch, "_COOLDOWN", 0)
+    monitor = _monitor(tmp_path)
+    assert monitor.check()["status"] == "ok"
+    # A deployment can already have an older format-1 file with no exclusion keys.
+    path = tmp_path / "update_watch_state.json"
+    saved = json.loads(path.read_bytes())
+    for game in saved["games"].values():
+        remote = game["remoteUniques"]
+        for key in list(remote):
+            if "Excluded" in key:
+                del remote[key]
+    del saved["baseline"]["poe2"]["cdn"]
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    monitor = _monitor(tmp_path)
+    assert monitor.snapshot()["status"] == "ok"
+    sources.poe1_trade += [
+        _entry("Demigod’s Triumph"),
+        _entry("Talisman of the Victor"),
+    ]
+    sources.repoe["poe1"] = [
+        "Angler's Plait",
+        "The Wellhook",
+        "Broadstroke",
+        "Deshret's Vise",
+        "Hellbringer",
+        "Tipua Kaikohuru",
+    ]
+    sources.trade += [_entry("Demigod's Virtue"), _entry("The Dancing Dervish")]
+    sources.repoe["poe2"] = [
+        "Echo of Kalandra",
+        "Gatecrasher",
+        "Graveturn Bell",
+        "Requiem",
+        "Silver Wolves Heirloom",
+        "Zalatl's Ire",
+    ]
+    result = monitor.check()
+    assert result["status"] == "ok" and not result["alerts"]
+    poe1 = result["games"]["poe1"]["remoteUniques"]
+    poe2 = result["games"]["poe2"]["remoteUniques"]
+    assert poe1["tradeExcludedCount"] == poe2["tradeExcludedCount"] == 2
+    assert poe1["repoeExcludedCount"] == poe2["repoeExcludedCount"] == 6
+    assert {r["reason"] for r in poe1["repoeExcludedSample"]} == {
+        "낚시 이스터에그",
+        "레거시·미출시",
+    }
+    assert poe2["tradeExcludedSample"][0] == {
+        "name": "Demigod's Virtue",
+        "baseType": "Titan Mitts",
+        "category": "armour",
+        "reason": "레이스 보상",
+    }
+    assert poe2["repoeExcludedSample"][0] == {
+        "name": "Echo of Kalandra",
+        "itemClass": "Sword",
+        "reason": "미공개·미드랍",
+    }
+    for remote in (poe1, poe2):
+        assert remote["tradeMissingCount"] == remote["repoeMissingCount"] == 0
+    # A previously unreleased entry requires review once the trade API lists it.
+    sources.trade += [_entry("Gatecrasher"), _entry("Demigod's New Ring")]
+    sources.repoe["poe2"].append("New Unique")
+    result = monitor.check()
+    poe2 = result["games"]["poe2"]["remoteUniques"]
+    assert poe2["tradeMissingCount"] == 2 and poe2["repoeMissingCount"] == 1
+    assert {item["name"] for item in poe2["tradeMissingSample"]} == {
+        "Gatecrasher",
+        "Demigod's New Ring",
+    }
+    assert {a["id"] for a in result["alerts"] if a["isNew"]} == {
+        "poe2:missing_uniques:trade",
+        "poe2:missing_uniques:repoe",
+    }
+    assert _monitor(tmp_path).check()["summary"]["newAlertCount"] == 0
 
 
 def test_persistent_delta_recovery_and_retirement(sources, tmp_path, monkeypatch):
@@ -321,7 +453,7 @@ def test_scheduler_timeout_discards_late_response(sources, tmp_path, monkeypatch
         assert release.wait(5)
         raise TimeoutError
 
-    monkeypatch.setattr(watch, "_cdn_patch", slow)
+    monkeypatch.setattr(watch, "_poe1_cdn_patch", slow)
     monkeypatch.setattr(watch, "_STOP_TIMEOUT", 0.1)
     monkeypatch.setattr(watch, "_INITIAL_DELAY", 0)
     monitor = _monitor(tmp_path, public=True)
@@ -347,7 +479,7 @@ def test_shutdown_waits_for_manual_check(sources, tmp_path, monkeypatch):
         assert release.wait(5)
         raise TimeoutError
 
-    monkeypatch.setattr(watch, "_cdn_patch", blocked)
+    monkeypatch.setattr(watch, "_poe1_cdn_patch", blocked)
     monitor = _monitor(tmp_path)
     monitor.start()
     with ThreadPoolExecutor(2) as pool:
@@ -376,7 +508,7 @@ def test_admin_only_origin_conflict_and_cooldown(sources, tmp_path, monkeypatch)
             "url": "https://poe.gdn.gamecdn.net/live/patch/3.30.0.1/",
         }
 
-    monkeypatch.setattr(watch, "_cdn_patch", slow_cdn)
+    monkeypatch.setattr(watch, "_poe1_cdn_patch", slow_cdn)
     app = create_app(session_store_dir=tmp_path, db_bundle_dir=tmp_path / "db")
     store = AuthStore(tmp_path)
     with TestClient(app, base_url=_ORIGIN) as client:

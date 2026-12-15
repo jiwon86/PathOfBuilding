@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import gzip
 from hashlib import sha256
+import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -29,6 +32,89 @@ SCHEMA_URL = "https://github.com/poe-tool-dev/dat-schema/releases/download/lates
 
 class GgpkRuntimeError(RuntimeError):
     """클라이언트 추출의 필수 입력이나 준비 단계를 확인하지 못했다."""
+
+
+_CDN_ROOTS = {
+    "poe1": ("https://patch.poecdn.com/", "https://poe.gdn.gamecdn.net/live/patch/"),
+    "poe2": ("https://patch-poe2.poecdn.com/",),
+}
+_CDN_VERSION = r"[0-9]+(?:\.[0-9]+){2,6}"
+
+
+def cdn_version_url(game: GameId, version: str) -> str:
+    if not re.fullmatch(_CDN_VERSION, version):
+        raise GgpkRuntimeError(f"{game} CDN 버전 형식이 올바르지 않습니다.")
+    return f"{_CDN_ROOTS[game][0]}{version}/"
+
+
+def validate_cdn_url(game: GameId, url: str) -> str:
+    """게임별 허용된 HTTPS 버전 경로만 수락한다. URL 정규화보다 먼저 검사한다."""
+    for root in _CDN_ROOTS[game]:
+        if re.fullmatch(re.escape(root) + _CDN_VERSION + "/?", url):
+            return url.rstrip("/") + "/"
+    raise GgpkRuntimeError(f"{game} CDN 주소가 허용된 버전 경로가 아닙니다.")
+
+
+def _version_text(host: str, path: str) -> str:
+    # 고정된 버전 제공자만 조회하고 다른 호스트로의 리다이렉트는 따르지 않는다.
+    conn = http.client.HTTPSConnection(host, timeout=10)
+    try:
+        conn.request("GET", path, headers={"User-Agent": "pob-ai-ggpk-runtime/1.0"})
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise GgpkRuntimeError(f"{host} 버전 조회 HTTP {response.status}")
+            raw = response.read(513)
+            if len(raw) > 512:
+                raise GgpkRuntimeError(f"{host} 버전 응답 크기 초과")
+            return raw.decode("ascii").strip()
+    finally:
+        conn.close()
+
+
+def _poe1_patch_url() -> str:
+    root = _CDN_ROOTS["poe1"][1]
+    prefix = root.encode("utf-16-le")
+    data = bytearray()
+    deadline = time.monotonic() + 5
+    with socket.create_connection(("patch.pathofexile.com", 12995), timeout=5) as conn:
+        conn.sendall(bytes((1, 7)))
+        while len(data) < 4096 and time.monotonic() < deadline:
+            chunk = conn.recv(1024)
+            if not chunk:
+                break
+            data.extend(chunk)
+            start = data.find(prefix)
+            if start >= 0:
+                text = data[start : start + ((len(data) - start) // 2) * 2].decode(
+                    "utf-16-le", "replace"
+                )
+                if match := re.match(re.escape(root) + _CDN_VERSION + "/", text):
+                    return match[0]
+    raise GgpkRuntimeError("PoE 1 패치 서버 응답에 CDN 주소가 없습니다.")
+
+
+def resolve_live_cdn(game: GameId) -> str:
+    """실시간 버전 조회가 실패한 경우에만 게임별 보조 출처를 사용한다."""
+    errors = (OSError, http.client.HTTPException, UnicodeError, GgpkRuntimeError)
+    try:
+        url = (
+            _poe1_patch_url()
+            if game == "poe1"
+            else _version_text("ggpk.exposed", "/version?poe=2")
+        )
+        return validate_cdn_url(game, url)
+    except errors as error:
+        _log(f"[경고] {game} CDN 버전 조회 실패({error}). 보조 출처에서 확인합니다.")
+    try:
+        if game == "poe1":
+            return validate_cdn_url(
+                game, _version_text("ggpk.exposed", "/version?poe=1")
+            )
+        return cdn_version_url(
+            game, _version_text("repoe-fork.github.io", "/poe2/version.txt")
+        )
+    except errors as error:
+        raise GgpkRuntimeError(f"{game} 보조 CDN 버전 조회 실패: {error}") from error
 
 
 def _archive_in(location: Path) -> Path | None:
