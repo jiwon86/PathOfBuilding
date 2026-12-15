@@ -585,10 +585,10 @@ export const ItemCompareModal: React.FC<Props> = ({
         setBlockedNorm(null);
 
         const okEntries = slotsRes.results.filter((entry) => entry.ok);
-        // 한글 고유 시세가 아직 비어 있다면 서버가 확정한 영문 이름/베이스로 보강한다.
+        // 비영문(한국어·일본어) 고유 시세가 아직 비어 있다면 서버가 확정한 영문 이름/베이스로 보강한다.
         if (
           itemParsed &&
-          itemParsed.lang === "ko" &&
+          itemParsed.lang !== "en" &&
           resolveEconomyQueryKind(itemParsed) === "unique" &&
           !economyState?.data?.available
         ) {

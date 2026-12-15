@@ -1,10 +1,12 @@
 """PoE 2 일본어 Ctrl+C 문법(1차). 확정할 수 없으면 조용히 통과시키지 않고 차단한다.
 
 사전은 실측 poe2-ja 번들의 이름·옵션 템플릿에서 만든다. 베이스 클래스와 요구 레벨,
-옵션 이름(Mods)은 번들에 없어 Codex 실측 증거(BaseItemTypes dropLevel)와 구성값을 쓴다.
+옵션 이름과 동명이인 베이스 레벨은 Codex 서버 전용 ja 클립보드 사전(PoB2 검증 levelReq)의 실측값이다.
 """
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 import json
 from collections.abc import Iterable
@@ -12,10 +14,12 @@ from collections.abc import Iterable
 import pytest
 
 from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR, I18nBundle
+from pob_ai.web.item_clipboard_normalizer import poe2_property_value
 from pob_ai.web.locales.ja import POE2_CLIPBOARD_LABELS
 from pob_ai.web.locales.ja.clipboard import (
     BaseCandidate,
     JaDictionary,
+    UniqueBase,
     display_text,
     parse_clipboard,
 )
@@ -31,7 +35,7 @@ _CLASSES = {
     "ワンド": "Wands",
     "アミュレット": "Amulets",
 }
-# (영문 베이스, 클래스, 요구 레벨). 동명이인 레벨은 BaseItemTypes dropLevel 실측값이다.
+# (영문 베이스, 클래스, 요구 레벨). 동명이인 레벨은 PoB2 검증 levelReq 실측값이다.
 _BASES = [
     ("Ruby Ring", "Rings", 0),
     ("Two-Stone Ring", "Rings", 0),
@@ -57,8 +61,11 @@ _STATS = [
     ("Grants # Passive Skill Points", (1,)),
     ("Grants # Passive Skill Point", (1,)),
 ]
-# 옵션 이름(Mods.Name)은 번들에 없어 구성값이다.
-_AFFIXES = {"血に飢えた": frozenset({"Sanguine"}), "窯の": frozenset({"of the Kiln"})}
+# 옵션 이름(Mods.Name): Codex 서버 전용 ja 클립보드 사전의 실측값.
+_AFFIXES = {
+    ("Prefix", "血色良い"): frozenset({"Sanguine"}),
+    ("Suffix", "窯の"): frozenset({"of the Kiln"}),
+}
 
 
 def _fill(template: str, values: Iterable[int]) -> str:
@@ -96,12 +103,15 @@ def dictionary(bundle: dict[str, object], ja: dict[str, str]) -> JaDictionary:
     for en, item_class, level in _BASES:
         bases.setdefault(ja[en], set()).add(BaseCandidate(en, item_class, level))
     return JaDictionary(
-        item_classes=_CLASSES,
+        item_classes={ja: frozenset({en}) for ja, en in _CLASSES.items()},
         bases={k: frozenset(v) for k, v in bases.items()},
         uniques={ja[en]: frozenset({en}) for en in _UNIQUES},
         skills={gems["Spark"]: frozenset({"Spark"})},
         affix_names=_AFFIXES,
+        # 아이템 DB 실측: The Everlasting Gaze는 Azure Amulet 고유다.
+        unique_bases={"The Everlasting Gaze": frozenset({UniqueBase("Azure Amulet")})},
         stats=lambda text: frozenset(stats.get(text, ())),
+        property_value=poe2_property_value,
     )
 
 
@@ -161,7 +171,7 @@ def test_advanced_copy_headers(dictionary: JaDictionary, ja: dict[str, str]) -> 
     raw = (
         "アイテムクラス: 指輪\nレアリティ: レア\n破滅の輪\n" + ja["Ruby Ring"] + "\n"
         "--------\n{ 暗黙モッド }\n火耐性 +29%\n--------\n"
-        "{ プレフィックスモッド「血に飢えた」 (ティア: 6) — ライフ }\n最大ライフ +37\n"
+        "{ プレフィックスモッド「血色良い」 (ティア: 6) — ライフ }\n最大ライフ +37\n"
         "{ クラフト サフィックスモッド 「窯の」 (ティア: 5) — 火, 耐性 }\n火耐性 +23%"
     )
     assert _english(dictionary, raw) == (
@@ -300,6 +310,8 @@ def test_cannot_use_warning_is_dropped(
         ("装備条件：レベル 4" + "0" * 4300, "unknown", "unrecognized_property"),
         ("スキルを付与: レベル 10 謎のスキル", "unknown", "unrecognized_mod"),
         ("{ プレフィックスモッド「謎の」 (ティア: 1) }", "unknown", "unrecognized_mod"),
+        # 서픽스 이름을 프리픽스 자리에 쓰면 받지 않는다.
+        ("{ プレフィックスモッド「窯の」 (ティア: 1) }", "unknown", "unrecognized_mod"),
         ("2回冒涜できる", "unknown", "unrecognized_mod"),  # 장비 범위 밖 안내 줄
         # 결속 효과는 룬에서만 온다: 룬 표식이 없거나 다른 표식이면 막는다.
         ("絆 最大ライフが5%増加する", "unknown", "rune_conflict"),
@@ -334,7 +346,7 @@ def test_lines_it_cannot_settle_block_the_whole_copy(
         ("アイテムクラス: 指輪\n最大ライフ +37\n火耐性 +23%", "header_missing"),
         ("アイテムクラス: 謎\nレアリティ: レア\n名\nベース", "unrecognized_base"),
         (
-            "アイテムクラス: 指輪\nレアリティ: マジック\n血に飢えたルビーの指輪",
+            "アイテムクラス: 指輪\nレアリティ: マジック\n血色良いルビーの指輪",
             "unrecognized_base",
         ),
         (
@@ -398,7 +410,7 @@ def test_changed_level_requirements_do_not_pick_a_shared_base(
     (row,) = [r for r in templates if r["en"] == "+# reduced Level Requirement"]
     reduced = {_fill(row["text"], (10,)): "+10 reduced Level Requirement"}
     dictionary = JaDictionary(
-        item_classes=_CLASSES,
+        item_classes={ja: frozenset({en}) for ja, en in _CLASSES.items()},
         bases={
             ja["Ominous Gloves"]: frozenset(
                 {
@@ -410,7 +422,9 @@ def test_changed_level_requirements_do_not_pick_a_shared_base(
         uniques={},
         skills={},
         affix_names={},
+        unique_bases={},
         stats=lambda text: frozenset({reduced[text]} if text in reduced else ()),
+        property_value=poe2_property_value,
     )
     head = (
         "アイテムクラス: 手袋\nレアリティ: ノーマル\n"
@@ -423,3 +437,213 @@ def test_changed_level_requirements_do_not_pick_a_shared_base(
     assert result.english is None
     assert result.block_category == "unrecognized_base"
     assert result.lines[2].status == "ambiguous"
+
+
+def _wand(properties: str) -> str:
+    return (
+        "アイテムクラス: ワンド\nレアリティ: ノーマル\n名もなき杖\n--------\n"
+        + properties
+    )
+
+
+@pytest.mark.parametrize(
+    ("line", "english"),
+    [
+        # 원소 표식은 영문(fire/cold/lightning)으로 받는다(PL 1B 계약, 실물 확인 전).
+        # 표식은 라벨과 맞아야 한다.
+        (
+            "元素ダメージ: 24-48 (fire), 15-30 (cold), 2-55 (lightning) (augmented)",
+            "Elemental Damage: 24-48 (fire), 15-30 (cold), 2-55 (lightning) (augmented)",
+        ),
+        ("冷気ダメージ: 5-31 (cold)", "Cold Damage: 5-31 (cold)"),
+        ("混沌ダメージ: 7-12 (chaos)", "Chaos Damage: 7-12 (chaos)"),
+        ("物理ダメージ: 10-20 (augmented)", "Physical Damage: 10-20 (augmented)"),
+        ("ソケット: S S", "Sockets: S S"),
+        ("火ダメージ: 5-10 (cold)", None),  # 라벨과 다른 원소
+        ("物理ダメージ: 10-20, 30-40", None),  # 원소 피해만 여러 값을 가진다
+        ("ソケット: S-x", None),
+    ],
+)
+def test_property_values_follow_the_english_grammar(
+    ja: dict[str, str], line: str, english: str | None
+) -> None:
+    dictionary = JaDictionary(
+        item_classes={"ワンド": frozenset({"Wands"})},
+        bases={"名もなき杖": frozenset({BaseCandidate("Withered Wand", "Wands")})},
+        uniques={},
+        skills={},
+        affix_names={},
+        unique_bases={},
+        stats=lambda text: frozenset(),
+        property_value=poe2_property_value,
+    )
+    result = parse_clipboard(_wand(line), dictionary)
+    if english is None:
+        assert result.english is None
+        assert result.block_category == "unrecognized_property"
+    else:
+        assert result.english == (
+            "Item Class: Wands\nRarity: Normal\nWithered Wand\n--------\n" + english
+        )
+
+
+def test_copy_mode_is_reported_for_blocked_copies(
+    dictionary: JaDictionary, ja: dict[str, str]
+) -> None:
+    head = (
+        "アイテムクラス: 指輪\nレアリティ: レア\n破滅の輪\n"
+        + ja["Ruby Ring"]
+        + "\n--------\n"
+    )
+    plain = parse_clipboard(head + "最大ライフ +36", dictionary)
+    assert plain.english is None and plain.copy_mode == "basic"
+    for tail in ("最大ライフ +36(30-39)", "{ 暗黙モッド }\n最大ライフ +36"):
+        result = parse_clipboard(head + tail, dictionary)
+        assert result.english is None and result.copy_mode == "advanced"
+
+
+def test_a_note_inside_the_item_is_blocked(
+    dictionary: JaDictionary, ja: dict[str, str]
+) -> None:
+    raw = (
+        "アイテムクラス: 指輪\nレアリティ: ノーマル\n" + ja["Ruby Ring"] + "\n"
+        "--------\nメモ: ~price 3 chaos\n--------\n最大ライフ +37"
+    )
+    result = parse_clipboard(raw, dictionary)
+    assert result.english is None
+    assert result.block_category == "other"
+    assert result.lines[4].normalized is None
+
+
+def test_shared_item_class_names_and_unknown_base_levels(ja: dict[str, str]) -> None:
+    def build(classes: frozenset[str], levels: tuple[int | None, ...]) -> JaDictionary:
+        return JaDictionary(
+            item_classes={"手袋": classes},
+            bases={
+                ja["Ominous Gloves"]: frozenset(
+                    BaseCandidate(name, "Gloves", level)
+                    for name, level in zip(("Ominous Gloves", "Grim Gloves"), levels)
+                )
+            },
+            uniques={},
+            skills={},
+            affix_names={},
+            unique_bases={},
+            stats=lambda text: frozenset(),
+            property_value=poe2_property_value,
+        )
+
+    raw = (
+        "アイテムクラス: 手袋\nレアリティ: ノーマル\n" + ja["Ominous Gloves"] + "\n"
+        "--------\n装備条件：レベル 50"
+    )
+    shared = parse_clipboard(raw, build(frozenset({"Gloves", "Gauntlets"}), (45,)))
+    assert shared.english is None
+    assert shared.block_category == "unrecognized_base"
+    assert shared.lines[0].status == "ambiguous"
+    # 검증된 레벨이 없는 후보(None)는 레벨로 제외하지 않는다.
+    gloves = frozenset({"Gloves"})
+    assert parse_clipboard(raw, build(gloves, (None,))).english is not None
+    unknown = parse_clipboard(raw, build(gloves, (45, None)))
+    assert unknown.english is None and unknown.lines[2].status == "ambiguous"
+    assert "Ominous Gloves" in (
+        parse_clipboard(raw, build(gloves, (45, 65))).english or ""
+    )
+
+
+def test_same_english_bases_need_one_pob_id(ja: dict[str, str]) -> None:
+    """영문 이름이 같은 PoB 베이스가 여럿이면 ID 하나로 좁혀질 때만 받고 그 ID를 넘긴다."""
+    garb = "禁欲の衣"
+    dictionary = JaDictionary(
+        item_classes={"鎧": frozenset({"Body Armours"})},
+        bases={
+            garb: frozenset(
+                {
+                    BaseCandidate("Ascetic Garb", "Body Armours", 45, "Metadata/A"),
+                    BaseCandidate("Ascetic Garb", "Body Armours", 51, "Metadata/B"),
+                }
+            )
+        },
+        uniques={},
+        skills={},
+        affix_names={},
+        unique_bases={},
+        stats=lambda text: frozenset(),
+        property_value=poe2_property_value,
+    )
+    head = f"アイテムクラス: 鎧\nレアリティ: ノーマル\n{garb}\n--------\n"
+    settled = parse_clipboard(head + "装備条件：レベル 50", dictionary)
+    assert settled.english == (
+        "Item Class: Body Armours\nRarity: Normal\nAscetic Garb\n"
+        "Base Type Id: Metadata/A\n--------\nRequires: Level 50"
+    )
+    both = parse_clipboard(head + "装備条件：レベル 65", dictionary)
+    assert both.english is None
+    assert both.block_category == "unrecognized_base"
+    assert both.lines[2].status == "ambiguous"
+
+
+def test_a_unique_must_use_one_of_its_bases(
+    dictionary: JaDictionary, ja: dict[str, str]
+) -> None:
+    raw = (
+        "アイテムクラス: 指輪\nレアリティ: ユニーク\n"
+        + ja["The Everlasting Gaze"]
+        + "\n"
+        + ja["Ruby Ring"]
+        + "\n--------\nアイテムレベル: 80"
+    )
+    result = parse_clipboard(raw, dictionary)
+    assert result.english is None
+    assert result.block_category == "unrecognized_base"
+    assert result.lines[3].normalized is None
+    # 아이템 DB가 없으면 조합을 확인할 수 없으므로 맞는 베이스여도 받지 않는다.
+    unverified = replace(dictionary, unique_bases=None)
+    good = raw.replace(ja["Ruby Ring"], ja["Azure Amulet"]).replace(
+        "指輪", "アミュレット"
+    )
+    assert parse_clipboard(good, dictionary).english is not None
+    blocked = parse_clipboard(good, unverified)
+    assert blocked.english is None
+    assert blocked.block_category == "other"
+    assert "DB" in (blocked.lines[3].reason or "")
+
+
+def test_a_unique_base_variant_is_matched_by_its_pob_id() -> None:
+    """같은 영문 이름의 베이스는 고유가 밝힌 PoB ID로만 받는다(DB 실측: Thunderstep)."""
+    boots = "Metadata/Items/Armours/Boots/FourBootsDex4"
+    dictionary = JaDictionary(
+        item_classes={"靴": frozenset({"Boots"})},
+        bases={
+            "スタッドブーツ": frozenset(
+                {BaseCandidate("Studded Boots", "Boots", 28, boots)}
+            ),
+            "鋲付きのブーツ": frozenset(
+                {BaseCandidate("Studded Boots", "Boots", 54, boots + "Cruel")}
+            ),
+        },
+        uniques={"サンダーステップ": frozenset({"Thunderstep"})},
+        skills={},
+        affix_names={},
+        unique_bases={"Thunderstep": frozenset({UniqueBase("Studded Boots", boots)})},
+        stats=lambda text: frozenset(),
+        property_value=poe2_property_value,
+    )
+    head = "アイテムクラス: 靴\nレアリティ: ユニーク\nサンダーステップ\n"
+    assert parse_clipboard(head + "スタッドブーツ", dictionary).english == (
+        "Item Class: Boots\nRarity: Unique\nThunderstep\nStudded Boots"
+        + f"\nBase Type Id: {boots}"
+    )
+    cruel = parse_clipboard(head + "鋲付きのブーツ", dictionary)
+    assert cruel.english is None
+    assert cruel.block_category == "unrecognized_base"
+    assert cruel.lines[3].status == "unknown"
+    # 고유 쪽이 동명 베이스의 ID를 밝히지 않았으면 어느 것인지 모르므로 보류한다.
+    unclear = replace(
+        dictionary,
+        unique_bases={"Thunderstep": frozenset({UniqueBase("Studded Boots")})},
+    )
+    held = parse_clipboard(head + "スタッドブーツ", unclear)
+    assert held.english is None
+    assert held.block_category == "unrecognized_base"
+    assert held.lines[3].status == "ambiguous"

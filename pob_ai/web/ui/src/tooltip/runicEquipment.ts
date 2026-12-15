@@ -16,13 +16,15 @@ export type TooltipHeaderKind =
 export type TooltipHeaderLines = "single" | "double";
 
 // PoB2 src/Modules/ItemTools.lua getRuneforgedPrefix 기준:
-// 마법 접두사('특출난 룬벼림 루비 반지', 'Sanguine Runeforged Ruby Ring of the Kiln') 포함 지원.
-// Runefather's / 룬 아버지의는 화폐('룬 아버지의 합금')·고유명('룬 아버지의 눈') 오탐을 막기 위해
-// 실제 룬 장비 베이스(Grasping Mail / 탐욕스러운 사슬옷) 조합만 허용한다.
+// 마법 접두사('특출난 룬벼림 루비 반지', 'Sanguine Runeforged Ruby Ring of the Kiln')와
+// PoE 2 일본어 공식 접두사('ルーンマスターの…', 'ルーンフォージの…')를 포함 지원한다.
+// Runefather's / 룬 아버지의 / ルーンファーザーの는 화폐('룬 아버지의 합금' / 'ルーンファーザーの合金')·
+// 고유명('룬 아버지의 눈' / 'ルーンファザーの眼') 오탐을 막기 위해
+// 실제 룬 장비 베이스(Grasping Mail / 탐욕스러운 사슬옷 / グラスピングメイル) 조합만 허용한다.
 const RUNIC_GENERIC_RE =
-  /(?:^|\s)(?:Runemastered|Runeforged|룬숙련|룬벼림)\s+\S/i;
+  /(?:^|\s)(?:Runemastered|Runeforged|룬숙련|룬벼림)\s+\S|(?:^|\s)(?:ルーンマスターの|ルーンフォージの)\S/i;
 const RUNIC_FATHER_ARMOUR_RE =
-  /(?:^|\s)(?:Runefather's\s+Grasping\s+Mail|룬\s*아버지의\s+탐욕스러운\s+사슬옷)(?:\s|$)/i;
+  /(?:^|\s)(?:Runefather's\s+Grasping\s+Mail|룬\s*아버지의\s+탐욕스러운\s+사슬옷|ルーンファーザーのグラスピングメイル)(?:\s|$)/i;
 
 /** 장비 베이스명(또는 마법 전체명)이 PoE 2 룬 장비 베이스인지 판별한다. */
 export function isRunicEquipmentBase(baseName?: string | null): boolean {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { alignLocaleColumns, matchVariants, translationVariants } from '../scripts/ggpk/i18n.mjs';
+import { alignLocaleColumns, clipboardTables, matchVariants, translationVariants } from '../scripts/ggpk/i18n.mjs';
 
 test('DAT names follow IDs, not the order of translated rows', () => {
   const local = { Id: ['b', 'a'], Name: ['乙', '甲'], Optional: [] };
@@ -25,4 +25,34 @@ test('CSD conditions, quality, conversion and literal slot formats stay paired',
   const conflict = variants([row('甲'), row('乙')]);
   assert.deepEqual([...matchVariants(en, conflict, false)], []);
   assert.equal([...matchVariants(en, conflict, true)][0][1].text, '甲');
+});
+
+test('clipboard joins native rows without flattening homonyms or mixing unique name columns', () => {
+  const table = (en, local) => ({ count: Object.values(en)[0].length, en, local: { ...en, ...local } });
+  const classes = table({ Id: ['Gloves'], Name: ['Gloves'] }, { Name: ['手袋'] });
+  const bases = table({
+    Id: ['Metadata/1', 'Metadata/2'], Name: ['Grim Gloves', 'Ominous Gloves'], ItemClass: [0, 0],
+  }, { Name: ['不気味な手袋', '不気味な手袋'] });
+  const words = table({
+    Wordlist: [1, 6], HASH32: [50, 60], Text: ['Other', 'Kingsguard'], Text2: ['', 'The Biting Gale'],
+  }, { Text2: ['', '凍てつく旋風'] });
+  const stash = { rowCount: 1, values: { WordsKey: [1], IsAlternateArt: [false] } };
+  const mods = table({
+    Id: ['a', 'b', 'c', 'd'], Name: ['Sanguine', 'of the Kiln', 'TBD', 'Other'], GenerationType: [1, 2, 1, 3],
+  }, { Name: ['血色良い', '窯の', 'TBD', '他'] });
+  const extract = () => clipboardTables(bases, classes, words, stash, mods, s => s.trim());
+  const data = extract();
+  assert.deepEqual(data.baseCandidates.map(r => [r.id, r.ja, r.itemClass]), [
+    ['Metadata/1', '不気味な手袋', 'Gloves'], ['Metadata/2', '不気味な手袋', 'Gloves'],
+  ]);
+  assert.deepEqual(data.uniqueWords, [{ en: 'The Biting Gale', ja: '凍てつく旋風', inStash: true }]);
+  assert.deepEqual(data.affixNames, [
+    { id: 'a', en: 'Sanguine', ja: '血色良い', type: 'Prefix' },
+    { id: 'b', en: 'of the Kiln', ja: '窯の', type: 'Suffix' },
+  ]);
+  words.local.HASH32 = [50, 70];
+  assert.throws(extract, /mismatched identity/);
+  words.local.HASH32 = words.en.HASH32;
+  mods.local.GenerationType = [2, 2, 1, 3];
+  assert.throws(extract, /generation type mismatch/);
 });

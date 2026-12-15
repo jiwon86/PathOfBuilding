@@ -24,6 +24,72 @@ export function alignLocaleColumns(table, english, translated, count) {
   }
 }
 
+// Clipboard lookup is a relation, not the UI's single translation per name.
+// Keep native IDs until the producer has joined the matching PoB revision.
+export function clipboardTables(bases, classes, words, stash, mods, cleanText) {
+  for (const [table, columns] of [
+    [bases, ['Name', 'ItemClass']], [classes, ['Name']], [words, ['HASH32', 'Text', 'Text2']],
+    [mods, ['Name', 'GenerationType']],
+  ]) {
+    for (const column of columns) {
+      if (!table.count || table.en[column].length !== table.count || table.local[column].length !== table.count) {
+        throw new Error(`Missing clipboard column: ${column}`);
+      }
+    }
+  }
+  const pair = (table, i, column = 'Name') => ({
+    en: cleanText(table.en[column][i]),
+    ja: cleanText(table.local[column][i]),
+  });
+  const itemClasses = [];
+  for (let i = 0; i < classes.count; i++) {
+    const names = pair(classes, i);
+    if (names.en && names.ja) itemClasses.push({ id: classes.en.Id[i], ...names });
+  }
+  const baseCandidates = [];
+  for (let i = 0; i < bases.count; i++) {
+    const names = pair(bases, i);
+    if (!names.en || !names.ja) continue;
+    const index = bases.en.ItemClass[i];
+    if (!classes.en.Id[index]) throw new Error(`Unknown ItemClass for ${bases.en.Id[i]}`);
+    baseCandidates.push({
+      id: bases.en.Id[i], ...names, itemClass: cleanText(classes.en.Name[index]) || null,
+    });
+  }
+  // Wordlist 6 also contains unused names. Require a live stash entry or an
+  // exact match in the PoB unique index (joined by the Python compiler).
+  const slots = new Set();
+  for (let i = 0; i < stash.rowCount; i++) {
+    if (stash.values.IsAlternateArt[i]) continue;
+    const index = stash.values.WordsKey[i];
+    if (words.en.Wordlist[index] === 6) slots.add(index);
+  }
+  if (!slots.size) throw new Error('Missing unique stash words');
+  const uniqueWords = [];
+  for (let i = 0; i < words.count; i++) {
+    if (words.en.Wordlist[i] !== 6) continue;
+    if (words.en.HASH32[i] !== words.local.HASH32[i]) {
+      throw new Error(`Words: mismatched identity at row ${i}`);
+    }
+    // Text and Text2 can name different items. Never pair across these columns.
+    const names = pair(words, i, words.en.Text2[i] ? 'Text2' : 'Text');
+    if (names.en && names.ja) uniqueWords.push({ ...names, inStash: slots.has(i) });
+  }
+  const affixNames = [];
+  for (let i = 0; i < mods.count; i++) {
+    const type = mods.en.GenerationType[i];
+    if (type !== 1 && type !== 2) continue;
+    if (type !== mods.local.GenerationType[i]) {
+      throw new Error(`Mods: generation type mismatch for ${mods.en.Id[i]}`);
+    }
+    const names = pair(mods, i);
+    if (names.en && names.ja && names.en !== 'TBD') {
+      affixNames.push({ id: mods.en.Id[i], ...names, type: type === 1 ? 'Prefix' : 'Suffix' });
+    }
+  }
+  return { itemClasses, baseCandidates, uniqueWords, affixNames };
+}
+
 export function translationVariants(rows, statCount, game) {
   return rows.filter(row => !/\btable_only\b/.test(row.prefix)).map(row => {
     const conditions = row.prefix.split(/\s+/).slice(0, statCount).join(' ');

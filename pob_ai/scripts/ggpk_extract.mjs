@@ -6,7 +6,7 @@ import {
   loadDatRuntime, parseCsdBlocks, readDatTable, SchemaMismatchError,
 } from './ggpk/lib.mjs';
 
-import { alignLocaleColumns, matchVariants, translationVariants } from './ggpk/i18n.mjs';
+import { alignLocaleColumns, clipboardTables, matchVariants, translationVariants } from './ggpk/i18n.mjs';
 
 const BOOLEAN_FLAGS = new Set(['allow-trailing-columns']);
 
@@ -130,6 +130,7 @@ try {
   const loader = await FileLoader.create(rawLoader);
   const englishTables = new Map();
   const nativeSkillStatPaths = new Set();
+  const includeClipboard = game === 'poe2' && locales.some(locale => locale.code === 'ja');
 
   async function readColumns(table, columns, folder) {
     const found = await readDatTable(loader, dat, game, table, folder);
@@ -299,8 +300,11 @@ try {
     }
 
     // 3. BaseItemTypes, ItemClasses, Words
+    let clipboard;
     {
-      const bit = await readPairedColumns('BaseItemTypes', ['Id', 'Name']);
+      const baseColumns = ['Id', 'Name'];
+      if (includeClipboard) baseColumns.push('ItemClass');
+      const bit = await readPairedColumns('BaseItemTypes', baseColumns);
       for (let i = 0; i < bit.count; i++) {
         const en = cleanText(bit.en.Name[i]);
         const translated = cleanText(bit.local.Name[i]);
@@ -319,7 +323,18 @@ try {
       }
       const ic = await readPairedColumns('ItemClasses', ['Name']);
       for (let i = 0; i < ic.count; i++) addPair(items, ic.en.Name[i], ic.local.Name[i]);
-      const words = await readPairedColumns('Words', ['Wordlist', 'Text', 'Text2']);
+      const wordColumns = ['Wordlist', 'Text', 'Text2'];
+      if (includeClipboard) wordColumns.push('HASH32');
+      const words = await readPairedColumns('Words', wordColumns);
+      if (includeClipboard && code === 'ja') {
+        const mods = await readPairedColumns('Mods', ['Id', 'Name', 'GenerationType']);
+        const stash = await readColumns('UniqueStashLayout', ['WordsKey', 'IsAlternateArt'], '');
+        if (!stash || !stash.values.WordsKey.length || !stash.values.IsAlternateArt.length) {
+          throw new Error('Missing UniqueStashLayout columns');
+        }
+        tableCounts.UniqueStashLayout = stash.rowCount;
+        clipboard = clipboardTables(bit, ic, words, stash, mods, cleanText);
+      }
       for (let i = 0; i < words.count; i++) {
         addPair(items, words.en.Text[i], words.local.Text[i]);
         if (words.en.Text2[i]) addPair(items, words.en.Text2[i], words.local.Text2[i]);
@@ -399,7 +414,7 @@ try {
     return {
       code, csdLang, legacy, hasText, tableCounts, warnings, csdBlocks: 0, statMetadata: [],
       nodesById, nodeNames, classes, gems, items, exactPairs, statPairs, keywordStats,
-      flavourPairs, keywords,
+      flavourPairs, keywords, clipboard,
     };
   }
 
@@ -519,6 +534,7 @@ try {
       ...(legacy && cdn && game === 'poe2' ? { keywordStats } : {}),
       flavourPairs,
       ...(legacy ? { keywords } : { statMetadata }),
+      ...(dict.clipboard ? { clipboard: dict.clipboard } : {}),
     };
     totals[code] = {
       nodesById: Object.keys(nodesById).length,

@@ -109,6 +109,7 @@ _RARITIES = {
 # 일본어 속성 라벨 → 영문 클립보드 라벨(PoE 2 영문 ClientStrings 표시 글자).
 _PROPERTIES = {
     _label("ItemDisplayStringItemLevel"): "Item Level",
+    _label("ItemDisplayStringSockets"): "Sockets",
     _label("Quality"): "Quality",
     _label("ItemDisplayArmourArmour"): "Armour",
     _label("ItemDisplayArmourEvasionRating"): "Evasion Rating",
@@ -145,11 +146,8 @@ _FLAGS = {
 }
 _SEPARATOR = "--------"
 _LABELLED = re.compile(r"([^:：]{1,40})[:：]\s*(.*)")
-_NUMBER = r"[+-]?[0-9]+(?:\.[0-9]+)?%?"
-_PROPERTY_VALUE = re.compile(
-    rf"{_NUMBER}(?:-{_NUMBER})?(?:,\s*{_NUMBER}(?:-{_NUMBER})?)*(?: \(augmented\))?"
-)
-_SOCKETS = re.compile(r"[A-Z](?:[ -][A-Z])*")
+# 고급 복사(Ctrl+Alt+C)의 옵션 값 뒤 굴림 범위. 예: "+37(30-39)".
+_INLINE_RANGE = re.compile(r"(?<=[0-9])\(-?[0-9.]+-[0-9.]+\)")
 # 숫자는 4자리까지만 받는다(거대한 숫자 문자열로 int 변환이 터지지 않게).
 _REQUIREMENT_PART = re.compile(
     r"(?:(\D+?)\s*([0-9]{1,4})|([0-9]{1,4})\s*(\D+?))(?: \((augmented|unmet)\))?"
@@ -239,25 +237,48 @@ class BaseCandidate:
 
     name: str
     item_class: str  # 영문 클립보드 Item Class 값 (예: Gloves)
-    level: int = 0  # 베이스 요구 레벨
+    # 검증된 베이스 요구 레벨. 모르면 None이고, 그 후보는 레벨로 제외하지 않는다.
+    level: int | None = None
+    # 같은 영문 이름의 PoB 베이스가 여럿일 때만 그 PoB 베이스 ID(Metadata/...).
+    # PoB는 이 줄(Base Type Id)로 동명 베이스를 정확히 고른다.
+    base_id: str | None = None
+
+
+@dataclass(frozen=True)
+class UniqueBase:
+    """고유 아이템이 쓰는 베이스 하나. 같은 영문 이름의 PoB 베이스가 여럿이면 그 ID."""
+
+    name: str
+    base_id: str | None = None
 
 
 @dataclass(frozen=True)
 class JaDictionary:
     """문법이 쓰는 일본어 → 영문 사전. 값이 둘 이상이면 동명이인이다."""
 
-    item_classes: Mapping[str, str]
+    item_classes: Mapping[str, frozenset[str]]
     bases: Mapping[str, frozenset[BaseCandidate]]
     uniques: Mapping[str, frozenset[str]]
     skills: Mapping[str, frozenset[str]]
-    affix_names: Mapping[str, frozenset[str]]
+    # (Prefix|Suffix, 일본어 옵션 이름) → 영문 이름. 같은 이름의 다른 위치 옵션과 섞지 않는다.
+    affix_names: Mapping[tuple[str, str], frozenset[str]]
+    # 영문 고유 이름 → 그 고유가 쓰는 베이스(변형·베이스 변형 포함). 아이템 DB가 없어
+    # 확인할 수 없으면 None이고, 그때 고유 아이템은 받지 않는다.
+    unique_bases: Mapping[str, frozenset[UniqueBase]] | None
     stats: Callable[[str], frozenset[str]]
+    # 영문 속성 라벨과 값 → 정규화한 영문 값(받을 수 없으면 None). 값 문법(피해 범위·원소
+    # 표식·(augmented)·소켓 문자)은 언어와 무관해 정규화기의 영문 규칙을 주입받는다.
+    property_value: Callable[[str, str], str | None]
+
+
+CopyMode = Literal["advanced", "basic"]
 
 
 @dataclass(frozen=True)
 class JaClipboardResult:
     lines: tuple[JaLine, ...]
     block_category: str | None
+    copy_mode: CopyMode
 
     @property
     def english(self) -> str | None:
@@ -290,6 +311,7 @@ class _JaItem:
         # 요구 레벨이 옵션으로 바뀌었으면 보고된 레벨로 동명이인을 가르지 않는다.
         self.level_adjusted = False
         self.seen: set[str] = set()
+        self.unique: str | None = None
 
     def set(self, i: int, english: str) -> None:
         self.lines[i] = JaLine(self.raw[i], english)
@@ -308,7 +330,12 @@ class _JaItem:
             line.normalized is None for line in self.lines
         ):
             self.category = "other"
-        return JaClipboardResult(tuple(self.lines), self.category)
+        advanced = any(
+            _ADVANCED.fullmatch(s.strip()) or _INLINE_RANGE.search(s) for s in self.raw
+        )
+        return JaClipboardResult(
+            tuple(self.lines), self.category, "advanced" if advanced else "basic"
+        )
 
     def parse(self) -> JaClipboardResult:
         indices = [i for i, s in enumerate(self.raw) if s.strip()]
@@ -355,10 +382,18 @@ class _JaItem:
         if not match or match[1].strip() != _label("ItemDisplayStringClass"):
             self.hold(i, "아이템 클래스 줄이 없습니다", category="header_missing")
             return False
-        english = self.d.item_classes.get(match[2].strip())
-        if english is None:
-            self.hold(i, "아이템 클래스를 알 수 없습니다", category="unrecognized_base")
+        names = self.d.item_classes.get(match[2].strip(), frozenset())
+        if len(names) != 1:
+            self.hold(
+                i,
+                "아이템 클래스가 여럿과 겹칩니다"
+                if names
+                else "아이템 클래스를 알 수 없습니다",
+                category="unrecognized_base",
+                ambiguous=bool(names),
+            )
             return False
+        (english,) = names
         self.item_class = english
         self.set(i, "Item Class: " + english)
         return True
@@ -384,6 +419,7 @@ class _JaItem:
             # 무작위 희귀 이름은 능력치와 무관하고 원문에 남는다.
             self.set(i, "Rare Item")
         elif english := _single(self.d.uniques.get(name)):
+            self.unique = english
             self.set(i, english)
         else:
             self.hold(
@@ -408,18 +444,51 @@ class _JaItem:
         # 남은 후보가 둘 이상이면 고르지 않는다.
         if len(candidates) > 1 and self.level is not None and not self.level_adjusted:
             level = self.level
-            candidates = {c for c in candidates if c.level <= level}
+            candidates = {c for c in candidates if c.level is None or c.level <= level}
         names = {c.name for c in candidates}
-        if len(names) == 1:
-            english = names.pop()
-            self.set(i, "Superior " + english if superior else english)
-        else:
+        # 같은 영문 이름이라도 PoB 베이스가 여럿이면(능력치·요구치가 다를 수 있다) 하나로
+        # 좁혀질 때만 받는다. 좁혀지지 않으면 PoB가 임의로 고르므로 막는다.
+        ids = {c.base_id for c in candidates}
+        if len(names) != 1 or len(ids) != 1:
             self.hold(
                 i,
                 "아이템 클래스·요구 레벨로 베이스를 확정할 수 없습니다",
                 category="unrecognized_base",
-                ambiguous=len(names) > 1,
+                ambiguous=len(candidates) > 1,
             )
+            return
+        english = names.pop()
+        (base_id,) = ids
+        if self.unique is not None and not self.unique_base(i, english, base_id):
+            return
+        text = "Superior " + english if superior else english
+        self.set(i, text if base_id is None else f"{text}\nBase Type Id: {base_id}")
+
+    def unique_base(self, i: int, english: str, base_id: str | None) -> bool:
+        """고유 아이템이 그 베이스(동명 베이스면 그 ID)를 쓰는지 확인하고, 아니면 막는다."""
+        if self.d.unique_bases is None:
+            self.hold(i, "아이템 DB가 없어 고유 아이템의 베이스를 확인할 수 없습니다")
+            return False
+        allowed = self.d.unique_bases.get(self.unique or "", frozenset())
+        if base_id is None:
+            # 영문 이름이 PoB 베이스 하나뿐이면 이름으로 충분하다.
+            if any(base.name == english for base in allowed):
+                return True
+        elif UniqueBase(english, base_id) in allowed:
+            return True
+        elif UniqueBase(english, None) in allowed:
+            # 고유 쪽이 동명 베이스 중 어느 것인지 밝히지 않았다.
+            self.hold(
+                i,
+                "고유 아이템이 동명 베이스 중 어느 것을 쓰는지 확인할 수 없습니다",
+                category="unrecognized_base",
+                ambiguous=True,
+            )
+            return False
+        self.hold(
+            i, "고유 아이템이 쓰지 않는 베이스입니다", category="unrecognized_base"
+        )
+        return False
 
     def parse_line(self, i: int, text: str) -> None:
         if text == _SEPARATOR:
@@ -442,26 +511,17 @@ class _JaItem:
     def labelled(self, i: int, label: str, value: str) -> bool:
         """알려진 라벨 줄이면 처리하고 True. 모르는 라벨은 옵션 줄로 넘긴다."""
         if label == _label("ItemDisplayStringNote"):
-            # 가격 메모는 사용자가 쓴 글자 그대로 둔다.
-            self.set(i, "Note: " + value)
+            # 정규화기가 마지막 구역의 가격 메모(~price/~b/o)만 떼어 낸다. 여기까지 온
+            # 메모는 아이템 본문 중간이나 가격이 아닌 글이라 한국어 경로처럼 막는다.
+            self.hold(i, "가격 메모는 마지막 구역에서만 받습니다", category="other")
         elif label == _REQUIRES:
             self.requirements(i, value)
-        elif label in self.seen and (
-            label in _PROPERTIES or label == _label("ItemDisplayStringSockets")
-        ):
+        elif label in self.seen and label in _PROPERTIES:
             self.hold(i, "속성이 두 번 나옵니다", category="unrecognized_property")
-        elif label == _label("ItemDisplayStringSockets"):
-            self.seen.add(label)
-            if _SOCKETS.fullmatch(value):
-                self.set(i, "Sockets: " + value)
-            else:
-                self.hold(
-                    i, "소켓 값을 읽을 수 없습니다", category="unrecognized_property"
-                )
         elif english := _PROPERTIES.get(label):
             self.seen.add(label)
-            if _PROPERTY_VALUE.fullmatch(value):
-                self.set(i, f"{english}: {value}")
+            if (canonical := self.d.property_value(english, value)) is not None:
+                self.set(i, f"{english}: {canonical}")
             else:
                 self.hold(
                     i, "속성 값을 읽을 수 없습니다", category="unrecognized_property"
@@ -519,7 +579,8 @@ class _JaItem:
         words = [_ADVANCED_ENGLISH[origin]] if origin else []
         words.append(_ADVANCED_ENGLISH[named or plain])
         if affix is not None:
-            english = _single(self.d.affix_names.get(affix))
+            kind = _ADVANCED_ENGLISH[named].split()[0]
+            english = _single(self.d.affix_names.get((kind, affix)))
             if english is None:
                 self.hold(
                     i, "옵션 이름을 확정할 수 없습니다", category="unrecognized_mod"

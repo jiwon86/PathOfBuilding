@@ -33,6 +33,7 @@ from .localization_io import DEFAULT_I18N_CACHE
 CDNLocale = Literal["ja"]
 CDN_LOCALES: tuple[CDNLocale, ...] = get_args(CDNLocale)
 BundleKind = Literal["ko", "keywords", "config-i18n"] | CDNLocale
+_FileKind = BundleKind | Literal["ja-clipboard"]
 DEFAULT_BUNDLE_DIR = Path(__file__).resolve().parent / "data" / "i18n"
 _FORMAT = 1
 _GAMES: tuple[GameId, ...] = ("poe1", "poe2")
@@ -66,7 +67,7 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _bundle_filename(game: GameId, kind: BundleKind) -> str:
+def _bundle_filename(game: GameId, kind: _FileKind) -> str:
     return f"{game}-{kind}.json.gz"
 
 
@@ -91,7 +92,7 @@ class DictionaryPayload:
 
 
 def _read_dictionary(
-    directory: Path, game: GameId, kind: BundleKind, record: dict[str, Any]
+    directory: Path, game: GameId, kind: _FileKind, record: dict[str, Any]
 ) -> tuple[DictionaryPayload, dict[str, Any]]:
     filename = _bundle_filename(game, kind)
     file = record["dictionaries"][kind]
@@ -160,6 +161,77 @@ def _valid_locale_data(data: dict[str, Any], lang: CDNLocale) -> bool:
     )
 
 
+def clipboard_coverage(data: dict[str, Any]) -> dict[str, int]:
+    counts = {
+        field: len(data[field])
+        for field in ("itemClasses", "baseCandidates", "uniques", "affixNames")
+    }
+    counts["verifiedBaseLevels"] = sum(
+        row["levelReq"] is not None for row in data["baseCandidates"]
+    )
+    return counts
+
+
+def _valid_clipboard_data(
+    data: dict[str, Any], public: dict[str, Any], record: dict[str, Any]
+) -> bool:
+    def text(value: Any) -> bool:
+        return (
+            isinstance(value, str)
+            and bool(value.strip())
+            and not re.search(r"[\x00-\x1f\ufffd]", value)
+        )
+
+    if (
+        data.get("format") != 1
+        or data.get("lang") != "ja"
+        or data.get("sources") != ["ggg-cdn", "pob2"]
+        or data.get("unavailableSources") != []
+        or data.get("localeSha256") != public["sha256"]
+        or not re.fullmatch(r"[0-9a-f]{40}", data.get("sourceRevision", ""))
+        or data["sourceRevision"] != record["sourceRevision"]
+        or not text(data.get("pobVersion"))
+        or data["pobVersion"] != record["pobVersion"]
+        or any(
+            data.get(key) != record[key] or record[key] != public[key]
+            for key in ("cdnVersion", "indexSha256", "schemaVersion")
+        )
+    ):
+        return False
+    for field in ("itemClasses", "baseCandidates", "uniques", "affixNames"):
+        rows = data.get(field)
+        if not isinstance(rows, list) or not rows:
+            return False
+        ids: set[str] = set()
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not text(row.get("en"))
+                or not text(row.get("ja"))
+            ):
+                return False
+            if field != "uniques":
+                if not text(row.get("id")) or row["id"] in ids:
+                    return False
+                ids.add(row["id"])
+            if field == "affixNames" and row.get("type") not in ("Prefix", "Suffix"):
+                return False
+    classes = {row["en"] for row in data["itemClasses"]}
+    for base in data["baseCandidates"]:
+        level = base["levelReq"]
+        if (
+            not base["id"].startswith("Metadata/")
+            or (base["itemClass"] is not None and base["itemClass"] not in classes)
+            or (
+                level is not None
+                and (type(level) is not int or level < 0 or not base["itemClass"])
+            )
+        ):
+            return False
+    counts = clipboard_coverage(data)
+    return counts["verifiedBaseLevels"] > 0 and counts == record["coverage"]
+
+
 _LOAD_ERRORS = (
     OSError,
     EOFError,
@@ -178,6 +250,15 @@ def load_locale_bundle(
     trees: Mapping[GameId, str] | None = None,
 ) -> dict[GameId, DictionaryPayload]:
     """Validate a staged locale release or check it against the installed game trees."""
+    return _load_locale_release(directory, lang, trees=trees)[0]
+
+
+def _load_locale_release(
+    directory: Path,
+    lang: CDNLocale,
+    *,
+    trees: Mapping[GameId, str] | None = None,
+) -> tuple[dict[GameId, DictionaryPayload], dict[GameId, DictionaryPayload]]:
     if not is_cdn_locale(lang):
         raise I18nBundleError(f"Unknown dictionary locale: {lang}")
     path = directory / f"manifest-{lang}.json"
@@ -188,7 +269,8 @@ def load_locale_bundle(
         games = manifest["games"]
         if not isinstance(games, dict) or not games or games.keys() - set(_GAMES):
             raise I18nBundleError(f"Invalid games in {path.name}")
-        result = {}
+        result: dict[GameId, DictionaryPayload] = {}
+        clipboards: dict[GameId, DictionaryPayload] = {}
         for game in _GAMES:
             if game not in games:
                 continue
@@ -203,35 +285,90 @@ def load_locale_bundle(
             if not _valid_locale_data(data, lang):
                 raise I18nBundleError(f"Invalid locale dictionary: {filename}")
             result[game] = payload
-        return result
+            # Older releases have no clipboard. A declared companion is mandatory
+            # and must match this exact public dictionary, even on a partial sync.
+            files = record["dictionaries"]
+            if "ja-clipboard" in files:
+                if (game, lang) != ("poe2", "ja"):
+                    raise I18nBundleError(f"Unexpected clipboard for {filename}")
+                extra, metadata = _read_dictionary(
+                    directory, game, "ja-clipboard", record
+                )
+                if not _valid_clipboard_data(
+                    metadata, files[lang], files["ja-clipboard"]
+                ):
+                    raise I18nBundleError(
+                        f"Invalid clipboard dictionary for {filename}"
+                    )
+                clipboards[game] = extra
+        return result, clipboards
     except I18nBundleError:
         raise
     except _LOAD_ERRORS as exc:
         raise I18nBundleError(f"Unable to load {path}: {exc}") from exc
 
 
-@lru_cache(maxsize=len(CDN_LOCALES))
-def _default_locale_bundle(
+def _installed_locale(
+    directory: Path,
     lang: CDNLocale,
-) -> tuple[dict[GameId, str], dict[GameId, DictionaryPayload]]:
+) -> tuple[
+    dict[GameId, str], dict[GameId, DictionaryPayload], dict[GameId, DictionaryPayload]
+]:
     """Live Korean catalog mode needs only the shipped CDN dictionaries."""
-    if not (DEFAULT_BUNDLE_DIR / f"manifest-{lang}.json").exists():
-        return {}, {}
-    path = DEFAULT_BUNDLE_DIR / "manifest.json"
+    if not is_cdn_locale(lang):
+        raise I18nBundleError(f"Unknown dictionary locale: {lang}")
+    if not (directory / f"manifest-{lang}.json").exists():
+        return {}, {}, {}
+    path = directory / "manifest.json"
     try:
         manifest = json.loads(path.read_bytes())
         if not isinstance(manifest, dict) or manifest.get("format") != _FORMAT:
             raise I18nBundleError("Unsupported i18n bundle manifest")
         games = manifest["games"]
-        trees = {game: games[game]["treeVersion"] for game in _GAMES}
+        dictionaries, clipboards = _load_locale_release(directory, lang)
+        trees = {game: games[game]["treeVersion"] for game in dictionaries}
+    except I18nBundleError:
+        raise
     except _LOAD_ERRORS as exc:
         raise I18nBundleError(f"Unable to load {path}: {exc}") from exc
-    return trees, load_locale_bundle(DEFAULT_BUNDLE_DIR, lang)
+    return trees, dictionaries, clipboards
+
+
+@lru_cache(maxsize=len(CDN_LOCALES))
+def _default_locale_bundle(
+    lang: CDNLocale,
+) -> tuple[
+    dict[GameId, str], dict[GameId, DictionaryPayload], dict[GameId, DictionaryPayload]
+]:
+    return _installed_locale(DEFAULT_BUNDLE_DIR, lang)
 
 
 def default_locale_dictionary(game: GameId, lang: CDNLocale) -> DictionaryPayload:
-    trees, dictionaries = _default_locale_bundle(lang)
+    trees, dictionaries, _ = _default_locale_bundle(lang)
     return dictionaries[game].for_tree(trees[game])
+
+
+def _clipboard_data(
+    game: GameId,
+    lang: CDNLocale,
+    payload: DictionaryPayload | None,
+    trees: Mapping[GameId, str],
+) -> dict[str, Any]:
+    if payload is None:
+        raise I18nBundleError(f"Missing clipboard dictionary for {game}/{lang}")
+    return json.loads(payload.for_tree(trees[game]).raw)
+
+
+def load_clipboard_dictionary(
+    game: GameId, lang: CDNLocale, *, directory: Path = DEFAULT_BUNDLE_DIR
+) -> dict[str, Any]:
+    """Read a validated server-only dictionary without loading Korean catalogues."""
+    trees, _, clipboards = (
+        _default_locale_bundle(lang)
+        if directory == DEFAULT_BUNDLE_DIR
+        else _installed_locale(directory, lang)
+    )
+    return _clipboard_data(game, lang, clipboards.get(game), trees)
 
 
 class I18nBundle:
@@ -243,6 +380,7 @@ class I18nBundle:
             if not isinstance(manifest, dict) or manifest.get("format") != _FORMAT:
                 raise I18nBundleError("Unsupported i18n bundle manifest")
             self._dictionaries: dict[tuple[GameId, BundleKind], DictionaryPayload] = {}
+            self._clipboards: dict[tuple[GameId, CDNLocale], DictionaryPayload] = {}
             self._class_names: dict[GameId, dict[str, str]] = {}
             self._item_names: dict[GameId, dict[str, str]] = {}
             self._trees: dict[GameId, str] = {}
@@ -293,8 +431,11 @@ class I18nBundle:
                 if (directory / f"manifest-{lang}.json").exists():
                     # KO refreshes may advance the tree before a CDN locale is rebuilt.
                     # Validate the artifacts now and reject stale trees only on access.
-                    for game, payload in load_locale_bundle(directory, lang).items():
+                    public, clipboards = _load_locale_release(directory, lang)
+                    for game, payload in public.items():
                         self._dictionaries[game, lang] = payload
+                    for game, payload in clipboards.items():
+                        self._clipboards[game, lang] = payload
         except I18nBundleError:
             raise
         except _LOAD_ERRORS as exc:
@@ -304,6 +445,11 @@ class I18nBundle:
 
     def dictionary(self, game: GameId, kind: BundleKind) -> DictionaryPayload:
         return self._dictionaries[game, kind].for_tree(self._trees[game])
+
+    def clipboard_dictionary(self, game: GameId, lang: CDNLocale) -> dict[str, Any]:
+        return _clipboard_data(
+            game, lang, self._clipboards.get((game, lang)), self._trees
+        )
 
     def body(self, game: GameId, kind: BundleKind) -> bytes:
         """Return pre-serialized JSON, avoiding large per-request encodes."""

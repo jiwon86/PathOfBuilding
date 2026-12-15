@@ -121,7 +121,7 @@ def test_every_unregistered_header_is_detected() -> None:
 
 
 def test_clipboard_locales_all_have_a_grammar() -> None:
-    assert set(supported_locales("clipboard")) <= CLIPBOARD_GRAMMARS
+    assert set(supported_locales("clipboard")) <= CLIPBOARD_GRAMMARS.keys()
     assert {"en", "ko"} <= set(supported_locales("clipboard"))
 
 

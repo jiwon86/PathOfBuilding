@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import chain
@@ -11,13 +11,23 @@ import json
 from pathlib import Path
 import re
 from threading import Lock
-from typing import Any
+from types import MappingProxyType
+from typing import Any, TypeVar
 
 from pob_ai.games import GameId
 
 from .db_store import DbStore, DbUnavailableError
 from .i18n_bundle import DEFAULT_BUNDLE_DIR, I18nBundle
 from .item_flavour import lookup_unique_flavour
+from .locales.ja.clipboard import (
+    POE2_CLIPBOARD_LABELS as _JA_LABELS,
+    BaseCandidate,
+    JaClipboardResult,
+    JaDictionary,
+    UniqueBase,
+    display_text,
+    parse_clipboard as parse_ja_clipboard,
+)
 from .locales.registry import (
     REGISTERED_LOCALES,
     UNREGISTERED_CLIPBOARD_HEADERS,
@@ -29,9 +39,15 @@ from .pobbin import WebInputError
 NORMALIZER_RELEASE = "norm-" + sha256(Path(__file__).read_bytes()).hexdigest()[:12]
 
 _HANGUL = re.compile("[가-힣ㄱ-ㅎㅏ-ㅣ]")
-# 이 모듈이 문법을 가진 클립보드 언어. 레지스트리가 다른 언어의 클립보드를
-# 열려면 그 언어의 문법을 먼저 여기에 더해야 한다.
-CLIPBOARD_GRAMMARS = frozenset({"en", "ko"})
+# 이 모듈이 문법을 가진 클립보드 언어와 게임. 레지스트리가 다른 언어의 클립보드를
+# 열려면 그 언어의 문법을 먼저 여기에 더해야 한다. 일본어 문법은 PoE 2 장비만 읽는다.
+CLIPBOARD_GRAMMARS: Mapping[str, frozenset[GameId]] = MappingProxyType(
+    {
+        "en": frozenset({"poe1", "poe2"}),
+        "ko": frozenset({"poe1", "poe2"}),
+        "ja": frozenset({"poe2"}),
+    }
+)
 
 
 def _header_languages() -> dict[str, str]:
@@ -201,7 +217,9 @@ _POE2_QUIVER_MANA_ROLL = re.compile(
 _UNSCALABLE = re.compile(r"\s+[—-]\s+(?:변경이 불가능한 값|Unscalable Value)$", re.I)
 # Public stash prices are metadata only in their own final clipboard section.
 _PRICE_SECTION = re.compile(
-    r"\r?\n--------\r?\n(?:메모|Note):[ \t]*~(?:b/o|price)[ \t]+"
+    r"\r?\n--------\r?\n(?:메모|Note|"
+    + re.escape(display_text(_JA_LABELS["ItemDisplayStringNote"]))
+    + r"):[ \t]*~(?:b/o|price)[ \t]+"
     r"[0-9]+(?:\.[0-9]+|/[1-9][0-9]*)?[ \t]+[A-Za-z][A-Za-z0-9-]*[ \t]*"
     r"(?:\r?\n[ \t]*)*\Z"
 )
@@ -383,6 +401,19 @@ def _property_value(label: str, raw: str, *, game: GameId, kind: str) -> str | N
     return value + suffix if re.fullmatch(rf"\+?{_NUM}%?", value) else None
 
 
+def poe2_property_value(label: str, value: str) -> str | None:
+    """PoE 2 영문 속성 라벨의 값을 정규화한다. 받을 수 없는 값이면 None.
+
+    값 문법(피해 범위·원소 표식·(augmented)·소켓 문자)은 클라이언트 언어와 무관해
+    다른 언어 문법(locales/ja)이 주입받아 쓴다. 주얼 전용 라벨(Limited to, Radius)은
+    그 문법들의 속성표에 없어 장비 종류를 받지 않는다. 값 안의 한국어 표기(원소 "(화염)",
+    "(강화됨)", "초" 등)는 한국어 클라이언트에만 있으므로 받지 않는다.
+    """
+    if _HANGUL.search(value):
+        return None
+    return _property_value(label, value, game="poe2", kind="")
+
+
 def _signature(english: str, *, exact_case: bool = False) -> str:
     signature = _SIGNATURE.sub("#", english)
     return signature if exact_case else signature.casefold()
@@ -427,13 +458,24 @@ class _Stat:
     template: str | None = field(default=None, compare=False)
 
 
+def _negated(template: str, start: int) -> bool:
+    """자리 앞의 "-"가 범위("#-#", "#%-#%")가 아니라 음수 표시인지."""
+    return (
+        start > 0
+        and template[start - 1] == "-"
+        and (start == 1 or template[start - 2] not in "0123456789#%+-")
+    )
+
+
 def _render(row: dict[str, str], numbers: list[str], *, english: bool) -> _Stat | None:
     """Bind positional placeholders, retaining literal numbers and advanced rolls."""
     slots = [""] * row["en"].count("#")
     position = 0
-    tokens = list(_SLOT.finditer(row["en" if english else "ko"]))
+    template = row["en" if english else "local"]
+    tokens = list(_SLOT.finditer(template))
     if len(tokens) != len(numbers):
         return None
+    negative: set[int] = set()
     for token, number in zip(tokens, numbers):
         if token[0] == "#":
             index = position
@@ -447,8 +489,19 @@ def _render(row: dict[str, str], numbers: list[str], *, english: bool) -> _Stat 
         if index >= len(slots) or (slots[index] and slots[index] != number):
             return None
         slots[index] = number
+        if not english and _negated(template, token.start()):
+            negative.add(index)
     if not all(slots):
         return None
+    # 현지어 템플릿의 "-#"는 음수 값의 크기만 보인다(PoB2 stat_descriptions의 음수 구간,
+    # 예: 静止中の混沌耐性 -#% ↔ #% to Chaos Resistance while stationary). 영문 자리에
+    # 부호가 없으면 값의 부호를 되살린다. 영문에 부호가 있으면 그 표기가 부호를 낸다.
+    for index, token in enumerate(re.finditer("#", row["en"])):
+        if index in negative and row["en"][token.start() - 1 : token.start()] not in (
+            "+",
+            "-",
+        ):
+            slots[index] = "-" + slots[index]
     if any(v.startswith("-") for v in slots):
         for value, token in zip(slots, re.finditer("#", row["en"])):
             if (
@@ -518,6 +571,214 @@ def _affix_kinds(family: dict[str, Any], tier: dict[str, Any]) -> Iterable[str]:
             yield kind
 
 
+def _prefer_identified(candidates: set[_Stat]) -> set[_Stat]:
+    """같은 영문에 공식 stat ID가 있는 후보가 있으면 ID 없는 후보를 뺀다."""
+    identified = {c.en for c in candidates if c.stat_id}
+    return {c for c in candidates if c.stat_id or c.en not in identified}
+
+
+class _StatIndex:
+    """공식 사전의 옵션 문장 색인: 현지어(또는 영문) 줄 → 영문 후보.
+
+    언어와 무관한 부분만 담는다. 사전 행의 현지어 칸 이름(ko 번들은 "ko",
+    CDN 번들은 "text")은 `field`로 받고 내부에서는 "local"로 통일한다.
+    """
+
+    def __init__(
+        self, exact: Mapping[str, str], rows: Iterable[Mapping[str, Any]], field: str
+    ) -> None:
+        self.exact: dict[str, set[_Stat]] = defaultdict(set)
+        self.templates: dict[str, list[dict[str, str]]] = defaultdict(list)
+        self.english_exact = frozenset(exact)
+        self.english_templates: dict[str, list[dict[str, str]]] = defaultdict(list)
+        for en, local in exact.items():
+            self.exact[local].add(_Stat(en))
+        for row in rows:
+            entry = {**row, "local": row[field]}
+            self.templates[_SLOT.sub("#", entry["local"])].append(entry)
+            self.english_templates[_SLOT.sub("#", row["en"])].append(entry)
+
+    def match(self, text: str, *, english: bool = False) -> set[_Stat]:
+        # 사용자가 쓴 자리표시 문자가 템플릿 자체와 맞아떨어지지 않게 한다.
+        if "#" in text or "{" in text or "}" in text:
+            return set()
+        candidates: set[_Stat] = set()
+        templates = self.english_templates if english else self.templates
+        numbers = _ROLL.findall(text)
+        for row in templates.get(_ROLL.sub("#", text), ()):
+            if match := _render(row, numbers, english=english):
+                candidates.add(match)
+        # Prefer a matching template over an identical fixed translation.
+        if english:
+            if text in self.english_exact:
+                candidates.add(_Stat(text))
+        else:
+            candidates.update(self.exact.get(text, ()))
+        if not candidates and "-" in text:
+            candidates = self._signed(text, english=english)
+        return candidates
+
+    def _signed(self, text: str, *, english: bool) -> set[_Stat]:
+        # Try a signed roll only after literal "-#" and "#-#" templates.
+        numbers = _SIGNED_ROLL.findall(text)
+        if not any(n.startswith("-") for n in numbers):
+            return set()
+        key = _SIGNED_ROLL.sub("#", text)
+        templates = self.english_templates if english else self.templates
+        rows = list(templates.get(key, ()))
+        # Some dictionaries store a signed modifier as +# in both languages.
+        # Count that reading too, so "-25% to Fire Resistance" cannot silently
+        # become the distinct "Fire Resistance is -25%" effect.
+        if len(numbers) == 1:
+            for row in templates.get(key.replace("#", "+#"), ()):
+                if (english or "+#" in row["local"]) and "+#" in row["en"]:
+                    rows.append({**row, "en": row["en"].replace("+#", "#")})
+        return {
+            stat for row in rows if (stat := _render(row, numbers, english=english))
+        }
+
+
+_K = TypeVar("_K")
+
+
+def _grouped(pairs: Iterable[tuple[_K, str]]) -> dict[_K, frozenset[str]]:
+    """(키, 영문) 쌍을 키별 영문 후보로 모은다. 동명이인은 후보 둘 이상으로 남는다."""
+    grouped: dict[_K, set[str]] = defaultdict(set)
+    for key, english in pairs:
+        grouped[key].add(english)
+    return {key: frozenset(names) for key, names in grouped.items()}
+
+
+# 고유 아이템 원문(PoB 형식)의 머리글: 베이스 변형 이름 줄과 베이스 ID 줄.
+_UNIQUE_BASE_LINE = re.compile(r"^\{base:([0-9,]+)\}(?:\{[^}]*\})*(.+)$", re.M)
+_UNIQUE_BASE_ID = re.compile(r"^Base Type Id: (?:([0-9]+)=)?(.+)$", re.M)
+
+
+def _unique_item_bases(item: Mapping[str, Any]) -> set[UniqueBase]:
+    """PoB 고유 원문 하나가 허용하는 베이스. 베이스 변형({base:N})은 N번 ID와 짝짓는다."""
+    head = item["raw"].split("\nImplicits:", 1)[0]
+    ids = {
+        int(n) if n else None: base_id for n, base_id in _UNIQUE_BASE_ID.findall(head)
+    }
+    # 한 베이스 변형에 아이템 변형별 이름이 따로 있을 수 있다({base:1}{variant:2}...).
+    names = [
+        (int(n), name)
+        for spec, name in _UNIQUE_BASE_LINE.findall(head)
+        for n in spec.split(",")
+    ]
+    if not names:
+        return {UniqueBase(item["baseName"], ids.get(None))}
+    return {UniqueBase(name, ids.get(n)) for n, name in names}
+
+
+def _unique_bases(
+    db: DbStore, clip: Mapping[str, Any]
+) -> dict[str, frozenset[UniqueBase]] | None:
+    """영문 고유 이름 → 그 고유가 쓰는 베이스(변형·베이스 변형 포함). DB가 없으면 None."""
+    if not db.has_game("poe2"):
+        return None
+    index = json.loads(db.get_index_blob("poe2").raw)
+    # 클립보드 사전의 베이스 ID·요구 레벨과 같은 PoB에서 만든 DB여야 조합을 믿는다.
+    if (
+        index["treeVersion"] != clip["treeVersion"]
+        or index["pobVersion"] != clip["pobVersion"]
+    ):
+        raise DbUnavailableError("아이템 도감과 번역 사전의 버전이 일치하지 않습니다")
+    names_by_id = {row["id"]: row["en"] for row in clip["baseCandidates"]}
+    bases: dict[str, set[UniqueBase]] = defaultdict(set)
+    for entry in index["items"]:
+        if entry.get("kind") != "unique":
+            continue
+        blob = db.get_detail_blob("poe2", "items", entry["id"])
+        if blob is None:
+            raise DbUnavailableError("고유 아이템의 상세 정보를 확인할 수 없습니다")
+        detail = json.loads(blob.raw)
+        for item in (detail["item"], *(v["item"] for v in detail.get("variants", ()))):
+            for base in _unique_item_bases(item):
+                # 원문의 ID와 사전의 ID가 다른 베이스를 가리키면 둘 중 하나가 틀렸다.
+                if (
+                    base.base_id is not None
+                    and names_by_id.get(base.base_id) != base.name
+                ):
+                    raise DbUnavailableError(
+                        "고유 아이템의 베이스 ID가 번역 사전과 일치하지 않습니다"
+                    )
+                bases[entry["name"]].add(base)
+    return {name: frozenset(rows) for name, rows in bases.items()}
+
+
+def _ja_dictionary(bundle: I18nBundle, db: DbStore) -> JaDictionary:
+    """PoE 2 일본어 클립보드 문법의 사전.
+
+    이름(클래스·베이스·고유·옵션 이름)은 서버 전용 ja 클립보드 사전에서, 옵션 문장과
+    스킬 이름은 같은 번들 스냅샷의 웹 사전(poe2-ja)에서, 고유-베이스 조합은 아이템 DB에서
+    온다. 같은 일본어가 여러 영문을 가리키면 후보를 모두 남겨 문법이 막게 한다.
+    """
+    clip = bundle.clipboard_dictionary("poe2", "ja")
+    body = json.loads(bundle.body("poe2", "ja"))
+    index = _StatIndex(body["exactStats"], body["statTemplates"], "text")
+    # levelReq가 있는 행이 PoB에 있는 베이스다. 같은 영문 이름의 PoB 베이스가 여럿이면
+    # PoB는 그 이름만으로 어느 베이스인지 모르므로 ID를 함께 넘겨야 한다.
+    pob_ids: dict[str, set[str]] = defaultdict(set)
+    for row in clip["baseCandidates"]:
+        if row["levelReq"] is not None:
+            pob_ids[row["en"]].add(row["id"])
+    bases: dict[str, set[BaseCandidate]] = defaultdict(set)
+    for row in clip["baseCandidates"]:
+        # 공식 클래스 표시명이 없는 행은 장비가 아니다(구 화폐 등).
+        if row["itemClass"] is not None:
+            shared = row["levelReq"] is not None and len(pob_ids[row["en"]]) > 1
+            bases[row["ja"]].add(
+                BaseCandidate(
+                    row["en"],
+                    row["itemClass"],
+                    row["levelReq"],
+                    row["id"] if shared else None,
+                )
+            )
+    return JaDictionary(
+        item_classes=_grouped((r["ja"], r["en"]) for r in clip["itemClasses"]),
+        bases={name: frozenset(rows) for name, rows in bases.items()},
+        uniques=_grouped((r["ja"], r["en"]) for r in clip["uniques"]),
+        skills=_grouped((ja, en) for en, ja in body["gems"].items() if ja),
+        affix_names=_grouped(
+            ((r["type"], r["ja"]), r["en"]) for r in clip["affixNames"]
+        ),
+        unique_bases=_unique_bases(db, clip),
+        stats=lambda text: frozenset(
+            stat.en for stat in _prefer_identified(index.match(text))
+        ),
+        property_value=poe2_property_value,
+    )
+
+
+def _ja_result(parsed: JaClipboardResult) -> dict[str, Any]:
+    """일본어 문법 결과를 한국어 경로와 같은 정규화 결과 계약으로 옮긴다."""
+    lines = [
+        _line(line.original, line.normalized, line.status, line.reason)
+        for line in parsed.lines
+    ]
+    if parsed.english is None:
+        result = _result("ja", lines, block_category=parsed.block_category or "other")
+        # 고급 복사 판별은 일본어 머리글을 아는 문법의 판단을 쓴다.
+        result["copyMode"] = parsed.copy_mode
+        return result
+    result = _result("ja", lines, parsed.english)
+    # 서버가 PoB가 복원한 룬 효과와 대조한다(verify_clipboard_runes).
+    runes = [
+        _INLINE_RANGE.sub("", line.normalized.removesuffix(" (rune)"))
+        for line in parsed.lines
+        if line.normalized and line.normalized.endswith(" (rune)")
+    ]
+    if runes:
+        result["runeLines"] = runes
+    return result
+
+
+def _registry_allows_clipboard(lang: str) -> bool:
+    return is_capability_enabled(lang, "clipboard")
+
+
 class _Catalog:
     """A game-specific reverse index. Only published dictionary data is cached."""
 
@@ -528,10 +789,7 @@ class _Catalog:
         self.marks = _POE2_MARKS if game == "poe2" else _MARKS
         self.properties = _POE2_PROPERTIES if game == "poe2" else _PROPERTIES
         data = json.loads(bundle.body(game, "ko"))
-        self.exact: dict[str, set[_Stat]] = defaultdict(set)
-        self.templates: dict[str, list[dict[str, str]]] = defaultdict(list)
-        self.english_exact = frozenset(data["exactStats"])
-        self.english_templates: dict[str, list[dict[str, str]]] = defaultdict(list)
+        self.index = _StatIndex(data["exactStats"], data["statTemplates"], "ko")
         self.items: dict[str, set[_Item]] = defaultdict(set)
         self.item_name_lengths: frozenset[int] = frozenset()
         self.base_skills: dict[str, set[_Stat]] = defaultdict(set)
@@ -544,11 +802,6 @@ class _Catalog:
         )
         self.weapon_types: set[str] = set()
         self.explicit_by_kind: dict[str, set[str]] = defaultdict(set)
-        for en, ko in data["exactStats"].items():
-            self.exact[ko].add(_Stat(en))
-        for row in data["statTemplates"]:
-            self.templates[_SLOT.sub("#", row["ko"])].append(row)
-            self.english_templates[_SLOT.sub("#", row["en"])].append(row)
         self.has_index = db.has_game(game)
         if not self.has_index:
             for en, ko in data["items"].items():
@@ -599,7 +852,7 @@ class _Catalog:
                 for line in entry.get("summaryLines", ()):
                     if (
                         line.startswith("Grants Skill: ")
-                        and line not in self.english_exact
+                        and line not in self.index.english_exact
                     ):
                         ko = data["gems"].get(line.removeprefix("Grants Skill: "))
                         if ko:
@@ -688,21 +941,9 @@ class _Catalog:
         if self.game == "poe2" and (grant := _capped_grant(text)):
             text = grant
             english = text.startswith("Grants Skill:")
-        candidates: set[_Stat] = set()
-        templates = self.english_templates if english else self.templates
+        candidates = self.index.match(text, english=english)
         numbers = _ROLL.findall(text)
         key = _ROLL.sub("#", text)
-        for row in templates.get(key, ()):
-            if match := _render(row, numbers, english=english):
-                candidates.add(match)
-        # Prefer a matching template over an identical fixed translation.
-        if english:
-            if text in self.english_exact:
-                candidates.add(_Stat(text))
-        else:
-            candidates.update(self.exact.get(text, ()))
-        if not candidates and "-" in text:
-            candidates = self._signed_stats(text, english=english)
         if (
             not candidates
             and self.game == "poe2"
@@ -728,32 +969,12 @@ class _Catalog:
                     unsigned = template.replace("+#", "#")
                     if any(
                         row["en"] == unsigned
-                        for row in self.english_templates.get(
+                        for row in self.index.english_templates.get(
                             _SLOT.sub("#", unsigned), ()
                         )
                     ):
                         candidates.add(_Stat("Bonded: " + stat.en, template=template))
-        identified = {c.en for c in candidates if c.stat_id}
-        return {c for c in candidates if c.stat_id or c.en not in identified}
-
-    def _signed_stats(self, text: str, *, english: bool) -> set[_Stat]:
-        # Try a signed roll only after literal "-#" and "#-#" templates.
-        numbers = _SIGNED_ROLL.findall(text)
-        if not any(n.startswith("-") for n in numbers):
-            return set()
-        key = _SIGNED_ROLL.sub("#", text)
-        templates = self.english_templates if english else self.templates
-        rows = list(templates.get(key, ()))
-        # Some dictionaries store a signed modifier as +# in both languages.
-        # Count that reading too, so "-25% to Fire Resistance" cannot silently
-        # become the distinct "Fire Resistance is -25%" effect.
-        if len(numbers) == 1:
-            for row in templates.get(key.replace("#", "+#"), ()):
-                if (english or "+#" in row["ko"]) and "+#" in row["en"]:
-                    rows.append({**row, "en": row["en"].replace("+#", "#")})
-        return {
-            stat for row in rows if (stat := _render(row, numbers, english=english))
-        }
+        return _prefer_identified(candidates)
 
     def _magic_bases(self, title: str) -> set[_Item]:
         # "of" can belong to a base (Fists of Stone), and some suffixes
@@ -1270,7 +1491,7 @@ class _KoreanItem:
             return True
         # The client dictionary may already translate the whole passage. PoB
         # ignores that trailing section; retain its line translations as usual.
-        if "\n".join(texts) in self.catalog.exact:
+        if "\n".join(texts) in self.catalog.index.exact:
             return False
         if any(re.search(r"[0-9%+{}():#]", t) for t in texts) or not re.search(
             r"[.!?…]", " ".join(texts)
@@ -1813,12 +2034,22 @@ def verify_clipboard_runes(expected: Sequence[str], item: dict[str, Any]) -> Non
 
 class ItemClipboardNormalizer:
     def __init__(
-        self, i18n: I18nBundle | None = None, db_store: DbStore | None = None
+        self,
+        i18n: I18nBundle | None = None,
+        db_store: DbStore | None = None,
+        *,
+        clipboard_languages: Callable[[str], bool] = _registry_allows_clipboard,
     ) -> None:
+        """`clipboard_languages`는 클립보드를 받을 언어를 정한다(기본값: 레지스트리).
+
+        비공개 언어의 문법을 실엔진으로 검증할 때만 바꾼다. 공개 여부는 레지스트리가 정한다.
+        """
         self._i18n = i18n
         self._db = db_store or DbStore()
         self._lock = Lock()
         self._catalogs: dict[GameId, _Catalog] = {}
+        self._clipboard_languages = clipboard_languages
+        self._ja: JaDictionary | None = None
 
     def normalize(self, game: GameId, raw: str) -> dict[str, Any]:
         price = _PRICE_SECTION.search(raw)
@@ -1837,13 +2068,19 @@ class ItemClipboardNormalizer:
                 "unknown", [_line(s, None, "unknown", "빈 입력입니다") for s in lines]
             )
         lang = detect_clipboard_language(raw)
-        if not is_capability_enabled(lang, "clipboard"):
+        if not self._clipboard_languages(lang):
             return _unsupported_language(lang, lines)
-        if lang not in CLIPBOARD_GRAMMARS:
+        games = CLIPBOARD_GRAMMARS.get(lang)
+        if games is None:
             # 레지스트리가 연 언어라도 문법이 없으면 영문으로 넘기지 않는다.
             raise LookupError(f"{lang} 클립보드 문법이 없습니다")
+        if game not in games:
+            # 그 게임의 문법이 없는 언어(PoE 1 일본어)는 지원하지 않는 언어로 막는다.
+            return _unsupported_language(lang, lines)
         if lang == "ko":
             return _KoreanItem(self._catalog(game), lines).parse()
+        if lang == "ja":
+            return _ja_result(parse_ja_clipboard(raw, self._ja_dictionary()))
         # 영문 PoE 2 착용 불가 경고 줄 + 직후 구분선(`--------`)만 있을 때 PoB 엔진이 이름으로 오인하지 않도록 제거한다.
         has_warning = any(_CANNOT_USE.fullmatch(s.strip()) for s in lines[:6])
         if has_warning or (game == "poe2" and "(Max Level " in raw):
@@ -1912,6 +2149,14 @@ class ItemClipboardNormalizer:
             "lines": item.trade_lines,
             "unresolvedLines": result["unresolvedLines"],
         }
+
+    def _ja_dictionary(self) -> JaDictionary:
+        with self._lock:
+            if self._ja is None:
+                if self._i18n is None:
+                    self._i18n = I18nBundle(DEFAULT_BUNDLE_DIR)
+                self._ja = _ja_dictionary(self._i18n, self._db)
+            return self._ja
 
     def _catalog(self, game: GameId) -> _Catalog:
         with self._lock:

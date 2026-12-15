@@ -18,6 +18,8 @@ from pob_ai.web.i18n_bundle import (
     DEFAULT_BUNDLE_DIR,
     I18nBundle,
     I18nBundleError,
+    StaleDictionaryError,
+    load_clipboard_dictionary,
     load_locale_bundle,
 )
 from pob_ai.web.localization_io import publish_snapshot
@@ -124,6 +126,52 @@ def test_shipped_japanese_dictionary_works_with_live_korean_catalog(
         assert response.content == gzip.decompress(
             (DEFAULT_BUNDLE_DIR / "poe2-ja.json.gz").read_bytes()
         )
+        assert not data.keys() & {"clipboard", "baseCandidates", "affixNames"}
+        assert client.get("/api/i18n/poe2/ja-clipboard").status_code == 404
+
+
+def test_shipped_clipboard_preserves_pob_identities_and_real_affixes() -> None:
+    bundle = I18nBundle(DEFAULT_BUNDLE_DIR)
+    clip = bundle.clipboard_dictionary("poe2", "ja")
+    assert clip == load_clipboard_dictionary("poe2", "ja")
+    assert clip["localeSha256"] == bundle.fingerprint("poe2", "ja")
+    assert {
+        (row["en"], row["levelReq"])
+        for row in clip["baseCandidates"]
+        if row["ja"] == "禁欲の衣"
+    } == {("Ascetic Garb", 45), ("Austere Garb", 80)}
+    assert {
+        row["levelReq"] for row in clip["baseCandidates"] if row["en"] == "Ascetic Garb"
+    } == {45, 51}
+    assert any(
+        row["en"] == "Gloves" and row["ja"] == "手袋" for row in clip["itemClasses"]
+    )
+    assert {"en": "The Everlasting Gaze", "ja": "不朽の眼差し"} in clip["uniques"]
+    assert not any(row["en"] == "Ruby Ring" for row in clip["uniques"])
+    mods = {r["id"]: (r["en"], r["ja"], r["type"]) for r in clip["affixNames"]}
+    assert mods["IncreasedLife3"] == ("Sanguine", "血色良い", "Prefix")
+    assert mods["FireResist4"] == ("of the Kiln", "窯の", "Suffix")
+    with pytest.raises(I18nBundleError, match="Missing clipboard"):
+        bundle.clipboard_dictionary("poe1", "ja")
+
+
+def test_clipboard_requires_the_matching_public_release_and_tree(
+    tmp_path: Path,
+) -> None:
+    directory = shutil.copytree(DEFAULT_BUNDLE_DIR, tmp_path / "bundle")
+    path = directory / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["games"]["poe2"]["treeVersion"] = "0_1"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(StaleDictionaryError):
+        load_clipboard_dictionary("poe2", "ja", directory=directory)
+    sidecar = directory / "manifest-ja.json"
+    manifest = json.loads(sidecar.read_bytes())
+    files = manifest["games"]["poe2"]["dictionaries"]
+    files["ja-clipboard"]["indexSha256"] = "0" * 64
+    sidecar.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(I18nBundleError, match="Invalid clipboard"):
+        load_locale_bundle(directory, "ja")
 
 
 def _write_ja(directory: Path, **fields: Any) -> bytes:

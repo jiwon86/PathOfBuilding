@@ -9,9 +9,10 @@ import pytest
 
 from pob_ai.scripts import sync_client_data, sync_locale_bundle
 from pob_ai.scripts.ggpk_runtime import atomic_write, read_json, write_json
+from pob_ai.web.i18n_bundle import I18nBundleError, load_clipboard_dictionary
 
 
-def _sync(root: Path, version: str = "1.0.0.4") -> dict[str, Any]:
+def _sync(root: Path, version: str = "1.0.0.4", game: str = "poe2") -> dict[str, Any]:
     args = sync_client_data.build_parser().parse_args(
         [
             "sync",
@@ -19,7 +20,7 @@ def _sync(root: Path, version: str = "1.0.0.4") -> dict[str, Any]:
             "i18n",
             "--from-cdn",
             "--game",
-            "poe2",
+            game,
             "--locale",
             "ja",
             "--cdn-version",
@@ -37,7 +38,10 @@ def _sync(root: Path, version: str = "1.0.0.4") -> dict[str, Any]:
 def extraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     write_json(
         tmp_path / "manifest.json",
-        {"format": 1, "games": {"poe2": {"treeVersion": "1_0"}}},
+        {
+            "format": 1,
+            "games": {"poe2": {"treeVersion": "1_0"}, "poe1": {"treeVersion": "3_30"}},
+        },
     )
     raw: dict[str, Any] = {
         "meta": {
@@ -53,6 +57,31 @@ def extraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
         "nodeNames": {"Shock Chance": "感電付与確率"},
         "classes": {"Witch": "ウィッチ"},
         "items": {"Iron Ring": "鉄の指輪"},
+        "clipboard": {
+            "itemClasses": [{"id": "Ring", "en": "Rings", "ja": "指輪"}],
+            "baseCandidates": [
+                {
+                    "id": "Metadata/1",
+                    "en": "Iron Ring",
+                    "ja": "鉄の指輪",
+                    "itemClass": "Rings",
+                },
+                {
+                    "id": "Metadata/2",
+                    "en": "Other Ring",
+                    "ja": "鉄の指輪",
+                    "itemClass": "Rings",
+                },
+            ],
+            "uniqueWords": [
+                {"en": "Stash", "ja": "箱", "inStash": True},
+                {"en": "Outside", "ja": "外", "inStash": False},
+                {"en": "Unused", "ja": "未使用", "inStash": False},
+            ],
+            "affixNames": [
+                {"id": "S1", "en": "of the Kiln", "ja": "窯の", "type": "Suffix"}
+            ],
+        },
         "gems": {"Fireball": "ファイヤーボール"},
         "statPairs": [
             ["+{0} to maximum Life", "最大ライフ +{0}"],
@@ -64,11 +93,30 @@ def extraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
     def extract(
         game: str, archive: None, runtime: Path, out: Path, **opts: Any
     ) -> None:
-        assert game == "poe2" and archive is None and opts["locales"] == ("ja",)
+        assert archive is None and opts["locales"] == ("ja",)
+        if game == "poe1":
+            meta = dict(
+                raw["meta"],
+                game="poe1",
+                cdnVersion="3.30.0.9.2",
+                cdnUrl=opts["cdn_url"],
+            )
+            write_json(out, {"locales": {"ja": dict(raw, meta=meta)}})
+            return
+        assert game == "poe2"
         assert opts["cdn_url"] == "https://patch-poe2.poecdn.com/1.0.0.4/"
         write_json(out, {"locales": {"ja": raw}})
 
     monkeypatch.setattr(sync_locale_bundle, "run_ggpk_extract", extract)
+    monkeypatch.setattr(
+        sync_locale_bundle,
+        "_poe2_catalogue",
+        lambda tree: (
+            {"sourceRevision": "b" * 40, "pobVersion": "0.26.0"},
+            {"Metadata/1": 8},
+            {"Outside"},
+        ),
+    )
     return raw
 
 
@@ -95,6 +143,44 @@ def test_publishes_only_validated_locale_and_reuses_timestamp(
     assert base.read_bytes() == original
 
 
+def test_clipboard_keeps_all_ids_and_survives_poe1_only_refresh(
+    tmp_path: Path, extraction: dict[str, Any]
+) -> None:
+    assert _sync(tmp_path)["status"] == "ok"
+    payload = tmp_path / "poe2-ja-clipboard.json.gz"
+    first = payload.read_bytes()
+    assert _sync(tmp_path, "3.30.0.9.2", "poe1")["status"] == "ok"
+    assert payload.read_bytes() == first
+    assert not (tmp_path / "poe1-ja-clipboard.json.gz").exists()
+    clip = load_clipboard_dictionary("poe2", "ja", directory=tmp_path)
+    assert [(r["id"], r["levelReq"]) for r in clip["baseCandidates"]] == [
+        ("Metadata/1", 8),
+        ("Metadata/2", None),
+    ]
+    assert {r["en"] for r in clip["uniques"]} == {"Stash", "Outside"}
+    assert "clipboard" not in read_json(tmp_path / "poe2-ja.json.gz")
+    payload.unlink()
+    with pytest.raises(I18nBundleError, match="poe2-ja-clipboard"):
+        load_clipboard_dictionary("poe2", "ja", directory=tmp_path)
+
+
+def test_missing_or_duplicate_client_ids_cannot_replace_a_release(
+    tmp_path: Path, extraction: dict[str, Any]
+) -> None:
+    assert _sync(tmp_path)["status"] == "ok"
+    before = {p.name: p.read_bytes() for p in tmp_path.glob("*-ja*")}
+    extraction["clipboard"]["baseCandidates"][1]["id"] = "Metadata/1"
+    assert _sync(tmp_path)["status"] == "error"
+    del extraction["clipboard"]["baseCandidates"][1]["id"]
+    result = _sync(tmp_path)
+    assert (
+        result["status"] == "error" and "clipboard base" in result["error"]["message"]
+    )
+    del extraction["clipboard"]
+    assert _sync(tmp_path)["status"] == "error"
+    assert {p.name: p.read_bytes() for p in tmp_path.glob("*-ja*")} == before
+
+
 def test_refuses_invalid_pin_or_wrong_source(
     tmp_path: Path, extraction: dict[str, Any]
 ) -> None:
@@ -109,7 +195,7 @@ def test_failed_manifest_write_restores_published_dictionary(
     tmp_path: Path, extraction: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert _sync(tmp_path)["status"] == "ok"
-    before = {p.name: p.read_bytes() for p in tmp_path.glob("*-ja.*")}
+    before = {p.name: p.read_bytes() for p in tmp_path.glob("*-ja*")}
     extraction["items"]["Gold Ring"] = "金の指輪"
 
     def locked(path: Path, data: bytes) -> None:
@@ -120,4 +206,4 @@ def test_failed_manifest_write_restores_published_dictionary(
     monkeypatch.setattr(sync_locale_bundle, "atomic_write", locked)
     result = _sync(tmp_path)
     assert result["status"] == "error" and "locked" in result["error"]["message"]
-    assert {p.name: p.read_bytes() for p in tmp_path.glob("*-ja.*")} == before
+    assert {p.name: p.read_bytes() for p in tmp_path.glob("*-ja*")} == before

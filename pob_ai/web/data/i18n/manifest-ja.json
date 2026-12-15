@@ -55,6 +55,27 @@
             "ggg-cdn"
           ],
           "unavailableSources": []
+        },
+        "ja-clipboard": {
+          "bytes": 1431951,
+          "cdnVersion": "1.0.0.4",
+          "coverage": {
+            "affixNames": 5250,
+            "baseCandidates": 5500,
+            "itemClasses": 96,
+            "uniques": 511,
+            "verifiedBaseLevels": 1910
+          },
+          "indexSha256": "5d467c0d5931f7c1703657437953725f7f6ec0f40a424e2b371f60562202c7a4",
+          "pobVersion": "0.26.0",
+          "schemaVersion": 7,
+          "sha256": "78bebd6e03c4b06e595d5e4ee2cd3c54597968ece43be5076a55db527877f3ac",
+          "sourceRevision": "3d6df1a6600976d50131baa5698e606f31e51db5",
+          "sources": [
+            "ggg-cdn",
+            "pob2"
+          ],
+          "unavailableSources": []
         }
       },
       "treeVersion": "1_0"
