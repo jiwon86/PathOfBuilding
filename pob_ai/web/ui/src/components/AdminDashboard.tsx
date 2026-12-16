@@ -162,6 +162,7 @@ function fmtIsoTime(iso: string | null | undefined): string {
 const DB_SECTION_LABELS: Record<string, string> = {
   items: "장비",
   gems: "스킬 젬",
+  classes: "클래스",
   passives: "패시브",
   socketables: "룬·주얼",
   affixes: "어픽스",

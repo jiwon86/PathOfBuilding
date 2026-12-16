@@ -138,6 +138,7 @@ export const KO_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "ws.weaponSetFree": "무기 {roman} +{spare}pt 무료 배분 가능",
   "db.section.items": "장비",
   "db.section.gems": "스킬 젬",
+  "db.section.classes": "클래스",
   "db.section.passives": "패시브",
   "db.section.socketables": "룬·주얼",
   "db.section.affixes": "어픽스",

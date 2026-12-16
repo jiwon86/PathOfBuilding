@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 import gzip
 from hashlib import sha256
 from itertools import pairwise
@@ -18,7 +19,7 @@ import threading
 from typing import Any, Literal
 import zlib
 
-from pob_ai.games import GameId
+from pob_ai.games import PROFILES, GameId
 
 from .db_diff import (
     CATEGORIES,
@@ -27,6 +28,7 @@ from .db_diff import (
     build_patch_payload,
     diff_snapshots,
 )
+from .i18n_bundle import DEFAULT_BUNDLE_DIR, I18nBundle, I18nBundleError
 
 DbCategory = Literal["items", "gems", "socketables"]
 
@@ -53,6 +55,82 @@ class _MissingDbFile(DbUnavailableError):
 
 class InvalidDbIdError(ValueError):
     """요청한 도감 ID가 허용된 식별자 규칙을 위반했을 때 발생한다."""
+
+
+@dataclass(frozen=True)
+class DbBaseClass:
+    name: str
+    ascendancies: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DbAscendancy:
+    name: str
+    base_name: str | None  # 혈통은 특정 기본 직업에 속하지 않는다.
+    notables: tuple[dict[str, Any], ...]
+
+
+def to_class_slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+
+
+def _class_index(layout: dict[str, Any]) -> dict[str, DbBaseClass | DbAscendancy]:
+    roster = layout.get("characterClasses", {})
+    replacements = {
+        row["name"]: row["replace"]
+        for row in layout.get("ascendancies", [])
+        if row.get("replace")
+    }
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for node in layout["nodes"]:
+        if node.get("type") in ("Notable", "AscendancyNotable") and node.get(
+            "ascendancy"
+        ):
+            groups.setdefault(node["ascendancy"], []).append(node)
+
+    result: dict[str, DbBaseClass | DbAscendancy] = {}
+
+    def add(entry: DbBaseClass | DbAscendancy) -> None:
+        slug = to_class_slug(entry.name)
+        if not slug or slug in result:
+            raise DbUnavailableError(
+                f"클래스 DB 주소가 비었거나 중복됩니다. {entry.name}"
+            )
+        result[slug] = entry
+
+    def add_ascendancy(row: dict[str, Any], base_name: str | None) -> None:
+        name = row["name"]
+        # Warden의 원본 그룹은 Raider, Abyssal Lich는 Lich의 위치를 공유한다.
+        group = replacements.get(name) or row.get("internalName") or name
+        notables = []
+        for node in groups.get(group, ()):
+            option = node.get("switchableOptions", {}).get(name)
+            if option:
+                # 번역에는 교체 노드 ID를 쓰되 공유 트리와 원본 위치 ID는 유지한다.
+                node = {**node, **option, "id": node["id"], "variantId": option["id"]}
+            notables.append(node)
+        add(DbAscendancy(name, base_name, tuple(notables)))
+
+    for base in roster.get("classes", []):
+        rows = base["ascendancies"]
+        if rows:
+            add(
+                DbBaseClass(base["name"], tuple(to_class_slug(r["name"]) for r in rows))
+            )
+            for row in rows:
+                add_ascendancy(row, base["name"])
+    for row in roster.get("secondaryAscendancies", []):
+        add_ascendancy(row, None)
+    return result
+
+
+@cache
+def _installed_class_names() -> dict[GameId, dict[str, str]]:
+    """번들 주입이 없는 로컬 서버는 작은 이름표만 메모리에 남긴다."""
+    if not DEFAULT_BUNDLE_DIR.is_dir():
+        return {}
+    bundle = I18nBundle(DEFAULT_BUNDLE_DIR)
+    return {game: bundle.class_names(game) for game in PROFILES}
 
 
 @dataclass(frozen=True)
@@ -179,8 +257,12 @@ def resolve_db_bundle_dir(bundle_dir: Path | None = None) -> Path:
 class DbStore:
     """사전 빌드된 정적 도감 번들을 읽기 전용으로 서빙한다(Lua 워커 호출 없음)."""
 
-    def __init__(self, bundle_dir: Path | None = None) -> None:
+    def __init__(
+        self, bundle_dir: Path | None = None, *, i18n_bundle: I18nBundle | None = None
+    ) -> None:
         self._dir = resolve_db_bundle_dir(bundle_dir)
+        self._i18n_bundle = i18n_bundle
+        self._class_indexes: dict[GameId, dict[str, DbBaseClass | DbAscendancy]] = {}
         self._lock = threading.RLock()
         self._manifests: dict[GameId, dict[str, Any]] = {}
         self._index_blobs: dict[GameId, EncodedDbBlob] = {}
@@ -658,6 +740,26 @@ class DbStore:
                 self._index_row_cache[game] = (blob.etag, rows)
             return rows
 
+    def class_index(self, game: GameId) -> Mapping[str, DbBaseClass | DbAscendancy]:
+        """정적 번들의 직업·전직·혈통만 조회 및 검색 색인에 공개한다."""
+        with self._key_lock("classes", game):
+            if game not in self._class_indexes:
+                tree = self.get_tree_layout_data(game)
+                if tree is None:
+                    return {}
+                version, layout = tree
+                if layout.get("game") != game or layout.get("treeVersion") != version:
+                    raise DbUnavailableError(
+                        f"{game} 클래스 트리 버전이 일치하지 않습니다"
+                    )
+                try:
+                    self._class_indexes[game] = _class_index(layout)
+                except (KeyError, TypeError, AttributeError) as exc:
+                    raise DbUnavailableError(
+                        f"{game} 클래스 트리 형식이 올바르지 않습니다"
+                    ) from exc
+            return self._class_indexes[game]
+
     def _passive_view_nodes(
         self, game: GameId
     ) -> tuple[str, dict[str, str | None]] | None:
@@ -724,6 +826,10 @@ class DbStore:
                     section,
                     item_id,
                 ) in self._index_rows(game)
+            if section == "classes":
+                return bool(
+                    VALID_DB_ID.fullmatch(item_id)
+                ) and item_id in self.class_index(game)
             if section == "passives":
                 target = self._passive_view_target(game, item_id)
                 return target is not None and target[1] in target[0]
@@ -763,6 +869,22 @@ class DbStore:
                     return name, name_ko if isinstance(
                         name_ko, str
                     ) and name_ko else None
+            if section == "classes" and VALID_DB_ID.fullmatch(item_id):
+                entry = self.class_index(game).get(item_id)
+                if entry is None:
+                    return None
+                try:
+                    names = (
+                        self._i18n_bundle.class_names(game)
+                        if self._i18n_bundle is not None
+                        else _installed_class_names().get(game, {})
+                    )
+                except I18nBundleError as exc:
+                    logging.getLogger(__name__).warning(
+                        "클래스 한국어 이름표를 읽지 못했습니다. %s", exc
+                    )
+                    return entry.name, None
+                return entry.name, names.get(entry.name)
             if section == "passives":
                 target = self._passive_view_target(game, item_id)
                 if target is not None and (name := target[0].get(target[1])):

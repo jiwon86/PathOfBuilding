@@ -144,6 +144,7 @@ def test_dynamic_sitemaps_and_robots_allow_db(tmp_path: Path) -> None:
         ]
         assert "https://pobagent.com/sitemaps/core.xml" in locs
         assert "https://pobagent.com/sitemaps/poe1-items.xml" in locs
+        assert "https://pobagent.com/sitemaps/poe1-classes.xml" in locs
         # 공개 가이드가 0편이면 빈 <urlset> 오류를 막기 위해 guides.xml 샤드를 노출하지 않는다.
         assert "https://pobagent.com/sitemaps/guides.xml" not in locs
         assert client.get("/sitemaps/guides.xml").status_code == 404
@@ -154,6 +155,15 @@ def test_dynamic_sitemaps_and_robots_allow_db(tmp_path: Path) -> None:
         assert 'hreflang="ko"' in core.text
         assert 'hreflang="x-default"' in core.text
         assert "https://pobagent.com/db/poe1/items?lang=ko" in core.text
+        assert "https://pobagent.com/db/poe1/classes?lang=ko" in core.text
+
+        classes = client.get("/sitemaps/poe1-classes.xml")
+        assert classes.status_code == 200
+        assert "/classes/warden?lang=ko" in classes.text
+        assert "/classes/chaos-bloodline" in classes.text
+        assert "/classes/ranger" not in classes.text
+        assert "/classes/raider" not in classes.text
+        assert "?lang=ja" not in classes.text
 
         shard = client.get("/sitemaps/poe1-items.xml")
         assert shard.status_code == 200
@@ -168,6 +178,42 @@ def test_dynamic_sitemaps_and_robots_allow_db(tmp_path: Path) -> None:
         assert "https://pobagent.com/db/poe1/items/" in shard.text
 
         assert client.get("/sitemaps/invalid-shard.xml").status_code == 404
+
+
+def test_class_pages_use_display_slugs_and_native_tree_groups(tmp_path: Path) -> None:
+    app = create_app(
+        ui_dist_dir=_make_dist(tmp_path),
+        session_store_dir=tmp_path / "sessions",
+        engine_factory=_forbid_engine,
+        db_bundle_dir=_ensure_bundle(tmp_path),
+        public_mode=True,
+    )
+    with TestClient(app) as client:
+        listing = client.get("/db/poe1/classes?lang=ko")
+        assert listing.status_code == 200
+        assert 'href="/db/poe1/classes/ranger?lang=ko">레인저' in listing.text
+        assert 'href="/db/poe1/classes/warden?lang=ko">워든' in listing.text
+        assert (
+            'href="/db/poe1/classes/chaos-bloodline?lang=ko">혼돈 혈맹' in listing.text
+        )
+
+        warden = client.get("/db/poe1/classes/warden?lang=ko")
+        assert warden.status_code == 200
+        assert "<title>워든 (Warden)" in warden.text
+        assert "레인저 전직" in warden.text
+        assert "겨울의 서약 (Oath of Winter)" in warden.text
+        assert '"@type":"DefinedTerm"' in warden.text
+        assert client.get("/db/poe1/classes/ranger?lang=ko").text == warden.text
+
+        bloodline = client.get("/db/poe1/classes/chaos-bloodline")
+        assert bloodline.status_code == 200
+        assert "Chaos Bloodline" in bloodline.text
+        assert "Deceitful Servant" in bloodline.text
+        assert "Oath of Winter" not in bloodline.text
+        for slug in ("raider", "trialmaster", "abyssal-lich", "unknown-class"):
+            missing = client.get(f"/db/poe1/classes/{slug}")
+            assert missing.status_code == 404
+            assert 'content="noindex, follow"' in missing.text
 
 
 def test_db_ssr_seo_en_and_ko_and_soft_404(tmp_path: Path) -> None:

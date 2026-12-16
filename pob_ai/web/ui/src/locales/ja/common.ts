@@ -138,6 +138,7 @@ export const JA_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "ws.weaponSetFree": "武器 {roman} +{spare}pt 無料配分可",
   "db.section.items": "装備",
   "db.section.gems": "スキルジェム",
+  "db.section.classes": "クラス",
   "db.section.passives": "パッシブ",
   "db.section.socketables": "ソケットアイテム",
   "db.section.affixes": "モッド",

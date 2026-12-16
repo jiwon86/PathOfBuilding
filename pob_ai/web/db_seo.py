@@ -22,6 +22,8 @@ from pob_ai.games import GameId
 
 from .db_store import (
     VALID_DB_ID,
+    DbAscendancy,
+    DbBaseClass,
     DbCategory,
     DbStore,
     DbUnavailableError,
@@ -35,7 +37,7 @@ from .i18n_bundle import (
     default_locale_dictionary,
 )
 from .locales.registry import is_capability_enabled
-from .localization import LocalizationCatalog
+from .localization import LocalizationCatalog, character_names
 from .localization_templates import INDEXED_SLOT, valid_stat_template
 
 LangCode = Literal["en", "ko", "ja"]
@@ -53,12 +55,20 @@ _HEAD_SEO_RE = re.compile(
 )
 _HTML_LANG_RE = re.compile(r'(<html\b[^>]*\blang\s*=\s*["\'])([^"\']*)(["\'])', re.I)
 _EMPTY_ROOT_MARKER = '<div id="root"></div>'
-_VALID_CATEGORIES = ("items", "gems", "passives", "socketables", "affixes", "history")
+_VALID_CATEGORIES = (
+    "items",
+    "gems",
+    "classes",
+    "passives",
+    "socketables",
+    "affixes",
+    "history",
+)
 _HIGH_VALUE_PASSIVE_TYPES = frozenset(
     {"Keystone", "Notable", "Mastery", "AscendancyNotable"}
 )
 _INDEXED_CATEGORIES: tuple[DbCategory, ...] = ("items", "gems", "socketables")
-_JA_CATEGORIES = (*_INDEXED_CATEGORIES, "passives")
+_JA_CATEGORIES = ("items", "gems", "classes", "passives", "socketables")
 _JA_SCRIPT = re.compile("[ぁ-ゖァ-ヺ一-鿿々]")
 _STAT_NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 _STAT_VALUE = re.compile(rf"\([+-]?{_STAT_NUMBER}-[+-]?{_STAT_NUMBER}\)|{_STAT_NUMBER}")
@@ -68,7 +78,7 @@ _GUIDES_SITEMAP_TTL_SEC = 60.0
 _DB_PAGE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=600"
 _SITEMAP_CACHE_CONTROL = "public, max-age=3600"
 _SHARD_NAME_RE = re.compile(
-    r"^(?:core|guides|(?:poe1|poe2)-(?:items|gems|socketables|passives))$"
+    r"^(?:core|guides|(?:poe1|poe2)-(?:items|gems|classes|socketables|passives))$"
 )
 
 _GAME_LABELS: dict[GameId, tuple[str, str]] = {
@@ -92,6 +102,14 @@ _SECTION_META: dict[str, dict[str, str]] = {
         "desc_ja": "ジェムのレベルごとのダメージ、消費コスト、品質による効果、タグを確認できます。",
         "desc_ko": "액티브 스킬 젬과 보조 젬의 레벨별 피해·마나 소모·품질 효과·태그를 한국어와 영어로 확인하세요.",
         "desc_en": "Browse active and support gems with level scaling, resource cost, quality bonuses, and tags.",
+    },
+    "classes": {
+        "ko": "클래스",
+        "en": "Classes & Ascendancies",
+        "ja": "クラス・アセンダンシー",
+        "desc_ja": "各クラスのアセンダンシーを比較し、専用ツリーと重要なパッシブスキルを確認できます。",
+        "desc_ko": "기본 직업별 전직을 비교하고 전직마다 달라지는 패시브 트리와 주요 스킬을 확인하세요.",
+        "desc_en": "Compare the ascendancies available to each class and explore their passive trees and notable skills.",
     },
     "passives": {
         "ko": "패시브 노드",
@@ -198,7 +216,9 @@ class _JapaneseDb:
         if not english:
             return None
         suffix = ""
-        if category == "passives":
+        if category == "classes":
+            label = self.data["classes"].get(english)
+        elif category == "passives":
             node_id = str(row.get("variantId") or row["id"])
             node = self.data["nodesById"].get(node_id)
             label = (
@@ -396,6 +416,8 @@ class DbSeoService:
             except (OSError, ValueError, TypeError):
                 loaded = {}
 
+        if loaded:
+            loaded["classes"] = character_names(loaded)
         with self._lock:
             self._ko_cache[game] = loaded
             return loaded
@@ -537,6 +559,8 @@ class DbSeoService:
         shards = ["core"]
         for game in _GAMES:
             if self._db.has_game(game):
+                if self._db.class_index(game):
+                    shards.append(f"{game}-classes")
                 shards.extend(
                     [
                         f"{game}-items",
@@ -653,6 +677,8 @@ class DbSeoService:
                 if not self._db.has_game(core_game):
                     continue
                 for cat in _VALID_CATEGORIES:
+                    if cat == "classes" and not self._db.class_index(core_game):
+                        continue
                     has_ja = (
                         core_game == "poe2" and cat in _JA_CATEGORIES and ja is not None
                     )
@@ -716,6 +742,22 @@ class DbSeoService:
                         priority="0.7",
                     )
                 )
+        elif category == "classes":
+            for slug, entry in self._db.class_index(game).items():
+                if isinstance(entry, DbAscendancy):
+                    url_chunks.append(
+                        _xml_url_entry(
+                            self._origin,
+                            f"/db/{game}/classes/{slug}",
+                            self._page_langs(
+                                bool(ja and ja.name("classes", {"name": entry.name}))
+                            ),
+                            changefreq="monthly",
+                            priority="0.75",
+                        )
+                    )
+            if not url_chunks:
+                return None
         elif category == "passives":
             tree = self._get_tree_nodes(game)
             if tree is not None:
@@ -934,7 +976,7 @@ class DbSeoService:
                 desc = f"{game_en}の{sec['ja']}。{sec['desc_ja']}"
             elif lang == "ko":
                 title = f"{game_ko} {sec['ko']} DB ({sec['en']}) | POB AGENT"
-                desc = f"{game_ko} {sec['ko']} 도감 — {sec['desc_ko']}"
+                desc = f"{game_ko} {sec['ko']} DB — {sec['desc_ko']}"
             else:
                 title = f"{game_en} {sec['en']} Database ({sec['ko']}) | POB AGENT"
                 desc = f"{game_en} {sec['en']} — {sec['desc_en']}"
@@ -976,6 +1018,10 @@ class DbSeoService:
                 sample_links.append(
                     f'<li><a href="{escape(href)}">{escape(label)}</a></li>'
                 )
+        elif category == "classes":
+            sample_links = self._class_links(game, lang, ja)
+            if not sample_links:
+                return self._render_not_found(index_html, canon, lang)
         elif category == "passives" and self._db.has_game(game):
             tree = self._get_tree_nodes(game)
             if tree is not None:
@@ -1038,6 +1084,111 @@ class DbSeoService:
             langs=langs,
             json_lds=json_lds,
             semantic_body_html=body,
+        )
+
+    def _class_links(
+        self, game: GameId, lang: LangCode, ja: _JapaneseDb | None
+    ) -> list[str]:
+        entries = self._db.class_index(game)
+        names = self._get_ko_dict(game).get("classes", {}) if lang != "ja" else {}
+
+        def link(slug: str) -> str:
+            name = entries[slug].name
+            local = names.get(name)
+            if lang == "ja" and ja:
+                local = ja.name("classes", {"name": name})
+                if not local:
+                    return escape(name)
+            href = _lang_path(f"/db/{game}/classes/{slug}", lang)
+            return f'<a href="{escape(href)}">{escape(_display_name(name, local, lang))}</a>'
+
+        links = []
+        bloodlines = []
+        for slug, entry in entries.items():
+            if isinstance(entry, DbBaseClass):
+                children = "".join(
+                    f"<li>{link(child)}</li>" for child in entry.ascendancies
+                )
+                links.append(f"<li>{link(slug)}<ul>{children}</ul></li>")
+            elif entry.base_name is None:
+                bloodlines.append(f"<li>{link(slug)}</li>")
+        if bloodlines:
+            heading = "혈통" if lang == "ko" else "Bloodlines"
+            links.append(f"<li>{heading}<ul>{''.join(bloodlines)}</ul></li>")
+        return links
+
+    def _render_class_detail(
+        self, index_html: Path, *, game: GameId, slug: str, lang: LangCode
+    ) -> HTMLResponse:
+        entries = self._db.class_index(game)
+        entry = entries.get(slug)
+        # 기본 직업 딥링크는 UI에서 선택되는 첫 전직의 정규 주소로 통일한다.
+        if isinstance(entry, DbBaseClass):
+            slug = entry.ascendancies[0]
+            entry = entries[slug]
+        canon = f"/db/{game}/classes/{slug}"
+        if not isinstance(entry, DbAscendancy):
+            return self._render_not_found(index_html, canon, lang)
+
+        ja = self._japanese if game == "poe2" else None
+        ja_name = ja.name("classes", {"name": entry.name}) if ja else None
+        langs = self._page_langs(ja_name is not None)
+        if lang not in langs:
+            lang = "en"
+        if lang == "ja" and ja:
+            local = ja_name
+            names = ja.data["classes"]
+        else:
+            names = self._get_ko_dict(game).get("classes", {})
+            local = names.get(entry.name)
+        display = _display_name(entry.name, local, lang)
+        parent = entry.base_name
+        if parent and lang != "en":
+            parent = names.get(parent, parent)
+
+        lines = []
+        summary = []
+        for node in entry.notables:
+            name = node["name"].strip()
+            node = {**node, "name": name}
+            translated = (
+                ja.name("passives", node)
+                if lang == "ja" and ja
+                else self._passive_ko(game, node)[0]
+            )
+            lines.append(_display_name(name, translated, lang))
+            summary.append(translated if lang != "en" and translated else name)
+
+        game_en, game_ko = _GAME_LABELS[game]
+        if lang == "ja":
+            title = f"{display} — {game_en} {parent} アセンダンシー | POB AGENT"
+            desc = f"{game_en}の{parent}のアセンダンシー「{display}」のパッシブツリー。"
+            if summary:
+                desc += f"主なパッシブスキルは{'、'.join(summary[:3])}です。"
+        elif lang == "ko":
+            kind = f"{parent} 전직" if parent else "혈통"
+            title = f"{display} — {game_ko} {kind} | POB AGENT"
+            desc = f"{game_ko} {kind} {display} 패시브 트리"
+            if summary:
+                desc += f" — 주요 패시브 {', '.join(summary[:3])}"
+        else:
+            kind = f"{parent} Ascendancy" if parent else "Bloodline"
+            title = f"{display} — {game_en} {kind} | POB AGENT"
+            desc = f"Explore the {entry.name} passive tree in {game_en} ({kind})"
+            if summary:
+                desc += f" with notable skills including {', '.join(summary[:3])}"
+            desc += "."
+        return self._render_term(
+            index_html,
+            category="classes",
+            canon=canon,
+            lang=lang,
+            langs=langs,
+            en_name=entry.name,
+            local_name=local,
+            title=title,
+            desc=desc,
+            lines=lines,
         )
 
     def _render_item_detail(
@@ -1505,6 +1656,10 @@ class DbSeoService:
         item_id = parts[2]
         if category in ("affixes", "history"):
             return self._render_not_found(index_html, clean, lang)
+        if category == "classes":
+            return self._render_class_detail(
+                index_html, game=game, slug=item_id, lang=lang
+            )
         if category == "passives":
             return self._render_passive_detail(
                 index_html, game=game, raw_id=item_id, lang=lang

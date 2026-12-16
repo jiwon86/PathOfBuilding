@@ -132,7 +132,8 @@ export function ensureGrantedSkillsMap(game: GameId): Promise<SkillsMap | null> 
   let req: Promise<SkillsMap | null> | null = null;
   req = (async (): Promise<SkillsMap | null> => {
     try {
-      const res = await fetch(`/api/db/${encodeURIComponent(game)}/skills-lookup`, {
+      // 아트워크 보강 번들(v8) 배포 시 구 브라우저·CDN 캐시를 즉시 우회한다.
+      const res = await fetch(`/api/db/${encodeURIComponent(game)}/skills-lookup?v=8`, {
         credentials: "same-origin",
       });
       if (!res.ok) return null;

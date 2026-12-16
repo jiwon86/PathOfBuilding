@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Gem, History, Layers, Network, Shield, Wrench } from "lucide-react";
+import { Crown, Gem, History, Layers, Network, Shield, Wrench } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { GameId } from "../types";
 import { extractGameVersion, formatGameTitle } from "./patchVersionLabels";
@@ -9,6 +9,7 @@ import type { DbSection } from "./types";
 export const sectionTitles = {
   items: ["장비", "Items"],
   gems: ["스킬 젬", "Skill gems"],
+  classes: ["클래스", "Classes"],
   passives: ["패시브", "Passives"],
   socketables: ["룬·주얼", "Socketables"],
   affixes: ["어픽스", "Affixes"],
@@ -18,6 +19,7 @@ export const sectionTitles = {
 export const sectionTitleKeys = {
   items: "db.section.items",
   gems: "db.section.gems",
+  classes: "db.section.classes",
   passives: "db.section.passives",
   socketables: "db.section.socketables",
   affixes: "db.section.affixes",
@@ -27,6 +29,7 @@ export const sectionTitleKeys = {
 const icons = {
   items: Shield,
   gems: Gem,
+  classes: Crown,
   passives: Network,
   socketables: Layers,
   affixes: Wrench,

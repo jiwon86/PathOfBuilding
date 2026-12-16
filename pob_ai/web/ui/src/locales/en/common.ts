@@ -138,6 +138,7 @@ export const EN_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "ws.weaponSetFree": "Set {roman} +{spare} free",
   "db.section.items": "Items",
   "db.section.gems": "Skill gems",
+  "db.section.classes": "Classes",
   "db.section.passives": "Passives",
   "db.section.socketables": "Socketables",
   "db.section.affixes": "Affixes",

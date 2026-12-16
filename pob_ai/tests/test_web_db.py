@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
+from pob_ai.games import GameId
 from pob_ai.web.build_db_bundle import (
     _build_items_section,
     _load_overlay,
@@ -19,6 +20,7 @@ from pob_ai.web.build_db_bundle import (
 )
 from pob_ai.web.db_store import (
     LOCAL_DB_BUNDLE_DIR,
+    TREE_LAYOUT_SCHEMA_VERSION,
     DbStore,
     DbUnavailableError,
     InvalidDbIdError,
@@ -30,13 +32,14 @@ from pob_ai.web.sessions import has_poe2_checkout
 
 @pytest.fixture(scope="module")
 def db_bundle_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """로컬에 이미 빌드된 번들이 있으면 재사용하고, 없으면 임시 경로에 1회 빌드한다."""
-    poe1_ok = (LOCAL_DB_BUNDLE_DIR / "poe1" / "manifest.json").is_file()
-    poe2_needed = has_poe2_checkout()
-    poe2_ok = (not poe2_needed) or (
-        LOCAL_DB_BUNDLE_DIR / "poe2" / "manifest.json"
-    ).is_file()
-    if poe1_ok and poe2_ok:
+    """공개 트리 API가 읽을 수 있는 스키마의 로컬 번들만 재사용한다."""
+    local = DbStore(LOCAL_DB_BUNDLE_DIR)
+    games: tuple[GameId, ...] = ("poe1", "poe2") if has_poe2_checkout() else ("poe1",)
+    if all(
+        local.has_game(game)
+        and local.manifest(game).get("treeLayoutSchema") == TREE_LAYOUT_SCHEMA_VERSION
+        for game in games
+    ):
         return LOCAL_DB_BUNDLE_DIR
     out = tmp_path_factory.mktemp("db_bundle")
     build_bundles(out, include_icons=False)
@@ -169,6 +172,48 @@ def test_db_index_detail_and_cold_tree_layout_use_zero_workers(
             tree_body = tree_res.json()
             assert tree_body["treeVersion"] == idx["treeVersion"]
             assert len(tree_body["nodes"]) > 500
+
+
+@pytest.mark.parametrize(
+    ("game", "valid", "invalid"),
+    [
+        (
+            "poe1",
+            {
+                "witch": ("Witch", "위치"),
+                "warden": ("Warden", "워든"),
+                "chaos-bloodline": ("Chaos Bloodline", "혼돈 혈맹"),
+                "saresh-bloodline": ("Saresh Bloodline", None),
+            },
+            ("raider", "trialmaster", "stormweaver", "unknown-class", "../witch"),
+        ),
+        pytest.param(
+            "poe2",
+            {
+                "abyssal-lich": ("Abyssal Lich", "심연의 리치"),
+                "stormweaver": ("Stormweaver", "스톰위버"),
+            },
+            ("warden", "chaos-bloodline", "Abyssal Lich"),
+            marks=pytest.mark.skipif(
+                not has_poe2_checkout(), reason="PoB2 checkout required"
+            ),
+        ),
+    ],
+)
+def test_db_class_views_use_public_slugs_and_labels(
+    db_bundle_dir: Path,
+    game: GameId,
+    valid: dict[str, tuple[str, str | None]],
+    invalid: tuple[str, ...],
+) -> None:
+    """직업·전직·혈통은 해당 게임의 공개 이름으로만 조회하고 공식 번역을 표시한다."""
+    store = DbStore(db_bundle_dir)
+    for slug, label in valid.items():
+        assert store.validate_view_target(game, "classes", slug)
+        assert store.resolve_view_label(game, "classes", slug) == label
+    for slug in invalid:
+        assert not store.validate_view_target(game, "classes", slug)
+        assert store.resolve_view_label(game, "classes", slug) is None
 
 
 def test_db_disambiguation_flavour_and_rune_normalization(db_bundle_dir: Path) -> None:

@@ -9,6 +9,7 @@ import type { DbBuildBridge } from "./buildBridge";
 import { indexPath, readIndex, useDbResource } from "./data";
 import { DbAffixesView } from "./DbAffixesView";
 import { DbCatalogue } from "./DbCatalogue";
+import { DbClassesView } from "./DbClassesView";
 import { DbTabLayout, sectionTitles } from "./DbTabLayout";
 import { DbHistoryView } from "./DbHistoryView";
 import { ResourceError } from "./DbNotice";
@@ -67,7 +68,7 @@ export default function DbWorkspace({ address, defaultGame, navigate, bridge }: 
     });
   }, [game, category, isKo, lang]);
 
-  return <main className={"db-workspace" + (id && !route.invalid ? " has-selection" : "")} aria-label="POB AGENT DB">
+  return <main className={"db-workspace" + (id && !route.invalid && category !== "classes" ? " has-selection" : "")} aria-label="POB AGENT DB">
     {route.invalid ? <div className="db-notice" role="alert">
       {tKey("db.unknownAddress", "Unknown DB address.")}{" "}
       <button onClick={() => navigate(dbPath(defaultGame, "items"), true)}>{tKey("db.browseDb", "Browse DB")}</button>
@@ -77,6 +78,8 @@ export default function DbWorkspace({ address, defaultGame, navigate, bridge }: 
         <DbHistoryView game={game} index={index.data} params={params} compact={compact} bridge={bridge} navigate={navigate}/>
       </> : category === "affixes" ? (
         <DbAffixesView key={game + "/affixes"} game={game} version={index.data?.treeVersion} params={params} navigate={navigate}/>
+      ) : category === "classes" ? (
+        <DbClassesView key={game + "/classes"} game={game} id={id} params={params} index={index.data} navigate={navigate}/>
       ) : <DbCatalogue key={game + "/" + category} game={game} category={category} id={id} params={params}
         address={address} compact={compact} index={index.data} indexError={index.error} retryIndex={index.retry}
         bridge={bridge} navigate={navigate}/>}

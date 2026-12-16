@@ -17,6 +17,7 @@ from pob_ai.web import create_app
 from pob_ai.web import http_policy
 from pob_ai.web.auth_api import AUTH_COOKIE_NAME, GoogleIdentity, GoogleOAuthConfig
 from pob_ai.web.auth_store import AuthStore
+from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR
 
 
 ADMIN = "/api/admin"
@@ -91,6 +92,17 @@ def view_bundle(tmp_path: Path) -> Path:
             {
                 "game": "poe2",
                 "treeVersion": "1_0",
+                "characterClasses": {
+                    "classes": [
+                        {
+                            "name": "Witch",
+                            "ascendancies": [
+                                {"name": "Blood Mage", "internalName": "Blood Mage"}
+                            ],
+                        }
+                    ],
+                    "secondaryAscendancies": [],
+                },
                 "nodes": [{"id": 45202, "name": "Ancestral Bond"}],
             },
         ),
@@ -321,7 +333,10 @@ def test_pageview_limit_is_per_peer_and_excluded_from_operational_metrics(
 def test_db_views_validate_public_targets(tmp_path: Path, view_bundle: Path) -> None:
     proxy = "192.0.2.20"
     app = create_app(
-        session_store_dir=tmp_path, db_bundle_dir=view_bundle, trusted_proxies=(proxy,)
+        session_store_dir=tmp_path,
+        db_bundle_dir=view_bundle,
+        i18n_bundle_dir=DEFAULT_BUNDLE_DIR,
+        trusted_proxies=(proxy,),
     )
     headers = {"Origin": ORIGIN, "X-Forwarded-Proto": "https"}
     with TestClient(app, base_url="http://testserver", client=(proxy, 50000)) as client:
@@ -329,6 +344,8 @@ def test_db_views_validate_public_targets(tmp_path: Path, view_bundle: Path) -> 
             ("/api/db/poe1/views", {"section": "items", "event": "list"}),
             (DB_VIEWS, {"section": "gems", "event": "detail"}),
             (DB_VIEWS, {"section": "gems", "event": "detail", "id": "spark"}),
+            (DB_VIEWS, {"section": "classes", "event": "list"}),
+            (DB_VIEWS, {"section": "classes", "event": "detail", "id": "blood-mage"}),
             (DB_VIEWS, {"section": "passives", "event": "detail", "id": "1_0:45202"}),
             (DB_VIEWS, {"section": "passives", "event": "detail", "id": "45202"}),
             (
@@ -337,7 +354,7 @@ def test_db_views_validate_public_targets(tmp_path: Path, view_bundle: Path) -> 
             ),
         ):
             view = client.post(path, json=payload, headers=headers)
-            assert view.status_code == 204
+            assert view.status_code == 204, payload
             assert view.headers["cache-control"] == "no-store"
             assert not view.content
 
@@ -348,6 +365,8 @@ def test_db_views_validate_public_targets(tmp_path: Path, view_bundle: Path) -> 
             {"section": "gems", "event": "list", "id": "spark"},
             {"section": "gems", "event": "detail", "id": None},
             {"section": "items", "event": "detail", "id": "spark"},
+            {"section": "classes", "event": "detail", "id": "Blood Mage"},
+            {"section": "classes", "event": "detail", "id": "unknown-class"},
             {"section": "passives", "event": "detail", "id": "0_5:45202"},
             {"section": "history", "event": "detail", "id": "poe2-0_4..poe2-0_6"},
         ):
@@ -367,9 +386,16 @@ def test_db_views_validate_public_targets(tmp_path: Path, view_bundle: Path) -> 
             == 400
         )
         _grant_account_cookie(client, tmp_path)
-        summary = client.get(ADMIN + "/overview").json()["dbUsage"]["summary"]
-        assert summary["list24h"] == 1 and summary["detail24h"] == 5
-        assert summary["poe1Views24h"] == 1 and summary["poe2Views24h"] == 5
+        usage = client.get(ADMIN + "/overview").json()["dbUsage"]
+        summary = usage["summary"]
+        assert summary["list24h"] == 2 and summary["detail24h"] == 6
+        assert summary["poe1Views24h"] == 1 and summary["poe2Views24h"] == 7
+        classes = next(s for s in usage["sections"] if s["section"] == "classes")
+        assert classes["list24h"] == classes["detail24h"] == 1
+        top_class = next(i for i in usage["topItems"] if i["section"] == "classes")
+        assert top_class["id"] == "blood-mage"
+        assert top_class["name"] == "Blood Mage"
+        assert top_class["nameKo"] == "블러드 메이지"
 
 
 def test_bot_db_views_beacon_excluded_and_counted_separately(

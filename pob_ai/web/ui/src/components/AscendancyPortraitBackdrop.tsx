@@ -93,3 +93,62 @@ export const AscendancyPortraitBackdrop: React.FC<
     </div>
   );
 };
+
+export interface ClassPortraitBadgeProps {
+  game: GameId;
+  className?: string | null;
+  ascendancy?: string | null;
+  size?: number;
+  title?: string;
+  extraClassName?: string;
+}
+
+/** 공식 4K 직업·어센던시 초상화를 얼굴 중심 원형 아바타 뱃지로 표시한다. */
+export const ClassPortraitBadge: React.FC<ClassPortraitBadgeProps> = ({
+  game,
+  className,
+  ascendancy,
+  size = 32,
+  title,
+  extraClassName,
+}) => {
+  const cleanAsc =
+    ascendancy && ascendancy !== "None" ? ascendancy.trim() : "";
+  const cleanCls = (className || "").trim();
+  const portrait =
+    cleanAsc || cleanCls ? resolvePortraitCoord(game, cleanAsc, cleanCls) : null;
+  if (!portrait) return null;
+
+  const { cellWidth, cellHeight } = MANIFEST;
+  const square = Math.min(cellWidth, cellHeight);
+  const offsetX = Math.round((cellWidth - square) / 2);
+  const cropBox = `${portrait.x + offsetX} ${portrait.y} ${square} ${square}`;
+  const accentRgb = getClassAccentRgb(cleanCls || cleanAsc);
+
+  return (
+    <span
+      className={`db-class-portrait-badge${extraClassName ? ` ${extraClassName}` : ""}`}
+      title={title}
+      style={
+        {
+          width: size,
+          height: size,
+          minWidth: size,
+          minHeight: size,
+          "--asc-accent-rgb": accentRgb,
+        } as React.CSSProperties
+      }
+      aria-hidden={title ? undefined : "true"}
+    >
+      <svg
+        key={`badge:${game}:${cleanAsc || cleanCls}`}
+        viewBox={cropBox}
+        width={size}
+        height={size}
+        preserveAspectRatio="xMidYMid slice"
+      >
+        <image href={portrait.sheetUrl} />
+      </svg>
+    </span>
+  );
+};

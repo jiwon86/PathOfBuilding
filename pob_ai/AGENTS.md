@@ -76,6 +76,7 @@ temporary unpinned flasks. The exported build keeps the caller's combat configur
 - Every behaviour gets a test on the latest tree, and a test that guards a fix has to fail without it.
   Nothing is mocked: the tests drive the real engine, and the MCP server through a real client.
 - Lua files use tabs (repo `.editorconfig`); Python is formatted with `ruff format` defaults.
+- **Local web preview port**: Always run the local web server on `http://127.0.0.1:8765` (`python -m pob_ai.web --host 127.0.0.1 --port 8765`) — this is the port allowlisted for Google OAuth sign-in and CORS. Do not spawn ad-hoc preview servers on alternate ports like `8766`/`8767`.
 
 ## Tests
 
@@ -122,6 +123,7 @@ python pob_ai/scripts/sync_upstream.py sync --capture-history --commit
 python pob_ai/scripts/sync_client_data.py check --game poe2 --json
 python pob_ai/scripts/sync_client_data.py sync --game poe2 --force-extract --json
 python -m pob_ai.scripts.sync_client_icons --game poe2 [--check]
+python -m pob_ai.web --host 127.0.0.1 --port 8765
 python -m pob_ai.web.build_db_bundle --out pob_ai/out/db [--capture-history] [--fresh-icon-cache --fail-on-missing-icons]
 ```
 

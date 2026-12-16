@@ -69,6 +69,7 @@ from pob_ai.ladder.errors import LadderError
 from .combat_presets import combat_preset
 from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
+from .admin_db_usage import DB_EVENTS, DB_GAMES, DB_SECTIONS
 from .admin_error_logs import EmptyWeaponSwapTracker, detect_import_anomalies
 from .admin_update_watch import RemoteUpdateMonitor
 from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
@@ -1048,7 +1049,12 @@ def create_app(
     comparisons = ItemComparisonBudget(worker_limit())
     empty_weapon_swap_tracker = EmptyWeaponSwapTracker()
     artwork = item_assets if item_assets is not None else ItemAssets()
-    static_db = db_store if db_store is not None else DbStore(bundle_dir=db_bundle_dir)
+    bundle = I18nBundle(i18n_bundle_dir) if i18n_bundle_dir is not None else None
+    static_db = (
+        db_store
+        if db_store is not None
+        else DbStore(bundle_dir=db_bundle_dir, i18n_bundle=bundle)
+    )
     update_watch = RemoteUpdateMonitor(
         data_dir=data_dir,
         db_store=static_db,
@@ -1119,9 +1125,6 @@ def create_app(
     )
     localization = localization if localization is not None else LocalizationCatalog()
     keywords = keywords if keywords is not None else KeywordCatalog()
-    bundle = None
-    if i18n_bundle_dir is not None:
-        bundle = I18nBundle(i18n_bundle_dir)
     economy = EconomyService(bundle=bundle)
     # Coalesce cold league requests before they occupy the shared thread pool.
     league_requests = {game: asyncio.Lock() for game in ("poe1", "poe2")}
@@ -1592,7 +1595,7 @@ def create_app(
         if content_type.strip().lower() != "application/json":
             return _error_response("DB 조회 요청은 application/json이어야 합니다", 415)
         game = request.path_params["game"]
-        if game not in ("poe1", "poe2"):
+        if game not in DB_GAMES:
             return _error_response("유효하지 않은 DB 게임입니다")
         try:
             body = await read_json_body(request, limit=512)
@@ -1604,16 +1607,9 @@ def create_app(
         ):
             return _error_response("DB 조회 요청 형식이 올바르지 않습니다")
         section, event = body["section"], body["event"]
-        if section not in (
-            "items",
-            "gems",
-            "passives",
-            "socketables",
-            "affixes",
-            "history",
-        ):
+        if section not in DB_SECTIONS:
             return _error_response("유효하지 않은 DB 조회 분류입니다")
-        if event not in ("list", "detail"):
+        if event not in DB_EVENTS:
             return _error_response("유효하지 않은 DB 조회 유형입니다")
         item_id = body.get("id")
         if "id" in body and (

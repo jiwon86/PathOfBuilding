@@ -346,9 +346,31 @@ def test_only_base_variants_inherit_a_translated_base_name(
             assert _render(service, path, "ja") == _render(service, path, "en")
 
 
+def test_class_sitemap_and_abyssal_lich_notables(seo: DbSeoService) -> None:
+    path = "/db/poe2/classes"
+    urls = _japanese_urls(seo, "poe2-classes")
+    assert f"{_ORIGIN}{path}/abyssal-lich" in urls
+    assert f"{_ORIGIN}{path}/smith-of-kitava" in urls
+    assert f"{_ORIGIN}{path}/witch" not in urls
+    listing = _localized_body(seo, path, "CollectionPage")
+    assert 'href="/db/poe2/classes/abyssal-lich?lang=ja">アビサルリッチ' in listing
+    assert 'href="/db/poe2/classes/witch?lang=ja">ウィッチ' in listing
+
+    abyssal = _localized_body(seo, f"{path}/abyssal-lich", "DefinedTerm")
+    assert "ウィッチ" in abyssal
+    assert "クーラマクの世話人 (Steward of Kulemak)" in abyssal
+    assert "Price of Power" not in abyssal
+    lich = _render(seo, f"{path}/lich", "ko")
+    assert "권능의 대가 (Price of Power)" in lich
+    assert "Steward of Kulemak" not in lich
+    assert _render(seo, f"{path}/witch", "ja") == _render(
+        seo, f"{path}/infernalist", "ja"
+    )
+
+
 def test_japanese_scope_and_missing_pages(seo: DbSeoService) -> None:
     assert _japanese_urls(seo, "core") == {
-        f"{_ORIGIN}/db/poe2/{category}" for category in _CATEGORIES
+        f"{_ORIGIN}/db/poe2/{category}" for category in (*_CATEGORIES, "classes")
     }
     assert not _japanese_urls(seo, "poe1-items")
     for path in (
@@ -366,6 +388,7 @@ def test_japanese_scope_and_missing_pages(seo: DbSeoService) -> None:
     for path in (
         "/db/poe2/unknown",
         "/db/poe2/items/no-such-item",
+        "/db/poe2/classes/chaos-bloodline",
         "/db/poe2/passives/0_0:1",
     ):
         missing = _render(seo, path, "ja", 404)

@@ -6,10 +6,11 @@ import type { GameId } from "../types";
 import type { DbSection } from "./types";
 
 // 영어 화면에서도 사전이 있어야 한국어 검색이 되는 분류. 색인에 한국어 이름이 없는 곳이다.
+//  - classes: 한국어 직업·전직·패시브 노드 검색이 사전의 classes·nodesById·nodeNames를 쓴다(DbClassesView).
 //  - passives: 한국어 패시브 이름·능력치 검색이 사전의 nodesById·nodeNames를 쓴다(rows.ts).
 //  - history: 한국어 전직 이름 검색이 사전의 classes를 쓴다(DbHistoryView).
 // 아이템·젬·소켓 장착물은 색인의 nameKo·baseNameKo로, 접사는 접사 자료의 affixKo로 한국어 검색을 한다.
-const ENGLISH_UI_PACK_SECTIONS: ReadonlySet<DbSection> = new Set<DbSection>(["passives", "history"]);
+const ENGLISH_UI_PACK_SECTIONS: ReadonlySet<DbSection> = new Set<DbSection>(["classes", "passives", "history"]);
 
 export function dbNeedsKoreanPack(section: DbSection, isKo: boolean): boolean {
   // 한국어 화면은 카드 요약·상세·툴팁의 능력치 번역에 사전을 쓴다.

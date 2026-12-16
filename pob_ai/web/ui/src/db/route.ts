@@ -1,7 +1,7 @@
 import type { GameId } from "../types";
 import type { DbSection } from "./types";
 
-export const dbCategories: readonly DbSection[] = ["items", "gems", "passives", "socketables", "affixes", "history"];
+export const dbCategories: readonly DbSection[] = ["items", "gems", "classes", "passives", "socketables", "affixes", "history"];
 export function isDbPath(path: string) {
   return path === "/db" || path.startsWith("/db/");
 }

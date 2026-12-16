@@ -2,7 +2,7 @@ import type { GameId, GemSocketColor, GemTooltipData, ItemSummary, SlotRuneEntry
 
 export type DbCategory = "items" | "gems" | "passives" | "socketables";
 
-export type DbSection = DbCategory | "affixes" | "history";
+export type DbSection = DbCategory | "classes" | "affixes" | "history";
 export type ChangeDirection = "buff" | "nerf" | "adjusted" | "added" | "removed";
 export type DiffCounts = Record<ChangeDirection, number>;
 export interface DbHistoryMeta {
