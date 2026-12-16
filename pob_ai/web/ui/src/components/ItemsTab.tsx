@@ -11,6 +11,9 @@ import { PresetControls } from "./PresetControls";
 import type {
   BuildState,
   CharacterRuneChoice,
+  ItemModRollPatch,
+  ItemRollLine,
+  ItemRollSection,
   ItemSocketEntry,
   ItemSummary,
   PresetScope,
@@ -29,7 +32,9 @@ import {
   type PlayerRequirementContext,
   type Poe2RuneHoverTarget,
   type Poe2RuneSocketSlot,
+  type UniqueRollEditorProps,
 } from "./PoeTooltip";
+import { clampRollFraction, rollLineKey } from "./uniqueRollMath";
 import { ItemCompareModal, useItemTextPaste } from "./ItemCompareModal";
 import { ItemCraftWorkbench } from "./ItemCraftWorkbench";
 import { resolveInitialRarity } from "./craftWorkbenchHelpers";
@@ -230,6 +235,80 @@ function buildRuneSocketSlots(item?: ItemSummary | null): Poe2RuneSocketSlot[] {
       iconUrl: filled ? rawIcons[idx] ?? null : null,
     };
   });
+}
+
+function buildInitialRollDrafts(rollLines?: ItemRollLine[]): Record<string, number> {
+  const drafts: Record<string, number> = {};
+  for (const rl of rollLines ?? []) {
+    drafts[rollLineKey(rl.section, rl.index)] = clampRollFraction(rl.range);
+  }
+  return drafts;
+}
+
+function useUniqueRollDraftState(item: ItemSummary | null | undefined, scopeKey: string) {
+  const rollLines = item?.rollLines;
+  const syncSig = useMemo(
+    () =>
+      `${scopeKey}::${item?.id ?? ""}::${item?.raw ?? ""}::${
+        rollLines?.map((r) => `${r.section}:${r.index}:${r.range}`).join("|") ?? ""
+      }`,
+    [scopeKey, item?.id, item?.raw, rollLines],
+  );
+  const [drafts, setDrafts] = useState<Record<string, number>>(() =>
+    buildInitialRollDrafts(rollLines),
+  );
+
+  useEffect(() => {
+    setDrafts(buildInitialRollDrafts(rollLines));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncSig]);
+
+  const dirty = useMemo(
+    () =>
+      Boolean(
+        rollLines?.some((rl) => {
+          const rk = rollLineKey(rl.section, rl.index);
+          const val = drafts[rk] ?? rl.range;
+          return Math.abs(clampRollFraction(val) - clampRollFraction(rl.range)) > 1e-4;
+        }),
+      ),
+    [rollLines, drafts],
+  );
+
+  const handleChange = useCallback((section: ItemRollSection, index: number, range: number) => {
+    setDrafts((prev) => ({
+      ...prev,
+      [rollLineKey(section, index)]: clampRollFraction(range),
+    }));
+  }, []);
+
+  const handlePresetAll = useCallback(
+    (range: number) => {
+      const nextFrac = clampRollFraction(range);
+      const next: Record<string, number> = {};
+      for (const rl of rollLines ?? []) {
+        next[rollLineKey(rl.section, rl.index)] = nextFrac;
+      }
+      setDrafts(next);
+    },
+    [rollLines],
+  );
+
+  const handleReset = useCallback(() => {
+    setDrafts(buildInitialRollDrafts(rollLines));
+  }, [rollLines]);
+
+  const buildPatch = useCallback(
+    (): ItemModRollPatch[] =>
+      (rollLines ?? []).map((rl) => ({
+        section: rl.section,
+        index: rl.index,
+        range: clampRollFraction(drafts[rollLineKey(rl.section, rl.index)] ?? rl.range),
+      })),
+    [rollLines, drafts],
+  );
+
+  return { drafts, dirty, handleChange, handlePresetAll, handleReset, buildPatch };
 }
 
 // PoE1 장비 슬롯 위 미니어처 소켓·링크 오버레이
@@ -738,6 +817,14 @@ export const ItemsTab: React.FC<Props> = ({
   const mergedSelectedItem: ItemSummary | null = currentSlotEntry?.item
     ? { ...currentSlotEntry.item, ...(detailItem ?? {}) }
     : detailItem;
+  const equippedRolls = useUniqueRollDraftState(
+    mergedSelectedItem,
+    `eq:${state.sessionId}:${selectedSlot}`,
+  );
+  const pendingRolls = useUniqueRollDraftState(
+    pendingUnique,
+    `cand:${state.sessionId}:${selectedSlot}:${pendingUnique?.title ?? ""}`,
+  );
   // 최신 slotDetail이 현재 슬롯과 일치하고 영문 PoB 원문이 있을 때만 명시적 복사 버튼을 활성화한다.
   const copyableItemRaw =
     currentSlotEntry?.item &&
@@ -1058,12 +1145,14 @@ export const ItemsTab: React.FC<Props> = ({
     if (!pendingUnique) return;
     const title = pendingUnique.title || pendingUnique.name;
     const baseName = pendingUnique.baseName;
+    const modRolls = pendingRolls.dirty ? pendingRolls.buildPatch() : undefined;
     void runAction(async () => {
       const next = await api.equipItem(state.sessionId, {
         slot: selectedSlot,
         unique: title,
         ...(baseName ? { baseName } : {}),
         ...selection,
+        ...(modRolls?.length ? { modRolls } : {}),
       });
       setPendingUnique(null);
       return next;
@@ -1080,6 +1169,51 @@ export const ItemsTab: React.FC<Props> = ({
       }),
     );
   };
+
+  const handleApplyEquippedRolls = () => {
+    if (!mergedSelectedItem?.raw || !mergedSelectedItem.rollLines?.length) return;
+    const modRolls = equippedRolls.buildPatch();
+    if (!modRolls.length) return;
+    void runAction(() =>
+      api.equipItem(state.sessionId, {
+        slot: selectedSlot,
+        raw: mergedSelectedItem.raw,
+        modRolls,
+      }),
+    );
+  };
+
+  const equippedRollEditor: UniqueRollEditorProps | undefined =
+    !readOnly &&
+    Boolean(mergedSelectedItem?.raw) &&
+    (mergedSelectedItem?.rollLines?.length ?? 0) > 0
+      ? {
+          draftRolls: equippedRolls.drafts,
+          busy,
+          dirty: equippedRolls.dirty,
+          applyLabel: t("롤 적용", "Apply Rolls"),
+          onChangeRoll: equippedRolls.handleChange,
+          onPresetAll: equippedRolls.handlePresetAll,
+          onReset: equippedRolls.handleReset,
+          onApply: handleApplyEquippedRolls,
+        }
+      : undefined;
+
+  const pendingRollEditor: UniqueRollEditorProps | undefined =
+    !readOnly && (pendingUnique?.rollLines?.length ?? 0) > 0
+      ? {
+          draftRolls: pendingRolls.drafts,
+          busy,
+          dirty: pendingRolls.dirty,
+          applyLabel: t("이 롤로 장착", "Equip with Rolls"),
+          onChangeRoll: pendingRolls.handleChange,
+          onPresetAll: pendingRolls.handlePresetAll,
+          onReset: pendingRolls.handleReset,
+          onApply: hasConfigurableVariants(pendingUnique)
+            ? undefined
+            : () => handleEquipPendingUnique({}),
+        }
+      : undefined;
 
   const markBrokenIcon = (url: string) => {
     setBrokenIcons((prev) => {
@@ -1913,6 +2047,7 @@ export const ItemsTab: React.FC<Props> = ({
             playerContext={playerContext}
             slotInactive={currentSlotEntry?.kind === "jewel" && !currentSlotEntry.active}
             runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
+            rollEditor={equippedRollEditor}
             onRuneHover={
               state.profile.hasRunes
                 ? (target) =>
@@ -2342,7 +2477,13 @@ export const ItemsTab: React.FC<Props> = ({
                         </details>
                       ) : <p>{t("현재 비어 있는 슬롯", "Currently empty slot")}</p>}
                       <h4>{t("교체 후보", "Candidate")}</h4>
-                      <PoeItemTooltip game={state.game} item={pendingUnique} slotName={selectedSlot} playerContext={playerContext} />
+                      <PoeItemTooltip
+                        game={state.game}
+                        item={pendingUnique}
+                        slotName={selectedSlot}
+                        playerContext={playerContext}
+                        rollEditor={pendingRollEditor}
+                      />
                     </div>
                   )}
                   {hasConfigurableVariants(pendingUnique) ? (

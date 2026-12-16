@@ -19,11 +19,19 @@ function subscribeTooltipSheet(listener: () => void) {
 }
 
 export function useCompactWorkspace() {
-  return useSyncExternalStore(subscribe, () => compactLayout.matches);
+  return useSyncExternalStore(
+    subscribe,
+    () => compactLayout.matches,
+    () => false,
+  );
 }
 
 export function useCompactTooltipSheet() {
-  return useSyncExternalStore(subscribeTooltipSheet, () => compactTooltipSheet.matches);
+  return useSyncExternalStore(
+    subscribeTooltipSheet,
+    () => compactTooltipSheet.matches,
+    () => false,
+  );
 }
 
 type Props = {

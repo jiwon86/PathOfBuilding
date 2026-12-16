@@ -1,7 +1,7 @@
 // 인게임 Path of Exile 1 & 2 원본 규격을 따르는 패시브/아이템 툴팁 컴포넌트 (KOR 공식 번역 · 임시 번역 · 원문 보기 지원)
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Languages, Loader2 } from "lucide-react";
+import { Check, Languages, Loader2, RotateCcw, SlidersHorizontal } from "lucide-react";
 import { translateCostString, useGameI18n, type TranslatedText } from "../gameI18n";
 import { useI18n } from "../i18n";
 import { passivePrerequisites, passiveUnlockAscendancy } from "../passiveNodeUnlock";
@@ -18,6 +18,8 @@ import type {
   GemTooltipData,
   GemTooltipProperties,
   GemTooltipStatLine,
+  ItemRollLine,
+  ItemRollSection,
   ItemSocketEntry,
   ItemSummary,
   NodeDeltaResponse,
@@ -30,6 +32,16 @@ import type {
   TreeLayoutNode,
 } from "../types";
 import { cleanPoBModTags, tooltipModLines, type ItemModDiff, type ModChange } from "./itemModDiff";
+import { RollSliderControl } from "./RollSliderControl";
+import {
+  applyRollPreviewToLine,
+  clampRollFraction,
+  formatRollRangeLabel,
+  inputValueToRollRange,
+  resolveRollControlSpec,
+  rollLineKey,
+  sliderValueToRollRange,
+} from "./uniqueRollMath";
 import { splitInlineNumericDiff, type DiffTextLine } from "../db/patchTooltipDiff";
 import { FlavourText, useFlavourText } from "./FlavourText";
 import { PassiveAnointRecipe } from "./PassiveAnointRecipe";
@@ -1136,11 +1148,35 @@ function translateRuneType(rawType?: string | null, isKo?: boolean): string {
   return RUNE_TYPE_KO[rawType] ?? rawType;
 }
 
-function translateRuneLimit(rawLimit: string, isKo: boolean): string {
-  if (!isKo) return rawLimit;
-  const m = rawLimit.match(/Limited to:\s*(\d+)/i);
-  if (m) return `장착 제한: ${m[1]}개`;
-  return rawLimit;
+/** 룬 장착 제한(문자열 "Limited to: 1" 또는 PoB2 원본 정수 1)을 언어에 맞게 안전하게 포맷한다. */
+export function translateRuneLimit(
+  rawLimit: string | number | null | undefined,
+  isKo: boolean,
+  isJa = false,
+): string | null {
+  if (rawLimit === null || rawLimit === undefined) return null;
+  if (typeof rawLimit === "number") {
+    if (!Number.isFinite(rawLimit) || rawLimit <= 0) return null;
+    if (isKo) return `장착 제한: ${rawLimit}개`;
+    if (isJa) return `装備上限: ${rawLimit}`;
+    return `Limited to: ${rawLimit}`;
+  }
+  const text = String(rawLimit).trim();
+  if (!text) return null;
+  const limitedMatch = text.match(/^Limited to:\s*(\d+)(?:\s+(.+))?$/i);
+  if (limitedMatch) {
+    const count = limitedMatch[1];
+    const qualifier = limitedMatch[2]?.trim();
+    if (isKo) return qualifier ? `장착 제한: ${count}개 (${qualifier})` : `장착 제한: ${count}개`;
+    if (isJa) return qualifier ? `装備上限: ${count} (${qualifier})` : `装備上限: ${count}`;
+    return text;
+  }
+  if (/^\d+$/.test(text)) {
+    if (isKo) return `장착 제한: ${text}개`;
+    if (isJa) return `装備上限: ${text}`;
+    return `Limited to: ${text}`;
+  }
+  return text;
 }
 
 function itemTooltipLabel(original: string, translation: TranslatedText, useKo: boolean) {
@@ -1353,12 +1389,13 @@ export const PoeRuneTooltip = React.forwardRef<HTMLDivElement, PoeRuneTooltipPro
             </div>
           )}
 
-          {(meta?.limit || meta?.isSocketBound) && (
+          {(translateRuneLimit(meta?.limit, isKo, isJaPoe2) || meta?.isSocketBound) && (
             <>
               {separator}
-              {meta?.limit && (
-                <div className="poe-rune-tt-limit">{translateRuneLimit(meta.limit, isKo)}</div>
-              )}
+              {(() => {
+                const limitLabel = translateRuneLimit(meta?.limit, isKo, isJaPoe2);
+                return limitLabel ? <div className="poe-rune-tt-limit">{limitLabel}</div> : null;
+              })()}
               {meta?.isSocketBound && (
                 <div className="poe-rune-tt-note">
                   {isKo ? "장착 후 교체 불가 (소켓 고정)" : "Bound to socket once placed"}
@@ -1473,6 +1510,17 @@ function modDiffBadge(badge: ModChange["badge"], useKo: boolean) {
   return <span className="poe-tt-diff-badge">{label}</span>;
 }
 
+export interface UniqueRollEditorProps {
+  draftRolls: Record<string, number>;
+  busy?: boolean;
+  dirty: boolean;
+  applyLabel?: string;
+  onChangeRoll: (section: ItemRollSection, index: number, range: number) => void;
+  onPresetAll: (range: number) => void;
+  onReset: () => void;
+  onApply?: () => void;
+}
+
 interface ItemTooltipProps {
   game: GameId;
   item?: ItemSummary;
@@ -1491,6 +1539,7 @@ interface ItemTooltipProps {
   runeLabel?: string;
   playerContext?: PlayerRequirementContext;
   slotInactive?: boolean;
+  rollEditor?: UniqueRollEditorProps;
   footerSlot?: React.ReactNode;
   floating?: boolean;
   hideArt?: boolean;
@@ -1520,6 +1569,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       runeLabel = "Socketed Runes",
       playerContext,
       slotInactive = false,
+      rollEditor,
       footerSlot,
       floating = false,
       hideArt = false,
@@ -1540,6 +1590,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
     const [showOriginal, setShowOriginal] = useState(false);
     const [artFailed, setArtFailed] = useState(false);
     const [fallbackFailed, setFallbackFailed] = useState(false);
+    const [editingInputs, setEditingInputs] = useState<Record<string, string>>({});
 
     const name = propName ?? item?.title ?? item?.name ?? item?.baseName ?? "";
     const baseName = propBaseName ?? item?.baseName;
@@ -1578,6 +1629,78 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       explicits: propExplicits ?? item?.explicits,
       enchantModifiers: propEnchantModifiers ?? item?.enchantModifiers,
     });
+    const canAttachRolls =
+      !modDiff &&
+      !patchBanner &&
+      !propImplicits &&
+      !propExplicits &&
+      !propEnchantModifiers &&
+      Boolean(item?.rollLines?.length);
+    const { sectionRollMap, displayLines } = useMemo(() => {
+      const emptyRolls: Record<"enchantModifiers" | "implicits" | "explicits", Array<ItemRollLine | undefined>> = {
+        enchantModifiers: [],
+        implicits: [],
+        explicits: [],
+      };
+      if (!canAttachRolls || !item?.rollLines?.length) {
+        return { sectionRollMap: emptyRolls, displayLines: lines };
+      }
+      const byKey = new Map<string, ItemRollLine>();
+      for (const rl of item.rollLines) {
+        byKey.set(rollLineKey(rl.section, rl.index), rl);
+      }
+      const rawEnchants = item.enchantModifiers ?? [];
+      const rawImplicits = item.implicits ?? [];
+      const rawExplicits = item.explicits ?? [];
+      const isEnch = (line: string) => /\(enchant\)|\{enchant\}/i.test(line);
+
+      const seen = new Set<string>();
+      const enchantSources: Array<{ line: string; roll?: ItemRollLine }> = [];
+      const pushEnchant = (line: string, section: ItemRollSection, index: number) => {
+        const key = cleanPoBModTags(line).toLowerCase();
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        enchantSources.push({ line, roll: byKey.get(rollLineKey(section, index)) });
+      };
+      rawEnchants.forEach((line, i) => pushEnchant(line, "enchant", i + 1));
+      rawImplicits.forEach((line, i) => {
+        if (isEnch(line)) pushEnchant(line, "implicit", i + 1);
+      });
+
+      const implicitSources = rawImplicits
+        .map((line, i) => ({ line, roll: byKey.get(rollLineKey("implicit", i + 1)) }))
+        .filter((entry) => !isEnch(entry.line));
+      const explicitSources = rawExplicits.map((line, i) => ({
+        line,
+        roll: byKey.get(rollLineKey("explicit", i + 1)),
+      }));
+
+      const resolveDisplayText = (entry: { line: string; roll?: ItemRollLine }): string => {
+        if (!entry.roll) return entry.line;
+        const rk = rollLineKey(entry.roll.section, entry.roll.index);
+        const draftFrac = rollEditor ? (rollEditor.draftRolls[rk] ?? entry.roll.range) : entry.roll.range;
+        const preview = applyRollPreviewToLine(entry.roll, draftFrac);
+        const suffixMatch = entry.line.match(/\s*(\((?:crafted|fractured|enchant|scourge|desecrated)\))$/i);
+        const tagPrefixMatch = entry.line.match(/^((?:\{[^}]+\})+)/);
+        const prefix = tagPrefixMatch ? tagPrefixMatch[1].replace(/\{range:[^}]+\}/g, "") : "";
+        const suffix = suffixMatch && !preview.toLowerCase().endsWith(suffixMatch[1].toLowerCase()) ? ` ${suffixMatch[1]}` : "";
+        return `${prefix}${preview}${suffix}`;
+      };
+
+      return {
+        sectionRollMap: {
+          enchantModifiers: enchantSources.map((s) => s.roll),
+          implicits: implicitSources.map((s) => s.roll),
+          explicits: explicitSources.map((s) => s.roll),
+        },
+        displayLines: {
+          enchantModifiers: enchantSources.map(resolveDisplayText),
+          implicits: implicitSources.map(resolveDisplayText),
+          explicits: explicitSources.map(resolveDisplayText),
+          runeModifiers: lines.runeModifiers,
+        },
+      };
+    }, [canAttachRolls, item?.rollLines, item?.enchantModifiers, item?.implicits, item?.explicits, lines, rollEditor]);
     const unsupportedSet = useMemo(
       () =>
         new Set(
@@ -1606,7 +1729,8 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       setShowOriginal(false);
       setArtFailed(false);
       setFallbackFailed(false);
-    }, [name, baseName, game, primaryArtUrl, fallbackArtUrl]);
+      setEditingInputs({});
+    }, [name, baseName, game, primaryArtUrl, fallbackArtUrl, item?.raw]);
 
     const headerKind = resolveTooltipHeaderKind({ rarity, category: item?.type });
     const theme = headerKind === "foil" ? "relic" : headerKind === "normal" ? "item-normal" : headerKind;
@@ -1622,17 +1746,17 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       : undefined;
     const trRunes = runes.map((r) => translateItemName(game, r));
 
-    const enchantLines = translateItemModLines(lines.enchantModifiers, game, translateStatLine, {
+    const enchantLines = translateItemModLines(displayLines.enchantModifiers, game, translateStatLine, {
       classify: classifyItemMod,
       unsupportedSet,
       sectionDiff: modDiff?.enchantModifiers,
     });
-    const implicitLines = translateItemModLines(lines.implicits, game, translateStatLine, {
+    const implicitLines = translateItemModLines(displayLines.implicits, game, translateStatLine, {
       classify: classifyItemMod,
       unsupportedSet,
       sectionDiff: modDiff?.implicits,
     });
-    const explicitLines = translateItemModLines(lines.explicits, game, translateStatLine, {
+    const explicitLines = translateItemModLines(displayLines.explicits, game, translateStatLine, {
       classify: classifyItemMod,
       unsupportedSet,
       sectionDiff: modDiff?.explicits,
@@ -1650,7 +1774,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       const sourceEn = cleanPoBModTags(m.raw);
       const beforeEn = diff?.beforeText ? cleanPoBModTags(diff.beforeText) : undefined;
       const trBefore = beforeEn && useLocalized ? translateStatLine(game, beforeEn) : null;
-      return (
+      const diffLine = (
         <DiffModLine
           key={m.sourceIndices[0]}
           game={game}
@@ -1674,6 +1798,110 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
           }
         />
       );
+
+      if (rollEditor && canAttachRolls && section !== "runeModifiers") {
+        const rollsForSection = sectionRollMap[section];
+        const matchedRoll = m.sourceIndices
+          .map((idx) => rollsForSection[idx])
+          .find((rl): rl is ItemRollLine => Boolean(rl));
+        if (matchedRoll) {
+          const rk = rollLineKey(matchedRoll.section, matchedRoll.index);
+          const draftRange = clampRollFraction(rollEditor.draftRolls[rk] ?? matchedRoll.range);
+          const isModified = Math.abs(draftRange - clampRollFraction(matchedRoll.range)) > 1e-4;
+          const spec = resolveRollControlSpec(matchedRoll, draftRange);
+          const rangeLabel = formatRollRangeLabel(matchedRoll);
+          const actualPct = spec.actualMarkPct;
+          const sliderTone = isModified
+            ? "active"
+            : spec.isMax
+              ? "max"
+              : spec.pct >= 75
+                ? "high"
+                : "default";
+          const displayLineText = useLocalized ? m.tr.text : sourceEn;
+
+          return (
+            <div
+              key={`roll:${m.sourceIndices[0]}`}
+              className={`poe-tt-mod-roll-item ${isModified ? "is-modified" : ""}`}
+            >
+              {diffLine}
+              <RollSliderControl
+                rangeLabel={rangeLabel}
+                actualRollPct={actualPct}
+                actualRollTitle={
+                  useKo ? `현재 적용 롤: ${actualPct}%` : `Current item roll: ${actualPct}%`
+                }
+                sliderTone={sliderTone}
+                sliderMin={spec.min}
+                sliderMax={spec.max}
+                sliderStep={spec.step}
+                sliderValue={spec.value}
+                sliderFillPct={spec.fillPct}
+                sliderAriaLabel={
+                  useKo ? `${displayLineText} 롤 슬라이더` : `${displayLineText} roll slider`
+                }
+                pctLabel={spec.isMax ? "MAX" : `${spec.pct}%`}
+                isMaxPct={spec.isMax}
+                inputActive={isModified}
+                inputValue={editingInputs[rk] ?? spec.value}
+                inputStep={spec.step}
+                inputMin={spec.min}
+                inputMax={spec.max}
+                inputAriaLabel={
+                  useKo ? `${displayLineText} 수치 입력` : `${displayLineText} value input`
+                }
+                inputTitle={
+                  useKo
+                    ? spec.mode === "percent"
+                      ? "롤 비율(0~100%) 직접 입력"
+                      : `수치 직접 입력 (${spec.min}–${spec.max})`
+                    : spec.mode === "percent"
+                      ? "Edit roll percentage (0–100%)"
+                      : `Edit roll value (${spec.min}–${spec.max})`
+                }
+                unitSuffix={spec.unitSuffix}
+                disabled={rollEditor.busy}
+                onSliderChange={(nextVal) => {
+                  const nextRange = sliderValueToRollRange(matchedRoll, nextVal);
+                  if (nextRange === null) return;
+                  setEditingInputs((prev) => {
+                    if (!(rk in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[rk];
+                    return next;
+                  });
+                  rollEditor.onChangeRoll(matchedRoll.section, matchedRoll.index, nextRange);
+                }}
+                onInputChange={(nextVal) => {
+                  setEditingInputs((prev) => ({ ...prev, [rk]: nextVal }));
+                  const nextRange = inputValueToRollRange(matchedRoll, nextVal);
+                  if (nextRange !== null) {
+                    rollEditor.onChangeRoll(matchedRoll.section, matchedRoll.index, nextRange);
+                  }
+                }}
+                onInputBlur={() => {
+                  setEditingInputs((prev) => {
+                    if (!(rk in prev)) return prev;
+                    const next = { ...prev };
+                    delete next[rk];
+                    return next;
+                  });
+                }}
+                onInputKeyDown={(e) => {
+                  if (e.key === "Enter" && rollEditor.dirty && !rollEditor.busy && rollEditor.onApply) {
+                    e.preventDefault();
+                    setEditingInputs({});
+                    rollEditor.onApply();
+                  }
+                }}
+              />
+            </div>
+          );
+        }
+      }
+
+      return diffLine;
     };
 
     const untranslated = [...flavour.untranslated];
@@ -2243,6 +2471,83 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
               <>
                 {separator}
                 <FlavourText lines={flavour.lines} />
+              </>
+            )}
+
+            {rollEditor && canAttachRolls && (item?.rollLines?.length ?? 0) > 0 && (
+              <>
+                {separator}
+                <div className="poe-tt-roll-bar" role="group" aria-label={useKo ? "고유 가변 롤 조절" : "Unique Variable Rolls"}>
+                  <div className="poe-tt-roll-presets">
+                    <span className="poe-tt-roll-label">
+                      <SlidersHorizontal size={11} />
+                      <span>{useKo ? "가변 롤" : "Rolls"}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="poe-tt-roll-preset-btn"
+                      disabled={rollEditor.busy}
+                      onClick={() => {
+                        setEditingInputs({});
+                        rollEditor.onPresetAll(0);
+                      }}
+                    >
+                      {useKo ? "최소" : "Min"}
+                    </button>
+                    <button
+                      type="button"
+                      className="poe-tt-roll-preset-btn"
+                      disabled={rollEditor.busy}
+                      onClick={() => {
+                        setEditingInputs({});
+                        rollEditor.onPresetAll(0.5);
+                      }}
+                    >
+                      {useKo ? "중간" : "Mid"}
+                    </button>
+                    <button
+                      type="button"
+                      className="poe-tt-roll-preset-btn"
+                      disabled={rollEditor.busy}
+                      onClick={() => {
+                        setEditingInputs({});
+                        rollEditor.onPresetAll(1);
+                      }}
+                    >
+                      {useKo ? "최대" : "Max"}
+                    </button>
+                  </div>
+                  <div className="poe-tt-roll-actions">
+                    {rollEditor.dirty && (
+                      <button
+                        type="button"
+                        className="poe-tt-btn"
+                        disabled={rollEditor.busy}
+                        onClick={() => {
+                          setEditingInputs({});
+                          rollEditor.onReset();
+                        }}
+                      >
+                        <RotateCcw size={10} />
+                        <span>{useKo ? "되돌리기" : "Reset"}</span>
+                      </button>
+                    )}
+                    {rollEditor.onApply && (
+                      <button
+                        type="button"
+                        className="btn btn-gold btn-sm poe-tt-roll-apply-btn"
+                        disabled={rollEditor.busy || !rollEditor.dirty}
+                        onClick={() => {
+                          setEditingInputs({});
+                          rollEditor.onApply?.();
+                        }}
+                      >
+                        {rollEditor.busy ? <Loader2 size={11} className="spin" /> : <Check size={11} />}
+                        <span>{rollEditor.applyLabel ?? (useKo ? "롤 적용" : "Apply Rolls")}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
               </>
             )}
 

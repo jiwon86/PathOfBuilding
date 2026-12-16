@@ -280,6 +280,33 @@ export interface JewelRadiusInfo {
   allocatableNodeIds?: number[];
 }
 
+export type ItemRollSection = "enchant" | "implicit" | "explicit";
+
+export interface ItemRollRange {
+  min: number;
+  max: number;
+  sign?: string;
+  decimals: number;
+}
+
+export interface ItemRollLine {
+  section: ItemRollSection;
+  index: number;
+  line: string;
+  appliedLine: string;
+  minLine?: string;
+  maxLine?: string;
+  range: number;
+  ranges: ItemRollRange[];
+  fromCatalogue?: boolean;
+}
+
+export interface ItemModRollPatch {
+  section: ItemRollSection;
+  index: number;
+  range: number;
+}
+
 export interface ItemSummary {
   flavourText?: string[];
   flavourTextKo?: string[];
@@ -309,6 +336,7 @@ export interface ItemSummary {
   enchantModifiers?: string[];
   implicits?: string[];
   explicits?: string[];
+  rollLines?: ItemRollLine[];
   variant?: string | null;
   variants?: string[];
   altVariantSlots?: number;
@@ -696,7 +724,7 @@ export interface CharacterRuneChoice {
   name: string;
   lines: string[];
   levelReq?: number | null;
-  limit?: string | null;
+  limit?: string | number | null;
   iconUrl?: string | null;
 }
 
@@ -1580,7 +1608,7 @@ export interface SlotRuneEntry {
   lines: string[];
   levelReq: number;
   iconUrl?: string | null;
-  limit?: string | null;
+  limit?: string | number | null;
   isSocketBound?: boolean;
   canSocketInUniqueItems?: boolean;
   canSocketInJewellery?: boolean;

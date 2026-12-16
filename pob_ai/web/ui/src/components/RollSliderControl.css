@@ -1,0 +1,285 @@
+/* 오버레이 및 웹 PoB 고유 아이템 롤 조절 공용 슬라이더·숫자 입력 스타일 */
+
+.ov-tt-control-grid {
+  width: 100%;
+  max-width: 296px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 84px;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-roll-slider-wrap {
+  display: grid;
+  grid-template-columns: minmax(78px, auto) minmax(56px, 1fr) 34px;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ov-mod-range {
+  font-size: 10.5px;
+  color: #8f877b;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ov-roll-slider-trackbox {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  min-width: 56px;
+  height: 14px;
+}
+
+.ov-roll-actual-mark {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 1px;
+  background: rgba(255, 224, 135, 0.72);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.ov-roll-slider {
+  --fill-pct: 100%;
+  --slider-accent: #c8a567;
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 4px;
+  margin: 0;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--slider-accent) 0%,
+    var(--slider-accent) var(--fill-pct),
+    rgba(255, 255, 255, 0.14) var(--fill-pct),
+    rgba(255, 255, 255, 0.14) 100%
+  );
+  outline: none;
+  cursor: ew-resize;
+  position: relative;
+  z-index: 2;
+}
+
+.ov-roll-slider:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ov-roll-slider.is-active {
+  --slider-accent: #63cfc1;
+}
+
+.ov-roll-slider.is-max {
+  --slider-accent: #f0c969;
+}
+
+.ov-roll-slider.is-high {
+  --slider-accent: #74d39c;
+}
+
+.ov-roll-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #f6e2b3;
+  border: 1.5px solid #2b2113;
+  box-shadow: 0 0 0 1px rgba(230, 203, 148, 0.55), 0 1px 3px rgba(0, 0, 0, 0.8);
+  cursor: ew-resize;
+  transition: transform 0.1s;
+}
+
+.ov-roll-slider.is-active::-webkit-slider-thumb {
+  background: #a5f3e7;
+  border-color: #102a29;
+  box-shadow: 0 0 0 1px rgba(99, 207, 193, 0.65), 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+.ov-roll-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.16);
+}
+
+.ov-roll-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: transparent;
+}
+
+.ov-roll-slider::-moz-range-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #f6e2b3;
+  border: 1.5px solid #2b2113;
+  cursor: ew-resize;
+}
+
+.ov-mod-pct {
+  min-width: 28px;
+  text-align: left;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #cfc6b6;
+}
+
+.ov-mod-pct.is-max {
+  color: #ffd875;
+}
+
+.ov-min-edit {
+  box-sizing: border-box;
+  display: inline-grid;
+  grid-template-columns: 12px minmax(0, 1fr) 12px;
+  align-items: center;
+  width: 84px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.ov-min-edit.is-no-op {
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 0 7px;
+}
+
+.ov-min-edit.is-compact {
+  height: 21px;
+  padding: 0 6px;
+}
+
+.ov-min-edit.is-compact .ov-min-input {
+  font-size: 11px;
+}
+
+.ov-min-edit.is-active {
+  background: rgba(16, 36, 36, 0.9);
+  border: 1px solid rgba(88, 212, 202, 0.54);
+  color: #9de8dc;
+}
+
+.ov-min-edit.is-idle {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: #9e9689;
+}
+
+.ov-min-edit.is-idle:hover,
+.ov-min-edit.is-idle:focus-within {
+  border-color: rgba(200, 165, 103, 0.5);
+  color: #e6d8bd;
+}
+
+.ov-min-op {
+  text-align: left;
+  opacity: 0.82;
+}
+
+.ov-min-input {
+  width: 100%;
+  min-width: 0;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.ov-min-edit.is-active .ov-min-input {
+  color: #e6fffa;
+}
+
+.ov-min-input::-webkit-outer-spin-button,
+.ov-min-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.ov-min-unit {
+  text-align: right;
+  font-size: 10.5px;
+  opacity: 0.8;
+}
+
+.ov-min-unit:empty {
+  display: none;
+}
+
+@media (max-width: 560px) {
+  .ov-tt-control-grid {
+    max-width: none;
+    grid-template-columns: minmax(0, 1fr) 74px;
+    gap: 7px;
+  }
+
+  .ov-roll-slider-wrap {
+    grid-template-columns: auto minmax(48px, 1fr) 28px;
+    gap: 5px;
+  }
+
+  .ov-roll-slider-trackbox {
+    min-width: 48px;
+  }
+
+  .ov-mod-range {
+    font-size: 10px;
+    text-align: left;
+  }
+
+  .ov-mod-pct {
+    min-width: 26px;
+    font-size: 10px;
+    text-align: right;
+  }
+
+  .ov-min-edit {
+    width: 74px;
+    height: 26px;
+    padding: 0 5px;
+    font-size: 11px;
+  }
+
+  .ov-min-edit.is-no-op {
+    padding: 0 6px;
+  }
+}
+
+@media (max-width: 380px) {
+  .ov-tt-control-grid {
+    grid-template-columns: minmax(0, 1fr) 68px;
+    gap: 6px;
+  }
+
+  .ov-min-edit {
+    width: 68px;
+    padding: 0 4px;
+  }
+
+  .ov-roll-slider-wrap {
+    grid-template-columns: auto minmax(40px, 1fr) 26px;
+    gap: 4px;
+  }
+
+  .ov-roll-slider-trackbox {
+    min-width: 40px;
+  }
+}

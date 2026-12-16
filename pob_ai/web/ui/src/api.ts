@@ -46,6 +46,7 @@ import type {
   ItemCompareResponse,
   ItemCompareSlotsRequest,
   ItemCompareSlotsResponse,
+  ItemModRollPatch,
   ItemSummary,
   ManagePresetRequest,
   MyBuildsResponse,
@@ -1410,6 +1411,7 @@ export const api = {
       variant?: string;
       altVariants?: string[];
       variantGroups?: Record<string, number>;
+      modRolls?: ItemModRollPatch[];
       anoint?: string;
       runes?: string[];
       runeSockets?: number;

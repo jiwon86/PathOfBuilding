@@ -163,6 +163,283 @@ local function variantIndex(item, name)
 		{ variants = support.array({ unpack(variants) }) })
 end
 
+local ROLL_RANGE_PATTERN = "([%+%-]?)%((%-?%d+%.?%d*)%-(%-?%d+%.?%d*)%)"
+local ROLL_NUMBER_PATTERN = "[%+%-]?%d+%.?%d*"
+local ROLL_SECTIONS = {
+	{ name = "enchant", field = "enchantModLines" },
+	{ name = "implicit", field = "implicitModLines" },
+	{ name = "explicit", field = "explicitModLines" },
+}
+
+local function roundRange(value)
+	return math.floor(value * 1000000 + 0.5) / 1000000
+end
+
+local function normalizeRollText(text)
+	return tostring(text or ""):gsub("\n", " "):gsub("%s+", " "):match("^ *(.-) *$")
+end
+
+local function rollKey(text)
+	return normalizeRollText(text):lower()
+end
+
+local function modLineScalar(modLine)
+	if modLine.displayValueScalar then
+		return (modLine.valueScalar or 1) * modLine.displayValueScalar
+	end
+	return modLine.valueScalar
+end
+
+local function safeApplyRange(line, fraction, scalar, corruptedRange)
+	local clean = normalizeRollText(line)
+	local ok, rendered = pcall(itemLib.applyRange, clean, fraction, scalar, corruptedRange)
+	if ok and type(rendered) == "string" then
+		return rendered
+	end
+	return clean
+end
+
+local function countDecimals(numStr)
+	local dot = numStr:find("%.")
+	return dot and (#numStr - dot) or 0
+end
+
+local function extractRanges(templateLine)
+	local clean = normalizeRollText(templateLine)
+	local ranges = support.array()
+	local hasVariable = false
+	for sign, minStr, maxStr in clean:gmatch(ROLL_RANGE_PATTERN) do
+		local minNum = tonumber(minStr)
+		local maxNum = tonumber(maxStr)
+		if minNum and maxNum then
+			if math.abs(maxNum - minNum) > 1e-9 then
+				hasVariable = true
+			end
+			ranges[#ranges + 1] = {
+				min = minNum,
+				max = maxNum,
+				sign = sign ~= "" and sign or nil,
+				decimals = math.max(countDecimals(minStr), countDecimals(maxStr)),
+			}
+		end
+	end
+	return ranges, hasVariable
+end
+
+local function numberAtPosition(text, position)
+	for value in text:gmatch(ROLL_NUMBER_PATTERN) do
+		position = position - 1
+		if position == 0 then
+			return tonumber(value)
+		end
+	end
+end
+
+local function findCatalogueUnique(item)
+	if not item or (item.rarity ~= "UNIQUE" and item.rarity ~= "RELIC") or not item.title then
+		return nil
+	end
+	local key = tostring(item.title):lower()
+	local list = launch and launch.main and launch.main.uniqueDB and launch.main.uniqueDB.list
+	if list and item.baseName then
+		for _, candidate in pairs(list) do
+			if candidate.title and candidate.title:lower() == key and candidate.baseName == item.baseName then
+				return candidate
+			end
+		end
+	end
+	return M.uniqueIndex()[key]
+end
+
+local function matchCatalogueTemplate(catalogueItem, field, modLine, consumed)
+	if not catalogueItem then
+		return nil
+	end
+	local catLines = catalogueItem[field] or { }
+	local curKey = rollKey(modLine.line)
+	local scalar = modLineScalar(modLine)
+	local corruptedRange = modLine.corruptedRange
+	local function tryMatch(catLine)
+		local catText = normalizeRollText(catLine.line)
+		local first, _, sign, fromStr, toStr = catText:find(ROLL_RANGE_PATTERN)
+		if not first then
+			return nil
+		end
+		local _, precedingNumbers = catText:sub(1, first - 1):gsub(ROLL_NUMBER_PATTERN, "")
+		local position = precedingNumbers + 1
+		local observed = numberAtPosition(normalizeRollText(modLine.line), position)
+		if not observed then
+			return nil
+		end
+		local fromNum, toNum = tonumber(fromStr), tonumber(toStr)
+		if not fromNum or not toNum then
+			return nil
+		end
+		local delta = toNum - fromNum
+		local candidates = { }
+		if math.abs(delta) <= 1e-9 then
+			candidates[1] = 0.5
+		else
+			local rawVal = sign == "-" and -observed or observed
+			candidates[#candidates + 1] = (rawVal - fromNum) / delta
+			candidates[#candidates + 1] = (-rawVal - fromNum) / delta
+			local totalScalar = (scalar or 1) * (corruptedRange or 1)
+			if math.abs(totalScalar - 1) > 1e-6 then
+				local unscaled = rawVal / totalScalar
+				candidates[#candidates + 1] = (unscaled - fromNum) / delta
+				candidates[#candidates + 1] = (-unscaled - fromNum) / delta
+			end
+		end
+		for _, frac in ipairs(candidates) do
+			if frac >= -1e-4 and frac <= 1 + 1e-4 then
+				local clamped = math.max(0, math.min(1, roundRange(frac)))
+				local rendered = safeApplyRange(catText, clamped, scalar, corruptedRange)
+				if rollKey(rendered) == curKey then
+					return catText, clamped
+				end
+			end
+		end
+	end
+
+	for pass = 1, 2 do
+		for idx, catLine in ipairs(catLines) do
+			if not consumed[idx] and not catLine.disabled then
+				local eligible = pass == 2 or catalogueItem:CheckModLineVariant(catLine)
+				if eligible then
+					local tpl, frac = tryMatch(catLine)
+					if tpl then
+						consumed[idx] = true
+						return tpl, frac
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function describeRollLines(item)
+	if not item or (item.rarity ~= "UNIQUE" and item.rarity ~= "RELIC") then
+		return nil
+	end
+	local rollLines = support.array()
+	local catalogueItem
+	local catalogueLoaded = false
+	local function getCatalogue()
+		if not catalogueLoaded then
+			catalogueItem = findCatalogueUnique(item)
+			catalogueLoaded = true
+		end
+		return catalogueItem
+	end
+
+	for _, sec in ipairs(ROLL_SECTIONS) do
+		local consumed = { }
+		local sel = selectedLines(item, item[sec.field])
+		for idx, modLine in ipairs(sel) do
+			if not modLine.disabled then
+				local templateLine, fraction, fromCatalogue
+				local directText = normalizeRollText(modLine.line)
+				if directText:find(ROLL_RANGE_PATTERN) then
+					templateLine = directText
+					fraction = type(modLine.range) == "number" and modLine.range or (main.defaultItemAffixQuality or 0.5)
+					fromCatalogue = false
+				else
+					local cat = getCatalogue()
+					if cat then
+						local tpl, frac = matchCatalogueTemplate(cat, sec.field, modLine, consumed)
+						if tpl then
+							templateLine = tpl
+							fraction = frac
+							fromCatalogue = true
+						end
+					end
+				end
+
+				if templateLine then
+					local ranges, hasVariable = extractRanges(templateLine)
+					if hasVariable and #ranges > 0 then
+						local clamped = math.max(0, math.min(1, roundRange(fraction)))
+						local scalar = modLineScalar(modLine)
+						local corruptedRange = modLine.corruptedRange
+						local entry = support.object({
+							section = sec.name,
+							index = idx,
+							line = templateLine,
+							appliedLine = safeApplyRange(templateLine, clamped, scalar, corruptedRange),
+							minLine = safeApplyRange(templateLine, 0, scalar, corruptedRange),
+							maxLine = safeApplyRange(templateLine, 1, scalar, corruptedRange),
+							range = clamped,
+							ranges = ranges,
+						})
+						if fromCatalogue then
+							entry.fromCatalogue = true
+						end
+						rollLines[#rollLines + 1] = entry
+					end
+				end
+			end
+		end
+	end
+	return #rollLines > 0 and rollLines or nil
+end
+
+local function applyModRolls(item, modRolls)
+	local sectionField = {
+		enchant = "enchantModLines",
+		implicit = "implicitModLines",
+		explicit = "explicitModLines",
+	}
+	local cacheSelected = { }
+	local catalogueItem
+	local catalogueLoaded = false
+	local function getCatalogue()
+		if not catalogueLoaded then
+			catalogueItem = findCatalogueUnique(item)
+			catalogueLoaded = true
+		end
+		return catalogueItem
+	end
+	local consumedBySection = { enchant = { }, implicit = { }, explicit = { } }
+
+	for _, entry in ipairs(modRolls) do
+		if type(entry) ~= "table" then
+			support.fail("invalid_argument", "each mod_rolls entry must be an object")
+		end
+		local section = support.required(entry, "section", "string")
+		local field = sectionField[section]
+		if not field then
+			support.fail("invalid_argument", "unsupported mod_rolls section: " .. tostring(section))
+		end
+		local index = support.integer(support.required(entry, "index", "number"), "mod_rolls index")
+		local range = support.required(entry, "range", "number")
+		if range ~= range or range < 0 or range > 1 then
+			support.fail("invalid_argument", "mod_rolls range must be between 0 and 1")
+		end
+		if not cacheSelected[section] then
+			cacheSelected[section] = selectedLines(item, item[field])
+		end
+		local target = cacheSelected[section][index]
+		if not target then
+			support.fail("invalid_argument", section .. " modifier index " .. index .. " is out of range")
+		end
+		local clamped = roundRange(range)
+		local targetText = normalizeRollText(target.line)
+		if targetText:find(ROLL_RANGE_PATTERN) then
+			target.range = clamped
+		else
+			local cat = getCatalogue()
+			local tpl = cat and matchCatalogueTemplate(cat, field, target, consumedBySection[section]) or nil
+			if not tpl then
+				support.fail("invalid_argument", section .. " modifier index " .. index .. " does not have a variable roll")
+			end
+			target.line = tpl
+			target.range = clamped
+		end
+	end
+	item:BuildAndParseRaw()
+end
+
 local function makeItem(spec)
 	if type(spec) ~= "table" then
 		support.fail("invalid_argument", "an item must be given as an object with 'raw', 'unique' or 'craft'")
@@ -177,6 +454,7 @@ local function makeItem(spec)
 	end
 	local without = support.list(spec, "without", true)
 	local alts = support.list(spec, "alt_variants", true)
+	local modRolls = support.list(spec, "mod_rolls", true)
 	local variantName = support.optional(spec, "variant", "string")
 	local groups = support.optional(spec, "variant_groups", "table")
 	if groups and (getmetatable(groups) or { }).__jsontype ~= "object" then
@@ -188,11 +466,17 @@ local function makeItem(spec)
 	if without and (getmetatable(without) or { }).__jsontype ~= "array" then
 		support.fail("invalid_argument", "parameter 'without' must be an array")
 	end
+	if modRolls and (getmetatable(modRolls) or { }).__jsontype ~= "array" then
+		support.fail("invalid_argument", "parameter 'mod_rolls' must be an array")
+	end
 	if craft then
 		if variantName or (groups and next(groups)) then support.fail("invalid_argument", "crafted items have no variant selections") end
 		if alts and #alts > 0 then support.fail("invalid_argument", "crafted items have no alternate variant slots") end
 		if without then
 			support.fail("invalid_argument", "'without' is available for raw and unique items")
+		end
+		if modRolls and #modRolls > 0 then
+			support.fail("invalid_argument", "'mod_rolls' is available for unique items")
 		end
 		return crafting.create(craft)
 	end
@@ -254,6 +538,12 @@ local function makeItem(spec)
 			if item:CheckModLineVariant(line) and line.range then line.range = roll end
 		end
 		item:BuildAndParseRaw()
+	end
+	if modRolls and #modRolls > 0 then
+		if item.rarity ~= "UNIQUE" and item.rarity ~= "RELIC" then
+			support.fail("invalid_argument", "parameter 'mod_rolls' is only supported for unique items")
+		end
+		applyModRolls(item, modRolls)
 	end
 	if without then
 		omitExplicitLines(item, without)
@@ -920,6 +1210,7 @@ function M.describe(item, slotNum)
 		description.influences = tooltipInfluences(item)
 		description.sockets = #tooltipSockets > 0 and tooltipSockets or nil
 		description.properties = tooltipProperties(item, slotNum)
+		description.rollLines = describeRollLines(item)
 	end
 	return description
 end

@@ -37,6 +37,7 @@ import {
   type CraftUpsideCompareOutcome,
   type CraftUpsideCompareRequest,
 } from "./craftUpside";
+import { RollSliderControl } from "../components/RollSliderControl";
 import { PriceTrendModal } from "./PriceTrendModal";
 import "./ItemDecisionCard.css";
 
@@ -2382,69 +2383,47 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
         <div className="ov-tt-mod-center">
           <div className={`ov-tt-mod-text ${modToneClass}`}>{row.mod.text}</div>
           {showSubRow && spec && (
-            <div
-              className="ov-tt-control-grid"
-              onClick={(e) => e.stopPropagation()}
-              onPointerDown={(e) => e.stopPropagation()}
-            >
-              <div className="ov-roll-slider-wrap">
-                <span className="ov-mod-range">
-                  {hasExactRange ? rangeLabel || `${spec.min}–${spec.max}` : `${spec.min}–${spec.max}`}
-                </span>
-                <div className="ov-roll-slider-trackbox">
-                  {hasExactRange && row.mod.rollPct != null && (
-                    <span
-                      className="ov-roll-actual-mark"
-                      style={{ left: `${row.mod.rollPct}%` }}
-                      title={t(`현재 아이템 롤: ${row.mod.rollPct}%`, `Item roll: ${row.mod.rollPct}%`)}
-                    />
-                  )}
-                  <input
-                    type="range"
-                    className={`ov-roll-slider ${
-                      checked
-                        ? "is-active"
-                        : row.mod.rollPct === 100
-                          ? "is-max"
-                          : (row.mod.rollPct ?? 0) >= 75
-                            ? "is-high"
-                            : ""
-                    }`}
-                    min={spec.min}
-                    max={spec.max}
-                    step={spec.step}
-                    value={sliderNumericVal}
-                    style={{ "--fill-pct": `${sliderFillPct}%` } as React.CSSProperties}
-                    aria-label={t(`${row.mod.text} 최소 수치 슬라이더`, `${row.mod.text} minimum slider`)}
-                    onChange={(e) => handleMinValueChange(e.target.value)}
-                  />
-                </div>
-                <span className={`ov-mod-pct ${row.mod.rollPct === 100 ? "is-max" : ""}`}>
-                  {hasExactRange && row.mod.rollPct != null
-                    ? row.mod.rollPct === 100
-                      ? "MAX"
-                      : `${row.mod.rollPct}%`
-                    : ""}
-                </span>
-              </div>
-              <label
-                className={`ov-min-edit ${checked ? "is-active" : "is-idle"}`}
-                title={t("거래소 최소 검색 수치 직접 입력", "Edit minimum search value")}
-              >
-                <span className="ov-min-op">≥</span>
-                <input
-                  type="number"
-                  className="ov-min-input"
-                  value={effectiveMin ?? ""}
-                  step={spec.step}
-                  aria-label={t(`${row.mod.text} 최소 검색값`, `${row.mod.text} min value`)}
-                  onChange={(e) => handleMinValueChange(e.target.value)}
-                />
-                <span className="ov-min-unit" aria-hidden={!spec.unitSuffix}>
-                  {spec.unitSuffix}
-                </span>
-              </label>
-            </div>
+            <RollSliderControl
+              rangeLabel={hasExactRange ? rangeLabel || `${spec.min}–${spec.max}` : `${spec.min}–${spec.max}`}
+              actualRollPct={hasExactRange ? row.mod.rollPct : null}
+              actualRollTitle={
+                hasExactRange && row.mod.rollPct != null
+                  ? t(`현재 아이템 롤: ${row.mod.rollPct}%`, `Item roll: ${row.mod.rollPct}%`)
+                  : undefined
+              }
+              sliderTone={
+                checked
+                  ? "active"
+                  : row.mod.rollPct === 100
+                    ? "max"
+                    : (row.mod.rollPct ?? 0) >= 75
+                      ? "high"
+                      : "default"
+              }
+              sliderMin={spec.min}
+              sliderMax={spec.max}
+              sliderStep={spec.step}
+              sliderValue={sliderNumericVal}
+              sliderFillPct={sliderFillPct}
+              sliderAriaLabel={t(`${row.mod.text} 최소 수치 슬라이더`, `${row.mod.text} minimum slider`)}
+              pctLabel={
+                hasExactRange && row.mod.rollPct != null
+                  ? row.mod.rollPct === 100
+                    ? "MAX"
+                    : `${row.mod.rollPct}%`
+                  : ""
+              }
+              isMaxPct={row.mod.rollPct === 100}
+              inputActive={checked}
+              inputValue={effectiveMin ?? ""}
+              inputStep={spec.step}
+              inputAriaLabel={t(`${row.mod.text} 최소 검색값`, `${row.mod.text} min value`)}
+              inputTitle={t("거래소 최소 검색 수치 직접 입력", "Edit minimum search value")}
+              operator="≥"
+              unitSuffix={spec.unitSuffix}
+              onSliderChange={handleMinValueChange}
+              onInputChange={handleMinValueChange}
+            />
           )}
         </div>
         {!showTierCol && <span className="ov-tt-mod-balance" aria-hidden="true" />}

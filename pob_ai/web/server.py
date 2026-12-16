@@ -12,6 +12,7 @@ from hashlib import sha256
 from html import escape
 import json
 import logging
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -487,6 +488,35 @@ def _validate_craft(craft: Any, *, workbench: bool) -> None:
                 roll = entry["range"]
                 if type(roll) not in (int, float) or not 0 <= roll <= 1:
                     raise WebInputError("접사 range는 0부터 1 사이의 수여야 합니다")
+
+
+def _validate_mod_rolls(raw_value: Any) -> list[dict[str, Any]] | None:
+    if raw_value is None:
+        return None
+    if not isinstance(raw_value, list) or len(raw_value) > 64:
+        raise WebInputError("modRolls는 64개 이하의 배열이어야 합니다")
+    validated: list[dict[str, Any]] = []
+    for entry in raw_value:
+        if not isinstance(entry, dict) or entry.keys() - {"section", "index", "range"}:
+            raise WebInputError("지원하지 않는 modRolls 항목 형식입니다")
+        section = entry.get("section")
+        if section not in {"enchant", "implicit", "explicit"}:
+            raise WebInputError(
+                "modRolls section은 enchant, implicit, explicit 중 하나여야 합니다"
+            )
+        index = entry.get("index")
+        if type(index) is not int or index < 1:
+            raise WebInputError("modRolls index는 1 이상의 정수여야 합니다")
+        roll = entry.get("range")
+        if (
+            type(roll) not in (int, float)
+            or not math.isfinite(roll)
+            or roll < 0.0
+            or roll > 1.0
+        ):
+            raise WebInputError("modRolls range는 0.0에서 1.0 사이의 유한수여야 합니다")
+        validated.append({"section": section, "index": index, "range": float(roll)})
+    return validated
 
 
 def _craft_request(body: Any) -> tuple[str, dict[str, Any], int | None]:
@@ -3255,6 +3285,7 @@ def create_app(
                 type(rune_sockets) is not int or rune_sockets < 0
             ):
                 raise WebInputError("runeSockets는 0 이상의 정수여야 합니다")
+            mod_rolls = _validate_mod_rolls(body.get("modRolls"))
             submitted_raw = body.get("raw")
             rune_lines: Sequence[str] = ()
             if isinstance(submitted_raw, str):
@@ -3311,6 +3342,7 @@ def create_app(
                     variant_groups=body.get("variantGroups"),
                     craft=body.get("craft"),
                     anoint=anoint,
+                    mod_rolls=mod_rolls,
                     runes=body.get("runes"),
                     rune_sockets=rune_sockets,
                     flask_active=body.get("flaskActive"),

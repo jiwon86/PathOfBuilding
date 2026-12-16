@@ -2877,6 +2877,103 @@ table.cmp-table th {
   color: #8a867e;
 }
 
+/* 고유 아이템 인라인 가변 롤 조절(오버레이 ItemDecisionCard 동일 UX) */
+.poe-tt-mod-roll-item {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 3px 6px 5px;
+  border-radius: 3px;
+  transition: background 0.14s, box-shadow 0.14s;
+}
+
+.poe-tt-mod-roll-item.is-modified {
+  background: rgba(16, 40, 40, 0.42);
+  box-shadow: inset 0 0 0 1px rgba(88, 212, 202, 0.34);
+}
+
+.poe-tt-mod-roll-item .ov-tt-control-grid {
+  max-width: 312px;
+}
+
+.poe-tt-mod-roll-item .ov-roll-slider-wrap {
+  grid-template-columns: minmax(48px, auto) minmax(72px, 1fr) 32px;
+}
+
+.poe-tt-roll-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 2px 2px;
+}
+
+.poe-tt-roll-presets,
+.poe-tt-roll-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.poe-tt-roll-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--gold);
+  margin-right: 2px;
+}
+
+.poe-tt-roll-preset-btn {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #d6cab1;
+  background: rgba(24, 21, 18, 0.92);
+  border: 1px solid rgba(165, 134, 82, 0.42);
+  border-radius: 2px;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.poe-tt-roll-preset-btn:hover:not(:disabled) {
+  background: rgba(58, 45, 26, 0.92);
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+.poe-tt-roll-preset-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.poe-tt-roll-apply-btn {
+  padding: 3px 10px;
+  font-size: 11px;
+}
+
+@media (max-width: 560px) {
+  .poe-tt-mod-roll-item {
+    padding: 4px 2px 6px;
+  }
+
+  .poe-tt-mod-roll-item .ov-tt-control-grid {
+    max-width: none;
+  }
+
+  .poe-tt-roll-bar {
+    gap: 6px;
+  }
+}
+
 /* 툴팁 하단 원문 보기 / 임시 번역 액션 바 */
 .poe-tt-actions {
   margin-top: 8px;

@@ -543,6 +543,7 @@ test("경량 오버레이 번들 불변량: src/overlay/* 는 Three.js·PassiveT
 
 test("아이템 의사결정 카드·스크롤바 시각 불변량: 실제 화폐 오브 이미지 사용, AI 장식 아이콘 금지, 다크 브론즈 스크롤바 적용", () => {
   const cardSrc = fs.readFileSync(path.resolve(__dirname, "../src/overlay/ItemDecisionCard.tsx"), "utf8");
+  const sliderSrc = fs.readFileSync(path.resolve(__dirname, "../src/components/RollSliderControl.tsx"), "utf8");
   const modalSrc = fs.readFileSync(path.resolve(__dirname, "../src/components/ItemCompareModal.tsx"), "utf8");
   const css = fs.readFileSync(path.resolve(__dirname, "../src/styles.css"), "utf8");
 
@@ -560,6 +561,7 @@ test("아이템 의사결정 카드·스크롤바 시각 불변량: 실제 화�
   // AI 느낌의 장식용 루시드 아이콘 재유입 차단
   const forbiddenIcons = /\b(Sparkles|Coins|ShieldAlert|HelpCircle|SlidersHorizontal|ClipboardPaste)\b/;
   assert.equal(forbiddenIcons.test(cardSrc), false, "ItemDecisionCard.tsx must not use decorative AI-style icons");
+  assert.equal(forbiddenIcons.test(sliderSrc), false, "RollSliderControl.tsx must not use decorative AI-style icons");
   assert.equal(forbiddenIcons.test(modalSrc), false, "ItemCompareModal.tsx must not use decorative AI-style icons");
 
   // 전역 다크 color-scheme 및 커스텀 다크 브론즈 스크롤바 유지
@@ -572,12 +574,17 @@ test("아이템 의사결정 카드·스크롤바 시각 불변량: 실제 화�
     modalSrc.includes('useState<ModalView>("price")'),
     "ItemCompareModal must open in price-check view by default",
   );
+  const cardAndSliderSrc = `${cardSrc}\n${sliderSrc}`;
   assert.ok(
-    cardSrc.includes('type="range"') && cardSrc.includes('type="number"'),
+    cardSrc.includes("RollSliderControl") &&
+      cardAndSliderSrc.includes('type="range"') &&
+      cardAndSliderSrc.includes('type="number"'),
     "ItemDecisionCard must provide both roll slider (range) and direct numeric input (number)",
   );
   // 툴팁 중앙 대칭 정렬 + 단일 규격 84×26px 숫자 입력 + 단일 헤더 모달 + 타락/iLvl 필터 불변량
   const cardCss = fs.readFileSync(path.resolve(__dirname, "../src/overlay/ItemDecisionCard.css"), "utf8");
+  const sliderCss = fs.readFileSync(path.resolve(__dirname, "../src/components/RollSliderControl.css"), "utf8");
+  const combinedCardCss = `${cardCss}\n${sliderCss}`;
   assert.ok(
     cardCss.includes("grid-template-columns: 20px minmax(0, 1fr) 20px"),
     "Tooltip mod rows must use a symmetric 20px-1fr-20px grid so centered text aligns with header/properties",
@@ -596,13 +603,13 @@ test("아이템 의사결정 카드·스크롤바 시각 불변량: 실제 화�
     "Tier badge must sit in its dedicated column right after the checkbox, not inline to the right of mod text",
   );
   assert.ok(
-    cardCss.includes("width: 84px;") && cardCss.includes("height: 26px;"),
+    combinedCardCss.includes("width: 84px;") && combinedCardCss.includes("height: 26px;"),
     "All numeric min inputs (.ov-min-edit) must share a unified 84x26px box size",
   );
   assert.ok(
     cardSrc.includes("ov-tt-ilvl-row") &&
-      cardSrc.includes("ov-tt-control-grid") &&
-      cardSrc.includes("ov-min-edit") &&
+      cardAndSliderSrc.includes("ov-tt-control-grid") &&
+      cardAndSliderSrc.includes("ov-min-edit") &&
       cardSrc.includes("is-corrupt") &&
       cardSrc.includes("ov-trend-trigger") &&
       cardSrc.includes("PriceTrendModal"),

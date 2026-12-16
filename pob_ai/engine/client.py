@@ -1296,6 +1296,7 @@ class Engine:
         variant_groups: Mapping[str, int] | None = None,
         foulborn: Sequence[str] | None = None,
         unique_roll: float | None = None,
+        mod_rolls: Sequence[Mapping[str, Any]] | None = None,
         runes: Sequence[str] | None = None,
         unique_base: str | None = None,
         flask_active: bool | None = None,
@@ -1332,6 +1333,9 @@ class Engine:
                 variant_groups=variant_groups,
                 foulborn=foulborn,
                 unique_roll=unique_roll,
+                mod_rolls=[dict(entry) for entry in mod_rolls]
+                if mod_rolls is not None
+                else None,
                 craft=dict(craft) if craft is not None else None,
                 without=list(without) if without is not None else None,
                 anoint=anoint,
