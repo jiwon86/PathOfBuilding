@@ -12,12 +12,15 @@ from starlette.testclient import TestClient
 
 from pob_ai.games import GameId
 from pob_ai.web.build_db_bundle import (
+    _apply_client_granted_skills,
     _build_items_section,
     _load_overlay,
     build_bundles,
     classify_slot_group,
+    load_game_sections,
     slugify,
 )
+from pob_ai.web.db_history import DEFAULT_HISTORY_DIR
 from pob_ai.web.db_store import (
     LOCAL_DB_BUNDLE_DIR,
     TREE_LAYOUT_SCHEMA_VERSION,
@@ -147,7 +150,9 @@ def test_db_index_detail_and_cold_tree_layout_use_zero_workers(
             assert 0 in g_detail["availableQualities"]
             if 20 in g_detail["availableQualities"]:
                 assert "20" in g_detail["qualityTooltips"]
-                assert str(g_detail["defaultLevel"]) in g_detail["qualityTooltips"]["20"]
+                assert (
+                    str(g_detail["defaultLevel"]) in g_detail["qualityTooltips"]["20"]
+                )
 
             # 6. 장착물(PoE2 룬·영혼 핵 / PoE1 주얼) 상세 검증
             sock_row = idx["socketables"][0]
@@ -249,9 +254,7 @@ def test_db_disambiguation_flavour_and_rune_normalization(db_bundle_dir: Path) -
         )
         assert granted_detail.get("fromItem") or granted_detail.get("fromTree")
 
-        soul_cores = [
-            r for r in poe2_idx["socketables"] if r["kind"] == "soul_core"
-        ]
+        soul_cores = [r for r in poe2_idx["socketables"] if r["kind"] == "soul_core"]
         assert soul_cores
         sc_blob = store.get_detail_blob("poe2", "socketables", soul_cores[0]["id"])
         assert sc_blob is not None
@@ -270,9 +273,75 @@ def test_db_disambiguation_flavour_and_rune_normalization(db_bundle_dir: Path) -
         for slot_key, slot_entry in adept["runeBySlot"].items():
             assert slot_entry["lines"], f"empty lines on Adept Rune slot {slot_key}"
         assert any(
-            line.startswith("Bonded: ")
-            for line in adept["runeBySlot"]["wand"]["lines"]
+            line.startswith("Bonded: ") for line in adept["runeBySlot"]["wand"]["lines"]
         )
+
+
+def test_granted_skills_lookup_and_details(db_bundle_dir: Path, tmp_path: Path) -> None:
+    """정적 API의 부여명, 별칭, 언어별 설명과 실제 시전 효과가 같은 레코드를 가리킨다."""
+    app = create_app(
+        session_store_dir=tmp_path,
+        engine_factory=_forbid_engine,
+        db_bundle_dir=db_bundle_dir,
+    )
+    with TestClient(app) as client:
+        poe1 = client.get("/api/db/poe1/skills-lookup").json()["skills"]
+        for name, source, effect in (
+            ("primal aegis", "fromTree", "PrimalAegis"),
+            ("abberath's fury", "fromItem", "RepeatingShockwave"),
+        ):
+            entry = poe1[name]
+            assert entry["granted"]
+            detail = client.get(f"/api/db/poe1/gems/{entry['id']}").json()
+            assert detail[source] and detail["effectId"] == effect
+            assert detail["tooltip"]["isGem"] is False
+        assert not poe1["intimidating cry"].get("granted")
+
+        if not has_poe2_checkout():
+            return
+        poe2 = client.get("/api/db/poe2/skills-lookup").json()["skills"]
+        assert poe2["compose requiem"] == poe2["requiem"]
+        assert poe2["skeletal warrior minion"] == poe2["skeletal warrior"]
+        entry = poe2["navira's fracturing"]
+        assert entry["granted"] and entry["id"] == "naviras-fracturing"
+        detail = client.get(f"/api/db/poe2/gems/{entry['id']}").json()
+        assert detail["effectId"] == "CommandWaterDjinnGroundBurstPlayer"
+        assert detail["iconEffectId"] == "ChilledGroundBurstWaterDjinn"
+        assert detail["iconUrl"] == entry["iconUrl"]
+        assert detail["fromTree"] and not detail.get("history")
+        assert detail["tooltip"]["properties"]["castTime"] == 0.4
+        assert detail["availableLevels"] == [1, 5, 10, 15, 20]
+        for tooltip in detail["levelTooltips"].values():
+            assert (
+                tooltip["description"]
+                and tooltip["descriptionKo"]
+                and tooltip["descriptionJa"]
+            )
+        assert poe2["his grave command"]["granted"]
+        assert poe2["his dark horizon"]["granted"]
+
+
+@pytest.mark.skipif(not has_poe2_checkout(), reason="PoB2 checkout required")
+def test_granted_skills_yield_to_pob_by_id_or_name(db_bundle_dir: Path) -> None:
+    """기존 번들을 다시 읽어도 PoB가 흡수한 스킬은 덮어쓰거나 중복 추가하지 않는다."""
+    sections = load_game_sections(db_bundle_dir, "poe2")
+    rows = sections.index["gems"]
+    details = sections.details["gems"]
+    # 하나는 이름만, 다른 하나는 ID만 클라이언트 팩과 일치하는 경우.
+    rows[:] = [row for row in rows if row["id"] != "untether"]
+    for gid, name in (
+        ("native-well", "Navira's Well"),
+        ("untether", "Native Untether"),
+    ):
+        rows.append({"id": gid, "name": name})
+        details[gid] = {"id": gid, "name": name}
+    _apply_client_granted_skills(sections, DEFAULT_HISTORY_DIR, None)
+
+    assert "naviras-well" not in details
+    assert details["native-well"]["name"] == "Navira's Well"
+    assert details["untether"]["name"] == "Native Untether"
+    assert len(rows) == len({row["id"] for row in rows}) == len(details)
+    assert details["naviras-fracturing"]["fromTree"]
 
 
 @pytest.mark.skipif(not has_poe2_checkout(), reason="PoB2 checkout required")

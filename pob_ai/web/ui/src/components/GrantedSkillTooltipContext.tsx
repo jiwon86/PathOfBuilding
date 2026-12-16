@@ -95,8 +95,16 @@ export const GrantedSkillDetailCard: React.FC<GrantedSkillDetailCardProps> = ({
     </div>
   );
 
+  const gemTooltip = gemData?.tooltip
+    ? {
+        ...gemData.tooltip,
+        nameKo: gemData.tooltip.nameKo ?? gemData.nameKo ?? null,
+        nameJa: gemData.tooltip.nameJa ?? gemData.nameJa ?? null,
+      }
+    : null;
+
   // 툴팁 렌더 실패는 이 카드 안에서 끝낸다. 빈 칸 대신 알림을 남겨 패널·모바일 시트가 비어 보이지 않게 한다.
-  const content = gemData?.tooltip ? (
+  const content = gemTooltip ? (
     <SectionErrorBoundary name="granted-skill-tooltip" resetKey={skillId} fallback={unavailable}>
       <React.Suspense
         fallback={
@@ -109,8 +117,8 @@ export const GrantedSkillDetailCard: React.FC<GrantedSkillDetailCardProps> = ({
           floating={floating}
           compact={compact}
           game={game}
-          tooltip={gemData.tooltip}
-          iconUrl={gemData.iconUrl ?? iconUrl}
+          tooltip={gemTooltip}
+          iconUrl={gemData?.iconUrl ?? iconUrl}
         />
       </React.Suspense>
     </SectionErrorBoundary>

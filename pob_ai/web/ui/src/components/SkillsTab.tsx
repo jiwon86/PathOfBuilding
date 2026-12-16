@@ -526,8 +526,12 @@ export const SkillsTab: React.FC<Props> = ({
     `${gem.support ? "support" : "active"}:${gem.name.toLowerCase()}`,
   );
 
+  // 부여 스킬(isGem === false)도 서버가 공식 SkillIcons에서 확인한 gem.iconUrl은 그대로 표시하되,
+  // 일반 소켓 젬 카탈로그의 동명 젬 아이콘으로 잘못 폴백하지 않도록 차단한다.
   const resolveGemIcon = (gem: GemEntry): string | null =>
-    gem.isGem === false ? null : gem.iconUrl || equippedCatalogueEntry(gem)?.iconUrl || null;
+    gem.isGem === false
+      ? gem.iconUrl || null
+      : gem.iconUrl || equippedCatalogueEntry(gem)?.iconUrl || null;
 
   const resolveEquippedTooltip = (gem: GemEntry): GemTooltipData => {
     if (gem.tooltip) return gem.tooltip;

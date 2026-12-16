@@ -29,7 +29,7 @@ def _pack(game):
 
 @pytest.mark.parametrize(
     ("game", "item_count", "gem_count", "socketable_count"),
-    [("poe1", 16, 1, 0), ("poe2", 111, 433, 3)],
+    [("poe1", 16, 191, 0), ("poe2", 111, 447, 3)],
 )
 def test_release_pack_covers_missing_rows_and_serves_real_webps(
     tmp_path, game, item_count, gem_count, socketable_count
@@ -121,6 +121,86 @@ def test_native_variants_and_bound_skills_resolve_by_db_identity(tmp_path):
     for gem in additions["gems"]:
         if gem.get("fromTree"):
             assert assets.gem_icon_url("poe2", {"name": gem["name"], "isGem": False})
+
+
+def test_granted_skill_icons_resolve_by_db_id_and_native_skill_name(tmp_path):
+    assets = ItemAssets(cache_dir=tmp_path, bundled_dir=_pack("poe2").parent)
+    for game, db_id, name, icon in [
+        ("poe1", "primal-aegis", "Primal Aegis", "PrimalAegis"),
+        ("poe1", "abberaths-fury", "Abberath's Fury", "AbberathsHooves"),
+        (
+            "poe2",
+            "naviras-well",
+            "Navira's Well",
+            "SorceressWaterDjinnESRechargeCommand",
+        ),
+        ("poe2", "untether", "Untether", "AbyssalLivingBomb"),
+        ("poe2", "living-bomb", "Living Bomb", "LivingBombWeaponSkill"),
+        ("poe2", "requiem", "Compose Requiem", "RequiemChargeSkillCrossbow"),
+        ("poe2", "skeletal-warrior", "Skeletal Warrior Minion", "WitchWarriorSkeleton"),
+    ]:
+        by_name = assets.gem_icon_url(game, {"name": name, "isGem": False})
+        by_id = assets.gem_icon_url(
+            game, {"name": "unlisted", "dbId": db_id, "isGem": False}
+        )
+        assert by_name == by_id
+        assert by_name and by_name.endswith(f"/{icon}.webp")
+
+    # 같은 표시 이름의 장갑 인챈트와 고유 아이템 효과는 서로 다른 아이콘이다.
+    for suffix, icon in [("", "Ascendancy"), ("--2", "FirestormV2")]:
+        url = assets.gem_icon_url(
+            "poe1",
+            {
+                "name": "Commandment of Inferno",
+                "dbId": f"commandment-of-inferno--active{suffix}",
+                "fromItem": True,
+            },
+        )
+        assert url and url.endswith(f"/{icon}.webp")
+
+
+def test_granted_skill_targets_keep_exact_effect_despite_existing_art():
+    old = "Art/2DArt/SkillIcons/Old.webp"
+    index = {
+        "game": "poe2",
+        "gems": [
+            {
+                "id": "naviras-well",
+                "name": "Navira's Well",
+                "fromTree": True,
+                "effectId": "CommandWaterDjinnESRechargePlayer",
+                "iconEffectId": "ESRechargeForceRestartWaterDjinn",
+                "iconUrl": f"/api/item-assets/poe2/image/{old}",
+            },
+            {
+                "id": "untether",
+                "name": "Untether",
+                "fromItem": True,
+                "effectId": "AbyssalLivingBomb",
+            },
+            {"id": "living-bomb", "name": "Living Bomb"},
+            {
+                "id": "requiem",
+                "name": "Requiem",
+                "fromItem": True,
+                "lookupAliases": ["Compose Requiem"],
+            },
+        ],
+    }
+    previous = {
+        "skills": {"living bomb": old},
+        "byId": {"gems": {"living-bomb": old, "untether": old}},
+    }
+    targets = collect_targets(
+        index, {"currentSnapshotId": "current"}, previous, cold_missing=set()
+    )
+    assert [(t["map"], t["effectIds"], t.get("referenceFile")) for t in targets] == [
+        ("skills", ["ESRechargeForceRestartWaterDjinn"], None),
+        ("skills", ["AbyssalLivingBomb"], None),
+        ("skills", [], "Art/2DArt/SkillIcons/Old.dds"),
+        ("skills", [], None),
+    ]
+    assert targets[-1]["lookupAliases"] == ["Compose Requiem"]
 
 
 def test_target_selection_preserves_served_pack_rows_and_ignores_existing_art():

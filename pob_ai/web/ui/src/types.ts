@@ -114,6 +114,8 @@ export interface GemTooltipProperties {
 
 export interface GemTooltipData {
   name: string;
+  nameKo?: string | null;
+  nameJa?: string | null;
   gemType?: string;
   support?: boolean;
   color?: GemSocketColor;
@@ -135,6 +137,8 @@ export interface GemTooltipData {
   properties?: GemTooltipProperties;
   requirements?: ItemRequirements;
   description?: string | null;
+  descriptionKo?: string | null;
+  descriptionJa?: string | null;
   statSets?: GemTooltipStatSet[];
   qualityStats?: GemTooltipStatLine[];
   /** PoE 2 젬링 리저네어(Gemling Legionnaire) 전용 20% 추가 퀄리티 효과 */

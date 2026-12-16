@@ -16,6 +16,7 @@ import {
 import { api } from "../api";
 import { getClassAccentRgb, getClassFallbackKo } from "../classEmblems";
 import { AscendancyPortraitBackdrop, ClassPortraitBadge } from "../components/AscendancyPortraitBackdrop";
+import { useGrantedSkillsMap } from "../components/GrantedSkillChip";
 import {
   GrantedSkillChipModeProvider,
   GrantedSkillDetailCard,
@@ -24,7 +25,6 @@ import {
 import { PobLoadMask } from "../components/PobLoadMask";
 import { PoePassiveTooltip } from "../components/PoeTooltip";
 import { useGameI18n } from "../gameI18n";
-import { ensureGrantedSkillsMap } from "../grantedSkillCatalog";
 import { useI18n } from "../i18n";
 import { applyDocumentSeo, isValidJaSeoText } from "../seoMeta";
 import type { GameId, TreeAssetManifest, TreeLayoutNode } from "../types";
@@ -110,9 +110,12 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
     () => api.treeAssetsManifest(game, tree.data!.treeVersion),
   );
 
+  // 어센던시 노드 호버·클릭 및 부여 스킬 개수 집계에 사용할 스킬 룩업을 미리 구독한다.
+  const grantedSkills = useGrantedSkillsMap(game);
+
   const catalog = useMemo(
-    () => (tree.data ? buildClassDbCatalog(tree.data) : null),
-    [tree.data],
+    () => (tree.data ? buildClassDbCatalog(tree.data, grantedSkills) : null),
+    [tree.data, grantedSkills],
   );
 
   const resolved = useMemo(
@@ -128,11 +131,6 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
   const [inlineSkill, setInlineSkill] = useState<SkillInspectPayload | null>(null);
   const [focusSignal, setFocusSignal] = useState<{ nodeId: number; seq: number } | null>(null);
-
-  // 어센던시 노드 호버·클릭 시 부여 스킬 아이콘이 지연 없이 즉시 표시되도록 스킬 룩업을 미리 불러온다.
-  useEffect(() => {
-    void ensureGrantedSkillsMap(game);
-  }, [game]);
 
   // 어센던시 전환 시 선택 노드·분기 선택·리스트 호버 상태를 초기화한다.
   useEffect(() => {

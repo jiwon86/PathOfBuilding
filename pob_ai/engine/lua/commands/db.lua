@@ -308,7 +308,7 @@ local function buildLevelRow(lvl, tt)
 	})
 end
 
---- PoB 스킬·보조 젬 전체의 레벨 스케일링 테이블과 네이티브 툴팁(품질 0/20 포함)을 추출한다.
+--- PoB 스킬·보조 젬과 부여 스킬의 레벨별 수치와 네이티브 툴팁을 추출한다.
 commands["db.export_gems"] = function()
 	support.requireBuild()
 
@@ -316,6 +316,16 @@ commands["db.export_gems"] = function()
 	for _, gemData in pairs(data.gems) do
 		if gems.offered(gemData) and gemData.grantedEffect then
 			list[#list + 1] = gemData
+		end
+	end
+	-- PoE 1 전직·아이템 부여 스킬은 data.skills에만 있고 실제 스킬에도 hidden이 붙는다.
+	-- 소켓 젬 목록을 변경하지 않고 DB 내보내기에서만 같은 정렬·레벨 처리 경로를 사용한다.
+	if not isPoE2 then
+		for effectId, effect in pairs(data.skills) do
+			if (effect.fromTree or effect.fromItem) and not effect.support and not data.gemForSkill[effect]
+				and type(effect.name) == "string" and effect.name:find("%S") and type(effect.levels) == "table" then
+				list[#list + 1] = { id = effectId, name = effect.name, grantedEffect = effect, skillOnly = true }
+			end
 		end
 	end
 	table.sort(list, function(a, b)
@@ -331,7 +341,7 @@ commands["db.export_gems"] = function()
 		return tostring(a.id or "") < tostring(b.id or "")
 	end)
 
-	-- 동일 이름·유형의 일반 소켓 젬이 존재할 때 아이템/트리 부여 중복 항목을 제외해 도감 노이즈를 줄인다.
+	-- 동일 이름·유형의 일반 소켓 젬이 존재할 때만 아이템/트리 부여 중복 항목을 제외한다.
 	local regularSeen = { }
 	for _, gemData in ipairs(list) do
 		local eff = gemData.grantedEffect
@@ -349,8 +359,9 @@ commands["db.export_gems"] = function()
 		if not (isGranted and regularSeen[key]) then
 			local ok, row = pcall(function()
 				local validLevels = { }
-				for lvl in pairs(effect.levels or { }) do
-					if type(lvl) == "number" and lvl >= 1 and lvl == math.floor(lvl) and lvl <= 40 then
+				for lvl, levelData in pairs(effect.levels or { }) do
+					if type(lvl) == "number" and lvl >= 1 and lvl == math.floor(lvl) and lvl <= 40
+						and type(levelData) == "table" then
 						validLevels[#validLevels + 1] = lvl
 					end
 				end
@@ -360,7 +371,8 @@ commands["db.export_gems"] = function()
 				local maxTableCap = math.max(gemData.naturalMaxLevel or 20, MAX_LEVEL_TABLE_LEVEL)
 				local tableLevels = { }
 				for _, lvl in ipairs(validLevels) do
-					if lvl <= maxTableCap then
+					-- 부여 스킬은 20·30·35처럼 특정 레벨에만 수치가 있어 유효한 행을 모두 보존한다.
+					if gemData.skillOnly or lvl <= maxTableCap then
 						tableLevels[#tableLevels + 1] = lvl
 					end
 				end
@@ -376,7 +388,7 @@ commands["db.export_gems"] = function()
 				if #tableLevels <= 8 then
 					for _, lvl in ipairs(tableLevels) do snapSet[lvl] = true end
 				else
-					for _, cand in ipairs({ 1, 5, 10, 15, 20, 21, gemData.naturalMaxLevel, defaultLevel }) do
+					for _, cand in ipairs({ 1, 5, 10, 15, 20, 21, defaultLevel }) do
 						if cand and effect.levels[cand] then
 							snapSet[cand] = true
 						end
@@ -389,15 +401,20 @@ commands["db.export_gems"] = function()
 
 				-- DB 내보내기는 빈 빌드 기준이므로 PoE 2 젬링 리저네어 추가 퀄리티 미리보기를 항상 포함한다.
 				local dbTooltipOpts = isPoE2 and { includeAltQualityPreview = true } or nil
+				local function describeLevel(lvl, quality)
+					-- PoB의 부여 스킬 인스턴스에는 gemData가 없어 소켓 젬의 요구 능력치가 붙지 않는다.
+					return gemTooltip.describe({
+						gemData = not gemData.skillOnly and gemData or nil,
+						grantedEffect = effect,
+						nameSpec = gemData.name,
+						level = lvl,
+						quality = quality,
+					}, nil, dbTooltipOpts)
+				end
 				local levelTooltips = support.object()
 				local levelTable = support.array()
 				for _, lvl in ipairs(tableLevels) do
-					local tt = gemTooltip.describe({
-						gemData = gemData,
-						nameSpec = gemData.name,
-						level = lvl,
-						quality = 0,
-					}, nil, dbTooltipOpts)
+					local tt = describeLevel(lvl, 0)
 					if tt then
 						if snapSet[lvl] then
 							levelTooltips[tostring(lvl)] = tt
@@ -408,12 +425,7 @@ commands["db.export_gems"] = function()
 
 				local defaultTooltip = levelTooltips[tostring(defaultLevel)]
 				if not defaultTooltip then
-					defaultTooltip = gemTooltip.describe({
-						gemData = gemData,
-						nameSpec = gemData.name,
-						level = defaultLevel,
-						quality = 0,
-					}, nil, dbTooltipOpts)
+					defaultTooltip = describeLevel(defaultLevel, 0)
 					if defaultTooltip then
 						levelTooltips[tostring(defaultLevel)] = defaultTooltip
 						if not snapSet[defaultLevel] then
@@ -430,12 +442,7 @@ commands["db.export_gems"] = function()
 				if hasQualityStats(gemData) then
 					local q20Tooltips = support.object()
 					for _, lvl in ipairs(availableLevels) do
-						local tt20 = gemTooltip.describe({
-							gemData = gemData,
-							nameSpec = gemData.name,
-							level = lvl,
-							quality = 20,
-						}, nil, dbTooltipOpts)
+						local tt20 = describeLevel(lvl, 20)
 						if tt20 then
 							q20Tooltips[tostring(lvl)] = tt20
 						end
@@ -461,6 +468,8 @@ commands["db.export_gems"] = function()
 				local firstLevel = effect.levels[tableLevels[1]] or { }
 				return support.object({
 					name = gemData.name,
+					skillOnly = gemData.skillOnly,
+					effectId = gemData.skillOnly and gemData.id or nil,
 					support = effect.support == true,
 					color = gems.socketColor(effect),
 					tags = tags,

@@ -290,6 +290,27 @@ test("granted skills read both 'Grants Skill: X' (PoE 2) and 'Grants Level 20 X'
   assert.ok(entry("poe1", "assassin").grantedSkills.includes("Assassin's Mark"));
 });
 
+test("with the skill dictionary, bare PoE 1 'Grants X' skills such as Primal Aegis are counted too", NEEDS_DB, () => {
+  const skills = new Map([
+    ["primal aegis", { id: "PrimalAegis", name: "Primal Aegis" }],
+    ["embrace madness", { id: "EmbraceMadness", name: "Embrace Madness" }],
+  ]);
+  const withDictionary = buildClassDbCatalog(layouts.poe1, skills);
+  const elementalist = withDictionary.bySlug.get("elementalist");
+  assert.ok(elementalist.grantedSkills.includes("Primal Aegis"));
+  assert.equal(entry("poe1", "elementalist").grantedSkills.includes("Primal Aegis"), false);
+  const embracing = withDictionary.allAscendancies.filter((a) => a.grantedSkills.includes("Embrace Madness"));
+  assert.deepEqual(
+    embracing.map((a) => a.name),
+    ["Delirious Bloodline"],
+  );
+  for (const asc of withDictionary.allAscendancies) {
+    const without = catalogs.poe1.bySlug.get(asc.slug).grantedSkills;
+    const added = asc.grantedSkills.filter((s) => !without.includes(s));
+    assert.ok(added.every((s) => s === "Primal Aegis" || s === "Embrace Madness"), asc.name);
+  }
+});
+
 function assertNoStackedNodes(nodes, label) {
   for (let i = 0; i < nodes.length; i += 1) {
     for (let j = i + 1; j < nodes.length; j += 1) {

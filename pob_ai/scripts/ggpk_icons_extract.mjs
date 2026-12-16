@@ -97,6 +97,8 @@ function candidates(target, db) {
   const nativeEffects = db.effects.filter(row => effects.has(key(row.id)));
   const skill = { via: 'granted-effect-active-skill', files: (nativeEffects.length ? nativeEffects : selected.map(r => r.effect)).map(row => row.file) };
   const gem = { via: 'skill-gem-inventory', files: selected.map(row => row.base.file) };
+  // 물리 젬이 없는 부여 스킬은 연결된 효과의 아이콘만 허용한다.
+  if (target.map === 'skills' && effects.size && !ids.size) return [skill];
   // A retained physical base can outlive its SkillGems -> GrantedEffect link.
   if (target.map === 'skills') return [skill, gem];
   const physicalBases = db.bases.filter(row => ids.has(row.id));
@@ -135,6 +137,7 @@ async function extract(loader, db, targets, directory) {
     const record = { map: target.map, category: target.category, id: target.id, key: target.key, label: target.label,
       historical: target.historical, primary: target.ordinal === 0 || target.default === true };
     if (target.variantOnly) record.variantOnly = true;
+    if (target.lookupAliases) record.lookupAliases = target.lookupAliases;
     const observed = new Set();
     const options = candidates(target, db);
     if (target.referenceFile && !target.variantOnly) {

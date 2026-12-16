@@ -2855,11 +2855,23 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
     const theme = resolveTooltipHeaderKind({ isGem: true, isLineage });
     const separator = <ItemTooltipSeparator game={game} kind={theme} />;
 
-    const translateGemHeading = (label: string): TranslatedText => {
+    const localizedTooltipName = (data: GemTooltipData): string | null => {
+      const raw = isKo ? data.nameKo : isJaPoe2 ? data.nameJa : null;
+      return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+    };
+    const localizedTooltipDesc = (data: GemTooltipData): string | null => {
+      const raw = isKo ? data.descriptionKo : isJaPoe2 ? data.descriptionJa : null;
+      return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+    };
+    const translateGemHeading = (label: string, fallbackData?: GemTooltipData): TranslatedText => {
       const gem = translateGem(game, label);
       if (gem.origin === "official") return gem;
       const stat = translateStatLine(game, label);
       if (stat.origin === "official") return stat;
+      const embedded = fallbackData && label === fallbackData.name ? localizedTooltipName(fallbackData) : null;
+      if (embedded) {
+        return { text: embedded, original: label, origin: "official" };
+      }
       // This PoB-only projectile title uses two terms present in the game dictionary.
       if (game === "poe2" && label === "Ballista Bolt") {
         const ballista = translateStatLine(game, "Ballista");
@@ -2869,6 +2881,16 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
         }
       }
       return gem.origin === "mt" ? gem : stat;
+    };
+    const translateGemDescription = (data: GemTooltipData): TranslatedText => {
+      const raw = data.description ?? "";
+      const tr = translateGemStat(raw);
+      if (tr.origin === "official") return tr;
+      const embedded = localizedTooltipDesc(data);
+      if (embedded) {
+        return { text: embedded, original: raw, origin: "official" };
+      }
+      return tr;
     };
     const translateGemStat = (raw: string): TranslatedText => {
       const whole = translateStatLine(game, raw);
@@ -2892,7 +2914,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
       return label;
     };
     const isInternalSupportSet = (label: string) => game === "poe2" && INTERNAL_SUPPORT_SET.test(label);
-    const trName = translateGemHeading(tooltip.name);
+    const trName = translateGemHeading(tooltip.name, tooltip);
     const gemTypeText = useKo
       ? translateGemTypeKo(tooltip.gemType, isSupport, isLineage)
       : tooltip.gemType || (isLineage ? "Lineage Support Gem" : isSupport ? "Support Gem" : "Skill Gem");
@@ -2908,7 +2930,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
       if (isKo) {
         track(trName);
         const inspectData = (data: GemTooltipData) => {
-          if (data.description) track(translateGemStat(data.description));
+          if (data.description) track(translateGemDescription(data));
           for (const [index, set] of (data.statSets ?? []).entries()) {
             const label = getSetHeading(data, index);
             if (label && !isInternalSupportSet(label) && !GEM_SET_HEADING_KO[label]) {
@@ -3300,7 +3322,7 @@ export const PoeGemTooltip = React.forwardRef<HTMLDivElement, GemTooltipProps>(
         if (reqBlock) out.push(<React.Fragment key="reqs">{reqBlock}</React.Fragment>);
       }
       if (data.description) {
-        const descTr = translateGemStat(data.description);
+        const descTr = translateGemDescription(data);
         out.push(
           <div key="desc" className="poe-tt-gem-desc">
             <PoeKeywordText

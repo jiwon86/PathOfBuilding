@@ -73,6 +73,34 @@ def test_passive_tooltip_can_describe_a_skill_without_a_gem(engine: Engine) -> N
     assert tooltip["description"] and tooltip["statSets"]
 
 
+def test_poe1_db_exports_granted_skills_without_offering_them_as_gems(
+    engine: Engine,
+) -> None:
+    exported = engine.call("db.export_gems")
+    assert not exported["errors"]
+    rows = exported["gems"]
+    grants = {
+        row["effectId"]: row
+        for row in rows
+        if row.get("fromItem") or row.get("fromTree")
+    }
+    aegis = grants["PrimalAegis"]
+    assert aegis["fromTree"] and aegis["name"] == "Primal Aegis"
+    assert aegis["tooltip"]["statSets"] and aegis["tooltip"]["description"]
+    fury = grants["RepeatingShockwave"]
+    assert fury["fromItem"] and fury["name"] == "Abberath's Fury"
+    assert fury["availableLevels"] == [7, 20]
+    assert fury["levelTooltips"]["7"]["statSets"] != fury["tooltip"]["statSets"]
+    assert all(
+        not row["support"] and not row["tooltip"]["isGem"] for row in grants.values()
+    )
+    (cry,) = [row for row in rows if row["name"] == "Intimidating Cry"]
+    assert cry["tooltip"]["isGem"]
+    assert {row["name"] for row in grants.values()}.isdisjoint(
+        gem["name"] for gem in engine.gems(support=False)
+    )
+
+
 def test_a_skill_pob_makes_up_lists_the_stats_it_has_no_text_for(
     engine: Engine,
 ) -> None:

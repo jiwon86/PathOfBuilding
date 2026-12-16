@@ -215,15 +215,18 @@ def collect_targets(
         key = name.strip().casefold()
         url = unquote(urlsplit(row.get("iconUrl") or "").path)
         before = previous.get("byId", {}).get(category, {}).get(row["id"])
-        if (
-            historical
-            and category == "gems"
-            and (
-                current[row["name"]] == {"skills"}
-                or (before and previous.get("skills", {}).get(key) == before)
-            )
+        # PoB에서 부여 플래그가 빠진 행도 기존 ID와 이름이 모두 일치하면 스킬 아트를 유지한다.
+        if category == "gems" and (
+            (historical and current[row["name"]] == {"skills"})
+            or (before and previous.get("skills", {}).get(key) == before)
         ):
             group = "skills"
+        # 일부 명령 스킬은 실제로 시전되는 하위 효과에 아이콘이 연결된다.
+        effect = None
+        aliases = []
+        if group == "skills" and not historical:
+            effect = row.get("iconEffectId") or row.get("effectId")
+            aliases = row.get("lookupAliases", [])
         missing = (
             (category, row["id"]) in cold_missing
             if cold_missing is not None
@@ -236,7 +239,7 @@ def collect_targets(
             (group == "bases" and row["name"] != name)
             or (category == "gems" and not historical and len(group_ids) > 1)
         )
-        if not missing and not before and not variant:
+        if not (missing or before or variant or effect or aliases):
             return
         label = row["name"].strip().casefold()
         if historical and group == "bases":
@@ -252,8 +255,11 @@ def collect_targets(
             "historical": historical,
             "support": bool(row.get("support")),
             "baseIds": [],
-            "effectIds": [],
+            "effectIds": [effect] if effect else [],
         }
+        # 빌드 세션에서 쓰는 별칭은 DB가 확인한 행에만 연결한다.
+        if aliases:
+            target["lookupAliases"] = aliases
         prior_path = before
         earlier = reference.get((category, row["id"]))
         if not earlier and not _missing(url):
@@ -269,7 +275,8 @@ def collect_targets(
             if url_path.startswith(prefix):
                 prior_path = url_path[len(prefix) :]
         if (
-            prior_path
+            not effect
+            and prior_path
             and prior_path.endswith(".webp")
             and not prior_path.casefold().endswith("/blankgem.webp")
         ):
@@ -368,6 +375,8 @@ def attach_identities(game, targets, history, repo, bundle_dir, db_url):
         bases, gems = revisions[target["snapshot"]]
         group, key, db_id = target["map"], target["key"], target["id"]
         if group in ("gems", "skills"):
+            if target["effectIds"]:
+                continue
             native = additions.get(db_id) if not target["historical"] else None
             if native:
                 # Native PoB 0.25 omits fromTree for some ascendancy skills.
@@ -534,7 +543,7 @@ def build_pack(extraction, stage, captured_at, tree):
             )
         elif row.get("via") == "retained-gem-base-id":
             manifest.setdefault("retainedGemBases", {})[db_id] = row["nativeBases"]
-        for key in {row["key"], row["label"]}:
+        for key in {row["key"], row["label"], *row.get("lookupAliases", ())}:
             groups[section, key.strip().casefold()].append((row, rel))
     for (section, key), choices in groups.items():
         current = [(r, rel) for r, rel in choices if not r["historical"]] or choices

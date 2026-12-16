@@ -18,6 +18,7 @@ const OPTIONS = {
   out: { type: 'string' },
   'history-diff': { type: 'string' },
   'player-catalogue': { type: 'boolean' },
+  'granted-skills': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 };
 
@@ -107,6 +108,44 @@ const PLAYER_TABLES = {
   Ascendancy: ['Id', 'Name', 'Disabled'],
   UncutGemTiers: ['ItemClass', 'Tier', 'BaseItemTypes'],
 };
+
+// 부여 스킬을 요청했을 때만 추가 표를 읽는다. 기존 젬 비교용 지문은 유지한다.
+const GRANTED_TABLES = {
+  ...PLAYER_TABLES,
+  ActiveSkills: [...PLAYER_TABLES.ActiveSkills, 'Icon_DDSFile'],
+  ItemInherentSkills: ['BaseItemType', 'SkillsGranted'],
+  ModGrantedSkills: ['Mod', 'Skill'],
+  Mods: ['Id'],
+};
+
+async function grantedSkills(loader, schema, schemaModule, dat, tables, gems) {
+  const fields = { ActiveSkills: ['Id', 'DisplayedName', 'Description'] };
+  const ko = await readTables(loader, schema, schemaModule, dat, fields, 'Korean', true);
+  const ja = await readTables(loader, schema, schemaModule, dat, fields, 'Japanese', true);
+  const localized = (ref, locale) => {
+    const row = locale.ActiveSkills[ref];
+    if (row.Id !== tables.ActiveSkills[ref].Id) throw new Error('Mismatched ActiveSkills row ' + ref);
+    return { name: cleanName(row.DisplayedName), description: cleanName(row.Description) };
+  };
+  // 진의 명령은 플레이어의 공통 명령 효과와 진이 시전하는 고유 표시 스킬이 분리된다.
+  const entries = gems.map(gem => {
+    const primary = gem.effects.find(effect => effect.role === 'primary');
+    const displays = tables.GrantedEffects.filter(effect => {
+      const active = tables.ActiveSkills[effect.ActiveSkill];
+      return primary.activeSkillId?.startsWith('command_minion')
+        ? cleanName(active?.DisplayedName) === gem.name : effect.Id === primary.effectId;
+    }).map(({ Id, ActiveSkill: ref }) => ({
+      effectId: Id, activeSkillId: tables.ActiveSkills[ref].Id, icon: tables.ActiveSkills[ref].Icon_DDSFile,
+      en: localized(ref, tables), ko: localized(ref, ko.tables), ja: localized(ref, ja.tables),
+    }));
+    const mods = tables.ModGrantedSkills.filter(row => row.Skill === gem.nativeRow)
+      .map(row => tables.Mods[row.Mod].Id);
+    const bases = tables.ItemInherentSkills.filter(row => row.SkillsGranted.includes(gem.nativeRow))
+      .map(row => tables.BaseItemTypes[row.BaseItemType].Id);
+    return { skillGemRow: gem.nativeRow, displays, mods, bases };
+  });
+  return { entries, localization: { ko: ko.metadata, ja: ja.metadata } };
+}
 
 async function playerCatalogue(loader, schema, schemaModule, dat, tables, gems, descriptionPaths) {
   const ko = await readTables(loader, schema, schemaModule, dat, { BaseItemTypes: ['Id', 'Name'] }, 'Korean', true);
@@ -581,7 +620,7 @@ async function historyDescriptions(loader, descriptions, gems, requests) {
 async function run() {
   const { values } = parseArgs({ options: OPTIONS });
   if (values.help) {
-    process.stdout.write('Usage: node ggpk_gems_extract.mjs --archive <Content.ggpk|Bundles2|Bundles2/_.index.bin> --schema <schema.min.json> --runtime-dir <dir> --out <json> [--history-diff <json.gz>] [--player-catalogue]\n');
+    process.stdout.write('Usage: node ggpk_gems_extract.mjs --archive <Content.ggpk|Bundles2|Bundles2/_.index.bin> --schema <schema.min.json> --runtime-dir <dir> --out <json> [--history-diff <json.gz>] [--player-catalogue] [--granted-skills <effectIds>]\n');
     return;
   }
   for (const option of ['archive', 'schema', 'runtime-dir', 'out']) {
@@ -590,6 +629,10 @@ async function run() {
   const archivePath = await fs.realpath(values.archive);
   const schemaPath = await fs.realpath(values.schema);
   const historyInput = values['history-diff'];
+  const requested = values['granted-skills']?.split(',');
+  if (requested && (historyInput || requested.includes('') || new Set(requested).size !== requested.length)) {
+    throw new Error('Expected distinct --granted-skills effect IDs without --history-diff');
+  }
   const historyPath = historyInput ? await fs.realpath(historyInput) : null;
   const outputPath = path.resolve(values.out);
   const archiveStat = await fs.stat(archivePath);
@@ -613,9 +656,18 @@ async function run() {
   let snapshot;
   try {
     const loader = await bundles.FileLoader.create(source);
-    const player = Boolean(values['player-catalogue']);
-    const { tables, metadata } = await readTables(loader, schema, schemaModule, dat, player ? PLAYER_TABLES : TABLES, '', player);
+    const player = Boolean(values['player-catalogue'] || requested);
+    const columns = requested ? GRANTED_TABLES : player ? PLAYER_TABLES : TABLES;
+    const { tables, metadata } = await readTables(loader, schema, schemaModule, dat, columns, '', player);
     const data = makeModel(tables);
+    if (requested) {
+      data.gems = data.gems.filter(gem => gem.effects.some(e => e.role === 'primary' && requested.includes(e.effectId)));
+      for (const id of requested) {
+        const matches = data.gems.filter(gem => gem.effects.some(e => e.role === 'primary' && e.effectId === id));
+        if (matches.length !== 1) throw new Error('Missing or ambiguous granted skill: ' + id);
+      }
+      data.grantedSkills = await grantedSkills(loader, schema, schemaModule, dat, tables, data.gems);
+    }
     const descriptions = ['Data/StatDescriptions/skill_stat_descriptions.csd',
       'Data/StatDescriptions/gem_stat_descriptions.csd',
       ...data.gems.flatMap(gem => gem.effects.map(effect => effect.statDescriptionPath))];
@@ -632,7 +684,8 @@ async function run() {
       archive: { format: isBundles2 ? 'bundles2' : 'ggpk',
         size: isBundles2 ? null : archiveStat.size, lastModifiedUtc: archiveStat.mtime.toISOString() },
       datSchemaVersion: schema.version,
-      coverage: { catalogue: 'SkillGems', obtainableInventoryVerified: false },
+      coverage: { catalogue: 'SkillGems', obtainableInventoryVerified: false,
+        ...(requested ? { requestedEffectIds: requested } : {}) },
       fieldSources: {
         reqLevel: 'ItemExperiencePerLevel.Level via SkillGems.ItemExperienceType, max across ascending gem levels',
         cost: 'GrantedEffectsPerLevel.CostAmounts / CostTypes.Divisor, sole Mana resource',

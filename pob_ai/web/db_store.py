@@ -370,23 +370,56 @@ class DbStore:
                 ) from exc
             gems = parsed.get("gems") if isinstance(parsed, dict) else None
             skills: dict[str, dict[str, Any]] = {}
+            alias_entries: list[tuple[str, dict[str, Any]]] = []
             if isinstance(gems, list):
-                for gem in gems:
-                    if not isinstance(gem, dict):
-                        continue
+                # 동일 이름 충돌 시 비보조·일반 소켓 젬이 먼저 등록되도록 정렬한다.
+                ordered_gems = sorted(
+                    (g for g in gems if isinstance(g, dict)),
+                    key=lambda g: (
+                        1 if g.get("support") else 0,
+                        1 if (g.get("fromItem") or g.get("fromTree")) else 0,
+                    ),
+                )
+                for gem in ordered_gems:
                     name = gem.get("name")
                     gid = gem.get("id")
                     if not isinstance(name, str) or not isinstance(gid, str):
                         continue
                     key = name.strip().lower()
-                    if not key or key in skills:
+                    if not key:
                         continue
-                    skills[key] = {
+                    is_support = bool(gem.get("support"))
+                    is_granted = bool(gem.get("fromItem") or gem.get("fromTree"))
+                    entry: dict[str, Any] = {
                         "id": gid,
                         "name": name,
                         "iconUrl": gem.get("iconUrl"),
                         "color": gem.get("color"),
                     }
+                    name_ko = gem.get("nameKo")
+                    if isinstance(name_ko, str) and name_ko.strip():
+                        entry["nameKo"] = name_ko.strip()
+                    name_ja = gem.get("nameJa")
+                    if isinstance(name_ja, str) and name_ja.strip():
+                        entry["nameJa"] = name_ja.strip()
+                    if is_support:
+                        entry["support"] = True
+                    if is_granted:
+                        entry["granted"] = True
+                    if key not in skills:
+                        skills[key] = entry
+                    raw_aliases = gem.get("lookupAliases")
+                    if isinstance(raw_aliases, list):
+                        for alias in raw_aliases:
+                            if not isinstance(alias, str):
+                                continue
+                            alias_key = alias.strip().lower()
+                            if alias_key:
+                                alias_entries.append((alias_key, entry))
+            # 별칭은 주 스킬명 등록이 끝난 뒤 빈 키에만 채워 정식 스킬명을 덮어쓰지 않는다.
+            for alias_key, entry in alias_entries:
+                if alias_key not in skills:
+                    skills[alias_key] = entry
             payload = {
                 "schemaVersion": SCHEMA_VERSION,
                 "game": game,

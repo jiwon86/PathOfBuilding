@@ -1528,6 +1528,7 @@ def _extract_client(
     setup: bool,
     cache_output: Path | None = None,
     player_catalogue: bool = False,
+    granted_skills: tuple[str, ...] = (),
 ) -> tuple[dict, str]:
     archive = discover_client_archive("poe2", source)
     if not archive:
@@ -1565,6 +1566,11 @@ def _extract_client(
                     "--out",
                     str(output),
                     *(["--player-catalogue"] if player_catalogue else []),
+                    *(
+                        ["--granted-skills", ",".join(granted_skills)]
+                        if granted_skills
+                        else []
+                    ),
                 ],
                 capture_output=True,
                 text=True,

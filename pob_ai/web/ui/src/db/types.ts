@@ -167,6 +167,8 @@ export interface DbGemVersion {
 export interface DbGemDetail {
   id: string;
   name: string;
+  nameKo?: string | null;
+  nameJa?: string | null;
   support: boolean;
   iconUrl?: string | null;
   fromItem?: boolean;

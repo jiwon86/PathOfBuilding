@@ -6,16 +6,16 @@ import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { useGameI18n } from "../gameI18n";
 import {
-  ensureGrantedSkillsMap,
+  lookupGrantedSkillEntry,
   normalizeSkillKey,
   parseGrantedSkillLine,
-  peekGrantedSkillEntry,
   splitSharedVariantStats,
   type GrantedSkillLookupEntry,
   type ParsedGrantedSkill,
 } from "../grantedSkillCatalog";
 import { useI18n } from "../i18n";
 import type { GameId, TreeLayoutNode } from "../types";
+import { useGrantedSkillsMap } from "./GrantedSkillChip";
 import {
   GrantedSkillChipModeProvider,
   GrantedSkillDetailCard,
@@ -60,17 +60,8 @@ export const PassiveChoicePanel: React.FC<PassiveChoicePanelProps> = ({
   const { lang, isKo, t } = useI18n();
   const useLocalizedPack = isKo || (lang === "ja" && game === "poe2");
   const { translateGem, translateNode, translateNodeById, translateStatLine } = useGameI18n();
-  const [, setSkillsReadyTick] = useState(0);
-
-  useEffect(() => {
-    let alive = true;
-    void ensureGrantedSkillsMap(game).then(() => {
-      if (alive) setSkillsReadyTick((v) => v + 1);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [game]);
+  // 사전 로드가 끝나면 다시 렌더링되어 아이콘·상세 카드와 2단계('Grants X') 스킬이 채워진다.
+  const grantedSkills = useGrantedSkillsMap(game);
 
   const variantOpts = node.variantOptions ?? [];
   const masteryOpts =
@@ -275,12 +266,12 @@ export const PassiveChoicePanel: React.FC<PassiveChoicePanelProps> = ({
   const extractedSkills: ExtractedSkillRef[] = [];
   const nonSkillLines: string[] = [];
   for (const ln of previewRawLines) {
-    const parsed = parseGrantedSkillLine(ln);
+    const parsed = parseGrantedSkillLine(ln, game, grantedSkills);
     if (parsed) {
       extractedSkills.push({
         rawLine: ln,
         parsed,
-        entry: peekGrantedSkillEntry(game, parsed.skillNameEn),
+        entry: lookupGrantedSkillEntry(grantedSkills, parsed.skillNameEn),
       });
     } else {
       nonSkillLines.push(ln);

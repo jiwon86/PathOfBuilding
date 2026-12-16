@@ -487,7 +487,14 @@ def _build_gems_section(
             if artwork is not None
             else None
         )
-        name_ko = _lookup_gem_ko(gems_ko, items_ko, name, is_support)
+        name_ko = row.get("nameKo") or _lookup_gem_ko(
+            gems_ko, items_ko, name, is_support
+        )
+        skill_fields = {
+            key: row[key]
+            for key in ("fromItem", "fromTree", "effectId", "iconEffectId", "nameJa")
+            if row.get(key)
+        }
 
         index_row: dict[str, Any] = {
             "id": gem_id,
@@ -498,6 +505,7 @@ def _build_gems_section(
             "tags": list(row.get("tags") or []),
             "reqLevel": int(row.get("reqLevel") or 1),
             "iconUrl": icon_url,
+            **skill_fields,
         }
         if row.get("tagString"):
             index_row["tagString"] = str(row["tagString"])
@@ -513,10 +521,6 @@ def _build_gems_section(
             index_row["vaal"] = True
         if row.get("gemFamily"):
             index_row["gemFamily"] = list(row["gemFamily"])
-        if row.get("fromItem"):
-            index_row["fromItem"] = True
-        if row.get("fromTree"):
-            index_row["fromTree"] = True
         index_rows.append(index_row)
 
         detail: dict[str, Any] = {
@@ -534,11 +538,11 @@ def _build_gems_section(
             "levelTable": list(row.get("levelTable") or []),
             "levelTooltips": dict(row.get("levelTooltips") or {}),
             "datamined": overlay.get(gem_id),
+            **skill_fields,
         }
-        if row.get("fromItem"):
-            detail["fromItem"] = True
-        if row.get("fromTree"):
-            detail["fromTree"] = True
+        if row.get("skillOnly"):
+            detail["skillOnly"] = True
+            detail["nameKo"] = name_ko
         if isinstance(row.get("qualityTooltips"), dict):
             detail["qualityTooltips"] = row["qualityTooltips"]
         details[gem_id] = detail
@@ -1148,6 +1152,101 @@ def _apply_client_affixes_overlay(
         **({"overlayPolicy": dict(policy)} if isinstance(policy, Mapping) else {}),
     }
     return result, []
+
+
+def _apply_client_granted_skills(
+    sections: GameSections, history_dir: Path | None, item_assets: ItemAssets | None
+) -> None:
+    """현재 트리의 부여 스킬만 보강한다. PoB에 흡수된 이름이나 ID는 항상 원본을 쓴다."""
+    if sections.game != "poe2" or history_dir is None:
+        return
+    path = (
+        history_dir / "poe2" / f"client_granted_skills_{sections.tree_version}.json.gz"
+    )
+    if not path.is_file():
+        return
+    raw = path.read_bytes()
+    pack = json.loads(gzip.decompress(raw))
+    if (
+        pack.get("schemaVersion") != 1
+        or pack.get("game") != sections.game
+        or pack.get("treeVersion") != sections.tree_version
+        or not isinstance(pack.get("gems"), list)
+        or not isinstance(pack.get("lookupAliases"), dict)
+    ):
+        raise ValueError(f"{path} 부여 스킬 팩 형식이 올바르지 않습니다")
+
+    rows = sections.index["gems"]
+    details = sections.details["gems"]
+    # --from-bundle도 최신 팩으로 다시 조립하되, 기존 번들의 아이콘 URL은 유지한다.
+    old_icons = {
+        gid: detail.get("iconUrl")
+        for gid, detail in details.items()
+        if detail.get("skillOnly")
+    }
+    if old_icons:
+        rows[:] = [row for row in rows if row["id"] not in old_icons]
+        for gid in old_icons:
+            del details[gid]
+    names = {row["name"].strip().casefold() for row in rows}
+    additions = []
+    ids: set[str] = set()
+    for skill in pack["gems"]:
+        gid = skill["id"]
+        name = skill["name"].strip().casefold()
+        if (
+            not name
+            or gid != slugify(name)
+            or gid in ids
+            or skill.get("support")
+            or not (skill.get("fromTree") or skill.get("fromItem"))
+            or not skill.get("effectId")
+            or not skill.get("iconEffectId")
+        ):
+            raise ValueError(f"{path} 부여 스킬 항목이 올바르지 않습니다: {gid}")
+        ids.add(gid)
+        if gid in details or name in names:
+            continue
+        additions.append({**skill, "skillOnly": True})
+
+    for row in rows:
+        aliases = pack["lookupAliases"].get(row["id"], [])
+        available = [
+            alias for alias in aliases if alias.strip().casefold() not in names
+        ]
+        if available:
+            row["lookupAliases"] = available
+        else:
+            row.pop("lookupAliases", None)
+
+    added_rows, added_details = _build_gems_section(
+        sections.game,
+        {"gems": additions},
+        gems_ko={},
+        items_ko={},
+        artwork=item_assets,
+        overlay={
+            skill["id"]: {"source": "client_ggpk", "file": path.name}
+            for skill in additions
+        },
+    )
+    if item_assets is None:
+        for row in added_rows:
+            gid = row["id"]
+            row["iconUrl"] = added_details[gid]["iconUrl"] = old_icons.get(gid)
+    if added_rows:
+        rows.extend(added_rows)
+        rows.sort(key=lambda row: (row["name"].casefold(), row["id"]))
+        details.update(added_details)
+    sections.overlays = [m for m in sections.overlays if m.get("file") != path.name]
+    sections.overlays.append(
+        {
+            "category": "gems",
+            "file": path.name,
+            "entries": len(added_rows),
+            "sha256": sha256(raw).hexdigest(),
+        }
+    )
 
 
 def _apply_client_new_gems_overlay(
@@ -2446,6 +2545,7 @@ def write_game_bundle(
     started = time.perf_counter()
     game = sections.game
     index, details = sections.index, sections.details
+    _apply_client_granted_skills(sections, history_dir, item_assets)
     _attach_summaries(sections)
 
     content = project_snapshot(

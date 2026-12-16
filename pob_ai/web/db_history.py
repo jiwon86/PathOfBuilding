@@ -234,7 +234,12 @@ def project_snapshot(
                 item_id: project_item(detail["item"], _item_name(detail))
                 for item_id, detail in items.items()
             },
-            "gems": {gem_id: project_gem(detail) for gem_id, detail in gems.items()},
+            # data.gems 밖에서 DB 조회용으로만 보강한 스킬은 젬 출시 이력에 넣지 않는다.
+            "gems": {
+                gem_id: project_gem(detail)
+                for gem_id, detail in gems.items()
+                if not detail.get("skillOnly")
+            },
             "passives": passives,
             "socketables": {
                 sock_id: project_socketable(detail)

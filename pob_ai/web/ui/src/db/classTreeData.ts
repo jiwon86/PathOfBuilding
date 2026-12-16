@@ -2,6 +2,7 @@
 // 정적 TreeLayout의 characterClasses · ascendancies · nodes를 그대로 읽어 하드코딩 없이 서브그래프를 구성한다.
 
 import { getClassAccentRgb, getClassEmblem, sortClassesClockwise } from "../classEmblems";
+import { parseGrantedSkillLine, type GrantedSkillsMap } from "../grantedSkillCatalog";
 import { passivePrerequisites } from "../passiveNodeUnlock";
 import type {
   GameId,
@@ -103,9 +104,6 @@ const CLASS_ATTRIBUTES: Readonly<Record<string, readonly ClassAttribute[]>> = {
   Druid: ["str", "int"],
   Scion: ["str", "dex", "int"],
 };
-
-// PoE 2 ("Grants Skill: ...")와 PoE 1 ("Grants Level 20 ...") 부여 스킬 문구를 모두 인식한다.
-const GRANTED_SKILL_RE = /^Grants (?:Skill:\s*(?:Level\s+\d+\s+)?|Level\s+\d+\s+)(.+?)(?:\s*\(.*\))?$/i;
 
 /** 백엔드 db_seo/db_store와 동일한 정규 URL 슬러그 규칙(소문자 ASCII 하이픈). */
 export function toClassSlug(name: string): string {
@@ -251,7 +249,14 @@ function sortAscNodes(nodes: TreeLayoutNode[], start: TreeLayoutNode | null, cx:
   });
 }
 
-function extractGrantedSkills(nodes: TreeLayoutNode[]): string[] {
+// 부여 스킬 판정은 툴팁 칩과 같은 공용 파서(grantedSkillCatalog)를 쓴다.
+// 사전이 없으면 명시 형식(PoE 2 "Grants Skill: X", PoE 1 "Grants Level 20 X")만,
+// 사전이 있으면 "Grants Primal Aegis" 같은 레벨 없는 PoE 1 문구까지 센다.
+function extractGrantedSkills(
+  game: GameId,
+  nodes: TreeLayoutNode[],
+  skills: GrantedSkillsMap | null,
+): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const n of nodes) {
@@ -261,8 +266,7 @@ function extractGrantedSkills(nodes: TreeLayoutNode[]): string[] {
     ];
     for (const raw of statSources) {
       for (const part of raw.split(/\r?\n/)) {
-        const match = GRANTED_SKILL_RE.exec(part.trim());
-        const skill = match?.[1]?.trim();
+        const skill = parseGrantedSkillLine(part, game, skills)?.skillNameEn;
         if (skill && !seen.has(skill)) {
           seen.add(skill);
           out.push(skill);
@@ -287,8 +291,12 @@ function findBackdrop(
 
 /**
  * TreeLayout에서 전체 클래스·어센던시·블러드라인 DB 카탈로그와 개별 어센던시 서브그래프를 구축한다.
+ * `skills`(부여 스킬 사전)를 주면 레벨 없는 "Grants X" 부여 스킬도 `grantedSkills`에 포함한다.
  */
-export function buildClassDbCatalog(layout: TreeLayout): ClassDbCatalog {
+export function buildClassDbCatalog(
+  layout: TreeLayout,
+  skills: GrantedSkillsMap | null = null,
+): ClassDbCatalog {
   const backdrops = layout.ascendancies ?? [];
 
   // 선행 노드 ID -> 해금되는 히든 노드 목록 사전 색인 (예: Oracle의 The Unseen Path)
@@ -414,7 +422,7 @@ export function buildClassDbCatalog(layout: TreeLayout): ClassDbCatalog {
       smallNodes: sortAscNodes(smallNodes, startNode, bounds.cx, bounds.cy),
       variantNodeCount,
       freeNodeCount,
-      grantedSkills: extractGrantedSkills(nodes),
+      grantedSkills: extractGrantedSkills(layout.game, nodes, skills),
       variantSelectors,
       unlocksHiddenByNodeId,
     };

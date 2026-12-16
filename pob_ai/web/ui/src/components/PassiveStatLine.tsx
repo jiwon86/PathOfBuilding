@@ -1,17 +1,19 @@
 // 패시브 툴팁 및 선택형 전직 노드(isMultipleChoiceVariant)의 스탯 줄 공용 컴포넌트.
-// 'Grants Skill:' 줄은 공식 아이콘과 호버 툴팁을 가진 GrantedSkillChip으로 자동 승격한다.
+// 부여 스킬 줄(PoE 2 'Grants Skill:', PoE 1 'Grants Level 20 X', 사전에 있는 'Grants X')은
+// 공식 아이콘과 호버 툴팁을 가진 GrantedSkillChip으로 자동 승격한다.
 
 import React from "react";
 import { useGameI18n, type TranslationOrigin } from "../gameI18n";
 import {
   extractVariantBaseLines,
+  mayGrantSkill,
   normalizeSkillKey,
   parseGrantedSkillLine,
   splitSharedVariantStats,
 } from "../grantedSkillCatalog";
 import { useI18n } from "../i18n";
 import type { GameId, TreeLayoutNode } from "../types";
-import { GrantedSkillChip } from "./GrantedSkillChip";
+import { GrantedSkillChip, useGrantedSkillsMap } from "./GrantedSkillChip";
 import { PoeKeywordText } from "./PoeKeywords";
 
 export interface StatLineContentProps {
@@ -33,11 +35,15 @@ export const StatLineContent: React.FC<StatLineContentProps> = ({
   origin,
   compact = false,
 }) => {
-  if (parseGrantedSkillLine(sourceEn)) {
+  // "Grants ..." 줄만 스킬 사전을 구독·요청하고, 사전 로드 후 2단계 문구도 칩으로 다시 판정한다.
+  const grantsCandidate = mayGrantSkill(sourceEn);
+  const skills = useGrantedSkillsMap(game, grantsCandidate);
+  const parsed = grantsCandidate ? parseGrantedSkillLine(sourceEn, game, skills) : null;
+  if (parsed) {
     return (
       <GrantedSkillChip
         game={game}
-        sourceEn={sourceEn}
+        parsed={parsed}
         displayText={text}
         useKo={useKo}
         useLocalized={useLocalized}

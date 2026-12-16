@@ -44,6 +44,8 @@ Path of Building 업스트림 업데이트는 게임 패치보다 며칠~몇 주
 | `pob_ai/scripts/sync_client_data.py` | **클라이언트 패치 통합 단일 진입점 CLI** (`i18n` → `gems` 순차 실행, `clientOnlyGems` 감사 리포트) | 패치 당일 기본 실행 명령 |
 | `pob_ai/scripts/sync_client_i18n.py` | 한국어 사전·키워드·플레이버·`mt_cache_ko.json` 감사/동기화 하위 CLI | `sync_client_data.py`가 호출 |
 | `pob_ai/scripts/sync_client_gems.py` | PoE 2 클라이언트 젬 vs PoB 0.5 기준 실측 비교 및 `client_gems_*.json.gz` 생성 하위 CLI | `sync_client_data.py`가 호출 |
+| `pob_ai/scripts/sync_client_granted_skills.py` | PoE 2 트리·아이템 부여 스킬의 효과, 표시명, 번역 및 부여 근거를 별도 팩으로 추출 | 1.0 원본 지문을 확인하는 독립 CLI |
+| `pob_ai/scripts/sync_client_icons.py` | DB의 ID와 스킬명·별칭을 클라이언트 이미지에 연결하고 게임별 ZIP 생성 | 아이콘을 포함해 빌드한 DB 사용 |
 | `pob_ai/scripts/sync_upstream.py` | **업스트림 PoB 1/2 통합 동기화 CLI** (병합, `POE2_REVISION` 일괄 고정, i18n 갱신, 오버레이 상태 점검, 선택적 `--capture-history`, 호환성 게이트, 배포) | PoB 릴리즈 당일 기본 실행 명령 |
 | `pob_ai/web/build_db_bundle.py` | 정적 DB 번들(`index`, `details.sqlite`, `history`, `tree-layout`) 빌더 + `overlayPolicy` 자동 승격 + `--overlay-dir` 결합 | Docker 빌드 시 자동 실행 |
 | `pob_ai/web/db_history.py` | 버전 스냅샷 투영(`project_snapshot`)·보관(`capture_snapshot`)·PoB 변형 이력(`pob_variant_history`) | 불변 스냅샷 아카이브 관리 |
@@ -88,6 +90,20 @@ PoE 2 액티브 스킬 젬은 일반 퀄리티 효과와 **젬링 리저네어(G
   - `sync_client_gems.py`는 1.0.0 클라이언트 `AltStats`/`AltStatValuesPermille` 변경분을 `field: "altQuality.<statId>"` + `ko` 공식 한글 문장으로 기록하고, `DbChanges.tsx`가 장비 변경 이력과 동일한 형식으로 표시한다.
 
 ---
+
+### 3.3 DB 전용 부여 스킬과 아이콘
+
+PoE 1은 `db.export_gems`에서 `data.skills`의 비보조 부여 스킬을 보강한다. PoE 2는 트리 버전이 일치하는 `client_granted_skills_*.json.gz`를 읽고 PoB가 같은 이름이나 ID를 내보내면 해당 항목을 건너뛴다. 양쪽 모두 DB 전용 상세에 `skillOnly`를 표시해 젬 출시 스냅샷에서 제외한다. 기존 젬의 부여명은 `lookupAliases`로만 연결한다.
+
+진 명령의 소모량과 시전 시간은 플레이어의 `effectId`에서, 설명과 그림은 진이 사용하는 `iconEffectId`에서 가져온다. 검토한 1.0 원본에서 다시 생성할 때는 아래 순서로 실행한다. 원본 지문이 바뀌면 먼저 테이블과 부여 근거를 대조한다.
+
+```powershell
+python -m pob_ai.scripts.sync_client_granted_skills
+python -m pob_ai.web.build_db_bundle --out pob_ai/out/db --games poe1 poe2
+python -m pob_ai.scripts.sync_client_icons --game poe1 --bundle-dir pob_ai/out/db
+python -m pob_ai.scripts.sync_client_icons --game poe2 --bundle-dir pob_ai/out/db
+python -m pob_ai.web.build_db_bundle --out pob_ai/out/db --games poe1 poe2 --fail-on-missing-icons
+```
 
 ## 4. 시나리오별 표준 운영 플레이북
 
