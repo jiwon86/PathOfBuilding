@@ -2542,6 +2542,18 @@ class WebSessionManager:
             response["unsupportedLines"] = list(unsupported)
         return _clean_json(response)
 
+    def _add_rune_tooltip_data(
+        self, game: GameId, choices: Iterable[dict[str, Any]]
+    ) -> None:
+        """검색 엔진의 숫자 제한을 웹 응답에서만 도감과 같은 툴팁 문구로 바꾼다."""
+        for rune in choices:
+            rune["iconUrl"] = self._item_assets.rune_icon_url(game, rune["name"])
+            limit = rune.get("limit")
+            if type(limit) is int:
+                rune["limit"] = f"Limited to: {limit}"
+            elif not isinstance(limit, str) or not limit:
+                rune.pop("limit", None)
+
     def slot_detail(self, session: WebSession, slot: str) -> dict[str, Any]:
         """Read the equipped item and its socketable choices from one build state."""
         with self.use_engine(session) as engine:
@@ -2553,10 +2565,7 @@ class WebSessionManager:
             )
         if (item := detail.get("item")) is not None:
             self.add_item_icons(session.game, (item,))
-        for rune in available["runes"]:
-            rune["iconUrl"] = self._item_assets.rune_icon_url(
-                session.game, rune["name"]
-            )
+        self._add_rune_tooltip_data(session.game, available["runes"])
         result = {"slot": detail, "availableRunes": available}
         if "slotMeta" in detail:
             result["slotMeta"] = detail["slotMeta"]
@@ -2575,10 +2584,7 @@ class WebSessionManager:
                 if rune_name
                 else None
             )
-            for choice in slot.get("choices", ()):
-                choice["iconUrl"] = self._item_assets.rune_icon_url(
-                    session.game, choice["name"]
-                )
+            self._add_rune_tooltip_data(session.game, slot.get("choices", ()))
         return _clean_json(data)
 
     def slot_bases(self, session: WebSession, slot: str) -> dict[str, Any]:

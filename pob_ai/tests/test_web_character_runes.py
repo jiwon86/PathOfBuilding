@@ -1,4 +1,4 @@
-"""PoE 2 1.0 무술가 '룬 경락(Runic Meridians)' 캐릭터 문신 룬 웹 API 테스트."""
+"""PoE 2 장비 룬과 무술가 '룬 경락(Runic Meridians)' 캐릭터 문신 룬 웹 API 테스트."""
 
 from __future__ import annotations
 
@@ -34,6 +34,29 @@ def _offline_app(root: Path) -> Any:
         item_assets=ItemAssets(root / "artwork", fetch_bytes=artwork),
         localization=LocalizationCatalog(root / "i18n", fetch_json=offline),
     )
+
+
+@_needs_poe2
+def test_equipped_helmet_rune_choices_expose_limit_text(tmp_path: Path) -> None:
+    with TestClient(_offline_app(tmp_path)) as client:
+        created = client.post("/api/sessions/new", json={"game": "poe2"})
+        assert created.status_code == 201, created.text
+        items = f"/api/sessions/{created.json()['sessionId']}/items"
+        equipped = client.post(
+            f"{items}/equip",
+            json={
+                "slot": "Helmet",
+                "craft": {"base": "Twig Circlet", "prefixes": [], "suffixes": []},
+                "runeSockets": 1,
+            },
+        )
+        assert equipped.status_code == 200, equipped.text
+        detail = client.get(f"{items}/Helmet")
+        assert detail.status_code == 200, detail.text
+        runes = detail.json()["availableRunes"]["runes"]
+        choices = {rune["name"]: rune for rune in runes}
+        assert choices["Amanamu's Gaze"]["limit"] == "Limited to: 1"
+        assert "limit" not in choices["Desert Rune"]
 
 
 @_needs_poe2
@@ -81,7 +104,9 @@ def test_poe2_character_runes_web_api_roundtrip(tmp_path: Path) -> None:
         body_slot = next(
             s for s in choices_data["slots"] if s["name"] == "Body Armour Rune #1"
         )
-        assert any(c["name"] == "Desert Rune" for c in body_slot["choices"])
+        choices = {rune["name"]: rune for rune in body_slot["choices"]}
+        assert choices["Craiceann's Rune of Warding"]["limit"] == "Limited to: 1"
+        assert "limit" not in choices["Desert Rune"]
 
         # 사막 룬 문신 장착 -> 화염 저항 +14% 반영
         equipped = client.post(
