@@ -13,8 +13,8 @@ export const EXTERNAL_BUILD_URL_RE = new RegExp(`^https?:\\/\\/${APPROVED_HOSTS}
 const SCHEMELESS_EXTERNAL_BUILD_URL_RE = new RegExp(`^${APPROVED_HOSTS}\\/[^\\s,]+$`, "i");
 const ANY_HTTP_URL_RE = /^https?:\/\/[^\s,]+$/i;
 const URL_OCCURRENCE_RE = new RegExp(
-  `(?:https?:\\/\\/|(?<![A-Za-z0-9.-])${APPROVED_HOSTS}\\/)[^\\s,]+`,
-  "gi",
+  `(?:https?:\\/\\/|(?:^|[^A-Za-z0-9.-])${APPROVED_HOSTS}\\/)[^\\s,]+`,
+  "i",
 );
 const ITEM_CLIPBOARD_HEADER_RE =
   /^(?:Item Class|Rarity|아이템 (?:종류|유형|클래스|희귀도|등급)|희귀도|アイテムクラス|アイテム種類|レアリティ)\s*[:：]/m;
@@ -117,8 +117,12 @@ export function resolveBuildImportPayload(
   }
 
   // 입력 내 URL 출현 건수·위치를 검사해 복수 링크(공백·쉼표 구분)와 문장 혼입(공백 유무 무관)을 먼저 차단한다.
-  const urlMatches = trimmed.match(URL_OCCURRENCE_RE) ?? [];
-  if (urlMatches.length > 1 || (urlMatches.length === 1 && urlMatches[0] !== trimmed)) {
+  // 스킴 없는 URL 앞의 구분자까지 매칭하므로 단독 링크 여부는 전체 입력으로 판별한다.
+  if (
+    URL_OCCURRENCE_RE.test(trimmed) &&
+    !ANY_HTTP_URL_RE.test(trimmed) &&
+    !SCHEMELESS_EXTERNAL_BUILD_URL_RE.test(trimmed)
+  ) {
     throw new BuildInputError(
       "multiple_or_prose_url",
       pickMsg(

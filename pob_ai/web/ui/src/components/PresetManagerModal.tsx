@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Copy, Layers, Pencil, Plus, Trash2, X } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { BuildPresetsState, ManagePresetRequest, PresetScope, SelectPresetRequest } from "../types";
+import { ModalDialog } from "./ModalDialog";
 import { presetEntries, presetScopes, scopeLabels, type PresetEntry } from "./presetEntries";
 
 interface Props {
@@ -27,7 +28,6 @@ const STAGES = [
 
 export default function PresetManagerModal(props: Props) {
   const { t } = useI18n();
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   // 상단 통합 프리셋 진입 시에는 단순 화면으로 시작하고, 개별 탭에서 열거나 토글할 때만 5개 범위 탭을 펼친다.
   const [showAdvancedScopes, setShowAdvancedScopes] = useState(props.scope !== "loadout");
@@ -36,32 +36,13 @@ export default function PresetManagerModal(props: Props) {
     if (props.scope !== "loadout") setShowAdvancedScopes(true);
   }, [props.scope]);
 
-  useEffect(() => {
-    const dialog = dialogRef.current!;
-    const trigger = document.activeElement;
-    dialog.showModal();
-    headingRef.current?.focus({ preventScroll: true });
-    return () => {
-      dialog.close();
-      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
-    };
-  }, []);
-
   return (
-    <dialog
+    <ModalDialog
       className="preset-dialog"
-      ref={dialogRef}
+      initialFocus={headingRef}
       aria-labelledby="preset-manager-heading"
-      onCancel={(event) => {
-        event.preventDefault();
+      onDismiss={() => {
         if (!props.busy) props.onClose();
-      }}
-      onClick={(event) => {
-        if (event.target !== event.currentTarget || props.busy) return;
-        const r = event.currentTarget.getBoundingClientRect();
-        if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) {
-          props.onClose();
-        }
       }}
     >
       <header className="preset-dialog-head">
@@ -144,7 +125,7 @@ export default function PresetManagerModal(props: Props) {
           </span>
         </button>
       </footer>
-    </dialog>
+    </ModalDialog>
   );
 }
 

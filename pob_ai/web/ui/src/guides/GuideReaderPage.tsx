@@ -49,6 +49,8 @@ import {
   PoePassiveTreeIcon,
   PoeSkillGemIcon,
 } from "../components/PoeIcons";
+import { preloadChunk } from "../chunkPreload";
+import { SectionErrorBoundary } from "../components/SectionErrorBoundary";
 import { lazyWithRecovery } from "../lazyWithRecovery";
 import { ResourceError } from "../db/DbNotice";
 import { useI18n } from "../i18n";
@@ -578,10 +580,11 @@ export default function GuideReaderPage({
   const hasHeroStageStats = Boolean(heroDpsText || heroEhpText || heroLifeText || heroEsText);
   const heroTimestamp = guide.publishedAt ?? guide.updatedAt;
   const authorInitial = (guide.authorName || "U").trim().charAt(0).toUpperCase();
-  const warningCount = activeSnapshot?.warnings.length ?? 0;
-  const configCount = activeSnapshot?.configSummary.length ?? 0;
-  const usedPassives = activeSnapshot?.tree.allocatedIds.length ?? 0;
-  const budgetPassives = activeSnapshot?.tree.points?.normalBudget ?? 122;
+  // 저장된 가이드 스냅샷은 예전 형식일 수 있어 빠진 목록을 0으로 센다.
+  const warningCount = activeSnapshot?.warnings?.length ?? 0;
+  const configCount = activeSnapshot?.configSummary?.length ?? 0;
+  const usedPassives = activeSnapshot?.tree?.allocatedIds?.length ?? 0;
+  const budgetPassives = activeSnapshot?.tree?.points?.normalBudget ?? 122;
 
   const backToGuidesUrl = guideListPath(
     guide.game === "poe1" ? new URLSearchParams({ game: "poe1" }) : undefined,
@@ -643,8 +646,8 @@ export default function GuideReaderPage({
             type="button"
             className={`nav-tab ${activeTab === "skills" ? "active" : ""}`}
             onClick={() => setActiveTab("skills")}
-            onMouseEnter={() => void loadReaderSkillsTab()}
-            onFocus={() => void loadReaderSkillsTab()}
+            onMouseEnter={() => void preloadChunk(loadReaderSkillsTab)}
+            onFocus={() => void preloadChunk(loadReaderSkillsTab)}
           >
             <PoeSkillGemIcon size={15} />
             <span>{t("스킬 · 젬", "Skills")}</span>
@@ -653,8 +656,8 @@ export default function GuideReaderPage({
             type="button"
             className={`nav-tab ${activeTab === "items" ? "active" : ""}`}
             onClick={() => setActiveTab("items")}
-            onMouseEnter={() => void loadReaderItemsTab()}
-            onFocus={() => void loadReaderItemsTab()}
+            onMouseEnter={() => void preloadChunk(loadReaderItemsTab)}
+            onFocus={() => void preloadChunk(loadReaderItemsTab)}
           >
             <PoeGearShieldIcon size={15} />
             <span>{t("장비 · 룬", "Items")}</span>
@@ -672,8 +675,8 @@ export default function GuideReaderPage({
             type="button"
             className={`nav-tab ${activeTab === "calcs" ? "active" : ""}`}
             onClick={() => setActiveTab("calcs")}
-            onMouseEnter={() => void loadReaderCalcsTab()}
-            onFocus={() => void loadReaderCalcsTab()}
+            onMouseEnter={() => void preloadChunk(loadReaderCalcsTab)}
+            onFocus={() => void preloadChunk(loadReaderCalcsTab)}
           >
             <PoeCalcsScaleIcon size={15} />
             <span>{t("계산 · 진단", "Calcs")}</span>
@@ -1072,21 +1075,21 @@ export default function GuideReaderPage({
                     readOnly
                     visible={activeTab === "tree"}
                     layout={effectiveLayout}
-                    allocatedIds={activeSnapshot.tree.allocatedIds}
-                    slots={activeSnapshot.slots}
+                    allocatedIds={activeSnapshot.tree?.allocatedIds ?? []}
+                    slots={activeSnapshot.slots ?? []}
                     selectedClass={activeSnapshot.className}
                     selectedAscendancy={activeSnapshot.ascendancy}
                     secondaryAscendancy={activeSnapshot.bloodline}
                     level={activeSnapshot.level}
-                    treePoints={activeSnapshot.tree.points}
-                    weaponSets={activeSnapshot.tree.weaponSets}
-                    dormantWeaponSets={activeSnapshot.tree.dormantWeaponSets}
-                    activeWeaponSet={activeSnapshot.tree.activeWeaponSet}
-                    weaponSetCount={activeSnapshot.tree.weaponSetCount}
-                    attributeChoices={activeSnapshot.tree.attributeChoices}
-                    variantChoices={activeSnapshot.tree.variantChoices}
-                    masterySelections={activeSnapshot.tree.masterySelections}
-                    modifiedNodeOverrides={activeSnapshot.tree.modifiedNodes}
+                    treePoints={activeSnapshot.tree?.points}
+                    weaponSets={activeSnapshot.tree?.weaponSets}
+                    dormantWeaponSets={activeSnapshot.tree?.dormantWeaponSets}
+                    activeWeaponSet={activeSnapshot.tree?.activeWeaponSet}
+                    weaponSetCount={activeSnapshot.tree?.weaponSetCount}
+                    attributeChoices={activeSnapshot.tree?.attributeChoices}
+                    variantChoices={activeSnapshot.tree?.variantChoices}
+                    masterySelections={activeSnapshot.tree?.masterySelections}
+                    modifiedNodeOverrides={activeSnapshot.tree?.modifiedNodes}
                     sinOverlay={diffOverlay}
                     sinHighlight={treeHighlight}
                     onClearSinHighlight={() => setTreeHighlight(null)}
@@ -1135,78 +1138,80 @@ export default function GuideReaderPage({
               {/* 2~5. 기존 PoB 스킬·장비·전투설정·계산 탭 그대로 재사용 (readOnly · 워커 0) */}
               {activeTab !== "tree" && (
                 <div className="tab-body">
-                  <Suspense
-                    fallback={
-                      <PobLoadMask
-                        variant="section"
-                        label={t("탭 화면을 불러오는 중…", "Loading tab…")}
-                      />
-                    }
-                  >
-                    {activeTab === "skills" && (
-                      <SkillsTab
-                        visible
-                        readOnly
-                        state={syntheticBuildState}
-                        catalogue={null}
-                        busy={false}
-                        initialGroupIndex={pendingSkillGroup}
-                        onConsumeInitialGroup={() => setPendingSkillGroup(null)}
-                        onUpdateSkills={NOOP}
-                        onPatchGem={NOOP}
-                      />
-                    )}
+                  <SectionErrorBoundary name="guide-reader-tab" resetKey={activeTab}>
+                    <Suspense
+                      fallback={
+                        <PobLoadMask
+                          variant="section"
+                          label={t("탭 화면을 불러오는 중…", "Loading tab…")}
+                        />
+                      }
+                    >
+                      {activeTab === "skills" && (
+                        <SkillsTab
+                          visible
+                          readOnly
+                          state={syntheticBuildState}
+                          catalogue={null}
+                          busy={false}
+                          initialGroupIndex={pendingSkillGroup}
+                          onConsumeInitialGroup={() => setPendingSkillGroup(null)}
+                          onUpdateSkills={NOOP}
+                          onPatchGem={NOOP}
+                        />
+                      )}
 
-                    {activeTab === "items" && (
-                      <ItemsTab
-                        visible
-                        readOnly
-                        state={syntheticBuildState}
-                        busy={false}
-                        initialSlot={pendingItemSlot}
-                        onConsumeInitialSlot={() => setPendingItemSlot(null)}
-                        onFocusTreeNode={(nodeId) => {
-                          setActiveTab("tree");
-                          setTreeHighlight({ ids: [nodeId], seq: Date.now() });
-                        }}
-                        onRefreshState={NOOP}
-                        onError={NOOP}
-                      />
-                    )}
+                      {activeTab === "items" && (
+                        <ItemsTab
+                          visible
+                          readOnly
+                          state={syntheticBuildState}
+                          busy={false}
+                          initialSlot={pendingItemSlot}
+                          onConsumeInitialSlot={() => setPendingItemSlot(null)}
+                          onFocusTreeNode={(nodeId) => {
+                            setActiveTab("tree");
+                            setTreeHighlight({ ids: [nodeId], seq: Date.now() });
+                          }}
+                          onRefreshState={NOOP}
+                          onError={NOOP}
+                        />
+                      )}
 
-                    {activeTab === "config" && (
-                      <div className="gd-section-card" style={{ maxWidth: 820, margin: "0 auto" }}>
-                        <h2 className="gd-section-title">
-                          <PoeCombatSwordsIcon size={16} />
-                          <span>{t("스냅샷 전투 설정 (읽기 전용)", "Snapshot Config (Read-Only)")}</span>
-                        </h2>
-                        <p style={{ margin: 0, fontSize: 12.5, color: "#9e9586" }}>
-                          {t(
-                            "가이드 발행 시 계산에 반영된 전투 조건입니다. 직접 조건을 바꿔 보려면 상단의 [내 PoB로 복사]를 눌러 편집 세션을 여세요.",
-                            "Combat conditions active when this stage was captured. Click [Copy to PoB] to modify and recalculate.",
+                      {activeTab === "config" && (
+                        <div className="gd-section-card" style={{ maxWidth: 820, margin: "0 auto" }}>
+                          <h2 className="gd-section-title">
+                            <PoeCombatSwordsIcon size={16} />
+                            <span>{t("스냅샷 전투 설정 (읽기 전용)", "Snapshot Config (Read-Only)")}</span>
+                          </h2>
+                          <p style={{ margin: 0, fontSize: 12.5, color: "#9e9586" }}>
+                            {t(
+                              "가이드 발행 시 계산에 반영된 전투 조건입니다. 직접 조건을 바꿔 보려면 상단의 [내 PoB로 복사]를 눌러 편집 세션을 여세요.",
+                              "Combat conditions active when this stage was captured. Click [Copy to PoB] to modify and recalculate.",
+                            )}
+                          </p>
+                          {activeSnapshot.configSummary.length > 0 ? (
+                            <ul className="gd-checklist">
+                              {activeSnapshot.configSummary.map((line, idx) => (
+                                <li key={idx}>
+                                  <Check size={13} className="gd-checklist-icon" />
+                                  <span>{line}</span>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <div style={{ color: "#9e9586", fontSize: 13 }}>
+                              {t("기본 전투 설정이 적용된 스냅샷입니다.", "Default combat configuration applied.")}
+                            </div>
                           )}
-                        </p>
-                        {activeSnapshot.configSummary.length > 0 ? (
-                          <ul className="gd-checklist">
-                            {activeSnapshot.configSummary.map((line, idx) => (
-                              <li key={idx}>
-                                <Check size={13} className="gd-checklist-icon" />
-                                <span>{line}</span>
-                              </li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <div style={{ color: "#9e9586", fontSize: 13 }}>
-                            {t("기본 전투 설정이 적용된 스냅샷입니다.", "Default combat configuration applied.")}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                        </div>
+                      )}
 
-                    {activeTab === "calcs" && (
-                      <CalcsDiagnoseTab state={syntheticBuildState} readOnly />
-                    )}
-                  </Suspense>
+                      {activeTab === "calcs" && (
+                        <CalcsDiagnoseTab state={syntheticBuildState} readOnly />
+                      )}
+                    </Suspense>
+                  </SectionErrorBoundary>
                 </div>
               )}
             </>

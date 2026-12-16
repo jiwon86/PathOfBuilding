@@ -1,5 +1,5 @@
 // 운영자 대시보드 전용 실시간 에러·이상 로그 및 저장 빌드 이상 스캔 페이지 (/admin/errors)
-// 서버 장애(5xx)·혼잡(503/429)·요청 오류(4xx)·아이템 복붙 차단·빌드 무기 누락/스킬 비활성 이상을 실시간으로 조회한다.
+// 서버 장애(5xx)·혼잡(503/429)·API 요청 및 화면 오류·아이템 복붙 차단·빌드 무기 누락/스킬 비활성 이상을 실시간으로 조회한다.
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -50,7 +50,7 @@ const CATEGORY_META: Record<
   server_error: { label: "서버 장애 (5xx)", shortLabel: "서버 장애", tone: "is-err" },
   import_anomaly: { label: "빌드·무기 이상", shortLabel: "빌드 이상", tone: "is-anomaly" },
   item_error: { label: "아이템·복붙 차단", shortLabel: "아이템 오류", tone: "is-warn" },
-  client_error: { label: "API 요청 오류 (4xx)", shortLabel: "요청 오류", tone: "is-client" },
+  client_error: { label: "API 요청 · 화면 오류", shortLabel: "클라이언트 오류", tone: "is-client" },
   capacity_busy: { label: "혼잡·한도 제한 (503/429)", shortLabel: "혼잡·제한", tone: "is-busy" },
   bot_probe: { label: "봇 스캔 (404)", shortLabel: "봇 스캔", tone: "is-client" },
 };
@@ -259,8 +259,8 @@ export const AdminErrorsPanel: React.FC<Props> = ({
 
   // 실시간 에러 로그 스트림 상태
   const [summary, setSummary] = useState<AdminErrorLogsSummary | null>(null);
-  const [items, setItems] = useState<AdminErrorLogRow[]>([]);
-  const [total, setTotal] = useState(0);
+  const [items, setItems] = useState<AdminErrorLogRow[] | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<"all" | AdminErrorCategory>("all");
   const [levelFilter, setLevelFilter] = useState<"all" | AdminErrorLevel>("all");
   const [gameFilter, setGameFilter] = useState<"all" | GameId>("all");
@@ -330,11 +330,11 @@ export const AdminErrorsPanel: React.FC<Props> = ({
         });
         if (reqSeq !== logsReqSeqRef.current) return;
         setLocalErr(null);
-        setSummary(res.summary);
-        setItems(res.items);
-        setTotal(res.total);
+        setSummary(res?.summary ?? null);
+        setItems(res?.items ?? null);
+        setTotal(res?.total ?? null);
         // 24시간·전체 게임·전체 클라이언트 조회일 때 상단 탭 배지를 실시간 동기화한다.
-        if (hours === 24 && gameFilter === "all" && clientFilter === "all") {
+        if (res?.summary && hours === 24 && gameFilter === "all" && clientFilter === "all") {
           callbacksRef.current.onSummaryChange?.({
             total24h: res.summary.total,
             serverErrors24h: res.summary.serverErrors,
@@ -400,13 +400,14 @@ export const AdminErrorsPanel: React.FC<Props> = ({
     void loadAnomalies(true);
   }, [refreshSeq, loadLogs, loadAnomalies]);
 
+  const hourly = summary?.hourly;
   const maxHourlyBar = useMemo(
     () =>
       Math.max(
         1,
-        ...(summary?.hourly ?? []).map((h) => h.errors + h.warnings + h.anomalies),
+        ...(hourly ?? []).map((h) => h.errors + h.warnings + h.anomalies),
       ),
-    [summary],
+    [hourly],
   );
 
   const maxClassTotal = useMemo(
@@ -414,8 +415,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
     [anomalies],
   );
 
-  const pageFrom = total === 0 ? 0 : offset + 1;
-  const pageTo = Math.min(total, offset + items.length);
+  const pageTo = total != null && items ? Math.min(total, offset + items.length) : null;
 
   return (
     <div className="admin-errors-page">
@@ -505,11 +505,11 @@ export const AdminErrorsPanel: React.FC<Props> = ({
           }}
         >
           <div className="admin-kpi-head">
-            <span>API 요청 오류 (4xx)</span>
+            <span>{CATEGORY_META.client_error.label}</span>
             <ShieldAlert size={15} />
           </div>
           <strong className="admin-kpi-val">{fmtNum(summary?.clientErrors)}</strong>
-          <span className="admin-kpi-sub">잘못된 입력 · 만료 세션</span>
+          <span className="admin-kpi-sub">API 4xx · 화면 로딩 · 렌더링</span>
         </button>
 
         <button
@@ -665,7 +665,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
           <div className="admin-errors-insights">
             <div className="admin-errors-hourly" aria-label="시간대별 에러·이상 추이">
               <div className="admin-errors-hourly-head">
-                <span>시간대별 추이 ({summary?.hourly.length ?? 0}h)</span>
+                <span>시간대별 추이 ({hourly ? `${hourly.length}h` : "집계 미확인"})</span>
                 <div className="admin-errors-hourly-legend">
                   <span>
                     <i className="dot is-err" /> 장애
@@ -679,7 +679,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                 </div>
               </div>
               <div className="admin-errors-hourly-bars">
-                {(summary?.hourly ?? []).map((pt) => {
+                {hourly?.map((pt) => {
                   const totalPt = pt.errors + pt.warnings + pt.anomalies;
                   const heightPct = totalPt > 0 ? Math.max(12, Math.round((totalPt / maxHourlyBar) * 100)) : 4;
                   const errPct = totalPt > 0 ? Math.round((pt.errors / totalPt) * 100) : 0;
@@ -713,12 +713,10 @@ export const AdminErrorsPanel: React.FC<Props> = ({
               </div>
               <div className="admin-errors-hourly-ticks">
                 <span>
-                  {summary?.hourly.length ? fmtIsoTimeShort(summary.hourly[0].hour) : "-"}
+                  {fmtIsoTimeShort(hourly?.[0]?.hour)}
                 </span>
                 <span>
-                  {summary?.hourly.length
-                    ? fmtIsoTimeShort(summary.hourly[summary.hourly.length - 1].hour)
-                    : "-"}
+                  {fmtIsoTimeShort(hourly?.[hourly.length - 1]?.hour)}
                 </span>
               </div>
             </div>
@@ -740,11 +738,13 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                   </button>
                 )}
               </div>
-              {(summary?.topCodes ?? []).length === 0 ? (
+              {!summary?.topCodes ? (
+                <div className="admin-empty-box">빈발 코드를 확인할 수 없습니다.</div>
+              ) : summary.topCodes.length === 0 ? (
                 <div className="admin-empty-box">집계된 에러 코드가 없습니다.</div>
               ) : (
                 <div className="admin-errors-code-chips">
-                  {(summary?.topCodes ?? []).map((row) => (
+                  {summary.topCodes.map((row) => (
                     <button
                       key={row.code}
                       type="button"
@@ -766,10 +766,12 @@ export const AdminErrorsPanel: React.FC<Props> = ({
           </div>
 
           {/* 실시간 로그 목록 */}
-          {loadingLogs && items.length === 0 ? (
+          {loadingLogs && !items?.length ? (
             <div className="admin-empty-box">
               <Loader2 size={16} className="spin" /> 에러 로그를 불러오는 중...
             </div>
+          ) : !items ? (
+            <div className="admin-empty-box">에러 로그 목록을 확인할 수 없습니다.</div>
           ) : items.length === 0 ? (
             <div className="admin-empty-box">
               선택한 기간과 필터에 해당하는 에러·이상 로그가 없습니다.
@@ -795,7 +797,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                     >
                       <div className="admin-err-row-top">
                         <span className={`pill ${meta.tone}`}>{meta.shortLabel}</span>
-                        {row.statusCode !== null && (
+                        {row.statusCode != null && (
                           <span
                             className={`admin-err-status ${
                               row.statusCode >= 500
@@ -870,9 +872,9 @@ export const AdminErrorsPanel: React.FC<Props> = ({
           {/* 페이지네이션 */}
           <div className="admin-users-pager">
             <span>
-              {total > 0
-                ? `${fmtNum(pageFrom)}–${fmtNum(pageTo)} / 전체 ${fmtNum(total)}건`
-                : "0건"}
+              {pageTo == null
+                ? "-"
+                : total === 0 ? "0건" : `${fmtNum(offset + 1)}–${fmtNum(pageTo)} / 전체 ${fmtNum(total)}건`}
             </span>
             <div className="admin-users-pager-btns">
               <button
@@ -887,7 +889,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={loadingLogs || offset + items.length >= total}
+                disabled={loadingLogs || pageTo == null || total == null || pageTo >= total}
                 onClick={() => setOffset((prev) => prev + PAGE_LIMIT)}
               >
                 <span>다음</span>
@@ -942,9 +944,11 @@ export const AdminErrorsPanel: React.FC<Props> = ({
               </strong>
               <small>
                 장비 보유 대비{" "}
-                {anomalies?.withEquipment
-                  ? `${((anomalies.anomalyCount * 100) / anomalies.withEquipment).toFixed(1)}%`
-                  : "0%"}
+                {anomalies?.withEquipment == null || anomalies.anomalyCount == null
+                  ? "-"
+                  : anomalies.withEquipment
+                    ? `${((anomalies.anomalyCount * 100) / anomalies.withEquipment).toFixed(1)}%`
+                    : "0%"}
               </small>
             </div>
             <div className="admin-db-kpi">
@@ -968,7 +972,9 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                 <h4>직업·전직별 주무기 누락 비중</h4>
                 <span className="admin-subpanel-note">장비 5칸+ 빌드 기준</span>
               </div>
-              {!anomalies || anomalies.byClass.length === 0 ? (
+              {!anomalies?.byClass ? (
+                <div className="admin-empty-box">직업별 집계를 확인할 수 없습니다.</div>
+              ) : anomalies.byClass.length === 0 ? (
                 <div className="admin-empty-box">
                   주무기가 비어 있는 장비 빌드가 없습니다.
                 </div>
@@ -982,7 +988,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                           <span>{row.characterClass}</span>
                           <strong>
                             {fmtNum(row.emptyCount)} / {fmtNum(row.totalCount)}건{" "}
-                            <small>({row.ratioPct.toFixed(1)}%)</small>
+                            <small>({Number.isFinite(row.ratioPct) ? `${row.ratioPct.toFixed(1)}%` : "-"})</small>
                           </strong>
                         </div>
                         <div className="admin-feature-track">
@@ -1008,7 +1014,9 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                 <div className="admin-empty-box">
                   <Loader2 size={16} className="spin" /> 저장 빌드를 스캔하는 중...
                 </div>
-              ) : !anomalies || anomalies.items.length === 0 ? (
+              ) : !anomalies?.items ? (
+                <div className="admin-empty-box">이상 빌드 목록을 확인할 수 없습니다.</div>
+              ) : anomalies.items.length === 0 ? (
                 <div className="admin-empty-box">이상 빌드가 발견되지 않았습니다.</div>
               ) : (
                 <div className="admin-anomaly-list">
@@ -1041,11 +1049,11 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                       <p className="admin-anomaly-summary">{item.summaryText}</p>
 
                       <div className="admin-anomaly-badges">
-                        {item.anomalyCodes.map((code) => (
+                        {item.anomalyCodes?.map((code) => (
                           <span key={code} className="admin-anomaly-code">
                             {ANOMALY_CODE_LABELS[code] ?? code}
                           </span>
-                        ))}
+                        )) ?? "이상 코드 미확인"}
                       </div>
 
                       <div className="admin-anomaly-foot">

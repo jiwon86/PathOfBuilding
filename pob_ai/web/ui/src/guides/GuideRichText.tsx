@@ -154,7 +154,16 @@ function splitFlowTokens(line: string): string[] {
 }
 
 function tableCells(line: string): string[] {
-  return line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, "|"));
+  const row = line.trim().replace(/^\||\|$/g, "");
+  const cells: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= row.length; i++) {
+    if (i === row.length || (row[i] === "|" && row[i - 1] !== "\\")) {
+      cells.push(row.slice(start, i).trim().replace(/\\\|/g, "|"));
+      start = i + 1;
+    }
+  }
+  return cells;
 }
 
 function tableStart(lines: string[], i: number): boolean {
@@ -273,11 +282,17 @@ export function GuideRichText({ text, className, inline = false, ...context }: G
   function renderInline(value: string, depth = 0): ReactNode {
     if (depth > 3) return value;
     const parts: ReactNode[] = [];
-    const pattern = /`([^`\n]+)`|\[\[\s*(item|gem|socketable|passive|slot|skill)\s*:([^\[\]\n]+)\]\]|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|(?<![\p{L}\d_])_([^_\n]+)_(?![\p{L}\d_])/giu;
+    const pattern = /`([^`\n]+)`|\[\[\s*(item|gem|socketable|passive|slot|skill)\s*:([^\[\]\n]+)\]\]|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|_([^_\n]+)_(?![\p{L}\d_])/giu;
     let last = 0;
-    for (const match of value.matchAll(pattern)) {
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(value)) !== null) {
       const [token, code, kind, target, bold, italic, italicAlt] = match;
-      const key = match.index!;
+      const key = match.index;
+      // 앞 글자가 UTF-16 두 단위일 수 있다. 단어 안의 밑줄만 건너뛰고 뒤의 구문은 다시 읽는다.
+      if (italicAlt && /[\p{L}\d_]$/iu.test(value.slice(Math.max(0, key - 2), key))) {
+        pattern.lastIndex = key + 1;
+        continue;
+      }
       if (key > last) parts.push(value.slice(last, key));
       if (code) {
         parts.push(<code key={key}>{code}</code>);

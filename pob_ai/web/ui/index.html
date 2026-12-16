@@ -1,7 +1,8 @@
 <!doctype html>
-<html lang="ko">
+<html lang="ko" translate="no" class="notranslate">
   <head>
     <meta charset="UTF-8" />
+    <meta name="google" content="notranslate" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#08080a" />
     <meta
@@ -218,12 +219,40 @@
           var style = document.getElementById("pob-boot-style");
           if (style && style.parentNode) style.parentNode.removeChild(style);
         }
+        function showBootRetry() {
+          if (done) return;
+          var root = document.getElementById("root");
+          if (root && root.childElementCount > 0) {
+            hide(true);
+            return;
+          }
+          var inner = document.querySelector("#pob-boot-mask .pbm-inner");
+          if (!inner || inner.getAttribute("data-retry-shown") === "1") return;
+          inner.setAttribute("data-retry-shown", "1");
+          var track = inner.querySelector(".pbm-track");
+          if (track) track.style.display = "none";
+          var msg = document.createElement("div");
+          msg.style.cssText = "font-size:13px;color:#d6cbb8;max-width:300px;line-height:1.5;";
+          msg.textContent = "초기 화면 리소스를 불러오지 못했습니다. 새로고침해 주세요.";
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = "새로고침";
+          btn.style.cssText =
+            "margin-top:4px;padding:7px 16px;border-radius:7px;border:1px solid rgba(212,174,102,0.6);" +
+            "background:linear-gradient(180deg,rgba(200,165,103,0.28),rgba(140,108,52,0.22));" +
+            "color:#f6e2b4;font-size:13px;font-weight:600;cursor:pointer;";
+          btn.onclick = function () {
+            window.location.reload();
+          };
+          inner.appendChild(msg);
+          inner.appendChild(btn);
+        }
         function hide(instant) {
           if (done) return;
           done = true;
           if (timer) clearTimeout(timer);
-          window.removeEventListener("error", onErr);
-          window.removeEventListener("unhandledrejection", onErr);
+          window.removeEventListener("error", onErr, true);
+          window.removeEventListener("unhandledrejection", onRejection);
           if (instant) {
             cleanup();
             return;
@@ -231,14 +260,34 @@
           doc.classList.add("pob-js-boot-exit");
           setTimeout(cleanup, 220);
         }
-        function onErr() {
-          hide(true);
+        function onErr(ev) {
+          var target = ev && ev.target;
+          if (target && target.tagName === "SCRIPT") {
+            showBootRetry();
+            return;
+          }
+          var root = document.getElementById("root");
+          if (root && root.childElementCount > 0) {
+            hide(true);
+          }
+        }
+        function onRejection() {
+          var root = document.getElementById("root");
+          if (root && root.childElementCount > 0) {
+            hide(true);
+          }
         }
         window.__pobDismissBootMask = hide;
-        window.addEventListener("error", onErr);
-        window.addEventListener("unhandledrejection", onErr);
+        // capture=true로 엔트리 <script type="module"> 로드 실패도 놓치지 않고 복구 버튼을 표시한다.
+        window.addEventListener("error", onErr, true);
+        window.addEventListener("unhandledrejection", onRejection);
         timer = setTimeout(function () {
-          hide(true);
+          var root = document.getElementById("root");
+          if (root && root.childElementCount > 0) {
+            hide(true);
+          } else {
+            showBootRetry();
+          }
         }, 6000);
       })();
     </script>

@@ -9,6 +9,15 @@ export type UiMessageVars = Readonly<Record<string, string | number>>;
 const catalogCache = new Map<LocaleId, UiMessageCatalog>();
 const inflightCache = new Map<LocaleId, Promise<UiMessageCatalog>>();
 
+// 일시적 네트워크 실패 뒤 다시 받기까지 기다리는 시간. 다 쓰면 사용자가 언어를 다시 고를 때까지 영문으로 둔다.
+const CATALOG_RETRY_DELAYS_MS = [1_500, 5_000, 15_000] as const;
+
+/** 연속 실패 횟수(1부터)에 따른 재시도 대기 시간. 더 기다리지 않을 때는 null. */
+export function catalogRetryDelayMs(failures: number): number | null {
+  if (!Number.isInteger(failures) || failures < 1) return null;
+  return CATALOG_RETRY_DELAYS_MS[failures - 1] ?? null;
+}
+
 /** 요청한 언어의 UI 카탈로그만 지연 로드한다(지원 전 언어는 빈 카탈로그로 영문 폴백). */
 export async function loadUiCatalog(locale: LocaleId): Promise<UiMessageCatalog> {
   const hit = catalogCache.get(locale);

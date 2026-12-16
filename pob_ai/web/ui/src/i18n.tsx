@@ -7,6 +7,7 @@ import { LanguageDropdown } from "./components/LanguageDropdown";
 import { EN_COMMON_MESSAGES } from "./locales/en/common";
 import { KO_COMMON_MESSAGES } from "./locales/ko/common";
 import {
+  catalogRetryDelayMs,
   loadUiCatalog,
   resolveKeyedMessage,
   type UiMessageCatalog,
@@ -84,6 +85,17 @@ const INITIAL_CATALOG_STATUS: Partial<Record<LocaleId, "ready" | "failed">> = {
   ko: "ready",
 };
 
+/** "failed" 표시만 지워 카탈로그를 다시 받게 한다. 받았거나 받는 중인 언어는 그대로 둔다. */
+function withoutFailedStatus(
+  status: Partial<Record<LocaleId, "ready" | "failed">>,
+  locale: LocaleId,
+): Partial<Record<LocaleId, "ready" | "failed">> {
+  if (status[locale] !== "failed") return status;
+  const next = { ...status };
+  delete next[locale];
+  return next;
+}
+
 const I18nContext = createContext<I18nContextValue>({
   lang: "ko",
   localeSpec: LOCALE_SPECS.ko,
@@ -103,11 +115,15 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [catalogStatus, setCatalogStatus] =
     useState<Partial<Record<LocaleId, "ready" | "failed">>>(INITIAL_CATALOG_STATUS);
   const missingKeysByLocaleRef = useRef<Map<LocaleId, Set<string>>>(new Map());
+  const catalogFailuresRef = useRef<Map<LocaleId, number>>(new Map());
 
   const setLang = useCallback((next: Lang) => {
     // UI 기능이 비활성인 내부(internal) 언어로는 전환하지 않고 영문으로 안전 폴백한다.
     const safeNext: Lang = isLocaleCapabilityEnabled(next, "ui") ? next : "en";
     setLangState(safeNext);
+    // 받지 못한 언어를 사용자가 다시 고르면 재시도 횟수와 상관없이 곧바로 다시 받는다.
+    catalogFailuresRef.current.delete(safeNext);
+    setCatalogStatus((prev) => withoutFailedStatus(prev, safeNext));
     try {
       window.localStorage.setItem(STORAGE_KEY, safeNext);
     } catch {
@@ -122,17 +138,29 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [localeSpec.bcp47]);
 
   useEffect(() => {
-    if (catalogStatus[lang]) return;
+    const status = catalogStatus[lang];
+    if (status === "ready") return;
+    if (status === "failed") {
+      // 일시적 네트워크 실패로 영구히 영문에 묶이지 않게 정해진 횟수만큼 간격을 늘려 다시 받는다.
+      const delay = catalogRetryDelayMs(catalogFailuresRef.current.get(lang) ?? 0);
+      if (delay === null) return;
+      const timer = window.setTimeout(() => {
+        setCatalogStatus((prev) => withoutFailedStatus(prev, lang));
+      }, delay);
+      return () => window.clearTimeout(timer);
+    }
     let cancelled = false;
     void loadUiCatalog(lang)
       .then((loaded) => {
         if (cancelled) return;
+        catalogFailuresRef.current.delete(lang);
         setCatalogs((prev) => (prev[lang] ? prev : { ...prev, [lang]: loaded }));
         setCatalogStatus((prev) => (prev[lang] === "ready" ? prev : { ...prev, [lang]: "ready" }));
       })
       .catch(() => {
         if (cancelled) return;
-        // 로드 실패 시 무한 재시도·영구 미완료 상태를 막고 영문 폴백으로 종료한다(누락 키로 오집계하지 않음).
+        // 실패한 동안은 영문으로 보이고 누락 키로 오집계하지 않는다. 재시도는 위 백오프가 맡는다.
+        catalogFailuresRef.current.set(lang, (catalogFailuresRef.current.get(lang) ?? 0) + 1);
         setCatalogStatus((prev) => (prev[lang] ? prev : { ...prev, [lang]: "failed" }));
       });
     return () => {

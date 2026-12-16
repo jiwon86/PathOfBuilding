@@ -55,8 +55,10 @@ import { PoeFeedbackScrollIcon } from "./PoeIcons";
 
 // Three.js 3D 성운 패시브 트리 성좌 & 실시간 AI 탐색 광맥 배경
 // 로딩 중 또는 WebGL 비활성 환경에서도 구버전 와이어프레임 SVG 대신 일관된 다크 성운 배경을 유지한다.
-const PoeAstrolabeCanvas = lazyWithRecovery(() =>
-  import("./PoeAstrolabeCanvas").then((mod) => ({ default: mod.PoeAstrolabeCanvas })),
+// 장식용 캔버스라 청크를 받지 못해도 홈 전체를 새로고침(입력 유실)하지 않고 성운 배경으로 남는다.
+const PoeAstrolabeCanvas = lazyWithRecovery(
+  () => import("./PoeAstrolabeCanvas").then((mod) => ({ default: mod.PoeAstrolabeCanvas })),
+  { reloadOnFail: false, retries: 1 },
 );
 
 const AstrolabeNebulaBackdrop: React.FC = () => (

@@ -26,7 +26,7 @@ export type InlineDiffSegment =
 // 부호(+/-), 천 단위 쉼표, 소수점, 범위(10-20 / 10~20 / 10–20 / 10 to 20), 뒤따르는 %를 하나의 수치 단위로 인식한다.
 const NUM_PART = String.raw`(?:[+-](?=\d))?\d+(?:,\d{3})*(?:\.\d+)?`;
 const NUM_TOKEN_RE = new RegExp(
-  `(?<![\\d.])${NUM_PART}(?:(?:\\s*[–~-]\\s*|\\s+to\\s+)${NUM_PART})?(?:\\s*%)?`,
+  `(?:^|[^\\d.])(${NUM_PART}(?:(?:\\s*[–~-]\\s*|\\s+to\\s+)${NUM_PART})?(?:\\s*%)?)`,
   "gi",
 );
 
@@ -37,9 +37,13 @@ function tokenizeNumbers(text: string): { statics: string[]; nums: string[] } {
   NUM_TOKEN_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = NUM_TOKEN_RE.exec(text)) !== null) {
-    statics.push(text.slice(last, match.index));
-    nums.push(match[0]);
-    last = match.index + match[0].length;
+    // 앞의 경계 문자는 본문에 남기고, %는 바로 뒤 수치의 경계로도 사용한다.
+    const token = match[1];
+    const end = NUM_TOKEN_RE.lastIndex;
+    statics.push(text.slice(last, end - token.length));
+    nums.push(token);
+    last = end;
+    if (token.endsWith("%")) NUM_TOKEN_RE.lastIndex -= 1;
   }
   statics.push(text.slice(last));
   return { statics, nums };

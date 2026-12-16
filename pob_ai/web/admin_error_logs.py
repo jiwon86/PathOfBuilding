@@ -40,6 +40,43 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
 _SAFE_CODE_RE = re.compile(r"[^A-Za-z0-9_.:-]")
 _APP_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
 
+# AppErrorBoundary가 전송하는 분류값만 허용한다. URL·메시지·스택 원문은 받지 않는다.
+_UI_PAGES = frozenset(
+    {
+        "/",
+        "/b/:id",
+        "/g/:id",
+        "/db",
+        "/guides",
+        "/download",
+        "/admin",
+        "/overlay/pair",
+        "/other",
+    }
+)
+_UI_BOUNDARIES = frozenset(
+    {
+        "app-root",
+        "section:admin",
+        "section:overlay-pair",
+        "section:db",
+        "section:guides",
+        "section:download",
+        "section:tree",
+        "section:skills",
+        "section:items",
+        "section:config",
+        "section:calcs",
+        "section:sin-advisor",
+        "section:guide-editor",
+        "section:import-modal",
+        "section:preset-modal",
+        "section:feedback-modal",
+        "section:granted-skill-tooltip",
+        "section:guide-reader-tab",
+    }
+)
+
 # 민감정보·원시 빌드 데이터 유출 방지를 위한 키 차단 목록(소문자 비교)
 _SENSITIVE_DETAIL_KEYS = frozenset(
     {
@@ -94,6 +131,39 @@ def _collapse_text(raw: str | None, *, max_len: int) -> str:
     if len(cleaned) <= max_len:
         return cleaned
     return cleaned[: max(0, max_len - 1)] + "…"
+
+
+def parse_client_error_report(body: object) -> dict[str, str] | None:
+    """클라이언트가 오류 분류 외에 임의의 로그 필드나 식별자를 주입하지 못하게 한다."""
+    if (
+        not isinstance(body, dict)
+        or body.keys() != {"kind", "boundary", "name", "path"}
+        or not all(isinstance(value, str) for value in body.values())
+        or body["kind"] not in ("chunk_load_error", "ui_render_error")
+        or body["boundary"] not in _UI_BOUNDARIES
+        or body["path"] not in _UI_PAGES
+        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}", body["name"])
+    ):
+        return None
+    # 사용자 정의 예외 이름에도 자유 텍스트가 들어갈 수 있다.
+    if body["name"] not in (
+        "Error",
+        "TypeError",
+        "RangeError",
+        "SyntaxError",
+        "ReferenceError",
+        "URIError",
+        "AggregateError",
+        "ChunkLoadError",
+        "DOMException",
+        "NotFoundError",
+        "InvalidStateError",
+        "AbortError",
+        "NetworkError",
+        "SecurityError",
+    ):
+        return {**body, "name": "OtherError"}
+    return body
 
 
 def sanitize_log_path(raw_path: str | None) -> str | None:

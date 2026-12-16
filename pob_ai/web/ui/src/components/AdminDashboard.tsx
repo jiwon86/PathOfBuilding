@@ -184,6 +184,22 @@ function fmtNum(v: number | null | undefined): string {
   return Math.round(v).toLocaleString();
 }
 
+function fmtPct(v: number | null | undefined, digits = 1): string {
+  return v != null && Number.isFinite(v) ? `${v.toFixed(digits)}%` : "-";
+}
+
+function roundedPct(v: number | undefined) {
+  return v == null ? null : Math.max(0, Math.min(100, Math.round(v)));
+}
+
+// 한쪽 집계가 없을 때 다른 쪽을 100%로 표시하지 않는다.
+function gameRatio(poe1?: number, poe2?: number) {
+  if (poe1 == null || poe2 == null) return null;
+  const total = poe1 + poe2;
+  const poe2Pct = total > 0 ? Math.round((poe2 / total) * 100) : 0;
+  return { poe1Pct: total > 0 ? 100 - poe2Pct : 0, poe2Pct };
+}
+
 // 관리자 화면은 서버의 error 원문을 그대로 보여준다. formatApiError는 모든 503을 계산 혼잡 안내로 바꾸므로
 // (예: 관리자 저장소 503) 이 화면에서는 쓰지 않는다.
 function adminErrorText(err: unknown): string {
@@ -570,7 +586,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const [loginErr, setLoginErr] = useState<string | null>(null);
 
   const [overview, setOverview] = useState<AdminOverview | null>(null);
-  const [feedbackRows, setFeedbackRows] = useState<AdminFeedbackRow[]>([]);
+  const [feedbackRows, setFeedbackRows] = useState<AdminFeedbackRow[] | null>(null);
   const [statusFilter, setStatusFilter] = useState<"all" | AdminFeedbackStatus>("open");
   const [kindFilter, setKindFilter] = useState<"all" | "bug" | "suggestion">("all");
   const [selectedFeedback, setSelectedFeedback] = useState<AdminFeedbackDetail | null>(null);
@@ -726,10 +742,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
         if (ov.errorLogCounts) {
           setErrorsSummary(ov.errorLogCounts);
         }
-        if (ov.updateWatchSummary) {
-          setUpdatesSummary(ov.updateWatchSummary);
-        }
-        setFeedbackRows(fb.items);
+        setUpdatesSummary(ov.updateWatchSummary ?? null);
+        setFeedbackRows(fb?.items ?? null);
         setLastRefreshedAt(Date.now());
       } catch (err) {
         if (reqSeq !== overviewReqSeqRef.current) return;
@@ -858,7 +872,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   }, []);
 
   // AdminUpdatesPanel의 원격 패치·누락 감시 요약을 상단 탭 배지에 반영한다.
-  const handleUpdatesSummaryChange = useCallback((nextSummary: AdminUpdateWatchSummary) => {
+  const handleUpdatesSummaryChange = useCallback((nextSummary: AdminUpdateWatchSummary | null) => {
     setUpdatesSummary(nextSummary);
     setLastRefreshedAt(Date.now());
   }, []);
@@ -882,9 +896,8 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
     try {
       await api.adminFeedbackUpdateStatus(row.id, nextStatus);
       setFeedbackRows((prev) =>
-        prev
-          .map((item) => (item.id === row.id ? { ...item, status: nextStatus } : item))
-          .filter((item) => statusFilter === "all" || item.status === statusFilter),
+        prev?.map((item) => (item.id === row.id ? { ...item, status: nextStatus } : item))
+          .filter((item) => statusFilter === "all" || item.status === statusFilter) ?? null,
       );
       setSelectedFeedback((prev) =>
         prev && prev.id === row.id ? { ...prev, status: nextStatus } : prev,
@@ -896,15 +909,6 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
       setUpdatingStatusId(null);
     }
   };
-
-  const gameRatio = useMemo(() => {
-    const p1 = overview?.summary.poe1Events ?? 0;
-    const p2 = overview?.summary.poe2Events ?? 0;
-    const total = p1 + p2;
-    if (total <= 0) return { poe1Pct: 0, poe2Pct: 0, total: 0 };
-    const poe2Pct = Math.round((p2 / total) * 100);
-    return { poe1Pct: 100 - poe2Pct, poe2Pct, total };
-  }, [overview]);
 
   const maxFeature24h = useMemo(
     () => Math.max(1, ...(overview?.features ?? []).map((f) => f.count24h)),
@@ -1063,19 +1067,16 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const fc = overview?.feedbackCounts;
   const ec = errorsSummary ?? overview?.errorLogCounts;
   const ecWarnings = ec ? ec.importAnomalies24h + ec.itemErrors24h : 0;
-  const uw = updatesSummary ?? overview?.updateWatchSummary;
-  const mobilePct = Math.max(0, Math.min(100, Math.round(sm?.mobileRatioPct ?? 0)));
+  const uw = updatesSummary;
+  const trafficRatio = gameRatio(sm?.poe1Events, sm?.poe2Events);
+  const mobilePct = roundedPct(sm?.mobileRatioPct);
   const desktopApp = overview?.desktopApp;
-  const desktopPct = Math.max(
-    0,
-    Math.min(100, Math.round(sm?.desktopRatioPct ?? desktopApp?.sharePct24h ?? 0)),
-  );
-  const desktopTotal24h =
-    (desktopApp?.overlayEvents24h ?? 0) + (desktopApp?.mainWindowEvents24h ?? 0);
-  const desktopOverlayPct =
-    desktopTotal24h > 0
-      ? Math.round(((desktopApp?.overlayEvents24h ?? 0) / desktopTotal24h) * 100)
-      : 0;
+  const desktopPct = roundedPct(sm?.desktopRatioPct ?? desktopApp?.sharePct24h);
+  const overlayEvents = desktopApp?.overlayEvents24h;
+  const mainEvents = desktopApp?.mainWindowEvents24h;
+  const desktopOverlayPct = overlayEvents == null || mainEvents == null
+    ? null
+    : overlayEvents > 0 ? (overlayEvents / (overlayEvents + mainEvents)) * 100 : 0;
   // 이전 서버의 5xx 집계에는 혼잡 응답이 포함될 수 있어 집계 범위를 함께 표시한다.
   const failed5xx = sm?.failed5xx_24h;
   const legacy5xx = sm?.unexpectedErrors5xx_24h;
@@ -1086,18 +1087,17 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const rateLimit429 = sm?.rateLimit429_24h;
   const busy503 = sm?.busy503_24h;
   const db = overview?.dbUsage;
-  const dbGameTotal24h = (db?.summary.poe1Views24h ?? 0) + (db?.summary.poe2Views24h ?? 0);
-  const dbPoe2Pct = dbGameTotal24h ? Math.round(((db?.summary.poe2Views24h ?? 0) / dbGameTotal24h) * 100) : 0;
-  const dbPoe1Pct = dbGameTotal24h ? 100 - dbPoe2Pct : 0;
-  const db304Pct =
-    db && db.summary.fetches24h > 0
-      ? Math.round((db.summary.fetches304_24h / db.summary.fetches24h) * 100)
-      : 0;
-  const maxDbSection24h = Math.max(1, ...(db?.sections.map((s) => s.views24h) ?? [1]));
+  const dbSummary = db?.summary;
+  const dbRatio = gameRatio(dbSummary?.poe1Views24h, dbSummary?.poe2Views24h);
+  const db304Pct = dbSummary?.fetches24h == null || dbSummary.fetches304_24h == null
+    ? null
+    : dbSummary.fetches24h > 0 ? (dbSummary.fetches304_24h / dbSummary.fetches24h) * 100 : 0;
+  const maxDbSection24h = Math.max(1, ...(db?.sections ?? []).map((s) => s.views24h));
   const dbFirstLabel = db?.firstObservedAt
     ? fmtIsoShort(db.firstObservedAt)
     : null;
   const countries = overview?.countries;
+  const countrySummary = countries?.summary;
   const countryFirstLabel = countries?.firstObservedAt
     ? fmtIsoShort(countries.firstObservedAt)
     : null;
@@ -1128,10 +1128,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const countryRecentRows = (countries?.recent ?? []).filter(
     (row) => !selectedCountry || row.country === selectedCountry,
   );
-  const overseasPct24h = Math.max(
-    0,
-    Math.min(100, Math.round(countries?.summary.overseasRatioPct24h ?? 0)),
-  );
+  const overseasPct24h = countrySummary?.overseasRatioPct24h;
   const countryRangeLabel =
     countryRange === "today"
       ? "오늘"
@@ -1375,13 +1372,13 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               <Smartphone size={15} />
             </div>
             <strong className="admin-kpi-val">
-              모바일 {mobilePct}% <small>· PC {100 - mobilePct}%</small>
+              모바일 {fmtPct(mobilePct, 0)} <small>· PC {fmtPct(mobilePct == null ? null : 100 - mobilePct, 0)}</small>
             </strong>
             <div className="admin-ratio-bar">
-              <div className="bar-a" style={{ width: `${mobilePct}%` }} />
+              {mobilePct != null && <div className="bar-a" style={{ width: `${mobilePct}%` }} />}
             </div>
             <span className="admin-kpi-sub">
-              데스크톱 앱 {desktopPct}% · 24h {fmtNum(desktopApp?.uv24h)}명 (5분{" "}
+              데스크톱 앱 {fmtPct(desktopPct, 0)} · 24h {fmtNum(desktopApp?.uv24h)}명 (5분{" "}
               {fmtNum(desktopApp?.activeVisitors5m)}명)
             </span>
           </div>
@@ -1392,10 +1389,10 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               <Cpu size={15} />
             </div>
             <strong className="admin-kpi-val">
-              PoE2 {gameRatio.poe2Pct}% <small>· PoE1 {gameRatio.poe1Pct}%</small>
+              PoE2 {fmtPct(trafficRatio?.poe2Pct, 0)} <small>· PoE1 {fmtPct(trafficRatio?.poe1Pct, 0)}</small>
             </strong>
             <div className="admin-ratio-bar">
-              <div className="bar-poe2" style={{ width: `${gameRatio.poe2Pct}%` }} />
+              {trafficRatio && <div className="bar-poe2" style={{ width: `${trafficRatio.poe2Pct}%` }} />}
             </div>
           </div>
 
@@ -1432,12 +1429,14 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
           <div className="admin-health-item">
             <Server size={14} color="var(--gold)" />
             <span>엔진</span>
-            <strong className={rt?.games.poe1 ? "tone-good" : "tone-err"}>
-              PoE1 {rt?.games.poe1 ? "ON" : "OFF"}
-            </strong>
-            <strong className={rt?.games.poe2 ? "tone-good" : "tone-err"}>
-              PoE2 {rt?.games.poe2 ? "ON" : "OFF"}
-            </strong>
+            {(["poe1", "poe2"] as const).map((game) => {
+              const online = rt?.games?.[game];
+              return (
+                <strong key={game} className={online == null ? "tone-muted" : online ? "tone-good" : "tone-err"}>
+                  {game === "poe1" ? "PoE1" : "PoE2"} {online == null ? "-" : online ? "ON" : "OFF"}
+                </strong>
+              );
+            })}
           </div>
           <div className="admin-health-item" title={workerHint(rt)} style={{ cursor: "help" }}>
             <span>상주 워커(캐시)</span>
@@ -1550,7 +1549,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               <Monitor size={15} color="var(--gold)" />
               <h3>Windows 데스크톱 앱 접속 현황 (POB AGENT Desktop)</h3>
               <span className="admin-pill tone-gold">
-                실시간 5분 {fmtNum(desktopApp?.activeVisitors5m ?? 0)}명
+                실시간 5분 {fmtNum(desktopApp?.activeVisitors5m)}명
               </span>
             </div>
             <span className="admin-subpanel-note">
@@ -1562,36 +1561,36 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             <div className="admin-db-kpi">
               <span>앱 순방문자 (오늘 / 24h / 7일)</span>
               <strong className="gold">
-                {fmtNum(desktopApp?.uv24h ?? 0)}{" "}
+                {fmtNum(desktopApp?.uv24h)}{" "}
                 <small>
-                  명 (전체 {desktopApp ? `${desktopApp.sharePct24h.toFixed(1)}%` : "0.0%"})
+                  명 (전체 {fmtPct(desktopApp?.sharePct24h)})
                 </small>
               </strong>
               <small>
-                오늘 {fmtNum(desktopApp?.todayUv ?? 0)}명 · 7일 {fmtNum(desktopApp?.uv7d ?? 0)}명
+                오늘 {fmtNum(desktopApp?.todayUv)}명 · 7일 {fmtNum(desktopApp?.uv7d)}명
               </small>
             </div>
 
             <div className="admin-db-kpi">
               <span>앱 요청 · 표면 비중 (24h)</span>
               <strong>
-                {fmtNum(desktopApp?.events24h ?? 0)}{" "}
-                <small>건 · 7일 {fmtNum(desktopApp?.events7d ?? 0)}건</small>
+                {fmtNum(desktopApp?.events24h)}{" "}
+                <small>건 · 7일 {fmtNum(desktopApp?.events7d)}건</small>
               </strong>
               <small>
-                오버레이 {fmtNum(desktopApp?.overlayEvents24h ?? 0)}건 ({desktopOverlayPct}%) ·
-                앱 본창 {fmtNum(desktopApp?.mainWindowEvents24h ?? 0)}건
+                오버레이 {fmtNum(overlayEvents)}건 ({fmtPct(desktopOverlayPct, 0)}) ·
+                앱 본창 {fmtNum(mainEvents)}건
               </small>
             </div>
 
             <div className="admin-db-kpi">
               <span>연동 기기 (Google 로그인)</span>
               <strong>
-                {fmtNum(desktopApp?.pairedDevicesActive24h ?? 0)}{" "}
-                <small>/ 전체 {fmtNum(desktopApp?.pairedDevicesTotal ?? 0)}대</small>
+                {fmtNum(desktopApp?.pairedDevicesActive24h)}{" "}
+                <small>/ 전체 {fmtNum(desktopApp?.pairedDevicesTotal)}대</small>
               </strong>
               <small>
-                최근 7일 활성 기기 {fmtNum(desktopApp?.pairedDevicesActive7d ?? 0)}대
+                최근 7일 활성 기기 {fmtNum(desktopApp?.pairedDevicesActive7d)}대
               </small>
             </div>
 
@@ -1615,7 +1614,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             <div className="admin-subpanel-head">
               <h4>최근 데스크톱 앱 접속 기록</h4>
               <span className="admin-subpanel-note">
-                최근 {fmtNum(desktopApp?.recent?.length ?? 0)}건 (오버레이 · 앱 본창 통합)
+                최근 {fmtNum(desktopApp?.recent?.length)}건 (오버레이 · 앱 본창 통합)
               </span>
             </div>
             {(desktopApp?.recent ?? []).length === 0 ? (
@@ -1718,25 +1717,27 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             <div className="admin-db-kpi">
               <span>접속 국가 수 (24h / 7d)</span>
               <strong>
-                {fmtNum(countries?.summary.countries24h)}개국{" "}
-                <small>/ 7일 {fmtNum(countries?.summary.countries7d)}개국</small>
+                {fmtNum(countrySummary?.countries24h)}개국{" "}
+                <small>/ 7일 {fmtNum(countrySummary?.countries7d)}개국</small>
               </strong>
               <small>
-                5분 활성 {fmtNum(countries?.summary.activeCountries5m)}개국 · 14일{" "}
-                {fmtNum(countries?.summary.countries14d)}개국
+                5분 활성 {fmtNum(countrySummary?.activeCountries5m)}개국 · 14일{" "}
+                {fmtNum(countrySummary?.countries14d)}개국
               </small>
             </div>
             <div className="admin-db-kpi">
               <span>해외 접속 비중 (24h)</span>
               <strong>
-                해외 {countries ? `${countries.summary.overseasRatioPct24h.toFixed(1)}%` : "-"}{" "}
-                <small>· 한국 {(100 - (countries?.summary.overseasRatioPct24h ?? 0)).toFixed(1)}%</small>
+                해외 {fmtPct(overseasPct24h)}{" "}
+                <small>· 한국 {fmtPct(overseasPct24h == null ? null : 100 - overseasPct24h)}</small>
               </strong>
               <div className="admin-ratio-bar">
-                <div className="bar-poe2" style={{ width: `${overseasPct24h}%` }} />
+                {overseasPct24h != null && (
+                  <div className="bar-poe2" style={{ width: `${roundedPct(overseasPct24h)}%` }} />
+                )}
               </div>
               <small>
-                7일 해외 {countries ? `${countries.summary.overseasRatioPct7d.toFixed(1)}%` : "-"} (KR 제외 기준)
+                7일 해외 {fmtPct(countrySummary?.overseasRatioPct7d)} (KR 제외 기준)
               </small>
             </div>
             <div className="admin-db-kpi">
@@ -1753,19 +1754,19 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               </strong>
               <small>
                 {topCountry && topCountryMetric
-                  ? `UV ${fmtNum(topCountryMetric.uv)} · 점유율 ${topCountryMetric.share.toFixed(1)}%`
+                  ? `UV ${fmtNum(topCountryMetric.uv)} · 점유율 ${fmtPct(topCountryMetric.share)}`
                   : "수집된 국가 데이터 대기 중"}
               </small>
             </div>
             <div className="admin-db-kpi">
               <span>국가 식별 UV (24h)</span>
               <strong>
-                {fmtNum(countries?.summary.trackedUv24h)}{" "}
+                {fmtNum(countrySummary?.trackedUv24h)}{" "}
                 <small>/ 전체 {fmtNum(sm?.uv24h)}</small>
               </strong>
               <small>
-                오늘 {fmtNum(countries?.summary.trackedUvToday)} · 7일{" "}
-                {fmtNum(countries?.summary.trackedUv7d)} (로컬·이전 기록 미분류)
+                오늘 {fmtNum(countrySummary?.trackedUvToday)} · 7일{" "}
+                {fmtNum(countrySummary?.trackedUv7d)} (로컬·이전 기록 미분류)
               </small>
             </div>
           </div>
@@ -1816,7 +1817,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
                           <span className="admin-country-rank-right">
                             <strong>UV {fmtNum(metric.uv)}</strong>
                             <small>
-                              PV {fmtNum(metric.pv)} · {metric.share.toFixed(1)}%
+                              PV {fmtNum(metric.pv)} · {fmtPct(metric.share)}
                             </small>
                           </span>
                         </div>
@@ -1961,37 +1962,37 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             <div className="admin-db-kpi">
               <span>오늘 DB 조회 (PV / UV)</span>
               <strong>
-                {fmtNum(db?.summary.todayViews)} <small>/ {fmtNum(db?.summary.todayUv)}</small>
+                {fmtNum(dbSummary?.todayViews)} <small>/ {fmtNum(dbSummary?.todayUv)}</small>
               </strong>
               <small>UTC 오늘 · 호버 제외 화면 진입</small>
             </div>
             <div className="admin-db-kpi">
               <span>최근 24시간 화면 조회</span>
               <strong>
-                {fmtNum(db?.summary.views24h)} <small>· UV {fmtNum(db?.summary.uv24h)}</small>
+                {fmtNum(dbSummary?.views24h)} <small>· UV {fmtNum(dbSummary?.uv24h)}</small>
               </strong>
               <small>
-                목록 {fmtNum(db?.summary.list24h)} · 상세 {fmtNum(db?.summary.detail24h)} · 7일{" "}
-                {fmtNum(db?.summary.views7d)}
+                목록 {fmtNum(dbSummary?.list24h)} · 상세 {fmtNum(dbSummary?.detail24h)} · 7일{" "}
+                {fmtNum(dbSummary?.views7d)}
               </small>
             </div>
             <div className="admin-db-kpi">
               <span>DB 게임 비중 (24h)</span>
               <strong>
-                PoE2 {dbPoe2Pct}% <small>· PoE1 {dbPoe1Pct}%</small>
+                PoE2 {fmtPct(dbRatio?.poe2Pct, 0)} <small>· PoE1 {fmtPct(dbRatio?.poe1Pct, 0)}</small>
               </strong>
               <div className="admin-ratio-bar">
-                <div className="bar-poe2" style={{ width: `${dbPoe2Pct}%` }} />
+                {dbRatio && <div className="bar-poe2" style={{ width: `${dbRatio.poe2Pct}%` }} />}
               </div>
             </div>
             <div className="admin-db-kpi">
               <span>서버 DB API 요청 (24h)</span>
               <strong>
-                {fmtNum(db?.summary.fetches24h)} <small>· 304 캐시 {db304Pct}%</small>
+                {fmtNum(dbSummary?.fetches24h)} <small>· 304 캐시 {fmtPct(db304Pct, 0)}</small>
               </strong>
               <small>
-                7일 {fmtNum(db?.summary.fetches7d)} · GET 방문자 중 비컨 미수신(참고){" "}
-                {db ? `${db.summary.beaconMissPct24h.toFixed(1)}%` : "-"}
+                7일 {fmtNum(dbSummary?.fetches7d)} · GET 방문자 중 비컨 미수신(참고){" "}
+                {fmtPct(dbSummary?.beaconMissPct24h)}
               </small>
             </div>
           </div>
@@ -2155,7 +2156,9 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
           <div className="admin-fb-split">
             <div className="admin-fb-list">
-              {feedbackRows.length === 0 ? (
+              {!feedbackRows ? (
+                <div className="admin-empty-box">제보/건의 목록을 확인할 수 없습니다.</div>
+              ) : feedbackRows.length === 0 ? (
                 <div className="admin-empty-box">조건에 맞는 제보/건의가 없습니다.</div>
               ) : (
                 feedbackRows.map((row) => {

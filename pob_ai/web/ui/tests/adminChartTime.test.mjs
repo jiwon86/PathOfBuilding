@@ -71,3 +71,11 @@ test("일별 버킷은 UTC 집계일을 유지하고 잘못된 값에는 안전 
   assert.equal(formatAdminChartTick("not-a-date", "daily"), "-");
   assert.equal(formatAdminChartReadout("not-a-date", "daily"), "-");
 });
+
+test("Intl에서 시간대를 처리할 수 없어도 차트는 잘못된 현지 시각을 표시하지 않는다", () => {
+  const timestamp = "2026-12-14T23:30:00Z";
+  const options = { timeZone: "Invalid/Region" };
+  assert.equal(formatAdminChartTick(timestamp, "hourly", options), "-");
+  assert.equal(formatAdminChartReadout(timestamp, "hourly", options), "-");
+  assert.equal(formatAdminChartTick(timestamp, "daily", options), "12-14");
+});

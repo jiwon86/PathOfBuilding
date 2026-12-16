@@ -1,7 +1,8 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Search, X } from "lucide-react";
 import { formatApiError } from "../api";
+import { ModalDialog } from "../components/ModalDialog";
 import { useDbTree } from "../db/data";
 import { buildRows } from "../db/rows";
 import type { DbCategory } from "../db/types";
@@ -66,7 +67,6 @@ function PickerDialog({ game, stageId, snapshot, state, treeLayout, initialQuery
   const { packs, translateGem, translateItemName, translateNode } = useGuideLanguage(game, {
     alwaysLoadPack: true,
   });
-  const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const listId = useId();
@@ -83,13 +83,6 @@ function PickerDialog({ game, stageId, snapshot, state, treeLayout, initialQuery
   const request = useDbTree(game, treeSource?.tree.treeVersion, isTree && !supplied);
   const layout = supplied ?? request.data;
   const atlas = useGuideAssets(game, isTree ? layout?.treeVersion : undefined);
-
-  useLayoutEffect(() => {
-    const el = dialog.current!;
-    el.showModal();
-    input.current?.focus();
-    return () => el.close();
-  }, []);
 
   const choices = useMemo<Choice[]>(() => {
     if (category !== "build") {
@@ -152,10 +145,7 @@ function PickerDialog({ game, stageId, snapshot, state, treeLayout, initialQuery
   };
   const title = t("공략에 삽입", "Insert in guide");
   return (
-    <dialog ref={dialog} aria-label={title} className="guide-picker"
-      onCancel={event => { event.preventDefault(); onClose(); }}
-      onClick={event => { if (event.target === dialog.current) onClose(); }}
-      onKeyDown={event => { if (event.key === "Escape") event.stopPropagation(); }}>
+    <ModalDialog initialFocus={input} aria-label={title} className="guide-picker" onDismiss={onClose}>
       <div className="guide-picker-panel">
         <header>
           <strong>{title}</strong>
@@ -218,6 +208,6 @@ function PickerDialog({ game, stageId, snapshot, state, treeLayout, initialQuery
           </div>
         )}
       </div>
-    </dialog>
+    </ModalDialog>
   );
 }

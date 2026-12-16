@@ -71,6 +71,21 @@ test("resolveBuildImportPayload: 코드 탭의 승인 URL과 스킴 생략 단�
   assert.equal(detectExternalUrlBadge("pobb.in/AbCd1234"), "pobb.in");
 });
 
+test("스킴 생략 링크의 앞 구분자를 단독 URL이나 다른 호스트의 일부로 혼동하지 않는다", () => {
+  for (const input of ["(pobb.in/abc)", "링크:pobb.in/abc", ",pobb.in/abc", "pobb.in/abc,pobb.in/def"]) {
+    assert.throws(
+      () => resolveBuildImportPayload(input),
+      (err) => err instanceof BuildInputError && err.code === "multiple_or_prose_url",
+    );
+  }
+  for (const input of ["xpobb.in/abc", "x-pobb.in/abc", "x.pobb.in/abc"]) {
+    assert.throws(
+      () => resolveBuildImportPayload(input, { mode: "url" }),
+      (err) => err instanceof BuildInputError && err.code === "url_required",
+    );
+  }
+});
+
 test("resolveBuildImportPayload: 문장+링크·복수 링크·아이템 클립보드·미지원 호스트는 요청 전 안내한다", () => {
   assert.throws(
     () =>

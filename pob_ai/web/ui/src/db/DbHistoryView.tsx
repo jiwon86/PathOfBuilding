@@ -21,7 +21,15 @@ import { useI18n } from "../i18n";
 import type { GameId, TreeAssetManifest, TreeLayoutNode } from "../types";
 import type { DbBuildBridge } from "./buildBridge";
 import { diffPath, historyPath, readHistory, readPatchDiff, useDbResource, useDbTree } from "./data";
-import { ChangeBadge, changeName, DiffFields, formatFieldLabel } from "./DbChanges";
+import {
+  ChangeBadge,
+  changeName,
+  DiffFields,
+  formatChangeCount,
+  formatFieldLabel,
+  SnapshotCounts,
+  splitHistoryText,
+} from "./DbChanges";
 import { DbTabHeader, sectionTitles } from "./DbTabLayout";
 import { DbPatchHoverTooltip, usePatchHover } from "./DbHoverTooltip";
 import { ResourceError } from "./DbNotice";
@@ -73,10 +81,7 @@ function SnapshotCard({
   const title = formatCleanSnapshotLabel(s, game, isKo, deduped);
   const clickable = Boolean(summary && onSelectCompare);
   const counts = summary ? summary.byCategory : s.counts;
-  const dirOrder: ChangeDirection[] = ["buff", "nerf", "adjusted", "added", "removed"];
-  const activeDirs = summary
-    ? dirOrder.filter((dir) => (summary.byDirection[dir] ?? 0) > 0)
-    : [];
+  const activeDirs = summary ? order.filter((dir) => summary.byDirection?.[dir] !== 0) : [];
 
   return (
     <article
@@ -104,8 +109,8 @@ function SnapshotCard({
         {summary ? (
           <span className="db-snapshot-delta-pill">
             {isKo
-              ? `${summary.total.toLocaleString()}건 변경`
-              : `${summary.total.toLocaleString()} changed`}
+              ? `${formatChangeCount(summary.total)}건 변경`
+              : `${formatChangeCount(summary.total)} changed`}
           </span>
         ) : (
           <span className="db-snapshot-base-pill">{t("기준 버전", "Baseline")}</span>
@@ -123,7 +128,7 @@ function SnapshotCard({
         <div className="db-snapshot-dirs" aria-label={t("변경 유형 요약", "Change breakdown")}>
           {activeDirs.map((dir) => (
             <span key={dir} className={`db-snapshot-dir dir-${dir}`}>
-              {changeName(dir, isKo)} <b>{summary!.byDirection[dir].toLocaleString()}</b>
+              {changeName(dir, isKo)} <b>{formatChangeCount(summary?.byDirection?.[dir])}</b>
             </span>
           ))}
         </div>
@@ -132,7 +137,7 @@ function SnapshotCard({
         {(["items", "gems", "passives", "socketables"] as const).map((c, i) => (
           <div key={c}>
             <dt>{(isKo ? ["장비", "젬", "패시브", "룬·주얼"] : ["Items", "Gems", "Passives", "Socketables"])[i]}</dt>
-            <dd>{(counts[c] ?? 0).toLocaleString()}</dd>
+            <dd>{formatChangeCount(counts?.[c])}</dd>
           </div>
         ))}
       </dl>
@@ -199,10 +204,6 @@ function PatchEntryIcon({
 const hasKo = (s: string) => /[가-힣]/.test(s);
 const isEn = (s: string) => /[A-Za-z]{2}/.test(s) && !hasKo(s);
 
-function splitPreviewSentences(text: string): string[] {
-  return text.trim().split(/\r?\n|(?<=[.!?])[^\S\r\n]+/).map((p) => p.trim()).filter(Boolean);
-}
-
 // 카드가 접혀 있을 때도 핵심 변경 1~2건을 한눈에 스캔할 수 있는 간결한 인라인 요약 (한글화 및 EN→KO 불일치 방지 포함)
 function PatchPreviewLines({
   changes,
@@ -254,8 +255,8 @@ function PatchPreviewLines({
           typeof ch.after === "string" &&
           !(isKo && (ch.ko?.before || ch.ko?.after))
         ) {
-          const oldP = splitPreviewSentences(ch.before);
-          const newP = splitPreviewSentences(ch.after);
+          const oldP = splitHistoryText(ch.before);
+          const newP = splitHistoryText(ch.after);
           if (oldP.length !== newP.length && Math.min(oldP.length, newP.length) > 0) {
             const added = oldP.length < newP.length;
             const shorter = added ? oldP : newP;
@@ -268,7 +269,7 @@ function PatchPreviewLines({
               let deltaRes = localizeVal(deltaEn, ch.field);
               if (isKo && !deltaRes.translated) {
                 const wholeTr = translateStatLine(game, added ? ch.after : ch.before);
-                const wholeKoParts = splitPreviewSentences(wholeTr.text);
+                const wholeKoParts = splitHistoryText(wholeTr.text);
                 if (wholeTr.origin === "official" && wholeKoParts.length === longer.length) {
                   deltaRes = { text: wholeKoParts.slice(start, end).join(" "), translated: true };
                 }
@@ -752,24 +753,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                     </span>
                   </div>
                   <div className="db-snapshots-summary-right">
-                    <span className="db-snapshots-counts">
-                      {latestSummary ? (
-                        <>
-                          {t("변경", "Changed")} {latestSummary.total.toLocaleString()}
-                          {isKo ? "건" : ""} · {t("장비", "Items")} {latestSummary.byCategory.items.toLocaleString()} ·{" "}
-                          {t("젬", "Gems")} {latestSummary.byCategory.gems.toLocaleString()} · {t("패시브", "Passives")}{" "}
-                          {latestSummary.byCategory.passives.toLocaleString()} · {t("룬·주얼", "Socketables")}{" "}
-                          {latestSummary.byCategory.socketables.toLocaleString()}
-                        </>
-                      ) : (
-                        <>
-                          {t("장비", "Items")} {snapshots[0].counts.items.toLocaleString()} · {t("젬", "Gems")}{" "}
-                          {snapshots[0].counts.gems.toLocaleString()} · {t("패시브", "Passives")}{" "}
-                          {snapshots[0].counts.passives.toLocaleString()} · {t("룬·주얼", "Socketables")}{" "}
-                          {snapshots[0].counts.socketables.toLocaleString()}
-                        </>
-                      )}
-                    </span>
+                    <SnapshotCounts snapshot={snapshots[0]} summary={latestSummary} />
                     <span className="db-snapshots-toggle-label">
                       {snapshotsOpen ? t("접기", "Collapse") : t("자세히", "Expand")}
                       {snapshotsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
@@ -829,8 +813,8 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                   >
                     {t("전체", "All")} <b>{clientGemDiff.entries.length.toLocaleString()}</b>
                   </button>
-                  {(["buff", "nerf", "adjusted", "added", "removed"] as const)
-                    .filter((o) => (clientGemDiff.counts[o] ?? 0) > 0 || clientDir === o)
+                  {order
+                    .filter((o) => clientGemDiff.counts[o] !== 0 || clientDir === o)
                     .map((o) => (
                     <button
                       key={o}
@@ -838,7 +822,7 @@ export function DbHistoryView({ game, index, params, compact, bridge, navigate }
                       aria-pressed={clientDir === o}
                       onClick={() => { setClientDir(clientDir === o ? "" : o); setClientPage(1); }}
                     >
-                      {changeName(o, isKo)} <b>{(clientGemDiff.counts[o] ?? 0).toLocaleString()}</b>
+                      {changeName(o, isKo)} <b>{formatChangeCount(clientGemDiff.counts[o])}</b>
                     </button>
                   ))}
                 </div>

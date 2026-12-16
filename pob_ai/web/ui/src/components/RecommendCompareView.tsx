@@ -216,14 +216,15 @@ export const RecommendCompareView: React.FC<Props> = ({
   const running = job?.status === "queued" || job?.status === "running";
   const result = job?.result ?? null;
   const isSingleMode = (result?.mode ?? "single") === "single" && (result?.variants.length ?? 0) <= 1;
-  const activeDirection: RecommendDirectionId =
-    (result?.direction as RecommendDirectionId | undefined) ?? selectedDirection;
+  const activeDirection = result?.direction ?? selectedDirection;
+  const dirMeta = isSingleMode ? DIRECTION_META[activeDirection] : undefined;
+  const directionLabel = (isKo ? dirMeta?.labelKo : dirMeta?.labelEn) ?? activeDirection;
   const hasPrices = pricesData !== null;
   const variants = result?.variants ?? [];
   const currentComparison = variants.find((variant) => variant.id === comparisonId) ?? variants[0];
   const comparisonVariants = mobile && currentComparison ? [currentComparison] : variants;
   const variantLabel = (variant: VariantResult) => {
-    if (isSingleMode) return isKo ? DIRECTION_META[activeDirection].labelKo : DIRECTION_META[activeDirection].labelEn;
+    if (isSingleMode) return directionLabel;
     const meta = VARIANT_META[variant.id];
     return meta ? (isKo ? meta.titleKo : meta.titleEn) : variant.id;
   };
@@ -584,8 +585,8 @@ export const RecommendCompareView: React.FC<Props> = ({
             <h4 style={{ marginBottom: 10 }}>
               {isSingleMode
                 ? t(
-                    `원본 대비 추천 1안 핵심 수치 비교 (${DIRECTION_META[activeDirection]?.labelKo ?? activeDirection})`,
-                    `Original vs. Primary Upgrade (${DIRECTION_META[activeDirection]?.labelEn ?? activeDirection})`,
+                    `원본 대비 추천 1안 핵심 수치 비교 (${directionLabel})`,
+                    `Original vs. Primary Upgrade (${directionLabel})`,
                   )
                 : t(
                     "원본 대비 3개 추천안 핵심 수치 비교표",
@@ -639,7 +640,7 @@ export const RecommendCompareView: React.FC<Props> = ({
                   <td>-</td>
                   {comparisonVariants.map((v) => (
                     <td key={v.id}>
-                      {v.spent_divines === null
+                      {v.spent_divines == null
                         ? t("미지정", "Unpriced")
                         : `${v.spent_divines.toFixed(1)} Div`}
                     </td>
@@ -670,26 +671,10 @@ export const RecommendCompareView: React.FC<Props> = ({
           {/* 추천안 상세 변경점 카드 */}
           <div className={compact || isSingleMode ? "variant-stack" : "variant-grid"}>
             {result.variants.map((v) => {
-              const dirMeta = isSingleMode ? DIRECTION_META[activeDirection] : undefined;
               const meta = VARIANT_META[v.id];
-              const cardTitle = dirMeta
-                ? isKo
-                  ? dirMeta.labelKo
-                  : dirMeta.labelEn
-                : meta
-                  ? isKo
-                    ? meta.titleKo
-                    : meta.titleEn
-                  : v.id;
-              const cardSubtitle = dirMeta
-                ? isKo
-                  ? dirMeta.subtitleKo
-                  : dirMeta.subtitleEn
-                : meta
-                  ? isKo
-                    ? meta.subtitleKo
-                    : meta.subtitleEn
-                  : v.scope;
+              const cardTitle = variantLabel(v);
+              const cardMeta = isSingleMode ? dirMeta : meta;
+              const cardSubtitle = (isKo ? cardMeta?.subtitleKo : cardMeta?.subtitleEn) ?? v.scope;
               const cardIcon = dirMeta?.icon ?? meta?.icon ?? <Scale size={16} />;
               const cardCls = meta?.cls ?? "balanced";
               const isSelectedCard = selectedVariantId === v.id;

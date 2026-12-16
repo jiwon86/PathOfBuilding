@@ -92,6 +92,8 @@ import {
   type VariantOriginEntry,
   type WorkspaceTabId,
 } from "./sessionStorage";
+import { createChunkPreloader, preloadChunk } from "./chunkPreload";
+import { SectionErrorBoundary } from "./components/SectionErrorBoundary";
 import { lazyWithRecovery } from "./lazyWithRecovery";
 import sinPortraitSmUrl from "./assets/sprites/sin/portrait-sm.webp";
 import { translatePobWarning } from "./validationI18n";
@@ -169,34 +171,30 @@ const FeedbackModal = lazyWithRecovery(() =>
   loadFeedbackModal().then((mod) => ({ default: mod.FeedbackModal })),
 );
 
-let workspaceTreePreloaded = false;
-let workspaceTabsWarmed = false;
+// 프리로드가 실패해도 거부를 남기지 않고, 시작 표시를 되돌려 다음 진입 의도에서 다시 받는다.
+const workspaceTreePreload = createChunkPreloader(loadTreeCompareStudio);
+const workspaceSecondaryWarmup = createChunkPreloader(() =>
+  Promise.all([loadSinAdvisorWidget(), loadSkillsTab(), loadItemsTab(), loadConfigCalcsTab()]),
+);
 
 function preloadWorkspaceTree(): void {
-  if (workspaceTreePreloaded) return;
-  workspaceTreePreloaded = true;
-  void loadTreeCompareStudio();
+  void workspaceTreePreload.start();
 }
 
 function preloadWorkspaceTab(tab: WorkspaceTabId): void {
   if (tab === "tree") {
     preloadWorkspaceTree();
   } else if (tab === "skills") {
-    void loadSkillsTab();
+    void preloadChunk(loadSkillsTab);
   } else if (tab === "items") {
-    void loadItemsTab();
+    void preloadChunk(loadItemsTab);
   } else if (tab === "config" || tab === "calcs") {
-    void loadConfigCalcsTab();
+    void preloadChunk(loadConfigCalcsTab);
   }
 }
 
 function warmWorkspaceSecondaryChunks(): void {
-  if (workspaceTabsWarmed) return;
-  workspaceTabsWarmed = true;
-  void loadSinAdvisorWidget();
-  void loadSkillsTab();
-  void loadItemsTab();
-  void loadConfigCalcsTab();
+  void workspaceSecondaryWarmup.start();
 }
 
 function isHeroWorkspaceTrigger(target: EventTarget | null): boolean {
@@ -288,31 +286,35 @@ export const App: React.FC = () => {
 
   if (overlayPairRoute) {
     return (
-      <Suspense fallback={<PobLoadMask variant="fullscreen" label="연결된 PC 관리 화면을 여는 중…" />}>
-        <OverlayPairPage
-          onExit={() => {
-            window.history.pushState(null, "", "/");
-            setOverlayPairRoute(false);
-          }}
-          onGoDownload={() => {
-            window.history.pushState(null, "", "/download");
-            setOverlayPairRoute(false);
-          }}
-        />
-      </Suspense>
+      <SectionErrorBoundary name="overlay-pair">
+        <Suspense fallback={<PobLoadMask variant="fullscreen" label="연결된 PC 관리 화면을 여는 중…" />}>
+          <OverlayPairPage
+            onExit={() => {
+              window.history.pushState(null, "", "/");
+              setOverlayPairRoute(false);
+            }}
+            onGoDownload={() => {
+              window.history.pushState(null, "", "/download");
+              setOverlayPairRoute(false);
+            }}
+          />
+        </Suspense>
+      </SectionErrorBoundary>
     );
   }
 
   if (adminRoute) {
     return (
-      <Suspense fallback={<PobLoadMask variant="fullscreen" label="관리자 화면을 여는 중…" />}>
-        <AdminDashboard
-          onExitAdmin={() => {
-            window.history.pushState(null, "", "/");
-            setAdminRoute(false);
-          }}
-        />
-      </Suspense>
+      <SectionErrorBoundary name="admin">
+        <Suspense fallback={<PobLoadMask variant="fullscreen" label="관리자 화면을 여는 중…" />}>
+          <AdminDashboard
+            onExitAdmin={() => {
+              window.history.pushState(null, "", "/");
+              setAdminRoute(false);
+            }}
+          />
+        </Suspense>
+      </SectionErrorBoundary>
     );
   }
 
@@ -683,7 +685,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
   }, [restoringKind, state]);
 
   useEffect(() => {
-    if (!state || subAppOpen || workspaceTabsWarmed) return;
+    if (!state || subAppOpen || workspaceSecondaryWarmup.started()) return;
     const win = window as Window & {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
       cancelIdleCallback?: (id: number) => void;
@@ -1904,7 +1906,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       if (typeof window !== "undefined" && window.innerWidth < 1560) {
         setSidebarCollapsed(true);
       }
-      void loadSinAdvisorWidget();
+      void preloadChunk(loadSinAdvisorWidget);
     }
     setSinOpen(nextOpen);
   };
@@ -1946,7 +1948,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
           if (typeof window !== "undefined" && window.innerWidth < 1560) {
             setSidebarCollapsed(true);
           }
-          void loadSinAdvisorWidget();
+          void preloadChunk(loadSinAdvisorWidget);
         }
         return next;
       });
@@ -3117,7 +3119,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
         </div>
       )}
 
-      {dbOpen && <Suspense fallback={<PobLoadMask variant="fullscreen" label={tKey("ws.openingDb", "Opening DB…")} />}>
+      {dbOpen && <SectionErrorBoundary name="db" resetKey={address}><Suspense fallback={<PobLoadMask variant="fullscreen" label={tKey("ws.openingDb", "Opening DB…")} />}>
         <DbWorkspace address={address} defaultGame={state?.game ?? "poe2"} navigate={navigateDb}
           onExit={exitDb} hasReturn={Boolean(state || history.state?.dbReturnSid)} bridge={{
             state, prepare: prepareDbBuild,
@@ -3138,95 +3140,99 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
             focusPassive: (id) => { exitDb(); handleFocusSinTreeNodes([id]); },
             editSlot: (slot) => { exitDb(); setActiveTab("items"); setPendingItemSlot(slot ?? null); },
           }} />
-      </Suspense>}
+      </Suspense></SectionErrorBoundary>}
       {guidesOpen && guideRoute && (
-        <Suspense fallback={<PobLoadMask variant="fullscreen" label={tKey("ws.openingGuides", "Opening guides…")} />}>
-          {guideRoute.kind === "list" ? (
-            <GuideDirectoryPage
-              params={guideRoute.params}
-              defaultGame={state?.game ?? "poe2"}
-              auth={auth}
-              accountBuildCount={accountBuilds.length}
-              hasReturn={Boolean(state || history.state?.dbReturnSid)}
-              onNavigate={navigateDb}
-              onExit={exitDb}
-              onOpenMyBuilds={() => {
-                setMyBuildsOpen(true);
-                void refreshAccountBuilds();
-                void refreshMyGuides();
-              }}
-              onStartWriteFromCurrentBuild={
-                state
-                  ? () => {
-                      exitDb();
-                      handleToggleGuideDrawer(true);
-                    }
-                  : undefined
-              }
-            />
-          ) : !guideRoute.invalid && guideRoute.guideId ? (
-            <GuideReaderPage
-              guideId={guideRoute.guideId}
-              params={guideRoute.params}
-              auth={auth}
-              accountBuildCount={accountBuilds.length}
-              onNavigate={navigateDb}
+        <SectionErrorBoundary name="guides" resetKey={address}>
+          <Suspense fallback={<PobLoadMask variant="fullscreen" label={tKey("ws.openingGuides", "Opening guides…")} />}>
+            {guideRoute.kind === "list" ? (
+              <GuideDirectoryPage
+                params={guideRoute.params}
+                defaultGame={state?.game ?? "poe2"}
+                auth={auth}
+                accountBuildCount={accountBuilds.length}
+                hasReturn={Boolean(state || history.state?.dbReturnSid)}
+                onNavigate={navigateDb}
+                onExit={exitDb}
+                onOpenMyBuilds={() => {
+                  setMyBuildsOpen(true);
+                  void refreshAccountBuilds();
+                  void refreshMyGuides();
+                }}
+                onStartWriteFromCurrentBuild={
+                  state
+                    ? () => {
+                        exitDb();
+                        handleToggleGuideDrawer(true);
+                      }
+                    : undefined
+                }
+              />
+            ) : !guideRoute.invalid && guideRoute.guideId ? (
+              <GuideReaderPage
+                guideId={guideRoute.guideId}
+                params={guideRoute.params}
+                auth={auth}
+                accountBuildCount={accountBuilds.length}
+                onNavigate={navigateDb}
+                onGoHome={() => {
+                  history.pushState(null, "", "/");
+                  setAddress("/");
+                  handleGoHome();
+                }}
+                onOpenMyBuilds={() => {
+                  setMyBuildsOpen(true);
+                  void refreshAccountBuilds();
+                  void refreshMyGuides();
+                }}
+                onOpenForkedSession={handleOpenForkedGuideSession}
+                onEditGuide={(gid) => {
+                  const matched = myGuides.find((g) => g.guideId === gid);
+                  if (matched) {
+                    void handleEditMyGuide(matched);
+                  } else if (state) {
+                    exitDb();
+                    handleToggleGuideDrawer(true, gid);
+                  } else {
+                    setEditingGuideId(gid);
+                    setGuideDrawerOpen(true);
+                    exitDb();
+                  }
+                }}
+              />
+            ) : (
+              <div className="gd-dir-shell" style={{ paddingTop: 40 }}>
+                <div className="gd-empty-box">
+                  <h2>{t("존재하지 않는 가이드 주소입니다.", "Unknown guide address.")}</h2>
+                  <button type="button" className="gd-btn-primary" onClick={() => navigateDb("/guides", true)}>
+                    {t("가이드 목록으로", "Browse Guides")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </Suspense>
+        </SectionErrorBoundary>
+      )}
+      {downloadOpen && (
+        <SectionErrorBoundary name="download">
+          <Suspense
+            fallback={
+              <PobLoadMask
+                variant="fullscreen"
+                label={tKey("ws.openingDownload", "Opening Windows app download…")}
+              />
+            }
+          >
+            <DesktopDownloadPage
               onGoHome={() => {
                 history.pushState(null, "", "/");
                 setAddress("/");
                 handleGoHome();
               }}
-              onOpenMyBuilds={() => {
-                setMyBuildsOpen(true);
-                void refreshAccountBuilds();
-                void refreshMyGuides();
-              }}
-              onOpenForkedSession={handleOpenForkedGuideSession}
-              onEditGuide={(gid) => {
-                const matched = myGuides.find((g) => g.guideId === gid);
-                if (matched) {
-                  void handleEditMyGuide(matched);
-                } else if (state) {
-                  exitDb();
-                  handleToggleGuideDrawer(true, gid);
-                } else {
-                  setEditingGuideId(gid);
-                  setGuideDrawerOpen(true);
-                  exitDb();
-                }
-              }}
+              onNavigate={navigateDb}
+              onOpenFeedback={(kind) => setFeedbackModalKind(kind ?? "bug")}
             />
-          ) : (
-            <div className="gd-dir-shell" style={{ paddingTop: 40 }}>
-              <div className="gd-empty-box">
-                <h2>{t("존재하지 않는 가이드 주소입니다.", "Unknown guide address.")}</h2>
-                <button type="button" className="gd-btn-primary" onClick={() => navigateDb("/guides", true)}>
-                  {t("가이드 목록으로", "Browse Guides")}
-                </button>
-              </div>
-            </div>
-          )}
-        </Suspense>
-      )}
-      {downloadOpen && (
-        <Suspense
-          fallback={
-            <PobLoadMask
-              variant="fullscreen"
-              label={tKey("ws.openingDownload", "Opening Windows app download…")}
-            />
-          }
-        >
-          <DesktopDownloadPage
-            onGoHome={() => {
-              history.pushState(null, "", "/");
-              setAddress("/");
-              handleGoHome();
-            }}
-            onNavigate={navigateDb}
-            onOpenFeedback={(kind) => setFeedbackModalKind(kind ?? "bug")}
-          />
-        </Suspense>
+          </Suspense>
+        </SectionErrorBoundary>
       )}
       {!state ? (
         subAppOpen ? null : restoringKind ? (
@@ -3801,177 +3807,185 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
                   }}>{t("트리 다시 불러오기", "Retry loading tree")}</button>
                 </div>
               ) : (
-                <Suspense
-                  fallback={
-                    <PobLoadMask
-                      variant="section"
-                      label={tKey("ws.preparingTree", "Preparing Passive Tree Studio…")}
+                <SectionErrorBoundary name="tree" resetKey={state.sessionId}>
+                  <Suspense
+                    fallback={
+                      <PobLoadMask
+                        variant="section"
+                        label={tKey("ws.preparingTree", "Preparing Passive Tree Studio…")}
+                      />
+                    }
+                  >
+                    <TreeCompareStudio key={state.sessionId} visible={treeVisible}
+                      state={effectiveState ?? state}
+                      treeLayout={effectiveTreeLayout}
+                      recJob={recJob}
+                      recError={recError}
+                      serverCapacity={serverCapacity}
+                      onClearRecError={() => setRecError(null)}
+                      diffVariant={diffVariant}
+                      sinOverlay={sinOverlay}
+                      sinHighlight={sinHighlight}
+                      allocMode={allocMode}
+                      advisorOpen={advisorOpen}
+                      busy={busy}
+                      treeSyncStatus={treeSyncStatus}
+                      onChangeAllocMode={handleChangeAllocMode}
+                      onChangeAdvisorOpen={setAdvisorOpen}
+                      onSelectDiffVariant={setDiffVariant}
+                      onToggleSinOverlay={() =>
+                        setSinOverlay((prev) => (prev ? { ...prev, visible: !prev.visible } : null))
+                      }
+                      onClearSinOverlay={() => setSinOverlay(null)}
+                      onClearSinHighlight={() => setSinHighlight(null)}
+                      onStartRecommend={(opts) => void handleStartRecommend(opts)}
+                      onOpenVariant={(v) => void handleOpenVariant(v)}
+                      onToggleNode={(n, alloc, opts) => handleTreeNodeToggle(n, alloc, opts)}
+                      onOpenItemSlot={(slotName) => {
+                        void flushPendingTreeOps();
+                        setPendingItemSlot(slotName);
+                        setActiveTab("items");
+                      }}
+                      onChangeCharacter={(patch, allocId) =>
+                        void handleChangeCharacter(patch, allocId)
+                      }
+                      onUndo={isSharedSession ? undefined : () => void handleUndo()}
+                      onRedo={isSharedSession ? undefined : () => void handleRedo()}
+                      onSelectPreset={handleSelectPreset}
+                      onOpenPresetManager={openPresetManager}
+                      onUpdateConfig={handleUpdateConfig}
+                      onExportBuildPlanner={
+                        state.game === "poe2" ? () => void handleExportPoE2Build() : undefined
+                      }
+                      exportingBuildFile={exportingBuildFile}
+                      pickNodeMode={guideDrawerOpen && pickNodeMode}
+                      onPickNode={(node) => {
+                        setPickedNode({
+                          nodeId: node.id,
+                          treeVersion: state.tree.treeVersion || effectiveTreeLayout?.treeVersion,
+                          seq: Date.now(),
+                        });
+                        showToast(
+                          t(`패시브 노드 #${node.id}을 가이드에 삽입했습니다`, `Inserted passive #${node.id} into guide`),
+                          "ok",
+                        );
+                      }}
                     />
-                  }
-                >
-                  <TreeCompareStudio key={state.sessionId} visible={treeVisible}
-                    state={effectiveState ?? state}
-                    treeLayout={effectiveTreeLayout}
-                    recJob={recJob}
-                    recError={recError}
-                    serverCapacity={serverCapacity}
-                    onClearRecError={() => setRecError(null)}
-                    diffVariant={diffVariant}
-                    sinOverlay={sinOverlay}
-                    sinHighlight={sinHighlight}
-                    allocMode={allocMode}
-                    advisorOpen={advisorOpen}
-                    busy={busy}
-                    treeSyncStatus={treeSyncStatus}
-                    onChangeAllocMode={handleChangeAllocMode}
-                    onChangeAdvisorOpen={setAdvisorOpen}
-                    onSelectDiffVariant={setDiffVariant}
-                    onToggleSinOverlay={() =>
-                      setSinOverlay((prev) => (prev ? { ...prev, visible: !prev.visible } : null))
-                    }
-                    onClearSinOverlay={() => setSinOverlay(null)}
-                    onClearSinHighlight={() => setSinHighlight(null)}
-                    onStartRecommend={(opts) => void handleStartRecommend(opts)}
-                    onOpenVariant={(v) => void handleOpenVariant(v)}
-                    onToggleNode={(n, alloc, opts) => handleTreeNodeToggle(n, alloc, opts)}
-                    onOpenItemSlot={(slotName) => {
-                      void flushPendingTreeOps();
-                      setPendingItemSlot(slotName);
-                      setActiveTab("items");
-                    }}
-                    onChangeCharacter={(patch, allocId) =>
-                      void handleChangeCharacter(patch, allocId)
-                    }
-                    onUndo={isSharedSession ? undefined : () => void handleUndo()}
-                    onRedo={isSharedSession ? undefined : () => void handleRedo()}
-                    onSelectPreset={handleSelectPreset}
-                    onOpenPresetManager={openPresetManager}
-                    onUpdateConfig={handleUpdateConfig}
-                    onExportBuildPlanner={
-                      state.game === "poe2" ? () => void handleExportPoE2Build() : undefined
-                    }
-                    exportingBuildFile={exportingBuildFile}
-                    pickNodeMode={guideDrawerOpen && pickNodeMode}
-                    onPickNode={(node) => {
-                      setPickedNode({
-                        nodeId: node.id,
-                        treeVersion: state.tree.treeVersion || effectiveTreeLayout?.treeVersion,
-                        seq: Date.now(),
-                      });
-                      showToast(
-                        t(`패시브 노드 #${node.id}을 가이드에 삽입했습니다`, `Inserted passive #${node.id} into guide`),
-                        "ok",
-                      );
-                    }}
-                  />
-                </Suspense>
+                  </Suspense>
+                </SectionErrorBoundary>
               )}
             </div>}
 
             {activeTab !== "tree" && (
               <div className="tab-body">
-                <Suspense
-                  fallback={
-                    <PobLoadMask
-                      variant="section"
-                      label={t("탭 화면을 불러오는 중…", "Loading workspace tab…")}
-                    />
-                  }
-                >
-                  {activeTab === "skills" && (
-                    <SkillsTab
-                      visible={!subAppOpen}
-                      state={state}
-                      catalogue={activeCatalogue}
-                      busy={busy}
-                      onSelectPreset={handleSelectPreset}
-                      onOpenPresetManager={openPresetManager}
-                      onUpdateSkills={(body) => void runSkillChange((sid, expectedRevision) =>
-                        api.updateSkills(sid, { ...body, expectedRevision }))}
-                      onPatchGem={(body) => void runSkillChange((sid, expectedRevision) =>
-                        api.patchSkillGem(sid, { ...body, expectedRevision }))}
-                      onSetGroupWeaponSets={(group, weaponSets) => void runSkillChange((sid, expectedRevision) =>
-                        api.setSkillGroupWeaponSets(sid, group, weaponSets, expectedRevision))}
-                    />
-                  )}
+                <SectionErrorBoundary name={activeTab} resetKey={activeTab}>
+                  <Suspense
+                    fallback={
+                      <PobLoadMask
+                        variant="section"
+                        label={t("탭 화면을 불러오는 중…", "Loading workspace tab…")}
+                      />
+                    }
+                  >
+                    {activeTab === "skills" && (
+                      <SkillsTab
+                        visible={!subAppOpen}
+                        state={state}
+                        catalogue={activeCatalogue}
+                        busy={busy}
+                        onSelectPreset={handleSelectPreset}
+                        onOpenPresetManager={openPresetManager}
+                        onUpdateSkills={(body) => void runSkillChange((sid, expectedRevision) =>
+                          api.updateSkills(sid, { ...body, expectedRevision }))}
+                        onPatchGem={(body) => void runSkillChange((sid, expectedRevision) =>
+                          api.patchSkillGem(sid, { ...body, expectedRevision }))}
+                        onSetGroupWeaponSets={(group, weaponSets) => void runSkillChange((sid, expectedRevision) =>
+                          api.setSkillGroupWeaponSets(sid, group, weaponSets, expectedRevision))}
+                      />
+                    )}
 
-                  {activeTab === "items" && (
-                    <ItemsTab
-                      visible={!subAppOpen}
-                      state={state}
-                      busy={busy}
-                      initialSlot={pendingItemSlot}
-                      onConsumeInitialSlot={() => setPendingItemSlot(null)}
-                      onFocusTreeNode={(nodeId) => handleFocusSinTreeNodes([nodeId])}
-                      onRefreshState={(next) => {
-                        configReqSeqRef.current += 1;
-                        applyServerState(next);
-                      }}
-                      onChangeWeaponSet={(ws) => void handleChangeCharacter({ activeWeaponSet: ws })}
-                      onSelectPreset={handleSelectPreset}
-                      onOpenPresetManager={openPresetManager}
-                      onError={setBannerError}
-                    />
-                  )}
+                    {activeTab === "items" && (
+                      <ItemsTab
+                        visible={!subAppOpen}
+                        state={state}
+                        busy={busy}
+                        initialSlot={pendingItemSlot}
+                        onConsumeInitialSlot={() => setPendingItemSlot(null)}
+                        onFocusTreeNode={(nodeId) => handleFocusSinTreeNodes([nodeId])}
+                        onRefreshState={(next) => {
+                          configReqSeqRef.current += 1;
+                          applyServerState(next);
+                        }}
+                        onChangeWeaponSet={(ws) => void handleChangeCharacter({ activeWeaponSet: ws })}
+                        onSelectPreset={handleSelectPreset}
+                        onOpenPresetManager={openPresetManager}
+                        onError={setBannerError}
+                      />
+                    )}
 
-                  {activeTab === "config" && (
-                    <ConfigTab
-                      state={state}
-                      catalogue={activeCatalogue}
-                      busy={busy}
-                      onUpdateConfig={handleUpdateConfig}
-                      onSelectPreset={handleSelectPreset}
-                      onOpenPresetManager={openPresetManager}
-                      onOpenPassiveTree={() => selectWorkspaceTab("tree")}
-                    />
-                  )}
+                    {activeTab === "config" && (
+                      <ConfigTab
+                        state={state}
+                        catalogue={activeCatalogue}
+                        busy={busy}
+                        onUpdateConfig={handleUpdateConfig}
+                        onSelectPreset={handleSelectPreset}
+                        onOpenPresetManager={openPresetManager}
+                        onOpenPassiveTree={() => selectWorkspaceTab("tree")}
+                      />
+                    )}
 
-                  {activeTab === "calcs" && <CalcsDiagnoseTab state={state} />}
-                </Suspense>
+                    {activeTab === "calcs" && <CalcsDiagnoseTab state={state} />}
+                  </Suspense>
+                </SectionErrorBoundary>
               </div>
             )}
           </main>
 
           {guideDrawerOpen && (
-            <Suspense fallback={null}>
-              <GuideDrawerEditor
-                open={guideDrawerOpen}
-                state={effectiveState ?? state}
-                treeLayout={effectiveTreeLayout}
-                auth={auth}
-                myGuides={myGuides}
-                initialGuideId={editingGuideId}
-                pickNodeMode={pickNodeMode}
-                pickedNode={pickedNode}
-                onTogglePickNodeMode={setPickNodeMode}
-                onFlushPendingTreeOps={flushPendingTreeOps}
-                onRefreshMyGuides={refreshMyGuides}
-                onOpenGuidePage={navigateDb}
-                onClose={() => handleToggleGuideDrawer(false)}
-              />
-            </Suspense>
+            <SectionErrorBoundary name="guide-editor">
+              <Suspense fallback={null}>
+                <GuideDrawerEditor
+                  open={guideDrawerOpen}
+                  state={effectiveState ?? state}
+                  treeLayout={effectiveTreeLayout}
+                  auth={auth}
+                  myGuides={myGuides}
+                  initialGuideId={editingGuideId}
+                  pickNodeMode={pickNodeMode}
+                  pickedNode={pickedNode}
+                  onTogglePickNodeMode={setPickNodeMode}
+                  onFlushPendingTreeOps={flushPendingTreeOps}
+                  onRefreshMyGuides={refreshMyGuides}
+                  onOpenGuidePage={navigateDb}
+                  onClose={() => handleToggleGuideDrawer(false)}
+                />
+              </Suspense>
+            </SectionErrorBoundary>
           )}
 
           {/* 씬(Sin) 코파일럿: .workspace 내부에 상시 마운트해 가이드/DB 전환 시에도 대화 수명을 보존한다 */}
-          <Suspense fallback={null}>
-            <SinAdvisorWidget
-              state={state}
-              treeLayout={effectiveTreeLayout}
-              activeTab={activeTab}
-              open={sinOpen}
-              onOpenChange={handleToggleSinPanel}
-              presence={sinPresence}
-              onPresenceChange={handleChangeSinPresence}
-              dockSuppressed={subAppOpen || guideDrawerOpen || (advisorOpen && activeTab === "tree")}
-              busy={busy}
-              isSharedSession={isSharedSession}
-              onApplyRecommendation={handleApplySinRecommendation}
-              onUndo={isSharedSession ? undefined : handleUndo}
-              onBeforeAsk={flushPendingTreeOps}
-              onFocusTreeNodes={handleFocusSinTreeNodes}
-              onUpdateSinOverlay={setSinOverlay}
-            />
-          </Suspense>
+          <SectionErrorBoundary name="sin-advisor">
+            <Suspense fallback={null}>
+              <SinAdvisorWidget
+                state={state}
+                treeLayout={effectiveTreeLayout}
+                activeTab={activeTab}
+                open={sinOpen}
+                onOpenChange={handleToggleSinPanel}
+                presence={sinPresence}
+                onPresenceChange={handleChangeSinPresence}
+                dockSuppressed={subAppOpen || guideDrawerOpen || (advisorOpen && activeTab === "tree")}
+                busy={busy}
+                isSharedSession={isSharedSession}
+                onApplyRecommendation={handleApplySinRecommendation}
+                onUndo={isSharedSession ? undefined : handleUndo}
+                onBeforeAsk={flushPendingTreeOps}
+                onFocusTreeNodes={handleFocusSinTreeNodes}
+                onUpdateSinOverlay={setSinOverlay}
+              />
+            </Suspense>
+          </SectionErrorBoundary>
         </div>
       )}
 
@@ -4301,42 +4315,48 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       })()}
 
       {importModalMode && (
-        <Suspense fallback={null}>
-          <ImportPanel
-            gamesAvailable={gamesAvailable}
-            initialMode={importModalMode}
-            onLoaded={handleLoaded}
-            onClose={() => setImportModalMode(null)}
-          />
-        </Suspense>
+        <SectionErrorBoundary name="import-modal" onDismiss={() => setImportModalMode(null)}>
+          <Suspense fallback={null}>
+            <ImportPanel
+              gamesAvailable={gamesAvailable}
+              initialMode={importModalMode}
+              onLoaded={handleLoaded}
+              onClose={() => setImportModalMode(null)}
+            />
+          </Suspense>
+        </SectionErrorBoundary>
       )}
 
       {state?.presets && presetManagerScope && (
-        <Suspense fallback={null}>
-          <PresetManagerModal key={state.sessionId} presets={state.presets} scope={presetManagerScope} busy={busy}
-            error={bannerError} notice={appToast?.text} onScope={openPresetManager}
-            onManage={handleManagePreset} onSelect={handleSelectPreset} onClose={() => setPresetManagerScope(null)} />
-        </Suspense>
+        <SectionErrorBoundary name="preset-modal" onDismiss={() => setPresetManagerScope(null)}>
+          <Suspense fallback={null}>
+            <PresetManagerModal key={state.sessionId} presets={state.presets} scope={presetManagerScope} busy={busy}
+              error={bannerError} notice={appToast?.text} onScope={openPresetManager}
+              onManage={handleManagePreset} onSelect={handleSelectPreset} onClose={() => setPresetManagerScope(null)} />
+          </Suspense>
+        </SectionErrorBoundary>
       )}
 
       {feedbackModalKind && (
-        <Suspense fallback={null}>
-          <FeedbackModal
-            state={state}
-            activeTab={activeTab}
-            recentErrors={recentErrors}
-            initialKind={feedbackModalKind}
-            onClose={() => setFeedbackModalKind(null)}
-            onSubmitted={(saved) =>
-              showToast(
-                saved.kind === "bug"
-                  ? t(`버그 제보 접수 완료 (${saved.id})`, `Bug report received (${saved.id})`)
-                  : t(`기능 건의 접수 완료 (${saved.id})`, `Suggestion received (${saved.id})`),
-                "ok",
-              )
-            }
-          />
-        </Suspense>
+        <SectionErrorBoundary name="feedback-modal" onDismiss={() => setFeedbackModalKind(null)}>
+          <Suspense fallback={null}>
+            <FeedbackModal
+              state={state}
+              activeTab={activeTab}
+              recentErrors={recentErrors}
+              initialKind={feedbackModalKind}
+              onClose={() => setFeedbackModalKind(null)}
+              onSubmitted={(saved) =>
+                showToast(
+                  saved.kind === "bug"
+                    ? t(`버그 제보 접수 완료 (${saved.id})`, `Bug report received (${saved.id})`)
+                    : t(`기능 건의 접수 완료 (${saved.id})`, `Suggestion received (${saved.id})`),
+                  "ok",
+                )
+              }
+            />
+          </Suspense>
+        </SectionErrorBoundary>
       )}
 
       {exportModal && (() => {

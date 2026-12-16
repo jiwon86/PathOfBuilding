@@ -16,13 +16,17 @@ import { createPortal } from "react-dom";
 import { formatApiError } from "../api";
 import { useDbDetail } from "../db/data";
 import { useI18n } from "../i18n";
+import { lazyWithRecovery } from "../lazyWithRecovery";
 import { computeNonOverlappingTooltipPos } from "../tooltipPosition";
 import type { GameId } from "../types";
 import { usePoeKeywords } from "./PoeKeywords";
+import { SectionErrorBoundary } from "./SectionErrorBoundary";
 
 // 초기 번들 스플리팅을 유지하기 위해 PoeGemTooltip은 스킬 상세 카드가 열릴 때만 지연 로드한다.
-const LazyPoeGemTooltip = React.lazy(() =>
-  import("./PoeTooltip").then((m) => ({ default: m.PoeGemTooltip })),
+// 툴팁 청크 실패로 페이지 전체를 새로고침하면 작업 중 입력이 사라지므로, 이 카드 안에서만 실패를 알린다.
+const LazyPoeGemTooltip = lazyWithRecovery(
+  () => import("./PoeTooltip").then((m) => ({ default: m.PoeGemTooltip })),
+  { reloadOnFail: false },
 );
 
 export interface SkillInspectPayload {
@@ -85,27 +89,37 @@ export const GrantedSkillDetailCard: React.FC<GrantedSkillDetailCardProps> = ({
   const { isKo, t } = useI18n();
   const detail = useDbDetail(game, "gems", skillId);
   const gemData = detail.data?.category === "gems" ? detail.data.value : null;
+  const unavailable = (
+    <div className="poe-granted-skill-fallback is-error">
+      {t("스킬 정보를 표시하지 못했습니다.", "Could not show skill details.")}
+    </div>
+  );
 
-  const content = gemData ? (
-    <React.Suspense
-      fallback={
-        <div className="poe-granted-skill-fallback">
-          {t("스킬 정보 불러오는 중…", "Loading skill info…")}
-        </div>
-      }
-    >
-      <LazyPoeGemTooltip
-        floating={floating}
-        compact={compact}
-        game={game}
-        tooltip={gemData.tooltip}
-        iconUrl={gemData.iconUrl ?? iconUrl}
-      />
-    </React.Suspense>
+  // 툴팁 렌더 실패는 이 카드 안에서 끝낸다. 빈 칸 대신 알림을 남겨 패널·모바일 시트가 비어 보이지 않게 한다.
+  const content = gemData?.tooltip ? (
+    <SectionErrorBoundary name="granted-skill-tooltip" resetKey={skillId} fallback={unavailable}>
+      <React.Suspense
+        fallback={
+          <div className="poe-granted-skill-fallback">
+            {t("스킬 정보 불러오는 중…", "Loading skill info…")}
+          </div>
+        }
+      >
+        <LazyPoeGemTooltip
+          floating={floating}
+          compact={compact}
+          game={game}
+          tooltip={gemData.tooltip}
+          iconUrl={gemData.iconUrl ?? iconUrl}
+        />
+      </React.Suspense>
+    </SectionErrorBoundary>
   ) : detail.error != null ? (
     <div className="poe-granted-skill-fallback is-error">
       {formatApiError(detail.error, isKo)}
     </div>
+  ) : gemData ? (
+    unavailable
   ) : (
     <div className="poe-granted-skill-fallback" role="status" aria-label={skillNameEn}>
       {t("스킬 상세 정보 불러오는 중…", "Loading skill details…")}

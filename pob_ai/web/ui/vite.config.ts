@@ -27,6 +27,10 @@ export default defineConfig({
           if (id.includes("node_modules/three")) {
             return "three";
           }
+          // lucide-react 아이콘이 수십 개 초소형 청크로 쪼개져 배포·재기동 시 프리로드 실패 확률을 키우는 현상을 방지
+          if (id.includes("node_modules/lucide-react")) {
+            return "icons";
+          }
         },
       },
     },

@@ -6,7 +6,9 @@ import type { GameId } from "../types";
 import { facetLabel } from "./rows";
 import { formatCleanTransitionText, stripPobVersion } from "./patchVersionLabels";
 import { splitInlineNumericDiff } from "./patchTooltipDiff";
-import type { ChangeDirection, DbDiffChange, DbHistoryEntry, DbHistoryMeta } from "./types";
+import type {
+  ChangeDirection, DbDiffChange, DbHistoryEntry, DbHistoryMeta, DbSnapshotChangeSummary, DbSnapshotMeta,
+} from "./types";
 
 const names: Record<ChangeDirection, { ko: string; en: string; ja: string }> = {
   buff: { ko: "상향", en: "Buff", ja: "上方修正" },
@@ -342,8 +344,11 @@ type TranslateHistory = (text: string) => TranslatedText;
 const hasKorean = (text: string) => /[가-힣]/.test(text);
 const isEnglishText = (text: string) => /[A-Za-z]{2}/.test(text) && !hasKorean(text);
 
-function splitHistoryText(text: string): string[] {
-  return text.trim().split(/\r?\n|(?<=[.!?])[^\S\r\n]+/).map((part) => part.trim()).filter(Boolean);
+export function splitHistoryText(text: string): string[] {
+  return text.replace(/([.!?])[^\S\r\n]+/g, "$1\n")
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .filter(Boolean);
 }
 
 function historySentenceDelta(before: string, after: string) {
@@ -393,14 +398,37 @@ function localizeHistoryText(
 export function changeName(direction: ChangeDirection, langOrIsKo: boolean | LocaleId) {
   const uiLang: LocaleId =
     typeof langOrIsKo === "boolean" ? (langOrIsKo ? "ko" : "en") : langOrIsKo;
-  if (uiLang === "ko") return names[direction].ko;
-  if (uiLang === "ja") return names[direction].ja;
-  return names[direction].en;
+  const locale = uiLang === "ko" || uiLang === "ja" ? uiLang : "en";
+  return names[direction]?.[locale] ?? (direction || "—");
 }
 
 export function ChangeBadge({ direction }: { direction: ChangeDirection }) {
   const { lang } = useI18n();
   return <span className={"db-badge change-" + direction}>{changeName(direction, lang)}</span>;
+}
+
+export function formatChangeCount(count: number | null | undefined) {
+  return typeof count === "number" && Number.isFinite(count) ? count.toLocaleString() : "—";
+}
+
+export function SnapshotCounts({
+  snapshot,
+  summary,
+}: {
+  snapshot: DbSnapshotMeta;
+  summary: DbSnapshotChangeSummary | null;
+}) {
+  const { t, isKo } = useI18n();
+  // 변경 수량을 알 수 없을 때 전체 등록 수량으로 대체하지 않는다.
+  const counts = summary ? summary.byCategory : snapshot.counts;
+  return (
+    <span className="db-snapshots-counts">
+      {summary && <>{t("변경", "Changed")} {formatChangeCount(summary.total)}{isKo ? "건" : ""} · </>}
+      {t("장비", "Items")} {formatChangeCount(counts?.items)} · {t("젬", "Gems")} {formatChangeCount(counts?.gems)} ·{" "}
+      {t("패시브", "Passives")} {formatChangeCount(counts?.passives)} · {t("룬·주얼", "Socketables")}{" "}
+      {formatChangeCount(counts?.socketables)}
+    </span>
+  );
 }
 
 export function DiffFields({ changes, game }: { changes: DbDiffChange[]; game?: GameId }) {

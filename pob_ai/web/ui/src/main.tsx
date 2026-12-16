@@ -7,7 +7,7 @@ import { GrantedSkillTooltipProvider } from "./components/GrantedSkillTooltipCon
 import { PoeKeywordProvider } from "./components/PoeKeywords";
 import { GameI18nProvider } from "./gameI18n";
 import { I18nProvider } from "./i18n";
-import { installVitePreloadRecovery } from "./lazyWithRecovery";
+import { installVitePreloadRecovery, markHealthyAppBoot } from "./lazyWithRecovery";
 import "./styles.css";
 import "./mobile-shell.css";
 import "./mobile-tabs.css";
@@ -20,6 +20,7 @@ const BootMaskHost: React.FC<{ children: React.ReactNode }> = ({ children }) => 
     const raf = window.requestAnimationFrame(() => {
       dismissBootMask(false);
     });
+    markHealthyAppBoot();
     return () => window.cancelAnimationFrame(raf);
   }, []);
   return <>{children}</>;

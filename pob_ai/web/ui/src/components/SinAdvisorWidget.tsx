@@ -112,12 +112,19 @@ function loadCompanionSprites(): Promise<Record<SinMood, string>> {
       import("../assets/sprites/sin/thinking.webp"),
       import("../assets/sprites/sin/recommend.webp"),
       import("../assets/sprites/sin/warning.webp"),
-    ]).then(([idle, thinking, recommend, warning]) => ({
-      idle: idle.default,
-      thinking: thinking.default,
-      recommend: recommend.default,
-      warning: warning.default,
-    }));
+    ]).then(
+      ([idle, thinking, recommend, warning]) => ({
+        idle: idle.default,
+        thinking: thinking.default,
+        recommend: recommend.default,
+        warning: warning.default,
+      }),
+      (err: unknown) => {
+        // 실패한 Promise를 붙잡아 두면 다시 켜도 영영 받지 못하므로 다음 요청에서 새로 받게 비운다.
+        companionSpritePromise = null;
+        throw err;
+      },
+    );
   }
   return companionSpritePromise;
 }
@@ -618,9 +625,14 @@ export const SinAdvisorWidget: React.FC<Props> = ({
   useEffect(() => {
     if (presence !== "companion" || companionSprites) return;
     let active = true;
-    void loadCompanionSprites().then((loaded) => {
-      if (active) setCompanionSprites(loaded);
-    });
+    loadCompanionSprites().then(
+      (loaded) => {
+        if (active) setCompanionSprites(loaded);
+      },
+      () => {
+        // 받지 못하면 작은 초상화(sinPortraitSmUrl)로 동행한다. 동행 모드를 다시 켜면 새로 받는다.
+      },
+    );
     return () => {
       active = false;
     };

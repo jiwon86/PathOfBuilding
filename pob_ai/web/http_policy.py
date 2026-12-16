@@ -28,8 +28,10 @@ from uuid import uuid4
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from .admin_error_logs import parse_client_error_report
 
 
 if TYPE_CHECKING:
@@ -39,6 +41,7 @@ _LOG = logging.getLogger(__name__)
 _PER_MINUTE = {
     "admin_login": 5,
     "auth": 20,
+    "client_error": 10,
     "feedback": 5,
     "guide_like": 20,
     "db_view": 120,
@@ -255,6 +258,7 @@ class ClientLimits:
             action
             not in (
                 "admin_login",
+                "client_error",
                 "feedback",
                 "db_view",
                 "pageview",
@@ -430,15 +434,93 @@ def get_error_trace_id(request: Request) -> str:
     return trace_id
 
 
+def _protect_ui_response(path: str, status: int, headers: MutableHeaders) -> bool:
+    """정적 파일 오인 실행을 막고, 캐시하면 안 되는 응답은 공개 캐시 정책에서도 제외한다."""
+    asset = path.startswith("/assets/")
+    if asset:
+        headers["X-Content-Type-Options"] = "nosniff"
+    media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+    if (
+        status == 404
+        or media_type == "text/html"
+        # 조건부 요청의 304에는 Content-Type이 생략될 수 있다.
+        or (asset and path.lower().endswith((".html", ".htm")))
+    ):
+        headers["Cache-Control"] = "no-store"
+        return True
+    return False
+
+
 class UsageMetrics:
     """Observe completed requests without retaining headers, URLs or build identifiers."""
 
     def __init__(self, app: ASGIApp, store: AnalyticsStore, limits: ClientLimits):
         self.app, self.store, self.limits = app, store, limits
 
+    async def _client_error(self, request: Request) -> Response:
+        if request.method != "POST":
+            return Response(status_code=405, headers={"Allow": "POST"})
+        scheme = "https" if self.limits.public_mode else self.limits.scheme(request)
+        # sendBeacon은 사용자 정의 헤더를 붙일 수 없으므로 출처와 JSON 유형을 필수로 검증한다.
+        if (
+            len(request.headers.getlist("origin")) != 1
+            or not same_origin(request, scheme)
+            or request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"])
+        ):
+            return Response(status_code=403)
+        if limited := self.limits.check(request, "client_error"):
+            return limited
+        types = request.headers.getlist("content-type")
+        if (
+            len(types) != 1
+            or types[0].partition(";")[0].strip().lower() != "application/json"
+        ):
+            return Response(status_code=415)
+        try:
+            body = await read_json_body(request, limit=256, reject_duplicate_keys=True)
+        except JsonBodyError as exc:
+            return Response(status_code=exc.status_code)
+        report = parse_client_error_report(body)
+        if report is None:
+            return Response(status_code=400)
+
+        client_kind, app_version = resolve_client_kind(request)
+        summary = (
+            "화면 리소스 로드 실패"
+            if report["kind"] == "chunk_load_error"
+            else "화면 렌더링 오류"
+        )
+        try:
+            await asyncio.to_thread(
+                self.store.record_error_log,
+                level="error",
+                category="client_error",
+                code=report["kind"],
+                path=report["path"],
+                feature="ui",
+                country=self.limits.country(request),
+                client_kind=client_kind,
+                app_version=app_version,
+                message=f"{summary} ({report['boundary']}, {report['name']})",
+                detail={"boundary": report["boundary"], "name": report["name"]},
+            )
+        except (sqlite3.Error, OSError, ValueError):
+            _LOG.exception("Could not persist browser error report")
+            return Response(status_code=503)
+        return Response(status_code=204)
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+        # 수집 요청의 거절·한도 초과를 API 오류로 다시 기록하지 않는다.
+        if (
+            scope["path"].removeprefix(scope.get("root_path", ""))
+            == "/api/client-errors"
+        ):
+            response = await self._client_error(Request(scope, receive))
+            response.headers["Cache-Control"] = "no-store"
+            await response(scope, receive, send)
             return
         request = Request(scope)
         status = None
@@ -448,6 +530,10 @@ class UsageMetrics:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = message["status"]
+                if not self.limits.public_mode:
+                    _protect_ui_response(
+                        scope["path"], status, MutableHeaders(scope=message)
+                    )
             await send(message)
 
         try:
@@ -682,6 +768,9 @@ class PublicCacheHeaders:
                 headers = MutableHeaders(scope=message)
                 policy = "no-store"
                 path = scope["path"]
+                if _protect_ui_response(path, message["status"], headers):
+                    await send(message)
+                    return
                 if scope["method"] in ("GET", "HEAD") and message["status"] in (
                     200,
                     206,

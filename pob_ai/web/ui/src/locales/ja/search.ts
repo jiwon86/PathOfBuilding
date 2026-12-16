@@ -2,7 +2,7 @@
 // 다른 언어팩(locales/<lang>/)을 직접 import하지 않는다.
 
 const JA_CHAR_CLASS = "[\\u3040-\\u30FF\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF\\u3005\\u3006]";
-const SPACE_BETWEEN_JA_RE = new RegExp(`(?<=${JA_CHAR_CLASS}) (?=${JA_CHAR_CLASS})`, "g");
+const SPACE_BETWEEN_JA_RE = new RegExp(`(${JA_CHAR_CLASS}) (?=${JA_CHAR_CLASS})`, "g");
 
 /**
  * 일본어 DB·자동완성 검색용 정규화 키를 생성한다.
@@ -27,5 +27,5 @@ export function normalizeJaSearchKey(text: string): string {
     }
   }
   const collapsed = folded.replace(/\s+/g, " ").trim();
-  return collapsed.replace(SPACE_BETWEEN_JA_RE, "");
+  return collapsed.replace(SPACE_BETWEEN_JA_RE, "$1");
 }

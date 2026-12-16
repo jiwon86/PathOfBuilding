@@ -37,7 +37,7 @@ interface Props {
   onUnauthorized: () => void;
   onForbidden: () => void;
   onError: (err: unknown) => void;
-  onSummaryChange?: (summary: AdminUpdateWatchSummary) => void;
+  onSummaryChange?: (summary: AdminUpdateWatchSummary | null) => void;
 }
 
 const STATUS_META: Record<
@@ -114,7 +114,34 @@ function alertKindLabel(kind: string): string {
   return ALERT_KIND_LABELS[kind as AdminUpdateWatchAlertKind] ?? kind;
 }
 
-const GameWatchCard: React.FC<{ data: AdminUpdateWatchGame }> = ({ data }) => {
+function hasGameDetails(data: AdminUpdateWatchGame | undefined): data is AdminUpdateWatchGame {
+  return Boolean(
+    data?.game && typeof data.upstream?.updateAvailable === "boolean" &&
+    data.cdnPatch && data.health && data.overlay?.retiredCandidates &&
+    data.remoteUniques?.tradeMissingSample && data.remoteUniques.repoeMissingSample &&
+    data.patchNotes,
+  );
+}
+
+// 수동 점검과 주기 조회 모두 불완전한 응답을 '최신 정상'으로 해석하지 않는다.
+function watchSummary(data: AdminUpdateWatchResponse | null) {
+  if (
+    !data?.summary || !STATUS_META[data.status]?.label || data.status !== data.summary.status ||
+    !Number.isFinite(data.summary.newAlertCount) || !Number.isFinite(data.summary.attentionCount) ||
+    !data.alerts || !hasGameDetails(data.games?.poe1) || !hasGameDetails(data.games?.poe2)
+  ) return null;
+  return data.summary;
+}
+
+const GameWatchCard: React.FC<{ game: GameId; data?: AdminUpdateWatchGame }> = ({ game, data }) => {
+  if (!hasGameDetails(data)) {
+    return (
+      <article className="admin-panel admin-watch-game-card">
+        <h3 className="admin-watch-h3">{GAME_LABELS[game]}</h3>
+        <p className="admin-watch-inline-err">게임별 점검 결과를 확인할 수 없습니다.</p>
+      </article>
+    );
+  }
   const isPoe2 = data.game === "poe2";
   const up = data.upstream;
   const ru = data.remoteUniques;
@@ -443,6 +470,14 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
     [onUnauthorized, onForbidden, onError],
   );
 
+  const applySnapshot = useCallback((res: AdminUpdateWatchResponse) => {
+    const summary = watchSummary(res);
+    setData(res);
+    setCooldownSec(Math.max(0, Math.ceil(res?.cooldownRemainingSec || 0)));
+    onSummaryChange?.(summary);
+    return summary;
+  }, [onSummaryChange]);
+
   const fetchSnapshot = useCallback(
     async (silent = false) => {
       const seq = ++reqSeqRef.current;
@@ -450,9 +485,8 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
       try {
         const res = await api.adminUpdateWatch();
         if (seq !== reqSeqRef.current) return;
-        setData(res);
-        setCooldownSec(Math.max(0, Math.ceil(res.cooldownRemainingSec || 0)));
-        onSummaryChange?.(res.summary);
+        applySnapshot(res);
+        if (!res?.checking) setActionNotice(null);
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
         handleApiError(err);
@@ -462,7 +496,7 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
         }
       }
     },
-    [handleApiError, onSummaryChange],
+    [handleApiError, applySnapshot],
   );
 
   useEffect(() => {
@@ -493,23 +527,23 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
     setActionNotice(null);
     try {
       const res = await api.adminUpdateWatchCheck();
-      setData(res);
-      setCooldownSec(Math.max(0, Math.ceil(res.cooldownRemainingSec || 0)));
-      onSummaryChange?.(res.summary);
-      if (res.status === "error") {
+      const summary = applySnapshot(res);
+      if (res?.status === "error") {
         setActionNotice({
           tone: "err",
           text: res.lastError || "원격 점검 중 일부 소스에서 오류가 발생했습니다.",
         });
-      } else if (res.summary.newAlertCount > 0) {
+      } else if (!summary || summary.status === "never_run") {
+        setActionNotice({ tone: "warn", text: "원격 점검 결과를 확인할 수 없습니다." });
+      } else if (summary.newAlertCount > 0) {
         setActionNotice({
           tone: "warn",
-          text: `원격 점검 완료 — 새 변경 항목 ${res.summary.newAlertCount}건 감지됨`,
+          text: `원격 점검 완료 — 새 변경 항목 ${summary.newAlertCount}건 감지됨`,
         });
-      } else if (res.summary.attentionCount > 0) {
+      } else if (summary.attentionCount > 0) {
         setActionNotice({
           tone: "warn",
-          text: `원격 점검 완료 — 확인 필요 항목 ${res.summary.attentionCount}건`,
+          text: `원격 점검 완료 — 확인 필요 항목 ${summary.attentionCount}건`,
         });
       } else {
         setActionNotice({
@@ -550,8 +584,8 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
     }
   };
 
-  const sortedAlerts = useMemo<AdminUpdateWatchAlert[]>(() => {
-    if (!data?.alerts?.length) return [];
+  const sortedAlerts = useMemo(() => {
+    if (!data?.alerts) return null;
     const weight = (a: AdminUpdateWatchAlert) =>
       (a.isNew ? 0 : 10) + (a.severity === "error" ? 0 : a.severity === "warn" ? 1 : 2);
     return [...data.alerts].sort((a, b) => weight(a) - weight(b));
@@ -561,7 +595,10 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
     void fetchSnapshot(true);
   }, [fetchSnapshot]);
 
-  const statusMeta = STATUS_META[data?.status ?? "never_run"];
+  const summary = watchSummary(data);
+  const statusMeta = summary
+    ? STATUS_META[summary.status]
+    : { label: "상태 미확인", tone: "is-warn" };
   const isCheckingNow = manualChecking || Boolean(data?.checking);
   const isCheckDisabled = isCheckingNow || cooldownSec > 0;
 
@@ -570,8 +607,8 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
       {/* 0. 운영 서버 수동 배포 · 업스트림 자동화 컨트롤 카드 */}
       <AdminDeployCard
         refreshSeq={refreshSeq}
-        poe2UpdateAvailable={Boolean(data?.games.poe2.upstream.updateAvailable)}
-        poe1UpdateAvailable={Boolean(data?.games.poe1.upstream.updateAvailable)}
+        poe2UpdateAvailable={data?.games?.poe2?.upstream?.updateAvailable}
+        poe1UpdateAvailable={data?.games?.poe1?.upstream?.updateAvailable}
         onUnauthorized={onUnauthorized}
         onForbidden={onForbidden}
         onError={onError}
@@ -592,9 +629,9 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
             <Radar size={18} className="tone-gold" />
             <h2>운영 서버 원격 패치 · 데이터 감시</h2>
             <span className={`admin-watch-pill ${statusMeta.tone}`}>{statusMeta.label}</span>
-            {(data?.summary.newAlertCount ?? 0) > 0 && (
+            {summary && summary.newAlertCount > 0 && (
               <span className="admin-watch-pill is-warn">
-                신규 {fmtNum(data?.summary.newAlertCount)}건
+                신규 {fmtNum(summary.newAlertCount)}건
               </span>
             )}
           </div>
@@ -677,7 +714,7 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
           <h3 className="admin-watch-h3">
             <AlertTriangle size={15} />
             <span>
-              현재 경보 · 확인 항목 ({fmtNum(sortedAlerts.length)}건)
+              현재 경보 · 확인 항목 ({fmtNum(sortedAlerts?.length)}건)
             </span>
           </h3>
           {data?.status === "never_run" && (
@@ -686,7 +723,9 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
             </span>
           )}
         </div>
-        {sortedAlerts.length === 0 ? (
+        {!sortedAlerts || (!summary && sortedAlerts.length === 0) ? (
+          <div className="admin-watch-empty">현재 경보를 확인할 수 없습니다.</div>
+        ) : sortedAlerts.length === 0 ? (
           <div className="admin-watch-empty">
             <CheckCircle2 size={16} className="tone-good" />
             <span>
@@ -711,7 +750,7 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
                       alert.game === "poe2" ? "is-poe2" : "is-poe1"
                     }`}
                   >
-                    {alert.game.toUpperCase()}
+                    {alert.game?.toUpperCase() ?? "-"}
                   </span>
                   <span className={`admin-watch-pill ${severityTone(alert.severity)}`}>
                     {alertKindLabel(alert.kind)}
@@ -739,8 +778,8 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
       {/* 3. PoE 2 / PoE 1 게임별 상세 비교 카드 */}
       {data && (
         <section className="admin-grid-2">
-          <GameWatchCard data={data.games.poe2} />
-          <GameWatchCard data={data.games.poe1} />
+          <GameWatchCard game="poe2" data={data.games?.poe2} />
+          <GameWatchCard game="poe1" data={data.games?.poe1} />
         </section>
       )}
 
@@ -750,10 +789,12 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
           <div className="admin-panel-head">
             <h3 className="admin-watch-h3">
               <Clock size={15} />
-              <span>최근 변경 감지 이력 ({fmtNum(data?.recentEvents?.length ?? 0)}건)</span>
+              <span>최근 변경 감지 이력 ({fmtNum(data?.recentEvents?.length)}건)</span>
             </h3>
           </div>
-          {!data?.recentEvents?.length ? (
+          {!data?.recentEvents ? (
+            <div className="admin-watch-empty">최근 변경 이력을 확인할 수 없습니다.</div>
+          ) : !data.recentEvents.length ? (
             <div className="admin-watch-empty">
               <span>직전 점검 대비 새로 기록된 변경 이력이 아직 없습니다.</span>
             </div>
@@ -768,7 +809,7 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
                         ev.game === "poe2" ? "is-poe2" : "is-poe1"
                       }`}
                     >
-                      {ev.game.toUpperCase()}
+                      {ev.game?.toUpperCase() ?? "-"}
                     </span>
                     <span className={`admin-watch-pill ${severityTone(ev.severity)}`}>
                       {alertKindLabel(ev.kind)}

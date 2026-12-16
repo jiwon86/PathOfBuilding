@@ -33,16 +33,23 @@ function normalizeZoneLabel(parts: Intl.DateTimeFormatPart[]): string {
 function formatLocalHourParts(
   ms: number,
   timeZone?: string,
-): { month: string; day: string; hour: string; minute: string; zone: string } {
-  const fmt = new Intl.DateTimeFormat("en-GB", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZoneName: "shortOffset",
-    ...(timeZone ? { timeZone } : {}),
-  });
+): { month: string; day: string; hour: string; minute: string; zone: string } | null {
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat("en-GB", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+      timeZoneName: "shortOffset",
+      timeZone,
+    });
+  } catch (err) {
+    // 구형 브라우저의 shortOffset 미지원 또는 잘못된 시간대에서 현지 시각을 추측하지 않는다.
+    if (err instanceof RangeError) return null;
+    throw err;
+  }
   const parts = fmt.formatToParts(new Date(ms));
   const pick = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((p) => p.type === type)?.value ?? "";
@@ -71,8 +78,7 @@ export function formatAdminChartTick(
     }
     const ms = parseIsoTimestampMs(trimmed);
     if (ms !== null) {
-      const utc = formatLocalHourParts(ms, "UTC");
-      return `${utc.month}-${utc.day}`;
+      return new Date(ms).toISOString().slice(5, 10);
     }
     return "-";
   }
@@ -80,7 +86,7 @@ export function formatAdminChartTick(
   const ms = parseIsoTimestampMs(trimmed);
   if (ms !== null) {
     const local = formatLocalHourParts(ms, options?.timeZone);
-    return local.hour ? `${local.hour}시` : "-";
+    return local?.hour ? `${local.hour}시` : "-";
   }
   const bare = trimmed.match(BARE_HOUR_RE);
   if (bare) {
@@ -116,6 +122,7 @@ export function formatAdminChartReadout(
   const ms = parseIsoTimestampMs(trimmed);
   if (ms !== null) {
     const local = formatLocalHourParts(ms, options?.timeZone);
+    if (!local) return "-";
     const suffix = local.zone ? ` (${local.zone})` : "";
     return `${local.month}-${local.day} ${local.hour}:${local.minute}${suffix}`;
   }

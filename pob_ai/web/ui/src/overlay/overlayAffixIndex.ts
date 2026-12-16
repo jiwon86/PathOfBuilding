@@ -99,7 +99,7 @@ const VERIFIED_CORE_GROUPS = new Set([
 ]);
 
 const SINGLE_RANGE_RE = /\((-?\d+(?:\.\d+)?)\s*[-–]\s*(-?\d+(?:\.\d+)?)\)/;
-const SINGLE_FIXED_NUM_RE = /(?<![A-Za-z0-9.])([+-]?\d+(?:\.\d+)?)/;
+const FIXED_NUM_RE = /(?:^|[^A-Za-z0-9.])([+-]?\d+(?:\.\d+)?)/g;
 
 function parseSingleStatInterval(statLine: string): { min: number; max: number } | null {
   // 범위 피해(Adds (x-y) to (z-w) ...)나 두 개 이상의 수치가 섞인 줄은 단일 구간 비교 대상에서 제외
@@ -115,10 +115,9 @@ function parseSingleStatInterval(statLine: string): { min: number; max: number }
   if (rangeMatches && rangeMatches.length > 1) return null;
 
   // 고정값 단일 티어(예: "35% increased Movement Speed", "+3 to Level of all Spell Skills")
-  const allNums = statLine.match(/(?<![A-Za-z0-9.])[+-]?\d+(?:\.\d+)?/g);
-  if (!allNums || allNums.length !== 1) return null;
-  const m = SINGLE_FIXED_NUM_RE.exec(statLine);
-  if (!m) return null;
+  const matches = statLine.matchAll(FIXED_NUM_RE);
+  const m = matches.next().value;
+  if (!m || !matches.next().done) return null;
   const v = Math.abs(Number.parseFloat(m[1]));
   if (!Number.isFinite(v)) return null;
   return { min: v, max: v };

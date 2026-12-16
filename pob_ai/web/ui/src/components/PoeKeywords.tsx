@@ -101,7 +101,8 @@ function buildEnMatcher(keywords: Record<string, KeywordEntry>): CompiledMatcher
   if (aliases.length === 0) return { regex: null, aliasToId };
   // 긴 구문을 우선 매칭해 'Heavy Stun'이 'Stun'보다 먼저 잡히도록 정렬
   aliases.sort((a, b) => b.length - a.length);
-  const pattern = `(?<![A-Za-z0-9])(?:${aliases.map(escapeRegExp).join("|")})(?![A-Za-z0-9])`;
+  // 구형 Safari에서도 컴파일되도록 왼쪽 경계는 함께 읽고 용어만 첫 그룹에 담는다.
+  const pattern = `(?:^|[^A-Za-z0-9])(${aliases.map(escapeRegExp).join("|")})(?![A-Za-z0-9])`;
   return { regex: new RegExp(pattern, "gi"), aliasToId };
 }
 
@@ -159,13 +160,14 @@ function buildKoMatcher(
   const branches: string[] = [];
   if (multiTerms.length > 0) {
     // 2자 이상 한국어 용어는 좌측 한글 경계만 체크해 '포위당한'->'포위', '감전된'->'감전'을 자연스럽게 강조
-    branches.push(`(?<![가-힣])(?:${multiTerms.map(escapeRegExp).join("|")})`);
+    branches.push(multiTerms.map(escapeRegExp).join("|"));
   }
   if (singleHangul.length > 0) {
     // 1자 한글 용어(예: 힘)는 양쪽 한글 경계를 모두 확인해 '힘줄'·'경험' 오탐 차단
-    branches.push(`(?<![가-힣])(?:${singleHangul.map(escapeRegExp).join("|")})(?![가-힣])`);
+    branches.push(`(?:${singleHangul.map(escapeRegExp).join("|")})(?![가-힣])`);
   }
-  return { regex: new RegExp(branches.join("|"), "g"), aliasToId, ambiguousToIds };
+  const pattern = `(?:^|[^가-힣])(${branches.join("|")})`;
+  return { regex: new RegExp(pattern, "g"), aliasToId, ambiguousToIds };
 }
 
 // 한국어 매칭 교차 검증 시 불규칙 굴절·변형으로 인한 누락을 막기 위한 영문 보조 변형 테이블
@@ -278,7 +280,7 @@ function buildVerifyEnRegex(entry: KeywordEntry): RegExp | null {
     // 'Ice-Crystal'과 'Ice Crystal' 등 공백·하이픈 표기 차이를 모두 허용
     escapeRegExp(item).replace(/\\-| /g, "[- ]"),
   );
-  return new RegExp(`(?<![A-Za-z0-9])(?:${patternParts.join("|")})(?![A-Za-z0-9])`, "i");
+  return new RegExp(`(?:^|[^A-Za-z0-9])(?:${patternParts.join("|")})(?![A-Za-z0-9])`, "i");
 }
 
 function compileIndex(pack: GameKeywordsPack): CompiledKeywordIndex {
@@ -414,7 +416,7 @@ const KeywordPopupCard: React.FC<{
 
     while ((match = BRACKET_LINK_RE.exec(text)) !== null) {
       if (match.index > last) {
-        nodes.push(text.slice(last, match.index));
+        nodes.push(<span key={keyIdx++}>{text.slice(last, match.index)}</span>);
       }
       const rawId = match[1].trim();
       const display = (match[2] ?? match[1]).trim();
@@ -452,7 +454,7 @@ const KeywordPopupCard: React.FC<{
     }
 
     if (last < text.length) {
-      nodes.push(text.slice(last));
+      nodes.push(<span key={keyIdx}>{text.slice(last)}</span>);
     }
     return nodes;
   };
@@ -688,7 +690,7 @@ function extractMatchedEnIds(enMatcher: CompiledMatcher, sourceEn?: string): Set
   enMatcher.regex.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = enMatcher.regex.exec(sourceEn)) !== null) {
-    const id = enMatcher.aliasToId.get(m[0].toLowerCase());
+    const id = enMatcher.aliasToId.get(m[1].toLowerCase());
     if (id) matched.add(id);
   }
   return matched;
@@ -766,7 +768,8 @@ export const PoeKeywordText: React.FC<{
     let match: RegExpExecArray | null;
 
     while ((match = matcher.regex.exec(text)) !== null) {
-      const matchedText = match[0];
+      const matchedText = match[1];
+      const start = matcher.regex.lastIndex - matchedText.length;
       const lookupKey = matchInKo ? matchedText : matchedText.toLowerCase();
       let id = matcher.aliasToId.get(lookupKey);
 
@@ -792,11 +795,11 @@ export const PoeKeywordText: React.FC<{
       }
       if (!id || id === excludeKeywordId) continue;
 
-      if (match.index > last) {
-        out.push({ text: text.slice(last, match.index) });
+      if (start > last) {
+        out.push({ text: text.slice(last, start) });
       }
       out.push({ text: matchedText, id });
-      last = match.index + matchedText.length;
+      last = matcher.regex.lastIndex;
     }
 
     if (out.length === 0) return null;
@@ -806,7 +809,8 @@ export const PoeKeywordText: React.FC<{
     return out;
   }, [game, index, text, useKo, sourceEn, parseBrackets, excludeKeywordId]);
 
-  if (!segments) return <>{text}</>;
+  // 자동 번역기가 텍스트 노드를 교체해도 사전 로드 후 React가 직접 관리하는 요소를 교체한다.
+  if (!segments) return text ? <span>{text}</span> : null;
 
   return (
     <>
@@ -825,12 +829,10 @@ export const PoeKeywordText: React.FC<{
           >
             {seg.text}
           </button>
-        ) : seg.emphasized ? (
-          <span key={i} className="poe-kw-em">
+        ) : (
+          <span key={i} className={seg.emphasized ? "poe-kw-em" : undefined}>
             {seg.text}
           </span>
-        ) : (
-          <React.Fragment key={i}>{seg.text}</React.Fragment>
         ),
       )}
     </>
