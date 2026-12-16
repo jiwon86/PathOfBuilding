@@ -209,33 +209,43 @@ jobs:
           poe1_conflict="false"
           target_poe2="$PINNED_POE2"
 
-          # 1) CDN 번역 번들 적용 (허용 경로 화이트리스트 검증)
+          # 1) CDN 번역 번들 적용 (PR merge-base 대비 실제 변경 파일만 허용 경로 화이트리스트 검증)
           if [[ "$HAS_CDN" == "true" ]]; then
-            mapfile -t changed_files < <(git diff --name-only HEAD "$CDN_HEAD_SHA")
-            for f in "${changed_files[@]}"; do
-              case "$f" in
-                pob_ai/web/data/i18n/manifest.json|\
-                pob_ai/web/data/i18n/manifest-ja.json|\
-                pob_ai/web/data/i18n/poe1-ko.json.gz|\
-                pob_ai/web/data/i18n/poe2-ko.json.gz|\
-                pob_ai/web/data/i18n/poe1-keywords.json.gz|\
-                pob_ai/web/data/i18n/poe2-keywords.json.gz|\
-                pob_ai/web/data/i18n/poe1-config-i18n.json.gz|\
-                pob_ai/web/data/i18n/poe2-config-i18n.json.gz|\
-                pob_ai/web/data/i18n/poe1-ja.json.gz|\
-                pob_ai/web/data/i18n/poe2-ja.json.gz|\
-                pob_ai/web/data/i18n/poe2-ja-clipboard.json.gz|\
-                pob_ai/web/data/unique_flavour.json.gz)
-                  ;;
-                *)
-                  echo "::error::CDN 번역 PR에 허용되지 않은 파일이 포함되어 자동 머지를 중단합니다: $f"
-                  exit 1
-                  ;;
-              esac
-            done
-            git checkout "$CDN_HEAD_SHA" -- "${changed_files[@]}"
-            applied_cdn="true"
-            echo "CDN 번역 번들 ${#changed_files[@]}개 파일 적용 완료"
+            base_sha="$(git merge-base HEAD "$CDN_HEAD_SHA")"
+            mapfile -t changed_files < <(git diff --name-only "$base_sha" "$CDN_HEAD_SHA")
+            if (( ${#changed_files[@]} == 0 )); then
+              echo "::notice::CDN PR에 반영할 변경 파일이 없어 건너뜁니다."
+            else
+              for f in "${changed_files[@]}"; do
+                case "$f" in
+                  pob_ai/web/data/i18n/manifest.json|\
+                  pob_ai/web/data/i18n/manifest-ja.json|\
+                  pob_ai/web/data/i18n/poe1-ko.json.gz|\
+                  pob_ai/web/data/i18n/poe2-ko.json.gz|\
+                  pob_ai/web/data/i18n/poe1-keywords.json.gz|\
+                  pob_ai/web/data/i18n/poe2-keywords.json.gz|\
+                  pob_ai/web/data/i18n/poe1-config-i18n.json.gz|\
+                  pob_ai/web/data/i18n/poe2-config-i18n.json.gz|\
+                  pob_ai/web/data/i18n/poe1-ja.json.gz|\
+                  pob_ai/web/data/i18n/poe2-ja.json.gz|\
+                  pob_ai/web/data/i18n/poe2-ja-clipboard.json.gz|\
+                  pob_ai/web/data/unique_flavour.json.gz)
+                    ;;
+                  *)
+                    echo "::error::CDN 번역 PR에 허용되지 않은 파일이 포함되어 자동 머지를 중단합니다: $f"
+                    exit 1
+                    ;;
+                esac
+              done
+              # dev 브랜치에서 동일 번역 파일이 더 최신으로 수정되었으면 덮어쓰지 않고 중단
+              if ! git diff --quiet "$base_sha" HEAD -- "${changed_files[@]}"; then
+                echo "::error::dev 브랜치에 더 최신 i18n/flavour 변경이 존재하여 CDN PR 덮어쓰기를 중단합니다."
+                exit 1
+              fi
+              git checkout "$CDN_HEAD_SHA" -- "${changed_files[@]}"
+              applied_cdn="true"
+              echo "CDN 번역 번들 ${#changed_files[@]}개 파일 적용 완료"
+            fi
           fi
 
           # 2) PoB 1 업스트림 병합 시도 (충돌 시 안전하게 abort하고 경고 기록)
