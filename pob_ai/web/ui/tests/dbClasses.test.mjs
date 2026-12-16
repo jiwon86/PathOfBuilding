@@ -441,3 +441,12 @@ test("class screens use no sparkle icons", () => {
     assert.equal(sparkle.test(src), false, rel);
   }
 });
+
+test("classes view provides its own vertical scroll container inside the locked app shell", () => {
+  const css = fs.readFileSync(path.join(UI_ROOT, "src/db/db.css"), "utf8");
+  const pageRule = /\.db-classes-page\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+  const shellRule = /\.db-classes-shell\s*\{([^}]*)\}/.exec(css)?.[1] ?? "";
+  assert.match(pageRule, /overflow-y:\s*auto/);
+  assert.match(pageRule, /min-height:\s*0/);
+  assert.match(shellRule, /flex:\s*0\s+0\s+auto/);
+});

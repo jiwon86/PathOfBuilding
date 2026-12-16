@@ -2,7 +2,17 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, ExternalLink, Network, Search, Shield, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Network,
+  Search,
+  Shield,
+  X,
+} from "lucide-react";
 import { api } from "../api";
 import { getClassAccentRgb, getClassFallbackKo } from "../classEmblems";
 import { AscendancyPortraitBackdrop, ClassPortraitBadge } from "../components/AscendancyPortraitBackdrop";
@@ -92,6 +102,7 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
 
   const classRailRef = useRef<HTMLDivElement>(null);
   const ascStripRef = useRef<HTMLDivElement>(null);
+  const dirSectionRef = useRef<HTMLElement>(null);
 
   const tree = useDbTree(game, index?.treeVersion ?? undefined, true);
   const atlas = useDbResource<TreeAssetManifest>(
@@ -363,6 +374,19 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
     if (!trimmedQuery || searchMatches.activeMatchedIds.size === 0) return base;
     return base.filter((n) => searchMatches.activeMatchedIds.has(n.id));
   }, [visibleView, nodeFilter, trimmedQuery, searchMatches.activeMatchedIds]);
+
+  // 모바일 하단 시트에서 시트를 닫지 않고 이전/다음 노드로 연속 탐색할 목록
+  const sheetNavNodes = useMemo(() => {
+    if (!visibleView) return [];
+    if (selectedNodeId !== null && directoryNodes.some((n) => n.id === selectedNodeId)) {
+      return directoryNodes;
+    }
+    return [...visibleView.notables, ...visibleView.smallNodes];
+  }, [visibleView, directoryNodes, selectedNodeId]);
+
+  const sheetNavIndex = selectedNode
+    ? sheetNavNodes.findIndex((n) => n.id === selectedNode.id)
+    : -1;
 
   const openAscendancy = (slug: string) => {
     navigate(dbPath(game, "classes", slug, navParams));
@@ -762,6 +786,23 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
                     </span>
                   )}
                 </div>
+
+                {compact && (
+                  <button
+                    type="button"
+                    className="db-asc-jump-list-btn"
+                    onClick={() =>
+                      dirSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })
+                    }
+                  >
+                    <ArrowDown size={13} aria-hidden="true" />
+                    {isKo
+                      ? `패시브 목록 바로 보기 (${(visibleView?.notables.length ?? activeAsc.notables.length) + (visibleView?.smallNodes.length ?? activeAsc.smallNodes.length)})`
+                      : lang === "ja"
+                        ? `パッシブ一覧を見る (${(visibleView?.notables.length ?? activeAsc.notables.length) + (visibleView?.smallNodes.length ?? activeAsc.smallNodes.length)})`
+                        : `View Passive List (${(visibleView?.notables.length ?? activeAsc.notables.length) + (visibleView?.smallNodes.length ?? activeAsc.smallNodes.length)})`}
+                  </button>
+                )}
               </div>
             </header>
 
@@ -822,7 +863,11 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
           </div>
 
           {/* 우측 전직 패시브 디렉터리 + 데스크톱 고정 노드 툴팁 (모바일은 하단 시트로 즉시 표시) */}
-          <aside className="db-asc-sidebar" aria-label={isKo ? "어센던시 패시브 목록" : lang === "ja" ? "アセンダンシーパッシブ一覧" : "Ascendancy passives"}>
+          <aside
+            ref={dirSectionRef}
+            className="db-asc-sidebar"
+            aria-label={isKo ? "어센던시 패시브 목록" : lang === "ja" ? "アセンダンシーパッシブ一覧" : "Ascendancy passives"}
+          >
             {!compact && selectedNode && (
               <div className="db-asc-pinned-card">
                 <div className="db-asc-pinned-head">
@@ -925,7 +970,7 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
                       onBlur={() => setHoveredNodeId((prev) => (prev === node.id ? null : prev))}
                       onClick={() => {
                         setSelectedNodeId((prev) => (prev === node.id ? null : node.id));
-                        if (!isDetached) {
+                        if (!isDetached && !compact) {
                           setFocusSignal((prev) => ({ nodeId: node.id, seq: (prev?.seq ?? 0) + 1 }));
                         }
                       }}
@@ -960,26 +1005,32 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
                         )}
                         {statLines.length > 0 ? (
                           <ul className="db-asc-node-stats">
-                            {statLines.slice(0, 2).map((line, i) => (
+                            {statLines.slice(0, compact ? 6 : 2).map((line, i) => (
                               <li key={i}>{line}</li>
                             ))}
-                            {statLines.length > 2 && (
+                            {statLines.length > (compact ? 6 : 2) && (
                               <li className="is-more">
                                 {isKo
-                                  ? `외 ${statLines.length - 2}개 효과`
+                                  ? `외 ${statLines.length - (compact ? 6 : 2)}개 효과`
                                   : lang === "ja"
-                                    ? `ほか ${statLines.length - 2}件`
-                                    : `+${statLines.length - 2} more`}
+                                    ? `ほか ${statLines.length - (compact ? 6 : 2)}件`
+                                    : `+${statLines.length - (compact ? 6 : 2)} more`}
                               </li>
                             )}
                           </ul>
                         ) : node.variantOptions?.length ? (
                           <p className="db-asc-node-sub">
                             {isKo
-                              ? `${node.variantOptions.length}가지 전직 효과 중 선택 (호버 시 전체 확인)`
+                              ? compact
+                                ? `${node.variantOptions.length}가지 전직 효과 중 선택 (탭하여 전체 확인)`
+                                : `${node.variantOptions.length}가지 전직 효과 중 선택 (호버 시 전체 확인)`
                               : lang === "ja"
-                                ? `${node.variantOptions.length}種類の効果から選択（ホバーで詳細表示）`
-                                : `Choose 1 of ${node.variantOptions.length} options (hover for details)`}
+                                ? compact
+                                  ? `${node.variantOptions.length}種類の効果から選択（タップで詳細表示）`
+                                  : `${node.variantOptions.length}種類の効果から選択（ホバーで詳細表示）`
+                                : compact
+                                  ? `Choose 1 of ${node.variantOptions.length} options (tap for details)`
+                                  : `Choose 1 of ${node.variantOptions.length} options (hover for details)`}
                           </p>
                         ) : node.isMultipleChoice ? (
                           <p className="db-asc-node-sub">
@@ -1081,6 +1132,36 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = fal
                   </GrantedSkillChipModeProvider>
                 )}
               </div>
+              {!inlineSkill && sheetNavNodes.length > 1 && sheetNavIndex >= 0 && (
+                <div className="db-asc-sheet-nav">
+                  <button
+                    type="button"
+                    className="db-asc-sheet-nav-btn"
+                    onClick={() => {
+                      const prevIdx =
+                        (sheetNavIndex - 1 + sheetNavNodes.length) % sheetNavNodes.length;
+                      setSelectedNodeId(sheetNavNodes[prevIdx].id);
+                    }}
+                  >
+                    <ChevronLeft size={14} aria-hidden="true" />
+                    {isKo ? "이전" : lang === "ja" ? "前へ" : "Prev"}
+                  </button>
+                  <span className="db-asc-sheet-nav-pos">
+                    {sheetNavIndex + 1} / {sheetNavNodes.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="db-asc-sheet-nav-btn"
+                    onClick={() => {
+                      const nextIdx = (sheetNavIndex + 1) % sheetNavNodes.length;
+                      setSelectedNodeId(sheetNavNodes[nextIdx].id);
+                    }}
+                  >
+                    {isKo ? "다음" : lang === "ja" ? "次へ" : "Next"}
+                    <ChevronRight size={14} aria-hidden="true" />
+                  </button>
+                </div>
+              )}
             </div>
           </div>,
           document.body,

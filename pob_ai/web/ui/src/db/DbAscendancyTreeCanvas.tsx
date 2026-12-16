@@ -631,19 +631,24 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     requestRedraw,
   ]);
 
-  // 포인터 좌표 -> 가장 가까운 노드 히트 테스트
+  // 포인터 좌표 -> 가장 가까운 노드 히트 테스트 (모바일·터치 탭 시 히트 반경 22px로 확대)
   const hitTest = useCallback(
-    (localX: number, localY: number): { node: TreeLayoutNode; sx: number; sy: number; r: number } | null => {
+    (
+      localX: number,
+      localY: number,
+      touchBoost = false,
+    ): { node: TreeLayoutNode; sx: number; sy: number; r: number } | null => {
       const cam = camRef.current;
       const cx = size.w / 2;
       const cy = size.h / 2;
       let best: { node: TreeLayoutNode; sx: number; sy: number; r: number; dist: number } | null = null;
+      const minHitR = touchBoost ? 22 : 14;
 
       for (const item of renderNodes) {
         const sx = (item.node.x - cam.x) * cam.zoom + cx;
         const sy = (item.node.y - cam.y) * cam.zoom + cy;
         const visualR = Math.max(5, item.baseR * cam.zoom);
-        const hitR = Math.max(visualR * Math.min(item.frameMult, 1.35), 14);
+        const hitR = Math.max(visualR * Math.min(item.frameMult, 1.35), minHitR);
         const dist = Math.hypot(localX - sx, localY - sy);
         if (dist <= hitR && (!best || dist < best.dist)) {
           best = { node: item.node, sx, sy, r: visualR, dist };
@@ -768,7 +773,8 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top);
+    const touchBoost = compact || e.pointerType !== "mouse";
+    const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top, touchBoost);
     onSelectNode?.(hit ? hit.node : null);
   };
 
@@ -859,6 +865,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
   const zoomInLabel = lang === "ko" ? "확대" : lang === "ja" ? "拡大" : "Zoom in";
   const zoomOutLabel = lang === "ko" ? "축소" : lang === "ja" ? "縮小" : "Zoom out";
   const resetLabel = lang === "ko" ? "전체 맞추기" : lang === "ja" ? "全体表示" : "Fit tree";
+  const resetShortLabel = lang === "ko" ? "맞춤" : lang === "ja" ? "全体" : "Fit";
   const zoomGroupLabel = lang === "ko" ? "트리 확대·축소 제어" : lang === "ja" ? "ツリー拡大・縮小" : "Tree zoom controls";
   const canvasAriaLabel =
     lang === "ko"
@@ -907,8 +914,15 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
           <button type="button" onClick={() => zoomBy(1 / 1.22)} title={zoomOutLabel} aria-label={zoomOutLabel}>
             <Minus size={16} aria-hidden="true" />
           </button>
-          <button type="button" onClick={resetView} title={resetLabel} aria-label={resetLabel}>
+          <button
+            type="button"
+            className={compact && isZoomed ? "db-asc-reset-pill" : undefined}
+            onClick={resetView}
+            title={resetLabel}
+            aria-label={resetLabel}
+          >
             <Maximize2 size={15} aria-hidden="true" />
+            {compact && isZoomed && <span>{resetShortLabel}</span>}
           </button>
         </div>
 
