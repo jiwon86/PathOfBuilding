@@ -2853,7 +2853,17 @@ export default function GuideDrawerEditor({
                                   <summary>
                                     <span className="gd-editorial-faq-q">Q</span>
                                     <span className="gd-editorial-faq-title">
-                                      {entry.q || t("(질문 미입력)", "(No question)")}
+                                      <GuideRichText
+                                        inline
+                                        text={entry.q || t("(질문 미입력)", "(No question)")}
+                                        game={state.game}
+                                        guideId={activeGuideId}
+                                        stageId={activeStage?.stageId}
+                                        snapshot={activeSnapshot}
+                                        snapshots={doc.snapshots}
+                                        stages={doc.stages}
+                                        treeLayout={treeLayout}
+                                      />
                                     </span>
                                     <FaqSummaryAnchor
                                       answerText={entry.a}

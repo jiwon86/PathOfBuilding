@@ -604,6 +604,16 @@ export default function GuideReaderPage({
   const configCount = activeSnapshot?.configSummary?.length ?? 0;
   const usedPassives = activeSnapshot?.tree?.allocatedIds?.length ?? 0;
   const budgetPassives = activeSnapshot?.tree?.points?.normalBudget ?? 122;
+  const richTextContext = {
+    game: guide.game,
+    guideId: guide.guideId,
+    stageId: activeStage?.stageId,
+    snapshot: activeSnapshot,
+    snapshots: doc.snapshots,
+    stages: doc.stages,
+    treeLayout: effectiveLayout,
+    onFocusEntity: handleFocusEntity,
+  };
 
   const backToGuidesUrl = guideListPath(
     guide.game === "poe1" ? new URLSearchParams({ game: "poe1" }) : undefined,
@@ -1594,13 +1604,17 @@ export default function GuideReaderPage({
                       {doc.audience && (
                         <div className="gd-editorial-meta-item">
                           <dt>{t("추천 대상", "Best For")}</dt>
-                          <dd>{doc.audience}</dd>
+                          <dd>
+                            <GuideRichText inline text={doc.audience} {...richTextContext} />
+                          </dd>
                         </div>
                       )}
                       {doc.requirements && (
                         <div className="gd-editorial-meta-item">
                           <dt>{t("필수 조건 · 예산", "Requirements")}</dt>
-                          <dd>{doc.requirements}</dd>
+                          <dd>
+                            <GuideRichText inline text={doc.requirements} {...richTextContext} />
+                          </dd>
                         </div>
                       )}
                     </dl>
@@ -1811,7 +1825,9 @@ export default function GuideReaderPage({
                           </h3>
                           <ul>
                             {doc.pros.filter(Boolean).map((item, i) => (
-                              <li key={i}>{item}</li>
+                              <li key={i}>
+                                <GuideRichText inline text={item} {...richTextContext} />
+                              </li>
                             ))}
                           </ul>
                         </div>
@@ -1824,7 +1840,9 @@ export default function GuideReaderPage({
                           </h3>
                           <ul>
                             {doc.cons.filter(Boolean).map((item, i) => (
-                              <li key={i}>{item}</li>
+                              <li key={i}>
+                                <GuideRichText inline text={item} {...richTextContext} />
+                              </li>
                             ))}
                           </ul>
                         </div>
@@ -1911,7 +1929,9 @@ export default function GuideReaderPage({
                           <details key={idx} className="gd-editorial-faq-item" open={idx === 0}>
                             <summary>
                               <span className="gd-editorial-faq-q" aria-hidden="true">Q.</span>
-                              <span className="gd-editorial-faq-title">{row.q}</span>
+                              <span className="gd-editorial-faq-title">
+                                <GuideRichText inline text={row.q} {...richTextContext} />
+                              </span>
                               <FaqSummaryAnchor
                                 answerText={row.a}
                                 dbIndex={faqDbIndex.data}
