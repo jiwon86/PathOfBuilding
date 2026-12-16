@@ -1243,17 +1243,29 @@ class Engine:
         return self.call("items.get", slot=slot)
 
     def preview_item(
-        self, raw: str, slot: str | None = None, *, no_input_cache: bool = False
+        self,
+        raw: str,
+        slot: str | None = None,
+        *,
+        no_input_cache: bool = False,
+        for_equip: bool = False,
     ) -> dict[str, Any]:
         """Describe a pasted item and its replacement target without changing the build.
 
         Return the requested or first fitting active slot, all candidate slots, the
         two item summaries and whether other occupied slots depend on this one.
+        With ``for_equip=True``, validate an explicit slot as for equip, including
+        inactive weapon sets, and omit the comparison candidate list.
         Set ``no_input_cache=True`` to keep new modifier lines out of PoB's parser cache.
         """
         return self.call(
             "items.preview",
-            **_without_none(raw=raw, slot=slot, noInputCache=no_input_cache or None),
+            **_without_none(
+                raw=raw,
+                slot=slot,
+                noInputCache=no_input_cache or None,
+                forEquip=for_equip or None,
+            ),
         )
 
     def preview_craft(self, craft: Mapping[str, Any], slot: str) -> dict[str, Any]:

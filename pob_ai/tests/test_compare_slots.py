@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 
 import pytest
 from starlette.testclient import TestClient
@@ -40,6 +42,16 @@ _KOREAN_RUNE_BOOTS = """아이템 종류: 장화
 화염 저항 +14% (룬)
 --------
 화염 저항 +23%"""
+_KOREAN_RUNE_DAGGER = """아이템 종류: 단검
+희귀도: 희귀
+희귀 단검
+출혈 과다 단검
+--------
+홈: S
+--------
+아이템 레벨: 83
+--------
+물리 피해 16% 증가 (룬)"""
 _KOREAN_QUARTERSTAFF = """아이템 종류: 육척봉
 아이템 희귀도: 희귀
 고통 주문
@@ -686,3 +698,123 @@ def test_korean_dual_wield_bloodletting_dagger_compares_both_hands_and_equips(
         slots = {s["name"]: s.get("item") for s in w2.json()["slots"]}
         assert slots["Weapon 1"]["baseName"] == "Bloodletting Dagger"
         assert slots["Weapon 2"]["baseName"] == "Bloodletting Dagger"
+
+
+@_REQUIRES_POE2
+@pytest.mark.skipif(
+    not DbStore().has_game("poe2"), reason="requires the published PoE2 DB bundle"
+)
+def test_inactive_rune_equip_keeps_comparisons_on_active_set(tmp_path: Path) -> None:
+    app = create_app(session_store_dir=tmp_path, item_assets=_artwork(tmp_path))
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/sessions/new",
+            json={
+                "game": "poe2",
+                "className": "Duelist",
+                "ascendancy": "Master at Arms",
+                "level": 90,
+            },
+        )
+        assert created.status_code == 201, created.text
+        route = f"/api/sessions/{created.json()['sessionId']}"
+        items = route + "/items/"
+        raw = _KOREAN_RUNE_DAGGER
+        single = client.post(
+            items + "compare", json={"slot": "Weapon 2 Swap", "itemText": raw}
+        )
+        assert single.status_code == 400 and single.json()["code"] == "invalid_slot"
+        assert single.json()["details"]["candidateSlots"] == ["Weapon 1", "Weapon 2"]
+        multi = client.post(
+            items + "compare-slots", json={"slots": ["Weapon 2 Swap"], "raw": raw}
+        )
+        assert multi.status_code == 200, multi.text
+        (row,) = multi.json()["results"]
+        assert not row["ok"] and row["errorCode"] == "invalid_slot"
+        assert multi.json()["candidateSlots"] == ["Weapon 1", "Weapon 2"]
+
+        third = {"slot": "Weapon 2 Set 3", "raw": raw}
+        locked = client.post(items + "equip", json=third)
+        assert locked.status_code == 400 and locked.json()["code"] == "invalid_argument"
+        for slot, active_set in (
+            ("Weapon 2 Swap", 1),
+            ("Weapon 2", 2),
+            ("Weapon 2 Set 3", 2),
+        ):
+            if slot == "Weapon 2":
+                switched = client.patch(
+                    route + "/character", json={"activeWeaponSet": 2}
+                )
+                assert switched.status_code == 200, switched.text
+            elif slot == "Weapon 2 Set 3":
+                unlocked = client.post(route + "/tree/allocate", json={"nodeId": 50042})
+                assert unlocked.status_code == 200, unlocked.text
+            equipped = client.post(items + "equip", json={"slot": slot, "raw": raw})
+            assert equipped.status_code == 200, equipped.text
+            state = equipped.json()
+            assert state["summary"]["activeWeaponSet"] == active_set
+            entry = next(s for s in state["slots"] if s["name"] == slot)
+            assert not entry["active"]
+            assert entry["item"]["runes"] == ["Iron Rune"]
+            assert "16% increased Physical Damage" in entry["item"]["runeModifiers"]
+
+        # 비활성 슬롯에서도 룬 복원에 실패한 입력은 원래 장비를 바꾸면 안 된다.
+        bad = client.post(
+            items + "equip", json={"slot": "Weapon 2", "raw": raw.replace("16%", "99%")}
+        )
+        assert bad.status_code == 400 and "룬" in bad.json()["error"]
+        assert client.get(route).json()["history"] == state["history"]
+
+
+@_REQUIRES_POE2
+def test_equip_slot_rejection_explains_offhand_and_logs_only_known_slot(
+    tmp_path: Path,
+) -> None:
+    app = create_app(session_store_dir=tmp_path, item_assets=_artwork(tmp_path))
+    with TestClient(app) as client:
+        session = client.post("/api/sessions/new", json={"game": "poe2"}).json()
+        url = f"/api/sessions/{session['sessionId']}/items/equip"
+        raw = "Rarity: RARE\nPrivateClipboardName\nBloodletting Dagger"
+        for main, reason, allowed in (
+            ("Withered Wand", "off_hand_gear_only", ["Focus", "Sceptre", "Shield"]),
+            ("Zealot Greathammer", "giants_blood_required", []),
+        ):
+            equipped = client.post(
+                url, json={"slot": "Weapon 1", "raw": "Rarity: NORMAL\n" + main}
+            )
+            assert equipped.status_code == 200, equipped.text
+            rejected = client.post(url, json={"slot": "Weapon 2", "raw": raw})
+            assert (
+                rejected.status_code == 400
+                and rejected.json()["code"] == "invalid_slot"
+            )
+            assert rejected.json()["details"] == {
+                "slot": "Weapon 2",
+                "itemType": "Dagger",
+                "mainHandSlot": "Weapon 1",
+                "reasonCode": reason,
+                "allowedItemTypes": allowed,
+                "canDualWield": False,
+                "giantsBlood": False,
+            }
+        wrong = client.post(url, json={"slot": "Boots", "raw": raw})
+        assert wrong.json()["details"] == {"slot": "Boots", "itemType": "Dagger"}
+        unknown = client.post(url, json={"slot": "PrivateSlot", "raw": raw})
+        assert unknown.status_code == 400
+        malformed = client.post(
+            url, json={"slot": "Weapon 2 Swap", "raw": "Rarity: NORMAL\nPrivateBadBase"}
+        )
+        assert malformed.json()["code"] == "invalid_item_base"
+
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT code, message, detail_json FROM error_logs WHERE feature = 'item_equip' ORDER BY id"
+        ).fetchall()
+    assert "Private" not in str(rows)
+    assert [
+        json.loads(detail) for code, _, detail in rows if code == "invalid_slot"
+    ] == [{"slot": "Weapon 2"}, {"slot": "Weapon 2"}, {"slot": "Boots"}]
+    assert any(
+        code == "invalid_item_base" and json.loads(detail) == {"slot": "Weapon 2 Swap"}
+        for code, _, detail in rows
+    )

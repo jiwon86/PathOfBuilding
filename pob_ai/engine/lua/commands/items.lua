@@ -223,7 +223,17 @@ end
 local function itemForSlot(itemsTab, slotName, params)
 	local item = itemspec.createForEquip(params)
 	if not itemsTab:IsItemValidForSlot(item, slotName) then
-		support.fail("invalid_slot", "a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot")
+		local details = { slot = slotName, itemType = item.type }
+		if offhand.isOffHand(slotName) then
+			-- 활성 세트가 아닌 경우에도 대상 슬롯과 같은 세트의 주무기를 기준으로 설명한다.
+			local meta = offhand.meta(slotName)
+			details.mainHandSlot = meta.mainHandSlot
+			details.reasonCode = meta.reasonCode
+			details.allowedItemTypes = meta.allowedItemTypes
+			details.canDualWield = meta.canDualWield
+			details.giantsBlood = meta.giantsBlood
+		end
+		support.fail("invalid_slot", "a " .. tostring(item.type) .. " (" .. item.name .. ") cannot go into the " .. slotName .. " slot", details)
 	end
 	return item
 end
@@ -232,8 +242,10 @@ end
 commands["items.preview"] = function(params)
 	local itemsTab = support.requireBuild().itemsTab
 	local item, selected, candidates, slots
-	if support.optional(params, "craft", "table") then
-		-- A craft targets an explicit equip slot, even on an inactive weapon set.
+	local forEquip = support.optional(params, "forEquip", "boolean", false)
+	if forEquip then support.required(params, "raw", "string") end
+	if support.optional(params, "craft", "table") or forEquip then
+		-- 제작과 장착 전 검증은 items.equip과 같은 슬롯 검사를 거친다. 비교에만 활성 후보가 필요하다.
 		local slot = requireSlot(support.required(params, "slot", "string"))
 		item = itemForSlot(itemsTab, slot.slotName, params)
 		slots = describeSlots(itemsTab)

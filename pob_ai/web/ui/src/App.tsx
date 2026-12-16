@@ -3878,7 +3878,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
 
             {activeTab !== "tree" && (
               <div className="tab-body">
-                <SectionErrorBoundary name={activeTab} resetKey={activeTab}>
+                <SectionErrorBoundary name={activeTab} resetKey={`${state.sessionId}:${activeTab}`}>
                   <Suspense
                     fallback={
                       <PobLoadMask

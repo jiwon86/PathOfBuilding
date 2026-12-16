@@ -170,3 +170,62 @@ test("formatErrorDiagnostic은 클립보드 원문이나 한글 배너 문구 �
   assert.equal(diag, "HTTP 400 code=item_normalization_blocked trace=tr-safe1 block=ambiguous_mod copy=advanced");
   assert.doesNotMatch(diag ?? "", /생명력/);
 });
+
+test("invalid_slot은 보조무기 reasonCode·허용 유형·후보 슬롯을 한/영으로 정확히 안내한다", () => {
+  const offhandOnlyKo = formatApiError(
+    new ApiError("a Dagger (X) cannot go into the Weapon 2 slot", 400, "invalid_slot", {
+      slot: "Weapon 2",
+      itemType: "Dagger",
+      mainHandSlot: "Weapon 1",
+      reasonCode: "off_hand_gear_only",
+      allowedItemTypes: ["Focus", "Sceptre", "Shield"],
+    }),
+    true,
+  );
+  assert.match(offhandOnlyKo, /보조무기/);
+  assert.match(offhandOnlyKo, /집중구, 셉터, 방패/);
+  assert.doesNotMatch(offhandOnlyKo, /cannot go into/);
+
+  const twoHandKo = formatApiError(
+    new ApiError("a Dagger (X) cannot go into the Weapon 2 slot", 400, "invalid_slot", {
+      slot: "Weapon 2",
+      itemType: "Dagger",
+      mainHandSlot: "Weapon 1",
+      reasonCode: "two_handed_main_hand",
+      allowedItemTypes: [],
+    }),
+    true,
+  );
+  assert.match(twoHandKo, /양손 무기/);
+
+  const giantsBloodKo = formatApiError(
+    new ApiError("a Dagger (X) cannot go into the Weapon 2 slot", 400, "invalid_slot", {
+      slot: "Weapon 2",
+      itemType: "Dagger",
+      mainHandSlot: "Weapon 1",
+      reasonCode: "giants_blood_required",
+      allowedItemTypes: [],
+    }),
+    true,
+  );
+  assert.match(giantsBloodKo, /거인의 피/);
+
+  const candidatesEn = formatApiError(
+    new ApiError("Choose an active slot that accepts this item", 400, "invalid_slot", {
+      candidateSlots: ["Weapon 1", "Weapon 2"],
+    }),
+    false,
+  );
+  assert.match(candidatesEn, /Weapon 1, Weapon 2/);
+  assert.doesNotMatch(candidatesEn, /[가-힣]/);
+
+  const genericSlotKo = formatApiError(
+    new ApiError("a Spear (X) cannot go into the Weapon 2 slot", 400, "invalid_slot", {
+      slot: "Weapon 2",
+      itemType: "Spear",
+    }),
+    true,
+  );
+  assert.match(genericSlotKo, /창/);
+  assert.match(genericSlotKo, /보조무기/);
+});

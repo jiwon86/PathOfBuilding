@@ -119,7 +119,7 @@ def test_invalid_reports_do_not_create_logs(tmp_path: Path) -> None:
         )
         assert (
             client.post(
-                ENDPOINT, headers=headers, content=iter([b" " * 256, b" "])
+                ENDPOINT, headers=headers, content=iter([b" " * 512, b" "])
             ).status_code
             == 413
         )

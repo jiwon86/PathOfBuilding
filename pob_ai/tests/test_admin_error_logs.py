@@ -22,6 +22,7 @@ from pob_ai.web.admin_error_logs import (
     EmptyWeaponSwapTracker,
     audit_session_rows_for_anomalies,
     detect_import_anomalies,
+    parse_client_error_report,
     sanitize_detail,
     sanitize_log_path,
     snapshot_forensics,
@@ -1204,3 +1205,180 @@ def test_item_base_rejection_and_tree_engine_failure_are_distinct(
     assert tree[:2] == ("server_error", "engine_internal_error")
     assert json.loads(tree[3])["traceId"] == failed.json()["traceId"]
     assert "Private" not in str(tree)
+
+
+# 프론트엔드 AppErrorBoundary와 합의한 선택 분류값. 서버 허용 목록과 정확히 같아야 한다.
+_AGREED_REASONS = (
+    "read_of_nullish",
+    "not_a_function",
+    "not_iterable",
+    "invalid_hook",
+    "dom_mutation",
+    "chunk_load",
+    "dialog_api",
+    "other",
+)
+_AGREED_COMPONENTS = (
+    "ItemsTab",
+    "PoeItemTooltip",
+    "PoeRuneTooltip",
+    "ItemCompareModal",
+    "TabDetailSurface",
+    "SlotSilhouette",
+    "TreeTab",
+    "SkillsTab",
+    "CombatConfigTab",
+    "SinAdvisorPanel",
+    "BuildOverview",
+    "GuideEditor",
+    "DbView",
+    "AdminView",
+    "App",
+    "Other",
+)
+_CLIENT_REPORT = {
+    "kind": "ui_render_error",
+    "boundary": "section:items",
+    "name": "TypeError",
+    "path": "/b/:id",
+}
+
+
+def _client_error_rows(tmp_path: Path) -> list[tuple[str, str, dict[str, Any]]]:
+    with closing(sqlite3.connect(tmp_path / "analytics.sqlite3")) as db:
+        rows = db.execute(
+            "SELECT code, message, detail_json FROM error_logs"
+            " WHERE category = 'client_error' ORDER BY id"
+        ).fetchall()
+    return [(code, message, json.loads(detail)) for code, message, detail in rows]
+
+
+def test_client_error_report_accepts_every_agreed_reason_and_component() -> None:
+    assert parse_client_error_report(dict(_CLIENT_REPORT)) == _CLIENT_REPORT
+    for reason in _AGREED_REASONS:
+        body = dict(_CLIENT_REPORT, reason=reason)
+        assert parse_client_error_report(body) == body
+    for component in _AGREED_COMPONENTS:
+        body = dict(_CLIENT_REPORT, component=component)
+        assert parse_client_error_report(body) == body
+    both = dict(_CLIENT_REPORT, name="PrivateError", reason="other", component="App")
+    # 선택 키가 있어도 사용자 정의 예외 이름은 계속 OtherError로 바뀐다.
+    assert parse_client_error_report(both) == dict(both, name="OtherError")
+
+
+def test_client_error_report_rejects_unlisted_reason_component_and_keys() -> None:
+    for body in (
+        dict(_CLIENT_REPORT, reason="Cannot read properties of undefined"),
+        dict(_CLIENT_REPORT, reason="at ItemsTab (https://pobagent.com/a.js:1:2)"),
+        dict(_CLIENT_REPORT, reason="Other"),
+        dict(_CLIENT_REPORT, reason=""),
+        dict(_CLIENT_REPORT, reason=None),
+        dict(_CLIENT_REPORT, reason=["other"]),
+        dict(_CLIENT_REPORT, component="itemstab"),
+        dict(_CLIENT_REPORT, component="private-user@example.com"),
+        dict(_CLIENT_REPORT, component=1),
+        dict(_CLIENT_REPORT, reason="other", message="private-message"),
+        dict(_CLIENT_REPORT, component="App", componentStack="private-stack"),
+        {key: _CLIENT_REPORT[key] for key in ("kind", "boundary", "name")}
+        | {"reason": "other"},
+    ):
+        assert parse_client_error_report(body) is None, body
+
+
+def test_client_error_endpoint_keeps_four_key_reports(tmp_path: Path) -> None:
+    with TestClient(
+        create_app(session_store_dir=tmp_path),
+        base_url=ORIGIN,
+        headers={"Origin": ORIGIN},
+    ) as client:
+        assert client.post("/api/client-errors", json=_CLIENT_REPORT).status_code == 204
+    assert _client_error_rows(tmp_path) == [
+        (
+            "ui_render_error",
+            "화면 렌더링 오류 (section:items, TypeError)",
+            {"boundary": "section:items", "name": "TypeError"},
+        )
+    ]
+
+
+def test_client_error_endpoint_records_reason_and_component(tmp_path: Path) -> None:
+    # 모든 필드가 가장 긴 정상 보고도 본문 상한 안에 들어가야 한다.
+    longest = {
+        "kind": "chunk_load_error",
+        "boundary": "section:granted-skill-tooltip",
+        "name": "A" * 40,
+        "path": "/overlay/pair",
+        "reason": max(_AGREED_REASONS, key=len),
+        "component": max(_AGREED_COMPONENTS, key=len),
+    }
+    reports = (
+        dict(_CLIENT_REPORT, reason="read_of_nullish", component="PoeItemTooltip"),
+        dict(_CLIENT_REPORT, boundary="section:skills", reason="dialog_api"),
+        longest,
+    )
+    with TestClient(
+        create_app(session_store_dir=tmp_path),
+        base_url=ORIGIN,
+        headers={"Origin": ORIGIN},
+    ) as client:
+        for body in reports:
+            assert client.post("/api/client-errors", json=body).status_code == 204
+    full, reason_only, long_row = _client_error_rows(tmp_path)
+    assert full == (
+        "ui_render_error",
+        "화면 렌더링 오류 (section:items, TypeError, read_of_nullish, PoeItemTooltip)",
+        {
+            "boundary": "section:items",
+            "name": "TypeError",
+            "reason": "read_of_nullish",
+            "component": "PoeItemTooltip",
+        },
+    )
+    assert reason_only[1] == "화면 렌더링 오류 (section:skills, TypeError, dialog_api)"
+    assert reason_only[2] == {
+        "boundary": "section:skills",
+        "name": "TypeError",
+        "reason": "dialog_api",
+    }
+    assert long_row[0] == "chunk_load_error"
+    assert long_row[2] == {
+        "boundary": longest["boundary"],
+        "name": "OtherError",
+        "reason": longest["reason"],
+        "component": longest["component"],
+    }
+
+
+def test_client_error_endpoint_rejects_free_text_without_logging(
+    tmp_path: Path,
+) -> None:
+    with TestClient(
+        create_app(session_store_dir=tmp_path),
+        base_url=ORIGIN,
+        headers={"Origin": ORIGIN},
+    ) as client:
+        for body in (
+            dict(_CLIENT_REPORT, reason="private-message: x is undefined"),
+            dict(_CLIENT_REPORT, component="private-user@example.com"),
+            dict(_CLIENT_REPORT, reason=None, component="ItemsTab"),
+            dict(_CLIENT_REPORT, reason="other", stack="private-stack"),
+        ):
+            response = client.post("/api/client-errors", json=body)
+            assert response.status_code == 400 and "private-" not in response.text
+    assert AnalyticsStore(tmp_path).query_error_logs()["total"] == 0
+
+
+def test_client_error_endpoint_body_limit_is_512_bytes(tmp_path: Path) -> None:
+    compact = json.dumps(_CLIENT_REPORT, separators=(",", ":")).encode()
+    # JSON 공백으로 정확히 512바이트를 채운 정상 보고는 받고, 1바이트 넘치면 거절한다.
+    at_limit = compact[:-1] + b" " * (512 - len(compact)) + b"}"
+    assert len(at_limit) == 512
+    with TestClient(
+        create_app(session_store_dir=tmp_path),
+        base_url=ORIGIN,
+        headers={"Origin": ORIGIN, "Content-Type": "application/json"},
+    ) as client:
+        assert client.post("/api/client-errors", content=at_limit).status_code == 204
+        over = at_limit[:-1] + b" }"
+        assert client.post("/api/client-errors", content=over).status_code == 413
+    assert len(_client_error_rows(tmp_path)) == 1

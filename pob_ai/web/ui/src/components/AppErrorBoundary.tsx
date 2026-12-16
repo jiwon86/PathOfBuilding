@@ -34,21 +34,27 @@ export interface ClientUiErrorMeta {
   isChunk?: boolean;
 }
 
-const SAFE_ERROR_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
+import {
+  CLIENT_ERROR_COMPONENTS,
+  CLIENT_ERROR_REASONS,
+  classifyClientErrorReason,
+  extractSafeComponentName,
+  sanitizeTelemetryPagePath,
+  type ClientErrorComponent,
+  type ClientErrorReason,
+} from "../clientErrorTelemetry";
 
-/** 공유·세션·사용자 식별자를 제거한 페이지 경로 범주만 반환한다. */
-export function sanitizeTelemetryPagePath(rawPathname: string): string {
-  const path = (rawPathname || "/").split("?")[0].trim() || "/";
-  if (path === "/") return "/";
-  if (path === "/b" || path.startsWith("/b/")) return "/b/:id";
-  if (path === "/g" || path.startsWith("/g/")) return "/g/:id";
-  if (path === "/db" || path.startsWith("/db/")) return "/db";
-  if (path === "/guides" || path.startsWith("/guides/")) return "/guides";
-  if (path === "/download" || path.startsWith("/download/")) return "/download";
-  if (path === "/admin" || path.startsWith("/admin/")) return "/admin";
-  if (path === "/overlay/pair" || path.startsWith("/overlay/pair/")) return "/overlay/pair";
-  return "/other";
-}
+export {
+  CLIENT_ERROR_COMPONENTS,
+  CLIENT_ERROR_REASONS,
+  classifyClientErrorReason,
+  extractSafeComponentName,
+  sanitizeTelemetryPagePath,
+  type ClientErrorComponent,
+  type ClientErrorReason,
+};
+
+const SAFE_ERROR_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
 
 function sanitizeErrorName(raw: unknown): string {
   if (typeof raw === "string") {
@@ -61,7 +67,7 @@ function sanitizeErrorName(raw: unknown): string {
 /**
  * ErrorBoundary가 포착한 프론트엔드 크래시를 서버(/api/client-errors)로 fire-and-forget 전송한다.
  * 프라이버시 보호를 위해 원문 message·스택·viewport·세션 ID는 전송하지 않고
- * 고정된 kind·boundary·오류 타입명·페이지 범주만 30초 중복 제거 후 보낸다.
+ * 고정된 kind·boundary·오류 타입명·페이지 범주·열거형 원인·허용 컴포넌트명만 30초 중복 제거 후 보낸다.
  */
 export function reportClientUiError(error: Error, meta: ClientUiErrorMeta): void {
   if (typeof window === "undefined") return;
@@ -70,7 +76,9 @@ export function reportClientUiError(error: Error, meta: ClientUiErrorMeta): void
     const boundary = meta.boundary.slice(0, 64);
     const name = sanitizeErrorName(error.name);
     const path = sanitizeTelemetryPagePath(window.location.pathname || "/");
-    const sig = `${kind}|${boundary}|${name}|${path}`;
+    const reason = classifyClientErrorReason(error, Boolean(meta.isChunk));
+    const component = extractSafeComponentName(meta.componentStack);
+    const sig = `${kind}|${boundary}|${name}|${reason}|${component}|${path}`;
     const now = Date.now();
     const prevAt = REPORTED_SIGNATURES.get(sig);
     if (prevAt !== undefined && now - prevAt < REPORT_DEDUP_MS) {
@@ -87,6 +95,8 @@ export function reportClientUiError(error: Error, meta: ClientUiErrorMeta): void
       boundary,
       name,
       path,
+      reason,
+      component,
     });
 
     if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {

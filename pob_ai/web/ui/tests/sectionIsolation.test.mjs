@@ -4,6 +4,11 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  classifyClientErrorReason,
+  extractSafeComponentName,
+  sanitizeTelemetryPagePath,
+} from "../src/clientErrorTelemetry.ts";
 
 const UI_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => readFileSync(path.join(UI_ROOT, rel), "utf8");
@@ -35,7 +40,10 @@ function sectionNames(source) {
 
 test("App.tsx는 지연 로드하는 하위 앱·탭·모달마다 고정 이름의 섹션 경계를 둔다", () => {
   assert.deepEqual(sectionNames(appTsx).sort(), [...APP_SECTIONS].sort());
-  assert.match(appTsx, /<SectionErrorBoundary name=\{activeTab\} resetKey=\{activeTab\}>/);
+  assert.match(
+    appTsx,
+    /<SectionErrorBoundary[\s\S]*?name=\{activeTab\}[\s\S]*?resetKey=\{`\$\{state\.sessionId\}:\$\{activeTab\}`\}/,
+  );
   // 섹션 경계 밖에 남은 Suspense가 없어야 한다: 모든 Suspense 바로 앞 줄이 경계를 연다.
   const lines = appTsx.split("\n");
   lines.forEach((line, i) => {
@@ -90,4 +98,46 @@ test("동행 스프라이트를 받지 못하면 실패를 붙잡아 두지 않�
   assert.match(sinTsx, /\(err: unknown\) => \{[\s\S]*?companionSpritePromise = null;\s*throw err;/);
   assert.doesNotMatch(sinTsx, /void loadCompanionSprites\(\)\.then\(\(loaded\) => \{/);
   assert.match(sinTsx, /companionSprites\?\.\[displayedMood\] \?\? sinPortraitSmUrl/);
+});
+
+test("클라이언트 오류 텔레메트리 분류기는 원문·스택을 노출하지 않고 허용 열거형만 반환한다", () => {
+  assert.equal(
+    classifyClientErrorReason(new TypeError("Cannot read properties of undefined (reading 'implicits')")),
+    "read_of_nullish",
+  );
+  assert.equal(
+    classifyClientErrorReason(new TypeError("dialog.showModal is not a function")),
+    "dialog_api",
+  );
+  assert.equal(
+    classifyClientErrorReason(new TypeError("foo.bar is not a function")),
+    "not_a_function",
+  );
+  assert.equal(
+    classifyClientErrorReason(new TypeError("slots is not iterable")),
+    "not_iterable",
+  );
+  assert.equal(
+    classifyClientErrorReason(new Error("Rendered more hooks than during the previous render.")),
+    "invalid_hook",
+  );
+  const notFound = new Error("Failed to execute 'removeChild' on 'Node'");
+  notFound.name = "NotFoundError";
+  assert.equal(classifyClientErrorReason(notFound), "dom_mutation");
+  assert.equal(
+    classifyClientErrorReason(new TypeError("Failed to fetch dynamically imported module"), false),
+    "chunk_load",
+  );
+  assert.equal(classifyClientErrorReason(new Error("secret user build name")), "other");
+
+  const stack = [
+    "    at UnknownPrivateWidget (https://pobagent.com/assets/index.js:1:2)",
+    "    at PoeItemTooltip (https://pobagent.com/assets/items.js:10:20)",
+    "    at ItemsTab (https://pobagent.com/assets/items.js:30:40)",
+    "    at App (https://pobagent.com/assets/index.js:50:60)",
+  ].join("\n");
+  assert.equal(extractSafeComponentName(stack), "PoeItemTooltip");
+  assert.equal(extractSafeComponentName("    at SecretName (x.js:1:1)"), "Other");
+  assert.equal(extractSafeComponentName(undefined), "Other");
+  assert.equal(sanitizeTelemetryPagePath("/b/abc123?secret=1"), "/b/:id");
 });

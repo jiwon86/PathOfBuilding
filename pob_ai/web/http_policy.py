@@ -477,7 +477,8 @@ class UsageMetrics:
         ):
             return Response(status_code=415)
         try:
-            body = await read_json_body(request, limit=256, reject_duplicate_keys=True)
+            # 선택 키(reason·component)를 포함한 최대 정상 보고는 약 200바이트다.
+            body = await read_json_body(request, limit=512, reject_duplicate_keys=True)
         except JsonBodyError as exc:
             return Response(status_code=exc.status_code)
         report = parse_client_error_report(body)
@@ -490,6 +491,12 @@ class UsageMetrics:
             if report["kind"] == "chunk_load_error"
             else "화면 렌더링 오류"
         )
+        # 허용 목록을 통과한 분류값만 남긴다. 선택 키는 보낸 경우에만 기록한다.
+        detail = {
+            key: report[key]
+            for key in ("boundary", "name", "reason", "component")
+            if key in report
+        }
         try:
             await asyncio.to_thread(
                 self.store.record_error_log,
@@ -501,8 +508,8 @@ class UsageMetrics:
                 country=self.limits.country(request),
                 client_kind=client_kind,
                 app_version=app_version,
-                message=f"{summary} ({report['boundary']}, {report['name']})",
-                detail={"boundary": report["boundary"], "name": report["name"]},
+                message=f"{summary} ({', '.join(detail.values())})",
+                detail=detail,
             )
         except (sqlite3.Error, OSError, ValueError):
             _LOG.exception("Could not persist browser error report")

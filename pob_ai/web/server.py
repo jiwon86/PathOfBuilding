@@ -522,6 +522,17 @@ def _normalization_error(normalization: dict[str, Any]) -> JSONResponse | None:
     )
 
 
+def _item_slot_log_detail(slot: str | None) -> dict[str, str]:
+    # 슬롯도 요청자가 입력한 값이므로 정해진 장비 슬롯 이름만 로그에 남긴다.
+    if slot and re.fullmatch(
+        r"Helmet|Body Armour|Gloves|Boots|Amulet|Belt|Ring [1-3]|"
+        r"Weapon [12](?: Swap| Set 3)?|Flask [1-5]|Charm [1-3]",
+        slot,
+    ):
+        return {"slot": slot}
+    return {}
+
+
 def _normalization_log_detail(
     normalization: dict[str, Any], *, slot: str | None = None
 ) -> dict[str, Any]:
@@ -537,12 +548,7 @@ def _normalization_log_detail(
     }
     if reason := normalization.get("reasonCode"):
         detail["reasonCode"] = reason
-    if slot and re.fullmatch(
-        r"Helmet|Body Armour|Gloves|Boots|Amulet|Belt|Ring [1-3]|"
-        r"Weapon [12](?: Swap| Set 3)?|Flask [1-5]|Charm [1-3]",
-        slot,
-    ):
-        detail["slot"] = slot
+    detail.update(_item_slot_log_detail(slot))
     return detail
 
 
@@ -3231,6 +3237,7 @@ def create_app(
 
     async def equip_item_ep(request: Request) -> JSONResponse:
         session: WebSession | None = None
+        slot: str | None = None
         is_craft = False
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
@@ -3274,7 +3281,9 @@ def create_app(
             def apply(engine: Engine) -> dict[str, Any]:
                 raw = submitted_raw
                 if raw is not None and rune_lines:
-                    preview = engine.preview_item(raw, slot, no_input_cache=True)
+                    preview = engine.preview_item(
+                        raw, slot, no_input_cache=True, for_equip=True
+                    )
                     verify_clipboard_runes(rune_lines, preview["item"])
                 anoint = body.get("anoint")
                 if anoint is not None and all(
@@ -3327,6 +3336,10 @@ def create_app(
                 game=session.game if session is not None else None,
                 feature="item_equip",
                 session_id=request.path_params.get("sid"),
+                detail=_item_slot_log_detail(slot)
+                if isinstance(exc, EngineCommandError)
+                and exc.code in {"invalid_slot", "invalid_item"}
+                else None,
             )
 
     async def unequip_item_ep(request: Request) -> JSONResponse:

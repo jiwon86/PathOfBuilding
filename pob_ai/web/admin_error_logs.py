@@ -76,6 +76,47 @@ _UI_BOUNDARIES = frozenset(
         "section:guide-reader-tab",
     }
 )
+# 브라우저가 오류 메시지 원문 대신 보내는 원인 분류. 프론트엔드 AppErrorBoundary와 같은 목록이어야 한다.
+_UI_ERROR_REASONS = frozenset(
+    {
+        "read_of_nullish",
+        "not_a_function",
+        "not_iterable",
+        "invalid_hook",
+        "dom_mutation",
+        "chunk_load",
+        "dialog_api",
+        "other",
+    }
+)
+# 컴포넌트 스택 원문 대신 보내는 오류 위치 이름. 대소문자까지 정확히 일치해야 한다.
+_UI_ERROR_COMPONENTS = frozenset(
+    {
+        "ItemsTab",
+        "PoeItemTooltip",
+        "PoeRuneTooltip",
+        "ItemCompareModal",
+        "TabDetailSurface",
+        "SlotSilhouette",
+        "TreeTab",
+        "SkillsTab",
+        "CombatConfigTab",
+        "SinAdvisorPanel",
+        "BuildOverview",
+        "GuideEditor",
+        "DbView",
+        "AdminView",
+        "App",
+        "Other",
+    }
+)
+_REQUIRED_REPORT_KEYS = frozenset({"kind", "boundary", "name", "path"})
+# 선택 키는 없어도 되지만, 보내면 허용 목록 안의 값이어야 한다(구 브라우저는 필수 키 4개만 보낸다).
+_OPTIONAL_REPORT_VALUES: Mapping[str, frozenset[str]] = {
+    "reason": _UI_ERROR_REASONS,
+    "component": _UI_ERROR_COMPONENTS,
+}
+_ALLOWED_REPORT_KEYS = _REQUIRED_REPORT_KEYS | frozenset(_OPTIONAL_REPORT_VALUES)
 
 # 민감정보·원시 빌드 데이터 유출 방지를 위한 키 차단 목록(소문자 비교)
 _SENSITIVE_DETAIL_KEYS = frozenset(
@@ -137,8 +178,13 @@ def parse_client_error_report(body: object) -> dict[str, str] | None:
     """클라이언트가 오류 분류 외에 임의의 로그 필드나 식별자를 주입하지 못하게 한다."""
     if (
         not isinstance(body, dict)
-        or body.keys() != {"kind", "boundary", "name", "path"}
+        or not _REQUIRED_REPORT_KEYS <= set(body)
+        or not set(body) <= _ALLOWED_REPORT_KEYS
         or not all(isinstance(value, str) for value in body.values())
+        or any(
+            key in body and body[key] not in allowed
+            for key, allowed in _OPTIONAL_REPORT_VALUES.items()
+        )
         or body["kind"] not in ("chunk_load_error", "ui_render_error")
         or body["boundary"] not in _UI_BOUNDARIES
         or body["path"] not in _UI_PAGES

@@ -27,13 +27,15 @@ export interface SectionErrorBoundaryProps {
 interface SectionErrorBoundaryState {
   error: Error | null;
   retryNonce: number;
+  copied: boolean;
 }
 
-function detectKo(): boolean {
+type UiLang = "ko" | "ja" | "en";
+
+function detectLang(): UiLang {
   try {
     const saved = window.localStorage.getItem("pob_ai_lang");
-    if (saved === "ko") return true;
-    if (saved === "en" || saved === "ja") return false;
+    if (saved === "ko" || saved === "ja" || saved === "en") return saved;
   } catch {
     // 스토리지 접근 불가 시 브라우저 언어 사용
   }
@@ -42,20 +44,27 @@ function detectKo(): boolean {
       Array.isArray(navigator.languages) && navigator.languages.length > 0
         ? navigator.languages
         : [navigator.language];
-    return langs.some((loc) => typeof loc === "string" && loc.toLowerCase().startsWith("ko"));
+    for (const loc of langs) {
+      if (typeof loc !== "string") continue;
+      const lower = loc.toLowerCase();
+      if (lower.startsWith("ko")) return "ko";
+      if (lower.startsWith("ja")) return "ja";
+      if (lower.startsWith("en")) return "en";
+    }
   } catch {
-    return true;
+    return "ko";
   }
+  return "ko";
 }
 
 export class SectionErrorBoundary extends React.Component<
   SectionErrorBoundaryProps,
   SectionErrorBoundaryState
 > {
-  state: SectionErrorBoundaryState = { error: null, retryNonce: 0 };
+  state: SectionErrorBoundaryState = { error: null, retryNonce: 0, copied: false };
 
   static getDerivedStateFromError(error: unknown): Partial<SectionErrorBoundaryState> {
-    return { error: normalizeThrownError(error) };
+    return { error: normalizeThrownError(error), copied: false };
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
@@ -70,12 +79,12 @@ export class SectionErrorBoundary extends React.Component<
 
   componentDidUpdate(prevProps: SectionErrorBoundaryProps): void {
     if (this.state.error !== null && prevProps.resetKey !== this.props.resetKey) {
-      this.setState({ error: null });
+      this.setState({ error: null, copied: false });
     }
   }
 
   private handleRetry = () => {
-    this.setState((prev) => ({ error: null, retryNonce: prev.retryNonce + 1 }));
+    this.setState((prev) => ({ error: null, retryNonce: prev.retryNonce + 1, copied: false }));
   };
 
   private handleReload = () => {
@@ -84,12 +93,25 @@ export class SectionErrorBoundary extends React.Component<
   };
 
   private handleDismiss = () => {
-    this.setState({ error: null });
+    this.setState({ error: null, copied: false });
     this.props.onDismiss?.();
   };
 
+  private handleCopy = () => {
+    const { error } = this.state;
+    if (!error || typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
+    // 사용자 식별자나 빌드 원문 없이 섹션명과 오류 요약만 복사한다.
+    const summary = `section:${this.props.name} | ${error.name || "Error"}: ${error.message || ""}`.trim();
+    void navigator.clipboard
+      .writeText(summary)
+      .then(() => this.setState({ copied: true }))
+      .catch(() => {
+        // 클립보드 권한 거부 시 조용히 무시한다.
+      });
+  };
+
   render(): React.ReactNode {
-    const { error, retryNonce } = this.state;
+    const { error, retryNonce, copied } = this.state;
     if (!error) {
       // retryNonce 변화 시 하위 트리를 깨끗하게 재마운트해 일시적 상태 오류를 복구한다.
       return retryNonce > 0 ? (
@@ -106,8 +128,50 @@ export class SectionErrorBoundary extends React.Component<
       return this.props.fallback;
     }
 
-    const isKo = detectKo();
+    const lang = detectLang();
     const isChunk = isChunkLoadError(error) || isChunkReloadInProgress();
+    const copy =
+      lang === "ko"
+        ? {
+            chunkTitle: "이 영역의 최신 리소스를 불러오지 못했습니다",
+            renderTitle: "이 영역을 표시하는 중 일시적인 오류가 발생했습니다",
+            chunkBody:
+              "새 버전 배포 직후이거나 네트워크가 일시적으로 불안정합니다. 새로고침하면 바로 복구됩니다.",
+            renderBody:
+              "작업 중인 빌드와 다른 탭(패시브 트리·스킬·계산)은 그대로 사용할 수 있습니다. 다시 시도하거나 새로고침해 주세요.",
+            retry: "다시 시도",
+            reload: "새로고침",
+            close: "닫기",
+            copyDetail: copied ? "복사됨" : "오류 정보 복사",
+            details: "오류 상세 보기",
+          }
+        : lang === "ja"
+          ? {
+              chunkTitle: "この領域の最新リソースを読み込めませんでした",
+              renderTitle: "この領域の表示中に一時的なエラーが発生しました",
+              chunkBody:
+                "新バージョン公開直後かネットワークが一時的に不安定です。再読み込みすると復旧します。",
+              renderBody:
+                "作業中のビルドと他のタブ（パッシブツリー・スキル・計算）はそのまま利用できます。再試行または再読み込みしてください。",
+              retry: "再試行",
+              reload: "再読み込み",
+              close: "閉じる",
+              copyDetail: copied ? "コピー済み" : "エラー情報をコピー",
+              details: "エラー詳細を表示",
+            }
+          : {
+              chunkTitle: "Failed to load the latest view module",
+              renderTitle: "A temporary error occurred in this section",
+              chunkBody:
+                "A recent update or brief network issue interrupted loading. Refreshing will restore this view.",
+              renderBody:
+                "Your build and other tabs remain intact and usable. Try again or reload the page.",
+              retry: "Retry",
+              reload: "Reload",
+              close: "Close",
+              copyDetail: copied ? "Copied" : "Copy details",
+              details: "Technical details",
+            };
     const card = (
       <div
         className="section-error-card"
@@ -128,22 +192,10 @@ export class SectionErrorBoundary extends React.Component<
         }}
       >
         <strong style={{ fontSize: 14, color: "#f3d796" }}>
-          {isChunk
-            ? isKo
-              ? "이 영역의 최신 리소스를 불러오지 못했습니다"
-              : "Failed to load the latest view module"
-            : isKo
-              ? "이 영역을 표시하는 중 일시적인 오류가 발생했습니다"
-              : "A temporary error occurred in this section"}
+          {isChunk ? copy.chunkTitle : copy.renderTitle}
         </strong>
         <p style={{ margin: 0, fontSize: 12.5, color: "#b6ae9f", lineHeight: 1.45 }}>
-          {isChunk
-            ? isKo
-              ? "새 버전 배포 직후이거나 네트워크가 일시적으로 불안정합니다. 새로고침하면 바로 복구됩니다."
-              : "A recent update or brief network issue interrupted loading. Refreshing will restore this view."
-            : isKo
-              ? "다른 탭과 작업 중인 빌드는 그대로 유지됩니다. 다시 시도하거나 페이지를 새로고침해 주세요."
-              : "Your build and other tabs remain intact. Try again or reload the page."}
+          {isChunk ? copy.chunkBody : copy.renderBody}
         </p>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           {!isChunk && (
@@ -152,7 +204,7 @@ export class SectionErrorBoundary extends React.Component<
               className="app-error-btn is-primary"
               onClick={this.handleRetry}
             >
-              {isKo ? "다시 시도" : "Retry"}
+              {copy.retry}
             </button>
           )}
           <button
@@ -160,21 +212,26 @@ export class SectionErrorBoundary extends React.Component<
             className={isChunk ? "app-error-btn is-primary" : "app-error-btn"}
             onClick={this.handleReload}
           >
-            {isKo ? "새로고침" : "Reload"}
+            {copy.reload}
           </button>
+          {error.message && (
+            <button type="button" className="app-error-btn" onClick={this.handleCopy}>
+              {copy.copyDetail}
+            </button>
+          )}
           {this.props.onDismiss && (
             <button
               type="button"
               className="app-error-btn"
               onClick={this.handleDismiss}
             >
-              {isKo ? "닫기" : "Close"}
+              {copy.close}
             </button>
           )}
         </div>
         {error.message && (
           <details className="app-error-detail">
-            <summary>{isKo ? "오류 상세 보기" : "Technical details"}</summary>
+            <summary>{copy.details}</summary>
             <pre>{`${error.name || "Error"}: ${error.message}`}</pre>
           </details>
         )}

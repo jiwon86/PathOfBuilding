@@ -361,6 +361,135 @@ function formatProviderUrlError(
     : "Invalid external build URL format. Please check the public PoB share link or code.";
 }
 
+const SLOT_LABELS_KO: Record<string, string> = {
+  "Weapon 1": "주무기",
+  "Weapon 2": "보조무기",
+  "Weapon 1 Swap": "교체 주무기",
+  "Weapon 2 Swap": "교체 보조무기",
+  "Weapon 1 Set 3": "무기 세트 III 주무기",
+  "Weapon 2 Set 3": "무기 세트 III 보조무기",
+  Helmet: "투구",
+  "Body Armour": "갑옷",
+  Gloves: "장갑",
+  Boots: "장화",
+  Amulet: "목걸이",
+  "Ring 1": "반지 1",
+  "Ring 2": "반지 2",
+  Belt: "허리띠",
+  "Flask 1": "플라스크 1",
+  "Flask 2": "플라스크 2",
+  "Flask 3": "플라스크 3",
+  "Flask 4": "플라스크 4",
+  "Flask 5": "플라스크 5",
+  "Charm 1": "호신부 1",
+  "Charm 2": "호신부 2",
+  "Charm 3": "호신부 3",
+};
+
+const ITEM_TYPE_LABELS_KO: Record<string, string> = {
+  Focus: "집중구",
+  Sceptre: "셉터",
+  Shield: "방패",
+  Buckler: "버클러",
+  Quiver: "화살통",
+  Dagger: "단검",
+  Claw: "클로",
+  Wand: "마법봉",
+  Spear: "창",
+  Flail: "도리깨",
+  Staff: "지팡이",
+  Quarterstaff: "육척봉",
+  Bow: "활",
+  Crossbow: "석궁",
+  Talisman: "부적",
+  "One Handed Sword": "한손 검",
+  "One Handed Axe": "한손 도끼",
+  "One Handed Mace": "한손 철퇴",
+  "Two Handed Sword": "양손 검",
+  "Two Handed Axe": "양손 도끼",
+  "Two Handed Mace": "양손 철퇴",
+  Sword: "검",
+  Axe: "도끼",
+  Mace: "철퇴",
+  Helmet: "투구",
+  "Body Armour": "갑옷",
+  Gloves: "장갑",
+  Boots: "장화",
+  Amulet: "목걸이",
+  Ring: "반지",
+  Belt: "허리띠",
+  Jewel: "주얼",
+  Flask: "플라스크",
+  Charm: "호신부",
+};
+
+function labelSlot(slot: string, isKo: boolean): string {
+  return isKo ? (SLOT_LABELS_KO[slot] ?? slot) : slot;
+}
+
+function labelItemType(itemType: string, isKo: boolean): string {
+  return isKo ? (ITEM_TYPE_LABELS_KO[itemType] ?? itemType) : itemType;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+}
+
+/** 슬롯 장착 거절(invalid_slot)의 구조화 근거를 사용자 언어로 정확히 안내한다. */
+function formatInvalidSlotError(err: ApiError, isKo: boolean): string {
+  const details = err.details ?? {};
+  const reasonCode = typeof details.reasonCode === "string" ? details.reasonCode : "";
+  const slot = typeof details.slot === "string" ? details.slot : "";
+  const mainHandSlot = typeof details.mainHandSlot === "string" ? details.mainHandSlot : "";
+  const itemType = typeof details.itemType === "string" ? details.itemType : "";
+  const allowedTypes = stringArray(details.allowedItemTypes);
+  const candidateSlots = stringArray(details.candidateSlots);
+
+  if (reasonCode === "two_handed_main_hand") {
+    const mainLabel = mainHandSlot ? labelSlot(mainHandSlot, isKo) : isKo ? "주무기" : "the main hand";
+    const offLabel = slot ? labelSlot(slot, isKo) : isKo ? "보조무기" : "the off-hand";
+    return isKo
+      ? `${mainLabel}에 양손 무기가 장착되어 있어 ${offLabel} 슬롯에는 장착할 수 없습니다.`
+      : `${mainLabel} holds a two-handed weapon, so nothing can be equipped in ${offLabel}.`;
+  }
+  if (reasonCode === "giants_blood_required") {
+    const offLabel = slot ? labelSlot(slot, isKo) : isKo ? "보조무기" : "the off-hand";
+    return isKo
+      ? `양손 무기 옆 ${offLabel} 슬롯에 무기를 장착하려면 '거인의 피(Giant's Blood)' 키스톤이 필요합니다.`
+      : `Equipping a weapon in ${offLabel} alongside a two-handed weapon requires the Giant's Blood keystone.`;
+  }
+  if (reasonCode === "off_hand_gear_only" && allowedTypes.length > 0) {
+    const offLabel = slot ? labelSlot(slot, isKo) : isKo ? "보조무기" : "the off-hand";
+    const allowedText = allowedTypes.map((t) => labelItemType(t, isKo)).join(", ");
+    return isKo
+      ? `현재 주무기 조합에서는 ${offLabel} 슬롯에 ${allowedText}만 장착할 수 있습니다.`
+      : `With the current main-hand weapon, ${offLabel} accepts only: ${allowedText}.`;
+  }
+  if (reasonCode === "weapon_set_locked") {
+    return isKo
+      ? "무기 세트 III가 잠겨 있어 장착할 수 없습니다. '다재다능한 대가' 패시브 노드를 먼저 할당해 주세요."
+      : "Weapon Set III is locked. Allocate the Manifold Master passive first.";
+  }
+  if (candidateSlots.length > 0) {
+    const slotsText = candidateSlots.map((s) => labelSlot(s, isKo)).join(", ");
+    return isKo
+      ? `선택한 슬롯에는 장착할 수 없습니다. 장착 가능한 슬롯: ${slotsText}`
+      : `Cannot equip in this slot. Compatible slots: ${slotsText}`;
+  }
+  if (slot && itemType) {
+    const slotText = labelSlot(slot, isKo);
+    const typeText = labelItemType(itemType, isKo);
+    return isKo
+      ? `${typeText} 아이템은 ${slotText} 슬롯에 장착할 수 없습니다. 주무기 조합과 슬롯을 확인해 주세요.`
+      : `A ${typeText} cannot be equipped in the ${slotText} slot. Check your main-hand weapon and slot.`;
+  }
+  return isKo
+    ? "이 아이템은 선택한 슬롯에 장착할 수 없습니다. 슬롯과 주무기 조합을 확인해 주세요."
+    : "This item cannot be equipped in the selected slot. Check the slot and main-hand weapon compatibility.";
+}
+
 export function formatApiError(err: unknown, isKo: boolean): string {
   if (err instanceof ApiError) {
     const waitSec =
@@ -565,6 +694,9 @@ export function formatApiError(err: unknown, isKo: boolean): string {
       return isKo
         ? "빌드 세션을 찾을 수 없거나 만료되었습니다."
         : "Build session not found or expired.";
+    }
+    if (err.code === "invalid_slot") {
+      return formatInvalidSlotError(err, isKo);
     }
     if (err.code === "invalid_input") {
       // 한국어 모드에서는 룬 검증·시세 입력 등 서버가 제공한 안전한 한국어 상세 안내를 그대로 보존한다.
