@@ -36,8 +36,9 @@ def use_interval(arguments: Mapping[str, Any]) -> float | None:
 GOAL_SCHEMA: dict[str, Any] = {
     "type": "object",
     "description": (
-        "Defaults to CombinedDPS × TotalEHP^0.5 with resistance, attribute and sustain floors. "
-        "Max-hit weight uses physical and weakest elemental hit; movement uses effective speed."
+        "Defaults to CombinedDPS × TotalEHP^0.25 × (Physical × weakest elemental max hit)^0.125 "
+        "(total defence exponent 0.5) with resistance, attribute and sustain floors. "
+        "Pass max_hit_weight: 0 for pure TotalEHP; movement_weight uses effective speed."
     ),
     "additionalProperties": False,
     "patternProperties": {
@@ -105,16 +106,32 @@ def goal_from_spec(
     spec = spec or {}
     if default is not None and not spec:
         return default
+    # 명시적 maximize 교체 시 max_hit_weight가 없으면 0.0을 유지하고,
+    # 일반 균형 목표에서는 None을 넘겨 balanced_goal의 기본 방어 양분(TotalEHP + 최대 피격)을 적용한다.
+    explicit_maximize = "maximize" in spec
+    keep_default_objective = (
+        default is not None
+        and not explicit_maximize
+        and not any(
+            key in spec for key in ("defence", "defence_weight", "max_hit_weight")
+        )
+    )
+    resolved_max_hit: float | None
+    if keep_default_objective:
+        assert default is not None
+        resolved_max_hit = default.max_hit_weight
+    elif explicit_maximize:
+        resolved_max_hit = spec.get("max_hit_weight", 0.0)
+    else:
+        resolved_max_hit = spec.get("max_hit_weight")
+
     base = balanced_goal(
         offence=spec.get(
             "offence", next(iter(default.maximize)) if default else "CombinedDPS"
         ),
         defence=spec.get("defence", "TotalEHP"),
         defence_weight=spec.get("defence_weight", 0.5),
-        max_hit_weight=spec.get(
-            "max_hit_weight",
-            default.max_hit_weight if default and not spec.get("maximize") else 0.0,
-        ),
+        max_hit_weight=resolved_max_hit,
         min_phys_max_hit=spec.get("min_phys_max_hit", 0.0),
         min_ele_max_hit=spec.get("min_ele_max_hit", 0.0),
         min_chaos_max_hit=spec.get("min_chaos_max_hit", 0.0),
@@ -165,13 +182,36 @@ def goal_from_spec(
             )
         requirements[requirement.label] = requirement
 
-    maximize = dict(spec.get("maximize") or base.maximize)
-    if spec.get("movement_weight"):
-        maximize["EffectiveMovementSpeedMod"] = spec["movement_weight"]
+    if explicit_maximize:
+        maximize = dict(spec["maximize"])
+    elif keep_default_objective:
+        # 기본 Goal에 require/without 등만 덧붙일 때 기존 방어 가중치 양분을 그대로 보존한다.
+        assert default is not None
+        maximize = dict(default.maximize)
+        if "offence" in spec:
+            old_offence = next(iter(default.maximize))
+            if spec["offence"] != old_offence:
+                weight = maximize.pop(old_offence)
+                if spec["offence"] in maximize:
+                    raise ToolError(
+                        f"goal.offence '{spec['offence']}' conflicts with an existing objective stat; "
+                        "use goal.maximize or specify goal.defence explicitly"
+                    )
+                maximize = {spec["offence"]: weight, **maximize}
+    else:
+        maximize = dict(base.maximize)
+    if "movement_weight" in spec:
+        if spec["movement_weight"]:
+            maximize["EffectiveMovementSpeedMod"] = spec["movement_weight"]
+        elif not explicit_maximize:
+            # 기본 Goal에 있던 이동 가중치를 명시적 movement_weight=0으로 해제할 수 있게 한다.
+            maximize.pop("EffectiveMovementSpeedMod", None)
     return Goal(
         maximize=maximize,
         requirements=tuple(requirements.values()),
-        max_hit_weight=base.max_hit_weight,
+        max_hit_weight=default.max_hit_weight
+        if keep_default_objective and default is not None
+        else base.max_hit_weight,
         use_interval_sec=use_interval(spec)
         or (default.use_interval_sec if default is not None else None),
     )
@@ -196,7 +236,45 @@ def describe_goal(goal: Goal) -> dict[str, Any]:
     }
 
 
-def check_stats(goal: Goal, reported: Iterable[str]) -> None:
+# 주 스킬이 장비 부족 등으로 비활성화될 때 PoB가 출력을 생략하는 비용·흡수 지표.
+_DISABLED_SKILL_OMITTED_STATS = frozenset(
+    {
+        "ESCost",
+        "ESPerSecondCost",
+        "ManaCost",
+        "ManaPerSecondCost",
+        "LifeCost",
+        "LifePerSecondCost",
+        "EnergyShieldLeechGainRate",
+        "LifeLeechGainRate",
+        "ManaLeechGainRate",
+    }
+)
+_EQUIPMENT_DISABLE_KEYWORDS = (
+    "weapon",
+    "shield",
+    "quiver",
+    "bow",
+    "staff",
+    "wand",
+    "mace",
+    "sword",
+    "axe",
+    "dagger",
+    "claw",
+    "spear",
+    "crossbow",
+    "flail",
+    "unarmed",
+)
+
+
+def check_stats(
+    goal: Goal,
+    reported: Iterable[str],
+    *,
+    main_skill: Mapping[str, Any] | None = None,
+) -> None:
     """Refuse a goal that names stats Path of Building does not report for the build.
 
     A misspelt stat counts as zero without any sign of it, so it is caught here. Requirement stats PoB
@@ -205,12 +283,37 @@ def check_stats(goal: Goal, reported: Iterable[str]) -> None:
     damages itself): ``Goal.required_stats`` leaves those out.
     """
     known = set(reported)
-    for name in goal.required_stats:
-        if name in known or name.startswith("Req"):
-            continue
-        close = difflib.get_close_matches(name, known, n=4)
-        hint = f"; close names: {close}" if close else ""
-        raise ToolError(
-            f"Path of Building reports no stat named '{name}' for this build{hint}. "
-            "Use get_stats with a query to find the name."
+    missing = [
+        name
+        for name in goal.required_stats
+        if name not in known and not name.startswith("Req")
+    ]
+    if not missing:
+        return
+    # 오타(비활성 스킬 생략 목록 밖의 미존재 스탯)는 비활성 여부와 무관하게 우선 거절한다.
+    unexplained = [
+        name for name in missing if name not in _DISABLED_SKILL_OMITTED_STATS
+    ]
+    if not unexplained and main_skill and main_skill.get("disabled"):
+        # 무기·방패 제한 스킬이 비활성화되면 PoB가 ESCost 등 스킬 비용 지표를 생략한다.
+        # Life 전용 목표 등 정상 경로는 보존하고, 비용 누락으로 막힌 경우에만 명확한 사유를 안내한다.
+        skill_name = main_skill.get("name") or "the main skill"
+        reason = main_skill.get("disableReason") or "it cannot be used as configured"
+        needs_gear = any(word in reason.lower() for word in _EQUIPMENT_DISABLE_KEYWORDS)
+        hint = (
+            " Equip compatible starter gear with equip_item "
+            "(pass pin=false so searches can upgrade it)."
+            if needs_gear
+            else ""
         )
+        raise ToolError(
+            f"Main skill '{skill_name}' is disabled ({reason}), so Path of Building "
+            f"does not calculate its damage or skill costs.{hint}"
+        )
+    name = unexplained[0] if unexplained else missing[0]
+    close = difflib.get_close_matches(name, known, n=4)
+    hint = f"; close names: {close}" if close else ""
+    raise ToolError(
+        f"Path of Building reports no stat named '{name}' for this build{hint}. "
+        "Use get_stats with a query to find the name."
+    )

@@ -125,7 +125,7 @@ def _groups(
 def _overview(session: BuildSession) -> dict[str, Any]:
     """Where a build stands after a change: its skill, the key numbers, what PoB says."""
     engine = session.engine
-    evaluation = engine.evaluate(DAMAGE_STATS)
+    evaluation = engine.evaluate((*DAMAGE_STATS, "TotalDotDPS"))
     summary = engine.summary()
     skills = engine.get_skills()
     main_skill = evaluation["mainSkill"]
@@ -148,14 +148,29 @@ def _overview(session: BuildSession) -> dict[str, Any]:
     }
     if metric in evaluation["stats"]:
         overview["stats"][metric] = rounded(evaluation["stats"][metric])
-    if main_skill.get("disabled") or not evaluation["stats"].get(metric):
+    dot_dps = evaluation["stats"].get("TotalDotDPS", 0)
+    if main_skill.get("disabled"):
         reason = main_skill.get("disableReason")
         overview["note"] = (
             "The main skill deals no damage as the build stands"
             + (f": {reason}." if reason else ".")
-            + " A skill that needs a weapon type shows this until one is equipped (equip_item), and"
-            " a search cannot start from a build without damage."
+            + " A skill that needs a weapon or off-hand type shows this until compatible gear is equipped "
+            "(use equip_item with pin=false for a temporary starter item so searches can upgrade it), "
+            "and a search cannot start from a build without damage."
         )
+    elif not evaluation["stats"].get(metric):
+        if dot_dps and dot_dps > 0:
+            # Incinerate 등 비타격 지속피해 스킬은 CombinedDPS가 0이고 TotalDotDPS만 보고된다.
+            overview["stats"]["TotalDotDPS"] = rounded(dot_dps)
+            overview["note"] = (
+                f"The default metric ({metric}) is 0 for this skill, while TotalDotDPS is "
+                f"{rounded(dot_dps)}. Pass goal.offence='TotalDotDPS' when searching."
+            )
+        else:
+            overview["note"] = (
+                "The main skill deals no damage as the build stands; "
+                "a search cannot start from a build without damage."
+            )
     return overview
 
 
@@ -593,8 +608,10 @@ def tools(context: Context) -> list[Tool]:
             name="equip_item",
             description=(
                 "Equip a unique, raw item text, or structured rare craft in a slot. The slot is "
-                "pinned by default so searches keep it. Supports PoE2 runes/rune_sockets, "
-                "anoints, variants, unique_roll and omitting explicit lines (`without`)."
+                "pinned by default so searches keep it; pass pin=false for a temporary starter item "
+                "(e.g. a weapon for a weapon-restricted skill) that searches should replace. "
+                "Supports PoE2 runes/rune_sockets, anoints, variants, unique_roll and omitting "
+                "explicit lines (`without`)."
             ),
             input_schema=schema(
                 {
@@ -661,7 +678,13 @@ def tools(context: Context) -> list[Tool]:
                         "type": "boolean",
                         "description": "Set flask or charm active checkbox on equip.",
                     },
-                    "pin": {"type": "boolean", "description": "Default true."},
+                    "pin": {
+                        "type": "boolean",
+                        "description": (
+                            "Default true (keeps item during searches). Pass false for temporary "
+                            "starter gear that searches should upgrade."
+                        ),
+                    },
                 },
                 required=["slot"],
             ),

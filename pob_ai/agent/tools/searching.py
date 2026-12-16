@@ -169,6 +169,20 @@ def _kept_slots(
     return set(pinned) | holders
 
 
+def _tree_horizon(game: str, quick: bool) -> int:
+    """How many points away the tree search judges notables with their paths.
+
+    PoE 2의 노터블 묶음은 서로 멀어서, 가까운 소형 노드가 계속 개선으로 잡히는 동안 6칸 밖의
+    목적지는 한 번도 평가되지 않았다. 장비로 저항을 채운 90레벨 시드의 실측(2026-12-16)에서
+    정제 8회 기준 Spark 95.8k→164.1k, Titan 101.3k→109.8k(horizon 6→12)였고 16은 12와 같은
+    결과에 시간만 더 들었다. 정제 2회에서도 12가 9보다 3~21% 나았고 시간은 0.5~1.6초 더 들었다.
+    PoE 1은 9와 12의 결과가 엇갈려 그대로 둔다.
+    """
+    if game == "poe2":
+        return 12
+    return 4 if quick else 6
+
+
 def _options(
     session: BuildSession, arguments: dict[str, Any], steering: Steering
 ) -> BuildSearchOptions:
@@ -184,7 +198,7 @@ def _options(
         honest=arguments.get("honest", True),
         pinned_flasks=frozenset(session.pinned_slots),
         tree=TreeSearchOptions(
-            horizon=4 if quick else 6,
+            horizon=_tree_horizon(getattr(session.engine, "game", "poe1"), quick),
             refinements=2 if quick else 8,
             allow_unsupported=include_unmodelled,
             locked=frozenset(session.pinned_passives),
@@ -370,7 +384,8 @@ def tools(context: Context) -> list[Tool]:
             if "goal" in arguments
             else session.goal or balanced_goal()
         )
-        check_stats(goal, session.engine.evaluate("all")["stats"])
+        evaluation = session.engine.evaluate("all")
+        check_stats(goal, evaluation["stats"], main_skill=evaluation["mainSkill"])
         survey = synthesize_synergies(
             session.engine,
             goal,
@@ -473,10 +488,11 @@ def tools(context: Context) -> list[Tool]:
             goal = goal_from_spec(
                 spec, default=default_improve_goal(engine) if upgrade else None
             )
-        known = engine.evaluate("all")["stats"]
+        evaluation = engine.evaluate("all")
+        known = dict(evaluation["stats"])
         if upgrade:
             known.update(engine.evaluate(goal.required_stats)["stats"])
-        check_stats(goal, known)
+        check_stats(goal, known, main_skill=evaluation["mainSkill"])
         planning = session
         if matrix:
             # 가져온 전직의 고정 슬롯과 패시브가 새 클래스의 검색 공간을 제한하지 않게 한다.

@@ -49,6 +49,59 @@ def equipped(engine: Engine) -> dict[str, dict]:
     }
 
 
+@pytest.mark.parametrize("all_variants", [False, True])
+def test_poe2_kalandra_can_copy_a_rare_but_is_not_chosen_to_copy_a_unique(
+    poe2_engine: Engine, all_variants: bool
+) -> None:
+    engine = poe2_engine
+    engine.new_build()
+    engine.set_class("Witch", "Blood Mage")
+    engine.set_level(90)
+    engine.set_skills([{"gems": [{"name": "Spark", "level": 1}]}])
+    mirror = "Kalandra's Touch"
+    options = GearSearchOptions(
+        slots=("Ring 2",),
+        rounds=1,
+        rares=None,
+        all_variants=all_variants,
+        excluded_uniques=frozenset(
+            r["title"] for r in engine.uniques(slot="Ring 2") if r["title"] != mirror
+        ),
+    )
+    engine.equip("Ring 1", unique="Blistering Bond")
+    copied = engine.what_if(
+        [{"item": {"slot": "Ring 2", "unique": mirror}}], stats=LIFE.stats
+    )["results"][0]["stats"]
+    assert LIFE.fitness(copied) > fitness(engine, LIFE)
+    assert not search_gear(engine, LIFE, options).moves
+    assert "Ring 2" not in equipped(engine)
+
+    engine.equip(
+        "Ring 1", raw="Rarity: Rare\nLoop\nRuby Ring\nImplicits: 0\n+50 to maximum Life"
+    )
+    assert search_gear(engine, LIFE, options).moves
+    assert equipped(engine)["Ring 2"]["title"] == mirror
+
+
+def test_poe2_search_does_not_add_a_unique_opposite_a_worn_kalandra(
+    poe2_engine: Engine,
+) -> None:
+    engine = poe2_engine
+    engine.new_build()
+    engine.set_class("Witch", "Blood Mage")
+    engine.set_level(90)
+    engine.equip("Ring 2", unique="Kalandra's Touch")
+    options = GearSearchOptions(
+        slots=("Ring 1",),
+        rares=None,
+        uniques=False,
+        allow_unsupported=True,
+        candidates=({"unique": "Blistering Bond"},),
+    )
+    assert not search_gear(engine, LIFE, options).moves
+    assert equipped(engine)["Ring 2"]["title"] == "Kalandra's Touch"
+
+
 def test_rare_is_composed_affix_by_affix_for_the_goal(engine: Engine) -> None:
     arc_witch(engine)
     quality = RareQuality(tier=1, prefixes=2, suffixes=1)

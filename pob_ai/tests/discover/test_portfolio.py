@@ -2,11 +2,13 @@ import pytest
 
 from pob_ai.discover import Archetype, DiscoverError, PortfolioOptions, run_portfolio
 from pob_ai.engine import Engine
+from pob_ai.validate import REFUND_UTILITY_STATS, passive_utility_losses
 from pob_ai.search import (
     BuildSearchOptions,
     GearSearchOptions,
     Goal,
     SupportSearchOptions,
+    TreeSearchOptions,
 )
 
 
@@ -164,3 +166,55 @@ def test_gear_optimisation_keeps_a_delivery_hypothesis_working(witch: Engine) ->
         witch.import_code(stage.build.code)
         assert witch.get_item("Body Armour")["item"]["baseName"] == base
     assert "Spell Totem" in witch.get_skills(applied_supports=True)["appliedSupports"]
+
+
+def test_finalist_can_refund_passives_taken_during_scout(witch: Engine) -> None:
+    # 예선(scout)에서 stack_stats로 찍은 마나 패시브가 결선(final)에서 사용자 노드로 오인돼 잠기지 않아야 한다.
+    witch.set_level(30)
+    goal = Goal({"CombinedDPS": 1.0})
+    options = PortfolioOptions(
+        BuildSearchOptions(
+            parts=("tree",),
+            rounds=1,
+            tree=TreeSearchOptions(horizon=4, refinements=2),
+        ),
+        finalists=2,
+    )
+    result = run_portfolio(
+        witch,
+        [Archetype("Mana", stack_stats={"Mana": 1.0}), Archetype("Seed")],
+        goal,
+        options,
+    )
+    mana = result.candidates[0]
+    assert mana.scout is not None and mana.final is not None
+    final_tree = mana.final.build.search.rounds[0].tree
+    assert final_tree is not None
+
+    # 예선 시점 코드에서 목표에 기여하지 않으면서 유틸리티만 쥔 가지들이 결선에서 실제로 회수됐는지 직접 검증한다.
+    witch.import_code(mana.scout.build.code)
+    branches = [
+        n
+        for n in witch.nodes(allocated=True)
+        if n["type"] not in ("ClassStart", "AscendClassStart")
+    ]
+    answer = witch.what_if(
+        [{"removeNodes": [n["id"]], "includeDependents": True} for n in branches],
+        stats=sorted({*goal.stats, *REFUND_UTILITY_STATS}),
+    )
+    base = answer["base"]["stats"]
+    idle = {
+        n["id"]
+        for n, out in zip(branches, answer["results"], strict=True)
+        if goal.fitness(out["stats"]) >= goal.fitness(base)
+        and passive_utility_losses(base, out["stats"])
+    }
+    assert idle
+    given_back = {
+        node
+        for move in final_tree.moves
+        if move.kind == "remove"
+        for node in move.nodes
+    }
+    assert idle <= given_back
+    assert mana.final.fitness > mana.scout.fitness

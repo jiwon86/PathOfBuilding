@@ -32,6 +32,8 @@ _ATTEMPTS = 3
 DELIVERY_TAGS = frozenset(
     {"trigger", "totem", "trap", "mine", "brand", "aura", "blessing"}
 )
+# PoE 2의 재사용 대기시간, 연계 등 사용 조건, 영광 요구량은 계통이 달라도 운용을 바꾼다.
+_POE2_USAGE_TYPES = frozenset({"Cooldown", "HasUsageCondition", "CanGainGlory"})
 
 
 @dataclass(frozen=True)
@@ -153,7 +155,13 @@ class _SupportSearch:
             }
         #: Supports the search leaves where they are and does not link itself.
         self.kept = {
-            gem["name"] for gem in supports if options.excluded_tags & set(gem["tags"])
+            gem["name"]
+            for gem in supports
+            if options.excluded_tags.intersection(gem["tags"])
+            or (
+                engine.game == "poe2"
+                and _POE2_USAGE_TYPES.intersection(gem["addsTypes"])
+            )
         } | set(options.kept)
         self.candidates = [
             gem["name"]
@@ -161,6 +169,8 @@ class _SupportSearch:
             if not gem["legacy"]
             and not gem.get("fromItem")
             and not gem.get("fromTree")
+            # PoE 2에서 0티어 일반 보조는 새로 각인할 수 없다. 혈통 보조는 별도로 획득한다.
+            and (engine.game != "poe2" or gem.get("tier") != 0 or gem.get("isLineage"))
             and not gem["unsupported"]
             and gem["levelReq"] <= level
             and gem["name"] not in self.kept

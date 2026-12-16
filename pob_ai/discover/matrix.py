@@ -313,6 +313,8 @@ def sweep_ascendancies(
             search.tree,
             locked=frozenset(),
             locked_sockets=frozenset(),
+            # 빈 트리에서 전직을 다시 짜므로 예선(scout)이 찍은 노드가 결선에서 사용자 노드로 잠기지 않게 한다.
+            preserved_passives=frozenset(),
             bloodline_points=options.bloodline_points
             if options.bloodline_points is not None
             else search.tree.bloodline_points,

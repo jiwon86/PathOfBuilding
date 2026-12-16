@@ -98,7 +98,8 @@ def test_partial_upgrade_goal_keeps_the_imported_damage_mechanic(
         },
     )
     requirements = {r["label"] for r in started["goal"]["require"]}
-    assert started["goal"]["maximize"]["TotalEHP"] == 0.7
+    assert started["goal"]["maximize"]["TotalEHP"] == pytest.approx(0.35)
+    assert started["goal"]["max_hit_weight"] == pytest.approx(0.35)
     assert (
         "LightningMaximumHitTaken" in requirements
         and "LightningResist" not in requirements

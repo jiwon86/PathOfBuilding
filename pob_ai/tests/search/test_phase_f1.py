@@ -50,7 +50,7 @@ def test_max_hit_and_movement_use_the_weakest_element_and_respect_ci(
     assert actual["ChaosMaximumHitTaken"] == math.inf
     p = actual["PhysicalMaximumHitTaken"]
     elems = [actual[k + "MaximumHitTaken"] for k in ("Fire", "Cold", "Lightning")]
-    base = balanced_goal().objective(actual)
+    base = balanced_goal(max_hit_weight=0).objective(actual)
     assert goal.objective(actual) == pytest.approx(
         base
         * math.sqrt(p * min(elems)) ** 0.8

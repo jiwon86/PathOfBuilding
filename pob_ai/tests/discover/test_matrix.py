@@ -7,8 +7,15 @@ import pytest
 from pob_ai.discover import Archetype, DiscoverError, MatrixOptions, sweep_ascendancies
 from pob_ai.discover.__main__ import main
 from pob_ai.engine import Engine
-from pob_ai.search import BuildSearchOptions, Goal, SupportSearchOptions
-from pob_ai.search import SkillPackageOptions, search_skills
+from pob_ai.search import (
+    BuildSearchOptions,
+    Goal,
+    SkillPackageOptions,
+    SupportSearchOptions,
+    TreeSearchOptions,
+    search_skills,
+)
+from pob_ai.validate import REFUND_UTILITY_STATS, passive_utility_losses
 from ..helpers import spell_synergy_seed
 
 
@@ -326,3 +333,55 @@ def test_auxiliary_search_uses_native_attribute_requirement_exemption(
     assert engine.get_skills()["ignoreAttributeRequirements"]
     result = search_skills(engine, goal, options)
     assert [(m.name, m.level) for m in result.moves] == [("Summon Flame Golem", 20)]
+
+
+def test_matrix_finalist_refunds_scout_only_utility_passives(witch: Engine) -> None:
+    # 전직 비교(matrix)는 빈 트리에서 다시 시작하므로 예선이 stack_stats로 찍은 유틸리티 가지를
+    # 결선이 사용자 노드로 잠그지 않고 모두 회수할 수 있어야 한다.
+    witch.set_level(30)
+    goal = Goal({"CombinedDPS": 1.0})
+    result = sweep_ascendancies(
+        witch,
+        goal,
+        MatrixOptions(
+            ascendancies=("Elementalist",),
+            variants=(Archetype("Mana", stack_stats={"Mana": 1.0}),),
+            finalists=1,
+            search=BuildSearchOptions(
+                parts=("tree",),
+                rounds=1,
+                tree=TreeSearchOptions(horizon=4, refinements=2),
+            ),
+        ),
+    )
+    entry = result.winner
+    assert entry.scout is not None and entry.final is not None
+    final_tree = entry.final.build.search.rounds[0].tree
+    assert final_tree is not None
+
+    witch.import_code(entry.scout.build.code)
+    branches = [
+        n
+        for n in witch.nodes(allocated=True)
+        if n["type"] not in ("ClassStart", "AscendClassStart")
+    ]
+    answer = witch.what_if(
+        [{"removeNodes": [n["id"]], "includeDependents": True} for n in branches],
+        stats=sorted({*goal.stats, *REFUND_UTILITY_STATS}),
+    )
+    base = answer["base"]["stats"]
+    idle = {
+        n["id"]
+        for n, out in zip(branches, answer["results"], strict=True)
+        if goal.fitness(out["stats"]) >= goal.fitness(base)
+        and passive_utility_losses(base, out["stats"])
+    }
+    assert idle
+    given_back = {
+        node
+        for move in final_tree.moves
+        if move.kind == "remove"
+        for node in move.nodes
+    }
+    assert idle <= given_back
+    assert entry.final.fitness > entry.scout.fitness

@@ -51,7 +51,12 @@ from .skills import (
     sustained_full_dps,
 )
 from .supports import SupportSearchOptions, SupportSearchResult, search_supports
-from .tree import TreeSearchOptions, TreeSearchResult, search_tree
+from .tree import (
+    TreeSearchOptions,
+    TreeSearchResult,
+    allocated_passive_ids,
+    search_tree,
+)
 
 # A round has to improve fitness by more than this share for another round to follow.
 _WORTHWHILE_GAIN = 1e-3
@@ -376,6 +381,15 @@ def _run_search(
     if unknown or not options.parts:
         raise SearchError(f"a build search runs some of {PARTS}; got {options.parts}")
     report = progress or (lambda line: None)
+    if options.tree.preserved_passives is None:
+        # 보존 대상은 호출자가 준 빌드의 패시브뿐이다. 한 번 정해 모든 라운드에 넘겨야 다음
+        # 라운드의 트리 탐색이 앞 라운드가 찍은 노드를 사용자 노드로 보고 잠그지 않는다.
+        options = replace(
+            options,
+            tree=replace(
+                options.tree, preserved_passives=allocated_passive_ids(engine)
+            ),
+        )
     rounds: list[SearchRound] = []
     fixed_points = _FixedPoints(engine)
     secondary = bool(

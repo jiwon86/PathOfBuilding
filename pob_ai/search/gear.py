@@ -54,6 +54,7 @@ _SOCKET_KINDS = ("jewel", "abyssal")
 _MIN_RELATIVE_GAIN = 1e-9
 # The rarities PoB gives uniques (relics are uniques in another frame).
 _UNIQUE_RARITIES = ("UNIQUE", "RELIC")
+_KALANDRA = "Kalandra's Touch"
 
 
 @dataclass(frozen=True)
@@ -351,6 +352,20 @@ class _GearSearch:
     # Candidates
     # ------------------------------------------------------------------------------------------
 
+    def _unique_exclusions(self, slot: str) -> frozenset[str] | None:
+        """이번 슬롯에서 제외할 고유 이름들. None이면 고유 아이템 전체를 제외한다."""
+        excluded = self.options.excluded_uniques
+        if self.engine.game != "poe2" or slot not in ("Ring 1", "Ring 2"):
+            return excluded
+        # 앞선 슬롯에서 반지가 바뀔 수 있다. 어느 쪽을 먼저 골라도 고유 반지 복제를 추천하지 않는다.
+        opposite = "Ring 2" if slot == "Ring 1" else "Ring 1"
+        ring = self.engine.get_item(opposite).get("item")
+        if not ring or ring["rarity"] not in _UNIQUE_RARITIES:
+            return excluded
+        if ring["title"] == _KALANDRA:
+            return None
+        return excluded | {_KALANDRA}
+
     def _ranked_for(
         self,
         slot: str,
@@ -359,17 +374,18 @@ class _GearSearch:
         extra: tuple[Mapping[str, Any], ...] = (),
     ) -> list[_Candidate]:
         try:
+            excluded = self._unique_exclusions(slot)
             if slot in WICKERMAN_SLOTS:
                 if slot not in self.viscera:
                     self.viscera[slot] = tuple(
                         {"raw": raw} for raw in self.engine.viscera(slot)
                     )
-                candidates = self._given(slot, (*self.viscera[slot], *extra))
+                candidates = self._given(slot, (*self.viscera[slot], *extra), excluded)
             else:
                 candidates = [
-                    *self._uniques(slot),
+                    *self._uniques(slot, excluded),
                     *self._rares(slot, pair),
-                    *self._given(slot, extra),
+                    *self._given(slot, extra, excluded),
                 ]
             if self.kinds[slot] == "flask" and self.engine.get_item(slot).get("item"):
                 empty = self.engine.what_if(
@@ -400,8 +416,8 @@ class _GearSearch:
             else {}
         )
 
-    def _uniques(self, slot: str) -> list[_Candidate]:
-        if not self.options.uniques:
+    def _uniques(self, slot: str, excluded: frozenset[str] | None) -> list[_Candidate]:
+        if not self.options.uniques or excluded is None:
             return []
         if self.options.all_variants or self.options.physical_jewels_separately:
             choices = list(
@@ -410,7 +426,7 @@ class _GearSearch:
                     slot,
                     self.level,
                     self.class_name,
-                    self.options.excluded_uniques,
+                    excluded,
                     self.options.allow_unsupported,
                     self.skipped,
                     physical=False,
@@ -443,7 +459,7 @@ class _GearSearch:
                 or unique.get("classRestriction", self.class_name) != self.class_name
             ):
                 continue
-            if unique["title"] in self.options.excluded_uniques:
+            if unique["title"] in excluded or unique.get("requiresVariant"):
                 continue
             if unique.get("changesPassiveTree"):
                 # A timeless jewel or one like Intuitive Leap: no what-if can judge it.
@@ -526,7 +542,10 @@ class _GearSearch:
         return candidates
 
     def _given(
-        self, slot: str, extra: tuple[Mapping[str, Any], ...]
+        self,
+        slot: str,
+        extra: tuple[Mapping[str, Any], ...],
+        excluded: frozenset[str] | None,
     ) -> list[_Candidate]:
         """The items the caller asks to try in every slot, judged in this one where they fit:
         an abyssal socket takes abyss jewels only."""
@@ -542,8 +561,8 @@ class _GearSearch:
             and row["levelReq"] <= self.level
             and (not row["unsupported"] or self.options.allow_unsupported)
             and not (
-                row.get("title") in self.options.excluded_uniques
-                and row["rarity"] in _UNIQUE_RARITIES
+                row["rarity"] in _UNIQUE_RARITIES
+                and (excluded is None or row.get("title") in excluded)
             )
         ]
         items = [item for item, _ in fits]

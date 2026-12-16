@@ -455,6 +455,7 @@ commands["items.uniques"] = function(params)
 				unsupported = withText and itemspec.unsupportedLines(item) or nil,
 				title = item.title,
 				choices = choices and itemspec.choices(item) or nil,
+				requiresVariant = itemspec.requiresVariant(item) or nil,
 				baseName = item.baseName,
 				type = item.type,
 				league = item.league,

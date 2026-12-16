@@ -28,7 +28,7 @@ from pob_ai.validate import (
 from ..goalspec import USE_INTERVAL_PROPERTY, use_interval
 from ..report import rounded, skill_details
 from ..toolbox import Tool, ToolError
-from .common import BUILD_PROPERTY, Context, schema
+from .common import BUILD_PROPERTY, GAME_PROPERTY, Context, schema
 
 _COLUMNS = ("build", "low", "median", "high")
 _PAGE = "https://poe.ninja/poe1/builds/<league>/character/<account>/<name>"
@@ -111,6 +111,18 @@ def _summary(profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _corpus_for(context: Context, game: str) -> Corpus:
+    """요청한 게임(poe1/poe2)에 맞는 코퍼스를 선택한다. 구버전 PoE1 인덱스가 PoE2 조회를 막지 않게 분리한다."""
+    corpus = context.corpus
+    if corpus.game == game:
+        return corpus
+    if game == "poe2" and corpus.game == "poe1":
+        return Corpus(corpus.directory / "poe2", game="poe2")
+    raise ToolError(
+        f"this session is configured with a {corpus.game} reference corpus and cannot read {game} references"
+    )
+
+
 def _kept(corpus: Corpus) -> list[Character]:
     """The real characters, refused when another version of the description made some."""
     try:
@@ -138,9 +150,7 @@ def tools(context: Context) -> list[Tool]:
         )
         # Select the game's corpus before validating description versions. A
         # stale PoE1 index says nothing about the PoE2 characters in its subfolder.
-        corpus = context.corpus
-        if session.engine.game == "poe2" and corpus.game == "poe1":
-            corpus = Corpus(corpus.directory / "poe2", game="poe2")
+        corpus = _corpus_for(context, session.engine.game)
         references = similar(profile, [kept.profile for kept in _kept(corpus)])
         next_to: dict[str, Any]
         if references:
@@ -201,13 +211,15 @@ def tools(context: Context) -> list[Tool]:
         }
 
     def reference_characters(arguments: dict[str, Any]) -> dict[str, Any]:
+        game = arguments.get("game", "poe1")
         wanted = {
             key: arguments[key].strip().lower()
             for key in ("skill", "ascendancy")
             if key in arguments
         }
+        all_kept = _kept(_corpus_for(context, game))
         found = []
-        for kept in _kept(context.corpus):
+        for kept in all_kept:
             profile = kept.profile
             if (
                 "skill" in wanted
@@ -226,10 +238,20 @@ def tools(context: Context) -> list[Tool]:
             "characters": found[:_MOST_LISTED],
         }
         if not found:
-            answer["note"] = (
-                "None have been imported for this. import_character takes the address of a "
-                f"character page, {_PAGE}."
-            )
+            if game == "poe2":
+                answer["note"] = (
+                    "No imported PoE2 reference characters match those filters."
+                    if all_kept and wanted
+                    else (
+                        "None have been imported for PoE2 yet. Use the PoE2 ladder import "
+                        "with a character page and a build code."
+                    )
+                )
+            else:
+                answer["note"] = (
+                    "None have been imported for this. import_character takes the address of a "
+                    f"character page, {_PAGE}."
+                )
         return answer
 
     return [
@@ -285,6 +307,7 @@ def tools(context: Context) -> list[Tool]:
             ),
             input_schema=schema(
                 {
+                    "game": GAME_PROPERTY,
                     "skill": {
                         "type": "string",
                         "description": "Part of the main skill's name.",

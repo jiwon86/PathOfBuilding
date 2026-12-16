@@ -90,15 +90,44 @@ def test_goal_spec_starts_from_the_balanced_goal() -> None:
     assert goal_from_spec(None) == balanced_goal()
     assert goal_from_spec({}) == balanced_goal()
     sturdy = goal_from_spec({"defence_weight": 1.0, "offence": "FullDPS"})
-    assert dict(sturdy.maximize) == {"FullDPS": 1.0, "TotalEHP": 1.0}
+    assert dict(sturdy.maximize) == {"FullDPS": 1.0, "TotalEHP": 0.5}
+    assert sturdy.max_hit_weight == pytest.approx(0.5)
     assert sturdy.requirements == balanced_goal().requirements
-    assert dict(goal_from_spec({"maximize": {"Life": 1}}).maximize) == {"Life": 1}
+    # 명시적 max_hit_weight=0은 기존 순수 TotalEHP 가중치를 유지한다.
+    ehp_only = goal_from_spec(
+        {"defence_weight": 1.0, "offence": "FullDPS", "max_hit_weight": 0.0}
+    )
+    assert dict(ehp_only.maximize) == {"FullDPS": 1.0, "TotalEHP": 1.0}
+    assert ehp_only.max_hit_weight == 0.0
+    # 기본 Goal에 require만 추가해도 방어 가중치가 0.5+0.25로 중복 합산되지 않는다.
+    tightened = goal_from_spec(
+        {"require": [{"stat": "Life", "min": 4000}]}, default=balanced_goal()
+    )
+    assert dict(tightened.maximize) == {"CombinedDPS": 1.0, "TotalEHP": 0.25}
+    assert tightened.max_hit_weight == pytest.approx(0.25)
+    # 기본 Goal의 movement_weight는 명시적 movement_weight=0으로 해제할 수 있다.
+    no_move = goal_from_spec(
+        {"movement_weight": 0}, default=balanced_goal(movement_weight=0.4)
+    )
+    assert "EffectiveMovementSpeedMod" not in no_move.maximize
+    assert no_move.maximize["TotalEHP"] == pytest.approx(0.25)
+    assert no_move.max_hit_weight == pytest.approx(0.25)
+    # offence가 기존 방어 스탯과 충돌하면 조용히 덮어쓰지 않고 거절한다.
+    with pytest.raises(ToolError, match="conflicts"):
+        goal_from_spec({"offence": "TotalEHP"}, default=balanced_goal())
+    custom = goal_from_spec({"maximize": {"Life": 1}})
+    assert dict(custom.maximize) == {"Life": 1}
+    assert custom.max_hit_weight == 0.0
 
 
 def test_use_interval_changes_only_default_sustain_floors() -> None:
     stats = {
         "CombinedDPS": 100,
         "TotalEHP": 400,
+        "PhysicalMaximumHitTaken": 400,
+        "FireMaximumHitTaken": 400,
+        "ColdMaximumHitTaken": 400,
+        "LightningMaximumHitTaken": 400,
         "FireResist": 75,
         "ColdResist": 75,
         "LightningResist": 75,
@@ -173,7 +202,8 @@ def test_goal_spec_adds_retunes_and_drops_requirements() -> None:
     assert "LifeRegenRecovery+LifeLeechGainRate" in required
 
     described = describe_goal(goal)
-    assert described["maximize"] == {"CombinedDPS": 1.0, "TotalEHP": 0.5}
+    assert described["maximize"] == {"CombinedDPS": 1.0, "TotalEHP": 0.25}
+    assert described["max_hit_weight"] == pytest.approx(0.25)
     assert {"label": "Life", "min": 4000, "tolerance": 400} in described["require"]
 
     with pytest.raises(ToolError) as raised:
@@ -205,6 +235,10 @@ def test_goal_with_a_stat_pob_does_not_report_is_refused() -> None:
     reported = [
         "CombinedDPS",
         "TotalEHP",
+        "PhysicalMaximumHitTaken",
+        "FireMaximumHitTaken",
+        "ColdMaximumHitTaken",
+        "LightningMaximumHitTaken",
         "Life",
         "FireResist",
         "ColdResist",
@@ -227,6 +261,68 @@ def test_goal_with_a_stat_pob_does_not_report_is_refused() -> None:
     assert "'Lyfe'" in str(raised.value) and "Life" in str(raised.value)
     with pytest.raises(ToolError):
         check_stats(goal_from_spec({"offence": "CombinedDSP"}), reported)
+    # 무기·방패 제한 스킬이 비활성 상태면 ESCost 누락 오류 대신 실제 사유와 pin=false 안내를 반환한다.
+    disabled_reported = [
+        "CombinedDPS",
+        "TotalEHP",
+        "PhysicalMaximumHitTaken",
+        "FireMaximumHitTaken",
+        "ColdMaximumHitTaken",
+        "LightningMaximumHitTaken",
+        "Life",
+        "FireResist",
+        "ColdResist",
+        "LightningResist",
+        "Str",
+        "Dex",
+        "Int",
+        "ManaUnreserved",
+        "EnergyShield",
+        "ManaRegenRecovery",
+        "LifeRegenRecovery",
+        "EnergyShieldRegenRecovery",
+    ]
+    for skill, reason in (
+        ("Flicker Strike", "Main Hand weapon is not usable with this skill"),
+        ("Shield Charge", "This skill requires a Shield"),
+    ):
+        with pytest.raises(ToolError) as disabled_error:
+            check_stats(
+                goal_from_spec(None),
+                disabled_reported,
+                main_skill={"name": skill, "disabled": True, "disableReason": reason},
+            )
+        message = str(disabled_error.value)
+        assert skill in message and reason in message and "pin=false" in message
+        assert "ESCost" not in message
+    # Life 전용 목표처럼 비활성 스킬 비용을 쓰지 않는 정상 경로는 그대로 허용한다.
+    life_only = goal_from_spec(
+        {
+            "maximize": {"Life": 1},
+            "without": [r.label for r in goal_from_spec(None).requirements],
+        }
+    )
+    check_stats(
+        life_only,
+        ["Life"],
+        main_skill={
+            "name": "Flicker Strike",
+            "disabled": True,
+            "disableReason": "Main Hand weapon is not usable with this skill",
+        },
+    )
+    # 스킬이 비활성이어도 명백한 스탯 오타('Lyfe')는 가리지 않고 오타 오류로 잡는다.
+    with pytest.raises(ToolError) as typo_when_disabled:
+        check_stats(
+            goal_from_spec({"require": [{"stat": "Lyfe", "min": 100}]}),
+            disabled_reported,
+            main_skill={
+                "name": "Flicker Strike",
+                "disabled": True,
+                "disableReason": "Main Hand weapon is not usable with this skill",
+            },
+        )
+    assert "'Lyfe'" in str(typo_when_disabled.value)
 
 
 def test_instructions_fit_where_they_are_shown() -> None:

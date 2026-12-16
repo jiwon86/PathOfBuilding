@@ -3,8 +3,9 @@ local support = require("pob_ai.support")
 local rolls = require("pob_ai.jewel_rolls")
 local M = { }
 
-local function playable(name)
-	return name and not name:match("%(QoL Test Variant%)$")
+-- PoB가 여러 중심의 효과를 동시에 확인하기 위해 제공하는 진단용 선택지다.
+function M.isTestVariant(name)
+	return name and name:match("%(QoL Test Variant%)$") ~= nil
 end
 
 -- A fixed line identifies its variant only when every option changes a single line
@@ -15,7 +16,7 @@ local function singleLineOptions(catalogue)
 		for _, line in ipairs(catalogue[field] or { }) do
 			for id in pairs(line.variantList or { }) do
 				local name = catalogue.variantList[id]
-				if playable(name) then
+				if name and not M.isTestVariant(name) then
 					if (sourceField and sourceField ~= field) or (templates[name] and templates[name].line ~= line.line) then return end
 					sourceField, templates[name] = field, line
 				end
@@ -24,7 +25,7 @@ local function singleLineOptions(catalogue)
 	end
 	local names, options = support.array(), { }
 	for _, name in ipairs(catalogue.variantList) do
-		if playable(name) and not options[name] then
+		if not M.isTestVariant(name) and not options[name] then
 			if not templates[name] then return end
 			options[name] = rolls.compile(templates[name])
 			if not options[name] then return end

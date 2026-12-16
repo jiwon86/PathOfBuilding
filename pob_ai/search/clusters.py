@@ -362,6 +362,7 @@ def _search(
                     points["available"],
                     preserve_passive_utility=tree.preserve_passive_utility,
                     allow_unsupported=tree.allow_unsupported,
+                    preserved=tree.preserved_passives,
                 ):
                     break
                 names = [

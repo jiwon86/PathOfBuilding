@@ -351,6 +351,7 @@ def _apply(
             points["available"],
             preserve_passive_utility=around.tree.preserve_passive_utility,
             allow_unsupported=around.tree.allow_unsupported,
+            preserved=around.tree.preserved_passives,
         ):
             raise DiscoverError("hypothesis exceeds the available passive points")
     if (
@@ -446,6 +447,16 @@ def run_portfolio(
             seed["level"], profile=engine.profile
         )
     )
+    if search.tree.preserved_passives is None:
+        # 시드에 원래 있던 패시브만 1회 고정해 예선(scout)이 찍은 노드가 결선(final)에서 잠기지 않게 한다.
+        seed_passives = frozenset(
+            node["id"]
+            for node in engine.nodes(allocated=True)
+            if node["type"] not in ("ClassStart", "AscendClassStart")
+        )
+        search = replace(
+            search, tree=replace(search.tree, preserved_passives=seed_passives)
+        )
     original = engine.save_xml()
     seed_values = engine.get_config()["values"]
     entries = tuple(PortfolioEntry(arch) for arch in archetypes)

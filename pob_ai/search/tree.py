@@ -8,7 +8,7 @@ hold is recorded and the change is undone unless it still is an improvement.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -54,6 +54,11 @@ class TreeSearchOptions:
     ``preserve_passive_utility`` keeps passives with protected native mechanics or
     measured utility lost on refund. This applies to automatic edits. An explicit
     exclusion still applies unless it conflicts with a lock.
+    It protects only ``preserved_passives``: the passives of the build as the caller gave it
+    (``search_build`` reads them once and passes them to every round). ``None`` means the passives
+    allocated when this search starts. A passive a search took for itself is judged by the goal
+    alone: what it gives on the side (stun threshold from the life it adds, a keystone it took) is
+    no reason to keep it, and keeping it locked most of a tree grown from an empty one.
     No change of passives empties an item slot (PoB2 takes an off-hand weapon out once the passives
     stop letting the build hold it there): the search leaves such changes alone, and an excluded
     passive whose loss would empty one is an error.
@@ -71,6 +76,7 @@ class TreeSearchOptions:
     search_bloodline: bool = False
     market: AcquisitionBudget | None = field(default=None, repr=False)
     preserve_passive_utility: bool = True
+    preserved_passives: frozenset[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -183,11 +189,17 @@ class _TreeSearch:
         self.skipped: dict[int, str] = {}
         self.unmeasurable: dict[int, str] = {}
         self.locked = set(options.locked) | self._sockets_that_shape_the_tree()
+        # 유틸리티 보존은 호출자가 준 빌드의 패시브에만 적용한다. 탐색이 새로 찍은 노드까지
+        # 보호하면 빈 트리에서 키운 트리 대부분이 잠겨 정제와 회수가 멈춘다.
+        self.preserved: frozenset[int] = (
+            options.preserved_passives
+            if options.preserved_passives is not None
+            else allocated_passive_ids(engine)
+        )
         self._intrinsic_refund_locks: set[int] = set()
         if options.preserve_passive_utility:
-            self._intrinsic_refund_locks = _intrinsic_refund_ids(
-                engine.nodes(allocated=True, refund_metadata=True),
-                allow_unsupported=options.allow_unsupported,
+            self._intrinsic_refund_locks = self._preserved_refund_locks(
+                engine.nodes(allocated=True, refund_metadata=True)
             )
         sockets = [slot for slot in engine.item_slots() if slot["kind"] == "jewel"]
         # The tree's sockets by node and by item slot, and what the slots hold.
@@ -250,6 +262,21 @@ class _TreeSearch:
             "secondaryAscendancy": secondary - points["secondaryAscendancyUsed"],
         }
 
+    def _overspent(self) -> bool:
+        """Whether the allocated passives cost more points than the build has. Giving back a
+        passive that grants points (Ascendant's Path of the Marauder) can leave the rest unpaid,
+        and PoB does not warn about that."""
+        return any(left < 0 for left in self._points_left().values())
+
+    def _guarded(self) -> set[int]:
+        """The protected passives the build holds now, which no automatic change may take away."""
+        return (self.locked | self._intrinsic_refund_locks) & _held(self.engine)
+
+    def _loses_guarded(self, guarded: set[int]) -> bool:
+        """Whether a change took away a protected passive without naming it. PoB2 puts weapon
+        set III passives to sleep when Manifold Master goes, and they are not its dependents."""
+        return not guarded <= _held(self.engine)
+
     def _compare_bloodlines(self) -> None:
         summary = self.engine.summary()
         current = summary["secondaryAscendClassName"]
@@ -285,10 +312,12 @@ class _TreeSearch:
                 trial._grow(ascendancies_only=True)
                 actual = self.engine.evaluate(stats)
                 value = self.goal.fitness(actual["stats"])
+                removed = taken - {n["id"] for n in self.engine.nodes(allocated=True)}
                 if (
                     self._improves(value, best_score)
-                    and not self._loses_utility(baseline, actual["stats"])
+                    and not self._loses_utility(baseline, actual["stats"], removed)
                     and set(actual["warnings"]).issubset(self.warnings)
+                    and not self._overspent()
                 ):
                     best_xml, best_score = self.engine.save_xml(), value
                     best_moves = trial.result.moves
@@ -389,6 +418,8 @@ class _TreeSearch:
         if not held:
             return
         before = self._snapshot()
+        # 명시적 제외는 내재 잠금보다 앞서지만 호출자의 잠금은 넘지 못한다.
+        kept = self.locked & _held(self.engine)
         gone: set[int] = set()
         for node in held:
             self.result.ruled_out.append((node["id"], node["name"]))
@@ -401,6 +432,12 @@ class _TreeSearch:
                     f"passive {node['id']} ({node['name']}) is excluded, but giving it back "
                     f"empties {', '.join(emptied)}: take out what it lets the build hold there, "
                     "or allow the passive"
+                )
+            if lost := sorted(kept - _held(self.engine)):
+                self._restore(before)
+                raise SearchError(
+                    f"passive {node['id']} ({node['name']}) is excluded, but giving it back "
+                    f"takes locked passives with it: {lost}"
                 )
             removed = change["deallocated"]
             gone.update(removed)
@@ -496,7 +533,9 @@ class _TreeSearch:
                 self.unmeasurable[addition.node] = addition.name
                 continue
             if "removeNodes" in addition.case and self._loses_utility(
-                answer["base"]["stats"], outcome["stats"]
+                answer["base"]["stats"],
+                outcome["stats"],
+                addition.case["removeNodes"],
             ):
                 continue
             fitness = self.goal.fitness(outcome["stats"])
@@ -606,6 +645,8 @@ class _TreeSearch:
         )
         stats = self._refund_stats() if checking_refund else self.goal.stats
         baseline = self.engine.evaluate(stats)["stats"] if checking_refund else {}
+        # 더하기만 하는 변경은 아무것도 떼지 않는다. 옵션 교체만 보호 노드를 데려갈 수 있다.
+        guarded = self._guarded() if "removeNodes" in addition.case else set()
         change = self.engine.allocate(
             addition.node, mastery_effect=addition.mastery_effect
         )
@@ -614,7 +655,7 @@ class _TreeSearch:
             return
         if (self.locked | self._intrinsic_refund_locks).intersection(
             change["deallocated"]
-        ):
+        ) or self._loses_guarded(guarded):
             self._restore(before)
             self.rejected.add(addition.key)
             return
@@ -627,8 +668,10 @@ class _TreeSearch:
             self.held[addition.jewel_slot] = {}
         measured = self.engine.evaluate(stats)
         real = self.goal.fitness(measured["stats"])
-        if introduced(self.warnings, measured["warnings"]) or self._loses_utility(
-            baseline, measured["stats"]
+        if (
+            introduced(self.warnings, measured["warnings"])
+            or self._loses_utility(baseline, measured["stats"], change["deallocated"])
+            or self._overspent()
         ):
             self._restore(before)
             self.rejected.add(addition.key)
@@ -679,9 +722,13 @@ class _TreeSearch:
                 else {}
             )
             mark = len(self.result.moves)
+            guarded = self._guarded()
 
             change = self.engine.deallocate(branch["id"])
             if self._undo_if_displaced(change, before):
+                continue
+            if self._loses_guarded(guarded):
+                self._restore(before)
                 continue
             removed = change["deallocated"]
             self.fitness = self._real_fitness()
@@ -701,7 +748,8 @@ class _TreeSearch:
             if (
                 self._improves(self.fitness, fitness_before)
                 and not introduced(self.warnings, measured["warnings"])
-                and not self._loses_utility(baseline, measured["stats"])
+                and not self._loses_utility(baseline, measured["stats"], removed)
+                and not self._overspent()
             ):
                 tried.clear()
             else:
@@ -725,9 +773,8 @@ class _TreeSearch:
             allocated=True, refund_metadata=self.options.preserve_passive_utility
         )
         if self.options.preserve_passive_utility:
-            self._intrinsic_refund_locks |= _intrinsic_refund_ids(
-                nodes, allow_unsupported=self.options.allow_unsupported
-            )
+            # 휴면 조건은 트리가 바뀌면 달라질 수 있어 다시 읽되, 보존 대상 노드만 본다.
+            self._intrinsic_refund_locks |= self._preserved_refund_locks(nodes)
         locked = self.locked | self._intrinsic_refund_locks
         branches = [
             node
@@ -740,16 +787,30 @@ class _TreeSearch:
             self.goal,
             branches,
             preserve_passive_utility=self.options.preserve_passive_utility,
+            preserved=self.preserved,
+        )
+
+    def _preserved_refund_locks(self, nodes: list[dict[str, Any]]) -> set[int]:
+        return _intrinsic_refund_ids(
+            [node for node in nodes if node["id"] in self.preserved],
+            allow_unsupported=self.options.allow_unsupported,
         )
 
     def _refund_stats(self) -> list[str]:
         return _refund_stats(self.goal, self.options.preserve_passive_utility)
 
     def _loses_utility(
-        self, before: Mapping[str, Any], after: Mapping[str, Any]
+        self,
+        before: Mapping[str, Any],
+        after: Mapping[str, Any],
+        removed: Iterable[int],
     ) -> bool:
-        return self.options.preserve_passive_utility and bool(
-            passive_utility_losses(before, after)
+        """Whether giving back ``removed`` takes native utility from the caller's own passives.
+        Passives the search took are judged by the goal alone."""
+        return (
+            self.options.preserve_passive_utility
+            and not self.preserved.isdisjoint(removed)
+            and bool(passive_utility_losses(before, after))
         )
 
     def _trim(self) -> bool:
@@ -772,6 +833,7 @@ class _TreeSearch:
                 if self.options.preserve_passive_utility
                 else {}
             )
+            guarded = self._guarded()
             change = self.engine.deallocate(branch["id"])
             if self._undo_if_displaced(change, before):
                 self.locked.add(branch["id"])
@@ -781,7 +843,9 @@ class _TreeSearch:
             real = self.goal.fitness(measured["stats"])
             if (
                 introduced(self.warnings, measured["warnings"])
-                or self._loses_utility(baseline, measured["stats"])
+                or self._loses_utility(baseline, measured["stats"], removed)
+                or self._overspent()
+                or self._loses_guarded(guarded)
                 or real < self.fitness
             ):
                 if real < self.fitness:
@@ -815,6 +879,20 @@ class _TreeSearch:
         return result
 
 
+def _held(engine: Engine) -> set[int]:
+    return {node["id"] for node in engine.nodes(allocated=True)}
+
+
+def allocated_passive_ids(engine: Engine) -> frozenset[int]:
+    """The passives the engine's build has allocated, class starts left out: what
+    ``TreeSearchOptions.preserved_passives`` takes for the build as the caller gave it."""
+    return frozenset(
+        node["id"]
+        for node in engine.nodes(allocated=True)
+        if node["type"] not in _START_TYPES
+    )
+
+
 def _intrinsic_refund_ids(
     nodes: list[dict[str, Any]], *, allow_unsupported: bool
 ) -> set[int]:
@@ -837,11 +915,13 @@ def branch_losses(
     branches: list[dict[str, Any]],
     *,
     preserve_passive_utility: bool,
+    preserved: frozenset[int] | None = None,
 ) -> list[tuple[dict[str, Any], float]]:
     """Measure the loss of each branch together with every passive that depends on it.
 
     엔진이 잴 수 없다고 거절한 가지(PoE 2 무기 세트 III를 다시 짜야 하는 변경 등)는 결과에서
-    빠지므로 회수 후보가 되지 않는다.
+    빠지므로 회수 후보가 되지 않는다. 유틸리티를 잃는 가지도 빠지지만, ``preserved``가 주어지면
+    그 패시브가 하나라도 든 가지만 해당한다(``None``이면 모든 가지).
     """
     if not branches:
         return []
@@ -859,6 +939,10 @@ def branch_losses(
         if case_refusal(out, expected={"unsupported_what_if"}) is None
         and (
             not preserve_passive_utility
+            or (
+                preserved is not None
+                and preserved.isdisjoint((n["id"], *n["dependents"]))
+            )
             or not passive_utility_losses(baseline, out["stats"])
         )
     ]
@@ -874,10 +958,12 @@ def refund_to_budget(
     *,
     preserve_passive_utility: bool = True,
     allow_unsupported: bool = False,
+    preserved: frozenset[int] | None = None,
 ) -> bool:
     """Refund the least costly removable branches until the real passive allocation fits. A branch
     whose refund would empty an item slot (PoB2's off hand without the passive that lets it hold
-    its weapon) is kept."""
+    its weapon) is kept. ``preserved`` limits what ``preserve_passive_utility`` protects to the
+    caller's own passives (``TreeSearchOptions.preserved_passives``); ``None`` protects them all."""
     kept: set[int] = set()
     while True:
         points = engine.summary()["points"]
@@ -891,7 +977,8 @@ def refund_to_budget(
         protected = locked | kept
         if preserve_passive_utility:
             protected |= _intrinsic_refund_ids(
-                nodes, allow_unsupported=allow_unsupported
+                [n for n in nodes if preserved is None or n["id"] in preserved],
+                allow_unsupported=allow_unsupported,
             )
         branches = [
             n
@@ -903,7 +990,11 @@ def refund_to_budget(
             and len(n["dependents"]) + 1 <= min(room, deficit)
         ]
         losses = branch_losses(
-            engine, goal, branches, preserve_passive_utility=preserve_passive_utility
+            engine,
+            goal,
+            branches,
+            preserve_passive_utility=preserve_passive_utility,
+            preserved=preserved,
         )
         if not losses:
             return False
@@ -915,8 +1006,10 @@ def refund_to_budget(
             ),
         )
         saved = engine.save_xml()
+        guarded = protected & {n["id"] for n in nodes}
         change = engine.deallocate(node["id"])
-        if change["displaced"]:
+        # 의존 목록에 없는 보호 노드(PoB2 무기 세트 III)가 함께 빠져도 되돌린다.
+        if change["displaced"] or not guarded <= _held(engine):
             engine.load_xml(saved, engine.summary()["name"])
             kept.add(node["id"])
             continue

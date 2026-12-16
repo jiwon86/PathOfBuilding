@@ -151,6 +151,7 @@ class Goal:
             names.update(CADENCE_COST_STATS)
         for requirement in self.requirements:
             if isinstance(requirement, _SustainRequirement):
+                names.update(requirement.stats)
                 names.add(requirement.net_recovery)
         return sorted(names)
 
@@ -161,7 +162,12 @@ class Goal:
         if self.max_hit_weight:
             names.update(_HIT_STATS)
         for requirement in self.requirements:
-            names.update(requirement.stats)
+            if isinstance(requirement, _SustainRequirement):
+                # 소각처럼 흡수량을 출력하지 않는 스킬도 있다. 직접 지정한 목표와 하한은 계속 검증한다.
+                recovery, _leech = requirement.stats
+                names.add(recovery)
+            else:
+                names.update(requirement.stats)
             if isinstance(requirement.minimum, str):
                 names.add(requirement.minimum)
         return sorted(names)
@@ -270,14 +276,17 @@ def balanced_goal(
     elemental_resistance: float = 75,
     *,
     maximum_hit_floors: Mapping[str, float] | None = None,
-    max_hit_weight: float = 0.0,
+    max_hit_weight: float | None = None,
     min_phys_max_hit: float = 0.0,
     min_ele_max_hit: float = 0.0,
     min_chaos_max_hit: float = 0.0,
     movement_weight: float = 0.0,
     use_interval_sec: float | None = None,
 ) -> Goal:
-    """Damage times a root of the effective hit pool, for a character that can be played.
+    """피해와 생존력을 함께 평가한다. 기본 방어 가중치는 유효 생명력과 최대 피격량에 반씩 쓴다.
+
+    최대 피격량은 물리와 가장 약한 원소의 기하평균이다. max_hit_weight를 직접 지정하면
+    두 가중치를 독립적으로 적용하며, 0을 주면 종전처럼 최대 피격량을 점수에 반영하지 않는다.
 
     The requirements are what PoB itself warns about and what a character needs to keep using its
     skill: capped elemental resistances, attributes for the equipped gems and items, enough mana and
@@ -325,6 +334,9 @@ def balanced_goal(
         )
         for pool, cost in (("Mana", "Mana"), ("Life", "Life"), ("EnergyShield", "ES"))
     )
+    if max_hit_weight is None:
+        max_hit_weight = defence_weight / 2 if defence == "TotalEHP" else 0.0
+        defence_weight -= max_hit_weight
     maximize = {offence: 1.0, defence: defence_weight}
     if movement_weight:
         maximize["EffectiveMovementSpeedMod"] = movement_weight

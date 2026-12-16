@@ -8,6 +8,7 @@ from typing import Any, Iterator
 import pytest
 
 from pob_ai.agent import Toolbox, ToolError, create_toolbox
+from pob_ai.engine import default_poe2_repo_root
 from pob_ai.ladder import Corpus, PoeNinja
 
 from .. import real_characters
@@ -219,3 +220,35 @@ def test_import_that_cannot_be_done_changes_nothing(
     assert len(kept_characters.characters()) == kept
     with pytest.raises(ToolError):
         arc.call("import_character", {})
+
+
+def test_poe2_validation_and_references_ignore_stale_poe1_corpus(
+    separate: tuple[Toolbox, Corpus], described: dict[str, dict[str, Any]]
+) -> None:
+    if not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file():
+        pytest.skip("requires a PoB2 checkout")
+    toolbox, corpus = separate
+    # PoE1 코퍼스에 구버전 스키마 캐릭터가 있어도 PoE2 검증 및 레퍼런스 조회는 분리된 poe2 코퍼스를 사용한다.
+    name = real_characters.RIGHTEOUS_FIRE
+    corpus.add(
+        LadderSite.page(name),
+        real_characters.code(name),
+        {**described[name], "descriptionVersion": 1},
+    )
+    toolbox.call(
+        "start_build",
+        {
+            "game": "poe2",
+            "class_name": "Witch",
+            "ascendancy": "Blood Mage",
+            "level": 90,
+            "main_skill": {"gems": ["Firestorm"]},
+        },
+    )
+    answer = toolbox.call("validate_build")
+    assert answer["nextToRealCharacters"]["characters"] == 0
+    assert "PoE2" in answer["nextToRealCharacters"]["note"]
+
+    refs = toolbox.call("reference_characters", {"game": "poe2"})
+    assert refs["total"] == 0
+    assert "PoE2" in refs["note"]

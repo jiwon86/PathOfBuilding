@@ -456,12 +456,15 @@ function M.create(spec)
 	return item
 end
 
+function M.requiresVariant(item)
+	return item.variantList and jewelChoices.isTestVariant(item.variantList[item.variant])
+end
+
 --- Both a proposed equip and an actual equip require an explicit choice for a diagnostic default.
 function M.createForEquip(spec)
 	local item = M.create(spec)
-	local selected = item.variantList and item.variantList[item.variant]
 	if type(spec.unique) == "string" and not support.optional(spec, "variant", "string")
-		and selected and selected:match("%(QoL Test Variant%)$") then
+		and M.requiresVariant(item) then
 		support.fail("invalid_argument", "Choose an explicit variant for " .. item.title .. "; its catalogue default is a test variant", { requiresVariant = true })
 	end
 	return item
@@ -517,7 +520,16 @@ end
 
 function M.choices(item)
 	local slots, alts = M.altVariants(item)
+	-- 그룹 옵션 ID는 원본 위치를 가리키므로 진단용 변형도 목록에 두고 별도 표시한다.
+	local testVariants
+	for _, name in ipairs(item.variantList or { }) do
+		if jewelChoices.isTestVariant(name) then
+			testVariants = testVariants or support.array()
+			testVariants[#testVariants + 1] = name
+		end
+	end
 	return { variants = support.array({ unpack(item.variantList or { }) }), altSlots = slots,
+		testVariants = testVariants,
 		variant = item.variantList and item.variantList[item.variant] or nil, altVariants = alts,
 		groups = groupOptions(item), physical = M.physicalJewel(item) or false,
 		legacy = item.source == "No longer obtainable" or nil }

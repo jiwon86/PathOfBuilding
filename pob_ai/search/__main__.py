@@ -74,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
         "--defence-weight",
         type=float,
         default=0.5,
-        help="exponent of the effective hit pool",
+        help="defence weight split equally between effective hit pool and maximum hit taken",
     )
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument(

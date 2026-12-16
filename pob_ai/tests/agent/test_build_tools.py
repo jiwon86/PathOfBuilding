@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from pob_ai.agent import Toolbox, ToolError
+from pob_ai.engine import default_poe2_repo_root
 
 from .conftest import ARC
 
@@ -27,6 +28,7 @@ def test_start_build_shows_whether_the_skill_works(toolbox: Toolbox) -> None:
     overview = toolbox.call("start_build", archer)
     assert overview["stats"]["CombinedDPS"] == 0
     assert "No usable weapon equipped" in overview["note"]
+    assert "pin=false" in overview["note"]
     bow = toolbox.call(
         "equip_item", {"slot": "Weapon 1", "raw": "Rarity: NORMAL\nShort Bow"}
     )
@@ -234,3 +236,23 @@ def test_equip_tool_anoints_and_pins_the_amulet(arc: Toolbox) -> None:
         {"slot": "Amulet", "unique": "Karui Ward", "anoint": "Whispers of Doom"},
     )
     assert result["pinned"] and result["anoints"] == ["Whispers of Doom"]
+
+
+def test_poe2_dot_skill_overview_reports_total_dot_dps_instead_of_missing_weapon(
+    toolbox: Toolbox,
+) -> None:
+    if not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file():
+        pytest.skip("requires a PoB2 checkout")
+    overview = toolbox.call(
+        "start_build",
+        {
+            "game": "poe2",
+            "class_name": "Sorceress",
+            "ascendancy": "Stormweaver",
+            "level": 90,
+            "main_skill": {"gems": [{"name": "Incinerate", "level": 1}]},
+        },
+    )
+    assert overview["stats"]["TotalDotDPS"] > 0
+    assert "TotalDotDPS" in overview["note"]
+    assert "weapon" not in overview["note"].lower()

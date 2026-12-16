@@ -44,7 +44,12 @@ def _selections(
     row: dict[str, Any], auras: set[str]
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     title, data = row["title"], row["choices"]
-    names = list(dict.fromkeys(v for v in data["variants"] if _current(v)))
+    test_variants = data.get("testVariants", ())
+    names = list(
+        dict.fromkeys(
+            v for v in data["variants"] if v not in test_variants and _current(v)
+        )
+    )
     slots = data["altSlots"]
     if title in ("Watcher's Eye", "Sublime Vision"):
         matching = [v for v in names if v.partition(":")[0].strip().casefold() in auras]
@@ -71,7 +76,7 @@ def _selections(
         groups = data["groups"]
         labels = data["variants"]
         for ids in product(*groups.values()):
-            if len(set(ids)) == len(ids) and all(_current(labels[i - 1]) for i in ids):
+            if len(set(ids)) == len(ids) and all(labels[i - 1] in names for i in ids):
                 yield (
                     " + ".join(labels[i - 1] for i in ids),
                     {"variant_groups": dict(zip(groups, ids))},
@@ -159,6 +164,7 @@ def unique_choices(
             if (
                 title in excluded
                 or data.get("legacy")
+                or (not variants and r.get("requiresVariant"))
                 or r["type"] == "Tincture"
                 or data["physical"] != physical
                 or (not physical and r.get("changesPassiveTree"))
