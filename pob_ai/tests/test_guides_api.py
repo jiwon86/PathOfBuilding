@@ -43,6 +43,7 @@ from pob_ai.web.guides_store import (
     empty_guide_document,
     new_stage,
     normalize_guide_document,
+    normalize_source_url,
     normalize_video_url,
     sanitize_guide_xml,
     validate_guide_links,
@@ -1580,3 +1581,86 @@ def test_capture_from_a_real_character_reads_cold_and_forks_a_clean_copy(
 
         missing = visitor.post(f"/api/guides/{gid}/stages/nope/fork")
         assert (missing.status_code, missing.json()["code"]) == (404, "stage_not_found")
+
+
+def test_source_credit_urls_and_listing_roundtrip(
+    tmp_path: Path, db_bundle_dir: Path
+) -> None:
+    """원작자 크레딧(sourceAuthor·sourceUrl)의 URL 검증과 상세/목록 API 왕복을 검증한다."""
+    assert normalize_source_url("") == ""
+    assert normalize_source_url(None) == ""
+    assert (
+        normalize_source_url("  https://poe.ninja/poe2/pob/2e7eb  ")
+        == "https://poe.ninja/poe2/pob/2e7eb"
+    )
+    for bad_url in (
+        "javascript:alert(1)",
+        "ftp://example.com/build",
+        "https:///missing-host",
+        "https://example.com/a b",
+    ):
+        with pytest.raises(GuideDocumentError) as exc:
+            normalize_source_url(bad_url)
+        assert exc.value.field == "sourceUrl", bad_url
+
+    store = GuidesStore(tmp_path / "sessions")
+    sid = "1234567890abcdef"
+    snap = {
+        "snapshotId": sid,
+        "schemaVersion": 1,
+        "treeVersion": "3_30",
+        "className": "Duelist",
+        "ascendancy": "Champion",
+        "mainSkill": "Arc",
+        "stats": {"CombinedDPS": 120000, "Life": 4000},
+        "skills": {"mainSocketGroup": 1, "groups": []},
+        "slots": [],
+    }
+    doc = normalize_guide_document(
+        {
+            "title": "Credit Test",
+            "sourceAuthor": "  Phylaris   POE  ",
+            "sourceUrl": "https://www.youtube.com/watch?v=udugd0ZMMds",
+            "stages": [{**new_stage("s1", title="Endgame"), "snapshotId": sid}],
+        },
+        snapshots={sid: snap},
+    )
+    assert doc["sourceAuthor"] == "Phylaris POE"
+    assert doc["sourceUrl"] == "https://www.youtube.com/watch?v=udugd0ZMMds"
+
+    with TestClient(_app(tmp_path, db_bundle_dir)) as client:
+        alice_id = _login(client, "code-alice")
+        record = store.create_guide(
+            author_user_id=alice_id,
+            game="poe1",
+            source_session_id=None,
+            document=doc,
+            stage_xml={sid: sanitize_guide_xml(_SAMPLE_XML)},
+        )
+        store.publish(record.guide_id, visibility="public", check=lambda _: None)
+
+        listed = client.get("/api/guides").json()["items"]
+        assert len(listed) == 1
+        assert listed[0]["sourceAuthor"] == "Phylaris POE"
+        assert listed[0]["sourceUrl"] == "https://www.youtube.com/watch?v=udugd0ZMMds"
+
+        detail = client.get(f"/api/guides/{record.guide_id}").json()["guide"]
+        assert detail["document"]["sourceAuthor"] == "Phylaris POE"
+        assert (
+            detail["document"]["sourceUrl"]
+            == "https://www.youtube.com/watch?v=udugd0ZMMds"
+        )
+
+        # 잘못된 sourceUrl 저장 시 422(field=sourceUrl)로 거부
+        bad_resp = client.put(
+            f"/api/guides/{record.guide_id}/draft",
+            headers={"Origin": "http://testserver"},
+            json={
+                "document": {
+                    **detail["document"],
+                    "sourceUrl": "javascript:alert(1)",
+                }
+            },
+        )
+        assert bad_resp.status_code == 422
+        assert bad_resp.json()["field"] == "sourceUrl"

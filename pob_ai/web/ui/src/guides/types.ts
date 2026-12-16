@@ -62,6 +62,8 @@ export interface GuideDocument {
   pros: string[];
   cons: string[];
   videoUrl: string;
+  sourceAuthor?: string;
+  sourceUrl?: string;
   overview: string;
   faq: Array<{ q: string; a: string }>;
   stages: GuideStage[];
@@ -112,6 +114,8 @@ export interface GuideSummary {
   coreUniques?: GuideCoreUnique[];
   stageLabels?: GuideStageLabel[];
   hasVideo?: boolean;
+  sourceAuthor?: string;
+  sourceUrl?: string;
   patchVersion: string;
   tags: string[];
   ratings: GuideRatings;

@@ -213,6 +213,29 @@ def normalize_video_url(raw: Any) -> str:
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
+def normalize_source_url(raw: Any) -> str:
+    """외부 원작자·빌드 출처 URL을 http/https 주소로 검증한다. 빈 값은 빈 문자열이다."""
+    text = _clean_text(raw, field="sourceUrl", max_len=500)
+    if not text:
+        return ""
+    if any(ch.isspace() for ch in text):
+        raise GuideDocumentError(
+            "sourceUrl에는 공백을 쓸 수 없습니다", field="sourceUrl"
+        )
+    try:
+        parts = urlsplit(text)
+    except ValueError as exc:
+        raise GuideDocumentError(
+            "sourceUrl 형식이 올바르지 않습니다", field="sourceUrl"
+        ) from exc
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise GuideDocumentError(
+            "sourceUrl은 http:// 또는 https:// 주소만 쓸 수 있습니다",
+            field="sourceUrl",
+        )
+    return text
+
+
 def empty_guide_document(*, title: str = "") -> dict[str, Any]:
     """새 초안의 빈 GuideDocument."""
     return {
@@ -225,6 +248,8 @@ def empty_guide_document(*, title: str = "") -> dict[str, Any]:
         "pros": [],
         "cons": [],
         "videoUrl": "",
+        "sourceAuthor": "",
+        "sourceUrl": "",
         "overview": "",
         "faq": [],
         "stages": [],
@@ -362,6 +387,10 @@ def normalize_guide_document(
             raw.get("cons"), field="cons", max_items=20, max_len=300
         ),
         "videoUrl": normalize_video_url(raw.get("videoUrl")),
+        "sourceAuthor": _clean_text(
+            raw.get("sourceAuthor"), field="sourceAuthor", max_len=80
+        ),
+        "sourceUrl": normalize_source_url(raw.get("sourceUrl")),
         "overview": _clean_text(
             raw.get("overview"), field="overview", max_len=20000, multiline=True
         ),
@@ -474,6 +503,8 @@ def _listing_preview(document: Mapping[str, Any]) -> dict[str, Any]:
             for stage in stages
         ],
         "hasVideo": bool(document.get("videoUrl")),
+        "sourceAuthor": str(document.get("sourceAuthor") or ""),
+        "sourceUrl": str(document.get("sourceUrl") or ""),
     }
 
 

@@ -5366,3 +5366,79 @@
     height: 440px;
   }
 }
+
+/* ── 원작자 크레딧 편집기 & 열람기 배지 ─────────────────────────────────────── */
+.gd-editor-credit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.gd-source-credit-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(214, 182, 124, 0.34);
+  background: linear-gradient(90deg, rgba(214, 182, 124, 0.12) 0%, rgba(20, 19, 25, 0.85) 100%);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.gd-source-credit-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(214, 182, 124, 0.2);
+  color: #f3d79e;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.gd-source-credit-name {
+  color: #efe7d8;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gd-source-credit-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 6px;
+  border-left: 1px solid rgba(214, 182, 124, 0.26);
+  color: #e2be79;
+  font-weight: 650;
+  text-decoration: none;
+  flex-shrink: 0;
+}
+
+.gd-source-credit-link:hover {
+  color: #fff0cb;
+  text-decoration: underline;
+}
+
+@media (max-width: 860px) {
+  .gd-editor-credit-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .gd-source-credit-bar {
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .gd-source-credit-name {
+    white-space: normal;
+  }
+}

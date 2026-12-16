@@ -11,6 +11,7 @@ import {
   CheckSquare,
   ChevronDown,
   Copy,
+  ExternalLink,
   Eye,
   GitCompareArrows,
   GitFork,
@@ -143,6 +144,21 @@ function fmtStat(val: unknown): string {
 function fmtInt(val: unknown): string {
   if (typeof val !== "number" || !Number.isFinite(val)) return "-";
   return Math.round(val).toLocaleString();
+}
+
+// http/https 외부 출처 URL만 안전하게 허용해 javascript: 등 스킴 주입을 차단한다.
+function resolveSafeHttpUrl(raw?: string | null): { href: string; host: string } | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return null;
+    }
+    return { href: parsed.toString(), host: parsed.hostname.replace(/^www\./, "") };
+  } catch {
+    return null;
+  }
 }
 
 export default function GuideReaderPage({
@@ -580,6 +596,9 @@ export default function GuideReaderPage({
   const hasHeroStageStats = Boolean(heroDpsText || heroEhpText || heroLifeText || heroEsText);
   const heroTimestamp = guide.publishedAt ?? guide.updatedAt;
   const authorInitial = (guide.authorName || "U").trim().charAt(0).toUpperCase();
+  const sourceAuthorText = (doc?.sourceAuthor ?? guide.sourceAuthor ?? "").trim();
+  const safeSourceLink = resolveSafeHttpUrl(doc?.sourceUrl ?? guide.sourceUrl);
+  const hasSourceCredit = Boolean(sourceAuthorText || safeSourceLink);
   // 저장된 가이드 스냅샷은 예전 형식일 수 있어 빠진 목록을 0으로 센다.
   const warningCount = activeSnapshot?.warnings?.length ?? 0;
   const configCount = activeSnapshot?.configSummary?.length ?? 0;
@@ -1414,6 +1433,27 @@ export default function GuideReaderPage({
                       </span>
                     </div>
                   </div>
+
+                  {/* 원작자 크레딧 및 원본 링크 바 */}
+                  {hasSourceCredit && (
+                    <div className="gd-source-credit-bar">
+                      <span className="gd-source-credit-tag">{t("원작", "Credit")}</span>
+                      <span className="gd-source-credit-name">
+                        {sourceAuthorText || safeSourceLink?.host}
+                      </span>
+                      {safeSourceLink && (
+                        <a
+                          className="gd-source-credit-link"
+                          href={safeSourceLink.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          <span>{t("원본 보기", "Original")}</span>
+                          <ExternalLink size={11} aria-hidden="true" />
+                        </a>
+                      )}
+                    </div>
+                  )}
 
                   {/* 단계 연동 보더리스 인라인 핵심 전투 수치 */}
                   {hasHeroStageStats ? (

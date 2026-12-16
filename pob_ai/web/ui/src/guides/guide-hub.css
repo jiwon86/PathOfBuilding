@@ -1687,3 +1687,21 @@
     transform: none;
   }
 }
+
+/* 가이드 목록 카드 · 리스트 행 원작자 크레딧 배지 */
+.gd-source-credit-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 190px;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(214, 182, 124, 0.34);
+  background: rgba(214, 182, 124, 0.11);
+  color: #ebd09b;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

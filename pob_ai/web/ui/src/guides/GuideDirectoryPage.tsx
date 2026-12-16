@@ -808,6 +808,18 @@ export default function GuideDirectoryPage({
                     <h2 className="gd-list-title">{guide.title}</h2>
                     <div className="gd-list-subline">
                       <span>{guide.authorName}</span>
+                      {guide.sourceAuthor?.trim() && (
+                        <span
+                          className="gd-source-credit-pill"
+                          title={
+                            guide.sourceUrl?.trim()
+                              ? `${guide.sourceAuthor.trim()} (${guide.sourceUrl.trim()})`
+                              : guide.sourceAuthor.trim()
+                          }
+                        >
+                          {t(`원작 · ${guide.sourceAuthor.trim()}`, `Credit · ${guide.sourceAuthor.trim()}`)}
+                        </span>
+                      )}
                       {ts > 0 && (
                         <>
                           <span>·</span>
@@ -1179,6 +1191,18 @@ export default function GuideDirectoryPage({
                           </span>
                         )}
                         <span className="gd-author-name">{guide.authorName}</span>
+                        {guide.sourceAuthor?.trim() && (
+                          <span
+                            className="gd-source-credit-pill"
+                            title={
+                              guide.sourceUrl?.trim()
+                                ? `${guide.sourceAuthor.trim()} (${guide.sourceUrl.trim()})`
+                                : guide.sourceAuthor.trim()
+                            }
+                          >
+                            {t(`원작 · ${guide.sourceAuthor.trim()}`, `Credit · ${guide.sourceAuthor.trim()}`)}
+                          </span>
+                        )}
                         {ts > 0 && (
                           <span className="gd-author-time">· {formatRelativeTime(ts, isKo)}</span>
                         )}

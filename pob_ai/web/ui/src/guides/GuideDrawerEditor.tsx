@@ -187,6 +187,8 @@ function normalizeDocument(doc?: Partial<GuideDocument> | null, fallbackTitle = 
     pros: Array.isArray(doc?.pros) ? doc.pros : [],
     cons: Array.isArray(doc?.cons) ? doc.cons : [],
     videoUrl: doc?.videoUrl ?? "",
+    sourceAuthor: doc?.sourceAuthor ?? "",
+    sourceUrl: doc?.sourceUrl ?? "",
     overview: doc?.overview ?? "",
     faq: Array.isArray(doc?.faq) ? doc.faq : [],
     stages,
@@ -2685,6 +2687,45 @@ export default function GuideDrawerEditor({
                     placeholder="https://www.youtube.com/watch?v=..."
                   />
                   {doc.videoUrl && <GuideVideo url={doc.videoUrl} />}
+                </div>
+
+                {/* 외부 빌드 큐레이션·번역 정리 시 원작자와 원본 URL을 명시하는 크레딧 입력 */}
+                <div className="gd-editor-credit-grid">
+                  <div className="gd-field">
+                    <label className="gd-label">
+                      <span>{t("원작자 크레딧", "Original Creator")}</span>
+                      <span className="gd-label-hint">{t("선택 사항", "Optional")}</span>
+                    </label>
+                    <input
+                      type="text"
+                      className="gd-input"
+                      maxLength={80}
+                      value={doc.sourceAuthor ?? ""}
+                      onChange={(e) =>
+                        updateDoc((prev) => ({ ...prev, sourceAuthor: e.target.value }))
+                      }
+                      placeholder={t(
+                        "예: Phylaris POE (외부 빌드 번역·정리 시 입력)",
+                        "e.g., Phylaris POE",
+                      )}
+                    />
+                  </div>
+                  <div className="gd-field">
+                    <label className="gd-label">
+                      <span>{t("원본 빌드/영상 링크", "Original Source URL")}</span>
+                      <span className="gd-label-hint">http(s)</span>
+                    </label>
+                    <input
+                      type="url"
+                      className="gd-input"
+                      maxLength={500}
+                      value={doc.sourceUrl ?? ""}
+                      onChange={(e) =>
+                        updateDoc((prev) => ({ ...prev, sourceUrl: e.target.value }))
+                      }
+                      placeholder="https://www.youtube.com/watch?v=... 또는 https://poe.ninja/..."
+                    />
+                  </div>
                 </div>
               </>
             )}
