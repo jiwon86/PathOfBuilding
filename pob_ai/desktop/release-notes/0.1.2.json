@@ -1,0 +1,5 @@
+{
+  "ko": "앱을 실행할 때 새 버전이 있으면 시작 화면 직후 업데이트 안내 창을 자동으로 띄워 바로 설치할 수 있어요. 설치 완료 시 바탕화면 바로가기가 즉시 표시되도록 개선했습니다.",
+  "en": "POB AGENT now automatically checks for new versions on startup and opens the update window right away when an update is available. Also refreshes Windows Explorer immediately after install so desktop shortcuts appear right away.",
+  "ja": "アプリ起動時に新しいバージョンを自動確認し、更新がある場合はすぐにアップデート案内ウィンドウを表示するようになりました。インストール直後にデスクトップショートカットが即時反映されるよう改善しました。"
+}

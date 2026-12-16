@@ -361,6 +361,22 @@ test("PoE 2 Build Planner(.build) 1클릭 적용과 PoE 1·2 투명 패시브 HU
   // AI 4각 스파클 아이콘 미사용 규칙 검증
   assert.equal(hudSrc.includes("Sparkles"), false);
   assert.equal(overlaySrc.includes("Sparkles"), false);
+
+  // 시작 시 새 버전 감지 → 스플래시 종료 후 오버레이 및 업데이트 안내 창 자동 표시 불변량
+  const updaterRs = fs.readFileSync(path.join(DESKTOP_ROOT, "src-tauri/src/updater.rs"), "utf8");
+  const libRs = fs.readFileSync(path.join(DESKTOP_ROOT, "src-tauri/src/lib.rs"), "utf8");
+  const hooksNsh = fs.readFileSync(
+    path.join(DESKTOP_ROOT, "src-tauri/windows/hooks.nsh"),
+    "utf8",
+  );
+  assert.match(libRs, /Duration::from_millis\(300\)/);
+  assert.match(updaterRs, /startup_prompt_pending/);
+  assert.match(updaterRs, /show_overlay_window\(app\)/);
+  assert.match(overlaySrc, /startupPromptPending/);
+  assert.match(overlaySrc, /startupUpdatePromptShownRef/);
+  assert.match(overlaySrc, /openedForStartupUpdateRef/);
+  assert.match(hooksNsh, /NSIS_HOOK_POSTINSTALL/);
+  assert.match(hooksNsh, /SHChangeNotify/);
 });
 
 test("JS 페이지뷰 비컨(pageMetrics): 허용 버킷 분류·관리자/자동화 제외·중복 억제·프라이버시 헤더 검증", () => {

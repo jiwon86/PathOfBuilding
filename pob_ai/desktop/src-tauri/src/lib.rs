@@ -2223,11 +2223,11 @@ pub fn run() {
             }
             tray_builder.build(app)?;
 
-            // 시작 썸네일 스플래시(화면 중앙 → 트레이로 이동) 실행
+            // 시작 썸네일 스플래시(화면 중앙 → 트레이로 이동) 실행과 병렬로 새 버전 여부를 즉시 확인한다.
             spawn_startup_splash(app.handle(), &initial_config);
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(8)).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 let _ = updater::check(&handle, true).await;
             });
 

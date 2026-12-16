@@ -36,6 +36,8 @@ export interface UpdateStatusSnapshot {
   lastCheck: UpdateCheckResult | null;
   progress: UpdateProgressEvent;
   busy: boolean;
+  /** 앱 실행 직후 감지된 새 버전 자동 안내 팝업 표시 대기 여부 */
+  startupPromptPending?: boolean;
 }
 
 export function createInitialUpdateStatus(currentVersion: string): UpdateStatusSnapshot {
@@ -52,6 +54,7 @@ export function createInitialUpdateStatus(currentVersion: string): UpdateStatusS
       message: null,
     },
     busy: false,
+    startupPromptPending: false,
   };
 }
 

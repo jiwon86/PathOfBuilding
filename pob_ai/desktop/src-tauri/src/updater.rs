@@ -1,9 +1,12 @@
 //! Signed update checks and installation are native-only. The overlay can
 //! request an operation but never supplies a URL, a key, or installer bytes.
 
-use crate::{api_client::OVERLAY_USER_AGENT, diagnostics, OVERLAY_LABEL};
+use crate::{
+    api_client::OVERLAY_USER_AGENT, diagnostics, show_overlay_window, window_bounds, AppState,
+    OVERLAY_LABEL, SPLASH_LABEL,
+};
 use serde::Serialize;
-use std::sync::Mutex;
+use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{menu::MenuItem, AppHandle, Emitter, Manager, Runtime, Wry};
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -65,6 +68,7 @@ pub(super) struct UpdateStatusSnapshot {
     last_check: Option<UpdateCheckResult>,
     progress: UpdateProgressEvent,
     busy: bool,
+    startup_prompt_pending: bool,
 }
 
 #[derive(Default)]
@@ -72,6 +76,7 @@ struct UpdateState {
     last_check: Option<UpdateCheckResult>,
     pending: Option<Update>,
     progress: UpdateProgressEvent,
+    startup_prompt_pending: bool,
 }
 
 pub(super) struct DesktopUpdater {
@@ -101,6 +106,7 @@ impl DesktopUpdater {
             last_check: state.last_check.clone(),
             progress: state.progress.clone(),
             busy: self.operation.try_lock().is_err(),
+            startup_prompt_pending: state.startup_prompt_pending,
         }
     }
 
@@ -195,6 +201,12 @@ impl DesktopUpdater {
             let mut state = self.state.lock().expect("updater state lock");
             state.pending = pending;
             state.last_check = Some(result.clone());
+            // 시작 직후 업데이트가 감지되면 오버레이 WebView가 늦게 마운트돼도 팝업을 띄울 수 있게 표시한다.
+            if startup && result.available {
+                state.startup_prompt_pending = true;
+            } else if !result.available {
+                state.startup_prompt_pending = false;
+            }
         }
         self.progress(app, UpdateProgressEvent {
             stage,
@@ -279,6 +291,21 @@ pub(super) async fn check(app: &AppHandle, startup: bool) -> Result<UpdateCheckR
         diagnostics::log("Desktop update check failed");
     }
     if startup && result.available {
+        // 시작 스플래시 애니메이션이 끝난 뒤 자연스럽게 업데이트 안내 창을 띄운다(최대 2.5초 대기).
+        for _ in 0..25 {
+            if app.get_webview_window(SPLASH_LABEL).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let app_state = app.state::<Arc<AppState>>();
+        app_state.settings_open.store(true, Ordering::SeqCst);
+        if let Some(win) = app.get_webview_window(OVERLAY_LABEL) {
+            if !win.is_visible().unwrap_or(false) {
+                window_bounds::restore(&win, &app_state, false);
+            }
+        }
+        show_overlay_window(app);
         let _ = app.emit_to(OVERLAY_LABEL, "overlay-update-available", &result);
     }
     Ok(result)
@@ -441,5 +468,23 @@ mod tests {
             assert!(service.install(app.handle()).await.is_err());
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn startup_check_marks_prompt_pending_only_when_update_is_available() {
+        let app = app();
+        let (service, server) = serve(200, "0.2.0", SIGNATURE, None).await;
+        let res = service.check_once(app.handle(), true).await.unwrap();
+        assert!(res.available);
+        let snap = serde_json::to_value(service.status()).unwrap();
+        assert_eq!(snap["startupPromptPending"], true);
+        server.await.unwrap();
+
+        let (up_to_date_svc, server2) = serve(200, "0.1.0", SIGNATURE, None).await;
+        let res2 = up_to_date_svc.check_once(app.handle(), true).await.unwrap();
+        assert!(!res2.available);
+        let snap2 = serde_json::to_value(up_to_date_svc.status()).unwrap();
+        assert_eq!(snap2["startupPromptPending"], false);
+        server2.await.unwrap();
     }
 }

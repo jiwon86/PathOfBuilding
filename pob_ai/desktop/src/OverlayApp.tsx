@@ -312,7 +312,7 @@ export const OverlayApp: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusSnapshot>(() =>
-    createInitialUpdateStatus("0.1.0"),
+    createInitialUpdateStatus("0.1.2"),
   );
   const [savingBuildPlanner, setSavingBuildPlanner] = useState(false);
   const [buildPlannerSaved, setBuildPlannerSaved] = useState<SaveBuildPlannerResult | null>(null);
@@ -324,6 +324,10 @@ export const OverlayApp: React.FC = () => {
     updateStatus.busy || isUpdateBusyStage(updateStatus.progress.stage);
 
   const [rawText, setRawText] = useState<string>("");
+  const rawTextRef = useRef("");
+  rawTextRef.current = rawText;
+  const startupUpdatePromptShownRef = useRef(false);
+  const openedForStartupUpdateRef = useRef(false);
   const [activeView, setActiveView] = useState<OverlayViewMode>("price");
   const [captureNotice, setCaptureNotice] = useState<string | null>(null);
   const [elevationRequired, setElevationRequired] = useState<boolean>(false);
@@ -546,6 +550,10 @@ export const OverlayApp: React.FC = () => {
         return;
       }
       if (payload.text) {
+        openedForStartupUpdateRef.current = false;
+        if (!updateBusyRef.current) {
+          setUpdateModalOpen(false);
+        }
         setElevationRequired(false);
         const targetGame: GameId =
           conn.activeBuild?.game ??
@@ -599,6 +607,17 @@ export const OverlayApp: React.FC = () => {
     try {
       const snap = await invoke<UpdateStatusSnapshot>("overlay_get_update_status");
       setUpdateStatus(snap);
+      // 시작 직후 확인이 이벤트 구독보다 먼저 끝났어도 업데이트 안내 창을 놓치지 않고 1회 띄운다.
+      if (
+        snap.startupPromptPending &&
+        snap.lastCheck?.available &&
+        !startupUpdatePromptShownRef.current
+      ) {
+        startupUpdatePromptShownRef.current = true;
+        openedForStartupUpdateRef.current = !rawTextRef.current;
+        setSettingsOpen(false);
+        setUpdateModalOpen(true);
+      }
     } catch {
       // 브라우저 미리보기나 구버전 코어에서는 무시
     }
@@ -698,6 +717,7 @@ export const OverlayApp: React.FC = () => {
         currentVersion: res.currentVersion || prev.currentVersion,
         lastCheck: res,
         busy: false,
+        startupPromptPending: res.available,
         progress: {
           stage: res.available ? "available" : "up_to_date",
           version: res.version,
@@ -707,6 +727,13 @@ export const OverlayApp: React.FC = () => {
           message: res.error,
         },
       }));
+      // 앱 실행 시 새 버전이 감지되면 업데이트 안내 창을 자동으로 연다.
+      if (res.available && !startupUpdatePromptShownRef.current) {
+        startupUpdatePromptShownRef.current = true;
+        openedForStartupUpdateRef.current = !rawTextRef.current;
+        setSettingsOpen(false);
+        setUpdateModalOpen(true);
+      }
     });
     const unlistenProg = listen<UpdateProgressEvent>("overlay-update-progress", (event) => {
       const prog = event.payload;
@@ -717,6 +744,7 @@ export const OverlayApp: React.FC = () => {
       }));
     });
     const unlistenOpen = listen("overlay-open-update", () => {
+      openedForStartupUpdateRef.current = false;
       setSettingsOpen(false);
       setUpdateModalOpen(true);
       void refreshUpdateStatus();
@@ -1729,7 +1757,14 @@ export const OverlayApp: React.FC = () => {
         open={updateModalOpen}
         lang={lang}
         status={updateStatus}
-        onClose={() => setUpdateModalOpen(false)}
+        onClose={() => {
+          setUpdateModalOpen(false);
+          // 시작 시 업데이트 안내 용도로만 열렸고 본문 아이템이 없으면 오버레이도 함께 숨긴다.
+          if (openedForStartupUpdateRef.current && !rawTextRef.current && !updateBusyRef.current) {
+            openedForStartupUpdateRef.current = false;
+            void invoke("overlay_hide").catch(() => {});
+          }
+        }}
         onCheckUpdate={handleCheckUpdate}
         onInstallUpdate={handleInstallUpdate}
       />
