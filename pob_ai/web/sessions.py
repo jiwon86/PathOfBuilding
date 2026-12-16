@@ -2444,9 +2444,14 @@ class WebSessionManager:
                 first = engine.preview_item(raw, no_input_cache=no_input_cache)
                 candidates = first["candidateSlots"]
                 previews[first["slot"]] = first
+                # 반지나 쌍수 가능한 한손무기(Weapon 1/2 쌍)는 두 슬롯을 함께 비교한다.
+                is_dual_weapon = len(candidates) >= 2 and frozenset(candidates[:2]) in (
+                    frozenset({"Weapon 1", "Weapon 2"}),
+                    frozenset({"Weapon 1 Swap", "Weapon 2 Swap"}),
+                )
                 slots = (
                     candidates[:max_slots]
-                    if first["item"]["type"] == "Ring"
+                    if first["item"]["type"] == "Ring" or is_dual_weapon
                     else [first["slot"]]
                 )
             for slot in slots:

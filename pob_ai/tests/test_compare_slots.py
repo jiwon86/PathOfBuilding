@@ -625,3 +625,64 @@ def test_comparison_admission_rejects_contention_and_releases_on_error() -> None
             raise RuntimeError("interrupted")
     with budget.admit("build", "ip", "user") as again:
         assert again
+
+
+@_REQUIRES_POE2
+@pytest.mark.skipif(
+    not DbStore().has_game("poe2"), reason="requires the published PoE2 DB bundle"
+)
+def test_korean_dual_wield_bloodletting_dagger_compares_both_hands_and_equips(
+    tmp_path: Path,
+) -> None:
+    """2줄 고정 옵션을 가진 단검이 양손 비교(Weapon 1/2)와 보조무기 장착까지 통과한다."""
+    raw = """아이템 종류: 단검
+아이템 희귀도: 희귀
+유황 파멸
+출혈 과다 단검
+--------
+물리 피해: 13-34
+번개 피해: 2-29 (lightning)
+치명타 명중 확률: 19.05% (augmented)
+초당 공격 횟수: 1.70
+--------
+요구 사항: 레벨 39, 46 민첩, 33 지능
+--------
+아이템 레벨: 42
+--------
+{ 고정 속성 부여 }
+이 무기의 매복 명중이 준 피해의 29(21-37)%와 동일한
+타락한 피를 명중 시 유발
+--------
+{ 접두어 속성 부여 "촉진시키는" (등급: 6) — 피해, 원소, 화염, 냉기, 번개 }
+공격 스킬의 원소 피해 21(19-35)% 증가
+{ 접두어 속성 부여 "타닥대는" (등급: 8) — 피해, 원소, 번개, 공격 }
+번개 피해 2(1-2)~29(20-30) 추가
+{ 접미어 속성 부여 "- 재난" (등급: 4) — 공격, 치명타 }
+치명타 확률 27(27-36)% 증가
+{ 접미어 속성 부여 "- 학생" (등급: 7) — 능력치 }
+지능 +11(9-12)"""
+    app = create_app(session_store_dir=tmp_path, item_assets=_artwork(tmp_path))
+    with TestClient(app) as client:
+        session = client.post(
+            "/api/sessions/new", json={"game": "poe2", "level": 50}
+        ).json()
+        items = f"/api/sessions/{session['sessionId']}/items/"
+        w1 = client.post(items + "equip", json={"slot": "Weapon 1", "raw": raw})
+        assert w1.status_code == 200, w1.text
+        multi = client.post(items + "compare-slots", json={"raw": raw})
+        assert multi.status_code == 200, multi.text
+        report = multi.json()
+        # PoB2 엔진 자체가 매복 타락한 피 2줄 고정 옵션을 미지원으로 보고해 partial 경고를 보존한다.
+        assert report["normalization"]["status"] == "partial"
+        assert (
+            "이 무기의 매복 명중이 준 피해의 29(21-37)%와 동일한"
+            in report["normalization"]["unresolvedLines"]
+        )
+        assert report["candidateSlots"] == ["Weapon 1", "Weapon 2"]
+        assert [row["slot"] for row in report["results"]] == ["Weapon 1", "Weapon 2"]
+        assert all(row["ok"] for row in report["results"])
+        w2 = client.post(items + "equip", json={"slot": "Weapon 2", "raw": raw})
+        assert w2.status_code == 200, w2.text
+        slots = {s["name"]: s.get("item") for s in w2.json()["slots"]}
+        assert slots["Weapon 1"]["baseName"] == "Bloodletting Dagger"
+        assert slots["Weapon 2"]["baseName"] == "Bloodletting Dagger"

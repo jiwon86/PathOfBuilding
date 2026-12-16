@@ -526,6 +526,81 @@ def test_elemental_weapon_enchant_does_not_resolve_other_ambiguous_effects(
         assert trade is not None and trade["unresolvedLines"] == [bad.splitlines()[-1]]
 
 
+@_NEEDS_INDEX
+def test_poe2_corruption_enhancement_on_equipment(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    for base, tags, effect, english in (
+        (
+            "우아한 육척봉",
+            "공격, 속도",
+            "공격 속도 7(6-8)% 증가",
+            "7(6-8)% increased Attack Speed",
+        ),
+        (
+            "고드름 지팡이",
+            "시전자, 속도",
+            "시전 속도 12(10-15)% 증가",
+            "12(10-15)% increased Cast Speed",
+        ),
+        (
+            "지지자 레깅스",
+            "화염, 저항",
+            "화염 저항 +22(20-25)%",
+            "+22(20-25)% to Fire Resistance",
+        ),
+        ("루비 반지", "마나", "마나 최대치 +21(20-25)", "+21(20-25) to maximum Mana"),
+    ):
+        prefix = f"희귀도: 희귀\n희귀 장비\n{base}\n--------\n"
+        raw = prefix + f"{{ 타락 향상 — {tags} }}\n{effect}"
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "ok"
+        assert result["normalizedRaw"].endswith(
+            "{ Corruption Enhancement }\n" + english
+        )
+        for text in (raw, result["normalizedRaw"]):
+            trade = normalizer.normalize_trade("poe2", text)
+            assert trade and not trade["unresolvedLines"]
+            assert [line["scope"] for line in trade["lines"]] == ["enchant"]
+        item = poe2_engine.preview_item(result["normalizedRaw"])["item"]
+        assert not item["unsupportedLines"] and len(item["enchantModifiers"]) == 1
+
+
+@_NEEDS_INDEX
+def test_basic_corrupted_weapon_speed_needs_matching_roll_and_type(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    for base, effect, expected in (
+        ("우아한 육척봉", "공격 속도 7% 증가", "7% increased Attack Speed"),
+        ("고드름 지팡이", "시전 속도 12% 증가", "12% increased Cast Speed"),
+    ):
+        raw = f"희귀도: 희귀\n희귀 장비\n{base}\n--------\n{effect} (enchant)"
+        assert normalizer.normalize("poe2", raw)["normalizedRaw"].endswith(
+            expected + " (enchant)"
+        )
+        trade = normalizer.normalize_trade("poe2", raw)
+        assert trade and trade["lines"][0]["english"] == expected
+    for bad in (
+        "우아한 육척봉\n--------\n시전 속도 12% 증가 (enchant)",
+        "고드름 지팡이\n--------\n공격 속도 7% 증가 (enchant)",
+        "고드름 지팡이\n--------\n시전 속도 16% 증가 (enchant)",
+        "우아한 육척봉\n--------\n{ 타락 향상 }\n공격 속도 7(1-20)% 증가",
+        "루비 반지\n--------\n{ 타락 향상 }\n화염 저항 25%",
+        "루비 반지\n--------\n{ 타락 향상 }\n마나 최대치 +21 (implicit)",
+        "자수정 호신부\n--------\n{ 타락 향상 }\n마나 최대치 +21",
+    ):
+        assert (
+            normalizer.normalize("poe2", "희귀도: 희귀\n희귀 장비\n" + bad)["status"]
+            == "blocked"
+        )
+    assert (
+        normalizer.normalize("poe1", _RARE + "\n{ 타락 향상 }\n마나 최대치 +21")[
+            "status"
+        ]
+        == "blocked"
+    )
+
+
 def test_only_a_final_standalone_stash_price_section_is_omitted(
     normalizer: ItemClipboardNormalizer,
 ) -> None:
@@ -707,13 +782,243 @@ def test_ordinary_copy_requires_one_matching_affix(
     for raw in (
         _RARE + "\n" + cast + " (implicit)",
         "희귀도: 희귀\n희귀 허리띠\n이중 허리띠\n--------\n" + cast,
-        "희귀도: 희귀\n희귀 석궁\n합금 석궁\n--------\n유탄 스킬의 재사용 횟수 +1회",
+        "희귀도: 희귀\n희귀 석궁\n합금 석궁\n--------\n유탄 스킬의 재사용 횟수 +4회",
         "희귀도: 고유\n죽음의 재촉\n에메랄드 반지\n--------\n화염 저항 25%",
     ):
         blocked = normalizer.normalize("poe2", raw)
         assert blocked["normalizedRaw"] is None
         assert blocked["lines"][-1]["status"] == "ambiguous"
         assert blocked["unresolvedLines"] == [raw.splitlines()[-1]]
+
+
+_DAGGER = (
+    "희귀도: 희귀\n희귀 단검\n출혈 과다 단검\n--------\n아이템 레벨: 83\n--------\n"
+)
+_BLOOD = "이 무기의 매복 명중이 준 피해의 29(21-37)%와 동일한\n타락한 피를 명중 시 유발"
+_BLOOD_EN = (
+    "Ambushing Hits with this Weapon inflict Corrupted Blood on\n"
+    "Hit equal to 29(21-37)% of Damage dealt"
+)
+_DAGGER_PREFIXES = (
+    '{ 접두어 속성 부여 "잔혹한" }\n물리 피해 140(135-154)% 증가\n'
+    '{ 접두어 속성 부여 "독재자의" }\n물리 피해 75(75-79)% 증가\n정확도 +180(175-200)'
+)
+
+
+@_NEEDS_INDEX
+@pytest.mark.parametrize("advanced", [False, True])
+def test_multiline_implicit_is_one_trade_effect(
+    normalizer: ItemClipboardNormalizer, advanced: bool
+) -> None:
+    effect = _BLOOD if advanced else _BLOOD.replace("(21-37)", "") + " (implicit)"
+    raw = _DAGGER + ("{ 고정 속성 부여 }\n" if advanced else "") + effect
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert [line["original"] for line in result["lines"]] == raw.splitlines()
+    expected = _BLOOD_EN if advanced else _BLOOD_EN.replace("(21-37)", "")
+    if not advanced:
+        expected = " (implicit)\n".join(expected.splitlines()) + " (implicit)"
+    assert result["normalizedRaw"].endswith(expected)
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and not trade["unresolvedLines"]
+    assert len(trade["lines"]) == 1
+    line = trade["lines"][0]
+    assert line["scope"] == "implicit" and line["original"] == effect
+    assert line["english"] == _BLOOD_EN.replace("(21-37)", "")
+    english = normalizer.normalize_trade("poe2", result["normalizedRaw"])
+    assert english and not english["unresolvedLines"]
+    assert len(english["lines"]) == 1
+    assert english["lines"][0]["scope"] == "implicit"
+    for boundary in ("\n", "--------\n", "{ 접두어 속성 부여 }\n"):
+        split = raw.replace("\n타락한 피", "\n" + boundary + "타락한 피")
+        assert normalizer.normalize("poe2", split)["status"] == "blocked"
+
+
+@_NEEDS_INDEX
+def test_multiline_effect_reports_the_same_failure_on_each_line(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    implicit = _BLOOD + " (implicit)"
+    for text, status, category in (
+        (implicit + "\n" + implicit, "ambiguous", "ambiguous_mod"),
+        (_BLOOD + " (rune)", "unknown", "rune_conflict"),
+    ):
+        result = normalizer.normalize("poe2", _DAGGER + text)
+        assert result["blockCategory"] == category
+        first, last = result["lines"][-2:]
+        assert first["status"] == last["status"] == status
+        assert first["reason"] and first["reason"] == last["reason"]
+        assert result["unresolvedLines"] == text.splitlines()[-2:]
+        assert result["lines"][2]["status"] == "ok"
+
+
+@_NEEDS_INDEX
+def test_dagger_normal_and_hybrid_copy_equip_together(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    basic = (
+        _DAGGER
+        + _BLOOD.replace("(21-37)", "")
+        + " (implicit)\n--------\n물리 피해 215% 증가\n정확도 +180"
+    )
+    advanced = (
+        _DAGGER + "{ 고정 속성 부여 }\n" + _BLOOD + "\n--------\n" + _DAGGER_PREFIXES
+    )
+    copied = normalizer.normalize_affix_item("poe2", advanced)
+    assert copied and copied.implicit_lines == tuple(_BLOOD_EN.splitlines())
+    for slot, text in (("Weapon 1", basic), ("Weapon 2", advanced)):
+        raw = normalizer.normalize("poe2", text)["normalizedRaw"]
+        assert poe2_engine.preview_item(raw)["candidateSlots"] == [
+            "Weapon 1",
+            "Weapon 2",
+        ]
+        assert not poe2_engine.equip(slot, raw=raw)["displaced"]
+    ordinary, hybrid = (
+        poe2_engine.get_item(slot)["item"] for slot in ("Weapon 1", "Weapon 2")
+    )
+    assert ordinary["baseName"] == hybrid["baseName"] == "Bloodletting Dagger"
+    assert ordinary["properties"] == hybrid["properties"]
+    assert hybrid["explicits"][:2] == [
+        "140% increased Physical Damage",
+        "75% increased Physical Damage",
+    ]
+    for item in (ordinary, hybrid):
+        assert len(item["implicits"]) == 2
+        assert "inflict Corrupted Blood" in item["implicits"][0]
+        assert item["implicits"][1].startswith("Hit equal to ")
+
+
+def test_multiline_exact_and_reordered_template(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    exact = "혼미 축적 유발 불가\n혼미 유발 불가 — 변경이 불가능한 값 (분열됨)"
+    result = normalizer.normalize("poe2", _RARE + "\n" + exact)
+    assert result["status"] == "ok"
+    assert (
+        "Cannot inflict Daze — Unscalable Value (fractured)" in result["normalizedRaw"]
+    )
+    raw = (
+        "희귀도: 고유\n키타바의 갈증\n맹신자 투구\n--------\n"
+        "스킬 사용 또는 발동을 위해 초기 비용으로 마나 100 이상 소모 시\n"
+        "50%의 확률로 장착된 주문 발동, 재사용 대기시간 0.1초"
+    )
+    result = normalizer.normalize("poe1", raw)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith(
+        "50% chance to Trigger Socketed Spells when you Spend at least 100 Mana on an\n"
+        "Upfront Cost to Use or Trigger a Skill, with a 0.1 second Cooldown"
+    )
+
+
+@_NEEDS_INDEX
+def test_duplicate_stat_requires_distinct_affix_headers(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    result = normalizer.normalize("poe2", _DAGGER + _DAGGER_PREFIXES)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].count("increased Physical Damage") == 2
+    for text in (
+        _DAGGER_PREFIXES + "\n물리 피해 75% 증가",
+        _DAGGER_PREFIXES + "\n--------\n물리 피해 75% 증가",
+        "물리 피해 140% 증가\n" + _DAGGER_PREFIXES,
+    ):
+        result = normalizer.normalize("poe2", _DAGGER + text)
+        assert (
+            result["status"] == "blocked" and result["blockCategory"] == "ambiguous_mod"
+        )
+
+
+@_NEEDS_INDEX
+def test_poe2_scoped_equipment_readings(normalizer: ItemClipboardNormalizer) -> None:
+    for text, expected in (
+        (
+            "{ 고정 속성 부여 }\n치명타 확률 22(20-24)% 증가",
+            "22(20-24)% increased Critical Hit Chance",
+        ),
+        ("공격 속도 5% 증가 (implicit)", "5% increased Attack Speed (implicit)"),
+        ("명중한 적 하나당 생명력 2 획득", "Grants 2 Life per Enemy Hit"),
+    ):
+        result = normalizer.normalize("poe2", _DAGGER + text)
+        assert result["status"] == "ok" and result["normalizedRaw"].endswith(expected)
+    staff = "희귀도: 희귀\n희귀 장비\n고드름 지팡이\n--------\n"
+    effect = "피해의 47(40-50)%를 추가 카오스 피해로 획득"
+    assert normalizer.normalize("poe2", staff + effect)["status"] == "blocked"
+    for text, status in (
+        (effect + " (모독)", "ok"),
+        ('{ 훼손된 접두어 속성 부여 "사전에 없는 접사" }\n' + effect, "partial"),
+    ):
+        result = normalizer.normalize("poe2", staff + text)
+        assert result["status"] == status
+        assert (
+            "Gain 47(40-50)% of Damage as Extra Chaos Damage" in result["normalizedRaw"]
+        )
+        trade = normalizer.normalize_trade("poe2", staff + text)
+        assert trade and trade["lines"][0]["scope"] == "desecrated"
+    reload = (
+        "희귀도: 희귀\n희귀 장비\n합금 석궁\n--------\n"
+        '{ 훼손된 접미어 속성 부여 "- 쿠르갈" }\n재장전 속도 19(17-25)% 증가'
+    )
+    result = normalizer.normalize("poe2", reload)
+    assert result["status"] == "ok"
+    assert result["normalizedRaw"].endswith("19(17-25)% increased Reload speed")
+
+
+@_NEEDS_INDEX
+def test_grenade_use_count_must_match_the_affix(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    base = "희귀도: 희귀\n희귀 석궁\n합금 석궁\n--------\n"
+    for count, label, unit in (
+        (1, "저장", "Use"),
+        (2, "군수품", "Uses"),
+        (3, "적축", "Uses"),
+    ):
+        effect = f"유탄 스킬의 재사용 횟수 +{count}회"
+        header = f'{{ 접미어 속성 부여 "- {label}" }}\n'
+        for prefix in ("", header):
+            raw = base + prefix + effect
+            result = normalizer.normalize("poe2", raw)
+            assert result["status"] == "ok"
+            assert result["normalizedRaw"].endswith(
+                f"Grenade Skills have +{count} Cooldown {unit}"
+            )
+        wrong = base + header + effect.replace(str(count), str(count % 3 + 1))
+        assert normalizer.normalize("poe2", wrong)["status"] == "blocked"
+        trade = normalizer.normalize_trade("poe2", wrong)
+        assert trade and not trade["lines"]
+
+
+@_NEEDS_INDEX
+def test_poe2_charm_display_lines_are_not_modifiers(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    display = "4초 지속\n사용 시 충전 40 중 30 소모\n현재 충전량: 40"
+    hint = (
+        "조건이 충족되면 자동으로 사용됩니다. 허리띠에 장착 중일 때만 충전이 유지됩니다. "
+        "우물에서 충전하거나 몬스터를 처치해서 충전할 수 있습니다."
+    )
+    raw = (
+        "아이템 종류: 호신부\n희귀도: 마법\n자수정 호신부 - 외과의사\n--------\n"
+        f"{display}\n--------\n요구 사항: 레벨 40\n--------\n아이템 레벨: 83\n--------\n"
+        "{ 고정 속성 }\n명중으로 카오스 피해를 받을 때 사용됨\n--------\n"
+        '{ 접미어 속성 부여 "- 외과의사" (등급: 1) — 플라스크 }\n'
+        f"적 처치 시 33(31-35)%의 확률로 충전 획득\n--------\n{hint}"
+    )
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert [
+        line["original"] for line in result["lines"] if line["normalized"] == ""
+    ] == [*display.splitlines(), hint]
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and [line["scope"] for line in trade["lines"]] == [
+        "implicit",
+        "explicit",
+    ]
+    assert normalizer.normalize("poe2", _RARE + "\n4초 지속")["status"] == "blocked"
+    assert (
+        normalizer.normalize("poe2", raw.replace("4초 지속", "4초 지속 +20%"))["status"]
+        == "blocked"
+    )
 
 
 @_NEEDS_INDEX

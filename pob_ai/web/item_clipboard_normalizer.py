@@ -194,6 +194,16 @@ _CANNOT_USE = re.compile(
 _POE2_QUIVER_HINT = re.compile(
     r"(?:활 장착 시에만 장착할 수 있습니다|Can only be equipped if you are wielding a Bow)\.?"
 )
+_POE2_CHARM_DISPLAY = re.compile(
+    r"[0-9]+(?:\.[0-9]+)?초 지속|사용 시 충전 [0-9]+ 중 [0-9]+ 소모|현재 충전량: [0-9]+"
+    r"|조건이 충족되면 자동으로 사용됩니다\. 허리띠에 장착 중일 때만 충전이 유지됩니다\. "
+    r"우물에서 충전하거나 몬스터를 처치해서 충전할 수 있습니다\."
+)
+# 이 여덟 문구의 Grants 쪽만 스킬 설명이다. 명중 시 생명력 획득 등은 장비에도 존재한다.
+_POE2_EQUIPMENT_STAT = re.compile(
+    r"#% (?:increased|reduced) (?:Attack Speed|Cast Speed|Critical Hit Chance)"
+    r"|#% (?:more|less) Spell Damage"
+)
 _POE2_JEWEL_HINT = re.compile(
     r"패시브 스킬 트리에서 포인트를 할당한 주얼 슬롯에 장착하십시오\."
     r"(?: 우클릭하면 슬롯에서 제거됩니다\.)?"
@@ -205,6 +215,11 @@ _POE2_DESECRATION_HINT = re.compile(
 )
 _POE2_CORRUPTION = re.compile(
     r'\{\s*(?:타락 향상|Corruption Enhancement)(?:\s+[-—]\s+[^{}"]+)?\s*\}'
+)
+# ModCorrupted.lua의 CorruptionLocalIncreasedAttackSpeed1, CorruptionIncreasedCastSpeed1.
+# 일반 복사는 현재 값만, 고급 복사는 표시된 범위까지 확인한다.
+_POE2_CORRUPTED_SPEED = re.compile(
+    r"[6-8](?:\(6-8\))?% increased Attack Speed|1[0-5](?:\(10-15\))?% increased Cast Speed"
 )
 _POE2_CAPPED_GRANT = re.compile(
     r"(스킬 부여: |Grants Skill: Level )([1-9][0-9]?)((?:레벨)? [^()]+) "
@@ -419,6 +434,16 @@ def _signature(english: str, *, exact_case: bool = False) -> str:
     return signature if exact_case else signature.casefold()
 
 
+def _affix_signature(english: str, *, exact_case: bool = False) -> str:
+    # 유탄 횟수는 등급별 고정값이다. 숫자를 지우면 +1 Use와 +2/+3 Uses를 구별할 수 없다.
+    if english.startswith("Grenade Skills have +") and english.endswith(
+        (" Cooldown Use", " Cooldown Uses")
+    ):
+        value = _INLINE_RANGE.sub("", english)
+        return value if exact_case else value.casefold()
+    return _signature(english, exact_case=exact_case)
+
+
 def _requires_text(fields: Iterable[tuple[str, str]]) -> str:
     parts: list[str] = []
     for label, value in fields:
@@ -525,10 +550,17 @@ class _Item:
     name: str
     base: str
     kind: str
-    implicits: frozenset[str] = frozenset()
+    implicits: tuple[str, ...] = ()
     unique_id: str | None = None
     req_level: int = 0
     base_id: str | None = field(default=None, compare=False)
+
+    def matches_implicit(self, english: str) -> bool:
+        signature = _signature(english)
+        if "\n" not in signature:
+            return signature in self.implicits
+        # 색인의 summaryLines는 한 옵션도 표시 줄마다 나누어 저장한다.
+        return f"\n{signature}\n" in "\n" + "\n".join(self.implicits) + "\n"
 
     @property
     def affix_kind(self) -> str:
@@ -549,7 +581,7 @@ class _Affix:
     exact_case: bool
 
     def matches(self, english: str) -> bool:
-        return _signature(english, exact_case=self.exact_case) in self.stats
+        return _affix_signature(english, exact_case=self.exact_case) in self.stats
 
 
 def _affix_kinds(family: dict[str, Any], tier: dict[str, Any]) -> Iterable[str]:
@@ -790,6 +822,16 @@ class _Catalog:
         self.properties = _POE2_PROPERTIES if game == "poe2" else _PROPERTIES
         data = json.loads(bundle.body(game, "ko"))
         self.index = _StatIndex(data["exactStats"], data["statTemplates"], "ko")
+        self.multiline_lengths: dict[str, set[int]] = defaultdict(set)
+        for pattern in chain(
+            self.index.exact,
+            self.index.templates,
+            self.index.english_exact,
+            self.index.english_templates,
+        ):
+            if "\n" in pattern:
+                first = _SLOT.sub("#", pattern.partition("\n")[0])
+                self.multiline_lengths[first].add(pattern.count("\n") + 1)
         self.items: dict[str, set[_Item]] = defaultdict(set)
         self.item_name_lengths: frozenset[int] = frozenset()
         self.base_skills: dict[str, set[_Stat]] = defaultdict(set)
@@ -802,6 +844,7 @@ class _Catalog:
         )
         self.weapon_types: set[str] = set()
         self.explicit_by_kind: dict[str, set[str]] = defaultdict(set)
+        self.desecrated_by_kind: dict[str, set[str]] = defaultdict(set)
         self.has_index = db.has_game(game)
         if not self.has_index:
             for en, ko in data["items"].items():
@@ -841,7 +884,7 @@ class _Catalog:
                 entry.get("name", entry["baseName"]),
                 entry["baseName"],
                 kind,
-                frozenset(_signature(s) for s in entry.get("summaryLines", ())),
+                tuple(_signature(s) for s in entry.get("summaryLines", ())),
                 entry["id"] if entry.get("kind") == "unique" else None,
                 entry.get("reqLevel", 0) if game == "poe2" else 0,
                 entry.get("id") if entry.get("kind") == "base" else None,
@@ -890,7 +933,7 @@ class _Catalog:
                 continue
             # The localized copy can have two English readings differing only
             # in case (e.g. "charge" and "Charge"). Use the pool's spelling.
-            exact_case = pool in _AFFIX_POOLS.values()
+            exact_case = pool == "desecrated" or pool in _AFFIX_POOLS.values()
             for tier in family["tiers"]:
                 labels = [s for s in (tier["affix"], tier.get("affixKo")) if s]
                 if pool != "desecrated" and family["type"] == "Suffix":
@@ -899,13 +942,16 @@ class _Catalog:
                     tier["id"],
                     tier["affix"],
                     frozenset(
-                        _signature(s, exact_case=exact_case) for s in tier["stats"]
+                        _affix_signature(s, exact_case=exact_case)
+                        for s in tier["stats"]
                     ),
                     frozenset(family["tags"]),
                     exact_case,
                 )
                 for kind in _affix_kinds(family, tier):
-                    if pool != "desecrated":
+                    if pool == "desecrated":
+                        self.desecrated_by_kind[kind].update(affix.stats)
+                    else:
                         self.explicit_by_kind[kind].update(affix.stats)
                     for label in labels:
                         names[kind, family["type"], label.removeprefix("- ")].add(affix)
@@ -1175,12 +1221,15 @@ class _KoreanItem:
         self.socket_count = 0
         self.rune_lines: dict[int, str] = {}
         self.pending_header: int | None = None
+        self.affix_header: int | None = None
+        self.multiline_ends: dict[int, int] = {}
         self.affixes: set[_Affix] = set()
         self.unique: _Item | None = None
         self.unique_name = ""
         self.unique_stats: set[str] | None = None
         self.type_stats: set[str] | None = None
-        self.seen: set[tuple[str, str]] = set()
+        self.seen_properties: set[str] = set()
+        self.seen_effects: dict[tuple[str, str], int | None] = {}
 
     def hold(
         self,
@@ -1193,9 +1242,11 @@ class _KoreanItem:
     ) -> None:
         if normalized is None and self.block_category == "other":
             self.block_category = category
-        self.lines[i] = _line(
-            self.raw[i], normalized, "ambiguous" if ambiguous else "unknown", reason
-        )
+        # 베이스나 홈 검증에서 나중에 보류해도 해당 옵션의 원문 줄에만 적용한다.
+        for j in range(i, self.multiline_ends.get(i, i) + 1):
+            self.lines[j] = _line(
+                self.raw[j], normalized, "ambiguous" if ambiguous else "unknown", reason
+            )
 
     def _headerless_reason(self, first: int, rest: list[int]) -> str | None:
         """Explain incomplete copies without turning them into item input."""
@@ -1325,13 +1376,17 @@ class _KoreanItem:
             if self.unique_name
             else None
         )
+        effect_end = -1
         for pos, i in enumerate(indices):
+            if i <= effect_end:
+                continue
             after_unique = (
                 i == last_separator
                 and self.section == "Unique"
                 and self.pending_header is None
             )
             self.parse_line(i, self.raw[i].strip())
+            effect_end = self.multiline_ends.get(i, i)
             if after_unique and self.flavour_tail(indices[pos + 1 :]):
                 break
         self.close_section()
@@ -1466,6 +1521,9 @@ class _KoreanItem:
             return False
         if self.kind == "Quiver":
             return bool(_POE2_QUIVER_HINT.fullmatch(text))
+        if self.kind == "Charm" and not self.section:
+            # 지속시간과 충전량은 PoB가 베이스와 실제 옵션으로 계산한다.
+            return bool(_POE2_CHARM_DISPLAY.fullmatch(text))
         if self.kind == "Jewel":
             return bool(_POE2_JEWEL_HINT.fullmatch(text)) or (
                 bool(_POE2_DESECRATION_HINT.fullmatch(text))
@@ -1523,6 +1581,7 @@ class _KoreanItem:
             self.pending_header = None
         self.section = ""
         self.affix_mark = ""
+        self.affix_header = None
         self.affixes.clear()
 
     def parse_line(self, i: int, text: str) -> None:
@@ -1541,16 +1600,14 @@ class _KoreanItem:
             inline := _INLINE_REQUIREMENTS.fullmatch(text)
         ):
             requirements = _inline_requirements(inline[1])
-            if not requirements or any(
-                ("property", label) in self.seen for label in requirements
-            ):
+            if not requirements or not self.seen_properties.isdisjoint(requirements):
                 self.hold(
                     i,
                     "요구 사항의 형식이 잘못되었거나 중복되었습니다",
                     category="unrecognized_property",
                 )
                 return
-            self.seen.update(("property", label) for label in requirements)
+            self.seen_properties.update(requirements)
             self.reported.update(requirements)
             if _AUGMENTED.search(inline[1]):
                 self.adjusted_requirements = True
@@ -1567,7 +1624,8 @@ class _KoreanItem:
             self.close_section()
             if (
                 self.catalog.game == "poe2"
-                and self.kind == "Jewel"
+                and self.kind in self.catalog.types.values()
+                and self.kind not in ("Flask", "Charm")
                 and _POE2_CORRUPTION.fullmatch(text)
             ):
                 self.section = "enchant"
@@ -1591,8 +1649,8 @@ class _KoreanItem:
             value = _property_value(
                 label, raw_value, game=self.catalog.game, kind=self.kind
             )
-            if value is not None and ("property", label) not in self.seen:
-                self.seen.add(("property", label))
+            if value is not None and label not in self.seen_properties:
+                self.seen_properties.add(label)
                 if self.section == "requirements":
                     self.requirements[i] = (label, value)
                     self.reported[label] = value
@@ -1616,7 +1674,7 @@ class _KoreanItem:
         self.pending_header = None
         self.parse_effect(i, text)
 
-    def parse_effect(self, i: int, text: str) -> None:
+    def effect_parts(self, text: str) -> tuple[str, str, bool]:
         mark = ""
         if text.endswith(")"):
             effect, _, suffix = text.rpartition("(")
@@ -1626,6 +1684,50 @@ class _KoreanItem:
         unscalable = bool(_UNSCALABLE.search(text))
         if unscalable:
             text = _UNSCALABLE.sub("", text).rstrip()
+        return text, mark, unscalable
+
+    def effect_stats(self, text: str) -> set[_Stat]:
+        return self.catalog.stats(text, english=self.trade and not _HANGUL.search(text))
+
+    def read_effect(self, i: int, text: str) -> tuple[str, str, bool, set[_Stat]]:
+        text, mark, unscalable = self.effect_parts(text)
+        options = self.effect_stats(text)
+        if text in self.catalog.base_skills:
+            return text, mark, unscalable, options
+
+        # 사전에 등록된 길이만 검사한다. 기본 복사는 마지막 줄에만 표식이 있고
+        # PoB용 영문으로 변환한 입력은 모든 줄에 같은 표식이 있다.
+        lengths = self.catalog.multiline_lengths.get(_ROLL.sub("#", text), ())
+        for length in sorted(lengths, reverse=True):
+            end = i + length - 1
+            if end >= len(self.raw):
+                continue
+            tail = [line.strip() for line in self.raw[i + 1 : end + 1]]
+            if any(not s or s == "--------" or s.startswith("{") for s in tail):
+                continue
+            parts = [self.effect_parts(s) for s in tail]
+            if any(p[1:] != (mark, unscalable) for p in parts[:-1]):
+                continue
+            _, last_mark, last_unscalable = parts[-1]
+            if (mark or unscalable) and (mark, unscalable) != (
+                last_mark,
+                last_unscalable,
+            ):
+                continue
+            tail = [p[0] for p in parts]
+            joined = "\n".join([text, *tail])
+            combined = self.effect_stats(joined)
+            if not combined:
+                continue
+            # 독립적으로 해석되는 연속 옵션은 각각의 거래 필터와 중복 검사를 보존한다.
+            if options and all(self.effect_stats(s) for s in tail):
+                continue
+            self.multiline_ends[i] = end
+            return joined, last_mark, last_unscalable, combined
+        return text, mark, unscalable, options
+
+    def parse_effect(self, i: int, text: str) -> None:
+        text, mark, unscalable, options = self.read_effect(i, text)
         if (
             not self.trade
             and "rune" in (mark, self.section)
@@ -1655,14 +1757,11 @@ class _KoreanItem:
             )
             return
         scope = self.affix_mark or mark or section_scope or "explicit"
-        options = self.catalog.stats(
-            text, english=self.trade and not _HANGUL.search(text)
-        )
         if not options and text in self.catalog.base_skills:
             options = {
                 c
                 for c in self.catalog.base_skills[text]
-                if any(_signature(c.en) in b.implicits for b in self.variants)
+                if any(b.matches_implicit(c.en) for b in self.variants)
             }
         if (
             scope == "explicit"
@@ -1670,7 +1769,7 @@ class _KoreanItem:
             and self.catalog.game == "poe2"
             and any(
                 c.en.startswith("Grants Skill: ")
-                and any(_signature(c.en) in b.implicits for b in self.variants)
+                and any(b.matches_implicit(c.en) for b in self.variants)
                 for c in options
             )
         ):
@@ -1681,14 +1780,14 @@ class _KoreanItem:
             matching = {
                 b
                 for b in self.variants
-                if any(_signature(c.en) in b.implicits for c in options)
+                if any(b.matches_implicit(c.en) for c in options)
             }
             if matching:
                 self.bases = self.bases & matching
                 options = {
                     c
                     for c in options
-                    if any(_signature(c.en) in b.implicits for b in self.bases)
+                    if any(b.matches_implicit(c.en) for b in self.bases)
                 }
         if self.affixes:
             options = {c for c in options if any(a.matches(c.en) for a in self.affixes)}
@@ -1732,11 +1831,18 @@ class _KoreanItem:
                 for c in options
                 if self.unique_stats and _signature(c.en) in self.unique_stats
             }
+            if not allowed and scope == "desecrated":
+                dedicated = self.catalog.desecrated_by_kind.get(self.kind, set())
+                allowed = {
+                    c
+                    for c in options
+                    if _affix_signature(c.en, exact_case=True) in dedicated
+                }
             if not allowed and self.type_stats:
                 allowed = {
                     c
                     for c in options
-                    if _signature(c.en, exact_case=self.kind in _AFFIX_POOLS)
+                    if _affix_signature(c.en, exact_case=self.kind in _AFFIX_POOLS)
                     in self.type_stats
                 }
             if len(allowed) == 1:
@@ -1757,6 +1863,28 @@ class _KoreanItem:
                 # Only UniqueManaLeechLocal2/3 in ModItemExclusive.lua have
                 # this interval. The two templates have different trade IDs.
                 options = {c for c in options if c.template == _POE2_LOCAL_MANA_LEECH}
+        if (
+            len(options) == 2
+            and self.catalog.game == "poe2"
+            and scope in ("implicit", "enchant")
+            and self.kind in self.catalog.weapon_types
+            and not self.affixes
+        ):
+            for candidate in options:
+                if scope == "enchant" and not (
+                    _POE2_CORRUPTED_SPEED.fullmatch(candidate.en)
+                    and _signature(candidate.en)
+                    in self.catalog.explicit_by_kind.get(self.kind, set())
+                ):
+                    continue
+                template = candidate.template
+                if (
+                    template
+                    and _POE2_EQUIPMENT_STAT.fullmatch(template)
+                    and any(c.template == "Grants " + template for c in options)
+                ):
+                    options = {candidate}
+                    break
         if len(options) != 1:
             category = "ambiguous_mod" if options else "unrecognized_mod"
             if (
@@ -1801,12 +1929,13 @@ class _KoreanItem:
         if "level requirement" in stat.en.casefold():
             self.adjusted_requirements = True
         rolled = _INLINE_RANGE.sub("", stat.en)
+        end = self.multiline_ends.get(i, i)
         if self.trade:
             # Keep literal numbers (e.g. "per 10 Strength") in the source
             # template. Only the clipboard's advanced roll ranges are removed.
             self.trade_lines.append(
                 {
-                    "original": self.raw[i],
+                    "original": "\n".join(self.raw[i : end + 1]),
                     "english": rolled,
                     "templateEn": stat.template or stat.en,
                     "scope": scope,
@@ -1818,7 +1947,12 @@ class _KoreanItem:
                 scope if scope in ("implicit", "rune", "enchant") else "explicit",
                 stat.stat_id or _signature(stat.en),
             )
-            if effect_key in self.seen:
+            # 순수 접사와 복합 접사가 같은 효과를 줄 수 있다. 양쪽 모두 별도
+            # 접두/접미 헤더로 구분될 때만 허용하고, 일반 복사와 룬은 구분하지 않는다.
+            header = self.affix_header if effect_key[0] == "explicit" else None
+            if effect_key in self.seen_effects and (
+                header is None or self.seen_effects[effect_key] in (None, header)
+            ):
                 self.hold(
                     i,
                     "동일 효과의 중복 여부를 확인할 수 없습니다",
@@ -1826,15 +1960,20 @@ class _KoreanItem:
                     category="rune_conflict" if scope == "rune" else "ambiguous_mod",
                 )
                 return
-            self.seen.add(effect_key)
+            self.seen_effects[effect_key] = header
             if scope == "rune":
                 self.rune_lines[i] = rolled
         # PoB reconstructs socketed augments from their *current* values.
         value = rolled if scope == "rune" else stat.en
-        if unscalable and not self.trade:
-            value += " — Unscalable Value"
-        normalized = value + (f" ({mark})" if mark else "")
-        self.lines[i] = _line(self.raw[i], normalized, stat_id=stat.stat_id)
+        suffix = " — Unscalable Value" if unscalable and not self.trade else ""
+        if mark:
+            suffix += f" ({mark})"
+        # PoB는 표식을 줄 단위로 읽는다. 번역 전후 줄 수가 달라도 원문별 진단을 보존한다.
+        normalized = value.replace("\n", suffix + "\n") + suffix
+        parts = normalized.split("\n", end - i)
+        for j in range(i, end + 1):
+            part = parts[j - i] if j - i < len(parts) else ""
+            self.lines[j] = _line(self.raw[j], part, stat_id=stat.stat_id)
 
     def advanced(self, i: int, match: re.Match[str]) -> None:
         qualifier, kind, name, tier, tags = match.groups()
@@ -1852,6 +1991,8 @@ class _KoreanItem:
             self.section = "Unique"
         else:
             self.section = _MARKS[kind.lower()]
+        if self.section in ("Prefix", "Suffix"):
+            self.affix_header = i
         heading = self.section.capitalize() + " Modifier"
         if qualifier:
             self.affix_mark = self.catalog.marks.get(
@@ -1959,7 +2100,8 @@ class _AffixItemParser(_KoreanItem):
         if unscalable or scope not in ("implicit", "explicit"):
             self.hold(i, "일반 접사만 판정할 수 있습니다")
         elif scope == "implicit":
-            self.implicit_lines.append(stat.en)
+            # 제작 비교는 엔진의 베이스 고정 옵션과 표시 줄 단위로 대조한다.
+            self.implicit_lines.extend(stat.en.splitlines())
         elif self.section in ("Prefix", "Suffix") and self.affixes:
             self.group_lines.append(stat.en)
         else:
@@ -1969,7 +2111,7 @@ class _AffixItemParser(_KoreanItem):
         if self.group_lines:
             # Every effect must come from the same tier. A partial hybrid or
             # duplicated effect must not masquerade as a complete modifier.
-            signatures = {_signature(line) for line in self.group_lines}
+            signatures = {_affix_signature(line) for line in self.group_lines}
             ids = frozenset(
                 a.mod_id
                 for a in self.affixes
