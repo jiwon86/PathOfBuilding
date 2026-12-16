@@ -13,6 +13,8 @@ import pytest
 
 from pob_ai.scripts import ggpk_runtime
 from pob_ai.scripts import sync_client_i18n as sci
+from pob_ai.web.localization import LocalizationCatalog, LocalizationUnavailableError
+from pob_ai.web.localization_local import LocalDictionaryError
 
 
 def test_compile_game_dictionary_uses_only_the_requested_client_text() -> None:
@@ -172,6 +174,78 @@ def test_compile_raw_extraction_majority_vote_exact_lines_and_tier_aliases() -> 
 
     _, poe1_kw = sci.compile_raw_extraction(raw, "poe1")
     assert poe1_kw is None
+
+
+def test_trade_bases_survive_poe2_korean_export_and_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    groups = {
+        "Waystones": {
+            "ko": "경로석",
+            "bases": ["Waystone (Tier 15)"],
+            "prefixes": ["지옥불의"],
+            "suffixes": ["숙적"],
+        },
+        "Uncut Skill Gems": {
+            "ko": "미가공 스킬 젬",
+            "bases": ["Uncut Skill Gem (Level 10)"],
+            "prefixes": [],
+            "suffixes": [],
+        },
+    }
+    raw = {
+        "items": {"Waystone (Tier 15)": "경로석 (15등급)"},
+        "gems": {"Uncut Skill Gem (Level 10)": "미가공 스킬 젬 (10레벨)"},
+    }
+    assert "tradeBases" not in sci.compile_raw_extraction(raw, "poe2")[0]
+    source = dict(raw, tradeBases=groups)
+    assert "tradeBases" not in sci.compile_raw_extraction(source, "poe1")[0]
+    ja = {"items": {"Ruby Ring": "ルビーの指輪"}, "tradeBases": groups}
+    assert "tradeBases" not in sci.compile_game_dictionary(ja, "poe2", "ja")
+
+    ko, keywords = sci.compile_raw_extraction(source, "poe2")
+    export = sci.write_local_exports(tmp_path, "poe2", ko, keywords)
+    monkeypatch.setenv("POE2_CLIENT_DIR", str(tmp_path))
+    monkeypatch.setenv("POE2_KO_DICTIONARY", export["koPath"])
+
+    def offline(_url: str) -> Any:
+        raise ValueError("offline")
+
+    catalog = LocalizationCatalog(tmp_path / "cache", fetch_json=offline)
+    assert catalog.get("poe2")["tradeBases"] == groups
+    snapshot = catalog.read_cached_snapshot("poe2")
+    assert snapshot["data"]["tradeBases"] == groups
+    snapshot["data"]["items"].clear()
+    (catalog.cache_dir / "poe2_ko.json").write_text(
+        json.dumps(snapshot), encoding="utf-8"
+    )
+    with pytest.raises(LocalizationUnavailableError):
+        catalog.read_cached_snapshot("poe2")
+
+
+def test_trade_bases_reject_malformed_or_ambiguous_classes() -> None:
+    row = {
+        "ko": "경로석",
+        "bases": ["Waystone (Tier 15)"],
+        "prefixes": [],
+        "suffixes": [],
+    }
+    for invalid in (
+        None,
+        {"": row},
+        {"Waystones": row, "Relics": row},
+        {"Waystones": dict(row, ko="  ")},
+        {"Waystones": dict(row, bases=[])},
+        {"Waystones": dict(row, bases=["Unknown"])},
+        {"Waystones": dict(row, prefixes="지옥불의")},
+        {"Waystones": dict(row, suffixes=[None])},
+    ):
+        raw = {
+            "items": {"Waystone (Tier 15)": "경로석 (15등급)"},
+            "tradeBases": invalid,
+        }
+        with pytest.raises(LocalDictionaryError, match="tradeBases"):
+            sci.compile_raw_extraction(raw, "poe2")
 
 
 def test_update_unique_flavour_bundle_preserves_other_game_and_matches_variants(

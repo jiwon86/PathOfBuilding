@@ -14,7 +14,14 @@ import {
   X,
 } from "lucide-react";
 import { api, formatApiError } from "../api";
-import { canAddActiveGem, newSkillGroupPatch, skillGroupReplacement } from "../skillGroups";
+import {
+  canAddActiveGem,
+  findGemPatchProblem,
+  findSkillReplacementProblem,
+  newSkillGroupPatch,
+  skillGroupReplacement,
+  type SkillRequestProblem,
+} from "../skillGroups";
 import { useGemCompatibility } from "./useGemCompatibility";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
@@ -49,6 +56,8 @@ interface Props {
   onSetGroupWeaponSets?: (group: number, weaponSets: WeaponSetNumber[]) => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
+  /** 엔진이 거절할 것이 확실해 보내지 않은 스킬 변경의 사유를 알린다. */
+  onError?: (message: string) => void;
 }
 
 type DrawerMode =
@@ -301,6 +310,7 @@ export const SkillsTab: React.FC<Props> = ({
   onSetGroupWeaponSets,
   onSelectPreset,
   onOpenPresetManager,
+  onError,
 }) => {
   const { lang, isKo, t } = useI18n();
   const useLocalizedPack = isKo || (lang === "ja" && state.game === "poe2");
@@ -619,19 +629,52 @@ export const SkillsTab: React.FC<Props> = ({
     else { setHoverGem(null); request.timer = window.setTimeout(load, 160); }
   };
 
+  // 엔진이 거절할 것이 확실한 요청(가져온 빌드의 미지원 젬, 젬 없는 그룹)은 보내지 않고 원인과 해결 방법을 알린다.
+  const describeSkillProblem = (problem: SkillRequestProblem): string => {
+    if (problem.kind === "unresolved_gem") {
+      return t(
+        `그룹 ${problem.group}의 "${problem.gemName}" 젬을 PoB가 인식하지 못해 스킬 변경을 저장할 수 없습니다. 이 젬을 교체하거나 제거하고, 필요하면 그룹을 삭제하세요.`,
+        `PoB does not recognise "${problem.gemName}" in group ${problem.group}, so skill changes cannot be saved. Replace or remove that gem, or delete the group.`,
+      );
+    }
+    const name = problem.label || `#${problem.group}`;
+    return t(
+      `젬이 없는 스킬 그룹(${name})이 있어 스킬 변경을 저장할 수 없습니다. 휴지통 버튼으로 이 그룹을 먼저 삭제하세요.`,
+      `Skill group ${name} has no gems, so skill changes cannot be saved. Delete that group first.`,
+    );
+  };
+
+  const sendGroupReplacement = (next: SkillGroup[], mainSocketGroup: number) => {
+    const problem = findSkillReplacementProblem(next);
+    if (problem) {
+      onError?.(describeSkillProblem(problem));
+      return;
+    }
+    onUpdateSkills(skillGroupReplacement(next, mainSocketGroup));
+  };
+
+  const sendGemPatch = (patch: SkillGemPatch) => {
+    const problem = findGemPatchProblem(groups, patch);
+    if (problem) {
+      onError?.(describeSkillProblem(problem));
+      return;
+    }
+    onPatchGem(patch);
+  };
+
   const mutateGroup = (groupIndex: number, updater: (grp: SkillGroup) => SkillGroup) => {
     if (readOnly) return;
     const target = groups.find((g) => g.index === groupIndex);
     if (!target || target.source) return;
     const next = groups.map((g) => (g.index === groupIndex ? updater(g) : g));
-    onUpdateSkills(skillGroupReplacement(next, state.skills.mainSocketGroup));
+    sendGroupReplacement(next, state.skills.mainSocketGroup);
   };
 
   const handleAddNewGroup = (gemName: string) => {
     if (readOnly) return;
     setHoverGem(null);
     setDrawer(null);
-    onPatchGem(newSkillGroupPatch(groups, gemName));
+    sendGemPatch(newSkillGroupPatch(groups, gemName));
   };
 
   const handleDeleteGroup = (target: SkillGroup) => {
@@ -640,7 +683,7 @@ export const SkillsTab: React.FC<Props> = ({
     if (drawer && "groupIndex" in drawer && drawer.groupIndex === target.index) {
       setDrawer(null);
     }
-    onUpdateSkills(skillGroupReplacement(remaining, 1));
+    sendGroupReplacement(remaining, 1);
   };
 
   const openPickSupport = (groupIndex: number, replaceIndex?: number) => {
@@ -805,7 +848,7 @@ export const SkillsTab: React.FC<Props> = ({
       const index = drawer.replaceIndex ?? pickTargetGroup.gems.length + 1;
       const socketLimit = state.game === "poe2" ? (state.profile.maxSupports || 5) + 1 : 6;
       if (drawer.replaceIndex === undefined && index > socketLimit) return;
-      onPatchGem({ group: pickTargetGroup.index, index, name, support: supportLane, quality: 0, enabled: true });
+      sendGemPatch({ group: pickTargetGroup.index, index, name, support: supportLane, quality: 0, enabled: true });
       if (drawer.replaceIndex !== undefined) {
         setDrawer({ kind: "inspect", groupIndex: pickTargetGroup.index, gemIdx: index - 1 });
       } else if (index >= socketLimit) {
@@ -814,7 +857,7 @@ export const SkillsTab: React.FC<Props> = ({
     } else if (drawer?.kind === "add-skill") {
       if (busy || !filteredActiveSkills.some((gem) => gem.name === name)) return;
       if (drawer.replaceGroupIndex) {
-        onPatchGem({ group: drawer.replaceGroupIndex, index: 1, name, support: false, quality: 0, enabled: true });
+        sendGemPatch({ group: drawer.replaceGroupIndex, index: 1, name, support: false, quality: 0, enabled: true });
         setDrawer({ kind: "inspect", groupIndex: drawer.replaceGroupIndex, gemIdx: 0 });
       } else {
         handleAddNewGroup(name);
@@ -1012,6 +1055,14 @@ export const SkillsTab: React.FC<Props> = ({
                             {t("부여", "Granted")}
                           </span>
                         )}
+                        {grp.gems.some((gem) => gem.error) && (
+                          <span
+                            className="skill-tag-pill is-warn"
+                            title={grp.gems.flatMap((gem) => (gem.error ? [`${gem.name}: ${gem.error}`] : [])).join("\n")}
+                          >
+                            {t("인식 못한 젬", "Unknown gem")}
+                          </span>
+                        )}
                         {isPoe2 && grp.weaponSets && (() => {
                           const wsInfo = grp.weaponSets;
                           const wsCount: 2 | 3 =
@@ -1157,7 +1208,7 @@ export const SkillsTab: React.FC<Props> = ({
                                   e.preventDefault();
                                   if (compact || readOnly) return;
                                   if (busy || (grp.source && (!isPoe2 || grp.noSupports || !gem.support))) return;
-                                  onPatchGem({
+                                  sendGemPatch({
                                     group: grp.index,
                                     index: gemIdx + 1,
                                     enabled: !gem.enabled,
@@ -1520,7 +1571,7 @@ export const SkillsTab: React.FC<Props> = ({
                           checked={inspectedGem.enabled}
                           disabled={busy || !canEditInspected}
                           onChange={(e) =>
-                            onPatchGem({
+                            sendGemPatch({
                               group: inspectedGroup.index,
                               index: drawer.gemIdx + 1,
                               enabled: e.target.checked,
@@ -1544,7 +1595,7 @@ export const SkillsTab: React.FC<Props> = ({
                               max={30}
                               disabled={busy || !canEditInspected}
                               onChange={(e) =>
-                                onPatchGem({
+                                sendGemPatch({
                                   group: inspectedGroup.index,
                                   index: drawer.gemIdx + 1,
                                   level: Math.max(1, Math.min(30, Number(e.target.value) || 1)),
@@ -1559,7 +1610,7 @@ export const SkillsTab: React.FC<Props> = ({
                                   className={`preset-mini-btn ${inspectedGem.level === lv ? "is-active" : ""}`}
                                   disabled={busy}
                                   onClick={() =>
-                                    onPatchGem({
+                                    sendGemPatch({
                                       group: inspectedGroup.index,
                                       index: drawer.gemIdx + 1,
                                       level: lv,
@@ -1583,7 +1634,7 @@ export const SkillsTab: React.FC<Props> = ({
                               max={30}
                               disabled={busy || !canEditInspected}
                               onChange={(e) =>
-                                onPatchGem({
+                                sendGemPatch({
                                   group: inspectedGroup.index,
                                   index: drawer.gemIdx + 1,
                                   quality: Math.max(0, Math.min(30, Number(e.target.value) || 0)),
@@ -1598,7 +1649,7 @@ export const SkillsTab: React.FC<Props> = ({
                                   className={`preset-mini-btn ${inspectedGem.quality === q ? "is-active" : ""}`}
                                   disabled={busy}
                                   onClick={() =>
-                                    onPatchGem({
+                                    sendGemPatch({
                                       group: inspectedGroup.index,
                                       index: drawer.gemIdx + 1,
                                       quality: q,
@@ -1623,7 +1674,7 @@ export const SkillsTab: React.FC<Props> = ({
                           value={inspectedGem.skillPart ?? 1}
                           disabled={busy || !canEditInspected}
                           onChange={(e) =>
-                            onPatchGem({
+                            sendGemPatch({
                               group: inspectedGroup.index,
                               index: drawer.gemIdx + 1,
                               skillPart: Number(e.target.value),
@@ -1682,21 +1733,33 @@ export const SkillsTab: React.FC<Props> = ({
                             </button>
                           )}
                           {canEditInspected && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-danger"
-                              disabled={busy}
-                              onClick={() => {
-                                onPatchGem({
-                                  group: inspectedGroup.index,
-                                  index: drawer.gemIdx + 1,
-                                  name: null,
-                                });
-                                setDrawer(null);
-                              }}
-                            >
-                              <Trash2 size={12} /> {t("소켓에서 제거", "Remove")}
-                            </button>
+                            // 그룹의 마지막 젬을 빼면 빈 그룹이 남아 이후 일괄 저장이 모두 거절되므로 그룹째 삭제한다.
+                            inspectedGroup.gems.length === 1 && !inspectedGroup.source ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                disabled={busy}
+                                onClick={() => handleDeleteGroup(inspectedGroup)}
+                              >
+                                <Trash2 size={12} /> {t("그룹 삭제", "Delete")}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                disabled={busy}
+                                onClick={() => {
+                                  sendGemPatch({
+                                    group: inspectedGroup.index,
+                                    index: drawer.gemIdx + 1,
+                                    name: null,
+                                  });
+                                  setDrawer(null);
+                                }}
+                              >
+                                <Trash2 size={12} /> {t("소켓에서 제거", "Remove")}
+                              </button>
+                            )
                           )}
                         </>
                       ) : (

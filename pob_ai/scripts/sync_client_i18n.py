@@ -595,6 +595,8 @@ def compile_raw_extraction(
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """원시 추출 JSON을 ko.json 규격(및 PoE2 keywords_ko.json)으로 컴파일하고 스키마 검증한다."""
     ko_payload = compile_game_dictionary(raw, game, "ko")
+    if game == "poe2" and "tradeBases" in raw:
+        ko_payload["tradeBases"] = raw["tradeBases"]
 
     # 웹 서버의 로컬 사전 로더와 동일한 스키마 검증 통과 필수
     _dictionary_data(ko_payload, game)

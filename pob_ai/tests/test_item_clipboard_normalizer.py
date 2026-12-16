@@ -80,6 +80,68 @@ def test_normal_copy(normalizer: ItemClipboardNormalizer, game: GameId) -> None:
 
 
 @_NEEDS_INDEX
+@pytest.mark.parametrize(
+    ("header", "name", "english", "slot"),
+    [
+        (
+            "아이템 종류：갑옷\n아이템 희귀도 : 희귀",
+            "가죽 조끼",
+            "Leather Vest",
+            "Body Armour",
+        ),
+        (
+            "Item Class : Amulets\nRarity：Rare",
+            "담청색 목걸이",
+            "Azure Amulet",
+            "Amulet",
+        ),
+        (
+            "아이템 착용 불가. 아이템 효과 미적용\n--------\n아이템 종류: 목걸이\n아이템 희귀도: 희귀",
+            "담청색 목걸이",
+            "Azure Amulet",
+            "Amulet",
+        ),
+    ],
+    ids=["body-armour", "mixed-amulet", "warning"],
+)
+def test_poe2_localized_clipboard_headers(
+    normalizer: ItemClipboardNormalizer,
+    poe2_engine: Engine,
+    header: str,
+    name: str,
+    english: str,
+    slot: str,
+) -> None:
+    raw = f"{header}\n죽음의 매듭\n{name}\n--------\n아이템 레벨: 70"
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok", result["unresolvedLines"]
+    assert [line["original"] for line in result["lines"]] == raw.splitlines()
+    item = poe2_engine.preview_item(result["normalizedRaw"], slot)["item"]
+    assert item["baseName"] == english and item["rarity"] == "RARE"
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and trade["baseTypeEn"] == english
+
+
+@_NEEDS_INDEX
+def test_poe2_superior_normal_weapon(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    raw = "아이템 종류: 활\n아이템 희귀도: 일반\n상급 조잡한 활\n--------\n퀄리티: +12%"
+    for base in ("상급 조잡한 활", "Superior Crude Bow"):
+        text = raw.replace("상급 조잡한 활", base)
+        result = normalizer.normalize("poe2", text)
+        assert result["status"] == "ok", result["unresolvedLines"]
+        item = poe2_engine.preview_item(result["normalizedRaw"], "Weapon 1")["item"]
+        assert item["baseName"] == "Crude Bow" and item["quality"] == 12
+        trade = normalizer.normalize_trade("poe2", text)
+        assert trade and trade["baseTypeEn"] == "Crude Bow"
+    for base in ("상급 상급 조잡한 활", "상급 미등록 활", "상급 담청색 목걸이"):
+        text = raw.replace("상급 조잡한 활", base)
+        assert normalizer.normalize("poe2", text)["status"] == "blocked"
+        assert normalizer.normalize_trade("poe2", text) is None
+
+
+@_NEEDS_INDEX
 def test_advanced_copy(normalizer: ItemClipboardNormalizer) -> None:
     result = normalizer.normalize("poe2", _ADVANCED)
     assert result["status"] == "ok"
@@ -635,6 +697,104 @@ def test_only_a_final_standalone_stash_price_section_is_omitted(
         assert trade and trade["unresolvedLines"]
 
 
+@pytest.mark.parametrize(
+    ("item_class", "rarity", "text", "label", "base"),
+    [
+        ("증강물", "화폐", "숙달 룬", "Augment", "Adept Rune"),
+        ("증강물", "일반", "곰 우상", "Augment", "Bear Idol"),
+        ("증강물", "화폐", "타카티의 영혼 핵", "Augment", "Soul Core of Tacati"),
+        ("중첩 가능 화폐", "화폐", "카오스 오브", "Stackable Currency", "Chaos Orb"),
+        (
+            "경로석",
+            "마법",
+            "지옥불의 경로석 (15등급) - 숙적",
+            "Waystones",
+            "Waystone (Tier 15)",
+        ),
+        ("서판", "희귀", "죽음의 매듭\n균열 서판", "Tablet", "Breach Tablet"),
+        ("Tablet", "Magic", "Challenger's Breach Tablet", "Tablet", "Breach Tablet"),
+        ("유물", "마법", "요지부동의 단지 유물", "Relics", "Urn Relic"),
+    ],
+)
+def test_verified_trade_bases_do_not_become_equipment(
+    normalizer: ItemClipboardNormalizer,
+    item_class: str,
+    rarity: str,
+    text: str,
+    label: str,
+    base: str,
+) -> None:
+    raw = (
+        f"아이템 종류: {item_class}\n희귀도: {rarity}\n{text}\n--------\n미확인 효과 +9"
+    )
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and trade["baseTypeEn"] == base and trade["itemClassEn"] == label
+    assert trade["nameEn"] is None and trade["lines"] == []
+    assert trade["unresolvedLines"] == ["미확인 효과 +9"]
+    assert normalizer.normalize("poe2", raw)["status"] == "blocked"
+
+
+@_NEEDS_INDEX
+def test_poe2_client_subclasses_keep_their_equipment_types(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    for label, name, english in (
+        ("거대 방패", "오래된 거대 방패", "Aged Tower Shield"),
+        ("타지", "금빛 타지", "Aureate Targe"),
+        ("문양 방패", "검은강철 문양 방패", "Blacksteel Crest Shield"),
+    ):
+        raw = f"아이템 종류: {label}\n희귀도: 일반\n{name}"
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "ok"
+        item = poe2_engine.preview_item(result["normalizedRaw"], "Weapon 2")["item"]
+        assert item["baseName"] == english
+        trade = normalizer.normalize_trade("poe2", raw)
+        assert trade and trade["baseTypeEn"] == english
+    wrong = "아이템 종류: 타지\n희귀도: 일반\n오래된 거대 방패"
+    assert normalizer.normalize("poe2", wrong)["status"] == "blocked"
+    assert normalizer.normalize_trade("poe2", wrong) is None
+
+
+@_NEEDS_INDEX
+def test_same_name_augments_need_an_exact_requirement(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    raw = "아이템 종류: 증강물\n희귀도: 화폐\n분해의 수호하는 룬\n--------\n"
+    for requirements, base in (
+        ("요구 사항: 레벨 15", "Warding Rune of Disintegration"),
+        ("요구 사항:\n레벨: 30", "Warding Rune of Salvaging"),
+    ):
+        item = normalizer.normalize_trade("poe2", raw + requirements)
+        assert item and item["baseTypeEn"] == base and not item["unresolvedLines"]
+    for invalid in (
+        "",
+        "아이템 레벨: 15",
+        "요구 사항: 레벨 16",
+        "요구 사항: 레벨 15 (augmented)",
+        "요구 사항: 레벨 15\n요구 사항: 레벨 30",
+    ):
+        item, failure = normalizer.normalize_trade_with_diagnostics(
+            "poe2", raw + invalid
+        )
+        assert item is None and failure and failure["reason"] == "base_ambiguous"
+
+
+def test_trade_base_requires_a_trusted_class_and_unambiguous_name(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    for item_class, rarity, title in [
+        ("경로석", "일반", "루비 반지"),
+        ("서판", "일반", "숙달 룬"),
+        ("경로석", "마법", "가짜 경로석 (15등급)"),
+        ("경로석", "마법", "도전자의 경로석 (15등급)"),
+        ("증강물", "화폐", "가짜 숙달 룬"),
+        ("서판", "고유", "가짜\n균열 서판"),
+        ("증강물", "희귀", "가짜\n숙달 룬"),
+    ]:
+        raw = f"아이템 종류: {item_class}\n희귀도: {rarity}\n{title}"
+        assert normalizer.normalize_trade("poe2", raw) is None
+
+
 @_NEEDS_INDEX
 def test_trade_advanced_ko_and_en_have_same_filters(
     normalizer: ItemClipboardNormalizer,
@@ -961,6 +1121,70 @@ def test_poe2_scoped_equipment_readings(normalizer: ItemClipboardNormalizer) -> 
     result = normalizer.normalize("poe2", reload)
     assert result["status"] == "ok"
     assert result["normalizedRaw"].endswith("19(17-25)% increased Reload speed")
+
+
+@_NEEDS_INDEX
+def test_poe2_advanced_fixed_rolls_use_current_value(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    for base, header, effect, english in (
+        (
+            "지지자 레깅스",
+            '{ 접두어 속성 부여 "헬리온의"(등급: 1, 레벨: 82) — 속도 }',
+            "이동 속도 38(35)% 증가",
+            "38% increased Movement Speed",
+        ),
+        (
+            "호박 목걸이",
+            '{ 접미어 속성 부여 "- 악령술사"(레벨: 75) }',
+            "모든 주문 스킬 레벨 +3(3)",
+            "+3 to Level of all Spell Skills",
+        ),
+        (
+            "기원 허리띠",
+            "{ 고정 속성 부여 }",
+            "호신부 슬롯 1(1)개 보유",
+            "Has 1 Charm Slot",
+        ),
+    ):
+        prefix = f"희귀도: 희귀\n희귀 장비\n{base}\n--------\n{header}\n"
+        raw = prefix + effect
+        result = normalizer.normalize("poe2", raw)
+        assert result["status"] == "ok"
+        assert result["normalizedRaw"].endswith("\n" + english)
+        preview = poe2_engine.preview_item(result["normalizedRaw"])["item"]
+        assert not preview["unsupportedLines"]
+        for text in (raw, result["normalizedRaw"]):
+            trade = normalizer.normalize_trade("poe2", text)
+            assert trade and not trade["unresolvedLines"]
+            assert trade["lines"][0]["english"] == english
+    belt = "희귀도: 희귀\n희귀 장비\n기원 허리띠\n--------\n{ 고정 속성 부여 }\n"
+    for malformed in ("1(1)2", "1(1)(1-3)", "1(기타)"):
+        bad = belt + f"호신부 슬롯 {malformed}개 보유"
+        assert normalizer.normalize("poe2", bad)["status"] == "blocked"
+
+
+@_NEEDS_INDEX
+def test_poe2_crossbow_fixed_counts_require_matching_suffix(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    base = "희귀도: 희귀\n희귀 석궁\n합금 석궁\n--------\n"
+    for text, expected, wrong in (
+        ("볼트 1개 추가 장전", "Loads an additional bolt", "- 격발"),
+        (
+            "유탄 스킬이 투사체 1개 추가 발사",
+            "Grenade Skills Fire an additional Projectile",
+            "- 포격",
+        ),
+    ):
+        result = normalizer.normalize("poe2", base + text)
+        assert result["status"] == "ok" and result["normalizedRaw"].endswith(expected)
+        trade = normalizer.normalize_trade("poe2", base + text)
+        assert trade and trade["lines"][0]["english"] == expected
+        mismatched = base + f'{{ 접미어 속성 부여 "{wrong}" }}\n' + text
+        assert normalizer.normalize("poe2", mismatched)["status"] == "blocked"
+        trade = normalizer.normalize_trade("poe2", mismatched)
+        assert trade and not trade["lines"]
 
 
 @_NEEDS_INDEX
@@ -2150,3 +2374,64 @@ def test_poe2_timeless_jewel_corruption_roll_applies_in_allocated_socket(
         assert item["enchantModifiers"] == ["+(4-6) to Strength"]
         strength.append(engine.evaluate(["Str"])["stats"]["Str"])
     assert strength[1] - strength[0] == 2
+
+
+@_NEEDS_INDEX
+def test_poe2_catalyst_quality_and_sanctification_reach_native_amulet(
+    normalizer: ItemClipboardNormalizer, poe2_engine: Engine
+) -> None:
+    raw = """아이템 종류: 목걸이
+아이템 희귀도: 희귀
+기적의 별
+담청색 목걸이
+--------
+퀄리티 (생명력 속성 부여): +20% (augmented)
+--------
+요구 사항: 레벨 55
+--------
+아이템 레벨: 83
+--------
+{ 접두어 속성 부여 "혈액 과다의" (등급: 6) — 생명력 }
+생명력 최대치 +44(36-46)
+--------
+축성"""
+    result = normalizer.normalize("poe2", raw)
+    assert result["status"] == "ok"
+    assert "Quality (Life Modifiers): +20% (augmented)" in result["normalizedRaw"]
+    poe2_engine.equip("Amulet", raw=result["normalizedRaw"])
+    item = poe2_engine.get_item("Amulet")["item"]
+    assert not item["unsupportedLines"]
+    assert {"Catalyst: Flesh", "CatalystQuality: 20", "Sanctified"}.issubset(
+        item["raw"].splitlines()
+    )
+    assert "+44 to maximum Life" in item["raw"]
+    trade = normalizer.normalize_trade("poe2", raw)
+    assert trade and not trade["unresolvedLines"]
+    assert [line["english"] for line in trade["lines"]] == ["+44 to maximum Life"]
+    assert normalizer.normalize_affix_item("poe2", raw.removesuffix("\n축성")) is None
+
+
+@_NEEDS_INDEX
+def test_poe2_catalyst_quality_requires_a_single_known_type_and_valid_value(
+    normalizer: ItemClipboardNormalizer,
+) -> None:
+    jewel = "아이템 종류: 주얼\n아이템 희귀도: 일반\n루비\n--------\n"
+    minion = "퀄리티 (소환수 속성): +7%"
+    assert normalizer.normalize("poe2", jewel + minion)["normalizedRaw"].endswith(
+        "Quality (Minion Modifiers): +7%"
+    )
+    ring = "아이템 종류: 반지\n아이템 희귀도: 일반\n균열 반지\n--------\n"
+    mana = "퀄리티 (마나 속성 부여): +50%"
+    assert normalizer.normalize("poe2", ring + mana)["normalizedRaw"].endswith(
+        "Quality (Mana Modifiers): +50%"
+    )
+    for invalid in (
+        ring + mana + "\n" + minion,
+        ring + mana.replace("마나", "미확인"),
+        ring + mana.replace("50%", "50"),
+        ring + mana.replace("50%", "50% 미확인"),
+        _QUARTERSTAFF + "\n" + minion,
+    ):
+        assert normalizer.normalize("poe2", invalid)["status"] == "blocked"
+    for field in (mana, "축성"):
+        assert normalizer.normalize("poe1", _RARE + "\n" + field)["status"] == "blocked"

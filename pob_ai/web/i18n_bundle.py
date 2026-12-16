@@ -29,6 +29,7 @@ from .localization import (
     character_names,
 )
 from .localization_io import DEFAULT_I18N_CACHE
+from .localization_local import valid_trade_bases
 
 CDNLocale = Literal["ja"]
 CDN_LOCALES: tuple[CDNLocale, ...] = get_args(CDNLocale)
@@ -411,6 +412,7 @@ class I18nBundle:
                                 )
                                 for names in name_maps
                             )
+                            or (game == "poe2" and not valid_trade_bases(data))
                         ):
                             raise I18nBundleError(
                                 f"Invalid Korean dictionary: {filename}"
@@ -706,6 +708,15 @@ def export_bundle(
                     },
                     **node_coverage,
                     "supportNamesAddedFromSource": added_support_names,
+                    **(
+                        {
+                            "tradeBases": sum(
+                                len(g["bases"]) for g in names["tradeBases"].values()
+                            )
+                        }
+                        if "tradeBases" in names
+                        else {}
+                    ),
                 },
             ),
             "keywords": (

@@ -302,10 +302,10 @@ try {
     }
 
     // 3. BaseItemTypes, ItemClasses, Words
-    let clipboard;
+    let clipboard, tradeBases;
     {
       const baseColumns = ['Id', 'Name'];
-      if (includeClipboard) baseColumns.push('ItemClass');
+      if (game === 'poe2') baseColumns.push('ItemClass', 'ModDomain');
       const bit = await readPairedColumns('BaseItemTypes', baseColumns);
       for (let i = 0; i < bit.count; i++) {
         const en = cleanText(bit.en.Name[i]);
@@ -328,8 +328,44 @@ try {
       const wordColumns = ['Wordlist', 'Text', 'Text2'];
       if (includeClipboard) wordColumns.push('HASH32');
       const words = await readPairedColumns('Words', wordColumns);
+      const mods = game === 'poe2'
+        ? await readPairedColumns('Mods', ['Id', 'Name', 'GenerationType', 'Domain']) : null;
+      if (game === 'poe2' && code === 'ko') {
+        // The public items map also contains Words (including unique titles).
+        // Keep the native class and matching affix domain for trade-only bases.
+        const tradeClasses = new Set([
+          'Map', 'TowerAugmentation', 'Relic', 'SoulCore', 'StackableCurrency', 'Omen',
+          'MapFragment', 'PinnacleKeyStackable', 'Breachstone', 'VaultKey', 'BrequelFruit',
+          'ItemisedSanctum', 'UltimatumKey', 'Expedition2Logbooks',
+          'UncutSkillGemStackable', 'UncutSupportGemStackable', 'UncutReservationGemStackable',
+        ]);
+        const magicClasses = new Set(['Map', 'TowerAugmentation', 'Relic']);
+        tradeBases = {};
+        for (let i = 0; i < bit.count; i++) {
+          const ref = bit.en.ItemClass[i];
+          const id = ic.en.Id[ref];
+          if (!tradeClasses.has(id)) continue;
+          const en = cleanText(bit.en.Name[i]), ko = cleanText(bit.local.Name[i]);
+          if (!en || !ko || !hasKo(ko) || /\bDNT\b/i.test(en)) continue;
+          const label = cleanText(ic.en.Name[ref]);
+          const group = tradeBases[label] ??= {
+            ko: cleanText(ic.local.Name[ref]), bases: [], prefixes: [], suffixes: [],
+          };
+          if (!group.bases.includes(en)) group.bases.push(en);
+          if (group.bases.length !== 1 || !magicClasses.has(id)) continue;
+          for (let j = 0; j < mods.count; j++) {
+            if (mods.en.Domain[j] !== bit.en.ModDomain[i]) continue;
+            const type = mods.en.GenerationType[j];
+            if (type !== 1 && type !== 2) continue;
+            const labels = type === 1 ? group.prefixes : group.suffixes;
+            for (const name of [mods.en.Name[j], mods.local.Name[j]]) {
+              const affix = cleanText(name);
+              if (affix && !labels.includes(affix)) labels.push(affix);
+            }
+          }
+        }
+      }
       if (includeClipboard && code === 'ja') {
-        const mods = await readPairedColumns('Mods', ['Id', 'Name', 'GenerationType']);
         const stash = await readColumns('UniqueStashLayout', ['WordsKey', 'IsAlternateArt'], '');
         if (!stash || !stash.values.WordsKey.length || !stash.values.IsAlternateArt.length) {
           throw new Error('Missing UniqueStashLayout columns');
@@ -418,7 +454,7 @@ try {
     return {
       code, csdLang, legacy, hasText, tableCounts, warnings, csdBlocks: 0, statMetadata: [],
       nodesById, nodeNames, classes, gems, items, exactPairs, statPairs, keywordStats,
-      flavourPairs, keywords, clipboard,
+      flavourPairs, keywords, clipboard, tradeBases,
     };
   }
 
@@ -539,6 +575,7 @@ try {
       flavourPairs,
       ...(legacy ? { keywords } : { statMetadata }),
       ...(dict.clipboard ? { clipboard: dict.clipboard } : {}),
+      ...(dict.tradeBases ? { tradeBases: dict.tradeBases } : {}),
     };
     totals[code] = {
       nodesById: Object.keys(nodesById).length,

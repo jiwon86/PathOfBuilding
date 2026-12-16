@@ -19,7 +19,11 @@ from .localization_io import (
     publish_snapshot,
     read_snapshot,
 )
-from .localization_local import LocalDictionaryError, discover_local_inputs
+from .localization_local import (
+    LocalDictionaryError,
+    discover_local_inputs,
+    valid_trade_bases,
+)
 from .localization_sources import LocalizationSourceError, build_online_dictionary
 
 _FORMAT_VERSION = 3
@@ -95,7 +99,7 @@ def _dictionary(
         for source in (online, local)
         for row in source.get("statTemplates", ())
     }
-    return {
+    data = {
         "game": game,
         "lang": "ko",
         "updatedAt": int(time.time()),
@@ -111,6 +115,9 @@ def _dictionary(
         },
         "statTemplates": list(templates.values()),
     }
+    if game == "poe2" and "tradeBases" in local:
+        data["tradeBases"] = local["tradeBases"]
+    return data
 
 
 def _read_localization_snapshot(path: Path, game: GameId) -> dict[str, Any] | None:
@@ -126,6 +133,7 @@ def _read_localization_snapshot(path: Path, game: GameId) -> dict[str, Any] | No
         or not data.get("sources")
         or not isinstance(data.get("statTemplates"), list)
         or any(not isinstance(data.get(field), dict) for field in _MAP_FIELDS)
+        or (game == "poe2" and not valid_trade_bases(data))
     ):
         return None
     _add_native_names(data)

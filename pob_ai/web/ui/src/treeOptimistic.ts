@@ -21,11 +21,9 @@ import type {
   WeaponSetAllocMode,
   WeaponSetNumber,
 } from "./types";
-import { isPassiveUnlocked } from "./passiveNodeUnlock.ts";
+import { isFreeWeaponMastery, isPassiveUnlocked, MANIFOLD_MASTER_NODE_ID } from "./passiveNodeUnlock.ts";
 
 export type WeaponSetMode = WeaponSetAllocMode;
-/** PoE 2 마스터 앳 암즈 '다재다능한 대가(Manifold Master)' 노드 ID */
-const MANIFOLD_MASTER_NODE_ID = 50042;
 
 type TreeState = BuildState["tree"];
 type AttributeChoice = NonNullable<TreeState["attributeChoices"]>[string];
@@ -812,7 +810,7 @@ export function predictOp(
     return { ok: false, reason: "variant" };
   }
   // 다재다능한 대가(#50042) 및 무료 무기 숙련 노드는 무기 세트 3 해금·세트당 1개 제약을 서버가 직접 확정한다.
-  if (node.id === MANIFOLD_MASTER_NODE_ID || (node.isFreeAllocate && node.ascendancy === "Master at Arms")) {
+  if (node.id === MANIFOLD_MASTER_NODE_ID || isFreeWeaponMastery(node)) {
     return { ok: false, reason: "weapon_set_switch" };
   }
   const work = new Work(graph, items, before);

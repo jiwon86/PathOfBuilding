@@ -21,8 +21,10 @@ from starlette.testclient import TestClient
 from pob_ai.engine import Engine
 from pob_ai.games import GameId
 from pob_ai.web import create_app
+from pob_ai.web.admin_analytics import AnalyticsStore
 from pob_ai.web.auth_api import AUTH_COOKIE_NAME, GoogleOAuthConfig
 from pob_ai.web.auth_store import AuthStore
+from pob_ai.web.item_clipboard_normalizer import NORMALIZER_RELEASE
 from pob_ai.web.overlay_store import OverlayError
 
 pytestmark = pytest.mark.web
@@ -232,6 +234,35 @@ def test_trade_normalization_rejects_bad_input(client: TestClient) -> None:
         unresolved.status_code == 422 and unresolved.json()["code"] == "item_unresolved"
     )
     assert "private text" not in unresolved.text
+
+
+def test_unresolved_trade_logs_only_safe_diagnostics(
+    client: TestClient, tmp_path: Path
+) -> None:
+    private = "PRIVATE-CLIPBOARD-123"
+    response = client.post(
+        _TRADE,
+        json={
+            "game": "poe2",
+            "raw": f"아이템 종류: 반지\n희귀도: 희귀\n{private}\n{private}\n힘 +7(5-10)",
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["code"] == "item_unresolved"
+    records = AnalyticsStore(tmp_path).query_error_logs()["items"]
+    assert len(records) == 1
+    assert private not in response.text and private not in json.dumps(records)
+    row = records[0]
+    assert row["code"] == "item_unresolved" and row["statusCode"] == 422
+    assert row["game"] == "poe2" and row["feature"] == "overlay_price_check"
+    assert row["detail"] == {
+        "reason": "base_unrecognized",
+        "detectedLang": "ko",
+        "copyMode": "advanced",
+        "blockCategory": "unrecognized_base",
+        "unresolvedCount": 1,
+        "release": NORMALIZER_RELEASE,
+    }
 
 
 def test_trade_normalization_unavailable_dictionary(tmp_path: Path) -> None:

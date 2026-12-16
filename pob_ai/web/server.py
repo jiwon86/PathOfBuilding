@@ -937,6 +937,22 @@ def _exception_error_response(
     if status_code >= 500:
         trace_id = get_error_trace_id(request)
         detail = {**(detail or {}), "traceId": trace_id}
+        lua_site = None
+        if isinstance(exc, EngineCommandError) and exc.message:
+            site_match = re.search(r"([A-Za-z0-9_./\\-]+\.lua:\d+)", exc.message)
+            if site_match:
+                lua_site = site_match.group(1)
+        # 원문·클립보드 텍스트 없이 추적 ID와 안전 위치 정보만 컨테이너 로그에 남긴다.
+        _LOG.error(
+            "api_5xx trace=%s code=%s path=%s game=%s exc=%s engine_code=%s lua_site=%s",
+            trace_id,
+            log_code,
+            request.url.path,
+            game or "-",
+            type(exc).__name__,
+            exc.code if isinstance(exc, EngineCommandError) else "-",
+            lua_site or "-",
+        )
     _set_error_log(
         request,
         category=category,
@@ -3285,6 +3301,37 @@ def create_app(
                 type(rune_sockets) is not int or rune_sockets < 0
             ):
                 raise WebInputError("runeSockets는 0 이상의 정수여야 합니다")
+            runes_arg = body.get("runes")
+            if runes_arg is not None and (
+                not isinstance(runes_arg, list)
+                or len(runes_arg) > 16
+                or not all(isinstance(r, str) for r in runes_arg)
+            ):
+                raise WebInputError("runes는 문자열 배열이어야 합니다")
+            alt_variants_arg = body.get("altVariants")
+            if alt_variants_arg is not None and (
+                not isinstance(alt_variants_arg, list)
+                or len(alt_variants_arg) > 16
+                or not all(isinstance(v, str) for v in alt_variants_arg)
+            ):
+                raise WebInputError("altVariants는 문자열 배열이어야 합니다")
+            variant_groups_arg = body.get("variantGroups")
+            if variant_groups_arg is not None and (
+                not isinstance(variant_groups_arg, dict)
+                or len(variant_groups_arg) > 16
+                or not all(
+                    isinstance(k, str) and type(v) is int
+                    for k, v in variant_groups_arg.items()
+                )
+            ):
+                raise WebInputError("variantGroups는 문자열 키와 정수 값 객체여야 합니다")
+            for str_key in ("unique", "baseName", "variant", "anoint"):
+                str_val = body.get(str_key)
+                if str_val is not None and not isinstance(str_val, str):
+                    raise WebInputError(f"{str_key}는 문자열이어야 합니다")
+            flask_active_arg = body.get("flaskActive")
+            if flask_active_arg is not None and type(flask_active_arg) is not bool:
+                raise WebInputError("flaskActive는 불리언이어야 합니다")
             mod_rolls = _validate_mod_rolls(body.get("modRolls"))
             submitted_raw = body.get("raw")
             rune_lines: Sequence[str] = ()
@@ -3361,6 +3408,16 @@ def create_app(
             return _session_not_found_response()
         except (EngineError, ValueError, DbUnavailableError) as exc:
             if is_craft and isinstance(exc, WebInputError):
+                _set_error_log(
+                    request,
+                    category="client_error",
+                    level="warn",
+                    code="invalid_argument",
+                    message=exc.public_message,
+                    game=session.game if session is not None else None,
+                    feature="item_equip",
+                    session_id=request.path_params.get("sid"),
+                )
                 return _error_response(exc.public_message, code="invalid_argument")
             return _exception_error_response(
                 exc,
@@ -4227,12 +4284,27 @@ def create_app(
             return _error_response(str(exc.detail), exc.status_code)
         raise exc
 
+    async def handle_overlay_error(request: Request, exc: Exception) -> JSONResponse:
+        # overlay_api가 사전에 기록한 상세 error_log는 덮어쓰지 않고, 미기록 OverlayError만 안전하게 분류한다.
+        if (
+            isinstance(exc, OverlayError)
+            and getattr(request.state, "error_log", None) is None
+        ):
+            _set_error_log(
+                request,
+                category="server_error" if exc.status_code >= 500 else "client_error",
+                level="error" if exc.status_code >= 500 else "warn",
+                code=exc.code,
+                message=exc.message,
+            )
+        return await overlay_error(request, exc)
+
     return Starlette(
         routes=routes,
         middleware=middleware,
         lifespan=lifespan,
         exception_handlers={
-            OverlayError: overlay_error,
+            OverlayError: handle_overlay_error,
             JsonBodyError: invalid_body,
             HistoryConflict: session_error,
             SessionConflict: session_error,

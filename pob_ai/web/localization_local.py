@@ -65,6 +65,41 @@ def _client_roots(game: GameId) -> list[Path]:
     return list(dict.fromkeys(roots))
 
 
+def valid_trade_bases(data: dict[str, Any]) -> bool:
+    """Validate the optional PoE2 class index against the same Korean export."""
+    if "tradeBases" not in data:
+        return True
+    groups = data["tradeBases"]
+    if not isinstance(groups, dict) or not groups:
+        return False
+
+    def name(value: Any) -> bool:
+        return isinstance(value, str) and bool(value) and value == value.strip()
+
+    korean_classes: set[str] = set()
+    for label, row in groups.items():
+        if (
+            not name(label)
+            or not isinstance(row, dict)
+            or row.keys() != {"ko", "bases", "prefixes", "suffixes"}
+            or not name(row["ko"])
+            or row["ko"] in korean_classes
+        ):
+            return False
+        korean_classes.add(row["ko"])
+        for field in ("bases", "prefixes", "suffixes"):
+            values = row[field]
+            if not isinstance(values, list) or not all(map(name, values)):
+                return False
+        # Uncut gems are indexed separately from the other base items.
+        if not row["bases"] or any(
+            base not in data.get("items", {}) and base not in data.get("gems", {})
+            for base in row["bases"]
+        ):
+            return False
+    return True
+
+
 def _dictionary_data(data: Any, game: GameId) -> dict[str, Any]:
     if not isinstance(data, dict) or (data.get("game"), data.get("lang")) != (
         game,
@@ -83,6 +118,11 @@ def _dictionary_data(data: Any, game: GameId) -> dict[str, Any]:
         ):
             raise LocalDictionaryError(f"Invalid local dictionary section: {field}")
         result[field] = values
+
+    if game == "poe2" and "tradeBases" in data:
+        if not valid_trade_bases(data):
+            raise LocalDictionaryError("Invalid local dictionary section: tradeBases")
+        result["tradeBases"] = data["tradeBases"]
 
     nodes = data.get("nodesById", {})
     if not isinstance(nodes, dict) or any(

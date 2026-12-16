@@ -111,6 +111,15 @@ interface Host {
 
 const revisionOf = (state: BuildState | null | undefined) => state?.history?.revision ?? -1;
 
+/**
+ * 화면 상태 대신 쓸 서버 확정 상태를 고른다. 같은 세션의 더 새 리비전일 때만 기존 확정 상태를 유지한다.
+ * 공유 빌드 복사본은 리비전이 0부터 다시 시작하므로, 원본 세션의 확정 상태(더 큰 리비전)가
+ * 복사본의 실제 상태를 가리지 않도록 세션 ID가 다르면 항상 새 상태를 쓴다.
+ */
+export function newerConfirmedState(base: BuildState | null, state: BuildState): BuildState {
+  return base && base.sessionId === state.sessionId && revisionOf(base) > revisionOf(state) ? base : state;
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
 async function postBatch(sessionId: string, expectedRevision: number, ops: TreeBatchOp[]): Promise<BatchOutcome> {
@@ -210,7 +219,7 @@ class TreeSyncController {
   /** Called on every render with the App's state. */
   observe(state: BuildState | null): void {
     if (!state || state.sessionId !== this.sessionId) return;
-    if (!this.base || revisionOf(state) >= revisionOf(this.base)) this.base = state;
+    this.base = newerConfirmedState(this.base, state);
   }
 
   private pendingOps(): TreeBatchOp[] {
@@ -251,7 +260,7 @@ class TreeSyncController {
 
   effectiveState(state: BuildState | null): BuildState | null {
     if (!state || state.sessionId !== this.sessionId) return state;
-    const base = this.base && revisionOf(this.base) > revisionOf(state) ? this.base : state;
+    const base = newerConfirmedState(this.base, state);
     const ops = this.pendingOps();
     const graph = this.host.graph();
     if (ops.length === 0 || !graph) return base;

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { api, clearSessionAccessCache } from "../src/api.ts";
-import { canAddActiveGem, newSkillGroupPatch, skillGroupReplacement } from "../src/skillGroups.ts";
+import {
+  canAddActiveGem,
+  findGemPatchProblem,
+  findSkillReplacementProblem,
+  newSkillGroupPatch,
+  skillGroupReplacement,
+} from "../src/skillGroups.ts";
 
 test("PoE 2 active skills require a valid tier and the engine's minimum character level", () => {
   const arc = { name: "Arc", support: false, tier: 5, minEngraveLevel: 14 };
@@ -68,4 +74,65 @@ test("skill edits use the displayed revision, or the revision of a newly forked 
       ["PATCH", routes[2] + "/2/weapon-sets", { weaponSets: [1], expectedRevision }],
     ]);
   }
+});
+
+// 아래 그룹 모양은 실제 PoE 1 엔진(skills.get, includeTooltips)이 돌려준 상태다.
+// 가져온 빌드의 젬 이름을 PoB가 모를 때와, 그룹의 유일한 젬을 제거했을 때를 재현했다.
+const ENGINE_UNRESOLVED_GROUPS = [
+  { index: 1, label: "", enabled: true, gems: [
+    { name: "Totally New Gem", support: false, error: "Unrecognised gem name 'Totally New Gem'", isGem: false },
+    { name: "Faster Casting", support: true, isGem: true },
+  ] },
+  { index: 2, label: "", enabled: true, gems: [{ name: "Arc", support: false, isGem: true }] },
+];
+const ENGINE_EMPTY_GROUPS = [
+  { index: 1, label: "", enabled: true, gems: [
+    { name: "Fireball", support: false, isGem: true },
+    { name: "Added Fire Damage", support: true, isGem: true },
+  ] },
+  { index: 2, label: "", enabled: true, gems: [] },
+];
+
+test("a group replacement the engine refuses for an unrecognised gem is caught before it is sent", () => {
+  // 엔진: 다른 그룹(2번)만 바꾸는 일괄 저장도 1번 그룹의 미해석 젬 때문에 unknown_gem으로 거절된다.
+  const toggled = ENGINE_UNRESOLVED_GROUPS.map((g) => (g.index === 2 ? { ...g, enabled: false } : g));
+  assert.deepEqual(findSkillReplacementProblem(toggled), {
+    kind: "unresolved_gem", group: 1, gemName: "Totally New Gem", error: "Unrecognised gem name 'Totally New Gem'",
+  });
+  // 그 그룹을 지우는 일괄 저장은 엔진이 받아들인다.
+  assert.equal(findSkillReplacementProblem(ENGINE_UNRESOLVED_GROUPS.filter((g) => g.index !== 1)), null);
+});
+
+test("a group replacement with an empty user group is caught, and deleting that group is allowed", () => {
+  assert.deepEqual(findSkillReplacementProblem(ENGINE_EMPTY_GROUPS), { kind: "empty_group", group: 2, label: "" });
+  assert.equal(findSkillReplacementProblem(ENGINE_EMPTY_GROUPS.filter((g) => g.index !== 2)), null);
+});
+
+test("granted groups are not sent in a replacement and do not block it", () => {
+  const groups = [
+    ...ENGINE_EMPTY_GROUPS.slice(0, 1),
+    { index: 2, label: "", enabled: true, source: "Item:1", gems: [] },
+    { index: 3, label: "", enabled: true, source: "Tree:59913", gems: [{ name: "Unknown", support: false, error: "x" }] },
+  ];
+  assert.equal(findSkillReplacementProblem(groups), null);
+});
+
+test("a gem patch is caught when the unrecognised gem stays in the group", () => {
+  const problem = { kind: "unresolved_gem", group: 1, gemName: "Totally New Gem", error: "Unrecognised gem name 'Totally New Gem'" };
+  // 엔진: 미해석 젬이 남는 그룹에 보조 젬 추가는 unknown_gem으로 거절된다.
+  assert.deepEqual(
+    findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 1, index: 3, name: "Added Fire Damage", support: true }),
+    problem,
+  );
+  assert.deepEqual(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 1, index: 2, level: 5 }), problem);
+  assert.deepEqual(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 1, index: 1, level: 5 }), problem);
+  assert.deepEqual(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 1, index: 1, name: "Totally New Gem" }), problem);
+});
+
+test("a gem patch that removes or replaces the unrecognised gem, or touches another group, is sent", () => {
+  // 엔진: 미해석 젬을 다른 젬으로 교체하면 받아들인다.
+  assert.equal(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 1, index: 1, name: "Arc", support: false }), null);
+  assert.equal(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 1, index: 1, name: null }), null);
+  assert.equal(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, { group: 2, index: 1, level: 5 }), null);
+  assert.equal(findGemPatchProblem(ENGINE_UNRESOLVED_GROUPS, newSkillGroupPatch(ENGINE_UNRESOLVED_GROUPS, "Spark")), null);
 });

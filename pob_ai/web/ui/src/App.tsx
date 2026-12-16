@@ -3901,6 +3901,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
                           api.patchSkillGem(sid, { ...body, expectedRevision }))}
                         onSetGroupWeaponSets={(group, weaponSets) => void runSkillChange((sid, expectedRevision) =>
                           api.setSkillGroupWeaponSets(sid, group, weaponSets, expectedRevision))}
+                        onError={setBannerError}
                       />
                     )}
 

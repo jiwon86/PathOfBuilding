@@ -18,7 +18,9 @@ import { api, isServerBusyError } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import {
+  isFreeWeaponMastery,
   isPassiveUnlocked,
+  isWeaponMasteryLocked,
   isVariantPlaceholder,
   isVariantRequirementVisible,
   passivePrerequisites,
@@ -898,10 +900,6 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const ws = weaponSets?.[String(nodeId)];
     return ws === 1 || ws === 2 || ws === 3 ? ws : 0;
   };
-
-  // 마스터 앳 암즈 '다재다능한 대가'의 무료 무기 숙련 노드 7개는 무기 세트 I/II/III 전용으로 할당한다.
-  const isFreeWeaponMastery = (node: TreeLayoutNode): boolean =>
-    Boolean(node.isFreeAllocate && node.ascendancy === "Master at Arms");
 
   // PoE2 규칙: 키스톤·주얼 소켓·일반 전직 노드는 공용(0) 전용 (무료 무기 숙련 7개만 무기 세트 전용 예외)
   const isWeaponSetForbidden = (node: TreeLayoutNode): boolean => {
@@ -3373,6 +3371,16 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             t(
               "무기 숙련은 상단 [무기 I / II / III] 모드에서 무기 세트별로 1개씩 무료 할당할 수 있습니다.",
               "Weapon Masteries are free per weapon set. Switch to Set I / II / III mode to assign one.",
+            ),
+          );
+          return;
+        }
+        // 다재다능한 대가 없이 보낸 무기 숙련 배정은 엔진이 invalid_argument로 거절하므로 미리 안내한다.
+        if (isWeaponMasteryLocked(node, allocSet)) {
+          showModeNotice(
+            t(
+              "무기 숙련은 다재다능한 대가를 먼저 할당해야 무기 세트에 배정할 수 있습니다.",
+              "Allocate Manifold Master first to assign a Weapon Mastery to a weapon set.",
             ),
           );
           return;

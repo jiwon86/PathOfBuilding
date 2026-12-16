@@ -2222,3 +2222,48 @@ def test_db_skills_lookup_returns_granted_skill_icons_and_etag(tmp_path: Path) -
         gem_res = client.get(f"/api/db/poe2/gems/{molten['id']}")
         assert gem_res.status_code == 200, gem_res.text
         assert gem_res.json()["tooltip"]["name"] == "Forge of the Molten One"
+
+
+def test_equip_rejects_malformed_types_as_400_and_overlay_error_logs_code(
+    tmp_path: Path,
+) -> None:
+    """items/equip의 비정상 타입 입력은 500 대신 400으로 거절되고, OverlayError는 실제 코드로 기록된다."""
+    from pob_ai.web.admin_analytics import AnalyticsStore
+
+    with TestClient(
+        create_app(
+            session_store_dir=tmp_path,
+        )
+    ) as client:
+        created = client.post(
+            "/api/sessions/new",
+            json={"game": "poe2", "className": "Witch"},
+        )
+        assert created.status_code == 201, created.text
+        sid = created.json()["sessionId"]
+
+        for bad_payload in (
+            {"slot": "Body Armour", "raw": "Rarity: Normal\nTattered Robe\n", "runes": 123},
+            {"slot": "Body Armour", "raw": "Rarity: Normal\nTattered Robe\n", "runes": True},
+            {"slot": "Belt", "unique": "Ingenuity", "variantGroups": [1, 2]},
+            {"slot": "Flask 1", "raw": "Rarity: Normal\nLesser Life Flask\n", "flaskActive": "yes"},
+        ):
+            res = client.post(f"/api/sessions/{sid}/items/equip", json=bad_payload)
+            assert res.status_code == 400, f"{bad_payload} -> {res.status_code} {res.text}"
+
+        # OverlayError는 http_403 대신 실제 OverlayError.code를 error_logs에 남긴다.
+        ov_res = client.post(
+            "/api/overlay/trade-normalize",
+            json={"game": "poe2", "raw": "Rarity: Normal\nIron Ring\n"},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert ov_res.status_code == 403
+        assert ov_res.json()["code"] == "native_client_required"
+
+    analytics = AnalyticsStore(tmp_path)
+    rows = analytics.query_error_logs(limit=20)["items"]
+    assert not any(r["statusCode"] == 500 for r in rows), rows
+    assert any(
+        r["path"] == "/api/overlay/trade-normalize" and r["code"] == "native_client_required"
+        for r in rows
+    ), rows

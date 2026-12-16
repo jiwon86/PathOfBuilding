@@ -177,13 +177,23 @@ class OverlayApi:
                 "invalid_request", "게임과 아이템 원문을 확인해 주세요", 400
             )
         try:
-            item = await asyncio.to_thread(self.clipboard.normalize_trade, game, raw)
+            item, detail = await asyncio.to_thread(
+                self.clipboard.normalize_trade_with_diagnostics, game, raw
+            )
         except (DbUnavailableError, I18nBundleError):
             raise OverlayError(
                 "dictionary_unavailable", "아이템 사전을 불러올 수 없습니다", 503
             ) from None
         if item is None:
-            raise OverlayError("item_unresolved", "아이템을 식별할 수 없습니다", 422)
+            message = "아이템을 식별할 수 없습니다"
+            request.state.error_log = {
+                "code": "item_unresolved",
+                "message": message,
+                "game": game,
+                "feature": "overlay_price_check",
+                "detail": detail,
+            }
+            raise OverlayError("item_unresolved", message, 422)
         request.state.usage_event = ("overlay_price_check", game)
         return _response(item)
 

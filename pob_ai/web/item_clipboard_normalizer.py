@@ -78,8 +78,10 @@ _HEADER_SCAN_LINES = 6
 _HEADER_LABEL = re.compile(r"([^:：]{1,40})[:：]")
 _KANA = re.compile("[ぁ-ゖァ-ヺｦ-ﾝ]")
 _CYRILLIC = re.compile("[Ѐ-ԯ]")
-_CLASS = re.compile(r"(?:아이템 (?:종류|유형|클래스)|Item Class):\s*(.+)")
-_RARITY = re.compile(r"(?:아이템 희귀도|희귀도|아이템 등급|Rarity):\s*(.+)")
+_CLASS = re.compile(r"(?:아이템 (?:종류|유형|클래스)|Item Class)\s*[:：]\s*(.+)", re.I)
+_RARITY = re.compile(
+    r"(?:아이템 희귀도|희귀도|아이템 등급|Rarity)\s*[:：]\s*(.+)", re.I
+)
 _RARITIES = {"일반": "Normal", "마법": "Magic", "희귀": "Rare", "고유": "Unique"}
 # The clipboard class is plural, while the DB uses the singular equipment type.
 _TYPES = {
@@ -133,6 +135,16 @@ _SPECIAL_CLASSES = {
     "마나 플라스크": "Mana Flasks",
 }
 _CLASS_ALIASES = {en: ko for ko, en in _SPECIAL_CLASSES.items()}
+_POE2_SUBCLASSES = {
+    # Client class → PoB equipment type, English class, required base suffix.
+    "거대 방패": ("Shield", "Tower Shields", "Tower Shield"),
+    "문양 방패": ("Shield", "Crest Shields", "Crest Shield"),
+    "타지": ("Shield", "Targes", "Targe"),
+    "초월의 팔": ("Transcendent Limb", "Transcendent Arm", "Arm"),
+    "초월의 다리": ("Transcendent Limb", "Transcendent Leg", "Leg"),
+    "낚싯대": ("Fishing Rod", "Fishing Rods", "Fishing Rod"),
+    "동전": ("Prospero's Coin", "Coin", "Prospero's Coin"),
+}
 _AFFIX_POOLS = {"Flask": "flask", "Charm": "charm", "Jewel": "jewel"}
 # The index calls even Abyss, Cluster, Time-Lost and Timeless bases Jewel.
 # db.export_affixes uses the same three defence codes for ordinary
@@ -168,8 +180,25 @@ _PROPERTIES = {
     "소켓": "Sockets",
     "정신력": "Spirit",
 }
+# PoE 2 AlternateQualityTypes.Description. 소환수만 '속성 부여' 대신 '속성'으로 끝난다.
+_POE2_CATALYST_QUALITY = {
+    "퀄리티 (생명력 속성 부여)": "Quality (Life Modifiers)",
+    "퀄리티 (마나 속성 부여)": "Quality (Mana Modifiers)",
+    "퀄리티 (방어 속성 부여)": "Quality (Defence Modifiers)",
+    "퀄리티 (물리 속성 부여)": "Quality (Physical Modifiers)",
+    "퀄리티 (화염 속성 부여)": "Quality (Fire Modifiers)",
+    "퀄리티 (냉기 속성 부여)": "Quality (Cold Modifiers)",
+    "퀄리티 (번개 속성 부여)": "Quality (Lightning Modifiers)",
+    "퀄리티 (카오스 속성 부여)": "Quality (Chaos Modifiers)",
+    "퀄리티 (공격 속성 부여)": "Quality (Attack Modifiers)",
+    "퀄리티 (시전 속성 부여)": "Quality (Caster Modifiers)",
+    "퀄리티 (속도 속성 부여)": "Quality (Speed Modifiers)",
+    "퀄리티 (능력치 속성 부여)": "Quality (Attribute Modifiers)",
+    "퀄리티 (소환수 속성)": "Quality (Minion Modifiers)",
+}
 _POE2_PROPERTIES = {
     **_PROPERTIES,
+    **_POE2_CATALYST_QUALITY,
     "치명타 명중 확률": "Critical Hit Chance",
     "치명타 확률": "Critical Hit Chance",
     "화염 피해": "Fire Damage",
@@ -247,6 +276,7 @@ _POE2_ELEMENTAL_ENCHANTS = {
 }
 _RUNIC_BASE_PREFIXES = ("Runemastered ", "Runeforged ")
 _FLAGS = {"타락": "Corrupted", "복제": "Mirrored", "두 번 타락": "Twice Corrupted"}
+_POE2_FLAGS = {**_FLAGS, "축성": "Sanctified"}
 _MARKS = {
     "고정": "implicit",
     "고정됨": "implicit",
@@ -279,7 +309,10 @@ _ADVANCED = re.compile(
     r"\{\s*(?:(분열된|모독[된됨]?|훼손[된됨]?|제작된|Fractured|Desecrated|Crafted)\s+)?"
     r"(접두어?|접미어?|Prefix|Suffix|고정|암시적|태생|Implicit|고유|Unique|룬|Rune)"
     r'(?: 속성 부여| 속성| Modifier| 옵션)?(?: "([^"]+)")?'
-    r'(?: \((?:등급|티어|Tier):\s*(\d+)\))?(?: [-—] ([^{}"]+)| *)\}'
+    # 한국어 ModDescriptionLineTierLevel·RankLevel·Level은 이름에 붙여 쓴다.
+    r"(?: ?\((?:(?:등급|티어|Tier):\s*(\d+)|(?:단계|Rank):\s*(\d+))"
+    r"(?:, (?:레벨|Lvl):\s*(\d+))?\)| ?\((?:레벨|Lvl):\s*(\d+)\))?"
+    r'(?: [-—] ([^{}"]+)| *)\}'
 )
 _TAGS = {
     "생명력": "life",
@@ -349,6 +382,8 @@ _TAGS = {
 }
 _KNOWN_TAGS = frozenset(_TAGS.values())
 _NUM = r"[0-9]+(?:\.[0-9]+)?"
+# PoB2 Item.lua의 고급 복사 고정값은 현재값(기본값)이다. 현재값(최소-최대)는 유지한다.
+_POE2_FIXED_ROLL = re.compile(rf"(?<=[0-9])\(-?{_NUM}\)(?![0-9.(])")
 _RANGE = rf"\(-?{_NUM}--?{_NUM}\)"
 _INLINE_RANGE = re.compile(rf"(?<=\d){_RANGE}")
 _ROLL = re.compile(rf"{_NUM}(?:{_RANGE})?")
@@ -389,6 +424,10 @@ def _property_value(label: str, raw: str, *, game: GameId, kind: str) -> str | N
     value = _AUGMENTED.sub("(augmented)", raw)
     suffix = " (augmented)" if value.endswith(" (augmented)") else ""
     value = value.removesuffix(suffix)
+    if label in _POE2_CATALYST_QUALITY.values():
+        if game != "poe2" or kind not in ("Amulet", "Ring", "Jewel"):
+            return None
+        return value + suffix if re.fullmatch(r"\+?[1-9][0-9]?%", value) else None
     if label == "Reload Time":
         match = re.fullmatch(rf"({_NUM})\s*(초|s)?", value)
         return match[1] + ("s" if match[2] else "") + suffix if match else None
@@ -435,9 +474,14 @@ def _signature(english: str, *, exact_case: bool = False) -> str:
 
 
 def _affix_signature(english: str, *, exact_case: bool = False) -> str:
-    # 유탄 횟수는 등급별 고정값이다. 숫자를 지우면 +1 Use와 +2/+3 Uses를 구별할 수 없다.
-    if english.startswith("Grenade Skills have +") and english.endswith(
-        (" Cooldown Use", " Cooldown Uses")
+    # 석궁의 등급별 고정 수치를 지우면 단수와 복수 접사를 구별할 수 없다.
+    if english.startswith(("Grenade Skills ", "Loads ")) and english.endswith(
+        (
+            " Cooldown Use",
+            " Cooldown Uses",
+            " additional Projectiles",
+            " additional bolts",
+        )
     ):
         value = _INLINE_RANGE.sub("", english)
         return value if exact_case else value.casefold()
@@ -811,6 +855,46 @@ def _registry_allows_clipboard(lang: str) -> bool:
     return is_capability_enabled(lang, "clipboard")
 
 
+class _TradeClass:
+    """Class-scoped client names for non-equipment. Never part of the PoB index."""
+
+    def __init__(self, label: str, group: dict[str, Any], data: dict[str, Any]) -> None:
+        self.label = label
+        self.names: dict[str, set[_Item]] = defaultdict(set)
+        self.prefixes = frozenset(group["prefixes"])
+        self.suffixes = frozenset(group["suffixes"])
+        for base in group["bases"]:
+            name = data["items"].get(base) or data["gems"][base]
+            item = _Item(base, base, label)
+            self.names[base].add(item)
+            self.names[name].add(item)
+
+    def accepts(self, rarity: str) -> bool:
+        if self.prefixes or self.suffixes:
+            return rarity in ("Normal", "Magic", "Rare")
+        return rarity in ("Normal", "Currency") or (
+            rarity == "Gem" and self.label.startswith("Uncut ")
+        )
+
+    def bases(self, title: str, rarity: str) -> set[_Item]:
+        if rarity != "Magic" or title in self.names:
+            return self.names.get(title, set())
+        # Only remove complete, class-specific affixes from the client tables.
+        stems = [title]
+        stems.extend(
+            title[len(prefix) + 1 :]
+            for prefix in self.prefixes
+            if title.startswith(prefix + " ")
+        )
+        candidates: set[_Item] = set()
+        for stem in stems:
+            candidates.update(self.names.get(stem, ()))
+            for suffix in self.suffixes:
+                if stem.endswith(" " + suffix):
+                    candidates.update(self.names.get(stem[: -len(suffix) - 1], ()))
+        return candidates
+
+
 class _Catalog:
     """A game-specific reverse index. Only published dictionary data is cached."""
 
@@ -819,8 +903,16 @@ class _Catalog:
         self._db = db
         self.types = _TYPES if game == "poe2" else {**_TYPES, "육척봉": "Staff"}
         self.marks = _POE2_MARKS if game == "poe2" else _MARKS
+        self.flags = _POE2_FLAGS if game == "poe2" else _FLAGS
         self.properties = _POE2_PROPERTIES if game == "poe2" else _PROPERTIES
         data = json.loads(bundle.body(game, "ko"))
+        self.trade_classes: dict[str, _TradeClass] = {}
+        if game == "poe2":
+            for label, group in data.get("tradeBases", {}).items():
+                trade_class = _TradeClass(label, group, data)
+                self.trade_classes[label] = self.trade_classes[group["ko"]] = (
+                    trade_class
+                )
         self.index = _StatIndex(data["exactStats"], data["statTemplates"], "ko")
         self.multiline_lengths: dict[str, set[int]] = defaultdict(set)
         for pattern in chain(
@@ -836,6 +928,7 @@ class _Catalog:
         self.item_name_lengths: frozenset[int] = frozenset()
         self.base_skills: dict[str, set[_Stat]] = defaultdict(set)
         self.rune_stats: set[str] = set()
+        self.augment_levels: dict[str, int] = {}
         self.unindexed_titles: dict[str, str | None] = {}
         self.affixes: dict[tuple[str, str, str], set[_Affix]] = defaultdict(set)
         self.magic_suffixes: set[str] = {""}
@@ -911,6 +1004,9 @@ class _Catalog:
                     self.items[name].add(item)
         self.item_name_lengths = frozenset(map(len, self.items))
         if game == "poe2":
+            self.augment_levels = {
+                row["name"]: row["reqLevel"] for row in index["socketables"]
+            }
             self.rune_stats = {
                 _signature(row["summaryLine"])
                 for row in index["socketables"]
@@ -1049,16 +1145,14 @@ class _Catalog:
                     continue
                 yield item
 
-    def bases(self, title: str, kind: str, magic: bool) -> set[_Item]:
-        # Exceptional describes the item. Keep real names (including
-        # Runeforged and Runemastered) intact for the usual base checks.
-        if (
-            self.game == "poe2"
-            and title not in self.items
-            and title.startswith(("특출난 ", "Exceptional "))
-        ):
-            title = title.partition(" ")[2]
-        if magic and title not in self.items:
+    def bases(self, title: str, kind: str, rarity: str) -> set[_Item]:
+        # Only strip one client label. Runeforged and Runemastered are real bases.
+        if self.game == "poe2" and title not in self.items:
+            if title.startswith(("특출난 ", "Exceptional ")) or (
+                rarity == "Normal" and title.startswith(("상급 ", "Superior "))
+            ):
+                title = title.partition(" ")[2]
+        if rarity == "Magic" and title not in self.items:
             candidates = self._magic_bases(title)
         else:
             candidates = self.items.get(title, set())
@@ -1197,6 +1291,7 @@ class _KoreanItem:
         self.catalog = catalog
         self.raw = raw
         self.trade = trade
+        self.trade_failure = ""
         self.trade_lines: list[dict[str, Any]] = []
         self.class_label = ""
         self.rarity = ""
@@ -1276,9 +1371,34 @@ class _KoreanItem:
 
     def parse(self) -> dict[str, Any]:
         indices = [i for i, s in enumerate(self.raw) if s.strip()]
-        i = indices.pop(0)
+
+        def next_header_line() -> int:
+            # 착용 불가 경고가 종류나 희귀도 앞에 붙으면 바로 뒤 구분선까지만 뺀다.
+            i = indices.pop(0)
+            if indices and _CANNOT_USE.fullmatch(self.raw[i].strip()):
+                self.lines[i] = _line(self.raw[i], "")
+                i = indices.pop(0)
+                if indices and self.raw[i].strip() == "--------":
+                    self.lines[i] = _line(self.raw[i], "")
+                    i = indices.pop(0)
+            return i
+
+        trade_class = None
+        subclass = None
+        i = next_header_line()
         if header := _CLASS.fullmatch(self.raw[i].strip()):
             value = _CLASS_ALIASES.get(header[1], header[1])
+            if self.trade:
+                trade_class = self.catalog.trade_classes.get(value)
+            if self.catalog.game == "poe2":
+                subclass = next(
+                    (
+                        row
+                        for ko, row in _POE2_SUBCLASSES.items()
+                        if value in (ko, row[1])
+                    ),
+                    None,
+                )
             self.kind = self.catalog.types.get(value, "")
             if not self.kind:
                 self.kind = next(
@@ -1289,21 +1409,36 @@ class _KoreanItem:
                     ),
                     "",
                 )
-            if self.kind:
+            if trade_class:
+                self.class_label = trade_class.label
+            elif subclass:
+                self.kind, self.class_label, _ = subclass
+            elif self.kind:
                 self.class_label = _SPECIAL_CLASSES.get(
                     value, _CLASSES.get(self.kind, self.kind + "s")
                 )
+            if self.class_label:
                 self.lines[i] = _line(self.raw[i], "Item Class: " + self.class_label)
             else:
                 self.block_category = "unrecognized_base"
+                if self.trade and self.catalog.game == "poe2":
+                    self.trade_failure = "unsupported_class"
+                    return _result("ko", self.lines, block_category=self.block_category)
             if not indices:
                 self.hold(i, "희귀도와 베이스가 없습니다")
                 return _result("ko", self.lines, block_category="header_missing")
-            i = indices.pop(0)
+            i = next_header_line()
         match = _RARITY.fullmatch(self.raw[i].strip())
         rarity = _RARITIES.get(match[1], match[1].title()) if match else ""
+        if trade_class:
+            rarity = {"화폐": "Currency", "젬": "Gem"}.get(rarity, rarity)
+        valid_rarity = (
+            trade_class.accepts(rarity) if trade_class else rarity in _RARITIES.values()
+        )
         named = rarity in ("Rare", "Unique")
-        if rarity not in _RARITIES.values() or len(indices) < 1 + int(named):
+        if not valid_rarity or len(indices) < 1 + int(named):
+            if match and not valid_rarity:
+                self.trade_failure = "unsupported_rarity"
             self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
             result = _result("ko", self.lines, block_category="header_missing")
             if not header and not match and not self.trade:
@@ -1333,9 +1468,28 @@ class _KoreanItem:
             self.hold(i, "희귀도 또는 베이스를 확인할 수 없습니다")
             return _result("ko", self.lines, block_category="header_missing")
         base = indices.pop(0)
-        self.bases = self.catalog.bases(
-            self.raw[base].strip(), self.kind, rarity == "Magic"
-        )
+        if title is not None and rarity == "Rare":
+            name = self.raw[title].strip()
+            if re.search(r"[:：{}]|--------", name):
+                return _result("ko", self.lines, block_category="header_missing")
+            # Native PoB replaces Hangul with question marks. The random
+            # display name has no effect on stats and remains in original.
+            self.lines[title] = _line(
+                self.raw[title], "Rare Item" if _HANGUL.search(name) else name
+            )
+        if trade_class:
+            return self.parse_trade_base(trade_class, base, indices)
+        self.bases = self.catalog.bases(self.raw[base].strip(), self.kind, rarity)
+        if subclass:
+            self.bases = {
+                b
+                for b in self.bases
+                if b.base.endswith(subclass[2])
+                or (
+                    self.class_label == "Tower Shields"
+                    and b.base in ("Golden Flame", "Golden Shield")
+                )
+            }
         if self.class_label in ("Life Flasks", "Mana Flasks"):
             self.bases = {
                 b
@@ -1343,16 +1497,8 @@ class _KoreanItem:
                 if b.base.endswith(" " + self.class_label.removesuffix("s"))
                 or (b.base == "Anemic Flask" and self.class_label == "Mana Flasks")
             }
-        if title is not None:
-            name = self.raw[title].strip()
-            if rarity == "Rare" and not re.search(r"[:{}]|--------", name):
-                # Native PoB replaces Hangul with question marks. The random
-                # display name has no effect on stats and remains in original.
-                self.lines[title] = _line(
-                    self.raw[title], "Rare Item" if _HANGUL.search(name) else name
-                )
-            elif rarity == "Unique":
-                self.identify_unique(title, name)
+        if title is not None and rarity == "Unique":
+            self.identify_unique(title, self.raw[title].strip())
             if self.lines[title]["normalized"] is None:
                 self.block_category = "unrecognized_base"
         if self.bases and not self.kind:
@@ -1432,6 +1578,46 @@ class _KoreanItem:
             result["normalizedRaw"] = self.poe2_item_text()
         return result
 
+    def parse_trade_base(
+        self, group: _TradeClass, base: int, indices: list[int]
+    ) -> dict[str, Any]:
+        # Non-equipment has no PoB equipment modifier pool. Keep unverified
+        # effects visible to the caller and never turn them into stat filters.
+        self.bases = group.bases(self.raw[base].strip(), self.rarity)
+        valid_requirements = True
+        for i in indices:
+            text = self.raw[i].strip()
+            if text == "--------":
+                self.parse_line(i, text)
+            elif group.label == "Augment" and (
+                text.startswith(
+                    ("요구 사항:", "요구사항:", "Requirements:", "Requires:")
+                )
+                or (
+                    self.section == "requirements"
+                    and text.startswith(("레벨:", "Level:"))
+                )
+            ):
+                self.parse_line(i, text)
+                if self.lines[i]["status"] != "ok":
+                    valid_requirements = False
+        # Two distinct Warding Runes have the same Korean name. Only the
+        # exact, unmodified required level distinguishes them (not item level).
+        if (
+            len(self.bases) > 1
+            and valid_requirements
+            and not self.adjusted_requirements
+        ):
+            level = self.reported.get("Level")
+            levels = self.catalog.augment_levels
+            if level and all(b.base in levels for b in self.bases):
+                matches = {b for b in self.bases if str(levels[b.base]) == level}
+                if len(matches) == 1:
+                    self.bases = matches
+        if len(self.bases) == 1:
+            self.lines[base] = _line(self.raw[base], next(iter(self.bases)).base)
+        return _result("ko", self.lines, block_category="unrecognized_base")
+
     def resolve_requirements(self) -> None:
         # Mods can raise the reported level. The item level is unrelated.
         # Prefer matching attributes when a lower-level base has been upgraded.
@@ -1465,7 +1651,7 @@ class _KoreanItem:
             and self.catalog.has_index
             and self.bases
         ):
-            if re.search(r"[:{}]|--------", name):
+            if re.search(r"[:：{}]|--------", name):
                 self.hold(title, "고유 아이템 이름 형식이 잘못되었습니다")
                 return
             if name not in self.catalog.unindexed_titles:
@@ -1537,7 +1723,10 @@ class _KoreanItem:
             return False
         texts = [self.raw[i].strip() for i in indices]
         if any(
-            t in _FLAGS or t in _FLAGS.values() or self.is_item_hint(t) for t in texts
+            t in self.catalog.flags
+            or t in self.catalog.flags.values()
+            or self.is_item_hint(t)
+            for t in texts
         ):
             return False
         flavour = lookup_unique_flavour(
@@ -1613,9 +1802,9 @@ class _KoreanItem:
                 self.adjusted_requirements = True
             self.lines[i] = _line(self.raw[i], _requires_text(requirements.items()))
             return
-        if text in _FLAGS or text in _FLAGS.values():
+        if text in self.catalog.flags or text in self.catalog.flags.values():
             self.flagged = True
-            self.lines[i] = _line(self.raw[i], _FLAGS.get(text, text))
+            self.lines[i] = _line(self.raw[i], self.catalog.flags.get(text, text))
             return
         if text.endswith("}") and (match := _ADVANCED.fullmatch(text)):
             self.advanced(i, match)
@@ -1649,13 +1838,18 @@ class _KoreanItem:
             value = _property_value(
                 label, raw_value, game=self.catalog.game, kind=self.kind
             )
-            if value is not None and label not in self.seen_properties:
-                self.seen_properties.add(label)
+            catalyst = label in _POE2_CATALYST_QUALITY.values()
+            property_key = "Quality" if catalyst else label
+            if value is not None and property_key not in self.seen_properties:
+                self.seen_properties.add(property_key)
                 if self.section == "requirements":
                     self.requirements[i] = (label, value)
                     self.reported[label] = value
                 elif label == "Item Level":
                     self.item_level = value
+                elif catalyst:
+                    # 일반 접사 제작 비교에는 기폭제로 증폭된 수치를 넘기지 않는다.
+                    self.flagged = True
                 elif label == "Sockets" and re.fullmatch(r"S(?:[- ]S)*", value):
                     self.socket_count = value.count("S")
                 self.lines[i] = _line(self.raw[i], label + ": " + value)
@@ -1684,6 +1878,8 @@ class _KoreanItem:
         unscalable = bool(_UNSCALABLE.search(text))
         if unscalable:
             text = _UNSCALABLE.sub("", text).rstrip()
+        if self.catalog.game == "poe2" and self.section and "(" in text:
+            text = _POE2_FIXED_ROLL.sub("", text)
         return text, mark, unscalable
 
     def effect_stats(self, text: str) -> set[_Stat]:
@@ -1976,7 +2172,7 @@ class _KoreanItem:
             self.lines[j] = _line(self.raw[j], part, stat_id=stat.stat_id)
 
     def advanced(self, i: int, match: re.Match[str]) -> None:
-        qualifier, kind, name, tier, tags = match.groups()
+        qualifier, kind, name, tier, rank, level, level_only, tags = match.groups()
         self.close_section()
         self.pending_header = i
         if kind in ("접두", "접두어", "Prefix"):
@@ -2044,8 +2240,15 @@ class _KoreanItem:
                 )
                 return
             heading += f' "{next(iter(names))}"'
+        metadata = []
         if tier:
-            heading += f" (Tier: {tier})"
+            metadata.append(f"Tier: {tier}")
+        if rank:
+            metadata.append(f"Rank: {rank}")
+        if level or level_only:
+            metadata.append(f"Lvl: {level or level_only}")
+        if metadata:
+            heading += " (" + ", ".join(metadata) + ")"
         self.lines[i] = _line(self.raw[i], "{ " + heading + " }")
 
 
@@ -2270,13 +2473,47 @@ class ItemClipboardNormalizer:
 
     def normalize_trade(self, game: GameId, raw: str) -> dict[str, Any] | None:
         """Return only verified filters. An ambiguous base cannot anchor a search."""
+        item, _ = self.normalize_trade_with_diagnostics(game, raw)
+        return item
+
+    def normalize_trade_with_diagnostics(
+        self, game: GameId, raw: str
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Parse once. Failure diagnostics must never contain clipboard text."""
         raw = _PRICE_SECTION.sub("", raw)
         if not raw.strip():
-            return None
+            return None, {
+                "reason": "empty_item",
+                "detectedLang": "unknown",
+                "copyMode": "basic",
+                "blockCategory": "header_missing",
+                "unresolvedCount": 0,
+                "release": NORMALIZER_RELEASE,
+            }
         item = _KoreanItem(self._catalog(game), raw.splitlines(), trade=True)
         result = item.parse()
         if len(item.bases) != 1 or (item.rarity == "Unique" and not item.unique_name):
-            return None
+            lang = detect_clipboard_language(raw)
+            if lang not in ("en", "ko", "unknown"):
+                reason = "unsupported_language"
+            elif item.trade_failure:
+                reason = item.trade_failure
+            elif result.get("blockCategory") == "header_missing":
+                reason = "header_missing"
+            elif len(item.bases) > 1:
+                reason = "base_ambiguous"
+            elif item.rarity == "Unique" and not item.unique_name:
+                reason = "unique_unresolved"
+            else:
+                reason = "base_unrecognized"
+            return None, {
+                "reason": reason,
+                "detectedLang": lang,
+                "copyMode": result.get("copyMode", "basic"),
+                "blockCategory": result.get("blockCategory", "unrecognized_base"),
+                "unresolvedCount": len(result["unresolvedLines"]),
+                "release": NORMALIZER_RELEASE,
+            }
         label = item.class_label
         if not label and item.kind:
             label = _CLASSES.get(item.kind, item.kind + "s")
@@ -2290,7 +2527,7 @@ class ItemClipboardNormalizer:
             "baseTypeEn": next(iter(item.bases)).base,
             "lines": item.trade_lines,
             "unresolvedLines": result["unresolvedLines"],
-        }
+        }, None
 
     def _ja_dictionary(self) -> JaDictionary:
         with self._lock:
