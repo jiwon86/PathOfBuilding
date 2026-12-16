@@ -1,10 +1,16 @@
 // DB '클래스' 탭: PoE 1 / PoE 2 기본 직업 · 어센던시(전직 · 블러드라인) 정보 및 인게임 스타일 어센던시 패시브 트리 뷰
 
-import React, { useEffect, useMemo, useState } from "react";
-import { ExternalLink, Network, Search, Shield, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { ArrowLeft, ExternalLink, Network, Search, Shield, X } from "lucide-react";
 import { api } from "../api";
 import { getClassAccentRgb, getClassFallbackKo } from "../classEmblems";
 import { AscendancyPortraitBackdrop, ClassPortraitBadge } from "../components/AscendancyPortraitBackdrop";
+import {
+  GrantedSkillChipModeProvider,
+  GrantedSkillDetailCard,
+  type SkillInspectPayload,
+} from "../components/GrantedSkillTooltipContext";
 import { PobLoadMask } from "../components/PobLoadMask";
 import { PoePassiveTooltip } from "../components/PoeTooltip";
 import { useGameI18n } from "../gameI18n";
@@ -31,6 +37,7 @@ interface Props {
   game: GameId;
   id?: string;
   params: URLSearchParams;
+  compact?: boolean;
   index?: DbIndex;
   navigate: (url: string, replace?: boolean) => void;
 }
@@ -77,11 +84,14 @@ function NodeSpriteIcon({
   );
 }
 
-export const DbClassesView: React.FC<Props> = ({ game, id, params, index, navigate }) => {
+export const DbClassesView: React.FC<Props> = ({ game, id, params, compact = false, index, navigate }) => {
   const { isKo, lang } = useI18n();
-  const { translateClass, translateNode, translateStatLine } = useGameI18n();
+  const { translateClass, translateNode, translateNodeById, translateStatLine } = useGameI18n();
   const isJaPoe2 = lang === "ja" && game === "poe2";
   const useLocalized = isKo || isJaPoe2;
+
+  const classRailRef = useRef<HTMLDivElement>(null);
+  const ascStripRef = useRef<HTMLDivElement>(null);
 
   const tree = useDbTree(game, index?.treeVersion ?? undefined, true);
   const atlas = useDbResource<TreeAssetManifest>(
@@ -105,6 +115,7 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
   const [variantSelections, setVariantSelections] = useState<Record<number, number | null>>({});
   const [hoveredNodeId, setHoveredNodeId] = useState<number | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
+  const [inlineSkill, setInlineSkill] = useState<SkillInspectPayload | null>(null);
   const [focusSignal, setFocusSignal] = useState<{ nodeId: number; seq: number } | null>(null);
 
   // 어센던시 노드 호버·클릭 시 부여 스킬 아이콘이 지연 없이 즉시 표시되도록 스킬 룩업을 미리 불러온다.
@@ -116,9 +127,36 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
   useEffect(() => {
     setVariantSelections({});
     setSelectedNodeId(null);
+    setInlineSkill(null);
     setHoveredNodeId(null);
     setFocusSignal(null);
   }, [game, activeAsc?.slug]);
+
+  useEffect(() => {
+    setInlineSkill(null);
+  }, [selectedNodeId]);
+
+  // 모바일 가로 스크롤 레일에서 선택된 직업·전직(예: 듀얼리스트, 혈통 13)이 화면 밖으로 숨지 않도록 자동 중앙 정렬한다.
+  useEffect(() => {
+    if (!activeAsc) return;
+    const raf = window.requestAnimationFrame(() => {
+      const activeClassBtn = classRailRef.current?.querySelector<HTMLElement>(".db-class-pill.is-active");
+      activeClassBtn?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+      const activeAscBtn = ascStripRef.current?.querySelector<HTMLElement>(".db-asc-card.is-active");
+      activeAscBtn?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [game, activeAsc?.slug]);
+
+  // 모바일 하단 시트가 열려 있을 때 ESC 키로 닫는다.
+  useEffect(() => {
+    if (!compact || selectedNodeId === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelectedNodeId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [compact, selectedNodeId]);
 
   const langParam = params.get("lang") ?? undefined;
   const navParams = useMemo(
@@ -354,19 +392,26 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
     const primaryCount = catalog.classes.reduce((sum, c) => sum + c.ascendancies.length, 0);
     const secCount = catalog.secondaryAscendancies.length;
     if (isKo) {
+      const actionHint = compact
+        ? "노드를 탭해 상세 효과를 확인하세요."
+        : "트리 노드에 마우스를 올리면 상세 효과가 표시됩니다.";
       return secCount > 0
-        ? `기본 직업 ${clsCount}종 · 전직 ${primaryCount}종 · 혈통 ${secCount}종 — 트리 노드에 마우스를 올리면 상세 효과가 표시됩니다.`
-        : `기본 직업 ${clsCount}종 · 전직 ${primaryCount}종 — 트리 노드에 마우스를 올리면 상세 효과가 표시됩니다.`;
+        ? `기본 직업 ${clsCount}종 · 전직 ${primaryCount}종 · 혈통 ${secCount}종 — ${actionHint}`
+        : `기본 직업 ${clsCount}종 · 전직 ${primaryCount}종 — ${actionHint}`;
     }
     if (lang === "ja") {
+      const actionHint = compact
+        ? "ノードをタップすると効果を表示します。"
+        : "ノードにカーソルを合わせると効果を表示します。";
       return secCount > 0
         ? `基本クラス ${clsCount}種 · アセンダンシー ${primaryCount}種 · ブラッドライン ${secCount}種`
-        : `基本クラス ${clsCount}種 · アセンダンシー ${primaryCount}種 — ノードにカーソルを合わせると効果を表示します。`;
+        : `基本クラス ${clsCount}種 · アセンダンシー ${primaryCount}種 — ${actionHint}`;
     }
+    const actionHint = compact ? "tap any node to inspect stats." : "hover any node to inspect stats.";
     return secCount > 0
-      ? `${clsCount} base classes · ${primaryCount} ascendancies · ${secCount} bloodlines — hover any node to inspect stats.`
-      : `${clsCount} base classes · ${primaryCount} ascendancies — hover any node to inspect stats.`;
-  }, [catalog, isKo, lang]);
+      ? `${clsCount} base classes · ${primaryCount} ascendancies · ${secCount} bloodlines — ${actionHint}`
+      : `${clsCount} base classes · ${primaryCount} ascendancies — ${actionHint}`;
+  }, [catalog, compact, isKo, lang]);
 
   if (tree.error != null) {
     return (
@@ -504,7 +549,12 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
 
       <div className="db-classes-shell">
         {/* 1. 기본 직업(클래스) 선택 바 (+ PoE 1 혈통 탭) */}
-        <div className="db-class-rail" role="tablist" aria-label={isKo ? "기본 직업" : lang === "ja" ? "基本クラス" : "Base classes"}>
+        <div
+          ref={classRailRef}
+          className="db-class-rail"
+          role="tablist"
+          aria-label={isKo ? "기본 직업" : lang === "ja" ? "基本クラス" : "Base classes"}
+        >
           {catalog.classes.map((cls) => {
             const isSelected = !isBloodlineGroup && activeBaseClass?.slug === cls.slug;
             const clsLabel = getLocalizedClassName(cls.name);
@@ -572,6 +622,7 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
 
         {/* 2. 선택된 직업의 어센던시(전직) 카드 스트립 */}
         <div
+          ref={ascStripRef}
           className={"db-asc-strip" + (isBloodlineGroup ? " is-bloodline-grid" : "")}
           role="tablist"
           aria-label={isKo ? "어센던시 선택" : lang === "ja" ? "アセンダンシー選択" : "Select ascendancy"}
@@ -732,7 +783,10 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
                         {isKo ? "기본" : lang === "ja" ? "初期" : "Default"}
                       </button>
                       {sel.options.map((opt) => {
-                        const optLabel = useLocalized ? translateStatLine(game, opt.name).text : opt.name;
+                        // effectId(노드 ID)로 공식 한·일 분기명을 우선 조회하고, 없으면 일반 번역으로 폴백한다.
+                        const optLabel = useLocalized
+                          ? translateNodeById(game, opt.effectId, opt.name).text
+                          : opt.name;
                         return (
                           <button
                             key={opt.effectId}
@@ -757,6 +811,7 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
               visibleEdges={visibleView?.edges}
               manifest={atlas.data}
               accentRgb={activeAccentRgb}
+              compact={compact}
               externalHighlightNodeId={hoveredNodeId}
               selectedNodeId={selectedNodeId}
               matchedNodeIds={searchMatches.activeMatchedIds}
@@ -766,9 +821,9 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
             />
           </div>
 
-          {/* 우측 전직 패시브 디렉터리 + 클릭 고정 노드 툴팁 */}
+          {/* 우측 전직 패시브 디렉터리 + 데스크톱 고정 노드 툴팁 (모바일은 하단 시트로 즉시 표시) */}
           <aside className="db-asc-sidebar" aria-label={isKo ? "어센던시 패시브 목록" : lang === "ja" ? "アセンダンシーパッシブ一覧" : "Ascendancy passives"}>
-            {selectedNode && (
+            {!compact && selectedNode && (
               <div className="db-asc-pinned-card">
                 <div className="db-asc-pinned-head">
                   <span>{isKo ? "선택된 노드" : lang === "ja" ? "選択中のノード" : "Pinned node"}</span>
@@ -944,6 +999,92 @@ export const DbClassesView: React.FC<Props> = ({ game, id, params, index, naviga
           </aside>
         </div>
       </div>
+
+      {/* 모바일/태블릿(<=860px): 트리 노드나 목록 행을 탭하면 화면 하단 시트로 툴팁과 부여 스킬 상세를 즉시 표시한다. */}
+      {compact &&
+        selectedNode &&
+        createPortal(
+          <div
+            className="db-asc-sheet-backdrop"
+            role="presentation"
+            onClick={() => setSelectedNodeId(null)}
+          >
+            <div
+              className="db-asc-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label={
+                inlineSkill
+                  ? inlineSkill.skillNameEn
+                  : useLocalized
+                    ? translateNode(game, selectedNode).name.text
+                    : selectedNode.name
+              }
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="db-asc-sheet-handle" aria-hidden="true" />
+              <div className="db-asc-pinned-head">
+                {inlineSkill ? (
+                  <button
+                    type="button"
+                    className="db-asc-sheet-back"
+                    onClick={() => setInlineSkill(null)}
+                  >
+                    <ArrowLeft size={14} aria-hidden="true" />
+                    {isKo ? "노드로 돌아가기" : lang === "ja" ? "ノードに戻る" : "Back to passive"}
+                  </button>
+                ) : (
+                  <span>{isKo ? "선택된 노드" : lang === "ja" ? "選択中のノード" : "Selected passive"}</span>
+                )}
+                <div className="db-asc-pinned-actions">
+                  {!inlineSkill && (
+                    <button
+                      type="button"
+                      className="db-asc-pinned-link"
+                      onClick={() =>
+                        navigate(
+                          dbPath(game, "passives", `${catalog.treeVersion}:${selectedNode.id}`, navParams),
+                        )
+                      }
+                    >
+                      <ExternalLink size={12} aria-hidden="true" />
+                      {isKo ? "패시브 DB" : lang === "ja" ? "パッシブDB" : "Passive DB"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="db-asc-pinned-close"
+                    onClick={() => setSelectedNodeId(null)}
+                    aria-label={isKo ? "선택 닫기" : lang === "ja" ? "閉じる" : "Close"}
+                  >
+                    <X size={15} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+              <div className="db-asc-sheet-body">
+                {inlineSkill ? (
+                  <GrantedSkillDetailCard
+                    game={inlineSkill.game}
+                    skillId={inlineSkill.skillId}
+                    skillNameEn={inlineSkill.skillNameEn}
+                    iconUrl={inlineSkill.iconUrl}
+                    compact
+                  />
+                ) : (
+                  <GrantedSkillChipModeProvider mode="inline" onInspect={setInlineSkill}>
+                    <PoePassiveTooltip
+                      game={game}
+                      node={selectedTooltipNode ?? selectedNode}
+                      assets={atlas.data}
+                      unlocksHiddenNodes={activeAsc.unlocksHiddenByNodeId.get(selectedNode.id)}
+                    />
+                  </GrantedSkillChipModeProvider>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </section>
   );
 };

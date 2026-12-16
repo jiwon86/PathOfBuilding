@@ -4202,6 +4202,12 @@
 }
 
 /* 인게임 패시브 트리 캔버스 영역 */
+.db-asc-canvas-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
 .db-asc-canvas-stage {
   position: relative;
   width: 100%;
@@ -4213,9 +4219,13 @@
 }
 
 @media (hover: none), (pointer: coarse) {
-  /* 터치 기기에서는 캔버스 위 세로 스와이프가 페이지 스크롤을 막지 않도록 허용한다. */
+  /* 터치 기기 기본 배율에서는 세로 스와이프가 페이지 스크롤을 막지 않도록 허용하고, 확대 상태에서만 패닝을 잠근다. */
   .db-asc-canvas-stage {
     touch-action: pan-y;
+  }
+
+  .db-asc-canvas-stage.is-zoomed {
+    touch-action: none;
   }
 }
 
@@ -4558,6 +4568,84 @@
   color: #c8b8e6;
 }
 
+/* 모바일/태블릿 노드 선택 하단 시트 */
+.db-asc-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9500;
+  background: rgba(5, 6, 10, 0.68);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 12px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+}
+
+.db-asc-sheet {
+  width: min(500px, 100%);
+  max-height: min(74dvh, 620px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 11px 12px;
+  border-radius: 14px 14px 10px 10px;
+  border: 1px solid rgba(214, 182, 124, 0.56);
+  background: linear-gradient(180deg, rgba(28, 25, 31, 0.98) 0%, rgba(14, 14, 19, 0.99) 100%);
+  box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.78);
+  animation: dbAscSheetIn 160ms ease-out;
+}
+
+@keyframes dbAscSheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.db-asc-sheet-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(214, 182, 124, 0.36);
+  margin: 0 auto 2px;
+  flex-shrink: 0;
+}
+
+.db-asc-sheet-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(164, 136, 90, 0.42);
+  background: rgba(24, 23, 30, 0.92);
+  color: var(--db-gold-bright);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.db-asc-sheet-body {
+  overflow-y: auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+
+.db-asc-sheet-body > .poe-tooltip,
+.db-asc-sheet-body .poe-tooltip {
+  position: static !important;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  box-sizing: border-box;
+}
+
 @media (max-width: 1120px) {
   .db-asc-stage {
     grid-template-columns: minmax(0, 1fr);
@@ -4571,10 +4659,32 @@
 }
 
 @media (max-width: 720px) {
+  .db-classes-shell {
+    padding: 10px 12px 0;
+    gap: 10px;
+  }
+
+  .db-classes-search-row {
+    margin-top: 8px;
+  }
+
+  .db-classes-search-box {
+    height: 34px;
+  }
+
+  /* 모바일 가로 스크롤 레일 + 우측 페이드 힌트 (스크롤 가능함을 시각적으로 전달) */
+  .db-cats,
+  .db-class-rail {
+    -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
+
   .db-class-rail {
     flex-wrap: nowrap;
     overflow-x: auto;
-    padding-bottom: 4px;
+    scroll-snap-type: x proximity;
+    padding: 0 18px 2px 0;
+    gap: 6px;
     scrollbar-width: none;
   }
 
@@ -4582,16 +4692,145 @@
     display: none;
   }
 
-  .db-asc-strip {
-    grid-template-columns: repeat(auto-fit, minmax(158px, 1fr));
+  .db-class-pill {
+    flex: 0 0 auto;
+    scroll-snap-align: center;
+    height: 44px;
+    padding: 5px 10px 5px 6px;
+    gap: 7px;
   }
 
-  .db-asc-canvas-stage {
-    height: clamp(370px, 56vh, 490px);
+  /* 모바일에서는 일반 전직(2~4종)과 PoE 1 혈통(13종) 모두 1줄 가로 스크롤 카드로 압축해 첫 화면에 트리를 노출한다. */
+  .db-asc-strip,
+  .db-asc-strip.is-bloodline-grid {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    gap: 8px;
+    padding-right: 18px;
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(90deg, #000 0%, #000 calc(100% - 22px), transparent 100%);
+  }
+
+  .db-asc-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .db-asc-card {
+    flex: 0 0 auto;
+    scroll-snap-align: center;
+    min-width: 152px;
+    max-width: 220px;
+    min-height: 60px;
+    padding: 8px 11px;
+  }
+
+  .db-asc-card-head strong {
+    font-size: 13.5px;
+  }
+
+  .db-asc-card-en {
+    font-size: 10.5px;
+  }
+
+  .db-asc-card-counts {
+    font-size: 11px;
   }
 
   .db-asc-banner {
-    padding: 13px 14px;
+    padding: 10px 12px;
+  }
+
+  .db-asc-banner-content {
+    gap: 6px;
+  }
+
+  .db-asc-banner-title h2 {
+    font-size: 19px;
+  }
+
+  .db-asc-banner-en {
+    font-size: 12px;
+  }
+
+  .db-asc-stat-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 1px;
+  }
+
+  .db-asc-stat-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .db-asc-chip {
+    flex: 0 0 auto;
+    height: 21px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  .db-asc-branch-bar {
+    padding: 8px 12px;
+  }
+
+  .db-asc-branch-group {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-right: 8px;
+  }
+
+  .db-asc-branch-group::-webkit-scrollbar {
+    display: none;
+  }
+
+  .db-asc-branch-label,
+  .db-asc-branch-group button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  /* 모바일 트리는 원형 메달 비율에 맞춘 정사각형으로 불필요한 상하 공백을 줄이고, 확대 버튼은 우하단 38×38 터치 바로 배치한다. */
+  .db-asc-canvas-stage {
+    aspect-ratio: 1 / 1;
+    height: auto;
+    min-height: 320px;
+    max-height: 430px;
+    touch-action: pan-y;
+  }
+
+  .db-asc-canvas-stage.is-zoomed {
+    touch-action: none;
+  }
+
+  .db-asc-canvas-controls {
+    top: auto;
+    bottom: 10px;
+    right: 10px;
+    flex-direction: row;
+    gap: 6px;
+  }
+
+  .db-asc-canvas-controls button {
+    width: 38px;
+    height: 38px;
+    border-radius: 8px;
+  }
+
+  .db-asc-canvas-hint {
+    position: static;
+    max-width: none;
+    border: 0;
+    border-top: 1px solid rgba(132, 112, 78, 0.22);
+    border-radius: 0;
+    background: rgba(12, 13, 19, 0.94);
+    padding: 7px 12px;
+    font-size: 11px;
+    text-align: center;
   }
 
   .db-asc-dir-list {

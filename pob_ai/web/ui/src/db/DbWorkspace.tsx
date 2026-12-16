@@ -79,7 +79,7 @@ export default function DbWorkspace({ address, defaultGame, navigate, bridge }: 
       </> : category === "affixes" ? (
         <DbAffixesView key={game + "/affixes"} game={game} version={index.data?.treeVersion} params={params} navigate={navigate}/>
       ) : category === "classes" ? (
-        <DbClassesView key={game + "/classes"} game={game} id={id} params={params} index={index.data} navigate={navigate}/>
+        <DbClassesView key={game + "/classes"} game={game} id={id} params={params} compact={compact} index={index.data} navigate={navigate}/>
       ) : <DbCatalogue key={game + "/" + category} game={game} category={category} id={id} params={params}
         address={address} compact={compact} index={index.data} indexError={index.error} retryIndex={index.retry}
         bridge={bridge} navigate={navigate}/>}

@@ -19,6 +19,8 @@ interface Props {
   visibleEdges?: AscendancyEdge[];
   manifest?: TreeAssetManifest;
   accentRgb: string;
+  /** 모바일/좁은 화면(<=860px) 여부 */
+  compact?: boolean;
   /** 우측 목록 호버 시 캔버스 노드를 연동 강조 */
   externalHighlightNodeId?: number | null;
   /** 클릭·탭으로 고정 선택된 노드 ID */
@@ -230,6 +232,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
   visibleEdges,
   manifest,
   accentRgb,
+  compact = false,
   externalHighlightNodeId = null,
   selectedNodeId = null,
   matchedNodeIds,
@@ -246,18 +249,20 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
   const [drawTick, setDrawTick] = useState(0);
   const [hover, setHover] = useState<HoverState | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [isZoomed, setIsZoomed] = useState(false);
 
   const fitZoomRef = useRef(0.2);
   const camRef = useRef<Camera>({ x: ascendancy.bounds.cx, y: ascendancy.bounds.cy, zoom: 0.2 });
   const dragRef = useRef<{
     active: boolean;
+    canPan: boolean;
     moved: boolean;
     startX: number;
     startY: number;
     camX: number;
     camY: number;
     pointerId: number;
-  }>({ active: false, moved: false, startX: 0, startY: 0, camX: 0, camY: 0, pointerId: -1 });
+  }>({ active: false, canPan: true, moved: false, startX: 0, startY: 0, camX: 0, camY: 0, pointerId: -1 });
 
   const requestRedraw = useCallback(() => {
     setDrawTick((t) => (t + 1) & 0x3fffffff);
@@ -326,6 +331,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     const fit = computeFitCamera(size.w, size.h);
     fitZoomRef.current = fit.zoom;
     camRef.current = fit;
+    setIsZoomed(false);
     setHover(null);
     requestRedraw();
   }, [ascendancy.slug, game, size.w, size.h, computeFitCamera, requestRedraw]);
@@ -336,11 +342,13 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     const node = ascendancy.nodeById.get(focusSignal.nodeId);
     if (!node) return;
     const targetZoom = Math.max(camRef.current.zoom, fitZoomRef.current * 1.35);
+    const nextZoom = Math.min(targetZoom, fitZoomRef.current * 2.8);
     camRef.current = {
       x: node.x,
       y: node.y,
-      zoom: Math.min(targetZoom, fitZoomRef.current * 2.8),
+      zoom: nextZoom,
     };
+    setIsZoomed(nextZoom > fitZoomRef.current * 1.03);
     requestRedraw();
   }, [focusSignal, ascendancy.nodeById, size.w, size.h, requestRedraw]);
 
@@ -646,11 +654,12 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     [renderNodes, size.w, size.h],
   );
 
-  // 마우스 휠 확대·축소 (기본 맞춤 배율에서 아래로 스크롤할 때는 페이지 스크롤을 방해하지 않는다)
+  // 마우스 휠 확대·축소 (기본 맞춤 배율에서 축소·모바일 뷰에서는 페이지 스크롤을 방해하지 않는다)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
+      if (compact && camRef.current.zoom <= fitZoomRef.current * 1.03) return;
       const cam = camRef.current;
       const factor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
       const minZoom = fitZoomRef.current;
@@ -669,18 +678,25 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
         x: worldX - (localX - rect.width / 2) / nextZoom,
         y: worldY - (localY - rect.height / 2) / nextZoom,
       };
+      setIsZoomed(nextZoom > fitZoomRef.current * 1.03);
       setHover(null);
       requestRedraw();
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
-  }, [requestRedraw]);
+  }, [compact, requestRedraw]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    // 터치·모바일 기본 맞춤 배율에서는 드래그 패닝을 잠가 한 손가락 세로 스와이프가 페이지 스크롤을 방해하지 않게 한다.
+    const isTouchOrCompact = e.pointerType !== "mouse" || compact;
+    const canPan = !isTouchOrCompact || camRef.current.zoom > fitZoomRef.current * 1.03;
+    if (canPan) {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
     dragRef.current = {
       active: true,
+      canPan,
       moved: false,
       startX: e.clientX,
       startY: e.clientY,
@@ -698,12 +714,14 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     if (drag.active) {
       const dx = e.clientX - drag.startX;
       const dy = e.clientY - drag.startY;
-      if (!drag.moved && Math.hypot(dx, dy) > 5) {
+      if (!drag.moved && Math.hypot(dx, dy) > 6) {
         drag.moved = true;
-        setDragging(true);
-        setHover(null);
+        if (drag.canPan) {
+          setDragging(true);
+          setHover(null);
+        }
       }
-      if (drag.moved) {
+      if (drag.moved && drag.canPan) {
         const zoom = camRef.current.zoom;
         camRef.current = {
           ...camRef.current,
@@ -713,9 +731,10 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
         requestRedraw();
         return;
       }
+      if (drag.moved) return;
     }
 
-    if (e.pointerType !== "mouse" || !supportsFineHover()) return;
+    if (compact || e.pointerType !== "mouse" || !supportsFineHover()) return;
     const rect = canvas.getBoundingClientRect();
     const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top);
     if (!hit) {
@@ -772,10 +791,12 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     const cam = camRef.current;
     const minZoom = fitZoomRef.current;
     const maxZoom = fitZoomRef.current * 3.4;
+    const nextZoom = Math.max(minZoom, Math.min(maxZoom, cam.zoom * factor));
     camRef.current = {
       ...cam,
-      zoom: Math.max(minZoom, Math.min(maxZoom, cam.zoom * factor)),
+      zoom: nextZoom,
     };
+    setIsZoomed(nextZoom > fitZoomRef.current * 1.03);
     setHover(null);
     requestRedraw();
   };
@@ -785,6 +806,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     const fit = computeFitCamera(size.w, size.h);
     fitZoomRef.current = fit.zoom;
     camRef.current = fit;
+    setIsZoomed(false);
     setHover(null);
     requestRedraw();
   };
@@ -815,18 +837,24 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     return () => ro.disconnect();
   }, [hover]);
 
-  const finePointer = supportsFineHover();
-  const hintText = finePointer
+  const useTouchCopy = compact || !supportsFineHover();
+  const hintText = !useTouchCopy
     ? lang === "ko"
       ? "노드에 마우스를 올리면 상세 효과가 표시됩니다 · 클릭 고정 · 휠 확대/드래그 이동"
       : lang === "ja"
         ? "ノードにカーソルを合わせると効果を表示 · クリックで固定 · ホイール拡大/ドラッグ移動"
         : "Hover any node for in-game tooltip · Click to pin · Wheel zoom & drag to pan"
-    : lang === "ko"
-      ? "노드를 탭하면 상세 효과가 표시됩니다 · 확대 버튼으로 자세히 보기"
-      : lang === "ja"
-        ? "ノードをタップすると効果を表示 · 拡大ボタンで詳しく確認"
-        : "Tap any node to inspect stats · Use zoom controls to inspect closely";
+    : isZoomed
+      ? lang === "ko"
+        ? "노드 탭으로 효과 확인 · 드래그로 이동 · 맞춤 버튼으로 초기화"
+        : lang === "ja"
+          ? "タップで効果表示 · ドラッグ移動 · 全体表示でリセット"
+          : "Tap node for stats · Drag to pan · Tap Fit to reset"
+      : lang === "ko"
+        ? "노드를 탭하면 상세 효과가 표시됩니다 · + 버튼으로 확대"
+        : lang === "ja"
+          ? "ノードをタップすると効果を表示 · + ボタンで拡大"
+          : "Tap any node to inspect stats · Tap + to zoom in";
 
   const zoomInLabel = lang === "ko" ? "확대" : lang === "ja" ? "拡大" : "Zoom in";
   const zoomOutLabel = lang === "ko" ? "축소" : lang === "ja" ? "縮小" : "Zoom out";
@@ -849,54 +877,60 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
   );
 
   return (
-    <div
-      ref={containerRef}
-      className={"db-asc-canvas-stage" + (dragging ? " is-dragging" : "") + (hover ? " is-hovering" : "")}
-      data-ascendancy={ascendancy.slug}
-    >
-      <canvas
-        ref={canvasRef}
-        className="db-asc-canvas"
-        aria-label={canvasAriaLabel}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerCancel}
-        onPointerLeave={handlePointerLeave}
-        onDoubleClick={resetView}
-      />
+    <div className="db-asc-canvas-wrap">
+      <div
+        ref={containerRef}
+        className={
+          "db-asc-canvas-stage" +
+          (dragging ? " is-dragging" : "") +
+          (hover ? " is-hovering" : "") +
+          (isZoomed ? " is-zoomed" : "")
+        }
+        data-ascendancy={ascendancy.slug}
+      >
+        <canvas
+          ref={canvasRef}
+          className="db-asc-canvas"
+          aria-label={canvasAriaLabel}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerCancel}
+          onPointerLeave={handlePointerLeave}
+          onDoubleClick={resetView}
+        />
 
-      <div className="db-asc-canvas-controls" role="group" aria-label={zoomGroupLabel}>
-        <button type="button" onClick={() => zoomBy(1.22)} title={zoomInLabel} aria-label={zoomInLabel}>
-          <Plus size={15} aria-hidden="true" />
-        </button>
-        <button type="button" onClick={() => zoomBy(1 / 1.22)} title={zoomOutLabel} aria-label={zoomOutLabel}>
-          <Minus size={15} aria-hidden="true" />
-        </button>
-        <button type="button" onClick={resetView} title={resetLabel} aria-label={resetLabel}>
-          <Maximize2 size={14} aria-hidden="true" />
-        </button>
+        <div className="db-asc-canvas-controls" role="group" aria-label={zoomGroupLabel}>
+          <button type="button" onClick={() => zoomBy(1.22)} title={zoomInLabel} aria-label={zoomInLabel}>
+            <Plus size={16} aria-hidden="true" />
+          </button>
+          <button type="button" onClick={() => zoomBy(1 / 1.22)} title={zoomOutLabel} aria-label={zoomOutLabel}>
+            <Minus size={16} aria-hidden="true" />
+          </button>
+          <button type="button" onClick={resetView} title={resetLabel} aria-label={resetLabel}>
+            <Maximize2 size={15} aria-hidden="true" />
+          </button>
+        </div>
+
+        {hover && hoverTooltipNode &&
+          createPortal(
+            <div
+              ref={tooltipRef}
+              className="db-hover-box db-asc-hover-box"
+              data-preview={`class-node:${hover.node.id}`}
+              inert
+            >
+              <PoePassiveTooltip
+                game={game}
+                node={hoverTooltipNode}
+                assets={manifest}
+                unlocksHiddenNodes={hoverHiddenUnlocks}
+              />
+            </div>,
+            document.body,
+          )}
       </div>
-
       <div className="db-asc-canvas-hint">{hintText}</div>
-
-      {hover && hoverTooltipNode &&
-        createPortal(
-          <div
-            ref={tooltipRef}
-            className="db-hover-box db-asc-hover-box"
-            data-preview={`class-node:${hover.node.id}`}
-            inert
-          >
-            <PoePassiveTooltip
-              game={game}
-              node={hoverTooltipNode}
-              assets={manifest}
-              unlocksHiddenNodes={hoverHiddenUnlocks}
-            />
-          </div>,
-          document.body,
-        )}
     </div>
   );
 };
