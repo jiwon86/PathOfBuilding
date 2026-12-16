@@ -302,7 +302,7 @@ jobs:
           LUAJIT_CACHE_HIT: ${{ steps.luajit_cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          python -m pip install -r pob_ai/web/requirements.txt 'pytest>=9'
+          python -m pip install -r pob_ai/web/requirements.txt 'pytest>=9' jsonschema mcp
 
           # test_sync_upstream.py(check_status(fetch=False))가 참조하는 upstream/dev 및 기본 PoB2 경로 구성
           if git remote get-url upstream >/dev/null 2>&1; then
