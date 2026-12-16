@@ -591,19 +591,15 @@ export const HeroIndex: React.FC<Props> = ({
                   onOpenDownload(DOWNLOAD_ROUTE_PATH);
                 }}
               >
-                <span className="hero-desktop-app-badge">
-                  <Download size={12} aria-hidden="true" />
-                  {tKey("hero.desktopAppBadge", "Windows App")}
-                </span>
                 <span className="hero-desktop-app-hint">
                   {tKey(
                     "hero.desktopAppHint",
-                    "In-game Ctrl+D price check, crafting upside & instant PoB build compare",
+                    "Windows App · In-game Ctrl+D price check, passive guide & PoB build compare",
                   )}
                 </span>
-                <span className="hero-desktop-app-cta">
+                <span className="hero-desktop-app-badge">
+                  <Download size={12} aria-hidden="true" />
                   {tKey("hero.desktopAppCta", "Download")}
-                  <ArrowRight size={12} aria-hidden="true" />
                 </span>
               </a>
             </div>

@@ -57,7 +57,7 @@ export const EN_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.dropTitle": "Drop your PoB .xml / .txt / .build file here",
   "hero.dropSubtitle": "Automatically detects PoE 1 / PoE 2 and opens the build",
   "hero.desktopAppBadge": "Windows App",
-  "hero.desktopAppHint": "In-game Ctrl+D price check, crafting upside & instant PoB build compare",
+  "hero.desktopAppHint": "Windows App · In-game Ctrl+D price check, passive guide & PoB build compare",
   "hero.desktopAppCta": "Download",
   "account.signIn": "Sign in",
   "account.signInGoogle": "Sign in with Google",

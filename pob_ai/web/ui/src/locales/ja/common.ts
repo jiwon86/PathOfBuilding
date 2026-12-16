@@ -57,7 +57,7 @@ export const JA_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.dropTitle": "ここにPoB .xml / .txt / .build ファイルをドロップしてください",
   "hero.dropSubtitle": "PoE 1 / PoE 2を自動判定してビルドを開きます",
   "hero.desktopAppBadge": "Windowsアプリ",
-  "hero.desktopAppHint": "ゲーム内 Ctrl+D 相場チェック・クラフト期待値・ビルド即時比較",
+  "hero.desktopAppHint": "Windowsアプリ · ゲーム内 Ctrl+D 相場・パッシブガイド・ビルド比較",
   "hero.desktopAppCta": "ダウンロード",
   "account.signIn": "ログイン",
   "account.signInGoogle": "Googleでログイン",

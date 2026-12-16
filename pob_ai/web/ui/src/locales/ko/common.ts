@@ -57,7 +57,7 @@ export const KO_COMMON_MESSAGES: Readonly<Record<string, string>> = {
   "hero.dropTitle": "여기에 PoB .xml / .txt / .build 파일을 놓으세요",
   "hero.dropSubtitle": "PoE 1 / PoE 2 자동 판별 후 빌드를 바로 엽니다",
   "hero.desktopAppBadge": "Windows 앱",
-  "hero.desktopAppHint": "인게임 Ctrl+D 실시간 시세 · 크래프팅 호가 · 내 빌드 즉시 비교",
+  "hero.desktopAppHint": "Windows 앱 · 인게임 Ctrl+D 시세 · 패시브 가이드 · 내 빌드 비교",
   "hero.desktopAppCta": "다운로드",
   "account.signIn": "로그인",
   "account.signInGoogle": "Google 로그인",

@@ -3487,25 +3487,23 @@ table.cmp-table th {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 7px;
+  padding: 3px 9px;
   border-radius: 4px;
-  border: 1px solid rgba(214, 182, 124, 0.34);
-  background: rgba(214, 182, 124, 0.14);
-  color: #f0d494;
+  border: 1px solid rgba(214, 182, 124, 0.38);
+  background: rgba(214, 182, 124, 0.16);
+  color: #f4d898;
   font-size: 11px;
   font-weight: 700;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.hero-desktop-app-link:hover .hero-desktop-app-badge {
+  border-color: rgba(240, 206, 136, 0.72);
+  background: rgba(214, 182, 124, 0.24);
 }
 
 .hero-desktop-app-hint {
   color: #b4ab9d;
-}
-
-.hero-desktop-app-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: #ebd096;
-  font-weight: 700;
 }
 
 .index-footer {
