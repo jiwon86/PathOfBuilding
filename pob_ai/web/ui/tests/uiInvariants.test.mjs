@@ -196,3 +196,18 @@ test("좁은 화면(<=1160px)에서 워크스페이스 서브바(.topbar-unified
   assert.equal(getDecl(mobileSubbar[mobileSubbar.length - 1].body, "flex-wrap"), "nowrap");
   assert.equal(getDecl(mobileSubbar[mobileSubbar.length - 1].body, "height"), "46px");
 });
+
+test("내 빌드 드로어(MyBuildsDrawer)는 필터 범위 한정 다건 선택 삭제·2단계 확인·부분 실패 보존을 지원한다", () => {
+  const accountMenuTsx = readFileSync(path.join(UI_ROOT, "src/components/AccountMenu.tsx"), "utf8");
+  const appTsx = readFileSync(path.join(UI_ROOT, "src/App.tsx"), "utf8");
+
+  assert.match(accountMenuTsx, /mybuilds-select-toggle/);
+  assert.match(accountMenuTsx, /mybuilds-bulk-bar/);
+  assert.match(accountMenuTsx, /selectedVisibleIds/);
+  assert.match(accountMenuTsx, /confirmBulkDelete/);
+  assert.match(accountMenuTsx, /setSelectedIds\(result\.failedIds\)/);
+  assert.equal(accountMenuTsx.includes("Sparkles"), false);
+  assert.match(appTsx, /handleDeleteAccountBuilds/);
+  assert.match(appTsx, /onDeleteBuilds=\{handleDeleteAccountBuilds\}/);
+  assert.match(appTsx, /onDeleteGuides=\{handleDeleteMyGuides\}/);
+});

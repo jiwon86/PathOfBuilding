@@ -33,7 +33,11 @@ import {
   setSessionForkListener,
   type SessionScope,
 } from "./api";
-import { AccountControl, MyBuildsDrawer } from "./components/AccountMenu";
+import {
+  AccountControl,
+  MyBuildsDrawer,
+  type BulkDeleteResult,
+} from "./components/AccountMenu";
 import { BRAND_NAME } from "./brand";
 import { PobLoadMask } from "./components/PobLoadMask";
 import { SiteHeader } from "./components/SiteHeader";
@@ -2137,6 +2141,60 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     showToast(t("내 계정에서 빌드를 삭제했습니다", "Deleted build from your account"), "ok");
   };
 
+  // 다건 선택 삭제: 순차 삭제로 SQLite 잠금 경합을 피하고 성공·실패 건을 한 번에 반영한다.
+  const handleDeleteAccountBuilds = async (
+    sids: string[],
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<BulkDeleteResult> => {
+    const deletedIds: string[] = [];
+    const failedIds: string[] = [];
+    let firstError: string | null = null;
+    for (let i = 0; i < sids.length; i += 1) {
+      const sid = sids[i];
+      try {
+        await api.deleteSession(sid);
+        deletedIds.push(sid);
+      } catch (err) {
+        failedIds.push(sid);
+        if (!firstError) firstError = formatApiError(err, isKo);
+      }
+      onProgress?.(i + 1, sids.length);
+    }
+    if (deletedIds.length > 0) {
+      const deletedSet = new Set(deletedIds);
+      setAccountBuilds((prev) => prev.filter((item) => !deletedSet.has(item.sessionId)));
+      let nextRecent: RecentBuildEntry[] = [];
+      for (const sid of deletedIds) {
+        nextRecent = removeRecentBuild(sid);
+      }
+      setRecentBuilds(nextRecent);
+      setAuth((prev) =>
+        prev ? { ...prev, buildCount: Math.max(0, prev.buildCount - deletedIds.length) } : prev,
+      );
+      if (activeSessionIdRef.current && deletedSet.has(activeSessionIdRef.current)) {
+        handleGoHome();
+      }
+    }
+    if (failedIds.length === 0 && deletedIds.length > 0) {
+      showToast(
+        t(
+          `${deletedIds.length}개의 빌드를 삭제했습니다`,
+          `Deleted ${deletedIds.length} build(s)`,
+        ),
+        "ok",
+      );
+    } else if (deletedIds.length > 0 && failedIds.length > 0) {
+      showToast(
+        t(
+          `${deletedIds.length}개 삭제 완료, ${failedIds.length}개 삭제 실패`,
+          `Deleted ${deletedIds.length}, failed ${failedIds.length}`,
+        ),
+        "info",
+      );
+    }
+    return { deletedIds, failedIds, errorMessage: firstError };
+  };
+
   const handleClaimCurrentBuild = async () => {
     if (!state || !auth?.user || claimingBuild || busy) return;
     setClaimingBuild(true);
@@ -2334,6 +2392,51 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       setEditingGuideId(null);
     }
     showToast(t("가이드를 삭제했습니다", "Deleted guide"), "ok");
+  };
+
+  const handleDeleteMyGuides = async (
+    guideIds: string[],
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<BulkDeleteResult> => {
+    const deletedIds: string[] = [];
+    const failedIds: string[] = [];
+    let firstError: string | null = null;
+    for (let i = 0; i < guideIds.length; i += 1) {
+      const gid = guideIds[i];
+      try {
+        await guideApi.remove(gid);
+        deletedIds.push(gid);
+      } catch (err) {
+        failedIds.push(gid);
+        if (!firstError) firstError = formatApiError(err, isKo);
+      }
+      onProgress?.(i + 1, guideIds.length);
+    }
+    if (deletedIds.length > 0) {
+      const deletedSet = new Set(deletedIds);
+      setMyGuides((prev) => prev.filter((item) => !deletedSet.has(item.guideId)));
+      if (editingGuideId && deletedSet.has(editingGuideId)) {
+        setEditingGuideId(null);
+      }
+    }
+    if (failedIds.length === 0 && deletedIds.length > 0) {
+      showToast(
+        t(
+          `${deletedIds.length}개의 가이드를 삭제했습니다`,
+          `Deleted ${deletedIds.length} guide(s)`,
+        ),
+        "ok",
+      );
+    } else if (deletedIds.length > 0 && failedIds.length > 0) {
+      showToast(
+        t(
+          `${deletedIds.length}개 삭제 완료, ${failedIds.length}개 삭제 실패`,
+          `Deleted ${deletedIds.length}, failed ${failedIds.length}`,
+        ),
+        "info",
+      );
+    }
+    return { deletedIds, failedIds, errorMessage: firstError };
   };
   const locationHandler = useRef(changeLocation);
   locationHandler.current = changeLocation;
@@ -4372,12 +4475,14 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
           onRefreshGuides={() => void refreshMyGuides()}
           onOpenBuild={(entry) => void handleOpenAccountBuild(entry)}
           onDeleteBuild={handleDeleteAccountBuild}
+          onDeleteBuilds={handleDeleteAccountBuilds}
           onOpenGuide={(g) => {
             setMyBuildsOpen(false);
             navigateDb(guideDetailPath(g.guideId));
           }}
           onEditGuide={(g) => void handleEditMyGuide(g)}
           onDeleteGuide={handleDeleteMyGuide}
+          onDeleteGuides={handleDeleteMyGuides}
           onUpdateNickname={handleUpdateNickname}
           onLogout={handleLogout}
         />

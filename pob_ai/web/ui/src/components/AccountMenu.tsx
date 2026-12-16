@@ -1,8 +1,9 @@
 // Google OAuth 계정 버튼 및 "내 빌드(My Builds)" 관리 드로어 컴포넌트
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Check,
+  CheckSquare,
   Cloud,
   FolderOpen,
   Link2,
@@ -12,6 +13,7 @@ import {
   RefreshCw,
   ScrollText,
   Search,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -125,6 +127,12 @@ export const AccountControl: React.FC<AccountControlProps> = ({
   );
 };
 
+export interface BulkDeleteResult {
+  deletedIds: string[];
+  failedIds: string[];
+  errorMessage?: string | null;
+}
+
 export interface MyBuildsDrawerProps {
   open: boolean;
   auth: AuthStatus;
@@ -141,9 +149,17 @@ export interface MyBuildsDrawerProps {
   onRefreshGuides?: () => void;
   onOpenBuild: (entry: AccountBuildEntry) => void;
   onDeleteBuild: (sessionId: string) => Promise<void>;
+  onDeleteBuilds?: (
+    sessionIds: string[],
+    onProgress?: (done: number, total: number) => void,
+  ) => Promise<BulkDeleteResult>;
   onOpenGuide?: (guide: MyGuideSummary) => void;
   onEditGuide?: (guide: MyGuideSummary) => void;
   onDeleteGuide?: (guideId: string) => Promise<void>;
+  onDeleteGuides?: (
+    guideIds: string[],
+    onProgress?: (done: number, total: number) => void,
+  ) => Promise<BulkDeleteResult>;
   onUpdateNickname: (name: string) => Promise<void>;
   onLogout: () => Promise<void>;
 }
@@ -164,13 +180,17 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   onRefreshGuides,
   onOpenBuild,
   onDeleteBuild,
+  onDeleteBuilds,
   onOpenGuide,
   onEditGuide,
   onDeleteGuide,
+  onDeleteGuides,
   onUpdateNickname,
   onLogout,
 }) => {
-  const { isKo, t } = useI18n();
+  const { isKo, lang, t } = useI18n();
+  const isJa = lang === "ja";
+  const tr = (ko: string, en: string, ja: string) => (isKo ? ko : isJa ? ja : en);
   const { translateClass } = useGameI18n();
   const [drawerTab, setDrawerTab] = useState<"builds" | "guides">("builds");
   const [query, setQuery] = useState("");
@@ -179,12 +199,38 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   const [deletingSid, setDeletingSid] = useState<string | null>(null);
   const [confirmDeleteGuideId, setConfirmDeleteGuideId] = useState<string | null>(null);
   const [deletingGuideId, setDeletingGuideId] = useState<string | null>(null);
+  // 다건 선택 삭제 상태 (활성 탭·현재 필터에 표시된 항목만 대상으로 동작한다)
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
+  const [bulkError, setBulkError] = useState<string | null>(null);
   const [copiedSid, setCopiedSid] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [editingNickname, setEditingNickname] = useState(false);
   const [nicknameDraft, setNicknameDraft] = useState("");
   const [savingNickname, setSavingNickname] = useState(false);
   const [nicknameError, setNicknameError] = useState<string | null>(null);
+
+  // 드로어가 닫히거나 탭이 전환되면 다건 선택 상태를 초기화한다.
+  useEffect(() => {
+    if (!open) {
+      setSelectMode(false);
+      setSelectedIds([]);
+      setConfirmBulkDelete(false);
+      setBulkError(null);
+      setBulkProgress(null);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    setSelectMode(false);
+    setSelectedIds([]);
+    setConfirmBulkDelete(false);
+    setBulkError(null);
+    setBulkProgress(null);
+  }, [drawerTab]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -214,7 +260,153 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
     });
   }, [guides, gameFilter, query]);
 
+  const visibleIds = useMemo(
+    () =>
+      drawerTab === "builds"
+        ? filtered.map((b) => b.sessionId)
+        : filteredGuides.map((g) => g.guideId),
+    [drawerTab, filtered, filteredGuides],
+  );
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  // 현재 필터/검색에 노출된 항목만 선택 집계 및 일괄 삭제 대상으로 제한해 숨겨진 항목 오삭제를 방지한다.
+  const selectedVisibleIds = useMemo(
+    () => visibleIds.filter((id) => selectedSet.has(id)),
+    [visibleIds, selectedSet],
+  );
+  const allVisibleSelected =
+    visibleIds.length > 0 && selectedVisibleIds.length === visibleIds.length;
+  const canBulkDeleteCurrentTab =
+    drawerTab === "builds" ? builds.length > 0 : Boolean(onDeleteGuide) && guides.length > 0;
+
   if (!open || !auth.user) return null;
+
+  const exitSelectMode = () => {
+    if (bulkDeleting) return;
+    setSelectMode(false);
+    setSelectedIds([]);
+    setConfirmBulkDelete(false);
+    setBulkError(null);
+    setBulkProgress(null);
+  };
+
+  const toggleSelectMode = () => {
+    if (bulkDeleting) return;
+    if (selectMode) {
+      exitSelectMode();
+    } else {
+      setConfirmDeleteSid(null);
+      setConfirmDeleteGuideId(null);
+      setSelectedIds([]);
+      setConfirmBulkDelete(false);
+      setBulkError(null);
+      setSelectMode(true);
+    }
+  };
+
+  const toggleItemSelection = (id: string) => {
+    if (bulkDeleting) return;
+    setConfirmBulkDelete(false);
+    setBulkError(null);
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const toggleSelectAllVisible = () => {
+    if (bulkDeleting || visibleIds.length === 0) return;
+    setConfirmBulkDelete(false);
+    setBulkError(null);
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleIds);
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
+    } else {
+      setSelectedIds((prev) => {
+        const merged = new Set(prev);
+        for (const id of visibleIds) merged.add(id);
+        return Array.from(merged);
+      });
+    }
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    const targets = selectedVisibleIds;
+    if (targets.length === 0 || bulkDeleting) return;
+    setBulkDeleting(true);
+    setBulkError(null);
+    setBulkProgress({ done: 0, total: targets.length });
+    try {
+      let result: BulkDeleteResult;
+      const reportProgress = (done: number, total: number) => {
+        setBulkProgress({ done, total });
+      };
+      if (drawerTab === "builds") {
+        if (onDeleteBuilds) {
+          result = await onDeleteBuilds(targets, reportProgress);
+        } else {
+          const deletedIds: string[] = [];
+          const failedIds: string[] = [];
+          let firstError: string | null = null;
+          for (let i = 0; i < targets.length; i += 1) {
+            const sid = targets[i];
+            try {
+              await onDeleteBuild(sid);
+              deletedIds.push(sid);
+            } catch (err) {
+              failedIds.push(sid);
+              if (!firstError) firstError = formatApiError(err, isKo);
+            }
+            reportProgress(i + 1, targets.length);
+          }
+          result = { deletedIds, failedIds, errorMessage: firstError };
+        }
+      } else {
+        if (!onDeleteGuide && !onDeleteGuides) {
+          return;
+        }
+        if (onDeleteGuides) {
+          result = await onDeleteGuides(targets, reportProgress);
+        } else {
+          const deletedIds: string[] = [];
+          const failedIds: string[] = [];
+          let firstError: string | null = null;
+          for (let i = 0; i < targets.length; i += 1) {
+            const gid = targets[i];
+            try {
+              await onDeleteGuide!(gid);
+              deletedIds.push(gid);
+            } catch (err) {
+              failedIds.push(gid);
+              if (!firstError) firstError = formatApiError(err, isKo);
+            }
+            reportProgress(i + 1, targets.length);
+          }
+          result = { deletedIds, failedIds, errorMessage: firstError };
+        }
+      }
+
+      if (result.failedIds.length === 0) {
+        setSelectedIds([]);
+        setConfirmBulkDelete(false);
+        setSelectMode(false);
+        setBulkError(null);
+      } else {
+        // 일부 실패 시 실패한 항목만 체크 상태로 남겨 재시도할 수 있게 한다.
+        setSelectedIds(result.failedIds);
+        setConfirmBulkDelete(false);
+        setBulkError(
+          result.errorMessage ||
+            tr(
+              `${result.deletedIds.length}개 삭제 완료, ${result.failedIds.length}개 삭제에 실패했습니다.`,
+              `Deleted ${result.deletedIds.length}, failed to delete ${result.failedIds.length}.`,
+              `${result.deletedIds.length}件削除、${result.failedIds.length}件の削除に失敗しました。`,
+            ),
+        );
+      }
+    } finally {
+      setBulkDeleting(false);
+      setBulkProgress(null);
+    }
+  };
 
   const handleCopyGuideLink = async (guideId: string) => {
     const url = `${window.location.origin}${guideDetailPath(guideId)}`;
@@ -304,7 +496,9 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={t("내 계정 빌드", "My Account Builds")}
-      onClick={onClose}
+      onClick={() => {
+        if (!bulkDeleting) onClose();
+      }}
     >
       <aside className="mybuilds-drawer" onClick={(e) => e.stopPropagation()}>
         <header className="mybuilds-head">
@@ -399,6 +593,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
             <button
               type="button"
               className="topbar-icon-btn"
+              disabled={bulkDeleting}
               onClick={onClose}
               aria-label={t("닫기", "Close")}
             >
@@ -488,7 +683,102 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                 {g === "all" ? t("전체", "All") : g === "poe2" ? "PoE 2" : "PoE 1"}
               </button>
             ))}
+            {canBulkDeleteCurrentTab && (
+              <button
+                type="button"
+                className={`btn btn-sm mybuilds-select-toggle ${selectMode ? "is-active" : ""}`}
+                disabled={bulkDeleting}
+                aria-pressed={selectMode}
+                onClick={toggleSelectMode}
+              >
+                {selectMode ? <X size={12} /> : <CheckSquare size={12} />}
+                <span>
+                  {selectMode
+                    ? tr("선택 취소", "Cancel", "選択解除")
+                    : tr("선택 삭제", "Select", "複数削除")}
+                </span>
+              </button>
+            )}
           </div>
+          {selectMode && (
+            <div className="mybuilds-bulk-bar" role="region" aria-label={tr("다건 선택 삭제", "Bulk delete", "複数選択削除")}>
+              <button
+                type="button"
+                className="btn btn-sm mybuilds-bulk-all-btn"
+                disabled={bulkDeleting || visibleIds.length === 0}
+                onClick={toggleSelectAllVisible}
+              >
+                {allVisibleSelected ? <CheckSquare size={12} /> : <Square size={12} />}
+                <span>
+                  {allVisibleSelected
+                    ? tr("전체 해제", "Unselect all", "すべて解除")
+                    : tr("전체 선택", "Select all", "すべて選択")}
+                </span>
+                <span className="mybuilds-bulk-count">
+                  {selectedVisibleIds.length}/{visibleIds.length}
+                </span>
+              </button>
+              <div className="mybuilds-bulk-actions">
+                {bulkDeleting ? (
+                  <span className="mybuilds-bulk-progress">
+                    <Loader2 size={12} className="spin" />
+                    <span>
+                      {tr(
+                        `삭제 중 (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
+                        `Deleting (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
+                        `削除中 (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
+                      )}
+                    </span>
+                  </span>
+                ) : confirmBulkDelete ? (
+                  <div className="mybuilds-confirm-del">
+                    <button
+                      type="button"
+                      className="btn btn-sm mybuilds-del-yes"
+                      disabled={selectedVisibleIds.length === 0}
+                      onClick={() => void handleConfirmBulkDelete()}
+                    >
+                      {tr(
+                        `${selectedVisibleIds.length}개 정말 삭제`,
+                        `Delete ${selectedVisibleIds.length}`,
+                        `${selectedVisibleIds.length}件を削除`,
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setConfirmBulkDelete(false)}
+                    >
+                      {tr("취소", "Cancel", "キャンセル")}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm mybuilds-del-yes"
+                    disabled={selectedVisibleIds.length === 0}
+                    onClick={() => setConfirmBulkDelete(true)}
+                  >
+                    <Trash2 size={12} />
+                    <span>
+                      {selectedVisibleIds.length > 0
+                        ? tr(
+                            `${selectedVisibleIds.length}개 삭제`,
+                            `Delete (${selectedVisibleIds.length})`,
+                            `${selectedVisibleIds.length}件削除`,
+                          )
+                        : tr("삭제", "Delete", "削除")}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {selectMode && bulkError && (
+            <div className="mybuilds-bulk-error" role="alert">
+              {bulkError}
+            </div>
+          )}
         </div>
 
         <div className="mybuilds-list">
@@ -539,19 +829,38 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                     : g.visibility === "unlisted"
                       ? t("링크 공유", "Unlisted")
                       : t("초안", "Draft");
+                const isSelected = selectMode && selectedSet.has(g.guideId);
                 return (
-                  <div key={g.guideId} className="mybuilds-item">
+                  <div
+                    key={g.guideId}
+                    className={`mybuilds-item ${selectMode ? "is-selectable" : ""} ${isSelected ? "is-selected" : ""}`}
+                  >
                     <AscendancyPortraitBackdrop
                       game={g.game}
                       className={g.className}
                       ascendancy={g.ascendancy}
                       variant="compact"
                     />
+                    {selectMode && (
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isSelected}
+                        aria-label={tr(`${g.title} 선택`, `Select ${g.title}`, `${g.title}を選択`)}
+                        className={`mybuilds-select-check ${isSelected ? "is-checked" : ""}`}
+                        disabled={bulkDeleting}
+                        onClick={() => toggleItemSelection(g.guideId)}
+                      >
+                        {isSelected ? <CheckSquare size={15} /> : <Square size={15} />}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="mybuilds-item-main"
-                      disabled={busy || isDeleting}
-                      onClick={() => onOpenGuide?.(g)}
+                      disabled={selectMode ? bulkDeleting : busy || isDeleting}
+                      onClick={() =>
+                        selectMode ? toggleItemSelection(g.guideId) : onOpenGuide?.(g)
+                      }
                     >
                       <div className="mybuilds-item-top">
                         <GameBadge game={g.game} />
@@ -573,7 +882,8 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                         </span>
                       </div>
                     </button>
-                    <div className="mybuilds-item-actions">
+                    {!selectMode && (
+                      <div className="mybuilds-item-actions">
                       {onEditGuide && (
                         <button
                           type="button"
@@ -636,7 +946,8 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                             <Trash2 size={13} />
                           </button>
                         ))}
-                    </div>
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -683,11 +994,12 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
               const ehp = fmtCompactStat(entry.summary?.shareStats?.TotalEHP);
               const confirming = confirmDeleteSid === entry.sessionId;
               const isDeleting = deletingSid === entry.sessionId;
+              const isSelected = selectMode && selectedSet.has(entry.sessionId);
 
               return (
                 <div
                   key={entry.sessionId}
-                  className={`mybuilds-item ${isCurrent ? "is-current" : ""}`}
+                  className={`mybuilds-item ${isCurrent ? "is-current" : ""} ${selectMode ? "is-selectable" : ""} ${isSelected ? "is-selected" : ""}`}
                 >
                   <AscendancyPortraitBackdrop
                     game={entry.game}
@@ -695,11 +1007,30 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                     ascendancy={entry.summary?.ascendClassName}
                     variant="compact"
                   />
+                  {selectMode && (
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isSelected}
+                      aria-label={tr(
+                        `${entry.name} 선택`,
+                        `Select ${entry.name}`,
+                        `${entry.name}を選択`,
+                      )}
+                      className={`mybuilds-select-check ${isSelected ? "is-checked" : ""}`}
+                      disabled={bulkDeleting}
+                      onClick={() => toggleItemSelection(entry.sessionId)}
+                    >
+                      {isSelected ? <CheckSquare size={15} /> : <Square size={15} />}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="mybuilds-item-main"
-                    disabled={busy || isDeleting}
-                    onClick={() => onOpenBuild(entry)}
+                    disabled={selectMode ? bulkDeleting : busy || isDeleting}
+                    onClick={() =>
+                      selectMode ? toggleItemSelection(entry.sessionId) : onOpenBuild(entry)
+                    }
                   >
                     <div className="mybuilds-item-top">
                       <GameBadge game={entry.game} />
@@ -720,7 +1051,8 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                       </span>
                     </div>
                   </button>
-                  <div className="mybuilds-item-actions">
+                  {!selectMode && (
+                    <div className="mybuilds-item-actions">
                     <button
                       type="button"
                       className="topbar-icon-btn"
@@ -765,7 +1097,8 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
                         <Trash2 size={13} />
                       </button>
                     )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               );
             })
