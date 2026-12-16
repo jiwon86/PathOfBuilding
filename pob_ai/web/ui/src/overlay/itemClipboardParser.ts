@@ -3,6 +3,7 @@
 // Three.js·패시브트리 등 무거운 의존성 없이 순수 TypeScript로만 동작한다.
 
 import { isLocaleCapabilityEnabled } from "../locales/registry.ts";
+import { type ClipboardGameId, detectClipboardGame } from "./clipboardGame.ts";
 import {
   isRunicEquipmentBase,
   resolveTooltipHeaderKind,
@@ -10,6 +11,8 @@ import {
 } from "../tooltip/runicEquipment.ts";
 
 export type ClipboardLang = "ko" | "en" | "ja";
+// 게임 판별은 clipboardGame.ts가 소유하며, 기존 파서 경로로도 가져갈 수 있게 다시 내보낸다.
+export { type ClipboardGameId, detectClipboardGame };
 
 export interface ClipboardDetectOptions {
   /** 테스트·내부 검증에서 레지스트리 비활성(internal) 언어 헤더도 감지할 때만 true로 지정한다. */
@@ -153,6 +156,8 @@ export interface ParsedEquipmentStats {
 export interface ParsedClipboardItem {
   raw: string;
   lang: ClipboardLang;
+  /** 원문 구조로 판별한 게임. 단서가 없거나 두 게임 단서가 섞이면 null이다. */
+  detectedGame: ClipboardGameId | null;
   copyKind: ClipboardCopyKind;
   itemClassRaw: string;
   category: CanonicalItemCategory;
@@ -1275,6 +1280,7 @@ export function parseItemClipboard(rawInput: string): ParsedClipboardItem {
   return {
     raw: normalized,
     lang,
+    detectedGame: detectClipboardGame(normalized),
     copyKind,
     itemClassRaw,
     category,

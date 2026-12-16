@@ -1,0 +1,5 @@
+{
+  "ko": "PoE 2 실행 중인데 PoE 1로 오인식되던 문제를 해결했습니다. 이제 게임 창 제목·설치 경로뿐 아니라 복사한 아이템(Ctrl+C / Ctrl+Alt+C)의 구조까지 함께 판별해 PoE 1과 PoE 2를 정확히 구분하고, 수동 게임 선택이 덮어쓰이지 않도록 개선했습니다.",
+  "en": "Fixed an issue where Path of Exile 2 was misdetected as PoE 1. POB AGENT now combines the game window title, install path, and copied item (Ctrl+C / Ctrl+Alt+C) structure to reliably distinguish PoE 1 and PoE 2 without overriding manual game selection.",
+  "ja": "PoE 2 の実行中に PoE 1 と誤認識される問題を修正しました。ゲームウィンドウのタイトルやインストールパスに加え、コピーしたアイテム（Ctrl+C / Ctrl+Alt+C）の構造からも PoE 1 と PoE 2 を正確に判別し、手動選択が上書きされないよう改善しました。"
+}

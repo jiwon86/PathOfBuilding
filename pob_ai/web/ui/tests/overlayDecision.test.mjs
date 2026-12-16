@@ -8,7 +8,11 @@ import zlib from "node:zlib";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
-import { looksLikeItemClipboard, parseItemClipboard } from "../src/overlay/itemClipboardParser.ts";
+import {
+  detectClipboardGame,
+  looksLikeItemClipboard,
+  parseItemClipboard,
+} from "../src/overlay/itemClipboardParser.ts";
 import { evaluateItemDecision } from "../src/overlay/itemDecisionRules.ts";
 import {
   buildOverlayAffixIndex,
@@ -2295,4 +2299,312 @@ test("빈 접사 호가 비교 화폐 혼용 환산(poe.ninja 환율): 표본 �
   assert.equal(wrongLeagueRateDelta.delta, 3);
   assert.equal(wrongLeagueRateDelta.netAfterCost, null);
   assert.match(wrongLeagueRateDelta.costDeductionHeldReasonKo ?? "", /리그/);
+});
+
+// 클립보드 구조 기반 게임 판별. 단서와 공통 문자열은 PoE 1 3.30.0.9.2 · PoE 2 1.0.0.4 공식
+// ClientStrings·ItemClasses(en/ko/ja) 대조 결과를 따른다.
+const GAME_SKELETONS = {
+  en: ["Item Class: Rings", "Rarity: Rare", "Doom Knot", "Ruby Ring", "Item Level: 83", "+37 to maximum Life"],
+  ko: ["아이템 종류: 반지", "아이템 희귀도: 희귀", "죽음의 매듭", "루비 반지", "아이템 레벨: 83", "생명력 최대치 +37"],
+  ja: ["アイテムクラス: 指輪", "レアリティ: レア", "破滅の結び目", "ルビーの指輪", "アイテムレベル: 83", "最大ライフ +37"],
+};
+
+/** 공용 반지 골격의 이름 블록 뒤에 단서 줄(또는 여러 줄)을 별도 섹션으로 넣는다. */
+function withClue(lang, clue) {
+  const [cls, rarity, name, base, ilvl, mod] = GAME_SKELETONS[lang];
+  return [cls, rarity, name, base, "--------", clue, "--------", ilvl, "--------", mod].join("\n");
+}
+
+/** 공용 반지 골격의 아이템 종류 값만 바꾼다. */
+function withItemClass(lang, itemClass) {
+  const [cls, ...rest] = GAME_SKELETONS[lang];
+  return [cls.replace(/[:：].*$/, `: ${itemClass}`), ...rest.slice(0, 3), "--------", ...rest.slice(3)].join("\n");
+}
+
+test("detectClipboardGame: 두 게임 공통 구조와 공통 문자열만 있으면 추측하지 않고 null", () => {
+  const shared = [
+    ...Object.keys(GAME_SKELETONS).map((lang) => withClue(lang, GAME_SKELETONS[lang][3])),
+    // 한국어 희귀도 라벨은 두 게임 모두 '아이템 희귀도'이며, 비공식 '희귀도:' 표기도 단서가 아니다.
+    withClue("ko", "루비 반지").replace("아이템 희귀도:", "희귀도:"),
+    // 단독 요구 사항 줄(ItemPopupRequirements)은 두 게임 공통이다.
+    withClue("en", "Requirements:\nLevel: 48\nDex: 23"),
+    withClue("ko", "요구사항:\n레벨: 48\n민첩: 23"),
+    withClue("ko", "요구 사항:\n레벨: 48\n민첩: 23"),
+    withClue("ja", "装備要求:\nレベル: 48\n器用さ: 23"),
+    // 훼손 속성 헤더(ModDescriptionLineDesecrated)는 PoE 1에도 있다.
+    withClue("en", '{ Desecrated Prefix Modifier "Hale" (Tier: 1) }\n+37 to maximum Life'),
+    withClue("ko", '{ 훼손된 접두어 속성 부여 "건강한" (등급: 1) }\n생명력 최대치 +37'),
+    // 영향력·결합 표시는 두 게임 공통이다.
+    withClue("en", "Shaper Item"),
+    withClue("ko", "결합된 아이템"),
+    // PoE 2에도 'Ward' 문자열이 남아 있어 PoE 1의 'Ward:'는 단서가 아니다.
+    withClue("en", "Ward: 120"),
+    // PoE 1 상점 갱신 안내 형식('Requires: {0} x{1}')은 요구치 줄이 아니다.
+    withClue("en", "Requires: Exalted Orb x1"),
+    // 같은 이름이 두 게임에 있는 아이템 종류(한국어 '부적'은 PoE 1 Charms이자 PoE 2 Talismans)
+    withItemClass("en", "Charms"),
+    withItemClass("ja", "チャーム"),
+    withItemClass("ko", "부적"),
+    withItemClass("en", "Staves"),
+    withItemClass("ko", "지팡이"),
+    // 홈 문자가 두 게임을 섞거나 PoB가 해석하지 않는 문자면 단서가 아니다.
+    withClue("en", "Sockets: S R"),
+    withClue("en", "Sockets: D"),
+  ];
+  for (const raw of shared) {
+    assert.equal(detectClipboardGame(raw), null, raw);
+    assert.equal(parseItemClipboard(raw).detectedGame, null, raw);
+  }
+});
+
+test("detectClipboardGame: PoE 2에만 있는 한·영·일 단서를 각각 poe2로 판별한다", () => {
+  const clues = {
+    en: [
+      "Requires: Level 33, 82 Dex",
+      "Requires: Level 33, 115 (unmet) Dex",
+      "Critical Hit Chance: 5.00%",
+      "Block chance: 25%",
+      "Runic Ward: 100",
+      "Waystone Tier: 15",
+      "Spirit: 100",
+      "Charm Slots: 2",
+      "Reload Time: 0.80",
+      "Grants Skill: Level 11 Fireball",
+      "Bonded: +5% to Fire Resistance",
+      "Desecrated Prefix",
+      "Sanctified",
+      "Sockets: S S S",
+      "Sockets: J J J J J J",
+      '{ Crafted Prefix Modifier "Upgraded" }',
+      "{ Corruption Enhancement }",
+      "{ Enhancement }",
+      "{ Vaal Unique Modifier }",
+    ],
+    ko: [
+      "요구 사항: 레벨 48, 민첩 23",
+      "치명타 명중 확률: 5.00%",
+      "룬 수호: 100",
+      "경로석 등급: 15",
+      "정신력: 100",
+      "호신부 슬롯: 2",
+      "재장전 시간: 0.80",
+      "스킬 부여: 11레벨 화염구",
+      "결속됨: 화염 저항 +5%",
+      "훼손된 접미어",
+      "축성",
+      "홈: S S",
+      '{ 제작된 접두어 속성 부여 "강화된" }',
+      "{ 타락 향상 }",
+      "{ 바알 고유 속성 }",
+    ],
+    ja: [
+      "装備条件：レベル 30, 知性 40",
+      "クリティカルヒット率: 5.00%",
+      "ルーンワード: 100",
+      "ウェイストーンティア: 15",
+      "スピリット: 100",
+      "チャームスロット: 2",
+      "リロード時間: 0.80",
+      "スキルを付与: レベル 11 ファイアボール",
+      "絆 火耐性 +5%",
+      "冒涜プレフィックス",
+      "聖別化",
+      "ダブルコラプト状態",
+      "ソケット: S S",
+      "{ クラフト プレフィックスモッド「強化」 }",
+      "{ コラプトエンハンス }",
+    ],
+  };
+  for (const [lang, lines] of Object.entries(clues)) {
+    for (const clue of lines) {
+      assert.equal(detectClipboardGame(withClue(lang, clue)), "poe2", `${lang}: ${clue}`);
+    }
+  }
+  const classes = {
+    en: ["Quarterstaves", "Crossbows", "Spears", "Flails", "Foci", "Bucklers", "Talismans", "Waystones", "Augment", "Tablet"],
+    ko: ["육척봉", "쇠뇌", "창", "도리깨", "집중구", "버클러", "호신부", "경로석", "증강물", "서판"],
+    ja: ["クォータースタッフ", "クロスボウ", "スピア", "フレイル", "フォーカス", "タリスマン", "ウェイストーン", "石板"],
+  };
+  for (const [lang, names] of Object.entries(classes)) {
+    for (const name of names) {
+      assert.equal(detectClipboardGame(withItemClass(lang, name)), "poe2", `${lang}: ${name}`);
+    }
+  }
+});
+
+test("detectClipboardGame: PoE 1에만 있는 한·영·일 단서를 각각 poe1로 판별한다", () => {
+  const clues = {
+    en: [
+      "Critical Strike Chance: 5.00%",
+      "Chance to Block: 25%",
+      "Map Tier: 16",
+      "Veiled Prefix",
+      "Sockets: R-G-B W",
+      "Sockets: A",
+      '{ Master Crafted Prefix Modifier "Upgraded" }',
+      "{ Corruption Implicit Modifier }",
+      "{ Enchantment Modifier }",
+      "{ Foulborn Unique Modifier }",
+    ],
+    ko: [
+      "치명타 확률: 5.00%",
+      "지도 등급: 16",
+      "장막 접미어",
+      "홈: R-G-B",
+      '{ 대가의 제작 접두어 속성 부여 "강화된" }',
+      "{ 타락 고정 속성 부여 }",
+      "{ 속성 부여 인챈트 }",
+    ],
+    ja: [
+      "クリティカル率: 5.00%",
+      "マップティア: 16",
+      "ヴェールサフィックス",
+      "二重コラプト",
+      "ソケット: R-G",
+      "{ マスタークラフト プレフィックスモッド「強化」 }",
+      "{ コラプト暗黙モッド }",
+    ],
+  };
+  for (const [lang, lines] of Object.entries(clues)) {
+    for (const clue of lines) {
+      assert.equal(detectClipboardGame(withClue(lang, clue)), "poe1", `${lang}: ${clue}`);
+    }
+  }
+  const classes = {
+    en: ["Maps", "Shields", "Tinctures", "Warstaves", "Thrusting One Hand Swords", "Rune Daggers"],
+    ko: ["지도", "방패", "팅크", "전쟁지팡이", "날카로운 한손 검", "룬 단검"],
+    ja: ["マップ", "盾", "チンキ", "ウォースタッフ", "刺突剣"],
+  };
+  for (const [lang, names] of Object.entries(classes)) {
+    for (const name of names) {
+      assert.equal(detectClipboardGame(withItemClass(lang, name)), "poe1", `${lang}: ${name}`);
+    }
+  }
+});
+
+test("detectClipboardGame: 두 게임 단서가 함께 나오면 null, 줄바꿈·폭 없는 공백은 판별에 영향이 없다", () => {
+  assert.equal(detectClipboardGame(withClue("en", "Spirit: 100\nCritical Strike Chance: 5.00%")), null);
+  assert.equal(detectClipboardGame(withClue("ko", "홈: S S\n치명타 확률: 5.00%")), null);
+  assert.equal(detectClipboardGame(withItemClass("en", "Quarterstaves").replace("Item Level: 83", "Map Tier: 16")), null);
+  assert.equal(detectClipboardGame(withClue("ja", "スピリット: 100\nクリティカルヒット率: 5.00%")), "poe2");
+  const crlf = withClue("en", "Critical Hit Chance: 5.00%").replace(/\n/g, "\r\n");
+  assert.equal(detectClipboardGame(crlf), "poe2");
+  assert.equal(detectClipboardGame(`​${withClue("en", "Map Tier: 16")}`), "poe1");
+  assert.equal(detectClipboardGame(""), null);
+});
+
+test("parseItemClipboard.detectedGame: 실제 형태의 한·영·일 복사본을 게임별로 판별한다", () => {
+  const poe2Bow = [
+    "Item Class: Bows",
+    "Rarity: Rare",
+    "Woe Strike",
+    "Recurve Bow",
+    "--------",
+    "Quality: +20% (augmented)",
+    "Physical Damage: 41-76 (augmented)",
+    "Critical Hit Chance: 5.00%",
+    "Attacks per Second: 1.10",
+    "--------",
+    "Requires: Level 33, 82 Dex",
+    "--------",
+    "Sockets: S S",
+    "--------",
+    "Item Level: 79",
+    "--------",
+    "+20 to Dexterity",
+  ].join("\n");
+  const poe1Bow = [
+    "Item Class: Bows",
+    "Rarity: Rare",
+    "Woe Strike",
+    "Recurve Bow",
+    "--------",
+    "Quality: +20% (augmented)",
+    "Physical Damage: 41-76 (augmented)",
+    "Critical Strike Chance: 6.50%",
+    "Attacks per Second: 1.10",
+    "--------",
+    "Requirements:",
+    "Level: 33",
+    "Dex: 82",
+    "--------",
+    "Sockets: G-G-G R",
+    "--------",
+    "Item Level: 79",
+    "--------",
+    "+20 to Dexterity",
+  ].join("\n");
+  const poe2Quarterstaff = [
+    "아이템 종류: 육척봉",
+    "아이템 희귀도: 희귀",
+    "고통 주문",
+    "우아한 육척봉",
+    "--------",
+    "물리 피해: 41~76",
+    "치명타 명중 확률: 10.00%",
+    "초당 공격 횟수: 1.40",
+    "--------",
+    "요구 사항: 레벨 52, 민첩 54, 지능 54",
+    "--------",
+    "홈: S S",
+    "--------",
+    "아이템 레벨: 81",
+  ].join("\n");
+  const poe1Dagger = [
+    "아이템 종류: 단검",
+    "아이템 희귀도: 희귀",
+    "고통 주문",
+    "도살자의 단검",
+    "--------",
+    "물리 피해: 25~98",
+    "치명타 확률: 6.50%",
+    "초당 공격 횟수: 1.50",
+    "--------",
+    "요구사항:",
+    "레벨: 64",
+    "민첩: 87",
+    "지능: 87",
+    "--------",
+    "홈: G-B-G",
+    "--------",
+    "아이템 레벨: 84",
+  ].join("\n");
+  const poe2Sceptre = [
+    "アイテムクラス: セプター",
+    "レアリティ: レア",
+    "破滅の印",
+    "不動のセプター",
+    "--------",
+    "スピリット: 100",
+    "--------",
+    "装備条件：レベル 30, 知性 40",
+    "--------",
+    "アイテムレベル: 82",
+    "--------",
+    "スピリット +30",
+  ].join("\n");
+  const poe1Map = [
+    "アイテムクラス: マップ",
+    "レアリティ: レア",
+    "暗黒の領域",
+    "墓地のマップ",
+    "--------",
+    "マップティア: 16",
+    "--------",
+    "アイテムレベル: 83",
+  ].join("\n");
+  const cases = [
+    [poe2Bow, "poe2", "en"],
+    [poe1Bow, "poe1", "en"],
+    [poe2Quarterstaff, "poe2", "ko"],
+    [poe1Dagger, "poe1", "ko"],
+    [poe2Sceptre, "poe2", "ja"],
+    [poe1Map, "poe1", "ja"],
+  ];
+  for (const [raw, game, lang] of cases) {
+    const parsed = parseItemClipboard(raw);
+    assert.equal(parsed.lang, lang);
+    assert.equal(parsed.detectedGame, game, raw.split("\n")[3]);
+    assert.equal(detectClipboardGame(raw), game);
+  }
 });

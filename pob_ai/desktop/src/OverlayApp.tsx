@@ -33,6 +33,7 @@ import {
   type LanguageOption,
 } from "../../web/ui/src/components/LanguageDropdown";
 import {
+  detectClipboardGame,
   looksLikeItemClipboard,
   parseItemClipboard,
   type ParsedClipboardItem,
@@ -296,6 +297,10 @@ export const OverlayApp: React.FC = () => {
   );
 
   const [game, setGame] = useState<GameId>("poe2");
+  // 게스트가 상단 선택창에서 직접 고른 게임은 자동 감지가 덮어쓰지 않도록 기억한다.
+  const manualGameOverrideRef = useRef<GameId | null>(null);
+  // 현재 캡처된 아이템 자체의 판별 게임(클립보드 구조 → OS 창/경로 → 수동/빌드 순).
+  const [itemGame, setItemGame] = useState<GameId | null>(null);
   const [conn, setConn] = useState<OverlayConnectionState>({
     apiOrigin: "https://pobagent.com",
     appVersion: "0.1.0",
@@ -312,7 +317,7 @@ export const OverlayApp: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusSnapshot>(() =>
-    createInitialUpdateStatus("0.1.2"),
+    createInitialUpdateStatus("0.1.3"),
   );
   const [savingBuildPlanner, setSavingBuildPlanner] = useState(false);
   const [buildPlannerSaved, setBuildPlannerSaved] = useState<SaveBuildPlannerResult | null>(null);
@@ -333,8 +338,8 @@ export const OverlayApp: React.FC = () => {
   const [elevationRequired, setElevationRequired] = useState<boolean>(false);
   const [restartingAdmin, setRestartingAdmin] = useState<boolean>(false);
   const [artUrl, setArtUrl] = useState<string | null>(null);
-  const [activeLeague, setActiveLeague] = useState<string | null>(
-    () => activeLeagueCache["poe2"] ?? null,
+  const [activeLeagueByGame, setActiveLeagueByGame] = useState<Partial<Record<GameId, string>>>(
+    () => ({ ...activeLeagueCache }),
   );
   const [economyState, setEconomyState] = useState<EconomyCardState | null>(null);
   const [slotState, setSlotState] = useState<SlotComparisonCardState | null>(null);
@@ -343,7 +348,12 @@ export const OverlayApp: React.FC = () => {
   const [capturedAffixIndex, setCapturedAffixIndex] = useState<OverlayAffixIndex | null>(null);
 
   const seqRef = useRef(0);
-  const effectiveGame: GameId = conn.activeBuild?.game ?? game;
+  const effectiveGame: GameId = itemGame ?? conn.activeBuild?.game ?? game;
+  const activeLeague: string | null =
+    activeLeagueByGame[effectiveGame] ?? activeLeagueCache[effectiveGame] ?? null;
+  const buildGameMismatch = Boolean(
+    conn.activeBuild && itemGame && conn.activeBuild.game !== itemGame,
+  );
 
   const applyConnState = useCallback((next: OverlayConnectionState) => {
     setConn(next);
@@ -357,7 +367,10 @@ export const OverlayApp: React.FC = () => {
     }
     if (next.activeBuild?.game) {
       setGame(next.activeBuild.game);
-    } else if (next.runningGame === "poe1" || next.runningGame === "poe2") {
+    } else if (
+      !manualGameOverrideRef.current &&
+      (next.runningGame === "poe1" || next.runningGame === "poe2")
+    ) {
       setGame(next.runningGame);
     }
   }, []);
@@ -382,22 +395,25 @@ export const OverlayApp: React.FC = () => {
   useEffect(() => {
     const cached = activeLeagueCache[effectiveGame];
     if (cached) {
-      setActiveLeague(cached);
+      setActiveLeagueByGame((prev) =>
+        prev[effectiveGame] === cached ? prev : { ...prev, [effectiveGame]: cached },
+      );
       return;
     }
     let cancelled = false;
-    setActiveLeague(null);
     void invoke<{ defaultLeague?: string | null }>("overlay_get_leagues", {
       game: effectiveGame,
     })
       .then((res) => {
         if (cancelled) return;
         const league = res?.defaultLeague?.trim() || null;
-        if (league) activeLeagueCache[effectiveGame] = league;
-        setActiveLeague(league);
+        if (league) {
+          activeLeagueCache[effectiveGame] = league;
+          setActiveLeagueByGame((prev) => ({ ...prev, [effectiveGame]: league }));
+        }
       })
       .catch(() => {
-        if (!cancelled) setActiveLeague(null);
+        // 기본 리그 조회 실패 시 서버가 각 게임의 기본 리그로 자동 처리한다.
       });
     return () => {
       cancelled = true;
@@ -475,7 +491,8 @@ export const OverlayApp: React.FC = () => {
           kind: ecoKind,
           base: queryBase ?? null,
           corrupted: ecoKind === "unique" ? itemParsed.corrupted : null,
-          league: activeLeagueCache[activeGame] ?? activeLeague ?? null,
+          // 게임 전환 직후 이전 게임의 리그명이 섞이지 않도록 해당 게임 전용 캐시만 전달한다.
+          league: activeLeagueCache[activeGame] ?? null,
         })
           .then((data) => {
             if (seq !== seqRef.current) return;
@@ -489,12 +506,22 @@ export const OverlayApp: React.FC = () => {
         setEconomyState(null);
       }
     },
-    [t, activeLeague],
+    [t],
   );
 
   // 온디맨드 내 빌드 비교 — 유저가 [내 빌드와 비교] 버튼을 클릭할 때만 실행한다.
   const handleRunBuildCompare = useCallback(async () => {
-    if (!rawText || !parsed || !conn.paired || !conn.activeBuild || isNonEquippable(parsed) || busyCompare) return;
+    if (
+      !rawText ||
+      !parsed ||
+      !conn.paired ||
+      !conn.activeBuild ||
+      buildGameMismatch ||
+      isNonEquippable(parsed) ||
+      busyCompare
+    ) {
+      return;
+    }
     const seq = seqRef.current;
     setBusyCompare(true);
     setCaptureNotice(null);
@@ -534,7 +561,7 @@ export const OverlayApp: React.FC = () => {
     } finally {
       if (seq === seqRef.current) setBusyCompare(false);
     }
-  }, [rawText, parsed, conn.paired, conn.activeBuild, busyCompare, refreshState]);
+  }, [rawText, parsed, conn.paired, conn.activeBuild, buildGameMismatch, busyCompare, refreshState]);
 
   // Rust 단축키(기본 Ctrl+D)에서 지정된 overlay 창으로만 전송된 1회 클립보드 이벤트 수신
   useEffect(() => {
@@ -555,13 +582,29 @@ export const OverlayApp: React.FC = () => {
           setUpdateModalOpen(false);
         }
         setElevationRequired(false);
-        const targetGame: GameId =
-          conn.activeBuild?.game ??
-          (payload.detectedGame === "poe1" || payload.detectedGame === "poe2"
+        // 1순위: 클립보드 구조(배타 단서) → 2순위: OS 창 제목·경로 → 3순위: 게스트 수동 선택 → 4순위: 활성 빌드/기본값
+        const clipboardGame = detectClipboardGame(payload.text);
+        const osGame: GameId | null =
+          payload.detectedGame === "poe1" || payload.detectedGame === "poe2"
             ? payload.detectedGame
-            : game);
-        if (!conn.activeBuild && payload.detectedGame && payload.detectedGame !== game) {
-          setGame(payload.detectedGame);
+            : null;
+        const targetGame: GameId =
+          clipboardGame ??
+          osGame ??
+          (!conn.activeBuild ? manualGameOverrideRef.current : null) ??
+          conn.activeBuild?.game ??
+          game;
+        setItemGame(targetGame);
+        if (!conn.activeBuild) {
+          if (clipboardGame) {
+            // 복사한 아이템 자체가 다른 게임으로 확정되면 이전 수동 선택을 최신 게임으로 맞춘다.
+            if (manualGameOverrideRef.current && manualGameOverrideRef.current !== clipboardGame) {
+              manualGameOverrideRef.current = null;
+            }
+            setGame(clipboardGame);
+          } else if (osGame && !manualGameOverrideRef.current && osGame !== game) {
+            setGame(osGame);
+          }
         }
         void analyzeClipboardText(payload.text, targetGame);
       }
@@ -569,7 +612,7 @@ export const OverlayApp: React.FC = () => {
     return () => {
       void unlistenPromise.then((fn) => fn());
     };
-  }, [analyzeClipboardText, conn.activeBuild?.game, game]);
+  }, [analyzeClipboardText, conn.activeBuild, game]);
 
   const handleRestartAsAdmin = async () => {
     setRestartingAdmin(true);
@@ -952,7 +995,10 @@ export const OverlayApp: React.FC = () => {
       applyConnState(next);
       setSlotState(null);
       if (rawText) {
-        void analyzeClipboardText(rawText, next.activeBuild?.game ?? game);
+        const nextGame: GameId =
+          detectClipboardGame(rawText) ?? next.activeBuild?.game ?? game;
+        setItemGame(nextGame);
+        void analyzeClipboardText(rawText, nextGame);
       }
     } catch (err) {
       setCaptureNotice(String(err));
@@ -962,10 +1008,18 @@ export const OverlayApp: React.FC = () => {
   const handleOpenCompareTab = useCallback(() => {
     if (!parsed || isNonEquippable(parsed)) return;
     setActiveView("compare");
-    if (conn.paired && conn.activeBuild && !slotState?.data && !busyCompare) {
+    if (conn.paired && conn.activeBuild && !buildGameMismatch && !slotState?.data && !busyCompare) {
       void handleRunBuildCompare();
     }
-  }, [parsed, conn.paired, conn.activeBuild, slotState?.data, busyCompare, handleRunBuildCompare]);
+  }, [
+    parsed,
+    conn.paired,
+    conn.activeBuild,
+    buildGameMismatch,
+    slotState?.data,
+    busyCompare,
+    handleRunBuildCompare,
+  ]);
 
   const handleOpenTradeUrl = useCallback((url: string) => {
     void invoke("overlay_open_trade_url", { url }).catch((err) => {
@@ -1222,8 +1276,16 @@ export const OverlayApp: React.FC = () => {
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <select
                 className="hud-select"
-                value={game}
-                onChange={(e) => setGame(e.target.value as GameId)}
+                value={effectiveGame}
+                onChange={(e) => {
+                  const chosen = e.target.value as GameId;
+                  manualGameOverrideRef.current = chosen;
+                  setGame(chosen);
+                  if (rawText) {
+                    setItemGame(chosen);
+                    void analyzeClipboardText(rawText, chosen);
+                  }
+                }}
                 aria-label={t("게임 선택", "Select game", "ゲームを選択")}
               >
                 <option value="poe2">PoE 2</option>
@@ -1500,6 +1562,23 @@ export const OverlayApp: React.FC = () => {
                       "상단 드롭다운에서 비교 기준 빌드를 선택하면 즉시 계산할 수 있습니다.",
                       "Choose a build from the top selector to run comparison.",
                       "上部のドロップダウンから対象ビルドを選ぶとすぐに比較できます。",
+                    )}
+                  </div>
+                </div>
+              ) : buildGameMismatch && conn.activeBuild && itemGame ? (
+                <div className="hud-empty">
+                  <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
+                    {t(
+                      `복사한 아이템(${itemGame.toUpperCase()})과 선택된 빌드(${conn.activeBuild.game.toUpperCase()})의 게임이 다릅니다`,
+                      `Copied item (${itemGame.toUpperCase()}) does not match the selected build (${conn.activeBuild.game.toUpperCase()})`,
+                      `コピーしたアイテム（${itemGame.toUpperCase()}）と選択中のビルド（${conn.activeBuild.game.toUpperCase()}）のゲームが異なります`,
+                    )}
+                  </strong>
+                  <div style={{ fontSize: 11.5 }}>
+                    {t(
+                      `시세 판단은 ${itemGame.toUpperCase()} 기준으로 정상 조회되었습니다. 내 빌드와 비교하려면 상단에서 ${itemGame.toUpperCase()} 빌드를 선택해 주세요.`,
+                      `Price check ran against ${itemGame.toUpperCase()}. Switch to a ${itemGame.toUpperCase()} build above to compare against your character.`,
+                      `相場チェックは ${itemGame.toUpperCase()} 基準で正常に実行されています。ビルドと比較するには上部で ${itemGame.toUpperCase()} ビルドを選択してください。`,
                     )}
                   </div>
                 </div>

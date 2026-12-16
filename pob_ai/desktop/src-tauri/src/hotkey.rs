@@ -297,34 +297,62 @@ fn find_poe_window() -> windows_sys::Win32::Foundation::HWND {
 
 #[cfg(any(windows, test))]
 fn game_from_image(path: &str) -> Option<&'static str> {
-    let image = path.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
-    if image.contains("pathofexile2") {
-        Some("poe2")
-    } else if image.contains("pathofexile") {
-        Some("poe1")
-    } else {
-        None
+    let mut normalized = path.replace([' ', '_', '-'], "");
+    normalized.make_ascii_lowercase();
+    let mut parts = normalized.rsplit(['\\', '/']);
+    let image = parts.next()?;
+    let is_poe2 = |part: &str| part.contains("pathofexile2") || part.contains("poe2");
+    if is_poe2(image) {
+        return Some("poe2");
     }
+    if !image.starts_with("pathofexile") || !image.ends_with(".exe") {
+        return None;
+    }
+
+    // 두 게임이 같은 실행 파일명을 쓰므로 설치 폴더에서 버전 단서를 찾는다.
+    let mut poe1_dir = false;
+    for dir in parts {
+        if is_poe2(dir) {
+            return Some("poe2");
+        }
+        poe1_dir |= dir == "pathofexile";
+    }
+    poe1_dir.then_some("poe1")
+}
+
+#[cfg(any(windows, test))]
+fn detect_game_from_window(
+    title: &str,
+    image_path: impl FnOnce() -> Option<String>,
+) -> Option<&'static str> {
+    // 창 제목만으로 구분되면 프로세스 핸들을 열 필요가 없다.
+    let title = title.trim().to_ascii_lowercase();
+    for base in ["path of exile", "패스 오브 엑자일", "パス・オブ・エグザイル"] {
+        if let Some(suffix) = title.strip_prefix(base) {
+            if suffix.starts_with(" 2") {
+                return Some("poe2");
+            }
+            if suffix.is_empty() {
+                return Some("poe1");
+            }
+        }
+    }
+    game_from_image(&image_path()?)
 }
 
 #[cfg(windows)]
-pub fn running_game() -> Option<String> {
+fn window_image_path(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-    let hwnd = find_poe_window();
-    if hwnd.is_null() {
-        return None;
-    }
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     if pid == 0 {
         return None;
     }
-    // 디렉터리 이름이나 지역화된 창 제목이 아닌 실행 파일명만 비교한다.
     let mut path = vec![0u16; 32_768];
     let mut len = path.len() as u32;
     let ok = unsafe {
@@ -339,7 +367,21 @@ pub fn running_game() -> Option<String> {
     if ok == 0 {
         return None;
     }
-    game_from_image(&String::from_utf16_lossy(&path[..len as usize])).map(str::to_owned)
+    Some(String::from_utf16_lossy(&path[..len as usize]))
+}
+
+#[cfg(windows)]
+pub fn running_game() -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+    let hwnd = find_poe_window();
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    let title = String::from_utf16_lossy(&buf[..len as usize]);
+    detect_game_from_window(&title, || window_image_path(hwnd)).map(str::to_owned)
 }
 
 #[cfg(not(windows))]
@@ -718,12 +760,80 @@ mod tests {
         }
     }
 
+    const SHARED_CLIENTS: [&str; 3] = [
+        "PathOfExile.exe",
+        "PathOfExileSteam.exe",
+        "PathOfExile_KG.exe",
+    ];
+
     #[test]
-    fn game_detection_uses_only_the_executable_name() {
-        assert_eq!(game_from_image(r"C:\PathOfExile2\PathOfExile_KG.exe"), Some("poe1"));
-        assert_eq!(game_from_image("PathOfExileSteam.exe"), Some("poe1"));
+    fn localized_window_titles_take_priority_over_shared_client_paths() {
+        for base in ["Path of Exile", "패스 오브 엑자일", "パス・オブ・エグザイル"] {
+            for (title, expected) in [
+                (format!("  {base}  "), "poe1"),
+                (format!("{base} 2"), "poe2"),
+                (format!("  {} 2 - Vulkan  ", base.to_ascii_uppercase()), "poe2"),
+            ] {
+                assert_eq!(
+                    detect_game_from_window(&title, || panic!("unexpected process lookup")),
+                    Some(expected),
+                    "{title}"
+                );
+                for client in SHARED_CLIENTS {
+                    for dir in ["Path of Exile", "Path of Exile 2", "Games"] {
+                        let path = format!(r"C:\{dir}\{client}");
+                        assert_eq!(
+                            detect_game_from_window(&title, || Some(path.clone())),
+                            Some(expected),
+                            "{title} / {path}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_clients_require_an_identifiable_install_directory() {
+        for client in SHARED_CLIENTS {
+            for (dir, expected) in [
+                (
+                    r"C:\Program Files (x86)\Grinding Gear Games\Path of Exile 2",
+                    Some("poe2"),
+                ),
+                (
+                    r"D:\SteamLibrary\steamapps\common\Path of Exile 2",
+                    Some("poe2"),
+                ),
+                (r"C:\Daum Games\Path of Exile 2", Some("poe2")),
+                (r"C:\PathOfExile2", Some("poe2")),
+                (r"C:\POE_2\bin", Some("poe2")),
+                (r"C:\PoE2\Path of Exile", Some("poe2")),
+                ("D:/Games/PATH-OF-EXILE-2", Some("poe2")),
+                (r"C:\Grinding Gear Games\Path of Exile", Some("poe1")),
+                (r"D:\SteamLibrary\steamapps\common\PathOfExile", Some("poe1")),
+                (r"C:\Games", None),
+            ] {
+                let path = format!(r"{dir}\{client}");
+                for title in ["", "Path of Exile - Loading", "Unknown"] {
+                    assert_eq!(
+                        detect_game_from_window(title, || Some(path.clone())),
+                        expected,
+                        "{title} / {path}"
+                    );
+                }
+            }
+            assert_eq!(game_from_image(client), None, "{client}");
+        }
+        assert_eq!(detect_game_from_window("", || None), None);
+    }
+
+    #[test]
+    fn explicit_sequel_binaries_and_unrelated_images_are_distinct() {
         assert_eq!(game_from_image("PathOfExile2.exe"), Some("poe2"));
         assert_eq!(game_from_image("PATHOFEXILE2STEAM.EXE"), Some("poe2"));
+        assert_eq!(game_from_image("PoE_2.exe"), Some("poe2"));
+        assert_eq!(game_from_image(r"C:\Path of Exile\unknown.exe"), None);
         assert_eq!(game_from_image(r"C:\PathOfExile2\unknown.exe"), None);
     }
 

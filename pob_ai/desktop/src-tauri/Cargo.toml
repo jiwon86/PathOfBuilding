@@ -1,6 +1,6 @@
 [package]
 name = "pob-agent-desktop"
-version = "0.1.2"
+version = "0.1.3"
 description = "POB AGENT Desktop & In-Game Item Decision Overlay (Tauri 2 thin client)"
 authors = ["POB AGENT"]
 edition = "2021"
