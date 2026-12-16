@@ -40,11 +40,27 @@ button:focus-visible { outline: 3px solid #fff; outline-offset: 3px }
 
 
 def desktop_consent_page(
-    *, email: str, is_admin: bool, confirmation: str, port: int
+    *,
+    email: str,
+    is_admin: bool,
+    confirmation: str,
+    port: int,
+    desktop_web: bool,
+    passive_access: bool,
 ) -> HTMLResponse:
     warning = (
         '<p class="warning">관리자 계정입니다. 앱의 웹 창에서도 관리자 권한을 사용할 수 있습니다.</p>'
-        if is_admin
+        if is_admin and desktop_web
+        else ""
+    )
+    web_access = (
+        "<dt>앱의 웹 창</dt><dd>저장한 빌드를 열고 수정하거나 삭제하는 등 이 계정의 모든 웹 기능을 사용할 수 있습니다.</dd>"
+        if desktop_web
+        else ""
+    )
+    passive = (
+        "선택한 빌드의 패시브 트리를 조회하고 PoE 2 빌드를 게임용 파일로 내보낼 수 있습니다."
+        if passive_access
         else ""
     )
     html = f"""<!doctype html>
@@ -62,10 +78,10 @@ def desktop_consent_page(
     <bdi>{escape(email)}</bdi>
     {warning}
     <dl>
-      <dt>앱의 웹 창</dt>
-      <dd>저장한 빌드를 열고 수정하거나 삭제하는 등 이 계정의 모든 웹 기능을 사용할 수 있습니다.</dd>
+      {web_access}
       <dt>게임 오버레이(HUD)</dt>
       <dd>빌드 목록을 보고 선택한 빌드의 장비를 비교할 수 있습니다.
+      {passive}
       웹에서 로그아웃해도 오버레이 연결은 유지됩니다.</dd>
     </dl>
     <p>이 PC에서 직접 로그인을 요청하지 않았다면 <strong>거절</strong>하세요.</p>

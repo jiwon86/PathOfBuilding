@@ -184,6 +184,7 @@ def test_error_log_store_query_counts_and_privacy(tmp_path: Path) -> None:
         "clientErrors24h": 0,
         "capacityBusy24h": 0,
         "botProbes24h": 0,
+        "desktop24h": 0,
     }
 
     res_all = store.query_error_logs(hours=24, now=base)

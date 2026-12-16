@@ -8,6 +8,7 @@ import {
   ArrowRight,
   Clock,
   Cloud,
+  Download,
   FileCode2,
   Link2,
   Loader2,
@@ -17,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { api, formatApiError } from "../api";
+import { DOWNLOAD_ROUTE_PATH, isRunningInDesktopApp } from "../desktopApp";
 import {
   BUILD_FILE_ACCEPT,
   detectBuildInputKind,
@@ -90,6 +92,7 @@ class AstrolabeErrorBoundary extends React.Component<
 interface Props {
   onOpenDb?: (path: string) => void;
   onOpenGuides?: (path: string) => void;
+  onOpenDownload?: (path: string) => void;
   gamesAvailable: { poe1: boolean; poe2: boolean };
   poe1Classes?: GameCatalogue["classes"]["classes"];
   poe2Classes?: GameCatalogue["classes"]["classes"];
@@ -110,6 +113,7 @@ type DetectedKind = BuildInputKind;
 type LoadingMode = "recommend" | "open" | "blank-poe1" | "blank-poe2" | "recent" | null;
 
 export const HeroIndex: React.FC<Props> = ({
+  onOpenDownload,
   gamesAvailable,
   poe1Classes,
   poe2Classes,
@@ -572,6 +576,38 @@ export const HeroIndex: React.FC<Props> = ({
             context="home"
             style={{ marginTop: 12 }}
           />
+
+          {/* Windows 데스크톱 오버레이 앱 단일 진입 링크 (앱 내부 WebView2에서는 자동 숨김) */}
+          {!isRunningInDesktopApp() && (
+            <div className="hero-desktop-app-wrap">
+              <a
+                href={DOWNLOAD_ROUTE_PATH}
+                className="hero-desktop-app-link"
+                onClick={(e) => {
+                  if (!onOpenDownload || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                    return;
+                  }
+                  e.preventDefault();
+                  onOpenDownload(DOWNLOAD_ROUTE_PATH);
+                }}
+              >
+                <span className="hero-desktop-app-badge">
+                  <Download size={12} aria-hidden="true" />
+                  {tKey("hero.desktopAppBadge", "Windows App")}
+                </span>
+                <span className="hero-desktop-app-hint">
+                  {tKey(
+                    "hero.desktopAppHint",
+                    "In-game Ctrl+D price check, crafting upside & instant PoB build compare",
+                  )}
+                </span>
+                <span className="hero-desktop-app-cta">
+                  {tKey("hero.desktopAppCta", "Download")}
+                  <ArrowRight size={12} aria-hidden="true" />
+                </span>
+              </a>
+            </div>
+          )}
 
           {error && <div className="error-banner" style={{ marginTop: 12 }}>{error}</div>}
 

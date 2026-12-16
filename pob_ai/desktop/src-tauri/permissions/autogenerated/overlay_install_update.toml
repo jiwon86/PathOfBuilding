@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-install-update"
+description = "Enables the overlay_install_update command without any pre-configured scope."
+commands.allow = ["overlay_install_update"]
+
+[[permission]]
+identifier = "deny-overlay-install-update"
+description = "Denies the overlay_install_update command without any pre-configured scope."
+commands.deny = ["overlay_install_update"]

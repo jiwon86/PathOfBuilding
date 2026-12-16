@@ -281,8 +281,11 @@ _PARAMS = {
 }
 
 
-def _start_overlay(client: TestClient, path: str = _START) -> str:
-    response = client.get(path, params=_PARAMS, follow_redirects=False)
+def _start_overlay(
+    client: TestClient, path: str = _START, *, passive_access: bool = False
+) -> str:
+    params = {**_PARAMS, "passive_access": "1"} if passive_access else _PARAMS
+    response = client.get(path, params=params, follow_redirects=False)
     assert response.status_code == 302
     assert response.headers["referrer-policy"] == "no-referrer"
     loc = urlparse(response.headers["location"])
@@ -426,6 +429,9 @@ def test_overlay_login_without_build_then_select_first_owned_build(
             _ME + "/build", headers=auth, json={"sessionId": handle}
         )
         assert selected.json()["build"]["sessionId"] == handle
+        denied = client.get("/api/overlay/passive-guide", headers=auth)
+        assert denied.status_code == 403
+        assert denied.json()["code"] == "passive_consent_required"
         assert client.post("/api/overlay/revoke", headers=auth).status_code == 200
         assert client.get(_ME, headers=auth).status_code == 401
 
@@ -532,8 +538,10 @@ _SITE = "https://pobagent.com"
 _ORIGIN = {"Origin": _SITE}
 
 
-def _confirmation(client: TestClient) -> dict[str, str]:
-    state = _start_overlay(client, _DESKTOP + "/start")
+def _confirmation(
+    client: TestClient, path: str = _DESKTOP + "/start", *, passive_access: bool = False
+) -> dict[str, str]:
+    state = _start_overlay(client, path, passive_access=passive_access)
     prompt = client.get(
         _CALLBACK, params={"state": state, "code": "code-alice"}, follow_redirects=False
     )
@@ -542,6 +550,11 @@ def _confirmation(client: TestClient) -> dict[str, str]:
     assert "frame-ancestors 'none'" in prompt.headers["content-security-policy"]
     assert prompt.headers["referrer-policy"] == "origin"
     assert "pob_user_session" not in prompt.headers.get("set-cookie", "")
+    assert f'action="{_CONFIRM}"' in prompt.text
+    assert "장비를 비교" in prompt.text
+    assert ("모든 웹 기능" in prompt.text) == (path == _DESKTOP + "/start")
+    assert ("패시브 트리" in prompt.text) == passive_access
+    assert ("게임용 파일" in prompt.text) == passive_access
     field = re.search(r'name="confirmation" value="([A-Za-z0-9_-]{43})"', prompt.text)
     assert field
     return {"confirmation": field[1], "decision": "approve"}
@@ -598,6 +611,42 @@ def test_desktop_consent_is_one_use_and_bound_to_browser_and_origin(
             )
 
 
+@pytest.mark.parametrize(
+    ("start", "exchange", "other"),
+    [
+        (_START, _EXCHANGE, _DESKTOP_EXCHANGE),
+        (_DESKTOP + "/start", _DESKTOP_EXCHANGE, _EXCHANGE),
+    ],
+)
+def test_passive_access_requires_browser_approval_for_the_requested_login(
+    tmp_path: Path, start: str, exchange: str, other: str
+) -> None:
+    with TestClient(
+        _google_app(tmp_path, {}), base_url=_SITE, follow_redirects=False
+    ) as browser:
+        form = _confirmation(browser, start, passive_access=True)
+        denied = browser.post(
+            _CONFIRM, data={**form, "decision": "deny"}, headers=_ORIGIN
+        )
+        assert _loopback(denied, 303) == {"error": ["cancelled"]}
+        assert browser.post(_CONFIRM, data=form, headers=_ORIGIN).status_code == 403
+
+        form = _confirmation(browser, start, passive_access=True)
+        approved = browser.post(_CONFIRM, data=form, headers=_ORIGIN)
+        code = _loopback(approved, 303)["code"][0]
+        body = {"code": code, "codeVerifier": _VERIFIER}
+        assert browser.post(other, json=body).json()["code"] == "invalid_grant"
+        result = browser.post(exchange, json=body)
+        assert result.status_code == 200
+        grant = result.json()
+        assert grant["status"] == "approved"
+        assert grant["scope"] == "overlay:compare overlay:passive"
+        assert ("webRedeemTicket" in grant) == (exchange == _DESKTOP_EXCHANGE)
+        auth = {"Authorization": f"Bearer {grant['deviceToken']}"}
+        assert browser.get(_ME, headers=auth).json()["scope"] == grant["scope"]
+        assert browser.get("/api/auth/me").json()["user"] is None
+
+
 def test_desktop_grant_cannot_be_exchanged_across_scopes(tmp_path: Path) -> None:
     with TestClient(_google_app(tmp_path, {}), base_url=_SITE) as client:
         for field in ({"mode": "desktop_web"}, {"next": "//example.com"}):
@@ -610,12 +659,17 @@ def test_desktop_grant_cannot_be_exchanged_across_scopes(tmp_path: Path) -> None
                 == 400
             )
         regular = _overlay_code(client)
+        widened = client.post(_EXCHANGE, json={**regular, "passiveAccess": True})
+        assert (
+            widened.status_code == 400 and widened.json()["code"] == "invalid_request"
+        )
         assert (
             client.post(_DESKTOP_EXCHANGE, json=regular).json()["code"]
             == "invalid_grant"
         )
         normal = client.post(_EXCHANGE, json=regular)
         assert normal.status_code == 200 and "webRedeemTicket" not in normal.json()
+        assert normal.json()["scope"] == "overlay:compare"
         desktop = _desktop_code(client)
         assert client.post(_EXCHANGE, json=desktop).json()["code"] == "invalid_grant"
         assert (
@@ -627,6 +681,7 @@ def test_desktop_grant_cannot_be_exchanged_across_scopes(tmp_path: Path) -> None
         )
         assert wrong.json()["code"] == "invalid_grant"
         issued = client.post(_DESKTOP_EXCHANGE, json=desktop)
+        assert issued.json()["scope"] == "overlay:compare"
         assert (
             issued.status_code == 200 and issued.headers["cache-control"] == "no-store"
         )

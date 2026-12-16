@@ -4,6 +4,7 @@ import { formatDetectedLocaleName, type LocaleId } from "./locales/registry.ts";
 import type { CraftCandidatesResponse } from "./overlay/craftUpside";
 import type {
   AdminAuthStatus,
+  AdminClientFilter,
   AdminErrorCategory,
   AdminErrorLevel,
   AdminErrorLogsResponse,
@@ -29,6 +30,7 @@ import type {
   CraftSpec,
   CustomModBlock,
   CustomModLineError,
+  DesktopReleaseInfo,
   DualWieldMeta,
   EconomyLookupKind,
   EconomyLookupResponse,
@@ -1022,9 +1024,18 @@ export const api = {
       `/api/sessions/${encodeURIComponent(sid)}/export`,
     ),
 
-  exportPoE2Build: (sid: string) =>
-    requestJson<{ json: string; filename: string }>(
-      `/api/sessions/${encodeURIComponent(sid)}/export/build-planner`,
+  exportPoE2Build: (sid: string, lang?: string) =>
+    requestJson<{
+      json: string;
+      filename: string;
+      buildName?: string;
+      treeVersion?: string;
+      nodeCount?: number;
+      warnings?: Array<{ code: string; message: string }>;
+    }>(
+      `/api/sessions/${encodeURIComponent(sid)}/export/build-planner${
+        lang ? `?lang=${encodeURIComponent(lang)}` : ""
+      }`,
       { cache: "no-store" },
     ),
 
@@ -1583,7 +1594,9 @@ export const api = {
     ),
 
   overlayPairingApprove: (
-    body: { userCode: string; sessionId: string } | { userCode: string; decision: "deny" },
+    body:
+      | { userCode: string; sessionId: string; passiveAccess?: boolean }
+      | { userCode: string; decision: "deny" },
   ) =>
     requestJson<OverlayPairingApproveResponse>("/api/overlay/pairing/approve", {
       method: "POST",
@@ -1725,6 +1738,7 @@ export const api = {
     category?: "all" | AdminErrorCategory;
     level?: "all" | AdminErrorLevel;
     game?: "all" | GameId;
+    client?: AdminClientFilter;
     hours?: number;
     q?: string;
     limit?: number;
@@ -1734,6 +1748,7 @@ export const api = {
     if (params?.category && params.category !== "all") qs.set("category", params.category);
     if (params?.level && params.level !== "all") qs.set("level", params.level);
     if (params?.game && params.game !== "all") qs.set("game", params.game);
+    if (params?.client && params.client !== "all") qs.set("client", params.client);
     if (params?.hours) qs.set("hours", String(params.hours));
     if (params?.q?.trim()) qs.set("q", params.q.trim());
     if (params?.limit) qs.set("limit", String(params.limit));
@@ -1766,6 +1781,12 @@ export const api = {
     requestJson<AdminUpdateWatchResponse>("/api/admin/update-watch/check", {
       method: "POST",
       credentials: "same-origin",
+      cache: "no-store",
+    }),
+
+  // Windows 데스크톱 앱 최신 릴리즈 메타데이터 조회 (/download 페이지용)
+  getDesktopRelease: () =>
+    requestJson<DesktopReleaseInfo>("/api/desktop/release", {
       cache: "no-store",
     }),
 };

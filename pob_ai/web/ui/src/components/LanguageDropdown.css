@@ -1,0 +1,162 @@
+/* 국기 SVG + 자국어 언어명 공용 드롭다운 (상단 헤더 28px · 오버레이 콤팩트 24px) */
+
+.lang-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.lang-dropdown-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 3px;
+  border: 1px solid rgba(132, 112, 78, 0.42);
+  background: linear-gradient(180deg, #17151c 0%, #100f14 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  color: #e6dfd2;
+  font-family: var(--font-sans, inherit);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.lang-dropdown-trigger:hover,
+.lang-dropdown.is-open .lang-dropdown-trigger {
+  border-color: rgba(214, 182, 124, 0.68);
+  color: #f8e5b8;
+  background: linear-gradient(180deg, #211e25 0%, #141319 100%);
+}
+
+.lang-dropdown-trigger:focus-visible {
+  outline: 2px solid rgba(232, 198, 134, 0.78);
+  outline-offset: 1px;
+}
+
+.lang-dropdown.is-compact .lang-dropdown-trigger {
+  height: 24px;
+  padding: 0 7px;
+  gap: 5px;
+  font-size: 11px;
+  border-radius: 3px;
+}
+
+.lang-flag-svg {
+  display: block;
+  width: 17px;
+  height: 11.5px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.16),
+    0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.lang-dropdown.is-compact .lang-flag-svg {
+  width: 15px;
+  height: 10px;
+}
+
+.lang-dropdown-label {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+}
+
+.lang-dropdown-chevron {
+  color: #9e9482;
+  flex-shrink: 0;
+  transition: transform 0.16s ease, color 0.14s ease;
+}
+
+.lang-dropdown.is-open .lang-dropdown-chevron {
+  transform: rotate(180deg);
+  color: #ebd096;
+}
+
+.lang-dropdown-menu {
+  position: absolute;
+  z-index: 260;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  min-width: 132px;
+  border-radius: 5px;
+  border: 1px solid rgba(214, 182, 124, 0.36);
+  background: linear-gradient(180deg, #17161e 0%, #101016 100%);
+  box-shadow:
+    0 14px 32px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 236, 196, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lang-dropdown-menu.align-right {
+  right: 0;
+}
+
+.lang-dropdown-menu.align-left {
+  left: 0;
+}
+
+.lang-dropdown-menu.place-down {
+  top: calc(100% + 5px);
+}
+
+.lang-dropdown-menu.place-up {
+  bottom: calc(100% + 5px);
+}
+
+.lang-dropdown-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #cfc6b8;
+  font-family: var(--font-sans, inherit);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.lang-dropdown-option:hover {
+  background: rgba(214, 182, 124, 0.12);
+  color: #f8e5b8;
+}
+
+.lang-dropdown-option.is-active {
+  background: rgba(214, 182, 124, 0.18);
+  color: #f8e5b8;
+}
+
+.lang-dropdown-option-name {
+  flex: 1 1 auto;
+}
+
+.lang-dropdown-check {
+  color: #ebd096;
+  flex-shrink: 0;
+}
+
+@media (max-width: 480px) {
+  .lang-dropdown-trigger {
+    padding: 0 7px;
+    gap: 5px;
+    font-size: 11px;
+  }
+}

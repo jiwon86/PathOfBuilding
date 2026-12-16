@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "POB AGENT Overlay",
+  "productName": "POB AGENT",
   "version": "0.1.0",
   "identifier": "com.pobagent.desktop",
   "build": {
@@ -29,12 +29,31 @@
     ],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'",
-      "capabilities": ["overlay-local"]
+      "capabilities": ["overlay-local", "tree-hud-local"]
     }
   },
   "bundle": {
     "active": true,
     "targets": "nsis",
-    "icon": ["icons/icon.ico", "icons/icon.png"]
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "createUpdaterArtifacts": true,
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "languages": ["Korean", "English", "Japanese"],
+        "displayLanguageSelector": true,
+        "installMode": "perMachine"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEMwNjA3NzZDNzdGNTg1NkQKUldSdGhmVjNiSGRnd0V5UlZ3dmNNYnFMRHhiaExOK0JxVGxoUmRBcUtRMGcrbGhjM3lKNXJKcUMK",
+      "endpoints": ["https://pobagent.com/desktop/latest.json"],
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
   }
 }

@@ -20,6 +20,8 @@ import {
 } from "lucide-react";
 import { ApiError, api } from "../api";
 import type {
+  AdminClientFilter,
+  AdminClientKind,
   AdminErrorCategory,
   AdminErrorLevel,
   AdminErrorLogCounts,
@@ -101,6 +103,24 @@ function fmtIsoTimeShort(iso: string | null | undefined): string {
   });
 }
 
+function formatErrorClientLabel(
+  clientKind: AdminClientKind | null | undefined,
+  mobile: boolean,
+  appVersion?: string | null,
+): { label: string; cls: string } {
+  const ver = appVersion ? ` v${appVersion}` : "";
+  if (clientKind === "desktop_overlay") {
+    return { label: `앱 오버레이${ver}`, cls: "is-desktop-overlay" };
+  }
+  if (clientKind === "desktop_app") {
+    return { label: `앱 본창${ver}`, cls: "is-desktop-app" };
+  }
+  if (clientKind === "mobile" || mobile) {
+    return { label: "모바일", cls: "is-mobile" };
+  }
+  return { label: "PC 웹", cls: "is-web" };
+}
+
 function renderDetailSection(row: AdminErrorLogRow): React.ReactNode {
   const detail = row.detail;
   if (!detail || Object.keys(detail).length === 0) {
@@ -134,7 +154,8 @@ function renderDetailSection(row: AdminErrorLogRow): React.ReactNode {
           </span>
         )}
         <span>
-          <b>기기</b> {row.mobile ? "모바일" : "데스크톱"}
+          <b>클라이언트</b>{" "}
+          {formatErrorClientLabel(row.clientKind, row.mobile, row.appVersion).label}
         </span>
         {typeof detail.className === "string" && detail.className && (
           <span>
@@ -243,6 +264,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
   const [categoryFilter, setCategoryFilter] = useState<"all" | AdminErrorCategory>("all");
   const [levelFilter, setLevelFilter] = useState<"all" | AdminErrorLevel>("all");
   const [gameFilter, setGameFilter] = useState<"all" | GameId>("all");
+  const [clientFilter, setClientFilter] = useState<AdminClientFilter>("all");
   const [hours, setHours] = useState<number>(24);
   const [queryInput, setQueryInput] = useState("");
   const [appliedQuery, setAppliedQuery] = useState("");
@@ -300,6 +322,7 @@ export const AdminErrorsPanel: React.FC<Props> = ({
           category: categoryFilter,
           level: levelFilter,
           game: gameFilter,
+          client: clientFilter,
           hours,
           q: appliedQuery,
           limit: PAGE_LIMIT,
@@ -310,8 +333,8 @@ export const AdminErrorsPanel: React.FC<Props> = ({
         setSummary(res.summary);
         setItems(res.items);
         setTotal(res.total);
-        // 24시간·전체 게임 조회일 때 상단 탭 배지를 실시간 동기화한다.
-        if (hours === 24 && gameFilter === "all") {
+        // 24시간·전체 게임·전체 클라이언트 조회일 때 상단 탭 배지를 실시간 동기화한다.
+        if (hours === 24 && gameFilter === "all" && clientFilter === "all") {
           callbacksRef.current.onSummaryChange?.({
             total24h: res.summary.total,
             serverErrors24h: res.summary.serverErrors,
@@ -328,7 +351,16 @@ export const AdminErrorsPanel: React.FC<Props> = ({
         if (!silent && reqSeq === logsReqSeqRef.current) setLoadingLogs(false);
       }
     },
-    [categoryFilter, levelFilter, gameFilter, hours, appliedQuery, offset, handleFailure],
+    [
+      categoryFilter,
+      levelFilter,
+      gameFilter,
+      clientFilter,
+      hours,
+      appliedQuery,
+      offset,
+      handleFailure,
+    ],
   );
 
   const loadAnomalies = useCallback(
@@ -598,6 +630,21 @@ export const AdminErrorsPanel: React.FC<Props> = ({
 
               <select
                 className="input-field admin-users-sort"
+                value={clientFilter}
+                onChange={(e) => {
+                  setOffset(0);
+                  setClientFilter(e.target.value as AdminClientFilter);
+                }}
+                aria-label="클라이언트 필터"
+              >
+                <option value="all">전체 클라이언트</option>
+                <option value="desktop">데스크톱 앱</option>
+                <option value="web">PC 웹</option>
+                <option value="mobile">모바일</option>
+              </select>
+
+              <select
+                className="input-field admin-users-sort"
                 value={hours}
                 onChange={(e) => {
                   setOffset(0);
@@ -764,6 +811,16 @@ export const AdminErrorsPanel: React.FC<Props> = ({
                         {row.game && (
                           <span className={`pill game-${row.game}`}>
                             {row.game === "poe2" ? "PoE2" : "PoE1"}
+                          </span>
+                        )}
+                        {(row.clientKind === "desktop_overlay" ||
+                          row.clientKind === "desktop_app") && (
+                          <span
+                            className={`admin-client-pill ${
+                              formatErrorClientLabel(row.clientKind, row.mobile, row.appVersion).cls
+                            }`}
+                          >
+                            {formatErrorClientLabel(row.clientKind, row.mobile, row.appVersion).label}
                           </span>
                         )}
                         {row.code && <code className="admin-err-code">{row.code}</code>}

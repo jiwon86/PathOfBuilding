@@ -30,8 +30,24 @@ fn main() {
     let mut attrs = tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "overlay_get_state",
+            "overlay_save_poe2_build_planner",
+            "overlay_open_build_planner_dir",
+            "overlay_get_passive_guide",
+            "overlay_toggle_passive_hud",
+            "overlay_hide_passive_hud",
+            "overlay_set_passive_hud_click_through",
+            "overlay_set_passive_hud_hotkey",
+            "overlay_get_update_status",
+            "overlay_check_update",
+            "overlay_install_update",
             "overlay_set_hotkey",
+            "overlay_set_toggle_app_hotkey",
             "overlay_set_hotkey_recording",
+            "overlay_update_settings",
+            "overlay_set_settings_open",
+            "overlay_open_main_app",
+            "overlay_open_logs_dir",
+            "overlay_get_diagnostics_summary",
             "overlay_lookup_economy",
             "overlay_get_leagues",
             "overlay_get_db_affixes",
@@ -58,6 +74,17 @@ fn main() {
     if std::env::var("PROFILE").as_deref() == Ok("release") {
         attrs = attrs.windows_attributes(
             tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_ADMIN_MANIFEST),
+        );
+    } else if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // tauri-build attaches the manifest to binaries only. The library test
+        // harness also imports TaskDialogIndirect when using Tauri's mock app.
+        // Have MSVC embed Common Controls v6 once in all non-release targets.
+        attrs = attrs.windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest());
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
+             name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+             processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
         );
     }
 

@@ -247,20 +247,6 @@
     font-size: 11px;
   }
 
-  /* 좁은 모바일 화면에서 ENG/KOR 토글 아이콘을 생략해 상단 헤더가 넘치지 않게 유지 */
-  .lang-toggle {
-    padding: 0 2px;
-  }
-
-  .lang-toggle-icon {
-    display: none;
-  }
-
-  .lang-btn {
-    padding: 0 5px;
-    font-size: 10.5px;
-  }
-
   .index-center {
     width: 100%;
     max-width: 100%;

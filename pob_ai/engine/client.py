@@ -565,11 +565,12 @@ class Engine:
         name: str | None = None,
         author: str | None = None,
         description: str | None = None,
+        lang: str | None = None,
     ) -> dict[str, Any]:
         """활성 PoE 2 빌드를 인게임 Build Planner(`.build` JSON) 형식으로 내보낸다."""
         return self.call(
             "build.export_poe2_build",
-            **_without_none(name=name, author=author, description=description),
+            **_without_none(name=name, author=author, description=description, lang=lang),
         )
 
     def import_poe2_build(

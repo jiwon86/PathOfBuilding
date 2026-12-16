@@ -28,6 +28,8 @@ ERROR_CATEGORIES = (
     "import_anomaly",
 )
 ALLOWED_WINDOWS_HOURS = (1, 6, 24, 72, 168, 336)
+CLIENT_KINDS = ("web", "mobile", "desktop_app", "desktop_overlay")
+CLIENT_FILTERS = ("all", "desktop", "web", "mobile")
 _HOUR = 3600
 _MAX_ERROR_LOG_ROWS = 10_000
 _MAX_DETAIL_BYTES = 4096
@@ -36,6 +38,7 @@ _MAX_PATH_LEN = 180
 _MAX_CODE_LEN = 80
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
 _SAFE_CODE_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+_APP_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
 
 # 민감정보·원시 빌드 데이터 유출 방지를 위한 키 차단 목록(소문자 비교)
 _SENSITIVE_DETAIL_KEYS = frozenset(
@@ -130,6 +133,23 @@ def sanitize_message(message: str | None) -> str:
     return cleaned or "오류 상세 메시지 없음"
 
 
+def sanitize_client_kind(client_kind: str | None, *, mobile: bool) -> str:
+    """에러 로그의 클라이언트 종류를 허용 값으로 정규화한다."""
+    if isinstance(client_kind, str):
+        cleaned = client_kind.strip().lower()
+        if cleaned in CLIENT_KINDS:
+            return cleaned
+    return "mobile" if mobile else "web"
+
+
+def sanitize_app_version(app_version: str | None) -> str | None:
+    """데스크톱 앱 버전 문자열을 안전한 짧은 토큰으로 정규화한다."""
+    if not isinstance(app_version, str):
+        return None
+    cleaned = app_version.strip()
+    return cleaned if _APP_VERSION_RE.fullmatch(cleaned) else None
+
+
 def _sanitize_detail_value(value: Any, *, depth: int = 0) -> Any:
     if value is None or isinstance(value, (bool, int)):
         return value
@@ -201,11 +221,21 @@ def initialize_error_logs_schema(db: sqlite3.Connection) -> None:
                feature TEXT,
                country TEXT,
                mobile INTEGER NOT NULL DEFAULT 0,
+               client_kind TEXT,
+               app_version TEXT,
                session_id TEXT,
                message TEXT NOT NULL,
                detail_json TEXT
            )"""
     )
+    # 기존 운영 analytics.sqlite3의 error_logs 테이블에도 클라이언트 분류 열을 멱등하게 추가한다.
+    existing_columns = {
+        row[1] for row in db.execute("PRAGMA table_info(error_logs)")
+    }
+    if "client_kind" not in existing_columns:
+        db.execute("ALTER TABLE error_logs ADD COLUMN client_kind TEXT")
+    if "app_version" not in existing_columns:
+        db.execute("ALTER TABLE error_logs ADD COLUMN app_version TEXT")
     db.execute(
         "CREATE INDEX IF NOT EXISTS error_logs_occurred ON error_logs(occurred_at DESC)"
     )
@@ -214,6 +244,9 @@ def initialize_error_logs_schema(db: sqlite3.Connection) -> None:
     )
     db.execute(
         "CREATE INDEX IF NOT EXISTS error_logs_level_occurred ON error_logs(level, occurred_at DESC)"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS error_logs_client_occurred ON error_logs(client_kind, occurred_at DESC)"
     )
 
 
@@ -244,6 +277,8 @@ def insert_error_log(
     feature: str | None = None,
     country: str | None = None,
     mobile: bool = False,
+    client_kind: str | None = None,
+    app_version: str | None = None,
     session_id: str | None = None,
     message: str | None = None,
     detail: Mapping[str, Any] | None = None,
@@ -270,11 +305,18 @@ def insert_error_log(
         if isinstance(country, str) and re.fullmatch(r"(?:[A-Z]{2}|T1)", country.strip().upper())
         else None
     )
+    cleaned_client_kind = sanitize_client_kind(client_kind, mobile=bool(mobile))
+    cleaned_app_version = (
+        sanitize_app_version(app_version)
+        if cleaned_client_kind in ("desktop_app", "desktop_overlay")
+        else None
+    )
     db.execute(
         """INSERT INTO error_logs (
                occurred_at, level, category, code, status_code, method, path,
-               game, feature, country, mobile, session_id, message, detail_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               game, feature, country, mobile, client_kind, app_version,
+               session_id, message, detail_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             stamp,
             level,
@@ -286,7 +328,9 @@ def insert_error_log(
             game,
             cleaned_feature,
             cleaned_country,
-            int(bool(mobile)),
+            int(cleaned_client_kind == "mobile"),
+            cleaned_client_kind,
+            cleaned_app_version,
             sanitize_session_id(session_id),
             sanitize_message(message),
             sanitize_detail(detail),
@@ -313,7 +357,10 @@ def query_error_log_counts_24h(
                   COUNT(*) FILTER (WHERE category = 'import_anomaly') AS importAnomalies24h,
                   COUNT(*) FILTER (WHERE category = 'client_error') AS clientErrors24h,
                   COUNT(*) FILTER (WHERE category = 'bot_probe') AS botProbes24h,
-                  COUNT(*) FILTER (WHERE category = 'capacity_busy') AS capacityBusy24h
+                  COUNT(*) FILTER (WHERE category = 'capacity_busy') AS capacityBusy24h,
+                  COUNT(*) FILTER (
+                      WHERE client_kind IN ('desktop_overlay', 'desktop_app')
+                  ) AS desktop24h
            FROM error_logs
            WHERE occurred_at BETWEEN ? AND ?""",
         (now - 24 * _HOUR, now),
@@ -327,6 +374,7 @@ def query_error_log_counts_24h(
             "clientErrors24h": 0,
             "botProbes24h": 0,
             "capacityBusy24h": 0,
+            "desktop24h": 0,
         }
     return {
         "total24h": int(row["total24h"] or 0),
@@ -336,6 +384,7 @@ def query_error_log_counts_24h(
         "clientErrors24h": int(row["clientErrors24h"] or 0),
         "botProbes24h": int(row["botProbes24h"] or 0),
         "capacityBusy24h": int(row["capacityBusy24h"] or 0),
+        "desktop24h": int(row["desktop24h"] or 0),
     }
 
 
@@ -350,6 +399,7 @@ def query_error_logs(
     category: str = "all",
     level: str = "all",
     game: str = "all",
+    client: str = "all",
     hours: int = 24,
     q: str = "",
     limit: int = 50,
@@ -362,6 +412,8 @@ def query_error_logs(
         raise ValueError("지원하지 않는 심각도 필터입니다")
     if game not in ("all", "poe1", "poe2"):
         raise ValueError("지원하지 않는 게임 필터입니다")
+    if client not in CLIENT_FILTERS:
+        raise ValueError("지원하지 않는 클라이언트 필터입니다")
     if hours not in ALLOWED_WINDOWS_HOURS:
         raise ValueError("지원하지 않는 조회 기간(hours)입니다")
 
@@ -369,12 +421,18 @@ def query_error_logs(
     bounded_offset = max(0, int(offset))
     window_start = now - hours * _HOUR
 
-    # 상단 요약·시간대별 차트·빈발 코드는 기간 및 게임 필터 기준으로 집계한다.
+    # 상단 요약·시간대별 차트·빈발 코드는 기간·게임·클라이언트 필터 기준으로 집계한다.
     base_where = ["occurred_at BETWEEN :start AND :now"]
     base_params: dict[str, Any] = {"start": window_start, "now": now}
     if game != "all":
         base_where.append("game = :game")
         base_params["game"] = game
+    if client == "desktop":
+        base_where.append("client_kind IN ('desktop_overlay', 'desktop_app')")
+    elif client == "mobile":
+        base_where.append("(client_kind = 'mobile' OR (client_kind IS NULL AND mobile = 1))")
+    elif client == "web":
+        base_where.append("(client_kind = 'web' OR (client_kind IS NULL AND mobile = 0))")
     base_sql = " AND ".join(base_where)
 
     sum_row = db.execute(
@@ -460,7 +518,8 @@ def query_error_logs(
     )
     rows = db.execute(
         f"""SELECT id, occurred_at, level, category, code, status_code, method, path,
-                   game, feature, country, mobile, session_id, message, detail_json
+                   game, feature, country, mobile, client_kind, app_version,
+                   session_id, message, detail_json
             FROM error_logs
             WHERE {list_sql}
             ORDER BY occurred_at DESC, id DESC
@@ -478,6 +537,7 @@ def query_error_logs(
                     detail_obj = parsed
             except ValueError:
                 detail_obj = None
+        row_client_kind = row["client_kind"] or ("mobile" if row["mobile"] else "web")
         items.append(
             {
                 "id": int(row["id"]),
@@ -492,6 +552,8 @@ def query_error_logs(
                 "feature": row["feature"],
                 "country": row["country"],
                 "mobile": bool(row["mobile"]),
+                "clientKind": row_client_kind,
+                "appVersion": row["app_version"],
                 "sessionId": row["session_id"],
                 "message": row["message"],
                 "detail": detail_obj,

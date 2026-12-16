@@ -1,9 +1,10 @@
 // 전역 공용 사이트 헤더 — 홈(/) · 빌드 가이드(/guides) · DB(/db/*) 간 전환 시 언마운트 없이 동일 골조·좌표를 유지한다.
 
 import React, { useEffect, useState } from "react";
-import { Menu, X } from "lucide-react";
+import { Download, Menu, X } from "lucide-react";
 import { BRAND_NAME } from "../brand";
 import { dbPath } from "../db/route";
+import { DOWNLOAD_ROUTE_PATH, isRunningInDesktopApp } from "../desktopApp";
 import { guideListPath } from "../guides/route";
 import { LangToggle, useI18n } from "../i18n";
 import type { AuthStatus, FeedbackKind, GameId } from "../types";
@@ -11,7 +12,7 @@ import { AccountControl } from "./AccountMenu";
 import { BetaBadge, FeedbackIconButton } from "./BrandPrimitives";
 import { PoeBrandEmblem } from "./PoeIcons";
 
-export type SiteHeaderSection = "home" | "guides" | "db";
+export type SiteHeaderSection = "home" | "guides" | "db" | "download";
 
 export interface SiteHeaderProps {
   activeSection: SiteHeaderSection;
@@ -42,6 +43,7 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
 }) => {
   const { tKey } = useI18n();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const inDesktopApp = isRunningInDesktopApp();
 
   // 탭 전환 시 열려 있던 모바일 드로어를 자동으로 닫는다.
   useEffect(() => {
@@ -132,6 +134,24 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             </span>
           </div>
 
+          {(!inDesktopApp || activeSection === "download") && (
+            <a
+              href={DOWNLOAD_ROUTE_PATH}
+              className={`site-download-btn ${activeSection === "download" ? "is-active" : ""}`}
+              aria-current={activeSection === "download" ? "page" : undefined}
+              title={tKey(
+                "nav.desktopApp.title",
+                "Download POB AGENT Windows App & In-Game Overlay",
+              )}
+              onClick={(e) => handleLinkClick(DOWNLOAD_ROUTE_PATH, e)}
+            >
+              <Download size={13} aria-hidden="true" />
+              <span className="site-download-label">
+                {tKey("nav.desktopApp", "Windows App")}
+              </span>
+            </a>
+          )}
+
           <FeedbackIconButton className="site-feedback-btn" onClick={() => onOpenFeedback("bug")} />
 
           <AccountControl
@@ -188,6 +208,16 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
           >
             {tKey("nav.db", "DB")}
           </a>
+          {(!inDesktopApp || activeSection === "download") && (
+            <a
+              href={DOWNLOAD_ROUTE_PATH}
+              className={`site-mobile-link ${activeSection === "download" ? "is-active" : ""}`}
+              aria-current={activeSection === "download" ? "page" : undefined}
+              onClick={(e) => handleLinkClick(DOWNLOAD_ROUTE_PATH, e)}
+            >
+              {tKey("nav.desktopApp", "Windows App")}
+            </a>
+          )}
           <button
             type="button"
             className="site-mobile-link"

@@ -737,6 +737,10 @@ def test_pageviews_session_operations_and_bounded_edits(
             "item_compare": 0,
             "item_compare_slots": 0,
             "overlay_compare": 0,
+            "overlay_price_check": 0,
+            "overlay_craft_upside": 0,
+            "overlay_session": 0,
+            "desktop_login": 0,
         }
         release.set()
         client.get(f"/api/jobs/{submitted.json()['jobId']}/stream").raise_for_status()

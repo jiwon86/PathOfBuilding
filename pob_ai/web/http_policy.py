@@ -56,6 +56,20 @@ _PER_MINUTE = {
 }
 _HASHED_ASSET = re.compile(r"/assets/[^/]+-[A-Za-z0-9_-]{8,}\.[\w.]+$")
 _MOBILE_AGENT = re.compile(r"mobile|android|iphone|ipad|ipod|iemobile", re.I)
+# Windows 데스크톱 네이티브 앱(오버레이 HTTP 클라이언트 및 메인 WebView2 창) 식별용 User-Agent 패턴.
+_DESKTOP_AGENT = re.compile(
+    r"\bPOB-AGENT-Desktop/([0-9A-Za-z._-]{1,32})(?:\s*\((Overlay|MainWindow)\))?",
+    re.I,
+)
+_DESKTOP_SURFACE_MAP = {
+    "overlay": "overlay",
+    "mainwindow": "app",
+}
+_BROWSER_OVERLAY_PATHS = (
+    "/api/overlay/pairing/info",
+    "/api/overlay/pairing/approve",
+    "/api/overlay/auth/start",
+)
 # 검색 엔진·AI·SEO·SNS 미리보기·헤드리스·모니터링·CLI 크롤러 판별용 정규식.
 # 일반 브라우저(Chrome/Safari/Firefox/Whale), 인앱(KAKAOTALK/NAVER(inapp)), CUBOT 기기명 등은 제외한다.
 _BOT_AGENT = re.compile(
@@ -285,9 +299,55 @@ def is_mobile_request(request: Request) -> bool:
     return bool(_MOBILE_AGENT.search(request.headers.get("user-agent", "")))
 
 
+def parse_desktop_client(
+    user_agent: str | None, *, path: str | None = None
+) -> tuple[bool, str | None, str | None]:
+    """User-Agent(및 네이티브 전용 경로 폴백)로 데스크톱 앱 여부·표면('overlay'|'app')·버전을 판별한다."""
+    ua = user_agent if isinstance(user_agent, str) else ""
+    match = _DESKTOP_AGENT.search(ua)
+    if match is not None:
+        version = match.group(1)
+        surface_token = (match.group(2) or "").lower()
+        surface = _DESKTOP_SURFACE_MAP.get(surface_token, "overlay")
+        return True, surface, version
+    if isinstance(path, str):
+        if path.startswith("/api/overlay/") and not path.startswith(
+            _BROWSER_OVERLAY_PATHS
+        ):
+            return True, "overlay", None
+        if path == "/api/auth/desktop/exchange":
+            return True, "app", None
+    return False, None, None
+
+
+def resolve_desktop_client(request: Request) -> tuple[bool, str | None, str | None]:
+    """요청 헤더와 경로로 데스크톱 앱 여부·표면·버전을 추출한다."""
+    ua = request.headers.get("user-agent", "")
+    # Origin/Sec-Fetch가 붙은 일반 브라우저 요청에는 경로 기반 폴백을 적용하지 않는다.
+    has_browser_markers = "origin" in request.headers or any(
+        k.startswith("sec-fetch-") for k in request.headers
+    )
+    return parse_desktop_client(
+        ua, path=None if has_browser_markers else request.url.path
+    )
+
+
+def resolve_client_kind(request: Request) -> tuple[str, str | None]:
+    """요청 클라이언트를 'desktop_overlay' | 'desktop_app' | 'mobile' | 'web'과 앱 버전으로 분류한다."""
+    is_desktop, surface, version = resolve_desktop_client(request)
+    if is_desktop:
+        return ("desktop_app" if surface == "app" else "desktop_overlay"), version
+    if is_mobile_request(request):
+        return "mobile", None
+    return "web", None
+
+
 def is_bot_user_agent(user_agent: str | None) -> bool:
     """알려진 검색·AI·SEO·SNS 미리보기·스크래퍼 크롤러 User-Agent 여부를 반환한다."""
     if not isinstance(user_agent, str) or not user_agent.strip():
+        return False
+    # 자사 Windows 데스크톱 앱은 봇으로 오탐지하지 않는다.
+    if _DESKTOP_AGENT.search(user_agent):
         return False
     return bool(_BOT_AGENT.search(user_agent))
 
@@ -394,6 +454,10 @@ class UsageMetrics:
                     and scope["path"].startswith("/api/sessions/")
                 )
                 bot = is_bot_request(request)
+                is_desktop, desktop_surface, desktop_version = resolve_desktop_client(
+                    request
+                )
+                mobile = False if is_desktop else is_mobile_request(request)
                 # 429·5xx는 크롤러 요청이라도 서버 장애·제한 지표로 유지하고,
                 # 정상 트래픽은 크롤러를 인간 통계(UV/PV/국가/모바일)에서 분리해 bot_hits에만 남긴다.
                 if (
@@ -405,7 +469,7 @@ class UsageMetrics:
                         await asyncio.to_thread(
                             self.store.record,
                             peer=self.limits.peer(request),
-                            mobile=is_mobile_request(request),
+                            mobile=mobile,
                             pageview=pageview,
                             feature=feature if success else None,
                             game=game if success else None,
@@ -418,6 +482,9 @@ class UsageMetrics:
                             translate_busy=getattr(
                                 request.state, "analytics_translate_busy", False
                             ),
+                            desktop=is_desktop,
+                            desktop_surface=desktop_surface,
+                            desktop_version=desktop_version,
                         )
                     except (sqlite3.Error, OSError, ValueError):
                         # Telemetry failure must not change an already committed build operation.
@@ -512,6 +579,8 @@ class UsageMetrics:
                         cand_sid = sid_match.group(1)
                         if cand_sid not in ("import", "new"):
                             inferred_sid = cand_sid
+                    client_kind, app_version = resolve_client_kind(request)
+                    err_mobile = client_kind == "mobile"
                     try:
                         await asyncio.to_thread(
                             self.store.record_error_log,
@@ -524,7 +593,9 @@ class UsageMetrics:
                             game=meta.get("game") or usage_game or inferred_game,
                             feature=meta.get("feature") or usage_feature,
                             country=self.limits.country(request),
-                            mobile=is_mobile_request(request),
+                            mobile=err_mobile,
+                            client_kind=client_kind,
+                            app_version=app_version,
                             session_id=meta.get("session_id") or inferred_sid,
                             message=message,
                             detail=detail if isinstance(detail, dict) else None,
@@ -548,6 +619,8 @@ _GUIDE_LAYOUT_API = re.compile(r"/api/guides/[^/]+/tree-layout/[^/]+")
 GUIDE_LAYOUT_CACHE_CONTROL = "private, no-cache"
 ITEM_ICON_LOOKUP_CACHE_CONTROL = "public, max-age=3600"
 ECONOMY_LEAGUES_CACHE_CONTROL = "public, max-age=300"
+DESKTOP_LATEST_CACHE_CONTROL = "public, max-age=60, must-revalidate"
+DESKTOP_BINARY_CACHE_CONTROL = "public, max-age=86400, immutable"
 
 
 class PublicCacheHeaders:
@@ -576,6 +649,10 @@ class PublicCacheHeaders:
                     ):
                         # 트리 매니페스트 스키마 변경이 CDN 24시간 캐시에 묶이지 않도록 5분으로 제한한다.
                         policy = "public, max-age=300, stale-while-revalidate=86400"
+                    elif path == "/desktop/latest.json":
+                        policy = DESKTOP_LATEST_CACHE_CONTROL
+                    elif path.startswith("/desktop/releases/"):
+                        policy = DESKTOP_BINARY_CACHE_CONTROL
                     elif (
                         path == "/og-card.png"
                         or path.startswith("/showcase/")

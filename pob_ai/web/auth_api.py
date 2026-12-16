@@ -411,7 +411,7 @@ class GoogleAuthController:
             return _oauth_error("suspended", saved_state)
         # 기기 위임은 기존 브라우저 계정이나 게스트 빌드의 소유권을 바꾸지 않는다.
         if saved_state.overlay is not None:
-            if saved_state.overlay.desktop_web:
+            if saved_state.overlay.desktop_web or saved_state.overlay.passive_access:
                 confirmation = await asyncio.to_thread(
                     self.store.overlay.begin_consent,
                     user.user_id,
@@ -425,6 +425,8 @@ class GoogleAuthController:
                     is_admin=user.is_admin,
                     confirmation=confirmation,
                     port=saved_state.overlay.port,
+                    desktop_web=saved_state.overlay.desktop_web,
+                    passive_access=saved_state.overlay.passive_access,
                 )
             code = await asyncio.to_thread(
                 self.store.overlay.issue_auth_code, user.user_id, saved_state.overlay

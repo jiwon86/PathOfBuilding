@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-get-passive-guide"
+description = "Enables the overlay_get_passive_guide command without any pre-configured scope."
+commands.allow = ["overlay_get_passive_guide"]
+
+[[permission]]
+identifier = "deny-overlay-get-passive-guide"
+description = "Denies the overlay_get_passive_guide command without any pre-configured scope."
+commands.deny = ["overlay_get_passive_guide"]

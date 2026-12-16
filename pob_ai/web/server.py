@@ -77,6 +77,11 @@ from .config_i18n import config_translations
 from .config_korean_tooltip_templates import korean_config_tooltip
 from .db_seo import DbSeoService
 from .db_store import DbCategory, DbStore, DbUnavailableError, InvalidDbIdError
+from .desktop_releases import (
+    DesktopReleaseStore,
+    default_desktop_releases_dir,
+    desktop_release_routes,
+)
 from .economy_service import EconomyService
 from .feedback_api import feedback_route
 from .feedback import FeedbackStore
@@ -94,6 +99,7 @@ from .http_policy import (
     is_bot_request,
     is_mobile_request,
     read_json_body,
+    resolve_desktop_client,
     same_origin,
 )
 from .i18n_bundle import (
@@ -1037,6 +1043,7 @@ def create_app(
     analytics = AnalyticsStore(data_dir)
     inbox = FeedbackStore(data_dir)
     auth_store = AuthStore(data_dir)
+    desktop_releases = DesktopReleaseStore(default_desktop_releases_dir(data_dir))
     limits = ClientLimits(public_mode=public_mode, trusted_proxies=trusted_proxies)
     comparisons = ItemComparisonBudget(worker_limit())
     empty_weapon_swap_tracker = EmptyWeaponSwapTracker()
@@ -1119,7 +1126,7 @@ def create_app(
     # Coalesce cold league requests before they occupy the shared thread pool.
     league_requests = {game: asyncio.Lock() for game in ("poe1", "poe2")}
     clipboard = ItemClipboardNormalizer(bundle, static_db)
-    overlay = OverlayApi(auth, sessions, limits, clipboard, comparisons)
+    overlay = OverlayApi(auth, sessions, limits, clipboard, comparisons, bundle=bundle)
     dist = ui_dist_dir or DEFAULT_UI_DIST
 
     def _attach_owner_cookie(
@@ -1450,6 +1457,9 @@ def create_app(
             )
         except ValueError as exc:
             return _error_response(str(exc))
+        # 데스크톱 앱에서 직접 호출한 시세 조회만 오버레이 시세 기능 집계에 반영한다.
+        if resolve_desktop_client(request)[0]:
+            request.state.usage_event = ("overlay_price_check", game)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     async def _db_game_blob_response(
@@ -2179,7 +2189,11 @@ def create_app(
     async def export_poe2_build_ep(request: Request) -> JSONResponse:
         try:
             session = await asyncio.to_thread(sessions.get, request.path_params["sid"])
-            result = await asyncio.to_thread(sessions.export_poe2_build, session)
+            raw_lang = (request.query_params.get("lang") or "en").strip().lower()
+            lang = raw_lang if raw_lang in ("ko", "en", "ja") else "en"
+            result = await asyncio.to_thread(
+                sessions.export_poe2_build, session, lang=lang
+            )
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         except KeyError:
             return _session_not_found_response()
@@ -3766,6 +3780,7 @@ def create_app(
     routes: list[Any] = [
         Route("/api/health", health, methods=["GET"]),
         *legal_routes(),
+        *desktop_release_routes(desktop_releases),
         feedback_route(inbox, limits),
         *auth.routes(),
         *overlay.routes(),
@@ -3994,7 +4009,9 @@ def create_app(
                         )
                     return FileResponse(asset)
                 return Response(status_code=404)
-            if path == "api" or path.startswith(("api/", "assets/", "showcase/")):
+            if path == "api" or path.startswith(
+                ("api/", "assets/", "showcase/", "desktop/")
+            ):
                 request.state.unknown_api_route = True
                 return _error_response("경로를 찾을 수 없습니다", 404)
             share = path.startswith("b/") and path.count("/") == 1 and len(path) > 2
@@ -4003,7 +4020,9 @@ def create_app(
                 path.startswith("g/") and path.count("/") == 1 and len(path) > 2
             )
             guide_page = path == "guides" or path.startswith("guides/") or guide_detail
-            if request.method == "GET" and (not path or share or db_page or guide_page):
+            if request.method == "GET" and (
+                path in {"", "download"} or share or db_page or guide_page
+            ):
                 request.state.pageview = True
             page_lang = db_seo.resolve_lang(request.query_params.get("lang"))
             if share:
@@ -4018,7 +4037,7 @@ def create_app(
                 )
                 if page is not None:
                     return page
-            if db_page or path == "guides":
+            if db_page or path in {"guides", "download"}:
                 page = await asyncio.to_thread(
                     db_seo.render_page, dist / "index.html", "/" + path, page_lang
                 )

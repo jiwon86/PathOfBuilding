@@ -72,6 +72,8 @@ interface Props {
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
   onUpdateConfig?: (body: { values: Record<string, unknown> }) => Promise<unknown> | void;
+  onExportBuildPlanner?: () => void;
+  exportingBuildFile?: boolean;
   treeSyncStatus?: TreeSyncStatus;
   pickNodeMode?: boolean;
   onPickNode?: (node: TreeLayoutNode) => void;
@@ -107,6 +109,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
   onSelectPreset,
   onOpenPresetManager,
   onUpdateConfig,
+  onExportBuildPlanner,
+  exportingBuildFile,
   treeSyncStatus,
   pickNodeMode,
   onPickNode,
@@ -188,6 +192,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
           onOpenPresetManager={onOpenPresetManager}
           configValues={state.config?.values}
           onUpdateConfig={onUpdateConfig}
+          onExportBuildPlanner={onExportBuildPlanner}
+          exportingBuildFile={exportingBuildFile}
           treeSyncStatus={treeSyncStatus}
           pickNodeMode={pickNodeMode}
           onPickNode={onPickNode}

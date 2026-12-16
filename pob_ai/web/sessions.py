@@ -1104,14 +1104,20 @@ class WebSessionManager:
             state["importNotice"] = {"kind": "poe2_build_planner", **report_box}
         return state
 
-    def export_poe2_build(self, session: WebSession) -> dict[str, Any]:
+    def export_poe2_build(
+        self,
+        session: WebSession,
+        *,
+        lang: str | None = None,
+        revalidate: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         """활성 PoE 2 세션을 인게임 Build Planner(`.build` JSON)로 내보낸다."""
         if session.game != "poe2":
             raise ValueError(
                 "PoE 2 Build Planner (.build) 내보내기는 PoE 2 빌드에서만 지원됩니다"
             )
-        with self.use_engine(session) as engine:
-            return engine.export_poe2_build(name=session.name)
+        with self.use_engine(session, revalidate=revalidate) as engine:
+            return engine.export_poe2_build(name=session.name, lang=lang)
 
     def fork_session_state(
         self,

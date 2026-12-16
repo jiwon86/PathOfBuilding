@@ -522,13 +522,69 @@ commands["build.export_poe2_build"] = function(params)
 		skillSetId = current.skillsTab and current.skillsTab.activeSkillSetId or 1,
 		itemSetId = current.itemsTab and current.itemsTab.activeItemSetId or 1,
 	}
-	local jsonText, err = BuildExportPoE2.Export(current, metadata, selection)
+	local lang = support.optional(params, "lang", "string") or "en"
+	if lang ~= "ko" and lang ~= "ja" then
+		lang = "en"
+	end
+	local attrLabels = {
+		ko = { Strength = "힘", Dexterity = "민첩", Intelligence = "지능" },
+		ja = { Strength = "筋力", Dexterity = "器用さ", Intelligence = "知性" },
+	}
+	local function formatAttributeHint(dn)
+		if lang == "ko" then
+			return "권장 능력치: " .. (attrLabels.ko[dn] or dn)
+		elseif lang == "ja" then
+			return "推奨ステータス: " .. (attrLabels.ja[dn] or dn)
+		end
+		return "Recommended attribute: " .. dn
+	end
+	local function formatWeaponSet3Warning()
+		if lang == "ko" then
+			return "무기 세트 III 패시브가 포함되어 있습니다. PoE 2 인게임 빌드 플래너 버전에 따라 표시가 다를 수 있습니다."
+		elseif lang == "ja" then
+			return "武器セット III のパッシブが含まれています。PoE 2 ゲーム内ビルドプランナーの仕様により表示が異なる場合があります。"
+		end
+		return "The in-game planner may not display passives assigned to weapon set III."
+	end
+	-- 같은 stringId를 가진 노드가 있으므로 직렬화 전에 숫자 ID별 메모를 보강한다.
+	-- 편집 중인 빌드나 작성자의 원본 메모는 바꾸지 않는다.
+	local spec = BuildExportPoE2.ResolveSelection(current, selection)
+	local notes = setmetatable({ }, { __index = spec.nodeNotes or { } })
+	for id, node in pairs(spec.allocNodes) do
+		if node.isAttribute and node.dn and node.dn ~= "" then
+			local hint = formatAttributeHint(node.dn)
+			local original = notes[id] or ""
+			if original:sub(-#hint) ~= hint then
+				notes[id] = original ~= "" and (original .. "\n" .. hint) or hint
+			end
+		end
+	end
+	local exportSpec = setmetatable({ nodeNotes = notes }, { __index = spec })
+	local source = {
+		treeTab = { specList = { [selection.specIndex] = exportSpec } },
+		skillsTab = current.skillsTab, itemsTab = current.itemsTab, buildName = current.buildName,
+	}
+	local root = BuildExportPoE2.BuildTable(source, metadata, selection)
+	local warnings = support.array()
+	for _, passive in ipairs(root.passives) do
+		if passive.weapon_set == 3 then
+			warnings[1] = support.object({
+				code = "weapon_set_3_experimental",
+				message = formatWeaponSet3Warning(),
+			})
+			break
+		end
+	end
+	local jsonText, err = require("dkjson").encode(root, { indent = true, level = 0 })
 	if not jsonText then
 		support.fail("internal", tostring(err or "failed to export .build JSON"))
 	end
 	local fullPath = BuildExportPoE2.BuildPath(buildName, current.spec and current.spec.treeVersion, "")
 	local filename = fullPath:match("([^/\\]+)$") or "pob_build.build"
-	return support.object({ json = jsonText, filename = filename })
+	return support.object({
+		json = jsonText, filename = filename, nodeCount = #root.passives,
+		warnings = warnings, buildName = root.name, treeVersion = spec.treeVersion,
+	})
 end
 
 -- GGG Build Planner 마크업(<rgb(...)>{...}, <b>{...})에서 평문 첫 줄을 추출한다.

@@ -2,15 +2,24 @@
 // 장기 기기 Bearer 토큰은 Rust 내부 메모리·DPAPI에만 머물며 JS로 절대 전달되지 않는다.
 
 mod affixes;
+mod passive;
+
+pub(crate) use passive::PassiveGuidePayload;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use url::Url;
+
+pub(super) const OVERLAY_USER_AGENT: &str = concat!(
+    "POB-AGENT-Desktop/",
+    env!("CARGO_PKG_VERSION"),
+    " (Overlay)"
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +155,7 @@ pub struct OverlayApiClient {
 impl OverlayApiClient {
     pub fn new(origin: String) -> Result<Self, String> {
         let http = Client::builder()
+            .user_agent(OVERLAY_USER_AGENT)
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())
@@ -179,7 +189,6 @@ impl OverlayApiClient {
             .post(url)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .json(&json!({
                 "code": code,
                 "codeVerifier": code_verifier,
@@ -219,7 +228,6 @@ impl OverlayApiClient {
             .post(url)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .json(&json!({
                 "code": code,
                 "codeVerifier": code_verifier,
@@ -254,7 +262,6 @@ impl OverlayApiClient {
             .post(url)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .json(&json!({
                 "deviceName": device_name,
                 "appVersion": env!("CARGO_PKG_VERSION"),
@@ -280,7 +287,6 @@ impl OverlayApiClient {
             .post(url)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .json(&json!({ "deviceCode": device_code }))
             .send()
             .await
@@ -334,7 +340,6 @@ impl OverlayApiClient {
             .get(url)
             .header(ACCEPT, "application/json")
             .header(AUTHORIZATION, format!("Bearer {device_token}"))
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .send()
             .await
             .map_err(|e| format!("연결 상태 조회 실패: {e}"))?;
@@ -365,7 +370,6 @@ impl OverlayApiClient {
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
             .header(AUTHORIZATION, format!("Bearer {device_token}"))
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .json(&json!({ "sessionId": opaque_session_id }))
             .send()
             .await
@@ -388,7 +392,6 @@ impl OverlayApiClient {
             .post(url)
             .header(ACCEPT, "application/json")
             .header(AUTHORIZATION, format!("Bearer {device_token}"))
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .send()
             .await;
         Ok(())
@@ -407,7 +410,6 @@ impl OverlayApiClient {
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
             .header(AUTHORIZATION, format!("Bearer {device_token}"))
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             // 계약상 slots·sessionId·noInputCache:false 는 전송 금지
             .json(&json!({
                 "raw": raw,
@@ -501,7 +503,6 @@ impl OverlayApiClient {
             .http
             .get(url)
             .header(ACCEPT, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .send()
             .await
             .map_err(|e| format!("참고 시세 조회 실패: {e}"))?;
@@ -524,7 +525,6 @@ impl OverlayApiClient {
             .http
             .get(url)
             .header(ACCEPT, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .send()
             .await
             .map_err(|e| format!("활성 리그 조회 실패: {e}"))?;
@@ -570,7 +570,6 @@ impl OverlayApiClient {
             .http
             .get(url)
             .header(ACCEPT, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .send()
             .await
             .map_err(|e| format!("아이템 이미지 경로 조회 실패: {e}"))?;
@@ -599,7 +598,6 @@ impl OverlayApiClient {
         let img_resp = self
             .http
             .get(img_url)
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .send()
             .await
             .map_err(|e| format!("아이템 이미지 다운로드 실패: {e}"))?;
@@ -640,7 +638,6 @@ impl OverlayApiClient {
             .http
             .post(url)
             .header(ACCEPT, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .json(&json!({ "game": game, "league": league, "raw": raw, "lang": lang }))
             .send()
             .await
@@ -679,7 +676,6 @@ impl OverlayApiClient {
             .post(url)
             .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .json(&json!({ "game": game, "raw": raw }))
             .send()
             .await

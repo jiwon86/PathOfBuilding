@@ -3,7 +3,7 @@
 // 기존 2,100+ 호출부의 t(ko, en) 인터페이스를 100% 하위 호환으로 유지한다.
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { PoeAstrolabeLangIcon } from "./components/PoeIcons";
+import { LanguageDropdown } from "./components/LanguageDropdown";
 import { EN_COMMON_MESSAGES } from "./locales/en/common";
 import { KO_COMMON_MESSAGES } from "./locales/ko/common";
 import {
@@ -185,25 +185,32 @@ export function useI18n(): I18nContextValue {
   return useContext(I18nContext);
 }
 
-export const LangToggle: React.FC = () => {
+export interface LangToggleProps {
+  compact?: boolean;
+  align?: "left" | "right";
+  placement?: "down" | "up";
+  className?: string;
+}
+
+export const LangToggle: React.FC<LangToggleProps> = ({
+  compact = false,
+  align = "right",
+  placement = "down",
+  className,
+}) => {
   const { lang, setLang, tKey } = useI18n();
   const enabledLocales = useMemo(() => listEnabledLocales("ui"), []);
-  const switcherLabel = tKey("lang.switcher.aria", "Language switcher");
-  const ariaLabel = `${switcherLabel} (${enabledLocales.map((s) => s.shortLabel).join(" / ")})`;
+  const ariaLabel = tKey("lang.switcher.aria", "Language switcher");
   return (
-    <div className="lang-toggle" role="group" aria-label={ariaLabel}>
-      <PoeAstrolabeLangIcon size={13} className="lang-toggle-icon" />
-      {enabledLocales.map((spec) => (
-        <button
-          key={spec.code}
-          type="button"
-          className={`lang-btn ${lang === spec.code ? "active" : ""}`}
-          aria-pressed={lang === spec.code}
-          onClick={() => setLang(spec.code)}
-        >
-          {spec.shortLabel}
-        </button>
-      ))}
-    </div>
+    <LanguageDropdown
+      value={lang}
+      options={enabledLocales}
+      onChange={setLang}
+      ariaLabel={ariaLabel}
+      compact={compact}
+      align={align}
+      placement={placement}
+      className={className}
+    />
   );
 };

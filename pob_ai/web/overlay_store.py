@@ -48,6 +48,7 @@ class OverlayLogin:
     device_name: str
     app_version: str | None
     desktop_web: bool = False
+    passive_access: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,7 @@ class OverlayDevice:
     last_used_at: float
     expires_at: float
     user: UserRecord
+    passive_access: bool = False
 
 
 def _expired_code() -> OverlayError:
@@ -79,7 +81,7 @@ def _invalid_token() -> OverlayError:
 
 _DEVICE_QUERY = """
     SELECT u.*, d.token_id, d.device_name, d.session_id, d.created_at AS paired_at,
-           d.last_used_at, d.expires_at
+           d.last_used_at, d.expires_at, d.passive_access
     FROM overlay_devices AS d JOIN users AS u ON u.user_id = d.user_id
     WHERE u.status = 'active' AND d.expires_at > ?
 """
@@ -192,6 +194,23 @@ class OverlayStore:
         db.execute(
             "CREATE INDEX IF NOT EXISTS idx_overlay_device_user ON overlay_devices(user_id, last_used_at DESC)"
         )
+        # 배포 전 승인한 기기와 아직 교환되지 않은 코드는 비교 권한만 유지한다.
+        for table in (
+            "overlay_pairings",
+            "desktop_consents",
+            "overlay_auth_codes",
+            "overlay_devices",
+        ):
+            columns = {col["name"] for col in db.execute(f"PRAGMA table_info({table})")}
+            if "passive_access" not in columns:
+                db.execute(
+                    f"ALTER TABLE {table} ADD COLUMN passive_access INTEGER NOT NULL DEFAULT 0"
+                )
+            if table == "desktop_consents" and "desktop_web" not in columns:
+                # 기존 확인 요청은 전부 데스크톱 웹 로그인이었다.
+                db.execute(
+                    "ALTER TABLE desktop_consents ADD COLUMN desktop_web INTEGER NOT NULL DEFAULT 1"
+                )
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS desktop_web_tickets (
@@ -264,7 +283,14 @@ class OverlayStore:
                 "expiresAt": row["expires_at"],
             }
 
-    def decide(self, user_code: str, user_id: str, session_id: str | None) -> None:
+    def decide(
+        self,
+        user_code: str,
+        user_id: str,
+        session_id: str | None,
+        *,
+        passive_access: bool = False,
+    ) -> None:
         with self._write() as db:
             _, row = self._pairing(db, user_code)
             if row["status"] != "pending":
@@ -281,13 +307,14 @@ class OverlayStore:
                 )
             db.execute(
                 """
-                UPDATE overlay_pairings SET status = ?, user_id = ?, session_id = ?
+                UPDATE overlay_pairings SET status = ?, user_id = ?, session_id = ?, passive_access = ?
                 WHERE device_code_hash = ?
                 """,
                 (
                     "approved" if session_id is not None else "denied",
                     user_id,
                     session_id,
+                    passive_access,
                     row["device_code_hash"],
                 ),
             )
@@ -339,12 +366,19 @@ class OverlayStore:
             )
             if not consumed.rowcount:
                 raise _expired_code()
-            return self._issue_device(db, user_id, row["device_name"], session_id, now)
+            return self._issue_device(
+                db,
+                user_id,
+                row["device_name"],
+                session_id,
+                now,
+                passive_access=bool(row["passive_access"]),
+            )
 
     def begin_consent(
         self, user_id: str, login: OverlayLogin, cookie: str
     ) -> str | None:
-        if not login.desktop_web:
+        if not (login.desktop_web or login.passive_access):
             raise _invalid_grant()
         confirmation = secrets.token_urlsafe(32)
         with self._write() as db:
@@ -354,8 +388,8 @@ class OverlayStore:
                 """
                 INSERT INTO desktop_consents
                     (confirmation_hash, cookie_hash, user_id, port, client_state, code_challenge,
-                     device_name, app_version, expires_at)
-                SELECT ?, ?, user_id, ?, ?, ?, ?, ?, ? FROM users WHERE user_id = ? AND status = 'active'
+                     device_name, app_version, expires_at, desktop_web, passive_access)
+                SELECT ?, ?, user_id, ?, ?, ?, ?, ?, ?, ?, ? FROM users WHERE user_id = ? AND status = 'active'
                 """,
                 (
                     self._hash(confirmation),
@@ -366,6 +400,8 @@ class OverlayStore:
                     login.device_name,
                     login.app_version,
                     now + _CONSENT_SECONDS,
+                    login.desktop_web,
+                    login.passive_access,
                     user_id,
                 ),
             )
@@ -391,13 +427,14 @@ class OverlayStore:
                 code_challenge=row["code_challenge"],
                 device_name=row["device_name"],
                 app_version=row["app_version"],
-                desktop_web=True,
+                desktop_web=bool(row["desktop_web"]),
+                passive_access=bool(row["passive_access"]),
             )
             code = self._insert_code(db, row["user_id"], login) if approve else None
             return login, code
 
     def issue_auth_code(self, user_id: str, login: OverlayLogin) -> str | None:
-        if login.desktop_web:
+        if login.desktop_web or login.passive_access:
             raise _invalid_grant()
         with self._write() as db:
             return self._insert_code(db, user_id, login)
@@ -411,8 +448,8 @@ class OverlayStore:
         issued = db.execute(
             """
             INSERT INTO overlay_auth_codes
-                (code_hash, user_id, code_challenge, device_name, app_version, expires_at, desktop_web)
-            SELECT ?, user_id, ?, ?, ?, ?, ? FROM users WHERE user_id = ? AND status = 'active'
+                (code_hash, user_id, code_challenge, device_name, app_version, expires_at, desktop_web, passive_access)
+            SELECT ?, user_id, ?, ?, ?, ?, ?, ? FROM users WHERE user_id = ? AND status = 'active'
             """,
             (
                 self._hash(code),
@@ -421,6 +458,7 @@ class OverlayStore:
                 login.app_version,
                 now + _AUTH_CODE_SECONDS,
                 login.desktop_web,
+                login.passive_access,
                 user_id,
             ),
         )
@@ -475,7 +513,12 @@ class OverlayStore:
             if not consumed.rowcount:
                 raise _invalid_grant()
             token, device = self._issue_device(
-                db, user_id, row["device_name"], session_id, now
+                db,
+                user_id,
+                row["device_name"],
+                session_id,
+                now,
+                passive_access=bool(row["passive_access"]),
             )
             ticket = None
             if desktop_web:
@@ -526,6 +569,8 @@ class OverlayStore:
         device_name: str,
         session_id: str | None,
         now: float,
+        *,
+        passive_access: bool,
     ) -> tuple[str, OverlayDevice]:
         token = secrets.token_urlsafe(32)
         token_hash = self._hash(token)
@@ -533,8 +578,8 @@ class OverlayStore:
         db.execute(
             """
             INSERT INTO overlay_devices
-                (token_hash, token_id, user_id, device_name, session_id, created_at, last_used_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (token_hash, token_id, user_id, device_name, session_id, created_at, last_used_at, expires_at, passive_access)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 token_hash,
@@ -545,6 +590,7 @@ class OverlayStore:
                 now,
                 now,
                 now + _TOKEN_SECONDS,
+                passive_access,
             ),
         )
         return token, self._lookup(db, token_hash, now)
@@ -558,6 +604,7 @@ class OverlayStore:
             last_used_at=row["last_used_at"],
             expires_at=row["expires_at"],
             user=self._user_from_row(row),
+            passive_access=bool(row["passive_access"]),
         )
 
     def _lookup(self, db: sqlite3.Connection, digest: str, now: float) -> OverlayDevice:
@@ -600,6 +647,33 @@ class OverlayStore:
                 (time.time(), user_id),
             )
             return [self._device(row) for row in rows]
+
+    def device_activity_stats(self, now: float | None = None) -> dict[str, int]:
+        """만료되지 않은 활성 계정의 데스크톱 연결 기기 총수 및 24시간·7일 활성 기기 수를 반환한다."""
+        stamp = time.time() if now is None else now
+        with self._read() as db:
+            row = db.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       COUNT(*) FILTER (WHERE d.last_used_at >= ?) AS active24h,
+                       COUNT(*) FILTER (WHERE d.last_used_at >= ?) AS active7d
+                FROM overlay_devices AS d
+                JOIN users AS u ON u.user_id = d.user_id
+                WHERE u.status = 'active' AND d.expires_at > ?
+                """,
+                (stamp - 24 * 3600, stamp - 7 * 24 * 3600, stamp),
+            ).fetchone()
+        if row is None:
+            return {
+                "pairedDevicesTotal": 0,
+                "pairedDevicesActive24h": 0,
+                "pairedDevicesActive7d": 0,
+            }
+        return {
+            "pairedDevicesTotal": int(row["total"] or 0),
+            "pairedDevicesActive24h": int(row["active24h"] or 0),
+            "pairedDevicesActive7d": int(row["active7d"] or 0),
+        }
 
     @staticmethod
     def revoke_all(db: sqlite3.Connection, user_id: str) -> bool:

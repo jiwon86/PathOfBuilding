@@ -8,6 +8,7 @@ from xml.etree import ElementTree as ET
 
 from starlette.testclient import TestClient
 
+from pob_ai.web.admin_analytics import AnalyticsStore
 from pob_ai.web.build_db_bundle import build_bundles
 from pob_ai.web.db_store import LOCAL_DB_BUNDLE_DIR
 from pob_ai.web.server import create_app
@@ -60,6 +61,47 @@ def _ensure_bundle(tmp_path: Path) -> Path:
     out = tmp_path / "db_bundle"
     build_bundles(out, include_icons=False)
     return out
+
+
+def test_download_spa_metadata_and_pageviews(tmp_path: Path) -> None:
+    sessions = tmp_path / "sessions"
+    app = create_app(
+        ui_dist_dir=_make_dist(tmp_path),
+        session_store_dir=sessions,
+        engine_factory=_forbid_engine,
+        db_bundle_dir=tmp_path / "empty_db",
+        public_mode=True,
+    )
+    url = "https://pobagent.com/download"
+    with TestClient(app) as client:
+        for lang, locale, title, description in (
+            ("en", "en_US", "Download", "item prices"),
+            ("ko", "ko_KR", "다운로드", "아이템 시세"),
+            ("ja", "ja_JP", "ダウンロード", "アイテムの相場"),
+        ):
+            page = client.get("/download", params={"lang": lang, "ref": "preview"})
+            assert page.status_code == 200
+            html = page.text
+            canonical = url if lang == "en" else f"{url}?lang={lang}"
+            assert f'<html lang="{lang}">' in html
+            page_title = html.partition("<title>")[2].partition("</title>")[0]
+            page_desc = html.partition('name="description" content="')[2].split('"', 1)[
+                0
+            ]
+            assert title in page_title and "Windows" in page_title
+            assert description in page_desc
+            assert f'property="og:title" content="{page_title}"' in html
+            assert f'property="og:description" content="{page_desc}"' in html
+            assert html.count('rel="canonical"') == html.count('property="og:url"') == 1
+            assert f'rel="canonical" href="{canonical}"' in html
+            assert f'property="og:url" content="{canonical}"' in html
+            assert f'property="og:locale" content="{locale}"' in html
+            assert f'hreflang="ja" href="{url}?lang=ja"' in html
+            assert f'hreflang="x-default" href="{url}"' in html
+            assert 'src="/src/main.tsx"' in html
+        assert client.head("/download").status_code == 200
+        assert f'rel="canonical" href="{url}"' in client.get("/download").text
+    assert AnalyticsStore(sessions).overview()["summary"]["pv24h"] == 4
 
 
 def test_dynamic_sitemaps_and_robots_allow_db(tmp_path: Path) -> None:

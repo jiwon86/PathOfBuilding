@@ -1,7 +1,7 @@
 use super::OverlayApiClient;
 use crate::security::DEFAULT_PROD_ORIGIN;
 use flate2::read::GzDecoder;
-use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, USER_AGENT};
+use reqwest::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -151,7 +151,6 @@ impl OverlayApiClient {
             .get(url)
             .header(ACCEPT, "application/json")
             .header(ACCEPT_ENCODING, "gzip")
-            .header(USER_AGENT, "POB-AGENT-Desktop/0.1.0")
             .send()
             .await
             .map_err(|e| format!("접사 사전 조회 실패: {e}"))?;
@@ -231,12 +230,25 @@ mod tests {
                 let mut lines = BufReader::new(&mut socket).lines();
                 let path = format!("GET /api/db/{game}/affixes HTTP/1.1");
                 assert_eq!(lines.next_line().await.unwrap().unwrap(), path);
+                let mut user_agents = Vec::new();
                 while let Some(line) = lines.next_line().await.unwrap() {
                     if line.is_empty() {
                         break;
                     }
                     assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("user-agent") {
+                            user_agents.push(value.trim().to_owned());
+                        }
+                    }
                 }
+                assert_eq!(
+                    user_agents,
+                    [format!(
+                        "POB-AGENT-Desktop/{} (Overlay)",
+                        env!("CARGO_PKG_VERSION")
+                    )]
+                );
                 let mut body = serde_json::to_vec(&affixes(game)).unwrap();
                 let mut headers = String::from("HTTP/1.1 200 OK\r\nConnection: close\r\n");
                 if game == "poe2" {

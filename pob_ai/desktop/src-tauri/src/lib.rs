@@ -1,20 +1,27 @@
 // POB AGENT Desktop & Overlay Tauri 2 런타임 코어:
 // - 시작 시 중앙 POB AGENT 썸네일 스플래시 애니메이션 후 시스템 트레이로 자동 이동
 // - 사용자 커스텀 전역 단축키(기본 Ctrl+D): 게임 포커스 상태에서 Ctrl+Alt+C(폴백 Ctrl+C) 자동 복사 후 파싱·표시
-// - 지정 창("overlay") 전용 emit_to 전달 및 매 커맨드 호출 창 라벨 검증
+// - 로컬 overlay / tree_hud 창별 이벤트와 커맨드 접근 권한 분리
 // - 원격 앱 창("main")은 capability 0 + 내비게이션 가드(시스템 브라우저 RFC 8252 OAuth + 1회용 HttpOnly 쿠키 세션 승계)
 
 mod api_client;
+mod build_planner;
+mod diagnostics;
 mod hotkey;
 mod loopback_auth;
+mod passive_hud;
 mod security;
+mod settings;
+mod shortcuts;
 mod trade_client;
+mod updater;
+mod window_bounds;
 
 use api_client::{OverlayApiClient, OverlayCompareOutcome, PairedBuildSummary, PairingTokenPoll};
 use hotkey::{
-    focus_poe_window_under_cursor_if_needed, is_current_process_elevated,
-    is_foreground_our_process, is_poe_running_elevated, launch_self_as_admin, parse_hotkey_string,
-    synthesize_poe_copy_and_wait, CopySynthResult, HotkeySettingsStore, DEFAULT_HOTKEY_TEXT,
+    clipboard_sequence, focus_poe_window_under_cursor_if_needed, is_current_process_elevated,
+    is_foreground_our_process, is_poe_running_elevated, launch_self_as_admin, running_game,
+    synthesize_poe_copy_and_wait, CopySynthResult,
 };
 use loopback_auth::{
     bind_loopback_listener, build_desktop_redeem_cookie, build_desktop_web_login_url,
@@ -27,8 +34,11 @@ use security::{
     build_verified_pairing_url, is_allowed_main_webview_url, resolve_api_origin,
     validate_poe_clipboard, DeviceTokenStore,
 };
+use passive_hud::{Action as HudAction, HudState, PassiveHud};
 use serde::Serialize;
 use serde_json::Value;
+use settings::{DesktopSettings, OverlayAppSettings, OverlayAppSettingsPatch, SettingsStore};
+use shortcuts::{DesktopState, HotkeyAction};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -40,7 +50,7 @@ use tauri::{
     WebviewWindowBuilder,
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::ShortcutState;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{oneshot, Mutex};
 use trade_client::craft::{CraftUpsideOutcome, CraftUpsideRequest};
@@ -48,8 +58,15 @@ use trade_client::{TradeClient, TradeSearchOutcome, TradeSearchRequest};
 use url::Url;
 
 const OVERLAY_LABEL: &str = "overlay";
+const TREE_HUD_LABEL: &str = "tree_hud";
 const SPLASH_LABEL: &str = "splash";
 const MAIN_LABEL: &str = "main";
+const MAIN_USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ",
+    "Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0 POB-AGENT-Desktop/",
+    env!("CARGO_PKG_VERSION"),
+    " (MainWindow)"
+);
 const TRAY_ID: &str = "pob-agent-tray";
 
 struct PendingPairing {
@@ -73,15 +90,28 @@ struct PendingDesktopRedeem {
     completion_tx: Option<oneshot::Sender<Result<Option<String>, String>>>,
 }
 
+#[derive(Clone)]
+struct TrayItems {
+    overlay: MenuItem<tauri::Wry>,
+    hud: MenuItem<tauri::Wry>,
+    unlock_hud: MenuItem<tauri::Wry>,
+    main: MenuItem<tauri::Wry>,
+    settings: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
+}
+
 pub struct AppState {
     api: OverlayApiClient,
     trade: TradeClient,
     store: DeviceTokenStore,
-    hotkey_store: HotkeySettingsStore,
-    active_hotkey: StdMutex<(Shortcut, String)>,
-    hotkey_paused: AtomicBool,
+    settings_store: SettingsStore,
+    desktop: StdMutex<DesktopState>,
+    shortcut_update: Mutex<()>,
+    hud: PassiveHud,
+    settings_open: AtomicBool,
     capture_in_flight: AtomicBool,
-    tray_show_item: StdMutex<Option<MenuItem<tauri::Wry>>>,
+    main_opening: StdMutex<()>,
+    tray_items: StdMutex<Option<TrayItems>>,
     pending_pairing: Mutex<Option<PendingPairing>>,
     pending_google_login: Mutex<Option<oneshot::Sender<()>>>,
     pending_desktop_redeem: StdMutex<Option<PendingDesktopRedeem>>,
@@ -99,7 +129,17 @@ pub struct GoogleAuthUpdatePayload {
 #[serde(rename_all = "camelCase")]
 pub struct OverlayConnectionState {
     pub api_origin: String,
+    pub app_version: &'static str,
     pub hotkey: String,
+    pub toggle_app_hotkey: String,
+    pub passive_hud_hotkey: String,
+    pub passive_hud_hotkey_conflict: Option<String>,
+    pub passive_hud_visible: bool,
+    pub passive_hud_click_through: bool,
+    pub hotkey_conflict: Option<String>,
+    pub toggle_app_hotkey_conflict: Option<String>,
+    pub running_game: Option<String>,
+    pub settings: OverlayAppSettings,
     pub paired: bool,
     pub user_name: Option<String>,
     pub device_name: Option<String>,
@@ -133,23 +173,33 @@ pub struct ClipboardCapturePayload {
     pub text: Option<String>,
     pub rejected_reason: Option<String>,
     pub elevation_required: bool,
+    pub detected_game: Option<String>,
 }
 
-/// 모든 로컬 커맨드는 반드시 로컬 번들 `overlay` 창에서만 호출할 수 있도록 강제 검증한다.
+fn is_local_bundle(url: &Url) -> bool {
+    matches!((url.scheme(), url.host_str(), url.port()),
+        ("tauri", Some("localhost"), None) | ("http" | "https", Some("tauri.localhost"), None))
+        || (cfg!(debug_assertions)
+            && matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
+            && url.port() == Some(1420))
+}
+
 fn ensure_overlay_window(window: &WebviewWindow) -> Result<(), String> {
     if window.label() != OVERLAY_LABEL {
         return Err("허용되지 않은 창에서의 커맨드 호출입니다.".into());
     }
+    ensure_guide_window(window)
+}
+
+fn ensure_guide_window(window: &WebviewWindow) -> Result<(), String> {
     let current_url = window.url().map_err(|_| "창 출처를 확인할 수 없습니다.")?;
-    let local_ok = match current_url.scheme() {
-        "tauri" => true,
-        "http" | "https" => matches!(
-            current_url.host_str(),
-            Some("tauri.localhost") | Some("localhost") | Some("127.0.0.1")
-        ),
+    let valid_page = match window.label() {
+        OVERLAY_LABEL => matches!(current_url.path(), "/" | "/index.html"),
+        TREE_HUD_LABEL => current_url.path() == "/passive-hud.html",
         _ => false,
     };
-    if !local_ok {
+    if !valid_page || !is_local_bundle(&current_url) {
         return Err("원격 출처에서는 로컬 오버레이 커맨드를 호출할 수 없습니다.".into());
     }
     Ok(())
@@ -162,59 +212,122 @@ fn default_device_name() -> String {
     format!("POB AGENT Overlay ({host})")
 }
 
-fn current_hotkey_text(state: &AppState) -> String {
-    state
-        .active_hotkey
-        .lock()
-        .map(|g| g.1.clone())
-        .unwrap_or_else(|_| DEFAULT_HOTKEY_TEXT.to_string())
+impl AppState {
+    fn desktop(&self) -> std::sync::MutexGuard<'_, DesktopState> {
+        self.desktop.lock().expect("desktop settings lock")
+    }
 }
 
-fn current_hotkey_pair(state: &AppState) -> (Shortcut, String) {
-    state
-        .active_hotkey
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_else(|_| parse_hotkey_string(DEFAULT_HOTKEY_TEXT).expect("default hotkey"))
+struct TrayLabelSet {
+    overlay: String,
+    hud: String,
+    unlock_hud: String,
+    main: String,
+    settings: String,
+    quit: String,
+    tooltip: String,
 }
 
-fn sync_tray_hotkey_labels(app: &AppHandle, state: &AppState, hotkey_text: &str) {
-    if let Ok(guard) = state.tray_show_item.lock() {
-        if let Some(item) = guard.as_ref() {
-            let _ = item.set_text(format!("오버레이 열기 ({hotkey_text})"));
-        }
+fn tray_labels(config: &DesktopSettings) -> TrayLabelSet {
+    let (overlay, main, settings, quit) = match config.settings.lang.as_str() {
+        "en" => ("Open overlay", "Toggle POB AGENT", "Settings", "Quit"),
+        "ja" => (
+            "オーバーレイを開く",
+            "POB AGENT を切り替え",
+            "設定 (Settings)",
+            "終了",
+        ),
+        _ => (
+            "오버레이 열기",
+            "POB AGENT 앱 전환",
+            "설정 (Settings)",
+            "종료",
+        ),
+    };
+    let (hud, unlock) = match config.settings.lang.as_str() {
+        "en" => ("Passive guide HUD", "Unlock passive HUD clicks"),
+        "ja" => ("パッシブガイド HUD", "パッシブ HUD のクリック透過を解除"),
+        _ => ("패시브 가이드 HUD", "패시브 HUD 클릭 통과 해제"),
+    };
+    TrayLabelSet {
+        overlay: format!("{overlay} ({})", config.hotkey),
+        hud: format!("{hud} ({})", config.passive_hud_hotkey),
+        unlock_hud: unlock.into(),
+        main: format!("{main} ({})", config.toggle_app_hotkey),
+        settings: settings.into(),
+        quit: quit.into(),
+        tooltip: format!(
+            "POB AGENT · {} / {} / {}",
+            config.hotkey, config.toggle_app_hotkey, config.passive_hud_hotkey
+        ),
+    }
+}
+
+fn sync_tray_labels(app: &AppHandle, state: &AppState) {
+    let labels = tray_labels(&state.desktop().config);
+    let items = state.tray_items.lock().expect("tray items lock").clone();
+    if let Some(items) = items {
+        let _ = items.overlay.set_text(labels.overlay);
+        let _ = items.hud.set_text(labels.hud);
+        let _ = items.unlock_hud.set_text(labels.unlock_hud);
+        let _ = items.main.set_text(labels.main);
+        let _ = items.settings.set_text(labels.settings);
+        let _ = items.quit.set_text(labels.quit);
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(format!("POB AGENT Overlay ({hotkey_text})")));
+        let _ = tray.set_tooltip(Some(labels.tooltip));
     }
 }
 
-async fn fetch_connection_state(state: &AppState) -> OverlayConnectionState {
-    let base = OverlayConnectionState {
+fn local_connection_state(state: &AppState) -> OverlayConnectionState {
+    let snapshot = state.desktop().clone();
+    let hud = state.hud.snapshot(&snapshot.config);
+    OverlayConnectionState {
         api_origin: state.api.origin().to_string(),
-        hotkey: current_hotkey_text(state),
+        app_version: env!("CARGO_PKG_VERSION"),
+        hotkey: snapshot.config.hotkey,
+        toggle_app_hotkey: snapshot.config.toggle_app_hotkey,
+        passive_hud_hotkey: snapshot.config.passive_hud_hotkey,
+        passive_hud_hotkey_conflict: snapshot.passive_hud_hotkey_conflict,
+        passive_hud_visible: hud.visible,
+        passive_hud_click_through: hud.click_through,
+        hotkey_conflict: snapshot.hotkey_conflict,
+        toggle_app_hotkey_conflict: snapshot.toggle_app_hotkey_conflict,
+        running_game: running_game(),
+        settings: snapshot.config.settings,
         paired: false,
         user_name: None,
         device_name: None,
         active_build: None,
         builds: Vec::new(),
-        status_error: None,
+        status_error: snapshot.load_error,
         is_elevated: is_current_process_elevated(),
         needs_admin_for_game: is_poe_running_elevated(),
-    };
+    }
+}
 
+async fn fetch_connection_state(state: &AppState) -> OverlayConnectionState {
     let token = match state.store.load() {
         Ok(Some(t)) => t,
-        Ok(None) => return base,
+        Ok(None) => return local_connection_state(state),
         Err(err) => {
             return OverlayConnectionState {
                 status_error: Some(err),
-                ..base
+                ..local_connection_state(state)
             }
         }
     };
 
-    match state.api.get_me(&token).await {
+    // A later shortcut or settings edit may finish before this HTTP request.
+    let result = state.api.get_me(&token).await;
+    let base = local_connection_state(state);
+    if let Err(err) = ensure_same_device(state, &token) {
+        return OverlayConnectionState {
+            status_error: Some(err),
+            ..base
+        };
+    }
+    match result {
         Ok(Ok(me)) => OverlayConnectionState {
             paired: true,
             user_name: Some(me.user.name),
@@ -225,9 +338,12 @@ async fn fetch_connection_state(state: &AppState) -> OverlayConnectionState {
         },
         Ok(Err(status)) => {
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                let _ = state.store.clear();
+                let cleared = state.store.clear_if_current(&token);
                 OverlayConnectionState {
-                    status_error: Some("기기 연결이 만료되거나 해지되어 연결을 초기화했습니다.".into()),
+                    status_error: Some(match cleared {
+                        Ok(()) => "기기 연결이 만료되거나 해지되어 연결을 초기화했습니다.".into(),
+                        Err(err) => err,
+                    }),
                     ..base
                 }
             } else {
@@ -494,52 +610,110 @@ fn handle_redeem_page_load(
     }
 }
 
-fn capture_clipboard_after_synth(
+#[cfg(windows)]
+fn backup_clipboard_text(app: &AppHandle) -> Option<(u32, String)> {
+    let seq = clipboard_sequence();
+    let text = app.clipboard().read_text().ok()?;
+    (seq != 0 && seq == clipboard_sequence()).then_some((seq, text))
+}
+
+fn copy_still_current(result: CopySynthResult, seq: u32) -> bool {
+    matches!(result, CopySynthResult::FreshCopy { after, .. } if seq != 0 && after == seq)
+}
+
+#[cfg(windows)]
+fn restore_clipboard_text(result: CopySynthResult, backup: (u32, String)) {
+    if !matches!(result, CopySynthResult::FreshCopy { before, .. } if before == backup.0) {
+        return;
+    }
+    // Keep the clipboard locked between checking the sequence and replacing
+    // the text. A copy by another app must always win.
+    let Ok(_lock) = clipboard_win::Clipboard::new_attempts(5) else {
+        diagnostics::log("Clipboard unavailable for restore");
+        return;
+    };
+    if copy_still_current(result, clipboard_sequence())
+        && clipboard_win::raw::set_string(&backup.1).is_err()
+    {
+        diagnostics::log("Clipboard text restore failed");
+    }
+}
+
+fn capture_clipboard(
     app: &AppHandle,
     hotkey_text: &str,
-    synth_res: CopySynthResult,
+    restore_clipboard: bool,
 ) -> ClipboardCapturePayload {
-    if synth_res == CopySynthResult::ElevationRequired {
-        return ClipboardCapturePayload {
-            text: None,
-            rejected_reason: Some(format!(
-                "Path of Exile이 관리자 권한으로 실행 중이라 {hotkey_text} 자동 복사가 Windows 보안(UIPI)에 의해 차단되었습니다."
-            )),
-            elevation_required: true,
-        };
+    let mut payload = ClipboardCapturePayload {
+        text: None,
+        rejected_reason: None,
+        elevation_required: false,
+        detected_game: running_game(),
+    };
+    #[cfg(windows)]
+    let backup = if restore_clipboard {
+        backup_clipboard_text(app)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let _ = restore_clipboard;
+    let result = synthesize_poe_copy_and_wait();
+    if result == CopySynthResult::ElevationRequired {
+        payload.elevation_required = true;
+        payload.rejected_reason = Some(format!(
+            "Path of Exile이 관리자 권한으로 실행 중이라 {hotkey_text} 자동 복사가 Windows 보안(UIPI)에 의해 차단되었습니다."
+        ));
+        return payload;
     }
 
-    match app.clipboard().read_text() {
-        Ok(raw) => match validate_poe_clipboard(&raw) {
-            Ok(valid) => ClipboardCapturePayload {
-                text: Some(valid),
-                rejected_reason: None,
-                elevation_required: false,
-            },
-            Err(reason) => ClipboardCapturePayload {
-                text: None,
-                rejected_reason: Some(if synth_res == CopySynthResult::Unchanged {
+    // Unchanged allows the existing manual Ctrl+C flow, never a restore.
+    let current = || result == CopySynthResult::Unchanged
+        || copy_still_current(result, clipboard_sequence());
+    let changed = || "복사 중 클립보드가 변경되었습니다. 다시 시도해 주세요.".to_string();
+    if !current() {
+        payload.rejected_reason = Some(changed());
+        return payload;
+    }
+    let item = app.clipboard().read_text()
+        .map_err(|_| "클립보드를 읽을 수 없습니다.".to_string())
+        .and_then(|raw| {
+            if !current() {
+                return Err(changed());
+            }
+            validate_poe_clipboard(&raw).map_err(|reason| {
+                if result == CopySynthResult::Unchanged {
                     format!("게임에서 아이템 위에 마우스를 올린 상태에서 {hotkey_text}를 눌러 주세요.")
                 } else {
                     reason
-                }),
-                elevation_required: false,
-            },
-        },
-        Err(err) => ClipboardCapturePayload {
-            text: None,
-            rejected_reason: Some(format!("클립보드 읽기 실패: {err}")),
-            elevation_required: false,
-        },
+                }
+            })
+        });
+    match item {
+        Ok(text) => {
+            payload.text = Some(text);
+            #[cfg(windows)]
+            if let Some(backup) = backup {
+                restore_clipboard_text(result, backup);
+            }
+        }
+        Err(reason) => payload.rejected_reason = Some(reason),
     }
+    payload
 }
 
 /// 앱 시작 시 화면 중앙에 POB AGENT 썸네일 스플래시를 띄운 뒤 시스템 트레이 방향(우측 하단)으로
 /// 부드럽게 이동하며 사라지게 한다.
-fn spawn_startup_splash(app: &AppHandle, hotkey_text: &str) {
+fn spawn_startup_splash(app: &AppHandle, config: &DesktopSettings) {
     let init_script = format!(
-        "window.__POB_SPLASH_HOTKEY__ = {};",
-        serde_json::to_string(hotkey_text).unwrap_or_else(|_| "\"Ctrl+D\"".into())
+        "window.__POB_SPLASH_HOTKEY__ = {};\n\
+         window.__POB_SPLASH_TOGGLE_HOTKEY__ = {};\n\
+         window.__POB_SPLASH_VERSION__ = {};\n\
+         window.__POB_SPLASH_LANG__ = {};",
+        serde_json::json!(config.hotkey),
+        serde_json::json!(config.toggle_app_hotkey),
+        serde_json::json!(env!("CARGO_PKG_VERSION")),
+        serde_json::json!(config.settings.lang),
     );
     let win = match WebviewWindowBuilder::new(
         app,
@@ -613,22 +787,39 @@ fn spawn_startup_splash(app: &AppHandle, hotkey_text: &str) {
 /// - remote capability 0 유지(IPC 비노출)
 /// - Google 로그인(`/api/auth/google/start`) 클릭 시 시스템 브라우저 RFC 8252 + PKCE 루프백으로 전환해
 ///   세션을 `main` WebView2(`HttpOnly` 쿠키)와 오버레이(DPAPI)에 동시 연결한다.
-fn open_public_main_window(app: &AppHandle, state: &Arc<AppState>) -> Option<WebviewWindow> {
+fn open_public_main_window(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    toggle_if_focused: bool,
+) -> Result<WebviewWindow, String> {
+    // All callers run off the Windows event loop. Serialize creation with OAuth.
+    let _opening = state.main_opening.lock().expect("main window lock");
+    let window_error = |err| format!("POB AGENT 창 전환 실패: {err}");
     if let Some(win) = app.get_webview_window(MAIN_LABEL) {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-        return Some(win);
+        if toggle_if_focused
+            && win.is_visible().map_err(window_error)?
+            && !win.is_minimized().map_err(window_error)?
+            && win.is_focused().map_err(window_error)?
+        {
+            win.hide().map_err(window_error)?;
+        } else {
+            win.unminimize().map_err(window_error)?;
+            win.show().map_err(window_error)?;
+            win.set_focus().map_err(window_error)?;
+        }
+        return Ok(win);
     }
     let api_origin = state.api.origin().to_string();
-    let url = Url::parse(&api_origin).ok()?;
+    let url = Url::parse(&api_origin).map_err(|_| "앱 주소 오류".to_string())?;
     let guard_origin = api_origin.clone();
     let load_origin = api_origin;
     let app_for_nav = app.clone();
     let state_for_nav = state.clone();
     let state_for_load = state.clone();
 
-    WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(url))
+    let win = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::External(url))
+        .user_agent(MAIN_USER_AGENT)
+        .visible(false)
         .title("POB AGENT")
         .inner_size(1280.0, 820.0)
         .on_navigation(move |next_url| {
@@ -679,7 +870,22 @@ fn open_public_main_window(app: &AppHandle, state: &Arc<AppState>) -> Option<Web
             );
         })
         .build()
-        .ok()
+        .map_err(window_error)?;
+    window_bounds::restore(&win, state, false);
+    window_bounds::watch(&win);
+    win.show().map_err(window_error)?;
+    win.set_focus().map_err(window_error)?;
+    Ok(win)
+}
+
+fn toggle_main_from_event(app: &AppHandle, state: &Arc<AppState>) {
+    let app = app.clone();
+    let state = state.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if open_public_main_window(&app, &state, true).is_err() {
+            diagnostics::log("Could not toggle main window");
+        }
+    });
 }
 
 /// POB AGENT 앱 창(`main`)용 시스템 브라우저 Google OAuth(RFC 8252 루프백 + PKCE S256) 로그인을 수행하고,
@@ -853,7 +1059,7 @@ async fn start_desktop_web_google_login(
 
                 // 4) `main` 창 확보(닫혔다면 재오픈) 후 쿠키 주입 + `/api/auth/desktop/redeem` 1회 실행
                 let main_existed = app.get_webview_window(MAIN_LABEL).is_some();
-                let Some(main_win) = open_public_main_window(&app, &state) else {
+                let Ok(main_win) = open_public_main_window(&app, &state, false) else {
                     write_html_result(
                         &mut stream,
                         500,
@@ -931,16 +1137,12 @@ async fn start_desktop_web_google_login(
 
                 // 오버레이 창도 새 기기 토큰으로 즉시 동기화한다.
                 let conn_state = OverlayConnectionState {
-                    api_origin: state.api.origin().to_string(),
-                    hotkey: current_hotkey_text(&state),
                     paired: true,
                     user_name: Some(exchanged.user.name),
                     device_name: Some(exchanged.device_name),
                     active_build: exchanged.build,
                     builds: exchanged.builds,
-                    status_error: None,
-                    is_elevated: is_current_process_elevated(),
-                    needs_admin_for_game: is_poe_running_elevated(),
+                    ..local_connection_state(&state)
                 };
                 let _ = app.emit_to(
                     OVERLAY_LABEL,
@@ -952,6 +1154,7 @@ async fn start_desktop_web_google_login(
                     },
                 );
 
+                passive_hud::build_changed(&app, &state);
                 match redeem_result {
                     Ok(safe_return) => {
                         if let Some(rel_path) = safe_return {
@@ -1001,8 +1204,134 @@ async fn overlay_get_state(
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<OverlayConnectionState, String> {
-    ensure_overlay_window(&window)?;
+    ensure_guide_window(&window)?;
     Ok(fetch_connection_state(&state).await)
+}
+
+fn connected_token(state: &AppState) -> Result<String, String> {
+    state.store.load()?.ok_or_else(|| "계정 빌드를 먼저 연결해 주세요.".into())
+}
+
+fn ensure_same_device(state: &AppState, token: &str) -> Result<(), String> {
+    if connected_token(state)? != token {
+        return Err("로그인한 계정이 변경되었습니다. 다시 시도해 주세요.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn overlay_save_poe2_build_planner(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<build_planner::SavedBuild, String> {
+    ensure_overlay_window(&window)?;
+    let token = connected_token(&state)?;
+    let lang = state.desktop().config.settings.lang.clone();
+    let export = state.api.build_planner(&token, &lang).await?;
+    ensure_same_device(&state, &token)?;
+    tauri::async_runtime::spawn_blocking(move || build_planner::save(export))
+        .await
+        .map_err(|_| "빌드 파일을 저장하지 못했습니다.".to_string())?
+}
+
+#[tauri::command]
+async fn overlay_open_build_planner_dir(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    let dir = tauri::async_runtime::spawn_blocking(build_planner::directory)
+        .await
+        .map_err(|_| "빌드 폴더를 찾지 못했습니다.".to_string())??;
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| format!("빌드 폴더를 열 수 없습니다. {e}"))
+}
+
+#[tauri::command]
+async fn overlay_get_passive_guide(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    lang: Option<String>,
+) -> Result<api_client::PassiveGuidePayload, String> {
+    ensure_guide_window(&window)?;
+    let token = connected_token(&state)?;
+    let lang = lang.unwrap_or_else(|| state.desktop().config.settings.lang.clone());
+    let guide = state.api.passive_guide(&token, &lang).await?;
+    ensure_same_device(&state, &token)?;
+    Ok(guide)
+}
+
+#[tauri::command]
+async fn overlay_toggle_passive_hud(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<HudState, String> {
+    ensure_guide_window(&window)?;
+    passive_hud::apply(&app, &state, HudAction::Toggle).await
+}
+
+#[tauri::command]
+async fn overlay_hide_passive_hud(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<HudState, String> {
+    ensure_guide_window(&window)?;
+    passive_hud::apply(&app, &state, HudAction::Hide).await
+}
+
+#[tauri::command]
+async fn overlay_set_passive_hud_click_through(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<HudState, String> {
+    ensure_guide_window(&window)?;
+    passive_hud::apply(&app, &state, HudAction::ClickThrough(enabled)).await
+}
+
+#[tauri::command]
+async fn overlay_set_passive_hud_hotkey(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    hotkey: String,
+) -> Result<OverlayConnectionState, String> {
+    ensure_overlay_window(&window)?;
+    shortcuts::change(&app, &state, HotkeyAction::PassiveHud, &hotkey).await?;
+    passive_hud::notify(&app, &state);
+    Ok(fetch_connection_state(&state).await)
+}
+
+#[tauri::command]
+async fn overlay_get_update_status(
+    window: WebviewWindow,
+    updates: State<'_, updater::DesktopUpdater>,
+) -> Result<updater::UpdateStatusSnapshot, String> {
+    ensure_overlay_window(&window)?;
+    Ok(updates.status())
+}
+
+#[tauri::command]
+async fn overlay_check_update(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> Result<updater::UpdateCheckResult, String> {
+    ensure_overlay_window(&window)?;
+    updater::check(&app, false).await
+}
+
+#[tauri::command]
+async fn overlay_install_update(
+    app: AppHandle,
+    window: WebviewWindow,
+    updates: State<'_, updater::DesktopUpdater>,
+) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    updates.install(&app).await
 }
 
 #[tauri::command]
@@ -1013,25 +1342,19 @@ async fn overlay_set_hotkey(
     hotkey: String,
 ) -> Result<OverlayConnectionState, String> {
     ensure_overlay_window(&window)?;
-    let (new_shortcut, normalized) = parse_hotkey_string(&hotkey)?;
-    let (prev_shortcut, _) = current_hotkey_pair(&state);
+    shortcuts::change(&app, &state, HotkeyAction::Price, &hotkey).await?;
+    Ok(fetch_connection_state(&state).await)
+}
 
-    let gs = app.global_shortcut();
-    let _ = gs.unregister_all();
-    if let Err(err) = gs.register(new_shortcut) {
-        // 새 단축키 등록 실패 시 기존 단축키를 즉시 복구한다.
-        let _ = gs.register(prev_shortcut);
-        state.hotkey_paused.store(false, Ordering::SeqCst);
-        return Err(format!("단축키({normalized})를 등록할 수 없습니다. 다른 프로그램이 사용 중일 수 있습니다: {err}"));
-    }
-
-    state.hotkey_store.save_hotkey(&normalized)?;
-    if let Ok(mut guard) = state.active_hotkey.lock() {
-        *guard = (new_shortcut, normalized.clone());
-    }
-    state.hotkey_paused.store(false, Ordering::SeqCst);
-    sync_tray_hotkey_labels(&app, &state, &normalized);
-
+#[tauri::command]
+async fn overlay_set_toggle_app_hotkey(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    hotkey: String,
+) -> Result<OverlayConnectionState, String> {
+    ensure_overlay_window(&window)?;
+    shortcuts::change(&app, &state, HotkeyAction::Toggle, &hotkey).await?;
     Ok(fetch_connection_state(&state).await)
 }
 
@@ -1043,18 +1366,83 @@ async fn overlay_set_hotkey_recording(
     recording: bool,
 ) -> Result<(), String> {
     ensure_overlay_window(&window)?;
-    let gs = app.global_shortcut();
-    if recording {
-        state.hotkey_paused.store(true, Ordering::SeqCst);
-        let _ = gs.unregister_all();
-    } else {
-        state.hotkey_paused.store(false, Ordering::SeqCst);
-        let (shortcut, _) = current_hotkey_pair(&state);
-        if !gs.is_registered(shortcut) {
-            let _ = gs.register(shortcut);
+    shortcuts::recording(&app, &state, recording).await
+}
+
+fn hud_opacity_only(patch: &OverlayAppSettingsPatch) -> bool {
+    matches!(
+        patch,
+        OverlayAppSettingsPatch {
+            passive_hud_opacity: Some(_),
+            lang: None,
+            hide_on_blur: None,
+            restore_clipboard: None,
+            launch_at_login: None,
         }
+    )
+}
+
+#[tauri::command]
+async fn overlay_update_settings(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    patch: OverlayAppSettingsPatch,
+) -> Result<OverlayConnectionState, String> {
+    ensure_guide_window(&window)?;
+    if window.label() == TREE_HUD_LABEL && !hud_opacity_only(&patch) {
+        return Err("패시브 가이드에서는 투명도만 변경할 수 있습니다.".into());
     }
+    let lang_changed = {
+        let mut desktop = state.desktop();
+        let lang = desktop.config.settings.lang.clone();
+        state.settings_store.update_settings(&mut desktop.config, patch)?;
+        desktop.load_error = None;
+        lang != desktop.config.settings.lang
+    };
+    sync_tray_labels(&app, &state);
+    passive_hud::notify(&app, &state);
+    if lang_changed {
+        passive_hud::build_changed(&app, &state);
+    }
+    diagnostics::log("Desktop preferences updated");
+    Ok(fetch_connection_state(&state).await)
+}
+
+#[tauri::command]
+async fn overlay_set_settings_open(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    open: bool,
+) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    state.settings_open.store(open, Ordering::SeqCst);
     Ok(())
+}
+
+#[tauri::command]
+async fn overlay_open_main_app(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    open_public_main_window(&app, &state, true).map(|_| ())
+}
+
+#[tauri::command]
+async fn overlay_open_logs_dir(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    ensure_overlay_window(&window)?;
+    let dir = diagnostics::logs_dir()?;
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| format!("진단 로그 폴더 열기 실패: {e}"))
+}
+
+#[tauri::command]
+async fn overlay_get_diagnostics_summary(window: WebviewWindow) -> Result<String, String> {
+    ensure_overlay_window(&window)?;
+    diagnostics::summary()
 }
 
 #[tauri::command]
@@ -1204,7 +1592,8 @@ async fn overlay_compare_slots(
     };
     let outcome = state.api.compare_slots(&token, &validated).await?;
     if outcome.error_code.as_deref() == Some("auth_invalid") {
-        let _ = state.store.clear();
+        state.store.clear_if_current(&token)?;
+        passive_hud::build_changed(window.app_handle(), &state);
     }
     Ok(outcome)
 }
@@ -1340,17 +1729,14 @@ async fn overlay_start_google_login(
                     {
                         Ok(exchanged) => match state_clone.store.save(&exchanged.device_token) {
                             Ok(()) => {
+                                passive_hud::build_changed(&app_clone, &state_clone);
                                 let conn_state = OverlayConnectionState {
-                                    api_origin: state_clone.api.origin().to_string(),
-                                    hotkey: current_hotkey_text(&state_clone),
                                     paired: true,
                                     user_name: Some(exchanged.user.name),
                                     device_name: Some(exchanged.device_name),
                                     active_build: exchanged.build,
                                     builds: exchanged.builds,
-                                    status_error: None,
-                                    is_elevated: is_current_process_elevated(),
-                                    needs_admin_for_game: is_poe_running_elevated(),
+                                    ..local_connection_state(&state_clone)
                                 };
                                 write_html_result(
                                     &mut stream,
@@ -1526,6 +1912,7 @@ async fn overlay_poll_pairing(
         }),
         PairingTokenPoll::Approved { device_token } => {
             state.store.save(&device_token)?;
+            passive_hud::build_changed(window.app_handle(), &state);
             {
                 let mut guard = state.pending_pairing.lock().await;
                 *guard = None;
@@ -1563,6 +1950,7 @@ async fn overlay_poll_pairing(
 
 #[tauri::command]
 async fn overlay_switch_build(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
     session_id: String,
@@ -1572,30 +1960,31 @@ async fn overlay_switch_build(
         return Err("연결된 기기 토큰이 없습니다.".into());
     };
     let me = state.api.switch_build(&token, &session_id).await?;
+    ensure_same_device(&state, &token)?;
+    passive_hud::build_changed(&app, &state);
     Ok(OverlayConnectionState {
-        api_origin: state.api.origin().to_string(),
-        hotkey: current_hotkey_text(&state),
         paired: true,
         user_name: Some(me.user.name),
         device_name: Some(me.device_name),
         active_build: me.build,
         builds: me.builds,
-        status_error: None,
-        is_elevated: is_current_process_elevated(),
-        needs_admin_for_game: is_poe_running_elevated(),
+        ..local_connection_state(&state)
     })
 }
 
 #[tauri::command]
 async fn overlay_revoke_pairing(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
 ) -> Result<OverlayConnectionState, String> {
     ensure_overlay_window(&window)?;
-    if let Ok(Some(token)) = state.store.load() {
+    let cleared = if let Ok(Some(token)) = state.store.load() {
         let _ = state.api.revoke(&token).await;
-    }
-    let _ = state.store.clear();
+        state.store.clear_if_current(&token)
+    } else {
+        state.store.clear()
+    };
     {
         let mut guard = state.pending_pairing.lock().await;
         *guard = None;
@@ -1606,7 +1995,23 @@ async fn overlay_revoke_pairing(
             let _ = tx.send(());
         }
     }
+    cleared?;
+    passive_hud::build_changed(&app, &state);
     Ok(fetch_connection_state(&state).await)
+}
+
+async fn hide_overlay(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    state: &AppState,
+) -> Result<(), String> {
+    shortcuts::recording(app, state, false).await?;
+    window.hide().map_err(|e| format!("오버레이 숨김 실패: {e}"))?;
+    if state.settings_open.swap(false, Ordering::SeqCst) {
+        app.emit_to(OVERLAY_LABEL, "overlay-closed", ())
+            .map_err(|e| format!("설정 창 닫기 알림 실패: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1616,17 +2021,7 @@ async fn overlay_hide(
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     ensure_overlay_window(&window)?;
-    // 단축키 녹화 중 창을 숨기더라도 전역 단축키가 반드시 복구되도록 보장한다.
-    if state.hotkey_paused.swap(false, Ordering::SeqCst) {
-        let (shortcut, _) = current_hotkey_pair(&state);
-        let gs = app.global_shortcut();
-        if !gs.is_registered(shortcut) {
-            let _ = gs.register(shortcut);
-        }
-    }
-    window
-        .hide()
-        .map_err(|e| format!("오버레이 숨김 실패: {e}"))
+    hide_overlay(&app, &window, &state).await
 }
 
 /// 카카오 등 관리자 권한 게임 클라이언트와 UIPI 권한 수준을 맞추기 위해
@@ -1635,42 +2030,49 @@ async fn overlay_hide(
 async fn overlay_restart_as_admin(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     ensure_overlay_window(&window)?;
     if is_current_process_elevated() {
         return Ok(());
     }
-    let (prev_shortcut, _) = current_hotkey_pair(&state);
-    // 새 관리자 인스턴스가 전역 단축키(Ctrl+D)를 충돌 없이 등록할 수 있도록 먼저 해제한다.
-    let _ = app.global_shortcut().unregister_all();
-    if let Err(err) = launch_self_as_admin() {
-        let _ = app.global_shortcut().register(prev_shortcut);
-        return Err(err);
-    }
+    // The elevated instance waits for us to exit. Cancelling UAC keeps both keys.
+    launch_self_as_admin()?;
     app.exit(0);
     Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    hotkey::wait_for_parent_if_requested();
     let origin_env = std::env::var("POB_AGENT_API_ORIGIN").ok();
     let api_origin = resolve_api_origin(origin_env.as_deref());
     let api = OverlayApiClient::new(api_origin.clone()).expect("failed to init overlay api client");
     let trade = TradeClient::new().expect("failed to init local trade client");
     let store = DeviceTokenStore::default_store().expect("failed to init DPAPI token store");
-    let hotkey_store = HotkeySettingsStore::default_store();
-    let (initial_shortcut, initial_hotkey_text) = hotkey_store.load_hotkey();
+    let settings_store = SettingsStore::default_store().expect("failed to init desktop settings");
+    let mut desktop = DesktopState::default();
+    match settings_store.load() {
+        Ok(config) => desktop.config = config,
+        Err(err) => {
+            diagnostics::log("Could not load desktop preferences");
+            desktop.load_error = Some(err);
+        }
+    }
+    let initial_config = desktop.config.clone();
+    let initial_tray = tray_labels(&desktop.config);
 
     let shared_state = Arc::new(AppState {
         api,
         trade,
         store,
-        hotkey_store,
-        active_hotkey: StdMutex::new((initial_shortcut, initial_hotkey_text.clone())),
-        hotkey_paused: AtomicBool::new(false),
+        settings_store,
+        desktop: StdMutex::new(desktop),
+        shortcut_update: Mutex::new(()),
+        hud: PassiveHud::default(),
+        settings_open: AtomicBool::new(false),
         capture_in_flight: AtomicBool::new(false),
-        tray_show_item: StdMutex::new(None),
+        main_opening: StdMutex::new(()),
+        tray_items: StdMutex::new(None),
         pending_pairing: Mutex::new(None),
         pending_google_login: Mutex::new(None),
         pending_desktop_redeem: StdMutex::new(None),
@@ -1681,6 +2083,15 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(shared_state)
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if app.get_webview_window(MAIN_LABEL).is_some() {
+                show_main_window(app);
+            } else {
+                show_overlay_window(app);
+            }
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updater::DesktopUpdater::new())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(
@@ -1689,13 +2100,21 @@ pub fn run() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    if state_for_shortcut.hotkey_paused.load(Ordering::SeqCst) {
-                        return;
+                    let snapshot = state_for_shortcut.desktop().clone();
+                    match snapshot.action(shortcut) {
+                        None => return,
+                        Some(HotkeyAction::Toggle) => {
+                            toggle_main_from_event(app, &state_for_shortcut);
+                            return;
+                        }
+                        Some(HotkeyAction::Price) => {}
+                        Some(HotkeyAction::PassiveHud) => {
+                            passive_hud::dispatch(app, HudAction::Toggle);
+                            return;
+                        }
                     }
-                    let (active_sc, active_text) = current_hotkey_pair(&state_for_shortcut);
-                    if shortcut != &active_sc {
-                        return;
-                    }
+                    let active_text = snapshot.config.hotkey;
+                    let restore_clipboard = snapshot.config.settings.restore_clipboard;
                     if state_for_shortcut
                         .capture_in_flight
                         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1725,44 +2144,65 @@ pub fn run() {
                         }
 
                         // 포커스가 게임(PoE)에 남아 있는 상태에서 Ctrl+Alt+C(폴백 Ctrl+C) 자동 복사 후 오버레이 표시
-                        let synth_res = synthesize_poe_copy_and_wait();
-                        let payload =
-                            capture_clipboard_after_synth(&app_clone, &active_text, synth_res);
-                        state_done.capture_in_flight.store(false, Ordering::SeqCst);
+                        let payload = capture_clipboard(&app_clone, &active_text, restore_clipboard);
+                        if let Some(win) = app_clone.get_webview_window(OVERLAY_LABEL) {
+                            window_bounds::restore(&win, &state_done, true);
+                        }
                         show_overlay_window(&app_clone);
                         let _ = app_clone.emit_to(OVERLAY_LABEL, "overlay-clipboard-item", payload);
+                        state_done.capture_in_flight.store(false, Ordering::SeqCst);
                     });
                 })
                 .build(),
         )
         .setup(move |app| {
-            // 전역 단축키 등록 (기본 Ctrl+D, 사용자 설정 유지)
-            let _ = app.global_shortcut().register(initial_shortcut);
-
-            // 시스템 트레이 메뉴 구성
-            let show_overlay = MenuItemBuilder::with_id(
-                "show_overlay",
-                format!("오버레이 열기 ({initial_hotkey_text})"),
-            )
-            .build(app)?;
-            if let Ok(mut guard) = state_for_setup.tray_show_item.lock() {
-                *guard = Some(show_overlay.clone());
+            diagnostics::log("POB AGENT Desktop started");
+            shortcuts::restore(app.handle(), &state_for_setup);
+            if let Some(win) = app.get_webview_window(OVERLAY_LABEL) {
+                window_bounds::restore(&win, &state_for_setup, false);
+                window_bounds::watch(&win);
             }
-            let open_web = MenuItemBuilder::with_id("open_web", "POB AGENT 앱 열기")
-                .build(app)?;
-            let quit = MenuItemBuilder::with_id("quit", "종료").build(app)?;
+            let show_overlay =
+                MenuItemBuilder::with_id("show_overlay", initial_tray.overlay).build(app)?;
+            let open_web = MenuItemBuilder::with_id("open_web", initial_tray.main).build(app)?;
+            let hud = MenuItemBuilder::with_id("toggle_hud", initial_tray.hud).build(app)?;
+            let unlock_hud = MenuItemBuilder::with_id("unlock_hud", initial_tray.unlock_hud).build(app)?;
+            let open_settings =
+                MenuItemBuilder::with_id("open_settings", initial_tray.settings).build(app)?;
+            let update =
+                MenuItemBuilder::with_id("check_update", updater::CHECK_LABEL).build(app)?;
+            app.manage(updater::UpdateMenu(update.clone()));
+            let quit = MenuItemBuilder::with_id("quit", initial_tray.quit).build(app)?;
+            *state_for_setup.tray_items.lock().expect("tray items lock") = Some(TrayItems {
+                overlay: show_overlay.clone(),
+                hud: hud.clone(),
+                unlock_hud: unlock_hud.clone(),
+                main: open_web.clone(),
+                settings: open_settings.clone(),
+                quit: quit.clone(),
+            });
             let menu = MenuBuilder::new(app)
-                .items(&[&show_overlay, &open_web, &quit])
+                .items(&[&show_overlay, &open_web, &hud, &unlock_hud, &open_settings, &update, &quit])
                 .build()?;
 
             let state_for_menu = state_for_setup.clone();
             let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .menu(&menu)
-                .tooltip(format!("POB AGENT Overlay ({initial_hotkey_text})"))
+                .tooltip(initial_tray.tooltip)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "show_overlay" => show_overlay_window(app),
-                    "open_web" => {
-                        let _ = open_public_main_window(app, &state_for_menu);
+                    "toggle_hud" => passive_hud::dispatch(app, HudAction::Toggle),
+                    "unlock_hud" => passive_hud::dispatch(app, HudAction::ClickThrough(false)),
+                    "open_web" => toggle_main_from_event(app, &state_for_menu),
+                    "open_settings" => {
+                        state_for_menu.settings_open.store(true, Ordering::SeqCst);
+                        show_overlay_window(app);
+                        let _ = app.emit_to(OVERLAY_LABEL, "overlay-open-settings", ());
+                    }
+                    "check_update" => {
+                        state_for_menu.settings_open.store(true, Ordering::SeqCst);
+                        show_overlay_window(app);
+                        let _ = app.emit_to(OVERLAY_LABEL, "overlay-open-update", ());
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -1784,14 +2224,35 @@ pub fn run() {
             tray_builder.build(app)?;
 
             // 시작 썸네일 스플래시(화면 중앙 → 트레이로 이동) 실행
-            spawn_startup_splash(app.handle(), &initial_hotkey_text);
+            spawn_startup_splash(app.handle(), &initial_config);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(8)).await;
+                let _ = updater::check(&handle, true).await;
+            });
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             overlay_get_state,
+            overlay_save_poe2_build_planner,
+            overlay_open_build_planner_dir,
+            overlay_get_passive_guide,
+            overlay_toggle_passive_hud,
+            overlay_hide_passive_hud,
+            overlay_set_passive_hud_click_through,
+            overlay_set_passive_hud_hotkey,
+            overlay_get_update_status,
+            overlay_check_update,
+            overlay_install_update,
             overlay_set_hotkey,
+            overlay_set_toggle_app_hotkey,
             overlay_set_hotkey_recording,
+            overlay_update_settings,
+            overlay_set_settings_open,
+            overlay_open_main_app,
+            overlay_open_logs_dir,
+            overlay_get_diagnostics_summary,
             overlay_lookup_economy,
             overlay_get_leagues,
             overlay_get_db_affixes,
@@ -1817,6 +2278,59 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_is_restricted_to_local_bundles_and_opacity_edits() {
+        let local = |s| is_local_bundle(&Url::parse(s).unwrap());
+        assert!(local("tauri://localhost/passive-hud.html"));
+        assert!(local("http://tauri.localhost/passive-hud.html"));
+        assert!(!local("https://example.invalid/passive-hud.html"));
+        assert!(!local("https://tauri.localhost.example.invalid/"));
+        assert!(!local("http://localhost:1421/passive-hud.html"));
+        let patch = |fields| hud_opacity_only(&serde_json::from_value(fields).unwrap());
+        assert!(patch(serde_json::json!({"passiveHudOpacity": 90})));
+        assert!(!patch(serde_json::json!({"passiveHudOpacity": 90, "launchAtLogin": true})));
+        assert!(!patch(serde_json::json!({"lang": "ja"})));
+    }
+
+    #[test]
+    fn accepts_only_the_same_fresh_copy_for_restoration() {
+        let copy = CopySynthResult::FreshCopy { before: 5, after: 7 };
+        assert!(copy_still_current(copy, 7));
+        assert!(!copy_still_current(copy, 8));
+        assert!(!copy_still_current(copy, 0));
+        assert!(!copy_still_current(CopySynthResult::Unchanged, 7));
+        assert!(!copy_still_current(CopySynthResult::ElevationRequired, 7));
+    }
+
+    #[test]
+    fn desktop_identity_and_capture_use_the_ui_contract() {
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(MAIN_USER_AGENT.ends_with(&format!("POB-AGENT-Desktop/{version} (MainWindow)")));
+        let capture = ClipboardCapturePayload {
+            text: None,
+            rejected_reason: None,
+            elevation_required: false,
+            detected_game: Some("poe2".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(capture).unwrap(),
+            serde_json::json!({
+                "text": null,
+                "rejectedReason": null,
+                "elevationRequired": false,
+                "detectedGame": "poe2"
+            })
+        );
+        let mut config = DesktopSettings::default();
+        config.settings.lang = "en".into();
+        config.toggle_app_hotkey = "Alt+J".into();
+        let labels = tray_labels(&config);
+        assert_eq!(labels.overlay, "Open overlay (Ctrl+D)");
+        assert_eq!(labels.main, "Toggle POB AGENT (Alt+J)");
+        assert_eq!(labels.settings, "Settings");
+        assert!(labels.tooltip.contains("Ctrl+D") && labels.tooltip.contains("Alt+J"));
+    }
 
     fn arm_slot(
         return_path: Option<&str>,
@@ -1906,5 +2420,27 @@ mod tests {
 
         handle_redeem_page_load(&slot, origin, PageLoadEvent::Finished, &redeem_url);
         assert!(rx.try_recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn tray_labels_localize_korean_english_and_japanese_with_settings_entry() {
+        let mut config = DesktopSettings::default();
+        let ko = tray_labels(&config);
+        assert!(ko.overlay.contains("오버레이 열기"));
+        assert!(ko.settings.contains("Settings"));
+        assert_eq!(ko.quit, "종료");
+
+        config.settings.lang = "en".into();
+        let en = tray_labels(&config);
+        assert!(en.overlay.contains("Open overlay"));
+        assert_eq!(en.settings, "Settings");
+        assert_eq!(en.quit, "Quit");
+
+        config.settings.lang = "ja".into();
+        let ja = tray_labels(&config);
+        assert!(ja.overlay.contains("オーバーレイを開く"));
+        assert!(ja.main.contains("切り替え"));
+        assert!(ja.settings.contains("設定"));
+        assert_eq!(ja.quit, "終了");
     }
 }

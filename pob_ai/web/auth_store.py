@@ -229,6 +229,7 @@ class AuthStore:
                 ("overlay_device_name", "TEXT"),
                 ("overlay_app_version", "TEXT"),
                 ("desktop_web", "INTEGER NOT NULL DEFAULT 0"),
+                ("passive_access", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if col_name not in state_cols:
                     db.execute(
@@ -279,8 +280,8 @@ class AuthStore:
                 INSERT INTO oauth_states
                     (state_hash, cookie_hash, code_verifier, nonce, next_path, expires_at,
                      overlay_port, overlay_client_state, overlay_code_challenge,
-                     overlay_device_name, overlay_app_version, desktop_web)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     overlay_device_name, overlay_app_version, desktop_web, passive_access)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     hash_secret(state),
@@ -295,6 +296,7 @@ class AuthStore:
                     overlay.device_name if overlay else None,
                     overlay.app_version if overlay else None,
                     overlay.desktop_web if overlay else False,
+                    overlay.passive_access if overlay else False,
                 ),
             )
         return state, cookie_token
@@ -319,7 +321,7 @@ class AuthStore:
                 DELETE FROM oauth_states
                 WHERE state_hash = ? AND cookie_hash = ? AND expires_at > ?
                 RETURNING code_verifier, nonce, next_path, overlay_port, overlay_client_state,
-                          overlay_code_challenge, overlay_device_name, overlay_app_version, desktop_web
+                          overlay_code_challenge, overlay_device_name, overlay_app_version, desktop_web, passive_access
                 """,
                 (state_hash, cookie_hash, ts),
             ).fetchone()
@@ -335,6 +337,7 @@ class AuthStore:
                 device_name=row["overlay_device_name"],
                 app_version=row["overlay_app_version"],
                 desktop_web=bool(row["desktop_web"]),
+                passive_access=bool(row["passive_access"]),
             )
         return OAuthStateRecord(
             code_verifier=row["code_verifier"],

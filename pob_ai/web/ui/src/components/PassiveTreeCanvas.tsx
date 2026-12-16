@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Calculator,
   Compass,
+  FolderDown,
   HelpCircle,
   Maximize2,
   Minus,
@@ -231,6 +232,8 @@ interface Props {
   treeSyncStatus?: TreeSyncStatus;
   configValues?: Record<string, unknown>;
   onUpdateConfig?: (body: { values: Record<string, unknown> }) => Promise<unknown> | void;
+  onExportBuildPlanner?: () => void;
+  exportingBuildFile?: boolean;
   busy?: boolean;
 }
 
@@ -582,6 +585,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   treeSyncStatus,
   configValues,
   onUpdateConfig,
+  onExportBuildPlanner,
+  exportingBuildFile = false,
   busy = false,
 }) => {
   const { lang, isKo, t } = useI18n();
@@ -4122,6 +4127,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             >
               <Target size={12} /> {t("할당 맞춤", "Allocated")}
             </button>
+            {layout?.game === "poe2" && onExportBuildPlanner && (
+              <button
+                type="button"
+                className="hud-chip"
+                disabled={exportingBuildFile}
+                title={t(
+                  "PoE 2 인게임 Build Planner(.build) 파일 다운로드 — 게임 패시브 화면에 바로 강조 표시",
+                  "Download PoE 2 in-game Build Planner (.build) file to highlight nodes directly in game",
+                )}
+                onClick={onExportBuildPlanner}
+              >
+                <FolderDown size={12} />{" "}
+                {exportingBuildFile
+                  ? t("내보내는 중…", "Exporting…")
+                  : t("인게임 .build", "In-Game .build")}
+              </button>
+            )}
             {selectedAscendancy && selectedAscendancy !== "None" && (
               <button
                 type="button"

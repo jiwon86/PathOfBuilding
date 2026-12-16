@@ -49,11 +49,58 @@ _FEATURES = (
     "item_compare",
     "item_compare_slots",
     "overlay_compare",
+    "overlay_price_check",
+    "overlay_craft_upside",
+    "overlay_session",
+    "desktop_login",
 )
 _BOT_KINDS = ("pageview", "db_view", "db_fetch")
 _COUNTRY_CODE = re.compile(r"^(?:[A-Z]{2}|T1)$")
+_DESKTOP_SURFACES = ("overlay", "app")
+_DESKTOP_VERSION_RE = re.compile(r"^[0-9A-Za-z._-]{1,32}$")
 _COUNTRY_RANK_LIMIT = 30
 _COUNTRY_RECENT_LIMIT = 60
+_DESKTOP_RECENT_LIMIT = 40
+_DESKTOP_VERSION_LIMIT = 12
+
+
+def _normalize_desktop_meta(
+    desktop: bool,
+    surface: str | None,
+    version: str | None,
+) -> tuple[bool, str | None, str | None]:
+    """데스크톱 앱 여부·표면('overlay'|'app')·버전을 안전한 형식으로 정규화한다."""
+    if not desktop:
+        return False, None, None
+    clean_surface = (
+        surface.strip().lower()
+        if isinstance(surface, str) and surface.strip().lower() in _DESKTOP_SURFACES
+        else "overlay"
+    )
+    clean_version = (
+        version.strip()
+        if isinstance(version, str) and _DESKTOP_VERSION_RE.fullmatch(version.strip())
+        else None
+    )
+    return True, clean_surface, clean_version
+
+
+def _event_action(feature: str | None, pageview: int | bool) -> str:
+    if feature:
+        return feature
+    if pageview:
+        return "pageview"
+    return "edit"
+
+
+def _event_client_kind(
+    desktop: int | bool, desktop_surface: str | None, mobile: int | bool
+) -> str:
+    if desktop:
+        return "desktop_app" if desktop_surface == "app" else "desktop_overlay"
+    if mobile:
+        return "mobile"
+    return "web"
 
 
 def _normalize_country(raw: str | None) -> str | None:
@@ -186,7 +233,7 @@ def _country_overview(
 
     recent_rows = db.execute(
         """
-        SELECT occurred_at, country, mobile, pageview, feature, game
+        SELECT occurred_at, country, mobile, desktop, desktop_surface, pageview, feature, game
         FROM events
         WHERE country IS NOT NULL
           AND error IS NULL
@@ -198,20 +245,16 @@ def _country_overview(
     )
     recent: list[dict[str, Any]] = []
     for row in recent_rows:
-        feature = row["feature"]
-        if feature:
-            action = feature
-        elif row["pageview"]:
-            action = "pageview"
-        else:
-            action = "edit"
         recent.append(
             {
                 "occurredAt": _iso_utc(row["occurred_at"]),
                 "country": row["country"],
-                "action": action,
+                "action": _event_action(row["feature"], row["pageview"]),
                 "game": row["game"],
                 "mobile": bool(row["mobile"]),
+                "clientKind": _event_client_kind(
+                    row["desktop"], row["desktop_surface"], row["mobile"]
+                ),
             }
         )
 
@@ -219,6 +262,150 @@ def _country_overview(
         "firstObservedAt": first_observed,
         "summary": summary_row,
         "ranking": ranking,
+        "recent": recent,
+    }
+
+
+def _desktop_app_overview(
+    db: sqlite3.Connection,
+    now: float,
+    *,
+    today: int,
+    total_uv24h: int,
+) -> dict[str, Any]:
+    """Windows 데스크톱 네이티브 앱(오버레이 + 메인 창)의 활성도·버전·추이·최근 접속 내역을 집계한다."""
+    bounds = {
+        "now": now,
+        "active": now - 300,
+        "today": today,
+        "day_ago": now - _DAY,
+        "week_ago": now - 7 * _DAY,
+        "history_ago": now - _HISTORY_DAYS * _DAY,
+    }
+    row = db.execute(
+        """
+        SELECT COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :active) AS activeVisitors5m,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :today) AS todayUv,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :day_ago) AS uv24h,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :week_ago) AS uv7d,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago) AS events24h,
+               COUNT(*) FILTER (WHERE occurred_at >= :week_ago) AS events7d,
+               COUNT(*) FILTER (
+                   WHERE occurred_at >= :day_ago AND COALESCE(desktop_surface, 'overlay') != 'app'
+               ) AS overlayEvents24h,
+               COUNT(*) FILTER (
+                   WHERE occurred_at >= :day_ago AND desktop_surface = 'app'
+               ) AS mainWindowEvents24h
+        FROM events
+        WHERE desktop = 1
+          AND error IS NULL
+          AND occurred_at BETWEEN :week_ago AND :now
+        """,
+        bounds,
+    ).fetchone()
+    uv24h = int(row["uv24h"] or 0) if row else 0
+    share_pct = round(100 * uv24h / total_uv24h, 1) if total_uv24h else 0.0
+
+    version_rows = db.execute(
+        """
+        SELECT COALESCE(desktop_version, 'unknown') AS version,
+               COUNT(DISTINCT visitor) FILTER (WHERE occurred_at >= :day_ago) AS uv24h,
+               COUNT(DISTINCT visitor) AS uv7d,
+               COUNT(*) FILTER (WHERE occurred_at >= :day_ago) AS events24h
+        FROM events
+        WHERE desktop = 1
+          AND error IS NULL
+          AND occurred_at BETWEEN :week_ago AND :now
+        GROUP BY COALESCE(desktop_version, 'unknown')
+        ORDER BY uv24h DESC, uv7d DESC, events24h DESC, version DESC
+        LIMIT :limit
+        """,
+        {**bounds, "limit": _DESKTOP_VERSION_LIMIT},
+    )
+    versions = [
+        {
+            "version": vrow["version"],
+            "uv24h": int(vrow["uv24h"] or 0),
+            "uv7d": int(vrow["uv7d"] or 0),
+            "events24h": int(vrow["events24h"] or 0),
+        }
+        for vrow in version_rows
+    ]
+
+    end_day = _bucket_start(now, _DAY)
+    start_day = end_day - (_HISTORY_DAYS - 1) * _DAY
+    daily_rows = db.execute(
+        """
+        SELECT day AS bucket,
+               COUNT(DISTINCT visitor) AS uv,
+               COUNT(*) AS events,
+               COUNT(*) FILTER (WHERE COALESCE(desktop_surface, 'overlay') != 'app') AS overlayEvents,
+               COUNT(*) FILTER (WHERE desktop_surface = 'app') AS mainEvents
+        FROM events
+        WHERE desktop = 1
+          AND error IS NULL
+          AND occurred_at BETWEEN :start_day AND :now
+        GROUP BY day
+        """,
+        {"start_day": start_day, "now": now},
+    )
+    daily_map = {
+        int(drow["bucket"]): {
+            "uv": int(drow["uv"] or 0),
+            "events": int(drow["events"] or 0),
+            "overlayEvents": int(drow["overlayEvents"] or 0),
+            "mainEvents": int(drow["mainEvents"] or 0),
+        }
+        for drow in daily_rows
+    }
+    empty_day = {"uv": 0, "events": 0, "overlayEvents": 0, "mainEvents": 0}
+    daily = [
+        {
+            "date": datetime.fromtimestamp(bucket, timezone.utc).strftime("%Y-%m-%d"),
+            **daily_map.get(bucket, empty_day),
+        }
+        for bucket in range(start_day, end_day + 1, _DAY)
+    ]
+
+    recent_rows = db.execute(
+        """
+        SELECT occurred_at, desktop_surface, desktop_version, pageview, feature, game, country
+        FROM events
+        WHERE desktop = 1
+          AND error IS NULL
+          AND occurred_at BETWEEN :history_ago AND :now
+        ORDER BY occurred_at DESC
+        LIMIT :limit
+        """,
+        {**bounds, "limit": _DESKTOP_RECENT_LIMIT},
+    )
+    recent = [
+        {
+            "occurredAt": _iso_utc(rrow["occurred_at"]),
+            "surface": "app" if rrow["desktop_surface"] == "app" else "overlay",
+            "version": rrow["desktop_version"],
+            "action": _event_action(rrow["feature"], rrow["pageview"]),
+            "game": rrow["game"],
+            "country": rrow["country"],
+        }
+        for rrow in recent_rows
+    ]
+
+    return {
+        "activeVisitors5m": int(row["activeVisitors5m"] or 0) if row else 0,
+        "todayUv": int(row["todayUv"] or 0) if row else 0,
+        "uv24h": uv24h,
+        "uv7d": int(row["uv7d"] or 0) if row else 0,
+        "events24h": int(row["events24h"] or 0) if row else 0,
+        "events7d": int(row["events7d"] or 0) if row else 0,
+        "sharePct24h": share_pct,
+        "overlayEvents24h": int(row["overlayEvents24h"] or 0) if row else 0,
+        "mainWindowEvents24h": int(row["mainWindowEvents24h"] or 0) if row else 0,
+        "pairedDevicesTotal": 0,
+        "pairedDevicesActive24h": 0,
+        "pairedDevicesActive7d": 0,
+        "versions": versions,
+        "daily": daily,
         "recent": recent,
     }
 
@@ -363,7 +550,10 @@ class AnalyticsStore:
                        hover_busy INTEGER NOT NULL DEFAULT 0,
                        busy INTEGER NOT NULL DEFAULT 0,
                        translate_busy INTEGER NOT NULL DEFAULT 0,
-                       country TEXT
+                       country TEXT,
+                       desktop INTEGER NOT NULL DEFAULT 0,
+                       desktop_surface TEXT,
+                       desktop_version TEXT
                    )"""
             )
             # 기존 집계가 5xx 전체를 계속 셀 수 있도록 모든 5xx는 error=500으로 남긴다.
@@ -371,18 +561,22 @@ class AnalyticsStore:
             # hover_busy와 translate_busy는 그 503이 호버 미리보기 또는 임시 번역 대기열에서 나왔음을 표시한다.
             # 이 열들이 생기기 전의 기록은 나중에 어느 쪽 거절인지 가려낼 수 없으므로 0으로 남는다.
             columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
-            for column in ("hover_busy", "busy", "translate_busy"):
+            for column in ("hover_busy", "busy", "translate_busy", "desktop"):
                 if column not in columns:
                     db.execute(
                         f"ALTER TABLE events ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
                     )
-            if "country" not in columns:
-                db.execute("ALTER TABLE events ADD COLUMN country TEXT")
+            for text_col in ("country", "desktop_surface", "desktop_version"):
+                if text_col not in columns:
+                    db.execute(f"ALTER TABLE events ADD COLUMN {text_col} TEXT")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS events_occurred ON events(occurred_at)"
             )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS events_country_occurred ON events(country, occurred_at)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS events_desktop_occurred ON events(desktop, occurred_at)"
             )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS bot_hits (
@@ -419,6 +613,9 @@ class AnalyticsStore:
         country: str | None = None,
         hover_busy: bool = False,
         translate_busy: bool = False,
+        desktop: bool = False,
+        desktop_surface: str | None = None,
+        desktop_version: str | None = None,
         now: float | None = None,
     ) -> None:
         """Record a completed request selected by the HTTP layer.
@@ -432,6 +629,7 @@ class AnalyticsStore:
         if status == 429 or 500 <= status < 600:
             error = 429 if status == 429 else 500
             pageview, feature, game, country_code = False, None, None, None
+            is_desktop, clean_surface, clean_version = False, None, None
         elif not 200 <= status < 300:
             return
         elif feature is not None and feature not in _FEATURES:
@@ -442,6 +640,9 @@ class AnalyticsStore:
             if not pageview and feature is None:
                 game = None
             country_code = _normalize_country(country)
+            is_desktop, clean_surface, clean_version = _normalize_desktop_meta(
+                bool(desktop), desktop_surface, desktop_version
+            )
 
         stamp = time.time() if now is None else now
         day = _bucket_start(stamp, _DAY)
@@ -458,13 +659,14 @@ class AnalyticsStore:
             db.execute(
                 """INSERT INTO events
                        (occurred_at, day, visitor, mobile, pageview, feature, game, error,
-                        hover_busy, busy, translate_busy, country)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        hover_busy, busy, translate_busy, country,
+                        desktop, desktop_surface, desktop_version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     stamp,
                     day,
                     visitor,
-                    int(bool(mobile) and visitor is not None),
+                    int(bool(mobile) and not is_desktop and visitor is not None),
                     int(bool(pageview)),
                     feature,
                     game,
@@ -474,6 +676,9 @@ class AnalyticsStore:
                     # 임시 번역 대기열이 가득 차 거절한 503만 표시한다. 다른 상태 코드는 표시하지 않는다.
                     int(status == 503 and translate_busy),
                     country_code,
+                    int(is_desktop),
+                    clean_surface,
+                    clean_version,
                 ),
             )
 
@@ -582,6 +787,8 @@ class AnalyticsStore:
         feature: str | None = None,
         country: str | None = None,
         mobile: bool = False,
+        client_kind: str | None = None,
+        app_version: str | None = None,
         session_id: str | None = None,
         detail: dict[str, Any] | None = None,
         now: float | None = None,
@@ -609,6 +816,8 @@ class AnalyticsStore:
                 feature=feature,
                 country=country,
                 mobile=mobile,
+                client_kind=client_kind,
+                app_version=app_version,
                 session_id=session_id,
                 message=message,
                 detail=detail,
@@ -627,6 +836,7 @@ class AnalyticsStore:
         category: str = "all",
         level: str = "all",
         game: str = "all",
+        client: str = "all",
         hours: int = 24,
         q: str = "",
         limit: int = 50,
@@ -649,6 +859,7 @@ class AnalyticsStore:
                 category=category,
                 level=level,
                 game=game,
+                client=client,
                 hours=hours,
                 q=q,
                 limit=limit,
@@ -745,11 +956,15 @@ class AnalyticsStore:
             )
             countries = _country_overview(db, stamp, today=today)
             bots = _bot_overview(db, stamp, today=today)
+            desktop_app = _desktop_app_overview(
+                db, stamp, today=today, total_uv24h=int(summary["uv24h"] or 0)
+            )
         active = summary.pop("activeVisitors5m")
         mobile = summary.pop("mobileUv")
         summary["mobileRatioPct"] = (
             round(100 * mobile / summary["uv24h"], 1) if summary["uv24h"] else 0.0
         )
+        summary["desktopRatioPct"] = desktop_app["sharePct24h"]
         return {
             "activeVisitors5m": active,
             "summary": summary,
@@ -762,4 +977,5 @@ class AnalyticsStore:
             "dbUsage": db_usage,
             "countries": countries,
             "bots": bots,
+            "desktopApp": desktop_app,
         }

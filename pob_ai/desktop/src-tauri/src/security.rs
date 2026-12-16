@@ -5,7 +5,10 @@
 // 4) Windows DPAPI(CryptProtectData/CryptUnprotectData) 기반 기기 토큰 암호화 저장 (JS 비노출)
 
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
+use tempfile::NamedTempFile;
 use url::Url;
 
 pub const DEFAULT_PROD_ORIGIN: &str = "https://pobagent.com";
@@ -134,43 +137,66 @@ pub fn validate_poe_clipboard(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+pub fn app_data_dir() -> Result<PathBuf, String> {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|base| base.join("POB AGENT"))
+        .ok_or_else(|| "로컬 앱 데이터 경로를 찾지 못했습니다.".to_string())
+}
+
 /// Windows DPAPI(현재 사용자 계정 전용)로 암호화된 기기 토큰 저장소.
 /// 평문 토큰은 디스크에 기록되지 않으며 프론트엔드 JS로 절대 반환하지 않는다.
 pub struct DeviceTokenStore {
     file_path: PathBuf,
+    legacy_path: PathBuf,
+    changes: Mutex<()>,
 }
 
 impl DeviceTokenStore {
     pub fn default_store() -> Result<Self, String> {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(PathBuf::from)
-            .ok_or_else(|| "로컬 앱 데이터 경로를 찾지 못했습니다.".to_string())?;
-        let dir = base.join("POB AGENT Overlay");
+        Self::in_dir(app_data_dir()?)
+    }
+
+    fn in_dir(dir: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| format!("보안 저장 폴더 생성 실패: {e}"))?;
         Ok(Self {
             file_path: dir.join("device.dpapi"),
+            legacy_path: dir.with_file_name("POB AGENT Overlay").join("device.dpapi"),
+            changes: Mutex::new(()),
         })
-    }
-
-    #[cfg(test)]
-    pub fn at_path(file_path: PathBuf) -> Self {
-        Self { file_path }
     }
 
     pub fn save(&self, token: &str) -> Result<(), String> {
         let encrypted = protect_bytes(token.as_bytes())?;
-        if let Some(parent) = self.file_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("저장 폴더 생성 실패: {e}"))?;
-        }
-        fs::write(&self.file_path, encrypted).map_err(|e| format!("토큰 저장 실패: {e}"))
+        let dir = self
+            .file_path
+            .parent()
+            .expect("device token has a directory");
+        fs::create_dir_all(dir).map_err(|e| format!("저장 폴더 생성 실패: {e}"))?;
+        let mut file = NamedTempFile::new_in(dir).map_err(|e| format!("토큰 저장 실패: {e}"))?;
+        file.write_all(&encrypted)
+            .map_err(|e| format!("토큰 기록 실패: {e}"))?;
+        let _guard = self.changes.lock().expect("device token change");
+        file.persist(&self.file_path)
+            .map_err(|e| format!("토큰 저장 실패: {}", e.error))?;
+        Ok(())
     }
 
     pub fn load(&self) -> Result<Option<String>, String> {
-        if !self.file_path.exists() {
-            return Ok(None);
-        }
-        let blob = fs::read(&self.file_path).map_err(|e| format!("토큰 읽기 실패: {e}"))?;
+        // Only an absent current file allows a legacy credential to be read.
+        let blob = match fs::read(&self.file_path).or_else(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                fs::read(&self.legacy_path)
+            } else {
+                Err(err)
+            }
+        }) {
+            Ok(blob) => blob,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("토큰 읽기 실패: {e}")),
+        };
         if blob.is_empty() {
             return Ok(None);
         }
@@ -185,8 +211,27 @@ impl DeviceTokenStore {
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        if self.file_path.exists() {
-            fs::remove_file(&self.file_path).map_err(|e| format!("토큰 삭제 실패: {e}"))?;
+        let _guard = self.changes.lock().expect("device token change");
+        self.remove_files()
+    }
+
+    /// A delayed response from a previous login must not revoke its replacement.
+    pub fn clear_if_current(&self, token: &str) -> Result<(), String> {
+        let _guard = self.changes.lock().expect("device token change");
+        if self.load()?.as_deref() != Some(token) {
+            return Ok(());
+        }
+        self.remove_files()
+    }
+
+    fn remove_files(&self) -> Result<(), String> {
+        // Removing the current file first would expose the old token on failure.
+        for path in [&self.legacy_path, &self.file_path] {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != ErrorKind::NotFound {
+                    return Err(format!("토큰 삭제 실패: {e}"));
+                }
+            }
         }
         Ok(())
     }
@@ -367,15 +412,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_dpapi_roundtrip_encrypts_token_and_never_stores_plaintext() {
-        let tmp = std::env::temp_dir().join(format!(
-            "pob_agent_dpapi_test_{}.dpapi",
-            std::process::id()
-        ));
-        let store = DeviceTokenStore::at_path(tmp.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DeviceTokenStore::in_dir(tmp.path().join("POB AGENT")).unwrap();
         let secret = "pob_overlay_secret_token_test_1234567890";
         store.save(secret).unwrap();
 
-        let disk_bytes = fs::read(&tmp).unwrap();
+        let disk_bytes = fs::read(&store.file_path).unwrap();
         assert!(
             !disk_bytes
                 .windows(secret.len())
@@ -385,5 +427,24 @@ mod tests {
         assert_eq!(store.load().unwrap().as_deref(), Some(secret));
         store.clear().unwrap();
         assert_eq!(store.load().unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_token_only_fills_a_missing_store_and_cannot_resurface_after_revoke() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("POB AGENT");
+        let legacy = tmp.path().join("POB AGENT Overlay");
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("device.dpapi"), protect_bytes(b"old").unwrap()).unwrap();
+        let store = DeviceTokenStore::in_dir(dir.clone()).unwrap();
+        assert_eq!(store.load().unwrap().as_deref(), Some("old"));
+        fs::write(&store.file_path, b"invalid ciphertext").unwrap();
+        assert!(store.load().is_err());
+        store.save("new").unwrap();
+        store.clear_if_current("old").unwrap();
+        assert_eq!(store.load().unwrap().as_deref(), Some("new"));
+        store.clear_if_current("new").unwrap();
+        assert_eq!(DeviceTokenStore::in_dir(dir).unwrap().load().unwrap(), None);
     }
 }

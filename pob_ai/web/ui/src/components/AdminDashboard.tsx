@@ -18,6 +18,7 @@ import {
   LogIn,
   LogOut,
   MessageSquare,
+  Monitor,
   Radar,
   RefreshCw,
   Server,
@@ -74,6 +75,10 @@ const FEATURE_LABELS: Record<string, string> = {
   item_compare: "아이템 단일 비교",
   item_compare_slots: "아이템 슬롯 비교",
   overlay_compare: "오버레이 빌드 비교",
+  overlay_price_check: "앱 오버레이 시세 검색",
+  overlay_craft_upside: "앱 크래프팅 호가 비교",
+  overlay_session: "앱 세션 동기화",
+  desktop_login: "데스크톱 앱 로그인",
 };
 
 const COUNTRY_ACTION_LABELS: Record<string, string> = {
@@ -88,7 +93,27 @@ const COUNTRY_ACTION_LABELS: Record<string, string> = {
   item_compare: "아이템 비교",
   item_compare_slots: "아이템 슬롯 비교",
   overlay_compare: "오버레이 비교",
+  overlay_price_check: "앱 시세 검색",
+  overlay_craft_upside: "앱 크래프팅 비교",
+  overlay_session: "앱 세션 동기화",
+  desktop_login: "앱 로그인",
 };
+
+function formatClientKindBadge(
+  clientKind: string | null | undefined,
+  mobile: boolean,
+): { label: string; cls: string } {
+  if (clientKind === "desktop_overlay") {
+    return { label: "앱 오버레이", cls: "is-desktop-overlay" };
+  }
+  if (clientKind === "desktop_app") {
+    return { label: "앱 본창", cls: "is-desktop-app" };
+  }
+  if (clientKind === "mobile" || mobile) {
+    return { label: "모바일", cls: "is-mobile" };
+  }
+  return { label: "PC 웹", cls: "is-web" };
+}
 
 const regionDisplayNamesKo: Intl.DisplayNames | null = (() => {
   try {
@@ -1039,6 +1064,17 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
   const ecWarnings = ec ? ec.importAnomalies24h + ec.itemErrors24h : 0;
   const uw = updatesSummary ?? overview?.updateWatchSummary;
   const mobilePct = Math.max(0, Math.min(100, Math.round(sm?.mobileRatioPct ?? 0)));
+  const desktopApp = overview?.desktopApp;
+  const desktopPct = Math.max(
+    0,
+    Math.min(100, Math.round(sm?.desktopRatioPct ?? desktopApp?.sharePct24h ?? 0)),
+  );
+  const desktopTotal24h =
+    (desktopApp?.overlayEvents24h ?? 0) + (desktopApp?.mainWindowEvents24h ?? 0);
+  const desktopOverlayPct =
+    desktopTotal24h > 0
+      ? Math.round(((desktopApp?.overlayEvents24h ?? 0) / desktopTotal24h) * 100)
+      : 0;
   // 이전 서버의 5xx 집계에는 혼잡 응답이 포함될 수 있어 집계 범위를 함께 표시한다.
   const failed5xx = sm?.failed5xx_24h;
   const legacy5xx = sm?.unexpectedErrors5xx_24h;
@@ -1334,7 +1370,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
 
           <div className="admin-kpi-card">
             <div className="admin-kpi-head">
-              <span>모바일 vs 데스크톱 (24h)</span>
+              <span>접속 환경 (24h)</span>
               <Smartphone size={15} />
             </div>
             <strong className="admin-kpi-val">
@@ -1343,6 +1379,10 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             <div className="admin-ratio-bar">
               <div className="bar-a" style={{ width: `${mobilePct}%` }} />
             </div>
+            <span className="admin-kpi-sub">
+              데스크톱 앱 {desktopPct}% · 24h {fmtNum(desktopApp?.uv24h)}명 (5분{" "}
+              {fmtNum(desktopApp?.activeVisitors5m)}명)
+            </span>
           </div>
 
           <div className="admin-kpi-card">
@@ -1499,6 +1539,144 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
                 })
               )}
             </div>
+          </div>
+        </section>
+
+        {/* 3.2. 데스크톱 앱(Windows 네이티브) 접속 현황 */}
+        <section className="admin-panel admin-desktop-panel">
+          <div className="admin-panel-head">
+            <div className="admin-fb-title">
+              <Monitor size={15} color="var(--gold)" />
+              <h3>Windows 데스크톱 앱 접속 현황 (POB AGENT Desktop)</h3>
+              <span className="admin-pill tone-gold">
+                실시간 5분 {fmtNum(desktopApp?.activeVisitors5m ?? 0)}명
+              </span>
+            </div>
+            <span className="admin-subpanel-note">
+              User-Agent (`POB-AGENT-Desktop`) 및 오버레이 API 기준 자동 판별
+            </span>
+          </div>
+
+          <div className="admin-db-kpi-grid">
+            <div className="admin-db-kpi">
+              <span>앱 순방문자 (오늘 / 24h / 7일)</span>
+              <strong className="gold">
+                {fmtNum(desktopApp?.uv24h ?? 0)}{" "}
+                <small>
+                  명 (전체 {desktopApp ? `${desktopApp.sharePct24h.toFixed(1)}%` : "0.0%"})
+                </small>
+              </strong>
+              <small>
+                오늘 {fmtNum(desktopApp?.todayUv ?? 0)}명 · 7일 {fmtNum(desktopApp?.uv7d ?? 0)}명
+              </small>
+            </div>
+
+            <div className="admin-db-kpi">
+              <span>앱 요청 · 표면 비중 (24h)</span>
+              <strong>
+                {fmtNum(desktopApp?.events24h ?? 0)}{" "}
+                <small>건 · 7일 {fmtNum(desktopApp?.events7d ?? 0)}건</small>
+              </strong>
+              <small>
+                오버레이 {fmtNum(desktopApp?.overlayEvents24h ?? 0)}건 ({desktopOverlayPct}%) ·
+                앱 본창 {fmtNum(desktopApp?.mainWindowEvents24h ?? 0)}건
+              </small>
+            </div>
+
+            <div className="admin-db-kpi">
+              <span>연동 기기 (Google 로그인)</span>
+              <strong>
+                {fmtNum(desktopApp?.pairedDevicesActive24h ?? 0)}{" "}
+                <small>/ 전체 {fmtNum(desktopApp?.pairedDevicesTotal ?? 0)}대</small>
+              </strong>
+              <small>
+                최근 7일 활성 기기 {fmtNum(desktopApp?.pairedDevicesActive7d ?? 0)}대
+              </small>
+            </div>
+
+            <div className="admin-db-kpi">
+              <span>활성 앱 버전 분포 (24h)</span>
+              {(desktopApp?.versions ?? []).length === 0 ? (
+                <small>수집된 앱 버전 기록이 아직 없습니다.</small>
+              ) : (
+                <div className="admin-desktop-versions">
+                  {(desktopApp?.versions ?? []).slice(0, 4).map((v) => (
+                    <span key={v.version} className="admin-client-pill is-desktop-app">
+                      v{v.version} · {fmtNum(v.uv24h)}명 ({fmtNum(v.events24h)}건)
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="admin-subpanel">
+            <div className="admin-subpanel-head">
+              <h4>최근 데스크톱 앱 접속 기록</h4>
+              <span className="admin-subpanel-note">
+                최근 {fmtNum(desktopApp?.recent?.length ?? 0)}건 (오버레이 · 앱 본창 통합)
+              </span>
+            </div>
+            {(desktopApp?.recent ?? []).length === 0 ? (
+              <div className="admin-empty-box">
+                아직 데스크톱 앱으로 접속된 기록이 없습니다. 앱 실행 후 로그인·시세 검색·창 열기를
+                수행하면 실시간으로 집계됩니다.
+              </div>
+            ) : (
+              <div className="admin-desktop-recent-table">
+                <div className="admin-desktop-recent-row is-head">
+                  <span>시각</span>
+                  <span>클라이언트</span>
+                  <span>버전</span>
+                  <span>활동</span>
+                  <span>게임</span>
+                  <span>국가</span>
+                </div>
+                {(desktopApp?.recent ?? []).slice(0, 20).map((ev, idx) => {
+                  const evMs = ev.occurredAt ? Date.parse(ev.occurredAt) : NaN;
+                  const badge =
+                    ev.surface === "app"
+                      ? { label: "앱 본창", cls: "is-desktop-app" }
+                      : { label: "앱 오버레이", cls: "is-desktop-overlay" };
+                  return (
+                    <div
+                      key={`${ev.occurredAt ?? "ts"}-${ev.surface}-${idx}`}
+                      className="admin-desktop-recent-row"
+                    >
+                      <span
+                        className="tone-muted"
+                        title={ev.occurredAt ? fmtIsoShort(ev.occurredAt) : undefined}
+                      >
+                        {fmtIsoTime(ev.occurredAt)}
+                        {Number.isFinite(evMs) && (
+                          <small className="admin-country-rel">
+                            {" "}
+                            {formatRelativeTime(evMs, true)}
+                          </small>
+                        )}
+                      </span>
+                      <span>
+                        <span className={`admin-client-pill ${badge.cls}`}>{badge.label}</span>
+                      </span>
+                      <span className="tone-muted">
+                        {ev.version ? `v${ev.version}` : "-"}
+                      </span>
+                      <span>{COUNTRY_ACTION_LABELS[ev.action] ?? ev.action}</span>
+                      <span>
+                        {ev.game ? (
+                          <span className={`pill game-${ev.game}`}>
+                            {ev.game === "poe2" ? "PoE2" : "PoE1"}
+                          </span>
+                        ) : (
+                          <span className="tone-muted">-</span>
+                        )}
+                      </span>
+                      <span className="tone-muted">{ev.country || "-"}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </section>
 
@@ -1729,7 +1907,16 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
                             <span className="tone-muted">-</span>
                           )}
                         </span>
-                        <span className="tone-muted">{ev.mobile ? "모바일" : "PC"}</span>
+                        <span>
+                          {(() => {
+                            const badge = formatClientKindBadge(ev.clientKind, ev.mobile);
+                            return (
+                              <span className={`admin-client-pill ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                            );
+                          })()}
+                        </span>
                       </div>
                     );
                   })}

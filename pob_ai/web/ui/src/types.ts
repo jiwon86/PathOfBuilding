@@ -1721,12 +1721,58 @@ export interface AdminCountryRankRow {
   lastSeenAt: string | null;
 }
 
+export type AdminClientKind = "web" | "mobile" | "desktop_app" | "desktop_overlay";
+export type AdminClientFilter = "all" | "desktop" | "web" | "mobile";
+
+export interface AdminDesktopAppVersionRow {
+  version: string;
+  uv24h: number;
+  uv7d: number;
+  events24h: number;
+}
+
+export interface AdminDesktopAppDailyPoint {
+  date: string;
+  uv: number;
+  events: number;
+  overlayEvents: number;
+  mainEvents: number;
+}
+
+export interface AdminDesktopAppRecentRow {
+  occurredAt: string | null;
+  surface: "overlay" | "app";
+  version: string | null;
+  action: string;
+  game: GameId | null;
+  country: string | null;
+}
+
+export interface AdminDesktopAppOverview {
+  activeVisitors5m: number;
+  todayUv: number;
+  uv24h: number;
+  uv7d: number;
+  events24h: number;
+  events7d: number;
+  sharePct24h: number;
+  overlayEvents24h: number;
+  mainWindowEvents24h: number;
+  pairedDevicesTotal: number;
+  pairedDevicesActive24h: number;
+  pairedDevicesActive7d: number;
+  versions: AdminDesktopAppVersionRow[];
+  daily: AdminDesktopAppDailyPoint[];
+  recent: AdminDesktopAppRecentRow[];
+}
+
 export interface AdminCountryRecentRow {
   occurredAt: string | null;
   country: string;
   action: string;
   game: GameId | null;
   mobile: boolean;
+  clientKind?: AdminClientKind;
 }
 
 export interface AdminCountryUsage {
@@ -1788,6 +1834,7 @@ export interface AdminOverview {
     uv7d: number;
     pv7d: number;
     mobileRatioPct: number;
+    desktopRatioPct?: number;
     poe1Events: number;
     poe2Events: number;
     rateLimit429_24h: number;
@@ -1807,6 +1854,7 @@ export interface AdminOverview {
   dbUsage?: AdminDbUsage;
   countries?: AdminCountryUsage;
   bots?: AdminBotUsage;
+  desktopApp?: AdminDesktopAppOverview;
   userCounts?: AdminUserSummary;
   errorLogCounts?: AdminErrorLogCounts;
   updateWatchSummary?: AdminUpdateWatchSummary;
@@ -1936,6 +1984,7 @@ export interface AdminErrorLogCounts {
   clientErrors24h: number;
   capacityBusy24h: number;
   botProbes24h?: number;
+  desktop24h?: number;
 }
 
 export interface AdminErrorLogRow {
@@ -1951,6 +2000,8 @@ export interface AdminErrorLogRow {
   feature: string | null;
   country: string | null;
   mobile: boolean;
+  clientKind?: AdminClientKind | null;
+  appVersion?: string | null;
   sessionId: string | null;
   message: string;
   detail: Record<string, unknown> | null;
@@ -2126,6 +2177,24 @@ export interface AdminUpdateWatchGame {
     flavourTotal: number;
     flavourWithKo: number;
   };
+}
+
+export interface DesktopReleaseNotesByLang {
+  ko?: string;
+  en?: string;
+  ja?: string;
+}
+
+export interface DesktopReleaseInfo {
+  available: boolean;
+  version: string | null;
+  pubDate: string | null;
+  notes: string | null;
+  notesByLang?: DesktopReleaseNotesByLang | null;
+  filename: string | null;
+  sizeBytes: number | null;
+  sha256: string | null;
+  downloadUrl: string | null;
 }
 
 export interface AdminUpdateWatchResponse {

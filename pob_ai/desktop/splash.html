@@ -7,15 +7,50 @@
   </head>
   <body>
     <div id="splash-card" class="splash-card" aria-label="POB AGENT 시작 중">
-      <img id="splash-art" class="splash-art" alt="" draggable="false" />
+      <svg
+        class="splash-scene"
+        viewBox="0 0 800 450"
+        preserveAspectRatio="xMidYMid slice"
+        aria-hidden="true"
+      >
+        <defs>
+          <radialGradient id="splash-gem-grad" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#fff4cc" stop-opacity="0.72" />
+            <stop offset="42%" stop-color="#f2b84b" stop-opacity="0.34" />
+            <stop offset="100%" stop-color="#f2b84b" stop-opacity="0" />
+          </radialGradient>
+          <linearGradient id="splash-arc-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#f5d282" stop-opacity="0" />
+            <stop offset="55%" stop-color="#f5d282" stop-opacity="0.85" />
+            <stop offset="100%" stop-color="#fff4d1" stop-opacity="1" />
+          </linearGradient>
+        </defs>
+        <image id="splash-art" x="0" y="0" width="800" height="450" />
+        <circle class="splash-gem-pulse" cx="400" cy="225" r="44" fill="url(#splash-gem-grad)" />
+        <g class="splash-orbit-group">
+          <circle
+            class="splash-orbit-sweep"
+            cx="400"
+            cy="225"
+            r="198"
+            fill="none"
+            stroke="url(#splash-arc-grad)"
+            stroke-width="3.6"
+            stroke-linecap="round"
+            pathLength="100"
+            stroke-dasharray="16 84"
+          />
+        </g>
+      </svg>
       <div class="splash-vignette" aria-hidden="true"></div>
       <div class="splash-sheen" aria-hidden="true"></div>
       <div class="splash-content">
         <div class="splash-brand-row">
           <span class="splash-title">POB AGENT</span>
+          <span id="splash-version" class="splash-version">v0.1.0</span>
         </div>
         <div class="splash-sub">
-          인게임에서 <kbd id="splash-hotkey">Ctrl+D</kbd> 로 시세·롤 즉시 확인
+          <kbd id="splash-hotkey">Ctrl+D</kbd> 시세 · <kbd id="splash-toggle-hotkey">Ctrl+Shift+P</kbd> 메인 앱
         </div>
         <div class="splash-bar-track" aria-hidden="true">
           <div class="splash-bar-fill"></div>

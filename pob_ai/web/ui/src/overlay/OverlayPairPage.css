@@ -13,9 +13,104 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 20px;
-  background: linear-gradient(180deg, #151317 0%, #0d0c0f 100%);
-  border-bottom: 1px solid var(--border-strong, #4e402f);
+  height: 44px;
+  padding: 0 20px;
+  background: rgba(10, 11, 16, 0.97);
+  border-bottom: 1px solid rgba(196, 162, 102, 0.22);
+}
+
+.ovp-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ovp-top-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 3px;
+  border: 1px solid rgba(132, 112, 78, 0.42);
+  background: linear-gradient(180deg, #17151c 0%, #100f14 100%);
+  color: #dcd3c4;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s, color 0.14s;
+}
+
+.ovp-top-btn:hover {
+  border-color: rgba(214, 182, 124, 0.68);
+  color: #f8e5b8;
+}
+
+.ovp-top-btn.is-gold {
+  border-color: rgba(214, 182, 124, 0.4);
+  background: linear-gradient(180deg, rgba(36, 30, 20, 0.9), rgba(20, 18, 16, 0.92));
+  color: #ebd096;
+}
+
+.ovp-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ovp-loading-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted, #988f80);
+  font-size: 13px;
+}
+
+.ovp-empty-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 5px;
+  background: rgba(10, 10, 14, 0.66);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ovp-manual-details {
+  padding: 0;
+  gap: 0;
+}
+
+.ovp-manual-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 20px;
+  color: #a89f90;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ovp-manual-summary::-webkit-details-marker {
+  display: none;
+}
+
+.ovp-manual-details[open] .ovp-manual-summary svg {
+  transform: rotate(180deg);
+}
+
+.ovp-manual-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0 20px 18px;
 }
 
 .ovp-brand {
@@ -197,6 +292,12 @@
   background: rgba(217, 91, 91, 0.12);
   border: 1px solid rgba(217, 91, 91, 0.45);
   color: #f3a1a1;
+}
+
+.ovp-status-banner.is-info {
+  background: rgba(200, 165, 103, 0.08);
+  border: 1px solid rgba(200, 165, 103, 0.3);
+  color: #d8cdb8;
 }
 
 .ovp-device-row {

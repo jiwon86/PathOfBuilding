@@ -1,0 +1,73 @@
+name: Build & Sign Windows Desktop Release
+
+on:
+  push:
+    tags:
+      - "desktop-v*"
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Optional in-app message (web translations use desktop/release-notes/<version>.json)
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install desktop frontend dependencies
+        working-directory: pob_ai/desktop
+        run: npm ci
+
+      - name: Run Rust unit & updater verification tests
+        working-directory: pob_ai/desktop/src-tauri
+        run: cargo test --locked
+
+      - name: Build and Ed25519-sign NSIS installer
+        working-directory: pob_ai/desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --bundles nsis --ci
+
+      - name: Package URL-safe installer, signature, and latest.json
+        shell: pwsh
+        env:
+          RELEASE_NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          $conf = Get-Content -Raw pob_ai/desktop/src-tauri/tauri.conf.json | ConvertFrom-Json
+          $version = [string]$conf.version
+          $nsisDir = "pob_ai/desktop/src-tauri/target/release/bundle/nsis"
+          $installer = Get-ChildItem -Path $nsisDir -Filter "*_${version}_*-setup.exe" | Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer not found in $nsisDir" }
+          $sig = "$($installer.FullName).sig"
+          if (-not (Test-Path $sig)) { throw "Updater signature not found: $sig" }
+
+          $outDir = "desktop-release-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $safeName = $installer.Name -replace '\s+', '-'
+          Copy-Item $installer.FullName (Join-Path $outDir $safeName)
+          Copy-Item $sig (Join-Path $outDir "$safeName.sig")
+          ./pob_ai/scripts/write_desktop_manifest.ps1 -InstallerPath (Join-Path $outDir $safeName) -Version $version -Notes $env:RELEASE_NOTES
+
+      - name: Upload signed Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pob-agent-desktop-windows
+          path: desktop-release-out/*
+          if-no-files-found: error

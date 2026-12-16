@@ -1,62 +1,13 @@
-// 사용자 커스텀 전역 단축키(기본 Ctrl+D) 파싱·저장 및
+// 시세 검색, 앱 전환, 패시브 트리 단축키 검증, 실행 중인 게임 식별,
 // 인게임 호버 아이템 자동 복사(Ctrl+Alt+C 우선, 미응답 시 Ctrl+C 폴백) + 클립보드 시퀀스 감지 모듈.
 
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
 
 pub const DEFAULT_HOTKEY_TEXT: &str = "Ctrl+D";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct OverlaySettings {
-    hotkey: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct HotkeySettingsStore {
-    path: PathBuf,
-}
-
-impl HotkeySettingsStore {
-    pub fn default_store() -> Self {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        Self {
-            path: base.join("POB AGENT Overlay").join("settings.json"),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn at_path(path: PathBuf) -> Self {
-        Self { path }
-    }
-
-    pub fn load_hotkey(&self) -> (Shortcut, String) {
-        if let Ok(raw) = fs::read_to_string(&self.path) {
-            if let Ok(parsed) = serde_json::from_str::<OverlaySettings>(&raw) {
-                if let Ok(ok) = parse_hotkey_string(&parsed.hotkey) {
-                    return ok;
-                }
-            }
-        }
-        parse_hotkey_string(DEFAULT_HOTKEY_TEXT).expect("default hotkey must be valid")
-    }
-
-    pub fn save_hotkey(&self, normalized: &str) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("설정 폴더 생성 실패: {e}"))?;
-        }
-        let body = serde_json::to_string_pretty(&OverlaySettings {
-            hotkey: normalized.to_string(),
-        })
-        .map_err(|e| format!("설정 직렬화 실패: {e}"))?;
-        fs::write(&self.path, body).map_err(|e| format!("단축키 설정 저장 실패: {e}"))
-    }
-}
+pub const DEFAULT_TOGGLE_HOTKEY_TEXT: &str = "Ctrl+Shift+P";
+pub const DEFAULT_PASSIVE_HUD_HOTKEY_TEXT: &str = "Ctrl+Shift+T";
 
 fn parse_key_token(token: &str) -> Result<(Code, &'static str, bool), String> {
     let upper = token.trim().to_ascii_uppercase();
@@ -110,6 +61,7 @@ fn parse_key_token(token: &str) -> Result<(Code, &'static str, bool), String> {
         "F11" => (Code::F11, "F11", true),
         "F12" => (Code::F12, "F12", true),
         "SPACE" => (Code::Space, "Space", false),
+        "TAB" => return Err("Alt+Tab 등 시스템 전환에 쓰이는 Tab 키는 지원하지 않습니다.".into()),
         "BACKQUOTE" | "`" | "~" => (Code::Backquote, "`", false),
         "MINUS" | "-" => (Code::Minus, "-", false),
         "EQUAL" | "=" => (Code::Equal, "=", false),
@@ -145,9 +97,12 @@ pub fn parse_hotkey_string(raw: &str) -> Result<(Shortcut, String), String> {
     for part in trimmed.split('+') {
         let tok = part.trim();
         if tok.is_empty() {
-            continue;
+            return Err("단축키 조합에 빈 키가 있습니다.".into());
         }
         match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" if has_ctrl => return Err("Ctrl 키가 중복되었습니다.".into()),
+            "alt" | "option" if has_alt => return Err("Alt 키가 중복되었습니다.".into()),
+            "shift" if has_shift => return Err("Shift 키가 중복되었습니다.".into()),
             "ctrl" | "control" => has_ctrl = true,
             "alt" | "option" => has_alt = true,
             "shift" => has_shift = true,
@@ -169,7 +124,7 @@ pub fn parse_hotkey_string(raw: &str) -> Result<(Shortcut, String), String> {
 
     let has_any_mod = has_ctrl || has_alt || has_shift;
     if !has_any_mod && !standalone_ok {
-        return Err("일반 문자/숫자 키는 Ctrl·Alt·Shift 중 하나와 함께 설정해 주세요. (F1~F12는 단독 가능)".into());
+        return Err("일반 문자/숫자 키는 Ctrl·Alt·Shift 중 하나와 함께 설정해 주세요.".into());
     }
 
     // 복사·붙여넣기·종료 등 핵심 OS/게임 단축키와 충돌하는 조합은 차단한다.
@@ -193,9 +148,10 @@ pub fn parse_hotkey_string(raw: &str) -> Result<(Shortcut, String), String> {
     if matches!(
         normalized.as_str(),
         "Ctrl+C" | "Ctrl+Alt+C" | "Ctrl+V" | "Ctrl+X" | "Ctrl+A" | "Alt+F4"
+            | "Ctrl+Space" | "F1" | "F8"
     ) {
         return Err(format!(
-            "기본 시스템·게임 복사 단축키({normalized})는 오버레이 단축키로 지정할 수 없습니다."
+            "시스템 또는 게임 예약 단축키({normalized})는 사용할 수 없습니다."
         ));
     }
 
@@ -205,7 +161,8 @@ pub fn parse_hotkey_string(raw: &str) -> Result<(Shortcut, String), String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopySynthResult {
-    FreshCopy,
+    /// 새 텍스트로 바뀐 순간의 클립보드 시퀀스 번호.
+    FreshCopy { before: u32, after: u32 },
     Unchanged,
     /// 대상 게임(예: 카카오 PathOfExile_KG)이 관리자 권한으로 실행 중이라 Windows UIPI가 입력 전송을 차단함
     ElevationRequired,
@@ -301,11 +258,93 @@ fn window_class_is_poe(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
 }
 
 #[cfg(windows)]
+fn poe_window_under_cursor() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT,
+    };
+
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return None;
+        }
+        let under = WindowFromPoint(pt);
+        if under.is_null() {
+            return None;
+        }
+        let root = GetAncestor(under, GA_ROOT);
+        let target = if root.is_null() { under } else { root };
+        window_class_is_poe(target).then_some(target)
+    }
+}
+
+#[cfg(windows)]
 fn find_poe_window() -> windows_sys::Win32::Foundation::HWND {
-    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
+
+    let foreground = unsafe { GetForegroundWindow() };
+    if window_class_is_poe(foreground) {
+        return foreground;
+    }
+    if let Some(under) = poe_window_under_cursor() {
+        return under;
+    }
 
     let class_w: Vec<u16> = "POEWindowClass\0".encode_utf16().collect();
     unsafe { FindWindowW(class_w.as_ptr(), std::ptr::null()) }
+}
+
+#[cfg(any(windows, test))]
+fn game_from_image(path: &str) -> Option<&'static str> {
+    let image = path.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+    if image.contains("pathofexile2") {
+        Some("poe2")
+    } else if image.contains("pathofexile") {
+        Some("poe1")
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub fn running_game() -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let hwnd = find_poe_window();
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid == 0 {
+        return None;
+    }
+    // 디렉터리 이름이나 지역화된 창 제목이 아닌 실행 파일명만 비교한다.
+    let mut path = vec![0u16; 32_768];
+    let mut len = path.len() as u32;
+    let ok = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        ok
+    };
+    if ok == 0 {
+        return None;
+    }
+    game_from_image(&String::from_utf16_lossy(&path[..len as usize])).map(str::to_owned)
+}
+
+#[cfg(not(windows))]
+pub fn running_game() -> Option<String> {
+    None
 }
 
 /// 현재 실행 중인 Path of Exile 1/2 창(`POEWindowClass`)이 관리자 권한으로 실행 중이고
@@ -361,37 +400,54 @@ pub fn is_foreground_our_process() -> bool {
 /// 포그라운드로 전환해 연속 `Ctrl+D` 검색 시 게임이 복사 키를 정상 수신하도록 보장한다.
 #[cfg(windows)]
 pub fn focus_poe_window_under_cursor_if_needed() -> bool {
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetCursorPos, GetForegroundWindow, SetForegroundWindow, WindowFromPoint,
-        GA_ROOT,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
-    unsafe {
-        let mut pt = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut pt) == 0 {
-            return false;
-        }
-        let under = WindowFromPoint(pt);
-        if under.is_null() {
-            return false;
-        }
-        let root = GetAncestor(under, GA_ROOT);
-        let target = if root.is_null() { under } else { root };
-        if !window_class_is_poe(target) {
-            return false;
-        }
-        if GetForegroundWindow() == target {
-            return false;
-        }
-        SetForegroundWindow(target) != 0
-    }
+    let Some(target) = poe_window_under_cursor() else {
+        return false;
+    };
+    unsafe { GetForegroundWindow() != target && SetForegroundWindow(target) != 0 }
 }
 
 #[cfg(not(windows))]
 pub fn focus_poe_window_under_cursor_if_needed() -> bool {
     false
 }
+
+#[cfg(any(windows, test))]
+const WAIT_FOR_PARENT: &str = "--wait-for-parent";
+
+#[cfg(any(windows, test))]
+fn restart_parent_pid(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<u32> {
+    if args.next()? != WAIT_FOR_PARENT {
+        return None;
+    }
+    let pid = args.next()?.to_str()?.parse::<u32>().ok()?;
+    (pid != 0 && pid != std::process::id() && args.next().is_none()).then_some(pid)
+}
+
+/// 승격한 앱이 기존 인스턴스에 다시 전달되지 않도록 종료를 기다린다.
+/// 기존 프로세스가 이미 종료됐거나 제한 시간이 지나면 일반 단일 인스턴스 검사를 진행한다.
+#[cfg(windows)]
+pub fn wait_for_parent_if_requested() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    let Some(pid) = restart_parent_pid(std::env::args_os().skip(1)) else {
+        return;
+    };
+    unsafe {
+        let parent = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !parent.is_null() {
+            WaitForSingleObject(parent, 10_000);
+            CloseHandle(parent);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn wait_for_parent_if_requested() {}
 
 /// Windows 표준 UAC 승격 프롬프트(`ShellExecuteW("runas")`)로 현재 실행 파일을 관리자 권한으로 다시 실행한다.
 #[cfg(windows)]
@@ -410,6 +466,8 @@ pub fn launch_self_as_admin() -> Result<(), String> {
 
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
     let file_w = to_wide(exe.as_os_str());
+    let args = format!("{WAIT_FOR_PARENT} {}", std::process::id());
+    let args_w = to_wide(std::ffi::OsStr::new(&args));
     let dir_w = dir.map(|d| to_wide(d.as_os_str()));
 
     let res = unsafe {
@@ -417,7 +475,7 @@ pub fn launch_self_as_admin() -> Result<(), String> {
             std::ptr::null_mut(),
             verb.as_ptr(),
             file_w.as_ptr(),
-            std::ptr::null(),
+            args_w.as_ptr(),
             dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
             SW_SHOWNORMAL,
         )
@@ -433,13 +491,23 @@ pub fn launch_self_as_admin() -> Result<(), String> {
     Err("관리자 권한 재실행은 Windows에서만 지원됩니다.".into())
 }
 
+#[cfg(windows)]
+pub fn clipboard_sequence() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_sequence() -> u32 {
+    0
+}
+
 /// Windows에서 현재 활성 창(PoE)에 하드웨어 스캔코드 포함 Ctrl+Alt+C(미응답 시 Ctrl+C 폴백)를
 /// 프레임 간격을 두고 전송한 뒤 클립보드 시퀀스 번호가 갱신될 때까지 대기한다.
 /// - 대상 창이 관리자 권한이고 본 앱이 일반 권한이면 UIPI 차단을 즉시 감지해 `ElevationRequired`를 반환한다.
 /// - 매 시도에서 Ctrl/Alt/C를 명시적으로 눌렀다 해제해 단축키 손을 떼는 순간의 Ctrl 탈락과 키 걸림을 모두 방지한다.
 #[cfg(windows)]
 pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
-    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_C, VK_LCONTROL, VK_LMENU,
@@ -487,21 +555,18 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
         sent as usize == events.len()
     }
 
-    // 0) 포그라운드 창(또는 PoE 창)이 관리자 권한인데 본 앱이 일반 권한이면 UIPI 차단을 즉시 안내한다.
-    if !is_current_process_elevated() {
-        let fg = unsafe { GetForegroundWindow() };
-        if !fg.is_null() {
-            let mut fg_pid: u32 = 0;
-            unsafe {
-                GetWindowThreadProcessId(fg, &mut fg_pid);
-            }
-            if is_pid_elevated_above_us(fg_pid) {
-                return CopySynthResult::ElevationRequired;
-            }
-        }
+    // 다른 앱에 복사 키를 보내지 않는다. 수동 복사된 아이템은 호출자가 검증한다.
+    let target = unsafe { GetForegroundWindow() };
+    if !window_class_is_poe(target) {
+        return CopySynthResult::Unchanged;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(target, &mut pid) };
+    if is_pid_elevated_above_us(pid) {
+        return CopySynthResult::ElevationRequired;
     }
 
-    fn send_copy_combo(with_alt: bool) -> bool {
+    fn send_copy_combo(target: HWND, with_alt: bool) -> bool {
         // 1) 충돌 수식키(Shift/Win, 또는 Ctrl+C 폴백 시 Alt) 해제
         let mut release_seq: Vec<INPUT> = Vec::with_capacity(6);
         if is_down(VK_LSHIFT) {
@@ -533,25 +598,31 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
 
         // 2) 수식키 → C 키를 PoE 게임 루프 프레임 간격으로 순차 입력한다.
         // 사용자가 Ctrl+D에서 막 손을 떼는 순간에도 Ctrl이 누락되지 않도록 명시적으로 Ctrl을 누르고 마지막에 해제한다.
-        if !send_inputs(&[key_event(VK_LCONTROL, false)]) {
+        if unsafe { GetForegroundWindow() } != target
+            || !send_inputs(&[key_event(VK_LCONTROL, false)])
+        {
             return false;
         }
         std::thread::sleep(Duration::from_millis(14));
 
         if with_alt {
-            if !send_inputs(&[key_event(VK_LMENU, false)]) {
+            if unsafe { GetForegroundWindow() } != target
+                || !send_inputs(&[key_event(VK_LMENU, false)])
+            {
                 let _ = send_inputs(&[key_event(VK_LCONTROL, true)]);
                 return false;
             }
             std::thread::sleep(Duration::from_millis(14));
         }
 
-        let c_down_ok = send_inputs(&[key_event(VK_C, false)]);
-        std::thread::sleep(Duration::from_millis(38));
-
-        // 3) 역순 해제(C -> Alt -> Ctrl)로 키 걸림(stuck key)을 원천 차단한다.
-        let _ = send_inputs(&[key_event(VK_C, true)]);
-        std::thread::sleep(Duration::from_millis(12));
+        // 3) 입력 중에 포커스를 잃으면 C 전송을 중단하고 수식키만 해제한다.
+        let c_down_ok = unsafe { GetForegroundWindow() } == target
+            && send_inputs(&[key_event(VK_C, false)]);
+        if c_down_ok {
+            std::thread::sleep(Duration::from_millis(38));
+            let _ = send_inputs(&[key_event(VK_C, true)]);
+            std::thread::sleep(Duration::from_millis(12));
+        }
         let mut up_mods: Vec<INPUT> = Vec::with_capacity(2);
         if with_alt {
             up_mods.push(key_event(VK_LMENU, true));
@@ -562,38 +633,43 @@ pub fn synthesize_poe_copy_and_wait() -> CopySynthResult {
         c_down_ok
     }
 
-    fn wait_clipboard_change(seq_before: u32, timeout_ms: u64) -> bool {
+    fn wait_clipboard_change(seq_before: u32, timeout_ms: u64) -> Option<u32> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         while Instant::now() < deadline {
-            let cur = unsafe { GetClipboardSequenceNumber() };
-            if cur != seq_before {
+            let cur = clipboard_sequence();
+            if cur != 0 && cur != seq_before {
                 // 게임이 클립보드 텍스트 커밋을 마칠 수 있게 아주 짧게 대기
                 std::thread::sleep(Duration::from_millis(18));
-                return true;
+                return Some(cur);
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        false
+        None
     }
 
     // 전역 단축키 트리거 직후 게임 입력 큐 안정화 대기
     std::thread::sleep(Duration::from_millis(40));
 
-    // 1차 시도: Ctrl+Alt+C (가변 롤 구간·접두/접미 티어 포함 정밀 복사)
-    let seq1 = unsafe { GetClipboardSequenceNumber() };
-    let sent1 = send_copy_combo(true);
-    if wait_clipboard_change(seq1, 260) {
-        return CopySynthResult::FreshCopy;
+    // 정밀 복사(Ctrl+Alt+C) 우선, 미응답 시 일반 복사(Ctrl+C)를 한 번만 시도한다.
+    let mut send_failed = false;
+    for (with_alt, timeout) in [(true, 260), (false, 200)] {
+        if unsafe { GetForegroundWindow() } != target {
+            return CopySynthResult::Unchanged;
+        }
+        let before = clipboard_sequence();
+        if !send_copy_combo(target, with_alt) {
+            send_failed = true;
+            continue;
+        }
+        if let Some(seq) = wait_clipboard_change(before, timeout) {
+            return CopySynthResult::FreshCopy { before, after: seq };
+        }
     }
 
-    // 2차 폴백: Ctrl+C (일부 품목·환경 호환)
-    let seq2 = unsafe { GetClipboardSequenceNumber() };
-    let sent2 = send_copy_combo(false);
-    if wait_clipboard_change(seq2, 200) {
-        return CopySynthResult::FreshCopy;
+    if unsafe { GetForegroundWindow() } != target {
+        return CopySynthResult::Unchanged;
     }
-
-    if (!sent1 || !sent2 || is_poe_running_elevated()) && !is_current_process_elevated() {
+    if (send_failed || is_poe_running_elevated()) && !is_current_process_elevated() {
         return CopySynthResult::ElevationRequired;
     }
 
@@ -620,30 +696,49 @@ mod tests {
         let (_, norm3) = parse_hotkey_string("f2").unwrap();
         assert_eq!(norm3, "F2");
 
-        // 단독 문자, 복사/붙여넣기, Win 키 차단
-        assert!(parse_hotkey_string("D").is_err());
-        assert!(parse_hotkey_string("Ctrl+C").is_err());
-        assert!(parse_hotkey_string("Ctrl+Alt+C").is_err());
-        assert!(parse_hotkey_string("Ctrl+V").is_err());
-        assert!(parse_hotkey_string("Win+D").is_err());
+        let search = parse_hotkey_string(DEFAULT_HOTKEY_TEXT).unwrap();
+        let toggle = parse_hotkey_string(DEFAULT_TOGGLE_HOTKEY_TEXT).unwrap();
+        let tree = parse_hotkey_string(DEFAULT_PASSIVE_HUD_HOTKEY_TEXT).unwrap();
+        assert_eq!(search.1, "Ctrl+D");
+        assert_eq!(toggle.1, "Ctrl+Shift+P");
+        assert_eq!(tree.1, "Ctrl+Shift+T");
+        assert_ne!(search.0, toggle.0);
+        assert_ne!(tree.0, search.0);
+        assert_ne!(tree.0, toggle.0);
+        assert_eq!(tree, parse_hotkey_string("Shift + Control + KeyT").unwrap());
+        assert_eq!(toggle, parse_hotkey_string("Shift + Control + KeyP").unwrap());
+        assert!(parse_hotkey_string("Ctrl+F8").is_ok());
+        for input in [
+            "D", "Ctrl+C", "Ctrl+Alt+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Alt+F4",
+            "Ctrl+Space", "Alt+Tab", "F1", "F8", "Win+D", "Control+KeyC",
+            "OPTION + CONTROL + KeyC", "ctrl + space", "f8", "Ctrl+Ctrl+D", "Ctrl++D",
+            "Ctrl+D+", "Alt+D+E",
+        ] {
+            assert!(parse_hotkey_string(input).is_err(), "{input}");
+        }
     }
 
     #[test]
-    fn hotkey_settings_store_persists_and_loads_custom_hotkey() {
-        let tmp = std::env::temp_dir().join(format!(
-            "pob_overlay_hotkey_test_{}.json",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&tmp);
-        let store = HotkeySettingsStore::at_path(tmp.clone());
+    fn game_detection_uses_only_the_executable_name() {
+        assert_eq!(game_from_image(r"C:\PathOfExile2\PathOfExile_KG.exe"), Some("poe1"));
+        assert_eq!(game_from_image("PathOfExileSteam.exe"), Some("poe1"));
+        assert_eq!(game_from_image("PathOfExile2.exe"), Some("poe2"));
+        assert_eq!(game_from_image("PATHOFEXILE2STEAM.EXE"), Some("poe2"));
+        assert_eq!(game_from_image(r"C:\PathOfExile2\unknown.exe"), None);
+    }
 
-        // 초기 기본값은 Ctrl+D
-        assert_eq!(store.load_hotkey().1, "Ctrl+D");
-
-        // 사용자 지정 단축키 저장 후 복원
-        store.save_hotkey("Alt+E").unwrap();
-        assert_eq!(store.load_hotkey().1, "Alt+E");
-
-        let _ = fs::remove_file(&tmp);
+    #[test]
+    fn elevation_handoff_only_waits_for_an_explicit_other_pid() {
+        fn parse(args: &[&str]) -> Option<u32> {
+            restart_parent_pid(args.iter().map(std::ffi::OsString::from))
+        }
+        let other = std::process::id().saturating_add(1);
+        assert_eq!(parse(&[WAIT_FOR_PARENT, &other.to_string()]), Some(other));
+        assert_eq!(parse(&[WAIT_FOR_PARENT, &std::process::id().to_string()]), None);
+        assert_eq!(parse(&[WAIT_FOR_PARENT, "0"]), None);
+        assert_eq!(parse(&[WAIT_FOR_PARENT, "invalid"]), None);
+        assert_eq!(parse(&[WAIT_FOR_PARENT, "42", "extra"]), None);
+        assert_eq!(parse(&["--other", "42"]), None);
+        assert_eq!(parse(&[]), None);
     }
 }

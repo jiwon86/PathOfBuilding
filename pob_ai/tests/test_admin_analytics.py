@@ -92,6 +92,7 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         "uv7d": 6,
         "pv7d": 5,
         "mobileRatioPct": 50.0,
+        "desktopRatioPct": 0.0,
         "poe1Events": 2,
         "poe2Events": 2,
         "rateLimit429_24h": 1,
@@ -132,6 +133,10 @@ def test_utc_series_rolling_windows_and_successful_activity(tmp_path: Path) -> N
         {"name": "item_compare", "count24h": 0, "count7d": 0},
         {"name": "item_compare_slots", "count24h": 0, "count7d": 0},
         {"name": "overlay_compare", "count24h": 0, "count7d": 0},
+        {"name": "overlay_price_check", "count24h": 0, "count7d": 0},
+        {"name": "overlay_craft_upside", "count24h": 0, "count7d": 0},
+        {"name": "overlay_session", "count24h": 0, "count7d": 0},
+        {"name": "desktop_login", "count24h": 0, "count7d": 0},
     ]
 
 

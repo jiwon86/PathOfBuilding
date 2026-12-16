@@ -38,6 +38,7 @@ import { BRAND_NAME } from "./brand";
 import { PobLoadMask } from "./components/PobLoadMask";
 import { SiteHeader } from "./components/SiteHeader";
 import { isDbPath, removeBuildParams } from "./db/route";
+import { isDownloadPath } from "./desktopApp";
 import { guideApi } from "./guides/api";
 import { guideDetailPath, isGuidesPath, parseGuideRoute } from "./guides/route";
 import type { MyGuideSummary } from "./guides/types";
@@ -123,6 +124,7 @@ const OverlayPairPage = lazyWithRecovery(() =>
 );
 
 const DbWorkspace = lazyWithRecovery(() => import("./db/DbWorkspace"));
+const DesktopDownloadPage = lazyWithRecovery(() => import("./components/DesktopDownloadPage"));
 const GuideDirectoryPage = lazyWithRecovery(() => import("./guides/GuideDirectoryPage"));
 const GuideReaderPage = lazyWithRecovery(() => import("./guides/GuideReaderPage"));
 const GuideDrawerEditor = lazyWithRecovery(() => import("./guides/GuideDrawerEditor"));
@@ -274,10 +276,14 @@ export const App: React.FC = () => {
 
   if (overlayPairRoute) {
     return (
-      <Suspense fallback={<PobLoadMask variant="fullscreen" label="기기 연결 화면을 여는 중…" />}>
+      <Suspense fallback={<PobLoadMask variant="fullscreen" label="연결된 PC 관리 화면을 여는 중…" />}>
         <OverlayPairPage
           onExit={() => {
             window.history.pushState(null, "", "/");
+            setOverlayPairRoute(false);
+          }}
+          onGoDownload={() => {
+            window.history.pushState(null, "", "/download");
             setOverlayPairRoute(false);
           }}
         />
@@ -298,10 +304,17 @@ export const App: React.FC = () => {
     );
   }
 
-  return <MainApp />;
+  return (
+    <MainApp
+      onOpenOverlayPair={() => {
+        window.history.pushState(null, "", "/overlay/pair");
+        setOverlayPairRoute(true);
+      }}
+    />
+  );
 };
 
-const MainApp: React.FC = () => {
+const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPair }) => {
   const { lang, isKo, t, tKey } = useI18n();
   const {
     packs,
@@ -321,12 +334,30 @@ const MainApp: React.FC = () => {
   const [address, setAddress] = useState(() => window.location.pathname + window.location.search);
   const dbOpen = isDbPath(address.split("?")[0]);
   const guidesOpen = isGuidesPath(address.split("?")[0]);
-  const subAppOpen = dbOpen || guidesOpen;
+  const downloadOpen = isDownloadPath(address.split("?")[0]);
+  const subAppOpen = dbOpen || guidesOpen || downloadOpen;
   const guideRoute = useMemo(
     () => (guidesOpen ? parseGuideRoute(address) : null),
     [guidesOpen, address],
   );
   useEffect(() => {
+    if (downloadOpen) {
+      applyDocumentSeo({
+        title: isKo
+          ? "Windows 앱 다운로드 — POB AGENT"
+          : lang === "ja"
+            ? "Windowsアプリ ダウンロード — POB AGENT"
+            : "Download Windows App — POB AGENT",
+        description: isKo
+          ? "PoE 1 & 2 인게임 Ctrl+D 실시간 시세·크래프팅 호가 비교와 내 빌드 즉시 비교를 지원하는 POB AGENT Windows 데스크톱 앱을 다운로드하세요."
+          : lang === "ja"
+            ? "PoE 1 & 2 ゲーム内 Ctrl+D 相場チェック・クラフト期待値・ビルド比較対応の POB AGENT Windows デスクトップアプリをダウンロード。"
+            : "Download the POB AGENT Windows desktop app for in-game Ctrl+D price checks, open-affix crafting upside, and live PoB build comparison.",
+        canonicalPath: "/download",
+        lang,
+      });
+      return;
+    }
     if (subAppOpen) return;
     if (state) {
       document.title = `${state.summary.name} — POB AGENT`;
@@ -346,7 +377,7 @@ const MainApp: React.FC = () => {
       canonicalPath: "/",
       lang,
     });
-  }, [subAppOpen, state, isKo, lang]);
+  }, [subAppOpen, downloadOpen, state, isKo, lang]);
   useEffect(() => {
     if (!dbOpen) return;
     const url = new URL(location.href);
@@ -409,7 +440,13 @@ const MainApp: React.FC = () => {
   const [appToast, setAppToast] = useState<{ text: string; tone?: "info" | "ok" } | null>(null);
   const [recentBuilds, setRecentBuilds] = useState<RecentBuildEntry[]>(() => loadRecentBuilds());
   const [restoringKind, setRestoringKind] = useState<"share" | "session" | null>(() => {
-    if (isDbPath(window.location.pathname) || isGuidesPath(window.location.pathname)) return null;
+    if (
+      isDbPath(window.location.pathname) ||
+      isGuidesPath(window.location.pathname) ||
+      isDownloadPath(window.location.pathname)
+    ) {
+      return null;
+    }
     if (parseShareCodeFromLocation()) return "share";
     if (parseSessionIdFromLocation()) return "session";
     return null;
@@ -1115,7 +1152,9 @@ const MainApp: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     const isSubRoute =
-      isDbPath(window.location.pathname) || isGuidesPath(window.location.pathname);
+      isDbPath(window.location.pathname) ||
+      isGuidesPath(window.location.pathname) ||
+      isDownloadPath(window.location.pathname);
     const initialShareCode = !isSubRoute && parseShareCodeFromLocation();
     const initialSid = !isSubRoute ? parseSessionIdFromLocation() : null;
     const wantsGuideDrawer =
@@ -1194,7 +1233,11 @@ const MainApp: React.FC = () => {
       if (getSessionScope(finalState.sessionId) === "account") {
         void refreshAccountBuilds();
       }
-      if (!isDbPath(window.location.pathname) && !isGuidesPath(window.location.pathname)) {
+      if (
+        !isDbPath(window.location.pathname) &&
+        !isGuidesPath(window.location.pathname) &&
+        !isDownloadPath(window.location.pathname)
+      ) {
         syncBrowserUrlForSession(finalState.sessionId);
       }
       setRecentBuilds(
@@ -1238,7 +1281,11 @@ const MainApp: React.FC = () => {
   // 세션·탭 변경 시 URL(`/b/{sid}`)과 최근 빌드 메타데이터 즉시 동기화
   useEffect(() => {
     if (!state) return;
-    if (!isDbPath(window.location.pathname) && !isGuidesPath(window.location.pathname)) {
+    if (
+      !isDbPath(window.location.pathname) &&
+      !isGuidesPath(window.location.pathname) &&
+      !isDownloadPath(window.location.pathname)
+    ) {
       syncBrowserUrlForSession(state.sessionId);
     }
     setRecentBuilds(
@@ -1517,6 +1564,39 @@ const MainApp: React.FC = () => {
       setBannerError(formatApiError(err, isKo));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleExportPoE2Build = async () => {
+    if (!state || state.game !== "poe2" || exportingBuildFile) return;
+    const targetSid = state.sessionId;
+    setExportingBuildFile(true);
+    try {
+      if (!(await flushPendingTreeOps())) return;
+      if (activeSessionIdRef.current !== targetSid) return;
+      const expBuild = await api.exportPoE2Build(targetSid, lang);
+      const blob = new Blob([expBuild.json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = expBuild.filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      const warnSuffix =
+        expBuild.warnings && expBuild.warnings.length > 0
+          ? ` — ${expBuild.warnings.map((w) => w.message).join(" / ")}`
+          : "";
+      showToast(
+        t(
+          `${expBuild.filename} 다운로드 완료 (Documents\\My Games\\Path of Exile 2\\BuildPlanner\\ 폴더에 넣으면 인게임에서 열립니다)${warnSuffix}`,
+          `Downloaded ${expBuild.filename} — drop into Documents/My Games/Path of Exile 2/BuildPlanner/ for the in-game planner${warnSuffix}`,
+        ),
+        "ok",
+      );
+    } catch (err) {
+      setBannerError(formatApiError(err, isKo));
+    } finally {
+      setExportingBuildFile(false);
     }
   };
 
@@ -2114,7 +2194,17 @@ const MainApp: React.FC = () => {
   };
 
   const navigateDb = (path: string, replace = false) => {
-    const onSubRoute = isDbPath(location.pathname) || isGuidesPath(location.pathname);
+    const cleanPath = path.split("?")[0] ?? "";
+    if (cleanPath === "/overlay/pair" || cleanPath.startsWith("/overlay/pair/")) {
+      closeMobileSheets();
+      closeKeywordPopups();
+      onOpenOverlayPair();
+      return;
+    }
+    const onSubRoute =
+      isDbPath(location.pathname) ||
+      isGuidesPath(location.pathname) ||
+      isDownloadPath(location.pathname);
     const returnSid = latestStateRef.current?.sessionId ?? (onSubRoute ? history.state?.dbReturnSid : null);
     if (replace) history.replaceState({ dbReturnSid: returnSid }, "", path);
     else history.pushState({ dbReturnSid: returnSid }, "", path);
@@ -2127,7 +2217,15 @@ const MainApp: React.FC = () => {
     const path = location.pathname + location.search;
     setAddress(path);
     closeKeywordPopups();
-    if (isDbPath(location.pathname) || isGuidesPath(location.pathname) || isAdminLocation() || isOverlayPairLocation()) return;
+    if (
+      isDbPath(location.pathname) ||
+      isGuidesPath(location.pathname) ||
+      isDownloadPath(location.pathname) ||
+      isAdminLocation() ||
+      isOverlayPairLocation()
+    ) {
+      return;
+    }
     const sid = parseSessionIdFromLocation();
     if (sid && sid !== latestStateRef.current?.sessionId) {
       setRestoringKind("session");
@@ -2411,21 +2509,21 @@ const MainApp: React.FC = () => {
     <div className="app-shell">
       {/* 전 페이지 고정 최상단 글로벌 헤더 (44px) — 홈 · 워크스페이스 · 가이드 · DB 이동 시 언마운트 없이 동일 골조 유지 */}
       <SiteHeader
-        activeSection={dbOpen ? "db" : guidesOpen ? "guides" : "home"}
+        activeSection={dbOpen ? "db" : guidesOpen ? "guides" : downloadOpen ? "download" : "home"}
         activeGame={activeSiteGame}
         gamesAvailable={gamesAvailable}
         hasReturn={Boolean(state || history.state?.dbReturnSid)}
         auth={auth}
         accountBuildCount={accountBuilds.length}
         onGoHome={() => {
-          if (dbOpen || guidesOpen) {
+          if (subAppOpen) {
             history.pushState(null, "", "/");
             setAddress("/");
           }
           handleGoHome();
         }}
         onGoPlanner={() => {
-          if (dbOpen || guidesOpen) exitDb();
+          if (subAppOpen) exitDb();
         }}
         onNavigate={navigateDb}
         onOpenMyBuilds={() => {
@@ -2995,6 +3093,26 @@ const MainApp: React.FC = () => {
           )}
         </Suspense>
       )}
+      {downloadOpen && (
+        <Suspense
+          fallback={
+            <PobLoadMask
+              variant="fullscreen"
+              label={tKey("ws.openingDownload", "Opening Windows app download…")}
+            />
+          }
+        >
+          <DesktopDownloadPage
+            onGoHome={() => {
+              history.pushState(null, "", "/");
+              setAddress("/");
+              handleGoHome();
+            }}
+            onNavigate={navigateDb}
+            onOpenFeedback={(kind) => setFeedbackModalKind(kind ?? "bug")}
+          />
+        </Suspense>
+      )}
       {!state ? (
         subAppOpen ? null : restoringKind ? (
           <PobLoadMask
@@ -3022,6 +3140,7 @@ const MainApp: React.FC = () => {
             <HeroIndex
               onOpenDb={navigateDb}
               onOpenGuides={navigateDb}
+              onOpenDownload={navigateDb}
               gamesAvailable={gamesAvailable}
               poe1Classes={catalogues.poe1?.classes.classes}
               poe2Classes={catalogues.poe2?.classes.classes}
@@ -3613,6 +3732,10 @@ const MainApp: React.FC = () => {
                     onSelectPreset={handleSelectPreset}
                     onOpenPresetManager={openPresetManager}
                     onUpdateConfig={handleUpdateConfig}
+                    onExportBuildPlanner={
+                      state.game === "poe2" ? () => void handleExportPoE2Build() : undefined
+                    }
+                    exportingBuildFile={exportingBuildFile}
                     pickNodeMode={guideDrawerOpen && pickNodeMode}
                     onPickNode={(node) => {
                       setPickedNode({
@@ -4047,7 +4170,7 @@ const MainApp: React.FC = () => {
               </div>
 
               <div className="mobile-menu-foot">
-                <LangToggle />
+                <LangToggle placement="up" align="left" />
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -4204,31 +4327,7 @@ const MainApp: React.FC = () => {
                     type="button"
                     className="btn btn-sm btn-gold"
                     disabled={exportingBuildFile}
-                    onClick={async () => {
-                      if (!state) return;
-                      setExportingBuildFile(true);
-                      try {
-                        const expBuild = await api.exportPoE2Build(state.sessionId);
-                        const blob = new Blob([expBuild.json], { type: "application/json" });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement("a");
-                        a.href = url;
-                        a.download = expBuild.filename;
-                        a.click();
-                        URL.revokeObjectURL(url);
-                        showToast(
-                          t(
-                            `${expBuild.filename} 다운로드 완료 (Documents\\My Games\\Path of Exile 2\\BuildPlanner\\ 폴더에 넣으면 인게임에서 열립니다)`,
-                            `Downloaded ${expBuild.filename} — drop into Documents/My Games/Path of Exile 2/BuildPlanner/ for the in-game planner`,
-                          ),
-                          "ok",
-                        );
-                      } catch (err) {
-                        setBannerError(formatApiError(err, isKo));
-                      } finally {
-                        setExportingBuildFile(false);
-                      }
-                    }}
+                    onClick={() => void handleExportPoE2Build()}
                   >
                     {exportingBuildFile ? (
                       <Loader2 size={14} className="spin" />

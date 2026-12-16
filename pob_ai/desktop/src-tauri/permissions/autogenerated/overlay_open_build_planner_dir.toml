@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-open-build-planner-dir"
+description = "Enables the overlay_open_build_planner_dir command without any pre-configured scope."
+commands.allow = ["overlay_open_build_planner_dir"]
+
+[[permission]]
+identifier = "deny-overlay-open-build-planner-dir"
+description = "Denies the overlay_open_build_planner_dir command without any pre-configured scope."
+commands.deny = ["overlay_open_build_planner_dir"]

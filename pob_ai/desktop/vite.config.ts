@@ -22,6 +22,7 @@ export default defineConfig({
       input: {
         main: path.resolve(__dirname, "index.html"),
         splash: path.resolve(__dirname, "splash.html"),
+        passiveHud: path.resolve(__dirname, "passive-hud.html"),
       },
     },
   },

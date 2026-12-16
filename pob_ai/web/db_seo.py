@@ -1397,6 +1397,26 @@ class DbSeoService:
             semantic_body_html=body,
         )
 
+    def _render_download_page(self, index_html: Path, lang: LangCode) -> HTMLResponse:
+        if lang == "ko":
+            title = "Windows용 POB AGENT 다운로드"
+            desc = "Windows용 POB AGENT 앱으로 PoE 1과 PoE 2를 플레이하면서 단축키로 아이템 시세를 확인하세요."
+        elif lang == "ja":
+            title = "Windows 版 POB AGENT をダウンロード"
+            desc = "Windows 版 POB AGENT なら、PoE 1 と PoE 2 のプレイ中にショートカットキーでアイテムの相場を確認できます。"
+        else:
+            title = "Download POB AGENT for Windows"
+            desc = "Check item prices with a keyboard shortcut while playing PoE 1 or PoE 2 using the POB AGENT overlay for Windows."
+        return self._inject_html(
+            index_html,
+            lang=lang,
+            langs=self._langs,
+            title=title,
+            description=desc,
+            canonical_path="/download",
+            cache_control="no-store",
+        )
+
     def render_home_page(self, index_html: Path, lang: LangCode) -> HTMLResponse:
         """홈(/)의 lang · hreflang · WebApplication JSON-LD를 보강해 반환한다."""
         if lang not in self._base_langs:
@@ -1441,9 +1461,11 @@ class DbSeoService:
     def render_page(
         self, index_html: Path, path: str, lang: LangCode
     ) -> HTMLResponse | None:
-        """DB(/db...) 또는 가이드 목록(/guides) 경로에 대한 SSR SEO HTML을 반환한다."""
+        """DB, 가이드 목록, 앱 다운로드 페이지의 언어별 SEO HTML을 반환한다."""
         clean = path.rstrip("/") or "/"
         lang = self.resolve_lang(lang)
+        if clean == "/download":
+            return self._render_download_page(index_html, lang)
         if clean == "/guides":
             return self._render_guides_directory_page(
                 index_html, "en" if lang == "ja" else lang

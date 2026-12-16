@@ -1,5 +1,6 @@
 """PoE 2 무기 세트 III의 실제 계산과 저장 경계를 검증한다."""
 
+import json
 from xml.etree import ElementTree
 
 import pytest
@@ -188,6 +189,36 @@ def test_free_masteries_are_scoped_and_batch_replacement_is_atomic(
     first_spirit = duelist.evaluate(["Spirit"])["stats"]["Spirit"]
     duelist.set_weapon_set(3)
     assert duelist.evaluate(["Spirit"])["stats"]["Spirit"] > first_spirit
+
+
+def test_planner_keeps_set_three_and_attribute_notes(duelist: Engine) -> None:
+    duelist.allocate(MANIFOLD_MASTER)
+    attr = next(
+        n
+        for n in duelist.nodes(allocated=False, max_path_dist=4)
+        if n.get("isAttribute")
+    )
+    duelist.allocate(attr["id"], attribute="Strength", weapon_set=3)
+    tree = ElementTree.fromstring(duelist.save_xml())
+    spec = tree.find(".//Tree/Spec")
+    assert spec is not None
+    notes = ElementTree.SubElement(spec, "Notes")
+    ElementTree.SubElement(notes, "Note", nodeId=str(attr["id"])).text = "Author's note"
+    duelist.load_xml(ElementTree.tostring(tree, encoding="unicode"))
+    before = duelist.save_xml()
+    export = duelist.export_poe2_build()
+    passives = json.loads(export["json"])["passives"]
+    assert export["nodeCount"] == len(passives)
+    assert [warning["code"] for warning in export["warnings"]] == [
+        "weapon_set_3_experimental"
+    ]
+    assert any(
+        node["weapon_set"] == 3
+        and node.get("additional_text")
+        == "Author's note\nRecommended attribute: Strength"
+        for node in passives
+    )
+    assert duelist.save_xml() == before
 
 
 def test_set_three_xml_share_and_lock_roundtrip(duelist: Engine) -> None:

@@ -4,13 +4,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Keyboard, Loader2, LogOut, RefreshCw, ShieldAlert, X } from "lucide-react";
+import {
+  AlertTriangle,
+  AppWindow,
+  Check,
+  Download,
+  FolderDown,
+  FolderOpen,
+  GitBranch,
+  Loader2,
+  Lock,
+  LogOut,
+  RefreshCw,
+  Settings,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import type {
   ClipboardNormalizationReport,
   EconomyLookupResponse,
   GameId,
   ItemCompareSlotsResponse,
+  ItemCompareStats,
 } from "../../web/ui/src/types";
+import { equipmentSlotLabel } from "../../web/ui/src/equipmentSlots";
+import {
+  LanguageDropdown,
+  type LanguageOption,
+} from "../../web/ui/src/components/LanguageDropdown";
 import {
   looksLikeItemClipboard,
   parseItemClipboard,
@@ -36,7 +57,28 @@ import type {
   CraftUpsideCompareOutcome,
   CraftUpsideCompareRequest,
 } from "../../web/ui/src/overlay/craftUpside";
-import type { ItemCompareStats } from "../../web/ui/src/types";
+import {
+  DEFAULT_PASSIVE_HUD_HOTKEY,
+  DEFAULT_PRICE_HOTKEY,
+  DEFAULT_TOGGLE_APP_HOTKEY,
+  type OverlayLang,
+} from "./overlayHotkeys";
+import type {
+  PassiveHudRuntimeState,
+  SaveBuildPlannerResult,
+} from "./passiveHudTypes";
+import {
+  OverlaySettingsModal,
+  type OverlayAppSettings,
+} from "./OverlaySettingsModal";
+import { OverlayUpdateModal } from "./OverlayUpdateModal";
+import {
+  createInitialUpdateStatus,
+  isUpdateBusyStage,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+  type UpdateStatusSnapshot,
+} from "./overlayUpdater";
 
 interface PairedBuildSummary {
   sessionId: string;
@@ -46,9 +88,27 @@ interface PairedBuildSummary {
   treeVersion?: string | null;
 }
 
+const DEFAULT_APP_SETTINGS: OverlayAppSettings = {
+  lang: "ko",
+  hideOnBlur: false,
+  restoreClipboard: false,
+  launchAtLogin: false,
+  passiveHudOpacity: 86,
+};
+
 interface OverlayConnectionState {
   apiOrigin: string;
+  appVersion?: string;
   hotkey: string;
+  toggleAppHotkey?: string;
+  passiveHudHotkey?: string;
+  hotkeyConflict?: string | null;
+  toggleAppHotkeyConflict?: string | null;
+  passiveHudHotkeyConflict?: string | null;
+  passiveHudVisible?: boolean;
+  passiveHudClickThrough?: boolean;
+  runningGame?: GameId | null;
+  settings?: OverlayAppSettings;
   paired: boolean;
   userName?: string | null;
   deviceName?: string | null;
@@ -69,6 +129,7 @@ interface ClipboardCapturePayload {
   text?: string | null;
   rejectedReason?: string | null;
   elevationRequired?: boolean;
+  detectedGame?: GameId | null;
 }
 
 interface OverlayCompareOutcome {
@@ -78,19 +139,6 @@ interface OverlayCompareOutcome {
   errorCode?: string | null;
   errorMessage?: string | null;
 }
-
-const SLOT_LABELS_KO: Record<string, string> = {
-  "Ring 1": "반지 1",
-  "Ring 2": "반지 2",
-  Amulet: "목걸이",
-  Belt: "허리띠",
-  Helmet: "투구",
-  "Body Armour": "갑옷",
-  Gloves: "장갑",
-  Boots: "장화",
-  "Weapon 1": "주무기",
-  "Weapon 2": "보조장비",
-};
 
 const activeLeagueCache: Partial<Record<GameId, string>> = {};
 const AFFIX_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
@@ -142,17 +190,28 @@ const COMPARE_STAT_CARDS: Array<{
   key: keyof ItemCompareStats;
   ko: string;
   en: string;
+  ja: string;
   kind: "big" | "int" | "res";
   pct?: "dpsPct" | "ehpPct";
 }> = [
-  { key: "dps", ko: "DPS", en: "DPS", kind: "big", pct: "dpsPct" },
-  { key: "ehp", ko: "EHP", en: "EHP", kind: "big", pct: "ehpPct" },
-  { key: "life", ko: "생명력", en: "Life", kind: "int" },
-  { key: "es", ko: "에너지 보호막", en: "Energy Shield", kind: "int" },
-  { key: "fireRes", ko: "화염 저항", en: "Fire Res", kind: "res" },
-  { key: "coldRes", ko: "냉기 저항", en: "Cold Res", kind: "res" },
-  { key: "lightningRes", ko: "번개 저항", en: "Lightning Res", kind: "res" },
-  { key: "chaosRes", ko: "카오스 저항", en: "Chaos Res", kind: "res" },
+  { key: "dps", ko: "DPS", en: "DPS", ja: "DPS", kind: "big", pct: "dpsPct" },
+  { key: "ehp", ko: "EHP", en: "EHP", ja: "EHP", kind: "big", pct: "ehpPct" },
+  { key: "life", ko: "생명력", en: "Life", ja: "ライフ", kind: "int" },
+  { key: "es", ko: "에너지 보호막", en: "Energy Shield", ja: "エナジーシールド", kind: "int" },
+  { key: "fireRes", ko: "화염 저항", en: "Fire Res", ja: "火耐性", kind: "res" },
+  { key: "coldRes", ko: "냉기 저항", en: "Cold Res", ja: "冷気耐性", kind: "res" },
+  { key: "lightningRes", ko: "번개 저항", en: "Lightning Res", ja: "雷耐性", kind: "res" },
+  { key: "chaosRes", ko: "카오스 저항", en: "Chaos Res", ja: "混沌耐性", kind: "res" },
+];
+
+function isOverlayLang(value: unknown): value is OverlayLang {
+  return value === "ko" || value === "en" || value === "ja";
+}
+
+const OVERLAY_LANGUAGE_OPTIONS: readonly LanguageOption[] = [
+  { code: "ko", nativeLabel: "한국어", shortLabel: "KOR" },
+  { code: "en", nativeLabel: "English", shortLabel: "ENG" },
+  { code: "ja", nativeLabel: "日本語", shortLabel: "JPN" },
 ];
 
 function fmtStatValue(value: number, kind: "big" | "int" | "res"): string {
@@ -216,61 +275,6 @@ const GoogleGIcon: React.FC = () => (
   </svg>
 );
 
-const MODIFIER_CODES = new Set([
-  "ControlLeft",
-  "ControlRight",
-  "AltLeft",
-  "AltRight",
-  "ShiftLeft",
-  "ShiftRight",
-  "MetaLeft",
-  "MetaRight",
-]);
-
-/** KeyboardEvent를 Rust overlay_set_hotkey가 이해하는 정규 단축키 문자열로 변환한다. */
-function keyboardEventToHotkey(e: KeyboardEvent): string | null {
-  if (MODIFIER_CODES.has(e.code)) return null;
-  if (e.metaKey) return "Meta+Unsupported";
-
-  let keyPart: string | null = null;
-  if (/^Key[A-Z]$/.test(e.code)) {
-    keyPart = e.code.slice(3);
-  } else if (/^Digit[0-9]$/.test(e.code)) {
-    keyPart = e.code.slice(5);
-  } else if (/^F([1-9]|1[0-2])$/.test(e.code)) {
-    keyPart = e.code;
-  } else if (
-    [
-      "Space",
-      "Backquote",
-      "Minus",
-      "Equal",
-      "BracketLeft",
-      "BracketRight",
-      "Semicolon",
-      "Quote",
-      "Comma",
-      "Period",
-      "Slash",
-      "Insert",
-      "Home",
-      "End",
-      "PageUp",
-      "PageDown",
-    ].includes(e.code)
-  ) {
-    keyPart = e.code;
-  }
-  if (!keyPart) return null;
-
-  const parts: string[] = [];
-  if (e.ctrlKey) parts.push("Ctrl");
-  if (e.altKey) parts.push("Alt");
-  if (e.shiftKey) parts.push("Shift");
-  parts.push(keyPart);
-  return parts.join("+");
-}
-
 function isNonEquippable(parsed: ParsedClipboardItem): boolean {
   return (
     parsed.unidentified ||
@@ -284,22 +288,40 @@ function isNonEquippable(parsed: ParsedClipboardItem): boolean {
 }
 
 export const OverlayApp: React.FC = () => {
-  const [lang, setLang] = useState<"ko" | "en">("ko");
-  const isKo = lang === "ko";
-  const t = (ko: string, en: string) => (isKo ? ko : en);
+  const [lang, setLang] = useState<OverlayLang>("ko");
+  const cardLang: "ko" | "en" = lang === "ko" ? "ko" : "en";
+  const t = useCallback(
+    (ko: string, en: string, ja: string) => (lang === "ko" ? ko : lang === "ja" ? ja : en),
+    [lang],
+  );
 
   const [game, setGame] = useState<GameId>("poe2");
   const [conn, setConn] = useState<OverlayConnectionState>({
     apiOrigin: "https://pobagent.com",
-    hotkey: "Ctrl+D",
+    appVersion: "0.1.0",
+    hotkey: DEFAULT_PRICE_HOTKEY,
+    toggleAppHotkey: DEFAULT_TOGGLE_APP_HOTKEY,
+    passiveHudHotkey: DEFAULT_PASSIVE_HUD_HOTKEY,
+    settings: DEFAULT_APP_SETTINGS,
     paired: false,
     builds: [],
   });
   const [authInFlight, setAuthInFlight] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [refreshingState, setRefreshingState] = useState(false);
-  const [hotkeyRecording, setHotkeyRecording] = useState(false);
-  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatusSnapshot>(() =>
+    createInitialUpdateStatus("0.1.0"),
+  );
+  const [savingBuildPlanner, setSavingBuildPlanner] = useState(false);
+  const [buildPlannerSaved, setBuildPlannerSaved] = useState<SaveBuildPlannerResult | null>(null);
+  const [buildPlannerError, setBuildPlannerError] = useState<string | null>(null);
+  const [passiveHudVisible, setPassiveHudVisible] = useState(false);
+  const [passiveHudClickThrough, setPassiveHudClickThrough] = useState(false);
+  const updateBusyRef = useRef(false);
+  updateBusyRef.current =
+    updateStatus.busy || isUpdateBusyStage(updateStatus.progress.stage);
 
   const [rawText, setRawText] = useState<string>("");
   const [activeView, setActiveView] = useState<OverlayViewMode>("price");
@@ -319,25 +341,34 @@ export const OverlayApp: React.FC = () => {
   const seqRef = useRef(0);
   const effectiveGame: GameId = conn.activeBuild?.game ?? game;
 
+  const applyConnState = useCallback((next: OverlayConnectionState) => {
+    setConn(next);
+    if (isOverlayLang(next.settings?.lang)) {
+      setLang(next.settings.lang);
+    }
+    if (next.isElevated) {
+      setElevationRequired(false);
+    } else if (next.needsAdminForGame) {
+      setElevationRequired(true);
+    }
+    if (next.activeBuild?.game) {
+      setGame(next.activeBuild.game);
+    } else if (next.runningGame === "poe1" || next.runningGame === "poe2") {
+      setGame(next.runningGame);
+    }
+  }, []);
+
   const refreshState = useCallback(async () => {
     setRefreshingState(true);
     try {
       const next = await invoke<OverlayConnectionState>("overlay_get_state");
-      setConn(next);
-      if (next.isElevated) {
-        setElevationRequired(false);
-      } else if (next.needsAdminForGame) {
-        setElevationRequired(true);
-      }
-      if (next.activeBuild?.game) {
-        setGame(next.activeBuild.game);
-      }
+      applyConnState(next);
     } catch (err) {
       setCaptureNotice(String(err));
     } finally {
       setRefreshingState(false);
     }
-  }, []);
+  }, [applyConnState]);
 
   useEffect(() => {
     void refreshState();
@@ -387,9 +418,11 @@ export const OverlayApp: React.FC = () => {
     async (text: string, activeGame: GameId) => {
       if (!looksLikeItemClipboard(text)) {
         setCaptureNotice(
-          isKo
-            ? "PoE 아이템 텍스트가 아닙니다. 인게임에서 아이템 위에 마우스를 올리고 Ctrl+Alt+C 또는 Ctrl+C 후 단축키를 누르세요."
-            : "Clipboard does not contain a PoE item. Copy an item with Ctrl+Alt+C / Ctrl+C first.",
+          t(
+            "PoE 아이템 텍스트가 아닙니다. 인게임에서 아이템 위에 마우스를 올리고 Ctrl+Alt+C 또는 Ctrl+C 후 단축키를 누르세요.",
+            "Clipboard does not contain a PoE item. Copy an item with Ctrl+Alt+C / Ctrl+C first.",
+            "PoEのアイテムテキストではありません。ゲーム内でアイテムにカーソルを合わせて Ctrl+Alt+C または Ctrl+C を押してからショートカットを実行してください。",
+          ),
         );
         return;
       }
@@ -452,7 +485,7 @@ export const OverlayApp: React.FC = () => {
         setEconomyState(null);
       }
     },
-    [isKo, activeLeague],
+    [t, activeLeague],
   );
 
   // 온디맨드 내 빌드 비교 — 유저가 [내 빌드와 비교] 버튼을 클릭할 때만 실행한다.
@@ -514,7 +547,15 @@ export const OverlayApp: React.FC = () => {
       }
       if (payload.text) {
         setElevationRequired(false);
-        void analyzeClipboardText(payload.text, conn.activeBuild?.game ?? game);
+        const targetGame: GameId =
+          conn.activeBuild?.game ??
+          (payload.detectedGame === "poe1" || payload.detectedGame === "poe2"
+            ? payload.detectedGame
+            : game);
+        if (!conn.activeBuild && payload.detectedGame && payload.detectedGame !== game) {
+          setGame(payload.detectedGame);
+        }
+        void analyzeClipboardText(payload.text, targetGame);
       }
     });
     return () => {
@@ -533,68 +574,293 @@ export const OverlayApp: React.FC = () => {
     }
   };
 
-  // 단축키 변경 녹화 모드: ESC는 녹화 취소, 그 외 키 조합은 Rust 전역 단축키로 즉시 등록·저장
-  const stopHotkeyRecording = useCallback(async () => {
-    setHotkeyRecording(false);
-    setHotkeyError(null);
+  // 설정·업데이트 팝업 열림 상태를 Rust 코어에 동기화해 hideOnBlur가 작업 중 창을 숨기지 않게 한다.
+  useEffect(() => {
+    void invoke("overlay_set_settings_open", {
+      open: settingsOpen || updateModalOpen,
+    }).catch(() => {});
+  }, [settingsOpen, updateModalOpen]);
+
+  // 오버레이 창이 Alt+F4·외부 숨김 등으로 닫힐 때 설정/업데이트 모달 상태를 즉시 정리한다.
+  useEffect(() => {
+    const unlistenPromise = listen("overlay-closed", () => {
+      setSettingsOpen(false);
+      if (!updateBusyRef.current) {
+        setUpdateModalOpen(false);
+      }
+    });
+    return () => {
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, []);
+
+  // 앱 자동 업데이트 상태 초기화 및 백그라운드·트레이·진행률 이벤트 구독
+  const refreshUpdateStatus = useCallback(async () => {
     try {
-      await invoke("overlay_set_hotkey_recording", { recording: false });
+      const snap = await invoke<UpdateStatusSnapshot>("overlay_get_update_status");
+      setUpdateStatus(snap);
     } catch {
-      // 이미 복구됨
+      // 브라우저 미리보기나 구버전 코어에서는 무시
     }
   }, []);
 
-  const toggleHotkeyRecording = async () => {
-    if (hotkeyRecording) {
-      await stopHotkeyRecording();
-      return;
-    }
-    setHotkeyError(null);
-    setHotkeyRecording(true);
-    try {
-      await invoke("overlay_set_hotkey_recording", { recording: true });
-    } catch (err) {
-      setHotkeyRecording(false);
-      setHotkeyError(String(err));
-    }
-  };
+  useEffect(() => {
+    void refreshUpdateStatus();
+  }, [refreshUpdateStatus]);
 
-  const applyHotkeyString = useCallback(async (hotkeyStr: string) => {
-    setHotkeyError(null);
+  const handleCheckUpdate = useCallback(async () => {
+    setUpdateStatus((prev) => ({
+      ...prev,
+      busy: true,
+      progress: {
+        stage: "checking",
+        version: prev.lastCheck?.version ?? null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        percent: null,
+        message: null,
+      },
+    }));
     try {
+      const result = await invoke<UpdateCheckResult>("overlay_check_update");
+      setUpdateStatus((prev) => ({
+        ...prev,
+        currentVersion: result.currentVersion || prev.currentVersion,
+        lastCheck: result,
+        busy: false,
+        progress: {
+          stage: result.error
+            ? "error"
+            : result.available
+              ? "available"
+              : "up_to_date",
+          version: result.version,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: null,
+          message: result.error,
+        },
+      }));
+    } catch (err) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        busy: false,
+        progress: {
+          stage: "error",
+          version: prev.lastCheck?.version ?? null,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: null,
+          message: String(err),
+        },
+      }));
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    setUpdateModalOpen(true);
+    setSettingsOpen(false);
+    setUpdateStatus((prev) => ({
+      ...prev,
+      busy: true,
+      progress: {
+        stage: "downloading",
+        version: prev.lastCheck?.version ?? prev.progress.version,
+        downloadedBytes: 0,
+        totalBytes: null,
+        percent: 0,
+        message: null,
+      },
+    }));
+    try {
+      await invoke("overlay_install_update");
+    } catch (err) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        busy: false,
+        progress: {
+          stage: "error",
+          version: prev.lastCheck?.version ?? prev.progress.version,
+          downloadedBytes: prev.progress.downloadedBytes,
+          totalBytes: prev.progress.totalBytes,
+          percent: prev.progress.percent,
+          message: String(err),
+        },
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
+    const unlistenAvail = listen<UpdateCheckResult>("overlay-update-available", (event) => {
+      const res = event.payload;
+      setUpdateStatus((prev) => ({
+        ...prev,
+        currentVersion: res.currentVersion || prev.currentVersion,
+        lastCheck: res,
+        busy: false,
+        progress: {
+          stage: res.available ? "available" : "up_to_date",
+          version: res.version,
+          downloadedBytes: 0,
+          totalBytes: null,
+          percent: null,
+          message: res.error,
+        },
+      }));
+    });
+    const unlistenProg = listen<UpdateProgressEvent>("overlay-update-progress", (event) => {
+      const prog = event.payload;
+      setUpdateStatus((prev) => ({
+        ...prev,
+        busy: isUpdateBusyStage(prog.stage),
+        progress: prog,
+      }));
+    });
+    const unlistenOpen = listen("overlay-open-update", () => {
+      setSettingsOpen(false);
+      setUpdateModalOpen(true);
+      void refreshUpdateStatus();
+    });
+    const unlistenOpenSettings = listen("overlay-open-settings", () => {
+      setUpdateModalOpen(false);
+      setSettingsOpen(true);
+    });
+    const unlistenPassiveHud = listen<PassiveHudRuntimeState>("passive-hud-state", (event) => {
+      setPassiveHudVisible(Boolean(event.payload?.visible));
+      setPassiveHudClickThrough(Boolean(event.payload?.clickThrough));
+    });
+    return () => {
+      void unlistenAvail.then((fn) => fn());
+      void unlistenProg.then((fn) => fn());
+      void unlistenOpen.then((fn) => fn());
+      void unlistenOpenSettings.then((fn) => fn());
+      void unlistenPassiveHud.then((fn) => fn());
+    };
+  }, [refreshUpdateStatus]);
+
+  useEffect(() => {
+    if (typeof conn.passiveHudVisible === "boolean") {
+      setPassiveHudVisible(conn.passiveHudVisible);
+    }
+    if (typeof conn.passiveHudClickThrough === "boolean") {
+      setPassiveHudClickThrough(conn.passiveHudClickThrough);
+    }
+  }, [conn.passiveHudVisible, conn.passiveHudClickThrough]);
+
+  useEffect(() => {
+    setBuildPlannerSaved(null);
+    setBuildPlannerError(null);
+  }, [conn.activeBuild?.sessionId]);
+
+  const handleSetHotkeyRecording = useCallback(async (recording: boolean) => {
+    await invoke("overlay_set_hotkey_recording", { recording });
+  }, []);
+
+  const handleSavePriceHotkey = useCallback(
+    async (hotkeyStr: string) => {
       const next = await invoke<OverlayConnectionState>("overlay_set_hotkey", {
         hotkey: hotkeyStr,
       });
-      setConn(next);
-      setHotkeyRecording(false);
+      applyConnState(next);
+    },
+    [applyConnState],
+  );
+
+  const handleSaveToggleAppHotkey = useCallback(
+    async (hotkeyStr: string) => {
+      const next = await invoke<OverlayConnectionState>("overlay_set_toggle_app_hotkey", {
+        hotkey: hotkeyStr,
+      });
+      applyConnState(next);
+    },
+    [applyConnState],
+  );
+
+  const handleSavePassiveHudHotkey = useCallback(
+    async (hotkeyStr: string) => {
+      const next = await invoke<OverlayConnectionState>("overlay_set_passive_hud_hotkey", {
+        hotkey: hotkeyStr,
+      });
+      applyConnState(next);
+    },
+    [applyConnState],
+  );
+
+  const handleTogglePassiveHud = useCallback(async () => {
+    try {
+      await invoke("overlay_toggle_passive_hud");
     } catch (err) {
-      setHotkeyError(String(err));
+      setCaptureNotice(String(err));
     }
   }, []);
 
-  // ESC 키 처리: 단축키 녹화 중이면 녹화만 취소, 평소에는 오버레이 숨김
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (hotkeyRecording) {
-        e.preventDefault();
-        e.stopPropagation();
-        if (e.key === "Escape") {
-          void stopHotkeyRecording();
-          return;
-        }
-        const combo = keyboardEventToHotkey(e);
-        if (combo) {
-          void applyHotkeyString(combo);
-        }
-        return;
+  const handleSavePoe2BuildPlanner = useCallback(async () => {
+    setSavingBuildPlanner(true);
+    setBuildPlannerError(null);
+    try {
+      const res = await invoke<SaveBuildPlannerResult>("overlay_save_poe2_build_planner");
+      setBuildPlannerSaved(res);
+    } catch (err) {
+      setBuildPlannerSaved(null);
+      setBuildPlannerError(String(err));
+    } finally {
+      setSavingBuildPlanner(false);
+    }
+  }, []);
+
+  const handleOpenBuildPlannerDir = useCallback(async () => {
+    try {
+      await invoke("overlay_open_build_planner_dir");
+    } catch (err) {
+      setBuildPlannerError(String(err));
+    }
+  }, []);
+
+  const handleUpdateSettings = useCallback(
+    async (patch: Partial<OverlayAppSettings>) => {
+      if (isOverlayLang(patch.lang)) {
+        setLang(patch.lang);
       }
+      const next = await invoke<OverlayConnectionState>("overlay_update_settings", {
+        patch,
+      });
+      applyConnState(next);
+    },
+    [applyConnState],
+  );
+
+  const handleOpenMainApp = useCallback(async () => {
+    try {
+      await invoke("overlay_open_main_app");
+    } catch (err) {
+      setCaptureNotice(String(err));
+    }
+  }, []);
+
+  const handleOpenLogsDir = useCallback(async () => {
+    await invoke("overlay_open_logs_dir");
+  }, []);
+
+  const handleCopyDiagnostics = useCallback(async () => {
+    const summary = await invoke<string>("overlay_get_diagnostics_summary");
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(summary);
+      return true;
+    }
+    return false;
+  }, []);
+
+  // ESC 키 처리: 설정·업데이트 팝업이 열려 있을 때는 각 모달이 처리하고, 평소에는 오버레이 숨김
+  useEffect(() => {
+    if (settingsOpen || updateModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         void invoke("overlay_hide");
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [hotkeyRecording, stopHotkeyRecording, applyHotkeyString]);
+  }, [settingsOpen, updateModalOpen]);
 
   // Rust 루프백 Google OAuth 완료/취소/오류 이벤트 수신
   useEffect(() => {
@@ -604,10 +870,7 @@ export const OverlayApp: React.FC = () => {
       if (payload.status === "approved" && payload.state) {
         setAuthNotice(null);
         setCaptureNotice(null);
-        setConn(payload.state);
-        if (payload.state.activeBuild?.game) {
-          setGame(payload.state.activeBuild.game);
-        }
+        applyConnState(payload.state);
         return;
       }
       if (payload.message) {
@@ -617,7 +880,7 @@ export const OverlayApp: React.FC = () => {
     return () => {
       void unlistenPromise.then((fn) => fn());
     };
-  }, []);
+  }, [applyConnState]);
 
   const handleStartGoogleLogin = async () => {
     setAuthNotice(null);
@@ -645,7 +908,7 @@ export const OverlayApp: React.FC = () => {
     setAuthNotice(null);
     try {
       const next = await invoke<OverlayConnectionState>("overlay_revoke_pairing");
-      setConn(next);
+      applyConnState(next);
       setSlotState(null);
     } catch (err) {
       setCaptureNotice(String(err));
@@ -658,8 +921,7 @@ export const OverlayApp: React.FC = () => {
       const next = await invoke<OverlayConnectionState>("overlay_switch_build", {
         sessionId: opaqueSessionId,
       });
-      setConn(next);
-      if (next.activeBuild?.game) setGame(next.activeBuild.game);
+      applyConnState(next);
       setSlotState(null);
       if (rawText) {
         void analyzeClipboardText(rawText, next.activeBuild?.game ?? game);
@@ -714,10 +976,20 @@ export const OverlayApp: React.FC = () => {
     const ehp = fmtSlotDeltaLine(activeSlotEntry.delta.ehp, activeSlotEntry.delta.ehpPct);
     if (dps.tone !== "is-zero") return `DPS ${dps.text}`;
     if (ehp.tone !== "is-zero") return `EHP ${ehp.text}`;
-    return isKo ? "변화 없음" : "No delta";
-  }, [activeSlotEntry, isKo]);
+    return t("변화 없음", "No delta", "変化なし");
+  }, [activeSlotEntry, t]);
 
-  const slotLabel = (slot: string) => (isKo ? SLOT_LABELS_KO[slot] ?? slot : slot);
+  const slotLabel = (slot: string) => equipmentSlotLabel(slot, lang);
+  const toggleAppHotkey = conn.toggleAppHotkey || DEFAULT_TOGGLE_APP_HOTKEY;
+  const passiveHudHotkey = conn.passiveHudHotkey || DEFAULT_PASSIVE_HUD_HOTKEY;
+  const appSettings: OverlayAppSettings = {
+    ...DEFAULT_APP_SETTINGS,
+    ...(conn.settings ?? {}),
+    lang,
+  };
+  const hasHotkeyConflict = Boolean(
+    conn.hotkeyConflict || conn.toggleAppHotkeyConflict || conn.passiveHudHotkeyConflict,
+  );
 
   return (
     <div className="hud-shell">
@@ -727,7 +999,7 @@ export const OverlayApp: React.FC = () => {
           <span className="hud-pill">OVERLAY</span>
         </div>
         {parsed && decision && (
-          <div className="hud-seg" role="tablist" aria-label={t("보기 전환", "View mode")}>
+          <div className="hud-seg" role="tablist" aria-label={t("보기 전환", "View mode", "表示切替")}>
             <button
               type="button"
               role="tab"
@@ -735,7 +1007,7 @@ export const OverlayApp: React.FC = () => {
               className={`hud-seg-btn ${activeView === "price" ? "is-active" : ""}`}
               onClick={() => setActiveView("price")}
             >
-              {t("시세 판단", "Price Check")}
+              {t("시세 판단", "Price Check", "相場チェック")}
             </button>
             {equippable && (
               <button
@@ -746,37 +1018,84 @@ export const OverlayApp: React.FC = () => {
                 onClick={handleOpenCompareTab}
               >
                 {busyCompare && <Loader2 size={11} className="spin" />}
-                <span>{t("내 빌드 비교", "Build Compare")}</span>
+                <span>{t("내 빌드 비교", "Build Compare", "ビルド比較")}</span>
                 {compareTabBadge && <span className="hud-seg-meta">{compareTabBadge}</span>}
               </button>
             )}
           </div>
         )}
         <div className="hud-controls">
+          {(updateStatus.lastCheck?.available ||
+            updateStatus.busy ||
+            isUpdateBusyStage(updateStatus.progress.stage)) && (
+            <button
+              type="button"
+              className={`hud-btn hud-update-pill ${updateStatus.busy ? "is-busy" : ""}`}
+              onClick={() => setUpdateModalOpen(true)}
+              title={t("새 버전 업데이트 열기", "Open app update", "アップデートを開く")}
+            >
+              {updateStatus.busy ? (
+                <Loader2 size={11} className="spin" />
+              ) : (
+                <Download size={11} />
+              )}
+              <span>
+                {updateStatus.progress.stage === "downloading" &&
+                typeof updateStatus.progress.percent === "number"
+                  ? `${Math.round(updateStatus.progress.percent)}%`
+                  : updateStatus.lastCheck?.version
+                    ? `v${updateStatus.lastCheck.version}`
+                    : t("업데이트", "Update", "アップデート")}
+              </span>
+            </button>
+          )}
           <button
             type="button"
-            className={`hud-btn hud-hotkey-btn ${hotkeyRecording ? "is-recording" : ""}`}
-            onClick={() => void toggleHotkeyRecording()}
-            title={t("단축키 변경 (클릭 후 원하는 키 조합 입력)", "Change hotkey")}
+            className="hud-btn hud-btn-icon"
+            onClick={() => void handleOpenMainApp()}
+            title={t(
+              `POB AGENT 창 열기/닫기 (${toggleAppHotkey})`,
+              `Toggle POB AGENT window (${toggleAppHotkey})`,
+              `POB AGENT ウィンドウを開く/閉じる (${toggleAppHotkey})`,
+            )}
+            aria-label={t("POB AGENT 창 열기", "Open POB AGENT window", "POB AGENT ウィンドウを開く")}
           >
-            <Keyboard size={12} />
-            <kbd className="hud-hotkey-kbd">
-              {hotkeyRecording ? t("키 입력 중…", "Press key…") : conn.hotkey}
-            </kbd>
+            <AppWindow size={13} />
           </button>
           <button
             type="button"
-            className="hud-btn"
-            onClick={() => setLang((prev) => (prev === "ko" ? "en" : "ko"))}
+            className={`hud-btn hud-settings-btn ${settingsOpen ? "is-open" : ""} ${
+              hasHotkeyConflict ? "has-alert" : ""
+            }`}
+            onClick={() => setSettingsOpen(true)}
+            title={t(
+              "앱 설정 (단축키 · 동작 · 진단)",
+              "App Settings (Hotkeys, Behavior, Diagnostics)",
+              "アプリ設定（ショートカット・動作・診断）",
+            )}
+            aria-label={t("앱 설정 열기", "Open app settings", "アプリ設定を開く")}
           >
-            {isKo ? "KOR" : "ENG"}
+            <Settings size={12} />
+            <span>{t("설정", "Settings", "設定")}</span>
+            {hasHotkeyConflict && <span className="hud-alert-dot" aria-hidden="true" />}
           </button>
+          <LanguageDropdown
+            value={lang}
+            options={OVERLAY_LANGUAGE_OPTIONS}
+            onChange={(next) => {
+              if (isOverlayLang(next)) {
+                void handleUpdateSettings({ lang: next });
+              }
+            }}
+            ariaLabel={t("표시 언어 선택", "Select display language", "表示言語を選択")}
+            compact
+          />
           <button
             type="button"
             className="hud-btn hud-btn-icon"
             onClick={() => void invoke("overlay_hide")}
-            title={t("숨기기 (Esc)", "Hide (Esc)")}
-            aria-label={t("숨기기", "Hide")}
+            title={t("숨기기 (Esc)", "Hide (Esc)", "非表示 (Esc)")}
+            aria-label={t("숨기기", "Hide", "非表示")}
           >
             <X size={13} />
           </button>
@@ -788,18 +1107,18 @@ export const OverlayApp: React.FC = () => {
           <>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <span style={{ fontSize: 11, color: "#87e4a3", fontWeight: 700 }}>
-                ● {conn.userName || t("로그인됨", "Signed in")}
+                ● {conn.userName || t("로그인됨", "Signed in", "ログイン済み")}
               </span>
               {conn.builds.length > 0 ? (
                 <select
                   className="hud-select"
                   value={conn.activeBuild?.sessionId ?? ""}
                   onChange={(e) => void handleSwitchBuild(e.target.value)}
-                  aria-label={t("비교 기준 빌드 선택", "Select comparison build")}
+                  aria-label={t("비교 기준 빌드 선택", "Select comparison build", "比較するビルドを選択")}
                 >
                   {!conn.activeBuild && (
                     <option value="" disabled>
-                      {t("비교할 빌드 선택…", "Select a build…")}
+                      {t("비교할 빌드 선택…", "Select a build…", "比較するビルドを選択…")}
                     </option>
                   )}
                   {conn.builds.map((b) => (
@@ -810,7 +1129,7 @@ export const OverlayApp: React.FC = () => {
                 </select>
               ) : (
                 <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {t("저장된 빌드 없음", "No saved builds")}
+                  {t("저장된 빌드 없음", "No saved builds", "保存済みビルドなし")}
                 </span>
               )}
               <button
@@ -818,15 +1137,56 @@ export const OverlayApp: React.FC = () => {
                 className="hud-btn hud-btn-icon"
                 disabled={refreshingState}
                 onClick={() => void refreshState()}
-                title={t("빌드 목록 새로고침", "Refresh build list")}
-                aria-label={t("빌드 목록 새로고침", "Refresh build list")}
+                title={t("빌드 목록 새로고침", "Refresh build list", "ビルド一覧を更新")}
+                aria-label={t("빌드 목록 새로고침", "Refresh build list", "ビルド一覧を更新")}
               >
                 <RefreshCw size={11} className={refreshingState ? "spin" : undefined} />
               </button>
+              {conn.activeBuild && (
+                <>
+                  {conn.activeBuild.game === "poe2" && (
+                    <button
+                      type="button"
+                      className="hud-btn hud-btn-gold"
+                      disabled={savingBuildPlanner}
+                      onClick={() => void handleSavePoe2BuildPlanner()}
+                      title={t(
+                        "현재 빌드를 PoE 2 인게임 Build Planner(.build) 폴더에 바로 저장",
+                        "Save this build directly to PoE 2's in-game BuildPlanner folder",
+                        "このビルドを PoE 2 ゲーム内 Build Planner フォルダへ直接保存",
+                      )}
+                    >
+                      {savingBuildPlanner ? (
+                        <Loader2 size={11} className="spin" />
+                      ) : (
+                        <FolderDown size={11} />
+                      )}
+                      <span>{t("인게임 적용 (.build)", "Apply In-Game (.build)", "ゲーム内適用 (.build)")}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`hud-btn hud-passive-hud-btn ${passiveHudVisible ? "is-active" : ""}`}
+                    onClick={() => void handleTogglePassiveHud()}
+                    title={t(
+                      `패시브 가이드 반투명 HUD 열기/닫기 (${passiveHudHotkey})`,
+                      `Toggle translucent Passive Guide HUD (${passiveHudHotkey})`,
+                      `半透明パッシブガイド HUD の開閉 (${passiveHudHotkey})`,
+                    )}
+                  >
+                    {passiveHudClickThrough ? <Lock size={11} /> : <GitBranch size={11} />}
+                    <span>
+                      {passiveHudClickThrough
+                        ? t("HUD 잠금 해제", "Unlock HUD", "HUD ロック解除")
+                        : t("패시브 HUD", "Passive HUD", "パッシブ HUD")}
+                    </span>
+                  </button>
+                </>
+              )}
             </div>
             <button type="button" className="hud-btn" onClick={() => void handleRevoke()}>
               <LogOut size={11} />
-              {t("로그아웃", "Sign Out")}
+              {t("로그아웃", "Sign Out", "ログアウト")}
             </button>
           </>
         ) : (
@@ -836,13 +1196,17 @@ export const OverlayApp: React.FC = () => {
                 className="hud-select"
                 value={game}
                 onChange={(e) => setGame(e.target.value as GameId)}
-                aria-label={t("게임 선택", "Select game")}
+                aria-label={t("게임 선택", "Select game", "ゲームを選択")}
               >
                 <option value="poe2">PoE 2</option>
                 <option value="poe1">PoE 1</option>
               </select>
               <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                {t("비로그인 (시세·롤 사용 가능)", "Guest (price & rolls available)")}
+                {t(
+                  "비로그인 (시세·롤 사용 가능)",
+                  "Guest (price & rolls available)",
+                  "ゲスト（相場・ロール確認可能）",
+                )}
               </span>
             </div>
             <button
@@ -852,43 +1216,146 @@ export const OverlayApp: React.FC = () => {
               onClick={() => void handleStartGoogleLogin()}
             >
               {authInFlight ? <Loader2 size={13} className="spin" /> : <GoogleGIcon />}
-              <span>{t("Google로 로그인", "Sign in with Google")}</span>
+              <span>{t("Google로 로그인", "Sign in with Google", "Googleでログイン")}</span>
             </button>
           </>
         )}
       </div>
 
       <main className="hud-body">
-        {hotkeyRecording && (
-          <div className="hud-hotkey-box" role="status">
-            <div className="hud-hotkey-row">
-              <span className="hud-hotkey-title">
-                {t("새 단축키 조합을 눌러 주세요", "Press your new hotkey combination")}
+        {hasHotkeyConflict && (
+          <div className="hud-admin-box" role="alert">
+            <div className="hud-admin-head">
+              <span className="hud-admin-title">
+                <AlertTriangle size={13} />
+                {t("전역 단축키 충돌 감지", "Global hotkey conflict detected", "グローバルショートカットの競合を検出")}
               </span>
-              <div className="hud-hotkey-actions">
+              <button
+                type="button"
+                className="hud-btn hud-btn-gold"
+                onClick={() => setSettingsOpen(true)}
+              >
+                <Settings size={11} />
+                {t("설정에서 단축키 변경", "Change in Settings", "設定で変更")}
+              </button>
+            </div>
+            <div className="hud-admin-desc">
+              {conn.hotkeyConflict && (
+                <div>
+                  • {t("시세 확인", "Price Check", "相場チェック")} ({conn.hotkey}): {conn.hotkeyConflict}
+                </div>
+              )}
+              {conn.toggleAppHotkeyConflict && (
+                <div>
+                  • {t("POB AGENT 열기/닫기", "Toggle POB AGENT", "POB AGENT 開閉")} ({toggleAppHotkey}):{" "}
+                  {conn.toggleAppHotkeyConflict}
+                </div>
+              )}
+              {conn.passiveHudHotkeyConflict && (
+                <div>
+                  • {t("패시브 가이드 HUD", "Passive Guide HUD", "パッシブガイド HUD")} ({passiveHudHotkey}):{" "}
+                  {conn.passiveHudHotkeyConflict}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+        {buildPlannerSaved && (
+          <div className="hud-bp-box" role="status">
+            <div className="hud-bp-head">
+              <span className="hud-bp-title">
+                <Check size={13} />
+                {t(
+                  `PoE 2 Build Planner 저장 완료 (${buildPlannerSaved.nodeCount}노드)`,
+                  `Saved to PoE 2 Build Planner (${buildPlannerSaved.nodeCount} nodes)`,
+                  `PoE 2 Build Planner 保存完了（${buildPlannerSaved.nodeCount}ノード）`,
+                )}
+              </span>
+              <div className="hud-bp-actions">
                 <button
                   type="button"
                   className="hud-btn"
-                  onClick={() => void applyHotkeyString("Ctrl+D")}
+                  onClick={() => void handleOpenBuildPlannerDir()}
                 >
-                  {t("기본값 (Ctrl+D)", "Default (Ctrl+D)")}
+                  <FolderOpen size={11} />
+                  {t("폴더 열기", "Open Folder", "フォルダを開く")}
                 </button>
                 <button
                   type="button"
-                  className="hud-btn"
-                  onClick={() => void stopHotkeyRecording()}
+                  className="hud-btn hud-btn-icon"
+                  onClick={() => setBuildPlannerSaved(null)}
+                  aria-label={t("안내 닫기", "Dismiss", "閉じる")}
                 >
-                  {t("취소", "Cancel")}
+                  <X size={11} />
                 </button>
               </div>
             </div>
-            <div className="hud-hotkey-hint">
+            <div className="hud-bp-desc">
+              <code>{buildPlannerSaved.filename}</code> —{" "}
               {t(
-                "예: Ctrl+D, Alt+D, Ctrl+Shift+D, F2 (Esc로 취소 · 설정은 자동 저장됩니다)",
-                "e.g. Ctrl+D, Alt+D, Ctrl+Shift+D, F2 (Esc to cancel · saved automatically)",
+                "게임에서 패시브 트리(P)를 열고 좌상단 Build Planner 아이콘에서 이 빌드를 선택(또는 다시 선택)하면 노드가 바로 강조됩니다.",
+                "Open the Passive Tree (P) in game and select (or re-select) this build from the top-left Build Planner icon.",
+                "ゲーム内でパッシブツリー(P)を開き、左上の Build Planner アイコンからこのビルドを選択するとノードが強調表示されます。",
               )}
             </div>
-            {hotkeyError && <div className="hud-notice">{hotkeyError}</div>}
+            {buildPlannerSaved.warnings.length > 0 && (
+              <ul className="hud-bp-warnings">
+                {buildPlannerSaved.warnings.map((w, idx) => (
+                  <li key={`${w.code}-${idx}`}>
+                    <AlertTriangle size={11} />
+                    <span>{w.message}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+        {buildPlannerError && (
+          <div className="hud-admin-box" role="alert">
+            <div className="hud-admin-head">
+              <span className="hud-admin-title">
+                <AlertTriangle size={13} />
+                {buildPlannerError.toLowerCase().includes("passive_consent_required")
+                  ? t(
+                      "패시브·빌드 내보내기 권한 갱신이 필요합니다",
+                      "Permission update required for passive export",
+                      "パッシブ・ビルド出力権限の更新が必要です",
+                    )
+                  : t(
+                      "Build Planner 저장 실패",
+                      "Failed to save Build Planner file",
+                      "Build Planner の保存に失敗しました",
+                    )}
+              </span>
+              <div style={{ display: "flex", gap: 4 }}>
+                {buildPlannerError.toLowerCase().includes("passive_consent_required") && (
+                  <button
+                    type="button"
+                    className="hud-btn hud-btn-gold"
+                    disabled={authInFlight}
+                    onClick={() => void handleStartGoogleLogin()}
+                  >
+                    {t("다시 로그인(권한 갱신)", "Re-sign in", "再ログインして更新")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="hud-btn hud-btn-icon"
+                  onClick={() => setBuildPlannerError(null)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            </div>
+            <div className="hud-admin-desc">
+              {buildPlannerError.toLowerCase().includes("passive_consent_required")
+                ? t(
+                    "기존 기기 연결에는 패시브 내보내기 동의가 포함되지 않았습니다. 위 버튼으로 다시 로그인하면 바로 사용할 수 있습니다.",
+                    "Your previous device pairing did not include passive export consent. Sign in again to enable it.",
+                    "既存の端末連携にはパッシブ出力の同意が含まれていません。上のボタンから再ログインすると利用できます。",
+                  )
+                : buildPlannerError}
+            </div>
           </div>
         )}
         {authInFlight && (
@@ -896,20 +1363,25 @@ export const OverlayApp: React.FC = () => {
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--gold-bright)" }}>
                 <Loader2 size={12} className="spin" style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                {t("브라우저에서 Google 계정을 선택해 주세요", "Choose your Google account in your browser")}
+                {t(
+                  "브라우저에서 Google 계정을 선택해 주세요",
+                  "Choose your Google account in your browser",
+                  "ブラウザでGoogleアカウントを選択してください",
+                )}
               </span>
               <button
                 type="button"
                 className="hud-btn"
                 onClick={() => void handleCancelGoogleLogin()}
               >
-                {t("취소", "Cancel")}
+                {t("취소", "Cancel", "キャンセル")}
               </button>
             </div>
             <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
               {t(
                 "로그인이 완료되면 별도 코드 입력 없이 오버레이에 자동으로 연결됩니다.",
                 "Once signed in, the overlay connects automatically without entering any code.",
+                "ログインが完了すると、コード入力なしでオーバーレイに自動接続されます。",
               )}
             </div>
           </div>
@@ -922,7 +1394,11 @@ export const OverlayApp: React.FC = () => {
             <div className="hud-admin-head">
               <span className="hud-admin-title">
                 <ShieldAlert size={13} />
-                {t("관리자 권한 실행 필요 (카카오 PoE 호환)", "Administrator privileges required")}
+                {t(
+                  "관리자 권한 실행 필요 (카카오 PoE 호환)",
+                  "Administrator privileges required",
+                  "管理者権限での実行が必要です",
+                )}
               </span>
               <button
                 type="button"
@@ -931,13 +1407,14 @@ export const OverlayApp: React.FC = () => {
                 onClick={() => void handleRestartAsAdmin()}
               >
                 {restartingAdmin && <Loader2 size={11} className="spin" />}
-                {t("관리자 권한으로 다시 실행", "Restart as Admin")}
+                {t("관리자 권한으로 다시 실행", "Restart as Admin", "管理者として再起動")}
               </button>
             </div>
             <div className="hud-admin-desc">
               {t(
                 `Path of Exile이 관리자 권한으로 실행 중이라 Windows 보안 정책으로 ${conn.hotkey} 자동 복사가 차단되었습니다. 위 버튼을 눌러 한 번만 승인하면 ${conn.hotkey} 즉시 검색이 정상 작동합니다.`,
                 `Path of Exile is running as Administrator, so Windows UIPI blocks ${conn.hotkey} auto-copy. Restart elevated once to enable instant ${conn.hotkey} price checks.`,
+                `Path of Exile が管理者権限で実行中のため、Windows の UIPI により ${conn.hotkey} 自動コピーがブロックされています。上のボタンで管理者として再起動すると ${conn.hotkey} 即時検索が利用できます。`,
               )}
             </div>
           </div>
@@ -948,7 +1425,7 @@ export const OverlayApp: React.FC = () => {
           activeView === "price" ? (
             <ItemDecisionCard
               game={effectiveGame}
-              lang={lang}
+              lang={cardLang}
               parsed={parsed}
               decision={decision}
               artUrl={artUrl}
@@ -967,24 +1444,34 @@ export const OverlayApp: React.FC = () => {
               {!conn.paired ? (
                 <div className="hud-empty">
                   <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
-                    {t("내 빌드와 비교하려면 로그인이 필요합니다", "Sign in to compare with your build")}
+                    {t(
+                      "내 빌드와 비교하려면 로그인이 필요합니다",
+                      "Sign in to compare with your build",
+                      "ビルドと比較するにはログインが必要です",
+                    )}
                   </strong>
                   <div style={{ fontSize: 11.5 }}>
                     {t(
                       "상단의 [Google로 로그인]을 누르면 저장된 빌드와 즉시 DPS·EHP·저항 변화를 계산합니다.",
                       "Sign in with Google above to calculate DPS, EHP, and resistance deltas against your saved build.",
+                      "上部の「Googleでログイン」から接続すると、保存済みビルドとの DPS・EHP・耐性差分を即座に計算します。",
                     )}
                   </div>
                 </div>
               ) : !conn.activeBuild ? (
                 <div className="hud-empty">
                   <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
-                    {t("비교할 빌드를 선택해 주세요", "Select a build to compare")}
+                    {t(
+                      "비교할 빌드를 선택해 주세요",
+                      "Select a build to compare",
+                      "比較するビルドを選択してください",
+                    )}
                   </strong>
                   <div style={{ fontSize: 11.5 }}>
                     {t(
                       "상단 드롭다운에서 비교 기준 빌드를 선택하면 즉시 계산할 수 있습니다.",
                       "Choose a build from the top selector to run comparison.",
+                      "上部のドロップダウンから対象ビルドを選ぶとすぐに比較できます。",
                     )}
                   </div>
                 </div>
@@ -992,14 +1479,18 @@ export const OverlayApp: React.FC = () => {
                 <div className="hud-empty">
                   <Loader2 size={18} className="spin" style={{ color: "var(--gold-bright)" }} />
                   <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
-                    {t("PoB 엔진으로 슬롯 교체 영향 계산 중…", "Calculating slot impact with PoB…")}
+                    {t(
+                      "PoB 엔진으로 슬롯 교체 영향 계산 중…",
+                      "Calculating slot impact with PoB…",
+                      "PoBエンジンで装備変更の影響を計算中…",
+                    )}
                   </strong>
                 </div>
               ) : slotState?.data ? (
                 <>
                   <div className="hud-compare-head">
                     <span className="hud-compare-sub">
-                      {t("비교 기준 빌드:", "Target build:")}{" "}
+                      {t("비교 기준 빌드:", "Target build:", "比較対象ビルド:")}{" "}
                       <strong>
                         [{conn.activeBuild.game.toUpperCase()}] {conn.activeBuild.name}
                       </strong>
@@ -1011,11 +1502,11 @@ export const OverlayApp: React.FC = () => {
                       onClick={() => void handleRunBuildCompare()}
                     >
                       <RefreshCw size={11} />
-                      {t("다시 계산", "Recalculate")}
+                      {t("다시 계산", "Recalculate", "再計算")}
                     </button>
                   </div>
                   <SlotImpactGrid
-                    lang={lang}
+                    lang={cardLang}
                     entries={slotState.data.results}
                     activeSlot={activeSlotEntry?.slot ?? null}
                     onSelectSlot={(slot) =>
@@ -1042,7 +1533,9 @@ export const OverlayApp: React.FC = () => {
                               : `${shown > 0 ? "+" : "-"}${fmtStatValue(Math.abs(shown), card.kind)}`;
                           return (
                             <div key={card.key} className="hud-stat-card">
-                              <span className="hud-stat-label">{isKo ? card.ko : card.en}</span>
+                              <span className="hud-stat-label">
+                                {lang === "ko" ? card.ko : lang === "ja" ? card.ja : card.en}
+                              </span>
                               <span className={`hud-stat-delta ${tone}`}>
                                 {deltaText}
                                 {typeof pctVal === "number" && Number.isFinite(pctVal) && shown !== 0 && (
@@ -1062,10 +1555,87 @@ export const OverlayApp: React.FC = () => {
                       </div>
                     )}
                 </>
+              ) : slotState?.blockedNormalization ? (
+                <div className="hud-compare-error-box" role="alert">
+                  <div className="hud-compare-error-head">
+                    <strong>
+                      <AlertTriangle size={13} />
+                      {t(
+                        "일부 옵션을 해석할 수 없어 빌드 비교가 차단되었습니다",
+                        "Build comparison blocked by unrecognized lines",
+                        "未対応の行があるためビルド比較がブロックされました",
+                      )}
+                    </strong>
+                    <button
+                      type="button"
+                      className="hud-btn"
+                      onClick={() => void handleRunBuildCompare()}
+                    >
+                      <RefreshCw size={11} />
+                      {t("다시 시도", "Retry", "再試行")}
+                    </button>
+                  </div>
+                  {slotState.error && <div className="hud-compare-error-msg">{slotState.error}</div>}
+                  {(() => {
+                    const problemLines = slotState.blockedNormalization.lines.filter(
+                      (line) => line.status !== "ok",
+                    );
+                    if (problemLines.length > 0) {
+                      return (
+                        <ul className="hud-compare-unresolved-list">
+                          {problemLines.slice(0, 6).map((line, idx) => (
+                            <li key={idx}>
+                              <code>{line.original}</code>
+                              {line.reason && <span> — {line.reason}</span>}
+                            </li>
+                          ))}
+                        </ul>
+                      );
+                    }
+                    if (slotState.blockedNormalization.unresolvedLines.length > 0) {
+                      return (
+                        <ul className="hud-compare-unresolved-list">
+                          {slotState.blockedNormalization.unresolvedLines.slice(0, 6).map((line, idx) => (
+                            <li key={idx}>
+                              <code>{line}</code>
+                            </li>
+                          ))}
+                        </ul>
+                      );
+                    }
+                    return null;
+                  })()}
+                </div>
+              ) : slotState?.error ? (
+                <div className="hud-compare-error-box" role="alert">
+                  <div className="hud-compare-error-head">
+                    <strong>
+                      <AlertTriangle size={13} />
+                      {t(
+                        "빌드 비교를 완료할 수 없습니다",
+                        "Build comparison failed",
+                        "ビルド比較を完了できませんでした",
+                      )}
+                    </strong>
+                    <button
+                      type="button"
+                      className="hud-btn hud-btn-gold"
+                      onClick={() => void handleRunBuildCompare()}
+                    >
+                      <RefreshCw size={11} />
+                      {t("다시 시도", "Retry", "再試行")}
+                    </button>
+                  </div>
+                  <div className="hud-compare-error-msg">{slotState.error}</div>
+                </div>
               ) : (
                 <div className="hud-empty">
                   <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
-                    {t("내 빌드 장착 비교 준비됨", "Ready to compare with your build")}
+                    {t(
+                      "내 빌드 장착 비교 준비됨",
+                      "Ready to compare with your build",
+                      "ビルド比較の準備完了",
+                    )}
                   </strong>
                   <button
                     type="button"
@@ -1073,7 +1643,7 @@ export const OverlayApp: React.FC = () => {
                     disabled={busyCompare}
                     onClick={() => void handleRunBuildCompare()}
                   >
-                    {t("내 빌드와 비교 계산", "Run Build Comparison")}
+                    {t("내 빌드와 비교 계산", "Run Build Comparison", "ビルド比較を実行")}
                   </button>
                 </div>
               )}
@@ -1082,16 +1652,25 @@ export const OverlayApp: React.FC = () => {
         ) : (
           <div className="hud-empty">
             <strong style={{ color: "var(--gold-bright)", fontSize: 13 }}>
-              {t("인게임 아이템 시세 확인 대기 중", "Ready for price check")}
+              {t(
+                "인게임 아이템 시세 확인 대기 중",
+                "Ready for price check",
+                "インゲーム相場チェック待機中",
+              )}
             </strong>
             <div>
-              {t("게임에서 아이템 위에 마우스를 올리고 ", "Hover an item in game and press ")}
+              {t(
+                "게임에서 아이템 위에 마우스를 올리고 ",
+                "Hover an item in game and press ",
+                "ゲーム内でアイテムにカーソルを合わせて ",
+              )}
               <kbd>{conn.hotkey}</kbd>
             </div>
             <div style={{ fontSize: 11.5 }}>
               {t(
-                "내부에서 자동으로 아이템을 복사·파싱해 시세와 가변 롤을 즉시 표시합니다.",
-                "Automatically copies and parses the hovered item to show price & roll quality.",
+                `내부에서 자동으로 아이템을 복사·파싱해 시세와 가변 롤을 즉시 표시합니다. (${toggleAppHotkey} 로 POB AGENT 창 열기/닫기)`,
+                `Automatically copies and parses the hovered item to show price & rolls. (${toggleAppHotkey} toggles POB AGENT)`,
+                `アイテムを自動コピー・解析して相場と可変ロールを即座に表示します。（${toggleAppHotkey} で POB AGENT ウィンドウを開閉）`,
               )}
             </div>
           </div>
@@ -1101,12 +1680,59 @@ export const OverlayApp: React.FC = () => {
       <footer className="hud-foot">
         <span>
           {t(
-            `${conn.hotkey} 시세 확인 · 상단 단축키 클릭 시 변경 · 숨기기 Esc`,
-            `${conn.hotkey} price check · Click hotkey above to customize · Esc to hide`,
+            `${conn.hotkey} 시세 · ${passiveHudHotkey} 패시브 HUD · ${toggleAppHotkey} 창 토글 · Esc 숨기기`,
+            `${conn.hotkey} price · ${passiveHudHotkey} passive HUD · ${toggleAppHotkey} app · Esc hide`,
+            `${conn.hotkey} 相場 · ${passiveHudHotkey} パッシブHUD · ${toggleAppHotkey} ウィンドウ · Esc 非表示`,
           )}
         </span>
-        <span>{conn.apiOrigin.replace(/^https?:\/\//, "")}</span>
+        <span>
+          {conn.apiOrigin.replace(/^https?:\/\//, "")}
+          {conn.appVersion ? ` · v${conn.appVersion}` : ""}
+        </span>
       </footer>
+
+      <OverlaySettingsModal
+        open={settingsOpen}
+        lang={lang}
+        appVersion={conn.appVersion || "0.1.0"}
+        apiOrigin={conn.apiOrigin}
+        priceHotkey={conn.hotkey}
+        toggleAppHotkey={toggleAppHotkey}
+        passiveHudHotkey={passiveHudHotkey}
+        priceHotkeyConflict={conn.hotkeyConflict}
+        toggleAppHotkeyConflict={conn.toggleAppHotkeyConflict}
+        passiveHudHotkeyConflict={conn.passiveHudHotkeyConflict}
+        isElevated={Boolean(conn.isElevated)}
+        needsAdminForGame={Boolean(conn.needsAdminForGame)}
+        restartingAdmin={restartingAdmin}
+        runningGame={conn.runningGame}
+        settings={appSettings}
+        updateStatus={updateStatus}
+        onClose={() => setSettingsOpen(false)}
+        onSetHotkeyRecording={handleSetHotkeyRecording}
+        onSavePriceHotkey={handleSavePriceHotkey}
+        onSaveToggleAppHotkey={handleSaveToggleAppHotkey}
+        onSavePassiveHudHotkey={handleSavePassiveHudHotkey}
+        onUpdateSettings={handleUpdateSettings}
+        onOpenMainApp={handleOpenMainApp}
+        onRestartAsAdmin={handleRestartAsAdmin}
+        onOpenLogsDir={handleOpenLogsDir}
+        onCopyDiagnostics={handleCopyDiagnostics}
+        onCheckUpdate={handleCheckUpdate}
+        onOpenUpdateModal={() => {
+          setSettingsOpen(false);
+          setUpdateModalOpen(true);
+        }}
+      />
+
+      <OverlayUpdateModal
+        open={updateModalOpen}
+        lang={lang}
+        status={updateStatus}
+        onClose={() => setUpdateModalOpen(false)}
+        onCheckUpdate={handleCheckUpdate}
+        onInstallUpdate={handleInstallUpdate}
+      />
     </div>
   );
 };

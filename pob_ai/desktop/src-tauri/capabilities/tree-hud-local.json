@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tree-hud-local",
+  "description": "Local passive guide only. No file writes, login, or device management.",
+  "windows": ["tree_hud"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
+    "allow-overlay-get-state",
+    "allow-overlay-get-passive-guide",
+    "allow-overlay-toggle-passive-hud",
+    "allow-overlay-hide-passive-hud",
+    "allow-overlay-set-passive-hud-click-through",
+    "allow-overlay-update-settings"
+  ]
+}

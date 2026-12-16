@@ -1,4 +1,4 @@
-"""Pairing delegates comparison only. Web build IDs also grant public XML access."""
+"""Device grants never expose web build IDs. Passive reads require explicit consent."""
 
 from __future__ import annotations
 
@@ -82,18 +82,19 @@ def _start(client: TestClient) -> dict[str, Any]:
     return response.json()
 
 
-def _approve(client: TestClient, code: str, sid: str) -> None:
-    response = client.post(
-        _PAIR + "/approve", headers=_ORIGIN, json={"userCode": code, "sessionId": sid}
-    )
+def _approve(client: TestClient, code: str, sid: str, *, passive: bool = False) -> None:
+    body: dict[str, Any] = {"userCode": code, "sessionId": sid}
+    if passive:
+        body["passiveAccess"] = True
+    response = client.post(_PAIR + "/approve", headers=_ORIGIN, json=body)
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "approved"
     assert "deviceToken" not in response.text
 
 
-def _pair(client: TestClient, sid: str) -> dict[str, Any]:
+def _pair(client: TestClient, sid: str, *, passive: bool = False) -> dict[str, Any]:
     pair = _start(client)
-    _approve(client, pair["userCode"], sid)
+    _approve(client, pair["userCode"], sid, passive=passive)
     response = client.post(_PAIR + "/token", json={"deviceCode": pair["deviceCode"]})
     assert response.status_code == 200
     return response.json()
@@ -443,6 +444,100 @@ def test_device_can_only_compare_its_selected_build(
     assert client.get(route + "/export").json()["xml"] == xml
 
 
+def test_passive_guide_requires_consent_and_follows_selected_build(
+    client: TestClient, tmp_path: Path
+) -> None:
+    _login(client, tmp_path)
+    first = _new(client, "First")
+    second = _new(client, "Second")
+    guide = "/api/overlay/passive-guide"
+    export = "/api/overlay/build-planner-export"
+    old = _bearer(_pair(client, first))
+    for url in (guide, export):
+        assert client.get(url).status_code == 401
+        blocked = client.get(url, headers=old)
+        assert (
+            blocked.status_code == 403
+            and blocked.json()["code"] == "passive_consent_required"
+        )
+    pair = _start(client)
+    approval = {"userCode": pair["userCode"], "sessionId": first}
+    assert (
+        client.post(
+            _PAIR + "/approve",
+            headers=_ORIGIN,
+            json={**approval, "passiveAccess": "yes"},
+        ).status_code
+        == 400
+    )
+    _approve(client, pair["userCode"], first, passive=True)
+    grant = client.post(
+        _PAIR + "/token", json={"deviceCode": pair["deviceCode"]}
+    ).json()
+    assert "overlay:passive" in grant["scope"].split()
+    auth = _bearer(grant)
+    for url in (guide, export):
+        assert client.get(url, headers={**auth, **_ORIGIN}).status_code == 403
+        assert (
+            client.get(url, headers=auth, params={"sessionId": second}).status_code
+            == 400
+        )
+    assert client.get(export, headers=auth).json()["code"] == "game_mismatch"
+    for query in ("?lang=fr", "?lang=ko&lang=ja"):
+        assert client.get(guide + query, headers=auth).status_code == 400
+    handles = {
+        b["name"]: b["sessionId"]
+        for b in client.get(_ME, headers=auth).json()["builds"]
+    }
+    for name in ("First", "Second"):
+        if name == "Second":
+            assert (
+                client.patch(
+                    _ME + "/build", headers=auth, json={"sessionId": handles[name]}
+                ).status_code
+                == 200
+            )
+        result = client.get(guide + "?lang=en", headers=auth)
+        assert result.status_code == 200, result.text
+        assert result.headers["cache-control"] == "no-store"
+        assert first not in result.text and second not in result.text
+        body = result.json()
+        assert body["game"] == "poe1" and body["buildName"] == name
+        assert body["buildHandle"] == handles[name]
+        assert body["totalAllocated"] == 0
+        assert any(n["isStart"] for n in body["nodes"])
+    assert client.post(_REVOKE, headers=auth).status_code == 200
+    assert client.get(guide, headers=auth).status_code == 401
+
+
+def test_poe2_device_exports_only_the_selected_planner(
+    client: TestClient, tmp_path: Path
+) -> None:
+    from pob_ai.engine import default_poe2_repo_root
+
+    if not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file():
+        pytest.skip("PoE 2 checkout is not installed")
+    _login(client, tmp_path)
+    res = client.post(
+        "/api/sessions/new",
+        json={"game": "poe2", "name": "Guide", "className": "Witch"},
+    )
+    assert res.status_code == 201, res.text
+    sid = res.json()["sessionId"]
+    auth = _bearer(_pair(client, sid, passive=True))
+    result = client.get("/api/overlay/build-planner-export", headers=auth)
+    assert result.status_code == 200, result.text
+    assert sid not in result.text and result.headers["cache-control"] == "no-store"
+    value = result.json()
+    assert value["buildName"] == "Guide" and value["game"] == "poe2"
+    assert value["treeVersion"] == res.json()["summary"]["treeVersion"]
+    passives = json.loads(value["json"])["passives"]
+    assert isinstance(passives, list) and value["nodeCount"] == len(passives)
+    assert value["warnings"] == [] and value["filename"].endswith(".build")
+    web = client.get(f"/api/sessions/{sid}/export/build-planner").json()
+    assert {**web, "game": "poe2"} == value
+
+
 def test_device_management_and_revoke_are_scoped_to_account(
     client: TestClient, tmp_path: Path
 ) -> None:
@@ -510,12 +605,13 @@ def test_device_access_is_revalidated(
         assert client.get(_DEVICES).json()["devices"] == []
 
 
-def test_revoking_a_device_during_worker_start_blocks_comparison(
-    tmp_path: Path,
+@pytest.mark.parametrize("guide", [False, True], ids=["comparison", "passive-guide"])
+def test_revoking_a_device_during_worker_start_blocks_read(
+    tmp_path: Path, guide: bool
 ) -> None:
     with _client(tmp_path) as browser:
         _login(browser, tmp_path)
-        auth = _bearer(_pair(browser, _new(browser)))
+        auth = _bearer(_pair(browser, _new(browser), passive=guide))
 
     starting, resume = Event(), Event()
 
@@ -526,13 +622,18 @@ def test_revoking_a_device_during_worker_start_blocks_comparison(
 
     app = create_app(session_store_dir=tmp_path, engine_factory=start)
     with TestClient(app) as desktop, ThreadPoolExecutor(max_workers=1) as pool:
-        comparison = pool.submit(desktop.post, _COMPARE, headers=auth, json=_ITEM)
+        if guide:
+            pending = pool.submit(
+                desktop.get, "/api/overlay/passive-guide", headers=auth
+            )
+        else:
+            pending = pool.submit(desktop.post, _COMPARE, headers=auth, json=_ITEM)
         try:
             assert starting.wait(timeout=5)
             assert desktop.post(_REVOKE, headers=auth).status_code == 200
         finally:
             resume.set()
-        assert comparison.result(timeout=15).status_code == 401
+        assert pending.result(timeout=15).status_code == 401
 
 
 def test_desktop_migration_keeps_old_google_grants_overlay_only(tmp_path: Path) -> None:

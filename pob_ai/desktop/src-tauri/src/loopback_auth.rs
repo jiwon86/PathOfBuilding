@@ -134,6 +134,7 @@ fn build_loopback_start_url(
         // 브라우저 기록 노출 방지를 위해 PC명 대신 일반 앱 이름만 전달한다.
         pairs.append_pair("device_name", device_name);
         pairs.append_pair("app_version", app_version);
+        pairs.append_pair("passive_access", "1");
     }
     Ok(target.to_string())
 }

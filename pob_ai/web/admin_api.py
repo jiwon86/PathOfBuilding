@@ -285,6 +285,11 @@ class AdminApi:
                     **self.auth_store.summary(),
                     "accountBuilds": self.sessions.total_account_builds(),
                 }
+                if isinstance(result.get("desktopApp"), dict):
+                    result["desktopApp"] = {
+                        **result["desktopApp"],
+                        **self.auth_store.overlay.device_activity_stats(),
+                    }
             return result
 
         return JSONResponse(await asyncio.to_thread(read))
@@ -597,6 +602,7 @@ class AdminApi:
         category = query.get("category", "all")
         level = query.get("level", "all")
         game = query.get("game", "all")
+        client = query.get("client", "all")
         q = query.get("q", "")
         try:
             payload = await asyncio.to_thread(
@@ -604,6 +610,7 @@ class AdminApi:
                 category=category,
                 level=level,
                 game=game,
+                client=client,
                 hours=hours,
                 q=q,
                 limit=limit,

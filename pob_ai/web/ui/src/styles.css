@@ -258,53 +258,7 @@ textarea {
   color: #e69d9d;
 }
 
-/* 우측 상단 ENG / KOR 언어 토글 (상단 컨트롤 28px 높이 통일) */
-.lang-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 28px;
-  padding: 0 2px 0 8px;
-  border-radius: 3px;
-  background: linear-gradient(180deg, #17151c 0%, #100f14 100%);
-  border: 1px solid rgba(132, 112, 78, 0.42);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  flex-shrink: 0;
-}
-
-.lang-toggle-icon {
-  color: #9e9482;
-  margin-right: 4px;
-  flex-shrink: 0;
-}
-
-.lang-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 22px;
-  padding: 0 7px;
-  border-radius: 2px;
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.55px;
-  line-height: 1;
-  cursor: pointer;
-  transition: color 0.14s, background 0.14s, box-shadow 0.14s;
-}
-
-.lang-btn:hover {
-  color: var(--text);
-}
-
-.lang-btn.active {
-  background: linear-gradient(180deg, rgba(196, 152, 72, 0.28) 0%, rgba(128, 92, 36, 0.24) 100%);
-  color: #f6e0aa;
-  box-shadow: inset 0 0 0 1px rgba(212, 172, 98, 0.58);
-}
+/* 언어 전환 UI는 공용 컴포넌트(components/LanguageDropdown.css)에서 스타일을 소유한다. */
 
 /* ============================================================
    워크스페이스 본문 · 사이드바 · 탭
@@ -3496,6 +3450,62 @@ table.cmp-table th {
   .ghost-action.is-new-build-highlight {
     animation: none;
   }
+}
+
+.hero-desktop-app-wrap {
+  margin-top: 14px;
+  display: flex;
+  justify-content: center;
+}
+
+.hero-desktop-app-link {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 10px;
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid rgba(214, 182, 124, 0.24);
+  background: rgba(18, 17, 23, 0.78);
+  color: #cfc6b8;
+  font-size: 12px;
+  text-decoration: none;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, transform 140ms ease;
+}
+
+.hero-desktop-app-link:hover {
+  border-color: rgba(235, 200, 128, 0.56);
+  background: rgba(30, 26, 20, 0.88);
+  color: #f3eadc;
+  transform: translateY(-1px);
+}
+
+.hero-desktop-app-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(214, 182, 124, 0.34);
+  background: rgba(214, 182, 124, 0.14);
+  color: #f0d494;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.hero-desktop-app-hint {
+  color: #b4ab9d;
+}
+
+.hero-desktop-app-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #ebd096;
+  font-weight: 700;
 }
 
 .index-footer {
@@ -13233,10 +13243,6 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   .topbar-unified .account-user-btn.is-compact .account-user-label {
     display: none;
   }
-  .lang-toggle button {
-    padding: 0 5px;
-    font-size: 10.5px;
-  }
 }
 /* [UI INVARIANT] 1160px 이하(일본어 등 긴 탭 포함)에서 .topbar-unified.is-subbar가 2줄로 줄바꿈될 때
    고정 height: 38px가 유지되어 하단 트리 HUD와 겹치지 않도록 동일/상위 선택자(.is-subbar)로 height: auto를 보장한다. */
@@ -14205,12 +14211,51 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   flex-shrink: 0;
 }
 
+.site-download-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 3px;
+  border: 1px solid rgba(214, 182, 124, 0.36);
+  background: linear-gradient(180deg, rgba(36, 30, 20, 0.9), rgba(20, 18, 16, 0.92));
+  color: #ebd096;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 140ms ease, color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+
+.site-download-btn:hover {
+  border-color: rgba(235, 200, 130, 0.72);
+  color: #fff0c6;
+  background: linear-gradient(180deg, rgba(54, 43, 25, 0.94), rgba(28, 24, 18, 0.95));
+  box-shadow: 0 0 10px rgba(214, 182, 124, 0.22);
+}
+
+.site-download-btn.is-active {
+  border-color: rgba(242, 206, 132, 0.85);
+  color: #161108;
+  background: linear-gradient(180deg, #e7c57c 0%, #c1974b 100%);
+  box-shadow: 0 0 12px rgba(214, 174, 96, 0.34);
+}
+
+.site-download-btn:focus-visible {
+  outline: 2px solid rgba(232, 198, 134, 0.78);
+  outline-offset: 1px;
+}
+
 .site-feedback-btn {
-  height: 30px;
-  width: 30px;
-  border-radius: 4px;
-  border: 1px solid rgba(132, 112, 78, 0.32);
-  background: rgba(20, 20, 26, 0.8);
+  height: 28px;
+  width: 28px;
+  border-radius: 3px;
+  border: 1px solid rgba(132, 112, 78, 0.36);
+  background: rgba(20, 20, 26, 0.86);
 }
 
 .site-feedback-btn:hover {
@@ -14261,6 +14306,17 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   background: rgba(214, 182, 124, 0.12);
 }
 
+@media (max-width: 1220px) {
+  .site-download-btn {
+    width: 28px;
+    padding: 0;
+  }
+
+  .site-download-label {
+    display: none;
+  }
+}
+
 @media (max-width: 1080px) {
   .site-engine-status {
     display: none;
@@ -14275,6 +14331,7 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   }
 
   .site-primary-nav,
+  .site-download-btn,
   .site-feedback-btn,
   .site-brand .brand-beta-badge {
     display: none;

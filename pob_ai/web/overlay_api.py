@@ -23,15 +23,18 @@ from .http_policy import (
     ItemComparisonBudget,
     JsonBodyError,
     read_json_body,
+    resolve_desktop_client,
     same_origin,
 )
-from .i18n_bundle import I18nBundleError
+from .i18n_bundle import I18nBundle, I18nBundleError
 from .item_clipboard_normalizer import ItemClipboardNormalizer
 from .overlay_craft_upside import craft_candidates, unsupported_result
 from .overlay_store import OverlayDevice, OverlayError, OverlayLogin
+from .passive_guide import build_passive_guide
 from .sessions import WebSessionManager
 
 _SCOPE = "overlay:compare"
+_PASSIVE_SCOPE = "overlay:compare overlay:passive"
 _NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _BEARER = re.compile(r"Bearer +([A-Za-z0-9_-]{43})", re.IGNORECASE | re.ASCII)
 _LOGIN_FIELDS = {
@@ -41,6 +44,7 @@ _LOGIN_FIELDS = {
     "code_challenge_method",
     "device_name",
     "app_version",
+    "passive_access",
 }
 
 
@@ -144,6 +148,7 @@ class OverlayApi:
         limits: ClientLimits,
         clipboard: ItemClipboardNormalizer,
         comparisons: ItemComparisonBudget,
+        bundle: I18nBundle | None = None,
     ) -> None:
         self.auth = auth
         self.store = auth.store.overlay
@@ -151,6 +156,7 @@ class OverlayApi:
         self.limits = limits
         self.clipboard = clipboard
         self.comparisons = comparisons
+        self.bundle = bundle
 
     async def trade_normalize(self, request: Request) -> JSONResponse:
         if limited := self.limits.check(request, "trade_normalize"):
@@ -175,11 +181,12 @@ class OverlayApi:
             ) from None
         if item is None:
             raise OverlayError("item_unresolved", "아이템을 식별할 수 없습니다", 422)
+        request.state.usage_event = ("overlay_price_check", game)
         return _response(item)
 
     async def craft_candidates(self, request: Request) -> JSONResponse:
         _native(request)
-        return await self._run_craft_candidates(request)
+        return await self._run_craft_candidates(request, native=True)
 
     async def web_craft_candidates(self, request: Request) -> JSONResponse:
         # 웹 브라우저 모달 전용 동출처 읽기 전용 경로(네이티브 /api/overlay/craft-candidates 보안 경계 유지)
@@ -187,9 +194,11 @@ class OverlayApi:
         origins = request.headers.getlist("origin")
         if not same_origin(request, scheme) or len(origins) != 1:
             raise OverlayError("invalid_origin", "동일한 출처에서 요청해 주세요", 403)
-        return await self._run_craft_candidates(request)
+        return await self._run_craft_candidates(request, native=False)
 
-    async def _run_craft_candidates(self, request: Request) -> JSONResponse:
+    async def _run_craft_candidates(
+        self, request: Request, *, native: bool
+    ) -> JSONResponse:
         if limited := self.limits.check(request, "craft_candidates"):
             return limited
         body = await _body(request, {"game", "league", "raw", "lang"}, limit=8192)
@@ -237,7 +246,7 @@ class OverlayApi:
                     )
 
         try:
-            return _response(await asyncio.to_thread(read))
+            payload = await asyncio.to_thread(read)
         except (DbUnavailableError, I18nBundleError) as exc:
             raise OverlayError(
                 "dictionary_unavailable", "아이템 사전을 불러올 수 없습니다", 503
@@ -246,6 +255,9 @@ class OverlayApi:
             raise OverlayError(
                 "engine_unavailable", "접사 후보를 확인할 수 없습니다", 503
             ) from exc
+        if native or resolve_desktop_client(request)[0]:
+            request.state.usage_event = ("overlay_craft_upside", game)
+        return _response(payload)
 
     def _origin(self, request: Request) -> str:
         configured = self.auth.config.public_origin
@@ -344,6 +356,7 @@ class OverlayApi:
         if (
             len(query.multi_items()) != len(query)
             or set(query) - _LOGIN_FIELDS
+            or query.get("passive_access") not in (None, "1")
             or not re.fullmatch(r"[1-9][0-9]{3,4}", port)
             or not 1024 <= int(port) <= 65535
             or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", state)
@@ -360,6 +373,7 @@ class OverlayApi:
             if "app_version" in query
             else None,
             desktop_web=desktop_web,
+            passive_access=query.get("passive_access") == "1",
         )
         return await self.auth.begin_google_login(request, overlay=login)
 
@@ -402,6 +416,7 @@ class OverlayApi:
         )
         if desktop_web:
             view["webRedeemTicket"] = ticket
+        request.state.usage_event = ("desktop_login", None)
         return _response({**view, "status": "approved", "deviceToken": token})
 
     async def start(self, request: Request) -> JSONResponse:
@@ -432,7 +447,12 @@ class OverlayApi:
         if limited := self.limits.check(request, "pair_decision"):
             return limited
         user = await self._browser_user(request)
-        body = await _body(request, {"userCode", "sessionId", "decision"})
+        body = await _body(
+            request, {"userCode", "sessionId", "decision", "passiveAccess"}
+        )
+        passive_access = body.get("passiveAccess", False)
+        if not isinstance(passive_access, bool):
+            raise _invalid()
         code = _text(body.get("userCode"), 32)
         if body.get("decision") == "deny" and "sessionId" not in body:
             sid = None
@@ -441,7 +461,13 @@ class OverlayApi:
             await asyncio.to_thread(self._require_build, user.user_id, sid)
         else:
             raise _invalid()
-        await asyncio.to_thread(self.store.decide, code, user.user_id, sid)
+        await asyncio.to_thread(
+            self.store.decide,
+            code,
+            user.user_id,
+            sid,
+            passive_access=passive_access and sid is not None,
+        )
         return _response({"status": "approved" if sid else "denied"})
 
     def _device_view(
@@ -470,7 +496,7 @@ class OverlayApi:
             "tokenId": device.token_id,
             "deviceName": device.device_name,
             "expiresAt": int(device.expires_at),
-            "scope": _SCOPE,
+            "scope": _PASSIVE_SCOPE if device.passive_access else _SCOPE,
             "user": {"name": device.user.display_name},
             "build": build,
         }
@@ -491,6 +517,7 @@ class OverlayApi:
         view = await asyncio.to_thread(
             self._device_view, OverlayGrant(device, token), include_builds=False
         )
+        request.state.usage_event = ("desktop_login", None)
         return _response({**view, "status": "approved", "deviceToken": token})
 
     def _switch(self, grant: OverlayGrant, handle: str) -> OverlayGrant:
@@ -518,8 +545,102 @@ class OverlayApi:
             grant = await asyncio.to_thread(
                 self._switch, grant, _text(body.get("sessionId"))
             )
+        view = await asyncio.to_thread(self._device_view, grant, include_builds=True)
+        request.state.usage_event = ("overlay_session", None)
+        return _response(view)
+
+    def _read_passives(
+        self, request: Request, *, mode: str, lang: str
+    ) -> dict[str, Any]:
+        grant = self.authorize(request)
+        if not grant.device.passive_access:
+            raise OverlayError(
+                "passive_consent_required",
+                "패시브 조회와 내보내기를 허용하려면 앱에서 다시 로그인해 주세요",
+                403,
+            )
+
+        def revalidate() -> None:
+            self.revalidate(grant)
+
+        sid = grant.selected_session_id
+        with self.comparisons.admit(
+            sid, self.limits.peer(request), grant.device.user.user_id
+        ) as admitted:
+            if not admitted:
+                raise OverlayError(
+                    "server_busy",
+                    "빌드가 사용 중입니다. 잠시 후 다시 시도해 주세요",
+                    503,
+                )
+            try:
+                session = self.sessions.get(sid)
+            except KeyError:
+                raise _unavailable_build() from None
+            try:
+                if mode == "export":
+                    if session.game != "poe2":
+                        raise OverlayError(
+                            "game_mismatch",
+                            "PoE 2 빌드만 게임으로 내보낼 수 있습니다",
+                            400,
+                        )
+                    result = self.sessions.export_poe2_build(
+                        session, lang=lang, revalidate=revalidate
+                    )
+                    result["game"] = session.game
+                else:
+                    result = build_passive_guide(
+                        self.sessions,
+                        session,
+                        lang,
+                        _build_handle(grant.token, sid),
+                        bundle=self.bundle,
+                        revalidate=revalidate,
+                    )
+            except KeyError:
+                # use_engine also rejects a session closed after get(). A
+                # missing field in a live engine response is a separate error.
+                if not session.closed:
+                    raise
+                raise _unavailable_build() from None
+            except (EngineError, I18nBundleError) as exc:
+                raise OverlayError(
+                    "engine_unavailable", "패시브 정보를 읽을 수 없습니다", 503
+                ) from exc
+            revalidate()
+            return result
+
+    @staticmethod
+    def _parse_lang_query(request: Request) -> str:
+        query = request.query_params
+        lang = query.get("lang", "en")
+        if (
+            len(query.multi_items()) > 1
+            or set(query) - {"lang"}
+            or lang not in ("en", "ko", "ja")
+        ):
+            raise _invalid()
+        return lang
+
+    async def build_planner_export(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "overlay_device"):
+            return limited
+        lang = self._parse_lang_query(request)
         return _response(
-            await asyncio.to_thread(self._device_view, grant, include_builds=True)
+            await asyncio.to_thread(
+                self._read_passives, request, mode="export", lang=lang
+            )
+        )
+
+    async def passive_guide(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "overlay_device"):
+            return limited
+        lang = self._parse_lang_query(request)
+        return _response(
+            await asyncio.to_thread(
+                self._read_passives, request, mode="guide", lang=lang
+            )
         )
 
     async def revoke(self, request: Request) -> JSONResponse:
@@ -590,6 +711,12 @@ class OverlayApi:
             Route("/api/overlay/pairing/approve", self.approve, methods=["POST"]),
             Route("/api/overlay/pairing/token", self.token, methods=["POST"]),
             Route("/api/overlay/me", self.me, methods=["GET"]),
+            Route("/api/overlay/passive-guide", self.passive_guide, methods=["GET"]),
+            Route(
+                "/api/overlay/build-planner-export",
+                self.build_planner_export,
+                methods=["GET"],
+            ),
             Route("/api/overlay/me/build", self.me, methods=["PATCH"]),
             Route("/api/overlay/revoke", self.revoke, methods=["POST"]),
             Route("/api/me/overlay-devices", self.devices, methods=["GET", "DELETE"]),
