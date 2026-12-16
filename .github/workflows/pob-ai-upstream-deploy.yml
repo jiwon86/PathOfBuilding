@@ -1,0 +1,547 @@
+name: Upstream Sync & Production Deploy
+
+on:
+  schedule:
+    # 한·일 CDN 동기화 워크플로우(15 */6 * * *) 완료 30분 뒤 자동 실행
+    - cron: "45 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 실행할 배포·업스트림 동기화 모드
+        type: choice
+        options:
+          - full_sync_and_deploy
+          - deploy_only
+          - sync_poe2_and_deploy
+          - merge_cdn_and_deploy
+        default: full_sync_and_deploy
+        required: true
+      triggered_by:
+        description: 실행 주체 식별자 (표시용)
+        type: string
+        default: manual
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pob-ai-prod-deploy
+  cancel-in-progress: false
+
+env:
+  TARGET_BRANCH: dev
+  CDN_BRANCH: auto/ko-cdn-sync
+  POE1_UPSTREAM_URL: https://github.com/PathOfBuildingCommunity/PathOfBuilding.git
+  POE2_UPSTREAM_URL: https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2.git
+  LUAJIT_REVISION: 2460b3ff93a1c955de3d62cfc825de7d68dc272e
+
+jobs:
+  sync_and_verify:
+    name: 업스트림 동기화 · 호환성 테스트 게이트
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      should_deploy: ${{ steps.finalize.outputs.should_deploy }}
+      deploy_reason: ${{ steps.finalize.outputs.deploy_reason }}
+    steps:
+      - name: 실행 모드 결정
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_TRIGGERED_BY: ${{ inputs.triggered_by }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            action="full_sync_and_deploy"
+            actor="schedule-6h"
+          else
+            action="${INPUT_ACTION:-full_sync_and_deploy}"
+            actor="${INPUT_TRIGGERED_BY:-manual}"
+          fi
+          case "$action" in
+            deploy_only|sync_poe2_and_deploy|merge_cdn_and_deploy|full_sync_and_deploy) ;;
+            *)
+              echo "::error::허용되지 않은 action 값입니다: $action"
+              exit 1
+              ;;
+          esac
+          safe_actor="$(printf '%s' "$actor" | tr -cd 'A-Za-z0-9._@+-' | cut -c1-64)"
+          echo "action=$action" >> "$GITHUB_OUTPUT"
+          echo "actor=${safe_actor:-manual}" >> "$GITHUB_OUTPUT"
+          echo "실행 모드: $action (주체: ${safe_actor:-manual})"
+
+      - name: 저장소 체크아웃
+        if: steps.plan.outputs.action != 'deploy_only'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: dev
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Python 3.12 설정
+        if: steps.plan.outputs.action != 'deploy_only'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Node.js 22 설정
+        if: steps.plan.outputs.action != 'deploy_only'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: 업스트림 및 CDN 번역 PR 변경 여부 사전 점검
+        id: probe
+        if: steps.plan.outputs.action != 'deploy_only'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ steps.plan.outputs.action }}
+        run: |
+          set -euo pipefail
+          has_cdn="false"
+          cdn_pr_number=""
+          cdn_head_sha=""
+          has_poe2="false"
+          pinned_poe2=""
+          upstream_poe2=""
+          has_poe1="false"
+          upstream_poe1=""
+
+          # 1) 열린 CDN 번역 PR 점검 (github-actions[bot] 작성 · 허용 데이터 경로 한정)
+          if [[ "$ACTION" == "merge_cdn_and_deploy" || "$ACTION" == "full_sync_and_deploy" ]]; then
+            pr_json="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f base="$TARGET_BRANCH" -f head="$GITHUB_REPOSITORY_OWNER:$CDN_BRANCH" \
+              --jq '.[0] // empty')"
+            if [[ -n "$pr_json" ]]; then
+              pr_author="$(printf '%s' "$pr_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("user") or {}).get("login",""))')"
+              if [[ "$pr_author" == "github-actions[bot]" ]]; then
+                cdn_pr_number="$(printf '%s' "$pr_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["number"])')"
+                cdn_head_sha="$(printf '%s' "$pr_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])')"
+                git -c credential.helper='!gh auth git-credential' fetch -q origin "refs/heads/$CDN_BRANCH"
+                if [[ "$(git rev-parse FETCH_HEAD)" != "$cdn_head_sha" ]]; then
+                  echo "::error::CDN PR #$cdn_pr_number head SHA가 원격 브랜치와 일치하지 않습니다."
+                  exit 1
+                fi
+                # 실제 dev 대비 데이터 번들 diff가 있는 경우에만 반영 대상으로 표시
+                if ! git diff --quiet HEAD "$cdn_head_sha" -- pob_ai/web/data/i18n pob_ai/web/data/unique_flavour.json.gz; then
+                  has_cdn="true"
+                else
+                  echo "::notice::CDN PR #$cdn_pr_number 데이터가 이미 dev와 동일합니다."
+                fi
+              else
+                echo "::warning::auto/ko-cdn-sync PR 작성자가 github-actions[bot]이 아니므로 자동 머지를 건너뜁니다 ($pr_author)."
+              fi
+            fi
+          fi
+
+          # 2) PoB 2 업스트림 dev 최신 SHA 점검
+          pinned_poe2="$(PYTHONPATH=. python3 - <<'PY'
+          from pob_ai.scripts.sync_upstream import read_pinned_poe2_revisions, validate_sha40
+          vals = {v for items in read_pinned_poe2_revisions().values() for v in items}
+          if len(vals) != 1:
+              raise SystemExit(f"POE2_REVISION 고정 파일 간 불일치: {vals}")
+          print(validate_sha40(next(iter(vals))))
+          PY
+          )"
+          upstream_poe2="$(git ls-remote "$POE2_UPSTREAM_URL" refs/heads/dev | awk '{print $1}')"
+          if [[ ! "$upstream_poe2" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::PoB 2 업스트림 SHA 조회 실패: $upstream_poe2"
+            exit 1
+          fi
+          if [[ "$ACTION" == "sync_poe2_and_deploy" || "$ACTION" == "full_sync_and_deploy" ]]; then
+            if [[ "$upstream_poe2" != "$pinned_poe2" ]]; then
+              has_poe2="true"
+            fi
+          fi
+
+          # 3) PoB 1 업스트림 dev 신규 커밋 점검 (full_sync_and_deploy 모드에서만)
+          if [[ "$ACTION" == "full_sync_and_deploy" ]]; then
+            git fetch -q "$POE1_UPSTREAM_URL" refs/heads/dev
+            upstream_poe1="$(git rev-parse FETCH_HEAD)"
+            if ! git merge-base --is-ancestor "$upstream_poe1" HEAD; then
+              has_poe1="true"
+            fi
+          fi
+
+          needs_work="false"
+          if [[ "$has_cdn" == "true" || "$has_poe2" == "true" || "$has_poe1" == "true" ]]; then
+            needs_work="true"
+          fi
+
+          {
+            echo "needs_work=$needs_work"
+            echo "has_cdn=$has_cdn"
+            echo "cdn_pr_number=$cdn_pr_number"
+            echo "cdn_head_sha=$cdn_head_sha"
+            echo "has_poe2=$has_poe2"
+            echo "pinned_poe2=$pinned_poe2"
+            echo "upstream_poe2=$upstream_poe2"
+            echo "has_poe1=$has_poe1"
+            echo "upstream_poe1=$upstream_poe1"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "사전 점검 결과: needs_work=$needs_work | cdn=$has_cdn (PR #$cdn_pr_number) | poe2=$has_poe2 ($pinned_poe2 -> $upstream_poe2) | poe1=$has_poe1"
+
+      - name: 후보 변경 사항 로컬 워킹 트리에 적용 (테스트 통과 전까지 미푸시)
+        id: apply
+        if: steps.plan.outputs.action != 'deploy_only' && steps.probe.outputs.needs_work == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_CDN: ${{ steps.probe.outputs.has_cdn }}
+          CDN_HEAD_SHA: ${{ steps.probe.outputs.cdn_head_sha }}
+          HAS_POE2: ${{ steps.probe.outputs.has_poe2 }}
+          UPSTREAM_POE2: ${{ steps.probe.outputs.upstream_poe2 }}
+          PINNED_POE2: ${{ steps.probe.outputs.pinned_poe2 }}
+          HAS_POE1: ${{ steps.probe.outputs.has_poe1 }}
+          UPSTREAM_POE1: ${{ steps.probe.outputs.upstream_poe1 }}
+        run: |
+          set -euo pipefail
+          applied_cdn="false"
+          applied_poe1="false"
+          applied_poe2="false"
+          poe1_conflict="false"
+          target_poe2="$PINNED_POE2"
+
+          # 1) CDN 번역 번들 적용 (허용 경로 화이트리스트 검증)
+          if [[ "$HAS_CDN" == "true" ]]; then
+            mapfile -t changed_files < <(git diff --name-only HEAD "$CDN_HEAD_SHA")
+            for f in "${changed_files[@]}"; do
+              case "$f" in
+                pob_ai/web/data/i18n/manifest.json|\
+                pob_ai/web/data/i18n/manifest-ja.json|\
+                pob_ai/web/data/i18n/poe1-ko.json.gz|\
+                pob_ai/web/data/i18n/poe2-ko.json.gz|\
+                pob_ai/web/data/i18n/poe1-keywords.json.gz|\
+                pob_ai/web/data/i18n/poe2-keywords.json.gz|\
+                pob_ai/web/data/i18n/poe1-config-i18n.json.gz|\
+                pob_ai/web/data/i18n/poe2-config-i18n.json.gz|\
+                pob_ai/web/data/i18n/poe1-ja.json.gz|\
+                pob_ai/web/data/i18n/poe2-ja.json.gz|\
+                pob_ai/web/data/i18n/poe2-ja-clipboard.json.gz|\
+                pob_ai/web/data/unique_flavour.json.gz)
+                  ;;
+                *)
+                  echo "::error::CDN 번역 PR에 허용되지 않은 파일이 포함되어 자동 머지를 중단합니다: $f"
+                  exit 1
+                  ;;
+              esac
+            done
+            git checkout "$CDN_HEAD_SHA" -- "${changed_files[@]}"
+            applied_cdn="true"
+            echo "CDN 번역 번들 ${#changed_files[@]}개 파일 적용 완료"
+          fi
+
+          # 2) PoB 1 업스트림 병합 시도 (충돌 시 안전하게 abort하고 경고 기록)
+          if [[ "$HAS_POE1" == "true" ]]; then
+            git fetch -q "$POE1_UPSTREAM_URL" refs/heads/dev
+            if git merge --no-commit --no-ff "$UPSTREAM_POE1"; then
+              applied_poe1="true"
+              echo "PoB 1 업스트림(${UPSTREAM_POE1:0:10}) 충돌 없이 스테이징 완료"
+            else
+              git merge --abort || true
+              poe1_conflict="true"
+              echo "::warning::PoB 1 업스트림(${UPSTREAM_POE1:0:10}) 병합 충돌이 발생하여 수동 확인이 필요합니다."
+            fi
+          fi
+
+          # 3) PoB 2 POE2_REVISION 고정 파일 갱신
+          if [[ "$HAS_POE2" == "true" ]]; then
+            PYTHONPATH=. python3 - "$UPSTREAM_POE2" <<'PY'
+          import sys
+          from pob_ai.scripts.sync_upstream import update_pinned_poe2_revisions
+          counts = update_pinned_poe2_revisions(sys.argv[1])
+          print("POE2_REVISION 갱신 완료:", counts)
+          PY
+            applied_poe2="true"
+            target_poe2="$UPSTREAM_POE2"
+          fi
+
+          has_effective_change="false"
+          if [[ "$applied_cdn" == "true" || "$applied_poe1" == "true" || "$applied_poe2" == "true" ]]; then
+            has_effective_change="true"
+          fi
+
+          {
+            echo "has_effective_change=$has_effective_change"
+            echo "applied_cdn=$applied_cdn"
+            echo "applied_poe1=$applied_poe1"
+            echo "applied_poe2=$applied_poe2"
+            echo "poe1_conflict=$poe1_conflict"
+            echo "target_poe2=$target_poe2"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: LuaJIT 네이티브 런타임 캐시 복원
+        id: luajit_cache
+        if: steps.apply.outputs.has_effective_change == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/engine/lib
+          key: pob-luajit-${{ env.LUAJIT_REVISION }}-bookworm
+
+      - name: 테스트용 Python 의존성 · LuaJIT · PoB 2 엔진 준비
+        if: steps.apply.outputs.has_effective_change == 'true'
+        env:
+          TARGET_POE2: ${{ steps.apply.outputs.target_poe2 }}
+          LUAJIT_CACHE_HIT: ${{ steps.luajit_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          python -m pip install -r pob_ai/web/requirements.txt 'pytest>=9'
+
+          # test_sync_upstream.py(check_status(fetch=False))가 참조하는 upstream/dev 및 기본 PoB2 경로 구성
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "$POE1_UPSTREAM_URL"
+          else
+            git remote add upstream "$POE1_UPSTREAM_URL"
+          fi
+          git fetch -q --no-tags upstream +refs/heads/dev:refs/remotes/upstream/dev
+
+          # 대상 PoB 2 커밋 및 DB 히스토리 기준 커밋 체크아웃 (POE2_DEFAULT_DIR = pob_ai/out/PathOfBuilding-PoE2)
+          snapshot="$(PYTHONPATH=. python3 - <<'PY'
+          from pob_ai.scripts.sync_upstream import validate_sha40
+          from pob_ai.web.db_history import DEFAULT_HISTORY_DIR, load_archive
+          print(validate_sha40(load_archive(DEFAULT_HISTORY_DIR, 'poe2')[-1]['sourceRevision']))
+          PY
+          )"
+          repo="$GITHUB_WORKSPACE/pob_ai/out/PathOfBuilding-PoE2"
+          rm -rf "$repo"
+          mkdir -p "$(dirname "$repo")"
+          git init -q "$repo"
+          git -C "$repo" remote add origin "$POE2_UPSTREAM_URL"
+          git -C "$repo" fetch -q --no-tags --depth=50 origin +refs/heads/dev:refs/remotes/origin/dev
+          if ! git -C "$repo" cat-file -e "$TARGET_POE2^{commit}" 2>/dev/null; then
+            git -C "$repo" fetch -q --no-tags --depth=1 origin "$TARGET_POE2"
+          fi
+          git -C "$repo" checkout -q --detach "$TARGET_POE2"
+          test "$(git -C "$repo" rev-parse HEAD)" = "$TARGET_POE2"
+          if ! git -C "$repo" cat-file -e "$snapshot^{commit}" 2>/dev/null; then
+            git -C "$repo" fetch -q --no-tags --depth=1 origin "$snapshot"
+          fi
+          git -C "$repo" cat-file -e "$snapshot^{commit}"
+
+          # 캐시 미스일 때만 Dockerfile luajit-build 스테이지에서 패치된 LuaJIT 추출
+          if [[ "$LUAJIT_CACHE_HIT" != "true" ]]; then
+            {
+              cat pob_ai/web/Dockerfile
+              printf '\n'
+              cat <<'EOF'
+          FROM scratch AS ci-luajit
+          COPY --from=luajit-build /native/usr/local/lib/ /lib/
+          EOF
+            } | docker buildx build -f - --target ci-luajit \
+              --output "type=local,dest=$RUNNER_TEMP/engine" .
+          fi
+          test -s "$RUNNER_TEMP/engine/lib/libluajit-5.1.so.2"
+
+      - name: DB 번들 빌드 및 전체 호환성 게이트 테스트 실행 (실패 시 푸시·배포 차단)
+        if: steps.apply.outputs.has_effective_change == 'true'
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          POB2_REPO_ROOT: ${{ github.workspace }}/pob_ai/out/PathOfBuilding-PoE2
+          LUA_CPATH: "${{ runner.temp }}/engine/lib/lua/5.1/?.so;;"
+          POB_DB_BUNDLE_DIR: ${{ github.workspace }}/pob_ai/out/db
+          APPLIED_CDN: ${{ steps.apply.outputs.applied_cdn }}
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/engine/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          test -s "$POB2_REPO_ROOT/src/HeadlessWrapper.lua"
+
+          # 1) 새 PoB2/i18n 기준으로 정적 DB 번들 빌드 검증
+          python -m pob_ai.web.build_db_bundle --games poe1 poe2 --skip-icons --out "$POB_DB_BUNDLE_DIR"
+          python -c 'from pob_ai.web.db_store import DbStore; store = DbStore(); assert store.has_game("poe1") and store.has_game("poe2")'
+
+          # 2) sync_upstream.py의 필수 호환성 게이트(DEFAULT_COMPAT_TESTS 13종) 전체 실행
+          python - <<'PY'
+          from pob_ai.scripts.sync_upstream import run_compat_gate
+          files = run_compat_gate()
+          print(f"[OK] 업스트림 호환성 게이트 {len(files)}개 스위트 통과")
+          PY
+
+          # 3) CDN 한·일 번역 번들이 포함된 경우 번역·SEO·릴리즈 게이트 테스트 추가 검증
+          if [[ "$APPLIED_CDN" == "true" ]]; then
+            python -m pytest -q -rs \
+              pob_ai/tests/test_sync_client_i18n.py \
+              pob_ai/tests/test_sync_locale_bundle.py \
+              pob_ai/tests/test_db_seo_ja.py \
+              pob_ai/tests/locales/ja/test_release_gate.py
+            node --test pob_ai/tests/ggpk_i18n.test.mjs
+          fi
+
+      - name: 테스트 통과 변경분 dev 브랜치 커밋 · 푸시 및 CDN PR 정리
+        id: push
+        if: steps.apply.outputs.has_effective_change == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLIED_CDN: ${{ steps.apply.outputs.applied_cdn }}
+          CDN_PR_NUMBER: ${{ steps.probe.outputs.cdn_pr_number }}
+          APPLIED_POE1: ${{ steps.apply.outputs.applied_poe1 }}
+          UPSTREAM_POE1: ${{ steps.probe.outputs.upstream_poe1 }}
+          APPLIED_POE2: ${{ steps.apply.outputs.applied_poe2 }}
+          TARGET_POE2: ${{ steps.apply.outputs.target_poe2 }}
+          ACTOR: ${{ steps.plan.outputs.actor }}
+        run: |
+          set -euo pipefail
+          # 동시 푸시 충돌 방지: 실행 시작 이후 dev에 새 커밋이 들어왔으면 덮어쓰지 않고 중단
+          remote_dev="$(git -c credential.helper='!gh auth git-credential' ls-remote origin "refs/heads/${TARGET_BRANCH}" | awk '{print $1}')"
+          if [[ "$remote_dev" != "$GITHUB_SHA" ]]; then
+            echo "::error::실행 중 dev 브랜치가 변경되었습니다($GITHUB_SHA -> $remote_dev). 안전을 위해 푸시를 중단합니다."
+            exit 1
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          parts=()
+          if [[ "$APPLIED_CDN" == "true" ]]; then
+            git add -- pob_ai/web/data/i18n pob_ai/web/data/unique_flavour.json.gz
+            parts+=("CDN i18n (#${CDN_PR_NUMBER})")
+          fi
+          if [[ "$APPLIED_POE2" == "true" ]]; then
+            git add -- docker-compose.yml pob_ai/web/Dockerfile pob_ai/docs/BETA_LAUNCH_RUNBOOK.md
+            parts+=("PoB2 ${TARGET_POE2:0:7}")
+          fi
+          if [[ "$APPLIED_POE1" == "true" ]]; then
+            parts+=("PoB1 ${UPSTREAM_POE1:0:7}")
+          fi
+
+          if git diff --cached --quiet; then
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          joined="$(IFS=' + '; echo "${parts[*]}")"
+          commit_msg="chore(auto-sync): ${joined} (compat tests passed, by ${ACTOR})"
+          git commit -m "$commit_msg"
+          new_sha="$(git rev-parse HEAD)"
+
+          git -c credential.helper='!gh auth git-credential' push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "pushed_sha=$new_sha" >> "$GITHUB_OUTPUT"
+          echo "summary=$joined" >> "$GITHUB_OUTPUT"
+
+          # CDN PR 자동 반영 완료 시 코멘트 후 PR 닫기 + 임시 브랜치 정리
+          if [[ "$APPLIED_CDN" == "true" && -n "$CDN_PR_NUMBER" ]]; then
+            gh pr comment "$CDN_PR_NUMBER" \
+              --body "호환성·번역 테스트 게이트 통과 후 \`${TARGET_BRANCH}\`(\`${new_sha:0:10}\`)에 자동 반영되었습니다. ([실행 로그]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID))" || true
+            gh pr close "$CDN_PR_NUMBER" || true
+            git -c credential.helper='!gh auth git-credential' push origin --delete "$CDN_BRANCH" || true
+          fi
+
+      - name: 배포 실행 여부 최종 확정
+        id: finalize
+        env:
+          ACTION: ${{ steps.plan.outputs.action }}
+          ACTOR: ${{ steps.plan.outputs.actor }}
+          PUSHED: ${{ steps.push.outputs.pushed }}
+          SUMMARY: ${{ steps.push.outputs.summary }}
+          POE1_CONFLICT: ${{ steps.apply.outputs.poe1_conflict }}
+        run: |
+          set -euo pipefail
+          should_deploy="false"
+          deploy_reason="변경 사항 없음 (최신 상태)"
+
+          if [[ "$ACTION" == "deploy_only" ]]; then
+            should_deploy="true"
+            deploy_reason="운영 수동 즉시 배포 (dev 최신 커밋, 주체: ${ACTOR})"
+          elif [[ "$PUSHED" == "true" ]]; then
+            should_deploy="true"
+            deploy_reason="테스트 게이트 통과 자동 반영: ${SUMMARY} (주체: ${ACTOR})"
+          fi
+
+          echo "should_deploy=$should_deploy" >> "$GITHUB_OUTPUT"
+          echo "deploy_reason=$deploy_reason" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 업스트림 동기화 · 검증 결과"
+            echo "- **모드**: \`$ACTION\`"
+            echo "- **실행 주체**: \`$ACTOR\`"
+            echo "- **운영 배포 진행**: \`$should_deploy\`"
+            echo "- **사유**: $deploy_reason"
+            if [[ "$POE1_CONFLICT" == "true" ]]; then
+              echo "- **주의**: PoB 1 업스트림 병합 충돌이 감지되어 건너뛰었습니다. 로컬에서 수동 병합이 필요합니다."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: OCI 오사카 운영 서버 배포 · 헬스체크
+    needs: sync_and_verify
+    if: needs.sync_and_verify.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: 운영 배포 시크릿 검증
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          OCI_SSH_KNOWN_HOSTS: ${{ secrets.OCI_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "$OCI_HOST" ]] || missing+=("OCI_HOST")
+          [[ -n "$OCI_USER" ]] || missing+=("OCI_USER")
+          [[ -n "$OCI_SSH_KEY" ]] || missing+=("OCI_SSH_KEY")
+          [[ -n "$OCI_SSH_KNOWN_HOSTS" ]] || missing+=("OCI_SSH_KNOWN_HOSTS")
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::운영 배포에 필요한 GitHub Repository Secrets가 누락되었습니다: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: OCI 오사카 서버 강제 명령(deploy_osaka.sh) 실행
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
+          OCI_SSH_KNOWN_HOSTS: ${{ secrets.OCI_SSH_KNOWN_HOSTS }}
+          DEPLOY_REASON: ${{ needs.sync_and_verify.outputs.deploy_reason }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$OCI_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$OCI_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
+
+          echo "배포 사유: $DEPLOY_REASON"
+          # authorized_keys의 command= 제한으로 서버에서 deploy_osaka.sh만 단독 실행된다.
+          ssh -i "$HOME/.ssh/deploy_key" \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=60 \
+            "${OCI_USER}@${OCI_HOST}"
+
+      - name: 운영 도메인 외부 헬스체크 검증 (https://pobagent.com/api/health)
+        env:
+          DEPLOY_REASON: ${{ needs.sync_and_verify.outputs.deploy_reason }}
+        run: |
+          set -euo pipefail
+          health_json=""
+          for i in $(seq 1 12); do
+            if health_json="$(curl -fsS --max-time 10 https://pobagent.com/api/health)"; then
+              if printf '%s' "$health_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True'; then
+                echo "[OK] 외부 헬스체크 통과 (${i}회차): $health_json"
+                {
+                  echo "### 운영 서버 배포 완료"
+                  echo "- **사유**: ${DEPLOY_REASON}"
+                  echo "- **헬스체크**: \`$health_json\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+            sleep 5
+          done
+          echo "::error::https://pobagent.com/api/health 검증에 실패했습니다."
+          exit 1

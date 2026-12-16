@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { ApiError, api } from "../api";
 import { copyTextToClipboard } from "../sessionStorage";
+import { AdminDeployCard } from "./AdminDeployCard";
 import type {
   AdminUpdateWatchAlert,
   AdminUpdateWatchAlertKind,
@@ -556,14 +557,9 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
     return [...data.alerts].sort((a, b) => weight(a) - weight(b));
   }, [data?.alerts]);
 
-  if (loading && !data) {
-    return (
-      <div className="admin-panel admin-watch-loading">
-        <Loader2 size={18} className="spin" />
-        <span>원격 패치·데이터 감시 상태를 불러오는 중…</span>
-      </div>
-    );
-  }
+  const handleDeployCompleted = useCallback(() => {
+    void fetchSnapshot(true);
+  }, [fetchSnapshot]);
 
   const statusMeta = STATUS_META[data?.status ?? "never_run"];
   const isCheckingNow = manualChecking || Boolean(data?.checking);
@@ -571,8 +567,26 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
 
   return (
     <div className="admin-watch-root">
-      {/* 1. 상단 제어·요약 바 */}
-      <section className="admin-panel admin-watch-hero">
+      {/* 0. 운영 서버 수동 배포 · 업스트림 자동화 컨트롤 카드 */}
+      <AdminDeployCard
+        refreshSeq={refreshSeq}
+        poe2UpdateAvailable={Boolean(data?.games.poe2.upstream.updateAvailable)}
+        poe1UpdateAvailable={Boolean(data?.games.poe1.upstream.updateAvailable)}
+        onUnauthorized={onUnauthorized}
+        onForbidden={onForbidden}
+        onError={onError}
+        onDeployCompleted={handleDeployCompleted}
+      />
+
+      {loading && !data ? (
+        <div className="admin-panel admin-watch-loading">
+          <Loader2 size={18} className="spin" />
+          <span>원격 패치·데이터 감시 상태를 불러오는 중…</span>
+        </div>
+      ) : (
+        <>
+          {/* 1. 상단 제어·요약 바 */}
+          <section className="admin-panel admin-watch-hero">
         <div className="admin-watch-hero-left">
           <div className="admin-watch-title-row">
             <Radar size={18} className="tone-gold" />
@@ -825,6 +839,8 @@ export const AdminUpdatesPanel: React.FC<Props> = ({
           )}
         </article>
       </section>
+        </>
+      )}
     </div>
   );
 };

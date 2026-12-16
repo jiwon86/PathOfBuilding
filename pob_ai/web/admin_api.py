@@ -22,6 +22,13 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from pob_ai.engine import default_poe2_repo_root
 from .admin_analytics import AnalyticsStore
+from .admin_deploy import (
+    AdminDeployController,
+    DeployBusy,
+    DeployCooldown,
+    DeployNotConfigured,
+    DeployUpstreamError,
+)
 from .admin_update_watch import (
     RemoteUpdateMonitor,
     WatchBusy,
@@ -124,6 +131,7 @@ class AdminApi:
         public: bool,
         update_watch: RemoteUpdateMonitor,
         db_store: DbStore | None = None,
+        deploy: AdminDeployController | None = None,
     ):
         self.app = app
         self.analytics, self.inbox = analytics, inbox
@@ -133,6 +141,7 @@ class AdminApi:
         self.auth_store = auth.store
         self.update_watch = update_watch
         self.db_store = db_store
+        self.deploy = deploy if deploy is not None else AdminDeployController.from_env()
         self.started = time.monotonic()
         self.revision = _poe2_revision()
         self.router = Router(
@@ -148,6 +157,16 @@ class AdminApi:
                 Route(
                     f"{_ADMIN_PREFIX}/update-watch/check",
                     self.check_updates,
+                    methods=["POST"],
+                ),
+                Route(
+                    f"{_ADMIN_PREFIX}/deploy",
+                    self.get_deploy_status,
+                    methods=["GET"],
+                ),
+                Route(
+                    f"{_ADMIN_PREFIX}/deploy/trigger",
+                    self.trigger_deploy,
                     methods=["POST"],
                 ),
                 Route(f"{_ADMIN_PREFIX}/feedback", self.list_feedback, methods=["GET"]),
@@ -311,6 +330,76 @@ class AdminApi:
                 headers={"Retry-After": str(exc.retry_after)},
             )
         return JSONResponse(result)
+
+    async def get_deploy_status(self, request: Request) -> Response:
+        """GitHub Actions 운영 배포·업스트림 동기화 상태와 최근 실행 이력을 반환한다."""
+        refresh = request.query_params.get("refresh", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        payload = await asyncio.to_thread(self.deploy.status, force=refresh)
+        return JSONResponse(payload)
+
+    async def trigger_deploy(self, request: Request) -> Response:
+        """관리자 확인 후 허용된 배포·업스트림 동기화 워크플로우를 실행한다."""
+        if (
+            request.headers.get("content-type", "").partition(";")[0].strip().lower()
+            != "application/json"
+        ):
+            return JSONResponse(
+                {"error": "application/json 본문이 필요합니다"}, status_code=415
+            )
+        body = await read_json_body(request, limit=1024)
+        if (
+            not isinstance(body, dict)
+            or not (set(body) <= {"action", "confirm"})
+            or not isinstance(body.get("action"), str)
+            or body.get("confirm") is not True
+        ):
+            return JSONResponse(
+                {
+                    "error": "유효한 action 문자열과 명시적 확인(confirm: true)이 필요합니다"
+                },
+                status_code=400,
+            )
+        actor: UserRecord | None = getattr(request.state, "admin_user", None)
+        actor_email = actor.email if actor is not None and actor.email else "admin"
+        try:
+            receipt = await asyncio.to_thread(
+                self.deploy.trigger,
+                body["action"],
+                actor_email=actor_email,
+            )
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except DeployNotConfigured as exc:
+            return JSONResponse(
+                {"error": str(exc), "code": "deploy_unconfigured"},
+                status_code=503,
+            )
+        except DeployBusy as exc:
+            return JSONResponse(
+                {
+                    "error": str(exc),
+                    "code": "deploy_busy",
+                    "activeRunId": exc.active_run_id,
+                },
+                status_code=409,
+            )
+        except DeployCooldown as exc:
+            return JSONResponse(
+                {
+                    "error": str(exc),
+                    "code": "deploy_cooldown",
+                    "retryAfter": exc.retry_after,
+                },
+                status_code=429,
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+        except DeployUpstreamError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=502)
+        return JSONResponse(receipt, status_code=202)
 
     async def list_feedback(self, request: Request) -> Response:
         query = request.query_params
