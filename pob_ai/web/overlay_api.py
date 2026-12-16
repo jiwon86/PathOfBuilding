@@ -18,6 +18,7 @@ from pob_ai.engine import EngineError
 from .auth_api import GoogleAuthController, pkce_challenge
 from .auth_store import UserRecord
 from .db_store import DbUnavailableError
+from .economy_service import EconomyService
 from .http_policy import (
     ClientLimits,
     ItemComparisonBudget,
@@ -149,6 +150,7 @@ class OverlayApi:
         clipboard: ItemClipboardNormalizer,
         comparisons: ItemComparisonBudget,
         bundle: I18nBundle | None = None,
+        economy: EconomyService | None = None,
     ) -> None:
         self.auth = auth
         self.store = auth.store.overlay
@@ -157,6 +159,7 @@ class OverlayApi:
         self.clipboard = clipboard
         self.comparisons = comparisons
         self.bundle = bundle
+        self.economy = economy
 
     async def trade_normalize(self, request: Request) -> JSONResponse:
         if limited := self.limits.check(request, "trade_normalize"):
@@ -255,6 +258,11 @@ class OverlayApi:
             raise OverlayError(
                 "engine_unavailable", "접사 후보를 확인할 수 없습니다", 503
             ) from exc
+        # Do not reserve a PoB worker or comparison slot during provider I/O.
+        if payload.get("eligible") and self.economy is not None:
+            payload["currencyRates"] = await asyncio.to_thread(
+                self.economy.currency_rates, game, league
+            )
         if native or resolve_desktop_client(request)[0]:
             request.state.usage_event = ("overlay_craft_upside", game)
         return _response(payload)

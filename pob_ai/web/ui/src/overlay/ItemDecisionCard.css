@@ -2860,3 +2860,222 @@
   color: #857e72;
   word-break: keep-all;
 }
+
+/* ============================================================
+   모바일 반응형 (아트워크 상단 배너 전환 + 가변 롤/입력 찌그러짐 방지)
+   ============================================================ */
+
+@media (max-width: 640px) {
+  /* 좁은 화면에서는 좌측 고정 118px 아트워크 기둥을 상단 가로 배너로 전환해 본문 폭을 확보한다. */
+  .ov-tt-split {
+    flex-direction: column;
+  }
+
+  .ov-tt-art-pane {
+    width: 100%;
+    padding: 10px 12px;
+    border-right: none;
+    border-bottom: 1px solid rgba(152, 128, 86, 0.34);
+  }
+
+  .ov-tt-art-pane.ov-art-unique {
+    border-right-color: transparent;
+    border-bottom-color: rgba(175, 96, 37, 0.46);
+  }
+
+  .ov-tt-art-pane.ov-art-rare {
+    border-right-color: transparent;
+    border-bottom-color: rgba(204, 182, 82, 0.42);
+  }
+
+  .ov-tt-art-pane.ov-art-magic {
+    border-right-color: transparent;
+    border-bottom-color: rgba(116, 130, 240, 0.44);
+  }
+
+  .ov-poe-tt.is-runic .ov-tt-art-pane {
+    border-right-color: transparent;
+    border-bottom-color: rgba(84, 174, 255, 0.45);
+  }
+
+  .ov-tt-art-frame {
+    width: auto;
+    min-height: 0;
+    height: 64px;
+  }
+
+  .ov-tt-art-img {
+    max-width: 72px;
+    max-height: 60px;
+    min-width: 36px;
+  }
+
+  .ov-tt-body {
+    padding: 8px 8px 10px;
+  }
+}
+
+@media (max-width: 560px) {
+  /* 체크박스·티어·문구를 1행에 두고, 롤 슬라이더·최소값 입력을 2행 전체 폭으로 펼친다. */
+  .ov-tt-mod-row {
+    grid-template-columns: 18px minmax(0, 1fr);
+    gap: 4px 7px;
+    padding: 6px;
+    text-align: left;
+  }
+
+  .ov-tt-mod-row.has-tier-col {
+    grid-template-columns: 18px auto minmax(0, 1fr);
+  }
+
+  .ov-tt-mod-balance {
+    display: none;
+  }
+
+  .ov-tt-mod-center {
+    display: contents;
+  }
+
+  .ov-tt-mod-row > .ov-mod-check {
+    grid-column: 1;
+    grid-row: 1;
+    align-self: center;
+  }
+
+  .ov-tt-mod-row.has-tier-col > .ov-tt-tier-col {
+    grid-column: 2;
+    grid-row: 1;
+    width: auto;
+    min-width: 0;
+    align-self: center;
+  }
+
+  .ov-tt-mod-row.has-tier-col > .ov-tt-tier-col.is-empty {
+    display: none;
+  }
+
+  .ov-tt-mod-row .ov-tt-tier-badge {
+    padding: 2px 5px;
+    font-size: 9.5px;
+  }
+
+  .ov-tt-mod-row .ov-tt-mod-text {
+    grid-column: 2 / -1;
+    grid-row: 1;
+    text-align: left;
+    font-size: 12px;
+  }
+
+  .ov-tt-mod-row.has-tier-col .ov-tt-mod-text {
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .ov-tt-mod-row.has-tier-col:has(> .ov-tt-tier-col.is-empty) .ov-tt-mod-text {
+    grid-column: 2 / -1;
+  }
+
+  .ov-tt-mod-row .ov-tt-control-grid,
+  .ov-tt-mod-row.has-tier-col .ov-tt-control-grid {
+    grid-column: 2 / -1;
+    grid-row: 2;
+    max-width: none;
+    grid-template-columns: minmax(0, 1fr) 74px;
+    gap: 7px;
+    margin-top: 2px;
+  }
+
+  .ov-roll-slider-wrap,
+  .ov-tt-mod-row.has-tier-col .ov-roll-slider-wrap {
+    grid-template-columns: auto minmax(48px, 1fr) 28px;
+    gap: 5px;
+  }
+
+  .ov-roll-slider-trackbox {
+    min-width: 48px;
+  }
+
+  .ov-mod-range {
+    font-size: 10px;
+    text-align: left;
+  }
+
+  .ov-mod-pct {
+    min-width: 26px;
+    font-size: 10px;
+    text-align: right;
+  }
+
+  .ov-min-edit {
+    width: 74px;
+    height: 26px;
+    padding: 0 5px;
+    font-size: 11px;
+  }
+
+  .ov-tt-prop-plain-center {
+    white-space: normal;
+    text-align: left;
+  }
+
+  .ov-tt-prop-filter-grid,
+  .ov-tt-ilvl-grid {
+    max-width: none;
+    grid-template-columns: minmax(0, 1fr) 74px;
+    gap: 8px;
+  }
+
+  .ov-tt-ilvl-spacer {
+    display: none;
+  }
+
+  .ov-tt-ilvl-label,
+  .ov-tt-prop-label-wrap {
+    text-align: left;
+    justify-content: flex-start;
+  }
+
+  .ov-form-row {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+  }
+
+  .ov-live-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
+  .ov-live-meta {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .ov-craft-banner {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 380px) {
+  .ov-tt-mod-row .ov-tt-control-grid,
+  .ov-tt-mod-row.has-tier-col .ov-tt-control-grid {
+    grid-template-columns: minmax(0, 1fr) 68px;
+    gap: 6px;
+  }
+
+  .ov-min-edit {
+    width: 68px;
+    padding: 0 4px;
+  }
+
+  .ov-roll-slider-wrap,
+  .ov-tt-mod-row.has-tier-col .ov-roll-slider-wrap {
+    grid-template-columns: auto minmax(40px, 1fr) 26px;
+    gap: 4px;
+  }
+
+  .ov-roll-slider-trackbox {
+    min-width: 40px;
+  }
+}

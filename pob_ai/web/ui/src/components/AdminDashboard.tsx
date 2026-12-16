@@ -1352,7 +1352,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
             <strong className="admin-kpi-val">
               {fmtNum(sm?.todayUv)} <small>/ {fmtNum(sm?.todayPv)}</small>
             </strong>
-            <span className="admin-kpi-sub">UTC 오늘 누적 · 검색 봇 제외</span>
+            <span className="admin-kpi-sub">UTC 오늘 누적 · JS 검증 · 봇 제외</span>
           </div>
 
           <div className="admin-kpi-card">
@@ -1472,10 +1472,10 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
           {overview?.bots && (
             <div
               className="admin-health-item"
-              title={`Googlebot·Bingbot·Yeti·AI 크롤러 등은 방문자·국가·모바일·DB 통계에서 자동 제외됩니다 (오늘 ${fmtNum(overview.bots.today)}건 · 7일 ${fmtNum(overview.bots.hits7d)}건)`}
+              title={`Googlebot·Bingbot·Yeti·AI 크롤러 및 비브라우저 HTML 스캐너는 방문자·국가·모바일·DB 통계에서 자동 제외됩니다 (오늘 ${fmtNum(overview.bots.today)}건 · 7일 ${fmtNum(overview.bots.hits7d)}건)`}
               style={{ cursor: "help" }}
             >
-              <span>검색 봇 제외 (24h)</span>
+              <span>봇 · 스캐너 제외 (24h)</span>
               <strong>{fmtNum(overview.bots.hits24h)}건</strong>
               <span className="tone-muted">
                 페이지 {fmtNum(overview.bots.pageviews24h)} · DB{" "}

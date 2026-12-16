@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from starlette.testclient import TestClient
 
+from pob_ai.games import GameId
 from pob_ai.web import create_app, economy_service
 from pob_ai.web.economy_service import EconomyService
 from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR
@@ -141,13 +143,16 @@ def _overview(category: str) -> object:
 class _Market:
     now: int = _START
     failed: str | None = None
+    currency: object = field(default_factory=lambda: _overview("Currency"))
+    currency_updated: int | None = None
+    currency_max_age: int | None = None
     requests: list[tuple[str, str | None]] = field(default_factory=list)
     overview_started: Event = field(default_factory=Event)
     resume_overview: Event | None = None
 
 
-@pytest.fixture
-def market(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Market]:
+@contextmanager
+def market_site(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Market]:
     site = _Market()
 
     class Handler(BaseHTTPRequestHandler):
@@ -168,10 +173,17 @@ def market(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Market]:
                 return
             self.send_response(200)
             self.send_header("ETag", '"current"')
+            if category == "Currency" and site.currency_max_age is not None:
+                self.send_header("Cache-Control", f"max-age={site.currency_max_age}")
             if category == "UniqueAccessories":
                 self.send_header("Last-Modified", formatdate(_START - 60, usegmt=True))
+            if category == "Currency" and site.currency_updated is not None:
+                self.send_header(
+                    "Last-Modified", formatdate(site.currency_updated, usegmt=True)
+                )
             self.end_headers()
-            self.wfile.write(json.dumps(_overview(category)).encode())
+            data = site.currency if category == "Currency" else _overview(category)
+            self.wfile.write(json.dumps(data).encode())
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
@@ -185,6 +197,144 @@ def market(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Market]:
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.fixture
+def market(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Market]:
+    with market_site(monkeypatch) as site:
+        yield site
+
+
+def test_currency_rates_use_only_currency_and_share_item_quotes(
+    market: _Market,
+) -> None:
+    service = EconomyService()
+    assert not service.currency_rates("poe2", "Missing")["available"]
+    assert market.requests == [(_UPSTREAM_LEAGUES, None)]
+    result = service.currency_rates("poe2")
+    assert result == {
+        "available": True,
+        "league": "Trial League",
+        "baseCurrency": "divine",
+        "ratesToDivine": {"divine": 1.0, "exalted": 0.01, "chaos": 0.04},
+        "source": "poe.ninja",
+        "checkedAtUnix": _START,
+        "sourceUpdatedAtUnix": None,
+        "stale": False,
+    }
+    result["ratesToDivine"].clear()
+    assert service.currency_rates("poe2")["ratesToDivine"]["chaos"] == 0.04
+    path = (
+        "/poe2/api/economy/exchange/current/overview?league=Trial+League&type=Currency"
+    )
+    assert market.requests == [(_UPSTREAM_LEAGUES, None), (path, None)]
+    assert (
+        service.lookup("poe2", name="Chaos Orb", kind="exchange")["item"]["divineValue"]
+        == 0.04
+    )
+    assert market.requests.count((path, None)) == 1
+
+
+@pytest.mark.parametrize(
+    ("game", "primary", "other"),
+    [("poe1", "chaos", "exalted"), ("poe2", "exalted", "chaos")],
+)
+def test_currency_primary_omitted_from_lines_and_distinct_trade_ids(
+    market: _Market, game: GameId, primary: str, other: str
+) -> None:
+    quotes = {
+        "divine": 99.99,
+        "alch": 0.1,
+        "artificers": 2,
+        "greater-jewellers-orb": 10,
+        "chrome": 0.05,
+        "fracturing-orb": 400,
+        "greater-exalted-orb": 9,
+        "mavens-chisel-of-avarice": 2,
+        "vaal": 0,
+        "mirror": None,
+    }
+    market.currency = {
+        "core": {"primary": primary, "rates": {"divine": 0.01, other: 0.25}},
+        "items": [{"id": k, "name": k} for k in quotes],
+        "lines": [{"id": k, "primaryValue": v} for k, v in quotes.items()],
+    }
+    result = EconomyService().currency_rates(game, "Standard")
+    assert result["available"] and result["league"] == "Standard"
+    assert result["ratesToDivine"] == {
+        "divine": 1,
+        primary: 0.01,
+        other: 0.04,
+        "alch": 0.001,
+        "artificer": 0.02,
+        "greater-jewellers": 0.1,
+        "chromatic": 0.0005,
+        "fracturing": 4,
+    }
+    assert len(market.requests) == 2
+    assert (
+        market.requests[-1][0]
+        == f"/{game}/api/economy/exchange/current/overview?league=Standard&type=Currency"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"core": {"primary": "exalted", "rates": {}}, "lines": []},
+        {"core": {"primary": "chaos", "rates": {"divine": float("nan")}}, "lines": []},
+        {"core": {"primary": "divine", "rates": {"exalted": -1}}, "lines": []},
+        {
+            "core": {"primary": "divine", "rates": {"exalted": 1}},
+            "lines": [],
+            "league": "Standard",
+        },
+        {"core": None, "lines": []},
+    ],
+)
+def test_invalid_currency_feed_cannot_supply_craft_rates(
+    market: _Market, bad: object
+) -> None:
+    market.currency = bad
+    result = EconomyService().currency_rates("poe2", "Trial League")
+    assert not result["available"] and result["ratesToDivine"] == {}
+
+
+def test_currency_rates_never_convert_with_failed_or_old_quotes(
+    market: _Market,
+) -> None:
+    market.currency_updated = _START - 60
+    service = EconomyService()
+    assert service.currency_rates("poe2")["available"]
+    market.now += 1801
+    market.failed = "Currency"
+    interrupted = service.currency_rates("poe2")
+    assert not interrupted["available"] and interrupted["stale"]
+    assert interrupted["ratesToDivine"] == {} and interrupted["checkedAtUnix"] == _START
+    market.failed = None
+    market.now += 301
+    assert service.currency_rates("poe2")["available"]
+    assert market.requests[-1][1] == '"current"'
+    market.now += 6 * 3600
+    old = service.currency_rates("poe2")
+    assert (
+        old["checkedAtUnix"] == market.now and old["sourceUpdatedAtUnix"] == _START - 60
+    )
+    assert not old["available"] and old["stale"] and old["ratesToDivine"] == {}
+
+
+def test_exchange_rates_expire_even_when_provider_advertises_longer_ttl(
+    market: _Market,
+) -> None:
+    market.currency_max_age = 2 * 86400
+    service = EconomyService()
+    assert service.currency_rates("poe1")["available"]
+    market.now += 86401
+    expired = service.currency_rates("poe1")
+    assert expired["checkedAtUnix"] == _START and expired["sourceUpdatedAtUnix"] is None
+    assert (
+        expired["stale"] and not expired["available"] and expired["ratesToDivine"] == {}
+    )
 
 
 def test_active_leagues_share_lookup_cache_and_never_assume_standard(
@@ -241,6 +391,9 @@ def test_leagues_remain_available_while_quotes_load(market: _Market) -> None:
             assert market.overview_started.wait(timeout=3)
             leagues = pool.submit(service.leagues, "poe2").result(timeout=2)
             assert leagues["defaultLeague"] == "Trial League"
+            assert pool.submit(service.currency_rates, "poe2").result(timeout=2)[
+                "available"
+            ]
             assert market.requests.count((_UPSTREAM_LEAGUES, None)) == 1
         finally:
             market.resume_overview.set()

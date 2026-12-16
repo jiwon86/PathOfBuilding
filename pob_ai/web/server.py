@@ -1126,7 +1126,9 @@ def create_app(
     # Coalesce cold league requests before they occupy the shared thread pool.
     league_requests = {game: asyncio.Lock() for game in ("poe1", "poe2")}
     clipboard = ItemClipboardNormalizer(bundle, static_db)
-    overlay = OverlayApi(auth, sessions, limits, clipboard, comparisons, bundle=bundle)
+    overlay = OverlayApi(
+        auth, sessions, limits, clipboard, comparisons, bundle=bundle, economy=economy
+    )
     dist = ui_dist_dir or DEFAULT_UI_DIST
 
     def _attach_owner_cookie(
@@ -1519,6 +1521,60 @@ def create_app(
 
     async def get_db_socketable_ep(request: Request) -> Response:
         return await _db_detail_response(request, "socketables")
+
+    async def record_pageview_ep(request: Request) -> Response:
+        request.state.skip_usage_metrics = True
+        scheme = "https" if public_mode else limits.scheme(request)
+        if (
+            len(request.headers.getlist("origin")) != 1
+            or not same_origin(request, scheme)
+            or request.headers.getlist("sec-fetch-site") not in ([], ["same-origin"])
+            or request.headers.getlist("x-pob-pageview") != ["1"]
+        ):
+            return _error_response(
+                "페이지 조회 요청을 확인할 수 없습니다", 403, code="origin_forbidden"
+            )
+        if limited := limits.check(request, "pageview"):
+            return limited
+        content_types = request.headers.getlist("content-type")
+        if (
+            len(content_types) != 1
+            or content_types[0].partition(";")[0].strip().lower() != "application/json"
+        ):
+            return _error_response(
+                "페이지 조회 요청은 application/json이어야 합니다", 415
+            )
+        try:
+            body = await read_json_body(request, limit=256, reject_duplicate_keys=True)
+        except JsonBodyError as exc:
+            return _error_response(str(exc.detail), exc.status_code)
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"page"}
+            or body["page"]
+            not in ("home", "build", "db", "guides", "download", "overlay_pair")
+        ):
+            return _error_response("페이지 조회 요청 형식이 올바르지 않습니다")
+        # 페이지 분류는 검증에만 사용하며 URL·식별자 없이 기존 집계에 한 번만 기록한다.
+        try:
+            if is_bot_request(request):
+                await asyncio.to_thread(analytics.record_bot_hit, kind="pageview")
+            else:
+                desktop, surface, version = resolve_desktop_client(request)
+                await asyncio.to_thread(
+                    analytics.record,
+                    peer=limits.peer(request),
+                    mobile=not desktop and is_mobile_request(request),
+                    country=limits.country(request),
+                    desktop=desktop,
+                    desktop_surface=surface,
+                    desktop_version=version,
+                    pageview=True,
+                )
+        except (OSError, sqlite3.Error, ValueError):
+            _LOG.exception("Could not persist a pageview")
+            return _error_response("페이지 조회 통계를 저장할 수 없습니다", 503)
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     async def record_db_view_ep(request: Request) -> Response:
         # 조회 비컨의 제한 응답과 저장 오류는 기존 운영 이벤트 집계에서 제외한다.
@@ -3896,6 +3952,7 @@ def create_app(
         Route("/api/games/{game}/catalogue", get_catalogue_ep, methods=["GET"]),
         Route("/api/economy/{game}/leagues", economy_leagues_ep, methods=["GET"]),
         Route("/api/economy/{game}/lookup", economy_lookup_ep, methods=["GET"]),
+        Route("/api/metrics/pageview", record_pageview_ep, methods=["POST"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
         Route("/api/db/{game}/skills-lookup", get_db_skills_lookup_ep, methods=["GET"]),
         Route("/api/db/{game}/affixes", get_db_affixes_ep, methods=["GET"]),
@@ -4021,9 +4078,13 @@ def create_app(
             )
             guide_page = path == "guides" or path.startswith("guides/") or guide_detail
             if request.method == "GET" and (
-                path in {"", "download"} or share or db_page or guide_page
+                path in {"", "download", "overlay/pair"}
+                or path.startswith("overlay/pair/")
+                or share
+                or db_page
+                or guide_page
             ):
-                request.state.pageview = True
+                request.state.html_pageview_candidate = True
             page_lang = db_seo.resolve_lang(request.query_params.get("lang"))
             if share:
                 page = await asyncio.to_thread(

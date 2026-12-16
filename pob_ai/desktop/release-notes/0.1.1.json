@@ -1,0 +1,5 @@
+{
+  "ko": "엑잘 한 번 질러볼까? 호가 비교에서 디바인·엑잘·카오스 등 서로 다른 화폐가 섞여 있어도 리그 환율로 자동 환산해 재료비 차감 후 순차익과 추천 순위를 계산해 드려요. PoE 2 오버레이 버튼 이름을 '빌드 플래너 적용(.build)'으로 더 알기 쉽게 바꿨어요.",
+  "en": "Exalt slam price checks now automatically convert mixed currencies (Divine, Exalted, Chaos, and more) using live league rates to show net gains after orb cost and candidate rankings. Renamed the PoE 2 overlay action to 'Apply Build Planner (.build)' for clarity.",
+  "ja": "クラフト相場比較でディバイン・エグザルト・カオスなど異なる通貨が混在していても、リーグレートで自動換算しコスト差引後の差額と順位を表示できるようになりました。PoE 2 オーバーレイのボタン名を「ビルドプランナー適用(.build)」に分かりやすく変更しました。"
+}

@@ -167,6 +167,7 @@ function fmtAmount(val: number): string {
 function fmtCraftAmount(val: number): string {
   if (Math.abs(val) >= 100) return Math.round(val).toLocaleString();
   if (Number.isInteger(val)) return val.toLocaleString();
+  if (Math.abs(val) > 0 && Math.abs(val) < 0.05) return Number(val.toFixed(3)).toString();
   return Number(val.toFixed(2)).toString();
 }
 
@@ -1551,6 +1552,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
   const craftDeltaSummariesById = useMemo<Record<string, CraftPriceDeltaSummary | null>>(() => {
     const out: Record<string, CraftPriceDeltaSummary | null> = {};
     if (!liveTrade.data || !resolvedLeague) return out;
+    const currencyRates = craftCandidates.data?.currencyRates ?? null;
     for (const cand of displayedCraftCandidates) {
       const st = craftCompareById[cand.id];
       if (st?.outcome) {
@@ -1559,11 +1561,19 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
           compareOutcome: st.outcome,
           activeLeague: resolvedLeague,
           materialCost: craftCandidates.data?.materialCost ?? null,
+          currencyRates,
         });
       }
     }
     return out;
-  }, [displayedCraftCandidates, craftCompareById, liveTrade.data, resolvedLeague, craftCandidates.data?.materialCost]);
+  }, [
+    displayedCraftCandidates,
+    craftCompareById,
+    liveTrade.data,
+    resolvedLeague,
+    craftCandidates.data?.materialCost,
+    craftCandidates.data?.currencyRates,
+  ]);
 
   const craftRanking = useMemo(() => {
     const fpById: Record<string, string | null> = {};
@@ -1575,8 +1585,17 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
       summariesById: craftDeltaSummariesById,
       expectedBaseFingerprint: liveTrade.data?.queryFingerprint ?? null,
       fingerprintsById: fpById,
+      currencyRates: craftCandidates.data?.currencyRates ?? null,
+      activeLeague: resolvedLeague,
     });
-  }, [displayedCraftCandidates, craftDeltaSummariesById, craftCompareById, liveTrade.data?.queryFingerprint]);
+  }, [
+    displayedCraftCandidates,
+    craftDeltaSummariesById,
+    craftCompareById,
+    liveTrade.data?.queryFingerprint,
+    craftCandidates.data?.currencyRates,
+    resolvedLeague,
+  ]);
 
   const canCompareCraftLive = Boolean(onLiveTradeSearch && onCompareCraftCandidate);
 
@@ -3430,14 +3449,24 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                                     {craftScan.completedAllTop &&
                                     craftRanking.rankedCount >=
                                       Math.min(3, craftCandidates.data.candidates.length)
-                                      ? t(
-                                          `상위 ${craftRanking.rankedCount}개 비교 완료 · 호가 차이 순 자동 정렬`,
-                                          `Top ${craftRanking.rankedCount} compared · sorted by listing gap`,
-                                        )
-                                      : t(
-                                          `조회한 후보 중 ${craftRanking.rankedCount}개 기준 호가 차이 순 정렬`,
-                                          `Ranked among ${craftRanking.rankedCount} checked candidates`,
-                                        )}
+                                      ? craftRanking.convertedRanking
+                                        ? t(
+                                            `상위 ${craftRanking.rankedCount}개 비교 완료 · 리그 환율 환산 기준 정렬`,
+                                            `Top ${craftRanking.rankedCount} compared · sorted by league rate`,
+                                          )
+                                        : t(
+                                            `상위 ${craftRanking.rankedCount}개 비교 완료 · 호가 차이 순 자동 정렬`,
+                                            `Top ${craftRanking.rankedCount} compared · sorted by listing gap`,
+                                          )
+                                      : craftRanking.convertedRanking
+                                        ? t(
+                                            `조회한 후보 중 ${craftRanking.rankedCount}개 리그 환율 환산 기준 정렬`,
+                                            `Ranked ${craftRanking.rankedCount} checked by league rate`,
+                                          )
+                                        : t(
+                                            `조회한 후보 중 ${craftRanking.rankedCount}개 기준 호가 차이 순 정렬`,
+                                            `Ranked among ${craftRanking.rankedCount} checked candidates`,
+                                          )}
                                   </span>
                                 ) : craftRanking.mixedCurrencyHold ? (
                                   <span className="ov-craft-scan-status is-warn">
@@ -3785,9 +3814,27 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                                               </div>
                                               <span className="ov-craft-kpi-sub">
                                                 {craftCandidates.data?.materialCost
-                                                  ? isKo
-                                                    ? craftCandidates.data.materialCost.methodLabelKo
-                                                    : craftCandidates.data.materialCost.methodLabelEn
+                                                  ? deltaSummary.costConverted &&
+                                                    deltaSummary.convertedMaterialCostAmount != null &&
+                                                    deltaSummary.currency
+                                                    ? `${
+                                                        isKo
+                                                          ? craftCandidates.data.materialCost.methodLabelKo
+                                                          : craftCandidates.data.materialCost.methodLabelEn
+                                                      } (≈ ${fmtCraftAmount(
+                                                        deltaSummary.convertedMaterialCostAmount,
+                                                      )} ${
+                                                        deltaSummary.currency === "divine"
+                                                          ? "div"
+                                                          : deltaSummary.currency === "exalted"
+                                                            ? "ex"
+                                                            : deltaSummary.currency === "chaos"
+                                                              ? "c"
+                                                              : deltaSummary.currency
+                                                      })`
+                                                    : isKo
+                                                      ? craftCandidates.data.materialCost.methodLabelKo
+                                                      : craftCandidates.data.materialCost.methodLabelEn
                                                   : t("원가 미확인", "Cost N/A")}
                                               </span>
                                             </div>
@@ -3823,7 +3870,9 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                                               </div>
                                               <span className="ov-craft-kpi-sub">
                                                 {deltaSummary.netAfterCost != null
-                                                  ? t("저가 5명 중앙값", "5-seller median")
+                                                  ? deltaSummary.converted
+                                                    ? t("저가 5명 중앙값 · 환율 환산", "5-seller median · converted")
+                                                    : t("저가 5명 중앙값", "5-seller median")
                                                   : isKo
                                                     ? deltaSummary.costDeductionHeldReasonKo || ""
                                                     : deltaSummary.costDeductionHeldReasonEn || ""}
@@ -3843,6 +3892,16 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
                                             {isKo
                                               ? `표본: 기준 ${deltaSummary.baseSellerCount}명 · 목표 ${deltaSummary.targetSellerCount}명`
                                               : `Sample: base ${deltaSummary.baseSellerCount} · target ${deltaSummary.targetSellerCount}`}
+                                            {deltaSummary.converted &&
+                                            (isKo
+                                              ? deltaSummary.exchangeRateNoteKo
+                                              : deltaSummary.exchangeRateNoteEn)
+                                              ? ` · ${
+                                                  isKo
+                                                    ? deltaSummary.exchangeRateNoteKo
+                                                    : deltaSummary.exchangeRateNoteEn
+                                                }`
+                                              : ""}
                                             {deltaSummary.targetCheckedAtUnix
                                               ? ` · ${fmtRelativeUnix(deltaSummary.targetCheckedAtUnix, isKo) ?? ""}`
                                               : ""}

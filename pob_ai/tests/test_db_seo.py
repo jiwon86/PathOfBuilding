@@ -101,7 +101,7 @@ def test_download_spa_metadata_and_pageviews(tmp_path: Path) -> None:
             assert 'src="/src/main.tsx"' in html
         assert client.head("/download").status_code == 200
         assert f'rel="canonical" href="{url}"' in client.get("/download").text
-    assert AnalyticsStore(sessions).overview()["summary"]["pv24h"] == 4
+    assert AnalyticsStore(sessions).overview()["summary"]["pv24h"] == 0
 
 
 def test_dynamic_sitemaps_and_robots_allow_db(tmp_path: Path) -> None:

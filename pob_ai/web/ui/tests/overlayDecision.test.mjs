@@ -15,6 +15,7 @@ import {
   evaluateCoreModRelativeStrength,
 } from "../src/overlay/overlayAffixIndex.ts";
 import {
+  canonicalCurrencyKey,
   computeCraftPriceDelta,
   evaluateCraftCompareBaseline,
   extractUniqueSellerFloorSample,
@@ -1924,4 +1925,367 @@ test("빈 접사 호가 비교 자동 순위 정렬(rankComparedCraftCandidates)
   assert.equal(stale.canRank, false);
   assert.equal(stale.rankedCount, 1);
   assert.equal(stale.topCandidateId, null);
+});
+
+test("빈 접사 호가 비교 화폐 혼용 환산(poe.ninja 환율): 표본 내 혼재·기준/목표 통화 차이·재료비 환산 차감·다중 후보 정렬 및 fail-loud 검증", () => {
+  const mkListings = (entries) =>
+    entries.map(([accountName, priceAmount, priceCurrency]) => ({
+      accountName,
+      priceAmount,
+      priceCurrency,
+      corrupted: false,
+      instantBuyout: true,
+    }));
+
+  const league = "Conquerors of Wraeclast";
+  const nowUnix = Math.floor(Date.now() / 1000);
+  // 1 div = 100 ex (exalted=0.01), 1 div = 200 c (chaos=0.005)
+  const freshRates = {
+    available: true,
+    league,
+    baseCurrency: "divine",
+    ratesToDivine: {
+      divine: 1,
+      exalted: 0.01,
+      chaos: 0.005,
+      artificer: 0.002,
+      fracturing: 0.5,
+    },
+    source: "poe.ninja",
+    checkedAtUnix: nowUnix - 60,
+    sourceUpdatedAtUnix: nowUnix - 120,
+    stale: false,
+  };
+  const cost = {
+    methodLabelKo: "엑잘티드 오브 1개",
+    methodLabelEn: "1x Exalted Orb",
+    currency: "exalted",
+    amount: 1,
+    league,
+    stale: false,
+  };
+
+  // 통화 슬러그 정규화 및 상위 화폐(greater-exalted-orb) 오매핑 방지 확인
+  assert.equal(canonicalCurrencyKey("artificers"), "artificer");
+  assert.equal(canonicalCurrencyKey("fracturing-orb"), "fracturing");
+  assert.equal(canonicalCurrencyKey("greater-jewellers-orb"), "greater-jewellers");
+  assert.equal(canonicalCurrencyKey("greater-exalted-orb"), "greater-exalted-orb");
+  assert.notEqual(canonicalCurrencyKey("greater-exalted-orb"), "exalted");
+
+  // 1) 표본 내 혼재(exalted + divine): 동일 판매자가 150ex(1.5div)와 1div 모두 올렸으면 저렴한 1div로 축약
+  const mixedBaseListings = mkListings([
+    ["s1", 80, "exalted"], // 0.8 div
+    ["s2", 150, "exalted"], // 1.5 div (같은 판매자 더 싼 1 div로 대체되어야 함)
+    ["s2", 1, "divine"], // 1.0 div
+    ["s3", 90, "exalted"], // 0.9 div
+    ["s4", 1.2, "divine"], // 1.2 div
+    ["s5", 1.5, "divine"], // 1.5 div
+  ]);
+  const mixedSample = extractUniqueSellerFloorSample(mixedBaseListings, {
+    currencyRates: freshRates,
+    activeLeague: league,
+  });
+  assert.equal(mixedSample.mixedCurrency, false);
+  assert.equal(mixedSample.converted, true);
+  assert.equal(mixedSample.currency, "divine");
+  assert.equal(mixedSample.sellerCount, 5);
+  // 오름차순: [0.8, 0.9, 1.0, 1.2, 1.5] -> 중앙값 1.0 div
+  assert.deepEqual(
+    mixedSample.topFive.map((q) => Number(q.amount.toFixed(2))),
+    [0.8, 0.9, 1, 1.2, 1.5],
+  );
+
+  // 2) 기준(혼재 중앙값 1.0 div) vs 목표(순수 divine 중앙값 3.0 div) + 재료비(1 exalted = 0.01 div) 차감
+  const baseSnap = {
+    ok: true,
+    listings: mixedBaseListings,
+    unmappedMods: [],
+    blockedAllUnmapped: false,
+    queryFingerprint: "fp-mix-1",
+    checkedAtUnix: 1700000100,
+  };
+  const convertedDelta = computeCraftPriceDelta({
+    baseResult: baseSnap,
+    compareOutcome: {
+      ok: true,
+      candidateId: "c-div",
+      baseFingerprint: "fp-mix-1",
+      resolvedStatId: "explicit.stat_life",
+      queryId: "q-mix-1",
+      tradeUrl: null,
+      total: 12,
+      listings: mkListings([
+        ["t1", 2, "divine"],
+        ["t2", 2.5, "divine"],
+        ["t3", 3, "divine"],
+        ["t4", 3.5, "divine"],
+        ["t5", 4, "divine"],
+      ]),
+      checkedAtUnix: 1700000110,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: league,
+    materialCost: cost,
+    currencyRates: freshRates,
+  });
+  assert.equal(convertedDelta.status, "ready");
+  assert.equal(convertedDelta.currency, "divine");
+  assert.equal(convertedDelta.converted, true);
+  assert.equal(convertedDelta.costConverted, true);
+  assert.equal(convertedDelta.baseMedian, 1);
+  assert.equal(convertedDelta.targetMedian, 3);
+  assert.equal(convertedDelta.delta, 2);
+  assert.equal(convertedDelta.materialCostAmount, 1);
+  assert.equal(convertedDelta.materialCostCurrency, "exalted");
+  assert.equal(convertedDelta.convertedMaterialCostAmount, 0.01);
+  assert.equal(convertedDelta.netAfterCost, 1.99);
+  assert.match(convertedDelta.exchangeRateNoteKo ?? "", /1 div ≈ 100 ex/);
+
+  // 3) 기준(순수 exalted 50ex) vs 목표(순수 divine 2div) -> divine 기준 Δ=+1.5 div, 차감 후=+1.49 div
+  const exToDiv = computeCraftPriceDelta({
+    baseResult: {
+      ...baseSnap,
+      listings: mkListings([
+        ["b1", 30, "exalted"],
+        ["b2", 40, "exalted"],
+        ["b3", 50, "exalted"],
+        ["b4", 60, "exalted"],
+        ["b5", 70, "exalted"],
+      ]),
+    },
+    compareOutcome: {
+      ok: true,
+      candidateId: "c-ex-to-div",
+      baseFingerprint: "fp-mix-1",
+      resolvedStatId: "explicit.stat_res",
+      queryId: "q-ex-div",
+      tradeUrl: null,
+      total: 10,
+      listings: mkListings([
+        ["t1", 1.5, "divine"],
+        ["t2", 1.8, "divine"],
+        ["t3", 2, "divine"],
+        ["t4", 2.2, "divine"],
+        ["t5", 2.5, "divine"],
+      ]),
+      checkedAtUnix: 1700000112,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: league,
+    materialCost: cost,
+    currencyRates: freshRates,
+  });
+  assert.equal(exToDiv.status, "ready");
+  assert.equal(exToDiv.currency, "divine");
+  assert.equal(exToDiv.baseMedian, 0.5);
+  assert.equal(exToDiv.targetMedian, 2);
+  assert.equal(exToDiv.delta, 1.5);
+  assert.equal(exToDiv.netAfterCost, 1.49);
+
+  // 4) 1 div 미만 chaos + exalted 혼용 -> exalted 표시 통화 선택 (chaos 40c=20ex -> target 60ex, Δ=+40ex, net=+39ex)
+  const lowMixed = computeCraftPriceDelta({
+    baseResult: {
+      ...baseSnap,
+      listings: mkListings([
+        ["b1", 20, "chaos"],
+        ["b2", 30, "chaos"],
+        ["b3", 40, "chaos"], // 0.2 div = 20 ex
+        ["b4", 50, "chaos"],
+        ["b5", 60, "chaos"],
+      ]),
+    },
+    compareOutcome: {
+      ok: true,
+      candidateId: "c-low",
+      baseFingerprint: "fp-mix-1",
+      resolvedStatId: "explicit.stat_mana",
+      queryId: "q-low",
+      tradeUrl: null,
+      total: 10,
+      listings: mkListings([
+        ["t1", 40, "exalted"],
+        ["t2", 50, "exalted"],
+        ["t3", 60, "exalted"], // 0.6 div
+        ["t4", 70, "exalted"],
+        ["t5", 80, "exalted"],
+      ]),
+      checkedAtUnix: 1700000114,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: league,
+    materialCost: cost,
+    currencyRates: freshRates,
+  });
+  assert.equal(lowMixed.status, "ready");
+  assert.equal(lowMixed.currency, "exalted");
+  assert.equal(lowMixed.baseMedian, 20);
+  assert.equal(lowMixed.targetMedian, 60);
+  assert.equal(lowMixed.delta, 40);
+  assert.equal(lowMixed.netAfterCost, 39);
+  assert.equal(lowMixed.costConverted, false);
+  assert.equal(lowMixed.converted, true);
+
+  // 5) 다중 후보 환산 정렬: 후보 A(+40 ex = +0.4 div) vs 후보 B(+1.5 div) -> B가 1위!
+  const mkCand = (id) => ({
+    id,
+    side: "suffix",
+    group: id,
+    tier: 1,
+    tierCount: 5,
+    labelKo: id,
+    labelEn: id,
+    templateEn: "+#%",
+    scope: "explicit",
+    minValue: 10,
+    maxValue: 20,
+    unitSuffix: "%",
+    requiredLevel: 75,
+    statId: null,
+  });
+  const rankedMixed = rankComparedCraftCandidates({
+    candidates: [mkCand("c-low"), mkCand("c-ex-to-div")],
+    summariesById: { "c-low": lowMixed, "c-ex-to-div": exToDiv },
+    expectedBaseFingerprint: "fp-mix-1",
+    fingerprintsById: { "c-low": "fp-mix-1", "c-ex-to-div": "fp-mix-1" },
+    currencyRates: freshRates,
+    activeLeague: league,
+  });
+  assert.equal(rankedMixed.canRank, true);
+  assert.equal(rankedMixed.convertedRanking, true);
+  assert.equal(rankedMixed.mixedCurrencyHold, false);
+  assert.equal(rankedMixed.topCandidateId, "c-ex-to-div");
+  assert.deepEqual(
+    rankedMixed.orderedCandidates.map((c) => c.id),
+    ["c-ex-to-div", "c-low"],
+  );
+
+  // 6) Fail-loud 검증: 미지원 통화(greater-exalted-orb), stale 환율, 리그 불일치 환율은 반드시 보류한다.
+  const unratedMix = computeCraftPriceDelta({
+    baseResult: baseSnap,
+    compareOutcome: {
+      ok: true,
+      candidateId: "c-unrated",
+      baseFingerprint: "fp-mix-1",
+      resolvedStatId: "explicit.stat_x",
+      queryId: "q-unrated",
+      tradeUrl: null,
+      total: 6,
+      listings: mkListings([
+        ["u1", 1, "divine"],
+        ["u2", 2, "divine"],
+        ["u3", 3, "divine"],
+        ["u4", 4, "divine"],
+        ["u5", 1, "greater-exalted-orb"],
+      ]),
+      checkedAtUnix: 1700000116,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: league,
+    materialCost: cost,
+    currencyRates: freshRates,
+  });
+  assert.equal(unratedMix.status, "mixed_currency");
+  assert.match(unratedMix.holdReasonKo ?? "", /greater-exalted-orb/);
+
+  const staleRateDelta = computeCraftPriceDelta({
+    baseResult: baseSnap,
+    compareOutcome: {
+      ok: true,
+      candidateId: "c-stale",
+      baseFingerprint: "fp-mix-1",
+      resolvedStatId: "explicit.stat_x",
+      queryId: "q-stale",
+      tradeUrl: null,
+      total: 6,
+      listings: mkListings([
+        ["t1", 2, "divine"],
+        ["t2", 2.5, "divine"],
+        ["t3", 3, "divine"],
+        ["t4", 3.5, "divine"],
+        ["t5", 4, "divine"],
+      ]),
+      checkedAtUnix: 1700000116,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: league,
+    materialCost: cost,
+    // 서버 계약(available=false + stale=true)에서도 stale 안내 문구가 우선 표시되어야 한다.
+    currencyRates: { ...freshRates, available: false, ratesToDivine: {}, stale: true },
+  });
+  assert.equal(staleRateDelta.status, "mixed_currency");
+  assert.match(staleRateDelta.holdReasonKo ?? "", /최신이 아니/);
+
+  // 탭 장시간 유지로 checkedAtUnix가 24시간 초과한 캐시 환율도 stale 보류 처리되어야 한다.
+  const expiredTabRateDelta = computeCraftPriceDelta({
+    baseResult: baseSnap,
+    compareOutcome: {
+      ok: true,
+      candidateId: "c-expired-tab",
+      baseFingerprint: "fp-mix-1",
+      resolvedStatId: "explicit.stat_x",
+      queryId: "q-exp",
+      tradeUrl: null,
+      total: 6,
+      listings: mkListings([
+        ["t1", 2, "divine"],
+        ["t2", 2.5, "divine"],
+        ["t3", 3, "divine"],
+        ["t4", 3.5, "divine"],
+        ["t5", 4, "divine"],
+      ]),
+      checkedAtUnix: nowUnix,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: league,
+    materialCost: cost,
+    currencyRates: { ...freshRates, checkedAtUnix: nowUnix - 86401, stale: false },
+    nowUnix,
+  });
+  assert.equal(expiredTabRateDelta.status, "mixed_currency");
+  assert.match(expiredTabRateDelta.holdReasonKo ?? "", /최신이 아니/);
+
+  const wrongLeagueRateDelta = computeCraftPriceDelta({
+    baseResult: {
+      ...baseSnap,
+      listings: mkListings([
+        ["a1", 2, "divine"],
+        ["a2", 3, "divine"],
+        ["a3", 4, "divine"],
+        ["a4", 5, "divine"],
+        ["a5", 6, "divine"],
+      ]),
+    },
+    compareOutcome: {
+      ok: true,
+      candidateId: "c-wrong-league",
+      baseFingerprint: "fp-mix-1",
+      resolvedStatId: "explicit.stat_x",
+      queryId: "q-wl",
+      tradeUrl: null,
+      total: 6,
+      listings: mkListings([
+        ["t1", 5, "divine"],
+        ["t2", 6, "divine"],
+        ["t3", 7, "divine"],
+        ["t4", 8, "divine"],
+        ["t5", 9, "divine"],
+      ]),
+      checkedAtUnix: 1700000116,
+      rateLimitWaitSecs: null,
+      error: null,
+    },
+    activeLeague: league,
+    materialCost: cost,
+    currencyRates: { ...freshRates, league: "Standard" },
+  });
+  assert.equal(wrongLeagueRateDelta.status, "ready");
+  assert.equal(wrongLeagueRateDelta.delta, 3);
+  assert.equal(wrongLeagueRateDelta.netAfterCost, null);
+  assert.match(wrongLeagueRateDelta.costDeductionHeldReasonKo ?? "", /리그/);
 });

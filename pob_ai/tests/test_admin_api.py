@@ -21,6 +21,8 @@ from pob_ai.web.auth_store import AuthStore
 
 ADMIN = "/api/admin"
 ORIGIN = "https://testserver"
+PAGEVIEW = "/api/metrics/pageview"
+PAGEVIEW_HEADERS = {"Origin": ORIGIN, "X-PoB-Pageview": "1"}
 DB_VIEWS = "/api/db/poe2/views"
 FETCH_ONLY_ITEM = "fetch-only-item-marker"
 OWNER_EMAIL = "parkjack185@gmail.com"
@@ -127,6 +129,193 @@ def view_bundle(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return bundle
+
+
+def test_spa_pageviews_require_a_beacon_and_separate_bots(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("PoB", encoding="utf-8")
+    proxy = "192.0.2.20"
+    app = create_app(
+        ui_dist_dir=tmp_path,
+        session_store_dir=tmp_path,
+        db_bundle_dir=tmp_path / "empty",
+        public_mode=True,
+        trusted_proxies=(proxy,),
+    )
+    chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0 Safari/537.36"
+    browser = {
+        "User-Agent": chrome,
+        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": "ko-KR,ko;q=0.9",
+        "Sec-Fetch-Dest": "document",
+        "CF-IPCountry": "KR",
+    }
+    with TestClient(app, base_url=ORIGIN, client=(proxy, 50000)) as client:
+        _grant_account_cookie(client, tmp_path)
+        assert client.get("/", headers=browser).status_code == 200
+        assert (
+            client.get("/", headers={"User-Agent": chrome + " Mobile"}).status_code
+            == 200
+        )
+        # Missing language, missing HTML, non-document, or known bot (even if both match).
+        for path, headers in (
+            ("/db", {"User-Agent": chrome, "Accept": "text/html"}),
+            ("/guides", {**browser, "User-Agent": "Firefox/132.0", "Accept": "*/*"}),
+            (
+                "/download",
+                {**browser, "User-Agent": "Edg/131.0", "Sec-Fetch-Dest": "empty"},
+            ),
+            ("/overlay/pair", {"User-Agent": chrome + " Googlebot/2.1"}),
+        ):
+            assert client.get(path, headers=headers).status_code == 200
+        assert client.head("/", headers={"User-Agent": "Googlebot"}).status_code == 200
+        assert (
+            client.get("/admin", headers={"User-Agent": "Googlebot"}).status_code == 200
+        )
+        overview = client.get(ADMIN + "/overview").raise_for_status().json()
+        assert overview["bots"]["pageviews24h"] == 4
+        assert overview["summary"]["uv24h"] == overview["summary"]["pv24h"] == 0
+        assert overview["realtime"]["activeVisitors5m"] == 0
+        assert overview["countries"]["ranking"] == []
+
+        headers = {
+            **PAGEVIEW_HEADERS,
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Dest": "empty",
+            "CF-IPCountry": "US",
+        }
+        for ua in ("curl_cffi/0.13", chrome):
+            response = client.post(
+                PAGEVIEW, json={"page": "home"}, headers={**headers, "User-Agent": ua}
+            )
+            assert response.status_code == 204 and not response.content
+            assert response.headers["cache-control"] == "no-store"
+        overview = client.get(ADMIN + "/overview").raise_for_status().json()
+        assert overview["bots"]["hits24h"] == overview["bots"]["pageviews24h"] == 5
+        assert overview["summary"]["uv24h"] == overview["summary"]["pv24h"] == 1
+        assert overview["realtime"]["activeVisitors5m"] == 1
+        assert [row["code"] for row in overview["countries"]["ranking"]] == ["US"]
+
+
+def test_pageview_device_attribution_and_privacy_through_proxy(tmp_path: Path) -> None:
+    (tmp_path / "index.html").write_text("PoB", encoding="utf-8")
+    proxy = "192.0.2.20"
+    peer = "198.51.100.238"
+    app = create_app(
+        ui_dist_dir=tmp_path, session_store_dir=tmp_path, trusted_proxies=(proxy,)
+    )
+    headers = {
+        **PAGEVIEW_HEADERS,
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": peer,
+        "CF-IPCountry": "JP",
+        "User-Agent": "Mozilla/5.0 Chrome/131.0 unique-pageview-agent",
+        "Referer": ORIGIN + "/b/unique-pageview-build",
+        "Cookie": "probe=unique-pageview-cookie",
+    }
+    with TestClient(app, client=(proxy, 50000)) as client:
+        # A trusted proxy alone does not turn on public-mode HTML heuristics.
+        assert (
+            client.get("/b/unique-pageview-build", headers=headers).status_code == 200
+        )
+        for page in ("build", "db", "guides", "download", "overlay_pair"):
+            response = client.post(PAGEVIEW, json={"page": page}, headers=headers)
+            assert response.status_code == 204
+        desktop = {
+            **headers,
+            "User-Agent": "POB-AGENT-Desktop/1.2.3 (MainWindow) Mobile",
+            "Content-Type": "application/json; charset=UTF-8",
+        }
+        response = client.post(
+            PAGEVIEW, content=b'{"page":"home"}'.ljust(256), headers=desktop
+        )
+        assert response.status_code == 204
+        _grant_account_cookie(client, tmp_path)
+        overview = client.get(ADMIN + "/overview").raise_for_status().json()
+        assert overview["bots"]["hits24h"] == 0
+        assert overview["summary"]["pv24h"] == 6
+        assert overview["summary"]["mobileRatioPct"] == 0
+        assert overview["countries"]["recent"][0]["clientKind"] == "desktop_app"
+        assert overview["desktopApp"]["recent"][0]["version"] == "1.2.3"
+    for path in tmp_path.glob("analytics.sqlite3*"):
+        persisted = path.read_bytes()
+        assert peer.encode() not in persisted and b"unique-pageview-" not in persisted
+
+
+def test_pageview_origin_headers_and_strict_body(tmp_path: Path) -> None:
+    app = create_app(session_store_dir=tmp_path, public_mode=True)
+    with TestClient(app, base_url=ORIGIN) as client:
+        for headers in (
+            {"X-PoB-Pageview": "1"},
+            {"Origin": ORIGIN},
+            {**PAGEVIEW_HEADERS, "Origin": "https://other.example"},
+            {**PAGEVIEW_HEADERS, "Origin": "http://testserver"},
+            {**PAGEVIEW_HEADERS, "X-PoB-Pageview": "0"},
+            {**PAGEVIEW_HEADERS, "Sec-Fetch-Site": "same-site"},
+            {**PAGEVIEW_HEADERS, "Sec-Fetch-Site": "none"},
+            [*PAGEVIEW_HEADERS.items(), ("Origin", ORIGIN)],
+        ):
+            assert (
+                client.post(
+                    PAGEVIEW, json={"page": "home"}, headers=headers
+                ).status_code
+                == 403
+            )
+        body = b'{"page":"home"}'
+        assert (
+            client.post(PAGEVIEW, content=body, headers=PAGEVIEW_HEADERS).status_code
+            == 415
+        )
+        json_headers = {**PAGEVIEW_HEADERS, "Content-Type": "application/json"}
+        for invalid in (
+            b"{",
+            b"[]",
+            b"{}",
+            b'{"page": ["home"]}',
+            b'{"page": "admin"}',
+            b'{"page": "home", "page": "db"}',
+            b'{"page": "/b/unique-pageview-id"}',
+            b'{"page": "build", "id": "unique-pageview-id"}',
+            b'{"page": "db", "url": "https://example.com/unique-pageview-url"}',
+        ):
+            assert (
+                client.post(PAGEVIEW, content=invalid, headers=json_headers).status_code
+                == 400
+            )
+        oversized = body.ljust(257)
+        for content in (oversized, iter((oversized[:200], oversized[200:]))):
+            assert (
+                client.post(PAGEVIEW, content=content, headers=json_headers).status_code
+                == 413
+            )
+        _grant_account_cookie(client, tmp_path)
+        overview = client.get(ADMIN + "/overview").raise_for_status().json()
+        assert overview["summary"]["pv24h"] == overview["bots"]["hits24h"] == 0
+    for path in tmp_path.glob("analytics.sqlite3*"):
+        assert b"unique-pageview-" not in path.read_bytes()
+
+
+def test_pageview_limit_is_per_peer_and_excluded_from_operational_metrics(
+    tmp_path: Path,
+) -> None:
+    proxy = "192.0.2.20"
+    app = create_app(session_store_dir=tmp_path, trusted_proxies=(proxy,))
+    with TestClient(app, base_url=ORIGIN, client=(proxy, 50000)) as client:
+        payload = {"page": "home"}
+        for _ in range(60):
+            assert (
+                client.post(
+                    PAGEVIEW, json=payload, headers=PAGEVIEW_HEADERS
+                ).status_code
+                == 204
+            )
+        limited = client.post(PAGEVIEW, json=payload, headers=PAGEVIEW_HEADERS)
+        assert limited.status_code == 429 and int(limited.headers["retry-after"]) > 0
+        other = {**PAGEVIEW_HEADERS, "X-Forwarded-For": "192.0.2.21"}
+        assert client.post(PAGEVIEW, json=payload, headers=other).status_code == 204
+        _grant_account_cookie(client, tmp_path)
+        summary = client.get(ADMIN + "/overview").raise_for_status().json()["summary"]
+        assert summary["rateLimit429_24h"] == 0
+        assert summary["uv24h"] == 2 and summary["pv24h"] == 61
 
 
 def test_db_views_validate_public_targets(tmp_path: Path, view_bundle: Path) -> None:
@@ -653,6 +842,11 @@ def test_pageviews_session_operations_and_bounded_edits(
         cleanup.callback(release.set)
         _grant_account_cookie(client, tmp_path)
         assert client.get("/", headers={"User-Agent": "Mobile"}).status_code == 200
+        mobile = {**PAGEVIEW_HEADERS, "User-Agent": "Mobile"}
+        assert (
+            client.post(PAGEVIEW, json={"page": "home"}, headers=mobile).status_code
+            == 204
+        )
         assert client.get("/admin").status_code == 200
         assert client.head("/").status_code == 200
         assert client.get("/api/health").status_code == 200
@@ -661,6 +855,12 @@ def test_pageviews_session_operations_and_bounded_edits(
         sid = new.json()["sessionId"]
         session = "/api/sessions/" + sid
         assert client.get("/b/" + sid).status_code == 200
+        assert (
+            client.post(
+                PAGEVIEW, json={"page": "build"}, headers=PAGEVIEW_HEADERS
+            ).status_code
+            == 204
+        )
         assert client.get(session + "?source=share").status_code == 200
         assert client.get(session).status_code == 200
         assert client.get("/api/sessions/missing?source=share").status_code == 404

@@ -42,6 +42,7 @@ _PER_MINUTE = {
     "feedback": 5,
     "guide_like": 20,
     "db_view": 120,
+    "pageview": 60,
     "compare": 60,
     "trade_normalize": 60,
     "craft_candidates": 10,
@@ -56,6 +57,7 @@ _PER_MINUTE = {
 }
 _HASHED_ASSET = re.compile(r"/assets/[^/]+-[A-Za-z0-9_-]{8,}\.[\w.]+$")
 _MOBILE_AGENT = re.compile(r"mobile|android|iphone|ipad|ipod|iemobile", re.I)
+_BROWSER_AGENT = re.compile(r"\b(?:chrome|firefox|edg|edge)/", re.I)
 # Windows 데스크톱 네이티브 앱(오버레이 HTTP 클라이언트 및 메인 WebView2 창) 식별용 User-Agent 패턴.
 _DESKTOP_AGENT = re.compile(
     r"\bPOB-AGENT-Desktop/([0-9A-Za-z._-]{1,32})(?:\s*\((Overlay|MainWindow)\))?",
@@ -94,7 +96,9 @@ _BOT_AGENT = re.compile(
     r"headlesschrome|phantomjs|playwright|puppeteer|lighthouse|pagespeed|gtmetrix|"
     r"pingdom|uptimerobot|statuscake|betteruptime|newrelicpinger|site24x7|"
     r"censysinspect|zgrab|python-requests|python-httpx|aiohttp|curl/|wget/|"
-    r"go-http-client|scrapy|node-fetch|undici"
+    r"go-http-client|scrapy|node-fetch|undici|"
+    r"\b(?:curl[_-]cffi|selenium|chromedriver|okhttp|libwww-perl|python-urllib|colly)\b|"
+    r"\b(?:axios|java)/"
     r")",
     re.I,
 )
@@ -194,6 +198,7 @@ class ItemComparisonBudget:
 class ClientLimits:
     def __init__(self, *, public_mode: bool, trusted_proxies: tuple[str, ...]) -> None:
         self.proxies = _proxy_networks(trusted_proxies)
+        self.public_mode = public_mode
         self.enabled = public_mode or bool(self.proxies)
         self.windows = {key: _Window(count) for key, count in _PER_MINUTE.items()}
 
@@ -252,6 +257,7 @@ class ClientLimits:
                 "admin_login",
                 "feedback",
                 "db_view",
+                "pageview",
                 "compare",
                 "trade_normalize",
                 "craft_candidates",
@@ -357,12 +363,39 @@ def is_bot_request(request: Request) -> bool:
     return is_bot_user_agent(request.headers.get("user-agent", ""))
 
 
+def _suspicious_html_navigation(request: Request) -> bool:
+    """Only desktop browser navigations are expected to carry these HTML headers."""
+    headers = request.headers
+    if not _BROWSER_AGENT.search(headers.get("user-agent", "")):
+        return False
+    return (
+        not headers.get("accept-language", "").strip()
+        or not any(
+            media.partition(";")[0].strip().lower() == "text/html"
+            for value in headers.getlist("accept")
+            for media in value.split(",")
+        )
+        or headers.getlist("sec-fetch-dest") not in ([], ["document"])
+    )
+
+
 class JsonBodyError(HTTPException):
     """A malformed or oversized JSON HTTP request."""
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
 async def read_json_body(
-    request: Request, *, limit: int = 1024 * 1024, allow_empty: bool = False
+    request: Request,
+    *,
+    limit: int = 1024 * 1024,
+    allow_empty: bool = False,
+    reject_duplicate_keys: bool = False,
 ) -> Any:
     message = f"JSON 요청 본문은 최대 {limit:,}바이트까지 보낼 수 있습니다"
     length = request.headers.get("content-length")
@@ -380,7 +413,10 @@ async def read_json_body(
             content.extend(chunk)
         if allow_empty and not content:
             return {}
-        return json.loads(content.decode("utf-8"))
+        return json.loads(
+            content.decode("utf-8"),
+            object_pairs_hook=_unique_json_object if reject_duplicate_keys else None,
+        )
     except (ValueError, RecursionError, ClientDisconnect):
         raise JsonBodyError(400, "올바른 UTF-8 JSON 본문이 필요합니다") from None
 
@@ -448,6 +484,9 @@ class UsageMetrics:
                 success = 200 <= status < 300
                 feature, game = getattr(request.state, "usage_event", (None, None))
                 pageview = success and getattr(request.state, "pageview", False)
+                html_candidate = success and getattr(
+                    request.state, "html_pageview_candidate", False
+                )
                 edited = (
                     success
                     and scope["method"] in {"PUT", "PATCH", "POST", "DELETE"}
@@ -458,6 +497,12 @@ class UsageMetrics:
                     request
                 )
                 mobile = False if is_desktop else is_mobile_request(request)
+                if (
+                    html_candidate
+                    and self.limits.public_mode
+                    and not (is_desktop or mobile)
+                ):
+                    bot = bot or _suspicious_html_navigation(request)
                 # 429·5xx는 크롤러 요청이라도 서버 장애·제한 지표로 유지하고,
                 # 정상 트래픽은 크롤러를 인간 통계(UV/PV/국가/모바일)에서 분리해 bot_hits에만 남긴다.
                 if (
@@ -489,7 +534,7 @@ class UsageMetrics:
                     except (sqlite3.Error, OSError, ValueError):
                         # Telemetry failure must not change an already committed build operation.
                         _LOG.exception("Could not persist web usage metrics")
-                elif bot and pageview:
+                elif bot and (pageview or html_candidate):
                     try:
                         await asyncio.to_thread(
                             self.store.record_bot_hit, kind="pageview"

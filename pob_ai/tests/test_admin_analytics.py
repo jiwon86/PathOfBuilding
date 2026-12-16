@@ -784,6 +784,15 @@ def test_is_bot_user_agent_distinguishes_crawlers_from_real_browsers() -> None:
         "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
         "kakaotalk-scrap/1.0",
         "curl/8.7.1",
+        "curl_cffi/0.13",
+        "Selenium/4.30",
+        "Mozilla/5.0 Chrome/131.0 ChromeDriver/131.0",
+        "okhttp/4.12.0",
+        "axios/1.8.4",
+        "Java/21.0.4",
+        "libwww-perl/6.76",
+        "Python-urllib/3.13",
+        "colly - https://github.com/gocolly/colly",
     )
     for ua in bot_agents:
         assert is_bot_user_agent(ua) is True, ua
@@ -792,6 +801,7 @@ def test_is_bot_user_agent_distinguishes_crawlers_from_real_browsers() -> None:
         "",
         None,
         "testclient",
+        "POB-AGENT-Desktop/1.2.3 (MainWindow) okhttp/4.12",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
         "Mozilla/5.0 (Linux; Android 14; SM-S928N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 NAVER(inapp; search; 2000; 12.11.0)",

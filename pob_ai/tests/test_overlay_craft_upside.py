@@ -17,6 +17,8 @@ from pob_ai.web.item_clipboard_normalizer import (
 )
 from pob_ai.web.overlay_craft_upside import craft_candidates
 
+from .test_economy_lookup import market_site
+
 _ROUTE = "/api/overlay/craft-candidates"
 _WEB_ROUTE = "/api/items/craft-candidates"
 _REQUEST = {
@@ -45,8 +47,13 @@ _REQUEST = {
     or not (default_poe2_repo_root() / "src" / "HeadlessWrapper.lua").is_file(),
     reason="requires published PoE2 data and the native engine",
 )
-def test_native_candidates_use_real_item_without_a_session(tmp_path: Path) -> None:
-    with TestClient(create_app(session_store_dir=tmp_path)) as client:
+def test_native_candidates_use_real_item_without_a_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with (
+        market_site(monkeypatch) as market,
+        TestClient(create_app(session_store_dir=tmp_path)) as client,
+    ):
         response = client.post(_ROUTE, json=_REQUEST)
         assert response.status_code == 200, response.text
         assert response.headers["cache-control"] == "no-store"
@@ -56,6 +63,8 @@ def test_native_candidates_use_real_item_without_a_session(tmp_path: Path) -> No
         assert data["materialCost"]["league"] == "Standard"
         assert data["materialCost"]["currency"] == "exalted"
         assert data["materialCost"]["amount"] == 1
+        assert data["currencyRates"]["league"] == "Standard"
+        assert data["currencyRates"]["ratesToDivine"]["exalted"] == 0.01
         assert "sessionId" not in data and "raw" not in data
         assert data["synergyTag"] == "defence"
         assert data["synergyLabelKo"] and data["synergyLabelEn"]
@@ -68,12 +77,22 @@ def test_native_candidates_use_real_item_without_a_session(tmp_path: Path) -> No
             _WEB_ROUTE, headers={"Origin": "http://testserver"}, json=_REQUEST
         )
         assert web.status_code == 200 and web.json() == data
+        assert len(market.requests) == 2
+        market.failed = "Currency"
+        market.now += 1801
+        offline = client.post(_ROUTE, json=_REQUEST)
+        assert offline.status_code == 200
+        held = offline.json()
+        assert held["eligible"] and held["candidates"] == data["candidates"]
+        assert not held["currencyRates"]["available"] and held["currencyRates"]["stale"]
+        assert held["currencyRates"]["ratesToDivine"] == {}
         for raw in (
             _REQUEST["raw"] + "\n--------\n타락",
             _REQUEST["raw"].split("{")[0],
         ):
             rejected = client.post(_ROUTE, json={**_REQUEST, "raw": raw}).json()
             assert not rejected["eligible"] and rejected["unsupportedReason"]
+            assert "currencyRates" not in rejected
             assert rejected["materialCost"] is None and rejected["candidates"] == []
             assert rejected["allCandidates"] == []
             assert rejected["synergyTag"] is None

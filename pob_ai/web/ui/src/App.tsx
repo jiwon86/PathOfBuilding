@@ -39,6 +39,7 @@ import { PobLoadMask } from "./components/PobLoadMask";
 import { SiteHeader } from "./components/SiteHeader";
 import { isDbPath, removeBuildParams } from "./db/route";
 import { isDownloadPath } from "./desktopApp";
+import { reportPageview } from "./utils/pageMetrics";
 import { guideApi } from "./guides/api";
 import { guideDetailPath, isGuidesPath, parseGuideRoute } from "./guides/route";
 import type { MyGuideSummary } from "./guides/types";
@@ -274,6 +275,13 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  // 연결된 PC 관리 단독 경로(/overlay/pair) 진입도 실제 브라우저 JS 페이지뷰로 집계한다.
+  useEffect(() => {
+    if (overlayPairRoute) {
+      reportPageview(window.location.pathname);
+    }
+  }, [overlayPairRoute]);
+
   if (overlayPairRoute) {
     return (
       <Suspense fallback={<PobLoadMask variant="fullscreen" label="연결된 PC 관리 화면을 여는 중…" />}>
@@ -332,9 +340,13 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
   const [state, setState] = useState<BuildState | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("tree");
   const [address, setAddress] = useState(() => window.location.pathname + window.location.search);
-  const dbOpen = isDbPath(address.split("?")[0]);
-  const guidesOpen = isGuidesPath(address.split("?")[0]);
-  const downloadOpen = isDownloadPath(address.split("?")[0]);
+  const currentPathname = address.split("?")[0] || "/";
+  useEffect(() => {
+    reportPageview(currentPathname);
+  }, [currentPathname]);
+  const dbOpen = isDbPath(currentPathname);
+  const guidesOpen = isGuidesPath(currentPathname);
+  const downloadOpen = isDownloadPath(currentPathname);
   const subAppOpen = dbOpen || guidesOpen || downloadOpen;
   const guideRoute = useMemo(
     () => (guidesOpen ? parseGuideRoute(address) : null),

@@ -1,11 +1,14 @@
-// 빈 접사 크래프팅 조건부 호가 차이 비교(MVP Phase 1) 공용 타입 및 순수 계산 모듈.
-// 확률·기대값(EV)·수익률은 계산하지 않고, 동일 조건·동일 통화·판매자 중복 제거 기반의
+// 빈 접사 크래프팅 조건부 호가 차이 비교(MVP Phase 1+) 공용 타입 및 순수 계산 모듈.
+// 확률·기대값(EV)·수익률은 계산하지 않고, 동일 조건·판매자 중복 제거 기반의
 // '목표 충족 매물의 호가 차이(Δ)', '1회 재료비', '적중 가정 · 비용 차감 후 차이'만 산출한다.
+// 서로 다른 화폐가 섞여 있거나 재료비 통화가 다를 때는 같은 리그의 최신 poe.ninja 환율이 있을 때만 환산하고,
+// 환율 부재·만료·리그 불일치·미지 통화인 경우에는 임의 추정 없이 명시적으로 보류(fail-loud)한다.
 
 import type { GameId } from "../types";
 
 export const CRAFT_BASELINE_MAX_AGE_SECS = 120;
 export const CRAFT_COMPARISON_CACHE_MAX_AGE_SECS = 60;
+export const CRAFT_CURRENCY_RATES_MAX_AGE_SECS = 86400;
 export const CRAFT_MIN_UNIQUE_SELLERS = 5;
 export const CRAFT_SCAN_LIVE_INTERVAL_MS = 1200;
 
@@ -17,6 +20,18 @@ export interface CraftMaterialCost {
   currency: string;
   amount: number;
   league: string;
+  stale: boolean;
+}
+
+export interface CraftCurrencyRates {
+  available: boolean;
+  league: string;
+  baseCurrency: "divine";
+  /** 각 통화 1개당 Divine 환산가 (예: divine=1, exalted=0.0085 -> 1 div ≈ 117.6 ex) */
+  ratesToDivine: Record<string, number>;
+  source: "poe.ninja" | string;
+  checkedAtUnix: number | null;
+  sourceUpdatedAtUnix: number | null;
   stale: boolean;
 }
 
@@ -51,6 +66,8 @@ export interface CraftCandidatesResponse {
   openPrefixes: number;
   openSuffixes: number;
   materialCost: CraftMaterialCost | null;
+  /** 같은 리그 poe.ninja 화폐 환율 (혼용 통화·재료비 환산 계산용, 없으면 단일 통화만 계산) */
+  currencyRates?: CraftCurrencyRates | null;
   synergyTag?: CraftSynergyTag | null;
   synergyLabelKo?: string | null;
   synergyLabelEn?: string | null;
@@ -155,9 +172,11 @@ export interface CraftPriceDeltaSummary {
   targetMedian: number | null;
   /** 목표 충족 매물 호가 - 기준 매물 호가 (음수 그대로 유지) */
   delta: number | null;
-  /** 동일 통화·동일 리그·최신 재료비일 때만 차감, 그 외 null */
+  /** 실제 1회 재료비 수량·통화 (차감 보류 시 null) */
   materialCostAmount: number | null;
   materialCostCurrency: string | null;
+  /** 재료비를 표시 통화로 환산한 값 (원 통화와 표시 통화가 다를 때만 설정) */
+  convertedMaterialCostAmount?: number | null;
   netAfterCost: number | null;
   costDeductionHeldReasonKo: string | null;
   costDeductionHeldReasonEn: string | null;
@@ -167,35 +186,321 @@ export interface CraftPriceDeltaSummary {
   targetCheckedAtUnix: number | null;
   holdReasonKo: string | null;
   holdReasonEn: string | null;
+  /** 표본 혼재·기준/목표 통화 차이·재료비 환산 중 하나라도 적용되었으면 true */
+  converted?: boolean;
+  /** 재료비를 환율 환산해 차감했으면 true */
+  costConverted?: boolean;
+  /** 다중 후보 환산 비교용 Divine 기준 호가 차이 */
+  deltaDivine?: number | null;
+  /** 다중 후보 환산 비교용 Divine 기준 차감 후 차이 */
+  netAfterCostDivine?: number | null;
+  /** 환산에 사용된 환율 안내 문구 */
+  exchangeRateNoteKo?: string | null;
+  exchangeRateNoteEn?: string | null;
 }
+
+const CURRENCY_ALIASES: Record<string, string> = {
+  divine: "divine",
+  "divine orb": "divine",
+  div: "divine",
+  exalted: "exalted",
+  "exalted orb": "exalted",
+  exalt: "exalted",
+  ex: "exalted",
+  exa: "exalted",
+  chaos: "chaos",
+  "chaos orb": "chaos",
+  c: "chaos",
+  alch: "alch",
+  alchemy: "alch",
+  "orb of alchemy": "alch",
+  "orb-of-alchemy": "alch",
+  regal: "regal",
+  "regal orb": "regal",
+  "regal-orb": "regal",
+  annul: "annul",
+  annulment: "annul",
+  "orb of annulment": "annul",
+  "orb-of-annulment": "annul",
+  vaal: "vaal",
+  "vaal orb": "vaal",
+  "vaal-orb": "vaal",
+  mirror: "mirror",
+  "mirror of kalandra": "mirror",
+  "mirror-of-kalandra": "mirror",
+  mir: "mirror",
+  chance: "chance",
+  "orb of chance": "chance",
+  "orb-of-chance": "chance",
+  gcp: "gcp",
+  gemcutter: "gcp",
+  "gemcutter's prism": "gcp",
+  "gemcutters-prism": "gcp",
+  aug: "aug",
+  "orb of augmentation": "aug",
+  "orb-of-augmentation": "aug",
+  transmute: "transmute",
+  "orb of transmutation": "transmute",
+  "orb-of-transmutation": "transmute",
+  alt: "alt",
+  alteration: "alt",
+  "orb of alteration": "alt",
+  "orb-of-alteration": "alt",
+  scour: "scour",
+  "orb of scouring": "scour",
+  "orb-of-scouring": "scour",
+  fusing: "fusing",
+  fuse: "fusing",
+  "orb of fusing": "fusing",
+  "orb-of-fusing": "fusing",
+  jewellers: "jewellers",
+  jew: "jewellers",
+  "jeweller's orb": "jewellers",
+  "jewellers-orb": "jewellers",
+  chromatic: "chromatic",
+  chrome: "chromatic",
+  chrom: "chromatic",
+  "chromatic orb": "chromatic",
+  "chromatic-orb": "chromatic",
+  chisel: "chisel",
+  "cartographer's chisel": "chisel",
+  "cartographers-chisel": "chisel",
+  blessed: "blessed",
+  "blessed orb": "blessed",
+  "blessed-orb": "blessed",
+  artificer: "artificer",
+  artificers: "artificer",
+  "artificer's orb": "artificer",
+  "artificers-orb": "artificer",
+  "lesser-jewellers": "lesser-jewellers",
+  "lesser-jewellers-orb": "lesser-jewellers",
+  "lesser jeweller's orb": "lesser-jewellers",
+  "greater-jewellers": "greater-jewellers",
+  "greater-jewellers-orb": "greater-jewellers",
+  "greater jeweller's orb": "greater-jewellers",
+  "perfect-jewellers": "perfect-jewellers",
+  "perfect-jewellers-orb": "perfect-jewellers",
+  "perfect jeweller's orb": "perfect-jewellers",
+  fracturing: "fracturing",
+  "fracturing-orb": "fracturing",
+  "fracturing orb": "fracturing",
+  "hinekoras-lock": "hinekoras-lock",
+  "hinekora's lock": "hinekoras-lock",
+};
+
+const SHORT_CURRENCY_UNIT: Record<string, string> = {
+  divine: "div",
+  exalted: "ex",
+  chaos: "c",
+  alch: "alch",
+  regal: "regal",
+  annul: "annul",
+  vaal: "vaal",
+  mirror: "mirror",
+  chance: "chance",
+  gcp: "gcp",
+};
 
 export function canonicalCurrencyKey(raw: string): string {
   const norm = raw.trim().toLowerCase();
-  if (norm === "divine" || norm === "divine orb" || norm === "div") return "divine";
-  if (norm === "exalted" || norm === "exalted orb" || norm === "exalt" || norm === "ex" || norm === "exa") {
-    return "exalted";
-  }
-  if (norm === "chaos" || norm === "chaos orb" || norm === "c") return "chaos";
-  return norm;
+  return CURRENCY_ALIASES[norm] ?? norm;
 }
 
 function roundMetric(value: number): number {
-  return Math.round(value * 100) / 100;
+  const rounded = Math.round(value * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-interface SellerFloorSample {
+function roundCostMetric(value: number): number {
+  if (Math.abs(value) > 0 && Math.abs(value) < 0.05) {
+    const rounded = Math.round(value * 1000) / 1000;
+    return Object.is(rounded, -0) ? 0 : rounded;
+  }
+  return roundMetric(value);
+}
+
+type RateFailureKind = "missing" | "unavailable" | "stale" | "league_mismatch";
+
+interface ResolvedCurrencyRates {
+  usable: boolean;
+  failureKind: RateFailureKind | null;
+  source: string;
+  rates: Map<string, number>;
+}
+
+/**
+ * 활성 리그와 일치하고 최신(서버 stale=false 및 checkedAtUnix 24시간 이내)이며 양수 유한값만 담은 환율 조회기를 구성한다.
+ * 환율이 없거나 만료·리그 불일치이면 usable=false를 반환해 호출부가 명시적으로 보류하도록 한다.
+ */
+function resolveCurrencyRates(
+  currencyRates: CraftCurrencyRates | null | undefined,
+  activeLeague: string | null | undefined,
+  nowUnix?: number,
+): ResolvedCurrencyRates {
+  const source = currencyRates?.source?.trim() || "poe.ninja";
+  if (!currencyRates) {
+    return { usable: false, failureKind: "missing", source, rates: new Map() };
+  }
+  const effectiveNow = nowUnix ?? Math.floor(Date.now() / 1000);
+  // 백엔드가 만료/갱신 실패 시 available=false와 stale=true를 함께 반환하므로 stale 판정을 먼저 적용한다.
+  if (currencyRates.stale) {
+    return { usable: false, failureKind: "stale", source, rates: new Map() };
+  }
+  if (
+    typeof currencyRates.checkedAtUnix === "number" &&
+    Number.isFinite(currencyRates.checkedAtUnix) &&
+    effectiveNow - currencyRates.checkedAtUnix > CRAFT_CURRENCY_RATES_MAX_AGE_SECS
+  ) {
+    return { usable: false, failureKind: "stale", source, rates: new Map() };
+  }
+  if (!currencyRates.available || currencyRates.baseCurrency !== "divine") {
+    return { usable: false, failureKind: "unavailable", source, rates: new Map() };
+  }
+  const expectedLeague = (activeLeague ?? "").trim().toLowerCase();
+  const rateLeague = (currencyRates.league ?? "").trim().toLowerCase();
+  if (!expectedLeague || !rateLeague || expectedLeague !== rateLeague) {
+    return { usable: false, failureKind: "league_mismatch", source, rates: new Map() };
+  }
+
+  const rates = new Map<string, number>();
+  rates.set("divine", 1);
+  if (currencyRates.ratesToDivine && typeof currencyRates.ratesToDivine === "object") {
+    for (const [rawKey, rawVal] of Object.entries(currencyRates.ratesToDivine)) {
+      const key = canonicalCurrencyKey(rawKey);
+      if (!key || typeof rawVal !== "number" || !Number.isFinite(rawVal) || rawVal <= 0) {
+        continue;
+      }
+      rates.set(key, rawVal);
+    }
+  }
+  if (rates.size <= 1) {
+    return { usable: false, failureKind: "unavailable", source, rates: new Map() };
+  }
+  return { usable: true, failureKind: null, source, rates };
+}
+
+function getRateToDivine(resolved: ResolvedCurrencyRates, currency: string): number | null {
+  if (!resolved.usable) return null;
+  const key = canonicalCurrencyKey(currency);
+  if (!key) return null;
+  const val = resolved.rates.get(key);
+  return typeof val === "number" && Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function formatRatePair(currency: string, rateToDiv: number): string {
+  const unit = SHORT_CURRENCY_UNIT[currency] ?? currency;
+  if (rateToDiv >= 1) {
+    const divCount = rateToDiv >= 10 ? Math.round(rateToDiv).toLocaleString() : Number(rateToDiv.toFixed(1)).toString();
+    return `1 ${unit} ≈ ${divCount} div`;
+  }
+  const perDiv = 1 / rateToDiv;
+  const countStr = perDiv >= 10 ? Math.round(perDiv).toLocaleString() : Number(perDiv.toFixed(1)).toString();
+  return `1 div ≈ ${countStr} ${unit}`;
+}
+
+function buildExchangeRateNote(
+  resolved: ResolvedCurrencyRates,
+  involvedCurrencies: Iterable<string>,
+): { ko: string; en: string } {
+  const priority = ["exalted", "chaos", "annul", "mirror", "vaal", "regal", "alch"];
+  const unique = Array.from(
+    new Set(
+      Array.from(involvedCurrencies)
+        .map((c) => canonicalCurrencyKey(c))
+        .filter((c) => c && c !== "divine" && resolved.rates.has(c)),
+    ),
+  );
+  unique.sort((a, b) => {
+    const ia = priority.indexOf(a);
+    const ib = priority.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+  const pairs = unique.slice(0, 2).map((cur) => formatRatePair(cur, resolved.rates.get(cur)!));
+  const detail = pairs.length > 0 ? ` (${pairs.join(" · ")})` : "";
+  return {
+    ko: `리그 환율 환산${detail}`,
+    en: `League rate${detail}`,
+  };
+}
+
+function describeRateFailure(
+  kind: RateFailureKind | null,
+  unratedCurrencies: string[],
+  context: "listing" | "cost",
+): { ko: string; en: string } {
+  if (unratedCurrencies.length > 0) {
+    const list = unratedCurrencies.join(", ");
+    if (context === "cost") {
+      return {
+        ko: `환율이 확인되지 않은 통화(${list})라 비용 차감을 보류했습니다.`,
+        en: `Cost deduction held because exchange rate is unavailable for ${list}.`,
+      };
+    }
+    return {
+      ko: `환율이 확인되지 않은 통화(${list})가 섞여 있어 차액 계산을 보류했습니다.`,
+      en: `Delta held because listings include unrated currency (${list}).`,
+    };
+  }
+  if (kind === "stale") {
+    return context === "cost"
+      ? {
+          ko: "리그 화폐 환율이 최신이 아니어서 다른 통화 비용 차감을 보류했습니다.",
+          en: "Cost deduction held because league currency rates are stale.",
+        }
+      : {
+          ko: "리그 화폐 환율이 최신이 아니어서 혼용 통화 차액 계산을 보류했습니다.",
+          en: "Delta held because league currency rates are stale.",
+        };
+  }
+  if (kind === "league_mismatch") {
+    return context === "cost"
+      ? {
+          ko: "환율 리그와 검색 리그가 달라 다른 통화 비용 차감을 보류했습니다.",
+          en: "Cost deduction held because exchange rate league does not match.",
+        }
+      : {
+          ko: "환율 리그와 검색 리그가 달라 혼용 통화 차액 계산을 보류했습니다.",
+          en: "Delta held because exchange rate league does not match.",
+        };
+  }
+  return context === "cost"
+    ? {
+        ko: "매물 통화와 1회 재료비 통화가 달라 환산 없는 비용 차감을 보류했습니다.",
+        en: "Cost deduction held because listing and material currencies differ.",
+      }
+    : {
+        ko: "조회된 매물에 서로 다른 통화가 섞여 있고 환율 정보가 없어 차액 계산을 보류했습니다.",
+        en: "Delta held because listings use mixed currencies without exchange rates.",
+      };
+}
+
+export interface SellerFloorSample {
   sellerCount: number;
   mixedCurrency: boolean;
   currency: string | null;
   topFive: Array<{ amount: number; currency: string }>;
+  converted: boolean;
+  sourceCurrencies: string[];
+  unratedCurrencies: string[];
 }
 
 /**
- * 양수 호가와 판매자 계정이 확인된 매물에서 통화 혼재 여부를 먼저 검사하고,
- * 단일 통화일 때만 판매자당 최저 1건으로 중복 제거한 뒤 실제 가격 오름차순 상위 5명을 추출한다.
+ * 양수 호가와 판매자 계정이 확인된 매물에서 판매자당 최저 1건으로 중복 제거한 뒤
+ * 실제 가격 오름차순 상위 5명을 추출한다.
+ * - 단일 통화이면 원 통화 그대로 계산(반올림 오차 없음).
+ * - 여러 통화가 섞여 있으면 같은 리그 최신 poe.ninja 환율이 모든 통화를 지원할 때만 Divine 기준으로 통일 정렬하고,
+ *   그렇지 않으면 mixedCurrency=true로 보류한다.
  */
 export function extractUniqueSellerFloorSample(
   listings: CraftUpsideListing[],
+  options?: {
+    currencyRates?: CraftCurrencyRates | null;
+    activeLeague?: string | null;
+    nowUnix?: number;
+  },
 ): SellerFloorSample {
   const valid: Array<{ account: string; amount: number; currency: string }> = [];
   const currencies = new Set<string>();
@@ -212,17 +517,58 @@ export function extractUniqueSellerFloorSample(
     valid.push({ account, amount: item.priceAmount, currency });
   }
 
+  const sourceCurrencies = Array.from(currencies).sort();
+
   if (currencies.size > 1) {
-    const distinctSellers = new Set(valid.map((v) => v.account)).size;
+    const resolved = resolveCurrencyRates(
+      options?.currencyRates,
+      options?.activeLeague,
+      options?.nowUnix,
+    );
+    const unrated = resolved.usable
+      ? sourceCurrencies.filter((cur) => getRateToDivine(resolved, cur) === null)
+      : [];
+    if (!resolved.usable || unrated.length > 0) {
+      const distinctSellers = new Set(valid.map((v) => v.account)).size;
+      return {
+        sellerCount: distinctSellers,
+        mixedCurrency: true,
+        currency: null,
+        topFive: [],
+        converted: false,
+        sourceCurrencies,
+        unratedCurrencies: unrated,
+      };
+    }
+
+    // 모든 통화가 유효 환율을 가지므로 Divine 기준으로 판매자별 최저 매물 1건만 남긴다.
+    const bySellerDivine = new Map<string, number>();
+    for (const entry of valid) {
+      const rate = getRateToDivine(resolved, entry.currency)!;
+      const amountDivine = entry.amount * rate;
+      const prev = bySellerDivine.get(entry.account);
+      if (prev === undefined || amountDivine < prev) {
+        bySellerDivine.set(entry.account, amountDivine);
+      }
+    }
+    const sortedDivine = Array.from(bySellerDivine.values()).sort((a, b) => a - b);
+    const topFive = sortedDivine.slice(0, CRAFT_MIN_UNIQUE_SELLERS).map((amount) => ({
+      amount,
+      currency: "divine",
+    }));
+
     return {
-      sellerCount: distinctSellers,
-      mixedCurrency: true,
-      currency: null,
-      topFive: [],
+      sellerCount: sortedDivine.length,
+      mixedCurrency: false,
+      currency: "divine",
+      topFive,
+      converted: true,
+      sourceCurrencies,
+      unratedCurrencies: [],
     };
   }
 
-  const singleCurrency = currencies.size === 1 ? Array.from(currencies)[0] : null;
+  const singleCurrency = currencies.size === 1 ? sourceCurrencies[0] : null;
   const bySeller = new Map<string, number>();
   for (const entry of valid) {
     const prev = bySeller.get(entry.account);
@@ -245,6 +591,9 @@ export function extractUniqueSellerFloorSample(
     mixedCurrency: false,
     currency: singleCurrency,
     topFive,
+    converted: false,
+    sourceCurrencies,
+    unratedCurrencies: [],
   };
 }
 
@@ -360,13 +709,17 @@ export function computeCraftPriceDelta(params: {
   compareOutcome: CraftUpsideCompareOutcome;
   activeLeague: string;
   materialCost: CraftMaterialCost | null;
+  currencyRates?: CraftCurrencyRates | null;
+  nowUnix?: number;
 }): CraftPriceDeltaSummary {
-  const { baseResult, compareOutcome, activeLeague, materialCost } = params;
+  const { baseResult, compareOutcome, activeLeague, materialCost, currencyRates, nowUnix } = params;
   const baseCheckedAtUnix = baseResult.checkedAtUnix ?? null;
   const targetCheckedAtUnix = compareOutcome.checkedAtUnix ?? null;
 
-  const baseSample = extractUniqueSellerFloorSample(baseResult.listings ?? []);
-  const targetSample = extractUniqueSellerFloorSample(compareOutcome.listings ?? []);
+  const resolvedRates = resolveCurrencyRates(currencyRates, activeLeague, nowUnix);
+  const sampleOpts = { currencyRates, activeLeague, nowUnix };
+  const baseSample = extractUniqueSellerFloorSample(baseResult.listings ?? [], sampleOpts);
+  const targetSample = extractUniqueSellerFloorSample(compareOutcome.listings ?? [], sampleOpts);
 
   const emptyResult = (
     status: CraftDeltaStatus,
@@ -380,6 +733,7 @@ export function computeCraftPriceDelta(params: {
     delta: null,
     materialCostAmount: null,
     materialCostCurrency: null,
+    convertedMaterialCostAmount: null,
     netAfterCost: null,
     costDeductionHeldReasonKo: null,
     costDeductionHeldReasonEn: null,
@@ -389,6 +743,12 @@ export function computeCraftPriceDelta(params: {
     targetCheckedAtUnix,
     holdReasonKo,
     holdReasonEn,
+    converted: false,
+    costConverted: false,
+    deltaDivine: null,
+    netAfterCostDivine: null,
+    exchangeRateNoteKo: null,
+    exchangeRateNoteEn: null,
   });
 
   if (!compareOutcome.ok) {
@@ -427,11 +787,11 @@ export function computeCraftPriceDelta(params: {
   }
 
   if (baseSample.mixedCurrency || targetSample.mixedCurrency) {
-    return emptyResult(
-      "mixed_currency",
-      "조회된 매물에 서로 다른 통화가 섞여 있어 환산 없는 차액 계산을 보류했습니다.",
-      "Delta held because listings use mixed currencies.",
+    const unrated = Array.from(
+      new Set([...baseSample.unratedCurrencies, ...targetSample.unratedCurrencies]),
     );
+    const reason = describeRateFailure(resolvedRates.failureKind, unrated, "listing");
+    return emptyResult("mixed_currency", reason.ko, reason.en);
   }
 
   if (
@@ -447,21 +807,90 @@ export function computeCraftPriceDelta(params: {
 
   const baseCurrency = baseSample.currency;
   const targetCurrency = targetSample.currency;
-  if (!baseCurrency || !targetCurrency || baseCurrency !== targetCurrency) {
+  if (!baseCurrency || !targetCurrency) {
     return emptyResult(
       "mixed_currency",
-      `기준(${baseCurrency ?? "-"})과 목표(${targetCurrency ?? "-"}) 매물 통화가 달라 환산 없는 차액 계산을 보류했습니다.`,
-      `Delta held because baseline (${baseCurrency ?? "-"}) and target (${targetCurrency ?? "-"}) currencies differ.`,
+      "매물 통화를 확인할 수 없어 차액 계산을 보류했습니다.",
+      "Delta held because listing currency could not be determined.",
     );
   }
 
-  const baseMedian = roundMetric(baseSample.topFive[2].amount);
-  const targetMedian = roundMetric(targetSample.topFive[2].amount);
-  const delta = roundMetric(targetMedian - baseMedian);
+  const allListingCurrencies = new Set<string>([
+    ...baseSample.sourceCurrencies,
+    ...targetSample.sourceCurrencies,
+  ]);
+  const involvedRateCurrencies = new Set<string>();
+
+  let displayCurrency: string;
+  let baseExact: number;
+  let targetExact: number;
+  let listingConverted = false;
+  let deltaDivineExact: number | null = null;
+
+  if (!baseSample.converted && !targetSample.converted && baseCurrency === targetCurrency) {
+    // 기준·목표 모두 단일 동일 통화: 원 통화 그대로 계산하고 환율이 있으면 순위 비교용 Divine 차이만 병행 산출한다.
+    displayCurrency = baseCurrency;
+    baseExact = baseSample.topFive[2].amount;
+    targetExact = targetSample.topFive[2].amount;
+    const nativeRate = getRateToDivine(resolvedRates, displayCurrency);
+    if (nativeRate !== null) {
+      deltaDivineExact = (targetExact - baseExact) * nativeRate;
+    }
+  } else {
+    // 표본 내 혼재 또는 기준↔목표 통화 불일치: 최신 poe.ninja 환율로 양쪽 중앙값을 Divine 환산 후 자연스러운 표시 통화로 통일한다.
+    const baseRate = getRateToDivine(resolvedRates, baseCurrency);
+    const targetRate = getRateToDivine(resolvedRates, targetCurrency);
+    if (!resolvedRates.usable || baseRate === null || targetRate === null) {
+      const unrated: string[] = [];
+      if (resolvedRates.usable) {
+        if (baseRate === null) unrated.push(baseCurrency);
+        if (targetRate === null && targetCurrency !== baseCurrency) unrated.push(targetCurrency);
+      }
+      const reason = describeRateFailure(resolvedRates.failureKind, unrated, "listing");
+      return emptyResult("mixed_currency", reason.ko, reason.en);
+    }
+
+    const baseDivine = baseSample.topFive[2].amount * baseRate;
+    const targetDivine = targetSample.topFive[2].amount * targetRate;
+    deltaDivineExact = targetDivine - baseDivine;
+
+    if (allListingCurrencies.has("divine") || Math.max(baseDivine, targetDivine) >= 1) {
+      displayCurrency = "divine";
+    } else if (
+      allListingCurrencies.has("exalted") &&
+      getRateToDivine(resolvedRates, "exalted") !== null
+    ) {
+      displayCurrency = "exalted";
+    } else if (
+      allListingCurrencies.has("chaos") &&
+      getRateToDivine(resolvedRates, "chaos") !== null
+    ) {
+      displayCurrency = "chaos";
+    } else {
+      displayCurrency = "divine";
+    }
+
+    const displayRate = getRateToDivine(resolvedRates, displayCurrency)!;
+    baseExact = baseDivine / displayRate;
+    targetExact = targetDivine / displayRate;
+    listingConverted = true;
+    for (const c of allListingCurrencies) {
+      involvedRateCurrencies.add(c);
+    }
+    involvedRateCurrencies.add(displayCurrency);
+  }
+
+  const deltaExact = targetExact - baseExact;
+  const baseMedian = roundMetric(baseExact);
+  const targetMedian = roundMetric(targetExact);
+  const delta = roundMetric(deltaExact);
 
   let materialCostAmount: number | null = null;
   let materialCostCurrency: string | null = null;
+  let convertedMaterialCostAmount: number | null = null;
   let netAfterCost: number | null = null;
+  let netAfterCostDivineExact: number | null = null;
+  let costConverted = false;
   let costDeductionHeldReasonKo: string | null = null;
   let costDeductionHeldReasonEn: string | null = null;
 
@@ -476,29 +905,58 @@ export function computeCraftPriceDelta(params: {
     } else if (!sameLeague) {
       costDeductionHeldReasonKo = "재료비 리그와 검색 리그가 달라 비용 차감을 보류했습니다.";
       costDeductionHeldReasonEn = "Cost deduction held due to league mismatch.";
-    } else if (costCurrency !== baseCurrency) {
-      costDeductionHeldReasonKo =
-        "매물 통화와 1회 재료비 통화가 달라 환산 없는 비용 차감을 보류했습니다.";
-      costDeductionHeldReasonEn =
-        "Cost deduction held because listing and material currencies differ.";
-    } else {
+    } else if (costCurrency === displayCurrency) {
       materialCostAmount = roundMetric(materialCost.amount);
       materialCostCurrency = costCurrency;
-      netAfterCost = roundMetric(delta - materialCostAmount);
+      const netExact = deltaExact - materialCost.amount;
+      netAfterCost = roundMetric(netExact);
+      const displayRate = getRateToDivine(resolvedRates, displayCurrency);
+      if (displayRate !== null) {
+        netAfterCostDivineExact = netExact * displayRate;
+      }
+    } else {
+      // 매물 표시 통화와 1회 재료비 통화가 다를 때 최신 poe.ninja 환율로 환산 차감한다.
+      const costRate = getRateToDivine(resolvedRates, costCurrency);
+      const displayRate = getRateToDivine(resolvedRates, displayCurrency);
+      if (resolvedRates.usable && costRate !== null && displayRate !== null) {
+        const costInDisplayExact = materialCost.amount * (costRate / displayRate);
+        const netExact = deltaExact - costInDisplayExact;
+        materialCostAmount = roundMetric(materialCost.amount);
+        materialCostCurrency = costCurrency;
+        convertedMaterialCostAmount = roundCostMetric(costInDisplayExact);
+        netAfterCost = roundMetric(netExact);
+        netAfterCostDivineExact = netExact * displayRate;
+        costConverted = true;
+        involvedRateCurrencies.add(costCurrency);
+        involvedRateCurrencies.add(displayCurrency);
+      } else {
+        const unrated: string[] = [];
+        if (resolvedRates.usable) {
+          if (costRate === null) unrated.push(costCurrency);
+          if (displayRate === null && displayCurrency !== costCurrency) unrated.push(displayCurrency);
+        }
+        const reason = describeRateFailure(resolvedRates.failureKind, unrated, "cost");
+        costDeductionHeldReasonKo = reason.ko;
+        costDeductionHeldReasonEn = reason.en;
+      }
     }
   } else {
     costDeductionHeldReasonKo = "1회 재료비 정보가 없어 호가 차이만 표시합니다.";
     costDeductionHeldReasonEn = "Material cost unavailable; showing listing price difference only.";
   }
 
+  const converted = listingConverted || costConverted;
+  const note = converted ? buildExchangeRateNote(resolvedRates, involvedRateCurrencies) : null;
+
   return {
     status: "ready",
-    currency: baseCurrency,
+    currency: displayCurrency,
     baseMedian,
     targetMedian,
     delta,
     materialCostAmount,
     materialCostCurrency,
+    convertedMaterialCostAmount,
     netAfterCost,
     costDeductionHeldReasonKo,
     costDeductionHeldReasonEn,
@@ -508,6 +966,12 @@ export function computeCraftPriceDelta(params: {
     targetCheckedAtUnix,
     holdReasonKo: null,
     holdReasonEn: null,
+    converted,
+    costConverted,
+    deltaDivine: deltaDivineExact,
+    netAfterCostDivine: netAfterCostDivineExact,
+    exchangeRateNoteKo: note?.ko ?? null,
+    exchangeRateNoteEn: note?.en ?? null,
   };
 }
 
@@ -518,20 +982,34 @@ export interface CraftCandidateRanking {
   topCandidateId: string | null;
   rankById: Record<string, number>;
   mixedCurrencyHold: boolean;
+  convertedRanking: boolean;
 }
 
 /**
- * 동일 기준 지문·동일 통화·유효 표본(ready)이 2개 이상 모였을 때만
- * 호가 차이(Δ) 내림차순으로 정렬하고 1위(Δ > 0)를 표시한다.
+ * 동일 기준 지문·유효 표본(ready)이 2개 이상 모였을 때 호가 차이(Δ) 내림차순으로 정렬하고 1위(Δ > 0)를 표시한다.
+ * - 후보별 표시 통화가 다르면 summary.deltaDivine 또는 같은 리그 최신 currencyRates로 Divine 기준 비교한다.
+ * - 환산이 불가능한 통화가 하나라도 있으면 임의 비교 없이 mixedCurrencyHold=true로 보류한다.
  */
 export function rankComparedCraftCandidates(params: {
   candidates: CraftCandidate[];
   summariesById: Record<string, CraftPriceDeltaSummary | null | undefined>;
   expectedBaseFingerprint: string | null;
   fingerprintsById: Record<string, string | null | undefined>;
+  currencyRates?: CraftCurrencyRates | null;
+  activeLeague?: string | null;
+  nowUnix?: number;
 }): CraftCandidateRanking {
-  const { candidates, summariesById, expectedBaseFingerprint, fingerprintsById } = params;
+  const {
+    candidates,
+    summariesById,
+    expectedBaseFingerprint,
+    fingerprintsById,
+    currencyRates,
+    activeLeague,
+    nowUnix,
+  } = params;
   const expectedFp = (expectedBaseFingerprint ?? "").trim();
+  const resolvedRates = resolveCurrencyRates(currencyRates, activeLeague, nowUnix);
 
   const rankable: Array<{
     cand: CraftCandidate;
@@ -539,6 +1017,8 @@ export function rankComparedCraftCandidates(params: {
     delta: number;
     net: number;
     currency: string;
+    deltaDivine: number | null;
+    netDivine: number | null;
   }> = [];
   const rest: CraftCandidate[] = [];
 
@@ -554,12 +1034,28 @@ export function rankComparedCraftCandidates(params: {
       summary.delta != null &&
       Number.isFinite(summary.delta)
     ) {
+      const rate = getRateToDivine(resolvedRates, summary.currency);
+      const deltaDivine =
+        typeof summary.deltaDivine === "number" && Number.isFinite(summary.deltaDivine)
+          ? summary.deltaDivine
+          : rate !== null
+            ? summary.delta * rate
+            : null;
+      const netVal = summary.netAfterCost ?? summary.delta;
+      const netDivine =
+        typeof summary.netAfterCostDivine === "number" && Number.isFinite(summary.netAfterCostDivine)
+          ? summary.netAfterCostDivine
+          : rate !== null
+            ? netVal * rate
+            : deltaDivine;
       rankable.push({
         cand,
         index,
         delta: summary.delta,
-        net: summary.netAfterCost ?? summary.delta,
+        net: netVal,
         currency: summary.currency,
+        deltaDivine,
+        netDivine,
       });
     } else {
       rest.push(cand);
@@ -574,38 +1070,59 @@ export function rankComparedCraftCandidates(params: {
       topCandidateId: null,
       rankById: {},
       mixedCurrencyHold: false,
+      convertedRanking: false,
     };
   }
 
   const currencies = new Set(rankable.map((entry) => entry.currency));
-  if (currencies.size > 1) {
-    return {
-      orderedCandidates: candidates,
-      canRank: false,
-      rankedCount: rankable.length,
-      topCandidateId: null,
-      rankById: {},
-      mixedCurrencyHold: true,
-    };
-  }
+  let convertedRanking = false;
 
-  rankable.sort((a, b) => {
-    if (b.delta !== a.delta) return b.delta - a.delta;
-    if (b.net !== a.net) return b.net - a.net;
-    return a.index - b.index;
-  });
+  if (currencies.size > 1) {
+    const allHaveDivine = rankable.every(
+      (entry) => entry.deltaDivine !== null && Number.isFinite(entry.deltaDivine),
+    );
+    if (!allHaveDivine) {
+      return {
+        orderedCandidates: candidates,
+        canRank: false,
+        rankedCount: rankable.length,
+        topCandidateId: null,
+        rankById: {},
+        mixedCurrencyHold: true,
+        convertedRanking: false,
+      };
+    }
+    convertedRanking = true;
+    rankable.sort((a, b) => {
+      const da = a.deltaDivine!;
+      const db = b.deltaDivine!;
+      if (db !== da) return db - da;
+      const na = a.netDivine ?? da;
+      const nb = b.netDivine ?? db;
+      if (nb !== na) return nb - na;
+      return a.index - b.index;
+    });
+  } else {
+    rankable.sort((a, b) => {
+      if (b.delta !== a.delta) return b.delta - a.delta;
+      if (b.net !== a.net) return b.net - a.net;
+      return a.index - b.index;
+    });
+  }
 
   const rankById: Record<string, number> = {};
   rankable.forEach((entry, idx) => {
     rankById[entry.cand.id] = idx + 1;
   });
   const top = rankable[0];
+  const topScore = convertedRanking ? top.deltaDivine! : top.delta;
   return {
     orderedCandidates: [...rankable.map((e) => e.cand), ...rest],
     canRank: true,
     rankedCount: rankable.length,
-    topCandidateId: top.delta > 0 ? top.cand.id : null,
+    topCandidateId: topScore > 0 ? top.cand.id : null,
     rankById,
     mixedCurrencyHold: false,
+    convertedRanking,
   };
 }

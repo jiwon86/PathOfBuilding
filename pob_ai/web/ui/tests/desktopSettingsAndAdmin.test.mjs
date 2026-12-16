@@ -12,6 +12,7 @@ import {
   parseDesktopAppVersion,
   resolveLocalizedReleaseNotes,
 } from "../src/desktopApp.ts";
+import { classifyPageviewBucket, reportPageview } from "../src/utils/pageMetrics.ts";
 import {
   DEFAULT_PASSIVE_HUD_HOTKEY,
   DEFAULT_PRICE_HOTKEY,
@@ -347,6 +348,7 @@ test("PoE 2 Build Planner(.build) 1클릭 적용과 PoE 1·2 투명 패시브 HU
   const treeSrc = fs.readFileSync(path.join(UI_ROOT, "src/components/PassiveTreeCanvas.tsx"), "utf8");
 
   assert.match(overlaySrc, /overlay_save_poe2_build_planner/);
+  assert.match(overlaySrc, /빌드 플래너 적용\(\.build\)/);
   assert.match(overlaySrc, /overlay_toggle_passive_hud/);
   assert.match(overlaySrc, /overlay_set_passive_hud_hotkey/);
   assert.match(overlaySrc, /passive_consent_required/);
@@ -359,4 +361,68 @@ test("PoE 2 Build Planner(.build) 1클릭 적용과 PoE 1·2 투명 패시브 HU
   // AI 4각 스파클 아이콘 미사용 규칙 검증
   assert.equal(hudSrc.includes("Sparkles"), false);
   assert.equal(overlaySrc.includes("Sparkles"), false);
+});
+
+test("JS 페이지뷰 비컨(pageMetrics): 허용 버킷 분류·관리자/자동화 제외·중복 억제·프라이버시 헤더 검증", () => {
+  assert.equal(classifyPageviewBucket("/"), "home");
+  assert.equal(classifyPageviewBucket("/b/abc123"), "build");
+  assert.equal(classifyPageviewBucket("/b/abc123/extra"), null);
+  assert.equal(classifyPageviewBucket("/db"), "db");
+  assert.equal(classifyPageviewBucket("/db/poe2/items/headhunter"), "db");
+  assert.equal(classifyPageviewBucket("/guides"), "guides");
+  assert.equal(classifyPageviewBucket("/g/guide01"), "guides");
+  assert.equal(classifyPageviewBucket("/download"), "download");
+  assert.equal(classifyPageviewBucket("/overlay/pair"), "overlay_pair");
+  assert.equal(classifyPageviewBucket("/admin"), null);
+  assert.equal(classifyPageviewBucket("/admin/logs"), null);
+  assert.equal(classifyPageviewBucket("/api/health"), null);
+
+  const calls = [];
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  try {
+    globalThis.window = {};
+    Object.defineProperty(globalThis, "navigator", {
+      value: { webdriver: false },
+      configurable: true,
+    });
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true, status: 204 };
+    };
+
+    // 정상 브라우저 첫 진입 1회 전송
+    assert.equal(reportPageview("/download?lang=ko"), true);
+    // 쿼리만 달라진 동일 경로 연속 호출은 중복 억제
+    assert.equal(reportPageview("/download?lang=ja"), false);
+    // 다른 경로로 전환 시 정상 전송
+    assert.equal(reportPageview("/db/poe2/items"), true);
+    // 관리자 경로는 전송하지 않음
+    assert.equal(reportPageview("/admin"), false);
+
+    // 자동화 브라우저(navigator.webdriver === true)는 전송하지 않음
+    Object.defineProperty(globalThis, "navigator", {
+      value: { webdriver: true },
+      configurable: true,
+    });
+    assert.equal(reportPageview("/guides"), false);
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, "/api/metrics/pageview");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.headers["X-POB-Pageview"], "1");
+    assert.equal(calls[0].init.credentials, "omit");
+    assert.equal(calls[0].init.referrerPolicy, "no-referrer");
+    assert.equal(calls[0].init.body, JSON.stringify({ page: "download" }));
+    assert.equal(calls[1].init.body, JSON.stringify({ page: "db" }));
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
+    if (prevNavigatorDesc) {
+      Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
 });

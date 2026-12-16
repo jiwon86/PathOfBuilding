@@ -1161,7 +1161,7 @@ export const OverlayApp: React.FC = () => {
                       ) : (
                         <FolderDown size={11} />
                       )}
-                      <span>{t("인게임 적용 (.build)", "Apply In-Game (.build)", "ゲーム内適用 (.build)")}</span>
+                      <span>{t("빌드 플래너 적용(.build)", "Apply Build Planner (.build)", "ビルドプランナー適用(.build)")}</span>
                     </button>
                   )}
                   <button

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import DecimalException
 from email.utils import parsedate_to_datetime
 from functools import partial
@@ -28,7 +28,41 @@ _MAX_BYTES = 16 * 1024 * 1024
 _STALE_AFTER = 6 * 3600
 _UNAVAILABLE = "poe.ninja 시세를 확인할 수 없습니다."
 _T = TypeVar("_T")
-_Index = dict[str, list[dict[str, Any]]]
+_TRADE_CURRENCIES = {
+    "divine",
+    "exalted",
+    "chaos",
+    "alch",
+    "regal",
+    "annul",
+    "vaal",
+    "mirror",
+    "chance",
+    "gcp",
+    "aug",
+    "transmute",
+    "alt",
+    "scour",
+    "fusing",
+    "jewellers",
+    "chromatic",
+    "chisel",
+    "blessed",
+    "artificer",
+    "lesser-jewellers",
+    "greater-jewellers",
+    "perfect-jewellers",
+    "fracturing",
+    "hinekoras-lock",
+}
+_CURRENCY_IDS = {
+    "chrome": "chromatic",
+    "artificers": "artificer",
+    "fracturing-orb": "fracturing",
+    "lesser-jewellers-orb": "lesser-jewellers",
+    "greater-jewellers-orb": "greater-jewellers",
+    "perfect-jewellers-orb": "perfect-jewellers",
+}
 _VARIANT_FIELDS = (
     "variant",
     "links",
@@ -60,6 +94,7 @@ class _Feed(Generic[_T]):
     source_updated_at: int | None = None
     refresh_at: int = 0
     failed: bool = False
+    lock: Lock = field(default_factory=Lock)
 
     def refresh(self, path: str, decode: Callable[[Any], _T], ttl: int) -> None:
         now = int(time())
@@ -128,9 +163,43 @@ def _number(value: Any) -> float | None:
     return number
 
 
-def _index(game: GameId, kind: str, category: str, data: Any) -> _Index:
-    index: _Index = {}
-    for row in PriceTable.overview_rows(game, category, data, include_trends=True):
+@dataclass
+class _Overview:
+    by_name: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    rates: dict[str, float] = field(default_factory=dict)
+
+
+def _reference_rates(core: dict[str, Any]) -> dict[str, float]:
+    # core.rates[c] is units of c per primary, whereas line.primaryValue is
+    # units of primary per item. The primary itself can be absent from lines.
+    primary = core["primary"]
+    rates = core.get("rates", {})
+    if primary not in {"divine", "exalted", "chaos"} or not isinstance(rates, dict):
+        raise ValueError("invalid currency reference")
+    divine = 1.0 if primary == "divine" else _number(rates.get("divine"))
+    if not divine:
+        raise ValueError("missing divine conversion rate")
+    values = {"divine": 1.0, primary: divine}
+    for currency, raw in rates.items():
+        slug = _CURRENCY_IDS.get(currency, currency)
+        if slug in _TRADE_CURRENCIES and slug not in values:
+            units = _number(raw)
+            if units and (price := _number(divine / units)):
+                values[slug] = price
+    return values
+
+
+def _index(game: GameId, kind: str, category: str, league: str, data: Any) -> _Overview:
+    index = _Overview()
+    if category == "Currency":
+        core = data["core"]
+        if not isinstance(core, dict) or any(
+            obj.get("league", league) != league for obj in (data, core)
+        ):
+            raise ValueError("invalid currency overview")
+        index.rates = _reference_rates(core)
+    rows = PriceTable.overview_rows(game, category, data, include_trends=True)
+    for row, line in zip(rows, data["lines"], strict=True):
         name = row["name"]
         if not isinstance(name, str) or not name.strip():
             raise ValueError("missing item name")
@@ -150,7 +219,12 @@ def _index(game: GameId, kind: str, category: str, data: Any) -> _Index:
         links = row.get("links")
         if links is not None and (type(links) is not int or links < 0):
             raise ValueError("invalid link count")
-        index.setdefault(name.casefold(), []).append(
+        if category == "Currency" and price > 0:
+            slug = _CURRENCY_IDS.get(line["id"], line["id"])
+            if slug in _TRADE_CURRENCIES:
+                # Prefer the reference over the independently rounded quote.
+                index.rates.setdefault(slug, price)
+        index.by_name.setdefault(name.casefold(), []).append(
             {
                 "name": name,
                 "baseType": row.get("baseType") or None,
@@ -205,17 +279,22 @@ class EconomyService:
     def __init__(self, *, bundle: I18nBundle | None = None) -> None:
         self._bundle = bundle
         self._lists = {game: _Feed[tuple[str, ...]]() for game in PROFILES}
-        self._list_locks = {game: Lock() for game in PROFILES}
-        self._feeds: dict[GameId, dict[tuple[str, str], _Feed[_Index]]] = {
+        self._feeds: dict[GameId, dict[tuple[str, str], _Feed[_Overview]]] = {
             game: {} for game in PROFILES
         }
         self._locks = {game: Lock() for game in PROFILES}
 
     def _league_ids(self, game: GameId) -> tuple[str, ...]:
         # Share a single registry refresh without waiting for item overview downloads.
-        with self._list_locks[game]:
-            registry = self._lists[game]
+        registry = self._lists[game]
+        with registry.lock:
+            previous = registry.data
             registry.refresh(f"/{game}/api/economy/leagues", _leagues, 900)
+            if registry.data and registry.data != previous:
+                feeds = self._feeds[game]
+                for key in list(feeds):
+                    if key[0] not in registry.data:
+                        del feeds[key]
             return registry.data if registry.data and not registry.failed else ()
 
     def leagues(self, game: GameId) -> dict[str, Any]:
@@ -227,6 +306,68 @@ class EconomyService:
             "defaultLeague": ids[0] if ids else None,
             "leagues": list(ids),
         }
+
+    def _overview(
+        self, game: GameId, league: str, kind: str, category: str
+    ) -> _Feed[_Overview]:
+        with self._lists[game].lock:
+            feeds = self._feeds[game]
+            key = (league, category)
+            if key not in feeds:
+                feeds[key] = _Feed()
+            feed = feeds[key]
+        # A craft quote shares the Currency refresh with ordinary lookups,
+        # without queueing behind downloads of unrelated item categories.
+        with feed.lock:
+            feed.refresh(
+                PriceTable.overview_path(game, league, category),
+                partial(_index, game, kind, category, league),
+                1800 if game == "poe2" else 900,
+            )
+        return feed
+
+    def currency_rates(self, game: GameId, league: str | None = None) -> dict[str, Any]:
+        if game not in PROFILES:
+            raise ValueError("잘못된 게임입니다.")
+        if league is not None:
+            league = _field(league)
+        result: dict[str, Any] = {
+            "available": False,
+            "league": league,
+            "baseCurrency": "divine",
+            "ratesToDivine": {},
+            "source": "poe.ninja",
+            "checkedAtUnix": None,
+            "sourceUpdatedAtUnix": None,
+            "stale": False,
+        }
+        leagues = self._league_ids(game)
+        if not leagues:
+            return result
+        league = league or leagues[0]
+        if league not in leagues:
+            return result
+        feed = self._overview(game, league, "exchange", "Currency")
+        result.update(
+            league=league,
+            checkedAtUnix=feed.checked_at,
+            sourceUpdatedAtUnix=feed.source_updated_at,
+        )
+        if feed.data is None or feed.checked_at is None:
+            return result
+        now = time()
+        if (
+            feed.failed
+            or now - feed.checked_at > 86400
+            or (
+                feed.source_updated_at is not None
+                and now - feed.source_updated_at > _STALE_AFTER
+            )
+        ):
+            return {**result, "stale": True}
+        if len(feed.data.rates) < 2:
+            return result
+        return {**result, "available": True, "ratesToDivine": feed.data.rates.copy()}
 
     def lookup(
         self,
@@ -285,10 +426,6 @@ class EconomyService:
             leagues = self._league_ids(game)
             if not leagues:
                 return {**result, "warning": _UNAVAILABLE}
-            feeds = self._feeds[game]
-            for key in list(feeds):
-                if key[0] not in leagues:
-                    del feeds[key]
             league = league or leagues[0]
             if league not in leagues:
                 return {**result, "warning": "해당 리그의 시세를 제공하지 않습니다."}
@@ -296,16 +433,11 @@ class EconomyService:
             candidates = []
             interrupted = False
             for category in PriceTable.overview_categories(game, kind):
-                feed = feeds.setdefault((league, category), _Feed())
-                feed.refresh(
-                    PriceTable.overview_path(game, league, category),
-                    partial(_index, game, kind, category),
-                    1800 if game == "poe2" else 900,
-                )
+                feed = self._overview(game, league, kind, category)
                 if feed.data is None:
                     return {**result, "warning": _UNAVAILABLE}
                 interrupted |= feed.failed
-                for item in feed.data.get(canonical_name, ()):
+                for item in feed.data.by_name.get(canonical_name, ()):
                     # Unmarked observations can support only the ordinary lookup.
                     if (item["corrupted"] is True) != corrupted:
                         continue
