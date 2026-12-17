@@ -1194,6 +1194,55 @@ class WebSessionManager:
             with old.lock:
                 self._discard(old)
 
+    @contextmanager
+    def ephemeral_session(
+        self,
+        game: GameId,
+        load: Callable[[Engine], object],
+        *,
+        name: str = "Guide Capture",
+        preset: dict[str, Any] | None = None,
+    ) -> Iterator[tuple[WebSession, Engine, list[str]]]:
+        """저장소·사용자 빌드 한도를 건드리지 않는 임시 엔진 세션을 열어 캡처 후 즉시 반납한다."""
+        versions_stamp = _game_versions_stamp(game)
+        with self._acquire_engine(game) as (engine, install):
+            load(engine)
+            displaced: list[str] = []
+            if preset is not None:
+                changed = engine.select_preset(**preset)
+                displaced = [str(slot) for slot in changed["displaced"]]
+            saved_xml = engine.save_xml()
+            summary = _read_summary(engine)
+            stamp = _initial_tree_stamp(
+                game, str(summary["treeVersion"]), versions_stamp
+            )
+            if install != _installed_tree_files(game):
+                raise EngineError(_TREE_CHANGED)
+            session = WebSession(
+                session_id=f"ephemeral-{uuid4().hex}",
+                name=name,
+                game=game,
+                xml=saved_xml,
+                saved_tree_stamp=stamp,
+                engine=engine,
+                summary_cache=summary,
+                engine_tree_stamp=stamp,
+                engine_install=install,
+            )
+            failed = False
+            try:
+                yield session, engine, displaced
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                session.closed = True
+                session.engine = None
+                # 예외 경로는 _acquire_engine이 engine.close()를 수행하므로 정상 종료 시에만 반납한다.
+                if not failed:
+                    engine.close()
+                    self._worker_changed()
+
     def create_new(self, **seed: Unpack[_NewBuild]) -> WebSession:
         with self._opening_new(**seed) as (session, _):
             return session

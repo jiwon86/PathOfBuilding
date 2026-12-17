@@ -6,6 +6,7 @@ import {
   CheckSquare,
   Cloud,
   FolderOpen,
+  KeyRound,
   Link2,
   Loader2,
   LogOut,
@@ -24,6 +25,7 @@ import type { MyGuideSummary } from "../guides/types";
 import { useI18n } from "../i18n";
 import { copyTextToClipboard, formatRelativeTime } from "../sessionStorage";
 import type { AccountBuildEntry, AuthStatus, GameId } from "../types";
+import { AccountTokensPanel } from "./AccountTokensPanel";
 import { AscendancyPortraitBackdrop } from "./AscendancyPortraitBackdrop";
 import { GameBadge } from "./BrandPrimitives";
 
@@ -192,7 +194,9 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   const isJa = lang === "ja";
   const tr = (ko: string, en: string, ja: string) => (isKo ? ko : isJa ? ja : en);
   const { translateClass } = useGameI18n();
-  const [drawerTab, setDrawerTab] = useState<"builds" | "guides">("builds");
+  const [drawerTab, setDrawerTab] = useState<"builds" | "guides" | "tokens">("builds");
+  // API 토큰 탭에 방금 발급한 평문 토큰이 떠 있는 동안에는 배경 클릭으로 드로어가 닫히지 않게 한다.
+  const [tokenRevealPending, setTokenRevealPending] = useState(false);
   const [query, setQuery] = useState("");
   const [gameFilter, setGameFilter] = useState<"all" | GameId>("all");
   const [confirmDeleteSid, setConfirmDeleteSid] = useState<string | null>(null);
@@ -264,7 +268,9 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
     () =>
       drawerTab === "builds"
         ? filtered.map((b) => b.sessionId)
-        : filteredGuides.map((g) => g.guideId),
+        : drawerTab === "guides"
+          ? filteredGuides.map((g) => g.guideId)
+          : [],
     [drawerTab, filtered, filteredGuides],
   );
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
@@ -276,7 +282,9 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   const allVisibleSelected =
     visibleIds.length > 0 && selectedVisibleIds.length === visibleIds.length;
   const canBulkDeleteCurrentTab =
-    drawerTab === "builds" ? builds.length > 0 : Boolean(onDeleteGuide) && guides.length > 0;
+    drawerTab === "builds"
+      ? builds.length > 0
+      : drawerTab === "guides" && Boolean(onDeleteGuide) && guides.length > 0;
 
   if (!open || !auth.user) return null;
 
@@ -497,7 +505,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
       aria-modal="true"
       aria-label={t("내 계정 빌드", "My Account Builds")}
       onClick={() => {
-        if (!bulkDeleting) onClose();
+        if (!bulkDeleting && !tokenRevealPending) onClose();
       }}
     >
       <aside className="mybuilds-drawer" onClick={(e) => e.stopPropagation()}>
@@ -625,164 +633,180 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
             <span>{t("내 가이드", "My Guides")}</span>
             <span className="pill">{guides.length}</span>
           </button>
-        </div>
-
-        <div className="mybuilds-subhead">
-          <div className="mybuilds-quota">
-            {drawerTab === "builds" ? (
-              <>
-                <Cloud size={13} color="var(--gold)" />
-                <strong>{t("내 계정 빌드", "My Saved Builds")}</strong>
-                <span className="pill">
-                  {builds.length} / {auth.buildLimit}
-                </span>
-              </>
-            ) : (
-              <>
-                <ScrollText size={13} color="var(--gold)" />
-                <strong>{t("내 빌드 가이드", "My Build Guides")}</strong>
-                <span className="pill">{guides.length}</span>
-              </>
-            )}
-          </div>
           <button
             type="button"
-            className="topbar-icon-btn"
-            disabled={drawerTab === "builds" ? loading : guidesLoading}
-            onClick={drawerTab === "builds" ? onRefresh : onRefreshGuides ?? onRefresh}
-            title={t("목록 새로고침", "Refresh list")}
-            aria-label={t("목록 새로고침", "Refresh list")}
+            role="tab"
+            aria-selected={drawerTab === "tokens"}
+            className={`mybuilds-tab-btn ${drawerTab === "tokens" ? "is-active" : ""}`}
+            onClick={() => setDrawerTab("tokens")}
           >
-            <RefreshCw
-              size={13}
-              className={(drawerTab === "builds" ? loading : guidesLoading) ? "spin" : undefined}
-            />
+            <KeyRound size={13} />
+            <span>{tr("API 토큰", "API Tokens", "APIトークン")}</span>
           </button>
         </div>
 
-        <div className="mybuilds-filters">
-          <div className="mybuilds-search">
-            <Search size={13} />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t("빌드 이름·전직 검색", "Search build name or ascendancy")}
-            />
-          </div>
-          <div className="mybuilds-game-tabs" role="tablist">
-            {(["all", "poe2", "poe1"] as const).map((g) => (
-              <button
-                key={g}
-                type="button"
-                role="tab"
-                aria-selected={gameFilter === g}
-                className={`btn btn-sm ${gameFilter === g ? "btn-gold" : ""}`}
-                onClick={() => setGameFilter(g)}
-              >
-                {g === "all" ? t("전체", "All") : g === "poe2" ? "PoE 2" : "PoE 1"}
-              </button>
-            ))}
-            {canBulkDeleteCurrentTab && (
-              <button
-                type="button"
-                className={`btn btn-sm mybuilds-select-toggle ${selectMode ? "is-active" : ""}`}
-                disabled={bulkDeleting}
-                aria-pressed={selectMode}
-                onClick={toggleSelectMode}
-              >
-                {selectMode ? <X size={12} /> : <CheckSquare size={12} />}
-                <span>
-                  {selectMode
-                    ? tr("선택 취소", "Cancel", "選択解除")
-                    : tr("선택 삭제", "Select", "複数削除")}
-                </span>
-              </button>
-            )}
-          </div>
-          {selectMode && (
-            <div className="mybuilds-bulk-bar" role="region" aria-label={tr("다건 선택 삭제", "Bulk delete", "複数選択削除")}>
-              <button
-                type="button"
-                className="btn btn-sm mybuilds-bulk-all-btn"
-                disabled={bulkDeleting || visibleIds.length === 0}
-                onClick={toggleSelectAllVisible}
-              >
-                {allVisibleSelected ? <CheckSquare size={12} /> : <Square size={12} />}
-                <span>
-                  {allVisibleSelected
-                    ? tr("전체 해제", "Unselect all", "すべて解除")
-                    : tr("전체 선택", "Select all", "すべて選択")}
-                </span>
-                <span className="mybuilds-bulk-count">
-                  {selectedVisibleIds.length}/{visibleIds.length}
-                </span>
-              </button>
-              <div className="mybuilds-bulk-actions">
-                {bulkDeleting ? (
-                  <span className="mybuilds-bulk-progress">
-                    <Loader2 size={12} className="spin" />
-                    <span>
-                      {tr(
-                        `삭제 중 (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
-                        `Deleting (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
-                        `削除中 (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
-                      )}
+        {drawerTab !== "tokens" && (
+          <>
+            <div className="mybuilds-subhead">
+              <div className="mybuilds-quota">
+                {drawerTab === "builds" ? (
+                  <>
+                    <Cloud size={13} color="var(--gold)" />
+                    <strong>{t("내 계정 빌드", "My Saved Builds")}</strong>
+                    <span className="pill">
+                      {builds.length} / {auth.buildLimit}
                     </span>
-                  </span>
-                ) : confirmBulkDelete ? (
-                  <div className="mybuilds-confirm-del">
-                    <button
-                      type="button"
-                      className="btn btn-sm mybuilds-del-yes"
-                      disabled={selectedVisibleIds.length === 0}
-                      onClick={() => void handleConfirmBulkDelete()}
-                    >
-                      {tr(
-                        `${selectedVisibleIds.length}개 정말 삭제`,
-                        `Delete ${selectedVisibleIds.length}`,
-                        `${selectedVisibleIds.length}件を削除`,
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => setConfirmBulkDelete(false)}
-                    >
-                      {tr("취소", "Cancel", "キャンセル")}
-                    </button>
-                  </div>
+                  </>
                 ) : (
+                  <>
+                    <ScrollText size={13} color="var(--gold)" />
+                    <strong>{t("내 빌드 가이드", "My Build Guides")}</strong>
+                    <span className="pill">{guides.length}</span>
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                className="topbar-icon-btn"
+                disabled={drawerTab === "builds" ? loading : guidesLoading}
+                onClick={drawerTab === "builds" ? onRefresh : onRefreshGuides ?? onRefresh}
+                title={t("목록 새로고침", "Refresh list")}
+                aria-label={t("목록 새로고침", "Refresh list")}
+              >
+                <RefreshCw
+                  size={13}
+                  className={(drawerTab === "builds" ? loading : guidesLoading) ? "spin" : undefined}
+                />
+              </button>
+            </div>
+
+            <div className="mybuilds-filters">
+              <div className="mybuilds-search">
+                <Search size={13} />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t("빌드 이름·전직 검색", "Search build name or ascendancy")}
+                />
+              </div>
+              <div className="mybuilds-game-tabs" role="tablist">
+                {(["all", "poe2", "poe1"] as const).map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    role="tab"
+                    aria-selected={gameFilter === g}
+                    className={`btn btn-sm ${gameFilter === g ? "btn-gold" : ""}`}
+                    onClick={() => setGameFilter(g)}
+                  >
+                    {g === "all" ? t("전체", "All") : g === "poe2" ? "PoE 2" : "PoE 1"}
+                  </button>
+                ))}
+                {canBulkDeleteCurrentTab && (
                   <button
                     type="button"
-                    className="btn btn-sm mybuilds-del-yes"
-                    disabled={selectedVisibleIds.length === 0}
-                    onClick={() => setConfirmBulkDelete(true)}
+                    className={`btn btn-sm mybuilds-select-toggle ${selectMode ? "is-active" : ""}`}
+                    disabled={bulkDeleting}
+                    aria-pressed={selectMode}
+                    onClick={toggleSelectMode}
                   >
-                    <Trash2 size={12} />
+                    {selectMode ? <X size={12} /> : <CheckSquare size={12} />}
                     <span>
-                      {selectedVisibleIds.length > 0
-                        ? tr(
-                            `${selectedVisibleIds.length}개 삭제`,
-                            `Delete (${selectedVisibleIds.length})`,
-                            `${selectedVisibleIds.length}件削除`,
-                          )
-                        : tr("삭제", "Delete", "削除")}
+                      {selectMode
+                        ? tr("선택 취소", "Cancel", "選択解除")
+                        : tr("선택 삭제", "Select", "複数削除")}
                     </span>
                   </button>
                 )}
               </div>
+              {selectMode && (
+                <div className="mybuilds-bulk-bar" role="region" aria-label={tr("다건 선택 삭제", "Bulk delete", "複数選択削除")}>
+                  <button
+                    type="button"
+                    className="btn btn-sm mybuilds-bulk-all-btn"
+                    disabled={bulkDeleting || visibleIds.length === 0}
+                    onClick={toggleSelectAllVisible}
+                  >
+                    {allVisibleSelected ? <CheckSquare size={12} /> : <Square size={12} />}
+                    <span>
+                      {allVisibleSelected
+                        ? tr("전체 해제", "Unselect all", "すべて解除")
+                        : tr("전체 선택", "Select all", "すべて選択")}
+                    </span>
+                    <span className="mybuilds-bulk-count">
+                      {selectedVisibleIds.length}/{visibleIds.length}
+                    </span>
+                  </button>
+                  <div className="mybuilds-bulk-actions">
+                    {bulkDeleting ? (
+                      <span className="mybuilds-bulk-progress">
+                        <Loader2 size={12} className="spin" />
+                        <span>
+                          {tr(
+                            `삭제 중 (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
+                            `Deleting (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
+                            `削除中 (${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? 0})…`,
+                          )}
+                        </span>
+                      </span>
+                    ) : confirmBulkDelete ? (
+                      <div className="mybuilds-confirm-del">
+                        <button
+                          type="button"
+                          className="btn btn-sm mybuilds-del-yes"
+                          disabled={selectedVisibleIds.length === 0}
+                          onClick={() => void handleConfirmBulkDelete()}
+                        >
+                          {tr(
+                            `${selectedVisibleIds.length}개 정말 삭제`,
+                            `Delete ${selectedVisibleIds.length}`,
+                            `${selectedVisibleIds.length}件を削除`,
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setConfirmBulkDelete(false)}
+                        >
+                          {tr("취소", "Cancel", "キャンセル")}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm mybuilds-del-yes"
+                        disabled={selectedVisibleIds.length === 0}
+                        onClick={() => setConfirmBulkDelete(true)}
+                      >
+                        <Trash2 size={12} />
+                        <span>
+                          {selectedVisibleIds.length > 0
+                            ? tr(
+                                `${selectedVisibleIds.length}개 삭제`,
+                                `Delete (${selectedVisibleIds.length})`,
+                                `${selectedVisibleIds.length}件削除`,
+                              )
+                            : tr("삭제", "Delete", "削除")}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {selectMode && bulkError && (
+                <div className="mybuilds-bulk-error" role="alert">
+                  {bulkError}
+                </div>
+              )}
             </div>
-          )}
-          {selectMode && bulkError && (
-            <div className="mybuilds-bulk-error" role="alert">
-              {bulkError}
-            </div>
-          )}
-        </div>
+          </>
+        )}
 
         <div className="mybuilds-list">
-          {drawerTab === "guides" ? (
+          {drawerTab === "tokens" ? (
+            <AccountTokensPanel onRevealChange={setTokenRevealPending} />
+          ) : drawerTab === "guides" ? (
             guidesLoading && guides.length === 0 ? (
               <div className="mybuilds-empty">
                 <Loader2 size={20} className="spin" color="var(--gold)" />

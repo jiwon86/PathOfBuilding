@@ -94,6 +94,16 @@ class GuideLimitExceeded(RuntimeError):
     """작성자별 가이드 수나 단계 수 상한에 걸렸다(HTTP 409)."""
 
 
+class GuideDraftConflict(RuntimeError):
+    """클라이언트가 기대한 초안 리비전과 저장소의 현재 draft_rev가 어긋났다(HTTP 409)."""
+
+    def __init__(self, current_draft_rev: int) -> None:
+        super().__init__(
+            f"다른 곳에서 가이드가 수정되었습니다(현재 리비전 {current_draft_rev}). 최신 초안을 다시 불러온 뒤 시도하세요."
+        )
+        self.current_draft_rev = current_draft_rev
+
+
 class GuidePublishError(ValueError):
     """발행 조건(제목·스냅샷·링크)을 채우지 못했다(HTTP 422). code로 원인을 구분한다."""
 
@@ -956,19 +966,25 @@ class GuidesStore:
 
     # -- 읽기 ---------------------------------------------------------------
 
-    def get_guide(
-        self, guide_id: str, *, include_documents: bool = False
+    @staticmethod
+    def _fetch_guide(
+        db: sqlite3.Connection, guide_id: str, *, include_documents: bool = False
     ) -> GuideRecord | None:
         columns = _LIGHT_COLUMNS + (
             ", draft_json, published_json" if include_documents else ""
         )
-        with self._read() as db:
-            row = db.execute(
-                f"SELECT {columns} FROM guides WHERE guide_id = ?", (guide_id,)
-            ).fetchone()
+        row = db.execute(
+            f"SELECT {columns} FROM guides WHERE guide_id = ?", (guide_id,)
+        ).fetchone()
         if row is None:
             return None
         return _record_from_row(row, with_documents=include_documents)
+
+    def get_guide(
+        self, guide_id: str, *, include_documents: bool = False
+    ) -> GuideRecord | None:
+        with self._read() as db:
+            return self._fetch_guide(db, guide_id, include_documents=include_documents)
 
     def get_guide_for_reader(
         self, guide_id: str, *, viewer_user_id: str | None
@@ -1272,22 +1288,33 @@ class GuidesStore:
                 " VALUES (?, ?, 0, ?, ?)",
                 [(guide_id, sid, xml, ts) for sid, xml in sorted(stage_xml.items())],
             )
-        created = self.get_guide(guide_id, include_documents=True)
+            created = self._fetch_guide(db, guide_id, include_documents=True)
         assert created is not None
         return created
 
+    @staticmethod
+    def _assert_draft_rev(actual: int, expected: int | None) -> None:
+        if expected is not None and actual != expected:
+            raise GuideDraftConflict(actual)
+
     def save_draft(
-        self, guide_id: str, raw_document: Any, *, now: float | None = None
+        self,
+        guide_id: str,
+        raw_document: Any,
+        *,
+        expected_draft_rev: int | None = None,
+        now: float | None = None,
     ) -> GuideRecord:
         """클라이언트 문서를 서버 스냅샷 기준으로 정규화해 초안으로 저장한다."""
         ts = time.time() if now is None else now
         with self._write() as db:
             previous, draft_rev = self._load_draft(db, guide_id)
+            self._assert_draft_rev(draft_rev, expected_draft_rev)
             draft = normalize_guide_document(
                 raw_document, snapshots=previous.get("snapshots") or {}
             )
             self._store_draft(db, guide_id, draft, previous, draft_rev, ts)
-        saved = self.get_guide(guide_id, include_documents=True)
+            saved = self._fetch_guide(db, guide_id, include_documents=True)
         assert saved is not None
         return saved
 
@@ -1299,6 +1326,7 @@ class GuidesStore:
         snapshot: dict[str, Any],
         xml_text: str,
         stage_title: str,
+        expected_draft_rev: int | None = None,
         now: float | None = None,
     ) -> GuideRecord:
         """캡처한 스냅샷을 단계에 붙인다. 없는 단계는 끝에 새로 만들고, 이전 스냅샷은 초안에서 뺀다."""
@@ -1312,6 +1340,7 @@ class GuidesStore:
         ts = time.time() if now is None else now
         with self._write() as db:
             previous, draft_rev = self._load_draft(db, guide_id)
+            self._assert_draft_rev(draft_rev, expected_draft_rev)
             draft = json.loads(_dumps(previous))
             stages: list[dict[str, Any]] = draft["stages"]
             stage = next((s for s in stages if s["stageId"] == stage_id), None)
@@ -1339,7 +1368,7 @@ class GuidesStore:
                 (guide_id, snapshot_id, xml_text, ts),
             )
             self._store_draft(db, guide_id, draft, previous, draft_rev, ts)
-        saved = self.get_guide(guide_id, include_documents=True)
+            saved = self._fetch_guide(db, guide_id, include_documents=True)
         assert saved is not None
         return saved
 
@@ -1349,6 +1378,7 @@ class GuidesStore:
         *,
         visibility: str,
         check: Callable[[dict[str, Any]], None],
+        expected_draft_rev: int | None = None,
         now: float | None = None,
     ) -> GuideRecord:
         """초안을 발행본으로 올린다. check(초안)는 같은 트랜잭션 안에서 발행 조건을 검사하고,
@@ -1358,6 +1388,7 @@ class GuidesStore:
         ts = time.time() if now is None else now
         with self._write() as db:
             draft, draft_rev = self._load_draft(db, guide_id)
+            self._assert_draft_rev(draft_rev, expected_draft_rev)
             check(draft)
             snapshot_ids = sorted(draft.get("snapshots") or {})
             db.execute(
@@ -1406,20 +1437,22 @@ class GuidesStore:
                     guide_id,
                 ),
             )
-        published = self.get_guide(guide_id, include_documents=True)
+            published = self._fetch_guide(db, guide_id, include_documents=True)
         assert published is not None
         return published
 
-    def unpublish(self, guide_id: str) -> GuideRecord:
+    def unpublish(
+        self, guide_id: str, *, expected_draft_rev: int | None = None
+    ) -> GuideRecord:
         """공개를 내린다. 발행본은 남겨 다시 발행하거나 작성자가 볼 수 있게 한다."""
         with self._write() as db:
-            updated = db.execute(
+            _, draft_rev = self._load_draft(db, guide_id)
+            self._assert_draft_rev(draft_rev, expected_draft_rev)
+            db.execute(
                 "UPDATE guides SET visibility = 'draft' WHERE guide_id = ?",
                 (guide_id,),
-            ).rowcount
-        if not updated:
-            raise GuideNotFound(f"가이드를 찾을 수 없습니다: {guide_id}")
-        record = self.get_guide(guide_id, include_documents=True)
+            )
+            record = self._fetch_guide(db, guide_id, include_documents=True)
         assert record is not None
         return record
 

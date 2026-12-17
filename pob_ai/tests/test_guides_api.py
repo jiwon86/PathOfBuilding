@@ -1664,3 +1664,202 @@ def test_source_credit_urls_and_listing_roundtrip(
         )
         assert bad_resp.status_code == 422
         assert bad_resp.json()["field"] == "sourceUrl"
+
+
+def test_guide_pat_bearer_pob_input_capture_validate_and_draft_rev(
+    tmp_path: Path, db_bundle_dir: Path
+) -> None:
+    """PAT Bearer 인증·임시 엔진 pobInput 캡처·validate·expectedDraftRev·보안 차단을 검증한다."""
+    from pob_ai.engine import Engine
+    from pob_ai.web.auth_store import AuthStore
+
+    with Engine(game="poe1") as eng:
+        eng.new_build("Witch")
+        real_poe1_xml = eng.save_xml()
+
+    app = _app(tmp_path, db_bundle_dir, engine=True)
+    with TestClient(app) as browser:
+        alice_id = _login(browser, "code-alice")
+        tok_res = browser.post(
+            "/api/me/api-tokens",
+            json={"name": "MCP Guide Bot", "expiresInDays": 30},
+            headers={"Origin": "http://testserver"},
+        )
+        assert tok_res.status_code == 201, tok_res.text
+        pat = tok_res.json()["token"]
+        pat_headers = {"Authorization": f"Bearer {pat}"}
+
+        # 1) RFC 6750: 잘못된 Authorization 헤더는 로그인 쿠키가 있어도 쿠키로 폴백하지 않고 401!
+        bad_auth = browser.get(
+            "/api/me/guides", headers={"Authorization": "Bearer pob_pat_invalid_token_value"}
+        )
+        assert bad_auth.status_code == 401
+        assert bad_auth.json()["code"] == "invalid_token"
+        assert "Bearer" in bad_auth.headers.get("www-authenticate", "")
+
+    # 2) 쿠키 없는 비브라우저 클라이언트에서 PAT만으로 생성 → pobInput 캡처 → 검수 → 발행 → 비공개 전환
+    with TestClient(app) as mcp:
+        created = mcp.post(
+            "/api/guides",
+            json={"game": "poe1", "title": ""},
+            headers=pat_headers,
+        )
+        assert created.status_code == 201, created.text
+        gid = created.json()["guideId"]
+        rev1 = created.json()["guide"]["draftRev"]
+        assert rev1 == 1
+
+        # 미완성 초안 사전 검수(/validate)
+        val0 = mcp.post(f"/api/guides/{gid}/validate", headers=pat_headers)
+        assert val0.status_code == 200, val0.text
+        assert val0.json() == {
+            "valid": False,
+            "missingTitle": True,
+            "missingSnapshot": True,
+            "brokenLinks": [],
+            "draftRev": rev1,
+        }
+
+        # pobInput 입력 상호배타/단일키 검증
+        for bad_capture in (
+            {"stageId": "s1"},
+            {"stageId": "s1", "sessionId": "abcdefgh", "pobInput": {"xml": _SAMPLE_XML}},
+            {"stageId": "s1", "pobInput": {}},
+            {"stageId": "s1", "pobInput": {"xml": _SAMPLE_XML, "code": "abc"}},
+            {"stageId": "s1", "pobInput": {"xml": "   "}},
+        ):
+            r = mcp.post(
+                f"/api/guides/{gid}/capture-stage",
+                json=bad_capture,
+                headers=pat_headers,
+            )
+            assert r.status_code == 422, f"{bad_capture} -> {r.status_code} {r.text}"
+
+        # pobInput.xml 로 임시 엔진 캡처(유저 저장 빌드 한도를 소모하지 않아야 함!)
+        cap = mcp.post(
+            f"/api/guides/{gid}/capture-stage",
+            json={
+                "stageId": "endgame",
+                "presetLabel": "Endgame",
+                "expectedDraftRev": rev1,
+                "pobInput": {"xml": real_poe1_xml},
+            },
+            headers=pat_headers,
+        )
+        assert cap.status_code == 200, cap.text
+        cap_body = cap.json()
+        rev2 = cap_body["guide"]["draftRev"]
+        assert rev2 == rev1 + 1
+        snap = cap_body["snapshot"]
+        assert snap["game"] == "poe1" and snap["presetLabel"] == "Endgame"
+
+        # 작성자 PAT로 초안 트리 레이아웃도 정상 조회
+        layout_res = mcp.get(
+            f"/api/guides/{gid}/tree-layout/{snap['treeVersion']}",
+            headers=pat_headers,
+        )
+        assert layout_res.status_code == 200
+
+        # 깨진 링크 저장 후 /validate 가 정확한 brokenLinks 를 돌려주는지 확인 + expectedDraftRev 409 검증
+        draft_doc = cap_body["guide"]["draftDocument"]
+        stale = mcp.put(
+            f"/api/guides/{gid}/draft",
+            json={"document": {**draft_doc, "title": "Stale"}, "expectedDraftRev": rev1},
+            headers=pat_headers,
+        )
+        assert stale.status_code == 409
+        assert stale.json()["code"] == "draft_conflict"
+        assert stale.json()["currentDraftRev"] == rev2
+
+        saved_broken = mcp.put(
+            f"/api/guides/{gid}/draft",
+            json={
+                "document": {
+                    **draft_doc,
+                    "title": "MCP Guide",
+                    "overview": "[[item:no-such-item-id]]",
+                },
+                "expectedDraftRev": rev2,
+            },
+            headers=pat_headers,
+        )
+        assert saved_broken.status_code == 200, saved_broken.text
+        rev3 = saved_broken.json()["draftRev"]
+        assert rev3 == rev2 + 1
+
+        val_broken = mcp.post(f"/api/guides/{gid}/validate", headers=pat_headers)
+        assert val_broken.status_code == 200
+        vb = val_broken.json()
+        assert vb["valid"] is False and vb["missingTitle"] is False and vb["missingSnapshot"] is False
+        assert len(vb["brokenLinks"]) == 1 and vb["brokenLinks"][0]["target"] == "no-such-item-id"
+
+        # 링크 수정 후 /validate 통과 → unlisted 발행 → draft 로 내리기
+        saved_ok = mcp.put(
+            f"/api/guides/{gid}/draft",
+            json={
+                "document": {
+                    **saved_broken.json()["guide"]["draftDocument"],
+                    "overview": "정상 본문",
+                },
+                "expectedDraftRev": rev3,
+            },
+            headers=pat_headers,
+        )
+        assert saved_ok.status_code == 200
+        rev4 = saved_ok.json()["draftRev"]
+        assert mcp.post(f"/api/guides/{gid}/validate", headers=pat_headers).json()["valid"] is True
+
+        pub = mcp.post(
+            f"/api/guides/{gid}/publish",
+            json={"visibility": "unlisted", "expectedDraftRev": rev4},
+            headers=pat_headers,
+        )
+        assert pub.status_code == 200 and pub.json()["guide"]["visibility"] == "unlisted"
+
+        mine = mcp.get("/api/me/guides", headers=pat_headers).json()["items"]
+        assert len(mine) == 1 and mine[0]["guideId"] == gid and mine[0]["draftRev"] == rev4
+
+        # 3) PAT 금지 경로(삭제·추천·Fork)는 403 cookie_auth_required 로 차단
+        assert (
+            mcp.delete(f"/api/guides/{gid}", headers=pat_headers).json()["code"]
+            == "cookie_auth_required"
+        )
+        assert (
+            mcp.post(f"/api/guides/{gid}/like", headers=pat_headers).json()["code"]
+            == "cookie_auth_required"
+        )
+        assert (
+            mcp.post(
+                f"/api/guides/{gid}/stages/endgame/fork", headers=pat_headers
+            ).json()["code"]
+            == "cookie_auth_required"
+        )
+
+        unpub = mcp.post(
+            f"/api/guides/{gid}/unpublish",
+            json={"expectedDraftRev": rev4},
+            headers=pat_headers,
+        )
+        assert unpub.status_code == 200 and unpub.json()["guide"]["visibility"] == "draft"
+
+        # 4) 스코프 부족(403 insufficient_scope) 및 계정 정지(403 account_suspended) 차단 확인
+        auth_store = AuthStore(tmp_path / "sessions")
+        read_only_pat, _ = auth_store.create_personal_token(
+            alice_id, name="Wrong Scope", scopes=("guides:read",)
+        )
+        wrong_scope = mcp.get(
+            "/api/me/guides", headers={"Authorization": f"Bearer {read_only_pat}"}
+        )
+        assert wrong_scope.status_code == 403
+        assert wrong_scope.json()["code"] == "insufficient_scope"
+
+        auth_store.admin_update_user(alice_id, status="suspended", suspended_reason="test")
+        suspended = mcp.get("/api/me/guides", headers=pat_headers)
+        assert suspended.status_code == 403
+        assert suspended.json()["code"] == "account_suspended"
+
+    # 5) 임시 캡처 후에도 사용자 저장 빌드 목록에 유령 빌드가 남지 않았는지 확인
+    auth_store.admin_update_user(alice_id, status="active")
+    with TestClient(app) as browser2:
+        _login(browser2, "code-alice")
+        assert browser2.get("/api/me/builds").json()["builds"] == []

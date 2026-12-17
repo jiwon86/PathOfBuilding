@@ -14,7 +14,16 @@ from pob_ai.ladder import Corpus, PoeNinja
 from ..builds import BuildSessions
 from ..gamedata import GameData
 from ..toolbox import Tool, Toolbox
-from . import companion, inspection, lookup, presets, searching, setup, validation
+from . import (
+    companion,
+    guides,
+    inspection,
+    lookup,
+    presets,
+    searching,
+    setup,
+    validation,
+)
 from .common import Context
 
 
@@ -82,6 +91,7 @@ def create_toolbox(
                 inspection,
                 validation,
                 companion,
+                guides,
             )
             for tool in module.tools(context)
         ],

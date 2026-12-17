@@ -13395,6 +13395,9 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 }
 .mybuilds-tab-btn {
   flex: 1;
+  min-width: 0;
+  padding: 0 6px;
+  white-space: nowrap;
   height: 30px;
   border-radius: 4px;
   border: 1px solid rgba(132, 112, 78, 0.25);
@@ -13412,6 +13415,16 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
   border-color: rgba(214, 182, 124, 0.56);
   background: rgba(200, 165, 103, 0.18);
   color: #f2d9a2;
+}
+/* 탭이 3개라 좁은 화면에서는 줄바꿈 대신 라벨을 말줄임한다. 아이콘과 개수 배지는 줄이지 않는다. */
+.mybuilds-tab-btn > span:not(.pill) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mybuilds-tab-btn > svg,
+.mybuilds-tab-btn > .pill {
+  flex-shrink: 0;
 }
 .mybuilds-guide-status {
   display: inline-flex;
@@ -14124,6 +14137,192 @@ body:has(.sin-companion-anchor:not(.is-open):not(.is-dragging)) .skills-board-st
 .mybuilds-del-yes:disabled {
   opacity: 0.42;
   cursor: not-allowed;
+}
+
+/* 내 계정 드로어 API 토큰 탭 (개인 접근 토큰 발급·목록·폐기) */
+.account-tokens {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.account-tokens-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.account-tokens-intro {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.account-tokens-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.account-tokens-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.account-tokens-name {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.account-tokens-expiry {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.account-tokens-note {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #f3d284;
+}
+
+.account-tokens-error {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #ffb4b4;
+}
+
+/* 발급 직후 한 번만 보이는 평문 토큰 영역 */
+.account-tokens-reveal {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgba(212, 155, 56, 0.55);
+  border-radius: 6px;
+  background: rgba(212, 155, 56, 0.1);
+}
+
+.account-tokens-reveal-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: #f3d284;
+}
+
+.account-tokens-reveal-head strong {
+  overflow-wrap: anywhere;
+}
+
+.account-tokens-warning {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.account-tokens-secret-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.account-tokens-secret {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+}
+
+.account-tokens-env-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.account-tokens-env {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: #0d0c11;
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.account-tokens-dismiss {
+  align-self: flex-end;
+}
+
+.account-tokens-item.is-expired {
+  opacity: 0.72;
+}
+
+.account-tokens-item-main {
+  position: relative;
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.account-tokens-state {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.account-tokens-state.is-active {
+  background: rgba(110, 196, 126, 0.16);
+  border: 1px solid rgba(110, 196, 126, 0.42);
+  color: #9be8aa;
+}
+
+.account-tokens-state.is-expired {
+  background: rgba(196, 59, 59, 0.14);
+  border: 1px solid rgba(224, 92, 92, 0.42);
+  color: #ffb4b4;
+}
+
+.account-tokens-prefix {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.account-tokens-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.account-tokens-scope {
+  padding: 1px 6px;
+  border: 1px solid rgba(132, 112, 78, 0.35);
+  border-radius: 3px;
+  background: rgba(200, 165, 103, 0.08);
+  color: #d8c7a3;
+  font-size: 10.5px;
 }
 
 /* 지연 로딩 라우트 전환 스피너 및 최상위 ErrorBoundary 복구 화면 */

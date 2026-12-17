@@ -16,6 +16,9 @@ and what a model is told about them, and serves them over the Model Context Prot
 | `tools/improve.py` | Translating the upgrade budget and publishing both codes before updating the session. |
 | `tools/ideas.py` | The agent's idea input, comparison of both finished builds and paired share code export. |
 | `tools/inspection.py` | Build reports, compact diagnosis, stats, comparisons, and exports. |
+| `tools/guides.py` | Guide draft edits, validation, publishing, and the author's list. |
+| `guide_client.py` | HTTP transport for guide operations and public catalogue reads. |
+| `guide_entities.py`, `leveling.py` | Guide links in three languages and verified leveling stages on temporary engines. |
 | `tools/validation.py` | Judging a build (`pob_ai.validate`), and real characters to set it next to (`pob_ai.ladder`). |
 | `tools/companion.py` | Starting a two-character Luminary job and publishing the resulting PoB codes with their shared report. |
 | `tools/common.py` | The context the tools share and schema helpers. |
@@ -101,6 +104,28 @@ so the dependency range is `mcp>=1.27,<2`.
 
 ## Using it
 
+### Guides
+
+Set `POB_AGENT_URL` to the site origin (HTTPS, or HTTP on loopback) and
+`POB_AGENT_API_KEY` to a personal token with `guides:write` in the server environment.
+Never put the token in prompts or tool inputs. Public catalogue reads and external PoB
+links do not receive it. Install `pob_ai/web/requirements.txt` for the local web data
+readers and external build URL support.
+
+- `resolve_guide_entities` looks up item, gem, socketable and versioned passive links.
+  Verify the returned candidates before inserting an ambiguous match.
+- `derive_leveling_stage` uses a temporary engine. A no-refund result requires verified
+  containment of the previous allocation in the stage and the stage in the final tree.
+  Review equipment, gem and requirement warnings separately.
+- `list_my_guides`, `upsert_guide_draft` and `patch_guide_sections` use the author's draft.
+  Captures persist individually. After a failure inspect the returned guide ID and
+  completed steps before resuming. Preserve existing snapshot references and stop on
+  revision conflicts.
+- `audit_guide_quality` checks the draft without publishing. Use `publish_guide` or
+  patch with `republish` only when requested. Visibility `draft` withdraws the published copy.
+
+### Running the server and toolbox
+
 `.mcp.json` in the repository root registers the server for Claude Code as `pob-ai`. A new session
 asks once whether to use it. The tools then appear as `mcp__pob-ai__<name>`, and
 `/mcp__pob-ai__design_build <request>` starts a design.
@@ -138,7 +163,7 @@ the candidates.
 - A build lives as long as the server process. `export_build` is how it is kept.
 - A search cannot be paused or cancelled, only ended by `discard_build`.
 - Supports, uniques and passives can be ruled out; item bases and modifiers of rares cannot.
-- `import_character` is the only tool that uses the network: one request to poe.ninja per
+- `import_character` makes one request to poe.ninja per
   character. Which characters exist it cannot ask; the model needs a browser or the user for that.
 - `validate_build` compares with characters whose main skill has the same name, as many as were
   imported. A model that imports three characters from the top of a ladder compares with those.

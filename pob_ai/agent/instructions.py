@@ -53,6 +53,7 @@ synthesize_synergies measures interacting pieces on the loaded build. Pass a ret
 goal to run_portfolio to compare 2–5 hypotheses from the same seed. Poll search_status for finalists \
 and share codes. The search pays for paths to large clusters. Specify other clusters and influenced crafts.
 run_ascendancy_matrix rebuilds each class from zero with only the selected core. Poll search_status for all scouts and finalist codes.
+resolve_guide_entities finds guide links. derive_leveling_stage copies the build. upsert_guide_draft saves privately. audit_guide_quality checks it. Publishing or republishing needs explicit user approval.
 """
 
 #: The prompt behind the `design_build` command of the MCP server.

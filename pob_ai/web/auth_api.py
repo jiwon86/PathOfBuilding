@@ -22,9 +22,11 @@ from starlette.routing import Route
 
 from .auth_store import (
     AUTH_SESSION_LIFETIME_SECONDS,
+    MAX_ACTIVE_PATS_PER_USER,
     OAUTH_STATE_LIFETIME_SECONDS,
     AuthStore,
     OAuthStateRecord,
+    PersonalTokenLimitExceeded,
     UserRecord,
 )
 from .desktop_consent import desktop_consent_page
@@ -39,6 +41,8 @@ _DESKTOP_TICKET_COOKIE = "pob_desktop_redeem"
 _DESKTOP_REDEEM = "/api/auth/desktop/redeem"
 _OAUTH_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+_PAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,40}$")
+_NO_STORE_COOKIE = {"Cache-Control": "no-store", "Vary": "Cookie"}
 _GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
@@ -266,6 +270,69 @@ class GoogleAuthController:
         if token is None:
             return None
         return await asyncio.to_thread(self.store.get_user_by_token, token)
+
+    @staticmethod
+    def has_authorization_header(request: Request) -> bool:
+        """요청에 Authorization 헤더가 하나라도 포함되어 있는지 반환한다."""
+        return bool(request.headers.getlist("authorization"))
+
+    async def resolve_bearer_pat(
+        self, request: Request, *, required_scope: str | None = None
+    ) -> UserRecord | JSONResponse | None:
+        """Authorization: Bearer 개인 API 토큰을 RFC 6750 규칙으로 검증한다.
+
+        - Authorization 헤더가 없으면 None을 반환한다(호출부가 쿠키 인증으로 진행).
+        - Authorization 헤더가 하나라도 있으면 쿠키로 절대 폴백하지 않고
+          유효하지 않을 때 401/403 응답을 즉시 반환한다.
+        """
+        headers = request.headers.getlist("authorization")
+        if not headers:
+            return None
+
+        def _unauthorized(message: str = "유효하지 않거나 만료된 API 토큰입니다") -> JSONResponse:
+            return JSONResponse(
+                {"error": message, "code": "invalid_token"},
+                status_code=401,
+                headers={
+                    "WWW-Authenticate": 'Bearer realm="pob-agent", error="invalid_token"',
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        if len(headers) != 1:
+            return _unauthorized()
+        scheme, sep, raw_token = headers[0].strip().partition(" ")
+        raw_token = raw_token.strip()
+        if not sep or scheme.lower() != "bearer" or not raw_token:
+            return _unauthorized()
+
+        verified = await asyncio.to_thread(self.store.verify_personal_token, raw_token)
+        if verified is None:
+            return _unauthorized()
+        if verified.user.status != "active":
+            return JSONResponse(
+                {
+                    "error": "정지된 계정은 API 토큰을 사용할 수 없습니다",
+                    "code": "account_suspended",
+                },
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+        if required_scope and required_scope not in verified.token.scopes:
+            return JSONResponse(
+                {
+                    "error": f"이 작업에 필요한 토큰 권한({required_scope})이 없습니다",
+                    "code": "insufficient_scope",
+                },
+                status_code=403,
+                headers={
+                    "WWW-Authenticate": (
+                        f'Bearer realm="pob-agent", error="insufficient_scope", scope="{required_scope}"'
+                    ),
+                    "Cache-Control": "no-store",
+                },
+            )
+        return verified.user
 
     async def revoke_request_session(self, request: Request) -> bool:
         """요청 쿠키에 담긴 로그인 세션을 서버 저장소에서 무효화한다."""
@@ -571,6 +638,154 @@ class GoogleAuthController:
         self.clear_session_cookie(resp)
         return resp
 
+    async def _require_cookie_user_for_tokens(
+        self, request: Request, *, check_origin: bool
+    ) -> UserRecord | JSONResponse:
+        """API 토큰 관리 라우트 전용 인증: 쿠키 세션만 허용하며 Bearer PAT는 무조건 차단한다."""
+        if self.has_authorization_header(request):
+            return JSONResponse(
+                {
+                    "error": "API 토큰 관리는 브라우저 로그인 세션에서만 가능합니다",
+                    "code": "cookie_auth_required",
+                },
+                status_code=403,
+                headers=_NO_STORE_COOKIE,
+            )
+        if check_origin:
+            scheme = "https" if self.public_mode else self.limits.scheme(request)
+            if not same_origin(request, scheme):
+                return JSONResponse(
+                    {
+                        "error": "다른 출처에서는 API 토큰을 관리할 수 없습니다",
+                        "code": "cross_origin",
+                    },
+                    status_code=403,
+                    headers=_NO_STORE_COOKIE,
+                )
+        user = await self.resolve_user(request)
+        if user is None:
+            return JSONResponse(
+                {"error": "로그인이 필요합니다", "code": "auth_required"},
+                status_code=401,
+                headers=_NO_STORE_COOKIE,
+            )
+        if user.status != "active":
+            return JSONResponse(
+                {
+                    "error": "정지된 계정은 API 토큰을 관리할 수 없습니다",
+                    "code": "account_suspended",
+                },
+                status_code=403,
+                headers=_NO_STORE_COOKIE,
+            )
+        return user
+
+    async def list_api_tokens_ep(self, request: Request) -> JSONResponse:
+        user = await self._require_cookie_user_for_tokens(request, check_origin=False)
+        if isinstance(user, JSONResponse):
+            return user
+        tokens = await asyncio.to_thread(self.store.list_personal_tokens, user.user_id)
+        return JSONResponse(
+            {
+                "tokens": [t.public_dict() for t in tokens],
+                "maxTokens": MAX_ACTIVE_PATS_PER_USER,
+            },
+            headers=_NO_STORE_COOKIE,
+        )
+
+    async def create_api_token_ep(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "auth"):
+            return limited
+        user = await self._require_cookie_user_for_tokens(request, check_origin=True)
+        if isinstance(user, JSONResponse):
+            return user
+        try:
+            body = await read_json_body(request, limit=4096)
+        except JsonBodyError as exc:
+            return JSONResponse(
+                {"error": str(exc.detail), "code": "invalid_input"},
+                status_code=exc.status_code,
+                headers=_NO_STORE_COOKIE,
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"error": "요청 본문은 JSON 객체여야 합니다", "code": "invalid_input"},
+                status_code=400,
+                headers=_NO_STORE_COOKIE,
+            )
+        if set(body) - {"name", "expiresInDays"}:
+            return JSONResponse(
+                {"error": "허용되지 않은 필드가 포함되어 있습니다", "code": "invalid_input"},
+                status_code=400,
+                headers=_NO_STORE_COOKIE,
+            )
+        try:
+            raw_token, record = await asyncio.to_thread(
+                self.store.create_personal_token,
+                user.user_id,
+                name=body.get("name"),
+                expires_in_days=body.get("expiresInDays"),
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"error": str(exc), "code": "invalid_input"},
+                status_code=400,
+                headers=_NO_STORE_COOKIE,
+            )
+        except PermissionError:
+            return JSONResponse(
+                {
+                    "error": "정지된 계정은 API 토큰을 발급할 수 없습니다",
+                    "code": "account_suspended",
+                },
+                status_code=403,
+                headers=_NO_STORE_COOKIE,
+            )
+        except PersonalTokenLimitExceeded as exc:
+            return JSONResponse(
+                {"error": str(exc), "code": "token_limit_reached"},
+                status_code=409,
+                headers=_NO_STORE_COOKIE,
+            )
+        except KeyError:
+            return JSONResponse(
+                {"error": "사용자를 찾을 수 없습니다", "code": "auth_required"},
+                status_code=401,
+                headers=_NO_STORE_COOKIE,
+            )
+        return JSONResponse(
+            {"token": raw_token, "meta": record.public_dict()},
+            status_code=201,
+            headers=_NO_STORE_COOKIE,
+        )
+
+    async def revoke_api_token_ep(self, request: Request) -> JSONResponse:
+        if limited := self.limits.check(request, "auth"):
+            return limited
+        user = await self._require_cookie_user_for_tokens(request, check_origin=True)
+        if isinstance(user, JSONResponse):
+            return user
+        token_id = request.path_params["token_id"]
+        if not _PAT_ID_RE.fullmatch(token_id):
+            return JSONResponse(
+                {"error": "API 토큰을 찾을 수 없습니다", "code": "token_not_found"},
+                status_code=404,
+                headers=_NO_STORE_COOKIE,
+            )
+        revoked = await asyncio.to_thread(
+            self.store.revoke_personal_token, user.user_id, token_id
+        )
+        if not revoked:
+            return JSONResponse(
+                {"error": "API 토큰을 찾을 수 없습니다", "code": "token_not_found"},
+                status_code=404,
+                headers=_NO_STORE_COOKIE,
+            )
+        return JSONResponse(
+            {"revoked": True, "tokenId": token_id},
+            headers=_NO_STORE_COOKIE,
+        )
+
     def routes(self) -> list[Route]:
         return [
             Route("/api/auth/me", self.me_ep, methods=["GET"]),
@@ -584,4 +799,11 @@ class GoogleAuthController:
                 "/api/auth/google/callback", self.google_callback_ep, methods=["GET"]
             ),
             Route("/api/auth/logout", self.logout_ep, methods=["POST"]),
+            Route("/api/me/api-tokens", self.list_api_tokens_ep, methods=["GET"]),
+            Route("/api/me/api-tokens", self.create_api_token_ep, methods=["POST"]),
+            Route(
+                "/api/me/api-tokens/{token_id}",
+                self.revoke_api_token_ep,
+                methods=["DELETE"],
+            ),
         ]

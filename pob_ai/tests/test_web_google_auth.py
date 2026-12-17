@@ -930,3 +930,121 @@ def test_google_oauth_login_cross_device_edit_logout_and_claim(tmp_path: Path) -
         assert claimed.status_code == 200, claimed.text
         assert claimed.json()["status"] == "claimed"
         assert claimed.headers.get("x-pob-session-scope") == "account"
+
+
+def test_personal_access_token_lifecycle_limits_and_security(tmp_path: Path) -> None:
+    """개인 API 토큰 발급·조회·만료·한도·폐기 및 쿠키 전용 보안 경계를 검증한다."""
+    app = _google_app(tmp_path, {})
+    with TestClient(app, base_url=_SITE) as alice:
+        # 1) 비로그인 조회·발급 차단
+        assert alice.get("/api/me/api-tokens").status_code == 401
+        assert (
+            alice.post(
+                "/api/me/api-tokens", json={"name": "MCP"}, headers=_ORIGIN
+            ).status_code
+            == 401
+        )
+
+        # 2) Google 로그인 후 정상 발급 및 1회 평문 노출·DB 해시 저장 확인
+        _do_google_login(alice, code="code-alice")
+        listed0 = alice.get("/api/me/api-tokens")
+        assert listed0.status_code == 200
+        assert listed0.headers["cache-control"] == "no-store"
+        assert listed0.json() == {"tokens": [], "maxTokens": 5}
+
+        # 교차 출처 발급 차단
+        assert (
+            alice.post(
+                "/api/me/api-tokens",
+                json={"name": "CSRF"},
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        # 입력값 검증
+        for bad_body in (
+            {"name": ""},
+            {"name": "   "},
+            {"name": "a" * 41},
+            {"name": "ok", "expiresInDays": 0},
+            {"name": "ok", "expiresInDays": 366},
+            {"name": "ok", "expiresInDays": True},
+            {"name": "ok", "scopes": ["admin"]},
+        ):
+            r = alice.post("/api/me/api-tokens", json=bad_body, headers=_ORIGIN)
+            assert r.status_code == 400 and r.json()["code"] == "invalid_input"
+
+        created = alice.post(
+            "/api/me/api-tokens",
+            json={"name": "  Local MCP  ", "expiresInDays": 90},
+            headers=_ORIGIN,
+        )
+        assert created.status_code == 201, created.text
+        assert created.headers["cache-control"] == "no-store"
+        body = created.json()
+        raw_pat = body["token"]
+        meta = body["meta"]
+        assert raw_pat.startswith("pob_pat_") and len(raw_pat) == 51
+        assert meta["prefix"] == raw_pat[:14]
+        assert meta["name"] == "Local MCP"
+        assert meta["scopes"] == ["guides:write"]
+        assert isinstance(meta["createdAt"], int) and meta["createdAt"] > 10**12
+        assert meta["lastUsedAt"] is None
+        assert isinstance(meta["expiresAt"], int) and meta["expiresAt"] > meta["createdAt"]
+
+        # DB에는 평문이 없고 SHA-256 해시만 저장돼야 한다.
+        with closing(sqlite3.connect(tmp_path / "sessions/users.sqlite3")) as db:
+            (row,) = db.execute("SELECT * FROM personal_access_tokens").fetchall()
+            assert raw_pat not in repr(row)
+            assert sha256(raw_pat.encode()).hexdigest() in row
+
+        # 3) PAT 자체로는 토큰 목록·발급·폐기 및 관리자/프로필 엔드포인트를 절대 호출할 수 없다.
+        pat_header = {"Authorization": f"Bearer {raw_pat}"}
+        for method, path, extra in (
+            ("GET", "/api/me/api-tokens", {}),
+            ("POST", "/api/me/api-tokens", {"json": {"name": "Escalate"}}),
+            ("DELETE", f"/api/me/api-tokens/{meta['tokenId']}", {}),
+        ):
+            res = alice.request(method, path, headers=pat_header, **extra)
+            assert res.status_code == 403 and res.json()["code"] == "cookie_auth_required"
+
+        # 4) 활성 한도(5개) 검증 + 만료 토큰은 목록에는 남되 활성 한도에서는 제외된다.
+        ids = [meta["tokenId"]]
+        for i in range(4):
+            r = alice.post(
+                "/api/me/api-tokens", json={"name": f"MCP {i + 2}"}, headers=_ORIGIN
+            )
+            assert r.status_code == 201
+            ids.append(r.json()["meta"]["tokenId"])
+        over = alice.post(
+            "/api/me/api-tokens", json={"name": "MCP 6"}, headers=_ORIGIN
+        )
+        assert over.status_code == 409 and over.json()["code"] == "token_limit_reached"
+
+        # 첫 번째 토큰을 만료시키면 목록에는 보이지만(만료 표시용) 새 토큰 1개를 발급할 수 있다.
+        with closing(sqlite3.connect(tmp_path / "sessions/users.sqlite3")) as db, db:
+            db.execute(
+                "UPDATE personal_access_tokens SET expires_at = 1 WHERE token_id = ?",
+                (ids[0],),
+            )
+        relisted = alice.get("/api/me/api-tokens").json()["tokens"]
+        assert len(relisted) == 5
+        assert any(t["tokenId"] == ids[0] and t["expiresAt"] == 1000 for t in relisted)
+        sixth = alice.post(
+            "/api/me/api-tokens", json={"name": "MCP 6"}, headers=_ORIGIN
+        )
+        assert sixth.status_code == 201
+
+        # 5) 타 사용자(Bob)는 Alice의 토큰을 폐기할 수 없다.
+        with TestClient(app, base_url=_SITE) as bob:
+            _do_google_login(bob, code="code-bob")
+            bob_del = bob.delete(
+                f"/api/me/api-tokens/{ids[1]}", headers=_ORIGIN
+            )
+            assert bob_del.status_code == 404 and bob_del.json()["code"] == "token_not_found"
+
+        # 6) 본인 폐기 성공 및 재폐기 404
+        revoked = alice.delete(f"/api/me/api-tokens/{ids[1]}", headers=_ORIGIN)
+        assert revoked.status_code == 200
+        assert revoked.json() == {"revoked": True, "tokenId": ids[1]}
+        assert alice.delete(f"/api/me/api-tokens/{ids[1]}", headers=_ORIGIN).status_code == 404

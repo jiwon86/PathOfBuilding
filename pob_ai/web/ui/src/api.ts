@@ -20,6 +20,10 @@ import type {
   AdminUsersListResponse,
   AdminUserStatus,
   AuthStatus,
+  AuthTokenCreateRequest,
+  AuthTokenCreateResponse,
+  AuthTokenRevokeResponse,
+  AuthTokensListResponse,
   AuthUser,
   BuildState,
   CharacterRunesState,
@@ -1750,6 +1754,24 @@ export const api = {
   revokeAllOverlayDevices: () =>
     requestJson<{ revoked: boolean; count?: number }>("/api/me/overlay-devices", {
       method: "DELETE",
+    }),
+
+  // 계정 개인 접근 토큰(PAT) 발급·폐기 (Google 로그인 쿠키 전용 + 동일 출처, Bearer 인증은 서버가 거부)
+  myApiTokens: () =>
+    requestJson<AuthTokensListResponse>("/api/me/api-tokens", { cache: "no-store" }),
+
+  createApiToken: (body: AuthTokenCreateRequest) =>
+    requestJson<AuthTokenCreateResponse>("/api/me/api-tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      cache: "no-store",
+    }),
+
+  revokeApiToken: (tokenId: string) =>
+    requestJson<AuthTokenRevokeResponse>(`/api/me/api-tokens/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE",
+      cache: "no-store",
     }),
 
   // 운영자 전용 관리자 API (Google 계정 HttpOnly 세션 쿠키 인증)

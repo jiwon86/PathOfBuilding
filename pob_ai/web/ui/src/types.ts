@@ -20,6 +20,44 @@ export interface AuthStatus {
   buildLimit: number;
 }
 
+/** 계정 개인 접근 토큰(PAT) 목록 항목. 시각은 모두 ms epoch(빌드 목록의 초 단위와 다름). */
+export interface AuthTokenEntry {
+  tokenId: string;
+  name: string;
+  /** "pob_pat_" + 평문 앞 6자. 평문 전체는 발급 응답에서 한 번만 온다. */
+  prefix: string;
+  /** 서버 고정 권한 목록(현재 ["guides:write"]). */
+  scopes: string[];
+  createdAt: number;
+  lastUsedAt: number | null;
+  /** null이면 만료 없음. 지난 시각이면 만료된 토큰(목록에는 남고 폐기할 수 있다). */
+  expiresAt: number | null;
+}
+
+/** GET /api/me/api-tokens 응답. maxTokens는 활성(미폐기·미만료) 토큰 수 기준 한도. */
+export interface AuthTokensListResponse {
+  tokens: AuthTokenEntry[];
+  maxTokens: number;
+}
+
+/** POST /api/me/api-tokens 본문. expiresInDays는 null(만료 없음) 또는 정수 1..365. */
+export interface AuthTokenCreateRequest {
+  name: string;
+  expiresInDays: number | null;
+}
+
+/** POST /api/me/api-tokens 201 응답. token은 평문 "pob_pat_..."이며 다시 받을 수 없다. */
+export interface AuthTokenCreateResponse {
+  token: string;
+  meta: AuthTokenEntry;
+}
+
+/** DELETE /api/me/api-tokens/{tokenId} 응답. */
+export interface AuthTokenRevokeResponse {
+  revoked: true;
+  tokenId: string;
+}
+
 export interface AccountBuildEntry {
   sessionId: string;
   revision: number;

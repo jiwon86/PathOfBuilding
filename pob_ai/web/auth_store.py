@@ -25,6 +25,14 @@ _LAST_SEEN_REFRESH_SECONDS = 300
 MAX_NICKNAME_LENGTH = 30
 MAX_SUSPEND_REASON_LENGTH = 300
 MAX_ADMIN_NOTE_LENGTH = 500
+# 개인 API 토큰(PAT) 정책 상수 — 쿠키 로그인으로만 발급·폐기하고, 가이드 작성 경로로 스코프를 한정한다.
+PAT_PREFIX = "pob_pat_"
+PAT_DISPLAY_PREFIX_LEN = len(PAT_PREFIX) + 6
+PAT_SCOPES_DEFAULT: tuple[str, ...] = ("guides:write",)
+MAX_ACTIVE_PATS_PER_USER = 5
+_MAX_STORED_UNREVOKED_PATS_PER_USER = 20
+MAX_PAT_NAME_LENGTH = 40
+MAX_PAT_EXPIRES_DAYS = 365
 _VALID_USER_STATUSES = ("active", "suspended")
 # 기본 최고 관리자 계정 목록 (이메일 대소문자 구분 없이 자동 부여 · 해제/정지/삭제 불가)
 DEFAULT_ADMIN_EMAILS: frozenset[str] = frozenset({"parkjack185@gmail.com"})
@@ -128,6 +136,95 @@ def _user_record_from_row(row: sqlite3.Row) -> UserRecord:
         ),
         admin_note=row["admin_note"],
         is_admin=bool(row["is_admin"]),
+    )
+
+
+class PersonalTokenLimitExceeded(RuntimeError):
+    """계정당 활성 개인 API 토큰 수 상한을 초과했다(HTTP 409)."""
+
+
+def _normalize_pat_name(raw_name: Any) -> str:
+    """개인 API 토큰 이름을 검증·정규화한다(trim 후 1..40자, 제어문자 금지)."""
+    if not isinstance(raw_name, str):
+        raise ValueError("토큰 이름은 문자열이어야 합니다")
+    cleaned = " ".join(raw_name.split()).strip()
+    if not cleaned:
+        raise ValueError("토큰 이름을 입력해 주세요")
+    if len(cleaned) > MAX_PAT_NAME_LENGTH:
+        raise ValueError(
+            f"토큰 이름은 최대 {MAX_PAT_NAME_LENGTH}자까지 입력할 수 있습니다"
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("토큰 이름에 제어 문자를 사용할 수 없습니다")
+    return cleaned
+
+
+def _parse_pat_expires_days(raw_days: Any) -> int | None:
+    """만료 일수(null 또는 1..365 정수)를 검증한다."""
+    if raw_days is None:
+        return None
+    if type(raw_days) is not int or not 1 <= raw_days <= MAX_PAT_EXPIRES_DAYS:
+        raise ValueError(
+            f"만료 기간(expiresInDays)은 1~{MAX_PAT_EXPIRES_DAYS}일 정수 또는 null이어야 합니다"
+        )
+    return raw_days
+
+
+@dataclass(frozen=True)
+class PersonalAccessTokenRecord:
+    """계정 소유 개인 API 토큰 메타데이터(평문·해시는 포함하지 않는다)."""
+
+    token_id: str
+    user_id: str
+    name: str
+    prefix: str
+    scopes: tuple[str, ...]
+    created_at: float
+    last_used_at: float | None = None
+    expires_at: float | None = None
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "tokenId": self.token_id,
+            "name": self.name,
+            "prefix": self.prefix,
+            "scopes": list(self.scopes),
+            "createdAt": int(round(self.created_at * 1000)),
+            "lastUsedAt": (
+                int(round(self.last_used_at * 1000))
+                if self.last_used_at is not None
+                else None
+            ),
+            "expiresAt": (
+                int(round(self.expires_at * 1000))
+                if self.expires_at is not None
+                else None
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class VerifiedPersonalToken:
+    """검증 통과한 개인 API 토큰과 소유 계정."""
+
+    user: UserRecord
+    token: PersonalAccessTokenRecord
+
+
+def _pat_record_from_row(row: sqlite3.Row) -> PersonalAccessTokenRecord:
+    raw_scopes = str(row["scopes"] or "")
+    scopes = tuple(s.strip() for s in raw_scopes.split(",") if s.strip())
+    return PersonalAccessTokenRecord(
+        token_id=str(row["token_id"]),
+        user_id=str(row["user_id"]),
+        name=str(row["name"]),
+        prefix=str(row["token_prefix"]),
+        scopes=scopes or PAT_SCOPES_DEFAULT,
+        created_at=float(row["created_at"]),
+        last_used_at=(
+            float(row["last_used_at"]) if row["last_used_at"] is not None else None
+        ),
+        expires_at=float(row["expires_at"]) if row["expires_at"] is not None else None,
     )
 
 
@@ -235,6 +332,26 @@ class AuthStore:
                     db.execute(
                         f"ALTER TABLE oauth_states ADD COLUMN {col_name} {col_def}"
                     )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS personal_access_tokens (
+                    token_id TEXT PRIMARY KEY NOT NULL,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    token_prefix TEXT NOT NULL,
+                    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    scopes TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    last_used_at REAL,
+                    expires_at REAL,
+                    revoked_at REAL
+                )
+                """
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pat_user_active "
+                "ON personal_access_tokens(user_id, revoked_at, created_at DESC)"
+            )
             self.overlay.initialize(db)
 
     @contextmanager
@@ -824,3 +941,200 @@ class AuthStore:
                 db.execute("DELETE FROM users WHERE user_id = ?", (user_id,)).rowcount
                 == 1
             )
+
+    # -- 개인 API 토큰(Personal Access Token) ---------------------------------
+
+    def create_personal_token(
+        self,
+        user_id: str,
+        *,
+        name: Any,
+        expires_in_days: Any = None,
+        scopes: tuple[str, ...] = PAT_SCOPES_DEFAULT,
+        now: float | None = None,
+    ) -> tuple[str, PersonalAccessTokenRecord]:
+        """계정용 개인 API 토큰을 발급하고 평문(1회)과 메타데이터를 반환한다."""
+        cleaned_name = _normalize_pat_name(name)
+        days = _parse_pat_expires_days(expires_in_days)
+        ts = time.time() if now is None else now
+        expires_at = (ts + days * 86400) if days is not None else None
+        cleaned_scopes = tuple(s for s in scopes if s) or PAT_SCOPES_DEFAULT
+        scope_str = ",".join(cleaned_scopes)
+        raw_token = PAT_PREFIX + secrets.token_urlsafe(32)
+        prefix = raw_token[:PAT_DISPLAY_PREFIX_LEN]
+        token_id = secrets.token_urlsafe(12)
+        token_hash = hash_secret(raw_token)
+
+        with self._write() as db:
+            user_row = db.execute(
+                "SELECT status FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if user_row is None:
+                raise KeyError(f"사용자를 찾을 수 없습니다: {user_id}")
+            if (user_row["status"] or "active") != "active":
+                raise PermissionError("account_suspended")
+            active_count = int(
+                db.execute(
+                    """
+                    SELECT COUNT(*) FROM personal_access_tokens
+                    WHERE user_id = ?
+                      AND revoked_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    """,
+                    (user_id, ts),
+                ).fetchone()[0]
+            )
+            if active_count >= MAX_ACTIVE_PATS_PER_USER:
+                raise PersonalTokenLimitExceeded(
+                    f"활성 API 토큰은 계정당 최대 {MAX_ACTIVE_PATS_PER_USER}개까지 발급할 수 있습니다"
+                )
+            # 만료된 구 토큰이 누적되어 DB가 비대해지지 않도록 상한 초과 시 가장 오래된 만료 행만 정리한다.
+            unrevoked = int(
+                db.execute(
+                    "SELECT COUNT(*) FROM personal_access_tokens"
+                    " WHERE user_id = ? AND revoked_at IS NULL",
+                    (user_id,),
+                ).fetchone()[0]
+            )
+            if unrevoked >= _MAX_STORED_UNREVOKED_PATS_PER_USER:
+                excess = unrevoked - _MAX_STORED_UNREVOKED_PATS_PER_USER + 1
+                db.execute(
+                    """
+                    UPDATE personal_access_tokens
+                    SET revoked_at = ?
+                    WHERE token_id IN (
+                        SELECT token_id FROM personal_access_tokens
+                        WHERE user_id = ? AND revoked_at IS NULL
+                          AND expires_at IS NOT NULL AND expires_at <= ?
+                        ORDER BY expires_at ASC
+                        LIMIT ?
+                    )
+                    """,
+                    (ts, user_id, ts, excess),
+                )
+            db.execute(
+                """
+                INSERT INTO personal_access_tokens
+                    (token_id, token_hash, token_prefix, user_id, name, scopes,
+                     created_at, last_used_at, expires_at, revoked_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)
+                """,
+                (
+                    token_id,
+                    token_hash,
+                    prefix,
+                    user_id,
+                    cleaned_name,
+                    scope_str,
+                    ts,
+                    expires_at,
+                ),
+            )
+        return raw_token, PersonalAccessTokenRecord(
+            token_id=token_id,
+            user_id=user_id,
+            name=cleaned_name,
+            prefix=prefix,
+            scopes=cleaned_scopes,
+            created_at=ts,
+            last_used_at=None,
+            expires_at=expires_at,
+        )
+
+    def list_personal_tokens(self, user_id: str) -> list[PersonalAccessTokenRecord]:
+        """계정의 미폐기 개인 API 토큰 목록을 최신 발급순으로 반환한다(만료 토큰 포함)."""
+        with self._read() as db:
+            rows = db.execute(
+                """
+                SELECT token_id, user_id, name, token_prefix, scopes,
+                       created_at, last_used_at, expires_at
+                FROM personal_access_tokens
+                WHERE user_id = ? AND revoked_at IS NULL
+                ORDER BY created_at DESC, token_id
+                """,
+                (user_id,),
+            ).fetchall()
+        return [_pat_record_from_row(row) for row in rows]
+
+    def revoke_personal_token(
+        self, user_id: str, token_id: str, *, now: float | None = None
+    ) -> bool:
+        """계정 소유의 미폐기 개인 API 토큰을 즉시 무효화한다."""
+        ts = time.time() if now is None else now
+        with self._write() as db:
+            updated = db.execute(
+                """
+                UPDATE personal_access_tokens
+                SET revoked_at = ?
+                WHERE token_id = ? AND user_id = ? AND revoked_at IS NULL
+                """,
+                (ts, token_id, user_id),
+            ).rowcount
+        return updated == 1
+
+    def verify_personal_token(
+        self, raw_token: str, *, now: float | None = None
+    ) -> VerifiedPersonalToken | None:
+        """Bearer 평문 토큰의 해시·만료·폐기 여부를 검증하고 소유 계정을 반환한다."""
+        if (
+            not isinstance(raw_token, str)
+            or not raw_token.startswith(PAT_PREFIX)
+            or not (len(PAT_PREFIX) + 16 <= len(raw_token) <= 128)
+            or not raw_token.isascii()
+        ):
+            return None
+        ts = time.time() if now is None else now
+        token_hash = hash_secret(raw_token)
+        with self._read() as db:
+            row = db.execute(
+                """
+                SELECT
+                    t.token_id, t.user_id, t.name, t.token_prefix, t.scopes,
+                    t.created_at AS pat_created_at, t.last_used_at, t.expires_at,
+                    u.google_sub, u.email, u.display_name, u.avatar_url,
+                    u.created_at, u.last_login_at, u.custom_name,
+                    u.status, u.suspended_reason, u.suspended_at,
+                    u.admin_note, u.is_admin
+                FROM personal_access_tokens t
+                JOIN users u ON u.user_id = t.user_id
+                WHERE t.token_hash = ?
+                  AND t.revoked_at IS NULL
+                  AND (t.expires_at IS NULL OR t.expires_at > ?)
+                """,
+                (token_hash, ts),
+            ).fetchone()
+        if row is None:
+            return None
+        user = _user_record_from_row(row)
+        last_used = (
+            float(row["last_used_at"]) if row["last_used_at"] is not None else None
+        )
+        token_rec = PersonalAccessTokenRecord(
+            token_id=str(row["token_id"]),
+            user_id=user.user_id,
+            name=str(row["name"]),
+            prefix=str(row["token_prefix"]),
+            scopes=tuple(
+                s.strip() for s in str(row["scopes"] or "").split(",") if s.strip()
+            )
+            or PAT_SCOPES_DEFAULT,
+            created_at=float(row["pat_created_at"]),
+            last_used_at=last_used,
+            expires_at=(
+                float(row["expires_at"]) if row["expires_at"] is not None else None
+            ),
+        )
+        # 활성 계정 요청에서만 최근 사용 시각을 주기적으로 갱신해 쓰기 락 경합을 줄인다.
+        if user.status == "active" and (
+            last_used is None or ts - last_used >= _LAST_SEEN_REFRESH_SECONDS
+        ):
+            with self._write() as db:
+                db.execute(
+                    """
+                    UPDATE personal_access_tokens
+                    SET last_used_at = ?
+                    WHERE token_id = ? AND revoked_at IS NULL
+                    """,
+                    (ts, token_rec.token_id),
+                )
+        return VerifiedPersonalToken(user=user, token=token_rec)
