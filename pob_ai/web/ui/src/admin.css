@@ -886,6 +886,14 @@
   font-size: 12px;
 }
 
+.admin-db-top-list.is-craft-bases li {
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+}
+
+.admin-db-top-list.is-craft-tools li {
+  grid-template-columns: 22px auto minmax(0, 1fr) auto;
+}
+
 .admin-db-top-list .rank {
   text-align: center;
   font-size: 11px;

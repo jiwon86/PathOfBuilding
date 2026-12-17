@@ -2456,7 +2456,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               {(craft?.topBases ?? []).length === 0 ? (
                 <div className="admin-empty-box">아직 집계된 인기 제작 베이스가 없습니다.</div>
               ) : (
-                <ol className="admin-db-top-list">
+                <ol className="admin-db-top-list is-craft-bases">
                   {(craft?.topBases ?? []).map((base, idx) => (
                     <li key={base.name}>
                       <span className="rank">{idx + 1}</span>
@@ -2482,7 +2482,7 @@ export const AdminDashboard: React.FC<Props> = ({ onExitAdmin }) => {
               {(craft?.topTools ?? []).length === 0 ? (
                 <div className="admin-empty-box">아직 집계된 제작 화폐 사용 내역이 없습니다.</div>
               ) : (
-                <ol className="admin-db-top-list">
+                <ol className="admin-db-top-list is-craft-tools">
                   {(craft?.topTools ?? []).map((tool, idx) => (
                     <li key={tool.toolId}>
                       <span className="rank">{idx + 1}</span>
