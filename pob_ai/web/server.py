@@ -72,7 +72,6 @@ from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
 from .admin_db_usage import DB_EVENTS, DB_GAMES, DB_SECTIONS
 from .admin_error_logs import EmptyWeaponSwapTracker, detect_import_anomalies
-from .build_import_checks import ensure_item_lines_intact
 from .admin_update_watch import RemoteUpdateMonitor
 from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
 from .auth_store import AuthStore, UserRecord
@@ -2014,7 +2013,6 @@ def create_app(
                 detected_game, xml_text = await asyncio.to_thread(
                     decode_pob_input, raw_text, game=game_hint
                 )
-                await asyncio.to_thread(ensure_item_lines_intact, xml_text)
                 state = await asyncio.to_thread(
                     sessions.create_state_from_xml,
                     xml_text,
