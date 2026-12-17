@@ -2667,6 +2667,7 @@ export const ItemDecisionCard: React.FC<ItemDecisionCardProps> = ({
               game={game}
               kind={parsed.headerKind}
               runic={isRunic}
+              desecrated={game === "poe2" && parsed.hasDesecrated}
               title={displayName}
               subtitle={parsed.headerSubtitle}
             />

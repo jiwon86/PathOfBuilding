@@ -3217,6 +3217,68 @@ class DbSeoService:
             cache_control="no-store",
         )
 
+    def _render_craft_page(
+        self, index_html: Path, lang: LangCode, *, private: bool
+    ) -> HTMLResponse:
+        if lang == "ko":
+            name = "PoE 2 크래프팅 매니저"
+            summary = (
+                "PoE 2에서 제작 가능한 모든 장비 유형에 오브·징조·에센스를 적용해 보고 "
+                "재료 시세를 확인한 뒤 활성 빌드와 비교하세요."
+            )
+            assumption = "균등 가중치 가정 · 서버 가중치 비공개"
+        elif lang == "ja":
+            name = "PoE 2 クラフトマネージャー"
+            summary = (
+                "PoE 2でクラフト可能なすべての装備種別でオーブ・お告げ・エッセンスを試し、"
+                "素材の相場を調べて現在のビルドと比較できます。"
+            )
+            assumption = "均等な重みを仮定 · サーバー側の重みは非公開"
+        else:
+            name = "PoE 2 Crafting Manager"
+            summary = (
+                "Try orbs, omens and essences on all craftable PoE 2 gear. "
+                "Check prices and compare with your active build."
+            )
+            assumption = "Equal weights assumed · Server weights undisclosed."
+        desc = f"{summary} {assumption}"
+        # 개별 작업 주소와 상태는 메타데이터나 검색용 본문에 포함하지 않는다.
+        body = None
+        json_lds = None
+        if not private:
+            body = (
+                f"<h1>{escape(name)}</h1>"
+                f"<p>{escape(summary)}</p><p>{escape(assumption)}</p>"
+                + self._lang_switch_links("/craft", self._langs)
+            )
+            json_lds = [
+                {
+                    "@context": "https://schema.org",
+                    "@type": "WebApplication",
+                    "applicationCategory": "GameApplication",
+                    "operatingSystem": "Web",
+                    "name": name,
+                    "description": desc,
+                    "url": _absolute_url(self._origin, "/craft", lang),
+                    "inLanguage": lang,
+                },
+                self._breadcrumb(
+                    [("POB AGENT", "/"), (name, _lang_path("/craft", lang))]
+                ),
+            ]
+        return self._inject_html(
+            index_html,
+            lang=lang,
+            langs=self._langs,
+            title=f"{name} | POB AGENT",
+            description=desc,
+            canonical_path="/craft",
+            noindex=private,
+            json_lds=json_lds,
+            semantic_body_html=body,
+            cache_control="no-store",
+        )
+
     def _render_download_page(self, index_html: Path, lang: LangCode) -> HTMLResponse:
         if lang == "ko":
             title = "Windows용 POB AGENT 다운로드"
@@ -3332,11 +3394,13 @@ class DbSeoService:
     def render_page(
         self, index_html: Path, path: str, lang: LangCode
     ) -> HTMLResponse | None:
-        """DB, 정복전, 가이드 목록, 앱 다운로드 페이지의 언어별 SEO HTML을 반환한다."""
+        """DB, 제작, 정복전, 가이드 목록, 앱 다운로드 페이지의 언어별 SEO HTML을 반환한다."""
         clean = path.rstrip("/") or "/"
         lang = self.resolve_lang(lang)
         if clean == "/download":
             return self._render_download_page(index_html, lang)
+        if clean == "/craft" or clean.startswith("/craft/"):
+            return self._render_craft_page(index_html, lang, private=clean != "/craft")
         if clean == "/war" or clean.startswith("/war/"):
             return self._render_war_page(index_html, "en" if lang == "ja" else lang)
         if clean == "/guides":

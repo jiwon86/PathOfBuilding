@@ -3,6 +3,11 @@
 import { formatDetectedLocaleName, type LocaleId } from "./locales/registry.ts";
 import type { CraftCandidatesResponse } from "./overlay/craftUpside";
 import type {
+  CraftEconomySnapshot,
+  CraftImportResponse,
+  CraftRulesBundle,
+} from "./craft/types";
+import type {
   AdminAuthStatus,
   AdminClientFilter,
   AdminErrorCategory,
@@ -1541,6 +1546,40 @@ export const api = {
     requestJson<{ game: GameId; defaultLeague: string | null; leagues: string[] }>(
       `/api/economy/${encodeURIComponent(game)}/leagues`,
       { signal },
+    ),
+
+  // 크래프팅 시뮬레이터 정적 규칙 팩 로드 (게임별 1회 다운로드 후 브라우저 메모리 캐시)
+  craftRules: (game: GameId, signal?: AbortSignal) =>
+    requestJson<CraftRulesBundle>(`/api/craft/${encodeURIComponent(game)}/rules`, { signal }),
+
+  // 크래프팅 재료(화폐·징조·에센스·룬) 일괄 리그 참고 시세 스냅샷 조회
+  craftEconomy: (game: GameId, league?: string, signal?: AbortSignal) => {
+    const qs = league ? `?league=${encodeURIComponent(league)}` : "";
+    return requestJson<CraftEconomySnapshot>(
+      `/api/craft/${encodeURIComponent(game)}/economy${qs}`,
+      { signal },
+    );
+  },
+
+  // 인게임 Ctrl+Alt+C(한/영)·Ctrl+C·PoB 원문 아이템을 시뮬레이터 상태로 무손실 반입
+  craftImportText: (body: { game: GameId; text: string }, signal?: AbortSignal) =>
+    requestJson<CraftImportResponse>("/api/craft/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+
+  // 활성 PoB 빌드 세션의 특정 장착 슬롯 장비를 시뮬레이터 상태로 반입 (mutateSession 호환)
+  craftImportSlot: (sid: string, slot: string, signal?: AbortSignal) =>
+    requestJson<CraftImportResponse>(
+      `/api/sessions/${encodeURIComponent(sid)}/items/craft/import-slot`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot }),
+        signal,
+      },
     ),
 
   // PoB 엔진 호출 없이 클립보드 아이템명·베이스만으로 로컬 아이템 아트워크 URL 즉시 조회

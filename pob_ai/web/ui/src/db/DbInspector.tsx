@@ -10,6 +10,7 @@ import { passivePrerequisites } from "../passiveNodeUnlock";
 import type { GameId, ItemSummary, TreeAssetManifest, TreeLayout } from "../types";
 import { DbActions, requirementContext, type ActionTarget } from "./DbActions";
 import { DbItemModPools } from "./DbItemModPools";
+import { craftPath } from "../craft/route";
 import type { DbBuildBridge } from "./buildBridge";
 import { useDbDetail } from "./data";
 import { facetLabel } from "./rows";
@@ -143,6 +144,17 @@ export function DbInspector({ game, category, id, pinned, params, index, tree, a
           activeVariantIndex={activeVariant?.index}
           onSelectVariant={handleSelectVariant}
         />
+      )}
+      {pinned && game === "poe2" && d.kind === "base" && (
+        <div className="db-actions" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+          <a
+            href={craftPath({ game, base: d.item.baseName || d.item.name })}
+            className="btn btn-sm btn-gold"
+            style={{ textDecoration: "none" }}
+          >
+            {tKey("db.actions.openCraftSim", "In-Game Crafting Simulator")}
+          </a>
+        </div>
       )}
       {actions({ type: "item", item }, String(activeVariant?.index ?? ""))}<EntryHistory entries={d.history} meta={index?.historyMeta} game={game} treeVersion={index?.treeVersion} /></>;
   }

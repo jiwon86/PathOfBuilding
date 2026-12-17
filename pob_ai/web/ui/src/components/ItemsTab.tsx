@@ -82,6 +82,7 @@ interface Props {
   onChangeWeaponSet?: (ws: WeaponSetNumber) => void;
   onSelectPreset?: (body: SelectPresetRequest) => void;
   onOpenPresetManager?: (scope: PresetScope) => void;
+  onOpenCraftSimulator?: (slot?: string, baseName?: string) => void;
   onError: (msg: string) => void;
 }
 
@@ -351,6 +352,7 @@ export const ItemsTab: React.FC<Props> = ({
   onChangeWeaponSet,
   onSelectPreset,
   onOpenPresetManager,
+  onOpenCraftSimulator,
   onError,
 }) => {
   const { lang, isKo, t } = useI18n();
@@ -2074,6 +2076,23 @@ export const ItemsTab: React.FC<Props> = ({
                 <Crosshair size={12} /> {t("트리에서 보기", "Show on Tree")}
               </button>
             )}
+            {!readOnly &&
+              onOpenCraftSimulator &&
+              currentSlotEntry?.item &&
+              ["NORMAL", "MAGIC", "RARE"].includes((currentSlotEntry.item.rarity || "").toUpperCase()) && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-gold"
+                  disabled={busy}
+                  onClick={() => onOpenCraftSimulator(selectedSlot)}
+                  title={t(
+                    "현재 장착 중인 이 장비를 복제해 인게임 화폐·징조 크래프팅 시뮬레이터에서 바로 제작하고 재장착합니다",
+                    "Clone this equipped item into the In-Game Currency & Omen Crafting Simulator",
+                  )}
+                >
+                  <Hammer size={12} /> {t("인게임 크래프팅", "In-Game Craft")}
+                </button>
+              )}
             {copyableItemRaw && (
               <button
                 type="button"
@@ -2669,10 +2688,21 @@ export const ItemsTab: React.FC<Props> = ({
               />
             ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div className="base-craft-hint">
-                {t(
-                  "베이스를 클릭해 한국어 옵션·티어·롤을 조합해 미리보기 후 장착하거나, 우측 버튼으로 빈 베이스를 바로 장착하세요.",
-                  "Click a base to open the crafting workbench with affixes, rolls, and DPS/EHP preview, or use Quick Equip for a blank item.",
+              <div className="base-craft-hint" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <span>
+                  {t(
+                    "베이스를 클릭해 한국어 옵션·티어·롤을 조합해 미리보기 후 장착하거나, 우측 버튼으로 빈 베이스를 바로 장착하세요.",
+                    "Click a base to open the crafting workbench with affixes, rolls, and DPS/EHP preview, or use Quick Equip for a blank item.",
+                  )}
+                </span>
+                {onOpenCraftSimulator && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-gold"
+                    onClick={() => onOpenCraftSimulator(undefined, slotBases[0]?.name)}
+                  >
+                    <Hammer size={12} /> {t("인게임 화폐·징조 시뮬레이터", "In-Game Orb Simulator")}
+                  </button>
                 )}
               </div>
               <div className="base-equip-controls">

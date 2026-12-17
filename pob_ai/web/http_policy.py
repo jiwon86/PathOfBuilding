@@ -752,9 +752,10 @@ _PUBLIC_I18N_API = re.compile(
     r"/api/(?:i18n/(?:poe1|poe2)/(?:ko|ja)"
     r"|games/(?:poe1|poe2)/(?:config-i18n|keywords))"
 )
-# ETag 지문이 있는 공개 정적 카탈로그·트리 레이아웃·DB만 24시간 stale-while-revalidate를 허용한다.
+# ETag 지문이 있는 공개 카탈로그·트리 레이아웃·DB·제작 규칙만 공유 캐시한다.
 _PUBLIC_CACHEABLE_API = re.compile(
     r"/api/games/(?:poe1|poe2)/(?:catalogue|tree-layout)"
+    r"|/api/craft/(?:poe1|poe2)/rules"
     rf"|{_DB_FETCH_PATH}"
 )
 # 공개 가이드도 내릴 수 있으므로 공유 캐시와 재검증 없는 재사용은 허용하지 않는다.
@@ -807,6 +808,7 @@ class PublicCacheHeaders:
                     elif (
                         path == "/og-card.png"
                         or path.startswith("/showcase/")
+                        or path.startswith("/craft/poe2/icons/")
                         or path.startswith("/api/tree-assets/")
                     ):
                         policy = "public, max-age=86400"

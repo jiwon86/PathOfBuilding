@@ -48,6 +48,28 @@
   background-size: var(--cap) 100%;
 }
 
+/* PoE 2 인게임 훼손(심연) 헤더 좌우 메달리온 심볼(VeiledItemSymbol) */
+.item-tooltip-header-influence {
+  position: absolute;
+  top: 50%;
+  height: clamp(20px, 52%, 30px);
+  width: auto;
+  aspect-ratio: 1 / 1;
+  transform: translateY(-50%);
+  pointer-events: none;
+  user-select: none;
+  z-index: 1;
+  filter: drop-shadow(0 0 3px rgba(0, 0, 0, 0.85));
+}
+
+.item-tooltip-header-influence.is-left {
+  left: 3px;
+}
+
+.item-tooltip-header-influence.is-right {
+  right: 3px;
+}
+
 .item-tooltip-header[data-kind="foil"]::before {
   content: "";
   position: absolute;

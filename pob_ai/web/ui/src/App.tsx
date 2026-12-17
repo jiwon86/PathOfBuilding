@@ -98,6 +98,7 @@ import { lazyWithRecovery } from "./lazyWithRecovery";
 import sinPortraitSmUrl from "./assets/sprites/sin/portrait-sm.webp";
 import { translatePobWarning } from "./validationI18n";
 import { isWarPath } from "./war/route";
+import { craftPath, isCraftPath } from "./craft/route";
 import type {
   AccountBuildEntry,
   AuthStatus,
@@ -137,6 +138,7 @@ const DesktopDownloadPage = lazyWithRecovery(() => import("./components/DesktopD
 const WarAtlasPage = lazyWithRecovery(() =>
   import("./war/WarAtlasPage").then((mod) => ({ default: mod.WarAtlasPage })),
 );
+const CraftSimulatorPage = lazyWithRecovery(() => import("./craft/CraftSimulatorPage"));
 const GuideDirectoryPage = lazyWithRecovery(() => import("./guides/GuideDirectoryPage"));
 const GuideReaderPage = lazyWithRecovery(() => import("./guides/GuideReaderPage"));
 const GuideDrawerEditor = lazyWithRecovery(() => import("./guides/GuideDrawerEditor"));
@@ -359,7 +361,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
   const guidesOpen = isGuidesPath(currentPathname);
   const downloadOpen = isDownloadPath(currentPathname);
   const warOpen = isWarPath(currentPathname);
-  const subAppOpen = dbOpen || guidesOpen || downloadOpen || warOpen;
+  const craftOpen = isCraftPath(currentPathname);
+  const subAppOpen = dbOpen || guidesOpen || downloadOpen || warOpen || craftOpen;
   const guideRoute = useMemo(
     () => (guidesOpen ? parseGuideRoute(address) : null),
     [guidesOpen, address],
@@ -485,7 +488,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       isDbPath(window.location.pathname) ||
       isGuidesPath(window.location.pathname) ||
       isDownloadPath(window.location.pathname) ||
-      isWarPath(window.location.pathname)
+      isWarPath(window.location.pathname) ||
+      isCraftPath(window.location.pathname)
     ) {
       return null;
     }
@@ -1197,7 +1201,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       isDbPath(window.location.pathname) ||
       isGuidesPath(window.location.pathname) ||
       isDownloadPath(window.location.pathname) ||
-      isWarPath(window.location.pathname);
+      isWarPath(window.location.pathname) ||
+      isCraftPath(window.location.pathname);
     const initialShareCode = !isSubRoute && parseShareCodeFromLocation();
     const initialSid = !isSubRoute ? parseSessionIdFromLocation() : null;
     const wantsGuideDrawer =
@@ -1280,7 +1285,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
         !isDbPath(window.location.pathname) &&
         !isGuidesPath(window.location.pathname) &&
         !isDownloadPath(window.location.pathname) &&
-        !isWarPath(window.location.pathname)
+        !isWarPath(window.location.pathname) &&
+        !isCraftPath(window.location.pathname)
       ) {
         syncBrowserUrlForSession(finalState.sessionId);
       }
@@ -1329,7 +1335,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       !isDbPath(window.location.pathname) &&
       !isGuidesPath(window.location.pathname) &&
       !isDownloadPath(window.location.pathname) &&
-      !isWarPath(window.location.pathname)
+      !isWarPath(window.location.pathname) &&
+      !isCraftPath(window.location.pathname)
     ) {
       syncBrowserUrlForSession(state.sessionId);
     }
@@ -2319,7 +2326,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       isDbPath(location.pathname) ||
       isGuidesPath(location.pathname) ||
       isDownloadPath(location.pathname) ||
-      isWarPath(location.pathname);
+      isWarPath(location.pathname) ||
+      isCraftPath(location.pathname);
     const returnSid = latestStateRef.current?.sessionId ?? (onSubRoute ? history.state?.dbReturnSid : null);
     if (replace) history.replaceState({ dbReturnSid: returnSid }, "", path);
     else history.pushState({ dbReturnSid: returnSid }, "", path);
@@ -2337,6 +2345,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       isGuidesPath(location.pathname) ||
       isDownloadPath(location.pathname) ||
       isWarPath(location.pathname) ||
+      isCraftPath(location.pathname) ||
       isAdminLocation() ||
       isOverlayPairLocation()
     ) {
@@ -2671,7 +2680,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       {/* 전 페이지 고정 최상단 글로벌 헤더 (44px) — 홈 · 워크스페이스 · 가이드 · DB 이동 시 언마운트 없이 동일 골조 유지 */}
       <SiteHeader
         activeSection={
-          dbOpen ? "db" : guidesOpen ? "guides" : warOpen ? "war" : downloadOpen ? "download" : "home"
+          dbOpen ? "db" : guidesOpen ? "guides" : craftOpen ? "craft" : warOpen ? "war" : downloadOpen ? "download" : "home"
         }
         activeGame={activeSiteGame}
         gamesAvailable={gamesAvailable}
@@ -3288,6 +3297,49 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
             }
           >
             <WarAtlasPage onNavigate={navigateDb} />
+          </Suspense>
+        </SectionErrorBoundary>
+      )}
+      {craftOpen && (
+        <SectionErrorBoundary name="craft" resetKey={address}>
+          <Suspense
+            fallback={
+              <PobLoadMask
+                variant="fullscreen"
+                label={t("인게임 크래프팅 시뮬레이터를 여는 중…", "Opening Crafting Simulator…")}
+              />
+            }
+          >
+            <CraftSimulatorPage
+              address={address}
+              activeBuild={state}
+              onNavigate={navigateDb}
+              onReturnToBuild={
+                state
+                  ? () => {
+                      exitDb();
+                      setActiveTab("items");
+                    }
+                  : undefined
+              }
+              onEquipToBuild={
+                state
+                  ? async (slot, raw, expectedRevision) => {
+                      const next = await api.equipItem(state.sessionId, {
+                        slot,
+                        raw,
+                        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+                      });
+                      configReqSeqRef.current += 1;
+                      applyServerState(next);
+                      showToast(
+                        t("제작한 장비를 현재 빌드에 장착했습니다.", "Equipped crafted item to current build."),
+                        "ok",
+                      );
+                    }
+                  : undefined
+              }
+            />
           </Suspense>
         </SectionErrorBoundary>
       )}
@@ -3982,6 +4034,12 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
                         onChangeWeaponSet={(ws) => void handleChangeCharacter({ activeWeaponSet: ws })}
                         onSelectPreset={handleSelectPreset}
                         onOpenPresetManager={openPresetManager}
+                        onOpenCraftSimulator={
+                          state.game === "poe2"
+                            ? (slot, baseName) =>
+                                navigateDb(craftPath({ game: state.game, slot, base: baseName }))
+                            : undefined
+                        }
                         onError={setBannerError}
                       />
                     )}

@@ -88,31 +88,38 @@ test("한·영 통합 웹폰트(Pretendard)가 로드되어 Windows 영문/한�
   assert.ok(fontSans && fontSans.includes("Pretendard Variable"), "--font-sans에 Pretendard Variable이 선언되어야 합니다.");
 });
 
-test("글로벌 주 메뉴(POB · 빌드 가이드 · DB · 정복전)는 모두 동일한 폰트 크기·굵기와 <span> 구조를 유지한다", () => {
+test("글로벌 주 메뉴(POB · 빌드 가이드 · DB · 제작 · 정복전)는 모두 동일한 폰트 크기·굵기와 <span> 구조를 유지한다", () => {
   const navMatches = siteHeaderTsx.match(/className=\{`site-nav-item\b/g) ?? [];
-  assert.equal(navMatches.length, 4, "주 메뉴는 POB · 빌드 가이드 · DB · 정복전 4개 항목이어야 합니다.");
+  assert.equal(navMatches.length, 5, "주 메뉴는 POB · 빌드 가이드 · DB · 제작 · 정복전 5개 항목이어야 합니다.");
   assert.match(siteHeaderTsx, /<span>\{plannerLabel\}<\/span>/);
   assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.guides", "Build Guides"\)\}<\/span>/);
   assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.db", "DB"\)\}<\/span>/);
+  assert.match(siteHeaderTsx, /<span className="site-nav-craft-emblem"[^>]*>[\s\S]*?<Hammer\b[^>]*className="site-nav-craft-icon"[^>]*\/>[\s\S]*?<\/span>\s*<span>\{tKey\("nav\.craft", "Craft"\)\}<\/span>/);
   assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.war", "War Map"\)\}<\/span>/);
 
-  const baseNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item") && !s.includes(":hover") && !s.includes(".is-db") && !s.includes(".is-war") && !s.includes(".is-active") && !s.includes(":focus-visible") && !s.includes("> span"));
+  const baseNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item") && !s.includes(":hover") && !s.includes(".is-db") && !s.includes(".is-craft") && !s.includes(".is-war") && !s.includes(".is-active") && !s.includes(":focus-visible") && !s.includes("> span"));
   const dbNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item.is-db") && !s.includes(":hover") && !s.includes("::before"));
+  const craftNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item.is-craft") && !s.includes(":hover") && !s.includes(".is-active") && !s.includes("::before") && !s.includes("> ") && !s.includes(".site-nav-craft-icon"));
   const warNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item.is-war") && !s.includes(":hover") && !s.includes(".is-active") && !s.includes("::before") && !s.includes("::after") && !s.includes("> "));
   assert.ok(baseNav.length > 0, ".site-nav-item 기본 규칙이 존재해야 합니다.");
   assert.ok(dbNav.length > 0, ".site-nav-item.is-db 규칙이 존재해야 합니다.");
+  assert.ok(craftNav.length > 0, ".site-nav-item.is-craft 규칙이 존재해야 합니다.");
   assert.ok(warNav.length > 0, ".site-nav-item.is-war 규칙이 존재해야 합니다.");
 
   const baseSize = getDecl(baseNav[baseNav.length - 1].body, "font-size");
   const baseWeight = getDecl(baseNav[baseNav.length - 1].body, "font-weight");
   const dbSize = getDecl(dbNav[dbNav.length - 1].body, "font-size") ?? baseSize;
   const dbWeight = getDecl(dbNav[dbNav.length - 1].body, "font-weight") ?? baseWeight;
+  const craftSize = getDecl(craftNav[craftNav.length - 1].body, "font-size") ?? baseSize;
+  const craftWeight = getDecl(craftNav[craftNav.length - 1].body, "font-weight") ?? baseWeight;
   const warSize = getDecl(warNav[warNav.length - 1].body, "font-size") ?? baseSize;
   const warWeight = getDecl(warNav[warNav.length - 1].body, "font-weight") ?? baseWeight;
 
   assert.equal(baseSize, "13px", "주 메뉴 기본 폰트 크기는 13px로 고정되어야 합니다.");
   assert.equal(dbSize, baseSize, "DB 탭의 폰트 크기가 다른 주 메뉴 항목과 동일해야 합니다.");
   assert.equal(dbWeight, baseWeight, "DB 탭의 폰트 굵기가 다른 주 메뉴 항목과 동일해야 합니다.");
+  assert.equal(craftSize, baseSize, "제작 탭의 폰트 크기가 다른 주 메뉴 항목과 동일해야 합니다.");
+  assert.equal(craftWeight, baseWeight, "제작 탭의 폰트 굵기가 다른 주 메뉴 항목과 동일해야 합니다.");
   assert.equal(warSize, baseSize, "정복전 탭의 폰트 크기가 다른 주 메뉴 항목과 동일해야 합니다.");
   assert.equal(warWeight, baseWeight, "정복전 탭의 폰트 굵기가 다른 주 메뉴 항목과 동일해야 합니다.");
 });

@@ -28,6 +28,7 @@ export const CLIENT_ERROR_COMPONENTS = [
   "BuildOverview",
   "GuideEditor",
   "DbView",
+  "CraftSimulatorPage",
   "AdminView",
   "App",
   "Other",
@@ -176,6 +177,7 @@ export function sanitizeTelemetryPagePath(rawPathname: string): string {
   if (path === "/b" || path.startsWith("/b/")) return "/b/:id";
   if (path === "/g" || path.startsWith("/g/")) return "/g/:id";
   if (path === "/db" || path.startsWith("/db/")) return "/db";
+  if (path === "/craft" || path.startsWith("/craft/")) return "/craft";
   if (path === "/war" || path.startsWith("/war/")) return "/war";
   if (path === "/guides" || path.startsWith("/guides/")) return "/guides";
   if (path === "/download" || path.startsWith("/download/")) return "/download";

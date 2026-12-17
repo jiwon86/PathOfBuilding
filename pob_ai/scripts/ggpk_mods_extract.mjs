@@ -5,7 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  buildHeaders, decodeCsd, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime,
+  buildHeaders, CdnBundleLoader, decodeCsd, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime,
   parseCsdBlocks, readDatTable,
 } from './ggpk/lib.mjs';
 
@@ -226,9 +226,18 @@ async function main() {
   const domains = values['pob-024-overlay'] ? OVERLAY_BASE_DOMAINS : BASE_DOMAINS;
   const runtime = await loadDatRuntime(values['runtime-dir'], values.schema);
   if (runtime.schema.version !== runtime.schemaModule.SCHEMA_VERSION) throw new Error('Unsupported DAT schema version');
-  const stat = await fs.stat(values.archive);
-  const disk = stat.isDirectory() || path.basename(values.archive).toLowerCase() === '_.index.bin';
-  const source = await (disk ? DiskBundleLoader : GgpkBundleLoader).open(values.archive);
+  const isCdn = values.archive.startsWith('https://');
+  let stat = null;
+  let disk = false;
+  let source;
+  if (isCdn) {
+    // HTTPS 경로는 CDN 번들 로더로 열고 로컬 GGPK/Bundles2 경로는 기존 방식을 유지한다.
+    source = await CdnBundleLoader.open(values.archive, path.join(values['runtime-dir'], 'cdn-i18n'));
+  } else {
+    stat = await fs.stat(values.archive);
+    disk = stat.isDirectory() || path.basename(values.archive).toLowerCase() === '_.index.bin';
+    source = await (disk ? DiskBundleLoader : GgpkBundleLoader).open(values.archive);
+  }
   try {
     const loader = await runtime.bundles.FileLoader.create(source);
     const tables = {}, sources = [], ko = {};
@@ -257,8 +266,11 @@ async function main() {
     if (!csd) throw new Error('Missing ' + CSD);
     sources.push({ path: CSD, sha256: digest(csd) });
     const pack = { schemaVersion: 1, game: 'poe2',
-      provenance: { copyright: 'Grinding Gear Games', archive: { format: disk ? 'bundles2' : 'ggpk',
-        size: stat.isFile() ? stat.size : null, lastModifiedUtc: stat.mtime.toISOString() },
+      provenance: { copyright: 'Grinding Gear Games', archive: isCdn
+        ? { format: 'cdn', cdnUrl: source.cdnUrl, cdnVersion: source.cdnVersion,
+            indexSha256: source.indexSha256 ?? null }
+        : { format: disk ? 'bundles2' : 'ggpk',
+            size: stat.isFile() ? stat.size : null, lastModifiedUtc: stat.mtime.toISOString() },
         datSchemaVersion: runtime.schema.version, schemaSha256: digest(await fs.readFile(values.schema)), sources },
       scope: { bases: domains.has(COIN_DOMAIN)
           ? "Modifiable bases in crafting domains 1, 2, 11 and 40: equipment, regular single-colour jewels, flasks, charms and Prospero's Coins in BaseItemTypes. Static definitions do not establish availability in play."

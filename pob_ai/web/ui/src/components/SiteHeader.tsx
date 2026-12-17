@@ -1,7 +1,7 @@
 // 전역 공용 사이트 헤더 — 홈(/) · 빌드 가이드(/guides) · DB(/db/*) · 정복전(/war) 간 전환 시 언마운트 없이 동일 골조·좌표를 유지한다.
 
 import React, { useEffect, useState } from "react";
-import { Download, Menu, X } from "lucide-react";
+import { Download, Hammer, Menu, X } from "lucide-react";
 import crestConquerorsUrl from "../assets/war/crest-conquerors.webp";
 import { BRAND_NAME } from "../brand";
 import { dbPath } from "../db/route";
@@ -9,12 +9,13 @@ import { DOWNLOAD_ROUTE_PATH, isRunningInDesktopApp } from "../desktopApp";
 import { guideListPath } from "../guides/route";
 import { LangToggle, useI18n } from "../i18n";
 import { WAR_ROUTE_PATH } from "../war/route";
+import { CRAFT_ROUTE_PATH } from "../craft/route";
 import type { AuthStatus, FeedbackKind, GameId } from "../types";
 import { AccountControl } from "./AccountMenu";
 import { BetaBadge, FeedbackIconButton } from "./BrandPrimitives";
 import { PoeBrandEmblem } from "./PoeIcons";
 
-export type SiteHeaderSection = "home" | "guides" | "db" | "war" | "download";
+export type SiteHeaderSection = "home" | "guides" | "db" | "craft" | "war" | "download";
 
 export interface SiteHeaderProps {
   activeSection: SiteHeaderSection;
@@ -119,6 +120,23 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
               onClick={(e) => handleLinkClick(dbHref, e)}
             >
               <span>{tKey("nav.db", "DB")}</span>
+            </a>
+            <a
+              href={CRAFT_ROUTE_PATH}
+              className={`site-nav-item is-craft ${activeSection === "craft" ? "is-active" : ""}`}
+              aria-current={activeSection === "craft" ? "page" : undefined}
+              title={tKey("nav.craft.title", "In-Game Currency & Omen Crafting Simulator")}
+              onClick={(e) => handleLinkClick(CRAFT_ROUTE_PATH, e)}
+            >
+              <span className="site-nav-craft-emblem" aria-hidden="true">
+                <Hammer size={14} className="site-nav-craft-icon" />
+                <span className="site-nav-craft-sparks">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              </span>
+              <span>{tKey("nav.craft", "Craft")}</span>
             </a>
             <a
               href={WAR_ROUTE_PATH}
@@ -232,6 +250,15 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             onClick={(e) => handleLinkClick(dbHref, e)}
           >
             {tKey("nav.db", "DB")}
+          </a>
+          <a
+            href={CRAFT_ROUTE_PATH}
+            className={`site-mobile-link ${activeSection === "craft" ? "is-active" : ""}`}
+            aria-current={activeSection === "craft" ? "page" : undefined}
+            onClick={(e) => handleLinkClick(CRAFT_ROUTE_PATH, e)}
+          >
+            <Hammer size={14} className="site-nav-craft-icon" aria-hidden="true" />
+            <span>{tKey("nav.craft", "Craft")}</span>
           </a>
           <a
             href={WAR_ROUTE_PATH}

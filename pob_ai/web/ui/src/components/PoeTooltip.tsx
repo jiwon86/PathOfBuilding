@@ -889,13 +889,34 @@ export const PoePassiveTooltip = React.forwardRef<HTMLDivElement, PassiveTooltip
 );
 PoePassiveTooltip.displayName = "PoePassiveTooltip";
 
-function classifyItemMod(line: string): string {
+// PoB 태그({fractured}, {desecrated}, {desecrated:breach}, {desecrated:unrevealed})와 인게임 접미 표기를 분석해 툴팁 줄 클래스를 조합한다.
+export function classifyItemMod(line: string): string {
   const lower = line.toLowerCase();
-  if (lower.includes("(crafted)") || lower.includes("{crafted}")) return "mod-crafted";
-  if (lower.includes("(fractured)") || lower.includes("{fractured}")) return "mod-fractured";
-  if (lower.includes("(enchant)") || lower.includes("{enchant}")) return "mod-enchant";
-  if (lower.includes("(desecrated)") || lower.includes("(scourge)")) return "mod-corrupt";
-  return "";
+  const classes: string[] = [];
+  if (lower.includes("(crafted)") || lower.includes("{crafted}")) classes.push("mod-crafted");
+  if (lower.includes("(fractured)") || lower.includes("{fractured}")) classes.push("mod-fractured");
+  if (lower.includes("(enchant)") || lower.includes("{enchant}")) classes.push("mod-enchant");
+  if (lower.includes("(scourge)") || lower.includes("{scourge}")) classes.push("mod-corrupt");
+
+  const isBreachDesecrated =
+    lower.includes("{desecrated:breach}") || lower.includes("(desecrated:breach)");
+  const isUnrevealedDesecrated =
+    lower.includes("{desecrated:unrevealed}") ||
+    /^(?:unrevealed\s+)?desecrated\s+(?:prefix|suffix)\b/i.test(cleanPoBModTags(line)) ||
+    line.includes("드러나지 않은 훼손된") ||
+    line.includes("未公開の冒涜");
+  const isDesecrated =
+    isBreachDesecrated ||
+    isUnrevealedDesecrated ||
+    lower.includes("{desecrated}") ||
+    lower.includes("(desecrated)") ||
+    /\((?:훼손|모독)[된됨]?\)/.test(line);
+
+  if (isDesecrated) {
+    classes.push(isBreachDesecrated ? "mod-desecrated mod-desecrated-breach" : "mod-desecrated");
+    if (isUnrevealedDesecrated) classes.push("is-unrevealed");
+  }
+  return classes.join(" ");
 }
 
 interface TranslatedItemModLine {
@@ -1783,12 +1804,12 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
           key={m.sourceIndices[0]}
           game={game}
           useKo={useKo}
-          afterText={useLocalized ? m.tr.text : sourceEn}
+          afterText={useLocalized ? cleanPoBModTags(m.tr.text) : sourceEn}
           afterSourceEn={sourceEn}
           beforeText={beforeEn ? (trBefore ? trBefore.text : beforeEn) : undefined}
           beforeSourceEn={beforeEn}
           diffKind={diff?.kind}
-          baseClassName={`poe-tt-mod ${m.unsupported ? "mod-unsupported" : cls}`.trim()}
+          baseClassName={`poe-tt-mod ${cls} ${m.unsupported ? "mod-unsupported" : ""}`.trim()}
           badge={modDiffBadge(diff?.badge, useKo)}
           trailing={
             <>
@@ -2412,6 +2433,13 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
       headerKind !== "quest" &&
       headerKind !== "gem" &&
       isRunicEquipmentBase(equipmentBase);
+    // PoE 2 인게임처럼 훼손(공개·미공개) 옵션을 보유한 장비는 헤더 좌우에 심연 마크를 표시한다.
+    const isDesecratedItem =
+      game === "poe2" &&
+      (influences.some((inf) => inf.toLowerCase() === "desecrated") ||
+        [...enchantLines, ...implicitLines, ...explicitLines].some((line) =>
+          line.cls.includes("mod-desecrated"),
+        ));
     const separator = <ItemTooltipSeparator game={game} kind={headerKind} />;
 
     return (
@@ -2459,6 +2487,7 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
             game={game}
             kind={headerKind}
             runic={isRunic}
+            desecrated={isDesecratedItem}
             title={itemTooltipLabel(name, trName, useLocalized)}
             subtitle={subtitle}
           />

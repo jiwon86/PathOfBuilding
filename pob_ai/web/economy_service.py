@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from decimal import DecimalException
+from decimal import Decimal, DecimalException
 from email.utils import parsedate_to_datetime
 from functools import partial
 from http.client import HTTPException
@@ -15,6 +16,7 @@ from threading import Lock
 from time import time
 from typing import Any, Generic, TypeVar
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from pob_ai.games import GameId, PROFILES
@@ -63,6 +65,33 @@ _CURRENCY_IDS = {
     "greater-jewellers-orb": "greater-jewellers",
     "perfect-jewellers-orb": "perfect-jewellers",
 }
+_CRAFT_FEEDS = {
+    "omen": "Ritual",
+    "essence": "Essences",
+    "rune": "Runes",
+    "soul_core": "SoulCores",
+    "idol": "Idols",
+    "desecrate": "Abyss",
+    "abyssal_eye": "Abyss",
+}
+_CRAFT_NAME_HINTS = {
+    "omen": "Ritual",
+    "essence": "Essences",
+    "rune": "Runes",
+    "soul core": "SoulCores",
+    "idol": "Idols",
+    "jawbone": "Abyss",
+    "rib": "Abyss",
+    "collarbone": "Abyss",
+    "cranium": "Abyss",
+}
+# PriceTable 기본 거래소 조회 목록 밖의 PoE 2 제작 전용 거래소 분류(심연 뼈 등).
+_POE2_CRAFT_EXCHANGE_FEEDS = frozenset({"Abyss"})
+_REFERENCE_ORBS = {
+    "divine orb": "divine",
+    "exalted orb": "exalted",
+    "chaos orb": "chaos",
+}
 _VARIANT_FIELDS = (
     "variant",
     "links",
@@ -95,6 +124,17 @@ class _Feed(Generic[_T]):
     refresh_at: int = 0
     failed: bool = False
     lock: Lock = field(default_factory=Lock)
+
+    def stale(self, now: float) -> bool:
+        return (
+            self.failed
+            or self.checked_at is None
+            or now - self.checked_at > 86400
+            or (
+                self.source_updated_at is not None
+                and now - self.source_updated_at > _STALE_AFTER
+            )
+        )
 
     def refresh(self, path: str, decode: Callable[[Any], _T], ttl: int) -> None:
         now = int(time())
@@ -189,16 +229,98 @@ def _reference_rates(core: dict[str, Any]) -> dict[str, float]:
     return values
 
 
+def _overview_path(game: GameId, league: str, kind: str, category: str) -> str:
+    # PriceTable 기본 목록 밖의 PoE 2 제작 전용 거래소 분류는 직접 거래소 경로를 만든다.
+    if (
+        kind == "exchange"
+        and category in _POE2_CRAFT_EXCHANGE_FEEDS
+        and category not in PriceTable.overview_categories(game, "exchange")
+    ):
+        query = urlencode({"league": league, "type": category})
+        return f"/{game}/api/economy/exchange/current/overview?{query}"
+    return PriceTable.overview_path(game, league, category)
+
+
+def _decode_exchange_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """PriceTable 기본 조회 목록 밖의 PoE 2 거래소 개요(Abyss 등)를 표준 행으로 변환한다."""
+    lines = data["lines"]
+    if not isinstance(lines, list):
+        raise ValueError("invalid overview lines")
+    if not lines:
+        return []
+    core = data["core"]
+    primary = core["primary"]
+    rates = core.get("rates", {})
+    if not isinstance(rates, dict):
+        raise ValueError("invalid exchange rates")
+
+    def rate(currency: str) -> Decimal | None:
+        if primary == currency:
+            return Decimal(1)
+        raw = rates.get(currency)
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            raise ValueError(f"invalid {currency} conversion rate")
+        factor = Decimal(str(raw))
+        if not factor.is_finite() or factor <= 0:
+            raise ValueError(f"invalid {currency} conversion rate")
+        return factor
+
+    divine, chaos, exalted = rate("divine"), rate("chaos"), rate("exalted")
+    if divine is None:
+        raise ValueError("missing divine conversion rate")
+    items = data["items"] if "items" in data else core["items"]
+    names = {item["id"]: item["name"] for item in items}
+    rows: list[dict[str, Any]] = []
+    for line in lines:
+        raw = line["primaryValue"]
+        if isinstance(raw, bool):
+            raise ValueError("invalid quote")
+        value = Decimal(str(raw)) if raw is not None else None
+        rows.append(
+            {
+                "name": names[line["id"]],
+                "baseType": line.get("baseType"),
+                "divineValue": str(value * divine) if value is not None else None,
+                "chaosValue": str(value * chaos)
+                if value is not None and chaos is not None
+                else None,
+                "exaltedValue": str(value * exalted)
+                if value is not None and exalted is not None
+                else None,
+                "variant": line.get("variant"),
+                "corrupted": line.get("corrupted"),
+                "listingCount": None,
+                "volumePrimaryValue": line.get("volumePrimaryValue"),
+                "priceChange7d": None,
+                "sparkline": None,
+            }
+        )
+    return rows
+
+
 def _index(game: GameId, kind: str, category: str, league: str, data: Any) -> _Overview:
     index = _Overview()
-    if category == "Currency":
-        core = data["core"]
+    line_rates: dict[str, float | None] = {}
+    if kind == "exchange":
+        if not isinstance(data, dict):
+            raise ValueError("invalid exchange overview")
+        core = data.get("core", {})
         if not isinstance(core, dict) or any(
             obj.get("league", league) != league for obj in (data, core)
         ):
-            raise ValueError("invalid currency overview")
-        index.rates = _reference_rates(core)
-    rows = PriceTable.overview_rows(game, category, data, include_trends=True)
+            raise ValueError("invalid exchange league")
+        if category == "Currency":
+            index.rates = _reference_rates(core)
+    if (
+        kind == "exchange"
+        and category in _POE2_CRAFT_EXCHANGE_FEEDS
+        and category not in PriceTable.overview_categories(game, "exchange")
+    ):
+        rows = _decode_exchange_rows(data)
+    else:
+        rows = PriceTable.overview_rows(game, category, data, include_trends=True)
     for row, line in zip(rows, data["lines"], strict=True):
         name = row["name"]
         if not isinstance(name, str) or not name.strip():
@@ -219,11 +341,15 @@ def _index(game: GameId, kind: str, category: str, league: str, data: Any) -> _O
         links = row.get("links")
         if links is not None and (type(links) is not int or links < 0):
             raise ValueError("invalid link count")
-        if category == "Currency" and price > 0:
+        if (
+            category == "Currency"
+            and not row.get("variant")
+            and not row.get("corrupted")
+        ):
             slug = _CURRENCY_IDS.get(line["id"], line["id"])
-            if slug in _TRADE_CURRENCIES:
-                # Prefer the reference over the independently rounded quote.
-                index.rates.setdefault(slug, price)
+            if slug in _TRADE_CURRENCIES and slug not in index.rates:
+                # Only a single plain observation can supply a missing core rate.
+                line_rates[slug] = None if slug in line_rates else price
         index.by_name.setdefault(name.casefold(), []).append(
             {
                 "name": name,
@@ -244,6 +370,7 @@ def _index(game: GameId, kind: str, category: str, league: str, data: Any) -> _O
                 "lowSample": count is not None and count < 5,
             }
         )
+    index.rates.update({key: value for key, value in line_rates.items() if value})
     return index
 
 
@@ -256,6 +383,34 @@ def _field(value: str) -> str:
     ):
         raise ValueError("시세 조회에는 한 줄의 이름과 분류만 입력할 수 있습니다.")
     return value.strip()
+
+
+def _craft_materials(
+    materials: Iterable[Mapping[str, Any]],
+) -> tuple[dict[str, str], set[str]]:
+    names: dict[str, str] = {}
+    duplicates: set[str] = set()
+    categories: set[str] = set()
+    for material in materials:
+        key = _field(material.get("id", ""))
+        name = _field(
+            material.get("economyName") or material.get("name", "")
+        ).casefold()
+        if key in names:
+            duplicates.add(key)
+        names[key] = name
+        # 고유 이름이 있는 소켓류·훼손 뼈는 번들의 kind를 우선 사용한다.
+        category = _CRAFT_FEEDS.get(material.get("kind", ""))
+        if category:
+            categories.add(category)
+        elif match := re.search(
+            r"\b(omen|essence|rune|soul core|idol|jawbone|rib|collarbone|cranium)\b",
+            name,
+        ):
+            categories.add(_CRAFT_NAME_HINTS[match[1]])
+    for key in duplicates:
+        del names[key]
+    return names, categories
 
 
 def _quote_rank(
@@ -283,6 +438,13 @@ class EconomyService:
             game: {} for game in PROFILES
         }
         self._locks = {game: Lock() for game in PROFILES}
+        # Bound parallel cold-cache requests across all crafting clients.
+        self._craft_pool = ThreadPoolExecutor(
+            max_workers=3, thread_name_prefix="craft-prices"
+        )
+
+    def close(self) -> None:
+        self._craft_pool.shutdown()
 
     def _league_ids(self, game: GameId) -> tuple[str, ...]:
         # Share a single registry refresh without waiting for item overview downloads.
@@ -320,7 +482,7 @@ class EconomyService:
         # without queueing behind downloads of unrelated item categories.
         with feed.lock:
             feed.refresh(
-                PriceTable.overview_path(game, league, category),
+                _overview_path(game, league, kind, category),
                 partial(_index, game, kind, category, league),
                 1800 if game == "poe2" else 900,
             )
@@ -355,19 +517,92 @@ class EconomyService:
         )
         if feed.data is None or feed.checked_at is None:
             return result
-        now = time()
-        if (
-            feed.failed
-            or now - feed.checked_at > 86400
-            or (
-                feed.source_updated_at is not None
-                and now - feed.source_updated_at > _STALE_AFTER
-            )
-        ):
+        if feed.stale(time()):
             return {**result, "stale": True}
         if len(feed.data.rates) < 2:
             return result
         return {**result, "available": True, "ratesToDivine": feed.data.rates.copy()}
+
+    def craft_prices(
+        self,
+        game: GameId,
+        materials: Iterable[Mapping[str, Any]],
+        league: str | None = None,
+    ) -> dict[str, Any]:
+        """Quote one bundle against a common, fresh Divine/Exalted rate."""
+        if game not in PROFILES:
+            raise ValueError("잘못된 게임입니다.")
+        if league is not None:
+            league = _field(league)
+        names, categories = _craft_materials(materials)
+        leagues = self._league_ids(game)
+        if league is None and leagues:
+            league = leagues[0]
+        prices: dict[str, dict[str, float]] = {}
+        result: dict[str, Any] = {
+            "game": game,
+            "league": league,
+            "updatedAt": None,
+            "divineToExalted": None,
+            "prices": prices,
+        }
+        if league is None or league not in leagues:
+            return result
+        overview = partial(self._overview, game, league, "exchange")
+        currency = overview("Currency")
+        if (
+            currency.data is None
+            or currency.checked_at is None
+            or currency.stale(time())
+        ):
+            return result
+        rates = currency.data.rates
+        exalted = rates.get("exalted")
+        if not exalted or not math.isfinite(1 / exalted):
+            return result
+
+        allowed_categories = set(PriceTable.overview_categories(game, "exchange"))
+        if game == "poe2":
+            allowed_categories.update(_POE2_CRAFT_EXCHANGE_FEEDS)
+        categories.intersection_update(allowed_categories)
+        feeds = [currency, *self._craft_pool.map(overview, sorted(categories))]
+        now = time()
+        if currency.stale(now):
+            return result
+        # Index each needed feed once. A repeated ordinary name is ambiguous
+        # even if the provider quotes the same price for both observations.
+        requested = set(names.values())
+        quotes: dict[str, tuple[float, int]] = {}
+        ambiguous: set[str] = set()
+        for feed in feeds:
+            if feed.data is None or feed.checked_at is None or feed.stale(now):
+                continue
+            stamp = feed.source_updated_at or feed.checked_at
+            for name in requested.intersection(feed.data.by_name):
+                for row in feed.data.by_name[name]:
+                    if row["variant"] or row["corrupted"]:
+                        continue
+                    if name in quotes:
+                        ambiguous.add(name)
+                    quotes[name] = row["divineValue"], stamp
+
+        rate_stamp = currency.source_updated_at or currency.checked_at
+        updated_at = rate_stamp
+        exalted_unit = Decimal(str(exalted))
+        for key, name in names.items():
+            if name in ambiguous:
+                continue
+            # The provider may omit its primary orb from the item list.
+            rate = rates.get(_REFERENCE_ORBS.get(name, key))
+            if rate is None and name not in quotes:
+                continue
+            divine, stamp = (rate, rate_stamp) if rate is not None else quotes[name]
+            value = float(Decimal(str(divine)) / exalted_unit)
+            if value > 0 and math.isfinite(value):
+                prices[key] = {"divine": divine, "exalted": value}
+                updated_at = min(updated_at, stamp)
+        result.update(updatedAt=updated_at, divineToExalted=1 / exalted)
+        return result
 
     def lookup(
         self,

@@ -94,16 +94,16 @@ def read_client(
     return json.loads(result.stdout)
 
 
-def _rows(client: Mapping[str, Any], name: str, code: str = "en") -> list[dict]:
+def table_rows(client: Mapping[str, Any], name: str, code: str = "en") -> list[dict]:
     table = client["tables"][name][_FOLDERS[code]]
     if table is None:
         raise PoolError(f"{name}: {code} 표가 클라이언트에 없습니다")
     return table["rows"]
 
 
-def _localized_rows(client: Mapping[str, Any], name: str) -> dict[str, list[dict]]:
+def localized_rows(client: Mapping[str, Any], name: str) -> dict[str, list[dict]]:
     """번역 표는 영어 표와 행 수가 같아야 행 번호로 짝지을 수 있다."""
-    rows = {code: _rows(client, name, code) for code in LANGS}
+    rows = {code: table_rows(client, name, code) for code in LANGS}
     if len({len(r) for r in rows.values()}) != 1:
         raise PoolError(f"{name}: 언어별 행 수가 다릅니다")
     return rows
@@ -113,9 +113,9 @@ def _localized_rows(client: Mapping[str, Any], name: str) -> dict[str, list[dict
 
 _LINK = re.compile(r"\[([^\[\]|]+)(?:\|([^\[\]]+))?\]")
 _COLOUR = re.compile(r"<[a-zA-Z0-9_]+>\{\{?([^{}]*)\}?\}")
-_PLACEHOLDER = re.compile(r"\{(\d*)(?::([^{}]*))?\}")
-_RULE = re.compile(r"#|!-?\d+|-?\d+|(?:#|-?\d+)\|(?:#|-?\d+)")
-_IGNORED = {"canonical_line": 0, "canonical_stat": 1, "reminderstring": 1}
+PLACEHOLDER = re.compile(r"\{(\d*)(?::([^{}]*))?\}")
+RULE = re.compile(r"#|!-?\d+|-?\d+|(?:#|-?\d+)\|(?:#|-?\d+)")
+IGNORED_FUNCTIONS = {"canonical_line": 0, "canonical_stat": 1, "reminderstring": 1}
 # 일반 스탯 설명(stat_descriptions·passive_skill)에 문구가 없는 스탯. 보조 젬용 문구
 # ("보조받는 스킬의 명중은…")를 빌리면 뜻이 달라지므로 스탯 Id를 그대로 보여 준다.
 # 1.0 클라이언트: 냉기·번개판에는 일반 문구가 있지만 화염판(상급 용암 친화력)에는 없다.
@@ -168,7 +168,7 @@ _NUMERIC: dict[str, Callable[[float], float]] = {
 }
 
 
-def _number(value: float | str) -> str:
+def format_number(value: float | str) -> str:
     if isinstance(value, str):
         return value
     if float(value).is_integer():
@@ -176,13 +176,13 @@ def _number(value: float | str) -> str:
     return f"{value:g}"
 
 
-def _plain(text: str) -> str:
+def plain_text(text: str) -> str:
     return _COLOUR.sub(r"\1", _LINK.sub(lambda m: m[2] or m[1], text)).replace(
         "%%", "%"
     )
 
 
-def _matches(rule: str, value: float) -> bool:
+def rule_matches(rule: str, value: float) -> bool:
     if rule == "#":
         return True
     if rule.startswith("!"):
@@ -239,9 +239,9 @@ class StatTexts:
         vals = [values.get(stat, (0, 0)) for stat in block["statIds"]]
         for variant in variants:
             rules = variant["prefix"].split()
-            if len(rules) != len(vals) or not all(_RULE.fullmatch(r) for r in rules):
+            if len(rules) != len(vals) or not all(RULE.fullmatch(r) for r in rules):
                 raise PoolError(f"{block['statIds']}: 조건을 해석할 수 없습니다")
-            if all(_matches(r, v[0]) for r, v in zip(rules, vals, strict=True)):
+            if all(rule_matches(r, v[0]) for r, v in zip(rules, vals, strict=True)):
                 return self._format(variant, vals, block["statIds"], code)
         raise PoolError(f"{block['statIds']} {vals}: 맞는 설명 조건이 없습니다")
 
@@ -257,8 +257,8 @@ class StatTexts:
         i = 0
         while i < len(tokens):
             name = tokens[i]
-            if name in _IGNORED:
-                i += 1 + _IGNORED[name]
+            if name in IGNORED_FUNCTIONS:
+                i += 1 + IGNORED_FUNCTIONS[name]
                 continue
             if i + 1 >= len(tokens) or not tokens[i + 1].isdigit():
                 raise PoolError(f"{stat_ids}: 함수 {name}의 대상이 없습니다")
@@ -291,18 +291,18 @@ class StatTexts:
                 raise PoolError(f"{stat_ids}: 모르는 숫자 형식 {fmt}")
             low, high = shown[index]
             if low == high:
-                text = _number(low)
+                text = format_number(low)
                 plus = fmt == "+d" and not isinstance(low, str) and low >= 0
                 return ("+" if plus else "") + text
             if isinstance(low, str) or isinstance(high, str):
                 raise PoolError(f"{stat_ids}: 이름 범위를 표시할 수 없습니다")
             if fmt == "+d":
                 if high < 0:
-                    return f"-({_number(-low)}-{_number(-high)})"
-                return f"+({_number(low)}-{_number(high)})"
-            return f"({_number(low)}-{_number(high)})"
+                    return f"-({format_number(-low)}-{format_number(-high)})"
+                return f"+({format_number(low)}-{format_number(high)})"
+            return f"({format_number(low)}-{format_number(high)})"
 
-        rendered = _PLACEHOLDER.sub(replace, _plain(variant["text"]))
+        rendered = PLACEHOLDER.sub(replace, plain_text(variant["text"]))
         lines = [line.strip() for line in rendered.split("\n")]
         if not all(lines) or any(re.search(r"[{}\[\]]", line) for line in lines):
             raise PoolError(f"{stat_ids}: 표시 줄을 만들 수 없습니다 {lines}")
@@ -440,9 +440,9 @@ _AFFINITY_HANDLERS = {
 
 
 def _poe2_mods(client: Mapping[str, Any]) -> list[dict[str, Any]]:
-    stat_ids = [row["Id"] for row in _rows(client, "Stats")]
+    stat_ids = [row["Id"] for row in table_rows(client, "Stats")]
     mods = []
-    for row in _rows(client, "Mods"):
+    for row in table_rows(client, "Mods"):
         if row["GenerationType"] != _UNIQUE:
             continue
         stats = [
@@ -470,34 +470,34 @@ def _legacy_stats(mods: Sequence[Mapping[str, Any]]) -> list[str]:
 
 
 def _poe2_stat_ids(client: Mapping[str, Any]) -> set[str]:
-    stat_ids = [row["Id"] for row in _rows(client, "Stats")]
-    wanted = {stat_ids[row["Stat"]] for row in _rows(client, "AffinityStats")}
+    stat_ids = [row["Id"] for row in table_rows(client, "Stats")]
+    wanted = {stat_ids[row["Stat"]] for row in table_rows(client, "AffinityStats")}
     wanted.update(_legacy_stats(_poe2_mods(client)))
     wanted.add(_KEYSTONE_STAT)
-    for row in _rows(client, "Affinities"):
+    for row in table_rows(client, "Affinities"):
         wanted.update(
             stat_ids[row[f"Stat{k}"]]
             for k in range(1, 8)
             if row[f"Stat{k}"] is not None
         )
-    for row in _rows(client, "UniqueMagesLegacy"):
+    for row in table_rows(client, "UniqueMagesLegacy"):
         wanted.update(stat_ids[s] for s in row["Stats"])
-    passives = _rows(client, "PassiveSkills")
-    for row in _rows(client, "PassiveKeystoneList"):
+    passives = table_rows(client, "PassiveSkills")
+    for row in table_rows(client, "PassiveKeystoneList"):
         wanted.update(stat_ids[s] for s in passives[row["Passive"]]["Stats"])
     return wanted
 
 
 def build_poe2(client: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    stat_ids = [row["Id"] for row in _rows(client, "Stats")]
-    tags = [row["Id"] for row in _rows(client, "Tags")]
+    stat_ids = [row["Id"] for row in table_rows(client, "Stats")]
+    tags = [row["Id"] for row in table_rows(client, "Tags")]
     mods = _poe2_mods(client)
-    tiers = _rows(client, "AffinityTiers")
-    types = _rows(client, "AffinityTypes")
-    affinities = _rows(client, "Affinities")
-    legacies = _localized_rows(client, "UniqueMagesLegacy")
-    keystones = _localized_rows(client, "PassiveKeystoneList")
-    passives = _rows(client, "PassiveSkills")
+    tiers = table_rows(client, "AffinityTiers")
+    types = table_rows(client, "AffinityTypes")
+    affinities = table_rows(client, "Affinities")
+    legacies = localized_rows(client, "UniqueMagesLegacy")
+    keystones = localized_rows(client, "PassiveKeystoneList")
+    passives = table_rows(client, "PassiveSkills")
 
     by_tier: dict[str, dict[int, dict]] = {}
     for row in affinities:
@@ -511,7 +511,7 @@ def build_poe2(client: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
         return lambda value, code: by_tier[tier][value]["Id"]
 
     def display(rows: Mapping[str, list[dict]]) -> Lookup:
-        return lambda value, code: _plain(rows[code][value - 1]["DisplayText"])
+        return lambda value, code: plain_text(rows[code][value - 1]["DisplayText"])
 
     lookups: dict[str, Lookup] = {
         handler: affinity_name(tier) for tier, handler in _AFFINITY_HANDLERS.items()
@@ -523,7 +523,7 @@ def build_poe2(client: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     # ---- Pale Sovereign's Demand
     selection = {
         tiers[row["AffinityTier"]]["Id"]: stat_ids[row["Stat"]]
-        for row in _rows(client, "AffinityStats")
+        for row in table_rows(client, "AffinityStats")
     }
     if set(selection) != set(_AFFINITY_GROUPS) or set(by_tier) != set(_AFFINITY_GROUPS):
         raise PoolError(f"친화도 등급이 예상과 다릅니다: {sorted(selection)}")
@@ -687,9 +687,9 @@ _PEARL_SLOT = re.compile(r"PelagicPearlSlotType")
 
 
 def _poe1_mods(client: Mapping[str, Any]) -> list[dict[str, Any]]:
-    stat_ids = [row["Id"] for row in _rows(client, "Stats")]
+    stat_ids = [row["Id"] for row in table_rows(client, "Stats")]
     mods = []
-    for row in _rows(client, "Mods"):
+    for row in table_rows(client, "Mods"):
         if row["GenerationType"] != _UNIQUE:
             continue
         stats = [
@@ -711,13 +711,15 @@ def _by_index(
             raise PoolError(f"{what}: 언어별 Index 순서가 다릅니다")
         if row["Index"] in names:
             raise PoolError(f"{what}: Index {row['Index']}가 중복됩니다")
-        names[row["Index"]] = {code: _plain(rows[code][i][column]) for code in LANGS}
+        names[row["Index"]] = {
+            code: plain_text(rows[code][i][column]) for code in LANGS
+        }
     return names
 
 
 def _client_strings(client: Mapping[str, Any], pattern: re.Pattern[str]) -> list[dict]:
     """ClientStrings는 Id로 짝짓는다(언어별 행 순서가 다를 수 있다)."""
-    tables = {code: _rows(client, "ClientStrings", code) for code in LANGS}
+    tables = {code: table_rows(client, "ClientStrings", code) for code in LANGS}
     ids = [row["Id"] for row in tables["en"] if pattern.match(row["Id"])]
     found = []
     for key in ids:
@@ -728,7 +730,7 @@ def _client_strings(client: Mapping[str, Any], pattern: re.Pattern[str]) -> list
                 raise PoolError(
                     f"ClientStrings {key}: {code} 행이 {len(matches)}개입니다"
                 )
-            texts[code] = _plain(matches[0])
+            texts[code] = plain_text(matches[0])
         found.append(texts)
     if not found:
         raise PoolError(f"ClientStrings {pattern.pattern}: 행이 없습니다")
@@ -760,13 +762,13 @@ def _pool_indices(names: Mapping[int, Any], value: Value, what: str) -> list[int
 def build_poe1(client: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     mods = _poe1_mods(client)
     supports = _by_index(
-        _localized_rows(client, "IndexableSupportGems"), "Name", "IndexableSupportGems"
+        localized_rows(client, "IndexableSupportGems"), "Name", "IndexableSupportGems"
     )
     skills = _by_index(
-        _localized_rows(client, "IndexableSkillGems"), "Name1", "IndexableSkillGems"
+        localized_rows(client, "IndexableSkillGems"), "Name1", "IndexableSkillGems"
     )
     pearl_gems = _by_index(
-        _localized_rows(client, "IndexableNonActiveSupportGems"),
+        localized_rows(client, "IndexableNonActiveSupportGems"),
         "Name",
         "IndexableNonActiveSupportGems",
     )

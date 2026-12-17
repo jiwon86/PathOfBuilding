@@ -107,7 +107,7 @@ const GameI18nContext = createContext<GameI18nContextValue>({
   translateItemName: (_g, name) => EMPTY_TEXT(name),
   translateNodeName: (_g, name) => EMPTY_TEXT(name),
   translateNodeById: (_g, _id, fallbackName) => EMPTY_TEXT(fallbackName),
-  translateStatLine: (_g, line) => EMPTY_TEXT(line),
+  translateStatLine: (_g, line) => EMPTY_TEXT(line.replace(POB_TAG_RE, "").trim()),
   translateFlavourLine: (_g, line) => EMPTY_TEXT(line),
   translateNode: (_g, node) => ({
     name: EMPTY_TEXT(node.name || `Node #${node.id}`),

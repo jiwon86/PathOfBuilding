@@ -8,6 +8,7 @@ export type PageviewBucket =
   | "home"
   | "build"
   | "db"
+  | "craft"
   | "guides"
   | "download"
   | "overlay_pair"
@@ -41,6 +42,7 @@ export function classifyPageviewBucket(pathname: string): PageviewBucket | null 
   if (normalized === "/overlay/pair" || normalized.startsWith("/overlay/pair/")) {
     return "overlay_pair";
   }
+  if (normalized === "/craft" || normalized.startsWith("/craft/")) return "craft";
   if (normalized === "/war" || normalized.startsWith("/war/")) return "war";
   return null;
 }

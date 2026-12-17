@@ -78,6 +78,7 @@ from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
 from .auth_store import AuthStore, UserRecord
 from .config_i18n import config_translations
 from .config_korean_tooltip_templates import korean_config_tooltip
+from .craft_api import CraftImportError, CraftRulesStore, CraftRulesUnavailable
 from .db_seo import DbSeoService
 from .db_store import DbCategory, DbStore, DbUnavailableError, InvalidDbIdError
 from .desktop_releases import (
@@ -1088,6 +1089,7 @@ def create_app(
     keywords: KeywordCatalog | None = None,
     i18n_bundle_dir: Path | None = None,
     db_bundle_dir: Path | None = None,
+    craft_rules_dir: Path | None = None,
     db_store: DbStore | None = None,
     public_mode: bool = False,
     trusted_proxies: tuple[str, ...] = (),
@@ -1197,6 +1199,7 @@ def create_app(
     localization = localization if localization is not None else LocalizationCatalog()
     keywords = keywords if keywords is not None else KeywordCatalog()
     economy = EconomyService(bundle=bundle)
+    craft_rules = CraftRulesStore(craft_rules_dir)
     # Coalesce cold league requests before they occupy the shared thread pool.
     league_requests = {game: asyncio.Lock() for game in ("poe1", "poe2")}
     clipboard = ItemClipboardNormalizer(bundle, static_db)
@@ -1326,6 +1329,7 @@ def create_app(
         async with AsyncExitStack() as shutdown:
             # 종료 시 점검기부터 정리하고, 공용 스레드풀은 마지막까지 유지한다.
             shutdown.callback(io_pool.shutdown, wait=False)
+            shutdown.push_async_callback(asyncio.to_thread, economy.close)
             shutdown.push_async_callback(asyncio.to_thread, sessions.close)
             shutdown.push_async_callback(asyncio.to_thread, jobs.close)
             shutdown.push_async_callback(asyncio.to_thread, update_watch.stop)
@@ -1561,6 +1565,113 @@ def create_app(
             request.state.usage_event = ("overlay_price_check", game)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    async def craft_rules_error(request: Request, exc: Exception) -> JSONResponse:
+        _LOG.error("Cannot load crafting rules", exc_info=exc)
+        return _error_response(
+            "제작 규칙을 불러올 수 없습니다", 503, code="craft_rules_unavailable"
+        )
+
+    async def craft_rules_ep(request: Request) -> Response:
+        try:
+            game = _parse_game(request.path_params["game"])
+            rules = await asyncio.to_thread(craft_rules.load, game)
+        except WebInputError as exc:
+            return _error_response(str(exc))
+        if rules is None:
+            return _error_response("제작 규칙이 없는 게임입니다", 404)
+        return _encoded_json_response(
+            request,
+            raw=rules.raw,
+            gzipped=rules.gzipped,
+            etag=rules.etag,
+            cache_control="public, max-age=300, must-revalidate",
+        )
+
+    async def craft_economy_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "economy"):
+            return limited
+        query = request.query_params
+        if set(query) - {"league"} or len(query.multi_items()) > 1:
+            return _error_response("리그 하나만 지정할 수 있습니다")
+        try:
+            game = _parse_game(request.path_params["game"])
+            rules = await asyncio.to_thread(craft_rules.load, game)
+            if rules is None:
+                return _error_response("제작 규칙이 없는 게임입니다", 404)
+            result = await asyncio.to_thread(
+                economy.craft_prices, game, rules.materials, league=query.get("league")
+            )
+        except ValueError as exc:
+            return _error_response(str(exc))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    async def craft_import_ep(request: Request) -> JSONResponse:
+        if limited := limits.check(request, "compare"):
+            return limited
+        sid = request.path_params.get("sid")
+        try:
+            body = await read_json_body(
+                request, limit=_MAX_COMPARE_BODY_BYTES, reject_duplicate_keys=True
+            )
+            fields = {"slot"} if sid else {"game", "text"}
+            if (
+                not isinstance(body, dict)
+                or set(body) != fields
+                or not all(isinstance(v, str) and v.strip() for v in body.values())
+            ):
+                raise WebInputError("제작할 아이템 원문 또는 장비 슬롯이 필요합니다")
+            if sid:
+                try:
+                    session = await asyncio.to_thread(sessions.get, sid)
+                except KeyError:
+                    return _session_not_found_response()
+                game = session.game
+            else:
+                game = _parse_game(body["game"])
+                _validate_item_text(body["text"])
+            rules = await asyncio.to_thread(craft_rules.load, game)
+            if rules is None:
+                return _error_response("제작 규칙이 없는 게임입니다", 404)
+            if sid:
+                slot = body["slot"]
+                if len(slot) > 128 or not slot.isprintable():
+                    raise WebInputError("유효한 장비 슬롯을 지정하세요")
+
+                def read_slot() -> tuple[dict[str, Any], int | None, int]:
+                    # 비교와 마찬가지로 읽기만 수행한다. 룬 후보 전체는 가져오지 않는다.
+                    with sessions.use_engine(session) as engine:
+                        equipped = engine.get_item(slot).get("item")
+                        level = session.summary_cache.get("level")
+                        revision = session.history.revision
+                    if not equipped:
+                        raise WebInputError("빈 슬롯입니다 / Empty equipment slot")
+                    return equipped, level, revision
+
+                try:
+                    equipped, level, revision = await asyncio.to_thread(read_slot)
+                except KeyError:
+                    return _session_not_found_response()
+                result = await asyncio.to_thread(
+                    rules.import_item,
+                    equipped.get("raw") or "",
+                    equipped=equipped,
+                    character_level=level,
+                )
+                result.update(slot=slot, revision=revision)
+            else:
+                result = await asyncio.to_thread(rules.import_item, body["text"])
+        except JsonBodyError as exc:
+            return _error_response(
+                str(exc.detail), exc.status_code, code="invalid_json_body"
+            )
+        except CraftImportError as exc:
+            return _error_response(str(exc), 422, code="unsupported_craft_item")
+        except WebInputError as exc:
+            return _error_response(str(exc), code="invalid_argument")
+        except EngineError as exc:
+            return _exception_error_response(exc, 400, request=request)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     async def _db_game_blob_response(
         request: Request,
         loader: Any,
@@ -1649,7 +1760,16 @@ def create_app(
             not isinstance(body, dict)
             or set(body) != {"page"}
             or body["page"]
-            not in ("home", "build", "db", "war", "guides", "download", "overlay_pair")
+            not in (
+                "home",
+                "build",
+                "db",
+                "craft",
+                "war",
+                "guides",
+                "download",
+                "overlay_pair",
+            )
         ):
             return _error_response("페이지 조회 요청 형식이 올바르지 않습니다")
         # 페이지 분류는 검증에만 사용하며 URL·식별자 없이 기존 집계에 한 번만 기록한다.
@@ -4026,6 +4146,11 @@ def create_app(
         ),
         Route("/api/sessions/{sid}/items/compare", compare_item_ep, methods=["POST"]),
         Route(
+            "/api/sessions/{sid}/items/craft/import-slot",
+            craft_import_ep,
+            methods=["POST"],
+        ),
+        Route(
             "/api/sessions/{sid}/items/compare-slots",
             compare_slots_ep,
             methods=["POST"],
@@ -4087,6 +4212,9 @@ def create_app(
         Route("/api/games/{game}/catalogue", get_catalogue_ep, methods=["GET"]),
         Route("/api/economy/{game}/leagues", economy_leagues_ep, methods=["GET"]),
         Route("/api/economy/{game}/lookup", economy_lookup_ep, methods=["GET"]),
+        Route("/api/craft/{game}/rules", craft_rules_ep, methods=["GET"]),
+        Route("/api/craft/{game}/economy", craft_economy_ep, methods=["GET"]),
+        Route("/api/craft/import", craft_import_ep, methods=["POST"]),
         Route("/api/metrics/pageview", record_pageview_ep, methods=["POST"]),
         Route("/api/db/{game}/index", get_db_index_ep, methods=["GET"]),
         Route("/api/db/{game}/skills-lookup", get_db_skills_lookup_ep, methods=["GET"]),
@@ -4153,6 +4281,15 @@ def create_app(
                     name="showcase",
                 )
             )
+        craft_icons = dist / "craft" / "poe2" / "icons"
+        if craft_icons.is_dir():
+            routes.append(
+                Mount(
+                    "/craft/poe2/icons",
+                    app=StaticFiles(directory=str(craft_icons)),
+                    name="craft_icons",
+                )
+            )
 
         async def get_sitemap_shard_ep(request: Request) -> Response:
             shard_name = request.path_params.get("name", "")
@@ -4202,12 +4339,13 @@ def create_app(
                     return FileResponse(asset)
                 return Response(status_code=404)
             if path == "api" or path.startswith(
-                ("api/", "assets/", "showcase/", "desktop/")
+                ("api/", "assets/", "showcase/", "desktop/", "craft/poe2/icons/")
             ):
                 request.state.unknown_api_route = True
                 return _error_response("경로를 찾을 수 없습니다", 404)
             share = path.startswith("b/") and path.count("/") == 1 and len(path) > 2
             db_page = path == "db" or path.startswith("db/")
+            craft_page = path == "craft" or path.startswith("craft/")
             war_page = path == "war" or path.startswith("war/")
             guide_detail = (
                 path.startswith("g/") and path.count("/") == 1 and len(path) > 2
@@ -4218,6 +4356,7 @@ def create_app(
                 or path.startswith("overlay/pair/")
                 or share
                 or db_page
+                or craft_page
                 or war_page
                 or guide_page
             ):
@@ -4235,7 +4374,7 @@ def create_app(
                 )
                 if page is not None:
                     return page
-            if db_page or war_page or path in {"guides", "download"}:
+            if db_page or craft_page or war_page or path in {"guides", "download"}:
                 page = await asyncio.to_thread(
                     db_seo.render_page, dist / "index.html", "/" + path, page_lang
                 )
@@ -4343,6 +4482,7 @@ def create_app(
         middleware=middleware,
         lifespan=lifespan,
         exception_handlers={
+            CraftRulesUnavailable: craft_rules_error,
             OverlayError: handle_overlay_error,
             JsonBodyError: invalid_body,
             HistoryConflict: session_error,

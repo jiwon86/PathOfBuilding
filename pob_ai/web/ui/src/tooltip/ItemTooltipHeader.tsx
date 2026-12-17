@@ -1,4 +1,5 @@
 import type { CSSProperties, ReactNode } from "react";
+import veiledItemSymbolUrl from "../assets/tooltip-mods/veiled-item-symbol.webp";
 import { resolveTooltipHeaderAssets, type TooltipHeaderGame, type TooltipHeaderKind } from "./tooltipHeaderAssets";
 import "./ItemTooltipHeader.css";
 
@@ -11,14 +12,22 @@ interface HeaderText {
 interface HeaderProps extends HeaderText {
   kind: TooltipHeaderKind;
   runic?: boolean;
+  /** PoE 2 훼손(Desecrated) 아이템 여부 — 헤더 좌우 메달리온에 공식 심연 마크(VeiledItemSymbol) 표기 */
+  desecrated?: boolean;
 }
 
-export function ItemTooltipHeader({ game, kind, title, subtitle, runic }: HeaderProps) {
+export function ItemTooltipHeader({ game, kind, title, subtitle, runic, desecrated }: HeaderProps) {
   const hasSubtitle = subtitle != null && subtitle !== false && subtitle !== "";
   const frame = resolveTooltipHeaderAssets(game, kind, {
     lines: hasSubtitle ? "double" : "single",
     runic,
   });
+  const showDesecratedSymbol =
+    Boolean(desecrated) &&
+    game === "poe2" &&
+    kind !== "gem" &&
+    kind !== "currency" &&
+    kind !== "quest";
   const style = {
     "--header-left": `url("${frame.left}")`,
     "--header-middle": `url("${frame.middle}")`,
@@ -32,8 +41,30 @@ export function ItemTooltipHeader({ game, kind, title, subtitle, runic }: Header
   } as CSSProperties;
 
   return (
-    <div className="item-tooltip-header" data-kind={kind} style={style}>
+    <div
+      className={`item-tooltip-header${showDesecratedSymbol ? " is-desecrated" : ""}`}
+      data-kind={kind}
+      style={style}
+    >
       <span className="item-tooltip-header-art" aria-hidden="true" />
+      {showDesecratedSymbol && (
+        <>
+          <img
+            src={veiledItemSymbolUrl}
+            alt=""
+            className="item-tooltip-header-influence is-left"
+            aria-hidden="true"
+            draggable={false}
+          />
+          <img
+            src={veiledItemSymbolUrl}
+            alt=""
+            className="item-tooltip-header-influence is-right"
+            aria-hidden="true"
+            draggable={false}
+          />
+        </>
+      )}
       <div className="item-tooltip-header-title">{title}</div>
       {hasSubtitle && <div className="item-tooltip-header-subtitle">{subtitle}</div>}
     </div>

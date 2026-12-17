@@ -5,7 +5,9 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { parseArgs } from 'node:util';
 import { buildGemTableLayout } from './ggpk/gem_schema.mjs';
-import { buildHeaders, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, readDatTable } from './ggpk/lib.mjs';
+import {
+  buildHeaders, CdnBundleLoader, DiskBundleLoader, GgpkBundleLoader, loadDatRuntime, readDatTable,
+} from './ggpk/lib.mjs';
 
 const key = value => (value ?? '').trim().toLowerCase();
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -199,11 +201,17 @@ async function main() {
   if (inputs.schemaVersion !== 1 || !['poe1', 'poe2'].includes(inputs.game) || !Array.isArray(inputs.targets)) {
     throw new Error('Expected a PoE DB icon target list');
   }
-  const archive = await fs.realpath(values.archive);
-  const stat = await fs.stat(archive);
   const runtime = await loadDatRuntime(values['runtime-dir'], values.schema);
-  const source = stat.isDirectory() || path.basename(archive).toLowerCase() === '_.index.bin'
-    ? await DiskBundleLoader.open(archive) : await GgpkBundleLoader.open(archive);
+  let source;
+  if (values.archive.startsWith('https://')) {
+    // HTTPS 경로는 CDN 번들 로더로 열고 로컬 GGPK/Bundles2 경로는 기존 방식을 유지한다.
+    source = await CdnBundleLoader.open(values.archive, path.join(values['runtime-dir'], 'cdn-i18n'));
+  } else {
+    const archive = await fs.realpath(values.archive);
+    const stat = await fs.stat(archive);
+    source = stat.isDirectory() || path.basename(archive).toLowerCase() === '_.index.bin'
+      ? await DiskBundleLoader.open(archive) : await GgpkBundleLoader.open(archive);
+  }
   try {
     const loader = await runtime.bundles.FileLoader.create(source);
     const { tables, sources } = await readIconTables(loader, runtime, inputs.game);

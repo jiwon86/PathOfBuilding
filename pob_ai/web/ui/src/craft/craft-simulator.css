@@ -1,0 +1,2248 @@
+/* 인게임 화폐 보관함형 크래프팅 시뮬레이터(/craft) 스타일시트 */
+
+.craft-sim-page {
+  --cs-bg: #0c0d11;
+  --cs-panel: #13151c;
+  --cs-panel-alt: #181a23;
+  --cs-bronze: #b89558;
+  --cs-gold: #dfbe7f;
+  --cs-gold-bright: #f5deb0;
+  --cs-line: rgba(164, 134, 82, 0.28);
+  --cs-line-strong: rgba(206, 171, 108, 0.54);
+  --cs-blue: #89aee8;
+  --cs-crimson: #e05252;
+  --cs-teal: #57d1c9;
+  --cs-text: #ece5d5;
+  --cs-dim: #9d9587;
+
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 52px);
+  background:
+    radial-gradient(ellipse 80% 50% at 30% 10%, rgba(165, 120, 56, 0.09), transparent 65%),
+    linear-gradient(180deg, #0e0f14 0%, #090a0d 100%);
+  color: var(--cs-text);
+  box-sizing: border-box;
+}
+
+/* 상단 커맨드 바 */
+.craft-sim-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 18px;
+  background: rgba(16, 18, 24, 0.94);
+  border-bottom: 1px solid var(--cs-line);
+}
+
+.craft-sim-topbar-left,
+.craft-sim-topbar-center,
+.craft-sim-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.craft-sim-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.craft-sim-title-group h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--cs-gold-bright);
+  letter-spacing: 0.01em;
+}
+
+.craft-policy-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.craft-sim-policy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: #d7c7a5;
+  background: rgba(184, 149, 88, 0.13);
+  border: 1px solid rgba(184, 149, 88, 0.36);
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.craft-sim-policy-badge:hover,
+.craft-sim-policy-badge.is-open {
+  border-color: var(--cs-gold);
+  background: rgba(184, 149, 88, 0.24);
+  color: var(--cs-gold-bright);
+}
+
+.craft-policy-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 4200;
+  width: min(410px, calc(100vw - 32px));
+  padding: 13px 15px;
+  border-radius: 8px;
+  border: 1px solid var(--cs-line-strong);
+  background: linear-gradient(180deg, rgba(24, 26, 35, 0.98) 0%, rgba(14, 16, 22, 0.99) 100%);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(223, 190, 127, 0.14);
+  color: var(--cs-text);
+  text-align: left;
+}
+
+/* 버튼과 팝오버 사이 8px 간격에서 마우스가 벗어나지 않도록 투명 호버 브리지를 둔다 */
+.craft-policy-popover::before {
+  content: "";
+  position: absolute;
+  top: -10px;
+  left: 0;
+  right: 0;
+  height: 10px;
+}
+
+.craft-policy-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 9px;
+  border-bottom: 1px solid rgba(184, 149, 88, 0.26);
+}
+
+.craft-policy-popover-head strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--cs-gold-bright);
+}
+
+.craft-policy-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid rgba(154, 128, 84, 0.32);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--cs-dim);
+  cursor: pointer;
+}
+
+.craft-policy-close:hover {
+  color: var(--cs-text);
+  border-color: var(--cs-line-strong);
+}
+
+.craft-policy-popover-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.craft-policy-point strong {
+  display: block;
+  margin-bottom: 3px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #ead7b0;
+}
+
+.craft-policy-point p,
+.craft-policy-popover-body > p {
+  margin: 0;
+  font-size: 11.8px;
+  line-height: 1.52;
+  color: #ccc4b4;
+}
+
+.craft-policy-hl-red {
+  color: #f87171;
+  font-weight: 700;
+}
+
+.craft-sim-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(154, 128, 84, 0.36);
+  background: #1a1c25;
+  color: #e6decb;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.craft-sim-btn:hover:not(:disabled) {
+  border-color: var(--cs-line-strong);
+  background: #232633;
+  color: #fff6e3;
+}
+
+.craft-sim-btn:disabled {
+  opacity: 0.44;
+  cursor: not-allowed;
+}
+
+.craft-sim-btn.is-gold {
+  border-color: rgba(218, 179, 108, 0.68);
+  background: linear-gradient(180deg, rgba(162, 122, 54, 0.42) 0%, rgba(112, 81, 32, 0.48) 100%);
+  color: #fff2d4;
+}
+
+.craft-sim-btn.is-gold:hover:not(:disabled) {
+  border-color: #edd095;
+  background: linear-gradient(180deg, rgba(188, 143, 66, 0.56) 0%, rgba(132, 96, 38, 0.62) 100%);
+}
+
+.craft-sim-btn.is-active {
+  border-color: var(--cs-gold);
+  background: rgba(200, 162, 94, 0.22);
+  color: var(--cs-gold-bright);
+}
+
+.craft-sim-btn.is-emerald {
+  border-color: rgba(52, 211, 153, 0.72);
+  background: linear-gradient(180deg, rgba(16, 118, 86, 0.48) 0%, rgba(10, 74, 54, 0.56) 100%);
+  color: #d1fae5;
+}
+
+.craft-sim-btn.is-emerald:hover:not(:disabled) {
+  border-color: #6ee7b7;
+  background: linear-gradient(180deg, rgba(22, 146, 106, 0.58) 0%, rgba(12, 92, 66, 0.66) 100%);
+}
+
+.craft-sim-select,
+.craft-sim-num-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(154, 128, 84, 0.36);
+  background-color: #14161e;
+  color: #ebe3d3;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  box-sizing: border-box;
+  vertical-align: middle;
+}
+
+select.craft-sim-select {
+  padding: 0 10px;
+  line-height: 28px;
+  cursor: pointer;
+}
+
+select.craft-sim-select.craft-picker-sort-select {
+  height: 36px;
+  line-height: 34px;
+  font-size: 12.5px;
+}
+
+select.craft-sim-select option {
+  background-color: #14161e;
+  color: #ebe3d3;
+}
+
+.craft-sim-num-input {
+  width: 56px;
+  padding: 0 6px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-sim-inline-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--cs-dim);
+}
+
+/* 메인 2단 그리드: 좌측 단일 아이템+툴팁·PoB 손익 / 우측 화폐·징조·확장형 에센스·룬 */
+.craft-sim-layout {
+  display: grid;
+  grid-template-columns: minmax(380px, 0.94fr) minmax(0, 1.18fr);
+  gap: 16px;
+  padding: 16px 18px 28px;
+  max-width: 1580px;
+  width: 100%;
+  margin: 0 auto;
+  box-sizing: border-box;
+  align-items: start;
+}
+
+/* ── 좌측: 단일 아이템+툴팁 제작 타겟 · PoB 손익 · 가계부/시뮬 ─────────── */
+.craft-item-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.craft-inline-lock-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #aaf4ef;
+  background: rgba(18, 64, 68, 0.72);
+  border: 1px solid rgba(87, 209, 201, 0.56);
+}
+
+/* 단일 아이템 이미지 + 툴팁 직접 제작 타겟 프레임 */
+.craft-item-target {
+  position: relative;
+  border-radius: 7px;
+  border: 1.5px solid rgba(154, 128, 84, 0.36);
+  background: rgba(10, 11, 16, 0.88);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 140ms ease, box-shadow 140ms ease, transform 120ms ease;
+}
+
+.craft-item-target.rarity-magic {
+  border-color: rgba(137, 174, 232, 0.52);
+}
+
+.craft-item-target.rarity-rare {
+  border-color: rgba(226, 189, 114, 0.62);
+}
+
+.craft-item-target.is-hinekora {
+  border-color: var(--cs-teal);
+  box-shadow: 0 0 0 1px rgba(87, 209, 201, 0.35), 0 0 22px rgba(87, 209, 201, 0.16);
+}
+
+.craft-item-target.is-armed-cursor {
+  cursor: crosshair;
+  box-shadow: 0 0 0 1px rgba(242, 206, 134, 0.55), 0 0 22px rgba(214, 169, 86, 0.22);
+}
+
+.craft-item-target.is-armed-cursor:hover {
+  border-color: var(--cs-gold-bright);
+  box-shadow: 0 0 0 1px rgba(245, 222, 176, 0.82), 0 0 28px rgba(214, 169, 86, 0.32);
+}
+
+.craft-item-target.flash-slam {
+  animation: craftSlamFlash 260ms ease-out;
+}
+
+.craft-item-target.flash-reject {
+  animation: craftRejectShake 280ms ease-out;
+}
+
+.craft-item-target-foot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px dashed rgba(154, 128, 84, 0.24);
+  font-size: 11.5px;
+  color: var(--cs-dim);
+  text-align: center;
+}
+
+.craft-item-target-foot.is-armed {
+  background: rgba(184, 149, 88, 0.16);
+  border-style: solid;
+  border-color: rgba(223, 190, 127, 0.48);
+  color: var(--cs-gold-bright);
+  font-weight: 600;
+}
+
+.craft-item-target-foot img {
+  width: 17px;
+  height: 17px;
+  object-fit: contain;
+}
+
+/* ── 우측: 화폐 · 징조 · 확장형 에센스/룬 제작 팔레트 ─────────────────── */
+.craft-tools-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.craft-currency-sections {
+  display: grid;
+  gap: 10px;
+}
+
+/* 확장형 아코디언 패널 (화폐 / 징조 / 에센스 / 룬) */
+.craft-accordion {
+  border-radius: 7px;
+  border: 1px solid rgba(154, 128, 84, 0.28);
+  background: rgba(12, 14, 20, 0.78);
+  overflow: hidden;
+}
+
+.craft-accordion + .craft-accordion {
+  margin-top: 10px;
+}
+
+.craft-accordion.is-open {
+  border-color: rgba(184, 149, 88, 0.44);
+}
+
+.craft-accordion-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: rgba(20, 22, 30, 0.92);
+}
+
+.craft-accordion-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 0;
+  background: rgba(20, 22, 30, 0.92);
+  color: #efe4ce;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.craft-accordion-head-row .craft-accordion-head {
+  flex: 1;
+  width: auto;
+  background: transparent;
+}
+
+.craft-accordion-head:hover {
+  background: rgba(30, 33, 45, 0.96);
+}
+
+.craft-accordion-head:focus {
+  outline: none;
+}
+
+.craft-accordion-head:focus-visible {
+  outline: 1.5px solid var(--cs-gold);
+  outline-offset: -2px;
+}
+
+.craft-accordion-inline-opt {
+  padding-right: 12px;
+  white-space: nowrap;
+}
+
+.craft-accordion-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.craft-accordion-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--cs-dim);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(154, 128, 84, 0.22);
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-accordion-badge.is-armed {
+  color: #ffd7d0;
+  background: rgba(158, 42, 42, 0.45);
+  border-color: rgba(235, 106, 90, 0.65);
+}
+
+.craft-accordion.is-desecrate-accordion.is-open {
+  border-color: rgba(52, 211, 153, 0.48);
+}
+
+.craft-accordion-badge.is-desecrated {
+  color: #a7f3d0;
+  background: rgba(16, 118, 86, 0.36);
+  border-color: rgba(52, 211, 153, 0.56);
+}
+
+.craft-wing-group.is-desecrate-group {
+  border-color: rgba(52, 211, 153, 0.36);
+  background: rgba(8, 24, 20, 0.56);
+}
+
+.craft-accordion-body {
+  padding: 12px;
+  border-top: 1px solid rgba(154, 128, 84, 0.18);
+}
+
+.craft-palette-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.craft-palette-tab-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.craft-palette-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 5px;
+  border: 1px solid rgba(146, 121, 78, 0.32);
+  background: rgba(20, 21, 28, 0.9);
+  color: #c9c0b0;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.craft-palette-tab[aria-selected="true"] {
+  border-color: rgba(218, 179, 108, 0.78);
+  background: linear-gradient(180deg, rgba(145, 110, 52, 0.32) 0%, rgba(78, 58, 28, 0.38) 100%);
+  color: var(--cs-gold-bright);
+  box-shadow: inset 0 1px 0 rgba(255, 232, 185, 0.16);
+}
+
+.craft-stash-board {
+  position: relative;
+  border-radius: 8px;
+  border: 1px solid rgba(176, 141, 82, 0.46);
+  background:
+    radial-gradient(circle at 50% 44%, rgba(196, 148, 74, 0.11), rgba(14, 15, 20, 0.96) 66%),
+    linear-gradient(180deg, #171820 0%, #101117 100%);
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 224, 166, 0.06),
+    inset 0 18px 42px rgba(0, 0, 0, 0.62),
+    0 12px 32px rgba(0, 0, 0, 0.55);
+  padding: 16px;
+  user-select: none;
+}
+
+.craft-stash-hint-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid rgba(154, 128, 84, 0.2);
+  font-size: 11.5px;
+  color: var(--cs-dim);
+}
+
+.craft-held-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(206, 168, 98, 0.18);
+  border: 1px solid rgba(224, 186, 116, 0.56);
+  color: var(--cs-gold-bright);
+  font-weight: 650;
+}
+
+.craft-held-pill img {
+  width: 17px;
+  height: 17px;
+  object-fit: contain;
+}
+
+/* 화폐 보관함 3열 대칭 배치: 좌측 화폐 윙 · 중앙 고정 제작 슬롯 · 우측 화폐 윙 */
+.craft-stash-arena {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 196px minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+}
+
+.craft-wing {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.craft-wing-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  background: rgba(9, 10, 14, 0.56);
+  border: 1px solid rgba(146, 121, 78, 0.2);
+}
+
+.craft-wing-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  color: #b6a689;
+  text-transform: uppercase;
+}
+
+.craft-socket-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+/* 개별 화폐·에센스·징조 오목 소켓 */
+.craft-orb-socket {
+  position: relative;
+  width: 50px;
+  height: 50px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 122, 78, 0.42);
+  background:
+    radial-gradient(circle at 50% 45%, #232532 0%, #111219 78%);
+  box-shadow:
+    inset 0 2px 5px rgba(0, 0, 0, 0.78),
+    0 1px 0 rgba(255, 226, 172, 0.07);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--cs-text);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.craft-orb-socket:hover {
+  /* 호버 시 위치 이동(translateY)은 하단 경계 1px 깜빡임을 유발하므로 테두리·광채만 강조한다 */
+  border-color: rgba(235, 198, 126, 0.92);
+  box-shadow:
+    inset 0 0 12px rgba(226, 189, 120, 0.24),
+    0 0 8px rgba(226, 189, 120, 0.18);
+}
+
+.craft-orb-socket.is-held {
+  border-color: #f6d78e;
+  box-shadow:
+    0 0 0 2px rgba(238, 196, 110, 0.34),
+    inset 0 0 12px rgba(238, 196, 110, 0.25);
+}
+
+.craft-orb-socket.is-inapplicable {
+  opacity: 0.42;
+}
+
+.craft-orb-socket.tier-greater {
+  border-color: rgba(114, 174, 246, 0.56);
+}
+
+.craft-orb-socket.tier-perfect {
+  border-color: rgba(238, 184, 88, 0.75);
+  background: radial-gradient(circle at 50% 45%, #2d261d 0%, #13110e 80%);
+}
+
+.craft-orb-socket.is-desecrate-bone {
+  border-color: rgba(52, 211, 153, 0.48);
+  background: radial-gradient(circle at 50% 45%, #162b26 0%, #0d1413 82%);
+}
+
+.craft-orb-socket.is-desecrate-bone.tier-perfect {
+  border-color: rgba(110, 231, 183, 0.78);
+  background: radial-gradient(circle at 50% 45%, #1d3a31 0%, #0e1815 82%);
+}
+
+.craft-orb-socket.is-desecrate-bone.tier-special {
+  border-color: rgba(167, 139, 250, 0.78);
+  background: radial-gradient(circle at 50% 45%, #281f3c 0%, #120f1c 82%);
+}
+
+.craft-orb-tier-tag.is-lesser {
+  background: rgba(48, 56, 68, 0.92);
+  color: #cbd5e1;
+}
+
+.craft-orb-socket img {
+  width: 36px;
+  height: 36px;
+  object-fit: contain;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.75));
+}
+
+.craft-orb-fallback {
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
+  line-height: 1.15;
+  color: #dfd2b7;
+  padding: 2px;
+}
+
+.craft-orb-tier-tag {
+  position: absolute;
+  top: 2px;
+  left: 3px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+
+.craft-orb-tier-tag.is-greater {
+  color: #b7dbff;
+  background: rgba(34, 86, 158, 0.86);
+  border: 1px solid rgba(132, 190, 255, 0.5);
+}
+
+.craft-orb-tier-tag.is-perfect {
+  color: #fff0c4;
+  background: rgba(156, 98, 22, 0.9);
+  border: 1px solid rgba(245, 200, 110, 0.65);
+}
+
+.craft-orb-spent-tag {
+  position: absolute;
+  bottom: 2px;
+  right: 3px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(8, 9, 13, 0.88);
+  color: #e7d6b4;
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+/* 중앙 고정 제작 챔버 (히트박스 절대 고정) */
+.craft-center-chamber {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.craft-item-well {
+  position: relative;
+  width: 184px;
+  height: 232px;
+  border-radius: 8px;
+  border: 2px solid rgba(164, 138, 94, 0.52);
+  background:
+    radial-gradient(circle at 50% 46%, rgba(44, 46, 62, 0.72) 0%, rgba(12, 13, 18, 0.96) 76%);
+  box-shadow:
+    inset 0 0 26px rgba(0, 0, 0, 0.85),
+    0 6px 20px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 10px;
+  box-sizing: border-box;
+  cursor: pointer;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.craft-item-well.rarity-normal {
+  border-color: rgba(182, 182, 190, 0.52);
+}
+
+.craft-item-well.rarity-magic {
+  border-color: rgba(110, 152, 242, 0.74);
+  box-shadow:
+    inset 0 0 28px rgba(68, 114, 220, 0.2),
+    0 6px 20px rgba(0, 0, 0, 0.6);
+}
+
+.craft-item-well.rarity-rare {
+  border-color: rgba(232, 198, 102, 0.82);
+  box-shadow:
+    inset 0 0 30px rgba(212, 168, 66, 0.22),
+    0 6px 20px rgba(0, 0, 0, 0.6);
+}
+
+.craft-item-well.is-armed-cursor:hover {
+  box-shadow:
+    0 0 0 3px rgba(238, 196, 110, 0.28),
+    inset 0 0 32px rgba(226, 182, 92, 0.3);
+}
+
+.craft-item-well.is-hinekora {
+  outline: 2px solid rgba(87, 209, 201, 0.75);
+  outline-offset: 2px;
+}
+
+@keyframes craftSlamFlash {
+  0% {
+    box-shadow: 0 0 0 5px rgba(250, 214, 132, 0.72), inset 0 0 46px rgba(255, 220, 140, 0.58);
+  }
+  100% {
+    box-shadow: inset 0 0 26px rgba(0, 0, 0, 0.85), 0 6px 20px rgba(0, 0, 0, 0.6);
+  }
+}
+
+@keyframes craftRejectShake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-4px); }
+  75% { transform: translateX(4px); }
+}
+
+.craft-item-well.flash-slam {
+  animation: craftSlamFlash 210ms ease-out;
+}
+
+.craft-item-well.flash-reject {
+  border-color: var(--cs-crimson);
+  animation: craftRejectShake 160ms ease-in-out;
+}
+
+.craft-well-art {
+  width: 96px;
+  height: 118px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.craft-well-art img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.82));
+  pointer-events: none;
+}
+
+.craft-well-meta {
+  margin-top: 6px;
+  text-align: center;
+  display: grid;
+  gap: 2px;
+  max-width: 100%;
+}
+
+.craft-well-meta strong {
+  font-size: 12px;
+  color: #f3e8cf;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.craft-well-meta small {
+  font-size: 10.5px;
+  color: var(--cs-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-well-sockets {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.craft-well-socket-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(196, 168, 114, 0.7);
+  background: rgba(9, 10, 14, 0.92);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.craft-well-socket-dot img {
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
+}
+
+.craft-well-lock-tag {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #bffaf6;
+  background: rgba(20, 92, 92, 0.88);
+  border: 1px solid rgba(87, 209, 201, 0.65);
+}
+
+.craft-well-affix-pips {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  font-weight: 650;
+  color: #cfc4af;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 징조(Omen) 무장 트레이 */
+.craft-omen-tray {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(154, 128, 84, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.craft-omen-tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.craft-omen-tray-head strong {
+  font-size: 12px;
+  color: #e6d4b3;
+}
+
+.craft-omen-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.craft-omen-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(146, 116, 86, 0.34);
+  background: rgba(17, 15, 20, 0.9);
+  color: #d6cbc0;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.craft-omen-btn:hover {
+  border-color: rgba(214, 140, 114, 0.68);
+  color: #fff0e8;
+}
+
+.craft-omen-btn[aria-pressed="true"] {
+  border-color: #eb6a5a;
+  background: linear-gradient(180deg, rgba(132, 34, 34, 0.46) 0%, rgba(68, 18, 22, 0.56) 100%);
+  color: #ffe6e1;
+  box-shadow: 0 0 0 1px rgba(235, 106, 90, 0.35), inset 0 0 10px rgba(235, 106, 90, 0.2);
+}
+
+.craft-omen-btn img {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+}
+
+/* 고정 높이(38px) 상시 표시 화폐 상태바 — 호버 시 하단 그리드 점프/깜빡임 원천 차단 */
+.craft-action-banner {
+  margin-bottom: 10px;
+  padding: 0 12px;
+  height: 38px;
+  min-height: 38px;
+  max-height: 38px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid rgba(178, 146, 92, 0.34);
+  background: rgba(12, 13, 18, 0.84);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  overflow: hidden;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.craft-action-banner.is-idle {
+  border-color: rgba(146, 121, 78, 0.22);
+  background: rgba(12, 13, 18, 0.56);
+}
+
+.craft-action-banner.is-blocked {
+  border-color: rgba(224, 82, 82, 0.48);
+  background: rgba(54, 18, 22, 0.36);
+}
+
+.craft-action-banner.is-hinekora {
+  border-color: rgba(87, 209, 201, 0.58);
+  background: rgba(16, 48, 52, 0.38);
+}
+
+.craft-action-banner-left {
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.craft-action-banner-right {
+  flex: 0 1 auto;
+  max-width: 64%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+}
+
+/* 좌측 아이템 하단 가변 높이 알림 영역 (휘틀링 제거 대상 · 히네코라 예지) */
+.craft-item-alerts {
+  padding: 9px 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(235, 106, 90, 0.44);
+  background: rgba(54, 18, 22, 0.34);
+  display: grid;
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.craft-item-alerts.is-hinekora {
+  border-color: rgba(87, 209, 201, 0.58);
+  background: rgba(16, 48, 52, 0.38);
+}
+
+.craft-whittle-alert {
+  color: #ffb4a8;
+  font-weight: 600;
+}
+
+.craft-hinekora-preview-lines {
+  display: grid;
+  gap: 2px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(87, 209, 201, 0.25);
+  color: #aaf4ef;
+  font-size: 11.5px;
+}
+
+/* 에센스 / 룬 스크롤 그리드 */
+.craft-catalog-scroll {
+  max-height: 370px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 7px;
+  padding-right: 4px;
+}
+
+.craft-catalog-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(146, 121, 78, 0.28);
+  background: rgba(14, 15, 21, 0.88);
+  color: var(--cs-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.craft-catalog-row:hover {
+  border-color: var(--cs-line-strong);
+  background: rgba(24, 26, 36, 0.95);
+}
+
+.craft-catalog-row.is-held {
+  border-color: #f0ca7d;
+  background: rgba(168, 128, 58, 0.24);
+}
+
+.craft-catalog-row.is-disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.craft-catalog-row img {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.craft-catalog-row-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.craft-catalog-row-text strong {
+  font-size: 12px;
+  color: #efe4cd;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.craft-catalog-row-text small {
+  font-size: 11px;
+  color: #96b2e6;
+  line-height: 1.35;
+}
+
+/* ── 우측: 툴팁 · 티어 분해 · 빌드 PoB 손익 · 가계부/시뮬레이션 ─────────── */
+.craft-inspector-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.craft-card {
+  border-radius: 7px;
+  border: 1px solid var(--cs-line);
+  background: var(--cs-panel);
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.craft-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.craft-card-head h2,
+.craft-card-head h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: #f1e6d0;
+}
+
+.craft-tooltip-wrap > .poe-tooltip {
+  position: relative;
+  z-index: auto;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+/* 어픽스 티어 · 휘틀링 제거 대상 · 신규 강조 리스트 */
+.craft-affix-breakdown {
+  display: grid;
+  gap: 5px;
+}
+
+.craft-affix-row {
+  display: grid;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: 5px;
+  background: rgba(10, 11, 16, 0.78);
+  border: 1px solid rgba(138, 118, 82, 0.2);
+  border-left: 3px solid rgba(122, 158, 230, 0.55);
+  transition: background-color 220ms ease, border-color 220ms ease;
+}
+
+.craft-affix-row.is-fractured {
+  border-left-color: #d9a74a;
+  background: rgba(58, 44, 18, 0.26);
+}
+
+/* 훼손(심연) 각인 속성 에메랄드 강조 */
+.craft-affix-row.is-desecrated {
+  border-color: rgba(52, 211, 153, 0.42);
+  border-left-color: #34d399;
+  background: rgba(12, 46, 36, 0.34);
+}
+
+.craft-affix-row.is-desecrated .craft-affix-lines {
+  color: #86efac;
+}
+
+.craft-affix-pill.is-desecrated {
+  color: #a7f3d0;
+  background: rgba(16, 128, 92, 0.42);
+  border: 1px solid rgba(52, 211, 153, 0.56);
+}
+
+/* 영혼의 우물(Well of Souls) 3지선다 공개 패널 */
+.craft-well-of-souls {
+  border-radius: 7px;
+  border: 1.5px solid rgba(52, 211, 153, 0.62);
+  background:
+    radial-gradient(circle at 50% 0%, rgba(16, 185, 129, 0.16), rgba(8, 18, 16, 0.95) 68%),
+    #0a1311;
+  box-shadow:
+    0 0 0 1px rgba(52, 211, 153, 0.22),
+    0 10px 28px rgba(0, 0, 0, 0.55);
+  padding: 11px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.craft-well-of-souls-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.craft-well-of-souls-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: #d1fae5;
+}
+
+.craft-well-of-souls-sub {
+  margin: 0;
+  font-size: 11.5px;
+  color: #93c9b5;
+}
+
+.craft-desecrate-choices {
+  display: grid;
+  gap: 6px;
+}
+
+.craft-desecrate-choice {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--cs-text);
+  cursor: pointer;
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(52, 211, 153, 0.34);
+  background: rgba(9, 17, 16, 0.88);
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.craft-desecrate-choice:hover {
+  border-color: #6ee7b7;
+  background: rgba(16, 46, 38, 0.72);
+  box-shadow: 0 0 0 1px rgba(110, 231, 183, 0.35);
+}
+
+.craft-desecrate-choice.is-abyss {
+  border-left: 3px solid #34d399;
+}
+
+.craft-desecrate-choice.is-abyss .craft-affix-lines {
+  color: #86efac;
+}
+
+.craft-affix-row.is-victim {
+  border-color: rgba(232, 92, 82, 0.75);
+  border-left-color: #ff6459;
+  background: rgba(102, 26, 26, 0.34);
+}
+
+.craft-affix-row.is-added {
+  border-color: rgba(114, 224, 152, 0.65);
+  border-left-color: #5eead4;
+  background: rgba(24, 82, 62, 0.28);
+}
+
+.craft-affix-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.craft-affix-pill {
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-affix-pill.is-prefix {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.craft-affix-pill.is-suffix {
+  color: #93c5fd;
+  background: rgba(96, 165, 250, 0.15);
+}
+
+.craft-affix-pill.is-t1 {
+  color: #fff1c2;
+  background: rgba(196, 138, 36, 0.45);
+  border: 1px solid rgba(246, 202, 108, 0.65);
+}
+
+.craft-affix-pill.is-tier {
+  color: #d5ccb8;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.craft-affix-pill.is-victim {
+  color: #ffd8d4;
+  background: rgba(204, 48, 42, 0.62);
+}
+
+.craft-affix-lines {
+  display: grid;
+  gap: 2px;
+  color: #a4bff0;
+  font-size: 12px;
+}
+
+.craft-affix-row.is-fractured .craft-affix-lines {
+  color: #dfc07c;
+}
+
+/* 제거 예정(휘틀링/소멸) 옵션 텍스트 붉은 취소선(빗금) 표시 */
+.craft-affix-row.is-victim .craft-affix-lines,
+.craft-affix-row.is-victim .craft-affix-lines span {
+  color: #fca5a5;
+  text-decoration: line-through;
+  text-decoration-color: rgba(248, 113, 113, 0.94);
+  text-decoration-thickness: 1.5px;
+}
+
+/* 활성 빌드 PoB DPS/EHP 비교 카드 */
+.craft-pob-delta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.craft-pob-metric {
+  padding: 7px 9px;
+  border-radius: 5px;
+  background: rgba(10, 11, 15, 0.72);
+  border: 1px solid rgba(138, 118, 82, 0.18);
+  display: grid;
+  gap: 2px;
+}
+
+.craft-pob-metric span {
+  font-size: 11px;
+  color: var(--cs-dim);
+}
+
+.craft-pob-metric strong {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-pob-metric.is-pos strong {
+  color: #86efac;
+}
+
+.craft-pob-metric.is-neg strong {
+  color: #fca5a5;
+}
+
+/* 가계부 · 히스토리 · 자동 굴림 하단 탭 */
+.craft-subtabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid rgba(154, 128, 84, 0.22);
+  padding-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.craft-ledger-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 5px;
+  background: rgba(184, 149, 88, 0.1);
+  border: 1px solid rgba(184, 149, 88, 0.28);
+  font-size: 12px;
+}
+
+.craft-ledger-list,
+.craft-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 5px;
+  max-height: 230px;
+  overflow-y: auto;
+}
+
+.craft-ledger-item,
+.craft-history-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: rgba(10, 11, 15, 0.65);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-history-item {
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.craft-history-item:hover {
+  border-color: rgba(184, 149, 88, 0.38);
+}
+
+.craft-history-item.is-current {
+  border-color: var(--cs-gold);
+  background: rgba(184, 149, 88, 0.16);
+}
+
+/* 화폐·징조·에센스·룬 마우스 오버 플로팅 툴팁 (pointer-events: none, 레이아웃 이동 0px) */
+.craft-hover-tooltip {
+  position: fixed;
+  z-index: 9500;
+  pointer-events: none;
+  width: 326px;
+  max-width: calc(100vw - 24px);
+  border-radius: 7px;
+  border: 1px solid rgba(196, 162, 100, 0.58);
+  background: rgba(14, 15, 22, 0.98);
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.85),
+    inset 0 1px 0 rgba(255, 232, 185, 0.12);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--cs-text);
+  transition: opacity 90ms ease;
+}
+
+.craft-hover-tooltip.tone-omen {
+  border-color: rgba(235, 106, 90, 0.68);
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.85),
+    inset 0 1px 0 rgba(255, 178, 166, 0.14);
+}
+
+.craft-hover-tooltip.tone-essence {
+  border-color: rgba(126, 168, 240, 0.66);
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.85),
+    inset 0 1px 0 rgba(180, 210, 255, 0.14);
+}
+
+.craft-hover-tooltip.tone-socketable {
+  border-color: rgba(87, 209, 201, 0.62);
+}
+
+.craft-hover-tooltip-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid rgba(154, 128, 84, 0.24);
+}
+
+.craft-hover-tooltip-icon {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 5px;
+  border: 1px solid rgba(154, 128, 84, 0.34);
+  background: radial-gradient(circle at 50% 45%, #232634 0%, #101118 82%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.craft-hover-tooltip-icon img {
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
+}
+
+.craft-hover-tooltip-title-wrap {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.craft-hover-tooltip-title-wrap strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: #f6e7c6;
+  line-height: 1.25;
+}
+
+.craft-hover-tooltip.tone-omen .craft-hover-tooltip-title-wrap strong {
+  color: #ffd6ce;
+}
+
+.craft-hover-tooltip.tone-essence .craft-hover-tooltip-title-wrap strong {
+  color: #dbeaff;
+}
+
+.craft-hover-tooltip-title-wrap small {
+  font-size: 11px;
+  color: var(--cs-dim);
+}
+
+.craft-hover-tooltip-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.craft-hover-tooltip-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  border: 1px solid rgba(154, 128, 84, 0.26);
+  background: rgba(255, 255, 255, 0.05);
+  color: #d6cdbd;
+}
+
+.craft-hover-tooltip-badge.is-gold {
+  color: #ffe7b3;
+  background: rgba(184, 149, 88, 0.24);
+  border-color: rgba(235, 194, 114, 0.56);
+}
+
+.craft-hover-tooltip-badge.is-red {
+  color: #ffd5ce;
+  background: rgba(168, 44, 44, 0.42);
+  border-color: rgba(235, 106, 90, 0.62);
+}
+
+.craft-hover-tooltip-badge.is-blue {
+  color: #cfe3ff;
+  background: rgba(68, 122, 214, 0.26);
+  border-color: rgba(126, 168, 240, 0.56);
+}
+
+.craft-hover-tooltip-badge.is-teal {
+  color: #b7faf4;
+  background: rgba(24, 112, 110, 0.34);
+  border-color: rgba(87, 209, 201, 0.56);
+}
+
+.craft-hover-tooltip-desc {
+  display: grid;
+  gap: 3px;
+}
+
+.craft-hover-tooltip-desc p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: #e4dccd;
+}
+
+.craft-hover-tooltip-mods {
+  padding-top: 6px;
+  border-top: 1px solid rgba(154, 128, 84, 0.2);
+  display: grid;
+  gap: 5px;
+}
+
+.craft-hover-tooltip-sec {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #bfa97e;
+  letter-spacing: 0.02em;
+}
+
+.craft-hover-tooltip-mods ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.craft-hover-tooltip-mods li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.8px;
+  line-height: 1.4;
+  color: #9cbef7;
+}
+
+.craft-hover-tooltip-mod-tag {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  margin-top: 1px;
+}
+
+.craft-hover-tooltip-mod-tag.is-prefix {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.craft-hover-tooltip-mod-tag.is-suffix {
+  color: #93c5fd;
+  background: rgba(96, 165, 250, 0.18);
+}
+
+.craft-hover-tooltip-mod-tag.is-muted {
+  color: #d6cdbd;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.craft-hover-tooltip-status {
+  padding: 5px 8px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.craft-hover-tooltip-status.is-ok {
+  color: #86efac;
+  background: rgba(22, 101, 52, 0.28);
+  border: 1px solid rgba(74, 222, 128, 0.35);
+}
+
+.craft-hover-tooltip-status.is-blocked {
+  color: #fca5a5;
+  background: rgba(127, 29, 29, 0.32);
+  border: 1px solid rgba(248, 113, 113, 0.42);
+}
+
+.craft-hover-tooltip-status.is-info {
+  color: #e4d4b4;
+  background: rgba(184, 149, 88, 0.14);
+  border: 1px solid rgba(184, 149, 88, 0.3);
+}
+
+.craft-hover-tooltip-foot {
+  padding-top: 5px;
+  border-top: 1px solid rgba(154, 128, 84, 0.16);
+  font-size: 10.8px;
+  color: var(--cs-dim);
+}
+
+/* 포인터 추적 화폐 스프라이트 (pointer-events 없음) */
+.craft-cursor-orb {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 30px;
+  height: 30px;
+  pointer-events: none;
+  z-index: 9999;
+  will-change: transform;
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.88));
+}
+
+.craft-cursor-orb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+/* 모달 (인게임 아이템 붙여넣기) */
+.craft-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  background: rgba(5, 6, 9, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.craft-modal {
+  width: min(680px, 100%);
+  max-height: min(82dvh, 720px);
+  border-radius: 8px;
+  border: 1px solid var(--cs-line-strong);
+  background: #151720;
+  box-shadow: 0 22px 56px rgba(0, 0, 0, 0.85);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.craft-modal textarea {
+  width: 100%;
+  min-height: 190px;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(154, 128, 84, 0.36);
+  background: #0d0e13;
+  color: var(--cs-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+/* ── 1단계: 시각적 베이스 선선택 화면 ─────────────────────────────────── */
+.craft-step-trail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.craft-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(154, 128, 84, 0.24);
+  background: rgba(18, 20, 27, 0.85);
+  color: var(--cs-dim);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.craft-step-pill strong {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: rgba(154, 128, 84, 0.22);
+  color: #d7ccb6;
+  font-size: 10.5px;
+}
+
+.craft-step-pill.is-current {
+  border-color: var(--cs-line-strong);
+  background: rgba(184, 149, 88, 0.18);
+  color: var(--cs-gold-bright);
+}
+
+.craft-step-pill.is-current strong {
+  background: var(--cs-gold);
+  color: #12100b;
+}
+
+.craft-picker-shell {
+  max-width: 1480px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px 18px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-sizing: border-box;
+}
+
+.craft-picker-equipped-strip {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(206, 171, 108, 0.36);
+  background: linear-gradient(180deg, rgba(28, 24, 17, 0.92) 0%, rgba(16, 17, 23, 0.94) 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.craft-picker-strip-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--cs-gold-bright);
+}
+
+.craft-picker-strip-head span {
+  font-size: 11.5px;
+  color: var(--cs-dim);
+}
+
+.craft-picker-equipped-list {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.craft-picker-equipped-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(184, 149, 88, 0.36);
+  background: rgba(12, 14, 19, 0.9);
+  color: var(--cs-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, transform 120ms ease;
+}
+
+.craft-picker-equipped-chip:hover:not(:disabled) {
+  border-color: var(--cs-gold);
+  background: rgba(34, 30, 22, 0.96);
+  transform: translateY(-1px);
+}
+
+.craft-picker-equipped-chip img {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+}
+
+.craft-picker-equipped-chip small {
+  display: block;
+  font-size: 10.5px;
+  color: var(--cs-bronze);
+}
+
+.craft-picker-equipped-chip strong {
+  display: block;
+  font-size: 12px;
+  color: #f6ead2;
+}
+
+.craft-picker-controls {
+  padding: 14px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--cs-line);
+  background: rgba(17, 19, 26, 0.94);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.craft-picker-search-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.craft-picker-search-box {
+  position: relative;
+  flex: 1 1 320px;
+  display: flex;
+  align-items: center;
+}
+
+.craft-picker-search-icon {
+  position: absolute;
+  left: 11px;
+  color: var(--cs-dim);
+  pointer-events: none;
+}
+
+.craft-picker-search-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 34px 0 34px;
+  border-radius: 6px;
+  border: 1px solid rgba(176, 145, 92, 0.4);
+  background: #0d0f15;
+  color: var(--cs-text);
+  font: inherit;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.craft-picker-search-input:focus {
+  outline: none;
+  border-color: var(--cs-gold);
+  box-shadow: 0 0 0 2px rgba(223, 190, 127, 0.16);
+}
+
+.craft-picker-search-clear {
+  position: absolute;
+  right: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--cs-dim);
+  cursor: pointer;
+  display: inline-flex;
+  padding: 4px;
+}
+
+.craft-picker-search-clear:hover {
+  color: var(--cs-text);
+}
+
+.craft-picker-ilvl-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.craft-picker-control-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--cs-dim);
+}
+
+.craft-picker-ilvl-presets {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.craft-picker-ilvl-presets .craft-sim-btn {
+  height: 28px;
+  padding: 0 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-picker-cat-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.craft-picker-cat-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 33px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(154, 128, 84, 0.28);
+  background: #14161e;
+  color: #cfc6b5;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.craft-picker-cat-tab small {
+  font-size: 11px;
+  color: var(--cs-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-picker-cat-tab:hover {
+  border-color: var(--cs-line-strong);
+  color: #fff6e3;
+}
+
+.craft-picker-cat-tab.is-active {
+  border-color: var(--cs-gold);
+  background: linear-gradient(180deg, rgba(184, 149, 88, 0.28) 0%, rgba(126, 95, 44, 0.26) 100%);
+  color: var(--cs-gold-bright);
+}
+
+.craft-picker-cat-tab.is-active small {
+  color: var(--cs-gold);
+}
+
+.craft-picker-subchips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid rgba(154, 128, 84, 0.16);
+}
+
+.craft-picker-subchip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(146, 124, 86, 0.26);
+  background: rgba(12, 13, 18, 0.85);
+  color: #bfb6a6;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 110ms ease, background-color 110ms ease, color 110ms ease;
+}
+
+.craft-picker-subchip small {
+  font-size: 10.5px;
+  color: var(--cs-dim);
+}
+
+.craft-picker-subchip:hover {
+  border-color: var(--cs-line-strong);
+  color: #fff6e3;
+}
+
+.craft-picker-subchip.is-active {
+  border-color: var(--cs-gold);
+  background: rgba(206, 171, 108, 0.2);
+  color: var(--cs-gold-bright);
+}
+
+.craft-picker-result-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--cs-dim);
+}
+
+.craft-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  gap: 10px;
+}
+
+.craft-base-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 7px;
+  border: 1px solid rgba(154, 128, 84, 0.26);
+  background: linear-gradient(180deg, rgba(22, 24, 33, 0.94) 0%, rgba(14, 16, 22, 0.96) 100%);
+  color: var(--cs-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 130ms ease, transform 130ms ease, box-shadow 130ms ease, background-color 130ms ease;
+}
+
+.craft-base-card:hover {
+  border-color: var(--cs-gold);
+  transform: translateY(-1px);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(223, 190, 127, 0.24);
+  background: linear-gradient(180deg, rgba(31, 29, 25, 0.96) 0%, rgba(18, 19, 26, 0.98) 100%);
+}
+
+.craft-base-card.is-selected {
+  border-color: var(--cs-gold-bright);
+  box-shadow: 0 0 0 1px rgba(245, 222, 176, 0.45);
+}
+
+.craft-base-card-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.craft-base-card-art {
+  width: 46px;
+  height: 46px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  border: 1px solid rgba(154, 128, 84, 0.26);
+  background: radial-gradient(circle at 50% 45%, rgba(184, 149, 88, 0.12), rgba(9, 10, 14, 0.95));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.craft-base-card-art img {
+  max-width: 40px;
+  max-height: 40px;
+  object-fit: contain;
+}
+
+.craft-base-card-title {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.craft-base-card-title strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: #f3e8d2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.craft-base-card-title small {
+  font-size: 11px;
+  color: var(--cs-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.craft-base-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.craft-base-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #c9c0b0;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.craft-base-badge.is-socket {
+  color: #93c5fd;
+  border-color: rgba(147, 197, 253, 0.28);
+  background: rgba(59, 130, 246, 0.12);
+}
+
+.craft-base-badge.is-special {
+  color: var(--cs-gold-bright);
+  border-color: rgba(223, 190, 127, 0.45);
+  background: rgba(184, 149, 88, 0.18);
+}
+
+.craft-base-card-implicits {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 7px;
+  border-top: 1px solid rgba(154, 128, 84, 0.16);
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--cs-blue);
+}
+
+.craft-picker-empty {
+  padding: 36px 20px;
+  border-radius: 8px;
+  border: 1px dashed rgba(154, 128, 84, 0.32);
+  background: rgba(16, 18, 24, 0.72);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--cs-dim);
+}
+
+.craft-picker-more-row {
+  display: flex;
+  justify-content: center;
+  padding-top: 6px;
+}
+
+@media (max-width: 760px) {
+  .craft-picker-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .craft-step-trail {
+    display: none;
+  }
+}
+
+@media (max-width: 1080px) {
+  .craft-sim-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .craft-stash-arena {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .craft-center-chamber {
+    order: -1;
+  }
+
+  .craft-orb-socket {
+    width: 46px;
+    height: 46px;
+  }
+
+  .craft-cursor-orb {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .craft-item-target.flash-slam,
+  .craft-item-target.flash-reject,
+  .craft-orb-socket {
+    animation: none !important;
+    transition: none !important;
+  }
+}
