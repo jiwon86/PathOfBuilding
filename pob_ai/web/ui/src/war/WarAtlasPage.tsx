@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "../i18n";
+import { applyDocumentSeo } from "../seoMeta";
 import { WarAtlasCanvas } from "./WarAtlasCanvas";
 import { WarIntelPanel } from "./WarIntelPanel";
 import { WarTimelineBar, type WarTimelineEventMarker } from "./WarTimelineBar";
@@ -78,6 +79,23 @@ export const WarAtlasPage: React.FC<WarAtlasPageProps> = () => {
   const { lang } = useI18n();
   const txt = useMemo(() => warText(lang), [lang]);
   const numberLocale = lang === "ko" ? "ko-KR" : lang === "ja" ? "ja-JP" : "en-US";
+
+  // /war 진입 및 언어 변경 시 canonical·hreflang을 서버 SSR(EN/KO 한정)과 동기화한다.
+  useEffect(() => {
+    applyDocumentSeo({
+      title:
+        lang === "ko"
+          ? "PoE 2 정복전 실시간 지도 | POB AGENT"
+          : "PoE 2 War Map — Conquerors of Wraeclast | POB AGENT",
+      description:
+        lang === "ko"
+          ? "패스 오브 엑자일 2 정복전에서 세력별 영토와 전선, 공격받는 성채를 확인하세요. 성주와 요새 순위를 비교하고 지난 7일간의 점령 기록을 지도에서 다시 볼 수 있습니다."
+          : "Track live frontlines and castles under siege in Path of Exile 2. Compare lords and fortresses, then replay the last seven days of captures.",
+      canonicalPath: "/war",
+      lang,
+      availableSeoLocales: ["en", "ko"],
+    });
+  }, [lang]);
 
   // 초기 딥링크 쿼리(?castle=18, ?account=..., ?faction=...) 파싱
   const initialQuery = useMemo(() => parseWarQuery(window.location.search), []);

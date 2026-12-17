@@ -45,10 +45,23 @@ interface LayoutProps {
   children: ReactNode;
 }
 
+function tabLangParams(
+  langParam: string | undefined,
+  lang: string,
+  targetGame: GameId,
+  targetSection: DbSection,
+): URLSearchParams | undefined {
+  // URL에 lang 파라미터가 있었더라도 언어 전환기로 EN으로 바꾼 뒤에는 이전 ?lang=ko를 되살리지 않는다.
+  if (!langParam || lang === "en") return undefined;
+  // 일본어 SEO는 PoE 2의 items/gems/classes/passives/socketables만 지원하므로 미지원 탭·게임에는 ?lang=ja를 붙이지 않는다.
+  if (lang === "ja" && (targetGame !== "poe2" || targetSection === "affixes" || targetSection === "history")) {
+    return undefined;
+  }
+  return new URLSearchParams({ lang });
+}
+
 export function DbTabLayout({ game, category, langParam, navigate, children }: LayoutProps) {
   const { lang, tKey } = useI18n();
-  // URL에 lang 파라미터가 있었더라도 언어 전환기로 EN으로 바꾼 뒤에는 이전 ?lang=ko를 되살리지 않는다.
-  const tabParams = langParam && lang !== "en" ? new URLSearchParams({ lang }) : undefined;
   return (
     <>
       <div className="db-navigation">
@@ -58,7 +71,9 @@ export function DbTabLayout({ game, category, langParam, navigate, children }: L
               <button
                 key={g}
                 aria-pressed={g === game}
-                onClick={() => { if (g !== game) navigate(dbPath(g, category, undefined, tabParams)); }}
+                onClick={() => {
+                  if (g !== game) navigate(dbPath(g, category, undefined, tabLangParams(langParam, lang, g, category)));
+                }}
               >
                 {formatGameTitle(g)}
               </button>
@@ -67,7 +82,7 @@ export function DbTabLayout({ game, category, langParam, navigate, children }: L
           <nav className="db-cats" aria-label={tKey("db.categories.aria", "DB categories")}>
             {dbCategories.map(section => {
               const Icon = icons[section];
-              const url = dbPath(game, section, undefined, tabParams);
+              const url = dbPath(game, section, undefined, tabLangParams(langParam, lang, game, section));
               return (
                 <a
                   key={section}

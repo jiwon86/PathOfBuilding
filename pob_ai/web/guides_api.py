@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import gzip
 import hmac
 from html import escape
@@ -95,10 +96,23 @@ _PRESET_SET_FIELDS = (
     ("configSetId", "config_set_id"),
 )
 _GAME_LABELS = {"poe1": "PoE 1", "poe2": "PoE 2"}
+_GAME_FULL_LABELS = {
+    "poe1": ("Path of Exile 1", "패스 오브 엑자일 1"),
+    "poe2": ("Path of Exile 2", "패스 오브 엑자일 2"),
+}
 _PUBLIC_ORIGIN = "https://pobagent.com"
+_OG_IMAGE_URL = f"{_PUBLIC_ORIGIN}/og-card.png"
+_HANGUL_RE = re.compile(r"[\uac00-\ud7a3\u3131-\u318e]")
+_HTML_LANG_RE = re.compile(r'(<html\b[^>]*\blang\s*=\s*["\'])([^"\']*)(["\'])', re.I)
+_EMPTY_ROOT_RE = re.compile(r"""<div\s+id\s*=\s*["']root["']\s*>\s*</div\s*>""", re.I)
+_LINK_TOKEN_RE = re.compile(r"\[\[([^\[\]\n]{1,240})\]\]")
+_DB_LINK_SECTIONS = {"item": "items", "gem": "gems", "socketable": "socketables"}
+_SSR_LINK_KINDS = frozenset({"item", "gem", "socketable", "passive", "slot", "skill"})
+_MD_HEADING_RE = re.compile(r"^(#{2,4})\s+(.+)$")
+_MD_LIST_RE = re.compile(r"^\s*(?:([-+*])|(\d+)[.)])\s+(.+)$")
 _OG_TAGS = re.compile(
     r"""<title\b[^>]*>.*?</title\s*>"""
-    r"""|<meta\b[^>]*\b(?:name|property)\s*=\s*["'](?:og:(?:title|description|url|type)|twitter:(?:title|description)|description|robots)["'][^>]*>"""
+    r"""|<meta\b[^>]*\b(?:name|property)\s*=\s*["'](?:og:(?:title|description|url|type|image|locale(?::alternate)?)|twitter:(?:title|description|image)|description|robots)["'][^>]*>"""
     r"""|<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*>""",
     re.IGNORECASE | re.DOTALL,
 )
@@ -1444,16 +1458,444 @@ class GuidesController:
         )
         return self._owner_cookies.attach(response, request, owner_token)
 
-    # -- OG 카드 -------------------------------------------------------------
+    # -- OG 카드 및 리치 SSR ------------------------------------------------
+
+    def _resolve_ssr_entity(
+        self,
+        game: str,
+        doc: Mapping[str, Any],
+        kind: str,
+        target: str,
+        custom_label: str,
+        lang: str,
+    ) -> tuple[str, str | None]:
+        """본문 인라인 엔티티 토큰([[item:...]] 등)을 표시 이름과 내부 도감 링크로 변환한다."""
+        if not target:
+            return custom_label or "", None
+
+        if kind in _DB_LINK_SECTIONS:
+            section = _DB_LINK_SECTIONS[kind]
+            try:
+                resolved = self._db_store.resolve_view_label(
+                    game,  # type: ignore[arg-type]
+                    section,
+                    target,
+                )
+            except Exception:
+                resolved = None
+            if resolved is not None:
+                en_name, ko_name = resolved
+                label = (ko_name or en_name) if lang == "ko" else en_name
+                href = _ssr_lang_path(
+                    f"/db/{game}/{section}/{quote(target, safe='')}", lang
+                )
+                return label, href
+            return custom_label or target, None
+
+        if kind == "passive":
+            node_text, has_at, version = target.partition("@")
+            snapshots = doc.get("snapshots") or {}
+            if isinstance(snapshots, Mapping):
+                for snap in snapshots.values():
+                    if not isinstance(snap, Mapping):
+                        continue
+                    if has_at and snap.get("treeVersion") != version:
+                        continue
+                    dyn = (snap.get("tree") or {}).get("dynamicNodes") or {}
+                    entry = dyn.get(node_text) if isinstance(dyn, Mapping) else None
+                    if isinstance(entry, Mapping):
+                        dyn_name = str(entry.get("name") or "").strip()
+                        if dyn_name:
+                            return dyn_name, None
+            if node_text.isdecimal():
+                lookup_id = f"{version}:{node_text}" if has_at else node_text
+                try:
+                    resolved = self._db_store.resolve_view_label(
+                        game,  # type: ignore[arg-type]
+                        "passives",
+                        lookup_id,
+                    )
+                except Exception:
+                    resolved = None
+                if resolved is not None:
+                    en_name, ko_name = resolved
+                    label = (ko_name or en_name) if lang == "ko" else en_name
+                    href = _ssr_lang_path(
+                        f"/db/{game}/passives/{quote(node_text, safe='')}", lang
+                    )
+                    return label, href
+            fallback = (
+                custom_label
+                or (f"Passive #{node_text}" if node_text.isdecimal() else target)
+            )
+            return fallback, None
+
+        if kind == "slot":
+            stage_id, sep, slot_name = target.partition("/")
+            if sep and stage_id and slot_name:
+                snapshot = _find_stage_snapshot(doc, stage_id)
+                if snapshot is not None:
+                    for slot in snapshot.get("slots") or []:
+                        if isinstance(slot, Mapping) and slot.get("name") == slot_name:
+                            item = slot.get("item")
+                            if isinstance(item, Mapping):
+                                name = str(
+                                    item.get("title") or item.get("name") or ""
+                                ).strip()
+                                if name:
+                                    return name, None
+                            break
+            return custom_label or slot_name or target, None
+
+        if kind == "skill":
+            stage_id, sep, group_str = target.partition("/")
+            if sep and stage_id and group_str.isdecimal():
+                snapshot = _find_stage_snapshot(doc, stage_id)
+                if snapshot is not None:
+                    groups = (snapshot.get("skills") or {}).get("groups") or []
+                    group = next(
+                        (
+                            g
+                            for g in groups
+                            if isinstance(g, Mapping) and g.get("index") == int(group_str)
+                        ),
+                        None,
+                    )
+                    if group is not None:
+                        gem_name = _main_active_gem_name(group)
+                        if gem_name:
+                            return gem_name, None
+            return custom_label or target, None
+
+        return custom_label or target, None
+
+    def _render_ssr_text(
+        self,
+        text: str,
+        *,
+        game: str,
+        doc: Mapping[str, Any],
+        lang: str,
+        as_html: bool,
+    ) -> str:
+        """인라인 [[kind:target]] 토큰을 HTML 링크 또는 깨끗한 평문으로 치환한다."""
+        if not text:
+            return ""
+        parts: list[str] = []
+        cursor = 0
+        for match in _LINK_TOKEN_RE.finditer(text):
+            kind, sep, rest = match.group(1).partition(":")
+            kind_norm = kind.strip().lower()
+            if not sep or kind_norm not in _SSR_LINK_KINDS:
+                continue
+            prefix = text[cursor : match.start()]
+            if prefix:
+                parts.append(escape(prefix) if as_html else prefix)
+            target_raw, _, label_raw = rest.partition("|")
+            display, href = self._resolve_ssr_entity(
+                game,
+                doc,
+                kind_norm,
+                target_raw.strip(),
+                label_raw.strip(),
+                lang,
+            )
+            if as_html:
+                if href:
+                    parts.append(
+                        f'<a href="{escape(href, quote=True)}">{escape(display)}</a>'
+                    )
+                else:
+                    parts.append(escape(display))
+            else:
+                parts.append(display)
+            cursor = match.end()
+        tail = text[cursor:]
+        if tail:
+            parts.append(escape(tail) if as_html else tail)
+        return "".join(parts)
+
+    def _render_ssr_blocks(
+        self,
+        text: str,
+        *,
+        game: str,
+        doc: Mapping[str, Any],
+        lang: str,
+    ) -> str:
+        """여러 줄 본문(소제목·목록·문단)을 시맨틱 HTML 블록으로 렌더링한다."""
+        if not text or not text.strip():
+            return ""
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        blocks: list[str] = []
+        idx = 0
+        while idx < len(lines):
+            stripped = lines[idx].strip()
+            if not stripped:
+                idx += 1
+                continue
+            heading_match = _MD_HEADING_RE.match(stripped)
+            if heading_match:
+                level = min(4, len(heading_match.group(1)) + 1)
+                inner = self._render_ssr_text(
+                    heading_match.group(2), game=game, doc=doc, lang=lang, as_html=True
+                )
+                blocks.append(f"<h{level}>{inner}</h{level}>")
+                idx += 1
+                continue
+            list_match = _MD_LIST_RE.match(stripped)
+            if list_match:
+                ordered = list_match.group(2) is not None
+                tag = "ol" if ordered else "ul"
+                items: list[str] = []
+                while idx < len(lines):
+                    cur = _MD_LIST_RE.match(lines[idx].strip())
+                    if not cur or (cur.group(2) is not None) != ordered:
+                        break
+                    item_html = self._render_ssr_text(
+                        cur.group(3), game=game, doc=doc, lang=lang, as_html=True
+                    )
+                    items.append(f"<li>{item_html}</li>")
+                    idx += 1
+                blocks.append(f"<{tag}>{''.join(items)}</{tag}>")
+                continue
+            para_lines: list[str] = []
+            while idx < len(lines):
+                cur_line = lines[idx].strip()
+                if (
+                    not cur_line
+                    or _MD_HEADING_RE.match(cur_line)
+                    or _MD_LIST_RE.match(cur_line)
+                ):
+                    break
+                para_lines.append(
+                    self._render_ssr_text(
+                        cur_line, game=game, doc=doc, lang=lang, as_html=True
+                    )
+                )
+                idx += 1
+            if para_lines:
+                blocks.append(f"<p>{'<br />'.join(para_lines)}</p>")
+        return "".join(blocks)
+
+    def _build_guide_ssr_body(
+        self,
+        record: GuideRecord,
+        meta: Mapping[str, Any],
+        doc: Mapping[str, Any],
+        *,
+        author_name: str,
+        lang: str,
+    ) -> str:
+        """가이드 발행본의 시맨틱 SSR 본문(<main class="pob-ssr-shell">)을 조립한다."""
+        is_ko = lang == "ko"
+        game = record.game
+        game_en, game_ko = _GAME_FULL_LABELS.get(game, ("Path of Exile", "패스 오브 엑자일"))
+        game_label = game_ko if is_ko else game_en
+
+        title_text = str(meta.get("title") or "")
+        subtitle_text = str(meta.get("subtitle") or "")
+        class_name = str(meta.get("className") or "")
+        ascendancy = str(meta.get("ascendancy") or "")
+        main_skill = str(meta.get("mainSkill") or "")
+        patch_version = str(meta.get("patchVersion") or "")
+        source_author = str(doc.get("sourceAuthor") or "").strip()
+        source_url = str(doc.get("sourceUrl") or "").strip()
+
+        parts: list[str] = [f"<h1>{escape(title_text)}</h1>"]
+        if subtitle_text:
+            parts.append(f"<p>{escape(subtitle_text)}</p>")
+
+        # 빌드 요약 정보(게임·직업·주력 스킬·패치·핵심 스탯·작성자/원작자 출처)
+        facts: list[tuple[str, str]] = [
+            ("게임" if is_ko else "Game", escape(game_label)),
+        ]
+        if ascendancy or class_name:
+            char_text = (
+                f"{class_name} ({ascendancy})"
+                if class_name and ascendancy
+                else (ascendancy or class_name)
+            )
+            facts.append(("클래스" if is_ko else "Class", escape(char_text)))
+        if main_skill:
+            facts.append(("주력 스킬" if is_ko else "Main Skill", escape(main_skill)))
+        if patch_version:
+            facts.append(("패치 버전" if is_ko else "Patch", escape(patch_version)))
+
+        stats = meta.get("keyStats") or {}
+        stat_pairs = [
+            f"{caption} {_card_number(stats[key])}"
+            for key, caption in (
+                ("dps", "DPS"),
+                ("ehp", "EHP"),
+                ("life", "Life"),
+                ("es", "ES"),
+            )
+            if key in stats
+        ]
+        if stat_pairs:
+            facts.append(
+                ("핵심 스탯" if is_ko else "Key Stats", escape(" · ".join(stat_pairs)))
+            )
+        if author_name:
+            facts.append(("작성자" if is_ko else "Author", escape(author_name)))
+        if source_author:
+            facts.append(
+                ("원작자" if is_ko else "Original Creator", escape(source_author))
+            )
+        if source_url:
+            facts.append(
+                (
+                    "원본 출처" if is_ko else "Source",
+                    f'<a href="{escape(source_url, quote=True)}" rel="noopener noreferrer nofollow">{escape(source_url)}</a>',
+                )
+            )
+        facts_html = "".join(f"<dt>{escape(k)}</dt><dd>{v}</dd>" for k, v in facts)
+        parts.append(
+            f"<section><h2>{'빌드 요약' if is_ko else 'Build Overview'}</h2><dl>{facts_html}</dl></section>"
+        )
+
+        tags = [str(t) for t in (meta.get("tags") or []) if t]
+        if tags:
+            tag_items = "".join(f"<li>{escape(t)}</li>" for t in tags)
+            parts.append(
+                f"<section><h2>{'태그' if is_ko else 'Tags'}</h2><ul>{tag_items}</ul></section>"
+            )
+
+        overview_html = self._render_ssr_blocks(
+            str(doc.get("overview") or ""), game=game, doc=doc, lang=lang
+        )
+        if overview_html:
+            parts.append(
+                f"<section><h2>{'공략 개요' if is_ko else 'Guide Overview'}</h2>{overview_html}</section>"
+            )
+
+        audience_html = self._render_ssr_blocks(
+            str(doc.get("audience") or ""), game=game, doc=doc, lang=lang
+        )
+        if audience_html:
+            parts.append(
+                f"<section><h2>{'추천 대상' if is_ko else 'Target Audience'}</h2>{audience_html}</section>"
+            )
+
+        req_html = self._render_ssr_blocks(
+            str(doc.get("requirements") or ""), game=game, doc=doc, lang=lang
+        )
+        if req_html:
+            parts.append(
+                f"<section><h2>{'필수 조건' if is_ko else 'Requirements'}</h2>{req_html}</section>"
+            )
+
+        pros = [str(p) for p in (doc.get("pros") or []) if str(p).strip()]
+        cons = [str(c) for c in (doc.get("cons") or []) if str(c).strip()]
+        if pros or cons:
+            pros_cons_html: list[str] = []
+            if pros:
+                pro_lis = "".join(
+                    f"<li>{self._render_ssr_text(p, game=game, doc=doc, lang=lang, as_html=True)}</li>"
+                    for p in pros
+                )
+                pros_cons_html.append(
+                    f"<h3>{'장점' if is_ko else 'Pros'}</h3><ul>{pro_lis}</ul>"
+                )
+            if cons:
+                con_lis = "".join(
+                    f"<li>{self._render_ssr_text(c, game=game, doc=doc, lang=lang, as_html=True)}</li>"
+                    for c in cons
+                )
+                pros_cons_html.append(
+                    f"<h3>{'단점' if is_ko else 'Cons'}</h3><ul>{con_lis}</ul>"
+                )
+            parts.append(
+                f"<section><h2>{'장단점' if is_ko else 'Pros & Cons'}</h2>{''.join(pros_cons_html)}</section>"
+            )
+
+        stages = [s for s in (doc.get("stages") or []) if isinstance(s, Mapping)]
+        if stages:
+            stage_blocks: list[str] = []
+            for st in stages:
+                st_title = str(st.get("title") or st.get("stageId") or "")
+                lvl_range = str(st.get("levelRange") or "").strip()
+                heading_label = f"{st_title} ({lvl_range})" if lvl_range else st_title
+                st_parts = [f"<h3>{escape(heading_label)}</h3>"]
+                goal_html = self._render_ssr_blocks(
+                    str(st.get("goal") or ""), game=game, doc=doc, lang=lang
+                )
+                if goal_html:
+                    st_parts.append(goal_html)
+                changes_html = self._render_ssr_blocks(
+                    str(st.get("changes") or ""), game=game, doc=doc, lang=lang
+                )
+                if changes_html:
+                    st_parts.append(changes_html)
+                checklist = [
+                    str(item)
+                    for item in (st.get("checklist") or [])
+                    if str(item).strip()
+                ]
+                if checklist:
+                    chk_lis = "".join(
+                        f"<li>{self._render_ssr_text(item, game=game, doc=doc, lang=lang, as_html=True)}</li>"
+                        for item in checklist
+                    )
+                    st_parts.append(f"<ul>{chk_lis}</ul>")
+                notes_html = self._render_ssr_blocks(
+                    str(st.get("notes") or ""), game=game, doc=doc, lang=lang
+                )
+                if notes_html:
+                    st_parts.append(notes_html)
+                stage_blocks.append(f"<article>{''.join(st_parts)}</article>")
+            parts.append(
+                f"<section><h2>{'단계별 성장 및 세팅' if is_ko else 'Leveling & Progression Stages'}</h2>{''.join(stage_blocks)}</section>"
+            )
+
+        faq_entries = [
+            f
+            for f in (doc.get("faq") or [])
+            if isinstance(f, Mapping) and (str(f.get("q") or "").strip() or str(f.get("a") or "").strip())
+        ]
+        if faq_entries:
+            faq_items = "".join(
+                f"<dt>{self._render_ssr_text(str(entry.get('q') or ''), game=game, doc=doc, lang=lang, as_html=True)}</dt>"
+                f"<dd>{self._render_ssr_text(str(entry.get('a') or ''), game=game, doc=doc, lang=lang, as_html=True)}</dd>"
+                for entry in faq_entries
+            )
+            parts.append(
+                f"<section><h2>{'자주 묻는 질문 (FAQ)' if is_ko else 'Frequently Asked Questions'}</h2><dl>{faq_items}</dl></section>"
+            )
+
+        # 내부 크롤링 및 사용자 탐색용 링크
+        nav_links = [
+            (
+                "빌드 가이드 목록" if is_ko else "All Build Guides",
+                _ssr_lang_path("/guides", lang),
+            ),
+            (
+                "PoE 2 정복전 아틀라스" if is_ko else "PoE 2 War Atlas",
+                _ssr_lang_path("/war", lang),
+            ),
+            (
+                f"{_GAME_LABELS[game]} 아이템 DB" if is_ko else f"{_GAME_LABELS[game]} Items DB",
+                _ssr_lang_path(f"/db/{game}/items", lang),
+            ),
+        ]
+        nav_html = " · ".join(
+            f'<a href="{escape(href, quote=True)}">{escape(lbl)}</a>'
+            for lbl, href in nav_links
+        )
+        parts.append(
+            f'<nav aria-label="{"관련 페이지" if is_ko else "Related Pages"}">{nav_html}</nav>'
+        )
+        return "".join(parts)
 
     def render_guide_og_page(
         self, index_html: Path, guide_id: str
     ) -> HTMLResponse | None:
-        """/g/<id> 공유 카드: 발행본 메타데이터로 SPA head를 바꾼다. 볼 수 없는 가이드는 None."""
+        """/g/<id> 공유 카드 및 리치 SSR: 발행본 메타데이터·시맨틱 HTML·JSON-LD를 주입한다."""
         if not GUIDE_ID_RE.fullmatch(guide_id):
             return None
         try:
-            record = self._store.get_guide(guide_id)
+            record = self._store.get_guide(guide_id, include_documents=True)
             if (
                 record is None
                 or not record.is_readable_by_public
@@ -1461,6 +1903,12 @@ class GuidesController:
             ):
                 return None
             meta = record.published_meta
+            doc = record.published if isinstance(record.published, Mapping) else {}
+            lang = _guide_ssr_lang(meta, doc)
+            og_locale = "ko_KR" if lang == "ko" else "en_US"
+            profiles = self._author_profiles([record.author_user_id])
+            author_name = profiles[record.author_user_id][0]
+
             character = meta["ascendancy"] or meta["className"]
             label = " · ".join(
                 part
@@ -1471,7 +1919,13 @@ class GuidesController:
                 )
                 if part
             )
-            title = escape(f"{meta['title']} — {label} 공략 | PoB Agent")
+            title_suffix = "공략 | PoB Agent" if lang == "ko" else "Build Guide | PoB Agent"
+            raw_title = (
+                f"{meta['title']} — {label} {title_suffix}"
+                if label
+                else f"{meta['title']} — {title_suffix}"
+            )
+            title = escape(raw_title)
             stats = meta["keyStats"]
             parts = [
                 f"{caption} {_card_number(stats[key])}"
@@ -1483,29 +1937,182 @@ class GuidesController:
                 )
                 if key in stats
             ]
-            description = escape(
+            raw_description = (
                 " · ".join(
                     part for part in (meta["subtitle"], " · ".join(parts)) if part
                 )
                 or label
+                or meta["title"]
             )
+            description = escape(_compact_text(raw_description, limit=200))
             url = f"{_PUBLIC_ORIGIN}/g/" + quote(guide_id, safe="")
+
+            # JSON-LD(Article, BreadcrumbList, FAQPage) 구성
+            source_author = str(doc.get("sourceAuthor") or "").strip()
+            source_url = str(doc.get("sourceUrl") or "").strip()
+            ld_author: dict[str, Any] = {
+                "@type": "Person",
+                "name": source_author or author_name,
+            }
+            if source_author and source_url:
+                ld_author["url"] = source_url
+
+            keywords_list = list(
+                dict.fromkeys(
+                    k
+                    for k in (
+                        *[str(t) for t in (meta.get("tags") or [])],
+                        _GAME_LABELS[record.game],
+                        meta.get("className"),
+                        meta.get("ascendancy"),
+                        meta.get("mainSkill"),
+                    )
+                    if k
+                )
+            )
+            overview_plain = self._render_ssr_text(
+                str(doc.get("overview") or ""),
+                game=record.game,
+                doc=doc,
+                lang=lang,
+                as_html=False,
+            )
+            article_desc = _compact_text(
+                raw_description if meta.get("subtitle") else (overview_plain or raw_description),
+                limit=260,
+            )
+            article_ld: dict[str, Any] = {
+                "@context": "https://schema.org",
+                "@type": "Article",
+                "headline": meta["title"],
+                "description": article_desc,
+                "author": ld_author,
+                "publisher": {
+                    "@type": "Organization",
+                    "name": "POB AGENT",
+                    "url": _PUBLIC_ORIGIN,
+                },
+                "image": _OG_IMAGE_URL,
+                "keywords": ", ".join(keywords_list),
+                "mainEntityOfPage": {"@type": "WebPage", "@id": url},
+                "inLanguage": lang,
+            }
+            if published_iso := _iso_utc(record.published_at or record.created_at):
+                article_ld["datePublished"] = published_iso
+            if modified_iso := _iso_utc(record.updated_at):
+                article_ld["dateModified"] = modified_iso
+
+            breadcrumb_ld = {
+                "@context": "https://schema.org",
+                "@type": "BreadcrumbList",
+                "itemListElement": [
+                    {
+                        "@type": "ListItem",
+                        "position": 1,
+                        "name": "POB AGENT",
+                        "item": f"{_PUBLIC_ORIGIN}/",
+                    },
+                    {
+                        "@type": "ListItem",
+                        "position": 2,
+                        "name": "가이드" if lang == "ko" else "Guides",
+                        "item": f"{_PUBLIC_ORIGIN}/guides",
+                    },
+                    {
+                        "@type": "ListItem",
+                        "position": 3,
+                        "name": meta["title"],
+                        "item": url,
+                    },
+                ],
+            }
+
+            json_lds: list[dict[str, Any]] = [article_ld, breadcrumb_ld]
+            faq_questions: list[dict[str, Any]] = []
+            for entry in doc.get("faq") or []:
+                if not isinstance(entry, Mapping):
+                    continue
+                q_plain = self._render_ssr_text(
+                    str(entry.get("q") or ""),
+                    game=record.game,
+                    doc=doc,
+                    lang=lang,
+                    as_html=False,
+                ).strip()
+                a_plain = self._render_ssr_text(
+                    str(entry.get("a") or ""),
+                    game=record.game,
+                    doc=doc,
+                    lang=lang,
+                    as_html=False,
+                ).strip()
+                if q_plain and a_plain:
+                    faq_questions.append(
+                        {
+                            "@type": "Question",
+                            "name": q_plain,
+                            "acceptedAnswer": {
+                                "@type": "Answer",
+                                "text": a_plain,
+                            },
+                        }
+                    )
+            if faq_questions:
+                json_lds.append(
+                    {
+                        "@context": "https://schema.org",
+                        "@type": "FAQPage",
+                        "mainEntity": faq_questions,
+                    }
+                )
+
             tags = (
                 f"<title>{title}</title>\n"
                 f'<meta name="description" content="{description}" />\n'
                 f'<meta property="og:type" content="article" />\n'
+                f'<meta property="og:locale" content="{og_locale}" />\n'
                 f'<meta property="og:title" content="{title}" />\n'
                 f'<meta property="og:description" content="{description}" />\n'
                 f'<meta property="og:url" content="{url}" />\n'
+                f'<meta property="og:image" content="{_OG_IMAGE_URL}" />\n'
                 f'<meta name="twitter:title" content="{title}" />\n'
                 f'<meta name="twitter:description" content="{description}" />\n'
+                f'<meta name="twitter:image" content="{_OG_IMAGE_URL}" />\n'
                 f'<link rel="canonical" href="{url}" />\n'
             )
             if record.visibility == "unlisted":
                 tags += '<meta name="robots" content="noindex" />\n'
+            for ld in json_lds:
+                tags += _json_ld_tag(ld)
+
             head, end, body = index_html.read_text(encoding="utf-8").partition(
                 "</head>"
             )
+            if not end:
+                return HTMLResponse(head, headers={"Cache-Control": "no-store"})
+            if _HTML_LANG_RE.search(head):
+                head = _HTML_LANG_RE.sub(rf"\g<1>{lang}\g<3>", head, count=1)
+            else:
+                head = re.sub(
+                    r"<html\b", f'<html lang="{lang}"', head, count=1, flags=re.I
+                )
+
+            semantic_body = self._build_guide_ssr_body(
+                record,
+                meta,
+                doc,
+                author_name=author_name,
+                lang=lang,
+            )
+            if semantic_body and _EMPTY_ROOT_RE.search(body):
+                ssr_block = (
+                    '<div id="root">'
+                    '<main class="pob-ssr-shell" style="min-height:100vh;background:#08080a;color:#e4dfd3;padding:32px 24px;font-family:system-ui,sans-serif">'
+                    f"{semantic_body}"
+                    "</main></div>"
+                )
+                body = _EMPTY_ROOT_RE.sub(lambda _: ssr_block, body, count=1)
+
             return HTMLResponse(
                 _OG_TAGS.sub("", head) + tags + end + body,
                 headers={"Cache-Control": "no-store"},
@@ -1557,3 +2164,76 @@ def _card_number(value: float) -> str:
         if abs(value) >= scale:
             return f"{value / scale:.1f}{unit}"
     return f"{value:,.0f}"
+
+
+def _guide_ssr_lang(meta: Mapping[str, Any], doc: Mapping[str, Any]) -> str:
+    """제목·부제·개요에 한글이 포함되면 'ko', 아니면 'en'을 반환한다."""
+    for field in (meta.get("title"), meta.get("subtitle"), doc.get("overview")):
+        if isinstance(field, str) and _HANGUL_RE.search(field):
+            return "ko"
+    return "en"
+
+
+def _iso_utc(timestamp: float | None) -> str | None:
+    if timestamp is None or not math.isfinite(timestamp):
+        return None
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def _json_ld_tag(payload: Any) -> str:
+    # HTML </script> 조기 종료 인젝션을 막기 위해 '<'를 이스케이프한다.
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace(
+        "<", "\\u003c"
+    )
+    return f'<script type="application/ld+json">{raw}</script>\n'
+
+
+def _compact_text(text: str, limit: int = 200) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
+
+
+def _ssr_lang_path(path: str, lang: str) -> str:
+    if lang != "ko":
+        return path
+    sep = "&" if "?" in path else "?"
+    return f"{path}{sep}lang=ko"
+
+
+def _find_stage_snapshot(
+    doc: Mapping[str, Any], stage_id: str
+) -> Mapping[str, Any] | None:
+    stages = doc.get("stages") or []
+    snapshots = doc.get("snapshots") or {}
+    if not isinstance(stages, list) or not isinstance(snapshots, Mapping):
+        return None
+    stage = next(
+        (s for s in stages if isinstance(s, Mapping) and s.get("stageId") == stage_id),
+        None,
+    )
+    if stage is None:
+        return None
+    snap = snapshots.get(stage.get("snapshotId") or "")
+    return snap if isinstance(snap, Mapping) else None
+
+
+def _main_active_gem_name(group: Mapping[str, Any]) -> str:
+    gems = [
+        g
+        for g in (group.get("gems") or [])
+        if isinstance(g, Mapping) and g.get("enabled") is not False and not g.get("support")
+    ]
+    selected = group.get("mainActiveSkill")
+    if isinstance(selected, int) and 1 <= selected <= len(gems):
+        name = str(gems[selected - 1].get("name") or "").strip()
+        if name:
+            return name
+    if gems:
+        name = str(gems[0].get("name") or "").strip()
+        if name:
+            return name
+    return str(group.get("label") or "").strip()

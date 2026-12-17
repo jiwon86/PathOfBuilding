@@ -72,6 +72,7 @@ from .admin_analytics import AnalyticsStore
 from .admin_api import AdminApi
 from .admin_db_usage import DB_EVENTS, DB_GAMES, DB_SECTIONS
 from .admin_error_logs import EmptyWeaponSwapTracker, detect_import_anomalies
+from .build_import_checks import ensure_item_lines_intact
 from .admin_update_watch import RemoteUpdateMonitor
 from .auth_api import GoogleAuthController, GoogleExchangeFn, GoogleOAuthConfig
 from .auth_store import AuthStore, UserRecord
@@ -1234,11 +1235,28 @@ def create_app(
         ),
         public_mode=public_mode,
     )
+    def _war_ssr_summary() -> dict[str, Any] | None:
+        # SSR 렌더링 중 외부 HTTP 호출 없이 메모리 캐시(war_service._current)만 읽는다.
+        state = war_service._current
+        if not isinstance(state, dict):
+            return None
+        meta = state.get("meta")
+        factions = state.get("factions")
+        lords = state.get("lords")
+        fortresses = state.get("fortresses")
+        return {
+            "meta": meta if isinstance(meta, dict) else {},
+            "factions": factions if isinstance(factions, dict) else {},
+            "lords": lords[:5] if isinstance(lords, list) else [],
+            "fortresses": fortresses[:5] if isinstance(fortresses, list) else [],
+        }
+
     db_seo = DbSeoService(
         static_db,
         i18n_bundle=bundle,
         localization=localization,
         guides_store=guides._store,
+        war_summary_fn=_war_ssr_summary,
     )
 
     def _requester_user_id(request: Request) -> str | None:
@@ -1996,6 +2014,7 @@ def create_app(
                 detected_game, xml_text = await asyncio.to_thread(
                     decode_pob_input, raw_text, game=game_hint
                 )
+                await asyncio.to_thread(ensure_item_lines_intact, xml_text)
                 state = await asyncio.to_thread(
                     sessions.create_state_from_xml,
                     xml_text,
