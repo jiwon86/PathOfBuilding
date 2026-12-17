@@ -5,7 +5,14 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { Maximize2, Minus, Plus } from "lucide-react";
 import { api } from "../api";
-import { PoePassiveTooltip } from "../components/PoeTooltip";
+import poe2AssassinCoinSocketsUrl from "../assets/sprites/poe2-assassin-coin-sockets.webp";
+import {
+  computeAssassinCoinSocketPlacements,
+  drawAssassinCoinSockets,
+  hitTestAssassinCoinSocket,
+  type AssassinCoinSocketPlacement,
+} from "../components/poe2AssassinCoinSockets";
+import { PoeDivider, PoePassiveTooltip } from "../components/PoeTooltip";
 import { useI18n } from "../i18n";
 import type { GameId, TreeAssetManifest, TreeLayoutNode, TreeSpriteRect } from "../types";
 import type { AscendancyEdge, AscendancyEntry } from "./classTreeData";
@@ -46,6 +53,13 @@ interface HoverState {
   clientX: number;
   clientY: number;
   nodeRadiusPx: number;
+}
+
+interface CoinHoverState {
+  placement: AssassinCoinSocketPlacement;
+  clientX: number;
+  clientY: number;
+  radiusPx: number;
 }
 
 // 게임·트리 버전별 스프라이트 시트 HTMLImageElement 공용 캐시
@@ -244,10 +258,13 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
+  const coinTooltipRef = useRef<HTMLDivElement>(null);
+  const coinSheetImgRef = useRef<HTMLImageElement | null>(null);
 
   const [size, setSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [drawTick, setDrawTick] = useState(0);
   const [hover, setHover] = useState<HoverState | null>(null);
+  const [hoverCoin, setHoverCoin] = useState<CoinHoverState | null>(null);
   const [dragging, setDragging] = useState(false);
   const [isZoomed, setIsZoomed] = useState(false);
 
@@ -288,6 +305,25 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
       }),
     [activeNodes, game],
   );
+
+  // PoE 2 어쌔신(프로스페로의 칼날 1053) 전용 동전 소켓 2칸 배치
+  const coinSocketPlacements = useMemo(
+    () => (game === "poe2" ? computeAssassinCoinSocketPlacements(activeNodes, false) : []),
+    [game, activeNodes],
+  );
+
+  useEffect(() => {
+    if (coinSocketPlacements.length === 0) return;
+    if (coinSheetImgRef.current?.complete && coinSheetImgRef.current.naturalWidth > 0) return;
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
+      coinSheetImgRef.current = img;
+      requestRedraw();
+    };
+    img.src = poe2AssassinCoinSocketsUrl;
+    coinSheetImgRef.current = img;
+  }, [coinSocketPlacements.length, requestRedraw]);
 
   // 컨테이너 크기를 기준으로 어센던시 메달 전체가 여유 있게 들어오는 기본 배율 계산
   const computeFitCamera = useCallback(
@@ -354,9 +390,12 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
 
   // ESC·스크롤·창 리사이즈 시 호버 툴팁 정리
   useEffect(() => {
-    const clear = () => setHover(null);
+    const clear = () => {
+      setHover(null);
+      setHoverCoin(null);
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setHover(null);
+      if (e.key === "Escape") clear();
     };
     window.addEventListener("scroll", clear, true);
     window.addEventListener("resize", clear);
@@ -611,6 +650,20 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
       ctx.restore();
     }
 
+    // 5) PoE 2 어쌔신 프로스페로의 동전 소켓 2칸
+    if (coinSocketPlacements.length > 0) {
+      drawAssassinCoinSockets(ctx, coinSocketPlacements, coinSheetImgRef.current, {
+        toScreenX,
+        toScreenY,
+        zoom: cam.zoom,
+        viewW,
+        viewH,
+        prosperoAllocated: true,
+        hoveredKey: hoverCoin?.placement.key ?? null,
+        alpha: hasSearchFilter && !hoverCoin ? 0.35 : 1,
+      });
+    }
+
     ctx.restore();
   }, [
     size.w,
@@ -622,10 +675,12 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     manifest,
     accentRgb,
     renderNodes,
+    coinSocketPlacements,
     activeNodeId,
     selectedNodeId,
     externalHighlightNodeId,
     hover?.node.id,
+    hoverCoin?.placement.key,
     matchedNodeIds,
     hasSearchFilter,
     requestRedraw,
@@ -685,6 +740,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
       };
       setIsZoomed(nextZoom > fitZoomRef.current * 1.03);
       setHover(null);
+      setHoverCoin(null);
       requestRedraw();
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
@@ -724,6 +780,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
         if (drag.canPan) {
           setDragging(true);
           setHover(null);
+          setHoverCoin(null);
         }
       }
       if (drag.moved && drag.canPan) {
@@ -741,7 +798,33 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
 
     if (compact || e.pointerType !== "mouse" || !supportsFineHover()) return;
     const rect = canvas.getBoundingClientRect();
-    const hit = hitTest(e.clientX - rect.left, e.clientY - rect.top);
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    if (coinSocketPlacements.length > 0) {
+      const cam = camRef.current;
+      const wx = cam.x + (localX - size.w / 2) / cam.zoom;
+      const wy = cam.y + (localY - size.h / 2) / cam.zoom;
+      const cHit = hitTestAssassinCoinSocket(coinSocketPlacements, wx, wy, cam.zoom, false);
+      if (cHit) {
+        setHover((prev) => (prev ? null : prev));
+        const sx = (cHit.wx - cam.x) * cam.zoom + size.w / 2;
+        const sy = (cHit.wy - cam.y) * cam.zoom + size.h / 2;
+        const clientX = rect.left + sx;
+        const clientY = rect.top + sy;
+        const radiusPx = Math.max(8, cHit.radius * cam.zoom);
+        setHoverCoin((prev) =>
+          prev &&
+          prev.placement.key === cHit.key &&
+          Math.abs(prev.clientX - clientX) < 1 &&
+          Math.abs(prev.clientY - clientY) < 1
+            ? prev
+            : { placement: cHit, clientX, clientY, radiusPx },
+        );
+        return;
+      }
+    }
+    setHoverCoin((prev) => (prev ? null : prev));
+    const hit = hitTest(localX, localY);
     if (!hit) {
       setHover((prev) => (prev ? null : prev));
       return;
@@ -790,7 +873,10 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
   };
 
   const handlePointerLeave = () => {
-    if (!dragRef.current.active) setHover(null);
+    if (!dragRef.current.active) {
+      setHover(null);
+      setHoverCoin(null);
+    }
   };
 
   const zoomBy = (factor: number) => {
@@ -804,6 +890,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     };
     setIsZoomed(nextZoom > fitZoomRef.current * 1.03);
     setHover(null);
+    setHoverCoin(null);
     requestRedraw();
   };
 
@@ -814,24 +901,30 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     camRef.current = fit;
     setIsZoomed(false);
     setHover(null);
+    setHoverCoin(null);
     requestRedraw();
   };
 
   // 호버 툴팁을 노드 우측(공간 부족 시 좌측)에 뷰포트 경계 안쪽으로 정렬
   useLayoutEffect(() => {
-    const el = tooltipRef.current;
-    if (!el || !hover) return;
+    const target = hover
+      ? { el: tooltipRef.current, clientX: hover.clientX, clientY: hover.clientY, radiusPx: hover.nodeRadiusPx }
+      : hoverCoin
+        ? { el: coinTooltipRef.current, clientX: hoverCoin.clientX, clientY: hoverCoin.clientY, radiusPx: hoverCoin.radiusPx }
+        : null;
+    if (!target?.el) return;
+    const el = target.el;
     const position = () => {
       const { width, height } = el.getBoundingClientRect();
       const pad = 10;
-      const gap = Math.max(18, hover.nodeRadiusPx + 14);
-      const rightX = hover.clientX + gap;
-      const leftX = hover.clientX - gap - width;
+      const gap = Math.max(18, target.radiusPx + 14);
+      const rightX = target.clientX + gap;
+      const leftX = target.clientX - gap - width;
       const left = rightX + width <= window.innerWidth - pad ? rightX : leftX;
       const clampedLeft = Math.max(pad, Math.min(left, window.innerWidth - width - pad));
       const clampedTop = Math.max(
         pad,
-        Math.min(hover.clientY - Math.min(height * 0.35, 80), window.innerHeight - height - pad),
+        Math.min(target.clientY - Math.min(height * 0.35, 80), window.innerHeight - height - pad),
       );
       el.style.left = `${Math.round(clampedLeft)}px`;
       el.style.top = `${Math.round(clampedTop)}px`;
@@ -841,7 +934,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
     const ro = new ResizeObserver(position);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [hover]);
+  }, [hover, hoverCoin]);
 
   const useTouchCopy = compact || !supportsFineHover();
   const hintText = !useTouchCopy
@@ -890,7 +983,7 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
         className={
           "db-asc-canvas-stage" +
           (dragging ? " is-dragging" : "") +
-          (hover ? " is-hovering" : "") +
+          (hover || hoverCoin ? " is-hovering" : "") +
           (isZoomed ? " is-zoomed" : "")
         }
         data-ascendancy={ascendancy.slug}
@@ -940,6 +1033,53 @@ export const DbAscendancyTreeCanvas: React.FC<Props> = ({
                 assets={manifest}
                 unlocksHiddenNodes={hoverHiddenUnlocks}
               />
+            </div>,
+            document.body,
+          )}
+
+        {hoverCoin && !hover &&
+          createPortal(
+            <div
+              ref={coinTooltipRef}
+              className="db-hover-box db-asc-hover-box"
+              inert
+            >
+              <div className="poe-quest-tooltip is-active db-coin-tooltip">
+                <div className="poe-quest-plaque-wrap">
+                  <div className="poe-quest-plaque">
+                    <span className="poe-quest-title">
+                      {lang === "ko"
+                        ? `프로스페로의 동전 ${hoverCoin.placement.slotIndex}`
+                        : lang === "ja"
+                          ? `プロスペロのコイン ${hoverCoin.placement.slotIndex}`
+                          : hoverCoin.placement.slotName}
+                    </span>
+                  </div>
+                </div>
+                <div className="poe-quest-tooltip-body">
+                  <div className="poe-quest-check-stats">
+                    <div className="poe-quest-stat-line is-centered">
+                      {lang === "ko"
+                        ? "프로스페로의 칼날 할당 시 프로스페로의 동전을 최대 2개까지 장착할 수 있습니다."
+                        : lang === "ja"
+                          ? "「プロスペロの刃」を割り当てると、プロスペロのコインを最大2個まで装着できます。"
+                          : "Allocate Prospero's Blade to socket up to 2 Prospero's Coins here."}
+                    </div>
+                  </div>
+                  <div className="poe-quest-unlock">
+                    <PoeDivider tone="gold" />
+                    <div className="poe-quest-unlock-meta">
+                      <span className="poe-quest-unlock-label">
+                        {lang === "ko" ? "전직 소켓" : lang === "ja" ? "アセンダンシーソケット" : "Ascendancy Socket"}
+                      </span>
+                      <span className="poe-quest-unlock-sep" aria-hidden="true">·</span>
+                      <span className="poe-quest-act">
+                        {lang === "ko" ? "어쌔신 — 프로스페로의 칼날" : "Assassin — Prospero's Blade"}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>,
             document.body,
           )}

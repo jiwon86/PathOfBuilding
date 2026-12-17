@@ -40,8 +40,19 @@ import { resolveTreeAscendancies } from "./passiveTreeAscendancy";
 import { PresetControls } from "./PresetControls";
 import { PobLoadMask } from "./PobLoadMask";
 import { formatHistoryAction } from "../sessionStorage";
+import poe2AssassinCoinSocketsUrl from "../assets/sprites/poe2-assassin-coin-sockets.webp";
 import poe2MainCircleBonusesUrl from "../assets/sprites/poe2-main-circle-bonuses.webp";
 import poe2QuestMedallionsUrl from "../assets/sprites/poe2-quest-medallions.webp";
+import { AssassinCoinSocketPopover } from "./AssassinCoinSocketPopover";
+import {
+  PROSPEROS_BLADE_NODE_ID,
+  computeAssassinCoinSocketPlacements,
+  drawAssassinCoinSockets,
+  hitTestAssassinCoinSocket,
+  isProsperoCoinSlotEntry,
+  resolveCoinSocketVisualState,
+  type AssassinCoinSocketPlacement,
+} from "./poe2AssassinCoinSockets";
 import {
   MEDALLION_GLOW_SIZE,
   MEDALLION_ICON_SIZE,
@@ -65,6 +76,7 @@ import {
 } from "./PoeTooltip";
 import type {
   BuildPresetsState,
+  BuildState,
   GameId,
   NodeDeltaResponse,
   PresetScope,
@@ -184,6 +196,7 @@ interface Props {
   onPickNode?: (node: TreeLayoutNode) => void;
   modifiedNodeOverrides?: Record<string, { name?: string; stats?: string[] }>;
   sessionId?: string;
+  buildState?: BuildState;
   deltaSignature?: string;
   layout: TreeLayout | null;
   allocatedIds: number[];
@@ -220,6 +233,8 @@ interface Props {
     },
   ) => void;
   onOpenItemSlot?: (slotName: string) => void;
+  onRefreshState?: (next: BuildState) => void;
+  onError?: (msg: string) => void;
   onChangeCharacter?: (
     patch: {
       className?: string;
@@ -571,6 +586,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   onPickNode,
   modifiedNodeOverrides,
   sessionId,
+  buildState,
   deltaSignature = "",
   layout,
   allocatedIds,
@@ -597,6 +613,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   onClearSinHighlight,
   onToggleNode,
   onOpenItemSlot,
+  onRefreshState,
+  onError,
   onChangeCharacter,
   history,
   onUndo,
@@ -688,6 +706,32 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const bonusRingImgRef = useRef<HTMLImageElement | null>(null);
   const [bonusRingReady, setBonusRingReady] = useState(false);
 
+  // PoE2 어쌔신 '프로스페로의 칼날(1053)' 하단 공식 동전 소켓 2칸 호버 · 선택 팝오버 · 스프라이트 시트 상태
+  const [hoveredCoinSocket, setHoveredCoinSocket] = useState<{
+    placement: AssassinCoinSocketPlacement;
+    sx: number;
+    sy: number;
+  } | null>(null);
+  const hoveredCoinSocketRef = useRef<{
+    placement: AssassinCoinSocketPlacement;
+    sx: number;
+    sy: number;
+  } | null>(null);
+  hoveredCoinSocketRef.current = hoveredCoinSocket;
+  const [coinPicker, setCoinPicker] = useState<{
+    placement: AssassinCoinSocketPlacement;
+    left: number;
+    top: number;
+  } | null>(null);
+  const coinSheetImgRef = useRef<HTMLImageElement | null>(null);
+  const [coinSheetReady, setCoinSheetReady] = useState(false);
+  const coinTooltipRef = useRef<HTMLDivElement | null>(null);
+  const [coinTooltipPos, setCoinTooltipPos] = useState<{ left: number; top: number; visible: boolean }>({
+    left: 0,
+    top: 0,
+    visible: false,
+  });
+
   // 서버 configValues가 새로 내려오면 낙관적 임시 덮어쓰기를 정리한다.
   useEffect(() => {
     setOptimisticQuestValues({});
@@ -722,6 +766,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       bonusRingImgRef.current = ringImg;
     }
   }, [layout?.game, Boolean(configValues)]);
+
+  // PoE2 트리일 때 어쌔신 동전 소켓 스프라이트 시트를 지연 로드한다(읽기 전용 보기 포함).
+  useEffect(() => {
+    if (layout?.game !== "poe2") return;
+    if (coinSheetImgRef.current?.complete && coinSheetImgRef.current.naturalWidth > 0) {
+      setCoinSheetReady(true);
+      return;
+    }
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => {
+      coinSheetImgRef.current = img;
+      setCoinSheetReady(true);
+    };
+    img.src = poe2AssassinCoinSocketsUrl;
+    coinSheetImgRef.current = img;
+  }, [layout?.game]);
 
   const effectiveConfigValues = useMemo(() => {
     if (!configValues) return undefined;
@@ -800,6 +861,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (!canEdit || layout?.game !== "poe2") {
       setAttrPicker(null);
       setQuestPicker(null);
+      if (layout?.game !== "poe2") setCoinPicker(null);
     }
   }, [layout?.game, canEdit]);
 
@@ -817,12 +879,13 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (!attrPicker && !choicePicker && !questPicker) return;
+    if (!attrPicker && !choicePicker && !questPicker && !coinPicker) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
         setAttrPicker(null);
         setChoicePicker(null);
         setQuestPicker(null);
+        setCoinPicker(null);
         return;
       }
       if (!questPicker || !canEdit || !onUpdateConfig || busy) return;
@@ -844,7 +907,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [attrPicker, choicePicker, questPicker, canEdit, onUpdateConfig, busy, effectiveConfigValues]);
+  }, [attrPicker, choicePicker, questPicker, coinPicker, canEdit, onUpdateConfig, busy, effectiveConfigValues]);
 
   const showModeNotice = (msg: string) => {
     setModeNotice(msg);
@@ -1097,7 +1160,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     return t(`잠김: ${names} 할당 시 선택 가능`, `Locked: allocate ${names} to choose`);
   };
 
-  // 주얼 소켓 nodeId -> SlotEntry 매핑 + 활성 주얼/성유로 직접 부여된 패시브 노드 ID 매핑
+  // 주얼 소켓 nodeId -> SlotEntry 매핑 + 프로스페로의 동전 슬롯명 매핑 + 활성 주얼/성유로 직접 부여된 패시브 노드 ID 매핑
   const jewelSlotByNodeId = useMemo(() => {
     const m = new Map<number, SlotEntry>();
     for (const s of slots ?? []) {
@@ -1107,6 +1170,18 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     }
     return m;
   }, [slots]);
+
+  const coinSlotByName = useMemo(() => {
+    const m = new Map<string, SlotEntry>();
+    for (const s of slots ?? []) {
+      if (isProsperoCoinSlotEntry(s)) {
+        m.set(s.name, s);
+      }
+    }
+    return m;
+  }, [slots]);
+
+  const prosperoAllocated = allocSet.has(PROSPEROS_BLADE_NODE_ID);
 
   const grantedNodeSources = useMemo(() => {
     const m = new Map<number, string[]>();
@@ -1566,6 +1641,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     [layout, centerAscProjection, hasClassStartFrame],
   );
 
+  // PoE2 어쌔신 '프로스페로의 칼날(1053)' 하단 공식 동전 소켓 2칸 (원본 트리 + 중앙 투영 어센던시 링 모두 배치)
+  const mainCoinSocketPlacements = useMemo(
+    () => (layout?.game === "poe2" ? computeAssassinCoinSocketPlacements(layout.nodes, false) : []),
+    [layout],
+  );
+  const centerCoinSocketPlacements = useMemo(
+    () =>
+      layout?.game === "poe2" && centerAscProjection
+        ? computeAssassinCoinSocketPlacements(centerAscProjection.nodes, true)
+        : [],
+    [layout?.game, centerAscProjection],
+  );
+  const coinSocketPlacements = useMemo(
+    () => [...mainCoinSocketPlacements, ...centerCoinSocketPlacements],
+    [mainCoinSocketPlacements, centerCoinSocketPlacements],
+  );
+
   // 버전별 매니페스트를 공유하고 시트는 실제 그리기 경로에서 요청한다.
   useEffect(() => {
     const game = layout?.game;
@@ -1704,6 +1796,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       // 확대·축소하는 동안 커서 아래를 지나가는 노드마다 툴팁이 뜨지 않게 호버를 닫고 잠시 쉰다
       dismissTreeHover();
       setQuestPicker(null);
+      setCoinPicker(null);
       suppressHoverUntilRef.current = performance.now() + WHEEL_HOVER_COOLDOWN_MS;
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
       camRef.current.zoom = Math.min(0.45, Math.max(0.018, camRef.current.zoom * factor));
@@ -2856,6 +2949,23 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       drawNodePass(renderableCenterNodes, true);
     }
 
+    // 2.4) PoE2 어쌔신 '프로스페로의 칼날' 하단 공식 동전 소켓 2칸 (원본 + 중앙 투영)
+    if (coinSocketPlacements.length > 0) {
+      drawAssassinCoinSockets(ctx, coinSocketPlacements, coinSheetImgRef.current, {
+        toScreenX,
+        toScreenY,
+        zoom: cam.zoom,
+        viewW,
+        viewH,
+        prosperoAllocated,
+        slotByName: coinSlotByName,
+        hoveredKey: hoveredCoinSocketRef.current?.placement.key ?? null,
+        selectedKey: coinPicker?.placement.key ?? null,
+        hoveredSlotName: hoveredCoinSocketRef.current?.placement.slotName ?? null,
+        selectedSlotName: coinPicker?.placement.slotName ?? null,
+      });
+    }
+
     // 2.5) PoE2 중앙 어센던시 링 외곽 퀘스트 보상 메달 (1~5장 16종 + 엔드게임 원정 은혜 3종)
     if (questPlacements.length > 0) {
       const sheet = questSheetImgRef.current;
@@ -3051,6 +3161,12 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     questPicker,
     questSheetReady,
     bonusRingReady,
+    coinSocketPlacements,
+    coinSlotByName,
+    prosperoAllocated,
+    hoveredCoinSocket,
+    coinPicker,
+    coinSheetReady,
   ]);
 
   const findQuestMedallionAt = (
@@ -3102,8 +3218,65 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     const top = Math.round(Math.max(12, Math.min(nodeSy - popH / 2, wrapH - popH - 12)));
     setAttrPicker(null);
     setChoicePicker(null);
+    setCoinPicker(null);
     setHoveredQuest(null);
     setQuestPicker({ placement, left, top });
+  };
+
+  const findCoinSocketAt = (
+    clientX: number,
+    clientY: number,
+    touchBoost = false,
+    localPos?: { sx: number; sy: number },
+  ): { placement: AssassinCoinSocketPlacement; sx: number; sy: number } | null => {
+    if (coinSocketPlacements.length === 0) return null;
+    const wrap = wrapRef.current;
+    if (!wrap) return null;
+    let sx: number;
+    let sy: number;
+    let viewW: number;
+    let viewH: number;
+    if (localPos && canvasSizeRef.current.width > 0 && canvasSizeRef.current.height > 0) {
+      sx = localPos.sx;
+      sy = localPos.sy;
+      viewW = canvasSizeRef.current.width;
+      viewH = canvasSizeRef.current.height;
+    } else {
+      const rect = wrap.getBoundingClientRect();
+      sx = clientX - rect.left;
+      sy = clientY - rect.top;
+      viewW = rect.width;
+      viewH = rect.height;
+    }
+    const cam = camRef.current;
+    const wx = cam.x + (sx - viewW / 2) / cam.zoom;
+    const wy = cam.y + (sy - viewH / 2) / cam.zoom;
+    // 중앙 어센던시 링에 투영된 소켓을 우선 판정하고, 이어 메인 트리의 어쌔신 소켓을 판정한다.
+    const centerHit = hitTestAssassinCoinSocket(centerCoinSocketPlacements, wx, wy, cam.zoom, touchBoost);
+    const hit =
+      centerHit ?? hitTestAssassinCoinSocket(mainCoinSocketPlacements, wx, wy, cam.zoom, touchBoost);
+    return hit ? { placement: hit, sx, sy } : null;
+  };
+
+  const openCoinPickerAt = (placement: AssassinCoinSocketPlacement) => {
+    const wrap = wrapRef.current;
+    const wrapW = wrap?.clientWidth ?? 640;
+    const wrapH = wrap?.clientHeight ?? 480;
+    const popW = Math.min(368, Math.max(260, wrapW - 24));
+    const popH = 420;
+    const cam = camRef.current;
+    const nodeSx = wrapW / 2 + (placement.wx - cam.x) * cam.zoom;
+    const nodeSy = wrapH / 2 + (placement.wy - cam.y) * cam.zoom;
+    const preferLeft = placement.slotIndex === 1 && nodeSx - popW - 24 >= 12;
+    const rawLeft = preferLeft ? nodeSx - popW - 24 : nodeSx + 24;
+    const left = Math.round(Math.max(12, Math.min(rawLeft, wrapW - popW - 12)));
+    const top = Math.round(Math.max(12, Math.min(nodeSy - popH * 0.42, wrapH - popH - 12)));
+    setAttrPicker(null);
+    setChoicePicker(null);
+    setQuestPicker(null);
+    setHoveredQuest(null);
+    setHoveredCoinSocket(null);
+    setCoinPicker({ placement, left, top });
   };
 
   const findNearestNode = (
@@ -3192,6 +3365,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       hoveredQuestRef.current = null;
       setHoveredQuest(null);
     }
+    if (hoveredCoinSocketRef.current) {
+      hoveredCoinSocketRef.current = null;
+      setHoveredCoinSocket(null);
+    }
     if (hoveredRef.current) {
       hoveredRef.current = null;
       setHovered(null);
@@ -3225,6 +3402,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     setAttrPicker(null);
     setChoicePicker(null);
     setQuestPicker(null);
+    setCoinPicker(null);
   }, [visible]);
 
   // 언마운트 시 rAF·정지 보정·툴팁 지연 타이머 정리
@@ -3319,6 +3497,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       );
       setChoicePicker(null);
       setQuestPicker(null);
+      setCoinPicker(null);
       setAttrPicker({ node, left, top });
       return;
     }
@@ -3351,6 +3530,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       closeSkillHoverImmediate();
       dismissTreeHover();
       setQuestPicker(null);
+      setCoinPicker(null);
       setChoicePicker({ node });
       return;
     }
@@ -3451,6 +3631,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     if (attrPicker) setAttrPicker(null);
     if (choicePicker) setChoicePicker(null);
     if (questPicker) setQuestPicker(null);
+    if (coinPicker) setCoinPicker(null);
   };
 
   const handlePointerDown: React.PointerEventHandler<HTMLCanvasElement> = (e) => {
@@ -3495,6 +3676,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           if (attrPicker) setAttrPicker(null);
           if (choicePicker) setChoicePicker(null);
           if (questPicker) setQuestPicker(null);
+          if (coinPicker) setCoinPicker(null);
         }
         camRef.current.x -= dx / camRef.current.zoom;
         camRef.current.y -= dy / camRef.current.zoom;
@@ -3526,6 +3708,10 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           hoveredRef.current = null;
           setHovered(null);
         }
+        if (hoveredCoinSocketRef.current) {
+          hoveredCoinSocketRef.current = null;
+          setHoveredCoinSocket(null);
+        }
         if (hoveredQuestRef.current?.placement.medallion.id !== questHit.placement.medallion.id) {
           setHoveredQuest(questHit);
         }
@@ -3534,6 +3720,25 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
       if (hoveredQuestRef.current) {
         hoveredQuestRef.current = null;
         setHoveredQuest(null);
+      }
+      // PoE2 어쌔신 동전 소켓은 노드(특히 바로 위의 프로스페로의 칼날)보다 먼저 호버 판정한다.
+      const coinHit = findCoinSocketAt(e.clientX, e.clientY, false, localPos);
+      if (coinHit) {
+        cancelPendingHover();
+        clearHideTimer();
+        setHoveredPrerequisite(null);
+        if (hoveredRef.current) {
+          hoveredRef.current = null;
+          setHovered(null);
+        }
+        if (hoveredCoinSocketRef.current?.placement.key !== coinHit.placement.key) {
+          setHoveredCoinSocket(coinHit);
+        }
+        return;
+      }
+      if (hoveredCoinSocketRef.current) {
+        hoveredCoinSocketRef.current = null;
+        setHoveredCoinSocket(null);
       }
       const hit = findNearestNode(e.clientX, e.clientY, false, localPos);
       const current = hoveredRef.current;
@@ -3609,6 +3814,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
         if (attrPicker) setAttrPicker(null);
         if (choicePicker) setChoicePicker(null);
         if (questPicker) setQuestPicker(null);
+        if (coinPicker) setCoinPicker(null);
       }
       if (dragRef.current.moved) {
         camRef.current.x -= dx / camRef.current.zoom;
@@ -3679,6 +3885,16 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           return;
         }
         setQuestPicker(null);
+        const coinHit = findCoinSocketAt(e.clientX, e.clientY, useTouchSheet);
+        if (coinHit) {
+          if (mobilePinnedRef.current) {
+            setMobilePinned(false);
+            setHovered(null);
+          }
+          openCoinPickerAt(coinHit.placement);
+          return;
+        }
+        setCoinPicker(null);
         const hit = findNearestNode(e.clientX, e.clientY, useTouchSheet);
         if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
           setAttrPicker(null);
@@ -3733,6 +3949,14 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
           return;
         }
         setQuestPicker(null);
+        const coinHit = findCoinSocketAt(e.clientX, e.clientY, true);
+        if (coinHit) {
+          setMobilePinned(false);
+          setHovered(null);
+          openCoinPickerAt(coinHit.placement);
+          return;
+        }
+        setCoinPicker(null);
         const hit = findNearestNode(e.clientX, e.clientY, true);
         if (!hit || hit.node.type === "ClassStart" || hit.node.type === "OnlyImage") {
           setAttrPicker(null);
@@ -3860,6 +4084,38 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
     refundedSet,
     activeAsc,
   ]);
+
+  // 장착된 동전 소켓 호버 툴팁 위치를 실제 DOM 크기 기준으로 뷰포트 안쪽에 정렬한다.
+  useLayoutEffect(() => {
+    if (!hoveredCoinSocket || coinPicker || questPicker || mobilePinned || hasAttrPicker) {
+      setCoinTooltipPos((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const el = coinTooltipRef.current;
+    const wrap = wrapRef.current;
+    if (!el || !wrap) return;
+    const wrapW = wrap.clientWidth;
+    const wrapH = wrap.clientHeight;
+    const ttW = el.offsetWidth;
+    const ttH = el.offsetHeight;
+    const cam = camRef.current;
+    const sx = wrapW / 2 + (hoveredCoinSocket.placement.wx - cam.x) * cam.zoom;
+    const sy = wrapH / 2 + (hoveredCoinSocket.placement.wy - cam.y) * cam.zoom;
+    const gap = Math.max(18, Math.round(hoveredCoinSocket.placement.radius * cam.zoom + 12));
+    const margin = 12;
+    const preferLeft = hoveredCoinSocket.placement.slotIndex === 1 && sx - gap - ttW >= margin;
+    let left = preferLeft ? sx - gap - ttW : sx + gap;
+    if (left + ttW + margin > wrapW && sx - gap - ttW >= margin) {
+      left = sx - gap - ttW;
+    }
+    const clampedLeft = Math.round(Math.max(margin, Math.min(left, Math.max(margin, wrapW - ttW - margin))));
+    const clampedTop = Math.round(Math.max(margin, Math.min(sy - ttH / 2, Math.max(margin, wrapH - ttH - margin))));
+    setCoinTooltipPos((prev) =>
+      prev.visible && prev.left === clampedLeft && prev.top === clampedTop
+        ? prev
+        : { left: clampedLeft, top: clampedTop, visible: true },
+    );
+  }, [hoveredCoinSocket, coinPicker, questPicker, mobilePinned, hasAttrPicker, coinSlotByName]);
 
   const resolveUsedMasteryEffects = (targetNodeId: number): ReadonlySet<number> => {
     const used = new Set<number>();
@@ -4359,7 +4615,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             ref={canvasRef}
             style={{
               touchAction: "none",
-              cursor: hoveredQuest ? "pointer" : undefined,
+              cursor: hoveredQuest || hoveredCoinSocket ? "pointer" : undefined,
             }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
@@ -4843,6 +5099,158 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             </div>
           );
         })()}
+
+        {/* PoE2 어쌔신 '프로스페로의 동전' 소켓 호버 툴팁 */}
+        {hoveredCoinSocket && layout?.game === "poe2" && !coinPicker && !questPicker && !attrPicker && !choicePicker && !mobilePinned && (() => {
+          const hp = hoveredCoinSocket.placement;
+          const hSlot = coinSlotByName.get(hp.slotName);
+          const hVisual = resolveCoinSocketVisualState(hp.slotIndex, prosperoAllocated, hSlot);
+          if (hSlot?.item) {
+            return (
+              <PoeItemTooltip
+                ref={coinTooltipRef}
+                game="poe2"
+                item={hSlot.item}
+                slotName={hSlot.name}
+                slotInactive={!hVisual.unlocked}
+                floating
+                footerSlot={
+                  <div className="tree-jewel-tt-foot">
+                    <span>
+                      {hVisual.unlocked
+                        ? t("활성 동전 소켓", "Active Coin Socket")
+                        : t("미할당 · 프로스페로의 칼날 필요", "Locked · Requires Prospero's Blade")}
+                    </span>
+                    {canEdit && (
+                      <span className="poe-quest-keybar-item">
+                        <kbd className="poe-quest-kbd">{t("클릭", "CLICK")}</kbd>
+                        <span>{t("동전 제작 · 교체 · 해제", "Craft / Swap / Unequip")}</span>
+                      </span>
+                    )}
+                  </div>
+                }
+                style={{
+                  position: "absolute",
+                  pointerEvents: "none",
+                  zIndex: 28,
+                  left: coinTooltipPos.left,
+                  top: coinTooltipPos.top,
+                  visibility: coinTooltipPos.visible ? "visible" : "hidden",
+                }}
+              />
+            );
+          }
+          const wrap = wrapRef.current;
+          const wrapW = wrap?.clientWidth ?? 960;
+          const wrapH = wrap?.clientHeight ?? 640;
+          const tipW = 336;
+          const tipH = 205;
+          const preferLeft = hp.slotIndex === 1 && hoveredCoinSocket.sx - tipW - 24 >= 12;
+          const left = Math.round(
+            Math.max(12, Math.min(preferLeft ? hoveredCoinSocket.sx - tipW - 24 : hoveredCoinSocket.sx + 24, wrapW - tipW - 12)),
+          );
+          const top = Math.round(Math.max(12, Math.min(hoveredCoinSocket.sy - tipH / 2, wrapH - tipH - 12)));
+          const coinTitle =
+            lang === "ko"
+              ? `프로스페로의 동전 ${hp.slotIndex}`
+              : lang === "ja"
+                ? `プロスペロのコイン ${hp.slotIndex}`
+                : hp.slotName;
+          return (
+            <div
+              className={`poe-quest-tooltip ${hVisual.unlocked ? "is-active" : "is-inactive"}`}
+              style={{ left, top }}
+              role="tooltip"
+            >
+              <div className="poe-quest-plaque-wrap">
+                <div className="poe-quest-plaque">
+                  <span className="poe-quest-title">{coinTitle}</span>
+                </div>
+              </div>
+              <div className="poe-quest-tooltip-body">
+                <div className="poe-quest-check-stats">
+                  <div className="poe-quest-stat-line is-centered">
+                    {hVisual.unlocked
+                      ? t(
+                          "프로스페로의 동전을 최대 2개까지 장착해 타 전직 · 고유 보너스를 얻습니다.",
+                          "Socket up to 2 Prospero's Coins to gain cross-class Ascendancy and unique modifiers.",
+                        )
+                      : t(
+                          "「프로스페로의 칼날」 할당 후 고유 보스가 드롭하는 동전을 장착할 수 있습니다.",
+                          "Allocate Prospero's Blade to unlock this socket for corrupted Prospero's Coins.",
+                        )}
+                  </div>
+                </div>
+                <div className="poe-quest-unlock">
+                  <PoeDivider tone="gold" />
+                  <div className="poe-quest-unlock-meta">
+                    <span className="poe-quest-unlock-label">{t("해금 조건", "Unlock")}</span>
+                    <span className="poe-quest-unlock-sep" aria-hidden="true">·</span>
+                    <span className="poe-quest-act">{t("어쌔신 — 프로스페로의 칼날", "Assassin — Prospero's Blade")}</span>
+                    <span className={`poe-quest-status-text ${hVisual.unlocked ? "is-on" : "is-off"}`}>
+                      {hVisual.unlocked ? t("해금됨", "Unlocked") : t("잠김", "Locked")}
+                    </span>
+                  </div>
+                </div>
+                <div className="poe-quest-keybar">
+                  <span className="poe-quest-keybar-item">
+                    <kbd className="poe-quest-kbd">{t("클릭", "CLICK")}</kbd>
+                    <span>
+                      {canEdit
+                        ? hVisual.unlocked
+                          ? t("동전 제작 · 붙여넣기 장착", "Craft or Paste Coin")
+                          : t("프로스페로의 칼날 할당 / 확인", "Allocate Prospero's Blade")
+                        : t("상세 보기", "Inspect Socket")}
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* PoE2 어쌔신 '프로스페로의 동전' 소켓 클릭 팝오버 (제작 작업대 모달 · 붙여넣기 · 해제) */}
+        {coinPicker && layout?.game === "poe2" && (
+          <AssassinCoinSocketPopover
+            placement={coinPicker.placement}
+            slot={coinSlotByName.get(coinPicker.placement.slotName)}
+            prosperoAllocated={prosperoAllocated}
+            canEdit={canEdit}
+            busy={busy}
+            buildState={buildState}
+            left={coinPicker.left}
+            top={coinPicker.top}
+            onAllocateProsperoBlade={() => {
+              const target = nodeMap.get(PROSPEROS_BLADE_NODE_ID);
+              if (!target || !canEdit || busy) return;
+              const change = activeAsc.changeFor(target);
+              if (change && onChangeCharacter) {
+                onChangeCharacter(change.patch, change.allocate);
+                return;
+              }
+              const ascCap = checkAscendancyCap(target);
+              if (ascCap?.exceeded) {
+                showModeNotice(
+                  ascCap.used >= ascCap.avail
+                    ? t(
+                        `전직 포인트 상한(${ascCap.used}/${ascCap.avail})에 도달했습니다. 기존 전직 노드를 해제한 뒤 할당하세요.`,
+                        `Ascendancy point limit reached (${ascCap.used}/${ascCap.avail}). Refund an ascendancy passive first.`,
+                      )
+                    : t(
+                        `전직 포인트가 부족합니다 (${ascCap.used}/${ascCap.avail}, 경로에 ${ascCap.cost}pt 필요).`,
+                        `Not enough Ascendancy points (${ascCap.used}/${ascCap.avail}, path requires ${ascCap.cost}pt).`,
+                      ),
+                );
+                return;
+              }
+              onToggleNode?.(target, false);
+            }}
+            onRefreshState={onRefreshState}
+            onOpenItemSlot={onOpenItemSlot}
+            onError={onError}
+            onClose={() => setCoinPicker(null)}
+          />
+        )}
 
         {/* PoE2 스탯 능력치 3중 선택 팝오버 (힘 / 민첩 / 지능 + 해제) */}
         {canEdit && attrPicker && layout?.game === "poe2" && (() => {

@@ -2298,6 +2298,233 @@ textarea {
   background: rgba(127, 29, 29, 0.4);
 }
 
+/* PoE2 어쌔신 '프로스페로의 동전' 소켓 팝오버 및 인라인 제작 작업대 모달 */
+.db-coin-tooltip {
+  position: static;
+}
+
+.poe-coin-picker {
+  width: min(368px, calc(100vw - 24px));
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  z-index: 35;
+}
+
+.poe-coin-picker-body {
+  padding: 12px 14px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.poe-coin-picker-status-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.poe-coin-picker-thumb {
+  position: relative;
+  flex: 0 0 46px;
+  width: 46px;
+  height: 46px;
+}
+
+.poe-coin-picker-sprite {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+}
+
+.poe-coin-picker-sprite.is-dimmed {
+  filter: brightness(0.55) saturate(0.7);
+}
+
+.poe-coin-picker-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.poe-coin-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.poe-coin-status-pill.is-open {
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(74, 222, 128, 0.45);
+  color: #bbf7d0;
+}
+
+.poe-coin-status-pill.is-locked {
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #cbd5e1;
+}
+
+.poe-coin-slot-sub {
+  font-size: 12px;
+  color: #e2d4b8;
+  line-height: 1.35;
+  word-break: keep-all;
+}
+
+.poe-coin-equipped-preview {
+  max-height: 210px;
+  overflow-y: auto;
+  border-radius: 4px;
+}
+
+.poe-coin-equipped-preview .poe-tt {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.poe-coin-error {
+  padding: 7px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  background: rgba(127, 29, 29, 0.35);
+  color: #fecaca;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.poe-coin-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.poe-coin-locked-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.42;
+  color: #bfb5a3;
+  word-break: keep-all;
+}
+
+.poe-coin-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.poe-coin-primary-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.poe-coin-unequip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+
+.poe-coin-paste-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 4px;
+  border: 1px solid rgba(114, 90, 52, 0.34);
+  background: rgba(12, 11, 14, 0.85);
+}
+
+.poe-coin-paste-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #d6c3a1;
+}
+
+.poe-coin-paste-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 62px;
+  padding: 6px 8px;
+  border-radius: 3px;
+  border: 1px solid rgba(126, 102, 64, 0.38);
+  background: rgba(6, 7, 10, 0.94);
+  color: #e8e1d4;
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  line-height: 1.38;
+}
+
+.poe-coin-paste-textarea:focus {
+  outline: none;
+  border-color: #d6ad5e;
+}
+
+.poe-coin-paste-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.poe-coin-paste-foot .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.poe-coin-workbench-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(4, 5, 8, 0.78);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.poe-coin-workbench-modal {
+  width: min(1040px, 100%);
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
+  border-radius: 8px;
+  border: 1px solid rgba(176, 141, 84, 0.55);
+  background: var(--bg-panel, #101218);
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.9);
+  padding: 14px;
+}
+
+@media (max-width: 860px) {
+  .poe-coin-picker {
+    width: calc(100vw - 24px);
+  }
+  .poe-coin-workbench-backdrop {
+    padding: 8px;
+  }
+  .poe-coin-workbench-modal {
+    max-height: calc(100vh - 16px);
+    padding: 10px;
+  }
+}
+
 .tree-mode-notice {
   position: absolute;
   left: 50%;

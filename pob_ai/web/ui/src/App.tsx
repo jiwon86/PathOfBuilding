@@ -3891,6 +3891,11 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
                       onChangeCharacter={(patch, allocId) =>
                         void handleChangeCharacter(patch, allocId)
                       }
+                      onRefreshState={(next) => {
+                        configReqSeqRef.current += 1;
+                        applyServerState(next);
+                      }}
+                      onError={setBannerError}
                       onUndo={isSharedSession ? undefined : () => void handleUndo()}
                       onRedo={isSharedSession ? undefined : () => void handleRedo()}
                       onSelectPreset={handleSelectPreset}

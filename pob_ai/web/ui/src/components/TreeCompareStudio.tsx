@@ -57,6 +57,8 @@ interface Props {
     },
   ) => void;
   onOpenItemSlot?: (slotName: string) => void;
+  onRefreshState?: (next: BuildState) => void;
+  onError?: (msg: string) => void;
   onChangeCharacter: (
     patch: {
       className?: string;
@@ -103,6 +105,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
   onOpenVariant,
   onToggleNode,
   onOpenItemSlot,
+  onRefreshState,
+  onError,
   onChangeCharacter,
   onUndo,
   onRedo,
@@ -155,6 +159,7 @@ export const TreeCompareStudio: React.FC<Props> = ({
       <section className="studio-tree-pane">
         <PassiveTreeCanvas
           visible={visible}
+          buildState={state}
           sessionId={state.sessionId}
           deltaSignature={deltaSignature}
           layout={treeLayout}
@@ -183,6 +188,8 @@ export const TreeCompareStudio: React.FC<Props> = ({
           busy={busy}
           onToggleNode={onToggleNode}
           onOpenItemSlot={onOpenItemSlot}
+          onRefreshState={onRefreshState}
+          onError={onError}
           onChangeCharacter={onChangeCharacter}
           history={state.history}
           onUndo={onUndo}
