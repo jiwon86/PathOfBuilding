@@ -10,6 +10,8 @@ export interface AuthUser {
   email: string;
   name: string;
   avatarUrl?: string | null;
+  customAvatar?: boolean;
+  hasGoogleAvatar?: boolean;
   isAdmin?: boolean;
 }
 

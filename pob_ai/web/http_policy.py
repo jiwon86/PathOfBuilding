@@ -759,6 +759,7 @@ _PUBLIC_CACHEABLE_API = re.compile(
 )
 # 공개 가이드도 내릴 수 있으므로 공유 캐시와 재검증 없는 재사용은 허용하지 않는다.
 _GUIDE_LAYOUT_API = re.compile(r"/api/guides/[^/]+/tree-layout/[^/]+")
+_USER_AVATAR_API = re.compile(r"/api/auth/avatars/[a-f0-9]{32}\.webp")
 GUIDE_LAYOUT_CACHE_CONTROL = "private, no-cache"
 ITEM_ICON_LOOKUP_CACHE_CONTROL = "public, max-age=3600"
 ECONOMY_LEAGUES_CACHE_CONTROL = "public, max-age=300"
@@ -791,6 +792,9 @@ class PublicCacheHeaders:
                 ):
                     if _HASHED_ASSET.fullmatch(path):
                         policy = "public, max-age=31536000, immutable"
+                    elif _USER_AVATAR_API.fullmatch(path):
+                        policy = "public, max-age=31536000, immutable"
+                        headers["X-Content-Type-Options"] = "nosniff"
                     elif path.startswith("/api/tree-assets/") and path.endswith(
                         "/manifest"
                     ):

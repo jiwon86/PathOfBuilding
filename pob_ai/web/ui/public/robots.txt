@@ -5,6 +5,7 @@ Allow: /api/item-assets/
 Allow: /api/i18n/
 Allow: /api/guides
 Allow: /api/war/
+Allow: /api/auth/avatars/
 Disallow: /admin
 Disallow: /api/
 Disallow: /b/

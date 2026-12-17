@@ -2250,6 +2250,21 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     showToast(t("닉네임을 변경했습니다", "Nickname updated"), "ok");
   };
 
+  const handleUploadAvatar = async (file: Blob | File, filename?: string) => {
+    const res = await api.uploadAuthAvatar(file, filename);
+    setAuth((prev) => (prev ? { ...prev, user: res.user } : prev));
+    showToast(t("프로필 이미지를 변경했습니다", "Profile picture updated"), "ok");
+  };
+
+  const handleResetAvatar = async () => {
+    const res = await api.resetAuthAvatar();
+    setAuth((prev) => (prev ? { ...prev, user: res.user } : prev));
+    showToast(
+      t("기본 프로필 이미지로 복원했습니다", "Restored default profile picture"),
+      "ok",
+    );
+  };
+
   const handleLogout = async () => {
     await api.authLogout();
     clearSessionAccessCache();
@@ -4552,6 +4567,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
           onDeleteGuide={handleDeleteMyGuide}
           onDeleteGuides={handleDeleteMyGuides}
           onUpdateNickname={handleUpdateNickname}
+          onUploadAvatar={handleUploadAvatar}
+          onResetAvatar={handleResetAvatar}
           onLogout={handleLogout}
         />
       )}

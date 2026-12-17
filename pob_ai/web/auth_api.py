@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -16,6 +16,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode
 
 import httpx
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -28,6 +30,12 @@ from .auth_store import (
     OAuthStateRecord,
     PersonalTokenLimitExceeded,
     UserRecord,
+)
+from .avatar_image import (
+    MAX_AVATAR_REQUEST_BYTES,
+    MAX_AVATAR_UPLOAD_BYTES,
+    AvatarImageError,
+    normalize_avatar_image,
 )
 from .desktop_consent import desktop_consent_page
 from .http_policy import ClientLimits, JsonBodyError, read_json_body, same_origin
@@ -42,6 +50,11 @@ _DESKTOP_REDEEM = "/api/auth/desktop/redeem"
 _OAUTH_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 _PAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,40}$")
+_AVATAR_FILE_RE = re.compile(r"^([a-f0-9]{32})\.webp$")
+_AVATAR_PUBLIC_HEADERS = {
+    "Cache-Control": "public, max-age=31536000, immutable",
+    "X-Content-Type-Options": "nosniff",
+}
 _NO_STORE_COOKIE = {"Cache-Control": "no-store", "Vary": "Cookie"}
 _GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -108,6 +121,50 @@ def _redirect_with_error(next_path: str, code: str) -> str:
 def _loopback_url(login: OverlayLogin, **result: str) -> str:
     query = urlencode({**result, "state": login.client_state})
     return f"http://127.0.0.1:{login.port}/callback?{query}"
+
+
+async def _avatar_body_chunks(request: Request) -> AsyncGenerator[bytes, None]:
+    """프로필 이미지 멀티파트 본문 크기를 제한하면서 안전하게 스트리밍한다."""
+    remaining = MAX_AVATAR_REQUEST_BYTES
+    if header := request.headers.get("content-length"):
+        try:
+            length = int(header)
+            if length < 0:
+                raise ValueError
+        except ValueError as exc:
+            raise MultiPartException("올바르지 않은 요청 본문 길이입니다") from exc
+        if length > remaining:
+            raise AvatarImageError(
+                "프로필 이미지는 최대 2MB까지 업로드할 수 있습니다",
+                status_code=413,
+                code="avatar_too_large",
+            )
+    try:
+        async for chunk in request.stream():
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise AvatarImageError(
+                    "프로필 이미지는 최대 2MB까지 업로드할 수 있습니다",
+                    status_code=413,
+                    code="avatar_too_large",
+                )
+            yield chunk
+    except ClientDisconnect as exc:
+        raise MultiPartException("이미지 업로드 요청이 도중에 끊겼습니다") from exc
+
+
+def _etag_matches(raw_inm: str, etag: str) -> bool:
+    if not raw_inm:
+        return False
+    for part in raw_inm.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == "*" or token == etag:
+            return True
+    return False
 
 
 def _finish_oauth(url: str, *, status_code: int = 302) -> RedirectResponse:
@@ -638,14 +695,20 @@ class GoogleAuthController:
         self.clear_session_cookie(resp)
         return resp
 
-    async def _require_cookie_user_for_tokens(
-        self, request: Request, *, check_origin: bool
+    async def _require_cookie_user(
+        self,
+        request: Request,
+        *,
+        check_origin: bool,
+        cookie_only_message: str,
+        cross_origin_message: str,
+        suspended_message: str,
     ) -> UserRecord | JSONResponse:
-        """API 토큰 관리 라우트 전용 인증: 쿠키 세션만 허용하며 Bearer PAT는 무조건 차단한다."""
+        """쿠키 세션 전용 인증 및 동일 출처·활성 계정 여부를 검증한다."""
         if self.has_authorization_header(request):
             return JSONResponse(
                 {
-                    "error": "API 토큰 관리는 브라우저 로그인 세션에서만 가능합니다",
+                    "error": cookie_only_message,
                     "code": "cookie_auth_required",
                 },
                 status_code=403,
@@ -656,7 +719,7 @@ class GoogleAuthController:
             if not same_origin(request, scheme):
                 return JSONResponse(
                     {
-                        "error": "다른 출처에서는 API 토큰을 관리할 수 없습니다",
+                        "error": cross_origin_message,
                         "code": "cross_origin",
                     },
                     status_code=403,
@@ -672,13 +735,149 @@ class GoogleAuthController:
         if user.status != "active":
             return JSONResponse(
                 {
-                    "error": "정지된 계정은 API 토큰을 관리할 수 없습니다",
+                    "error": suspended_message,
                     "code": "account_suspended",
                 },
                 status_code=403,
                 headers=_NO_STORE_COOKIE,
             )
         return user
+
+    async def _require_cookie_user_for_tokens(
+        self, request: Request, *, check_origin: bool
+    ) -> UserRecord | JSONResponse:
+        """API 토큰 관리 라우트 전용 인증: 쿠키 세션만 허용하며 Bearer PAT는 무조건 차단한다."""
+        return await self._require_cookie_user(
+            request,
+            check_origin=check_origin,
+            cookie_only_message="API 토큰 관리는 브라우저 로그인 세션에서만 가능합니다",
+            cross_origin_message="다른 출처에서는 API 토큰을 관리할 수 없습니다",
+            suspended_message="정지된 계정은 API 토큰을 관리할 수 없습니다",
+        )
+
+    async def upload_avatar_ep(self, request: Request) -> JSONResponse:
+        """사용자 프로필 이미지를 업로드·검증하고 256x256 WebP로 저장한다."""
+        if limited := self.limits.check(request, "auth"):
+            return limited
+        user = await self._require_cookie_user(
+            request,
+            check_origin=True,
+            cookie_only_message="프로필 이미지 변경은 브라우저 로그인 세션에서만 가능합니다",
+            cross_origin_message="다른 출처에서는 프로필 이미지를 변경할 수 없습니다",
+            suspended_message="정지된 계정은 프로필 이미지를 변경할 수 없습니다",
+        )
+        if isinstance(user, JSONResponse):
+            return user
+
+        content_type = request.headers.get("content-type", "")
+        if content_type.partition(";")[0].strip().lower() != "multipart/form-data":
+            return JSONResponse(
+                {
+                    "error": "multipart/form-data 형식으로 이미지를 전송해 주세요",
+                    "code": "invalid_content_type",
+                },
+                status_code=400,
+                headers=_NO_STORE_COOKIE,
+            )
+
+        form = None
+        try:
+            form = await MultiPartParser(
+                request.headers,
+                _avatar_body_chunks(request),
+                max_files=1,
+                max_fields=4,
+                max_part_size=MAX_AVATAR_UPLOAD_BYTES + 16384,
+            ).parse()
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile):
+                return JSONResponse(
+                    {
+                        "error": "이미지 파일(file)이 필요합니다",
+                        "code": "missing_avatar_file",
+                    },
+                    status_code=400,
+                    headers=_NO_STORE_COOKIE,
+                )
+            raw_bytes = await upload.read(MAX_AVATAR_UPLOAD_BYTES + 1)
+            webp_bytes = await asyncio.to_thread(normalize_avatar_image, raw_bytes)
+        except AvatarImageError as exc:
+            return JSONResponse(
+                {"error": str(exc), "code": exc.code},
+                status_code=exc.status_code,
+                headers=_NO_STORE_COOKIE,
+            )
+        except MultiPartException as exc:
+            return JSONResponse(
+                {"error": str(exc), "code": "invalid_multipart"},
+                status_code=400,
+                headers=_NO_STORE_COOKIE,
+            )
+        finally:
+            if form is not None:
+                await form.close()
+
+        updated = await asyncio.to_thread(
+            self.store.update_avatar, user.user_id, webp_bytes
+        )
+        if updated is None:
+            return JSONResponse(
+                {"error": "사용자를 찾을 수 없습니다", "code": "auth_required"},
+                status_code=404,
+                headers=_NO_STORE_COOKIE,
+            )
+        return JSONResponse(
+            {"user": updated.public_dict()},
+            headers=_NO_STORE_COOKIE,
+        )
+
+    async def reset_avatar_ep(self, request: Request) -> JSONResponse:
+        """커스텀 프로필 이미지를 제거하고 Google 기본 이미지로 되돌린다."""
+        if limited := self.limits.check(request, "auth"):
+            return limited
+        user = await self._require_cookie_user(
+            request,
+            check_origin=True,
+            cookie_only_message="프로필 이미지 복원은 브라우저 로그인 세션에서만 가능합니다",
+            cross_origin_message="다른 출처에서는 프로필 이미지를 변경할 수 없습니다",
+            suspended_message="정지된 계정은 프로필 이미지를 변경할 수 없습니다",
+        )
+        if isinstance(user, JSONResponse):
+            return user
+
+        updated = await asyncio.to_thread(self.store.reset_avatar, user.user_id)
+        if updated is None:
+            return JSONResponse(
+                {"error": "사용자를 찾을 수 없습니다", "code": "auth_required"},
+                status_code=404,
+                headers=_NO_STORE_COOKIE,
+            )
+        return JSONResponse(
+            {"user": updated.public_dict()},
+            headers=_NO_STORE_COOKIE,
+        )
+
+    async def get_avatar_ep(self, request: Request) -> Response:
+        """저장된 커스텀 프로필 WebP 이미지를 불변 캐시 헤더와 함께 서빙한다."""
+        avatar_file = request.path_params.get("avatar_file", "")
+        matched = _AVATAR_FILE_RE.fullmatch(avatar_file)
+        if not matched:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        avatar_id = matched.group(1)
+        data = await asyncio.to_thread(self.store.read_avatar_bytes, avatar_id)
+        if data is None:
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        etag = f'"{avatar_id}"'
+        if _etag_matches(request.headers.get("if-none-match", ""), etag):
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, **_AVATAR_PUBLIC_HEADERS},
+            )
+        return Response(
+            content=data,
+            media_type="image/webp",
+            headers={"ETag": etag, **_AVATAR_PUBLIC_HEADERS},
+        )
 
     async def list_api_tokens_ep(self, request: Request) -> JSONResponse:
         user = await self._require_cookie_user_for_tokens(request, check_origin=False)
@@ -790,6 +989,13 @@ class GoogleAuthController:
         return [
             Route("/api/auth/me", self.me_ep, methods=["GET"]),
             Route("/api/auth/profile", self.update_profile_ep, methods=["PATCH"]),
+            Route("/api/auth/avatar", self.upload_avatar_ep, methods=["POST"]),
+            Route("/api/auth/avatar", self.reset_avatar_ep, methods=["DELETE"]),
+            Route(
+                "/api/auth/avatars/{avatar_file}",
+                self.get_avatar_ep,
+                methods=["GET", "HEAD"],
+            ),
             Route("/api/auth/google/start", self.google_start_ep, methods=["GET"]),
             Route(
                 "/api/auth/desktop/confirm", self.desktop_confirm_ep, methods=["POST"]

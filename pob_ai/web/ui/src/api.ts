@@ -1052,6 +1052,20 @@ export const api = {
       body: JSON.stringify({ name }),
     }),
 
+  uploadAuthAvatar: (file: Blob | File, filename = "avatar.webp") => {
+    const form = new FormData();
+    form.append("file", file, file instanceof File ? file.name : filename);
+    return requestJson<{ user: AuthUser }>("/api/auth/avatar", {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  resetAuthAvatar: () =>
+    requestJson<{ user: AuthUser }>("/api/auth/avatar", {
+      method: "DELETE",
+    }),
+
   authLogout: () => requestJson<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
 
   myBuilds: () => requestJson<MyBuildsResponse>("/api/me/builds", { cache: "no-store" }),

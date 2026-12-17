@@ -6,7 +6,9 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 from threading import RLock
@@ -36,7 +38,20 @@ MAX_PAT_EXPIRES_DAYS = 365
 _VALID_USER_STATUSES = ("active", "suspended")
 # 기본 최고 관리자 계정 목록 (이메일 대소문자 구분 없이 자동 부여 · 해제/정지/삭제 불가)
 DEFAULT_ADMIN_EMAILS: frozenset[str] = frozenset({"parkjack185@gmail.com"})
+AVATAR_URL_PREFIX = "/api/auth/avatars/"
+_AVATAR_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 _UNSET: Any = object()
+
+
+def _extract_local_avatar_id(avatar_url: str | None) -> str | None:
+    """저장소 내 로컬 아바타 URL(`/api/auth/avatars/<32hex>.webp`)에서 식별자만 추출한다."""
+    if not isinstance(avatar_url, str) or not avatar_url.startswith(AVATAR_URL_PREFIX):
+        return None
+    tail = avatar_url[len(AVATAR_URL_PREFIX) :]
+    if not tail.endswith(".webp"):
+        return None
+    avatar_id = tail[:-5]
+    return avatar_id if _AVATAR_ID_RE.fullmatch(avatar_id) else None
 
 
 def is_default_admin_email(email: str | None) -> bool:
@@ -103,6 +118,8 @@ class UserRecord:
     created_at: float
     last_login_at: float
     custom_name: bool = False
+    custom_avatar: bool = False
+    google_avatar_url: str | None = None
     status: str = "active"
     suspended_reason: str | None = None
     suspended_at: float | None = None
@@ -115,11 +132,14 @@ class UserRecord:
             "email": self.email,
             "name": self.display_name,
             "avatarUrl": self.avatar_url,
+            "customAvatar": self.custom_avatar,
+            "hasGoogleAvatar": bool(self.google_avatar_url),
             "isAdmin": self.is_admin,
         }
 
 
 def _user_record_from_row(row: sqlite3.Row) -> UserRecord:
+    keys = set(row.keys())
     return UserRecord(
         user_id=row["user_id"],
         google_sub=row["google_sub"],
@@ -129,6 +149,10 @@ def _user_record_from_row(row: sqlite3.Row) -> UserRecord:
         created_at=float(row["created_at"]),
         last_login_at=float(row["last_login_at"]),
         custom_name=bool(row["custom_name"]),
+        custom_avatar=bool(row["custom_avatar"]) if "custom_avatar" in keys else False,
+        google_avatar_url=(
+            row["google_avatar_url"] if "google_avatar_url" in keys else None
+        ),
         status=row["status"] or "active",
         suspended_reason=row["suspended_reason"],
         suspended_at=(
@@ -241,6 +265,7 @@ class AuthStore:
 
     def __init__(self, directory: Path) -> None:
         self._path = directory / "users.sqlite3"
+        self._avatars_dir = directory / "avatars"
         self._writer_lock = RLock()
         self.overlay = OverlayStore(
             self._read, self._write, hash_secret, _user_record_from_row
@@ -262,6 +287,8 @@ class AuthStore:
                     display_name TEXT NOT NULL,
                     custom_name INTEGER NOT NULL DEFAULT 0,
                     avatar_url TEXT,
+                    custom_avatar INTEGER NOT NULL DEFAULT 0,
+                    google_avatar_url TEXT,
                     status TEXT NOT NULL DEFAULT 'active',
                     suspended_reason TEXT,
                     suspended_at REAL,
@@ -275,6 +302,8 @@ class AuthStore:
             user_cols = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
             for col_name, col_def in (
                 ("custom_name", "INTEGER NOT NULL DEFAULT 0"),
+                ("custom_avatar", "INTEGER NOT NULL DEFAULT 0"),
+                ("google_avatar_url", "TEXT"),
                 ("status", "TEXT NOT NULL DEFAULT 'active'"),
                 ("suspended_reason", "TEXT"),
                 ("suspended_at", "REAL"),
@@ -283,6 +312,17 @@ class AuthStore:
             ):
                 if col_name not in user_cols:
                     db.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+            # 기존 사용자의 Google 기본 아바타 URL을 안전하게 백필한다.
+            db.execute(
+                """
+                UPDATE users
+                SET google_avatar_url = avatar_url
+                WHERE google_avatar_url IS NULL
+                  AND custom_avatar = 0
+                  AND avatar_url IS NOT NULL
+                  AND avatar_url NOT LIKE '/api/auth/avatars/%'
+                """
+            )
             # 기존에 가입해 둔 기본 최고 관리자 계정도 마이그레이션 시 즉시 권한을 부여한다.
             for admin_email in DEFAULT_ADMIN_EMAILS:
                 db.execute(
@@ -487,17 +527,19 @@ class AuthStore:
                 row = db.execute(
                     """
                     INSERT INTO users
-                        (user_id, google_sub, email, display_name, avatar_url, is_admin, created_at, last_login_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        (user_id, google_sub, email, display_name, avatar_url, custom_avatar,
+                         google_avatar_url, is_admin, created_at, last_login_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
                     RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
-                              status, suspended_reason, suspended_at, admin_note, is_admin,
-                              created_at, last_login_at
+                              custom_avatar, google_avatar_url, status, suspended_reason,
+                              suspended_at, admin_note, is_admin, created_at, last_login_at
                     """,
                     (
                         user_id,
                         google_sub,
                         clean_email,
                         clean_name,
+                        clean_avatar,
                         clean_avatar,
                         owner_flag,
                         ts,
@@ -508,19 +550,24 @@ class AuthStore:
             kept_name = (
                 existing["display_name"] if existing["custom_name"] else clean_name
             )
+            kept_avatar = (
+                existing["avatar_url"] if existing["custom_avatar"] else clean_avatar
+            )
             updated = db.execute(
                 """
                 UPDATE users
-                SET email = ?, display_name = ?, avatar_url = ?, last_login_at = ?,
+                SET email = ?, display_name = ?, avatar_url = ?, google_avatar_url = ?,
+                    last_login_at = ?,
                     is_admin = CASE WHEN is_admin = 1 OR ? = 1 THEN 1 ELSE 0 END
                 WHERE user_id = ?
                 RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
-                          status, suspended_reason, suspended_at, admin_note, is_admin,
-                          created_at, last_login_at
+                          custom_avatar, google_avatar_url, status, suspended_reason,
+                          suspended_at, admin_note, is_admin, created_at, last_login_at
                 """,
                 (
                     clean_email,
                     kept_name,
+                    kept_avatar,
                     clean_avatar,
                     ts,
                     owner_flag,
@@ -539,14 +586,110 @@ class AuthStore:
                 SET display_name = ?, custom_name = 1
                 WHERE user_id = ?
                 RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
-                          status, suspended_reason, suspended_at, admin_note, is_admin,
-                          created_at, last_login_at
+                          custom_avatar, google_avatar_url, status, suspended_reason,
+                          suspended_at, admin_note, is_admin, created_at, last_login_at
                 """,
                 (cleaned, user_id),
             ).fetchone()
         if updated is None:
             return None
         return _user_record_from_row(updated)
+
+    def _remove_local_avatar_file(self, avatar_url: str | None) -> None:
+        """더 이상 참조되지 않는 로컬 아바타 WebP 파일을 안전하게 정리한다."""
+        avatar_id = _extract_local_avatar_id(avatar_url)
+        if avatar_id is None:
+            return
+        try:
+            (self._avatars_dir / f"{avatar_id}.webp").unlink()
+        except FileNotFoundError:
+            pass
+
+    def update_avatar(self, user_id: str, webp_bytes: bytes) -> UserRecord | None:
+        """정규화된 WebP 아바타를 디스크에 원자적으로 저장하고 사용자 프로필에 연결한다."""
+        avatar_id = secrets.token_hex(16)
+        new_url = f"{AVATAR_URL_PREFIX}{avatar_id}.webp"
+        self._avatars_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = self._avatars_dir / f"{avatar_id}.webp"
+        tmp_target = self._avatars_dir / f".{avatar_id}.{secrets.token_hex(4)}.tmp"
+        tmp_target.write_bytes(webp_bytes)
+        os.replace(tmp_target, target)
+
+        old_url: str | None = None
+        try:
+            with self._write() as db:
+                prev = db.execute(
+                    "SELECT avatar_url FROM users WHERE user_id = ?", (user_id,)
+                ).fetchone()
+                if prev is None:
+                    try:
+                        target.unlink()
+                    except FileNotFoundError:
+                        pass
+                    return None
+                old_url = prev["avatar_url"]
+                updated = db.execute(
+                    """
+                    UPDATE users
+                    SET avatar_url = ?, custom_avatar = 1
+                    WHERE user_id = ?
+                    RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
+                              custom_avatar, google_avatar_url, status, suspended_reason,
+                              suspended_at, admin_note, is_admin, created_at, last_login_at
+                    """,
+                    (new_url, user_id),
+                ).fetchone()
+        except BaseException:
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
+        if updated is None:
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                pass
+            return None
+        if old_url and old_url != new_url:
+            self._remove_local_avatar_file(old_url)
+        return _user_record_from_row(updated)
+
+    def reset_avatar(self, user_id: str) -> UserRecord | None:
+        """커스텀 프로필 이미지를 해제하고 백업된 Google 기본 아바타 URL로 복원한다."""
+        with self._write() as db:
+            prev = db.execute(
+                "SELECT avatar_url FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if prev is None:
+                return None
+            old_url = prev["avatar_url"]
+            updated = db.execute(
+                """
+                UPDATE users
+                SET avatar_url = google_avatar_url, custom_avatar = 0
+                WHERE user_id = ?
+                RETURNING user_id, google_sub, email, display_name, custom_name, avatar_url,
+                          custom_avatar, google_avatar_url, status, suspended_reason,
+                          suspended_at, admin_note, is_admin, created_at, last_login_at
+                """,
+                (user_id,),
+            ).fetchone()
+        if updated is None:
+            return None
+        self._remove_local_avatar_file(old_url)
+        return _user_record_from_row(updated)
+
+    def read_avatar_bytes(self, avatar_id: str) -> bytes | None:
+        """32자리 16진 아바타 ID에 해당하는 로컬 WebP 바이트를 반환한다."""
+        if not _AVATAR_ID_RE.fullmatch(avatar_id):
+            return None
+        path = self._avatars_dir / f"{avatar_id}.webp"
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return None
 
     def create_session(self, user_id: str, *, now: float | None = None) -> str:
         """새 로그인 세션 토큰을 발급하고 해시만 저장한다."""
@@ -601,7 +744,8 @@ class AuthStore:
             row = db.execute(
                 """
                 SELECT u.user_id, u.google_sub, u.email, u.display_name, u.custom_name,
-                       u.avatar_url, u.status, u.suspended_reason, u.suspended_at, u.admin_note,
+                       u.avatar_url, u.custom_avatar, u.google_avatar_url, u.status,
+                       u.suspended_reason, u.suspended_at, u.admin_note,
                        u.is_admin, u.created_at, u.last_login_at, s.expires_at, s.last_seen_at
                 FROM auth_sessions AS s
                 JOIN users AS u ON u.user_id = s.user_id
@@ -928,19 +1072,23 @@ class AuthStore:
             return True, int(deleted)
 
     def delete_user(self, user_id: str) -> bool:
-        """사용자 계정과 연결된 모든 인증 세션을 영구 삭제한다."""
+        """사용자 계정과 연결된 모든 인증 세션 및 로컬 아바타 파일을 영구 삭제한다."""
         with self._write() as db:
             row = db.execute(
-                "SELECT email FROM users WHERE user_id = ?", (user_id,)
+                "SELECT email, avatar_url FROM users WHERE user_id = ?", (user_id,)
             ).fetchone()
             if row is None:
                 return False
             if is_default_admin_email(row["email"]):
                 raise ValueError("기본 최고 관리자 계정은 삭제할 수 없습니다")
-            return (
+            old_avatar_url = row["avatar_url"]
+            deleted = (
                 db.execute("DELETE FROM users WHERE user_id = ?", (user_id,)).rowcount
                 == 1
             )
+        if deleted:
+            self._remove_local_avatar_file(old_avatar_url)
+        return deleted
 
     # -- 개인 API 토큰(Personal Access Token) ---------------------------------
 
@@ -1092,6 +1240,7 @@ class AuthStore:
                     t.token_id, t.user_id, t.name, t.token_prefix, t.scopes,
                     t.created_at AS pat_created_at, t.last_used_at, t.expires_at,
                     u.google_sub, u.email, u.display_name, u.avatar_url,
+                    u.custom_avatar, u.google_avatar_url,
                     u.created_at, u.last_login_at, u.custom_name,
                     u.status, u.suspended_reason, u.suspended_at,
                     u.admin_note, u.is_admin

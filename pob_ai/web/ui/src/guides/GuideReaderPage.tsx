@@ -164,6 +164,7 @@ function resolveSafeHttpUrl(raw?: string | null): { href: string; host: string }
 export default function GuideReaderPage({
   guideId,
   params,
+  auth,
   onNavigate,
   onOpenForkedSession,
   onEditGuide,
@@ -595,7 +596,11 @@ export default function GuideReaderPage({
   const heroEsText = activeSnapshot ? fmtCompactStat(stats.EnergyShield) : null;
   const hasHeroStageStats = Boolean(heroDpsText || heroEhpText || heroLifeText || heroEsText);
   const heroTimestamp = guide.publishedAt ?? guide.updatedAt;
-  const authorInitial = (guide.authorName || "U").trim().charAt(0).toUpperCase();
+  // 본인 가이드 열람 중 닉네임·프로필 이미지를 변경하면 새로고침 없이 작성자 배지에도 즉시 반영한다.
+  const displayAuthorName = detail?.canEdit && auth?.user ? auth.user.name : guide.authorName;
+  const displayAuthorAvatar =
+    detail?.canEdit && auth?.user ? (auth.user.avatarUrl ?? null) : (guide.authorAvatarUrl ?? null);
+  const authorInitial = (displayAuthorName || "U").trim().charAt(0).toUpperCase();
   const sourceAuthorText = (doc?.sourceAuthor ?? guide.sourceAuthor ?? "").trim();
   const safeSourceLink = resolveSafeHttpUrl(doc?.sourceUrl ?? guide.sourceUrl);
   const hasSourceCredit = Boolean(sourceAuthorText || safeSourceLink);
@@ -1417,9 +1422,9 @@ export default function GuideReaderPage({
                   {/* 작성자 · 갱신 · 반응 지표 (인라인) */}
                   <div className="gd-reader-byline">
                     <div className="gd-card-author">
-                      {guide.authorAvatarUrl ? (
+                      {displayAuthorAvatar ? (
                         <img
-                          src={guide.authorAvatarUrl}
+                          src={displayAuthorAvatar}
                           alt=""
                           className="gd-author-avatar"
                           referrerPolicy="no-referrer"
@@ -1427,7 +1432,7 @@ export default function GuideReaderPage({
                       ) : (
                         <span className="gd-author-avatar-fallback">{authorInitial}</span>
                       )}
-                      <span className="gd-author-name">{guide.authorName}</span>
+                      <span className="gd-author-name">{displayAuthorName}</span>
                       {heroTimestamp > 0 && (
                         <span className="gd-author-time">
                           · {formatRelativeTime(heroTimestamp, isKo)}

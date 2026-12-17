@@ -2,6 +2,7 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  Camera,
   Check,
   CheckSquare,
   Cloud,
@@ -28,6 +29,7 @@ import type { AccountBuildEntry, AuthStatus, GameId } from "../types";
 import { AccountTokensPanel } from "./AccountTokensPanel";
 import { AscendancyPortraitBackdrop } from "./AscendancyPortraitBackdrop";
 import { GameBadge } from "./BrandPrimitives";
+import { ProfileAvatarModal } from "./ProfileAvatarModal";
 
 export const GoogleGIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
@@ -163,6 +165,8 @@ export interface MyBuildsDrawerProps {
     onProgress?: (done: number, total: number) => void,
   ) => Promise<BulkDeleteResult>;
   onUpdateNickname: (name: string) => Promise<void>;
+  onUploadAvatar?: (file: Blob | File, filename?: string) => Promise<void>;
+  onResetAvatar?: () => Promise<void>;
   onLogout: () => Promise<void>;
 }
 
@@ -188,6 +192,8 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   onDeleteGuide,
   onDeleteGuides,
   onUpdateNickname,
+  onUploadAvatar,
+  onResetAvatar,
   onLogout,
 }) => {
   const { isKo, lang, t } = useI18n();
@@ -216,8 +222,9 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
   const [nicknameDraft, setNicknameDraft] = useState("");
   const [savingNickname, setSavingNickname] = useState(false);
   const [nicknameError, setNicknameError] = useState<string | null>(null);
+  const [avatarModalOpen, setAvatarModalOpen] = useState(false);
 
-  // 드로어가 닫히거나 탭이 전환되면 다건 선택 상태를 초기화한다.
+  // 드로어가 닫히거나 탭이 전환되면 다건 선택 상태 및 아바타 모달을 초기화한다.
   useEffect(() => {
     if (!open) {
       setSelectMode(false);
@@ -225,6 +232,7 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
       setConfirmBulkDelete(false);
       setBulkError(null);
       setBulkProgress(null);
+      setAvatarModalOpen(false);
     }
   }, [open]);
 
@@ -505,13 +513,37 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
       aria-modal="true"
       aria-label={t("내 계정 빌드", "My Account Builds")}
       onClick={() => {
-        if (!bulkDeleting && !tokenRevealPending) onClose();
+        if (!bulkDeleting && !tokenRevealPending && !avatarModalOpen) onClose();
       }}
     >
       <aside className="mybuilds-drawer" onClick={(e) => e.stopPropagation()}>
         <header className="mybuilds-head">
           <div className="mybuilds-profile">
-            {auth.user.avatarUrl ? (
+            {onUploadAvatar && onResetAvatar ? (
+              <button
+                type="button"
+                className="mybuilds-avatar-btn"
+                onClick={() => setAvatarModalOpen(true)}
+                title={tr("프로필 이미지 변경", "Change profile picture", "プロフィール画像を変更")}
+                aria-label={tr("프로필 이미지 변경", "Change profile picture", "プロフィール画像を変更")}
+              >
+                {auth.user.avatarUrl ? (
+                  <img
+                    src={auth.user.avatarUrl}
+                    alt=""
+                    className="account-avatar is-lg"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className="account-avatar-fallback is-lg" aria-hidden="true">
+                    {initial}
+                  </span>
+                )}
+                <span className="mybuilds-avatar-edit-badge" aria-hidden="true">
+                  <Camera size={10} />
+                </span>
+              </button>
+            ) : auth.user.avatarUrl ? (
               <img
                 src={auth.user.avatarUrl}
                 alt=""
@@ -1129,6 +1161,15 @@ export const MyBuildsDrawer: React.FC<MyBuildsDrawerProps> = ({
           )}
         </div>
       </aside>
+      {onUploadAvatar && onResetAvatar && (
+        <ProfileAvatarModal
+          open={avatarModalOpen}
+          user={auth.user}
+          onClose={() => setAvatarModalOpen(false)}
+          onUploadAvatar={onUploadAvatar}
+          onResetAvatar={onResetAvatar}
+        />
+      )}
     </div>
   );
 };
