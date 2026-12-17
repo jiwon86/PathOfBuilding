@@ -618,6 +618,12 @@ export function formatApiError(err: unknown, isKo: boolean): string {
         ? "유효한 PoB 공유 코드가 아닙니다. 코드 앞뒤가 잘리지 않았는지 확인하고 전체를 다시 복사해 붙여넣어 주세요."
         : "Invalid PoB share code. Please make sure the full code was copied without missing characters.";
     }
+    if (err.code === "build_item_text_flattened") {
+      // 서버 한국어 안내에는 손상된 아이템 수가 들어 있다.
+      return isKo
+        ? err.message
+        : "The build XML lost its line breaks, so Path of Building cannot read its items. Pasting XML into a one-line field turns line breaks into spaces. Paste the PoB share code or attach the XML file instead.";
+    }
     if (err.code === "unsupported_url_host") {
       return isKo
         ? "지원하지 않는 외부 URL입니다. pobb.in, poe.ninja(/pob), maxroll.gg(/pob), poe2db.tw(/pob), pob.codes, pastebin.com, rentry.co 링크나 PoB 공유 코드를 붙여넣어 주세요."

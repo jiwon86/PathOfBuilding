@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gzip
+from hashlib import sha256
+import json
 from pathlib import Path
 from shutil import copy2
 from typing import Any
@@ -433,6 +436,104 @@ def test_history_and_native_xml_survive_restart_then_permanent_delete(
             survivor["sessionId"] == other["sessionId"]
             and survivor["summary"]["name"] == "Other build"
         )
+
+
+@pytest.mark.skipif(not _HAS_POE2, reason="PoE2 checkout required")
+def test_poe2_saved_runes_are_rebuilt_on_cold_export_and_history_restore(
+    tmp_path: Path,
+) -> None:
+    with _client(tmp_path) as client:
+        initial = _request(
+            client,
+            "POST",
+            _SESSIONS + "/new",
+            {"game": "poe2", "level": 75},
+            status=201,
+        )
+        sid = initial["sessionId"]
+        route = f"{_SESSIONS}/{sid}"
+        _request(
+            client,
+            "POST",
+            route + "/items/equip",
+            {"slot": "Boots", "unique": "Wondertrap"},
+        )
+        stale = _request(client, "PATCH", route + "/character", {"level": 76})
+        cookies = dict(client.cookies)
+
+    # 예전 서버가 외부 아이템을 다시 저장하면서 룬과 헤더를 중복한 경우.
+    store = SessionStore(tmp_path / "sessions")
+    row = store.get(sid)
+    assert row is not None
+    for snapshot in (row, row["history"]["past"][-1]):
+        root = ET.fromstring(snapshot["xml"])
+        boots = root.find("Items/Item")
+        life = root.find("Build/PlayerStat[@stat='Life']")
+        assert boots is not None and life is not None
+        boots.text = """Rarity: UNIQUE
+Wondertrap
+Silk Slippers
+Item Level: 65
+Quality: 20
+Sockets: S S
+Rune: Tecrod's Gaze
+Rune: Tecrod's Gaze
+LevelReq: 60
+Implicits: 2
+{enchant}{rune}20% increased Movement Speed when on Low Life
+{enchant}4% increased Movement Speed
+Implicits: 2
+Base ID: Metadata/Items/Armours/Boots/FourBootsInt4
+UniqueID: 1234
+Item Level: 65
+Quality: 20
+Sockets: S
+Rune: Tecrod's Gaze
+LevelReq: 60
+20% increased Movement Speed"""
+        life.set("value", "-1")
+        snapshot["xml"] = ET.tostring(root, encoding="unicode")
+    row["revision"] += 1
+    store.save(row, expected_revision=row["revision"] - 1)
+
+    # 같은 리비전과 트리 지문을 가진 v6 캐시는 복원한 룬을 포함하지 않는다.
+    stale["history"]["revision"] = row["revision"]
+    raw = json.dumps(stale).encode()
+    key = json.dumps(
+        ["v6", "poe2", row["summary"]["treeVersion"], row["treeStamp"], row["name"]],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode()
+    assert store.put_state_blob(
+        sid,
+        revision=row["revision"],
+        cache_key=sha256(key).hexdigest(),
+        etag=sha256(raw).hexdigest(),
+        gzipped=gzip.compress(raw),
+    )
+
+    with _client(tmp_path, cookies=cookies) as client:
+        for action, level in (("", 76), ("undo", 75), ("redo", 76)):
+            if action:
+                _request(client, "POST", f"{route}/{action}")
+            # 최초 요청은 상태 조회 없이 저장 XML을 바로 내보낸다.
+            exported = _request(client, "GET", route + "/export")
+            root = ET.fromstring(exported["xml"])
+            item = root.findtext("Items/Item")
+            assert item is not None
+            assert item.count("Rune: Tecrod's Gaze") == 1
+            assert (
+                "{enchant}{rune}10% increased Movement Speed when on Low Life" in item
+            )
+            assert "Base ID:" not in item and "UniqueID:" not in item
+            state = _request(client, "GET", route)
+            assert state["summary"]["level"] == level
+            assert _slot(state, "Boots")["item"]["runes"] == ["Tecrod's Gaze"]
+            life = root.find("Build/PlayerStat[@stat='Life']")
+            assert (
+                life is not None
+                and float(life.attrib["value"]) == state["stats"]["Life"]
+            )
 
 
 def test_history_conflict_preserves_saved_build_after_tree_files_change(

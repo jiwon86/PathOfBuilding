@@ -354,6 +354,77 @@ Test Quiver</Item>
     assert tracker.record_toggle("sess-a", now=820.0) == 3
 
 
+
+def _with_swap_set(state: dict[str, Any], calculation_set: int) -> dict[str, Any]:
+    state["slots"].append(
+        {
+            "name": "Weapon 1 Swap",
+            "kind": "weapon",
+            "item": {"name": "Frigid Wand", "baseName": "Frigid Wand", "type": "Wand"},
+        }
+    )
+    state["summary"]["activeWeaponSet"] = calculation_set
+    state["summary"]["calculationWeaponSet"] = calculation_set
+    return state
+
+
+def test_weapon1_alert_follows_the_weapon_set_the_main_skill_uses() -> None:
+    # 운영 weapon1_missing_*: 무기가 II 세트에만 있는 캐릭터. 주 스킬이 II 세트로 계산되면 I 세트가 비어도 손실이 아니다.
+    on_second_set = detect_import_anomalies(
+        raw_xml=None,
+        saved_xml=None,
+        state=_with_swap_set(_sample_state(weapon1=None, weapon2=None), calculation_set=2),
+    )
+    assert on_second_set == []
+
+    # I 세트로 계산되는데 주무기가 비어 있으면 그대로 경고하고, 판단 근거(계산 세트·주 스킬 비활성)를 함께 남긴다.
+    on_first_set = detect_import_anomalies(
+        raw_xml=None,
+        saved_xml=None,
+        state=_with_swap_set(
+            _sample_state(
+                weapon1=None,
+                weapon2=None,
+                main_skill={"name": "Frost Bomb", "disabled": True, "disableReason": "No weapon"},
+            ),
+            calculation_set=1,
+        ),
+    )
+    alert = next(row for row in on_first_set if row["code"] == "weapon1_missing_all_empty")
+    assert alert["detail"]["calculationWeaponSet"] == 1
+    assert alert["detail"]["mainSkillDisabled"] is True
+    assert alert["detail"]["otherWeapons"] == {"Weapon 1 Swap": "Frigid Wand [Wand]"}
+
+
+def test_dropped_item_detail_keeps_enough_text_to_diagnose_without_unique_id() -> None:
+    item_text = "\n".join(
+        [
+            "Rarity: RARE",
+            "Phoenix Idol",
+            "Bloodstone Amulet",
+            "Unique ID: 0123456789abcdef",
+            "Item Level: 80",
+            "LevelReq: 60",
+            "Implicits: 1",
+            "+(60-80) to maximum Life",
+        ]
+    )
+    raw_xml = f"""<PathOfBuilding2><Items activeItemSet="1">
+      <Item id="1">{item_text}</Item>
+      <ItemSet id="1"><Slot name="Amulet" itemId="1"/></ItemSet>
+    </Items></PathOfBuilding2>"""
+    state = _sample_state(weapon1={"name": "Wand", "baseName": "Wand", "type": "Wand"})
+    state["slots"].append({"name": "Amulet", "kind": "jewellery", "item": None})
+    found = detect_import_anomalies(raw_xml=raw_xml, saved_xml=None, state=state)
+    dropped = next(row for row in found if row["code"] == "xml_item_dropped")
+    excerpt = dropped["detail"]["droppedItems"][0]["item"]
+    assert excerpt == (
+        "Rarity: RARE | Phoenix Idol | Bloodstone Amulet | Item Level: 80 | LevelReq: 60"
+        " | Implicits: 1 | +(60-80) to maximum Life"
+    )
+    assert "Unique ID" not in excerpt
+
+
 def test_audit_session_rows_and_snapshot_forensics() -> None:
     empty_state = _sample_state(
         class_name="Huntress",

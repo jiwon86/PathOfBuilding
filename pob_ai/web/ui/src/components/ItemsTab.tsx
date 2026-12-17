@@ -224,11 +224,17 @@ function inferFallbackRuneLines(
   return [];
 }
 
+// PoE2 인게임 룬 소켓 상한(예외·타락 포함 6칸). 비정상/손상 데이터로 UI가 무한 증식하지 않도록 방어한다.
+const MAX_POE2_UI_RUNE_SOCKETS = 6;
+
 function buildRuneSocketSlots(item?: ItemSummary | null): Poe2RuneSocketSlot[] {
   if (!item) return [];
   const rawRunes = item.runes ?? [];
   const rawIcons = item.runeIcons ?? [];
-  const count = Math.max(item.runeSockets ?? 0, rawRunes.length);
+  const count = Math.min(
+    MAX_POE2_UI_RUNE_SOCKETS,
+    Math.max(item.runeSockets ?? 0, rawRunes.length),
+  );
   if (count <= 0) return [];
   return Array.from({ length: count }, (_, idx) => {
     const rName = rawRunes[idx];
@@ -790,10 +796,13 @@ export const ItemsTab: React.FC<Props> = ({
           maxRuneSockets?: number;
         } | null;
         const curRunes = curItem?.runes ?? [];
-        const maxSock = Math.max(
-          res.availableRunes.sockets ?? 0,
-          curItem?.maxRuneSockets ?? 0,
-          curItem?.runeSockets ?? 0,
+        const maxSock = Math.min(
+          MAX_POE2_UI_RUNE_SOCKETS,
+          Math.max(
+            res.availableRunes.sockets ?? 0,
+            curItem?.maxRuneSockets ?? 0,
+            curItem?.runeSockets ?? 0,
+          ),
         );
         const sockCount = Math.min(Math.max(curItem?.runeSockets ?? 0, curRunes.length), maxSock);
         setTargetRuneSockets(sockCount);
@@ -851,10 +860,13 @@ export const ItemsTab: React.FC<Props> = ({
   const activeSlotMeta: SlotMeta | null = slotMetaState ?? currentSlotEntry?.slotMeta ?? null;
   const isOffhandWeaponSlot = isOffHandWeaponSlot(selectedSlot);
 
-  const maxRuneSockets = Math.max(
-    availableRunes.sockets ?? 0,
-    mergedSelectedItem?.maxRuneSockets ?? 0,
-    mergedSelectedItem?.runeSockets ?? 0,
+  const maxRuneSockets = Math.min(
+    MAX_POE2_UI_RUNE_SOCKETS,
+    Math.max(
+      availableRunes.sockets ?? 0,
+      mergedSelectedItem?.maxRuneSockets ?? 0,
+      mergedSelectedItem?.runeSockets ?? 0,
+    ),
   );
 
   const runeByName = useMemo(() => {

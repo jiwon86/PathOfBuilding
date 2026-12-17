@@ -29,6 +29,7 @@ from pob_ai.engine import (
     blocking_warnings,
     case_refusal,
     default_poe2_repo_root,
+    normalize_poe2_xml,
     resolve_repo_root,
     worker_limit,
     worker_status,
@@ -83,7 +84,8 @@ _SLOT_STATS = (
 _MAX_STATE_BLOB_CACHE = 128
 # v5: PoE 2 캐릭터 문신 룬 슬롯(characterRunes, 룬 경락) 추가
 # v6: PoE 2 어쌔신 프로스페로의 동전 슬롯(kind="coin", profile.coinSlots) 추가
-_STATE_BLOB_SCHEMA_VERSION = "v6"
+# v7: 외부 PoE 2 빌드에서 중복된 룬과 그 계산 결과를 담은 상태 캐시 무효화
+_STATE_BLOB_SCHEMA_VERSION = "v7"
 
 
 @dataclass(frozen=True)
@@ -143,6 +145,15 @@ def _cached_summary(summary: dict[str, Any], stats: dict[str, Any]) -> dict[str,
 
 def _read_summary(engine: Engine) -> dict[str, Any]:
     return _cached_summary(engine.summary(), engine.evaluate(_SHARE_STATS)["stats"])
+
+
+def _normalize_saved_xml(game: GameId, xml: str) -> str:
+    if game != "poe2":
+        return xml
+    try:
+        return normalize_poe2_xml(xml)
+    except ValueError as exc:
+        raise EngineError("저장된 PoE 2 빌드 XML을 복원할 수 없습니다") from exc
 
 
 def _comparison_item(item: dict[str, Any], raw: str) -> dict[str, Any]:
@@ -389,6 +400,9 @@ class WebSession:
     last_native_xml: tuple[int, int, str] | None = field(
         default=None, init=False, repr=False
     )
+    _refresh_checkpoint: Callable[[WebSession], str] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def is_owned_by(
         self,
@@ -408,6 +422,9 @@ class WebSession:
         with self.lock:
             if self.closed:
                 raise KeyError(f"세션을 찾을 수 없습니다: {self.session_id}")
+            if self._refresh_checkpoint is not None:
+                self.xml = self._refresh_checkpoint(self)
+                self._refresh_checkpoint = None
             return BuildSnapshot(
                 self.xml,
                 self.name,
@@ -1358,6 +1375,12 @@ class WebSessionManager:
             session.engine = None
             self._worker_changed()
 
+    def _refresh_saved_xml(self, session: WebSession) -> str:
+        with self.use_engine(session) as engine:
+            xml = engine.save_xml()
+            session.last_native_xml = (id(engine), engine.revision, xml)
+            return xml
+
     def get(self, session_id: str, *, touch: bool = True) -> WebSession:
         store = self._store
         while True:
@@ -1386,7 +1409,7 @@ class WebSessionManager:
                 session_id=session_id,
                 game=row["game"],
                 name=row["name"],
-                xml=row["xml"],
+                xml=_normalize_saved_xml(row["game"], row["xml"]),
                 saved_tree_stamp=stored_stamp(row["treeStamp"]),
                 summary_cache=row["summary"],
                 created_at=row["createdAt"],
@@ -1396,6 +1419,10 @@ class WebSessionManager:
                 owner_user_id=row.get("ownerUserId"),
                 history=SessionHistory.from_record(row["revision"], row["history"]),
             )
+            # 헤더를 복원해도 룬 수치와 PlayerStat은 예전 값이다. 상태 캐시 조회는
+            # 워커 없이 처리하고, 내보내기나 편집에 XML이 필요할 때 한 번만 갱신한다.
+            if restored.xml != row["xml"]:
+                restored._refresh_checkpoint = self._refresh_saved_xml
             with self._lock:
                 if session_id in self._sessions:
                     continue
@@ -1981,7 +2008,9 @@ class WebSessionManager:
                     "tree_data_changed",
                     "기록을 저장할 때와 설치된 패시브 트리 데이터가 다릅니다",
                 )
-            summary = engine.load_xml(target.xml, target.name)
+            # 과거의 모든 단계를 미리 열지 않고 실제로 복원하는 단계만 갱신한다.
+            xml = _normalize_saved_xml(session.game, target.xml)
+            summary = engine.load_xml(xml, target.name)
             if summary[
                 "treeVersion"
             ] != target.tree_version or observed.content != _tree_data_stamp(
@@ -1992,6 +2021,8 @@ class WebSessionManager:
                     "기록에 저장된 패시브 트리 버전을 복원하지 못했습니다",
                 )
             state = self.snapshot_state(session)
+            if xml != target.xml:
+                target = replace(target, xml=engine.save_xml())
             self._commit(
                 session,
                 replace(target, stamp=observed.content),

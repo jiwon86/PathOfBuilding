@@ -16,6 +16,7 @@ from .build_input import (
     BuildInputTooLarge,
     decode_build,
     encode_build,
+    normalize_poe2_xml,
 )
 from .client import Engine, default_poe2_repo_root, default_repo_root, resolve_repo_root
 from .errors import (
@@ -44,6 +45,7 @@ __all__ = [
     "case_refusal",
     "decode_build",
     "encode_build",
+    "normalize_poe2_xml",
     "default_poe2_repo_root",
     "default_repo_root",
     "resolve_repo_root",

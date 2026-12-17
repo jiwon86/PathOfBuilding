@@ -27,6 +27,7 @@ from pob_ai.games import (
     get_profile,
 )
 
+from .build_input import extract_xml, normalize_poe2_xml
 from .errors import (
     EngineClosedError,
     EngineCommandError,
@@ -331,7 +332,7 @@ class Engine:
     def call(self, command: str, /, **params: Any) -> Any:
         """Run one bridge command and return its result.
 
-        ``params`` are sent as given; the convenience methods below are thin wrappers around this.
+        The convenience methods below are thin wrappers around this.
         """
         with self._state_lock:
             if self._closed:
@@ -431,6 +432,21 @@ class Engine:
         with self._lock:
             if self._closed:
                 raise EngineClosedError("the engine has been closed")
+            # 복제본에 재생할 원래 명령은 유지하고, 전송 직전에만 공유 코드와
+            # 세션 XML을 같은 경로로 정규화한다.
+            if command == "build.import_code" and self.game == "poe2":
+                if isinstance(params.get("code"), str):
+                    try:
+                        params["xml"] = extract_xml(params.pop("code"), code_only=True)
+                    except ValueError as exc:
+                        raise EngineCommandError("invalid_argument", str(exc)) from exc
+                    command = "build.load_xml"
+            if command == "build.load_xml" and self.game == "poe2":
+                if isinstance(params.get("xml"), str):
+                    try:
+                        params["xml"] = normalize_poe2_xml(params["xml"])
+                    except ValueError as exc:
+                        raise EngineCommandError("build_load_failed", str(exc)) from exc
             self._next_id += 1
             request_id = self._next_id
             request = json.dumps(

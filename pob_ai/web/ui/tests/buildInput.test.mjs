@@ -1,10 +1,12 @@
 // PoB 공유코드·외부 공유 URL·XML·.build·아이템 클립보드 입력 판별 및 B-1 오류 사유 포맷 회귀 테스트
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
 import {
   BuildInputError,
   detectBuildInputKind,
   detectExternalUrlBadge,
+  multilineBuildPaste,
   resolveBuildImportPayload,
 } from "../src/buildInput.ts";
 import { ApiError, formatApiError, formatItemNormalizationReason } from "../src/api.ts";
@@ -186,4 +188,43 @@ test("formatApiError / formatItemNormalizationReason: B-1 reasonCode 한·영 �
     },
   });
   assert.match(formatApiError(genericErr, true), /알 수 없는 줄/);
+});
+
+// 운영 xml_item_dropped(23개 중 21개 누락)의 원인: 첫 화면 한 줄 입력칸이 붙여넣은 XML의 줄바꿈을 공백으로 바꿨다.
+const PASTED_XML = [
+  '<PathOfBuilding2>',
+  '<Items activeItemSet="1">',
+  '<Item id="1">',
+  "Rarity: RARE",
+  "Grim Keep",
+  "Imperial Greathelm",
+  "Armour: 862",
+  "</Item>",
+  "</Items>",
+  "</PathOfBuilding2>",
+].join("\r\n");
+
+test("multilineBuildPaste: 줄바꿈이 있는 붙여넣기만 원문 그대로 보관한다", () => {
+  assert.equal(multilineBuildPaste(PASTED_XML), PASTED_XML);
+  assert.equal(multilineBuildPaste("eNrtW2tv2zYQ\neNrtW2tv"), "eNrtW2tv2zYQ\neNrtW2tv");
+  assert.equal(multilineBuildPaste("eNrtW2tv2zYQ_SuG"), null);
+  assert.equal(multilineBuildPaste("https://pobb.in/abc1234"), null);
+  // 보관한 원문으로 만든 가져오기 요청은 아이템 줄을 그대로 보낸다.
+  const payload = resolveBuildImportPayload(PASTED_XML, { mode: "auto" });
+  assert.match(payload.xml, /Rarity: RARE\r\nGrim Keep\r\nImperial Greathelm/);
+});
+
+test("첫 화면 검색창은 여러 줄 붙여넣기를 multilineBuildPaste로 받아 줄바꿈을 지킨다", () => {
+  const src = fs.readFileSync(new URL("../src/components/HeroIndex.tsx", import.meta.url), "utf8");
+  const input = src.slice(src.indexOf('className="omnibox-input"'), src.indexOf("onFocus={() => setOmniboxFocused(true)}"));
+  assert.match(input, /onPaste=\{\(e\) => \{/);
+  assert.match(input, /multilineBuildPaste\(e\.clipboardData\.getData\("text\/plain"\)\)/);
+  assert.match(input, /e\.preventDefault\(\);\s*setQuery\(multiline\);/);
+});
+
+test("formatApiError: 줄바꿈이 사라진 XML 거절은 원인과 다시 넣는 방법을 알려 준다", () => {
+  const serverMessage = "빌드 XML의 아이템 23개 중 21개에서 줄바꿈이 사라져 Path of Building이 읽을 수 없습니다.";
+  const err = new ApiError(serverMessage, 400, "build_item_text_flattened");
+  assert.equal(formatApiError(err, true), serverMessage);
+  assert.match(formatApiError(err, false), /lost its line breaks.*share code or attach the XML file/);
 });

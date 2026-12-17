@@ -46,6 +46,15 @@ function extractStandaloneShareHash(trimmed: string): string | null {
   return extractShareCodeFromHash(trimmed);
 }
 
+/**
+ * 한 줄 입력칸(<input type="text">)에 붙여넣으면 브라우저가 줄바꿈을 공백으로 바꾼다.
+ * PoB XML의 아이템은 줄 단위 텍스트라 줄바꿈이 사라지면 PoB가 베이스 줄을 못 찾고 아이템을 버린다.
+ * 줄바꿈이 있는 붙여넣기는 이 원문을 그대로 보관해 제출하고, 없으면 null(브라우저 기본 붙여넣기)이다.
+ */
+export function multilineBuildPaste(pasted: string): string | null {
+  return /[\r\n]/.test(pasted) ? pasted : null;
+}
+
 export function detectBuildInputKind(raw: string): BuildInputKind {
   const trimmed = raw.trim();
   if (!trimmed) return "empty";

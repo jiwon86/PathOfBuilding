@@ -741,16 +741,14 @@ def query_error_logs(
     }
 
 
-def _short_item_header(raw_text: str) -> str:
-    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-    head: list[str] = []
-    for line in lines[:4]:
-        if line.startswith("Unique ID:"):
-            continue
-        head.append(line)
-        if len(head) >= 3:
-            break
-    return " | ".join(head) or "(item)"
+def _dropped_item_excerpt(raw_text: str) -> str:
+    """누락 원인을 가릴 수 있게 아이템 본문 앞부분을 남긴다(Unique ID 제외, 12줄·600자 이내)."""
+    lines = [
+        line.strip()
+        for line in raw_text.splitlines()
+        if line.strip() and not line.strip().startswith("Unique ID:")
+    ]
+    return " | ".join(lines[:12])[:600]
 
 
 def _parse_xml_items_summary(
@@ -769,7 +767,7 @@ def _parse_xml_items_summary(
     all_items = items_el.findall("Item")
     has_uid = any("Unique ID:" in (it.text or "") for it in all_items)
     item_map = {
-        str(it.attrib.get("id")): _short_item_header(it.text or "")
+        str(it.attrib.get("id")): _dropped_item_excerpt(it.text or "")
         for it in all_items
         if it.attrib.get("id")
     }
@@ -816,6 +814,9 @@ def _format_slot_item_label(item: Mapping[str, Any] | None) -> str | None:
     return label
 
 
+_MAIN_HAND_SLOT_BY_SET = {1: "Weapon 1", 2: "Weapon 1 Swap", 3: "Weapon 1 Set 3"}
+
+
 def detect_import_anomalies(
     *,
     raw_xml: str | None,
@@ -854,6 +855,13 @@ def detect_import_anomalies(
     asc_name = str(summary_map.get("ascendClassName") or "None")
     level = summary_map.get("level")
 
+    # 주 스킬이 실제로 계산되는 무기 세트. 그 세트의 주무기 칸이 차 있으면 Weapon 1(I 세트)이 비어도 손실이 아니다.
+    calc_weapon_set = summary_map.get("calculationWeaponSet") or summary_map.get("activeWeaponSet") or 1
+    calc_main_hand = _MAIN_HAND_SLOT_BY_SET.get(calc_weapon_set, "Weapon 1")
+    main_skill_state = state.get("mainSkill")
+    main_skill_disabled = (
+        isinstance(main_skill_state, Mapping) and main_skill_state.get("disabled") is True
+    )
     weapon2_label = _format_slot_item_label(slot_items.get("Weapon 2"))
     other_weapons = {
         sname: _format_slot_item_label(slot_items.get(sname))
@@ -914,8 +922,13 @@ def detect_import_anomalies(
             }
         )
 
-    # 2) 장비 5개 이상 보유 빌드에서 주무기(Weapon 1)만 비어 있는 경우
-    if equipped_count >= 5 and "Weapon 1" in slot_items and slot_items["Weapon 1"] is None:
+    # 2) 장비 5개 이상 보유 빌드에서 계산에 쓰는 세트의 주무기와 Weapon 1이 함께 비어 있는 경우
+    if (
+        equipped_count >= 5
+        and "Weapon 1" in slot_items
+        and slot_items["Weapon 1"] is None
+        and slot_items.get(calc_main_hand) is None
+    ):
         if weapon1_skills:
             w1_code = "weapon1_missing_with_skill"
             w1_msg = (
@@ -946,6 +959,8 @@ def detect_import_anomalies(
                     "weapon2": weapon2_label,
                     "otherWeapons": other_weapons,
                     "weapon1Skills": weapon1_skills[:4],
+                    "calculationWeaponSet": calc_weapon_set,
+                    "mainSkillDisabled": main_skill_disabled,
                     "fromCharImport": from_char_import,
                     "sourceProvider": source_provider,
                 },

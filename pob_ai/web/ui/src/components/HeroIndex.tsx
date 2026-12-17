@@ -23,6 +23,7 @@ import {
   BUILD_FILE_ACCEPT,
   detectBuildInputKind,
   detectExternalUrlBadge,
+  multilineBuildPaste,
   resolveBuildImportPayload,
   type BuildInputKind,
 } from "../buildInput";
@@ -389,6 +390,15 @@ export const HeroIndex: React.FC<Props> = ({
               autoComplete="off"
               onChange={(e) => {
                 setQuery(e.target.value);
+                clearNewBuildHighlight();
+                if (error) setError(null);
+              }}
+              onPaste={(e) => {
+                // 여러 줄 붙여넣기(XML 등)는 줄바꿈이 공백으로 바뀌기 전에 원문 그대로 입력값으로 둔다.
+                const multiline = multilineBuildPaste(e.clipboardData.getData("text/plain"));
+                if (multiline === null) return;
+                e.preventDefault();
+                setQuery(multiline);
                 clearNewBuildHighlight();
                 if (error) setError(null);
               }}
