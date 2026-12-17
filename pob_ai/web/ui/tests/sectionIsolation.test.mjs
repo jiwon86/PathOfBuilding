@@ -27,6 +27,7 @@ const APP_SECTIONS = [
   "admin",
   "overlay-pair",
   "db",
+  "war",
   "guides",
   "download",
   "tree",

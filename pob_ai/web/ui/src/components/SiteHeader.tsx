@@ -1,18 +1,19 @@
-// 전역 공용 사이트 헤더 — 홈(/) · 빌드 가이드(/guides) · DB(/db/*) 간 전환 시 언마운트 없이 동일 골조·좌표를 유지한다.
+// 전역 공용 사이트 헤더 — 홈(/) · 빌드 가이드(/guides) · DB(/db/*) · 정복전(/war) 간 전환 시 언마운트 없이 동일 골조·좌표를 유지한다.
 
 import React, { useEffect, useState } from "react";
-import { Download, Menu, X } from "lucide-react";
+import { Download, Menu, Swords, X } from "lucide-react";
 import { BRAND_NAME } from "../brand";
 import { dbPath } from "../db/route";
 import { DOWNLOAD_ROUTE_PATH, isRunningInDesktopApp } from "../desktopApp";
 import { guideListPath } from "../guides/route";
 import { LangToggle, useI18n } from "../i18n";
+import { WAR_ROUTE_PATH } from "../war/route";
 import type { AuthStatus, FeedbackKind, GameId } from "../types";
 import { AccountControl } from "./AccountMenu";
 import { BetaBadge, FeedbackIconButton } from "./BrandPrimitives";
 import { PoeBrandEmblem } from "./PoeIcons";
 
-export type SiteHeaderSection = "home" | "guides" | "db" | "download";
+export type SiteHeaderSection = "home" | "guides" | "db" | "war" | "download";
 
 export interface SiteHeaderProps {
   activeSection: SiteHeaderSection;
@@ -118,6 +119,18 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             >
               <span>{tKey("nav.db", "DB")}</span>
             </a>
+            <a
+              href={WAR_ROUTE_PATH}
+              className={`site-nav-item is-war ${activeSection === "war" ? "is-active" : ""}`}
+              aria-current={activeSection === "war" ? "page" : undefined}
+              title={tKey("nav.war.title", "PoE 2 Conquerors of Wraeclast Live War Map")}
+              // 주 메뉴 공통 규격(13px/600)은 그대로 두고 아이콘과 라벨 간격만 맞춘다.
+              style={{ gap: 5 }}
+              onClick={(e) => handleLinkClick(WAR_ROUTE_PATH, e)}
+            >
+              <Swords size={13} aria-hidden="true" />
+              <span>{tKey("nav.war", "War Map")}</span>
+            </a>
           </nav>
         </div>
 
@@ -207,6 +220,14 @@ export const SiteHeader: React.FC<SiteHeaderProps> = ({
             onClick={(e) => handleLinkClick(dbHref, e)}
           >
             {tKey("nav.db", "DB")}
+          </a>
+          <a
+            href={WAR_ROUTE_PATH}
+            className={`site-mobile-link ${activeSection === "war" ? "is-active" : ""}`}
+            aria-current={activeSection === "war" ? "page" : undefined}
+            onClick={(e) => handleLinkClick(WAR_ROUTE_PATH, e)}
+          >
+            {tKey("nav.war", "War Map")}
           </a>
           {(!inDesktopApp || activeSection === "download") && (
             <a

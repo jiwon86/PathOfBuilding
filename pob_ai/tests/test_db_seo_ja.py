@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from html import escape
+from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
@@ -132,6 +133,22 @@ def test_japanese_seo_respects_locale_opt_in_and_default_stage1_beta(
     )
 
 
+def _html_lang(document: str) -> str | None:
+    class RootLanguage(HTMLParser):
+        lang: str | None = None
+
+        def handle_starttag(
+            self, tag: str, attrs: list[tuple[str, str | None]]
+        ) -> None:
+            if tag == "html":
+                self.lang = dict(attrs).get("lang")
+
+    parser = RootLanguage()
+    parser.feed(document)
+    parser.close()
+    return parser.lang
+
+
 def test_server_spa_route_wires_db_seo_resolve_lang_for_japanese(
     db: DbStore, tmp_path: Path
 ) -> None:
@@ -142,7 +159,9 @@ def test_server_spa_route_wires_db_seo_resolve_lang_for_japanese(
 
     dist = tmp_path / "dist"
     dist.mkdir()
-    (dist / "index.html").write_text(_INDEX.read_text(encoding="utf-8"), encoding="utf-8")
+    (dist / "index.html").write_text(
+        _INDEX.read_text(encoding="utf-8"), encoding="utf-8"
+    )
     app = create_app(
         public_mode=True,
         ui_dist_dir=dist,
@@ -153,19 +172,27 @@ def test_server_spa_route_wires_db_seo_resolve_lang_for_japanese(
     with TestClient(app) as client:
         res_list = client.get("/db/poe2/items?lang=ja")
         assert res_list.status_code == 200
-        assert '<html lang="ja">' in res_list.text
-        assert 'rel="canonical" href="https://pobagent.com/db/poe2/items?lang=ja"' in res_list.text
+        assert _html_lang(res_list.text) == "ja"
+        assert (
+            'rel="canonical" href="https://pobagent.com/db/poe2/items?lang=ja"'
+            in res_list.text
+        )
         assert 'property="og:locale" content="ja_JP"' in res_list.text
 
         res_item = client.get("/db/poe2/items/base--ruby-ring?lang=ja")
         assert res_item.status_code == 200
         assert "ルビーの指輪" in res_item.text
-        assert 'rel="canonical" href="https://pobagent.com/db/poe2/items/base--ruby-ring?lang=ja"' in res_item.text
+        assert (
+            'rel="canonical" href="https://pobagent.com/db/poe2/items/base--ruby-ring?lang=ja"'
+            in res_item.text
+        )
 
         # PoE 1 / 홈 / 가이드는 ?lang=ja 요청이어도 영문 정규 URL을 유지한다.
         res_poe1 = client.get("/db/poe1/items?lang=ja")
         assert res_poe1.status_code == 200
-        assert 'rel="canonical" href="https://pobagent.com/db/poe1/items"' in res_poe1.text
+        assert (
+            'rel="canonical" href="https://pobagent.com/db/poe1/items"' in res_poe1.text
+        )
         assert "?lang=ja" not in res_poe1.text
 
         res_core = client.get("/sitemaps/core.xml")
@@ -178,7 +205,7 @@ def _localized_body(seo: DbSeoService, path: str, kind: str) -> str:
     links = _alternates(_ORIGIN + path)
     pages = {lang: _render(seo, path, lang).partition("</head>") for lang in _LOCALES}
     for lang, (head, _, body) in pages.items():
-        assert f'<html lang="{lang}">' in head
+        assert _html_lang(head) == lang
         assert f'<link rel="canonical" href="{links[lang]}"' in head
         assert f'property="og:url" content="{links[lang]}"' in head
         for code, url in links.items():

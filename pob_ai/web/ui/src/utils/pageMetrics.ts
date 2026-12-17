@@ -10,7 +10,8 @@ export type PageviewBucket =
   | "db"
   | "guides"
   | "download"
-  | "overlay_pair";
+  | "overlay_pair"
+  | "war";
 
 /** URL pathname을 서버 허용 페이지 버킷으로 분류한다. 집계 대상이 아니면 null을 반환한다. */
 export function classifyPageviewBucket(pathname: string): PageviewBucket | null {
@@ -40,6 +41,7 @@ export function classifyPageviewBucket(pathname: string): PageviewBucket | null 
   if (normalized === "/overlay/pair" || normalized.startsWith("/overlay/pair/")) {
     return "overlay_pair";
   }
+  if (normalized === "/war" || normalized.startsWith("/war/")) return "war";
   return null;
 }
 

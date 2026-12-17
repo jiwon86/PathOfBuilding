@@ -97,6 +97,7 @@ import { SectionErrorBoundary } from "./components/SectionErrorBoundary";
 import { lazyWithRecovery } from "./lazyWithRecovery";
 import sinPortraitSmUrl from "./assets/sprites/sin/portrait-sm.webp";
 import { translatePobWarning } from "./validationI18n";
+import { isWarPath } from "./war/route";
 import type {
   AccountBuildEntry,
   AuthStatus,
@@ -132,6 +133,10 @@ const OverlayPairPage = lazyWithRecovery(() =>
 
 const DbWorkspace = lazyWithRecovery(() => import("./db/DbWorkspace"));
 const DesktopDownloadPage = lazyWithRecovery(() => import("./components/DesktopDownloadPage"));
+// 정복전 아틀라스(/war)는 진입 시에만 지연 로드한다.
+const WarAtlasPage = lazyWithRecovery(() =>
+  import("./war/WarAtlasPage").then((mod) => ({ default: mod.WarAtlasPage })),
+);
 const GuideDirectoryPage = lazyWithRecovery(() => import("./guides/GuideDirectoryPage"));
 const GuideReaderPage = lazyWithRecovery(() => import("./guides/GuideReaderPage"));
 const GuideDrawerEditor = lazyWithRecovery(() => import("./guides/GuideDrawerEditor"));
@@ -353,7 +358,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
   const dbOpen = isDbPath(currentPathname);
   const guidesOpen = isGuidesPath(currentPathname);
   const downloadOpen = isDownloadPath(currentPathname);
-  const subAppOpen = dbOpen || guidesOpen || downloadOpen;
+  const warOpen = isWarPath(currentPathname);
+  const subAppOpen = dbOpen || guidesOpen || downloadOpen || warOpen;
   const guideRoute = useMemo(
     () => (guidesOpen ? parseGuideRoute(address) : null),
     [guidesOpen, address],
@@ -372,6 +378,23 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
             ? "PoE 1 & 2 ゲーム内 Ctrl+D 相場チェック・クラフト期待値・ビルド比較対応の POB AGENT Windows デスクトップアプリをダウンロード。"
             : "Download the POB AGENT Windows desktop app for in-game Ctrl+D price checks, open-affix crafting upside, and live PoB build comparison.",
         canonicalPath: "/download",
+        lang,
+      });
+      return;
+    }
+    if (warOpen) {
+      applyDocumentSeo({
+        title: isKo
+          ? "PoE 2 정복전 실시간 아틀라스 맵 — POB AGENT"
+          : lang === "ja"
+            ? "PoE 2 征服戦リアルタイムアトラスマップ — POB AGENT"
+            : "PoE 2 Conquerors of Wraeclast Live War Map — POB AGENT",
+        description: isKo
+          ? "Conquerors of Wraeclast 성채 점령 현황을 세력 지도·전선·타임랩스·군주 랭킹·공성 타겟 파인더로 실시간 확인하세요."
+          : lang === "ja"
+            ? "Conquerors of Wraeclast の城塞占領状況を勢力マップ・前線・タイムラプス・君主ランキング・攻城ターゲット検索でリアルタイムに確認できます。"
+            : "Track Conquerors of Wraeclast castle control live with a faction atlas, frontlines, timelapse replay, lord rankings and a siege target finder.",
+        canonicalPath: "/war",
         lang,
       });
       return;
@@ -395,7 +418,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       canonicalPath: "/",
       lang,
     });
-  }, [subAppOpen, downloadOpen, state, isKo, lang]);
+  }, [subAppOpen, downloadOpen, warOpen, state, isKo, lang]);
   useEffect(() => {
     if (!dbOpen) return;
     const url = new URL(location.href);
@@ -461,7 +484,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     if (
       isDbPath(window.location.pathname) ||
       isGuidesPath(window.location.pathname) ||
-      isDownloadPath(window.location.pathname)
+      isDownloadPath(window.location.pathname) ||
+      isWarPath(window.location.pathname)
     ) {
       return null;
     }
@@ -1172,7 +1196,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     const isSubRoute =
       isDbPath(window.location.pathname) ||
       isGuidesPath(window.location.pathname) ||
-      isDownloadPath(window.location.pathname);
+      isDownloadPath(window.location.pathname) ||
+      isWarPath(window.location.pathname);
     const initialShareCode = !isSubRoute && parseShareCodeFromLocation();
     const initialSid = !isSubRoute ? parseSessionIdFromLocation() : null;
     const wantsGuideDrawer =
@@ -1254,7 +1279,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       if (
         !isDbPath(window.location.pathname) &&
         !isGuidesPath(window.location.pathname) &&
-        !isDownloadPath(window.location.pathname)
+        !isDownloadPath(window.location.pathname) &&
+        !isWarPath(window.location.pathname)
       ) {
         syncBrowserUrlForSession(finalState.sessionId);
       }
@@ -1302,7 +1328,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     if (
       !isDbPath(window.location.pathname) &&
       !isGuidesPath(window.location.pathname) &&
-      !isDownloadPath(window.location.pathname)
+      !isDownloadPath(window.location.pathname) &&
+      !isWarPath(window.location.pathname)
     ) {
       syncBrowserUrlForSession(state.sessionId);
     }
@@ -2276,7 +2303,8 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     const onSubRoute =
       isDbPath(location.pathname) ||
       isGuidesPath(location.pathname) ||
-      isDownloadPath(location.pathname);
+      isDownloadPath(location.pathname) ||
+      isWarPath(location.pathname);
     const returnSid = latestStateRef.current?.sessionId ?? (onSubRoute ? history.state?.dbReturnSid : null);
     if (replace) history.replaceState({ dbReturnSid: returnSid }, "", path);
     else history.pushState({ dbReturnSid: returnSid }, "", path);
@@ -2293,6 +2321,7 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
       isDbPath(location.pathname) ||
       isGuidesPath(location.pathname) ||
       isDownloadPath(location.pathname) ||
+      isWarPath(location.pathname) ||
       isAdminLocation() ||
       isOverlayPairLocation()
     ) {
@@ -2626,7 +2655,9 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
     <div className="app-shell">
       {/* 전 페이지 고정 최상단 글로벌 헤더 (44px) — 홈 · 워크스페이스 · 가이드 · DB 이동 시 언마운트 없이 동일 골조 유지 */}
       <SiteHeader
-        activeSection={dbOpen ? "db" : guidesOpen ? "guides" : downloadOpen ? "download" : "home"}
+        activeSection={
+          dbOpen ? "db" : guidesOpen ? "guides" : warOpen ? "war" : downloadOpen ? "download" : "home"
+        }
         activeGame={activeSiteGame}
         gamesAvailable={gamesAvailable}
         hasReturn={Boolean(state || history.state?.dbReturnSid)}
@@ -3231,6 +3262,17 @@ const MainApp: React.FC<{ onOpenOverlayPair: () => void }> = ({ onOpenOverlayPai
               onNavigate={navigateDb}
               onOpenFeedback={(kind) => setFeedbackModalKind(kind ?? "bug")}
             />
+          </Suspense>
+        </SectionErrorBoundary>
+      )}
+      {warOpen && (
+        <SectionErrorBoundary name="war">
+          <Suspense
+            fallback={
+              <PobLoadMask variant="fullscreen" label={tKey("ws.openingWar", "Opening War Atlas…")} />
+            }
+          >
+            <WarAtlasPage onNavigate={navigateDb} />
           </Suspense>
         </SectionErrorBoundary>
       )}

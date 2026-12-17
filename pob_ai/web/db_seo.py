@@ -671,6 +671,7 @@ class DbSeoService:
             core_paths: list[tuple[str, str, str, bool]] = [
                 ("/", "daily", "1.0", False),
                 ("/db", "weekly", "0.9", False),
+                ("/war", "hourly", "0.9", False),
                 ("/guides", "daily", "0.9", False),
             ]
             for core_game in _GAMES:
@@ -1548,6 +1549,47 @@ class DbSeoService:
             semantic_body_html=body,
         )
 
+    def _render_war_page(self, index_html: Path, lang: LangCode) -> HTMLResponse:
+        if lang == "ko":
+            name = "PoE 2 정복전 실시간 지도"
+            desc = (
+                "패스 오브 엑자일 2 정복전에서 세력별 영토와 전선, 공격받는 성채를 확인하세요. "
+                "성주와 요새 순위를 비교하고 지난 7일간의 점령 기록을 지도에서 다시 볼 수 있습니다."
+            )
+        else:
+            name = "PoE 2 War Map — Conquerors of Wraeclast"
+            desc = (
+                "Track live frontlines and castles under siege in Path of Exile 2. "
+                "Compare lords and fortresses, then replay the last seven days of captures."
+            )
+        return self._inject_html(
+            index_html,
+            lang=lang,
+            title=f"{name} | POB AGENT",
+            description=desc,
+            canonical_path="/war",
+            json_lds=[
+                {
+                    "@context": "https://schema.org",
+                    "@type": "WebApplication",
+                    "applicationCategory": "GameApplication",
+                    "operatingSystem": "Web",
+                    "name": name,
+                    "description": desc,
+                    "url": _absolute_url(self._origin, "/war", lang),
+                    "inLanguage": lang,
+                },
+                self._breadcrumb(
+                    [("POB AGENT", "/"), (name, _lang_path("/war", lang))]
+                ),
+            ],
+            semantic_body_html=(
+                f"<h1>{escape(name)}</h1><p>{escape(desc)}</p>"
+                + self._lang_switch_links("/war", self._base_langs)
+            ),
+            cache_control="no-store",
+        )
+
     def _render_download_page(self, index_html: Path, lang: LangCode) -> HTMLResponse:
         if lang == "ko":
             title = "Windows용 POB AGENT 다운로드"
@@ -1612,11 +1654,13 @@ class DbSeoService:
     def render_page(
         self, index_html: Path, path: str, lang: LangCode
     ) -> HTMLResponse | None:
-        """DB, 가이드 목록, 앱 다운로드 페이지의 언어별 SEO HTML을 반환한다."""
+        """DB, 정복전, 가이드 목록, 앱 다운로드 페이지의 언어별 SEO HTML을 반환한다."""
         clean = path.rstrip("/") or "/"
         lang = self.resolve_lang(lang)
         if clean == "/download":
             return self._render_download_page(index_html, lang)
+        if clean == "/war" or clean.startswith("/war/"):
+            return self._render_war_page(index_html, "en" if lang == "ja" else lang)
         if clean == "/guides":
             return self._render_guides_directory_page(
                 index_html, "en" if lang == "ja" else lang

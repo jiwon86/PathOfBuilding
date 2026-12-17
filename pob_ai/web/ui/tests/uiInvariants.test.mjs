@@ -88,12 +88,13 @@ test("한·영 통합 웹폰트(Pretendard)가 로드되어 Windows 영문/한�
   assert.ok(fontSans && fontSans.includes("Pretendard Variable"), "--font-sans에 Pretendard Variable이 선언되어야 합니다.");
 });
 
-test("글로벌 주 메뉴(POB · 빌드 가이드 · DB)는 모두 동일한 폰트 크기·굵기와 <span> 구조를 유지한다", () => {
+test("글로벌 주 메뉴(POB · 빌드 가이드 · DB · 정복전)는 모두 동일한 폰트 크기·굵기와 <span> 구조를 유지한다", () => {
   const navMatches = siteHeaderTsx.match(/className=\{`site-nav-item\b/g) ?? [];
-  assert.equal(navMatches.length, 3, "주 메뉴는 POB · 빌드 가이드 · DB 3개 항목이어야 합니다.");
+  assert.equal(navMatches.length, 4, "주 메뉴는 POB · 빌드 가이드 · DB · 정복전 4개 항목이어야 합니다.");
   assert.match(siteHeaderTsx, /<span>\{plannerLabel\}<\/span>/);
   assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.guides", "Build Guides"\)\}<\/span>/);
   assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.db", "DB"\)\}<\/span>/);
+  assert.match(siteHeaderTsx, /<span>\{tKey\("nav\.war", "War Map"\)\}<\/span>/);
 
   const baseNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item") && !s.includes(":hover") && !s.includes(".is-db") && !s.includes(".is-active") && !s.includes(":focus-visible") && !s.includes("> span"));
   const dbNav = findDesktopRule(styleRules, (s) => s.includes(".site-nav-item.is-db") && !s.includes(":hover") && !s.includes("::before"));

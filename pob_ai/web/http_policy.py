@@ -757,6 +757,7 @@ _GUIDE_LAYOUT_API = re.compile(r"/api/guides/[^/]+/tree-layout/[^/]+")
 GUIDE_LAYOUT_CACHE_CONTROL = "private, no-cache"
 ITEM_ICON_LOOKUP_CACHE_CONTROL = "public, max-age=3600"
 ECONOMY_LEAGUES_CACHE_CONTROL = "public, max-age=300"
+WAR_CACHE_CONTROL = "public, max-age=15, stale-while-revalidate=30"
 DESKTOP_LATEST_CACHE_CONTROL = "public, max-age=60, must-revalidate"
 DESKTOP_BINARY_CACHE_CONTROL = "public, max-age=86400, immutable"
 
@@ -805,6 +806,13 @@ class PublicCacheHeaders:
                         "/api/economy/poe2/leagues",
                     ):
                         policy = ECONOMY_LEAGUES_CACHE_CONTROL
+                    elif (
+                        path in ("/api/war/state", "/api/war/history")
+                        and message["status"] in (200, 304)
+                        and headers.get("etag")
+                        and "set-cookie" not in headers
+                    ):
+                        policy = WAR_CACHE_CONTROL
                     elif path.startswith("/api/item-assets/"):
                         policy = (
                             ITEM_ICON_LOOKUP_CACHE_CONTROL

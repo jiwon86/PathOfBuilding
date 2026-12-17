@@ -4,6 +4,7 @@ Allow: /api/db/
 Allow: /api/item-assets/
 Allow: /api/i18n/
 Allow: /api/guides
+Allow: /api/war/
 Disallow: /admin
 Disallow: /api/
 Disallow: /b/

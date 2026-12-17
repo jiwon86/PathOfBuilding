@@ -176,6 +176,7 @@ export function sanitizeTelemetryPagePath(rawPathname: string): string {
   if (path === "/b" || path.startsWith("/b/")) return "/b/:id";
   if (path === "/g" || path.startsWith("/g/")) return "/g/:id";
   if (path === "/db" || path.startsWith("/db/")) return "/db";
+  if (path === "/war" || path.startsWith("/war/")) return "/war";
   if (path === "/guides" || path.startsWith("/guides/")) return "/guides";
   if (path === "/download" || path.startsWith("/download/")) return "/download";
   if (path === "/admin" || path.startsWith("/admin/")) return "/admin";

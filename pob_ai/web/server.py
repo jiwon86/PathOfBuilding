@@ -172,6 +172,9 @@ from .sin_advisor import advise, read_question
 from .sin_character_catalog import CharacterLexicon
 from .sin_intents import command_catalogue
 from .tree_delta import node_delta
+from .war_api import war_routes
+from .war_service import WarFetcher, WarService
+from .war_store import WarStore
 
 DEFAULT_UI_DIST = Path(__file__).resolve().parent / "ui" / "dist"
 _LOG = logging.getLogger(__name__)
@@ -1090,6 +1093,8 @@ def create_app(
     google_oauth: GoogleOAuthConfig | None = None,
     google_exchange_fn: GoogleExchangeFn | None = None,
     user_build_limit: int | None = None,
+    enable_war_poller: bool | None = None,
+    war_fetcher: WarFetcher | None = None,
 ) -> Starlette:
     """웹 PoB ASGI 애플리케이션을 생성한다."""
     if type(recommend_max_concurrent) is int and recommend_max_concurrent >= max(
@@ -1100,6 +1105,13 @@ def create_app(
         session_store_dir if session_store_dir is not None else DEFAULT_SESSION_DIR
     )
     analytics = AnalyticsStore(data_dir)
+    if enable_war_poller is None and "POB_WAR_POLLER" in os.environ:
+        enable_war_poller = os.environ["POB_WAR_POLLER"] == "1"
+    war_service = WarService(
+        WarStore(data_dir / "war_atlas.sqlite3"),
+        fetcher=war_fetcher,
+        allow_on_demand_fetch=enable_war_poller is not False,
+    )
     inbox = FeedbackStore(data_dir)
     auth_store = AuthStore(data_dir)
     desktop_releases = DesktopReleaseStore(default_desktop_releases_dir(data_dir))
@@ -1300,6 +1312,12 @@ def create_app(
             shutdown.push_async_callback(asyncio.to_thread, jobs.close)
             shutdown.push_async_callback(asyncio.to_thread, update_watch.stop)
             update_watch.start()
+            if enable_war_poller is True or (enable_war_poller is None and public_mode):
+                shutdown.push_async_callback(war_service.stop)
+                # 운영 기본값은 첫 요청과 첫 주기 중 빠른 쪽에서 수집을 시작한다.
+                war_service.start(
+                    immediate=enable_war_poller is True or war_fetcher is not None
+                )
             yield
 
     def health(_request: Request) -> JSONResponse:
@@ -1613,7 +1631,7 @@ def create_app(
             not isinstance(body, dict)
             or set(body) != {"page"}
             or body["page"]
-            not in ("home", "build", "db", "guides", "download", "overlay_pair")
+            not in ("home", "build", "db", "war", "guides", "download", "overlay_pair")
         ):
             return _error_response("페이지 조회 요청 형식이 올바르지 않습니다")
         # 페이지 분류는 검증에만 사용하며 URL·식별자 없이 기존 집계에 한 번만 기록한다.
@@ -3938,6 +3956,7 @@ def create_app(
         *overlay.routes(),
         Route("/api/overlay/compare-slots", overlay_compare_ep, methods=["POST"]),
         *guides.routes(),
+        *war_routes(war_service, _encoded_json_response),
         Route("/api/me/builds", list_my_builds_ep, methods=["GET"]),
         Route("/api/sessions", list_sessions_ep, methods=["GET"]),
         Route("/api/sessions/import", import_session_ep, methods=["POST"]),
@@ -4169,6 +4188,7 @@ def create_app(
                 return _error_response("경로를 찾을 수 없습니다", 404)
             share = path.startswith("b/") and path.count("/") == 1 and len(path) > 2
             db_page = path == "db" or path.startswith("db/")
+            war_page = path == "war" or path.startswith("war/")
             guide_detail = (
                 path.startswith("g/") and path.count("/") == 1 and len(path) > 2
             )
@@ -4178,6 +4198,7 @@ def create_app(
                 or path.startswith("overlay/pair/")
                 or share
                 or db_page
+                or war_page
                 or guide_page
             ):
                 request.state.html_pageview_candidate = True
@@ -4194,7 +4215,7 @@ def create_app(
                 )
                 if page is not None:
                     return page
-            if db_page or path in {"guides", "download"}:
+            if db_page or war_page or path in {"guides", "download"}:
                 page = await asyncio.to_thread(
                     db_seo.render_page, dist / "index.html", "/" + path, page_lang
                 )
@@ -4297,7 +4318,7 @@ def create_app(
             )
         return await overlay_error(request, exc)
 
-    return Starlette(
+    app = Starlette(
         routes=routes,
         middleware=middleware,
         lifespan=lifespan,
@@ -4310,3 +4331,5 @@ def create_app(
             **({500: public_server_error} if public_mode else {}),
         },
     )
+    app.state.war_service = war_service
+    return app
