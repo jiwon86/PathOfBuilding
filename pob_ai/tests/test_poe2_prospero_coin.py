@@ -9,6 +9,7 @@ from pob_ai.engine import Engine
 from pob_ai.games.profile import POE1_PROFILE, POE2_PROFILE
 from pob_ai.validate.profile import describe, empty_equipment_slots
 from pob_ai.web.server import _item_slot_log_detail
+from pob_ai.web.sessions import _STATE_BLOB_SCHEMA_VERSION
 
 
 def test_game_profile_coin_slots_and_log_allowlist() -> None:
@@ -17,6 +18,8 @@ def test_game_profile_coin_slots_and_log_allowlist() -> None:
     assert _item_slot_log_detail("Prospero's Coin 1") == {"slot": "Prospero's Coin 1"}
     assert _item_slot_log_detail("Prospero's Coin 2") == {"slot": "Prospero's Coin 2"}
     assert _item_slot_log_detail("Prospero's Coin 3") == {}
+    # 기존 배포 전 v5 세션 상태 캐시(kind="equipment")가 재사용되지 않도록 v6 이상이어야 한다.
+    assert _STATE_BLOB_SCHEMA_VERSION != "v5"
 
 
 def test_poe2_prospero_coin_equip_craft_stats_and_xml_roundtrip() -> None:

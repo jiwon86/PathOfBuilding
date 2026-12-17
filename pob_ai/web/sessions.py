@@ -82,7 +82,8 @@ _SLOT_STATS = (
 
 _MAX_STATE_BLOB_CACHE = 128
 # v5: PoE 2 캐릭터 문신 룬 슬롯(characterRunes, 룬 경락) 추가
-_STATE_BLOB_SCHEMA_VERSION = "v5"
+# v6: PoE 2 어쌔신 프로스페로의 동전 슬롯(kind="coin", profile.coinSlots) 추가
+_STATE_BLOB_SCHEMA_VERSION = "v6"
 
 
 @dataclass(frozen=True)

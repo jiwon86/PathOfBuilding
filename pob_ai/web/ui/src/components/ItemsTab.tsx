@@ -65,6 +65,9 @@ const isMainHandWeaponSlot = (slotName: string) =>
   slotName === "Weapon 1" || slotName === "Weapon 1 Swap" || slotName === "Weapon 1 Set 3";
 const isOffHandWeaponSlot = (slotName: string) =>
   slotName === "Weapon 2" || slotName === "Weapon 2 Swap" || slotName === "Weapon 2 Set 3";
+// 배포 전 저장된 세션·스냅샷(kind="equipment")에서도 프로스페로의 동전 슬롯을 안전하게 식별한다.
+const isCoinSlot = (slot?: SlotEntry | null): boolean =>
+  Boolean(slot && (slot.kind === "coin" || slot.name.startsWith("Prospero's Coin")));
 
 interface Props {
   visible?: boolean;
@@ -686,7 +689,7 @@ export const ItemsTab: React.FC<Props> = ({
   );
   // PoE 2 어쌔신 전직 프로스페로의 동전(Prospero's Coin) 2칸
   const coinSlots = useMemo(
-    () => state.slots.filter((s) => s.kind === "coin"),
+    () => state.slots.filter((s) => isCoinSlot(s)),
     [state.slots],
   );
   const showCoinTray = useMemo(
@@ -1262,7 +1265,7 @@ export const ItemsTab: React.FC<Props> = ({
         s.name !== weapon1Name &&
         s.kind !== "flask" &&
         s.kind !== "charm" &&
-        s.kind !== "coin"
+        !isCoinSlot(s)
       ) {
         equippedNonMain += 1;
       }
@@ -1278,7 +1281,7 @@ export const ItemsTab: React.FC<Props> = ({
     setRuneHover(null);
     setSelectedSlot(slot);
     // 프로스페로의 동전은 현재 고유 아이템이 없으므로 마법 제작 탭으로 바로 열어준다.
-    if (slotMap.get(slot)?.kind === "coin" && equipTab === "unique") {
+    if (isCoinSlot(slotMap.get(slot)) && equipTab === "unique") {
       setEquipTab("base");
     }
     setInspectorOpen(true);
@@ -1525,6 +1528,82 @@ export const ItemsTab: React.FC<Props> = ({
 
         {showRing3 && <div style={{ marginTop: 8 }}>{renderDollSlot("Ring 3", "area-extra")}</div>}
 
+        {/* PoE2 어쌔신 프로스페로의 동전(Prospero's Coin) 트레이 — 장비창 상단(플라스크 위)에 바로 노출 */}
+        {showCoinTray && (
+          <div
+            className="paperdoll-tray"
+            aria-label={t("프로스페로의 동전", "Prospero's Coins")}
+          >
+            <div className="paperdoll-tray-title">
+              {t(`프로스페로의 동전 (${coinSlots.length})`, `Prospero's Coins (${coinSlots.length})`)}
+            </div>
+            <div
+              className="tray-grid"
+              style={compact ? undefined : { gridTemplateColumns: `repeat(${coinSlots.length}, minmax(0, 1fr))` }}
+            >
+              {coinSlots.map((slot, idx) => {
+                const iconUrl =
+                  slot.item?.iconUrl && !brokenIcons.has(slot.item.iconUrl)
+                    ? slot.item.iconUrl
+                    : null;
+                return (
+                  <div
+                    key={slot.name}
+                    className={`tray-slot ${rarityClass(slot.item?.rarity)} ${selectedSlot === slot.name ? "is-selected" : ""} ${!slot.active ? "is-inactive-socket" : ""}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-haspopup={compact ? "dialog" : undefined}
+                    onKeyDown={(e) => trayKeyDown(e, slot.name)}
+                    onClick={() => selectSlot(slot.name)}
+                    {...slotPreviewEvents(slot.name, slot.item)}
+                  >
+                    <div className="tray-slot-head">
+                      <span>{t(`동전 ${idx + 1}`, `Coin ${idx + 1}`)}</span>
+                      <span
+                        className={`jewel-state-dot ${slot.active ? "is-active" : "is-inactive"}`}
+                        title={
+                          slot.active
+                            ? t("프로스페로의 칼날 할당됨 — 동전 효과 적용 중", "Prospero's Blade allocated — Coin active")
+                            : t("프로스페로의 칼날 미할당 — 장착 효과 미반영", "Prospero's Blade unallocated — Coin inactive")
+                        }
+                      />
+                    </div>
+                    <div className="tray-art-wrap">
+                      {iconUrl ? (
+                        <img
+                          src={iconUrl}
+                          alt={slot.item?.name ?? slot.name}
+                          className="tray-art-img"
+                          loading="lazy"
+                          onError={() => markBrokenIcon(iconUrl)}
+                        />
+                      ) : (
+                        <SlotSilhouette
+                          game={state.game}
+                          slotName={slot.name}
+                          className="tray-silhouette"
+                        />
+                      )}
+                    </div>
+                    <div
+                      className={`tray-slot-name ${slot.item ? `rarity-${slot.item.rarity}` : "is-empty"}`}
+                    >
+                      {slot.item
+                        ? translateItemName(state.game, slot.item.name).text
+                        : t("비어 있음", "Empty")}
+                    </div>
+                    {!slot.active && (
+                      <div className="jewel-card-meta">
+                        {t("프로스페로의 칼날 필요", "Needs Prospero's Blade")}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* 플라스크 트레이 */}
         {flaskSlots.length > 0 && (
           <div className="paperdoll-tray">
@@ -1668,82 +1747,6 @@ export const ItemsTab: React.FC<Props> = ({
                         ? translateItemName(state.game, slot.item.name).text
                         : t("비어 있음", "Empty")}
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* PoE2 어쌔신 프로스페로의 동전(Prospero's Coin) 트레이 */}
-        {showCoinTray && (
-          <div
-            className="paperdoll-tray"
-            aria-label={t("프로스페로의 동전", "Prospero's Coins")}
-          >
-            <div className="paperdoll-tray-title">
-              {t(`프로스페로의 동전 (${coinSlots.length})`, `Prospero's Coins (${coinSlots.length})`)}
-            </div>
-            <div
-              className="tray-grid"
-              style={compact ? undefined : { gridTemplateColumns: `repeat(${coinSlots.length}, minmax(0, 1fr))` }}
-            >
-              {coinSlots.map((slot, idx) => {
-                const iconUrl =
-                  slot.item?.iconUrl && !brokenIcons.has(slot.item.iconUrl)
-                    ? slot.item.iconUrl
-                    : null;
-                return (
-                  <div
-                    key={slot.name}
-                    className={`tray-slot ${rarityClass(slot.item?.rarity)} ${selectedSlot === slot.name ? "is-selected" : ""} ${!slot.active ? "is-inactive-socket" : ""}`}
-                    role="button"
-                    tabIndex={0}
-                    aria-haspopup={compact ? "dialog" : undefined}
-                    onKeyDown={(e) => trayKeyDown(e, slot.name)}
-                    onClick={() => selectSlot(slot.name)}
-                    {...slotPreviewEvents(slot.name, slot.item)}
-                  >
-                    <div className="tray-slot-head">
-                      <span>{t(`동전 ${idx + 1}`, `Coin ${idx + 1}`)}</span>
-                      <span
-                        className={`jewel-state-dot ${slot.active ? "is-active" : "is-inactive"}`}
-                        title={
-                          slot.active
-                            ? t("프로스페로의 칼날 할당됨 — 동전 효과 적용 중", "Prospero's Blade allocated — Coin active")
-                            : t("프로스페로의 칼날 미할당 — 장착 효과 미반영", "Prospero's Blade unallocated — Coin inactive")
-                        }
-                      />
-                    </div>
-                    <div className="tray-art-wrap">
-                      {iconUrl ? (
-                        <img
-                          src={iconUrl}
-                          alt={slot.item?.name ?? slot.name}
-                          className="tray-art-img"
-                          loading="lazy"
-                          onError={() => markBrokenIcon(iconUrl)}
-                        />
-                      ) : (
-                        <SlotSilhouette
-                          game={state.game}
-                          slotName={slot.name}
-                          className="tray-silhouette"
-                        />
-                      )}
-                    </div>
-                    <div
-                      className={`tray-slot-name ${slot.item ? `rarity-${slot.item.rarity}` : "is-empty"}`}
-                    >
-                      {slot.item
-                        ? translateItemName(state.game, slot.item.name).text
-                        : t("비어 있음", "Empty")}
-                    </div>
-                    {!slot.active && (
-                      <div className="jewel-card-meta">
-                        {t("프로스페로의 칼날 필요", "Needs Prospero's Blade")}
-                      </div>
-                    )}
                   </div>
                 );
               })}
@@ -2137,7 +2140,7 @@ export const ItemsTab: React.FC<Props> = ({
         )}
 
         {/* 프로스페로의 동전 미활성(프로스페로의 칼날 미할당) 안내 배너 */}
-        {currentSlotEntry?.kind === "coin" && !currentSlotEntry.active && (
+        {isCoinSlot(currentSlotEntry) && !currentSlotEntry?.active && (
           <div className="dw-status-banner is-locked">
             <div className="dw-status-main" style={{ justifyContent: "space-between", width: "100%" }}>
               <strong>{t("동전 슬롯 비활성", "Coin Slot Inactive")}</strong>
@@ -2168,7 +2171,7 @@ export const ItemsTab: React.FC<Props> = ({
             item={mergedSelectedItem}
             slotName={selectedSlot}
             playerContext={playerContext}
-            slotInactive={(currentSlotEntry?.kind === "jewel" || currentSlotEntry?.kind === "coin") && !currentSlotEntry.active}
+            slotInactive={(currentSlotEntry?.kind === "jewel" || isCoinSlot(currentSlotEntry)) && !currentSlotEntry?.active}
             runeLabel={t("장착된 룬 / 소울코어", "Socketed Runes / Soul Cores")}
             rollEditor={equippedRollEditor}
             onRuneHover={
