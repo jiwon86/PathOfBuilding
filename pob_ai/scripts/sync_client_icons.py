@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 import time
 from urllib.parse import unquote, urlsplit
@@ -45,6 +46,11 @@ DATA = ROOT / "pob_ai/web/data"
 GAMES = ("poe1", "poe2")
 MAPS = ("bases", "uniques", "gems", "skills", "runes")
 CATEGORIES = ("items", "gems", "socketables")
+# 0.4/0.5와 1.0에서 같은 노드(25653/64591)·같은 명령 스킬의 표시명만 변경됐다.
+_COMMAND_ALIASES = {
+    "CommandSandDjinnHandSlamPlayer": "Kelari's Judgment",
+    "CommandFireDjinnFireRunesPlayer": "Ruzhan's Trap",
+}
 
 
 def _release(tree):
@@ -218,7 +224,11 @@ def collect_targets(
         # PoB에서 부여 플래그가 빠진 행도 기존 ID와 이름이 모두 일치하면 스킬 아트를 유지한다.
         if category == "gems" and (
             (historical and current[row["name"]] == {"skills"})
-            or (before and previous.get("skills", {}).get(key) == before)
+            or (
+                before
+                and previous.get("skills", {}).get(key) == before
+                and previous.get("gems", {}).get(key) != before
+            )
         ):
             group = "skills"
         # 일부 명령 스킬은 실제로 시전되는 하위 효과에 아이콘이 연결된다.
@@ -226,7 +236,9 @@ def collect_targets(
         aliases = []
         if group == "skills" and not historical:
             effect = row.get("iconEffectId") or row.get("effectId")
-            aliases = row.get("lookupAliases", [])
+            aliases = list(row.get("lookupAliases", []))
+            if alias := _COMMAND_ALIASES.get(row.get("effectId")):
+                aliases.append(alias)
         missing = (
             (category, row["id"]) in cold_missing
             if cold_missing is not None
@@ -260,6 +272,9 @@ def collect_targets(
         # 빌드 세션에서 쓰는 별칭은 DB가 확인한 행에만 연결한다.
         if aliases:
             target["lookupAliases"] = aliases
+        if effect and row.get("effectId"):
+            # 명령을 내리는 플레이어 효과와 실제 그림이 있는 소환수 효과를 분리한다.
+            target["runtimeEffectId"] = row["effectId"]
         prior_path = before
         earlier = reference.get((category, row["id"]))
         if not earlier and not _missing(url):
@@ -306,6 +321,7 @@ def collect_targets(
     retired = {
         (category, db_id)
         for category, ids in previous.get("byId", {}).items()
+        if category in CATEGORIES
         for db_id in ids
     } - seen
     if retired:
@@ -347,6 +363,119 @@ def _historical_bases(matches, successor, record):
     return exact or matches
 
 
+_GRANT_NAME = re.compile(
+    r"Grants (?:Skill: (?:Level (?:\d+|\(\d+-\d+\)) )?|Level (?:\d+|\(\d+-\d+\)) )"
+    r"""([^"\\\r\n{}]+)"""
+)
+# 조건부로 정의되는 부여 스킬은 탭 깊이가 다르므로 시작과 끝의 들여쓰기를 맞춘다.
+_PLAYER_EFFECT = re.compile(r'^(\t*)skills\["([^"]+)"\] = \{\n(.*?)^\1\}$', re.M | re.S)
+
+
+def _granted_targets(repo, revision, tree, gems, targets):
+    """현재 DB에 없는 부여 효과와 일반 젬으로도 쓰이는 스킬을 별도로 추출한다."""
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("Invalid PoB revision")
+    _release(tree)
+    files = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "archive",
+            revision,
+            "src/Data/Bases/*.lua",
+            "src/Data/Uniques/*.lua",
+            "src/Data/Skills/*.lua",
+            f"src/TreeData/{tree}/tree.lua",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+    names = set()
+    effects = {}
+    with tarfile.open(fileobj=BytesIO(files)) as sources:
+        for member in sources:
+            if not member.isfile() or Path(member.name).name in (
+                "spectre.lua",
+                "minion.lua",
+                "SkillAssets.lua",
+            ):
+                continue
+            stream = sources.extractfile(member)
+            if stream is None:
+                raise ValueError(f"Unreadable PoB archive member: {member.name}")
+            with stream:
+                text = stream.read().decode("utf-8-sig").replace("\r\n", "\n")
+            if not member.name.startswith("src/Data/Skills/"):
+                names.update(
+                    m[1].strip().removesuffix(" Skill").casefold()
+                    for m in _GRANT_NAME.finditer(text)
+                )
+                continue
+            for indent, effect_id, body in _PLAYER_EFFECT.findall(text):
+                field = "^" + indent + "\t"
+                match = re.search(field + r'name = "([^"]+)",', body, re.M)
+                if (
+                    not match
+                    or "{" in match[1]
+                    or re.search(field + "support = true,", body, re.M)
+                ):
+                    continue
+                if (
+                    effect_id == "Melee"
+                    or "Default" in effect_id
+                    or re.search(field + r"from(?:Tree|Item) = true,", body, re.M)
+                ):
+                    effects[effect_id] = match[1].strip().casefold()
+
+    # 일반 젬의 DB 이미지와 같은 효과를 장비로 부여받았을 때의 이미지는 구분한다.
+    requested = {
+        row["runtimeEffectId"]: row
+        for row in targets
+        if row["map"] == "skills"
+        and not row["historical"]
+        and row.get("runtimeEffectId")
+    }
+    for name in sorted(names):
+        for _, _, _, effect_id in gems.get((name, False), ()):
+            effects.setdefault(effect_id, name)
+    for effect_id, name in sorted(effects.items()):
+        if effect_id in requested:
+            target = requested[effect_id]
+            if name != target["key"]:
+                target.setdefault("lookupAliases", []).append(name)
+            continue
+        yield {
+            "map": "skills",
+            "category": "effects",
+            "id": effect_id,
+            "key": name,
+            "label": name,
+            "names": [name],
+            "support": False,
+            "baseIds": [],
+            "effectIds": [effect_id],
+            "historical": False,
+        }
+    # PoB 스킬 행이 없는 장비·트리 문구는 클라이언트에 정확한 이름이 있는 경우만 채택한다.
+    known = {t["key"] for t in targets if t["map"] in ("skills", "gems")}
+    for name in sorted(names - known - set(effects.values())):
+        if ", which " in name or name.endswith(" during effect"):
+            continue
+        yield {
+            "map": "skills",
+            "category": "grantNames",
+            "id": name,
+            "key": name,
+            "label": name,
+            "names": [name],
+            "support": False,
+            "baseIds": [],
+            "effectIds": [],
+            "historical": False,
+        }
+
+
 def attach_identities(game, targets, history, repo, bundle_dir, db_url):
     snapshots = {s["snapshotId"]: s["sourceRevision"] for s in history["snapshots"]}
     current = history["currentSnapshotId"]
@@ -385,6 +514,8 @@ def attach_identities(game, targets, history, repo, bundle_dir, db_url):
                 target.update(
                     baseIds=[native["gameId"]], effectIds=[native["effectId"]]
                 )
+                if not target["support"]:
+                    target["runtimeEffectId"] = native["effectId"]
                 continue
             matches = sorted(gems.get((key, target["support"]), ()))
             # The DB exporter orders equal-name, equal-kind offers by descending tier and PoB gem ID.
@@ -399,6 +530,12 @@ def attach_identities(game, targets, history, repo, bundle_dir, db_url):
                 }
             )
             target["effectIds"] = sorted({m[3] for m in matches})
+            if (
+                not target["historical"]
+                and not target["support"]
+                and len(target["effectIds"]) == 1
+            ):
+                target["runtimeEffectId"] = target["effectIds"][0]
             continue
 
         matches = bases.get(key, set())
@@ -439,6 +576,10 @@ def attach_identities(game, targets, history, repo, bundle_dir, db_url):
                 if matches:
                     default = min(matches, key=lambda b: (b.hidden, b.level or 1, b.id))
                     target["default"] = target["baseIds"] == [default.id]
+    grants = list(
+        _granted_targets(repo, snapshots[current], tree, revisions[current][1], targets)
+    )
+    targets.extend(grants)
 
 
 def extract_raw(game, archive, runtime, targets, stage):
@@ -521,11 +662,22 @@ def build_pack(extraction, stage, captured_at, tree):
     }
     groups = defaultdict(list)
     digests = {}
+    skill_art = set()
     for row in extraction["records"]:
         section, db_id = row["map"], row["id"]
         category = row["category"]
-        ids = manifest["byId"].setdefault(category, {})
         if "file" not in row:
+            if (
+                category in ("effects", "grantNames")
+                and row["reason"] == "no matching native art reference"
+            ):
+                manifest.setdefault("unavailableSkills", []).append(
+                    {
+                        "name": row["key"],
+                        "effectId": db_id if category == "effects" else None,
+                    }
+                )
+                continue
             manifest["unresolved"].append(
                 {k: row[k] for k in ("map", "id", "key", "reason", "observed")}
             )
@@ -535,8 +687,23 @@ def build_pack(extraction, stage, captured_at, tree):
             raise ValueError(f"Placeholder in resolved artwork for {db_id}")
         if digests.setdefault(rel, row["digest"]) != row["digest"]:
             raise ValueError(f"Inconsistent client bytes for {rel}")
-        if not row.get("variantOnly") and ids.setdefault(db_id, rel) != rel:
-            raise ValueError(f"Inconsistent artwork for {db_id}: {rel}")
+        if category != "grantNames" and not row.get("variantOnly"):
+            ids = manifest["byId"].setdefault(category, {})
+            if ids.setdefault(db_id, rel) != rel:
+                raise ValueError(f"Inconsistent artwork for {db_id}: {rel}")
+        # 스킬 그림이 쓰인 젬은 도감의 물리 젬 분류와 경로를 그대로 보존한다.
+        mirrored = (
+            section == "gems"
+            and row.get("runtimeEffectId")
+            and row.get("via") == "granted-effect-active-skill"
+            and rel.startswith(("Art/2DArt/SkillIcons/", "Art/2DArt/BuffIcons/"))
+        )
+        if (section == "skills" or mirrored) and (effect := row.get("runtimeEffectId")):
+            if (
+                manifest["byId"].setdefault("effects", {}).setdefault(effect, rel)
+                != rel
+            ):
+                raise ValueError(f"Inconsistent artwork for effect {effect}")
         if row.get("via") == "published-path-in-client":
             manifest.setdefault("publishedPathIds", {}).setdefault(category, []).append(
                 db_id
@@ -545,13 +712,23 @@ def build_pack(extraction, stage, captured_at, tree):
             manifest.setdefault("retainedGemBases", {})[db_id] = row["nativeBases"]
         for key in {row["key"], row["label"], *row.get("lookupAliases", ())}:
             groups[section, key.strip().casefold()].append((row, rel))
+            if mirrored:
+                skill_art.add(key.strip().casefold())
     for (section, key), choices in groups.items():
+        # 기존 전용 스킬 이름(예: 버클러 Parry)을 동명 무기 변형으로 바꾸지 않는다.
+        if section == "skills":
+            choices = [
+                (r, rel) for r, rel in choices if r["category"] == "gems"
+            ] or choices
         current = [(r, rel) for r, rel in choices if not r["historical"]] or choices
         selected = {rel for r, rel in current if r["primary"]} or {
             rel for _, rel in current
         }
         if len(selected) == 1:
             manifest[section][key] = selected.pop()
+    for key in skill_art:
+        if key in manifest["gems"] and ("skills", key) not in groups:
+            manifest["skills"][key] = manifest["gems"][key]
     manifest["counts"] = {
         "files": len(digests),
         **{key: len(manifest[key]) for key in MAPS if key != "runes"},
@@ -684,6 +861,7 @@ def run(args):
         "coldMissingCount": 0,
         "publishedMissingCount": before["publishedMissingCount"],
         "unresolved": [],
+        "unavailableSkills": manifest.get("unavailableSkills", []),
     }
 
 

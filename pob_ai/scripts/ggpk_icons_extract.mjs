@@ -67,13 +67,18 @@ function catalogue(t) {
   }
   const uniques = t.UniqueStashLayout.filter(row => !row.IsAlternateArt).map(row =>
     ({ name: key(t.Words[row.WordsKey]?.Text), file: inventory(row.ItemVisualIdentityKey) }));
-  return { bases, effects, gems, uniques };
+  return { bases, effects, gems, uniques, activeSkills: t.ActiveSkills };
 }
 
 function candidates(target, db) {
   const ids = new Set(target.baseIds.map(key));
   const effects = new Set(target.effectIds.map(key));
   const names = new Set(target.names.map(key));
+  if (target.category === 'grantNames') {
+    // 이름밖에 없는 장비 문구는 해당 표시명의 스킬 그림만 대조한다.
+    const rows = db.activeSkills.filter(row => names.has(key(row.DisplayedName)));
+    return [{ via: 'active-skill-name', files: rows.map(row => row.Icon_DDSFile) }];
+  }
   if (target.map === 'bases' || target.map === 'runes') {
     const matched = db.bases.filter(row => ids.size ? ids.has(row.id) : names.has(row.name));
     return [{ via: ids.size ? 'base-id' : 'base-name', files: matched.map(row => row.file) }];
@@ -97,6 +102,8 @@ function candidates(target, db) {
   const nativeEffects = db.effects.filter(row => effects.has(key(row.id)));
   const skill = { via: 'granted-effect-active-skill', files: (nativeEffects.length ? nativeEffects : selected.map(r => r.effect)).map(row => row.file) };
   const gem = { via: 'skill-gem-inventory', files: selected.map(row => row.base.file) };
+  // 일반 젬으로도 부여되는 효과는 같은 효과 ID의 실제 젬 그림까지만 허용한다.
+  if (target.category === 'effects') return [skill, gem];
   // 물리 젬이 없는 부여 스킬은 연결된 효과의 아이콘만 허용한다.
   if (target.map === 'skills' && effects.size && !ids.size) return [skill];
   // A retained physical base can outlive its SkillGems -> GrantedEffect link.
@@ -137,6 +144,7 @@ async function extract(loader, db, targets, directory) {
     const record = { map: target.map, category: target.category, id: target.id, key: target.key, label: target.label,
       historical: target.historical, primary: target.ordinal === 0 || target.default === true };
     if (target.variantOnly) record.variantOnly = true;
+    if (target.runtimeEffectId) record.runtimeEffectId = target.runtimeEffectId;
     if (target.lookupAliases) record.lookupAliases = target.lookupAliases;
     const observed = new Set();
     const options = candidates(target, db);

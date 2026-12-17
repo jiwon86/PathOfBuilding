@@ -37,6 +37,44 @@ export type ClientErrorComponent = (typeof CLIENT_ERROR_COMPONENTS)[number];
 
 const CLIENT_ERROR_COMPONENT_SET = new Set<string>(CLIENT_ERROR_COMPONENTS);
 
+// not_a_function 오류 시 난독화 번들에서도 호출 메서드를 특정하기 위한 정적 JS 내장 메서드 허용 목록.
+// 백엔드 admin_error_logs.py의 _UI_ERROR_METHODS와 정확히 일치해야 한다.
+export const CLIENT_ERROR_METHODS = [
+  "map",
+  "filter",
+  "forEach",
+  "find",
+  "some",
+  "every",
+  "reduce",
+  "flatMap",
+  "slice",
+  "join",
+  "includes",
+  "indexOf",
+  "startsWith",
+  "endsWith",
+  "toLowerCase",
+  "toUpperCase",
+  "trim",
+  "split",
+  "replace",
+  "replaceAll",
+  "match",
+  "test",
+  "at",
+  "toFixed",
+  "toLocaleString",
+  "addEventListener",
+  "removeEventListener",
+  "then",
+] as const;
+
+export type ClientErrorMethod = (typeof CLIENT_ERROR_METHODS)[number];
+
+const CLIENT_ERROR_METHOD_SET = new Set<string>(CLIENT_ERROR_METHODS);
+const SAFE_BUILD_ID_RE = /^(?:dev|[0-9a-f]{7,12})$/;
+
 /** 원문 메시지를 외부에 노출하지 않고 고정된 안전 원인 열거형으로 분류한다. */
 export function classifyClientErrorReason(error: Error, isChunk = false): ClientErrorReason {
   const msg = typeof error?.message === "string" ? error.message : "";
@@ -94,6 +132,41 @@ export function extractSafeComponentName(componentStack?: string): ClientErrorCo
     }
   }
   return "Other";
+}
+
+/**
+ * not_a_function 오류 메시지에서 허용된 JS 내장 메서드명만 추출한다.
+ * 그 외 원인이나 목록에 없는 식별자는 undefined를 반환해 원문·변수명 유출을 막는다.
+ */
+export function extractSafeNotAFunctionMethod(
+  error: Error,
+  reason: ClientErrorReason,
+): ClientErrorMethod | undefined {
+  if (reason !== "not_a_function") {
+    return undefined;
+  }
+  const msg = typeof error?.message === "string" ? error.message : "";
+  if (!msg) {
+    return undefined;
+  }
+  // V8 / Firefox / Safari("x.map is not a function" 또는 "near '...x.map...'") 패턴에서 점(.) 뒤 메서드명만 추출
+  const match =
+    /\.([A-Za-z][A-Za-z0-9_]*)\s+is not a function\b/.exec(msg) ??
+    /\(\s*near\s+['"][^'"]*\.([A-Za-z][A-Za-z0-9_]*)\b/.exec(msg);
+  const candidate = match?.[1];
+  if (candidate && CLIENT_ERROR_METHOD_SET.has(candidate)) {
+    return candidate as ClientErrorMethod;
+  }
+  return undefined;
+}
+
+/** 프론트엔드 번들 빌드 식별자가 안전한 형식(dev 또는 7~12자 소문자 hex)인지 검증한다. */
+export function sanitizeClientBuildId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return SAFE_BUILD_ID_RE.test(normalized) ? normalized : undefined;
 }
 
 /** 공유·세션·사용자 식별자를 제거한 페이지 경로 범주만 반환한다. */

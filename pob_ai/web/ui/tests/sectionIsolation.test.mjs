@@ -5,8 +5,11 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  CLIENT_ERROR_METHODS,
   classifyClientErrorReason,
   extractSafeComponentName,
+  extractSafeNotAFunctionMethod,
+  sanitizeClientBuildId,
   sanitizeTelemetryPagePath,
 } from "../src/clientErrorTelemetry.ts";
 
@@ -140,4 +143,44 @@ test("클라이언트 오류 텔레메트리 분류기는 원문·스택을 노�
   assert.equal(extractSafeComponentName("    at SecretName (x.js:1:1)"), "Other");
   assert.equal(extractSafeComponentName(undefined), "Other");
   assert.equal(sanitizeTelemetryPagePath("/b/abc123?secret=1"), "/b/:id");
+
+  // not_a_function 허용 메서드 추출 및 원문·미허용 식별자 차단 검증
+  assert.equal(
+    extractSafeNotAFunctionMethod(new TypeError("(item?.unsupportedLines ?? []).map is not a function"), "not_a_function"),
+    "map",
+  );
+  assert.equal(
+    extractSafeNotAFunctionMethod(
+      new TypeError("undefined is not a function (near '...e.toLowerCase...')"),
+      "not_a_function",
+    ),
+    "toLowerCase",
+  );
+  assert.equal(
+    extractSafeNotAFunctionMethod(new TypeError("e.secretPrivateFn is not a function"), "not_a_function"),
+    undefined,
+  );
+  assert.equal(
+    extractSafeNotAFunctionMethod(new TypeError("dialog.showModal is not a function"), "dialog_api"),
+    undefined,
+  );
+  assert.equal(
+    extractSafeNotAFunctionMethod(new TypeError("dialog.showModal is not a function"), "not_a_function"),
+    undefined,
+  );
+  assert.equal(
+    extractSafeNotAFunctionMethod(new TypeError("e.map is not a function"), "read_of_nullish"),
+    undefined,
+  );
+  assert.equal(sanitizeClientBuildId("a1b2c3d4"), "a1b2c3d4");
+  assert.equal(sanitizeClientBuildId("DEV"), "dev");
+  assert.equal(sanitizeClientBuildId("bad-build"), undefined);
+  assert.equal(sanitizeClientBuildId("12345"), undefined);
+
+  // 백엔드 admin_error_logs.py의 _UI_ERROR_METHODS와 프론트 CLIENT_ERROR_METHODS 완전 일치 불변량
+  const adminPy = readFileSync(path.join(UI_ROOT, "..", "admin_error_logs.py"), "utf8");
+  const methodsBlock = adminPy.match(/_UI_ERROR_METHODS\s*=\s*frozenset\(\s*\{([\s\S]*?)\}\s*\)/);
+  assert.ok(methodsBlock, "_UI_ERROR_METHODS 블록이 존재해야 한다");
+  const backendMethods = [...methodsBlock[1].matchAll(/"([A-Za-z0-9_]+)"/g)].map((m) => m[1]).sort();
+  assert.deepEqual([...CLIENT_ERROR_METHODS].sort(), backendMethods);
 });

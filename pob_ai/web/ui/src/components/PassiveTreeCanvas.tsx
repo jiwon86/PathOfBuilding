@@ -18,6 +18,7 @@ import { api, isServerBusyError } from "../api";
 import { useGameI18n } from "../gameI18n";
 import { useI18n } from "../i18n";
 import {
+  isAttributeOptionUnlocked,
   isFreeWeaponMastery,
   isPassiveUnlocked,
   isWeaponMasteryLocked,
@@ -34,6 +35,7 @@ import {
 } from "./GrantedSkillTooltipContext";
 import { PassiveChoicePanel } from "./PassiveChoicePanel";
 import { indexPassiveNodes, matchPassiveNodes } from "./passiveTreeSearch";
+import { attributeOptionLabel, attributeOptionTone, attributeUnlockNodeIds } from "./passiveAttributeOptions";
 import { resolveTreeAscendancies } from "./passiveTreeAscendancy";
 import { PresetControls } from "./PresetControls";
 import { PobLoadMask } from "./PobLoadMask";
@@ -71,6 +73,7 @@ import type {
   SinTreeOverlay,
   SlotEntry,
   TreeAssetManifest,
+  TreeAttributeOption,
   TreeLayout,
   TreeLayoutNode,
   TreeSpriteRect,
@@ -88,6 +91,8 @@ const NODE_DELTA_DEBOUNCE_MS = 280;
 // 휠 확대·축소 직후와 드래그를 마친 직후 호버를 쉬는 시간
 const WHEEL_HOVER_COOLDOWN_MS = 320;
 const DRAG_HOVER_COOLDOWN_MS = 220;
+// 잠긴 속성 선택지 버튼: 누를 수 없음을 흐린 색과 커서로 보인다
+const LOCKED_ATTRIBUTE_STYLE: React.CSSProperties = { opacity: 0.45, cursor: "not-allowed" };
 // 호버 대기 중 이 픽셀 이상 움직이면 이동 중으로 보고 대기 타이머를 다시 잰다
 const HOVER_SETTLE_MOVE_PX = 5;
 // 패닝·줌 종료 후 고화질(imageSmoothingQuality="high") 정지 프레임 1회 보정까지 대기 시간
@@ -609,7 +614,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const { lang, isKo, t } = useI18n();
   const useLocalizedPack = isKo || (lang === "ja" && layout?.game === "poe2");
   const canEdit = !readOnly && !pickNodeMode && !!onToggleNode;
-  const { packs, translateClass, translateItemName, translateNode } =
+  const { packs, translateClass, translateItemName, translateNode, translateNodeById, translateStatLine } =
     useGameI18n();
   const { hasOpenPopups, hasOpenPopupsRef } = usePoeKeywords();
   const { closeSkillHoverImmediate } = useGrantedSkillTooltip();
@@ -1070,6 +1075,27 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
   const stableRedrawRef = useRef<() => void>(() => stableRedrawCallbackRef.current());
 
   const allocSet = useMemo(() => new Set(allocatedIds), [allocatedIds]);
+
+  // 속성 선택지의 공식 번역 능력치 줄(피해·방어·비용 효율 버튼 이름). 공식 번역이 없으면 null.
+  const officialAttributeStat = (option: TreeAttributeOption): string | null => {
+    const line = option.stats[0];
+    if (!layout || !line || !useLocalizedPack) return null;
+    const translated = translateStatLine(layout.game, line);
+    return translated.origin === "official" ? translated.text : null;
+  };
+
+  // 잠긴 선택지(unlockedBy)가 있으면 여는 노드 이름과 함께 짧게 안내한다.
+  const attributeLockNote = (options: readonly TreeAttributeOption[]): string | null => {
+    const unlockIds = attributeUnlockNodeIds(options, (option) => !isAttributeOptionUnlocked(option, allocSet));
+    if (unlockIds.length === 0 || !layout) return null;
+    const names = unlockIds
+      .map((id) => {
+        const english = nodeMap.get(id)?.name ?? `#${id}`;
+        return useLocalizedPack ? translateNodeById(layout.game, id, english).text : english;
+      })
+      .join(" / ");
+    return t(`잠김: ${names} 할당 시 선택 가능`, `Locked: allocate ${names} to choose`);
+  };
 
   // 주얼 소켓 nodeId -> SlotEntry 매핑 + 활성 주얼/성유로 직접 부여된 패시브 노드 ID 매핑
   const jewelSlotByNodeId = useMemo(() => {
@@ -4828,15 +4854,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             { index: 2, name: "Dexterity", stats: ["+5 to Dexterity"] },
             { index: 3, name: "Intelligence", stats: ["+5 to Intelligence"] },
           ];
-          const labelFor = (name: string) => {
-            if (!isKo) return name;
-            if (name === "Strength") return "힘 (+5)";
-            if (name === "Dexterity") return "민첩 (+5)";
-            if (name === "Intelligence") return "지능 (+5)";
-            return name;
-          };
-          const toneFor = (name: string) =>
-            name === "Strength" ? "str" : name === "Dexterity" ? "dex" : "int";
+          const lockNote = attributeLockNote(opts);
           return (
             <div
               className="poe-attr-picker"
@@ -4858,12 +4876,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
               <div className="poe-attr-btn-list">
                 {opts.map((opt) => {
                   const isCurrent = isAlloc && curChoice === opt.name;
+                  const locked = !isAttributeOptionUnlocked(opt, allocSet);
                   return (
                     <button
                       key={opt.index}
                       type="button"
-                      disabled={busy}
-                      className={`poe-attr-btn tone-${toneFor(opt.name)} ${isCurrent ? "is-current" : ""}`}
+                      disabled={busy || locked}
+                      title={locked ? lockNote ?? undefined : undefined}
+                      style={locked ? LOCKED_ATTRIBUTE_STYLE : undefined}
+                      className={`poe-attr-btn tone-${attributeOptionTone(opt.name)} ${isCurrent ? "is-current" : ""}`}
                       onClick={() => {
                         setAttrPicker(null);
                         onToggleNode(attrPicker.node, false, {
@@ -4873,14 +4894,15 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                         });
                       }}
                     >
-                      <span>{labelFor(opt.name)}</span>
+                      <span>{attributeOptionLabel(opt, isKo, false, officialAttributeStat(opt))}</span>
                       <span className="poe-attr-stat">
-                        {isKo ? opt.name : opt.stats[0] ?? "+5"}
+                        {locked ? t("잠김", "Locked") : isKo ? opt.name : opt.stats[0] ?? "+5"}
                       </span>
                     </button>
                   );
                 })}
               </div>
+              {lockNote && <div className="poe-attr-stat">{lockNote}</div>}
               {isAlloc && curWs !== allocMode && (
                 <button
                   type="button"
@@ -4989,6 +5011,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
             { index: 3, name: "Intelligence", stats: ["+5 to Intelligence"] },
           ];
           const curAttrChoice = attributeChoices?.[String(pinNode.id)]?.name;
+          const attrLockNote = attributeLockNote(attrOpts);
           const closeInspect = () => {
             setMobileInspectedSkill(null);
             setMobilePinned(false);
@@ -5166,27 +5189,19 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                   !(showMobileChoiceTabs && mobileChoiceTab === "choices") && (
                     <div className="tree-mobile-inspect-actions">
                       {isAttrNode ? (
+                        <>
                         <div className="tree-mobile-attr-row">
                           {attrOpts.map((opt) => {
                             const isCur = isAlloc && curAttrChoice === opt.name;
-                            const shortKo =
-                              opt.name === "Strength"
-                                ? "힘 +5"
-                                : opt.name === "Dexterity"
-                                  ? "민첩 +5"
-                                  : "지능 +5";
-                            const tone =
-                              opt.name === "Strength"
-                                ? "str"
-                                : opt.name === "Dexterity"
-                                  ? "dex"
-                                  : "int";
+                            const locked = !isAttributeOptionUnlocked(opt, allocSet);
                             return (
                               <button
                                 key={opt.index}
                                 type="button"
-                                disabled={busy}
-                                className={`poe-attr-btn tone-${tone} ${isCur ? "is-current" : ""}`}
+                                disabled={busy || locked}
+                                title={locked ? attrLockNote ?? undefined : undefined}
+                                style={locked ? LOCKED_ATTRIBUTE_STYLE : undefined}
+                                className={`poe-attr-btn tone-${attributeOptionTone(opt.name)} ${isCur ? "is-current" : ""}`}
                                 onClick={() =>
                                   onToggleNode(pinNode, false, {
                                     attributeIndex: opt.index,
@@ -5195,7 +5210,7 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                                   })
                                 }
                               >
-                                <span>{isKo ? shortKo : opt.name}</span>
+                                <span>{attributeOptionLabel(opt, isKo, true, officialAttributeStat(opt))}</span>
                               </button>
                             );
                           })}
@@ -5210,6 +5225,8 @@ export const PassiveTreeCanvas: React.FC<Props> = ({
                             </button>
                           )}
                         </div>
+                        {attrLockNote && <div className="poe-attr-stat">{attrLockNote}</div>}
+                        </>
                       ) : showMobileChoiceTabs ? (
                         <div className="tree-mobile-btn-row">
                           <button

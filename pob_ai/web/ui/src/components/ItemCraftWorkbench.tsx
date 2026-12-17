@@ -681,7 +681,8 @@ export const ItemCraftWorkbench: React.FC<Props> = ({
     previewRes?.item ??
     syncedAffixRes?.item ??
     (!affixError ? affixState?.data.item ?? null : null);
-  const unsupportedLines = previewItem?.unsupportedLines ?? [];
+  // 유니크 목록 행은 unsupportedLines를 줄 수(숫자)로 보내므로 배열일 때만 줄 목록으로 쓴다.
+  const unsupportedLines = Array.isArray(previewItem?.unsupportedLines) ? previewItem.unsupportedLines : [];
 
   const renderSelectedList = (side: "Prefix" | "Suffix", rows: SelectedAffixRow[], limit: number) => (
     <div className="craft-slot-group">

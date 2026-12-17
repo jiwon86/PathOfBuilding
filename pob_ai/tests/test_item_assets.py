@@ -12,10 +12,12 @@ from zipfile import ZIP_STORED, ZipFile
 import pytest
 from starlette.testclient import TestClient
 
+from pob_ai.engine import Engine
 from pob_ai.games import GameId
 from pob_ai.web import create_app
 from pob_ai.web.i18n_bundle import DEFAULT_BUNDLE_DIR
 from pob_ai.web.item_assets import (
+    DEFAULT_BUNDLED_ITEM_ASSETS_DIR,
     InvalidItemAssetPath,
     ItemAssetNotFound,
     ItemAssets,
@@ -442,6 +444,104 @@ def test_gem_icons_exclude_granted_effects_and_non_gem_art(tmp_path: Path) -> No
         )
         == "/api/item-assets/poe1/image/Art/2DItems/Gems/Support/Chain.webp"
     )
+
+
+@pytest.fixture
+def bundled_assets(tmp_path: Path) -> ItemAssets:
+    def no_fetch(url: str, limit: int) -> NoReturn:
+        raise AssertionError(f"부여 스킬이 외부 카탈로그를 조회함: {url}")
+
+    return ItemAssets(
+        tmp_path, fetch_bytes=no_fetch, bundled_dir=DEFAULT_BUNDLED_ITEM_ASSETS_DIR
+    )
+
+
+def test_poe1_item_grant_keeps_native_effect_id(
+    engine: Engine, bundled_assets: ItemAssets
+) -> None:
+    engine.equip("Boots", unique="Abberath's Hooves")
+    (group,) = engine.get_skills(include_tooltips=True)["groups"]
+    (skill,) = group["gems"]
+    assert skill["name"] == "Abberath's Fury"
+    assert skill["effectId"] == "RepeatingShockwave"
+    assert bundled_assets.gem_icon_url("poe1", skill) == (
+        "/api/item-assets/poe1/image/Art/2DArt/SkillIcons/AbberathsHooves.webp"
+    )
+
+
+def test_poe2_granted_skill_icon_prefers_db_row_over_effect(
+    bundled_assets: ItemAssets,
+) -> None:
+    skill = {
+        "name": "Parry",
+        "isGem": False,
+        "effectId": "ParrySwordPlayer",
+        "dbId": "parry--active--3",
+    }
+    assert bundled_assets.gem_icon_url("poe2", skill) == (
+        "/api/item-assets/poe2/image/Art/2DArt/SkillIcons/DuelistTwoHandParry.webp"
+    )
+
+
+@pytest.mark.parametrize(
+    ("main", "off", "expected"),
+    [
+        ("Shortsword", None, {"Melee1HSwordPlayer": "OneHandSwordDefaultSkill"}),
+        (
+            "Shortsword",
+            "Shortsword",
+            {
+                "MeleeSwordSwordPlayer": "DualWieldSwordDefaultSkill",
+                "ParrySwordPlayer": "DuelistParry",
+            },
+        ),
+        (
+            "Shortsword",
+            "Wooden Buckler",
+            {
+                "MeleeSwordShieldPlayer": "OneHandSwordDefaultSkill",
+                "ParryPlayer": "HuntressBucklerParry",
+            },
+        ),
+        (
+            "Corroded Longsword",
+            None,
+            {"Melee2HSwordPlayer": "TwoHandSwordDefaultSkill"},
+        ),
+        ("Felled Greatclub", None, {"Melee2HMacePlayer": "TwoHandMaceDefaultSkill"}),
+        ("Glass Shank", None, {"MeleeDaggerPlayer": "OneHandDaggerDefaultSkill"}),
+        (
+            "Glass Shank",
+            "Glass Shank",
+            {"MeleeDaggerDaggerPlayer": "TwoHandDaggerDefaultSkill"},
+        ),
+    ],
+)
+def test_poe2_default_attack_icons_follow_equipped_weapons(
+    poe2_engine: Engine,
+    bundled_assets: ItemAssets,
+    main: str,
+    off: str | None,
+    expected: dict[str, str],
+) -> None:
+    for slot, base in (("Weapon 1", main), ("Weapon 2", off)):
+        if base:
+            poe2_engine.equip(
+                slot, craft={"base": base, "prefixes": [], "suffixes": []}
+            )
+
+    # 같은 이름의 기본 공격과 패리도 무기 조합별로 실제 부여 효과가 다르다.
+    groups = poe2_engine.get_skills(include_tooltips=True)["groups"]
+    skills = [
+        group["gems"][0] for group in groups if group.get("source") == "Default Attack"
+    ]
+    assert {skill["effectId"] for skill in skills} == expected.keys()
+    for skill in skills:
+        assert skill["isGem"] is False
+        icon = expected[skill["effectId"]]
+        assert bundled_assets.gem_icon_url("poe2", skill) == (
+            f"/api/item-assets/poe2/image/Art/2DArt/SkillIcons/{icon}.webp"
+        )
 
 
 def test_socketable_icons_use_published_names_and_leave_missing_art_empty(

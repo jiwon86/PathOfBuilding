@@ -377,7 +377,10 @@ def test_tree_batch_rejects_bad_inputs_before_opening_a_session(tmp_path: Path) 
             {**op, "variantEffect": "bad"},
             {**op, "action": "deallocate", "variantEffect": 1},
             {**op, "attributeIndex": 0},
-            {**op, "attribute": "Life"},
+            {**op, "attribute": ""},
+            {**op, "attribute": "   "},
+            {**op, "attribute": "x" * 65},
+            {**op, "attribute": 123},
             {**op, "action": "deallocate", "attribute": "Str"},
         ]:
             res = client.post(route, json={"expectedRevision": 0, "ops": [op, invalid]})
@@ -2267,3 +2270,89 @@ def test_equip_rejects_malformed_types_as_400_and_overlay_error_logs_code(
         r["path"] == "/api/overlay/trade-normalize" and r["code"] == "native_client_required"
         for r in rows
     ), rows
+
+
+def test_tree_batch_and_node_delta_delegate_dynamic_attribute_options_to_engine(
+    tmp_path: Path,
+) -> None:
+    """보관 트리(0_5)의 4~6번 속성 옵션과 1_0 미지원 옵션 판정을 HTTP가 막지 않고 Lua 엔진에 위임한다."""
+    from pob_ai.engine import Engine
+
+    # 1) 보관 트리 0_5 패스파인더 XML 생성 (노드 1140의 4번 옵션 Damage는 46454로 잠금/해금)
+    eng = Engine(game="poe2")
+    try:
+        eng.new_build("Ranger")
+        eng.set_class("Ranger", "Pathfinder")
+        eng.set_skills([{"gems": [{"name": "Spark", "level": 10}]}])
+        xml_1_0 = eng.save_xml()
+        xml_0_5 = xml_1_0.replace('treeVersion="1_0"', 'treeVersion="0_5"')
+    finally:
+        eng.close()
+
+    with TestClient(create_app(session_store_dir=tmp_path)) as client:
+        # 1_0 트리에서는 노드 722에 Damage/4번 옵션을 넣으면 HTTP가 아닌 Lua 엔진이 거절(400)한다.
+        s1 = client.post("/api/sessions/import", json={"xml": xml_1_0}).raise_for_status().json()
+        sid1 = s1["sessionId"]
+        rev1 = s1["history"]["revision"]
+        bad_1_0 = client.post(
+            f"/api/sessions/{sid1}/tree/batch",
+            json={
+                "expectedRevision": rev1,
+                "ops": [{"action": "allocate", "nodeId": 722, "attributeIndex": 4, "attribute": "Damage"}],
+            },
+        )
+        assert bad_1_0.status_code == 400 and bad_1_0.json()["code"] == "invalid_argument"
+
+        # 0_5 보관 트리: 46454 해금 전에는 4번(Damage) 배치 및 node-delta가 잠금으로 거절/안내된다.
+        s0 = client.post("/api/sessions/import", json={"xml": xml_0_5}).raise_for_status().json()
+        sid0 = s0["sessionId"]
+        rev0 = s0["history"]["revision"]
+        locked_batch = client.post(
+            f"/api/sessions/{sid0}/tree/batch",
+            json={
+                "expectedRevision": rev0,
+                "ops": [{"action": "allocate", "nodeId": 1140, "attributeIndex": 4, "attribute": "Damage"}],
+            },
+        )
+        assert locked_batch.status_code == 400 and "locked" in locked_batch.text.lower()
+        locked_delta = client.get(
+            f"/api/sessions/{sid0}/tree/node-delta",
+            params={"nodeId": 1140, "attribute": "Damage"},
+        )
+        assert locked_delta.status_code == 200
+        assert locked_delta.json()["reachable"] is False
+        assert "locked" in (locked_delta.json().get("reason") or "").lower()
+
+        # 46454 해금 후: 불일치(index=4 + attribute="Str")는 Lua가 거절, 정상 조합은 batch·node-delta 모두 성공!
+        unlocked = client.post(
+            f"/api/sessions/{sid0}/tree/batch",
+            json={"expectedRevision": rev0, "ops": [{"action": "allocate", "nodeId": 46454}]},
+        ).raise_for_status().json()
+        rev_u = unlocked["history"]["revision"]
+
+        mismatch = client.post(
+            f"/api/sessions/{sid0}/tree/batch",
+            json={
+                "expectedRevision": rev_u,
+                "ops": [{"action": "allocate", "nodeId": 1140, "attributeIndex": 4, "attribute": "Str"}],
+            },
+        )
+        assert mismatch.status_code == 400
+
+        delta_ok = client.get(
+            f"/api/sessions/{sid0}/tree/node-delta",
+            params={"nodeId": 1140, "attribute": "Damage"},
+        )
+        assert delta_ok.status_code == 200, delta_ok.text
+        assert delta_ok.json()["reachable"] is True
+        assert any(d["key"] == "CombinedDPS" and d["delta"] > 0 for d in delta_ok.json()["deltas"])
+
+        applied = client.post(
+            f"/api/sessions/{sid0}/tree/batch",
+            json={
+                "expectedRevision": rev_u,
+                "ops": [{"action": "allocate", "nodeId": 1140, "attributeIndex": 4, "attribute": "Damage"}],
+            },
+        )
+        assert applied.status_code == 200, applied.text
+        assert 1140 in applied.json()["tree"]["allocatedIds"]

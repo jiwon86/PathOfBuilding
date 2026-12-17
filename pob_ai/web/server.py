@@ -686,7 +686,6 @@ def _tree_batch_body(body: Any) -> tuple[int, list[dict[str, Any]]]:
         raise EngineCommandError(
             "invalid_argument", "ops는 1~120개의 편집을 담은 배열이어야 합니다", {}
         )
-    attributes = {"str", "dex", "int", "strength", "dexterity", "intelligence"}
     for index, op in enumerate(ops):
         details: dict[str, Any] = {"opIndex": index}
         if not isinstance(op, dict):
@@ -721,15 +720,14 @@ def _tree_batch_body(body: Any) -> tuple[int, list[dict[str, Any]]]:
             raise EngineCommandError(
                 "invalid_argument", "이 편집에 사용할 수 없는 필드가 있습니다", details
             )
-        if "attribute" in op and (
-            not isinstance(op["attribute"], str)
-            or op["attribute"].lower() not in attributes
-        ):
+        # 보관 트리(0_4·0_5)의 4~6번 동적 속성 옵션(Damage 등)을 허용하되
+        # 실제 선택지 존재·잠금·이름/번호 불일치 판정은 Lua 엔진에 위임한다.
+        if "attribute" in op and not _is_valid_attribute_name(op["attribute"]):
             raise EngineCommandError(
                 "invalid_argument", "attribute가 올바르지 않습니다", details
             )
         for field, minimum, maximum in (
-            ("attributeIndex", 1, 3),
+            ("attributeIndex", 1, None),
             ("weaponSet", 0, _MAX_WEAPON_SET),
             ("masteryEffect", 0, None),
             ("variantEffect", 0, None),
@@ -745,6 +743,14 @@ def _tree_batch_body(body: Any) -> tuple[int, list[dict[str, Any]]]:
                         "invalid_argument", f"{field}가 올바르지 않습니다", details
                     )
     return revision, ops
+
+
+def _is_valid_attribute_name(value: object) -> bool:
+    """HTTP 경계에서 속성 선택지 이름의 타입·길이·제어문자만 검증한다(실제 옵션·잠금은 Lua 검증)."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    return 1 <= len(stripped) <= 64 and not any(ord(ch) < 32 for ch in value)
 
 
 def _is_worker_capacity_error(exc: Exception) -> bool:
@@ -2580,16 +2586,8 @@ def create_app(
             query = request.query_params
             node_id = int(query.get("nodeId", ""))
             attribute = query.get("attribute")
-            if attribute not in (
-                None,
-                "Str",
-                "Dex",
-                "Int",
-                "Strength",
-                "Dexterity",
-                "Intelligence",
-            ):
-                raise WebInputError("attribute는 Str, Dex, Int 중 하나여야 합니다")
+            if attribute is not None and not _is_valid_attribute_name(attribute):
+                raise WebInputError("attribute가 올바르지 않습니다")
             raw_mode = query.get("weaponSet")
             if raw_mode not in (None, "0", "1", "2", "3"):
                 raise WebInputError("weaponSet은 0, 1, 2, 3 중 하나여야 합니다")

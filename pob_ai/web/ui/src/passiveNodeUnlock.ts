@@ -1,4 +1,4 @@
-import type { TreeLayoutNode } from "./types";
+import type { TreeAttributeOption, TreeLayoutNode } from "./types";
 
 const noPrerequisites: readonly number[] = [];
 
@@ -14,6 +14,32 @@ export function passiveUnlockAscendancy(node: TreeLayoutNode): string | undefine
 // 전직 이름은 배지·검색에만 쓰며, 해금은 실제 선행 패시브 할당으로 결정한다.
 export function isPassiveUnlocked(node: TreeLayoutNode, allocated: ReadonlySet<number>): boolean {
   return passivePrerequisites(node).every((id) => allocated.has(id));
+}
+
+/**
+ * PoE2 0.4/0.5 트리의 잠긴 속성 선택지(피해·방어·비용 효율)는 unlockedBy 노드 중 하나가 할당돼야 고를 수 있다.
+ * PoB PassiveSpec:IsUnlockedAttributeForNodeId와 같은 판정이다(목록이 있으면 하나 이상 할당 필요).
+ */
+export function isAttributeOptionUnlocked(
+  option: Pick<TreeAttributeOption, "unlockedBy">,
+  allocated: ReadonlySet<number>,
+): boolean {
+  return !option.unlockedBy || option.unlockedBy.some((id) => allocated.has(id));
+}
+
+/**
+ * 속성 노드의 index번 선택지를 지금 고를 수 있는지 판정한다.
+ * 동적 레이아웃은 잠긴 선택지를 목록에서 빼므로, 목록에 없는 번호는 잠긴 것으로 본다.
+ * 선택지 목록 자체가 없는 레이아웃은 판단할 근거가 없어 막지 않는다(서버가 최종 판정).
+ */
+export function isAttributeChoiceOpen(
+  node: Pick<TreeLayoutNode, "attributeOptions">,
+  index: number,
+  allocated: ReadonlySet<number>,
+): boolean {
+  if (!node.attributeOptions) return true;
+  const option = node.attributeOptions.find((opt) => opt.index === index);
+  return option !== undefined && isAttributeOptionUnlocked(option, allocated);
 }
 
 /** PoE 2 Master at Arms '다재다능한 대가'(Manifold Master). 무기 세트 III와 무료 무기 숙련을 해금한다. */

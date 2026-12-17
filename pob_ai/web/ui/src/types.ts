@@ -999,6 +999,8 @@ export interface TreeAttributeOption {
   name: string;
   icon?: string | null;
   stats: string[];
+  /** 이 선택지를 여는 노드 ID 목록(PoE2 0.4/0.5 트리의 피해·방어·비용 효율). 하나라도 할당되어야 고를 수 있다. */
+  unlockedBy?: number[];
 }
 
 export interface TreeSwitchableOption {

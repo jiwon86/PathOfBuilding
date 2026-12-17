@@ -327,6 +327,7 @@ class _BundledIconPack:
     runes: dict[str, str]
     by_item_id: dict[str, str]
     by_gem_id: dict[str, str]
+    by_effect_id: dict[str, str]
     by_socketable_id: dict[str, str]
 
 
@@ -403,6 +404,7 @@ def _load_bundled_pack(
         runes=_clean_map("runes"),
         by_item_id=_clean_id_map("items"),
         by_gem_id=_clean_id_map("gems"),
+        by_effect_id=_clean_id_map("effects"),
         by_socketable_id=_clean_id_map("socketables"),
     )
 
@@ -689,6 +691,30 @@ class ItemAssets:
         if not name:
             return None
 
+        bundled = self._bundled(game)
+        # DB 젬 행 ID가 번들의 byId.gems에 있으면 동명 변형(Mace Strike·Spear Stab 등)을 정확히 보존한다.
+        raw_db_id = gem.get("dbId")
+        if (
+            bundled is not None
+            and isinstance(raw_db_id, str)
+            and raw_db_id.strip() in bundled.by_gem_id
+        ):
+            by_id_path = bundled.by_gem_id[raw_db_id.strip()]
+            return f"/api/item-assets/{game}/image/{_validate_path(by_id_path)}"
+
+        # 아이템·패시브 부여 스킬은 RePoE 물리 젬 대신 번들된 클라이언트 스킬 아이콘만 조회한다.
+        if gem.get("isGem") is False or gem.get("fromItem") or gem.get("fromTree"):
+            if bundled is not None:
+                # 기본 공격과 부여 스킬은 이름이 같아도 무기별 효과가 다르다.
+                effect_id = gem.get("effectId")
+                if isinstance(effect_id, str) and (
+                    skill_path := bundled.by_effect_id.get(effect_id)
+                ):
+                    return f"/api/item-assets/{game}/image/{_validate_path(skill_path)}"
+                if skill_path := bundled.skills.get(name):
+                    return f"/api/item-assets/{game}/image/{_validate_path(skill_path)}"
+            return None
+
         candidates = [name]
         is_support = gem.get("support")
         if is_support is not False:
@@ -708,25 +734,6 @@ class ItemAssets:
             candidates.append(untiered)
             if is_support is not False:
                 candidates.append(_toggle_support_suffix(untiered))
-
-        bundled = self._bundled(game)
-        # DB 젬 행 ID가 번들의 byId.gems에 있으면 동명 변형(Mace Strike·Spear Stab 등)을 정확히 보존한다.
-        raw_db_id = gem.get("dbId")
-        if (
-            bundled is not None
-            and isinstance(raw_db_id, str)
-            and raw_db_id.strip() in bundled.by_gem_id
-        ):
-            by_id_path = bundled.by_gem_id[raw_db_id.strip()]
-            return f"/api/item-assets/{game}/image/{_validate_path(by_id_path)}"
-
-        # 아이템·패시브 부여 스킬은 RePoE 물리 젬 대신 번들된 클라이언트 스킬 아이콘만 조회한다.
-        if gem.get("isGem") is False or gem.get("fromItem") or gem.get("fromTree"):
-            if bundled is not None:
-                for candidate in candidates:
-                    if skill_path := bundled.skills.get(candidate):
-                        return f"/api/item-assets/{game}/image/{_validate_path(skill_path)}"
-            return None
 
         bases = self._catalogue(game).get("bases")
         blank_fallback: str | None = None

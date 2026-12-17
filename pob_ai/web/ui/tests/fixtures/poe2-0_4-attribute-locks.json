@@ -1,0 +1,584 @@
+{
+ "_source": "PoE2 0.4 보관 트리(Ranger/Pathfinder, 레벨 90)에서 엔진 tree.layout 일부와 각 클릭 뒤 엔진이 확정한 속성 선택. pob_ai 엔진으로 캡처(2026-12-17).",
+ "unlockNodeId": 46454,
+ "clickedNodeId": 1140,
+ "farNodeId": 16460,
+ "start": [
+  1583,
+  50459
+ ],
+ "pathX": [
+  50459,
+  13828,
+  1140
+ ],
+ "pathY": [
+  50459,
+  56651,
+  38143,
+  43746,
+  16460
+ ],
+ "pathUnlock": [
+  1583,
+  12183,
+  16433,
+  36676,
+  46454
+ ],
+ "layoutNodes": [
+  {
+   "id": 1140,
+   "name": "Attribute",
+   "type": "Normal",
+   "isAttribute": true,
+   "stats": [
+    "+5 to any Attribute"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/plusattribute.dds",
+   "attributeOptions": [
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusstrength.dds",
+     "index": 1,
+     "name": "Strength",
+     "stats": [
+      "+5 to Strength"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusdexterity.dds",
+     "index": 2,
+     "name": "Dexterity",
+     "stats": [
+      "+5 to Dexterity"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusintelligence.dds",
+     "index": 3,
+     "name": "Intelligence",
+     "stats": [
+      "+5 to Intelligence"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 4,
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 5,
+     "name": "Defences",
+     "stats": [
+      "5% increased Defences"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 6,
+     "name": "Cost Efficiency",
+     "stats": [
+      "5% increased Cost Efficiency"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    }
+   ],
+   "ascendancy": null,
+   "linked": [
+    13828
+   ]
+  },
+  {
+   "id": 1583,
+   "name": "Pathfinder",
+   "type": "AscendClassStart",
+   "stats": [],
+   "icon": "Art/2DArt/SkillIcons/passives/damage.dds",
+   "ascendancy": "Pathfinder",
+   "linked": [
+    12183,
+    50459
+   ]
+  },
+  {
+   "id": 12183,
+   "name": "Passive Points",
+   "type": "Normal",
+   "stats": [
+    "Grants 1 Passive Skill Point"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderNode.dds",
+   "ascendancy": "Pathfinder",
+   "linked": [
+    1583,
+    16433
+   ]
+  },
+  {
+   "id": 13828,
+   "name": "Evasion",
+   "type": "Normal",
+   "stats": [
+    "+16 to Evasion Rating"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/evade.dds",
+   "ascendancy": null,
+   "linked": [
+    1140,
+    50459
+   ]
+  },
+  {
+   "id": 16433,
+   "name": "Path Seeker",
+   "type": "Notable",
+   "stats": [],
+   "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderMultichoicePath.dds",
+   "ascendancy": "Pathfinder",
+   "linked": [
+    12183,
+    36676
+   ]
+  },
+  {
+   "id": 16460,
+   "name": "Attribute",
+   "type": "Normal",
+   "isAttribute": true,
+   "stats": [
+    "+5 to any Attribute"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/plusattribute.dds",
+   "attributeOptions": [
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusstrength.dds",
+     "index": 1,
+     "name": "Strength",
+     "stats": [
+      "+5 to Strength"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusdexterity.dds",
+     "index": 2,
+     "name": "Dexterity",
+     "stats": [
+      "+5 to Dexterity"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusintelligence.dds",
+     "index": 3,
+     "name": "Intelligence",
+     "stats": [
+      "+5 to Intelligence"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 4,
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 5,
+     "name": "Defences",
+     "stats": [
+      "5% increased Defences"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 6,
+     "name": "Cost Efficiency",
+     "stats": [
+      "5% increased Cost Efficiency"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    }
+   ],
+   "ascendancy": null,
+   "linked": [
+    43746
+   ]
+  },
+  {
+   "id": 36676,
+   "name": "Passive Points",
+   "type": "Normal",
+   "stats": [
+    "Grants 1 Passive Skill Point"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderNode.dds",
+   "ascendancy": "Pathfinder",
+   "linked": [
+    16433,
+    46454
+   ]
+  },
+  {
+   "id": 38143,
+   "name": "Attribute",
+   "type": "Normal",
+   "isAttribute": true,
+   "stats": [
+    "+5 to any Attribute"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/plusattribute.dds",
+   "attributeOptions": [
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusstrength.dds",
+     "index": 1,
+     "name": "Strength",
+     "stats": [
+      "+5 to Strength"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusdexterity.dds",
+     "index": 2,
+     "name": "Dexterity",
+     "stats": [
+      "+5 to Dexterity"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusintelligence.dds",
+     "index": 3,
+     "name": "Intelligence",
+     "stats": [
+      "+5 to Intelligence"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 4,
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 5,
+     "name": "Defences",
+     "stats": [
+      "5% increased Defences"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 6,
+     "name": "Cost Efficiency",
+     "stats": [
+      "5% increased Cost Efficiency"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    }
+   ],
+   "ascendancy": null,
+   "linked": [
+    43746,
+    56651
+   ]
+  },
+  {
+   "id": 43746,
+   "name": "Attribute",
+   "type": "Normal",
+   "isAttribute": true,
+   "stats": [
+    "+5 to any Attribute"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/plusattribute.dds",
+   "attributeOptions": [
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusstrength.dds",
+     "index": 1,
+     "name": "Strength",
+     "stats": [
+      "+5 to Strength"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusdexterity.dds",
+     "index": 2,
+     "name": "Dexterity",
+     "stats": [
+      "+5 to Dexterity"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/plusintelligence.dds",
+     "index": 3,
+     "name": "Intelligence",
+     "stats": [
+      "+5 to Intelligence"
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 4,
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 5,
+     "name": "Defences",
+     "stats": [
+      "5% increased Defences"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    },
+    {
+     "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+     "index": 6,
+     "name": "Cost Efficiency",
+     "stats": [
+      "5% increased Cost Efficiency"
+     ],
+     "unlockedBy": [
+      46454
+     ]
+    }
+   ],
+   "ascendancy": null,
+   "linked": [
+    16460,
+    38143
+   ]
+  },
+  {
+   "id": 46454,
+   "name": "Traveller's Wisdom",
+   "type": "Notable",
+   "stats": [
+    "Attribute Passive Skills can instead grant 5% increased Damage",
+    "Attribute Passive Skills can instead grant 5% increased Defences",
+    "Attribute Passive Skills can instead grant 5% increased Cost Efficiency"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/PathFinder/PathfinderAdditionalPoints.dds",
+   "ascendancy": "Pathfinder",
+   "linked": [
+    36676
+   ]
+  },
+  {
+   "id": 50459,
+   "name": "RANGER",
+   "type": "ClassStart",
+   "stats": [],
+   "icon": "Art/2DArt/SkillIcons/passives/blankDex.dds",
+   "ascendancy": null,
+   "linked": [
+    1583,
+    13828,
+    56651
+   ]
+  },
+  {
+   "id": 56651,
+   "name": "Projectile Damage",
+   "type": "Normal",
+   "stats": [
+    "10% increased Projectile Damage"
+   ],
+   "icon": "Art/2DArt/SkillIcons/passives/projectilespeed.dds",
+   "ascendancy": null,
+   "linked": [
+    38143,
+    50459
+   ]
+  }
+ ],
+ "steps": {
+  "explicitLocked": "FAIL invalid_argument: attribute 'Damage' is locked for node 1140",
+  "damageChosen": {
+   "before": [
+    1583,
+    12183,
+    16433,
+    36676,
+    46454,
+    50459
+   ],
+   "after": [
+    1140,
+    1583,
+    12183,
+    13828,
+    16433,
+    36676,
+    46454,
+    50459
+   ],
+   "choices": {
+    "1140": {
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ]
+    }
+   }
+  },
+  "unlockRefunded": {
+   "after": [
+    1140,
+    1583,
+    12183,
+    13828,
+    16433,
+    36676,
+    50459
+   ],
+   "choices": {
+    "1140": {
+     "name": "Attribute",
+     "stats": [
+      "+5 to any Attribute"
+     ]
+    }
+   }
+  },
+  "lockedBrushPath": {
+   "after": [
+    1140,
+    1583,
+    12183,
+    13828,
+    16433,
+    16460,
+    36676,
+    38143,
+    43746,
+    50459,
+    56651
+   ],
+   "choices": {
+    "1140": {
+     "name": "Attribute",
+     "stats": [
+      "+5 to any Attribute"
+     ]
+    },
+    "16460": {
+     "name": "Strength",
+     "stats": [
+      "+5 to Strength"
+     ]
+    },
+    "38143": {
+     "name": "Strength",
+     "stats": [
+      "+5 to Strength"
+     ]
+    },
+    "43746": {
+     "name": "Strength",
+     "stats": [
+      "+5 to Strength"
+     ]
+    }
+   }
+  },
+  "unlockedBrushPath": {
+   "before": [
+    1140,
+    1583,
+    12183,
+    13828,
+    16433,
+    36676,
+    46454,
+    50459
+   ],
+   "beforeChoices": {
+    "1140": {
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ]
+    }
+   },
+   "after": [
+    1140,
+    1583,
+    12183,
+    13828,
+    16433,
+    16460,
+    36676,
+    38143,
+    43746,
+    46454,
+    50459,
+    56651
+   ],
+   "choices": {
+    "1140": {
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ]
+    },
+    "16460": {
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ]
+    },
+    "38143": {
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ]
+    },
+    "43746": {
+     "name": "Damage",
+     "stats": [
+      "5% increased Damage"
+     ]
+    }
+   }
+  }
+ }
+}

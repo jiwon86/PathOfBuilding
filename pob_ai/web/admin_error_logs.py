@@ -110,13 +110,52 @@ _UI_ERROR_COMPONENTS = frozenset(
         "Other",
     }
 )
+# not_a_function 오류 시 난독화 번들에서도 호출 메서드를 특정하기 위한 정적 JS 내장 메서드 허용 목록.
+# 프론트엔드 clientErrorTelemetry.ts의 CLIENT_ERROR_METHODS와 정확히 일치해야 한다.
+_UI_ERROR_METHODS = frozenset(
+    {
+        "map",
+        "filter",
+        "forEach",
+        "find",
+        "some",
+        "every",
+        "reduce",
+        "flatMap",
+        "slice",
+        "join",
+        "includes",
+        "indexOf",
+        "startsWith",
+        "endsWith",
+        "toLowerCase",
+        "toUpperCase",
+        "trim",
+        "split",
+        "replace",
+        "replaceAll",
+        "match",
+        "test",
+        "at",
+        "toFixed",
+        "toLocaleString",
+        "addEventListener",
+        "removeEventListener",
+        "then",
+    }
+)
+# 프론트엔드 번들 식별자(배포 전 구탭 vs 최신 번들 구분용, 짧은 소문자 hex 또는 dev)
+_UI_BUILD_ID_RE = re.compile(r"^(?:dev|[0-9a-f]{7,12})$")
 _REQUIRED_REPORT_KEYS = frozenset({"kind", "boundary", "name", "path"})
 # 선택 키는 없어도 되지만, 보내면 허용 목록 안의 값이어야 한다(구 브라우저는 필수 키 4개만 보낸다).
 _OPTIONAL_REPORT_VALUES: Mapping[str, frozenset[str]] = {
     "reason": _UI_ERROR_REASONS,
     "component": _UI_ERROR_COMPONENTS,
+    "method": _UI_ERROR_METHODS,
 }
-_ALLOWED_REPORT_KEYS = _REQUIRED_REPORT_KEYS | frozenset(_OPTIONAL_REPORT_VALUES)
+_ALLOWED_REPORT_KEYS = (
+    _REQUIRED_REPORT_KEYS | frozenset(_OPTIONAL_REPORT_VALUES) | frozenset({"build"})
+)
 
 # 민감정보·원시 빌드 데이터 유출 방지를 위한 키 차단 목록(소문자 비교)
 _SENSITIVE_DETAIL_KEYS = frozenset(
@@ -185,6 +224,8 @@ def parse_client_error_report(body: object) -> dict[str, str] | None:
             key in body and body[key] not in allowed
             for key, allowed in _OPTIONAL_REPORT_VALUES.items()
         )
+        or ("method" in body and body.get("reason") != "not_a_function")
+        or ("build" in body and not _UI_BUILD_ID_RE.fullmatch(body["build"]))
         or body["kind"] not in ("chunk_load_error", "ui_render_error")
         or body["boundary"] not in _UI_BOUNDARIES
         or body["path"] not in _UI_PAGES

@@ -153,6 +153,55 @@ def test_report_storage_failure_is_observable(tmp_path: Path) -> None:
         assert "sqlite" not in response.text
 
 
+def test_browser_report_accepts_allowlisted_method_and_build_id(tmp_path: Path) -> None:
+    app = create_app(session_store_dir=tmp_path, public_mode=True)
+    with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+        valid = dict(
+            REPORT,
+            boundary="section:items",
+            reason="not_a_function",
+            component="Other",
+            method="map",
+            build="a1b2c3d4",
+        )
+        assert client.post(ENDPOINT, json=valid).status_code == 204
+        # reason != not_a_function 인데 method 를 실어 보내거나, 미허용 메서드·빌드 형식은 400 거절
+        for invalid in (
+            dict(REPORT, reason="read_of_nullish", method="map"),
+            dict(REPORT, method="map"),
+            dict(REPORT, reason="not_a_function", method="showModal"),
+            dict(REPORT, reason="not_a_function", method="privateFn"),
+            dict(REPORT, reason="not_a_function", build="ABC12345"),
+            dict(REPORT, reason="not_a_function", build="../evil"),
+            dict(REPORT, reason="not_a_function", build="12345"),
+        ):
+            assert client.post(ENDPOINT, json=invalid).status_code == 400
+
+        auth = AuthStore(tmp_path)
+        admin = auth.upsert_google_user(
+            google_sub="telemetry-method-test",
+            email=next(iter(DEFAULT_ADMIN_EMAILS)),
+            display_name="Telemetry method test",
+        )
+        client.cookies.set(AUTH_COOKIE_NAME, auth.create_session(admin.user_id))
+        feed = (
+            client.get("/api/admin/errors", params={"category": "client_error"})
+            .raise_for_status()
+            .json()
+        )
+        assert feed["total"] == 1
+        row = feed["items"][0]
+        assert row["detail"] == {
+            "boundary": "section:items",
+            "name": "TypeError",
+            "reason": "not_a_function",
+            "component": "Other",
+            "method": "map",
+            "build": "a1b2c3d4",
+        }
+        assert "map" in row["message"] and "a1b2c3d4" in row["message"]
+
+
 @pytest.mark.parametrize("public", [False, True])
 def test_static_files_and_html_cache(tmp_path: Path, public: bool) -> None:
     dist = tmp_path / "dist"

@@ -192,6 +192,31 @@ function renderDetailSection(row: AdminErrorLogRow): React.ReactNode {
             <b>비활성 사유</b> {detail.disableReason}
           </span>
         )}
+        {typeof detail.boundary === "string" && detail.boundary && (
+          <span>
+            <b>영역</b> <code>{detail.boundary}</code>
+          </span>
+        )}
+        {typeof detail.component === "string" && detail.component && (
+          <span>
+            <b>컴포넌트</b> <code>{detail.component}</code>
+          </span>
+        )}
+        {typeof detail.reason === "string" && detail.reason && (
+          <span>
+            <b>원인</b> <code>{detail.reason}</code>
+          </span>
+        )}
+        {typeof detail.method === "string" && detail.method && (
+          <span>
+            <b>메서드</b> <code>.{detail.method}()</code>
+          </span>
+        )}
+        {typeof detail.build === "string" && detail.build && (
+          <span>
+            <b>빌드</b> <code>{detail.build}</code>
+          </span>
+        )}
       </div>
 
       {unresolvedLines.length > 0 && (

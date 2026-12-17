@@ -200,7 +200,102 @@ def test_granted_skill_targets_keep_exact_effect_despite_existing_art():
         ("skills", [], "Art/2DArt/SkillIcons/Old.dds"),
         ("skills", [], None),
     ]
+    assert targets[0]["runtimeEffectId"] == "CommandWaterDjinnESRechargePlayer"
     assert targets[-1]["lookupAliases"] == ["Compose Requiem"]
+
+
+def test_granted_skills_use_local_art_even_for_regular_gems_and_unlisted_attacks(
+    tmp_path,
+):
+    def no_fetch(url, limit):
+        pytest.fail(f"부여 스킬이 외부 카탈로그를 조회함: {url}")
+
+    assets = ItemAssets(
+        cache_dir=tmp_path, bundled_dir=_pack("poe2").parent, fetch_bytes=no_fetch
+    )
+    for game, name, effect, icon in [
+        ("poe1", "Default Attack", "Melee", "iconbasicattack"),
+        ("poe1", "Bear Trap", "BearTrap", "beartrap"),
+        ("poe1", "Hatred", "Hatred", "auracold"),
+        ("poe1", "Petrification Statue", None, "SummonPetrificationStatue"),
+        ("poe2", "Spark", "SparkPlayer", "SorceressSpark"),
+        ("poe2", "Blink", "BlinkReservationPlayer", "SorceressBlinkReservation"),
+        ("poe2", "Basic Bolt", "UnloadAmmoPlayer", "StandardBolts"),
+        ("poe2", "Unleash", "UnleashPlayer", "SorceressTemporalistUnleash"),
+        (
+            "poe2",
+            "Fire Spell on Melee Hit",
+            "MetaCastFireSpellOnHitPlayer",
+            "SmithOfKitavaTriggerFireballsSkillIcon",
+        ),
+        (
+            "poe2",
+            "Kelari's Judgment",
+            "CommandSandDjinnHandSlamPlayer",
+            "SorceressSandDjinnDaggerslamSkill",
+        ),
+        (
+            "poe2",
+            "Ruzhan's Trap",
+            "CommandFireDjinnFireRunesPlayer",
+            "SorceressFireDjinnFlameRunes",
+        ),
+    ]:
+        url = assets.gem_icon_url(game, {"name": name, "fromItem": True})
+        assert url and url.endswith(f"/{icon}.webp")
+        if effect:
+            assert (
+                assets.gem_icon_url(
+                    game, {"name": "unlisted", "isGem": False, "effectId": effect}
+                )
+                == url
+            )
+    for effect, icon in [
+        ("MeleeSpearPlayer", "TwoHandSpearDefaultSkill"),
+        ("MeleeSpearOffHandPlayer", "SpearDefaultSkill"),
+    ]:
+        url = assets.gem_icon_url(
+            "poe2", {"name": "Spear Stab", "effectId": effect, "isGem": False}
+        )
+        assert url and url.endswith(f"/{icon}.webp")
+    assert (
+        assets.gem_icon_url("poe2", {"name": "Bloodbarrier", "fromItem": True}) is None
+    )
+
+
+def test_skill_and_buff_art_is_visible_as_grants_without_overwriting_other_variants():
+    with ZipFile(_pack("poe2")) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+    gems, skills = manifest["gems"], manifest["skills"]
+    for folder, count in [("SkillIcons", 85), ("BuffIcons", 3)]:
+        shared = {k: v for k, v in gems.items() if f"/{folder}/" in v and k != "parry"}
+        assert len(shared) == count
+        assert shared.items() <= skills.items()
+    assert gems["parry"].endswith("/DuelistParry.webp")
+    assert skills["parry"].endswith("/HuntressBucklerParry.webp")
+    assert gems["unleash"].endswith("/UnleashSupportGem.webp")
+    assert skills["unleash"].endswith("/SorceressTemporalistUnleash.webp")
+
+
+def test_pack_rejects_conflicting_art_for_one_runtime_effect(tmp_path):
+    rows = [
+        {
+            "map": "skills",
+            "category": "gems",
+            "id": db_id,
+            "key": "parry",
+            "label": "parry",
+            "runtimeEffectId": "ParryPlayer",
+            "file": f"Art/2DArt/SkillIcons/{icon}.dds",
+            "digest": icon,
+        }
+        for db_id, icon in [
+            ("parry", "HuntressBucklerParry"),
+            ("parry--active", "DuelistParry"),
+        ]
+    ]
+    with pytest.raises(ValueError, match="Inconsistent artwork for effect ParryPlayer"):
+        build_pack({"game": "poe2", "sources": {}, "records": rows}, tmp_path, 1, "1_0")
 
 
 def test_target_selection_preserves_served_pack_rows_and_ignores_existing_art():

@@ -1701,10 +1701,13 @@ export const PoeItemTooltip = React.forwardRef<HTMLDivElement, ItemTooltipProps>
         },
       };
     }, [canAttachRolls, item?.rollLines, item?.enchantModifiers, item?.implicits, item?.explicits, lines, rollEditor]);
+    // 유니크 목록 행(items.uniques)은 unsupportedLines를 줄 수(숫자)로 보내므로 배열일 때만 읽는다.
     const unsupportedSet = useMemo(
       () =>
         new Set(
-          (item?.unsupportedLines ?? []).map((u) => cleanPoBModTags(u).trim().toLowerCase()),
+          (Array.isArray(item?.unsupportedLines) ? item.unsupportedLines : []).map((u) =>
+            cleanPoBModTags(u).trim().toLowerCase(),
+          ),
         ),
       [item?.unsupportedLines],
     );

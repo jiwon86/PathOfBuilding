@@ -36,21 +36,29 @@ export interface ClientUiErrorMeta {
 
 import {
   CLIENT_ERROR_COMPONENTS,
+  CLIENT_ERROR_METHODS,
   CLIENT_ERROR_REASONS,
   classifyClientErrorReason,
   extractSafeComponentName,
+  extractSafeNotAFunctionMethod,
+  sanitizeClientBuildId,
   sanitizeTelemetryPagePath,
   type ClientErrorComponent,
+  type ClientErrorMethod,
   type ClientErrorReason,
 } from "../clientErrorTelemetry";
 
 export {
   CLIENT_ERROR_COMPONENTS,
+  CLIENT_ERROR_METHODS,
   CLIENT_ERROR_REASONS,
   classifyClientErrorReason,
   extractSafeComponentName,
+  extractSafeNotAFunctionMethod,
+  sanitizeClientBuildId,
   sanitizeTelemetryPagePath,
   type ClientErrorComponent,
+  type ClientErrorMethod,
   type ClientErrorReason,
 };
 
@@ -78,7 +86,11 @@ export function reportClientUiError(error: Error, meta: ClientUiErrorMeta): void
     const path = sanitizeTelemetryPagePath(window.location.pathname || "/");
     const reason = classifyClientErrorReason(error, Boolean(meta.isChunk));
     const component = extractSafeComponentName(meta.componentStack);
-    const sig = `${kind}|${boundary}|${name}|${reason}|${component}|${path}`;
+    const method = extractSafeNotAFunctionMethod(error, reason);
+    const build = sanitizeClientBuildId(
+      typeof __POB_BUILD_ID__ === "string" ? __POB_BUILD_ID__ : undefined,
+    );
+    const sig = `${kind}|${boundary}|${name}|${reason}|${component}|${method ?? ""}|${build ?? ""}|${path}`;
     const now = Date.now();
     const prevAt = REPORTED_SIGNATURES.get(sig);
     if (prevAt !== undefined && now - prevAt < REPORT_DEDUP_MS) {
@@ -90,14 +102,17 @@ export function reportClientUiError(error: Error, meta: ClientUiErrorMeta): void
       if (oldestKey !== undefined) REPORTED_SIGNATURES.delete(oldestKey);
     }
 
-    const payload = JSON.stringify({
+    const reportBody: Record<string, string> = {
       kind,
       boundary,
       name,
       path,
       reason,
       component,
-    });
+    };
+    if (method) reportBody.method = method;
+    if (build) reportBody.build = build;
+    const payload = JSON.stringify(reportBody);
 
     if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
       const blob = new Blob([payload], { type: "application/json" });

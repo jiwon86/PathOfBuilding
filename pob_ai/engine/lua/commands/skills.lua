@@ -67,10 +67,13 @@ local function describeGroups(includeTooltips, includeSupportState)
 		local applied = supportState and supportState.appliedByGroup[socketGroup]
 		for gemIndex, gemInstance in ipairs(socketGroup.gemList) do
 			local grantedEffect = gemInstance.grantedEffect or (gemInstance.gemData and gemInstance.gemData.grantedEffect)
+			local socketed = gems.isSocketed(gemInstance)
 			local passive, slot = grantedBy(socketGroup, gemIndex)
 			local entry = {
 				-- Skills granted by items and passives have no gem; PoB only fills in their nameSpec on load.
 				name = (gemInstance.gemData and gemInstance.gemData.name) or (grantedEffect and grantedEffect.name) or gemInstance.nameSpec,
+				-- 같은 이름의 기본 공격과 부여 스킬은 실제 효과 ID로 구분한다.
+				effectId = not socketed and grantedEffect and grantedEffect.id or nil,
 				color = gems.socketColor(grantedEffect),
 				level = gemInstance.level,
 				quality = gemInstance.quality,
@@ -97,7 +100,7 @@ local function describeGroups(includeTooltips, includeSupportState)
 				end
 			end
 			if includeTooltips then
-				entry.isGem = gems.isSocketed(gemInstance)
+				entry.isGem = socketed
 				entry.tooltip = gemTooltip.describe(gemInstance, activeByGem)
 			end
 			entries[#entries + 1] = entry

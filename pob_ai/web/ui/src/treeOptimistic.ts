@@ -21,7 +21,13 @@ import type {
   WeaponSetAllocMode,
   WeaponSetNumber,
 } from "./types";
-import { isFreeWeaponMastery, isPassiveUnlocked, MANIFOLD_MASTER_NODE_ID } from "./passiveNodeUnlock.ts";
+import {
+  isAttributeChoiceOpen,
+  isAttributeOptionUnlocked,
+  isFreeWeaponMastery,
+  isPassiveUnlocked,
+  MANIFOLD_MASTER_NODE_ID,
+} from "./passiveNodeUnlock.ts";
 
 export type WeaponSetMode = WeaponSetAllocMode;
 
@@ -76,7 +82,8 @@ export type UnpredictableReason =
   | "weapon_set_switch"
   | "weapon_set_forbidden"
   | "unreachable"
-  | "point_limit";
+  | "point_limit"
+  | "attribute_locked";
 
 export type OpPrediction =
   | {
@@ -265,6 +272,27 @@ class Work {
       icon: option.icon ?? null,
       stats: [...option.stats],
     };
+  }
+
+  /** 선택이 없는 할당된 속성 노드: 서버는 기본 노드 자체(예: Attribute, "+5 to any Attribute")를 보낸다. */
+  setBaseAttribute(node: TreeLayoutNode): void {
+    this.attributeChoices[String(node.id)] = {
+      name: node.name,
+      icon: node.icon ?? null,
+      stats: [...node.stats],
+    };
+  }
+
+  /**
+   * PassiveSpec:BuildAllDependsAndPaths는 해금 노드가 빠져 잠긴 선택지가 된 속성 노드의 선택을 지우고
+   * 기본 노드로 되돌린다. 레이아웃에서 선택지를 찾지 못하면 판단 근거가 없어 그대로 둔다.
+   */
+  revertLockedAttributeChoices(): void {
+    for (const [key, choice] of Object.entries(this.attributeChoices)) {
+      const node = this.node(Number(key));
+      const option = node?.attributeOptions?.find((opt) => opt.name === choice.name);
+      if (node && option && !isAttributeOptionUnlocked(option, this.allocated)) this.setBaseAttribute(node);
+    }
   }
 
   freeze(): TreePrediction {
@@ -777,6 +805,22 @@ function attributeIndexOf(node: TreeLayoutNode, op: TreeBatchOp): number | null 
   return node.attributeOptions?.find((opt) => opt.name.toLowerCase() === name)?.index ?? null;
 }
 
+/**
+ * 엔진 passive_click.pathAttribute와 같은 경로 속성 붓(brush)을 정한다. 명시 선택은 그대로 쓰고,
+ * 이전 선택을 이어 쓸 때 경로의 속성 노드에서 그 선택지가 잠겨 있으면 PoB 초기값(힘 = 1)으로 되돌린다.
+ * null이면 붓이 정해지지 않은 상태로, 경로 노드는 PoB처럼 힘을 받는다.
+ */
+function pathAttributeBrush(work: Work, path: readonly number[], explicit: number | null): number | null {
+  if (explicit !== null) return explicit;
+  const index = work.attributeIndex;
+  if (index === null) return null;
+  for (const id of path) {
+    const pathNode = work.node(id);
+    if (pathNode?.isAttribute && !isAttributeChoiceOpen(pathNode, index, work.allocated)) return 1;
+  }
+  return index;
+}
+
 /** The attribute option an allocate operation picks, if any (Strength = 1, as PoB numbers them). */
 export function chosenAttributeIndex(graph: TreeGraph, op: TreeBatchOp): number | null {
   const node = graph.nodes.get(op.nodeId);
@@ -827,6 +871,7 @@ export function predictOp(
     }
     work.remove(node.id);
     const removed = pruneUnconnected(work);
+    work.revertLockedAttributeChoices();
     // Which nodes lose their connection depends on the paths before it.
     if (hadUncertainty) for (const id of removed) work.uncertain.add(id);
     return { ok: true, prediction: work.freeze(), touched: [node.id] };
@@ -837,6 +882,10 @@ export function predictOp(
   if ((op.attribute !== undefined || op.attributeIndex !== undefined) && (attrIdx === null || !node.isAttribute)) {
     // The server refuses these; let it say why.
     return { ok: false, reason: "unreachable" };
+  }
+  // 잠긴 선택지를 명시적으로 고르면 엔진(passive_click.attributeIndex)이 거절하므로 일괄 전송하지 않는다.
+  if (attrIdx !== null && !isAttributeChoiceOpen(node, attrIdx, work.allocated)) {
+    return { ok: false, reason: "attribute_locked" };
   }
   if (mode > 0 && (node.ascendancy || isGlobalNode(node))) return { ok: false, reason: "weapon_set_forbidden" };
 
@@ -855,7 +904,8 @@ export function predictOp(
   const path = leap.has(node.id) ? [node.id] : route.path;
   if (!ascendancyCostFits(graph, items, serverTree, before, path)) return { ok: false, reason: "point_limit" };
 
-  if (attrIdx !== null) work.attributeIndex = attrIdx;
+  const brush = pathAttributeBrush(work, path, attrIdx);
+  if (brush !== null) work.attributeIndex = brush;
   const pathAttribute = work.attributeIndex ?? 1;
   for (const id of path) {
     const pathNode = graph.nodes.get(id);

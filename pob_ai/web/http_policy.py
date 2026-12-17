@@ -491,10 +491,10 @@ class UsageMetrics:
             if report["kind"] == "chunk_load_error"
             else "화면 렌더링 오류"
         )
-        # 허용 목록을 통과한 분류값만 남긴다. 선택 키는 보낸 경우에만 기록한다.
+        # 허용 목록을 통과한 분류값만 남긴다. 선택 키(reason·component·method·build)는 보낸 경우에만 기록한다.
         detail = {
             key: report[key]
-            for key in ("boundary", "name", "reason", "component")
+            for key in ("boundary", "name", "reason", "component", "method", "build")
             if key in report
         }
         try:
